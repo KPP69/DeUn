@@ -3,6 +3,7 @@ import { Button, ConfirmDialog, RefreshButton } from "../components/ui";
 import AnalyzePanel from "../components/strategy/AnalyzePanel";
 import StrategyEditor from "../components/strategy/StrategyEditor";
 import StrategyList from "../components/strategy/StrategyList";
+import StrategyPicker from "../components/strategy/StrategyPicker";
 import { useStrategies } from "../hooks/useStrategies";
 import { displaySymbol } from "../lib/symbol";
 import type { StrategyView } from "../lib/types";
@@ -14,6 +15,7 @@ export default function StrategyPage() {
   const view = useStrategyUiStore((x) => x.view);
   const editingId = useStrategyUiStore((x) => x.editingId);
   const analyzeTarget = useStrategyUiStore((x) => x.analyzeTarget);
+  const openPick = useStrategyUiStore((x) => x.openPick);
   const selectKind = useStrategyUiStore((x) => x.selectKind);
   const openEdit = useStrategyUiStore((x) => x.openEdit);
   const openAnalyze = useStrategyUiStore((x) => x.openAnalyze);
@@ -60,11 +62,7 @@ export default function StrategyPage() {
           <Button
             onClick={() => {
               s.resetSymbols();
-              selectKind(
-                "spread",
-                s.tradable[0]?.id ?? "hyperliquid",
-                s.tradable[1]?.id ?? s.tradable[0]?.id ?? "entropy",
-              );
+              openPick();
             }}
           >
             新建策略
@@ -85,7 +83,7 @@ export default function StrategyPage() {
     });
     return () => unregister("strategy");
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [register, unregister, hasEnabled, s.disablingAll, s.listLoading, selectKind, s.tradable]);
+  }, [register, unregister, hasEnabled, s.disablingAll, s.listLoading, openPick]);
 
   return (
     <div className={view === "edit" ? "h-full" : undefined}>
@@ -106,6 +104,19 @@ export default function StrategyPage() {
           onAnalyze={(v) => void handleAnalyze(v)}
           names={s.names}
           accounts={s.accounts}
+        />
+      )}
+
+      {view === "pick" && (
+        <StrategyPicker
+          onSelect={(kind) =>
+            selectKind(
+              kind,
+              s.tradable[0]?.id ?? "hyperliquid",
+              s.tradable[1]?.id ?? s.tradable[0]?.id ?? "entropy",
+            )
+          }
+          onBack={backToList}
         />
       )}
 

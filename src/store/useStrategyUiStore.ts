@@ -8,7 +8,7 @@ import type {
   StrategyView,
 } from "../lib/types";
 
-export type StrategyUiView = "list" | "edit" | "analyze";
+export type StrategyUiView = "list" | "pick" | "edit" | "analyze";
 
 export type StrategyDraft = {
   mode: "manual" | "auto";
@@ -77,6 +77,7 @@ type S = {
   selectedKind: string;
   draft: StrategyDraft;
   analyzeTarget: AnalyzeTarget | null;
+  openPick: () => void;
   selectKind: (kind: string, defaultExA: string, defaultExB: string) => void;
   openEdit: (
     instance: StrategyView,
@@ -94,6 +95,7 @@ export const useStrategyUiStore = create<S>((set) => ({
   selectedKind: "spread",
   draft: makeBlankDraft("hyperliquid", "entropy"),
   analyzeTarget: null,
+  openPick: () => set({ view: "pick", editingId: null, analyzeTarget: null }),
   selectKind: (kind, defaultExA, defaultExB) =>
     set({
       view: "edit",
