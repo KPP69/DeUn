@@ -343,6 +343,60 @@ pub fn emit_account_live(
     live
 }
 
+/// Parse a JSON number or numeric string as `f64`, defaulting to `0.0`.
+pub fn f64_from(v: &Value) -> f64 {
+    match v {
+        Value::Number(n) => n.as_f64().unwrap_or(0.0),
+        Value::String(s) => s.trim().parse::<f64>().unwrap_or(0.0),
+        _ => 0.0,
+    }
+}
+
+/// Extract a required non-empty string field from a credential JSON map.
+pub fn require_str(
+    creds: &serde_json::Map<String, Value>,
+    key: &str,
+    label: &str,
+) -> Result<String, String> {
+    creds
+        .get(key)
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .ok_or_else(|| format!("缺少必填项：{label}"))
+}
+
+/// Mask a wallet address or API key for display (first 6 + `...` + last 4).
+pub fn mask_address(raw: &str) -> String {
+    let s = raw.trim();
+    let chars: Vec<char> = s.chars().collect();
+    if chars.len() <= 12 {
+        return s.to_string();
+    }
+    let head: String = chars[..6].iter().collect();
+    let tail: String = chars[chars.len() - 4..].iter().collect();
+    format!("{head}...{tail}")
+}
+
+/// Validate a 0x-prefixed 40-hex-char EVM address from a credential JSON value.
+pub fn valid_evm_address(creds: &Value, key: &str, label: &str) -> Result<String, String> {
+    let raw = creds
+        .get(key)
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| format!("缺少必填项：{label}"))?;
+    let hex_part = raw
+        .strip_prefix("0x")
+        .or_else(|| raw.strip_prefix("0X"))
+        .ok_or_else(|| format!("{label}须以 0x 开头"))?;
+    if hex_part.len() != 40 || !hex_part.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err(format!("{label}格式无效（应为 42 位 0x 十六进制地址）"));
+    }
+    Ok(raw.to_lowercase())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

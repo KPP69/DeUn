@@ -10,6 +10,7 @@ use deun_core::{PrivateEvent, PrivateVenue, PublicVenue, VenueSchema};
 use tokio::sync::mpsc;
 
 pub mod common;
+pub mod hyperliquid;
 pub mod transport;
 
 /// Outbound channel through which every [`PrivateVenue`] emits account,
@@ -24,9 +25,10 @@ pub struct PrivateVenueConfig {
     pub events_tx: PrivateEventTx,
 }
 
-/// Return all registered public venues (populated as drivers are added in Step 2B).
+/// Return all registered public venues.
 pub fn all_public_venues() -> &'static [&'static dyn PublicVenue] {
-    &[]
+    static ALL: [&'static dyn PublicVenue; 2] = [&hyperliquid::HYPERLIQUID, &hyperliquid::ENTROPY];
+    &ALL
 }
 
 /// Look up a registered public venue by stable id (e.g. `"hyperliquid"`).
@@ -42,8 +44,28 @@ pub fn venue_schemas() -> Vec<VenueSchema> {
 /// Instantiate a connected private venue driver by exchange id and credentials.
 pub fn build_private_venue(
     exchange_id: &str,
-    _creds: &serde_json::Value,
-    _cfg: PrivateVenueConfig,
+    creds: &serde_json::Value,
+    cfg: PrivateVenueConfig,
 ) -> Result<Arc<dyn PrivateVenue>, String> {
-    Err(format!("未知或尚未注册的交易所：{exchange_id}"))
+    match exchange_id {
+        "hyperliquid" => hyperliquid::HYPERLIQUID.build_private(creds, cfg),
+        "entropy" => hyperliquid::ENTROPY.build_private(creds, cfg),
+        _ => Err(format!("未知或尚未注册的交易所：{exchange_id}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn registry_exposes_hyperliquid_and_entropy_schemas() {
+        let schemas = venue_schemas();
+        assert_eq!(schemas.len(), 2);
+        assert_eq!(schemas[0].id, "hyperliquid");
+        assert_eq!(schemas[0].capabilities.max_orders_per_min, Some(120));
+        assert_eq!(schemas[1].id, "entropy");
+        assert_eq!(schemas[1].symbol_prefix, Some("io:"));
+        assert!(schemas[1].capabilities.isolated_margin_only);
+    }
 }
