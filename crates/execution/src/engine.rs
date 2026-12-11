@@ -469,10 +469,18 @@ impl ExecutionEngine {
                     "撤单已提交且未在挂单簿中找到订单：{cloid_or_oid}"
                 )))
             }
-            ReconcileOutcome::StillUnknown(reason) => Err(ExecutionError::Unresolved {
-                cloid,
-                reason: format!("撤单结果待确认：{reason}"),
-            }),
+            ReconcileOutcome::StillUnknown(reason) => {
+                let msg = format!("撤单结果待确认：{reason}");
+                if let Ok(updated) =
+                    self.orders
+                        .transition(&cloid, OrderStatus::Unresolved, Some(msg.clone()), now_ms())
+                {
+                    let _ = self
+                        .events_tx
+                        .send(ExecutionEvent::OrderUpdated(Box::new(updated)));
+                }
+                Err(ExecutionError::Unresolved { cloid, reason: msg })
+            }
         }
     }
 

@@ -15,4 +15,5 @@ serde_json.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
+proptest.workspace = true
 rust_decimal = { version = "1", features = ["macros"] }

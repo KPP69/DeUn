@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import fc from "fast-check";
-import { fmtBps, fmtClock, fmtPct, fmtPrice, fmtUsdCompact, fmtQty, fmtUsd } from "../format";
+import { fmtBps, fmtClock, fmtPct, fmtPrice, fmtUsdCompact, fmtQty, fmtUsd } from "../src/lib/format";
 
 describe("format.ts property tests", () => {
   it("fmtPrice never outputs NaN, Infinity, -0, or scientific notation", () => {

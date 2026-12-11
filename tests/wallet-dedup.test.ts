@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import fc from "fast-check";
-import { summarizeAccounts } from "../AccountPage";
-import type { AccountView } from "../../lib/types";
+import { summarizeAccounts } from "../src/pages/AccountPage";
+import type { AccountView } from "../src/lib/types";
 
 function makeAccount(id: string, exchangeId: string): AccountView {
   return {

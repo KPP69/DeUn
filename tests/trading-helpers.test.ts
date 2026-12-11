@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import fc from "fast-check";
-import { closePrice, validateProtect, type PositionRow } from "../useTradingData";
-import type { OrderBook } from "../../lib/types";
+import { closePrice, validateProtect, type PositionRow } from "../src/hooks/useTradingData";
+import type { OrderBook } from "../src/lib/types";
 
 describe("useTradingData pure helper property tests", () => {
   it("validateProtect enforces long (tp > mark > sl) and short (tp < mark < sl)", () => {

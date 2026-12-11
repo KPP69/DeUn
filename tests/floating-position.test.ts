@@ -1,6 +1,6 @@
 import { describe, it, expect } from "vitest";
 import fc from "fast-check";
-import { computeFloatingPosition } from "../useFloatingPosition";
+import { computeFloatingPosition } from "../src/components/ui/useFloatingPosition";
 
 describe("computeFloatingPosition viewport clamping invariants (N22)", () => {
   it("always clamps top and left within [8, max(8, viewport - size - 8)]", () => {

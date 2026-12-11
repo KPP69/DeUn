@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import fc from "fast-check";
-import { DEFAULT_PARAMS } from "../types";
+import { DEFAULT_PARAMS } from "../src/lib/types";
 
 /** Mirrors StrategyEditor integer-only input sanitizer. */
 function sanitizeIntegerInput(raw: string): string {

@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import fc from "fast-check";
-import { displaySymbol, splitSymbol } from "../symbol";
-import { fmtBps, fmtPct, fmtPrice, fmtQty, fmtTimeSmart, fmtUsd } from "../format";
+import { displaySymbol, splitSymbol } from "../src/lib/symbol";
+import { fmtBps, fmtPct, fmtPrice, fmtQty, fmtTimeSmart, fmtUsd } from "../src/lib/format";
 
 const BASE_CHARS = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
 const baseArb = fc

@@ -36,4 +36,5 @@ zeroize.workspace = true
 winreg = "0.52"
 
 [dev-dependencies]
+proptest.workspace = true
 rust_decimal = { version = "1", features = ["macros"] }

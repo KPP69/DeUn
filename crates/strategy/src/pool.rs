@@ -320,14 +320,14 @@ fn analyze_samples(buf: &VecDeque<PremiumSample>, fee_bps_total: f64) -> Premium
 
     let mut up_devs: Vec<f64> = buf
         .iter()
-        .map(|s| (s.sell_a_buy_b_bps - midline).max(0.0))
+        .map(|s| s.sell_a_buy_b_bps - midline)
         .collect();
     up_devs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
     let upper = percentile(&up_devs, 0.90);
 
     let mut lo_devs: Vec<f64> = buf
         .iter()
-        .map(|s| (s.buy_a_sell_b_bps + midline).max(0.0))
+        .map(|s| s.buy_a_sell_b_bps + midline)
         .collect();
     lo_devs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
     let lower = percentile(&lo_devs, 0.90);
@@ -336,17 +336,25 @@ fn analyze_samples(buf: &VecDeque<PremiumSample>, fee_bps_total: f64) -> Premium
     let tiers: Vec<TriggerTier> = DEFAULT_TIERS_BPS
         .iter()
         .map(|&bw| {
-            let sell_hits = buf
-                .iter()
-                .filter(|s| s.sell_a_buy_b_bps >= midline + bw + fee_bps_total)
-                .count() as f64;
-            let buy_hits = buf
-                .iter()
-                .filter(|s| s.buy_a_sell_b_bps >= -midline + bw + fee_bps_total)
-                .count() as f64;
-            // Scale hit counts conservatively into daily triggers.
-            let sell_pd = (sell_hits / days).min(1440.0);
-            let buy_pd = (buy_hits / days).min(1440.0);
+            // I14 / CE4 invariant: when net p90 space is non-positive, trigger frequency must be 0.0.
+            let sell_pd = if upper <= 0.0 {
+                0.0
+            } else {
+                let sell_hits = buf
+                    .iter()
+                    .filter(|s| s.sell_a_buy_b_bps >= midline + bw + fee_bps_total)
+                    .count() as f64;
+                (sell_hits / days).min(1440.0)
+            };
+            let buy_pd = if lower <= 0.0 {
+                0.0
+            } else {
+                let buy_hits = buf
+                    .iter()
+                    .filter(|s| s.buy_a_sell_b_bps >= -midline + bw + fee_bps_total)
+                    .count() as f64;
+                (buy_hits / days).min(1440.0)
+            };
             TriggerTier {
                 bandwidth: bw,
                 per_day: sell_pd.min(buy_pd),

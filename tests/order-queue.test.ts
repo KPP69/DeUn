@@ -1,8 +1,8 @@
 import { describe, it, expect } from "vitest";
 import fc from "fast-check";
-import { MAX_ORDER_QUEUE, useLiveStore } from "../useLiveStore";
-import { applyOrderUpdates } from "../../hooks/useTradingData";
-import type { OrderInfo, OrderStatus } from "../../lib/types";
+import { MAX_ORDER_QUEUE, useLiveStore } from "../src/store/useLiveStore";
+import { applyOrderUpdates } from "../src/hooks/useTradingData";
+import type { OrderInfo, OrderStatus } from "../src/lib/types";
 
 function mkOrder(overrides: Partial<OrderInfo> = {}): OrderInfo {
   return {

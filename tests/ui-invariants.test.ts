@@ -2,22 +2,22 @@ import { describe, expect, it, vi } from "vitest";
 import fc from "fast-check";
 // @ts-expect-error Vitest runs in Node; @types/node is intentionally omitted from browser tsconfig
 import { readFileSync } from "node:fs";
-import { computeCloseFractionQty } from "../../components/trading/CloseConfirm";
-import { matchGlobalShortcut } from "../../App";
-import { attachConsoleDragListeners } from "../../components/ConsoleDrawer";
-import { originLabel } from "../../hooks/useTradingData";
-import { KIND_LABEL, REASON_LABEL } from "../../components/trading/StrategyRecordsSection";
-import { validateSpreadForm } from "../../components/strategy/spread/validate";
-import { mergeBookUpdate, mergeLiveUpdate, useLiveStore } from "../../store/useLiveStore";
-import { useAccountStore } from "../../store/useAccountStore";
-import { api } from "../tauri";
+import { computeCloseFractionQty } from "../src/components/trading/CloseConfirm";
+import { matchGlobalShortcut } from "../src/App";
+import { attachConsoleDragListeners } from "../src/components/ConsoleDrawer";
+import { originLabel } from "../src/hooks/useTradingData";
+import { KIND_LABEL, REASON_LABEL } from "../src/components/trading/StrategyRecordsSection";
+import { validateSpreadForm } from "../src/components/strategy/spread/validate";
+import { mergeBookUpdate, mergeLiveUpdate, useLiveStore } from "../src/store/useLiveStore";
+import { useAccountStore } from "../src/store/useAccountStore";
+import { api } from "../src/lib/tauri";
 import {
   PARAM_KEYS,
   type AccountLive,
   type OrderBook,
   type SpreadParams,
   type StrategyFormValues,
-} from "../types";
+} from "../src/lib/types";
 
 function blankParams(
   overrides: Partial<Record<keyof SpreadParams, string>> = {},
@@ -374,11 +374,11 @@ describe("UI & Architecture Audit Invariants (5 fast-check properties)", () => {
     );
 
     const themeSwitcherSrc: string = readFileSync(
-      new URL("../../components/ThemeSwitcher.tsx", import.meta.url),
+      new URL("../src/components/ThemeSwitcher.tsx", import.meta.url),
       "utf-8",
     );
     const accountStoreSrc: string = readFileSync(
-      new URL("../../store/useAccountStore.ts", import.meta.url),
+      new URL("../src/store/useAccountStore.ts", import.meta.url),
       "utf-8",
     );
     expect(themeSwitcherSrc).not.toContain("Obsidian Graphite");
@@ -387,7 +387,7 @@ describe("UI & Architecture Audit Invariants (5 fast-check properties)", () => {
   });
 
   it("prop_theme_tokens_contrast_bounds: both themes pass WCAG AA (>=4.5:1) and dark text-1 stays anti-glare [9.0, 13.0]", () => {
-    const css: string = readFileSync(new URL("../../styles/tokens.css", import.meta.url), "utf-8");
+    const css: string = readFileSync(new URL("../src/styles/tokens.css", import.meta.url), "utf-8");
     const parseBlock = (selector: string): Record<string, [number, number, number]> => {
       const idx = css.indexOf(selector);
       expect(idx).toBeGreaterThan(-1);

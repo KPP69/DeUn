@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import fc from "fast-check";
-import { computeWindow } from "../virtualWindow";
+import { computeWindow } from "../src/lib/virtualWindow";
 
 describe("virtualWindow.ts property tests", () => {
   it("preserves index bounds and exact height conservation", () => {

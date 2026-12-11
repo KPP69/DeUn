@@ -1,6 +1,6 @@
 import { describe, it, expect } from "vitest";
 import fc from "fast-check";
-import { pushEscape, triggerTopEscape, escapeStackSize } from "../escapeStack";
+import { pushEscape, triggerTopEscape, escapeStackSize } from "../src/lib/escapeStack";
 
 describe("escapeStack LIFO invariants (N19)", () => {
   it("always closes strictly the topmost overlay and restores empty stack", () => {

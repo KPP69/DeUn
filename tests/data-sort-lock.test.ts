@@ -1,8 +1,8 @@
 import { describe, expect, it } from "vitest";
 import fc from "fast-check";
-import { applyLockedOrder, computeLockedOrder } from "../DataPage";
-import { mergeBookUpdate } from "../../store/useLiveStore";
-import type { MarketInfo, OrderBook } from "../../lib/types";
+import { applyLockedOrder, computeLockedOrder } from "../src/pages/DataPage";
+import { mergeBookUpdate } from "../src/store/useLiveStore";
+import type { MarketInfo, OrderBook } from "../src/lib/types";
 
 function makeMarket(exchangeId: string, symbol: string, markPx: number | null): MarketInfo {
   return {

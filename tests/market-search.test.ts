@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import fc from "fast-check";
-import { streamSignature } from "../useMarketSearch";
+import { streamSignature } from "../src/hooks/useMarketSearch";
 
 describe("useMarketSearch streamSignature property tests", () => {
   it("is order-invariant and idempotent over duplicate keys", () => {

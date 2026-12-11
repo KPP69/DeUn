@@ -412,6 +412,9 @@ pub fn validate_spread_params(params: &SpreadParams, mode: &str) -> Result<(), S
     if !params.cooldown_sec.is_finite() || params.cooldown_sec < 0.0 {
         return Err("冷却时间（cooldownSec）不能小于 0".to_string());
     }
+    if mode == "auto" && params.auto_pool_size == 0 {
+        return Err("Auto 监控池大小（autoPoolSize）必须大于 0".to_string());
+    }
     if params.auto_pool_size > MAX_AUTO_RECORDING_SYMBOLS {
         return Err(format!(
             "Auto 监控池上限不能超过 {MAX_AUTO_RECORDING_SYMBOLS}"
