@@ -1,0 +1,18 @@
+[package]
+name = "deun-market-data"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+deun-core.workspace = true
+deun-venues.workspace = true
+futures-util.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tokio-tungstenite.workspace = true
+tracing.workspace = true
+
+[lints]
+workspace = true
