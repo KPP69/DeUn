@@ -24,7 +24,7 @@ import { toast } from "../store/useToastStore";
 import { useVenueStore } from "../store/useVenueStore";
 
 const COL_WIDTHS = ["14%", "14%", "16%", "22%", "22%", "12%"];
-const RECENT_KEY = "desss:data-recent-searches";
+const RECENT_KEY = "deun:data-recent-searches";
 
 export function sortPriceOf(m: MarketInfo, books: Record<string, OrderBook>): number {
   if (m.markPx != null && m.markPx > 0) return m.markPx;

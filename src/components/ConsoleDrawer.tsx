@@ -4,7 +4,7 @@ import { fmtClock } from "../lib/format";
 import { useConsoleStore, warnCount } from "../store/useConsoleStore";
 import type { LogEntry } from "../lib/types";
 
-const HEIGHT_KEY = "desss:console-height";
+const HEIGHT_KEY = "deun:console-height";
 const DEFAULT_HEIGHT = 260;
 const MIN_HEIGHT = 160;
 const MAX_HEIGHT = 520;

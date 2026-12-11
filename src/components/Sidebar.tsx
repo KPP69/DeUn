@@ -5,7 +5,7 @@ import { useAppStore, type PageKey } from "../store/useAppStore";
 import { useLiveStore } from "../store/useLiveStore";
 import { useThemeStore } from "../store/useThemeStore";
 
-const COLLAPSE_KEY = "desss:sidebar-collapsed";
+const COLLAPSE_KEY = "deun:sidebar-collapsed";
 
 const items: { key: PageKey; label: string; icon: IconName; shortcut: string }[] = [
   { key: "account", label: "账户", icon: "wallet", shortcut: "1" },
@@ -96,7 +96,7 @@ export default function Sidebar() {
           collapsed ? "justify-center px-2" : "px-4"
         } text-[15px] font-semibold tracking-[-0.015em] text-ds-text-1 border-b border-ds-line/60`}
       >
-        {collapsed ? "DS" : "DeSSS"}
+        {collapsed ? "DU" : "DeUn"}
       </div>
 
       <nav className="flex flex-col gap-1 px-2 py-2.5">
@@ -181,7 +181,7 @@ export default function Sidebar() {
       >
         {!collapsed && (
           <div className="min-w-0 truncate text-xs text-ds-text-3">
-            {appInfo ? `v${appInfo.version}` : "DeSSS"}
+            {appInfo ? `v${appInfo.version}` : "DeUn"}
           </div>
         )}
         <div className={`flex items-center ${collapsed ? "flex-col gap-1.5" : "gap-1"}`}>
