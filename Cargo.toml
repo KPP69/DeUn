@@ -4,6 +4,7 @@ members = [
     "crates/venues",
     "crates/market_data",
     "crates/execution",
+    "crates/strategy",
 ]
 resolver = "3"
 
@@ -16,6 +17,7 @@ license = "MIT"
 deun-core = { path = "crates/core" }
 deun-venues = { path = "crates/venues" }
 deun-market-data = { path = "crates/market_data" }
+deun-execution = { path = "crates/execution" }
 async-trait = "0.1"
 base64 = "0.22"
 futures-util = "0.3"
