@@ -1,6 +1,7 @@
 //! DeUn Tauri v2 desktop shell entry point.
 
-use std::path::PathBuf;
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use tauri::Manager;
@@ -28,6 +29,37 @@ fn resolve_data_dir() -> (PathBuf, bool) {
     (fallback, false)
 }
 
+fn append_crash_log(data_dir: &Path, line: &str) {
+    let log_dir = data_dir.join("logs");
+    let _ = std::fs::create_dir_all(&log_dir);
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(log_dir.join("crash.log"))
+    {
+        let ts = deun_venues::common::now_ms();
+        let _ = writeln!(file, "[{ts}] {line}");
+    }
+}
+
+fn install_panic_hook(data_dir: PathBuf) {
+    let prev = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let loc = info
+            .location()
+            .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
+            .unwrap_or_else(|| "unknown".to_string());
+        let payload = info
+            .payload()
+            .downcast_ref::<&str>()
+            .copied()
+            .or_else(|| info.payload().downcast_ref::<String>().map(String::as_str))
+            .unwrap_or("non-string panic payload");
+        append_crash_log(&data_dir, &format!("PANIC at {loc}: {payload}"));
+        prev(info);
+    }));
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let _ = tracing_subscriber::fmt()
@@ -37,7 +69,15 @@ pub fn run() {
         .try_init();
 
     let (data_dir, portable) = resolve_data_dir();
-    let app_state = AppState::init(data_dir, portable).expect("failed to initialize DeUn AppState");
+    install_panic_hook(data_dir.clone());
+
+    let app_state = match AppState::init(data_dir.clone(), portable) {
+        Ok(state) => state,
+        Err(err) => {
+            append_crash_log(&data_dir, &format!("AppState::init failed: {err}"));
+            panic!("failed to initialize DeUn AppState: {err}");
+        }
+    };
     let setup_state = app_state.clone();
     let exit_state = app_state.clone();
 
@@ -45,26 +85,24 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .manage(app_state)
         .setup(move |app| {
+            // Spawn all background tasks inside Tauri's Tokio runtime — never call
+            // `tokio::spawn` directly on the synchronous setup main thread.
             let handle = app.handle().clone();
-            bridge::spawn_bridges(handle, setup_state.clone());
-
-            // P0-1: Start enabled strategies ONLY after Tauri's async runtime is ready.
-            let strat_state = setup_state.clone();
+            let boot_state = setup_state.clone();
             tauri::async_runtime::spawn(async move {
-                let started = strat_state.strategies.start_enabled_strategies();
+                bridge::spawn_bridges(handle, boot_state.clone());
+
+                let started = boot_state.strategies.start_enabled_strategies();
                 if started > 0 {
-                    strat_state.push_log(
+                    boot_state.push_log(
                         "info",
                         "strategy",
                         format!("已恢复启动 {started} 个启用中的策略"),
                     );
                 }
-            });
 
-            // Warm catalog in background without blocking window startup.
-            let catalog = setup_state.catalog.clone();
-            tauri::async_runtime::spawn(async move {
-                catalog.refresh_exchanges(&[], false).await;
+                // Warm catalog in background without blocking window startup.
+                boot_state.catalog.refresh_exchanges(&[], false).await;
             });
 
             if let Some(win) = app.get_webview_window("main") {
