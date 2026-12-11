@@ -1,0 +1,1018 @@
+//! Unified write gateway (`ExecutionEngine`) for all order, cancel, leverage,
+//! and isolated-margin operations.
+//!
+//! Enforces:
+//! - Exact `Decimal` tick/step precision alignment via [`MarketCatalog`]
+//! - Duplicate `cloid` and `Unresolved` guards
+//! - Strict [`VenueError::pre_send`] vs `UnknownOutcome` classification
+//! - Cancel-then-query verification
+//! - Consecutive failure circuit breaker (never blocking `reduce_only` closes)
+
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+
+use deun_core::precision::{align_down, align_price_for_order_type, to_decimal};
+use deun_core::{OrderInfo, OrderRequest, OrderStatus, VenueError};
+use deun_market_data::MarketCatalog;
+use deun_venues::common::now_ms;
+use rust_decimal::Decimal;
+use rust_decimal::prelude::ToPrimitive;
+use serde::{Deserialize, Serialize};
+use tokio::sync::broadcast;
+
+use crate::accounts::AccountManager;
+use crate::orders::OrderStore;
+use crate::reconcile::{ReconcileEngine, ReconcileOutcome};
+use crate::{ExecutionEvent, ExecutionEventTx};
+
+/// Default consecutive failure threshold before the circuit breaker trips.
+pub const DEFAULT_CIRCUIT_BREAKER_THRESHOLD: u32 = 5;
+
+/// Execution gateway error with clear pre-send vs unresolved semantics.
+#[derive(Debug, thiserror::Error)]
+pub enum ExecutionError {
+    #[error("执行熔断已触发（连续失败 {consecutive_failures} 次）：{}", last_error.as_deref().unwrap_or("请检查账户与网络后手动重置"))]
+    CircuitBreakerOpen {
+        consecutive_failures: u32,
+        last_error: Option<String>,
+    },
+    #[error("下单参数校验失败：{0}")]
+    Validation(String),
+    #[error("重复的 client_order_id：{0}")]
+    DuplicateClientOrderId(String),
+    #[error("账户未连接：{0}")]
+    AccountNotConnected(String),
+    #[error("交易所返回错误：{0}")]
+    Venue(#[from] VenueError),
+    #[error("订单结果未确认（{cloid}）：{reason}")]
+    Unresolved { cloid: String, reason: String },
+}
+
+/// Snapshot of the consecutive-failure circuit breaker.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CircuitBreakerStatus {
+    pub tripped: bool,
+    pub consecutive_failures: u32,
+    pub threshold: u32,
+    pub tripped_at: Option<i64>,
+    pub last_error: Option<String>,
+}
+
+struct CircuitBreaker {
+    threshold: u32,
+    consecutive_failures: u32,
+    tripped: bool,
+    tripped_at: Option<i64>,
+    last_error: Option<String>,
+}
+
+impl CircuitBreaker {
+    fn new(threshold: u32) -> Self {
+        Self {
+            threshold: threshold.max(1),
+            consecutive_failures: 0,
+            tripped: false,
+            tripped_at: None,
+            last_error: None,
+        }
+    }
+
+    fn record_success(&mut self) {
+        self.consecutive_failures = 0;
+        if !self.tripped {
+            self.last_error = None;
+        }
+    }
+
+    fn record_failure(&mut self, err: String) {
+        self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+        self.last_error = Some(err);
+        if self.consecutive_failures >= self.threshold && !self.tripped {
+            self.tripped = true;
+            self.tripped_at = Some(now_ms());
+        }
+    }
+
+    fn reset(&mut self) {
+        self.consecutive_failures = 0;
+        self.tripped = false;
+        self.tripped_at = None;
+        self.last_error = None;
+    }
+
+    fn status(&self) -> CircuitBreakerStatus {
+        CircuitBreakerStatus {
+            tripped: self.tripped,
+            consecutive_failures: self.consecutive_failures,
+            threshold: self.threshold,
+            tripped_at: self.tripped_at,
+            last_error: self.last_error.clone(),
+        }
+    }
+}
+
+/// Single write gateway for manual UI orders and strategy engines.
+pub struct ExecutionEngine {
+    accounts: Arc<AccountManager>,
+    orders: Arc<OrderStore>,
+    catalog: Arc<MarketCatalog>,
+    reconcile: Arc<ReconcileEngine>,
+    events_tx: ExecutionEventTx,
+    breaker: Mutex<CircuitBreaker>,
+    cloid_seq: AtomicU64,
+}
+
+impl ExecutionEngine {
+    pub fn new(
+        accounts: Arc<AccountManager>,
+        orders: Arc<OrderStore>,
+        catalog: Arc<MarketCatalog>,
+        reconcile: Arc<ReconcileEngine>,
+        events_tx: ExecutionEventTx,
+    ) -> Self {
+        Self::with_circuit_breaker_threshold(
+            accounts,
+            orders,
+            catalog,
+            reconcile,
+            events_tx,
+            DEFAULT_CIRCUIT_BREAKER_THRESHOLD,
+        )
+    }
+
+    pub fn with_circuit_breaker_threshold(
+        accounts: Arc<AccountManager>,
+        orders: Arc<OrderStore>,
+        catalog: Arc<MarketCatalog>,
+        reconcile: Arc<ReconcileEngine>,
+        events_tx: ExecutionEventTx,
+        threshold: u32,
+    ) -> Self {
+        Self {
+            accounts,
+            orders,
+            catalog,
+            reconcile,
+            events_tx,
+            breaker: Mutex::new(CircuitBreaker::new(threshold)),
+            cloid_seq: AtomicU64::new(1),
+        }
+    }
+
+    pub fn subscribe(&self) -> broadcast::Receiver<ExecutionEvent> {
+        self.events_tx.subscribe()
+    }
+
+    pub fn accounts(&self) -> Arc<AccountManager> {
+        Arc::clone(&self.accounts)
+    }
+
+    pub fn orders(&self) -> Arc<OrderStore> {
+        Arc::clone(&self.orders)
+    }
+
+    pub fn reconcile(&self) -> Arc<ReconcileEngine> {
+        Arc::clone(&self.reconcile)
+    }
+
+    pub fn circuit_breaker_status(&self) -> CircuitBreakerStatus {
+        self.breaker
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .status()
+    }
+
+    pub fn reset_circuit_breaker(&self) {
+        self.breaker
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .reset();
+    }
+
+    /// Place an order through the unified write gateway.
+    ///
+    /// `origin` identifies the caller (e.g. `"manual"` or `"strategy:<id>"`).
+    pub async fn place_order(
+        &self,
+        mut req: OrderRequest,
+        origin: &str,
+    ) -> Result<OrderInfo, ExecutionError> {
+        // 1. Circuit breaker check (never blocks reduce_only risk-reduction orders).
+        if !req.reduce_only {
+            let st = self.circuit_breaker_status();
+            if st.tripped {
+                return Err(ExecutionError::CircuitBreakerOpen {
+                    consecutive_failures: st.consecutive_failures,
+                    last_error: st.last_error,
+                });
+            }
+        }
+
+        // 2. Basic request validation.
+        let side_lower = req.side.trim().to_ascii_lowercase();
+        let is_buy = match side_lower.as_str() {
+            "buy" => true,
+            "sell" => false,
+            _ => {
+                return Err(ExecutionError::Validation(format!(
+                    "无效下单方向：{}",
+                    req.side
+                )));
+            }
+        };
+        req.side = side_lower;
+
+        let order_type_lower = req.order_type.trim().to_ascii_lowercase();
+        if !matches!(
+            order_type_lower.as_str(),
+            "limit" | "ioc" | "post_only" | "market" | "trigger"
+        ) {
+            return Err(ExecutionError::Validation(format!(
+                "无效订单类型：{}",
+                req.order_type
+            )));
+        }
+        req.order_type = order_type_lower;
+
+        if !req.quantity.is_finite() || req.quantity <= 0.0 {
+            return Err(ExecutionError::Validation("下单数量必须大于 0".to_string()));
+        }
+        if let Some(px) = req.price
+            && (!px.is_finite() || px <= 0.0)
+        {
+            return Err(ExecutionError::Validation("下单价格必须大于 0".to_string()));
+        }
+        if let Some(tpx) = req.trigger_px
+            && (!tpx.is_finite() || tpx <= 0.0)
+        {
+            return Err(ExecutionError::Validation("触发价格必须大于 0".to_string()));
+        }
+
+        // 3. Resolve connected account and exchange_id.
+        let venue = self
+            .accounts
+            .get_venue(&req.account_id)
+            .ok_or_else(|| ExecutionError::AccountNotConnected(req.account_id.clone()))?;
+        if req.exchange_id.is_empty()
+            && let Some(ex) = self.accounts.get_exchange_id(&req.account_id)
+        {
+            req.exchange_id = ex;
+        }
+
+        // 4. Decimal precision alignment via MarketCatalog.
+        self.align_request_precision(&mut req, is_buy)?;
+
+        // 5. Assign or verify client_order_id & guard against duplicates.
+        let cloid = match req.client_order_id.as_deref() {
+            Some(c) if !c.trim().is_empty() => c.trim().to_string(),
+            _ => self.next_cloid(),
+        };
+        if self.orders.has_active_cloid(&cloid) {
+            return Err(ExecutionError::DuplicateClientOrderId(cloid));
+        }
+        req.client_order_id = Some(cloid.clone());
+
+        // 6. Record Pending -> Submitted in OrderStore before network I/O.
+        let ts = now_ms();
+        let pending = OrderInfo {
+            order_id: String::new(),
+            client_order_id: cloid.clone(),
+            exchange_id: req.exchange_id.clone(),
+            account_id: req.account_id.clone(),
+            symbol: req.symbol.clone(),
+            side: req.side.clone(),
+            order_type: req.order_type.clone(),
+            status: OrderStatus::Pending,
+            price: req.price,
+            quantity: req.quantity,
+            filled_quantity: 0.0,
+            remaining_quantity: req.quantity,
+            average_fill_price: None,
+            trigger_px: req.trigger_px,
+            tpsl: req.tpsl.clone(),
+            error: None,
+            origin: origin.to_string(),
+            created_at: ts,
+            updated_at: ts,
+        };
+        self.orders
+            .insert_pending(pending)
+            .map_err(|_| ExecutionError::DuplicateClientOrderId(cloid.clone()))?;
+        let submitted = self
+            .orders
+            .transition(&cloid, OrderStatus::Submitted, None, now_ms())
+            .map_err(ExecutionError::Validation)?;
+        let _ = self
+            .events_tx
+            .send(ExecutionEvent::OrderUpdated(Box::new(submitted)));
+
+        // 7. Execute against the venue.
+        let account_id = req.account_id.clone();
+        match venue.place_order(req).await {
+            Ok(wire_order) => {
+                self.breaker
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .record_success();
+                let merged = self.orders.upsert_from_venue_order(&wire_order);
+                let _ = self
+                    .events_tx
+                    .send(ExecutionEvent::OrderUpdated(Box::new(merged.clone())));
+                self.accounts.wake_sync(&account_id);
+                Ok(merged)
+            }
+            Err(err) if err.pre_send() => {
+                let target = match err {
+                    VenueError::Rejected { .. } | VenueError::RateLimited { .. } => {
+                        OrderStatus::Rejected
+                    }
+                    _ => OrderStatus::Failed,
+                };
+                self.breaker
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .record_failure(err.to_string());
+                if let Ok(updated) =
+                    self.orders
+                        .transition(&cloid, target, Some(err.to_string()), now_ms())
+                {
+                    let _ = self.events_tx.send(ExecutionEvent::OrderUpdated(Box::new(updated)));
+                }
+                Err(ExecutionError::Venue(err))
+            }
+            Err(err) => {
+                // UnknownOutcome / Transport: NEVER assume filled or failed.
+                let reason = err.to_string();
+                self.breaker
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .record_failure(reason.clone());
+                if let Ok(unresolved) = self.orders.transition(
+                    &cloid,
+                    OrderStatus::Unresolved,
+                    Some(reason.clone()),
+                    now_ms(),
+                ) {
+                    let _ = self
+                        .events_tx
+                        .send(ExecutionEvent::OrderUpdated(Box::new(unresolved)));
+                }
+
+                // Immediately run stepped short-poll reconciliation.
+                match self
+                    .reconcile
+                    .poll_until_resolved(&account_id, &cloid, false)
+                    .await
+                {
+                    ReconcileOutcome::Resolved(info) => {
+                        if !matches!(info.status, OrderStatus::Rejected | OrderStatus::Failed) {
+                            self.breaker
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .record_success();
+                        }
+                        self.accounts.wake_sync(&account_id);
+                        Ok(*info)
+                    }
+                    ReconcileOutcome::NotFound | ReconcileOutcome::StillUnknown(_) => {
+                        Err(ExecutionError::Unresolved { cloid, reason })
+                    }
+                }
+            }
+        }
+    }
+
+    /// Cancel an order by either `client_order_id` or exchange `order_id`,
+    /// followed by cancel-then-query verification to confirm whether it ended
+    /// up `Canceled` or `Filled`.
+    pub async fn cancel_order(
+        &self,
+        account_id: &str,
+        cloid_or_oid: &str,
+        symbol: &str,
+    ) -> Result<OrderInfo, ExecutionError> {
+        let venue = self
+            .accounts
+            .get_venue(account_id)
+            .ok_or_else(|| ExecutionError::AccountNotConnected(account_id.to_string()))?;
+
+        let local = self.orders.get_by_cloid_or_oid(account_id, cloid_or_oid);
+        let (cloid, oid) = match local {
+            Some(ref info) => {
+                if info.status.is_terminal() {
+                    return Ok(info.clone());
+                }
+                let oid = if !info.order_id.is_empty() {
+                    info.order_id.clone()
+                } else {
+                    cloid_or_oid.to_string()
+                };
+                (info.client_order_id.clone(), oid)
+            }
+            None => (cloid_or_oid.to_string(), cloid_or_oid.to_string()),
+        };
+
+        let cancel_res = venue.cancel_order(account_id, &oid, symbol).await;
+        match cancel_res {
+            Ok(()) => {
+                self.breaker
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .record_success();
+            }
+            Err(err) if err.pre_send() => {
+                // Order may already have filled/canceled right before cancel arrived; verify once.
+                if let ReconcileOutcome::Resolved(info) =
+                    self.reconcile.reconcile_cloid(account_id, &cloid).await
+                    && info.status.is_terminal()
+                {
+                    return Ok(*info);
+                }
+                return Err(ExecutionError::Venue(err));
+            }
+            Err(err) => {
+                // Transport/UnknownOutcome on cancel: still run stepped verification.
+                tracing::warn!(
+                    account_id = %account_id,
+                    cloid = %cloid,
+                    err = %err,
+                    "cancel_order returned unknown outcome, verifying via reconcile"
+                );
+            }
+        }
+
+        // Cancel-then-query verification.
+        match self
+            .reconcile
+            .poll_until_resolved(account_id, &cloid, true)
+            .await
+        {
+            ReconcileOutcome::Resolved(info) => {
+                self.accounts.wake_sync(account_id);
+                Ok(*info)
+            }
+            ReconcileOutcome::NotFound => {
+                if let Ok(updated) =
+                    self.orders
+                        .transition(&cloid, OrderStatus::Canceled, None, now_ms())
+                {
+                    let _ = self
+                        .events_tx
+                        .send(ExecutionEvent::OrderUpdated(Box::new(updated.clone())));
+                    self.accounts.wake_sync(account_id);
+                    return Ok(updated);
+                }
+                // External order not tracked locally, confirmed absent from book.
+                self.accounts.wake_sync(account_id);
+                Err(ExecutionError::Validation(format!(
+                    "撤单已提交且未在挂单簿中找到订单：{cloid_or_oid}"
+                )))
+            }
+            ReconcileOutcome::StillUnknown(reason) => Err(ExecutionError::Unresolved {
+                cloid,
+                reason: format!("撤单结果待确认：{reason}"),
+            }),
+        }
+    }
+
+    /// Cancel all active open/partially-filled orders for an account (optionally filtered by symbol).
+    pub async fn cancel_all_open_orders(
+        &self,
+        account_id: &str,
+        symbol: Option<&str>,
+    ) -> Vec<Result<OrderInfo, ExecutionError>> {
+        let targets: Vec<OrderInfo> = self
+            .orders
+            .active_orders(Some(account_id))
+            .into_iter()
+            .filter(|o| {
+                matches!(o.status, OrderStatus::Open | OrderStatus::PartiallyFilled)
+                    && symbol.is_none_or(|s| o.symbol == s)
+            })
+            .collect();
+
+        let mut results = Vec::with_capacity(targets.len());
+        for order in targets {
+            let res = self
+                .cancel_order(account_id, &order.client_order_id, &order.symbol)
+                .await;
+            results.push(res);
+        }
+        results
+    }
+
+    /// Set leverage for one symbol on a connected account.
+    pub async fn set_leverage(
+        &self,
+        account_id: &str,
+        symbol: &str,
+        leverage: u32,
+    ) -> Result<(), ExecutionError> {
+        if leverage == 0 {
+            return Err(ExecutionError::Validation("杠杆倍数必须大于 0".to_string()));
+        }
+        let venue = self
+            .accounts
+            .get_venue(account_id)
+            .ok_or_else(|| ExecutionError::AccountNotConnected(account_id.to_string()))?;
+        venue
+            .set_leverage(symbol, leverage)
+            .await
+            .map_err(ExecutionError::Venue)
+    }
+
+    /// Add (`delta_usd > 0`) or remove (`delta_usd < 0`) isolated margin.
+    pub async fn update_isolated_margin(
+        &self,
+        account_id: &str,
+        symbol: &str,
+        is_buy: bool,
+        delta_usd: f64,
+    ) -> Result<(), ExecutionError> {
+        if !delta_usd.is_finite() || delta_usd == 0.0 {
+            return Err(ExecutionError::Validation(
+                "逐仓保证金调整金额必须为非零有限值".to_string(),
+            ));
+        }
+        let venue = self
+            .accounts
+            .get_venue(account_id)
+            .ok_or_else(|| ExecutionError::AccountNotConnected(account_id.to_string()))?;
+        venue
+            .update_isolated_margin(symbol, is_buy, delta_usd)
+            .await
+            .map_err(ExecutionError::Venue)
+    }
+
+    fn align_request_precision(
+        &self,
+        req: &mut OrderRequest,
+        is_buy: bool,
+    ) -> Result<(), ExecutionError> {
+        let Some(ins) = self.catalog.get_exact(&req.exchange_id, &req.symbol) else {
+            return Ok(());
+        };
+
+        if let Some(step) = ins.step_size
+            && step > 0.0
+        {
+            let aligned_qty = align_down(to_decimal(req.quantity), to_decimal(step));
+            if aligned_qty <= Decimal::ZERO {
+                return Err(ExecutionError::Validation(format!(
+                    "数量 {} 按步长 {} 对齐后为 0",
+                    req.quantity, step
+                )));
+            }
+            req.quantity = aligned_qty.to_f64().unwrap_or(req.quantity);
+        }
+
+        if let Some(tick) = ins.tick_size
+            && tick > 0.0
+        {
+            let tick_d = to_decimal(tick);
+            if let Some(px) = req.price {
+                let aligned_px =
+                    align_price_for_order_type(to_decimal(px), tick_d, is_buy, &req.order_type);
+                if aligned_px <= Decimal::ZERO {
+                    return Err(ExecutionError::Validation(format!(
+                        "价格 {} 按最小变动 {} 对齐后为 0",
+                        px, tick
+                    )));
+                }
+                req.price = aligned_px.to_f64();
+            }
+            if let Some(tpx) = req.trigger_px {
+                let aligned_tpx =
+                    align_price_for_order_type(to_decimal(tpx), tick_d, is_buy, &req.order_type);
+                if aligned_tpx <= Decimal::ZERO {
+                    return Err(ExecutionError::Validation(format!(
+                        "触发价 {} 按最小变动 {} 对齐后为 0",
+                        tpx, tick
+                    )));
+                }
+                req.trigger_px = aligned_tpx.to_f64();
+            }
+        }
+
+        if !req.reduce_only
+            && let Some(min_notional) = ins.min_notional
+            && min_notional > 0.0
+            && let Some(px) = req.price.or(req.trigger_px)
+        {
+            let notional = req.quantity * px;
+            if notional + 1e-9 < min_notional {
+                return Err(ExecutionError::Validation(format!(
+                    "名义价值 {:.2} USD 低于最小下单额 {:.2} USD",
+                    notional, min_notional
+                )));
+            }
+        }
+
+        Ok(())
+    }
+
+    fn next_cloid(&self) -> String {
+        let seq = self.cloid_seq.fetch_add(1, Ordering::Relaxed);
+        format!("deun-{}-{seq}", now_ms())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use async_trait::async_trait;
+    use deun_core::{Instrument, LegRef, LivePosition, Order, PrivateVenue, TradeInfo, VenueResult};
+    use std::collections::HashMap;
+    use tokio::sync::Mutex as AsyncMutex;
+
+    #[derive(Clone)]
+    enum PlaceBehavior {
+        AcceptOpen(String),
+        Reject(String),
+        UnknownTimeoutThenResolve(OrderStatus),
+        UnknownTimeoutStillUnknown,
+    }
+
+    struct MockVenue {
+        id: String,
+        behavior: AsyncMutex<PlaceBehavior>,
+        last_req: AsyncMutex<Option<OrderRequest>>,
+        orders: AsyncMutex<HashMap<String, OrderInfo>>,
+        cancel_final_status: AsyncMutex<OrderStatus>,
+        rest_positions: AsyncMutex<Option<Vec<LivePosition>>>,
+    }
+
+    impl MockVenue {
+        fn new(id: &str, behavior: PlaceBehavior) -> Self {
+            Self {
+                id: id.to_string(),
+                behavior: AsyncMutex::new(behavior),
+                last_req: AsyncMutex::new(None),
+                orders: AsyncMutex::new(HashMap::new()),
+                cancel_final_status: AsyncMutex::new(OrderStatus::Canceled),
+                rest_positions: AsyncMutex::new(None),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl PrivateVenue for MockVenue {
+        fn id(&self) -> &str {
+            &self.id
+        }
+        fn name(&self) -> &str {
+            &self.id
+        }
+        async fn connect(&self) -> VenueResult<()> {
+            Ok(())
+        }
+        async fn disconnect(&self) -> VenueResult<()> {
+            Ok(())
+        }
+        async fn get_open_orders(&self, _account_id: &str) -> VenueResult<Vec<Order>> {
+            let g = self.orders.lock().await;
+            Ok(g.values()
+                .filter(|o| !o.status.is_terminal())
+                .map(Order::from)
+                .collect())
+        }
+        async fn place_order(&self, req: OrderRequest) -> VenueResult<Order> {
+            *self.last_req.lock().await = Some(req.clone());
+            let behavior = self.behavior.lock().await.clone();
+            let cloid = req.client_order_id.clone().unwrap_or_default();
+            match behavior {
+                PlaceBehavior::AcceptOpen(oid) => {
+                    let info = OrderInfo {
+                        order_id: oid.clone(),
+                        client_order_id: cloid.clone(),
+                        exchange_id: req.exchange_id.clone(),
+                        account_id: req.account_id.clone(),
+                        symbol: req.symbol.clone(),
+                        side: req.side.clone(),
+                        order_type: req.order_type.clone(),
+                        status: OrderStatus::Open,
+                        price: req.price,
+                        quantity: req.quantity,
+                        filled_quantity: 0.0,
+                        remaining_quantity: req.quantity,
+                        average_fill_price: None,
+                        trigger_px: req.trigger_px,
+                        tpsl: req.tpsl.clone(),
+                        error: None,
+                        origin: "mock".to_string(),
+                        created_at: now_ms(),
+                        updated_at: now_ms(),
+                    };
+                    let wire = Order::from(&info);
+                    self.orders.lock().await.insert(cloid, info);
+                    Ok(wire)
+                }
+                PlaceBehavior::Reject(msg) => Err(VenueError::rejected(msg)),
+                PlaceBehavior::UnknownTimeoutThenResolve(final_status) => {
+                    let filled = if final_status == OrderStatus::Filled {
+                        req.quantity
+                    } else {
+                        0.0
+                    };
+                    let info = OrderInfo {
+                        order_id: "oid-recovered".to_string(),
+                        client_order_id: cloid.clone(),
+                        exchange_id: req.exchange_id.clone(),
+                        account_id: req.account_id.clone(),
+                        symbol: req.symbol.clone(),
+                        side: req.side.clone(),
+                        order_type: req.order_type.clone(),
+                        status: final_status,
+                        price: req.price,
+                        quantity: req.quantity,
+                        filled_quantity: filled,
+                        remaining_quantity: (req.quantity - filled).max(0.0),
+                        average_fill_price: if filled > 0.0 { req.price } else { None },
+                        trigger_px: None,
+                        tpsl: None,
+                        error: None,
+                        origin: "mock".to_string(),
+                        created_at: now_ms(),
+                        updated_at: now_ms(),
+                    };
+                    self.orders.lock().await.insert(cloid, info);
+                    Err(VenueError::UnknownOutcome("socket read timeout".into()))
+                }
+                PlaceBehavior::UnknownTimeoutStillUnknown => {
+                    Err(VenueError::UnknownOutcome("gateway timeout".into()))
+                }
+            }
+        }
+        async fn cancel_order(
+            &self,
+            _account_id: &str,
+            order_id: &str,
+            _symbol: &str,
+        ) -> VenueResult<()> {
+            let final_status = *self.cancel_final_status.lock().await;
+            let mut g = self.orders.lock().await;
+            if let Some(order) = g
+                .values_mut()
+                .find(|o| o.order_id == order_id || o.client_order_id == order_id)
+            {
+                order.status = final_status;
+                if final_status == OrderStatus::Filled {
+                    order.filled_quantity = order.quantity;
+                    order.remaining_quantity = 0.0;
+                    order.average_fill_price = order.price;
+                }
+            }
+            Ok(())
+        }
+        async fn query_order_by_cloid(
+            &self,
+            _account_id: &str,
+            cloid: &str,
+        ) -> VenueResult<OrderInfo> {
+            let g = self.orders.lock().await;
+            if let Some(info) = g.get(cloid) {
+                return Ok(info.clone());
+            }
+            Err(VenueError::UnknownOutcome("still syncing".into()))
+        }
+        async fn query_fills(&self, _account_id: &str, _cloid: &str) -> VenueResult<Vec<TradeInfo>> {
+            Ok(vec![])
+        }
+        async fn fetch_positions_rest(&self) -> VenueResult<Option<Vec<LivePosition>>> {
+            Ok(self.rest_positions.lock().await.clone())
+        }
+    }
+
+    async fn setup_engine(
+        venue: Arc<MockVenue>,
+        threshold: u32,
+    ) -> (ExecutionEngine, Arc<MarketCatalog>, Arc<AccountManager>) {
+        let (tx, _rx) = broadcast::channel(64);
+        let orders = Arc::new(OrderStore::new());
+        let accounts = Arc::new(AccountManager::new(Arc::clone(&orders), tx.clone()));
+        accounts
+            .register_venue(
+                "acc-1".to_string(),
+                "hyperliquid".to_string(),
+                venue,
+                false,
+            )
+            .await
+            .unwrap();
+        let catalog = Arc::new(MarketCatalog::new());
+        catalog.seed_instruments(vec![Instrument {
+            exchange_id: "hyperliquid".to_string(),
+            symbol: "BTC".to_string(),
+            tick_size: Some(0.5),
+            step_size: Some(0.01),
+            min_notional: Some(10.0),
+            max_leverage: Some(50.0),
+            funding_interval_h: Some(1.0),
+            settlement_currency: "USDC".to_string(),
+            market_id: None,
+            status: "active".to_string(),
+            updated_at: 1,
+        }]);
+        let reconcile = Arc::new(
+            ReconcileEngine::new(Arc::clone(&accounts), Arc::clone(&orders), tx.clone())
+                .with_poll_steps(vec![0, 0]),
+        );
+        let engine = ExecutionEngine::with_circuit_breaker_threshold(
+            Arc::clone(&accounts),
+            orders,
+            Arc::clone(&catalog),
+            reconcile,
+            tx,
+            threshold,
+        );
+        (engine, catalog, accounts)
+    }
+
+    fn base_req(cloid: Option<&str>) -> OrderRequest {
+        OrderRequest {
+            exchange_id: "hyperliquid".to_string(),
+            account_id: "acc-1".to_string(),
+            symbol: "BTC".to_string(),
+            side: "buy".to_string(),
+            order_type: "limit".to_string(),
+            quantity: 0.029,     // aligns down to 0.02
+            price: Some(90000.3), // buy limit aligns down to 90000.0
+            client_order_id: cloid.map(str::to_string),
+            reduce_only: false,
+            trigger_px: None,
+            tpsl: None,
+            is_market: None,
+            trigger_is_market: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn place_order_aligns_decimal_precision_and_guards_duplicate_cloid() {
+        let venue = Arc::new(MockVenue::new(
+            "hyperliquid",
+            PlaceBehavior::AcceptOpen("oid-1".into()),
+        ));
+        let (engine, _, _) = setup_engine(Arc::clone(&venue), 5).await;
+
+        let info = engine
+            .place_order(base_req(Some("cloid-1")), "manual")
+            .await
+            .expect("place order");
+        assert_eq!(info.status, OrderStatus::Open);
+        assert!((info.quantity - 0.02).abs() < 1e-12);
+        assert_eq!(info.price, Some(90000.0));
+
+        // Duplicate cloid must be rejected while order is still active.
+        let dup = engine.place_order(base_req(Some("cloid-1")), "manual").await;
+        assert!(matches!(dup, Err(ExecutionError::DuplicateClientOrderId(_))));
+    }
+
+    #[tokio::test]
+    async fn unknown_outcome_transitions_unresolved_and_recovers_via_reconcile() {
+        let venue = Arc::new(MockVenue::new(
+            "hyperliquid",
+            PlaceBehavior::UnknownTimeoutThenResolve(OrderStatus::Filled),
+        ));
+        let (engine, _, _) = setup_engine(Arc::clone(&venue), 5).await;
+
+        let info = engine
+            .place_order(base_req(Some("cloid-timeout")), "strategy:1")
+            .await
+            .expect("should recover via reconcile");
+        assert_eq!(info.status, OrderStatus::Filled);
+        assert_eq!(engine.circuit_breaker_status().consecutive_failures, 0);
+    }
+
+    #[tokio::test]
+    async fn unresolved_order_stays_unresolved_when_exchange_still_unknown() {
+        let venue = Arc::new(MockVenue::new(
+            "hyperliquid",
+            PlaceBehavior::UnknownTimeoutStillUnknown,
+        ));
+        let (engine, _, _) = setup_engine(Arc::clone(&venue), 5).await;
+
+        let err = engine
+            .place_order(base_req(Some("cloid-stuck")), "manual")
+            .await
+            .unwrap_err();
+        assert!(matches!(err, ExecutionError::Unresolved { .. }));
+        assert!(engine.orders().has_unresolved_for("acc-1", "BTC"));
+    }
+
+    #[tokio::test]
+    async fn cancel_then_query_detects_fill_race() {
+        let venue = Arc::new(MockVenue::new(
+            "hyperliquid",
+            PlaceBehavior::AcceptOpen("oid-race".into()),
+        ));
+        *venue.cancel_final_status.lock().await = OrderStatus::Filled;
+        let (engine, _, _) = setup_engine(Arc::clone(&venue), 5).await;
+
+        engine
+            .place_order(base_req(Some("cloid-race")), "manual")
+            .await
+            .unwrap();
+        let confirmed = engine
+            .cancel_order("acc-1", "cloid-race", "BTC")
+            .await
+            .expect("cancel verified");
+        assert_eq!(confirmed.status, OrderStatus::Filled);
+    }
+
+    #[tokio::test]
+    async fn circuit_breaker_trips_but_never_blocks_reduce_only() {
+        let venue = Arc::new(MockVenue::new(
+            "hyperliquid",
+            PlaceBehavior::Reject("insufficient margin".into()),
+        ));
+        let (engine, _, _) = setup_engine(Arc::clone(&venue), 2).await;
+
+        assert!(engine.place_order(base_req(None), "manual").await.is_err());
+        assert!(engine.place_order(base_req(None), "manual").await.is_err());
+        assert!(engine.circuit_breaker_status().tripped);
+
+        // Normal open order must be blocked.
+        let blocked = engine.place_order(base_req(None), "manual").await;
+        assert!(matches!(blocked, Err(ExecutionError::CircuitBreakerOpen { .. })));
+
+        // Switch venue to accept and verify reduce_only bypasses the tripped breaker.
+        *venue.behavior.lock().await = PlaceBehavior::AcceptOpen("oid-close".into());
+        let mut close_req = base_req(None);
+        close_req.side = "sell".to_string();
+        close_req.reduce_only = true;
+        let closed = engine
+            .place_order(close_req, "manual")
+            .await
+            .expect("reduce_only must never be blocked by circuit breaker");
+        assert_eq!(closed.status, OrderStatus::Open);
+    }
+
+    #[tokio::test]
+    async fn dual_leg_rest_check_handles_matched_and_nan_safely() {
+        let venue_a = Arc::new(MockVenue::new(
+            "hyperliquid",
+            PlaceBehavior::AcceptOpen("o1".into()),
+        ));
+        let venue_b = Arc::new(MockVenue::new(
+            "lighter",
+            PlaceBehavior::AcceptOpen("o2".into()),
+        ));
+        *venue_a.rest_positions.lock().await = Some(vec![LivePosition {
+            symbol: "BTC".into(),
+            side: "buy".into(),
+            qty: 0.5,
+            entry_price: 90000.0,
+            mark_price: 90100.0,
+            unrealized_pnl: 50.0,
+        }]);
+        *venue_b.rest_positions.lock().await = Some(vec![LivePosition {
+            symbol: "BTC".into(),
+            side: "sell".into(),
+            qty: 0.5,
+            entry_price: 90050.0,
+            mark_price: 90100.0,
+            unrealized_pnl: -25.0,
+        }]);
+
+        let (engine, _, accounts) = setup_engine(Arc::clone(&venue_a), 5).await;
+        accounts
+            .register_venue("acc-2".into(), "lighter".into(), Arc::clone(&venue_b) as Arc<dyn PrivateVenue>, false)
+            .await
+            .unwrap();
+
+        let leg_a = LegRef {
+            account_id: "acc-1".into(),
+            exchange_id: "hyperliquid".into(),
+            symbol: "BTC".into(),
+        };
+        let leg_b = LegRef {
+            account_id: "acc-2".into(),
+            exchange_id: "lighter".into(),
+            symbol: "BTC".into(),
+        };
+        let check = engine
+            .reconcile()
+            .verify_dual_leg_positions_rest(&leg_a, &leg_b, 1e-6)
+            .await;
+        assert!(check.matched);
+        assert!(check.used_rest_a && check.used_rest_b);
+        assert!(check.net_delta.abs() < 1e-9);
+
+        // Inject NaN and verify NaN-safe rejection.
+        *venue_b.rest_positions.lock().await = Some(vec![LivePosition {
+            symbol: "BTC".into(),
+            side: "sell".into(),
+            qty: f64::NAN,
+            entry_price: 90050.0,
+            mark_price: 90100.0,
+            unrealized_pnl: 0.0,
+        }]);
+        let nan_check = engine
+            .reconcile()
+            .verify_dual_leg_positions_rest(&leg_a, &leg_b, 1e-6)
+            .await;
+        assert!(!nan_check.matched);
+        assert!(nan_check.error.is_some());
+    }
+}

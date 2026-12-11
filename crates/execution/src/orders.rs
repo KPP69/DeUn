@@ -1,0 +1,569 @@
+//! In-memory canonical order store with `cloid` primary index,
+//! `(account_id, oid)` reverse index, forward-only status transitions,
+//! fill deduplication, bounded terminal history, and persistence hooks.
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::RwLock;
+
+use deun_core::{Order, OrderInfo, OrderStatus, TradeInfo};
+use deun_venues::common::now_ms;
+use serde::{Deserialize, Serialize};
+
+/// Maximum number of terminal orders kept in memory.
+pub const MAX_HISTORY: usize = 500;
+const MAX_SEEN_FILLS: usize = 4096;
+
+/// Serializable snapshot for upper-layer persistence (e.g. SQLite hydration).
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OrderSnapshot {
+    pub active: Vec<OrderInfo>,
+    pub history: Vec<OrderInfo>,
+}
+
+#[derive(Default)]
+struct Inner {
+    /// Active (non-terminal) orders keyed by `client_order_id`.
+    active: HashMap<String, OrderInfo>,
+    /// Terminal orders ordered newest-first, capped at [`MAX_HISTORY`].
+    history: VecDeque<OrderInfo>,
+    /// Reverse index `(account_id, order_id) -> client_order_id`.
+    oid_index: HashMap<(String, String), String>,
+    /// Dedup key `(order_id, qty.to_bits(), timestamp)` for fills.
+    seen_fill_keys: HashSet<(String, u64, i64)>,
+    seen_fill_ring: VecDeque<(String, u64, i64)>,
+    /// Secondary dedup by non-empty `trade_id`.
+    seen_trade_ids: HashSet<String>,
+    seen_trade_ring: VecDeque<String>,
+    /// Last fill timestamp per `(account_id, symbol)` for post-fill grace checks.
+    last_fill_ts: HashMap<(String, String), i64>,
+}
+
+impl Inner {
+    fn index_oid(&mut self, account_id: &str, order_id: &str, cloid: &str) {
+        if !order_id.is_empty() && !cloid.is_empty() {
+            self.oid_index
+                .insert((account_id.to_string(), order_id.to_string()), cloid.to_string());
+        }
+    }
+
+    fn push_history(&mut self, info: OrderInfo) {
+        if let Some(pos) = self
+            .history
+            .iter()
+            .position(|o| o.client_order_id == info.client_order_id)
+        {
+            self.history.remove(pos);
+        }
+        self.history.push_front(info);
+        while self.history.len() > MAX_HISTORY {
+            if let Some(evicted) = self.history.pop_back()
+                && !evicted.order_id.is_empty()
+            {
+                self.oid_index
+                    .remove(&(evicted.account_id, evicted.order_id));
+            }
+        }
+    }
+
+    fn archive_if_terminal(&mut self, cloid: &str) -> Option<OrderInfo> {
+        let is_term = self
+            .active
+            .get(cloid)
+            .is_some_and(|o| o.status.is_terminal());
+        if is_term && let Some(info) = self.active.remove(cloid) {
+            self.push_history(info.clone());
+            return Some(info);
+        }
+        self.active.get(cloid).cloned()
+    }
+
+    fn record_fill_seen(&mut self, trade: &TradeInfo) -> bool {
+        let key = (
+            trade.order_id.clone(),
+            trade.quantity.to_bits(),
+            trade.timestamp,
+        );
+        if self.seen_fill_keys.contains(&key) {
+            return false;
+        }
+        if !trade.trade_id.is_empty() && self.seen_trade_ids.contains(&trade.trade_id) {
+            return false;
+        }
+        self.seen_fill_keys.insert(key.clone());
+        self.seen_fill_ring.push_back(key);
+        while self.seen_fill_ring.len() > MAX_SEEN_FILLS {
+            if let Some(old) = self.seen_fill_ring.pop_front() {
+                self.seen_fill_keys.remove(&old);
+            }
+        }
+        if !trade.trade_id.is_empty() {
+            self.seen_trade_ids.insert(trade.trade_id.clone());
+            self.seen_trade_ring.push_back(trade.trade_id.clone());
+            while self.seen_trade_ring.len() > MAX_SEEN_FILLS {
+                if let Some(old) = self.seen_trade_ring.pop_front() {
+                    self.seen_trade_ids.remove(&old);
+                }
+            }
+        }
+        true
+    }
+}
+
+/// Thread-safe canonical order store shared by [`crate::AccountManager`],
+/// [`crate::ReconcileEngine`], and [`crate::ExecutionEngine`].
+pub struct OrderStore {
+    inner: RwLock<Inner>,
+}
+
+impl Default for OrderStore {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl OrderStore {
+    pub fn new() -> Self {
+        Self {
+            inner: RwLock::new(Inner::default()),
+        }
+    }
+
+    /// Insert a brand-new `Pending` order. Fails if an active order already uses `cloid`.
+    pub fn insert_pending(&self, info: OrderInfo) -> Result<OrderInfo, String> {
+        let mut g = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        if g.active.contains_key(&info.client_order_id) {
+            return Err(format!("重复的 client_order_id：{}", info.client_order_id));
+        }
+        g.index_oid(&info.account_id, &info.order_id, &info.client_order_id);
+        let out = info.clone();
+        g.active.insert(info.client_order_id.clone(), info);
+        Ok(out)
+    }
+
+    /// True if an active (including `Unresolved`) order exists with this `cloid`.
+    pub fn has_active_cloid(&self, cloid: &str) -> bool {
+        self.inner
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .active
+            .contains_key(cloid)
+    }
+
+    /// True if any `Unresolved` order exists for `(account_id, symbol)`.
+    pub fn has_unresolved_for(&self, account_id: &str, symbol: &str) -> bool {
+        self.inner
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .active
+            .values()
+            .any(|o| {
+                o.account_id == account_id
+                    && o.symbol == symbol
+                    && o.status == OrderStatus::Unresolved
+            })
+    }
+
+    /// Transition an active order forward-only and optionally attach an error message.
+    pub fn transition(
+        &self,
+        cloid: &str,
+        to: OrderStatus,
+        error: Option<String>,
+        ts_ms: i64,
+    ) -> Result<OrderInfo, String> {
+        let mut g = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        let order = g
+            .active
+            .get_mut(cloid)
+            .ok_or_else(|| format!("未找到活动订单：{cloid}"))?;
+        order.transition(to, ts_ms)?;
+        if let Some(err) = error {
+            order.error = Some(err);
+        }
+        g.archive_if_terminal(cloid)
+            .ok_or_else(|| format!("订单归档失败：{cloid}"))
+    }
+
+    /// Merge an exchange wire [`Order`] (from `place_order`, `get_open_orders`, or WS push)
+    /// into the store, preserving forward-only transitions and updating reverse indices.
+    pub fn upsert_from_venue_order(&self, wire: &Order) -> OrderInfo {
+        let now = if wire.ts > 0 { wire.ts } else { now_ms() };
+        let mut g = self.inner.write().unwrap_or_else(|e| e.into_inner());
+
+        // Resolve canonical cloid: prefer wire.client_order_id, else reverse index, else synth from oid.
+        let cloid = if !wire.client_order_id.is_empty() && g.active.contains_key(&wire.client_order_id) {
+            wire.client_order_id.clone()
+        } else if !wire.order_id.is_empty()
+            && let Some(mapped) = g
+                .oid_index
+                .get(&(wire.account_id.clone(), wire.order_id.clone()))
+                .cloned()
+        {
+            mapped
+        } else if !wire.client_order_id.is_empty() {
+            wire.client_order_id.clone()
+        } else {
+            format!("ext-{}-{}", wire.account_id, wire.order_id)
+        };
+
+        // If already terminal in history, do not resurrect.
+        if !g.active.contains_key(&cloid)
+            && let Some(existing) = g.history.iter().find(|o| o.client_order_id == cloid)
+        {
+            return existing.clone();
+        }
+
+        if let Some(existing) = g.active.get_mut(&cloid) {
+            if !wire.order_id.is_empty() && existing.order_id != wire.order_id {
+                existing.order_id = wire.order_id.clone();
+            }
+            if wire.filled_quantity > existing.filled_quantity + 1e-12 {
+                existing.filled_quantity = wire.filled_quantity.min(existing.quantity);
+                existing.remaining_quantity =
+                    (existing.quantity - existing.filled_quantity).max(0.0);
+                if wire.average_fill_price.is_some() {
+                    existing.average_fill_price = wire.average_fill_price;
+                }
+            }
+            if wire.price.is_some() && existing.price.is_none() {
+                existing.price = wire.price;
+            }
+            if wire.trigger_px.is_some() && existing.trigger_px.is_none() {
+                existing.trigger_px = wire.trigger_px;
+            }
+            if wire.tpsl.is_some() && existing.tpsl.is_none() {
+                existing.tpsl = wire.tpsl.clone();
+            }
+            let _ = existing.transition(wire.status, now);
+            let oid = existing.order_id.clone();
+            let acc = existing.account_id.clone();
+            g.index_oid(&acc, &oid, &cloid);
+            return g.archive_if_terminal(&cloid).expect("active order present");
+        }
+
+        // External order discovered from venue snapshot / WS.
+        let filled = wire.filled_quantity.max(0.0).min(wire.quantity.max(0.0));
+        let remaining = (wire.quantity - filled).max(0.0);
+        let info = OrderInfo {
+            order_id: wire.order_id.clone(),
+            client_order_id: cloid.clone(),
+            exchange_id: wire.exchange_id.clone(),
+            account_id: wire.account_id.clone(),
+            symbol: wire.symbol.clone(),
+            side: wire.side.clone(),
+            order_type: wire.order_type.clone(),
+            status: wire.status,
+            price: wire.price,
+            quantity: wire.quantity,
+            filled_quantity: filled,
+            remaining_quantity: remaining,
+            average_fill_price: wire.average_fill_price,
+            trigger_px: wire.trigger_px,
+            tpsl: wire.tpsl.clone(),
+            error: None,
+            origin: "external".to_string(),
+            created_at: now,
+            updated_at: now,
+        };
+        g.index_oid(&info.account_id, &info.order_id, &cloid);
+        if info.status.is_terminal() {
+            g.push_history(info.clone());
+            info
+        } else {
+            g.active.insert(cloid, info.clone());
+            info
+        }
+    }
+
+    /// Merge an authoritative [`OrderInfo`] returned by `query_order_by_cloid` or `query_order_by_oid`.
+    pub fn apply_venue_order_info(&self, queried: &OrderInfo) -> OrderInfo {
+        let wire = Order::from(queried);
+        self.upsert_from_venue_order(&wire)
+    }
+
+    /// Apply an incoming fill event with `(oid, qty_bits, ts)` and `trade_id` deduplication.
+    /// Returns `None` if this fill was already applied; otherwise returns `Some((trade, updated_order))`.
+    pub fn apply_trade_fill(&self, trade: TradeInfo) -> Option<(TradeInfo, Option<OrderInfo>)> {
+        let mut g = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        if !g.record_fill_seen(&trade) {
+            return None;
+        }
+        let ts = if trade.timestamp > 0 {
+            trade.timestamp
+        } else {
+            now_ms()
+        };
+        g.last_fill_ts
+            .insert((trade.account_id.clone(), trade.symbol.clone()), ts);
+
+        let cloid = if !trade.client_order_id.is_empty()
+            && g.active.contains_key(&trade.client_order_id)
+        {
+            Some(trade.client_order_id.clone())
+        } else if !trade.order_id.is_empty() {
+            g.oid_index
+                .get(&(trade.account_id.clone(), trade.order_id.clone()))
+                .cloned()
+        } else {
+            None
+        };
+
+        let updated = if let Some(ref cloid) = cloid {
+            if let Some(order) = g.active.get_mut(cloid) {
+                if !trade.order_id.is_empty() && order.order_id.is_empty() {
+                    order.order_id = trade.order_id.clone();
+                }
+                let _ = order.apply_fill(trade.quantity, trade.price, ts);
+                let oid = order.order_id.clone();
+                let acc = order.account_id.clone();
+                g.index_oid(&acc, &oid, cloid);
+                g.archive_if_terminal(cloid)
+            } else {
+                g.history
+                    .iter()
+                    .find(|o| o.client_order_id == *cloid)
+                    .cloned()
+            }
+        } else {
+            None
+        };
+
+        Some((trade, updated))
+    }
+
+    /// Timestamp (unix ms) of the latest fill recorded for `(account_id, symbol)`.
+    pub fn last_fill_ts(&self, account_id: &str, symbol: &str) -> Option<i64> {
+        self.inner
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .last_fill_ts
+            .get(&(account_id.to_string(), symbol.to_string()))
+            .copied()
+    }
+
+    /// Look up an order (active or history) by `client_order_id`.
+    pub fn get_by_cloid(&self, cloid: &str) -> Option<OrderInfo> {
+        let g = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        if let Some(o) = g.active.get(cloid) {
+            return Some(o.clone());
+        }
+        g.history
+            .iter()
+            .find(|o| o.client_order_id == cloid)
+            .cloned()
+    }
+
+    /// Look up an order (active or history) by `(account_id, order_id)`.
+    pub fn get_by_oid(&self, account_id: &str, order_id: &str) -> Option<OrderInfo> {
+        let g = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        let cloid = g
+            .oid_index
+            .get(&(account_id.to_string(), order_id.to_string()))?;
+        if let Some(o) = g.active.get(cloid) {
+            return Some(o.clone());
+        }
+        g.history
+            .iter()
+            .find(|o| o.client_order_id == *cloid)
+            .cloned()
+    }
+
+    /// Look up an order by either `client_order_id` or `order_id`.
+    pub fn get_by_cloid_or_oid(&self, account_id: &str, id: &str) -> Option<OrderInfo> {
+        self.get_by_cloid(id)
+            .or_else(|| self.get_by_oid(account_id, id))
+    }
+
+    /// All currently active (non-terminal) orders, optionally filtered by `account_id`.
+    pub fn active_orders(&self, account_id: Option<&str>) -> Vec<OrderInfo> {
+        let g = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        let mut out: Vec<OrderInfo> = g
+            .active
+            .values()
+            .filter(|o| account_id.is_none_or(|acc| o.account_id == acc))
+            .cloned()
+            .collect();
+        out.sort_by_key(|a| std::cmp::Reverse(a.created_at));
+        out
+    }
+
+    /// Terminal order history (newest first), optionally filtered by `account_id`.
+    pub fn history_orders(&self, account_id: Option<&str>, limit: usize) -> Vec<OrderInfo> {
+        let g = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        g.history
+            .iter()
+            .filter(|o| account_id.is_none_or(|acc| o.account_id == acc))
+            .take(limit)
+            .cloned()
+            .collect()
+    }
+
+    /// Active `Unresolved` orders whose `updated_at` is older than `min_age_ms`.
+    pub fn unresolved_older_than(&self, min_age_ms: i64, now_ms_val: i64) -> Vec<OrderInfo> {
+        let g = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        g.active
+            .values()
+            .filter(|o| {
+                o.status == OrderStatus::Unresolved && now_ms_val - o.updated_at >= min_age_ms
+            })
+            .cloned()
+            .collect()
+    }
+
+    /// Export active + terminal orders for persistence.
+    pub fn export_snapshot(&self) -> OrderSnapshot {
+        let g = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        OrderSnapshot {
+            active: g.active.values().cloned().collect(),
+            history: g.history.iter().cloned().collect(),
+        }
+    }
+
+    /// Hydrate orders from persisted storage on startup.
+    pub fn hydrate_snapshot(&self, snapshot: OrderSnapshot) {
+        let mut g = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        for order in snapshot.active {
+            g.index_oid(&order.account_id, &order.order_id, &order.client_order_id);
+            if order.status.is_terminal() {
+                g.push_history(order);
+            } else {
+                g.active.insert(order.client_order_id.clone(), order);
+            }
+        }
+        for order in snapshot.history.into_iter().rev() {
+            g.index_oid(&order.account_id, &order.order_id, &order.client_order_id);
+            g.push_history(order);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_pending(cloid: &str) -> OrderInfo {
+        OrderInfo {
+            order_id: String::new(),
+            client_order_id: cloid.to_string(),
+            exchange_id: "hyperliquid".to_string(),
+            account_id: "acc-1".to_string(),
+            symbol: "BTC".to_string(),
+            side: "buy".to_string(),
+            order_type: "limit".to_string(),
+            status: OrderStatus::Pending,
+            price: Some(90000.0),
+            quantity: 0.01,
+            filled_quantity: 0.0,
+            remaining_quantity: 0.01,
+            average_fill_price: None,
+            trigger_px: None,
+            tpsl: None,
+            error: None,
+            origin: "manual".to_string(),
+            created_at: 1000,
+            updated_at: 1000,
+        }
+    }
+
+    #[test]
+    fn duplicate_cloid_rejected_and_reverse_index_resolves() {
+        let store = OrderStore::new();
+        store.insert_pending(sample_pending("c-1")).unwrap();
+        assert!(store.insert_pending(sample_pending("c-1")).is_err());
+
+        store
+            .transition("c-1", OrderStatus::Submitted, None, 1010)
+            .unwrap();
+        let wire = Order {
+            order_id: "oid-99".to_string(),
+            client_order_id: "c-1".to_string(),
+            exchange_id: "hyperliquid".to_string(),
+            account_id: "acc-1".to_string(),
+            symbol: "BTC".to_string(),
+            side: "buy".to_string(),
+            order_type: "limit".to_string(),
+            quantity: 0.01,
+            price: Some(90000.0),
+            status: OrderStatus::Open,
+            ts: 1020,
+            trigger_px: None,
+            tpsl: None,
+            filled_quantity: 0.0,
+            average_fill_price: None,
+        };
+        let updated = store.upsert_from_venue_order(&wire);
+        assert_eq!(updated.status, OrderStatus::Open);
+        assert_eq!(
+            store
+                .get_by_oid("acc-1", "oid-99")
+                .unwrap()
+                .client_order_id,
+            "c-1"
+        );
+    }
+
+    #[test]
+    fn fill_dedup_and_terminal_archival() {
+        let store = OrderStore::new();
+        store.insert_pending(sample_pending("c-2")).unwrap();
+        store
+            .transition("c-2", OrderStatus::Submitted, None, 1001)
+            .unwrap();
+        store.upsert_from_venue_order(&Order {
+            order_id: "oid-200".to_string(),
+            client_order_id: "c-2".to_string(),
+            exchange_id: "hyperliquid".to_string(),
+            account_id: "acc-1".to_string(),
+            symbol: "BTC".to_string(),
+            side: "buy".to_string(),
+            order_type: "limit".to_string(),
+            quantity: 0.01,
+            price: Some(90000.0),
+            status: OrderStatus::Open,
+            ts: 1002,
+            trigger_px: None,
+            tpsl: None,
+            filled_quantity: 0.0,
+            average_fill_price: None,
+        });
+
+        let fill = TradeInfo {
+            trade_id: "t-1".to_string(),
+            exchange_id: "hyperliquid".to_string(),
+            order_id: "oid-200".to_string(),
+            client_order_id: String::new(), // resolved via oid_index!
+            account_id: "acc-1".to_string(),
+            symbol: "BTC".to_string(),
+            side: "buy".to_string(),
+            price: 89950.0,
+            quantity: 0.01,
+            fee: Some(0.1),
+            fee_currency: Some("USDC".to_string()),
+            timestamp: 1050,
+        };
+
+        let (_, order) = store.apply_trade_fill(fill.clone()).expect("first fill");
+        let order = order.expect("matched order");
+        assert_eq!(order.status, OrderStatus::Filled);
+        assert!(!store.has_active_cloid("c-2"));
+        assert_eq!(store.history_orders(Some("acc-1"), 10).len(), 1);
+
+        // Duplicate fill must be ignored.
+        assert!(store.apply_trade_fill(fill).is_none());
+    }
+
+    #[test]
+    fn history_is_capped_at_max_history() {
+        let store = OrderStore::new();
+        for i in 0..(MAX_HISTORY + 25) {
+            let cloid = format!("c-{i}");
+            store.insert_pending(sample_pending(&cloid)).unwrap();
+            store
+                .transition(&cloid, OrderStatus::Failed, Some("err".into()), 2000 + i as i64)
+                .unwrap();
+        }
+        assert_eq!(store.history_orders(None, MAX_HISTORY + 100).len(), MAX_HISTORY);
+        assert!(store.active_orders(None).is_empty());
+    }
+}
