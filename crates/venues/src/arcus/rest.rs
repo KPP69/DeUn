@@ -253,10 +253,10 @@ impl ArcusAdapter {
             }
             Err(WsRpcErr::NotConnected) => Ok(None),
             Err(WsRpcErr::Timeout) => Err(VenueError::UnknownOutcome(format!(
-                "Arcus 私有 WS {action_type} 3s 超时，状态未知"
+                "Arcus 账户 WS {action_type} 3s 超时，状态未知"
             ))),
             Err(WsRpcErr::Disconnected(reason)) => Err(VenueError::UnknownOutcome(format!(
-                "Arcus 私有 WS {action_type} 期间断开（{reason}），状态未知"
+                "Arcus 账户 WS {action_type} 期间断开（{reason}），状态未知"
             ))),
         }
     }

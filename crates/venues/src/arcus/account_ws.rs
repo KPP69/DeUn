@@ -127,7 +127,7 @@ impl ArcusAdapter {
         while self.running.load(Ordering::SeqCst) {
             let started = Instant::now();
             let outcome = self.ws_once().await;
-            self.ws_rpc.detach("Arcus 私有 WS 已断开");
+            self.ws_rpc.detach("Arcus 账户 WS 已断开");
             if !self.running.load(Ordering::SeqCst) {
                 break;
             }
@@ -195,14 +195,14 @@ impl ArcusAdapter {
                             if let Some(reply) = self.on_ws_text(&text)
                                 && let Err(e) = ws_send_timeout(&mut ws, Message::Text(reply.into())).await
                             {
-                                self.ws_rpc.detach("Arcus 私有 WS 心跳回复超时");
+                                self.ws_rpc.detach("Arcus 账户 WS 心跳回复超时");
                                 return Err(format!("账户 WS 心跳回复发送失败：{e}"));
                             }
                         }
                         Some(Ok(Message::Ping(payload))) => {
                             self.note_ws_frame();
                             if let Err(e) = ws_send_timeout(&mut ws, Message::Pong(payload)).await {
-                                self.ws_rpc.detach("Arcus 私有 WS Pong 发送超时");
+                                self.ws_rpc.detach("Arcus 账户 WS Pong 发送超时");
                                 return Err(format!("账户 WS Pong 发送失败：{e}"));
                             }
                         }
@@ -218,13 +218,13 @@ impl ArcusAdapter {
                     if let Some(frame) = outbound
                         && let Err(e) = ws_send_timeout(&mut ws, Message::Text(frame.into())).await
                     {
-                        self.ws_rpc.detach("Arcus 私有 WS RPC 发送超时");
+                        self.ws_rpc.detach("Arcus 账户 WS RPC 发送超时");
                         return Err(format!("账户 WS RPC 发送失败：{e}"));
                     }
                 }
                 _ = ping_tick.tick() => {
                     if let Err(e) = ws_send_timeout(&mut ws, Message::Ping(Vec::new().into())).await {
-                        self.ws_rpc.detach("Arcus 私有 WS 心跳发送超时");
+                        self.ws_rpc.detach("Arcus 账户 WS 心跳发送超时");
                         return Err(format!("账户 WS 心跳发送失败：{e}"));
                     }
                 }
@@ -242,19 +242,19 @@ impl ArcusAdapter {
                         self.publish_live();
                     }
                     if zombie {
-                        self.ws_rpc.detach("Arcus 私有 WS 僵尸连接重连");
+                        self.ws_rpc.detach("Arcus 账户 WS 僵尸连接重连");
                         ws_close_timeout(&mut ws).await;
                         return Err("账户 WS 50 秒无帧，主动重连".to_string());
                     }
                 }
                 _ = self.stop.notified() => {
-                    self.ws_rpc.detach("Arcus 私有 WS 已停止");
+                    self.ws_rpc.detach("Arcus 账户 WS 已停止");
                     ws_close_timeout(&mut ws).await;
                     return Ok(());
                 }
             }
             if !self.running.load(Ordering::SeqCst) {
-                self.ws_rpc.detach("Arcus 私有 WS 已停止");
+                self.ws_rpc.detach("Arcus 账户 WS 已停止");
                 ws_close_timeout(&mut ws).await;
                 return Ok(());
             }

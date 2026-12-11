@@ -76,12 +76,12 @@ impl HyperliquidAdapter {
                 Err(WsRpcErr::NotConnected) => {}
                 Err(WsRpcErr::Timeout) => {
                     return Err(VenueError::UnknownOutcome(
-                        "私有 WS 下单请求 3s 超时，订单状态未知".to_string(),
+                        "账户 WS 下单请求 3s 超时，订单状态未知".to_string(),
                     ));
                 }
                 Err(WsRpcErr::Disconnected(reason)) => {
                     return Err(VenueError::UnknownOutcome(format!(
-                        "私有 WS 下单期间断开（{reason}），订单状态未知"
+                        "账户 WS 下单期间断开（{reason}），订单状态未知"
                     )));
                 }
             }

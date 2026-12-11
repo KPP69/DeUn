@@ -372,12 +372,12 @@ impl LighterAdapter {
                 Err(WsRpcErr::NotConnected) => {}
                 Err(WsRpcErr::Timeout) => {
                     return Err(VenueError::UnknownOutcome(
-                        "Lighter 私有 WS sendtx 3s 超时，订单状态未知".to_string(),
+                        "Lighter 账户 WS sendtx 3s 超时，订单状态未知".to_string(),
                     ));
                 }
                 Err(WsRpcErr::Disconnected(reason)) => {
                     return Err(VenueError::UnknownOutcome(format!(
-                        "Lighter 私有 WS sendtx 期间断开（{reason}），订单状态未知"
+                        "Lighter 账户 WS sendtx 期间断开（{reason}），订单状态未知"
                     )));
                 }
             }

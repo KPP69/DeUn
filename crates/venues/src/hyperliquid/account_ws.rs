@@ -143,7 +143,7 @@ impl HyperliquidAdapter {
         while self.running.load(Ordering::SeqCst) {
             let started = Instant::now();
             let outcome = self.ws_once(attempt).await;
-            self.ws_rpc.detach("Hyperliquid 私有 WS 已断开");
+            self.ws_rpc.detach("Hyperliquid 账户 WS 已断开");
             if !self.running.load(Ordering::SeqCst) {
                 break;
             }
@@ -154,7 +154,7 @@ impl HyperliquidAdapter {
                 Err(e) => e,
             };
             tracing::warn!(
-                "[私有 WS] {}({}) 断线：{}，{} 后重连",
+                "[账户 WS] {}({}) 断线：{}，{} 后重连",
                 self.id,
                 self.account_id,
                 reason,
@@ -170,7 +170,7 @@ impl HyperliquidAdapter {
     }
 
     async fn ws_once(&self, attempt: u32) -> Result<(), String> {
-        let (mut ws, _) = connect_ws(WS_URL, WS_CONNECT_TIMEOUT, "HL 私有 WS")
+        let (mut ws, _) = connect_ws(WS_URL, WS_CONNECT_TIMEOUT, "HL 账户 WS")
             .await
             .map_err(|e| format!("账户 WS 连接失败：{e}"))?;
         {
@@ -186,7 +186,7 @@ impl HyperliquidAdapter {
         let (rpc_tx, mut rpc_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
         self.ws_rpc.attach(rpc_tx);
         tracing::info!(
-            "[私有 WS] {}({}) 已连接（第 {} 次）",
+            "[账户 WS] {}({}) 已连接（第 {} 次）",
             self.id,
             self.account_id,
             attempt
@@ -312,7 +312,7 @@ impl HyperliquidAdapter {
                 adapter_id: self.id.clone(),
                 status: "degraded".to_string(),
                 degraded: true,
-                error: Some("私有 WS 超过 30 秒无帧，切换 REST 兜底".to_string()),
+                error: Some("账户 WS 超过 30 秒无帧，切换 REST 兜底".to_string()),
                 ts: now_ms(),
             });
             self.publish_live();
@@ -388,7 +388,7 @@ impl HyperliquidAdapter {
             }
             "pong" => self.note_ws_frame(),
             "error" => {
-                tracing::error!("[私有 WS] {}({}) 报错：{}", self.id, self.account_id, v["data"]);
+                tracing::error!("[账户 WS] {}({}) 报错：{}", self.id, self.account_id, v["data"]);
             }
             _ => {}
         }
