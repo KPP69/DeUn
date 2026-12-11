@@ -2,6 +2,7 @@
 //! (`market://book`, `catalog://updated`, `account://live`, `order://update`,
 //! `app://log`) and asynchronously persisting state snapshots.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -10,7 +11,35 @@ use deun_market_data::MarketEvent;
 use deun_strategy::StrategyEvent;
 use tauri::{AppHandle, Emitter};
 
-use crate::state::AppState;
+use crate::state::{AppState, venue_display_name, ws_status_zh};
+
+/// Per-account deduplication cache for `ExecutionEvent::ConnectionStateChanged`
+/// console logs so repeated identical frames never spam the console drawer.
+#[derive(Default)]
+pub(crate) struct WsLogDeduper {
+    last: HashMap<String, (String, bool, Option<String>)>,
+}
+
+impl WsLogDeduper {
+    pub(crate) fn should_log(
+        &mut self,
+        account_id: &str,
+        status: &str,
+        degraded: bool,
+        error: Option<&str>,
+    ) -> bool {
+        let next = (
+            status.to_string(),
+            degraded,
+            error.map(ToString::to_string),
+        );
+        if self.last.get(account_id) == Some(&next) {
+            return false;
+        }
+        self.last.insert(account_id.to_string(), next);
+        true
+    }
+}
 
 /// Start background event bridges and periodic order reconciliation.
 pub fn spawn_bridges(app: AppHandle, state: Arc<AppState>) {
@@ -36,8 +65,8 @@ pub fn spawn_bridges(app: AppHandle, state: Arc<AppState>) {
                     Ok(MarketEvent::StreamReconnected { exchange_id, .. }) => {
                         state.push_log(
                             "info",
-                            "market",
-                            format!("{exchange_id} 行情 WS 已重连"),
+                            "行情",
+                            format!("{} 行情 WS 已重连", venue_display_name(&exchange_id)),
                         );
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
@@ -53,6 +82,7 @@ pub fn spawn_bridges(app: AppHandle, state: Arc<AppState>) {
         let app = app.clone();
         let state = Arc::clone(&state);
         tokio::spawn(async move {
+            let mut ws_deduper = WsLogDeduper::default();
             loop {
                 match rx.recv().await {
                     Ok(ExecutionEvent::AccountLiveUpdated(live)) => {
@@ -69,20 +99,29 @@ pub fn spawn_bridges(app: AppHandle, state: Arc<AppState>) {
                     }
                     Ok(ExecutionEvent::ConnectionStateChanged {
                         account_id,
-                        adapter_id,
                         status,
                         degraded,
                         error,
                         ..
                     }) => {
+                        if !ws_deduper.should_log(
+                            &account_id,
+                            &status,
+                            degraded,
+                            error.as_deref(),
+                        ) {
+                            continue;
+                        }
+                        let tag = state.account_display_tag(&account_id);
+                        let status_label = ws_status_zh(&status);
                         let msg = if let Some(e) = error {
-                            format!("{adapter_id}({account_id}) 账户 WS 状态：{status}（{e}）")
+                            format!("{tag} 账户 WS {status_label}（{e}）")
                         } else if degraded {
-                            format!("{adapter_id}({account_id}) 账户 WS 降级，已切换 REST 兜底")
+                            format!("{tag} 账户 WS 已降级，已切换 REST 兜底")
                         } else {
-                            format!("{adapter_id}({account_id}) 账户 WS 状态：{status}")
+                            format!("{tag} 账户 WS {status_label}")
                         };
-                        state.push_log(if degraded { "warn" } else { "info" }, "account", msg);
+                        state.push_log(if degraded { "warn" } else { "info" }, "账户", msg);
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
@@ -101,12 +140,13 @@ pub fn spawn_bridges(app: AppHandle, state: Arc<AppState>) {
                     Ok(StrategyEvent::RoundCompleted(rec)) => {
                         let records = state.strategies.list_records(None, 500);
                         state.storage.save_strategy_records(&records);
+                        let tag = state.strategy_display_tag(&rec.strategy_id);
                         state.push_log(
                             "info",
-                            "strategy",
+                            "策略",
                             format!(
-                                "策略 {} 完成一轮平仓（{}，净盈亏 {:.4} USD）",
-                                rec.strategy_id, rec.symbol, rec.net_pnl_usd
+                                "{tag} 完成一轮平仓（{}，净盈亏 {:.4} USD）",
+                                rec.symbol, rec.net_pnl_usd
                             ),
                         );
                     }
@@ -116,7 +156,8 @@ pub fn spawn_bridges(app: AppHandle, state: Arc<AppState>) {
                         message,
                         ..
                     }) => {
-                        state.push_log(&level, &format!("strategy:{strategy_id}"), message);
+                        let tag = state.strategy_display_tag(&strategy_id);
+                        state.push_log(&level, "策略", format!("{tag}：{message}"));
                     }
                     Ok(StrategyEvent::ViewUpdated(_)) => {}
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
@@ -141,5 +182,21 @@ pub fn spawn_bridges(app: AppHandle, state: Arc<AppState>) {
                 }
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ws_log_deduper_suppresses_identical_state_spam() {
+        let mut deduper = WsLogDeduper::default();
+        assert!(deduper.should_log("acc-1", "connected", false, None));
+        assert!(!deduper.should_log("acc-1", "connected", false, None));
+        assert!(deduper.should_log("acc-1", "degraded", true, Some("30s timeout")));
+        assert!(!deduper.should_log("acc-1", "degraded", true, Some("30s timeout")));
+        assert!(deduper.should_log("acc-1", "connected", false, None));
+        assert!(deduper.should_log("acc-2", "connected", false, None));
     }
 }

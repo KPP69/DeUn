@@ -26,7 +26,7 @@ pub fn list_strategy_records(
 }
 
 #[tauri::command]
-pub fn save_strategy(
+pub async fn save_strategy(
     state: State<'_, Arc<AppState>>,
     input: SaveStrategyInput,
 ) -> Result<SaveStrategyResult, String> {
@@ -38,7 +38,7 @@ pub fn save_strategy(
 }
 
 #[tauri::command]
-pub fn set_strategy_enabled(
+pub async fn set_strategy_enabled(
     state: State<'_, Arc<AppState>>,
     id: String,
     enabled: bool,
@@ -51,7 +51,7 @@ pub fn set_strategy_enabled(
 }
 
 #[tauri::command]
-pub fn delete_strategy(
+pub async fn delete_strategy(
     state: State<'_, Arc<AppState>>,
     id: String,
 ) -> Result<StrategyInstance, String> {
@@ -80,7 +80,7 @@ pub async fn disable_all_strategies(state: State<'_, Arc<AppState>>) -> Result<u
         .save_strategies(&state.strategies.export_instances())?;
     state.push_log(
         "warn",
-        "strategy",
+        "策略",
         format!("紧急停止：已安全暂停 {disabled} 个运行中的策略"),
     );
     Ok(disabled)

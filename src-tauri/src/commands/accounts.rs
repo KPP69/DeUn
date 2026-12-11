@@ -8,7 +8,7 @@ use deun_venues::transport::proxy;
 use serde::{Deserialize, Serialize};
 use tauri::State;
 
-use crate::state::AppState;
+use crate::state::{AppState, venue_display_name};
 use crate::storage::AccountView;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -58,16 +58,16 @@ pub fn get_proxy() -> ProxyState {
 }
 
 #[tauri::command]
-pub fn set_proxy(state: State<'_, Arc<AppState>>, url: String) -> Result<ProxyState, String> {
+pub async fn set_proxy(state: State<'_, Arc<AppState>>, url: String) -> Result<ProxyState, String> {
     let trimmed = url.trim();
     if trimmed.is_empty() {
         proxy::write_proxy_file(None)?;
-        state.push_log("info", "proxy", "已清除自定义代理，恢复系统代理自动检测");
+        state.push_log("info", "代理", "已清除自定义代理，恢复系统代理自动检测");
     } else {
         proxy::write_proxy_file(Some(trimmed))?;
         state.push_log(
             "info",
-            "proxy",
+            "代理",
             format!("已更新代理配置：{}", proxy::redact_proxy_url(trimmed)),
         );
     }
@@ -75,12 +75,12 @@ pub fn set_proxy(state: State<'_, Arc<AppState>>, url: String) -> Result<ProxySt
     // P1-4: Hot-rebuild shared HTTP client & asynchronously reconnect public market WS + connected accounts.
     deun_venues::transport::reset_http_client();
     let bg_state = Arc::clone(&state);
-    tauri::async_runtime::spawn(async move {
+    tokio::spawn(async move {
         let rt_count = bg_state.realtime.reconnect_all();
         let acc_count = bg_state.accounts.reconnect_all_accounts().await;
         bg_state.push_log(
             "info",
-            "proxy",
+            "代理",
             format!("代理热切换已生效：重建 {rt_count} 条行情 WS、重连 {acc_count} 个已连接账户（未撤单/未平仓）"),
         );
     });
@@ -132,7 +132,7 @@ pub fn create_account(
         maker_fee_pct.unwrap_or(0.0),
         taker_fee_pct.unwrap_or(0.0),
     )?;
-    state.push_log("info", "account", format!("已添加账户：{}", view.label));
+    state.push_log("info", "账户", format!("已添加账户：{} · {}", venue_display_name(&view.exchange_id), view.label));
     Ok(view)
 }
 
@@ -166,16 +166,18 @@ pub fn update_account(
         maker_fee_pct,
         taker_fee_pct,
     )?;
-    state.push_log("info", "account", format!("已更新账户：{}", view.label));
+    state.push_log("info", "账户", format!("已更新账户：{} · {}", venue_display_name(&view.exchange_id), view.label));
     Ok(view)
 }
 
 #[tauri::command]
 pub async fn delete_account(state: State<'_, Arc<AppState>>, id: String) -> Result<(), String> {
+    // Resolve friendly display tag before deleting from storage.
+    let tag = state.account_display_tag(&id);
     // Delete in storage first so referenced accounts fail fast without disconnecting live sessions.
     state.storage.delete_account(&id)?;
     state.accounts.disconnect_account(&id).await;
-    state.push_log("info", "account", format!("已删除账户：{id}"));
+    state.push_log("info", "账户", format!("已删除账户：{tag}"));
     Ok(())
 }
 
@@ -189,11 +191,8 @@ pub async fn connect_account(
         .accounts
         .connect_account(id.clone(), exchange_id.clone(), &creds)
         .await?;
-    state.push_log(
-        "info",
-        "account",
-        format!("账户 {id}（{exchange_id}）已连接"),
-    );
+    let tag = state.account_display_tag(&id);
+    state.push_log("info", "账户", format!("{tag} 已连接"));
 
     if let Some(live) = state.accounts.get_live(&id) {
         return Ok(live);
@@ -218,8 +217,9 @@ pub async fn connect_account(
 
 #[tauri::command]
 pub async fn disconnect_account(state: State<'_, Arc<AppState>>, id: String) -> Result<(), String> {
+    let tag = state.account_display_tag(&id);
     state.accounts.disconnect_account(&id).await;
-    state.push_log("info", "account", format!("账户 {id} 已断开连接"));
+    state.push_log("info", "账户", format!("{tag} 已断开连接"));
     Ok(())
 }
 

@@ -301,6 +301,7 @@ impl OndoPerpsAdapter {
             let mut st = self.ws_state.lock().unwrap_or_else(|e| e.into_inner());
             let was_degraded = st.degraded;
             st.on_frame(Instant::now());
+            st.degraded = false;
             was_degraded
         };
         if recovered {

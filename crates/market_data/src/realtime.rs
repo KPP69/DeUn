@@ -279,6 +279,7 @@ pub struct RealtimeEngine {
     exchange_alive: Mutex<HashMap<String, Arc<AtomicI64>>>,
     dropped_exchanges: Mutex<HashSet<String>>,
     first_frame_notify: Mutex<HashMap<StreamKey, Arc<Notify>>>,
+    runtime_handle: RwLock<Option<tokio::runtime::Handle>>,
 }
 
 impl RealtimeEngine {
@@ -293,6 +294,25 @@ impl RealtimeEngine {
             exchange_alive: Mutex::new(HashMap::new()),
             dropped_exchanges: Mutex::new(HashSet::new()),
             first_frame_notify: Mutex::new(HashMap::new()),
+            runtime_handle: RwLock::new(None),
+        })
+    }
+
+    /// Bind a Tokio runtime handle used as fallback when callers invoke subscription
+    /// APIs from outside a Tokio context.
+    pub fn set_runtime_handle(&self, handle: tokio::runtime::Handle) {
+        *self
+            .runtime_handle
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = Some(handle);
+    }
+
+    fn resolve_runtime_handle(&self) -> Option<tokio::runtime::Handle> {
+        tokio::runtime::Handle::try_current().ok().or_else(|| {
+            self.runtime_handle
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
         })
     }
 
@@ -461,7 +481,7 @@ impl RealtimeEngine {
             let has_demand = reg.has_any_wanted_for(&ex);
             if has_demand {
                 if !reg.mux.contains_key(&ex)
-                    && let Ok(handle) = tokio::runtime::Handle::try_current()
+                    && let Some(handle) = self.resolve_runtime_handle()
                 {
                     let (tx, rx) = mpsc::unbounded_channel();
                     let engine = Arc::clone(self);
@@ -1097,5 +1117,29 @@ mod tests {
             .as_deref(),
             Some("BTC-USD")
         );
+    }
+
+    #[test]
+    fn realtime_engine_spawns_mux_via_injected_runtime_handle() {
+        let rt_tokio = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .expect("build tokio runtime");
+        let cat = Arc::new(MarketCatalog::new());
+        let engine = RealtimeEngine::new(cat);
+        engine.set_runtime_handle(rt_tokio.handle().clone());
+
+        // Call from a plain OS thread with NO Tokio reactor in TLS.
+        let eng_clone = Arc::clone(&engine);
+        std::thread::spawn(move || {
+            eng_clone.set_wanted(vec![("hyperliquid".into(), "BTC".into())]);
+        })
+        .join()
+        .expect("join thread");
+
+        assert_eq!(engine.active_exchange_count(), 1);
+        engine.set_wanted(vec![]);
+        assert_eq!(engine.active_exchange_count(), 0);
     }
 }

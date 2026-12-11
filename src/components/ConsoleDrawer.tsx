@@ -15,9 +15,19 @@ function levelDot(level: string): string {
   return "bg-ds-text-3";
 }
 
+function formatSource(source: string): string {
+  const s = source.trim();
+  if (s === "account") return "账户";
+  if (s === "market") return "行情";
+  if (s === "strategy" || s.startsWith("strategy:")) return "策略";
+  if (s === "proxy") return "代理";
+  if (s === "system") return "系统";
+  return s;
+}
+
 function formatLine(log: LogEntry): string {
   const tag = log.level === "error" ? "错误" : log.level === "warn" ? "警告" : "信息";
-  return `${fmtClock(log.ts)} [${tag}] ${log.source}: ${log.message}`;
+  return `${fmtClock(log.ts)} [${tag}] ${formatSource(log.source)}: ${log.message}`;
 }
 
 function Row({ log }: { log: LogEntry }) {
@@ -40,7 +50,7 @@ function Row({ log }: { log: LogEntry }) {
         <span className={`inline-block w-1.5 h-1.5 rounded-full ${levelDot(log.level)}`} />
         {log.level === "error" ? "错误" : log.level === "warn" ? "警告" : "信息"}
       </span>
-      <span className="shrink-0 text-ds-text-2">{log.source}</span>
+      <span className="shrink-0 text-ds-text-2">{formatSource(log.source)}</span>
       <span className="text-ds-text-1 break-words min-w-0 flex-1">{log.message}</span>
       <button
         type="button"

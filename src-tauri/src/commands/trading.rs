@@ -15,7 +15,7 @@ pub async fn place_order(
     let exchange_id = state
         .accounts
         .get_exchange_id(&input.account_id)
-        .ok_or_else(|| format!("账户未连接：{}", input.account_id))?;
+        .ok_or_else(|| format!("账户未连接：{}", state.account_display_tag(&input.account_id)))?;
 
     let req = OrderRequest {
         exchange_id,

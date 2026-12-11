@@ -134,11 +134,11 @@ pub fn get_catalog_status(state: State<'_, Arc<AppState>>) -> CatalogStatus {
 }
 
 #[tauri::command]
-pub fn set_stream_symbols(
+pub async fn set_stream_symbols(
     state: State<'_, Arc<AppState>>,
     keys: Vec<StreamKeyInput>,
     owner: Option<String>,
-) {
+) -> Result<(), String> {
     let mapped: Vec<(String, String)> = keys
         .into_iter()
         .map(|k| (k.exchange_id, k.symbol))
@@ -151,6 +151,7 @@ pub fn set_stream_symbols(
             state.realtime.set_wanted(mapped);
         }
     }
+    Ok(())
 }
 
 #[tauri::command]

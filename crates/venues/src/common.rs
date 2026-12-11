@@ -155,10 +155,12 @@ impl AccountWsState {
                 });
             }
         }
+        self.degraded = false;
     }
 
     pub fn on_disconnect(&mut self) {
         self.session = None;
+        self.degraded = true;
     }
 
     pub fn is_degraded_at(&self, now: Instant) -> bool {
@@ -437,15 +439,29 @@ mod tests {
     fn account_ws_state_tracks_degraded_and_zombie() {
         let mut st = AccountWsState::new(Duration::from_secs(10), Duration::from_secs(60));
         let t0 = Instant::now();
+        assert!(st.degraded);
         assert!(st.is_degraded_at(t0));
+
         st.on_connect(t0);
+        assert!(st.degraded, "awaiting first frame stays degraded");
+
+        let was_degraded_first = st.degraded;
         st.on_frame(t0 + Duration::from_secs(1));
-        st.degraded = false;
+        assert!(was_degraded_first, "first frame triggers recovery once");
+        assert!(!st.degraded);
         assert!(st.is_healthy());
-        assert!(!st.is_degraded_at(t0 + Duration::from_secs(10)));
-        assert!(st.is_degraded_at(t0 + Duration::from_secs(11)));
-        assert!(st.is_zombie_at(t0 + Duration::from_secs(61)));
+
+        let was_degraded_second = st.degraded;
+        st.on_frame(t0 + Duration::from_secs(2));
+        assert!(!was_degraded_second, "subsequent frames must not re-trigger recovery");
+        assert!(st.is_healthy());
+
+        assert!(!st.is_degraded_at(t0 + Duration::from_secs(11)));
+        assert!(st.is_degraded_at(t0 + Duration::from_secs(12)));
+        assert!(st.is_zombie_at(t0 + Duration::from_secs(62)));
+
         st.on_disconnect();
+        assert!(st.degraded);
         assert!(!st.is_healthy());
     }
 

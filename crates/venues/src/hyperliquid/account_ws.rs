@@ -263,9 +263,9 @@ impl HyperliquidAdapter {
 
     fn note_ws_frame(&self) {
         let mut st = self.ws_state.lock().unwrap_or_else(|e| e.into_inner());
+        let was_degraded = st.degraded;
         st.on_frame(Instant::now());
-        if st.degraded {
-            st.degraded = false;
+        if was_degraded {
             drop(st);
             let _ = self.events_tx.send(PrivateEvent::ConnectionStateChanged {
                 account_id: self.account_id.clone(),

@@ -74,7 +74,7 @@ impl RateGuard {
         }
         if q.len() + orders_needed > open_budget {
             return Err(format!(
-                "账户 {account_id} 触发开仓频控（60s 内已发 {}/{open_budget} 笔，保留 15% 额度给平仓与救援）",
+                "账户触发开仓频控（60s 内已发 {}/{open_budget} 笔，保留 15% 额度给平仓与救援）",
                 q.len()
             ));
         }
@@ -201,22 +201,35 @@ impl SpreadCooldownGuard {
         now_ms: i64,
     ) -> Option<String> {
         let g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        fn venue_label(ex: &str) -> &str {
+            match ex {
+                "hyperliquid" => "Hyperliquid",
+                "entropy" => "Entropy",
+                "lighter" => "Lighter",
+                "lighter_robinhood" => "RH Lighter",
+                "arcus" => "Arcus",
+                "ondoperps" => "Ondo Perps",
+                other => other,
+            }
+        }
         for ex in [exchange_a, exchange_b] {
             if let Some(&until) = g.exchange_until.get(ex)
                 && until > now_ms
             {
                 return Some(format!(
-                    "交易所 {ex} 限频暂停中（剩余 {:.1}s）",
+                    "{} 限频暂停中（剩余 {:.1}s）",
+                    venue_label(ex),
                     (until - now_ms) as f64 / 1000.0
                 ));
             }
         }
-        for acc in [account_a, account_b] {
+        for (acc, leg_label, ex) in [(account_a, "A 腿", exchange_a), (account_b, "B 腿", exchange_b)] {
             if let Some(&until) = g.account_until.get(acc)
                 && until > now_ms
             {
                 return Some(format!(
-                    "账户 {acc} 保证金不足暂停中（剩余 {:.1}s）",
+                    "{leg_label}（{}）保证金不足暂停中（剩余 {:.1}s）",
+                    venue_label(ex),
                     (until - now_ms) as f64 / 1000.0
                 ));
             }

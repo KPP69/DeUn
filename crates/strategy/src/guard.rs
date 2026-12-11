@@ -48,6 +48,18 @@ pub fn check_strategy_account_conflict(
     Ok(())
 }
 
+fn venue_label(exchange_id: &str) -> &str {
+    match exchange_id {
+        "hyperliquid" => "Hyperliquid",
+        "entropy" => "Entropy",
+        "lighter" => "Lighter",
+        "lighter_robinhood" => "RH Lighter",
+        "arcus" => "Arcus",
+        "ondoperps" => "Ondo Perps",
+        other => other,
+    }
+}
+
 /// Verify both legs are connected, 账户 WS is not degraded, and neither leg has
 /// an `Unresolved` order blocking new opens.
 pub fn check_account_health(
@@ -58,19 +70,19 @@ pub fn check_account_health(
     require_healthy_ws: bool,
 ) -> Result<(), String> {
     for (leg, label) in [(leg_a, "A 腿"), (leg_b, "B 腿")] {
+        let venue = venue_label(&leg.exchange_id);
         if accounts.get_venue(&leg.account_id).is_none() {
-            return Err(format!("{label}账户未连接：{}", leg.account_id));
+            return Err(format!("{label}（{venue}）账户未连接"));
         }
         if require_healthy_ws && accounts.is_ws_degraded(&leg.account_id) {
             return Err(format!(
-                "{label}账户 WS 已降级（{}），暂停开仓等待恢复",
-                leg.account_id
+                "{label}（{venue}）账户 WS 已降级，暂停开仓等待恢复"
             ));
         }
         if orders.has_unresolved_for(&leg.account_id, &leg.symbol) {
             return Err(format!(
-                "{label}存在未确认订单（{} / {}），等待对账完成",
-                leg.account_id, leg.symbol
+                "{label}（{venue} / {}）存在未确认订单，等待对账完成",
+                leg.symbol
             ));
         }
     }
@@ -88,13 +100,14 @@ pub fn check_book_freshness(
 ) -> Result<(), String> {
     for (leg, label) in [(leg_a, "A 腿"), (leg_b, "B 腿")] {
         let key = (leg.exchange_id.clone(), leg.symbol.clone());
+        let venue = venue_label(&leg.exchange_id);
         let Some(eff_ts) = realtime.effective_book_ts(&key) else {
-            return Err(format!("{label}盘口尚未就绪（{}:{}）", leg.exchange_id, leg.symbol));
+            return Err(format!("{label}盘口尚未就绪（{venue} {}）", leg.symbol));
         };
         if now_ms.saturating_sub(eff_ts) > BOOK_STALE_MS {
             return Err(format!(
-                "{label}盘口已过期超过 10 秒（{}:{}）",
-                leg.exchange_id, leg.symbol
+                "{label}盘口已过期超过 10 秒（{venue} {}）",
+                leg.symbol
             ));
         }
     }

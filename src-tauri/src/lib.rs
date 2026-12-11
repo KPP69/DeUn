@@ -112,13 +112,16 @@ pub fn run() {
             let handle = app.handle().clone();
             let boot_state = setup_state.clone();
             tauri::async_runtime::spawn(async move {
+                boot_state
+                    .realtime
+                    .set_runtime_handle(tokio::runtime::Handle::current());
                 bridge::spawn_bridges(handle, boot_state.clone());
 
                 let started = boot_state.strategies.start_enabled_strategies();
                 if started > 0 {
                     boot_state.push_log(
                         "info",
-                        "strategy",
+                        "策略",
                         format!("已恢复启动 {started} 个启用中的策略"),
                     );
                 }

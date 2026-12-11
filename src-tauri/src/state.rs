@@ -23,6 +23,58 @@ use crate::storage::Storage;
 const MAX_LOGS: usize = 200;
 const MAX_FILLS: usize = 500;
 
+/// Map internal lowercase `exchange_id` to its canonical display name.
+pub fn venue_display_name(exchange_id: &str) -> &'static str {
+    match exchange_id {
+        "hyperliquid" => "Hyperliquid",
+        "entropy" => "Entropy",
+        "lighter" => "Lighter",
+        "lighter_robinhood" => "RH Lighter",
+        "arcus" => "Arcus",
+        "ondoperps" => "Ondo Perps",
+        _ => "未知交易所",
+    }
+}
+
+/// Map internal account WS connection status words to concise Chinese labels.
+pub fn ws_status_zh(status: &str) -> &'static str {
+    match status {
+        "connected" => "已连接",
+        "reconnecting" => "重连中",
+        "degraded" => "已降级",
+        "disconnected" => "已断开",
+        "connecting" => "连接中",
+        "error" => "异常",
+        _ => "状态更新",
+    }
+}
+
+/// Normalize log source tags to clean Chinese category labels.
+pub fn normalize_log_source(source: &str) -> String {
+    let s = source.trim();
+    if s == "account" {
+        "账户".to_string()
+    } else if s == "market" {
+        "行情".to_string()
+    } else if s == "strategy" || s.starts_with("strategy:") {
+        "策略".to_string()
+    } else if s == "proxy" {
+        "代理".to_string()
+    } else if s == "system" {
+        "系统".to_string()
+    } else {
+        s.to_string()
+    }
+}
+
+fn short_id(id: &str) -> &str {
+    if id.len() > 8 {
+        &id[..8]
+    } else {
+        id
+    }
+}
+
 /// One log entry pushed to the frontend console drawer (`app://log`).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -136,10 +188,46 @@ impl AppState {
         }))
     }
 
+    /// Resolve a user-friendly account label (`"<交易所显示名> · <账户名称>"`),
+    /// falling back to a short ID only if the account cannot be found.
+    pub fn account_display_tag(&self, account_id: &str) -> String {
+        if let Ok(rows) = self.storage.list_accounts()
+            && let Some(acc) = rows.into_iter().find(|a| a.id == account_id)
+        {
+            return format!("{} · {}", venue_display_name(&acc.exchange_id), acc.label);
+        }
+        if let Some(ex) = self.accounts.get_exchange_id(account_id) {
+            return format!("{} · {}", venue_display_name(&ex), short_id(account_id));
+        }
+        short_id(account_id).to_string()
+    }
+
+    /// Resolve a user-friendly strategy label (`"<交易所A>/<交易所B> · <标的或自动选币>"`),
+    /// never exposing raw `strat-...` internal IDs.
+    pub fn strategy_display_tag(&self, strategy_id: &str) -> String {
+        if let Some(view) = self.strategies.get_view(strategy_id) {
+            let inst = view.instance;
+            let ex_a = venue_display_name(&inst.leg_a.exchange_id);
+            let ex_b = venue_display_name(&inst.leg_b.exchange_id);
+            let sym = if inst.mode == "auto" {
+                inst.active_symbol
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or("自动选币")
+            } else if !inst.leg_a.symbol.trim().is_empty() {
+                inst.leg_a.symbol.as_str()
+            } else {
+                "价差策略"
+            };
+            return format!("{ex_a}/{ex_b} · {sym}");
+        }
+        short_id(strategy_id).to_string()
+    }
+
     pub fn push_log(&self, level: &str, source: &str, message: impl Into<String>) {
         let entry = LogEntry {
             level: level.to_string(),
-            source: source.to_string(),
+            source: normalize_log_source(source),
             message: message.into(),
             ts: now_ms(),
         };
@@ -181,5 +269,111 @@ impl AppState {
             .iter()
             .cloned()
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use deun_core::LegRef;
+    use deun_strategy::{SpreadParams, StrategyInstance};
+
+    #[test]
+    fn display_tags_and_source_normalization_are_user_friendly() {
+        assert_eq!(venue_display_name("hyperliquid"), "Hyperliquid");
+        assert_eq!(venue_display_name("entropy"), "Entropy");
+        assert_eq!(venue_display_name("lighter"), "Lighter");
+        assert_eq!(venue_display_name("lighter_robinhood"), "RH Lighter");
+        assert_eq!(venue_display_name("arcus"), "Arcus");
+        assert_eq!(venue_display_name("ondoperps"), "Ondo Perps");
+
+        assert_eq!(ws_status_zh("connected"), "已连接");
+        assert_eq!(ws_status_zh("reconnecting"), "重连中");
+        assert_eq!(ws_status_zh("degraded"), "已降级");
+        assert_eq!(ws_status_zh("disconnected"), "已断开");
+
+        assert_eq!(normalize_log_source("account"), "账户");
+        assert_eq!(normalize_log_source("market"), "行情");
+        assert_eq!(normalize_log_source("strategy"), "策略");
+        assert_eq!(normalize_log_source("strategy:strat-123"), "策略");
+        assert_eq!(normalize_log_source("proxy"), "代理");
+        assert_eq!(normalize_log_source("system"), "系统");
+
+        let dir =
+            std::env::temp_dir().join(format!("deun-state-tags-test-{}", uuid::Uuid::new_v4()));
+        let state = AppState::init(dir.clone(), false).expect("init AppState");
+
+        let acc_id = "11111111-2222-3333-4444-555555555555".to_string();
+        state
+            .storage
+            .create_account(
+                acc_id.clone(),
+                "T".into(),
+                "ondoperps".into(),
+                "***".into(),
+                &serde_json::json!({"keyId": "k", "secret": "s"}),
+                0.0,
+                0.0,
+            )
+            .expect("create account");
+        assert_eq!(state.account_display_tag(&acc_id), "Ondo Perps · T");
+        assert_eq!(
+            state.account_display_tag("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"),
+            "aaaaaaaa"
+        );
+
+        state.strategies.hydrate_instances(vec![
+            StrategyInstance {
+                id: "strat-1765000001".into(),
+                kind: "spread".into(),
+                mode: "manual".into(),
+                active_symbol: None,
+                leg_a: LegRef {
+                    account_id: acc_id.clone(),
+                    exchange_id: "ondoperps".into(),
+                    symbol: "NVDA".into(),
+                },
+                leg_b: LegRef {
+                    account_id: "acc-b".into(),
+                    exchange_id: "lighter_robinhood".into(),
+                    symbol: "NVDA".into(),
+                },
+                params: SpreadParams::default(),
+                enabled: false,
+                record_only: false,
+                created_at: 1,
+            },
+            StrategyInstance {
+                id: "strat-1765000002".into(),
+                kind: "spread".into(),
+                mode: "auto".into(),
+                active_symbol: None,
+                leg_a: LegRef {
+                    account_id: "acc-c".into(),
+                    exchange_id: "hyperliquid".into(),
+                    symbol: "".into(),
+                },
+                leg_b: LegRef {
+                    account_id: "acc-d".into(),
+                    exchange_id: "lighter".into(),
+                    symbol: "".into(),
+                },
+                params: SpreadParams::default(),
+                enabled: false,
+                record_only: false,
+                created_at: 2,
+            },
+        ]);
+
+        assert_eq!(
+            state.strategy_display_tag("strat-1765000001"),
+            "Ondo Perps/RH Lighter · NVDA"
+        );
+        assert_eq!(
+            state.strategy_display_tag("strat-1765000002"),
+            "Hyperliquid/Lighter · 自动选币"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
