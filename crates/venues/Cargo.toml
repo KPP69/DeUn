@@ -19,6 +19,7 @@ num-bigint.workspace = true
 poseidon-hash.workspace = true
 rand.workspace = true
 reqwest.workspace = true
+ring.workspace = true
 rust_decimal.workspace = true
 rustls.workspace = true
 serde.workspace = true

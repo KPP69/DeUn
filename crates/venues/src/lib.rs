@@ -9,6 +9,7 @@ use std::sync::Arc;
 use deun_core::{PrivateEvent, PrivateVenue, PublicVenue, VenueSchema};
 use tokio::sync::mpsc;
 
+pub mod arcus;
 pub mod common;
 pub mod hyperliquid;
 pub mod lighter;
@@ -28,11 +29,12 @@ pub struct PrivateVenueConfig {
 
 /// Return all registered public venues.
 pub fn all_public_venues() -> &'static [&'static dyn PublicVenue] {
-    static ALL: [&'static dyn PublicVenue; 4] = [
+    static ALL: [&'static dyn PublicVenue; 5] = [
         &hyperliquid::HYPERLIQUID,
         &hyperliquid::ENTROPY,
         &lighter::LIGHTER,
         &lighter::LIGHTER_ROBINHOOD,
+        &arcus::ARCUS,
     ];
     &ALL
 }
@@ -58,6 +60,7 @@ pub fn build_private_venue(
         "entropy" => hyperliquid::ENTROPY.build_private(creds, cfg),
         "lighter" => lighter::LIGHTER.build_private(creds, cfg),
         "lighter_robinhood" => lighter::LIGHTER_ROBINHOOD.build_private(creds, cfg),
+        "arcus" => arcus::ARCUS.build_private(creds, cfg),
         _ => Err(format!("未知或尚未注册的交易所：{exchange_id}")),
     }
 }
@@ -67,9 +70,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn registry_exposes_hyperliquid_entropy_and_lighter_schemas() {
+    fn registry_exposes_all_registered_venue_schemas() {
         let schemas = venue_schemas();
-        assert_eq!(schemas.len(), 4);
+        assert_eq!(schemas.len(), 5);
         assert_eq!(schemas[0].id, "hyperliquid");
         assert_eq!(schemas[0].capabilities.max_orders_per_min, Some(120));
         assert_eq!(schemas[1].id, "entropy");
@@ -79,5 +82,7 @@ mod tests {
         assert!(schemas[2].capabilities.ws_trading);
         assert_eq!(schemas[3].id, "lighter_robinhood");
         assert_eq!(schemas[3].name, "RH Lighter");
+        assert_eq!(schemas[4].id, "arcus");
+        assert!(schemas[4].capabilities.ws_trading);
     }
 }

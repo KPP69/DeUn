@@ -22,6 +22,7 @@ num-bigint = "0.4"
 poseidon-hash = "=0.1.4"
 rand = "0.8"
 reqwest = { version = "0.12", default-features = false, features = ["json", "http2", "rustls-tls-webpki-roots-no-provider"] }
+ring = "0.17"
 rust_decimal = "1"
 rustls = { version = "0.23", default-features = false, features = ["std", "tls12", "ring", "logging"] }
 serde = { version = "1", features = ["derive"] }
