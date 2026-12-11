@@ -38,7 +38,7 @@ pub struct Order {
 }
 
 /// Canonical order lifecycle status. Serialized as `snake_case` to match
-/// the DeSSS v1 frontend contract.
+/// the DeUn frontend IPC contract.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum OrderStatus {

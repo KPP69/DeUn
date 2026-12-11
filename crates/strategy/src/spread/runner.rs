@@ -123,6 +123,77 @@ fn resolve_leg_leverages(
     }
 }
 
+/// Returns `true` when Auto-mode pool ranking should be recomputed (throttled to
+/// `POOL_SYNC_INTERVAL_MS`, or immediately if no symbol is active or the active
+/// symbol just entered cooldown).
+pub fn should_recompute_auto_rank(
+    last_rank_ms: i64,
+    now_ms: i64,
+    current_active: Option<&str>,
+    active_in_cooldown: bool,
+) -> bool {
+    last_rank_ms == 0
+        || now_ms.saturating_sub(last_rank_ms) >= POOL_SYNC_INTERVAL_MS
+        || current_active.is_none_or(|s| s.trim().is_empty())
+        || active_in_cooldown
+}
+
+/// Attribute leverage alignment failures strictly to the failing leg (`leg_a` or `leg_b`).
+///
+/// Returns `Some((any_tiered_cooldown, error_summary))` when at least one leg failed.
+#[allow(clippy::too_many_arguments)]
+pub fn handle_leverage_errors(
+    cooldown_guard: &SpreadCooldownGuard,
+    strategy_id: &str,
+    leg_a: &LegRef,
+    leg_b: &LegRef,
+    base_symbol: &str,
+    err_a: Option<&str>,
+    err_b: Option<&str>,
+    is_auto: bool,
+    now_ms: i64,
+) -> Option<(bool, String)> {
+    let mut parts = Vec::new();
+    let mut any_tiered = false;
+
+    if let Some(ea) = err_a {
+        let kind = cooldown_guard.handle_rejection(
+            strategy_id,
+            &leg_a.exchange_id,
+            &leg_a.account_id,
+            base_symbol,
+            ea,
+            is_auto,
+            now_ms,
+        );
+        if kind != RejectionKind::Fatal {
+            any_tiered = true;
+        }
+        parts.push(format!("A 腿({}): {ea}", leg_a.exchange_id));
+    }
+    if let Some(eb) = err_b {
+        let kind = cooldown_guard.handle_rejection(
+            strategy_id,
+            &leg_b.exchange_id,
+            &leg_b.account_id,
+            base_symbol,
+            eb,
+            is_auto,
+            now_ms,
+        );
+        if kind != RejectionKind::Fatal {
+            any_tiered = true;
+        }
+        parts.push(format!("B 腿({}): {eb}", leg_b.exchange_id));
+    }
+
+    if parts.is_empty() {
+        None
+    } else {
+        Some((any_tiered, parts.join("；")))
+    }
+}
+
 /// Main async loop for a `"spread"` strategy instance.
 pub(crate) async fn run_spread_loop(ctx: SpreadLoopCtx) {
     let owner = format!("strategy:{}", ctx.id);
@@ -133,6 +204,7 @@ pub(crate) async fn run_spread_loop(ctx: SpreadLoopCtx) {
     // Low-frequency Auto pool cache (refreshed every POOL_SYNC_INTERVAL_MS).
     let mut cached_candidates: Vec<CommonSymbolRank> = Vec::new();
     let mut last_pool_sync_ms: i64 = 0;
+    let mut last_rank_ms: i64 = 0;
     let mut last_selected_base: Option<String> = None;
     let mut prewarmed_pairs: HashSet<(String, String)> = HashSet::new();
 
@@ -247,8 +319,19 @@ pub(crate) async fn run_spread_loop(ctx: SpreadLoopCtx) {
                 false
             };
 
-            // Only recompute ranking on the low-frequency cadence (or if we have no active selection yet).
-            let chosen_base = if has_open_pos_or_round {
+            // Only recompute ranking on the low-frequency cadence (20s), when no active
+            // symbol exists yet, or when the current active symbol just entered cooldown.
+            let active_in_cooldown = current_active
+                .as_deref()
+                .is_some_and(|sym| ctx.cooldown_guard.is_symbol_cooled_down(&ctx.id, sym, now));
+            let chosen_base = if has_open_pos_or_round
+                || !should_recompute_auto_rank(
+                    last_rank_ms,
+                    now,
+                    current_active.as_deref(),
+                    active_in_cooldown,
+                )
+            {
                 current_active.clone()
             } else {
                 let analysis = ctx.auto_pool.analyze_pool(
@@ -259,6 +342,7 @@ pub(crate) async fn run_spread_loop(ctx: SpreadLoopCtx) {
                     inst.params.auto_min_upper_bps,
                     inst.params.auto_min_lower_bps,
                 );
+                last_rank_ms = now;
                 let picked = select_active_symbol(
                     current_active.as_deref(),
                     false,
@@ -512,27 +596,29 @@ pub(crate) async fn run_spread_loop(ctx: SpreadLoopCtx) {
                 ctx.execution
                     .ensure_leverage(&leg_b.account_id, &leg_b.symbol, target_lev_b.round().max(1.0) as u32)
             );
-            if let Err(e) = lev_res_a.and(lev_res_b) {
-                let err_str = e.to_string();
-                let kind = ctx.cooldown_guard.handle_rejection(
-                    &ctx.id,
-                    &leg_a.exchange_id,
-                    &leg_a.account_id,
-                    &base_symbol,
-                    &err_str,
-                    is_auto,
-                    now_ms(),
-                );
-                if kind == RejectionKind::Fatal {
+            let err_a = lev_res_a.err().map(|e| e.to_string());
+            let err_b = lev_res_b.err().map(|e| e.to_string());
+            if let Some((any_tiered, err_summary)) = handle_leverage_errors(
+                &ctx.cooldown_guard,
+                &ctx.id,
+                &leg_a,
+                &leg_b,
+                &base_symbol,
+                err_a.as_deref(),
+                err_b.as_deref(),
+                is_auto,
+                now_ms(),
+            ) {
+                if any_tiered {
+                    update_runtime_phase(&ctx, now_ms(), "cooldown", Some(err_summary), None);
+                } else {
                     update_runtime_phase(
                         &ctx,
                         now_ms(),
                         "watching",
-                        Some(format!("杠杆对齐失败（已跳过本轮）：{err_str}")),
-                        Some(err_str),
+                        Some(format!("杠杆对齐失败（已跳过本轮）：{err_summary}")),
+                        Some(err_summary),
                     );
-                } else {
-                    update_runtime_phase(&ctx, now_ms(), "cooldown", Some(err_str), None);
                 }
                 continue;
             }
@@ -875,4 +961,98 @@ fn record_execution_failure(ctx: &SpreadLoopCtx, now: i64, err: String, max_fail
     let _ = ctx
         .events_tx
         .send(StrategyEvent::ViewUpdated(Box::new(view)));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn auto_rank_throttle_skips_recompute_within_interval_and_triggers_on_cooldown() {
+        let t0 = 1_000_000;
+        // First tick (last_rank_ms == 0) always computes.
+        assert!(should_recompute_auto_rank(0, t0, None, false));
+        // Within POOL_SYNC_INTERVAL_MS with an active healthy symbol -> reuse cached selection.
+        assert!(!should_recompute_auto_rank(
+            t0,
+            t0 + POOL_SYNC_INTERVAL_MS - 100,
+            Some("BTC"),
+            false
+        ));
+        // Active symbol just entered cooldown -> recompute immediately.
+        assert!(should_recompute_auto_rank(
+            t0,
+            t0 + 100,
+            Some("BTC"),
+            true
+        ));
+        // No active symbol yet -> recompute immediately.
+        assert!(should_recompute_auto_rank(t0, t0 + 100, None, false));
+        // Interval elapsed -> recompute.
+        assert!(should_recompute_auto_rank(
+            t0,
+            t0 + POOL_SYNC_INTERVAL_MS,
+            Some("BTC"),
+            false
+        ));
+    }
+
+    #[test]
+    fn leverage_error_attribution_cools_down_only_failing_leg() {
+        let guard = SpreadCooldownGuard::new();
+        let leg_a = LegRef {
+            account_id: "acc-a".into(),
+            exchange_id: "hyperliquid".into(),
+            symbol: "BTC".into(),
+        };
+        let leg_b = LegRef {
+            account_id: "acc-b".into(),
+            exchange_id: "lighter".into(),
+            symbol: "BTC".into(),
+        };
+        let now = 5_000_000;
+
+        // Only B leg hits 429 -> lighter paused, hyperliquid NOT paused.
+        let out = handle_leverage_errors(
+            &guard,
+            "s-1",
+            &leg_a,
+            &leg_b,
+            "BTC",
+            None,
+            Some("HTTP 429 Too Many Requests"),
+            false,
+            now,
+        );
+        let (tiered, msg) = out.expect("error summary");
+        assert!(tiered);
+        assert!(msg.contains("lighter"));
+        assert!(guard
+            .active_pause_reason("s-other", "hyperliquid", "arcus", "acc-a", "acc-c", now + 1000)
+            .is_none());
+        assert!(guard
+            .active_pause_reason("s-other", "lighter", "arcus", "acc-c", "acc-d", now + 1000)
+            .is_some());
+
+        // Only B leg hits insufficient margin -> acc-b paused, acc-a NOT paused.
+        let guard2 = SpreadCooldownGuard::new();
+        let out2 = handle_leverage_errors(
+            &guard2,
+            "s-2",
+            &leg_a,
+            &leg_b,
+            "BTC",
+            None,
+            Some("PerpMargin: insufficient margin"),
+            false,
+            now,
+        );
+        assert!(out2.expect("margin error").0);
+        assert!(guard2
+            .active_pause_reason("s-other", "hyperliquid", "arcus", "acc-a", "acc-c", now + 1000)
+            .is_none());
+        assert!(guard2
+            .active_pause_reason("s-other", "hyperliquid", "arcus", "acc-b", "acc-c", now + 1000)
+            .is_some());
+    }
 }

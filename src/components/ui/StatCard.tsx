@@ -34,13 +34,13 @@ export default function StatCard({
         : "";
   return (
     <div
-      className={`bg-ds-panel border border-ds-line rounded-ds-md shadow-ds-card flex flex-col items-start text-left ${accentBorder} ${
+      className={`bg-ds-panel border border-ds-line hover:border-ds-line-strong/90 transition-colors duration-ds-fast rounded-ds-md shadow-ds-card flex flex-col items-start text-left ${accentBorder} ${
         compact ? "px-3 py-2" : "px-4 py-3"
       }`}
     >
-      <div className="text-xs text-ds-text-2">{title}</div>
+      <div className="text-xs text-ds-text-2 tracking-[0.01em]">{title}</div>
       <div
-        className={`num font-semibold tracking-tight mt-1 ${
+        className={`num font-semibold tracking-tight leading-snug mt-1 ${
           compact ? "text-[17px]" : "text-xl"
         } ${valueColor}`}
       >
@@ -51,7 +51,7 @@ export default function StatCard({
           {change.text}
         </div>
       )}
-      {sub && <div className="text-xs text-ds-text-3 mt-1">{sub}</div>}
+      {sub && <div className="num text-xs text-ds-text-3 mt-1">{sub}</div>}
     </div>
   );
 }

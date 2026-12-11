@@ -154,7 +154,7 @@ impl StrategyManager {
             .remove(strategy_id);
     }
 
-    /// Hydrate persisted strategies on startup, pruning any legacy `"spread_instant"` records.
+    /// Hydrate persisted strategies on startup, pruning any unsupported strategy types.
     ///
     /// **P0-1 invariant**: ONLY loads strategy configs into memory and NEVER calls
     /// `tokio::spawn`, so it is safe to call on a non-Tokio main thread during app init.

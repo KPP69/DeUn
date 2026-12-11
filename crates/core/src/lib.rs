@@ -3,7 +3,7 @@
 //! and standard venue traits.
 //!
 //! All wire DTOs preserve 100% JSON compatibility (`camelCase` struct fields,
-//! `snake_case` [`OrderStatus`]) with the DeSSS v1 frontend.
+//! `snake_case` [`OrderStatus`]) with the DeUn desktop frontend.
 
 pub mod account;
 pub mod book;

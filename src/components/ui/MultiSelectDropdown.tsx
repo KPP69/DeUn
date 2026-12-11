@@ -116,10 +116,12 @@ export default function MultiSelectDropdown({
             ? "bg-ds-bg-disabled border-ds-line text-ds-text-disabled cursor-not-allowed"
             : error
               ? "bg-ds-panel-2 border-ds-down text-ds-text-1 active:bg-ds-active"
-              : "bg-ds-panel-2 border-ds-control-line text-ds-text-1 hover:border-ds-text-3 active:bg-ds-active"
+              : open
+                ? "bg-ds-panel border-ds-accent text-ds-text-1"
+                : "bg-ds-panel-2 border-ds-control-line text-ds-text-1 hover:border-ds-text-3/85 active:bg-ds-active"
         }`}
       >
-        <span className="truncate whitespace-nowrap">
+        <span className="num truncate whitespace-nowrap">
           {label} ({values.length}/{options.length})
         </span>
         {!disabled && (
@@ -178,9 +180,9 @@ export default function MultiSelectDropdown({
                   onClick={() => toggle(o.value)}
                   className={`w-full text-left flex items-center gap-2 px-3 py-1.5 cursor-pointer text-[13px] text-ds-text-1 transition-colors duration-ds-fast ${
                     i === highlight
-                      ? "bg-ds-hover"
+                      ? "bg-ds-hover-strong"
                       : isChecked
-                        ? "bg-ds-accent-soft/10"
+                        ? "bg-ds-accent-soft/14"
                         : ""
                   }`}
                 >
@@ -188,8 +190,8 @@ export default function MultiSelectDropdown({
                     aria-hidden="true"
                     className={`w-4 h-4 shrink-0 rounded-ds-xs border flex items-center justify-center transition-colors duration-ds-fast ${
                       isChecked
-                        ? "bg-ds-accent border-ds-accent text-white"
-                        : "bg-ds-surface-1 border-ds-line-strong"
+                        ? "bg-ds-accent border-ds-accent text-ds-accent-contrast"
+                        : "bg-ds-panel border-ds-control-line"
                     }`}
                   >
                     {isChecked && (

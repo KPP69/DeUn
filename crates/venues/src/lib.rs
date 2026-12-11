@@ -21,7 +21,7 @@ pub mod transport;
 pub type PrivateEventTx = mpsc::UnboundedSender<PrivateEvent>;
 
 /// Factory context passed when instantiating a connected [`PrivateVenue`].
-/// Replaces DeSSS v1's upward-coupled `VenueCtx`.
+/// Passed to each private venue driver so it emits typed outbound events.
 #[derive(Clone)]
 pub struct PrivateVenueConfig {
     pub account_id: String,

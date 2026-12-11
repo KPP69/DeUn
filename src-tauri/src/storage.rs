@@ -34,7 +34,7 @@ use zeroize::Zeroizing;
 pub const PREMIUM_RETENTION_MS: i64 = 90 * 86_400_000;
 const WRITE_QUEUE_CAPACITY: usize = 2048;
 
-/// Public account metadata returned to the v1 frontend (never contains secrets).
+/// Public account metadata returned to the frontend (never contains secrets).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AccountView {

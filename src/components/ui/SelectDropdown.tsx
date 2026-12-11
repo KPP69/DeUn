@@ -152,7 +152,9 @@ export default function SelectDropdown({
             ? "bg-ds-bg-disabled border-ds-line text-ds-text-disabled cursor-not-allowed"
             : error
               ? "bg-ds-panel-2 border-ds-down text-ds-text-1 active:bg-ds-active"
-              : "bg-ds-panel-2 border-ds-control-line text-ds-text-1 hover:border-ds-text-3 active:bg-ds-active"
+              : open
+                ? "bg-ds-panel border-ds-accent text-ds-text-1"
+                : "bg-ds-panel-2 border-ds-control-line text-ds-text-1 hover:border-ds-text-3/85 active:bg-ds-active"
         }`}
       >
         <span className={`truncate ${selected ? "" : "text-ds-text-3"}`}>
@@ -219,13 +221,13 @@ export default function SelectDropdown({
                       onChange(o.value);
                       close();
                     }}
-                    className={`block w-full text-left px-3 py-1.5 text-[13px] text-ds-text-1 transition-colors duration-ds-fast ${
+                    className={`block w-full text-left px-3 py-1.5 text-[13px] transition-colors duration-ds-fast ${
                       i === highlight
-                        ? "bg-ds-hover"
+                        ? "bg-ds-hover-strong"
                         : o.value === value
-                          ? "bg-ds-accent-soft/10"
+                          ? "bg-ds-accent-soft/14"
                           : ""
-                    } ${o.value === value ? "font-medium" : ""}`}
+                    } ${o.value === value ? "font-medium text-ds-accent" : "text-ds-text-1"}`}
                   >
                     {o.label}
                   </button>

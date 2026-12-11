@@ -78,7 +78,7 @@ pub fn check_number_bounds(value: i64, field: &CredentialField) -> Option<Number
     None
 }
 
-/// Wire shape of a [`CredentialField`] sent to the v1 frontend account form.
+/// Wire shape of a [`CredentialField`] sent to the frontend account form.
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct VenueSchemaField {
@@ -118,7 +118,7 @@ impl From<&CredentialField> for VenueSchemaField {
     }
 }
 
-/// Wire shape of one venue's account-form schema sent to the v1 frontend.
+/// Wire shape of one venue's account-form schema sent to the frontend.
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct VenueSchema {
@@ -160,7 +160,7 @@ mod tests {
     }
 
     #[test]
-    fn venue_capabilities_omits_none_rate_limit_for_v1_compat() {
+    fn venue_capabilities_omits_none_rate_limit_field() {
         let cap = VenueCapabilities {
             trading: true,
             ..Default::default()

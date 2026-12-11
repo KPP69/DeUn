@@ -84,7 +84,7 @@ export default function DataTable({
             tabIndex={interactive ? 0 : undefined}
             onClick={onRowClick ? () => onRowClick(absIndex) : undefined}
             onKeyDown={onRowKeyDown ? (e) => onRowKeyDown(absIndex, e) : undefined}
-            className={`h-9 border-t border-ds-line hover:bg-ds-hover transition-colors ${
+            className={`h-9 border-t border-ds-line/85 hover:bg-ds-hover transition-colors duration-ds-fast ${
               interactive
                 ? "cursor-pointer active:bg-ds-active focus-visible:bg-ds-hover focus-visible:outline-none"
                 : ""
@@ -93,7 +93,7 @@ export default function DataTable({
             {cells.map((cell, j) => (
               <td
                 key={j}
-                className="text-left px-2.5 py-2 text-[13px] text-ds-text-1 overflow-hidden"
+                className="num text-left px-2.5 py-2 text-[13px] text-ds-text-1 overflow-hidden"
               >
                 {cell}
               </td>
@@ -167,12 +167,14 @@ export default function DataTable({
           </colgroup>
         )}
         <thead>
-          <tr className="border-b border-ds-line bg-ds-panel-2/60">
+          <tr className="border-b border-ds-line-strong/80 bg-ds-panel-2/85">
             {headers.map((h, i) => (
               <th
                 key={i}
-                className={`text-left font-medium text-ds-text-3 whitespace-nowrap px-2.5 py-2 text-xs ${
-                  virtualized ? "sticky top-0 bg-ds-panel-2 z-ds-sticky" : ""
+                className={`text-left font-medium text-ds-text-2 whitespace-nowrap px-2.5 py-2 text-xs tracking-[0.01em] ${
+                  virtualized
+                    ? "sticky top-0 bg-ds-panel-2 z-ds-sticky shadow-[inset_0_-1px_0_rgb(var(--ds-line-strong))]"
+                    : ""
                 }`}
               >
                 {h}
@@ -193,7 +195,7 @@ export default function DataTable({
             </tr>
           )}
           {isEmpty && (
-            <tr className="border-t border-ds-line">
+            <tr className="border-t border-ds-line/85">
               <td colSpan={headers.length} className="py-10 px-4 text-center text-[13px] text-ds-text-3">
                 {emptyText ?? "暂无数据"}
               </td>
@@ -206,5 +208,5 @@ export default function DataTable({
 }
 
 export const trCls =
-  "h-9 border-t border-ds-line hover:bg-ds-hover active:bg-ds-active focus-visible:bg-ds-hover focus-visible:outline-none transition-colors";
-export const tdClsCompact = "text-left px-2.5 py-2 text-[13px] text-ds-text-1";
+  "h-9 border-t border-ds-line/85 hover:bg-ds-hover active:bg-ds-active focus-visible:bg-ds-hover focus-visible:outline-none transition-colors duration-ds-fast";
+export const tdClsCompact = "num text-left px-2.5 py-2 text-[13px] text-ds-text-1";

@@ -47,7 +47,7 @@ export default function StrategyPicker({ onSelect, onBack }: StrategyPickerProps
             key={item.kind}
             type="button"
             onClick={() => onSelect(item.kind)}
-            className="group text-left rounded-ds-lg border border-ds-line bg-ds-panel p-5 transition-colors hover:border-ds-accent/70 hover:bg-ds-elevated focus:outline-none focus:ring-2 focus:ring-ds-accent/40 flex flex-col justify-between gap-4"
+            className="group text-left rounded-ds-md border border-ds-line bg-ds-panel shadow-ds-card p-5 transition-[transform,background-color,border-color] duration-ds-fast ease-ds-out hover:border-ds-accent/70 hover:bg-ds-panel-2 active:scale-[0.99] ds-focus-ring flex flex-col justify-between gap-4"
           >
             <div className="space-y-2.5">
               <div className="flex items-start justify-between gap-2">
@@ -65,7 +65,7 @@ export default function StrategyPicker({ onSelect, onBack }: StrategyPickerProps
               <p className="text-xs leading-relaxed text-ds-text-2">{item.description}</p>
             </div>
 
-            <div className="flex items-center justify-between gap-2 pt-3 border-t border-ds-line/60">
+            <div className="flex items-center justify-between gap-2 pt-3 border-t border-ds-line/80">
               <div className="flex flex-wrap items-center gap-1.5">
                 {item.tags.map((tag) => (
                   <Badge key={tag} tone="neutral" variant="tag">

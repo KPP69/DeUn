@@ -1,5 +1,5 @@
 //! Property-based tests for `deun-strategy` invariants (I12–I16):
-//! - I12: 1-account-1-strategy global exclusivity, boundary validation, and legacy `spread_instant` pruning.
+//! - I12: 1-account-1-strategy global exclusivity, boundary validation, and unsupported-kind pruning.
 //! - I13: Non-flat closing signals are never shadowed by adding-direction signals, and stale/crossed books are rejected.
 //! - I14: Negative-space (`upper <= 0` / `lower <= 0`) pairs always report 0 trigger frequency.
 //! - I15: `RateGuard` sliding 60s window never exceeds budget across arbitrary timestamp sequences.
@@ -101,10 +101,10 @@ proptest! {
             prop_assert!(res.is_ok());
         }
 
-        // Legacy `spread_instant` records are always pruned on load.
+        // Unsupported legacy strategy kinds are always pruned on load.
         let mut mixed = vec![make_instance("keep-1", "spread", "acc1", "acc2")];
         for i in 0..legacy_count {
-            mixed.push(make_instance(&format!("old-{i}"), "spread_instant", "acc3", "acc4"));
+            mixed.push(make_instance(&format!("old-{i}"), "legacy_unsupported", "acc3", "acc4"));
         }
         let (kept, pruned) = prune_legacy_strategies(mixed);
         prop_assert_eq!(pruned, legacy_count);

@@ -1,8 +1,8 @@
 //! Strategy configuration, live view DTOs, and validation.
 //!
 //! All wire structs serialize as `camelCase` to stay 100% compatible with the
-//! untouched DeSSS v1 frontend (`src/lib/types.ts`). Only `"spread"` (`manual`
-//! and `auto` modes) is supported; legacy `"spread_instant"` records are
+//! DeUn frontend (`src/lib/types.ts`). Only `"spread"` (`manual` and `auto`
+//! modes) is currently registered; unsupported strategy types are
 //! automatically pruned on load.
 
 use deun_core::LegRef;
@@ -65,7 +65,7 @@ pub struct SpreadParams {
     pub lower_bps: f64,
     pub persist_sec: f64,
     pub take_fraction: f64,
-    /// Legacy per-order notional cap (kept for v1 frontend compatibility).
+    /// Optional per-order notional cap (kept for frontend schema compatibility).
     #[serde(default)]
     pub max_notional_usd: f64,
     #[serde(default, alias = "feeABps")]
@@ -82,7 +82,7 @@ pub struct SpreadParams {
     /// Leverage for leg B (`>= 1` in manual mode; `0` = auto max in auto mode).
     #[serde(default)]
     pub leverage_b: f64,
-    /// Retained for v1 frontend schema compatibility (default 1).
+    /// Number of parallel pairs (retained for frontend schema compatibility, default 1).
     #[serde(default = "default_pairs")]
     pub pairs: f64,
     /// Single-order opening/adding fraction of total cap (`(0, 1]`, default 0.5).
@@ -237,7 +237,7 @@ pub struct StrategyView {
     pub orders_placed: u64,
 }
 
-/// Wire input sent by the v1 frontend to create or update a strategy.
+/// Wire input sent by the frontend to create or update a strategy.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SaveStrategyInput {
@@ -346,7 +346,7 @@ pub struct StrategyRecord {
     pub close_reason: String,
 }
 
-/// Prune any legacy non-`"spread"` strategies (such as removed `"spread_instant"`).
+/// Prune any unsupported non-`"spread"` strategies on load.
 /// Returns `(kept, pruned_count)`.
 pub fn prune_legacy_strategies(items: Vec<StrategyInstance>) -> (Vec<StrategyInstance>, usize) {
     let total = items.len();
@@ -428,10 +428,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn legacy_spread_instant_is_pruned_on_load() {
+    fn unsupported_legacy_strategy_kind_is_pruned_on_load() {
         let json = r#"[
             {"id":"keep-1","kind":"spread","mode":"manual","legA":{"accountId":"a1","exchangeId":"hyperliquid","symbol":"BTC"},"legB":{"accountId":"a2","exchangeId":"lighter","symbol":"BTC"},"params":{"midlineBps":0,"upperBps":10,"lowerBps":10,"persistSec":0.3,"takeFraction":0.5,"marginPerLegUsd":100,"leverageA":2,"leverageB":2,"pairs":1,"maxNotionalUsd":0,"feeBpsA":0,"feeBpsB":0},"enabled":true,"recordOnly":false,"createdAt":1},
-            {"id":"drop-1","kind":"spread_instant","mode":"manual","legA":{"accountId":"a3","exchangeId":"hyperliquid","symbol":"ETH"},"legB":{"accountId":"a4","exchangeId":"entropy","symbol":"io:ETH"},"params":{"midlineBps":0,"upperBps":10,"lowerBps":10,"persistSec":0,"takeFraction":1,"marginPerLegUsd":100,"leverageA":2,"leverageB":2,"pairs":1,"maxNotionalUsd":0,"feeBpsA":0,"feeBpsB":0},"enabled":true,"recordOnly":false,"createdAt":2}
+            {"id":"drop-1","kind":"legacy_unsupported","mode":"manual","legA":{"accountId":"a3","exchangeId":"hyperliquid","symbol":"ETH"},"legB":{"accountId":"a4","exchangeId":"entropy","symbol":"io:ETH"},"params":{"midlineBps":0,"upperBps":10,"lowerBps":10,"persistSec":0,"takeFraction":1,"marginPerLegUsd":100,"leverageA":2,"leverageB":2,"pairs":1,"maxNotionalUsd":0,"feeBpsA":0,"feeBpsB":0},"enabled":true,"recordOnly":false,"createdAt":2}
         ]"#;
         let loaded: Vec<StrategyInstance> = serde_json::from_str(json).expect("parse");
         let (kept, pruned) = prune_legacy_strategies(loaded);

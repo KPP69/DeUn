@@ -4,11 +4,11 @@ type Tone = "up" | "down" | "warn" | "info" | "neutral";
 type Variant = "status" | "tag";
 
 const tones: Record<Tone, { cls: string; dot: string }> = {
-  up: { cls: "text-ds-up border-ds-up/30 bg-ds-up-soft/10", dot: "bg-ds-up" },
-  down: { cls: "text-ds-down border-ds-down/30 bg-ds-down-soft/10", dot: "bg-ds-down" },
-  warn: { cls: "text-ds-warn border-ds-warn/30 bg-ds-warn-soft/10", dot: "bg-ds-warn" },
-  info: { cls: "text-ds-info border-ds-info/30 bg-ds-info-soft/10", dot: "bg-ds-info" },
-  neutral: { cls: "text-ds-text-2 border-ds-line bg-ds-panel-2", dot: "bg-ds-text-3" },
+  up: { cls: "text-ds-up border-ds-up/35 bg-ds-up-soft/12", dot: "bg-ds-up" },
+  down: { cls: "text-ds-down border-ds-down/35 bg-ds-down-soft/12", dot: "bg-ds-down" },
+  warn: { cls: "text-ds-warn border-ds-warn/35 bg-ds-warn-soft/12", dot: "bg-ds-warn" },
+  info: { cls: "text-ds-info border-ds-info/35 bg-ds-info-soft/12", dot: "bg-ds-info" },
+  neutral: { cls: "text-ds-text-2 border-ds-line-strong/80 bg-ds-panel-2", dot: "bg-ds-text-3" },
 };
 
 export default function Badge({
@@ -28,7 +28,7 @@ export default function Badge({
   const shape = variant === "tag" ? "rounded-ds-xs" : "rounded-full";
   return (
     <span
-      className={`inline-flex items-center gap-1 ${shape} border leading-none ${
+      className={`inline-flex items-center gap-1 font-medium ${shape} border leading-none ${
         size === "md" ? "h-6 px-2 text-xs" : "h-5 px-1.5 text-xs"
       } ${t.cls}`}
     >

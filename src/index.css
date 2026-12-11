@@ -27,6 +27,8 @@ body {
   line-height: 1.5;
   caret-color: rgb(var(--ds-accent));
   text-underline-offset: 3px;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
 }
 
 ::selection {
@@ -35,7 +37,9 @@ body {
 }
 
 /* Tabular numerals on the main sans-serif stack for crisp, compact numeric columns. */
-.num {
+.num,
+table th,
+table td {
   font-variant-numeric: tabular-nums;
 }
 
@@ -76,7 +80,7 @@ input[type="number"] {
 /* Unified keyboard focus ring utility (keyboard focus-visible only). */
 .ds-focus-ring:focus-visible {
   outline: none;
-  box-shadow: 0 0 0 2px rgb(var(--ds-panel)), 0 0 0 4px rgb(var(--ds-focus-ring) / 0.7);
+  box-shadow: 0 0 0 2px rgb(var(--ds-panel)), 0 0 0 4px rgb(var(--ds-focus-ring) / 0.72);
 }
 
 @media (prefers-reduced-motion: reduce) {

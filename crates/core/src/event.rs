@@ -1,6 +1,6 @@
 //! Pure outbound domain events emitted by venue drivers.
 //!
-//! Replacing DeSSS v1's upward-coupled `VenueCtx` with typed outbound events
+//! Decoupling venue drivers from execution state with typed outbound events
 //! ensures `deun-venues` never depends on `deun-market-data`, `deun-execution`,
 //! `EventBus`, or SQLite stores.
 

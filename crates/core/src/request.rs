@@ -1,7 +1,7 @@
 //! Standard order placement requests (internal + frontend IPC input).
 //!
 //! All fields use `#[serde(rename_all = "camelCase")]` to stay 100% compatible
-//! with the untouched DeSSS v1 frontend (`src/lib/tauri.ts`).
+//! with the DeUn desktop frontend (`src/lib/tauri.ts`).
 
 use serde::{Deserialize, Serialize};
 

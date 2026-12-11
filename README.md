@@ -1,54 +1,67 @@
 # DeUn
 
-跨交易所永续合约套利桌面端应用（Tauri v2 + 6-Crate Rust Workspace + React 18 / TypeScript）。
+面向多交易所永续合约实盘交易与跨所策略执行的桌面终端，基于 **Tauri v2 + React/TypeScript + 纯 Rust 6-crate 工作区**构建。
+
+## 受支持交易所（6 家）
+
+| 交易所 | 适配器 ID | 结算资产 | 签名与鉴权 |
+|---|---|---|---|
+| **Hyperliquid** | `hyperliquid` | `USDC` | EIP-712 + MessagePack（支持主钱包与 API Agent 非阻塞预检） |
+| **Entropy** | `entropy` | `USDC` | Hyperliquid HIP-3 协议（`io:` 合约前缀，自动逐仓模式） |
+| **Lighter** | `lighter` | `USDC` | 纯 Rust ECgFp5 + Poseidon2（零外部 DLL） |
+| **RH Lighter** | `lighter_robinhood` | `USDG` | Lighter 协议（固定 `dex = 157`） |
+| **Arcus** | `arcus` | `USDG` | Ed25519 + 规范化 JSON + HTTP Date 时钟校准 |
+| **Ondo Perps** | `ondoperps` | `USD` | HMAC-SHA256 + HTTP Date 服务端时钟校准 |
 
 ## 核心特性
 
-- **6 家永续合约交易所原生驱动（纯 Rust，零外部 DLL）**：
-  - Hyperliquid / Entropy（EIP-712 + Msgpack 签名）
-  - Lighter / RH Lighter（**纯 Rust ECgFp5 Schnorr + Poseidon2 签名**，彻底移除外部 DLL 依赖）
-  - Arcus（Ed25519 + 阶梯 tick + HTTP Date 时钟同步）
-  - OndoPerps（HMAC-SHA256 + 时钟同步）
-- **统一网络与代理支持**：默认自动检测 Windows 系统代理 / Clash Verge；支持通过 `proxy.json` 手动覆盖（支持 `http://127.0.0.1:7897` 及带 Basic Auth 的 `http://user:pass@ip:port`），日志与界面自动脱敏密码。
-- **跨所价差策略（`spread`）**：支持 `manual` 手动与 `auto` 200 标的监控池自动选币、24h 溢价分布校准、严格 `1-账户-1-策略` 全局互斥、账户 WS 健康守卫、60 秒滑动频率上限、REST 核验 `reduce_only` IOC 抢救平仓。
-- **确定性执行与凭证安全**：`Decimal` 精度对齐、`OrderStatus` 终态不可逆、撤单后置核验与不确定态升级、熔断器永不拦截 `reduce_only`、SQLite + AES-256-GCM 本地凭证库（`vault.key` 损坏绝不覆盖）。
+- **纯 Rust 零外部 DLL**：Lighter 签名直接使用 `goldilocks-crypto` 与 `poseidon-hash`，Windows 下单文件便携运行，无外部动态库依赖。
+- **本地加密凭证库**：所有私钥与 API 密钥通过 AES-256-GCM 加密落盘于本地 `deun.db`（主密钥存放于同目录 `vault.key`），不经任何中转服务器。
+- **6-crate 单向分层架构**：核心领域、交易所驱动、行情聚合、执行网关、策略引擎与 Tauri 桌面壳层严格解耦，单策略模型完全隔离于 `crates/strategy/src/<策略名>/`。
+- **实盘级资金安全**：绝不注册交易所死人开关（`scheduleCancel`）、绝不启动自动扫单、绝不在断线或软件退出时自动撤单或平仓，全面保护用户手动挂单与原生止盈止损单。
 
-## 本地开发与验证
-
-### 环境要求
-- Node.js 20+
-- Rust stable（edition 2024）
-- Linux 构建需安装 Tauri v2 系统依赖（`libwebkit2gtk-4.1-dev`、`libappindicator3-dev`、`librsvg2-dev`、`patchelf`、`libsoup-3.0-dev`）
-
-### 常用命令
+## 开发、测试与打包
 
 ```bash
 # 安装前端依赖
-npm ci --no-audit --no-fund
+npm install
 
-# 前端类型检查与生产构建
-npm run build
-
-# 运行前端 12 套 fast-check 属性测试（41 tests）
-npm test
-
-# 运行 Rust 全仓 Clippy 零警告门禁
-cargo clippy --workspace --all-targets -- -D warnings
-
-# 运行 Rust 全仓单元测试与 proptest 属性测试（141 tests）
-cargo test --workspace
-
-# 启动桌面端开发模式
+# 本地桌面开发模式
 npm run tauri dev
 
-# 构建便携版可执行文件
-npx tauri build --no-bundle
+# 全工作区 Rust 单元与属性测试
+cargo test --workspace
+
+# Rust 零告警 Clippy 检查
+cargo clippy --workspace --all-targets -- -D warnings
+
+# 前端 Vitest 属性测试与生产构建
+npm test && npm run build
+
+# Windows 单文件便携版打包（产物位于 src-tauri/target/release/deun.exe）
+npm run build && cargo build --release --manifest-path src-tauri/Cargo.toml --no-default-features --features custom-protocol
 ```
 
-## CI 与不变量门禁
+## 目录速览
 
-- **GitHub Actions（`.github/workflows/ci.yml`）**：
-  - `check-linux`：执行 `npm run build`、`npm test`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`。
-  - `build-windows`：在 `windows-latest` 构建纯 Rust 零 DLL 便携版 `DeUn-windows-portable`。
-- **系统不变量总账**：参见 [docs/INVARIANTS.md](docs/INVARIANTS.md)（I1–I18）。
-- **架构设计说明**：参见 [ARCHITECTURE.md](ARCHITECTURE.md)。
+```text
+DeUn/
+├── crates/
+│   ├── core/          # 领域模型、Decimal 精度数学、订单状态机与事件定义
+│   ├── venues/        # 6 家交易所纯 Rust 驱动、统一 HTTP/WS 传输与代理热重建
+│   ├── market_data/   # 标的目录缓存、公共行情多路复用 WS 与盘口新鲜度
+│   ├── execution/     # 下单网关、OrderStore、杠杆缓存、对账与账户连接管理
+│   └── strategy/      # 通用策略底座 + spread/ 价差均值回归独立子模块
+├── src-tauri/         # Tauri v2 桌面壳层、33 个 IPC 命令、SQLite 与凭证库
+├── src/               # React + TypeScript 前端交易台（双主题）
+├── tests/             # 前端 Vitest + fast-check 属性测试（12 套）
+└── docs/              # INVARIANTS.md / VENUES.md / STRATEGIES.md
+```
+
+## 延伸阅读
+
+- [AGENTS.md](AGENTS.md) — 施工总规范与安全红线
+- [ARCHITECTURE.md](ARCHITECTURE.md) — 6-crate 系统架构与核心数据流
+- [docs/INVARIANTS.md](docs/INVARIANTS.md) — 实盘风控与核心不变量账本
+- [docs/VENUES.md](docs/VENUES.md) — 6 家交易所协议对照与接入规范
+- [docs/STRATEGIES.md](docs/STRATEGIES.md) — 通用策略接入与价差策略说明

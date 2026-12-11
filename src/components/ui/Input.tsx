@@ -43,8 +43,8 @@ export default function Input({
             if (type === "number") e.currentTarget.blur();
             onWheel?.(e);
           }}
-          className={`w-full h-8 px-3 rounded-ds-sm border bg-ds-panel-2 text-[13px] text-ds-text-1 outline-none transition-colors duration-ds-fast placeholder:text-ds-text-3 hover:border-ds-text-3 focus:border-ds-accent ds-focus-ring disabled:bg-ds-bg-disabled disabled:text-ds-text-disabled disabled:border-ds-line disabled:cursor-not-allowed disabled:hover:border-ds-line ${
-            error ? "border-ds-down" : "border-ds-control-line"
+          className={`w-full h-8 px-3 rounded-ds-sm border bg-ds-panel-2 text-[13px] text-ds-text-1 outline-none transition-colors duration-ds-fast placeholder:text-ds-text-3 hover:border-ds-text-3/85 focus:border-ds-accent focus:bg-ds-panel ds-focus-ring disabled:bg-ds-bg-disabled disabled:text-ds-text-disabled disabled:border-ds-line disabled:cursor-not-allowed disabled:hover:border-ds-line ${
+            error ? "border-ds-down focus:border-ds-down" : "border-ds-control-line"
           } ${type === "number" ? "text-left num" : ""} ${padRight} ${className}`}
           {...rest}
         />
