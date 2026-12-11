@@ -484,6 +484,16 @@ impl RealtimeEngine {
             .cloned()
     }
 
+    /// Snapshot of all currently cached L2 order books.
+    pub fn all_books(&self) -> Vec<OrderBook> {
+        self.books
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .cloned()
+            .collect()
+    }
+
     /// Timestamp of the last received book update for `key`.
     pub fn last_update_at(&self, key: &StreamKey) -> Option<i64> {
         self.last_update

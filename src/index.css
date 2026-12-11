@@ -1,0 +1,99 @@
+@import "./styles/tokens.css";
+
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root,
+:root[data-theme="dark"] {
+  color-scheme: dark;
+}
+:root[data-theme="warm"] {
+  color-scheme: light;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+}
+
+body {
+  margin: 0;
+  background: rgb(var(--ds-bg));
+  color: rgb(var(--ds-text-1));
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei UI", "Microsoft YaHei", system-ui, sans-serif;
+  font-size: 13px;
+  line-height: 1.5;
+  caret-color: rgb(var(--ds-accent));
+  text-underline-offset: 3px;
+}
+
+::selection {
+  background: rgb(var(--ds-accent) / 0.28);
+  color: rgb(var(--ds-text-1));
+}
+
+/* Tabular numerals on the main sans-serif stack for crisp, compact numeric columns. */
+.num {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Remove browser default up/down spin arrows on number inputs. */
+input[type="number"]::-webkit-inner-spin-button,
+input[type="number"]::-webkit-outer-spin-button {
+  -webkit-appearance: none;
+  margin: 0;
+}
+input[type="number"] {
+  -moz-appearance: textfield;
+  appearance: textfield;
+}
+
+/* Unified standard + WebKit scrollbars. */
+* {
+  scrollbar-width: thin;
+  scrollbar-color: rgb(var(--ds-text-3) / 0.35) transparent;
+}
+*::-webkit-scrollbar {
+  width: 7px;
+  height: 7px;
+}
+*::-webkit-scrollbar-thumb {
+  background: rgb(var(--ds-text-3) / 0.32);
+  border-radius: 4px;
+}
+*::-webkit-scrollbar-thumb:hover {
+  background: rgb(var(--ds-text-3) / 0.55);
+}
+*::-webkit-scrollbar-track {
+  background: transparent;
+}
+*::-webkit-scrollbar-corner {
+  background: transparent;
+}
+
+/* Unified keyboard focus ring utility (keyboard focus-visible only). */
+.ds-focus-ring:focus-visible {
+  outline: none;
+  box-shadow: 0 0 0 2px rgb(var(--ds-panel)), 0 0 0 4px rgb(var(--ds-focus-ring) / 0.7);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
+
+@media (prefers-contrast: more) {
+  :root,
+  :root[data-theme="dark"] {
+    --ds-line: 74 88 104;
+    --ds-control-line: 116 132 150;
+  }
+}

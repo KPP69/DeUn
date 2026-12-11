@@ -1,0 +1,132 @@
+/**
+ * Unified number & time formatting — single source of truth across all pages.
+ * Missing/invalid inputs always return `—`, never `0` or blank.
+ */
+
+function trimZeros(s: string): string {
+  if (!s.includes(".")) return s;
+  return s.replace(/0+$/, "").replace(/\.$/, "");
+}
+
+function tickDecimals(tick?: number | null): number | null {
+  if (!tick || tick <= 0 || !Number.isFinite(tick)) return null;
+  return Math.max(0, Math.min(8, -Math.floor(Math.log10(tick))));
+}
+
+function fmtHugeInteger(n: number): string {
+  const sign = n < 0 ? "-" : "";
+  try {
+    return `${sign}${BigInt(Math.trunc(Math.abs(n))).toString()}`;
+  } catch {
+    return `${sign}${Math.trunc(Math.abs(n)).toLocaleString("en-US", { useGrouping: false })}`;
+  }
+}
+
+/** Price: uses tick decimals when provided, otherwise adaptive 2–8 decimals.
+ * Never outputs NaN/Infinity/scientific notation and never rounds >= 1e-8 to "0". */
+export function fmtPrice(px: number | null | undefined, tick?: number | null): string {
+  if (px == null || !Number.isFinite(px)) return "—";
+  const abs = Math.abs(px);
+  if (abs === 0) return "0";
+  if (abs >= 1e21) return fmtHugeInteger(px);
+  const adaptiveDec =
+    abs >= 1000 ? 2 : abs >= 1 ? 4 : abs >= 0.01 ? 5 : abs >= 1e-8 ? 8 : Math.min(12, Math.ceil(-Math.log10(abs)) + 2);
+  let dec = tickDecimals(tick) ?? adaptiveDec;
+  let out = trimZeros(px.toFixed(dec));
+  // N23b: never round a non-zero price >= 1e-12 down to "0" due to a coarse tick.
+  if ((out === "0" || out === "-0") && abs >= 1e-12) {
+    dec = Math.max(adaptiveDec, Math.min(12, Math.ceil(-Math.log10(abs)) + 2));
+    out = trimZeros(px.toFixed(dec));
+  }
+  if (out === "-0") return "0";
+  return out;
+}
+
+/** Quantity / step size without scientific notation. */
+export function fmtQty(n: number | null | undefined): string {
+  if (n == null || !Number.isFinite(n)) return "—";
+  const abs = Math.abs(n);
+  if (abs === 0) return "0";
+  if (abs >= 1e21) return fmtHugeInteger(n);
+  const dec = abs >= 1e-8 ? 8 : Math.min(12, Math.ceil(-Math.log10(abs)) + 2);
+  const out = trimZeros(n.toFixed(dec));
+  if (out === "-0") return "0";
+  return out;
+}
+
+const USD_FMT = new Intl.NumberFormat("en-US", {
+  minimumFractionDigits: 2,
+  maximumFractionDigits: 2,
+});
+
+/** USD amount: `$12,345.67` (with optional explicit `+`/`-` sign). Never outputs `-$0.00`. */
+export function fmtUsd(n: number | null | undefined, signed = false): string {
+  if (n == null || !Number.isFinite(n)) return "—";
+  if (Math.abs(n) < 0.005) return "$0.00";
+  const abs = USD_FMT.format(Math.abs(n));
+  if (n < 0) return `-$${abs}`;
+  if (signed && n > 0) return `+$${abs}`;
+  return `$${abs}`;
+}
+
+/** Compact USD amount: `$3.41B` / `-$1.50M` / `$12.5K` / `$480` (N23a). */
+export function fmtUsdCompact(v: number | null | undefined): string {
+  if (v == null || !Number.isFinite(v)) return "—";
+  const abs = Math.abs(v);
+  if (abs < 0.5) return "$0";
+  const sign = v < 0 ? "-" : "";
+  if (abs >= 1e9) return `${sign}$${(abs / 1e9).toFixed(2)}B`;
+  if (abs >= 1e6) return `${sign}$${(abs / 1e6).toFixed(2)}M`;
+  if (abs >= 1e3) return `${sign}$${(abs / 1e3).toFixed(1)}K`;
+  return `${sign}$${abs.toFixed(0)}`;
+}
+
+/** Percentage (input already in %, e.g. 12.34 -> "+12.34%"). */
+export function fmtPct(n: number | null | undefined, decimals = 2, signed = true): string {
+  if (n == null || !Number.isFinite(n)) return "—";
+  const normalized = Object.is(n, -0) || Math.abs(n) < 10 ** -(decimals + 1) ? 0 : n;
+  const prefix = signed && normalized >= 0 ? "+" : "";
+  return `${prefix}${trimZeros(normalized.toFixed(decimals))}%`;
+}
+
+/** Basis points (e.g. 12.3 -> "+12.3 bps"). */
+export function fmtBps(n: number | null | undefined, decimals = 1, signed = false): string {
+  if (n == null || !Number.isFinite(n)) return "—";
+  const normalized = Object.is(n, -0) ? 0 : n;
+  const prefix = signed && normalized > 0 ? "+" : "";
+  return `${prefix}${trimZeros(normalized.toFixed(decimals))} bps`;
+}
+
+/** `HH:MM:SS` (24h, direct integer formatting — zero Intl allocation); null -> `—`. */
+export function fmtClock(ms: number | null | undefined): string {
+  if (ms == null || !Number.isFinite(ms)) return "—";
+  const d = new Date(ms);
+  const hh = String(d.getHours()).padStart(2, "0");
+  const mm = String(d.getMinutes()).padStart(2, "0");
+  const ss = String(d.getSeconds()).padStart(2, "0");
+  return `${hh}:${mm}:${ss}`;
+}
+
+/** Smart local timestamp: `HH:MM:SS` when same calendar day, `MM-DD HH:MM:SS` otherwise. */
+export function fmtTimeSmart(ms: number | null | undefined): string {
+  if (ms == null || !Number.isFinite(ms)) return "—";
+  const d = new Date(ms);
+  const now = new Date();
+  const clock = fmtClock(ms);
+  if (
+    d.getFullYear() === now.getFullYear() &&
+    d.getMonth() === now.getMonth() &&
+    d.getDate() === now.getDate()
+  ) {
+    return clock;
+  }
+  const mo = String(d.getMonth() + 1).padStart(2, "0");
+  const da = String(d.getDate()).padStart(2, "0");
+  return `${mo}-${da} ${clock}`;
+}
+
+/** Full local date-time (`YYYY/MM/DD HH:MM:SS`, 24h); null -> `—`. */
+export function fmtTime(ms: number | null | undefined): string {
+  if (ms == null || !Number.isFinite(ms)) return "—";
+  return new Date(ms).toLocaleString("zh-CN", { hour12: false });
+}

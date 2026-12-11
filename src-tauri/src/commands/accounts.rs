@@ -1,0 +1,214 @@
+//! Account management, credential vault, system info, and proxy IPC commands.
+
+use std::sync::Arc;
+
+use deun_core::{AccountLive, VenueSchema};
+use deun_venues::common::now_ms;
+use deun_venues::transport::proxy;
+use serde::{Deserialize, Serialize};
+use tauri::State;
+
+use crate::state::AppState;
+use crate::storage::AccountView;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppInfo {
+    pub name: String,
+    pub version: String,
+    pub data_dir: String,
+    pub db_path: String,
+    pub portable: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProxyState {
+    pub custom: Option<String>,
+    pub effective: Option<String>,
+}
+
+#[tauri::command]
+pub fn get_app_info(state: State<'_, Arc<AppState>>) -> AppInfo {
+    AppInfo {
+        name: "DeUn".to_string(),
+        version: env!("CARGO_PKG_VERSION").to_string(),
+        data_dir: state.data_dir.display().to_string(),
+        db_path: state.storage.db_path().display().to_string(),
+        portable: state.portable,
+    }
+}
+
+#[tauri::command]
+pub fn get_vault_status(state: State<'_, Arc<AppState>>) -> Option<String> {
+    state.storage.vault_status()
+}
+
+#[tauri::command]
+pub fn get_venue_schemas() -> Vec<VenueSchema> {
+    deun_venues::venue_schemas()
+}
+
+#[tauri::command]
+pub fn get_proxy() -> ProxyState {
+    ProxyState {
+        custom: proxy::read_proxy_file(),
+        effective: proxy::resolve_proxy(),
+    }
+}
+
+#[tauri::command]
+pub fn set_proxy(state: State<'_, Arc<AppState>>, url: String) -> Result<ProxyState, String> {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        proxy::write_proxy_file(None)?;
+        state.push_log("info", "proxy", "已清除自定义代理，恢复系统代理自动检测");
+    } else {
+        proxy::write_proxy_file(Some(trimmed))?;
+        state.push_log(
+            "info",
+            "proxy",
+            format!("已更新代理配置：{}", proxy::redact_proxy_url(trimmed)),
+        );
+    }
+    Ok(get_proxy())
+}
+
+#[tauri::command]
+pub fn list_accounts(state: State<'_, Arc<AppState>>) -> Result<Vec<AccountView>, String> {
+    let mut rows = state.storage.list_accounts()?;
+    for row in &mut rows {
+        if let Some(live) = state.accounts.get_live(&row.id) {
+            row.status = live.status;
+        } else if state.accounts.get_venue(&row.id).is_some() {
+            row.status = "connected".to_string();
+        }
+    }
+    Ok(rows)
+}
+
+#[tauri::command]
+pub fn create_account(
+    state: State<'_, Arc<AppState>>,
+    label: String,
+    exchange_id: String,
+    credentials: serde_json::Value,
+    maker_fee_pct: Option<f64>,
+    taker_fee_pct: Option<f64>,
+) -> Result<AccountView, String> {
+    let venue = deun_venues::find_public_venue(&exchange_id)
+        .ok_or_else(|| format!("未知交易所：{exchange_id}"))?;
+    let creds_map = credentials
+        .as_object()
+        .ok_or_else(|| "凭证格式必须为 JSON 对象".to_string())?;
+    let masked = venue.validate_credentials(creds_map)?;
+
+    let id = uuid::Uuid::new_v4().to_string();
+    let label = if label.trim().is_empty() {
+        format!("{} 账户", venue.display_name())
+    } else {
+        label.trim().to_string()
+    };
+    let view = state.storage.create_account(
+        id,
+        label,
+        exchange_id,
+        masked,
+        &credentials,
+        maker_fee_pct.unwrap_or(0.0),
+        taker_fee_pct.unwrap_or(0.0),
+    )?;
+    state.push_log("info", "account", format!("已添加账户：{}", view.label));
+    Ok(view)
+}
+
+#[tauri::command]
+pub fn update_account(
+    state: State<'_, Arc<AppState>>,
+    id: String,
+    label: String,
+    exchange_id: String,
+    credentials: Option<serde_json::Value>,
+    maker_fee_pct: Option<f64>,
+    taker_fee_pct: Option<f64>,
+) -> Result<AccountView, String> {
+    let venue = deun_venues::find_public_venue(&exchange_id)
+        .ok_or_else(|| format!("未知交易所：{exchange_id}"))?;
+    let masked = if let Some(ref creds) = credentials {
+        let creds_map = creds
+            .as_object()
+            .ok_or_else(|| "凭证格式必须为 JSON 对象".to_string())?;
+        Some(venue.validate_credentials(creds_map)?)
+    } else {
+        None
+    };
+
+    let view = state.storage.update_account(
+        &id,
+        label.trim().to_string(),
+        exchange_id,
+        masked,
+        credentials.as_ref(),
+        maker_fee_pct,
+        taker_fee_pct,
+    )?;
+    state.push_log("info", "account", format!("已更新账户：{}", view.label));
+    Ok(view)
+}
+
+#[tauri::command]
+pub async fn delete_account(state: State<'_, Arc<AppState>>, id: String) -> Result<(), String> {
+    state.accounts.disconnect_account(&id).await;
+    state.storage.delete_account(&id)?;
+    state.push_log("info", "account", format!("已删除账户：{id}"));
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn connect_account(
+    state: State<'_, Arc<AppState>>,
+    id: String,
+) -> Result<AccountLive, String> {
+    let (exchange_id, creds) = state.storage.decrypt_account_credentials(&id)?;
+    state
+        .accounts
+        .connect_account(id.clone(), exchange_id.clone(), &creds)
+        .await?;
+    state.push_log(
+        "info",
+        "account",
+        format!("账户 {id}（{exchange_id}）已连接"),
+    );
+
+    if let Some(live) = state.accounts.get_live(&id) {
+        return Ok(live);
+    }
+    Ok(AccountLive {
+        account_id: id,
+        adapter_id: exchange_id,
+        wallet_key: None,
+        status: "connected".to_string(),
+        latency_ms: None,
+        equity_usd: 0.0,
+        available_usd: None,
+        pnl_usd: None,
+        currency: "USDC".to_string(),
+        positions: vec![],
+        error: None,
+        source: "rest".to_string(),
+        degraded: false,
+        ts: now_ms(),
+    })
+}
+
+#[tauri::command]
+pub async fn disconnect_account(state: State<'_, Arc<AppState>>, id: String) -> Result<(), String> {
+    state.accounts.disconnect_account(&id).await;
+    state.push_log("info", "account", format!("账户 {id} 已断开连接"));
+    Ok(())
+}
+
+#[tauri::command]
+pub fn list_account_live(state: State<'_, Arc<AppState>>) -> Vec<AccountLive> {
+    state.accounts.all_live()
+}

@@ -1,0 +1,109 @@
+/**
+ * DeSSS design tokens — two themes, one variable scheme.
+ *
+ * Dark (default): Obsidian Graphite (#0B0E11 bg, #11161B panel, #181F26 elevated,
+ * #222B35 borders) with mint-teal accent (#2EC4B6), emerald/coral up/down,
+ * and distinct sky-blue info (#5EA8F7). All text/semantic pairs >= WCAG AA 4.7:1.
+ *
+ * Warm: Refined Xuan Paper (#E7E0D2 bg, #EFE9DC panel, #F6F2E8 elevated)
+ * with proper dark-to-light elevation hierarchy and sepia ink text.
+ */
+
+:root {
+  /* ---- Sharp Fintech Radius Scale ---- */
+  --ds-radius-xs: 4px;
+  --ds-radius-sm: 6px;
+  --ds-radius-md: 8px;
+  --ds-radius-pill: 9999px;
+
+  /* ---- Motion & Easing ---- */
+  --ds-dur-press: 100ms;
+  --ds-dur-fast: 140ms;
+  --ds-dur-normal: 180ms;
+  --ds-ease-out: cubic-bezier(0.16, 1, 0.3, 1);
+
+  /* ---- Z-Index Scale ---- */
+  --ds-z-sticky: 10;
+  --ds-z-drawer: 30;
+  --ds-z-modal: 40;
+  --ds-z-popover: 50;
+  --ds-z-toast: 60;
+  --ds-z-tooltip: 70;
+}
+
+/* ---- Default / Dark theme (Obsidian Graphite) ---- */
+:root,
+:root[data-theme="dark"] {
+  --ds-bg: 11 14 17;
+  --ds-bg-2: 14 18 22;
+  --ds-panel: 17 22 27;
+  --ds-panel-2: 24 31 38;
+  --ds-line: 34 43 53;
+  --ds-line-strong: 48 61 75;
+  --ds-control-line: 66 83 101;
+  --ds-text-1: 198 207 217;
+  --ds-text-2: 145 159 174;
+  --ds-text-3: 126 141 157;
+  --ds-accent: 46 196 182;
+  --ds-accent-hover: 70 214 200;
+  --ds-accent-soft: 46 196 182;
+  --ds-accent-contrast: 7 25 23;
+  --ds-up: 34 197 139;
+  --ds-up-soft: 34 197 139;
+  --ds-down: 239 91 108;
+  --ds-down-hover: 245 118 132;
+  --ds-down-soft: 239 91 108;
+  --ds-down-contrast: 36 8 12;
+  --ds-warn: 234 179 72;
+  --ds-warn-soft: 234 179 72;
+  --ds-info: 94 168 247;
+  --ds-info-soft: 94 168 247;
+  --ds-overlay: 0 0 0;
+  --ds-focus-ring: 46 196 182;
+  --ds-hover: 22 29 36;
+  --ds-hover-strong: 30 39 48;
+  --ds-active: 38 49 60;
+  --ds-text-disabled: 82 95 110;
+  --ds-bg-disabled: 19 24 30;
+  --ds-shadow-card: none;
+  --ds-shadow-popover: 0 8px 24px -4px rgb(0 0 0 / 0.50), 0 2px 6px -1px rgb(0 0 0 / 0.34);
+  --ds-shadow-modal: 0 20px 48px -12px rgb(0 0 0 / 0.70), 0 4px 12px -2px rgb(0 0 0 / 0.40);
+}
+
+/* ---- Refined Xuan-paper warm theme ---- */
+:root[data-theme="warm"] {
+  --ds-bg-2: 221 213 196;
+  --ds-bg: 231 224 210;
+  --ds-panel: 239 233 220;
+  --ds-panel-2: 246 242 232;
+  --ds-line: 209 199 179;
+  --ds-line-strong: 185 172 147;
+  --ds-control-line: 154 140 114;
+  --ds-text-1: 41 34 26;
+  --ds-text-2: 90 78 63;
+  --ds-text-3: 108 94 76;
+  --ds-accent: 142 89 36;
+  --ds-accent-hover: 118 72 28;
+  --ds-accent-soft: 142 89 36;
+  --ds-accent-contrast: 250 247 240;
+  --ds-up: 33 115 74;
+  --ds-up-soft: 33 115 74;
+  --ds-down: 181 61 53;
+  --ds-down-hover: 154 49 42;
+  --ds-down-soft: 181 61 53;
+  --ds-down-contrast: 250 247 240;
+  --ds-warn: 134 86 12;
+  --ds-warn-soft: 134 86 12;
+  --ds-info: 43 98 142;
+  --ds-info-soft: 43 98 142;
+  --ds-overlay: 41 34 26;
+  --ds-focus-ring: 142 89 36;
+  --ds-hover: 232 225 210;
+  --ds-hover-strong: 224 216 199;
+  --ds-active: 215 206 187;
+  --ds-text-disabled: 152 138 114;
+  --ds-bg-disabled: 225 217 201;
+  --ds-shadow-card: 0 1px 2px rgb(41 34 26 / 0.06);
+  --ds-shadow-popover: 0 8px 24px -4px rgb(41 34 26 / 0.16), 0 2px 6px -1px rgb(41 34 26 / 0.09);
+  --ds-shadow-modal: 0 20px 48px -12px rgb(41 34 26 / 0.24), 0 4px 12px -2px rgb(41 34 26 / 0.12);
+}

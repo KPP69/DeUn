@@ -1,0 +1,98 @@
+//! DeUn Tauri v2 desktop shell entry point.
+
+use std::path::PathBuf;
+
+use tauri::Manager;
+use tracing_subscriber::EnvFilter;
+
+pub mod bridge;
+pub mod commands;
+pub mod state;
+pub mod storage;
+
+use crate::state::AppState;
+
+fn resolve_data_dir() -> (PathBuf, bool) {
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        let portable_dir = dir.join("data");
+        if portable_dir.exists() || std::fs::create_dir_all(&portable_dir).is_ok() {
+            return (portable_dir, true);
+        }
+    }
+    let fallback = std::env::current_dir()
+        .unwrap_or_else(|_| PathBuf::from("."))
+        .join("data");
+    (fallback, false)
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(
+            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
+        )
+        .try_init();
+
+    let (data_dir, portable) = resolve_data_dir();
+    let app_state = AppState::init(data_dir, portable).expect("failed to initialize DeUn AppState");
+
+    tauri::Builder::default()
+        .plugin(tauri_plugin_opener::init())
+        .manage(app_state.clone())
+        .setup(move |app| {
+            let handle = app.handle().clone();
+            bridge::spawn_bridges(handle, app_state.clone());
+            // Warm catalog in background without blocking window startup.
+            let catalog = app_state.catalog.clone();
+            tauri::async_runtime::spawn(async move {
+                catalog.refresh_exchanges(&[], false).await;
+            });
+            if let Some(win) = app.get_webview_window("main") {
+                let _ = win.set_title("DeUn");
+            }
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            // Accounts, vault, proxy & system
+            commands::accounts::get_app_info,
+            commands::accounts::get_vault_status,
+            commands::accounts::get_venue_schemas,
+            commands::accounts::get_proxy,
+            commands::accounts::set_proxy,
+            commands::accounts::list_accounts,
+            commands::accounts::create_account,
+            commands::accounts::update_account,
+            commands::accounts::delete_account,
+            commands::accounts::connect_account,
+            commands::accounts::disconnect_account,
+            commands::accounts::list_account_live,
+            // Market catalog & realtime streams
+            commands::market::search_market_info,
+            commands::market::rank_common_symbols,
+            commands::market::refresh_market_catalog,
+            commands::market::refresh_quotes,
+            commands::market::get_catalog_status,
+            commands::market::set_stream_symbols,
+            commands::market::get_runtime_snapshot,
+            // Manual trading & order queries
+            commands::trading::place_order,
+            commands::trading::cancel_order,
+            commands::trading::list_open_orders,
+            commands::trading::list_order_records,
+            commands::trading::list_order_fills,
+            // Strategies & analysis
+            commands::strategy::list_strategies,
+            commands::strategy::list_strategy_records,
+            commands::strategy::save_strategy,
+            commands::strategy::set_strategy_enabled,
+            commands::strategy::delete_strategy,
+            commands::strategy::disable_all_strategies,
+            commands::strategy::close_strategy_positions,
+            commands::strategy::analyze_premium,
+            commands::strategy::analyze_auto_pool,
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running DeUn application");
+}
