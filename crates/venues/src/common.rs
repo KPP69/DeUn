@@ -98,7 +98,7 @@ impl CoolDown {
             if matches!(code, Some(418) | Some(429)) {
                 return Err(VenueError::RateLimited { code, msg });
             }
-            return Err(VenueError::Rejected { code, msg });
+            return Err(VenueError::rejected_with(code, deun_core::RejectReason::Unknown, msg));
         }
         Ok(())
     }

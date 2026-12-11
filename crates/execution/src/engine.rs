@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use deun_core::precision::{align_down, align_price_for_order_type, align_up, to_decimal};
-use deun_core::{OrderInfo, OrderRequest, OrderStatus, VenueError};
+use deun_core::{OrderInfo, OrderRequest, OrderStatus, RejectReason, VenueError};
 use deun_market_data::MarketCatalog;
 use deun_venues::common::now_ms;
 use rust_decimal::Decimal;
@@ -46,6 +46,26 @@ pub enum ExecutionError {
     Venue(#[from] VenueError),
     #[error("订单结果未确认（{cloid}）：{reason}")]
     Unresolved { cloid: String, reason: String },
+}
+
+impl ExecutionError {
+    /// Strongly-typed rejection reason, if this error is a venue rejection,
+    /// rate limit, or local parameter validation failure.
+    pub fn reject_reason(&self) -> Option<RejectReason> {
+        match self {
+            Self::Venue(v) => v.reject_reason(),
+            Self::Validation(_) => Some(RejectReason::InvalidParams),
+            Self::CircuitBreakerOpen { .. }
+            | Self::DuplicateClientOrderId(_)
+            | Self::AccountNotConnected(_)
+            | Self::Unresolved { .. } => None,
+        }
+    }
+
+    /// True strictly when the venue driver classified the rejection as [`RejectReason::MinNotional`].
+    pub fn is_min_notional(&self) -> bool {
+        self.reject_reason() == Some(RejectReason::MinNotional)
+    }
 }
 
 /// Snapshot of the consecutive-failure circuit breaker.
@@ -754,27 +774,6 @@ impl ExecutionEngine {
     }
 }
 
-/// Unified detector for exchange minimum-notional / minimum-order-size rejections.
-pub fn is_min_notional_rejection(err: &str) -> bool {
-    let low = err.to_ascii_lowercase();
-    low.contains("min_notional")
-        || low.contains("min notional")
-        || low.contains("minimum notional")
-        || low.contains("mintradentl")
-        || low.contains("min order notional")
-        || low.contains("min_order_size")
-        || low.contains("min order size")
-        || low.contains("size too small")
-        || low.contains("notional too small")
-        || low.contains("below minimum")
-        || low.contains("order value")
-        || low.contains("21753")
-        || err.contains("最小下单额")
-        || err.contains("最小名义")
-        || err.contains("最小下单量")
-        || err.contains("低于最小")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1171,5 +1170,35 @@ mod tests {
             .await;
         assert!(!nan_check.matched);
         assert!(nan_check.error.is_some());
+    }
+
+    #[test]
+    fn execution_error_reject_reason_and_is_min_notional() {
+        let min_err = ExecutionError::Venue(VenueError::rejected_with(
+            Some(21706),
+            RejectReason::MinNotional,
+            "min_base_amount",
+        ));
+        assert_eq!(min_err.reject_reason(), Some(RejectReason::MinNotional));
+        assert!(min_err.is_min_notional());
+
+        let sym_err = ExecutionError::Venue(VenueError::rejected_with(
+            Some(21753),
+            RejectReason::SymbolRestricted,
+            "too far from index price",
+        ));
+        assert_eq!(sym_err.reject_reason(), Some(RejectReason::SymbolRestricted));
+        assert!(!sym_err.is_min_notional());
+
+        let val_err = ExecutionError::Validation("qty <= 0".into());
+        assert_eq!(val_err.reject_reason(), Some(RejectReason::InvalidParams));
+        assert!(!val_err.is_min_notional());
+
+        let unres = ExecutionError::Unresolved {
+            cloid: "c1".into(),
+            reason: "timeout".into(),
+        };
+        assert_eq!(unres.reject_reason(), None);
+        assert!(!unres.is_min_notional());
     }
 }

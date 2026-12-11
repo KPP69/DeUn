@@ -6,7 +6,8 @@ use std::time::{Duration, Instant};
 
 use deun_core::precision::{align_down, align_price_for_side, align_up, to_decimal};
 use deun_core::{
-    Order, OrderInfo, OrderRequest, OrderStatus, TradeInfo, UNKNOWN_OID, VenueError, VenueResult,
+    Order, OrderInfo, OrderRequest, OrderStatus, RejectReason, TradeInfo, UNKNOWN_OID, VenueError,
+    VenueResult,
 };
 use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive;
@@ -127,58 +128,120 @@ pub fn map_order_status(s: &str, filled: f64) -> OrderStatus {
     }
 }
 
+/// Classify an Arcus `rejectionReason` / error message into a strongly-typed [`RejectReason`].
+pub fn classify_arcus_error(reason: &str, msg: &str) -> RejectReason {
+    let r_up = reason.trim().to_ascii_uppercase();
+    let m_low = msg.trim().to_ascii_lowercase();
+    let r_low = reason.trim().to_ascii_lowercase();
+
+    if r_up == "ORDER_NOT_FOUND" || m_low == UNKNOWN_OID.to_ascii_lowercase() {
+        return RejectReason::OrderNotFound;
+    }
+    if r_up == "FILL_WILL_EXCEED_TRADING_BOUND"
+        || msg.contains("FILL_WILL_EXCEED_TRADING_BOUND")
+        || r_up == "MARKET_CLOSED"
+        || r_up == "TRADING_HALTED"
+    {
+        return RejectReason::SymbolRestricted;
+    }
+    if r_up == "INSUFFICIENT_MARGIN"
+        || r_up == "INSUFFICIENT_BALANCE"
+        || m_low.contains("insufficient margin")
+        || m_low.contains("not enough margin")
+        || m_low.contains("insufficient balance")
+    {
+        return RejectReason::InsufficientMargin;
+    }
+    if r_up == "POST_ONLY"
+        || r_up.contains("POST_ONLY")
+        || m_low.contains("post only")
+        || m_low.contains("post_only")
+    {
+        return RejectReason::PostOnlyCrossed;
+    }
+    if r_up == "REDUCE_ONLY"
+        || r_up.contains("REDUCE_ONLY")
+        || m_low.contains("reduce only")
+        || m_low.contains("reduce_only")
+    {
+        return RejectReason::ReduceOnlyRejected;
+    }
+    if r_low.contains("min_notional")
+        || r_low.contains("min_size")
+        || m_low.contains("min_notional")
+        || m_low.contains("min notional")
+        || m_low.contains("minimum notional")
+        || m_low.contains("min_size")
+    {
+        return RejectReason::MinNotional;
+    }
+    if m_low.contains("rate limit") || m_low.contains("too many requests") {
+        return RejectReason::RateLimited;
+    }
+    RejectReason::Unknown
+}
+
 pub fn map_order_error(status: reqwest::StatusCode, body: &str) -> VenueError {
     let v: Value = serde_json::from_str(body).unwrap_or(Value::Null);
     let msg = v["error"].as_str().unwrap_or("").to_string();
-    let reason = v["rejectionReason"].as_str().unwrap_or("");
-    if reason == "ORDER_NOT_FOUND" {
-        return VenueError::rejected(UNKNOWN_OID.to_string());
+    let reason_str = v["rejectionReason"].as_str().unwrap_or("");
+    if reason_str == "ORDER_NOT_FOUND" || status.as_u16() == 404 {
+        return VenueError::rejected_with(None, RejectReason::OrderNotFound, UNKNOWN_OID.to_string());
     }
-    if reason == "FILL_WILL_EXCEED_TRADING_BOUND"
+    if reason_str == "FILL_WILL_EXCEED_TRADING_BOUND"
         || msg.contains("FILL_WILL_EXCEED_TRADING_BOUND")
     {
-        return VenueError::Rejected {
-            code: None,
-            msg: "超出 Arcus 盘后交易价格限制（FILL_WILL_EXCEED_TRADING_BOUND）".to_string(),
-        };
+        return VenueError::rejected_with(
+            None,
+            RejectReason::SymbolRestricted,
+            "超出 Arcus 盘后交易价格限制（FILL_WILL_EXCEED_TRADING_BOUND）".to_string(),
+        );
     }
-    if status.as_u16() == 404 {
-        return VenueError::rejected(UNKNOWN_OID.to_string());
-    }
-    if status.is_success() {
-        let detail = if !reason.is_empty() {
-            reason.to_string()
-        } else if !msg.is_empty() {
-            msg
-        } else if let Some(st) = v["status"].as_str() {
-            st.to_string()
-        } else {
-            body.chars().take(200).collect()
-        };
-        return VenueError::Rejected {
-            code: None,
-            msg: detail,
-        };
-    }
-    match status.as_u16() {
-        429 => VenueError::RateLimited {
-            code: None,
+    if status.as_u16() == 429 {
+        return VenueError::RateLimited {
+            code: Some(429),
             msg: if msg.is_empty() {
                 "请求过于频繁".to_string()
             } else {
                 msg
             },
-        },
-        _ if status.is_client_error() => VenueError::Rejected {
-            code: None,
-            msg: if msg.is_empty() {
-                body.chars().take(200).collect()
-            } else {
-                msg
-            },
-        },
-        _ => VenueError::transport(format!("Arcus 接口返回 HTTP {status}")),
+        };
     }
+    if status.is_success() {
+        let detail = if !reason_str.is_empty() {
+            reason_str.to_string()
+        } else if !msg.is_empty() {
+            msg.clone()
+        } else if let Some(st) = v["status"].as_str() {
+            st.to_string()
+        } else {
+            body.chars().take(200).collect()
+        };
+        let classified = classify_arcus_error(reason_str, &detail);
+        if classified == RejectReason::RateLimited {
+            return VenueError::RateLimited {
+                code: Some(429),
+                msg: detail,
+            };
+        }
+        return VenueError::rejected_with(None, classified, detail);
+    }
+    if status.is_client_error() {
+        let detail = if msg.is_empty() {
+            body.chars().take(200).collect()
+        } else {
+            msg
+        };
+        let classified = classify_arcus_error(reason_str, &detail);
+        if classified == RejectReason::RateLimited {
+            return VenueError::RateLimited {
+                code: Some(429),
+                msg: detail,
+            };
+        }
+        return VenueError::rejected_with(None, classified, detail);
+    }
+    VenueError::transport(format!("Arcus 接口返回 HTTP {status}"))
 }
 
 #[derive(Debug, Clone)]
@@ -281,7 +344,7 @@ fn cancel_id(order_id: &str) -> Result<CancelId, VenueError> {
     } else if is_arcus_order_id(s) {
         Ok(CancelId::Order)
     } else {
-        Err(VenueError::rejected(format!("无法识别的订单号：{order_id}")))
+        Err(VenueError::invalid_params(format!("无法识别的订单号：{order_id}")))
     }
 }
 
@@ -311,7 +374,7 @@ impl ArcusAdapter {
             .await
             .map_err(|e| VenueError::transport(format!("Arcus 市场解析失败：{e}")))?;
         let row = parse_market_row(&v, symbol).ok_or_else(|| {
-            VenueError::rejected(format!("无法下单：标的 {symbol} 未在 Arcus 上线"))
+            VenueError::invalid_params(format!("无法下单：标的 {symbol} 未在 Arcus 上线"))
         })?;
         let row = Arc::new(row);
         self.markets
@@ -397,18 +460,18 @@ impl ArcusAdapter {
             "buy" => (0i64, "BUY"),
             "sell" => (1i64, "SELL"),
             _ => {
-                return Err(VenueError::rejected(format!(
+                return Err(VenueError::invalid_params(format!(
                     "不支持的下单方向：{}",
                     req.side
                 )));
             }
         };
         if req.quantity <= 0.0 {
-            return Err(VenueError::rejected("下单数量必须大于 0".to_string()));
+            return Err(VenueError::invalid_params("下单数量必须大于 0".to_string()));
         }
         if let Some(trigger_px) = req.trigger_px {
             if !trigger_px.is_finite() || trigger_px <= 0.0 {
-                return Err(VenueError::rejected("触发价必须大于 0".to_string()));
+                return Err(VenueError::invalid_params("触发价必须大于 0".to_string()));
             }
             let is_market = req.trigger_is_market.or(req.is_market).unwrap_or(true);
             let tpsl = match req.tpsl.as_deref() {
@@ -422,18 +485,18 @@ impl ArcusAdapter {
             };
             let market = self.market_row(&req.symbol).await?;
             let trig_tick = tick_for_price(&market.tick_tiers, trigger_px)
-                .ok_or_else(|| VenueError::rejected("无法下单：该标的无可用 tick 档位".to_string()))?;
+                .ok_or_else(|| VenueError::invalid_params("无法下单：该标的无可用 tick 档位".to_string()))?;
             let exec_tick = tick_for_price(&market.tick_tiers, exec_px)
-                .ok_or_else(|| VenueError::rejected("无法下单：该标的无可用 tick 档位".to_string()))?;
+                .ok_or_else(|| VenueError::invalid_params("无法下单：该标的无可用 tick 档位".to_string()))?;
             let trigger_dec = align_price_decimal(trigger_px, trig_tick, side == 0, is_market);
             let rounded_dec = align_price_decimal(exec_px, exec_tick, side == 0, is_market);
             let rounded = rounded_dec.to_f64().unwrap_or(0.0);
             if rounded <= 0.0 {
-                return Err(VenueError::rejected("归整后价格不大于 0，无法下单".to_string()));
+                return Err(VenueError::invalid_params("归整后价格不大于 0，无法下单".to_string()));
             }
-            let p = to_ticks_decimal(rounded_dec, market.tick_size).map_err(VenueError::rejected)?;
-            let tp = to_ticks_decimal(trigger_dec, market.tick_size).map_err(VenueError::rejected)?;
-            let q = to_quantums(req.quantity, market.step_size).map_err(VenueError::rejected)?;
+            let p = to_ticks_decimal(rounded_dec, market.tick_size).map_err(VenueError::invalid_params)?;
+            let tp = to_ticks_decimal(trigger_dec, market.tick_size).map_err(VenueError::invalid_params)?;
+            let q = to_quantums(req.quantity, market.step_size).map_err(VenueError::invalid_params)?;
             let (tif, order_type, time_in_force) = if is_market {
                 (2i64, "MARKET", "IOC")
             } else {
@@ -502,28 +565,28 @@ impl ArcusAdapter {
             "ioc" => (2i64, "LIMIT", "IOC"),
             "post_only" => (3i64, "LIMIT", "ALO"),
             "market" => (2i64, "MARKET", "IOC"),
-            other => return Err(VenueError::rejected(format!("不支持的订单类型：{other}"))),
+            other => return Err(VenueError::invalid_params(format!("不支持的订单类型：{other}"))),
         };
         let price = req
             .price
             .filter(|p| *p > 0.0)
-            .ok_or_else(|| VenueError::rejected("下单必须有大于 0 的价格".to_string()))?;
+            .ok_or_else(|| VenueError::invalid_params("下单必须有大于 0 的价格".to_string()))?;
         let market = self.market_row(&req.symbol).await?;
         let tick = tick_for_price(&market.tick_tiers, price)
-            .ok_or_else(|| VenueError::rejected("无法下单：该标的无可用 tick 档位".to_string()))?;
+            .ok_or_else(|| VenueError::invalid_params("无法下单：该标的无可用 tick 档位".to_string()))?;
         let is_taker = matches!(req.order_type.as_str(), "ioc" | "market");
         let rounded_dec = align_price_decimal(price, tick, side == 0, is_taker);
         let rounded = rounded_dec.to_f64().unwrap_or(0.0);
         if rounded <= 0.0 {
-            return Err(VenueError::rejected("归整后价格不大于 0，无法下单".to_string()));
+            return Err(VenueError::invalid_params("归整后价格不大于 0，无法下单".to_string()));
         }
         if market.mark_price > 0.0 && (rounded - market.mark_price).abs() / market.mark_price > 0.10 {
-            return Err(VenueError::rejected(
+            return Err(VenueError::invalid_params(
                 "归整后价格偏离标记价超过 10%，无法下单".to_string(),
             ));
         }
-        let p = to_ticks_decimal(rounded_dec, market.tick_size).map_err(VenueError::rejected)?;
-        let q = to_quantums(req.quantity, market.step_size).map_err(VenueError::rejected)?;
+        let p = to_ticks_decimal(rounded_dec, market.tick_size).map_err(VenueError::invalid_params)?;
+        let q = to_quantums(req.quantity, market.step_size).map_err(VenueError::invalid_params)?;
         let cloid = req.client_order_id.clone().unwrap_or_default();
         let (ts, v) = {
             let _write_guard = self.write_lock.lock().await;
@@ -618,7 +681,7 @@ impl ArcusAdapter {
     pub(crate) async fn cancel_order_arcus(&self, order_id: &str, symbol: &str) -> VenueResult<()> {
         self.check_cool()?;
         if symbol.is_empty() {
-            return Err(VenueError::rejected("撤单缺少标的".to_string()));
+            return Err(VenueError::invalid_params("撤单缺少标的".to_string()));
         }
         let (signed_key, kind, target_id) = if !order_id.starts_with("0x")
             && !order_id.starts_with("0X")
@@ -673,10 +736,10 @@ impl ArcusAdapter {
     pub(crate) async fn set_leverage_arcus(&self, symbol: &str, leverage: u32) -> VenueResult<()> {
         self.check_cool()?;
         if symbol.is_empty() {
-            return Err(VenueError::rejected("设置杠杆缺少标的".to_string()));
+            return Err(VenueError::invalid_params("设置杠杆缺少标的".to_string()));
         }
         if leverage == 0 {
-            return Err(VenueError::rejected("杠杆倍数必须大于 0".to_string()));
+            return Err(VenueError::invalid_params("杠杆倍数必须大于 0".to_string()));
         }
         let market = self.market_row(symbol).await?;
         let body_json = sign::canonical_json(&[
@@ -763,7 +826,7 @@ impl ArcusAdapter {
         self.check_cool()?;
         let oid = oid.trim();
         if oid.is_empty() {
-            return Err(VenueError::rejected(UNKNOWN_OID.to_string()));
+            return Err(VenueError::rejected_with(None, RejectReason::OrderNotFound, UNKNOWN_OID.to_string()));
         }
         let v = self
             .unsigned_get(&format!(
@@ -825,7 +888,7 @@ impl ArcusAdapter {
                     None
                 }
             })
-            .ok_or_else(|| VenueError::rejected(UNKNOWN_OID.to_string()))?;
+            .ok_or_else(|| VenueError::rejected_with(None, RejectReason::OrderNotFound, UNKNOWN_OID.to_string()))?;
         let mut parsed = self.query_order_by_id_arcus(&oid).await?;
         if parsed.client_order_id.is_empty() {
             parsed.client_order_id = cloid.to_string();
@@ -848,7 +911,7 @@ impl ArcusAdapter {
                     None
                 }
             })
-            .ok_or_else(|| VenueError::rejected(UNKNOWN_OID.to_string()))?;
+            .ok_or_else(|| VenueError::rejected_with(None, RejectReason::OrderNotFound, UNKNOWN_OID.to_string()))?;
         let mut url = format!(
             "/v1/fills?address={}&accountIndex=0&limit=100",
             self.address
@@ -902,5 +965,54 @@ mod tests {
             Ok(CancelId::Client)
         ));
         assert!(cancel_id("not-valid!").is_err());
+    }
+
+    #[test]
+    fn map_order_error_classifies_arcus_reasons() {
+        let bound = map_order_error(
+            reqwest::StatusCode::OK,
+            r#"{"status":"REJECTED","rejectionReason":"FILL_WILL_EXCEED_TRADING_BOUND"}"#,
+        );
+        assert_eq!(bound.reject_reason(), Some(RejectReason::SymbolRestricted));
+
+        let nf = map_order_error(
+            reqwest::StatusCode::BAD_REQUEST,
+            r#"{"rejectionReason":"ORDER_NOT_FOUND"}"#,
+        );
+        assert_eq!(nf.reject_reason(), Some(RejectReason::OrderNotFound));
+
+        let rl = map_order_error(reqwest::StatusCode::TOO_MANY_REQUESTS, r#"{"error":"limit"}"#);
+        assert!(matches!(rl, VenueError::RateLimited { .. }));
+        assert_eq!(rl.reject_reason(), Some(RejectReason::RateLimited));
+
+        let margin = map_order_error(
+            reqwest::StatusCode::OK,
+            r#"{"status":"REJECTED","rejectionReason":"INSUFFICIENT_MARGIN"}"#,
+        );
+        assert_eq!(margin.reject_reason(), Some(RejectReason::InsufficientMargin));
+
+        let po = map_order_error(
+            reqwest::StatusCode::OK,
+            r#"{"status":"REJECTED","rejectionReason":"POST_ONLY"}"#,
+        );
+        assert_eq!(po.reject_reason(), Some(RejectReason::PostOnlyCrossed));
+
+        let ro = map_order_error(
+            reqwest::StatusCode::OK,
+            r#"{"status":"REJECTED","rejectionReason":"REDUCE_ONLY"}"#,
+        );
+        assert_eq!(ro.reject_reason(), Some(RejectReason::ReduceOnlyRejected));
+
+        let min_n = map_order_error(
+            reqwest::StatusCode::BAD_REQUEST,
+            r#"{"error":"order below min_notional"}"#,
+        );
+        assert_eq!(min_n.reject_reason(), Some(RejectReason::MinNotional));
+
+        let unk = map_order_error(
+            reqwest::StatusCode::BAD_REQUEST,
+            r#"{"error":"something completely novel"}"#,
+        );
+        assert_eq!(unk.reject_reason(), Some(RejectReason::Unknown));
     }
 }

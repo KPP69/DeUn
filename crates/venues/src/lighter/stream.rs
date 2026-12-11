@@ -11,7 +11,7 @@ pub fn stream_plan(
     market_id: Option<u64>,
 ) -> VenueResult<StreamPlan> {
     let market_id = market_id
-        .ok_or_else(|| VenueError::rejected(format!("目录中没有 {symbol} 的市场编号")))?;
+        .ok_or_else(|| VenueError::invalid_params(format!("目录中没有 {symbol} 的市场编号")))?;
     let base = network.ws_url();
     Ok(StreamPlan {
         kind: StreamKind::Lighter,

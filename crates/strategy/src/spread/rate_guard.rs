@@ -16,6 +16,8 @@
 use std::collections::{HashMap, VecDeque};
 use std::sync::Mutex;
 
+use deun_core::RejectReason;
+
 /// Exchange/account pause duration for rate-limit and margin rejections (10s).
 pub const TRANSIENT_PAUSE_MS: i64 = 10_000;
 /// Auto-mode single-symbol restriction cooldown (5 minutes).
@@ -98,38 +100,22 @@ pub enum RejectionKind {
     Fatal,
 }
 
-/// Classify an exchange rejection error string into one of the tiered cooldown classes.
-pub fn classify_rejection(err: &str, is_auto_mode: bool) -> RejectionKind {
-    let low = err.to_ascii_lowercase();
-    if low.contains("429")
-        || low.contains("418")
-        || low.contains("rate limit")
-        || low.contains("too many requests")
-        || err.contains("限频")
-        || err.contains("频率限制")
-    {
-        return RejectionKind::RateLimit;
+/// Classify a strongly-typed [`RejectReason`] into one of the tiered cooldown classes.
+///
+/// Pure enum match with zero string `.contains(...)` parsing; venue-specific error
+/// classification lives exclusively in `crates/venues`.
+pub fn classify_reject_reason(
+    reason: Option<RejectReason>,
+    is_auto_mode: bool,
+) -> RejectionKind {
+    match reason {
+        Some(RejectReason::RateLimited) => RejectionKind::RateLimit,
+        Some(RejectReason::InsufficientMargin) => RejectionKind::InsufficientMargin,
+        Some(RejectReason::SymbolRestricted | RejectReason::MinNotional) if is_auto_mode => {
+            RejectionKind::AutoSymbolRestricted
+        }
+        _ => RejectionKind::Fatal,
     }
-    if low.contains("perpmargin")
-        || low.contains("not enough margin")
-        || low.contains("insufficient margin")
-        || low.contains("insufficient balance")
-        || err.contains("保证金不足")
-    {
-        return RejectionKind::InsufficientMargin;
-    }
-    if is_auto_mode
-        && (low.contains("oracle")
-            || low.contains("openinterestcap")
-            || low.contains("open interest cap")
-            || low.contains("mintradentl")
-            || low.contains("perpmaxposition")
-            || low.contains("21753")
-            || low.contains("21638"))
-    {
-        return RejectionKind::AutoSymbolRestricted;
-    }
-    RejectionKind::Fatal
 }
 
 #[derive(Default)]
@@ -262,11 +248,11 @@ impl SpreadCooldownGuard {
         exchange_id: &str,
         account_id: &str,
         base_symbol: &str,
-        err: &str,
+        reason: Option<RejectReason>,
         is_auto_mode: bool,
         now_ms: i64,
     ) -> RejectionKind {
-        let kind = classify_rejection(err, is_auto_mode);
+        let kind = classify_reject_reason(reason, is_auto_mode);
         let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
         match kind {
             RejectionKind::RateLimit => {
@@ -346,24 +332,43 @@ mod tests {
     fn four_category_tiered_cooldowns_classify_accurately() {
         let cg = SpreadCooldownGuard::new();
         assert_eq!(
-            cg.handle_rejection("s1", "hyperliquid", "a1", "BTC", "HTTP 429 Too Many Requests", true, 1000),
+            cg.handle_rejection("s1", "hyperliquid", "a1", "BTC", Some(RejectReason::RateLimited), true, 1000),
             RejectionKind::RateLimit
         );
         assert!(cg.active_pause_reason("s1", "hyperliquid", "lighter", "a1", "a2", 5000).is_some());
         assert!(cg.active_pause_reason("s1", "hyperliquid", "lighter", "a1", "a2", 12_000).is_none());
 
         assert_eq!(
-            cg.handle_rejection("s1", "hyperliquid", "a1", "BTC", "PerpMargin: not enough margin", true, 20_000),
+            cg.handle_rejection("s1", "hyperliquid", "a1", "BTC", Some(RejectReason::InsufficientMargin), true, 20_000),
             RejectionKind::InsufficientMargin
         );
         assert!(cg.active_pause_reason("s1", "hyperliquid", "lighter", "a1", "a2", 25_000).is_some());
 
         assert_eq!(
-            cg.handle_rejection("s1", "hyperliquid", "a1", "HYPE", "OpenInterestCap 21753", true, 30_000),
+            cg.handle_rejection("s1", "hyperliquid", "a1", "HYPE", Some(RejectReason::SymbolRestricted), true, 30_000),
             RejectionKind::AutoSymbolRestricted
         );
         assert!(cg.is_symbol_cooled_down("s1", "HYPE", 40_000));
         assert!(!cg.is_symbol_cooled_down("s1", "BTC", 40_000));
+
+        // Non-auto mode treats SymbolRestricted / MinNotional as Fatal; Unknown / None always Fatal.
+        assert_eq!(
+            classify_reject_reason(Some(RejectReason::SymbolRestricted), false),
+            RejectionKind::Fatal
+        );
+        assert_eq!(
+            classify_reject_reason(Some(RejectReason::MinNotional), true),
+            RejectionKind::AutoSymbolRestricted
+        );
+        assert_eq!(
+            classify_reject_reason(Some(RejectReason::MinNotional), false),
+            RejectionKind::Fatal
+        );
+        assert_eq!(
+            classify_reject_reason(Some(RejectReason::Unknown), true),
+            RejectionKind::Fatal
+        );
+        assert_eq!(classify_reject_reason(None, true), RejectionKind::Fatal);
 
         // 3 consecutive IOC zero fills trigger strategy cooldown.
         assert!(!cg.record_ioc_zero_fill("s1", 10.0, 50_000));

@@ -5,7 +5,7 @@
 //!    if already matched, return immediately.
 //! 2. Heavy leg 4-tier escalating slippage ladder (based on `hedge_slippage_bps`,
 //!    capped at `80.0` bps) sending `reduce_only` IOC close orders; immediately
-//!    stops the ladder on `is_min_notional_rejection`.
+//!    stops the ladder on `ExecutionError::is_min_notional()`.
 //! 3. If net exposure still remains, attempt 1 light-leg `align_down` top-up
 //!    after verifying `1.05x` available margin on the light leg.
 //! 4. Re-verify via REST; if residual delta falls within the dust exemption,
@@ -18,7 +18,7 @@ use std::sync::Arc;
 
 use deun_core::precision::{align_down, to_decimal};
 use deun_core::{LegRef, OrderRequest, OrderStatus};
-use deun_execution::{DualLegPositionCheck, ExecutionEngine, is_min_notional_rejection};
+use deun_execution::{DualLegPositionCheck, ExecutionEngine};
 use rust_decimal::prelude::ToPrimitive;
 use serde::{Deserialize, Serialize};
 
@@ -226,7 +226,7 @@ impl RescueEngine {
                 }
                 Err(err) => {
                     let msg = err.to_string();
-                    if is_min_notional_rejection(&msg) {
+                    if err.is_min_notional() {
                         hit_min_notional = true;
                         tracing::info!(
                             "[rescue:{strategy_id}] heavy leg ladder stopped early on min_notional: {msg}"
@@ -374,7 +374,7 @@ impl RescueEngine {
                     };
                 }
                 Ok(_) => {}
-                Err(err) if is_min_notional_rejection(&err.to_string()) => {
+                Err(err) if err.is_min_notional() => {
                     match self
                         .execution
                         .bump_and_flatten_leg(
@@ -445,8 +445,8 @@ mod tests {
     use super::*;
     use async_trait::async_trait;
     use deun_core::{
-        Instrument, LivePosition, Order, OrderInfo, PrivateVenue, TradeInfo, VenueError,
-        VenueResult,
+        Instrument, LivePosition, Order, OrderInfo, PrivateVenue, RejectReason, TradeInfo,
+        VenueError, VenueResult,
     };
     use deun_execution::{AccountManager, ExecutionEvent, OrderStore, ReconcileEngine};
     use deun_market_data::MarketCatalog;
@@ -492,7 +492,9 @@ mod tests {
             self.orders.lock().unwrap().push(req.clone());
             let notional = req.quantity * req.price.unwrap_or(100.0);
             if req.reduce_only && notional < 10.0 {
-                return Err(VenueError::rejected(
+                return Err(VenueError::rejected_with(
+                    None,
+                    RejectReason::MinNotional,
                     "Order must have minimum value of $10 (MinTradeNtl)",
                 ));
             }

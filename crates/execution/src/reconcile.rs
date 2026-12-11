@@ -11,7 +11,7 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
-use deun_core::{LegRef, LivePosition, OrderInfo, OrderStatus, UNKNOWN_OID, VenueError};
+use deun_core::{RejectReason, LegRef, LivePosition, OrderInfo, OrderStatus, UNKNOWN_OID, VenueError};
 use deun_venues::common::now_ms;
 use serde::{Deserialize, Serialize};
 use tokio::task::JoinHandle;
@@ -94,7 +94,7 @@ impl ReconcileEngine {
                 let merged = self.merge_and_sync_fills(account_id, cloid, &info).await;
                 return ReconcileOutcome::Resolved(Box::new(merged));
             }
-            Err(VenueError::Rejected { ref msg, .. }) if msg.contains(UNKNOWN_OID) => {
+            Err(VenueError::Rejected { reason, ref msg, .. }) if reason == RejectReason::OrderNotFound || msg.contains(UNKNOWN_OID) => {
                 // Fall through to oid / open-orders check before declaring NotFound.
             }
             Err(VenueError::Unsupported(_)) => {
@@ -115,7 +115,7 @@ impl ReconcileEngine {
                     let merged = self.merge_and_sync_fills(account_id, cloid, &queried).await;
                     return ReconcileOutcome::Resolved(Box::new(merged));
                 }
-                Err(VenueError::Rejected { ref msg, .. }) if msg.contains(UNKNOWN_OID) => {}
+                Err(VenueError::Rejected { reason, ref msg, .. }) if reason == RejectReason::OrderNotFound || msg.contains(UNKNOWN_OID) => {}
                 Err(VenueError::Unsupported(_)) => {}
                 Err(err) => return ReconcileOutcome::StillUnknown(err.to_string()),
             }

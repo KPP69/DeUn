@@ -49,7 +49,7 @@ pub use spread::premium::{
 };
 pub use spread::rate_guard::{
     AUTO_SYMBOL_COOLDOWN_MS, IOC_ZERO_FILL_STREAK_LIMIT, RateGuard, RejectionKind,
-    SpreadCooldownGuard, TRANSIENT_PAUSE_MS, classify_rejection,
+    SpreadCooldownGuard, TRANSIENT_PAUSE_MS, classify_reject_reason,
 };
 pub use spread::signal::{
     DepthWalk, SpreadDirection, SpreadQuote, SpreadSignal, SpreadSignalEngine,

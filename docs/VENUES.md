@@ -17,16 +17,40 @@
 - **绝对禁止项**：驱动层禁止注册交易所死人开关（`scheduleCancel`）、禁止在 `connect()` 或 `disconnect()` 中自动撤单或平仓、禁止直接操作 `OrderStore`。
 - **错误语义**：请求发出前的本地校验/签名错误必须返回 `pre_send() == true`；网络超时或响应体解析失败必须返回 `VenueError::UnknownOutcome`，触发上层 `Unresolved` 对账。
 
-## 3. 接入新交易所标准清单
+## 3. 强类型拒单原因映射表（`RejectReason`）
+
+`crates/core/src/error.rs` 定义了全链路强类型拒单原因枚举 `RejectReason`，`VenueError::Rejected { code, reason, msg }` 与 `VenueError::RateLimited { code, msg }` 统一通过 `reject_reason() -> Option<RejectReason>` 暴露给 `execution` 与 `strategy` 层。上层严禁通过字符串 `.contains(...)` 猜测交易所拒单原因。
+
+**映射原则**：**已核实官方错误码 / 原句优先 -> 保守英文兜底（禁用 `exceed` 等宽泛词）-> 未识别一律落入 `RejectReason::Unknown` 并完整保留原始 `code` 与 `msg`**，严禁伪造未核实的错误码。
+
+| `RejectReason` | Hyperliquid / Entropy（官方原句 + 保守兜底） | Lighter / RH Lighter（官方数字码 + 保守兜底） | Arcus（官方 `rejectionReason` / HTTP + 兜底） | Ondo Perps（官方 `error_code` / HTTP + 兜底） |
+|---|---|---|---|---|
+| `RateLimited` | HTTP `429`；账户 WS `post` 错误或文本含 `too many` / `rate limit` / `429`（统一返回 `VenueError::RateLimited`） | HTTP `429` / `code == 429`；文本含 `too many requests` / `rate limit`（统一返回 `VenueError::RateLimited`） | HTTP `429`；兜底 `rate limit` / `too many requests` | HTTP `429`；`error_code` 含 `rate_limit`；兜底 `too many requests` / `rate limit` |
+| `InsufficientMargin` | `insufficient margin` / `not enough margin` / `insufficient balance` / `PerpMargin` | 兜底：`insufficient margin` / `not enough margin` / `insufficient balance` | `INSUFFICIENT_MARGIN` / `INSUFFICIENT_BALANCE`；兜底同左 | `insufficient_margin` / `insufficient_balance`；兜底同左 |
+| `MinNotional` | `Order must have minimum` / `minimum value of` / `MinTradeNtl` / `MinTradeSpotNtl`；兜底 `minimum notional` / `min notional` | 官方码 `21706`；本地 `check_min_base_amount` 预检；文本含 `min_base_amount` / `min_quote_amount` / `invalid order base or quote amount` / `min notional` | 兜底：`min_notional` / `min notional` / `minimum notional` / `min_size` | `min_notional` / `min_order_size` / `below_minimum`；兜底 `min notional` / `minimum notional` |
+| `SymbolRestricted` | `too far from oracle` / `Open interest is capped` / `at open interest cap` / `OpenInterestCap` / `exceed margin tier limit` / `PerpMaxPosition` / `BadTriggerPx` / `oracle` | 官方码 `21638` / `21753` / `21733` / `21734` / `21735`；文本含 `order book is frozen` / `too far from the index price` / `price protection` / `open interest` | `FILL_WILL_EXCEED_TRADING_BOUND` / `MARKET_CLOSED` / `TRADING_HALTED` | `market_closed` / `market_paused` / `trading_halted` / `price_over_ui_limit_10mm` / `symbol_restricted` |
+| `PostOnlyCrossed` | `Post only` / `BadAloPx` | 兜底：`post only` / `post_only` | `POST_ONLY`（或含 `POST_ONLY`）；兜底 `post only` / `post_only` | `post_only_has_match`（或含 `post_only`）；兜底 `post only` / `post_only` |
+| `ReduceOnlyRejected` | `Reduce only` / `ReduceOnly` | 兜底：`reduce only` / `reduce_only` | `REDUCE_ONLY`（或含 `REDUCE_ONLY`）；兜底 `reduce only` / `reduce_only` | `error_code` 以 `reduce_only` 开头；兜底 `reduce only` / `reduce_only` |
+| `OrderNotFound` | `unknownOid` / `Order was never placed` / `already canceled` | `unknownOid` / `order not found` | HTTP `404` / `ORDER_NOT_FOUND` / `unknownOid` | HTTP `404` / `order_not_found` / `unknownOid` |
+| `InvalidParams` | 本地参数/精度/签名校验（`VenueError::invalid_params`） | 官方码 `21104` / `invalid nonce`（同步触发本地 nonce 重置）；本地参数/签名校验 | 本地参数/精度校验（`VenueError::invalid_params`） | 本地参数/精度校验（`VenueError::invalid_params`） |
+| `Unknown` | 其他未匹配拒单（完整保留原始 `msg`） | 其他未匹配错误码（如未核实的 `23000` 一律落入 `Unknown`，完整保留 `code` 与 `msg`） | 其他未匹配拒单（完整保留原始 `msg`） | 其他未匹配拒单（完整保留原始 `code` 与 `msg`） |
+
+**新交易所接入强制要求**：
+- 必须在驱动 `order.rs` 中实现专属错误分类函数（如 `classify_<venue>_error`），将所有 HTTP 4xx、业务错误码及账户 WS 拒单响应映射为 `RejectReason` 或 `VenueError::RateLimited`；
+- 本地参数/精度/签名校验统一使用 `VenueError::invalid_params(...)`，查单不存在统一使用 `RejectReason::OrderNotFound`；
+- 严禁在 `crates/execution` 或 `crates/strategy` 中新增针对具体交易所错误文案的字符串匹配。
+
+## 4. 接入新交易所标准清单
 
 1. **创建驱动目录**：在 `crates/venues/src/<venue>/` 下拆分 `mod.rs`、`catalog.rs`、`stream.rs`、`sign.rs`、`order.rs`、`rest.rs`、`account_ws.rs`。
 2. **实现双 trait**：
    - 公共侧实现 `deun_core::PublicVenue`（`fetch_instruments`、`fetch_tickers`、`stream_plan`、`parse_ws_frame`、`validate_credentials`、`capabilities`、`schema`）；
-   - 账户侧实现 `deun_core::PrivateVenue`（`connect`、`disconnect`、`run`、`place_order`、`cancel_order`、`get_open_orders`、`query_order_by_cloid`、`query_fills`、`fetch_positions_rest`、`set_leverage`），全部状态变更仅通过 `PrivateEvent` 发射。
+   - 账户侧实现 `deun_core::PrivateVenue`（`connect`、`disconnect`、`run`、`place_order`、`cancel_order`、`get_open_orders`、`query_order_by_cloid`、`query_fills`、`fetch_positions_rest`、`set_leverage`），全部状态变更仅通过 `PrivateEvent` 发射；
+   - 按第 3 节完成 `RejectReason` 强类型错误映射。
 3. **注册路由**：
    - 在 `crates/venues/src/lib.rs` 注册到 `all_public_venues()`、`find_public_venue()`、`build_private_venue()`；
    - 在 `crates/market_data/src/realtime.rs::exchange_mux_endpoint` 注册公共行情 WS 端点与控制帧格式。
 4. **补齐测试与文档**：
-   - 编写签名黄金向量、目录解析、WS 帧解析、错误分类与账户 WS 状态机单元测试；
+   - 编写签名黄金向量、目录解析、WS 帧解析、强类型拒单分类与账户 WS 状态机单元测试；
    - 在 `crates/venues/tests/proptest_venues_invariants.rs` 补充属性测试；
-   - 更新本文件协议对照表与 `README.md`。
+   - 更新本文件协议对照表、拒单原因映射表与 `README.md`。

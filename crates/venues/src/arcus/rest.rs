@@ -212,7 +212,7 @@ impl ArcusAdapter {
             return Ok(None);
         }
         let payload: Value = serde_json::from_str(payload_json)
-            .map_err(|e| VenueError::rejected(format!("Arcus WS 请求体构造失败：{e}")))?;
+            .map_err(|e| VenueError::invalid_params(format!("Arcus WS 请求体构造失败：{e}")))?;
         let req_id = self.ws_rpc_seq.fetch_add(1, Ordering::Relaxed);
         let frame = serde_json::json!({
             "type": "post",

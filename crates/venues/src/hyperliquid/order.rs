@@ -7,8 +7,8 @@ use std::time::Instant;
 use async_trait::async_trait;
 use deun_core::precision::{align_down, align_price_for_side, align_up, to_decimal};
 use deun_core::{
-    LivePosition, Order, OrderInfo, OrderRequest, OrderStatus, PrivateVenue, TradeInfo,
-    UNKNOWN_OID, VenueError, VenueResult,
+    LivePosition, Order, OrderInfo, OrderRequest, OrderStatus, PrivateVenue, RejectReason,
+    TradeInfo, UNKNOWN_OID, VenueError, VenueResult,
 };
 use rust_decimal::Decimal;
 use serde_json::Value;
@@ -87,6 +87,73 @@ fn tpsl_from_order_type(order_type: &str) -> Option<String> {
     }
 }
 
+/// Classify a Hyperliquid / Entropy rejection message into a strongly-typed [`RejectReason`].
+///
+/// Follows strict priority: verified official error phrases first, then conservative
+/// English fallbacks (never broad words like `"exceed"`), with anything unrecognized
+/// falling into [`RejectReason::Unknown`].
+pub fn classify_hl_error(msg: &str) -> RejectReason {
+    let low = msg.trim().to_ascii_lowercase();
+    if low.is_empty() {
+        return RejectReason::Unknown;
+    }
+    if low.contains("too many") || low.contains("rate limit") || low.contains("429") {
+        return RejectReason::RateLimited;
+    }
+    if low == UNKNOWN_OID.to_ascii_lowercase()
+        || low.contains("order was never placed")
+        || low.contains("already canceled")
+    {
+        return RejectReason::OrderNotFound;
+    }
+    if low.contains("insufficient margin")
+        || low.contains("not enough margin")
+        || low.contains("insufficient balance")
+        || low.contains("perpmargin")
+    {
+        return RejectReason::InsufficientMargin;
+    }
+    if low.contains("order must have minimum")
+        || low.contains("minimum value of")
+        || low.contains("minimum notional")
+        || low.contains("min notional")
+        || low.contains("mintradentl")
+        || low.contains("mintradespotntl")
+    {
+        return RejectReason::MinNotional;
+    }
+    if low.contains("post only") || low.contains("badalopx") {
+        return RejectReason::PostOnlyCrossed;
+    }
+    if low.contains("reduce only") || low.contains("reduceonly") {
+        return RejectReason::ReduceOnlyRejected;
+    }
+    if low.contains("too far from oracle")
+        || low.contains("open interest is capped")
+        || low.contains("at open interest cap")
+        || low.contains("openinterestcap")
+        || low.contains("exceed margin tier limit")
+        || low.contains("perpmaxposition")
+        || low.contains("badtriggerpx")
+        || low.contains("oracle")
+    {
+        return RejectReason::SymbolRestricted;
+    }
+    RejectReason::Unknown
+}
+
+pub(crate) fn hl_rejection(raw_err: &str, display_msg: String) -> VenueError {
+    let reason = classify_hl_error(raw_err);
+    if reason == RejectReason::RateLimited {
+        VenueError::RateLimited {
+            code: Some(429),
+            msg: display_msg,
+        }
+    } else {
+        VenueError::rejected_with(None, reason, display_msg)
+    }
+}
+
 pub(crate) fn parse_order_status_response(
     v: &Value,
     exchange_id: &str,
@@ -95,7 +162,7 @@ pub(crate) fn parse_order_status_response(
     fills_avg: Option<f64>,
 ) -> Result<OrderInfo, VenueError> {
     if v["status"].as_str() == Some(UNKNOWN_OID) {
-        return Err(VenueError::rejected(UNKNOWN_OID));
+        return Err(VenueError::rejected_with(None, RejectReason::OrderNotFound, UNKNOWN_OID));
     }
     let inner = &v["order"];
     let o = &inner["order"];
@@ -343,7 +410,7 @@ fn parse_place_status(first: &Value) -> VenueResult<(String, OrderStatus, f64, f
         if is_ioc_no_match_error(err) {
             Ok((String::new(), OrderStatus::Canceled, 0.0, 0.0))
         } else {
-            Err(VenueError::rejected(err.to_string()))
+            Err(hl_rejection(err, err.to_string()))
         }
     } else {
         Err(VenueError::UnknownOutcome(
@@ -380,7 +447,7 @@ impl HyperliquidAdapter {
                         )
                     })
                     .ok_or_else(|| {
-                        VenueError::rejected(format!("{symbol} 不在该交易所的标的列表中"))
+                        VenueError::invalid_params(format!("{symbol} 不在该交易所的标的列表中"))
                     });
             }
         }
@@ -414,7 +481,7 @@ impl HyperliquidAdapter {
             })
             .unwrap_or_default();
         if universe.is_empty() {
-            return Err(VenueError::rejected(
+            return Err(VenueError::invalid_params(
                 "Hyperliquid 标的列表为空，无法解析标的",
             ));
         }
@@ -433,7 +500,7 @@ impl HyperliquidAdapter {
                 })
                 .unwrap_or_default();
             dex_offset = dex_offset_for(&names, dex).ok_or_else(|| {
-                VenueError::rejected(format!("交易所未返回 {dex} dex，无法解析标的"))
+                VenueError::invalid_params(format!("交易所未返回 {dex} dex，无法解析标的"))
             })?;
         }
         let (asset, sz_dec, iso) = universe
@@ -446,7 +513,7 @@ impl HyperliquidAdapter {
                     only_isolated.get(i).copied().unwrap_or(dex_is_isolated),
                 )
             })
-            .ok_or_else(|| VenueError::rejected(format!("{symbol} 不在该交易所的标的列表中")))?;
+            .ok_or_else(|| VenueError::invalid_params(format!("{symbol} 不在该交易所的标的列表中")))?;
         *meta_slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(AssetMeta {
             fetched_at: Instant::now(),
             universe,
@@ -461,7 +528,7 @@ impl HyperliquidAdapter {
         let oid_json = if numeric {
             let n: u64 = id
                 .parse()
-                .map_err(|_| VenueError::rejected("订单号无法解析"))?;
+                .map_err(|_| VenueError::invalid_params("订单号无法解析"))?;
             serde_json::json!(n)
         } else {
             Value::String(id.to_string())
@@ -593,16 +660,16 @@ impl PrivateVenue for HyperliquidAdapter {
         let price = req
             .price
             .filter(|p| *p > 0.0)
-            .ok_or_else(|| VenueError::rejected("限价单必须有大于 0 的价格"))?;
+            .ok_or_else(|| VenueError::invalid_params("限价单必须有大于 0 的价格"))?;
         if req.quantity <= 0.0 {
-            return Err(VenueError::rejected("下单数量必须大于 0"));
+            return Err(VenueError::invalid_params("下单数量必须大于 0"));
         }
         let trigger_is_market = req.trigger_is_market.or(req.is_market).unwrap_or(true);
         let is_taker = (req.trigger_px.is_some() && trigger_is_market)
             || matches!(req.order_type.as_str(), "ioc" | "market");
         let price_wire = align_hl_price(price, sz_decimals, req.side == "buy", is_taker)
-            .map_err(VenueError::rejected)?;
-        let qty_wire = decimal_to_wire(req.quantity).map_err(VenueError::rejected)?;
+            .map_err(VenueError::invalid_params)?;
+        let qty_wire = decimal_to_wire(req.quantity).map_err(VenueError::invalid_params)?;
         let cloid = req
             .client_order_id
             .clone()
@@ -611,15 +678,15 @@ impl PrivateVenue for HyperliquidAdapter {
         let trigger_px_wire: String;
         let order_type = if let Some(tp) = req.trigger_px {
             if !tp.is_finite() || tp <= 0.0 {
-                return Err(VenueError::rejected("触发价必须大于 0"));
+                return Err(VenueError::invalid_params("触发价必须大于 0"));
             }
             let tpsl = match req.tpsl.as_deref() {
                 Some("tp") => "tp",
                 Some("sl") => "sl",
-                _ => return Err(VenueError::rejected("触发单必须指定 tpsl 为 tp 或 sl")),
+                _ => return Err(VenueError::invalid_params("触发单必须指定 tpsl 为 tp 或 sl")),
             };
             trigger_px_wire = align_hl_price(tp, sz_decimals, req.side == "buy", false)
-                .map_err(VenueError::rejected)?;
+                .map_err(VenueError::invalid_params)?;
             OrderTypeWire::Trigger {
                 is_market: trigger_is_market,
                 trigger_px: &trigger_px_wire,
@@ -631,7 +698,7 @@ impl PrivateVenue for HyperliquidAdapter {
                 "post_only" => "Alo",
                 "ioc" | "market" => "Ioc",
                 other => {
-                    return Err(VenueError::rejected(format!(
+                    return Err(VenueError::invalid_params(format!(
                         "不支持的订单类型：{other}（仅支持 limit / post_only / ioc / market）"
                     )));
                 }
@@ -650,10 +717,8 @@ impl PrivateVenue for HyperliquidAdapter {
         );
         let v = self.post_exchange(action_json, &action_mp, nonce).await?;
         if v["status"].as_str() == Some("err") {
-            return Err(VenueError::rejected(format!(
-                "交易所拒绝下单：{}",
-                v["response"].as_str().unwrap_or("未知原因")
-            )));
+            let raw = v["response"].as_str().unwrap_or("未知原因");
+            return Err(hl_rejection(raw, format!("交易所拒绝下单：{raw}")));
         }
         let first = v["response"]["data"]["statuses"]
             .as_array()
@@ -716,16 +781,14 @@ impl PrivateVenue for HyperliquidAdapter {
         } else {
             let oid: u64 = order_id
                 .parse()
-                .map_err(|_| VenueError::rejected(format!("订单号格式不正确：{order_id}")))?;
+                .map_err(|_| VenueError::invalid_params(format!("订单号格式不正确：{order_id}")))?;
             (cancel_action_mp(asset, oid), cancel_action_json(asset, oid))
         };
         let nonce = NonceAllocator::next(&agent_addr);
         let v = self.post_exchange(action_json, &action_mp, nonce).await?;
         if v["status"].as_str() == Some("err") {
-            return Err(VenueError::rejected(format!(
-                "交易所拒绝撤单：{}",
-                v["response"].as_str().unwrap_or("未知原因")
-            )));
+            let raw = v["response"].as_str().unwrap_or("未知原因");
+            return Err(hl_rejection(raw, format!("交易所拒绝撤单：{raw}")));
         }
         let first = v["response"]["data"]["statuses"]
             .as_array()
@@ -736,7 +799,7 @@ impl PrivateVenue for HyperliquidAdapter {
         if first.as_str() == Some("success") {
             Ok(())
         } else if let Some(err) = first.get("error").and_then(|e| e.as_str()) {
-            Err(VenueError::rejected(format!("交易所拒绝撤单：{err}")))
+            Err(hl_rejection(err, format!("交易所拒绝撤单：{err}")))
         } else {
             Err(VenueError::UnknownOutcome(
                 "撤单响应状态无法识别，撤单结果未知".to_string(),
@@ -762,7 +825,7 @@ impl PrivateVenue for HyperliquidAdapter {
         let oid: u64 = info
             .order_id
             .parse()
-            .map_err(|_| VenueError::rejected("订单号无法解析，无法查询成交"))?;
+            .map_err(|_| VenueError::invalid_params("订单号无法解析，无法查询成交"))?;
         let v = self
             .post_info(serde_json::json!({
                 "type": "userFillsByTime",
@@ -776,7 +839,7 @@ impl PrivateVenue for HyperliquidAdapter {
 
     async fn set_leverage(&self, symbol: &str, leverage: u32) -> VenueResult<()> {
         if leverage == 0 {
-            return Err(VenueError::rejected("杠杆倍数必须大于 0"));
+            return Err(VenueError::invalid_params("杠杆倍数必须大于 0"));
         }
         let (_secret, agent_addr) = self.signing_key()?;
         let (asset, _, only_isolated) = self.resolve_asset_info(symbol).await?;
@@ -787,10 +850,10 @@ impl PrivateVenue for HyperliquidAdapter {
         let v = self.post_exchange(action_json, &action_mp, nonce).await?;
         match v["status"].as_str() {
             Some("ok") => Ok(()),
-            Some("err") => Err(VenueError::rejected(format!(
-                "交易所拒绝设置杠杆：{}",
-                v["response"].as_str().unwrap_or("未知原因")
-            ))),
+            Some("err") => {
+                let raw = v["response"].as_str().unwrap_or("未知原因");
+                Err(hl_rejection(raw, format!("交易所拒绝设置杠杆：{raw}")))
+            }
             _ => Err(VenueError::UnknownOutcome(
                 "设置杠杆响应状态无法识别".to_string(),
             )),
@@ -813,7 +876,7 @@ impl PrivateVenue for HyperliquidAdapter {
         is_buy: bool,
         delta_usd: f64,
     ) -> VenueResult<()> {
-        let ntli = usd_to_ntli(delta_usd).map_err(VenueError::rejected)?;
+        let ntli = usd_to_ntli(delta_usd).map_err(VenueError::invalid_params)?;
         if ntli == 0 {
             return Ok(());
         }
@@ -825,10 +888,10 @@ impl PrivateVenue for HyperliquidAdapter {
         let v = self.post_exchange(action_json, &action_mp, nonce).await?;
         match v["status"].as_str() {
             Some("ok") => Ok(()),
-            Some("err") => Err(VenueError::rejected(format!(
-                "交易所拒绝划转逐仓保证金：{}",
-                v["response"].as_str().unwrap_or("未知原因")
-            ))),
+            Some("err") => {
+                let raw = v["response"].as_str().unwrap_or("未知原因");
+                Err(hl_rejection(raw, format!("交易所拒绝划转逐仓保证金：{raw}")))
+            }
             _ => Err(VenueError::UnknownOutcome(
                 "划转逐仓保证金响应状态无法识别".to_string(),
             )),
@@ -888,5 +951,65 @@ mod tests {
         let (_, status, qty, _) = parse_place_status(&v).expect("ioc cancel");
         assert_eq!(status, OrderStatus::Canceled);
         assert_eq!(qty, 0.0);
+    }
+
+    #[test]
+    fn classify_hl_error_maps_official_messages_conservatively() {
+        assert_eq!(
+            classify_hl_error("Too many requests"),
+            RejectReason::RateLimited
+        );
+        assert_eq!(
+            classify_hl_error("Order was never placed, already canceled, or filled."),
+            RejectReason::OrderNotFound
+        );
+        assert_eq!(classify_hl_error(UNKNOWN_OID), RejectReason::OrderNotFound);
+        assert_eq!(
+            classify_hl_error("Insufficient margin to place order."),
+            RejectReason::InsufficientMargin
+        );
+        assert_eq!(
+            classify_hl_error("Order must have minimum value of $10."),
+            RejectReason::MinNotional
+        );
+        assert_eq!(
+            classify_hl_error("Post only order would have immediately matched, bbo was 100."),
+            RejectReason::PostOnlyCrossed
+        );
+        assert_eq!(
+            classify_hl_error("Reduce only order would increase position."),
+            RejectReason::ReduceOnlyRejected
+        );
+        assert_eq!(
+            classify_hl_error("Order price is too far from oracle"),
+            RejectReason::SymbolRestricted
+        );
+        assert_eq!(
+            classify_hl_error("Open interest is capped."),
+            RejectReason::SymbolRestricted
+        );
+        assert_eq!(
+            classify_hl_error("Cannot exceed margin tier limit."),
+            RejectReason::SymbolRestricted
+        );
+        // Must NOT match broad "exceed" word!
+        assert_eq!(
+            classify_hl_error("Something exceed unknown limit"),
+            RejectReason::Unknown
+        );
+    }
+
+    #[test]
+    fn ws_post_error_classifies_rate_limit_and_reject_reason() {
+        let rl = super::super::sign::classify_ws_post_error(
+            "Too many cumulative requests sent".to_string(),
+        );
+        assert!(matches!(rl, VenueError::RateLimited { code: Some(429), .. }));
+        assert_eq!(rl.reject_reason(), Some(RejectReason::RateLimited));
+
+        let margin = super::super::sign::classify_ws_post_error(
+            "Insufficient margin to place order.".to_string(),
+        );
+        assert_eq!(margin.reject_reason(), Some(RejectReason::InsufficientMargin));
     }
 }

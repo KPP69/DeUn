@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use deun_core::{Order, OrderInfo, OrderRequest, OrderStatus, TradeInfo, UNKNOWN_OID, VenueError, VenueResult};
+use deun_core::{Order, OrderInfo, OrderRequest, OrderStatus, RejectReason, TradeInfo, UNKNOWN_OID, VenueError, VenueResult};
 use rust_decimal::prelude::ToPrimitive;
 use serde_json::Value;
 
@@ -39,7 +39,7 @@ pub(crate) fn resolve_lighter_trigger(
     price_decimals: u32,
 ) -> Result<(u8, u8, i64, f64), VenueError> {
     if !trigger_px.is_finite() || trigger_px <= 0.0 {
-        return Err(VenueError::rejected("触发价必须大于 0".to_string()));
+        return Err(VenueError::invalid_params("触发价必须大于 0".to_string()));
     }
     let is_tp = matches!((tpsl, req_order_type), (Some("tp"), _) | (_, "tp"));
     let (otype, tif, raw_px) = if trigger_is_market {
@@ -83,8 +83,71 @@ fn next_monotonic_nonce(fetched: i64, last: Option<i64>) -> i64 {
     }
 }
 
-fn is_invalid_nonce_err(err: &VenueError) -> bool {
-    matches!(err, VenueError::Rejected { msg, .. } if msg.to_ascii_lowercase().contains("invalid nonce"))
+/// Classify a Lighter / RH Lighter error code and message into a strongly-typed [`RejectReason`].
+///
+/// Official codes take priority; conservative English phrase fallbacks follow.
+/// Unverified codes (such as `23000`) fall into [`RejectReason::Unknown`].
+pub fn classify_lighter_error(code: Option<i64>, msg: &str) -> RejectReason {
+    let low = msg.trim().to_ascii_lowercase();
+    if code == Some(429) || low.contains("too many requests") || low.contains("rate limit") {
+        return RejectReason::RateLimited;
+    }
+    if code == Some(21706)
+        || low.contains("min_base_amount")
+        || low.contains("min_quote_amount")
+        || low.contains("min notional")
+        || low.contains("minimum notional")
+        || low.contains("invalid order base or quote amount")
+    {
+        return RejectReason::MinNotional;
+    }
+    if matches!(code, Some(21638 | 21753 | 21733 | 21734 | 21735))
+        || low.contains("order book is frozen")
+        || low.contains("too far from the index price")
+        || low.contains("price protection")
+        || low.contains("open interest")
+    {
+        return RejectReason::SymbolRestricted;
+    }
+    if code == Some(21104) || low.contains("invalid nonce") {
+        return RejectReason::InvalidParams;
+    }
+    if low.contains("insufficient margin")
+        || low.contains("not enough margin")
+        || low.contains("insufficient balance")
+    {
+        return RejectReason::InsufficientMargin;
+    }
+    if low.contains("post only") || low.contains("post_only") {
+        return RejectReason::PostOnlyCrossed;
+    }
+    if low.contains("reduce only") || low.contains("reduce_only") {
+        return RejectReason::ReduceOnlyRejected;
+    }
+    if low == UNKNOWN_OID.to_ascii_lowercase() || low.contains("order not found") {
+        return RejectReason::OrderNotFound;
+    }
+    RejectReason::Unknown
+}
+
+pub(crate) fn lighter_rejection(code: Option<i64>, msg: String) -> VenueError {
+    let reason = classify_lighter_error(code, &msg);
+    if reason == RejectReason::RateLimited {
+        VenueError::RateLimited {
+            code: code.or(Some(429)),
+            msg,
+        }
+    } else {
+        VenueError::rejected_with(code, reason, msg)
+    }
+}
+
+pub(crate) fn is_invalid_nonce_err(err: &VenueError) -> bool {
+    matches!(
+        err,
+        VenueError::Rejected { code, msg, .. }
+            if *code == Some(21104) || msg.to_ascii_lowercase().contains("invalid nonce")
+    )
 }
 
 #[derive(Debug, Clone)]
@@ -189,23 +252,25 @@ pub fn map_order_error(status: reqwest::StatusCode, body: &str) -> VenueError {
                 msg
             },
         },
-        _ if status.is_client_error() => VenueError::Rejected {
-            code,
-            msg: if msg.is_empty() {
+        _ if status.is_client_error() => {
+            let detail = if msg.is_empty() {
                 body.chars().take(200).collect()
             } else {
                 msg
-            },
-        },
+            };
+            lighter_rejection(code, detail)
+        }
         _ => VenueError::transport(format!("Lighter 接口返回 HTTP {status}")),
     }
 }
 
 pub(crate) fn check_min_base_amount(quantity: f64, min_base_amount: f64) -> VenueResult<()> {
     if quantity < min_base_amount {
-        return Err(VenueError::rejected(format!(
-            "下单数量低于最小值 {min_base_amount}"
-        )));
+        return Err(VenueError::rejected_with(
+            None,
+            RejectReason::MinNotional,
+            format!("下单数量低于最小值 {min_base_amount}"),
+        ));
     }
     Ok(())
 }
@@ -222,7 +287,7 @@ impl LighterAdapter {
         }
         let v = self.get_json_read("/api/v1/orderBookDetails").await?;
         let row = parse_precision(&v, symbol).ok_or_else(|| {
-            VenueError::rejected(format!("无法下单：标的 {symbol} 未在 Lighter 上线"))
+            VenueError::invalid_params(format!("无法下单：标的 {symbol} 未在 Lighter 上线"))
         })?;
         let row = Arc::new(row);
         self.precision
@@ -431,26 +496,26 @@ impl LighterAdapter {
             "buy" => false,
             "sell" => true,
             _ => {
-                return Err(VenueError::rejected(format!(
+                return Err(VenueError::invalid_params(format!(
                     "不支持的下单方向：{}",
                     req.side
                 )));
             }
         };
         if req.quantity <= 0.0 {
-            return Err(VenueError::rejected("下单数量必须大于 0".to_string()));
+            return Err(VenueError::invalid_params("下单数量必须大于 0".to_string()));
         }
         let cloid = req.client_order_id.clone().unwrap_or_default();
         if cloid.is_empty() {
-            return Err(VenueError::rejected("下单缺少 client order id".to_string()));
+            return Err(VenueError::invalid_params("下单缺少 client order id".to_string()));
         }
         let client_order_index = sign::cloid_to_client_order_index(&cloid).ok_or_else(|| {
-            VenueError::rejected("client order id 无法转为 Lighter 订单号".to_string())
+            VenueError::invalid_params("client order id 无法转为 Lighter 订单号".to_string())
         })?;
         let precision = self.market_precision(&req.symbol).await?;
         check_min_base_amount(req.quantity, precision.min_base_amount)?;
         let base_amount = sign::to_base_amount(req.quantity, precision.size_decimals)
-            .map_err(VenueError::rejected)?;
+            .map_err(VenueError::invalid_params)?;
 
         let (order_type, time_in_force, order_expiry, price, trigger_price_int, reduce_only) =
             if let Some(tp) = req.trigger_px {
@@ -465,7 +530,7 @@ impl LighterAdapter {
                     precision.price_decimals,
                 )?;
                 let tp_int = sign::to_price_int(tp, precision.price_decimals)
-                    .map_err(VenueError::rejected)?;
+                    .map_err(VenueError::invalid_params)?;
                 (ot, tif, exp, exec_px, tp_int, true)
             } else {
                 let (ot, tif, exp) = match req.order_type.as_str() {
@@ -474,17 +539,17 @@ impl LighterAdapter {
                     "post_only" => (ORDER_TYPE_LIMIT, TIF_POST_ONLY, ORDER_EXPIRY_GTT),
                     "market" => (ORDER_TYPE_MARKET, TIF_IOC, ORDER_EXPIRY_IOC),
                     other => {
-                        return Err(VenueError::rejected(format!("不支持的订单类型：{other}")));
+                        return Err(VenueError::invalid_params(format!("不支持的订单类型：{other}")));
                     }
                 };
                 let p = req
                     .price
                     .filter(|p| *p > 0.0)
-                    .ok_or_else(|| VenueError::rejected("下单必须有大于 0 的价格".to_string()))?;
+                    .ok_or_else(|| VenueError::invalid_params("下单必须有大于 0 的价格".to_string()))?;
                 (ot, tif, exp, p, 0, req.reduce_only)
             };
         let price_int =
-            sign::to_price_int(price, precision.price_decimals).map_err(VenueError::rejected)?;
+            sign::to_price_int(price, precision.price_decimals).map_err(VenueError::invalid_params)?;
 
         let tx_hash = {
             let _write_guard = self.write_lock.lock().await;
@@ -505,7 +570,7 @@ impl LighterAdapter {
                     nonce,
                 )
                 .await
-                .map_err(VenueError::rejected)?;
+                .map_err(VenueError::invalid_params)?;
             match self.post_send_tx(signed.tx_type, &signed.tx_info).await {
                 Ok(h) => {
                     self.record_nonce(nonce);
@@ -549,7 +614,7 @@ impl LighterAdapter {
                         let reason = tx
                             .reason
                             .unwrap_or_else(|| "Lighter 排序器拒绝了该交易".to_string());
-                        return Err(VenueError::rejected(reason));
+                        return Err(lighter_rejection(None, reason));
                     }
                     if tx.status == 2 {
                         for _ in 0..3 {
@@ -605,7 +670,7 @@ impl LighterAdapter {
                 let reason = tx
                     .reason
                     .unwrap_or_else(|| "Lighter 排序器拒绝了该交易".to_string());
-                return Err(VenueError::rejected(reason));
+                return Err(lighter_rejection(None, reason));
             }
         }
         let order_id = self
@@ -648,7 +713,7 @@ impl LighterAdapter {
     ) -> VenueResult<()> {
         self.check_cool()?;
         if symbol.is_empty() {
-            return Err(VenueError::rejected("撤单缺少标的".to_string()));
+            return Err(VenueError::invalid_params("撤单缺少标的".to_string()));
         }
         let cancel_index: i64 = if order_id.starts_with("0x") {
             match sign::cloid_to_client_order_index(order_id) {
@@ -656,12 +721,12 @@ impl LighterAdapter {
                 None => self
                     .oid_for_cloid(order_id)
                     .and_then(|o| o.parse::<i64>().ok())
-                    .ok_or_else(|| VenueError::rejected(format!("无法识别的订单号：{order_id}")))?,
+                    .ok_or_else(|| VenueError::invalid_params(format!("无法识别的订单号：{order_id}")))?,
             }
         } else if let Ok(idx) = order_id.parse::<i64>() {
             idx
         } else {
-            return Err(VenueError::rejected(format!(
+            return Err(VenueError::invalid_params(format!(
                 "无法识别的订单号：{order_id}"
             )));
         };
@@ -673,7 +738,7 @@ impl LighterAdapter {
                 .signer
                 .sign_cancel_order_async(precision.market_id as i64, cancel_index, nonce)
                 .await
-                .map_err(VenueError::rejected)?;
+                .map_err(VenueError::invalid_params)?;
             match self.post_send_tx(signed.tx_type, &signed.tx_info).await {
                 Ok(h) => {
                     self.record_nonce(nonce);
@@ -710,12 +775,12 @@ impl LighterAdapter {
     pub(crate) async fn set_leverage_lighter(&self, symbol: &str, leverage: u32) -> VenueResult<()> {
         self.check_cool()?;
         if symbol.is_empty() {
-            return Err(VenueError::rejected("设置杠杆缺少标的".to_string()));
+            return Err(VenueError::invalid_params("设置杠杆缺少标的".to_string()));
         }
         if leverage == 0 {
-            return Err(VenueError::rejected("杠杆倍数必须大于 0".to_string()));
+            return Err(VenueError::invalid_params("杠杆倍数必须大于 0".to_string()));
         }
-        let fraction = sign::leverage_to_imf(leverage as f64).map_err(VenueError::rejected)?;
+        let fraction = sign::leverage_to_imf(leverage as f64).map_err(VenueError::invalid_params)?;
         let precision = self.market_precision(symbol).await?;
         {
             let _write_guard = self.write_lock.lock().await;
@@ -724,7 +789,7 @@ impl LighterAdapter {
                 .signer
                 .sign_update_leverage_async(precision.market_id as i64, fraction, 0, nonce)
                 .await
-                .map_err(VenueError::rejected)?;
+                .map_err(VenueError::invalid_params)?;
             match self.post_send_tx(signed.tx_type, &signed.tx_info).await {
                 Ok(_) => self.record_nonce(nonce),
                 Err(e) => {
@@ -757,7 +822,7 @@ impl LighterAdapter {
     pub(crate) async fn query_order_by_cloid_lighter(&self, cloid: &str) -> VenueResult<OrderInfo> {
         self.check_cool()?;
         let client_order_index = sign::cloid_to_client_order_index(cloid)
-            .ok_or_else(|| VenueError::rejected(UNKNOWN_OID.to_string()))?;
+            .ok_or_else(|| VenueError::rejected_with(None, RejectReason::OrderNotFound, UNKNOWN_OID.to_string()))?;
         let v = self
             .account_orders_by_client_index(client_order_index)
             .await?;
@@ -794,7 +859,7 @@ impl LighterAdapter {
                 updated_at: now,
             });
         }
-        Err(VenueError::rejected(UNKNOWN_OID.to_string()))
+        Err(VenueError::rejected_with(None, RejectReason::OrderNotFound, UNKNOWN_OID.to_string()))
     }
 
     pub(crate) async fn query_order_by_oid_lighter(&self, oid: u64) -> VenueResult<OrderInfo> {
@@ -830,7 +895,7 @@ impl LighterAdapter {
                 return Ok(self.parse_order_object(&row, &cloid));
             }
         }
-        Err(VenueError::rejected(UNKNOWN_OID.to_string()))
+        Err(VenueError::rejected_with(None, RejectReason::OrderNotFound, UNKNOWN_OID.to_string()))
     }
 
     pub(crate) async fn query_fills_lighter(&self, cloid: &str) -> VenueResult<Vec<TradeInfo>> {
@@ -841,7 +906,7 @@ impl LighterAdapter {
                 queried
                     .order_id
                     .parse::<u64>()
-                    .map_err(|_| VenueError::rejected(UNKNOWN_OID.to_string()))?
+                    .map_err(|_| VenueError::rejected_with(None, RejectReason::OrderNotFound, UNKNOWN_OID.to_string()))?
             }
         };
         let v = self
@@ -919,5 +984,39 @@ mod tests {
         assert_eq!(map_order_status("canceled-by-user", 0.0), OrderStatus::Canceled);
         assert_eq!(next_monotonic_nonce(5, Some(7)), 8);
         assert_eq!(next_monotonic_nonce(10, Some(7)), 10);
+    }
+
+    #[test]
+    fn classify_lighter_error_official_codes_and_nonce_21104() {
+        assert_eq!(
+            classify_lighter_error(Some(429), "rate limit"),
+            RejectReason::RateLimited
+        );
+        assert_eq!(
+            classify_lighter_error(Some(21706), "invalid order base or quote amount"),
+            RejectReason::MinNotional
+        );
+        for code in [21638, 21753, 21733, 21734, 21735] {
+            assert_eq!(
+                classify_lighter_error(Some(code), "restricted"),
+                RejectReason::SymbolRestricted
+            );
+        }
+        assert_eq!(
+            classify_lighter_error(Some(21104), "bad seq"),
+            RejectReason::InvalidParams
+        );
+        let nonce_err = lighter_rejection(Some(21104), "nonce mismatch".to_string());
+        assert!(is_invalid_nonce_err(&nonce_err));
+        assert_eq!(nonce_err.reject_reason(), Some(RejectReason::InvalidParams));
+
+        // 23000 is NOT a verified error code -> must remain Unknown.
+        assert_eq!(
+            classify_lighter_error(Some(23000), "some message"),
+            RejectReason::Unknown
+        );
+        // Local min_base_amount pre-check -> MinNotional.
+        let min_err = check_min_base_amount(0.001, 0.01).unwrap_err();
+        assert_eq!(min_err.reject_reason(), Some(RejectReason::MinNotional));
     }
 }

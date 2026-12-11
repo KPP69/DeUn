@@ -19,7 +19,7 @@ pub mod venue_capabilities;
 
 pub use account::{AccountLive, LegRef, LivePosition};
 pub use book::{BookGap, BookState, OrderBook, PriceLevel, SyncState};
-pub use error::{UNKNOWN_OID, VenueError, VenueResult};
+pub use error::{RejectReason, UNKNOWN_OID, VenueError, VenueResult};
 pub use event::{MarketEvent, PrivateEvent};
 pub use market::{
     Instrument, MarketInfo, Quote, QuoteUpdate, StreamKind, funding_1h_from, funding_apr_pct,

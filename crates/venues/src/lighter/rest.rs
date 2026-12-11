@@ -281,13 +281,13 @@ impl LighterAdapter {
     fn ensure_code_ok(v: &Value) -> VenueResult<()> {
         match v.get("code").and_then(|c| c.as_i64()) {
             Some(200) | None => Ok(()),
-            Some(code) => Err(VenueError::Rejected {
-                code: Some(code),
-                msg: v["message"]
+            Some(code) => {
+                let msg = v["message"]
                     .as_str()
                     .unwrap_or("Lighter 接口返回错误")
-                    .to_string(),
-            }),
+                    .to_string();
+                Err(super::order::lighter_rejection(Some(code), msg))
+            }
         }
     }
 
@@ -315,7 +315,7 @@ impl LighterAdapter {
             .signer
             .auth_token_async()
             .await
-            .map_err(VenueError::rejected)?;
+            .map_err(VenueError::invalid_params)?;
         let url = format!("{}{}", self.network.rest_base(), path);
         let resp =
             crate::transport::send_read(|| self.http.get(&url).header("Authorization", token.clone()))
@@ -359,7 +359,7 @@ impl LighterAdapter {
                             .as_str()
                             .unwrap_or(&err.to_string())
                             .to_string();
-                        return Err(VenueError::Rejected { code, msg });
+                        return Err(super::order::lighter_rejection(code, msg));
                     }
                     Self::ensure_code_ok(&v)?;
                     if let Some(hash) = v.get("tx_hash").and_then(|h| h.as_str()) {

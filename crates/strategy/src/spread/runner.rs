@@ -22,7 +22,7 @@ use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use deun_core::precision::is_flat;
-use deun_core::{LegRef, OrderInfo, OrderRequest, OrderStatus};
+use deun_core::{RejectReason, LegRef, OrderInfo, OrderRequest, OrderStatus};
 use deun_execution::{AccountManager, ExecutionEngine, ExecutionError, OrderStore};
 use deun_market_data::{CommonSymbolRank, MarketCatalog, RealtimeEngine};
 use deun_venues::common::now_ms;
@@ -148,43 +148,43 @@ pub fn handle_leverage_errors(
     leg_a: &LegRef,
     leg_b: &LegRef,
     base_symbol: &str,
-    err_a: Option<&str>,
-    err_b: Option<&str>,
+    err_a: Option<(Option<RejectReason>, &str)>,
+    err_b: Option<(Option<RejectReason>, &str)>,
     is_auto: bool,
     now_ms: i64,
 ) -> Option<(bool, String)> {
     let mut parts = Vec::new();
     let mut any_tiered = false;
 
-    if let Some(ea) = err_a {
+    if let Some((reason_a, msg_a)) = err_a {
         let kind = cooldown_guard.handle_rejection(
             strategy_id,
             &leg_a.exchange_id,
             &leg_a.account_id,
             base_symbol,
-            ea,
+            reason_a,
             is_auto,
             now_ms,
         );
         if kind != RejectionKind::Fatal {
             any_tiered = true;
         }
-        parts.push(format!("A 腿({}): {ea}", leg_a.exchange_id));
+        parts.push(format!("A 腿({}): {msg_a}", leg_a.exchange_id));
     }
-    if let Some(eb) = err_b {
+    if let Some((reason_b, msg_b)) = err_b {
         let kind = cooldown_guard.handle_rejection(
             strategy_id,
             &leg_b.exchange_id,
             &leg_b.account_id,
             base_symbol,
-            eb,
+            reason_b,
             is_auto,
             now_ms,
         );
         if kind != RejectionKind::Fatal {
             any_tiered = true;
         }
-        parts.push(format!("B 腿({}): {eb}", leg_b.exchange_id));
+        parts.push(format!("B 腿({}): {msg_b}", leg_b.exchange_id));
     }
 
     if parts.is_empty() {
@@ -596,16 +596,16 @@ pub(crate) async fn run_spread_loop(ctx: SpreadLoopCtx) {
                 ctx.execution
                     .ensure_leverage(&leg_b.account_id, &leg_b.symbol, target_lev_b.round().max(1.0) as u32)
             );
-            let err_a = lev_res_a.err().map(|e| e.to_string());
-            let err_b = lev_res_b.err().map(|e| e.to_string());
+            let err_a = lev_res_a.err().map(|e| (e.reject_reason(), e.to_string()));
+            let err_b = lev_res_b.err().map(|e| (e.reject_reason(), e.to_string()));
             if let Some((any_tiered, err_summary)) = handle_leverage_errors(
                 &ctx.cooldown_guard,
                 &ctx.id,
                 &leg_a,
                 &leg_b,
                 &base_symbol,
-                err_a.as_deref(),
-                err_b.as_deref(),
+                err_a.as_ref().map(|(r, m)| (*r, m.as_str())),
+                err_b.as_ref().map(|(r, m)| (*r, m.as_str())),
                 is_auto,
                 now_ms(),
             ) {
@@ -803,15 +803,15 @@ pub(crate) async fn run_spread_loop(ctx: SpreadLoopCtx) {
                 let err_a = res_a.as_ref().err().map(|e| e.to_string());
                 let err_b = res_b.as_ref().err().map(|e| e.to_string());
 
-                // Classify any rejection errors for tiered cooldowns (P1-2).
+                // Classify any rejection errors for tiered cooldowns via strongly-typed RejectReason.
                 let mut tiered_non_fatal = false;
-                if let Some(ref ea) = err_a {
+                if let Err(ref ea) = res_a {
                     let k = ctx.cooldown_guard.handle_rejection(
                         &ctx.id,
                         &leg_a.exchange_id,
                         &leg_a.account_id,
                         &base_symbol,
-                        ea,
+                        ea.reject_reason(),
                         is_auto,
                         now_ms(),
                     );
@@ -819,13 +819,13 @@ pub(crate) async fn run_spread_loop(ctx: SpreadLoopCtx) {
                         tiered_non_fatal = true;
                     }
                 }
-                if let Some(ref eb) = err_b {
+                if let Err(ref eb) = res_b {
                     let k = ctx.cooldown_guard.handle_rejection(
                         &ctx.id,
                         &leg_b.exchange_id,
                         &leg_b.account_id,
                         &base_symbol,
-                        eb,
+                        eb.reject_reason(),
                         is_auto,
                         now_ms(),
                     );
@@ -1020,7 +1020,7 @@ mod tests {
             &leg_b,
             "BTC",
             None,
-            Some("HTTP 429 Too Many Requests"),
+            Some((Some(RejectReason::RateLimited), "HTTP 429 Too Many Requests")),
             false,
             now,
         );
@@ -1043,7 +1043,7 @@ mod tests {
             &leg_b,
             "BTC",
             None,
-            Some("PerpMargin: insufficient margin"),
+            Some((Some(RejectReason::InsufficientMargin), "PerpMargin: insufficient margin")),
             false,
             now,
         );

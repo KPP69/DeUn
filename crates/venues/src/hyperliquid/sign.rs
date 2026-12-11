@@ -4,7 +4,7 @@
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use deun_core::VenueError;
+use deun_core::{RejectReason, VenueError};
 use serde_json::Value;
 
 use super::eip712::{self, Mp};
@@ -15,7 +15,7 @@ impl HyperliquidAdapter {
     pub(crate) fn signing_key(&self) -> Result<([u8; 32], String), VenueError> {
         match (&self.agent_secret, &self.agent_address) {
             (Some(secret), Some(addr)) => Ok((*secret, addr.clone())),
-            _ => Err(VenueError::rejected(
+            _ => Err(VenueError::invalid_params(
                 "该账户未保存 Agent 钱包私钥，无法下单",
             )),
         }
@@ -32,7 +32,7 @@ impl HyperliquidAdapter {
     ) -> Result<Value, VenueError> {
         let (secret, _) = self.signing_key()?;
         let sig =
-            eip712::sign_l1_action(&secret, action_mp, nonce).map_err(VenueError::rejected)?;
+            eip712::sign_l1_action(&secret, action_mp, nonce).map_err(VenueError::invalid_params)?;
         let body = serde_json::json!({
             "action": action_json,
             "nonce": nonce,
@@ -64,7 +64,7 @@ impl HyperliquidAdapter {
                             .as_str()
                             .unwrap_or("Hyperliquid WS 请求被拒")
                             .to_string();
-                        return Err(VenueError::rejected(msg));
+                        return Err(classify_ws_post_error(msg));
                     }
                     if let Some(payload) = resp.get("payload").filter(|p| !p.is_null()) {
                         return Ok(payload.clone());
@@ -113,14 +113,22 @@ impl HyperliquidAdapter {
                         snippet
                     },
                 },
-                400 => VenueError::Rejected {
-                    code: Some(400),
-                    msg: if snippet.is_empty() {
+                400 => {
+                    let msg = if snippet.is_empty() {
                         "Hyperliquid 请求参数无效（HTTP 400）".to_string()
                     } else {
                         snippet
-                    },
-                },
+                    };
+                    let reason = super::order::classify_hl_error(&msg);
+                    if reason == RejectReason::RateLimited {
+                        VenueError::RateLimited {
+                            code: Some(429),
+                            msg,
+                        }
+                    } else {
+                        VenueError::rejected_with(Some(400), reason, msg)
+                    }
+                }
                 _ => VenueError::UnknownOutcome(format!(
                     "交易所返回 HTTP {status}，订单状态未知"
                 )),
@@ -129,6 +137,19 @@ impl HyperliquidAdapter {
         resp.json().await.map_err(|e| {
             VenueError::UnknownOutcome(format!("交易所响应无法解析，订单状态未知：{e}"))
         })
+    }
+}
+
+
+pub(crate) fn classify_ws_post_error(msg: String) -> VenueError {
+    let reason = super::order::classify_hl_error(&msg);
+    if reason == RejectReason::RateLimited {
+        VenueError::RateLimited {
+            code: Some(429),
+            msg,
+        }
+    } else {
+        VenueError::rejected_with(None, reason, msg)
     }
 }
 

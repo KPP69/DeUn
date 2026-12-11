@@ -6,7 +6,8 @@ use std::time::{Duration, Instant};
 
 use deun_core::precision::{align_down, align_price_for_side, align_up, to_decimal};
 use deun_core::{
-    Order, OrderInfo, OrderRequest, OrderStatus, TradeInfo, UNKNOWN_OID, VenueError, VenueResult,
+    Order, OrderInfo, OrderRequest, OrderStatus, RejectReason, TradeInfo, UNKNOWN_OID, VenueError,
+    VenueResult,
 };
 use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive;
@@ -59,56 +60,116 @@ fn extract_error_parts(body: &str) -> (Option<String>, String) {
     (None, body.chars().take(200).collect())
 }
 
+/// Classify an Ondo Perps `error_code` / error message into a strongly-typed [`RejectReason`].
+pub fn classify_ondo_error(err_code: Option<&str>, msg: &str) -> RejectReason {
+    let c_low = err_code.unwrap_or("").trim().to_ascii_lowercase();
+    let m_low = msg.trim().to_ascii_lowercase();
+
+    if c_low.contains("rate_limit")
+        || m_low.contains("too many requests")
+        || m_low.contains("rate limit")
+    {
+        return RejectReason::RateLimited;
+    }
+    if c_low == "order_not_found" || m_low == UNKNOWN_OID.to_ascii_lowercase() {
+        return RejectReason::OrderNotFound;
+    }
+    if c_low == "post_only_has_match"
+        || c_low.contains("post_only")
+        || m_low.contains("post only")
+        || m_low.contains("post_only")
+    {
+        return RejectReason::PostOnlyCrossed;
+    }
+    if c_low.starts_with("reduce_only")
+        || m_low.contains("reduce only")
+        || m_low.contains("reduce_only")
+    {
+        return RejectReason::ReduceOnlyRejected;
+    }
+    if matches!(c_low.as_str(), "insufficient_margin" | "insufficient_balance")
+        || m_low.contains("insufficient margin")
+        || m_low.contains("not enough margin")
+        || m_low.contains("insufficient balance")
+    {
+        return RejectReason::InsufficientMargin;
+    }
+    if matches!(
+        c_low.as_str(),
+        "min_notional" | "min_order_size" | "below_minimum"
+    ) || m_low.contains("min_notional")
+        || m_low.contains("min notional")
+        || m_low.contains("minimum notional")
+    {
+        return RejectReason::MinNotional;
+    }
+    if matches!(
+        c_low.as_str(),
+        "market_closed"
+            | "market_paused"
+            | "trading_halted"
+            | "price_over_ui_limit_10mm"
+            | "symbol_restricted"
+    ) {
+        return RejectReason::SymbolRestricted;
+    }
+    RejectReason::Unknown
+}
+
 /// Classify a non-2xx HTTP response on a READ path (`GET`).
 pub(crate) fn map_read_error(status: reqwest::StatusCode, body: &str) -> VenueError {
     let code_num = status.as_u16() as i64;
     let (err_code, msg) = extract_error_parts(body);
-    if status.as_u16() == 429 {
+    let reason = classify_ondo_error(err_code.as_deref(), &msg);
+    if status.as_u16() == 429 || reason == RejectReason::RateLimited {
         return VenueError::RateLimited {
-            code: Some(429),
+            code: Some(code_num),
             msg,
         };
     }
     if status.is_server_error() {
         return VenueError::Transport(format!("HTTP {code_num}：{msg}"));
     }
-    if status.as_u16() == 404 || err_code.as_deref() == Some("order_not_found") {
-        return VenueError::Rejected {
-            code: Some(404),
-            msg: UNKNOWN_OID.to_string(),
-        };
+    if status.as_u16() == 404 || reason == RejectReason::OrderNotFound {
+        return VenueError::rejected_with(
+            Some(404),
+            RejectReason::OrderNotFound,
+            UNKNOWN_OID.to_string(),
+        );
     }
     let detail = match err_code {
         Some(c) if !msg.contains(&c) => format!("{c}: {msg}"),
         _ => msg,
     };
-    VenueError::Rejected {
-        code: Some(code_num),
-        msg: detail,
-    }
+    VenueError::rejected_with(Some(code_num), reason, detail)
 }
 
 /// Classify a non-2xx HTTP response on a WRITE path (`POST` / `DELETE`).
 pub(crate) fn map_write_error(status: reqwest::StatusCode, body: &str) -> VenueError {
     let code_num = status.as_u16() as i64;
     let (err_code, msg) = extract_error_parts(body);
-    if status.as_u16() == 429 {
+    let reason = classify_ondo_error(err_code.as_deref(), &msg);
+    if status.as_u16() == 429 || reason == RejectReason::RateLimited {
         return VenueError::RateLimited {
-            code: Some(429),
+            code: Some(code_num),
             msg,
         };
     }
     if status.is_server_error() {
         return VenueError::UnknownOutcome(format!("HTTP {code_num}：{msg}"));
     }
+    if status.as_u16() == 404 || reason == RejectReason::OrderNotFound {
+        return VenueError::rejected_with(
+            Some(code_num),
+            RejectReason::OrderNotFound,
+            UNKNOWN_OID.to_string(),
+        );
+    }
     let detail = match err_code {
         Some(c) if !msg.contains(&c) => format!("{c}: {msg}"),
         _ => msg,
     };
-    VenueError::Rejected {
-        code: Some(code_num),
-        msg: detail,
-    }
+    VenueError::rejected_with(Some(code_num), reason, detail)
 }
 
 /// Map Ondo Perps order status string to `OrderStatus`.
@@ -211,7 +272,7 @@ impl OndoPerpsAdapter {
                 }
             }
         }
-        found.ok_or_else(|| VenueError::rejected(format!("未找到标的 {symbol} 的精度信息")))
+        found.ok_or_else(|| VenueError::invalid_params(format!("未找到标的 {symbol} 的精度信息")))
     }
 
     pub(crate) fn parse_order_object(&self, o: &Value) -> OrderInfo {
@@ -310,16 +371,16 @@ impl OndoPerpsAdapter {
     pub(crate) async fn place_order_ondoperps(&self, req: OrderRequest) -> VenueResult<Order> {
         self.check_cool()?;
         if req.quantity <= 0.0 || !req.quantity.is_finite() {
-            return Err(VenueError::rejected("下单数量必须大于 0"));
+            return Err(VenueError::invalid_params("下单数量必须大于 0"));
         }
         let side = req.side.to_ascii_lowercase();
         if side != "buy" && side != "sell" {
-            return Err(VenueError::rejected(format!("无效的买卖方向：{}", req.side)));
+            return Err(VenueError::invalid_params(format!("无效的买卖方向：{}", req.side)));
         }
         let prec = self.market_precision(&req.symbol).await?;
         let aligned_qty = align_down(to_decimal(req.quantity), to_decimal(prec.step_size));
         if aligned_qty <= Decimal::ZERO {
-            return Err(VenueError::rejected(format!(
+            return Err(VenueError::invalid_params(format!(
                 "下单数量 {} 小于最小步长 {}",
                 req.quantity, prec.step_size
             )));
@@ -334,7 +395,7 @@ impl OndoPerpsAdapter {
         // Trigger (TP/SL) order -> POST /v1/perps/stop_order
         if let Some(trigger_px) = req.trigger_px {
             if trigger_px <= 0.0 || !trigger_px.is_finite() {
-                return Err(VenueError::rejected("触发价必须大于 0"));
+                return Err(VenueError::invalid_params("触发价必须大于 0"));
             }
             let is_buy = side == "buy";
             let aligned_trig = align_price(trigger_px, prec.tick_size, is_buy, false);
@@ -414,7 +475,7 @@ impl OndoPerpsAdapter {
                 let px = req
                     .price
                     .filter(|p| *p > 0.0 && p.is_finite())
-                    .ok_or_else(|| VenueError::rejected("IOC 订单缺少有效价格"))?;
+                    .ok_or_else(|| VenueError::invalid_params("IOC 订单缺少有效价格"))?;
                 let aligned_px = align_price(px, prec.tick_size, is_buy, true);
                 obj.insert("type".into(), Value::String("limit".into()));
                 obj.insert("timeInForce".into(), Value::String("IOC".into()));
@@ -424,7 +485,7 @@ impl OndoPerpsAdapter {
                 let px = req
                     .price
                     .filter(|p| *p > 0.0 && p.is_finite())
-                    .ok_or_else(|| VenueError::rejected("PostOnly 订单缺少有效价格"))?;
+                    .ok_or_else(|| VenueError::invalid_params("PostOnly 订单缺少有效价格"))?;
                 let aligned_px = align_price(px, prec.tick_size, is_buy, false);
                 obj.insert("type".into(), Value::String("limit".into()));
                 obj.insert("timeInForce".into(), Value::String("GTC".into()));
@@ -435,7 +496,7 @@ impl OndoPerpsAdapter {
                 let px = req
                     .price
                     .filter(|p| *p > 0.0 && p.is_finite())
-                    .ok_or_else(|| VenueError::rejected("限价单缺少有效价格"))?;
+                    .ok_or_else(|| VenueError::invalid_params("限价单缺少有效价格"))?;
                 let aligned_px = align_price(px, prec.tick_size, is_buy, false);
                 obj.insert("type".into(), Value::String("limit".into()));
                 obj.insert("timeInForce".into(), Value::String("GTC".into()));
@@ -511,7 +572,7 @@ impl OndoPerpsAdapter {
         let path = format!("/v1/perps/orders/{}", format_order_path_id(id));
         let res = self.signed_get_result(&path).await?;
         if res.is_null() {
-            return Err(VenueError::rejected(UNKNOWN_OID));
+            return Err(VenueError::rejected_with(None, RejectReason::OrderNotFound, UNKNOWN_OID));
         }
         Ok(self.parse_order_object(&res))
     }
@@ -551,7 +612,7 @@ impl OndoPerpsAdapter {
     pub(crate) async fn set_leverage_ondoperps(&self, symbol: &str, leverage: u32) -> VenueResult<()> {
         self.check_cool()?;
         if leverage == 0 {
-            return Err(VenueError::rejected("杠杆倍数必须大于 0"));
+            return Err(VenueError::invalid_params("杠杆倍数必须大于 0"));
         }
         let body = json!({
             "market": symbol,
@@ -639,6 +700,7 @@ mod tests {
             not_found,
             VenueError::Rejected {
                 code: Some(404),
+                reason: RejectReason::OrderNotFound,
                 msg: UNKNOWN_OID.to_string(),
             }
         );
@@ -648,6 +710,25 @@ mod tests {
             r#"{"success":false,"error_code":"post_only_has_match","error":"Would match"}"#,
         );
         assert!(post_only.pre_send());
+        assert_eq!(post_only.reject_reason(), Some(RejectReason::PostOnlyCrossed));
+
+        let reduce_only = map_write_error(
+            reqwest::StatusCode::BAD_REQUEST,
+            r#"{"success":false,"error_code":"reduce_only_exceeds_position","error":"Exceeds"}"#,
+        );
+        assert_eq!(reduce_only.reject_reason(), Some(RejectReason::ReduceOnlyRejected));
+
+        let restricted = map_write_error(
+            reqwest::StatusCode::BAD_REQUEST,
+            r#"{"success":false,"error_code":"price_over_ui_limit_10mm","error":"Over limit"}"#,
+        );
+        assert_eq!(restricted.reject_reason(), Some(RejectReason::SymbolRestricted));
+
+        let rl_by_code = map_write_error(
+            reqwest::StatusCode::BAD_REQUEST,
+            r#"{"success":false,"error_code":"rate_limit_exceeded","error":"Slow down"}"#,
+        );
+        assert!(matches!(rl_by_code, VenueError::RateLimited { .. }));
 
         let server_err = map_write_error(
             reqwest::StatusCode::INTERNAL_SERVER_ERROR,
