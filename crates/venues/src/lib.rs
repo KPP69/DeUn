@@ -1,0 +1,49 @@
+//! `deun-venues`: unified network transport and exchange driver registry.
+//!
+//! Strictly depends only on `deun-core` (never on database, UI, strategy,
+//! or execution engines). Private drivers emit outbound [`PrivateEvent`]s
+//! through [`PrivateEventTx`] instead of coupling to an upper-layer context.
+
+use std::sync::Arc;
+
+use deun_core::{PrivateEvent, PrivateVenue, PublicVenue, VenueSchema};
+use tokio::sync::mpsc;
+
+pub mod common;
+pub mod transport;
+
+/// Outbound channel through which every [`PrivateVenue`] emits account,
+/// order, fill, and connection-state events to the execution layer.
+pub type PrivateEventTx = mpsc::UnboundedSender<PrivateEvent>;
+
+/// Factory context passed when instantiating a connected [`PrivateVenue`].
+/// Replaces DeSSS v1's upward-coupled `VenueCtx`.
+#[derive(Clone)]
+pub struct PrivateVenueConfig {
+    pub account_id: String,
+    pub events_tx: PrivateEventTx,
+}
+
+/// Return all registered public venues (populated as drivers are added in Step 2B).
+pub fn all_public_venues() -> &'static [&'static dyn PublicVenue] {
+    &[]
+}
+
+/// Look up a registered public venue by stable id (e.g. `"hyperliquid"`).
+pub fn find_public_venue(id: &str) -> Option<&'static dyn PublicVenue> {
+    all_public_venues().iter().copied().find(|v| v.id() == id)
+}
+
+/// Build the full frontend account-form schema list straight from the registry.
+pub fn venue_schemas() -> Vec<VenueSchema> {
+    all_public_venues().iter().map(|v| v.schema()).collect()
+}
+
+/// Instantiate a connected private venue driver by exchange id and credentials.
+pub fn build_private_venue(
+    exchange_id: &str,
+    _creds: &serde_json::Value,
+    _cfg: PrivateVenueConfig,
+) -> Result<Arc<dyn PrivateVenue>, String> {
+    Err(format!("未知或尚未注册的交易所：{exchange_id}"))
+}
