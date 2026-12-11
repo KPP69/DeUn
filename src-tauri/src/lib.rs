@@ -1,6 +1,7 @@
 //! DeUn Tauri v2 desktop shell entry point.
 
 use std::path::PathBuf;
+use std::time::Duration;
 
 use tauri::Manager;
 use tracing_subscriber::EnvFilter;
@@ -37,18 +38,35 @@ pub fn run() {
 
     let (data_dir, portable) = resolve_data_dir();
     let app_state = AppState::init(data_dir, portable).expect("failed to initialize DeUn AppState");
+    let setup_state = app_state.clone();
+    let exit_state = app_state.clone();
 
-    tauri::Builder::default()
+    let app = tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
-        .manage(app_state.clone())
+        .manage(app_state)
         .setup(move |app| {
             let handle = app.handle().clone();
-            bridge::spawn_bridges(handle, app_state.clone());
+            bridge::spawn_bridges(handle, setup_state.clone());
+
+            // P0-1: Start enabled strategies ONLY after Tauri's async runtime is ready.
+            let strat_state = setup_state.clone();
+            tauri::async_runtime::spawn(async move {
+                let started = strat_state.strategies.start_enabled_strategies();
+                if started > 0 {
+                    strat_state.push_log(
+                        "info",
+                        "strategy",
+                        format!("已恢复启动 {started} 个启用中的策略"),
+                    );
+                }
+            });
+
             // Warm catalog in background without blocking window startup.
-            let catalog = app_state.catalog.clone();
+            let catalog = setup_state.catalog.clone();
             tauri::async_runtime::spawn(async move {
                 catalog.refresh_exchanges(&[], false).await;
             });
+
             if let Some(win) = app.get_webview_window("main") {
                 let _ = win.set_title("DeUn");
             }
@@ -93,6 +111,22 @@ pub fn run() {
             commands::strategy::analyze_premium,
             commands::strategy::analyze_auto_pool,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running DeUn application");
+        .build(tauri::generate_context!())
+        .expect("error while building DeUn application");
+
+    app.run(move |_app_handle, event| {
+        if let tauri::RunEvent::Exit = event {
+            // P0-6: Graceful 3s drain of in-flight strategy rounds + clean WS disconnect.
+            // Strictly NEVER auto-cancels resting orders or auto-closes positions on exit.
+            let state = exit_state.clone();
+            tauri::async_runtime::block_on(async move {
+                state
+                    .strategies
+                    .shutdown_all_graceful(Duration::from_secs(3))
+                    .await;
+                state.accounts.disconnect_all().await;
+            });
+            exit_state.storage.flush_writes();
+        }
+    });
 }

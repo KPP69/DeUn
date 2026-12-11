@@ -1,6 +1,7 @@
 //! Strategy CRUD, enable/disable, emergency close, and Auto-pool/premium analysis IPC commands.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use deun_core::OrderRequest;
 use deun_strategy::{
@@ -67,44 +68,137 @@ pub fn delete_strategy(
 }
 
 #[tauri::command]
-pub fn disable_all_strategies(state: State<'_, Arc<AppState>>) -> Result<usize, String> {
+pub async fn disable_all_strategies(state: State<'_, Arc<AppState>>) -> Result<usize, String> {
     let views = state.strategies.list_views();
-    let mut disabled = 0usize;
-    for v in views {
-        if v.instance.enabled {
-            let _ = state.strategies.set_enabled(&v.instance.id, false);
-            disabled += 1;
-        }
-    }
+    let disabled = views.iter().filter(|v| v.instance.enabled).count();
+    state
+        .strategies
+        .shutdown_all_graceful(Duration::from_secs(3))
+        .await;
     state
         .storage
         .save_strategies(&state.strategies.export_instances())?;
     state.push_log(
         "warn",
         "strategy",
-        format!("紧急停止：已暂停 {disabled} 个运行中的策略"),
+        format!("紧急停止：已安全暂停 {disabled} 个运行中的策略"),
     );
     Ok(disabled)
 }
 
-#[tauri::command]
-pub async fn close_strategy_positions(
-    state: State<'_, Arc<AppState>>,
-    strategy_id: String,
+/// Resolve all `(account_id, exchange_id, symbol, label)` legs to close for a strategy.
+///
+/// In Auto mode, resolves exact contract symbols via `active_symbol` + `MarketCatalog`,
+/// and falls back to scanning live positions on both legs' accounts so no live position
+/// is ever missed.
+pub(crate) fn resolve_close_targets(
+    state: &AppState,
+    inst: &StrategyInstance,
+) -> Vec<(String, String, String, String)> {
+    if inst.mode != "auto" {
+        return vec![
+            (
+                inst.leg_a.account_id.clone(),
+                inst.leg_a.exchange_id.clone(),
+                inst.leg_a.symbol.clone(),
+                "A 腿".to_string(),
+            ),
+            (
+                inst.leg_b.account_id.clone(),
+                inst.leg_b.exchange_id.clone(),
+                inst.leg_b.symbol.clone(),
+                "B 腿".to_string(),
+            ),
+        ];
+    }
+
+    let mut targets: Vec<(String, String, String, String)> = Vec::new();
+
+    if let Some(ref active_base) = inst.active_symbol
+        && !active_base.trim().is_empty()
+    {
+        let candidates = state.catalog.rank_common_symbols_with_max_diff(
+            &inst.leg_a.exchange_id,
+            &inst.leg_b.exchange_id,
+            "spread",
+            inst.params.max_price_diff_bps,
+        );
+        if let Some(cand) = candidates
+            .iter()
+            .find(|c| c.base_symbol.eq_ignore_ascii_case(active_base))
+        {
+            targets.push((
+                inst.leg_a.account_id.clone(),
+                inst.leg_a.exchange_id.clone(),
+                cand.symbol_a.clone(),
+                format!("A 腿({})", cand.symbol_a),
+            ));
+            targets.push((
+                inst.leg_b.account_id.clone(),
+                inst.leg_b.exchange_id.clone(),
+                cand.symbol_b.clone(),
+                format!("B 腿({})", cand.symbol_b),
+            ));
+        }
+    }
+
+    // Fallback scan: include any live non-zero position on either leg's account not yet listed.
+    for (leg, prefix) in [(&inst.leg_a, "A 腿"), (&inst.leg_b, "B 腿")] {
+        if let Some(live) = state.accounts.get_live(&leg.account_id) {
+            for pos in live.positions {
+                if pos.qty.abs() > 1e-9 {
+                    let already = targets
+                        .iter()
+                        .any(|(acc, _, sym, _)| acc == &leg.account_id && sym == &pos.symbol);
+                    if !already {
+                        targets.push((
+                            leg.account_id.clone(),
+                            leg.exchange_id.clone(),
+                            pos.symbol.clone(),
+                            format!("{prefix}({})", pos.symbol),
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    targets
+}
+
+/// Core implementation of `close_strategy_positions` (callable from both IPC and unit tests).
+pub(crate) async fn close_strategy_positions_inner(
+    state: &AppState,
+    strategy_id: &str,
 ) -> Result<String, String> {
     let view = state
         .strategies
-        .get_view(&strategy_id)
+        .get_view(strategy_id)
         .ok_or_else(|| format!("未找到策略：{strategy_id}"))?;
     let inst = view.instance;
-    let _ = state.strategies.set_enabled(&strategy_id, false);
+
+    // P0-6: Gracefully pause the strategy and wait for any in-flight round/rescue to finish.
+    state
+        .strategies
+        .stop_strategy_graceful(strategy_id, Duration::from_secs(3))
+        .await;
     let _ = state
         .storage
         .save_strategies(&state.strategies.export_instances());
 
+    // Acquire per-strategy round lock while sending close orders.
+    let round_lock = state.strategies.strategy_round_lock(strategy_id);
+    let _round_guard = round_lock.lock().await;
+
+    let targets = resolve_close_targets(state, &inst);
+    if targets.is_empty() {
+        state.strategies.rounds().clear_active(strategy_id);
+        return Ok("当前策略无可平持仓".to_string());
+    }
+
     let mut summary = Vec::new();
-    for (leg, label) in [(&inst.leg_a, "A 腿"), (&inst.leg_b, "B 腿")] {
-        let qty = state.accounts.position_qty(&leg.account_id, &leg.symbol);
+    for (account_id, exchange_id, symbol, label) in targets {
+        let qty = state.accounts.position_qty(&account_id, &symbol);
         if qty.abs() <= 1e-9 {
             summary.push(format!("{label} 无持仓"));
             continue;
@@ -112,7 +206,7 @@ pub async fn close_strategy_positions(
         let close_side = if qty > 0.0 { "sell" } else { "buy" };
         let ref_px = state
             .catalog
-            .get_market(&leg.exchange_id, &leg.symbol)
+            .get_market(&exchange_id, &symbol)
             .and_then(|m| m.mid_px.or(m.mark_px))
             .unwrap_or(0.0);
         let slip = inst.params.hedge_slippage_bps.max(20.0) / 10_000.0;
@@ -126,9 +220,9 @@ pub async fn close_strategy_positions(
             None
         };
         let req = OrderRequest {
-            exchange_id: leg.exchange_id.clone(),
-            account_id: leg.account_id.clone(),
-            symbol: leg.symbol.clone(),
+            exchange_id: exchange_id.clone(),
+            account_id: account_id.clone(),
+            symbol: symbol.clone(),
             side: close_side.to_string(),
             order_type: "ioc".to_string(),
             quantity: qty.abs(),
@@ -154,7 +248,17 @@ pub async fn close_strategy_positions(
             Err(e) => summary.push(format!("{label} 平仓失败：{e}")),
         }
     }
+
+    state.strategies.rounds().clear_active(strategy_id);
     Ok(summary.join("；"))
+}
+
+#[tauri::command]
+pub async fn close_strategy_positions(
+    state: State<'_, Arc<AppState>>,
+    strategy_id: String,
+) -> Result<String, String> {
+    close_strategy_positions_inner(&state, &strategy_id).await
 }
 
 #[tauri::command]
@@ -191,4 +295,235 @@ pub fn analyze_auto_pool(
         inst.params.auto_min_upper_bps,
         inst.params.auto_min_lower_bps,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use async_trait::async_trait;
+    use deun_core::{
+        AccountLive, Instrument, LegRef, LivePosition, Order, OrderInfo,
+        OrderStatus, PrivateVenue, TradeInfo, VenueError, VenueResult,
+    };
+    use deun_strategy::SpreadParams;
+    use deun_venues::common::now_ms;
+    use std::sync::Mutex;
+
+    struct CloseMockVenue {
+        id: String,
+        orders: Mutex<Vec<OrderRequest>>,
+    }
+
+    impl CloseMockVenue {
+        fn new(id: &str) -> Self {
+            Self {
+                id: id.into(),
+                orders: Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl PrivateVenue for CloseMockVenue {
+        fn id(&self) -> &str {
+            &self.id
+        }
+        fn name(&self) -> &str {
+            &self.id
+        }
+        async fn connect(&self) -> VenueResult<()> {
+            Ok(())
+        }
+        async fn disconnect(&self) -> VenueResult<()> {
+            Ok(())
+        }
+        async fn get_open_orders(&self, _account_id: &str) -> VenueResult<Vec<Order>> {
+            Ok(vec![])
+        }
+        async fn place_order(&self, req: OrderRequest) -> VenueResult<Order> {
+            self.orders.lock().unwrap().push(req.clone());
+            Ok(Order {
+                order_id: "close-1".into(),
+                client_order_id: req.client_order_id.unwrap_or_default(),
+                exchange_id: req.exchange_id,
+                account_id: req.account_id,
+                symbol: req.symbol,
+                side: req.side,
+                order_type: req.order_type,
+                price: req.price,
+                quantity: req.quantity,
+                filled_quantity: req.quantity,
+                average_fill_price: req.price,
+                status: OrderStatus::Filled,
+                trigger_px: None,
+                tpsl: None,
+                ts: now_ms(),
+            })
+        }
+        async fn cancel_order(
+            &self,
+            _account_id: &str,
+            _order_id: &str,
+            _symbol: &str,
+        ) -> VenueResult<()> {
+            Ok(())
+        }
+        async fn query_order_by_cloid(
+            &self,
+            _account_id: &str,
+            _cloid: &str,
+        ) -> VenueResult<OrderInfo> {
+            Err(VenueError::rejected("not found"))
+        }
+        async fn query_fills(
+            &self,
+            _account_id: &str,
+            _cloid: &str,
+        ) -> VenueResult<Vec<TradeInfo>> {
+            Ok(vec![])
+        }
+    }
+
+    /// Test 8 (P0-6): Auto-mode `close_strategy_positions` resolves `active_symbol`
+    /// and closes live positions on both legs with `reduce_only: true`.
+    #[tokio::test]
+    async fn auto_mode_close_strategy_positions_resolves_active_symbol_and_closes() {
+        let dir =
+            std::env::temp_dir().join(format!("deun-auto-close-test-{}", uuid::Uuid::new_v4()));
+        let state = AppState::init(dir.clone(), false).expect("init AppState");
+
+        let now = now_ms();
+        state.catalog.seed_instruments(vec![
+            Instrument {
+                exchange_id: "hyperliquid".into(),
+                symbol: "ETH".into(),
+                tick_size: Some(0.1),
+                step_size: Some(0.01),
+                min_notional: Some(10.0),
+                max_leverage: Some(25.0),
+                funding_interval_h: Some(1.0),
+                settlement_currency: "USDC".into(),
+                market_id: None,
+                status: "active".into(),
+                updated_at: now,
+            },
+            Instrument {
+                exchange_id: "lighter".into(),
+                symbol: "ETH".into(),
+                tick_size: Some(0.1),
+                step_size: Some(0.01),
+                min_notional: Some(10.0),
+                max_leverage: Some(25.0),
+                funding_interval_h: Some(1.0),
+                settlement_currency: "USDC".into(),
+                market_id: None,
+                status: "active".into(),
+                updated_at: now,
+            },
+        ]);
+
+
+        let va = Arc::new(CloseMockVenue::new("hyperliquid"));
+        let vb = Arc::new(CloseMockVenue::new("lighter"));
+        state
+            .accounts
+            .register_venue("acc-a".into(), "hyperliquid".into(), va.clone(), false)
+            .await
+            .unwrap();
+        state
+            .accounts
+            .register_venue("acc-b".into(), "lighter".into(), vb.clone(), false)
+            .await
+            .unwrap();
+
+        // Inject live positions via AccountUpdated private event.
+        let ptx = state.accounts.private_event_tx();
+        let _ = ptx.send(deun_core::PrivateEvent::AccountUpdated(AccountLive {
+            account_id: "acc-a".into(),
+            adapter_id: "hyperliquid".into(),
+            wallet_key: None,
+            status: "connected".into(),
+            latency_ms: Some(10),
+            equity_usd: 1000.0,
+            available_usd: Some(800.0),
+            pnl_usd: Some(0.0),
+            currency: "USDC".into(),
+            positions: vec![LivePosition {
+                symbol: "ETH".into(),
+                side: "long".into(),
+                qty: 0.5,
+                entry_price: 3000.0,
+                mark_price: 3000.0,
+                unrealized_pnl: 0.0,
+            }],
+            error: None,
+            source: "ws".into(),
+            degraded: false,
+            ts: now,
+        }));
+        let _ = ptx.send(deun_core::PrivateEvent::AccountUpdated(AccountLive {
+            account_id: "acc-b".into(),
+            adapter_id: "lighter".into(),
+            wallet_key: None,
+            status: "connected".into(),
+            latency_ms: Some(10),
+            equity_usd: 1000.0,
+            available_usd: Some(800.0),
+            pnl_usd: Some(0.0),
+            currency: "USDC".into(),
+            positions: vec![LivePosition {
+                symbol: "ETH".into(),
+                side: "short".into(),
+                qty: 0.5,
+                entry_price: 3001.0,
+                mark_price: 3001.0,
+                unrealized_pnl: 0.0,
+            }],
+            error: None,
+            source: "ws".into(),
+            degraded: false,
+            ts: now,
+        }));
+        tokio::time::sleep(Duration::from_millis(40)).await;
+
+        // Hydrate an Auto-mode strategy with empty leg symbols and active_symbol = Some("ETH").
+        state.strategies.hydrate_instances(vec![StrategyInstance {
+            id: "s-auto-close".into(),
+            kind: "spread".into(),
+            mode: "auto".into(),
+            active_symbol: Some("ETH".into()),
+            leg_a: LegRef {
+                account_id: "acc-a".into(),
+                exchange_id: "hyperliquid".into(),
+                symbol: "".into(),
+            },
+            leg_b: LegRef {
+                account_id: "acc-b".into(),
+                exchange_id: "lighter".into(),
+                symbol: "".into(),
+            },
+            params: SpreadParams::default(),
+            enabled: false,
+            record_only: false,
+            created_at: now,
+        }]);
+
+        let msg = close_strategy_positions_inner(&state, "s-auto-close")
+            .await
+            .expect("close ok");
+        assert!(msg.contains("已发平仓单"), "unexpected close msg: {msg}");
+
+        let orders_a = va.orders.lock().unwrap();
+        let orders_b = vb.orders.lock().unwrap();
+        assert_eq!(orders_a.len(), 1);
+        assert_eq!(orders_b.len(), 1);
+        assert_eq!(orders_a[0].symbol, "ETH");
+        assert_eq!(orders_a[0].side, "sell");
+        assert!(orders_a[0].reduce_only);
+        assert_eq!(orders_b[0].symbol, "ETH");
+        assert_eq!(orders_b[0].side, "buy");
+        assert!(orders_b[0].reduce_only);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

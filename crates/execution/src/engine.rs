@@ -11,7 +11,7 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use deun_core::precision::{align_down, align_price_for_order_type, to_decimal};
+use deun_core::precision::{align_down, align_price_for_order_type, align_up, to_decimal};
 use deun_core::{OrderInfo, OrderRequest, OrderStatus, VenueError};
 use deun_market_data::MarketCatalog;
 use deun_venues::common::now_ms;
@@ -530,6 +530,134 @@ impl ExecutionEngine {
             .map_err(ExecutionError::Venue)
     }
 
+    /// Cached leverage alignment: 0ms on cache hit, silent skip on `VenueError::Unsupported`,
+    /// evicts cache entry on error.
+    pub async fn ensure_leverage(
+        &self,
+        account_id: &str,
+        symbol: &str,
+        leverage: u32,
+    ) -> Result<(), ExecutionError> {
+        if leverage == 0 {
+            return Err(ExecutionError::Validation("杠杆倍数必须大于 0".to_string()));
+        }
+        if self.accounts.get_venue(account_id).is_none() {
+            return Err(ExecutionError::AccountNotConnected(account_id.to_string()));
+        }
+        self.accounts
+            .ensure_leverage(account_id, symbol, leverage)
+            .await
+            .map_err(ExecutionError::Venue)
+    }
+
+    /// Bump a single-leg residual dust position below `min_notional` by 1 minimum-notional
+    /// same-direction IOC order, then immediately flatten the full leg with 1 `reduce_only`
+    /// IOC order. Executes strictly at most once per call.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn bump_and_flatten_leg(
+        &self,
+        account_id: &str,
+        exchange_id: &str,
+        symbol: &str,
+        signed_qty: f64,
+        ref_px: f64,
+        slippage_bps: f64,
+        min_notional: f64,
+        origin: &str,
+    ) -> Result<OrderInfo, ExecutionError> {
+        if !signed_qty.is_finite() || signed_qty.abs() <= 1e-12 {
+            return Err(ExecutionError::Validation(
+                "尾仓数量为 0，无需 bump_and_flatten".to_string(),
+            ));
+        }
+        if !ref_px.is_finite() || ref_px <= 0.0 {
+            return Err(ExecutionError::Validation(
+                "参考价格无效，无法执行 bump_and_flatten".to_string(),
+            ));
+        }
+        let step = self
+            .catalog
+            .get_exact(exchange_id, symbol)
+            .and_then(|m| m.step_size)
+            .filter(|s| *s > 0.0)
+            .unwrap_or(1e-6);
+        let eff_min_ntl = min_notional.max(1.0);
+        // Add 5% safety buffer above min_notional so price slippage doesn't trigger rejection.
+        let raw_bump = (eff_min_ntl * 1.05) / ref_px;
+        let bump_qty = align_up(to_decimal(raw_bump), to_decimal(step))
+            .to_f64()
+            .unwrap_or(raw_bump)
+            .max(step);
+
+        let is_long = signed_qty > 0.0;
+        let bump_side = if is_long { "buy" } else { "sell" };
+        let close_side = if is_long { "sell" } else { "buy" };
+        let slip = slippage_bps.clamp(5.0, 80.0) / 10_000.0;
+        let bump_px = if is_long {
+            ref_px * (1.0 + slip)
+        } else {
+            (ref_px * (1.0 - slip)).max(1e-9)
+        };
+        let close_px = if is_long {
+            (ref_px * (1.0 - slip)).max(1e-9)
+        } else {
+            ref_px * (1.0 + slip)
+        };
+
+        // Step 1: 1 same-direction bump IOC order.
+        let bump_req = OrderRequest {
+            exchange_id: exchange_id.to_string(),
+            account_id: account_id.to_string(),
+            symbol: symbol.to_string(),
+            side: bump_side.to_string(),
+            order_type: "ioc".to_string(),
+            quantity: bump_qty,
+            price: Some(bump_px),
+            reduce_only: false,
+            client_order_id: None,
+            trigger_px: None,
+            tpsl: None,
+            is_market: Some(false),
+            trigger_is_market: Some(true),
+        };
+        let bump_ord = self.place_order(bump_req, origin).await?;
+        let added = if bump_ord.filled_quantity > 0.0 {
+            bump_ord.filled_quantity
+        } else if bump_ord.status == OrderStatus::Filled {
+            bump_ord.quantity
+        } else {
+            0.0
+        };
+        if added <= 0.0 {
+            return Err(ExecutionError::Validation(format!(
+                "bump_and_flatten 同向补仓未成交（status={:?}），中止平仓",
+                bump_ord.status
+            )));
+        }
+
+        // Step 2: 1 immediate opposite-direction reduce_only IOC flatten order.
+        let total_close_raw = signed_qty.abs() + added;
+        let total_close = align_up(to_decimal(total_close_raw), to_decimal(step))
+            .to_f64()
+            .unwrap_or(total_close_raw);
+        let close_req = OrderRequest {
+            exchange_id: exchange_id.to_string(),
+            account_id: account_id.to_string(),
+            symbol: symbol.to_string(),
+            side: close_side.to_string(),
+            order_type: "ioc".to_string(),
+            quantity: total_close,
+            price: Some(close_px),
+            reduce_only: true,
+            client_order_id: None,
+            trigger_px: None,
+            tpsl: None,
+            is_market: Some(false),
+            trigger_is_market: Some(true),
+        };
+        self.place_order(close_req, origin).await
+    }
+
     /// Add (`delta_usd > 0`) or remove (`delta_usd < 0`) isolated margin.
     pub async fn update_isolated_margin(
         &self,
@@ -624,6 +752,27 @@ impl ExecutionEngine {
         let seq = self.cloid_seq.fetch_add(1, Ordering::Relaxed);
         format!("deun-{}-{seq}", now_ms())
     }
+}
+
+/// Unified detector for exchange minimum-notional / minimum-order-size rejections.
+pub fn is_min_notional_rejection(err: &str) -> bool {
+    let low = err.to_ascii_lowercase();
+    low.contains("min_notional")
+        || low.contains("min notional")
+        || low.contains("minimum notional")
+        || low.contains("mintradentl")
+        || low.contains("min order notional")
+        || low.contains("min_order_size")
+        || low.contains("min order size")
+        || low.contains("size too small")
+        || low.contains("notional too small")
+        || low.contains("below minimum")
+        || low.contains("order value")
+        || low.contains("21753")
+        || err.contains("最小下单额")
+        || err.contains("最小名义")
+        || err.contains("最小下单量")
+        || err.contains("低于最小")
 }
 
 #[cfg(test)]

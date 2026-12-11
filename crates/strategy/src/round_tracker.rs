@@ -9,7 +9,7 @@ use std::sync::RwLock;
 
 use deun_venues::common::now_ms;
 
-use crate::config::StrategyRecord;
+use crate::spread::config::StrategyRecord;
 
 /// Maximum completed round records retained in memory.
 pub const MAX_RECORDS: usize = 500;
@@ -188,6 +188,10 @@ impl RoundTracker {
             return Some(record);
         }
         None
+    }
+
+    pub fn clear_active(&self, strategy_id: &str) {
+        self.inner.write().unwrap_or_else(|e| e.into_inner()).active.remove(strategy_id);
     }
 
     pub fn active_round(&self, strategy_id: &str) -> Option<ActiveRound> {

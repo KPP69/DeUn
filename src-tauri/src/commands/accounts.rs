@@ -71,6 +71,20 @@ pub fn set_proxy(state: State<'_, Arc<AppState>>, url: String) -> Result<ProxySt
             format!("已更新代理配置：{}", proxy::redact_proxy_url(trimmed)),
         );
     }
+
+    // P1-4: Hot-rebuild shared HTTP client & asynchronously reconnect public market WS + connected accounts.
+    deun_venues::transport::reset_http_client();
+    let bg_state = Arc::clone(&state);
+    tauri::async_runtime::spawn(async move {
+        let rt_count = bg_state.realtime.reconnect_all();
+        let acc_count = bg_state.accounts.reconnect_all_accounts().await;
+        bg_state.push_log(
+            "info",
+            "proxy",
+            format!("代理热切换已生效：重建 {rt_count} 条行情 WS、重连 {acc_count} 个已连接账户（未撤单/未平仓）"),
+        );
+    });
+
     Ok(get_proxy())
 }
 

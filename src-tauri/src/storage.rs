@@ -2,10 +2,20 @@
 //!
 //! Keeps all persistence strictly inside the `src-tauri` desktop shell so the
 //! 5 core crates stay pure, testable, and storage-agnostic.
+//!
+//! Fixes P1-3:
+//! - Adds `premium_minutes` table for 24h 1-minute bucket persistence across restarts,
+//!   pruning records older than 90 days on startup.
+//! - Implements `deun_strategy::PremiumStore` for [`Storage`].
+//! - Offloads high-frequency writes (`upsert_minute`, fills, strategy records,
+//!   order snapshots) onto a dedicated bounded background writer thread so sync
+//!   SQLite locks never block Tokio async workers.
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, SyncSender};
 use std::sync::Mutex;
+use std::thread;
 
 use aes_gcm::aead::{Aead, KeyInit};
 use aes_gcm::{Aes256Gcm, Nonce};
@@ -13,12 +23,16 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
 use deun_core::{Instrument, TradeInfo};
 use deun_execution::OrderSnapshot;
-use deun_strategy::{StrategyInstance, StrategyRecord};
+use deun_strategy::{PremiumMinuteRow, PremiumStore, StrategyInstance, StrategyRecord};
 use deun_venues::common::now_ms;
 use rand::RngCore;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
+
+/// Retention window for `premium_minutes` rows (90 days).
+pub const PREMIUM_RETENTION_MS: i64 = 90 * 86_400_000;
+const WRITE_QUEUE_CAPACITY: usize = 2048;
 
 /// Public account metadata returned to the v1 frontend (never contains secrets).
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -93,9 +107,16 @@ struct ProxyFile {
     url: Option<String>,
 }
 
-/// Thread-safe SQLite + AES-256-GCM vault wrapper.
+enum DbWriteOp {
+    SetSetting { key: String, value: String },
+    UpsertPremiumMinute(PremiumMinuteRow),
+    Flush(mpsc::Sender<()>),
+}
+
+/// Thread-safe SQLite + AES-256-GCM vault wrapper with a dedicated async writer thread.
 pub struct Storage {
     conn: Mutex<Connection>,
+    write_tx: SyncSender<DbWriteOp>,
     vault_key: Zeroizing<[u8; 32]>,
     vault_status: Option<String>,
     data_dir: PathBuf,
@@ -110,6 +131,7 @@ impl Storage {
         conn.execute_batch(
             "PRAGMA journal_mode = WAL;
              PRAGMA synchronous = NORMAL;
+             PRAGMA busy_timeout = 5000;
              CREATE TABLE IF NOT EXISTS accounts (
                  id TEXT PRIMARY KEY,
                  label TEXT NOT NULL,
@@ -131,19 +153,87 @@ impl Storage {
              CREATE TABLE IF NOT EXISTS settings (
                  key TEXT PRIMARY KEY,
                  value TEXT NOT NULL
-             );",
+             );
+             CREATE TABLE IF NOT EXISTS premium_minutes (
+                 pair_key TEXT NOT NULL,
+                 minute_ts INTEGER NOT NULL,
+                 mid_bps REAL NOT NULL,
+                 sell_a_buy_b_bps REAL NOT NULL,
+                 buy_a_sell_b_bps REAL NOT NULL,
+                 PRIMARY KEY (pair_key, minute_ts)
+             );
+             CREATE INDEX IF NOT EXISTS idx_premium_minutes_ts
+                 ON premium_minutes(minute_ts);",
         )
         .map_err(|e| format!("初始化数据库表失败：{e}"))?;
+
+        // Prune premium_minutes older than 90 days on startup (P1-3).
+        let cutoff = now_ms() - PREMIUM_RETENTION_MS;
+        let _ = conn.execute(
+            "DELETE FROM premium_minutes WHERE minute_ts < ?1",
+            params![cutoff],
+        );
+
+        let (write_tx, write_rx) = mpsc::sync_channel::<DbWriteOp>(WRITE_QUEUE_CAPACITY);
+        let writer_db_path = db_path.clone();
+        let _ = thread::Builder::new()
+            .name("deun-sqlite-writer".to_string())
+            .spawn(move || {
+                let Ok(wconn) = Connection::open(&writer_db_path) else {
+                    return;
+                };
+                let _ = wconn.execute_batch(
+                    "PRAGMA journal_mode = WAL;
+                     PRAGMA synchronous = NORMAL;
+                     PRAGMA busy_timeout = 5000;",
+                );
+                while let Ok(op) = write_rx.recv() {
+                    match op {
+                        DbWriteOp::SetSetting { key, value } => {
+                            let _ = wconn.execute(
+                                "INSERT OR REPLACE INTO settings (key, value) VALUES (?1, ?2)",
+                                params![key, value],
+                            );
+                        }
+                        DbWriteOp::UpsertPremiumMinute(row) => {
+                            let _ = wconn.execute(
+                                "INSERT OR REPLACE INTO premium_minutes
+                                 (pair_key, minute_ts, mid_bps, sell_a_buy_b_bps, buy_a_sell_b_bps)
+                                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                                params![
+                                    row.pair_key,
+                                    row.minute_ts,
+                                    row.mid_bps,
+                                    row.sell_a_buy_b_bps,
+                                    row.buy_a_sell_b_bps
+                                ],
+                            );
+                        }
+                        DbWriteOp::Flush(ack) => {
+                            let _ = ack.send(());
+                        }
+                    }
+                }
+            });
 
         let (vault_key, vault_status) = load_or_create_vault_key(data_dir)?;
 
         Ok(Self {
             conn: Mutex::new(conn),
+            write_tx,
             vault_key,
             vault_status,
             data_dir: data_dir.to_path_buf(),
             db_path,
         })
+    }
+
+    /// Wait until all queued background writes have been flushed to SQLite.
+    pub fn flush_writes(&self) {
+        let (tx, rx) = mpsc::channel();
+        if self.write_tx.send(DbWriteOp::Flush(tx)).is_ok() {
+            let _ = rx.recv_timeout(std::time::Duration::from_secs(2));
+        }
     }
 
     pub fn db_path(&self) -> &Path {
@@ -453,6 +543,13 @@ impl Storage {
         Ok(())
     }
 
+    fn enqueue_setting(&self, key: &str, value: String) {
+        let _ = self.write_tx.try_send(DbWriteOp::SetSetting {
+            key: key.to_string(),
+            value,
+        });
+    }
+
     pub fn load_strategies(&self) -> Vec<StrategyInstance> {
         self.get_setting("strategies")
             .and_then(|s| serde_json::from_str(&s).ok())
@@ -472,7 +569,7 @@ impl Storage {
 
     pub fn save_orders_snapshot(&self, snap: &OrderSnapshot) {
         if let Ok(json) = serde_json::to_string(snap) {
-            let _ = self.set_setting("orders_snapshot", &json);
+            self.enqueue_setting("orders_snapshot", json);
         }
     }
 
@@ -484,7 +581,7 @@ impl Storage {
 
     pub fn save_strategy_records(&self, records: &[StrategyRecord]) {
         if let Ok(json) = serde_json::to_string(records) {
-            let _ = self.set_setting("strategy_records", &json);
+            self.enqueue_setting("strategy_records", json);
         }
     }
 
@@ -496,7 +593,7 @@ impl Storage {
 
     pub fn save_fills(&self, fills: &[TradeInfo]) {
         if let Ok(json) = serde_json::to_string(fills) {
-            let _ = self.set_setting("order_fills", &json);
+            self.enqueue_setting("order_fills", json);
         }
     }
 
@@ -519,6 +616,45 @@ impl Storage {
         };
         let json = serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())?;
         fs::write(path, json).map_err(|e| format!("写入 proxy.json 失败：{e}"))
+    }
+}
+
+impl PremiumStore for Storage {
+    fn load_recent_minutes(&self, since_ms: i64) -> Result<Vec<PremiumMinuteRow>, String> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let mut stmt = conn
+            .prepare(
+                "SELECT pair_key, minute_ts, mid_bps, sell_a_buy_b_bps, buy_a_sell_b_bps
+                 FROM premium_minutes
+                 WHERE minute_ts >= ?1
+                 ORDER BY minute_ts ASC",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![since_ms], |r| {
+                Ok(PremiumMinuteRow {
+                    pair_key: r.get(0)?,
+                    minute_ts: r.get(1)?,
+                    mid_bps: r.get(2)?,
+                    sell_a_buy_b_bps: r.get(3)?,
+                    buy_a_sell_b_bps: r.get(4)?,
+                })
+            })
+            .map_err(|e| e.to_string())?;
+        Ok(rows.flatten().collect())
+    }
+
+    fn upsert_minute(&self, row: PremiumMinuteRow) {
+        let _ = self.write_tx.try_send(DbWriteOp::UpsertPremiumMinute(row));
+    }
+
+    fn prune_older_than(&self, cutoff_ms: i64) -> Result<usize, String> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        conn.execute(
+            "DELETE FROM premium_minutes WHERE minute_ts < ?1",
+            params![cutoff_ms],
+        )
+        .map_err(|e| e.to_string())
     }
 }
 
@@ -583,6 +719,44 @@ mod tests {
             storage.load_proxy_url().as_deref(),
             Some("http://127.0.0.1:7897")
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Test 7 (P1-3): `premium_minutes` persists across restarts and prunes > 90 days on open.
+    #[test]
+    fn premium_minutes_persists_reloads_and_prunes_older_than_90_days() {
+        let dir =
+            std::env::temp_dir().join(format!("deun-premium-store-test-{}", uuid::Uuid::new_v4()));
+        let now = now_ms();
+        let fresh_ts = (now / 60_000) * 60_000 - 120_000;
+        let stale_ts = now - PREMIUM_RETENTION_MS - 3_600_000; // > 90 days old
+
+        {
+            let storage = Storage::open(&dir).expect("open storage 1");
+            storage.upsert_minute(PremiumMinuteRow {
+                pair_key: "hyperliquid:BTC|lighter:BTC".into(),
+                minute_ts: fresh_ts,
+                mid_bps: 3.2,
+                sell_a_buy_b_bps: 5.5,
+                buy_a_sell_b_bps: -4.1,
+            });
+            storage.upsert_minute(PremiumMinuteRow {
+                pair_key: "hyperliquid:BTC|lighter:BTC".into(),
+                minute_ts: stale_ts,
+                mid_bps: 1.0,
+                sell_a_buy_b_bps: 2.0,
+                buy_a_sell_b_bps: -2.0,
+            });
+            storage.flush_writes();
+        }
+
+        // Reopen simulates app restart: >90d row must be pruned, fresh row must reload.
+        let storage2 = Storage::open(&dir).expect("open storage 2");
+        let rows = storage2.load_recent_minutes(0).expect("load recent");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].minute_ts, fresh_ts);
+        assert!((rows[0].mid_bps - 3.2).abs() < 1e-9);
 
         let _ = fs::remove_dir_all(&dir);
     }

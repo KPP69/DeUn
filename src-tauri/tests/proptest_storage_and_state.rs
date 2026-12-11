@@ -4,7 +4,7 @@
 
 use deun_core::account::LegRef;
 use deun_lib::storage::Storage;
-use deun_strategy::config::{SpreadParams, StrategyInstance};
+use deun_strategy::spread::config::{SpreadParams, StrategyInstance};
 use proptest::prelude::*;
 use serde_json::json;
 use std::path::PathBuf;

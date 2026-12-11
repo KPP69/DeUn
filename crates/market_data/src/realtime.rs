@@ -36,6 +36,9 @@ use crate::{MarketEvent, MarketEventTx};
 /// Milliseconds without a frame after which a streamed book counts as stale (10s).
 pub const STREAM_STALE_MS: i64 = 10_000;
 
+/// Alias for [`STREAM_STALE_MS`] used by strategy freshness guards.
+pub const BOOK_STALE_MS: i64 = STREAM_STALE_MS;
+
 /// One subscribed market: `(exchange_id, symbol)`.
 pub type StreamKey = (String, String);
 
@@ -503,17 +506,13 @@ impl RealtimeEngine {
             .copied()
     }
 
-    /// True if `key` has no book frame within `STREAM_STALE_MS` (10s).
-    pub fn is_stale(&self, key: &StreamKey) -> bool {
-        let Some(ts) = self.last_update_at(key) else {
-            return true;
-        };
-        let now = now_ms();
-        if now.saturating_sub(ts) <= STREAM_STALE_MS {
-            return false;
-        }
-        // If the exchange mux socket itself received frames recently, a quiet
-        // symbol with a primed book is still considered fresh.
+    /// Effective freshness timestamp for `key`: `max(book.ts, last_ws_frame_at)`.
+    ///
+    /// Returns `None` if no book snapshot has ever been received for `key`.
+    /// Taking the maximum with the exchange mux socket's `last_ws_frame_at`
+    /// prevents quiet symbols with a primed book from being falsely marked stale.
+    pub fn effective_book_ts(&self, key: &StreamKey) -> Option<i64> {
+        let book_ts = self.last_update_at(key)?;
         let ex_alive = self
             .exchange_alive
             .lock()
@@ -521,7 +520,41 @@ impl RealtimeEngine {
             .get(&key.0)
             .map(|a| a.load(Ordering::Relaxed))
             .unwrap_or(0);
-        now.saturating_sub(ex_alive) > STREAM_STALE_MS
+        Some(book_ts.max(ex_alive))
+    }
+
+    /// True if `key` has no effective book or mux frame within [`BOOK_STALE_MS`] (10s).
+    pub fn is_stale(&self, key: &StreamKey) -> bool {
+        let Some(ts) = self.effective_book_ts(key) else {
+            return true;
+        };
+        now_ms().saturating_sub(ts) > BOOK_STALE_MS
+    }
+
+    /// Gracefully tear down and recreate all active public market-data WS mux
+    /// connections (e.g. after a hot proxy change), automatically re-subscribing
+    /// every currently wanted (`ui ∪ pinned`) symbol.
+    pub fn reconnect_all(self: &Arc<Self>) -> usize {
+        let mut reg = self.registry.lock().unwrap_or_else(|e| e.into_inner());
+        let active_exchanges: HashSet<String> = reg
+            .ui
+            .iter()
+            .chain(reg.pinned.keys())
+            .map(|(ex, _)| ex.clone())
+            .collect();
+
+        for (ex, handle) in reg.mux.drain() {
+            handle.task.abort();
+            if let Ok(map) = self.exchange_alive.lock()
+                && let Some(a) = map.get(&ex)
+            {
+                a.store(0, Ordering::Relaxed);
+            }
+        }
+
+        let count = active_exchanges.len();
+        self.reconcile_mux_locked(&mut reg, active_exchanges);
+        count
     }
 
     /// Wait up to `timeout` until a live book is available for `key`.

@@ -7,13 +7,15 @@
 use deun_core::account::LegRef;
 use deun_core::book::{OrderBook, PriceLevel};
 use deun_market_data::{MarketCatalog, RealtimeEngine};
-use deun_strategy::config::{
+use deun_strategy::spread::config::{
     MAX_AUTO_RECORDING_SYMBOLS, SpreadParams, StrategyInstance, prune_legacy_strategies,
     validate_spread_params,
 };
-use deun_strategy::guard::{RateGuard, check_strategy_account_conflict};
-use deun_strategy::pool::{AutoPool, PremiumSample};
-use deun_strategy::signal::{SpreadQuote, SpreadSignalEngine};
+use deun_strategy::guard::check_strategy_account_conflict;
+use deun_strategy::spread::rate_guard::RateGuard;
+use deun_strategy::spread::pool::AutoPool;
+use deun_strategy::spread::premium::PremiumSample;
+use deun_strategy::spread::signal::{SpreadQuote, SpreadSignalEngine};
 use proptest::prelude::*;
 use std::sync::Arc;
 

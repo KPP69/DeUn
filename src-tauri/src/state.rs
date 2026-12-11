@@ -13,7 +13,7 @@ use deun_execution::{
     AccountManager, ExecutionEngine, ExecutionEvent, OrderStore, ReconcileEngine,
 };
 use deun_market_data::{MarketCatalog, RealtimeEngine};
-use deun_strategy::{StrategyEvent, StrategyManager};
+use deun_strategy::{PremiumStore, StrategyEvent, StrategyManager};
 use deun_venues::common::now_ms;
 use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast;
@@ -52,6 +52,7 @@ pub struct AppState {
 }
 
 impl AppState {
+    /// Initialize all subsystems synchronously on the main thread (P0-1: zero `tokio::spawn`).
     pub fn init(data_dir: PathBuf, portable: bool) -> Result<Arc<Self>, String> {
         let log_dir = data_dir.join("logs");
         let _ = std::fs::create_dir_all(&log_dir);
@@ -94,10 +95,17 @@ impl AppState {
             Arc::clone(&realtime),
             strat_tx,
         ));
+
+        // Inject SQLite PremiumStore & hydrate recent 24h minute buckets (P1-3).
+        let premium_store: Arc<dyn PremiumStore> = storage.clone();
+        strategies.set_premium_store(premium_store);
+        let _ = strategies.hydrate_premium_from_store();
+
         strategies
             .rounds()
             .hydrate_records(storage.load_strategy_records());
         let saved_strategies = storage.load_strategies();
+        // P0-1: hydrate_instances ONLY loads configs into memory (no tokio::spawn).
         let pruned = strategies.hydrate_instances(saved_strategies);
         if pruned > 0 {
             let _ = storage.save_strategies(&strategies.export_instances());

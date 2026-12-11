@@ -117,6 +117,11 @@ pub(crate) fn merge_perp(mut dst: Snapshot, src: Snapshot) -> Snapshot {
     dst
 }
 
+/// Inspect Hyperliquid `extraAgents` response for an API Agent address.
+///
+/// Only intended for API Agent mode (`agent_addr != main_wallet`). Returns a
+/// user-facing warning if the agent is missing from the authorized list,
+/// expired, or expiring within 24 hours.
 pub(crate) fn check_extra_agents_expiry(
     v: &Value,
     agent_addr: &str,
@@ -124,11 +129,15 @@ pub(crate) fn check_extra_agents_expiry(
 ) -> Option<String> {
     let arr = v.as_array()?;
     let target = agent_addr.to_lowercase();
-    let entry = arr.iter().find(|a| {
+    let Some(entry) = arr.iter().find(|a| {
         a["address"]
             .as_str()
             .is_some_and(|s| s.to_lowercase() == target)
-    })?;
+    }) else {
+        return Some(format!(
+            "Hyperliquid Agent 钱包（{agent_addr}）未在主钱包 extraAgents 授权列表中，下单可能失败，请在官网确认授权"
+        ));
+    };
     let valid_until = entry["validUntil"].as_i64()?;
     if valid_until <= now {
         Some(format!(
@@ -431,19 +440,31 @@ impl HyperliquidAdapter {
         }
     }
 
+    /// Non-blocking preflight on `connect()`: when signing with a separate API
+    /// Agent key (`agent_address != address`), verify `extraAgents` authorization
+    /// and expiry, emitting a warning on anomalies without blocking main-wallet
+    /// connections or cancelling any orders.
     pub(crate) fn spawn_agent_expiry_preflight(&self) {
         let Some(agent_addr) = self.agent_address.clone() else {
             return;
         };
+        if agent_addr.eq_ignore_ascii_case(&self.address) {
+            return;
+        }
         let http = self.http.clone();
         let user = self.address.clone();
         let id = self.id.clone();
         tokio::spawn(async move {
             let body = serde_json::json!({ "type": "extraAgents", "user": user });
-            if let Ok(v) = crate::transport::read_json(|| http.post(HL_INFO_URL).json(&body)).await
-                && let Some(warn) = check_extra_agents_expiry(&v, &agent_addr, now_ms())
-            {
-                tracing::warn!("[{id}] {warn}");
+            match crate::transport::read_json(|| http.post(HL_INFO_URL).json(&body)).await {
+                Ok(v) => {
+                    if let Some(warn) = check_extra_agents_expiry(&v, &agent_addr, now_ms()) {
+                        tracing::warn!("[{id}] {warn}");
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!("[{id}] Hyperliquid extraAgents 预检请求失败：{e}");
+                }
             }
         });
     }

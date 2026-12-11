@@ -1,31 +1,38 @@
-//! Strategy runtime and multi-instance lifecycle manager (`StrategyManager`).
+//! Generic strategy runtime and multi-instance lifecycle manager (`StrategyManager`).
 //!
-//! Coordinates per-strategy async evaluation loops, enforces 1-account-1-strategy
-//! isolation, dispatches all orders through [`ExecutionEngine`], invokes
-//! [`RescueEngine`] on one-legged failures, and tracks realized rounds via
-//! [`RoundTracker`].
+//! Fixes P0-1 & P0-6:
+//! - **P0-1 (Zero startup panic)**: [`StrategyManager::hydrate_instances`] ONLY loads
+//!   persisted strategy configs into memory and NEVER calls `tokio::spawn`. Call
+//!   [`StrategyManager::start_enabled_strategies`] once the Tokio runtime is live.
+//! - **P0-6 (Per-strategy round exclusive lock & cooperative shutdown)**: maintains a
+//!   per-strategy `tokio::sync::Mutex<()>` (`strategy_round_lock` /
+//!   `remove_strategy_round_lock`). Stopping, deleting, emergency-stopping, and
+//!   one-click position closing signal cancellation via `AtomicBool` + `Notify` and
+//!   wait for the active round lock to release (with a 3s cap on shutdown), NEVER
+//!   calling `JoinHandle::abort()` on in-flight order or rescue tasks.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
-use deun_core::{LegRef, OrderRequest};
 use deun_execution::{AccountManager, ExecutionEngine, OrderStore};
 use deun_market_data::{MarketCatalog, RealtimeEngine};
 use deun_venues::common::now_ms;
-use tokio::sync::broadcast;
+use tokio::sync::{Mutex as AsyncMutex, Notify, broadcast};
 use tokio::task::JoinHandle;
 
-use crate::config::{
+use crate::guard::check_strategy_account_conflict;
+use crate::rescue::RescueEngine;
+use crate::round_tracker::RoundTracker;
+use crate::spread::config::{
     SaveStrategyInput, SaveStrategyResult, StrategyInstance, StrategyRecord, StrategyView,
     prune_legacy_strategies, validate_spread_params,
 };
-use crate::guard::{RateGuard, check_account_health, check_strategy_account_conflict};
-use crate::pool::{AutoPool, PremiumSample};
-use crate::rescue::{RescueAction, RescueEngine};
-use crate::round_tracker::RoundTracker;
-use crate::signal::{SpreadDirection, SpreadQuote, SpreadSignalEngine};
+use crate::spread::pool::AutoPool;
+use crate::spread::rate_guard::{RateGuard, SpreadCooldownGuard};
+use crate::spread::runner::{SpreadLoopCtx, run_spread_loop};
+use crate::store::PremiumStore;
 use crate::{StrategyEvent, StrategyEventTx};
 
 const DEFAULT_EVAL_INTERVAL_MS: u64 = 100;
@@ -41,15 +48,19 @@ pub struct StrategyRuntimeState {
     pub consecutive_failures: u32,
 }
 
-struct StrategySlot {
-    instance: StrategyInstance,
-    runtime: StrategyRuntimeState,
-    task: Option<JoinHandle<()>>,
+pub(crate) struct StrategySlot {
+    pub(crate) instance: StrategyInstance,
+    pub(crate) runtime: StrategyRuntimeState,
+    pub(crate) cancel_flag: Option<Arc<AtomicBool>>,
+    pub(crate) cancel_notify: Option<Arc<Notify>>,
+    pub(crate) task: Option<JoinHandle<()>>,
 }
 
-/// Manages all strategy instances, their background tasks, and shared engines.
+/// Manages all strategy instances, their cooperative background tasks, per-strategy
+/// round locks, and shared engines.
 pub struct StrategyManager {
     slots: Arc<RwLock<HashMap<String, StrategySlot>>>,
+    round_locks: Mutex<HashMap<String, Arc<AsyncMutex<()>>>>,
     execution: Arc<ExecutionEngine>,
     accounts: Arc<AccountManager>,
     orders: Arc<OrderStore>,
@@ -59,6 +70,7 @@ pub struct StrategyManager {
     rescue: Arc<RescueEngine>,
     rounds: Arc<RoundTracker>,
     rate_guard: Arc<RateGuard>,
+    cooldown_guard: Arc<SpreadCooldownGuard>,
     events_tx: StrategyEventTx,
     id_seq: AtomicU64,
     eval_interval_ms: u64,
@@ -77,6 +89,7 @@ impl StrategyManager {
         let rescue = Arc::new(RescueEngine::new(Arc::clone(&execution)));
         Self {
             slots: Arc::new(RwLock::new(HashMap::new())),
+            round_locks: Mutex::new(HashMap::new()),
             execution,
             accounts,
             orders,
@@ -86,6 +99,7 @@ impl StrategyManager {
             rescue,
             rounds: Arc::new(RoundTracker::new()),
             rate_guard: Arc::new(RateGuard::default()),
+            cooldown_guard: Arc::new(SpreadCooldownGuard::new()),
             events_tx,
             id_seq: AtomicU64::new(1),
             eval_interval_ms: DEFAULT_EVAL_INTERVAL_MS,
@@ -109,36 +123,85 @@ impl StrategyManager {
         Arc::clone(&self.rounds)
     }
 
+    pub fn cooldown_guard(&self) -> Arc<SpreadCooldownGuard> {
+        Arc::clone(&self.cooldown_guard)
+    }
+
+    /// Inject an optional persistence backend for 24h 1-minute premium buckets.
+    pub fn set_premium_store(&self, store: Arc<dyn PremiumStore>) {
+        self.auto_pool.set_store(store);
+    }
+
+    /// Hydrate recent 24h minute buckets from the injected [`PremiumStore`].
+    pub fn hydrate_premium_from_store(&self) -> usize {
+        self.auto_pool.hydrate_from_store(now_ms())
+    }
+
+    /// Obtain (or lazily create) the per-strategy round exclusive lock (P0-6).
+    pub fn strategy_round_lock(&self, strategy_id: &str) -> Arc<AsyncMutex<()>> {
+        let mut g = self.round_locks.lock().unwrap_or_else(|e| e.into_inner());
+        Arc::clone(
+            g.entry(strategy_id.to_string())
+                .or_insert_with(|| Arc::new(AsyncMutex::new(()))),
+        )
+    }
+
+    /// Remove the per-strategy round lock entry when a strategy is deleted.
+    pub fn remove_strategy_round_lock(&self, strategy_id: &str) {
+        self.round_locks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(strategy_id);
+    }
+
     /// Hydrate persisted strategies on startup, pruning any legacy `"spread_instant"` records.
-    /// Returns the number of pruned legacy strategies.
+    ///
+    /// **P0-1 invariant**: ONLY loads strategy configs into memory and NEVER calls
+    /// `tokio::spawn`, so it is safe to call on a non-Tokio main thread during app init.
+    /// Call [`StrategyManager::start_enabled_strategies`] once the async runtime is ready.
     pub fn hydrate_instances(&self, items: Vec<StrategyInstance>) -> usize {
         let (kept, pruned) = prune_legacy_strategies(items);
+        let mut g = self.slots.write().unwrap_or_else(|e| e.into_inner());
         for inst in kept {
             let enabled = inst.enabled;
             let id = inst.id.clone();
-            {
-                let mut g = self.slots.write().unwrap_or_else(|e| e.into_inner());
-                g.insert(
-                    id.clone(),
-                    StrategySlot {
-                        instance: inst,
-                        runtime: StrategyRuntimeState {
-                            status_phase: if enabled {
-                                "starting".to_string()
-                            } else {
-                                "stopped".to_string()
-                            },
-                            ..StrategyRuntimeState::default()
+            g.insert(
+                id,
+                StrategySlot {
+                    instance: inst,
+                    runtime: StrategyRuntimeState {
+                        status_phase: if enabled {
+                            "starting".to_string()
+                        } else {
+                            "stopped".to_string()
                         },
-                        task: None,
+                        ..StrategyRuntimeState::default()
                     },
-                );
-            }
-            if enabled {
-                self.spawn_task(&id);
-            }
+                    cancel_flag: None,
+                    cancel_notify: None,
+                    task: None,
+                },
+            );
         }
         pruned
+    }
+
+    /// Start background loops for all currently enabled strategies that do not yet
+    /// have an active task. Must be called inside a live Tokio runtime.
+    pub fn start_enabled_strategies(&self) -> usize {
+        let to_start: Vec<String> = {
+            let g = self.slots.read().unwrap_or_else(|e| e.into_inner());
+            g.iter()
+                .filter(|(_, s)| s.instance.enabled && s.task.is_none())
+                .map(|(id, _)| id.clone())
+                .collect()
+        };
+        let mut started = 0usize;
+        for id in to_start {
+            self.spawn_task(&id);
+            started += 1;
+        }
+        started
     }
 
     /// Export all strategy configurations for upper-layer persistence.
@@ -207,8 +270,8 @@ impl StrategyManager {
 
         check_strategy_account_conflict(&existing, &instance)?;
 
-        // Stop any previous task for this id.
-        self.stop_task(&id);
+        // Signal any previous task for this id to exit cooperatively (never abort).
+        self.signal_cancel_task(&id);
 
         let warning = if instance.enabled
             && (self.accounts.get_venue(&instance.leg_a.account_id).is_none()
@@ -233,6 +296,8 @@ impl StrategyManager {
                         },
                         ..StrategyRuntimeState::default()
                     },
+                    cancel_flag: None,
+                    cancel_notify: None,
                     task: None,
                 },
             );
@@ -251,9 +316,9 @@ impl StrategyManager {
         Ok(SaveStrategyResult { instance, warning })
     }
 
-    /// Enable or disable an existing strategy.
+    /// Enable or disable an existing strategy cooperatively.
     pub fn set_enabled(&self, id: &str, enabled: bool) -> Result<StrategyView, String> {
-        self.stop_task(id);
+        self.signal_cancel_task(id);
         {
             let mut g = self.slots.write().unwrap_or_else(|e| e.into_inner());
             let slot = g
@@ -281,11 +346,76 @@ impl StrategyManager {
         Ok(view)
     }
 
-    /// Stop and remove a strategy.
+    /// Cooperatively stop a single strategy and wait for its active round lock
+    /// (and task exit) up to `timeout` (never calls `JoinHandle::abort()`).
+    pub async fn stop_strategy_graceful(&self, id: &str, timeout: Duration) {
+        let task_handle = self.signal_cancel_task_and_take_handle(id);
+        {
+            let mut g = self.slots.write().unwrap_or_else(|e| e.into_inner());
+            if let Some(slot) = g.get_mut(id) {
+                slot.instance.enabled = false;
+                slot.runtime.status_phase = "stopped".to_string();
+                slot.runtime.status_note = Some("已安全停止".to_string());
+            }
+        }
+        let round_lock = self.strategy_round_lock(id);
+        let _ = tokio::time::timeout(timeout, async {
+            let _guard = round_lock.lock().await;
+            if let Some(h) = task_handle {
+                let _ = h.await;
+            }
+        })
+        .await;
+    }
+
+    /// Cooperatively stop all running strategies and wait for in-flight rounds to
+    /// finish up to `timeout` (e.g. 3 seconds on app exit or emergency stop).
+    /// NEVER cancels exchange orders or closes positions.
+    pub async fn shutdown_all_graceful(&self, timeout: Duration) {
+        let ids: Vec<String> = {
+            let g = self.slots.read().unwrap_or_else(|e| e.into_inner());
+            g.keys().cloned().collect()
+        };
+        let mut handles = Vec::new();
+        for id in &ids {
+            if let Some(h) = self.signal_cancel_task_and_take_handle(id) {
+                handles.push((id.clone(), h));
+            }
+        }
+        {
+            let mut g = self.slots.write().unwrap_or_else(|e| e.into_inner());
+            for slot in g.values_mut() {
+                slot.instance.enabled = false;
+                slot.runtime.status_phase = "stopped".to_string();
+            }
+        }
+
+        let locks: Vec<Arc<AsyncMutex<()>>> = ids
+            .iter()
+            .map(|id| self.strategy_round_lock(id))
+            .collect();
+
+        let _ = tokio::time::timeout(timeout, async move {
+            for lock in locks {
+                let _g = lock.lock().await;
+            }
+            for (_, h) in handles {
+                let _ = h.await;
+            }
+        })
+        .await;
+    }
+
+    /// Stop and remove a strategy cooperatively.
     pub fn delete_strategy(&self, id: &str) -> Result<(), String> {
-        self.stop_task(id);
-        let mut g = self.slots.write().unwrap_or_else(|e| e.into_inner());
-        g.remove(id)
+        self.signal_cancel_task(id);
+        let removed = {
+            let mut g = self.slots.write().unwrap_or_else(|e| e.into_inner());
+            g.remove(id)
+        };
+        self.rounds.clear_active(id);
+        self.remove_strategy_round_lock(id);
+        removed
             .map(|_| ())
             .ok_or_else(|| format!("未找到策略：{id}"))
     }
@@ -306,19 +436,32 @@ impl StrategyManager {
         self.rounds.list_records(strategy_id, limit)
     }
 
-    fn stop_task(&self, id: &str) {
+    fn signal_cancel_task(&self, id: &str) {
+        let _ = self.signal_cancel_task_and_take_handle(id);
+    }
+
+    fn signal_cancel_task_and_take_handle(&self, id: &str) -> Option<JoinHandle<()>> {
         let owner = format!("strategy:{id}");
         self.auto_pool.clear_pinned(&owner);
         let mut g = self.slots.write().unwrap_or_else(|e| e.into_inner());
-        if let Some(slot) = g.get_mut(id)
-            && let Some(h) = slot.task.take()
-        {
-            h.abort();
+        if let Some(slot) = g.get_mut(id) {
+            if let Some(flag) = slot.cancel_flag.take() {
+                flag.store(true, Ordering::Release);
+            }
+            if let Some(notify) = slot.cancel_notify.take() {
+                notify.notify_waiters();
+            }
+            return slot.task.take();
         }
+        None
     }
 
     fn spawn_task(&self, id: &str) {
-        let ctx = LoopCtx {
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let cancel_notify = Arc::new(Notify::new());
+        let round_lock = self.strategy_round_lock(id);
+
+        let ctx = SpreadLoopCtx {
             id: id.to_string(),
             slots: Arc::clone(&self.slots),
             execution: Arc::clone(&self.execution),
@@ -330,17 +473,25 @@ impl StrategyManager {
             rescue: Arc::clone(&self.rescue),
             rounds: Arc::clone(&self.rounds),
             rate_guard: Arc::clone(&self.rate_guard),
+            cooldown_guard: Arc::clone(&self.cooldown_guard),
+            round_lock,
+            cancel_flag: Arc::clone(&cancel_flag),
+            cancel_notify: Arc::clone(&cancel_notify),
             events_tx: self.events_tx.clone(),
             eval_interval_ms: self.eval_interval_ms,
         };
         let handle = tokio::spawn(async move {
-            run_strategy_loop(ctx).await;
+            run_spread_loop(ctx).await;
         });
+
         let mut g = self.slots.write().unwrap_or_else(|e| e.into_inner());
         if let Some(slot) = g.get_mut(id) {
+            slot.cancel_flag = Some(cancel_flag);
+            slot.cancel_notify = Some(cancel_notify);
             slot.task = Some(handle);
         } else {
-            handle.abort();
+            cancel_flag.store(true, Ordering::Release);
+            cancel_notify.notify_waiters();
         }
     }
 }
@@ -349,15 +500,18 @@ impl Drop for StrategyManager {
     fn drop(&mut self) {
         if let Ok(mut g) = self.slots.write() {
             for (_, slot) in g.drain() {
-                if let Some(h) = slot.task {
-                    h.abort();
+                if let Some(flag) = slot.cancel_flag {
+                    flag.store(true, Ordering::Release);
+                }
+                if let Some(notify) = slot.cancel_notify {
+                    notify.notify_waiters();
                 }
             }
         }
     }
 }
 
-fn slot_to_view(slot: &StrategySlot) -> StrategyView {
+pub(crate) fn slot_to_view(slot: &StrategySlot) -> StrategyView {
     StrategyView {
         instance: slot.instance.clone(),
         last_eval_ms: slot.runtime.last_eval_ms,
@@ -368,470 +522,36 @@ fn slot_to_view(slot: &StrategySlot) -> StrategyView {
     }
 }
 
-struct LoopCtx {
-    id: String,
-    slots: Arc<RwLock<HashMap<String, StrategySlot>>>,
-    execution: Arc<ExecutionEngine>,
-    accounts: Arc<AccountManager>,
-    orders: Arc<OrderStore>,
-    catalog: Arc<MarketCatalog>,
-    realtime: Arc<RealtimeEngine>,
-    auto_pool: Arc<AutoPool>,
-    rescue: Arc<RescueEngine>,
-    rounds: Arc<RoundTracker>,
-    rate_guard: Arc<RateGuard>,
-    events_tx: StrategyEventTx,
-    eval_interval_ms: u64,
-}
-
-async fn run_strategy_loop(ctx: LoopCtx) {
-    let owner = format!("strategy:{}", ctx.id);
-    let mut signal_engine = SpreadSignalEngine::new();
-    let mut ticker = tokio::time::interval(Duration::from_millis(ctx.eval_interval_ms));
-    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-
-    loop {
-        ticker.tick().await;
-
-        let Some(inst) = ({
-            let g = ctx.slots.read().unwrap_or_else(|e| e.into_inner());
-            g.get(&ctx.id).map(|s| s.instance.clone())
-        }) else {
-            ctx.auto_pool.clear_pinned(&owner);
-            return;
-        };
-
-        if !inst.enabled {
-            ctx.auto_pool.clear_pinned(&owner);
-            return;
-        }
-
-        let now = now_ms();
-
-        // Pin symbols in RealtimeEngine so order books stay live.
-        let (leg_a, leg_b) = if inst.mode == "auto" {
-            let candidates = ctx.auto_pool.sync_pinned_pool(
-                &owner,
-                &inst.leg_a.exchange_id,
-                &inst.leg_b.exchange_id,
-                inst.params.max_price_diff_bps,
-                inst.params.auto_pool_size,
-            );
-            // Sample all monitored books in the pool.
-            for c in &candidates {
-                if let (Some(ba), Some(bb)) = (
-                    ctx.realtime.get_book(&(inst.leg_a.exchange_id.clone(), c.symbol_a.clone())),
-                    ctx.realtime.get_book(&(inst.leg_b.exchange_id.clone(), c.symbol_b.clone())),
-                ) && let Some(q) = SpreadQuote::from_books(&ba, &bb)
-                {
-                    let pk = AutoPool::pair_key(
-                        &inst.leg_a.exchange_id,
-                        &c.symbol_a,
-                        &inst.leg_b.exchange_id,
-                        &c.symbol_b,
-                    );
-                    ctx.auto_pool.record_sample(
-                        &pk,
-                        PremiumSample {
-                            ts_ms: now,
-                            mid_premium_bps: q.mid_premium_bps,
-                            sell_a_buy_b_bps: q.sell_a_buy_b_bps,
-                            buy_a_sell_b_bps: q.buy_a_sell_b_bps,
-                        },
-                    );
-                }
-            }
-            let analysis = ctx.auto_pool.analyze_pool(
-                &inst.leg_a.exchange_id,
-                &inst.leg_b.exchange_id,
-                &candidates,
-                inst.params.fee_bps_a + inst.params.fee_bps_b,
-                inst.params.auto_min_upper_bps,
-                inst.params.auto_min_lower_bps,
-            );
-            let Some(top) = analysis.entries.iter().find(|e| e.is_top_hit) else {
-                update_runtime_phase(
-                    &ctx,
-                    now,
-                    "warmup",
-                    Some(format!(
-                        "Auto 预热中（监控 {} 币种，就绪 {}，达标 0）",
-                        analysis.total_pool, analysis.ready_count
-                    )),
-                    None,
-                );
-                continue;
-            };
-            let Some(cand) = candidates.iter().find(|c| c.base_symbol == top.symbol) else {
-                continue;
-            };
-            {
-                let mut g = ctx.slots.write().unwrap_or_else(|e| e.into_inner());
-                if let Some(slot) = g.get_mut(&ctx.id) {
-                    slot.instance.active_symbol = Some(cand.base_symbol.clone());
-                }
-            }
-            (
-                LegRef {
-                    account_id: inst.leg_a.account_id.clone(),
-                    exchange_id: inst.leg_a.exchange_id.clone(),
-                    symbol: cand.symbol_a.clone(),
-                },
-                LegRef {
-                    account_id: inst.leg_b.account_id.clone(),
-                    exchange_id: inst.leg_b.exchange_id.clone(),
-                    symbol: cand.symbol_b.clone(),
-                },
-            )
-        } else {
-            ctx.realtime.replace_wanted_for(
-                &owner,
-                vec![
-                    (inst.leg_a.exchange_id.clone(), inst.leg_a.symbol.clone()),
-                    (inst.leg_b.exchange_id.clone(), inst.leg_b.symbol.clone()),
-                ],
-            );
-            (inst.leg_a.clone(), inst.leg_b.clone())
-        };
-
-        let Some(book_a) = ctx.realtime.get_book(&(leg_a.exchange_id.clone(), leg_a.symbol.clone())) else {
-            update_runtime_phase(&ctx, now, "waiting_book", Some("等待 A 腿盘口".into()), None);
-            continue;
-        };
-        let Some(book_b) = ctx.realtime.get_book(&(leg_b.exchange_id.clone(), leg_b.symbol.clone())) else {
-            update_runtime_phase(&ctx, now, "waiting_book", Some("等待 B 腿盘口".into()), None);
-            continue;
-        };
-        let Some(quote) = SpreadQuote::from_books(&book_a, &book_b) else {
-            update_runtime_phase(&ctx, now, "waiting_book", Some("盘口无效或交叉".into()), None);
-            continue;
-        };
-
-        // Always record manual pair samples for calibration.
-        if inst.mode == "manual" {
-            let pk = AutoPool::pair_key(
-                &leg_a.exchange_id,
-                &leg_a.symbol,
-                &leg_b.exchange_id,
-                &leg_b.symbol,
-            );
-            ctx.auto_pool.record_sample(
-                &pk,
-                PremiumSample {
-                    ts_ms: now,
-                    mid_premium_bps: quote.mid_premium_bps,
-                    sell_a_buy_b_bps: quote.sell_a_buy_b_bps,
-                    buy_a_sell_b_bps: quote.buy_a_sell_b_bps,
-                },
-            );
-        }
-
-        if inst.record_only {
-            update_runtime_phase(
-                &ctx,
-                now,
-                "recording",
-                Some(format!("仅记录模式（当前中线溢价 {:.2} bps）", quote.mid_premium_bps)),
-                None,
-            );
-            continue;
-        }
-
-        let ins_a = ctx.catalog.get_exact(&leg_a.exchange_id, &leg_a.symbol);
-        let ins_b = ctx.catalog.get_exact(&leg_b.exchange_id, &leg_b.symbol);
-        let step_a = ins_a.as_ref().and_then(|i| i.step_size).unwrap_or(0.0);
-        let step_b = ins_b.as_ref().and_then(|i| i.step_size).unwrap_or(0.0);
-        let max_lev_a = ins_a.as_ref().and_then(|i| i.max_leverage);
-        let max_lev_b = ins_b.as_ref().and_then(|i| i.max_leverage);
-
-        let signed_pos_a = ctx
-            .rounds
-            .active_round(&ctx.id)
-            .map(|r| r.signed_qty_a)
-            .unwrap_or_else(|| ctx.accounts.position_qty(&leg_a.account_id, &leg_a.symbol));
-
-        let Some(sig) = signal_engine.evaluate(
-            &quote,
-            &inst.params,
-            signed_pos_a,
-            step_a,
-            step_b,
-            max_lev_a,
-            max_lev_b,
-            now,
-        ) else {
-            update_runtime_phase(
-                &ctx,
-                now,
-                "watching",
-                Some(format!(
-                    "监控中（卖A买B {:.1} / 买A卖B {:.1} bps）",
-                    quote.sell_a_buy_b_bps, quote.buy_a_sell_b_bps
-                )),
-                None,
-            );
-            continue;
-        };
-
-        // Pre-trade health & rate guard checks.
-        if let Err(reason) =
-            check_account_health(&ctx.accounts, &ctx.orders, &leg_a, &leg_b, true)
-        {
-            update_runtime_phase(&ctx, now, "paused_guard", Some(reason.clone()), Some(reason));
-            continue;
-        }
-        if !sig.is_close {
-            let max_rpm_a = deun_venues::find_public_venue(&leg_a.exchange_id)
-                .and_then(|v| v.capabilities().max_orders_per_min);
-            let max_rpm_b = deun_venues::find_public_venue(&leg_b.exchange_id)
-                .and_then(|v| v.capabilities().max_orders_per_min);
-            if let Err(reason) = ctx
-                .rate_guard
-                .allow_open(&leg_a.account_id, max_rpm_a, 1, now)
-                .and_then(|_| ctx.rate_guard.allow_open(&leg_b.account_id, max_rpm_b, 1, now))
-            {
-                update_runtime_phase(&ctx, now, "rate_limited", Some(reason), None);
-                continue;
-            }
-        }
-
-        // Dispatch both legs concurrently through ExecutionEngine.
-        let (side_a, side_b) = match sig.direction {
-            SpreadDirection::LongAShortB => ("buy", "sell"),
-            SpreadDirection::ShortALongB => ("sell", "buy"),
-        };
-        let origin = format!("strategy:{}", ctx.id);
-        let req_a = OrderRequest {
-            exchange_id: leg_a.exchange_id.clone(),
-            account_id: leg_a.account_id.clone(),
-            symbol: leg_a.symbol.clone(),
-            side: side_a.to_string(),
-            order_type: "ioc".to_string(),
-            quantity: sig.qty,
-            price: Some(sig.limit_px_a),
-            client_order_id: None,
-            reduce_only: sig.is_close,
-            trigger_px: None,
-            tpsl: None,
-            is_market: None,
-            trigger_is_market: None,
-        };
-        let req_b = OrderRequest {
-            exchange_id: leg_b.exchange_id.clone(),
-            account_id: leg_b.account_id.clone(),
-            symbol: leg_b.symbol.clone(),
-            side: side_b.to_string(),
-            order_type: "ioc".to_string(),
-            quantity: sig.qty,
-            price: Some(sig.limit_px_b),
-            client_order_id: None,
-            reduce_only: sig.is_close,
-            trigger_px: None,
-            tpsl: None,
-            is_market: None,
-            trigger_is_market: None,
-        };
-
-        let (res_a, res_b) = tokio::join!(
-            ctx.execution.place_order(req_a, &origin),
-            ctx.execution.place_order(req_b, &origin)
-        );
-
-        match (res_a, res_b) {
-            (Ok(ord_a), Ok(ord_b)) => {
-                let fill_a = if ord_a.filled_quantity > 0.0 {
-                    ord_a.filled_quantity
-                } else {
-                    ord_a.quantity
-                };
-                let fill_b = if ord_b.filled_quantity > 0.0 {
-                    ord_b.filled_quantity
-                } else {
-                    ord_b.quantity
-                };
-                let tol = (step_a.max(step_b) * 0.5).max(1e-9);
-                if (fill_a - fill_b).abs() > tol {
-                    // Partial/imbalanced fill -> run REST-verified rescue.
-                    let rescue_res = ctx
-                        .rescue
-                        .rescue_if_imbalanced(
-                            &ctx.id,
-                            &leg_a,
-                            &leg_b,
-                            sig.ref_px_a,
-                            sig.ref_px_b,
-                            inst.params.hedge_slippage_bps,
-                            tol,
-                        )
-                        .await;
-                    let _ = ctx.events_tx.send(StrategyEvent::Alert {
-                        strategy_id: ctx.id.clone(),
-                        level: "warn".to_string(),
-                        message: rescue_res.detail.clone(),
-                        ts: now_ms(),
-                    });
-                }
-
-                let matched_qty = fill_a.min(fill_b);
-                let px_a = ord_a.average_fill_price.unwrap_or(sig.ref_px_a);
-                let px_b = ord_b.average_fill_price.unwrap_or(sig.ref_px_b);
-                if sig.is_close {
-                    if let Some(rec) = ctx.rounds.record_close(
-                        &ctx.id,
-                        matched_qty,
-                        px_a,
-                        px_b,
-                        inst.params.fee_bps_a,
-                        inst.params.fee_bps_b,
-                        "reverted",
-                        now_ms(),
-                    ) {
-                        let _ = ctx
-                            .events_tx
-                            .send(StrategyEvent::RoundCompleted(Box::new(rec)));
-                    }
-                } else {
-                    ctx.rounds.record_open(
-                        &ctx.id,
-                        &inst.kind,
-                        &leg_a.symbol,
-                        &leg_a.exchange_id,
-                        &leg_b.exchange_id,
-                        sig.direction == SpreadDirection::LongAShortB,
-                        matched_qty,
-                        px_a,
-                        px_b,
-                        inst.params.fee_bps_a,
-                        inst.params.fee_bps_b,
-                        now_ms(),
-                    );
-                }
-                record_execution_success(&ctx, now, 2);
-            }
-            (res_a, res_b) => {
-                // One or both legs failed/unresolved: run REST-verified rescue!
-                let err_msg = format!(
-                    "双腿执行异常（A: {:?}, B: {:?}）",
-                    res_a.as_ref().err().map(|e| e.to_string()),
-                    res_b.as_ref().err().map(|e| e.to_string())
-                );
-                let tol = (step_a.max(step_b) * 0.5).max(1e-9);
-                let rescue_res = ctx
-                    .rescue
-                    .rescue_if_imbalanced(
-                        &ctx.id,
-                        &leg_a,
-                        &leg_b,
-                        sig.ref_px_a,
-                        sig.ref_px_b,
-                        inst.params.hedge_slippage_bps,
-                        tol,
-                    )
-                    .await;
-                let level = if rescue_res.action == RescueAction::Failed {
-                    "error"
-                } else {
-                    "warn"
-                };
-                let _ = ctx.events_tx.send(StrategyEvent::Alert {
-                    strategy_id: ctx.id.clone(),
-                    level: level.to_string(),
-                    message: format!("{err_msg}；{}", rescue_res.detail),
-                    ts: now_ms(),
-                });
-                record_execution_failure(&ctx, now, err_msg, inst.params.max_consecutive_failures);
-            }
-        }
-    }
-}
-
-fn update_runtime_phase(
-    ctx: &LoopCtx,
-    now: i64,
-    phase: &str,
-    note: Option<String>,
-    err: Option<String>,
-) {
-    let mut g = ctx.slots.write().unwrap_or_else(|e| e.into_inner());
-    if let Some(slot) = g.get_mut(&ctx.id) {
-        slot.runtime.last_eval_ms = Some(now);
-        slot.runtime.status_phase = phase.to_string();
-        slot.runtime.status_note = note;
-        if let Some(e) = err {
-            slot.runtime.last_error = Some(e);
-        }
-    }
-}
-
-fn record_execution_success(ctx: &LoopCtx, now: i64, count: u64) {
-    let view = {
-        let mut g = ctx.slots.write().unwrap_or_else(|e| e.into_inner());
-        let Some(slot) = g.get_mut(&ctx.id) else {
-            return;
-        };
-        slot.runtime.last_eval_ms = Some(now);
-        slot.runtime.last_error = None;
-        slot.runtime.consecutive_failures = 0;
-        slot.runtime.orders_placed += count;
-        slot.runtime.status_phase = "watching".to_string();
-        slot.runtime.status_note = Some("双腿成交已完成".to_string());
-        slot_to_view(slot)
-    };
-    let _ = ctx
-        .events_tx
-        .send(StrategyEvent::ViewUpdated(Box::new(view)));
-}
-
-fn record_execution_failure(ctx: &LoopCtx, now: i64, err: String, max_failures: u32) {
-    let view = {
-        let mut g = ctx.slots.write().unwrap_or_else(|e| e.into_inner());
-        let Some(slot) = g.get_mut(&ctx.id) else {
-            return;
-        };
-        slot.runtime.last_eval_ms = Some(now);
-        slot.runtime.last_error = Some(err.clone());
-        slot.runtime.consecutive_failures = slot.runtime.consecutive_failures.saturating_add(1);
-        if max_failures > 0 && slot.runtime.consecutive_failures >= max_failures {
-            slot.instance.enabled = false;
-            slot.runtime.status_phase = "auto_disabled".to_string();
-            slot.runtime.status_note = Some(format!(
-                "连续失败 {} 次已自动暂停：{err}",
-                slot.runtime.consecutive_failures
-            ));
-        } else {
-            slot.runtime.status_phase = "error".to_string();
-            slot.runtime.status_note = Some(err);
-        }
-        slot_to_view(slot)
-    };
-    let _ = ctx
-        .events_tx
-        .send(StrategyEvent::ViewUpdated(Box::new(view)));
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::SpreadParams;
     use async_trait::async_trait;
-    use deun_core::{Instrument, LivePosition, Order, OrderBook, OrderStatus, PriceLevel, PrivateVenue, VenueError, VenueResult};
+    use deun_core::{
+        Instrument, LegRef, LivePosition, Order, OrderBook, OrderInfo, OrderRequest, OrderStatus,
+        PriceLevel, TradeInfo, VenueError, VenueResult,
+    };
+    use deun_core::PrivateVenue;
     use deun_execution::{ExecutionEvent, ReconcileEngine};
-    use tokio::sync::Mutex as AsyncMutex;
+    use tokio::sync::broadcast;
+
+    use crate::spread::config::SpreadParams;
 
     struct MockVenue {
         id: String,
-        fail_non_reduce_only: AsyncMutex<bool>,
-        positions: AsyncMutex<Vec<LivePosition>>,
-        placed: AsyncMutex<Vec<OrderRequest>>,
+        status: OrderStatus,
+        filled_qty: f64,
+        pos_qty: Mutex<f64>,
+        orders: Mutex<Vec<OrderRequest>>,
     }
 
     impl MockVenue {
-        fn new(id: &str, fail: bool) -> Self {
+        fn new(id: &str, status: OrderStatus, filled_qty: f64) -> Self {
             Self {
-                id: id.to_string(),
-                fail_non_reduce_only: AsyncMutex::new(fail),
-                positions: AsyncMutex::new(vec![]),
-                placed: AsyncMutex::new(vec![]),
+                id: id.into(),
+                status,
+                filled_qty,
+                pos_qty: Mutex::new(0.0),
+                orders: Mutex::new(Vec::new()),
             }
         }
     }
@@ -854,255 +574,343 @@ mod tests {
             Ok(vec![])
         }
         async fn place_order(&self, req: OrderRequest) -> VenueResult<Order> {
-            self.placed.lock().await.push(req.clone());
-            if *self.fail_non_reduce_only.lock().await && !req.reduce_only {
-                return Err(VenueError::rejected("simulated leg B failure"));
+            self.orders.lock().unwrap().push(req.clone());
+            if req.reduce_only {
+                *self.pos_qty.lock().unwrap() = 0.0;
+                return Ok(Order {
+                    order_id: "rescue-1".into(),
+                    client_order_id: req.client_order_id.unwrap_or_default(),
+                    exchange_id: req.exchange_id,
+                    account_id: req.account_id,
+                    symbol: req.symbol,
+                    side: req.side,
+                    order_type: req.order_type,
+                    price: req.price,
+                    quantity: req.quantity,
+                    filled_quantity: req.quantity,
+                    average_fill_price: req.price,
+                    status: OrderStatus::Filled,
+                    trigger_px: None,
+                    tpsl: None,
+                    ts: now_ms(),
+                });
             }
-            let signed = if req.side == "buy" {
-                req.quantity
-            } else {
-                -req.quantity
-            };
-            {
-                let mut pos = self.positions.lock().await;
-                let mut net = pos
-                    .iter()
-                    .filter(|p| p.symbol == req.symbol)
-                    .map(|p| if p.side == "buy" { p.qty } else { -p.qty })
-                    .sum::<f64>();
-                net += signed;
-                pos.retain(|p| p.symbol != req.symbol);
-                if net.abs() > 1e-9 {
-                    pos.push(LivePosition {
-                        symbol: req.symbol.clone(),
-                        side: if net > 0.0 { "buy".into() } else { "sell".into() },
-                        qty: net.abs(),
-                        entry_price: req.price.unwrap_or(100.0),
-                        mark_price: req.price.unwrap_or(100.0),
-                        unrealized_pnl: 0.0,
-                    });
-                }
+            if self.filled_qty > 0.0 {
+                let signed = if req.side == "buy" {
+                    self.filled_qty
+                } else {
+                    -self.filled_qty
+                };
+                *self.pos_qty.lock().unwrap() += signed;
             }
             Ok(Order {
-                order_id: format!("oid-{}", now_ms()),
+                order_id: "ord-1".into(),
                 client_order_id: req.client_order_id.unwrap_or_default(),
                 exchange_id: req.exchange_id,
                 account_id: req.account_id,
                 symbol: req.symbol,
                 side: req.side,
                 order_type: req.order_type,
-                quantity: req.quantity,
                 price: req.price,
-                status: OrderStatus::Filled,
-                ts: now_ms(),
+                quantity: req.quantity,
+                filled_quantity: self.filled_qty,
+                average_fill_price: if self.filled_qty > 0.0 {
+                    req.price
+                } else {
+                    None
+                },
+                status: self.status,
                 trigger_px: None,
                 tpsl: None,
-                filled_quantity: req.quantity,
-                average_fill_price: req.price,
+                ts: now_ms(),
             })
         }
-        async fn cancel_order(&self, _: &str, _: &str, _: &str) -> VenueResult<()> {
+        async fn cancel_order(
+            &self,
+            _account_id: &str,
+            _order_id: &str,
+            _symbol: &str,
+        ) -> VenueResult<()> {
             Ok(())
         }
+        async fn query_order_by_cloid(
+            &self,
+            _account_id: &str,
+            _cloid: &str,
+        ) -> VenueResult<OrderInfo> {
+            Err(VenueError::rejected("not found"))
+        }
+        async fn query_fills(
+            &self,
+            _account_id: &str,
+            _cloid: &str,
+        ) -> VenueResult<Vec<TradeInfo>> {
+            Ok(vec![])
+        }
         async fn fetch_positions_rest(&self) -> VenueResult<Option<Vec<LivePosition>>> {
-            Ok(Some(self.positions.lock().await.clone()))
+            let q = *self.pos_qty.lock().unwrap();
+            if q.abs() < 1e-12 {
+                return Ok(Some(vec![]));
+            }
+            Ok(Some(vec![LivePosition {
+                symbol: "BTC".into(),
+                side: if q > 0.0 { "long" } else { "short" }.into(),
+                qty: q.abs(),
+                entry_price: 100.0,
+                mark_price: 100.0,
+                unrealized_pnl: 0.0,
+            }]))
         }
     }
 
-    fn make_book(ex: &str, sym: &str, bid: f64, ask: f64, qty: f64) -> OrderBook {
-        OrderBook {
-            adapter_id: ex.to_string(),
-            symbol: sym.to_string(),
-            bids: vec![PriceLevel(bid, qty)],
-            asks: vec![PriceLevel(ask, qty)],
-            ts: 1,
-        }
-    }
-
-    async fn setup_manager(
-        venue_a: Arc<MockVenue>,
-        venue_b: Arc<MockVenue>,
-    ) -> (StrategyManager, Arc<RealtimeEngine>) {
-        let (exec_tx, _) = broadcast::channel::<ExecutionEvent>(64);
-        let orders = Arc::new(OrderStore::new());
-        let accounts = Arc::new(AccountManager::new(Arc::clone(&orders), exec_tx.clone()));
-        accounts
-            .register_venue(
-                "acc-a".into(),
-                "hyperliquid".into(),
-                venue_a as Arc<dyn PrivateVenue>,
-                false,
-            )
-            .await
-            .unwrap();
-        accounts
-            .register_venue(
-                "acc-b".into(),
-                "lighter".into(),
-                venue_b as Arc<dyn PrivateVenue>,
-                false,
-            )
-            .await
-            .unwrap();
-
-        let catalog = Arc::new(MarketCatalog::new());
-        catalog.seed_instruments(vec![
-            Instrument {
-                exchange_id: "hyperliquid".into(),
-                symbol: "SOL".into(),
-                tick_size: Some(0.01),
-                step_size: Some(0.05),
-                min_notional: Some(5.0),
-                max_leverage: Some(20.0),
-                funding_interval_h: Some(1.0),
-                settlement_currency: "USDC".into(),
-                market_id: None,
-                status: "active".into(),
-                updated_at: 1,
-            },
-            Instrument {
-                exchange_id: "lighter".into(),
-                symbol: "SOL".into(),
-                tick_size: Some(0.01),
-                step_size: Some(0.05),
-                min_notional: Some(5.0),
-                max_leverage: Some(20.0),
-                funding_interval_h: Some(1.0),
-                settlement_currency: "USDC".into(),
-                market_id: Some(1),
-                status: "active".into(),
-                updated_at: 1,
-            },
-        ]);
-        let realtime = RealtimeEngine::new(Arc::clone(&catalog));
-        let reconcile = Arc::new(
-            ReconcileEngine::new(Arc::clone(&accounts), Arc::clone(&orders), exec_tx.clone())
-                .with_poll_steps(vec![0]),
-        );
-        let execution = Arc::new(ExecutionEngine::new(
-            accounts,
-            orders,
-            Arc::clone(&catalog),
-            reconcile,
-            exec_tx,
-        ));
-        let (strat_tx, _) = broadcast::channel(64);
-        let mgr = StrategyManager::new(execution, catalog, Arc::clone(&realtime), strat_tx)
-            .with_eval_interval_ms(15);
-        (mgr, realtime)
-    }
-
-    #[tokio::test]
-    async fn end_to_end_spread_open_and_mean_reversion_close() {
-        let va = Arc::new(MockVenue::new("hyperliquid", false));
-        let vb = Arc::new(MockVenue::new("lighter", false));
-        let (mgr, realtime) = setup_manager(Arc::clone(&va), Arc::clone(&vb)).await;
-
-        // A rich vs B -> ShortALongB open
-        realtime.inject_book(&("hyperliquid".into(), "SOL".into()), make_book("hyperliquid", "SOL", 100.30, 100.32, 20.0));
-        realtime.inject_book(&("lighter".into(), "SOL".into()), make_book("lighter", "SOL", 99.98, 100.00, 20.0));
-
-        let saved = mgr
-            .save_strategy(SaveStrategyInput {
-                id: Some("s-e2e".into()),
-                kind: "spread".into(),
-                mode: "manual".into(),
-                leg_a: LegRef {
-                    account_id: "acc-a".into(),
-                    exchange_id: "hyperliquid".into(),
-                    symbol: "SOL".into(),
-                },
-                leg_b: LegRef {
-                    account_id: "acc-b".into(),
-                    exchange_id: "lighter".into(),
-                    symbol: "SOL".into(),
-                },
-                params: SpreadParams {
-                    midline_bps: 0.0,
-                    upper_bps: 10.0,
-                    lower_bps: 10.0,
-                    persist_sec: 0.0,
-                    take_fraction: 0.5,
-                    margin_per_leg_usd: 50.0,
-                    leverage_a: 2.0,
-                    leverage_b: 2.0,
-                    order_slice_frac: 1.0,
-                    cooldown_sec: 0.0,
-                    leg_slippage_bps: 0.0,
-                    ..SpreadParams::default()
-                },
-                enabled: true,
-                record_only: false,
-            })
-            .expect("save strategy");
-        assert_eq!(saved.instance.id, "s-e2e");
-
-        tokio::time::sleep(Duration::from_millis(80)).await;
-        assert!(mgr.rounds().active_round("s-e2e").is_some());
-
-        // Revert books so Buy A / Sell B closes the ShortALongB round profitably.
-        realtime.inject_book(&("hyperliquid".into(), "SOL".into()), make_book("hyperliquid", "SOL", 100.00, 100.02, 20.0));
-        realtime.inject_book(&("lighter".into(), "SOL".into()), make_book("lighter", "SOL", 100.10, 100.12, 20.0));
-
-        tokio::time::sleep(Duration::from_millis(80)).await;
-        let records = mgr.list_records(Some("s-e2e"), 10);
-        assert!(!records.is_empty(), "expected finalized round record");
-        assert!(records[0].net_pnl_usd > 0.0);
-    }
-
-    #[tokio::test]
-    async fn one_legged_failure_triggers_rest_verified_rescue() {
-        let va = Arc::new(MockVenue::new("hyperliquid", false));
-        let vb = Arc::new(MockVenue::new("lighter", true)); // leg B rejects open!
-        let (mgr, realtime) = setup_manager(Arc::clone(&va), Arc::clone(&vb)).await;
-
-        realtime.inject_book(&("hyperliquid".into(), "SOL".into()), make_book("hyperliquid", "SOL", 100.30, 100.32, 20.0));
-        realtime.inject_book(&("lighter".into(), "SOL".into()), make_book("lighter", "SOL", 99.98, 100.00, 20.0));
-
-        mgr.save_strategy(SaveStrategyInput {
-            id: Some("s-rescue".into()),
+    fn make_enabled_instance(id: &str) -> StrategyInstance {
+        StrategyInstance {
+            id: id.into(),
             kind: "spread".into(),
             mode: "manual".into(),
+            active_symbol: None,
             leg_a: LegRef {
                 account_id: "acc-a".into(),
-                exchange_id: "hyperliquid".into(),
-                symbol: "SOL".into(),
+                exchange_id: "ex-a".into(),
+                symbol: "BTC".into(),
             },
             leg_b: LegRef {
                 account_id: "acc-b".into(),
-                exchange_id: "lighter".into(),
-                symbol: "SOL".into(),
+                exchange_id: "ex-b".into(),
+                symbol: "BTC".into(),
             },
             params: SpreadParams {
                 midline_bps: 0.0,
                 upper_bps: 10.0,
                 lower_bps: 10.0,
                 persist_sec: 0.0,
-                take_fraction: 0.5,
-                margin_per_leg_usd: 50.0,
+                cooldown_sec: 0.0,
+                max_notional_usd: 500.0,
+                margin_per_leg_usd: 100.0,
                 leverage_a: 2.0,
                 leverage_b: 2.0,
-                order_slice_frac: 1.0,
-                cooldown_sec: 5.0,
-                max_consecutive_failures: 1,
                 ..SpreadParams::default()
             },
             enabled: true,
             record_only: false,
-        })
-        .unwrap();
+            created_at: 1,
+        }
+    }
 
+    fn make_test_catalog() -> Arc<MarketCatalog> {
+        let catalog = Arc::new(MarketCatalog::new());
+        catalog.seed_instruments(vec![
+            Instrument {
+                exchange_id: "ex-a".into(),
+                symbol: "BTC".into(),
+                tick_size: Some(0.01),
+                step_size: Some(0.01),
+                min_notional: Some(10.0),
+                max_leverage: Some(20.0),
+                funding_interval_h: Some(1.0),
+                settlement_currency: "USDC".into(),
+                market_id: None,
+                status: "active".into(),
+                updated_at: now_ms(),
+            },
+            Instrument {
+                exchange_id: "ex-b".into(),
+                symbol: "BTC".into(),
+                tick_size: Some(0.01),
+                step_size: Some(0.01),
+                min_notional: Some(10.0),
+                max_leverage: Some(20.0),
+                funding_interval_h: Some(1.0),
+                settlement_currency: "USDC".into(),
+                market_id: None,
+                status: "active".into(),
+                updated_at: now_ms(),
+            },
+        ]);
+        catalog
+    }
+
+    /// Test 1 (P0-1): Calling `hydrate_instances` outside a Tokio runtime MUST NOT panic,
+    /// and calling `start_enabled_strategies` inside Tokio starts enabled strategies cleanly.
+    #[test]
+    fn hydrate_instances_does_not_panic_outside_tokio_runtime() {
+        let catalog = make_test_catalog();
+        let rt_engine = RealtimeEngine::new(Arc::clone(&catalog));
+        let (exec_tx, _) = broadcast::channel::<ExecutionEvent>(32);
+        let orders = Arc::new(OrderStore::new());
+        let accounts = Arc::new(AccountManager::new(Arc::clone(&orders), exec_tx.clone()));
+        let reconcile = Arc::new(ReconcileEngine::new(
+            Arc::clone(&accounts),
+            Arc::clone(&orders),
+            exec_tx.clone(),
+        ));
+        let exec = Arc::new(ExecutionEngine::new(
+            accounts,
+            orders,
+            Arc::clone(&catalog),
+            reconcile,
+            exec_tx,
+        ));
+        let (tx, _) = broadcast::channel(16);
+        let mgr = StrategyManager::new(exec, catalog, rt_engine, tx);
+
+        // No Tokio runtime active on this thread!
+        let pruned = mgr.hydrate_instances(vec![make_enabled_instance("s-boot")]);
+        assert_eq!(pruned, 0);
+        assert_eq!(mgr.list_views().len(), 1);
+        assert_eq!(mgr.list_views()[0].status_phase, "starting");
+
+        // Now start inside a Tokio runtime and shut down gracefully.
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let started = mgr.start_enabled_strategies();
+            assert_eq!(started, 1);
+            mgr.shutdown_all_graceful(Duration::from_secs(1)).await;
+        });
+    }
+
+    /// Test 2 (P0-2): One leg Filled + one leg Canceled(filled=0) triggers RescueEngine;
+    /// dual Canceled(filled=0) NEVER writes to RoundTracker.
+    #[tokio::test]
+    async fn p0_2_no_fake_ioc_fills_and_one_leg_triggers_rescue() {
+        let catalog = make_test_catalog();
+        let rt_engine = RealtimeEngine::new(Arc::clone(&catalog));
+        let now = now_ms();
+        rt_engine.inject_book(
+            &("ex-a".into(), "BTC".into()),
+            OrderBook {
+                adapter_id: "ex-a".into(),
+                symbol: "BTC".into(),
+                bids: vec![PriceLevel(100.30, 50.0)],
+                asks: vec![PriceLevel(100.35, 50.0)],
+                ts: now,
+            },
+        );
+        rt_engine.inject_book(
+            &("ex-b".into(), "BTC".into()),
+            OrderBook {
+                adapter_id: "ex-b".into(),
+                symbol: "BTC".into(),
+                bids: vec![PriceLevel(99.95, 50.0)],
+                asks: vec![PriceLevel(100.00, 50.0)],
+                ts: now,
+            },
+        );
+
+        // Case A: Dual Canceled(filled=0) -> RoundTracker MUST remain empty.
+        let (exec_tx, _) = broadcast::channel::<ExecutionEvent>(32);
+        let orders = Arc::new(OrderStore::new());
+        let accounts = Arc::new(AccountManager::new(Arc::clone(&orders), exec_tx.clone()));
+        let va0: Arc<dyn PrivateVenue> = Arc::new(MockVenue::new("ex-a", OrderStatus::Canceled, 0.0));
+        let vb0: Arc<dyn PrivateVenue> = Arc::new(MockVenue::new("ex-b", OrderStatus::Canceled, 0.0));
+        accounts
+            .register_venue("acc-a".into(), "ex-a".into(), va0, false)
+            .await
+            .unwrap();
+        accounts
+            .register_venue("acc-b".into(), "ex-b".into(), vb0, false)
+            .await
+            .unwrap();
+        let reconcile = Arc::new(ReconcileEngine::new(
+            Arc::clone(&accounts),
+            Arc::clone(&orders),
+            exec_tx.clone(),
+        ));
+        let exec = Arc::new(ExecutionEngine::new(
+            accounts,
+            orders,
+            Arc::clone(&catalog),
+            reconcile,
+            exec_tx,
+        ));
+
+        let (tx, _) = broadcast::channel(32);
+        let mgr = StrategyManager::new(
+            exec,
+            Arc::clone(&catalog),
+            Arc::clone(&rt_engine),
+            tx,
+        )
+        .with_eval_interval_ms(20);
+        mgr.hydrate_instances(vec![make_enabled_instance("s-zero")]);
+        mgr.start_enabled_strategies();
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        mgr.shutdown_all_graceful(Duration::from_secs(1)).await;
+
+        assert!(
+            mgr.rounds().active_round("s-zero").is_none(),
+            "Dual 0-fill IOC Canceled MUST NOT create a fake RoundTracker entry"
+        );
+        assert_eq!(mgr.get_view("s-zero").unwrap().orders_placed, 0);
+
+        // Case B: Leg A Filled(1.0), Leg B Canceled(0.0) -> RescueEngine MUST flatten Leg A.
+        let rt_engine2 = RealtimeEngine::new(Arc::clone(&catalog));
+        let now2 = now_ms();
+        rt_engine2.inject_book(
+            &("ex-a".into(), "BTC".into()),
+            OrderBook {
+                adapter_id: "ex-a".into(),
+                symbol: "BTC".into(),
+                bids: vec![PriceLevel(100.30, 50.0)],
+                asks: vec![PriceLevel(100.35, 50.0)],
+                ts: now2,
+            },
+        );
+        rt_engine2.inject_book(
+            &("ex-b".into(), "BTC".into()),
+            OrderBook {
+                adapter_id: "ex-b".into(),
+                symbol: "BTC".into(),
+                bids: vec![PriceLevel(99.95, 50.0)],
+                asks: vec![PriceLevel(100.00, 50.0)],
+                ts: now2,
+            },
+        );
+        let (exec_tx2, _) = broadcast::channel::<ExecutionEvent>(32);
+        let orders2 = Arc::new(OrderStore::new());
+        let accounts2 = Arc::new(AccountManager::new(Arc::clone(&orders2), exec_tx2.clone()));
+        let va1_concrete = Arc::new(MockVenue::new("ex-a", OrderStatus::Filled, 1.0));
+        let va1: Arc<dyn PrivateVenue> = va1_concrete.clone();
+        let vb1: Arc<dyn PrivateVenue> = Arc::new(MockVenue::new("ex-b", OrderStatus::Canceled, 0.0));
+        accounts2
+            .register_venue("acc-a".into(), "ex-a".into(), va1, false)
+            .await
+            .unwrap();
+        accounts2
+            .register_venue("acc-b".into(), "ex-b".into(), vb1, false)
+            .await
+            .unwrap();
+        let reconcile2 = Arc::new(ReconcileEngine::new(
+            Arc::clone(&accounts2),
+            Arc::clone(&orders2),
+            exec_tx2.clone(),
+        ));
+        let exec2 = Arc::new(ExecutionEngine::new(
+            accounts2,
+            orders2,
+            Arc::clone(&catalog),
+            reconcile2,
+            exec_tx2,
+        ));
+
+        let (tx2, mut rx2) = broadcast::channel(32);
+        let mgr2 = StrategyManager::new(exec2, catalog, rt_engine2, tx2).with_eval_interval_ms(20);
+        mgr2.hydrate_instances(vec![make_enabled_instance("s-one-leg")]);
+        mgr2.start_enabled_strategies();
         tokio::time::sleep(Duration::from_millis(120)).await;
+        mgr2.shutdown_all_graceful(Duration::from_secs(1)).await;
 
-        // Leg A should have received 1 open order + 1 reduce_only rescue order, ending flat!
-        let placed_a = va.placed.lock().await;
-        assert!(placed_a.iter().any(|r| r.reduce_only), "expected reduce_only rescue order on leg A");
-        let rest_pos_a = va.positions.lock().await;
-        assert!(rest_pos_a.is_empty(), "leg A should be flattened after rescue");
-
-        // Auto-disabled after hitting max_consecutive_failures = 1.
-        let view = mgr.get_view("s-rescue").unwrap();
-        assert!(!view.instance.enabled);
-        assert_eq!(view.status_phase, "auto_disabled");
+        let had_rescue_order = va1_concrete.orders.lock().unwrap().iter().any(|o| o.reduce_only);
+        assert!(
+            had_rescue_order,
+            "One-leg Filled + one-leg Canceled(0) MUST trigger RescueEngine reduce_only flatten"
+        );
+        let mut saw_alert = false;
+        while let Ok(ev) = rx2.try_recv() {
+            if matches!(ev, StrategyEvent::Alert { .. }) {
+                saw_alert = true;
+            }
+        }
+        assert!(saw_alert, "Rescue MUST emit StrategyEvent::Alert");
     }
 }

@@ -5,9 +5,9 @@
 //! WS order/fill pushes into [`OrderStore`], and broadcasts [`ExecutionEvent`]s.
 
 use std::collections::HashMap;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 
-use deun_core::{AccountLive, PrivateEvent, PrivateVenue};
+use deun_core::{AccountLive, PrivateEvent, PrivateVenue, VenueError};
 use deun_venues::PrivateVenueConfig;
 use tokio::sync::{broadcast, mpsc};
 use tokio::task::JoinHandle;
@@ -28,7 +28,12 @@ pub struct AccountManager {
     orders: Arc<OrderStore>,
     private_tx: mpsc::UnboundedSender<PrivateEvent>,
     events_tx: ExecutionEventTx,
+    pending_rx: Mutex<Option<mpsc::UnboundedReceiver<PrivateEvent>>>,
     consumer_task: RwLock<Option<JoinHandle<()>>>,
+    /// In-memory leverage cache keyed by `(account_id, symbol)` for 0ms hot-path checks.
+    leverage_cache: RwLock<HashMap<(String, String), u32>>,
+    /// Saved `(exchange_id, creds)` per connected account for hot proxy reconnects.
+    reconnect_specs: RwLock<HashMap<String, (String, serde_json::Value)>>,
 }
 
 impl AccountManager {
@@ -38,19 +43,27 @@ impl AccountManager {
         let slots: Arc<RwLock<HashMap<String, AccountSlot>>> =
             Arc::new(RwLock::new(HashMap::new()));
 
-        let consumer = spawn_event_consumer(
-            private_rx,
-            Arc::clone(&slots),
-            Arc::clone(&orders),
-            events_tx.clone(),
-        );
+        let (pending_rx, consumer_task) = if tokio::runtime::Handle::try_current().is_ok() {
+            let consumer = spawn_event_consumer(
+                private_rx,
+                Arc::clone(&slots),
+                Arc::clone(&orders),
+                events_tx.clone(),
+            );
+            (None, Some(consumer))
+        } else {
+            (Some(private_rx), None)
+        };
 
         Self {
             slots,
             orders,
             private_tx,
             events_tx,
-            consumer_task: RwLock::new(Some(consumer)),
+            pending_rx: Mutex::new(pending_rx),
+            consumer_task: RwLock::new(consumer_task),
+            leverage_cache: RwLock::new(HashMap::new()),
+            reconnect_specs: RwLock::new(HashMap::new()),
         }
     }
 
@@ -81,8 +94,13 @@ impl AccountManager {
             events_tx: self.private_tx.clone(),
         };
         let venue = deun_venues::build_private_venue(&exchange_id, creds, cfg)?;
-        self.register_venue(account_id, exchange_id, venue, true)
-            .await
+        self.register_venue(account_id.clone(), exchange_id.clone(), venue, true)
+            .await?;
+        self.reconnect_specs
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(account_id, (exchange_id, creds.clone()));
+        Ok(())
     }
 
     /// Register a pre-constructed [`PrivateVenue`] (used by [`Self::connect_account`] and unit tests).
@@ -93,6 +111,17 @@ impl AccountManager {
         venue: Arc<dyn PrivateVenue>,
         spawn_run_loop: bool,
     ) -> Result<(), String> {
+        // Lazily start event consumer if AccountManager::new() ran before Tokio started.
+        if let Some(rx) = self.pending_rx.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            let consumer = spawn_event_consumer(
+                rx,
+                Arc::clone(&self.slots),
+                Arc::clone(&self.orders),
+                self.events_tx.clone(),
+            );
+            *self.consumer_task.write().unwrap_or_else(|e| e.into_inner()) = Some(consumer);
+        }
+
         // Disconnect any previous instance for the same account_id first.
         self.disconnect_account(&account_id).await;
 
@@ -122,6 +151,14 @@ impl AccountManager {
 
     /// Disconnect one account and stop its background sync loop.
     pub async fn disconnect_account(&self, account_id: &str) {
+        self.leverage_cache
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|(acc, _), _| acc != account_id);
+        self.reconnect_specs
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(account_id);
         let removed = self
             .slots
             .write()
@@ -133,6 +170,112 @@ impl AccountManager {
             }
             let _ = slot.venue.disconnect().await;
         }
+    }
+
+    /// Ensure `leverage` is aligned for `(account_id, symbol)` with an in-memory cache.
+    ///
+    /// - Cache hit: returns immediately in 0ms without network I/O.
+    /// - Cache miss: invokes `venue.set_leverage(symbol, leverage)`:
+    ///   - `Ok(())`: stores in cache.
+    ///   - `Err(VenueError::Unsupported(_))`: silently skips and caches so future orders aren't blocked.
+    ///   - Other errors: evicts cache entry, logs warning, and returns the error.
+    pub async fn ensure_leverage(
+        &self,
+        account_id: &str,
+        symbol: &str,
+        leverage: u32,
+    ) -> Result<(), VenueError> {
+        if leverage == 0 {
+            return Ok(());
+        }
+        let key = (account_id.to_string(), symbol.to_string());
+        if let Some(&cached) = self
+            .leverage_cache
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&key)
+            && cached == leverage
+        {
+            return Ok(());
+        }
+
+        let venue = self.get_venue(account_id).ok_or_else(|| {
+            VenueError::rejected(format!("账户未连接：{account_id}"))
+        })?;
+
+        match venue.set_leverage(symbol, leverage).await {
+            Ok(()) => {
+                self.leverage_cache
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(key, leverage);
+                Ok(())
+            }
+            Err(VenueError::Unsupported(reason)) => {
+                tracing::debug!(
+                    "[execution] venue skips set_leverage for {account_id}/{symbol} ({leverage}x): {reason}"
+                );
+                self.leverage_cache
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(key, leverage);
+                Ok(())
+            }
+            Err(e) => {
+                self.leverage_cache
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&key);
+                tracing::warn!(
+                    "[execution] ensure_leverage failed for {account_id}/{symbol} ({leverage}x): {e}"
+                );
+                Err(e)
+            }
+        }
+    }
+
+    /// Clear cached leverage entry for `(account_id, symbol)`.
+    pub fn clear_leverage_cache(&self, account_id: &str, symbol: &str) {
+        self.leverage_cache
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&(account_id.to_string(), symbol.to_string()));
+    }
+
+    /// Orderly reconnect all currently connected accounts (e.g. after a hot proxy change).
+    ///
+    /// Strictly reconnects WS/REST sessions only — NEVER cancels orders or closes positions.
+    pub async fn reconnect_all_accounts(&self) -> usize {
+        let specs: Vec<(String, String, serde_json::Value)> = {
+            let g = self
+                .reconnect_specs
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
+            let mut out: Vec<_> = g
+                .iter()
+                .map(|(acc, (ex, creds))| (acc.clone(), ex.clone(), creds.clone()))
+                .collect();
+            out.sort_by(|a, b| a.0.cmp(&b.0));
+            out
+        };
+
+        let mut reconnected = 0usize;
+        for (account_id, exchange_id, creds) in specs {
+            match self
+                .connect_account(account_id.clone(), exchange_id.clone(), &creds)
+                .await
+            {
+                Ok(()) => {
+                    reconnected += 1;
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        "[execution] reconnect_all_accounts failed for {account_id} ({exchange_id}): {e}"
+                    );
+                }
+            }
+        }
+        reconnected
     }
 
     /// Disconnect all active accounts.
