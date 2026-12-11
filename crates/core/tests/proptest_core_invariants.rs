@@ -219,3 +219,54 @@ proptest! {
         prop_assert!(is_flat(0.0, step));
     }
 }
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(128))]
+
+    /// I3: `BookState` never panics under arbitrary snapshots & incremental deltas, detects
+    /// nonce gaps & crossed books, and keeps bid/ask sides strictly sorted best-first.
+    #[test]
+    fn prop_i3_book_state_random_snapshots_and_deltas_never_panic(
+        snap_bids in prop::collection::vec((1.0f64..=100.0f64, 0.0f64..=50.0f64), 1..=10),
+        snap_asks in prop::collection::vec((101.0f64..=200.0f64, 0.0f64..=50.0f64), 1..=10),
+        base_nonce in 1u64..=10_000u64,
+        gap_offset in 1u64..=50u64,
+        cross_bid in 150.0f64..=250.0f64,
+    ) {
+        use deun_core::book::{BookGap, BookState};
+
+        let mut book = BookState::new();
+        prop_assert!(!book.is_synced());
+
+        book.apply_snapshot_with_nonce(Some(base_nonce), &snap_bids, &snap_asks);
+        prop_assert!(book.is_synced());
+
+        let ob = book.to_book("hyperliquid", "BTC", 20, 1_000);
+        for w in ob.bids.windows(2) {
+            prop_assert!(w[0].0 >= w[1].0, "bids not sorted descending");
+        }
+        for w in ob.asks.windows(2) {
+            prop_assert!(w[0].0 <= w[1].0, "asks not sorted ascending");
+        }
+
+        // Nonce gap must be detected.
+        let gap_res = book.apply_delta(&[], &[], Some(base_nonce + gap_offset), Some(base_nonce + gap_offset + 1));
+        let is_gap = matches!(gap_res, Err(BookGap::NonceGap { .. }));
+        prop_assert!(is_gap, "expected NonceGap");
+
+        // Crossed book must be detected when a bid >= best_ask arrives.
+        let cross_res = book.apply_delta(
+            &[(cross_bid, 1.0)],
+            &[(101.0, 1.0)],
+            Some(base_nonce),
+            Some(base_nonce + 1),
+        );
+        let is_crossed = matches!(cross_res, Err(BookGap::Crossed { .. }));
+        prop_assert!(is_crossed, "expected Crossed");
+
+        // Clear resets to awaiting snapshot.
+        book.clear();
+        prop_assert!(!book.is_synced());
+        prop_assert!(book.is_empty());
+    }
+}

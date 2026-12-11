@@ -117,3 +117,62 @@ proptest! {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(16))]
+
+    /// I17: A corrupted `vault.key` MUST fail `Storage::open` and NEVER overwrite the original file.
+    #[test]
+    fn prop_i17_vault_corruption_never_overwrites_key_file(
+        garbage in "[!@#$%^&*()]{4,24}",
+    ) {
+        let dir = temp_dir("corrupt");
+        let key_path = dir.join("vault.key");
+        std::fs::write(&key_path, &garbage).unwrap();
+
+        let res = Storage::open(&dir);
+        prop_assert!(res.is_err(), "corrupted vault.key must fail to open");
+
+        let after = std::fs::read_to_string(&key_path).unwrap();
+        prop_assert_eq!(after, garbage, "corrupted vault.key must NEVER be overwritten");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// I17: An account referenced by any persisted strategy MUST be blocked from deletion;
+    /// once the strategy is removed, deletion succeeds.
+    #[test]
+    fn prop_i17_referenced_account_blocked_from_delete(
+        strat_id in "[a-z0-9]{4,10}",
+    ) {
+        let dir = temp_dir("delguard");
+        let storage = Storage::open(&dir).expect("open storage");
+
+        let strat = sample_strategy(&strat_id);
+        let acc_a_id = strat.leg_a.account_id.clone();
+        storage
+            .create_account(
+                acc_a_id.clone(),
+                "LegA".into(),
+                "hyperliquid".into(),
+                "0x1234...abcd".into(),
+                &json!({"privateKey": "aa".repeat(32)}),
+                0.01,
+                0.035,
+            )
+            .unwrap();
+        storage.save_strategies(&[strat]).unwrap();
+
+        // Must refuse deletion while referenced.
+        let blocked = storage.delete_account(&acc_a_id);
+        prop_assert!(blocked.is_err(), "referenced account must not be deleted");
+        prop_assert!(storage.get_account(&acc_a_id).unwrap().is_some());
+
+        // Clear strategy -> deletion now succeeds.
+        storage.save_strategies(&[]).unwrap();
+        prop_assert!(storage.delete_account(&acc_a_id).is_ok());
+        prop_assert!(storage.get_account(&acc_a_id).unwrap().is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

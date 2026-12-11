@@ -158,8 +158,9 @@ pub fn update_account(
 
 #[tauri::command]
 pub async fn delete_account(state: State<'_, Arc<AppState>>, id: String) -> Result<(), String> {
-    state.accounts.disconnect_account(&id).await;
+    // Delete in storage first so referenced accounts fail fast without disconnecting live sessions.
     state.storage.delete_account(&id)?;
+    state.accounts.disconnect_account(&id).await;
     state.push_log("info", "account", format!("已删除账户：{id}"));
     Ok(())
 }

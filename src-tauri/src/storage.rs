@@ -364,6 +364,26 @@ impl Storage {
 
     pub fn delete_account(&self, id: &str) -> Result<(), String> {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let raw_strategies: Option<String> = conn
+            .query_row(
+                "SELECT value FROM settings WHERE key = 'strategies'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| format!("检查策略引用失败：{e}"))?;
+        if let Some(json) = raw_strategies
+            && let Ok(list) = serde_json::from_str::<Vec<StrategyInstance>>(&json)
+        {
+            for inst in list {
+                if inst.leg_a.account_id == id || inst.leg_b.account_id == id {
+                    return Err(format!(
+                        "账户正被策略（{}）引用，请先删除或修改对应策略后再删除账户",
+                        inst.display_tag()
+                    ));
+                }
+            }
+        }
         conn.execute("DELETE FROM accounts WHERE id = ?1", params![id])
             .map_err(|e| format!("删除账户失败：{e}"))?;
         Ok(())

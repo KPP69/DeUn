@@ -393,3 +393,62 @@ async fn prop_i11_cancel_unknown_outcome_escalates_to_unresolved() {
     );
     assert_eq!(final_status, OrderStatus::Unresolved);
 }
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(64))]
+
+    /// I9: Repeated fills with duplicate `trade_id` are strictly deduplicated, cumulative
+    /// `filled_quantity` is monotonically non-decreasing, and `history_orders` respects limits.
+    #[test]
+    fn prop_i9_fill_dedup_monotonic_and_history_cap(
+        fill_qtys in prop::collection::vec(0.01f64..=0.2f64, 1..=8),
+        extra_terminal in 1usize..=20usize,
+    ) {
+        use deun_core::order::TradeInfo;
+
+        let store = OrderStore::new();
+        let mut ord = make_order("acc-fill", "cloid-fill", "", OrderStatus::Pending);
+        ord.quantity = 10.0;
+        ord.remaining_quantity = 10.0;
+        store.insert_pending(ord).unwrap();
+        store.transition("cloid-fill", OrderStatus::Submitted, None, 1_100).unwrap();
+        store.transition("cloid-fill", OrderStatus::Open, None, 1_200).unwrap();
+
+        let mut prev_filled = 0.0f64;
+        for (i, q) in fill_qtys.iter().enumerate() {
+            let trade = TradeInfo {
+                trade_id: format!("tr-{i}"),
+                exchange_id: "hyperliquid".into(),
+                order_id: "oid-fill".into(),
+                client_order_id: "cloid-fill".into(),
+                account_id: "acc-fill".into(),
+                symbol: "BTC".into(),
+                side: "buy".into(),
+                price: 50_000.0,
+                quantity: *q,
+                fee: Some(0.01),
+                fee_currency: Some("USD".into()),
+                timestamp: 2_000 + i as i64,
+            };
+            // First application must be accepted.
+            let first = store.apply_trade_fill(trade.clone());
+            prop_assert!(first.is_some());
+            // Duplicate trade_id must be ignored.
+            let dup = store.apply_trade_fill(trade);
+            prop_assert!(dup.is_none());
+
+            let cur_filled = store.get_by_cloid("cloid-fill").unwrap().filled_quantity;
+            prop_assert!(cur_filled + 1e-9 >= prev_filled);
+            prev_filled = cur_filled;
+        }
+
+        // Archive multiple terminal orders and verify limit parameter is honored.
+        for i in 0..extra_terminal {
+            let cid = format!("cloid-hist-{i}");
+            store.insert_pending(make_order("acc-fill", &cid, "", OrderStatus::Pending)).unwrap();
+            store.transition(&cid, OrderStatus::Rejected, Some("test".into()), 3_000 + i as i64).unwrap();
+        }
+        let limited = store.history_orders(Some("acc-fill"), 5);
+        prop_assert!(limited.len() <= 5);
+    }
+}

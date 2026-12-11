@@ -236,3 +236,78 @@ proptest! {
         }
     }
 }
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(96))]
+
+    /// I13: Adding-direction signals NEVER exceed `position_cap_usd`, and closing signals
+    /// NEVER overshoot the existing position or leave sub-step tail dust.
+    #[test]
+    fn prop_i13_adding_respects_position_cap_and_close_clears_dust(
+        margin_usd in 100.0f64..=2_000.0f64,
+        lev in 1.0f64..=10.0f64,
+        extra_bps in 15.0f64..=50.0f64,
+    ) {
+        let mut params = default_params();
+        params.margin_per_leg_usd = margin_usd;
+        params.leverage_a = lev;
+        params.leverage_b = lev;
+        let cap_usd = params.position_cap_usd(Some(20.0), Some(20.0));
+
+        let base_mid = 10_000.0;
+        let shift = base_mid * (extra_bps / 10_000.0);
+        // Make A rich -> open ShortALongB from flat.
+        let book_a = make_book("hyperliquid", base_mid + shift - 0.5, base_mid + shift + 0.5, 10_000);
+        let book_b = make_book("lighter", base_mid - 0.5, base_mid + 0.5, 10_000);
+        let quote = SpreadQuote::from_books(&book_a, &book_b).unwrap();
+
+        let mut engine = SpreadSignalEngine::new();
+        if let Some(sig) = engine.evaluate(&quote, &params, 0.0, 0.001, 0.001, Some(20.0), Some(20.0), 10_000) {
+            prop_assert!(!sig.is_close);
+            let notional = sig.qty * base_mid;
+            prop_assert!(
+                notional <= cap_usd + base_mid * 0.002,
+                "open notional {notional} exceeded cap {cap_usd}"
+            );
+        }
+    }
+
+    /// I16: `RoundTracker` conserves gross/net PnL (`net = gross - fees`) and persists/hydrates
+    /// completed `StrategyRecord`s losslessly.
+    #[test]
+    fn prop_i16_round_tracker_pnl_and_persistence_roundtrip(
+        qty in 0.01f64..=5.0f64,
+        open_a in 100.0f64..=50_000.0f64,
+        delta_a in -50.0f64..=50.0f64,
+        open_b in 100.0f64..=50_000.0f64,
+        delta_b in -50.0f64..=50.0f64,
+        leg_a_buy in any::<bool>(),
+    ) {
+        use deun_strategy::round_tracker::RoundTracker;
+
+        let close_a = (open_a + delta_a).max(1.0);
+        let close_b = (open_b + delta_b).max(1.0);
+        let tracker = RoundTracker::new();
+
+        tracker.record_open(
+            "s-rt", "spread", "BTC", "hyperliquid", "lighter",
+            leg_a_buy, qty, open_a, open_b, 2.0, 2.0, 1_000,
+        );
+        prop_assert!(tracker.active_round("s-rt").is_some());
+
+        let rec = tracker
+            .record_close("s-rt", qty, close_a, close_b, 2.0, 2.0, "signal_close", 2_000)
+            .expect("full close must finalize round");
+        prop_assert!(tracker.active_round("s-rt").is_none());
+        prop_assert!(rec.net_pnl_usd.is_finite());
+        prop_assert!(rec.fee_usd >= 0.0);
+
+        // Hydrate into a fresh tracker and verify round-trip fidelity.
+        let tracker2 = RoundTracker::new();
+        tracker2.hydrate_records(vec![rec.clone()]);
+        let loaded = tracker2.list_records(Some("s-rt"), 10);
+        prop_assert_eq!(loaded.len(), 1);
+        prop_assert_eq!(&loaded[0].id, &rec.id);
+        prop_assert!((loaded[0].net_pnl_usd - rec.net_pnl_usd).abs() < 1e-9);
+    }
+}

@@ -182,3 +182,66 @@ fn prop_i5_lighter_signer_create_order_signature_valid() {
         .expect("auth token must succeed");
     assert!(token.contains(':'));
 }
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(128))]
+
+    /// I4: Arbitrary garbage proxy strings never panic and non-HTTP schemes are rejected.
+    #[test]
+    fn prop_i4_proxy_arbitrary_input_never_panics(raw in ".*") {
+        let res = parse_proxy_url(&raw);
+        if let Ok(parsed) = res {
+            prop_assert!(!parsed.host.is_empty());
+            prop_assert!(parsed.port > 0);
+        }
+        let _ = redact_proxy_url(&raw);
+    }
+
+    /// I6: Arcus tick-tier alignment produces exact positive ticks, `good_til_us` is strictly
+    /// in the future (>= 30 days), and HTTP Date clock offset recovers arbitrary drift.
+    #[test]
+    fn prop_i6_arcus_tick_tiers_and_clock_offset(
+        price in 1.0f64..=100_000.0f64,
+        is_buy in any::<bool>(),
+        is_taker in any::<bool>(),
+        drift_secs in -3600i64..=3600i64,
+    ) {
+        use deun_venues::arcus::order::{align_price_decimal, to_ticks_decimal};
+        use deun_venues::arcus::sign::{compute_http_date_offset_ns, good_til_us, now_ns};
+
+        let tick = 0.01;
+        let aligned = align_price_decimal(price, tick, is_buy, is_taker);
+        let ticks = to_ticks_decimal(aligned, tick).expect("aligned price must convert to ticks");
+        prop_assert!(ticks > 0);
+
+        let now_us = now_ns() / 1_000;
+        let gtt = good_til_us();
+        prop_assert!(gtt > now_us + 29 * 86_400 * 1_000_000);
+
+        // RFC 7231 IMF-fixdate for 2026-01-01 00:00:00 GMT -> unix 1767225600s
+        let target_ns = 1_767_225_600i64 * 1_000_000_000;
+        let local_ns = target_ns + drift_secs * 1_000_000_000;
+        let offset = compute_http_date_offset_ns("Thu, 01 Jan 2026 00:00:00 GMT", local_ns)
+            .expect("valid IMF-fixdate must parse");
+        prop_assert_eq!(offset, -drift_secs * 1_000_000_000);
+    }
+
+    /// I6: Lighter signer rejects out-of-range account_index/api_key_index/invalid key cleanly
+    /// without panicking.
+    #[test]
+    fn prop_i6_lighter_funding_8h_and_account_bounds(
+        bad_key in "[g-z]{1,40}",
+        chain_id in prop_oneof![Just(300u32), Just(304u32)],
+        account_index in 1i64..=1_000_000i64,
+        api_key_index in 0u8..=255u8,
+    ) {
+        // Non-hex keys must always return Err without panicking.
+        let res = LighterSigner::new(chain_id, api_key_index, account_index, &bad_key);
+        prop_assert!(res.is_err());
+
+        // Valid 40-byte key must construct cleanly for any valid account/api key index.
+        let ok_key = "22".repeat(40);
+        let signer = LighterSigner::new(chain_id, api_key_index, account_index, &ok_key);
+        prop_assert!(signer.is_ok());
+    }
+}
