@@ -4,7 +4,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use tauri::Manager;
+use tauri::{WebviewUrl, WebviewWindowBuilder};
 use tracing_subscriber::EnvFilter;
 
 pub mod bridge;
@@ -62,6 +62,9 @@ fn install_panic_hook(data_dir: PathBuf) {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    #[allow(deprecated)]
+    let _ = rustls::crypto::ring::default_provider().install_default();
+
     let _ = tracing_subscriber::fmt()
         .with_env_filter(
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
@@ -85,6 +88,25 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .manage(app_state)
         .setup(move |app| {
+            // Create the main window programmatically so WebView2 cache stays portable
+            // inside `<exe_dir>/data/webview` instead of writing to the system profile.
+            let webview_dir = setup_state.data_dir.join("webview");
+            let _ = std::fs::create_dir_all(&webview_dir);
+            if let Err(err) =
+                WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
+                    .title("DeUn")
+                    .inner_size(1280.0, 800.0)
+                    .min_inner_size(960.0, 640.0)
+                    .data_directory(webview_dir)
+                    .build()
+            {
+                append_crash_log(
+                    &setup_state.data_dir,
+                    &format!("WebviewWindowBuilder failed: {err}"),
+                );
+                return Err(err.into());
+            }
+
             // Spawn all background tasks inside Tauri's Tokio runtime — never call
             // `tokio::spawn` directly on the synchronous setup main thread.
             let handle = app.handle().clone();
@@ -105,9 +127,6 @@ pub fn run() {
                 boot_state.catalog.refresh_exchanges(&[], false).await;
             });
 
-            if let Some(win) = app.get_webview_window("main") {
-                let _ = win.set_title("DeUn");
-            }
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
