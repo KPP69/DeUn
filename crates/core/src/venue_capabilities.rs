@@ -1,8 +1,8 @@
 //! Venue capability flags, rate-limit metadata, and credential form schemas.
 //!
-//! Named after Monte's `crates/core/src/venue_capabilities.rs`. Moving
-//! `max_orders_per_min` here eliminates hardcoded exchange-name match arms in
-//! the strategy layer's rate guard.
+//! Centralizing capability flags and `max_orders_per_min` here keeps venue
+//! metadata in a single source of truth and eliminates hardcoded exchange-name
+//! match arms in the strategy layer's rate guard.
 
 use serde::{Deserialize, Serialize};
 
