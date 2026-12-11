@@ -1,17 +1,17 @@
 //! Property-based tests for `deun-execution` invariants (I8–I11):
 //! - I8: Cross-account `(account_id, order_id)` composite key isolation in `OrderStore`.
 //! - I9: Terminal state irreversibility, `Unresolved` non-regression & duplicate-order guard.
-//! - I10: Circuit breaker blocks new opens when tripped, but NEVER blocks `reduce_only` orders.
+//! - I10: Pure pass-through execution without global circuit breaker, orphan fill replay & archived late fill conservation.
 //! - I11: Cancel errors / unknown outcomes never silently mark orders `Canceled` (escalated to `Unresolved`).
 
 use async_trait::async_trait;
 use deun_core::error::{VenueError, VenueResult};
 use deun_core::market::Instrument;
-use deun_core::order::{Order, OrderInfo, OrderStatus};
+use deun_core::order::{Order, OrderInfo, OrderStatus, TradeInfo};
 use deun_core::request::OrderRequest;
 use deun_core::venue::PrivateVenue;
 use deun_execution::{
-    AccountManager, ExecutionEngine, ExecutionError, OrderStore, ReconcileEngine,
+    AccountManager, ExecutionEngine, OrderStore, ReconcileEngine,
 };
 use deun_market_data::MarketCatalog;
 use proptest::prelude::*;
@@ -164,7 +164,6 @@ fn seed_btc_catalog() -> Arc<MarketCatalog> {
 async fn setup_engine(
     account_id: &str,
     venue: Arc<MockVenue>,
-    threshold: u32,
 ) -> ExecutionEngine {
     let (tx, _rx) = broadcast::channel(64);
     let orders = Arc::new(OrderStore::new());
@@ -179,9 +178,7 @@ async fn setup_engine(
         Arc::clone(&orders),
         tx.clone(),
     ));
-    ExecutionEngine::with_circuit_breaker_threshold(
-        accounts, orders, catalog, reconcile, tx, threshold,
-    )
+    ExecutionEngine::new(accounts, orders, catalog, reconcile, tx)
 }
 
 proptest! {
@@ -283,12 +280,12 @@ proptest! {
         }
     }
 
-    /// I10: Once the circuit breaker trips after `threshold` consecutive failures, normal opens
-    /// are rejected with `CircuitBreakerOpen`, whereas `reduce_only: true` orders STILL execute.
+    /// I10: `ExecutionEngine` is pure protocol pass-through: arbitrary prior failure counts
+    /// NEVER globally block subsequent orders once the venue accepts again.
     #[test]
-    fn prop_i10_circuit_breaker_never_blocks_reduce_only(
-        threshold in 1u32..=5u32,
-        reduce_qty in 0.01f64..=5.0f64,
+    fn prop_i10_execution_never_globally_blocks_after_failures(
+        failures in 1u32..=8u32,
+        qty in 0.01f64..=5.0f64,
     ) {
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -296,11 +293,11 @@ proptest! {
             .unwrap();
         rt.block_on(async {
             let venue = MockVenue::new(true, false);
-            let engine = setup_engine("acc-cb", venue.clone(), threshold).await;
+            let engine = setup_engine("acc-pass", venue.clone()).await;
 
-            for i in 0..threshold {
+            for i in 0..failures {
                 let req = OrderRequest {
-                    account_id: "acc-cb".into(),
+                    account_id: "acc-pass".into(),
                     exchange_id: "hyperliquid".into(),
                     symbol: "BTC".into(),
                     side: "buy".into(),
@@ -308,56 +305,156 @@ proptest! {
                     quantity: 0.1,
                     price: Some(50_000.0),
                     reduce_only: false,
-                    client_order_id: Some(format!("trip-{i}")),
+                    client_order_id: Some(format!("fail-{i}")),
                     is_market: Some(false),
                     trigger_px: None,
                     tpsl: None,
                     trigger_is_market: Some(false),
                 };
-                let _ = engine.place_order(req, "manual").await;
+                assert!(engine.place_order(req, "manual").await.is_err());
             }
-            assert!(engine.circuit_breaker_status().tripped);
 
             venue.fail_place.store(false, Ordering::SeqCst);
 
             let open_req = OrderRequest {
-                account_id: "acc-cb".into(),
+                account_id: "acc-pass".into(),
                 exchange_id: "hyperliquid".into(),
                 symbol: "BTC".into(),
                 side: "buy".into(),
                 order_type: "ioc".into(),
-                quantity: 0.1,
+                quantity: qty,
                 price: Some(50_000.0),
                 reduce_only: false,
-                client_order_id: Some("blocked-open".into()),
+                client_order_id: Some("next-open".into()),
                 is_market: Some(false),
                 trigger_px: None,
                 tpsl: None,
                 trigger_is_market: Some(false),
             };
-            assert!(matches!(
-                engine.place_order(open_req, "manual").await,
-                Err(ExecutionError::CircuitBreakerOpen { .. })
-            ));
-
-            let close_req = OrderRequest {
-                account_id: "acc-cb".into(),
-                exchange_id: "hyperliquid".into(),
-                symbol: "BTC".into(),
-                side: "sell".into(),
-                order_type: "ioc".into(),
-                quantity: reduce_qty,
-                price: Some(50_000.0),
-                reduce_only: true,
-                client_order_id: Some("rescue-close".into()),
-                is_market: Some(false),
-                trigger_px: None,
-                tpsl: None,
-                trigger_is_market: Some(false),
-            };
-            let res = engine.place_order(close_req, "rescue").await;
-            assert!(res.is_ok(), "reduce_only must bypass tripped breaker: {:?}", res);
+            let res = engine.place_order(open_req, "manual").await;
+            assert!(res.is_ok(), "execution layer must never globally block: {:?}", res);
         });
+    }
+
+    /// I10: Out-of-order WS fill arriving with only `order_id` BEFORE `oid_index` is bound
+    /// MUST replay accurately once `index_oid` binds, and subsequent duplicate fills MUST dedup.
+    #[test]
+    fn prop_i10_orphan_fill_replays_on_oid_bind_without_duplication(
+        oid in "[a-zA-Z0-9]{4,12}",
+        fill_qty in 0.05f64..=0.9f64,
+        fill_px in 100.0f64..=80_000.0f64,
+    ) {
+        let store = OrderStore::new();
+        let mut ord = make_order("acc-1", "cloid-orphan", "", OrderStatus::Pending);
+        ord.quantity = 1.0;
+        ord.remaining_quantity = 1.0;
+        store.insert_pending(ord).unwrap();
+        store
+            .transition("cloid-orphan", OrderStatus::Submitted, None, 1_100)
+            .unwrap();
+
+        // Fill arrives over WS with only order_id (empty cloid) BEFORE place_order returns oid.
+        let trade = TradeInfo {
+            trade_id: format!("t-{oid}-1"),
+            exchange_id: "hyperliquid".into(),
+            account_id: "acc-1".into(),
+            order_id: oid.clone(),
+            client_order_id: String::new(),
+            symbol: "BTC".into(),
+            side: "buy".into(),
+            price: fill_px,
+            quantity: fill_qty,
+            fee: Some(0.01),
+            fee_currency: Some("USDC".into()),
+            timestamp: 1_200,
+        };
+        let first = store.apply_trade_fill(trade.clone());
+        prop_assert!(first.is_some());
+        prop_assert!(first.unwrap().1.is_none());
+
+        // Now place_order receipt arrives and binds (acc-1, oid) -> cloid-orphan.
+        let wire = Order {
+            order_id: oid.clone(),
+            client_order_id: "cloid-orphan".into(),
+            exchange_id: "hyperliquid".into(),
+            account_id: "acc-1".into(),
+            symbol: "BTC".into(),
+            side: "buy".into(),
+            order_type: "limit".into(),
+            quantity: 1.0,
+            price: Some(fill_px),
+            status: OrderStatus::Open,
+            ts: 1_300,
+            trigger_px: None,
+            tpsl: None,
+            filled_quantity: 0.0,
+            average_fill_price: None,
+        };
+        let merged = store.upsert_from_venue_order(&wire);
+        prop_assert!((merged.filled_quantity - fill_qty).abs() < 1e-9);
+        prop_assert!((merged.remaining_quantity - (1.0 - fill_qty)).abs() < 1e-9);
+
+        // Re-sending the exact same fill MUST be deduplicated and NOT double-count.
+        prop_assert!(store.apply_trade_fill(trade).is_none());
+        let after = store.get_by_cloid("cloid-orphan").unwrap();
+        prop_assert!((after.filled_quantity - fill_qty).abs() < 1e-9);
+    }
+
+    /// I10: A late valid partial fill arriving AFTER an order has been archived into `history`
+    /// MUST update `filled_quantity` / `average_fill_price` in history while preserving
+    /// its immutable terminal status.
+    #[test]
+    fn prop_i10_late_fill_updates_archived_history_preserving_terminal_status(
+        late_qty in 0.05f64..=0.8f64,
+        late_px in 100.0f64..=80_000.0f64,
+    ) {
+        let store = OrderStore::new();
+        let mut ord = make_order("acc-1", "cloid-hist", "oid-hist", OrderStatus::Pending);
+        ord.quantity = 1.0;
+        ord.remaining_quantity = 1.0;
+        store.insert_pending(ord).unwrap();
+        store
+            .transition("cloid-hist", OrderStatus::Submitted, None, 1_100)
+            .unwrap();
+        store
+            .transition("cloid-hist", OrderStatus::Canceled, None, 1_200)
+            .unwrap();
+
+        // Confirm it is archived in history as Canceled with 0 filled.
+        prop_assert!(!store.has_active_cloid("cloid-hist"));
+        let before = store.get_by_cloid("cloid-hist").unwrap();
+        prop_assert_eq!(before.status, OrderStatus::Canceled);
+        prop_assert!((before.filled_quantity - 0.0).abs() < 1e-12);
+
+        // Late partial fill arrives for this archived order.
+        let late_trade = TradeInfo {
+            trade_id: "t-late-1".into(),
+            exchange_id: "hyperliquid".into(),
+            account_id: "acc-1".into(),
+            order_id: "oid-hist".into(),
+            client_order_id: "cloid-hist".into(),
+            symbol: "BTC".into(),
+            side: "buy".into(),
+            price: late_px,
+            quantity: late_qty,
+            fee: Some(0.01),
+            fee_currency: Some("USDC".into()),
+            timestamp: 1_300,
+        };
+        let (_, updated) = store
+            .apply_trade_fill(late_trade)
+            .expect("late fill must be applied");
+        let updated = updated.expect("must return updated archived OrderInfo");
+        prop_assert_eq!(updated.status, OrderStatus::Canceled);
+        prop_assert!((updated.filled_quantity - late_qty).abs() < 1e-9);
+        prop_assert!((updated.remaining_quantity - (1.0 - late_qty)).abs() < 1e-9);
+        prop_assert!(
+            (updated.average_fill_price.unwrap_or(0.0) - late_px).abs() < 1e-9
+        );
+
+        let persisted = store.get_by_cloid("cloid-hist").unwrap();
+        prop_assert_eq!(persisted.status, OrderStatus::Canceled);
+        prop_assert!((persisted.filled_quantity - late_qty).abs() < 1e-9);
     }
 }
 
@@ -366,7 +463,7 @@ proptest! {
 #[tokio::test]
 async fn prop_i11_cancel_unknown_outcome_escalates_to_unresolved() {
     let venue = MockVenue::new(false, true);
-    let engine = setup_engine("acc-cancel", venue, 5).await;
+    let engine = setup_engine("acc-cancel", venue).await;
 
     let open = make_order("acc-cancel", "cloid-open", "oid-open", OrderStatus::Pending);
     engine.orders().insert_pending(open).unwrap();

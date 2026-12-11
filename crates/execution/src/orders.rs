@@ -12,6 +12,8 @@ use serde::{Deserialize, Serialize};
 /// Maximum number of terminal orders kept in memory.
 pub const MAX_HISTORY: usize = 500;
 const MAX_SEEN_FILLS: usize = 4096;
+/// Bounded capacity for WS out-of-order fills arriving before `index_oid` binds.
+const MAX_ORPHAN_FILLS: usize = 256;
 
 /// Serializable snapshot for upper-layer persistence (e.g. SQLite hydration).
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -37,13 +39,109 @@ struct Inner {
     seen_trade_ring: VecDeque<String>,
     /// Last fill timestamp per `(account_id, symbol)` for post-fill grace checks.
     last_fill_ts: HashMap<(String, String), i64>,
+    /// Bounded buffer of WS fills arriving with `(account_id, order_id)` before
+    /// `oid_index` has bound that `order_id` to a `client_order_id`.
+    pending_orphan_fills: HashMap<(String, String), Vec<TradeInfo>>,
+    pending_orphan_ring: VecDeque<(String, String)>,
+    pending_orphan_count: usize,
+}
+
+fn apply_late_fill_to_archived(order: &mut OrderInfo, qty: f64, price: f64, ts_ms: i64) {
+    if !qty.is_finite() || qty <= 0.0 {
+        return;
+    }
+    let prev_qty = order.filled_quantity.max(0.0);
+    let total = prev_qty + qty;
+    if price.is_finite() && price > 0.0 && total > 0.0 {
+        let prev_notional = order.average_fill_price.unwrap_or(0.0) * prev_qty;
+        order.average_fill_price = Some((prev_notional + qty * price) / total);
+    }
+    order.filled_quantity = if order.quantity > 0.0 {
+        total.min(order.quantity)
+    } else {
+        total
+    };
+    order.remaining_quantity = (order.quantity - order.filled_quantity).max(0.0);
+    order.updated_at = order.updated_at.max(ts_ms);
 }
 
 impl Inner {
+    fn is_fill_seen(&self, trade: &TradeInfo) -> bool {
+        let key = (
+            trade.order_id.clone(),
+            trade.quantity.to_bits(),
+            trade.timestamp,
+        );
+        if self.seen_fill_keys.contains(&key) {
+            return true;
+        }
+        !trade.trade_id.is_empty() && self.seen_trade_ids.contains(&trade.trade_id)
+    }
+
+    fn buffer_orphan_fill(&mut self, trade: TradeInfo) -> bool {
+        let key = (trade.account_id.clone(), trade.order_id.clone());
+        let bucket = self.pending_orphan_fills.entry(key.clone()).or_default();
+        let dup = bucket.iter().any(|existing| {
+            (!trade.trade_id.is_empty() && existing.trade_id == trade.trade_id)
+                || (existing.order_id == trade.order_id
+                    && existing.quantity.to_bits() == trade.quantity.to_bits()
+                    && existing.timestamp == trade.timestamp)
+        });
+        if dup {
+            return false;
+        }
+        bucket.push(trade);
+        self.pending_orphan_ring.push_back(key);
+        self.pending_orphan_count += 1;
+        while self.pending_orphan_count > MAX_ORPHAN_FILLS {
+            if let Some(evict_key) = self.pending_orphan_ring.pop_front()
+                && let Some(vec) = self.pending_orphan_fills.get_mut(&evict_key)
+                && !vec.is_empty()
+            {
+                vec.remove(0);
+                self.pending_orphan_count = self.pending_orphan_count.saturating_sub(1);
+                if vec.is_empty() {
+                    self.pending_orphan_fills.remove(&evict_key);
+                }
+            } else {
+                break;
+            }
+        }
+        true
+    }
+
     fn index_oid(&mut self, account_id: &str, order_id: &str, cloid: &str) {
-        if !order_id.is_empty() && !cloid.is_empty() {
-            self.oid_index
-                .insert((account_id.to_string(), order_id.to_string()), cloid.to_string());
+        if order_id.is_empty() || cloid.is_empty() {
+            return;
+        }
+        let key = (account_id.to_string(), order_id.to_string());
+        self.oid_index.insert(key.clone(), cloid.to_string());
+
+        // Immediately replay any out-of-order WS fills that arrived before oid binding.
+        if let Some(orphans) = self.pending_orphan_fills.remove(&key) {
+            self.pending_orphan_count = self.pending_orphan_count.saturating_sub(orphans.len());
+            for fill in orphans {
+                if !self.record_fill_seen(&fill) {
+                    continue;
+                }
+                let ts = if fill.timestamp > 0 {
+                    fill.timestamp
+                } else {
+                    now_ms()
+                };
+                if let Some(order) = self.active.get_mut(cloid) {
+                    if !fill.order_id.is_empty() && order.order_id.is_empty() {
+                        order.order_id = fill.order_id.clone();
+                    }
+                    let _ = order.apply_fill(fill.quantity, fill.price, ts);
+                } else if let Some(order) = self
+                    .history
+                    .iter_mut()
+                    .find(|o| o.client_order_id == cloid)
+                {
+                    apply_late_fill_to_archived(order, fill.quantity, fill.price, ts);
+                }
+            }
         }
     }
 
@@ -135,9 +233,15 @@ impl OrderStore {
         if g.active.contains_key(&info.client_order_id) {
             return Err(format!("重复的 client_order_id：{}", info.client_order_id));
         }
-        g.index_oid(&info.account_id, &info.order_id, &info.client_order_id);
-        let out = info.clone();
-        g.active.insert(info.client_order_id.clone(), info);
+        let cloid = info.client_order_id.clone();
+        let acc = info.account_id.clone();
+        let oid = info.order_id.clone();
+        g.active.insert(cloid.clone(), info);
+        g.index_oid(&acc, &oid, &cloid);
+        let out = g
+            .archive_if_terminal(&cloid)
+            .or_else(|| g.history.iter().find(|o| o.client_order_id == cloid).cloned())
+            .expect("inserted order present");
         Ok(out)
     }
 
@@ -266,13 +370,22 @@ impl OrderStore {
             created_at: now,
             updated_at: now,
         };
-        g.index_oid(&info.account_id, &info.order_id, &cloid);
+        let acc = info.account_id.clone();
+        let oid = info.order_id.clone();
         if info.status.is_terminal() {
-            g.push_history(info.clone());
-            info
+            g.push_history(info);
+            g.index_oid(&acc, &oid, &cloid);
+            g.history
+                .iter()
+                .find(|o| o.client_order_id == cloid)
+                .cloned()
+                .expect("pushed history order present")
         } else {
-            g.active.insert(cloid, info.clone());
-            info
+            g.active.insert(cloid.clone(), info);
+            g.index_oid(&acc, &oid, &cloid);
+            g.archive_if_terminal(&cloid)
+                .or_else(|| g.history.iter().find(|o| o.client_order_id == cloid).cloned())
+                .expect("inserted active order present")
         }
     }
 
@@ -286,19 +399,17 @@ impl OrderStore {
     /// Returns `None` if this fill was already applied; otherwise returns `Some((trade, updated_order))`.
     pub fn apply_trade_fill(&self, trade: TradeInfo) -> Option<(TradeInfo, Option<OrderInfo>)> {
         let mut g = self.inner.write().unwrap_or_else(|e| e.into_inner());
-        if !g.record_fill_seen(&trade) {
-            return None;
-        }
         let ts = if trade.timestamp > 0 {
             trade.timestamp
         } else {
             now_ms()
         };
-        g.last_fill_ts
-            .insert((trade.account_id.clone(), trade.symbol.clone()), ts);
 
         let cloid = if !trade.client_order_id.is_empty()
-            && g.active.contains_key(&trade.client_order_id)
+            && (g.active.contains_key(&trade.client_order_id)
+                || g.history
+                    .iter()
+                    .any(|o| o.client_order_id == trade.client_order_id))
         {
             Some(trade.client_order_id.clone())
         } else if !trade.order_id.is_empty() {
@@ -308,6 +419,26 @@ impl OrderStore {
         } else {
             None
         };
+
+        // WS out-of-order fill: arrived with order_id before oid_index was bound.
+        // Do NOT call record_fill_seen yet; buffer it for automatic replay on index_oid.
+        if cloid.is_none() && !trade.order_id.is_empty() {
+            if g.is_fill_seen(&trade) {
+                return None;
+            }
+            if !g.buffer_orphan_fill(trade.clone()) {
+                return None;
+            }
+            g.last_fill_ts
+                .insert((trade.account_id.clone(), trade.symbol.clone()), ts);
+            return Some((trade, None));
+        }
+
+        if !g.record_fill_seen(&trade) {
+            return None;
+        }
+        g.last_fill_ts
+            .insert((trade.account_id.clone(), trade.symbol.clone()), ts);
 
         let updated = if let Some(ref cloid) = cloid {
             if let Some(order) = g.active.get_mut(cloid) {
@@ -319,11 +450,17 @@ impl OrderStore {
                 let acc = order.account_id.clone();
                 g.index_oid(&acc, &oid, cloid);
                 g.archive_if_terminal(cloid)
+            } else if let Some(order) = g
+                .history
+                .iter_mut()
+                .find(|o| o.client_order_id == *cloid)
+            {
+                // Late partial fill after terminal archival: accumulate in-place without
+                // ever regressing the terminal status.
+                apply_late_fill_to_archived(order, trade.quantity, trade.price, ts);
+                Some(order.clone())
             } else {
-                g.history
-                    .iter()
-                    .find(|o| o.client_order_id == *cloid)
-                    .cloned()
+                None
             }
         } else {
             None

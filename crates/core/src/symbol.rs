@@ -42,6 +42,23 @@ pub fn normalize_base_symbol(symbol: &str) -> String {
     base
 }
 
+
+/// Canonical human-readable display name for a supported exchange ID.
+///
+/// Shared across backend logs, strategy guards, and cooldown status messages
+/// to avoid duplicated match tables.
+pub fn venue_display_name(exchange_id: &str) -> &str {
+    match exchange_id {
+        "hyperliquid" => "Hyperliquid",
+        "entropy" => "Entropy",
+        "lighter" => "Lighter",
+        "lighter_robinhood" => "RH Lighter",
+        "arcus" => "Arcus",
+        "ondoperps" => "Ondo Perps",
+        other => other,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

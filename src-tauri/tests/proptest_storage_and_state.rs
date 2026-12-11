@@ -3,6 +3,7 @@
 //! - I17: Concurrent strategy configuration writes never lose updates or corrupt SQLite state.
 
 use deun_core::account::LegRef;
+use deun_lib::bridge::WsLogDeduper;
 use deun_lib::storage::Storage;
 use deun_strategy::spread::config::{SpreadParams, StrategyInstance};
 use proptest::prelude::*;
@@ -174,5 +175,40 @@ proptest! {
         prop_assert!(storage.get_account(&acc_a_id).unwrap().is_none());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(128))]
+
+    /// WsLogDeduper suppresses consecutive identical states per account and always emits
+    /// on first observation or any state transition.
+    #[test]
+    fn prop_ws_log_deduper_suppresses_consecutive_and_emits_changes(
+        events in prop::collection::vec(
+            (
+                prop::sample::select(vec!["acc-1", "acc-2", "acc-3"]),
+                prop::sample::select(vec!["connected", "reconnecting", "degraded", "disconnected"]),
+                any::<bool>(),
+                prop::option::of(prop::sample::select(vec!["timeout", "eof", "429"])),
+            ),
+            1..80,
+        )
+    ) {
+        let mut deduper = WsLogDeduper::default();
+        let mut expected_last: std::collections::HashMap<&str, (&str, bool, Option<&str>)> =
+            std::collections::HashMap::new();
+
+        for (acc, status, degraded, err) in events {
+            let state = (status, degraded, err);
+            let emitted = deduper.should_log(acc, status, degraded, err);
+            let prev = expected_last.get(acc).copied();
+            if prev == Some(state) {
+                prop_assert!(!emitted, "consecutive identical state must be suppressed");
+            } else {
+                prop_assert!(emitted, "first event or state change must emit");
+                expected_last.insert(acc, state);
+            }
+        }
     }
 }

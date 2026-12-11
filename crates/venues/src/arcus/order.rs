@@ -4,7 +4,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use deun_core::precision::{align_down, align_price_for_side, align_up, to_decimal};
+use deun_core::precision::{align_price_for_side, align_price_for_taker, to_decimal};
 use deun_core::{
     Order, OrderInfo, OrderRequest, OrderStatus, RejectReason, TradeInfo, UNKNOWN_OID, VenueError,
     VenueResult,
@@ -54,23 +54,6 @@ pub fn tick_for_price(tiers: &[TickTier], price: f64) -> Option<f64> {
         }
     }
     None
-}
-
-pub fn align_price_decimal(price: f64, tick: f64, is_buy: bool, is_taker: bool) -> Decimal {
-    let p = to_decimal(price);
-    let t = to_decimal(tick);
-    if t <= Decimal::ZERO {
-        return p;
-    }
-    if is_taker {
-        if is_buy {
-            align_up(p, t)
-        } else {
-            align_down(p, t)
-        }
-    } else {
-        align_price_for_side(p, t, is_buy)
-    }
 }
 
 pub fn to_ticks_decimal(p: Decimal, tick_size: f64) -> Result<i64, String> {
@@ -250,7 +233,6 @@ pub(crate) struct MarketRow {
     pub tick_size: f64,
     pub step_size: f64,
     pub tick_tiers: Vec<TickTier>,
-    pub mark_price: f64,
 }
 
 fn parse_market_row(v: &Value, symbol: &str) -> Option<MarketRow> {
@@ -271,7 +253,6 @@ fn parse_market_row(v: &Value, symbol: &str) -> Option<MarketRow> {
         tick_size,
         step_size,
         tick_tiers: parse_tick_tiers(m),
-        mark_price: f64_from(&m["markPrice"]),
     })
 }
 
@@ -488,8 +469,16 @@ impl ArcusAdapter {
                 .ok_or_else(|| VenueError::invalid_params("无法下单：该标的无可用 tick 档位".to_string()))?;
             let exec_tick = tick_for_price(&market.tick_tiers, exec_px)
                 .ok_or_else(|| VenueError::invalid_params("无法下单：该标的无可用 tick 档位".to_string()))?;
-            let trigger_dec = align_price_decimal(trigger_px, trig_tick, side == 0, is_market);
-            let rounded_dec = align_price_decimal(exec_px, exec_tick, side == 0, is_market);
+            let trigger_dec = if is_market {
+                align_price_for_taker(to_decimal(trigger_px), to_decimal(trig_tick), side == 0)
+            } else {
+                align_price_for_side(to_decimal(trigger_px), to_decimal(trig_tick), side == 0)
+            };
+            let rounded_dec = if is_market {
+                align_price_for_taker(to_decimal(exec_px), to_decimal(exec_tick), side == 0)
+            } else {
+                align_price_for_side(to_decimal(exec_px), to_decimal(exec_tick), side == 0)
+            };
             let rounded = rounded_dec.to_f64().unwrap_or(0.0);
             if rounded <= 0.0 {
                 return Err(VenueError::invalid_params("归整后价格不大于 0，无法下单".to_string()));
@@ -575,15 +564,14 @@ impl ArcusAdapter {
         let tick = tick_for_price(&market.tick_tiers, price)
             .ok_or_else(|| VenueError::invalid_params("无法下单：该标的无可用 tick 档位".to_string()))?;
         let is_taker = matches!(req.order_type.as_str(), "ioc" | "market");
-        let rounded_dec = align_price_decimal(price, tick, side == 0, is_taker);
+        let rounded_dec = if is_taker {
+            align_price_for_taker(to_decimal(price), to_decimal(tick), side == 0)
+        } else {
+            align_price_for_side(to_decimal(price), to_decimal(tick), side == 0)
+        };
         let rounded = rounded_dec.to_f64().unwrap_or(0.0);
         if rounded <= 0.0 {
             return Err(VenueError::invalid_params("归整后价格不大于 0，无法下单".to_string()));
-        }
-        if market.mark_price > 0.0 && (rounded - market.mark_price).abs() / market.mark_price > 0.10 {
-            return Err(VenueError::invalid_params(
-                "归整后价格偏离标记价超过 10%，无法下单".to_string(),
-            ));
         }
         let p = to_ticks_decimal(rounded_dec, market.tick_size).map_err(VenueError::invalid_params)?;
         let q = to_quantums(req.quantity, market.step_size).map_err(VenueError::invalid_params)?;

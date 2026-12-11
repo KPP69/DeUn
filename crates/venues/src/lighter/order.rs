@@ -161,7 +161,6 @@ pub(crate) struct MarketPrecision {
     pub market_id: u64,
     pub size_decimals: u32,
     pub price_decimals: u32,
-    pub min_base_amount: f64,
 }
 
 fn parse_precision(v: &Value, symbol: &str) -> Option<MarketPrecision> {
@@ -190,7 +189,6 @@ fn parse_precision(v: &Value, symbol: &str) -> Option<MarketPrecision> {
             .get("price_decimals")
             .and_then(|n| n.as_u64())
             .unwrap_or(0) as u32,
-        min_base_amount: f64_from(&r["min_base_amount"]),
     })
 }
 
@@ -262,17 +260,6 @@ pub fn map_order_error(status: reqwest::StatusCode, body: &str) -> VenueError {
         }
         _ => VenueError::transport(format!("Lighter 接口返回 HTTP {status}")),
     }
-}
-
-pub(crate) fn check_min_base_amount(quantity: f64, min_base_amount: f64) -> VenueResult<()> {
-    if quantity < min_base_amount {
-        return Err(VenueError::rejected_with(
-            None,
-            RejectReason::MinNotional,
-            format!("下单数量低于最小值 {min_base_amount}"),
-        ));
-    }
-    Ok(())
 }
 
 impl LighterAdapter {
@@ -513,7 +500,6 @@ impl LighterAdapter {
             VenueError::invalid_params("client order id 无法转为 Lighter 订单号".to_string())
         })?;
         let precision = self.market_precision(&req.symbol).await?;
-        check_min_base_amount(req.quantity, precision.min_base_amount)?;
         let base_amount = sign::to_base_amount(req.quantity, precision.size_decimals)
             .map_err(VenueError::invalid_params)?;
 
@@ -1015,8 +1001,6 @@ mod tests {
             classify_lighter_error(Some(23000), "some message"),
             RejectReason::Unknown
         );
-        // Local min_base_amount pre-check -> MinNotional.
-        let min_err = check_min_base_amount(0.001, 0.01).unwrap_err();
-        assert_eq!(min_err.reject_reason(), Some(RejectReason::MinNotional));
+
     }
 }

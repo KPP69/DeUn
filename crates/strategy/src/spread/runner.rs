@@ -76,8 +76,7 @@ pub fn real_filled_qty(ord: &OrderInfo) -> f64 {
 /// position verification before assuming zero fill.
 pub fn is_pre_send_error(err: &ExecutionError) -> bool {
     match err {
-        ExecutionError::CircuitBreakerOpen { .. }
-        | ExecutionError::Validation(_)
+        ExecutionError::Validation(_)
         | ExecutionError::DuplicateClientOrderId(_)
         | ExecutionError::AccountNotConnected(_) => true,
         ExecutionError::Venue(v) => v.pre_send(),

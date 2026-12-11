@@ -6,10 +6,9 @@
 //! - Duplicate `cloid` and `Unresolved` guards
 //! - Strict [`VenueError::pre_send`] vs `UnknownOutcome` classification
 //! - Cancel-then-query verification
-//! - Consecutive failure circuit breaker (never blocking `reduce_only` closes)
 
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use deun_core::precision::{align_down, align_price_for_order_type, align_up, to_decimal};
 use deun_core::{OrderInfo, OrderRequest, OrderStatus, RejectReason, VenueError};
@@ -17,7 +16,6 @@ use deun_market_data::MarketCatalog;
 use deun_venues::common::now_ms;
 use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive;
-use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast;
 
 use crate::accounts::AccountManager;
@@ -25,17 +23,9 @@ use crate::orders::OrderStore;
 use crate::reconcile::{ReconcileEngine, ReconcileOutcome};
 use crate::{ExecutionEvent, ExecutionEventTx};
 
-/// Default consecutive failure threshold before the circuit breaker trips.
-pub const DEFAULT_CIRCUIT_BREAKER_THRESHOLD: u32 = 5;
-
 /// Execution gateway error with clear pre-send vs unresolved semantics.
 #[derive(Debug, thiserror::Error)]
 pub enum ExecutionError {
-    #[error("执行熔断已触发（连续失败 {consecutive_failures} 次）：{}", last_error.as_deref().unwrap_or("请检查账户与网络后手动重置"))]
-    CircuitBreakerOpen {
-        consecutive_failures: u32,
-        last_error: Option<String>,
-    },
     #[error("下单参数校验失败：{0}")]
     Validation(String),
     #[error("重复的 client_order_id：{0}")]
@@ -55,8 +45,7 @@ impl ExecutionError {
         match self {
             Self::Venue(v) => v.reject_reason(),
             Self::Validation(_) => Some(RejectReason::InvalidParams),
-            Self::CircuitBreakerOpen { .. }
-            | Self::DuplicateClientOrderId(_)
+            Self::DuplicateClientOrderId(_)
             | Self::AccountNotConnected(_)
             | Self::Unresolved { .. } => None,
         }
@@ -68,70 +57,6 @@ impl ExecutionError {
     }
 }
 
-/// Snapshot of the consecutive-failure circuit breaker.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct CircuitBreakerStatus {
-    pub tripped: bool,
-    pub consecutive_failures: u32,
-    pub threshold: u32,
-    pub tripped_at: Option<i64>,
-    pub last_error: Option<String>,
-}
-
-struct CircuitBreaker {
-    threshold: u32,
-    consecutive_failures: u32,
-    tripped: bool,
-    tripped_at: Option<i64>,
-    last_error: Option<String>,
-}
-
-impl CircuitBreaker {
-    fn new(threshold: u32) -> Self {
-        Self {
-            threshold: threshold.max(1),
-            consecutive_failures: 0,
-            tripped: false,
-            tripped_at: None,
-            last_error: None,
-        }
-    }
-
-    fn record_success(&mut self) {
-        self.consecutive_failures = 0;
-        if !self.tripped {
-            self.last_error = None;
-        }
-    }
-
-    fn record_failure(&mut self, err: String) {
-        self.consecutive_failures = self.consecutive_failures.saturating_add(1);
-        self.last_error = Some(err);
-        if self.consecutive_failures >= self.threshold && !self.tripped {
-            self.tripped = true;
-            self.tripped_at = Some(now_ms());
-        }
-    }
-
-    fn reset(&mut self) {
-        self.consecutive_failures = 0;
-        self.tripped = false;
-        self.tripped_at = None;
-        self.last_error = None;
-    }
-
-    fn status(&self) -> CircuitBreakerStatus {
-        CircuitBreakerStatus {
-            tripped: self.tripped,
-            consecutive_failures: self.consecutive_failures,
-            threshold: self.threshold,
-            tripped_at: self.tripped_at,
-            last_error: self.last_error.clone(),
-        }
-    }
-}
-
 /// Single write gateway for manual UI orders and strategy engines.
 pub struct ExecutionEngine {
     accounts: Arc<AccountManager>,
@@ -139,7 +64,6 @@ pub struct ExecutionEngine {
     catalog: Arc<MarketCatalog>,
     reconcile: Arc<ReconcileEngine>,
     events_tx: ExecutionEventTx,
-    breaker: Mutex<CircuitBreaker>,
     cloid_seq: AtomicU64,
 }
 
@@ -151,31 +75,12 @@ impl ExecutionEngine {
         reconcile: Arc<ReconcileEngine>,
         events_tx: ExecutionEventTx,
     ) -> Self {
-        Self::with_circuit_breaker_threshold(
-            accounts,
-            orders,
-            catalog,
-            reconcile,
-            events_tx,
-            DEFAULT_CIRCUIT_BREAKER_THRESHOLD,
-        )
-    }
-
-    pub fn with_circuit_breaker_threshold(
-        accounts: Arc<AccountManager>,
-        orders: Arc<OrderStore>,
-        catalog: Arc<MarketCatalog>,
-        reconcile: Arc<ReconcileEngine>,
-        events_tx: ExecutionEventTx,
-        threshold: u32,
-    ) -> Self {
         Self {
             accounts,
             orders,
             catalog,
             reconcile,
             events_tx,
-            breaker: Mutex::new(CircuitBreaker::new(threshold)),
             cloid_seq: AtomicU64::new(1),
         }
     }
@@ -196,20 +101,6 @@ impl ExecutionEngine {
         Arc::clone(&self.reconcile)
     }
 
-    pub fn circuit_breaker_status(&self) -> CircuitBreakerStatus {
-        self.breaker
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .status()
-    }
-
-    pub fn reset_circuit_breaker(&self) {
-        self.breaker
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .reset();
-    }
-
     /// Place an order through the unified write gateway.
     ///
     /// `origin` identifies the caller (e.g. `"manual"` or `"strategy:<id>"`).
@@ -218,18 +109,7 @@ impl ExecutionEngine {
         mut req: OrderRequest,
         origin: &str,
     ) -> Result<OrderInfo, ExecutionError> {
-        // 1. Circuit breaker check (never blocks reduce_only risk-reduction orders).
-        if !req.reduce_only {
-            let st = self.circuit_breaker_status();
-            if st.tripped {
-                return Err(ExecutionError::CircuitBreakerOpen {
-                    consecutive_failures: st.consecutive_failures,
-                    last_error: st.last_error,
-                });
-            }
-        }
-
-        // 2. Basic request validation.
+        // 1. Basic request validation.
         let side_lower = req.side.trim().to_ascii_lowercase();
         let is_buy = match side_lower.as_str() {
             "buy" => true,
@@ -331,10 +211,6 @@ impl ExecutionEngine {
         let account_id = req.account_id.clone();
         match venue.place_order(req).await {
             Ok(wire_order) => {
-                self.breaker
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .record_success();
                 let merged = self.orders.upsert_from_venue_order(&wire_order);
                 let _ = self
                     .events_tx
@@ -349,10 +225,6 @@ impl ExecutionEngine {
                     }
                     _ => OrderStatus::Failed,
                 };
-                self.breaker
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .record_failure(err.to_string());
                 if let Ok(updated) =
                     self.orders
                         .transition(&cloid, target, Some(err.to_string()), now_ms())
@@ -364,10 +236,6 @@ impl ExecutionEngine {
             Err(err) => {
                 // UnknownOutcome / Transport: NEVER assume filled or failed.
                 let reason = err.to_string();
-                self.breaker
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .record_failure(reason.clone());
                 if let Ok(unresolved) = self.orders.transition(
                     &cloid,
                     OrderStatus::Unresolved,
@@ -386,12 +254,6 @@ impl ExecutionEngine {
                     .await
                 {
                     ReconcileOutcome::Resolved(info) => {
-                        if !matches!(info.status, OrderStatus::Rejected | OrderStatus::Failed) {
-                            self.breaker
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner())
-                                .record_success();
-                        }
                         self.accounts.wake_sync(&account_id);
                         Ok(*info)
                     }
@@ -435,12 +297,7 @@ impl ExecutionEngine {
 
         let cancel_res = venue.cancel_order(account_id, &oid, symbol).await;
         match cancel_res {
-            Ok(()) => {
-                self.breaker
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .record_success();
-            }
+            Ok(()) => {}
             Err(err) if err.pre_send() => {
                 // Order may already have filled/canceled right before cancel arrived; verify once.
                 if let ReconcileOutcome::Resolved(info) =
@@ -751,20 +608,6 @@ impl ExecutionEngine {
             }
         }
 
-        if !req.reduce_only
-            && let Some(min_notional) = ins.min_notional
-            && min_notional > 0.0
-            && let Some(px) = req.price.or(req.trigger_px)
-        {
-            let notional = req.quantity * px;
-            if notional + 1e-9 < min_notional {
-                return Err(ExecutionError::Validation(format!(
-                    "名义价值 {:.2} USD 低于最小下单额 {:.2} USD",
-                    notional, min_notional
-                )));
-            }
-        }
-
         Ok(())
     }
 
@@ -942,7 +785,6 @@ mod tests {
 
     async fn setup_engine(
         venue: Arc<MockVenue>,
-        threshold: u32,
     ) -> (ExecutionEngine, Arc<MarketCatalog>, Arc<AccountManager>) {
         let (tx, _rx) = broadcast::channel(64);
         let orders = Arc::new(OrderStore::new());
@@ -974,13 +816,12 @@ mod tests {
             ReconcileEngine::new(Arc::clone(&accounts), Arc::clone(&orders), tx.clone())
                 .with_poll_steps(vec![0, 0]),
         );
-        let engine = ExecutionEngine::with_circuit_breaker_threshold(
+        let engine = ExecutionEngine::new(
             Arc::clone(&accounts),
             orders,
             Arc::clone(&catalog),
             reconcile,
             tx,
-            threshold,
         );
         (engine, catalog, accounts)
     }
@@ -1009,7 +850,7 @@ mod tests {
             "hyperliquid",
             PlaceBehavior::AcceptOpen("oid-1".into()),
         ));
-        let (engine, _, _) = setup_engine(Arc::clone(&venue), 5).await;
+        let (engine, _, _) = setup_engine(Arc::clone(&venue)).await;
 
         let info = engine
             .place_order(base_req(Some("cloid-1")), "manual")
@@ -1030,14 +871,13 @@ mod tests {
             "hyperliquid",
             PlaceBehavior::UnknownTimeoutThenResolve(OrderStatus::Filled),
         ));
-        let (engine, _, _) = setup_engine(Arc::clone(&venue), 5).await;
+        let (engine, _, _) = setup_engine(Arc::clone(&venue)).await;
 
         let info = engine
             .place_order(base_req(Some("cloid-timeout")), "strategy:1")
             .await
             .expect("should recover via reconcile");
         assert_eq!(info.status, OrderStatus::Filled);
-        assert_eq!(engine.circuit_breaker_status().consecutive_failures, 0);
     }
 
     #[tokio::test]
@@ -1046,7 +886,7 @@ mod tests {
             "hyperliquid",
             PlaceBehavior::UnknownTimeoutStillUnknown,
         ));
-        let (engine, _, _) = setup_engine(Arc::clone(&venue), 5).await;
+        let (engine, _, _) = setup_engine(Arc::clone(&venue)).await;
 
         let err = engine
             .place_order(base_req(Some("cloid-stuck")), "manual")
@@ -1063,7 +903,7 @@ mod tests {
             PlaceBehavior::AcceptOpen("oid-race".into()),
         ));
         *venue.cancel_final_status.lock().await = OrderStatus::Filled;
-        let (engine, _, _) = setup_engine(Arc::clone(&venue), 5).await;
+        let (engine, _, _) = setup_engine(Arc::clone(&venue)).await;
 
         engine
             .place_order(base_req(Some("cloid-race")), "manual")
@@ -1077,31 +917,24 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn circuit_breaker_trips_but_never_blocks_reduce_only() {
+    async fn repeated_failures_never_globally_block_subsequent_orders() {
         let venue = Arc::new(MockVenue::new(
             "hyperliquid",
             PlaceBehavior::Reject("insufficient margin".into()),
         ));
-        let (engine, _, _) = setup_engine(Arc::clone(&venue), 2).await;
+        let (engine, _, _) = setup_engine(Arc::clone(&venue)).await;
 
-        assert!(engine.place_order(base_req(None), "manual").await.is_err());
-        assert!(engine.place_order(base_req(None), "manual").await.is_err());
-        assert!(engine.circuit_breaker_status().tripped);
+        for _ in 0..8 {
+            assert!(engine.place_order(base_req(None), "manual").await.is_err());
+        }
 
-        // Normal open order must be blocked.
-        let blocked = engine.place_order(base_req(None), "manual").await;
-        assert!(matches!(blocked, Err(ExecutionError::CircuitBreakerOpen { .. })));
-
-        // Switch venue to accept and verify reduce_only bypasses the tripped breaker.
-        *venue.behavior.lock().await = PlaceBehavior::AcceptOpen("oid-close".into());
-        let mut close_req = base_req(None);
-        close_req.side = "sell".to_string();
-        close_req.reduce_only = true;
-        let closed = engine
-            .place_order(close_req, "manual")
+        // ExecutionEngine is pure protocol pass-through: once venue accepts, orders proceed.
+        *venue.behavior.lock().await = PlaceBehavior::AcceptOpen("oid-ok".into());
+        let accepted = engine
+            .place_order(base_req(None), "manual")
             .await
-            .expect("reduce_only must never be blocked by circuit breaker");
-        assert_eq!(closed.status, OrderStatus::Open);
+            .expect("execution layer must not globally block after prior failures");
+        assert_eq!(accepted.status, OrderStatus::Open);
     }
 
     #[tokio::test]
@@ -1131,7 +964,7 @@ mod tests {
             unrealized_pnl: -25.0,
         }]);
 
-        let (engine, _, accounts) = setup_engine(Arc::clone(&venue_a), 5).await;
+        let (engine, _, accounts) = setup_engine(Arc::clone(&venue_a)).await;
         accounts
             .register_venue("acc-2".into(), "lighter".into(), Arc::clone(&venue_b) as Arc<dyn PrivateVenue>, false)
             .await

@@ -27,7 +27,7 @@ pub use market::{
 };
 pub use order::{Order, OrderInfo, OrderStatus, TradeInfo};
 pub use request::{OrderRequest, PlaceOrderInput};
-pub use symbol::normalize_base_symbol;
+pub use symbol::{normalize_base_symbol, venue_display_name};
 pub use venue::{PrivateVenue, PublicVenue, StreamPlan, VenueMeta};
 pub use venue_capabilities::{
     CredentialField, CredentialKind, NumberViolation, VenueCapabilities, VenueSchema,

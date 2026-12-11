@@ -16,12 +16,12 @@ use crate::state::{AppState, venue_display_name, ws_status_zh};
 /// Per-account deduplication cache for `ExecutionEvent::ConnectionStateChanged`
 /// console logs so repeated identical frames never spam the console drawer.
 #[derive(Default)]
-pub(crate) struct WsLogDeduper {
+pub struct WsLogDeduper {
     last: HashMap<String, (String, bool, Option<String>)>,
 }
 
 impl WsLogDeduper {
-    pub(crate) fn should_log(
+    pub fn should_log(
         &mut self,
         account_id: &str,
         status: &str,
@@ -46,31 +46,43 @@ pub fn spawn_bridges(app: AppHandle, state: Arc<AppState>) {
     // 1. Periodic order reconciliation every 30s.
     drop(state.reconcile.spawn_periodic(Duration::from_secs(30)));
 
-    // 2. MarketEvent bridge -> market://book & catalog://updated
+    // 2. MarketEvent bridge -> market://book (100ms dirty-set coalesced) & catalog://updated
     {
         let mut rx = state.catalog.subscribe();
         let app = app.clone();
         let state = Arc::clone(&state);
         tokio::spawn(async move {
+            let mut dirty_books: HashMap<(String, String), deun_core::OrderBook> = HashMap::new();
+            let mut flush_tick = tokio::time::interval(Duration::from_millis(100));
+            flush_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
-                match rx.recv().await {
-                    Ok(MarketEvent::OrderBookUpdated { book, .. }) => {
-                        let _ = app.emit("market://book", &book);
+                tokio::select! {
+                    res = rx.recv() => {
+                        match res {
+                            Ok(MarketEvent::OrderBookUpdated { exchange_id, symbol, book }) => {
+                                dirty_books.insert((exchange_id, symbol), book);
+                            }
+                            Ok(MarketEvent::CatalogRefreshed { exchange_id, .. }) => {
+                                let exported = state.catalog.export_instruments(Some(&exchange_id));
+                                state.storage.save_instruments(&exported);
+                                let _ = app.emit("catalog://updated", ());
+                            }
+                            Ok(MarketEvent::StreamReconnected { exchange_id, .. }) => {
+                                state.push_log(
+                                    "info",
+                                    "行情",
+                                    format!("{} 行情 WS 已重连", venue_display_name(&exchange_id)),
+                                );
+                            }
+                            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                            Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                        }
                     }
-                    Ok(MarketEvent::CatalogRefreshed { exchange_id, .. }) => {
-                        let exported = state.catalog.export_instruments(Some(&exchange_id));
-                        state.storage.save_instruments(&exported);
-                        let _ = app.emit("catalog://updated", ());
+                    _ = flush_tick.tick() => {
+                        for (_, book) in dirty_books.drain() {
+                            let _ = app.emit("market://book", &book);
+                        }
                     }
-                    Ok(MarketEvent::StreamReconnected { exchange_id, .. }) => {
-                        state.push_log(
-                            "info",
-                            "行情",
-                            format!("{} 行情 WS 已重连", venue_display_name(&exchange_id)),
-                        );
-                    }
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                 }
             }
         });

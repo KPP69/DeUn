@@ -15,7 +15,7 @@ pub mod orders;
 pub mod reconcile;
 
 pub use accounts::AccountManager;
-pub use engine::{CircuitBreakerStatus, ExecutionEngine, ExecutionError};
+pub use engine::{ExecutionEngine, ExecutionError};
 pub use orders::{OrderSnapshot, OrderStore};
 pub use reconcile::{
     DualLegPositionCheck, POST_FILL_GRACE_MS, RECONCILE_POLL_STEPS_MS, ReconcileEngine,

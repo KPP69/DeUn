@@ -206,11 +206,16 @@ proptest! {
         is_taker in any::<bool>(),
         drift_secs in -3600i64..=3600i64,
     ) {
-        use deun_venues::arcus::order::{align_price_decimal, to_ticks_decimal};
+        use deun_core::precision::{align_price_for_side, align_price_for_taker, to_decimal};
+        use deun_venues::arcus::order::to_ticks_decimal;
         use deun_venues::arcus::sign::{compute_http_date_offset_ns, good_til_us, now_ns};
 
         let tick = 0.01;
-        let aligned = align_price_decimal(price, tick, is_buy, is_taker);
+        let aligned = if is_taker {
+            align_price_for_taker(to_decimal(price), to_decimal(tick), is_buy)
+        } else {
+            align_price_for_side(to_decimal(price), to_decimal(tick), is_buy)
+        };
         let ticks = to_ticks_decimal(aligned, tick).expect("aligned price must convert to ticks");
         prop_assert!(ticks > 0);
 
@@ -243,5 +248,92 @@ proptest! {
         let ok_key = "22".repeat(40);
         let signer = LighterSigner::new(chain_id, api_key_index, account_index, &ok_key);
         prop_assert!(signer.is_ok());
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(128))]
+
+    /// I6: Under arbitrary random `on_connect` / `on_frame` / `on_disconnect` sequences,
+    /// `degraded` is strictly `false` right after a non-timed-out `on_frame` and strictly
+    /// `true` right after `on_disconnect`.
+    #[test]
+    fn prop_i6_account_ws_random_sequence_degraded_invariants(
+        ops in prop::collection::vec(0u8..=2u8, 1..=32),
+        step_ms in 10u64..=500u64,
+    ) {
+        let mut st = AccountWsState::new(Duration::from_secs(30), Duration::from_secs(90));
+        let mut now = Instant::now();
+        for op in ops {
+            now += Duration::from_millis(step_ms);
+            match op {
+                0 => {
+                    st.on_connect(now);
+                }
+                1 => {
+                    st.on_frame(now);
+                    prop_assert!(!st.degraded, "on_frame must clear degraded flag");
+                    prop_assert!(!st.is_degraded_at(now));
+                }
+                _ => {
+                    st.on_disconnect();
+                    prop_assert!(st.degraded, "on_disconnect must set degraded flag");
+                    prop_assert!(st.is_degraded_at(now));
+                }
+            }
+        }
+    }
+
+    /// I6: All 4 venue `RejectReason` classifiers never panic on arbitrary strings/codes,
+    /// never misclassify generic `"exceed"` messages as `SymbolRestricted`, and never
+    /// misclassify Lighter `23000` as `RateLimited`.
+    #[test]
+    fn prop_i6_reject_reason_classifiers_conservative_and_panic_free(
+        raw in ".*",
+        code in prop::option::of(any::<i64>()),
+        prefix in "[a-zA-Z0-9 _-]{0,16}",
+        suffix in "[a-zA-Z0-9 _-]{0,16}",
+    ) {
+        use deun_core::RejectReason;
+        use deun_venues::arcus::order::classify_arcus_error;
+        use deun_venues::hyperliquid::order::classify_hl_error;
+        use deun_venues::lighter::order::classify_lighter_error;
+        use deun_venues::ondoperps::order::classify_ondo_error;
+
+        let _ = classify_hl_error(&raw);
+        let _ = classify_lighter_error(code, &raw);
+        let _ = classify_arcus_error(&raw, &raw);
+        let _ = classify_ondo_error(Some(&raw), &raw);
+
+        // Generic "exceed" without any allowlisted official phrase must NOT map to SymbolRestricted.
+        let benign = format!("{prefix} exceed {suffix}");
+        let low = benign.to_ascii_lowercase();
+        let has_hl_whitelist = low.contains("oracle")
+            || low.contains("open interest")
+            || low.contains("openinterestcap")
+            || low.contains("exceed margin tier limit")
+            || low.contains("perpmaxposition")
+            || low.contains("badtriggerpx");
+        if !has_hl_whitelist {
+            prop_assert_ne!(classify_hl_error(&benign), RejectReason::SymbolRestricted);
+        }
+        let has_lighter_whitelist = low.contains("order book is frozen")
+            || low.contains("too far from the index price")
+            || low.contains("price protection")
+            || low.contains("open interest");
+        if !has_lighter_whitelist {
+            prop_assert_ne!(classify_lighter_error(None, &benign), RejectReason::SymbolRestricted);
+        }
+        if !benign.contains("FILL_WILL_EXCEED_TRADING_BOUND") {
+            prop_assert_ne!(classify_arcus_error("", &benign), RejectReason::SymbolRestricted);
+        }
+        prop_assert_ne!(classify_ondo_error(None, &benign), RejectReason::SymbolRestricted);
+
+        // Lighter 23000 must NEVER be classified as RateLimited unless the message itself says rate limit.
+        let safe_msg = "ok transaction envelope";
+        prop_assert_ne!(
+            classify_lighter_error(Some(23000), safe_msg),
+            RejectReason::RateLimited
+        );
     }
 }

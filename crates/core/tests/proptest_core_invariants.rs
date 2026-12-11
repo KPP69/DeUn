@@ -270,3 +270,40 @@ proptest! {
         prop_assert!(book.is_empty());
     }
 }
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(256))]
+
+    /// I1: `lcm_decimal` never panics on arbitrary positive Decimals — including large
+    /// coprime values whose integer LCM lies in `[2^96, 2^127)` — and when it returns
+    /// `Some(lcm)`, `lcm` is an exact multiple of both inputs.
+    #[test]
+    fn prop_i1_lcm_decimal_large_coprime_never_panics(
+        a_mant in 1i128..=79_228_162_514_264_337_593_543_950_335i128,
+        b_mant in 1i128..=79_228_162_514_264_337_593_543_950_335i128,
+        scale_a in 0u32..=12u32,
+        scale_b in 0u32..=12u32,
+    ) {
+        let Some(a) = Decimal::try_from_i128_with_scale(a_mant, scale_a).ok() else {
+            return Ok(());
+        };
+        let Some(b) = Decimal::try_from_i128_with_scale(b_mant, scale_b).ok() else {
+            return Ok(());
+        };
+        if let Some(lcm) = lcm_decimal(a, b) {
+            prop_assert!(lcm > Decimal::ZERO);
+            prop_assert!(is_aligned(lcm, a));
+            prop_assert!(is_aligned(lcm, b));
+        }
+    }
+}
+
+#[test]
+fn lcm_decimal_product_between_2_96_and_2_127_returns_none_without_panic() {
+    // 2^50 - 1 = 1_125_899_906_842_623 and 2^50 - 3 = 1_125_899_906_842_621 are coprime
+    // (their difference is 2 and both are odd). Their product is ~2^100, which fits in
+    // i128 (< 2^127) but exceeds rust_decimal's 96-bit mantissa (2^96 - 1).
+    let a = Decimal::from(1_125_899_906_842_623i64);
+    let b = Decimal::from(1_125_899_906_842_621i64);
+    assert_eq!(lcm_decimal(a, b), None);
+}

@@ -108,7 +108,9 @@ pub fn lcm_decimal(a: Decimal, b: Decimal) -> Option<Decimal> {
     }
     let lcm_int = (ia / g).checked_mul(ib)?;
     let lcm_i128 = i128::try_from(lcm_int).ok()?;
-    Some(Decimal::from_i128_with_scale(lcm_i128, scale).normalize())
+    Decimal::try_from_i128_with_scale(lcm_i128, scale)
+        .ok()
+        .map(|d| d.normalize())
 }
 
 /// Align `qty` down to an exact multiple of `lcm(step_a, step_b)` in `Decimal`

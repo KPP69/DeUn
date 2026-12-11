@@ -187,24 +187,13 @@ impl SpreadCooldownGuard {
         now_ms: i64,
     ) -> Option<String> {
         let g = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        fn venue_label(ex: &str) -> &str {
-            match ex {
-                "hyperliquid" => "Hyperliquid",
-                "entropy" => "Entropy",
-                "lighter" => "Lighter",
-                "lighter_robinhood" => "RH Lighter",
-                "arcus" => "Arcus",
-                "ondoperps" => "Ondo Perps",
-                other => other,
-            }
-        }
         for ex in [exchange_a, exchange_b] {
             if let Some(&until) = g.exchange_until.get(ex)
                 && until > now_ms
             {
                 return Some(format!(
                     "{} 限频暂停中（剩余 {:.1}s）",
-                    venue_label(ex),
+                    deun_core::venue_display_name(ex),
                     (until - now_ms) as f64 / 1000.0
                 ));
             }
@@ -215,7 +204,7 @@ impl SpreadCooldownGuard {
             {
                 return Some(format!(
                     "{leg_label}（{}）保证金不足暂停中（剩余 {:.1}s）",
-                    venue_label(ex),
+                    deun_core::venue_display_name(ex),
                     (until - now_ms) as f64 / 1000.0
                 ));
             }

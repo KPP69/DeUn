@@ -23,18 +23,7 @@ use crate::storage::Storage;
 const MAX_LOGS: usize = 200;
 const MAX_FILLS: usize = 500;
 
-/// Map internal lowercase `exchange_id` to its canonical display name.
-pub fn venue_display_name(exchange_id: &str) -> &'static str {
-    match exchange_id {
-        "hyperliquid" => "Hyperliquid",
-        "entropy" => "Entropy",
-        "lighter" => "Lighter",
-        "lighter_robinhood" => "RH Lighter",
-        "arcus" => "Arcus",
-        "ondoperps" => "Ondo Perps",
-        _ => "未知交易所",
-    }
-}
+pub use deun_core::venue_display_name;
 
 /// Map internal account WS connection status words to concise Chinese labels.
 pub fn ws_status_zh(status: &str) -> &'static str {

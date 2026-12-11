@@ -274,8 +274,7 @@ pub struct RealtimeEngine {
     catalog: Arc<MarketCatalog>,
     events_tx: MarketEventTx,
     registry: Mutex<StreamRegistry>,
-    books: RwLock<HashMap<StreamKey, OrderBook>>,
-    last_update: RwLock<HashMap<StreamKey, i64>>,
+    books: RwLock<HashMap<StreamKey, (Arc<OrderBook>, i64)>>,
     exchange_alive: Mutex<HashMap<String, Arc<AtomicI64>>>,
     dropped_exchanges: Mutex<HashSet<String>>,
     first_frame_notify: Mutex<HashMap<StreamKey, Arc<Notify>>>,
@@ -290,7 +289,6 @@ impl RealtimeEngine {
             events_tx,
             registry: Mutex::new(StreamRegistry::default()),
             books: RwLock::new(HashMap::new()),
-            last_update: RwLock::new(HashMap::new()),
             exchange_alive: Mutex::new(HashMap::new()),
             dropped_exchanges: Mutex::new(HashSet::new()),
             first_frame_notify: Mutex::new(HashMap::new()),
@@ -498,13 +496,18 @@ impl RealtimeEngine {
         }
     }
 
-    /// Latest cached L2 order book for `(exchange_id, symbol)`.
-    pub fn get_book(&self, key: &StreamKey) -> Option<OrderBook> {
+    /// Zero-deep-copy handle to the latest cached L2 order book for `(exchange_id, symbol)`.
+    pub fn get_book_arc(&self, key: &StreamKey) -> Option<Arc<OrderBook>> {
         self.books
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .get(key)
-            .cloned()
+            .map(|(b, _)| Arc::clone(b))
+    }
+
+    /// Latest cached L2 order book for `(exchange_id, symbol)`.
+    pub fn get_book(&self, key: &StreamKey) -> Option<OrderBook> {
+        self.get_book_arc(key).map(|b| (*b).clone())
     }
 
     /// Snapshot of all currently cached L2 order books.
@@ -513,17 +516,17 @@ impl RealtimeEngine {
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .values()
-            .cloned()
+            .map(|(b, _)| (**b).clone())
             .collect()
     }
 
     /// Timestamp of the last received book update for `key`.
     pub fn last_update_at(&self, key: &StreamKey) -> Option<i64> {
-        self.last_update
+        self.books
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .get(key)
-            .copied()
+            .map(|(_, ts)| *ts)
     }
 
     /// Effective freshness timestamp for `key`: `max(book.ts, last_ws_frame_at)`.
@@ -597,18 +600,12 @@ impl RealtimeEngine {
     }
 
     pub fn clear_stream_state(&self, key: &StreamKey) {
-        if let Ok(mut m) = self.last_update.write() {
-            m.remove(key);
-        }
         if let Ok(mut b) = self.books.write() {
             b.remove(key);
         }
     }
 
     pub fn clear_exchange_state(&self, exchange_id: &str) {
-        if let Ok(mut m) = self.last_update.write() {
-            m.retain(|(ex, _), _| ex != exchange_id);
-        }
         if let Ok(mut b) = self.books.write() {
             b.retain(|(ex, _), _| ex != exchange_id);
         }
@@ -639,23 +636,34 @@ impl RealtimeEngine {
         let ts = now_ms();
         let bid = book.bids.first().map(|l| l.0);
         let ask = book.asks.first().map(|l| l.0);
-        if let Ok(mut b) = self.books.write() {
-            b.insert(key.clone(), book.clone());
+        let book_arc = Arc::new(book);
+        let bbo_changed = if let Ok(mut b) = self.books.write() {
+            let prev_bbo = b.get(key).map(|(prev, _)| {
+                (
+                    prev.bids.first().map(|l| l.0),
+                    prev.asks.first().map(|l| l.0),
+                )
+            });
+            b.insert(key.clone(), (Arc::clone(&book_arc), ts));
+            prev_bbo != Some((bid, ask))
+        } else {
+            true
+        };
+        if bbo_changed {
+            self.catalog.apply_bbo(&key.0, &key.1, bid, ask);
         }
-        if let Ok(mut m) = self.last_update.write() {
-            m.insert(key.clone(), ts);
-        }
-        self.catalog.apply_bbo(&key.0, &key.1, bid, ask);
         if let Ok(mut map) = self.first_frame_notify.lock()
             && let Some(n) = map.remove(key)
         {
             n.notify_waiters();
         }
-        let _ = self.events_tx.send(MarketEvent::OrderBookUpdated {
-            exchange_id: key.0.clone(),
-            symbol: key.1.clone(),
-            book,
-        });
+        if self.events_tx.receiver_count() > 0 {
+            let _ = self.events_tx.send(MarketEvent::OrderBookUpdated {
+                exchange_id: key.0.clone(),
+                symbol: key.1.clone(),
+                book: (*book_arc).clone(),
+            });
+        }
     }
 
     fn handle_frame_value(
