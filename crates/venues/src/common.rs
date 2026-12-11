@@ -397,6 +397,29 @@ pub fn valid_evm_address(creds: &Value, key: &str, label: &str) -> Result<String
     Ok(raw.to_lowercase())
 }
 
+/// Parse an optional JSON number or numeric string as finite `f64`.
+pub fn opt_f64(v: &Value) -> Option<f64> {
+    let x = match v {
+        Value::Number(n) => n.as_f64(),
+        Value::String(s) => s.trim().parse::<f64>().ok(),
+        _ => None,
+    }?;
+    x.is_finite().then_some(x)
+}
+
+/// Extract a finite `f64` field from a JSON object.
+pub fn num_field(v: &Value, key: &str) -> Option<f64> {
+    v.get(key).and_then(opt_f64)
+}
+
+/// Extract a non-empty `&str` field from a JSON object.
+pub fn str_field<'a>(v: &'a Value, key: &str) -> Option<&'a str> {
+    v.get(key)
+        .and_then(|s| s.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

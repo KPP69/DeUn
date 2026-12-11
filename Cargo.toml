@@ -15,8 +15,11 @@ deun-core = { path = "crates/core" }
 async-trait = "0.1"
 base64 = "0.22"
 futures-util = "0.3"
+goldilocks-crypto = "=0.1.2"
 hex = "0.4"
 k256 = { version = "0.13", features = ["ecdsa"] }
+num-bigint = "0.4"
+poseidon-hash = "=0.1.4"
 rand = "0.8"
 reqwest = { version = "0.12", default-features = false, features = ["json", "http2", "rustls-tls-webpki-roots-no-provider"] }
 rust_decimal = "1"
@@ -30,6 +33,7 @@ tokio-rustls = "0.26"
 tokio-tungstenite = { version = "0.26", features = ["rustls-tls-webpki-roots"] }
 tracing = "0.1"
 webpki-roots = "0.26"
+zeroize = "1"
 
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }

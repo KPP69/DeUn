@@ -12,8 +12,11 @@ deun-core.workspace = true
 async-trait.workspace = true
 base64.workspace = true
 futures-util.workspace = true
+goldilocks-crypto.workspace = true
 hex.workspace = true
 k256.workspace = true
+num-bigint.workspace = true
+poseidon-hash.workspace = true
 rand.workspace = true
 reqwest.workspace = true
 rust_decimal.workspace = true
@@ -26,6 +29,7 @@ tokio-rustls.workspace = true
 tokio-tungstenite.workspace = true
 tracing.workspace = true
 webpki-roots.workspace = true
+zeroize.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 winreg = "0.52"
