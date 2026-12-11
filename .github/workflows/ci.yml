@@ -1,0 +1,88 @@
+name: CI & Windows Portable Build
+
+on:
+  workflow_dispatch:
+  push:
+    branches: ["01", "main"]
+  pull_request:
+
+jobs:
+  check-linux:
+    name: Linux Check (Frontend + Rust Workspace)
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - uses: swatinem/rust-cache@v2
+
+      - name: Install Tauri v2 system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            libappindicator3-dev \
+            librsvg2-dev \
+            patchelf \
+            libsoup-3.0-dev
+
+      - name: Install frontend dependencies
+        run: npm ci --no-audit --no-fund
+
+      - name: Frontend TypeScript & Vite build
+        run: npm run build
+
+      - name: Frontend property tests (Vitest + fast-check)
+        run: npm test
+
+      - name: Rust Clippy gate (-D warnings)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Rust unit & property tests (proptest)
+        run: cargo test --workspace
+
+  build-windows:
+    name: Windows Portable Build (Pure Rust, Zero DLL)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: swatinem/rust-cache@v2
+
+      - name: Install frontend dependencies
+        run: npm ci --no-audit --no-fund
+
+      - name: Build frontend assets
+        run: npm run build
+
+      - name: Build portable Tauri executable
+        run: npx tauri build --no-bundle
+
+      - name: Stage portable folder (pure Rust, zero external DLL)
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path portable/DeUn
+          Copy-Item target/release/deun.exe portable/DeUn/
+          New-Item -ItemType Directory -Force -Path portable/DeUn/data
+          New-Item -ItemType File -Force -Path portable/DeUn/data/.keep
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: DeUn-windows-portable
+          path: portable/DeUn
+          if-no-files-found: error
