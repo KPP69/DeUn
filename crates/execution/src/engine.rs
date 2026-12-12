@@ -497,7 +497,16 @@ impl ExecutionEngine {
             is_market: Some(false),
             trigger_is_market: Some(true),
         };
-        let bump_ord = self.place_order(bump_req, origin).await?;
+        let bump_raw = self.place_order(bump_req, origin).await?;
+        let bump_ord = self
+            .reconcile
+            .wait_order_settled(
+                account_id,
+                &bump_raw.client_order_id.clone(),
+                bump_raw,
+                std::time::Duration::from_secs(5),
+            )
+            .await;
         let added = if bump_ord.filled_quantity > 0.0 {
             bump_ord.filled_quantity
         } else if bump_ord.status == OrderStatus::Filled {
@@ -512,7 +521,7 @@ impl ExecutionEngine {
             )));
         }
 
-        // Step 2: 1 immediate opposite-direction reduce_only IOC flatten order.
+        // Step 2: 1 immediate opposite-direction reduce_only IOC flatten order, settled via dual-track reconcile.
         let total_close_raw = signed_qty.abs() + added;
         let total_close = align_up(to_decimal(total_close_raw), to_decimal(step))
             .to_f64()
@@ -532,7 +541,16 @@ impl ExecutionEngine {
             is_market: Some(false),
             trigger_is_market: Some(true),
         };
-        self.place_order(close_req, origin).await
+        let close_raw = self.place_order(close_req, origin).await?;
+        Ok(self
+            .reconcile
+            .wait_order_settled(
+                account_id,
+                &close_raw.client_order_id.clone(),
+                close_raw,
+                std::time::Duration::from_secs(5),
+            )
+            .await)
     }
 
     /// Add (`delta_usd > 0`) or remove (`delta_usd < 0`) isolated margin.

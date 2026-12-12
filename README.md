@@ -15,10 +15,10 @@
 
 ## 核心特性
 
-- **纯 Rust 零外部 DLL**：Lighter 签名直接使用 `goldilocks-crypto` 与 `poseidon-hash`，Windows 下单文件便携运行，无外部动态库依赖。
+- **纯 Rust 零外部 DLL**：Lighter 签名直接使用 `goldilocks-crypto` 与 `poseidon-hash`，Windows 下单文件便携运行，WebView2 缓存与运行数据全落在同级 `data/` 目录。
 - **本地加密凭证库**：所有私钥与 API 密钥通过 AES-256-GCM 加密落盘于本地 `deun.db`（主密钥存放于同目录 `vault.key`），不经任何中转服务器。
 - **6-crate 单向分层架构**：核心领域、交易所驱动、行情聚合、执行网关、策略引擎与 Tauri 桌面壳层严格解耦，单策略模型完全隔离于 `crates/strategy/src/<策略名>/`。
-- **实盘级资金安全**：绝不注册交易所死人开关（`scheduleCancel`）、绝不启动自动扫单、绝不在断线或软件退出时自动撤单或平仓，全面保护用户手动挂单与原生止盈止损单。
+- **实盘级资金安全与闭环策略**：绝不注册交易所死人开关（`scheduleCancel`）、绝不启动自动扫单、绝不在断线或软件退出时自动撤单或平仓；统一价差策略具备 1s 独立零拷贝采样、事件驱动主循环、扣费净值 24h 自动标定、全池先排后配、双轨异步结清与双分支最小损失清尾仓救援。
 
 ## 开发、测试与打包
 
@@ -47,15 +47,15 @@ npm run build && cargo build --release --manifest-path src-tauri/Cargo.toml --no
 ```text
 DeUn/
 ├── crates/
-│   ├── core/          # 领域模型、Decimal 精度数学、订单状态机与事件定义
+│   ├── core/          # 领域模型、Decimal 精度数学、强类型 RejectReason 与订单状态机
 │   ├── venues/        # 6 家交易所纯 Rust 驱动、统一 HTTP/WS 传输与代理热重建
-│   ├── market_data/   # 标的目录缓存、公共行情多路复用 WS 与盘口新鲜度
-│   ├── execution/     # 下单网关、OrderStore、杠杆缓存、对账与账户连接管理
-│   └── strategy/      # 通用策略底座 + spread/ 价差均值回归独立子模块
+│   ├── market_data/   # 标的目录缓存、公共行情多路复用 WS、零拷贝盘口与事件广播
+│   ├── execution/     # 下单网关、OrderStore、账户费率单一数据源与双轨异步对账
+│   └── strategy/      # 通用策略底座（含双分支救援）+ spread/ 价差均值回归独立子模块
 ├── src-tauri/         # Tauri v2 桌面壳层、33 个 IPC 命令、SQLite 与凭证库
 ├── src/               # React + TypeScript 前端交易台（双主题）
-├── tests/             # 前端 Vitest + fast-check 属性测试（12 套）
-└── docs/              # INVARIANTS.md / VENUES.md / STRATEGIES.md
+├── tests/             # 前端 Vitest + fast-check 属性测试（12 套 / 42 个测试）
+└── docs/              # INVARIANTS.md / VENUES.md / STRATEGIES.md / FILE_MAP.md
 ```
 
 ## 延伸阅读
@@ -63,5 +63,6 @@ DeUn/
 - [AGENTS.md](AGENTS.md) — 施工总规范与安全红线
 - [ARCHITECTURE.md](ARCHITECTURE.md) — 6-crate 系统架构与核心数据流
 - [docs/INVARIANTS.md](docs/INVARIANTS.md) — 实盘风控与核心不变量账本
-- [docs/VENUES.md](docs/VENUES.md) — 6 家交易所协议对照与接入规范
-- [docs/STRATEGIES.md](docs/STRATEGIES.md) — 通用策略接入与价差策略说明
+- [docs/VENUES.md](docs/VENUES.md) — 6 家交易所协议对照与强类型拒单映射表
+- [docs/STRATEGIES.md](docs/STRATEGIES.md) — 通用策略接入与统一价差策略闭环说明
+- [docs/FILE_MAP.md](docs/FILE_MAP.md) — 全仓库逐文件清册与调用关系

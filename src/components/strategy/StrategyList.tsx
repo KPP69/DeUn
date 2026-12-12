@@ -55,8 +55,24 @@ function phaseMeta(v: StrategyView): {
   tone: "neutral" | "info" | "up" | "down";
   sub: string | null;
 } {
-  if (!v.enabled) return { label: "已停用", tone: "neutral", sub: null };
-  if (v.statusPhase === "rescuing" || v.statusPhase === "paused" || Boolean(v.lastError)) {
+  if (!v.enabled) {
+    if (v.statusPhase === "paused_rescue" || v.statusPhase === "auto_disabled") {
+      return {
+        label: "已暂停",
+        tone: "down",
+        sub: v.lastError || v.statusNote || null,
+      };
+    }
+    return { label: "已停用", tone: "neutral", sub: null };
+  }
+  if (
+    v.statusPhase === "rescuing" ||
+    v.statusPhase === "paused" ||
+    v.statusPhase === "paused_guard" ||
+    v.statusPhase === "paused_rescue" ||
+    v.statusPhase === "error" ||
+    Boolean(v.lastError)
+  ) {
     return {
       label: "异常",
       tone: "down",
@@ -64,11 +80,22 @@ function phaseMeta(v: StrategyView): {
     };
   }
   if (v.statusPhase === "holding") {
-    return { label: "持仓中", tone: "up", sub: null };
+    return { label: "持仓中", tone: "up", sub: v.statusNote || null };
   }
-  const warmNote =
-    v.statusPhase === "recording" && v.statusNote?.startsWith("预热 ") ? v.statusNote : null;
-  return { label: "运行中", tone: "info", sub: warmNote };
+  if (v.statusPhase === "warmup") {
+    return { label: "预热中", tone: "info", sub: v.statusNote || "预热中" };
+  }
+  if (v.statusPhase === "recording") {
+    return {
+      label: v.statusNote?.includes("预热 ") ? "预热中" : "记录中",
+      tone: "info",
+      sub: v.statusNote || null,
+    };
+  }
+  if (v.statusPhase === "cooldown" || v.statusPhase === "rate_limited") {
+    return { label: "冷却中", tone: "neutral", sub: v.statusNote || null };
+  }
+  return { label: "运行中", tone: "info", sub: v.statusNote || null };
 }
 
 export default function StrategyList({
@@ -128,10 +155,14 @@ export default function StrategyList({
             : v.params.leverageA === v.params.leverageB
               ? `${v.params.leverageA}x`
               : `${v.params.leverageA}x/${v.params.leverageB}x`;
-          const ruleText =
-            !isAuto && v.params.upperBps > 0 && v.params.lowerBps > 0
-              ? `上轨 ${v.params.upperBps} / 下轨 ${v.params.lowerBps} bps`
-              : `上轨 ≥ ${v.params.autoMinUpperBps || 4} / 下轨 ≥ ${v.params.autoMinLowerBps || 4} bps`;
+          const hasCalibrated =
+            (!isAuto || Boolean(v.activeSymbol)) &&
+            v.params.upperBps > 0 &&
+            v.params.lowerBps > 0;
+          const midSigned = `${v.params.midlineBps >= 0 ? "+" : ""}${v.params.midlineBps.toFixed(1)}`;
+          const ruleText = hasCalibrated
+            ? `中线 ${midSigned} · 净上轨 ${v.params.upperBps.toFixed(1)} / 净下轨 ${v.params.lowerBps.toFixed(1)} bps`
+            : `门槛 净上轨 ≥ ${v.params.autoMinUpperBps || 4} / 净下轨 ≥ ${v.params.autoMinLowerBps || 4} bps`;
           const fullParamText = `$${v.params.marginPerLegUsd} · ${levText} · ${ruleText}`;
 
           const dim = !v.enabled;

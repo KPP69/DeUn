@@ -1,43 +1,71 @@
-//! Strategy-agnostic 5-step dust & single-leg exposure rescue engine (`RescueEngine`).
+//! Strategy-agnostic 2-branch minimum-loss & dust-clearing rescue engine (`RescueEngine`).
 //!
-//! 5-step closed loop (P1-1):
-//! 1. Verify authoritative dual-leg positions via REST (`verify_dual_leg_positions_rest`);
-//!    if already matched, return immediately.
-//! 2. Heavy leg 4-tier escalating slippage ladder (based on `hedge_slippage_bps`,
-//!    capped at `80.0` bps) sending `reduce_only` IOC close orders; immediately
-//!    stops the ladder on `ExecutionError::is_min_notional()`.
-//! 3. If net exposure still remains, attempt 1 light-leg `align_down` top-up
-//!    after verifying `1.05x` available margin on the light leg.
-//! 4. Re-verify via REST; if residual delta falls within the dust exemption,
-//!    finish cleanly.
-//! 5. If an unhedged single-leg residual still remains, first attempt 1
-//!    `reduce_only` IOC flatten; ONLY if rejected by `min_notional`, invoke
-//!    `execution.bump_and_flatten_leg(...)` strictly at most once.
+//! Closed-loop contract:
+//! 1. Verify dual-leg positions via [`ReconcileEngine::verify_dual_leg_positions_stable`]
+//!    (post-trade grace + REST confirmation); if `|pos_a + pos_b| <= tolerance`,
+//!    return [`RescueAction::AlreadyMatched`].
+//! 2. **Branch A** (both legs non-zero: `|pos_a| > 1e-12 && |pos_b| > 1e-12`):
+//!    - If net delta notional `< heavy_min_notional`, return
+//!      [`RescueAction::CarryMicroImbalance`] so the strategy keeps the symbol locked
+//!      and clears both legs simultaneously on the next full close at zero extra cost.
+//!    - Otherwise, if the imbalance came from an opening trade (`is_open_trade == true`),
+//!      the light leg has `>= 1.05x` required available margin, and the real-book
+//!      light-leg top-up cost (slippage + light fee) is strictly cheaper than the
+//!      heavy-leg round-trip close cost (2x fees + spread/slippage), attempt 1
+//!      `align_down` light-leg top-up (settled via `wait_order_settled`).
+//!    - Otherwise (or if light-leg top-up did not fully balance), execute the 4-tier
+//!      escalating slippage (`<= 80 bps`) `reduce_only` IOC close ladder on the heavy
+//!      leg (each order settled via `wait_order_settled`, stopping immediately on
+//!      `RejectReason::MinNotional`).
+//! 3. **Branch B** (only one leg non-zero, even `0.01` dust):
+//!    - If `is_open_trade` and light-leg top-up passes margin (`>= 1.05x`) & min-loss
+//!      cost comparison, attempt 1 light-leg top-up first.
+//!    - Otherwise (or if still single-leg), execute the 4-tier `reduce_only` IOC full
+//!      flatten (trying direct `reduce_only` even when below normal `min_notional`).
+//!    - ONLY when the venue explicitly returns `RejectReason::MinNotional`, invoke
+//!      `execution.bump_and_flatten_leg(...)` strictly at most once (which settles both
+//!      the bump and flatten orders via `wait_order_settled`).
+//!    - If still not flat, return [`RescueAction::Failed`] (caller pauses strategy and
+//!      alerts the user; NEVER leaves dust behind and switches symbols).
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use deun_core::precision::{align_down, to_decimal};
-use deun_core::{LegRef, OrderRequest, OrderStatus};
+use deun_core::{LegRef, OrderBook, OrderInfo, OrderRequest, OrderStatus};
 use deun_execution::{DualLegPositionCheck, ExecutionEngine};
+use deun_venues::common::now_ms;
 use rust_decimal::prelude::ToPrimitive;
 use serde::{Deserialize, Serialize};
 
-/// Maximum slippage cap (bps) for the 4-tier heavy-leg close ladder.
+use crate::spread::signal::walk_depth;
+
+/// Maximum slippage cap (bps) for the 4-tier rescue IOC ladder.
 pub const MAX_RESCUE_SLIPPAGE_BPS: f64 = 80.0;
 
-/// Action taken by [`RescueEngine`] after REST position verification.
+/// Default wait timeout for settling each rescue IOC order via `ReconcileEngine`.
+const RESCUE_SETTLE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Default post-trade grace window before REST position verification (3 seconds).
+pub const DEFAULT_RESCUE_GRACE_MS: i64 = 3_000;
+
+/// Strict zero threshold for checking whether a leg holds any position (even dust).
+const POS_EPS: f64 = 1e-12;
+
+/// Action taken by [`RescueEngine`] after dual-leg position verification.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum RescueAction {
-    /// REST confirmed both legs are already balanced (no order needed).
+    /// Verified both legs are already balanced (no rescue order needed).
     AlreadyMatched,
     /// Flattened or hedged residual exposure cleanly.
     FlattenedExposedLeg,
-    /// Residual fell inside dust tolerance after verification.
-    DustExempt,
-    /// Flattened a sub-min-notional single-leg residual via bump-and-flatten.
+    /// Both legs hold positions and the tiny net delta is below the heavy leg's
+    /// `min_notional`; carry the micro-imbalance with symbol locked until full close.
+    CarryMicroImbalance,
+    /// Flattened a sub-min-notional single-leg residual via bump-and-flatten (max once).
     BumpedAndFlattened,
-    /// Verification or rescue order failed; manual intervention required.
+    /// Verification or rescue failed; caller must pause strategy and alert user.
     Failed,
 }
 
@@ -50,8 +78,8 @@ pub struct RescueResult {
     pub bump_and_flatten_used: bool,
 }
 
-/// Optional parameters for the full 5-step rescue loop.
-#[derive(Clone, Copy, Debug)]
+/// Context passed into [`RescueEngine::rescue_full`].
+#[derive(Clone, Debug)]
 pub struct RescueContext {
     pub step_a: f64,
     pub step_b: f64,
@@ -59,8 +87,20 @@ pub struct RescueContext {
     pub min_notional_b: f64,
     pub leverage_a: f64,
     pub leverage_b: f64,
-    /// Notional dust exemption threshold in USD (e.g. `1.0` USD).
-    pub dust_notional_usd: f64,
+    /// Timestamp (ms) of the triggering trade for `verify_dual_leg_positions_stable`.
+    pub last_trade_ts_ms: i64,
+    /// Grace window (ms) for `verify_dual_leg_positions_stable` (default `3_000`).
+    pub grace_ms: i64,
+    /// `true` when the imbalance originated from an opening trade (eligible for light-leg top-up).
+    pub is_open_trade: bool,
+    /// Taker fee (bps) on leg A.
+    pub fee_bps_a: f64,
+    /// Taker fee (bps) on leg B.
+    pub fee_bps_b: f64,
+    /// Latest live order book for leg A (used for real-book slippage cost comparison).
+    pub book_a: Option<OrderBook>,
+    /// Latest live order book for leg B (used for real-book slippage cost comparison).
+    pub book_b: Option<OrderBook>,
 }
 
 impl Default for RescueContext {
@@ -72,7 +112,13 @@ impl Default for RescueContext {
             min_notional_b: 10.0,
             leverage_a: 1.0,
             leverage_b: 1.0,
-            dust_notional_usd: 1.0,
+            last_trade_ts_ms: 0,
+            grace_ms: DEFAULT_RESCUE_GRACE_MS,
+            is_open_trade: false,
+            fee_bps_a: 0.0,
+            fee_bps_b: 0.0,
+            book_a: None,
+            book_b: None,
         }
     }
 }
@@ -88,6 +134,72 @@ pub fn rescue_slippage_ladder(base_bps: f64) -> [f64; 4] {
     ]
 }
 
+/// Estimate execution slippage cost in bps against a live order book relative to `ref_px`.
+fn estimate_book_slippage_bps(
+    book: Option<&OrderBook>,
+    side: &str,
+    qty: f64,
+    ref_px: f64,
+    fallback_bps: f64,
+) -> f64 {
+    let Some(b) = book else {
+        return fallback_bps.max(0.0);
+    };
+    if !ref_px.is_finite() || ref_px <= 0.0 || qty <= 0.0 {
+        return fallback_bps.max(0.0);
+    }
+    let levels = if side == "buy" { &b.asks } else { &b.bids };
+    let Some(w) = walk_depth(levels, qty) else {
+        return fallback_bps.max(0.0);
+    };
+    if w.fillable_qty + 1e-12 < qty {
+        // Insufficient visible depth -> penalize heavily so we don't blindly chase.
+        return MAX_RESCUE_SLIPPAGE_BPS;
+    }
+    let slip_bps = if side == "buy" {
+        ((w.vwap_price - ref_px) / ref_px) * 10_000.0
+    } else {
+        ((ref_px - w.vwap_price) / ref_px) * 10_000.0
+    };
+    slip_bps.max(0.0)
+}
+
+/// Decide whether topping up the light leg is strictly cheaper than unwinding the heavy leg:
+/// - Light-leg top-up cost = `light_slip_bps + light_fee_bps`
+/// - Heavy-leg unwind cost = `2 * heavy_fee_bps + heavy_close_slip_bps + heavy_spread_bps`
+#[allow(clippy::too_many_arguments)]
+pub fn is_light_topup_cheaper(
+    qty: f64,
+    light_side: &str,
+    light_px: f64,
+    light_fee_bps: f64,
+    light_book: Option<&OrderBook>,
+    heavy_close_side: &str,
+    heavy_px: f64,
+    heavy_fee_bps: f64,
+    heavy_book: Option<&OrderBook>,
+    fallback_slip_bps: f64,
+) -> bool {
+    let light_slip =
+        estimate_book_slippage_bps(light_book, light_side, qty, light_px, fallback_slip_bps);
+    let heavy_slip = estimate_book_slippage_bps(
+        heavy_book,
+        heavy_close_side,
+        qty,
+        heavy_px,
+        fallback_slip_bps,
+    );
+    let heavy_spread_bps = heavy_book
+        .and_then(|b| Some((b.bids.first()?.0, b.asks.first()?.0)))
+        .filter(|(bid, ask)| *bid > 0.0 && *ask > *bid)
+        .map(|(bid, ask)| ((ask - bid) / (0.5 * (bid + ask))) * 10_000.0)
+        .unwrap_or(0.0);
+
+    let topup_cost = light_slip + light_fee_bps.max(0.0);
+    let close_cost = 2.0 * heavy_fee_bps.max(0.0) + heavy_slip + heavy_spread_bps;
+    topup_cost < close_cost
+}
+
 /// Emergency rescue coordinator built directly on top of [`ExecutionEngine`].
 pub struct RescueEngine {
     execution: Arc<ExecutionEngine>,
@@ -98,32 +210,22 @@ impl RescueEngine {
         Self { execution }
     }
 
-    /// Backwards-compatible entry point using default [`RescueContext`].
-    #[allow(clippy::too_many_arguments)]
-    pub async fn rescue_if_imbalanced(
+    async fn place_and_settle(
         &self,
-        strategy_id: &str,
-        leg_a: &LegRef,
-        leg_b: &LegRef,
-        ref_price_a: f64,
-        ref_price_b: f64,
-        hedge_slippage_bps: f64,
-        tolerance: f64,
-    ) -> RescueResult {
-        self.rescue_full(
-            strategy_id,
-            leg_a,
-            leg_b,
-            ref_price_a,
-            ref_price_b,
-            hedge_slippage_bps,
-            tolerance,
-            RescueContext::default(),
-        )
-        .await
+        req: OrderRequest,
+        origin: &str,
+    ) -> Result<OrderInfo, deun_execution::ExecutionError> {
+        let account_id = req.account_id.clone();
+        let initial = self.execution.place_order(req, origin).await?;
+        let cloid = initial.client_order_id.clone();
+        Ok(self
+            .execution
+            .reconcile()
+            .wait_order_settled(&account_id, &cloid, initial, RESCUE_SETTLE_TIMEOUT)
+            .await)
     }
 
-    /// Full 5-step rescue closed loop.
+    /// Unified 2-branch minimum-loss & dust-clearing rescue closed loop.
     #[allow(clippy::too_many_arguments)]
     pub async fn rescue_full(
         &self,
@@ -137,19 +239,26 @@ impl RescueEngine {
         ctx: RescueContext,
     ) -> RescueResult {
         let origin = format!("rescue:{strategy_id}");
+        let tol = tolerance.max(POS_EPS);
 
-        // Step 1: Authoritative REST dual-leg position verification.
+        // Step 1: Authoritative dual-leg position verification (grace + REST).
         let check1 = self
             .execution
             .reconcile()
-            .verify_dual_leg_positions_rest(leg_a, leg_b, tolerance)
+            .verify_dual_leg_positions_stable(
+                leg_a,
+                leg_b,
+                tol,
+                ctx.last_trade_ts_ms,
+                ctx.grace_ms,
+            )
             .await;
 
         if let Some(ref err) = check1.error {
             return RescueResult {
                 action: RescueAction::Failed,
                 check: check1.clone(),
-                detail: format!("REST 双腿持仓核验失败：{err}"),
+                detail: format!("双腿持仓稳态核验失败：{err}"),
                 bump_and_flatten_used: false,
             };
         }
@@ -157,46 +266,454 @@ impl RescueEngine {
             return RescueResult {
                 action: RescueAction::AlreadyMatched,
                 check: check1,
-                detail: "REST 核验双腿持仓已匹配，无需救援".to_string(),
+                detail: "双腿持仓已匹配，无需救援".to_string(),
                 bump_and_flatten_used: false,
             };
         }
 
-        // Determine heavy leg (larger abs qty) vs light leg.
+        let both_nonzero = check1.qty_a.abs() > POS_EPS && check1.qty_b.abs() > POS_EPS;
         let a_is_heavy = check1.qty_a.abs() >= check1.qty_b.abs();
-        let (heavy_leg, heavy_qty, heavy_px, heavy_step, heavy_min_ntl) = if a_is_heavy {
-            (leg_a, check1.qty_a, ref_price_a, ctx.step_a, ctx.min_notional_a)
+        let (heavy_leg, heavy_qty, heavy_px, heavy_step, heavy_min_ntl, heavy_fee, heavy_book) =
+            if a_is_heavy {
+                (
+                    leg_a,
+                    check1.qty_a,
+                    ref_price_a,
+                    ctx.step_a,
+                    ctx.min_notional_a,
+                    ctx.fee_bps_a,
+                    ctx.book_a.as_ref(),
+                )
+            } else {
+                (
+                    leg_b,
+                    check1.qty_b,
+                    ref_price_b,
+                    ctx.step_b,
+                    ctx.min_notional_b,
+                    ctx.fee_bps_b,
+                    ctx.book_b.as_ref(),
+                )
+            };
+        let (light_leg, light_px, light_step, light_lev, light_fee, light_book) = if a_is_heavy {
+            (
+                leg_b,
+                ref_price_b,
+                ctx.step_b,
+                ctx.leverage_b,
+                ctx.fee_bps_b,
+                ctx.book_b.as_ref(),
+            )
         } else {
-            (leg_b, check1.qty_b, ref_price_b, ctx.step_b, ctx.min_notional_b)
-        };
-        let (light_leg, light_px, light_step, light_lev) = if a_is_heavy {
-            (leg_b, ref_price_b, ctx.step_b, ctx.leverage_b)
-        } else {
-            (leg_a, ref_price_a, ctx.step_a, ctx.leverage_a)
+            (
+                leg_a,
+                ref_price_a,
+                ctx.step_a,
+                ctx.leverage_a,
+                ctx.fee_bps_a,
+                ctx.book_a.as_ref(),
+            )
         };
 
-        // Step 2: Heavy leg 4-tier escalating slippage reduce_only IOC ladder.
-        let mut remaining_excess = check1.net_delta.abs().min(heavy_qty.abs());
-        let heavy_close_side = if heavy_qty > 0.0 { "sell" } else { "buy" };
         let ladder = rescue_slippage_ladder(hedge_slippage_bps);
-        let mut hit_min_notional = false;
+        let heavy_close_side = if heavy_qty > 0.0 { "sell" } else { "buy" };
+        let light_topup_side = if heavy_qty > 0.0 { "sell" } else { "buy" };
+        let excess_qty = check1.net_delta.abs().min(heavy_qty.abs());
 
+        // ── Branch A: Both legs non-zero ────────────────────────────────────────
+        if both_nonzero {
+            let delta_notional = excess_qty * heavy_px.max(0.0);
+            if heavy_min_ntl > 0.0 && delta_notional + 1e-9 < heavy_min_ntl {
+                return RescueResult {
+                    action: RescueAction::CarryMicroImbalance,
+                    check: check1,
+                    detail: format!(
+                        "双腿均有持仓且净差额约 {:.2} USD < {:.2} USD 最小下单额，锁定标的保留微差并在全平时一次清零",
+                        delta_notional, heavy_min_ntl
+                    ),
+                    bump_and_flatten_used: false,
+                };
+            }
+
+            // Try 1 light-leg top-up first when open-induced, margin >= 1.05x, and strictly cheaper.
+            if ctx.is_open_trade
+                && self
+                    .try_light_leg_topup(
+                        strategy_id,
+                        &origin,
+                        light_leg,
+                        light_topup_side,
+                        excess_qty,
+                        light_px,
+                        light_step,
+                        light_lev,
+                        light_fee,
+                        light_book,
+                        heavy_close_side,
+                        heavy_px,
+                        heavy_fee,
+                        heavy_book,
+                        ladder[0],
+                        tol,
+                    )
+                    .await
+            {
+                let check_after_topup = self
+                    .execution
+                    .reconcile()
+                    .verify_dual_leg_positions_stable(leg_a, leg_b, tol, now_ms(), 0)
+                    .await;
+                if check_after_topup.error.is_none() && check_after_topup.matched {
+                    return RescueResult {
+                        action: RescueAction::FlattenedExposedLeg,
+                        check: check_after_topup,
+                        detail: format!(
+                            "Branch A 轻腿补齐完成（{}:{}），双腿已平衡",
+                            light_leg.exchange_id, light_leg.symbol
+                        ),
+                        bump_and_flatten_used: false,
+                    };
+                }
+            }
+
+            // Fall back to 4-tier escalating slippage reduce_only IOC close on the heavy leg.
+            let _ = self
+                .run_heavy_reduce_only_ladder(
+                    strategy_id,
+                    &origin,
+                    heavy_leg,
+                    heavy_close_side,
+                    excess_qty,
+                    heavy_px,
+                    heavy_step,
+                    ladder,
+                    tol,
+                    false,
+                )
+                .await;
+
+            let check2 = self
+                .execution
+                .reconcile()
+                .verify_dual_leg_positions_stable(leg_a, leg_b, tol, now_ms(), 0)
+                .await;
+            if let Some(ref err) = check2.error {
+                return RescueResult {
+                    action: RescueAction::Failed,
+                    check: check2.clone(),
+                    detail: format!("Branch A 二次持仓核验失败：{err}"),
+                    bump_and_flatten_used: false,
+                };
+            }
+            if check2.matched {
+                return RescueResult {
+                    action: RescueAction::FlattenedExposedLeg,
+                    check: check2,
+                    detail: "Branch A 重腿减仓完成，双腿持仓已平衡".to_string(),
+                    bump_and_flatten_used: false,
+                };
+            }
+            if check2.qty_a.abs() > POS_EPS && check2.qty_b.abs() > POS_EPS {
+                let rem_notional = check2.net_delta.abs() * heavy_px.max(0.0);
+                if heavy_min_ntl > 0.0 && rem_notional + 1e-9 < heavy_min_ntl {
+                    return RescueResult {
+                        action: RescueAction::CarryMicroImbalance,
+                        check: check2,
+                        detail: format!(
+                            "Branch A 减仓后双腿剩余微差约 {:.2} USD < {:.2} USD，锁定标的待全平清零",
+                            rem_notional, heavy_min_ntl
+                        ),
+                        bump_and_flatten_used: false,
+                    };
+                }
+            }
+            return RescueResult {
+                action: RescueAction::Failed,
+                check: check2,
+                detail: "Branch A 救援后仍存在显著不对称敞口，请人工核查".to_string(),
+                bump_and_flatten_used: false,
+            };
+        }
+
+        // ── Branch B: Only one leg non-zero (single-leg exposure or dust) ───────
+        // If open-induced and light-leg top-up is strictly cheaper & margin-safe, try 1 top-up first.
+        if ctx.is_open_trade
+            && self
+                .try_light_leg_topup(
+                    strategy_id,
+                    &origin,
+                    light_leg,
+                    light_topup_side,
+                    heavy_qty.abs(),
+                    light_px,
+                    light_step,
+                    light_lev,
+                    light_fee,
+                    light_book,
+                    heavy_close_side,
+                    heavy_px,
+                    heavy_fee,
+                    heavy_book,
+                    ladder[0],
+                    tol,
+                )
+                .await
+        {
+            let check_after_topup = self
+                .execution
+                .reconcile()
+                .verify_dual_leg_positions_stable(leg_a, leg_b, tol, now_ms(), 0)
+                .await;
+            if check_after_topup.error.is_none() && check_after_topup.matched {
+                return RescueResult {
+                    action: RescueAction::FlattenedExposedLeg,
+                    check: check_after_topup,
+                    detail: format!(
+                        "Branch B 轻腿补齐单腿敞口完成（{}:{}），双腿已平衡",
+                        light_leg.exchange_id, light_leg.symbol
+                    ),
+                    bump_and_flatten_used: false,
+                };
+            }
+        }
+
+        // Direct 4-tier reduce_only IOC full flatten (pass exact |heavy_qty|, even below min_notional).
+        let hit_min_notional = self
+            .run_heavy_reduce_only_ladder(
+                strategy_id,
+                &origin,
+                heavy_leg,
+                heavy_close_side,
+                heavy_qty.abs(),
+                heavy_px,
+                heavy_step,
+                ladder,
+                tol,
+                true,
+            )
+            .await;
+
+        let check2 = self
+            .execution
+            .reconcile()
+            .verify_dual_leg_positions_stable(leg_a, leg_b, tol, now_ms(), 0)
+            .await;
+        if let Some(ref err) = check2.error {
+            return RescueResult {
+                action: RescueAction::Failed,
+                check: check2.clone(),
+                detail: format!("Branch B 二次持仓核验失败：{err}"),
+                bump_and_flatten_used: false,
+            };
+        }
+        if check2.matched && check2.qty_a.abs() <= POS_EPS && check2.qty_b.abs() <= POS_EPS {
+            return RescueResult {
+                action: RescueAction::FlattenedExposedLeg,
+                check: check2,
+                detail: format!(
+                    "Branch B reduce_only IOC 已全平单腿残仓（{}:{}）",
+                    heavy_leg.exchange_id, heavy_leg.symbol
+                ),
+                bump_and_flatten_used: false,
+            };
+        }
+
+        // ONLY when the venue explicitly rejected with MinNotional, call bump_and_flatten_leg max once.
+        let (res_leg, res_signed_qty, res_px, res_min_ntl) =
+            if check2.qty_a.abs() >= check2.qty_b.abs() {
+                (leg_a, check2.qty_a, ref_price_a, ctx.min_notional_a)
+            } else {
+                (leg_b, check2.qty_b, ref_price_b, ctx.min_notional_b)
+            };
+
+        if hit_min_notional && res_signed_qty.abs() > POS_EPS {
+            match self
+                .execution
+                .bump_and_flatten_leg(
+                    &res_leg.account_id,
+                    &res_leg.exchange_id,
+                    &res_leg.symbol,
+                    res_signed_qty,
+                    res_px,
+                    MAX_RESCUE_SLIPPAGE_BPS,
+                    res_min_ntl.max(heavy_min_ntl),
+                    &origin,
+                )
+                .await
+            {
+                Ok(_) => {
+                    let check3 = self
+                        .execution
+                        .reconcile()
+                        .verify_dual_leg_positions_stable(leg_a, leg_b, tol, now_ms(), 0)
+                        .await;
+                    if check3.error.is_none()
+                        && check3.qty_a.abs() <= POS_EPS
+                        && check3.qty_b.abs() <= POS_EPS
+                    {
+                        return RescueResult {
+                            action: RescueAction::BumpedAndFlattened,
+                            check: check3,
+                            detail: format!(
+                                "Branch B 尾仓触发 MinNotional，已通过 1 次 bump_and_flatten 全平（{}:{}）",
+                                res_leg.exchange_id, res_leg.symbol
+                            ),
+                            bump_and_flatten_used: true,
+                        };
+                    }
+                    return RescueResult {
+                        action: RescueAction::Failed,
+                        check: check3,
+                        detail: format!(
+                            "Branch B bump_and_flatten 后仍存在残仓（{}:{}），已暂停策略等待人工核查",
+                            res_leg.exchange_id, res_leg.symbol
+                        ),
+                        bump_and_flatten_used: true,
+                    };
+                }
+                Err(be) => {
+                    return RescueResult {
+                        action: RescueAction::Failed,
+                        check: check2,
+                        detail: format!("Branch B bump_and_flatten 失败：{be}"),
+                        bump_and_flatten_used: true,
+                    };
+                }
+            }
+        }
+
+        RescueResult {
+            action: RescueAction::Failed,
+            check: check2,
+            detail: "Branch B 单腿残仓未能清零，已暂停策略并锁定标的等待人工处理".to_string(),
+            bump_and_flatten_used: false,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn try_light_leg_topup(
+        &self,
+        strategy_id: &str,
+        origin: &str,
+        light_leg: &LegRef,
+        light_side: &str,
+        excess_qty: f64,
+        light_px: f64,
+        light_step: f64,
+        light_lev: f64,
+        light_fee: f64,
+        light_book: Option<&OrderBook>,
+        heavy_close_side: &str,
+        heavy_px: f64,
+        heavy_fee: f64,
+        heavy_book: Option<&OrderBook>,
+        base_slip_bps: f64,
+        tol: f64,
+    ) -> bool {
+        let topup_qty = if light_step > 0.0 {
+            align_down(to_decimal(excess_qty), to_decimal(light_step))
+                .to_f64()
+                .unwrap_or(0.0)
+        } else {
+            excess_qty
+        };
+        if topup_qty <= tol {
+            return false;
+        }
+        let needed_notional = topup_qty * light_px.max(0.0);
+        let needed_margin = needed_notional / light_lev.max(1.0);
+        let avail_margin = self
+            .execution
+            .accounts()
+            .get_live(&light_leg.account_id)
+            .and_then(|l| l.available_usd);
+        // Require verified >= 1.05x available margin on the light leg.
+        let Some(avail) = avail_margin else {
+            return false;
+        };
+        if avail < needed_margin * 1.05 {
+            return false;
+        }
+        if !is_light_topup_cheaper(
+            topup_qty,
+            light_side,
+            light_px,
+            light_fee,
+            light_book,
+            heavy_close_side,
+            heavy_px,
+            heavy_fee,
+            heavy_book,
+            base_slip_bps,
+        ) {
+            return false;
+        }
+
+        let slip = (base_slip_bps * 1.5).min(MAX_RESCUE_SLIPPAGE_BPS) / 10_000.0;
+        let limit_px = if light_side == "buy" {
+            light_px * (1.0 + slip)
+        } else {
+            (light_px * (1.0 - slip)).max(1e-9)
+        };
+        let req = OrderRequest {
+            exchange_id: light_leg.exchange_id.clone(),
+            account_id: light_leg.account_id.clone(),
+            symbol: light_leg.symbol.clone(),
+            side: light_side.to_string(),
+            order_type: "ioc".to_string(),
+            quantity: topup_qty,
+            price: Some(limit_px),
+            client_order_id: None,
+            reduce_only: false,
+            trigger_px: None,
+            tpsl: None,
+            is_market: Some(false),
+            trigger_is_market: Some(true),
+        };
+        match self.place_and_settle(req, origin).await {
+            Ok(ord) => verified_filled_qty(&ord) > 0.0,
+            Err(e) => {
+                tracing::warn!("[rescue:{strategy_id}] light-leg top-up failed: {e}");
+                false
+            }
+        }
+    }
+
+    /// Execute the 4-tier escalating slippage `reduce_only` IOC ladder on the heavy leg.
+    /// Returns `true` if any tier was explicitly rejected with `RejectReason::MinNotional`.
+    #[allow(clippy::too_many_arguments)]
+    async fn run_heavy_reduce_only_ladder(
+        &self,
+        strategy_id: &str,
+        origin: &str,
+        heavy_leg: &LegRef,
+        close_side: &str,
+        initial_qty: f64,
+        heavy_px: f64,
+        heavy_step: f64,
+        ladder: [f64; 4],
+        tol: f64,
+        exact_full_flatten: bool,
+    ) -> bool {
+        let mut remaining = initial_qty;
         for slip_bps in ladder {
-            if remaining_excess <= tolerance.max(1e-12) {
+            if remaining <= POS_EPS || (!exact_full_flatten && remaining <= tol) {
                 break;
             }
-            let send_qty = if heavy_step > 0.0 {
-                align_down(to_decimal(remaining_excess), to_decimal(heavy_step))
+            let send_qty = if exact_full_flatten {
+                remaining
+            } else if heavy_step > 0.0 {
+                align_down(to_decimal(remaining), to_decimal(heavy_step))
                     .to_f64()
-                    .unwrap_or(remaining_excess)
+                    .unwrap_or(remaining)
             } else {
-                remaining_excess
+                remaining
             };
-            if send_qty <= tolerance.max(1e-12) {
+            if send_qty <= POS_EPS {
                 break;
             }
             let slip = slip_bps / 10_000.0;
-            let limit_px = if heavy_close_side == "buy" {
+            let limit_px = if close_side == "buy" {
                 heavy_px * (1.0 + slip)
             } else {
                 (heavy_px * (1.0 - slip)).max(1e-9)
@@ -205,7 +722,7 @@ impl RescueEngine {
                 exchange_id: heavy_leg.exchange_id.clone(),
                 account_id: heavy_leg.account_id.clone(),
                 symbol: heavy_leg.symbol.clone(),
-                side: heavy_close_side.to_string(),
+                side: close_side.to_string(),
                 order_type: "ioc".to_string(),
                 quantity: send_qty,
                 price: Some(limit_px),
@@ -216,222 +733,34 @@ impl RescueEngine {
                 is_market: Some(false),
                 trigger_is_market: Some(true),
             };
-            match self.execution.place_order(req, &origin).await {
+            match self.place_and_settle(req, origin).await {
                 Ok(ord) => {
                     let filled = verified_filled_qty(&ord);
-                    remaining_excess = (remaining_excess - filled).max(0.0);
-                    if remaining_excess <= tolerance.max(1e-12) {
+                    remaining = (remaining - filled).max(0.0);
+                    if remaining <= POS_EPS || (!exact_full_flatten && remaining <= tol) {
                         break;
                     }
                 }
                 Err(err) => {
                     let msg = err.to_string();
                     if err.is_min_notional() {
-                        hit_min_notional = true;
                         tracing::info!(
-                            "[rescue:{strategy_id}] heavy leg ladder stopped early on min_notional: {msg}"
+                            "[rescue:{strategy_id}] reduce_only ladder stopped early on MinNotional: {msg}"
                         );
-                        break;
+                        return true;
                     }
                     tracing::warn!(
-                        "[rescue:{strategy_id}] heavy leg tier ({slip_bps} bps) failed: {msg}"
+                        "[rescue:{strategy_id}] reduce_only tier ({slip_bps} bps) failed: {msg}"
                     );
                 }
             }
         }
-
-        // Step 3: If net exposure still remains, attempt 1 light-leg align_down top-up
-        // (strictly gated by 1.05x available margin check).
-        if remaining_excess > tolerance.max(1e-12) && !hit_min_notional {
-            let topup_qty = if light_step > 0.0 {
-                align_down(to_decimal(remaining_excess), to_decimal(light_step))
-                    .to_f64()
-                    .unwrap_or(0.0)
-            } else {
-                remaining_excess
-            };
-            let needed_notional = topup_qty * light_px;
-            let needed_margin = needed_notional / light_lev.max(1.0);
-            let avail_margin = self
-                .execution
-                .accounts()
-                .get_live(&light_leg.account_id)
-                .and_then(|l| l.available_usd);
-
-            let margin_ok = avail_margin.is_none_or(|avail| avail >= needed_margin * 1.05);
-            if topup_qty > tolerance.max(1e-12) && margin_ok {
-                // Opposite direction to heavy_qty so light leg hedges heavy leg.
-                let light_side = if heavy_qty > 0.0 { "sell" } else { "buy" };
-                let slip = ladder[1] / 10_000.0;
-                let limit_px = if light_side == "buy" {
-                    light_px * (1.0 + slip)
-                } else {
-                    (light_px * (1.0 - slip)).max(1e-9)
-                };
-                let req = OrderRequest {
-                    exchange_id: light_leg.exchange_id.clone(),
-                    account_id: light_leg.account_id.clone(),
-                    symbol: light_leg.symbol.clone(),
-                    side: light_side.to_string(),
-                    order_type: "ioc".to_string(),
-                    quantity: topup_qty,
-                    price: Some(limit_px),
-                    client_order_id: None,
-                    reduce_only: false,
-                    trigger_px: None,
-                    tpsl: None,
-                    is_market: Some(false),
-                    trigger_is_market: Some(true),
-                };
-                if let Err(e) = self.execution.place_order(req, &origin).await {
-                    tracing::warn!("[rescue:{strategy_id}] light-leg top-up failed: {e}");
-                }
-            }
-        }
-
-        // Step 4: Second REST dual-leg verification + dust exemption check.
-        let check2 = self
-            .execution
-            .reconcile()
-            .verify_dual_leg_positions_rest(leg_a, leg_b, tolerance)
-            .await;
-        if let Some(ref err) = check2.error {
-            return RescueResult {
-                action: RescueAction::Failed,
-                check: check2.clone(),
-                detail: format!("二次 REST 持仓核验失败：{err}"),
-                bump_and_flatten_used: false,
-            };
-        }
-        if check2.matched {
-            return RescueResult {
-                action: RescueAction::FlattenedExposedLeg,
-                check: check2,
-                detail: "救援闭环完成，二次 REST 核验双腿已平衡".to_string(),
-                bump_and_flatten_used: false,
-            };
-        }
-
-        let mid_ref = 0.5 * (ref_price_a + ref_price_b);
-        let delta_notional = check2.net_delta.abs() * mid_ref.max(0.0);
-        let single_leg_residual = (check2.qty_a.abs() <= tolerance && check2.qty_b.abs() > tolerance)
-            || (check2.qty_b.abs() <= tolerance && check2.qty_a.abs() > tolerance);
-
-        if !single_leg_residual && delta_notional <= ctx.dust_notional_usd.max(0.0) {
-            return RescueResult {
-                action: RescueAction::DustExempt,
-                check: check2,
-                detail: format!(
-                    "双腿剩余差额约 {:.2} USD 落入粉尘豁免区间，放行",
-                    delta_notional
-                ),
-                bump_and_flatten_used: false,
-            };
-        }
-
-        // Step 5: Single-leg unhedged residual -> try 1 reduce_only IOC close;
-        // ONLY if rejected by min_notional, invoke bump_and_flatten_leg strictly at most once.
-        let (res_leg, res_signed_qty, res_px, res_min_ntl) =
-            if check2.qty_a.abs() >= check2.qty_b.abs() {
-                (leg_a, check2.qty_a, ref_price_a, ctx.min_notional_a)
-            } else {
-                (leg_b, check2.qty_b, ref_price_b, ctx.min_notional_b)
-            };
-
-        if res_signed_qty.abs() > tolerance.max(1e-12) {
-            let close_side = if res_signed_qty > 0.0 { "sell" } else { "buy" };
-            let slip = MAX_RESCUE_SLIPPAGE_BPS / 10_000.0;
-            let limit_px = if close_side == "buy" {
-                res_px * (1.0 + slip)
-            } else {
-                (res_px * (1.0 - slip)).max(1e-9)
-            };
-            let close_req = OrderRequest {
-                exchange_id: res_leg.exchange_id.clone(),
-                account_id: res_leg.account_id.clone(),
-                symbol: res_leg.symbol.clone(),
-                side: close_side.to_string(),
-                order_type: "ioc".to_string(),
-                quantity: res_signed_qty.abs(),
-                price: Some(limit_px),
-                client_order_id: None,
-                reduce_only: true,
-                trigger_px: None,
-                tpsl: None,
-                is_market: Some(false),
-                trigger_is_market: Some(true),
-            };
-            match self.execution.place_order(close_req, &origin).await {
-                Ok(ord) if verified_filled_qty(&ord) > 0.0 => {
-                    return RescueResult {
-                        action: RescueAction::FlattenedExposedLeg,
-                        check: check2,
-                        detail: format!(
-                            "Step 5 reduce_only IOC 已清零尾仓（{}:{}）",
-                            res_leg.exchange_id, res_leg.symbol
-                        ),
-                        bump_and_flatten_used: false,
-                    };
-                }
-                Ok(_) => {}
-                Err(err) if err.is_min_notional() => {
-                    match self
-                        .execution
-                        .bump_and_flatten_leg(
-                            &res_leg.account_id,
-                            &res_leg.exchange_id,
-                            &res_leg.symbol,
-                            res_signed_qty,
-                            res_px,
-                            MAX_RESCUE_SLIPPAGE_BPS,
-                            res_min_ntl.max(heavy_min_ntl),
-                            &origin,
-                        )
-                        .await
-                    {
-                        Ok(_) => {
-                            return RescueResult {
-                                action: RescueAction::BumpedAndFlattened,
-                                check: check2,
-                                detail: format!(
-                                    "尾仓低于最小下单额，已通过 1 次 bump_and_flatten 全平（{}:{}）",
-                                    res_leg.exchange_id, res_leg.symbol
-                                ),
-                                bump_and_flatten_used: true,
-                            };
-                        }
-                        Err(be) => {
-                            return RescueResult {
-                                action: RescueAction::Failed,
-                                check: check2,
-                                detail: format!("bump_and_flatten 失败：{be}"),
-                                bump_and_flatten_used: true,
-                            };
-                        }
-                    }
-                }
-                Err(err) => {
-                    return RescueResult {
-                        action: RescueAction::Failed,
-                        check: check2,
-                        detail: format!("Step 5 尾仓平清失败：{err}"),
-                        bump_and_flatten_used: false,
-                    };
-                }
-            }
-        }
-
-        RescueResult {
-            action: RescueAction::Failed,
-            check: check2,
-            detail: "救援 5 步闭环结束后仍存在未对冲敞口，请人工核查".to_string(),
-            bump_and_flatten_used: false,
-        }
+        false
     }
 }
 
-fn verified_filled_qty(ord: &deun_core::OrderInfo) -> f64 {
-    if ord.filled_quantity > 0.0 {
+fn verified_filled_qty(ord: &OrderInfo) -> f64 {
+    if ord.filled_quantity.is_finite() && ord.filled_quantity > 0.0 {
         ord.filled_quantity
     } else if ord.status == OrderStatus::Filled {
         ord.quantity
@@ -445,34 +774,46 @@ mod tests {
     use super::*;
     use async_trait::async_trait;
     use deun_core::{
-        Instrument, LivePosition, Order, OrderInfo, PrivateVenue, RejectReason, TradeInfo,
+        AccountLive, Instrument, LivePosition, Order, PriceLevel, PrivateEvent, PrivateVenue, RejectReason, TradeInfo,
         VenueError, VenueResult,
     };
     use deun_execution::{AccountManager, ExecutionEvent, OrderStore, ReconcileEngine};
     use deun_market_data::MarketCatalog;
-    use deun_venues::common::now_ms;
     use std::sync::Mutex;
     use tokio::sync::broadcast;
 
-    struct DustRescueMockVenue {
+    struct RescueMockVenue {
         id: String,
-        /// Signed position quantity (e.g. +0.05 BTC = $5, below $10 min_notional).
         pos_qty: Mutex<f64>,
         orders: Mutex<Vec<OrderRequest>>,
+        reject_small_reduce_only: bool,
+        reject_all_orders: bool,
     }
 
-    impl DustRescueMockVenue {
-        fn new(id: &str, init_qty: f64) -> Self {
+    impl RescueMockVenue {
+        fn new(id: &str, init_qty: f64, reject_small_reduce_only: bool) -> Self {
             Self {
                 id: id.into(),
                 pos_qty: Mutex::new(init_qty),
                 orders: Mutex::new(Vec::new()),
+                reject_small_reduce_only,
+                reject_all_orders: false,
+            }
+        }
+
+        fn rejecting_all(id: &str, init_qty: f64) -> Self {
+            Self {
+                id: id.into(),
+                pos_qty: Mutex::new(init_qty),
+                orders: Mutex::new(Vec::new()),
+                reject_small_reduce_only: false,
+                reject_all_orders: true,
             }
         }
     }
 
     #[async_trait]
-    impl PrivateVenue for DustRescueMockVenue {
+    impl PrivateVenue for RescueMockVenue {
         fn id(&self) -> &str {
             &self.id
         }
@@ -490,8 +831,15 @@ mod tests {
         }
         async fn place_order(&self, req: OrderRequest) -> VenueResult<Order> {
             self.orders.lock().unwrap().push(req.clone());
+            if self.reject_all_orders {
+                return Err(VenueError::rejected_with(
+                    None,
+                    RejectReason::SymbolRestricted,
+                    "market halted",
+                ));
+            }
             let notional = req.quantity * req.price.unwrap_or(100.0);
-            if req.reduce_only && notional < 10.0 {
+            if self.reject_small_reduce_only && req.reduce_only && notional < 10.0 {
                 return Err(VenueError::rejected_with(
                     None,
                     RejectReason::MinNotional,
@@ -564,19 +912,11 @@ mod tests {
         }
     }
 
-    #[test]
-    fn rescue_slippage_ladder_escalates_and_caps_at_80_bps() {
-        let ladder = rescue_slippage_ladder(20.0);
-        assert_eq!(ladder, [20.0, 30.0, 45.0, 70.0]);
-        let capped = rescue_slippage_ladder(50.0);
-        assert_eq!(capped, [50.0, 75.0, 80.0, 80.0]);
-    }
-
-    /// Test 5 (P1-1): 4-tier slippage ladder early-stops on min_notional rejection,
-    /// light-leg top-up skips when margin < 1.05x, and Step 5 invokes bump_and_flatten_leg
-    /// strictly at most once to flatten a sub-min-notional single-leg residual.
-    #[tokio::test]
-    async fn five_step_rescue_early_stops_on_min_notional_and_bumps_once() {
+    async fn setup_rescue(
+        va: Arc<RescueMockVenue>,
+        vb: Arc<RescueMockVenue>,
+        avail_b: Option<f64>,
+    ) -> (RescueEngine, LegRef, LegRef) {
         let catalog = Arc::new(MarketCatalog::new());
         catalog.seed_instruments(vec![
             Instrument {
@@ -610,32 +950,42 @@ mod tests {
         let (tx, _) = broadcast::channel::<ExecutionEvent>(32);
         let orders = Arc::new(OrderStore::new());
         let accounts = Arc::new(AccountManager::new(Arc::clone(&orders), tx.clone()));
-        // Leg A has +0.05 BTC ($5 < $10 min_notional), Leg B has 0.0 (and no available_usd => Step 3 skips).
-        let va = Arc::new(DustRescueMockVenue::new("ex-a", 0.05));
-        let vb = Arc::new(DustRescueMockVenue::new("ex-b", 0.0));
         accounts
-            .register_venue("acc-a".into(), "ex-a".into(), va.clone(), false)
+            .register_venue("acc-a".into(), "ex-a".into(), va, false)
             .await
             .unwrap();
         accounts
-            .register_venue("acc-b".into(), "ex-b".into(), vb.clone(), false)
+            .register_venue("acc-b".into(), "ex-b".into(), vb, false)
             .await
             .unwrap();
+        if let Some(av) = avail_b {
+            let _ = accounts.private_event_tx().send(PrivateEvent::AccountUpdated(AccountLive {
+                account_id: "acc-b".into(),
+                adapter_id: "ex-b".into(),
+                wallet_key: Some("0x0".into()),
+                status: "connected".into(),
+                latency_ms: Some(10),
+                equity_usd: av,
+                available_usd: Some(av),
+                pnl_usd: Some(0.0),
+                currency: "USDC".into(),
+                positions: vec![],
+                error: None,
+                source: "ws".into(),
+                degraded: false,
+                ts: now_ms(),
+            }));
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
 
         let reconcile = Arc::new(ReconcileEngine::new(
             Arc::clone(&accounts),
             Arc::clone(&orders),
             tx.clone(),
-        ));
+        ).with_stable_check_interval_ms(10));
         let exec = Arc::new(ExecutionEngine::new(
-            accounts,
-            orders,
-            catalog,
-            reconcile,
-            tx,
+            accounts, orders, catalog, reconcile, tx,
         ));
-        let rescue = RescueEngine::new(exec);
-
         let leg_a = LegRef {
             account_id: "acc-a".into(),
             exchange_id: "ex-a".into(),
@@ -646,9 +996,37 @@ mod tests {
             exchange_id: "ex-b".into(),
             symbol: "BTC".into(),
         };
+        (RescueEngine::new(exec), leg_a, leg_b)
+    }
+
+    fn simple_book(ex: &str, bid: f64, ask: f64, sz: f64) -> OrderBook {
+        OrderBook {
+            adapter_id: ex.into(),
+            symbol: "BTC".into(),
+            bids: vec![PriceLevel(bid, sz)],
+            asks: vec![PriceLevel(ask, sz)],
+            ts: now_ms(),
+        }
+    }
+
+    #[test]
+    fn rescue_slippage_ladder_escalates_and_caps_at_80_bps() {
+        let ladder = rescue_slippage_ladder(20.0);
+        assert_eq!(ladder, [20.0, 30.0, 45.0, 70.0]);
+        let capped = rescue_slippage_ladder(50.0);
+        assert_eq!(capped, [50.0, 75.0, 80.0, 80.0]);
+    }
+
+    #[tokio::test]
+    async fn branch_a_carries_micro_imbalance_below_min_notional() {
+        // Both legs non-zero: +2.05 vs -2.00 -> net delta 0.05 * $100 = $5 < $10 min_notional.
+        let va = Arc::new(RescueMockVenue::new("ex-a", 2.05, true));
+        let vb = Arc::new(RescueMockVenue::new("ex-b", -2.00, true));
+        let (rescue, leg_a, leg_b) = setup_rescue(va.clone(), vb.clone(), Some(500.0)).await;
+
         let res = rescue
             .rescue_full(
-                "s-dust",
+                "s-micro",
                 &leg_a,
                 &leg_b,
                 100.0,
@@ -660,31 +1038,163 @@ mod tests {
                     step_b: 0.01,
                     min_notional_a: 10.0,
                     min_notional_b: 10.0,
-                    leverage_a: 1.0,
-                    leverage_b: 1.0,
-                    dust_notional_usd: 1.0,
+                    grace_ms: 0,
+                    ..RescueContext::default()
+                },
+            )
+            .await;
+
+        assert_eq!(res.action, RescueAction::CarryMicroImbalance);
+        assert!(!res.bump_and_flatten_used);
+        assert!(va.orders.lock().unwrap().is_empty());
+        assert!(vb.orders.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn branch_a_prefers_cheaper_light_leg_topup_on_open() {
+        // Open-induced gap: A=+1.0, B=-0.5 -> delta=0.5 ($50).
+        // Light leg B has tight book & $500 margin; top-up cost < heavy-leg close cost (2x fee + spread).
+        let va = Arc::new(RescueMockVenue::new("ex-a", 1.0, true));
+        let vb = Arc::new(RescueMockVenue::new("ex-b", -0.5, true));
+        let (rescue, leg_a, leg_b) = setup_rescue(va.clone(), vb.clone(), Some(500.0)).await;
+
+        let res = rescue
+            .rescue_full(
+                "s-topup",
+                &leg_a,
+                &leg_b,
+                100.0,
+                100.0,
+                20.0,
+                0.005,
+                RescueContext {
+                    step_a: 0.01,
+                    step_b: 0.01,
+                    min_notional_a: 10.0,
+                    min_notional_b: 10.0,
+                    leverage_a: 5.0,
+                    leverage_b: 5.0,
+                    grace_ms: 0,
+                    is_open_trade: true,
+                    fee_bps_a: 4.5,
+                    fee_bps_b: 4.5,
+                    book_a: Some(simple_book("ex-a", 99.95, 100.05, 10.0)),
+                    book_b: Some(simple_book("ex-b", 99.99, 100.01, 10.0)),
+                    ..RescueContext::default()
+                },
+            )
+            .await;
+
+        assert_eq!(res.action, RescueAction::FlattenedExposedLeg);
+        assert!((*va.pos_qty.lock().unwrap() - 1.0).abs() < 1e-9);
+        assert!((*vb.pos_qty.lock().unwrap() + 1.0).abs() < 1e-9);
+        assert!(va.orders.lock().unwrap().is_empty());
+        assert_eq!(vb.orders.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn branch_b_direct_reduce_only_flattens_dust_without_bump() {
+        // Single-leg dust +0.05 ($5 < $10), venue accepts reduce_only -> NO bump_and_flatten needed!
+        let va = Arc::new(RescueMockVenue::new("ex-a", 0.05, false));
+        let vb = Arc::new(RescueMockVenue::new("ex-b", 0.0, false));
+        let (rescue, leg_a, leg_b) = setup_rescue(va.clone(), vb.clone(), None).await;
+
+        let res = rescue
+            .rescue_full(
+                "s-direct-dust",
+                &leg_a,
+                &leg_b,
+                100.0,
+                100.0,
+                20.0,
+                0.005,
+                RescueContext {
+                    step_a: 0.01,
+                    step_b: 0.01,
+                    min_notional_a: 10.0,
+                    min_notional_b: 10.0,
+                    grace_ms: 0,
+                    ..RescueContext::default()
+                },
+            )
+            .await;
+
+        assert_eq!(res.action, RescueAction::FlattenedExposedLeg);
+        assert!(!res.bump_and_flatten_used);
+        assert!(va.pos_qty.lock().unwrap().abs() < 1e-9);
+        assert_eq!(va.orders.lock().unwrap().len(), 1);
+        assert!(va.orders.lock().unwrap()[0].reduce_only);
+    }
+
+    #[tokio::test]
+    async fn branch_b_min_notional_triggers_single_bump_and_flatten() {
+        // Single-leg dust +0.05 ($5 < $10), venue rejects reduce_only with MinNotional
+        // -> early-stops ladder on first rejection, then calls bump_and_flatten_leg strictly once.
+        let va = Arc::new(RescueMockVenue::new("ex-a", 0.05, true));
+        let vb = Arc::new(RescueMockVenue::new("ex-b", 0.0, true));
+        let (rescue, leg_a, leg_b) = setup_rescue(va.clone(), vb.clone(), None).await;
+
+        let res = rescue
+            .rescue_full(
+                "s-bump",
+                &leg_a,
+                &leg_b,
+                100.0,
+                100.0,
+                20.0,
+                0.005,
+                RescueContext {
+                    step_a: 0.01,
+                    step_b: 0.01,
+                    min_notional_a: 10.0,
+                    min_notional_b: 10.0,
+                    grace_ms: 0,
+                    ..RescueContext::default()
                 },
             )
             .await;
 
         assert_eq!(res.action, RescueAction::BumpedAndFlattened);
         assert!(res.bump_and_flatten_used);
-        assert!(
-            va.pos_qty.lock().unwrap().abs() < 1e-9,
-            "Residual position must be completely flattened to 0"
-        );
-        // Step 2 must have stopped on the FIRST tier due to min_notional rejection (1 order),
-        // Step 5 tried 1 reduce_only IOC (rejected by min_notional), then 1 bump + 1 flatten = 4 orders total!
+        assert!(va.pos_qty.lock().unwrap().abs() < 1e-9);
         let sent_a = va.orders.lock().unwrap();
         let non_reduce_bumps = sent_a.iter().filter(|o| !o.reduce_only).count();
+        assert_eq!(non_reduce_bumps, 1, "bump MUST execute strictly once");
         assert_eq!(
-            non_reduce_bumps, 1,
-            "bump_and_flatten_leg MUST execute strictly at most 1 same-direction bump"
-        );
-        assert!(
-            sent_a.len() <= 4,
-            "Step 2 must early-stop on min_notional instead of sending all 4 ladder tiers, got {}",
+            sent_a.len(),
+            3,
+            "1 rejected reduce_only + 1 bump + 1 flatten = 3 orders, got {}",
             sent_a.len()
         );
+    }
+
+    #[tokio::test]
+    async fn branch_b_returns_failed_when_flatten_rejected_non_min_notional() {
+        let va = Arc::new(RescueMockVenue::rejecting_all("ex-a", 0.05));
+        let vb = Arc::new(RescueMockVenue::new("ex-b", 0.0, false));
+        let (rescue, leg_a, leg_b) = setup_rescue(va.clone(), vb.clone(), None).await;
+
+        let res = rescue
+            .rescue_full(
+                "s-fail",
+                &leg_a,
+                &leg_b,
+                100.0,
+                100.0,
+                20.0,
+                0.005,
+                RescueContext {
+                    step_a: 0.01,
+                    step_b: 0.01,
+                    min_notional_a: 10.0,
+                    min_notional_b: 10.0,
+                    grace_ms: 0,
+                    ..RescueContext::default()
+                },
+            )
+            .await;
+
+        assert_eq!(res.action, RescueAction::Failed);
+        assert!(!res.bump_and_flatten_used);
     }
 }

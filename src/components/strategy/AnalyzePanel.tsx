@@ -275,9 +275,9 @@ function AutoPoolView({
                 <th className="py-2.5 px-3 font-medium">标的</th>
                 <th className="py-2.5 px-3 font-medium">已录</th>
                 <th className="py-2.5 px-3 font-medium">中线</th>
-                <th className="py-2.5 px-3 font-medium">上轨 (p90)</th>
-                <th className="py-2.5 px-3 font-medium">下轨 (p90)</th>
-                <th className="py-2.5 px-3 font-medium">来回空间</th>
+                <th className="py-2.5 px-3 font-medium">净上轨 (p90)</th>
+                <th className="py-2.5 px-3 font-medium">净下轨 (p90)</th>
+                <th className="py-2.5 px-3 font-medium">净往返空间</th>
                 <th className="py-2.5 px-3 font-medium">日触发 (卖/买)</th>
                 <th className="py-2.5 px-3 font-medium w-32">综合分</th>
                 <th className="py-2.5 px-3 font-medium">状态</th>

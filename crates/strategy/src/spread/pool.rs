@@ -102,8 +102,12 @@ impl AutoPool {
         self.premium.analyze_pair(pair_key, fee_bps_total)
     }
 
-    /// Rank all monitored symbols in `candidates` using **50/50 average-rank percentile**
-    /// across qualified entries (`0.5 * space_percentile + 0.5 * min_freq_percentile`).
+    /// Rank ALL ready symbols (`valid_minutes >= 30`) across the entire pool using
+    /// **50/50 average-rank percentile** (`0.5 * space_percentile + 0.5 * min_freq_percentile`),
+    /// then scan top-down to mark the first symbol meeting `net_upper >= min_upper && net_lower >= min_lower`
+    /// as `is_top_hit = true`.
+    ///
+    /// All `upper_bps`, `lower_bps`, and `rt_room_bps` values are net-of-fee.
     pub fn analyze_pool(
         &self,
         exchange_a: &str,
@@ -127,7 +131,8 @@ impl AutoPool {
         let mut entries = Vec::with_capacity(candidates.len());
         let mut ready_count = 0usize;
         let mut warmup_count = 0usize;
-        let mut qualified_indices: Vec<usize> = Vec::new();
+        let mut qualified_count = 0usize;
+        let mut ready_indices: Vec<usize> = Vec::new();
 
         for c in candidates {
             let pk = Self::pair_key(exchange_a, &c.symbol_a, exchange_b, &c.symbol_b);
@@ -162,17 +167,23 @@ impl AutoPool {
 
             let analysis = self.premium.analyze_pair(&pk, fee_bps_total);
             let is_warmup = valid_minutes < WARMUP_MIN_MINUTES;
+            let idx = entries.len();
             if is_warmup {
                 warmup_count += 1;
             } else {
                 ready_count += 1;
+                ready_indices.push(idx);
             }
 
-            let net_upper = (analysis.upper - fee_bps_total).max(0.0);
-            let net_lower = (analysis.lower - fee_bps_total).max(0.0);
+            // `analysis.upper` and `analysis.lower` are already net-of-fee.
+            let net_upper = analysis.upper;
+            let net_lower = analysis.lower;
             let upper_ok = !is_warmup && net_upper >= min_up;
             let lower_ok = !is_warmup && net_lower >= min_lo;
             let qualified = upper_ok && lower_ok;
+            if qualified {
+                qualified_count += 1;
+            }
             let rt_room = net_upper + net_lower;
 
             // Pick the tier closest to `min_up.min(min_lo)` (default 4.0 bps) for min_freq_per_day.
@@ -189,11 +200,6 @@ impl AutoPool {
                 .unwrap_or((0.0, 0.0));
             let min_freq = sell_pd.min(buy_pd);
 
-            let idx = entries.len();
-            if qualified {
-                qualified_indices.push(idx);
-            }
-
             entries.push(AutoPoolEntry {
                 rank: None,
                 symbol: c.base_symbol.clone(),
@@ -202,8 +208,8 @@ impl AutoPool {
                 samples: analysis.samples,
                 is_warmup,
                 midline_bps: Some(analysis.midline),
-                upper_bps: Some(analysis.upper),
-                lower_bps: Some(analysis.lower),
+                upper_bps: Some(net_upper),
+                lower_bps: Some(net_lower),
                 rt_room_bps: Some(rt_room),
                 sell_min_per_day: sell_pd,
                 buy_min_per_day: buy_pd,
@@ -219,14 +225,13 @@ impl AutoPool {
             });
         }
 
-        // Compute 50/50 average-rank percentile scores across all qualified entries.
-        let qualified_count = qualified_indices.len();
-        if qualified_count > 0 {
-            let space_vals: Vec<f64> = qualified_indices
+        // Rank ALL ready symbols (>= 30m) across the entire pool before threshold matching.
+        if !ready_indices.is_empty() {
+            let space_vals: Vec<f64> = ready_indices
                 .iter()
                 .map(|&i| entries[i].rt_room_bps.unwrap_or(0.0))
                 .collect();
-            let freq_vals: Vec<f64> = qualified_indices
+            let freq_vals: Vec<f64> = ready_indices
                 .iter()
                 .map(|&i| entries[i].min_freq_per_day)
                 .collect();
@@ -234,7 +239,7 @@ impl AutoPool {
             let space_pcts = average_rank_percentiles(&space_vals);
             let freq_pcts = average_rank_percentiles(&freq_vals);
 
-            for (pos, &entry_idx) in qualified_indices.iter().enumerate() {
+            for (pos, &entry_idx) in ready_indices.iter().enumerate() {
                 let s_pct = space_pcts[pos] * 100.0;
                 let f_pct = freq_pcts[pos] * 100.0;
                 entries[entry_idx].space_score = s_pct;
@@ -243,9 +248,10 @@ impl AutoPool {
             }
         }
 
+        // Sort: ready before warmup, then total_score desc, rt_room desc, samples desc, symbol asc.
         entries.sort_by(|a, b| {
-            b.qualified
-                .cmp(&a.qualified)
+            a.is_warmup
+                .cmp(&b.is_warmup)
                 .then_with(|| {
                     b.total_score
                         .partial_cmp(&a.total_score)
@@ -261,14 +267,17 @@ impl AutoPool {
                 .then_with(|| a.symbol.cmp(&b.symbol))
         });
 
+        // Assign full-pool rank to all ready symbols, and mark the first qualified hit top-down.
         let mut next_rank = 1usize;
+        let mut found_top_hit = false;
         for entry in &mut entries {
-            if entry.qualified {
+            if !entry.is_warmup {
                 entry.rank = Some(next_rank);
-                if next_rank == 1 {
-                    entry.is_top_hit = true;
-                }
                 next_rank += 1;
+                if entry.qualified && !found_top_hit {
+                    entry.is_top_hit = true;
+                    found_top_hit = true;
+                }
             }
         }
 

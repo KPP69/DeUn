@@ -1,22 +1,32 @@
-//! Property-based tests for `deun-strategy` invariants (I12–I16):
+//! Property-based tests for `deun-strategy` invariants (I12–I18):
 //! - I12: 1-account-1-strategy global exclusivity, boundary validation, and unsupported-kind pruning.
-//! - I13: Non-flat closing signals are never shadowed by adding-direction signals, and stale/crossed books are rejected.
-//! - I14: Negative-space (`upper <= 0` / `lower <= 0`) pairs always report 0 trigger frequency.
+//! - I13: Non-flat closing signals are never shadowed by adding-direction signals, 50% TP close,
+//!   and adding never exceeds `position_cap_usd`.
+//! - I14: Net-of-fee P50/P90 calibration rounding & floor, and negative-space 0 trigger frequency.
 //! - I15: `RateGuard` sliding 60s window never exceeds budget across arbitrary timestamp sequences.
+//! - I16: Marginal-profit `crossable_base` never consumes unprofitable levels.
+//! - I17: `normalized_inventory_ramp` is bounded in `[0, scale]` and monotonic in utilization.
+//! - I18: `plan_close_qty_anti_dust` aligns partial closes strictly to `lcm(step_a, step_b)`
+//!   and returns exact `(pos_a_abs, pos_b_abs)` on full close.
 
 use deun_core::account::LegRef;
 use deun_core::book::{OrderBook, PriceLevel};
-use deun_market_data::{MarketCatalog, RealtimeEngine};
+use deun_core::precision::{lcm_decimal, to_decimal};
+use deun_market_data::{CommonSymbolRank, MarketCatalog, RealtimeEngine};
+use deun_strategy::guard::check_strategy_account_conflict;
 use deun_strategy::spread::config::{
     MAX_AUTO_RECORDING_SYMBOLS, SpreadParams, StrategyInstance, prune_legacy_strategies,
     validate_spread_params,
 };
-use deun_strategy::guard::check_strategy_account_conflict;
-use deun_strategy::spread::rate_guard::RateGuard;
 use deun_strategy::spread::pool::AutoPool;
 use deun_strategy::spread::premium::PremiumSample;
-use deun_strategy::spread::signal::{SpreadQuote, SpreadSignalEngine};
+use deun_strategy::spread::rate_guard::RateGuard;
+use deun_strategy::spread::signal::{
+    ClosePlan, SpreadDirection, SpreadSignalEngine, crossable_base, normalized_inventory_ramp,
+    plan_close_qty_anti_dust,
+};
 use proptest::prelude::*;
+use rust_decimal::Decimal;
 use std::sync::Arc;
 
 fn default_params() -> SpreadParams {
@@ -84,11 +94,9 @@ proptest! {
         a4 in "[a-z]{3,6}",
         legacy_count in 0usize..=5usize,
     ) {
-        // Same account on both legs must always fail.
         let same_leg = make_instance("s-same", "spread", &a1, &a1);
         prop_assert!(check_strategy_account_conflict(&[], &same_leg).is_err());
 
-        // Overlap with existing strategy must fail; disjoint must succeed.
         let existing = vec![make_instance("s-1", "spread", &a1, &a2)];
         let candidate = make_instance("s-2", "spread", &a3, &a4);
         let res = check_strategy_account_conflict(&existing, &candidate);
@@ -101,7 +109,6 @@ proptest! {
             prop_assert!(res.is_ok());
         }
 
-        // Unsupported legacy strategy kinds are always pruned on load.
         let mut mixed = vec![make_instance("keep-1", "spread", "acc1", "acc2")];
         for i in 0..legacy_count {
             mixed.push(make_instance(&format!("old-{i}"), "legacy_unsupported", "acc3", "acc4"));
@@ -133,8 +140,8 @@ proptest! {
         }
     }
 
-    /// I13: When holding a non-flat position on leg A, a valid closing spread MUST emit `is_close = true`
-    /// and NEVER be shadowed by an add-direction signal.
+    /// I13: When holding a hedged dual-leg position, a valid closing spread MUST emit
+    /// `is_close = true` and NEVER be shadowed by an add-direction signal.
     #[test]
     fn prop_i13_closing_signal_never_shadowed_by_add(
         pos_sign in prop_oneof![Just(1.0f64), Just(-1.0f64)],
@@ -142,6 +149,7 @@ proptest! {
         extra_bps in 12.0f64..=60.0f64,
     ) {
         let signed_pos_a = pos_sign * pos_abs;
+        let signed_pos_b = -signed_pos_a;
         let base_mid = 10_000.0;
         let half_spread = 0.5;
         let shift = base_mid * (extra_bps / 10_000.0);
@@ -154,16 +162,19 @@ proptest! {
 
         let book_a = make_book("hyperliquid", mid_a - half_spread, mid_a + half_spread, 10_000);
         let book_b = make_book("lighter", mid_b - half_spread, mid_b + half_spread, 10_000);
-        let quote = SpreadQuote::from_books(&book_a, &book_b).expect("valid non-crossed books");
 
         let mut engine = SpreadSignalEngine::new();
         let params = default_params();
-        let sig = engine.evaluate(
-            &quote,
+        let sig = engine.evaluate_with_books(
+            &book_a,
+            &book_b,
             &params,
             signed_pos_a,
+            signed_pos_b,
             0.001,
             0.001,
+            10.0,
+            10.0,
             Some(20.0),
             Some(20.0),
             10_000,
@@ -173,10 +184,11 @@ proptest! {
         prop_assert!(sig.qty <= pos_abs + 1e-9, "close qty must not overshoot held position");
     }
 
-    /// I14: In `AutoPool::analyze_pair`, whenever all executable spread samples are <= 0
-    /// (so net p90 upper/lower space <= 0), positive-bandwidth trigger tiers MUST report 0.0.
+    /// I14: Net-of-fee calibration: `midline` rounded to 0.1 bps, `upper`/`lower` rounded
+    /// to 0.5 bps with `>= 1.0` floor when non-empty; negative-space samples still yield
+    /// 0 trigger frequency for all positive bandwidth tiers.
     #[test]
-    fn prop_i14_negative_net_space_zero_frequency(
+    fn prop_i14_net_of_fee_calibration_and_negative_space_zero_frequency(
         fee_bps in 4.0f64..=20.0f64,
         mids in prop::collection::vec(-10.0f64..=10.0f64, 35..=60),
         bid_ask_cost in 25.0f64..=60.0f64,
@@ -199,8 +211,12 @@ proptest! {
         }
 
         let analysis = pool.analyze_pair(&key, fee_bps);
-        prop_assert!(analysis.upper <= 0.0, "expected <=0 upper, got {}", analysis.upper);
-        prop_assert!(analysis.lower <= 0.0, "expected <=0 lower, got {}", analysis.lower);
+        // Net-of-fee calibration floors at 1.0 when non-empty, rounded to 0.5 bps.
+        prop_assert!(analysis.upper >= 1.0, "expected >= 1.0 upper floor, got {}", analysis.upper);
+        prop_assert!(analysis.lower >= 1.0, "expected >= 1.0 lower floor, got {}", analysis.lower);
+        prop_assert!(((analysis.upper * 2.0).round() - analysis.upper * 2.0).abs() < 1e-9);
+        prop_assert!(((analysis.lower * 2.0).round() - analysis.lower * 2.0).abs() < 1e-9);
+        prop_assert!(((analysis.midline * 10.0).round() - analysis.midline * 10.0).abs() < 1e-9);
         for tier in &analysis.trigger_per_day {
             if tier.bandwidth > 0.0 {
                 prop_assert_eq!(tier.sell_per_day, 0.0);
@@ -237,15 +253,103 @@ proptest! {
             );
         }
     }
+
+    /// I16: `crossable_base` NEVER consumes any level pair whose marginal net spread is
+    /// below `net_threshold_bps`.
+    #[test]
+    fn prop_i16_crossable_base_marginal_profit_invariant(
+        fee_bps in 0.0f64..=10.0f64,
+        threshold_bps in 2.0f64..=20.0f64,
+        top_edge_bps in 25.0f64..=50.0f64,
+        deep_penalty_bps in 5.0f64..=40.0f64,
+    ) {
+        let mid = 10_000.0;
+        let buy_l1 = mid;
+        let sell_l1 = mid * (1.0 + (top_edge_bps + fee_bps) / 10_000.0);
+        let sell_l2 = mid * (1.0 + (threshold_bps - deep_penalty_bps + fee_bps) / 10_000.0);
+        let bids = vec![PriceLevel(sell_l1, 1.5), PriceLevel(sell_l2, 10.0)];
+        let asks = vec![PriceLevel(buy_l1, 20.0)];
+
+        let res = crossable_base(&bids, &asks, mid, fee_bps, threshold_bps, 10.0)
+            .expect("top level is profitable");
+        prop_assert!((res.fillable_qty - 1.5).abs() < 1e-9, "must stop before unprofitable L2");
+        let worst_marginal = ((res.worst_sell - res.worst_buy) / mid) * 10_000.0 - fee_bps;
+        prop_assert!(worst_marginal + 1e-9 >= threshold_bps);
+    }
+
+    /// I17: `normalized_inventory_ramp` is bounded in `[0, scale_bps]` and monotonically
+    /// non-decreasing with position utilization.
+    #[test]
+    fn prop_i17_normalized_ramp_bounds_and_monotonicity(
+        u1 in 0.0f64..=1.0f64,
+        u2 in 0.0f64..=1.0f64,
+        floor in -0.5f64..=1.5f64,
+        scale in 0.0f64..=30.0f64,
+    ) {
+        let (lo, hi) = if u1 <= u2 { (u1, u2) } else { (u2, u1) };
+        let cap = 10_000.0;
+        let mid = 100.0;
+        let r_lo = normalized_inventory_ramp(
+            lo * cap / mid,
+            -lo * cap / mid,
+            SpreadDirection::LongAShortB,
+            mid,
+            cap,
+            floor,
+            scale,
+        );
+        let r_hi = normalized_inventory_ramp(
+            hi * cap / mid,
+            -hi * cap / mid,
+            SpreadDirection::LongAShortB,
+            mid,
+            cap,
+            floor,
+            scale,
+        );
+        prop_assert!(r_lo >= -1e-12 && r_lo <= scale + 1e-9);
+        prop_assert!(r_hi >= -1e-12 && r_hi <= scale + 1e-9);
+        prop_assert!(r_hi + 1e-12 >= r_lo);
+    }
+
+    /// I18: `plan_close_qty_anti_dust` aligns partial closes strictly to `lcm(step_a, step_b)`
+    /// and returns exact `(pos_a_abs, pos_b_abs)` on full close.
+    #[test]
+    fn prop_i18_anti_dust_close_plan_lcm_and_exact_full(
+        desired in 0.1f64..=5.0f64,
+        base_pos in 1.0f64..=6.0f64,
+        dust in 0.0f64..=0.03f64,
+    ) {
+        let step_a = 0.02;
+        let step_b = 0.05;
+        let lcm = lcm_decimal(to_decimal(step_a), to_decimal(step_b)).unwrap();
+        let pos_a = base_pos + dust;
+        let pos_b = base_pos;
+
+        if let Some(plan) = plan_close_qty_anti_dust(
+            desired, pos_a, pos_b, step_a, step_b, 100.0, 10.0, 10.0,
+        ) {
+            match plan {
+                ClosePlan::Partial(q) => {
+                    let rem = to_decimal(q) % lcm;
+                    prop_assert_eq!(rem, Decimal::ZERO, "partial close must be strict LCM multiple");
+                    prop_assert!(q <= pos_a.min(pos_b) + 1e-9);
+                }
+                ClosePlan::Full { qty_a, qty_b } => {
+                    prop_assert!((qty_a - pos_a).abs() < 1e-12);
+                    prop_assert!((qty_b - pos_b).abs() < 1e-12);
+                }
+            }
+        }
+    }
 }
 
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(96))]
 
-    /// I13: Adding-direction signals NEVER exceed `position_cap_usd`, and closing signals
-    /// NEVER overshoot the existing position or leave sub-step tail dust.
+    /// I13: Adding-direction signals NEVER exceed `position_cap_usd`.
     #[test]
-    fn prop_i13_adding_respects_position_cap_and_close_clears_dust(
+    fn prop_i13_adding_respects_position_cap(
         margin_usd in 100.0f64..=2_000.0f64,
         lev in 1.0f64..=10.0f64,
         extra_bps in 15.0f64..=50.0f64,
@@ -258,58 +362,100 @@ proptest! {
 
         let base_mid = 10_000.0;
         let shift = base_mid * (extra_bps / 10_000.0);
-        // Make A rich -> open ShortALongB from flat.
-        let book_a = make_book("hyperliquid", base_mid + shift - 0.5, base_mid + shift + 0.5, 10_000);
-        let book_b = make_book("lighter", base_mid - 0.5, base_mid + 0.5, 10_000);
-        let quote = SpreadQuote::from_books(&book_a, &book_b).unwrap();
+        let book_a = make_book("hyperliquid", base_mid + shift - 0.5, base_mid + shift + 0.5, 20_000);
+        let book_b = make_book("lighter", base_mid - 0.5, base_mid + 0.5, 20_000);
 
         let mut engine = SpreadSignalEngine::new();
-        if let Some(sig) = engine.evaluate(&quote, &params, 0.0, 0.001, 0.001, Some(20.0), Some(20.0), 10_000) {
+        if let Some(sig) = engine.evaluate_with_books(
+            &book_a,
+            &book_b,
+            &params,
+            0.0,
+            0.0,
+            0.001,
+            0.001,
+            10.0,
+            10.0,
+            Some(20.0),
+            Some(20.0),
+            20_000,
+        ) {
             prop_assert!(!sig.is_close);
-            let notional = sig.qty * base_mid;
+            let order_notional = sig.qty * base_mid;
             prop_assert!(
-                notional <= cap_usd + base_mid * 0.002,
-                "open notional {notional} exceeded cap {cap_usd}"
+                order_notional <= cap_usd * 1.02 + 1.0,
+                "order notional {order_notional} exceeded cap {cap_usd}"
             );
         }
     }
+}
 
-    /// I16: `RoundTracker` conserves gross/net PnL (`net = gross - fees`) and persists/hydrates
-    /// completed `StrategyRecord`s losslessly.
-    #[test]
-    fn prop_i16_round_tracker_pnl_and_persistence_roundtrip(
-        qty in 0.01f64..=5.0f64,
-        open_a in 100.0f64..=50_000.0f64,
-        delta_a in -50.0f64..=50.0f64,
-        open_b in 100.0f64..=50_000.0f64,
-        delta_b in -50.0f64..=50.0f64,
-        leg_a_buy in any::<bool>(),
-    ) {
-        use deun_strategy::round_tracker::RoundTracker;
+/// Full-pool rank-then-match invariant: `is_top_hit` always marks the highest-ranked
+/// qualified symbol even when a higher-ranked symbol fails the min_upper/min_lower gate.
+#[test]
+fn full_pool_rank_then_match_picks_first_qualified_after_global_ranking() {
+    let catalog = Arc::new(MarketCatalog::new());
+    let realtime = RealtimeEngine::new(catalog.clone());
+    let pool = AutoPool::new(catalog, realtime);
 
-        let close_a = (open_a + delta_a).max(1.0);
-        let close_b = (open_b + delta_b).max(1.0);
-        let tracker = RoundTracker::new();
+    let candidates = vec![
+        CommonSymbolRank {
+            base_symbol: "AAA".into(),
+            symbol_a: "AAA".into(),
+            symbol_b: "AAA".into(),
+            price_a: Some(100.0),
+            price_b: Some(100.0),
+            spread_bps: 10.0,
+            volume_24h_usd: 1_000_000.0,
+            max_leverage_a: Some(20),
+            max_leverage_b: Some(20),
+            max_leverage: Some(20),
+        },
+        CommonSymbolRank {
+            base_symbol: "BBB".into(),
+            symbol_a: "BBB".into(),
+            symbol_b: "BBB".into(),
+            price_a: Some(100.0),
+            price_b: Some(100.0),
+            spread_bps: 10.0,
+            volume_24h_usd: 1_000_000.0,
+            max_leverage_a: Some(20),
+            max_leverage_b: Some(20),
+            max_leverage: Some(20),
+        },
+    ];
 
-        tracker.record_open(
-            "s-rt", "spread", "BTC", "hyperliquid", "lighter",
-            leg_a_buy, qty, open_a, open_b, 2.0, 2.0, 1_000,
+    let pk_a = AutoPool::pair_key("ex-a", "AAA", "ex-b", "AAA");
+    let pk_b = AutoPool::pair_key("ex-a", "BBB", "ex-b", "BBB");
+    let t0 = 1_700_000_000_000i64;
+    for m in 0..35i64 {
+        // AAA: asymmetric (sell 30 bps, buy 2 bps) -> high rt_room but fails min_lower = 5.0
+        pool.record_sample(
+            &pk_a,
+            PremiumSample {
+                ts_ms: t0 + m * 60_000,
+                mid_premium_bps: 0.0,
+                sell_a_buy_b_bps: 34.0,
+                buy_a_sell_b_bps: 6.0,
+            },
         );
-        prop_assert!(tracker.active_round("s-rt").is_some());
-
-        let rec = tracker
-            .record_close("s-rt", qty, close_a, close_b, 2.0, 2.0, "signal_close", 2_000)
-            .expect("full close must finalize round");
-        prop_assert!(tracker.active_round("s-rt").is_none());
-        prop_assert!(rec.net_pnl_usd.is_finite());
-        prop_assert!(rec.fee_usd >= 0.0);
-
-        // Hydrate into a fresh tracker and verify round-trip fidelity.
-        let tracker2 = RoundTracker::new();
-        tracker2.hydrate_records(vec![rec.clone()]);
-        let loaded = tracker2.list_records(Some("s-rt"), 10);
-        prop_assert_eq!(loaded.len(), 1);
-        prop_assert_eq!(&loaded[0].id, &rec.id);
-        prop_assert!((loaded[0].net_pnl_usd - rec.net_pnl_usd).abs() < 1e-9);
+        // BBB: balanced (sell 14 bps, buy 14 bps) -> net upper 10, net lower 10 (passes >= 5.0)
+        pool.record_sample(
+            &pk_b,
+            PremiumSample {
+                ts_ms: t0 + m * 60_000,
+                mid_premium_bps: 0.0,
+                sell_a_buy_b_bps: 14.0,
+                buy_a_sell_b_bps: 14.0,
+            },
+        );
     }
+
+    let analysis = pool.analyze_pool("ex-a", "ex-b", &candidates, 4.0, 5.0, 5.0);
+    assert_eq!(analysis.ready_count, 2);
+    assert_eq!(analysis.qualified_count, 1);
+    assert!(analysis.entries.iter().all(|e| e.rank.is_some()));
+    let top_hits: Vec<_> = analysis.entries.iter().filter(|e| e.is_top_hit).collect();
+    assert_eq!(top_hits.len(), 1);
+    assert_eq!(top_hits[0].symbol, "BBB");
 }

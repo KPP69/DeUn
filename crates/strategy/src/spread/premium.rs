@@ -302,8 +302,14 @@ fn empty_analysis() -> PremiumAnalysis {
     }
 }
 
-/// Compute p50 midline, p90 upper/lower excursions, and full 11-tier daily
-/// trigger frequencies over a deque of 1-minute buckets.
+/// Compute fee-adjusted p50 midline, net-of-fee p90 upper/lower excursions, and
+/// full 11-tier daily trigger frequencies over a deque of 1-minute buckets.
+///
+/// - `midline = (P50(mid_bps) * 10.0).round() / 10.0`
+/// - `sell_room = sell_a_buy_b_bps - midline - fee`
+/// - `buy_room  = buy_a_sell_b_bps + midline - fee`
+/// - `upper = ((P90(sell_room) * 2.0).round() / 2.0).max(1.0)` (0.0 when empty)
+/// - `lower = ((P90(buy_room) * 2.0).round() / 2.0).max(1.0)` (0.0 when empty)
 pub fn analyze_minute_buckets(
     buckets: &VecDeque<MinuteBucket>,
     fee_bps_total: f64,
@@ -315,45 +321,36 @@ pub fn analyze_minute_buckets(
 
     let minutes = valid_minutes as f64;
     let scale_to_day = 1440.0 / minutes.max(1.0);
+    let fee = fee_bps_total.max(0.0);
 
     let mut mids: Vec<f64> = buckets.iter().map(|b| b.mid_bps).collect();
     mids.sort_by(|a, b| a.total_cmp(b));
-    let midline = percentile_sorted(&mids, 0.50);
+    let midline = (percentile_sorted(&mids, 0.50) * 10.0).round() / 10.0;
 
-    let mut up_devs: Vec<f64> = buckets
+    let mut sell_rooms: Vec<f64> = buckets
         .iter()
-        .map(|b| b.sell_a_buy_b_bps - midline)
+        .map(|b| b.sell_a_buy_b_bps - midline - fee)
         .collect();
-    let mut lo_devs: Vec<f64> = buckets
+    let mut buy_rooms: Vec<f64> = buckets
         .iter()
-        .map(|b| b.buy_a_sell_b_bps + midline)
+        .map(|b| b.buy_a_sell_b_bps + midline - fee)
         .collect();
-    up_devs.sort_by(|a, b| a.total_cmp(b));
-    lo_devs.sort_by(|a, b| a.total_cmp(b));
+    sell_rooms.sort_by(|a, b| a.total_cmp(b));
+    buy_rooms.sort_by(|a, b| a.total_cmp(b));
 
-    let upper = percentile_sorted(&up_devs, 0.90).max(0.0);
-    let lower = percentile_sorted(&lo_devs, 0.90).max(0.0);
+    let upper = ((percentile_sorted(&sell_rooms, 0.90) * 2.0).round() / 2.0).max(1.0);
+    let lower = ((percentile_sorted(&buy_rooms, 0.90) * 2.0).round() / 2.0).max(1.0);
 
-    let fee = fee_bps_total.max(0.0);
     let mut tiers = Vec::with_capacity(PREMIUM_TIERS_BPS.len());
     for bw in PREMIUM_TIERS_BPS {
-        let thresh = bw + fee;
-        let sell_hits = if upper > 0.0 {
-            buckets
-                .iter()
-                .filter(|b| b.sell_a_buy_b_bps - midline >= thresh)
-                .count()
-        } else {
-            0
-        };
-        let buy_hits = if lower > 0.0 {
-            buckets
-                .iter()
-                .filter(|b| b.buy_a_sell_b_bps + midline >= thresh)
-                .count()
-        } else {
-            0
-        };
+        let sell_hits = buckets
+            .iter()
+            .filter(|b| b.sell_a_buy_b_bps - midline - fee >= bw)
+            .count();
+        let buy_hits = buckets
+            .iter()
+            .filter(|b| b.buy_a_sell_b_bps + midline - fee >= bw)
+            .count();
         let sell_pd = (sell_hits as f64) * scale_to_day;
         let buy_pd = (buy_hits as f64) * scale_to_day;
         tiers.push(TriggerTier {
@@ -380,32 +377,6 @@ pub fn analyze_minute_buckets(
         trigger_per_day: tiers,
         warnings,
     }
-}
-
-/// Legacy/test helper accepting raw [`PremiumSample`]s and aggregating them into
-/// 1-minute buckets before computing [`PremiumAnalysis`].
-pub fn analyze_samples(samples: &VecDeque<PremiumSample>, fee_bps_total: f64) -> PremiumAnalysis {
-    let mut buckets: VecDeque<MinuteBucket> = VecDeque::new();
-    for &s in samples {
-        if !s.mid_premium_bps.is_finite()
-            || !s.sell_a_buy_b_bps.is_finite()
-            || !s.buy_a_sell_b_bps.is_finite()
-        {
-            continue;
-        }
-        let m = floor_minute_ts(s.ts_ms);
-        if let Some(back) = buckets.back_mut()
-            && back.minute_ts == m
-        {
-            back.merge(s);
-        } else {
-            buckets.push_back(MinuteBucket::from_sample(m, s));
-            while buckets.len() > MAX_MINUTE_BUCKETS {
-                buckets.pop_front();
-            }
-        }
-    }
-    analyze_minute_buckets(&buckets, fee_bps_total)
 }
 
 pub(crate) fn percentile_sorted(sorted: &[f64], p: f64) -> f64 {

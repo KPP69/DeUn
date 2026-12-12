@@ -1,32 +1,34 @@
 //! Mean-reversion spread execution loop (`spread/runner.rs`).
 //!
-//! Fixes P0-2, P0-3, P0-5, P0-6, P0-7, P1-1, P1-2:
-//! - Cooperative cancellation via `cancel_flag` + `cancel_notify` (zero `abort()`).
-//! - Low-frequency (20s) Auto pool sync & analysis decoupled from the 100ms tick.
-//! - Strict position-holding symbol lock in Auto mode (`select_active_symbol`).
-//! - 10s order-book freshness check (`check_book_freshness`) and
-//!   `(strategy_id, pair_key)` `last_send_book_ts` snapshot deduplication.
-//! - Non-blocking leverage prewarm on start / symbol lock and `ensure_leverage`
-//!   before opening orders.
-//! - Per-strategy round exclusive lock (`tokio::sync::Mutex<()>`) held across
-//!   dual-leg execution, REST verification, and 5-step rescue.
-//! - **Zero fake IOC fills (P0-2)**: NEVER falls back to `order.quantity` when
-//!   `filled_quantity == 0.0`. Both-leg 0-fill IOC orders record IOC zero-fill
-//!   cooldown ONLY (never written to `RoundTracker` or `orders_placed`).
-//! - 4-category tiered rejection cooldowns never increment fatal
-//!   `consecutive_failures` or trigger `auto_disabled`.
+//! Architecture:
+//! - **Decoupled 1s BBO sampler**: A dedicated lightweight background task samples
+//!   `realtime.get_book_arc` (zero-copy `Arc<OrderBook>`) every 1 second into
+//!   `AutoPool`'s 1-minute raw pre-fee buckets, never blocking the main signal loop.
+//! - **Event-driven main loop**: Wakes immediately on `MarketEvent::OrderBookUpdated`
+//!   for watched legs plus precise timers for `persist_sec`, `cooldown_sec`, and 20s
+//!   Auto pool sync/ranking, while keeping `(strategy_id, pair_key)` book-snapshot dedup.
+//! - **Unified 30m warmup & auto-calibration**: Both Manual and Auto modes require
+//!   `WARMUP_MIN_MINUTES = 30` valid 1-minute buckets before opening, backfill calibrated
+//!   net-of-fee `(midline, upper, lower)` into runtime + `slot.instance.params`, and
+//!   emit `StrategyEvent::ViewUpdated`.
+//! - **Authoritative dual-leg position & iron symbol lock**: Reads true `(pos_a, pos_b)`
+//!   from `AccountManager` + active/unresolved orders from `OrderStore`; auto-clears stale
+//!   `RoundTracker` entries when truly flat; strictly locks `active_symbol` whenever
+//!   `|pos_a| > 1e-12 || |pos_b| > 1e-12` (even `0.01` dust) or any active order exists.
+//! - **Async dual-leg settlement & 2-branch rescue**: Concurrently settles any non-terminal
+//!   order via `ReconcileEngine::wait_order_settled` (5s) before reading real fills, then
+//!   routes any unresolved or imbalanced outcome to the 2-branch `RescueEngine`.
 
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
-use deun_core::precision::is_flat;
-use deun_core::{RejectReason, LegRef, OrderInfo, OrderRequest, OrderStatus};
+use deun_core::{LegRef, OrderInfo, OrderRequest, RejectReason};
 use deun_execution::{AccountManager, ExecutionEngine, ExecutionError, OrderStore};
-use deun_market_data::{CommonSymbolRank, MarketCatalog, RealtimeEngine};
+use deun_market_data::{CommonSymbolRank, MarketCatalog, MarketEvent, RealtimeEngine};
 use deun_venues::common::now_ms;
-use tokio::sync::{Mutex as AsyncMutex, Notify};
+use tokio::sync::{Mutex as AsyncMutex, Notify, broadcast};
 
 use crate::guard::{check_account_health, check_book_freshness};
 use crate::rescue::{RescueAction, RescueContext, RescueEngine};
@@ -34,10 +36,19 @@ use crate::round_tracker::RoundTracker;
 use crate::runtime::{StrategySlot, slot_to_view};
 use crate::spread::config::SpreadParams;
 use crate::spread::pool::{AutoPool, POOL_SYNC_INTERVAL_MS, select_active_symbol};
-use crate::spread::premium::PremiumSample;
+use crate::spread::premium::{PremiumSample, WARMUP_MIN_MINUTES};
 use crate::spread::rate_guard::{RateGuard, RejectionKind, SpreadCooldownGuard};
 use crate::spread::signal::{SpreadDirection, SpreadQuote, SpreadSignalEngine};
 use crate::{StrategyEvent, StrategyEventTx};
+
+/// Strict zero threshold for position / dust detection.
+const POS_EPS: f64 = 1e-12;
+
+/// Timeout for settling each leg's IOC order via `ReconcileEngine::wait_order_settled`.
+const ORDER_SETTLE_TIMEOUT: Duration = Duration::from_secs(5);
+
+type MonitoredPair = (String, String, String, String);
+type MonitoredPairs = Arc<RwLock<Vec<MonitoredPair>>>;
 
 /// Context passed to a running spread strategy loop.
 pub(crate) struct SpreadLoopCtx {
@@ -58,12 +69,13 @@ pub(crate) struct SpreadLoopCtx {
     pub cancel_notify: Arc<Notify>,
     pub events_tx: StrategyEventTx,
     pub eval_interval_ms: u64,
+    pub rescue_grace_ms: i64,
 }
 
-/// Pure helper (P0-2): extract authoritative real filled quantity from an order snapshot.
+/// Pure helper: extract authoritative real filled quantity from an order snapshot.
 ///
 /// NEVER falls back to `order.quantity` when `filled_quantity == 0.0` (e.g. IOC
-/// `Cancelled` or `Rejected` orders MUST yield `0.0`).
+/// `Canceled` or `Rejected` orders MUST yield `0.0`).
 pub fn real_filled_qty(ord: &OrderInfo) -> f64 {
     if ord.filled_quantity.is_finite() && ord.filled_quantity > 0.0 {
         ord.filled_quantity
@@ -72,8 +84,7 @@ pub fn real_filled_qty(ord: &OrderInfo) -> f64 {
     }
 }
 
-/// Returns `true` if the leg execution outcome is ambiguous and requires REST
-/// position verification before assuming zero fill.
+/// Returns `true` if the execution error occurred strictly before reaching the venue.
 pub fn is_pre_send_error(err: &ExecutionError) -> bool {
     match err {
         ExecutionError::Validation(_)
@@ -84,11 +95,33 @@ pub fn is_pre_send_error(err: &ExecutionError) -> bool {
     }
 }
 
+/// Returns `true` if the settled leg outcome is still ambiguous and requires rescue/REST verify.
 pub fn leg_needs_rest_verify(res: &Result<OrderInfo, ExecutionError>) -> bool {
     match res {
-        Ok(ord) => matches!(ord.status, OrderStatus::Submitted | OrderStatus::Unresolved),
+        Ok(ord) => !ord.status.is_terminal(),
         Err(err) => !is_pre_send_error(err),
     }
+}
+
+/// Returns `true` if either leg has any non-terminal/unresolved order for its symbol.
+fn has_active_orders_for_pair(
+    orders: &OrderStore,
+    acc_a: &str,
+    sym_a: &str,
+    acc_b: &str,
+    sym_b: &str,
+) -> bool {
+    let active_a = orders
+        .active_orders(Some(acc_a))
+        .into_iter()
+        .any(|o| o.symbol == sym_a && !o.status.is_terminal());
+    if active_a {
+        return true;
+    }
+    orders
+        .active_orders(Some(acc_b))
+        .into_iter()
+        .any(|o| o.symbol == sym_b && !o.status.is_terminal())
 }
 
 /// Effective target leverage for leg A / B given params and instrument max leverage.
@@ -193,12 +226,129 @@ pub fn handle_leverage_errors(
     }
 }
 
-/// Main async loop for a `"spread"` strategy instance.
+/// Spawn a lightweight 1-second BBO sampler task using zero-copy `get_book_arc`.
+/// Stops cooperatively when `cancel_flag` / `cancel_notify` fires.
+fn spawn_bbo_sampler_task(
+    monitored_pairs: MonitoredPairs,
+    realtime: Arc<RealtimeEngine>,
+    auto_pool: Arc<AutoPool>,
+    cancel_flag: Arc<AtomicBool>,
+    cancel_notify: Arc<Notify>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_secs(1));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            if cancel_flag.load(Ordering::Acquire) {
+                return;
+            }
+            tokio::select! {
+                biased;
+                _ = cancel_notify.notified() => return,
+                _ = interval.tick() => {}
+            }
+            if cancel_flag.load(Ordering::Acquire) {
+                return;
+            }
+            let pairs = {
+                monitored_pairs
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone()
+            };
+            let ts = now_ms();
+            for (ex_a, sym_a, ex_b, sym_b) in pairs {
+                if let (Some(ba), Some(bb)) = (
+                    realtime.get_book_arc(&(ex_a.clone(), sym_a.clone())),
+                    realtime.get_book_arc(&(ex_b.clone(), sym_b.clone())),
+                ) && let Some(q) = SpreadQuote::from_books(&ba, &bb)
+                {
+                    let pk = AutoPool::pair_key(&ex_a, &sym_a, &ex_b, &sym_b);
+                    auto_pool.record_sample(
+                        &pk,
+                        PremiumSample {
+                            ts_ms: ts,
+                            mid_premium_bps: q.mid_premium_bps,
+                            sell_a_buy_b_bps: q.sell_a_buy_b_bps,
+                            buy_a_sell_b_bps: q.buy_a_sell_b_bps,
+                        },
+                    );
+                }
+            }
+        }
+    })
+}
+
+/// Settle a placed order asynchronously if it is still non-terminal.
+async fn settle_if_needed(
+    ctx: &SpreadLoopCtx,
+    account_id: &str,
+    res: Result<OrderInfo, ExecutionError>,
+) -> Result<OrderInfo, ExecutionError> {
+    match res {
+        Ok(ord) if !ord.status.is_terminal() => {
+            let cloid = ord.client_order_id.clone();
+            let settled = ctx
+                .execution
+                .reconcile()
+                .wait_order_settled(account_id, &cloid, ord, ORDER_SETTLE_TIMEOUT)
+                .await;
+            Ok(settled)
+        }
+        other => other,
+    }
+}
+
+/// Wait until a relevant `OrderBookUpdated` arrives, `next_wake` expires, or cancel fires.
+async fn wait_for_next_event(
+    cancel_notify: &Notify,
+    market_rx: &mut broadcast::Receiver<MarketEvent>,
+    watched_a: Option<&(String, String)>,
+    watched_b: Option<&(String, String)>,
+    next_wake: Duration,
+) -> bool {
+    let sleep = tokio::time::sleep(next_wake);
+    tokio::pin!(sleep);
+    loop {
+        tokio::select! {
+            biased;
+            _ = cancel_notify.notified() => return false,
+            _ = &mut sleep => return true,
+            ev = market_rx.recv() => {
+                match ev {
+                    Ok(MarketEvent::OrderBookUpdated { exchange_id, symbol, .. }) => {
+                        let matches_a = watched_a.is_some_and(|(ex, s)| ex == &exchange_id && s == &symbol);
+                        let matches_b = watched_b.is_some_and(|(ex, s)| ex == &exchange_id && s == &symbol);
+                        if matches_a || matches_b {
+                            return true;
+                        }
+                    }
+                    Ok(MarketEvent::StreamReconnected { .. })
+                    | Err(broadcast::error::RecvError::Lagged(_)) => return true,
+                    Ok(MarketEvent::CatalogRefreshed { .. }) => {}
+                    Err(broadcast::error::RecvError::Closed) => return true,
+                }
+            }
+        }
+    }
+}
+
+/// Main event-driven async loop for a `"spread"` strategy instance.
 pub(crate) async fn run_spread_loop(ctx: SpreadLoopCtx) {
     let owner = format!("strategy:{}", ctx.id);
     let mut signal_engine = SpreadSignalEngine::new();
-    let mut ticker = tokio::time::interval(Duration::from_millis(ctx.eval_interval_ms));
-    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut market_rx = ctx.realtime.subscribe_events();
+
+    // Shared monitored pair list for the decoupled 1s BBO sampler task.
+    let monitored_pairs: MonitoredPairs =
+        Arc::new(RwLock::new(Vec::new()));
+    let sampler_handle = spawn_bbo_sampler_task(
+        Arc::clone(&monitored_pairs),
+        Arc::clone(&ctx.realtime),
+        Arc::clone(&ctx.auto_pool),
+        Arc::clone(&ctx.cancel_flag),
+        Arc::clone(&ctx.cancel_notify),
+    );
 
     // Low-frequency Auto pool cache (refreshed every POOL_SYNC_INTERVAL_MS).
     let mut cached_candidates: Vec<CommonSymbolRank> = Vec::new();
@@ -206,46 +356,63 @@ pub(crate) async fn run_spread_loop(ctx: SpreadLoopCtx) {
     let mut last_rank_ms: i64 = 0;
     let mut last_selected_base: Option<String> = None;
     let mut prewarmed_pairs: HashSet<(String, String)> = HashSet::new();
+    let mut watched_a: Option<(String, String)> = None;
+    let mut watched_b: Option<(String, String)> = None;
+    let mut first_tick = true;
+    let mut next_wake = Duration::from_millis(ctx.eval_interval_ms.clamp(20, 500));
 
     loop {
         if ctx.cancel_flag.load(Ordering::Acquire) {
-            ctx.auto_pool.clear_pinned(&owner);
-            return;
+            break;
         }
 
-        tokio::select! {
-            biased;
-            _ = ctx.cancel_notify.notified() => {
-                ctx.auto_pool.clear_pinned(&owner);
-                return;
+        if first_tick {
+            first_tick = false;
+        } else {
+            let keep_running = wait_for_next_event(
+                &ctx.cancel_notify,
+                &mut market_rx,
+                watched_a.as_ref(),
+                watched_b.as_ref(),
+                next_wake,
+            )
+            .await;
+            if !keep_running || ctx.cancel_flag.load(Ordering::Acquire) {
+                break;
             }
-            _ = ticker.tick() => {}
         }
 
-        if ctx.cancel_flag.load(Ordering::Acquire) {
-            ctx.auto_pool.clear_pinned(&owner);
-            return;
-        }
+        // Default fallback wake interval for the next iteration.
+        next_wake = Duration::from_millis(ctx.eval_interval_ms.clamp(20, 500));
 
         let Some(inst) = ({
             let g = ctx.slots.read().unwrap_or_else(|e| e.into_inner());
             g.get(&ctx.id).map(|s| s.instance.clone())
         }) else {
-            ctx.auto_pool.clear_pinned(&owner);
-            return;
+            break;
         };
 
         if !inst.enabled {
-            ctx.auto_pool.clear_pinned(&owner);
-            return;
+            break;
         }
 
         let now = now_ms();
         let is_auto = inst.mode == "auto";
+        let live_fee_a = ctx
+            .accounts
+            .lookup_account_taker_fee_bps(&inst.leg_a.account_id)
+            .unwrap_or(inst.params.fee_bps_a);
+        let live_fee_b = ctx
+            .accounts
+            .lookup_account_taker_fee_bps(&inst.leg_b.account_id)
+            .unwrap_or(inst.params.fee_bps_b);
+        let fee_total = live_fee_a + live_fee_b;
 
-        // Resolve active legs (low-frequency Auto pool sync + strict position-holding symbol lock).
+        // Resolve active legs + unified 30m warmup & calibration backfill.
+        let mut calibrated_override: Option<(f64, f64, f64)> = None;
+
         let (leg_a, leg_b, base_symbol) = if is_auto {
-            // Refresh pinned candidate pool on low-frequency cadence (20s) or on first tick.
+            // Refresh pinned candidate pool on 20s cadence or on first tick.
             if cached_candidates.is_empty() || now - last_pool_sync_ms >= POOL_SYNC_INTERVAL_MS {
                 cached_candidates = ctx.auto_pool.sync_pinned_pool(
                     &owner,
@@ -255,75 +422,63 @@ pub(crate) async fn run_spread_loop(ctx: SpreadLoopCtx) {
                     inst.params.auto_pool_size,
                 );
                 last_pool_sync_ms = now;
+                let pairs: Vec<(String, String, String, String)> = cached_candidates
+                    .iter()
+                    .map(|c| {
+                        (
+                            inst.leg_a.exchange_id.clone(),
+                            c.symbol_a.clone(),
+                            inst.leg_b.exchange_id.clone(),
+                            c.symbol_b.clone(),
+                        )
+                    })
+                    .collect();
+                *monitored_pairs.write().unwrap_or_else(|e| e.into_inner()) = pairs;
             }
 
-            // Record 1-minute bucket samples for all monitored pool symbols (O(1) per tick).
-            for c in &cached_candidates {
-                if let (Some(ba), Some(bb)) = (
-                    ctx.realtime
-                        .get_book(&(inst.leg_a.exchange_id.clone(), c.symbol_a.clone())),
-                    ctx.realtime
-                        .get_book(&(inst.leg_b.exchange_id.clone(), c.symbol_b.clone())),
-                ) && let Some(q) = SpreadQuote::from_books(&ba, &bb)
-                {
-                    let pk = AutoPool::pair_key(
-                        &inst.leg_a.exchange_id,
-                        &c.symbol_a,
-                        &inst.leg_b.exchange_id,
-                        &c.symbol_b,
-                    );
-                    ctx.auto_pool.record_sample(
-                        &pk,
-                        PremiumSample {
-                            ts_ms: now,
-                            mid_premium_bps: q.mid_premium_bps,
-                            sell_a_buy_b_bps: q.sell_a_buy_b_bps,
-                            buy_a_sell_b_bps: q.buy_a_sell_b_bps,
-                        },
-                    );
-                }
-            }
-
-            // Determine if current active_symbol has an open position or active round (P0-3).
             let current_active = inst
                 .active_symbol
                 .clone()
                 .or_else(|| last_selected_base.clone());
-            let has_open_pos_or_round = if let Some(ref active_base) = current_active {
-                let has_round = ctx.rounds.active_round(&ctx.id).is_some();
-                let has_live_pos = cached_candidates
+
+            // Authoritative dual-leg position & unresolved order check (IRON LOCK).
+            let has_pos_or_pending = if let Some(ref active_base) = current_active {
+                if let Some(cand) = cached_candidates
                     .iter()
                     .find(|c| c.base_symbol == *active_base)
-                    .is_some_and(|cand| {
-                        let qa = ctx
-                            .accounts
-                            .position_qty(&inst.leg_a.account_id, &cand.symbol_a);
-                        let qb = ctx
-                            .accounts
-                            .position_qty(&inst.leg_b.account_id, &cand.symbol_b);
-                        let step_a = ctx
-                            .catalog
-                            .get_exact(&inst.leg_a.exchange_id, &cand.symbol_a)
-                            .and_then(|i| i.step_size)
-                            .unwrap_or(1e-6);
-                        let step_b = ctx
-                            .catalog
-                            .get_exact(&inst.leg_b.exchange_id, &cand.symbol_b)
-                            .and_then(|i| i.step_size)
-                            .unwrap_or(1e-6);
-                        !is_flat(qa, step_a) || !is_flat(qb, step_b)
-                    });
-                has_round || has_live_pos
+                {
+                    let qa = ctx
+                        .accounts
+                        .position_qty(&inst.leg_a.account_id, &cand.symbol_a);
+                    let qb = ctx
+                        .accounts
+                        .position_qty(&inst.leg_b.account_id, &cand.symbol_b);
+                    let has_active_ord = has_active_orders_for_pair(
+                        &ctx.orders,
+                        &inst.leg_a.account_id,
+                        &cand.symbol_a,
+                        &inst.leg_b.account_id,
+                        &cand.symbol_b,
+                    );
+                    if qa.abs() <= POS_EPS && qb.abs() <= POS_EPS && !has_active_ord {
+                        // Auto-clear stale active_round when real dual-leg positions are flat.
+                        ctx.rounds.clear_active(&ctx.id);
+                        false
+                    } else {
+                        true
+                    }
+                } else {
+                    ctx.rounds.active_round(&ctx.id).is_some()
+                }
             } else {
                 false
             };
 
-            // Only recompute ranking on the low-frequency cadence (20s), when no active
-            // symbol exists yet, or when the current active symbol just entered cooldown.
             let active_in_cooldown = current_active
                 .as_deref()
                 .is_some_and(|sym| ctx.cooldown_guard.is_symbol_cooled_down(&ctx.id, sym, now));
-            let chosen_base = if has_open_pos_or_round
+
+            let chosen_base = if has_pos_or_pending
                 || !should_recompute_auto_rank(
                     last_rank_ms,
                     now,
@@ -333,19 +488,11 @@ pub(crate) async fn run_spread_loop(ctx: SpreadLoopCtx) {
             {
                 current_active.clone()
             } else {
-                let live_fee_a = ctx
-                    .accounts
-                    .lookup_account_taker_fee_bps(&inst.leg_a.account_id)
-                    .unwrap_or(inst.params.fee_bps_a);
-                let live_fee_b = ctx
-                    .accounts
-                    .lookup_account_taker_fee_bps(&inst.leg_b.account_id)
-                    .unwrap_or(inst.params.fee_bps_b);
                 let analysis = ctx.auto_pool.analyze_pool(
                     &inst.leg_a.exchange_id,
                     &inst.leg_b.exchange_id,
                     &cached_candidates,
-                    live_fee_a + live_fee_b,
+                    fee_total,
                     inst.params.auto_min_upper_bps,
                     inst.params.auto_min_lower_bps,
                 );
@@ -356,14 +503,29 @@ pub(crate) async fn run_spread_loop(ctx: SpreadLoopCtx) {
                     &analysis,
                     |sym| ctx.cooldown_guard.is_symbol_cooled_down(&ctx.id, sym, now),
                 );
+                if let Some(ref sym) = picked
+                    && let Some(entry) = analysis.entries.iter().find(|e| e.symbol == *sym)
+                    && let (Some(m), Some(u), Some(l)) = (entry.midline_bps, entry.upper_bps, entry.lower_bps)
+                {
+                    calibrated_override = Some((m, u, l));
+                }
                 if picked.is_none() {
+                    let max_mins = analysis
+                        .entries
+                        .iter()
+                        .map(|e| e.minutes)
+                        .fold(0.0f64, f64::max);
                     update_runtime_phase(
                         &ctx,
                         now,
                         "warmup",
                         Some(format!(
-                            "Auto 预热中（监控 {} 币种，就绪 {}，达标 {}）",
-                            analysis.total_pool, analysis.ready_count, analysis.qualified_count
+                            "预热 {:.0}/{}m（监控 {} 币种，就绪 {}，达标 {}）",
+                            max_mins.min(WARMUP_MIN_MINUTES as f64),
+                            WARMUP_MIN_MINUTES,
+                            analysis.total_pool,
+                            analysis.ready_count,
+                            analysis.qualified_count
                         )),
                         None,
                     );
@@ -379,13 +541,25 @@ pub(crate) async fn run_spread_loop(ctx: SpreadLoopCtx) {
                 continue;
             };
 
-            if last_selected_base.as_deref() != Some(base.as_str()) {
-                last_selected_base = Some(base.clone());
-                let mut g = ctx.slots.write().unwrap_or_else(|e| e.into_inner());
-                if let Some(slot) = g.get_mut(&ctx.id) {
-                    slot.instance.active_symbol = Some(base.clone());
+            let pair_key = AutoPool::pair_key(
+                &inst.leg_a.exchange_id,
+                &cand.symbol_a,
+                &inst.leg_b.exchange_id,
+                &cand.symbol_b,
+            );
+            if calibrated_override.is_none() {
+                let pa = ctx.auto_pool.analyze_pair(&pair_key, fee_total);
+                if pa.minutes >= WARMUP_MIN_MINUTES as f64 {
+                    calibrated_override = Some((pa.midline, pa.upper, pa.lower));
                 }
             }
+
+            let symbol_changed = last_selected_base.as_deref() != Some(base.as_str());
+            if symbol_changed {
+                last_selected_base = Some(base.clone());
+                signal_engine.reset_arm();
+            }
+            backfill_slot_calibration(&ctx, Some(base.clone()), calibrated_override, symbol_changed);
 
             (
                 LegRef {
@@ -408,12 +582,43 @@ pub(crate) async fn run_spread_loop(ctx: SpreadLoopCtx) {
                     (inst.leg_b.exchange_id.clone(), inst.leg_b.symbol.clone()),
                 ],
             );
+            let manual_pair = vec![(
+                inst.leg_a.exchange_id.clone(),
+                inst.leg_a.symbol.clone(),
+                inst.leg_b.exchange_id.clone(),
+                inst.leg_b.symbol.clone(),
+            )];
+            {
+                let mut g = monitored_pairs.write().unwrap_or_else(|e| e.into_inner());
+                if *g != manual_pair {
+                    *g = manual_pair;
+                }
+            }
             (
                 inst.leg_a.clone(),
                 inst.leg_b.clone(),
                 inst.leg_a.symbol.clone(),
             )
         };
+
+        watched_a = Some((leg_a.exchange_id.clone(), leg_a.symbol.clone()));
+        watched_b = Some((leg_b.exchange_id.clone(), leg_b.symbol.clone()));
+
+        // Authoritative dual-leg positions from AccountManager (never stale RoundTracker).
+        let signed_pos_a = ctx.accounts.position_qty(&leg_a.account_id, &leg_a.symbol);
+        let signed_pos_b = ctx.accounts.position_qty(&leg_b.account_id, &leg_b.symbol);
+        let has_active_ord = has_active_orders_for_pair(
+            &ctx.orders,
+            &leg_a.account_id,
+            &leg_a.symbol,
+            &leg_b.account_id,
+            &leg_b.symbol,
+        );
+        let is_truly_flat =
+            signed_pos_a.abs() <= POS_EPS && signed_pos_b.abs() <= POS_EPS && !has_active_ord;
+        if is_truly_flat {
+            ctx.rounds.clear_active(&ctx.id);
+        }
 
         // Non-blocking leverage prewarm once per (symbol_a, symbol_b) lock.
         let ins_a = ctx.catalog.get_exact(&leg_a.exchange_id, &leg_a.symbol);
@@ -435,22 +640,26 @@ pub(crate) async fn run_spread_loop(ctx: SpreadLoopCtx) {
             let acc_b = leg_b.account_id.clone();
             let sym_b = leg_b.symbol.clone();
             tokio::spawn(async move {
-                let _ = exec.ensure_leverage(&acc_a, &sym_a, target_lev_a.round().max(1.0) as u32).await;
-                let _ = exec.ensure_leverage(&acc_b, &sym_b, target_lev_b.round().max(1.0) as u32).await;
+                let _ = exec
+                    .ensure_leverage(&acc_a, &sym_a, target_lev_a.round().max(1.0) as u32)
+                    .await;
+                let _ = exec
+                    .ensure_leverage(&acc_b, &sym_b, target_lev_b.round().max(1.0) as u32)
+                    .await;
             });
         }
 
-        // Order-book availability & 10-second freshness check (P0-5 / guard).
+        // Zero-copy order-book lookup via get_book_arc.
         let Some(book_a) = ctx
             .realtime
-            .get_book(&(leg_a.exchange_id.clone(), leg_a.symbol.clone()))
+            .get_book_arc(&(leg_a.exchange_id.clone(), leg_a.symbol.clone()))
         else {
             update_runtime_phase(&ctx, now, "waiting_book", Some("等待 A 腿盘口".into()), None);
             continue;
         };
         let Some(book_b) = ctx
             .realtime
-            .get_book(&(leg_b.exchange_id.clone(), leg_b.symbol.clone()))
+            .get_book_arc(&(leg_b.exchange_id.clone(), leg_b.symbol.clone()))
         else {
             update_runtime_phase(&ctx, now, "waiting_book", Some("等待 B 腿盘口".into()), None);
             continue;
@@ -467,31 +676,67 @@ pub(crate) async fn run_spread_loop(ctx: SpreadLoopCtx) {
             &leg_b.symbol,
         );
 
-        // Always record manual pair samples into 1-minute buckets.
-        if !is_auto {
-            ctx.auto_pool.record_sample(
-                &pair_key,
-                PremiumSample {
-                    ts_ms: now,
-                    mid_premium_bps: quote.mid_premium_bps,
-                    sell_a_buy_b_bps: quote.sell_a_buy_b_bps,
-                    buy_a_sell_b_bps: quote.buy_a_sell_b_bps,
-                },
-            );
-        }
-
         if inst.record_only {
+            let pa = ctx.auto_pool.analyze_pair(&pair_key, fee_total);
             update_runtime_phase(
                 &ctx,
                 now,
                 "recording",
                 Some(format!(
-                    "仅记录模式（当前中线溢价 {:.2} bps）",
+                    "仅记录模式（预热 {:.0}/{}m · 中线溢价 {:.2} bps）",
+                    pa.minutes.min(WARMUP_MIN_MINUTES as f64),
+                    WARMUP_MIN_MINUTES,
                     quote.mid_premium_bps
                 )),
                 None,
             );
             continue;
+        }
+
+        // Manual mode unified 30m warmup + net-of-fee calibration backfill + threshold gate.
+        let mut live_params = inst.params.clone();
+        live_params.fee_bps_a = live_fee_a;
+        live_params.fee_bps_b = live_fee_b;
+
+        if !is_auto {
+            let pa = ctx.auto_pool.analyze_pair(&pair_key, fee_total);
+            if pa.minutes < WARMUP_MIN_MINUTES as f64 {
+                if is_truly_flat {
+                    update_runtime_phase(
+                        &ctx,
+                        now,
+                        "warmup",
+                        Some(format!("预热 {:.0}/{}m", pa.minutes, WARMUP_MIN_MINUTES)),
+                        None,
+                    );
+                    continue;
+                }
+            } else {
+                live_params.midline_bps = pa.midline;
+                live_params.upper_bps = pa.upper;
+                live_params.lower_bps = pa.lower;
+                backfill_slot_calibration(&ctx, None, Some((pa.midline, pa.upper, pa.lower)), false);
+
+                let min_up = inst.params.auto_min_upper_bps.max(0.0);
+                let min_lo = inst.params.auto_min_lower_bps.max(0.0);
+                if is_truly_flat && (pa.upper < min_up || pa.lower < min_lo) {
+                    update_runtime_phase(
+                        &ctx,
+                        now,
+                        "watching",
+                        Some(format!(
+                            "扣费净空间不足（上轨 {:.1} / 下轨 {:.1} bps，门槛 {:.1} / {:.1}）",
+                            pa.upper, pa.lower, min_up, min_lo
+                        )),
+                        None,
+                    );
+                    continue;
+                }
+            }
+        } else if let Some((m, u, l)) = calibrated_override {
+            live_params.midline_bps = m;
+            live_params.upper_bps = u;
+            live_params.lower_bps = l;
         }
 
         if let Err(stale_reason) = check_book_freshness(&ctx.realtime, &leg_a, &leg_b, now) {
@@ -507,30 +752,13 @@ pub(crate) async fn run_spread_loop(ctx: SpreadLoopCtx) {
             continue;
         }
 
-        let signed_pos_a = ctx
-            .rounds
-            .active_round(&ctx.id)
-            .map(|r| r.signed_qty_a)
-            .unwrap_or_else(|| ctx.accounts.position_qty(&leg_a.account_id, &leg_a.symbol));
-
-        let live_fee_a = ctx
-            .accounts
-            .lookup_account_taker_fee_bps(&leg_a.account_id)
-            .unwrap_or(inst.params.fee_bps_a);
-        let live_fee_b = ctx
-            .accounts
-            .lookup_account_taker_fee_bps(&leg_b.account_id)
-            .unwrap_or(inst.params.fee_bps_b);
-        let mut live_params = inst.params.clone();
-        live_params.fee_bps_a = live_fee_a;
-        live_params.fee_bps_b = live_fee_b;
-
-        // Full multi-level depth-walking signal evaluation + min_notional + anti-dust close.
-        let Some(sig) = signal_engine.evaluate_with_books(
+        // Full multi-level marginal-profit depth-walking signal evaluation.
+        let sig_opt = signal_engine.evaluate_with_books(
             &book_a,
             &book_b,
             &live_params,
             signed_pos_a,
+            signed_pos_b,
             step_a,
             step_b,
             min_ntl_a,
@@ -538,14 +766,28 @@ pub(crate) async fn run_spread_loop(ctx: SpreadLoopCtx) {
             max_lev_a,
             max_lev_b,
             now,
-        ) else {
+        );
+
+        // Refine next wake timer from pending persist / cooldown timers.
+        if let Some(p_ms) = signal_engine.pending_persist_ms(&live_params, now) {
+            next_wake = next_wake.min(Duration::from_millis(p_ms.max(10)));
+        }
+        if let Some(c_ms) = signal_engine.pending_cooldown_ms(&live_params, now) {
+            next_wake = next_wake.min(Duration::from_millis(c_ms.max(10)));
+        }
+
+        let Some(sig) = sig_opt else {
             update_runtime_phase(
                 &ctx,
                 now,
                 "watching",
                 Some(format!(
-                    "监控中（卖A买B {:.1} / 买A卖B {:.1} bps）",
-                    quote.sell_a_buy_b_bps, quote.buy_a_sell_b_bps
+                    "监控中（中线 {:.1} · 上轨 {:.1} / 下轨 {:.1} · 卖A买B {:.1} / 买A卖B {:.1} bps）",
+                    live_params.midline_bps,
+                    live_params.upper_bps,
+                    live_params.lower_bps,
+                    quote.sell_a_buy_b_bps,
+                    quote.buy_a_sell_b_bps
                 )),
                 None,
             );
@@ -600,20 +842,25 @@ pub(crate) async fn run_spread_loop(ctx: SpreadLoopCtx) {
             }
         }
 
-        // Acquire per-strategy round exclusive lock before dispatching orders (P0-6).
+        // Acquire per-strategy round exclusive lock before dispatching orders.
         let _round_guard = ctx.round_lock.lock().await;
         if ctx.cancel_flag.load(Ordering::Acquire) {
-            ctx.auto_pool.clear_pinned(&owner);
-            return;
+            break;
         }
 
         // Align leverage on both legs before opening (0ms on cache hit).
         if !sig.is_close {
             let (lev_res_a, lev_res_b) = tokio::join!(
-                ctx.execution
-                    .ensure_leverage(&leg_a.account_id, &leg_a.symbol, target_lev_a.round().max(1.0) as u32),
-                ctx.execution
-                    .ensure_leverage(&leg_b.account_id, &leg_b.symbol, target_lev_b.round().max(1.0) as u32)
+                ctx.execution.ensure_leverage(
+                    &leg_a.account_id,
+                    &leg_a.symbol,
+                    target_lev_a.round().max(1.0) as u32
+                ),
+                ctx.execution.ensure_leverage(
+                    &leg_b.account_id,
+                    &leg_b.symbol,
+                    target_lev_b.round().max(1.0) as u32
+                )
             );
             let err_a = lev_res_a.err().map(|e| (e.reject_reason(), e.to_string()));
             let err_b = lev_res_b.err().map(|e| (e.reject_reason(), e.to_string()));
@@ -658,7 +905,7 @@ pub(crate) async fn run_spread_loop(ctx: SpreadLoopCtx) {
             symbol: leg_a.symbol.clone(),
             side: side_a.to_string(),
             order_type: "ioc".to_string(),
-            quantity: sig.qty,
+            quantity: sig.qty_a,
             price: Some(sig.limit_px_a),
             client_order_id: None,
             reduce_only: sig.is_close,
@@ -673,7 +920,7 @@ pub(crate) async fn run_spread_loop(ctx: SpreadLoopCtx) {
             symbol: leg_b.symbol.clone(),
             side: side_b.to_string(),
             order_type: "ioc".to_string(),
-            quantity: sig.qty,
+            quantity: sig.qty_b,
             price: Some(sig.limit_px_b),
             client_order_id: None,
             reduce_only: sig.is_close,
@@ -683,10 +930,17 @@ pub(crate) async fn run_spread_loop(ctx: SpreadLoopCtx) {
             trigger_is_market: None,
         };
 
-        let (res_a, res_b) = tokio::join!(
+        let (raw_a, raw_b) = tokio::join!(
             ctx.execution.place_order(req_a, &origin),
             ctx.execution.place_order(req_b, &origin)
         );
+
+        // Concurrently settle any non-terminal orders (Lighter / RH Lighter / Arcus / Ondo Perps).
+        let (res_a, res_b) = tokio::join!(
+            settle_if_needed(&ctx, &leg_a.account_id, raw_a),
+            settle_if_needed(&ctx, &leg_b.account_id, raw_b)
+        );
+        let last_trade_ts_ms = now_ms();
 
         let tol = (step_a.max(step_b) * 0.5).max(1e-9);
         let rescue_ctx = RescueContext {
@@ -696,18 +950,24 @@ pub(crate) async fn run_spread_loop(ctx: SpreadLoopCtx) {
             min_notional_b: min_ntl_b,
             leverage_a: target_lev_a,
             leverage_b: target_lev_b,
-            dust_notional_usd: 1.0,
+            last_trade_ts_ms,
+            grace_ms: ctx.rescue_grace_ms,
+            is_open_trade: !sig.is_close,
+            fee_bps_a: live_fee_a,
+            fee_bps_b: live_fee_b,
+            book_a: Some((*book_a).clone()),
+            book_b: Some((*book_b).clone()),
         };
 
         let needs_verify = leg_needs_rest_verify(&res_a) || leg_needs_rest_verify(&res_b);
 
         match (&res_a, &res_b) {
             (Ok(ord_a), Ok(ord_b)) if !needs_verify => {
-                // P0-2: STRICTLY use real filled_quantity (NEVER fall back to ord.quantity!).
+                // STRICTLY use real filled_quantity (NEVER fall back to ord.quantity).
                 let fill_a = real_filled_qty(ord_a);
                 let fill_b = real_filled_qty(ord_b);
 
-                // Case 1: Both legs 0 real fill (e.g. dual IOC Cancelled).
+                // Case 1: Both legs 0 real fill (e.g. dual IOC Canceled).
                 if fill_a <= tol && fill_b <= tol {
                     let triggered_cd = ctx.cooldown_guard.record_ioc_zero_fill(
                         &ctx.id,
@@ -732,8 +992,14 @@ pub(crate) async fn run_spread_loop(ctx: SpreadLoopCtx) {
                     continue;
                 }
 
-                // Case 2: Imbalanced fills (including 1 leg Filled + 1 leg IOC Cancelled 0-fill).
-                if (fill_a - fill_b).abs() > tol {
+                // Case 2: Imbalanced fills (or full close where either leg left residual).
+                let imbalanced = if sig.is_full_close {
+                    (sig.qty_a - fill_a).abs() > tol || (sig.qty_b - fill_b).abs() > tol
+                } else {
+                    (fill_a - fill_b).abs() > tol
+                };
+
+                if imbalanced {
                     let rescue_res = ctx
                         .rescue
                         .rescue_full(
@@ -747,11 +1013,6 @@ pub(crate) async fn run_spread_loop(ctx: SpreadLoopCtx) {
                             rescue_ctx,
                         )
                         .await;
-                    ctx.cooldown_guard.trigger_rescue_cooldown(
-                        &ctx.id,
-                        inst.params.cooldown_sec,
-                        now_ms(),
-                    );
                     let level = if rescue_res.action == RescueAction::Failed {
                         "error"
                     } else {
@@ -766,6 +1027,17 @@ pub(crate) async fn run_spread_loop(ctx: SpreadLoopCtx) {
                         ),
                         ts: now_ms(),
                     });
+                    if rescue_res.action == RescueAction::Failed {
+                        pause_strategy_for_rescue_failure(&ctx, now_ms(), rescue_res.detail);
+                        break;
+                    }
+                    if rescue_res.action != RescueAction::CarryMicroImbalance {
+                        ctx.cooldown_guard.trigger_rescue_cooldown(
+                            &ctx.id,
+                            inst.params.cooldown_sec,
+                            now_ms(),
+                        );
+                    }
                 }
 
                 // Record only the real matched quantity into RoundTracker.
@@ -818,11 +1090,10 @@ pub(crate) async fn run_spread_loop(ctx: SpreadLoopCtx) {
                 }
             }
             _ => {
-                // One or both legs failed, or returned Submitted/Unresolved.
+                // One or both legs failed, or remained Unresolved after wait_order_settled.
                 let err_a = res_a.as_ref().err().map(|e| e.to_string());
                 let err_b = res_b.as_ref().err().map(|e| e.to_string());
 
-                // Classify any rejection errors for tiered cooldowns via strongly-typed RejectReason.
                 let mut tiered_non_fatal = false;
                 if let Err(ref ea) = res_a {
                     let k = ctx.cooldown_guard.handle_rejection(
@@ -853,7 +1124,6 @@ pub(crate) async fn run_spread_loop(ctx: SpreadLoopCtx) {
                     }
                 }
 
-                // If both legs failed pre-send, no order reached either exchange: skip REST rescue.
                 let both_pre_send_err = matches!(
                     (&res_a, &res_b),
                     (Err(ea), Err(eb)) if is_pre_send_error(ea) && is_pre_send_error(eb)
@@ -875,11 +1145,6 @@ pub(crate) async fn run_spread_loop(ctx: SpreadLoopCtx) {
                             rescue_ctx,
                         )
                         .await;
-                    ctx.cooldown_guard.trigger_rescue_cooldown(
-                        &ctx.id,
-                        inst.params.cooldown_sec,
-                        now_ms(),
-                    );
                     let level = if rescue_res.action == RescueAction::Failed {
                         "error"
                     } else {
@@ -891,9 +1156,18 @@ pub(crate) async fn run_spread_loop(ctx: SpreadLoopCtx) {
                         message: format!("{err_msg}；{}", rescue_res.detail),
                         ts: now_ms(),
                     });
+                    if rescue_res.action == RescueAction::Failed {
+                        pause_strategy_for_rescue_failure(&ctx, now_ms(), rescue_res.detail);
+                        break;
+                    }
+                    ctx.cooldown_guard.trigger_rescue_cooldown(
+                        &ctx.id,
+                        inst.params.cooldown_sec,
+                        now_ms(),
+                    );
                 }
 
-                // P1-2: Tiered non-fatal rejections NEVER increment consecutive_failures.
+                // Tiered non-fatal rejections NEVER increment consecutive_failures.
                 if tiered_non_fatal {
                     update_runtime_phase(
                         &ctx,
@@ -913,6 +1187,72 @@ pub(crate) async fn run_spread_loop(ctx: SpreadLoopCtx) {
             }
         }
     }
+
+    ctx.auto_pool.clear_pinned(&owner);
+    ctx.cancel_flag.store(true, Ordering::Release);
+    ctx.cancel_notify.notify_waiters();
+    let _ = sampler_handle.await;
+}
+
+/// Write calibrated `(midline, upper, lower)` and optional `active_symbol` back into
+/// `slot.instance`, emitting `StrategyEvent::ViewUpdated` whenever any value changed.
+fn backfill_slot_calibration(
+    ctx: &SpreadLoopCtx,
+    active_symbol: Option<String>,
+    calibrated: Option<(f64, f64, f64)>,
+    force_emit: bool,
+) {
+    let maybe_view = {
+        let mut g = ctx.slots.write().unwrap_or_else(|e| e.into_inner());
+        let Some(slot) = g.get_mut(&ctx.id) else {
+            return;
+        };
+        let mut changed = force_emit;
+        if let Some(sym) = active_symbol
+            && slot.instance.active_symbol.as_deref() != Some(sym.as_str())
+        {
+            slot.instance.active_symbol = Some(sym);
+            changed = true;
+        }
+        if let Some((mid, up, lo)) = calibrated
+            && ((slot.instance.params.midline_bps - mid).abs() > 1e-9
+                || (slot.instance.params.upper_bps - up).abs() > 1e-9
+                || (slot.instance.params.lower_bps - lo).abs() > 1e-9)
+        {
+            slot.instance.params.midline_bps = mid;
+            slot.instance.params.upper_bps = up;
+            slot.instance.params.lower_bps = lo;
+            changed = true;
+        }
+        if changed {
+            Some(slot_to_view(slot))
+        } else {
+            None
+        }
+    };
+    if let Some(view) = maybe_view {
+        let _ = ctx
+            .events_tx
+            .send(StrategyEvent::ViewUpdated(Box::new(view)));
+    }
+}
+
+fn pause_strategy_for_rescue_failure(ctx: &SpreadLoopCtx, now: i64, detail: String) {
+    let view = {
+        let mut g = ctx.slots.write().unwrap_or_else(|e| e.into_inner());
+        let Some(slot) = g.get_mut(&ctx.id) else {
+            return;
+        };
+        slot.instance.enabled = false;
+        slot.runtime.last_eval_ms = Some(now);
+        slot.runtime.last_error = Some(detail.clone());
+        slot.runtime.status_phase = "paused_rescue".to_string();
+        slot.runtime.status_note = Some(format!("救援失败已暂停策略：{detail}"));
+        slot_to_view(slot)
+    };
+    let _ = ctx
+        .events_tx
+        .send(StrategyEvent::ViewUpdated(Box::new(view)));
 }
 
 fn update_runtime_phase(
@@ -922,14 +1262,29 @@ fn update_runtime_phase(
     note: Option<String>,
     err: Option<String>,
 ) {
-    let mut g = ctx.slots.write().unwrap_or_else(|e| e.into_inner());
-    if let Some(slot) = g.get_mut(&ctx.id) {
+    let maybe_view = {
+        let mut g = ctx.slots.write().unwrap_or_else(|e| e.into_inner());
+        let Some(slot) = g.get_mut(&ctx.id) else {
+            return;
+        };
+        let phase_changed =
+            slot.runtime.status_phase != phase || slot.runtime.status_note != note;
         slot.runtime.last_eval_ms = Some(now);
         slot.runtime.status_phase = phase.to_string();
         slot.runtime.status_note = note;
         if let Some(e) = err {
             slot.runtime.last_error = Some(e);
         }
+        if phase_changed {
+            Some(slot_to_view(slot))
+        } else {
+            None
+        }
+    };
+    if let Some(view) = maybe_view {
+        let _ = ctx
+            .events_tx
+            .send(StrategyEvent::ViewUpdated(Box::new(view)));
     }
 }
 
@@ -989,25 +1344,20 @@ mod tests {
     #[test]
     fn auto_rank_throttle_skips_recompute_within_interval_and_triggers_on_cooldown() {
         let t0 = 1_000_000;
-        // First tick (last_rank_ms == 0) always computes.
         assert!(should_recompute_auto_rank(0, t0, None, false));
-        // Within POOL_SYNC_INTERVAL_MS with an active healthy symbol -> reuse cached selection.
         assert!(!should_recompute_auto_rank(
             t0,
             t0 + POOL_SYNC_INTERVAL_MS - 100,
             Some("BTC"),
             false
         ));
-        // Active symbol just entered cooldown -> recompute immediately.
         assert!(should_recompute_auto_rank(
             t0,
             t0 + 100,
             Some("BTC"),
             true
         ));
-        // No active symbol yet -> recompute immediately.
         assert!(should_recompute_auto_rank(t0, t0 + 100, None, false));
-        // Interval elapsed -> recompute.
         assert!(should_recompute_auto_rank(
             t0,
             t0 + POOL_SYNC_INTERVAL_MS,
@@ -1031,7 +1381,6 @@ mod tests {
         };
         let now = 5_000_000;
 
-        // Only B leg hits 429 -> lighter paused, hyperliquid NOT paused.
         let out = handle_leverage_errors(
             &guard,
             "s-1",
@@ -1053,7 +1402,6 @@ mod tests {
             .active_pause_reason("s-other", "lighter", "arcus", "acc-c", "acc-d", now + 1000)
             .is_some());
 
-        // Only B leg hits insufficient margin -> acc-b paused, acc-a NOT paused.
         let guard2 = SpreadCooldownGuard::new();
         let out2 = handle_leverage_errors(
             &guard2,

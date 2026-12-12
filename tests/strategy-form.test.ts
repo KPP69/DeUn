@@ -59,3 +59,13 @@ describe("Stage 1 strategy form property tests (P10)", () => {
     expect(DEFAULT_PARAMS.inventoryScaleBps).toBe(5);
   });
 });
+
+describe("Strategy warmup & calibrated phase display", () => {
+  it("recognizes warmup and recording phases consistently", () => {
+    const isWarmup = (phase: string, note?: string | null) =>
+      phase === "warmup" || (phase === "recording" && Boolean(note?.includes("预热 ")));
+    expect(isWarmup("warmup", "预热 12/30m")).toBe(true);
+    expect(isWarmup("recording", "仅记录模式（预热 8/30m · 中线溢价 1.20 bps）")).toBe(true);
+    expect(isWarmup("watching", "监控中")).toBe(false);
+  });
+});

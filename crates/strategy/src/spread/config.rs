@@ -65,12 +65,12 @@ pub struct SpreadParams {
     pub lower_bps: f64,
     pub persist_sec: f64,
     pub take_fraction: f64,
-    /// Optional per-order notional cap (kept for frontend schema compatibility).
+    /// Deserialization compatibility field for persisted SQLite snapshots (unused in active sizing).
     #[serde(default)]
     pub max_notional_usd: f64,
-    #[serde(default, alias = "feeABps")]
+    #[serde(default)]
     pub fee_bps_a: f64,
-    #[serde(default, alias = "feeBBps")]
+    #[serde(default)]
     pub fee_bps_b: f64,
 
     /// Margin allocated per leg in USD.
@@ -82,7 +82,7 @@ pub struct SpreadParams {
     /// Leverage for leg B (`>= 1` in manual mode; `0` = auto max in auto mode).
     #[serde(default)]
     pub leverage_b: f64,
-    /// Number of parallel pairs (retained for frontend schema compatibility, default 1).
+    /// Deserialization compatibility field for persisted SQLite snapshots (always 1).
     #[serde(default = "default_pairs")]
     pub pairs: f64,
     /// Single-order opening/adding fraction of total cap (`(0, 1]`, default 0.5).

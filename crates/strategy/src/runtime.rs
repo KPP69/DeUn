@@ -23,7 +23,7 @@ use tokio::sync::{Mutex as AsyncMutex, Notify, broadcast};
 use tokio::task::JoinHandle;
 
 use crate::guard::check_strategy_account_conflict;
-use crate::rescue::RescueEngine;
+use crate::rescue::{DEFAULT_RESCUE_GRACE_MS, RescueEngine};
 use crate::round_tracker::RoundTracker;
 use crate::spread::config::{
     SaveStrategyInput, SaveStrategyResult, StrategyInstance, StrategyRecord, StrategyView,
@@ -74,6 +74,7 @@ pub struct StrategyManager {
     events_tx: StrategyEventTx,
     id_seq: AtomicU64,
     eval_interval_ms: u64,
+    rescue_grace_ms: i64,
 }
 
 impl StrategyManager {
@@ -103,11 +104,17 @@ impl StrategyManager {
             events_tx,
             id_seq: AtomicU64::new(1),
             eval_interval_ms: DEFAULT_EVAL_INTERVAL_MS,
+            rescue_grace_ms: DEFAULT_RESCUE_GRACE_MS,
         }
     }
 
     pub fn with_eval_interval_ms(mut self, ms: u64) -> Self {
         self.eval_interval_ms = ms.max(10);
+        self
+    }
+
+    pub fn with_rescue_grace_ms(mut self, ms: i64) -> Self {
+        self.rescue_grace_ms = ms.max(0);
         self
     }
 
@@ -479,6 +486,7 @@ impl StrategyManager {
             cancel_notify: Arc::clone(&cancel_notify),
             events_tx: self.events_tx.clone(),
             eval_interval_ms: self.eval_interval_ms,
+            rescue_grace_ms: self.rescue_grace_ms,
         };
         let handle = tokio::spawn(async move {
             run_spread_loop(ctx).await;
@@ -831,7 +839,21 @@ mod tests {
             Arc::clone(&rt_engine),
             tx,
         )
-        .with_eval_interval_ms(20);
+        .with_eval_interval_ms(20)
+        .with_rescue_grace_ms(0);
+        // Seed 30 minutes of samples so manual mode passes 30m warmup calibration.
+        let pk = AutoPool::pair_key("ex-a", "BTC", "ex-b", "BTC");
+        for m in 0..32i64 {
+            mgr.auto_pool().record_sample(
+                &pk,
+                crate::spread::premium::PremiumSample {
+                    ts_ms: now - (32 - m) * 60_000,
+                    mid_premium_bps: 0.0,
+                    sell_a_buy_b_bps: 10.0,
+                    buy_a_sell_b_bps: 10.0,
+                },
+            );
+        }
         mgr.hydrate_instances(vec![make_enabled_instance("s-zero")]);
         mgr.start_enabled_strategies();
         tokio::time::sleep(Duration::from_millis(80)).await;
@@ -884,7 +906,7 @@ mod tests {
             Arc::clone(&accounts2),
             Arc::clone(&orders2),
             exec_tx2.clone(),
-        ));
+        ).with_stable_check_interval_ms(10));
         let exec2 = Arc::new(ExecutionEngine::new(
             accounts2,
             orders2,
@@ -893,8 +915,22 @@ mod tests {
             exec_tx2,
         ));
 
-        let (tx2, mut rx2) = broadcast::channel(32);
-        let mgr2 = StrategyManager::new(exec2, catalog, rt_engine2, tx2).with_eval_interval_ms(20);
+        let (tx2, mut rx2) = broadcast::channel(128);
+        let mgr2 = StrategyManager::new(exec2, catalog, rt_engine2, tx2)
+            .with_eval_interval_ms(20)
+            .with_rescue_grace_ms(0);
+        let pk2 = AutoPool::pair_key("ex-a", "BTC", "ex-b", "BTC");
+        for m in 0..32i64 {
+            mgr2.auto_pool().record_sample(
+                &pk2,
+                crate::spread::premium::PremiumSample {
+                    ts_ms: now2 - (32 - m) * 60_000,
+                    mid_premium_bps: 0.0,
+                    sell_a_buy_b_bps: 10.0,
+                    buy_a_sell_b_bps: 10.0,
+                },
+            );
+        }
         mgr2.hydrate_instances(vec![make_enabled_instance("s-one-leg")]);
         mgr2.start_enabled_strategies();
         tokio::time::sleep(Duration::from_millis(120)).await;
@@ -906,9 +942,12 @@ mod tests {
             "One-leg Filled + one-leg Canceled(0) MUST trigger RescueEngine reduce_only flatten"
         );
         let mut saw_alert = false;
-        while let Ok(ev) = rx2.try_recv() {
-            if matches!(ev, StrategyEvent::Alert { .. }) {
-                saw_alert = true;
+        loop {
+            match rx2.try_recv() {
+                Ok(StrategyEvent::Alert { .. }) => saw_alert = true,
+                Ok(_) => {}
+                Err(broadcast::error::TryRecvError::Lagged(_)) => continue,
+                Err(_) => break,
             }
         }
         assert!(saw_alert, "Rescue MUST emit StrategyEvent::Alert");
