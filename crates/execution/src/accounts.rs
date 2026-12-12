@@ -606,6 +606,31 @@ impl AccountManager {
         delta
     }
 
+    /// Overwrite only cached `positions` (and `ts`) for an already-initialized account
+    /// snapshot using an authoritative REST positions list.
+    ///
+    /// - Preserves `available_usd`, `equity_usd`, `pnl_usd`, `status`, and `degraded`.
+    /// - Strictly a no-op when `slot.live` is `None` (preserves cold-start guard).
+    pub fn sync_positions_from_rest(&self, account_id: &str, positions: Vec<LivePosition>) {
+        let updated_live = {
+            let mut g = self.slots.write().unwrap_or_else(|e| e.into_inner());
+            let Some(slot) = g.get_mut(account_id) else {
+                return;
+            };
+            let Some(live) = slot.live.as_mut() else {
+                return;
+            };
+            live.positions = positions;
+            live.ts = now_ms();
+            Some(live.clone())
+        };
+        if let Some(live) = updated_live {
+            let _ = self
+                .events_tx
+                .send(ExecutionEvent::AccountLiveUpdated(Box::new(live)));
+        }
+    }
+
     /// Connected account ids in deterministic order.
     pub fn connected_account_ids(&self) -> Vec<String> {
         let g = self.slots.read().unwrap_or_else(|e| e.into_inner());
@@ -828,5 +853,86 @@ mod tests {
             h.await.unwrap();
         }
         assert!(mgr.connected_account_ids().len() <= 1);
+    }
+
+    #[tokio::test]
+    async fn sync_positions_from_rest_updates_only_positions_and_skips_uninitialized() {
+        let (tx, mut rx) = broadcast::channel(16);
+        let orders = Arc::new(OrderStore::new());
+        let mgr = AccountManager::new(orders, tx);
+        let venue = Arc::new(DummyVenue::new("hyperliquid"));
+        mgr.register_venue("acc-1".into(), "hyperliquid".into(), venue, false)
+            .await
+            .unwrap();
+
+        // Cold-start guard: when slot.live is None, sync_positions_from_rest MUST be a no-op.
+        mgr.sync_positions_from_rest(
+            "acc-1",
+            vec![LivePosition {
+                symbol: "BTC".into(),
+                side: "long".into(),
+                qty: 0.5,
+                entry_price: 90000.0,
+                mark_price: 90000.0,
+                unrealized_pnl: 0.0,
+            }],
+        );
+        assert!(mgr.get_live("acc-1").is_none());
+
+        // Initialize slot.live with empty positions (e.g. transient WS flash-0).
+        let ptx = mgr.private_event_tx();
+        let _ = ptx.send(PrivateEvent::AccountUpdated(AccountLive {
+            account_id: "acc-1".into(),
+            adapter_id: "hyperliquid".into(),
+            wallet_key: None,
+            status: "connected".into(),
+            latency_ms: Some(12),
+            equity_usd: 10000.0,
+            available_usd: Some(8200.0),
+            pnl_usd: Some(125.5),
+            currency: "USDC".into(),
+            positions: vec![],
+            error: None,
+            source: "ws".into(),
+            degraded: false,
+            ts: 1000,
+        }));
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        // Drain prior broadcast event(s).
+        while rx.try_recv().is_ok() {}
+
+        assert_eq!(mgr.position_qty("acc-1", "BTC"), 0.0);
+
+        // Write back authoritative REST positions.
+        mgr.sync_positions_from_rest(
+            "acc-1",
+            vec![LivePosition {
+                symbol: "BTC".into(),
+                side: "long".into(),
+                qty: 0.5,
+                entry_price: 90000.0,
+                mark_price: 90100.0,
+                unrealized_pnl: 50.0,
+            }],
+        );
+
+        let live = mgr.get_live("acc-1").expect("live snapshot must exist");
+        assert!((mgr.position_qty("acc-1", "BTC") - 0.5).abs() < 1e-12);
+        assert_eq!(live.available_usd, Some(8200.0));
+        assert_eq!(live.equity_usd, 10000.0);
+        assert_eq!(live.pnl_usd, Some(125.5));
+        assert_eq!(live.status, "connected");
+        assert!(!live.degraded);
+        assert!(live.ts > 1000);
+
+        // Must broadcast AccountLiveUpdated event.
+        match rx.try_recv() {
+            Ok(ExecutionEvent::AccountLiveUpdated(ev)) => {
+                assert_eq!(ev.account_id, "acc-1");
+                assert_eq!(ev.positions.len(), 1);
+                assert!((ev.positions[0].qty - 0.5).abs() < 1e-12);
+            }
+            other => panic!("expected AccountLiveUpdated, got {other:?}"),
+        }
     }
 }

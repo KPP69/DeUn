@@ -499,21 +499,40 @@ impl ReconcileEngine {
         leg_b: &LegRef,
         tolerance: f64,
     ) -> DualLegPositionCheck {
+        self.verify_dual_leg_positions_rest_with_raw(leg_a, leg_b, tolerance)
+            .await
+            .0
+    }
+
+    async fn verify_dual_leg_positions_rest_with_raw(
+        &self,
+        leg_a: &LegRef,
+        leg_b: &LegRef,
+        tolerance: f64,
+    ) -> (
+        DualLegPositionCheck,
+        Option<Vec<LivePosition>>,
+        Option<Vec<LivePosition>>,
+    ) {
         let res_a = self.fetch_leg_signed_qty(leg_a).await;
         let res_b = self.fetch_leg_signed_qty(leg_b).await;
 
         match (res_a, res_b) {
-            (Ok((qty_a, used_rest_a)), Ok((qty_b, used_rest_b))) => {
+            (Ok((qty_a, used_rest_a, raw_a)), Ok((qty_b, used_rest_b, raw_b))) => {
                 if !qty_a.is_finite() || !qty_b.is_finite() {
-                    return DualLegPositionCheck {
-                        qty_a: 0.0,
-                        qty_b: 0.0,
-                        net_delta: f64::NAN,
-                        matched: false,
-                        used_rest_a,
-                        used_rest_b,
-                        error: Some("持仓数量包含非有限数值（NaN/Inf）".to_string()),
-                    };
+                    return (
+                        DualLegPositionCheck {
+                            qty_a: 0.0,
+                            qty_b: 0.0,
+                            net_delta: f64::NAN,
+                            matched: false,
+                            used_rest_a,
+                            used_rest_b,
+                            error: Some("持仓数量包含非有限数值（NaN/Inf）".to_string()),
+                        },
+                        None,
+                        None,
+                    );
                 }
                 let net_delta = qty_a + qty_b;
                 let tol = if tolerance.is_finite() && tolerance >= 0.0 {
@@ -521,25 +540,33 @@ impl ReconcileEngine {
                 } else {
                     1e-9
                 };
-                DualLegPositionCheck {
-                    qty_a,
-                    qty_b,
-                    net_delta,
-                    matched: net_delta.abs() <= tol,
-                    used_rest_a,
-                    used_rest_b,
-                    error: None,
-                }
+                (
+                    DualLegPositionCheck {
+                        qty_a,
+                        qty_b,
+                        net_delta,
+                        matched: net_delta.abs() <= tol,
+                        used_rest_a,
+                        used_rest_b,
+                        error: None,
+                    },
+                    raw_a,
+                    raw_b,
+                )
             }
-            (Err(e), _) | (_, Err(e)) => DualLegPositionCheck {
-                qty_a: 0.0,
-                qty_b: 0.0,
-                net_delta: 0.0,
-                matched: false,
-                used_rest_a: false,
-                used_rest_b: false,
-                error: Some(e),
-            },
+            (Err(e), _) | (_, Err(e)) => (
+                DualLegPositionCheck {
+                    qty_a: 0.0,
+                    qty_b: 0.0,
+                    net_delta: 0.0,
+                    matched: false,
+                    used_rest_a: false,
+                    used_rest_b: false,
+                    error: Some(e),
+                },
+                None,
+                None,
+            ),
         }
     }
 
@@ -548,8 +575,9 @@ impl ReconcileEngine {
     /// - If `now_ms() - last_trade_ts_ms < grace_ms`, sleeps for the remaining grace window.
     /// - Takes 2 consecutive REST snapshots separated by `stable_check_interval_ms` (default 800ms);
     ///   if the first fails, returns the error immediately.
-    /// - If both `qty_a` and `qty_b` stabilize within `tolerance.max(1e-9)`, returns snapshot #2;
-    ///   otherwise performs at most 1 additional confirmation snapshot and returns the latest.
+    /// - If both `qty_a` and `qty_b` stabilize within `tolerance.max(1e-9)`, syncs authoritative
+    ///   REST positions back into `AccountManager` and returns snapshot #2; otherwise performs at
+    ///   most 1 additional confirmation snapshot, syncs on success, and returns the latest.
     pub async fn verify_dual_leg_positions_stable(
         &self,
         leg_a: &LegRef,
@@ -566,7 +594,9 @@ impl ReconcileEngine {
             }
         }
 
-        let first = self.verify_dual_leg_positions_rest(leg_a, leg_b, tolerance).await;
+        let (first, _, _) = self
+            .verify_dual_leg_positions_rest_with_raw(leg_a, leg_b, tolerance)
+            .await;
         if first.error.is_some() {
             return first;
         }
@@ -575,7 +605,9 @@ impl ReconcileEngine {
             tokio::time::sleep(Duration::from_millis(self.stable_check_interval_ms)).await;
         }
 
-        let second = self.verify_dual_leg_positions_rest(leg_a, leg_b, tolerance).await;
+        let (second, raw_a2, raw_b2) = self
+            .verify_dual_leg_positions_rest_with_raw(leg_a, leg_b, tolerance)
+            .await;
         if second.error.is_some() {
             return second;
         }
@@ -588,6 +620,18 @@ impl ReconcileEngine {
         if (second.qty_a - first.qty_a).abs() <= stable_tol
             && (second.qty_b - first.qty_b).abs() <= stable_tol
         {
+            if second.used_rest_a
+                && let Some(pos_a) = raw_a2
+            {
+                self.accounts
+                    .sync_positions_from_rest(&leg_a.account_id, pos_a);
+            }
+            if second.used_rest_b
+                && let Some(pos_b) = raw_b2
+            {
+                self.accounts
+                    .sync_positions_from_rest(&leg_b.account_id, pos_b);
+            }
             return second;
         }
 
@@ -595,7 +639,24 @@ impl ReconcileEngine {
         if self.stable_check_interval_ms > 0 {
             tokio::time::sleep(Duration::from_millis(self.stable_check_interval_ms)).await;
         }
-        self.verify_dual_leg_positions_rest(leg_a, leg_b, tolerance).await
+        let (third, raw_a3, raw_b3) = self
+            .verify_dual_leg_positions_rest_with_raw(leg_a, leg_b, tolerance)
+            .await;
+        if third.error.is_none() {
+            if third.used_rest_a
+                && let Some(pos_a) = raw_a3
+            {
+                self.accounts
+                    .sync_positions_from_rest(&leg_a.account_id, pos_a);
+            }
+            if third.used_rest_b
+                && let Some(pos_b) = raw_b3
+            {
+                self.accounts
+                    .sync_positions_from_rest(&leg_b.account_id, pos_b);
+            }
+        }
+        third
     }
 
     /// Spawn a periodic background reconciliation loop covering all connected accounts
@@ -714,21 +775,24 @@ impl ReconcileEngine {
         merged
     }
 
-    async fn fetch_leg_signed_qty(&self, leg: &LegRef) -> Result<(f64, bool), String> {
+    async fn fetch_leg_signed_qty(
+        &self,
+        leg: &LegRef,
+    ) -> Result<(f64, bool, Option<Vec<LivePosition>>), String> {
         let Some(venue) = self.accounts.get_venue(&leg.account_id) else {
             return Err(format!("账户未连接：{}", leg.account_id));
         };
         match venue.fetch_positions_rest().await {
             Ok(Some(positions)) => {
                 let qty = sum_signed_positions(&positions, &leg.symbol)?;
-                Ok((qty, true))
+                Ok((qty, true, Some(positions)))
             }
             Ok(None) => {
                 let qty = self.accounts.position_qty(&leg.account_id, &leg.symbol);
                 if !qty.is_finite() {
                     return Err(format!("账户 {} 缓存持仓包含非有限数值", leg.account_id));
                 }
-                Ok((qty, false))
+                Ok((qty, false, None))
             }
             Err(err) => Err(format!("REST 查询持仓失败（{}）：{err}", leg.account_id)),
         }
@@ -1215,5 +1279,128 @@ mod tests {
         let final_ord = orders.get_by_cloid("cloid-5strike").unwrap();
         assert_eq!(final_ord.status, OrderStatus::Failed);
         assert!(final_ord.error.unwrap_or_default().contains("多次查询仍无此单"));
+    }
+
+    #[tokio::test]
+    async fn verify_dual_leg_positions_stable_syncs_rest_positions_back_to_account_cache() {
+        let (tx, _rx) = broadcast::channel(32);
+        let orders = Arc::new(OrderStore::new());
+        let accounts = Arc::new(AccountManager::new(Arc::clone(&orders), tx.clone()));
+        let va = Arc::new(ReconcileMockVenue::new("hyperliquid"));
+        let vb = Arc::new(ReconcileMockVenue::new("lighter"));
+
+        let pos_a = LivePosition {
+            symbol: "BTC".into(),
+            side: "long".into(),
+            qty: 0.5,
+            entry_price: 90000.0,
+            mark_price: 90000.0,
+            unrealized_pnl: 0.0,
+        };
+        let pos_b = LivePosition {
+            symbol: "BTC".into(),
+            side: "short".into(),
+            qty: 0.5,
+            entry_price: 90000.0,
+            mark_price: 90000.0,
+            unrealized_pnl: 0.0,
+        };
+        {
+            let mut qa = va.position_snapshots.lock().unwrap();
+            qa.push_back(Ok(Some(vec![pos_a.clone()])));
+            qa.push_back(Ok(Some(vec![pos_a.clone()])));
+        }
+        {
+            let mut qb = vb.position_snapshots.lock().unwrap();
+            qb.push_back(Ok(Some(vec![pos_b.clone()])));
+            qb.push_back(Ok(Some(vec![pos_b.clone()])));
+        }
+
+        accounts
+            .register_venue(
+                "acc-a".into(),
+                "hyperliquid".into(),
+                Arc::clone(&va) as Arc<dyn PrivateVenue>,
+                false,
+            )
+            .await
+            .unwrap();
+        accounts
+            .register_venue(
+                "acc-b".into(),
+                "lighter".into(),
+                Arc::clone(&vb) as Arc<dyn PrivateVenue>,
+                false,
+            )
+            .await
+            .unwrap();
+
+        // Simulate WS flash-0 on acc-a (local cache has empty positions) while acc-b has -0.5.
+        let ptx = accounts.private_event_tx();
+        let _ = ptx.send(deun_core::PrivateEvent::AccountUpdated(
+            deun_core::AccountLive {
+                account_id: "acc-a".into(),
+                adapter_id: "hyperliquid".into(),
+                wallet_key: None,
+                status: "connected".into(),
+                latency_ms: Some(10),
+                equity_usd: 10000.0,
+                available_usd: Some(7500.0),
+                pnl_usd: Some(0.0),
+                currency: "USDC".into(),
+                positions: vec![],
+                error: None,
+                source: "ws".into(),
+                degraded: false,
+                ts: now_ms(),
+            },
+        ));
+        let _ = ptx.send(deun_core::PrivateEvent::AccountUpdated(
+            deun_core::AccountLive {
+                account_id: "acc-b".into(),
+                adapter_id: "lighter".into(),
+                wallet_key: None,
+                status: "connected".into(),
+                latency_ms: Some(10),
+                equity_usd: 10000.0,
+                available_usd: Some(7500.0),
+                pnl_usd: Some(0.0),
+                currency: "USDC".into(),
+                positions: vec![pos_b.clone()],
+                error: None,
+                source: "ws".into(),
+                degraded: false,
+                ts: now_ms(),
+            },
+        ));
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert_eq!(accounts.position_qty("acc-a", "BTC"), 0.0);
+
+        let eng = ReconcileEngine::new(Arc::clone(&accounts), orders, tx)
+            .with_stable_check_interval_ms(0);
+        let leg_a = LegRef {
+            account_id: "acc-a".into(),
+            exchange_id: "hyperliquid".into(),
+            symbol: "BTC".into(),
+        };
+        let leg_b = LegRef {
+            account_id: "acc-b".into(),
+            exchange_id: "lighter".into(),
+            symbol: "BTC".into(),
+        };
+
+        let check = eng
+            .verify_dual_leg_positions_stable(&leg_a, &leg_b, 1e-4, 0, 0)
+            .await;
+        assert!(check.error.is_none());
+        assert!(check.matched);
+        assert!(check.used_rest_a && check.used_rest_b);
+        // Flash-0 local cache on acc-a must be repaired to +0.5 while preserving available_usd.
+        assert!((accounts.position_qty("acc-a", "BTC") - 0.5).abs() < 1e-12);
+        assert!((accounts.position_qty("acc-b", "BTC") + 0.5).abs() < 1e-12);
+        assert_eq!(
+            accounts.get_live("acc-a").and_then(|l| l.available_usd),
+            Some(7500.0)
+        );
     }
 }

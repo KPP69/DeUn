@@ -92,7 +92,17 @@ pub async fn disable_all_strategies(state: State<'_, Arc<AppState>>) -> Result<u
     Ok(disabled)
 }
 
-/// Resolve all `(account_id, exchange_id, symbol, label)` legs to close for a strategy.
+/// Structured close target with explicit leg-A / leg-B attribution.
+#[derive(Debug, Clone)]
+pub(crate) struct CloseTarget {
+    pub account_id: String,
+    pub exchange_id: String,
+    pub symbol: String,
+    pub label: String,
+    pub is_leg_a: bool,
+}
+
+/// Resolve all close targets for a strategy with explicit `is_leg_a` attribution.
 ///
 /// In Auto mode, resolves exact contract symbols via `active_symbol` + `MarketCatalog`,
 /// and falls back to scanning live positions on both legs' accounts so no live position
@@ -100,25 +110,27 @@ pub async fn disable_all_strategies(state: State<'_, Arc<AppState>>) -> Result<u
 pub(crate) fn resolve_close_targets(
     state: &AppState,
     inst: &StrategyInstance,
-) -> Vec<(String, String, String, String)> {
+) -> Vec<CloseTarget> {
     if inst.mode != "auto" {
         return vec![
-            (
-                inst.leg_a.account_id.clone(),
-                inst.leg_a.exchange_id.clone(),
-                inst.leg_a.symbol.clone(),
-                "A 腿".to_string(),
-            ),
-            (
-                inst.leg_b.account_id.clone(),
-                inst.leg_b.exchange_id.clone(),
-                inst.leg_b.symbol.clone(),
-                "B 腿".to_string(),
-            ),
+            CloseTarget {
+                account_id: inst.leg_a.account_id.clone(),
+                exchange_id: inst.leg_a.exchange_id.clone(),
+                symbol: inst.leg_a.symbol.clone(),
+                label: "A 腿".to_string(),
+                is_leg_a: true,
+            },
+            CloseTarget {
+                account_id: inst.leg_b.account_id.clone(),
+                exchange_id: inst.leg_b.exchange_id.clone(),
+                symbol: inst.leg_b.symbol.clone(),
+                label: "B 腿".to_string(),
+                is_leg_a: false,
+            },
         ];
     }
 
-    let mut targets: Vec<(String, String, String, String)> = Vec::new();
+    let mut targets: Vec<CloseTarget> = Vec::new();
 
     if let Some(ref active_base) = inst.active_symbol
         && !active_base.trim().is_empty()
@@ -133,36 +145,39 @@ pub(crate) fn resolve_close_targets(
             .iter()
             .find(|c| c.base_symbol.eq_ignore_ascii_case(active_base))
         {
-            targets.push((
-                inst.leg_a.account_id.clone(),
-                inst.leg_a.exchange_id.clone(),
-                cand.symbol_a.clone(),
-                format!("A 腿({})", cand.symbol_a),
-            ));
-            targets.push((
-                inst.leg_b.account_id.clone(),
-                inst.leg_b.exchange_id.clone(),
-                cand.symbol_b.clone(),
-                format!("B 腿({})", cand.symbol_b),
-            ));
+            targets.push(CloseTarget {
+                account_id: inst.leg_a.account_id.clone(),
+                exchange_id: inst.leg_a.exchange_id.clone(),
+                symbol: cand.symbol_a.clone(),
+                label: format!("A 腿({})", cand.symbol_a),
+                is_leg_a: true,
+            });
+            targets.push(CloseTarget {
+                account_id: inst.leg_b.account_id.clone(),
+                exchange_id: inst.leg_b.exchange_id.clone(),
+                symbol: cand.symbol_b.clone(),
+                label: format!("B 腿({})", cand.symbol_b),
+                is_leg_a: false,
+            });
         }
     }
 
     // Fallback scan: include any live non-zero position on either leg's account not yet listed.
-    for (leg, prefix) in [(&inst.leg_a, "A 腿"), (&inst.leg_b, "B 腿")] {
+    for (leg, prefix, is_leg_a) in [(&inst.leg_a, "A 腿", true), (&inst.leg_b, "B 腿", false)] {
         if let Some(live) = state.accounts.get_live(&leg.account_id) {
             for pos in live.positions {
                 if pos.qty.abs() > 1e-9 {
                     let already = targets
                         .iter()
-                        .any(|(acc, _, sym, _)| acc == &leg.account_id && sym == &pos.symbol);
+                        .any(|t| t.account_id == leg.account_id && t.symbol == pos.symbol);
                     if !already {
-                        targets.push((
-                            leg.account_id.clone(),
-                            leg.exchange_id.clone(),
-                            pos.symbol.clone(),
-                            format!("{prefix}({})", pos.symbol),
-                        ));
+                        targets.push(CloseTarget {
+                            account_id: leg.account_id.clone(),
+                            exchange_id: leg.exchange_id.clone(),
+                            symbol: pos.symbol.clone(),
+                            label: format!("{prefix}({})", pos.symbol),
+                            is_leg_a,
+                        });
                     }
                 }
             }
@@ -202,6 +217,36 @@ pub(crate) async fn close_strategy_positions_inner(
         return Ok("当前策略无可平持仓".to_string());
     }
 
+    let active_round_opt = state.strategies.rounds().active_round(strategy_id);
+    // Primary (symbol_a, symbol_b) belonging to the active round, so Auto-mode fallback scans
+    // of unrelated symbols on the same account still get closed without polluting round PnL.
+    let primary_pair: Option<(String, String)> = if inst.mode != "auto" {
+        Some((inst.leg_a.symbol.clone(), inst.leg_b.symbol.clone()))
+    } else {
+        let base_opt = inst
+            .active_symbol
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| active_round_opt.as_ref().map(|r| r.symbol.as_str()));
+        base_opt.map(|base| {
+            let candidates = state.catalog.rank_common_symbols_with_max_diff(
+                &inst.leg_a.exchange_id,
+                &inst.leg_b.exchange_id,
+                "spread",
+                inst.params.max_price_diff_bps,
+            );
+            candidates
+                .into_iter()
+                .find(|c| {
+                    c.base_symbol.eq_ignore_ascii_case(base)
+                        || c.symbol_a.eq_ignore_ascii_case(base)
+                        || c.symbol_b.eq_ignore_ascii_case(base)
+                })
+                .map(|c| (c.symbol_a, c.symbol_b))
+                .unwrap_or_else(|| (base.to_string(), base.to_string()))
+        })
+    };
+
     let mut summary = Vec::new();
     let mut filled_a = 0.0f64;
     let mut filled_b = 0.0f64;
@@ -212,22 +257,31 @@ pub(crate) async fn close_strategy_positions_inner(
     let mut attempted = 0usize;
     let mut succeeded = 0usize;
 
-    for (account_id, exchange_id, symbol, label) in &targets {
-        let qty = state.accounts.position_qty(account_id, symbol);
+    for target in &targets {
+        let belongs_to_round = primary_pair.as_ref().is_none_or(|(sym_a, sym_b)| {
+            if target.is_leg_a {
+                target.symbol.eq_ignore_ascii_case(sym_a)
+            } else {
+                target.symbol.eq_ignore_ascii_case(sym_b)
+            }
+        });
+        let qty = state
+            .accounts
+            .position_qty(&target.account_id, &target.symbol);
         let ref_px = state
             .catalog
-            .get_market(exchange_id, symbol)
+            .get_market(&target.exchange_id, &target.symbol)
             .and_then(|m| m.mid_px.or(m.mark_px))
             .unwrap_or(0.0);
-        if ref_px > 0.0 {
-            if *label == "A 腿" {
+        if ref_px > 0.0 && belongs_to_round {
+            if target.is_leg_a {
                 ref_px_a = Some(ref_px);
             } else {
                 ref_px_b = Some(ref_px);
             }
         }
         if qty.abs() <= 1e-9 {
-            summary.push(format!("{label} 无持仓"));
+            summary.push(format!("{} 无持仓", target.label));
             continue;
         }
         attempted += 1;
@@ -243,9 +297,9 @@ pub(crate) async fn close_strategy_positions_inner(
             None
         };
         let req = OrderRequest {
-            exchange_id: exchange_id.clone(),
-            account_id: account_id.clone(),
-            symbol: symbol.clone(),
+            exchange_id: target.exchange_id.clone(),
+            account_id: target.account_id.clone(),
+            symbol: target.symbol.clone(),
             side: close_side.to_string(),
             order_type: "ioc".to_string(),
             quantity: qty.abs(),
@@ -267,7 +321,7 @@ pub(crate) async fn close_strategy_positions_inner(
                     let cloid = ord.client_order_id.clone();
                     state
                         .reconcile
-                        .wait_order_settled(account_id, &cloid, ord, Duration::from_secs(5))
+                        .wait_order_settled(&target.account_id, &cloid, ord, Duration::from_secs(5))
                         .await
                 } else {
                     ord
@@ -281,26 +335,29 @@ pub(crate) async fn close_strategy_positions_inner(
                 };
                 if fill_q > 0.0 {
                     succeeded += 1;
-                    let fill_px = final_ord
-                        .average_fill_price
-                        .or(final_ord.price)
-                        .filter(|p| p.is_finite() && *p > 0.0);
-                    if *label == "A 腿" {
-                        filled_a += fill_q;
-                        px_a_opt = fill_px.or(px_a_opt);
-                    } else {
-                        filled_b += fill_q;
-                        px_b_opt = fill_px.or(px_b_opt);
+                    if belongs_to_round {
+                        let fill_px = final_ord
+                            .average_fill_price
+                            .or(final_ord.price)
+                            .filter(|p| p.is_finite() && *p > 0.0);
+                        if target.is_leg_a {
+                            filled_a += fill_q;
+                            px_a_opt = fill_px.or(px_a_opt);
+                        } else {
+                            filled_b += fill_q;
+                            px_b_opt = fill_px.or(px_b_opt);
+                        }
                     }
                 }
                 summary.push(format!(
-                    "{label} 已发平仓单（{} {:.6}，{}）",
+                    "{} 已发平仓单（{} {:.6}，{}）",
+                    target.label,
                     close_side,
                     final_ord.quantity,
                     final_ord.status.label_zh()
                 ));
             }
-            Err(e) => summary.push(format!("{label} 平仓失败：{e}")),
+            Err(e) => summary.push(format!("{} 平仓失败：{e}", target.label)),
         }
     }
 
@@ -309,7 +366,7 @@ pub(crate) async fn close_strategy_positions_inner(
     } else {
         filled_a.max(filled_b)
     };
-    if let Some(open_round) = state.strategies.rounds().active_round(strategy_id)
+    if let Some(open_round) = active_round_opt
         && close_qty > 1e-12
     {
         let px_a = px_a_opt
@@ -347,7 +404,7 @@ pub(crate) async fn close_strategy_positions_inner(
 
     let all_flat = targets
         .iter()
-        .all(|(acc, _, sym, _)| state.accounts.position_qty(acc, sym).abs() <= 1e-9);
+        .all(|t| state.accounts.position_qty(&t.account_id, &t.symbol).abs() <= 1e-9);
     if all_flat || (attempted > 0 && succeeded == attempted) {
         state.strategies.rounds().clear_active(strategy_id);
     }
@@ -1140,6 +1197,224 @@ mod tests {
             "active_round must be preserved when all close legs fail"
         );
         assert!(state.strategies.list_records(Some(&saved.id), 10).is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn auto_mode_manual_close_records_exact_per_leg_qty_prices_and_pnl() {
+        let dir = std::env::temp_dir().join(format!(
+            "deun_auto_close_acct_{}",
+            uuid::Uuid::new_v4()
+        ));
+        let state = AppState::init(dir.clone(), true).unwrap();
+        let va = Arc::new(CloseMockVenue::new("hyperliquid"));
+        let vb = Arc::new(CloseMockVenue::new("lighter"));
+        state
+            .accounts
+            .register_venue("acc-a".into(), "hyperliquid".into(), va.clone(), false)
+            .await
+            .unwrap();
+        state
+            .accounts
+            .register_venue("acc-b".into(), "lighter".into(), vb.clone(), false)
+            .await
+            .unwrap();
+        state.accounts.set_account_fees("acc-a", 0.01, 0.02); // 2 bps
+        state.accounts.set_account_fees("acc-b", 0.01, 0.03); // 3 bps
+
+        let now = now_ms();
+        state.catalog.seed_instruments(vec![
+            Instrument {
+                exchange_id: "hyperliquid".into(),
+                symbol: "ETH".into(),
+                market_id: None,
+                tick_size: Some(0.01),
+                step_size: Some(0.001),
+                min_notional: Some(10.0),
+                max_leverage: Some(20.0),
+                funding_interval_h: Some(1.0),
+                settlement_currency: "USDC".into(),
+                status: "active".into(),
+                updated_at: now,
+            },
+            Instrument {
+                exchange_id: "lighter".into(),
+                symbol: "ETH".into(),
+                market_id: Some(2),
+                tick_size: Some(0.01),
+                step_size: Some(0.001),
+                min_notional: Some(10.0),
+                max_leverage: Some(20.0),
+                funding_interval_h: Some(8.0),
+                settlement_currency: "USDC".into(),
+                status: "active".into(),
+                updated_at: now,
+            },
+            Instrument {
+                exchange_id: "hyperliquid".into(),
+                symbol: "SOL".into(),
+                market_id: None,
+                tick_size: Some(0.01),
+                step_size: Some(0.01),
+                min_notional: Some(10.0),
+                max_leverage: Some(20.0),
+                funding_interval_h: Some(1.0),
+                settlement_currency: "USDC".into(),
+                status: "active".into(),
+                updated_at: now,
+            },
+        ]);
+        // Distinct BBOs on A (3020) and B (3000) so leg A and leg B fill prices are distinguishable.
+        state.catalog.apply_bbo("hyperliquid", "ETH", Some(3019.0), Some(3021.0));
+        state.catalog.apply_bbo("lighter", "ETH", Some(2999.0), Some(3001.0));
+        state.catalog.apply_bbo("hyperliquid", "SOL", Some(149.0), Some(151.0));
+
+        // Seed 1.0 ETH long on A, 1.0 ETH short on B, plus an unrelated 2.0 SOL position on A
+        // to verify fallback scan closes SOL without polluting the ETH round record.
+        let ptx = state.accounts.private_event_tx();
+        let _ = ptx.send(deun_core::PrivateEvent::AccountUpdated(AccountLive {
+            account_id: "acc-a".into(),
+            adapter_id: "hyperliquid".into(),
+            wallet_key: None,
+            status: "connected".into(),
+            latency_ms: Some(10),
+            equity_usd: 10000.0,
+            available_usd: Some(8000.0),
+            pnl_usd: Some(0.0),
+            currency: "USDC".into(),
+            positions: vec![
+                LivePosition {
+                    symbol: "ETH".into(),
+                    side: "long".into(),
+                    qty: 1.0,
+                    entry_price: 3000.0,
+                    mark_price: 3020.0,
+                    unrealized_pnl: 20.0,
+                },
+                LivePosition {
+                    symbol: "SOL".into(),
+                    side: "long".into(),
+                    qty: 2.0,
+                    entry_price: 150.0,
+                    mark_price: 150.0,
+                    unrealized_pnl: 0.0,
+                },
+            ],
+            error: None,
+            source: "ws".into(),
+            degraded: false,
+            ts: now,
+        }));
+        let _ = ptx.send(deun_core::PrivateEvent::AccountUpdated(AccountLive {
+            account_id: "acc-b".into(),
+            adapter_id: "lighter".into(),
+            wallet_key: None,
+            status: "connected".into(),
+            latency_ms: Some(10),
+            equity_usd: 10000.0,
+            available_usd: Some(8000.0),
+            pnl_usd: Some(0.0),
+            currency: "USDC".into(),
+            positions: vec![LivePosition {
+                symbol: "ETH".into(),
+                side: "short".into(),
+                qty: 1.0,
+                entry_price: 3010.0,
+                mark_price: 3000.0,
+                unrealized_pnl: 10.0,
+            }],
+            error: None,
+            source: "ws".into(),
+            degraded: false,
+            ts: now,
+        }));
+        tokio::time::sleep(Duration::from_millis(40)).await;
+
+        let params = SpreadParams {
+            max_price_diff_bps: 500.0,
+            ..Default::default()
+        };
+        state.strategies.hydrate_instances(vec![StrategyInstance {
+            id: "s-auto-acct".into(),
+            kind: "spread".into(),
+            mode: "auto".into(),
+            active_symbol: Some("ETH".into()),
+            leg_a: LegRef {
+                account_id: "acc-a".into(),
+                exchange_id: "hyperliquid".into(),
+                symbol: "".into(),
+            },
+            leg_b: LegRef {
+                account_id: "acc-b".into(),
+                exchange_id: "lighter".into(),
+                symbol: "".into(),
+            },
+            params,
+            enabled: false,
+            record_only: false,
+            created_at: now,
+        }]);
+
+        state.strategies.rounds().record_open(
+            "s-auto-acct",
+            "spread",
+            "ETH",
+            "hyperliquid",
+            "lighter",
+            true, // long A, short B
+            1.0,
+            3000.0,
+            3010.0,
+            2.0,
+            3.0,
+            now,
+        );
+
+        let msg = close_strategy_positions_inner(&state, "s-auto-acct")
+            .await
+            .expect("auto manual close ok");
+        assert!(msg.contains("已发平仓单"), "unexpected msg: {msg}");
+
+        // Verify all 3 positions (ETH A, ETH B, SOL fallback) were sent close orders.
+        assert_eq!(va.orders.lock().unwrap().len(), 2);
+        assert_eq!(vb.orders.lock().unwrap().len(), 1);
+
+        // Verify round accounting recorded EXACTLY 1.0 ETH with distinct A/B close fill prices
+        // (px_a = 3020 * (1 - 0.002) = 3013.96, px_b = 3000 * (1 + 0.002) = 3006.0) and exact
+        // fees & net PnL — never falling back to avg_entry_a or double-counting leg B.
+        let recs = state.strategies.list_records(Some("s-auto-acct"), 10);
+        assert_eq!(recs.len(), 1);
+        let rec = &recs[0];
+        assert_eq!(rec.close_reason, "manual_close");
+        assert_eq!(rec.symbol, "ETH");
+        let expected_px_a = 3020.0 * (1.0 - 0.002);
+        let expected_px_b = 3000.0 * (1.0 + 0.002);
+        let expected_gross = (expected_px_a - 3000.0) * 1.0 + (3010.0 - expected_px_b) * 1.0;
+        let expected_fee = (3000.0 + expected_px_a) * 2e-4 + (3010.0 + expected_px_b) * 3e-4;
+        let expected_net = expected_gross - expected_fee;
+        assert!(
+            (rec.fee_usd - expected_fee).abs() < 1e-3,
+            "expected fee {expected_fee:.6}, got {:.6}",
+            rec.fee_usd
+        );
+        assert!(
+            (rec.net_pnl_usd - expected_net).abs() < 1e-3,
+            "expected net_pnl {expected_net:.6}, got {:.6}",
+            rec.net_pnl_usd
+        );
+        assert!(
+            (rec.notional_usd - 3005.0).abs() < 10.0,
+            "expected ~3005 USD single-round notional (not 2x), got {:.2}",
+            rec.notional_usd
+        );
+
+        // Verify SQLite persistence.
+        state.storage.flush_writes();
+        let db_recs = state.storage.load_strategy_records();
+        assert_eq!(db_recs.len(), 1);
+        assert!((db_recs[0].net_pnl_usd - expected_net).abs() < 1e-3);
+        assert_eq!(db_recs[0].close_reason, "manual_close");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

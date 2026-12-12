@@ -274,89 +274,45 @@ impl RescueEngine {
         let both_nonzero = check1.qty_a.abs() > POS_EPS && check1.qty_b.abs() > POS_EPS;
         let same_direction = both_nonzero && (check1.qty_a * check1.qty_b > 0.0);
 
+        let ladder = rescue_slippage_ladder(hedge_slippage_bps);
+
         // ── Same-Direction Double Exposure: NEVER carry or top-up; flatten BOTH legs ──
         if same_direction {
-            let ladder = rescue_slippage_ladder(hedge_slippage_bps);
-            let (bump_a, bump_b) = tokio::join!(
-                self.flatten_single_leg_full(
+            return self
+                .flatten_same_direction_both_legs(
                     strategy_id,
                     &origin,
                     leg_a,
-                    check1.qty_a,
-                    ref_price_a,
-                    ctx.step_a,
-                    ctx.min_notional_a,
-                    ladder,
-                    tol,
-                ),
-                self.flatten_single_leg_full(
-                    strategy_id,
-                    &origin,
                     leg_b,
+                    check1.qty_a,
                     check1.qty_b,
+                    ref_price_a,
                     ref_price_b,
-                    ctx.step_b,
-                    ctx.min_notional_b,
+                    &ctx,
                     ladder,
                     tol,
-                ),
-            );
-            let used_bump = bump_a || bump_b;
-            let check2 = self
-                .execution
-                .reconcile()
-                .verify_dual_leg_positions_rest(leg_a, leg_b, tol)
+                )
                 .await;
-            if let Some(ref err) = check2.error {
-                return RescueResult {
-                    action: RescueAction::Failed,
-                    check: check2.clone(),
-                    detail: format!("同向双倍敞口全平后复核失败：{err}"),
-                    bump_and_flatten_used: used_bump,
-                };
-            }
-            if check2.qty_a.abs() <= tol && check2.qty_b.abs() <= tol {
-                return RescueResult {
-                    action: if used_bump {
-                        RescueAction::BumpedAndFlattened
-                    } else {
-                        RescueAction::FlattenedExposedLeg
-                    },
-                    check: check2,
-                    detail: "检测到双腿同向双倍敞口，已将双腿全平归零".to_string(),
-                    bump_and_flatten_used: used_bump,
-                };
-            }
-            return RescueResult {
-                action: RescueAction::Failed,
-                check: check2,
-                detail: "双腿同向双倍敞口未能全部平清，请人工核查".to_string(),
-                bump_and_flatten_used: used_bump,
-            };
         }
+
         let a_is_heavy = check1.qty_a.abs() >= check1.qty_b.abs();
-        let (heavy_leg, heavy_qty, heavy_px, heavy_step, heavy_min_ntl, heavy_fee, heavy_book) =
-            if a_is_heavy {
-                (
-                    leg_a,
-                    check1.qty_a,
-                    ref_price_a,
-                    ctx.step_a,
-                    ctx.min_notional_a,
-                    ctx.fee_bps_a,
-                    ctx.book_a.as_ref(),
-                )
-            } else {
-                (
-                    leg_b,
-                    check1.qty_b,
-                    ref_price_b,
-                    ctx.step_b,
-                    ctx.min_notional_b,
-                    ctx.fee_bps_b,
-                    ctx.book_b.as_ref(),
-                )
-            };
+        let (heavy_qty, heavy_px, heavy_min_ntl, heavy_fee, heavy_book) = if a_is_heavy {
+            (
+                check1.qty_a,
+                ref_price_a,
+                ctx.min_notional_a,
+                ctx.fee_bps_a,
+                ctx.book_a.as_ref(),
+            )
+        } else {
+            (
+                check1.qty_b,
+                ref_price_b,
+                ctx.min_notional_b,
+                ctx.fee_bps_b,
+                ctx.book_b.as_ref(),
+            )
+        };
         let (light_leg, light_px, light_step, light_lev, light_fee, light_book) = if a_is_heavy {
             (
                 leg_b,
@@ -377,7 +333,6 @@ impl RescueEngine {
             )
         };
 
-        let ladder = rescue_slippage_ladder(hedge_slippage_bps);
         let heavy_close_side = if heavy_qty > 0.0 { "sell" } else { "buy" };
         let light_topup_side = if heavy_qty > 0.0 { "sell" } else { "buy" };
         let excess_qty = check1.net_delta.abs().min(heavy_qty.abs());
@@ -425,7 +380,15 @@ impl RescueEngine {
                     .reconcile()
                     .verify_dual_leg_positions_stable(leg_a, leg_b, tol, now_ms(), 0)
                     .await;
-                if check_after_topup.error.is_none() && check_after_topup.matched {
+                if let Some(ref err) = check_after_topup.error {
+                    return RescueResult {
+                        action: RescueAction::Failed,
+                        check: check_after_topup.clone(),
+                        detail: format!("Branch A 轻腿补齐后持仓复核失败：{err}"),
+                        bump_and_flatten_used: false,
+                    };
+                }
+                if check_after_topup.matched {
                     return RescueResult {
                         action: RescueAction::FlattenedExposedLeg,
                         check: check_after_topup,
@@ -436,65 +399,38 @@ impl RescueEngine {
                         bump_and_flatten_used: false,
                     };
                 }
+                // Partial top-up (or unexpected residual): re-dispatch strictly from authoritative
+                // latest positions instead of stale check1 excess_qty.
+                return self
+                    .unwind_from_authoritative_check(
+                        strategy_id,
+                        &origin,
+                        leg_a,
+                        leg_b,
+                        ref_price_a,
+                        ref_price_b,
+                        &ctx,
+                        ladder,
+                        tol,
+                        check_after_topup,
+                    )
+                    .await;
             }
 
-            // Fall back to 4-tier escalating slippage reduce_only IOC close on the heavy leg.
-            let _ = self
-                .run_heavy_reduce_only_ladder(
+            return self
+                .unwind_from_authoritative_check(
                     strategy_id,
                     &origin,
-                    heavy_leg,
-                    heavy_close_side,
-                    excess_qty,
-                    heavy_px,
-                    heavy_step,
+                    leg_a,
+                    leg_b,
+                    ref_price_a,
+                    ref_price_b,
+                    &ctx,
                     ladder,
                     tol,
-                    false,
+                    check1,
                 )
                 .await;
-
-            let check2 = self
-                .execution
-                .reconcile()
-                .verify_dual_leg_positions_stable(leg_a, leg_b, tol, now_ms(), 0)
-                .await;
-            if let Some(ref err) = check2.error {
-                return RescueResult {
-                    action: RescueAction::Failed,
-                    check: check2.clone(),
-                    detail: format!("Branch A 二次持仓核验失败：{err}"),
-                    bump_and_flatten_used: false,
-                };
-            }
-            if check2.matched {
-                return RescueResult {
-                    action: RescueAction::FlattenedExposedLeg,
-                    check: check2,
-                    detail: "Branch A 重腿减仓完成，双腿持仓已平衡".to_string(),
-                    bump_and_flatten_used: false,
-                };
-            }
-            if check2.qty_a.abs() > POS_EPS && check2.qty_b.abs() > POS_EPS {
-                let rem_notional = check2.net_delta.abs() * heavy_px.max(0.0);
-                if heavy_min_ntl > 0.0 && rem_notional + 1e-9 < heavy_min_ntl {
-                    return RescueResult {
-                        action: RescueAction::CarryMicroImbalance,
-                        check: check2,
-                        detail: format!(
-                            "Branch A 减仓后双腿剩余微差约 {:.2} USD < {:.2} USD，锁定标的待全平清零",
-                            rem_notional, heavy_min_ntl
-                        ),
-                        bump_and_flatten_used: false,
-                    };
-                }
-            }
-            return RescueResult {
-                action: RescueAction::Failed,
-                check: check2,
-                detail: "Branch A 救援后仍存在显著不对称敞口，请人工核查".to_string(),
-                bump_and_flatten_used: false,
-            };
         }
 
         // ── Branch B: Only one leg non-zero (single-leg exposure or dust) ───────
@@ -526,7 +462,15 @@ impl RescueEngine {
                 .reconcile()
                 .verify_dual_leg_positions_stable(leg_a, leg_b, tol, now_ms(), 0)
                 .await;
-            if check_after_topup.error.is_none() && check_after_topup.matched {
+            if let Some(ref err) = check_after_topup.error {
+                return RescueResult {
+                    action: RescueAction::Failed,
+                    check: check_after_topup.clone(),
+                    detail: format!("Branch B 轻腿补齐后持仓复核失败：{err}"),
+                    bump_and_flatten_used: false,
+                };
+            }
+            if check_after_topup.matched {
                 return RescueResult {
                     action: RescueAction::FlattenedExposedLeg,
                     check: check_after_topup,
@@ -537,13 +481,236 @@ impl RescueEngine {
                     bump_and_flatten_used: false,
                 };
             }
+            // Partial top-up turned single-leg exposure into opposite-direction both-nonzero
+            // (or residual): re-dispatch strictly from authoritative latest positions.
+            return self
+                .unwind_from_authoritative_check(
+                    strategy_id,
+                    &origin,
+                    leg_a,
+                    leg_b,
+                    ref_price_a,
+                    ref_price_b,
+                    &ctx,
+                    ladder,
+                    tol,
+                    check_after_topup,
+                )
+                .await;
         }
 
-        // Direct 4-tier reduce_only IOC full flatten (pass exact |heavy_qty|, even below min_notional).
+        self.unwind_from_authoritative_check(
+            strategy_id,
+            &origin,
+            leg_a,
+            leg_b,
+            ref_price_a,
+            ref_price_b,
+            &ctx,
+            ladder,
+            tol,
+            check1,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn flatten_same_direction_both_legs(
+        &self,
+        strategy_id: &str,
+        origin: &str,
+        leg_a: &LegRef,
+        leg_b: &LegRef,
+        qty_a: f64,
+        qty_b: f64,
+        ref_price_a: f64,
+        ref_price_b: f64,
+        ctx: &RescueContext,
+        ladder: [f64; 4],
+        tol: f64,
+    ) -> RescueResult {
+        let (bump_a, bump_b) = tokio::join!(
+            self.flatten_single_leg_full(
+                strategy_id,
+                origin,
+                leg_a,
+                qty_a,
+                ref_price_a,
+                ctx.step_a,
+                ctx.min_notional_a,
+                ladder,
+                tol,
+            ),
+            self.flatten_single_leg_full(
+                strategy_id,
+                origin,
+                leg_b,
+                qty_b,
+                ref_price_b,
+                ctx.step_b,
+                ctx.min_notional_b,
+                ladder,
+                tol,
+            ),
+        );
+        let used_bump = bump_a || bump_b;
+        let check2 = self
+            .execution
+            .reconcile()
+            .verify_dual_leg_positions_rest(leg_a, leg_b, tol)
+            .await;
+        if let Some(ref err) = check2.error {
+            return RescueResult {
+                action: RescueAction::Failed,
+                check: check2.clone(),
+                detail: format!("同向双倍敞口全平后复核失败：{err}"),
+                bump_and_flatten_used: used_bump,
+            };
+        }
+        if check2.qty_a.abs() <= tol && check2.qty_b.abs() <= tol {
+            return RescueResult {
+                action: if used_bump {
+                    RescueAction::BumpedAndFlattened
+                } else {
+                    RescueAction::FlattenedExposedLeg
+                },
+                check: check2,
+                detail: "检测到双腿同向双倍敞口，已将双腿全平归零".to_string(),
+                bump_and_flatten_used: used_bump,
+            };
+        }
+        RescueResult {
+            action: RescueAction::Failed,
+            check: check2,
+            detail: "双腿同向双倍敞口未能全部平清，请人工核查".to_string(),
+            bump_and_flatten_used: used_bump,
+        }
+    }
+
+    /// Re-dispatch heavy-leg unwind or full flatten strictly from an authoritative
+    /// `DualLegPositionCheck` snapshot (never using stale pre-topup quantities).
+    #[allow(clippy::too_many_arguments)]
+    async fn unwind_from_authoritative_check(
+        &self,
+        strategy_id: &str,
+        origin: &str,
+        leg_a: &LegRef,
+        leg_b: &LegRef,
+        ref_price_a: f64,
+        ref_price_b: f64,
+        ctx: &RescueContext,
+        ladder: [f64; 4],
+        tol: f64,
+        check: DualLegPositionCheck,
+    ) -> RescueResult {
+        let both_nonzero = check.qty_a.abs() > POS_EPS && check.qty_b.abs() > POS_EPS;
+        if both_nonzero && check.qty_a * check.qty_b > 0.0 {
+            return self
+                .flatten_same_direction_both_legs(
+                    strategy_id,
+                    origin,
+                    leg_a,
+                    leg_b,
+                    check.qty_a,
+                    check.qty_b,
+                    ref_price_a,
+                    ref_price_b,
+                    ctx,
+                    ladder,
+                    tol,
+                )
+                .await;
+        }
+
+        let a_is_heavy = check.qty_a.abs() >= check.qty_b.abs();
+        let (heavy_leg, heavy_qty, heavy_px, heavy_step, heavy_min_ntl) = if a_is_heavy {
+            (leg_a, check.qty_a, ref_price_a, ctx.step_a, ctx.min_notional_a)
+        } else {
+            (leg_b, check.qty_b, ref_price_b, ctx.step_b, ctx.min_notional_b)
+        };
+        let heavy_close_side = if heavy_qty > 0.0 { "sell" } else { "buy" };
+
+        if both_nonzero {
+            let remaining_excess = (check.qty_a.abs() - check.qty_b.abs()).abs();
+            let rem_delta_notional = remaining_excess * heavy_px.max(0.0);
+            if heavy_min_ntl > 0.0 && rem_delta_notional + 1e-9 < heavy_min_ntl {
+                return RescueResult {
+                    action: RescueAction::CarryMicroImbalance,
+                    check,
+                    detail: format!(
+                        "双腿均有持仓且剩余净差额约 {:.2} USD < {:.2} USD 最小下单额，锁定标的保留微差并在全平时一次清零",
+                        rem_delta_notional, heavy_min_ntl
+                    ),
+                    bump_and_flatten_used: false,
+                };
+            }
+
+            let _ = self
+                .run_heavy_reduce_only_ladder(
+                    strategy_id,
+                    origin,
+                    heavy_leg,
+                    heavy_close_side,
+                    remaining_excess,
+                    heavy_px,
+                    heavy_step,
+                    ladder,
+                    tol,
+                    false,
+                )
+                .await;
+
+            let check2 = self
+                .execution
+                .reconcile()
+                .verify_dual_leg_positions_stable(leg_a, leg_b, tol, now_ms(), 0)
+                .await;
+            if let Some(ref err) = check2.error {
+                return RescueResult {
+                    action: RescueAction::Failed,
+                    check: check2.clone(),
+                    detail: format!("Branch A 二次持仓核验失败：{err}"),
+                    bump_and_flatten_used: false,
+                };
+            }
+            if check2.matched {
+                return RescueResult {
+                    action: RescueAction::FlattenedExposedLeg,
+                    check: check2,
+                    detail: "Branch A 重腿减仓完成，双腿持仓已平衡".to_string(),
+                    bump_and_flatten_used: false,
+                };
+            }
+            if check2.qty_a.abs() > POS_EPS
+                && check2.qty_b.abs() > POS_EPS
+                && check2.qty_a * check2.qty_b < 0.0
+            {
+                let rem_notional = check2.net_delta.abs() * heavy_px.max(0.0);
+                if heavy_min_ntl > 0.0 && rem_notional + 1e-9 < heavy_min_ntl {
+                    return RescueResult {
+                        action: RescueAction::CarryMicroImbalance,
+                        check: check2,
+                        detail: format!(
+                            "Branch A 减仓后双腿剩余微差约 {:.2} USD < {:.2} USD，锁定标的待全平清零",
+                            rem_notional, heavy_min_ntl
+                        ),
+                        bump_and_flatten_used: false,
+                    };
+                }
+            }
+            return RescueResult {
+                action: RescueAction::Failed,
+                check: check2,
+                detail: "Branch A 救援后仍存在显著不对称敞口，请人工核查".to_string(),
+                bump_and_flatten_used: false,
+            };
+        }
+
+        // Single-leg non-zero: direct 4-tier reduce_only IOC full flatten using latest |heavy_qty|.
         let hit_min_notional = self
             .run_heavy_reduce_only_ladder(
                 strategy_id,
-                &origin,
+                origin,
                 heavy_leg,
                 heavy_close_side,
                 heavy_qty.abs(),
@@ -599,7 +766,7 @@ impl RescueEngine {
                     res_px,
                     MAX_RESCUE_SLIPPAGE_BPS,
                     res_min_ntl.max(heavy_min_ntl),
-                    &origin,
+                    origin,
                 )
                 .await
             {
@@ -897,6 +1064,7 @@ mod tests {
         orders: Mutex<Vec<OrderRequest>>,
         reject_small_reduce_only: bool,
         reject_all_orders: bool,
+        max_fill_qty: Option<f64>,
     }
 
     impl RescueMockVenue {
@@ -907,6 +1075,7 @@ mod tests {
                 orders: Mutex::new(Vec::new()),
                 reject_small_reduce_only,
                 reject_all_orders: false,
+                max_fill_qty: None,
             }
         }
 
@@ -917,6 +1086,7 @@ mod tests {
                 orders: Mutex::new(Vec::new()),
                 reject_small_reduce_only: false,
                 reject_all_orders: true,
+                max_fill_qty: None,
             }
         }
     }
@@ -955,10 +1125,15 @@ mod tests {
                     "Order must have minimum value of $10 (MinTradeNtl)",
                 ));
             }
+            let fill_qty = self
+                .max_fill_qty
+                .map(|cap| req.quantity.min(cap))
+                .unwrap_or(req.quantity);
+            let is_partial = fill_qty + 1e-12 < req.quantity;
             let signed = if req.side == "buy" {
-                req.quantity
+                fill_qty
             } else {
-                -req.quantity
+                -fill_qty
             };
             let mut pos = self.pos_qty.lock().unwrap();
             *pos += signed;
@@ -975,9 +1150,13 @@ mod tests {
                 order_type: req.order_type,
                 price: req.price,
                 quantity: req.quantity,
-                filled_quantity: req.quantity,
+                filled_quantity: fill_qty,
                 average_fill_price: req.price,
-                status: OrderStatus::Filled,
+                status: if is_partial {
+                    OrderStatus::Canceled
+                } else {
+                    OrderStatus::Filled
+                },
                 trigger_px: None,
                 tpsl: None,
                 ts: now_ms(),
@@ -1525,5 +1704,107 @@ mod tests {
         assert_eq!(res.action, RescueAction::AlreadyMatched);
         assert!(va.orders.lock().unwrap().is_empty());
         assert!(vb.orders.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn rescue_branch_b_partial_topup_unwinds_only_remaining_excess() {
+        // Initial single-leg exposure: A = +1.0, B = 0.0.
+        // Light-leg B top-up partially fills -0.5 (leaving A = +1.0, B = -0.5).
+        // Fallback MUST unwind ONLY 0.5 of A (never 1.0), ending balanced at +0.5 / -0.5.
+        let va = Arc::new(RescueMockVenue::new("ex-a", 1.0, false));
+        let mut vb_raw = RescueMockVenue::new("ex-b", 0.0, false);
+        vb_raw.max_fill_qty = Some(0.5);
+        let vb = Arc::new(vb_raw);
+        let (rescue, leg_a, leg_b) = setup_rescue(va.clone(), vb.clone(), Some(500.0)).await;
+
+        let res = rescue
+            .rescue_full(
+                "s-branch-b-partial",
+                &leg_a,
+                &leg_b,
+                100.0,
+                100.0,
+                20.0,
+                0.005,
+                RescueContext {
+                    step_a: 0.01,
+                    step_b: 0.01,
+                    min_notional_a: 10.0,
+                    min_notional_b: 10.0,
+                    leverage_a: 5.0,
+                    leverage_b: 5.0,
+                    last_trade_ts_ms: 0,
+                    grace_ms: 0,
+                    is_open_trade: true,
+                    fee_bps_a: 10.0, // heavy leg more expensive => try light-leg top-up first
+                    fee_bps_b: 1.0,
+                    book_a: None,
+                    book_b: None,
+                },
+            )
+            .await;
+
+        assert_ne!(res.action, RescueAction::Failed, "detail: {}", res.detail);
+        assert_eq!(res.action, RescueAction::FlattenedExposedLeg);
+        assert!((*va.pos_qty.lock().unwrap() - 0.5).abs() < 1e-6);
+        assert!((*vb.pos_qty.lock().unwrap() + 0.5).abs() < 1e-6);
+
+        // Verify A received a reduce_only sell of 0.5 (NOT 1.0).
+        let a_orders = va.orders.lock().unwrap();
+        assert_eq!(a_orders.len(), 1);
+        assert_eq!(a_orders[0].side, "sell");
+        assert!(a_orders[0].reduce_only);
+        assert!((a_orders[0].quantity - 0.5).abs() < 1e-6);
+    }
+
+    #[tokio::test]
+    async fn rescue_branch_a_partial_topup_unwinds_only_remaining_excess() {
+        // Initial both-nonzero imbalance: A = +1.0, B = -0.2 (excess = 0.8).
+        // Light-leg B top-up partially fills -0.5 (leaving A = +1.0, B = -0.7, remaining excess = 0.3).
+        // Fallback MUST unwind ONLY 0.3 of A (never 0.8), ending balanced at +0.7 / -0.7.
+        let va = Arc::new(RescueMockVenue::new("ex-a", 1.0, false));
+        let mut vb_raw = RescueMockVenue::new("ex-b", -0.2, false);
+        vb_raw.max_fill_qty = Some(0.5);
+        let vb = Arc::new(vb_raw);
+        let (rescue, leg_a, leg_b) = setup_rescue(va.clone(), vb.clone(), Some(500.0)).await;
+
+        let res = rescue
+            .rescue_full(
+                "s-branch-a-partial",
+                &leg_a,
+                &leg_b,
+                100.0,
+                100.0,
+                20.0,
+                0.005,
+                RescueContext {
+                    step_a: 0.01,
+                    step_b: 0.01,
+                    min_notional_a: 10.0,
+                    min_notional_b: 10.0,
+                    leverage_a: 5.0,
+                    leverage_b: 5.0,
+                    last_trade_ts_ms: 0,
+                    grace_ms: 0,
+                    is_open_trade: true,
+                    fee_bps_a: 10.0, // heavy leg more expensive => try light-leg top-up first
+                    fee_bps_b: 1.0,
+                    book_a: None,
+                    book_b: None,
+                },
+            )
+            .await;
+
+        assert_ne!(res.action, RescueAction::Failed, "detail: {}", res.detail);
+        assert_eq!(res.action, RescueAction::FlattenedExposedLeg);
+        assert!((*va.pos_qty.lock().unwrap() - 0.7).abs() < 1e-6);
+        assert!((*vb.pos_qty.lock().unwrap() + 0.7).abs() < 1e-6);
+
+        // Verify A received a reduce_only sell of 0.3 (NOT 0.8).
+        let a_orders = va.orders.lock().unwrap();
+        assert_eq!(a_orders.len(), 1);
+        assert_eq!(a_orders[0].side, "sell");
+        assert!(a_orders[0].reduce_only);
+        assert!((a_orders[0].quantity - 0.3).abs() < 1e-6);
     }
 }

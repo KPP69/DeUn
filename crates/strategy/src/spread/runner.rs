@@ -47,6 +47,9 @@ const POS_EPS: f64 = 1e-12;
 /// Timeout for settling each leg's IOC order via `ReconcileEngine::wait_order_settled`.
 const ORDER_SETTLE_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Cooldown after passive holding patrol confirms `AlreadyMatched` via REST.
+const PATROL_ALREADY_MATCHED_COOLDOWN_MS: i64 = 5_000;
+
 type MonitoredPair = (String, String, String, String);
 type MonitoredPairs = Arc<RwLock<Vec<MonitoredPair>>>;
 
@@ -495,6 +498,7 @@ pub(crate) async fn run_spread_loop(ctx: SpreadLoopCtx) {
     let mut cached_candidates: Vec<CommonSymbolRank> = Vec::new();
     let mut last_pool_sync_ms: i64 = 0;
     let mut last_rank_ms: i64 = 0;
+    let mut last_patrol_matched_ms: i64 = 0;
     let mut last_selected_base: Option<String> = None;
     let mut prewarmed_pairs: HashSet<(String, String)> = HashSet::new();
     let mut watched_a: Option<(String, String)> = None;
@@ -880,6 +884,7 @@ pub(crate) async fn run_spread_loop(ctx: SpreadLoopCtx) {
         // manual closes, or restarted single-leg / same-direction exposure before signaling.
         if !inst.record_only
             && !has_active_ord
+            && should_run_holding_patrol(now, last_patrol_matched_ms)
             && !ctx.orders.has_unresolved_for(&leg_a.account_id, &leg_a.symbol)
             && !ctx.orders.has_unresolved_for(&leg_b.account_id, &leg_b.symbol)
         {
@@ -946,7 +951,9 @@ pub(crate) async fn run_spread_loop(ctx: SpreadLoopCtx) {
                     .await;
                 match rescue_res.action {
                     RescueAction::AlreadyMatched => {
-                        // REST two-shot confirmed hedged (e.g. transient WS flash-0); no alert.
+                        // REST two-shot confirmed hedged (e.g. transient WS flash-0); cool down
+                        // passive patrol for 5s without blocking normal closes or post-trade rescue.
+                        last_patrol_matched_ms = now_ms();
                     }
                     RescueAction::Failed => {
                         pause_strategy_for_rescue_failure(&ctx, now_ms(), rescue_res.detail);
@@ -1338,7 +1345,7 @@ pub(crate) async fn run_spread_loop(ctx: SpreadLoopCtx) {
                         );
                         // For isolated-margin-only venues (e.g. Entropy), top up isolated margin
                         // from free collateral while preserving margin needed for remaining add-ons.
-                        let eff_lev_a = inst.params.leverage_a.max(1.0);
+                        let eff_lev_a = target_lev_a.max(1.0);
                         let total_cap_usd = if inst.params.margin_per_leg_usd > 0.0 {
                             inst.params.margin_per_leg_usd * eff_lev_a
                         } else {
@@ -1356,12 +1363,12 @@ pub(crate) async fn run_spread_loop(ctx: SpreadLoopCtx) {
                             (
                                 &leg_a,
                                 sig.direction == SpreadDirection::LongAShortB,
-                                inst.params.leverage_a,
+                                target_lev_a,
                             ),
                             (
                                 &leg_b,
                                 sig.direction == SpreadDirection::ShortALongB,
-                                inst.params.leverage_b,
+                                target_lev_b,
                             ),
                         ];
                         for (leg, is_buy, lev) in legs_meta {
@@ -1626,6 +1633,14 @@ fn update_runtime_phase(
             .events_tx
             .send(StrategyEvent::ViewUpdated(Box::new(view)));
     }
+}
+
+/// Pure cooldown gate for passive holding patrol after a REST-confirmed `AlreadyMatched`
+/// (e.g. transient WS flash-0). Avoids hammering REST on every orderbook tick while never
+/// blocking normal closes or post-trade rescue.
+pub(crate) fn should_run_holding_patrol(now_ms: i64, last_matched_ms: i64) -> bool {
+    last_matched_ms <= 0
+        || now_ms.saturating_sub(last_matched_ms) >= PATROL_ALREADY_MATCHED_COOLDOWN_MS
 }
 
 /// Pure passive imbalance detector executed while holding positions before signal evaluation.
@@ -1994,5 +2009,47 @@ mod tests {
         // Leg B unknown (None)
         let e2 = check_open_margin_sufficiency(Some(200.0), None, 1.0, 1000.0, 1000.0, 10.0, 10.0).unwrap_err();
         assert!(e2.contains("B 腿可用保证金未知"));
+    }
+
+    #[test]
+    fn should_run_holding_patrol_enforces_5s_cooldown() {
+        // Initial state (last_matched_ms == 0) always runs.
+        assert!(should_run_holding_patrol(1_000, 0));
+        // Within 5s cooldown window -> skipped.
+        assert!(!should_run_holding_patrol(10_000, 10_000));
+        assert!(!should_run_holding_patrol(14_999, 10_000));
+        // At/after 5s cooldown boundary -> resumes.
+        assert!(should_run_holding_patrol(15_000, 10_000));
+        assert!(should_run_holding_patrol(20_000, 10_000));
+    }
+
+    #[test]
+    fn resolve_leg_leverages_aligns_auto_and_manual_with_isolated_margin_top_up() {
+        let params = SpreadParams {
+            leverage_a: 10.0,
+            leverage_b: 7.0,
+            margin_per_leg_usd: 100.0,
+            ..Default::default()
+        };
+
+        // Auto mode uses min(max_lev_a, max_lev_b) clamped to [1, 20], NOT inst.params.leverage_a/b.
+        let (auto_a, auto_b) = resolve_leg_leverages(&params, "auto", Some(50.0), Some(3.0));
+        assert!((auto_a - 3.0).abs() < 1e-9);
+        assert!((auto_b - 3.0).abs() < 1e-9);
+        let (auto_cap_a, auto_cap_b) =
+            resolve_leg_leverages(&params, "auto", Some(50.0), Some(40.0));
+        assert!((auto_cap_a - 20.0).abs() < 1e-9);
+        assert!((auto_cap_b - 20.0).abs() < 1e-9);
+
+        // Manual mode uses params.leverage_a / params.leverage_b directly.
+        let (man_a, man_b) = resolve_leg_leverages(&params, "manual", Some(50.0), Some(3.0));
+        assert!((man_a - 10.0).abs() < 1e-9);
+        assert!((man_b - 7.0).abs() < 1e-9);
+
+        // Isolated margin top-up using Auto effective leverage (3x -> cap 300 USD, half remaining ->
+        // reserve 50 USD + 2 USD buffer => 100 - 52 = 48 USD) stays consistent with Auto leverage.
+        let cap_auto = params.margin_per_leg_usd * auto_a.max(1.0);
+        let top_up_auto = isolated_margin_top_up_usd(100.0, 0.5, cap_auto, auto_a, 2.0);
+        assert!((top_up_auto - 48.0).abs() < 1e-9);
     }
 }
