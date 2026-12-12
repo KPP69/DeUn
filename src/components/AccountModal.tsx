@@ -3,7 +3,7 @@ import { useVenueSchemas } from "../hooks/useVenueSchemas";
 import type { AccountView, CredentialMap, VenueSchemaField } from "../lib/types";
 import { useAccountStore } from "../store/useAccountStore";
 import { useAccountUiStore } from "../store/useAccountUiStore";
-import { toast } from "../store/useToastStore";
+import { pushConsoleLog } from "../store/useConsoleStore";
 import { Button, Input, Modal, SelectDropdown } from "./ui";
 
 type Props = {
@@ -149,7 +149,7 @@ export default function AccountModal({ open, editing, onClose }: Props) {
       close();
     } else {
       const backendError = useAccountStore.getState().error ?? "保存失败";
-      toast.error(backendError);
+      pushConsoleLog("error", "账户", backendError);
       const fieldKey = fieldForBackendError(backendError, fields);
       if (fieldKey) {
         setFieldErrors({ [fieldKey]: backendError });

@@ -1,7 +1,6 @@
 import React from "react";
 import Sidebar from "./Sidebar";
 import ConsoleDrawer from "./ConsoleDrawer";
-import Toast from "./Toast";
 import { Button, Icon } from "./ui";
 import { useAppStore } from "../store/useAppStore";
 import { useConsoleStore } from "../store/useConsoleStore";
@@ -74,7 +73,6 @@ export default function AppShell({
         <main className="flex-1 min-w-0 overflow-y-auto px-5 py-4">{children}</main>
         <ConsoleDrawer open={consoleOpen} onClose={() => setConsoleOpen(false)} />
       </div>
-      <Toast />
     </div>
   );
 }

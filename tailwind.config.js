@@ -65,7 +65,6 @@ export default {
         "ds-drawer": "var(--ds-z-drawer)",
         "ds-modal": "var(--ds-z-modal)",
         "ds-popover": "var(--ds-z-popover)",
-        "ds-toast": "var(--ds-z-toast)",
         "ds-tooltip": "var(--ds-z-tooltip)",
       },
       transitionDuration: {

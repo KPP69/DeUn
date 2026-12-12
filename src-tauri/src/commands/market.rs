@@ -59,24 +59,24 @@ pub struct RuntimeSnapshot {
 }
 
 #[tauri::command]
-pub fn search_market_info(
+pub async fn search_market_info(
     state: State<'_, Arc<AppState>>,
     query: String,
     exchange_ids: Vec<String>,
-) -> Vec<MarketInfo> {
-    state.catalog.search(&query, &exchange_ids)
+) -> Result<Vec<MarketInfo>, String> {
+    Ok(state.catalog.search(&query, &exchange_ids))
 }
 
 #[tauri::command]
-pub fn rank_common_symbols(
+pub async fn rank_common_symbols(
     state: State<'_, Arc<AppState>>,
     exchange_a: String,
     exchange_b: String,
     kind: String,
-) -> Vec<CommonSymbolRank> {
-    state
+) -> Result<Vec<CommonSymbolRank>, String> {
+    Ok(state
         .catalog
-        .rank_common_symbols(&exchange_a, &exchange_b, &kind)
+        .rank_common_symbols(&exchange_a, &exchange_b, &kind))
 }
 
 #[tauri::command]
@@ -86,7 +86,11 @@ pub async fn refresh_market_catalog(
 ) -> Result<CatalogRefresh, String> {
     state.catalog.refresh_exchanges(&exchange_ids, true).await;
     let exported = state.catalog.export_instruments(None);
-    state.storage.save_instruments(&exported);
+    let st = Arc::clone(&state);
+    let _ = tokio::task::spawn_blocking(move || {
+        st.storage.save_instruments(&exported);
+    })
+    .await;
     Ok(CatalogRefresh {
         count: state.catalog.len(),
         updated_at: state.catalog.last_success_at().unwrap_or_else(now_ms),
@@ -112,7 +116,7 @@ pub async fn refresh_quotes(
 }
 
 #[tauri::command]
-pub fn get_catalog_status(state: State<'_, Arc<AppState>>) -> CatalogStatus {
+pub async fn get_catalog_status(state: State<'_, Arc<AppState>>) -> Result<CatalogStatus, String> {
     let venues = deun_venues::all_public_venues()
         .iter()
         .map(|v| {
@@ -126,11 +130,11 @@ pub fn get_catalog_status(state: State<'_, Arc<AppState>>) -> CatalogStatus {
             }
         })
         .collect();
-    CatalogStatus {
+    Ok(CatalogStatus {
         venues,
         log_dir: state.log_dir.display().to_string(),
         data_dir: state.data_dir.display().to_string(),
-    }
+    })
 }
 
 #[tauri::command]
@@ -155,10 +159,10 @@ pub async fn set_stream_symbols(
 }
 
 #[tauri::command]
-pub fn get_runtime_snapshot(state: State<'_, Arc<AppState>>) -> RuntimeSnapshot {
-    RuntimeSnapshot {
+pub async fn get_runtime_snapshot(state: State<'_, Arc<AppState>>) -> Result<RuntimeSnapshot, String> {
+    Ok(RuntimeSnapshot {
         books: state.realtime.all_books(),
         live: state.accounts.all_live(),
         logs: state.recent_logs(),
-    }
+    })
 }

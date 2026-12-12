@@ -39,9 +39,16 @@ pub fn get_app_info(state: State<'_, Arc<AppState>>) -> AppInfo {
     }
 }
 
+fn read_proxy_state() -> ProxyState {
+    ProxyState {
+        custom: proxy::read_proxy_file(),
+        effective: proxy::resolve_proxy(),
+    }
+}
+
 #[tauri::command]
-pub fn get_vault_status(state: State<'_, Arc<AppState>>) -> Option<String> {
-    state.storage.vault_status()
+pub async fn get_vault_status(state: State<'_, Arc<AppState>>) -> Result<Option<String>, String> {
+    Ok(state.storage.vault_status())
 }
 
 #[tauri::command]
@@ -50,21 +57,24 @@ pub fn get_venue_schemas() -> Vec<VenueSchema> {
 }
 
 #[tauri::command]
-pub fn get_proxy() -> ProxyState {
-    ProxyState {
-        custom: proxy::read_proxy_file(),
-        effective: proxy::resolve_proxy(),
-    }
+pub async fn get_proxy() -> ProxyState {
+    read_proxy_state()
 }
 
 #[tauri::command]
 pub async fn set_proxy(state: State<'_, Arc<AppState>>, url: String) -> Result<ProxyState, String> {
     let trimmed = url.trim();
     if trimmed.is_empty() {
-        proxy::write_proxy_file(None)?;
+        if let Err(e) = proxy::write_proxy_file(None) {
+            state.push_log("error", "代理", format!("清除代理配置失败：{e}"));
+            return Err(e);
+        }
         state.push_log("info", "代理", "已清除自定义代理，恢复系统代理自动检测");
     } else {
-        proxy::write_proxy_file(Some(trimmed))?;
+        if let Err(e) = proxy::write_proxy_file(Some(trimmed)) {
+            state.push_log("error", "代理", format!("更新代理配置失败：{e}"));
+            return Err(e);
+        }
         state.push_log(
             "info",
             "代理",
@@ -85,12 +95,15 @@ pub async fn set_proxy(state: State<'_, Arc<AppState>>, url: String) -> Result<P
         );
     });
 
-    Ok(get_proxy())
+    Ok(read_proxy_state())
 }
 
 #[tauri::command]
-pub fn list_accounts(state: State<'_, Arc<AppState>>) -> Result<Vec<AccountView>, String> {
-    let mut rows = state.storage.list_accounts()?;
+pub async fn list_accounts(state: State<'_, Arc<AppState>>) -> Result<Vec<AccountView>, String> {
+    let st = Arc::clone(&state);
+    let mut rows = tokio::task::spawn_blocking(move || st.storage.list_accounts())
+        .await
+        .map_err(|e| format!("读取账户列表任务失败：{e}"))??;
     for row in &mut rows {
         if let Some(live) = state.accounts.get_live(&row.id) {
             row.status = live.status;
@@ -102,7 +115,7 @@ pub fn list_accounts(state: State<'_, Arc<AppState>>) -> Result<Vec<AccountView>
 }
 
 #[tauri::command]
-pub fn create_account(
+pub async fn create_account(
     state: State<'_, Arc<AppState>>,
     label: String,
     exchange_id: String,
@@ -110,12 +123,29 @@ pub fn create_account(
     maker_fee_pct: Option<f64>,
     taker_fee_pct: Option<f64>,
 ) -> Result<AccountView, String> {
-    let venue = deun_venues::find_public_venue(&exchange_id)
-        .ok_or_else(|| format!("未知交易所：{exchange_id}"))?;
-    let creds_map = credentials
-        .as_object()
-        .ok_or_else(|| "凭证格式必须为 JSON 对象".to_string())?;
-    let masked = venue.validate_credentials(creds_map)?;
+    let venue = match deun_venues::find_public_venue(&exchange_id) {
+        Some(v) => v,
+        None => {
+            let err = format!("未知交易所：{exchange_id}");
+            state.push_log("error", "账户", format!("添加账户失败：{err}"));
+            return Err(err);
+        }
+    };
+    let creds_map = match credentials.as_object() {
+        Some(m) => m,
+        None => {
+            let err = "凭证格式必须为 JSON 对象".to_string();
+            state.push_log("error", "账户", format!("添加账户失败：{err}"));
+            return Err(err);
+        }
+    };
+    let masked = match venue.validate_credentials(creds_map) {
+        Ok(m) => m,
+        Err(e) => {
+            state.push_log("error", "账户", format!("添加账户失败：{e}"));
+            return Err(e);
+        }
+    };
 
     let id = uuid::Uuid::new_v4().to_string();
     let label = if label.trim().is_empty() {
@@ -123,19 +153,35 @@ pub fn create_account(
     } else {
         label.trim().to_string()
     };
-    let view = state.storage.create_account(
-        id,
-        label,
-        exchange_id,
-        masked,
-        &credentials,
-        maker_fee_pct.unwrap_or(0.0),
-        taker_fee_pct.unwrap_or(0.0),
-    )?;
+    let st = Arc::clone(&state);
+    let mk = maker_fee_pct.unwrap_or(0.0);
+    let tk = taker_fee_pct.unwrap_or(0.0);
+    let view = match tokio::task::spawn_blocking(move || {
+        st.storage
+            .create_account(id, label, exchange_id, masked, &credentials, mk, tk)
+    })
+    .await
+    .map_err(|e| format!("保存账户任务失败：{e}"))
+    .and_then(|r| r)
+    {
+        Ok(v) => v,
+        Err(e) => {
+            state.push_log("error", "账户", format!("添加账户失败：{e}"));
+            return Err(e);
+        }
+    };
     state
         .accounts
         .set_account_fees(&view.id, view.maker_fee_pct, view.taker_fee_pct);
-    state.push_log("info", "账户", format!("已添加账户：{} · {}", venue_display_name(&view.exchange_id), view.label));
+    state.push_log(
+        "info",
+        "账户",
+        format!(
+            "已添加账户：{} · {}",
+            venue_display_name(&view.exchange_id),
+            view.label
+        ),
+    );
     Ok(view)
 }
 
@@ -148,22 +194,39 @@ pub(crate) async fn update_account_inner(
     maker_fee_pct: Option<f64>,
     taker_fee_pct: Option<f64>,
 ) -> Result<AccountView, String> {
-    let venue = deun_venues::find_public_venue(&exchange_id)
-        .ok_or_else(|| format!("未知交易所：{exchange_id}"))?;
+    let venue = match deun_venues::find_public_venue(&exchange_id) {
+        Some(v) => v,
+        None => {
+            let err = format!("未知交易所：{exchange_id}");
+            state.push_log("error", "账户", format!("更新账户失败：{err}"));
+            return Err(err);
+        }
+    };
     let has_new_creds = credentials
         .as_ref()
         .and_then(|v| v.as_object())
         .is_some_and(|m| !m.is_empty());
     let masked = if let Some(ref creds) = credentials {
-        let creds_map = creds
-            .as_object()
-            .ok_or_else(|| "凭证格式必须为 JSON 对象".to_string())?;
-        Some(venue.validate_credentials(creds_map)?)
+        let creds_map = match creds.as_object() {
+            Some(m) => m,
+            None => {
+                let err = "凭证格式必须为 JSON 对象".to_string();
+                state.push_log("error", "账户", format!("更新账户失败：{err}"));
+                return Err(err);
+            }
+        };
+        match venue.validate_credentials(creds_map) {
+            Ok(m) => Some(m),
+            Err(e) => {
+                state.push_log("error", "账户", format!("更新账户失败：{e}"));
+                return Err(e);
+            }
+        }
     } else {
         None
     };
 
-    let view = state.storage.update_account(
+    let view = match state.storage.update_account(
         &id,
         label.trim().to_string(),
         exchange_id,
@@ -171,7 +234,13 @@ pub(crate) async fn update_account_inner(
         credentials.as_ref(),
         maker_fee_pct,
         taker_fee_pct,
-    )?;
+    ) {
+        Ok(v) => v,
+        Err(e) => {
+            state.push_log("error", "账户", format!("更新账户失败：{e}"));
+            return Err(e);
+        }
+    };
     state
         .accounts
         .set_account_fees(&view.id, view.maker_fee_pct, view.taker_fee_pct);
@@ -224,7 +293,10 @@ pub async fn delete_account(state: State<'_, Arc<AppState>>, id: String) -> Resu
     // Resolve friendly display tag before deleting from storage.
     let tag = state.account_display_tag(&id);
     // Delete in storage first so referenced accounts fail fast without disconnecting live sessions.
-    state.storage.delete_account(&id)?;
+    if let Err(e) = state.storage.delete_account(&id) {
+        state.push_log("error", "账户", format!("删除账户 {tag} 失败：{e}"));
+        return Err(e);
+    }
     state.accounts.remove_account_fees(&id);
     state.accounts.disconnect_account(&id).await;
     state.push_log("info", "账户", format!("已删除账户：{tag}"));
@@ -236,12 +308,22 @@ pub async fn connect_account(
     state: State<'_, Arc<AppState>>,
     id: String,
 ) -> Result<AccountLive, String> {
-    let (exchange_id, creds) = state.storage.decrypt_account_credentials(&id)?;
-    state
+    let tag = state.account_display_tag(&id);
+    let (exchange_id, creds) = match state.storage.decrypt_account_credentials(&id) {
+        Ok(pair) => pair,
+        Err(e) => {
+            state.push_log("error", "账户", format!("{tag} 连接失败：{e}"));
+            return Err(e);
+        }
+    };
+    if let Err(e) = state
         .accounts
         .connect_account(id.clone(), exchange_id.clone(), &creds)
-        .await?;
-    let tag = state.account_display_tag(&id);
+        .await
+    {
+        state.push_log("error", "账户", format!("{tag} 连接失败：{e}"));
+        return Err(e);
+    }
     state.push_log("info", "账户", format!("{tag} 已连接"));
 
     if let Some(live) = state.accounts.get_live(&id) {
@@ -274,8 +356,8 @@ pub async fn disconnect_account(state: State<'_, Arc<AppState>>, id: String) -> 
 }
 
 #[tauri::command]
-pub fn list_account_live(state: State<'_, Arc<AppState>>) -> Vec<AccountLive> {
-    state.accounts.all_live()
+pub async fn list_account_live(state: State<'_, Arc<AppState>>) -> Result<Vec<AccountLive>, String> {
+    Ok(state.accounts.all_live())
 }
 
 #[cfg(test)]

@@ -13,7 +13,7 @@ import { useInvoke } from "./useInvoke";
 import { useVenueSchemas } from "./useVenueSchemas";
 import { useAccountStore } from "../store/useAccountStore";
 import { useVenueStore } from "../store/useVenueStore";
-import { toast } from "../store/useToastStore";
+import { pushConsoleLog } from "../store/useConsoleStore";
 
 export function useStrategies() {
   const list = useInvoke(() => api.listStrategies(), []);
@@ -108,7 +108,7 @@ export function useStrategies() {
       list.refresh();
       return { ok: true, warning: res.warning };
     } catch (e) {
-      toast.error(e instanceof Error ? e.message : String(e));
+      pushConsoleLog("error", "策略", e instanceof Error ? e.message : String(e));
       return null;
     } finally {
       setSaving(false);
@@ -123,7 +123,7 @@ export function useStrategies() {
       await api.setStrategyEnabled(v.id, next);
       list.refresh();
     } catch (e) {
-      toast.error(e instanceof Error ? e.message : String(e));
+      pushConsoleLog("error", "策略", e instanceof Error ? e.message : String(e));
     } finally {
       setTogglingId(null);
     }
@@ -134,7 +134,7 @@ export function useStrategies() {
       await api.deleteStrategy(v.id);
       list.refresh();
     } catch (e) {
-      toast.error(e instanceof Error ? e.message : String(e));
+      pushConsoleLog("error", "策略", e instanceof Error ? e.message : String(e));
     }
   };
 
@@ -146,7 +146,7 @@ export function useStrategies() {
       await api.disableAllStrategies();
       list.refresh();
     } catch (e) {
-      toast.error(e instanceof Error ? e.message : String(e));
+      pushConsoleLog("error", "策略", e instanceof Error ? e.message : String(e));
     } finally {
       setDisablingAll(false);
     }
@@ -177,7 +177,7 @@ export function useStrategies() {
       const result = await api.analyzePremium(pairKey, 24, feesBps);
       return { mode: "manual", result };
     } catch (e) {
-      toast.error(e instanceof Error ? e.message : String(e));
+      pushConsoleLog("error", "策略", e instanceof Error ? e.message : String(e));
       return null;
     } finally {
       setAnalyzingId(null);

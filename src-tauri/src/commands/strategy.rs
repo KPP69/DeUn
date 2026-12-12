@@ -13,16 +13,16 @@ use tauri::State;
 use crate::state::AppState;
 
 #[tauri::command]
-pub fn list_strategies(state: State<'_, Arc<AppState>>) -> Vec<StrategyView> {
-    state.strategies.list_views()
+pub async fn list_strategies(state: State<'_, Arc<AppState>>) -> Result<Vec<StrategyView>, String> {
+    Ok(state.strategies.list_views())
 }
 
 #[tauri::command]
-pub fn list_strategy_records(
+pub async fn list_strategy_records(
     state: State<'_, Arc<AppState>>,
     limit: Option<usize>,
-) -> Vec<StrategyRecord> {
-    state.strategies.list_records(None, limit.unwrap_or(200))
+) -> Result<Vec<StrategyRecord>, String> {
+    Ok(state.strategies.list_records(None, limit.unwrap_or(200)))
 }
 
 #[tauri::command]
@@ -36,10 +36,30 @@ pub async fn save_strategy(
     input.params.fee_bps_b = state
         .accounts
         .account_taker_fee_bps(&input.leg_b.account_id);
-    let res = state.strategies.save_strategy(input)?;
-    state
+    let res = match state.strategies.save_strategy(input) {
+        Ok(r) => r,
+        Err(err) => {
+            state.push_log("error", "策略", format!("保存策略失败：{err}"));
+            return Err(err);
+        }
+    };
+    if let Err(err) = state
         .storage
-        .save_strategies(&state.strategies.export_instances())?;
+        .save_strategies(&state.strategies.export_instances())
+    {
+        state.push_log("error", "策略", format!("保存策略失败：{err}"));
+        return Err(err);
+    }
+    let tag = state.strategy_display_tag(&res.instance.id);
+    let mode_zh = if res.instance.mode == "auto" {
+        "Auto 自动选币"
+    } else {
+        "Manual 手动"
+    };
+    state.push_log("info", "策略", format!("已保存策略：{tag}（{mode_zh}）"));
+    if let Some(ref warn) = res.warning {
+        state.push_log("warn", "策略", format!("{tag}：{warn}"));
+    }
     Ok(res)
 }
 
@@ -49,10 +69,23 @@ pub async fn set_strategy_enabled(
     id: String,
     enabled: bool,
 ) -> Result<StrategyInstance, String> {
-    let view = state.strategies.set_enabled(&id, enabled)?;
-    state
+    let view = match state.strategies.set_enabled(&id, enabled) {
+        Ok(v) => v,
+        Err(err) => {
+            state.push_log("error", "策略", format!("切换策略状态失败：{err}"));
+            return Err(err);
+        }
+    };
+    if let Err(err) = state
         .storage
-        .save_strategies(&state.strategies.export_instances())?;
+        .save_strategies(&state.strategies.export_instances())
+    {
+        state.push_log("error", "策略", format!("持久化策略状态失败：{err}"));
+        return Err(err);
+    }
+    let tag = state.strategy_display_tag(&view.instance.id);
+    let action_zh = if enabled { "已启动" } else { "已暂停" };
+    state.push_log("info", "策略", format!("{action_zh}策略：{tag}"));
     Ok(view.instance)
 }
 
@@ -61,15 +94,27 @@ pub async fn delete_strategy(
     state: State<'_, Arc<AppState>>,
     id: String,
 ) -> Result<StrategyInstance, String> {
-    let existing = state
-        .strategies
-        .get_view(&id)
-        .ok_or_else(|| format!("未找到策略：{id}"))?
-        .instance;
-    state.strategies.delete_strategy(&id)?;
-    state
+    let tag = state.strategy_display_tag(&id);
+    let existing = match state.strategies.get_view(&id) {
+        Some(v) => v.instance,
+        None => {
+            let err = format!("未找到策略：{id}");
+            state.push_log("error", "策略", format!("删除策略失败：{err}"));
+            return Err(err);
+        }
+    };
+    if let Err(err) = state.strategies.delete_strategy(&id) {
+        state.push_log("error", "策略", format!("删除策略 {tag} 失败：{err}"));
+        return Err(err);
+    }
+    if let Err(err) = state
         .storage
-        .save_strategies(&state.strategies.export_instances())?;
+        .save_strategies(&state.strategies.export_instances())
+    {
+        state.push_log("error", "策略", format!("持久化删除策略失败：{err}"));
+        return Err(err);
+    }
+    state.push_log("info", "策略", format!("已删除策略：{tag}"));
     Ok(existing)
 }
 
@@ -408,7 +453,15 @@ pub(crate) async fn close_strategy_positions_inner(
     if all_flat || (attempted > 0 && succeeded == attempted) {
         state.strategies.rounds().clear_active(strategy_id);
     }
-    Ok(summary.join("；"))
+    let summary_text = summary.join("；");
+    let tag = state.strategy_display_tag(strategy_id);
+    let partial_failed = attempted > succeeded;
+    state.push_log(
+        if partial_failed { "warn" } else { "info" },
+        "策略",
+        format!("{tag} 手动平仓：{summary_text}"),
+    );
+    Ok(summary_text)
 }
 
 #[tauri::command]
@@ -416,17 +469,26 @@ pub async fn close_strategy_positions(
     state: State<'_, Arc<AppState>>,
     strategy_id: String,
 ) -> Result<String, String> {
-    close_strategy_positions_inner(&state, &strategy_id).await
+    match close_strategy_positions_inner(&state, &strategy_id).await {
+        Ok(msg) => Ok(msg),
+        Err(err) => {
+            state.push_log("error", "策略", format!("手动平仓失败：{err}"));
+            Err(err)
+        }
+    }
 }
 
 #[tauri::command]
-pub fn analyze_premium(
+pub async fn analyze_premium(
     state: State<'_, Arc<AppState>>,
     pair_key: String,
     _hours: f64,
     fees_bps: f64,
-) -> PremiumAnalysis {
-    state.strategies.auto_pool().analyze_pair(&pair_key, fees_bps)
+) -> Result<PremiumAnalysis, String> {
+    let st = Arc::clone(&state);
+    tokio::task::spawn_blocking(move || st.strategies.auto_pool().analyze_pair(&pair_key, fees_bps))
+        .await
+        .map_err(|e| format!("历史分析任务中断：{e}"))
 }
 
 pub(crate) fn analyze_auto_pool_inner(
@@ -461,11 +523,14 @@ pub(crate) fn analyze_auto_pool_inner(
 }
 
 #[tauri::command]
-pub fn analyze_auto_pool(
+pub async fn analyze_auto_pool(
     state: State<'_, Arc<AppState>>,
     strategy_id: String,
 ) -> Result<AutoPoolAnalysis, String> {
-    analyze_auto_pool_inner(&state, &strategy_id)
+    let st = Arc::clone(&state);
+    tokio::task::spawn_blocking(move || analyze_auto_pool_inner(&st, &strategy_id))
+        .await
+        .map_err(|e| format!("监控池分析任务失败：{e}"))?
 }
 
 #[cfg(test)]

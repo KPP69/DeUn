@@ -20,11 +20,10 @@ import { fmtClock, fmtPct, fmtPrice, fmtQty, fmtTime, fmtUsdCompact } from "../l
 import type { MarketInfo, OrderBook } from "../lib/types";
 import { useLiveStore } from "../store/useLiveStore";
 import { useShellActions } from "../store/useShellActions";
-import { toast } from "../store/useToastStore";
+import { pushConsoleLog } from "../store/useConsoleStore";
 import { useVenueStore } from "../store/useVenueStore";
 
 const COL_WIDTHS = ["14%", "14%", "16%", "22%", "22%", "12%"];
-const RECENT_KEY = "deun:data-recent-searches";
 
 export function sortPriceOf(m: MarketInfo, books: Record<string, OrderBook>): number {
   if (m.markPx != null && m.markPx > 0) return m.markPx;
@@ -282,15 +281,6 @@ export default function DataPage() {
 
   const [priceSort, setPriceSort] = useState<"desc" | "asc">("desc");
   const [orderedKeys, setOrderedKeys] = useState<string[]>([]);
-  const [recentQueries, setRecentQueries] = useState<string[]>(() => {
-    try {
-      const raw = localStorage.getItem(RECENT_KEY);
-      const parsed = raw ? JSON.parse(raw) : [];
-      return Array.isArray(parsed) ? parsed.filter((x): x is string => typeof x === "string").slice(0, 6) : [];
-    } catch {
-      return [];
-    }
-  });
   const lockedWithoutPricesRef = useRef(false);
 
   const {
@@ -364,7 +354,7 @@ export default function DataPage() {
     if (prev == null) return;
     for (const [id, err] of cur) {
       if (err != null && prev.get(id) !== err) {
-        toast.error(`${venueName(id)} 拉取失败：${err}`);
+        pushConsoleLog("error", "行情", `${venueName(id)} 拉取失败：${err}`);
       }
     }
   }, [venueStatus, venueName]);
@@ -386,28 +376,13 @@ export default function DataPage() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [register, unregister, refreshing, onRefresh, clearSearch]);
 
-  const recordRecent = useCallback((raw: string) => {
-    const q = raw.trim().toUpperCase();
-    if (!q) return;
-    setRecentQueries((prev) => {
-      const next = [q, ...prev.filter((x) => x.toUpperCase() !== q)].slice(0, 6);
-      try {
-        localStorage.setItem(RECENT_KEY, JSON.stringify(next));
-      } catch {
-        // ignore
-      }
-      return next;
-    });
-  }, []);
-
   const submitSearch = useCallback(
     (override?: string) => {
       const target = (override ?? query).trim();
       if (!target) return;
-      recordRecent(target);
       searchNow(override);
     },
-    [query, recordRecent, searchNow],
+    [query, searchNow],
   );
 
   const headers: React.ReactNode[] = [
@@ -429,7 +404,7 @@ export default function DataPage() {
 
   return (
     <div>
-      <div className="flex items-center gap-2 mb-2">
+      <div className="flex items-center gap-2 mb-3">
         <div className="flex-1 min-w-0">
           <Input
             value={query}
@@ -456,21 +431,6 @@ export default function DataPage() {
           />
         </div>
       </div>
-      {recentQueries.length > 0 && (
-        <div className="flex flex-wrap items-center gap-1.5 mb-3">
-          <span className="text-xs text-ds-text-3">最近：</span>
-          {recentQueries.map((item) => (
-            <button
-              key={item}
-              type="button"
-              onClick={() => submitSearch(item)}
-              className="h-5 px-2 rounded-ds-xs border border-ds-line bg-ds-panel text-xs text-ds-text-2 hover:text-ds-text-1 hover:border-ds-control-line hover:bg-ds-hover transition-colors ds-focus-ring"
-            >
-              {item}
-            </button>
-          ))}
-        </div>
-      )}
 
       {!searched && !searching ? (
         <PageState empty>输入 BTC、ETH、SOL、NVDA 等标的名称，查询 6 所实时对比数据。</PageState>

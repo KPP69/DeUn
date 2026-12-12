@@ -5,7 +5,7 @@ import { displaySymbol } from "../../lib/symbol";
 import { api } from "../../lib/tauri";
 import type { OrderInfo } from "../../lib/types";
 import { protectionFor, validateProtect, type PositionRow } from "../../hooks/useTradingData";
-import { toast } from "../../store/useToastStore";
+import { pushConsoleLog } from "../../store/useConsoleStore";
 
 /** Minimal TP/SL protection modal with real 市价 / 限价 mode & per-order quantity. */
 export default function ProtectionModal({
@@ -115,7 +115,7 @@ export default function ProtectionModal({
         }
       }
       if (firstErr) {
-        toast.error(firstErr);
+        pushConsoleLog("error", "交易", firstErr);
         onSaved();
         if (cancelled > 0) {
           setNote(`已撤 ${cancelled} 笔旧单，新保护单未确认：${firstErr}`);
@@ -127,7 +127,7 @@ export default function ProtectionModal({
       onSaved();
       onClose();
     } catch (e) {
-      toast.error(e instanceof Error ? e.message : String(e));
+      pushConsoleLog("error", "交易", e instanceof Error ? e.message : String(e));
       if (cancelled > 0) {
         setNote(`已撤 ${cancelled} 笔旧单，不会自动恢复，可重试`);
       }

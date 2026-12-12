@@ -6,7 +6,7 @@ import { useInvoke } from "../hooks/useInvoke";
 import { fmtTime } from "../lib/format";
 import { api } from "../lib/tauri";
 import { useAppStore } from "../store/useAppStore";
-import { toast } from "../store/useToastStore";
+import { pushConsoleLog } from "../store/useConsoleStore";
 import { useVenueStore } from "../store/useVenueStore";
 
 const CARD = "bg-ds-panel border border-ds-line rounded-ds-md shadow-ds-card p-4";
@@ -35,7 +35,7 @@ export default function SystemPage() {
       await api.setProxy(input);
       proxy.refresh();
     } catch (e) {
-      toast.error(e instanceof Error ? e.message : String(e));
+      pushConsoleLog("error", "系统", e instanceof Error ? e.message : String(e));
     } finally {
       setSaving(false);
     }
@@ -45,7 +45,7 @@ export default function SystemPage() {
     try {
       await openPath(path);
     } catch (e) {
-      toast.error(e instanceof Error ? e.message : String(e));
+      pushConsoleLog("error", "系统", e instanceof Error ? e.message : String(e));
     }
   };
 

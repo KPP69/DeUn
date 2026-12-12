@@ -5,7 +5,7 @@ import { displaySymbol } from "../../lib/symbol";
 import { api } from "../../lib/tauri";
 import { bookFresh, closePrice, type CloseTarget } from "../../hooks/useTradingData";
 import { useLiveStore } from "../../store/useLiveStore";
-import { toast } from "../../store/useToastStore";
+import { pushConsoleLog } from "../../store/useConsoleStore";
 
 /** Compute clamped fractional close quantity so 100% never rounds above `qty`. */
 export function computeCloseFractionQty(qty: number, pct: number): number {
@@ -49,7 +49,7 @@ export default function CloseConfirm({
     const freshBook = useLiveStore.getState().books[`${target.adapterId}:${target.symbol}`];
     const livePx = bookFresh(freshBook) ? closePrice(target, freshBook) : null;
     if (livePx == null) {
-      toast.error("盘口已过期，请关闭后重试");
+      pushConsoleLog("error", "交易", "盘口已过期，请关闭后重试");
       onClose();
       return;
     }
@@ -64,11 +64,11 @@ export default function CloseConfirm({
         price: livePx,
         reduceOnly: true,
       });
-      if (info.error) toast.error(info.error);
+      if (info.error) pushConsoleLog("error", "交易", info.error);
       onClose();
       onSuccess();
     } catch (e) {
-      toast.error(e instanceof Error ? e.message : String(e));
+      pushConsoleLog("error", "交易", e instanceof Error ? e.message : String(e));
       onClose();
     } finally {
       setClosing(false);

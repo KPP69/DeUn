@@ -383,7 +383,7 @@ describe("UI & Architecture Audit Invariants (5 fast-check properties)", () => {
     );
     expect(themeSwitcherSrc).not.toContain("Obsidian Graphite");
     expect(themeSwitcherSrc).not.toContain("Refined Xuan Paper");
-    expect(accountStoreSrc).toContain('source: "账户"');
+    expect(accountStoreSrc).toContain('pushConsoleLog("error", "账户"');
   });
 
   it("prop_theme_tokens_contrast_bounds: both themes pass WCAG AA (>=4.5:1) and dark text-1 stays anti-glare [9.0, 13.0]", () => {

@@ -1602,6 +1602,13 @@ fn pause_strategy_for_rescue_failure(ctx: &SpreadLoopCtx, now: i64, detail: Stri
         .send(StrategyEvent::ViewUpdated(Box::new(view)));
 }
 
+fn is_alertable_guard_phase(phase: &str) -> bool {
+    matches!(
+        phase,
+        "cooldown" | "paused_guard" | "stale_book" | "rate_limited"
+    )
+}
+
 fn update_runtime_phase(
     ctx: &SpreadLoopCtx,
     now: i64,
@@ -1609,25 +1616,50 @@ fn update_runtime_phase(
     note: Option<String>,
     err: Option<String>,
 ) {
-    let maybe_view = {
+    let (maybe_view, maybe_alert) = {
         let mut g = ctx.slots.write().unwrap_or_else(|e| e.into_inner());
         let Some(slot) = g.get_mut(&ctx.id) else {
             return;
         };
+        let err_changed = err.is_some() && slot.runtime.last_error != err;
         let phase_changed =
             slot.runtime.status_phase != phase || slot.runtime.status_note != note;
+        let alert_msg = if is_alertable_guard_phase(phase) && (phase_changed || err_changed) {
+            let reason = err
+                .clone()
+                .or_else(|| note.clone())
+                .unwrap_or_else(|| match phase {
+                    "cooldown" => "策略进入冷却阶段".to_string(),
+                    "paused_guard" => "策略触发账户保护暂停".to_string(),
+                    "stale_book" => "盘口数据超时停更".to_string(),
+                    "rate_limited" => "触发交易所限频保护".to_string(),
+                    _ => phase.to_string(),
+                });
+            Some(reason)
+        } else {
+            None
+        };
         slot.runtime.last_eval_ms = Some(now);
         slot.runtime.status_phase = phase.to_string();
         slot.runtime.status_note = note;
         if let Some(e) = err {
             slot.runtime.last_error = Some(e);
         }
-        if phase_changed {
+        let view = if phase_changed || err_changed {
             Some(slot_to_view(slot))
         } else {
             None
-        }
+        };
+        (view, alert_msg)
     };
+    if let Some(message) = maybe_alert {
+        let _ = ctx.events_tx.send(StrategyEvent::Alert {
+            strategy_id: ctx.id.clone(),
+            level: "warn".to_string(),
+            message,
+            ts: now,
+        });
+    }
     if let Some(view) = maybe_view {
         let _ = ctx
             .events_tx

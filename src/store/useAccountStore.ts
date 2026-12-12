@@ -1,9 +1,8 @@
 import { create } from "zustand";
 import { api } from "../lib/tauri";
 import type { AccountView, CredentialMap } from "../lib/types";
-import { useConsoleStore } from "./useConsoleStore";
+import { pushConsoleLog } from "./useConsoleStore";
 import { useLiveStore } from "./useLiveStore";
-import { toast } from "./useToastStore";
 
 /**
  * Account metadata only. Credentials are never stored here — they exist
@@ -56,7 +55,7 @@ function errText(e: unknown): string {
 }
 
 function consoleError(message: string) {
-  useConsoleStore.getState().addLog({ ts: Date.now(), level: "error", source: "账户", message });
+  pushConsoleLog("error", "账户", message);
 }
 
 /** Last vault-init error already reported, so a refresh does not re-log it. */
@@ -137,10 +136,7 @@ export const useAccountStore = create<AccountState>((set, get) => {
         await get().fetchAll();
         return true;
       } catch (e) {
-        // User-initiated delete (F3): the failure toasts verbatim
-        // (and still goes to the console, as before).
-        consoleError(`删除账户失败：${errText(e)}`);
-        toast.error(errText(e));
+        pushConsoleLog("error", "账户", `删除账户失败：${errText(e)}`);
         return false;
       }
     },
@@ -153,7 +149,7 @@ export const useAccountStore = create<AccountState>((set, get) => {
         // Backend logs the failure too; the manual button toasts it
         // (auto-connect passes silent so a bad credential does not
         // pop a toast on every list load).
-        if (!silent) toast.error(errText(e));
+        if (!silent) pushConsoleLog("error", "账户", errText(e));
         return false;
       }
     },
@@ -161,7 +157,7 @@ export const useAccountStore = create<AccountState>((set, get) => {
       try {
         await api.disconnectAccount(id);
       } catch (e) {
-        toast.error(errText(e));
+        pushConsoleLog("error", "账户", errText(e));
         useLiveStore.getState().removeLive(id);
         return false;
       }

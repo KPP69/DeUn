@@ -20,7 +20,7 @@ import { useAccountStore } from "../store/useAccountStore";
 import { useAccountUiStore } from "../store/useAccountUiStore";
 import { useLiveStore } from "../store/useLiveStore";
 import { useShellActions } from "../store/useShellActions";
-import { toast } from "../store/useToastStore";
+import { pushConsoleLog } from "../store/useConsoleStore";
 import { useVenueStore } from "../store/useVenueStore";
 
 const STATUS_LABEL: Record<string, string> = {
@@ -146,7 +146,7 @@ export default function AccountPage() {
   }, [fetchAll]);
 
   useEffect(() => {
-    if (listError) toast.error(listError);
+    if (listError) pushConsoleLog("error", "账户", listError);
   }, [listError]);
 
   const onConnect = async (a: AccountView) => {

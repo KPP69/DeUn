@@ -133,7 +133,7 @@ proptest! {
         p.lower_bps = lower;
 
         let res = validate_spread_params(&p, "auto");
-        if pool_size == 0 || pool_size > MAX_AUTO_RECORDING_SYMBOLS || upper <= 0.0 || lower <= 0.0 {
+        if pool_size > MAX_AUTO_RECORDING_SYMBOLS || upper < 0.0 || lower < 0.0 {
             prop_assert!(res.is_err(), "invalid params must be rejected: pool={pool_size} u={upper} l={lower}");
         } else {
             prop_assert!(res.is_ok(), "valid params must pass: {:?}", res);

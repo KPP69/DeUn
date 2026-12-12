@@ -363,11 +363,11 @@ pub fn validate_spread_params(params: &SpreadParams, mode: &str) -> Result<(), S
     if !params.midline_bps.is_finite() {
         return Err("中线价差必须为有限数值".to_string());
     }
-    if !params.upper_bps.is_finite() || params.upper_bps <= 0.0 {
-        return Err("上轨偏离（upperBps）必须大于 0".to_string());
+    if !params.upper_bps.is_finite() || params.upper_bps < 0.0 {
+        return Err("上轨偏离（upperBps）不能小于 0".to_string());
     }
-    if !params.lower_bps.is_finite() || params.lower_bps <= 0.0 {
-        return Err("下轨偏离（lowerBps）必须大于 0".to_string());
+    if !params.lower_bps.is_finite() || params.lower_bps < 0.0 {
+        return Err("下轨偏离（lowerBps）不能小于 0".to_string());
     }
     if !params.persist_sec.is_finite() || params.persist_sec < 0.0 {
         return Err("持续时间（persistSec）不能小于 0".to_string());
@@ -412,8 +412,11 @@ pub fn validate_spread_params(params: &SpreadParams, mode: &str) -> Result<(), S
     if !params.cooldown_sec.is_finite() || params.cooldown_sec < 0.0 {
         return Err("冷却时间（cooldownSec）不能小于 0".to_string());
     }
-    if mode == "auto" && params.auto_pool_size == 0 {
-        return Err("Auto 监控池大小（autoPoolSize）必须大于 0".to_string());
+    if !params.auto_min_upper_bps.is_finite() || params.auto_min_upper_bps < 0.0 {
+        return Err("Auto 最低上轨偏离（autoMinUpperBps）不能小于 0".to_string());
+    }
+    if !params.auto_min_lower_bps.is_finite() || params.auto_min_lower_bps < 0.0 {
+        return Err("Auto 最低下轨偏离（autoMinLowerBps）不能小于 0".to_string());
     }
     if params.auto_pool_size > MAX_AUTO_RECORDING_SYMBOLS {
         return Err(format!(
@@ -474,5 +477,40 @@ mod tests {
         assert_eq!(v["legA"]["accountId"], "acc-a");
         assert_eq!(v["ordersPlaced"], 3);
         assert_eq!(v["statusPhase"], "watching");
+    }
+
+    #[test]
+    fn validate_spread_params_allows_zero_bounds_and_zero_pool_size() {
+        let params = SpreadParams {
+            midline_bps: 0.0,
+            upper_bps: 0.0,
+            lower_bps: 0.0,
+            auto_pool_size: 0,
+            auto_min_upper_bps: 0.0,
+            auto_min_lower_bps: 0.0,
+            ..Default::default()
+        };
+        assert!(validate_spread_params(&params, "manual").is_ok());
+        assert!(validate_spread_params(&params, "auto").is_ok());
+
+        let mut neg_upper = params.clone();
+        neg_upper.upper_bps = -0.1;
+        assert!(validate_spread_params(&neg_upper, "manual").is_err());
+
+        let mut neg_lower = params.clone();
+        neg_lower.lower_bps = -1.0;
+        assert!(validate_spread_params(&neg_lower, "auto").is_err());
+
+        let mut neg_auto_min = params.clone();
+        neg_auto_min.auto_min_upper_bps = -0.5;
+        assert!(validate_spread_params(&neg_auto_min, "auto").is_err());
+
+        let mut neg_auto_min_low = params.clone();
+        neg_auto_min_low.auto_min_lower_bps = f64::NAN;
+        assert!(validate_spread_params(&neg_auto_min_low, "auto").is_err());
+
+        let mut over_pool = params.clone();
+        over_pool.auto_pool_size = MAX_AUTO_RECORDING_SYMBOLS + 1;
+        assert!(validate_spread_params(&over_pool, "auto").is_err());
     }
 }

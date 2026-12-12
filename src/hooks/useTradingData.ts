@@ -7,7 +7,7 @@ import { api } from "../lib/tauri";
 import type { OrderBook, OrderInfo, StrategyRecord, StrategyView, TradeInfo } from "../lib/types";
 import { useAccountStore } from "../store/useAccountStore";
 import { sameOrder, useLiveStore } from "../store/useLiveStore";
-import { toast } from "../store/useToastStore";
+import { pushConsoleLog } from "../store/useConsoleStore";
 import { useVenueStore } from "../store/useVenueStore";
 
 const isActiveOrderStatus = (st: string) =>
@@ -399,7 +399,7 @@ export function useTradingData() {
     try {
       await api.closeStrategyPositions(strategyId);
     } catch (e) {
-      toast.error(e instanceof Error ? e.message : String(e));
+      pushConsoleLog("error", "策略", e instanceof Error ? e.message : String(e));
     } finally {
       setClosingStrategyId(null);
       lists.refresh();
@@ -421,13 +421,13 @@ export function useTradingData() {
       const pxStr = px != null ? ` @ ${fmtPrice(px)}` : "";
       const summary = `${sym} ${sideLabel} ${qtyStr}${pxStr}`;
       if (info.error) {
-        toast.error(`${summary}：${info.error}`);
+        pushConsoleLog("error", "交易", `${summary}：${info.error}`);
       } else if (info.status !== "canceled" && info.status !== "filled") {
         const st = STATUS_LABEL[info.status] ?? info.status;
-        toast.error(`撤单未完成（当前${st}）：${summary}`);
+        pushConsoleLog("error", "交易", `撤单未完成（当前${st}）：${summary}`);
       }
     } catch (e) {
-      toast.error(`撤单失败：${e instanceof Error ? e.message : String(e)}`);
+      pushConsoleLog("error", "交易", `撤单失败：${e instanceof Error ? e.message : String(e)}`);
     } finally {
       setCancelingId(null);
       lists.refresh();
@@ -439,7 +439,7 @@ export function useTradingData() {
   const askClose = (p: PositionRow): CloseTarget | null => {
     const price = closePrice(p, useLiveStore.getState().books[`${p.adapterId}:${p.symbol}`]);
     if (price == null) {
-      toast.error("盘口未就绪，无法平仓");
+      pushConsoleLog("error", "交易", "盘口未就绪，无法平仓");
       return null;
     }
     return {

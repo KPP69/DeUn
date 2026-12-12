@@ -348,6 +348,22 @@ impl RealtimeEngine {
             .is_wanted(key)
     }
 
+    /// Returns `true` when at least one UI subscriber (default `ui` set or a pinned owner
+    /// that does not start with `"strategy:"` or `"order:"`, e.g. `"page:data"` / `"page:trading"`)
+    /// is actively viewing `(exchange_id, symbol)`.
+    pub fn is_ui_wanted(&self, exchange_id: &str, symbol: &str) -> bool {
+        let key = (exchange_id.to_string(), symbol.to_string());
+        let reg = self.registry.lock().unwrap_or_else(|e| e.into_inner());
+        if reg.ui.contains(&key) {
+            return true;
+        }
+        reg.pinned.get(&key).is_some_and(|owners| {
+            owners
+                .iter()
+                .any(|o| !o.starts_with("strategy:") && !o.starts_with("order:"))
+        })
+    }
+
     /// Pin keys on behalf of an owner (e.g. a running strategy instance).
     pub fn ensure_wanted_for(self: &Arc<Self>, owner: &str, keys: Vec<StreamKey>) {
         let mut reg = self.registry.lock().unwrap_or_else(|e| e.into_inner());
@@ -1265,5 +1281,34 @@ mod tests {
             rt.wait_for_first_frame(&key, Duration::from_millis(500))
                 .await
         );
+    }
+
+    #[test]
+    fn is_ui_wanted_distinguishes_page_owners_from_strategy_and_order_pins() {
+        let catalog = Arc::new(MarketCatalog::new());
+        let rt = RealtimeEngine::new(catalog);
+
+        // Strategy-only pin -> NOT UI wanted.
+        rt.ensure_wanted_for("strategy:auto-1", vec![("hyperliquid".into(), "ETH".into())]);
+        assert!(!rt.is_ui_wanted("hyperliquid", "ETH"));
+
+        // Order-only pin -> NOT UI wanted.
+        rt.ensure_wanted_for("order:cloid-1", vec![("lighter".into(), "SOL".into())]);
+        assert!(!rt.is_ui_wanted("lighter", "SOL"));
+
+        // Page owner pin -> UI wanted even alongside strategy pin.
+        rt.replace_wanted_for("page:data", vec![("hyperliquid".into(), "ETH".into())]);
+        assert!(rt.is_ui_wanted("hyperliquid", "ETH"));
+
+        // Releasing page:data returns false while strategy pin still keeps WS alive.
+        rt.replace_wanted_for("page:data", vec![]);
+        assert!(!rt.is_ui_wanted("hyperliquid", "ETH"));
+        assert!(rt.is_wanted(&("hyperliquid".into(), "ETH".into())));
+
+        // Default UI set_wanted -> UI wanted.
+        rt.set_wanted(vec![("arcus".into(), "BTC".into())]);
+        assert!(rt.is_ui_wanted("arcus", "BTC"));
+        rt.set_wanted(vec![]);
+        assert!(!rt.is_ui_wanted("arcus", "BTC"));
     }
 }
