@@ -1003,4 +1003,75 @@ mod tests {
         );
         assert_eq!(unk.reject_reason(), Some(RejectReason::Unknown));
     }
+
+    #[test]
+    fn http_200_rejected_margin_canceled_202_submitted_and_batch_tpsl_op4() {
+        let rej = map_order_error(
+            reqwest::StatusCode::OK,
+            r#"{"status":"REJECTED","rejectionReason":"INSUFFICIENT_MARGIN"}"#,
+        );
+        assert!(matches!(rej, VenueError::Rejected { .. }));
+        assert_eq!(rej.reject_reason(), Some(RejectReason::InsufficientMargin));
+
+        let mc = map_order_error(
+            reqwest::StatusCode::OK,
+            r#"{"status":"MARGIN_CANCELED","rejectionReason":"INSUFFICIENT_MARGIN"}"#,
+        );
+        assert!(matches!(mc, VenueError::Rejected { .. }));
+        assert_eq!(mc.reject_reason(), Some(RejectReason::InsufficientMargin));
+
+        let signer = Arc::new(sign::ArcusSigner::from_seed(&[7u8; 32]).expect("signer"));
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let adapter = ArcusAdapter::new(
+            "arcus",
+            "0x000000000000000000000000000000000000dead".into(),
+            "acc-a".into(),
+            signer,
+            tx,
+        );
+        let req = OrderRequest {
+            account_id: "acc-a".into(),
+            exchange_id: "arcus".into(),
+            symbol: "BTC".into(),
+            side: "buy".into(),
+            order_type: "ioc".into(),
+            quantity: 0.1,
+            price: Some(90_000.0),
+            reduce_only: false,
+            client_order_id: Some("0x112233".into()),
+            trigger_px: None,
+            tpsl: None,
+            trigger_is_market: None,
+            is_market: None,
+        };
+        // HTTP 202 async ack carries orderId without terminal status -> Submitted.
+        let v202 = serde_json::json!({"orderId": "e394ef1516284e61"});
+        let info = adapter.parse_place_response(&v202, &req, 90_000.0, 1_700_000_000_000_000_000);
+        assert_eq!(info.status, OrderStatus::Submitted);
+        assert_eq!(info.order_id, "e394ef1516284e61");
+
+        // batch_tpsl_canonical op=4 signing payload verification.
+        let payload = ArcusAdapter::batch_tpsl_canonical(
+            "0xAbCd",
+            7,
+            1,
+            2,
+            850_000,
+            860_000,
+            100,
+            "sl",
+            "0xABCDEF",
+            1_700_000_000_000_000_000,
+            1_700_000_060_000_000,
+        );
+        let parsed: Value = serde_json::from_str(&payload).expect("canonical json");
+        assert_eq!(parsed["op"], 4);
+        assert_eq!(parsed["ad"], "0xabcd");
+        let ord = &parsed["os"][0];
+        assert_eq!(ord["m"], 7);
+        assert_eq!(ord["r"], 1);
+        assert_eq!(ord["tp"], 860_000);
+        assert_eq!(ord["tt"], "sl");
+        assert_eq!(ord["c"], "0xabcdef");
+    }
 }

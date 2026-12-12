@@ -272,6 +272,68 @@ impl RescueEngine {
         }
 
         let both_nonzero = check1.qty_a.abs() > POS_EPS && check1.qty_b.abs() > POS_EPS;
+        let same_direction = both_nonzero && (check1.qty_a * check1.qty_b > 0.0);
+
+        // ── Same-Direction Double Exposure: NEVER carry or top-up; flatten BOTH legs ──
+        if same_direction {
+            let ladder = rescue_slippage_ladder(hedge_slippage_bps);
+            let (bump_a, bump_b) = tokio::join!(
+                self.flatten_single_leg_full(
+                    strategy_id,
+                    &origin,
+                    leg_a,
+                    check1.qty_a,
+                    ref_price_a,
+                    ctx.step_a,
+                    ctx.min_notional_a,
+                    ladder,
+                    tol,
+                ),
+                self.flatten_single_leg_full(
+                    strategy_id,
+                    &origin,
+                    leg_b,
+                    check1.qty_b,
+                    ref_price_b,
+                    ctx.step_b,
+                    ctx.min_notional_b,
+                    ladder,
+                    tol,
+                ),
+            );
+            let used_bump = bump_a || bump_b;
+            let check2 = self
+                .execution
+                .reconcile()
+                .verify_dual_leg_positions_rest(leg_a, leg_b, tol)
+                .await;
+            if let Some(ref err) = check2.error {
+                return RescueResult {
+                    action: RescueAction::Failed,
+                    check: check2.clone(),
+                    detail: format!("同向双倍敞口全平后复核失败：{err}"),
+                    bump_and_flatten_used: used_bump,
+                };
+            }
+            if check2.qty_a.abs() <= tol && check2.qty_b.abs() <= tol {
+                return RescueResult {
+                    action: if used_bump {
+                        RescueAction::BumpedAndFlattened
+                    } else {
+                        RescueAction::FlattenedExposedLeg
+                    },
+                    check: check2,
+                    detail: "检测到双腿同向双倍敞口，已将双腿全平归零".to_string(),
+                    bump_and_flatten_used: used_bump,
+                };
+            }
+            return RescueResult {
+                action: RescueAction::Failed,
+                check: check2,
+                detail: "双腿同向双倍敞口未能全部平清，请人工核查".to_string(),
+                bump_and_flatten_used: used_bump,
+            };
+        }
         let a_is_heavy = check1.qty_a.abs() >= check1.qty_b.abs();
         let (heavy_leg, heavy_qty, heavy_px, heavy_step, heavy_min_ntl, heavy_fee, heavy_book) =
             if a_is_heavy {
@@ -588,6 +650,53 @@ impl RescueEngine {
             detail: "Branch B 单腿残仓未能清零，已暂停策略并锁定标的等待人工处理".to_string(),
             bump_and_flatten_used: false,
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn flatten_single_leg_full(
+        &self,
+        strategy_id: &str,
+        origin: &str,
+        leg: &LegRef,
+        signed_qty: f64,
+        ref_px: f64,
+        step: f64,
+        min_ntl: f64,
+        ladder: [f64; 4],
+        tol: f64,
+    ) -> bool {
+        let close_side = if signed_qty > 0.0 { "sell" } else { "buy" };
+        let min_ntl_hit = self
+            .run_heavy_reduce_only_ladder(
+                strategy_id,
+                origin,
+                leg,
+                close_side,
+                signed_qty.abs(),
+                ref_px,
+                step,
+                ladder,
+                tol,
+                true,
+            )
+            .await;
+        if min_ntl_hit {
+            let _ = self
+                .execution
+                .bump_and_flatten_leg(
+                    &leg.account_id,
+                    &leg.exchange_id,
+                    &leg.symbol,
+                    signed_qty,
+                    ref_px,
+                    ladder[1],
+                    min_ntl.max(10.0),
+                    origin,
+                )
+                .await;
+            return true;
+        }
+        false
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1196,5 +1305,225 @@ mod tests {
 
         assert_eq!(res.action, RescueAction::Failed);
         assert!(!res.bump_and_flatten_used);
+    }
+
+    #[tokio::test]
+    async fn same_direction_double_exposure_flattens_both_legs_for_long_and_short() {
+        for (qty_a, qty_b, expect_side) in [(0.5, 0.5, "sell"), (-0.5, -0.5, "buy")] {
+            let (tx, _rx) = tokio::sync::broadcast::channel(32);
+            let orders = Arc::new(deun_execution::OrderStore::new());
+            let accounts = Arc::new(deun_execution::AccountManager::new(
+                Arc::clone(&orders),
+                tx.clone(),
+            ));
+            let catalog = Arc::new(deun_market_data::MarketCatalog::new());
+            let reconcile = Arc::new(
+                deun_execution::ReconcileEngine::new(
+                    Arc::clone(&accounts),
+                    Arc::clone(&orders),
+                    tx.clone(),
+                )
+                .with_poll_steps(vec![0])
+                .with_settle_poll_steps(vec![0])
+                .with_stable_check_interval_ms(0),
+            );
+            let va = Arc::new(RescueMockVenue::new("hyperliquid", qty_a, false));
+            let vb = Arc::new(RescueMockVenue::new("lighter", qty_b, false));
+            accounts
+                .register_venue("acc-a".into(), "hyperliquid".into(), va.clone(), false)
+                .await
+                .unwrap();
+            accounts
+                .register_venue("acc-b".into(), "lighter".into(), vb.clone(), false)
+                .await
+                .unwrap();
+            let exec = Arc::new(ExecutionEngine::new(
+                accounts,
+                orders,
+                catalog,
+                reconcile,
+                tx,
+            ));
+            let rescue = RescueEngine::new(exec);
+            let leg_a = LegRef {
+                account_id: "acc-a".into(),
+                exchange_id: "hyperliquid".into(),
+                symbol: "BTC".into(),
+            };
+            let leg_b = LegRef {
+                account_id: "acc-b".into(),
+                exchange_id: "lighter".into(),
+                symbol: "BTC".into(),
+            };
+            let res = rescue
+                .rescue_full(
+                    "s-same-dir",
+                    &leg_a,
+                    &leg_b,
+                    90000.0,
+                    90000.0,
+                    20.0,
+                    1e-4,
+                    RescueContext {
+                        step_a: 0.001,
+                        step_b: 0.001,
+                        grace_ms: 0,
+                        ..RescueContext::default()
+                    },
+                )
+                .await;
+            assert_eq!(res.action, RescueAction::FlattenedExposedLeg);
+            assert!(res.check.qty_a.abs() <= 1e-4);
+            assert!(res.check.qty_b.abs() <= 1e-4);
+            let oa = va.orders.lock().unwrap();
+            let ob = vb.orders.lock().unwrap();
+            assert_eq!(oa.len(), 1);
+            assert_eq!(ob.len(), 1);
+            assert_eq!(oa[0].side, expect_side);
+            assert!(oa[0].reduce_only);
+            assert_eq!(ob[0].side, expect_side);
+            assert!(ob[0].reduce_only);
+        }
+    }
+
+    #[tokio::test]
+    async fn same_direction_double_exposure_returns_failed_when_one_leg_cannot_flatten() {
+        let (tx, _rx) = tokio::sync::broadcast::channel(32);
+        let orders = Arc::new(deun_execution::OrderStore::new());
+        let accounts = Arc::new(deun_execution::AccountManager::new(
+            Arc::clone(&orders),
+            tx.clone(),
+        ));
+        let catalog = Arc::new(deun_market_data::MarketCatalog::new());
+        let reconcile = Arc::new(
+            deun_execution::ReconcileEngine::new(
+                Arc::clone(&accounts),
+                Arc::clone(&orders),
+                tx.clone(),
+            )
+            .with_poll_steps(vec![0])
+            .with_settle_poll_steps(vec![0])
+            .with_stable_check_interval_ms(0),
+        );
+        let va = Arc::new(RescueMockVenue::new("hyperliquid", 0.5, false));
+        let mut vb_raw = RescueMockVenue::new("lighter", 0.5, false);
+        vb_raw.reject_all_orders = true;
+        let vb = Arc::new(vb_raw);
+        accounts
+            .register_venue("acc-a".into(), "hyperliquid".into(), va, false)
+            .await
+            .unwrap();
+        accounts
+            .register_venue("acc-b".into(), "lighter".into(), vb, false)
+            .await
+            .unwrap();
+        let exec = Arc::new(ExecutionEngine::new(
+            accounts,
+            orders,
+            catalog,
+            reconcile,
+            tx,
+        ));
+        let rescue = RescueEngine::new(exec);
+        let leg_a = LegRef {
+            account_id: "acc-a".into(),
+            exchange_id: "hyperliquid".into(),
+            symbol: "BTC".into(),
+        };
+        let leg_b = LegRef {
+            account_id: "acc-b".into(),
+            exchange_id: "lighter".into(),
+            symbol: "BTC".into(),
+        };
+        let res = rescue
+            .rescue_full(
+                "s-same-fail",
+                &leg_a,
+                &leg_b,
+                90000.0,
+                90000.0,
+                20.0,
+                1e-4,
+                RescueContext {
+                    step_a: 0.001,
+                    step_b: 0.001,
+                    grace_ms: 0,
+                    ..RescueContext::default()
+                },
+            )
+            .await;
+        assert_eq!(res.action, RescueAction::Failed);
+    }
+
+    #[tokio::test]
+    async fn passive_patrol_ws_flash0_but_rest_matched_returns_already_matched_zero_orders() {
+        let (tx, _rx) = tokio::sync::broadcast::channel(32);
+        let orders = Arc::new(deun_execution::OrderStore::new());
+        let accounts = Arc::new(deun_execution::AccountManager::new(
+            Arc::clone(&orders),
+            tx.clone(),
+        ));
+        let catalog = Arc::new(deun_market_data::MarketCatalog::new());
+        let reconcile = Arc::new(
+            deun_execution::ReconcileEngine::new(
+                Arc::clone(&accounts),
+                Arc::clone(&orders),
+                tx.clone(),
+            )
+            .with_poll_steps(vec![0])
+            .with_settle_poll_steps(vec![0])
+            .with_stable_check_interval_ms(0),
+        );
+        // Authoritative REST reports balanced hedged positions (+0.5 / -0.5) despite WS flash-0.
+        let va = Arc::new(RescueMockVenue::new("hyperliquid", 0.5, false));
+        let vb = Arc::new(RescueMockVenue::new("lighter", -0.5, false));
+        accounts
+            .register_venue("acc-a".into(), "hyperliquid".into(), va.clone(), false)
+            .await
+            .unwrap();
+        accounts
+            .register_venue("acc-b".into(), "lighter".into(), vb.clone(), false)
+            .await
+            .unwrap();
+        let exec = Arc::new(ExecutionEngine::new(
+            accounts,
+            orders,
+            catalog,
+            reconcile,
+            tx,
+        ));
+        let rescue = RescueEngine::new(exec);
+        let leg_a = LegRef {
+            account_id: "acc-a".into(),
+            exchange_id: "hyperliquid".into(),
+            symbol: "BTC".into(),
+        };
+        let leg_b = LegRef {
+            account_id: "acc-b".into(),
+            exchange_id: "lighter".into(),
+            symbol: "BTC".into(),
+        };
+        let res = rescue
+            .rescue_full(
+                "s-flash0-ok",
+                &leg_a,
+                &leg_b,
+                90000.0,
+                90000.0,
+                20.0,
+                1e-4,
+                RescueContext {
+                    step_a: 0.001,
+                    step_b: 0.001,
+                    last_trade_ts_ms: 0,
+                    grace_ms: 0,
+                    is_open_trade: false,
+                    ..RescueContext::default()
+                },
+            )
+            .await;
+        assert_eq!(res.action, RescueAction::AlreadyMatched);
+        assert!(va.orders.lock().unwrap().is_empty());
+        assert!(vb.orders.lock().unwrap().is_empty());
     }
 }

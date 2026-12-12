@@ -814,4 +814,53 @@ mod tests {
         assert!((r.avg_entry_a - 90_000.0).abs() < 1e-9);
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn zero_plaintext_secret_bytes_on_disk_across_db_and_wal() {
+        let dir =
+            std::env::temp_dir().join(format!("deun-zero-plaintext-test-{}", uuid::Uuid::new_v4()));
+        let secret_marker = "0x9f8e7d6c5b4a39281716151413121110deadbeefcafebabe0011223344556677";
+        {
+            let storage = Storage::open(&dir).expect("open storage");
+            let creds = serde_json::json!({
+                "wallet_address": "0x000000000000000000000000000000000000beef",
+                "api_private_key": secret_marker
+            });
+            storage
+                .create_account(
+                    "acc-sec".into(),
+                    "SecretTest".into(),
+                    "hyperliquid".into(),
+                    "0x0000...beef".into(),
+                    &creds,
+                    0.01,
+                    0.035,
+                )
+                .expect("create account");
+            storage.flush_writes();
+        }
+
+        let needle = secret_marker.as_bytes();
+        let mut checked_files = 0usize;
+        for entry in fs::read_dir(&dir).expect("read_dir").flatten() {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            if name == "vault.key" {
+                continue;
+            }
+            let raw = fs::read(&path).expect("read db/wal file");
+            checked_files += 1;
+            let found = raw.windows(needle.len()).any(|w| w == needle);
+            assert!(
+                !found,
+                "plaintext secret bytes leaked into disk file: {}",
+                path.display()
+            );
+        }
+        assert!(checked_files >= 1, "expected at least one sqlite file on disk");
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

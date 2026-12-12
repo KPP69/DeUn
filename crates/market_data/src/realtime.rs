@@ -1150,4 +1150,120 @@ mod tests {
         engine.set_wanted(vec![]);
         assert_eq!(engine.active_exchange_count(), 0);
     }
+
+    #[test]
+    fn ui_set_wanted_empty_never_kills_strategy_or_order_pins() {
+        let cat = Arc::new(MarketCatalog::new());
+        let rt = RealtimeEngine::new(cat);
+        let key: StreamKey = ("hyperliquid".into(), "ETH".into());
+
+        rt.set_wanted(vec![key.clone()]);
+        rt.ensure_wanted_for("strat-1", vec![key.clone()]);
+        rt.ensure_wanted_for("order-1", vec![key.clone()]);
+        assert!(rt.is_wanted(&key));
+
+        // UI clears its own subscription -> strategy & order pins must keep stream alive.
+        rt.set_wanted(vec![]);
+        assert!(rt.is_wanted(&key));
+
+        rt.release_all_for("strat-1");
+        assert!(rt.is_wanted(&key));
+
+        rt.release_all_for("order-1");
+        assert!(!rt.is_wanted(&key));
+    }
+
+    #[test]
+    fn lighter_nonce_gap_triggers_resubscribe_and_arcus_degraded_preserves_book() {
+        let cat = Arc::new(MarketCatalog::new());
+        let rt = RealtimeEngine::new(cat);
+
+        // Lighter snapshot + nonce gap delta -> FrameAction::Resubscribe
+        let lkey: StreamKey = ("lighter".into(), "BTC".into());
+        let mut lbook = BookState::default();
+        let snap = serde_json::json!({
+            "type": "subscribed/order_book",
+            "channel": "order_book:1",
+            "order_book": {
+                "nonce": 10,
+                "bids": [{"price": "90000", "size": "1.0"}],
+                "asks": [{"price": "90001", "size": "1.0"}]
+            }
+        });
+        assert!(matches!(
+            rt.handle_frame_value(&lkey, StreamKind::Lighter, &mut lbook, &snap),
+            FrameAction::Publish(_)
+        ));
+        let gap_delta = serde_json::json!({
+            "type": "update/order_book",
+            "channel": "order_book:1",
+            "order_book": {
+                "begin_nonce": 12,
+                "nonce": 13,
+                "bids": [{"price": "90000", "size": "2.0"}],
+                "asks": []
+            }
+        });
+        assert!(matches!(
+            rt.handle_frame_value(&lkey, StreamKind::Lighter, &mut lbook, &gap_delta),
+            FrameAction::Resubscribe
+        ));
+
+        // Arcus valid frame followed by degraded/empty frame must NOT wipe valid book.
+        let akey: StreamKey = ("arcus".into(), "BTC-USD".into());
+        let mut abook = BookState::default();
+        let valid_arcus = serde_json::json!({
+            "channel": "l2Orderbook",
+            "id": "BTC-USD",
+            "contents": {
+                "bids": [["90000", "1.5"]],
+                "asks": [["90005", "2.0"]]
+            }
+        });
+        assert!(matches!(
+            rt.handle_frame_value(&akey, StreamKind::Arcus, &mut abook, &valid_arcus),
+            FrameAction::Publish(_)
+        ));
+        let degraded = serde_json::json!({"channel": "l2Orderbook", "id": "BTC-USD", "contents": {}});
+        assert!(matches!(
+            rt.handle_frame_value(&akey, StreamKind::Arcus, &mut abook, &degraded),
+            FrameAction::None
+        ));
+        let snapshot_after = abook.to_book("arcus", "BTC-USD", 5, now_ms());
+        assert_eq!(snapshot_after.bids.first().map(|l| l.0), Some(90_000.0));
+        assert_eq!(snapshot_after.asks.first().map(|l| l.0), Some(90_005.0));
+    }
+
+    #[tokio::test]
+    async fn wait_for_first_frame_wakes_on_publish_and_times_out_when_missing() {
+        let cat = Arc::new(MarketCatalog::new());
+        let rt = RealtimeEngine::new(cat);
+
+        let missing: StreamKey = ("hyperliquid".into(), "MISSING".into());
+        assert!(
+            !rt.wait_for_first_frame(&missing, Duration::from_millis(30))
+                .await
+        );
+
+        let key: StreamKey = ("hyperliquid".into(), "SOL".into());
+        let rt_bg = Arc::clone(&rt);
+        let key_bg = key.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+            rt_bg.inject_book(
+                &key_bg,
+                OrderBook {
+                    adapter_id: "hyperliquid".into(),
+                    symbol: "SOL".into(),
+                    bids: vec![PriceLevel(200.0, 5.0)],
+                    asks: vec![PriceLevel(200.1, 5.0)],
+                    ts: now_ms(),
+                },
+            );
+        });
+        assert!(
+            rt.wait_for_first_frame(&key, Duration::from_millis(500))
+                .await
+        );
+    }
 }

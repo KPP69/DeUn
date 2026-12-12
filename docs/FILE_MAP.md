@@ -31,7 +31,7 @@
 
 | 文件路径 | 核心职责与关键内容 |
 |---|---|
-| `docs/INVARIANTS.md` | 实盘风控与核心不变量账本（I1–I19），逐条锚定实现位置与守门测试 |
+| `docs/INVARIANTS.md` | 实盘风控与核心不变量账本（I1–I21），逐条锚定实现位置与守门测试 |
 | `docs/STRATEGIES.md` | 通用策略底座接入规范与统一价差均值回归策略闭环说明 |
 | `docs/VENUES.md` | 6 家交易所协议对照表、传输安全红线、强类型 `RejectReason` 映射表与新所接入清单 |
 | `docs/FILE_MAP.md` | 本文件：全仓库逐文件清册与调用关系 |
@@ -137,7 +137,7 @@
 | `crates/strategy/Cargo.toml` | `deun-strategy` crate 清单（零 `rusqlite`、零 `tauri`） |
 | `crates/strategy/src/lib.rs` | 导出 `StrategyManager`、`StrategyEvent`、`PremiumStore`、`RoundStore`、`RescueEngine`、`spread::*` |
 | `crates/strategy/src/store.rs` | 依赖反转持久化 trait `PremiumStore`、`RoundStore` 与 `PremiumMinuteRow`（保持策略层零 `rusqlite`） |
-| `crates/strategy/src/guard.rs` | 1 账户 1 策略独占检查、账户/WS/未结清订单健康检查、10s 盘口新鲜度守卫 |
+| `crates/strategy/src/guard.rs` | 1 账户 1 策略独占检查、账户/WS/未结清订单/冷启动首帧快照健康检查（开仓强制、平仓豁免）、10s 盘口新鲜度守卫 |
 | `crates/strategy/src/round_tracker.rs` | `RoundTracker` 按真实成交量记录开平仓轮次与扣费净收益，支持经 `RoundStore` 持久化并跨重启恢复在途 `open_rounds` |
 | `crates/strategy/src/rescue.rs` | `RescueEngine` 双分支最小损失与清尾仓救援引擎（Branch A `CarryMicroImbalance`/轻腿补齐/重腿 4 档滑点；Branch B 直平 `reduce_only`/遇 `MinNotional` 单次 `bump_and_flatten_leg`/失败暂停） |
 | `crates/strategy/src/runtime.rs` | `StrategyManager` 多策略生命周期、非 Tokio 安全 `hydrate_instances`、`strategy_round_lock` 排他锁与 3s 协作停机 |
@@ -147,8 +147,9 @@
 | `crates/strategy/src/spread/pool.rs` | `AutoPool` 20s 低频同步、全池先排后配（50% 净空间 + 50% 双向最小频次平均秩）与 `select_active_symbol` 持仓锁币 |
 | `crates/strategy/src/spread/signal.rs` | `SpreadSignalEngine`：边际利润联合走档 `crossable_base`、归一化双腿库存斜坡、50% 止盈平仓、严格 LCM 局部平仓与精确双腿全平清微差 |
 | `crates/strategy/src/spread/rate_guard.rs` | `RateGuard`（60s 开仓频控保留 15% 额度）与 `SpreadCooldownGuard`（快照去重 + 强类型 4 类分级冷却） |
-| `crates/strategy/src/spread/runner.rs` | 1s 独立零拷贝 BBO 采样协程 + 事件驱动主循环 + 统一 30m 预热与回填（持仓安全豁免：未满 30m 或净空间不足时仅放行平仓禁加仓）+ 真持仓铁律锁币 + 双轨异步结清与双分支救援编排 |
+| `crates/strategy/src/spread/runner.rs` | 1s 独立零拷贝 BBO 采样协程 + 事件驱动主循环 + 被动持仓失衡/孤儿巡检 + 开仓前双腿可用保证金校验（1.05x 缓冲）+ 统一 30m 预热与回填（持仓平仓豁免）+ 真持仓铁律锁币 + 双轨异步结清与救援编排 |
 | `crates/strategy/tests/proptest_strategy_invariants.rs` | 策略层不变量 I12–I18 属性测试（账号独占、扣费净值标定、全池先排后配、`crossable_base`、归一化斜坡、防粉尘 LCM/全平、频控） |
+| `crates/strategy/tests/sim_spread_closed_loop.rs` | 内存双边 L2 撮合仿真与 `proptest` 闭环测试（开仓->斜坡加仓->50% 止盈局平->跨重启回填->精确全平，校验敞口上限、盘口去重、LCM 防粉尘与跨重启净盈亏守恒） |
 
 ---
 
@@ -172,7 +173,7 @@
 | `src-tauri/src/commands/accounts.rs` | 账户增删改查（含费率同步至 `AccountManager`）、引用账户禁删、连接/断开、代理热切换 |
 | `src-tauri/src/commands/market.rs` | 合约目录查询/刷新、公共行情流订阅（`async fn`）、24h 溢价与 Auto 池分析命令 |
 | `src-tauri/src/commands/trading.rs` | 手动下单（`ioc`/`market` 非终态自动调用 `wait_order_settled` 5s 结清）、撤单、订单与成交记录查询 |
-| `src-tauri/src/commands/strategy.rs` | 策略保存/启停/删除（`async fn`）、紧急全停、一键平仓（自动等待 `wait_order_settled` 5s 结清）、24h 溢价与 Auto 池分析、策略列表与回合记录查询 |
+| `src-tauri/src/commands/strategy.rs` | 策略保存/启停/删除（`async fn`）、紧急全停、一键平仓（自动等待 `wait_order_settled` 5s 结清并按真实成交与实时费率记入 `manual_close` 回合盈亏落盘）、24h 溢价与 Auto 池分析、策略列表与回合记录查询 |
 | `src-tauri/tests/proptest_storage_and_state.rs` | 持久化与状态不变量 I17 属性测试（Vault 加解密、`premium_minutes` 回填与清理） |
 
 ---

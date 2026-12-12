@@ -203,18 +203,35 @@ pub(crate) async fn close_strategy_positions_inner(
     }
 
     let mut summary = Vec::new();
-    for (account_id, exchange_id, symbol, label) in targets {
-        let qty = state.accounts.position_qty(&account_id, &symbol);
+    let mut filled_a = 0.0f64;
+    let mut filled_b = 0.0f64;
+    let mut px_a_opt: Option<f64> = None;
+    let mut px_b_opt: Option<f64> = None;
+    let mut ref_px_a: Option<f64> = None;
+    let mut ref_px_b: Option<f64> = None;
+    let mut attempted = 0usize;
+    let mut succeeded = 0usize;
+
+    for (account_id, exchange_id, symbol, label) in &targets {
+        let qty = state.accounts.position_qty(account_id, symbol);
+        let ref_px = state
+            .catalog
+            .get_market(exchange_id, symbol)
+            .and_then(|m| m.mid_px.or(m.mark_px))
+            .unwrap_or(0.0);
+        if ref_px > 0.0 {
+            if *label == "A 腿" {
+                ref_px_a = Some(ref_px);
+            } else {
+                ref_px_b = Some(ref_px);
+            }
+        }
         if qty.abs() <= 1e-9 {
             summary.push(format!("{label} 无持仓"));
             continue;
         }
+        attempted += 1;
         let close_side = if qty > 0.0 { "sell" } else { "buy" };
-        let ref_px = state
-            .catalog
-            .get_market(&exchange_id, &symbol)
-            .and_then(|m| m.mid_px.or(m.mark_px))
-            .unwrap_or(0.0);
         let slip = inst.params.hedge_slippage_bps.max(20.0) / 10_000.0;
         let limit_px = if ref_px > 0.0 {
             Some(if close_side == "buy" {
@@ -250,11 +267,32 @@ pub(crate) async fn close_strategy_positions_inner(
                     let cloid = ord.client_order_id.clone();
                     state
                         .reconcile
-                        .wait_order_settled(&account_id, &cloid, ord, Duration::from_secs(5))
+                        .wait_order_settled(account_id, &cloid, ord, Duration::from_secs(5))
                         .await
                 } else {
                     ord
                 };
+                let fill_q = if final_ord.filled_quantity > 0.0 {
+                    final_ord.filled_quantity
+                } else if final_ord.status == deun_core::OrderStatus::Filled {
+                    final_ord.quantity
+                } else {
+                    0.0
+                };
+                if fill_q > 0.0 {
+                    succeeded += 1;
+                    let fill_px = final_ord
+                        .average_fill_price
+                        .or(final_ord.price)
+                        .filter(|p| p.is_finite() && *p > 0.0);
+                    if *label == "A 腿" {
+                        filled_a += fill_q;
+                        px_a_opt = fill_px.or(px_a_opt);
+                    } else {
+                        filled_b += fill_q;
+                        px_b_opt = fill_px.or(px_b_opt);
+                    }
+                }
                 summary.push(format!(
                     "{label} 已发平仓单（{} {:.6}，{}）",
                     close_side,
@@ -266,7 +304,53 @@ pub(crate) async fn close_strategy_positions_inner(
         }
     }
 
-    state.strategies.rounds().clear_active(strategy_id);
+    let close_qty = if filled_a > 1e-12 && filled_b > 1e-12 {
+        filled_a.min(filled_b)
+    } else {
+        filled_a.max(filled_b)
+    };
+    if let Some(open_round) = state.strategies.rounds().active_round(strategy_id)
+        && close_qty > 1e-12
+    {
+        let px_a = px_a_opt
+            .or(ref_px_a)
+            .unwrap_or(open_round.avg_entry_a);
+        let px_b = px_b_opt
+            .or(ref_px_b)
+            .unwrap_or(open_round.avg_entry_b);
+        let fee_a = state
+            .accounts
+            .account_taker_fee_bps(&inst.leg_a.account_id);
+        let fee_b = state
+            .accounts
+            .account_taker_fee_bps(&inst.leg_b.account_id);
+        if state
+            .strategies
+            .rounds()
+            .record_close(
+                strategy_id,
+                close_qty,
+                px_a,
+                px_b,
+                fee_a,
+                fee_b,
+                "manual_close",
+                deun_venues::common::now_ms(),
+            )
+            .is_some()
+        {
+            state
+                .storage
+                .save_strategy_records(&state.strategies.list_records(None, 200));
+        }
+    }
+
+    let all_flat = targets
+        .iter()
+        .all(|(acc, _, sym, _)| state.accounts.position_qty(acc, sym).abs() <= 1e-9);
+    if all_flat || (attempted > 0 && succeeded == attempted) {
+        state.strategies.rounds().clear_active(strategy_id);
+    }
     Ok(summary.join("；"))
 }
 
@@ -772,6 +856,290 @@ mod tests {
             msg.contains("已成交"),
             "expected settled Filled label in summary, got: {msg}"
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn manual_close_records_strategy_pnl_to_memory_and_sqlite() {
+        let dir = std::env::temp_dir().join(format!(
+            "deun_manual_close_rec_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let state = AppState::init(dir.clone(), true).unwrap();
+        let va = Arc::new(CloseMockVenue::new("hyperliquid"));
+        let vb = Arc::new(CloseMockVenue::new("lighter"));
+        state
+            .accounts
+            .register_venue("acc-a".into(), "hyperliquid".into(), va, false)
+            .await
+            .unwrap();
+        state
+            .accounts
+            .register_venue("acc-b".into(), "lighter".into(), vb, false)
+            .await
+            .unwrap();
+        state.accounts.set_account_fees("acc-a", 0.01, 0.02);
+        state.accounts.set_account_fees("acc-b", 0.01, 0.02);
+
+        state.catalog.seed_instruments(vec![
+            Instrument {
+                exchange_id: "hyperliquid".into(),
+                symbol: "BTC".into(),
+                market_id: None,
+                tick_size: Some(0.1),
+                step_size: Some(0.001),
+                min_notional: Some(10.0),
+                max_leverage: Some(20.0),
+                funding_interval_h: Some(1.0),
+                settlement_currency: "USDC".into(),
+                status: "active".into(),
+                updated_at: now_ms(),
+            },
+            Instrument {
+                exchange_id: "lighter".into(),
+                symbol: "BTC".into(),
+                market_id: Some(1),
+                tick_size: Some(0.1),
+                step_size: Some(0.001),
+                min_notional: Some(10.0),
+                max_leverage: Some(20.0),
+                funding_interval_h: Some(8.0),
+                settlement_currency: "USDC".into(),
+                status: "active".into(),
+                updated_at: now_ms(),
+            },
+        ]);
+        state.catalog.apply_bbo("hyperliquid", "BTC", Some(90099.0), Some(90101.0));
+        state.catalog.apply_bbo("lighter", "BTC", Some(89999.0), Some(90001.0));
+
+        let saved = state
+            .strategies
+            .save_strategy(deun_strategy::SaveStrategyInput {
+                id: Some("strat-mclose".into()),
+                kind: "spread".into(),
+                mode: "manual".into(),
+                leg_a: LegRef {
+                    account_id: "acc-a".into(),
+                    exchange_id: "hyperliquid".into(),
+                    symbol: "BTC".into(),
+                },
+                leg_b: LegRef {
+                    account_id: "acc-b".into(),
+                    exchange_id: "lighter".into(),
+                    symbol: "BTC".into(),
+                },
+                params: SpreadParams::default(),
+                enabled: false,
+                record_only: false,
+            })
+            .unwrap()
+            .instance;
+
+        // Seed live positions (+0.5 A, -0.5 B) and an open round.
+        let ptx = state.accounts.private_event_tx();
+        let _ = ptx.send(deun_core::PrivateEvent::AccountUpdated(AccountLive {
+            account_id: "acc-a".into(),
+            adapter_id: "hyperliquid".into(),
+            wallet_key: None,
+            status: "connected".into(),
+            latency_ms: Some(10),
+            equity_usd: 10000.0,
+            available_usd: Some(8000.0),
+            pnl_usd: Some(0.0),
+            currency: "USDC".into(),
+            positions: vec![LivePosition {
+                symbol: "BTC".into(),
+                side: "long".into(),
+                qty: 0.5,
+                entry_price: 90000.0,
+                mark_price: 90100.0,
+                unrealized_pnl: 50.0,
+            }],
+            error: None,
+            source: "ws".into(),
+            degraded: false,
+            ts: now_ms(),
+        }));
+        let _ = ptx.send(deun_core::PrivateEvent::AccountUpdated(AccountLive {
+            account_id: "acc-b".into(),
+            adapter_id: "lighter".into(),
+            wallet_key: None,
+            status: "connected".into(),
+            latency_ms: Some(10),
+            equity_usd: 10000.0,
+            available_usd: Some(8000.0),
+            pnl_usd: Some(0.0),
+            currency: "USDC".into(),
+            positions: vec![LivePosition {
+                symbol: "BTC".into(),
+                side: "short".into(),
+                qty: 0.5,
+                entry_price: 90000.0,
+                mark_price: 90000.0,
+                unrealized_pnl: 0.0,
+            }],
+            error: None,
+            source: "ws".into(),
+            degraded: false,
+            ts: now_ms(),
+        }));
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        state.strategies.rounds().record_open(
+            &saved.id,
+            "spread",
+            "BTC",
+            "hyperliquid",
+            "lighter",
+            true,
+            0.5,
+            90000.0,
+            90000.0,
+            2.0,
+            2.0,
+            now_ms(),
+        );
+        assert!(state.strategies.rounds().active_round(&saved.id).is_some());
+
+        let msg = close_strategy_positions_inner(&state, &saved.id)
+            .await
+            .unwrap();
+        assert!(msg.contains("已发平仓单"));
+
+        let mem_recs = state.strategies.list_records(Some(&saved.id), 10);
+        assert_eq!(mem_recs.len(), 1);
+        assert_eq!(mem_recs[0].close_reason, "manual_close");
+        assert!(mem_recs[0].net_pnl_usd.is_finite());
+
+        state.storage.flush_writes();
+        let db_recs = state.storage.load_strategy_records();
+        assert_eq!(db_recs.len(), 1);
+        assert_eq!(db_recs[0].close_reason, "manual_close");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    struct FailingCloseVenue {
+        id: String,
+    }
+
+    #[async_trait]
+    impl PrivateVenue for FailingCloseVenue {
+        fn id(&self) -> &str { &self.id }
+        fn name(&self) -> &str { &self.id }
+        async fn connect(&self) -> VenueResult<()> { Ok(()) }
+        async fn disconnect(&self) -> VenueResult<()> { Ok(()) }
+        async fn get_open_orders(&self, _: &str) -> VenueResult<Vec<Order>> { Ok(vec![]) }
+        async fn place_order(&self, _: OrderRequest) -> VenueResult<Order> {
+            Err(VenueError::rejected("exchange rejected close"))
+        }
+        async fn cancel_order(&self, _: &str, _: &str, _: &str) -> VenueResult<()> { Ok(()) }
+        async fn query_order_by_cloid(&self, _: &str, _: &str) -> VenueResult<OrderInfo> {
+            Err(VenueError::rejected("not found"))
+        }
+        async fn query_fills(&self, _: &str, _: &str) -> VenueResult<Vec<TradeInfo>> { Ok(vec![]) }
+    }
+
+    #[tokio::test]
+    async fn manual_close_preserves_active_round_when_all_close_orders_fail() {
+        let dir = std::env::temp_dir().join(format!(
+            "deun_manual_close_fail_{}",
+            uuid::Uuid::new_v4()
+        ));
+        let state = AppState::init(dir.clone(), true).unwrap();
+        let va = Arc::new(FailingCloseVenue { id: "hyperliquid".into() });
+        let vb = Arc::new(FailingCloseVenue { id: "lighter".into() });
+        state.accounts.register_venue("acc-a".into(), "hyperliquid".into(), va, false).await.unwrap();
+        state.accounts.register_venue("acc-b".into(), "lighter".into(), vb, false).await.unwrap();
+        state.catalog.seed_instruments(vec![
+            Instrument {
+                exchange_id: "hyperliquid".into(),
+                symbol: "BTC".into(),
+                market_id: None,
+                tick_size: Some(0.1),
+                step_size: Some(0.001),
+                min_notional: Some(10.0),
+                max_leverage: Some(20.0),
+                funding_interval_h: Some(1.0),
+                settlement_currency: "USDC".into(),
+                status: "active".into(),
+                updated_at: now_ms(),
+            },
+            Instrument {
+                exchange_id: "lighter".into(),
+                symbol: "BTC".into(),
+                market_id: Some(1),
+                tick_size: Some(0.1),
+                step_size: Some(0.001),
+                min_notional: Some(10.0),
+                max_leverage: Some(20.0),
+                funding_interval_h: Some(8.0),
+                settlement_currency: "USDC".into(),
+                status: "active".into(),
+                updated_at: now_ms(),
+            },
+        ]);
+        state.catalog.apply_bbo("hyperliquid", "BTC", Some(90099.0), Some(90101.0));
+        state.catalog.apply_bbo("lighter", "BTC", Some(89999.0), Some(90001.0));
+
+        let saved = state
+            .strategies
+            .save_strategy(deun_strategy::SaveStrategyInput {
+                id: Some("strat-mclose-fail".into()),
+                kind: "spread".into(),
+                mode: "manual".into(),
+                leg_a: LegRef { account_id: "acc-a".into(), exchange_id: "hyperliquid".into(), symbol: "BTC".into() },
+                leg_b: LegRef { account_id: "acc-b".into(), exchange_id: "lighter".into(), symbol: "BTC".into() },
+                params: SpreadParams::default(),
+                enabled: false,
+                record_only: false,
+            })
+            .unwrap()
+            .instance;
+
+        let ptx = state.accounts.private_event_tx();
+        for (acc, ex, side) in [("acc-a", "hyperliquid", "long"), ("acc-b", "lighter", "short")] {
+            let _ = ptx.send(deun_core::PrivateEvent::AccountUpdated(AccountLive {
+                account_id: acc.into(),
+                adapter_id: ex.into(),
+                wallet_key: None,
+                status: "connected".into(),
+                latency_ms: Some(10),
+                equity_usd: 10000.0,
+                available_usd: Some(8000.0),
+                pnl_usd: Some(0.0),
+                currency: "USDC".into(),
+                positions: vec![LivePosition {
+                    symbol: "BTC".into(),
+                    side: side.into(),
+                    qty: 0.5,
+                    entry_price: 90000.0,
+                    mark_price: 90000.0,
+                    unrealized_pnl: 0.0,
+                }],
+                error: None,
+                source: "ws".into(),
+                degraded: false,
+                ts: now_ms(),
+            }));
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        state.strategies.rounds().record_open(
+            &saved.id, "spread", "BTC", "hyperliquid", "lighter",
+            true, 0.5, 90000.0, 90000.0, 2.0, 2.0, now_ms(),
+        );
+        let msg = close_strategy_positions_inner(&state, &saved.id).await.unwrap();
+        assert!(msg.contains("失败"), "expected failure summary: {msg}");
+        assert!(
+            state.strategies.rounds().active_round(&saved.id).is_some(),
+            "active_round must be preserved when all close legs fail"
+        );
+        assert!(state.strategies.list_records(Some(&saved.id), 10).is_empty());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

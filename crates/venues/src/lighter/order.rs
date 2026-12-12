@@ -1003,4 +1003,44 @@ mod tests {
         );
 
     }
+
+    #[test]
+    fn parse_order_object_canceled_reduce_only_partial_ioc_preserves_fill_and_avg_price() {
+        let key_hex = "01".repeat(40);
+        let signer = Arc::new(
+            super::super::sign::LighterSigner::new(304, 0, 123, &key_hex).expect("signer"),
+        );
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let adapter = LighterAdapter::new(
+            "lighter",
+            super::super::LighterNetwork::Mainnet,
+            123,
+            0,
+            signer,
+            "acc-l".into(),
+            tx,
+        );
+        let row = serde_json::json!({
+            "order_index": 987654321u64,
+            "client_order_index": 42i64,
+            "market_index": 1u64,
+            "symbol": "BTC",
+            "is_ask": true,
+            "type": "limit",
+            "time_in_force": "immediate-or-cancel",
+            "status": "canceled-reduce-only",
+            "price": "89900.0",
+            "initial_base_amount": "1.0",
+            "filled_base_amount": "0.35",
+            "filled_quote_amount": "31500.0",
+            "remaining_base_amount": "0.65",
+            "created_at": 1700000000i64,
+            "updated_at": 1700000001i64
+        });
+        let info = adapter.parse_order_object(&row, "0xabcd");
+        assert_eq!(info.status, OrderStatus::Canceled);
+        assert_eq!(info.order_type, "ioc");
+        assert!((info.filled_quantity - 0.35).abs() < 1e-9);
+        assert!((info.average_fill_price.expect("avg fill px") - 90_000.0).abs() < 1e-6);
+    }
 }

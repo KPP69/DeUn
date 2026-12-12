@@ -1012,4 +1012,32 @@ mod tests {
         );
         assert_eq!(margin.reject_reason(), Some(RejectReason::InsufficientMargin));
     }
+
+    #[test]
+    fn parse_place_status_bad_alo_unknown_and_trigger_grouping() {
+        let alo = serde_json::json!({"error": "Post only order would have immediately matched, bbo was 90000."});
+        let err = parse_place_status(&alo).unwrap_err();
+        assert_eq!(err.reject_reason(), Some(RejectReason::PostOnlyCrossed));
+
+        let unk = serde_json::json!({});
+        assert!(matches!(parse_place_status(&unk), Err(VenueError::UnknownOutcome(_))));
+
+        let (_mp, j) = build_order_action(
+            1,
+            false,
+            "85000",
+            "0.5",
+            true,
+            OrderTypeWire::Trigger {
+                is_market: true,
+                trigger_px: "85500",
+                tpsl: "sl",
+            },
+            "0x0123456789abcdef0123456789abcdef",
+        );
+        assert_eq!(j["grouping"], "positionTpsl");
+        assert_eq!(j["orders"][0]["t"]["trigger"]["tpsl"], "sl");
+        assert_eq!(j["orders"][0]["t"]["trigger"]["isMarket"], true);
+        assert_eq!(j["orders"][0]["t"]["trigger"]["triggerPx"], "85500");
+    }
 }

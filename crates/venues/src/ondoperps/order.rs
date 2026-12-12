@@ -742,4 +742,62 @@ mod tests {
         );
         assert!(matches!(rate, VenueError::RateLimited { .. }));
     }
+
+    #[test]
+    fn ioc_zero_and_partial_fill_and_trigger_error_codes() {
+        let signer = std::sync::Arc::new(
+            super::super::sign::OndoPerpsSigner::new("ondoKeyId_t", "ondoApiSecret_s").unwrap(),
+        );
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let adapter = OndoPerpsAdapter::new("ondoperps", "acc1".into(), signer, tx);
+
+        let zero_ioc = serde_json::json!({
+            "orderId": "11112222333344445555666677778888",
+            "clientOrderId": "ioc-zero",
+            "side": "buy",
+            "price": "250.0",
+            "size": "1.0",
+            "market": "AAPL-USD.P",
+            "filledSize": "0",
+            "filledCost": "0",
+            "status": "canceled",
+            "type": "limit",
+            "timeInForce": "IOC"
+        });
+        let z = adapter.parse_order_object(&zero_ioc);
+        assert_eq!(z.status, OrderStatus::Canceled);
+        assert_eq!(z.filled_quantity, 0.0);
+        assert_eq!(z.average_fill_price, None);
+
+        let part_ioc = serde_json::json!({
+            "orderId": "99998888777766665555444433332222",
+            "clientOrderId": "ioc-part",
+            "side": "buy",
+            "price": "250.0",
+            "size": "1.0",
+            "market": "AAPL-USD.P",
+            "filledSize": "0.4",
+            "filledCost": "100.0",
+            "status": "canceled",
+            "type": "limit",
+            "timeInForce": "IOC"
+        });
+        let p = adapter.parse_order_object(&part_ioc);
+        assert_eq!(p.status, OrderStatus::Canceled);
+        assert!((p.filled_quantity - 0.4).abs() < 1e-9);
+        assert!((p.average_fill_price.expect("vwap") - 250.0).abs() < 1e-6);
+
+        let ins = map_write_error(
+            reqwest::StatusCode::BAD_REQUEST,
+            r#"{"success":false,"error_code":"insufficient_margin","error":"Not enough margin"}"#,
+        );
+        assert_eq!(ins.reject_reason(), Some(RejectReason::InsufficientMargin));
+
+        let unk = map_write_error(
+            reqwest::StatusCode::BAD_REQUEST,
+            r#"{"success":false,"error_code":"novel_trigger_code","error":"Novel stop error"}"#,
+        );
+        assert_eq!(unk.reject_reason(), Some(RejectReason::Unknown));
+        assert!(unk.to_string().contains("Novel stop error"));
+    }
 }

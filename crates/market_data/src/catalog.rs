@@ -857,4 +857,72 @@ mod tests {
         assert_eq!(cached.len(), 1);
         assert_eq!(cat.symbol_for_market_id("lighter", 1).as_deref(), Some("BTC"));
     }
+
+    #[test]
+    fn apply_quote_updates_preserves_static_specs_and_live_bbo() {
+        let cat = MarketCatalog::new();
+        cat.upsert_rows(
+            "lighter",
+            vec![mk_row("lighter", "BTC", "BTC", 95_000.0, 10_000_000.0, 25.0)],
+        );
+        cat.apply_bbo("lighter", "BTC", Some(94_998.0), Some(95_002.0));
+
+        let updated = cat.apply_quote_updates(
+            "lighter",
+            vec![QuoteUpdate {
+                symbol: "BTC".into(),
+                mark_px: Some(96_000.0),
+                index_px: Some(95_990.0),
+                funding_rate_raw: Some(0.0002),
+                funding_1h: Some(0.0002),
+                funding_apr: Some(175.2),
+                next_funding_time: None,
+                volume_24h_usd: Some(25_000_000.0),
+                open_interest_usd: Some(900_000.0),
+                change_24h: Some(0.02),
+            }],
+        );
+        assert_eq!(updated, 1);
+        let row = cat.get_market("lighter", "BTC").expect("row");
+        assert_eq!(row.tick_size, Some(0.1));
+        assert_eq!(row.step_size, Some(0.01));
+        assert_eq!(row.min_notional, Some(10.0));
+        assert_eq!(row.market_id, Some(1));
+        assert_eq!(row.bid_px, Some(94_998.0));
+        assert_eq!(row.ask_px, Some(95_002.0));
+        assert_eq!(row.mark_px, Some(96_000.0));
+    }
+
+    #[tokio::test]
+    async fn refresh_quotes_respects_backoff_and_cooldown_when_not_forced() {
+        let cat = MarketCatalog::new();
+        {
+            let mut st = cat.venue_state.lock().unwrap();
+            let entry = st.entry("hyperliquid".to_string()).or_default();
+            entry.backoff_until = Some(Instant::now() + Duration::from_secs(60));
+            entry.last_error = Some("simulated backoff".to_string());
+        }
+        let res = cat.refresh_quotes(&["hyperliquid".into()], false).await;
+        assert_eq!(res.len(), 1);
+        assert!(!res[0].ok);
+        assert_eq!(res[0].updated, 0);
+        assert_eq!(res[0].error.as_deref(), Some("simulated backoff"));
+
+        // Recent quote refresh within cooldown window also skips cleanly (ok: true, updated: 0).
+        {
+            let mut st = cat.venue_state.lock().unwrap();
+            let entry = st.entry("hyperliquid".to_string()).or_default();
+            entry.backoff_until = None;
+            entry.last_error = None;
+            entry.last_quote_refresh_at = Some(Instant::now());
+        }
+        let res2 = cat.refresh_quotes(&["hyperliquid".into()], false).await;
+        assert_eq!(res2.len(), 1);
+        assert!(res2[0].ok);
+        assert_eq!(res2[0].updated, 0);
+
+        // Concurrent claim_fallback_slot only grants once within cooldown window.
+        assert!(cat.claim_fallback_slot());
+        assert!(!cat.claim_fallback_slot());
+    }
 }

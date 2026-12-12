@@ -876,6 +876,105 @@ pub(crate) async fn run_spread_loop(ctx: SpreadLoopCtx) {
             continue;
         }
 
+        // Passive holding imbalance / orphan patrol: catches liquidation, ADL, external
+        // manual closes, or restarted single-leg / same-direction exposure before signaling.
+        if !inst.record_only
+            && !has_active_ord
+            && !ctx.orders.has_unresolved_for(&leg_a.account_id, &leg_a.symbol)
+            && !ctx.orders.has_unresolved_for(&leg_b.account_id, &leg_b.symbol)
+        {
+            let mid_a = book_a
+                .bids
+                .first()
+                .zip(book_a.asks.first())
+                .map(|(b, a)| 0.5 * (b.0 + a.0))
+                .unwrap_or(0.0);
+            let mid_b = book_b
+                .bids
+                .first()
+                .zip(book_b.asks.first())
+                .map(|(b, a)| 0.5 * (b.0 + a.0))
+                .unwrap_or(0.0);
+            if let Some(imbalance_kind) = detect_holding_imbalance(
+                signed_pos_a,
+                signed_pos_b,
+                step_a,
+                step_b,
+                min_ntl_a,
+                min_ntl_b,
+                mid_a,
+                mid_b,
+            ) {
+                let _round_guard = ctx.round_lock.lock().await;
+                if ctx.cancel_flag.load(Ordering::Acquire) {
+                    break;
+                }
+                update_runtime_phase(
+                    &ctx,
+                    now_ms(),
+                    "rescuing",
+                    Some(format!("持仓巡检发现异常敞口（{imbalance_kind}），正在核验与救援")),
+                    None,
+                );
+                let rescue_tol = step_a.max(step_b).max(1e-6);
+                let rescue_res = ctx
+                    .rescue
+                    .rescue_full(
+                        &ctx.id,
+                        &leg_a,
+                        &leg_b,
+                        mid_a,
+                        mid_b,
+                        inst.params.hedge_slippage_bps,
+                        rescue_tol,
+                        RescueContext {
+                            step_a,
+                            step_b,
+                            min_notional_a: min_ntl_a,
+                            min_notional_b: min_ntl_b,
+                            leverage_a: target_lev_a,
+                            leverage_b: target_lev_b,
+                            last_trade_ts_ms: 0,
+                            grace_ms: 0,
+                            is_open_trade: false,
+                            fee_bps_a: live_fee_a,
+                            fee_bps_b: live_fee_b,
+                            book_a: Some((*book_a).clone()),
+                            book_b: Some((*book_b).clone()),
+                        },
+                    )
+                    .await;
+                match rescue_res.action {
+                    RescueAction::AlreadyMatched => {
+                        // REST two-shot confirmed hedged (e.g. transient WS flash-0); no alert.
+                    }
+                    RescueAction::Failed => {
+                        pause_strategy_for_rescue_failure(&ctx, now_ms(), rescue_res.detail);
+                        break;
+                    }
+                    _ => {
+                        let _ = ctx.events_tx.send(StrategyEvent::Alert {
+                            strategy_id: ctx.id.clone(),
+                            level: "warn".to_string(),
+                            message: format!(
+                                "持仓巡检救援完成（{imbalance_kind}）：{}",
+                                rescue_res.detail
+                            ),
+                            ts: now_ms(),
+                        });
+                        update_runtime_phase(
+                            &ctx,
+                            now_ms(),
+                            "watching",
+                            Some(rescue_res.detail),
+                            None,
+                        );
+                        continue;
+                    }
+                }
+            }
+        }
+
         // Full multi-level marginal-profit depth-walking signal evaluation.
         let sig_opt = signal_engine.evaluate_with_books(
             &book_a,
@@ -946,9 +1045,9 @@ pub(crate) async fn run_spread_loop(ctx: SpreadLoopCtx) {
             continue;
         }
 
-        // Pre-trade account & 账户 WS health check.
+        // Pre-trade account & 账户 WS health check (strict for opens/adds; closes bypass WS/snapshot gate).
         if let Err(reason) =
-            check_account_health(&ctx.accounts, &ctx.orders, &leg_a, &leg_b, true)
+            check_account_health(&ctx.accounts, &ctx.orders, &leg_a, &leg_b, !sig.is_close)
         {
             update_runtime_phase(
                 &ctx,
@@ -958,6 +1057,30 @@ pub(crate) async fn run_spread_loop(ctx: SpreadLoopCtx) {
                 Some(reason),
             );
             continue;
+        }
+
+        // Pre-open dual-leg available margin sufficiency check (closes strictly bypass).
+        if !sig.is_close {
+            let avail_a = ctx
+                .accounts
+                .get_live(&leg_a.account_id)
+                .and_then(|l| l.available_usd);
+            let avail_b = ctx
+                .accounts
+                .get_live(&leg_b.account_id)
+                .and_then(|l| l.available_usd);
+            if let Err(reason) = check_open_margin_sufficiency(
+                avail_a,
+                avail_b,
+                sig.qty_a.max(sig.qty_b),
+                sig.ref_px_a,
+                sig.ref_px_b,
+                target_lev_a,
+                target_lev_b,
+            ) {
+                update_runtime_phase(&ctx, now, "paused_guard", Some(reason), None);
+                continue;
+            }
         }
 
         // 60s opening rate guard (reserves 15% for reduce_only & rescue).
@@ -1505,6 +1628,86 @@ fn update_runtime_phase(
     }
 }
 
+/// Pure passive imbalance detector executed while holding positions before signal evaluation.
+///
+/// Returns:
+/// - `Some("single_leg_naked")` when only one leg holds a position (`> POS_EPS`);
+/// - `Some("same_direction_double")` when both legs hold positions in the same direction;
+/// - `Some("imbalanced_exposure")` when opposite-direction legs have net excess `> max(step_a, step_b, 1e-6)`
+///   AND excess notional on the heavy leg is `>= heavy_min_ntl` (avoids fighting `CarryMicroImbalance`);
+/// - `None` when both flat, balanced, or intentionally carrying sub-min-notional micro-imbalance.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn detect_holding_imbalance(
+    pos_a: f64,
+    pos_b: f64,
+    step_a: f64,
+    step_b: f64,
+    min_ntl_a: f64,
+    min_ntl_b: f64,
+    ref_px_a: f64,
+    ref_px_b: f64,
+) -> Option<&'static str> {
+    let a_nz = pos_a.abs() > POS_EPS;
+    let b_nz = pos_b.abs() > POS_EPS;
+    if !a_nz && !b_nz {
+        return None;
+    }
+    if a_nz != b_nz {
+        return Some("single_leg_naked");
+    }
+    if pos_a * pos_b > 0.0 {
+        return Some("same_direction_double");
+    }
+    let tol = step_a.max(step_b).max(1e-6);
+    let excess = (pos_a + pos_b).abs();
+    if excess <= tol {
+        return None;
+    }
+    let (heavy_px, heavy_min_ntl) = if pos_a.abs() >= pos_b.abs() {
+        (ref_px_a, min_ntl_a)
+    } else {
+        (ref_px_b, min_ntl_b)
+    };
+    if heavy_min_ntl > 0.0 && excess * heavy_px.max(0.0) + 1e-9 < heavy_min_ntl {
+        return None;
+    }
+    Some("imbalanced_exposure")
+}
+
+/// Pre-open dual-leg available margin sufficiency check with 5% fee/slippage safety headroom.
+/// Must ONLY be called when `!sig.is_close`; closing orders strictly bypass this check.
+pub(crate) fn check_open_margin_sufficiency(
+    avail_a: Option<f64>,
+    avail_b: Option<f64>,
+    qty: f64,
+    price_a: f64,
+    price_b: f64,
+    lev_a: f64,
+    lev_b: f64,
+) -> Result<(), String> {
+    let req_a = (qty.max(0.0) * price_a.max(0.0)) / lev_a.max(1.0) * 1.05;
+    let req_b = (qty.max(0.0) * price_b.max(0.0)) / lev_b.max(1.0) * 1.05;
+    let Some(a) = avail_a.filter(|v| v.is_finite()) else {
+        return Err("A 腿可用保证金未知，暂不开仓".to_string());
+    };
+    if a + 1e-9 < req_a {
+        return Err(format!(
+            "A 腿可用保证金不足（可用 {:.2} USD < 需 {:.2} USD），暂不开仓",
+            a, req_a
+        ));
+    }
+    let Some(b) = avail_b.filter(|v| v.is_finite()) else {
+        return Err("B 腿可用保证金未知，暂不开仓".to_string());
+    };
+    if b + 1e-9 < req_b {
+        return Err(format!(
+            "B 腿可用保证金不足（可用 {:.2} USD < 需 {:.2} USD），暂不开仓",
+            b, req_b
+        ));
+    }
+    Ok(())
+}
+
 /// Compute safe isolated-margin top-up (USD) for `isolated_margin_only` venues (e.g. Entropy)
 /// after an open/add fill, keeping enough free balance reserved for remaining add-ons plus
 /// a minimum safety buffer (`reserve_usd`). Returns `0.0` if `< 1.0` or non-finite.
@@ -1761,5 +1964,35 @@ mod tests {
         // Non-finite inputs => 0.0.
         assert_eq!(isolated_margin_top_up_usd(f64::NAN, 0.0, 500.0, 5.0, 2.0), 0.0);
         assert_eq!(isolated_margin_top_up_usd(100.0, f64::INFINITY, 500.0, 5.0, 2.0), 0.0);
+    }
+
+    #[test]
+    fn detect_holding_imbalance_covers_all_exposure_states() {
+        // Both flat -> None
+        assert_eq!(detect_holding_imbalance(0.0, 0.0, 0.001, 0.001, 10.0, 10.0, 100.0, 100.0), None);
+        // Balanced hedge -> None
+        assert_eq!(detect_holding_imbalance(1.0, -1.0, 0.001, 0.001, 10.0, 10.0, 100.0, 100.0), None);
+        // Micro-imbalance below heavy min_notional (0.05 * 100 = 5 < 10) -> None (don't fight CarryMicroImbalance)
+        assert_eq!(detect_holding_imbalance(1.05, -1.0, 0.001, 0.001, 10.0, 10.0, 100.0, 100.0), None);
+        // Single-leg naked -> single_leg_naked
+        assert_eq!(detect_holding_imbalance(0.5, 0.0, 0.001, 0.001, 10.0, 10.0, 100.0, 100.0), Some("single_leg_naked"));
+        assert_eq!(detect_holding_imbalance(0.0, -0.01, 0.001, 0.001, 10.0, 10.0, 100.0, 100.0), Some("single_leg_naked"));
+        // Same-direction double exposure -> same_direction_double
+        assert_eq!(detect_holding_imbalance(0.5, 0.5, 0.001, 0.001, 10.0, 10.0, 100.0, 100.0), Some("same_direction_double"));
+        assert_eq!(detect_holding_imbalance(-0.5, -0.2, 0.001, 0.001, 10.0, 10.0, 100.0, 100.0), Some("same_direction_double"));
+        // Opposite-direction excess >= min_notional (0.2 * 100 = 20 >= 10) -> imbalanced_exposure
+        assert_eq!(detect_holding_imbalance(1.2, -1.0, 0.001, 0.001, 10.0, 10.0, 100.0, 100.0), Some("imbalanced_exposure"));
+    }
+
+    #[test]
+    fn check_open_margin_sufficiency_enforces_both_legs_with_headroom() {
+        // Required per leg: (1.0 * 1000) / 10 * 1.05 = 105.0
+        assert!(check_open_margin_sufficiency(Some(110.0), Some(110.0), 1.0, 1000.0, 1000.0, 10.0, 10.0).is_ok());
+        // Leg A insufficient
+        let e1 = check_open_margin_sufficiency(Some(100.0), Some(200.0), 1.0, 1000.0, 1000.0, 10.0, 10.0).unwrap_err();
+        assert!(e1.contains("A 腿可用保证金不足"));
+        // Leg B unknown (None)
+        let e2 = check_open_margin_sufficiency(Some(200.0), None, 1.0, 1000.0, 1000.0, 10.0, 10.0).unwrap_err();
+        assert!(e2.contains("B 腿可用保证金未知"));
     }
 }

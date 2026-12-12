@@ -62,10 +62,23 @@ pub fn check_account_health(
         if accounts.get_venue(&leg.account_id).is_none() {
             return Err(format!("{label}（{venue}）账户未连接"));
         }
-        if require_healthy_ws && accounts.is_ws_degraded(&leg.account_id) {
-            return Err(format!(
-                "{label}（{venue}）账户 WS 已降级，暂停开仓等待恢复"
-            ));
+        if require_healthy_ws {
+            let Some(live) = accounts.get_live(&leg.account_id) else {
+                return Err(format!(
+                    "{label}（{venue}）账户首帧快照尚未就绪，暂不开仓"
+                ));
+            };
+            if matches!(live.status.as_str(), "error" | "disconnected") {
+                return Err(format!(
+                    "{label}（{venue}）账户状态异常（{}），暂不开仓",
+                    live.status
+                ));
+            }
+            if accounts.is_ws_degraded(&leg.account_id) {
+                return Err(format!(
+                    "{label}（{venue}）账户 WS 已降级，暂停开仓等待恢复"
+                ));
+            }
         }
         if orders.has_unresolved_for(&leg.account_id, &leg.symbol) {
             return Err(format!(
@@ -142,5 +155,72 @@ mod tests {
         assert!(check_strategy_account_conflict(std::slice::from_ref(&s1), &s2_ok).is_ok());
         assert!(check_strategy_account_conflict(&[s1], &self_update).is_ok());
         assert!(check_strategy_account_conflict(&[], &same_leg).is_err());
+    }
+
+    struct GuardStubVenue(&'static str);
+
+    #[async_trait::async_trait]
+    impl deun_core::PrivateVenue for GuardStubVenue {
+        fn id(&self) -> &str { self.0 }
+        fn name(&self) -> &str { self.0 }
+        async fn connect(&self) -> deun_core::VenueResult<()> { Ok(()) }
+        async fn disconnect(&self) -> deun_core::VenueResult<()> { Ok(()) }
+        async fn get_open_orders(&self, _: &str) -> deun_core::VenueResult<Vec<deun_core::Order>> { Ok(vec![]) }
+        async fn place_order(&self, _: deun_core::OrderRequest) -> deun_core::VenueResult<deun_core::Order> {
+            Err(deun_core::VenueError::Unsupported("stub"))
+        }
+        async fn cancel_order(&self, _: &str, _: &str, _: &str) -> deun_core::VenueResult<()> { Ok(()) }
+        async fn query_order_by_cloid(&self, _: &str, _: &str) -> deun_core::VenueResult<deun_core::OrderInfo> {
+            Err(deun_core::VenueError::Unsupported("stub"))
+        }
+        async fn query_order_by_oid(&self, _: &str, _: u64) -> deun_core::VenueResult<deun_core::OrderInfo> {
+            Err(deun_core::VenueError::Unsupported("stub"))
+        }
+        async fn query_fills(&self, _: &str, _: &str) -> deun_core::VenueResult<Vec<deun_core::TradeInfo>> { Ok(vec![]) }
+    }
+
+    #[tokio::test]
+    async fn check_account_health_blocks_open_before_first_live_snapshot_and_allows_close() {
+        let (tx, _rx) = tokio::sync::broadcast::channel(16);
+        let orders = std::sync::Arc::new(OrderStore::new());
+        let accounts = std::sync::Arc::new(AccountManager::new(std::sync::Arc::clone(&orders), tx));
+        accounts
+            .register_venue("a1".into(), "hyperliquid".into(), std::sync::Arc::new(GuardStubVenue("hyperliquid")), false)
+            .await
+            .unwrap();
+        accounts
+            .register_venue("a2".into(), "lighter".into(), std::sync::Arc::new(GuardStubVenue("lighter")), false)
+            .await
+            .unwrap();
+        let leg_a = LegRef { account_id: "a1".into(), exchange_id: "hyperliquid".into(), symbol: "BTC".into() };
+        let leg_b = LegRef { account_id: "a2".into(), exchange_id: "lighter".into(), symbol: "BTC".into() };
+
+        // Before first snapshot: open blocked, close allowed.
+        let err = check_account_health(&accounts, &orders, &leg_a, &leg_b, true).unwrap_err();
+        assert!(err.contains("首帧快照尚未就绪"));
+        assert!(check_account_health(&accounts, &orders, &leg_a, &leg_b, false).is_ok());
+
+        // Deliver healthy snapshots for both accounts.
+        let ptx = accounts.private_event_tx();
+        for (aid, ex) in [("a1", "hyperliquid"), ("a2", "lighter")] {
+            let _ = ptx.send(deun_core::PrivateEvent::AccountUpdated(deun_core::AccountLive {
+                account_id: aid.into(),
+                adapter_id: ex.into(),
+                wallet_key: None,
+                status: "connected".into(),
+                latency_ms: Some(10),
+                equity_usd: 1000.0,
+                available_usd: Some(800.0),
+                pnl_usd: Some(0.0),
+                currency: "USDC".into(),
+                positions: vec![],
+                error: None,
+                source: "ws".into(),
+                degraded: false,
+                ts: 1000,
+            }));
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        assert!(check_account_health(&accounts, &orders, &leg_a, &leg_b, true).is_ok());
     }
 }

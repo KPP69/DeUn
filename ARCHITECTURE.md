@@ -42,7 +42,7 @@
 
 1. **公共行情与零拷贝事件流**：`MarketCatalog` 启动从 SQLite 回填并后台异步刷新；`RealtimeEngine` 按 `ui ∪ pinned` 聚合订阅并维持每交易所单条多路复用 WS；每次盘口帧更新 `last_ws_frame_at` 并广播 `MarketEvent::OrderBookUpdated`，策略与 UI 分别通过 `get_book_arc` / `subscribe_events` 消费，通过 `effective_book_ts = max(book.ts, last_ws_frame_at)` 防止安静标的误判过期。
 2. **下单、双轨异步结清与对账流**：手动交易与策略下单统一经 `ExecutionEngine::place_order` -> `Decimal` 精度对齐 -> `cloid` 防重 -> 交易所下单。对 Lighter / RH Lighter / Arcus / Ondo Perps 等异步回包非终态订单，并发调用 `ReconcileEngine::wait_order_settled`（WS `OrderUpdated` 与主动 REST 查单并行赛跑，超时转 `Unresolved` 绝不静默标为 `Canceled`）。
-3. **事件驱动策略调度与轮次排他锁**：`AppState::init` 同步装载配置与账户费率缓存但不 spawn；Tauri `.setup()` 就绪后调用 `start_enabled_strategies()`。每策略派生 1s 独立零拷贝 BBO 采样协程 + 事件驱动主循环，并持有独立 `tokio::sync::Mutex<()>` 轮次锁，双腿并发发单、异步结清、稳态持仓核验与双分支最小损失救援全程持锁；停止/删除/紧急全停/一键平仓/应用退出通过 `AtomicBool + Notify` 协作通知并等待持锁排空（上限 3s，绝不 `abort()`，绝不自动撤单/平仓）。
+3. **事件驱动策略调度与轮次排他锁**：`AppState::init` 同步装载配置与账户费率缓存但不 spawn；Tauri `.setup()` 就绪后调用 `start_enabled_strategies()`。每策略派生 1s 独立零拷贝 BBO 采样协程 + 事件驱动主循环，并持有独立 `tokio::sync::Mutex<()>` 轮次锁，被动持仓失衡巡检、开仓前首帧/保证金守卫、双腿并发发单、异步结清、稳态持仓核验与三分支救援（含同向双倍敞口双腿全平）全程持锁；停止/删除/紧急全停/一键平仓/应用退出通过 `AtomicBool + Notify` 协作通知并等待持锁排空（上限 3s，绝不 `abort()`，绝不自动撤单/平仓）。
 4. **代理热切换流**：`set_proxy` 写入 `proxy.json` -> 立即调用 `deun_venues::transport::reset_http_client()` 重建共享 HTTP 客户端 -> 后台并发触发 `realtime.reconnect_all()` 与 `accounts.reconnect_all_accounts()`，完成零撤单热切换。
 
 ## 3. `PremiumStore` / `RoundStore` 依赖反转与账户费率单一数据源

@@ -389,4 +389,70 @@ mod tests {
         b.maybe_reset(Duration::from_secs(60));
         assert_eq!(b.current_base_ms(), 500);
     }
+
+    struct HangingSink {
+        hang_ready: bool,
+        hang_flush: bool,
+        hang_close: bool,
+    }
+
+    impl Sink<String> for HangingSink {
+        type Error = &'static str;
+
+        fn poll_ready(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), Self::Error>> {
+            if self.hang_ready {
+                std::task::Poll::Pending
+            } else {
+                std::task::Poll::Ready(Ok(()))
+            }
+        }
+
+        fn start_send(self: std::pin::Pin<&mut Self>, _item: String) -> Result<(), Self::Error> {
+            Ok(())
+        }
+
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), Self::Error>> {
+            if self.hang_flush {
+                std::task::Poll::Pending
+            } else {
+                std::task::Poll::Ready(Ok(()))
+            }
+        }
+
+        fn poll_close(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), Self::Error>> {
+            if self.hang_close {
+                std::task::Poll::Pending
+            } else {
+                std::task::Poll::Ready(Ok(()))
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn ws_send_and_close_timeout_never_hang_on_pending_sink() {
+        let mut s_ready = HangingSink { hang_ready: true, hang_flush: false, hang_close: false };
+        let err1 = ws_send_with_timeout(&mut s_ready, "hi".into(), Duration::from_millis(25))
+            .await
+            .unwrap_err();
+        assert!(err1.contains("超时"), "unexpected err: {err1}");
+
+        let mut s_flush = HangingSink { hang_ready: false, hang_flush: true, hang_close: false };
+        let err2 = ws_send_with_timeout(&mut s_flush, "hi".into(), Duration::from_millis(25))
+            .await
+            .unwrap_err();
+        assert!(err2.contains("超时"), "unexpected err: {err2}");
+
+        let mut s_close = HangingSink { hang_ready: false, hang_flush: false, hang_close: true };
+        let res_close = tokio::time::timeout(Duration::from_millis(25), s_close.close()).await;
+        assert!(res_close.is_err(), "close must time out on hanging poll_close");
+    }
 }

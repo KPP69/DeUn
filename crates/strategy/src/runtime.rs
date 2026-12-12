@@ -850,6 +850,27 @@ mod tests {
             .register_venue("acc-b".into(), "ex-b".into(), vb0, false)
             .await
             .unwrap();
+        for (aid, ex) in [("acc-a", "ex-a"), ("acc-b", "ex-b")] {
+            let _ = accounts.private_event_tx().send(deun_core::PrivateEvent::AccountUpdated(
+                deun_core::AccountLive {
+                    account_id: aid.into(),
+                    adapter_id: ex.into(),
+                    wallet_key: None,
+                    status: "connected".into(),
+                    latency_ms: Some(10),
+                    equity_usd: 10_000.0,
+                    available_usd: Some(10_000.0),
+                    pnl_usd: Some(0.0),
+                    currency: "USDC".into(),
+                    positions: vec![],
+                    error: None,
+                    source: "ws".into(),
+                    degraded: false,
+                    ts: now,
+                },
+            ));
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
         let reconcile = Arc::new(ReconcileEngine::new(
             Arc::clone(&accounts),
             Arc::clone(&orders),
@@ -933,6 +954,27 @@ mod tests {
             .register_venue("acc-b".into(), "ex-b".into(), vb1, false)
             .await
             .unwrap();
+        for (aid, ex) in [("acc-a", "ex-a"), ("acc-b", "ex-b")] {
+            let _ = accounts2.private_event_tx().send(deun_core::PrivateEvent::AccountUpdated(
+                deun_core::AccountLive {
+                    account_id: aid.into(),
+                    adapter_id: ex.into(),
+                    wallet_key: None,
+                    status: "connected".into(),
+                    latency_ms: Some(10),
+                    equity_usd: 10_000.0,
+                    available_usd: Some(10_000.0),
+                    pnl_usd: Some(0.0),
+                    currency: "USDC".into(),
+                    positions: vec![],
+                    error: None,
+                    source: "ws".into(),
+                    degraded: false,
+                    ts: now2,
+                },
+            ));
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
         let reconcile2 = Arc::new(ReconcileEngine::new(
             Arc::clone(&accounts2),
             Arc::clone(&orders2),
