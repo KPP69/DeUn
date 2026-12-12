@@ -4,16 +4,31 @@
 //! [`PrivateEvent`] stream, maintains live [`AccountLive`] snapshots, feeds
 //! WS order/fill pushes into [`OrderStore`], and broadcasts [`ExecutionEvent`]s.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, RwLock};
 
-use deun_core::{AccountLive, PrivateEvent, PrivateVenue, VenueError};
+use deun_core::{AccountLive, LivePosition, PrivateEvent, PrivateVenue, VenueError};
+use deun_venues::common::now_ms;
 use deun_venues::PrivateVenueConfig;
 use tokio::sync::{broadcast, mpsc};
 use tokio::task::JoinHandle;
 
 use crate::orders::OrderStore;
 use crate::{ExecutionEvent, ExecutionEventTx};
+
+struct ConnectingGuard {
+    set: Arc<Mutex<HashSet<String>>>,
+    account_id: String,
+}
+
+impl Drop for ConnectingGuard {
+    fn drop(&mut self) {
+        self.set
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.account_id);
+    }
+}
 
 struct AccountSlot {
     exchange_id: String,
@@ -36,6 +51,12 @@ pub struct AccountManager {
     reconnect_specs: RwLock<HashMap<String, (String, serde_json::Value)>>,
     /// Single source of truth for per-account `(maker_fee_pct, taker_fee_pct)` in memory.
     fee_rates: RwLock<HashMap<String, (f64, f64)>>,
+    /// Per-account lifecycle mutex serializing connect / disconnect / reconnect.
+    lifecycle_locks: RwLock<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// Accounts currently in the middle of a `connect_account` call (re-entrancy guard).
+    connecting: Arc<Mutex<HashSet<String>>>,
+    /// Cumulative filled quantity already applied locally per `(account_id, order_key)`.
+    applied_cum_fill: RwLock<HashMap<(String, String), f64>>,
 }
 
 impl AccountManager {
@@ -67,6 +88,9 @@ impl AccountManager {
             leverage_cache: RwLock::new(HashMap::new()),
             reconnect_specs: RwLock::new(HashMap::new()),
             fee_rates: RwLock::new(HashMap::new()),
+            lifecycle_locks: RwLock::new(HashMap::new()),
+            connecting: Arc::new(Mutex::new(HashSet::new())),
+            applied_cum_fill: RwLock::new(HashMap::new()),
         }
     }
 
@@ -136,6 +160,26 @@ impl AccountManager {
         Arc::clone(&self.orders)
     }
 
+    fn lifecycle_lock(&self, account_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+        if let Some(lock) = self
+            .lifecycle_locks
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(account_id)
+            .cloned()
+        {
+            return lock;
+        }
+        let mut g = self
+            .lifecycle_locks
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        Arc::clone(
+            g.entry(account_id.to_string())
+                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
+        )
+    }
+
     /// Build, connect, and start the private sync loop for an account using the venue registry.
     pub async fn connect_account(
         &self,
@@ -143,12 +187,25 @@ impl AccountManager {
         exchange_id: String,
         creds: &serde_json::Value,
     ) -> Result<(), String> {
+        {
+            let mut connecting = self.connecting.lock().unwrap_or_else(|e| e.into_inner());
+            if !connecting.insert(account_id.clone()) {
+                return Err("该账户正在连接中，请稍候".to_string());
+            }
+        }
+        let _conn_guard = ConnectingGuard {
+            set: Arc::clone(&self.connecting),
+            account_id: account_id.clone(),
+        };
+        let lock = self.lifecycle_lock(&account_id);
+        let _life_guard = lock.lock().await;
+
         let cfg = PrivateVenueConfig {
             account_id: account_id.clone(),
             events_tx: self.private_tx.clone(),
         };
         let venue = deun_venues::build_private_venue(&exchange_id, creds, cfg)?;
-        self.register_venue(account_id.clone(), exchange_id.clone(), venue, true)
+        self.register_venue_locked(account_id.clone(), exchange_id.clone(), venue, true)
             .await?;
         self.reconnect_specs
             .write()
@@ -159,6 +216,19 @@ impl AccountManager {
 
     /// Register a pre-constructed [`PrivateVenue`] (used by [`Self::connect_account`] and unit tests).
     pub async fn register_venue(
+        &self,
+        account_id: String,
+        exchange_id: String,
+        venue: Arc<dyn PrivateVenue>,
+        spawn_run_loop: bool,
+    ) -> Result<(), String> {
+        let lock = self.lifecycle_lock(&account_id);
+        let _life_guard = lock.lock().await;
+        self.register_venue_locked(account_id, exchange_id, venue, spawn_run_loop)
+            .await
+    }
+
+    async fn register_venue_locked(
         &self,
         account_id: String,
         exchange_id: String,
@@ -177,7 +247,7 @@ impl AccountManager {
         }
 
         // Disconnect any previous instance for the same account_id first.
-        self.disconnect_account(&account_id).await;
+        self.disconnect_account_locked(&account_id).await;
 
         venue.connect().await.map_err(|e| e.to_string())?;
 
@@ -205,7 +275,17 @@ impl AccountManager {
 
     /// Disconnect one account and stop its background sync loop.
     pub async fn disconnect_account(&self, account_id: &str) {
+        let lock = self.lifecycle_lock(account_id);
+        let _life_guard = lock.lock().await;
+        self.disconnect_account_locked(account_id).await;
+    }
+
+    async fn disconnect_account_locked(&self, account_id: &str) {
         self.leverage_cache
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|(acc, _), _| acc != account_id);
+        self.applied_cum_fill
             .write()
             .unwrap_or_else(|e| e.into_inner())
             .retain(|(acc, _), _| acc != account_id);
@@ -395,6 +475,137 @@ impl AccountManager {
             .sum()
     }
 
+    /// Immediately apply a synchronous order fill delta to the local live position
+    /// cache before WS/REST snapshots arrive, deduplicated by cumulative filled qty
+    /// per `(account_id, order_key)`. Returns the applied positive delta quantity.
+    pub fn apply_immediate_fill_delta(
+        &self,
+        account_id: &str,
+        order_key: &str,
+        symbol: &str,
+        side: &str,
+        cum_filled_qty: f64,
+        fill_price: f64,
+    ) -> f64 {
+        if !cum_filled_qty.is_finite() || cum_filled_qty <= 0.0 || order_key.is_empty() {
+            return 0.0;
+        }
+        let delta = {
+            let mut map = self
+                .applied_cum_fill
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            if map.len() > 2048 {
+                map.clear();
+            }
+            let key = (account_id.to_string(), order_key.to_string());
+            let prev = map.get(&key).copied().unwrap_or(0.0);
+            let d = (cum_filled_qty - prev).max(0.0);
+            if d <= 1e-12 {
+                return 0.0;
+            }
+            map.insert(key, cum_filled_qty);
+            d
+        };
+
+        let signed_delta =
+            if side.eq_ignore_ascii_case("sell") || side.eq_ignore_ascii_case("short") {
+                -delta
+            } else {
+                delta
+            };
+        let valid_px = if fill_price.is_finite() && fill_price > 0.0 {
+            Some(fill_price)
+        } else {
+            None
+        };
+
+        let updated_live = {
+            let mut g = self.slots.write().unwrap_or_else(|e| e.into_inner());
+            let Some(slot) = g.get_mut(account_id) else {
+                return delta;
+            };
+            let adapter_id = slot.exchange_id.clone();
+            let live = slot.live.get_or_insert_with(|| AccountLive {
+                account_id: account_id.to_string(),
+                adapter_id,
+                wallet_key: None,
+                status: "connected".to_string(),
+                latency_ms: None,
+                equity_usd: 0.0,
+                available_usd: None,
+                pnl_usd: None,
+                currency: "USDC".to_string(),
+                positions: Vec::new(),
+                error: None,
+                source: "rest".to_string(),
+                degraded: false,
+                ts: now_ms(),
+            });
+
+            let mut cur_signed = 0.0f64;
+            let mut prev_entry = 0.0f64;
+            let mut prev_mark = 0.0f64;
+            for p in live.positions.iter().filter(|p| p.symbol == symbol) {
+                let q = p.qty.abs();
+                if p.side.eq_ignore_ascii_case("sell") || p.side.eq_ignore_ascii_case("short") {
+                    cur_signed -= q;
+                } else {
+                    cur_signed += q;
+                }
+                if p.entry_price.is_finite() && p.entry_price > 0.0 {
+                    prev_entry = p.entry_price;
+                }
+                if p.mark_price.is_finite() && p.mark_price > 0.0 {
+                    prev_mark = p.mark_price;
+                }
+            }
+            live.positions.retain(|p| p.symbol != symbol);
+
+            let new_signed = cur_signed + signed_delta;
+            if new_signed.abs() > 1e-12 {
+                let new_entry = if cur_signed * signed_delta > 0.0 {
+                    if let Some(px) = valid_px
+                        && prev_entry > 0.0
+                    {
+                        (cur_signed.abs() * prev_entry + delta * px) / new_signed.abs()
+                    } else {
+                        valid_px.unwrap_or(prev_entry)
+                    }
+                } else if cur_signed.abs() <= 1e-12 || cur_signed * new_signed < 0.0 {
+                    valid_px.unwrap_or(prev_entry)
+                } else {
+                    prev_entry
+                };
+                live.positions.push(LivePosition {
+                    symbol: symbol.to_string(),
+                    side: if new_signed > 0.0 {
+                        "long".to_string()
+                    } else {
+                        "short".to_string()
+                    },
+                    qty: new_signed.abs(),
+                    entry_price: new_entry,
+                    mark_price: if prev_mark > 0.0 {
+                        prev_mark
+                    } else {
+                        valid_px.unwrap_or(new_entry)
+                    },
+                    unrealized_pnl: 0.0,
+                });
+            }
+            live.ts = now_ms();
+            Some(live.clone())
+        };
+
+        if let Some(live) = updated_live {
+            let _ = self
+                .events_tx
+                .send(ExecutionEvent::AccountLiveUpdated(Box::new(live)));
+        }
+        delta
+    }
+
     /// Connected account ids in deterministic order.
     pub fn connected_account_ids(&self) -> Vec<String> {
         let g = self.slots.read().unwrap_or_else(|e| e.into_inner());
@@ -533,5 +744,89 @@ mod tests {
 
         accounts.remove_account_fees("acc-1");
         assert_eq!(accounts.lookup_account_taker_fee_bps("acc-1"), None);
+    }
+
+
+    struct DummyVenue(String);
+
+    impl DummyVenue {
+        fn new(id: &str) -> Self {
+            Self(id.to_string())
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl PrivateVenue for DummyVenue {
+        fn id(&self) -> &str { &self.0 }
+        fn name(&self) -> &str { &self.0 }
+        async fn connect(&self) -> deun_core::VenueResult<()> { Ok(()) }
+        async fn disconnect(&self) -> deun_core::VenueResult<()> { Ok(()) }
+        async fn get_open_orders(&self, _: &str) -> deun_core::VenueResult<Vec<deun_core::Order>> { Ok(vec![]) }
+        async fn place_order(&self, _: deun_core::OrderRequest) -> deun_core::VenueResult<deun_core::Order> {
+            Err(VenueError::Unsupported("dummy"))
+        }
+        async fn cancel_order(&self, _: &str, _: &str, _: &str) -> deun_core::VenueResult<()> { Ok(()) }
+        async fn query_order_by_cloid(&self, _: &str, _: &str) -> deun_core::VenueResult<deun_core::OrderInfo> {
+            Err(VenueError::Unsupported("dummy"))
+        }
+        async fn query_order_by_oid(&self, _: &str, _: u64) -> deun_core::VenueResult<deun_core::OrderInfo> {
+            Err(VenueError::Unsupported("dummy"))
+        }
+        async fn query_fills(&self, _: &str, _: &str) -> deun_core::VenueResult<Vec<deun_core::TradeInfo>> { Ok(vec![]) }
+    }
+
+    #[tokio::test]
+    async fn apply_immediate_fill_delta_updates_position_and_is_idempotent() {
+        let (tx, _rx) = broadcast::channel(16);
+        let orders = Arc::new(OrderStore::new());
+        let mgr = AccountManager::new(orders, tx);
+        let venue = Arc::new(DummyVenue::new("hyperliquid"));
+        mgr.register_venue("acc-1".into(), "hyperliquid".into(), venue, false)
+            .await
+            .unwrap();
+
+        let d1 = mgr.apply_immediate_fill_delta("acc-1", "oid-1", "BTC", "buy", 0.5, 90000.0);
+        assert!((d1 - 0.5).abs() < 1e-12);
+        assert!((mgr.position_qty("acc-1", "BTC") - 0.5).abs() < 1e-12);
+
+        // Duplicate cumulative qty -> 0 delta (idempotent).
+        let d_dup = mgr.apply_immediate_fill_delta("acc-1", "oid-1", "BTC", "buy", 0.5, 90000.0);
+        assert_eq!(d_dup, 0.0);
+        assert!((mgr.position_qty("acc-1", "BTC") - 0.5).abs() < 1e-12);
+
+        // Partial increase to 0.8 -> +0.3 delta.
+        let d2 = mgr.apply_immediate_fill_delta("acc-1", "oid-1", "BTC", "buy", 0.8, 91000.0);
+        assert!((d2 - 0.3).abs() < 1e-12);
+        assert!((mgr.position_qty("acc-1", "BTC") - 0.8).abs() < 1e-12);
+
+        // Sell 0.8 -> flat.
+        let d3 = mgr.apply_immediate_fill_delta("acc-1", "oid-2", "BTC", "sell", 0.8, 91000.0);
+        assert!((d3 - 0.8).abs() < 1e-12);
+        assert_eq!(mgr.position_qty("acc-1", "BTC"), 0.0);
+    }
+
+    #[tokio::test]
+    async fn concurrent_register_and_disconnect_never_leaks_multiple_slots() {
+        let (tx, _rx) = broadcast::channel(16);
+        let orders = Arc::new(OrderStore::new());
+        let mgr = Arc::new(AccountManager::new(orders, tx));
+
+        let mut handles = Vec::new();
+        for i in 0..8 {
+            let m = Arc::clone(&mgr);
+            handles.push(tokio::spawn(async move {
+                let v = Arc::new(DummyVenue::new("hyperliquid"));
+                let _ = m
+                    .register_venue("acc-race".into(), "hyperliquid".into(), v, false)
+                    .await;
+                if i % 3 == 0 {
+                    m.disconnect_account("acc-race").await;
+                }
+            }));
+        }
+        for h in handles {
+            h.await.unwrap();
+        }
+        assert!(mgr.connected_account_ids().len() <= 1);
     }
 }

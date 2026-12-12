@@ -139,9 +139,8 @@ pub fn create_account(
     Ok(view)
 }
 
-#[tauri::command]
-pub fn update_account(
-    state: State<'_, Arc<AppState>>,
+pub(crate) async fn update_account_inner(
+    state: &AppState,
     id: String,
     label: String,
     exchange_id: String,
@@ -151,6 +150,10 @@ pub fn update_account(
 ) -> Result<AccountView, String> {
     let venue = deun_venues::find_public_venue(&exchange_id)
         .ok_or_else(|| format!("未知交易所：{exchange_id}"))?;
+    let has_new_creds = credentials
+        .as_ref()
+        .and_then(|v| v.as_object())
+        .is_some_and(|m| !m.is_empty());
     let masked = if let Some(ref creds) = credentials {
         let creds_map = creds
             .as_object()
@@ -172,8 +175,48 @@ pub fn update_account(
     state
         .accounts
         .set_account_fees(&view.id, view.maker_fee_pct, view.taker_fee_pct);
-    state.push_log("info", "账户", format!("已更新账户：{} · {}", venue_display_name(&view.exchange_id), view.label));
+
+    if has_new_creds && state.accounts.get_venue(&id).is_some() {
+        state.accounts.disconnect_account(&id).await;
+        state.push_log(
+            "info",
+            "账户",
+            format!(
+                "密钥已更新，已断开旧连接，请重新连接生效：{} · {}",
+                venue_display_name(&view.exchange_id),
+                view.label
+            ),
+        );
+    } else {
+        state.push_log(
+            "info",
+            "账户",
+            format!("已更新账户：{} · {}", venue_display_name(&view.exchange_id), view.label),
+        );
+    }
     Ok(view)
+}
+
+#[tauri::command]
+pub async fn update_account(
+    state: State<'_, Arc<AppState>>,
+    id: String,
+    label: String,
+    exchange_id: String,
+    credentials: Option<serde_json::Value>,
+    maker_fee_pct: Option<f64>,
+    taker_fee_pct: Option<f64>,
+) -> Result<AccountView, String> {
+    update_account_inner(
+        state.inner(),
+        id,
+        label,
+        exchange_id,
+        credentials,
+        maker_fee_pct,
+        taker_fee_pct,
+    )
+    .await
 }
 
 #[tauri::command]
@@ -233,4 +276,128 @@ pub async fn disconnect_account(state: State<'_, Arc<AppState>>, id: String) -> 
 #[tauri::command]
 pub fn list_account_live(state: State<'_, Arc<AppState>>) -> Vec<AccountLive> {
     state.accounts.all_live()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use async_trait::async_trait;
+    use deun_core::{Order, OrderInfo, OrderRequest, PrivateVenue, TradeInfo, VenueError, VenueResult};
+
+    struct StubVenue;
+
+    #[async_trait]
+    impl PrivateVenue for StubVenue {
+        fn id(&self) -> &str {
+            "hyperliquid"
+        }
+        fn name(&self) -> &str {
+            "Hyperliquid"
+        }
+        async fn connect(&self) -> VenueResult<()> {
+            Ok(())
+        }
+        async fn disconnect(&self) -> VenueResult<()> {
+            Ok(())
+        }
+        async fn get_open_orders(&self, _account_id: &str) -> VenueResult<Vec<Order>> {
+            Ok(vec![])
+        }
+        async fn place_order(&self, _req: OrderRequest) -> VenueResult<Order> {
+            Err(VenueError::Unsupported("stub"))
+        }
+        async fn cancel_order(&self, _account_id: &str, _oid: &str, _sym: &str) -> VenueResult<()> {
+            Ok(())
+        }
+        async fn query_order_by_cloid(&self, _a: &str, _c: &str) -> VenueResult<OrderInfo> {
+            Err(VenueError::Unsupported("stub"))
+        }
+        async fn query_order_by_oid(&self, _a: &str, _o: u64) -> VenueResult<OrderInfo> {
+            Err(VenueError::Unsupported("stub"))
+        }
+        async fn query_fills(&self, _a: &str, _c: &str) -> VenueResult<Vec<TradeInfo>> {
+            Ok(vec![])
+        }
+    }
+
+    #[tokio::test]
+    async fn update_account_credential_rotation_disconnects_only_on_valid_new_creds() {
+        let dir = std::env::temp_dir().join(format!(
+            "deun_acc_rot_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let state = AppState::init(dir.clone(), true).unwrap();
+        let valid_creds = serde_json::json!({
+            "wallet_address": "0x1111111111111111111111111111111111111111",
+            "agent_private_key": "0x2222222222222222222222222222222222222222222222222222222222222222"
+        });
+        let created = state
+            .storage
+            .create_account(
+                "acc-rot-1".into(),
+                "Main".into(),
+                "hyperliquid".into(),
+                "0x1111...1111".into(),
+                &valid_creds,
+                0.01,
+                0.04,
+            )
+            .unwrap();
+        state
+            .accounts
+            .register_venue(created.id.clone(), "hyperliquid".into(), Arc::new(StubVenue), false)
+            .await
+            .unwrap();
+
+        update_account_inner(
+            &state,
+            created.id.clone(),
+            "MainRenamed".into(),
+            "hyperliquid".into(),
+            None,
+            Some(0.02),
+            Some(0.05),
+        )
+        .await
+        .unwrap();
+        assert!(state.accounts.get_venue(&created.id).is_some());
+
+        let bad = serde_json::json!({"wallet_address": "not-an-address"});
+        assert!(
+            update_account_inner(
+                &state,
+                created.id.clone(),
+                "MainRenamed".into(),
+                "hyperliquid".into(),
+                Some(bad),
+                None,
+                None,
+            )
+            .await
+            .is_err()
+        );
+        assert!(state.accounts.get_venue(&created.id).is_some());
+
+        let rotated = serde_json::json!({
+            "wallet_address": "0x3333333333333333333333333333333333333333",
+            "agent_private_key": "0x4444444444444444444444444444444444444444444444444444444444444444"
+        });
+        update_account_inner(
+            &state,
+            created.id.clone(),
+            "MainRotated".into(),
+            "hyperliquid".into(),
+            Some(rotated),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(state.accounts.get_venue(&created.id).is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

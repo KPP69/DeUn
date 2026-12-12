@@ -13,6 +13,7 @@ pub mod market;
 pub mod order;
 pub mod precision;
 pub mod request;
+pub mod sanitize;
 pub mod symbol;
 pub mod venue;
 pub mod venue_capabilities;
@@ -27,6 +28,7 @@ pub use market::{
 };
 pub use order::{Order, OrderInfo, OrderStatus, TradeInfo};
 pub use request::{OrderRequest, PlaceOrderInput};
+pub use sanitize::{sanitize_error, strip_urls};
 pub use symbol::{normalize_base_symbol, venue_display_name};
 pub use venue::{PrivateVenue, PublicVenue, StreamPlan, VenueMeta};
 pub use venue_capabilities::{

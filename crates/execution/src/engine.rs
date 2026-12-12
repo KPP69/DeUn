@@ -57,6 +57,48 @@ impl ExecutionError {
     }
 }
 
+/// Default slippage protection buffer (bps) applied to market stop-loss (`tpsl = "sl"`) orders.
+pub const SL_SLIPPAGE_BPS: i64 = 300;
+
+/// Apply a 3% (`300 bps`) slippage protection buffer to market stop-loss orders
+/// when `price` is omitted or equals `trigger_px`. Never modifies TP or limit SL orders.
+pub(crate) fn apply_stop_loss_slippage_buffer(req: &mut OrderRequest, is_buy: bool) {
+    let Some(trigger_px) = req.trigger_px.filter(|v| v.is_finite() && *v > 0.0) else {
+        return;
+    };
+    if !req
+        .tpsl
+        .as_deref()
+        .is_some_and(|t| t.eq_ignore_ascii_case("sl"))
+    {
+        return;
+    }
+    let trigger_is_market = req.trigger_is_market.or(req.is_market).unwrap_or(true);
+    if !trigger_is_market {
+        return;
+    }
+    let needs_buffer = match req.price {
+        None => true,
+        Some(px) => (px - trigger_px).abs() <= 1e-9 * trigger_px,
+    };
+    if !needs_buffer {
+        return;
+    }
+    let trig_dec = to_decimal(trigger_px);
+    let num = Decimal::from(if is_buy {
+        10_000 + SL_SLIPPAGE_BPS
+    } else {
+        10_000 - SL_SLIPPAGE_BPS
+    });
+    let buffered = (trig_dec * num) / Decimal::from(10_000i64);
+    if let Some(px) = buffered.to_f64()
+        && px.is_finite()
+        && px > 0.0
+    {
+        req.price = Some(px);
+    }
+}
+
 /// RAII guard that releases a temporary cold-start order-book pin on drop.
 struct OrderPinGuard {
     realtime: Arc<RealtimeEngine>,
@@ -189,6 +231,17 @@ impl ExecutionEngine {
             req.exchange_id = ex;
         }
 
+        // 3b. Market stop-loss 3% slippage protection buffer before precision alignment.
+        apply_stop_loss_slippage_buffer(&mut req, is_buy);
+
+        // 3c. Cold-start MarketCatalog auto-load when the exchange has no cached rows yet.
+        if !req.exchange_id.is_empty()
+            && self.catalog.get_exact(&req.exchange_id, &req.symbol).is_none()
+            && !self.catalog.has_rows_for(&req.exchange_id)
+        {
+            let _ = self.catalog.ensure_exchange_loaded(&req.exchange_id).await;
+        }
+
         // 4. Decimal precision alignment via MarketCatalog.
         self.align_request_precision(&mut req, is_buy)?;
 
@@ -273,6 +326,47 @@ impl ExecutionEngine {
         match venue.place_order(req).await {
             Ok(wire_order) => {
                 let merged = self.orders.upsert_from_venue_order(&wire_order);
+                if wire_order.filled_quantity.is_finite() && wire_order.filled_quantity > 0.0 {
+                    let order_key = if !wire_order.order_id.is_empty() {
+                        wire_order.order_id.clone()
+                    } else {
+                        cloid.clone()
+                    };
+                    let fill_px = wire_order
+                        .average_fill_price
+                        .or(wire_order.price)
+                        .or(merged.average_fill_price)
+                        .or(merged.price)
+                        .unwrap_or(0.0);
+                    self.accounts.apply_immediate_fill_delta(
+                        &account_id,
+                        &order_key,
+                        &merged.symbol,
+                        &merged.side,
+                        wire_order.filled_quantity,
+                        fill_px,
+                    );
+                    let synthetic = deun_core::TradeInfo {
+                        trade_id: format!("local:{order_key}"),
+                        order_id: merged.order_id.clone(),
+                        client_order_id: merged.client_order_id.clone(),
+                        exchange_id: merged.exchange_id.clone(),
+                        account_id: account_id.clone(),
+                        symbol: merged.symbol.clone(),
+                        side: merged.side.clone(),
+                        price: fill_px,
+                        quantity: wire_order.filled_quantity,
+                        fee: None,
+                        fee_currency: None,
+                        timestamp: if wire_order.ts > 0 {
+                            wire_order.ts
+                        } else {
+                            now_ms()
+                        },
+                    };
+                    self.orders
+                        .record_synthetic_fill(&merged.client_order_id, synthetic);
+                }
                 let _ = self
                     .events_tx
                     .send(ExecutionEvent::OrderUpdated(Box::new(merged.clone())));
@@ -1208,5 +1302,55 @@ mod tests {
             "reduce_only order must never wait for cold-start book pin"
         );
         assert!(!realtime.is_wanted(&key));
+    }
+
+    #[test]
+    fn stop_loss_slippage_buffer_applies_only_to_market_sl() {
+        let mut long_sl = OrderRequest {
+            exchange_id: "hyperliquid".into(),
+            account_id: "acc-1".into(),
+            symbol: "BTC".into(),
+            side: "sell".into(),
+            order_type: "limit".into(),
+            quantity: 0.1,
+            price: None,
+            reduce_only: true,
+            client_order_id: None,
+            trigger_px: Some(89000.0),
+            tpsl: Some("sl".into()),
+            is_market: Some(true),
+            trigger_is_market: Some(true),
+        };
+        apply_stop_loss_slippage_buffer(&mut long_sl, false);
+        assert!((long_sl.price.unwrap() - 86330.0).abs() < 1e-6);
+
+        let mut short_sl = OrderRequest {
+            side: "buy".into(),
+            price: Some(1000.0),
+            trigger_px: Some(1000.0),
+            ..long_sl.clone()
+        };
+        apply_stop_loss_slippage_buffer(&mut short_sl, true);
+        assert!((short_sl.price.unwrap() - 1030.0).abs() < 1e-6);
+
+        // TP must remain untouched.
+        let mut tp = OrderRequest {
+            tpsl: Some("tp".into()),
+            price: Some(95000.0),
+            trigger_px: Some(95000.0),
+            ..long_sl.clone()
+        };
+        apply_stop_loss_slippage_buffer(&mut tp, false);
+        assert_eq!(tp.price, Some(95000.0));
+
+        // Limit SL (trigger_is_market = false) must remain untouched.
+        let mut limit_sl = OrderRequest {
+            trigger_is_market: Some(false),
+            price: Some(89000.0),
+            trigger_px: Some(89000.0),
+            ..long_sl
+        };
+        apply_stop_loss_slippage_buffer(&mut limit_sl, false);
+        assert_eq!(limit_sl.price, Some(89000.0));
     }
 }

@@ -77,6 +77,28 @@ pub struct StrategyManager {
     rescue_grace_ms: i64,
 }
 
+/// Preserve `active_symbol` across a strategy edit ONLY when both previous and next
+/// configs are `"auto"` mode and neither leg's `(account_id, exchange_id)` changed.
+pub(crate) fn resolve_edited_active_symbol(
+    prev: Option<&StrategyInstance>,
+    next_mode: &str,
+    next_leg_a: &deun_core::LegRef,
+    next_leg_b: &deun_core::LegRef,
+) -> Option<String> {
+    let prev = prev?;
+    if prev.mode == "auto"
+        && next_mode == "auto"
+        && prev.leg_a.account_id == next_leg_a.account_id
+        && prev.leg_a.exchange_id == next_leg_a.exchange_id
+        && prev.leg_b.account_id == next_leg_b.account_id
+        && prev.leg_b.exchange_id == next_leg_b.exchange_id
+    {
+        prev.active_symbol.clone()
+    } else {
+        None
+    }
+}
+
 impl StrategyManager {
     pub fn new(
         execution: Arc<ExecutionEngine>,
@@ -267,10 +289,9 @@ impl StrategyManager {
             .find(|s| s.id == id)
             .map(|s| s.created_at)
             .unwrap_or_else(now_ms);
-        let active_symbol = existing
-            .iter()
-            .find(|s| s.id == id)
-            .and_then(|s| s.active_symbol.clone());
+        let prev_inst = existing.iter().find(|s| s.id == id);
+        let active_symbol =
+            resolve_edited_active_symbol(prev_inst, &mode, &input.leg_a, &input.leg_b);
 
         let instance = StrategyInstance {
             id: id.clone(),
@@ -961,5 +982,52 @@ mod tests {
             }
         }
         assert!(saw_alert, "Rescue MUST emit StrategyEvent::Alert");
+    }
+
+    #[test]
+    fn resolve_edited_active_symbol_clears_on_mode_or_leg_change() {
+        let leg_a = LegRef {
+            exchange_id: "hyperliquid".into(),
+            account_id: "acc-a".into(),
+            symbol: String::new(),
+        };
+        let leg_b = LegRef {
+            exchange_id: "lighter".into(),
+            account_id: "acc-b".into(),
+            symbol: String::new(),
+        };
+        let prev = StrategyInstance {
+            id: "s1".into(),
+            kind: "spread".into(),
+            mode: "auto".into(),
+            active_symbol: Some("BTC".into()),
+            leg_a: leg_a.clone(),
+            leg_b: leg_b.clone(),
+            params: SpreadParams::default(),
+            enabled: true,
+            record_only: false,
+            created_at: 1,
+        };
+
+        assert_eq!(
+            resolve_edited_active_symbol(Some(&prev), "auto", &leg_a, &leg_b),
+            Some("BTC".to_string())
+        );
+        assert_eq!(
+            resolve_edited_active_symbol(Some(&prev), "manual", &leg_a, &leg_b),
+            None
+        );
+        let mut leg_a_ex = leg_a.clone();
+        leg_a_ex.exchange_id = "arcus".into();
+        assert_eq!(
+            resolve_edited_active_symbol(Some(&prev), "auto", &leg_a_ex, &leg_b),
+            None
+        );
+        let mut leg_b_acc = leg_b.clone();
+        leg_b_acc.account_id = "acc-b2".into();
+        assert_eq!(
+            resolve_edited_active_symbol(Some(&prev), "auto", &leg_a, &leg_b_acc),
+            None
+        );
     }
 }

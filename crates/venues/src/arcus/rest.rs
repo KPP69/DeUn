@@ -379,6 +379,35 @@ impl PrivateVenue for ArcusAdapter {
 
     async fn connect(&self) -> VenueResult<()> {
         self.running.store(true, Ordering::SeqCst);
+        if tokio::runtime::Handle::try_current().is_ok() {
+            let client = self.http.clone();
+            let account_id = self.account_id.clone();
+            tokio::spawn(async move {
+                let url = format!("{ARCUS_REST_URL}/v1/time");
+                let Ok(resp) = client.get(&url).timeout(Duration::from_secs(5)).send().await else {
+                    return;
+                };
+                if let Some(date_hdr) = resp.headers().get("date").and_then(|v| v.to_str().ok()) {
+                    super::sign::sync_clock_from_http_date(date_hdr);
+                    let local_ns = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_nanos() as i64)
+                        .unwrap_or(0);
+                    if let Some(offset_ns) =
+                        super::sign::compute_http_date_offset_ns(date_hdr, local_ns)
+                    {
+                        let offset_ms = offset_ns / 1_000_000;
+                        if offset_ms.abs() > 30_000 {
+                            tracing::warn!(
+                                "[Arcus] 账户 {} 检测到本机系统时间与服务器偏差 {}ms（超过 30 秒），已自动校准签名偏移，建议同步系统时钟",
+                                account_id,
+                                offset_ms
+                            );
+                        }
+                    }
+                }
+            });
+        }
         Ok(())
     }
 

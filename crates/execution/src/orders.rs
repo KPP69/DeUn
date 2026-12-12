@@ -50,6 +50,11 @@ struct Inner {
     real_fill_vwap: HashMap<String, (f64, f64)>,
     /// Consecutive `NotFound` reconcile misses per `cloid` for 3-strike cancel protection.
     missing_strikes: HashMap<String, u32>,
+    /// Consecutive `NotFound` reconcile misses per `Unresolved` `cloid` for 5-strike terminal closure.
+    unresolved_strikes: HashMap<String, u32>,
+    /// Local synthetic fill placeholders (`trade_id` prefixed with `"local:"`) created on
+    /// synchronous fills; auto-replaced when real WS/REST fills arrive and never mixed into `real_fill_vwap`.
+    synthetic_fills: HashMap<String, TradeInfo>,
 }
 
 fn apply_late_fill_to_archived(order: &mut OrderInfo, qty: f64, price: f64, ts_ms: i64) {
@@ -137,6 +142,8 @@ impl Inner {
                 };
                 let real_vwap = self.accumulate_real_fill_vwap(cloid, fill.quantity, fill.price);
                 self.missing_strikes.remove(cloid);
+                self.unresolved_strikes.remove(cloid);
+                self.synthetic_fills.remove(cloid);
                 if let Some(order) = self.active.get_mut(cloid) {
                     if !fill.order_id.is_empty() && order.order_id.is_empty() {
                         order.order_id = fill.order_id.clone();
@@ -172,6 +179,8 @@ impl Inner {
             if let Some(evicted) = self.history.pop_back() {
                 self.real_fill_vwap.remove(&evicted.client_order_id);
                 self.missing_strikes.remove(&evicted.client_order_id);
+                self.unresolved_strikes.remove(&evicted.client_order_id);
+                self.synthetic_fills.remove(&evicted.client_order_id);
                 if !evicted.order_id.is_empty() {
                     self.oid_index
                         .remove(&(evicted.account_id, evicted.order_id));
@@ -187,6 +196,7 @@ impl Inner {
             .is_some_and(|o| o.status.is_terminal());
         if is_term && let Some(info) = self.active.remove(cloid) {
             self.missing_strikes.remove(cloid);
+            self.unresolved_strikes.remove(cloid);
             self.push_history(info.clone());
             return Some(info);
         }
@@ -360,6 +370,7 @@ impl OrderStore {
         }
 
         g.missing_strikes.remove(&cloid);
+        g.unresolved_strikes.remove(&cloid);
         let protected_vwap = g.real_fill_vwap_for(&cloid);
 
         if let Some(existing) = g.active.get_mut(&cloid) {
@@ -493,6 +504,8 @@ impl OrderStore {
 
         let updated = if let Some(ref cloid) = cloid {
             g.missing_strikes.remove(cloid);
+            g.unresolved_strikes.remove(cloid);
+            g.synthetic_fills.remove(cloid);
             let real_vwap = g.accumulate_real_fill_vwap(cloid, trade.quantity, trade.price);
             if let Some(order) = g.active.get_mut(cloid) {
                 if !trade.order_id.is_empty() && order.order_id.is_empty() {
@@ -543,6 +556,50 @@ impl OrderStore {
             .unwrap_or_else(|e| e.into_inner())
             .missing_strikes
             .remove(cloid);
+    }
+
+    /// Increment and return consecutive `NotFound` strikes for an `Unresolved` order.
+    pub fn record_unresolved_strike(&self, cloid: &str) -> u32 {
+        let mut g = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        let entry = g.unresolved_strikes.entry(cloid.to_string()).or_insert(0);
+        *entry = entry.saturating_add(1);
+        *entry
+    }
+
+    /// Clear consecutive `NotFound` strikes for an `Unresolved` order.
+    pub fn clear_unresolved_strike(&self, cloid: &str) {
+        self.inner
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .unresolved_strikes
+            .remove(cloid);
+    }
+
+    /// Record a local synthetic fill placeholder (`trade_id` must start with `"local:"`).
+    ///
+    /// Ignored if real fills have already been recorded for `cloid`. Never feeds
+    /// `real_fill_vwap` or real-fill dedup sets; automatically cleared when a real
+    /// fill for the same order arrives via [`Self::apply_trade_fill`].
+    pub fn record_synthetic_fill(&self, cloid: &str, fill: TradeInfo) -> bool {
+        if !fill.trade_id.starts_with("local:") || !fill.quantity.is_finite() || fill.quantity <= 0.0 {
+            return false;
+        }
+        let mut g = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        if g.real_fill_vwap.contains_key(cloid) {
+            return false;
+        }
+        g.synthetic_fills.insert(cloid.to_string(), fill);
+        true
+    }
+
+    /// Inspect any active local synthetic fill placeholder for `cloid`.
+    pub fn get_synthetic_fill(&self, cloid: &str) -> Option<TradeInfo> {
+        self.inner
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .synthetic_fills
+            .get(cloid)
+            .cloned()
     }
 
     /// Timestamp (unix ms) of the latest fill recorded for `(account_id, symbol)`.
@@ -892,5 +949,56 @@ mod tests {
         assert_eq!(store.record_missing_strike("c-strike"), 2);
         store.clear_missing_strike("c-strike");
         assert_eq!(store.record_missing_strike("c-strike"), 1);
+    }
+
+    #[test]
+    fn synthetic_fill_replaced_by_real_fill_without_polluting_vwap() {
+        let store = OrderStore::new();
+        let mut info = sample_pending("cloid-syn");
+        info.quantity = 1.0;
+        info.remaining_quantity = 1.0;
+        store.insert_pending(info).unwrap();
+
+        let syn = TradeInfo {
+            trade_id: "local:oid-syn".into(),
+            order_id: "oid-syn".into(),
+            client_order_id: "cloid-syn".into(),
+            exchange_id: "hyperliquid".into(),
+            account_id: "acc-1".into(),
+            symbol: "BTC".into(),
+            side: "buy".into(),
+            price: 90000.0,
+            quantity: 0.5,
+            fee: None,
+            fee_currency: None,
+            timestamp: 1000,
+        };
+        assert!(store.record_synthetic_fill("cloid-syn", syn.clone()));
+        assert!(store.get_synthetic_fill("cloid-syn").is_some());
+
+        // Real fill arrives at 90100 -> clears synthetic placeholder and sets real VWAP = 90100.
+        let real = TradeInfo {
+            trade_id: "exch-fill-1".into(),
+            price: 90100.0,
+            quantity: 0.5,
+            timestamp: 1005,
+            ..syn.clone()
+        };
+        let (_, updated) = store.apply_trade_fill(real).unwrap();
+        assert!(store.get_synthetic_fill("cloid-syn").is_none());
+        let ord = updated.unwrap();
+        assert!((ord.average_fill_price.unwrap() - 90100.0).abs() < 1e-9);
+
+        // Subsequent synthetic fill is ignored once real fill exists.
+        assert!(!store.record_synthetic_fill("cloid-syn", syn));
+    }
+
+    #[test]
+    fn unresolved_strikes_increment_and_clear() {
+        let store = OrderStore::new();
+        assert_eq!(store.record_unresolved_strike("c-u1"), 1);
+        assert_eq!(store.record_unresolved_strike("c-u1"), 2);
+        store.clear_unresolved_strike("c-u1");
+        assert_eq!(store.record_unresolved_strike("c-u1"), 1);
     }
 }

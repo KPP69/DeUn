@@ -240,10 +240,17 @@ impl AppState {
     }
 
     pub fn push_log(&self, level: &str, source: &str, message: impl Into<String>) {
+        let raw_msg = message.into();
+        let sanitized = if level.eq_ignore_ascii_case("warn") || level.eq_ignore_ascii_case("error")
+        {
+            deun_core::strip_urls(&raw_msg)
+        } else {
+            raw_msg
+        };
         let entry = LogEntry {
             level: level.to_string(),
             source: normalize_log_source(source),
-            message: message.into(),
+            message: sanitized,
             ts: now_ms(),
         };
         {

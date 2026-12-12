@@ -52,6 +52,7 @@
 | `crates/core/src/order.rs` | `Order`、`OrderInfo`、`OrderStatus` 不可逆终态状态机（`is_terminal` / `apply_fill`）与 `TradeInfo` |
 | `crates/core/src/precision.rs` | `Decimal` 精度数学：`to_decimal`、`align_down`、`align_up`、`lcm_decimal`、`align_qty_pair`、`is_flat` |
 | `crates/core/src/request.rs` | `OrderRequest`、`AccountCredentials` 等下单与凭证请求 DTO |
+| `crates/core/src/sanitize.rs` | `strip_urls` 与 `sanitize_error`：剥离原始 `http(s)/ws(s)` URL、映射常见网络/HTTP 错误为简洁中文、UTF-8 安全 200 字符截断 |
 | `crates/core/src/symbol.rs` | `normalize_base_symbol` 跨所标的名归一化（兼容 `io:` 前缀与后缀剥离） |
 | `crates/core/src/venue.rs` | `PublicVenue` 与 `PrivateVenue` 双 trait 定义 |
 | `crates/core/src/venue_capabilities.rs` | 各交易所能力矩阵（`max_orders_per_min`、杠杆/逐仓/只减仓支持与表单 schema） |
@@ -77,7 +78,7 @@
 | `crates/venues/src/hyperliquid/sign.rs` | secp256k1 + MessagePack 签名、单调毫秒 nonce 与 Agent 签名 |
 | `crates/venues/src/hyperliquid/order.rs` | 下单/撤单/改杠杆构造与 `classify_hyperliquid_error` 强类型拒单分类 |
 | `crates/venues/src/hyperliquid/rest.rs` | REST 查单/成交/持仓（含 `extraAgents` 非阻塞预检与 `hold` 扣除） |
-| `crates/venues/src/hyperliquid/account_ws.rs` | 账户 WS（`webData2` / `orderUpdates` / `userFills` / `post` 错误分类与防闪 0） |
+| `crates/venues/src/hyperliquid/account_ws.rs` | 账户 WS（`webData2` / `orderUpdates` / `userFills` / `post` 错误分类、`coin_matches_dex` 同钱包主所/HIP-3 严格隔离与防闪 0） |
 | `crates/venues/src/lighter/mod.rs` | Lighter & RH Lighter（`dex = 157`）双所适配器入口 |
 | `crates/venues/src/lighter/catalog.rs` | Lighter/RH Lighter 合约目录、8h->1h 资金费率折算与行情拉取 |
 | `crates/venues/src/lighter/stream.rs` | `order_book/{market_id}` 增量解析与 `nonce` 断档重订检测 |

@@ -1213,6 +1213,86 @@ pub(crate) async fn run_spread_loop(ctx: SpreadLoopCtx) {
                             live_fee_b,
                             now_ms(),
                         );
+                        // For isolated-margin-only venues (e.g. Entropy), top up isolated margin
+                        // from free collateral while preserving margin needed for remaining add-ons.
+                        let eff_lev_a = inst.params.leverage_a.max(1.0);
+                        let total_cap_usd = if inst.params.margin_per_leg_usd > 0.0 {
+                            inst.params.margin_per_leg_usd * eff_lev_a
+                        } else {
+                            inst.params.max_notional_usd.max(0.0)
+                        };
+                        let after_notional_a =
+                            ctx.accounts.position_qty(&leg_a.account_id, &leg_a.symbol).abs()
+                                * px_a;
+                        let remaining_open_frac = if total_cap_usd > 0.0 {
+                            (1.0 - after_notional_a / total_cap_usd).clamp(0.0, 1.0)
+                        } else {
+                            0.0
+                        };
+                        let legs_meta = [
+                            (
+                                &leg_a,
+                                sig.direction == SpreadDirection::LongAShortB,
+                                inst.params.leverage_a,
+                            ),
+                            (
+                                &leg_b,
+                                sig.direction == SpreadDirection::ShortALongB,
+                                inst.params.leverage_b,
+                            ),
+                        ];
+                        for (leg, is_buy, lev) in legs_meta {
+                            let is_iso_only = deun_venues::find_public_venue(&leg.exchange_id)
+                                .is_some_and(|v| v.capabilities().isolated_margin_only);
+                            if !is_iso_only {
+                                continue;
+                            }
+                            if let Some(avail) = ctx
+                                .accounts
+                                .get_live(&leg.account_id)
+                                .and_then(|l| l.available_usd)
+                            {
+                                let top_up = isolated_margin_top_up_usd(
+                                    avail,
+                                    remaining_open_frac,
+                                    total_cap_usd,
+                                    lev,
+                                    2.0,
+                                );
+                                if top_up >= 1.0 {
+                                    match ctx
+                                        .execution
+                                        .update_isolated_margin(
+                                            &leg.account_id,
+                                            &leg.symbol,
+                                            is_buy,
+                                            top_up,
+                                        )
+                                        .await
+                                    {
+                                        Ok(()) => {
+                                            tracing::info!(
+                                                strategy_id = %ctx.id,
+                                                account_id = %leg.account_id,
+                                                symbol = %leg.symbol,
+                                                top_up_usd = top_up,
+                                                "auto topped up isolated margin for isolated_margin_only venue"
+                                            );
+                                        }
+                                        Err(e) => {
+                                            tracing::warn!(
+                                                strategy_id = %ctx.id,
+                                                account_id = %leg.account_id,
+                                                symbol = %leg.symbol,
+                                                top_up_usd = top_up,
+                                                error = %e,
+                                                "auto isolated margin top-up failed (non-blocking)"
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
                     let filled_legs = u64::from(fill_a > tol) + u64::from(fill_b > tol);
                     record_execution_success(&ctx, now_ms(), filled_legs);
@@ -1422,6 +1502,36 @@ fn update_runtime_phase(
         let _ = ctx
             .events_tx
             .send(StrategyEvent::ViewUpdated(Box::new(view)));
+    }
+}
+
+/// Compute safe isolated-margin top-up (USD) for `isolated_margin_only` venues (e.g. Entropy)
+/// after an open/add fill, keeping enough free balance reserved for remaining add-ons plus
+/// a minimum safety buffer (`reserve_usd`). Returns `0.0` if `< 1.0` or non-finite.
+pub(crate) fn isolated_margin_top_up_usd(
+    available_usd: f64,
+    remaining_open_frac: f64,
+    total_cap_usd: f64,
+    leverage: f64,
+    reserve_usd: f64,
+) -> f64 {
+    if !available_usd.is_finite()
+        || available_usd <= 0.0
+        || !remaining_open_frac.is_finite()
+        || !total_cap_usd.is_finite()
+        || !leverage.is_finite()
+        || !reserve_usd.is_finite()
+    {
+        return 0.0;
+    }
+    let frac = remaining_open_frac.clamp(0.0, 1.0);
+    let lev = leverage.max(1.0);
+    let future_margin_need = (total_cap_usd.max(0.0) * frac) / lev;
+    let top_up = available_usd - future_margin_need - reserve_usd.max(0.0);
+    if !top_up.is_finite() || top_up < 1.0 {
+        0.0
+    } else {
+        (top_up * 100.0).floor() / 100.0
     }
 }
 
@@ -1636,5 +1746,20 @@ mod tests {
         let g = resolve_live_calibration_gate(true, false, None, Some((1.0, 12.0, 10.0)), &base, &mut live);
         assert!(!g.skip_tick);
         assert!(g.allow_new_open);
+    }
+
+    #[test]
+    fn isolated_margin_top_up_respects_future_reserve_and_bounds() {
+        // Full position (remaining_open_frac = 0): top up available - reserve.
+        assert!((isolated_margin_top_up_usd(100.0, 0.0, 500.0, 5.0, 2.0) - 98.0).abs() < 1e-9);
+        // Half remaining on 500 USD cap at 5x => reserve 50 USD + 2 USD buffer => 100 - 52 = 48.
+        assert!((isolated_margin_top_up_usd(100.0, 0.5, 500.0, 5.0, 2.0) - 48.0).abs() < 1e-9);
+        // Insufficient available => 0.0.
+        assert_eq!(isolated_margin_top_up_usd(40.0, 0.5, 500.0, 5.0, 2.0), 0.0);
+        // Below 1.0 USD threshold => 0.0.
+        assert_eq!(isolated_margin_top_up_usd(2.5, 0.0, 500.0, 5.0, 2.0), 0.0);
+        // Non-finite inputs => 0.0.
+        assert_eq!(isolated_margin_top_up_usd(f64::NAN, 0.0, 500.0, 5.0, 2.0), 0.0);
+        assert_eq!(isolated_margin_top_up_usd(100.0, f64::INFINITY, 500.0, 5.0, 2.0), 0.0);
     }
 }

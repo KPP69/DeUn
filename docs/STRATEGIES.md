@@ -51,7 +51,7 @@
 - **1s 独立零拷贝采样**：策略启动后派生轻量 1s 采样协程，通过 `realtime.get_book_arc` 零拷贝读取全部监控币对盘口写入分钟桶，绝不阻塞主交易循环。
 - **事件驱动 + 精确定时器**：主循环监听 `realtime.subscribe_events()` 的 `OrderBookUpdated` 帧，结合 `pending_persist_ms` / `pending_cooldown_ms` 精确定时唤醒，并保持 `(strategy_id, pair_key)` 盘口快照去重。
 - **手动与 Auto 统一 30m 预热、回填与持仓平仓豁免**：空仓未满 30 分钟保持 `"warmup"`（`预热 {valid}/30m`），满 30m 后按扣费净空间门槛检验并回填 `(midline, upper, lower)`；若重启后已持有真实仓位但预热未满或净空间不足，统一通过 `allow_new_open = false` 放行 50% 止盈平仓（必要时用 `auto_min_upper/lower_bps.max(1.0)` 兜底阈值）并严格禁止新开仓/加仓；Auto 模式 20s 节流或 5m 单币冷却时重排。
-- **真实持仓单一事实源与铁律锁币**：始终以 `AccountManager::position_qty` 读取双腿真实持仓（双腿归零且无活跃单时自动清理陈旧 `RoundTracker`）；只要 `|pos_a| > 1e-12 || |pos_b| > 1e-12`（含 `0.01` 粉尘）或存在未结清订单，铁律锁定 `active_symbol` 绝不切币。
+- **真实持仓单一事实源与铁律锁币**：始终以 `AccountManager::position_qty` 读取双腿真实持仓（双腿归零且无活跃单时自动清理陈旧 `RoundTracker`）；只要 `|pos_a| > 1e-12 || |pos_b| > 1e-12`（含 `0.01` 粉尘）或存在未结清订单，铁律锁定 `active_symbol` 绝不切币；编辑策略切换模式或变更任意腿的交易所/账户时自动清空旧 `active_symbol`；`isolated_margin_only` 交易所（如 Entropy）开/加仓成交后自动按未来加仓预留与安全垫计算并追加逐仓保证金。
 
 ### 4. 双轨异步结清、双分支最小损失救援与 4 类分级冷却（`rescue.rs` & `spread/rate_guard.rs`）
 

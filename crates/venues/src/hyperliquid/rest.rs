@@ -157,8 +157,9 @@ pub(crate) fn apply_flash0_stickiness(
     prev_positions: &[LivePosition],
     new_snap: &mut Snapshot,
     empty_streak: &mut u8,
+    live_is_empty: bool,
 ) {
-    if !new_snap.positions.is_empty() {
+    if !new_snap.positions.is_empty() || live_is_empty {
         *empty_streak = 0;
     } else if !prev_positions.is_empty() {
         *empty_streak = empty_streak.saturating_add(1);
@@ -390,6 +391,18 @@ impl HyperliquidAdapter {
 
     async fn poll_account_inner(&self, force: bool) {
         let t0 = Instant::now();
+        let ws_live_empty = if self.ws_healthy() {
+            let legs = self.ws_legs.lock().unwrap_or_else(|e| e.into_inner());
+            let has_any = legs.main.is_some() || legs.io.is_some();
+            has_any
+                && legs
+                    .main
+                    .as_ref()
+                    .is_none_or(|m| m.positions.is_empty())
+                && legs.io.as_ref().is_none_or(|m| m.positions.is_empty())
+        } else {
+            false
+        };
         match self.fetch_account_state_with_force(force).await {
             Ok(mut snap) => {
                 {
@@ -398,7 +411,13 @@ impl HyperliquidAdapter {
                         .empty_pos_streak
                         .lock()
                         .unwrap_or_else(|e| e.into_inner());
-                    apply_flash0_stickiness(&prev.positions, &mut snap, &mut streak);
+                    let live_is_empty = ws_live_empty || prev.positions.is_empty();
+                    apply_flash0_stickiness(
+                        &prev.positions,
+                        &mut snap,
+                        &mut streak,
+                        live_is_empty,
+                    );
                     *prev = snap;
                 }
                 *self.last_error.lock().unwrap_or_else(|e| e.into_inner()) = None;
@@ -506,13 +525,30 @@ mod tests {
         }];
         let mut streak = 0u8;
         let mut s1 = Snapshot::default();
-        apply_flash0_stickiness(&prev, &mut s1, &mut streak);
+        apply_flash0_stickiness(&prev, &mut s1, &mut streak, false);
         assert_eq!(s1.positions.len(), 1);
         assert_eq!(streak, 1);
 
         let mut s2 = Snapshot::default();
-        apply_flash0_stickiness(&prev, &mut s2, &mut streak);
+        apply_flash0_stickiness(&prev, &mut s2, &mut streak, false);
         assert!(s2.positions.is_empty());
         assert_eq!(streak, 2);
+    }
+
+    #[test]
+    fn flash0_stickiness_clears_immediately_when_live_is_empty() {
+        let prev = vec![LivePosition {
+            symbol: "BTC".into(),
+            side: "long".into(),
+            qty: 0.1,
+            entry_price: 90000.0,
+            mark_price: 90000.0,
+            unrealized_pnl: 0.0,
+        }];
+        let mut streak = 0u8;
+        let mut s1 = Snapshot::default();
+        apply_flash0_stickiness(&prev, &mut s1, &mut streak, true);
+        assert!(s1.positions.is_empty());
+        assert_eq!(streak, 0);
     }
 }

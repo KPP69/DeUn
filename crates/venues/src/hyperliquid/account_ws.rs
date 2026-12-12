@@ -114,6 +114,21 @@ pub(crate) fn parse_user_fills_frame(
         .collect()
 }
 
+
+/// Strictly isolate Hyperliquid main perp (`dex = None`, coins without `:`) from
+/// HIP-3 / Entropy DEXes (`dex = Some("io")`, coins prefixed with `"io:"`).
+pub(crate) fn coin_matches_dex(coin: &str, dex: Option<&str>) -> bool {
+    match dex {
+        None => !coin.contains(':'),
+        Some(d) => {
+            let prefix = format!("{d}:");
+            coin.len() >= prefix.len()
+                && coin.is_char_boundary(prefix.len())
+                && coin[..prefix.len()].eq_ignore_ascii_case(&prefix)
+        }
+    }
+}
+
 impl HyperliquidAdapter {
     fn subscriptions(&self) -> [String; 6] {
         let user = &self.address;
@@ -361,22 +376,28 @@ impl HyperliquidAdapter {
                         }
                     }
                     for o in orders {
-                        let _ = self.events_tx.send(PrivateEvent::OrderUpdated(o));
+                        if coin_matches_dex(&o.symbol, self.dex.as_deref()) {
+                            let _ = self.events_tx.send(PrivateEvent::OrderUpdated(o));
+                        }
                     }
                 }
             }
             "orderUpdates" => {
                 self.note_ws_frame();
                 for info in parse_order_updates_frame(&v["data"], &self.id, &self.account_id) {
-                    let _ = self
-                        .events_tx
-                        .send(PrivateEvent::OrderUpdated(Order::from(&info)));
+                    if coin_matches_dex(&info.symbol, self.dex.as_deref()) {
+                        let _ = self
+                            .events_tx
+                            .send(PrivateEvent::OrderUpdated(Order::from(&info)));
+                    }
                 }
             }
             "userFills" => {
                 self.note_ws_frame();
                 for fill in parse_user_fills_frame(&v["data"], &self.id, &self.account_id) {
-                    let _ = self.events_tx.send(PrivateEvent::FillReceived(fill));
+                    if coin_matches_dex(&fill.symbol, self.dex.as_deref()) {
+                        let _ = self.events_tx.send(PrivateEvent::FillReceived(fill));
+                    }
                 }
             }
             "post" => {
@@ -392,5 +413,88 @@ impl HyperliquidAdapter {
             }
             _ => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn coin_matches_dex_isolates_main_and_hip3_io() {
+        assert!(coin_matches_dex("BTC", None));
+        assert!(coin_matches_dex("ETH", None));
+        assert!(!coin_matches_dex("io:NVDA", None));
+        assert!(!coin_matches_dex("IO:TSLA", None));
+
+        assert!(coin_matches_dex("io:NVDA", Some("io")));
+        assert!(coin_matches_dex("IO:TSLA", Some("io")));
+        assert!(!coin_matches_dex("BTC", Some("io")));
+        assert!(!coin_matches_dex("xyz:NVDA", Some("io")));
+    }
+
+    #[test]
+    fn on_ws_text_isolates_orders_and_fills_between_hyperliquid_and_entropy() {
+        let (tx_hl, mut rx_hl) = tokio::sync::mpsc::unbounded_channel();
+        let (tx_ent, mut rx_ent) = tokio::sync::mpsc::unbounded_channel();
+        let hl = HyperliquidAdapter::new(
+            "hyperliquid",
+            None,
+            "0x1111111111111111111111111111111111111111".into(),
+            "acc-hl".into(),
+            tx_hl,
+            None,
+        );
+        let ent = HyperliquidAdapter::new(
+            "entropy",
+            Some("io"),
+            "0x1111111111111111111111111111111111111111".into(),
+            "acc-ent".into(),
+            tx_ent,
+            None,
+        );
+
+        let order_updates = r#"{
+            "channel": "orderUpdates",
+            "data": [
+                {"order": {"coin": "BTC", "side": "B", "limitPx": "90000", "sz": "0.1", "origSz": "0.1", "oid": 1, "cloid": "0x1"}, "status": "open", "statusTimestamp": 1000},
+                {"order": {"coin": "io:NVDA", "side": "A", "limitPx": "140", "sz": "2", "origSz": "2", "oid": 2, "cloid": "0x2"}, "status": "open", "statusTimestamp": 1001}
+            ]
+        }"#;
+        let user_fills = r#"{
+            "channel": "userFills",
+            "data": {
+                "isSnapshot": false,
+                "fills": [
+                    {"coin": "BTC", "side": "B", "px": "90000", "sz": "0.1", "oid": 1, "tid": 11, "time": 1002, "fee": "0.1"},
+                    {"coin": "io:NVDA", "side": "A", "px": "140", "sz": "2", "oid": 2, "tid": 12, "time": 1003, "fee": "0.2"}
+                ]
+            }
+        }"#;
+
+        hl.on_ws_text(order_updates);
+        hl.on_ws_text(user_fills);
+        ent.on_ws_text(order_updates);
+        ent.on_ws_text(user_fills);
+
+        let mut hl_syms = Vec::new();
+        while let Ok(ev) = rx_hl.try_recv() {
+            match ev {
+                PrivateEvent::OrderUpdated(o) => hl_syms.push(o.symbol),
+                PrivateEvent::FillReceived(f) => hl_syms.push(f.symbol),
+                _ => {}
+            }
+        }
+        assert_eq!(hl_syms, vec!["BTC", "BTC"]);
+
+        let mut ent_syms = Vec::new();
+        while let Ok(ev) = rx_ent.try_recv() {
+            match ev {
+                PrivateEvent::OrderUpdated(o) => ent_syms.push(o.symbol),
+                PrivateEvent::FillReceived(f) => ent_syms.push(f.symbol),
+                _ => {}
+            }
+        }
+        assert_eq!(ent_syms, vec!["io:NVDA", "io:NVDA"]);
     }
 }

@@ -24,6 +24,8 @@ use crate::{ExecutionEvent, ExecutionEventTx};
 pub const POST_FILL_GRACE_MS: i64 = 5_000;
 /// Consecutive `NotFound` reconcile misses required before marking an open order `Canceled`.
 pub const UNKNOWN_OID_STRIKE_THRESHOLD: u32 = 3;
+/// Consecutive `NotFound` reconcile misses required before closing a stale `Unresolved` order as `Failed`.
+pub const UNRESOLVED_UNKNOWN_OID_STRIKES: u32 = 5;
 
 /// Default stepped short-poll intervals (ms): 0.3s → 0.5s → 0.8s → 1.2s.
 pub const RECONCILE_POLL_STEPS_MS: [u64; 4] = [300, 500, 800, 1200];
@@ -441,15 +443,50 @@ impl ReconcileEngine {
     }
 
     /// Scan and reconcile all `Unresolved` orders older than `min_age_ms`.
+    ///
+    /// - `Resolved(_)`: clears consecutive `NotFound` strikes and increments count.
+    /// - `NotFound`: increments consecutive strikes; after [`UNRESOLVED_UNKNOWN_OID_STRIKES`] (5)
+    ///   consecutive misses, transitions the order to terminal `Failed` with a manual-check note.
+    /// - `StillUnknown(_)`: keeps `Unresolved` without incrementing strikes.
     pub async fn reconcile_stale_unresolved(&self, min_age_ms: i64) -> usize {
         let stale = self.orders.unresolved_older_than(min_age_ms, now_ms());
         let mut resolved = 0usize;
         for order in stale {
-            if let ReconcileOutcome::Resolved(_) = self
+            match self
                 .reconcile_cloid(&order.account_id, &order.client_order_id)
                 .await
             {
-                resolved += 1;
+                ReconcileOutcome::Resolved(_) => {
+                    self.orders.clear_unresolved_strike(&order.client_order_id);
+                    resolved += 1;
+                }
+                ReconcileOutcome::NotFound => {
+                    let strikes = self
+                        .orders
+                        .record_unresolved_strike(&order.client_order_id);
+                    if strikes >= UNRESOLVED_UNKNOWN_OID_STRIKES {
+                        self.orders.clear_unresolved_strike(&order.client_order_id);
+                        if let Ok(updated) = self.orders.transition(
+                            &order.client_order_id,
+                            OrderStatus::Failed,
+                            Some("多次查询仍无此单，请人工核对".to_string()),
+                            now_ms(),
+                        ) {
+                            let _ = self
+                                .events_tx
+                                .send(ExecutionEvent::OrderUpdated(Box::new(updated)));
+                            resolved += 1;
+                        }
+                    } else {
+                        tracing::debug!(
+                            account_id = %order.account_id,
+                            cloid = %order.client_order_id,
+                            strikes,
+                            "unresolved order NotFound on reconcile pass; waiting for 5-strike closure"
+                        );
+                    }
+                }
+                ReconcileOutcome::StillUnknown(_) => {}
             }
         }
         resolved
@@ -1125,5 +1162,58 @@ mod tests {
         reconcile.reconcile_account_open_orders("acc-1").await.unwrap();
         reconcile.reconcile_account_open_orders("acc-1").await.unwrap();
         assert_eq!(orders.get_by_cloid("c-reset").unwrap().status, OrderStatus::Open);
+    }
+
+    #[tokio::test]
+    async fn unresolved_5_strikes_transitions_to_failed_and_unblocks_symbol() {
+        let (tx, _rx) = tokio::sync::broadcast::channel(32);
+        let orders = Arc::new(OrderStore::new());
+        let accounts = Arc::new(AccountManager::new(Arc::clone(&orders), tx.clone()));
+        let venue = Arc::new(ReconcileMockVenue::new("hyperliquid"));
+        accounts
+            .register_venue("acc-1".into(), "hyperliquid".into(), venue, false)
+            .await
+            .unwrap();
+
+        let pending = OrderInfo {
+            order_id: String::new(),
+            client_order_id: "cloid-5strike".into(),
+            exchange_id: "hyperliquid".into(),
+            account_id: "acc-1".into(),
+            symbol: "BTC".into(),
+            side: "buy".into(),
+            order_type: "ioc".into(),
+            status: OrderStatus::Pending,
+            price: Some(90000.0),
+            quantity: 0.1,
+            filled_quantity: 0.0,
+            remaining_quantity: 0.1,
+            average_fill_price: None,
+            trigger_px: None,
+            tpsl: None,
+            error: None,
+            origin: "strategy".into(),
+            created_at: 1,
+            updated_at: 1,
+        };
+        orders.insert_pending(pending).unwrap();
+        orders
+            .transition("cloid-5strike", OrderStatus::Submitted, None, 2)
+            .unwrap();
+        orders
+            .transition("cloid-5strike", OrderStatus::Unresolved, Some("timeout".into()), 3)
+            .unwrap();
+
+        let eng = ReconcileEngine::new(accounts, Arc::clone(&orders), tx);
+        for _ in 0..4 {
+            assert_eq!(eng.reconcile_stale_unresolved(0).await, 0);
+            assert!(orders.has_unresolved_for("acc-1", "BTC"));
+        }
+        // 5th consecutive NotFound closes it as Failed.
+        assert_eq!(eng.reconcile_stale_unresolved(0).await, 1);
+        assert!(!orders.has_unresolved_for("acc-1", "BTC"));
+        let final_ord = orders.get_by_cloid("cloid-5strike").unwrap();
+        assert_eq!(final_ord.status, OrderStatus::Failed);
+        assert!(final_ord.error.unwrap_or_default().contains("多次查询仍无此单"));
     }
 }

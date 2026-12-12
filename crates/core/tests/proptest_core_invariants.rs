@@ -8,6 +8,7 @@ use deun_core::precision::{
     align_down, align_price_for_order_type, align_price_for_side, align_price_for_taker,
     align_qty_pair, align_up, is_aligned, is_flat, lcm_decimal, to_decimal,
 };
+use deun_core::sanitize::{sanitize_error, strip_urls};
 use deun_core::symbol::normalize_base_symbol;
 use proptest::prelude::*;
 use rust_decimal::Decimal;
@@ -306,4 +307,36 @@ fn lcm_decimal_product_between_2_96_and_2_127_returns_none_without_panic() {
     let a = Decimal::from(1_125_899_906_842_623i64);
     let b = Decimal::from(1_125_899_906_842_621i64);
     assert_eq!(lcm_decimal(a, b), None);
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(128))]
+
+    /// `sanitize_error` is strictly idempotent, never leaks URL schemes, and caps UTF-8 char length at 200.
+    #[test]
+    fn prop_sanitize_error_idempotent_no_url_leak_utf8_safe(
+        prefix in "[A-Za-z0-9\u{4e00}-\u{9fff} :_-]{0,120}",
+        scheme in prop_oneof![Just("https://"), Just("http://"), Just("wss://"), Just("ws://")],
+        host in "[a-z0-9.-]{3,30}",
+        path in "/[a-z0-9/_?=&-]{0,40}",
+        suffix in "[A-Za-z0-9\u{4e00}-\u{9fff} :_-]{0,150}",
+    ) {
+        let raw = format!("{prefix} {scheme}{host}{path} {suffix}");
+        let stripped = strip_urls(&raw);
+        let lower_stripped = stripped.to_ascii_lowercase();
+        prop_assert!(!lower_stripped.contains("http://"));
+        prop_assert!(!lower_stripped.contains("https://"));
+        prop_assert!(!lower_stripped.contains("ws://"));
+        prop_assert!(!lower_stripped.contains("wss://"));
+
+        let once = sanitize_error(&raw);
+        let twice = sanitize_error(&once);
+        prop_assert_eq!(once.clone(), twice);
+        prop_assert!(once.chars().count() <= 200);
+        let lower = once.to_ascii_lowercase();
+        prop_assert!(!lower.contains("http://"));
+        prop_assert!(!lower.contains("https://"));
+        prop_assert!(!lower.contains("ws://"));
+        prop_assert!(!lower.contains("wss://"));
+    }
 }
