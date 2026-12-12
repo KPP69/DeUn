@@ -55,7 +55,7 @@ pub use spread::signal::{
     DepthWalk, SpreadDirection, SpreadQuote, SpreadSignal, SpreadSignalEngine,
     align_close_qty_anti_dust, walk_depth,
 };
-pub use store::{PremiumMinuteRow, PremiumStore};
+pub use store::{PremiumMinuteRow, PremiumStore, RoundStore};
 
 /// Outbound strategy events broadcast to the UI shell and persistence layer.
 #[derive(Clone, Debug)]

@@ -8,11 +8,11 @@
 
 | 模块 | 职责与复用方式 |
 |---|---|
-| `store.rs` | 轻量持久化 trait（`PremiumStore`），保持策略层零 `rusqlite` 依赖，由 `src-tauri` 注入实现 |
+| `store.rs` | 轻量持久化 trait（`PremiumStore` / `RoundStore`），保持策略层零 `rusqlite` 依赖，由 `src-tauri` 注入实现 |
 | `runtime.rs` | `StrategyManager` 多实例生命周期管理：非 Tokio 安全的 `hydrate_instances`、异步启动 `start_enabled_strategies`、按 `strategy_id` 的 `strategy_round_lock` 排他锁、`AtomicBool + Notify` 协作取消与 3s 优雅停机 |
 | `guard.rs` | `check_strategy_account_conflict`（1 账户 1 策略独占）、`check_account_health`（账户连接、账户 WS 非降级、无 `Unresolved` 单）、`check_book_freshness`（10s 盘口新鲜度） |
 | `rescue.rs` | 策略无关双分支最小损失与清尾仓救援引擎 `RescueEngine::rescue_full`（稳态核验 -> Branch A 双腿非零微差保留/轻腿补齐/重腿 4 档滑点减仓；Branch B 单腿残仓直平/遇 `RejectReason::MinNotional` 最多 1 次 `bump_and_flatten_leg`/失败暂停报警） |
-| `round_tracker.rs` | `RoundTracker` 严格按真实 `filled_quantity` 记录开/平仓与已实现盈亏 |
+| `round_tracker.rs` | `RoundTracker` 严格按真实 `filled_quantity` 记录开/平仓与已实现盈亏，支持经 `RoundStore` 跨重启持久化在途 `open_rounds` |
 
 ### 2. 新增策略标准步骤
 
@@ -50,7 +50,7 @@
 
 - **1s 独立零拷贝采样**：策略启动后派生轻量 1s 采样协程，通过 `realtime.get_book_arc` 零拷贝读取全部监控币对盘口写入分钟桶，绝不阻塞主交易循环。
 - **事件驱动 + 精确定时器**：主循环监听 `realtime.subscribe_events()` 的 `OrderBookUpdated` 帧，结合 `pending_persist_ms` / `pending_cooldown_ms` 精确定时唤醒，并保持 `(strategy_id, pair_key)` 盘口快照去重。
-- **手动与 Auto 统一 30m 预热与回填**：手动模式空仓未满 30 分钟保持 `"warmup"`（`预热 {valid}/30m`），满 30m 后按扣费净空间门槛检验并自动回填 `(midline, upper, lower)` 推送 `ViewUpdated`；Auto 模式 20s 节流或 5m 单币冷却时重排，自动回填 `active_symbol` 与标定参数。
+- **手动与 Auto 统一 30m 预热、回填与持仓平仓豁免**：空仓未满 30 分钟保持 `"warmup"`（`预热 {valid}/30m`），满 30m 后按扣费净空间门槛检验并回填 `(midline, upper, lower)`；若重启后已持有真实仓位但预热未满或净空间不足，统一通过 `allow_new_open = false` 放行 50% 止盈平仓（必要时用 `auto_min_upper/lower_bps.max(1.0)` 兜底阈值）并严格禁止新开仓/加仓；Auto 模式 20s 节流或 5m 单币冷却时重排。
 - **真实持仓单一事实源与铁律锁币**：始终以 `AccountManager::position_qty` 读取双腿真实持仓（双腿归零且无活跃单时自动清理陈旧 `RoundTracker`）；只要 `|pos_a| > 1e-12 || |pos_b| > 1e-12`（含 `0.01` 粉尘）或存在未结清订单，铁律锁定 `active_symbol` 绝不切币。
 
 ### 4. 双轨异步结清、双分支最小损失救援与 4 类分级冷却（`rescue.rs` & `spread/rate_guard.rs`）

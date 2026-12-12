@@ -11,6 +11,7 @@
 //!   order snapshots) onto a dedicated bounded background writer thread so sync
 //!   SQLite locks never block Tokio async workers.
 
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, SyncSender};
@@ -23,7 +24,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
 use deun_core::{Instrument, TradeInfo};
 use deun_execution::OrderSnapshot;
-use deun_strategy::{PremiumMinuteRow, PremiumStore, StrategyInstance, StrategyRecord};
+use deun_strategy::{ActiveRound, PremiumMinuteRow, PremiumStore, RoundStore, StrategyInstance, StrategyRecord};
 use deun_venues::common::now_ms;
 use rand::RngCore;
 use rusqlite::{Connection, OptionalExtension, params};
@@ -658,6 +659,22 @@ impl PremiumStore for Storage {
     }
 }
 
+impl RoundStore for Storage {
+    fn load_open_rounds(&self) -> Result<HashMap<String, ActiveRound>, String> {
+        let Some(raw) = self.get_setting("open_rounds") else {
+            return Ok(HashMap::new());
+        };
+        serde_json::from_str(&raw).map_err(|e| format!("解析 open_rounds 失败：{e}"))
+    }
+
+    fn save_open_rounds(&self, rounds: &HashMap<String, ActiveRound>) -> Result<(), String> {
+        let json =
+            serde_json::to_string(rounds).map_err(|e| format!("序列化 open_rounds 失败：{e}"))?;
+        self.enqueue_setting("open_rounds", json);
+        Ok(())
+    }
+}
+
 fn load_or_create_vault_key(data_dir: &Path) -> Result<(Zeroizing<[u8; 32]>, Option<String>), String> {
     let key_path = data_dir.join("vault.key");
     if key_path.exists() {
@@ -758,6 +775,43 @@ mod tests {
         assert_eq!(rows[0].minute_ts, fresh_ts);
         assert!((rows[0].mid_bps - 3.2).abs() < 1e-9);
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn open_rounds_persists_and_reloads_across_restart() {
+        let dir =
+            std::env::temp_dir().join(format!("deun-open-rounds-test-{}", uuid::Uuid::new_v4()));
+        {
+            let storage = Storage::open(&dir).expect("open storage 1");
+            let mut map = HashMap::new();
+            map.insert(
+                "s-1".to_string(),
+                ActiveRound {
+                    strategy_id: "s-1".into(),
+                    strategy_kind: "spread".into(),
+                    symbol: "BTC".into(),
+                    exchange_a: "hyperliquid".into(),
+                    exchange_b: "lighter".into(),
+                    opened_at: 123_456,
+                    signed_qty_a: 0.5,
+                    avg_entry_a: 90_000.0,
+                    avg_entry_b: 90_100.0,
+                    total_fee_usd: 4.5,
+                    realized_pnl_usd: 0.0,
+                    peak_notional_usd: 45_025.0,
+                },
+            );
+            storage.save_open_rounds(&map).expect("save open_rounds");
+            storage.flush_writes();
+        }
+        let storage2 = Storage::open(&dir).expect("open storage 2");
+        let reloaded = storage2.load_open_rounds().expect("load open_rounds");
+        assert_eq!(reloaded.len(), 1);
+        let r = reloaded.get("s-1").expect("s-1 round");
+        assert_eq!(r.opened_at, 123_456);
+        assert!((r.signed_qty_a - 0.5).abs() < 1e-9);
+        assert!((r.avg_entry_a - 90_000.0).abs() < 1e-9);
         let _ = fs::remove_dir_all(&dir);
     }
 }

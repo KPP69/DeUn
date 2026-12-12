@@ -245,12 +245,23 @@ pub(crate) async fn close_strategy_positions_inner(
             .place_order(req, &format!("close:{strategy_id}"))
             .await
         {
-            Ok(ord) => summary.push(format!(
-                "{label} 已发平仓单（{} {:.6}，{}）",
-                close_side,
-                ord.quantity,
-                ord.status.label_zh()
-            )),
+            Ok(ord) => {
+                let final_ord = if !ord.status.is_terminal() {
+                    let cloid = ord.client_order_id.clone();
+                    state
+                        .reconcile
+                        .wait_order_settled(&account_id, &cloid, ord, Duration::from_secs(5))
+                        .await
+                } else {
+                    ord
+                };
+                summary.push(format!(
+                    "{label} 已发平仓单（{} {:.6}，{}）",
+                    close_side,
+                    final_ord.quantity,
+                    final_ord.status.label_zh()
+                ));
+            }
             Err(e) => summary.push(format!("{label} 平仓失败：{e}")),
         }
     }
@@ -588,6 +599,179 @@ mod tests {
 
         let second = analyze_auto_pool_inner(&state, "s-auto-fees").expect("second analysis");
         assert!((second.fees_bps - 6.0).abs() < 1e-9);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    struct AsyncSubmittedCloseVenue {
+        id: String,
+    }
+
+    #[async_trait]
+    impl PrivateVenue for AsyncSubmittedCloseVenue {
+        fn id(&self) -> &str {
+            &self.id
+        }
+        fn name(&self) -> &str {
+            &self.id
+        }
+        async fn connect(&self) -> VenueResult<()> {
+            Ok(())
+        }
+        async fn disconnect(&self) -> VenueResult<()> {
+            Ok(())
+        }
+        async fn get_open_orders(&self, _account_id: &str) -> VenueResult<Vec<Order>> {
+            Ok(vec![])
+        }
+        async fn place_order(&self, req: OrderRequest) -> VenueResult<Order> {
+            Ok(Order {
+                order_id: "oid-async-1".into(),
+                client_order_id: req.client_order_id.unwrap_or_default(),
+                exchange_id: req.exchange_id,
+                account_id: req.account_id,
+                symbol: req.symbol,
+                side: req.side,
+                order_type: req.order_type,
+                quantity: req.quantity,
+                price: req.price,
+                status: OrderStatus::Submitted,
+                ts: now_ms(),
+                trigger_px: None,
+                tpsl: None,
+                filled_quantity: 0.0,
+                average_fill_price: None,
+            })
+        }
+        async fn cancel_order(&self, _: &str, _: &str, _: &str) -> VenueResult<()> {
+            Ok(())
+        }
+        async fn query_order_by_cloid(
+            &self,
+            account_id: &str,
+            cloid: &str,
+        ) -> VenueResult<OrderInfo> {
+            Ok(OrderInfo {
+                order_id: "oid-async-1".into(),
+                client_order_id: cloid.to_string(),
+                exchange_id: self.id.clone(),
+                account_id: account_id.to_string(),
+                symbol: "BTC".into(),
+                side: "sell".into(),
+                order_type: "ioc".into(),
+                status: OrderStatus::Filled,
+                price: Some(90_000.0),
+                quantity: 0.25,
+                filled_quantity: 0.25,
+                remaining_quantity: 0.0,
+                average_fill_price: Some(90_010.0),
+                trigger_px: None,
+                tpsl: None,
+                error: None,
+                origin: "close".into(),
+                created_at: now_ms(),
+                updated_at: now_ms(),
+            })
+        }
+        async fn query_order_by_oid(&self, _: &str, _: u64) -> VenueResult<OrderInfo> {
+            Err(VenueError::Unsupported("mock"))
+        }
+        async fn query_fills(&self, _: &str, _: &str) -> VenueResult<Vec<TradeInfo>> {
+            Ok(vec![])
+        }
+        async fn run(&self) {}
+    }
+
+    #[tokio::test]
+    async fn close_strategy_positions_waits_for_async_submitted_order_to_settle() {
+        let dir = std::env::temp_dir().join(format!(
+            "deun-close-settle-test-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let state = AppState::init(dir.clone(), false).expect("init AppState");
+        let now = now_ms();
+
+        state.catalog.seed_instruments(vec![Instrument {
+            exchange_id: "lighter".into(),
+            symbol: "BTC".into(),
+            tick_size: Some(0.1),
+            step_size: Some(0.01),
+            min_notional: Some(10.0),
+            max_leverage: Some(20.0),
+            funding_interval_h: Some(1.0),
+            settlement_currency: "USDC".into(),
+            market_id: Some(1),
+            status: "active".into(),
+            updated_at: now,
+        }]);
+
+        let venue = Arc::new(AsyncSubmittedCloseVenue {
+            id: "lighter".into(),
+        });
+        state
+            .accounts
+            .register_venue(
+                "acc-async".into(),
+                "lighter".into(),
+                venue as Arc<dyn PrivateVenue>,
+                false,
+            )
+            .await
+            .unwrap();
+        let ptx = state.accounts.private_event_tx();
+        let _ = ptx.send(deun_core::PrivateEvent::AccountUpdated(AccountLive {
+            account_id: "acc-async".into(),
+            adapter_id: "lighter".into(),
+            wallet_key: None,
+            status: "connected".into(),
+            latency_ms: Some(10),
+            equity_usd: 1000.0,
+            available_usd: Some(900.0),
+            pnl_usd: Some(0.0),
+            currency: "USDC".into(),
+            positions: vec![LivePosition {
+                symbol: "BTC".into(),
+                side: "long".into(),
+                qty: 0.25,
+                entry_price: 90_000.0,
+                mark_price: 90_000.0,
+                unrealized_pnl: 0.0,
+            }],
+            error: None,
+            source: "ws".into(),
+            degraded: false,
+            ts: now,
+        }));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        state.strategies.hydrate_instances(vec![StrategyInstance {
+            id: "s-async-close".into(),
+            kind: "spread".into(),
+            mode: "manual".into(),
+            active_symbol: None,
+            leg_a: LegRef {
+                account_id: "acc-async".into(),
+                exchange_id: "lighter".into(),
+                symbol: "BTC".into(),
+            },
+            leg_b: LegRef {
+                account_id: "acc-other".into(),
+                exchange_id: "hyperliquid".into(),
+                symbol: "BTC".into(),
+            },
+            params: SpreadParams::default(),
+            enabled: false,
+            record_only: false,
+            created_at: now,
+        }]);
+
+        let msg = close_strategy_positions_inner(&state, "s-async-close")
+            .await
+            .expect("close ok");
+        assert!(
+            msg.contains("已成交"),
+            "expected settled Filled label in summary, got: {msg}"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

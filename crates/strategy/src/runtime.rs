@@ -32,7 +32,7 @@ use crate::spread::config::{
 use crate::spread::pool::AutoPool;
 use crate::spread::rate_guard::{RateGuard, SpreadCooldownGuard};
 use crate::spread::runner::{SpreadLoopCtx, run_spread_loop};
-use crate::store::PremiumStore;
+use crate::store::{PremiumStore, RoundStore};
 use crate::{StrategyEvent, StrategyEventTx};
 
 const DEFAULT_EVAL_INTERVAL_MS: u64 = 100;
@@ -142,6 +142,16 @@ impl StrategyManager {
     /// Hydrate recent 24h minute buckets from the injected [`PremiumStore`].
     pub fn hydrate_premium_from_store(&self) -> usize {
         self.auto_pool.hydrate_from_store(now_ms())
+    }
+
+    /// Inject an optional persistence backend for in-flight `open_rounds`.
+    pub fn set_round_store(&self, store: Arc<dyn RoundStore>) {
+        self.rounds.set_store(store);
+    }
+
+    /// Hydrate persisted in-flight `open_rounds` from the injected [`RoundStore`].
+    pub fn hydrate_open_rounds(&self) -> usize {
+        self.rounds.hydrate_open_rounds()
     }
 
     /// Obtain (or lazily create) the per-strategy round exclusive lock (P0-6).

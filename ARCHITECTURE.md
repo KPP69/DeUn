@@ -45,9 +45,9 @@
 3. **事件驱动策略调度与轮次排他锁**：`AppState::init` 同步装载配置与账户费率缓存但不 spawn；Tauri `.setup()` 就绪后调用 `start_enabled_strategies()`。每策略派生 1s 独立零拷贝 BBO 采样协程 + 事件驱动主循环，并持有独立 `tokio::sync::Mutex<()>` 轮次锁，双腿并发发单、异步结清、稳态持仓核验与双分支最小损失救援全程持锁；停止/删除/紧急全停/一键平仓/应用退出通过 `AtomicBool + Notify` 协作通知并等待持锁排空（上限 3s，绝不 `abort()`，绝不自动撤单/平仓）。
 4. **代理热切换流**：`set_proxy` 写入 `proxy.json` -> 立即调用 `deun_venues::transport::reset_http_client()` 重建共享 HTTP 客户端 -> 后台并发触发 `realtime.reconnect_all()` 与 `accounts.reconnect_all_accounts()`，完成零撤单热切换。
 
-## 3. `PremiumStore` 依赖反转与账户费率单一数据源
+## 3. `PremiumStore` / `RoundStore` 依赖反转与账户费率单一数据源
 
-- **`PremiumStore` 依赖反转**：为保持 `crates/strategy` 零 SQLite 依赖，策略底座在 `crates/strategy/src/store.rs` 定义轻量 trait `PremiumStore`（`load_recent_minutes` / `upsert_minute` / `prune_older_than`）。`src-tauri/src/storage.rs` 为 `Storage` 实现该 trait 并在 `AppState::init` 注入 `StrategyManager`，启动回填近 24 小时分钟桶样本，运行期经有界异步写入线程（`deun-sqlite-writer`）落盘。
+- **`PremiumStore` 与 `RoundStore` 依赖反转**：为保持 `crates/strategy` 零 SQLite 依赖，策略底座在 `crates/strategy/src/store.rs` 定义轻量 trait `PremiumStore` 与 `RoundStore`（`load_open_rounds` / `save_open_rounds`）。`src-tauri/src/storage.rs` 为 `Storage` 实现双 trait 并在 `AppState::init` 注入 `StrategyManager`，启动回填近 24 小时分钟桶样本与在途 `open_rounds` 持仓成本，运行期经有界异步写入线程（`deun-sqlite-writer`）落盘。
 - **账户费率单一数据源**：用户在账户页维护每账户 `maker_fee_pct` / `taker_fee_pct`，落盘于 `accounts` 表并同步注入 `AccountManager` 内存缓存。策略执行与 24h 标定分析统一从 `AccountManager::lookup_account_taker_fee_bps` 实时读取（`taker_fee_pct * 100.0`），策略界面绝不重复输入手续费。
 
 ## 4. 便携数据目录与 `deun.db` 表结构
@@ -60,13 +60,13 @@ data/
 ├── vault.key      # 32 字节 AES-256-GCM 主密钥（0600 权限，损坏绝不覆盖）
 ├── proxy.json     # 可选自定义代理（留空自动回退系统代理）
 ├── webview/       # Windows 便携版 WebView2 用户数据目录
-└── logs/          # 本地运行日志与 panic crash.log
+└── logs/          # 5 MiB 滚动运行日志 deun.log（最多 3 份备份）与 panic crash.log
 ```
 
 `deun.db` 4 张核心表：
 - `accounts`：账户元数据、手续费率与 AES-256-GCM 加密凭证密文（`creds_enc`）。
 - `instruments`：各交易所全量合约规格缓存（支持零网络瞬时搜索）。
-- `settings`：策略配置列表、订单快照、策略回合记录与成交记录。
+- `settings`：策略配置列表、在途回合 `open_rounds`、订单快照、策略回合记录与成交记录。
 - `premium_minutes`：`(pair_key, minute_ts)` 主键存储 1 分钟扣费前原始盘口价差桶（`mid_bps` / `sell_a_buy_b_bps` / `buy_a_sell_b_bps`），启动自动清理超过 90 天的历史行。
 
 完整逐文件清册与调用关系详见 [docs/FILE_MAP.md](docs/FILE_MAP.md)。

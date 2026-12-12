@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 use deun_core::precision::{align_down, align_price_for_order_type, align_up, to_decimal};
 use deun_core::{OrderInfo, OrderRequest, OrderStatus, RejectReason, VenueError};
-use deun_market_data::MarketCatalog;
+use deun_market_data::{MarketCatalog, RealtimeEngine};
 use deun_venues::common::now_ms;
 use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive;
@@ -57,12 +57,26 @@ impl ExecutionError {
     }
 }
 
+/// RAII guard that releases a temporary cold-start order-book pin on drop.
+struct OrderPinGuard {
+    realtime: Arc<RealtimeEngine>,
+    owner: String,
+}
+
+impl Drop for OrderPinGuard {
+    fn drop(&mut self) {
+        self.realtime.release_all_for(&self.owner);
+    }
+}
+
 /// Single write gateway for manual UI orders and strategy engines.
 pub struct ExecutionEngine {
     accounts: Arc<AccountManager>,
     orders: Arc<OrderStore>,
     catalog: Arc<MarketCatalog>,
     reconcile: Arc<ReconcileEngine>,
+    realtime: Option<Arc<RealtimeEngine>>,
+    cold_start_pin_timeout: std::time::Duration,
     events_tx: ExecutionEventTx,
     cloid_seq: AtomicU64,
 }
@@ -80,9 +94,24 @@ impl ExecutionEngine {
             orders,
             catalog,
             reconcile,
+            realtime: None,
+            cold_start_pin_timeout: std::time::Duration::from_secs(3),
             events_tx,
             cloid_seq: AtomicU64::new(1),
         }
+    }
+
+    /// Attach a [`RealtimeEngine`] to enable cold-start book pinning for
+    /// non-reduce-only orders (e.g. manual UI orders on unsubscribed symbols).
+    pub fn with_realtime(mut self, realtime: Arc<RealtimeEngine>) -> Self {
+        self.realtime = Some(realtime);
+        self
+    }
+
+    /// Override the cold-start book wait timeout (default 3s; primarily for tests).
+    pub fn with_cold_start_pin_timeout(mut self, timeout: std::time::Duration) -> Self {
+        self.cold_start_pin_timeout = timeout;
+        self
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<ExecutionEvent> {
@@ -172,6 +201,38 @@ impl ExecutionEngine {
             return Err(ExecutionError::DuplicateClientOrderId(cloid));
         }
         req.client_order_id = Some(cloid.clone());
+
+        // 5b. Cold-start book pin for non-reduce-only orders when local book is missing/stale.
+        // Strictly skipped when `req.reduce_only` is true so close/rescue orders never wait.
+        let _pin_guard = if !req.reduce_only
+            && let Some(ref realtime) = self.realtime
+        {
+            let key = (req.exchange_id.clone(), req.symbol.clone());
+            if realtime.get_book_arc(&key).is_none() || realtime.is_stale(&key) {
+                let owner = format!("order:{cloid}");
+                realtime.ensure_wanted_for(&owner, vec![key.clone()]);
+                let guard = OrderPinGuard {
+                    realtime: Arc::clone(realtime),
+                    owner,
+                };
+                if !realtime
+                    .wait_for_first_frame(&key, self.cold_start_pin_timeout)
+                    .await
+                {
+                    tracing::debug!(
+                        exchange_id = %req.exchange_id,
+                        symbol = %req.symbol,
+                        cloid = %cloid,
+                        "cold-start order book pin timed out; proceeding with order placement"
+                    );
+                }
+                Some(guard)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
 
         // 6. Record Pending -> Submitted in OrderStore before network I/O.
         let ts = now_ms();
@@ -1051,5 +1112,101 @@ mod tests {
         };
         assert_eq!(unres.reject_reason(), None);
         assert!(!unres.is_min_notional());
+    }
+
+    #[tokio::test]
+    async fn cold_start_pin_guard_pins_and_releases_for_open_and_skips_reduce_only() {
+        let venue = Arc::new(MockVenue::new("hyperliquid", PlaceBehavior::AcceptOpen("oid-cold".into())));
+        let catalog = Arc::new(MarketCatalog::new());
+        let realtime = RealtimeEngine::new(Arc::clone(&catalog));
+        let (tx, _) = broadcast::channel(64);
+        let orders = Arc::new(OrderStore::new());
+        let accounts = Arc::new(AccountManager::new(Arc::clone(&orders), tx.clone()));
+        accounts
+            .register_venue(
+                "acc-1".into(),
+                "hyperliquid".into(),
+                Arc::clone(&venue) as Arc<dyn PrivateVenue>,
+                false,
+            )
+            .await
+            .unwrap();
+        let reconcile = Arc::new(ReconcileEngine::new(
+            Arc::clone(&accounts),
+            Arc::clone(&orders),
+            tx.clone(),
+        ));
+        let engine = ExecutionEngine::new(
+            Arc::clone(&accounts),
+            Arc::clone(&orders),
+            Arc::clone(&catalog),
+            reconcile,
+            tx,
+        )
+        .with_realtime(Arc::clone(&realtime))
+        .with_cold_start_pin_timeout(std::time::Duration::from_millis(30));
+
+        let key = ("hyperliquid".to_string(), "SOL".to_string());
+        assert!(!realtime.is_wanted(&key));
+
+        // 1) Non-reduce-only order on cold symbol: pins temporarily, times out cleanly, releases on drop.
+        let req_open = OrderRequest {
+            exchange_id: "hyperliquid".into(),
+            account_id: "acc-1".into(),
+            symbol: "SOL".into(),
+            side: "buy".into(),
+            order_type: "limit".into(),
+            quantity: 1.0,
+            price: Some(150.0),
+            client_order_id: Some("cloid-cold-open".into()),
+            reduce_only: false,
+            trigger_px: None,
+            tpsl: None,
+            is_market: None,
+            trigger_is_market: None,
+        };
+        let res = engine.place_order(req_open, "manual").await;
+        assert!(res.is_ok());
+        // RAII guard must have released the pin immediately on return.
+        assert!(!realtime.is_wanted(&key));
+
+        // 2) reduce_only order on cold symbol: must strictly skip pin & wait (<20ms even with long timeout).
+        let engine_slow = ExecutionEngine::new(
+            Arc::clone(&accounts),
+            Arc::clone(&orders),
+            Arc::clone(&catalog),
+            Arc::new(ReconcileEngine::new(
+                Arc::clone(&accounts),
+                Arc::clone(&orders),
+                broadcast::channel(8).0,
+            )),
+            broadcast::channel(8).0,
+        )
+        .with_realtime(Arc::clone(&realtime))
+        .with_cold_start_pin_timeout(std::time::Duration::from_secs(5));
+
+        let req_close = OrderRequest {
+            exchange_id: "hyperliquid".into(),
+            account_id: "acc-1".into(),
+            symbol: "SOL".into(),
+            side: "sell".into(),
+            order_type: "ioc".into(),
+            quantity: 1.0,
+            price: Some(149.0),
+            client_order_id: Some("cloid-cold-close".into()),
+            reduce_only: true,
+            trigger_px: None,
+            tpsl: None,
+            is_market: None,
+            trigger_is_market: None,
+        };
+        let t0 = tokio::time::Instant::now();
+        let res2 = engine_slow.place_order(req_close, "manual").await;
+        assert!(res2.is_ok());
+        assert!(
+            t0.elapsed() < std::time::Duration::from_millis(500),
+            "reduce_only order must never wait for cold-start book pin"
+        );
+        assert!(!realtime.is_wanted(&key));
     }
 }

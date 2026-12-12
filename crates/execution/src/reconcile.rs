@@ -22,6 +22,8 @@ use crate::{ExecutionEvent, ExecutionEventTx};
 
 /// Grace period after a fill on `(account_id, symbol)` before flagging missing open orders.
 pub const POST_FILL_GRACE_MS: i64 = 5_000;
+/// Consecutive `NotFound` reconcile misses required before marking an open order `Canceled`.
+pub const UNKNOWN_OID_STRIKE_THRESHOLD: u32 = 3;
 
 /// Default stepped short-poll intervals (ms): 0.3s → 0.5s → 0.8s → 1.2s.
 pub const RECONCILE_POLL_STEPS_MS: [u64; 4] = [300, 500, 800, 1200];
@@ -407,15 +409,29 @@ impl ReconcileEngine {
             match self.reconcile_cloid(account_id, &local.client_order_id).await {
                 ReconcileOutcome::Resolved(_) => reconciled += 1,
                 ReconcileOutcome::NotFound => {
-                    // Missing from open orders AND unknownOid on query -> treat as canceled.
-                    if let Ok(updated) = self.orders.transition(
-                        &local.client_order_id,
-                        OrderStatus::Canceled,
-                        Some("对账确认已不在挂单簿".to_string()),
-                        now,
-                    ) {
-                        let _ = self.events_tx.send(ExecutionEvent::OrderUpdated(Box::new(updated)));
-                        reconciled += 1;
+                    // 3-strike protection: avoid prematurely canceling orders during transient
+                    // venue API indexing delays; require 3 consecutive NotFound confirmations.
+                    let strikes = self.orders.record_missing_strike(&local.client_order_id);
+                    if strikes >= UNKNOWN_OID_STRIKE_THRESHOLD {
+                        self.orders.clear_missing_strike(&local.client_order_id);
+                        if let Ok(updated) = self.orders.transition(
+                            &local.client_order_id,
+                            OrderStatus::Canceled,
+                            Some("对账连续 3 次确认已不在挂单簿".to_string()),
+                            now,
+                        ) {
+                            let _ = self
+                                .events_tx
+                                .send(ExecutionEvent::OrderUpdated(Box::new(updated)));
+                            reconciled += 1;
+                        }
+                    } else {
+                        tracing::debug!(
+                            account_id = %account_id,
+                            cloid = %local.client_order_id,
+                            strikes,
+                            "open order missing on reconcile pass; waiting for 3-strike confirmation"
+                        );
                     }
                 }
                 ReconcileOutcome::StillUnknown(_) => {}
@@ -565,6 +581,71 @@ impl ReconcileEngine {
                             "periodic open-order reconcile skipped"
                         );
                     }
+                }
+            }
+        })
+    }
+
+    /// Spawn an adaptive periodic background reconciliation loop that polls
+    /// degraded accounts at `degraded_interval` (e.g. 5s) and healthy accounts
+    /// at `healthy_interval` (e.g. 20s) on a 1s base clock.
+    pub fn spawn_adaptive_periodic(
+        self: &Arc<Self>,
+        healthy_interval: Duration,
+        degraded_interval: Duration,
+    ) -> JoinHandle<()> {
+        let engine = Arc::clone(self);
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(Duration::from_secs(1));
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let mut last_reconciled: std::collections::HashMap<String, tokio::time::Instant> =
+                std::collections::HashMap::new();
+            let mut last_stale_scan: Option<tokio::time::Instant> = None;
+
+            loop {
+                ticker.tick().await;
+                let now = tokio::time::Instant::now();
+                let connected = engine.accounts.connected_account_ids();
+                let connected_set: HashSet<&str> =
+                    connected.iter().map(String::as_str).collect();
+                last_reconciled.retain(|acc, _| connected_set.contains(acc.as_str()));
+
+                let mut any_degraded = false;
+                for account_id in &connected {
+                    let degraded = engine.accounts.is_ws_degraded(account_id);
+                    if degraded {
+                        any_degraded = true;
+                    }
+                    let cadence = if degraded {
+                        degraded_interval
+                    } else {
+                        healthy_interval
+                    };
+                    let due = last_reconciled
+                        .get(account_id)
+                        .is_none_or(|prev| now.duration_since(*prev) >= cadence);
+                    if due {
+                        last_reconciled.insert(account_id.clone(), now);
+                        if let Err(err) = engine.reconcile_account_open_orders(account_id).await {
+                            tracing::debug!(
+                                account_id = %account_id,
+                                err = %err,
+                                "adaptive periodic open-order reconcile skipped"
+                            );
+                        }
+                    }
+                }
+
+                let stale_cadence = if any_degraded {
+                    degraded_interval
+                } else {
+                    healthy_interval
+                };
+                if last_stale_scan.is_none_or(|prev| now.duration_since(prev) >= stale_cadence) {
+                    last_stale_scan = Some(now);
+                    let _ = engine
+                        .reconcile_stale_unresolved(DEFAULT_UNRESOLVED_AGE_MS)
+                        .await;
                 }
             }
         })
@@ -952,5 +1033,97 @@ mod tests {
         assert!((chk.qty_b + 1.0).abs() < 1e-9);
         // Changed between snapshot 1 and 2 -> performed 3rd confirmation snapshot.
         assert_eq!(venue_b.pos_query_count.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    async fn three_strike_protection_requires_three_consecutive_not_found_passes() {
+        let (tx, _) = broadcast::channel(32);
+        let orders = Arc::new(OrderStore::new());
+        let accounts = Arc::new(AccountManager::new(Arc::clone(&orders), tx.clone()));
+        let venue = Arc::new(ReconcileMockVenue::new("lighter"));
+        accounts
+            .register_venue(
+                "acc-1".into(),
+                "lighter".into(),
+                Arc::clone(&venue) as Arc<dyn PrivateVenue>,
+                false,
+            )
+            .await
+            .unwrap();
+        let reconcile = ReconcileEngine::new(accounts, Arc::clone(&orders), tx);
+
+        // Insert an Open order that is NOT returned by get_open_orders and returns OrderNotFound on query.
+        let open_ord = sample_order("c-3strike", OrderStatus::Open, 0.0);
+        orders.insert_pending(open_ord).unwrap();
+
+        // Pass 1 -> strike 1, still Open
+        let r1 = reconcile.reconcile_account_open_orders("acc-1").await.unwrap();
+        assert_eq!(r1, 0);
+        assert_eq!(orders.get_by_cloid("c-3strike").unwrap().status, OrderStatus::Open);
+
+        // Pass 2 -> strike 2, still Open
+        let r2 = reconcile.reconcile_account_open_orders("acc-1").await.unwrap();
+        assert_eq!(r2, 0);
+        assert_eq!(orders.get_by_cloid("c-3strike").unwrap().status, OrderStatus::Open);
+
+        // Pass 3 -> strike 3, transitions to Canceled with 3-strike reason
+        let r3 = reconcile.reconcile_account_open_orders("acc-1").await.unwrap();
+        assert_eq!(r3, 1);
+        let final_ord = orders.get_by_cloid("c-3strike").unwrap();
+        assert_eq!(final_ord.status, OrderStatus::Canceled);
+        assert_eq!(
+            final_ord.error.as_deref(),
+            Some("对账连续 3 次确认已不在挂单簿")
+        );
+    }
+
+    #[tokio::test]
+    async fn three_strike_counter_resets_when_order_update_arrives() {
+        let (tx, _) = broadcast::channel(32);
+        let orders = Arc::new(OrderStore::new());
+        let accounts = Arc::new(AccountManager::new(Arc::clone(&orders), tx.clone()));
+        let venue = Arc::new(ReconcileMockVenue::new("lighter"));
+        accounts
+            .register_venue(
+                "acc-1".into(),
+                "lighter".into(),
+                Arc::clone(&venue) as Arc<dyn PrivateVenue>,
+                false,
+            )
+            .await
+            .unwrap();
+        let reconcile = ReconcileEngine::new(accounts, Arc::clone(&orders), tx);
+
+        let open_ord = sample_order("c-reset", OrderStatus::Open, 0.0);
+        orders.insert_pending(open_ord).unwrap();
+
+        // 2 misses -> still Open
+        reconcile.reconcile_account_open_orders("acc-1").await.unwrap();
+        reconcile.reconcile_account_open_orders("acc-1").await.unwrap();
+        assert_eq!(orders.get_by_cloid("c-reset").unwrap().status, OrderStatus::Open);
+
+        // Simulate WS/REST order update arriving -> resets strike counter to 0
+        orders.upsert_from_venue_order(&Order {
+            order_id: "oid-1".into(),
+            client_order_id: "c-reset".into(),
+            exchange_id: "lighter".into(),
+            account_id: "acc-1".into(),
+            symbol: "BTC".into(),
+            side: "buy".into(),
+            order_type: "ioc".into(),
+            quantity: 1.0,
+            price: Some(50_000.0),
+            status: OrderStatus::Open,
+            ts: now_ms(),
+            trigger_px: None,
+            tpsl: None,
+            filled_quantity: 0.0,
+            average_fill_price: None,
+        });
+
+        // Next 2 misses must STILL keep order Open (reset worked)
+        reconcile.reconcile_account_open_orders("acc-1").await.unwrap();
+        reconcile.reconcile_account_open_orders("acc-1").await.unwrap();
+        assert_eq!(orders.get_by_cloid("c-reset").unwrap().status, OrderStatus::Open);
     }
 }

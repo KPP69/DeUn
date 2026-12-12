@@ -1,6 +1,7 @@
 //! Manual trading, order query, and fill history Tauri IPC commands.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use deun_core::{OrderInfo, OrderRequest, PlaceOrderInput, TradeInfo};
 use tauri::State;
@@ -37,11 +38,22 @@ pub async fn place_order(
         trigger_is_market: input.trigger_is_market,
     };
 
-    state
+    let is_immediate_type = req.order_type.eq_ignore_ascii_case("ioc")
+        || req.order_type.eq_ignore_ascii_case("market");
+    let account_id = req.account_id.clone();
+    let ord = state
         .execution
         .place_order(req, "manual")
         .await
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+    if is_immediate_type && !ord.status.is_terminal() {
+        let cloid = ord.client_order_id.clone();
+        return Ok(state
+            .reconcile
+            .wait_order_settled(&account_id, &cloid, ord, Duration::from_secs(5))
+            .await);
+    }
+    Ok(ord)
 }
 
 #[tauri::command]

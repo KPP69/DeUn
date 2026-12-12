@@ -19,7 +19,7 @@ pub use engine::{ExecutionEngine, ExecutionError};
 pub use orders::{OrderSnapshot, OrderStore};
 pub use reconcile::{
     DualLegPositionCheck, POST_FILL_GRACE_MS, RECONCILE_POLL_STEPS_MS, ReconcileEngine,
-    ReconcileOutcome,
+    ReconcileOutcome, UNKNOWN_OID_STRIKE_THRESHOLD,
 };
 
 /// Outbound execution broadcast events consumed by strategy engines and UI bridges.

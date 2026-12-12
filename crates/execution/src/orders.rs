@@ -44,6 +44,12 @@ struct Inner {
     pending_orphan_fills: HashMap<(String, String), Vec<TradeInfo>>,
     pending_orphan_ring: VecDeque<(String, String)>,
     pending_orphan_count: usize,
+    /// Authoritative real-fill VWAP accumulator per `cloid`: `(filled_qty_sum, filled_notional_sum)`.
+    /// Once populated by real `TradeInfo` fills, REST/WS order snapshots never overwrite
+    /// `average_fill_price` with limit prices or zero.
+    real_fill_vwap: HashMap<String, (f64, f64)>,
+    /// Consecutive `NotFound` reconcile misses per `cloid` for 3-strike cancel protection.
+    missing_strikes: HashMap<String, u32>,
 }
 
 fn apply_late_fill_to_archived(order: &mut OrderInfo, qty: f64, price: f64, ts_ms: i64) {
@@ -129,17 +135,25 @@ impl Inner {
                 } else {
                     now_ms()
                 };
+                let real_vwap = self.accumulate_real_fill_vwap(cloid, fill.quantity, fill.price);
+                self.missing_strikes.remove(cloid);
                 if let Some(order) = self.active.get_mut(cloid) {
                     if !fill.order_id.is_empty() && order.order_id.is_empty() {
                         order.order_id = fill.order_id.clone();
                     }
                     let _ = order.apply_fill(fill.quantity, fill.price, ts);
+                    if let Some(vwap) = real_vwap {
+                        order.average_fill_price = Some(vwap);
+                    }
                 } else if let Some(order) = self
                     .history
                     .iter_mut()
                     .find(|o| o.client_order_id == cloid)
                 {
                     apply_late_fill_to_archived(order, fill.quantity, fill.price, ts);
+                    if let Some(vwap) = real_vwap {
+                        order.average_fill_price = Some(vwap);
+                    }
                 }
             }
         }
@@ -155,11 +169,13 @@ impl Inner {
         }
         self.history.push_front(info);
         while self.history.len() > MAX_HISTORY {
-            if let Some(evicted) = self.history.pop_back()
-                && !evicted.order_id.is_empty()
-            {
-                self.oid_index
-                    .remove(&(evicted.account_id, evicted.order_id));
+            if let Some(evicted) = self.history.pop_back() {
+                self.real_fill_vwap.remove(&evicted.client_order_id);
+                self.missing_strikes.remove(&evicted.client_order_id);
+                if !evicted.order_id.is_empty() {
+                    self.oid_index
+                        .remove(&(evicted.account_id, evicted.order_id));
+                }
             }
         }
     }
@@ -170,10 +186,35 @@ impl Inner {
             .get(cloid)
             .is_some_and(|o| o.status.is_terminal());
         if is_term && let Some(info) = self.active.remove(cloid) {
+            self.missing_strikes.remove(cloid);
             self.push_history(info.clone());
             return Some(info);
         }
         self.active.get(cloid).cloned()
+    }
+
+    fn accumulate_real_fill_vwap(&mut self, cloid: &str, qty: f64, price: f64) -> Option<f64> {
+        if !qty.is_finite() || qty <= 0.0 || !price.is_finite() || price <= 0.0 {
+            return self.real_fill_vwap_for(cloid);
+        }
+        let entry = self
+            .real_fill_vwap
+            .entry(cloid.to_string())
+            .or_insert((0.0, 0.0));
+        entry.0 += qty;
+        entry.1 += qty * price;
+        if entry.0 > 0.0 {
+            Some(entry.1 / entry.0)
+        } else {
+            None
+        }
+    }
+
+    fn real_fill_vwap_for(&self, cloid: &str) -> Option<f64> {
+        self.real_fill_vwap
+            .get(cloid)
+            .filter(|(q, n)| q.is_finite() && *q > 0.0 && n.is_finite() && *n > 0.0)
+            .map(|(q, n)| n / q)
     }
 
     fn record_fill_seen(&mut self, trade: &TradeInfo) -> bool {
@@ -318,6 +359,9 @@ impl OrderStore {
             return existing.clone();
         }
 
+        g.missing_strikes.remove(&cloid);
+        let protected_vwap = g.real_fill_vwap_for(&cloid);
+
         if let Some(existing) = g.active.get_mut(&cloid) {
             if !wire.order_id.is_empty() && existing.order_id != wire.order_id {
                 existing.order_id = wire.order_id.clone();
@@ -326,9 +370,16 @@ impl OrderStore {
                 existing.filled_quantity = wire.filled_quantity.min(existing.quantity);
                 existing.remaining_quantity =
                     (existing.quantity - existing.filled_quantity).max(0.0);
-                if wire.average_fill_price.is_some() {
-                    existing.average_fill_price = wire.average_fill_price;
+                if let Some(vwap) = protected_vwap {
+                    existing.average_fill_price = Some(vwap);
+                } else if let Some(px) = wire.average_fill_price
+                    && px.is_finite()
+                    && px > 0.0
+                {
+                    existing.average_fill_price = Some(px);
                 }
+            } else if let Some(vwap) = protected_vwap {
+                existing.average_fill_price = Some(vwap);
             }
             if wire.price.is_some() && existing.price.is_none() {
                 existing.price = wire.price;
@@ -441,11 +492,16 @@ impl OrderStore {
             .insert((trade.account_id.clone(), trade.symbol.clone()), ts);
 
         let updated = if let Some(ref cloid) = cloid {
+            g.missing_strikes.remove(cloid);
+            let real_vwap = g.accumulate_real_fill_vwap(cloid, trade.quantity, trade.price);
             if let Some(order) = g.active.get_mut(cloid) {
                 if !trade.order_id.is_empty() && order.order_id.is_empty() {
                     order.order_id = trade.order_id.clone();
                 }
                 let _ = order.apply_fill(trade.quantity, trade.price, ts);
+                if let Some(vwap) = real_vwap {
+                    order.average_fill_price = Some(vwap);
+                }
                 let oid = order.order_id.clone();
                 let acc = order.account_id.clone();
                 g.index_oid(&acc, &oid, cloid);
@@ -458,6 +514,9 @@ impl OrderStore {
                 // Late partial fill after terminal archival: accumulate in-place without
                 // ever regressing the terminal status.
                 apply_late_fill_to_archived(order, trade.quantity, trade.price, ts);
+                if let Some(vwap) = real_vwap {
+                    order.average_fill_price = Some(vwap);
+                }
                 Some(order.clone())
             } else {
                 None
@@ -467,6 +526,23 @@ impl OrderStore {
         };
 
         Some((trade, updated))
+    }
+
+    /// Increment and return consecutive missing-order reconcile strikes for `cloid`.
+    pub fn record_missing_strike(&self, cloid: &str) -> u32 {
+        let mut g = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        let entry = g.missing_strikes.entry(cloid.to_string()).or_insert(0);
+        *entry = entry.saturating_add(1);
+        *entry
+    }
+
+    /// Clear consecutive missing-order reconcile strikes for `cloid`.
+    pub fn clear_missing_strike(&self, cloid: &str) {
+        self.inner
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .missing_strikes
+            .remove(cloid);
     }
 
     /// Timestamp (unix ms) of the latest fill recorded for `(account_id, symbol)`.
@@ -702,5 +778,119 @@ mod tests {
         }
         assert_eq!(store.history_orders(None, MAX_HISTORY + 100).len(), MAX_HISTORY);
         assert!(store.active_orders(None).is_empty());
+    }
+
+    #[test]
+    fn real_fill_vwap_is_immune_to_snapshot_limit_price_or_zero_overwrite() {
+        let store = OrderStore::new();
+        let mut ord = sample_pending("c-vwap");
+        ord.quantity = 1.0;
+        ord.remaining_quantity = 1.0;
+        ord.price = Some(90_000.0);
+        store.insert_pending(ord).unwrap();
+        store
+            .transition("c-vwap", OrderStatus::Submitted, None, 1001)
+            .unwrap();
+        store.upsert_from_venue_order(&Order {
+            order_id: "oid-vwap".into(),
+            client_order_id: "c-vwap".into(),
+            exchange_id: "hyperliquid".into(),
+            account_id: "acc-1".into(),
+            symbol: "BTC".into(),
+            side: "buy".into(),
+            order_type: "limit".into(),
+            quantity: 1.0,
+            price: Some(90_000.0),
+            status: OrderStatus::Open,
+            ts: 1002,
+            trigger_px: None,
+            tpsl: None,
+            filled_quantity: 0.0,
+            average_fill_price: None,
+        });
+
+        // Two partial real fills: 0.4 @ 89000 + 0.2 @ 89600 -> VWAP = (35600 + 17920) / 0.6 = 89200.0
+        store
+            .apply_trade_fill(TradeInfo {
+                trade_id: "tf-1".into(),
+                exchange_id: "hyperliquid".into(),
+                order_id: "oid-vwap".into(),
+                client_order_id: "c-vwap".into(),
+                account_id: "acc-1".into(),
+                symbol: "BTC".into(),
+                side: "buy".into(),
+                price: 89_000.0,
+                quantity: 0.4,
+                fee: None,
+                fee_currency: None,
+                timestamp: 1010,
+            })
+            .expect("fill 1");
+        let (_, after2) = store
+            .apply_trade_fill(TradeInfo {
+                trade_id: "tf-2".into(),
+                exchange_id: "hyperliquid".into(),
+                order_id: "oid-vwap".into(),
+                client_order_id: "c-vwap".into(),
+                account_id: "acc-1".into(),
+                symbol: "BTC".into(),
+                side: "buy".into(),
+                price: 89_600.0,
+                quantity: 0.2,
+                fee: None,
+                fee_currency: None,
+                timestamp: 1020,
+            })
+            .expect("fill 2");
+        let vwap = after2.unwrap().average_fill_price.unwrap();
+        assert!((vwap - 89_200.0).abs() < 1e-6);
+
+        // Subsequent REST/WS order snapshot reporting limit price (90000) or 0.0 must NOT overwrite VWAP.
+        let snap1 = store.upsert_from_venue_order(&Order {
+            order_id: "oid-vwap".into(),
+            client_order_id: "c-vwap".into(),
+            exchange_id: "hyperliquid".into(),
+            account_id: "acc-1".into(),
+            symbol: "BTC".into(),
+            side: "buy".into(),
+            order_type: "limit".into(),
+            quantity: 1.0,
+            price: Some(90_000.0),
+            status: OrderStatus::PartiallyFilled,
+            ts: 1030,
+            trigger_px: None,
+            tpsl: None,
+            filled_quantity: 0.7,
+            average_fill_price: Some(90_000.0),
+        });
+        assert!((snap1.average_fill_price.unwrap() - 89_200.0).abs() < 1e-6);
+
+        let snap2 = store.upsert_from_venue_order(&Order {
+            order_id: "oid-vwap".into(),
+            client_order_id: "c-vwap".into(),
+            exchange_id: "hyperliquid".into(),
+            account_id: "acc-1".into(),
+            symbol: "BTC".into(),
+            side: "buy".into(),
+            order_type: "limit".into(),
+            quantity: 1.0,
+            price: Some(90_000.0),
+            status: OrderStatus::PartiallyFilled,
+            ts: 1040,
+            trigger_px: None,
+            tpsl: None,
+            filled_quantity: 0.8,
+            average_fill_price: Some(0.0),
+        });
+        assert!((snap2.average_fill_price.unwrap() - 89_200.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn missing_strikes_increment_and_clear_on_update() {
+        let store = OrderStore::new();
+        assert_eq!(store.record_missing_strike("c-strike"), 1);
+        assert_eq!(store.record_missing_strike("c-strike"), 2);
+        store.clear_missing_strike("c-strike");
+        assert_eq!(store.record_missing_strike("c-strike"), 1);
     }
 }

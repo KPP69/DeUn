@@ -333,6 +333,147 @@ async fn wait_for_next_event(
     }
 }
 
+/// Outcome of evaluating the 30m warmup + net-of-fee threshold gate for one tick.
+#[derive(Debug, PartialEq)]
+pub(crate) struct CalibrationGateOutcome {
+    pub allow_new_open: bool,
+    pub skip_tick: bool,
+    pub phase: Option<&'static str>,
+    pub note: Option<String>,
+    pub backfill: Option<(f64, f64, f64)>,
+}
+
+fn apply_holding_threshold_fallback(live_params: &mut SpreadParams, base_params: &SpreadParams) {
+    if !live_params.midline_bps.is_finite() {
+        live_params.midline_bps = 0.0;
+    }
+    if !live_params.upper_bps.is_finite() || live_params.upper_bps <= 0.0 {
+        live_params.upper_bps = base_params.auto_min_upper_bps.max(1.0);
+    }
+    if !live_params.lower_bps.is_finite() || live_params.lower_bps <= 0.0 {
+        live_params.lower_bps = base_params.auto_min_lower_bps.max(1.0);
+    }
+}
+
+/// Evaluate warmup & net-threshold gating while exempting active positions from
+/// being blocked from closing (`allow_new_open = false`, `skip_tick = false`).
+pub(crate) fn resolve_live_calibration_gate(
+    is_auto: bool,
+    is_truly_flat: bool,
+    manual_pa: Option<&crate::spread::config::PremiumAnalysis>,
+    calibrated_override: Option<(f64, f64, f64)>,
+    base_params: &SpreadParams,
+    live_params: &mut SpreadParams,
+) -> CalibrationGateOutcome {
+    let min_up = base_params.auto_min_upper_bps.max(0.0);
+    let min_lo = base_params.auto_min_lower_bps.max(0.0);
+
+    if !is_auto {
+        let Some(pa) = manual_pa else {
+            return CalibrationGateOutcome {
+                allow_new_open: false,
+                skip_tick: is_truly_flat,
+                phase: if is_truly_flat { Some("warmup") } else { None },
+                note: None,
+                backfill: None,
+            };
+        };
+        if pa.minutes < WARMUP_MIN_MINUTES as f64 {
+            if is_truly_flat {
+                return CalibrationGateOutcome {
+                    allow_new_open: false,
+                    skip_tick: true,
+                    phase: Some("warmup"),
+                    note: Some(format!("预热 {:.0}/{}m", pa.minutes, WARMUP_MIN_MINUTES)),
+                    backfill: None,
+                };
+            }
+            apply_holding_threshold_fallback(live_params, base_params);
+            return CalibrationGateOutcome {
+                allow_new_open: false,
+                skip_tick: false,
+                phase: None,
+                note: None,
+                backfill: None,
+            };
+        }
+
+        live_params.midline_bps = pa.midline;
+        live_params.upper_bps = pa.upper;
+        live_params.lower_bps = pa.lower;
+        let backfill = Some((pa.midline, pa.upper, pa.lower));
+
+        if pa.upper < min_up || pa.lower < min_lo {
+            if is_truly_flat {
+                return CalibrationGateOutcome {
+                    allow_new_open: false,
+                    skip_tick: true,
+                    phase: Some("watching"),
+                    note: Some(format!(
+                        "扣费净空间不足（上轨 {:.1} / 下轨 {:.1} bps，门槛 {:.1} / {:.1}）",
+                        pa.upper, pa.lower, min_up, min_lo
+                    )),
+                    backfill,
+                };
+            }
+            apply_holding_threshold_fallback(live_params, base_params);
+            return CalibrationGateOutcome {
+                allow_new_open: false,
+                skip_tick: false,
+                phase: None,
+                note: None,
+                backfill,
+            };
+        }
+
+        CalibrationGateOutcome {
+            allow_new_open: true,
+            skip_tick: false,
+            phase: None,
+            note: None,
+            backfill,
+        }
+    } else if let Some((m, u, l)) = calibrated_override {
+        live_params.midline_bps = m;
+        live_params.upper_bps = u;
+        live_params.lower_bps = l;
+        if !is_truly_flat && (u < min_up || l < min_lo) {
+            apply_holding_threshold_fallback(live_params, base_params);
+            return CalibrationGateOutcome {
+                allow_new_open: false,
+                skip_tick: false,
+                phase: None,
+                note: None,
+                backfill: None,
+            };
+        }
+        CalibrationGateOutcome {
+            allow_new_open: true,
+            skip_tick: false,
+            phase: None,
+            note: None,
+            backfill: None,
+        }
+    } else if !is_truly_flat {
+        apply_holding_threshold_fallback(live_params, base_params);
+        CalibrationGateOutcome {
+            allow_new_open: false,
+            skip_tick: false,
+            phase: None,
+            note: None,
+            backfill: None,
+        }
+    } else {
+        CalibrationGateOutcome {
+            allow_new_open: false,
+            skip_tick: true,
+            phase: Some("warmup"),
+            note: Some("预热未满，等待标定完成".to_string()),
+            backfill: None,
+        }
+    }
+}
+
 /// Main event-driven async loop for a `"spread"` strategy instance.
 pub(crate) async fn run_spread_loop(ctx: SpreadLoopCtx) {
     let owner = format!("strategy:{}", ctx.id);
@@ -693,51 +834,34 @@ pub(crate) async fn run_spread_loop(ctx: SpreadLoopCtx) {
             continue;
         }
 
-        // Manual mode unified 30m warmup + net-of-fee calibration backfill + threshold gate.
+        // Unified 30m warmup + net-of-fee calibration backfill + position-safe threshold gate.
         let mut live_params = inst.params.clone();
         live_params.fee_bps_a = live_fee_a;
         live_params.fee_bps_b = live_fee_b;
 
-        if !is_auto {
-            let pa = ctx.auto_pool.analyze_pair(&pair_key, fee_total);
-            if pa.minutes < WARMUP_MIN_MINUTES as f64 {
-                if is_truly_flat {
-                    update_runtime_phase(
-                        &ctx,
-                        now,
-                        "warmup",
-                        Some(format!("预热 {:.0}/{}m", pa.minutes, WARMUP_MIN_MINUTES)),
-                        None,
-                    );
-                    continue;
-                }
-            } else {
-                live_params.midline_bps = pa.midline;
-                live_params.upper_bps = pa.upper;
-                live_params.lower_bps = pa.lower;
-                backfill_slot_calibration(&ctx, None, Some((pa.midline, pa.upper, pa.lower)), false);
-
-                let min_up = inst.params.auto_min_upper_bps.max(0.0);
-                let min_lo = inst.params.auto_min_lower_bps.max(0.0);
-                if is_truly_flat && (pa.upper < min_up || pa.lower < min_lo) {
-                    update_runtime_phase(
-                        &ctx,
-                        now,
-                        "watching",
-                        Some(format!(
-                            "扣费净空间不足（上轨 {:.1} / 下轨 {:.1} bps，门槛 {:.1} / {:.1}）",
-                            pa.upper, pa.lower, min_up, min_lo
-                        )),
-                        None,
-                    );
-                    continue;
-                }
-            }
-        } else if let Some((m, u, l)) = calibrated_override {
-            live_params.midline_bps = m;
-            live_params.upper_bps = u;
-            live_params.lower_bps = l;
+        let manual_pa = if !is_auto {
+            Some(ctx.auto_pool.analyze_pair(&pair_key, fee_total))
+        } else {
+            None
+        };
+        let gate = resolve_live_calibration_gate(
+            is_auto,
+            is_truly_flat,
+            manual_pa.as_ref(),
+            calibrated_override,
+            &inst.params,
+            &mut live_params,
+        );
+        if let Some(cal) = gate.backfill {
+            backfill_slot_calibration(&ctx, None, Some(cal), false);
         }
+        if gate.skip_tick {
+            if let Some(phase) = gate.phase {
+                update_runtime_phase(&ctx, now, phase, gate.note, None);
+            }
+            continue;
+        }
+        let allow_new_open = gate.allow_new_open;
 
         if let Err(stale_reason) = check_book_freshness(&ctx.realtime, &leg_a, &leg_b, now) {
             update_runtime_phase(&ctx, now, "stale_book", Some(stale_reason), None);
@@ -793,6 +917,19 @@ pub(crate) async fn run_spread_loop(ctx: SpreadLoopCtx) {
             );
             continue;
         };
+
+        // Position safety exemption: when warmup is incomplete or net space is below threshold,
+        // strictly block new opens/adds while allowing reduce_only closes to execute normally.
+        if !allow_new_open && !sig.is_close {
+            update_runtime_phase(
+                &ctx,
+                now,
+                "watching",
+                Some("持仓中（预热未满或净空间不足，仅允许平仓）".to_string()),
+                None,
+            );
+            continue;
+        }
 
         // Check tiered cooldown pauses before opening (reduce_only closes bypass margin/strategy pause).
         if !sig.is_close
@@ -1421,5 +1558,83 @@ mod tests {
         assert!(guard2
             .active_pause_reason("s-other", "hyperliquid", "arcus", "acc-b", "acc-c", now + 1000)
             .is_some());
+    }
+
+    #[test]
+    fn holding_position_exempts_warmup_and_threshold_gates_for_close_only() {
+        use crate::spread::config::PremiumAnalysis;
+        let base = SpreadParams {
+            midline_bps: 2.0,
+            upper_bps: 0.0,
+            lower_bps: 0.0,
+            auto_min_upper_bps: 8.0,
+            auto_min_lower_bps: 6.0,
+            ..SpreadParams::default()
+        };
+
+        // 1) Manual + flat + <30m warmup -> skip_tick with warmup phase
+        let pa_warmup = PremiumAnalysis {
+            samples: 10,
+            minutes: 5.0,
+            midline: 0.0,
+            upper: 0.0,
+            lower: 0.0,
+            trigger_per_day: vec![],
+            warnings: vec![],
+        };
+        let mut live = base.clone();
+        let g = resolve_live_calibration_gate(false, true, Some(&pa_warmup), None, &base, &mut live);
+        assert!(g.skip_tick);
+        assert!(!g.allow_new_open);
+        assert_eq!(g.phase, Some("warmup"));
+
+        // 2) Manual + holding + <30m warmup -> NOT skipped, allow_new_open=false, fallback upper/lower > 0
+        let mut live = base.clone();
+        let g = resolve_live_calibration_gate(false, false, Some(&pa_warmup), None, &base, &mut live);
+        assert!(!g.skip_tick);
+        assert!(!g.allow_new_open);
+        assert!((live.midline_bps - 2.0).abs() < 1e-9);
+        assert!((live.upper_bps - 8.0).abs() < 1e-9);
+        assert!((live.lower_bps - 6.0).abs() < 1e-9);
+
+        // 3) Manual + holding + >=30m but net space below threshold -> NOT skipped, allow_new_open=false
+        let pa_low = PremiumAnalysis {
+            samples: 40,
+            minutes: 35.0,
+            midline: 1.5,
+            upper: -2.0,
+            lower: 4.0,
+            trigger_per_day: vec![],
+            warnings: vec![],
+        };
+        let mut live = base.clone();
+        let g = resolve_live_calibration_gate(false, false, Some(&pa_low), None, &base, &mut live);
+        assert!(!g.skip_tick);
+        assert!(!g.allow_new_open);
+        assert!((live.midline_bps - 1.5).abs() < 1e-9);
+        assert!((live.upper_bps - 8.0).abs() < 1e-9); // <=0 fallback
+        assert!((live.lower_bps - 4.0).abs() < 1e-9); // positive kept
+
+        // 4) Auto + holding + no calibrated_override -> NOT skipped, allow_new_open=false, fallback applied
+        let mut live = base.clone();
+        let g = resolve_live_calibration_gate(true, false, None, None, &base, &mut live);
+        assert!(!g.skip_tick);
+        assert!(!g.allow_new_open);
+        assert!((live.upper_bps - 8.0).abs() < 1e-9);
+        assert!((live.lower_bps - 6.0).abs() < 1e-9);
+
+        // 5) Auto + holding + calibrated_override below threshold -> NOT skipped, allow_new_open=false
+        let mut live = base.clone();
+        let g = resolve_live_calibration_gate(true, false, None, Some((1.0, 3.0, 0.0)), &base, &mut live);
+        assert!(!g.skip_tick);
+        assert!(!g.allow_new_open);
+        assert!((live.upper_bps - 3.0).abs() < 1e-9);
+        assert!((live.lower_bps - 6.0).abs() < 1e-9);
+
+        // 6) Auto + holding + calibrated_override passes threshold -> allow_new_open=true
+        let mut live = base.clone();
+        let g = resolve_live_calibration_gate(true, false, None, Some((1.0, 12.0, 10.0)), &base, &mut live);
+        assert!(!g.skip_tick);
+        assert!(g.allow_new_open);
     }
 }

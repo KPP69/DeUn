@@ -6,9 +6,12 @@ use std::time::Duration;
 
 use tauri::{WebviewUrl, WebviewWindowBuilder};
 use tracing_subscriber::EnvFilter;
+use tracing_subscriber::layer::SubscriberExt;
+use tracing_subscriber::util::SubscriberInitExt;
 
 pub mod bridge;
 pub mod commands;
+pub mod logging;
 pub mod state;
 pub mod storage;
 
@@ -65,16 +68,23 @@ pub fn run() {
     #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();
 
-    let _ = tracing_subscriber::fmt()
-        .with_env_filter(
-            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
-        )
-        .try_init();
-
     let (data_dir, portable) = resolve_data_dir();
     install_panic_hook(data_dir.clone());
 
-    let app_state = match AppState::init(data_dir.clone(), portable) {
+    let log_writer = logging::RollingFileWriter::new(data_dir.join("logs"));
+    let env_filter =
+        EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+    let stderr_layer = tracing_subscriber::fmt::layer().with_writer(std::io::stderr);
+    let file_layer = tracing_subscriber::fmt::layer()
+        .with_ansi(false)
+        .with_writer(log_writer.clone());
+    let _ = tracing_subscriber::registry()
+        .with(env_filter)
+        .with(stderr_layer)
+        .with(file_layer)
+        .try_init();
+
+    let app_state = match AppState::init_with_logger(data_dir.clone(), portable, Some(log_writer)) {
         Ok(state) => state,
         Err(err) => {
             append_crash_log(&data_dir, &format!("AppState::init failed: {err}"));

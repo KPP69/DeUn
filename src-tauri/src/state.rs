@@ -13,11 +13,12 @@ use deun_execution::{
     AccountManager, ExecutionEngine, ExecutionEvent, OrderStore, ReconcileEngine,
 };
 use deun_market_data::{MarketCatalog, RealtimeEngine};
-use deun_strategy::{PremiumStore, StrategyEvent, StrategyManager};
+use deun_strategy::{PremiumStore, RoundStore, StrategyEvent, StrategyManager};
 use deun_venues::common::now_ms;
 use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast;
 
+use crate::logging::RollingFileWriter;
 use crate::storage::Storage;
 
 const MAX_LOGS: usize = 200;
@@ -90,13 +91,24 @@ pub struct AppState {
     pub logs: Arc<RwLock<VecDeque<LogEntry>>>,
     pub fills: Arc<RwLock<VecDeque<TradeInfo>>>,
     pub log_tx: broadcast::Sender<LogEntry>,
+    pub log_writer: RollingFileWriter,
 }
 
 impl AppState {
     /// Initialize all subsystems synchronously on the main thread (P0-1: zero `tokio::spawn`).
     pub fn init(data_dir: PathBuf, portable: bool) -> Result<Arc<Self>, String> {
+        Self::init_with_logger(data_dir, portable, None)
+    }
+
+    /// Initialize all subsystems with an optional shared [`RollingFileWriter`].
+    pub fn init_with_logger(
+        data_dir: PathBuf,
+        portable: bool,
+        log_writer: Option<RollingFileWriter>,
+    ) -> Result<Arc<Self>, String> {
         let log_dir = data_dir.join("logs");
         let _ = std::fs::create_dir_all(&log_dir);
+        let log_writer = log_writer.unwrap_or_else(|| RollingFileWriter::new(log_dir.clone()));
 
         let storage = Arc::new(Storage::open(&data_dir)?);
 
@@ -126,13 +138,16 @@ impl AppState {
             Arc::clone(&orders),
             exec_tx.clone(),
         ));
-        let execution = Arc::new(ExecutionEngine::new(
-            Arc::clone(&accounts),
-            Arc::clone(&orders),
-            Arc::clone(&catalog),
-            Arc::clone(&reconcile),
-            exec_tx,
-        ));
+        let execution = Arc::new(
+            ExecutionEngine::new(
+                Arc::clone(&accounts),
+                Arc::clone(&orders),
+                Arc::clone(&catalog),
+                Arc::clone(&reconcile),
+                exec_tx,
+            )
+            .with_realtime(Arc::clone(&realtime)),
+        );
 
         let (strat_tx, _) = broadcast::channel::<StrategyEvent>(256);
         let strategies = Arc::new(StrategyManager::new(
@@ -146,6 +161,11 @@ impl AppState {
         let premium_store: Arc<dyn PremiumStore> = storage.clone();
         strategies.set_premium_store(premium_store);
         let _ = strategies.hydrate_premium_from_store();
+
+        // Inject SQLite RoundStore & hydrate in-flight open_rounds across restarts.
+        let round_store: Arc<dyn RoundStore> = storage.clone();
+        strategies.set_round_store(round_store);
+        let _ = strategies.hydrate_open_rounds();
 
         strategies
             .rounds()
@@ -179,6 +199,7 @@ impl AppState {
             logs: Arc::new(RwLock::new(VecDeque::with_capacity(MAX_LOGS))),
             fills: Arc::new(RwLock::new(fills_buf)),
             log_tx,
+            log_writer,
         }))
     }
 
@@ -232,6 +253,13 @@ impl AppState {
                 g.pop_front();
             }
         }
+        self.log_writer.append_line(&format!(
+            "[{}] [{}] [{}] {}",
+            entry.ts,
+            entry.level.to_uppercase(),
+            entry.source,
+            entry.message
+        ));
         let _ = self.log_tx.send(entry);
     }
 

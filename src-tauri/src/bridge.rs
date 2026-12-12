@@ -43,8 +43,12 @@ impl WsLogDeduper {
 
 /// Start background event bridges and periodic order reconciliation.
 pub fn spawn_bridges(app: AppHandle, state: Arc<AppState>) {
-    // 1. Periodic order reconciliation every 30s.
-    drop(state.reconcile.spawn_periodic(Duration::from_secs(30)));
+    // 1. Adaptive periodic order reconciliation: 20s healthy / 5s WS-degraded.
+    drop(
+        state
+            .reconcile
+            .spawn_adaptive_periodic(Duration::from_secs(20), Duration::from_secs(5)),
+    );
 
     // 2. MarketEvent bridge -> market://book (100ms dirty-set coalesced) & catalog://updated
     {
