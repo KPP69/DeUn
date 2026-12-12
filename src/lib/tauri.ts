@@ -182,3 +182,6 @@ export function onOrderUpdate(cb: (o: OrderInfo) => void): Promise<UnlistenFn> {
 export function onLog(cb: (l: LogEntry) => void): Promise<UnlistenFn> {
   return listen<LogEntry>("app://log", (e) => cb(e.payload));
 }
+export function onStrategyView(cb: (v: StrategyView) => void): Promise<UnlistenFn> {
+  return listen<StrategyView>("strategy://view", (e) => cb(e.payload));
+}

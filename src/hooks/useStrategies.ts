@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { api } from "../lib/tauri";
+import { api, onStrategyView } from "../lib/tauri";
 import type {
   AutoPoolAnalysis,
   CommonSymbolRank,
@@ -26,14 +26,46 @@ export function useStrategies() {
     void fetchAll();
   }, [fetchAll]);
 
+  const [liveViews, setLiveViews] = useState<StrategyView[] | null>(null);
+
   useEffect(() => {
+    if (list.data !== null) {
+      setLiveViews(list.data);
+    }
+  }, [list.data]);
+
+  useEffect(() => {
+    let cancelled = false;
+    let unlisten: (() => void) | undefined;
+    void onStrategyView((view) => {
+      if (cancelled) return;
+      setLiveViews((prev) => {
+        if (!prev) return [view];
+        const idx = prev.findIndex((item) => item.id === view.id);
+        if (idx === -1) return prev;
+        const next = [...prev];
+        next[idx] = view;
+        return next;
+      });
+    })
+      .then((u) => {
+        if (cancelled) u();
+        else unlisten = u;
+      })
+      .catch(() => {});
+
     const t = setInterval(() => list.refresh(), 10_000);
-    return () => clearInterval(t);
+    return () => {
+      cancelled = true;
+      unlisten?.();
+      clearInterval(t);
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   const tradable = (venueSchemas ?? []).filter((s) => s.capabilities?.trading ?? s.supportsTrading);
-  const instances = list.data ?? [];
+  const effectiveData = liveViews ?? list.data;
+  const instances = effectiveData ?? [];
 
   const [rankedSymbols, setRankedSymbols] = useState<CommonSymbolRank[] | null>(null);
   const [symbolsLoading, setSymbolsLoading] = useState(false);
@@ -154,7 +186,7 @@ export function useStrategies() {
 
   return {
     instances,
-    listData: list.data,
+    listData: effectiveData,
     listLoading: list.loading,
     listError: list.error,
     refreshList: list.refresh,

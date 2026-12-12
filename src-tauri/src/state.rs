@@ -116,6 +116,11 @@ impl AppState {
         orders.hydrate_snapshot(storage.load_orders_snapshot());
 
         let accounts = Arc::new(AccountManager::new(Arc::clone(&orders), exec_tx.clone()));
+        if let Ok(saved_accounts) = storage.list_accounts() {
+            for acc in saved_accounts {
+                accounts.set_account_fees(&acc.id, acc.maker_fee_pct, acc.taker_fee_pct);
+            }
+        }
         let reconcile = Arc::new(ReconcileEngine::new(
             Arc::clone(&accounts),
             Arc::clone(&orders),

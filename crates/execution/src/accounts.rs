@@ -34,6 +34,8 @@ pub struct AccountManager {
     leverage_cache: RwLock<HashMap<(String, String), u32>>,
     /// Saved `(exchange_id, creds)` per connected account for hot proxy reconnects.
     reconnect_specs: RwLock<HashMap<String, (String, serde_json::Value)>>,
+    /// Single source of truth for per-account `(maker_fee_pct, taker_fee_pct)` in memory.
+    fee_rates: RwLock<HashMap<String, (f64, f64)>>,
 }
 
 impl AccountManager {
@@ -64,7 +66,59 @@ impl AccountManager {
             consumer_task: RwLock::new(consumer_task),
             leverage_cache: RwLock::new(HashMap::new()),
             reconnect_specs: RwLock::new(HashMap::new()),
+            fee_rates: RwLock::new(HashMap::new()),
         }
+    }
+
+    /// Store or update `(maker_fee_pct, taker_fee_pct)` for an account.
+    pub fn set_account_fees(&self, account_id: &str, maker_fee_pct: f64, taker_fee_pct: f64) {
+        let maker = if maker_fee_pct.is_finite() && maker_fee_pct >= 0.0 {
+            maker_fee_pct
+        } else {
+            0.0
+        };
+        let taker = if taker_fee_pct.is_finite() && taker_fee_pct >= 0.0 {
+            taker_fee_pct
+        } else {
+            0.0
+        };
+        self.fee_rates
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(account_id.to_string(), (maker, taker));
+    }
+
+    /// Remove cached fee rates for a deleted account.
+    pub fn remove_account_fees(&self, account_id: &str) {
+        self.fee_rates
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(account_id);
+    }
+
+    /// Read `(maker_fee_pct, taker_fee_pct)` for an account, defaulting to `(0.0, 0.0)`.
+    pub fn get_account_fees(&self, account_id: &str) -> (f64, f64) {
+        self.fee_rates
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(account_id)
+            .copied()
+            .unwrap_or((0.0, 0.0))
+    }
+
+    /// Read the account's Taker fee in basis points (`taker_fee_pct.max(0.0) * 100.0`).
+    pub fn account_taker_fee_bps(&self, account_id: &str) -> f64 {
+        let (_, taker) = self.get_account_fees(account_id);
+        taker.max(0.0) * 100.0
+    }
+
+    /// Look up the account's Taker fee in bps if explicitly registered in `fee_rates`.
+    pub fn lookup_account_taker_fee_bps(&self, account_id: &str) -> Option<f64> {
+        self.fee_rates
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(account_id)
+            .map(|&(_, taker)| taker.max(0.0) * 100.0)
     }
 
     /// Outbound [`PrivateEvent`] sender shared with all connected venues.
@@ -446,4 +500,38 @@ fn spawn_event_consumer(
             }
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn account_fees_crud_and_taker_bps_conversion() {
+        let (tx, _) = broadcast::channel(8);
+        let orders = Arc::new(OrderStore::new());
+        let accounts = AccountManager::new(orders, tx);
+
+        assert_eq!(accounts.get_account_fees("acc-1"), (0.0, 0.0));
+        assert_eq!(accounts.account_taker_fee_bps("acc-1"), 0.0);
+        assert_eq!(accounts.lookup_account_taker_fee_bps("acc-1"), None);
+
+        accounts.set_account_fees("acc-1", 0.01, 0.035);
+        assert_eq!(accounts.get_account_fees("acc-1"), (0.01, 0.035));
+        assert!((accounts.account_taker_fee_bps("acc-1") - 3.5).abs() < 1e-9);
+        assert!((accounts.lookup_account_taker_fee_bps("acc-1").unwrap() - 3.5).abs() < 1e-9);
+
+        // Updating back to 0 must be preserved as an explicit Some(0.0).
+        accounts.set_account_fees("acc-1", 0.0, 0.0);
+        assert_eq!(accounts.get_account_fees("acc-1"), (0.0, 0.0));
+        assert_eq!(accounts.lookup_account_taker_fee_bps("acc-1"), Some(0.0));
+
+        // Negative / NaN values clamp safely to 0.0.
+        accounts.set_account_fees("acc-2", -1.0, f64::NAN);
+        assert_eq!(accounts.get_account_fees("acc-2"), (0.0, 0.0));
+        assert_eq!(accounts.account_taker_fee_bps("acc-2"), 0.0);
+
+        accounts.remove_account_fees("acc-1");
+        assert_eq!(accounts.lookup_account_taker_fee_bps("acc-1"), None);
+    }
 }

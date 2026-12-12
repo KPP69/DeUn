@@ -23,6 +23,7 @@ use tokio::sync::{Semaphore, broadcast};
 use crate::{MarketEvent, MarketEventTx};
 
 const BACKOFF_DURATION: Duration = Duration::from_secs(60);
+const QUOTE_REFRESH_MIN_INTERVAL: Duration = Duration::from_secs(5);
 const ENRICH_CONCURRENCY: usize = 6;
 const FALLBACK_TOP_N: usize = 5;
 const FALLBACK_COOLDOWN: Duration = Duration::from_secs(10);
@@ -58,6 +59,7 @@ struct VenueMetaState {
     last_success_at: Option<i64>,
     last_error: Option<String>,
     backoff_until: Option<Instant>,
+    last_quote_refresh_at: Option<Instant>,
 }
 
 type RankCacheKey = (String, String, u64);
@@ -289,7 +291,10 @@ impl MarketCatalog {
 
     /// Lightweight batch quote refresh (`mark_px`, `index_px`, `funding`, `volume`, `OI`)
     /// for the requested exchanges (or all registered venues when empty).
-    pub async fn refresh_quotes(&self, exchange_ids: &[String]) -> Vec<QuoteVenueResult> {
+    ///
+    /// When `force == false`, venues in failure backoff or refreshed within the last 5s are
+    /// skipped to avoid redundant polling; `force == true` bypasses both gates.
+    pub async fn refresh_quotes(&self, exchange_ids: &[String], force: bool) -> Vec<QuoteVenueResult> {
         let targets: Vec<&'static dyn deun_core::PublicVenue> = if exchange_ids.is_empty() {
             deun_venues::all_public_venues().to_vec()
         } else {
@@ -301,6 +306,39 @@ impl MarketCatalog {
 
         let futs = targets.into_iter().map(|venue| async move {
             let ex_id = venue.id();
+            if !force {
+                let skip_result = {
+                    let st = self.venue_state.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(meta) = st.get(ex_id) {
+                        if meta.backoff_until.is_some_and(|until| Instant::now() < until) {
+                            Some(QuoteVenueResult {
+                                exchange_id: ex_id.to_string(),
+                                updated: 0,
+                                ok: false,
+                                error: meta.last_error.clone(),
+                            })
+                        } else if meta
+                            .last_quote_refresh_at
+                            .is_some_and(|t| t.elapsed() < QUOTE_REFRESH_MIN_INTERVAL)
+                        {
+                            Some(QuoteVenueResult {
+                                exchange_id: ex_id.to_string(),
+                                updated: 0,
+                                ok: true,
+                                error: None,
+                            })
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                };
+                if let Some(res) = skip_result {
+                    return res;
+                }
+            }
+
             match venue.fetch_quotes().await {
                 Ok(updates) => {
                     let updated = self.apply_quote_updates(ex_id, updates);
@@ -311,6 +349,7 @@ impl MarketCatalog {
                         entry.last_success_at = Some(ts);
                         entry.last_error = None;
                         entry.backoff_until = None;
+                        entry.last_quote_refresh_at = Some(Instant::now());
                     }
                     QuoteVenueResult {
                         exchange_id: ex_id.to_string(),
@@ -325,6 +364,7 @@ impl MarketCatalog {
                     let mut st = self.venue_state.lock().unwrap_or_else(|e| e.into_inner());
                     let entry = st.entry(ex_id.to_string()).or_default();
                     entry.last_error = Some(err_str.clone());
+                    entry.backoff_until = Some(Instant::now() + BACKOFF_DURATION);
                     QuoteVenueResult {
                         exchange_id: ex_id.to_string(),
                         updated: 0,

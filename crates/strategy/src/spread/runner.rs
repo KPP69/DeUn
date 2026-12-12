@@ -333,11 +333,19 @@ pub(crate) async fn run_spread_loop(ctx: SpreadLoopCtx) {
             {
                 current_active.clone()
             } else {
+                let live_fee_a = ctx
+                    .accounts
+                    .lookup_account_taker_fee_bps(&inst.leg_a.account_id)
+                    .unwrap_or(inst.params.fee_bps_a);
+                let live_fee_b = ctx
+                    .accounts
+                    .lookup_account_taker_fee_bps(&inst.leg_b.account_id)
+                    .unwrap_or(inst.params.fee_bps_b);
                 let analysis = ctx.auto_pool.analyze_pool(
                     &inst.leg_a.exchange_id,
                     &inst.leg_b.exchange_id,
                     &cached_candidates,
-                    inst.params.fee_bps_a + inst.params.fee_bps_b,
+                    live_fee_a + live_fee_b,
                     inst.params.auto_min_upper_bps,
                     inst.params.auto_min_lower_bps,
                 );
@@ -505,11 +513,23 @@ pub(crate) async fn run_spread_loop(ctx: SpreadLoopCtx) {
             .map(|r| r.signed_qty_a)
             .unwrap_or_else(|| ctx.accounts.position_qty(&leg_a.account_id, &leg_a.symbol));
 
+        let live_fee_a = ctx
+            .accounts
+            .lookup_account_taker_fee_bps(&leg_a.account_id)
+            .unwrap_or(inst.params.fee_bps_a);
+        let live_fee_b = ctx
+            .accounts
+            .lookup_account_taker_fee_bps(&leg_b.account_id)
+            .unwrap_or(inst.params.fee_bps_b);
+        let mut live_params = inst.params.clone();
+        live_params.fee_bps_a = live_fee_a;
+        live_params.fee_bps_b = live_fee_b;
+
         // Full multi-level depth-walking signal evaluation + min_notional + anti-dust close.
         let Some(sig) = signal_engine.evaluate_with_books(
             &book_a,
             &book_b,
-            &inst.params,
+            &live_params,
             signed_pos_a,
             step_a,
             step_b,
@@ -760,8 +780,8 @@ pub(crate) async fn run_spread_loop(ctx: SpreadLoopCtx) {
                             matched_qty,
                             px_a,
                             px_b,
-                            inst.params.fee_bps_a,
-                            inst.params.fee_bps_b,
+                            live_fee_a,
+                            live_fee_b,
                             "reverted",
                             now_ms(),
                         ) {
@@ -780,8 +800,8 @@ pub(crate) async fn run_spread_loop(ctx: SpreadLoopCtx) {
                             matched_qty,
                             px_a,
                             px_b,
-                            inst.params.fee_bps_a,
-                            inst.params.fee_bps_b,
+                            live_fee_a,
+                            live_fee_b,
                             now_ms(),
                         );
                     }

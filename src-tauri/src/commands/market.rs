@@ -97,9 +97,9 @@ pub async fn refresh_market_catalog(
 pub async fn refresh_quotes(
     state: State<'_, Arc<AppState>>,
     exchange_ids: Vec<String>,
-    _force: bool,
+    force: bool,
 ) -> Result<Vec<QuoteVenueResultDto>, String> {
-    let raw = state.catalog.refresh_quotes(&exchange_ids).await;
+    let raw = state.catalog.refresh_quotes(&exchange_ids, force).await;
     Ok(raw
         .into_iter()
         .map(|r| QuoteVenueResultDto {

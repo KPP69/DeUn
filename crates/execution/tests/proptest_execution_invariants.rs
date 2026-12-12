@@ -549,3 +549,80 @@ proptest! {
         prop_assert!(limited.len() <= 5);
     }
 }
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(64))]
+
+    /// AccountManager single-source-of-truth fee rates round-trip accurately,
+    /// convert `taker_fee_pct -> bps` via `* 100.0`, and clean up on removal.
+    #[test]
+    fn prop_account_manager_fee_rates_roundtrip_and_bps_precision(
+        maker_bps_tenths in 0u32..=1000u32,
+        taker_bps_tenths in 0u32..=1000u32,
+        updated_taker_tenths in 0u32..=1000u32,
+    ) {
+        let maker_pct = maker_bps_tenths as f64 / 1000.0;
+        let taker_pct = taker_bps_tenths as f64 / 1000.0;
+        let updated_taker_pct = updated_taker_tenths as f64 / 1000.0;
+
+        let (tx, _) = broadcast::channel(8);
+        let orders = Arc::new(OrderStore::new());
+        let accounts = AccountManager::new(orders, tx);
+
+        accounts.set_account_fees("acc-prop", maker_pct, taker_pct);
+        let (m, t) = accounts.get_account_fees("acc-prop");
+        prop_assert!((m - maker_pct).abs() < 1e-12);
+        prop_assert!((t - taker_pct).abs() < 1e-12);
+        prop_assert!((accounts.account_taker_fee_bps("acc-prop") - taker_pct * 100.0).abs() < 1e-9);
+
+        accounts.set_account_fees("acc-prop", maker_pct, updated_taker_pct);
+        prop_assert!(
+            (accounts.account_taker_fee_bps("acc-prop") - updated_taker_pct * 100.0).abs() < 1e-9
+        );
+
+        accounts.remove_account_fees("acc-prop");
+        prop_assert_eq!(accounts.get_account_fees("acc-prop"), (0.0, 0.0));
+        prop_assert_eq!(accounts.account_taker_fee_bps("acc-prop"), 0.0);
+    }
+
+    /// wait_order_settled immediately returns any terminal initial status untouched,
+    /// and never silently marks non-terminal orders as Canceled upon timeout.
+    #[test]
+    fn prop_wait_order_settled_terminal_immediate_and_timeout_unresolved(
+        idx in 0usize..ALL_STATUSES.len(),
+    ) {
+        let status = ALL_STATUSES[idx];
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let res_status = rt.block_on(async move {
+            let (tx, _) = broadcast::channel(16);
+            let orders = Arc::new(OrderStore::new());
+            let accounts = Arc::new(AccountManager::new(Arc::clone(&orders), tx.clone()));
+            let reconcile = ReconcileEngine::new(accounts, Arc::clone(&orders), tx)
+                .with_settle_poll_steps(vec![5]);
+
+            let ord = make_order("acc-1", "cl-settle", "oid-settle", status);
+            if !status.is_terminal() {
+                orders.insert_pending(ord.clone()).unwrap();
+            }
+
+            reconcile
+                .wait_order_settled(
+                    "acc-1",
+                    "cl-settle",
+                    ord,
+                    std::time::Duration::from_millis(12),
+                )
+                .await
+                .status
+        });
+
+        if status.is_terminal() {
+            prop_assert_eq!(res_status, status);
+        } else {
+            prop_assert_eq!(res_status, OrderStatus::Unresolved);
+        }
+    }
+}

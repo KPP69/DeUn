@@ -142,9 +142,10 @@ pub fn spawn_bridges(app: AppHandle, state: Arc<AppState>) {
         });
     }
 
-    // 4. StrategyEvent bridge -> logs & strategy records persistence
+    // 4. StrategyEvent bridge -> strategy://view, logs & strategy records persistence
     {
         let mut rx = state.strategies.subscribe();
+        let app = app.clone();
         let state = Arc::clone(&state);
         tokio::spawn(async move {
             loop {
@@ -171,7 +172,9 @@ pub fn spawn_bridges(app: AppHandle, state: Arc<AppState>) {
                         let tag = state.strategy_display_tag(&strategy_id);
                         state.push_log(&level, "策略", format!("{tag}：{message}"));
                     }
-                    Ok(StrategyEvent::ViewUpdated(_)) => {}
+                    Ok(StrategyEvent::ViewUpdated(view)) => {
+                        let _ = app.emit("strategy://view", &*view);
+                    }
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                 }

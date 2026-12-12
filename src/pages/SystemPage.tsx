@@ -182,7 +182,7 @@ export default function SystemPage() {
             <div>
               应用：<span className="text-ds-text-1 font-medium">{appInfo.name}</span>{" "}
               <span className="num">v{appInfo.version}</span>
-              {appInfo.portable ? " · Portable" : ""}
+              {appInfo.portable ? " · 便携模式" : " · 标准模式"}
             </div>
             <div className="text-xs text-ds-text-3 break-all">
               数据库：<span className="font-mono num">{appInfo.dbPath}</span>

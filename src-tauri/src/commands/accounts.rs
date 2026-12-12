@@ -132,6 +132,9 @@ pub fn create_account(
         maker_fee_pct.unwrap_or(0.0),
         taker_fee_pct.unwrap_or(0.0),
     )?;
+    state
+        .accounts
+        .set_account_fees(&view.id, view.maker_fee_pct, view.taker_fee_pct);
     state.push_log("info", "账户", format!("已添加账户：{} · {}", venue_display_name(&view.exchange_id), view.label));
     Ok(view)
 }
@@ -166,6 +169,9 @@ pub fn update_account(
         maker_fee_pct,
         taker_fee_pct,
     )?;
+    state
+        .accounts
+        .set_account_fees(&view.id, view.maker_fee_pct, view.taker_fee_pct);
     state.push_log("info", "账户", format!("已更新账户：{} · {}", venue_display_name(&view.exchange_id), view.label));
     Ok(view)
 }
@@ -176,6 +182,7 @@ pub async fn delete_account(state: State<'_, Arc<AppState>>, id: String) -> Resu
     let tag = state.account_display_tag(&id);
     // Delete in storage first so referenced accounts fail fast without disconnecting live sessions.
     state.storage.delete_account(&id)?;
+    state.accounts.remove_account_fees(&id);
     state.accounts.disconnect_account(&id).await;
     state.push_log("info", "账户", format!("已删除账户：{tag}"));
     Ok(())

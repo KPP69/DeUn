@@ -29,8 +29,8 @@ export const useAccountUiStore = create<S>((set) => ({
   editing: null,
   label: "",
   exchangeId: "",
-  makerFeePct: "0",
-  takerFeePct: "0",
+  makerFeePct: "",
+  takerFeePct: "",
   values: {},
   openAdd: () =>
     set({
@@ -38,8 +38,8 @@ export const useAccountUiStore = create<S>((set) => ({
       editing: null,
       label: "",
       exchangeId: "",
-      makerFeePct: "0",
-      takerFeePct: "0",
+      makerFeePct: "",
+      takerFeePct: "",
       values: {},
     }),
   openEdit: (a) =>
@@ -48,8 +48,8 @@ export const useAccountUiStore = create<S>((set) => ({
       editing: a,
       label: a.label,
       exchangeId: a.exchangeId,
-      makerFeePct: String(a.makerFeePct ?? 0),
-      takerFeePct: String(a.takerFeePct ?? 0),
+      makerFeePct: a.makerFeePct && a.makerFeePct > 0 ? String(a.makerFeePct) : "",
+      takerFeePct: a.takerFeePct && a.takerFeePct > 0 ? String(a.takerFeePct) : "",
       values: {},
     }),
   close: () =>
@@ -58,8 +58,8 @@ export const useAccountUiStore = create<S>((set) => ({
       editing: null,
       label: "",
       exchangeId: "",
-      makerFeePct: "0",
-      takerFeePct: "0",
+      makerFeePct: "",
+      takerFeePct: "",
       values: {},
     }),
   setLabel: (label) => set({ label }),

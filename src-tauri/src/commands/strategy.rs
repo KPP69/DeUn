@@ -28,8 +28,14 @@ pub fn list_strategy_records(
 #[tauri::command]
 pub async fn save_strategy(
     state: State<'_, Arc<AppState>>,
-    input: SaveStrategyInput,
+    mut input: SaveStrategyInput,
 ) -> Result<SaveStrategyResult, String> {
+    input.params.fee_bps_a = state
+        .accounts
+        .account_taker_fee_bps(&input.leg_a.account_id);
+    input.params.fee_bps_b = state
+        .accounts
+        .account_taker_fee_bps(&input.leg_b.account_id);
     let res = state.strategies.save_strategy(input)?;
     state
         .storage
@@ -271,14 +277,13 @@ pub fn analyze_premium(
     state.strategies.auto_pool().analyze_pair(&pair_key, fees_bps)
 }
 
-#[tauri::command]
-pub fn analyze_auto_pool(
-    state: State<'_, Arc<AppState>>,
-    strategy_id: String,
+pub(crate) fn analyze_auto_pool_inner(
+    state: &AppState,
+    strategy_id: &str,
 ) -> Result<AutoPoolAnalysis, String> {
     let view = state
         .strategies
-        .get_view(&strategy_id)
+        .get_view(strategy_id)
         .ok_or_else(|| format!("未找到策略：{strategy_id}"))?;
     let inst = view.instance;
     let candidates = state.catalog.rank_common_symbols_with_max_diff(
@@ -287,14 +292,28 @@ pub fn analyze_auto_pool(
         "spread",
         inst.params.max_price_diff_bps,
     );
+    let total_fee_bps = state
+        .accounts
+        .account_taker_fee_bps(&inst.leg_a.account_id)
+        + state
+            .accounts
+            .account_taker_fee_bps(&inst.leg_b.account_id);
     Ok(state.strategies.auto_pool().analyze_pool(
         &inst.leg_a.exchange_id,
         &inst.leg_b.exchange_id,
         &candidates,
-        inst.params.fee_bps_a + inst.params.fee_bps_b,
+        total_fee_bps,
         inst.params.auto_min_upper_bps,
         inst.params.auto_min_lower_bps,
     ))
+}
+
+#[tauri::command]
+pub fn analyze_auto_pool(
+    state: State<'_, Arc<AppState>>,
+    strategy_id: String,
+) -> Result<AutoPoolAnalysis, String> {
+    analyze_auto_pool_inner(&state, &strategy_id)
 }
 
 #[cfg(test)]
@@ -523,6 +542,52 @@ mod tests {
         assert_eq!(orders_b[0].symbol, "ETH");
         assert_eq!(orders_b[0].side, "buy");
         assert!(orders_b[0].reduce_only);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn analyze_auto_pool_reads_live_account_fees_after_account_update() {
+        let dir = std::env::temp_dir().join(format!(
+            "deun-auto-pool-live-fees-test-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let state = AppState::init(dir.clone(), false).expect("init AppState");
+
+        state.accounts.set_account_fees("acc-a", 0.01, 0.02); // 2.0 bps
+        state.accounts.set_account_fees("acc-b", 0.01, 0.03); // 3.0 bps
+
+        state.strategies.hydrate_instances(vec![StrategyInstance {
+            id: "s-auto-fees".into(),
+            kind: "spread".into(),
+            mode: "auto".into(),
+            active_symbol: None,
+            leg_a: LegRef {
+                account_id: "acc-a".into(),
+                exchange_id: "hyperliquid".into(),
+                symbol: "".into(),
+            },
+            leg_b: LegRef {
+                account_id: "acc-b".into(),
+                exchange_id: "lighter".into(),
+                symbol: "".into(),
+            },
+            // Intentionally leave cached params fees at 0.0 to prove live account table is used.
+            params: SpreadParams::default(),
+            enabled: false,
+            record_only: false,
+            created_at: now_ms(),
+        }]);
+
+        let first = analyze_auto_pool_inner(&state, "s-auto-fees").expect("first analysis");
+        assert!((first.fees_bps - 5.0).abs() < 1e-9);
+
+        // Simulate account fee update on the Account page -> immediately reflected in Auto pool!
+        state.accounts.set_account_fees("acc-a", 0.01, 0.045); // 4.5 bps
+        state.accounts.set_account_fees("acc-b", 0.0, 0.015); // 1.5 bps
+
+        let second = analyze_auto_pool_inner(&state, "s-auto-fees").expect("second analysis");
+        assert!((second.fees_bps - 6.0).abs() < 1e-9);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
