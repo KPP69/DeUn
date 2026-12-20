@@ -446,5 +446,21 @@ describe("Frontend repo-wide static & design gates", () => {
     const docsStrats = read("docs/STRATEGIES.md");
     expect(docsStrats).toContain("persistSec`（默认 `1s`）");
     expect(docsStrats).toContain("legSlippageBps`（默认 `15.0 bps`）");
+
+    for (const editorRel of [
+      "src/components/strategy/spread/SpreadStrategyEditor.tsx",
+      "src/components/strategy/rotation/RotationStrategyEditor.tsx",
+    ]) {
+      const editorSrc = read(editorRel);
+      expect(editorSrc, `${editorRel} must route edit identity through resolveStrategyEditTarget`).toContain(
+        "resolveStrategyEditTarget(",
+      );
+      expect(editorSrc, `${editorRel} must submit ID via strategyTargetId`).toContain(
+        "strategyTargetId(",
+      );
+      expect(editorSrc, `${editorRel} must never read instance?.id for save identity`).not.toContain(
+        "instance?.id",
+      );
+    }
   });
 });

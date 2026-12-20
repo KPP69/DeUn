@@ -440,48 +440,23 @@ impl LighterAdapter {
         let Some((equity, available)) = parse_user_stats(v) else {
             return;
         };
-        if !self.running.load(std::sync::atomic::Ordering::Acquire) {
-            return;
-        }
-        self.note_ws_heartbeat();
-        let published = {
-            let (ws_healthy, degraded) = {
-                let st = self.ws_state.lock().unwrap_or_else(|e| e.into_inner());
-                (st.is_healthy(), st.degraded)
-            };
-            let ok = self.rest_ok.load(std::sync::atomic::Ordering::SeqCst) || ws_healthy;
-            let latency_ms = crate::venues::common::latency_ms_from(&self.last_rest_rtt);
-            // Strict acyclic lock order: `live -> snapshot`, `live -> last_error`.
-            let mut map = crate::core::util::write_recover(&self.live);
-            if !self.running.load(std::sync::atomic::Ordering::Acquire) {
-                return;
-            }
+        let rest_ok = self.rest_ok.load(std::sync::atomic::Ordering::SeqCst);
+        let latency_ms = crate::venues::common::latency_ms_from(&self.last_rest_rtt);
+        self.patch_ws_balance_live(rest_ok, |map, meta| {
             {
                 let mut snap = self.snapshot.lock().unwrap_or_else(|e| e.into_inner());
                 snap.equity = equity;
                 snap.available = available;
             }
-            let prev_err = self.last_error.lock().unwrap_or_else(|e| e.into_inner()).clone();
-            let status = crate::core::util::live_status(ok, prev_err.is_some()).to_string();
             if let Some(entry) = map.get_mut(&self.account_id) {
                 entry.equity_usd = equity;
                 entry.available_usd = Some(available);
-                entry.status = status;
-                entry.latency_ms = latency_ms;
-                entry.source = if ws_healthy { "ws" } else { "rest" }.to_string();
-                entry.degraded = degraded;
-                entry.error = prev_err;
-                entry.ts = now_ms();
+                meta.apply_to(entry, latency_ms);
                 Some(entry.clone())
             } else {
                 None
             }
-        };
-        if let Some(live) = published {
-            self.bus.publish(crate::bus::AppEvent::AccountLive(live));
-        } else {
-            self.publish_live("ws");
-        }
+        });
     }
 
     pub(super) fn on_positions_frame(&self, v: &Value, recv: Instant, is_snapshot: bool) {
@@ -548,10 +523,9 @@ impl LighterAdapter {
             *self.last_error.lock().unwrap_or_else(|e| e.into_inner()) = None;
             live
         };
-        // Mark the socket alive only after the snapshot passes `accept_snapshot` and merge.
-        self.note_ws_frame();
+        // Mark the socket alive and publish once only after `accept_snapshot` and merge.
         self.orders.note_snapshot(&self.account_id, recv);
-        self.bus.publish(crate::bus::AppEvent::AccountLive(published));
+        self.publish_ws_recovered_live(published);
         let mut st = self.ws_state.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(sess) = st.session.as_mut() {
             if sess.first_frame_ms.is_none() {

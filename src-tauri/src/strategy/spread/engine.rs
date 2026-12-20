@@ -14,7 +14,8 @@ use crate::strategy::guard::{
 pub(crate) use crate::strategy::rescue::close_rescue_amounts;
 use crate::strategy::rescue::{self, ExposureAnomaly, PairSettlementPlan};
 use crate::strategy::round_tracker::{
-    fmt_num, record_round_close, record_round_close_leg, record_round_open, ClosedLeg,
+    fmt_num, record_round_close, record_round_close_leg, record_round_external_flat,
+    record_round_open, ClosedLeg,
 };
 use crate::strategy::runtime::{
     clear_skip, invalidate_strategy_cache, log,
@@ -319,10 +320,9 @@ pub(crate) async fn execute(
                         px_b = entry_b;
                     }
                 }
-                record_round_close(
+                record_round_external_flat(
                     deps,
                     inst,
-                    None,
                     px_a,
                     px_b,
                     "external_flat",

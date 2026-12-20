@@ -227,49 +227,28 @@ impl OndoPerpsAdapter {
         let Ok((equity, available, pnl)) = parse_balance(bal_obj) else {
             return;
         };
-        self.note_ws_heartbeat();
         // Merge only balance fields into the existing `self.live` entry so
         // balance-only frames never overwrite fresh fill-updated `live.positions`
         // and never reset fill deduplication via `orders.note_snapshot`.
-        let published = {
-            let (ws_healthy, degraded) = {
-                let st = self.ws_state.lock().unwrap_or_else(|e| e.into_inner());
-                (st.is_healthy(), st.degraded)
-            };
-            let ok = self.rest_ok.load(std::sync::atomic::Ordering::SeqCst) || ws_healthy;
-            let latency_ms = crate::venues::common::latency_ms_from(&self.last_rest_rtt);
-            let mut map = crate::core::util::write_recover(&self.live);
-            if !self.running.load(std::sync::atomic::Ordering::Acquire) {
-                return;
-            }
+        let rest_ok = self.rest_ok.load(std::sync::atomic::Ordering::SeqCst);
+        let latency_ms = crate::venues::common::latency_ms_from(&self.last_rest_rtt);
+        self.patch_ws_balance_live(rest_ok, |map, meta| {
             {
                 let mut snap = self.snapshot.lock().unwrap_or_else(|e| e.into_inner());
                 snap.equity_usd = equity;
                 snap.available_usd = available;
                 snap.pnl_usd = pnl;
             }
-            let prev_err = self.last_error.lock().unwrap_or_else(|e| e.into_inner()).clone();
-            let status = crate::core::util::live_status(ok, prev_err.is_some()).to_string();
             if let Some(entry) = map.get_mut(&self.account_id) {
                 entry.equity_usd = equity;
                 entry.available_usd = Some(available);
                 entry.pnl_usd = Some(pnl);
-                entry.status = status;
-                entry.latency_ms = latency_ms;
-                entry.source = if ws_healthy { "ws" } else { "rest" }.to_string();
-                entry.degraded = degraded;
-                entry.error = prev_err;
-                entry.ts = now_ms();
+                meta.apply_to(entry, latency_ms);
                 Some(entry.clone())
             } else {
                 None
             }
-        };
-        if let Some(live) = published {
-            self.bus.publish(crate::bus::AppEvent::AccountLive(live));
-        } else {
-            self.publish_live("ws");
-        }
+        });
         self.maybe_log_first_frame(recv);
     }
 
@@ -334,9 +313,8 @@ impl OndoPerpsAdapter {
             *self.last_error.lock().unwrap_or_else(|e| e.into_inner()) = None;
             live
         };
-        self.note_ws_frame();
         self.orders.note_snapshot(&self.account_id, recv);
-        self.bus.publish(crate::bus::AppEvent::AccountLive(live));
+        self.publish_ws_recovered_live(live);
         self.maybe_log_first_frame(recv);
     }
 
@@ -372,7 +350,6 @@ impl OndoPerpsAdapter {
         if arr.is_empty() {
             return;
         }
-        self.note_ws_frame();
         let now = Instant::now();
         let mut parsed_fills: Vec<TradeInfo> = Vec::with_capacity(arr.len());
         let mut by_cloid: Vec<(String, Vec<TradeInfo>)> = Vec::new();
@@ -396,6 +373,7 @@ impl OndoPerpsAdapter {
             self.orders.append_fills(&cloid, v);
         }
         let mut any_applied = false;
+        let mut latest_live = None;
         for f in &parsed_fills {
             let trade_key = if !f.trade_id.is_empty() {
                 f.trade_id.clone()
@@ -414,13 +392,18 @@ impl OndoPerpsAdapter {
                     if let Some(live) =
                         sync.apply_fill(&self.account_id, &f.symbol, &f.side, delta, f.price)
                     {
-                        self.bus.publish(crate::bus::AppEvent::AccountLive(live));
+                        latest_live = Some(live);
                     }
                 }
             }
         }
         if !is_snapshot && any_applied {
             self.reconcile.note_fill(&self.account_id);
+        }
+        if let Some(live) = latest_live {
+            self.publish_ws_recovered_live(live);
+        } else {
+            self.note_ws_frame();
         }
     }
 

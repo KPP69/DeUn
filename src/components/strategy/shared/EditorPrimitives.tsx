@@ -30,6 +30,21 @@ export type StrategyEditorProps = {
   saving: boolean;
 };
 
+/**
+ * Discriminated create-vs-edit target derived solely from `useStrategyUiStore.editingId`.
+ * Prevents editors from ever passing `instance?.id` (which can be null/stale during hydration)
+ * into save/update payloads.
+ */
+export type StrategyEditTarget = { kind: "create" } | { kind: "edit"; id: string };
+
+export function resolveStrategyEditTarget(editingId: string | null): StrategyEditTarget {
+  return editingId !== null ? { kind: "edit", id: editingId } : { kind: "create" };
+}
+
+export function strategyTargetId(target: StrategyEditTarget): string | null {
+  return target.kind === "edit" ? target.id : null;
+}
+
 export const EDITOR_LABEL_CLS = "block text-xs text-ds-text-2 mb-1";
 export const SECTION_CARD_CLS = "rounded-ds-md border border-ds-line bg-ds-bg-2/40 p-3.5";
 export const PARAM_ROW_CLS = "grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4";

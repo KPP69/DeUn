@@ -20,6 +20,8 @@ import {
   PARAM_ROW_CLS,
   ReadonlyBadgeField,
   SECTION_CARD_CLS,
+  resolveStrategyEditTarget,
+  strategyTargetId,
   useStrategyEditorGuards,
 } from "../shared/EditorPrimitives";
 
@@ -73,7 +75,8 @@ export default function RotationStrategyEditor({
     () => JSON.stringify(rotDraft) !== initialSnap,
     [rotDraft, initialSnap],
   );
-  const isEdit = editingId !== null;
+  const editTarget = resolveStrategyEditTarget(editingId);
+  const isEdit = editTarget.kind === "edit";
 
   const exchangeOptions = useMemo(
     () => tradable.map((v) => ({ value: v.id, label: names[v.id] ?? v.name })),
@@ -83,7 +86,7 @@ export default function RotationStrategyEditor({
   const handleSubmit = async () => {
     if (saving) return;
     const res = await saveRotation({
-      id: editingId,
+      id: strategyTargetId(editTarget),
       legA: { exchangeId: rotDraft.exA, accountId: rotDraft.accA, symbol: "" },
       legB: { exchangeId: rotDraft.exB, accountId: rotDraft.accB, symbol: "" },
       params: rotDraft.params,
@@ -105,7 +108,7 @@ export default function RotationStrategyEditor({
   const { formBodyRef, usedAccountIds, scrollToFirstInvalid, requestCancel } =
     useStrategyEditorGuards({
       instances,
-      editingId,
+      editingId: strategyTargetId(editTarget),
       saving,
       isDirty,
       onCancel,

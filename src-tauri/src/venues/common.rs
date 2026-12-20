@@ -561,6 +561,32 @@ mod tests {
 }
 
 
+/// Metadata computed by `AccountWsLifecycle::patch_ws_balance_live` for balance-only WS frames.
+/// Preserves `degraded` and `last_error` instead of falsely declaring full WS recovery.
+#[derive(Clone, Debug)]
+pub(crate) struct WsBalanceLiveMeta {
+    pub(crate) status: String,
+    pub(crate) source: String,
+    pub(crate) degraded: bool,
+    pub(crate) error: Option<String>,
+    pub(crate) ts: i64,
+}
+
+impl WsBalanceLiveMeta {
+    pub(crate) fn apply_to(
+        self,
+        entry: &mut crate::core::types::AccountLive,
+        latency_ms: Option<u64>,
+    ) {
+        entry.status = self.status;
+        entry.latency_ms = latency_ms;
+        entry.source = self.source;
+        entry.degraded = self.degraded;
+        entry.error = self.error;
+        entry.ts = self.ts;
+    }
+}
+
 /// Shared private-WS disconnect / degrade / health-tick / heartbeat lifecycle
 /// across all 4 venue `account_ws` adapters (eliminates 4x identical state-machine code).
 pub(crate) trait AccountWsLifecycle {
@@ -628,6 +654,102 @@ pub(crate) trait AccountWsLifecycle {
                 self.ws_publish_live("ws");
             }
             self.ws_log("info", format!("[私有 WS] {} 数据已恢复", self.ws_account_tag()));
+        }
+    }
+
+    /// Complete a full account/positions WS frame: mark the socket healthy, clear
+    /// `degraded` (logging recovery once), and publish `live` **exactly once**.
+    /// Eliminates the double-publish race where callers called both `note_ws_frame()`
+    /// and `self.bus.publish(AppEvent::AccountLive(live))`.
+    fn publish_ws_recovered_live(&self, mut live: crate::core::types::AccountLive) {
+        if !self.ws_running_flag().load(Ordering::Acquire) {
+            return;
+        }
+        let was_degraded = {
+            let mut st = self.ws_state_lock().lock().unwrap_or_else(|e| e.into_inner());
+            let was = st.degraded;
+            st.on_frame(Instant::now());
+            st.degraded = false;
+            was
+        };
+        let status = crate::core::util::live_status(true, false).to_string();
+        let had_stale_live = live.degraded
+            || live.error.is_some()
+            || live.status != status
+            || live.source != "ws";
+        let has_last_error = self
+            .last_error_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some();
+        live.status = status.clone();
+        live.source = "ws".to_string();
+        live.degraded = false;
+        live.error = None;
+        if was_degraded || had_stale_live || has_last_error {
+            let mut map = crate::core::util::write_recover(self.live_map_ref());
+            if !self.ws_running_flag().load(Ordering::Acquire) {
+                return;
+            }
+            *self.last_error_lock().lock().unwrap_or_else(|e| e.into_inner()) = None;
+            if let Some(entry) = map.get_mut(self.ws_account_id()) {
+                entry.status = status;
+                entry.source = "ws".to_string();
+                entry.degraded = false;
+                entry.error = None;
+            }
+        }
+        self.ws_bus_ref().publish(crate::bus::AppEvent::AccountLive(live));
+        if was_degraded {
+            self.ws_log("info", format!("[私有 WS] {} 数据已恢复", self.ws_account_tag()));
+        }
+    }
+
+    /// Apply a balance-only WS frame without clearing `degraded` or `last_error`.
+    /// Refreshes heartbeat timestamp, derives `(status, source, degraded, prev_err)`
+    /// under strict acyclic lock order (`live -> last_error`), invokes `patch` to
+    /// update the venue's snapshot & live entry, and publishes once.
+    fn patch_ws_balance_live<F>(&self, rest_ok: bool, patch: F)
+    where
+        F: FnOnce(
+            &mut HashMap<String, crate::core::types::AccountLive>,
+            WsBalanceLiveMeta,
+        ) -> Option<crate::core::types::AccountLive>,
+    {
+        if !self.ws_running_flag().load(Ordering::Acquire) {
+            return;
+        }
+        self.note_ws_heartbeat();
+        let (ws_healthy, degraded) = {
+            let st = self.ws_state_lock().lock().unwrap_or_else(|e| e.into_inner());
+            (st.is_healthy(), st.degraded)
+        };
+        let ok = rest_ok || ws_healthy;
+        let source_static: &'static str = if ws_healthy { "ws" } else { "rest" };
+        let published = {
+            let mut map = crate::core::util::write_recover(self.live_map_ref());
+            if !self.ws_running_flag().load(Ordering::Acquire) {
+                return;
+            }
+            let prev_err = self
+                .last_error_lock()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            let status = crate::core::util::live_status(ok, prev_err.is_some()).to_string();
+            let meta = WsBalanceLiveMeta {
+                status,
+                source: source_static.to_string(),
+                degraded,
+                error: prev_err,
+                ts: crate::core::util::now_ms(),
+            };
+            patch(&mut map, meta)
+        };
+        if let Some(live) = published {
+            self.ws_bus_ref().publish(crate::bus::AppEvent::AccountLive(live));
+        } else {
+            self.ws_publish_live(source_static);
         }
     }
 
@@ -1301,6 +1423,161 @@ mod rest_poll_backoff_tests {
             Some(String::new())
         );
         rest_poll_clear(key);
+    }
+
+    struct DummyWsLifecycle {
+        ws_state: Mutex<AccountWsState>,
+        live: std::sync::RwLock<HashMap<String, crate::core::types::AccountLive>>,
+        last_error: Mutex<Option<String>>,
+        running: AtomicBool,
+        bus: crate::bus::EventBus,
+        logs: Mutex<Vec<(String, String)>>,
+    }
+
+    impl DummyWsLifecycle {
+        fn new() -> Self {
+            Self {
+                ws_state: Mutex::new(AccountWsState::new(Duration::from_secs(30), Duration::from_secs(90))),
+                live: std::sync::RwLock::new(HashMap::new()),
+                last_error: Mutex::new(None),
+                running: AtomicBool::new(true),
+                bus: crate::bus::EventBus::new(16),
+                logs: Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    impl AccountWsLifecycle for DummyWsLifecycle {
+        fn ws_state_lock(&self) -> &Mutex<AccountWsState> {
+            &self.ws_state
+        }
+        fn live_map_ref(&self) -> &std::sync::RwLock<HashMap<String, crate::core::types::AccountLive>> {
+            &self.live
+        }
+        fn last_error_lock(&self) -> &Mutex<Option<String>> {
+            &self.last_error
+        }
+        fn ws_running_flag(&self) -> &AtomicBool {
+            &self.running
+        }
+        fn ws_bus_ref(&self) -> &crate::bus::EventBus {
+            &self.bus
+        }
+        fn ws_account_id(&self) -> &str {
+            "acc-contract"
+        }
+        fn ws_account_tag(&self) -> String {
+            "dummy:acc-contract".to_string()
+        }
+        fn ws_log(&self, level: &str, msg: String) {
+            self.logs.lock().unwrap().push((level.to_string(), msg));
+        }
+        fn ws_publish_live(&self, _source: &'static str) {}
+    }
+
+    #[test]
+    fn account_ws_lifecycle_publish_recovered_emits_single_event_and_clears_degraded() {
+        let ws = DummyWsLifecycle::new();
+        ws.ws_state.lock().unwrap().degraded = true;
+        *ws.last_error.lock().unwrap() = Some("stale ws error".to_string());
+        let mut seed = test_support::test_live("acc-contract", "dummy", "USDC", 1200.0, vec![]);
+        seed.degraded = true;
+        seed.error = Some("stale ws error".to_string());
+        ws.live.write().unwrap().insert("acc-contract".to_string(), seed);
+        let mut rx = ws.bus.subscribe();
+        let live = test_support::test_live("acc-contract", "dummy", "USDC", 1200.0, vec![]);
+
+        ws.publish_ws_recovered_live(live);
+
+        assert!(!ws.ws_state.lock().unwrap().degraded);
+        assert!(ws.last_error.lock().unwrap().is_none());
+        let stored = ws.live.read().unwrap().get("acc-contract").cloned().unwrap();
+        assert!(!stored.degraded);
+        assert_eq!(stored.source, "ws");
+        assert!(stored.error.is_none());
+        let ev1 = rx.try_recv().expect("must emit exactly one AccountLive event");
+        match ev1 {
+            crate::bus::AppEvent::AccountLive(a) => {
+                assert_eq!(a.account_id, "acc-contract");
+                assert!(!a.degraded);
+                assert_eq!(a.source, "ws");
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+        assert!(
+            rx.try_recv().is_err(),
+            "publish_ws_recovered_live must never double-publish AccountLive"
+        );
+        assert_eq!(ws.logs.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn account_ws_lifecycle_publish_recovered_clears_rest_error_even_when_ws_not_degraded() {
+        let ws = DummyWsLifecycle::new();
+        ws.ws_state.lock().unwrap().degraded = false;
+        *ws.last_error.lock().unwrap() = Some("REST timeout".to_string());
+        let mut seed = test_support::test_live("acc-contract", "dummy", "USDC", 1000.0, vec![]);
+        seed.status = "error".to_string();
+        seed.error = Some("REST timeout".to_string());
+        ws.live.write().unwrap().insert("acc-contract".to_string(), seed.clone());
+
+        let mut rx = ws.bus.subscribe();
+        ws.publish_ws_recovered_live(seed);
+
+        let ev = rx.try_recv().expect("must publish AccountLive once");
+        match ev {
+            crate::bus::AppEvent::AccountLive(l) => {
+                assert_eq!(l.status, "connected");
+                assert_eq!(l.source, "ws");
+                assert!(!l.degraded);
+                assert_eq!(l.error, None);
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+        assert!(rx.try_recv().is_err(), "must publish exactly once");
+        assert_eq!(*ws.last_error.lock().unwrap(), None);
+        let stored = ws.live.read().unwrap().get("acc-contract").unwrap().clone();
+        assert_eq!(stored.status, "connected");
+        assert_eq!(stored.source, "ws");
+        assert!(!stored.degraded);
+        assert_eq!(stored.error, None);
+    }
+
+    #[test]
+    fn account_ws_lifecycle_balance_patch_preserves_degraded_and_error() {
+        let ws = DummyWsLifecycle::new();
+        ws.ws_state.lock().unwrap().degraded = true;
+        *ws.last_error.lock().unwrap() = Some("REST timeout".to_string());
+        let seed = test_support::test_live("acc-contract", "dummy", "USDC", 1000.0, vec![]);
+        ws.live.write().unwrap().insert("acc-contract".to_string(), seed);
+        let mut rx = ws.bus.subscribe();
+
+        ws.patch_ws_balance_live(false, |map, meta| {
+            let entry = map.get_mut("acc-contract")?;
+            entry.equity_usd = 1050.0;
+            meta.apply_to(entry, Some(42));
+            Some(entry.clone())
+        });
+
+        assert!(ws.ws_state.lock().unwrap().degraded, "balance-only frame must not clear degraded");
+        assert_eq!(
+            ws.last_error.lock().unwrap().as_deref(),
+            Some("REST timeout"),
+            "balance-only frame must not clear last_error"
+        );
+        let ev = rx.try_recv().expect("must publish patched AccountLive");
+        match ev {
+            crate::bus::AppEvent::AccountLive(a) => {
+                assert_eq!(a.equity_usd, 1050.0);
+                assert!(a.degraded);
+                assert_eq!(a.source, "rest");
+                assert_eq!(a.status, "error");
+                assert_eq!(a.error.as_deref(), Some("REST timeout"));
+                assert_eq!(a.latency_ms, Some(42));
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+        assert!(rx.try_recv().is_err());
     }
 }
 

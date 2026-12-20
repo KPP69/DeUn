@@ -1588,87 +1588,48 @@ pub async fn close_strategy_positions_with_context(
         } else {
             notional_usd
         };
+        let mut rot_settled_detail: Option<(f64, f64)> = None;
         let (opened_at, rec_symbol, rec_notional, rec_fee, net_pnl_usd) =
             if let Some(open) = open_round {
-                let qty_a = if open_a { open.rem_qty_a() } else { 0.0 };
-                let qty_b = if open_b { open.rem_qty_b() } else { 0.0 };
-                let px_a = if exit_px_a > 0.0 {
-                    exit_px_a
-                } else {
-                    open.entry_px_a
-                };
-                let px_b = if exit_px_b > 0.0 {
-                    exit_px_b
-                } else {
-                    open.entry_px_b
-                };
-                let pnl_a = if qty_a > 0.0 {
-                    if open.side_a == "buy" {
-                        (px_a - open.entry_px_a) * qty_a
-                    } else {
-                        (open.entry_px_a - px_a) * qty_a
-                    }
-                } else {
-                    0.0
-                };
-                let pnl_b = if qty_b > 0.0 {
-                    if open.side_a == "buy" {
-                        (open.entry_px_b - px_b) * qty_b
-                    } else {
-                        (px_b - open.entry_px_b) * qty_b
-                    }
-                } else {
-                    0.0
-                };
-                let calc_exit_fee = qty_a * px_a * fee_rate_a + qty_b * px_b * fee_rate_b;
-                let total_fee = open.entry_fee_usd + calc_exit_fee;
-                let net_pnl = pnl_a + pnl_b - total_fee;
-                let rec_notional = if open_a && open_b && !open.partial_closed && open.notional_usd > 0.0 {
-                    open.notional_usd
-                } else if qty_a > 0.0 && qty_b > 0.0 {
-                    let n = 0.5 * (qty_a * open.entry_px_a + qty_b * open.entry_px_b);
-                    if n > 0.0 { n } else { fallback_notional }
-                } else if qty_a > 0.0 || qty_b > 0.0 {
-                    let n = qty_a * open.entry_px_a + qty_b * open.entry_px_b;
-                    if n > 0.0 { n } else { fallback_notional }
-                } else if open.notional_usd > 0.0 {
-                    open.notional_usd
-                } else {
-                    fallback_notional
-                };
+                let settled = open.settle_manual_close(
+                    open_a,
+                    open_b,
+                    exit_px_a,
+                    exit_px_b,
+                    fee_rate_a,
+                    fee_rate_b,
+                    fallback_notional,
+                    now,
+                );
                 (
-                    open.opened_at.min(now),
-                    open.symbol,
-                    rec_notional,
-                    total_fee,
-                    net_pnl,
+                    settled.opened_at,
+                    settled.symbol,
+                    settled.notional_usd,
+                    settled.total_fee_usd,
+                    settled.net_pnl_usd,
                 )
             } else if is_rotation {
-                let rot_opened_at = rot_state
-                    .as_ref()
-                    .and_then(|s| s.opened_at_ms)
-                    .unwrap_or(inst.created_at)
-                    .min(now);
-                let rot_funding = rot_state
-                    .as_ref()
-                    .map(|s| s.accrued_funding_usd)
-                    .filter(|v| v.is_finite())
-                    .unwrap_or(0.0);
-                // Two-way taker fee estimate for rotation manual close.
-                let two_way_fee = exit_fee_usd * 2.0;
-                let symbol = rot_state
-                    .as_ref()
-                    .and_then(|s| s.active_symbol.clone())
+                let fallback_sym = inst
+                    .active_symbol
+                    .as_deref()
                     .filter(|s| !s.trim().is_empty())
-                    .or_else(|| inst.active_symbol.clone())
-                    .unwrap_or_else(|| leg_a.symbol.clone());
-                let net_pnl = realized_pnl + rot_funding - two_way_fee;
-                (
-                    rot_opened_at,
-                    symbol,
+                    .unwrap_or(leg_a.symbol.as_str());
+                let settled = super::rotation::state_machine::RotationState::settle_manual_close(
+                    rot_state.as_ref(),
                     fallback_notional,
-                    two_way_fee,
-                    net_pnl,
+                    exit_fee_usd,
+                    realized_pnl,
+                    inst.created_at,
+                    fallback_sym,
+                    now,
+                );
+                rot_settled_detail = Some((settled.price_pnl_usd, settled.accrued_funding_usd));
+                (
+                    settled.opened_at,
+                    settled.symbol,
+                    settled.notional_usd,
+                    settled.fee_usd,
+                    settled.net_pnl_usd,
                 )
             } else {
                 let symbol = inst
@@ -1694,15 +1655,18 @@ pub async fn close_strategy_positions_with_context(
                 .and_then(|s| s.direction)
                 .map(|d| d.label_cn())
                 .unwrap_or("-");
-            let rot_funding = rot_state
-                .as_ref()
-                .map(|s| s.accrued_funding_usd)
-                .filter(|v| v.is_finite())
-                .unwrap_or(0.0);
+            let (rot_price_pnl, rot_funding) = rot_settled_detail.unwrap_or_else(|| {
+                let f = rot_state
+                    .as_ref()
+                    .map(|s| s.accrued_funding_usd)
+                    .filter(|v| v.is_finite())
+                    .unwrap_or(0.0);
+                (realized_pnl, f)
+            });
             let detail_json = serde_json::json!({
                 "notionalUsd": rec_notional,
                 "feeUsd": rec_fee,
-                "pricePnlUsd": realized_pnl,
+                "pricePnlUsd": rot_price_pnl,
                 "accruedFundingUsd": rot_funding,
                 "netPnlUsd": net_pnl_usd,
                 "returnPct": return_pct,

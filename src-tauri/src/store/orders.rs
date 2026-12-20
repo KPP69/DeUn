@@ -868,6 +868,7 @@ impl OrderStore {
                     .unwrap_or(true);
                 if changed {
                     o.average_fill_price = Some(vwap);
+                    o.updated_at = o.updated_at.max(crate::core::util::now_ms());
                     Some(o.clone())
                 } else {
                     None

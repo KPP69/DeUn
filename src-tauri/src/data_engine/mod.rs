@@ -122,7 +122,7 @@ fn execute_order_write_batch_once(
                    account_id = excluded.account_id,
                    exchange_id = excluded.exchange_id,
                    symbol = excluded.symbol,
-                   updated_at = excluded.updated_at,
+                   updated_at = MAX(order_history.updated_at, excluded.updated_at),
                    payload_json = excluded.payload_json
                  WHERE NOT (
                        json_extract(order_history.payload_json, '$.status') IN ('filled', 'canceled', 'rejected', 'failed', 'expired')
@@ -138,6 +138,12 @@ fn execute_order_write_batch_once(
                        excluded.updated_at > order_history.updated_at
                        OR (
                          excluded.updated_at = order_history.updated_at
+                         AND COALESCE(json_extract(excluded.payload_json, '$.filledQuantity'), 0.0)
+                             >= COALESCE(json_extract(order_history.payload_json, '$.filledQuantity'), 0.0)
+                       )
+                       OR (
+                         json_extract(order_history.payload_json, '$.averageFillPrice') IS NULL
+                         AND json_extract(excluded.payload_json, '$.averageFillPrice') IS NOT NULL
                          AND COALESCE(json_extract(excluded.payload_json, '$.filledQuantity'), 0.0)
                              >= COALESCE(json_extract(order_history.payload_json, '$.filledQuantity'), 0.0)
                        )

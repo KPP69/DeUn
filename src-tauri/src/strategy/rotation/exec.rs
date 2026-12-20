@@ -204,10 +204,32 @@ fn compute_residual_flatten_tranche(
     (notional, (fee_a + fee_b).max(0.0))
 }
 
-/// Compute per-leg notional, taker fee, and realized uPnL for reconcile flatten fills.
-/// Each leg contributes half of paired notional (`0.5 * (qa * px_a + qb * px_b)`) and
-/// its own proportional share of `upnl_a` / `upnl_b`, guaranteeing exact conservation
-/// across multi-tick asynchronous reconciles without cross-leg uPnL skew or notional inflation.
+fn entry_leg_fee_rates(
+    mode: MakerLegMode,
+    fees_a: (f64, f64),
+    fees_b: (f64, f64),
+) -> (f64, f64) {
+    let (taker_a, maker_a) = fees_a;
+    let (taker_b, maker_b) = fees_b;
+    match mode {
+        MakerLegMode::None => (taker_a, taker_b),
+        MakerLegMode::LegA => (maker_a, taker_b),
+        MakerLegMode::LegB => (taker_a, maker_b),
+        MakerLegMode::AutoLowFee => {
+            if maker_a + taker_b <= taker_a + maker_b {
+                (maker_a, taker_b)
+            } else {
+                (taker_a, maker_b)
+            }
+        }
+    }
+}
+
+/// Compute per-leg notional, round-trip (entry + taker exit) fee, and realized uPnL
+/// for reconcile flatten fills. Each leg contributes half of paired notional
+/// (`0.5 * (qa * px_a + qb * px_b)`) and its own proportional share of `upnl_a` / `upnl_b`,
+/// guaranteeing exact conservation across multi-tick asynchronous reconciles without
+/// cross-leg uPnL skew, notional inflation, or omitted entry fees.
 #[allow(clippy::too_many_arguments)]
 fn compute_reconcile_fill_tranche(
     filled_a: f64,
@@ -218,16 +240,22 @@ fn compute_reconcile_fill_tranche(
     px_b: f64,
     upnl_a: f64,
     upnl_b: f64,
-    taker_fee_a: f64,
-    taker_fee_b: f64,
+    mode: MakerLegMode,
+    fees_a: (f64, f64),
+    fees_b: (f64, f64),
 ) -> (f64, f64, f64) {
     let fa = if filled_a.is_finite() && filled_a > 0.0 { filled_a } else { 0.0 };
     let fb = if filled_b.is_finite() && filled_b > 0.0 { filled_b } else { 0.0 };
     let pa = if px_a.is_finite() && px_a > 0.0 { px_a } else { 0.0 };
     let pb = if px_b.is_finite() && px_b > 0.0 { px_b } else { 0.0 };
     let notional = (0.5 * (fa * pa + fb * pb)).max(0.0);
-    let fee_a = if taker_fee_a.is_finite() && taker_fee_a > 0.0 { fa * pa * taker_fee_a } else { 0.0 };
-    let fee_b = if taker_fee_b.is_finite() && taker_fee_b > 0.0 { fb * pb * taker_fee_b } else { 0.0 };
+    let (entry_fee_a, entry_fee_b) = entry_leg_fee_rates(mode, fees_a, fees_b);
+    let rt_rate_a = (if entry_fee_a.is_finite() { entry_fee_a.max(0.0) } else { 0.0 })
+        + (if fees_a.0.is_finite() { fees_a.0.max(0.0) } else { 0.0 });
+    let rt_rate_b = (if entry_fee_b.is_finite() { entry_fee_b.max(0.0) } else { 0.0 })
+        + (if fees_b.0.is_finite() { fees_b.0.max(0.0) } else { 0.0 });
+    let fee_a = fa * pa * rt_rate_a;
+    let fee_b = fb * pb * rt_rate_b;
     let share_a = if pre_qa.is_finite() && pre_qa.abs() > 1e-12 {
         (fa / pre_qa.abs()).clamp(0.0, 1.0)
     } else {
@@ -263,26 +291,36 @@ async fn complete_rotation_close(
     urgent: bool,
     now: i64,
     cancel_open_orders: bool,
-    funding_notional_override: Option<f64>,
 ) {
     let cached = lock_recover(&cache.last_non_flat_pnl).remove(&inst.id);
     let cached_pnl = resolve_cached_close_pnl(cached, fallback_cached_pnl);
     let fallback_fee_bps = fallback_round_trip_fee_bps(params.maker_leg_mode, fees_a, fees_b);
     let (final_notional, final_fee, final_upnl) =
         compute_flat_close_totals(state, cached_pnl, mark_px, fallback_fee_bps);
-    let funding_notional = funding_notional_override.unwrap_or(final_notional);
-    accrue_final_funding_on_close_live(
-        deps,
-        inst,
-        state,
-        params,
-        fees_a,
-        fees_b,
-        base_sym,
-        funding_notional,
-        mark_px,
-        now,
-    );
+    let funding_notional = if !has_closed_tranches(state) {
+        final_notional
+    } else {
+        let initial_notional = position_notional_usd(
+            state.target_qty.unwrap_or(0.0),
+            state.target_qty.unwrap_or(0.0),
+            state.anchor_px.unwrap_or(mark_px),
+        );
+        (initial_notional - state.closed_tranche_notional_usd).max(0.0)
+    };
+    if funding_notional > 0.0 {
+        accrue_final_funding_on_close_live(
+            deps,
+            inst,
+            state,
+            params,
+            fees_a,
+            fees_b,
+            base_sym,
+            funding_notional,
+            mark_px,
+            now,
+        );
+    }
     let final_funding = state.accrued_funding_usd;
     clear_active_symbol_and_invalidate(deps, &inst.id);
     if cancel_open_orders {
@@ -1064,7 +1102,6 @@ pub async fn tick_rotation_strategy(
                             false,
                             now,
                             true,
-                            None,
                         )
                         .await;
                     }
@@ -1155,7 +1192,6 @@ pub async fn tick_rotation_strategy(
                                     urgent,
                                     now,
                                     true,
-                                    None,
                                 )
                                 .await;
                                 let (s_next, _) = step(
@@ -1479,6 +1515,12 @@ fn ensure_closing_wait_started(state: &mut RotationState, ts: i64) -> i64 {
     state.wait_started_ms.unwrap_or(ts)
 }
 
+fn has_closed_tranches(state: &RotationState) -> bool {
+    state.closed_tranche_notional_usd > 0.0
+        || state.closed_tranche_fee_usd > 0.0
+        || state.closed_tranche_pnl_usd != 0.0
+}
+
 fn accumulate_closed_tranche(
     state: &mut RotationState,
     tranche_notional_usd: f64,
@@ -1493,6 +1535,50 @@ fn accumulate_closed_tranche(
     }
     if tranche_pnl_usd.is_finite() {
         state.closed_tranche_pnl_usd += tranche_pnl_usd;
+    }
+}
+
+/// Single canonical entry point for recording any partially closed rotation tranche:
+/// accumulates tranche notional/fee/PnL AND accrues funding over `[last_funding_ts_ms, now]`
+/// against the FULL `pre_close_notional_usd` (closed tranche + remaining open position)
+/// before advancing `last_funding_ts_ms`, so remaining open notional never loses funding.
+#[allow(clippy::too_many_arguments)]
+fn record_closed_tranche_with_funding(
+    deps: &RunnerDeps,
+    inst: &StrategyInstance,
+    state: &mut RotationState,
+    params: &RotationParams,
+    fees_a: (f64, f64),
+    fees_b: (f64, f64),
+    base_sym: &str,
+    pre_close_notional_usd: f64,
+    tranche_notional_usd: f64,
+    tranche_fee_usd: f64,
+    tranche_pnl_usd: f64,
+    mark_px: f64,
+    now: i64,
+) {
+    accumulate_closed_tranche(state, tranche_notional_usd, tranche_fee_usd, tranche_pnl_usd);
+    let funding_notional = if pre_close_notional_usd.is_finite() && pre_close_notional_usd > 0.0 {
+        pre_close_notional_usd.max(if tranche_notional_usd.is_finite() { tranche_notional_usd.max(0.0) } else { 0.0 })
+    } else if tranche_notional_usd.is_finite() && tranche_notional_usd > 0.0 {
+        tranche_notional_usd
+    } else {
+        0.0
+    };
+    if funding_notional > 0.0 {
+        accrue_final_funding_on_close_live(
+            deps,
+            inst,
+            state,
+            params,
+            fees_a,
+            fees_b,
+            base_sym,
+            funding_notional,
+            mark_px,
+            now,
+        );
     }
 }
 
@@ -1587,10 +1673,7 @@ fn compute_flat_close_totals(
     mark_px: f64,
     fallback_fee_bps: f64,
 ) -> (f64, f64, f64) {
-    let has_tranches = state.closed_tranche_notional_usd > 0.0
-        || state.closed_tranche_fee_usd > 0.0
-        || state.closed_tranche_pnl_usd != 0.0;
-    if has_tranches {
+    if has_closed_tranches(state) {
         return (
             state.closed_tranche_notional_usd,
             state.closed_tranche_fee_usd,
@@ -1841,7 +1924,6 @@ async fn run_close(
                     urgent,
                     now,
                     false,
-                    None,
                 )
                 .await;
                 let (s_next, _) = step(
@@ -2034,12 +2116,23 @@ async fn run_close(
                             fallback_round_trip_fee_bps(mode, fees_a, fees_b),
                             None,
                         );
+                        let pre_close_notional =
+                            position_notional_usd(legs.qty_a, legs.qty_b, legs.mark_px);
                         let tranche_pnl = legs.unrealized_pnl_usd * tranche_ratio;
-                        accumulate_closed_tranche(
+                        record_closed_tranche_with_funding(
+                            deps,
+                            inst,
                             state,
+                            params,
+                            fees_a,
+                            fees_b,
+                            base_sym,
+                            pre_close_notional,
                             tranche_notional,
                             tranche_fee,
                             tranche_pnl,
+                            legs.mark_px,
+                            now,
                         );
                     }
                     let note = format!(
@@ -2304,28 +2397,30 @@ async fn run_reconcile(
                 px_b,
                 upnl_a,
                 upnl_b,
-                fees_a.0,
-                fees_b.0,
+                params.maker_leg_mode,
+                fees_a,
+                fees_b,
             );
-            accumulate_closed_tranche(st, part_notional, part_fee, part_upnl);
-            if part_notional > 0.0 {
-                let funding_sym = st
-                    .active_symbol
-                    .clone()
-                    .unwrap_or_else(|| sym_a.to_string());
-                accrue_final_funding_on_close_live(
-                    deps,
-                    inst,
-                    st,
-                    params,
-                    fees_a,
-                    fees_b,
-                    &funding_sym,
-                    part_notional,
-                    legs.mark_px,
-                    now_ts,
-                );
-            }
+            let pre_close_notional = position_notional_usd(legs.qty_a, legs.qty_b, legs.mark_px);
+            let funding_sym = st
+                .active_symbol
+                .clone()
+                .unwrap_or_else(|| sym_a.to_string());
+            record_closed_tranche_with_funding(
+                deps,
+                inst,
+                st,
+                params,
+                fees_a,
+                fees_b,
+                &funding_sym,
+                pre_close_notional,
+                part_notional,
+                part_fee,
+                part_upnl,
+                legs.mark_px,
+                now_ts,
+            );
             part_notional
         };
 
@@ -2400,21 +2495,14 @@ async fn run_reconcile(
         .active_symbol
         .clone()
         .unwrap_or_else(|| sym_a.to_string());
-    let residual_funding_notional = if state.closed_tranche_notional_usd > 0.0
-        || state.closed_tranche_fee_usd > 0.0
-        || state.closed_tranche_pnl_usd != 0.0
-    {
+    if has_closed_tranches(state) {
         let _ = record_partial_reconcile_fills(
             state,
             res_a.as_ref().ok().and_then(|o| o.as_ref()),
             res_b.as_ref().ok().and_then(|o| o.as_ref()),
             now,
         );
-        // All tranches (including any final-tick fills above) have already accrued funding.
-        Some(0.0)
-    } else {
-        None
-    };
+    }
     complete_rotation_close(
         deps,
         cache,
@@ -2434,7 +2522,6 @@ async fn run_reconcile(
         true,
         now,
         true,
-        residual_funding_notional,
     )
     .await;
     let (s_next, _) = step(
@@ -4864,24 +4951,27 @@ mod tests {
     }
 
     #[test]
-    fn compute_reconcile_fill_tranche_conserves_per_leg_upnl_and_notional_across_ticks() {
+    fn compute_reconcile_fill_tranche_conserves_per_leg_upnl_notional_and_round_trip_fees() {
+        let fees_a = (0.0005, 0.0002);
+        let fees_b = (0.0004, 0.0001);
         // Tick 1: Leg A (uPnL +100) flattens 0.4 of 1.0 @ 102; Leg B (uPnL -90) fails (0.0 filled).
         let (n1, f1, u1) = compute_reconcile_fill_tranche(
-            0.4, 0.0, 1.0, -1.0, 102.0, 100.0, 100.0, -90.0, 0.0005, 0.0004,
+            0.4, 0.0, 1.0, -1.0, 102.0, 100.0, 100.0, -90.0, MakerLegMode::LegA, fees_a, fees_b,
         );
         // Tick 2: Leg A remaining 0.6 (uPnL +60) @ 102 and Leg B 1.0 (uPnL -90) @ 100 flatten.
         let (n2, f2, u2) = compute_reconcile_fill_tranche(
-            0.6, 1.0, 0.6, -1.0, 102.0, 100.0, 60.0, -90.0, 0.0005, 0.0004,
+            0.6, 1.0, 0.6, -1.0, 102.0, 100.0, 60.0, -90.0, MakerLegMode::LegA, fees_a, fees_b,
         );
         // Total notional = 0.5 * (1.0 * 102 + 1.0 * 100) = 101.0 (no 1.4x inflation).
         assert!(((n1 + n2) - 101.0).abs() < 1e-9, "got notional {}", n1 + n2);
-        // Total fee = 1.0 * 102 * 0.0005 + 1.0 * 100 * 0.0004 = 0.051 + 0.04 = 0.091.
-        assert!(((f1 + f2) - 0.091).abs() < 1e-9, "got fee {}", f1 + f2);
+        // Round-trip fee (LegA maker entry + taker exit; LegB taker entry + taker exit):
+        // 1.0 * 102 * (0.0002 + 0.0005) + 1.0 * 100 * (0.0004 + 0.0004) = 0.0714 + 0.08 = 0.1514.
+        assert!(((f1 + f2) - 0.1514).abs() < 1e-9, "got fee {}", f1 + f2);
         // Total uPnL = +40 + (+60 - 90) = +10.0 (no cross-leg skew).
         assert!(((u1 + u2) - 10.0).abs() < 1e-9, "got upnl {}", u1 + u2);
         // Tick 3 stale REST zero-fill adds nothing (no double-counting).
         let (n3, f3, u3) = compute_reconcile_fill_tranche(
-            0.0, 0.0, 1.0, -1.0, 102.0, 100.0, 100.0, -90.0, 0.0005, 0.0004,
+            0.0, 0.0, 1.0, -1.0, 102.0, 100.0, 100.0, -90.0, MakerLegMode::LegA, fees_a, fees_b,
         );
         assert_eq!((n3, f3, u3), (0.0, 0.0, 0.0));
     }

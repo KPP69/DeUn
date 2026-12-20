@@ -41,13 +41,92 @@ pub struct OpenRound {
     pub qty_b: Option<f64>,
 }
 
+/// Settled accounting totals for manually closing an active `OpenRound`.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct SettledManualClose {
+    pub(crate) opened_at: i64,
+    pub(crate) symbol: String,
+    pub(crate) notional_usd: f64,
+    pub(crate) total_fee_usd: f64,
+    pub(crate) net_pnl_usd: f64,
+}
+
 impl OpenRound {
-    pub(crate) fn rem_qty_a(&self) -> f64 {
+    fn rem_qty_a(&self) -> f64 {
         self.qty_a.unwrap_or(self.qty).max(0.0)
     }
 
-    pub(crate) fn rem_qty_b(&self) -> f64 {
+    fn rem_qty_b(&self) -> f64 {
         self.qty_b.unwrap_or(self.qty).max(0.0)
+    }
+
+    /// Settle remaining open leg(s) of this round on manual close, keeping all
+    /// remaining-quantity, PnL, exit-fee, and notional invariants inside `OpenRound`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn settle_manual_close(
+        &self,
+        open_a: bool,
+        open_b: bool,
+        exit_px_a: f64,
+        exit_px_b: f64,
+        fee_rate_a: f64,
+        fee_rate_b: f64,
+        fallback_notional: f64,
+        now: i64,
+    ) -> SettledManualClose {
+        let qty_a = if open_a { self.rem_qty_a() } else { 0.0 };
+        let qty_b = if open_b { self.rem_qty_b() } else { 0.0 };
+        let px_a = if exit_px_a > 0.0 {
+            exit_px_a
+        } else {
+            self.entry_px_a
+        };
+        let px_b = if exit_px_b > 0.0 {
+            exit_px_b
+        } else {
+            self.entry_px_b
+        };
+        let pnl_a = if qty_a > 0.0 {
+            if self.side_a == "buy" {
+                (px_a - self.entry_px_a) * qty_a
+            } else {
+                (self.entry_px_a - px_a) * qty_a
+            }
+        } else {
+            0.0
+        };
+        let pnl_b = if qty_b > 0.0 {
+            if self.side_a == "buy" {
+                (self.entry_px_b - px_b) * qty_b
+            } else {
+                (px_b - self.entry_px_b) * qty_b
+            }
+        } else {
+            0.0
+        };
+        let calc_exit_fee = qty_a * px_a * fee_rate_a + qty_b * px_b * fee_rate_b;
+        let total_fee_usd = self.entry_fee_usd + calc_exit_fee;
+        let net_pnl_usd = pnl_a + pnl_b - total_fee_usd;
+        let notional_usd = if open_a && open_b && !self.partial_closed && self.notional_usd > 0.0 {
+            self.notional_usd
+        } else if qty_a > 0.0 && qty_b > 0.0 {
+            let n = 0.5 * (qty_a * self.entry_px_a + qty_b * self.entry_px_b);
+            if n > 0.0 { n } else { fallback_notional }
+        } else if qty_a > 0.0 || qty_b > 0.0 {
+            let n = qty_a * self.entry_px_a + qty_b * self.entry_px_b;
+            if n > 0.0 { n } else { fallback_notional }
+        } else if self.notional_usd > 0.0 {
+            self.notional_usd
+        } else {
+            fallback_notional
+        };
+        SettledManualClose {
+            opened_at: self.opened_at.min(now),
+            symbol: self.symbol.clone(),
+            notional_usd,
+            total_fee_usd,
+            net_pnl_usd,
+        }
     }
 }
 
@@ -205,6 +284,100 @@ pub(crate) fn record_round_close(
         false,
         ClosedLeg::Both,
     );
+}
+
+/// Settle any remaining paired and/or single-leg open-round residual when both
+/// exchange legs are confirmed flat externally, guaranteeing removal of
+/// `open_rounds[&inst.id]` without dropping remaining PnL or fees.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn record_round_external_flat(
+    deps: &RunnerDeps,
+    inst: &StrategyInstance,
+    exit_px_a: f64,
+    exit_px_b: f64,
+    close_reason: &str,
+    now: i64,
+    pre_live_a: Option<&AccountLive>,
+    pre_live_b: Option<&AccountLive>,
+) {
+    let rem = deps
+        .open_rounds
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&inst.id)
+        .map(|r| (r.rem_qty_a(), r.rem_qty_b()));
+    let Some((qa, qb)) = rem else {
+        return;
+    };
+    if qa > 1e-9 && qb > 1e-9 {
+        record_round_close_inner(
+            deps,
+            inst,
+            None,
+            exit_px_a,
+            exit_px_b,
+            close_reason,
+            now,
+            pre_live_a,
+            pre_live_b,
+            false,
+            ClosedLeg::Both,
+        );
+    }
+    let rem_after = deps
+        .open_rounds
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&inst.id)
+        .map(|r| (r.rem_qty_a(), r.rem_qty_b()));
+    match rem_after {
+        Some((ra, rb)) if ra > 1e-9 && rb <= 1e-9 => {
+            record_round_close_inner(
+                deps,
+                inst,
+                None,
+                exit_px_a,
+                exit_px_b,
+                close_reason,
+                now,
+                pre_live_a,
+                pre_live_b,
+                false,
+                ClosedLeg::LegA,
+            );
+        }
+        Some((ra, rb)) if rb > 1e-9 && ra <= 1e-9 => {
+            record_round_close_inner(
+                deps,
+                inst,
+                None,
+                exit_px_a,
+                exit_px_b,
+                close_reason,
+                now,
+                pre_live_a,
+                pre_live_b,
+                false,
+                ClosedLeg::LegB,
+            );
+        }
+        Some((ra, rb)) if ra <= 1e-9 && rb <= 1e-9 => {
+            record_round_close_inner(
+                deps,
+                inst,
+                None,
+                exit_px_a,
+                exit_px_b,
+                close_reason,
+                now,
+                pre_live_a,
+                pre_live_b,
+                false,
+                ClosedLeg::Both,
+            );
+        }
+        _ => {}
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1122,5 +1295,92 @@ mod prop_tests {
             "total_fee={total_fee} expected={}",
             expected_entry + expected_exit
         );
+    }
+
+    #[test]
+    fn record_round_external_flat_settles_single_leg_residual_and_removes_open_round() {
+        let env = testkit::pair_env(now_ms(), testkit::input());
+        let mut inst = env.instance.clone();
+        inst.params.fee_bps_a = 10.0;
+        inst.params.fee_bps_b = 10.0;
+        let deps = crate::strategy::runtime::RunnerDeps::new(
+            env.exec.clone(),
+            env.db.clone(),
+            std::sync::Arc::new(std::sync::Mutex::new(HashMap::new())),
+        );
+        deps.open_rounds.lock().unwrap().insert(
+            inst.id.clone(),
+            super::OpenRound {
+                opened_at: 1000,
+                symbol: "BTC".to_string(),
+                exchange_a: inst.leg_a.exchange_id.clone(),
+                exchange_b: inst.leg_b.exchange_id.clone(),
+                entry_px_a: 100.0,
+                entry_px_b: 100.0,
+                qty: 1.0,
+                side_a: "buy".to_string(),
+                notional_usd: 200.0,
+                entry_fee_usd: 0.2,
+                partial_closed: false,
+                qty_a: Some(1.0),
+                qty_b: Some(1.0),
+            },
+        );
+        super::record_round_close(&deps, &inst, Some(0.4), 101.0, 99.0, "signal_close", 2000, None, None);
+        super::record_round_close_leg(
+            &deps,
+            &inst,
+            Some(0.6),
+            102.0,
+            100.0,
+            "signal_close",
+            2500,
+            None,
+            None,
+            super::ClosedLeg::LegA,
+        );
+        assert!(deps.open_rounds.lock().unwrap().contains_key(&inst.id));
+
+        super::record_round_external_flat(&deps, &inst, 100.0, 95.0, "external_flat", 3000, None, None);
+        assert!(
+            !deps.open_rounds.lock().unwrap().contains_key(&inst.id),
+            "open_rounds entry must be removed after confirmed external flat"
+        );
+        let recs = env.db.list_strategy_records(10).unwrap();
+        assert_eq!(recs.len(), 3, "expected 3 records: paired 0.4 + legA 0.6 + external_flat legB 0.6");
+        let last = &recs[0];
+        assert_eq!(last.close_reason, "external_flat");
+        assert!(
+            last.net_pnl_usd > 2.5 && last.net_pnl_usd < 3.0,
+            "expected positive net PnL near 3.0, got {}",
+            last.net_pnl_usd
+        );
+    }
+
+    #[test]
+    fn settle_manual_close_respects_remaining_single_leg_after_partial_close() {
+        let open = super::OpenRound {
+            opened_at: 1000,
+            symbol: "BTC".to_string(),
+            exchange_a: "hyperliquid".to_string(),
+            exchange_b: "lighter".to_string(),
+            entry_px_a: 100.0,
+            entry_px_b: 100.0,
+            qty: 1.0,
+            side_a: "buy".to_string(),
+            notional_usd: 100.0,
+            entry_fee_usd: 0.012,
+            partial_closed: true,
+            qty_a: Some(0.0),
+            qty_b: Some(0.6),
+        };
+        // Only LegB remains open (short 0.6 @ 100, exited @ 95 => gross PnL = +3.0).
+        let settled = open.settle_manual_close(false, true, 0.0, 95.0, 0.0005, 0.0002, 50.0, 2000);
+        assert_eq!(settled.opened_at, 1000);
+        assert_eq!(settled.symbol, "BTC");
+        assert!((settled.notional_usd - 60.0).abs() < 1e-9);
+        let expected_fee = 0.012 + 0.6 * 95.0 * 0.0002;
+        assert!((settled.total_fee_usd - expected_fee).abs() < 1e-9);
+        assert!((settled.net_pnl_usd - (3.0 - expected_fee)).abs() < 1e-9);
     }
 }

@@ -1276,3 +1276,73 @@ proptest! {
         }
     }
 }
+
+#[test]
+fn e2e_vwap_backfill_persists_across_clock_skew_and_restart() {
+    let paths = temp_paths(&format!("vwap-backfill-{}", uuid::Uuid::new_v4()));
+    let cloid = "cloid-vwap-e2e";
+    let base_ts = 1_700_000_000_000i64;
+    let future_exchange_ts = base_ts + 60_000;
+
+    {
+        let db = Arc::new(DataEngine::open(paths.clone()).unwrap());
+        let bus = EventBus::new(64);
+        let store = OrderStore::with_runtime(db.clone(), bus);
+
+        let mut ord = sample_order("acc-a", cloid, "oid-vwap-1", OrderStatus::Filled, future_exchange_ts);
+        ord.quantity = 2.0;
+        ord.filled_quantity = 2.0;
+        ord.remaining_quantity = 0.0;
+        ord.average_fill_price = None;
+        ord.updated_at = future_exchange_ts;
+        store.insert(ord);
+        db.flush_order_history().expect("flush initial order");
+
+        let fills = vec![
+            TradeInfo {
+                trade_id: "fill-a".to_string(),
+                order_id: "oid-vwap-1".to_string(),
+                client_order_id: cloid.to_string(),
+                account_id: "acc-a".to_string(),
+                symbol: "BTC".to_string(),
+                price: 100.0,
+                quantity: 1.0,
+                timestamp: base_ts + 100,
+                ..mk_trade()
+            },
+            TradeInfo {
+                trade_id: "fill-b".to_string(),
+                order_id: "oid-vwap-1".to_string(),
+                client_order_id: cloid.to_string(),
+                account_id: "acc-a".to_string(),
+                symbol: "BTC".to_string(),
+                price: 102.0,
+                quantity: 1.0,
+                timestamp: base_ts + 200,
+                ..mk_trade()
+            },
+        ];
+        store.record_fills(cloid, fills);
+        db.flush_order_history().expect("flush backfilled order");
+        let in_mem = store.get(cloid).expect("order in memory");
+        assert!((in_mem.average_fill_price.expect("vwap in memory") - 101.0).abs() < 1e-9);
+        drop(store);
+        drop(db);
+    }
+
+    let db2 = Arc::new(DataEngine::open(paths.clone()).unwrap());
+    let store2 = OrderStore::with_runtime(db2, EventBus::new(64));
+    let hydrated = store2.get(cloid).expect("hydrated order after restart");
+    assert!(
+        (hydrated.average_fill_price.expect("vwap persisted in SQLite") - 101.0).abs() < 1e-9,
+        "expected persisted VWAP 101.0, got {:?}",
+        hydrated.average_fill_price
+    );
+    assert!(
+        hydrated.updated_at >= future_exchange_ts,
+        "updated_at must never regress: {} < {}",
+        hydrated.updated_at,
+        future_exchange_ts
+    );
+    let _ = std::fs::remove_dir_all(&paths.root);
+}

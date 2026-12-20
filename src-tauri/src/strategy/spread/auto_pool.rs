@@ -467,10 +467,9 @@ pub(crate) fn resolve_auto(
                                     px_b = entry_b;
                                 }
                             }
-                            crate::strategy::round_tracker::record_round_close(
+                            crate::strategy::round_tracker::record_round_external_flat(
                                 deps,
                                 inst,
-                                None,
                                 px_a,
                                 px_b,
                                 "external_flat",
@@ -708,10 +707,9 @@ pub(crate) fn resolve_auto(
                     px_b = entry_b;
                 }
             }
-            crate::strategy::round_tracker::record_round_close(
+            crate::strategy::round_tracker::record_round_external_flat(
                 deps,
                 inst,
-                None,
                 px_a,
                 px_b,
                 "auto_flat_reconcile",

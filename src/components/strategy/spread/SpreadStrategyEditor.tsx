@@ -12,6 +12,8 @@ import {
   PARAM_ROW_CLS,
   ReadonlyBadgeField,
   SECTION_CARD_CLS,
+  resolveStrategyEditTarget,
+  strategyTargetId,
   useStrategyEditorGuards,
   type StrategyEditorProps,
 } from "../shared/EditorPrimitives";
@@ -52,7 +54,8 @@ export default function SpreadStrategyEditor({
     [draft, initialDraftSnap],
   );
 
-  const isEdit = editingId !== null;
+  const editTarget = resolveStrategyEditTarget(editingId);
+  const isEdit = editTarget.kind === "edit";
   const isAuto = draft.mode === "auto";
 
   useEffect(() => {
@@ -103,7 +106,7 @@ export default function SpreadStrategyEditor({
     };
     const out = await save(
       {
-        id: editingId,
+        id: strategyTargetId(editTarget),
         kind: "spread",
         mode: draft.mode,
         legA: { exchangeId: draft.exA, accountId: draft.accA, symbol: draft.symbol },
@@ -131,7 +134,7 @@ export default function SpreadStrategyEditor({
   const { formBodyRef, usedAccountIds, scrollToFirstInvalid, requestCancel } =
     useStrategyEditorGuards({
       instances,
-      editingId,
+      editingId: strategyTargetId(editTarget),
       saving,
       isDirty,
       onCancel,

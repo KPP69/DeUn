@@ -98,6 +98,70 @@ pub struct RotationState {
     pub closed_tranche_pnl_usd: f64,
 }
 
+/// Settled accounting totals for manually closing a rotation strategy, preserving
+/// any previously accumulated partial-close tranches (`closed_tranche_*`) and accrued funding.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SettledRotationManualClose {
+    pub opened_at: i64,
+    pub symbol: String,
+    pub notional_usd: f64,
+    pub fee_usd: f64,
+    pub price_pnl_usd: f64,
+    pub accrued_funding_usd: f64,
+    pub net_pnl_usd: f64,
+}
+
+impl RotationState {
+    pub fn settle_manual_close(
+        state: Option<&Self>,
+        fallback_notional: f64,
+        exit_fee_usd: f64,
+        realized_pnl: f64,
+        inst_created_at: i64,
+        fallback_symbol: &str,
+        now: i64,
+    ) -> SettledRotationManualClose {
+        let opened_at = state
+            .and_then(|s| s.opened_at_ms)
+            .unwrap_or(inst_created_at)
+            .min(now);
+        let accrued_funding_usd = state
+            .map(|s| s.accrued_funding_usd)
+            .filter(|v| v.is_finite())
+            .unwrap_or(0.0);
+        let tranche_notional = state
+            .map(|s| s.closed_tranche_notional_usd)
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or(0.0);
+        let tranche_fee = state
+            .map(|s| s.closed_tranche_fee_usd)
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or(0.0);
+        let tranche_pnl = state
+            .map(|s| s.closed_tranche_pnl_usd)
+            .filter(|v| v.is_finite())
+            .unwrap_or(0.0);
+        let two_way_fee = exit_fee_usd * 2.0;
+        let notional_usd = tranche_notional + fallback_notional;
+        let fee_usd = tranche_fee + two_way_fee;
+        let price_pnl_usd = tranche_pnl + realized_pnl;
+        let net_pnl_usd = price_pnl_usd + accrued_funding_usd - fee_usd;
+        let symbol = state
+            .and_then(|s| s.active_symbol.clone())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| fallback_symbol.to_string());
+        SettledRotationManualClose {
+            opened_at,
+            symbol,
+            notional_usd,
+            fee_usd,
+            price_pnl_usd,
+            accrued_funding_usd,
+            net_pnl_usd,
+        }
+    }
+}
+
 /// Live position summary observed from both legs.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ObservedLegs {
@@ -2272,5 +2336,35 @@ mod tests {
             prop_assert_eq!(legs.is_hedged(step_size, step_size), swapped.is_hedged(step_size, step_size));
             prop_assert_eq!(legs.is_hedged(step_size, step_size), negated.is_hedged(step_size, step_size));
         }
+    }
+
+    #[test]
+    fn settle_manual_close_includes_prior_closed_tranches_and_accrued_funding() {
+        let st = RotationState {
+            active_symbol: Some("ETH".to_string()),
+            opened_at_ms: Some(1000),
+            accrued_funding_usd: 4.5,
+            closed_tranche_notional_usd: 600.0,
+            closed_tranche_fee_usd: 0.72,
+            closed_tranche_pnl_usd: 12.0,
+            ..Default::default()
+        };
+
+        let settled = RotationState::settle_manual_close(
+            Some(&st),
+            400.0,
+            0.24,
+            8.0,
+            500,
+            "FALLBACK",
+            2000,
+        );
+        assert_eq!(settled.opened_at, 1000);
+        assert_eq!(settled.symbol, "ETH");
+        assert!((settled.notional_usd - 1000.0).abs() < 1e-9);
+        assert!((settled.fee_usd - (0.72 + 0.48)).abs() < 1e-9);
+        assert!((settled.price_pnl_usd - 20.0).abs() < 1e-9);
+        assert!((settled.accrued_funding_usd - 4.5).abs() < 1e-9);
+        assert!((settled.net_pnl_usd - (20.0 + 4.5 - 1.2)).abs() < 1e-9);
     }
 }

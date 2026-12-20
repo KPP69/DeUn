@@ -1271,3 +1271,92 @@ fn p0_regression_static_gates_hold() {
         "regression in venues/common.rs: CoolDown and to_ms unit/proptest coverage must remain present"
     );
 }
+
+/// Structural root-cause gates: lock unified WS lifecycle publish/patch paths,
+/// encapsulated `OpenRound::settle_manual_close`, and single-path rotation tranche funding.
+#[test]
+fn static_structural_root_cause_invariants_gate() {
+    use std::fs;
+    use std::path::Path;
+    let strip_comments = |s: &str| -> String {
+        s.lines()
+            .filter(|l| !l.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let src_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+
+    // 1) All 4 account_ws adapters must route position/snapshot recovery through
+    //    `publish_ws_recovered_live` (eliminating double-publish races).
+    for venue in ["arcus", "hyperliquid", "lighter", "ondoperps"] {
+        let rel = format!("venues/{venue}/account_ws.rs");
+        let raw = fs::read_to_string(src_dir.join(&rel)).expect(&rel);
+        let prod = strip_comments(&strip_test_code(&raw));
+        assert!(
+            prod.contains("publish_ws_recovered_live("),
+            "{rel} must publish recovered AccountLive via AccountWsLifecycle::publish_ws_recovered_live"
+        );
+        assert!(
+            !prod.contains("AppEvent::AccountLive("),
+            "{rel} must never bypass AccountWsLifecycle to call bus.publish(AppEvent::AccountLive(...)) directly"
+        );
+    }
+    // Balance-only WS venues must route through `patch_ws_balance_live`.
+    for venue in ["arcus", "lighter", "ondoperps"] {
+        let rel = format!("venues/{venue}/account_ws.rs");
+        let raw = fs::read_to_string(src_dir.join(&rel)).expect(&rel);
+        let prod = strip_comments(&strip_test_code(&raw));
+        assert!(
+            prod.contains("patch_ws_balance_live("),
+            "{rel} must handle balance-only WS frames via AccountWsLifecycle::patch_ws_balance_live"
+        );
+    }
+
+    // 2) `strategy/runtime/mod.rs` must delegate manual close accounting to `OpenRound::settle_manual_close`.
+    let runtime_raw = fs::read_to_string(src_dir.join("strategy/runtime/mod.rs"))
+        .expect("read strategy/runtime/mod.rs");
+    let runtime_prod = strip_comments(&strip_test_code(&runtime_raw));
+    assert!(
+        runtime_prod.contains("open.settle_manual_close(")
+            && runtime_prod.contains("RotationState::settle_manual_close("),
+        "strategy/runtime/mod.rs must delegate manual-close accounting to OpenRound::settle_manual_close and RotationState::settle_manual_close"
+    );
+    assert!(
+        !runtime_prod.contains("rem_qty_a(") && !runtime_prod.contains("rem_qty_b("),
+        "strategy/runtime/mod.rs must not access OpenRound::rem_qty_* directly"
+    );
+
+    // 3) `strategy/rotation/exec.rs` must never reintroduce `funding_notional_override`
+    //    and must record partial tranches through `record_closed_tranche_with_funding`.
+    let rot_raw = fs::read_to_string(src_dir.join("strategy/rotation/exec.rs"))
+        .expect("read strategy/rotation/exec.rs");
+    let rot_prod = strip_comments(&strip_test_code(&rot_raw));
+    assert!(
+        !rot_prod.contains("funding_notional_override"),
+        "strategy/rotation/exec.rs must not reintroduce funding_notional_override band-aid"
+    );
+    assert!(
+        rot_prod.contains("record_closed_tranche_with_funding("),
+        "strategy/rotation/exec.rs must unify partial-tranche funding via record_closed_tranche_with_funding"
+    );
+
+    // 4) Confirmed-flat spread callers must route through `record_round_external_flat`
+    //    so single-leg partial-close residuals are never orphaned as NoOp.
+    for rel in ["strategy/spread/engine.rs", "strategy/spread/auto_pool.rs"] {
+        let raw = fs::read_to_string(src_dir.join(rel)).expect(rel);
+        let prod = strip_comments(&strip_test_code(&raw));
+        assert!(
+            prod.contains("record_round_external_flat("),
+            "{rel} must settle confirmed external flat via round_tracker::record_round_external_flat"
+        );
+    }
+
+    // 5) `AccountWsLifecycle::publish_ws_recovered_live` must reconcile `self.live` +
+    //    `self.last_error` on stale REST errors even when `was_degraded == false`.
+    let common_raw = fs::read_to_string(src_dir.join("venues/common.rs")).expect("read venues/common.rs");
+    let common_prod = strip_comments(&strip_test_code(&common_raw));
+    assert!(
+        common_prod.contains("had_stale_live") && common_prod.contains("has_last_error"),
+        "venues/common.rs publish_ws_recovered_live must reconcile stale live/last_error even when WS was not degraded"
+    );
+}

@@ -46,7 +46,6 @@ use super::rest::{
     SpotBalance,
 };
 use super::{HyperliquidAdapter, Snapshot};
-use crate::bus::AppEvent;
 use crate::core::types::{Order, OrderInfo, TradeInfo};
 use crate::core::util::f64_from;
 use crate::venues::common::{
@@ -505,8 +504,6 @@ impl HyperliquidAdapter {
             (live, old_positions, margin_changed)
         };
         let (live, old_positions, margin_changed) = outcome;
-        // Mark the socket alive only after the snapshot passes `accept_snapshot` and merge.
-        self.note_ws_frame();
         self.orders.note_snapshot(&self.account_id, recv);
         if let Some(old_ps) = old_positions {
             let mut syms: Vec<&str> = live.positions.iter().map(|p| p.symbol.as_str()).collect();
@@ -534,7 +531,8 @@ impl HyperliquidAdapter {
                 }
             }
         }
-        self.bus.publish(AppEvent::AccountLive(live));
+        // Mark the socket alive and publish once only after `accept_snapshot` and merge.
+        self.publish_ws_recovered_live(live);
         // P2: Unified Account `spotClearinghouseState.USDC.hold` can go stale
         // when perp `margin_used_usd` shifts on WS; wake the 350ms coalesced
         // `rest_loop` (`poll_account(true)` bypasses the 3s wallet cache).
@@ -682,9 +680,9 @@ impl HyperliquidAdapter {
         if fills.is_empty() {
             return;
         }
-        self.note_ws_frame();
         let now = Instant::now();
         let replay = data["isSnapshot"].as_bool().unwrap_or(false);
+        let mut latest_live = None;
         for f in &fills {
             let oid = f.order_id.parse::<u64>().unwrap_or(0);
             let tid = f.trade_id.parse::<u64>().unwrap_or(0);
@@ -712,9 +710,14 @@ impl HyperliquidAdapter {
                             legs.last_main_fill_at = Some(now);
                         }
                     }
-                    self.bus.publish(AppEvent::AccountLive(live));
+                    latest_live = Some(live);
                 }
             }
+        }
+        if let Some(live) = latest_live {
+            self.publish_ws_recovered_live(live);
+        } else {
+            self.note_ws_frame();
         }
         // Group by cloid: one append per order keeps the store write
         // to one lock per order, not one per fill.

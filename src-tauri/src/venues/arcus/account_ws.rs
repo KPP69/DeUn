@@ -303,24 +303,13 @@ impl ArcusAdapter {
                 *self.last_error.lock().unwrap_or_else(|e| e.into_inner()) = None;
                 live
             };
-            self.note_ws_frame();
             self.orders.note_snapshot(&self.account_id, recv);
-            self.bus.publish(crate::bus::AppEvent::AccountLive(live));
+            self.publish_ws_recovered_live(live);
         } else {
             // Balance-only account frame: patch balance/status fields in place so
             // fresh fill-derived `live.positions` and unrealized `pnl_usd` are never overwritten.
-            self.note_ws_heartbeat();
-            let (ws_healthy, bal_degraded) = {
-                let st = self.ws_state.lock().unwrap_or_else(|e| e.into_inner());
-                (st.is_healthy(), st.degraded)
-            };
-            let bal_ok = self.rest_ok.load(std::sync::atomic::Ordering::SeqCst) || ws_healthy;
-            let bal_source = if ws_healthy { "ws" } else { "rest" }.to_string();
-            let live = {
-                let mut map = crate::core::util::write_recover(&self.live);
-                if !self.running.load(std::sync::atomic::Ordering::SeqCst) {
-                    return;
-                }
+            let rest_ok = self.rest_ok.load(std::sync::atomic::Ordering::SeqCst);
+            self.patch_ws_balance_live(rest_ok, |map, meta| {
                 let mut cur = self.snapshot.lock().unwrap_or_else(|e| e.into_inner());
                 cur.equity_usd = equity;
                 let available = available_opt.or(cur.available_usd);
@@ -329,42 +318,34 @@ impl ArcusAdapter {
                 let fallback_positions = cur.positions.clone();
                 drop(cur);
 
-                let prev_err = self.last_error.lock().unwrap_or_else(|e| e.into_inner()).clone();
-                let status = crate::core::util::live_status(bal_ok, prev_err.is_some()).to_string();
                 if let Some(entry) = map.get_mut(&self.account_id) {
                     entry.equity_usd = equity;
                     if let Some(avail) = available_opt {
                         entry.available_usd = Some(avail);
                     }
-                    entry.status = status;
-                    entry.latency_ms = latency_ms;
-                    entry.source = bal_source;
-                    entry.degraded = bal_degraded;
-                    entry.error = prev_err;
-                    entry.ts = now_ms();
-                    entry.clone()
+                    meta.apply_to(entry, latency_ms);
+                    Some(entry.clone())
                 } else {
                     let live = crate::core::types::AccountLive {
                         account_id: self.account_id.clone(),
                         adapter_id: self.id.clone(),
                         wallet_key: None,
-                        status,
+                        status: meta.status,
                         latency_ms,
                         equity_usd: equity,
                         available_usd: available,
                         pnl_usd: Some(fallback_pnl),
                         currency: "USDG".to_string(),
                         positions: fallback_positions,
-                        source: bal_source,
-                        degraded: bal_degraded,
-                        error: prev_err,
-                        ts: now_ms(),
+                        source: meta.source,
+                        degraded: meta.degraded,
+                        error: meta.error,
+                        ts: meta.ts,
                     };
                     map.insert(self.account_id.clone(), live.clone());
-                    live
+                    Some(live)
                 }
-            };
-            self.bus.publish(crate::bus::AppEvent::AccountLive(live));
+            });
         }
         let mut st = self.ws_state.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(sess) = st.session.as_mut() {
