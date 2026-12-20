@@ -69,7 +69,11 @@ pub struct RotationSignalRow {
     pub target_qty: f64,
 
     // Column 3 (Depth & Basis)
+    /// Directional executable BBO basis (positive = favorable to active trade direction).
     pub basis_bps: Option<f64>,
+    /// Fixed leg-order mark basis `(mark_b - mark_a) / mid` for `BasisMidlineRing` & SQLite.
+    #[serde(default)]
+    pub raw_basis_bps: Option<f64>,
     pub depth_cost_bps: Option<f64>,
     pub volume_24h_usd: Option<f64>,
     pub maker_leg_label: String,
@@ -335,7 +339,9 @@ pub fn analyze_rotation_signals_with_pin(ctx: &RotationSignalCtx<'_>) -> Rotatio
 
     let mut rows = Vec::new();
     let pool_limit = params.auto_pool_size.max(1) as usize;
-    let eval_hold_minutes = 0.5 * (DEFAULT_AUTO_HOLD_MIN + DEFAULT_AUTO_HOLD_MAX);
+    // 60.0m (1h unit) is passed solely to extract direction, 1h rates, fee bps, and maker role;
+    // net APR, breakeven, and hold cadence are computed exclusively by `evaluate_survival_ev`.
+    const UNIT_HOUR_MINUTES: f64 = 60.0;
 
     for (base, inst_a) in map_a {
         let Some(inst_b) = map_b.get(&base) else {
@@ -349,7 +355,7 @@ pub fn analyze_rotation_signals_with_pin(ctx: &RotationSignalCtx<'_>) -> Rotatio
             &leg_a_in,
             &leg_b_in,
             params.maker_leg_mode.into(),
-            eval_hold_minutes,
+            UNIT_HOUR_MINUTES,
             a_post_only,
             b_post_only,
         ) else {
@@ -413,7 +419,14 @@ pub fn analyze_rotation_signals_with_pin(ctx: &RotationSignalCtx<'_>) -> Rotatio
             MakerFeeRole::None => (false, false),
             MakerFeeRole::LegA => (long_a, !long_a),
             MakerFeeRole::LegB => (!long_a, long_a),
-            MakerFeeRole::BothMaker | MakerFeeRole::AutoLowFee => (true, true),
+            MakerFeeRole::BothMaker => (true, true),
+            MakerFeeRole::AutoLowFee => {
+                if maker_a + taker_b <= taker_a + maker_b {
+                    (long_a, !long_a)
+                } else {
+                    (!long_a, long_a)
+                }
+            }
         };
 
         let gross_apr = dec_to_f64(fev.gross_apr_pct);
@@ -440,16 +453,14 @@ pub fn analyze_rotation_signals_with_pin(ctx: &RotationSignalCtx<'_>) -> Rotatio
             _ => 0.08,
         };
 
-        // Executable BBO basis (fallback to mark-price basis when book is absent).
-        let mark_basis = if mark_a > 0.0 && mark_b > 0.0 {
-            if long_a {
-                basis_bps(mark_a, mark_b)
-            } else {
-                basis_bps(mark_b, mark_a)
-            }
+        // Fixed leg-order mark basis `(mark_b - mark_a)/mid` for BasisMidlineRing & SQLite,
+        // kept strictly separate from directional executable BBO basis to prevent double-inversion.
+        let raw_mark_basis = if mark_a > 0.0 && mark_b > 0.0 {
+            basis_bps(mark_a, mark_b)
         } else {
             None
         };
+        let dir_mark_basis = raw_mark_basis.map(|b| if long_a { b } else { -b });
 
         let mut exec_basis = None;
         let mut selected: Option<QtyCandidateEval> = None;
@@ -526,17 +537,33 @@ pub fn analyze_rotation_signals_with_pin(ctx: &RotationSignalCtx<'_>) -> Rotatio
                     if !adj_qty.is_finite() || adj_qty <= 0.0 {
                         continue;
                     }
+                    let (eff_depth, stress_4x) = if adj_qty + 1e-12 < q_cand {
+                        role_aware_depth_cost_bps(
+                            l_asks,
+                            l_bids,
+                            s_asks,
+                            s_bids,
+                            adj_qty,
+                            long_is_maker,
+                            short_is_maker,
+                        )
+                        .unwrap_or((eff_depth, stress_4x))
+                    } else {
+                        (eff_depth, stress_4x)
+                    };
                     let adj_notional = adj_qty * mark_px;
                     let c_eff = rt_fee_bps + eff_depth;
                     let c_stress = rt_fee_bps + stress_4x;
                     let corridor_bps = corr.corridor_pct * 100.0;
                     let corr_solvent = corr.meets_min_corridor && corridor_bps >= 2.0 * c_stress;
 
-                    let basis_mag = exec_basis
-                        .or(mark_basis)
-                        .map(|b| b.abs())
-                        .unwrap_or(eff_depth);
-                    let sigma_basis = basis_mag.max(eff_depth * 0.5).clamp(1.0, 150.0);
+                    // Only penalize adverse (negative) executable basis + book spread; never punish
+                    // a favorable positive basis windfall as OU variance risk.
+                    let adverse_basis = exec_basis
+                        .or(dir_mark_basis)
+                        .map(|b| (-b).max(0.0))
+                        .unwrap_or(0.0);
+                    let sigma_basis = (eff_depth * 0.5 + adverse_basis * 0.5).clamp(1.0, 150.0);
                     let sigma_mark_1h_pct = (0.35 + 0.01 * stress_4x.min(150.0)).clamp(0.35, 2.5);
 
                     let ev = evaluate_survival_ev(&SurvivalEvInput {
@@ -631,7 +658,7 @@ pub fn analyze_rotation_signals_with_pin(ctx: &RotationSignalCtx<'_>) -> Rotatio
             }
         }
 
-        let cur_basis = exec_basis.or(mark_basis);
+        let cur_basis = exec_basis.or(dir_mark_basis);
 
         let (
             corr,
@@ -775,9 +802,9 @@ pub fn analyze_rotation_signals_with_pin(ctx: &RotationSignalCtx<'_>) -> Rotatio
         let tradable = block_reasons.is_empty();
         let c_pos = c_eff_bps.max(0.0);
         let elastic_tp_bps = c_eff_bps + (0.80 + 0.14 * c_pos);
-        let auto_hold_max = (ev.optimal_hold_hours * 60.0).max(12.0);
+        let auto_hold_max = (ev.optimal_hold_hours * 60.0).clamp(12.0, 480.0);
         let auto_hold_min = (ev.breakeven_hours.unwrap_or(ev.optimal_hold_hours) * 60.0)
-            .max(2.0)
+            .clamp(2.0, 240.0)
             .min(auto_hold_max);
         let auto_maker_timeout_sec = (15.0 + 12.0 * c_pos).clamp(15.0, 180.0);
 
@@ -826,6 +853,7 @@ pub fn analyze_rotation_signals_with_pin(ctx: &RotationSignalCtx<'_>) -> Rotatio
             target_notional_usd,
             target_qty,
             basis_bps: cur_basis,
+            raw_basis_bps: raw_mark_basis,
             depth_cost_bps: depth_cost,
             volume_24h_usd: vol,
             maker_leg_label,
@@ -1674,5 +1702,55 @@ mod tests {
         assert_eq!(input.interval_hours, Some(8.0));
         let rate_raw = input.rate_raw.expect("scaled rate_raw");
         assert!((rate_raw / 8.0 - 0.0001).abs() < 1e-12);
+    }
+
+    #[test]
+    fn short_a_long_b_preserves_fixed_leg_raw_basis_separate_from_directional_basis() {
+        let bus = EventBus::new(16);
+        let catalog = MarketCatalog::new(bus.clone());
+        let now = 1_700_000_000_000i64;
+
+        // rate_a = +10 bps/h > rate_b = 0 => Short A / Long B.
+        // mark_a = 100.20, mark_b = 100.00 => fixed-leg (B - A)/mid = -20 bps,
+        // directional (sell A at 100.20, buy B at 100.00) = +20 bps (favorable!).
+        catalog.store(
+            "hyperliquid",
+            vec![sample_market("hyperliquid", "BTC", "BTC", 100.20, 0.0010)],
+        );
+        catalog.store(
+            "arcus",
+            vec![sample_market("arcus", "BTC-USD", "BTC", 100.00, 0.0)],
+        );
+        publish_book(&bus, "hyperliquid", "BTC", 100.20, 0.5, 100.0, now - 100);
+        publish_book(&bus, "arcus", "BTC-USD", 100.00, 0.5, 100.0, now - 100);
+
+        let params = RotationParams::default();
+        let report = analyze_rotation_signals(&RotationSignalCtx {
+            catalog: &catalog,
+            bus: &bus,
+            streams: None,
+            exchange_a: "hyperliquid",
+            exchange_b: "arcus",
+            params: &params,
+            fees_a: Some((0.0, 0.0)),
+            fees_b: Some((0.0, 0.0)),
+            now_ms: now,
+            pin_symbol: None,
+        });
+        let row = report.rows.iter().find(|r| r.symbol == "BTC").expect("BTC");
+        assert_eq!(row.direction, "shortALongB");
+        let raw = row.raw_basis_bps.expect("raw_basis_bps");
+        let dir = row.basis_bps.expect("basis_bps");
+        assert!(raw < -15.0, "fixed-leg (B-A)/mid must be ~ -20 bps, got {raw}");
+        assert!(dir > 15.0, "directional ShortALongB basis must be ~ +20 bps, got {dir}");
+        // Favorable +20 bps basis must not be penalized and timing ring with raw_basis_bps
+        // + dir_long_a=false must treat it as favorable (+20 bps), not adverse!
+        let mut ring = crate::strategy::rotation::timing::BasisMidlineRing::new(4.0);
+        ring.push(now, raw);
+        let dec = ring.evaluate_entry(now, now, raw, false, 0.0, 5.0);
+        assert!(
+            matches!(dec, crate::strategy::rotation::timing::TimingDecision::Execute { .. }),
+            "favorable ShortALongB raw basis must execute immediately, got {dec:?}"
+        );
     }
 }

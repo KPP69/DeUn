@@ -382,6 +382,7 @@ export type RotationSignalRow = {
   targetNotionalUsd: number;
   targetQty: number;
   basisBps: number | null;
+  rawBasisBps?: number | null;
   depthCostBps: number | null;
   volume24hUsd: number | null;
   makerLegLabel: string;

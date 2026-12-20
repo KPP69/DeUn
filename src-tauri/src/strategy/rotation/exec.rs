@@ -730,7 +730,7 @@ pub async fn tick_rotation_strategy(
             // from SQLite history before evaluating entry timing.
             for (idx, row) in report.rows.iter().take(10).enumerate() {
                 if idx < 5 {
-                    if let Some(b) = row.basis_bps {
+                    if let Some(b) = row.raw_basis_bps.or(row.basis_bps) {
                         let key = format!("{}:{}", inst.id, row.symbol);
                         let pair_key = rotation_basis_pair_key(
                             &inst.leg_a.exchange_id,
@@ -814,7 +814,7 @@ pub async fn tick_rotation_strategy(
             let best_in_top5 = report.rows.iter().take(5).any(|r| r.symbol == best.symbol);
             let ring_key = format!("{}:{}", inst.id, best.symbol);
             if !best_in_top5 {
-                if let Some(b) = best.basis_bps {
+                if let Some(b) = best.raw_basis_bps.or(best.basis_bps) {
                     let pair_key = rotation_basis_pair_key(
                         &inst.leg_a.exchange_id,
                         &best.leg_a_symbol,
@@ -845,7 +845,7 @@ pub async fn tick_rotation_strategy(
                 ring.evaluate_entry(
                     ts,
                     wait_since,
-                    best.basis_bps.unwrap_or(0.0),
+                    best.raw_basis_bps.or(best.basis_bps).unwrap_or(0.0),
                     dir_long_a,
                     params.entry_edge_bps,
                     params.timing_timeout_min,
@@ -1047,20 +1047,27 @@ pub async fn tick_rotation_strategy(
                     };
                     let origin = format!("strategy:{}", inst.id);
                     let cancel_flag = deps.get_or_create_cancel_flag(&inst.id);
-                    let open_maker_timeout_sec = if best.auto_maker_timeout_sec.is_finite()
-                        && best.auto_maker_timeout_sec > 0.0
-                    {
-                        best.auto_maker_timeout_sec
-                    } else {
-                        params.maker_timeout_sec
-                    };
+                    let open_started_ms = now_ms();
+                    let (open_maker_mode, open_maker_timeout_sec) =
+                        if params.maker_timeout_sec <= 0.0 {
+                            (crate::strategy::rotation::params::MakerLegMode::None, 0.0)
+                        } else if best.auto_maker_timeout_sec.is_finite()
+                            && best.auto_maker_timeout_sec > 0.0
+                        {
+                            (
+                                params.maker_leg_mode,
+                                best.auto_maker_timeout_sec.min(params.maker_timeout_sec),
+                            )
+                        } else {
+                            (params.maker_leg_mode, params.maker_timeout_sec)
+                        };
                     let outcome = execute_two_leg_with_cancel(
                         &deps.exec,
                         &TwoLegExecCtx {
                             leg_a: &leg_a,
                             leg_b: &leg_b,
                             quantity: target_qty,
-                            maker_mode: params.maker_leg_mode,
+                            maker_mode: open_maker_mode,
                             maker_timeout_sec: open_maker_timeout_sec,
                             order_slippage_bps: params.order_slippage_bps,
                             origin: &origin,
@@ -1068,16 +1075,24 @@ pub async fn tick_rotation_strategy(
                         },
                     )
                     .await;
-                    let mut opened_entry_fee_usd = 0.0_f64;
+                    let mut opened_entry_fee_usd: Option<f64> = None;
                     let ev = match outcome {
                         TwoLegOutcome::Hedged {
                             filled_qty, avg_px, ..
                         } => {
-                            let one_way_fee_bps = 0.5 * best.round_trip_fee_bps.max(0.0);
-                            opened_entry_fee_usd =
-                                (filled_qty * avg_px) * (one_way_fee_bps / 10_000.0);
+                            let fill_end_ms = now_ms();
+                            let fallback_entry_fee =
+                                (filled_qty * avg_px) * (0.5 * best.round_trip_fee_bps / 10_000.0);
+                            let real_or_est = deps
+                                .exec
+                                .orders
+                                .sum_real_fill_fees_usd(&origin, open_started_ms, fill_end_ms, 2)
+                                .unwrap_or(fallback_entry_fee);
+                            if real_or_est.is_finite() {
+                                opened_entry_fee_usd = Some(real_or_est);
+                            }
                             RotationEvent::OpenCompleted {
-                                now_ms: now_ms(),
+                                now_ms: fill_end_ms,
                                 anchor_px: avg_px,
                                 filled_qty,
                             }
@@ -1100,8 +1115,8 @@ pub async fn tick_rotation_strategy(
                     };
                     let (s_after, after_cmds) = step(&state, ev, &params);
                     state = s_after;
-                    if state.phase == RotationPhase::Holding && opened_entry_fee_usd.is_finite() {
-                        state.entry_fee_usd = opened_entry_fee_usd.max(0.0);
+                    if state.phase == RotationPhase::Holding {
+                        state.entry_fee_usd = opened_entry_fee_usd;
                     }
                     persist_and_cache(deps, cache, inst, &state, now_ms()).await;
                     for ac in after_cmds {
@@ -1194,11 +1209,13 @@ pub async fn tick_rotation_strategy(
                 if direction_matches(state.direction, &r.direction) {
                     r.net_apr_pct
                 } else {
-                    let effective_gross = r
-                        .next_apr_pct
-                        .map_or(r.gross_apr_pct, |n| r.gross_apr_pct.min(n));
-                    let fee_drag = (effective_gross - r.net_apr_pct).max(0.0);
-                    -r.gross_apr_pct - fee_drag
+                    let eff_cost = if r.effective_cost_bps.is_finite() && r.effective_cost_bps > 0.0 {
+                        r.effective_cost_bps
+                    } else {
+                        r.round_trip_fee_bps
+                    };
+                    let hold_h = r.optimal_hold_hours.max(1.0);
+                    -r.gross_apr_pct - (eff_cost / hold_h) * 87.60
                 }
             });
             let next_funding_time_ms = cur_row.and_then(|r| r.next_funding_time_ms);
@@ -1214,7 +1231,7 @@ pub async fn tick_rotation_strategy(
             );
 
             // Feed basis midline ring (hydrated from SQLite) while holding so exit timing gate is warm.
-            if let Some(b) = cur_row.and_then(|r| r.basis_bps) {
+            if let Some(b) = cur_row.and_then(|r| r.raw_basis_bps.or(r.basis_bps)) {
                 let ring_key = format!("{}:{}", inst.id, base_sym);
                 let pair_key = rotation_basis_pair_key(
                     &inst.leg_a.exchange_id,
@@ -1312,7 +1329,16 @@ pub async fn tick_rotation_strategy(
                     }
                 }
                 legs.accrued_funding_usd = state.accrued_funding_usd;
-                legs.settled_funding_usd = Some(state.ledger_funding_usd);
+                legs.settled_funding_usd = compute_effective_settled_funding_usd(&SettledFundingCtx {
+                    state: &state,
+                    inst,
+                    catalog: &deps.exec.catalog,
+                    sym_a: &sym_a,
+                    sym_b: &sym_b,
+                    cur_row,
+                    notional_usd,
+                    ts,
+                });
                 legs.elastic_tp_bps = cur_row.map(|r| r.elastic_tp_bps);
                 legs.auto_hold_min = cur_row.map(|r| r.auto_hold_min);
                 legs.auto_hold_max = cur_row.map(|r| r.auto_hold_max);
@@ -2071,12 +2097,19 @@ fn is_switch_migration_justified(
         best.round_trip_fee_bps + best.depth_cost_bps.unwrap_or(0.0).max(0.0)
     };
     let h_next = if best.optimal_hold_hours.is_finite() && best.optimal_hold_hours > 0.0 {
-        best.optimal_hold_hours
+        best.optimal_hold_hours.clamp(0.5, 8.0)
     } else {
-        (hold_minutes_max / 60.0).max(0.25)
+        (hold_minutes_max / 60.0).clamp(0.5, 8.0)
     };
     let gain_1h_bps = best.gross_spread_1h_bps - cur_spread_1h_bps;
-    gain_1h_bps > 0.0 && gain_1h_bps * h_next >= 0.5 * cur_eff_cost + best_eff_cost
+    if gain_1h_bps <= 0.0 {
+        return false;
+    }
+    // Exponential carry decay (lambda = 0.08/h) prevents long-horizon linear extrapolation churn.
+    const MIGRATION_DECAY_LAMBDA: f64 = 0.08;
+    let decayed_gain_bps =
+        gain_1h_bps * (1.0 - (-MIGRATION_DECAY_LAMBDA * h_next).exp()) / MIGRATION_DECAY_LAMBDA;
+    decayed_gain_bps >= 0.5 * cur_eff_cost + best_eff_cost
 }
 
 fn sum_leg_positions(
@@ -2519,7 +2552,7 @@ async fn run_close(
     } else {
         params.order_slippage_bps
     };
-    let mode = if urgent {
+    let mode = if urgent || params.maker_timeout_sec <= 0.0 {
         crate::strategy::rotation::params::MakerLegMode::None
     } else {
         params.maker_leg_mode
@@ -2535,8 +2568,8 @@ async fn run_close(
             leg_b: &leg_b,
             quantity: close_qty,
             maker_mode: mode,
-            maker_timeout_sec: if urgent {
-                params.maker_timeout_sec
+            maker_timeout_sec: if urgent || params.maker_timeout_sec <= 0.0 {
+                0.0
             } else {
                 let close_caps = venue_post_only_caps(&inst.leg_a.exchange_id, &inst.leg_b.exchange_id);
                 let close_rt_fee = fallback_round_trip_fee_bps_with_caps(
@@ -2545,7 +2578,8 @@ async fn run_close(
                     fees_b,
                     close_caps,
                 );
-                (15.0 + 12.0 * close_rt_fee.max(0.0)).clamp(15.0, 180.0)
+                let auto_sec = (15.0 + 12.0 * close_rt_fee.max(0.0)).clamp(15.0, 180.0);
+                auto_sec.min(params.maker_timeout_sec)
             },
             order_slippage_bps: slip,
             origin: &origin,
@@ -2785,6 +2819,7 @@ fn promote_reconciled_to_holding(state: &mut RotationState, legs: &ObservedLegs,
     state.wait_started_ms = None;
     state.last_reason = None;
     if state.opened_at_ms.is_none() {
+        state.reset_cycle_fields();
         state.opened_at_ms = Some(now_ms);
     }
     if !state.anchor_px.is_some_and(|v| v.is_finite() && v > 0.0)
@@ -3569,7 +3604,7 @@ fn idle_wanted_stream_keys(
     ex_a: &str,
     ex_b: &str,
 ) -> Vec<(String, String)> {
-    let mut wanted_keys = Vec::with_capacity(20);
+    let mut wanted_keys = Vec::with_capacity(32);
     let mut push_row = |row: &crate::strategy::rotation::signal::RotationSignalRow| {
         let ka = (ex_a.to_string(), row.leg_a_symbol.clone());
         if !wanted_keys.contains(&ka) {
@@ -3580,11 +3615,31 @@ fn idle_wanted_stream_keys(
             wanted_keys.push(kb);
         }
     };
+    // Group A: Top-5 tradable rows (keep live tradable candidates subscribed).
+    for row in rows.iter().filter(|r| r.tradable).take(5) {
+        push_row(row);
+    }
+    // Group B: Top-5 overall ranked rows.
     for row in rows.iter().take(5) {
         push_row(row);
     }
-    for row in rows.iter().filter(|r| r.tradable).take(5) {
-        push_row(row);
+    // Group C: Book-independent prior exploration slots (Top-8 by gross APR > 0) so any newly
+    // surging symbol in the 200-symbol catalog grabs a live WS book on the next tick instead of
+    // being starved in Tier 3 (`!has_fresh_book`).
+    let mut prior_idx: Vec<usize> = rows
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| r.gross_apr_pct.is_finite() && r.gross_apr_pct > 0.0)
+        .map(|(i, _)| i)
+        .collect();
+    prior_idx.sort_by(|&a, &b| {
+        rows[b]
+            .gross_apr_pct
+            .total_cmp(&rows[a].gross_apr_pct)
+            .then_with(|| rows[a].symbol.cmp(&rows[b].symbol))
+    });
+    for idx in prior_idx.into_iter().take(8) {
+        push_row(&rows[idx]);
     }
     wanted_keys
 }
@@ -3700,6 +3755,85 @@ fn compute_next_settlement_carry_bps(
     Some((cur_row.gross_spread_1h_bps * interval_h).max(0.0))
 }
 
+/// Compute conservative settled funding cash for voluntary exit gating:
+/// - Subtracts unpaid accrued liability (`<= 0.0`) on any paying leg whose settlement interval
+///   exceeds 1h (e.g. 8h venues) so a 1h receiving leg cannot mask an unsettled 8h paying leg.
+/// - Before the first settlement window elapses, returns `Some(unpaid_pay_liability)` (`<= 0.0`)
+///   so phantom linear positive accrual never triggers premature TP.
+/// - Once REST reconciliation succeeds (`state.ledger_funding_usd == Some(v)`), uses
+///   `Some(v + unpaid_pay_liability)`.
+/// - If a settlement boundary was crossed and REST reconciliation failed/rate-limited
+///   (`ledger_funding_usd == None`), returns `None` so `HoldingTick` falls back gracefully to
+///   `accrued_funding_usd` instead of permanently blinding voluntary exits.
+struct SettledFundingCtx<'a> {
+    state: &'a RotationState,
+    inst: &'a StrategyInstance,
+    catalog: &'a crate::market::catalog::MarketCatalog,
+    sym_a: &'a str,
+    sym_b: &'a str,
+    cur_row: Option<&'a RotationSignalRow>,
+    notional_usd: f64,
+    ts: i64,
+}
+
+fn compute_effective_settled_funding_usd(ctx: &SettledFundingCtx<'_>) -> Option<f64> {
+    let SettledFundingCtx {
+        state,
+        inst,
+        catalog,
+        sym_a,
+        sym_b,
+        cur_row,
+        notional_usd,
+        ts,
+    } = *ctx;
+    let mut unpaid_pay_liability = 0.0_f64;
+    if let Some(row) = cur_row {
+        if notional_usd.is_finite() && notional_usd > 0.0 {
+            let ref_ms = state.last_ledger_reconcile_ms.or(state.opened_at_ms);
+            if let Some(since_ms) = ref_ms {
+                let hours = ((ts - since_ms).max(0) as f64 / 3_600_000.0).min(8.0);
+                let long_a = state.direction == Some(DirectionChoice::LongAShortB);
+                let interval_a = catalog
+                    .get_exact(&inst.leg_a.exchange_id, sym_a)
+                    .and_then(|m| m.funding_interval_h)
+                    .unwrap_or(1.0);
+                let interval_b = catalog
+                    .get_exact(&inst.leg_b.exchange_id, sym_b)
+                    .and_then(|m| m.funding_interval_h)
+                    .unwrap_or(1.0);
+                // Leg A cashflow sign: Long pays positive rate, Short pays negative rate.
+                let a_cf_1h_bps = if long_a {
+                    -row.rate_a_1h_bps
+                } else {
+                    row.rate_a_1h_bps
+                };
+                let b_cf_1h_bps = if long_a {
+                    row.rate_b_1h_bps
+                } else {
+                    -row.rate_b_1h_bps
+                };
+                if interval_a > 1.0 && a_cf_1h_bps < 0.0 {
+                    unpaid_pay_liability += notional_usd * (a_cf_1h_bps / 10_000.0) * hours;
+                }
+                if interval_b > 1.0 && b_cf_1h_bps < 0.0 {
+                    unpaid_pay_liability += notional_usd * (b_cf_1h_bps / 10_000.0) * hours;
+                }
+            }
+        }
+    }
+    if let Some(ledger) = state.ledger_funding_usd.filter(|v| v.is_finite()) {
+        return Some(ledger + unpaid_pay_liability);
+    }
+    if let Some(opened) = state.opened_at_ms {
+        let first_settlement_done_ms = ((opened / 3_600_000) + 1) * 3_600_000 + 90_000;
+        if ts < first_settlement_done_ms {
+            return Some(unpaid_pay_liability.min(0.0));
+        }
+    }
+    None
+}
+
 async fn reconcile_real_funding_payments_with_sync(
     sync: &crate::market::sync::SyncManager,
     inst: &StrategyInstance,
@@ -3733,7 +3867,8 @@ async fn reconcile_real_funding_payments_with_sync(
         .filter(|v| v.is_finite())
         .sum();
     if total.is_finite() {
-        state.ledger_funding_usd = total;
+        state.ledger_funding_usd = Some(total);
+        state.last_ledger_reconcile_ms = Some(now_ms());
         state.accrued_funding_usd = total;
         return true;
     }
@@ -3824,15 +3959,26 @@ fn check_conservative_spread_gate(
     const APR_PER_1H_BPS: f64 = 87.60;
     let next_spread_1h_bps = best.next_apr_pct.map(|n| n / APR_PER_1H_BPS);
     let cons_1h_bps = ring.conservative_spread_1h_bps(best.gross_spread_1h_bps, next_spread_1h_bps);
-    let effective_gross_apr = best
-        .next_apr_pct
-        .map_or(best.gross_apr_pct, |n| best.gross_apr_pct.min(n));
-    let fee_apr = (effective_gross_apr - best.net_apr_pct).max(0.0);
-    let cons_net_apr = cons_1h_bps * APR_PER_1H_BPS - fee_apr;
-    if cons_net_apr + 1e-9 < params.min_apr_pct {
+    let c_eff = if best.effective_cost_bps.is_finite() && best.effective_cost_bps > 0.0 {
+        best.effective_cost_bps
+    } else {
+        best.round_trip_fee_bps + best.depth_cost_bps.unwrap_or(0.0).max(0.0)
+    };
+    let ev = crate::strategy::funding::evaluate_survival_ev(
+        &crate::strategy::funding::SurvivalEvInput {
+            s_1h_bps: cons_1h_bps,
+            c_eff_bps: c_eff,
+            lambda_f: 0.08,
+            sigma_basis_bps: best.depth_cost_bps.unwrap_or(1.0).clamp(1.0, 50.0),
+            kappa_b: 1.0,
+            close_corridor_pct: best.close_corridor_pct.max(0.5),
+            sigma_mark_1h_pct: 0.45,
+        },
+    );
+    if !ev.feasible || ev.net_apr_pct + 1e-9 < params.min_apr_pct {
         return Err(format!(
             "候选 {} 30m 稳健费率差(p25)净年化 {:.1}% < {:.1}%，过滤瞬时尖峰",
-            best.symbol, cons_net_apr, params.min_apr_pct
+            best.symbol, ev.net_apr_pct, params.min_apr_pct
         ));
     }
     Ok(())
@@ -4264,8 +4410,9 @@ mod tests {
             last_reason: Some("closing".into()),
             cycle_count: 0,
             accrued_funding_usd: 0.0,
-            ledger_funding_usd: 0.0,
-            entry_fee_usd: 0.0,
+            ledger_funding_usd: None,
+            last_ledger_reconcile_ms: None,
+            entry_fee_usd: None,
             last_funding_bucket: None,
             last_funding_ts_ms: None,
             closed_tranche_notional_usd: 0.0,
@@ -4568,6 +4715,7 @@ mod tests {
             target_notional_usd: 1_000.0,
             target_qty: 10.0,
             basis_bps: Some(0.0),
+            raw_basis_bps: Some(0.0),
             depth_cost_bps: Some(2.0),
             volume_24h_usd: Some(1_000_000.0),
             maker_leg_label: "自动低费腿".into(),
@@ -5091,6 +5239,7 @@ mod tests {
                 target_notional_usd: 100.0,
                 target_qty: 1.0,
                 basis_bps: Some(0.0),
+                raw_basis_bps: Some(0.0),
                 depth_cost_bps: None,
                 volume_24h_usd: None,
                 maker_leg_label: "A".to_string(),
@@ -5118,7 +5267,11 @@ mod tests {
             make_row("S2", false),
             make_row("S3", false),
             make_row("S4", false),
-            make_row("S5", false),
+            {
+                let mut r = make_row("S5", false);
+                r.gross_apr_pct = 0.0;
+                r
+            },
             make_row("BEST", true),
         ];
         let keys = idle_wanted_stream_keys(&rows, "arcus", "lighter");
@@ -5229,6 +5382,7 @@ mod tests {
             target_notional_usd: 1_000.0,
             target_qty: 0.01,
             basis_bps: Some(0.0),
+            raw_basis_bps: Some(0.0),
             depth_cost_bps: Some(1.0),
             volume_24h_usd: Some(1_000_000.0),
             maker_leg_label: "双腿 Taker".into(),
@@ -5818,6 +5972,7 @@ mod tests {
             target_notional_usd: 10_000.0,
             target_qty: 0.1,
             basis_bps: Some(0.0),
+            raw_basis_bps: Some(0.0),
             depth_cost_bps: Some(1.0),
             volume_24h_usd: None,
             maker_leg_label: "A 腿 Maker".into(),
@@ -5962,8 +6117,9 @@ mod tests {
             anchor_px: Some(100.0),
             opened_at_ms: Some(1_000),
             accrued_funding_usd: 4.5,
-            ledger_funding_usd: 0.0,
-            entry_fee_usd: 0.0,
+            ledger_funding_usd: None,
+            last_ledger_reconcile_ms: None,
+            entry_fee_usd: None,
             last_funding_ts_ms: Some(2_000),
             closed_tranche_notional_usd: 150.0,
             closed_tranche_fee_usd: 1.5,
@@ -6250,8 +6406,9 @@ mod tests {
         let mut st = RotationState {
             opened_at_ms: Some(1_000),
             accrued_funding_usd: 0.99,
-            ledger_funding_usd: 0.0,
-            entry_fee_usd: 0.0,
+            ledger_funding_usd: None,
+            last_ledger_reconcile_ms: None,
+            entry_fee_usd: None,
             ..Default::default()
         };
         assert!(
@@ -6403,6 +6560,33 @@ mod tests {
                 Some(11 * hour + 90_000)
             ),
             Some(12)
+        );
+    }
+
+    #[test]
+    fn idle_wanted_stream_keys_includes_surging_tier3_symbol_without_book() {
+        // 5 stale/zero-carry symbols hold fresh books (Tier 2), while SURGE has +1000% APR
+        // but no book yet (Tier 3, ranked #6). SURGE MUST still receive a WS subscription slot!
+        let mut rows: Vec<RotationSignalRow> = (1..=5)
+            .map(|i| {
+                let mut r = sample_signal_row(&format!("DEAD{i}"), "longAShortB", false, 0.0, 0.0);
+                r.gross_apr_pct = 0.0;
+                r.has_fresh_book = true;
+                r.rank_score = -10.0;
+                r
+            })
+            .collect();
+        let mut surge = sample_signal_row("SURGE", "longAShortB", false, 11.4, 0.0);
+        surge.gross_apr_pct = 1000.0;
+        surge.has_fresh_book = false;
+        surge.rank_score = -99_999.0;
+        rows.push(surge);
+
+        let keys = idle_wanted_stream_keys(&rows, "hyperliquid", "arcus");
+        assert!(
+            keys.contains(&("hyperliquid".into(), "SURGE".into()))
+                && keys.contains(&("arcus".into(), "SURGE-USD".into())),
+            "surging Tier-3 symbol must grab WS book slot via prior exploration, keys={keys:?}"
         );
     }
 }

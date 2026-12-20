@@ -158,12 +158,16 @@ pub struct RotationState {
     #[serde(default)]
     pub accrued_funding_usd: f64,
     /// REST-reconciled settled funding cash (USD) used to gate voluntary profit/breakeven exits.
+    /// `None` until REST funding ledger reconciliation succeeds for the active cycle.
     #[serde(default)]
-    pub ledger_funding_usd: f64,
-    /// Realized entry fee (USD) recorded when opening fills complete so manual/close settlement
-    /// uses exact `entry_fee_usd + exit_fee_usd` instead of assuming symmetric `exit_fee_usd * 2`.
+    pub ledger_funding_usd: Option<f64>,
+    /// Timestamp (epoch ms) of the last successful REST funding ledger reconciliation.
     #[serde(default)]
-    pub entry_fee_usd: f64,
+    pub last_ledger_reconcile_ms: Option<i64>,
+    /// Realized entry fee (USD, signed: `0.0` for zero-fee venues, negative for maker rebates)
+    /// recorded when opening fills complete so manual/close settlement uses exact `entry + exit`.
+    #[serde(default)]
+    pub entry_fee_usd: Option<f64>,
     #[serde(default)]
     pub last_funding_bucket: Option<i64>,
     #[serde(default)]
@@ -197,6 +201,20 @@ pub struct SettledRotationManualClose {
 }
 
 impl RotationState {
+    /// Reset all per-cycle accounting, funding, and tranche accumulators cleanly so no stale
+    /// values can leak across cycles or recovery paths.
+    pub fn reset_cycle_fields(&mut self) {
+        self.accrued_funding_usd = 0.0;
+        self.ledger_funding_usd = None;
+        self.last_ledger_reconcile_ms = None;
+        self.entry_fee_usd = None;
+        self.last_funding_bucket = None;
+        self.last_funding_ts_ms = None;
+        self.closed_tranche_notional_usd = 0.0;
+        self.closed_tranche_fee_usd = 0.0;
+        self.closed_tranche_pnl_usd = 0.0;
+    }
+
     /// True if `symbol` is currently in exponential backoff cooldown at `now_ms`.
     pub fn is_symbol_cooled_down(&self, symbol: &str, now_ms: i64) -> bool {
         let key = symbol.to_uppercase();
@@ -235,8 +253,8 @@ impl RotationState {
             .filter(|v| v.is_finite())
             .unwrap_or(0.0);
         let recorded_entry_fee = state
-            .map(|s| s.entry_fee_usd)
-            .filter(|v| v.is_finite() && *v > 0.0);
+            .and_then(|s| s.entry_fee_usd)
+            .filter(|v| v.is_finite());
         let two_way_fee = match recorded_entry_fee {
             Some(ef) => ef + exit_fee_usd,
             None => exit_fee_usd * 2.0,
@@ -423,12 +441,7 @@ pub fn step(
             next.anchor_px = None;
             next.target_qty = None;
             next.opened_at_ms = None;
-            next.accrued_funding_usd = 0.0;
-            next.last_funding_bucket = None;
-            next.last_funding_ts_ms = None;
-            next.closed_tranche_notional_usd = 0.0;
-            next.closed_tranche_fee_usd = 0.0;
-            next.closed_tranche_pnl_usd = 0.0;
+            next.reset_cycle_fields();
             if had_active {
                 next.cycle_count = next.cycle_count.saturating_add(1);
             }
@@ -483,14 +496,7 @@ pub fn step(
                 next.safe_leverage = Some(safe_leverage);
                 next.target_qty = Some(target_qty);
                 next.wait_started_ms = Some(now_ms);
-                next.accrued_funding_usd = 0.0;
-                next.ledger_funding_usd = 0.0;
-                next.entry_fee_usd = 0.0;
-                next.last_funding_bucket = None;
-                next.last_funding_ts_ms = None;
-                next.closed_tranche_notional_usd = 0.0;
-                next.closed_tranche_fee_usd = 0.0;
-                next.closed_tranche_pnl_usd = 0.0;
+                next.reset_cycle_fields();
                 next.last_reason =
                     Some(format!("锁定最优标的 {symbol} ({})", direction.label_cn()));
                 cmds.push(RotationCommand::StartOpen {
@@ -513,12 +519,7 @@ pub fn step(
                 next.target_qty = Some(filled_qty);
                 next.opened_at_ms = Some(now_ms);
                 next.wait_started_ms = None;
-                next.accrued_funding_usd = 0.0;
-                next.last_funding_bucket = None;
-                next.last_funding_ts_ms = None;
-                next.closed_tranche_notional_usd = 0.0;
-                next.closed_tranche_fee_usd = 0.0;
-                next.closed_tranche_pnl_usd = 0.0;
+                next.reset_cycle_fields();
                 next.last_reason = Some("双腿建仓完成，进入持仓监控".into());
                 if params.protect_orders {
                     cmds.push(RotationCommand::SyncProtect);
@@ -537,12 +538,7 @@ pub fn step(
                 next.anchor_px = None;
                 next.target_qty = None;
                 next.wait_started_ms = None;
-                next.accrued_funding_usd = 0.0;
-                next.last_funding_bucket = None;
-                next.last_funding_ts_ms = None;
-                next.closed_tranche_notional_usd = 0.0;
-                next.closed_tranche_fee_usd = 0.0;
-                next.closed_tranche_pnl_usd = 0.0;
+                next.reset_cycle_fields();
                 next.resume_at_ms =
                     Some(now_ms + (params.cooldown_seconds.max(10.0) * 1000.0) as i64);
                 next.last_reason = Some(reason.clone());
@@ -577,12 +573,7 @@ pub fn step(
                 next.anchor_px = None;
                 next.target_qty = None;
                 next.opened_at_ms = None;
-                next.accrued_funding_usd = 0.0;
-                next.last_funding_bucket = None;
-                next.last_funding_ts_ms = None;
-                next.closed_tranche_notional_usd = 0.0;
-                next.closed_tranche_fee_usd = 0.0;
-                next.closed_tranche_pnl_usd = 0.0;
+                next.reset_cycle_fields();
                 next.cycle_count += 1;
                 next.resume_at_ms =
                     Some(now_ms + (params.cooldown_seconds.max(0.0) * 1000.0) as i64);
@@ -842,12 +833,7 @@ pub fn step(
                 next.target_qty = None;
                 next.opened_at_ms = None;
                 next.wait_started_ms = None;
-                next.accrued_funding_usd = 0.0;
-                next.last_funding_bucket = None;
-                next.last_funding_ts_ms = None;
-                next.closed_tranche_notional_usd = 0.0;
-                next.closed_tranche_fee_usd = 0.0;
-                next.closed_tranche_pnl_usd = 0.0;
+                next.reset_cycle_fields();
                 next.cycle_count += 1;
                 next.close_reason = None;
                 next.resume_at_ms =
@@ -899,8 +885,9 @@ mod tests {
             last_reason: Some("prev".into()),
             cycle_count: 3,
             accrued_funding_usd: 1.25,
-            ledger_funding_usd: 0.0,
-            entry_fee_usd: 0.0,
+            ledger_funding_usd: None,
+            last_ledger_reconcile_ms: None,
+            entry_fee_usd: None,
             last_funding_bucket: Some(472_222),
             last_funding_ts_ms: Some(1_700_000_000_000),
             closed_tranche_notional_usd: 0.0,
@@ -2648,8 +2635,9 @@ mod tests {
             active_symbol: Some("ETH".to_string()),
             opened_at_ms: Some(1000),
             accrued_funding_usd: 4.5,
-            ledger_funding_usd: 0.0,
-            entry_fee_usd: 0.0,
+            ledger_funding_usd: None,
+            last_ledger_reconcile_ms: None,
+            entry_fee_usd: None,
             closed_tranche_notional_usd: 600.0,
             closed_tranche_fee_usd: 0.72,
             closed_tranche_pnl_usd: 12.0,
@@ -2883,7 +2871,7 @@ mod tests {
         let st = RotationState {
             active_symbol: Some("ETH".into()),
             opened_at_ms: Some(1_000),
-            entry_fee_usd: 0.25, // maker entry
+            entry_fee_usd: Some(0.25), // maker entry
             accrued_funding_usd: 4.0,
             ..Default::default()
         };
@@ -2902,5 +2890,42 @@ mod tests {
             settled.fee_usd
         );
         assert!((settled.net_pnl_usd - (2.0 + 4.0 - 1.75)).abs() < 1e-9);
+    }
+
+    #[test]
+    fn settle_manual_close_preserves_zero_and_negative_maker_rebate_entry_fee() {
+        let st_zero = RotationState {
+            active_symbol: Some("BTC".into()),
+            opened_at_ms: Some(1_000),
+            entry_fee_usd: Some(0.0), // zero-fee venue must NOT fall back to 2x exit_fee
+            ..Default::default()
+        };
+        let settled_zero = RotationState::settle_manual_close(
+            Some(&st_zero),
+            1_000.0,
+            1.50,
+            2.0,
+            500,
+            "BTC",
+            2_000,
+        );
+        assert!((settled_zero.fee_usd - 1.50).abs() < 1e-9);
+
+        let st_rebate = RotationState {
+            active_symbol: Some("BTC".into()),
+            opened_at_ms: Some(1_000),
+            entry_fee_usd: Some(-0.20), // negative maker rebate
+            ..Default::default()
+        };
+        let settled_rebate = RotationState::settle_manual_close(
+            Some(&st_rebate),
+            1_000.0,
+            1.50,
+            2.0,
+            500,
+            "BTC",
+            2_000,
+        );
+        assert!((settled_rebate.fee_usd - 1.30).abs() < 1e-9);
     }
 }

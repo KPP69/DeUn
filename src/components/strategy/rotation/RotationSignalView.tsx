@@ -17,6 +17,11 @@ export function fmtFixed(
   return v != null && Number.isFinite(v) ? `${prefix}${v.toFixed(digits)}${suffix}` : "—";
 }
 
+export function fmtSignedUsd(v: number | null | undefined, digits = 2): string {
+  if (v == null || !Number.isFinite(v)) return "—";
+  return v < 0 ? `-$${Math.abs(v).toFixed(digits)}` : `$${v.toFixed(digits)}`;
+}
+
 export function fmtPct1(v: number | null | undefined): string {
   return v != null && Number.isFinite(v) ? `${fmtNum1(v)}%` : "—";
 }
@@ -192,7 +197,7 @@ export default function RotationSignalView({ legs, report }: RotationSignalViewP
                         >
                           {row.hasFreshBook === false
                             ? "—"
-                            : fmtFixed(row.effectiveCostBps ?? row.depthCostBps, 1, " bps")}
+                            : fmtFixed(row.depthCostBps, 1, " bps")}
                         </td>
                         <td
                           className="py-2.5 px-3 num text-ds-text-2"
@@ -240,7 +245,7 @@ export default function RotationSignalView({ legs, report }: RotationSignalViewP
                                 <div className="flex justify-between">
                                   <span className="text-ds-text-3">预期净值 (EV)</span>
                                   <span className="num text-ds-text-1">
-                                    {fmtFixed(row.expectedNetUsd, 2, "", "$")} ({fmtFixed(row.expectedNetBps, 1, " bps")})
+                                    {fmtSignedUsd(row.expectedNetUsd, 2)} ({fmtFixed(row.expectedNetBps, 1, " bps")})
                                   </span>
                                 </div>
                                 <div className="flex justify-between">
