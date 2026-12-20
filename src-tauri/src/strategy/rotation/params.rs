@@ -71,8 +71,6 @@ pub struct RotationParams {
     pub timing_timeout_min: f64,
 
     // Row 5
-    /// Maker order wait timeout (seconds) before falling back to Taker IOC.
-    pub maker_timeout_sec: f64,
     /// Taker IOC slippage allowance (bps).
     pub order_slippage_bps: f64,
     /// Extra buffer (bps) above round-trip costs for early floating take-profit.
@@ -99,7 +97,6 @@ impl Default for RotationParams {
             entry_edge_bps: 2.0,
             exit_edge_bps: 2.0,
             timing_timeout_min: 30.0,
-            maker_timeout_sec: 120.0,
             order_slippage_bps: 10.0,
             tp_buffer_bps: 1.0,
             take_profit_min_usd: 0.0,
@@ -151,12 +148,10 @@ impl RotationParams {
         if self.entry_edge_bps < 0.0 || self.exit_edge_bps < 0.0 || self.timing_timeout_min < 0.0 {
             return Err("基差优势与择时超时不能为负数".into());
         }
-        check_fin(self.maker_timeout_sec, "Maker 超时")?;
         check_fin(self.order_slippage_bps, "吃单滑点上限")?;
         check_fin(self.tp_buffer_bps, "浮盈止盈缓冲")?;
         check_fin(self.take_profit_min_usd, "止盈最低净赚")?;
-        if !(self.maker_timeout_sec == 0.0 || (1.0..=600.0).contains(&self.maker_timeout_sec))
-            || !(0.0..=300.0).contains(&self.order_slippage_bps)
+        if !(0.0..=300.0).contains(&self.order_slippage_bps)
             || self.tp_buffer_bps < 0.0
             || self.take_profit_min_usd < 0.0
         {
@@ -197,7 +192,6 @@ mod tests {
         assert_eq!(p.entry_edge_bps, 2.0);
         assert_eq!(p.exit_edge_bps, 2.0);
         assert_eq!(p.timing_timeout_min, 30.0);
-        assert_eq!(p.maker_timeout_sec, 120.0);
         assert_eq!(p.order_slippage_bps, 10.0);
         assert_eq!(p.tp_buffer_bps, 1.0);
         assert_eq!(p.take_profit_min_usd, 0.0);
@@ -230,6 +224,7 @@ mod tests {
             "closeCorridorPct": 1.5,
             "monitorCloseFraction": 0.5,
             "depthCostCapBps": 4.0,
+            "makerTimeoutSec": 120.0,
             "makerLegMode": "BothMaker"
         }"#;
         let parsed: RotationParams =
@@ -241,27 +236,4 @@ mod tests {
         assert_eq!(parsed.maker_leg_mode, MakerLegMode::BothMaker);
     }
 
-    #[test]
-    fn validates_maker_timeout_sec_bounds() {
-        for valid in [0.0, 1.0, 120.0, 600.0] {
-            let p = RotationParams {
-                maker_timeout_sec: valid,
-                ..Default::default()
-            };
-            assert!(
-                p.validate().is_ok(),
-                "expected valid maker_timeout_sec={valid}"
-            );
-        }
-        for invalid in [-1.0, 0.5, 0.99, 600.01, 1000.0] {
-            let p = RotationParams {
-                maker_timeout_sec: invalid,
-                ..Default::default()
-            };
-            assert!(
-                p.validate().is_err(),
-                "expected invalid maker_timeout_sec={invalid}"
-            );
-        }
-    }
 }

@@ -17,7 +17,6 @@ export const ROTATION_NUMERIC_KEYS: RotationNumericParamKey[] = [
   "entryEdgeBps",
   "exitEdgeBps",
   "timingTimeoutMin",
-  "makerTimeoutSec",
   "orderSlippageBps",
   "tpBufferBps",
   "takeProfitMinUsd",
@@ -105,15 +104,6 @@ export function validateRotationForm(
   }
   if (!errors.timingTimeoutMin && parsed.timingTimeoutMin < 0) {
     errors.timingTimeoutMin = "不能为负数";
-  }
-  if (
-    !errors.makerTimeoutSec &&
-    !(
-      parsed.makerTimeoutSec === 0 ||
-      (parsed.makerTimeoutSec >= 1 && parsed.makerTimeoutSec <= 600)
-    )
-  ) {
-    errors.makerTimeoutSec = "需为 0（关闭）或在 1 ~ 600 秒之间";
   }
   if (
     !errors.orderSlippageBps &&

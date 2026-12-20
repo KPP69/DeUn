@@ -269,18 +269,14 @@ export default function RotationStrategyEditor({
                 onChange={(v) => patchRot({ makerLegMode: v as MakerLegMode })}
               />
             </div>
-            {numField("makerTimeoutSec", "Maker 超时", "Post-Only 挂单等待超时后转吃单", "秒")}
             {numField("orderSlippageBps", "吃单滑点上限", "IOC 吃单允许的最大价格偏移上限", "bps")}
+            {numField("tpBufferBps", "浮盈止盈缓冲", "浮盈止盈额外覆盖的滑点与成本缓冲", "bps")}
+            {numField("takeProfitMinUsd", "止盈最低净赚", "净浮盈达到此金额触发提前止盈，0 关闭", "USD")}
           </div>
 
           <div className={PARAM_ROW_CLS}>
             {numField("minCorridorPct", "开仓走廊下限", "双腿强平距离下限，用于反推安全杠杆", "%")}
             {numField("protectLiqBufferPct", "防强平缓冲", "保护止损单距强平价向内预留的缓冲", "%")}
-          </div>
-
-          <div className={PARAM_ROW_CLS}>
-            {numField("tpBufferBps", "浮盈止盈缓冲", "浮盈止盈额外覆盖的滑点与成本缓冲", "bps")}
-            {numField("takeProfitMinUsd", "止盈最低净赚", "净浮盈达到此金额触发提前止盈，0 关闭", "USD")}
             {numField("cooldownSeconds", "轮换冷却", "平仓或修复结束后进入下轮扫描间隔", "秒")}
           </div>
         </div>

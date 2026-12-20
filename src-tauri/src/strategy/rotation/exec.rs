@@ -761,10 +761,8 @@ pub async fn tick_rotation_strategy(
                     .push(ts, row.gross_spread_1h_bps);
             }
 
-            // Subscribe Top-5 overall + Top-5 tradable candidates' public orderbooks
-            // (non-blocking, idempotent) so `best` ranked outside Top-5 is never unsubscribed
-            // on the next Idle tick (which would otherwise thrash WS subscriptions and deadlock
-            // the pre-open depth gate).
+            // Subscribe all common symbols in the auto_pool_size-capped signal pool
+            // (matching spread/auto_pool.rs) so every candidate has live WS L2 depth.
             {
                 let owner = format!("strategy:{}", inst.id);
                 let wanted_keys = idle_wanted_stream_keys(
@@ -1048,26 +1046,20 @@ pub async fn tick_rotation_strategy(
                     let origin = format!("strategy:{}", inst.id);
                     let cancel_flag = deps.get_or_create_cancel_flag(&inst.id);
                     let open_started_ms = now_ms();
-                    let (open_maker_mode, open_maker_timeout_sec) =
-                        if params.maker_timeout_sec <= 0.0 {
-                            (crate::strategy::rotation::params::MakerLegMode::None, 0.0)
-                        } else if best.auto_maker_timeout_sec.is_finite()
-                            && best.auto_maker_timeout_sec > 0.0
-                        {
-                            (
-                                params.maker_leg_mode,
-                                best.auto_maker_timeout_sec.min(params.maker_timeout_sec),
-                            )
-                        } else {
-                            (params.maker_leg_mode, params.maker_timeout_sec)
-                        };
+                    let open_maker_timeout_sec = if best.auto_maker_timeout_sec.is_finite()
+                        && best.auto_maker_timeout_sec > 0.0
+                    {
+                        best.auto_maker_timeout_sec
+                    } else {
+                        60.0
+                    };
                     let outcome = execute_two_leg_with_cancel(
                         &deps.exec,
                         &TwoLegExecCtx {
                             leg_a: &leg_a,
                             leg_b: &leg_b,
                             quantity: target_qty,
-                            maker_mode: open_maker_mode,
+                            maker_mode: params.maker_leg_mode,
                             maker_timeout_sec: open_maker_timeout_sec,
                             order_slippage_bps: params.order_slippage_bps,
                             origin: &origin,
@@ -2552,7 +2544,7 @@ async fn run_close(
     } else {
         params.order_slippage_bps
     };
-    let mode = if urgent || params.maker_timeout_sec <= 0.0 {
+    let mode = if urgent {
         crate::strategy::rotation::params::MakerLegMode::None
     } else {
         params.maker_leg_mode
@@ -2568,7 +2560,7 @@ async fn run_close(
             leg_b: &leg_b,
             quantity: close_qty,
             maker_mode: mode,
-            maker_timeout_sec: if urgent || params.maker_timeout_sec <= 0.0 {
+            maker_timeout_sec: if urgent {
                 0.0
             } else {
                 let close_caps = venue_post_only_caps(&inst.leg_a.exchange_id, &inst.leg_b.exchange_id);
@@ -2578,8 +2570,7 @@ async fn run_close(
                     fees_b,
                     close_caps,
                 );
-                let auto_sec = (15.0 + 12.0 * close_rt_fee.max(0.0)).clamp(15.0, 180.0);
-                auto_sec.min(params.maker_timeout_sec)
+                (15.0 + 12.0 * close_rt_fee.max(0.0)).clamp(15.0, 180.0)
             },
             order_slippage_bps: slip,
             origin: &origin,
@@ -3604,42 +3595,17 @@ fn idle_wanted_stream_keys(
     ex_a: &str,
     ex_b: &str,
 ) -> Vec<(String, String)> {
-    let mut wanted_keys = Vec::with_capacity(32);
-    let mut push_row = |row: &crate::strategy::rotation::signal::RotationSignalRow| {
+    let mut seen = std::collections::HashSet::with_capacity(rows.len() * 2);
+    let mut wanted_keys = Vec::with_capacity(rows.len() * 2);
+    for row in rows {
         let ka = (ex_a.to_string(), row.leg_a_symbol.clone());
-        if !wanted_keys.contains(&ka) {
+        if seen.insert(ka.clone()) {
             wanted_keys.push(ka);
         }
         let kb = (ex_b.to_string(), row.leg_b_symbol.clone());
-        if !wanted_keys.contains(&kb) {
+        if seen.insert(kb.clone()) {
             wanted_keys.push(kb);
         }
-    };
-    // Group A: Top-5 tradable rows (keep live tradable candidates subscribed).
-    for row in rows.iter().filter(|r| r.tradable).take(5) {
-        push_row(row);
-    }
-    // Group B: Top-5 overall ranked rows.
-    for row in rows.iter().take(5) {
-        push_row(row);
-    }
-    // Group C: Book-independent prior exploration slots (Top-8 by gross APR > 0) so any newly
-    // surging symbol in the 200-symbol catalog grabs a live WS book on the next tick instead of
-    // being starved in Tier 3 (`!has_fresh_book`).
-    let mut prior_idx: Vec<usize> = rows
-        .iter()
-        .enumerate()
-        .filter(|(_, r)| r.gross_apr_pct.is_finite() && r.gross_apr_pct > 0.0)
-        .map(|(i, _)| i)
-        .collect();
-    prior_idx.sort_by(|&a, &b| {
-        rows[b]
-            .gross_apr_pct
-            .total_cmp(&rows[a].gross_apr_pct)
-            .then_with(|| rows[a].symbol.cmp(&rows[b].symbol))
-    });
-    for idx in prior_idx.into_iter().take(8) {
-        push_row(&rows[idx]);
     }
     wanted_keys
 }
@@ -5278,7 +5244,7 @@ mod tests {
         assert!(keys.contains(&("arcus".to_string(), "BEST-A".to_string())));
         assert!(keys.contains(&("lighter".to_string(), "BEST-B".to_string())));
         assert!(keys.contains(&("arcus".to_string(), "S0-A".to_string())));
-        assert!(!keys.contains(&("arcus".to_string(), "S5-A".to_string())));
+        assert!(keys.contains(&("arcus".to_string(), "S5-A".to_string())));
     }
 
     #[test]

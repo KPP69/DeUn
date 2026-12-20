@@ -1087,8 +1087,8 @@ fn rotation_params_defaults_match_frontend_types() {
 
     assert_eq!(
         ts_obj.len(),
-        16,
-        "expected exactly 16 fields in DEFAULT_ROTATION_PARAMS, got {}",
+        15,
+        "expected exactly 15 fields in DEFAULT_ROTATION_PARAMS, got {}",
         ts_obj.len()
     );
 

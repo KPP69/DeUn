@@ -389,32 +389,6 @@ describe("validateRotationForm property invariants", () => {
     }
   });
 
-  it("validateRotationForm enforces makerTimeoutSec === 0 or in [1, 600]", () => {
-    const base = Object.fromEntries(
-      ROTATION_NUMERIC_KEYS.map((k) => [k, String(DEFAULT_ROTATION_PARAMS[k])]),
-    ) as Record<(typeof ROTATION_NUMERIC_KEYS)[number], string>;
-    for (const [val, expectedOk] of [
-      [-1, false],
-      [0, true],
-      [0.5, false],
-      [1, true],
-      [600, true],
-      [601, false],
-    ] as const) {
-      const res = validateRotationForm({
-        id: null,
-        legA: { exchangeId: "hyperliquid", accountId: "acc-a", symbol: "" },
-        legB: { exchangeId: "arcus", accountId: "acc-b", symbol: "" },
-        params: { ...base, makerTimeoutSec: String(val) },
-        makerLegMode: "AutoLowFee",
-        protectOrders: true,
-        enabled: true,
-        recordOnly: false,
-      });
-      expect(res.ok).toBe(expectedOk);
-      if (!res.ok) expect(res.errors.makerTimeoutSec).toBeTruthy();
-    }
-  });
 
   it("validateRotationForm enforces protectLiqBufferPct in [0.2, 25]", () => {
     const base = Object.fromEntries(

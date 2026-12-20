@@ -302,7 +302,6 @@ export type RotationParams = {
   entryEdgeBps: number;
   exitEdgeBps: number;
   timingTimeoutMin: number;
-  makerTimeoutSec: number;
   orderSlippageBps: number;
   tpBufferBps: number;
   takeProfitMinUsd: number;
@@ -322,7 +321,6 @@ export const DEFAULT_ROTATION_PARAMS: RotationParams = {
   entryEdgeBps: 2.0,
   exitEdgeBps: 2.0,
   timingTimeoutMin: 30,
-  makerTimeoutSec: 120,
   orderSlippageBps: 10,
   tpBufferBps: 1.0,
   takeProfitMinUsd: 0,
