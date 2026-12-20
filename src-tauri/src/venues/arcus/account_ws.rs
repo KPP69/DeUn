@@ -631,14 +631,9 @@ mod tests {
 
         let reconcile = Arc::new(ReconcileState::new());
         let adapter = ArcusAdapter::new(
-            "arcus",
+            crate::venues::common::VenueBase::new("arcus", "acc-arcus-arr".to_string(), EventBus::new(16), Arc::new(RwLock::new(HashMap::new())), Arc::new(OrderStore::new()), reconcile.clone()),
             "0x1111111111111111111111111111111111111111".to_string(),
-            "acc-arcus-arr".to_string(),
             Arc::new(ArcusSigner::from_seed(&[0x11; 32]).expect("keypair")),
-            EventBus::new(16),
-            Arc::new(RwLock::new(HashMap::new())),
-            Arc::new(OrderStore::new()),
-            reconcile.clone(),
         );
         adapter.running.store(true, std::sync::atomic::Ordering::SeqCst);
         let earlier = Instant::now();
@@ -696,14 +691,9 @@ mod tests {
         let orders = Arc::new(OrderStore::new());
         let reconcile = Arc::new(ReconcileState::new());
         let adapter = ArcusAdapter::new(
-            "arcus",
+            crate::venues::common::VenueBase::new("arcus", "acc-arcus-bal".to_string(), EventBus::new(16), live.clone(), orders.clone(), reconcile),
             "0x1111111111111111111111111111111111111111".to_string(),
-            "acc-arcus-bal".to_string(),
             Arc::new(ArcusSigner::from_seed(&[0x11; 32]).expect("keypair")),
-            EventBus::new(16),
-            live.clone(),
-            orders.clone(),
-            reconcile,
         );
 
         // Seed `live` with a fill-derived position while `adapter.snapshot` remains empty.
@@ -810,14 +800,9 @@ mod tests {
         let orders = Arc::new(OrderStore::new());
         let reconcile = Arc::new(ReconcileState::new());
         let adapter = ArcusAdapter::new(
-            "arcus",
+            crate::venues::common::VenueBase::new("arcus", "acc-arcus-inc".to_string(), EventBus::new(16), live.clone(), orders, reconcile.clone()),
             "0x1111111111111111111111111111111111111111".to_string(),
-            "acc-arcus-inc".to_string(),
             Arc::new(ArcusSigner::from_seed(&[0x11; 32]).expect("keypair")),
-            EventBus::new(16),
-            live.clone(),
-            orders,
-            reconcile.clone(),
         );
         adapter.running.store(true, std::sync::atomic::Ordering::SeqCst);
 
@@ -972,14 +957,9 @@ mod tests {
         use crate::venues::arcus::sign::ArcusSigner;
 
         let adapter = ArcusAdapter::new(
-            "arcus",
+            crate::venues::common::VenueBase::new("arcus", "acc-arcus-init-none".to_string(), EventBus::new(16), Arc::new(RwLock::new(HashMap::new())), Arc::new(OrderStore::new()), Arc::new(ReconcileState::new())),
             "0x1111111111111111111111111111111111111111".to_string(),
-            "acc-arcus-init-none".to_string(),
             Arc::new(ArcusSigner::from_seed(&[0x11; 32]).expect("keypair")),
-            EventBus::new(16),
-            Arc::new(RwLock::new(HashMap::new())),
-            Arc::new(OrderStore::new()),
-            Arc::new(ReconcileState::new()),
         );
         adapter
             .running
@@ -1022,14 +1002,9 @@ mod tests {
 
         let reconcile = Arc::new(ReconcileState::new());
         let adapter = ArcusAdapter::new(
-            "arcus",
+            crate::venues::common::VenueBase::new("arcus", "acc-arcus-err-rpc".to_string(), EventBus::new(16), Arc::new(RwLock::new(HashMap::new())), Arc::new(OrderStore::new()), reconcile.clone()),
             "0x1111111111111111111111111111111111111111".to_string(),
-            "acc-arcus-err-rpc".to_string(),
             Arc::new(ArcusSigner::from_seed(&[0x22; 32]).expect("keypair")),
-            EventBus::new(16),
-            Arc::new(RwLock::new(HashMap::new())),
-            Arc::new(OrderStore::new()),
-            reconcile.clone(),
         );
         adapter
             .running

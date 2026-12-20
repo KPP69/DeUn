@@ -50,8 +50,7 @@ export default function TradingPage() {
       ),
     });
     return () => unregister("trading");
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [register, unregister, segment, segmentOptions, data.manualRefreshing, data.refreshManual]);
+  }, [register, unregister, segment, segmentOptions, setSegment, data.manualRefreshing, data.refreshManual]);
 
   const stats = useMemo(() => {
     const start = new Date();
@@ -64,8 +63,8 @@ export default function TradingPage() {
       if (f.timestamp >= startMs) {
         volume += Math.abs(f.price * f.quantity);
         const cur = (f.feeCurrency ?? "").trim().toUpperCase();
-        if (f.fee != null && (cur === "" || cur === "USD" || cur === "USDC" || cur === "USDT" || cur === "USDG")) {
-          fees += Math.abs(f.fee);
+        if (f.fee != null && Number.isFinite(f.fee) && (cur === "" || cur === "USD" || cur === "USDC" || cur === "USDT" || cur === "USDG")) {
+          fees += f.fee;
         }
         fillCount++;
       }

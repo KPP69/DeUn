@@ -672,14 +672,15 @@ export function useTradingData() {
     [strategyByLeg],
   );
 
+  const refreshLists = lists.refresh;
+  const refreshStrategies = strategies.refresh;
   useEffect(() => {
     const t = setInterval(() => {
-      lists.refresh();
-      strategies.refresh();
+      refreshLists();
+      refreshStrategies();
     }, 10_000);
     return () => clearInterval(t);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  }, [refreshLists, refreshStrategies]);
 
   const names = useVenueStore((s) => s.names);
   const venueName = (id: string) => names[id] ?? id;
@@ -698,17 +699,18 @@ export function useTradingData() {
   // backend diffs the set, so repeat calls are no-ops; the
   // strategy's own books are re-ensured by its runner each round.
   useEffect(() => {
-    const keys = positions
-      .filter((p) => tradable.has(p.adapterId))
-      .map((p) => ({ exchangeId: p.adapterId, symbol: p.symbol }));
+    const keys = positionKeys
+      ? positionKeys.split(",").map((pair) => {
+          const idx = pair.indexOf(":");
+          return { exchangeId: pair.slice(0, idx), symbol: pair.slice(idx + 1) };
+        })
+      : [];
     void api.setStreamSymbols(keys, "page:trading").catch(() => {});
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [positionKeys, tradableKey]);
 
   useEffect(() => {
-    strategies.refresh();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [positionKeys]);
+    refreshStrategies();
+  }, [positionKeys, refreshStrategies]);
 
   useEffect(
     () => () => {

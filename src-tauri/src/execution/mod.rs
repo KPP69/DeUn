@@ -240,6 +240,49 @@ pub fn validate_pre_trade_notional(
     Ok(())
 }
 
+/// Pure pre-trade margin cap circuit breaker for non-`reduce_only` orders on
+/// live-synced accounts.
+///
+/// - `reduce_only == true` always passes (never blocks de-risking or flattening).
+/// - When `live` is `Some(l)` and `!reduce_only`, the available budget
+///   (`available_usd.unwrap_or(equity_usd)`) must be finite and strictly positive,
+///   and `quantity * price <= budget * eff_lev * (1.0 + 1e-6)` where `eff_lev` is
+///   `leverage` if `> 0`, else conservative ceiling `50.0`.
+pub fn validate_pre_trade_margin_cap(
+    live: Option<&crate::core::types::AccountLive>,
+    quantity: f64,
+    price: f64,
+    leverage: Option<u32>,
+    reduce_only: bool,
+) -> Result<(), String> {
+    if reduce_only {
+        return Ok(());
+    }
+    let Some(l) = live else {
+        return Ok(());
+    };
+    let budget = l.available_usd.unwrap_or(l.equity_usd);
+    if !budget.is_finite() || budget <= 0.0 {
+        return Err("账户可用保证金未知或不足（fail-closed 拦截开仓）".to_string());
+    }
+    if !quantity.is_finite() || !price.is_finite() || quantity <= 0.0 || price <= 0.0 {
+        return Err("订单数量与价格必须为有限正数".to_string());
+    }
+    let notional = quantity * price;
+    if !notional.is_finite() || notional <= 0.0 {
+        return Err("订单名义价值无效（非有限正数）".to_string());
+    }
+    let eff_lev = leverage.filter(|&lv| lv > 0).map(f64::from).unwrap_or(50.0);
+    let max_notional = budget * eff_lev * (1.0 + 1e-6);
+    if !max_notional.is_finite() || notional > max_notional {
+        return Err(format!(
+            "开仓名义价值 ${notional:.2} 超过账户可用保证金上限（可用 ${budget:.2} × {eff_lev:.0}x = ${:.2}）",
+            budget * eff_lev
+        ));
+    }
+    Ok(())
+}
+
 /// Place one order through the full pipeline. Returns the order
 /// record: Open / Filled / Unresolved are all `Ok` (an Unresolved
 /// order is a result the user must see, not a thrown error);
@@ -397,6 +440,17 @@ pub async fn place_order(deps: &ExecDeps, intent: PlaceIntent) -> Result<OrderIn
         Some(aligned_price.to_f64().unwrap_or(intent.price)),
         intent.reduce_only,
     )?;
+    if !intent.reduce_only {
+        let live_snap = deps.sync.get_live(&intent.account_id);
+        let cached_lev = deps.sync.cached_leverage(&intent.account_id, &symbol);
+        validate_pre_trade_margin_cap(
+            live_snap.as_ref(),
+            aligned_qty.to_f64().unwrap_or(intent.quantity),
+            aligned_price.to_f64().unwrap_or(intent.price),
+            cached_lev,
+            false,
+        )?;
+    }
     if aligned_price != price_dec || aligned_qty != qty_dec {
         log(
             deps,
@@ -616,13 +670,15 @@ pub async fn place_order(deps: &ExecDeps, intent: PlaceIntent) -> Result<OrderIn
                     let est_px = resolved_avg.or(order.price).unwrap_or(0.0);
                     apply_cum_fill_deduped(
                         deps,
-                        &info.account_id,
-                        order_key,
-                        &info.symbol,
-                        &info.side,
-                        fill_qty,
-                        est_px,
-                        sent_at,
+                        &crate::reconcile::CumFillApply {
+                            account_id: &info.account_id,
+                            order_key,
+                            symbol: &info.symbol,
+                            side: &info.side,
+                            cum_qty: fill_qty,
+                            fill_price: est_px,
+                            fill_ts: sent_at,
+                        },
                     );
                     adapter.wake_sync();
                     let now_ts = crate::core::util::now_ms();
@@ -660,13 +716,15 @@ pub async fn place_order(deps: &ExecDeps, intent: PlaceIntent) -> Result<OrderIn
                     if filled > 0.0 {
                         apply_cum_fill_deduped(
                             deps,
-                            &info.account_id,
-                            order_key,
-                            &info.symbol,
-                            &info.side,
-                            filled,
-                            est_px,
-                            sent_at,
+                            &crate::reconcile::CumFillApply {
+                                account_id: &info.account_id,
+                                order_key,
+                                symbol: &info.symbol,
+                                side: &info.side,
+                                cum_qty: filled,
+                                fill_price: est_px,
+                                fill_ts: sent_at,
+                            },
                         );
                         adapter.wake_sync();
                         info.filled_quantity = filled;
@@ -707,13 +765,15 @@ pub async fn place_order(deps: &ExecDeps, intent: PlaceIntent) -> Result<OrderIn
                         let order_key = order_key_for(&order.order_id, &cloid);
                         apply_cum_fill_deduped(
                             deps,
-                            &info.account_id,
-                            order_key,
-                            &info.symbol,
-                            &info.side,
-                            filled,
-                            est_px,
-                            sent_at,
+                            &crate::reconcile::CumFillApply {
+                                account_id: &info.account_id,
+                                order_key,
+                                symbol: &info.symbol,
+                                side: &info.side,
+                                cum_qty: filled,
+                                fill_price: est_px,
+                                fill_ts: sent_at,
+                            },
                         );
                         adapter.wake_sync();
                         info.filled_quantity = filled;
@@ -858,28 +918,12 @@ pub async fn place_order(deps: &ExecDeps, intent: PlaceIntent) -> Result<OrderIn
 }
 
 /// Single deduped fill-accounting entry point (delegated to `crate::reconcile`).
-#[allow(clippy::too_many_arguments)]
-fn apply_cum_fill_deduped(
-    deps: &ExecDeps,
-    account_id: &str,
-    order_key: &str,
-    symbol: &str,
-    side: &str,
-    cum_qty: f64,
-    fill_price: f64,
-    fill_ts: std::time::Instant,
-) {
+fn apply_cum_fill_deduped(deps: &ExecDeps, fill: &crate::reconcile::CumFillApply<'_>) {
     crate::reconcile::apply_cum_fill_deduped(
         &deps.orders,
         Some(deps.sync.as_ref()),
         &deps.bus,
-        account_id,
-        order_key,
-        symbol,
-        side,
-        cum_qty,
-        fill_price,
-        fill_ts,
+        fill,
     );
 }
 
@@ -918,24 +962,41 @@ pub fn is_min_notional_rejection(err: &str) -> bool {
     )
 }
 
+/// Parameters for [`flatten_leg_ladder`] and [`flatten_leg_with_steps`].
+pub struct FlattenLegParams<'a> {
+    pub account_id: &'a str,
+    pub exchange_id: &'a str,
+    pub symbol: &'a str,
+    pub original_side: &'a str,
+    pub excess: f64,
+    pub fallback_px: f64,
+    pub origin: &'a str,
+    pub base_slippage_bps: f64,
+}
+
+/// Parameters for [`top_up_lighter_leg`] and [`bump_and_flatten_leg`].
+pub struct TopUpLegParams<'a> {
+    pub account_id: &'a str,
+    pub exchange_id: &'a str,
+    pub symbol: &'a str,
+    pub side: &'a str,
+    pub qty: f64,
+    pub fallback_px: f64,
+    pub leverage: f64,
+    pub origin: &'a str,
+    pub slippage_bps: f64,
+}
+
 /// Flatten `excess` on a single leg with a 4-step escalating `reduce_only` IOC
 /// ladder `[base, base+10, base+20, 80.0]` (capped at 80 bps). Relies on
 /// `execution::place_order`'s built-in WS+REST short confirmation instead of
 /// duplicating order polling in upper layers.
-#[allow(clippy::too_many_arguments)]
 pub async fn flatten_leg_ladder(
     exec: &ExecDeps,
-    account_id: &str,
-    exchange_id: &str,
-    symbol: &str,
-    original_side: &str,
-    excess: f64,
-    fallback_px: f64,
-    origin: &str,
-    base_slippage_bps: f64,
+    params: &FlattenLegParams<'_>,
 ) -> Result<OrderInfo, String> {
-    let base = if base_slippage_bps > 0.0 && base_slippage_bps.is_finite() {
-        base_slippage_bps.min(80.0)
+    let base = if params.base_slippage_bps > 0.0 && params.base_slippage_bps.is_finite() {
+        params.base_slippage_bps.min(80.0)
     } else {
         10.0
     };
@@ -945,18 +1006,7 @@ pub async fn flatten_leg_ladder(
         (base + 20.0).min(80.0),
         80.0,
     ];
-    flatten_leg_with_steps(
-        exec,
-        account_id,
-        exchange_id,
-        symbol,
-        original_side,
-        excess,
-        fallback_px,
-        origin,
-        &ladder,
-    )
-    .await
+    flatten_leg_with_steps(exec, params, &ladder).await
 }
 
 /// Parameterized reduce-only IOC flatten ladder.
@@ -964,18 +1014,21 @@ pub async fn flatten_leg_ladder(
 /// Walks `slippage_steps_bps` sequentially until `remaining` is flat (within `step_size`)
 /// or all steps are exhausted. Used by `rotation` orphan recovery (`[3, 6, 10, 15]` bps
 /// up to 150 bps) without altering `spread`'s 80 bps ladder.
-#[allow(clippy::too_many_arguments)]
 pub async fn flatten_leg_with_steps(
     exec: &ExecDeps,
-    account_id: &str,
-    exchange_id: &str,
-    symbol: &str,
-    original_side: &str,
-    excess: f64,
-    fallback_px: f64,
-    origin: &str,
+    params: &FlattenLegParams<'_>,
     slippage_steps_bps: &[f64],
 ) -> Result<OrderInfo, String> {
+    let FlattenLegParams {
+        account_id,
+        exchange_id,
+        symbol,
+        original_side,
+        excess,
+        fallback_px,
+        origin,
+        ..
+    } = *params;
     let close_side = if original_side == "sell" { "buy" } else { "sell" };
     let lookup_step = |ex: &str, sym: &str| -> f64 {
         exec.catalog
@@ -1115,19 +1168,21 @@ pub async fn flatten_leg_with_steps(
 /// minimum-notional rejection, attempt ONE same-direction IOC top-up on the
 /// lighter leg strictly aligned DOWN to `step_size` (never rounding up) with a
 /// 1.05x available-margin safety check.
-#[allow(clippy::too_many_arguments)]
 pub async fn top_up_lighter_leg(
     exec: &ExecDeps,
-    account_id: &str,
-    exchange_id: &str,
-    symbol: &str,
-    lighter_side: &str,
-    excess: f64,
-    fallback_px: f64,
-    leverage: f64,
-    origin: &str,
-    slippage_bps: f64,
+    params: &TopUpLegParams<'_>,
 ) -> Result<(OrderInfo, f64), String> {
+    let TopUpLegParams {
+        account_id,
+        exchange_id,
+        symbol,
+        side: lighter_side,
+        qty: excess,
+        fallback_px,
+        leverage,
+        origin,
+        slippage_bps,
+    } = *params;
     let step_size = exec
         .catalog
         .get_exact(exchange_id, symbol)
@@ -1206,19 +1261,21 @@ pub async fn top_up_lighter_leg(
 /// 2) Only if the bump order reaches terminal state with `filled_quantity > 0`,
 ///    immediately flatten `naked_qty + bump_info.filled_quantity` via `reduce_only`
 ///    `flatten_leg_ladder`. Never loops.
-#[allow(clippy::too_many_arguments)]
 pub async fn bump_and_flatten_leg(
     exec: &ExecDeps,
-    account_id: &str,
-    exchange_id: &str,
-    symbol: &str,
-    original_side: &str,
-    naked_qty: f64,
-    fallback_px: f64,
-    leverage: f64,
-    origin: &str,
-    base_slippage_bps: f64,
+    params: &TopUpLegParams<'_>,
 ) -> Result<OrderInfo, String> {
+    let TopUpLegParams {
+        account_id,
+        exchange_id,
+        symbol,
+        side: original_side,
+        qty: naked_qty,
+        fallback_px,
+        leverage,
+        origin,
+        slippage_bps: base_slippage_bps,
+    } = *params;
     let ins = exec
         .catalog
         .get_exact(exchange_id, symbol)
@@ -1310,14 +1367,16 @@ pub async fn bump_and_flatten_leg(
     let total_qty = naked_qty + bump_info.filled_quantity;
     flatten_leg_ladder(
         exec,
-        account_id,
-        exchange_id,
-        symbol,
-        original_side,
-        total_qty,
-        fallback_px,
-        origin,
-        slip,
+        &FlattenLegParams {
+            account_id,
+            exchange_id,
+            symbol,
+            original_side,
+            excess: total_qty,
+            fallback_px,
+            origin,
+            base_slippage_bps: slip,
+        },
     )
     .await
 }
@@ -1846,13 +1905,15 @@ pub async fn place_position_tpsl_pair(
                 let order_key = order_key_for(&info.order_id, &info.client_order_id);
                 apply_cum_fill_deduped(
                     deps,
-                    &info.account_id,
-                    order_key,
-                    &info.symbol,
-                    &info.side,
-                    fill_qty,
-                    est_px,
-                    sent_at,
+                    &crate::reconcile::CumFillApply {
+                        account_id: &info.account_id,
+                        order_key,
+                        symbol: &info.symbol,
+                        side: &info.side,
+                        cum_qty: fill_qty,
+                        fill_price: est_px,
+                        fill_ts: sent_at,
+                    },
                 );
                 any_filled = true;
                 info.filled_quantity = fill_qty;
@@ -2358,24 +2419,56 @@ mod tests {
         store.insert(unresolved);
         store.insert(record("0xbbb", OrderStatus::Filled));
 
-        let dup = store.has_unresolved_duplicate(
-            "acc-1", "BTC", "buy", false, "limit", 0.01, 90000.0, None, None,
-        );
+        let dup = store.has_unresolved_duplicate(&crate::store::orders::DuplicateOrderQuery {
+            account_id: "acc-1",
+            symbol: "BTC",
+            side: "buy",
+            reduce_only: false,
+            order_type: "limit",
+            qty: 0.01,
+            price: 90000.0,
+            tpsl: None,
+            trigger_px: None,
+        });
         assert_eq!(dup.as_deref(), Some("0xaaa"));
         assert!(store
-            .has_unresolved_duplicate(
-                "acc-1", "BTC", "sell", false, "limit", 0.01, 90000.0, None, None,
-            )
+            .has_unresolved_duplicate(&crate::store::orders::DuplicateOrderQuery {
+                account_id: "acc-1",
+                symbol: "BTC",
+                side: "sell",
+                reduce_only: false,
+                order_type: "limit",
+                qty: 0.01,
+                price: 90000.0,
+                tpsl: None,
+                trigger_px: None,
+            })
             .is_none());
         assert!(store
-            .has_unresolved_duplicate(
-                "acc-1", "ETH", "buy", false, "limit", 0.01, 90000.0, None, None,
-            )
+            .has_unresolved_duplicate(&crate::store::orders::DuplicateOrderQuery {
+                account_id: "acc-1",
+                symbol: "ETH",
+                side: "buy",
+                reduce_only: false,
+                order_type: "limit",
+                qty: 0.01,
+                price: 90000.0,
+                tpsl: None,
+                trigger_px: None,
+            })
             .is_none());
         assert!(store
-            .has_unresolved_duplicate(
-                "acc-1", "BTC", "buy", false, "limit", 0.02, 90000.0, None, None,
-            )
+            .has_unresolved_duplicate(&crate::store::orders::DuplicateOrderQuery {
+                account_id: "acc-1",
+                symbol: "BTC",
+                side: "buy",
+                reduce_only: false,
+                order_type: "limit",
+                qty: 0.02,
+                price: 90000.0,
+                tpsl: None,
+                trigger_px: None,
+            })
             .is_none());
     }
 
@@ -2432,15 +2525,10 @@ mod tests {
         let catalog = Arc::new(MarketCatalog::new(bus.clone()));
         let sync = Arc::new(SyncManager::new());
         let adapter = Arc::new(HyperliquidAdapter::new(
-            "hyperliquid",
+            crate::venues::common::VenueBase::new("hyperliquid", "acc-1".to_string(), bus.clone(), sync.live_map(), Arc::new(crate::store::orders::OrderStore::new()), sync.reconcile_state()),
             None,
             "0x0000000000000000000000000000000000000000".to_string(),
-            "acc-1".to_string(),
-            bus.clone(),
-            sync.live_map(),
-            sync.reconcile_state(),
             None,
-            Arc::new(crate::store::orders::OrderStore::new()),
             sync.clone(),
         ));
         sync.insert("acc-1".to_string(), adapter);
@@ -3147,9 +3235,17 @@ mod tests {
         assert_eq!(store.get("0xbbb").unwrap().status, OrderStatus::Unresolved);
         assert_eq!(store.get("0xerr").unwrap().status, OrderStatus::Unresolved);
         assert!(store
-            .has_unresolved_duplicate(
-                "acc-1", "BTC", "buy", false, "limit", 0.01, 90000.0, None, None,
-            )
+            .has_unresolved_duplicate(&crate::store::orders::DuplicateOrderQuery {
+                account_id: "acc-1",
+                symbol: "BTC",
+                side: "buy",
+                reduce_only: false,
+                order_type: "limit",
+                qty: 0.01,
+                price: 90000.0,
+                tpsl: None,
+                trigger_px: None,
+            })
             .is_none());
         // A terminal answer updates the record instead of striking.
         let mut old2 = record("0xccc", OrderStatus::Unresolved);
@@ -5366,4 +5462,70 @@ mod prop_tests {
         assert!(aligned <= Decimal::ZERO);
     }
 
+    #[test]
+    fn validate_pre_trade_margin_cap_enforces_nan_fail_closed_and_reduce_only_bypass() {
+        let mk_live = |eq: f64, avail: Option<f64>| crate::core::types::AccountLive {
+            account_id: "acc-cap".into(),
+            adapter_id: "hyperliquid".into(),
+            wallet_key: None,
+            status: "connected".into(),
+            latency_ms: None,
+            equity_usd: eq,
+            available_usd: avail,
+            pnl_usd: None,
+            currency: "USD".into(),
+            positions: vec![],
+            error: None,
+            source: "ws".into(),
+            degraded: false,
+            ts: 0,
+        };
+        // reduce_only always passes even on NaN/negative/zero equity.
+        assert!(crate::execution::validate_pre_trade_margin_cap(Some(&mk_live(f64::NAN, Some(0.0))), 100.0, 100.0, Some(1), true).is_ok());
+        assert!(crate::execution::validate_pre_trade_margin_cap(Some(&mk_live(-5.0, Some(-1.0))), 100.0, 100.0, Some(1), true).is_ok());
+        // Non-reduce-only fails closed on NaN, Inf, zero, or negative budget.
+        assert!(crate::execution::validate_pre_trade_margin_cap(Some(&mk_live(f64::NAN, None)), 1.0, 10.0, Some(5), false).is_err());
+        assert!(crate::execution::validate_pre_trade_margin_cap(Some(&mk_live(100.0, Some(f64::NAN))), 1.0, 10.0, Some(5), false).is_err());
+        assert!(crate::execution::validate_pre_trade_margin_cap(Some(&mk_live(100.0, Some(0.0))), 1.0, 10.0, Some(5), false).is_err());
+        assert!(crate::execution::validate_pre_trade_margin_cap(Some(&mk_live(100.0, Some(f64::INFINITY))), 1.0, 10.0, Some(5), false).is_err());
+        // Enforce budget * lev cap.
+        let live = mk_live(100.0, Some(50.0));
+        assert!(crate::execution::validate_pre_trade_margin_cap(Some(&live), 1.0, 100.0, Some(2), false).is_ok());
+        assert!(crate::execution::validate_pre_trade_margin_cap(Some(&live), 1.0, 100.1, Some(2), false).is_err());
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn prop_pre_trade_margin_cap_respects_budget_times_leverage(
+            avail in 1.0f64..100_000.0,
+            lev in 1u32..50,
+            frac in 0.1f64..2.0,
+        ) {
+            let live = crate::core::types::AccountLive {
+                account_id: "acc-p".into(),
+                adapter_id: "hyperliquid".into(),
+                wallet_key: None,
+                status: "connected".into(),
+                latency_ms: None,
+                equity_usd: avail,
+                available_usd: Some(avail),
+                pnl_usd: None,
+                currency: "USD".into(),
+                positions: vec![],
+                error: None,
+                source: "ws".into(),
+                degraded: false,
+                ts: 0,
+            };
+            let cap = avail * (lev as f64);
+            let notional = cap * frac;
+            let res = crate::execution::validate_pre_trade_margin_cap(Some(&live), notional / 100.0, 100.0, Some(lev), false);
+            if frac <= 0.999 {
+                proptest::prop_assert!(res.is_ok());
+            } else if frac >= 1.001 {
+                proptest::prop_assert!(res.is_err());
+            }
+            proptest::prop_assert!(crate::execution::validate_pre_trade_margin_cap(Some(&live), notional / 100.0, 100.0, Some(lev), true).is_ok());
+        }
+    }
 }

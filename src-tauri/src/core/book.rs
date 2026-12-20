@@ -69,6 +69,85 @@ impl Side {
         }
     }
 
+    /// Compute the resulting best price after applying `updates` without cloning
+    /// `self.levels`, so `apply_delta` can reject crossed updates with zero heap
+    /// allocation and mutate `self.levels` in place when uncrossed.
+    fn candidate_best_after_delta(&self, updates: &[(f64, f64)]) -> Option<f64> {
+        let mut best_update: Option<f64> = None;
+        let mut deleted_any = false;
+        let mut mutated_existing = false;
+        let is_better = |a: f64, b: f64| if self.desc { a > b } else { a < b };
+
+        for &(px, qty) in updates {
+            if !px.is_finite() || px <= 0.0 || !qty.is_finite() || qty < 0.0 {
+                continue;
+            }
+            if qty == 0.0 {
+                deleted_any = true;
+            } else if best_update.is_none_or(|b| is_better(px, b)) {
+                best_update = Some(px);
+            }
+            if self.levels.first().is_some_and(|&(top_px, _)| top_px.to_bits() == px.to_bits())
+                && qty == 0.0
+            {
+                mutated_existing = true;
+            }
+        }
+
+        // Fast path: top level not deleted and no crossing deletion needed.
+        if !deleted_any || !mutated_existing {
+            return match (self.levels.first().map(|&(p, _)| p), best_update) {
+                (Some(cur), Some(upd)) => Some(if is_better(upd, cur) { upd } else { cur }),
+                (Some(cur), None) => Some(cur),
+                (None, Some(upd)) => Some(upd),
+                (None, None) => None,
+            };
+        }
+
+        // Slow path: current top level was deleted; scan for first surviving existing level.
+        let mut best_existing: Option<f64> = None;
+        for &(px, _) in &self.levels {
+            let mut last_qty: Option<f64> = None;
+            for &(upx, uqty) in updates {
+                if !upx.is_finite() || upx <= 0.0 || !uqty.is_finite() || uqty < 0.0 {
+                    continue;
+                }
+                if upx.to_bits() == px.to_bits() {
+                    last_qty = Some(uqty);
+                }
+            }
+            if last_qty != Some(0.0) {
+                best_existing = Some(px);
+                break;
+            }
+        }
+        // Recompute best added/positive update properly (handling delete-then-readd or add-then-delete).
+        let mut best_pos_update: Option<f64> = None;
+        for &(upx, uqty) in updates {
+            if !upx.is_finite() || upx <= 0.0 || !uqty.is_finite() || uqty < 0.0 {
+                continue;
+            }
+            let mut final_qty = uqty;
+            for &(upx2, uqty2) in updates {
+                if !upx2.is_finite() || upx2 <= 0.0 || !uqty2.is_finite() || uqty2 < 0.0 {
+                    continue;
+                }
+                if upx2.to_bits() == upx.to_bits() {
+                    final_qty = uqty2;
+                }
+            }
+            if final_qty > 0.0 && best_pos_update.is_none_or(|b| is_better(upx, b)) {
+                best_pos_update = Some(upx);
+            }
+        }
+        match (best_existing, best_pos_update) {
+            (Some(e), Some(u)) => Some(if is_better(u, e) { u } else { e }),
+            (Some(e), None) => Some(e),
+            (None, Some(u)) => Some(u),
+            (None, None) => None,
+        }
+    }
+
     fn apply(&mut self, levels: &[(f64, f64)]) {
         // Maintain sorted order incrementally via binary search (O(log N)
         // lookup, zero full-book re-sort on Lighter deltas).
@@ -211,21 +290,19 @@ impl BookState {
             }
             _ => {}
         }
-        // Apply onto cloned candidate sides first so a rejected `BookGap::Crossed`
-        // leaves the existing book and `last_nonce` completely untouched.
-        let mut next_bids = self.bids.clone();
-        let mut next_asks = self.asks.clone();
-        next_bids.apply(bids);
-        next_asks.apply(asks);
-        if let (Some(&(best_bid, _)), Some(&(best_ask, _))) =
-            (next_bids.levels.first(), next_asks.levels.first())
-        {
+        // Compute candidate best bid/ask with zero Vec cloning before mutating
+        // `self` in place so a rejected `BookGap::Crossed` leaves the book and
+        // `last_nonce` completely untouched.
+        if let (Some(best_bid), Some(best_ask)) = (
+            self.bids.candidate_best_after_delta(bids),
+            self.asks.candidate_best_after_delta(asks),
+        ) {
             if best_bid >= best_ask {
                 return Err(BookGap::Crossed { best_bid, best_ask });
             }
         }
-        self.bids = next_bids;
-        self.asks = next_asks;
+        self.bids.apply(bids);
+        self.asks.apply(asks);
         if nonce.is_some() {
             self.sync = SyncState::Synced { last_nonce: nonce };
         }

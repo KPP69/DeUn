@@ -689,19 +689,19 @@ impl LighterAdapter {
                 let nonce = self.allocate_nonce().await?;
                 let signed = self
                     .signer
-                    .sign_create_order_async(
-                        precision.market_id as i64,
+                    .sign_create_order_async(super::sign::CreateOrderSignParams {
+                        market_index: precision.market_id as i64,
                         client_order_index,
                         base_amount,
-                        price_int,
+                        price: price_int,
                         is_ask,
                         order_type,
                         time_in_force,
                         reduce_only,
-                        trigger_price_int,
+                        trigger_price: trigger_price_int,
                         order_expiry,
                         nonce,
-                    )
+                    })
                     .await
                     .map_err(VenueError::rejected)?;
                 // sendTx returns only a tx_hash (queued, not executed). Save it so
@@ -1254,6 +1254,118 @@ impl LighterAdapter {
             .map(|f| parse_trade(f, &info))
             .collect())
     }
+
+    /// Query realized position funding payments from Lighter / RH Lighter
+    /// `GET /api/v1/positionFunding` with bounded cursor pagination and `funding_id` dedup.
+    pub(crate) async fn query_funding_payments_lighter(
+        &self,
+        symbol: &str,
+        since_ms: i64,
+    ) -> VenueResult<Vec<crate::core::types::FundingPayment>> {
+        self.check_cool()?;
+        let clamped_since = since_ms.max(0);
+        let market_id = self.market_precision(symbol).await?.market_id;
+        let mut cursor: Option<String> = None;
+        let mut visited = std::collections::HashSet::<String>::new();
+        let mut seen_ids = std::collections::HashSet::<i64>::new();
+        let mut out = Vec::new();
+        for _ in 0..5 {
+            let mut path = format!(
+                "/api/v1/positionFunding?account_index={}&market_id={}&limit=100",
+                self.account_index, market_id
+            );
+            if let Some(ref c) = cursor {
+                if !c.is_empty() && !c.chars().any(|ch| ch.is_whitespace() || ch.is_control()) {
+                    path.push_str("&cursor=");
+                    for b in c.bytes() {
+                        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+                            path.push(b as char);
+                        } else {
+                            path.push_str(&format!("%{b:02X}"));
+                        }
+                    }
+                }
+            }
+            let v = self.authed_get(&path).await?;
+            let (rows, next_cursor, min_ts_ms) =
+                parse_lighter_position_funding(&v, market_id, symbol, clamped_since);
+            for (fid, payment) in rows {
+                if fid.is_none_or(|id| seen_ids.insert(id)) {
+                    out.push(payment);
+                }
+            }
+            if min_ts_ms.is_some_and(|m| m < clamped_since) {
+                break;
+            }
+            match next_cursor {
+                Some(nc) if visited.insert(nc.clone()) => cursor = Some(nc),
+                _ => break,
+            }
+        }
+        Ok(out)
+    }
+}
+
+pub(crate) type LighterFundingPage = (
+    Vec<(Option<i64>, crate::core::types::FundingPayment)>,
+    Option<String>,
+    Option<i64>,
+);
+
+/// Parse a `/api/v1/positionFunding` page into `(rows_with_funding_id, next_cursor, min_row_ts_ms)`.
+pub(crate) fn parse_lighter_position_funding(
+    v: &Value,
+    expected_market_id: u64,
+    symbol: &str,
+    since_ms: i64,
+) -> LighterFundingPage {
+    let next_cursor = v["next_cursor"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let Some(arr) = v["position_fundings"].as_array() else {
+        return (Vec::new(), next_cursor, None);
+    };
+    let mut rows = Vec::new();
+    let mut seen_ids = std::collections::HashSet::<i64>::new();
+    let mut min_ts_ms: Option<i64> = None;
+    for row in arr {
+        let raw_ts = row["timestamp"]
+            .as_i64()
+            .or_else(|| row["timestamp"].as_str().and_then(|s| s.trim().parse().ok()));
+        let Some(raw_ts) = raw_ts else {
+            continue;
+        };
+        let ts_ms = to_ms(raw_ts);
+        min_ts_ms = Some(min_ts_ms.map_or(ts_ms, |m| m.min(ts_ms)));
+        if ts_ms < since_ms {
+            continue;
+        }
+        if let Some(mid) = super::rest::u64_from(&row["market_id"]) {
+            if mid != expected_market_id {
+                continue;
+            }
+        }
+        let Some(amount_usd) = crate::core::util::parse_finite_f64(&row["change"]) else {
+            continue;
+        };
+        let funding_id = row["funding_id"]
+            .as_i64()
+            .or_else(|| row["funding_id"].as_str().and_then(|s| s.trim().parse().ok()));
+        if funding_id.is_some_and(|id| !seen_ids.insert(id)) {
+            continue;
+        }
+        rows.push((
+            funding_id,
+            crate::core::types::FundingPayment {
+                symbol: symbol.trim().to_string(),
+                amount_usd,
+                ts_ms,
+            },
+        ));
+    }
+    (rows, next_cursor, min_ts_ms)
 }
 
 /// Verify unscaled order quantity against Lighter's `min_base_amount`
@@ -1306,18 +1418,13 @@ mod tests {
     /// An adapter with a test signer for pure parse tests (never touches network).
     fn test_adapter() -> LighterAdapter {
         LighterAdapter::new(
-            "lighter",
+            crate::venues::common::VenueBase::new("lighter", "acc-1".to_string(), EventBus::new(16), Arc::new(RwLock::new(HashMap::new())), Arc::new(OrderStore::new()), Arc::new(ReconcileState::new())),
             super::super::LighterNetwork::Mainnet,
             0,
             4,
             Arc::new(
                 LighterSigner::new(304, 4, 0, format!("0x{}", "11".repeat(40))).unwrap(),
             ),
-            "acc-1".to_string(),
-            EventBus::new(16),
-            Arc::new(RwLock::new(HashMap::new())),
-            Arc::new(OrderStore::new()),
-            Arc::new(ReconcileState::new()),
         )
     }
 
@@ -1919,5 +2026,31 @@ mod tests {
         let info3 = adapter.parse_order_object(&null_primary, "cloid-3");
         assert_eq!(info3.symbol, "ETH");
         assert_eq!(info3.order_id, "998877");
+    }
+
+    #[test]
+    fn parse_lighter_position_funding_handles_units_market_filter_and_cursor() {
+        let payload = serde_json::json!({
+            "code": 200,
+            "position_fundings": [
+                {"timestamp": 1_700_003_600, "market_id": "1", "funding_id": 101, "change": "1.25"},
+                {"timestamp": "1700007200000", "market_id": 1, "funding_id": "102", "change": -0.5},
+                {"timestamp": 1_700_003_600, "market_id": 2, "funding_id": 103, "change": "99.0"},
+                {"timestamp": 1_699_999_000, "market_id": 1, "funding_id": 100, "change": "50.0"},
+                {"timestamp": 1_700_003_600, "market_id": 1, "funding_id": 104, "change": "NaN"}
+            ],
+            "next_cursor": "cur-2"
+        });
+        let (rows, cursor, min_ts) =
+            super::parse_lighter_position_funding(&payload, 1, "BTC", 1_700_000_000_000);
+        assert_eq!(cursor.as_deref(), Some("cur-2"));
+        assert_eq!(min_ts, Some(1_699_999_000_000));
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].0, Some(101));
+        assert_eq!(rows[0].1.ts_ms, 1_700_003_600_000);
+        assert_eq!(rows[1].0, Some(102));
+        assert_eq!(rows[1].1.ts_ms, 1_700_007_200_000);
+        let sum: f64 = rows.iter().map(|(_, p)| p.amount_usd).sum();
+        assert!((sum - 0.75).abs() < 1e-12);
     }
 }

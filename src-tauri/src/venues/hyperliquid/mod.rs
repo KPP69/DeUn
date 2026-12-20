@@ -29,23 +29,22 @@ pub mod sign;
 pub mod stream;
 
 use std::collections::HashMap;
+use std::ops::Deref;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 
-use crate::bus::EventBus;
 use crate::core::market::MarketInfo;
-use crate::core::types::{AccountLive, LivePosition};
-use crate::reconcile::ReconcileState;
-use crate::store::orders::OrderStore;
+use crate::core::types::LivePosition;
+use crate::venues::common::VenueBase;
 use crate::venues::ExchangeAdapter;
 use crate::venues::{
     CredentialField, CredentialKind, Venue, VenueCapabilities, VenueCtx,
 };
 
-use account_ws::{WsLegs, WsState};
+use account_ws::WsLegs;
 
 pub const HL_INFO_URL: &str = "https://api.hyperliquid.xyz/info";
 pub const HL_EXCHANGE_URL: &str = "https://api.hyperliquid.xyz/exchange";
@@ -67,25 +66,11 @@ pub(crate) struct Snapshot {
 }
 
 pub struct HyperliquidAdapter {
+    pub(crate) base: VenueBase,
     instance_id: u64,
-    id: String,
     dex: Option<String>,
     address: String,
-    account_id: String,
-    bus: EventBus,
-    live: Arc<RwLock<HashMap<String, AccountLive>>>,
-    running: Arc<AtomicBool>,
     snapshot: Mutex<Snapshot>,
-    rest_ok: AtomicBool,
-    last_error: Mutex<Option<String>>,
-    last_rest_rtt: Mutex<Option<Duration>>,
-    /// Post-fill reconciliation grace (spec §3): polls skip their write
-    /// while the account is inside the window.
-    reconcile: Arc<ReconcileState>,
-    /// Woken by `wake_sync` for an immediate out-of-cycle poll.
-    wake: Arc<tokio::sync::Notify>,
-    /// Signaled by `disconnect` to cancel WS reconnect backoff / active loop.
-    pub(crate) stop: Arc<tokio::sync::Notify>,
     /// Agent/API wallet private key for order signing, when the
     /// account saved one. Never logged, never returned, never sent
     /// anywhere except into the EIP-712 signature. `None` means the
@@ -104,10 +89,6 @@ pub struct HyperliquidAdapter {
     main_asset_meta: Arc<Mutex<Option<AssetMeta>>>,
     /// Single-flight guard for `main_asset_meta` background refresh.
     main_asset_meta_refreshing: Arc<AtomicBool>,
-    /// Order store: the account WS applies orderUpdates /
-    /// openOrders / userFills frames to it. Shared with the execution
-    /// layer — the store is the single record of orders and fills.
-    orders: Arc<OrderStore>,
     /// Sync manager (D10): the account WS applies fills through it —
     /// one position writer, shared with the execution layer.
     sync: Arc<crate::market::sync::SyncManager>,
@@ -116,13 +97,6 @@ pub struct HyperliquidAdapter {
     /// published snapshot is main + io + spot, exactly like the REST
     /// aggregation in `fetch_account_state`.
     ws_legs: Mutex<WsLegs>,
-    /// Account-WS connection state: socket up/down, last
-    /// frame time, degraded flag. The single source for
-    /// `AccountLive.source` / `degraded` and for the REST cadence.
-    ws_state: Mutex<WsState>,
-    /// Last REST poll that actually fetched (not a grace skip): the
-    /// 20s healthy cadence counts from here.
-    last_poll: Mutex<Option<Instant>>,
     /// Consecutive empty `assetPositions` REST responses while a previous
     /// non-zero position snapshot existed (flash-0 stickiness: require 2).
     empty_pos_streak: Mutex<u8>,
@@ -130,8 +104,14 @@ pub struct HyperliquidAdapter {
     pub(crate) ws_rpc: crate::venues::common::WsRpcHub,
     /// Monotonic WS RPC request id counter.
     pub(crate) ws_rpc_seq: std::sync::atomic::AtomicU64,
-    /// Shared 418/429/5xx cool-down gate for REST requests.
-    pub(crate) cool_down: crate::venues::common::CoolDown,
+}
+
+impl Deref for HyperliquidAdapter {
+    type Target = VenueBase;
+
+    fn deref(&self) -> &Self::Target {
+        &self.base
+    }
 }
 
 /// Cached `meta` universe for one dex: symbol order IS the asset
@@ -151,61 +131,34 @@ struct AssetMeta {
 }
 
 impl HyperliquidAdapter {
-    // A constructor threading nine dependencies (the adapter owns its
-    // stores, bus handle and both WS legs); splitting it would only
-    // move the arity elsewhere.
-    #[allow(clippy::too_many_arguments)]
     pub fn new(
-        id: &str,
+        base: VenueBase,
         dex: Option<&str>,
         address: String,
-        account_id: String,
-        bus: EventBus,
-        live: Arc<RwLock<HashMap<String, AccountLive>>>,
-        reconcile: Arc<ReconcileState>,
         agent_secret: Option<[u8; 32]>,
-        orders: Arc<OrderStore>,
         sync: Arc<crate::market::sync::SyncManager>,
     ) -> Self {
         let agent_address = agent_secret
             .as_ref()
             .and_then(|s| crate::core::signing::try_address_from_secret(s).ok());
         Self {
+            base,
             instance_id: NEXT_HL_INSTANCE_ID.fetch_add(1, Ordering::Relaxed),
-            id: id.to_string(),
             dex: dex.map(|d| d.to_string()),
             address: address.to_lowercase(),
-            account_id,
-            bus,
-            live,
-            running: Arc::new(AtomicBool::new(false)),
             snapshot: Mutex::new(Snapshot::default()),
-            rest_ok: AtomicBool::new(false),
-            last_error: Mutex::new(None),
-            last_rest_rtt: Mutex::new(None),
-            reconcile,
-            wake: Arc::new(tokio::sync::Notify::new()),
-            stop: Arc::new(tokio::sync::Notify::new()),
             agent_secret,
             agent_address,
             asset_meta: Arc::new(Mutex::new(None)),
             asset_meta_refreshing: Arc::new(AtomicBool::new(false)),
             main_asset_meta: Arc::new(Mutex::new(None)),
             main_asset_meta_refreshing: Arc::new(AtomicBool::new(false)),
-            orders,
             sync,
             ws_legs: Mutex::new(WsLegs::default()),
-            ws_state: Mutex::new(WsState::default()),
-            last_poll: Mutex::new(None),
             empty_pos_streak: Mutex::new(0),
             ws_rpc: crate::venues::common::WsRpcHub::new(),
             ws_rpc_seq: std::sync::atomic::AtomicU64::new(1),
-            cool_down: crate::venues::common::CoolDown::new(),
         }
-    }
-
-    pub(crate) fn http(&self) -> reqwest::Client {
-        crate::net::shared_http_client()
     }
 
     /// The dex this adapter trades on: `""` for mainnet perp,
@@ -371,15 +324,10 @@ impl Venue for HyperliquidVenue {
             _ => None,
         };
         Ok(Arc::new(HyperliquidAdapter::new(
-            self.id,
+            VenueBase::from_ctx(self.id, ctx),
             self.dex,
             address,
-            ctx.account_id.clone(),
-            ctx.bus.clone(),
-            ctx.live.clone(),
-            ctx.reconcile.clone(),
             agent_secret,
-            ctx.orders.clone(),
             ctx.sync.clone(),
         )))
     }
@@ -423,15 +371,17 @@ mod tests {
 
     fn mk_adapter(account_id: &str) -> HyperliquidAdapter {
         HyperliquidAdapter::new(
-            "hyperliquid",
+            VenueBase::new(
+                "hyperliquid",
+                account_id.to_string(),
+                crate::bus::EventBus::new(16),
+                Arc::new(std::sync::RwLock::new(HashMap::new())),
+                Arc::new(crate::store::orders::OrderStore::new()),
+                Arc::new(crate::reconcile::ReconcileState::new()),
+            ),
             None,
             "0x19e7e376e7c213b7e7e7e46cc70a5dd086daff2a".to_string(),
-            account_id.to_string(),
-            EventBus::new(16),
-            Arc::new(RwLock::new(HashMap::new())),
-            Arc::new(ReconcileState::new()),
             None,
-            Arc::new(OrderStore::new()),
             Arc::new(crate::market::sync::SyncManager::new()),
         )
     }

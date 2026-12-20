@@ -81,8 +81,6 @@ pub(crate) struct WsLegs {
     pub(crate) open_io: Vec<Order>,
 }
 
-pub(crate) type WsState = crate::venues::common::AccountWsState;
-
 /// - main dex (`""`): coins WITHOUT a `:` prefix (e.g. `"BTC"`).
 /// - HIP-3 builder dex (e.g. `"io"`): coins starting with `"{dex}:"` (e.g. `"io:NVDA"`).
 pub(crate) fn coin_matches_dex(coin: &str, dex: &str) -> bool {
@@ -922,15 +920,10 @@ mod tests {
         let live = sync.live_map();
         let orders = Arc::new(OrderStore::new());
         let a = Arc::new(HyperliquidAdapter::new(
-            "hyperliquid",
+            crate::venues::common::VenueBase::new("hyperliquid", "acc-1".to_string(), EventBus::new(16), live.clone(), orders.clone(), sync.reconcile_state()),
             None,
             "0x19e7e376e7c213b7e7e7e46cc70a5dd086daff2a".to_string(),
-            "acc-1".to_string(),
-            EventBus::new(16),
-            live.clone(),
-            sync.reconcile_state(),
             None,
-            orders.clone(),
             sync,
         ));
         a.running.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -1166,7 +1159,7 @@ mod tests {
 
     #[test]
     fn degraded_after_30s_of_silence_and_recovers_on_a_frame() {
-        let mut st = WsState::default();
+        let mut st = crate::venues::common::AccountWsState::default();
         // Starts degraded: REST-only until the first frame.
         assert!(st.degraded);
         assert!(st.is_degraded_at(Instant::now()));
@@ -1236,15 +1229,10 @@ mod tests {
         let sync = Arc::new(crate::market::sync::SyncManager::new());
         let entropy_orders = Arc::new(OrderStore::new());
         let entropy = Arc::new(HyperliquidAdapter::new(
-            "entropy",
+            crate::venues::common::VenueBase::new("entropy", "acc-io".to_string(), EventBus::new(16), sync.live_map(), entropy_orders.clone(), sync.reconcile_state()),
             Some("io"),
             "0x19e7e376e7c213b7e7e7e46cc70a5dd086daff2a".to_string(),
-            "acc-io".to_string(),
-            EventBus::new(16),
-            sync.live_map(),
-            sync.reconcile_state(),
             None,
-            entropy_orders.clone(),
             sync,
         ));
 
@@ -1340,27 +1328,17 @@ mod tests {
         let orders = Arc::new(OrderStore::new());
         let addr = "0x19e7e376e7c213b7e7e7e46cc70a5dd086daff2a";
         let hl = Arc::new(HyperliquidAdapter::new(
-            "hyperliquid",
+            crate::venues::common::VenueBase::new("hyperliquid", "acc-hl".to_string(), EventBus::new(16), live.clone(), orders.clone(), sync.reconcile_state()),
             None,
             addr.to_string(),
-            "acc-hl".to_string(),
-            EventBus::new(16),
-            live.clone(),
-            sync.reconcile_state(),
             None,
-            orders.clone(),
             sync.clone(),
         ));
         let entropy = Arc::new(HyperliquidAdapter::new(
-            "entropy",
+            crate::venues::common::VenueBase::new("entropy", "acc-io".to_string(), EventBus::new(16), live.clone(), orders.clone(), sync.reconcile_state()),
             Some("io"),
             addr.to_string(),
-            "acc-io".to_string(),
-            EventBus::new(16),
-            live.clone(),
-            sync.reconcile_state(),
             None,
-            orders.clone(),
             sync.clone(),
         ));
         hl.running.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -1561,27 +1539,17 @@ mod tests {
         let live = sync.live_map();
         let orders = Arc::new(OrderStore::new());
         let hl = Arc::new(HyperliquidAdapter::new(
-            "hyperliquid",
+            crate::venues::common::VenueBase::new("hyperliquid", "acc-hl".to_string(), EventBus::new(16), live.clone(), orders.clone(), sync.reconcile_state()),
             None,
             addr.to_string(),
-            "acc-hl".to_string(),
-            EventBus::new(16),
-            live.clone(),
-            sync.reconcile_state(),
             None,
-            orders.clone(),
             sync.clone(),
         ));
         let entropy = Arc::new(HyperliquidAdapter::new(
-            "entropy",
+            crate::venues::common::VenueBase::new("entropy", "acc-io".to_string(), EventBus::new(16), live.clone(), orders.clone(), sync.reconcile_state()),
             Some("io"),
             addr.to_string(),
-            "acc-io".to_string(),
-            EventBus::new(16),
-            live.clone(),
-            sync.reconcile_state(),
             None,
-            orders.clone(),
             sync.clone(),
         ));
         hl.running.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -1685,15 +1653,10 @@ mod tests {
         let live = sync.live_map();
         let orders = Arc::new(OrderStore::new());
         let entropy = HyperliquidAdapter::new(
-            "entropy",
+            crate::venues::common::VenueBase::new("entropy", "acc-io-crossdex".to_string(), EventBus::new(16), live.clone(), orders.clone(), sync.reconcile_state()),
             Some("io"),
             addr.to_string(),
-            "acc-io-crossdex".to_string(),
-            EventBus::new(16),
-            live.clone(),
-            sync.reconcile_state(),
             None,
-            orders.clone(),
             sync.clone(),
         );
         entropy
@@ -1783,15 +1746,10 @@ mod tests {
         let sync = Arc::new(crate::market::sync::SyncManager::new());
         let live = sync.live_map();
         let a = HyperliquidAdapter::new(
-            "hyperliquid",
+            crate::venues::common::VenueBase::new("hyperliquid", "acc-hl-spot-spike".to_string(), EventBus::new(16), live.clone(), Arc::new(OrderStore::new()), sync.reconcile_state()),
             None,
             addr.to_string(),
-            "acc-hl-spot-spike".to_string(),
-            EventBus::new(16),
-            live.clone(),
-            sync.reconcile_state(),
             None,
-            Arc::new(OrderStore::new()),
             sync,
         );
         a.running.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -1921,15 +1879,13 @@ mod prop_tests {
 
     use proptest::prelude::*;
 
-    use super::WsState;
-
     proptest! {
         #[test]
         fn p_n1_hl_ws_session_state_machine(
             old_silence_s in 50u64..600,
             new_age_s in 0u64..49,
         ) {
-            let mut st = WsState::default();
+            let mut st = crate::venues::common::AccountWsState::default();
             let t0 = Instant::now();
             st.on_connect(t0);
             st.on_frame(t0);

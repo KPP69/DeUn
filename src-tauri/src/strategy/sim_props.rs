@@ -434,10 +434,8 @@ proptest! {
             }
 
             let Some(intents) = spread::evaluate(
-                &book_a,
-                &book_b,
-                &spec_a,
-                &spec_b,
+                spread::signal::LegMarket { book: &book_a, spec: &spec_a },
+                spread::signal::LegMarket { book: &book_b, spec: &spec_b },
                 &params,
                 &mut st,
                 net_a,

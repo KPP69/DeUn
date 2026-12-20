@@ -1544,35 +1544,36 @@ mod prop_tests {
         ]
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn mk_inst(
-        id: &str,
-        mode: &str,
+    struct MkInstSpec<'a> {
+        id: &'a str,
+        mode: &'a str,
         enabled: bool,
-        active_symbol: Option<&str>,
-        acc_a: &str,
-        sym_a: &str,
-        acc_b: &str,
-        sym_b: &str,
-    ) -> StrategyInstance {
+        active_symbol: Option<&'a str>,
+        acc_a: &'a str,
+        sym_a: &'a str,
+        acc_b: &'a str,
+        sym_b: &'a str,
+    }
+
+    fn mk_inst(s: MkInstSpec<'_>) -> StrategyInstance {
         StrategyInstance {
-            id: id.to_string(),
+            id: s.id.to_string(),
             kind: "spread".to_string(),
-            mode: mode.to_string(),
-            active_symbol: active_symbol.map(|s| s.to_string()),
+            mode: s.mode.to_string(),
+            active_symbol: s.active_symbol.map(|v| v.to_string()),
             leg_a: LegRef {
-                account_id: acc_a.to_string(),
+                account_id: s.acc_a.to_string(),
                 exchange_id: "hyperliquid".to_string(),
-                symbol: sym_a.to_string(),
+                symbol: s.sym_a.to_string(),
             },
             leg_b: LegRef {
-                account_id: acc_b.to_string(),
+                account_id: s.acc_b.to_string(),
                 exchange_id: "entropy".to_string(),
-                symbol: sym_b.to_string(),
+                symbol: s.sym_b.to_string(),
             },
             params: testkit::params(),
             rotation_params: None,
-            enabled,
+            enabled: s.enabled,
             record_only: false,
             created_at: 0,
         }
@@ -1592,26 +1593,26 @@ mod prop_tests {
         ) {
             let other_acc_a = if share_leg_a { "acc-1" } else { "acc-3" };
             let other_acc_b = if share_leg_b { "acc-2" } else { "acc-4" };
-            let other = mk_inst(
-                "s-other",
-                if other_auto { "auto" } else { "manual" },
-                other_enabled,
-                None,
-                other_acc_a,
-                "ETH",
-                other_acc_b,
-                "io:ETH",
-            );
-            let target = mk_inst(
-                "s-target",
-                if target_auto { "auto" } else { "manual" },
-                target_enabled,
-                None,
-                "acc-1",
-                "BTC",
-                "acc-2",
-                "io:BTC",
-            );
+            let other = mk_inst(MkInstSpec {
+                id: "s-other",
+                mode: if other_auto { "auto" } else { "manual" },
+                enabled: other_enabled,
+                active_symbol: None,
+                acc_a: other_acc_a,
+                sym_a: "ETH",
+                acc_b: other_acc_b,
+                sym_b: "io:ETH",
+            });
+            let target = mk_inst(MkInstSpec {
+                id: "s-target",
+                mode: if target_auto { "auto" } else { "manual" },
+                enabled: target_enabled,
+                active_symbol: None,
+                acc_a: "acc-1",
+                sym_a: "BTC",
+                acc_b: "acc-2",
+                sym_b: "io:BTC",
+            });
 
             let res = check_strategy_account_conflict(&[other, target.clone()], &target);
             prop_assert_eq!(res.is_err(), share_leg_a || share_leg_b);
@@ -1621,7 +1622,16 @@ mod prop_tests {
         fn p7_01_auto_edit_preserves_or_clears_active_symbol_consistently(
             ops in prop::collection::vec(op_arb(), 1..30)
         ) {
-            let mut inst = mk_inst("s-auto", "auto", true, None, "acc-a", "", "acc-b", "");
+            let mut inst = mk_inst(MkInstSpec {
+                id: "s-auto",
+                mode: "auto",
+                enabled: true,
+                active_symbol: None,
+                acc_a: "acc-a",
+                sym_a: "",
+                acc_b: "acc-b",
+                sym_b: "",
+            });
 
             for op in ops {
                 match op {

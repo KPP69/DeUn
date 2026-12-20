@@ -163,7 +163,6 @@ export default function StrategyPage() {
       });
     }
     return () => unregister("strategy");
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [
     register,
     unregister,
@@ -172,6 +171,7 @@ export default function StrategyPage() {
     s.disablingAll,
     s.listLoading,
     s.analyzingId,
+    s.refreshList,
     analyzeInstance,
     openPick,
     backToList,

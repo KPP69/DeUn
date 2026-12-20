@@ -50,11 +50,17 @@ use deun_lib::core::book::{BookGap, BookState};
 use deun_lib::core::types::{OrderInfo, OrderStatus, PriceLevel, ShutdownBarrier};
 use deun_lib::strategy::funding::DirectionChoice;
 use deun_lib::strategy::pool::MarginReservations;
-use deun_lib::strategy::rotation::corridor::CorridorPlan;
+use deun_lib::strategy::rotation::corridor::{
+    compute_corridor_plan, tighten_corridor_with_native_liq, CorridorPlan, LegMarginSpec,
+};
 use deun_lib::strategy::rotation::params::RotationParams;
 use deun_lib::strategy::rotation::state_machine::{
-    step, ObservedLegs, RotationCommand, RotationEvent, RotationPhase, RotationState,
+    should_defer_for_settlement, step, ObservedLegs, RotationCommand, RotationEvent,
+    RotationPhase, RotationState, SettlementDeferInput, TAKE_PROFIT_MIN_HOLD_SEC,
     TRADING_BOUND_PAUSE_MINUTES,
+};
+use deun_lib::strategy::rotation::timing::{
+    BasisMidlineRing, TimingDecision, COLD_START_MAX_ADVERSE_BASIS_BPS,
 };
 
 // ============================================================================
@@ -350,6 +356,8 @@ fn build_event_alphabet(
         accrued_funding_usd: 0.0,
         est_round_trip_cost_usd: 1.0,
         elastic_tp_bps: None,
+        pay_next_funding_ms: None,
+        next_settlement_carry_bps: None,
     };
     let breached_legs = ObservedLegs {
         qty_a: 0.1,
@@ -359,6 +367,8 @@ fn build_event_alphabet(
         accrued_funding_usd: 0.0,
         est_round_trip_cost_usd: 1.0,
         elastic_tp_bps: None,
+        pay_next_funding_ms: None,
+        next_settlement_carry_bps: None,
     };
     let tp_legs = ObservedLegs {
         qty_a: 0.1,
@@ -368,6 +378,8 @@ fn build_event_alphabet(
         accrued_funding_usd: 0.0,
         est_round_trip_cost_usd: 1.0,
         elastic_tp_bps: None,
+        pay_next_funding_ms: None,
+        next_settlement_carry_bps: None,
     };
     let imbalanced_legs = ObservedLegs {
         qty_a: 0.1,
@@ -377,6 +389,8 @@ fn build_event_alphabet(
         accrued_funding_usd: 0.0,
         est_round_trip_cost_usd: 1.0,
         elastic_tp_bps: None,
+        pay_next_funding_ms: None,
+        next_settlement_carry_bps: None,
     };
 
     vec![
@@ -1128,6 +1142,312 @@ fn margin_reservations_multithreaded_no_negative_and_exact_zero_on_drop() {
         total_successes > 0,
         "non-vacuity check: reservations must succeed during the race"
     );
+}
+
+#[test]
+fn exhaustive_pre_trade_margin_cap_invariants() {
+    use deun_lib::core::types::AccountLive;
+    use deun_lib::execution::validate_pre_trade_margin_cap;
+
+    let mk_live = |avail: Option<f64>, equity: f64| AccountLive {
+        account_id: "acc-cap".into(),
+        adapter_id: "hyperliquid".into(),
+        wallet_key: None,
+        status: "connected".into(),
+        latency_ms: Some(10),
+        equity_usd: equity,
+        available_usd: avail,
+        pnl_usd: Some(0.0),
+        currency: "USDC".into(),
+        positions: Vec::new(),
+        source: "ws".into(),
+        degraded: false,
+        error: None,
+        ts: 1_000,
+    };
+
+    // 1) reduce_only=true ALWAYS passes regardless of live budget / NaN / leverage / notional.
+    for avail in [None, Some(0.0), Some(-100.0), Some(f64::NAN), Some(10.0)] {
+        let live = mk_live(avail, f64::NAN);
+        for qty in [0.0, f64::NAN, 1_000_000.0] {
+            assert!(validate_pre_trade_margin_cap(Some(&live), qty, 100.0, None, true).is_ok());
+        }
+    }
+
+    // 2) live=None skips budget cap (caller has no live snapshot yet).
+    assert!(validate_pre_trade_margin_cap(None, 10.0, 100.0, Some(5), false).is_ok());
+
+    // 3) Opening with NaN, -inf, 0, or negative effective budget ALWAYS fails closed.
+    for (avail, equity) in [
+        (Some(f64::NAN), 1_000.0),
+        (Some(f64::NEG_INFINITY), 1_000.0),
+        (Some(0.0), 1_000.0),
+        (Some(-1.0), 1_000.0),
+        (None, f64::NAN),
+        (None, 0.0),
+        (None, -50.0),
+    ] {
+        let live = mk_live(avail, equity);
+        assert!(
+            validate_pre_trade_margin_cap(Some(&live), 1.0, 1.0, Some(10), false).is_err(),
+            "budget ({avail:?}, {equity}) must fail closed"
+        );
+    }
+
+    // 4) Boundary epsilon & fallback leverage (0/None -> 50x).
+    let live = mk_live(Some(100.0), 100.0);
+    for (lev, eff) in [(Some(0), 50.0), (None, 50.0), (Some(5), 5.0), (Some(20), 20.0)] {
+        let cap = 100.0 * eff;
+        assert!(validate_pre_trade_margin_cap(Some(&live), cap, 1.0, lev, false).is_ok());
+        assert!(validate_pre_trade_margin_cap(Some(&live), cap * (1.0 + 5e-7), 1.0, lev, false).is_ok());
+        assert!(validate_pre_trade_margin_cap(Some(&live), cap * (1.0 + 1e-4), 1.0, lev, false).is_err());
+    }
+}
+
+#[test]
+fn exhaustive_round_lock_shutdown_barrier_outcomes() {
+    use deun_lib::bus::EventBus;
+    use deun_lib::core::types::ShutdownBarrier;
+    use deun_lib::strategy::runtime::{
+        acquire_strategy_round_lock_with_barrier, strategy_round_lock, RoundLockOutcome,
+    };
+    use std::time::Duration;
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .expect("tokio runtime");
+
+    rt.block_on(async {
+        let bus = EventBus::new(16);
+
+        // Case 1: uncontended + active barrier -> Acquired.
+        let b1 = ShutdownBarrier::new();
+        let o1 = acquire_strategy_round_lock_with_barrier(
+            "fi-lock-free",
+            &bus,
+            "停用",
+            Duration::from_millis(50),
+            Some(&b1),
+        )
+        .await;
+        assert!(matches!(o1, RoundLockOutcome::Acquired(_)));
+        drop(o1);
+
+        // Case 2: already stopping -> ShuttingDown immediately without waiting.
+        let b2 = ShutdownBarrier::new();
+        b2.request_stop();
+        let held = strategy_round_lock("fi-lock-stopped").lock_owned().await;
+        let t0 = std::time::Instant::now();
+        let o2 = acquire_strategy_round_lock_with_barrier(
+            "fi-lock-stopped",
+            &bus,
+            "停用",
+            Duration::from_secs(5),
+            Some(&b2),
+        )
+        .await;
+        assert!(matches!(o2, RoundLockOutcome::ShuttingDown));
+        assert!(t0.elapsed() < Duration::from_millis(200));
+        drop(held);
+
+        // Case 3: contended without stop -> TimedOut.
+        let b3 = ShutdownBarrier::new();
+        let held3 = strategy_round_lock("fi-lock-timeout").lock_owned().await;
+        let o3 = acquire_strategy_round_lock_with_barrier(
+            "fi-lock-timeout",
+            &bus,
+            "停用",
+            Duration::from_millis(25),
+            Some(&b3),
+        )
+        .await;
+        assert!(matches!(o3, RoundLockOutcome::TimedOut));
+        drop(held3);
+
+        // Case 4: contended, then barrier fires mid-wait -> ShuttingDown immediately.
+        let b4 = Arc::new(ShutdownBarrier::new());
+        let held4 = strategy_round_lock("fi-lock-mid").lock_owned().await;
+        let b4_sig = Arc::clone(&b4);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            b4_sig.request_stop();
+        });
+        let t4 = std::time::Instant::now();
+        let o4 = acquire_strategy_round_lock_with_barrier(
+            "fi-lock-mid",
+            &bus,
+            "停用",
+            Duration::from_secs(5),
+            Some(&b4),
+        )
+        .await;
+        assert!(matches!(o4, RoundLockOutcome::ShuttingDown));
+        assert!(t4.elapsed() < Duration::from_millis(500));
+        drop(held4);
+    });
+}
+
+#[test]
+fn exhaustive_both_maker_partial_failure_safety() {
+    use deun_lib::strategy::rotation::maker::{
+        classify_both_maker_single_leg_error, weighted_fill_vwap, TwoLegOutcome,
+    };
+
+    let statuses = [
+        OrderStatus::Pending,
+        OrderStatus::Submitted,
+        OrderStatus::Open,
+        OrderStatus::PartiallyFilled,
+        OrderStatus::Filled,
+        OrderStatus::Canceled,
+        OrderStatus::Rejected,
+        OrderStatus::Expired,
+        OrderStatus::Failed,
+        OrderStatus::Unresolved,
+    ];
+    let fills = [f64::NAN, -1.0, 0.0, 0.001, 1.0];
+    let errs = ["network timeout", "FILL_WILL_EXCEED_TRADING_BOUND"];
+
+    for status in statuses {
+        for filled in fills {
+            for err in errs {
+                let out = classify_both_maker_single_leg_error(status, filled, err.into(), "B");
+                let must_imbalance = !status.is_terminal() || !filled.is_finite() || filled != 0.0;
+                if must_imbalance {
+                    assert!(
+                        matches!(out, TwoLegOutcome::Imbalanced { .. }),
+                        "expected Imbalanced for ({status:?}, {filled}, {err}), got {out:?}"
+                    );
+                } else if err == "FILL_WILL_EXCEED_TRADING_BOUND" {
+                    assert!(matches!(out, TwoLegOutcome::TradingBound { .. }));
+                } else {
+                    assert!(matches!(out, TwoLegOutcome::NoFill { .. }));
+                }
+            }
+        }
+    }
+
+    // Exact quantity-weighted VWAP conservation across partial Maker + Taker hedge.
+    let vwap = weighted_fill_vwap(0.3, Some(100.0), 0.7, Some(110.0)).expect("vwap");
+    assert!((vwap - 107.0).abs() < 1e-12);
+    assert_eq!(weighted_fill_vwap(0.0, Some(100.0), 0.5, Some(105.0)), Some(105.0));
+    assert_eq!(weighted_fill_vwap(0.5, Some(f64::NAN), 0.5, Some(105.0)), Some(105.0));
+    assert_eq!(weighted_fill_vwap(0.5, Some(f64::NAN), 0.0, None), None);
+}
+
+#[test]
+fn prove_settlement_defer_split_clock_and_funding_cliff_grid() {
+    let now = 1_700_000_000_000i64;
+    let recv_offsets = [-10_000i64, 0, 60_000, 300_000, 301_000];
+    let pay_offsets: [Option<i64>; 4] = [None, Some(30_000), Some(120_000), Some(400_000)];
+    let held_secs = [0i64, TAKE_PROFIT_MIN_HOLD_SEC - 1, TAKE_PROFIT_MIN_HOLD_SEC, 600];
+    let pnls = [-1.0f64, 0.0, 2.0];
+    let carries: [Option<f64>; 3] = [None, Some(0.0), Some(5.0)];
+    let gains = [-2.0f64, 5.9, 6.0, 12.0];
+
+    for &ro in &recv_offsets {
+        for &po in &pay_offsets {
+            for &hs in &held_secs {
+                for &pnl in &pnls {
+                    for &carry in &carries {
+                        for &gain in &gains {
+                            let defer = should_defer_for_settlement(&SettlementDeferInput {
+                                now_ms: now,
+                                recv_next_funding_ms: Some(now + ro),
+                                pay_next_funding_ms: po.map(|d| now + d),
+                                held_sec: hs,
+                                real_net_pnl_usd: pnl,
+                                net_gain_bps: gain,
+                                next_settlement_carry_bps: carry,
+                            });
+                            if ro <= 0 || ro > 300_000 {
+                                assert!(!defer);
+                            }
+                            if let Some(pd) = po {
+                                if pd > 0 && pd < ro {
+                                    assert!(!defer, "split-clock pay < recv must never defer");
+                                }
+                            }
+                            if hs >= TAKE_PROFIT_MIN_HOLD_SEC && pnl >= 0.0 {
+                                if let Some(c) = carry {
+                                    if c > 0.0 && gain >= 1.2 * c {
+                                        assert!(
+                                            !defer,
+                                            "funding-cliff capture (gain={gain}, carry={c}) must never defer"
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn prove_native_liq_tightening_monotonicity_and_ordering_grid() {
+    let anchor = 100.0;
+    let a = LegMarginSpec {
+        max_leverage: 20.0,
+        maintenance_margin_fraction: Some(0.01),
+        is_long: true,
+    };
+    let b = LegMarginSpec {
+        max_leverage: 20.0,
+        maintenance_margin_fraction: Some(0.01),
+        is_long: false,
+    };
+    let base = compute_corridor_plan(anchor, a, b, 3.0, 2.0, 0.5).expect("base corridor");
+    let liqs: [Option<f64>; 8] = [
+        None,
+        Some(f64::NAN),
+        Some(-10.0),
+        Some(50.0),
+        Some(98.5),
+        Some(100.0),
+        Some(101.5),
+        Some(150.0),
+    ];
+    for &la in &liqs {
+        for &lb in &liqs {
+            for &frac in &[0.1f64, 0.5, 0.95] {
+                let t = tighten_corridor_with_native_liq(base, anchor, la, lb, frac);
+                assert!(t.upper_liq_px <= base.upper_liq_px + 1e-12);
+                assert!(t.lower_liq_px >= base.lower_liq_px - 1e-12);
+                assert!(t.upper_close_px <= base.upper_close_px + 1e-12);
+                assert!(t.lower_close_px >= base.lower_close_px - 1e-12);
+                assert!(t.lower_liq_px <= t.lower_close_px + 1e-12);
+                assert!(t.lower_close_px <= anchor + 1e-12);
+                assert!(anchor <= t.upper_close_px + 1e-12);
+                assert!(t.upper_close_px <= t.upper_liq_px + 1e-12);
+            }
+        }
+    }
+}
+
+#[test]
+fn prove_cold_start_adverse_basis_guard_never_blind_executes() {
+    let ring = BasisMidlineRing::new(4.0);
+    for &long_a in &[true, false] {
+        for &bps in &[-250.0f64, -50.0, -10.1, -10.0, 0.0, 10.0, 10.1, 50.0, 250.0] {
+            let adverse = if long_a { -bps } else { bps };
+            let dec = ring.evaluate_entry(60_000, 0, bps, long_a, 2.0, 30.0);
+            if adverse > COLD_START_MAX_ADVERSE_BASIS_BPS {
+                assert!(
+                    !matches!(dec, TimingDecision::Execute { .. }),
+                    "cold-start must never Execute when long_a={long_a}, bps={bps}"
+                );
+            } else {
+                assert!(
+                    matches!(dec, TimingDecision::Execute { .. }),
+                    "cold-start neutral/favorable must Execute when long_a={long_a}, bps={bps}"
+                );
+            }
+        }
+    }
 }
 
 // ============================================================================

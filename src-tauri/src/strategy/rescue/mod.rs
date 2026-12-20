@@ -171,14 +171,16 @@ pub async fn rescue_orphan_with_base(
 ) -> Result<OrderInfo, String> {
     execution::flatten_leg_ladder(
         exec,
-        &leg.account_id,
-        &leg.exchange_id,
-        &leg.symbol,
-        original_side,
-        excess,
-        fallback_px,
-        origin,
-        base_slippage_bps,
+        &execution::FlattenLegParams {
+            account_id: &leg.account_id,
+            exchange_id: &leg.exchange_id,
+            symbol: &leg.symbol,
+            original_side,
+            excess,
+            fallback_px,
+            origin,
+            base_slippage_bps,
+        },
     )
     .await
 }
@@ -521,20 +523,22 @@ pub async fn reconcile_pair_immediately(
     let outcome = execute_anomaly_rescue(
         deps,
         inst,
-        leg_a,
-        leg_b,
-        &adapter_a,
-        &adapter_b,
-        anomaly,
-        net_a,
-        net_b,
-        mark_a,
-        mark_b,
-        step_a,
-        step_b,
-        policy,
-        None,
-        "立即对账发现",
+        &AnomalyRescueCtx {
+            leg_a,
+            leg_b,
+            adapter_a: &adapter_a,
+            adapter_b: &adapter_b,
+            anomaly,
+            net_a,
+            net_b,
+            mark_a,
+            mark_b,
+            step_a,
+            step_b,
+            policy,
+            record_close_now: None,
+            context_tag: "立即对账发现",
+        },
     )
     .await;
     if !outcome.recovered {
@@ -583,23 +587,47 @@ pub(crate) struct TerminalRescueOutcome {
 /// Shared Step 2/3 dust fallback: when heavy-leg reduce fails with min-notional
 /// (or sub-step imbalance), try topping up the lighter leg; if both fail, mark
 /// holding-period dust exemption so rescue does not spin.
-#[allow(clippy::too_many_arguments)]
-async fn try_top_up_or_exempt(
-    deps: &RunnerDeps,
-    inst: &StrategyInstance,
-    heavy_leg: &LegRef,
-    lighter_leg: &LegRef,
-    lighter_side: &str,
+struct TopUpExemptCtx<'a> {
+    heavy_leg: &'a LegRef,
+    lighter_leg: &'a LegRef,
+    lighter_side: &'a str,
     excess: f64,
     lighter_px: f64,
     lighter_lev: f64,
     step: f64,
-    origin: &str,
+    origin: &'a str,
     slip_bps: f64,
+}
+
+async fn try_top_up_or_exempt(
+    deps: &RunnerDeps,
+    inst: &StrategyInstance,
+    ctx: &TopUpExemptCtx<'_>,
 ) -> (f64, Option<f64>, bool) {
+    let TopUpExemptCtx {
+        heavy_leg,
+        lighter_leg,
+        lighter_side,
+        excess,
+        lighter_px,
+        lighter_lev,
+        step,
+        origin,
+        slip_bps,
+    } = *ctx;
     match execution::top_up_lighter_leg(
-        &deps.exec, &lighter_leg.account_id, &lighter_leg.exchange_id, &lighter_leg.symbol,
-        lighter_side, excess, lighter_px, lighter_lev, origin, slip_bps,
+        &deps.exec,
+        &execution::TopUpLegParams {
+            account_id: &lighter_leg.account_id,
+            exchange_id: &lighter_leg.exchange_id,
+            symbol: &lighter_leg.symbol,
+            side: lighter_side,
+            qty: excess,
+            fallback_px: lighter_px,
+            leverage: lighter_lev,
+            origin,
+            slippage_bps: slip_bps,
+        },
     ).await {
         Ok((info, aligned_qty))
             if info.status.is_terminal() && info.filled_quantity >= aligned_qty - 0.5 * step.max(1e-9) =>
@@ -638,13 +666,40 @@ async fn try_top_up_or_exempt(
     }
 }
 
+/// Inputs for [`settle_terminal_imbalance`].
+pub(crate) struct TerminalImbalanceCtx<'a> {
+    pub(crate) is_closing: bool,
+    pub(crate) matched_base: f64,
+    pub(crate) excess_a: f64,
+    pub(crate) excess_b: f64,
+    pub(crate) side_a: &'a str,
+    pub(crate) side_b: &'a str,
+    pub(crate) px_a: f64,
+    pub(crate) px_b: f64,
+    pub(crate) step_a: f64,
+    pub(crate) step_b: f64,
+    pub(crate) policy: RescuePolicy,
+}
+
 /// Unified terminal imbalance settlement for `spread::engine`.
-#[allow(clippy::too_many_arguments)]
 pub(crate) async fn settle_terminal_imbalance(
-    deps: &RunnerDeps, inst: &StrategyInstance, is_closing: bool, matched_base: f64,
-    excess_a: f64, excess_b: f64, side_a: &str, side_b: &str,
-    px_a: f64, px_b: f64, step_a: f64, step_b: f64, policy: RescuePolicy,
+    deps: &RunnerDeps,
+    inst: &StrategyInstance,
+    ctx: &TerminalImbalanceCtx<'_>,
 ) -> TerminalRescueOutcome {
+    let TerminalImbalanceCtx {
+        is_closing,
+        matched_base,
+        excess_a,
+        excess_b,
+        side_a,
+        side_b,
+        px_a,
+        px_b,
+        step_a,
+        step_b,
+        policy,
+    } = *ctx;
     let origin = format!("strategy:{}", inst.id);
     let flip = |s: &str| if s == "sell" { "buy" } else { "sell" };
     let plan = if is_closing {
@@ -679,7 +734,19 @@ pub(crate) async fn settle_terminal_imbalance(
                     (&inst.leg_a, side_a, px_a, policy.leverage_a)
                 };
                 let (filled, fill_px, _) = try_top_up_or_exempt(
-                    deps, inst, leg, l_leg, l_side, excess, l_px, l_lev, step, &origin, policy.base_slippage_bps,
+                    deps,
+                    inst,
+                    &TopUpExemptCtx {
+                        heavy_leg: leg,
+                        lighter_leg: l_leg,
+                        lighter_side: l_side,
+                        excess,
+                        lighter_px: l_px,
+                        lighter_lev: l_lev,
+                        step,
+                        origin: &origin,
+                        slip_bps: policy.base_slippage_bps,
+                    },
                 ).await;
                 if filled > 0.0 {
                     out.matched_delta += filled;
@@ -716,14 +783,11 @@ struct AnomalyRescueOutcome {
     px_b: Option<f64>,
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn execute_anomaly_rescue(
-    deps: &RunnerDeps,
-    inst: &StrategyInstance,
-    leg_a: &LegRef,
-    leg_b: &LegRef,
-    adapter_a: &std::sync::Arc<dyn crate::venues::ExchangeAdapter>,
-    adapter_b: &std::sync::Arc<dyn crate::venues::ExchangeAdapter>,
+struct AnomalyRescueCtx<'a> {
+    leg_a: &'a LegRef,
+    leg_b: &'a LegRef,
+    adapter_a: &'a std::sync::Arc<dyn crate::venues::ExchangeAdapter>,
+    adapter_b: &'a std::sync::Arc<dyn crate::venues::ExchangeAdapter>,
     anomaly: ExposureAnomaly,
     net_a: f64,
     net_b: f64,
@@ -733,8 +797,30 @@ async fn execute_anomaly_rescue(
     step_b: f64,
     policy: RescuePolicy,
     record_close_now: Option<i64>,
-    context_tag: &str,
+    context_tag: &'a str,
+}
+
+async fn execute_anomaly_rescue(
+    deps: &RunnerDeps,
+    inst: &StrategyInstance,
+    ctx: &AnomalyRescueCtx<'_>,
 ) -> AnomalyRescueOutcome {
+    let AnomalyRescueCtx {
+        leg_a,
+        leg_b,
+        adapter_a,
+        adapter_b,
+        anomaly,
+        net_a,
+        net_b,
+        mark_a,
+        mark_b,
+        step_a,
+        step_b,
+        policy,
+        record_close_now,
+        context_tag,
+    } = *ctx;
     let origin = format!("strategy:{}", inst.id);
     let wake_both = || {
         adapter_a.wake_sync();
@@ -768,13 +854,15 @@ async fn execute_anomaly_rescue(
                     crate::strategy::round_tracker::record_round_close_leg(
                         deps,
                         inst,
-                        None,
-                        exit_a,
-                        exit_b,
-                        "orphan_flatten",
-                        ts,
-                        None,
-                        None,
+                        &crate::strategy::round_tracker::RoundCloseInput {
+                            closed_qty: None,
+                            exit_px_a: exit_a,
+                            exit_px_b: exit_b,
+                            close_reason: "orphan_flatten",
+                            now: ts,
+                            pre_live_a: None,
+                            pre_live_b: None,
+                        },
                         closed_leg,
                     );
                 }
@@ -841,15 +929,17 @@ async fn execute_anomaly_rescue(
                     ) {
                         match execution::bump_and_flatten_leg(
                             &deps.exec,
-                            &naked_leg.account_id,
-                            &naked_leg.exchange_id,
-                            &naked_leg.symbol,
-                            orig_side,
-                            naked_qty.abs(),
-                            fallback_px,
-                            naked_lev,
-                            &origin,
-                            policy.base_slippage_bps,
+                            &execution::TopUpLegParams {
+                                account_id: &naked_leg.account_id,
+                                exchange_id: &naked_leg.exchange_id,
+                                symbol: &naked_leg.symbol,
+                                side: orig_side,
+                                qty: naked_qty.abs(),
+                                fallback_px,
+                                leverage: naked_lev,
+                                origin: &origin,
+                                slippage_bps: policy.base_slippage_bps,
+                            },
                         )
                         .await
                         {
@@ -983,8 +1073,19 @@ async fn execute_anomaly_rescue(
                 Err(e) if e == "sub_step_imbalance" || execution::is_min_notional_rejection(&e) => {
                     let lighter_side = if lighter_net > 0.0 { "buy" } else { "sell" };
                     let (filled, fill_px, retry_next) = try_top_up_or_exempt(
-                        deps, inst, heavy_leg, lighter_leg, lighter_side, excess,
-                        lighter_px, lighter_lev, lighter_step, &origin, policy.base_slippage_bps,
+                        deps,
+                        inst,
+                        &TopUpExemptCtx {
+                            heavy_leg,
+                            lighter_leg,
+                            lighter_side,
+                            excess,
+                            lighter_px,
+                            lighter_lev,
+                            step: lighter_step,
+                            origin: &origin,
+                            slip_bps: policy.base_slippage_bps,
+                        },
                     ).await;
                     if filled > 0.0 {
                         adapter_a.wake_sync();
@@ -1040,13 +1141,15 @@ async fn execute_anomaly_rescue(
                         crate::strategy::round_tracker::record_round_close_same_direction(
                             deps,
                             inst,
-                            None,
-                            exit_a,
-                            exit_b,
-                            "orphan_flatten",
-                            ts,
-                            None,
-                            None,
+                            &crate::strategy::round_tracker::RoundCloseInput {
+                                closed_qty: None,
+                                exit_px_a: exit_a,
+                                exit_px_b: exit_b,
+                                close_reason: "orphan_flatten",
+                                now: ts,
+                                pre_live_a: None,
+                                pre_live_b: None,
+                            },
                         );
                     }
                     let px_a = ia
@@ -1306,20 +1409,22 @@ pub(crate) async fn check_holding_orphan_with_policy(
     execute_anomaly_rescue(
         deps,
         inst,
-        leg_a,
-        leg_b,
-        &adapter_a,
-        &adapter_b,
-        anomaly2,
-        net_a2,
-        net_b2,
-        mark_a,
-        mark_b,
-        step_a,
-        step_b,
-        policy,
-        Some(now2),
-        "经交易所 REST 权威复核确认",
+        &AnomalyRescueCtx {
+            leg_a,
+            leg_b,
+            adapter_a: &adapter_a,
+            adapter_b: &adapter_b,
+            anomaly: anomaly2,
+            net_a: net_a2,
+            net_b: net_b2,
+            mark_a,
+            mark_b,
+            step_a,
+            step_b,
+            policy,
+            record_close_now: Some(now2),
+            context_tag: "经交易所 REST 权威复核确认",
+        },
     )
     .await
     .block_tick

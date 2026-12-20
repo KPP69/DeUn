@@ -450,6 +450,22 @@ impl Drop for LighterSigner {
     }
 }
 
+/// Parameters for signing a Lighter create-order transaction.
+#[derive(Clone, Copy, Debug)]
+pub struct CreateOrderSignParams {
+    pub market_index: i64,
+    pub client_order_index: i64,
+    pub base_amount: i64,
+    pub price: u32,
+    pub is_ask: bool,
+    pub order_type: u8,
+    pub time_in_force: u8,
+    pub reduce_only: bool,
+    pub trigger_price: u32,
+    pub order_expiry: i64,
+    pub nonce: i64,
+}
+
 impl LighterSigner {
     pub fn new(
         chain_id: i32,
@@ -568,69 +584,31 @@ impl LighterSigner {
     }
 
     /// Sign one create-order tx (explicit nonce, offline).
-    #[allow(clippy::too_many_arguments)]
-    pub fn sign_create_order(
-        &self,
-        market_index: i64,
-        client_order_index: i64,
-        base_amount: i64,
-        price: u32,
-        is_ask: bool,
-        order_type: u8,
-        time_in_force: u8,
-        reduce_only: bool,
-        trigger_price: u32,
-        order_expiry: i64,
-        nonce: i64,
-    ) -> Result<SignedTx, String> {
+    pub fn sign_create_order(&self, mut params: CreateOrderSignParams) -> Result<SignedTx, String> {
         let now_ms = crate::core::util::now_ms();
         let expired_at_ms = now_ms + DEFAULT_TX_EXPIRE_MS;
-        let resolved_expiry = resolve_order_expiry(order_expiry, now_ms)?;
-        self.sign_create_order_at(
-            market_index,
-            client_order_index,
-            base_amount,
-            price,
-            is_ask,
-            order_type,
-            time_in_force,
-            reduce_only,
-            trigger_price,
-            resolved_expiry,
-            nonce,
-            expired_at_ms,
-        )
+        params.order_expiry = resolve_order_expiry(params.order_expiry, now_ms)?;
+        self.sign_create_order_at(params, expired_at_ms)
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn sign_create_order_at(
         &self,
-        market_index: i64,
-        client_order_index: i64,
-        base_amount: i64,
-        price: u32,
-        is_ask: bool,
-        order_type: u8,
-        time_in_force: u8,
-        reduce_only: bool,
-        trigger_price: u32,
-        resolved_order_expiry: i64,
-        nonce: i64,
+        params: CreateOrderSignParams,
         expired_at_ms: i64,
     ) -> Result<SignedTx, String> {
         let tx = Tx::CreateOrder {
-            market_index,
-            client_order_index,
-            base_amount,
-            price,
-            is_ask,
-            order_type,
-            time_in_force,
-            reduce_only,
-            trigger_price,
-            order_expiry: resolved_order_expiry,
+            market_index: params.market_index,
+            client_order_index: params.client_order_index,
+            base_amount: params.base_amount,
+            price: params.price,
+            is_ask: params.is_ask,
+            order_type: params.order_type,
+            time_in_force: params.time_in_force,
+            reduce_only: params.reduce_only,
+            trigger_price: params.trigger_price,
+            order_expiry: params.order_expiry,
         };
-        self.sign_tx(&tx, nonce, expired_at_ms)
+        self.sign_tx(&tx, params.nonce, expired_at_ms)
     }
 
     /// Sign one cancel-order tx (explicit nonce, offline).
@@ -709,39 +687,14 @@ impl LighterSigner {
         Ok(format!("{message}:{}", hex::encode(signature)))
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub async fn sign_create_order_async(
         self: &Arc<Self>,
-        market_index: i64,
-        client_order_index: i64,
-        base_amount: i64,
-        price: u32,
-        is_ask: bool,
-        order_type: u8,
-        time_in_force: u8,
-        reduce_only: bool,
-        trigger_price: u32,
-        order_expiry: i64,
-        nonce: i64,
+        params: CreateOrderSignParams,
     ) -> Result<SignedTx, String> {
         let signer = Arc::clone(self);
-        tokio::task::spawn_blocking(move || {
-            signer.sign_create_order(
-                market_index,
-                client_order_index,
-                base_amount,
-                price,
-                is_ask,
-                order_type,
-                time_in_force,
-                reduce_only,
-                trigger_price,
-                order_expiry,
-                nonce,
-            )
-        })
-        .await
-        .map_err(|e| format!("Lighter 签名任务异常：{e}"))?
+        tokio::task::spawn_blocking(move || signer.sign_create_order(params))
+            .await
+            .map_err(|e| format!("Lighter 签名任务异常：{e}"))?
     }
 
     pub async fn sign_cancel_order_async(
@@ -1029,19 +982,19 @@ mod tests {
         // 1. Order expiry == -1 expands to ~now + 28d - 60s (never -1 in JSON or hash).
         let before_ms = crate::core::util::now_ms();
         let signed_sl = signer
-            .sign_create_order(
-                1,
-                42,
-                500,
-                59_000,
-                true,
-                super::super::order::ORDER_TYPE_STOP_LOSS,
-                super::super::order::TIF_IOC,
-                true,
-                60_000,
-                super::super::order::ORDER_EXPIRY_GTT, // -1
-                100,
-            )
+            .sign_create_order(CreateOrderSignParams {
+                market_index: 1,
+                client_order_index: 42,
+                base_amount: 500,
+                price: 59_000,
+                is_ask: true,
+                order_type: super::super::order::ORDER_TYPE_STOP_LOSS,
+                time_in_force: super::super::order::TIF_IOC,
+                reduce_only: true,
+                trigger_price: 60_000,
+                order_expiry: super::super::order::ORDER_EXPIRY_GTT, // -1
+                nonce: 100,
+            })
             .unwrap();
         let after_ms = crate::core::util::now_ms();
         assert_eq!(signed_sl.tx_type, 14);
@@ -1067,19 +1020,19 @@ mod tests {
 
         // 2. Market + IOC with order_expiry == 0 stays 0; TP Limit with trigger_price > 0 & reduce_only.
         let signed_mkt = signer
-            .sign_create_order(
-                1,
-                43,
-                500,
-                61_000,
-                false,
-                super::super::order::ORDER_TYPE_MARKET,
-                super::super::order::TIF_IOC,
-                false,
-                0,
-                super::super::order::ORDER_EXPIRY_IOC,
-                101,
-            )
+            .sign_create_order(CreateOrderSignParams {
+                market_index: 1,
+                client_order_index: 43,
+                base_amount: 500,
+                price: 61_000,
+                is_ask: false,
+                order_type: super::super::order::ORDER_TYPE_MARKET,
+                time_in_force: super::super::order::TIF_IOC,
+                reduce_only: false,
+                trigger_price: 0,
+                order_expiry: super::super::order::ORDER_EXPIRY_IOC,
+                nonce: 101,
+            })
             .unwrap();
         let vm: Value = serde_json::from_str(&signed_mkt.tx_info).unwrap();
         assert_eq!(vm["Type"], 1);
@@ -1088,19 +1041,19 @@ mod tests {
         assert_eq!(vm["TriggerPrice"], 0);
 
         let signed_tp = signer
-            .sign_create_order(
-                1,
-                44,
-                500,
-                65_000,
-                true,
-                super::super::order::ORDER_TYPE_TAKE_PROFIT_LIMIT,
-                super::super::order::TIF_GTT,
-                true,
-                64_500,
-                super::super::order::ORDER_EXPIRY_GTT,
-                102,
-            )
+            .sign_create_order(CreateOrderSignParams {
+                market_index: 1,
+                client_order_index: 44,
+                base_amount: 500,
+                price: 65_000,
+                is_ask: true,
+                order_type: super::super::order::ORDER_TYPE_TAKE_PROFIT_LIMIT,
+                time_in_force: super::super::order::TIF_GTT,
+                reduce_only: true,
+                trigger_price: 64_500,
+                order_expiry: super::super::order::ORDER_EXPIRY_GTT,
+                nonce: 102,
+            })
             .unwrap();
         let vt: Value = serde_json::from_str(&signed_tp.tx_info).unwrap();
         assert_eq!(vt["Type"], 5);

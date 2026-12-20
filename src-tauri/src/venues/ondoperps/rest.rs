@@ -117,47 +117,19 @@ pub(crate) fn parse_positions(arr: &[Value]) -> Vec<LivePosition> {
 }
 
 impl OndoPerpsAdapter {
-    pub(crate) fn account_tag(&self) -> String {
-        self.bus
-            .account_tag_with_exchange(&self.account_id, &self.id)
-    }
-
-    pub(crate) fn log(&self, level: &str, message: String) {
-        self.bus.log(level, "账户", message);
-    }
-
     pub(crate) fn publish_live(&self, _source: &str) {
         let snap = self.snapshot.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        crate::venues::common::publish_ws_or_rest_live(
-            &self.live,
-            &self.running,
-            &self.bus,
-            &self.ws_state,
-            &self.rest_ok,
-            &self.last_error,
-            &self.last_rest_rtt,
-            &self.account_id,
-            &self.id,
-            snap.equity_usd,
-            Some(snap.available_usd),
-            Some(snap.pnl_usd),
-            "USD".to_string(),
-            snap.positions,
-        );
+        self.base.publish_ws_or_rest_live(crate::venues::common::LiveSnapshotPayload {
+            equity_usd: snap.equity_usd,
+            available_usd: Some(snap.available_usd),
+            pnl_usd: Some(snap.pnl_usd),
+            currency: "USD".to_string(),
+            positions: snap.positions,
+        });
     }
 
     pub(crate) fn patch_live_status(&self, source: Option<&'static str>) {
-        if !crate::venues::common::patch_live_status_in_place(
-            &self.live,
-            &self.running,
-            &self.bus,
-            &self.ws_state,
-            &self.rest_ok,
-            &self.last_error,
-            &self.last_rest_rtt,
-            &self.account_id,
-            source,
-        ) {
+        if !self.base.patch_live_status_in_place(source) {
             self.publish_live(source.unwrap_or("rest"));
         }
     }
@@ -419,13 +391,7 @@ impl OndoPerpsAdapter {
 
     async fn rest_loop(&self) {
         crate::reconcile::run_account_reconcile_loop(
-            &self.account_id,
-            POLL_INTERVAL,
-            &self.running,
-            &self.wake,
-            &self.stop,
-            &self.last_poll,
-            &self.reconcile,
+            crate::reconcile::AccountReconcileLoop::from_base(&self.base, POLL_INTERVAL),
             || self.ws_healthy(),
             |force| self.poll_account_inner(force),
             || async {
@@ -496,6 +462,15 @@ impl ExchangeAdapter for OndoPerpsAdapter {
 
     async fn query_fills(&self, _account_id: &str, cloid: &str) -> VenueResult<Vec<TradeInfo>> {
         self.query_fills_ondoperps(cloid).await
+    }
+
+    async fn query_funding_payments(
+        &self,
+        _account_id: &str,
+        symbol: &str,
+        since_ms: i64,
+    ) -> VenueResult<Vec<crate::core::types::FundingPayment>> {
+        self.query_funding_payments_ondoperps(symbol, since_ms).await
     }
 
     async fn set_leverage(&self, symbol: &str, leverage: u32) -> VenueResult<()> {
@@ -681,13 +656,8 @@ mod tests {
         let live = Arc::new(RwLock::new(HashMap::new()));
         let reconcile = Arc::new(crate::reconcile::ReconcileState::new());
         let adapter = OndoPerpsAdapter::new(
-            "ondoperps",
-            "acc-ondo-stale".into(),
+            crate::venues::common::VenueBase::new("ondoperps", "acc-ondo-stale".into(), crate::bus::EventBus::new(16), live.clone(), Arc::new(crate::store::orders::OrderStore::new()), reconcile.clone()),
             signer,
-            crate::bus::EventBus::new(16),
-            live.clone(),
-            Arc::new(crate::store::orders::OrderStore::new()),
-            reconcile.clone(),
         );
         live.write().unwrap().insert(
             "acc-ondo-stale".to_string(),
@@ -742,13 +712,8 @@ mod tests {
         );
         let live = Arc::new(RwLock::new(HashMap::new()));
         let adapter = OndoPerpsAdapter::new(
-            "ondoperps",
-            "acc-ondo-patch".into(),
+            crate::venues::common::VenueBase::new("ondoperps", "acc-ondo-patch".into(), crate::venues::common::test_support::test_bus(), live.clone(), crate::venues::common::test_support::test_orders(), Arc::new(crate::reconcile::ReconcileState::new())),
             signer,
-            crate::venues::common::test_support::test_bus(),
-            live.clone(),
-            crate::venues::common::test_support::test_orders(),
-            Arc::new(crate::reconcile::ReconcileState::new()),
         );
         adapter.running.store(true, Ordering::SeqCst);
         {

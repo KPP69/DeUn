@@ -733,6 +733,53 @@ impl OndoPerpsAdapter {
             .collect())
     }
 
+    /// Query realized funding fees from Ondo Perps `GET /v1/perps/funding_fees`
+    /// with bounded cursor pagination and `id` deduplication.
+    pub(crate) async fn query_funding_payments_ondoperps(
+        &self,
+        symbol: &str,
+        since_ms: i64,
+    ) -> VenueResult<Vec<crate::core::types::FundingPayment>> {
+        self.check_cool()?;
+        let clamped_since = since_ms.max(0);
+        let sym = symbol.trim();
+        let mut cursor: Option<String> = None;
+        let mut visited = std::collections::HashSet::<String>::new();
+        let mut seen_ids = std::collections::HashSet::<String>::new();
+        let mut out = Vec::new();
+        for _ in 0..5 {
+            let mut path = format!("/v1/perps/funding_fees?market={sym}&limit=100");
+            if let Some(ref c) = cursor {
+                if !c.is_empty() && !c.chars().any(|ch| ch.is_whitespace() || ch.is_control()) {
+                    path.push_str("&cursor=");
+                    for b in c.bytes() {
+                        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+                            path.push(b as char);
+                        } else {
+                            path.push_str(&format!("%{b:02X}"));
+                        }
+                    }
+                }
+            }
+            let v = self.signed_get_result(&path).await?;
+            let (rows, next_cursor, min_ts_ms) =
+                parse_ondoperps_funding_fees(&v, sym, clamped_since);
+            for (id_opt, payment) in rows {
+                if id_opt.is_none_or(|id| seen_ids.insert(id)) {
+                    out.push(payment);
+                }
+            }
+            if min_ts_ms.is_some_and(|m| m < clamped_since) {
+                break;
+            }
+            match next_cursor {
+                Some(nc) if visited.insert(nc.clone()) => cursor = Some(nc),
+                _ => break,
+            }
+        }
+        Ok(out)
+    }
+
     pub(crate) async fn set_leverage_ondoperps(&self, symbol: &str, leverage: u32) -> VenueResult<()> {
         self.check_cool()?;
         if leverage == 0 {
@@ -760,6 +807,99 @@ impl OndoPerpsAdapter {
         }
         Ok(())
     }
+}
+
+pub(crate) type OndoFundingPage = (
+    Vec<(Option<String>, crate::core::types::FundingPayment)>,
+    Option<String>,
+    Option<i64>,
+);
+
+fn parse_ondo_funding_ts_ms(val: &Value) -> Option<i64> {
+    if let Some(n) = val.as_i64() {
+        return Some(crate::venues::common::to_ms(n));
+    }
+    if let Some(s) = val.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+        if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(s) {
+            return Some(dt.timestamp_millis());
+        }
+        if let Ok(n) = s.parse::<i64>() {
+            return Some(crate::venues::common::to_ms(n));
+        }
+    }
+    None
+}
+
+/// Parse an Ondo Perps `/v1/perps/funding_fees` page into `(rows_with_id, next_cursor, min_row_ts_ms)`.
+pub(crate) fn parse_ondoperps_funding_fees(
+    v: &Value,
+    symbol: &str,
+    since_ms: i64,
+) -> OndoFundingPage {
+    let next_cursor = v["nextCursor"]
+        .as_str()
+        .or_else(|| v["next_cursor"].as_str())
+        .or_else(|| v["cursor"].as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let arr_opt = v
+        .as_array()
+        .or_else(|| v["data"].as_array())
+        .or_else(|| v["items"].as_array())
+        .or_else(|| v["fundingFees"].as_array())
+        .or_else(|| v["payments"].as_array());
+    let Some(arr) = arr_opt else {
+        return (Vec::new(), next_cursor, None);
+    };
+    let target = symbol.trim();
+    if target.is_empty() {
+        return (Vec::new(), next_cursor, None);
+    }
+    let mut rows = Vec::new();
+    let mut seen_ids = std::collections::HashSet::<String>::new();
+    let mut min_ts_ms: Option<i64> = None;
+    for row in arr {
+        let market = row["market"]
+            .as_str()
+            .or_else(|| row["symbol"].as_str())
+            .unwrap_or("")
+            .trim();
+        if !market.eq_ignore_ascii_case(target) {
+            continue;
+        }
+        let ts_ms = parse_ondo_funding_ts_ms(&row["time"])
+            .or_else(|| parse_ondo_funding_ts_ms(&row["timestamp"]))
+            .or_else(|| parse_ondo_funding_ts_ms(&row["createdAt"]));
+        let Some(ts_ms) = ts_ms else {
+            continue;
+        };
+        min_ts_ms = Some(min_ts_ms.map_or(ts_ms, |m| m.min(ts_ms)));
+        if ts_ms < since_ms {
+            continue;
+        }
+        let amount_usd = crate::core::util::parse_finite_f64(&row["amount"])
+            .or_else(|| crate::core::util::parse_finite_f64(&row["payment"]))
+            .or_else(|| crate::core::util::parse_finite_f64(&row["fundingPayment"]))
+            .or_else(|| crate::core::util::parse_finite_f64(&row["fundingFee"]));
+        let Some(amount_usd) = amount_usd else {
+            continue;
+        };
+        let id = crate::venues::common::id_str(&row["id"]);
+        let id_opt = (!id.is_empty()).then_some(id);
+        if id_opt.as_ref().is_some_and(|id| !seen_ids.insert(id.clone())) {
+            continue;
+        }
+        rows.push((
+            id_opt,
+            crate::core::types::FundingPayment {
+                symbol: market.to_string(),
+                amount_usd,
+                ts_ms,
+            },
+        ));
+    }
+    (rows, next_cursor, min_ts_ms)
 }
 
 #[cfg(test)]
@@ -804,13 +944,8 @@ mod tests {
         );
         let orders = std::sync::Arc::new(crate::store::orders::OrderStore::new());
         let adapter = OndoPerpsAdapter::new(
-            "ondoperps",
-            "acc-fills-path".into(),
+            crate::venues::common::VenueBase::new("ondoperps", "acc-fills-path".into(), crate::bus::EventBus::new(8), std::sync::Arc::new(std::sync::RwLock::new(std::collections::HashMap::new())), orders.clone(), std::sync::Arc::new(crate::reconcile::ReconcileState::new())),
             signer,
-            crate::bus::EventBus::new(8),
-            std::sync::Arc::new(std::sync::RwLock::new(std::collections::HashMap::new())),
-            orders.clone(),
-            std::sync::Arc::new(crate::reconcile::ReconcileState::new()),
         );
         // Unknown 32-char hex cloid MUST be prefixed with `client:` (never misclassified as internal orderId).
         assert_eq!(
@@ -944,13 +1079,8 @@ mod tests {
             super::super::sign::OndoPerpsSigner::new("ondoKeyId_t", "ondoApiSecret_s").unwrap(),
         );
         let adapter = OndoPerpsAdapter::new(
-            "ondoperps",
-            "acc1".into(),
+            crate::venues::common::VenueBase::new("ondoperps", "acc1".into(), crate::bus::EventBus::new(8), std::sync::Arc::new(std::sync::RwLock::new(std::collections::HashMap::new())), std::sync::Arc::new(crate::store::orders::OrderStore::new()), std::sync::Arc::new(crate::reconcile::ReconcileState::new())),
             signer,
-            crate::bus::EventBus::new(8),
-            std::sync::Arc::new(std::sync::RwLock::new(std::collections::HashMap::new())),
-            std::sync::Arc::new(crate::store::orders::OrderStore::new()),
-            std::sync::Arc::new(crate::reconcile::ReconcileState::new()),
         );
         let stop_json = serde_json::json!({
             "orderId": "3f1c2b9a7d4e4f6a8b0c1d2e3f4a5b6c",
@@ -1073,5 +1203,28 @@ mod tests {
     #[test]
     fn align_price_below_tick_floors_to_zero_for_passive_buy() {
         assert_eq!(align_price(0.0001, 0.01, true, false), Decimal::ZERO);
+    }
+
+    #[test]
+    fn parse_ondoperps_funding_fees_handles_rfc3339_cursor_and_amount_aliases() {
+        let payload = serde_json::json!({
+            "data": [
+                {"id": "f1", "market": "BTC-PERP", "amount": "-0.80", "createdAt": "2023-11-14T23:13:20Z"},
+                {"id": "f1", "market": "BTC-PERP", "amount": "-0.80", "createdAt": "2023-11-14T23:13:20Z"},
+                {"id": "f2", "symbol": "btc-perp", "fundingPayment": 1.30, "timestamp": 1_700_007_200_000i64},
+                {"id": "f3", "market": "BTC-PERP", "fundingFee": "0.50", "time": 1_700_010_800i64},
+                {"id": "f4", "market": "ETH-PERP", "amount": "99.0", "timestamp": 1_700_007_200_000i64},
+                {"id": "f5", "market": "BTC-PERP", "amount": "12.0", "timestamp": 1_699_999_000_000i64},
+                {"id": "f6", "market": "BTC-PERP", "amount": "NaN", "timestamp": 1_700_007_200_000i64}
+            ],
+            "nextCursor": "ondo-cur-2"
+        });
+        let (rows, cursor, min_ts) =
+            super::parse_ondoperps_funding_fees(&payload, "BTC-PERP", 1_700_000_000_000);
+        assert_eq!(cursor.as_deref(), Some("ondo-cur-2"));
+        assert_eq!(min_ts, Some(1_699_999_000_000));
+        assert_eq!(rows.len(), 3);
+        let sum: f64 = rows.iter().map(|(_, p)| p.amount_usd).sum();
+        assert!((sum - 1.0).abs() < 1e-12);
     }
 }

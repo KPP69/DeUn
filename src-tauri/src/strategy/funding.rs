@@ -247,6 +247,23 @@ pub fn resolve_maker_role(
     resolve_maker_role_with_caps(role, leg_a, leg_b, true, true)
 }
 
+/// Expected one-way `(fee_a, fee_b)` rates for `MakerFeeRole::BothMaker`.
+///
+/// Because `execute_both_maker_then_hedge` cancels the resting opposite leg as
+/// soon as the first leg fills and hedges via Taker IOC, realistic pre-trade
+/// pricing assumes 1 Maker + 1 Taker per side (picking the cheaper side pairing).
+/// Realized fills still conserve true maker rebates via `OrderStore`.
+pub fn both_maker_expected_one_way_rates(
+    leg_a: &FundingLegInput,
+    leg_b: &FundingLegInput,
+) -> (f64, f64) {
+    if leg_a.maker_fee + leg_b.taker_fee <= leg_a.taker_fee + leg_b.maker_fee {
+        (leg_a.maker_fee, leg_b.taker_fee)
+    } else {
+        (leg_a.taker_fee, leg_b.maker_fee)
+    }
+}
+
 /// Evaluate funding carry, direction, fee amortization, breakeven hours, and
 /// floor-rate warnings for a symbol across two legs.
 ///
@@ -312,16 +329,16 @@ pub fn evaluate_funding_with_caps(
         a_supports_post_only,
         b_supports_post_only,
     );
-    let fee_a = Decimal::from_f64(match resolved_maker_role {
-        MakerFeeRole::LegA | MakerFeeRole::BothMaker => leg_a.maker_fee,
-        _ => leg_a.taker_fee,
-    })
-    .unwrap_or(Decimal::ZERO);
-    let fee_b = Decimal::from_f64(match resolved_maker_role {
-        MakerFeeRole::LegB | MakerFeeRole::BothMaker => leg_b.maker_fee,
-        _ => leg_b.taker_fee,
-    })
-    .unwrap_or(Decimal::ZERO);
+    let (exp_fee_a, exp_fee_b) = match resolved_maker_role {
+        MakerFeeRole::None => (leg_a.taker_fee, leg_b.taker_fee),
+        MakerFeeRole::LegA => (leg_a.maker_fee, leg_b.taker_fee),
+        MakerFeeRole::LegB => (leg_a.taker_fee, leg_b.maker_fee),
+        MakerFeeRole::BothMaker | MakerFeeRole::AutoLowFee => {
+            both_maker_expected_one_way_rates(leg_a, leg_b)
+        }
+    };
+    let fee_a = Decimal::from_f64(exp_fee_a).unwrap_or(Decimal::ZERO);
+    let fee_b = Decimal::from_f64(exp_fee_b).unwrap_or(Decimal::ZERO);
 
     // Round-trip (entry + exit) fee fraction across both legs.
     let rt_fee_frac = Decimal::new(2, 0) * (fee_a + fee_b);
@@ -508,15 +525,25 @@ mod tests {
     }
 
     #[test]
-    fn both_maker_and_negative_rebates_reduce_round_trip_fee_accurately() {
-        let a = leg(0.0001, 1.0, 0.00045, -0.0001); // -1 bps maker rebate
-        let b = leg(0.0003, 1.0, 0.00045, 0.0000);  // 0 bps maker
+    fn both_maker_prices_realistic_one_maker_one_taker_and_preserves_rebates() {
+        let a = leg(0.0001, 1.0, 0.00045, -0.0001); // 4.5 bps taker, -1 bps maker rebate
+        let b = leg(0.0003, 1.0, 0.00030, 0.0000);  // 3.0 bps taker, 0 bps maker
         let ev = evaluate_funding_with_caps(&a, &b, MakerFeeRole::BothMaker, 60.0, true, true)
             .expect("sane");
         assert_eq!(ev.resolved_maker_role, MakerFeeRole::BothMaker);
-        // 2 * (-1.0 + 0.0) = -2.0 bps net rebate
-        assert_eq!(ev.round_trip_fee_bps, Decimal::new(-20, 1));
-        assert_eq!(ev.breakeven_hours, Some(Decimal::ZERO));
+        // Cheaper 1-maker + 1-taker combo is A maker (-1 bps) + B taker (3 bps) = 2 bps/side => 4 bps RT.
+        assert_eq!(both_maker_expected_one_way_rates(&a, &b), (-0.0001, 0.00030));
+        assert_eq!(ev.round_trip_fee_bps, Decimal::new(40, 1));
+        assert!(ev.breakeven_hours.unwrap() > Decimal::ZERO);
+
+        // When maker rebate exceeds the other leg's taker fee, net RT rebate is still preserved.
+        let a_reb = leg(0.0001, 1.0, 0.00030, -0.0005); // -5 bps maker rebate
+        let b_reb = leg(0.0003, 1.0, 0.00020, -0.0004); // -4 bps maker rebate
+        let ev_reb = evaluate_funding_with_caps(&a_reb, &b_reb, MakerFeeRole::BothMaker, 60.0, true, true)
+            .expect("sane");
+        // 2 * (-5.0 + 2.0) = -6.0 bps net RT rebate
+        assert_eq!(ev_reb.round_trip_fee_bps, Decimal::new(-60, 1));
+        assert_eq!(ev_reb.breakeven_hours, Some(Decimal::ZERO));
     }
 
     #[test]
@@ -550,6 +577,26 @@ mod tests {
     }
 
     proptest! {
+        #[test]
+        fn both_maker_fee_bounded_between_double_maker_and_double_taker(
+            taker_a in 0.0f64..0.002f64,
+            taker_b in 0.0f64..0.002f64,
+            maker_disc_a in 0.0f64..0.002f64,
+            maker_disc_b in 0.0f64..0.002f64,
+            hold_min in 10.0f64..720.0f64,
+        ) {
+            let maker_a = taker_a - maker_disc_a;
+            let maker_b = taker_b - maker_disc_b;
+            let a = leg(0.0001, 1.0, taker_a, maker_a);
+            let b = leg(0.0004, 1.0, taker_b, maker_b);
+            let ev_both = evaluate_funding_with_caps(&a, &b, MakerFeeRole::BothMaker, hold_min, true, true).unwrap();
+            let ev_taker = evaluate_funding_with_caps(&a, &b, MakerFeeRole::None, hold_min, true, true).unwrap();
+            let dbl_maker_bps = Decimal::from_f64(2.0 * (maker_a + maker_b) * 10_000.0).unwrap();
+            let eps = Decimal::new(1, 6);
+            prop_assert!(ev_both.round_trip_fee_bps + eps >= dbl_maker_bps);
+            prop_assert!(ev_both.round_trip_fee_bps <= ev_taker.round_trip_fee_bps + eps);
+        }
+
         #[test]
         fn gross_spread_is_always_non_negative_and_antisymmetric(
             ra in -0.04f64..0.04f64,

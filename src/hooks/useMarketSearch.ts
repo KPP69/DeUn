@@ -40,6 +40,7 @@ export function useMarketSearch() {
   const lastStreamSigRef = useRef<string>("");
 
   const status = useInvoke(() => api.getCatalogStatus(), []);
+  const refreshStatus = status.refresh;
   const venueStatus: CatalogStatus | null = status.data;
 
   const runSearch = useCallback(
@@ -98,19 +99,19 @@ export function useMarketSearch() {
 
   // Re-run submitted query when venue filter changes or page remounts.
   useEffect(() => {
-    if (!submittedQuery.trim()) {
+    const latestQuery = useDataUiStore.getState().submittedQuery;
+    if (!latestQuery.trim()) {
       void runSearch("", checked, "fresh");
       return;
     }
-    void runSearch(submittedQuery, checked, "fresh");
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [checked]);
+    void runSearch(latestQuery, checked, "fresh");
+  }, [checked, runSearch]);
 
   useEffect(() => {
     let unlisten: (() => void) | undefined;
     let cancelled = false;
     void onCatalogUpdated(() => {
-      status.refresh();
+      refreshStatus();
       const s = useDataUiStore.getState();
       if (s.submittedQuery.trim()) {
         void runSearch(s.submittedQuery, s.checked, "tick");
@@ -125,8 +126,7 @@ export function useMarketSearch() {
       cancelled = true;
       unlisten?.();
     };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [runSearch]);
+  }, [runSearch, refreshStatus]);
 
   // Reconcile WS streams ONLY when the serialized sorted key set actually changes.
   useEffect(() => {
@@ -178,7 +178,7 @@ export function useMarketSearch() {
       const r = await api.refreshMarketCatalog(checked);
       await api.refreshQuotes(checked, true);
       if (r.updatedAt > 0) setCacheUpdatedAt(r.updatedAt);
-      status.refresh();
+      refreshStatus();
       const { submittedQuery: latestQuery, checked: latestChecked } =
         useDataUiStore.getState();
       if (latestQuery.trim()) await runSearch(latestQuery, latestChecked, "fresh");
@@ -187,8 +187,7 @@ export function useMarketSearch() {
     } finally {
       setRefreshing(false);
     }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [checked, submittedQuery, runSearch]);
+  }, [checked, runSearch, refreshStatus, setCacheUpdatedAt]);
 
   return {
     query,

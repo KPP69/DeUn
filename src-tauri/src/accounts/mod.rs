@@ -243,31 +243,41 @@ pub fn create_account(
     Ok(AccountView::from(&row))
 }
 
-#[allow(clippy::too_many_arguments)]
+/// Input fields for [`update_account`].
+pub struct AccountUpdateInput<'a> {
+    pub id: &'a str,
+    pub label: &'a str,
+    pub exchange_id: &'a str,
+    pub credentials: Option<Map<String, Value>>,
+    pub maker_fee_pct: Option<f64>,
+    pub taker_fee_pct: Option<f64>,
+}
+
 pub fn update_account(
     db: &DataEngine,
     vault: &VaultStore,
-    id: &str,
-    label: &str,
-    exchange_id: &str,
-    credentials: Option<Map<String, Value>>,
-    maker_fee_pct: Option<f64>,
-    taker_fee_pct: Option<f64>,
+    input: AccountUpdateInput<'_>,
 ) -> Result<AccountView, String> {
-    let mut creds_guard = ZeroizeValueGuard::from_opt_map(credentials);
+    let mut creds_guard = ZeroizeValueGuard::from_opt_map(input.credentials);
     let existing = db
-        .get_account(id)?
+        .get_account(input.id)?
         .ok_or_else(|| "找不到该账户".to_string())?;
     // Exchange lock, enforced on the server side: the requested exchange
     // must match what is already stored, no matter what the caller sends.
-    if exchange_id != existing.exchange_id {
+    if input.exchange_id != existing.exchange_id {
         return Err("已有账户不支持修改交易所，请删除后重新添加".to_string());
     }
-    let label = validate_label(label)?;
-    let maker_fee_pct =
-        validate_fee_pct(maker_fee_pct.unwrap_or(existing.maker_fee_pct), "Maker 费率", true)?;
-    let taker_fee_pct =
-        validate_fee_pct(taker_fee_pct.unwrap_or(existing.taker_fee_pct), "Taker 费率", false)?;
+    let label = validate_label(input.label)?;
+    let maker_fee_pct = validate_fee_pct(
+        input.maker_fee_pct.unwrap_or(existing.maker_fee_pct),
+        "Maker 费率",
+        true,
+    )?;
+    let taker_fee_pct = validate_fee_pct(
+        input.taker_fee_pct.unwrap_or(existing.taker_fee_pct),
+        "Taker 费率",
+        false,
+    )?;
     let now = now_ms();
 
     let replacing = creds_guard
@@ -280,20 +290,26 @@ pub fn update_account(
             .as_object()
             .ok_or_else(|| "凭证不能为空".to_string())?;
         let masked = validate_credentials(&existing.exchange_id, creds_map)?;
-        let mut old_creds_guard = ZeroizeValueGuard::from_opt(vault.get(id));
+        let mut old_creds_guard = ZeroizeValueGuard::from_opt(vault.get(input.id));
         let creds_val = creds_guard
             .take()
             .ok_or_else(|| "凭证不能为空".to_string())?;
         vault
-            .set(id, creds_val)
+            .set(input.id, creds_val)
             .map_err(|e| format!("保存凭证失败：{e}"))?;
-        if let Err(e) =
-            db.update_account_meta(id, &label, &masked, true, maker_fee_pct, taker_fee_pct, now)
-        {
+        if let Err(e) = db.update_account_meta(crate::store::accounts::AccountMetaUpdate {
+            id: input.id,
+            label: &label,
+            masked_identifier: &masked,
+            credential_configured: true,
+            maker_fee_pct,
+            taker_fee_pct,
+            updated_at: now,
+        }) {
             // Roll the vault back to the previous credentials.
             let rollback = match old_creds_guard.take() {
-                Some(old) => vault.set(id, old),
-                None => vault.remove_and_zeroize(id).map(|_| ()),
+                Some(old) => vault.set(input.id, old),
+                None => vault.remove_and_zeroize(input.id).map(|_| ()),
             };
             return Err(with_rollback_error(e, rollback));
         }
@@ -309,15 +325,15 @@ pub fn update_account(
     } else {
         drop(creds_guard);
         // Empty credential fields mean: keep the stored credentials as-is.
-        db.update_account_meta(
-            id,
-            &label,
-            &existing.masked_identifier,
-            existing.credential_configured,
+        db.update_account_meta(crate::store::accounts::AccountMetaUpdate {
+            id: input.id,
+            label: &label,
+            masked_identifier: &existing.masked_identifier,
+            credential_configured: existing.credential_configured,
             maker_fee_pct,
             taker_fee_pct,
-            now,
-        )?;
+            updated_at: now,
+        })?;
         let mut view = AccountView::from(&existing);
         view.label = label;
         view.maker_fee_pct = maker_fee_pct;
@@ -411,7 +427,18 @@ mod tests {
     fn exchange_change_is_rejected_by_the_backend() {
         let (db, vault) = setup("lock");
         let view = create_account(&db, &vault, "A", "hyperliquid", hl_creds(), None, None).expect("create");
-        let err = update_account(&db, &vault, &view.id, "A", "lighter", None, None, None)
+        let err = update_account(
+            &db,
+            &vault,
+            AccountUpdateInput {
+                id: &view.id,
+                label: "A",
+                exchange_id: "lighter",
+                credentials: None,
+                maker_fee_pct: None,
+                taker_fee_pct: None,
+            },
+        )
             .expect_err("must reject exchange change");
         assert!(err.contains("不支持修改交易所"));
         // And the stored row is untouched.
@@ -428,7 +455,18 @@ mod tests {
             .as_object()
             .unwrap()
             .clone();
-        update_account(&db, &vault, &view.id, "Renamed", "hyperliquid", Some(empty), Some(0.02), Some(0.05))
+        update_account(
+            &db,
+            &vault,
+            AccountUpdateInput {
+                id: &view.id,
+                label: "Renamed",
+                exchange_id: "hyperliquid",
+                credentials: Some(empty),
+                maker_fee_pct: Some(0.02),
+                taker_fee_pct: Some(0.05),
+            },
+        )
             .expect("update");
         assert_eq!(vault.get(&view.id), before);
         let row = db.get_account(&view.id).unwrap().unwrap();
@@ -444,7 +482,18 @@ mod tests {
             "agent_private_key".to_string(),
             Value::String("0xnewkey".to_string()),
         );
-        update_account(&db, &vault, &view.id, "A", "hyperliquid", Some(new_creds), None, None).expect("update");
+        update_account(
+            &db,
+            &vault,
+            AccountUpdateInput {
+                id: &view.id,
+                label: "A",
+                exchange_id: "hyperliquid",
+                credentials: Some(new_creds),
+                maker_fee_pct: None,
+                taker_fee_pct: None,
+            },
+        ).expect("update");
         let stored = vault.get(&view.id).unwrap();
         assert_eq!(
             stored["agent_private_key"],

@@ -46,13 +46,15 @@ pub async fn disable_all_strategies(state: State<'_, Arc<AppState>>) -> Result<u
         Vec::with_capacity(sorted_ids.len());
     for id in &sorted_ids {
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-        let guard = crate::strategy::runtime::acquire_strategy_round_lock(
+        let guard = crate::strategy::runtime::acquire_strategy_round_lock_with_barrier(
             id,
             &state.bus,
             "全部停止",
             remaining,
+            Some(&state.runner_shutdown),
         )
-        .await;
+        .await
+        .into_guard();
         guards.push((id.clone(), guard));
     }
     // 3. Concurrently cancel open non-TPSL `strategy:*` orders ONLY for strategies whose
@@ -241,22 +243,34 @@ async fn cancel_and_release_if_needed(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn save_strategy_inner(
-    db: &crate::data_engine::DataEngine,
-    exec: &crate::execution::ExecDeps,
-    open_rounds: &std::sync::Arc<
+struct SaveStrategyDeps<'a> {
+    db: &'a crate::data_engine::DataEngine,
+    exec: &'a crate::execution::ExecDeps,
+    open_rounds: &'a std::sync::Arc<
         std::sync::Mutex<std::collections::HashMap<String, crate::strategy::runtime::OpenRound>>,
     >,
-    dust_exempt: &std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, (String, f64)>>>,
-    dust_bump_tried: &std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, String>>>,
-    dust_bump_tried_qty: &std::sync::Arc<
+    dust_exempt: &'a std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, (String, f64)>>>,
+    dust_bump_tried: &'a std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, String>>>,
+    dust_bump_tried_qty: &'a std::sync::Arc<
         std::sync::Mutex<std::collections::HashMap<String, (String, f64)>>,
     >,
-    auto_pools: &std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, Vec<String>>>>,
+    auto_pools: &'a std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, Vec<String>>>>,
+}
+
+async fn save_strategy_inner(
+    deps: SaveStrategyDeps<'_>,
     input: SaveStrategyInput,
     lock_timeout: std::time::Duration,
 ) -> Result<SaveStrategyResult, String> {
+    let SaveStrategyDeps {
+        db,
+        exec,
+        open_rounds,
+        dust_exempt,
+        dust_bump_tried,
+        dust_bump_tried_qty,
+        auto_pools,
+    } = deps;
 
     let edit_id = input
         .id
@@ -319,13 +333,15 @@ pub async fn save_strategy(
 ) -> Result<SaveStrategyResult, String> {
     let exec = super::exec_deps(&state);
     save_strategy_inner(
-        &state.db,
-        &exec,
-        &state.open_rounds,
-        &state.dust_exempt,
-        &state.dust_bump_tried,
-        &state.dust_bump_tried_qty,
-        &state.auto_pools,
+        SaveStrategyDeps {
+            db: &state.db,
+            exec: &exec,
+            open_rounds: &state.open_rounds,
+            dust_exempt: &state.dust_exempt,
+            dust_bump_tried: &state.dust_bump_tried,
+            dust_bump_tried_qty: &state.dust_bump_tried_qty,
+            auto_pools: &state.auto_pools,
+        },
         input,
         std::time::Duration::from_secs(3),
     )
@@ -371,13 +387,15 @@ pub async fn set_strategy_enabled(
 ) -> Result<StrategyInstance, String> {
     let (inst, control_epoch) = set_strategy_enabled_atomic(&state.db, &id, enabled)?;
     if !enabled {
-        let guard = crate::strategy::runtime::acquire_strategy_round_lock(
+        let guard = crate::strategy::runtime::acquire_strategy_round_lock_with_barrier(
             &id,
             &state.bus,
             "停用策略",
             std::time::Duration::from_secs(3),
+            Some(&state.runner_shutdown),
         )
-        .await;
+        .await
+        .into_guard();
         if !is_strategy_still_disabled(&state.db, &id, control_epoch) {
             drop(guard);
             return Ok(inst);
@@ -925,14 +943,18 @@ pub async fn analyze_rotation_signals(
             &inst.leg_b.account_id,
         );
         Ok(crate::strategy::rotation::analyze_rotation_signals(
-            &state.catalog,
-            &state.bus,
-            &inst.leg_a.exchange_id,
-            &inst.leg_b.exchange_id,
-            &params,
-            fees_a,
-            fees_b,
-            crate::core::util::now_ms(),
+            &crate::strategy::rotation::signal::RotationSignalCtx {
+                catalog: &state.catalog,
+                bus: &state.bus,
+                streams: None,
+                exchange_a: &inst.leg_a.exchange_id,
+                exchange_b: &inst.leg_b.exchange_id,
+                params: &params,
+                fees_a,
+                fees_b,
+                now_ms: crate::core::util::now_ms(),
+                pin_symbol: None,
+            },
         ))
     })
     .await
@@ -1030,6 +1052,35 @@ mod lock_concurrency_tests {
         assert!(!remove_strategy_round_lock(&id));
         drop(_inflight);
         assert!(remove_strategy_round_lock(&id));
+    }
+
+    #[tokio::test]
+    async fn round_lock_with_barrier_returns_shutting_down_immediately() {
+        let id = format!("test-lock-barrier-{}", uuid::Uuid::new_v4());
+        let bus = EventBus::default();
+        let lock = strategy_round_lock(&id);
+        let _inflight = lock.lock_owned().await;
+        let barrier = crate::core::types::ShutdownBarrier::new();
+        let b2 = Arc::clone(&barrier);
+        let start = std::time::Instant::now();
+        let task = tokio::spawn(async move {
+            crate::strategy::runtime::acquire_strategy_round_lock_with_barrier(
+                &id,
+                &bus,
+                "停用策略",
+                Duration::from_secs(10),
+                Some(&b2),
+            )
+            .await
+        });
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        barrier.request_stop();
+        let outcome = task.await.expect("join");
+        assert!(matches!(
+            outcome,
+            crate::strategy::runtime::RoundLockOutcome::ShuttingDown
+        ));
+        assert!(start.elapsed() < Duration::from_secs(1));
     }
 
     #[tokio::test]
@@ -1349,13 +1400,15 @@ mod lock_concurrency_tests {
             std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
         let auto_pools = std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
         let err = super::save_strategy_inner(
-            &env.db,
-            &env.exec,
-            &open_rounds,
-            &dust_exempt,
-            &dust_bump_tried,
-            &dust_bump_tried_qty,
-            &auto_pools,
+            super::SaveStrategyDeps {
+                db: &env.db,
+                exec: &env.exec,
+                open_rounds: &open_rounds,
+                dust_exempt: &dust_exempt,
+                dust_bump_tried: &dust_bump_tried,
+                dust_bump_tried_qty: &dust_bump_tried_qty,
+                auto_pools: &auto_pools,
+            },
             input,
             Duration::from_millis(20),
         )

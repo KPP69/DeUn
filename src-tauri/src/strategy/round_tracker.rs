@@ -62,18 +62,17 @@ impl OpenRound {
 
     /// Settle remaining open leg(s) of this round on manual close, keeping all
     /// remaining-quantity, PnL, exit-fee, and notional invariants inside `OpenRound`.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn settle_manual_close(
-        &self,
-        open_a: bool,
-        open_b: bool,
-        exit_px_a: f64,
-        exit_px_b: f64,
-        fee_rate_a: f64,
-        fee_rate_b: f64,
-        fallback_notional: f64,
-        now: i64,
-    ) -> SettledManualClose {
+    pub(crate) fn settle_manual_close(&self, input: ManualCloseInput) -> SettledManualClose {
+        let ManualCloseInput {
+            open_a,
+            open_b,
+            exit_px_a,
+            exit_px_b,
+            fee_rate_a,
+            fee_rate_b,
+            fallback_notional,
+            now,
+        } = input;
         let qty_a = if open_a { self.rem_qty_a() } else { 0.0 };
         let qty_b = if open_b { self.rem_qty_b() } else { 0.0 };
         let px_a = if exit_px_a > 0.0 {
@@ -259,46 +258,42 @@ pub(crate) enum ClosedLeg {
     LegB,
 }
 
-#[allow(clippy::too_many_arguments)]
+pub(crate) struct ManualCloseInput {
+    pub(crate) open_a: bool,
+    pub(crate) open_b: bool,
+    pub(crate) exit_px_a: f64,
+    pub(crate) exit_px_b: f64,
+    pub(crate) fee_rate_a: f64,
+    pub(crate) fee_rate_b: f64,
+    pub(crate) fallback_notional: f64,
+    pub(crate) now: i64,
+}
+
+pub(crate) struct RoundCloseInput<'a> {
+    pub(crate) closed_qty: Option<f64>,
+    pub(crate) exit_px_a: f64,
+    pub(crate) exit_px_b: f64,
+    pub(crate) close_reason: &'a str,
+    pub(crate) now: i64,
+    pub(crate) pre_live_a: Option<&'a AccountLive>,
+    pub(crate) pre_live_b: Option<&'a AccountLive>,
+}
+
 pub(crate) fn record_round_close(
     deps: &RunnerDeps,
     inst: &StrategyInstance,
-    closed_qty: Option<f64>,
-    exit_px_a: f64,
-    exit_px_b: f64,
-    close_reason: &str,
-    now: i64,
-    pre_live_a: Option<&AccountLive>,
-    pre_live_b: Option<&AccountLive>,
+    input: &RoundCloseInput<'_>,
 ) {
-    record_round_close_inner(
-        deps,
-        inst,
-        closed_qty,
-        exit_px_a,
-        exit_px_b,
-        close_reason,
-        now,
-        pre_live_a,
-        pre_live_b,
-        false,
-        ClosedLeg::Both,
-    );
+    record_round_close_inner(deps, inst, input, false, ClosedLeg::Both);
 }
 
 /// Settle any remaining paired and/or single-leg open-round residual when both
 /// exchange legs are confirmed flat externally, guaranteeing removal of
 /// `open_rounds[&inst.id]` without dropping remaining PnL or fees.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn record_round_external_flat(
     deps: &RunnerDeps,
     inst: &StrategyInstance,
-    exit_px_a: f64,
-    exit_px_b: f64,
-    close_reason: &str,
-    now: i64,
-    pre_live_a: Option<&AccountLive>,
-    pre_live_b: Option<&AccountLive>,
+    input: &RoundCloseInput<'_>,
 ) {
     let rem = deps
         .open_rounds
@@ -309,20 +304,12 @@ pub(crate) fn record_round_external_flat(
     let Some((qa, qb)) = rem else {
         return;
     };
+    let full = RoundCloseInput {
+        closed_qty: None,
+        ..*input
+    };
     if qa > 1e-9 && qb > 1e-9 {
-        record_round_close_inner(
-            deps,
-            inst,
-            None,
-            exit_px_a,
-            exit_px_b,
-            close_reason,
-            now,
-            pre_live_a,
-            pre_live_b,
-            false,
-            ClosedLeg::Both,
-        );
+        record_round_close_inner(deps, inst, &full, false, ClosedLeg::Both);
     }
     let rem_after = deps
         .open_rounds
@@ -332,97 +319,43 @@ pub(crate) fn record_round_external_flat(
         .map(|r| (r.rem_qty_a(), r.rem_qty_b()));
     match rem_after {
         Some((ra, rb)) if ra > 1e-9 && rb <= 1e-9 => {
-            record_round_close_inner(
-                deps,
-                inst,
-                None,
-                exit_px_a,
-                exit_px_b,
-                close_reason,
-                now,
-                pre_live_a,
-                pre_live_b,
-                false,
-                ClosedLeg::LegA,
-            );
+            record_round_close_inner(deps, inst, &full, false, ClosedLeg::LegA);
         }
         Some((ra, rb)) if rb > 1e-9 && ra <= 1e-9 => {
-            record_round_close_inner(
-                deps,
-                inst,
-                None,
-                exit_px_a,
-                exit_px_b,
-                close_reason,
-                now,
-                pre_live_a,
-                pre_live_b,
-                false,
-                ClosedLeg::LegB,
-            );
+            record_round_close_inner(deps, inst, &full, false, ClosedLeg::LegB);
         }
         Some((ra, rb)) if ra <= 1e-9 && rb <= 1e-9 => {
-            record_round_close_inner(
-                deps,
-                inst,
-                None,
-                exit_px_a,
-                exit_px_b,
-                close_reason,
-                now,
-                pre_live_a,
-                pre_live_b,
-                false,
-                ClosedLeg::Both,
-            );
+            record_round_close_inner(deps, inst, &full, false, ClosedLeg::Both);
         }
         _ => {}
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn record_round_close_leg(
     deps: &RunnerDeps,
     inst: &StrategyInstance,
-    closed_qty: Option<f64>,
-    exit_px_a: f64,
-    exit_px_b: f64,
-    close_reason: &str,
-    now: i64,
-    pre_live_a: Option<&AccountLive>,
-    pre_live_b: Option<&AccountLive>,
+    input: &RoundCloseInput<'_>,
     closed_leg: ClosedLeg,
 ) {
-    record_round_close_inner(
-        deps,
-        inst,
-        closed_qty,
-        exit_px_a,
-        exit_px_b,
-        close_reason,
-        now,
-        pre_live_a,
-        pre_live_b,
-        false,
-        closed_leg,
-    );
+    record_round_close_inner(deps, inst, input, false, closed_leg);
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn record_round_close_same_direction(
     deps: &RunnerDeps,
     inst: &StrategyInstance,
-    closed_qty: Option<f64>,
-    exit_px_a: f64,
-    exit_px_b: f64,
-    close_reason: &str,
-    now: i64,
-    pre_live_a: Option<&AccountLive>,
-    pre_live_b: Option<&AccountLive>,
+    input: &RoundCloseInput<'_>,
 ) {
-    record_round_close_inner(
-        deps,
-        inst,
+    record_round_close_inner(deps, inst, input, true, ClosedLeg::Both);
+}
+
+fn record_round_close_inner(
+    deps: &RunnerDeps,
+    inst: &StrategyInstance,
+    input: &RoundCloseInput<'_>,
+    same_direction: bool,
+    closed_leg: ClosedLeg,
+) {
+    let RoundCloseInput {
         closed_qty,
         exit_px_a,
         exit_px_b,
@@ -430,25 +363,7 @@ pub(crate) fn record_round_close_same_direction(
         now,
         pre_live_a,
         pre_live_b,
-        true,
-        ClosedLeg::Both,
-    );
-}
-
-#[allow(clippy::too_many_arguments)]
-fn record_round_close_inner(
-    deps: &RunnerDeps,
-    inst: &StrategyInstance,
-    closed_qty: Option<f64>,
-    exit_px_a: f64,
-    exit_px_b: f64,
-    close_reason: &str,
-    now: i64,
-    pre_live_a: Option<&AccountLive>,
-    pre_live_b: Option<&AccountLive>,
-    same_direction: bool,
-    closed_leg: ClosedLeg,
-) {
+    } = *input;
     let fee_a = inst.params.effective_fee_a() / 10_000.0;
     let fee_b = inst.params.effective_fee_b() / 10_000.0;
     let leg_weight_for = |entry_px_a: f64, entry_px_b: f64| -> f64 {
@@ -899,18 +814,8 @@ mod prop_tests {
             },
         );
         drop(rounds);
-        super::record_round_close_leg(
-            &deps,
-            &inst,
-            None,
-            110.0, // +10 PnL on leg A
-            0.0,
-            "orphan_flatten",
-            2000,
-            None,
-            None,
-            super::ClosedLeg::LegA,
-        );
+        super::record_round_close_leg(&deps, &inst, &super::RoundCloseInput { closed_qty: None, exit_px_a: 110.0, exit_px_b: // +10 PnL on leg A
+            0.0, close_reason: "orphan_flatten", now: 2000, pre_live_a: None, pre_live_b: None }, super::ClosedLeg::LegA);
         let recs = env.db.list_strategy_records(10).unwrap();
         assert_eq!(recs.len(), 1);
         let r = &recs[0];
@@ -951,18 +856,7 @@ mod prop_tests {
         );
         // Close half qty (1.0 of 2.0) on LegA only: slice.entry_fee_usd = 0.2,
         // single-leg close books 0.1, so remaining open_rounds.entry_fee_usd must be 0.4 - 0.1 = 0.3.
-        super::record_round_close_leg(
-            &deps,
-            &inst,
-            Some(1.0),
-            110.0,
-            0.0,
-            "orphan_flatten",
-            2000,
-            None,
-            None,
-            super::ClosedLeg::LegA,
-        );
+        super::record_round_close_leg(&deps, &inst, &super::RoundCloseInput { closed_qty: Some(1.0), exit_px_a: 110.0, exit_px_b: 0.0, close_reason: "orphan_flatten", now: 2000, pre_live_a: None, pre_live_b: None }, super::ClosedLeg::LegA);
         let rounds = deps.open_rounds.lock().unwrap();
         let rem = rounds.get(&inst.id).expect("remaining open round");
         assert!((rem.rem_qty_a() - 1.0).abs() < 1e-9, "got rem_qty_a {}", rem.rem_qty_a());
@@ -1020,36 +914,14 @@ mod prop_tests {
             },
         );
         // Partial close Leg A (0 bps): must book 0.0 entry fee & leave full 0.20 in open_rounds.
-        super::record_round_close_leg(
-            &deps,
-            &inst,
-            Some(1.0),
-            100.0,
-            0.0,
-            "orphan_flatten",
-            2000,
-            None,
-            None,
-            super::ClosedLeg::LegA,
-        );
+        super::record_round_close_leg(&deps, &inst, &super::RoundCloseInput { closed_qty: Some(1.0), exit_px_a: 100.0, exit_px_b: 0.0, close_reason: "orphan_flatten", now: 2000, pre_live_a: None, pre_live_b: None }, super::ClosedLeg::LegA);
         {
             let rounds = deps.open_rounds.lock().unwrap_or_else(|e| e.into_inner());
             let rem = rounds.get(&inst.id).expect("remaining open round");
             assert!((rem.entry_fee_usd - 0.2).abs() < 1e-9);
         }
         // Final close Leg B (10 bps) removing OpenRound: books full remaining 0.20 entry fee (base 0.10 + carry 0.10) + 0.10 exit fee = 0.30.
-        super::record_round_close_leg(
-            &deps,
-            &inst,
-            Some(1.0),
-            0.0,
-            100.0,
-            "orphan_flatten",
-            3000,
-            None,
-            None,
-            super::ClosedLeg::LegB,
-        );
+        super::record_round_close_leg(&deps, &inst, &super::RoundCloseInput { closed_qty: Some(1.0), exit_px_a: 0.0, exit_px_b: 100.0, close_reason: "orphan_flatten", now: 3000, pre_live_a: None, pre_live_b: None }, super::ClosedLeg::LegB);
         let recs = env.db.list_strategy_records(10).unwrap();
         assert_eq!(recs.len(), 2);
         let total_fee: f64 = recs.iter().map(|r| r.fee_usd).sum();
@@ -1087,30 +959,8 @@ mod prop_tests {
                     qty_b: Some(1.0),
                 },
             );
-            super::record_round_close_leg(
-                &deps,
-                &inst,
-                Some(1.0),
-                0.0,
-                100.0,
-                "orphan_flatten",
-                2000,
-                None,
-                None,
-                super::ClosedLeg::LegB,
-            );
-            super::record_round_close_leg(
-                &deps,
-                &inst,
-                Some(1.0),
-                100.0,
-                0.0,
-                "orphan_flatten",
-                3000,
-                None,
-                None,
-                super::ClosedLeg::LegA,
-            );
+            super::record_round_close_leg(&deps, &inst, &super::RoundCloseInput { closed_qty: Some(1.0), exit_px_a: 0.0, exit_px_b: 100.0, close_reason: "orphan_flatten", now: 2000, pre_live_a: None, pre_live_b: None }, super::ClosedLeg::LegB);
+            super::record_round_close_leg(&deps, &inst, &super::RoundCloseInput { closed_qty: Some(1.0), exit_px_a: 100.0, exit_px_b: 0.0, close_reason: "orphan_flatten", now: 3000, pre_live_a: None, pre_live_b: None }, super::ClosedLeg::LegA);
             let recs = env.db.list_strategy_records(10).unwrap();
             assert_eq!(recs.len(), 2);
             let total_fee: f64 = recs.iter().map(|r| r.fee_usd).sum();
@@ -1149,30 +999,8 @@ mod prop_tests {
                     qty_b: Some(1.0),
                 },
             );
-            super::record_round_close_leg(
-                &deps,
-                &inst,
-                Some(1.0),
-                100.0,
-                0.0,
-                "orphan_flatten",
-                2000,
-                None,
-                None,
-                super::ClosedLeg::LegA,
-            );
-            super::record_round_close_leg(
-                &deps,
-                &inst,
-                Some(1.0),
-                0.0,
-                100.0,
-                "orphan_flatten",
-                3000,
-                None,
-                None,
-                super::ClosedLeg::LegB,
-            );
+            super::record_round_close_leg(&deps, &inst, &super::RoundCloseInput { closed_qty: Some(1.0), exit_px_a: 100.0, exit_px_b: 0.0, close_reason: "orphan_flatten", now: 2000, pre_live_a: None, pre_live_b: None }, super::ClosedLeg::LegA);
+            super::record_round_close_leg(&deps, &inst, &super::RoundCloseInput { closed_qty: Some(1.0), exit_px_a: 0.0, exit_px_b: 100.0, close_reason: "orphan_flatten", now: 3000, pre_live_a: None, pre_live_b: None }, super::ClosedLeg::LegB);
             let recs = env.db.list_strategy_records(10).unwrap();
             assert_eq!(recs.len(), 2);
             let total_fee: f64 = recs.iter().map(|r| r.fee_usd).sum();
@@ -1214,25 +1042,14 @@ mod prop_tests {
                 qty_b: Some(0.6),
             },
         );
-        super::record_round_close(&deps, &inst, None, 105.0, 105.0, "signal_close", 2000, None, None);
+        super::record_round_close(&deps, &inst, &super::RoundCloseInput { closed_qty: None, exit_px_a: 105.0, exit_px_b: 105.0, close_reason: "signal_close", now: 2000, pre_live_a: None, pre_live_b: None });
         assert!(env.db.list_strategy_records(10).unwrap().is_empty());
         // OpenRound for remaining Leg B must remain intact.
         assert!(deps.open_rounds.lock().unwrap().contains_key(&inst.id));
 
         // Case 2: No OpenRound in memory; single-leg close on LegA with exit_px_b = 0.0 still records.
         deps.open_rounds.lock().unwrap().clear();
-        super::record_round_close_leg(
-            &deps,
-            &inst,
-            Some(1.0),
-            110.0,
-            0.0,
-            "signal_close_partial",
-            3000,
-            None,
-            None,
-            super::ClosedLeg::LegA,
-        );
+        super::record_round_close_leg(&deps, &inst, &super::RoundCloseInput { closed_qty: Some(1.0), exit_px_a: 110.0, exit_px_b: 0.0, close_reason: "signal_close_partial", now: 3000, pre_live_a: None, pre_live_b: None }, super::ClosedLeg::LegA);
         let recs = env.db.list_strategy_records(10).unwrap();
         assert_eq!(recs.len(), 1);
         assert!((recs[0].notional_usd - 110.0).abs() < 1e-9);
@@ -1254,20 +1071,9 @@ mod prop_tests {
         super::record_round_open(&deps, &inst, "buy", 1.0, 100.0, 100.0, 1000);
 
         // 1) Matched 0.4 closes on both legs => remaining qty_a = 0.6, qty_b = 0.6.
-        super::record_round_close(&deps, &inst, Some(0.4), 101.0, 99.0, "signal_close", 2000, None, None);
+        super::record_round_close(&deps, &inst, &super::RoundCloseInput { closed_qty: Some(0.4), exit_px_a: 101.0, exit_px_b: 99.0, close_reason: "signal_close", now: 2000, pre_live_a: None, pre_live_b: None });
         // 2) LegA closes remaining 0.6 (LegB rescue failed, still open 0.6).
-        super::record_round_close_leg(
-            &deps,
-            &inst,
-            Some(0.6),
-            101.0,
-            0.0,
-            "signal_close_partial",
-            2001,
-            None,
-            None,
-            super::ClosedLeg::LegA,
-        );
+        super::record_round_close_leg(&deps, &inst, &super::RoundCloseInput { closed_qty: Some(0.6), exit_px_a: 101.0, exit_px_b: 0.0, close_reason: "signal_close_partial", now: 2001, pre_live_a: None, pre_live_b: None }, super::ClosedLeg::LegA);
         {
             let rounds = deps.open_rounds.lock().unwrap_or_else(|e| e.into_inner());
             let open = rounds.get(&inst.id).expect("OpenRound must survive for unclosed LegB");
@@ -1276,18 +1082,7 @@ mod prop_tests {
             assert!((open.entry_fee_usd - 0.6 * 100.0 * 0.0002).abs() < 1e-9);
         }
         // 3) Later orphan flatten closes LegB's remaining 0.6.
-        super::record_round_close_leg(
-            &deps,
-            &inst,
-            Some(0.6),
-            0.0,
-            99.0,
-            "orphan_flatten",
-            3000,
-            None,
-            None,
-            super::ClosedLeg::LegB,
-        );
+        super::record_round_close_leg(&deps, &inst, &super::RoundCloseInput { closed_qty: Some(0.6), exit_px_a: 0.0, exit_px_b: 99.0, close_reason: "orphan_flatten", now: 3000, pre_live_a: None, pre_live_b: None }, super::ClosedLeg::LegB);
         assert!(
             deps.open_rounds.lock().unwrap_or_else(|e| e.into_inner()).get(&inst.id).is_none(),
             "OpenRound must be removed once both legs are exhausted"
@@ -1334,22 +1129,11 @@ mod prop_tests {
                 qty_b: Some(1.0),
             },
         );
-        super::record_round_close(&deps, &inst, Some(0.4), 101.0, 99.0, "signal_close", 2000, None, None);
-        super::record_round_close_leg(
-            &deps,
-            &inst,
-            Some(0.6),
-            102.0,
-            100.0,
-            "signal_close",
-            2500,
-            None,
-            None,
-            super::ClosedLeg::LegA,
-        );
+        super::record_round_close(&deps, &inst, &super::RoundCloseInput { closed_qty: Some(0.4), exit_px_a: 101.0, exit_px_b: 99.0, close_reason: "signal_close", now: 2000, pre_live_a: None, pre_live_b: None });
+        super::record_round_close_leg(&deps, &inst, &super::RoundCloseInput { closed_qty: Some(0.6), exit_px_a: 102.0, exit_px_b: 100.0, close_reason: "signal_close", now: 2500, pre_live_a: None, pre_live_b: None }, super::ClosedLeg::LegA);
         assert!(deps.open_rounds.lock().unwrap().contains_key(&inst.id));
 
-        super::record_round_external_flat(&deps, &inst, 100.0, 95.0, "external_flat", 3000, None, None);
+        super::record_round_external_flat(&deps, &inst, &super::RoundCloseInput { closed_qty: None, exit_px_a: 100.0, exit_px_b: 95.0, close_reason: "external_flat", now: 3000, pre_live_a: None, pre_live_b: None });
         assert!(
             !deps.open_rounds.lock().unwrap().contains_key(&inst.id),
             "open_rounds entry must be removed after confirmed external flat"
@@ -1383,7 +1167,16 @@ mod prop_tests {
             qty_b: Some(0.6),
         };
         // Only LegB remains open (short 0.6 @ 100, exited @ 95 => gross PnL = +3.0).
-        let settled = open.settle_manual_close(false, true, 0.0, 95.0, 0.0005, 0.0002, 50.0, 2000);
+        let settled = open.settle_manual_close(super::ManualCloseInput {
+            open_a: false,
+            open_b: true,
+            exit_px_a: 0.0,
+            exit_px_b: 95.0,
+            fee_rate_a: 0.0005,
+            fee_rate_b: 0.0002,
+            fallback_notional: 50.0,
+            now: 2000,
+        });
         assert_eq!(settled.opened_at, 1000);
         assert_eq!(settled.symbol, "BTC");
         assert!((settled.notional_usd - 60.0).abs() < 1e-9);

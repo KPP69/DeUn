@@ -1037,16 +1037,11 @@ mod tests {
         let sk = "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728";
         let signer = Arc::new(LighterSigner::new(304, 4, 10, sk.to_string()).expect("signer"));
         let adapter = LighterAdapter::new(
-            "lighter",
+            crate::venues::common::VenueBase::new("lighter", "acc-lighter-1".into(), bus, live, orders.clone(), reconcile),
             LighterNetwork::Mainnet,
             10,
             4,
             signer,
-            "acc-lighter-1".into(),
-            bus,
-            live,
-            orders.clone(),
-            reconcile,
         );
         adapter.running.store(true, std::sync::atomic::Ordering::SeqCst);
 
@@ -1207,16 +1202,11 @@ mod tests {
         let sk = "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728";
         let signer = Arc::new(LighterSigner::new(304, 3, 1, sk.to_string()).expect("signer"));
         let adapter = LighterAdapter::new(
-            "lighter",
+            crate::venues::common::VenueBase::new("lighter", "acc-lighter-stats".into(), EventBus::new(16), live.clone(), orders, reconcile.clone()),
             LighterNetwork::Mainnet,
             1,
             3,
             signer,
-            "acc-lighter-stats".into(),
-            EventBus::new(16),
-            live.clone(),
-            orders,
-            reconcile.clone(),
         );
 
         // Seed `live` with a fresh fill-derived position while `snapshot.positions` is empty.
@@ -1342,16 +1332,11 @@ mod tests {
         let sk = "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728";
         let signer = Arc::new(LighterSigner::new(304, 4, 42, sk.to_string()).expect("signer"));
         let adapter = LighterAdapter::new(
-            "lighter",
+            crate::venues::common::VenueBase::new("lighter", "acc-lighter-trade".into(), EventBus::new(16), Arc::new(RwLock::new(HashMap::new())), orders.clone(), Arc::new(ReconcileState::new())),
             LighterNetwork::Mainnet,
             42,
             4,
             signer,
-            "acc-lighter-trade".into(),
-            EventBus::new(16),
-            Arc::new(RwLock::new(HashMap::new())),
-            orders.clone(),
-            Arc::new(ReconcileState::new()),
         );
         adapter.running.store(true, std::sync::atomic::Ordering::SeqCst);
 
@@ -1471,17 +1456,12 @@ mod tests {
                 LighterSigner::new(304, 4, account_index as i64, sk.to_string()).expect("signer"),
             );
             LighterAdapter::new(
-                "lighter",
-                LighterNetwork::Mainnet,
-                account_index,
-                4,
-                signer,
-                account_id.into(),
-                EventBus::new(16),
-                Arc::new(RwLock::new(HashMap::new())),
-                orders.clone(),
-                Arc::new(ReconcileState::new()),
-            )
+            crate::venues::common::VenueBase::new("lighter", account_id.into(), EventBus::new(16), Arc::new(RwLock::new(HashMap::new())), orders.clone(), Arc::new(ReconcileState::new())),
+            LighterNetwork::Mainnet,
+            account_index,
+            4,
+            signer,
+        )
         };
         let acc_a = make_adapter("acc-a", 101);
         let acc_b = make_adapter("acc-b", 202);
@@ -1607,16 +1587,11 @@ mod tests {
         let signer = Arc::new(LighterSigner::new(304, 4, 99, sk).expect("signer"));
         let reconcile = Arc::new(ReconcileState::new());
         let adapter = LighterAdapter::new(
-            "lighter",
+            crate::venues::common::VenueBase::new("lighter", "acc-corrupt-snap".to_string(), EventBus::new(16), Arc::new(RwLock::new(HashMap::new())), Arc::new(OrderStore::new()), reconcile.clone()),
             LighterNetwork::Mainnet,
             99,
             4,
             signer,
-            "acc-corrupt-snap".to_string(),
-            EventBus::new(16),
-            Arc::new(RwLock::new(HashMap::new())),
-            Arc::new(OrderStore::new()),
-            reconcile.clone(),
         );
         adapter
             .running
@@ -1750,16 +1725,11 @@ mod tests {
         let sk = "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728";
         let signer = Arc::new(LighterSigner::new(304, 4, 10, sk.to_string()).expect("signer"));
         let adapter = LighterAdapter::new(
-            "lighter",
+            crate::venues::common::VenueBase::new("lighter", "acc-lighter-map-key".into(), EventBus::new(16), Arc::new(RwLock::new(HashMap::new())), Arc::new(OrderStore::new()), Arc::new(ReconcileState::new())),
             LighterNetwork::Mainnet,
             10,
             4,
             signer,
-            "acc-lighter-map-key".into(),
-            EventBus::new(16),
-            Arc::new(RwLock::new(HashMap::new())),
-            Arc::new(OrderStore::new()),
-            Arc::new(ReconcileState::new()),
         );
         adapter.running.store(true, std::sync::atomic::Ordering::SeqCst);
         {
@@ -1799,16 +1769,11 @@ mod tests {
         let sk = "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728";
         let signer = Arc::new(LighterSigner::new(304, 4, 42, sk.to_string()).expect("signer"));
         let adapter = LighterAdapter::new(
-            "lighter",
+            crate::venues::common::VenueBase::new("lighter", "acc-lighter-self-trade".into(), EventBus::new(16), Arc::new(RwLock::new(HashMap::new())), orders.clone(), Arc::new(ReconcileState::new())),
             LighterNetwork::Mainnet,
             42,
             4,
             signer,
-            "acc-lighter-self-trade".into(),
-            EventBus::new(16),
-            Arc::new(RwLock::new(HashMap::new())),
-            orders.clone(),
-            Arc::new(ReconcileState::new()),
         );
         let ask_cloid = "0xaa112233445566778899aabbccddeeff".to_string();
         let bid_cloid = "0xbb112233445566778899aabbccddeeff".to_string();

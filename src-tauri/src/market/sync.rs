@@ -11,7 +11,6 @@ use std::sync::{Arc, Mutex, RwLock};
 use serde_json::Value;
 
 use crate::reconcile::ReconcileState;
-use crate::bus::EventBus;
 use crate::core::types::{AccountLive, LivePosition};
 use crate::store::accounts::AccountRow;
 use crate::venues::ExchangeAdapter;
@@ -347,36 +346,18 @@ pub(crate) fn valid_address(credentials: &Value, key: &str, label: &str) -> Resu
 
 /// Build an exchange adapter for one stored account via the venue registry:
 /// an unknown id returns "未知交易所", never a silent fallback.
-#[allow(clippy::too_many_arguments)]
 pub fn build_adapter(
     row: &AccountRow,
     credentials: &Value,
-    bus: EventBus,
-    live: Arc<RwLock<HashMap<String, AccountLive>>>,
-    reconcile: Arc<ReconcileState>,
-    orders: Arc<crate::store::orders::OrderStore>,
-    sync: Arc<SyncManager>,
-    catalog: Arc<crate::market::catalog::MarketCatalog>,
+    ctx: &crate::venues::VenueCtx,
 ) -> Result<Arc<dyn ExchangeAdapter>, String> {
-    let account_id = row.id.clone();
     let Some(v) = crate::venues::all()
         .iter()
         .find(|v| v.id() == row.exchange_id.as_str())
     else {
         return Err(format!("未知交易所：{}", row.exchange_id));
     };
-    v.build(
-        credentials,
-        &crate::venues::VenueCtx {
-            account_id: account_id.clone(),
-            bus: bus.clone(),
-            live: Arc::clone(&live),
-            reconcile: Arc::clone(&reconcile),
-            orders,
-            sync,
-            catalog,
-        },
-    )
+    v.build(credentials, ctx)
 }
 
 #[cfg(test)]

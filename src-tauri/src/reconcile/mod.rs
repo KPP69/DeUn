@@ -223,33 +223,39 @@ pub async fn query_order_latest(
     }
 }
 
+/// Cumulative fill delta payload for [`apply_cum_fill_deduped`].
+pub struct CumFillApply<'a> {
+    pub account_id: &'a str,
+    pub order_key: &'a str,
+    pub symbol: &'a str,
+    pub side: &'a str,
+    pub cum_qty: f64,
+    pub fill_price: f64,
+    pub fill_ts: Instant,
+}
+
 /// Single deduped fill-accounting entry point: applies only positive fill deltas
 /// to `SyncManager` and publishes the updated `AccountLive`.
-#[allow(clippy::too_many_arguments)]
 pub fn apply_cum_fill_deduped(
     orders: &OrderStore,
     sync: Option<&SyncManager>,
     bus: &EventBus,
-    account_id: &str,
-    order_key: &str,
-    symbol: &str,
-    side: &str,
-    cum_qty: f64,
-    fill_price: f64,
-    fill_ts: Instant,
+    fill: &CumFillApply<'_>,
 ) {
-    if !cum_qty.is_finite()
-        || cum_qty <= 0.0
-        || !fill_price.is_finite()
-        || fill_price <= 0.0
-        || !matches!(side.to_ascii_lowercase().as_str(), "buy" | "sell")
+    if !fill.cum_qty.is_finite()
+        || fill.cum_qty <= 0.0
+        || !fill.fill_price.is_finite()
+        || fill.fill_price <= 0.0
+        || !matches!(fill.side.to_ascii_lowercase().as_str(), "buy" | "sell")
     {
         return;
     }
-    let delta = orders.note_applied_cum_fill(account_id, order_key, cum_qty);
-    if delta > 0.0 && orders.fill_fresh(account_id, fill_ts) {
+    let delta = orders.note_applied_cum_fill(fill.account_id, fill.order_key, fill.cum_qty);
+    if delta > 0.0 && orders.fill_fresh(fill.account_id, fill.fill_ts) {
         if let Some(sync_mgr) = sync {
-            if let Some(live) = sync_mgr.apply_fill(account_id, symbol, side, delta, fill_price) {
+            if let Some(live) =
+                sync_mgr.apply_fill(fill.account_id, fill.symbol, fill.side, delta, fill.fill_price)
+            {
                 bus.publish(AppEvent::AccountLive(live));
             }
         }
@@ -293,16 +299,25 @@ pub(crate) fn record_synthetic_fill_for(
 /// tries authoritative `query_fills`, falls back to a deterministic synthetic
 /// fill (`local:{order_key}`), applies deduped position delta, and wakes
 /// post-grace REST sync once.
-#[allow(clippy::too_many_arguments)]
+struct FillDeltaDeps<'a> {
+    adapter: &'a dyn ExchangeAdapter,
+    orders: &'a OrderStore,
+    sync: Option<&'a SyncManager>,
+    bus: &'a EventBus,
+}
+
 async fn record_fill_delta_and_wake(
-    adapter: &dyn ExchangeAdapter,
-    orders: &OrderStore,
-    sync: Option<&SyncManager>,
-    bus: &EventBus,
+    deps: &FillDeltaDeps<'_>,
     info: &OrderInfo,
     merged: &OrderInfo,
     query_at: Instant,
 ) -> OrderInfo {
+    let FillDeltaDeps {
+        adapter,
+        orders,
+        sync,
+        bus,
+    } = *deps;
     let mut recorded_real = false;
     let synthetic_cloid = format!("{}:oid:{}", info.account_id, info.order_id);
     let query_key = if !info.order_id.is_empty() && info.client_order_id == synthetic_cloid {
@@ -356,13 +371,15 @@ async fn record_fill_delta_and_wake(
         orders,
         sync,
         bus,
-        &info.account_id,
-        order_key,
-        &info.symbol,
-        fill_side,
-        latest.filled_quantity,
-        fill_px,
-        query_at,
+        &CumFillApply {
+            account_id: &info.account_id,
+            order_key,
+            symbol: &info.symbol,
+            side: fill_side,
+            cum_qty: latest.filled_quantity,
+            fill_price: fill_px,
+            fill_ts: query_at,
+        },
     );
     adapter.wake_sync();
     latest
@@ -573,9 +590,18 @@ async fn reconcile_order_inner_with_unknown_oid(
             let merged = orders.apply_query(&queried);
             let delta = (merged.filled_quantity - prev_filled).max(0.0);
             if delta > 0.0 {
-                let refreshed =
-                    record_fill_delta_and_wake(adapter, orders, sync, bus, info, &merged, query_at)
-                        .await;
+                let refreshed = record_fill_delta_and_wake(
+                    &FillDeltaDeps {
+                        adapter,
+                        orders,
+                        sync,
+                        bus,
+                    },
+                    info,
+                    &merged,
+                    query_at,
+                )
+                .await;
                 if emit_log {
                     log_order_outcome(bus, "[REST]", &refreshed);
                 }
@@ -741,13 +767,15 @@ pub async fn confirm_order_after_submit(
                         orders,
                         sync,
                         bus,
-                        &settled.account_id,
-                        order_key,
-                        &settled.symbol,
-                        &settled.side,
-                        settled.filled_quantity,
-                        fill_px,
-                        submit_anchor,
+                        &CumFillApply {
+                            account_id: &settled.account_id,
+                            order_key,
+                            symbol: &settled.symbol,
+                            side: &settled.side,
+                            cum_qty: settled.filled_quantity,
+                            fill_price: fill_px,
+                            fill_ts: submit_anchor,
+                        },
                     );
                 }
                 adapter.wake_sync();
@@ -886,7 +914,15 @@ pub async fn reconcile_unresolved_for_adapter(
                 let delta = (merged.filled_quantity - prev_filled).max(0.0);
                 let merged = if delta > 0.0 {
                     record_fill_delta_and_wake(
-                        adapter, orders, sync, bus, &record, &merged, query_at,
+                        &FillDeltaDeps {
+                            adapter,
+                            orders,
+                            sync,
+                            bus,
+                        },
+                        &record,
+                        &merged,
+                        query_at,
                     )
                     .await
                 } else {
@@ -999,15 +1035,34 @@ pub async fn sync_open_orders_for_adapter(
 ///   `DEGRADED_ORDERS_EVERY_N_TICKS` (5 ticks ≈ 5s).
 /// - `wake_sync` during 5s post-fill grace: coalesces N fills into 1 post-grace
 ///   authoritative sync with `force = true` (bypasses short shared wallet caches).
-#[allow(clippy::too_many_arguments)]
+///
+/// Shared runtime handles for [`run_account_reconcile_loop`].
+pub struct AccountReconcileLoop<'a> {
+    pub account_id: &'a str,
+    pub poll_interval: Duration,
+    pub running: &'a AtomicBool,
+    pub wake: &'a tokio::sync::Notify,
+    pub stop: &'a tokio::sync::Notify,
+    pub last_poll: &'a Mutex<Option<Instant>>,
+    pub reconcile: &'a ReconcileState,
+}
+
+impl<'a> AccountReconcileLoop<'a> {
+    pub fn from_base(base: &'a crate::venues::common::VenueBase, poll_interval: Duration) -> Self {
+        Self {
+            account_id: &base.account_id,
+            poll_interval,
+            running: &base.running,
+            wake: &base.wake,
+            stop: &base.stop,
+            last_poll: &base.last_poll,
+            reconcile: &base.reconcile,
+        }
+    }
+}
+
 pub async fn run_account_reconcile_loop<FA, FutA, FO, FutO, H>(
-    account_id: &str,
-    poll_interval: Duration,
-    running: &AtomicBool,
-    wake: &tokio::sync::Notify,
-    stop: &tokio::sync::Notify,
-    last_poll: &Mutex<Option<Instant>>,
-    reconcile: &ReconcileState,
+    ctx: AccountReconcileLoop<'_>,
     ws_healthy: H,
     mut poll_account: FA,
     mut sync_orders: FO,
@@ -1018,6 +1073,15 @@ pub async fn run_account_reconcile_loop<FA, FutA, FO, FutO, H>(
     FO: FnMut() -> FutO,
     FutO: std::future::Future<Output = ()>,
 {
+    let AccountReconcileLoop {
+        account_id,
+        poll_interval,
+        running,
+        wake,
+        stop,
+        last_poll,
+        reconcile,
+    } = ctx;
     poll_account(false).await;
     sync_orders().await;
     let mut last_orders_sync = tokio::time::Instant::now();
@@ -1158,13 +1222,15 @@ mod tests {
         let os2 = Arc::clone(&order_syncs);
         let handle = tokio::spawn(async move {
             run_account_reconcile_loop(
-                "acc-1",
-                Duration::from_millis(12),
-                &r2,
-                &w2,
-                &s2,
-                &lp2,
-                &rec2,
+                AccountReconcileLoop {
+                    account_id: "acc-1",
+                    poll_interval: Duration::from_millis(12),
+                    running: &r2,
+                    wake: &w2,
+                    stop: &s2,
+                    last_poll: &lp2,
+                    reconcile: &rec2,
+                },
                 || false, // degraded WS
                 |force| {
                     let lp = Arc::clone(&lp2);
@@ -1220,13 +1286,15 @@ mod tests {
         let f2 = Arc::clone(&flags);
         let handle = tokio::spawn(async move {
             run_account_reconcile_loop(
-                "acc-force",
-                Duration::from_millis(15),
-                &r2,
-                &w2,
-                &s2,
-                &lp2,
-                &rec2,
+                AccountReconcileLoop {
+                    account_id: "acc-force",
+                    poll_interval: Duration::from_millis(15),
+                    running: &r2,
+                    wake: &w2,
+                    stop: &s2,
+                    last_poll: &lp2,
+                    reconcile: &rec2,
+                },
                 || true, // healthy WS
                 |force| {
                     let lp = Arc::clone(&lp2);
@@ -1558,13 +1626,15 @@ mod tests {
 
         let handle = tokio::spawn(async move {
             run_account_reconcile_loop(
-                "acc-coalesce",
-                Duration::from_millis(100),
-                &r2,
-                &w2,
-                &s2,
-                &lp2,
-                &rec2,
+                AccountReconcileLoop {
+                    account_id: "acc-coalesce",
+                    poll_interval: Duration::from_millis(100),
+                    running: &r2,
+                    wake: &w2,
+                    stop: &s2,
+                    last_poll: &lp2,
+                    reconcile: &rec2,
+                },
                 || false, // degraded WS so periodic ticks would normally poll every 100ms
                 |force| {
                     let lp = Arc::clone(&lp2);
@@ -1779,13 +1849,15 @@ mod tests {
         let os2 = Arc::clone(&order_syncs);
         let handle = tokio::spawn(async move {
             run_account_reconcile_loop(
-                "acc-healthy-fail",
-                Duration::from_secs(1),
-                &r2,
-                &w2,
-                &s2,
-                &lp2,
-                &rec2,
+                AccountReconcileLoop {
+                    account_id: "acc-healthy-fail",
+                    poll_interval: Duration::from_secs(1),
+                    running: &r2,
+                    wake: &w2,
+                    stop: &s2,
+                    last_poll: &lp2,
+                    reconcile: &rec2,
+                },
                 || true, // healthy WS
                 |_force| async {
                     // Simulate failed poll_account: last_poll remains None.
@@ -1886,10 +1958,12 @@ mod tests {
         orders.insert(synth_info.clone());
 
         record_fill_delta_and_wake(
-            &adapter,
-            &orders,
-            None,
-            &bus,
+            &FillDeltaDeps {
+                adapter: &adapter,
+                orders: &orders,
+                sync: None,
+                bus: &bus,
+            },
             &synth_info,
             &synth_info,
             Instant::now(),
@@ -1913,10 +1987,12 @@ mod tests {
         let mut with_avg = synth_info;
         with_avg.average_fill_price = Some(94_100.5);
         record_fill_delta_and_wake(
-            &adapter,
-            &orders,
-            None,
-            &bus,
+            &FillDeltaDeps {
+                adapter: &adapter,
+                orders: &orders,
+                sync: None,
+                bus: &bus,
+            },
             &with_avg,
             &with_avg,
             Instant::now(),
@@ -2179,13 +2255,15 @@ mod tests {
             &orders,
             Some(&sync),
             &bus,
-            "acc-wm",
-            "oid-wm-1",
-            "BTC",
-            "buy",
-            1.5,
-            0.0,
-            now,
+            &CumFillApply {
+                account_id: "acc-wm",
+                order_key: "oid-wm-1",
+                symbol: "BTC",
+                side: "buy",
+                cum_qty: 1.5,
+                fill_price: 0.0,
+                fill_ts: now,
+            },
         );
         assert!(
             sync.get_live("acc-wm")
@@ -2198,26 +2276,30 @@ mod tests {
             &orders,
             Some(&sync),
             &bus,
-            "acc-wm",
-            "oid-wm-1",
-            "BTC",
-            "unknown",
-            1.5,
-            100.0,
-            now,
+            &CumFillApply {
+                account_id: "acc-wm",
+                order_key: "oid-wm-1",
+                symbol: "BTC",
+                side: "unknown",
+                cum_qty: 1.5,
+                fill_price: 100.0,
+                fill_ts: now,
+            },
         );
         // Now the real fill price arrives for the same cum_qty -> must apply full 1.5 delta.
         apply_cum_fill_deduped(
             &orders,
             Some(&sync),
             &bus,
-            "acc-wm",
-            "oid-wm-1",
-            "BTC",
-            "buy",
-            1.5,
-            100.0,
-            now,
+            &CumFillApply {
+                account_id: "acc-wm",
+                order_key: "oid-wm-1",
+                symbol: "BTC",
+                side: "buy",
+                cum_qty: 1.5,
+                fill_price: 100.0,
+                fill_ts: now,
+            },
         );
         let live = sync.get_live("acc-wm").expect("live account");
         assert_eq!(live.positions.len(), 1);

@@ -23,6 +23,17 @@ pub struct AccountRow {
     pub taker_fee_pct: f64,
 }
 
+/// Fields written by [`DataEngine::update_account_meta`].
+pub struct AccountMetaUpdate<'a> {
+    pub id: &'a str,
+    pub label: &'a str,
+    pub masked_identifier: &'a str,
+    pub credential_configured: bool,
+    pub maker_fee_pct: f64,
+    pub taker_fee_pct: f64,
+    pub updated_at: i64,
+}
+
 impl DataEngine {
     pub(crate) fn invalidate_account_fees_cache(&self) {
         let mut guard = crate::core::util::lock_recover(&self.account_fees_cache);
@@ -121,29 +132,19 @@ impl DataEngine {
         Ok(out)
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub fn update_account_meta(
-        &self,
-        id: &str,
-        label: &str,
-        masked_identifier: &str,
-        credential_configured: bool,
-        maker_fee_pct: f64,
-        taker_fee_pct: f64,
-        updated_at: i64,
-    ) -> Result<(), String> {
+    pub fn update_account_meta(&self, u: AccountMetaUpdate<'_>) -> Result<(), String> {
         let conn = self.lock();
         let changed = conn
             .execute(
                 "UPDATE accounts SET label = ?2, masked_identifier = ?3, credential_configured = ?4, maker_fee_pct = ?5, taker_fee_pct = ?6, updated_at = ?7 WHERE id = ?1",
                 params![
-                    id,
-                    label,
-                    masked_identifier,
-                    credential_configured as i64,
-                    maker_fee_pct,
-                    taker_fee_pct,
-                    updated_at
+                    u.id,
+                    u.label,
+                    u.masked_identifier,
+                    u.credential_configured as i64,
+                    u.maker_fee_pct,
+                    u.taker_fee_pct,
+                    u.updated_at
                 ],
             )
             .map_err(|e| format!("更新账户失败：{e}"))?;
@@ -227,7 +228,15 @@ mod tests {
         // Simulate a stale read that fetched old fees before a concurrent update
         // invalidated the cache and bumped the epoch.
         let first = db.cached_account_fees_with_hook("acc-1", || {
-            db.update_account_meta("acc-1", "Primary", "0x1234", true, 0.02, 0.08, 2)
+            db.update_account_meta(AccountMetaUpdate {
+                id: "acc-1",
+                label: "Primary",
+                masked_identifier: "0x1234",
+                credential_configured: true,
+                maker_fee_pct: 0.02,
+                taker_fee_pct: 0.08,
+                updated_at: 2,
+            })
                 .expect("update account meta");
         });
         assert_eq!(first, Some((0.01, 0.05)));

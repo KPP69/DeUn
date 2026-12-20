@@ -26,6 +26,57 @@ pub const TAKE_PROFIT_MIN_HOLD_SEC: i64 = 120;
 /// Pause duration (minutes) when a venue returns a trading price-bound error.
 pub const TRADING_BOUND_PAUSE_MINUTES: i64 = 30;
 
+/// Multiplier for Funding-Cliff early profit-taking bypass before settlement.
+pub const FUNDING_CLIFF_CAPTURE_MULT: f64 = 1.2;
+
+/// Inputs for [`should_defer_for_settlement`].
+#[derive(Clone, Copy, Debug)]
+pub struct SettlementDeferInput {
+    pub now_ms: i64,
+    pub recv_next_funding_ms: Option<i64>,
+    pub pay_next_funding_ms: Option<i64>,
+    pub held_sec: i64,
+    pub real_net_pnl_usd: f64,
+    pub net_gain_bps: f64,
+    pub next_settlement_carry_bps: Option<f64>,
+}
+
+/// True when a non-urgent exit should be deferred until the upcoming receiving
+/// funding settlement (within [`SETTLEMENT_DEFER_WINDOW_MS`]).
+///
+/// Never defers when:
+/// - The paying leg settles strictly before the receiving leg (split-clock guard).
+/// - Position has been held `>= TAKE_PROFIT_MIN_HOLD_SEC` with `real_net_pnl_usd >= 0`
+///   and `net_gain_bps >= 1.2 * next_settlement_carry_bps` (funding-cliff capture).
+pub fn should_defer_for_settlement(input: &SettlementDeferInput) -> bool {
+    let Some(recv_ms) = input.recv_next_funding_ms else {
+        return false;
+    };
+    if recv_ms <= input.now_ms || (recv_ms - input.now_ms) > SETTLEMENT_DEFER_WINDOW_MS {
+        return false;
+    }
+    if let Some(pay_ms) = input.pay_next_funding_ms {
+        if pay_ms > input.now_ms && pay_ms < recv_ms {
+            return false;
+        }
+    }
+    if input.held_sec >= TAKE_PROFIT_MIN_HOLD_SEC
+        && input.real_net_pnl_usd.is_finite()
+        && input.real_net_pnl_usd >= 0.0
+    {
+        if let Some(carry_bps) = input.next_settlement_carry_bps {
+            if carry_bps.is_finite()
+                && carry_bps > 0.0
+                && input.net_gain_bps.is_finite()
+                && input.net_gain_bps >= FUNDING_CLIFF_CAPTURE_MULT * carry_bps
+            {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 /// Window before the next funding settlement during which non-urgent closes are deferred
 /// while the held position has positive carry (`5` minutes).
 pub const SETTLEMENT_DEFER_WINDOW_MS: i64 = 5 * 60_000;
@@ -216,6 +267,10 @@ pub struct ObservedLegs {
     /// When `Some`, triggers non-urgent `omega_elastic_tp` once `held_sec >= 120` and
     /// `(unrealized_pnl_usd + accrued_funding_usd) / notional * 10_000 >= elastic_tp_bps`.
     pub elastic_tp_bps: Option<f64>,
+    /// Next funding settlement timestamp (epoch ms) of the paying leg, if known.
+    pub pay_next_funding_ms: Option<i64>,
+    /// Expected single-settlement net carry (bps) at the next receiving settlement.
+    pub next_settlement_carry_bps: Option<f64>,
 }
 
 impl ObservedLegs {
@@ -575,23 +630,38 @@ pub fn step(
                 }
             }
 
-            // 4. Settlement-aware defer for positive carry within 5m of next funding settlement.
+            // 4. Real net PnL including accrued funding and round-trip execution cost.
+            let notional = legs.qty_a.abs() * legs.mark_px;
+            let buffer_usd = notional * (params.tp_buffer_bps / 10_000.0);
+            let real_net_pnl = legs.unrealized_pnl_usd + legs.accrued_funding_usd
+                - legs.est_round_trip_cost_usd
+                - buffer_usd;
+            let net_gain_bps = if notional > 0.0 {
+                ((legs.unrealized_pnl_usd + legs.accrued_funding_usd
+                    - legs.est_round_trip_cost_usd)
+                    / notional)
+                    * 10_000.0
+            } else {
+                0.0
+            };
+
+            // 5. Settlement-aware defer for positive carry within 5m of next funding settlement.
             if current_gross_apr_pct.is_some_and(|g| g > 0.0)
-                && next_funding_time_ms
-                    .is_some_and(|nft| nft > now_ms && (nft - now_ms) <= SETTLEMENT_DEFER_WINDOW_MS)
+                && should_defer_for_settlement(&SettlementDeferInput {
+                    now_ms,
+                    recv_next_funding_ms: next_funding_time_ms,
+                    pay_next_funding_ms: legs.pay_next_funding_ms,
+                    held_sec,
+                    real_net_pnl_usd: real_net_pnl,
+                    net_gain_bps,
+                    next_settlement_carry_bps: legs.next_settlement_carry_bps,
+                })
             {
                 if params.protect_orders {
                     cmds.push(RotationCommand::SyncProtect);
                 }
                 return (next, cmds);
             }
-
-            // 5. Real net PnL including accrued funding and round-trip execution cost.
-            let notional = legs.qty_a.abs() * legs.mark_px;
-            let buffer_usd = notional * (params.tp_buffer_bps / 10_000.0);
-            let real_net_pnl = legs.unrealized_pnl_usd + legs.accrued_funding_usd
-                - legs.est_round_trip_cost_usd
-                - buffer_usd;
 
             // 6. Fast take-profit (only after TAKE_PROFIT_MIN_HOLD_SEC = 120s).
             if params.take_profit_min_usd > 0.0
@@ -806,6 +876,8 @@ mod tests {
             est_round_trip_cost_usd: 0.0,
             accrued_funding_usd: 0.0,
             elastic_tp_bps: None,
+            pay_next_funding_ms: None,
+            next_settlement_carry_bps: None,
         }
     }
 
@@ -871,6 +943,8 @@ mod tests {
                     accrued_funding_usd: 0.0,
                     est_round_trip_cost_usd: 1.0,
                     elastic_tp_bps: None,
+                    pay_next_funding_ms: None,
+                    next_settlement_carry_bps: None,
                 },
                 step_a: 0.001,
                 step_b: 0.001,
@@ -928,6 +1002,8 @@ mod tests {
                     accrued_funding_usd: 0.0,
                     est_round_trip_cost_usd: 1.0,
                     elastic_tp_bps: None,
+                    pay_next_funding_ms: None,
+                    next_settlement_carry_bps: None,
                 },
                 step_a: 0.001,
                 step_b: 0.001,
@@ -1500,6 +1576,8 @@ mod tests {
                     accrued_funding_usd: 0.0,
                     est_round_trip_cost_usd: 0.0,
                     elastic_tp_bps: None,
+                    pay_next_funding_ms: None,
+                    next_settlement_carry_bps: None,
                 },
                 step_a: 0.001,
                 step_b: 0.001,
@@ -1534,6 +1612,8 @@ mod tests {
                     accrued_funding_usd: 0.0,
                     est_round_trip_cost_usd: 0.0,
                     elastic_tp_bps: None,
+                    pay_next_funding_ms: None,
+                    next_settlement_carry_bps: None,
                 },
                 step_a: 0.001,
                 step_b: 0.001,
@@ -1739,6 +1819,8 @@ mod tests {
             accrued_funding_usd: 0.0,
                     est_round_trip_cost_usd: 3.0,
             elastic_tp_bps: None,
+            pay_next_funding_ms: None,
+            next_settlement_carry_bps: None,
         };
 
         // held_sec == 119 (< TAKE_PROFIT_MIN_HOLD_SEC = 120) -> does NOT trigger.
@@ -2011,6 +2093,8 @@ mod tests {
                     est_round_trip_cost_usd: 12.0,
                     accrued_funding_usd: 0.0,
                     elastic_tp_bps: None,
+                    pay_next_funding_ms: None,
+                    next_settlement_carry_bps: None,
                 },
                 step_a: 0.001,
                 step_b: 0.001,
@@ -2037,6 +2121,8 @@ mod tests {
                     est_round_trip_cost_usd: 12.0,
                     accrued_funding_usd: 7.0,
                     elastic_tp_bps: None,
+                    pay_next_funding_ms: None,
+                    next_settlement_carry_bps: None,
                 },
                 step_a: 0.001,
                 step_b: 0.001,
@@ -2367,6 +2453,8 @@ mod tests {
                                 accrued_funding_usd: 0.0,
                     est_round_trip_cost_usd: 1.0,
                                 elastic_tp_bps: None,
+                                pay_next_funding_ms: None,
+                                next_settlement_carry_bps: None,
                             },
                             step_a: 0.001,
                 step_b: 0.001,
@@ -2389,6 +2477,8 @@ mod tests {
                                 accrued_funding_usd: 0.0,
                     est_round_trip_cost_usd: 1.0,
                                 elastic_tp_bps: None,
+                                pay_next_funding_ms: None,
+                                next_settlement_carry_bps: None,
                             },
                             step_a: 0.001,
                 step_b: 0.001,
@@ -2606,5 +2696,50 @@ mod tests {
             &params,
         );
         assert_eq!(s_ext.phase, RotationPhase::Holding);
+    }
+
+    #[test]
+    fn settlement_defer_respects_split_clock_and_funding_cliff_capture() {
+        let now = 1_700_000_000_000i64;
+        // Within 5m of recv settlement, no pay leg earlier, no cliff gain -> defer.
+        assert!(should_defer_for_settlement(&SettlementDeferInput {
+            now_ms: now,
+            recv_next_funding_ms: Some(now + 120_000),
+            pay_next_funding_ms: None,
+            held_sec: 300,
+            real_net_pnl_usd: 1.0,
+            net_gain_bps: 2.0,
+            next_settlement_carry_bps: Some(3.0),
+        }));
+        // Split-clock: paying leg settles at +60s, receiving leg at +120s -> do NOT defer.
+        assert!(!should_defer_for_settlement(&SettlementDeferInput {
+            now_ms: now,
+            recv_next_funding_ms: Some(now + 120_000),
+            pay_next_funding_ms: Some(now + 60_000),
+            held_sec: 300,
+            real_net_pnl_usd: 1.0,
+            net_gain_bps: 2.0,
+            next_settlement_carry_bps: Some(3.0),
+        }));
+        // Funding-cliff capture: net_gain_bps 3.6 >= 1.2 * 3.0 -> do NOT defer (lock gains early).
+        assert!(!should_defer_for_settlement(&SettlementDeferInput {
+            now_ms: now,
+            recv_next_funding_ms: Some(now + 120_000),
+            pay_next_funding_ms: Some(now + 180_000),
+            held_sec: 300,
+            real_net_pnl_usd: 1.0,
+            net_gain_bps: 3.6,
+            next_settlement_carry_bps: Some(3.0),
+        }));
+        // Before TAKE_PROFIT_MIN_HOLD_SEC -> still defer.
+        assert!(should_defer_for_settlement(&SettlementDeferInput {
+            now_ms: now,
+            recv_next_funding_ms: Some(now + 120_000),
+            pay_next_funding_ms: None,
+            held_sec: 60,
+            real_net_pnl_usd: 5.0,
+            net_gain_bps: 10.0,
+            next_settlement_carry_bps: Some(3.0),
+        }));
     }
 }

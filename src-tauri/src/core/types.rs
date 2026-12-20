@@ -420,6 +420,15 @@ pub struct OrderBook {
     pub ts: i64,
 }
 
+/// One realized funding payment row reported by a venue's funding ledger.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct FundingPayment {
+    pub symbol: String,
+    pub amount_usd: f64,
+    pub ts_ms: i64,
+}
+
 /// One open position in the live-account snapshot.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -563,6 +572,18 @@ impl ShutdownBarrier {
             return None;
         }
         Some(InflightGuard { barrier: self })
+    }
+
+    pub async fn wait_stopping(&self) {
+        loop {
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.is_stopping() {
+                return;
+            }
+            notified.await;
+        }
     }
 
     pub async fn wait_drained(&self, timeout: std::time::Duration) {

@@ -24,17 +24,15 @@ pub mod sign;
 pub mod stream;
 
 use std::collections::HashMap;
-use std::sync::atomic::AtomicBool;
-use std::sync::{Arc, Mutex, RwLock};
-use std::time::{Duration, Instant};
+use std::ops::Deref;
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use async_trait::async_trait;
 
-use crate::bus::EventBus;
 use crate::core::market::MarketInfo;
-use crate::core::types::{AccountLive, LivePosition};
-use crate::reconcile::ReconcileState;
-use crate::store::orders::OrderStore;
+use crate::core::types::LivePosition;
+use crate::venues::common::VenueBase;
 use crate::venues::ExchangeAdapter;
 use crate::venues::{
     CredentialField, CredentialKind, Venue, VenueCapabilities, VenueCtx,
@@ -58,23 +56,11 @@ pub(crate) struct Snapshot {
 }
 
 pub struct ArcusAdapter {
-    id: String,
+    pub(crate) base: VenueBase,
     address: String,
-    account_id: String,
     /// Ed25519 order signer (public key hex = X-API-Key).
     signer: Arc<ArcusSigner>,
-    bus: EventBus,
-    live: Arc<RwLock<HashMap<String, AccountLive>>>,
-    running: Arc<AtomicBool>,
     snapshot: Mutex<Snapshot>,
-    rest_ok: AtomicBool,
-    last_error: Mutex<Option<String>>,
-    last_rest_rtt: Mutex<Option<Duration>>,
-    /// 429/5xx cool-down: the venue is unavailable for 2 minutes.
-    cool_down: crate::venues::common::CoolDown,
-    /// The order store: a cloid's oid lives here, so
-    /// `query_order_by_cloid` / `query_fills` can resolve it.
-    orders: Arc<OrderStore>,
     /// Shared sync manager for unified open-order/unresolved fill reconciliation.
     sync: Option<Arc<crate::market::sync::SyncManager>>,
     /// Market precision cache (Stale-While-Revalidate, 60s TTL):
@@ -82,72 +68,38 @@ pub struct ArcusAdapter {
     markets: MarketCache,
     /// Per-symbol single-flight guard for background market-row refreshes.
     markets_refreshing: Arc<Mutex<std::collections::HashSet<String>>>,
-    /// Post-fill reconciliation grace (spec §3): polls skip their write
-    /// while the account is inside the window.
-    reconcile: Arc<ReconcileState>,
-    /// Woken by `wake_sync` for an immediate out-of-cycle poll.
-    wake: Arc<tokio::sync::Notify>,
     /// Serializes `now_ns()` + Ed25519 sign + `send_write` so concurrent
     /// writes never arrive out of order at Arcus.
     pub(crate) write_lock: tokio::sync::Mutex<()>,
-    /// Private account WS health state (30s degraded, 50s disconnect).
-    pub(crate) ws_state: Mutex<crate::venues::common::AccountWsState>,
     /// Outbound WS RPC hub for placeOrder / cancelOrder / setLeverage.
     pub(crate) ws_rpc: crate::venues::common::WsRpcHub,
     /// Monotonic RPC request id counter.
     pub(crate) ws_rpc_seq: std::sync::atomic::AtomicU64,
-    /// Last REST poll timestamp (for 20s healthy reconciliation cadence).
-    pub(crate) last_poll: Mutex<Option<Instant>>,
-    /// Shutdown signal for ws_loop + rest_loop.
-    pub(crate) stop: Arc<tokio::sync::Notify>,
+}
+
+impl Deref for ArcusAdapter {
+    type Target = VenueBase;
+
+    fn deref(&self) -> &Self::Target {
+        &self.base
+    }
 }
 
 impl ArcusAdapter {
-    #[allow(clippy::too_many_arguments)]
-    pub fn new(
-        id: &str,
-        address: String,
-        account_id: String,
-        signer: Arc<ArcusSigner>,
-        bus: EventBus,
-        live: Arc<RwLock<HashMap<String, AccountLive>>>,
-        orders: Arc<OrderStore>,
-        reconcile: Arc<ReconcileState>,
-    ) -> Self {
+    pub fn new(base: VenueBase, address: String, signer: Arc<ArcusSigner>) -> Self {
         Self {
-            id: id.to_string(),
+            base,
             // M13: normalize address to lowercase so signed `ad` and HTTP body/query always match.
             address: address.to_lowercase(),
-            account_id,
             signer,
-            bus,
-            live,
-            running: Arc::new(AtomicBool::new(false)),
             snapshot: Mutex::new(Snapshot::default()),
-            rest_ok: AtomicBool::new(false),
-            last_error: Mutex::new(None),
-            last_rest_rtt: Mutex::new(None),
-            cool_down: crate::venues::common::CoolDown::new(),
-            orders,
             sync: None,
             markets: Arc::new(Mutex::new(HashMap::new())),
             markets_refreshing: Arc::new(Mutex::new(std::collections::HashSet::new())),
-            reconcile,
-            wake: Arc::new(tokio::sync::Notify::new()),
             write_lock: tokio::sync::Mutex::new(()),
-            ws_state: Mutex::new(crate::venues::common::AccountWsState::new(
-                crate::net::ws::WS_DEGRADED_AFTER,
-                crate::net::ws::WS_SILENCE_DISCONNECT,
-            )),
             ws_rpc: crate::venues::common::WsRpcHub::new(),
             ws_rpc_seq: std::sync::atomic::AtomicU64::new(1),
-            last_poll: Mutex::new(None),
-            stop: Arc::new(tokio::sync::Notify::new()),
         }
-    }
-
-    pub(crate) fn http(&self) -> reqwest::Client {
-        crate::net::shared_http_client()
     }
 
     pub fn with_sync(mut self, sync: Arc<crate::market::sync::SyncManager>) -> Self {
@@ -250,17 +202,8 @@ impl Venue for ArcusVenue {
         let seed = sign::decode_seed(key_hex)?;
         let signer = Arc::new(ArcusSigner::from_seed(&seed)?);
         Ok(Arc::new(
-            ArcusAdapter::new(
-                self.id(),
-                address,
-                ctx.account_id.clone(),
-                signer,
-                ctx.bus.clone(),
-                ctx.live.clone(),
-                ctx.orders.clone(),
-                ctx.reconcile.clone(),
-            )
-            .with_sync(ctx.sync.clone()),
+            ArcusAdapter::new(VenueBase::from_ctx(self.id(), ctx), address, signer)
+                .with_sync(ctx.sync.clone()),
         ))
     }
 

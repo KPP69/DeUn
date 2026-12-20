@@ -554,4 +554,27 @@ describe("Frontend repo-wide static & design gates", () => {
       }
     }
   });
+
+  it("static_no_eslint_disable_gate: zero eslint-disable or exhaustive-deps suppressions in src/", () => {
+    const srcRoot: string = fileURLToPath(new URL("../", import.meta.url));
+    const walk = (dir: string, out: string[] = []): string[] => {
+      for (const entry of readdirSync(dir, { withFileTypes: true })) {
+        const full: string = join(dir, entry.name);
+        if (entry.isDirectory()) {
+          if (entry.name !== "__tests__") walk(full, out);
+        } else if (entry.name.endsWith(".ts") || entry.name.endsWith(".tsx")) {
+          out.push(full);
+        }
+      }
+      return out;
+    };
+    const hits: string[] = [];
+    for (const file of walk(srcRoot)) {
+      const text: string = readFileSync(file, "utf-8");
+      if (text.includes("eslint-disable") || text.includes("react-hooks/exhaustive-deps")) {
+        hits.push(relative(srcRoot, file));
+      }
+    }
+    expect(hits, `found forbidden eslint-disable suppressions: ${hits.join(", ")}`).toEqual([]);
+  });
 });

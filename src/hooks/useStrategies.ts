@@ -42,11 +42,11 @@ export function useStrategies() {
     void fetchAll();
   }, [fetchAll]);
 
+  const refreshList = list.refresh;
   useEffect(() => {
-    const t = setInterval(() => list.refresh(), 10_000);
+    const t = setInterval(() => refreshList(), 10_000);
     return () => clearInterval(t);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  }, [refreshList]);
 
   const tradable = (venueSchemas ?? []).filter((s) => s.capabilities.trading);
   const instances = list.data ?? [];

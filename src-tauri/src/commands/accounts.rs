@@ -105,12 +105,15 @@ async fn connect_account_inner(
     let adapter_res = crate::market::sync::build_adapter(
         &row,
         &creds,
-        state.bus.clone(),
-        state.sync.live_map(),
-        state.sync.reconcile_state(),
-        state.orders.clone(),
-        state.sync.clone(),
-        state.catalog.clone(),
+        &crate::venues::VenueCtx {
+            account_id: row.id.clone(),
+            bus: state.bus.clone(),
+            live: state.sync.live_map(),
+            reconcile: state.sync.reconcile_state(),
+            orders: state.orders.clone(),
+            sync: state.sync.clone(),
+            catalog: state.catalog.clone(),
+        },
     );
     crate::vault::zeroize_json_value(&mut creds);
     let adapter = adapter_res?;
@@ -294,38 +297,25 @@ pub fn create_account(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) async fn update_account_inner(
     db: &crate::data_engine::DataEngine,
     vault: &crate::vault::VaultStore,
     sync: &crate::market::sync::SyncManager,
     bus: &crate::bus::EventBus,
-    id: &str,
-    label: &str,
-    exchange_id: &str,
-    credentials: Option<serde_json::Map<String, serde_json::Value>>,
-    maker_fee_pct: Option<f64>,
-    taker_fee_pct: Option<f64>,
+    input: crate::accounts::AccountUpdateInput<'_>,
 ) -> Result<crate::accounts::AccountView, String> {
-    let rotating_creds = credentials
+    let id = input.id.to_string();
+    let rotating_creds = input
+        .credentials
         .as_ref()
         .is_some_and(crate::accounts::has_new_credentials);
-    let lc_lock = account_lifecycle_lock(id);
+    let lc_lock = account_lifecycle_lock(&id);
     let _lc_guard = lc_lock.lock().await;
     // Validate and persist FIRST so validation errors never disconnect a healthy live account.
-    let res = crate::accounts::update_account(
-        db,
-        vault,
-        id,
-        label,
-        exchange_id,
-        credentials,
-        maker_fee_pct,
-        taker_fee_pct,
-    )?;
+    let res = crate::accounts::update_account(db, vault, input)?;
     // Stop active adapter AFTER persistence succeeds so its signer drops and zeroizes keys.
     if rotating_creds {
-        stop_account_sync_parts_locked(sync, bus, id).await;
+        stop_account_sync_parts_locked(sync, bus, &id).await;
     }
     let acct_tag = format!(
         "{} · {}",
@@ -361,12 +351,14 @@ pub async fn update_account(
         vault,
         &state.sync,
         &state.bus,
-        &id,
-        &label,
-        &exchange_id,
-        credentials,
-        maker_fee_pct,
-        taker_fee_pct,
+        crate::accounts::AccountUpdateInput {
+            id: &id,
+            label: &label,
+            exchange_id: &exchange_id,
+            credentials,
+            maker_fee_pct,
+            taker_fee_pct,
+        },
     )
     .await
 }
@@ -508,12 +500,14 @@ mod prop_tests {
                             &vault,
                             &env.exec.sync,
                             &env.exec.bus,
-                            &created.id,
-                            "   ",
-                            "hyperliquid",
-                            Some(rot),
-                            None,
-                            None,
+                            crate::accounts::AccountUpdateInput {
+                                id: &created.id,
+                                label: "   ",
+                                exchange_id: "hyperliquid",
+                                credentials: Some(rot),
+                                maker_fee_pct: None,
+                                taker_fee_pct: None,
+                            },
                         )
                         .await;
                         assert!(res.is_err(), "blank label must fail validation");
@@ -531,12 +525,14 @@ mod prop_tests {
                             &vault,
                             &env.exec.sync,
                             &env.exec.bus,
-                            &created.id,
-                            &new_label,
-                            "hyperliquid",
-                            Some(empty_creds),
-                            None,
-                            None,
+                            crate::accounts::AccountUpdateInput {
+                                id: &created.id,
+                                label: &new_label,
+                                exchange_id: "hyperliquid",
+                                credentials: Some(empty_creds),
+                                maker_fee_pct: None,
+                                taker_fee_pct: None,
+                            },
                         )
                         .await;
                         assert!(res.is_ok(), "empty creds metadata edit must succeed: {:?}", res);
@@ -569,12 +565,14 @@ mod prop_tests {
                             &vault,
                             &env.exec.sync,
                             &env.exec.bus,
-                            &created.id,
-                            &new_label,
-                            "hyperliquid",
-                            Some(rot),
-                            None,
-                            None,
+                            crate::accounts::AccountUpdateInput {
+                                id: &created.id,
+                                label: &new_label,
+                                exchange_id: "hyperliquid",
+                                credentials: Some(rot),
+                                maker_fee_pct: None,
+                                taker_fee_pct: None,
+                            },
                         )
                         .await;
                         assert!(res.is_ok(), "valid credential rotation must succeed: {:?}", res);

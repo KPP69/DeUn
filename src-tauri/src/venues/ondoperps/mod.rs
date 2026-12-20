@@ -16,17 +16,15 @@ pub mod sign;
 pub mod stream;
 
 use std::collections::HashMap;
-use std::sync::atomic::AtomicBool;
-use std::sync::{Arc, Mutex, RwLock};
-use std::time::{Duration, Instant};
+use std::ops::Deref;
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use async_trait::async_trait;
 
-use crate::bus::EventBus;
 use crate::core::market::MarketInfo;
-use crate::core::types::{AccountLive, LivePosition};
-use crate::reconcile::ReconcileState;
-use crate::store::orders::OrderStore;
+use crate::core::types::LivePosition;
+use crate::venues::common::VenueBase;
 use crate::venues::{
     CredentialField, CredentialKind, ExchangeAdapter, Venue, VenueCapabilities,
     VenueCtx,
@@ -54,68 +52,32 @@ pub(crate) struct MarketPrecision {
 }
 
 pub struct OndoPerpsAdapter {
-    pub(crate) id: String,
-    pub(crate) account_id: String,
+    pub(crate) base: VenueBase,
     pub(crate) signer: Arc<OndoPerpsSigner>,
-    pub(crate) bus: EventBus,
-    pub(crate) live: Arc<RwLock<HashMap<String, AccountLive>>>,
-    pub(crate) running: Arc<AtomicBool>,
     pub(crate) snapshot: Mutex<Snapshot>,
-    pub(crate) rest_ok: AtomicBool,
-    pub(crate) last_error: Mutex<Option<String>>,
-    pub(crate) last_rest_rtt: Mutex<Option<Duration>>,
-    pub(crate) cool_down: crate::venues::common::CoolDown,
-    pub(crate) orders: Arc<OrderStore>,
     pub(crate) sync: Option<Arc<crate::market::sync::SyncManager>>,
     pub(crate) catalog: Option<Arc<crate::market::catalog::MarketCatalog>>,
     pub(crate) precision_cache: Mutex<HashMap<String, (MarketPrecision, Instant)>>,
-    pub(crate) reconcile: Arc<ReconcileState>,
-    pub(crate) wake: Arc<tokio::sync::Notify>,
-    pub(crate) ws_state: Mutex<crate::venues::common::AccountWsState>,
-    pub(crate) last_poll: Mutex<Option<Instant>>,
-    pub(crate) stop: Arc<tokio::sync::Notify>,
+}
+
+impl Deref for OndoPerpsAdapter {
+    type Target = VenueBase;
+
+    fn deref(&self) -> &Self::Target {
+        &self.base
+    }
 }
 
 impl OndoPerpsAdapter {
-    #[allow(clippy::too_many_arguments)]
-    pub fn new(
-        id: &str,
-        account_id: String,
-        signer: Arc<OndoPerpsSigner>,
-        bus: EventBus,
-        live: Arc<RwLock<HashMap<String, AccountLive>>>,
-        orders: Arc<OrderStore>,
-        reconcile: Arc<ReconcileState>,
-    ) -> Self {
+    pub fn new(base: VenueBase, signer: Arc<OndoPerpsSigner>) -> Self {
         Self {
-            id: id.to_string(),
-            account_id,
+            base,
             signer,
-            bus,
-            live,
-            running: Arc::new(AtomicBool::new(false)),
             snapshot: Mutex::new(Snapshot::default()),
-            rest_ok: AtomicBool::new(false),
-            last_error: Mutex::new(None),
-            last_rest_rtt: Mutex::new(None),
-            cool_down: crate::venues::common::CoolDown::new(),
-            orders,
             sync: None,
             catalog: None,
             precision_cache: Mutex::new(HashMap::new()),
-            reconcile,
-            wake: Arc::new(tokio::sync::Notify::new()),
-            ws_state: Mutex::new(crate::venues::common::AccountWsState::new(
-                crate::net::ws::WS_DEGRADED_AFTER,
-                crate::net::ws::WS_SILENCE_DISCONNECT,
-            )),
-            last_poll: Mutex::new(None),
-            stop: Arc::new(tokio::sync::Notify::new()),
         }
-    }
-
-    pub(crate) fn http(&self) -> reqwest::Client {
-        crate::net::shared_http_client()
     }
 
     pub fn with_sync(mut self, sync: Arc<crate::market::sync::SyncManager>) -> Self {
@@ -222,17 +184,9 @@ impl Venue for OndoPerpsVenue {
             .ok_or_else(|| "保存的凭证缺少 API Secret".to_string())?;
         let signer = Arc::new(OndoPerpsSigner::new(key_id, secret)?);
         Ok(Arc::new(
-            OndoPerpsAdapter::new(
-                self.id(),
-                ctx.account_id.clone(),
-                signer,
-                ctx.bus.clone(),
-                ctx.live.clone(),
-                ctx.orders.clone(),
-                ctx.reconcile.clone(),
-            )
-            .with_sync(ctx.sync.clone())
-            .with_catalog(ctx.catalog.clone()),
+            OndoPerpsAdapter::new(VenueBase::from_ctx(self.id(), ctx), signer)
+                .with_sync(ctx.sync.clone())
+                .with_catalog(ctx.catalog.clone()),
         ))
     }
 

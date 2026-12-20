@@ -423,17 +423,7 @@ impl HyperliquidAdapter {
     /// Patch ONLY connectivity/status/degraded/error/source/latency_ms/ts in-place
     /// on `self.live` without overwriting fill-derived `entry.positions`.
     pub(crate) fn patch_live_status(&self, source: Option<&'static str>) {
-        if !crate::venues::common::patch_live_status_in_place(
-            &self.live,
-            &self.running,
-            &self.bus,
-            &self.ws_state,
-            &self.rest_ok,
-            &self.last_error,
-            &self.last_rest_rtt,
-            &self.account_id,
-            source,
-        ) {
+        if !self.base.patch_live_status_in_place(source) {
             self.publish_live(source.unwrap_or("rest"));
         }
     }
@@ -887,13 +877,7 @@ impl HyperliquidAdapter {
     /// - Degraded WS → 1s takeover for balances/positions + open orders every 5 ticks (~5s).
     pub(crate) async fn rest_loop(&self) {
         crate::reconcile::run_account_reconcile_loop(
-            &self.account_id,
-            POLL_INTERVAL,
-            &self.running,
-            &self.wake,
-            &self.stop,
-            &self.last_poll,
-            &self.reconcile,
+            crate::reconcile::AccountReconcileLoop::from_base(&self.base, POLL_INTERVAL),
             || self.ws_healthy(),
             |force| self.poll_account_inner(force),
             || async {
@@ -1186,15 +1170,10 @@ mod tests {
     fn publish_live_lowercases_the_wallet_key() {
         let live = Arc::new(RwLock::new(HashMap::new()));
         let adapter = HyperliquidAdapter::new(
-            "hyperliquid",
+            crate::venues::common::VenueBase::new("hyperliquid", "acc-1".to_string(), EventBus::new(16), live.clone(), Arc::new(crate::store::orders::OrderStore::new()), Arc::new(ReconcileState::new())),
             None,
             "0xAbC123".to_string(),
-            "acc-1".to_string(),
-            EventBus::new(16),
-            live.clone(),
-            Arc::new(ReconcileState::new()),
             None,
-            Arc::new(crate::store::orders::OrderStore::new()),
             Arc::new(crate::market::sync::SyncManager::new()),
         );
         adapter.running.store(true, Ordering::SeqCst);
@@ -1296,15 +1275,10 @@ mod tests {
         let orders = Arc::new(crate::store::orders::OrderStore::new());
         let addr = "0x000000000000000000000000000000000000cafe";
         let adapter = HyperliquidAdapter::new(
-            "hyperliquid",
+            crate::venues::common::VenueBase::new("hyperliquid", "acc-hl-stale".to_string(), EventBus::new(16), live.clone(), orders, reconcile.clone()),
             None,
             addr.to_string(),
-            "acc-hl-stale".to_string(),
-            EventBus::new(16),
-            live.clone(),
-            reconcile.clone(),
             None,
-            orders,
             sync.clone(),
         );
 
@@ -1416,15 +1390,10 @@ mod tests {
         let sync = Arc::new(crate::market::sync::SyncManager::new());
         let live = sync.live_map();
         let adapter = HyperliquidAdapter::new(
-            "hyperliquid",
+            crate::venues::common::VenueBase::new("hyperliquid", "acc-hl-patch".to_string(), EventBus::new(16), live.clone(), Arc::new(crate::store::orders::OrderStore::new()), sync.reconcile_state()),
             None,
             "0x000000000000000000000000000000000000beef".to_string(),
-            "acc-hl-patch".to_string(),
-            EventBus::new(16),
-            live.clone(),
-            sync.reconcile_state(),
             None,
-            Arc::new(crate::store::orders::OrderStore::new()),
             sync,
         );
         adapter.running.store(true, Ordering::SeqCst);
@@ -1489,15 +1458,10 @@ mod tests {
         let sync = Arc::new(crate::market::sync::SyncManager::new());
         let live = sync.live_map();
         let adapter = HyperliquidAdapter::new(
-            "hyperliquid",
+            crate::venues::common::VenueBase::new("hyperliquid", "acc-hl-sticky".to_string(), EventBus::new(16), live.clone(), Arc::new(crate::store::orders::OrderStore::new()), sync.reconcile_state()),
             None,
             "0x000000000000000000000000000000000000cafe".to_string(),
-            "acc-hl-sticky".to_string(),
-            EventBus::new(16),
-            live.clone(),
-            sync.reconcile_state(),
             None,
-            Arc::new(crate::store::orders::OrderStore::new()),
             sync,
         );
         adapter.running.store(true, Ordering::SeqCst);
@@ -1704,15 +1668,10 @@ mod flash0_pnl_tests {
         let orders = Arc::new(OrderStore::new());
         let addr = "0x1111111111111111111111111111111111111111";
         let adapter = HyperliquidAdapter::new(
-            "hyperliquid",
+            crate::venues::common::VenueBase::new("hyperliquid", "acc-hl-pnl".to_string(), EventBus::new(16), live.clone(), orders, sync.reconcile_state()),
             None,
             addr.to_string(),
-            "acc-hl-pnl".to_string(),
-            EventBus::new(16),
-            live.clone(),
-            sync.reconcile_state(),
             None,
-            orders,
             sync,
         );
         let pos = LivePosition {

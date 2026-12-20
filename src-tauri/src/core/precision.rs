@@ -145,12 +145,17 @@ pub fn lcm_decimal(a: Decimal, b: Decimal) -> Option<Decimal> {
 pub fn align_qty_pair(qty: f64, step_a: f64, step_b: f64) -> f64 {
     let q = to_decimal(qty);
     let sa = to_decimal(step_a);
-    let sb = to_decimal(step_b);
+    let sb = if step_a == step_b { sa } else { to_decimal(step_b) };
     if q <= Decimal::ZERO || sa <= Decimal::ZERO || sb <= Decimal::ZERO {
         return 0.0;
     }
-    let Some(lcm) = lcm_decimal(sa, sb) else {
-        return 0.0;
+    let lcm = if sa == sb {
+        sa
+    } else {
+        match lcm_decimal(sa, sb) {
+            Some(l) => l,
+            None => return 0.0,
+        }
     };
     align_down(q, lcm).to_f64().unwrap_or(0.0)
 }

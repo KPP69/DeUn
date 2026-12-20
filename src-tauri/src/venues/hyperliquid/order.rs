@@ -1192,6 +1192,68 @@ impl ExchangeAdapter for HyperliquidAdapter {
             .await
             .map(|s| Some(s.positions))
     }
+
+    async fn query_funding_payments(
+        &self,
+        _account_id: &str,
+        symbol: &str,
+        since_ms: i64,
+    ) -> VenueResult<Vec<crate::core::types::FundingPayment>> {
+        let clamped_since = since_ms.max(0);
+        let body = serde_json::json!({
+            "type": "userFunding",
+            "user": self.address,
+            "startTime": clamped_since,
+        });
+        let v = self.post_info(body).await?;
+        Ok(parse_hl_user_funding(&v, symbol, clamped_since))
+    }
+}
+
+/// Parse Hyperliquid/Entropy `userFunding` ledger entries for an exact `symbol`
+/// (case-insensitive, keeping `io:BTC` isolated from mainnet `BTC`) since `since_ms`.
+pub(crate) fn parse_hl_user_funding(
+    v: &Value,
+    symbol: &str,
+    since_ms: i64,
+) -> Vec<crate::core::types::FundingPayment> {
+    let Some(arr) = v.as_array() else {
+        return Vec::new();
+    };
+    let target = symbol.trim();
+    if target.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for entry in arr {
+        let Some(ts_ms) = entry["time"].as_i64() else {
+            continue;
+        };
+        if ts_ms < since_ms {
+            continue;
+        }
+        let delta = &entry["delta"];
+        if let Some(ty) = delta["type"].as_str() {
+            if ty != "funding" {
+                continue;
+            }
+        }
+        let Some(coin) = delta["coin"].as_str() else {
+            continue;
+        };
+        if !coin.eq_ignore_ascii_case(target) {
+            continue;
+        }
+        let Some(amount_usd) = crate::core::util::parse_finite_f64(&delta["usdc"]) else {
+            continue;
+        };
+        out.push(crate::core::types::FundingPayment {
+            symbol: coin.to_string(),
+            amount_usd,
+            ts_ms,
+        });
+    }
+    out
 }
 
 #[cfg(test)]
@@ -1554,17 +1616,12 @@ mod tests {
                 let raw = format!("0x{hex_part}");
                 let sync = std::sync::Arc::new(crate::market::sync::SyncManager::new());
                 let adapter = HyperliquidAdapter::new(
-                    "hyperliquid",
-                    None,
-                    raw.clone(),
-                    "acc-prop".to_string(),
-                    crate::bus::EventBus::new(4),
-                    sync.live_map(),
-                    sync.reconcile_state(),
-                    None,
-                    std::sync::Arc::new(crate::store::orders::OrderStore::new()),
-                    sync,
-                );
+            crate::venues::common::VenueBase::new("hyperliquid", "acc-prop".to_string(), crate::bus::EventBus::new(4), sync.live_map(), std::sync::Arc::new(crate::store::orders::OrderStore::new()), sync.reconcile_state()),
+            None,
+            raw.clone(),
+            None,
+            sync,
+        );
                 prop_assert_eq!(adapter.address.clone(), raw.to_lowercase());
             }
         }
@@ -1687,15 +1744,10 @@ mod tests {
         use std::sync::{Arc, RwLock};
 
         let adapter = HyperliquidAdapter::new(
-            "entropy",
+            crate::venues::common::VenueBase::new("entropy", "acc-io-iso-test".to_string(), EventBus::new(16), Arc::new(RwLock::new(HashMap::new())), Arc::new(crate::store::orders::OrderStore::new()), Arc::new(ReconcileState::new())),
             Some("io"),
             "0x19e7e376e7c213b7e7e7e46cc70a5dd086daff2a".to_string(),
-            "acc-io-iso-test".to_string(),
-            EventBus::new(16),
-            Arc::new(RwLock::new(HashMap::new())),
-            Arc::new(ReconcileState::new()),
             None,
-            Arc::new(crate::store::orders::OrderStore::new()),
             Arc::new(crate::market::sync::SyncManager::new()),
         );
         *adapter.main_asset_meta.lock().unwrap() = Some(AssetMeta {
@@ -1798,5 +1850,42 @@ mod prop_tests {
         assert!(rust_decimal::Decimal::try_new(1, u32::from(meta.sz_decimals[0])).is_err());
         assert!(rust_decimal::Decimal::try_new(1, u32::from(meta.sz_decimals[1])).is_err());
         assert!(rust_decimal::Decimal::try_new(1, u32::from(meta.sz_decimals[2])).is_ok());
+    }
+
+    #[test]
+    fn parse_hl_user_funding_filters_symbol_dex_prefix_time_and_non_finite() {
+        let payload = serde_json::json!([
+            {
+                "time": 1_700_000_000_000i64,
+                "delta": {"type": "funding", "coin": "BTC", "usdc": "1.25"}
+            },
+            {
+                "time": 1_700_003_600_000i64,
+                "delta": {"type": "funding", "coin": "btc", "usdc": -0.50}
+            },
+            {
+                "time": 1_700_003_600_000i64,
+                "delta": {"type": "funding", "coin": "io:BTC", "usdc": "9.99"}
+            },
+            {
+                "time": 1_699_999_000_000i64,
+                "delta": {"type": "funding", "coin": "BTC", "usdc": "100.0"}
+            },
+            {
+                "time": 1_700_003_600_000i64,
+                "delta": {"type": "funding", "coin": "BTC", "usdc": "NaN"}
+            },
+            {
+                "time": 1_700_003_600_000i64,
+                "delta": {"type": "deposit", "coin": "BTC", "usdc": "50.0"}
+            }
+        ]);
+        let main = super::parse_hl_user_funding(&payload, "BTC", 1_700_000_000_000);
+        assert_eq!(main.len(), 2);
+        assert!((main.iter().map(|p| p.amount_usd).sum::<f64>() - 0.75).abs() < 1e-12);
+
+        let hip3 = super::parse_hl_user_funding(&payload, "io:BTC", 1_700_000_000_000);
+        assert_eq!(hip3.len(), 1);
+        assert!((hip3[0].amount_usd - 9.99).abs() < 1e-12);
     }
 }

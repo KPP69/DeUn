@@ -81,6 +81,11 @@ pub struct OrderStore {
     /// B6: count of terminal orders in `self.orders` so eviction only runs
     /// when `> MAX_TERMINAL_ORDERS`.
     terminal_count: std::sync::atomic::AtomicUsize,
+    /// Lock-free emptiness hints to skip side-map locks on hot insert/eviction paths.
+    has_fills: std::sync::atomic::AtomicBool,
+    has_notifiers: std::sync::atomic::AtomicBool,
+    has_watermarks: std::sync::atomic::AtomicBool,
+    has_unresolved_attempts: std::sync::atomic::AtomicBool,
     db: Option<Arc<DataEngine>>,
     bus: Option<EventBus>,
 }
@@ -89,6 +94,19 @@ impl Default for OrderStore {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// Query key for duplicate unresolved/in-flight order detection.
+pub struct DuplicateOrderQuery<'a> {
+    pub account_id: &'a str,
+    pub symbol: &'a str,
+    pub side: &'a str,
+    pub reduce_only: bool,
+    pub order_type: &'a str,
+    pub qty: f64,
+    pub price: f64,
+    pub tpsl: Option<&'a str>,
+    pub trigger_px: Option<f64>,
 }
 
 impl OrderStore {
@@ -105,6 +123,10 @@ impl OrderStore {
             oid_to_cloid: RwLock::new(HashMap::new()),
             terminal_queue: std::sync::Mutex::new(VecDeque::new()),
             terminal_count: std::sync::atomic::AtomicUsize::new(0),
+            has_fills: std::sync::atomic::AtomicBool::new(false),
+            has_notifiers: std::sync::atomic::AtomicBool::new(false),
+            has_watermarks: std::sync::atomic::AtomicBool::new(false),
+            has_unresolved_attempts: std::sync::atomic::AtomicBool::new(false),
             db: None,
             bus: None,
         }
@@ -146,6 +168,7 @@ impl OrderStore {
                 entry.push(f);
             }
         }
+        let has_fills = !initial_fills.is_empty();
         Self {
             orders: RwLock::new(initial),
             fills: RwLock::new(initial_fills),
@@ -158,6 +181,10 @@ impl OrderStore {
             oid_to_cloid: RwLock::new(oid_idx),
             terminal_queue: std::sync::Mutex::new(terminal_queue),
             terminal_count: std::sync::atomic::AtomicUsize::new(term_count),
+            has_fills: std::sync::atomic::AtomicBool::new(has_fills),
+            has_notifiers: std::sync::atomic::AtomicBool::new(false),
+            has_watermarks: std::sync::atomic::AtomicBool::new(false),
+            has_unresolved_attempts: std::sync::atomic::AtomicBool::new(false),
             db: Some(db),
             bus: Some(bus),
         }
@@ -168,6 +195,8 @@ impl OrderStore {
     pub fn notifier_for(&self, cloid: &str) -> Arc<tokio::sync::Notify> {
         let notify = {
             let mut m = crate::core::util::lock_recover(&self.order_notifiers);
+            self.has_notifiers
+                .store(true, std::sync::atomic::Ordering::Release);
             m.entry(cloid.to_string())
                 .or_insert_with(|| Arc::new(tokio::sync::Notify::new()))
                 .clone()
@@ -201,11 +230,15 @@ impl OrderStore {
                 &order.order_id,
             );
         }
-        {
+        if self.has_notifiers.load(std::sync::atomic::Ordering::Acquire) {
             let mut m = crate::core::util::lock_recover(&self.order_notifiers);
             if order.status.is_terminal() {
                 if let Some(n) = m.remove(&order.client_order_id) {
                     n.notify_waiters();
+                }
+                if m.is_empty() {
+                    self.has_notifiers
+                        .store(false, std::sync::atomic::Ordering::Release);
                 }
             } else if let Some(n) = m.get(&order.client_order_id) {
                 n.notify_waiters();
@@ -261,7 +294,7 @@ impl OrderStore {
             dropped
         };
         if !evicted.is_empty() {
-            {
+            if self.has_fills.load(std::sync::atomic::Ordering::Acquire) {
                 let mut f = crate::core::util::write_recover(&self.fills);
                 for (cloid, oid, acc) in &evicted {
                     f.remove(cloid);
@@ -274,6 +307,10 @@ impl OrderStore {
                         }
                     }
                 }
+                if f.is_empty() {
+                    self.has_fills
+                        .store(false, std::sync::atomic::Ordering::Release);
+                }
             }
             {
                 let mut idx = crate::core::util::write_recover(&self.oid_to_cloid);
@@ -283,13 +320,17 @@ impl OrderStore {
                     }
                 }
             }
-            {
+            if self.has_notifiers.load(std::sync::atomic::Ordering::Acquire) {
                 let mut notifiers = crate::core::util::lock_recover(&self.order_notifiers);
                 for (cloid, _, _) in &evicted {
                     notifiers.remove(cloid);
                 }
+                if notifiers.is_empty() {
+                    self.has_notifiers
+                        .store(false, std::sync::atomic::Ordering::Release);
+                }
             }
-            {
+            if self.has_watermarks.load(std::sync::atomic::Ordering::Acquire) {
                 let mut wm = crate::core::util::lock_recover(&self.fill_watermarks);
                 for (cloid, oid, acc) in &evicted {
                     wm.remove(&(acc.clone(), cloid.clone()));
@@ -298,6 +339,10 @@ impl OrderStore {
                     }
                 }
                 Self::prune_fill_watermarks_locked(&mut wm, None);
+                if wm.is_empty() {
+                    self.has_watermarks
+                        .store(false, std::sync::atomic::Ordering::Release);
+                }
             }
         }
     }
@@ -395,6 +440,8 @@ impl OrderStore {
             + 1;
         let key = (account_id.to_string(), canonical.clone());
         let mut m = crate::core::util::lock_recover(&self.fill_watermarks);
+        self.has_watermarks
+            .store(true, std::sync::atomic::Ordering::Release);
         Self::merge_watermark_alias_locked(&mut m, account_id, &canonical, alias.as_deref());
         let delta = {
             let entry = m.entry(key.clone()).or_default();
@@ -434,6 +481,8 @@ impl OrderStore {
             + 1;
         let key = (account_id.to_string(), canonical.clone());
         let mut m = crate::core::util::lock_recover(&self.fill_watermarks);
+        self.has_watermarks
+            .store(true, std::sync::atomic::Ordering::Release);
         Self::merge_watermark_alias_locked(&mut m, account_id, &canonical, alias.as_deref());
         let delta = {
             let entry = m.entry(key.clone()).or_default();
@@ -461,6 +510,9 @@ impl OrderStore {
     /// exchange assigns an `order_id`, merging monotonic state cleanly.
     pub fn migrate_fill_watermark(&self, account_id: &str, cloid: &str, order_id: &str) {
         if cloid.is_empty() || order_id.is_empty() || cloid == order_id {
+            return;
+        }
+        if !self.has_watermarks.load(std::sync::atomic::Ordering::Acquire) {
             return;
         }
         let mut m = crate::core::util::lock_recover(&self.fill_watermarks);
@@ -499,7 +551,8 @@ impl OrderStore {
     }
 
     pub fn insert(&self, mut info: OrderInfo) {
-        let updated = {
+        let mut post_insert_info: Option<OrderInfo> = None;
+        let need_evict = {
             let mut m = crate::core::util::write_recover(&self.orders);
             let existing = m.get(&info.client_order_id);
             let was_terminal = existing
@@ -565,18 +618,38 @@ impl OrderStore {
                         info.tpsl = prev.tpsl.clone();
                     }
                 }
-                if info.status.is_terminal() {
+                let is_term = info.status.is_terminal();
+                if is_term {
                     self.clear_unknown_oid(&info.client_order_id);
                     self.push_terminal_order(&info.client_order_id);
                 }
-                m.insert(info.client_order_id.clone(), info.clone());
-                true
+                let need_clone = self.bus.is_some()
+                    || (is_term && self.db.is_some())
+                    || self.has_notifiers.load(std::sync::atomic::Ordering::Acquire)
+                    || (!info.order_id.is_empty()
+                        && self.has_watermarks.load(std::sync::atomic::Ordering::Acquire));
+                let cloid_key = info.client_order_id.clone();
+                if need_clone {
+                    post_insert_info = Some(info.clone());
+                    m.insert(cloid_key, info);
+                } else {
+                    if !info.order_id.is_empty() {
+                        crate::core::util::write_recover(&self.oid_to_cloid).insert(
+                            (info.account_id.clone(), info.order_id.clone()),
+                            cloid_key.clone(),
+                        );
+                    }
+                    m.insert(cloid_key, info);
+                }
+                is_term && self.terminal_count.load(std::sync::atomic::Ordering::Acquire) > MAX_TERMINAL_ORDERS
             } else {
                 false
             }
         };
-        if updated {
-            self.after_order_change(&info);
+        if let Some(updated_info) = post_insert_info {
+            self.after_order_change(&updated_info);
+        } else if need_evict {
+            self.evict_old_terminal_orders();
         }
     }
 
@@ -913,7 +986,7 @@ impl OrderStore {
                 if !is_usd {
                     return None;
                 }
-                total += fee.abs();
+                total += fee;
                 matched += 1;
             }
         }
@@ -958,6 +1031,8 @@ impl OrderStore {
         let mut removed_local = false;
         let real_vwap = {
             let mut m = crate::core::util::write_recover(&self.fills);
+            self.has_fills
+                .store(true, std::sync::atomic::Ordering::Release);
             let entry = m.entry(cloid.to_string()).or_default();
             if replace_local {
                 let before = entry.len();
@@ -999,6 +1074,8 @@ impl OrderStore {
         }
         let stored = {
             let mut m = crate::core::util::write_recover(&self.fills);
+            self.has_fills
+                .store(true, std::sync::atomic::Ordering::Release);
             let entry = m.entry(cloid.to_string()).or_default();
             if entry.iter().any(|e| !e.trade_id.starts_with("local:")) {
                 return;
@@ -1035,6 +1112,8 @@ impl OrderStore {
         let mut real_vwap: Option<f64> = None;
         {
             let mut m = crate::core::util::write_recover(&self.fills);
+            self.has_fills
+                .store(true, std::sync::atomic::Ordering::Release);
             let entry = m.entry(cloid.to_string()).or_default();
             if has_real {
                 let before = entry.len();
@@ -1198,19 +1277,10 @@ impl OrderStore {
     /// `Pending`, `Submitted`, `Unresolved`, or currently `in_flight` —
     /// resubmitting it would be a duplicate while its outcome is pending/unknown.
     /// Resting `Open` / `PartiallyFilled` orders (once no longer in-flight) are allowed.
-    #[allow(clippy::too_many_arguments)]
     fn find_unresolved_duplicate_locked(
         orders: &HashMap<String, OrderInfo>,
         in_flight: Option<&HashSet<String>>,
-        account_id: &str,
-        symbol: &str,
-        side: &str,
-        reduce_only: bool,
-        order_type: &str,
-        qty: f64,
-        price: f64,
-        tpsl: Option<&str>,
-        trigger_px: Option<f64>,
+        q: &DuplicateOrderQuery<'_>,
     ) -> Option<String> {
         orders
             .values()
@@ -1220,42 +1290,30 @@ impl OrderStore {
                         o.status,
                         OrderStatus::Pending | OrderStatus::Submitted | OrderStatus::Unresolved
                     ) || in_flight.is_some_and(|set| set.contains(&o.client_order_id)));
-                let trig_match = match (o.trigger_px, trigger_px) {
+                let trig_match = match (o.trigger_px, q.trigger_px) {
                     (None, None) => true,
                     (Some(a), Some(b)) => (a - b).abs() <= 1e-9_f64.max(a.abs() * 1e-6),
                     _ => false,
                 };
                 let price_match = o
                     .price
-                    .map(|p| (p - price).abs() < 1e-12)
+                    .map(|p| (p - q.price).abs() < 1e-12)
                     .unwrap_or(true);
                 status_blocks
-                    && o.account_id == account_id
-                    && o.symbol.eq_ignore_ascii_case(symbol)
-                    && o.side == side
-                    && o.reduce_only == reduce_only
-                    && o.order_type == order_type
-                    && (o.quantity - qty).abs() < 1e-12
+                    && o.account_id == q.account_id
+                    && o.symbol.eq_ignore_ascii_case(q.symbol)
+                    && o.side == q.side
+                    && o.reduce_only == q.reduce_only
+                    && o.order_type == q.order_type
+                    && (o.quantity - q.qty).abs() < 1e-12
                     && price_match
-                    && o.tpsl.as_deref() == tpsl
+                    && o.tpsl.as_deref() == q.tpsl
                     && trig_match
             })
             .map(|o| o.client_order_id.clone())
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub fn has_unresolved_duplicate(
-        &self,
-        account_id: &str,
-        symbol: &str,
-        side: &str,
-        reduce_only: bool,
-        order_type: &str,
-        qty: f64,
-        price: f64,
-        tpsl: Option<&str>,
-        trigger_px: Option<f64>,
-    ) -> Option<String> {
+    pub fn has_unresolved_duplicate(&self, q: &DuplicateOrderQuery<'_>) -> Option<String> {
         let in_flight = {
             let g = crate::core::util::lock_recover(&self.in_flight_writes);
             if g.is_empty() {
@@ -1265,19 +1323,7 @@ impl OrderStore {
             }
         };
         let orders = crate::core::util::read_recover(&self.orders);
-        Self::find_unresolved_duplicate_locked(
-            &orders,
-            in_flight.as_ref(),
-            account_id,
-            symbol,
-            side,
-            reduce_only,
-            order_type,
-            qty,
-            price,
-            tpsl,
-            trigger_px,
-        )
+        Self::find_unresolved_duplicate_locked(&orders, in_flight.as_ref(), q)
     }
 
     /// Atomically check for an unresolved duplicate and insert `info` under the
@@ -1301,15 +1347,17 @@ impl OrderStore {
             if let Some(dup) = Self::find_unresolved_duplicate_locked(
                 &m,
                 in_flight.as_ref(),
-                &info.account_id,
-                &info.symbol,
-                &info.side,
-                info.reduce_only,
-                &info.order_type,
-                info.quantity,
-                dup_price,
-                info.tpsl.as_deref(),
-                info.trigger_px,
+                &DuplicateOrderQuery {
+                    account_id: &info.account_id,
+                    symbol: &info.symbol,
+                    side: &info.side,
+                    reduce_only: info.reduce_only,
+                    order_type: &info.order_type,
+                    qty: info.quantity,
+                    price: dup_price,
+                    tpsl: info.tpsl.as_deref(),
+                    trigger_px: info.trigger_px,
+                },
             ) {
                 return Err(dup);
             }
@@ -1356,30 +1404,34 @@ impl OrderStore {
             if let Some(dup) = Self::find_unresolved_duplicate_locked(
                 &m,
                 in_flight.as_ref(),
-                &sl.account_id,
-                &sl.symbol,
-                &sl.side,
-                sl.reduce_only,
-                &sl.order_type,
-                sl.quantity,
-                sl_price,
-                sl.tpsl.as_deref(),
-                sl.trigger_px,
+                &DuplicateOrderQuery {
+                    account_id: &sl.account_id,
+                    symbol: &sl.symbol,
+                    side: &sl.side,
+                    reduce_only: sl.reduce_only,
+                    order_type: &sl.order_type,
+                    qty: sl.quantity,
+                    price: sl_price,
+                    tpsl: sl.tpsl.as_deref(),
+                    trigger_px: sl.trigger_px,
+                },
             ) {
                 return Err(("sl", dup));
             }
             if let Some(dup) = Self::find_unresolved_duplicate_locked(
                 &m,
                 in_flight.as_ref(),
-                &tp.account_id,
-                &tp.symbol,
-                &tp.side,
-                tp.reduce_only,
-                &tp.order_type,
-                tp.quantity,
-                tp_price,
-                tp.tpsl.as_deref(),
-                tp.trigger_px,
+                &DuplicateOrderQuery {
+                    account_id: &tp.account_id,
+                    symbol: &tp.symbol,
+                    side: &tp.side,
+                    reduce_only: tp.reduce_only,
+                    order_type: &tp.order_type,
+                    qty: tp.quantity,
+                    price: tp_price,
+                    tpsl: tp.tpsl.as_deref(),
+                    trigger_px: tp.trigger_px,
+                },
             ) {
                 return Err(("tp", dup));
             }
@@ -1423,6 +1475,8 @@ impl OrderStore {
     /// here — transport / HTTP / parse failures never call it.
     pub fn unknown_oid_strike(&self, cloid: &str, now_ms: i64) -> u32 {
         let mut m = crate::core::util::lock_recover(&self.unresolved_attempts);
+        self.has_unresolved_attempts
+            .store(true, std::sync::atomic::Ordering::Release);
         let e = m.entry(cloid.to_string()).or_insert((0, 0));
         e.0 += 1;
         e.1 = now_ms;
@@ -1431,7 +1485,18 @@ impl OrderStore {
 
     /// Forget the strike entry when an order leaves Unresolved (F4).
     pub fn clear_unknown_oid(&self, cloid: &str) {
-        crate::core::util::lock_recover(&self.unresolved_attempts).remove(cloid);
+        if !self
+            .has_unresolved_attempts
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return;
+        }
+        let mut m = crate::core::util::lock_recover(&self.unresolved_attempts);
+        m.remove(cloid);
+        if m.is_empty() {
+            self.has_unresolved_attempts
+                .store(false, std::sync::atomic::Ordering::Release);
+        }
     }
 
     /// Drop strike entries not updated for over 10 minutes (F4):
@@ -2242,10 +2307,30 @@ mod tests {
         store.insert(pf_ord);
 
         assert!(store
-            .has_unresolved_duplicate("acc-1", "BTC", "buy", false, "limit", 0.1, 90_000.0, None, None)
+            .has_unresolved_duplicate(&DuplicateOrderQuery {
+                account_id: "acc-1",
+                symbol: "BTC",
+                side: "buy",
+                reduce_only: false,
+                order_type: "limit",
+                qty: 0.1,
+                price: 90_000.0,
+                tpsl: None,
+                trigger_px: None,
+            })
             .is_none());
         assert!(store
-            .has_unresolved_duplicate("acc-1", "BTC", "sell", false, "limit", 0.1, 90_000.0, None, None)
+            .has_unresolved_duplicate(&DuplicateOrderQuery {
+                account_id: "acc-1",
+                symbol: "BTC",
+                side: "sell",
+                reduce_only: false,
+                order_type: "limit",
+                qty: 0.1,
+                price: 90_000.0,
+                tpsl: None,
+                trigger_px: None,
+            })
             .is_none());
 
         // While marked in-flight, even an Open order blocks concurrent duplicate submission.
@@ -2253,13 +2338,33 @@ mod tests {
             let _guard = store.mark_in_flight("cloid-open".to_string());
             assert_eq!(
                 store
-                    .has_unresolved_duplicate("acc-1", "BTC", "buy", false, "limit", 0.1, 90_000.0, None, None)
+                    .has_unresolved_duplicate(&DuplicateOrderQuery {
+                        account_id: "acc-1",
+                        symbol: "BTC",
+                        side: "buy",
+                        reduce_only: false,
+                        order_type: "limit",
+                        qty: 0.1,
+                        price: 90_000.0,
+                        tpsl: None,
+                        trigger_px: None,
+                    })
                     .as_deref(),
                 Some("cloid-open")
             );
         }
         assert!(store
-            .has_unresolved_duplicate("acc-1", "BTC", "buy", false, "limit", 0.1, 90_000.0, None, None)
+            .has_unresolved_duplicate(&DuplicateOrderQuery {
+                account_id: "acc-1",
+                symbol: "BTC",
+                side: "buy",
+                reduce_only: false,
+                order_type: "limit",
+                qty: 0.1,
+                price: 90_000.0,
+                tpsl: None,
+                trigger_px: None,
+            })
             .is_none());
 
         // Pending blocks exact match but not different reduce_only or order_type.
@@ -2267,15 +2372,45 @@ mod tests {
         store.insert(pending);
         assert_eq!(
             store
-                .has_unresolved_duplicate("acc-1", "BTC", "buy", false, "limit", 0.1, 90_000.0, None, None)
+                .has_unresolved_duplicate(&DuplicateOrderQuery {
+                    account_id: "acc-1",
+                    symbol: "BTC",
+                    side: "buy",
+                    reduce_only: false,
+                    order_type: "limit",
+                    qty: 0.1,
+                    price: 90_000.0,
+                    tpsl: None,
+                    trigger_px: None,
+                })
                 .as_deref(),
             Some("cloid-pending")
         );
         assert!(store
-            .has_unresolved_duplicate("acc-1", "BTC", "buy", true, "limit", 0.1, 90_000.0, None, None)
+            .has_unresolved_duplicate(&DuplicateOrderQuery {
+                account_id: "acc-1",
+                symbol: "BTC",
+                side: "buy",
+                reduce_only: true,
+                order_type: "limit",
+                qty: 0.1,
+                price: 90_000.0,
+                tpsl: None,
+                trigger_px: None,
+            })
             .is_none());
         assert!(store
-            .has_unresolved_duplicate("acc-1", "BTC", "buy", false, "ioc", 0.1, 90_000.0, None, None)
+            .has_unresolved_duplicate(&DuplicateOrderQuery {
+                account_id: "acc-1",
+                symbol: "BTC",
+                side: "buy",
+                reduce_only: false,
+                order_type: "ioc",
+                qty: 0.1,
+                price: 90_000.0,
+                tpsl: None,
+                trigger_px: None,
+            })
             .is_none());
 
         // Submitted also blocks matching intent.
@@ -2285,7 +2420,17 @@ mod tests {
         store.insert(submitted);
         assert_eq!(
             store
-                .has_unresolved_duplicate("acc-1", "BTC", "buy", true, "ioc", 0.1, 90_000.0, None, None)
+                .has_unresolved_duplicate(&DuplicateOrderQuery {
+                    account_id: "acc-1",
+                    symbol: "BTC",
+                    side: "buy",
+                    reduce_only: true,
+                    order_type: "ioc",
+                    qty: 0.1,
+                    price: 90_000.0,
+                    tpsl: None,
+                    trigger_px: None,
+                })
                 .as_deref(),
             Some("cloid-submitted")
         );
@@ -2559,7 +2704,17 @@ mod tests {
 
         assert_eq!(
             store
-                .has_unresolved_duplicate("acc-1", "BTC", "buy", false, "market", 0.1, 90_000.0, None, None)
+                .has_unresolved_duplicate(&DuplicateOrderQuery {
+                    account_id: "acc-1",
+                    symbol: "BTC",
+                    side: "buy",
+                    reduce_only: false,
+                    order_type: "market",
+                    qty: 0.1,
+                    price: 90_000.0,
+                    tpsl: None,
+                    trigger_px: None,
+                })
                 .as_deref(),
             Some("cloid-mkt-unres")
         );
@@ -3436,5 +3591,112 @@ mod prop_tests {
 
         // Strike table entry was cleared, so a fresh note restarts from 1.
         assert_eq!(store.unknown_oid_strike("cloid-unk-clear", 3_000), 1);
+    }
+
+    #[test]
+    fn sum_real_fill_fees_usd_preserves_signed_maker_rebates_and_rejects_bad_inputs() {
+        let store = OrderStore::new();
+        let mut ord =
+            crate::store::orders::tests::sample_order("cloid-rebate-1", OrderStatus::Filled, 1_000);
+        ord.origin = "strategy:s-rebate".to_string();
+        ord.order_id = "oid-rebate-1".to_string();
+        store.insert(ord);
+
+        let mk_fill = |trade_id: &str, fee: Option<f64>, cur: Option<&str>, ts: i64| crate::core::types::TradeInfo {
+            trade_id: trade_id.to_string(),
+            exchange_id: "hyperliquid".to_string(),
+            order_id: "oid-rebate-1".to_string(),
+            client_order_id: "cloid-rebate-1".to_string(),
+            account_id: "acc-1".to_string(),
+            symbol: "BTC".to_string(),
+            side: "buy".to_string(),
+            price: 100.0,
+            quantity: 1.0,
+            fee,
+            fee_currency: cur.map(str::to_string),
+            timestamp: ts,
+        };
+
+        // Maker rebate (-0.25 USD) + taker fee (+0.10 USD) = net -0.15 USD (rebate credited!).
+        store.record_fills(
+            "cloid-rebate-1",
+            vec![
+                mk_fill("f-maker", Some(-0.25), Some("USDC"), 1_010),
+                mk_fill("f-taker", Some(0.10), Some("USDC"), 1_020),
+            ],
+        );
+        let net_fee = store
+            .sum_real_fill_fees_usd("strategy:s-rebate", 1_000, 2_000, 2)
+            .expect("sum real fees");
+        assert!(
+            (net_fee - (-0.15)).abs() < 1e-12,
+            "negative maker rebate must not be flipped by abs(), got {net_fee}"
+        );
+
+        // Non-USD currency rejects real-fee summation.
+        store.record_fills(
+            "cloid-rebate-1",
+            vec![mk_fill("f-eth", Some(0.01), Some("ETH"), 1_030)],
+        );
+        assert_eq!(
+            store.sum_real_fill_fees_usd("strategy:s-rebate", 1_000, 2_000, 2),
+            None
+        );
+
+        // Synthetic `local:` fill also forces fallback.
+        let store2 = OrderStore::new();
+        let mut ord2 =
+            crate::store::orders::tests::sample_order("cloid-rebate-2", OrderStatus::Filled, 1_000);
+        ord2.origin = "strategy:s-syn".to_string();
+        store2.insert(ord2);
+        store2.record_fills(
+            "cloid-rebate-2",
+            vec![crate::core::types::TradeInfo {
+                trade_id: "local:cloid-rebate-2".to_string(),
+                client_order_id: "cloid-rebate-2".to_string(),
+                ..mk_fill("local:x", Some(-0.1), Some("USDC"), 1_010)
+            }],
+        );
+        assert_eq!(
+            store2.sum_real_fill_fees_usd("strategy:s-syn", 1_000, 2_000, 1),
+            None
+        );
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn prop_sum_real_fill_fees_usd_conserves_signed_sum(
+            f1 in -50.0f64..100.0,
+            f2 in -50.0f64..100.0,
+        ) {
+            let store = OrderStore::new();
+            let mut ord = crate::store::orders::tests::sample_order(
+                "cloid-prop-fee",
+                OrderStatus::Filled,
+                10_000,
+            );
+            ord.origin = "strategy:s-prop-fee".to_string();
+            ord.order_id = "oid-prop-fee".to_string();
+            store.insert(ord);
+            let mk = |id: &str, fee: f64| crate::core::types::TradeInfo {
+                trade_id: id.to_string(),
+                exchange_id: "hyperliquid".to_string(),
+                order_id: "oid-prop-fee".to_string(),
+                client_order_id: "cloid-prop-fee".to_string(),
+                account_id: "acc-1".to_string(),
+                symbol: "BTC".to_string(),
+                side: "buy".to_string(),
+                price: 100.0,
+                quantity: 1.0,
+                fee: Some(fee),
+                fee_currency: Some("USDC".to_string()),
+                timestamp: 10_050,
+            };
+            store.record_fills("cloid-prop-fee", vec![mk("t1", f1), mk("t2", f2)]);
+            let got = store
+                .sum_real_fill_fees_usd("strategy:s-prop-fee", 10_000, 11_000, 2)
+                .expect("finite USD fees must sum");
+            proptest::prop_assert!((got - (f1 + f2)).abs() < 1e-9);
+        }
     }
 }

@@ -8,7 +8,9 @@ use async_trait::async_trait;
 use crate::bus::EventBus;
 use crate::core::error::{VenueError, VenueResult};
 use crate::core::market::MarketInfo;
-use crate::core::types::{AccountLive, Order, OrderInfo, OrderRequest, TradeInfo};
+use crate::core::types::{
+    AccountLive, FundingPayment, Order, OrderInfo, OrderRequest, TradeInfo,
+};
 use crate::reconcile::ReconcileState;
 
 pub mod arcus;
@@ -263,6 +265,16 @@ pub trait ExchangeAdapter: Send + Sync {
     /// Default: the exchange does not support ordering yet.
     async fn query_fills(&self, _account_id: &str, _cloid: &str) -> VenueResult<Vec<TradeInfo>> {
         Err(VenueError::unsupported("查询成交"))
+    }
+    /// Realized funding payments for `symbol` with `ts_ms >= since_ms`.
+    /// Default: unsupported (callers fall back safely to local accrual).
+    async fn query_funding_payments(
+        &self,
+        _account_id: &str,
+        _symbol: &str,
+        _since_ms: i64,
+    ) -> VenueResult<Vec<FundingPayment>> {
+        Err(VenueError::Unsupported("query_funding_payments"))
     }
     /// Set leverage for one symbol. Default: unsupported.
     async fn set_leverage(&self, _symbol: &str, _leverage: u32) -> VenueResult<()> {

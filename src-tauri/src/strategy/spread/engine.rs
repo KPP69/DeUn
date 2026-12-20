@@ -323,12 +323,15 @@ pub(crate) async fn execute(
                 record_round_external_flat(
                     deps,
                     inst,
-                    px_a,
-                    px_b,
-                    "external_flat",
-                    now,
-                    Some(&live_a),
-                    Some(&live_b),
+                    &crate::strategy::round_tracker::RoundCloseInput {
+                        closed_qty: None,
+                        exit_px_a: px_a,
+                        exit_px_b: px_b,
+                        close_reason: "external_flat",
+                        now,
+                        pre_live_a: Some(&live_a),
+                        pre_live_b: Some(&live_b),
+                    },
                 );
             }
         }
@@ -386,10 +389,8 @@ pub(crate) async fn execute(
             states.remove(&skey).unwrap_or_default()
         };
         let out = signal::evaluate(
-            &snap_a,
-            &snap_b,
-            &spec_a,
-            &spec_b,
+            signal::LegMarket { book: &snap_a, spec: &spec_a },
+            signal::LegMarket { book: &snap_b, spec: &spec_b },
             &inst.params,
             &mut state,
             net,
@@ -775,17 +776,19 @@ pub(crate) async fn execute(
             let outcome = rescue::settle_terminal_imbalance(
                 deps,
                 inst,
-                is_closing,
-                matched,
-                excess_a,
-                excess_b,
-                &ia.side,
-                &ib.side,
-                ia.price,
-                ib.price,
-                spec_a.step_size,
-                spec_b.step_size,
-                policy,
+                &rescue::TerminalImbalanceCtx {
+                    is_closing,
+                    matched_base: matched,
+                    excess_a,
+                    excess_b,
+                    side_a: &ia.side,
+                    side_b: &ib.side,
+                    px_a: ia.price,
+                    px_b: ib.price,
+                    step_a: spec_a.step_size,
+                    step_b: spec_b.step_size,
+                    policy,
+                },
             )
             .await;
             let total_fill_a = fill_a + outcome.fill_a.map(|(q, _)| q).unwrap_or(0.0);
@@ -806,7 +809,19 @@ pub(crate) async fn execute(
                     let px_a = blend_px(&ra, None, triggered_rescue, false, ia.price, fill_a, rescue_fill_a);
                     let px_b = blend_px(&rb, None, triggered_rescue, false, ib.price, fill_b, rescue_fill_b);
                     if is_closing {
-                        record_round_close(deps, inst, Some(matched), px_a, px_b, "signal_close", now, Some(&live_a), Some(&live_b));
+                        record_round_close(
+                            deps,
+                            inst,
+                            &crate::strategy::round_tracker::RoundCloseInput {
+                                closed_qty: Some(matched),
+                                exit_px_a: px_a,
+                                exit_px_b: px_b,
+                                close_reason: "signal_close",
+                                now,
+                                pre_live_a: Some(&live_a),
+                                pre_live_b: Some(&live_b),
+                            },
+                        );
                     } else {
                         record_round_open(deps, inst, &ia.side, matched, px_a, px_b, now);
                     }
@@ -819,13 +834,15 @@ pub(crate) async fn execute(
                         record_round_close_leg(
                             deps,
                             inst,
-                            Some(rem_a),
-                            px_a,
-                            0.0,
-                            "signal_close_partial",
-                            now,
-                            Some(&live_a),
-                            Some(&live_b),
+                            &crate::strategy::round_tracker::RoundCloseInput {
+                                closed_qty: Some(rem_a),
+                                exit_px_a: px_a,
+                                exit_px_b: 0.0,
+                                close_reason: "signal_close_partial",
+                                now,
+                                pre_live_a: Some(&live_a),
+                                pre_live_b: Some(&live_b),
+                            },
                             ClosedLeg::LegA,
                         );
                     }
@@ -834,13 +851,15 @@ pub(crate) async fn execute(
                         record_round_close_leg(
                             deps,
                             inst,
-                            Some(rem_b),
-                            0.0,
-                            px_b,
-                            "signal_close_partial",
-                            now,
-                            Some(&live_a),
-                            Some(&live_b),
+                            &crate::strategy::round_tracker::RoundCloseInput {
+                                closed_qty: Some(rem_b),
+                                exit_px_a: 0.0,
+                                exit_px_b: px_b,
+                                close_reason: "signal_close_partial",
+                                now,
+                                pre_live_a: Some(&live_a),
+                                pre_live_b: Some(&live_b),
+                            },
                             ClosedLeg::LegB,
                         );
                     }
@@ -900,13 +919,15 @@ pub(crate) async fn execute(
             record_round_close(
                 deps,
                 inst,
-                Some(matched),
-                px_a,
-                px_b,
-                "signal_close",
-                now,
-                Some(&live_a),
-                Some(&live_b),
+                &crate::strategy::round_tracker::RoundCloseInput {
+                    closed_qty: Some(matched),
+                    exit_px_a: px_a,
+                    exit_px_b: px_b,
+                    close_reason: "signal_close",
+                    now,
+                    pre_live_a: Some(&live_a),
+                    pre_live_b: Some(&live_b),
+                },
             );
             let (rem_a, rem_b) = match reconcile_post_net {
                 Some((post_a, post_b)) => (post_a.abs(), post_b.abs()),
@@ -943,12 +964,14 @@ pub(crate) async fn execute(
             top_up_isolated_legs_after_open(
                 deps,
                 inst,
-                &ia.side,
-                &ib.side,
-                new_abs_qty,
-                matched,
-                px_a,
-                px_b,
+                &crate::strategy::runtime::IsolatedTopUpCtx {
+                    side_a: &ia.side,
+                    side_b: &ib.side,
+                    new_abs_qty,
+                    filled_qty: matched,
+                    px_a,
+                    px_b,
+                },
             )
             .await;
         }

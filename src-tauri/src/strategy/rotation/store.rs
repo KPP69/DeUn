@@ -191,18 +191,22 @@ pub fn delete_rotation_state(engine: &DataEngine, strategy_id: &str) -> Result<(
         .map_err(|e| format!("删除轮换状态失败: {e}"))
 }
 
+/// Input fields for [`record_rotation_cycle`].
+pub struct RotationCycleInput<'a> {
+    pub strategy_id: &'a str,
+    pub symbol: &'a str,
+    pub plan: &'a str,
+    pub reason: &'a str,
+    pub urgent: bool,
+    pub dry_run: bool,
+    pub detail_json: Option<&'a str>,
+    pub now_ms: i64,
+}
+
 /// Append one completed cycle to `rotation_cycles`.
-#[allow(clippy::too_many_arguments)]
 pub fn record_rotation_cycle(
     engine: &DataEngine,
-    strategy_id: &str,
-    symbol: &str,
-    plan: &str,
-    reason: &str,
-    urgent: bool,
-    dry_run: bool,
-    detail_json: Option<&str>,
-    now_ms: i64,
+    input: &RotationCycleInput<'_>,
 ) -> Result<(), String> {
     engine
         .transaction(|conn| {
@@ -211,14 +215,14 @@ pub fn record_rotation_cycle(
                     strategy_id, symbol, plan, reason, urgent, dry_run, detail_json, created_at_ms
                  ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
                 params![
-                    strategy_id,
-                    symbol,
-                    plan,
-                    reason,
-                    if urgent { 1 } else { 0 },
-                    if dry_run { 1 } else { 0 },
-                    detail_json,
-                    now_ms
+                    input.strategy_id,
+                    input.symbol,
+                    input.plan,
+                    input.reason,
+                    if input.urgent { 1 } else { 0 },
+                    if input.dry_run { 1 } else { 0 },
+                    input.detail_json,
+                    input.now_ms
                 ],
             ).map_err(|e| e.to_string())?;
             Ok(())
@@ -259,6 +263,84 @@ pub fn list_rotation_cycles(
             let mut out = Vec::new();
             for rec in rows.flatten() {
                 out.push(rec);
+            }
+            Ok(out)
+        })
+        .unwrap_or_default()
+}
+
+/// Canonical `premium_minutes.pair_key` for `rotation`, prefixed with `rot|` so
+/// rows never collide with `spread` entries sharing the same SQLite table.
+pub fn rotation_basis_pair_key(ex_a: &str, sym_a: &str, ex_b: &str, sym_b: &str) -> String {
+    format!(
+        "rot|{}|{}|{}|{}",
+        ex_a.trim().to_ascii_lowercase(),
+        sym_a.trim().to_ascii_uppercase(),
+        ex_b.trim().to_ascii_lowercase(),
+        sym_b.trim().to_ascii_uppercase()
+    )
+}
+
+/// Upsert one minute-bucketed basis sample into `premium_minutes` under `pair_key`.
+/// Non-finite `basis_bps` values are ignored.
+pub fn record_rotation_basis_minute(
+    engine: &DataEngine,
+    pair_key: &str,
+    ts_ms: i64,
+    basis_bps: f64,
+) -> Result<(), String> {
+    if !basis_bps.is_finite() || pair_key.trim().is_empty() {
+        return Ok(());
+    }
+    let minute_ts = ts_ms.div_euclid(60_000) * 60_000;
+    engine
+        .transaction(|conn| {
+            conn.execute(
+                "INSERT INTO premium_minutes (
+                    pair_key, minute_ts, bid_a, ask_a, bid_b, ask_b,
+                    premium_open, premium_high, premium_low, premium_close,
+                    premium_mean, premium_std_bps, sell_edge_max_bps, buy_edge_max_bps, samples
+                 ) VALUES (?1, ?2, 0.0, 0.0, 0.0, 0.0, ?3, ?3, ?3, ?3, ?3, 0.0, 0.0, 0.0, 1)
+                 ON CONFLICT(pair_key, minute_ts) DO UPDATE SET
+                    premium_high = MAX(premium_high, excluded.premium_high),
+                    premium_low = MIN(premium_low, excluded.premium_low),
+                    premium_close = excluded.premium_close,
+                    premium_mean = (premium_mean * samples + excluded.premium_close) / (samples + 1),
+                    samples = samples + 1",
+                params![pair_key, minute_ts, basis_bps],
+            )
+            .map_err(|e| e.to_string())?;
+            Ok(())
+        })
+        .map_err(|e| format!("写入轮换基差分钟历史失败: {e}"))
+}
+
+/// Load persisted minute-bucketed `(minute_ts, basis_bps)` history for `pair_key` since `since_ms`.
+pub fn load_rotation_basis_history(
+    engine: &DataEngine,
+    pair_key: &str,
+    since_ms: i64,
+) -> Vec<(i64, f64)> {
+    engine
+        .transaction(|conn| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT minute_ts, premium_close
+                     FROM premium_minutes
+                     WHERE pair_key = ?1 AND minute_ts >= ?2
+                     ORDER BY minute_ts ASC",
+                )
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map(params![pair_key, since_ms], |r| {
+                    Ok((r.get::<_, i64>(0)?, r.get::<_, f64>(1)?))
+                })
+                .map_err(|e| e.to_string())?;
+            let mut out = Vec::new();
+            for (ts, val) in rows.flatten() {
+                if val.is_finite() {
+                    out.push((ts, val));
+                }
             }
             Ok(out)
         })
@@ -312,14 +394,16 @@ mod tests {
 
         record_rotation_cycle(
             &engine,
-            "rot-1",
-            "SOL",
-            "空A多B",
-            "达到轮换周期上限",
-            false,
-            false,
-            Some("{\"netPnlUsd\":12.34}"),
-            1_700_003_600_000,
+            &RotationCycleInput {
+                strategy_id: "rot-1",
+                symbol: "SOL",
+                plan: "空A多B",
+                reason: "达到轮换周期上限",
+                urgent: false,
+                dry_run: false,
+                detail_json: Some("{\"netPnlUsd\":12.34}"),
+                now_ms: 1_700_003_600_000,
+            },
         )
         .unwrap();
         let cycles = list_rotation_cycles(&engine, "rot-1", 10);
@@ -437,6 +521,55 @@ mod tests {
             &super::super::params::RotationParams::default(),
         );
         assert_eq!(after_tick.phase, RotationPhase::Paused);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn rotation_basis_history_roundtrips_and_isolates_from_spread_keys() {
+        let root = std::env::temp_dir().join(format!("deun_rot_basis_test_{}", uuid::Uuid::new_v4()));
+        let data_dir = root.join("data");
+        let paths = PortablePaths {
+            db_path: data_dir.join("deun.db"),
+            log_dir: data_dir.join("logs"),
+            vault_key_path: data_dir.join("vault.key"),
+            vault_enc_path: data_dir.join("vault.enc"),
+            root: root.clone(),
+            data_dir,
+        };
+        let engine = DataEngine::open(paths).unwrap();
+        let rot_key = rotation_basis_pair_key("Hyperliquid", "btc", "Arcus", "btc-usd");
+        assert_eq!(rot_key, "rot|hyperliquid|BTC|arcus|BTC-USD");
+        let spread_key = "hyperliquid|BTC|arcus|BTC-USD";
+        // Seed a spread row sharing the same table and minute bucket.
+        let t0 = 1_700_000_040_000i64;
+        engine
+            .transaction(|conn| {
+                conn.execute(
+                    "INSERT INTO premium_minutes (
+                        pair_key, minute_ts, bid_a, ask_a, bid_b, ask_b,
+                        premium_open, premium_high, premium_low, premium_close,
+                        premium_mean, premium_std_bps, sell_edge_max_bps, buy_edge_max_bps, samples
+                     ) VALUES (?1, ?2, 0.0, 0.0, 0.0, 0.0, 99.0, 99.0, 99.0, 99.0, 99.0, 0.0, 0.0, 0.0, 1)",
+                    params![spread_key, (t0 / 60_000) * 60_000],
+                )
+                .map_err(|e| e.to_string())?;
+                Ok(())
+            })
+            .unwrap();
+
+        record_rotation_basis_minute(&engine, &rot_key, t0, 5.0).unwrap();
+        record_rotation_basis_minute(&engine, &rot_key, t0 + 10_000, -2.5).unwrap();
+        record_rotation_basis_minute(&engine, &rot_key, t0 + 60_000, 3.0).unwrap();
+        // Non-finite values must be ignored.
+        record_rotation_basis_minute(&engine, &rot_key, t0 + 120_000, f64::NAN).unwrap();
+
+        let hist = load_rotation_basis_history(&engine, &rot_key, 0);
+        assert_eq!(hist.len(), 2);
+        assert_eq!(hist[0], ((t0 / 60_000) * 60_000, -2.5));
+        assert_eq!(hist[1], (((t0 + 60_000) / 60_000) * 60_000, 3.0));
+        let spread_hist = load_rotation_basis_history(&engine, spread_key, 0);
+        assert_eq!(spread_hist.len(), 1);
+        assert_eq!(spread_hist[0].1, 99.0);
         let _ = std::fs::remove_dir_all(&root);
     }
 }

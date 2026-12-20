@@ -394,36 +394,50 @@ fn parse_arcus_tpsl(v: &Value) -> Option<String> {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn build_position_tpsl_order_entry(
+struct PositionTpslEntrySpec<'a> {
     market_id: u64,
-    side_str: &str,
-    order_type: &str,
+    side_str: &'a str,
+    order_type: &'a str,
     rounded_dec: Decimal,
     trigger_dec: Decimal,
-    tpsl: &str,
-    time_in_force: &str,
+    tpsl: &'a str,
+    time_in_force: &'a str,
     good_til_us: i64,
-    cloid: &str,
-) -> Value {
-    let tpsl_type = if tpsl == "tp" { "TAKE_PROFIT" } else { "STOP_LOSS" };
+    cloid: &'a str,
+}
+
+fn build_position_tpsl_order_entry(spec: &PositionTpslEntrySpec<'_>) -> Value {
+    let tpsl_type = if spec.tpsl == "tp" { "TAKE_PROFIT" } else { "STOP_LOSS" };
     let mut order_obj = json!({
-        "marketId": market_id,
-        "orderSide": side_str,
-        "orderType": order_type,
+        "marketId": spec.market_id,
+        "orderSide": spec.side_str,
+        "orderType": spec.order_type,
         "quantity": "0",
-        "price": format_decimal(rounded_dec),
-        "stopPrice": format_decimal(trigger_dec),
+        "price": format_decimal(spec.rounded_dec),
+        "stopPrice": format_decimal(spec.trigger_dec),
         "tpslType": tpsl_type,
         "isPositionTPSL": true,
-        "timeInForce": time_in_force,
-        "goodTilTime": good_til_us.to_string(),
+        "timeInForce": spec.time_in_force,
+        "goodTilTime": spec.good_til_us.to_string(),
         "reduceOnly": true,
     });
-    if is_valid_arcus_cloid(cloid) {
-        order_obj["clientId"] = json!(cloid.to_ascii_lowercase());
+    if is_valid_arcus_cloid(spec.cloid) {
+        order_obj["clientId"] = json!(spec.cloid.to_ascii_lowercase());
     }
     order_obj
+}
+
+struct CanonicalOrderPayload<'a> {
+    address: &'a str,
+    market_id: u64,
+    side: i64,
+    tif: i64,
+    p: i64,
+    q: i64,
+    reduce_only: bool,
+    cloid: &'a str,
+    ts_ns: i64,
+    good_til_us: i64,
 }
 
 fn check_batch_tpsl_leg(leg: &Value) -> VenueResult<()> {
@@ -729,70 +743,42 @@ impl ArcusAdapter {
     /// The signed canonical payload for a place (op 1). Pure: the
     /// caller supplies the timestamp and goodTilTime, so the exact
     /// bytes are testable.
-    #[allow(clippy::too_many_arguments)]
-    fn place_canonical(
-        address: &str,
-        market_id: u64,
-        side: i64,
-        tif: i64,
-        p: i64,
-        q: i64,
-        reduce_only: bool,
-        cloid: &str,
-        ts_ns: i64,
-        good_til_us: i64,
-    ) -> String {
+    fn canonical_order_msg(op: i64, payload: &CanonicalOrderPayload<'_>) -> String {
         let mut pairs: Vec<(&str, Value)> = vec![
-            ("ad", json!(address.to_lowercase())),
+            ("ad", json!(payload.address.to_lowercase())),
             ("ai", json!(0)),
-            ("ct", json!(ts_ns)),
-            ("g", json!(good_til_us * 1000)),
-            ("m", json!(market_id)),
-            ("op", json!(1)),
-            ("p", json!(p)),
-            ("q", json!(q)),
-            ("r", json!(if reduce_only { 1 } else { 0 })),
-            ("s", json!(side)),
-            ("t", json!(tif)),
+            ("ct", json!(payload.ts_ns)),
+            ("g", json!(payload.good_til_us * 1000)),
+            ("m", json!(payload.market_id)),
+            ("op", json!(op)),
+            ("p", json!(payload.p)),
+            ("q", json!(payload.q)),
+            ("r", json!(if payload.reduce_only { 1 } else { 0 })),
+            ("s", json!(payload.side)),
+            ("t", json!(payload.tif)),
             ("v", json!(1)),
         ];
-        if is_valid_arcus_cloid(cloid) {
-            pairs.push(("c", json!(cloid.to_ascii_lowercase())));
+        if is_valid_arcus_cloid(payload.cloid) {
+            pairs.push(("c", json!(payload.cloid.to_ascii_lowercase())));
         }
         sign::canonical_json(&pairs)
     }
 
+    fn place_canonical(payload: &CanonicalOrderPayload<'_>) -> String {
+        Self::canonical_order_msg(1, payload)
+    }
+
     /// The signed canonical payload for a `positionTpsl` batch place (`op = 4`).
     /// Uses flat keys (`q = 0`, `r = 1`, `op = 4`) matching Arcus Scheme 1 without nested `os`.
-    #[allow(clippy::too_many_arguments)]
-    fn batch_tpsl_canonical(
-        address: &str,
-        market_id: u64,
-        side: i64,
-        tif: i64,
-        p: i64,
-        cloid: &str,
-        ts_ns: i64,
-        good_til_us: i64,
-    ) -> String {
-        let mut pairs: Vec<(&str, Value)> = vec![
-            ("ad", json!(address.to_lowercase())),
-            ("ai", json!(0)),
-            ("ct", json!(ts_ns)),
-            ("g", json!(good_til_us * 1000)),
-            ("m", json!(market_id)),
-            ("op", json!(4)),
-            ("p", json!(p)),
-            ("q", json!(0)),
-            ("r", json!(1)),
-            ("s", json!(side)),
-            ("t", json!(tif)),
-            ("v", json!(1)),
-        ];
-        if is_valid_arcus_cloid(cloid) {
-            pairs.push(("c", json!(cloid.to_ascii_lowercase())));
-        }
-        sign::canonical_json(&pairs)
+    fn batch_tpsl_canonical(payload: &CanonicalOrderPayload<'_>) -> String {
+        Self::canonical_order_msg(
+            4,
+            &CanonicalOrderPayload {
+                q: 0,
+                reduce_only: true,
+                ..*payload
+            },
+        )
     }
 
     /// POST /v1/placeOrder (op 1): tick-rounded, exact ticks and
@@ -880,20 +866,54 @@ impl ArcusAdapter {
             let _write_guard = self.write_lock.lock().await;
             let ts = sign::now_ns();
             let good_til = sign::good_til_us();
-            let sl_msg = Self::batch_tpsl_canonical(
-                &self.address, market.market_id, sl_p.0, sl_p.2, sl_p.7, &sl_p.9, ts, good_til,
-            );
-            let tp_msg = Self::batch_tpsl_canonical(
-                &self.address, market.market_id, tp_p.0, tp_p.2, tp_p.7, &tp_p.9, ts, good_til,
-            );
+            let sl_msg = Self::batch_tpsl_canonical(&CanonicalOrderPayload {
+                address: &self.address,
+                market_id: market.market_id,
+                side: sl_p.0,
+                tif: sl_p.2,
+                p: sl_p.7,
+                q: 0,
+                reduce_only: true,
+                cloid: &sl_p.9,
+                ts_ns: ts,
+                good_til_us: good_til,
+            });
+            let tp_msg = Self::batch_tpsl_canonical(&CanonicalOrderPayload {
+                address: &self.address,
+                market_id: market.market_id,
+                side: tp_p.0,
+                tif: tp_p.2,
+                p: tp_p.7,
+                q: 0,
+                reduce_only: true,
+                cloid: &tp_p.9,
+                ts_ns: ts,
+                good_til_us: good_til,
+            });
             let sl_sig = self.signer.sign_hex(sl_msg.as_bytes());
             let tp_sig = self.signer.sign_hex(tp_msg.as_bytes());
-            let mut sl_obj = build_position_tpsl_order_entry(
-                market.market_id, sl_p.1, sl_p.3, sl_p.5, sl_p.6, sl_p.8, sl_p.4, good_til, &sl_p.9,
-            );
-            let mut tp_obj = build_position_tpsl_order_entry(
-                market.market_id, tp_p.1, tp_p.3, tp_p.5, tp_p.6, tp_p.8, tp_p.4, good_til, &tp_p.9,
-            );
+            let mut sl_obj = build_position_tpsl_order_entry(&PositionTpslEntrySpec {
+                market_id: market.market_id,
+                side_str: sl_p.1,
+                order_type: sl_p.3,
+                rounded_dec: sl_p.5,
+                trigger_dec: sl_p.6,
+                tpsl: sl_p.8,
+                time_in_force: sl_p.4,
+                good_til_us: good_til,
+                cloid: &sl_p.9,
+            });
+            let mut tp_obj = build_position_tpsl_order_entry(&PositionTpslEntrySpec {
+                market_id: market.market_id,
+                side_str: tp_p.1,
+                order_type: tp_p.3,
+                rounded_dec: tp_p.5,
+                trigger_dec: tp_p.6,
+                tpsl: tp_p.8,
+                time_in_force: tp_p.4,
+                good_til_us: good_til,
+                cloid: &tp_p.9,
+            });
             if let Some(m) = sl_obj.as_object_mut() {
                 m.insert("address".into(), json!(self.address));
                 m.insert("accountIndex".into(), json!(0));
@@ -1029,28 +1049,30 @@ impl ArcusAdapter {
                 let _write_guard = self.write_lock.lock().await;
                 let ts = sign::now_ns();
                 let good_til = sign::good_til_us();
-                let msg = Self::batch_tpsl_canonical(
-                    &self.address,
-                    market.market_id,
+                let msg = Self::batch_tpsl_canonical(&CanonicalOrderPayload {
+                    address: &self.address,
+                    market_id: market.market_id,
                     side,
                     tif,
                     p,
-                    &cloid,
-                    ts,
-                    good_til,
-                );
+                    q: 0,
+                    reduce_only: true,
+                    cloid: &cloid,
+                    ts_ns: ts,
+                    good_til_us: good_til,
+                });
                 let order_sig = self.signer.sign_hex(msg.as_bytes());
-                let mut order_obj = build_position_tpsl_order_entry(
-                    market.market_id,
+                let mut order_obj = build_position_tpsl_order_entry(&PositionTpslEntrySpec {
+                    market_id: market.market_id,
                     side_str,
                     order_type,
                     rounded_dec,
                     trigger_dec,
                     tpsl,
                     time_in_force,
-                    good_til,
-                    &cloid,
-                );
+                    good_til_us: good_til,
+                    cloid: &cloid,
+                });
                 if let Some(m) = order_obj.as_object_mut() {
                     m.insert("address".into(), json!(self.address));
                     m.insert("accountIndex".into(), json!(0));
@@ -1132,18 +1154,18 @@ impl ArcusAdapter {
             let _write_guard = self.write_lock.lock().await;
             let ts = sign::now_ns();
             let good_til = sign::good_til_us();
-            let msg = Self::place_canonical(
-                &self.address,
-                market.market_id,
+            let msg = Self::place_canonical(&CanonicalOrderPayload {
+                address: &self.address,
+                market_id: market.market_id,
                 side,
                 tif,
                 p,
                 q,
-                req.reduce_only,
-                &cloid,
-                ts,
-                good_til,
-            );
+                reduce_only: req.reduce_only,
+                cloid: &cloid,
+                ts_ns: ts,
+                good_til_us: good_til,
+            });
             let mut body = json!({
                 "address": self.address,
                 "accountIndex": 0,
@@ -1638,6 +1660,97 @@ impl ArcusAdapter {
             .map(|f| parse_fill(f, &info))
             .collect())
     }
+
+    /// Query realized funding payments from Arcus `GET /v1/funding`
+    /// (`from` uses epoch microseconds).
+    pub(crate) async fn query_funding_payments_arcus(
+        &self,
+        symbol: &str,
+        since_ms: i64,
+    ) -> VenueResult<Vec<crate::core::types::FundingPayment>> {
+        self.check_cool()?;
+        let clamped_since = since_ms.max(0);
+        let since_us = clamped_since.saturating_mul(1_000);
+        let sym = symbol.trim();
+        let path = format!(
+            "/v1/funding?address={}&accountIndex=0&market={}&from={since_us}",
+            self.address, sym
+        );
+        let v = self.unsigned_get(&path).await?;
+        Ok(parse_arcus_funding_payments(&v, sym, clamped_since))
+    }
+}
+
+fn parse_flexible_ts_ms(val: &Value) -> Option<i64> {
+    if let Some(n) = val.as_i64() {
+        return Some(to_ms(n));
+    }
+    if let Some(s) = val.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+        if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(s) {
+            return Some(dt.timestamp_millis());
+        }
+        if let Ok(n) = s.parse::<i64>() {
+            return Some(to_ms(n));
+        }
+    }
+    None
+}
+
+/// Parse Arcus `GET /v1/funding` response into signed `FundingPayment` rows,
+/// supporting `payments`, `funding`, `data`, or top-level array envelopes.
+pub(crate) fn parse_arcus_funding_payments(
+    v: &Value,
+    symbol: &str,
+    since_ms: i64,
+) -> Vec<crate::core::types::FundingPayment> {
+    let arr_opt = v
+        .as_array()
+        .or_else(|| v["payments"].as_array())
+        .or_else(|| v["funding"].as_array())
+        .or_else(|| v["data"].as_array());
+    let Some(arr) = arr_opt else {
+        return Vec::new();
+    };
+    let target = symbol.trim();
+    if target.is_empty() {
+        return Vec::new();
+    }
+    let mut seen_ids = std::collections::HashSet::<String>::new();
+    let mut out = Vec::new();
+    for row in arr {
+        let market = row["market"]
+            .as_str()
+            .or_else(|| row["marketDisplayName"].as_str())
+            .unwrap_or("")
+            .trim();
+        if !market.eq_ignore_ascii_case(target) {
+            continue;
+        }
+        let Some(ts_ms) = parse_flexible_ts_ms(&row["time"])
+            .or_else(|| parse_flexible_ts_ms(&row["timestamp"]))
+        else {
+            continue;
+        };
+        if ts_ms < since_ms {
+            continue;
+        }
+        let amount_usd = crate::core::util::parse_finite_f64(&row["amount"])
+            .or_else(|| crate::core::util::parse_finite_f64(&row["payment"]))
+            .or_else(|| crate::core::util::parse_finite_f64(&row["funding"]));
+        let Some(amount_usd) = amount_usd else {
+            continue;
+        };
+        let id = id_str(&row["id"]);
+        if !id.is_empty() && !seen_ids.insert(id) {
+            continue;
+        }
+        out.push(crate::core::types::FundingPayment {
+            symbol: market.to_string(),
+            amount_usd,
+            ts_ms,
+        });
+    }
+    out
 }
 
 /// One fills row → the canonical fill.
@@ -1808,13 +1921,31 @@ mod tests {
         assert!(validate_arcus_cloid(&format!("0x{}", "a".repeat(65))).is_err());
         assert!(validate_arcus_cloid("legacy-non-hex-id").is_err());
 
-        let msg_hex = ArcusAdapter::place_canonical(
-            "0xabc", 1, 0, 0, 100, 10, false, "0xAbCd1234", 1, 2,
-        );
+        let msg_hex = ArcusAdapter::place_canonical(&CanonicalOrderPayload {
+            address: "0xabc",
+            market_id: 1,
+            side: 0,
+            tif: 0,
+            p: 100,
+            q: 10,
+            reduce_only: false,
+            cloid: "0xAbCd1234",
+            ts_ns: 1,
+            good_til_us: 2,
+        });
         assert!(msg_hex.contains("\"c\":\"0xabcd1234\""));
-        let msg_uuid = ArcusAdapter::place_canonical(
-            "0xabc", 1, 0, 0, 100, 10, false, uuid, 1, 2,
-        );
+        let msg_uuid = ArcusAdapter::place_canonical(&CanonicalOrderPayload {
+            address: "0xabc",
+            market_id: 1,
+            side: 0,
+            tif: 0,
+            p: 100,
+            q: 10,
+            reduce_only: false,
+            cloid: uuid,
+            ts_ns: 1,
+            good_til_us: 2,
+        });
         assert!(!msg_uuid.contains("\"c\""));
     }
 
@@ -1923,14 +2054,9 @@ mod tests {
     /// A test adapter (no network): signer from the [0x11; 32] key.
     fn adapter() -> ArcusAdapter {
         ArcusAdapter::new(
-            "arcus",
+            crate::venues::common::VenueBase::new("arcus", "acc-1".to_string(), EventBus::new(16), Arc::new(RwLock::new(HashMap::new())), Arc::new(OrderStore::new()), Arc::new(ReconcileState::new())),
             "0x1111111111111111111111111111111111111111".to_string(),
-            "acc-1".to_string(),
             Arc::new(sign::ArcusSigner::from_seed(&[0x11; 32]).expect("keypair")),
-            EventBus::new(16),
-            Arc::new(RwLock::new(HashMap::new())),
-            Arc::new(OrderStore::new()),
-            Arc::new(ReconcileState::new()),
         )
     }
 
@@ -1950,35 +2076,35 @@ mod tests {
     fn place_canonical_matches_the_vector() {
         // Same fixed inputs as sign.rs's canonical test: the place
         // builder must produce the identical bytes.
-        let msg = ArcusAdapter::place_canonical(
-            "0x1111111111111111111111111111111111111111",
-            1,
-            0,
-            0,
-            600001,
-            100000,
-            false,
-            "0xabc",
-            1795588490732000000,
-            1799044490732000,
-        );
+        let msg = ArcusAdapter::place_canonical(&CanonicalOrderPayload {
+            address: "0x1111111111111111111111111111111111111111",
+            market_id: 1,
+            side: 0,
+            tif: 0,
+            p: 600001,
+            q: 100000,
+            reduce_only: false,
+            cloid: "0xabc",
+            ts_ns: 1795588490732000000,
+            good_til_us: 1799044490732000,
+        });
         assert_eq!(
             msg,
             r#"{"ad":"0x1111111111111111111111111111111111111111","ai":0,"c":"0xabc","ct":1795588490732000000,"g":1799044490732000000,"m":1,"op":1,"p":600001,"q":100000,"r":0,"s":0,"t":0,"v":1}"#
         );
         // No cloid → the `c` key is omitted entirely.
-        let no_cloid = ArcusAdapter::place_canonical(
-            "0x1111111111111111111111111111111111111111",
-            1,
-            0,
-            0,
-            600001,
-            100000,
-            false,
-            "",
-            1795588490732000000,
-            1799044490732000,
-        );
+        let no_cloid = ArcusAdapter::place_canonical(&CanonicalOrderPayload {
+            address: "0x1111111111111111111111111111111111111111",
+            market_id: 1,
+            side: 0,
+            tif: 0,
+            p: 600001,
+            q: 100000,
+            reduce_only: false,
+            cloid: "",
+            ts_ns: 1795588490732000000,
+            good_til_us: 1799044490732000,
+        });
         assert!(!no_cloid.contains("\"c\":"));
     }
 
@@ -2080,33 +2206,35 @@ mod tests {
 
     #[test]
     fn batch_tpsl_canonical_op4_payload_flat_wire_and_untriggered_dedup() {
-        let msg = ArcusAdapter::batch_tpsl_canonical(
-            "0x1111111111111111111111111111111111111111",
-            1,
-            1,
-            2,
-            570000,
-            "0xABC",
-            1795588490732000000,
-            1799044490732000,
-        );
+        let msg = ArcusAdapter::batch_tpsl_canonical(&CanonicalOrderPayload {
+            address: "0x1111111111111111111111111111111111111111",
+            market_id: 1,
+            side: 1,
+            tif: 2,
+            p: 570000,
+            q: 0,
+            reduce_only: true,
+            cloid: "0xABC",
+            ts_ns: 1795588490732000000,
+            good_til_us: 1799044490732000,
+        });
         assert_eq!(
             msg,
             r#"{"ad":"0x1111111111111111111111111111111111111111","ai":0,"c":"0xabc","ct":1795588490732000000,"g":1799044490732000000,"m":1,"op":4,"p":570000,"q":0,"r":1,"s":1,"t":2,"v":1}"#
         );
         assert!(!msg.contains("\"os\""));
 
-        let entry = build_position_tpsl_order_entry(
-            1,
-            "SELL",
-            "MARKET",
-            to_decimal(57000.0),
-            to_decimal(60000.0),
-            "sl",
-            "IOC",
-            1799044490732000,
-            "0xABC",
-        );
+        let entry = build_position_tpsl_order_entry(&PositionTpslEntrySpec {
+            market_id: 1,
+            side_str: "SELL",
+            order_type: "MARKET",
+            rounded_dec: to_decimal(57000.0),
+            trigger_dec: to_decimal(60000.0),
+            tpsl: "sl",
+            time_in_force: "IOC",
+            good_til_us: 1799044490732000,
+            cloid: "0xABC",
+        });
         assert_eq!(entry["quantity"], "0");
         assert_eq!(entry["tpslType"], "STOP_LOSS");
         assert_eq!(entry["stopPrice"], "60000");
@@ -2403,16 +2531,18 @@ mod tests {
                 stop_px in 10.0f64..100_000.0,
                 dup_count in 1usize..5,
             ) {
-                let msg = ArcusAdapter::batch_tpsl_canonical(
-                    "0xAaBbCcDdEeFf0011223344556677889900112233",
+                let msg = ArcusAdapter::batch_tpsl_canonical(&CanonicalOrderPayload {
+                    address: "0xAaBbCcDdEeFf0011223344556677889900112233",
                     market_id,
                     side,
                     tif,
                     p,
-                    "0xDeAdBeEf",
+                    q: 0,
+                    reduce_only: true,
+                    cloid: "0xDeAdBeEf",
                     ts_ns,
-                    gtt_us,
-                );
+                    good_til_us: gtt_us,
+                });
                 let parsed: Value = serde_json::from_str(&msg).unwrap();
                 let obj = parsed.as_object().unwrap();
                 prop_assert!(obj.get("os").is_none());
@@ -2426,17 +2556,17 @@ mod tests {
                 prop_assert_eq!(keys, sorted);
 
                 let tpsl_arg = if is_tp { "tp" } else { "sl" };
-                let entry = build_position_tpsl_order_entry(
+                let entry = build_position_tpsl_order_entry(&PositionTpslEntrySpec {
                     market_id,
-                    if side == 0 { "BUY" } else { "SELL" },
-                    if tif == 2 { "MARKET" } else { "LIMIT" },
-                    to_decimal(stop_px),
-                    to_decimal(stop_px),
-                    tpsl_arg,
-                    if tif == 2 { "IOC" } else { "GTT" },
-                    gtt_us,
-                    "0xDeAdBeEf",
-                );
+                    side_str: if side == 0 { "BUY" } else { "SELL" },
+                    order_type: if tif == 2 { "MARKET" } else { "LIMIT" },
+                    rounded_dec: to_decimal(stop_px),
+                    trigger_dec: to_decimal(stop_px),
+                    tpsl: tpsl_arg,
+                    time_in_force: if tif == 2 { "IOC" } else { "GTT" },
+                    good_til_us: gtt_us,
+                    cloid: "0xDeAdBeEf",
+                });
                 prop_assert_eq!(entry["quantity"].as_str(), Some("0"));
                 prop_assert_eq!(entry["isPositionTPSL"].as_bool(), Some(true));
                 prop_assert_eq!(
@@ -2481,10 +2611,18 @@ mod tests {
                 let gtt_us = sign::good_til_us();
                 prop_assert!(gtt_us >= now_us + 32 * 24 * 3600 * 1_000_000);
                 let sample_gtt = now_us + offset_days * 24 * 3600 * 1_000_000;
-                let msg = ArcusAdapter::place_canonical(
-                    "0x1111111111111111111111111111111111111111",
-                    1, 0, 0, 600001, 100000, false, "0xabc", now_us * 1000, sample_gtt,
-                );
+                let msg = ArcusAdapter::place_canonical(&CanonicalOrderPayload {
+                    address: "0x1111111111111111111111111111111111111111",
+                    market_id: 1,
+                    side: 0,
+                    tif: 0,
+                    p: 600001,
+                    q: 100000,
+                    reduce_only: false,
+                    cloid: "0xabc",
+                    ts_ns: now_us * 1000,
+                    good_til_us: sample_gtt,
+                });
                 let needle = format!("\"g\":{}", sample_gtt * 1000);
                 prop_assert!(msg.contains(&needle));
             }
@@ -2698,5 +2836,39 @@ mod tests {
         assert_eq!(info.status, OrderStatus::Filled);
         assert!((info.filled_quantity - 0.25).abs() < 1e-9);
         assert_eq!(info.average_fill_price, Some(91234.5));
+    }
+
+    #[test]
+    fn parse_arcus_funding_payments_normalizes_us_envelopes_and_dedups() {
+        let payments_env = json!({
+            "payments": [
+                {"id": "p1", "market": "BTC-USD", "amount": "-1.50", "time": 1_700_003_600_000_000i64},
+                {"id": "p1", "market": "BTC-USD", "amount": "-1.50", "time": 1_700_003_600_000_000i64},
+                {"id": "p2", "marketDisplayName": "btc-usd", "payment": 2.25, "time": 1_700_007_200_000_000i64},
+                {"id": "p3", "market": "ETH-USD", "amount": "50.0", "time": 1_700_003_600_000_000i64},
+                {"id": "p4", "market": "BTC-USD", "amount": "10.0", "time": 1_699_999_000_000_000i64},
+                {"id": "p5", "market": "BTC-USD", "amount": "NaN", "time": 1_700_003_600_000_000i64}
+            ]
+        });
+        let rows = super::parse_arcus_funding_payments(&payments_env, "BTC-USD", 1_700_000_000_000);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].ts_ms, 1_700_003_600_000);
+        assert_eq!(rows[1].ts_ms, 1_700_007_200_000);
+        let sum: f64 = rows.iter().map(|p| p.amount_usd).sum();
+        assert!((sum - 0.75).abs() < 1e-12);
+
+        let alt_env = json!({
+            "funding": [
+                {"market": "SOL-USD", "funding": "0.40", "timestamp": "2023-11-14T23:13:20Z"}
+            ]
+        });
+        let alt_rows = super::parse_arcus_funding_payments(&alt_env, "SOL-USD", 1_700_000_000_000);
+        assert_eq!(alt_rows.len(), 1);
+        assert!((alt_rows[0].amount_usd - 0.40).abs() < 1e-12);
+
+        let bare = json!([
+            {"market": "SOL-USD", "amount": "-0.10", "time": 1_700_003_600_000i64}
+        ]);
+        assert_eq!(super::parse_arcus_funding_payments(&bare, "SOL-USD", 0).len(), 1);
     }
 }

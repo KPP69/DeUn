@@ -67,46 +67,19 @@ fn parse_order_books(v: &Value) -> Result<Vec<(String, u64)>, String> {
 use crate::venues::common::{apply_flash0_stickiness, body_snippet};
 
 impl LighterAdapter {
-    pub(crate) fn account_tag(&self) -> String {
-        self.bus.account_tag_with_exchange(&self.account_id, &self.id)
-    }
-
-    pub(crate) fn log(&self, level: &str, message: String) {
-        self.bus.log(level, "账户", message);
-    }
-
     pub(crate) fn publish_live(&self, _source: &str) {
         let snap = self.snapshot.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        crate::venues::common::publish_ws_or_rest_live(
-            &self.live,
-            &self.running,
-            &self.bus,
-            &self.ws_state,
-            &self.rest_ok,
-            &self.last_error,
-            &self.last_rest_rtt,
-            &self.account_id,
-            &self.id,
-            snap.equity,
-            Some(snap.available),
-            snap.pnl,
-            self.network.currency().to_string(),
-            snap.positions,
-        );
+        self.base.publish_ws_or_rest_live(crate::venues::common::LiveSnapshotPayload {
+            equity_usd: snap.equity,
+            available_usd: Some(snap.available),
+            pnl_usd: snap.pnl,
+            currency: self.network.currency().to_string(),
+            positions: snap.positions,
+        });
     }
 
     pub(crate) fn patch_live_status(&self, source: Option<&'static str>) {
-        if !crate::venues::common::patch_live_status_in_place(
-            &self.live,
-            &self.running,
-            &self.bus,
-            &self.ws_state,
-            &self.rest_ok,
-            &self.last_error,
-            &self.last_rest_rtt,
-            &self.account_id,
-            source,
-        ) {
+        if !self.base.patch_live_status_in_place(source) {
             self.publish_live(source.unwrap_or("rest"));
         }
     }
@@ -497,13 +470,7 @@ impl LighterAdapter {
             }
         }
         crate::reconcile::run_account_reconcile_loop(
-            &self.account_id,
-            POLL_INTERVAL,
-            &self.running,
-            &self.wake,
-            &self.stop,
-            &self.last_poll,
-            &self.reconcile,
+            crate::reconcile::AccountReconcileLoop::from_base(&self.base, POLL_INTERVAL),
             || self.ws_healthy(),
             |force| async move {
                 if !self.has_market_mapping() {
@@ -846,6 +813,15 @@ impl ExchangeAdapter for LighterAdapter {
         self.query_fills_lighter(cloid).await
     }
 
+    async fn query_funding_payments(
+        &self,
+        _account_id: &str,
+        symbol: &str,
+        since_ms: i64,
+    ) -> VenueResult<Vec<crate::core::types::FundingPayment>> {
+        self.query_funding_payments_lighter(symbol, since_ms).await
+    }
+
     async fn set_leverage(&self, symbol: &str, leverage: u32) -> VenueResult<()> {
         self.set_leverage_lighter(symbol, leverage).await
     }
@@ -957,7 +933,7 @@ mod tests {
 
     fn test_adapter() -> LighterAdapter {
         LighterAdapter::new(
-            "lighter",
+            crate::venues::common::VenueBase::new("lighter", "acc-1".to_string(), EventBus::new(16), Arc::new(RwLock::new(HashMap::new())), Arc::new(crate::store::orders::OrderStore::new()), Arc::new(ReconcileState::new())),
             LighterNetwork::Mainnet,
             0,
             4,
@@ -970,11 +946,6 @@ mod tests {
                 )
                 .unwrap(),
             ),
-            "acc-1".to_string(),
-            EventBus::new(16),
-            Arc::new(RwLock::new(HashMap::new())),
-            Arc::new(crate::store::orders::OrderStore::new()),
-            Arc::new(ReconcileState::new()),
         )
     }
 
@@ -1289,7 +1260,7 @@ mod tests {
     #[test]
     fn rest_unknown_upnl_syncs_and_prevents_ws_incremental_pnl_forgery() {
         let mut adapter = test_adapter();
-        adapter.account_id = "acc-rest-unknown-upnl".to_string();
+        adapter.base.account_id = "acc-rest-unknown-upnl".to_string();
         adapter.running.store(true, Ordering::SeqCst);
 
         // REST snapshot where BTC is missing unrealized_pnl and ETH has a valid one.

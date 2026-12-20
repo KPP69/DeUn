@@ -67,17 +67,49 @@ pub struct CorridorPlan {
     pub meets_min_corridor: bool,
 }
 
-/// Compute the liquidation move fraction `x` for a single isolated/cross leg at `leverage`.
-///
-/// For a position with initial margin fraction `1/L`, fee/slippage buffer `b`, and
-/// maintenance margin fraction `mmf`:
-/// `x = max(0, (1/L - b - mmf) / (1 - mmf))` for longs (and conservatively symmetric
-/// bounded by `1/L - b - mmf` for shorts so both directions are protected equally).
-pub fn leg_liq_distance_fraction(leverage: f64, mmf: f64, is_long: bool) -> f64 {
+/// Configuration for computing a [`CorridorPlan`] with an explicit margin buffer.
+#[derive(Debug, Clone, Copy)]
+pub struct CorridorConfig {
+    pub min_corridor_pct: f64,
+    pub close_corridor_pct: f64,
+    pub monitor_close_fraction: f64,
+    pub buffer_fraction: f64,
+}
+
+/// Compute a dynamic open fee + depth slippage buffer fraction, floored at
+/// [`OPEN_FEE_SLIPPAGE_BUFFER`] and capped at `5%` (`0.05`).
+pub fn dynamic_corridor_buffer_fraction(
+    depth_cost_bps: Option<f64>,
+    fee_round_trip_bps: f64,
+) -> f64 {
+    let depth = depth_cost_bps
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .unwrap_or(0.0);
+    let fee = if fee_round_trip_bps.is_finite() && fee_round_trip_bps > 0.0 {
+        fee_round_trip_bps
+    } else {
+        0.0
+    };
+    ((depth + fee) / 10_000.0).clamp(OPEN_FEE_SLIPPAGE_BUFFER, 0.05)
+}
+
+/// Compute the liquidation move fraction `x` for a single isolated/cross leg at `leverage`
+/// using an explicit fee/slippage margin `buffer_fraction`.
+pub fn leg_liq_distance_fraction_with_buffer(
+    leverage: f64,
+    mmf: f64,
+    is_long: bool,
+    buffer_fraction: f64,
+) -> f64 {
     if !leverage.is_finite() || leverage <= 0.0 || !mmf.is_finite() || mmf < 0.0 || mmf >= 0.5 {
         return 0.0;
     }
-    let avail = (1.0 / leverage) - OPEN_FEE_SLIPPAGE_BUFFER - mmf;
+    let buf = if buffer_fraction.is_finite() {
+        buffer_fraction.clamp(0.0, 0.25)
+    } else {
+        OPEN_FEE_SLIPPAGE_BUFFER
+    };
+    let avail = (1.0 / leverage) - buf - mmf;
     if avail <= 0.0 {
         return 0.0;
     }
@@ -88,11 +120,103 @@ pub fn leg_liq_distance_fraction(leverage: f64, mmf: f64, is_long: bool) -> f64 
     }
 }
 
+/// Compute the liquidation move fraction `x` for a single isolated/cross leg at `leverage`.
+///
+/// For a position with initial margin fraction `1/L`, fee/slippage buffer `b`, and
+/// maintenance margin fraction `mmf`:
+/// `x = max(0, (1/L - b - mmf) / (1 - mmf))` for longs (and conservatively symmetric
+/// bounded by `1/L - b - mmf` for shorts so both directions are protected equally).
+pub fn leg_liq_distance_fraction(leverage: f64, mmf: f64, is_long: bool) -> f64 {
+    leg_liq_distance_fraction_with_buffer(leverage, mmf, is_long, OPEN_FEE_SLIPPAGE_BUFFER)
+}
+
+/// Cross-venue corridor fraction `x_cross` using an explicit fee/slippage `buffer_fraction`.
+pub fn cross_corridor_fraction_with_buffer(
+    leverage: f64,
+    leg_a: LegMarginSpec,
+    leg_b: LegMarginSpec,
+    buffer_fraction: f64,
+) -> f64 {
+    let dist_a =
+        leg_liq_distance_fraction_with_buffer(leverage, leg_a.effective_mmf(), leg_a.is_long, buffer_fraction);
+    let dist_b =
+        leg_liq_distance_fraction_with_buffer(leverage, leg_b.effective_mmf(), leg_b.is_long, buffer_fraction);
+    dist_a.min(dist_b)
+}
+
 /// Cross-venue corridor fraction `x_cross`: the tighter of Leg A and Leg B's liquidation distances.
 pub fn cross_corridor_fraction(leverage: f64, leg_a: LegMarginSpec, leg_b: LegMarginSpec) -> f64 {
-    let dist_a = leg_liq_distance_fraction(leverage, leg_a.effective_mmf(), leg_a.is_long);
-    let dist_b = leg_liq_distance_fraction(leverage, leg_b.effective_mmf(), leg_b.is_long);
-    dist_a.min(dist_b)
+    cross_corridor_fraction_with_buffer(leverage, leg_a, leg_b, OPEN_FEE_SLIPPAGE_BUFFER)
+}
+
+/// Compute safe integer leverage `L_safe` and full [`CorridorPlan`] from [`CorridorConfig`].
+pub fn compute_corridor_plan_with_config(
+    anchor_px: f64,
+    leg_a: LegMarginSpec,
+    leg_b: LegMarginSpec,
+    cfg: CorridorConfig,
+) -> Option<CorridorPlan> {
+    if !anchor_px.is_finite() || anchor_px <= 0.0 {
+        return None;
+    }
+    let min_corr = (cfg.min_corridor_pct.max(0.5) / 100.0).min(0.80);
+    let close_abs = (cfg.close_corridor_pct.max(0.1) / 100.0).min(0.80);
+    let close_frac = cfg.monitor_close_fraction.clamp(0.1, 0.95);
+    let buf = if cfg.buffer_fraction.is_finite() {
+        cfg.buffer_fraction.clamp(OPEN_FEE_SLIPPAGE_BUFFER, 0.05)
+    } else {
+        OPEN_FEE_SLIPPAGE_BUFFER
+    };
+
+    let max_venue_lev = leg_a
+        .max_leverage
+        .min(leg_b.max_leverage)
+        .max(MIN_LEVERAGE)
+        .floor();
+
+    let max_lev_for_leg = |spec: LegMarginSpec| -> f64 {
+        let mmf = spec.effective_mmf();
+        let req_im = if spec.is_long {
+            min_corr * (1.0 - mmf) + mmf + buf
+        } else {
+            min_corr * (1.0 + mmf) + mmf + buf
+        };
+        if req_im <= 0.0 || !req_im.is_finite() {
+            MIN_LEVERAGE
+        } else {
+            (1.0 / req_im) * SAFETY_FACTOR
+        }
+    };
+
+    let raw_safe = max_lev_for_leg(leg_a)
+        .min(max_lev_for_leg(leg_b))
+        .min(max_venue_lev);
+    let mut safe_lev = raw_safe.floor().max(MIN_LEVERAGE);
+
+    while safe_lev > MIN_LEVERAGE
+        && cross_corridor_fraction_with_buffer(safe_lev, leg_a, leg_b, buf) < min_corr
+    {
+        safe_lev -= 1.0;
+    }
+
+    let corridor_fraction = cross_corridor_fraction_with_buffer(safe_lev, leg_a, leg_b, buf);
+    let corridor_pct = corridor_fraction * 100.0;
+    let close_trigger_fraction = (corridor_fraction * close_frac)
+        .min(close_abs)
+        .max(0.001)
+        .min(corridor_fraction.max(0.001));
+
+    Some(CorridorPlan {
+        safe_leverage: safe_lev,
+        corridor_fraction,
+        corridor_pct,
+        close_trigger_fraction,
+        upper_liq_px: anchor_px * (1.0 + corridor_fraction),
+        lower_liq_px: (anchor_px * (1.0 - corridor_fraction)).max(f64::EPSILON),
+        upper_close_px: anchor_px * (1.0 + close_trigger_fraction),
+        lower_close_px: (anchor_px * (1.0 - close_trigger_fraction)).max(f64::EPSILON),
+        meets_min_corridor: corridor_pct + 1e-9 >= cfg.min_corridor_pct,
+    })
 }
 
 /// Compute the maximum safe integer leverage `L_safe` and full [`CorridorPlan`].
@@ -109,67 +233,56 @@ pub fn compute_corridor_plan(
     close_corridor_pct: f64,
     monitor_close_fraction: f64,
 ) -> Option<CorridorPlan> {
+    compute_corridor_plan_with_config(
+        anchor_px,
+        leg_a,
+        leg_b,
+        CorridorConfig {
+            min_corridor_pct,
+            close_corridor_pct,
+            monitor_close_fraction,
+            buffer_fraction: OPEN_FEE_SLIPPAGE_BUFFER,
+        },
+    )
+}
+
+/// Tighten a theoretical [`CorridorPlan`] against live exchange-reported liquidation prices.
+///
+/// Strictly monotonic: only ever pulls `upper_*` downward or `lower_*` upward, preserving
+/// `lower_liq_px <= lower_close_px <= anchor_px <= upper_close_px <= upper_liq_px`.
+pub fn tighten_corridor_with_native_liq(
+    mut plan: CorridorPlan,
+    anchor_px: f64,
+    liq_a: Option<f64>,
+    liq_b: Option<f64>,
+    monitor_close_fraction: f64,
+) -> CorridorPlan {
     if !anchor_px.is_finite() || anchor_px <= 0.0 {
-        return None;
+        return plan;
     }
-    let min_corr = (min_corridor_pct.max(0.5) / 100.0).min(0.80);
-    let close_abs = (close_corridor_pct.max(0.1) / 100.0).min(0.80);
     let close_frac = monitor_close_fraction.clamp(0.1, 0.95);
-
-    let max_venue_lev = leg_a
-        .max_leverage
-        .min(leg_b.max_leverage)
-        .max(MIN_LEVERAGE)
-        .floor();
-
-    // Closed-form upper bound on leverage for each leg to guarantee distance >= min_corr:
-    // Long:  1/L >= min_corr * (1 - mmf) + mmf + b
-    // Short: 1/L >= min_corr * (1 + mmf) + mmf + b
-    let max_lev_for_leg = |spec: LegMarginSpec| -> f64 {
-        let mmf = spec.effective_mmf();
-        let req_im = if spec.is_long {
-            min_corr * (1.0 - mmf) + mmf + OPEN_FEE_SLIPPAGE_BUFFER
-        } else {
-            min_corr * (1.0 + mmf) + mmf + OPEN_FEE_SLIPPAGE_BUFFER
-        };
-        if req_im <= 0.0 || !req_im.is_finite() {
-            MIN_LEVERAGE
-        } else {
-            (1.0 / req_im) * SAFETY_FACTOR
+    for liq in [liq_a, liq_b].into_iter().flatten() {
+        if !liq.is_finite() || liq <= 0.0 {
+            continue;
         }
-    };
-
-    let raw_safe = max_lev_for_leg(leg_a)
-        .min(max_lev_for_leg(leg_b))
-        .min(max_venue_lev);
-    let mut safe_lev = raw_safe.floor().max(MIN_LEVERAGE);
-
-    // Step down if integer rounding violated `min_corr`.
-    while safe_lev > MIN_LEVERAGE && cross_corridor_fraction(safe_lev, leg_a, leg_b) < min_corr {
-        safe_lev -= 1.0;
+        if liq > anchor_px {
+            let soft_hi = (anchor_px + (liq - anchor_px) * close_frac).min(liq);
+            plan.upper_liq_px = plan.upper_liq_px.min(liq);
+            plan.upper_close_px = plan.upper_close_px.min(soft_hi).min(plan.upper_liq_px);
+        } else if liq < anchor_px {
+            let soft_lo = (anchor_px - (anchor_px - liq) * close_frac).max(liq);
+            plan.lower_liq_px = plan.lower_liq_px.max(liq);
+            plan.lower_close_px = plan.lower_close_px.max(soft_lo).max(plan.lower_liq_px);
+        }
     }
-
-    let corridor_fraction = cross_corridor_fraction(safe_lev, leg_a, leg_b);
-    let corridor_pct = corridor_fraction * 100.0;
-    // Close trigger sits strictly inside the liquidation corridor:
-    // min(corridor_fraction * close_frac, close_abs) if close_abs < corridor_fraction,
-    // or more conservatively the tighter (smaller) move threshold so we exit early.
-    let close_trigger_fraction = (corridor_fraction * close_frac)
-        .min(close_abs)
-        .max(0.001)
-        .min(corridor_fraction.max(0.001));
-
-    Some(CorridorPlan {
-        safe_leverage: safe_lev,
-        corridor_fraction,
-        corridor_pct,
-        close_trigger_fraction,
-        upper_liq_px: anchor_px * (1.0 + corridor_fraction),
-        lower_liq_px: (anchor_px * (1.0 - corridor_fraction)).max(f64::EPSILON),
-        upper_close_px: anchor_px * (1.0 + close_trigger_fraction),
-        lower_close_px: (anchor_px * (1.0 - close_trigger_fraction)).max(f64::EPSILON),
-        meets_min_corridor: corridor_pct + 1e-9 >= min_corridor_pct,
-    })
+    let up_frac = ((plan.upper_liq_px - anchor_px) / anchor_px).max(0.0);
+    let dn_frac = ((anchor_px - plan.lower_liq_px) / anchor_px).max(0.0);
+    plan.corridor_fraction = up_frac.min(dn_frac);
+    plan.corridor_pct = plan.corridor_fraction * 100.0;
+    let up_close = ((plan.upper_close_px - anchor_px) / anchor_px).max(0.0);
+    let dn_close = ((anchor_px - plan.lower_close_px) / anchor_px).max(0.0);
+    plan.close_trigger_fraction = up_close.min(dn_close);
+    plan
 }
 
 /// Check whether the current mark price has breached the soft close corridor.
@@ -267,6 +380,41 @@ mod tests {
         assert!(can_safely_rebase(98.0, 100.0, Some(97.0), Some(103.0), 3.0));
         assert!(!can_safely_rebase(98.0, 100.0, Some(97.01), Some(103.0), 3.0));
         assert!(!can_safely_rebase(98.0, 100.0, Some(97.0), Some(102.99), 3.0));
+    }
+
+    #[test]
+    fn dynamic_buffer_and_native_liq_tightening_only_shrink_bounds() {
+        assert_eq!(dynamic_corridor_buffer_fraction(None, 0.0), OPEN_FEE_SLIPPAGE_BUFFER);
+        assert!((dynamic_corridor_buffer_fraction(Some(10.0), 15.0) - 0.0025).abs() < 1e-12);
+        assert_eq!(dynamic_corridor_buffer_fraction(Some(900.0), 100.0), 0.05);
+
+        let a = LegMarginSpec { max_leverage: 20.0, maintenance_margin_fraction: Some(0.01), is_long: true };
+        let b = LegMarginSpec { max_leverage: 20.0, maintenance_margin_fraction: Some(0.01), is_long: false };
+        let base = compute_corridor_plan_with_config(
+            100.0,
+            a,
+            b,
+            CorridorConfig {
+                min_corridor_pct: 4.0,
+                close_corridor_pct: 3.0,
+                monitor_close_fraction: 0.5,
+                buffer_fraction: dynamic_corridor_buffer_fraction(Some(20.0), 20.0),
+            },
+        )
+        .unwrap();
+        let tightened = tighten_corridor_with_native_liq(base, 100.0, Some(98.0), Some(102.0), 0.5);
+        assert!(tightened.upper_liq_px <= base.upper_liq_px && tightened.upper_liq_px == 102.0);
+        assert!(tightened.lower_liq_px >= base.lower_liq_px && tightened.lower_liq_px == 98.0);
+        assert!((tightened.upper_close_px - 101.0).abs() < 1e-12);
+        assert!((tightened.lower_close_px - 99.0).abs() < 1e-12);
+        assert!(tightened.lower_liq_px <= tightened.lower_close_px);
+        assert!(tightened.lower_close_px < 100.0);
+        assert!(100.0 < tightened.upper_close_px);
+        assert!(tightened.upper_close_px <= tightened.upper_liq_px);
+        // Wider native liq must never loosen the theoretical corridor.
+        let untouched = tighten_corridor_with_native_liq(base, 100.0, Some(50.0), Some(150.0), 0.5);
+        assert_eq!(untouched.upper_liq_px, base.upper_liq_px);
+        assert_eq!(untouched.lower_liq_px, base.lower_liq_px);
     }
 
     proptest! {

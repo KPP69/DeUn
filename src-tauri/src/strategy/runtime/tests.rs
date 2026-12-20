@@ -776,13 +776,15 @@ async fn record_round_close_handles_partial_close_and_restart_fallback() {
     record_round_close(
         &h.deps,
         &inst,
-        Some(0.6),
-        100.0,
-        101.0,
-        "signal_close",
-        now + 2000,
-        None,
-        None,
+        &crate::strategy::round_tracker::RoundCloseInput {
+            closed_qty: Some(0.6),
+            exit_px_a: 100.0,
+            exit_px_b: 101.0,
+            close_reason: "signal_close",
+            now: now + 2000,
+            pre_live_a: None,
+            pre_live_b: None,
+        },
     );
     assert_eq!(h.deps.db.list_strategy_records(10).unwrap().len(), 1);
     assert!(h.deps.open_rounds.lock().unwrap().contains_key(&inst.id));
@@ -790,13 +792,15 @@ async fn record_round_close_handles_partial_close_and_restart_fallback() {
     record_round_close(
         &h.deps,
         &inst,
-        Some(0.4),
-        100.0,
-        101.0,
-        "signal_close",
-        now + 3000,
-        None,
-        None,
+        &crate::strategy::round_tracker::RoundCloseInput {
+            closed_qty: Some(0.4),
+            exit_px_a: 100.0,
+            exit_px_b: 101.0,
+            close_reason: "signal_close",
+            now: now + 3000,
+            pre_live_a: None,
+            pre_live_b: None,
+        },
     );
     assert_eq!(h.deps.db.list_strategy_records(10).unwrap().len(), 2);
     assert!(!h.deps.open_rounds.lock().unwrap().contains_key(&inst.id));
@@ -813,13 +817,15 @@ async fn record_round_close_handles_partial_close_and_restart_fallback() {
     record_round_close(
         &h.deps,
         &inst,
-        Some(1.0),
-        98.0,
-        99.0,
-        "signal_close",
-        now + 4000,
-        Some(&pre_a),
-        Some(&pre_b),
+        &crate::strategy::round_tracker::RoundCloseInput {
+            closed_qty: Some(1.0),
+            exit_px_a: 98.0,
+            exit_px_b: 99.0,
+            close_reason: "signal_close",
+            now: now + 4000,
+            pre_live_a: Some(&pre_a),
+            pre_live_b: Some(&pre_b),
+        },
     );
     let recs = h.deps.db.list_strategy_records(10).unwrap();
     assert_eq!(recs.len(), 3);
@@ -1015,13 +1021,15 @@ mod prop_tests {
             record_round_close(
                 &deps,
                 &inst,
-                Some(qty),
-                exit_a,
-                exit_b,
-                "signal_close",
-                10_000,
-                Some(&pre_a),
-                Some(&pre_b),
+                &crate::strategy::round_tracker::RoundCloseInput {
+                    closed_qty: Some(qty),
+                    exit_px_a: exit_a,
+                    exit_px_b: exit_b,
+                    close_reason: "signal_close",
+                    now: 10_000,
+                    pre_live_a: Some(&pre_a),
+                    pre_live_b: Some(&pre_b),
+                },
             );
 
             let recs = db.list_strategy_records(5).unwrap();

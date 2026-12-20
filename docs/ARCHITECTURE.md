@@ -23,13 +23,13 @@
 | `src-tauri/src/bus/` | 内存事件总线与 33ms 批量 `market://books` 合帧推送 |
 | `src-tauri/src/vault/` | `./data/vault.key` + `vault.enc`（AES-256-GCM） |
 | `src-tauri/src/accounts/` | 账户 CRUD 与凭证边界校验 |
-| `src-tauri/src/venues/` | 6 家 DEX 适配器 + `common.rs` 公共 WS 循环与格式化 |
-| `src-tauri/src/market/` | 标的目录（`catalog.rs`）与账户状态唯一写者（`sync.rs`） |
+| `src-tauri/src/venues/` | 6 家 DEX 适配器（组合 `VenueBase`）+ `common.rs` 公共 WS 循环 |
+| `src-tauri/src/market/` | 双层索引目录（`catalog.rs`）与账户唯一写者（`sync.rs`） |
 | `src-tauri/src/data_engine/` | SQLite WAL（`mod.rs`，含 `PRAGMA user_version` v1 迁移）与行情 WS |
 | `src-tauri/src/store/` | 内存订单/成交存储（`orders.rs`，`VecDeque` O(1) 终态淘汰） |
 | `src-tauri/src/reconcile/` | 统一对账中心（20s/1s 校对 + `SyncWatermark` 单调守卫） |
-| `src-tauri/src/execution/` | 唯一写路径、`hedge.rs` TP/SL 护栏与终态确认 |
-| `src-tauri/src/strategy/` | `runtime/` 调度、`rescue/` 救援、`spread/` 与 `rotation/` 引擎 |
+| `src-tauri/src/execution/` | 唯一写路径、保证金硬熔断（`validate_pre_trade_margin_cap`）与 `hedge.rs` |
+| `src-tauri/src/strategy/` | `runtime/`（含 `RoundLockOutcome`）、`rescue/`、`spread/` 与 `rotation/` |
 | `src-tauri/src/commands/` | Tauri IPC 薄封装（36 命令，统一 `camelCase` DTO） |
 | `src-tauri/tests/` | `gates.rs`、`integration.rs`、`formal_invariants.rs`（含 Kani 钩子） |
 

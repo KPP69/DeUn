@@ -621,13 +621,8 @@ mod tests {
         let orders = std::sync::Arc::new(crate::store::orders::OrderStore::new());
         let reconcile = std::sync::Arc::new(crate::reconcile::ReconcileState::new());
         let adapter = OndoPerpsAdapter::new(
-            "ondoperps",
-            "acc-ondo-1".into(),
+            crate::venues::common::VenueBase::new("ondoperps", "acc-ondo-1".into(), crate::bus::EventBus::new(16), live.clone(), orders, reconcile.clone()),
             signer,
-            crate::bus::EventBus::new(16),
-            live.clone(),
-            orders,
-            reconcile.clone(),
         )
         .with_sync(sync);
 
@@ -705,13 +700,8 @@ mod tests {
         let orders = std::sync::Arc::new(crate::store::orders::OrderStore::new());
         let reconcile = std::sync::Arc::new(crate::reconcile::ReconcileState::new());
         let adapter = OndoPerpsAdapter::new(
-            "ondoperps",
-            "acc-ondo-2".into(),
+            crate::venues::common::VenueBase::new("ondoperps", "acc-ondo-2".into(), crate::bus::EventBus::new(16), live.clone(), orders.clone(), reconcile.clone()),
             signer,
-            crate::bus::EventBus::new(16),
-            live.clone(),
-            orders.clone(),
-            reconcile.clone(),
         )
         .with_sync(sync);
 
@@ -848,13 +838,8 @@ mod tests {
         let orders = std::sync::Arc::new(crate::store::orders::OrderStore::new());
         let reconcile = std::sync::Arc::new(crate::reconcile::ReconcileState::new());
         let adapter = OndoPerpsAdapter::new(
-            "ondoperps",
-            "acc-ondo-inc".into(),
+            crate::venues::common::VenueBase::new("ondoperps", "acc-ondo-inc".into(), crate::bus::EventBus::new(16), live.clone(), orders, reconcile.clone()),
             signer,
-            crate::bus::EventBus::new(16),
-            live.clone(),
-            orders,
-            reconcile.clone(),
         )
         .with_sync(sync);
         adapter.running.store(true, std::sync::atomic::Ordering::SeqCst);

@@ -21,6 +21,12 @@ pub const FRESH_MS: i64 = 45_000;
 /// Hard safety cap on absolute open basis (300 bps = 3%).
 pub const MAX_OPEN_BASIS_BPS: f64 = 300.0;
 
+/// Maximum adverse basis (bps) allowed for immediate execution while the ring is still cold.
+/// Uses the `basis_bps = (px_b - px_a) / mid * 10_000` convention:
+/// - `long_a_short_b`: adverse when `basis_bps < -COLD_START_MAX_ADVERSE_BASIS_BPS`.
+/// - `short_a_long_b`: adverse when `basis_bps > COLD_START_MAX_ADVERSE_BASIS_BPS`.
+pub const COLD_START_MAX_ADVERSE_BASIS_BPS: f64 = 10.0;
+
 /// Decision produced by the entry/exit basis timing gate.
 #[derive(Debug, Clone, PartialEq)]
 pub enum TimingDecision {
@@ -96,6 +102,13 @@ impl BasisMidlineRing {
             } else {
                 break;
             }
+        }
+    }
+
+    /// Replay persisted historical `(ts_ms, basis_bps)` samples into this ring.
+    pub fn hydrate(&mut self, samples: &[(i64, f64)]) {
+        for &(ts_ms, basis_bps) in samples {
+            self.push(ts_ms, basis_bps);
         }
     }
 
@@ -207,6 +220,25 @@ impl BasisMidlineRing {
             };
         }
         if !stats.is_warm {
+            // Cold-start adverse-basis guard: avoid opening blindly into a strongly unfavorable
+            // spread before history warms up, while keeping neutral/favorable opens fast.
+            let adverse_bps = if long_a_short_b {
+                -current_basis_bps
+            } else {
+                current_basis_bps
+            };
+            if current_basis_bps.is_finite() && adverse_bps > COLD_START_MAX_ADVERSE_BASIS_BPS {
+                if timeout_sec <= 0.0 || waited_sec >= timeout_sec {
+                    return TimingDecision::TimeoutExecute {
+                        waited_sec,
+                        edge_bps: Some(-adverse_bps),
+                    };
+                }
+                return TimingDecision::Wait {
+                    edge_bps: -adverse_bps,
+                    needed_bps: -COLD_START_MAX_ADVERSE_BASIS_BPS,
+                };
+            }
             return TimingDecision::Execute {
                 edge_bps: 0.0,
                 reason: "基差窗口预热中，直接执行",
@@ -388,6 +420,40 @@ mod tests {
         let ring = BasisMidlineRing::new(4.0);
         let d = ring.evaluate_entry(10_000, 0, 305.0, true, 2.0, 30.0);
         assert!(matches!(d, TimingDecision::Blocked { .. }));
+    }
+
+    #[test]
+    fn cold_start_waits_on_adverse_basis_and_executes_when_neutral_or_timed_out() {
+        let ring = BasisMidlineRing::new(4.0);
+        // Long A / Short B: basis_bps = -25.0 is strongly adverse (> 10 bps unfavorable).
+        let d_wait_long = ring.evaluate_entry(60_000, 0, -25.0, true, 2.0, 30.0);
+        assert!(matches!(d_wait_long, TimingDecision::Wait { .. }));
+        // Timeout falls through cleanly so we never deadlock.
+        let d_to_long = ring.evaluate_entry(31 * 60_000, 0, -25.0, true, 2.0, 30.0);
+        assert!(matches!(d_to_long, TimingDecision::TimeoutExecute { .. }));
+        // Neutral (-5.0) or favorable (+15.0) executes immediately while cold.
+        let d_ok_long = ring.evaluate_entry(60_000, 0, -5.0, true, 2.0, 30.0);
+        assert!(matches!(d_ok_long, TimingDecision::Execute { .. }));
+        let d_fav_long = ring.evaluate_entry(60_000, 0, 15.0, true, 2.0, 30.0);
+        assert!(matches!(d_fav_long, TimingDecision::Execute { .. }));
+
+        // Short A / Long B: sign mirrors — +25.0 is adverse, -25.0 is favorable.
+        let d_wait_short = ring.evaluate_entry(60_000, 0, 25.0, false, 2.0, 30.0);
+        assert!(matches!(d_wait_short, TimingDecision::Wait { .. }));
+        let d_fav_short = ring.evaluate_entry(60_000, 0, -25.0, false, 2.0, 30.0);
+        assert!(matches!(d_fav_short, TimingDecision::Execute { .. }));
+    }
+
+    #[test]
+    fn hydrate_replays_history_into_warm_ring() {
+        let mut ring = BasisMidlineRing::new(4.0);
+        let samples: Vec<(i64, f64)> = (0..35).map(|m| (m * 60_000, 2.0)).collect();
+        ring.hydrate(&samples);
+        let st = ring.stats(34 * 60_000);
+        assert!(st.is_warm);
+        assert!(st.is_fresh);
+        assert_eq!(st.sample_count, 35);
+        assert!((st.midline_bps.unwrap_or(0.0) - 2.0).abs() < 1e-12);
     }
 
     #[test]

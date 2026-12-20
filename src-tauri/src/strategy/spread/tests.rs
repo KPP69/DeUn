@@ -685,7 +685,7 @@ proptest::proptest! {
 mod prop_tests {
     use proptest::prelude::*;
 
-    use crate::strategy::spread::signal::{evaluate_detailed, SpreadState};
+    use crate::strategy::spread::signal::{evaluate_detailed, LegMarket, SpreadState};
     use crate::strategy::spread::{evaluate, BookSnapshot, MarketSpec};
     use crate::strategy::testkit;
 
@@ -736,19 +736,19 @@ mod prop_tests {
             p.take_fraction = 1.0;
 
             let mut st = SpreadState::default();
-            if let Some(intents) = evaluate(&book_a, &book_b, &spec_a, &spec_b, &p, &mut st, net_qty, 10_000) {
+            if let Some(intents) = evaluate(LegMarket { book: &book_a, spec: &spec_a }, LegMarket { book: &book_b, spec: &spec_b }, &p, &mut st, net_qty, 10_000) {
                 let qty = intents[0].quantity;
                 prop_assert!(qty <= net_qty + 1e-9, "closing qty {qty} exceeded net_qty {net_qty}");
             }
 
             let mut st_open = SpreadState::default();
-            if let Some(intents) = evaluate(&book_a, &book_b, &spec_a, &spec_b, &p, &mut st_open, 0.0, 10_000) {
+            if let Some(intents) = evaluate(LegMarket { book: &book_a, spec: &spec_a }, LegMarket { book: &book_b, spec: &spec_b }, &p, &mut st_open, 0.0, 10_000) {
                 let qty = intents[0].quantity;
                 prop_assert!(qty * ask_b1 <= margin * lev + 1e-6);
             }
 
             let mut st_dust = SpreadState::default();
-            let dust_res = evaluate(&book_a, &book_b, &spec_a, &spec_b, &p, &mut st_dust, 0.004, 10_000);
+            let dust_res = evaluate(LegMarket { book: &book_a, spec: &spec_a }, LegMarket { book: &book_b, spec: &spec_b }, &p, &mut st_dust, 0.004, 10_000);
             prop_assert!(dust_res.is_some(), "sub-step dust must not suppress opening order");
         }
 
@@ -795,7 +795,7 @@ mod prop_tests {
             p.take_fraction = 1.0;
 
             let mut st = SpreadState::default();
-            let res = evaluate(&book_a, &book_b, &spec_a, &spec_b, &p, &mut st, net_qty, 10_000);
+            let res = evaluate(LegMarket { book: &book_a, spec: &spec_a }, LegMarket { book: &book_b, spec: &spec_b }, &p, &mut st, net_qty, 10_000);
             if depth + 1e-12 >= net_qty {
                 let intents = res.expect("full close with sufficient depth must fire");
                 prop_assert!(
@@ -853,7 +853,7 @@ mod prop_tests {
             };
             let spec = make_spec(0.01, 0.01);
             let mut st = SpreadState::default();
-            if let Some(intents) = evaluate(&book_a, &book_b, &spec, &spec, &p, &mut st, open_qty, 1000) {
+            if let Some(intents) = evaluate(LegMarket { book: &book_a, spec: &spec }, LegMarket { book: &book_b, spec: &spec }, &p, &mut st, open_qty, 1000) {
                 let added = intents[0].quantity;
                 let total_notional = (open_qty + added) * px;
                 prop_assert!(total_notional <= max_pos_usd + 1e-4);
@@ -897,7 +897,7 @@ mod prop_tests {
             };
             let mut st = SpreadState::default();
             prop_assert!(
-                evaluate_detailed(&a_loss_close, &b_loss_close, &spec, &spec, &p, &mut st, 1.0, 1_000)
+                evaluate_detailed(LegMarket { book: &a_loss_close, spec: &spec }, LegMarket { book: &b_loss_close, spec: &spec }, &p, &mut st, 1.0, 1_000)
                     .is_none(),
                 "negative upper_bps ({raw_p90}) must never trigger a losing close"
             );
@@ -915,10 +915,15 @@ mod prop_tests {
                 last_update_ms: 1_000,
             };
             let mut st2 = SpreadState::default();
-            prop_assert!(
-                evaluate_detailed(&a_tiny_add, &b_tiny_add, &spec, &spec, &p, &mut st2, 1.0, 1_000)
-                    .is_none()
+            let got_tiny = evaluate_detailed(
+                LegMarket { book: &a_tiny_add, spec: &spec },
+                LegMarket { book: &b_tiny_add, spec: &spec },
+                &p,
+                &mut st2,
+                1.0,
+                1_000,
             );
+            prop_assert!(got_tiny.is_none());
         }
     }
 }

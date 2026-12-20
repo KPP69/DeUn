@@ -141,7 +141,9 @@ pub struct MarketCatalog {
     /// in any catalog built without a database (memory-only, no
     /// persistence); `Some` in the app via [`MarketCatalog::with_db`].
     db: Option<Arc<crate::data_engine::DataEngine>>,
-    data: RwLock<HashMap<(String, String), MarketInfo>>,
+    /// 2-level index `exchange_id -> symbol -> MarketInfo` for O(1) per-exchange
+    /// checks and zero-allocation lookups without scanning the entire catalog.
+    data: RwLock<HashMap<String, HashMap<String, MarketInfo>>>,
     last_errors: Mutex<HashMap<String, String>>,
     /// When each exchange last failed a refresh (unix `Instant`):
     /// automatic refreshes skip it inside [`ERROR_BACKOFF`].
@@ -216,7 +218,9 @@ impl MarketCatalog {
                 let mut data = catalog.data.write().unwrap_or_else(|e| e.into_inner());
                 for ins in &instruments {
                     let row = MarketInfo::assemble(ins, &Quote::default());
-                    data.insert((row.exchange_id.clone(), row.symbol.clone()), row);
+                    data.entry(row.exchange_id.clone())
+                        .or_default()
+                        .insert(row.symbol.clone(), row);
                 }
                 tracing::info!(
                     "catalog loaded {} instruments from sqlite, network=0",
@@ -255,17 +259,15 @@ impl MarketCatalog {
     /// "不在标的目录中" before even trying to load it.
     pub fn has_rows_for(&self, exchange_id: &str) -> bool {
         let data = self.data.read().unwrap_or_else(|e| e.into_inner());
-        data.values().any(|row| row.exchange_id == exchange_id)
+        data.get(exchange_id).is_some_and(|m| !m.is_empty())
     }
 
     /// Return the subset of `exchanges` that currently have 0 cached instruments in `self.data`.
     pub fn empty_exchanges(&self, exchanges: &[&str]) -> Vec<String> {
         let data = self.data.read().unwrap_or_else(|e| e.into_inner());
-        let present: std::collections::HashSet<&str> =
-            data.keys().map(|(ex, _)| ex.as_str()).collect();
         exchanges
             .iter()
-            .filter(|&&ex| !present.contains(ex))
+            .filter(|&&ex| !data.get(ex).is_some_and(|m| !m.is_empty()))
             .map(|&ex| ex.to_string())
             .collect()
     }
@@ -333,10 +335,9 @@ impl MarketCatalog {
     pub(crate) fn store(&self, exchange_id: &str, rows: Vec<MarketInfo>) {
         let old: std::collections::HashSet<String> = {
             let data = self.data.read().unwrap_or_else(|e| e.into_inner());
-            data.values()
-                .filter(|r| r.exchange_id == exchange_id)
-                .map(|r| r.symbol.clone())
-                .collect()
+            data.get(exchange_id)
+                .map(|m| m.keys().cloned().collect())
+                .unwrap_or_default()
         };
         let new: std::collections::HashSet<String> =
             rows.iter().map(|r| r.symbol.clone()).collect();
@@ -352,9 +353,13 @@ impl MarketCatalog {
         }
         {
             let mut data = self.data.write().unwrap_or_else(|e| e.into_inner());
-            data.retain(|(ex, _), _| ex != exchange_id);
+            let bucket = data.entry(exchange_id.to_string()).or_default();
+            bucket.clear();
             for row in rows {
-                data.insert((row.exchange_id.clone(), row.symbol.clone()), row);
+                bucket.insert(row.symbol.clone(), row);
+            }
+            if bucket.is_empty() {
+                data.remove(exchange_id);
             }
             self.version
                 .fetch_add(1, std::sync::atomic::Ordering::Release);
@@ -386,13 +391,14 @@ impl MarketCatalog {
     /// "目录更新于" time — a failed cycle leaves it untouched).
     pub fn venue_status(&self, exchange_id: &str) -> (usize, Option<i64>) {
         let data = self.data.read().unwrap_or_else(|e| e.into_inner());
-        let mut rows = 0;
+        let Some(bucket) = data.get(exchange_id) else {
+            return (0, None);
+        };
         let mut updated_at = None;
-        for row in data.values().filter(|r| r.exchange_id == exchange_id) {
-            rows += 1;
+        for row in bucket.values() {
             updated_at = Some(updated_at.unwrap_or(0).max(row.updated_at));
         }
-        (rows, updated_at)
+        (bucket.len(), updated_at)
     }
 
     fn mark_fetched(&self, exchange_id: &str) {
@@ -574,9 +580,12 @@ impl MarketCatalog {
         now_ms: i64,
     ) -> usize {
         let mut data = self.data.write().unwrap_or_else(|e| e.into_inner());
+        let Some(bucket) = data.get_mut(exchange_id) else {
+            return 0;
+        };
         let mut updated = 0;
         for u in updates {
-            let Some(row) = data.get_mut(&(exchange_id.to_string(), u.symbol)) else {
+            let Some(row) = bucket.get_mut(&u.symbol) else {
                 continue;
             };
             let mut moved = false;
@@ -818,17 +827,18 @@ impl MarketCatalog {
             return Vec::new();
         }
         let data = self.data.read().unwrap_or_else(|e| e.into_inner());
-        let mut out: Vec<MarketInfo> = data
-            .values()
-            .filter(|row| {
-                if !exchange_ids.iter().any(|x| x == &row.exchange_id) {
-                    return false;
-                }
+        let mut out = Vec::new();
+        for ex in exchange_ids {
+            let Some(bucket) = data.get(ex.as_str()) else {
+                continue;
+            };
+            for row in bucket.values() {
                 let base = row.base_symbol.to_lowercase();
-                base == q || base.starts_with(&q) || row.symbol.to_lowercase().contains(&q)
-            })
-            .cloned()
-            .collect();
+                if base == q || base.starts_with(&q) || row.symbol.to_lowercase().contains(&q) {
+                    out.push(row.clone());
+                }
+            }
+        }
         out.sort_by(|a, b| {
             a.exchange_id
                 .cmp(&b.exchange_id)
@@ -843,13 +853,35 @@ impl MarketCatalog {
     /// while preserving `search("", ...)` returning `Vec::new()` for the Data page.
     pub fn list_exchange(&self, exchange_id: &str) -> Vec<MarketInfo> {
         let data = self.data.read().unwrap_or_else(|e| e.into_inner());
-        let mut out: Vec<MarketInfo> = data
-            .values()
-            .filter(|row| row.exchange_id == exchange_id)
-            .cloned()
-            .collect();
+        let Some(bucket) = data.get(exchange_id) else {
+            return Vec::new();
+        };
+        let mut out: Vec<MarketInfo> = bucket.values().cloned().collect();
         out.sort_by(|a, b| a.symbol.cmp(&b.symbol));
         out
+    }
+
+    /// Deduplicate one exchange's rows directly under the read lock by uppercase
+    /// `base_symbol`, keeping the entry with the highest `volume_24h_usd`.
+    pub fn dedup_exchange_by_highest_volume(&self, exchange_id: &str) -> HashMap<String, MarketInfo> {
+        let data = self.data.read().unwrap_or_else(|e| e.into_inner());
+        let Some(bucket) = data.get(exchange_id) else {
+            return HashMap::new();
+        };
+        let mut map: HashMap<String, MarketInfo> = HashMap::with_capacity(bucket.len());
+        for inst in bucket.values() {
+            let key = inst.base_symbol.to_uppercase();
+            let replace = match map.get(&key) {
+                None => true,
+                Some(existing) => {
+                    inst.volume_24h_usd.unwrap_or(-1.0) > existing.volume_24h_usd.unwrap_or(-1.0)
+                }
+            };
+            if replace {
+                map.insert(key, inst.clone());
+            }
+        }
+        map
     }
 
     /// Fill the per-symbol gaps the bulk endpoints cannot provide, for
@@ -927,7 +959,10 @@ impl MarketCatalog {
             let Some(&(old_bid, old_ask, old_mid, old_oi)) = before.get(&key) else {
                 continue;
             };
-            if let Some(cur) = data.get_mut(&key) {
+            if let Some(cur) = data
+                .get_mut(&row.exchange_id)
+                .and_then(|bucket| bucket.get_mut(&row.symbol))
+            {
                 if row.bid_px != old_bid && cur.bid_px != row.bid_px {
                     cur.bid_px = row.bid_px;
                     changed = true;
@@ -975,7 +1010,8 @@ impl MarketCatalog {
     /// exchange has no numeric ids.
     pub fn market_id(&self, exchange_id: &str, symbol: &str) -> Option<u64> {
         let data = self.data.read().unwrap_or_else(|e| e.into_inner());
-        data.get(&(exchange_id.to_string(), symbol.to_string()))
+        data.get(exchange_id)
+            .and_then(|bucket| bucket.get(symbol))
             .and_then(|row| row.market_id)
     }
 
@@ -984,20 +1020,36 @@ impl MarketCatalog {
     }
 
     pub fn len(&self) -> usize {
-        self.data.read().unwrap_or_else(|e| e.into_inner()).len()
+        self.data
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .map(HashMap::len)
+            .sum()
+    }
+
+    #[doc(hidden)]
+    pub fn replace_rows_for_bench(&self, exchange_id: &str, instruments: &[Instrument]) {
+        let rows: Vec<MarketInfo> = instruments
+            .iter()
+            .map(|ins| MarketInfo::assemble(ins, &Quote::default()))
+            .collect();
+        self.store(exchange_id, rows);
     }
 
     /// B6: O(1) exact instrument spec lookup by `(exchange_id, symbol)`.
     pub fn get_exact(&self, exchange_id: &str, symbol: &str) -> Option<Instrument> {
         let data = self.data.read().unwrap_or_else(|e| e.into_inner());
-        data.get(&(exchange_id.to_string(), symbol.to_string()))
+        data.get(exchange_id)
+            .and_then(|bucket| bucket.get(symbol))
             .map(|row| row.split().0)
     }
 
     /// C9: O(1) latest catalog quote reference price (`mark_px -> mid_px -> index_px`).
     pub fn get_quote_px(&self, exchange_id: &str, symbol: &str) -> Option<f64> {
         let data = self.data.read().unwrap_or_else(|e| e.into_inner());
-        data.get(&(exchange_id.to_string(), symbol.to_string()))
+        data.get(exchange_id)
+            .and_then(|bucket| bucket.get(symbol))
             .and_then(|row| row.mark_px.or(row.mid_px).or(row.index_px))
             .filter(|px| px.is_finite() && *px > 0.0)
     }
@@ -1006,8 +1058,9 @@ impl MarketCatalog {
     /// (used by Lighter account adapters to avoid redundant `/api/v1/orderBooks` calls).
     pub fn symbol_for_market_id(&self, exchange_id: &str, market_id: u64) -> Option<String> {
         let data = self.data.read().unwrap_or_else(|e| e.into_inner());
-        data.values()
-            .find(|row| row.exchange_id == exchange_id && row.market_id == Some(market_id))
+        data.get(exchange_id)?
+            .values()
+            .find(|row| row.market_id == Some(market_id))
             .map(|row| row.symbol.clone())
     }
 
@@ -1069,33 +1122,33 @@ impl MarketCatalog {
         }
         let mut map_a: HashMap<String, &MarketInfo> = HashMap::new();
         let mut map_b: HashMap<String, &MarketInfo> = HashMap::new();
-        for row in data.values() {
-            let base = if row.base_symbol.is_empty() {
-                crate::core::symbol::normalize_base_symbol(&row.symbol)
-            } else {
-                row.base_symbol.clone()
+        fn fill_map<'a>(
+            bucket: Option<&'a HashMap<String, MarketInfo>>,
+            dst: &mut HashMap<String, &'a MarketInfo>,
+        ) {
+            let Some(bucket) = bucket else {
+                return;
             };
-            if base.is_empty() {
-                continue;
-            }
-            if row.exchange_id == exchange_a {
-                let replace = map_a
-                    .get(&base)
-                    .map(|cur| row.volume_24h_usd.unwrap_or(0.0) > cur.volume_24h_usd.unwrap_or(0.0))
-                    .unwrap_or(true);
-                if replace {
-                    map_a.insert(base, row);
+            for row in bucket.values() {
+                let base = if row.base_symbol.is_empty() {
+                    crate::core::symbol::normalize_base_symbol(&row.symbol)
+                } else {
+                    row.base_symbol.clone()
+                };
+                if base.is_empty() {
+                    continue;
                 }
-            } else if row.exchange_id == exchange_b {
-                let replace = map_b
+                let replace = dst
                     .get(&base)
                     .map(|cur| row.volume_24h_usd.unwrap_or(0.0) > cur.volume_24h_usd.unwrap_or(0.0))
                     .unwrap_or(true);
                 if replace {
-                    map_b.insert(base, row);
+                    dst.insert(base, row);
                 }
             }
         }
+        fill_map(data.get(exchange_a), &mut map_a);
+        fill_map(data.get(exchange_b), &mut map_b);
 
         fn best_price(row: &MarketInfo) -> Option<f64> {
             match (row.bid_px, row.ask_px) {
@@ -2080,5 +2133,111 @@ mod tests {
             syms.contains(&"BAR"),
             "empty base_symbol must fall back to normalize_base_symbol"
         );
+    }
+
+    mod catalog_2level_props {
+        use std::collections::HashMap;
+
+        use proptest::prelude::*;
+
+        use super::*;
+
+        fn mk_row(exchange_id: &str, symbol: &str, market_id: Option<u64>, vol: f64) -> MarketInfo {
+            MarketInfo {
+                exchange_id: exchange_id.to_string(),
+                symbol: symbol.to_string(),
+                base_symbol: crate::core::symbol::normalize_base_symbol(symbol),
+                market_id,
+                settlement_currency: "USDC".to_string(),
+                max_leverage: Some(10.0),
+                tick_size: Some(0.1),
+                step_size: Some(0.01),
+                min_notional: Some(10.0),
+                bid_px: None,
+                ask_px: None,
+                mid_px: Some(100.0),
+                mark_px: None,
+                index_px: None,
+                funding_rate_raw: None,
+                funding_interval_hours: Some(1.0),
+                funding_1h: None,
+                funding_apr: None,
+                next_funding_time: None,
+                next_funding_rate: None,
+                volume_24h_usd: Some(vol),
+                open_interest_usd: None,
+                change_24h: None,
+                quote_at: None,
+                maintenance_margin_fraction: None,
+                updated_at: 0,
+            }
+        }
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(64))]
+
+            #[test]
+            fn prop_two_level_catalog_matches_flat_map_oracle(
+                ops in prop::collection::vec((0usize..4, prop::collection::vec((0usize..8, any::<bool>(), 1.0f64..1000.0), 0..8)), 1..12)
+            ) {
+                let venues = ["hyperliquid", "entropy", "lighter", "arcus"];
+                let catalog = MarketCatalog::new(EventBus::new(16));
+                let mut oracle: HashMap<(String, String), MarketInfo> = HashMap::new();
+
+                for (op_idx, (vi, batch)) in ops.into_iter().enumerate() {
+                    let ex = venues[vi];
+                    let rows: Vec<MarketInfo> = batch
+                        .into_iter()
+                        .enumerate()
+                        .map(|(j, (si, has_mid, vol))| {
+                            let sym = format!("S{si}-USD");
+                            let mid = has_mid.then_some(((vi * 100 + op_idx * 10 + j) as u64) + 1);
+                            mk_row(ex, &sym, mid, vol)
+                        })
+                        .collect();
+
+                    oracle.retain(|(kex, _), _| kex != ex);
+                    for r in &rows {
+                        oracle.insert((r.exchange_id.clone(), r.symbol.clone()), r.clone());
+                    }
+                    catalog.store(ex, rows);
+
+                    for v in venues {
+                        let expected_has = oracle.keys().any(|(kex, _)| kex == v);
+                        prop_assert_eq!(catalog.has_rows_for(v), expected_has);
+
+                        let mut expected_list: Vec<MarketInfo> = oracle
+                            .iter()
+                            .filter(|((kex, _), _)| kex == v)
+                            .map(|(_, row)| row.clone())
+                            .collect();
+                        expected_list.sort_by(|a, b| a.symbol.cmp(&b.symbol));
+                        let got_list = catalog.list_exchange(v);
+                        prop_assert_eq!(got_list.len(), expected_list.len());
+                        for (g, e) in got_list.iter().zip(expected_list.iter()) {
+                            prop_assert_eq!(&g.symbol, &e.symbol);
+                            prop_assert_eq!(g.market_id, e.market_id);
+                        }
+
+                        for si in 0..8usize {
+                            let sym = format!("S{si}-USD");
+                            let expected_row = oracle.get(&(v.to_string(), sym.clone()));
+                            let expected_mid = expected_row.and_then(|r| r.market_id);
+                            let expected_spec = expected_row.map(|r| r.split().0);
+                            prop_assert_eq!(catalog.market_id(v, &sym), expected_mid);
+                            prop_assert_eq!(catalog.get_exact(v, &sym), expected_spec);
+                            if let Some(mid) = expected_mid {
+                                let matches_mid = oracle
+                                    .get(&(v.to_string(), sym.clone()))
+                                    .and_then(|r| r.market_id);
+                                if matches_mid == Some(mid) {
+                                    prop_assert!(catalog.symbol_for_market_id(v, mid).is_some());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }

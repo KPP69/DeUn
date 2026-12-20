@@ -264,6 +264,85 @@ pub fn strategy_round_lock(strategy_id: &str) -> Arc<tokio::sync::Mutex<()>> {
         .clone()
 }
 
+/// Explicit outcome of waiting on a strategy's per-instance round lock.
+pub enum RoundLockOutcome {
+    Acquired(tokio::sync::OwnedMutexGuard<()>),
+    TimedOut,
+    ShuttingDown,
+}
+
+impl RoundLockOutcome {
+    pub fn into_guard(self) -> Option<tokio::sync::OwnedMutexGuard<()>> {
+        match self {
+            Self::Acquired(g) => Some(g),
+            Self::TimedOut | Self::ShuttingDown => None,
+        }
+    }
+}
+
+/// Acquire the per-strategy round lock with a bounded timeout and optional
+/// `ShutdownBarrier` abort so callers never hang behind a stuck round during
+/// graceful shutdown.
+pub async fn acquire_strategy_round_lock_with_barrier(
+    strategy_id: &str,
+    bus: &crate::bus::EventBus,
+    action: &str,
+    timeout: std::time::Duration,
+    barrier: Option<&crate::core::types::ShutdownBarrier>,
+) -> RoundLockOutcome {
+    if barrier.is_some_and(|b| b.is_stopping()) {
+        bus.log(
+            "warn",
+            "策略",
+            format!("[{action}] 策略 {strategy_id} 正在停机退出，拒绝等待在途轮次锁"),
+        );
+        return RoundLockOutcome::ShuttingDown;
+    }
+    let lock = strategy_round_lock(strategy_id);
+    if let Some(b) = barrier {
+        tokio::select! {
+            biased;
+            _ = b.wait_stopping() => {
+                bus.log(
+                    "warn",
+                    "策略",
+                    format!("[{action}] 策略 {strategy_id} 收到停机信号，中止等待在途轮次锁"),
+                );
+                RoundLockOutcome::ShuttingDown
+            }
+            res = tokio::time::timeout(timeout, lock.lock_owned()) => match res {
+                Ok(guard) => RoundLockOutcome::Acquired(guard),
+                Err(_) => {
+                    bus.log(
+                        "warn",
+                        "策略",
+                        format!(
+                            "[{action}] 策略 {strategy_id} 等待在途轮次锁超时（{}s），已中止后续操作",
+                            timeout.as_secs()
+                        ),
+                    );
+                    RoundLockOutcome::TimedOut
+                }
+            },
+        }
+    } else {
+        match tokio::time::timeout(timeout, lock.lock_owned()).await {
+            Ok(guard) => RoundLockOutcome::Acquired(guard),
+            Err(_) => {
+                bus.log(
+                    "warn",
+                    "策略",
+                    format!(
+                        "[{action}] 策略 {strategy_id} 等待在途轮次锁超时（{}s），已中止后续操作",
+                        timeout.as_secs()
+                    ),
+                );
+                RoundLockOutcome::TimedOut
+            }
+        }
+    }
+}
+
 /// Acquire the per-strategy round lock with a bounded timeout so callers
 /// hold the `OwnedMutexGuard` across their entire critical section. Logs a
 /// warning on `bus` if the timeout elapses instead of silently dropping the lock.
@@ -273,21 +352,9 @@ pub async fn acquire_strategy_round_lock(
     action: &str,
     timeout: std::time::Duration,
 ) -> Option<tokio::sync::OwnedMutexGuard<()>> {
-    let lock = strategy_round_lock(strategy_id);
-    match tokio::time::timeout(timeout, lock.lock_owned()).await {
-        Ok(guard) => Some(guard),
-        Err(_) => {
-            bus.log(
-                "warn",
-                "策略",
-                format!(
-                    "[{action}] 策略 {strategy_id} 等待在途轮次锁超时（{}s），继续执行清理",
-                    timeout.as_secs()
-                ),
-            );
-            None
-        }
-    }
+    acquire_strategy_round_lock_with_barrier(strategy_id, bus, action, timeout, None)
+        .await
+        .into_guard()
 }
 
 fn remove_cancel_entry(strategy_id: &str) {
@@ -946,17 +1013,28 @@ pub(crate) fn record_strategy_outcome(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+pub(crate) struct IsolatedTopUpCtx<'a> {
+    pub(crate) side_a: &'a str,
+    pub(crate) side_b: &'a str,
+    pub(crate) new_abs_qty: f64,
+    pub(crate) filled_qty: f64,
+    pub(crate) px_a: f64,
+    pub(crate) px_b: f64,
+}
+
 pub(crate) async fn top_up_isolated_legs_after_open(
     deps: &RunnerDeps,
     inst: &StrategyInstance,
-    side_a: &str,
-    side_b: &str,
-    new_abs_qty: f64,
-    filled_qty: f64,
-    px_a: f64,
-    px_b: f64,
+    ctx: &IsolatedTopUpCtx<'_>,
 ) {
+    let IsolatedTopUpCtx {
+        side_a,
+        side_b,
+        new_abs_qty,
+        filled_qty,
+        px_a,
+        px_b,
+    } = *ctx;
     let max_pos_usd = inst.params.spread_max_pos_usd();
     let used_frac = if max_pos_usd > 0.0 && px_a > 0.0 {
         (new_abs_qty * px_a / max_pos_usd).min(1.0)
@@ -1613,7 +1691,7 @@ pub async fn close_strategy_positions_with_context(
         let mut rot_settled_detail: Option<(f64, f64)> = None;
         let (opened_at, rec_symbol, rec_notional, rec_fee, net_pnl_usd) =
             if let Some(open) = open_round {
-                let settled = open.settle_manual_close(
+                let settled = open.settle_manual_close(crate::strategy::round_tracker::ManualCloseInput {
                     open_a,
                     open_b,
                     exit_px_a,
@@ -1622,7 +1700,7 @@ pub async fn close_strategy_positions_with_context(
                     fee_rate_b,
                     fallback_notional,
                     now,
-                );
+                });
                 (
                     settled.opened_at,
                     settled.symbol,
@@ -1704,14 +1782,16 @@ pub async fn close_strategy_positions_with_context(
             .to_string();
             if let Err(e) = super::rotation::store::record_rotation_cycle(
                 db,
-                &inst.id,
-                &rec_symbol,
-                rot_plan,
-                "manual_strategy_close",
-                true,
-                inst.record_only,
-                Some(&detail_json),
-                now,
+                &super::rotation::store::RotationCycleInput {
+                    strategy_id: &inst.id,
+                    symbol: &rec_symbol,
+                    plan: rot_plan,
+                    reason: "manual_strategy_close",
+                    urgent: true,
+                    dry_run: inst.record_only,
+                    detail_json: Some(&detail_json),
+                    now_ms: now,
+                },
             ) {
                 tracing::warn!("[manual_close] record_rotation_cycle failed for {}: {e}", inst.id);
                 exec.bus.log("warn", "策略", format!("[记录轮换周期失败] 策略 {}：{e}", inst.display_tag()));

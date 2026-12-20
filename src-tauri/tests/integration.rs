@@ -1346,3 +1346,216 @@ fn e2e_vwap_backfill_persists_across_clock_skew_and_restart() {
     );
     let _ = std::fs::remove_dir_all(&paths.root);
 }
+
+#[test]
+fn p_e2e_margin_cap_blocks_over_budget_open_and_allows_reduce_only_close() {
+    use deun_lib::execution::validate_pre_trade_margin_cap;
+
+    let bus = EventBus::new(32);
+    let sync = Arc::new(SyncManager::new());
+    let live = AccountLive {
+        account_id: "acc-e2e-cap".into(),
+        adapter_id: "hyperliquid".into(),
+        wallet_key: None,
+        status: "connected".into(),
+        latency_ms: Some(8),
+        equity_usd: 500.0,
+        available_usd: Some(50.0),
+        pnl_usd: Some(0.0),
+        currency: "USDC".into(),
+        positions: vec![LivePosition {
+            symbol: "BTC".into(),
+            side: "long".into(),
+            qty: 0.01,
+            entry_price: 90_000.0,
+            mark_price: 90_000.0,
+            unrealized_pnl: 0.0,
+            liquidation_price: None,
+            margin_used: Some(45.0),
+            is_isolated: Some(false),
+            leverage: Some(10.0),
+        }],
+        source: "ws".into(),
+        degraded: false,
+        error: None,
+        ts: 1_700_000_000_000,
+    };
+    sync.live_map()
+        .write()
+        .unwrap()
+        .insert("acc-e2e-cap".into(), live);
+    let snap = sync.get_live("acc-e2e-cap");
+    let _ = bus;
+
+    // 50 USD avail × 10x = 500 USD max open notional.
+    assert!(validate_pre_trade_margin_cap(snap.as_ref(), 0.005, 90_000.0, Some(10), false).is_ok());
+    assert!(validate_pre_trade_margin_cap(snap.as_ref(), 0.01, 90_000.0, Some(10), false).is_err());
+    // De-risking reduce_only close always passes even above margin cap.
+    assert!(validate_pre_trade_margin_cap(snap.as_ref(), 0.01, 90_000.0, Some(10), true).is_ok());
+}
+
+#[test]
+fn p_e2e_shutdown_barrier_aborts_contended_round_lock_immediately() {
+    use deun_lib::core::types::ShutdownBarrier;
+    use deun_lib::strategy::runtime::{
+        acquire_strategy_round_lock_with_barrier, strategy_round_lock, RoundLockOutcome,
+    };
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .expect("tokio runtime");
+    rt.block_on(async {
+        let bus = EventBus::new(32);
+        let mut rx = bus.subscribe();
+        let barrier = Arc::new(ShutdownBarrier::new());
+        let held = strategy_round_lock("e2e-shutdown-strat").lock_owned().await;
+
+        let b_trigger = Arc::clone(&barrier);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+            b_trigger.request_stop();
+        });
+
+        let t0 = Instant::now();
+        let outcome = acquire_strategy_round_lock_with_barrier(
+            "e2e-shutdown-strat",
+            &bus,
+            "停止全部",
+            Duration::from_secs(5),
+            Some(&barrier),
+        )
+        .await;
+        assert!(matches!(outcome, RoundLockOutcome::ShuttingDown));
+        assert!(t0.elapsed() < Duration::from_millis(500));
+        drop(held);
+
+        let mut saw_log = false;
+        while let Ok(ev) = rx.try_recv() {
+            if let AppEvent::Log(entry) = ev {
+                if entry.message.contains("停机信号") {
+                    saw_log = true;
+                }
+            }
+        }
+        assert!(saw_log, "shutdown abort must emit an explicit EventBus log");
+    });
+}
+
+#[test]
+fn p_e2e_signed_maker_rebate_persists_through_order_store_and_sqlite() {
+    let paths = temp_paths("signed-maker-rebate");
+    let cloid = "cloid-rebate-e2e-1";
+    let ts = 1_700_000_005_000_i64;
+    {
+        let db = Arc::new(DataEngine::open(paths.clone()).expect("open db"));
+        let bus = EventBus::new(32);
+        let store = OrderStore::with_runtime(db.clone(), bus);
+
+        let mut ord = sample_order("acc-r", cloid, "oid-rebate-1", OrderStatus::Filled, ts);
+        ord.origin = "strategy:rot-rebate".into();
+        ord.quantity = 2.0;
+        ord.filled_quantity = 2.0;
+        ord.remaining_quantity = 0.0;
+        ord.average_fill_price = Some(100.0);
+        store.insert(ord);
+
+        store.record_fills(
+            cloid,
+            vec![
+                TradeInfo {
+                    trade_id: "fill-maker-rebate".into(),
+                    order_id: "oid-rebate-1".into(),
+                    client_order_id: cloid.into(),
+                    account_id: "acc-r".into(),
+                    symbol: "BTC".into(),
+                    price: 100.0,
+                    quantity: 1.0,
+                    fee: Some(-0.25),
+                    fee_currency: Some("USDC".into()),
+                    timestamp: ts + 10,
+                    ..mk_trade()
+                },
+                TradeInfo {
+                    trade_id: "fill-taker-fee".into(),
+                    order_id: "oid-rebate-1".into(),
+                    client_order_id: cloid.into(),
+                    account_id: "acc-r".into(),
+                    symbol: "BTC".into(),
+                    price: 100.0,
+                    quantity: 1.0,
+                    fee: Some(0.10),
+                    fee_currency: Some("USDC".into()),
+                    timestamp: ts + 20,
+                    ..mk_trade()
+                },
+            ],
+        );
+        let net_fee = store
+            .sum_real_fill_fees_usd("strategy:rot-rebate", ts, ts + 1_000, 2)
+            .expect("sum signed fees");
+        assert!((net_fee - (-0.15)).abs() < 1e-12, "expected -0.15, got {net_fee}");
+        db.flush_order_history().expect("flush");
+    }
+
+    // Reopen fresh SQLite + OrderStore and verify signed rebate fee survives restart.
+    let db2 = Arc::new(DataEngine::open(paths.clone()).expect("reopen db"));
+    let store2 = OrderStore::with_runtime(db2, EventBus::new(32));
+    let net_fee_after = store2
+        .sum_real_fill_fees_usd("strategy:rot-rebate", ts, ts + 1_000, 2)
+        .expect("sum signed fees after restart");
+    assert!(
+        (net_fee_after - (-0.15)).abs() < 1e-12,
+        "signed maker rebate must survive restart, got {net_fee_after}"
+    );
+    let _ = std::fs::remove_dir_all(&paths.root);
+}
+
+#[test]
+fn rotation_basis_ring_persists_across_sqlite_restart_without_spread_collision() {
+    use deun_lib::strategy::rotation::store::{
+        load_rotation_basis_history, record_rotation_basis_minute, rotation_basis_pair_key,
+    };
+    use deun_lib::strategy::rotation::timing::BasisMidlineRing;
+
+    let root = std::env::temp_dir().join(format!("deun_rot_basis_e2e_{}", uuid::Uuid::new_v4()));
+    let data_dir = root.join("data");
+    let paths = PortablePaths {
+        db_path: data_dir.join("deun.db"),
+        log_dir: data_dir.join("logs"),
+        vault_key_path: data_dir.join("vault.key"),
+        vault_enc_path: data_dir.join("vault.enc"),
+        root: root.clone(),
+        data_dir,
+    };
+    let rot_key = rotation_basis_pair_key("hyperliquid", "BTC", "arcus", "BTC-USD");
+    let spread_key = "hyperliquid|BTC|arcus|BTC-USD";
+    let base_ts = 1_700_000_040_000i64;
+    let last_ts = base_ts + 35 * 60_000;
+
+    {
+        let db = DataEngine::open(paths.clone()).expect("open db");
+        // Seed a spread row at the exact same minute timestamps.
+        record_rotation_basis_minute(&db, spread_key, base_ts, 88.0).expect("seed spread");
+        for m in 0..=35 {
+            record_rotation_basis_minute(&db, &rot_key, base_ts + m * 60_000, 1.5)
+                .expect("record rot basis");
+        }
+    }
+
+    // Reopen fresh DataEngine to simulate full process restart.
+    let db2 = DataEngine::open(paths).expect("reopen db");
+    let hist = load_rotation_basis_history(&db2, &rot_key, base_ts - 60_000);
+    assert_eq!(hist.len(), 36);
+    let mut ring = BasisMidlineRing::new(4.0);
+    ring.hydrate(&hist);
+    let st = ring.stats(last_ts);
+    assert!(st.is_warm, "hydrated ring must start warm immediately after restart");
+    assert!((st.midline_bps.unwrap_or(0.0) - 1.5).abs() < 1e-12);
+
+    // Non-prefixed spread row must remain untouched.
+    let spread_hist = load_rotation_basis_history(&db2, spread_key, 0);
+    assert_eq!(spread_hist.len(), 1);
+    assert!((spread_hist[0].1 - 88.0).abs() < 1e-12);
+    let _ = std::fs::remove_dir_all(&root);
+}

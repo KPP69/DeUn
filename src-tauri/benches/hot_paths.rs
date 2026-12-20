@@ -8,11 +8,14 @@
 use std::hint::black_box;
 use std::time::Instant;
 
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 use deun_lib::core::book::BookState;
 use deun_lib::core::types::{OrderInfo, OrderStatus};
 use deun_lib::store::orders::OrderStore;
 use deun_lib::strategy::spread::signal::{
-    evaluate_detailed, BookSnapshot, MarketSpec, SpreadState,
+    evaluate_detailed, BookSnapshot, LegMarket, MarketSpec, SpreadState,
 };
 use deun_lib::strategy::SpreadParams;
 
@@ -206,10 +209,8 @@ fn bench_spread_signal(iters: usize) {
     for _ in 0..iters {
         let t0 = Instant::now();
         let res = evaluate_detailed(
-            black_box(&book_a),
-            black_box(&book_b),
-            &spec_a,
-            &spec_b,
+            LegMarket { book: black_box(&book_a), spec: &spec_a },
+            LegMarket { book: black_box(&book_b), spec: &spec_b },
             &params,
             &mut state,
             0.0,
@@ -229,8 +230,79 @@ fn bench_spread_signal(iters: usize) {
     report("spread_signal_evaluate_detailed", &mut samples, total_ns);
 }
 
+fn bench_catalog_hot_lookups(iters: usize) {
+    let root = std::env::temp_dir().join(format!("deun-bench-cat-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let data_dir = root.join("data");
+    let paths = deun_lib::portable::PortablePaths {
+        db_path: data_dir.join("deun.db"),
+        log_dir: data_dir.join("logs"),
+        vault_key_path: data_dir.join("vault.key"),
+        vault_enc_path: data_dir.join("vault.enc"),
+        root: root.clone(),
+        data_dir,
+    };
+    let db = std::sync::Arc::new(deun_lib::data_engine::DataEngine::open(paths).expect("bench db"));
+    let bus = deun_lib::bus::EventBus::new(16);
+    let catalog = deun_lib::market::catalog::MarketCatalog::with_db(bus, db);
+    let venues = ["hyperliquid", "entropy", "lighter", "lighter_robinhood", "arcus", "ondoperps"];
+    let mut rows = Vec::with_capacity(venues.len() * 200);
+    for (vi, ex) in venues.iter().enumerate() {
+        for si in 0..200usize {
+            let sym = format!("SYM{si}");
+            rows.push(deun_lib::core::market::Instrument {
+                exchange_id: (*ex).to_string(),
+                symbol: sym,
+                market_id: Some((vi * 1000 + si) as u64),
+                tick_size: Some(0.01),
+                step_size: Some(0.01),
+                min_notional: Some(10.0),
+                max_leverage: Some(20.0),
+                funding_interval_h: Some(1.0),
+                settlement_currency: "USDC".to_string(),
+                status: "trading".to_string(),
+                updated_at: 1_700_000_000_000,
+                maintenance_margin_fraction: Some(0.025),
+            });
+        }
+    }
+    catalog
+        .replace_rows_for_bench("hyperliquid", &rows[0..200]);
+    for vi in 1..venues.len() {
+        catalog.replace_rows_for_bench(venues[vi], &rows[vi * 200..(vi + 1) * 200]);
+    }
+
+    // Legacy baseline: clone + sort full exchange bucket just to find one symbol / check existence.
+    let mut legacy_samples = Vec::with_capacity(2_000);
+    let t_leg = Instant::now();
+    for i in 0..2_000usize {
+        let sym = format!("SYM{}", i % 200);
+        let t0 = Instant::now();
+        let list = catalog.list_exchange("hyperliquid");
+        black_box(list.iter().any(|r| r.symbol == sym));
+        legacy_samples.push(t0.elapsed().as_nanos());
+    }
+    report("catalog_legacy_list_exchange_scan", &mut legacy_samples, t_leg.elapsed().as_nanos());
+
+    let mut samples = Vec::with_capacity(iters);
+    let suite_start = Instant::now();
+    for i in 0..iters {
+        let ex = venues[i % venues.len()];
+        let sym = format!("SYM{}", i % 200);
+        let t0 = Instant::now();
+        let ok = catalog.has_rows_for(ex);
+        let ins = catalog.get_exact(ex, &sym);
+        let mid = catalog.market_id(ex, &sym);
+        black_box((ok, ins.is_some(), mid));
+        samples.push(t0.elapsed().as_nanos());
+    }
+    report("catalog_2level_hot_lookups", &mut samples, suite_start.elapsed().as_nanos());
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 fn main() {
     bench_order_book(10_000);
     bench_order_store(5_000);
     bench_spread_signal(10_000);
+    bench_catalog_hot_lookups(10_000);
 }

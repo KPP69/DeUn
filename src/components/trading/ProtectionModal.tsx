@@ -124,9 +124,12 @@ export default function ProtectionModal({
   const liveMarkPrice =
     livePosition && livePosition.markPrice > 0 ? livePosition.markPrice : (target?.markPrice ?? 0);
 
+  const openOrdersRef = useRef(openOrders);
+  openOrdersRef.current = openOrders;
+
   useEffect(() => {
     if (!target) return;
-    const prot = protectionFor(target.accountId, target.symbol, openOrders, target);
+    const prot = protectionFor(target.accountId, target.symbol, openOrdersRef.current, target);
     setMode("market");
     setTpInput(prot.tp != null ? String(prot.tp) : "");
     setSlInput(prot.sl != null ? String(prot.sl) : "");
@@ -137,7 +140,6 @@ export default function ProtectionModal({
     setSlError(undefined);
     setSlQtyError(undefined);
     setNote(null);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [target]);
 
   const save = async () => {

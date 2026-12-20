@@ -1189,8 +1189,9 @@ fn p0_regression_static_gates_hold() {
         "P0 regression in strategy/rotation/signal.rs: `.search(\"\")` is forbidden (use `.list_exchange(...)`)"
     );
     assert!(
-        signal_compact.contains(".list_exchange("),
-        "P0 regression in strategy/rotation/signal.rs: must query catalog via `.list_exchange(...)`"
+        signal_compact.contains(".list_exchange(")
+            || signal_compact.contains(".dedup_exchange_by_highest_volume("),
+        "P0 regression in strategy/rotation/signal.rs: must query catalog via `.list_exchange(...)` or `.dedup_exchange_by_highest_volume(...)`"
     );
 
     // 3) `net/ws.rs` must use `redact_url_for_log` when formatting URLs into error/log strings.
@@ -1358,5 +1359,88 @@ fn static_structural_root_cause_invariants_gate() {
     assert!(
         common_prod.contains("had_stale_live") && common_prod.contains("has_last_error"),
         "venues/common.rs publish_ws_recovered_live must reconcile stale live/last_error even when WS was not degraded"
+    );
+}
+
+#[test]
+fn static_phase3_converged_invariants_and_zero_too_many_arguments() {
+    use std::fs;
+    use std::path::{Path, PathBuf};
+
+    fn walk_rs(dir: &Path, out: &mut Vec<PathBuf>) {
+        if let Ok(entries) = fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.is_dir() {
+                    walk_rs(&p, out);
+                } else if p.extension().and_then(|e| e.to_str()) == Some("rs") {
+                    out.push(p);
+                }
+            }
+        }
+    }
+
+    let src_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut files = Vec::new();
+    walk_rs(&src_dir, &mut files);
+    let mut offending = Vec::new();
+    for path in &files {
+        let raw = fs::read_to_string(path).expect("read rs");
+        for (idx, line) in raw.lines().enumerate() {
+            if line.contains("too_many_arguments") {
+                offending.push(format!("{}:{}", path.display(), idx + 1));
+            }
+        }
+    }
+    assert!(
+        offending.is_empty(),
+        "zero #[allow(clippy::too_many_arguments)] allowed in src-tauri/src/, found: {offending:?}"
+    );
+
+    let exec_src = fs::read_to_string(src_dir.join("execution/mod.rs")).expect("exec");
+    assert!(
+        exec_src.contains("validate_pre_trade_margin_cap("),
+        "execution/mod.rs must enforce validate_pre_trade_margin_cap"
+    );
+
+    for rel in [
+        "venues/arcus/mod.rs",
+        "venues/hyperliquid/mod.rs",
+        "venues/lighter/mod.rs",
+        "venues/ondoperps/mod.rs",
+    ] {
+        let raw = fs::read_to_string(src_dir.join(rel)).expect(rel);
+        assert!(
+            raw.contains("VenueBase") && raw.contains("impl Deref for "),
+            "{rel} must embed VenueBase via Deref"
+        );
+    }
+
+    let rt_src = fs::read_to_string(src_dir.join("strategy/runtime/mod.rs")).expect("runtime");
+    assert!(
+        rt_src.contains("pub enum RoundLockOutcome")
+            && rt_src.contains("acquire_strategy_round_lock_with_barrier("),
+        "strategy/runtime/mod.rs must expose RoundLockOutcome and acquire_strategy_round_lock_with_barrier"
+    );
+
+    let orders_src = fs::read_to_string(src_dir.join("store/orders.rs")).expect("orders");
+    let start = orders_src
+        .find("pub fn sum_real_fill_fees_usd(")
+        .expect("sum_real_fill_fees_usd");
+    let rest = &orders_src[start..];
+    let end = rest
+        .find("\n    fn ")
+        .or_else(|| rest.find("\n    pub fn "))
+        .unwrap_or(rest.len());
+    let body = &rest[..end];
+    assert!(
+        !body.contains("fee.abs()") && !body.contains(".abs()"),
+        "sum_real_fill_fees_usd must conserve signed maker rebates without .abs()"
+    );
+
+    let maker_src = fs::read_to_string(src_dir.join("strategy/rotation/maker.rs")).expect("maker");
+    assert!(
+        maker_src.contains("classify_both_maker_single_leg_error("),
+        "strategy/rotation/maker.rs must classify BothMaker single-leg errors fail-closed"
     );
 }

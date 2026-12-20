@@ -94,46 +94,19 @@ fn parse_account(v: &Value) -> Result<(f64, f64, f64, Vec<LivePosition>), String
 }
 
 impl ArcusAdapter {
-    pub(crate) fn account_tag(&self) -> String {
-        self.bus.account_tag_with_exchange(&self.account_id, &self.id)
-    }
-
-    pub(crate) fn log(&self, level: &str, message: String) {
-        self.bus.log(level, "账户", message);
-    }
-
     pub(crate) fn publish_live(&self, _source: &str) {
         let snap = self.snapshot.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        crate::venues::common::publish_ws_or_rest_live(
-            &self.live,
-            &self.running,
-            &self.bus,
-            &self.ws_state,
-            &self.rest_ok,
-            &self.last_error,
-            &self.last_rest_rtt,
-            &self.account_id,
-            &self.id,
-            snap.equity_usd,
-            snap.available_usd,
-            Some(snap.pnl_usd),
-            "USDG".to_string(),
-            snap.positions,
-        );
+        self.base.publish_ws_or_rest_live(crate::venues::common::LiveSnapshotPayload {
+            equity_usd: snap.equity_usd,
+            available_usd: snap.available_usd,
+            pnl_usd: Some(snap.pnl_usd),
+            currency: "USDG".to_string(),
+            positions: snap.positions,
+        });
     }
 
     pub(crate) fn patch_live_status(&self, source: Option<&'static str>) {
-        if !crate::venues::common::patch_live_status_in_place(
-            &self.live,
-            &self.running,
-            &self.bus,
-            &self.ws_state,
-            &self.rest_ok,
-            &self.last_error,
-            &self.last_rest_rtt,
-            &self.account_id,
-            source,
-        ) {
+        if !self.base.patch_live_status_in_place(source) {
             self.publish_live(source.unwrap_or("rest"));
         }
     }
@@ -282,13 +255,7 @@ impl ArcusAdapter {
     /// degraded WS → 1s takeover + open orders every 5 ticks (~5s).
     async fn rest_loop(&self) {
         crate::reconcile::run_account_reconcile_loop(
-            &self.account_id,
-            POLL_INTERVAL,
-            &self.running,
-            &self.wake,
-            &self.stop,
-            &self.last_poll,
-            &self.reconcile,
+            crate::reconcile::AccountReconcileLoop::from_base(&self.base, POLL_INTERVAL),
             || self.ws_healthy(),
             |force| self.poll_account_inner(force),
             || async {
@@ -777,6 +744,15 @@ impl ExchangeAdapter for ArcusAdapter {
         self.query_fills_arcus(cloid).await
     }
 
+    async fn query_funding_payments(
+        &self,
+        _account_id: &str,
+        symbol: &str,
+        since_ms: i64,
+    ) -> VenueResult<Vec<crate::core::types::FundingPayment>> {
+        self.query_funding_payments_arcus(symbol, since_ms).await
+    }
+
     async fn set_leverage(&self, symbol: &str, leverage: u32) -> VenueResult<()> {
         self.set_leverage_arcus(symbol, leverage).await
     }
@@ -952,14 +928,9 @@ mod tests {
     #[test]
     fn cool_down_gate_blocks_then_lapses() {
         let a = ArcusAdapter::new(
-            "arcus",
+            crate::venues::common::VenueBase::new("arcus", "acc-1".to_string(), EventBus::new(16), Arc::new(RwLock::new(HashMap::new())), Arc::new(OrderStore::new()), Arc::new(ReconcileState::new())),
             "0x1111111111111111111111111111111111111111".to_string(),
-            "acc-1".to_string(),
             Arc::new(ArcusSigner::from_seed(&[0x11; 32]).expect("keypair")),
-            EventBus::new(16),
-            Arc::new(RwLock::new(HashMap::new())),
-            Arc::new(OrderStore::new()),
-            Arc::new(ReconcileState::new()),
         );
         assert!(a.check_cool().is_ok());
         a.cool_down
@@ -992,14 +963,9 @@ mod tests {
     #[tokio::test]
     async fn await_ws_post_notes_cooldown_on_429_and_5xx() {
         let a = ArcusAdapter::new(
-            "arcus",
+            crate::venues::common::VenueBase::new("arcus", "acc-ws-cd".to_string(), EventBus::new(16), Arc::new(RwLock::new(HashMap::new())), Arc::new(OrderStore::new()), Arc::new(ReconcileState::new())),
             "0x1111111111111111111111111111111111111111".to_string(),
-            "acc-ws-cd".to_string(),
             Arc::new(ArcusSigner::from_seed(&[0x11; 32]).expect("keypair")),
-            EventBus::new(16),
-            Arc::new(RwLock::new(HashMap::new())),
-            Arc::new(OrderStore::new()),
-            Arc::new(ReconcileState::new()),
         );
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
         a.ws_rpc.attach(tx);
@@ -1023,14 +989,9 @@ mod tests {
         let live = Arc::new(RwLock::new(HashMap::new()));
         let reconcile = Arc::new(ReconcileState::new());
         let a = ArcusAdapter::new(
-            "arcus",
+            crate::venues::common::VenueBase::new("arcus", "acc-arcus-stale".to_string(), EventBus::new(16), live.clone(), Arc::new(OrderStore::new()), reconcile.clone()),
             "0x1111111111111111111111111111111111111111".to_string(),
-            "acc-arcus-stale".to_string(),
             Arc::new(ArcusSigner::from_seed(&[0x11; 32]).expect("keypair")),
-            EventBus::new(16),
-            live.clone(),
-            Arc::new(OrderStore::new()),
-            reconcile.clone(),
         );
         let fill_pos = LivePosition {
             symbol: "BTC-USD".into(),
@@ -1089,14 +1050,9 @@ mod tests {
         use crate::venues::common::AccountWsLifecycle as _;
         let live = Arc::new(RwLock::new(HashMap::new()));
         let a = ArcusAdapter::new(
-            "arcus",
+            crate::venues::common::VenueBase::new("arcus", "acc-arcus-patch".to_string(), EventBus::new(16), live.clone(), Arc::new(OrderStore::new()), Arc::new(ReconcileState::new())),
             "0x1111111111111111111111111111111111111111".to_string(),
-            "acc-arcus-patch".to_string(),
             Arc::new(ArcusSigner::from_seed(&[0x11; 32]).expect("keypair")),
-            EventBus::new(16),
-            live.clone(),
-            Arc::new(OrderStore::new()),
-            Arc::new(ReconcileState::new()),
         );
         a.running.store(true, Ordering::SeqCst);
         {

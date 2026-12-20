@@ -450,13 +450,15 @@ mod tests {
         let p2 = Arc::clone(&polls);
         let handle = tokio::spawn(async move {
             crate::reconcile::run_account_reconcile_loop(
-                "acc-1",
-                Duration::from_millis(20),
-                &r2,
-                &w2,
-                &s2,
-                &lp2,
-                &rec2,
+                crate::reconcile::AccountReconcileLoop {
+                    account_id: "acc-1",
+                    poll_interval: Duration::from_millis(20),
+                    running: &r2,
+                    wake: &w2,
+                    stop: &s2,
+                    last_poll: &lp2,
+                    reconcile: &rec2,
+                },
                 || true, // healthy WS: 30s cadence won't fire on its own
                 |_force| {
                     let lp = Arc::clone(&lp2);
@@ -844,107 +846,171 @@ pub(crate) fn record_rest_state(
     }
 }
 
-/// Shared `AccountLive` assembly & publication for venues whose connectivity is
-/// `rest_ok || ws_healthy` (Arcus, Lighter, Ondo Perps).
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn publish_ws_or_rest_live(
-    live_map: &std::sync::RwLock<HashMap<String, crate::core::types::AccountLive>>,
-    running: &AtomicBool,
-    bus: &crate::bus::EventBus,
-    ws_state: &Mutex<AccountWsState>,
-    rest_ok: &AtomicBool,
-    last_error: &Mutex<Option<String>>,
-    last_rest_rtt: &Mutex<Option<Duration>>,
-    account_id: &str,
-    adapter_id: &str,
-    equity_usd: f64,
-    available_usd: Option<f64>,
-    pnl_usd: Option<f64>,
-    currency: String,
-    positions: Vec<crate::core::types::LivePosition>,
-) {
-    let (ws_healthy, degraded) = {
-        let st = ws_state.lock().unwrap_or_else(|e| e.into_inner());
-        (st.is_healthy(), st.degraded)
-    };
-    let ok = rest_ok.load(Ordering::SeqCst) || ws_healthy;
-    let error = last_error.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    let status = crate::core::util::live_status(ok, error.is_some()).to_string();
-    let live = crate::core::types::AccountLive {
-        account_id: account_id.to_string(),
-        adapter_id: adapter_id.to_string(),
-        wallet_key: None,
-        status,
-        latency_ms: latency_ms_from(last_rest_rtt),
-        equity_usd,
-        available_usd,
-        pnl_usd,
-        currency,
-        positions,
-        source: if ws_healthy { "ws" } else { "rest" }.to_string(),
-        degraded,
-        error,
-        ts: crate::core::util::now_ms(),
-    };
-    {
-        let mut map = crate::core::util::write_recover(live_map);
-        if !running.load(Ordering::Acquire) {
-            return;
-        }
-        map.insert(account_id.to_string(), live.clone());
-    }
-    bus.publish(crate::bus::AppEvent::AccountLive(live));
+/// Snapshot fields shared by [`VenueBase::publish_ws_or_rest_live`].
+pub(crate) struct LiveSnapshotPayload {
+    pub(crate) equity_usd: f64,
+    pub(crate) available_usd: Option<f64>,
+    pub(crate) pnl_usd: Option<f64>,
+    pub(crate) currency: String,
+    pub(crate) positions: Vec<crate::core::types::LivePosition>,
 }
 
-/// Patch ONLY connectivity/status/degraded/error/source/latency_ms/ts in-place
-/// on an existing `AccountLive` entry without overwriting `entry.positions`.
-/// Returns `true` if an existing entry was patched and published, or `false`
-/// if the adapter is stopped or no entry exists yet.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn patch_live_status_in_place(
-    live_map: &std::sync::RwLock<HashMap<String, crate::core::types::AccountLive>>,
-    running: &AtomicBool,
-    bus: &crate::bus::EventBus,
-    ws_state: &Mutex<AccountWsState>,
-    rest_ok: &AtomicBool,
-    last_error: &Mutex<Option<String>>,
-    last_rest_rtt: &Mutex<Option<Duration>>,
-    account_id: &str,
-    source_override: Option<&'static str>,
-) -> bool {
-    let (ws_healthy, degraded) = {
-        let st = ws_state.lock().unwrap_or_else(|e| e.into_inner());
-        (st.is_healthy(), st.degraded)
-    };
-    let ok = rest_ok.load(Ordering::SeqCst) || ws_healthy;
-    let error = last_error.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    let status = crate::core::util::live_status(ok, error.is_some()).to_string();
-    let latency_ms = latency_ms_from(last_rest_rtt);
-    let source = source_override
-        .unwrap_or(if ws_healthy { "ws" } else { "rest" })
-        .to_string();
-    let patched = {
-        let mut map = crate::core::util::write_recover(live_map);
-        if !running.load(Ordering::Acquire) {
-            return false;
+/// Shared runtime state embedded in all 4 venue adapters via `Deref<Target = VenueBase>`.
+/// Public so `pub struct *Adapter` can expose `impl Deref<Target = VenueBase>` without `E0446`;
+/// all fields remain crate-private.
+pub struct VenueBase {
+    pub(crate) id: String,
+    pub(crate) account_id: String,
+    pub(crate) bus: crate::bus::EventBus,
+    pub(crate) live: Arc<std::sync::RwLock<HashMap<String, crate::core::types::AccountLive>>>,
+    pub(crate) running: Arc<AtomicBool>,
+    pub(crate) rest_ok: AtomicBool,
+    pub(crate) last_error: Mutex<Option<String>>,
+    pub(crate) last_rest_rtt: Mutex<Option<Duration>>,
+    pub(crate) cool_down: CoolDown,
+    pub(crate) orders: Arc<crate::store::orders::OrderStore>,
+    pub(crate) reconcile: Arc<crate::reconcile::ReconcileState>,
+    pub(crate) wake: Arc<tokio::sync::Notify>,
+    pub(crate) ws_state: Mutex<AccountWsState>,
+    pub(crate) last_poll: Mutex<Option<Instant>>,
+    pub(crate) stop: Arc<tokio::sync::Notify>,
+}
+
+impl VenueBase {
+    pub fn new(
+        id: &str,
+        account_id: String,
+        bus: crate::bus::EventBus,
+        live: Arc<std::sync::RwLock<HashMap<String, crate::core::types::AccountLive>>>,
+        orders: Arc<crate::store::orders::OrderStore>,
+        reconcile: Arc<crate::reconcile::ReconcileState>,
+    ) -> Self {
+        Self {
+            id: id.to_string(),
+            account_id,
+            bus,
+            live,
+            running: Arc::new(AtomicBool::new(false)),
+            rest_ok: AtomicBool::new(false),
+            last_error: Mutex::new(None),
+            last_rest_rtt: Mutex::new(None),
+            cool_down: CoolDown::new(),
+            orders,
+            reconcile,
+            wake: Arc::new(tokio::sync::Notify::new()),
+            ws_state: Mutex::new(AccountWsState::default()),
+            last_poll: Mutex::new(None),
+            stop: Arc::new(tokio::sync::Notify::new()),
         }
-        if let Some(entry) = map.get_mut(account_id) {
-            entry.status = status;
-            entry.degraded = degraded;
-            entry.error = error;
-            entry.source = source;
-            entry.latency_ms = latency_ms;
-            entry.ts = crate::core::util::now_ms();
-            Some(entry.clone())
+    }
+
+    pub fn from_ctx(id: &str, ctx: &crate::venues::VenueCtx) -> Self {
+        Self::new(
+            id,
+            ctx.account_id.clone(),
+            ctx.bus.clone(),
+            ctx.live.clone(),
+            ctx.orders.clone(),
+            ctx.reconcile.clone(),
+        )
+    }
+
+    pub fn with_ws_thresholds(
+        mut self,
+        degraded_after: Duration,
+        silence_disconnect: Duration,
+    ) -> Self {
+        self.ws_state = Mutex::new(AccountWsState::new(degraded_after, silence_disconnect));
+        self
+    }
+
+    pub(crate) fn http(&self) -> reqwest::Client {
+        crate::net::shared_http_client()
+    }
+
+    pub(crate) fn account_tag(&self) -> String {
+        self.bus.account_tag_with_exchange(&self.account_id, &self.id)
+    }
+
+    pub(crate) fn log(&self, level: &str, message: String) {
+        self.bus.log(level, "账户", message);
+    }
+
+    /// Shared `AccountLive` assembly & publication for venues whose connectivity is
+    /// `rest_ok || ws_healthy` (Arcus, Lighter, Ondo Perps).
+    pub(crate) fn publish_ws_or_rest_live(&self, payload: LiveSnapshotPayload) {
+        let (ws_healthy, degraded) = {
+            let st = self.ws_state.lock().unwrap_or_else(|e| e.into_inner());
+            (st.is_healthy(), st.degraded)
+        };
+        let ok = self.rest_ok.load(Ordering::SeqCst) || ws_healthy;
+        let error = self.last_error.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let status = crate::core::util::live_status(ok, error.is_some()).to_string();
+        let live = crate::core::types::AccountLive {
+            account_id: self.account_id.clone(),
+            adapter_id: self.id.clone(),
+            wallet_key: None,
+            status,
+            latency_ms: latency_ms_from(&self.last_rest_rtt),
+            equity_usd: payload.equity_usd,
+            available_usd: payload.available_usd,
+            pnl_usd: payload.pnl_usd,
+            currency: payload.currency,
+            positions: payload.positions,
+            source: if ws_healthy { "ws" } else { "rest" }.to_string(),
+            degraded,
+            error,
+            ts: crate::core::util::now_ms(),
+        };
+        {
+            let mut map = crate::core::util::write_recover(&self.live);
+            if !self.running.load(Ordering::Acquire) {
+                return;
+            }
+            map.insert(self.account_id.clone(), live.clone());
+        }
+        self.bus.publish(crate::bus::AppEvent::AccountLive(live));
+    }
+
+    /// Patch ONLY connectivity/status/degraded/error/source/latency_ms/ts in-place
+    /// on an existing `AccountLive` entry without overwriting `entry.positions`.
+    /// Returns `true` if an existing entry was patched and published, or `false`
+    /// if the adapter is stopped or no entry exists yet.
+    pub(crate) fn patch_live_status_in_place(&self, source_override: Option<&'static str>) -> bool {
+        let (ws_healthy, degraded) = {
+            let st = self.ws_state.lock().unwrap_or_else(|e| e.into_inner());
+            (st.is_healthy(), st.degraded)
+        };
+        let ok = self.rest_ok.load(Ordering::SeqCst) || ws_healthy;
+        let error = self.last_error.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let status = crate::core::util::live_status(ok, error.is_some()).to_string();
+        let latency_ms = latency_ms_from(&self.last_rest_rtt);
+        let source = source_override
+            .unwrap_or(if ws_healthy { "ws" } else { "rest" })
+            .to_string();
+        let patched = {
+            let mut map = crate::core::util::write_recover(&self.live);
+            if !self.running.load(Ordering::Acquire) {
+                return false;
+            }
+            if let Some(entry) = map.get_mut(&self.account_id) {
+                entry.status = status;
+                entry.degraded = degraded;
+                entry.error = error;
+                entry.source = source;
+                entry.latency_ms = latency_ms;
+                entry.ts = crate::core::util::now_ms();
+                Some(entry.clone())
+            } else {
+                None
+            }
+        };
+        if let Some(live) = patched {
+            self.bus.publish(crate::bus::AppEvent::AccountLive(live));
+            true
         } else {
-            None
+            false
         }
-    };
-    if let Some(live) = patched {
-        bus.publish(crate::bus::AppEvent::AccountLive(live));
-        true
-    } else {
-        false
     }
 }
 

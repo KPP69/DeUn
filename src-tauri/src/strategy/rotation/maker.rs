@@ -23,6 +23,58 @@ pub const MAKER_POLL_MS: u64 = 100;
 /// Adverse Taker-leg price drift (bps) that triggers immediate cancellation of a 0-filled Maker order.
 pub const ADVERSE_TAKER_DRIFT_BPS: f64 = 6.0;
 
+/// Number of top book levels inspected for Order-Book Imbalance (OBI) toxic-fill protection.
+pub const OBI_DEPTH_LEVELS: usize = 3;
+
+/// Opposing top-`OBI_DEPTH_LEVELS` imbalance threshold that steps a Maker quote back by `+1` tick.
+pub const OBI_STEP_BACK_THRESHOLD: f64 = 0.70;
+
+/// Extreme opposing top-`OBI_DEPTH_LEVELS` imbalance threshold that cancels a 0-filled resting Maker quote.
+pub const OBI_CANCEL_THRESHOLD: f64 = 0.80;
+
+/// Compute top-`levels` order-book imbalance `(bid_vol - ask_vol) / (bid_vol + ask_vol)` in `[-1.0, 1.0]`.
+/// Returns `None` when total visible depth across `levels` is zero or non-finite.
+pub fn orderbook_top_imbalance(
+    book: &crate::core::types::OrderBook,
+    levels: usize,
+) -> Option<f64> {
+    if levels == 0 {
+        return None;
+    }
+    let bid_vol: f64 = book
+        .bids
+        .iter()
+        .take(levels)
+        .map(|l| l.1)
+        .filter(|q| q.is_finite() && *q > 0.0)
+        .sum();
+    let ask_vol: f64 = book
+        .asks
+        .iter()
+        .take(levels)
+        .map(|l| l.1)
+        .filter(|q| q.is_finite() && *q > 0.0)
+        .sum();
+    let total = bid_vol + ask_vol;
+    if !total.is_finite() || total <= 0.0 {
+        return None;
+    }
+    let obi = (bid_vol - ask_vol) / total;
+    obi.is_finite().then_some(obi)
+}
+
+/// True when `obi` indicates strong adverse flow opposing a resting Maker order on `side`.
+pub fn is_toxic_obi(side: &str, obi: f64, threshold: f64) -> bool {
+    if !obi.is_finite() || !threshold.is_finite() {
+        return false;
+    }
+    if side == "buy" {
+        obi < -threshold
+    } else {
+        obi > threshold
+    }
+}
+
 /// Progressive orphan rollback slippage ladder (bps), capped at 150 bps.
 pub const ORPHAN_SLIPPAGE_STEPS: &[f64] = &[3.0, 6.0, 10.0, 15.0, 30.0, 60.0, 100.0, 150.0];
 
@@ -131,19 +183,25 @@ pub fn passive_maker_price(
         .filter(|t| t.is_finite() && *t > 0.0)
         .unwrap_or_else(|| (leg.mark_px * 1e-4).max(1e-8));
     let key = (leg.exchange_id.clone(), leg.symbol.clone());
-    let fresh_top = exec
+    let fresh_book = exec
         .bus
         .get_book(&leg.exchange_id, &leg.symbol)
-        .filter(|b| exec.streams.is_fresh_at(&key, Some(b.ts), now_ms()))
-        .and_then(|b| {
-            let bid = b.bids.first()?.0;
-            let ask = b.asks.first()?.0;
-            if bid.is_finite() && ask.is_finite() && bid > 0.0 && bid < ask {
-                Some((bid, ask))
-            } else {
-                None
-            }
-        });
+        .filter(|b| exec.streams.is_fresh_at(&key, Some(b.ts), now_ms()));
+    let obi_extra: u32 = fresh_book
+        .as_deref()
+        .and_then(|b| orderbook_top_imbalance(b, OBI_DEPTH_LEVELS))
+        .filter(|&obi| is_toxic_obi(&leg.side, obi, OBI_STEP_BACK_THRESHOLD))
+        .map(|_| 1)
+        .unwrap_or(0);
+    let fresh_top = fresh_book.and_then(|b| {
+        let bid = b.bids.first()?.0;
+        let ask = b.asks.first()?.0;
+        if bid.is_finite() && ask.is_finite() && bid > 0.0 && bid < ask {
+            Some((bid, ask))
+        } else {
+            None
+        }
+    });
     let base = match fresh_top {
         Some((bid, ask)) => {
             if leg.side == "buy" {
@@ -165,7 +223,7 @@ pub fn passive_maker_price(
             }
         }
     };
-    let step = tick * (extra_ticks as f64);
+    let step = tick * ((extra_ticks.saturating_add(obi_extra)) as f64);
     if leg.side == "buy" {
         (base - step).max(tick)
     } else {
@@ -214,18 +272,63 @@ pub fn anchored_maker_price(
 ///   automatic orphan rollback.
 /// - Accepts an optional cooperative cancellation flag checked during resting Maker polls
 ///   so disable/delete/save commands interrupt promptly without waiting for `maker_timeout_sec`.
-#[allow(clippy::too_many_arguments)]
+///
+/// Inputs for [`execute_two_leg_with_cancel`].
+pub struct TwoLegExecCtx<'a> {
+    pub leg_a: &'a LegExecSpec,
+    pub leg_b: &'a LegExecSpec,
+    pub quantity: f64,
+    pub maker_mode: MakerLegMode,
+    pub maker_timeout_sec: f64,
+    pub order_slippage_bps: f64,
+    pub origin: &'a str,
+    pub cancel_flag: Option<&'a AtomicBool>,
+}
+
+struct MakerTakerCtx<'a> {
+    maker_leg: &'a LegExecSpec,
+    taker_leg: &'a LegExecSpec,
+    maker_is_a: bool,
+    quantity: f64,
+    maker_timeout_sec: f64,
+    origin: &'a str,
+    cancel_flag: Option<&'a AtomicBool>,
+}
+
+struct BothMakerCtx<'a> {
+    leg_a: &'a LegExecSpec,
+    leg_b: &'a LegExecSpec,
+    quantity: f64,
+    maker_timeout_sec: f64,
+    origin: &'a str,
+    cancel_flag: Option<&'a AtomicBool>,
+}
+
+struct AsymmetricFillCtx<'a> {
+    reduce_only: bool,
+    excess_qty: f64,
+    hedged_qty: f64,
+    avg_px: f64,
+    close_imbalance_reason: String,
+    rollback_ok_reason: String,
+    rollback_partial_reason: String,
+    rollback_err_prefix: &'a str,
+}
+
 pub async fn execute_two_leg_with_cancel(
     exec: &ExecDeps,
-    leg_a: &LegExecSpec,
-    leg_b: &LegExecSpec,
-    quantity: f64,
-    maker_mode: MakerLegMode,
-    maker_timeout_sec: f64,
-    order_slippage_bps: f64,
-    origin: &str,
-    cancel_flag: Option<&AtomicBool>,
+    ctx: &TwoLegExecCtx<'_>,
 ) -> TwoLegOutcome {
+    let TwoLegExecCtx {
+        leg_a,
+        leg_b,
+        quantity,
+        maker_mode,
+        maker_timeout_sec,
+        order_slippage_bps,
+        origin,
+        cancel_flag,
+    } = *ctx;
     if cancel_flag.is_some_and(|f| f.load(Ordering::Relaxed)) {
         return TwoLegOutcome::NoFill {
             reason: "策略已停用或删除，跳过下单".into(),
@@ -269,38 +372,44 @@ pub async fn execute_two_leg_with_cancel(
             MakerFeeRole::BothMaker if a_post_only && b_post_only => {
                 return execute_both_maker_then_hedge(
                     exec,
-                    leg_a,
-                    leg_b,
-                    quantity,
-                    maker_timeout_sec,
-                    origin,
-                    cancel_flag,
+                    &BothMakerCtx {
+                        leg_a,
+                        leg_b,
+                        quantity,
+                        maker_timeout_sec,
+                        origin,
+                        cancel_flag,
+                    },
                 )
                 .await;
             }
             MakerFeeRole::LegA if a_post_only => {
                 return execute_maker_then_taker(
                     exec,
-                    leg_a,
-                    leg_b,
-                    true,
-                    quantity,
-                    maker_timeout_sec,
-                    origin,
-                    cancel_flag,
+                    &MakerTakerCtx {
+                        maker_leg: leg_a,
+                        taker_leg: leg_b,
+                        maker_is_a: true,
+                        quantity,
+                        maker_timeout_sec,
+                        origin,
+                        cancel_flag,
+                    },
                 )
                 .await;
             }
             MakerFeeRole::LegB if b_post_only => {
                 return execute_maker_then_taker(
                     exec,
-                    leg_b,
-                    leg_a,
-                    false,
-                    quantity,
-                    maker_timeout_sec,
-                    origin,
-                    cancel_flag,
+                    &MakerTakerCtx {
+                        maker_leg: leg_b,
+                        taker_leg: leg_a,
+                        maker_is_a: false,
+                        quantity,
+                        maker_timeout_sec,
+                        origin,
+                        cancel_flag,
+                    },
                 )
                 .await;
             }
@@ -311,17 +420,19 @@ pub async fn execute_two_leg_with_cancel(
     execute_dual_ioc(exec, leg_a, leg_b, quantity, order_slippage_bps, origin).await
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn execute_maker_then_taker(
     exec: &ExecDeps,
-    maker_leg: &LegExecSpec,
-    taker_leg: &LegExecSpec,
-    maker_is_a: bool,
-    quantity: f64,
-    maker_timeout_sec: f64,
-    origin: &str,
-    cancel_flag: Option<&AtomicBool>,
+    ctx: &MakerTakerCtx<'_>,
 ) -> TwoLegOutcome {
+    let MakerTakerCtx {
+        maker_leg,
+        taker_leg,
+        maker_is_a,
+        quantity,
+        maker_timeout_sec,
+        origin,
+        cancel_flag,
+    } = *ctx;
     // Snapshot initial Taker opposite BBO so we can anchor Maker quotes and guard against
     // adverse selection if Taker runs away while our Maker order is still resting.
     let initial_taker_ref = fresh_taker_ref_price(exec, taker_leg, now_ms());
@@ -380,6 +491,7 @@ async fn execute_maker_then_taker(
     //    canceled by strategy command, or `maker_timeout_sec` elapses.
     let mut canceled_by_flag = false;
     let mut canceled_by_adverse_drift = false;
+    let mut canceled_by_toxic_obi = false;
     let deadline_ms = now_ms() + (maker_timeout_sec.clamp(1.0, 600.0) * 1000.0) as i64;
     while !maker_order.status.is_terminal() && now_ms() < deadline_ms {
         if maker_order.filled_quantity >= quantity * 0.98 {
@@ -403,6 +515,21 @@ async fn execute_maker_then_taker(
                     canceled_by_adverse_drift = true;
                     break;
                 }
+            }
+        }
+        // Toxic-fill OBI guard: cancel resting 0-filled Maker quote when top-3 opposing
+        // order-book imbalance exceeds OBI_CANCEL_THRESHOLD.
+        if maker_order.filled_quantity <= 0.0 {
+            let mkey = (maker_leg.exchange_id.clone(), maker_leg.symbol.clone());
+            let toxic = exec
+                .bus
+                .get_book(&maker_leg.exchange_id, &maker_leg.symbol)
+                .filter(|b| exec.streams.is_fresh_at(&mkey, Some(b.ts), now_ms()))
+                .and_then(|b| orderbook_top_imbalance(&b, OBI_DEPTH_LEVELS))
+                .is_some_and(|obi| is_toxic_obi(&maker_leg.side, obi, OBI_CANCEL_THRESHOLD));
+            if toxic {
+                canceled_by_toxic_obi = true;
+                break;
             }
         }
         tokio::time::sleep(Duration::from_millis(MAKER_POLL_MS)).await;
@@ -457,6 +584,8 @@ async fn execute_maker_then_taker(
                 "策略已停用/删除，Maker 挂单已撤单".into()
             } else if canceled_by_adverse_drift {
                 "对冲腿盘口反向漂移超阈值，主动撤离防逆向选择".into()
+            } else if canceled_by_toxic_obi {
+                "盘口失衡度超阈值，主动撤离防逆向毒单".into()
             } else {
                 "Maker 挂单超时未成交，已撤单".into()
             },
@@ -543,17 +672,19 @@ async fn execute_maker_then_taker(
         .and_then(|o| o.average_fill_price)
         .unwrap_or(taker_leg.mark_px);
     resolve_asymmetric_fill(
-        maker_leg.reduce_only,
-        excess,
-        filled_taker,
-        (avg_m_partial + avg_t_partial) * 0.5,
-        format!(
-            "平仓双腿成交不对称 (Maker={:.6}, Taker={:.6})，交由单腿修复平掉剩余持仓",
-            filled_maker, filled_taker
-        ),
-        format!("Taker 对冲未成交，Maker 腿已自动回滚 ({:.6})", excess),
-        format!("Maker 孤儿腿部分回滚未清零 ({:.6})", excess),
-        "Maker 孤儿腿回滚失败",
+        AsymmetricFillCtx {
+            reduce_only: maker_leg.reduce_only,
+            excess_qty: excess,
+            hedged_qty: filled_taker,
+            avg_px: (avg_m_partial + avg_t_partial) * 0.5,
+            close_imbalance_reason: format!(
+                "平仓双腿成交不对称 (Maker={:.6}, Taker={:.6})，交由单腿修复平掉剩余持仓",
+                filled_maker, filled_taker
+            ),
+            rollback_ok_reason: format!("Taker 对冲未成交，Maker 腿已自动回滚 ({:.6})", excess),
+            rollback_partial_reason: format!("Maker 孤儿腿部分回滚未清零 ({:.6})", excess),
+            rollback_err_prefix: "Maker 孤儿腿回滚失败",
+        },
         |qty| async move {
             let rollback_side = if maker_leg.side == "buy" {
                 "sell"
@@ -573,13 +704,16 @@ async fn execute_maker_then_taker(
             let fresh_ref_px = fresh_taker_ref_price(exec, &rollback_spec, now_ms());
             execution::flatten_leg_with_steps(
                 exec,
-                &maker_leg.account_id,
-                &maker_leg.exchange_id,
-                &maker_leg.symbol,
-                &maker_leg.side,
-                qty,
-                fresh_ref_px,
-                &format!("{origin}:orphan"),
+                &execution::FlattenLegParams {
+                    account_id: &maker_leg.account_id,
+                    exchange_id: &maker_leg.exchange_id,
+                    symbol: &maker_leg.symbol,
+                    original_side: &maker_leg.side,
+                    excess: qty,
+                    fallback_px: fresh_ref_px,
+                    origin: &format!("{origin}:orphan"),
+                    base_slippage_bps: 0.0,
+                },
                 ORPHAN_SLIPPAGE_STEPS,
             )
             .await
@@ -600,19 +734,78 @@ fn validate_dual_ioc_fills(filled_a: f64, filled_b: f64) -> Option<TwoLegOutcome
     None
 }
 
+/// Quantity-weighted average fill price combining two partial fill legs
+/// (e.g. a lagging Maker partial fill plus the Taker IOC hedge fill).
+pub fn weighted_fill_vwap(
+    qty_1: f64,
+    px_1: Option<f64>,
+    qty_2: f64,
+    px_2: Option<f64>,
+) -> Option<f64> {
+    let valid_1 = if qty_1.is_finite() && qty_1 > 0.0 {
+        px_1.filter(|p| p.is_finite() && *p > 0.0)
+            .map(|p| (qty_1, p))
+    } else {
+        None
+    };
+    let valid_2 = if qty_2.is_finite() && qty_2 > 0.0 {
+        px_2.filter(|p| p.is_finite() && *p > 0.0)
+            .map(|p| (qty_2, p))
+    } else {
+        None
+    };
+    match (valid_1, valid_2) {
+        (Some((q1, p1)), Some((q2, p2))) => {
+            let denom = q1 + q2;
+            (denom.is_finite() && denom > 0.0).then(|| (q1 * p1 + q2 * p2) / denom)
+        }
+        (Some((_, p1)), None) => Some(p1),
+        (None, Some((_, p2))) => Some(p2),
+        (None, None) => None,
+    }
+}
+
+/// Fail-closed decision when one leg of `BothMaker` fails initial placement
+/// and the surviving leg has been canceled and re-read from `OrderStore`.
+pub fn classify_both_maker_single_leg_error(
+    surviving_status: OrderStatus,
+    surviving_filled_qty: f64,
+    err: String,
+    failed_leg_label: &str,
+) -> TwoLegOutcome {
+    if !surviving_status.is_terminal()
+        || !surviving_filled_qty.is_finite()
+        || surviving_filled_qty != 0.0
+    {
+        return TwoLegOutcome::Imbalanced {
+            reason: format!(
+                "双腿 Maker {failed_leg_label} 腿挂单失败且对端未确认零成交终态 (status={surviving_status:?}, filled={surviving_filled_qty})，交由单腿修复核实: {err}"
+            ),
+        };
+    }
+    if is_trading_bound_error(&err) {
+        return TwoLegOutcome::TradingBound { reason: err };
+    }
+    TwoLegOutcome::NoFill {
+        reason: format!("双腿 Maker {failed_leg_label} 腿挂单失败，对端已确认零成交撤单: {err}"),
+    }
+}
+
 /// Conditional dual-Maker Post-Only execution: places passive Post-Only orders on both legs
 /// simultaneously; polls every `MAKER_POLL_MS`; as soon as either leg fills (or timeout/cancel),
 /// cancels both resting remainders and hedges any net filled imbalance via Taker IOC.
-#[allow(clippy::too_many_arguments)]
 async fn execute_both_maker_then_hedge(
     exec: &ExecDeps,
-    leg_a: &LegExecSpec,
-    leg_b: &LegExecSpec,
-    quantity: f64,
-    maker_timeout_sec: f64,
-    origin: &str,
-    cancel_flag: Option<&AtomicBool>,
+    ctx: &BothMakerCtx<'_>,
 ) -> TwoLegOutcome {
+    let BothMakerCtx {
+        leg_a,
+        leg_b,
+        quantity,
+        maker_timeout_sec,
+        origin,
+        cancel_flag,
+    } = *ctx;
     let px_a = passive_maker_price(exec, leg_a, 0);
     let px_b = passive_maker_price(exec, leg_b, 0);
     let intent_a = PlaceIntent {
@@ -654,23 +847,19 @@ async fn execute_both_maker_then_hedge(
     );
     let (mut ord_a, mut ord_b) = match (res_a, res_b) {
         (Ok(a), Ok(b)) => (a, b),
-        (Ok(a), Err(e)) => {
+        (Ok(mut a), Err(e)) => {
             best_effort_cancel_non_terminal(exec, leg_a, &a).await;
-            if is_trading_bound_error(&e) {
-                return TwoLegOutcome::TradingBound { reason: e };
+            if let Some(latest) = exec.orders.get(&a.client_order_id) {
+                a = latest;
             }
-            return TwoLegOutcome::NoFill {
-                reason: format!("双腿 Maker B 腿挂单失败，已撤 A 腿: {e}"),
-            };
+            return classify_both_maker_single_leg_error(a.status, a.filled_quantity, e, "B");
         }
-        (Err(e), Ok(b)) => {
+        (Err(e), Ok(mut b)) => {
             best_effort_cancel_non_terminal(exec, leg_b, &b).await;
-            if is_trading_bound_error(&e) {
-                return TwoLegOutcome::TradingBound { reason: e };
+            if let Some(latest) = exec.orders.get(&b.client_order_id) {
+                b = latest;
             }
-            return TwoLegOutcome::NoFill {
-                reason: format!("双腿 Maker A 腿挂单失败，已撤 B 腿: {e}"),
-            };
+            return classify_both_maker_single_leg_error(b.status, b.filled_quantity, e, "A");
         }
         (Err(ea), Err(eb)) => {
             if is_trading_bound_error(&ea) {
@@ -736,8 +925,12 @@ async fn execute_both_maker_then_hedge(
         };
     }
 
-    let fa = ord_a.filled_quantity.max(0.0);
-    let fb = ord_b.filled_quantity.max(0.0);
+    if let Some(imbalanced) = validate_dual_ioc_fills(ord_a.filled_quantity, ord_b.filled_quantity)
+    {
+        return imbalanced;
+    }
+    let fa = ord_a.filled_quantity;
+    let fb = ord_b.filled_quantity;
     if fa <= 0.0 && fb <= 0.0 {
         return TwoLegOutcome::NoFill {
             reason: "双腿 Maker 挂单未成交，已撤单".into(),
@@ -798,12 +991,31 @@ async fn execute_both_maker_then_hedge(
                 reason: format!("双腿 Maker 差额对冲未达终态 (status={:?})，交由单腿修复", h.status),
             };
         }
-        let total_lag = (if lag_is_a { fa } else { fb }) + h.filled_quantity.max(0.0);
+        if !h.filled_quantity.is_finite() || h.filled_quantity < 0.0 {
+            return TwoLegOutcome::Imbalanced {
+                reason: format!(
+                    "双腿 Maker 差额对冲返回非法成交量 ({})，交由单腿修复",
+                    h.filled_quantity
+                ),
+            };
+        }
+        let lag_maker_qty = if lag_is_a { fa } else { fb };
+        let total_lag = lag_maker_qty + h.filled_quantity;
         let lead = fa.max(fb);
         if total_lag > 0.0 && (lead - total_lag).abs() / lead <= 0.02 {
             let h_px = h.average_fill_price.filter(|p| p.is_finite() && *p > 0.0);
-            let avg_a = ord_a.average_fill_price.filter(|p| p.is_finite() && *p > 0.0).or(if lag_is_a { h_px } else { None });
-            let avg_b = ord_b.average_fill_price.filter(|p| p.is_finite() && *p > 0.0).or(if !lag_is_a { h_px } else { None });
+            let raw_a = ord_a.average_fill_price.filter(|p| p.is_finite() && *p > 0.0);
+            let raw_b = ord_b.average_fill_price.filter(|p| p.is_finite() && *p > 0.0);
+            let avg_a = if lag_is_a {
+                weighted_fill_vwap(fa, raw_a, h.filled_quantity, h_px)
+            } else {
+                raw_a
+            };
+            let avg_b = if !lag_is_a {
+                weighted_fill_vwap(fb, raw_b, h.filled_quantity, h_px)
+            } else {
+                raw_b
+            };
             let avg_px = match (avg_a, avg_b) {
                 (Some(a), Some(b)) => (a + b) * 0.5,
                 (Some(a), None) => a,
@@ -958,17 +1170,19 @@ async fn execute_dual_ioc(
         .and_then(|o| o.average_fill_price)
         .unwrap_or(leg_b.mark_px);
     resolve_asymmetric_fill(
-        excess_leg.reduce_only,
-        excess_qty,
-        filled_a.min(filled_b),
-        (avg_a_partial + avg_b_partial) * 0.5,
-        format!(
-            "双腿平仓成交不对称 (A={:.6}, B={:.6}, 差额={:.6})，交由单腿修复平掉剩余持仓",
-            filled_a, filled_b, excess_qty
-        ),
-        format!("单腿成交已自动回滚 ({:.6})", excess_qty),
-        format!("孤儿腿部分回滚未清零，需进入单腿修复 ({:.6})", excess_qty),
-        "孤儿腿回滚失败",
+        AsymmetricFillCtx {
+            reduce_only: excess_leg.reduce_only,
+            excess_qty,
+            hedged_qty: filled_a.min(filled_b),
+            avg_px: (avg_a_partial + avg_b_partial) * 0.5,
+            close_imbalance_reason: format!(
+                "双腿平仓成交不对称 (A={:.6}, B={:.6}, 差额={:.6})，交由单腿修复平掉剩余持仓",
+                filled_a, filled_b, excess_qty
+            ),
+            rollback_ok_reason: format!("单腿成交已自动回滚 ({:.6})", excess_qty),
+            rollback_partial_reason: format!("孤儿腿部分回滚未清零，需进入单腿修复 ({:.6})", excess_qty),
+            rollback_err_prefix: "孤儿腿回滚失败",
+        },
         |qty| async move {
             let rollback_side = if excess_leg.side == "buy" {
                 "sell"
@@ -988,13 +1202,16 @@ async fn execute_dual_ioc(
             let fresh_ref_px = fresh_taker_ref_price(exec, &rollback_spec, now_ms());
             execution::flatten_leg_with_steps(
                 exec,
-                &excess_leg.account_id,
-                &excess_leg.exchange_id,
-                &excess_leg.symbol,
-                &excess_leg.side,
-                qty,
-                fresh_ref_px,
-                &format!("{origin}:orphan"),
+                &execution::FlattenLegParams {
+                    account_id: &excess_leg.account_id,
+                    exchange_id: &excess_leg.exchange_id,
+                    symbol: &excess_leg.symbol,
+                    original_side: &excess_leg.side,
+                    excess: qty,
+                    fallback_px: fresh_ref_px,
+                    origin: &format!("{origin}:orphan"),
+                    base_slippage_bps: 0.0,
+                },
                 ORPHAN_SLIPPAGE_STEPS,
             )
             .await
@@ -1035,22 +1252,24 @@ fn check_taker_overfill(filled_maker: f64, filled_taker: f64) -> Option<TwoLegOu
 ///   `Reconciling` to close the remaining open leg.
 /// - On OPEN paths (`reduce_only == false`), roll back the excess on the
 ///   over-filled leg via `rollback_fn`.
-#[allow(clippy::too_many_arguments)]
 async fn resolve_asymmetric_fill<F, Fut>(
-    reduce_only: bool,
-    excess_qty: f64,
-    hedged_qty: f64,
-    avg_px: f64,
-    close_imbalance_reason: String,
-    rollback_ok_reason: String,
-    rollback_partial_reason: String,
-    rollback_err_prefix: &str,
+    ctx: AsymmetricFillCtx<'_>,
     rollback_fn: F,
 ) -> TwoLegOutcome
 where
     F: FnOnce(f64) -> Fut,
     Fut: std::future::Future<Output = Result<f64, String>>,
 {
+    let AsymmetricFillCtx {
+        reduce_only,
+        excess_qty,
+        hedged_qty,
+        avg_px,
+        close_imbalance_reason,
+        rollback_ok_reason,
+        rollback_partial_reason,
+        rollback_err_prefix,
+    } = ctx;
     if reduce_only {
         return TwoLegOutcome::Imbalanced {
             reason: close_imbalance_reason,
@@ -1111,14 +1330,16 @@ mod tests {
         let calls_ref = rollback_calls.clone();
 
         let outcome = resolve_asymmetric_fill(
-            true,
-            1.0,
-            0.0,
-            100.0,
-            "close asymmetry".to_string(),
-            "rolled back".to_string(),
-            "partial".to_string(),
-            "err",
+            AsymmetricFillCtx {
+                reduce_only: true,
+                excess_qty: 1.0,
+                hedged_qty: 0.0,
+                avg_px: 100.0,
+                close_imbalance_reason: "close asymmetry".to_string(),
+                rollback_ok_reason: "rolled back".to_string(),
+                rollback_partial_reason: "partial".to_string(),
+                rollback_err_prefix: "err",
+            },
             move |_qty| async move {
                 calls_ref.fetch_add(1, Ordering::SeqCst);
                 Ok(1.0)
@@ -1139,14 +1360,16 @@ mod tests {
         let calls_ref = rollback_calls.clone();
 
         let outcome = resolve_asymmetric_fill(
-            false,
-            1.0,
-            0.0,
-            100.0,
-            "close asymmetry".to_string(),
-            "rolled back".to_string(),
-            "partial".to_string(),
-            "err",
+            AsymmetricFillCtx {
+                reduce_only: false,
+                excess_qty: 1.0,
+                hedged_qty: 0.0,
+                avg_px: 100.0,
+                close_imbalance_reason: "close asymmetry".to_string(),
+                rollback_ok_reason: "rolled back".to_string(),
+                rollback_partial_reason: "partial".to_string(),
+                rollback_err_prefix: "err",
+            },
             move |qty| async move {
                 calls_ref.fetch_add(1, Ordering::SeqCst);
                 Ok(qty)
@@ -1161,14 +1384,16 @@ mod tests {
     #[tokio::test]
     async fn open_path_partial_hedge_rollback_returns_hedged_for_matched_qty() {
         let outcome = resolve_asymmetric_fill(
-            false,
-            0.4,
-            0.6,
-            100.0,
-            "close asymmetry".to_string(),
-            "rolled back".to_string(),
-            "partial".to_string(),
-            "err",
+            AsymmetricFillCtx {
+                reduce_only: false,
+                excess_qty: 0.4,
+                hedged_qty: 0.6,
+                avg_px: 100.0,
+                close_imbalance_reason: "close asymmetry".to_string(),
+                rollback_ok_reason: "rolled back".to_string(),
+                rollback_partial_reason: "partial".to_string(),
+                rollback_err_prefix: "err",
+            },
             |qty| async move { Ok(qty) },
         )
         .await;
@@ -1323,5 +1548,149 @@ mod tests {
         assert!(validate_dual_ioc_fills(0.0, 0.0).is_none());
         assert!(validate_dual_ioc_fills(1.0, 1.0).is_none());
         assert!(validate_dual_ioc_fills(0.5, 0.0).is_none());
+    }
+
+    #[test]
+    fn both_maker_partial_submit_nan_and_weighted_vwap_guards() {
+        // Surviving leg with partial fill or non-terminal status or NaN must be Imbalanced.
+        assert!(matches!(
+            classify_both_maker_single_leg_error(OrderStatus::Filled, 0.5, "bound".into(), "B"),
+            TwoLegOutcome::Imbalanced { .. }
+        ));
+        assert!(matches!(
+            classify_both_maker_single_leg_error(OrderStatus::Open, 0.0, "err".into(), "B"),
+            TwoLegOutcome::Imbalanced { .. }
+        ));
+        assert!(matches!(
+            classify_both_maker_single_leg_error(
+                OrderStatus::Canceled,
+                f64::NAN,
+                "err".into(),
+                "A"
+            ),
+            TwoLegOutcome::Imbalanced { .. }
+        ));
+        assert!(matches!(
+            classify_both_maker_single_leg_error(OrderStatus::Canceled, 0.0, "err".into(), "B"),
+            TwoLegOutcome::NoFill { .. }
+        ));
+        assert!(matches!(
+            classify_both_maker_single_leg_error(
+                OrderStatus::Canceled,
+                0.0,
+                "FILL_WILL_EXCEED_TRADING_BOUND".into(),
+                "B"
+            ),
+            TwoLegOutcome::TradingBound { .. }
+        ));
+
+        // Partial Maker + Taker hedge VWAP must weight both quantities accurately.
+        let vwap = weighted_fill_vwap(0.25, Some(100.0), 0.75, Some(104.0)).expect("vwap");
+        assert!((vwap - 103.0).abs() < 1e-9, "expected 103.0, got {vwap}");
+        assert_eq!(weighted_fill_vwap(0.0, Some(100.0), 1.0, Some(104.0)), Some(104.0));
+        assert_eq!(weighted_fill_vwap(1.0, Some(f64::NAN), 1.0, Some(104.0)), Some(104.0));
+        assert_eq!(weighted_fill_vwap(0.0, None, 0.0, None), None);
+    }
+
+    #[test]
+    fn orderbook_obi_guard_detects_toxic_flow_and_steps_maker_back() {
+        use std::sync::Arc;
+        use crate::bus::{AppEvent, EventBus};
+        use crate::core::market::MarketInfo;
+        use crate::core::types::{OrderBook, PriceLevel};
+        use crate::data_engine::realtime::RealtimeEngine;
+        use crate::market::catalog::MarketCatalog;
+        use crate::market::sync::SyncManager;
+        use crate::store::orders::OrderStore;
+
+        let now = now_ms();
+        let make_book = |bids: Vec<(f64, f64)>, asks: Vec<(f64, f64)>| OrderBook {
+            adapter_id: "hyperliquid".into(),
+            symbol: "BTC".into(),
+            bids: bids.into_iter().map(|(p, q)| PriceLevel(p, q)).collect(),
+            asks: asks.into_iter().map(|(p, q)| PriceLevel(p, q)).collect(),
+            ts: now,
+        };
+        // Empty / zero depth returns None.
+        assert_eq!(orderbook_top_imbalance(&make_book(vec![], vec![]), 3), None);
+        assert_eq!(
+            orderbook_top_imbalance(&make_book(vec![(100.0, 1.0)], vec![(101.0, 1.0)]), 0),
+            None
+        );
+        // Heavy ask wall: (1 - 9) / 10 = -0.80 -> toxic for buy, benign for sell.
+        let ask_heavy = make_book(vec![(100.0, 1.0)], vec![(101.0, 9.0)]);
+        let obi = orderbook_top_imbalance(&ask_heavy, 3).expect("obi");
+        assert!((obi - (-0.80)).abs() < 1e-12);
+        assert!(is_toxic_obi("buy", obi, OBI_STEP_BACK_THRESHOLD));
+        assert!(!is_toxic_obi("sell", obi, OBI_STEP_BACK_THRESHOLD));
+        assert!(!is_toxic_obi("buy", f64::NAN, OBI_STEP_BACK_THRESHOLD));
+
+        // Verify passive_maker_price steps back +1 tick when opposing OBI > 0.70.
+        let bus = EventBus::new(16);
+        let catalog = Arc::new(MarketCatalog::new(bus.clone()));
+        catalog.store(
+            "hyperliquid",
+            vec![MarketInfo {
+                exchange_id: "hyperliquid".into(),
+                symbol: "BTC".into(),
+                base_symbol: "BTC".into(),
+                market_id: None,
+                settlement_currency: "USDC".into(),
+                max_leverage: Some(20.0),
+                maintenance_margin_fraction: None,
+                tick_size: Some(0.5),
+                step_size: Some(0.001),
+                min_notional: Some(10.0),
+                bid_px: Some(100.0),
+                ask_px: Some(101.0),
+                mid_px: Some(100.5),
+                mark_px: Some(100.5),
+                index_px: Some(100.5),
+                funding_rate_raw: Some(0.0),
+                next_funding_rate: None,
+                funding_interval_hours: Some(1.0),
+                funding_1h: Some(0.0),
+                funding_apr: Some(0.0),
+                next_funding_time: None,
+                volume_24h_usd: None,
+                open_interest_usd: None,
+                change_24h: None,
+                quote_at: Some(now),
+                updated_at: now,
+            }],
+        );
+        let streams = Arc::new(RealtimeEngine::new(bus.clone(), catalog.clone(), None));
+        let exec = ExecDeps {
+            orders: Arc::new(OrderStore::new()),
+            sync: Arc::new(SyncManager::new()),
+            streams,
+            catalog,
+            bus: bus.clone(),
+        };
+        let buy_leg = LegExecSpec {
+            account_id: "a1".into(),
+            exchange_id: "hyperliquid".into(),
+            symbol: "BTC".into(),
+            side: "buy".into(),
+            mark_px: 100.5,
+            reduce_only: false,
+            taker_fee: 0.00045,
+            maker_fee: 0.00015,
+        };
+        let sell_leg = LegExecSpec {
+            side: "sell".into(),
+            ..buy_leg.clone()
+        };
+        // Balanced book -> exact best bid (99.0) / best ask (102.0), distinct from mark_px fallback.
+        exec.streams
+            .seed_primed_for_test(&("hyperliquid".to_string(), "BTC".to_string()), now);
+        bus.publish(AppEvent::Book(make_book(vec![(99.0, 5.0)], vec![(102.0, 5.0)])));
+        assert_eq!(passive_maker_price(&exec, &buy_leg, 0), 99.0);
+        assert_eq!(passive_maker_price(&exec, &sell_leg, 0), 102.0);
+        // Heavy ask wall -> buy steps back 1 tick to 98.5, sell stays at 102.0.
+        let toxic_book = make_book(vec![(99.0, 1.0)], vec![(102.0, 9.0)]);
+        bus.publish(AppEvent::Book(toxic_book));
+        assert_eq!(passive_maker_price(&exec, &buy_leg, 0), 98.5);
+        assert_eq!(passive_maker_price(&exec, &sell_leg, 0), 102.0);
     }
 }
