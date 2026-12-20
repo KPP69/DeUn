@@ -20,8 +20,8 @@ use crate::strategy::funding::{
 };
 use crate::strategy::guard::BOOK_STALE_MS;
 use crate::strategy::rotation::corridor::{
-    compute_corridor_plan, compute_corridor_plan_with_config, dynamic_corridor_buffer_fraction,
-    CorridorConfig, LegMarginSpec, OPEN_FEE_SLIPPAGE_BUFFER,
+    compute_corridor_plan_with_config, dynamic_corridor_buffer_fraction, CorridorConfig,
+    LegMarginSpec, OPEN_FEE_SLIPPAGE_BUFFER,
 };
 use crate::strategy::rotation::params::RotationParams;
 use crate::strategy::rotation::timing::MAX_OPEN_BASIS_BPS;
@@ -84,6 +84,34 @@ pub struct RotationSignalRow {
     pub volume_score: f64,
     #[serde(default)]
     pub funding_score: f64,
+    #[serde(default)]
+    pub auto_depth_cap_bps: f64,
+    #[serde(default)]
+    pub expected_net_usd: f64,
+}
+
+/// Default automatic hold window floor (minutes) used when per-symbol rhythm is unavailable.
+pub const DEFAULT_AUTO_HOLD_MIN: f64 = 60.0;
+
+/// Default automatic hold window ceiling (minutes) used when per-symbol rhythm is unavailable.
+pub const DEFAULT_AUTO_HOLD_MAX: f64 = 120.0;
+
+/// Automatic two-leg depth cost ceiling (bps), floored at `4.0 bps` and capped at `25.0 bps`.
+pub fn auto_depth_cost_cap_bps(round_trip_fee_bps: f64, gross_spread_1h_bps: f64) -> f64 {
+    let fee_pos = if round_trip_fee_bps.is_finite() {
+        round_trip_fee_bps.max(0.0)
+    } else {
+        0.0
+    };
+    let spread_pos = if gross_spread_1h_bps.is_finite() {
+        gross_spread_1h_bps.max(0.0)
+    } else {
+        0.0
+    };
+    4.0_f64
+        .max(spread_pos * 1.5)
+        .max(fee_pos * 0.5)
+        .clamp(4.0, 25.0)
 }
 
 /// Fee-elastic automatic rhythm derived continuously from all-in round-trip cost `C_rt` (bps)
@@ -156,7 +184,9 @@ fn default_fees_for_exchange(exchange_id: &str) -> (f64, f64) {
 fn leg_funding_input(inst: &MarketInfo, taker_fee: f64, maker_fee: f64) -> FundingLegInput {
     if inst.next_funding_rate.is_some() {
         let rate_raw = inst.funding_rate_raw.or_else(|| {
-            let h = inst.funding_interval_hours.filter(|h| h.is_finite() && *h > 0.0)?;
+            let h = inst
+                .funding_interval_hours
+                .filter(|h| h.is_finite() && *h > 0.0)?;
             inst.funding_1h.map(|r| r * h)
         });
         FundingLegInput {
@@ -258,9 +288,7 @@ pub fn analyze_rotation_signals_with_pin(ctx: &RotationSignalCtx<'_>) -> Rotatio
 
     let mut rows = Vec::new();
     let pool_limit = params.auto_pool_size.max(1) as usize;
-    let hold_min = params.hold_minutes.max(1.0);
-    let hold_max = params.hold_minutes_max.max(hold_min);
-    let eval_hold_minutes = 0.5 * (hold_min + hold_max);
+    let eval_hold_minutes = 0.5 * (DEFAULT_AUTO_HOLD_MIN + DEFAULT_AUTO_HOLD_MAX);
 
     for (base, inst_a) in map_a {
         let Some(inst_b) = map_b.get(&base) else {
@@ -304,13 +332,11 @@ pub fn analyze_rotation_signals_with_pin(ctx: &RotationSignalCtx<'_>) -> Rotatio
             is_long: !long_a,
         };
 
-        let Some(prelim_corr) = compute_corridor_plan(
+        let Some(prelim_corr) = compute_corridor_plan_with_config(
             mark_px,
             spec_a,
             spec_b,
-            params.min_corridor_pct,
-            params.close_corridor_pct,
-            params.monitor_close_fraction,
+            CorridorConfig::auto_for(params.min_corridor_pct, OPEN_FEE_SLIPPAGE_BUFFER),
         ) else {
             continue;
         };
@@ -331,7 +357,9 @@ pub fn analyze_rotation_signals_with_pin(ctx: &RotationSignalCtx<'_>) -> Rotatio
         let book_b = bus
             .get_book(exchange_b, &inst_b.symbol)
             .filter(|b| book_is_fresh(b, streams, exchange_b, &inst_b.symbol, now_ms));
-        let (depth_cost, insufficient_depth) = if !prelim_target_qty.is_finite() || prelim_target_qty <= 0.0 {
+        let (depth_cost, insufficient_depth) = if !prelim_target_qty.is_finite()
+            || prelim_target_qty <= 0.0
+        {
             (None, false)
         } else {
             match (book_a.as_deref(), book_b.as_deref()) {
@@ -365,18 +393,14 @@ pub fn analyze_rotation_signals_with_pin(ctx: &RotationSignalCtx<'_>) -> Rotatio
             }
         };
 
-        let dyn_buffer = dynamic_corridor_buffer_fraction(depth_cost, dec_to_f64(fev.round_trip_fee_bps));
+        let dyn_buffer =
+            dynamic_corridor_buffer_fraction(depth_cost, dec_to_f64(fev.round_trip_fee_bps));
         let corr = if dyn_buffer > OPEN_FEE_SLIPPAGE_BUFFER {
             compute_corridor_plan_with_config(
                 mark_px,
                 spec_a,
                 spec_b,
-                CorridorConfig {
-                    min_corridor_pct: params.min_corridor_pct,
-                    close_corridor_pct: params.close_corridor_pct,
-                    monitor_close_fraction: params.monitor_close_fraction,
-                    buffer_fraction: dyn_buffer,
-                },
+                CorridorConfig::auto_for(params.min_corridor_pct, dyn_buffer),
             )
             .unwrap_or(prelim_corr)
         } else {
@@ -433,7 +457,8 @@ pub fn analyze_rotation_signals_with_pin(ctx: &RotationSignalCtx<'_>) -> Rotatio
         .into_iter()
         .flatten()
         .min();
-        let next_funding_time_ms = recv_next_funding_ms.or_else(|| [nft_a, nft_b].into_iter().flatten().min());
+        let next_funding_time_ms =
+            recv_next_funding_ms.or_else(|| [nft_a, nft_b].into_iter().flatten().min());
 
         let mut block_reasons = Vec::new();
         if gross_apr <= 0.0 {
@@ -452,15 +477,14 @@ pub fn analyze_rotation_signals_with_pin(ctx: &RotationSignalCtx<'_>) -> Rotatio
             ));
         }
         if insufficient_depth {
-            block_reasons.push(format!(
-                "实时盘口深度不足以覆盖目标数量 {:.6}",
-                target_qty
-            ));
+            block_reasons.push(format!("实时盘口深度不足以覆盖目标数量 {:.6}", target_qty));
         } else if let Some(dc) = depth_cost {
-            if dc > params.depth_cost_cap_bps {
+            let depth_cap =
+                auto_depth_cost_cap_bps(dec_to_f64(fev.round_trip_fee_bps), gross_spread_1h_bps);
+            if dc > depth_cap {
                 block_reasons.push(format!(
-                    "深度成本 {:.2} bps > 上限 {:.2} bps",
-                    dc, params.depth_cost_cap_bps
+                    "深度成本 {:.2} bps > 自动上限 {:.2} bps",
+                    dc, depth_cap
                 ));
             }
         }
@@ -547,6 +571,8 @@ pub fn analyze_rotation_signals_with_pin(ctx: &RotationSignalCtx<'_>) -> Rotatio
             auto_maker_timeout_sec: rhythm.auto_maker_timeout_sec,
             volume_score: 0.0,
             funding_score: 0.0,
+            auto_depth_cap_bps: auto_depth_cost_cap_bps(rt_fee_bps, gross_spread_1h_bps),
+            expected_net_usd: 0.0,
         });
     }
 
@@ -556,7 +582,8 @@ pub fn analyze_rotation_signals_with_pin(ctx: &RotationSignalCtx<'_>) -> Rotatio
     for r in &rows {
         let hold_h = (r.auto_hold_max / 60.0).max(1.0 / 30.0);
         let vol_rate = (r.target_notional_usd.max(0.0) * 2.0) / hold_h;
-        let fund_rate = (r.gross_spread_1h_bps.max(0.0) / 10_000.0) * r.target_notional_usd.max(0.0);
+        let fund_rate =
+            (r.gross_spread_1h_bps.max(0.0) / 10_000.0) * r.target_notional_usd.max(0.0);
         if r.tradable {
             if vol_rate > max_vol_rate {
                 max_vol_rate = vol_rate;
@@ -569,7 +596,8 @@ pub fn analyze_rotation_signals_with_pin(ctx: &RotationSignalCtx<'_>) -> Rotatio
     for r in &mut rows {
         let hold_h = (r.auto_hold_max / 60.0).max(1.0 / 30.0);
         let vol_rate = (r.target_notional_usd.max(0.0) * 2.0) / hold_h;
-        let fund_rate = (r.gross_spread_1h_bps.max(0.0) / 10_000.0) * r.target_notional_usd.max(0.0);
+        let fund_rate =
+            (r.gross_spread_1h_bps.max(0.0) / 10_000.0) * r.target_notional_usd.max(0.0);
         let v_norm = if max_vol_rate > 0.0 {
             (vol_rate / max_vol_rate).clamp(0.0, 1.0)
         } else {
@@ -582,9 +610,11 @@ pub fn analyze_rotation_signals_with_pin(ctx: &RotationSignalCtx<'_>) -> Rotatio
         };
         let all_in_cost = r.round_trip_fee_bps + r.depth_cost_bps.unwrap_or(0.0).max(0.0);
         let expected_net_bps = r.gross_spread_1h_bps * hold_h - all_in_cost;
+        r.expected_net_usd = (expected_net_bps / 10_000.0) * r.target_notional_usd.max(0.0);
         r.volume_score = v_norm;
         r.funding_score = f_norm;
-        r.rank_score = omega_rank_score(r.tradable, expected_net_bps, v_norm, f_norm, r.net_apr_pct);
+        r.rank_score =
+            omega_rank_score(r.tradable, expected_net_bps, v_norm, f_norm, r.net_apr_pct);
     }
 
     // Sort deterministically by composite optimal score descending, tie-breaking by symbol.
@@ -683,7 +713,18 @@ mod tests {
         );
 
         let params = RotationParams::default();
-        let report = analyze_rotation_signals(&RotationSignalCtx { catalog: &catalog, bus: &bus, streams: None, exchange_a: "hyperliquid", exchange_b: "arcus", params: &params, fees_a: Some((0.00045, 0.00015)), fees_b: Some((0.00045, 0.00015)), now_ms: 1_700_000_000_000, pin_symbol: None });
+        let report = analyze_rotation_signals(&RotationSignalCtx {
+            catalog: &catalog,
+            bus: &bus,
+            streams: None,
+            exchange_a: "hyperliquid",
+            exchange_b: "arcus",
+            params: &params,
+            fees_a: Some((0.00045, 0.00015)),
+            fees_b: Some((0.00045, 0.00015)),
+            now_ms: 1_700_000_000_000,
+            pin_symbol: None,
+        });
 
         assert_eq!(report.total_common, 2);
         assert_eq!(report.rows.len(), 2);
@@ -712,26 +753,51 @@ mod tests {
         catalog.store("hyperliquid", vec![btc_a, flat_a]);
         catalog.store("arcus", vec![btc_b, flat_b]);
 
-        // Short hold_minutes (60m) vs longer hold_minutes_max (480m = 8h):
+        // Auto midpoint hold window (90m = 1.5h) with zero maker/taker fees vs 12 bps RT:
         // gross spread = 0.0003/h = 3.0 bps/h => gross APR = 262.8%.
-        // round-trip fee = 12 bps; conservative midpoint = 270m (4.5h) =>
-        // fee APR = 233.6% => net APR = +29.2% >= 20% (still tradable, strictly
-        // more conservative than optimistic hold_minutes_max = 480m -> +131.4%).
+        // With 0.00015 taker / 0.00005 maker => 4.0 bps RT over 1.5h => fee APR = 233.6%,
+        // net APR = +29.2% >= 20% (tradable) and auto_depth_cap_bps / expected_net_usd populated.
         let params = RotationParams {
-            hold_minutes: 60.0,
-            hold_minutes_max: 480.0,
             min_apr_pct: 20.0,
             ..Default::default()
         };
-        let report = analyze_rotation_signals(&RotationSignalCtx { catalog: &catalog, bus: &bus, streams: None, exchange_a: "hyperliquid", exchange_b: "arcus", params: &params, fees_a: Some((0.00045, 0.00015)), fees_b: Some((0.00045, 0.00015)), now_ms: 1_700_000_000_000, pin_symbol: None });
+        let report = analyze_rotation_signals(&RotationSignalCtx {
+            catalog: &catalog,
+            bus: &bus,
+            streams: None,
+            exchange_a: "hyperliquid",
+            exchange_b: "arcus",
+            params: &params,
+            fees_a: Some((0.00015, 0.00005)),
+            fees_b: Some((0.00015, 0.00005)),
+            now_ms: 1_700_000_000_000,
+            pin_symbol: None,
+        });
 
-        let btc = report.rows.iter().find(|r| r.symbol == "BTC").expect("BTC row");
-        assert!(btc.tradable, "expected BTC tradable with conservative midpoint amortization, blocks={:?}", btc.block_reasons);
-        assert!((btc.net_apr_pct - 29.2).abs() < 0.2, "expected midpoint net APR ~29.2%, got {}", btc.net_apr_pct);
+        let btc = report
+            .rows
+            .iter()
+            .find(|r| r.symbol == "BTC")
+            .expect("BTC row");
+        assert!(
+            btc.tradable,
+            "expected BTC tradable with auto midpoint amortization, blocks={:?}",
+            btc.block_reasons
+        );
+        assert!(
+            (btc.net_apr_pct - 29.2).abs() < 0.2,
+            "expected midpoint net APR ~29.2%, got {}",
+            btc.net_apr_pct
+        );
+        assert!(btc.auto_depth_cap_bps >= 4.0);
         assert!((btc.gross_spread_1h_bps - 3.0).abs() < 1e-6);
         assert_eq!(btc.next_funding_time_ms, Some(1_700_001_800_000));
 
-        let flat = report.rows.iter().find(|r| r.symbol == "FLAT").expect("FLAT row");
+        let flat = report
+            .rows
+            .iter()
+            .find(|r| r.symbol == "FLAT")
+            .expect("FLAT row");
         assert!(!flat.tradable);
         assert!(flat.block_reasons.iter().any(|r| r.contains("毛年化 ≤ 0%")));
         assert_eq!(flat.next_funding_time_ms, Some(1_700_005_000_000));
@@ -755,10 +821,31 @@ mod tests {
             margin_per_leg_usd: 100.0,
             ..Default::default()
         };
-        let report = analyze_rotation_signals(&RotationSignalCtx { catalog: &catalog, bus: &bus, streams: None, exchange_a: "hyperliquid", exchange_b: "arcus", params: &params, fees_a: Some((0.00045, 0.00015)), fees_b: Some((0.00045, 0.00015)), now_ms: 1_700_000_000_000, pin_symbol: None });
-        let row = report.rows.iter().find(|r| r.symbol == "ETH").expect("ETH row");
-        assert!(!row.tradable, "must fail closed when leg B min_notional exceeds target notional");
-        assert!(row.block_reasons.iter().any(|r| r.contains("最小下单 5000")));
+        let report = analyze_rotation_signals(&RotationSignalCtx {
+            catalog: &catalog,
+            bus: &bus,
+            streams: None,
+            exchange_a: "hyperliquid",
+            exchange_b: "arcus",
+            params: &params,
+            fees_a: Some((0.00045, 0.00015)),
+            fees_b: Some((0.00045, 0.00015)),
+            now_ms: 1_700_000_000_000,
+            pin_symbol: None,
+        });
+        let row = report
+            .rows
+            .iter()
+            .find(|r| r.symbol == "ETH")
+            .expect("ETH row");
+        assert!(
+            !row.tradable,
+            "must fail closed when leg B min_notional exceeds target notional"
+        );
+        assert!(row
+            .block_reasons
+            .iter()
+            .any(|r| r.contains("最小下单 5000")));
     }
 
     #[test]
@@ -798,15 +885,48 @@ mod tests {
             margin_per_leg_usd: 1_000.0,
             ..Default::default()
         };
-        let report_fresh = analyze_rotation_signals(&RotationSignalCtx { catalog: &catalog, bus: &bus, streams: None, exchange_a: "hyperliquid", exchange_b: "arcus", params: &params, fees_a: Some((0.00045, 0.00015)), fees_b: Some((0.00045, 0.00015)), now_ms: now, pin_symbol: None });
-        let sol_fresh = report_fresh.rows.iter().find(|r| r.symbol == "SOL").expect("SOL row");
+        let report_fresh = analyze_rotation_signals(&RotationSignalCtx {
+            catalog: &catalog,
+            bus: &bus,
+            streams: None,
+            exchange_a: "hyperliquid",
+            exchange_b: "arcus",
+            params: &params,
+            fees_a: Some((0.00045, 0.00015)),
+            fees_b: Some((0.00045, 0.00015)),
+            now_ms: now,
+            pin_symbol: None,
+        });
+        let sol_fresh = report_fresh
+            .rows
+            .iter()
+            .find(|r| r.symbol == "SOL")
+            .expect("SOL row");
         assert!(!sol_fresh.tradable);
         assert!(sol_fresh.depth_cost_bps.is_none());
-        assert!(sol_fresh.block_reasons.iter().any(|r| r.contains("深度不足")));
+        assert!(sol_fresh
+            .block_reasons
+            .iter()
+            .any(|r| r.contains("深度不足")));
 
         // Stale book (older than BOOK_STALE_MS) is ignored rather than treated as fresh.
-        let report_stale = analyze_rotation_signals(&RotationSignalCtx { catalog: &catalog, bus: &bus, streams: None, exchange_a: "hyperliquid", exchange_b: "arcus", params: &params, fees_a: Some((0.00045, 0.00015)), fees_b: Some((0.00045, 0.00015)), now_ms: now + BOOK_STALE_MS + 5_000, pin_symbol: None });
-        let sol_stale = report_stale.rows.iter().find(|r| r.symbol == "SOL").expect("SOL row");
+        let report_stale = analyze_rotation_signals(&RotationSignalCtx {
+            catalog: &catalog,
+            bus: &bus,
+            streams: None,
+            exchange_a: "hyperliquid",
+            exchange_b: "arcus",
+            params: &params,
+            fees_a: Some((0.00045, 0.00015)),
+            fees_b: Some((0.00045, 0.00015)),
+            now_ms: now + BOOK_STALE_MS + 5_000,
+            pin_symbol: None,
+        });
+        let sol_stale = report_stale
+            .rows
+            .iter()
+            .find(|r| r.symbol == "SOL")
+            .expect("SOL row");
         assert!(sol_stale.tradable);
     }
 
@@ -832,8 +952,23 @@ mod tests {
         catalog.store("arcus", vec![arcus]);
 
         let params = RotationParams::default();
-        let report = analyze_rotation_signals(&RotationSignalCtx { catalog: &catalog, bus: &bus, streams: None, exchange_a: "lighter", exchange_b: "arcus", params: &params, fees_a: Some((0.00045, 0.00015)), fees_b: Some((0.00045, 0.00015)), now_ms: 1_700_000_000_000, pin_symbol: None });
-        let btc = report.rows.iter().find(|r| r.symbol == "BTC").expect("BTC row");
+        let report = analyze_rotation_signals(&RotationSignalCtx {
+            catalog: &catalog,
+            bus: &bus,
+            streams: None,
+            exchange_a: "lighter",
+            exchange_b: "arcus",
+            params: &params,
+            fees_a: Some((0.00045, 0.00015)),
+            fees_b: Some((0.00045, 0.00015)),
+            now_ms: 1_700_000_000_000,
+            pin_symbol: None,
+        });
+        let btc = report
+            .rows
+            .iter()
+            .find(|r| r.symbol == "BTC")
+            .expect("BTC row");
         assert!(
             (btc.rate_a_1h_bps - 4.0).abs() < 1e-6,
             "Lighter 1h rate must stay 4.0 bps/h (not divided by 8), got {}",
@@ -875,9 +1010,24 @@ mod tests {
             auto_pool_size: 1,
             ..Default::default()
         };
-        let report = analyze_rotation_signals_with_pin(&RotationSignalCtx { catalog: &catalog, bus: &bus, streams: None, exchange_a: "hyperliquid", exchange_b: "arcus", params: &params, fees_a: Some((0.00045, 0.00015)), fees_b: Some((0.00045, 0.00015)), now_ms: 1_700_000_000_000, pin_symbol: Some("LOW") });
+        let report = analyze_rotation_signals_with_pin(&RotationSignalCtx {
+            catalog: &catalog,
+            bus: &bus,
+            streams: None,
+            exchange_a: "hyperliquid",
+            exchange_b: "arcus",
+            params: &params,
+            fees_a: Some((0.00045, 0.00015)),
+            fees_b: Some((0.00045, 0.00015)),
+            now_ms: 1_700_000_000_000,
+            pin_symbol: Some("LOW"),
+        });
 
-        let btc = report.rows.iter().find(|r| r.symbol == "BTC").expect("BTC row");
+        let btc = report
+            .rows
+            .iter()
+            .find(|r| r.symbol == "BTC")
+            .expect("BTC row");
         assert_eq!(btc.leg_b_symbol, "BTC-PERP");
         assert!(
             report.rows.iter().any(|r| r.symbol == "LOW"),
@@ -905,11 +1055,26 @@ mod tests {
         );
 
         let params = RotationParams::default();
-        let report = analyze_rotation_signals(&RotationSignalCtx { catalog: &catalog, bus: &bus, streams: None, exchange_a: "hyperliquid", exchange_b: "arcus", params: &params, fees_a: Some((0.00045, 0.00015)), fees_b: Some((0.00045, 0.00015)), now_ms: 1_700_000_000_000, pin_symbol: None });
+        let report = analyze_rotation_signals(&RotationSignalCtx {
+            catalog: &catalog,
+            bus: &bus,
+            streams: None,
+            exchange_a: "hyperliquid",
+            exchange_b: "arcus",
+            params: &params,
+            fees_a: Some((0.00045, 0.00015)),
+            fees_b: Some((0.00045, 0.00015)),
+            now_ms: 1_700_000_000_000,
+            pin_symbol: None,
+        });
 
         let btc_rows: Vec<&RotationSignalRow> =
             report.rows.iter().filter(|r| r.symbol == "BTC").collect();
-        assert_eq!(btc_rows.len(), 1, "duplicate base_symbol in list_a must collapse to one row");
+        assert_eq!(
+            btc_rows.len(),
+            1,
+            "duplicate base_symbol in list_a must collapse to one row"
+        );
         assert_eq!(btc_rows[0].leg_a_symbol, "BTC-PERP");
         assert_eq!(report.total_common, 1);
     }
@@ -959,30 +1124,80 @@ mod tests {
             margin_per_leg_usd: 125.0,
             ..Default::default()
         };
-        let report = analyze_rotation_signals(&RotationSignalCtx { catalog: &catalog, bus: &bus, streams: None, exchange_a: "hyperliquid", exchange_b: "arcus", params: &params, fees_a: Some((0.00045, 0.00015)), fees_b: Some((0.00045, 0.00015)), now_ms: 1_700_000_000_000, pin_symbol: None });
+        let report = analyze_rotation_signals(&RotationSignalCtx {
+            catalog: &catalog,
+            bus: &bus,
+            streams: None,
+            exchange_a: "hyperliquid",
+            exchange_b: "arcus",
+            params: &params,
+            fees_a: Some((0.00045, 0.00015)),
+            fees_b: Some((0.00045, 0.00015)),
+            now_ms: 1_700_000_000_000,
+            pin_symbol: None,
+        });
 
-        let aaa = report.rows.iter().find(|r| r.symbol == "AAA").expect("AAA row");
-        assert!(aaa.tradable, "AAA should be tradable, blocks={:?}", aaa.block_reasons);
-        assert!((aaa.target_qty - 2.0).abs() < 1e-9, "expected 2.0, got {}", aaa.target_qty);
+        let aaa = report
+            .rows
+            .iter()
+            .find(|r| r.symbol == "AAA")
+            .expect("AAA row");
+        assert!(
+            aaa.tradable,
+            "AAA should be tradable, blocks={:?}",
+            aaa.block_reasons
+        );
+        assert!(
+            (aaa.target_qty - 2.0).abs() < 1e-9,
+            "expected 2.0, got {}",
+            aaa.target_qty
+        );
         assert!((aaa.target_notional_usd - 200.0).abs() < 1e-6);
 
-        let bbb = report.rows.iter().find(|r| r.symbol == "BBB").expect("BBB row");
+        let bbb = report
+            .rows
+            .iter()
+            .find(|r| r.symbol == "BBB")
+            .expect("BBB row");
         assert!(!bbb.tradable, "BBB sub-step qty must not be tradable");
         assert_eq!(bbb.target_qty, 0.0);
         assert!(bbb.block_reasons.iter().any(|r| r.contains("步长")));
 
-        let ccc = report.rows.iter().find(|r| r.symbol == "CCC").expect("CCC row");
-        assert!(ccc.tradable, "CCC should be tradable, blocks={:?}", ccc.block_reasons);
-        assert!((ccc.target_qty - 20.0).abs() < 1e-9, "expected 20.0, got {}", ccc.target_qty);
+        let ccc = report
+            .rows
+            .iter()
+            .find(|r| r.symbol == "CCC")
+            .expect("CCC row");
+        assert!(
+            ccc.tradable,
+            "CCC should be tradable, blocks={:?}",
+            ccc.block_reasons
+        );
+        assert!(
+            (ccc.target_qty - 20.0).abs() < 1e-9,
+            "expected 20.0, got {}",
+            ccc.target_qty
+        );
         assert!((ccc.target_notional_usd - 200.0).abs() < 1e-6);
 
-        let ddd = report.rows.iter().find(|r| r.symbol == "DDD").expect("DDD row");
-        assert!(!ddd.tradable, "DDD below min_notional after alignment must not be tradable");
+        let ddd = report
+            .rows
+            .iter()
+            .find(|r| r.symbol == "DDD")
+            .expect("DDD row");
+        assert!(
+            !ddd.tradable,
+            "DDD below min_notional after alignment must not be tradable"
+        );
         assert!((ddd.target_qty - 20.0).abs() < 1e-9);
         assert!((ddd.target_notional_usd - 200.0).abs() < 1e-6);
         assert!(ddd.block_reasons.iter().any(|r| r.contains("最小下单 220")));
 
-        let eee = report.rows.iter().find(|r| r.symbol == "EEE").expect("EEE row");
+        let eee = report
+            .rows
+            .iter()
+            .find(|r| r.symbol == "EEE")
+            .expect("EEE row");
         assert!(!eee.tradable, "EEE sub-step qty must not be tradable");
         assert_eq!(eee.target_qty, 0.0);
         assert!(eee.block_reasons.iter().any(|r| r.contains("步长")));

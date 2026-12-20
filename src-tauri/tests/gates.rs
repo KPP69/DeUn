@@ -82,7 +82,10 @@ fn docs_referenced_repo_paths_exist() {
 
     // Only `docs/assets/logo.svg` (referenced by README.md) is permitted in docs/assets/.
     let logo_svg = docs_dir.join("assets").join("logo.svg");
-    assert!(logo_svg.exists(), "README brand asset missing: docs/assets/logo.svg");
+    assert!(
+        logo_svg.exists(),
+        "README brand asset missing: docs/assets/logo.svg"
+    );
     let readme_text = fs::read_to_string(repo_root.join("README.md")).expect("read README.md");
     assert!(
         readme_text.contains("docs/assets/logo.svg"),
@@ -119,9 +122,8 @@ fn docs_referenced_repo_paths_exist() {
             );
         }
 
-        let display_width = |s: &str| -> usize {
-            s.chars().map(|c| if c.is_ascii() { 1 } else { 2 }).sum()
-        };
+        let display_width =
+            |s: &str| -> usize { s.chars().map(|c| if c.is_ascii() { 1 } else { 2 }).sum() };
 
         let mut in_fence = false;
         for line in content.lines() {
@@ -352,7 +354,8 @@ fn static_architecture_gates_hold() {
             let mut saw_open = false;
             for (idx, line) in prod.lines().enumerate() {
                 let t = line.trim_start();
-                if !in_close_fn && !t.starts_with("//") && t.contains("fn close_strategy_positions") {
+                if !in_close_fn && !t.starts_with("//") && t.contains("fn close_strategy_positions")
+                {
                     in_close_fn = true;
                     depth = 0;
                     saw_open = false;
@@ -685,9 +688,11 @@ fn spread_params_defaults_match_frontend_types() {
     use std::path::Path;
 
     let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let repo_root = manifest_dir.parent().expect("src-tauri parent is repo root");
-    let ts_src = fs::read_to_string(repo_root.join("src/lib/types.ts"))
-        .expect("read src/lib/types.ts");
+    let repo_root = manifest_dir
+        .parent()
+        .expect("src-tauri parent is repo root");
+    let ts_src =
+        fs::read_to_string(repo_root.join("src/lib/types.ts")).expect("read src/lib/types.ts");
     let rs_src = fs::read_to_string(manifest_dir.join("src/strategy/mod.rs"))
         .expect("read src-tauri/src/strategy/mod.rs");
 
@@ -807,8 +812,7 @@ fn spread_params_defaults_match_frontend_types() {
             && matches!(
                 k.as_str(),
                 "persistSec" | "cooldownSec" | "maxConsecutiveFailures" | "autoPoolSize"
-            )
-        {
+            ) {
             serde_json::Value::from(v as u64)
         } else {
             serde_json::Value::from(v)
@@ -816,8 +820,8 @@ fn spread_params_defaults_match_frontend_types() {
         ts_obj.insert(k.clone(), jv);
     }
     let ts_json = serde_json::Value::Object(ts_obj);
-    let _: deun_lib::strategy::SpreadParams =
-        serde_json::from_value(ts_json).expect("TS DEFAULT_PARAMS must deserialize into SpreadParams");
+    let _: deun_lib::strategy::SpreadParams = serde_json::from_value(ts_json)
+        .expect("TS DEFAULT_PARAMS must deserialize into SpreadParams");
 }
 
 /// IPC contract gate: every `#[derive(Serialize)]` / `#[derive(Deserialize)]` struct in
@@ -1036,9 +1040,11 @@ fn rotation_params_defaults_match_frontend_types() {
     use std::path::Path;
 
     let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let repo_root = manifest_dir.parent().expect("src-tauri parent is repo root");
-    let ts_src = fs::read_to_string(repo_root.join("src/lib/types.ts"))
-        .expect("read src/lib/types.ts");
+    let repo_root = manifest_dir
+        .parent()
+        .expect("src-tauri parent is repo root");
+    let ts_src =
+        fs::read_to_string(repo_root.join("src/lib/types.ts")).expect("read src/lib/types.ts");
 
     let marker = "export const DEFAULT_ROTATION_PARAMS: RotationParams = {";
     let start = ts_src
@@ -1081,8 +1087,8 @@ fn rotation_params_defaults_match_frontend_types() {
 
     assert_eq!(
         ts_obj.len(),
-        21,
-        "expected exactly 21 fields in DEFAULT_ROTATION_PARAMS, got {}",
+        16,
+        "expected exactly 16 fields in DEFAULT_ROTATION_PARAMS, got {}",
         ts_obj.len()
     );
 
@@ -1140,7 +1146,10 @@ fn p0_regression_static_gates_hold() {
     //    `.parse::<f64>().unwrap_or(0.0)` (must use `parse_finite_f64` or explicit error handling).
     let venues_dir = src_dir.join("venues");
     let mut venue_rest_files = Vec::new();
-    for entry in fs::read_dir(&venues_dir).expect("read src/venues").flatten() {
+    for entry in fs::read_dir(&venues_dir)
+        .expect("read src/venues")
+        .flatten()
+    {
         let rest_path = entry.path().join("rest.rs");
         if rest_path.is_file() {
             venue_rest_files.push(rest_path);
@@ -1354,7 +1363,8 @@ fn static_structural_root_cause_invariants_gate() {
 
     // 5) `AccountWsLifecycle::publish_ws_recovered_live` must reconcile `self.live` +
     //    `self.last_error` on stale REST errors even when `was_degraded == false`.
-    let common_raw = fs::read_to_string(src_dir.join("venues/common.rs")).expect("read venues/common.rs");
+    let common_raw =
+        fs::read_to_string(src_dir.join("venues/common.rs")).expect("read venues/common.rs");
     let common_prod = strip_comments(&strip_test_code(&common_raw));
     assert!(
         common_prod.contains("had_stale_live") && common_prod.contains("has_last_error"),

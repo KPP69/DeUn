@@ -67,6 +67,15 @@ pub struct CorridorPlan {
     pub meets_min_corridor: bool,
 }
 
+/// Default fraction of the effective liquidation corridor used as the automatic
+/// soft-close trigger (`50%`).
+pub const AUTO_MONITOR_CLOSE_FRACTION: f64 = 0.50;
+
+/// Automatic upper bound for absolute close corridor (`80%`), letting
+/// `corridor_fraction * AUTO_MONITOR_CLOSE_FRACTION` and native liquidation
+/// tightening govern wide low-leverage corridors without false 1.5% stops.
+pub const AUTO_CLOSE_CORRIDOR_MAX_PCT: f64 = 80.0;
+
 /// Configuration for computing a [`CorridorPlan`] with an explicit margin buffer.
 #[derive(Debug, Clone, Copy)]
 pub struct CorridorConfig {
@@ -74,6 +83,19 @@ pub struct CorridorConfig {
     pub close_corridor_pct: f64,
     pub monitor_close_fraction: f64,
     pub buffer_fraction: f64,
+}
+
+impl CorridorConfig {
+    /// Unified automatic corridor configuration derived from `min_corridor_pct`
+    /// and a dynamic open fee + depth `buffer_fraction`.
+    pub fn auto_for(min_corridor_pct: f64, buffer_fraction: f64) -> Self {
+        Self {
+            min_corridor_pct,
+            close_corridor_pct: AUTO_CLOSE_CORRIDOR_MAX_PCT,
+            monitor_close_fraction: AUTO_MONITOR_CLOSE_FRACTION,
+            buffer_fraction,
+        }
+    }
 }
 
 /// Compute a dynamic open fee + depth slippage buffer fraction, floored at
@@ -137,10 +159,18 @@ pub fn cross_corridor_fraction_with_buffer(
     leg_b: LegMarginSpec,
     buffer_fraction: f64,
 ) -> f64 {
-    let dist_a =
-        leg_liq_distance_fraction_with_buffer(leverage, leg_a.effective_mmf(), leg_a.is_long, buffer_fraction);
-    let dist_b =
-        leg_liq_distance_fraction_with_buffer(leverage, leg_b.effective_mmf(), leg_b.is_long, buffer_fraction);
+    let dist_a = leg_liq_distance_fraction_with_buffer(
+        leverage,
+        leg_a.effective_mmf(),
+        leg_a.is_long,
+        buffer_fraction,
+    );
+    let dist_b = leg_liq_distance_fraction_with_buffer(
+        leverage,
+        leg_b.effective_mmf(),
+        leg_b.is_long,
+        buffer_fraction,
+    );
     dist_a.min(dist_b)
 }
 
@@ -360,9 +390,27 @@ mod tests {
 
     #[test]
     fn rebase_rejects_tiny_drift_or_tight_liquidation() {
-        assert!(!can_safely_rebase(100.0, 100.5, Some(90.0), Some(110.0), 3.0));
-        assert!(!can_safely_rebase(100.0, 102.0, Some(100.0), Some(115.0), 3.0));
-        assert!(can_safely_rebase(100.0, 102.0, Some(95.0), Some(112.0), 3.0));
+        assert!(!can_safely_rebase(
+            100.0,
+            100.5,
+            Some(90.0),
+            Some(110.0),
+            3.0
+        ));
+        assert!(!can_safely_rebase(
+            100.0,
+            102.0,
+            Some(100.0),
+            Some(115.0),
+            3.0
+        ));
+        assert!(can_safely_rebase(
+            100.0,
+            102.0,
+            Some(95.0),
+            Some(112.0),
+            3.0
+        ));
     }
 
     #[test]
@@ -373,23 +421,52 @@ mod tests {
         assert!(!can_safely_rebase(100.0, 102.0, None, None, 3.0));
         // Non-positive or non-finite liquidation prices must also fail closed.
         for bad in [0.0, -50.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
-            assert!(!can_safely_rebase(100.0, 102.0, Some(bad), Some(112.0), 3.0));
+            assert!(!can_safely_rebase(
+                100.0,
+                102.0,
+                Some(bad),
+                Some(112.0),
+                3.0
+            ));
             assert!(!can_safely_rebase(100.0, 102.0, Some(95.0), Some(bad), 3.0));
         }
         // Exact boundary: 3% of 100.0 = 3.0 => liq at 97.0 & 103.0 is safe; 97.01 is too close.
         assert!(can_safely_rebase(98.0, 100.0, Some(97.0), Some(103.0), 3.0));
-        assert!(!can_safely_rebase(98.0, 100.0, Some(97.01), Some(103.0), 3.0));
-        assert!(!can_safely_rebase(98.0, 100.0, Some(97.0), Some(102.99), 3.0));
+        assert!(!can_safely_rebase(
+            98.0,
+            100.0,
+            Some(97.01),
+            Some(103.0),
+            3.0
+        ));
+        assert!(!can_safely_rebase(
+            98.0,
+            100.0,
+            Some(97.0),
+            Some(102.99),
+            3.0
+        ));
     }
 
     #[test]
     fn dynamic_buffer_and_native_liq_tightening_only_shrink_bounds() {
-        assert_eq!(dynamic_corridor_buffer_fraction(None, 0.0), OPEN_FEE_SLIPPAGE_BUFFER);
+        assert_eq!(
+            dynamic_corridor_buffer_fraction(None, 0.0),
+            OPEN_FEE_SLIPPAGE_BUFFER
+        );
         assert!((dynamic_corridor_buffer_fraction(Some(10.0), 15.0) - 0.0025).abs() < 1e-12);
         assert_eq!(dynamic_corridor_buffer_fraction(Some(900.0), 100.0), 0.05);
 
-        let a = LegMarginSpec { max_leverage: 20.0, maintenance_margin_fraction: Some(0.01), is_long: true };
-        let b = LegMarginSpec { max_leverage: 20.0, maintenance_margin_fraction: Some(0.01), is_long: false };
+        let a = LegMarginSpec {
+            max_leverage: 20.0,
+            maintenance_margin_fraction: Some(0.01),
+            is_long: true,
+        };
+        let b = LegMarginSpec {
+            max_leverage: 20.0,
+            maintenance_margin_fraction: Some(0.01),
+            is_long: false,
+        };
         let base = compute_corridor_plan_with_config(
             100.0,
             a,

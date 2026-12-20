@@ -55,9 +55,8 @@ use deun_lib::strategy::rotation::corridor::{
 };
 use deun_lib::strategy::rotation::params::RotationParams;
 use deun_lib::strategy::rotation::state_machine::{
-    should_defer_for_settlement, step, ObservedLegs, RotationCommand, RotationEvent,
-    RotationPhase, RotationState, SettlementDeferInput, TAKE_PROFIT_MIN_HOLD_SEC,
-    TRADING_BOUND_PAUSE_MINUTES,
+    should_defer_for_settlement, step, ObservedLegs, RotationCommand, RotationEvent, RotationPhase,
+    RotationState, SettlementDeferInput, TAKE_PROFIT_MIN_HOLD_SEC, TRADING_BOUND_PAUSE_MINUTES,
 };
 use deun_lib::strategy::rotation::timing::{
     BasisMidlineRing, TimingDecision, COLD_START_MAX_ADVERSE_BASIS_BPS,
@@ -229,8 +228,7 @@ fn order_status_exhaustive_length_3_paths_terminal_absorption() {
                     total_paths += 1;
                     let mut order = make_order(s0, 10);
                     let mut all_ok = true;
-                    let mut terminal_locked: Option<OrderStatus> =
-                        s0.is_terminal().then_some(s0);
+                    let mut terminal_locked: Option<OrderStatus> = s0.is_terminal().then_some(s0);
 
                     for (step_idx, &target) in [s1, s2, s3].iter().enumerate() {
                         let before_status = order.status;
@@ -264,10 +262,7 @@ fn order_status_exhaustive_length_3_paths_terminal_absorption() {
                         if !matches!(before_status, OrderStatus::Pending | OrderStatus::Submitted)
                             && target == OrderStatus::Submitted
                         {
-                            assert!(
-                                res.is_err(),
-                                "{before_status:?} regressed to Submitted"
-                            );
+                            assert!(res.is_err(), "{before_status:?} regressed to Submitted");
                         }
 
                         if res.is_err() {
@@ -358,6 +353,8 @@ fn build_event_alphabet(
         elastic_tp_bps: None,
         pay_next_funding_ms: None,
         next_settlement_carry_bps: None,
+        auto_hold_min: None,
+        auto_hold_max: None,
     };
     let breached_legs = ObservedLegs {
         qty_a: 0.1,
@@ -369,6 +366,8 @@ fn build_event_alphabet(
         elastic_tp_bps: None,
         pay_next_funding_ms: None,
         next_settlement_carry_bps: None,
+        auto_hold_min: None,
+        auto_hold_max: None,
     };
     let tp_legs = ObservedLegs {
         qty_a: 0.1,
@@ -380,6 +379,8 @@ fn build_event_alphabet(
         elastic_tp_bps: None,
         pay_next_funding_ms: None,
         next_settlement_carry_bps: None,
+        auto_hold_min: None,
+        auto_hold_max: None,
     };
     let imbalanced_legs = ObservedLegs {
         qty_a: 0.1,
@@ -391,6 +392,8 @@ fn build_event_alphabet(
         elastic_tp_bps: None,
         pay_next_funding_ms: None,
         next_settlement_carry_bps: None,
+        auto_hold_min: None,
+        auto_hold_max: None,
     };
 
     vec![
@@ -789,10 +792,16 @@ fn orderbook_exhaustive_2level_snapshots_ordering_and_dedup() {
 
                     let book = st.to_book("formal", "BTC", 10, 0);
                     // Verify no duplicate prices on either side.
-                    let bid_prices: HashSet<u64> =
-                        book.bids.iter().map(|PriceLevel(p, _)| p.to_bits()).collect();
-                    let ask_prices: HashSet<u64> =
-                        book.asks.iter().map(|PriceLevel(p, _)| p.to_bits()).collect();
+                    let bid_prices: HashSet<u64> = book
+                        .bids
+                        .iter()
+                        .map(|PriceLevel(p, _)| p.to_bits())
+                        .collect();
+                    let ask_prices: HashSet<u64> = book
+                        .asks
+                        .iter()
+                        .map(|PriceLevel(p, _)| p.to_bits())
+                        .collect();
                     assert_eq!(bid_prices.len(), book.bids.len());
                     assert_eq!(ask_prices.len(), book.asks.len());
                     checked += 1;
@@ -1056,9 +1065,9 @@ fn margin_reservations_multithreaded_no_negative_and_exact_zero_on_drop() {
                     match (worker_id + iter) % 3 {
                         0 => {
                             // Mutually exclusive: 60.0 > AVAIL_A / 2 -> at most 1 holder at a time.
-                            if let Ok(guard) = p.try_reserve_pair(
-                                "acc-a", 60.0, AVAIL_A, "acc-b", 45.0, AVAIL_B,
-                            ) {
+                            if let Ok(guard) =
+                                p.try_reserve_pair("acc-a", 60.0, AVAIL_A, "acc-b", 45.0, AVAIL_B)
+                            {
                                 succ.fetch_add(1, Ordering::Relaxed);
                                 let cur = holders.fetch_add(1, Ordering::SeqCst) + 1;
                                 max_holders.fetch_max(cur, Ordering::SeqCst);
@@ -1069,9 +1078,9 @@ fn margin_reservations_multithreaded_no_negative_and_exact_zero_on_drop() {
                         }
                         1 => {
                             // Same-account pair reservation.
-                            if let Ok(guard) = p.try_reserve_pair(
-                                "acc-a", 12.5, AVAIL_A, "acc-a", 7.5, AVAIL_A,
-                            ) {
+                            if let Ok(guard) =
+                                p.try_reserve_pair("acc-a", 12.5, AVAIL_A, "acc-a", 7.5, AVAIL_A)
+                            {
                                 succ.fetch_add(1, Ordering::Relaxed);
                                 if iter % 5 == 0 {
                                     thread::yield_now();
@@ -1093,9 +1102,9 @@ fn margin_reservations_multithreaded_no_negative_and_exact_zero_on_drop() {
                                 .is_err(),
                                 "over-budget reservation must never succeed"
                             );
-                            if let Ok(guard) = p.try_reserve_pair(
-                                "acc-a", 10.0, AVAIL_A, "acc-b", 10.0, AVAIL_B,
-                            ) {
+                            if let Ok(guard) =
+                                p.try_reserve_pair("acc-a", 10.0, AVAIL_A, "acc-b", 10.0, AVAIL_B)
+                            {
                                 succ.fetch_add(1, Ordering::Relaxed);
                                 drop(guard);
                             }
@@ -1196,11 +1205,21 @@ fn exhaustive_pre_trade_margin_cap_invariants() {
 
     // 4) Boundary epsilon & fallback leverage (0/None -> 50x).
     let live = mk_live(Some(100.0), 100.0);
-    for (lev, eff) in [(Some(0), 50.0), (None, 50.0), (Some(5), 5.0), (Some(20), 20.0)] {
+    for (lev, eff) in [
+        (Some(0), 50.0),
+        (None, 50.0),
+        (Some(5), 5.0),
+        (Some(20), 20.0),
+    ] {
         let cap = 100.0 * eff;
         assert!(validate_pre_trade_margin_cap(Some(&live), cap, 1.0, lev, false).is_ok());
-        assert!(validate_pre_trade_margin_cap(Some(&live), cap * (1.0 + 5e-7), 1.0, lev, false).is_ok());
-        assert!(validate_pre_trade_margin_cap(Some(&live), cap * (1.0 + 1e-4), 1.0, lev, false).is_err());
+        assert!(
+            validate_pre_trade_margin_cap(Some(&live), cap * (1.0 + 5e-7), 1.0, lev, false).is_ok()
+        );
+        assert!(
+            validate_pre_trade_margin_cap(Some(&live), cap * (1.0 + 1e-4), 1.0, lev, false)
+                .is_err()
+        );
     }
 }
 
@@ -1331,8 +1350,14 @@ fn exhaustive_both_maker_partial_failure_safety() {
     // Exact quantity-weighted VWAP conservation across partial Maker + Taker hedge.
     let vwap = weighted_fill_vwap(0.3, Some(100.0), 0.7, Some(110.0)).expect("vwap");
     assert!((vwap - 107.0).abs() < 1e-12);
-    assert_eq!(weighted_fill_vwap(0.0, Some(100.0), 0.5, Some(105.0)), Some(105.0));
-    assert_eq!(weighted_fill_vwap(0.5, Some(f64::NAN), 0.5, Some(105.0)), Some(105.0));
+    assert_eq!(
+        weighted_fill_vwap(0.0, Some(100.0), 0.5, Some(105.0)),
+        Some(105.0)
+    );
+    assert_eq!(
+        weighted_fill_vwap(0.5, Some(f64::NAN), 0.5, Some(105.0)),
+        Some(105.0)
+    );
     assert_eq!(weighted_fill_vwap(0.5, Some(f64::NAN), 0.0, None), None);
 }
 
@@ -1341,7 +1366,12 @@ fn prove_settlement_defer_split_clock_and_funding_cliff_grid() {
     let now = 1_700_000_000_000i64;
     let recv_offsets = [-10_000i64, 0, 60_000, 300_000, 301_000];
     let pay_offsets: [Option<i64>; 4] = [None, Some(30_000), Some(120_000), Some(400_000)];
-    let held_secs = [0i64, TAKE_PROFIT_MIN_HOLD_SEC - 1, TAKE_PROFIT_MIN_HOLD_SEC, 600];
+    let held_secs = [
+        0i64,
+        TAKE_PROFIT_MIN_HOLD_SEC - 1,
+        TAKE_PROFIT_MIN_HOLD_SEC,
+        600,
+    ];
     let pnls = [-1.0f64, 0.0, 2.0];
     let carries: [Option<f64>; 3] = [None, Some(0.0), Some(5.0)];
     let gains = [-2.0f64, 5.9, 6.0, 12.0];

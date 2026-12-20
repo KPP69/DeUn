@@ -53,26 +53,16 @@ pub struct RotationParams {
     // Row 2
     /// Minimum net annualized funding yield (%) required to open.
     pub min_apr_pct: f64,
-    /// Minimum hold duration (minutes) before routine rotation exit.
-    pub hold_minutes: f64,
-    /// Maximum hold duration (minutes) before forced rotation exit.
-    pub hold_minutes_max: f64,
     /// Cooldown (seconds) after closing a cycle before opening the next.
     pub cooldown_seconds: f64,
 
     // Row 3
     /// Minimum liquidation corridor width (%) required to open (`L_safe` target).
     pub min_corridor_pct: f64,
-    /// Absolute soft close corridor (%): exit if price moves this far from anchor.
-    pub close_corridor_pct: f64,
-    /// Fraction of actual liquidation corridor at which soft close triggers (0.1..0.95).
-    pub monitor_close_fraction: f64,
     /// Buffer (%) pulled inside liquidation when placing SL protective orders.
     pub protect_liq_buffer_pct: f64,
 
     // Row 4
-    /// Maximum acceptable round-trip orderbook depth cost (bps).
-    pub depth_cost_cap_bps: f64,
     /// Minimum favorable basis edge (bps) required to open before timeout.
     pub entry_edge_bps: f64,
     /// Minimum favorable basis edge (bps) required to close before timeout.
@@ -103,14 +93,9 @@ impl Default for RotationParams {
             basis_window_hours: 4.0,
             maker_leg_mode: MakerLegMode::AutoLowFee,
             min_apr_pct: 0.0,
-            hold_minutes: 60.0,
-            hold_minutes_max: 120.0,
             cooldown_seconds: 60.0,
             min_corridor_pct: 3.0,
-            close_corridor_pct: 1.5,
-            monitor_close_fraction: 0.5,
             protect_liq_buffer_pct: 1.0,
-            depth_cost_cap_bps: 4.0,
             entry_edge_bps: 2.0,
             exit_edge_bps: 2.0,
             timing_timeout_min: 30.0,
@@ -148,37 +133,17 @@ impl RotationParams {
         if self.min_apr_pct < -1000.0 || self.min_apr_pct > 100_000.0 {
             return Err("净年化门槛超出合理范围".into());
         }
-        check_fin(self.hold_minutes, "轮换周期下限")?;
-        check_fin(self.hold_minutes_max, "轮换周期上限")?;
-        if self.hold_minutes < 1.0 || self.hold_minutes_max < self.hold_minutes {
-            return Err("轮换周期上限必须大于等于轮换周期下限（且下限 ≥ 1 分钟）".into());
-        }
         check_fin(self.cooldown_seconds, "轮换冷却")?;
         if self.cooldown_seconds < 0.0 {
             return Err("轮换冷却不能为负数".into());
         }
         check_fin(self.min_corridor_pct, "开仓走廊下限")?;
-        check_fin(self.close_corridor_pct, "绝对平仓走廊")?;
-        check_fin(self.monitor_close_fraction, "走廊平仓比例")?;
         check_fin(self.protect_liq_buffer_pct, "防强平缓冲")?;
         if !(0.5..=80.0).contains(&self.min_corridor_pct) {
             return Err("开仓走廊下限必须在 0.5% ~ 80% 之间".into());
         }
-        if !(0.1..=80.0).contains(&self.close_corridor_pct) {
-            return Err("绝对平仓走廊必须在 0.1% ~ 80% 之间".into());
-        }
-        if self.close_corridor_pct >= self.min_corridor_pct {
-            return Err("绝对平仓走廊必须严格小于开仓走廊下限".into());
-        }
-        if !(0.1..=0.95).contains(&self.monitor_close_fraction) {
-            return Err("走廊平仓比例必须在 0.1 ~ 0.95 之间".into());
-        }
         if !(0.2..=25.0).contains(&self.protect_liq_buffer_pct) {
             return Err("防强平缓冲必须在 0.2% ~ 25% 之间".into());
-        }
-        check_fin(self.depth_cost_cap_bps, "深度成本上限")?;
-        if !(0.0..=500.0).contains(&self.depth_cost_cap_bps) {
-            return Err("深度成本上限必须在 0 ~ 500 bps 之间".into());
         }
         check_fin(self.entry_edge_bps, "开仓基差优势")?;
         check_fin(self.exit_edge_bps, "平仓基差优势")?;
@@ -226,14 +191,9 @@ mod tests {
         assert_eq!(p.auto_pool_size, 200);
         assert_eq!(p.basis_window_hours, 4.0);
         assert_eq!(p.min_apr_pct, 0.0);
-        assert_eq!(p.hold_minutes, 60.0);
-        assert_eq!(p.hold_minutes_max, 120.0);
         assert_eq!(p.cooldown_seconds, 60.0);
         assert_eq!(p.min_corridor_pct, 3.0);
-        assert_eq!(p.close_corridor_pct, 1.5);
-        assert_eq!(p.monitor_close_fraction, 0.5);
         assert_eq!(p.protect_liq_buffer_pct, 1.0);
-        assert_eq!(p.depth_cost_cap_bps, 4.0);
         assert_eq!(p.entry_edge_bps, 2.0);
         assert_eq!(p.exit_edge_bps, 2.0);
         assert_eq!(p.timing_timeout_min, 30.0);
@@ -245,18 +205,40 @@ mod tests {
     }
 
     #[test]
-    fn rejects_invalid_corridor_and_hold_bounds() {
+    fn rejects_invalid_corridor_and_buffer_bounds() {
         let p = RotationParams {
-            close_corridor_pct: 3.0,
+            min_corridor_pct: 0.2,
             ..Default::default()
         };
         assert!(p.validate().is_err());
 
         let p2 = RotationParams {
-            hold_minutes_max: 30.0,
+            protect_liq_buffer_pct: 26.0,
             ..Default::default()
         };
         assert!(p2.validate().is_err());
+    }
+
+    #[test]
+    fn deserializing_legacy_json_ignores_removed_five_fields() {
+        let legacy = r#"{
+            "marginPerLegUsd": 250.0,
+            "autoPoolSize": 25,
+            "minAprPct": 12.5,
+            "holdMinutes": 45.0,
+            "holdMinutesMax": 180.0,
+            "closeCorridorPct": 1.5,
+            "monitorCloseFraction": 0.5,
+            "depthCostCapBps": 4.0,
+            "makerLegMode": "BothMaker"
+        }"#;
+        let parsed: RotationParams =
+            serde_json::from_str(legacy).expect("legacy json must deserialize");
+        assert!(parsed.validate().is_ok());
+        assert_eq!(parsed.margin_per_leg_usd, 250.0);
+        assert_eq!(parsed.auto_pool_size, 25);
+        assert_eq!(parsed.min_apr_pct, 12.5);
+        assert_eq!(parsed.maker_leg_mode, MakerLegMode::BothMaker);
     }
 
     #[test]
@@ -266,14 +248,20 @@ mod tests {
                 maker_timeout_sec: valid,
                 ..Default::default()
             };
-            assert!(p.validate().is_ok(), "expected valid maker_timeout_sec={valid}");
+            assert!(
+                p.validate().is_ok(),
+                "expected valid maker_timeout_sec={valid}"
+            );
         }
         for invalid in [-1.0, 0.5, 0.99, 600.01, 1000.0] {
             let p = RotationParams {
                 maker_timeout_sec: invalid,
                 ..Default::default()
             };
-            assert!(p.validate().is_err(), "expected invalid maker_timeout_sec={invalid}");
+            assert!(
+                p.validate().is_err(),
+                "expected invalid maker_timeout_sec={invalid}"
+            );
         }
     }
 }

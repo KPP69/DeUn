@@ -271,6 +271,10 @@ pub struct ObservedLegs {
     pub pay_next_funding_ms: Option<i64>,
     /// Expected single-settlement net carry (bps) at the next receiving settlement.
     pub next_settlement_carry_bps: Option<f64>,
+    /// Auto-derived minimum hold duration (minutes); defaults to 60m when `None`.
+    pub auto_hold_min: Option<f64>,
+    /// Auto-derived maximum hold duration (minutes); defaults to 120m when `None`.
+    pub auto_hold_max: Option<f64>,
 }
 
 impl ObservedLegs {
@@ -414,7 +418,9 @@ pub fn step(
             }
             next.resume_at_ms = Some(now_ms + (params.cooldown_seconds.max(0.0) * 1000.0) as i64);
             next.last_reason = Some(reason.clone());
-            cmds.push(RotationCommand::Log(format!("单腿修复完成，进入冷却: {reason}")));
+            cmds.push(RotationCommand::Log(format!(
+                "单腿修复完成，进入冷却: {reason}"
+            )));
         }
 
         RotationEvent::TimerTick { now_ms } => {
@@ -463,11 +469,12 @@ pub fn step(
                 next.wait_started_ms = Some(now_ms);
                 next.accrued_funding_usd = 0.0;
                 next.last_funding_bucket = None;
-            next.last_funding_ts_ms = None;
-            next.closed_tranche_notional_usd = 0.0;
-            next.closed_tranche_fee_usd = 0.0;
-            next.closed_tranche_pnl_usd = 0.0;
-                next.last_reason = Some(format!("锁定最优标的 {symbol} ({})", direction.label_cn()));
+                next.last_funding_ts_ms = None;
+                next.closed_tranche_notional_usd = 0.0;
+                next.closed_tranche_fee_usd = 0.0;
+                next.closed_tranche_pnl_usd = 0.0;
+                next.last_reason =
+                    Some(format!("锁定最优标的 {symbol} ({})", direction.label_cn()));
                 cmds.push(RotationCommand::StartOpen {
                     symbol,
                     direction,
@@ -490,10 +497,10 @@ pub fn step(
                 next.wait_started_ms = None;
                 next.accrued_funding_usd = 0.0;
                 next.last_funding_bucket = None;
-            next.last_funding_ts_ms = None;
-            next.closed_tranche_notional_usd = 0.0;
-            next.closed_tranche_fee_usd = 0.0;
-            next.closed_tranche_pnl_usd = 0.0;
+                next.last_funding_ts_ms = None;
+                next.closed_tranche_notional_usd = 0.0;
+                next.closed_tranche_fee_usd = 0.0;
+                next.closed_tranche_pnl_usd = 0.0;
                 next.last_reason = Some("双腿建仓完成，进入持仓监控".into());
                 if params.protect_orders {
                     cmds.push(RotationCommand::SyncProtect);
@@ -514,14 +521,16 @@ pub fn step(
                 next.wait_started_ms = None;
                 next.accrued_funding_usd = 0.0;
                 next.last_funding_bucket = None;
-            next.last_funding_ts_ms = None;
-            next.closed_tranche_notional_usd = 0.0;
-            next.closed_tranche_fee_usd = 0.0;
-            next.closed_tranche_pnl_usd = 0.0;
+                next.last_funding_ts_ms = None;
+                next.closed_tranche_notional_usd = 0.0;
+                next.closed_tranche_fee_usd = 0.0;
+                next.closed_tranche_pnl_usd = 0.0;
                 next.resume_at_ms =
                     Some(now_ms + (params.cooldown_seconds.max(10.0) * 1000.0) as i64);
                 next.last_reason = Some(reason.clone());
-                cmds.push(RotationCommand::Log(format!("建仓中止，进入冷却: {reason}")));
+                cmds.push(RotationCommand::Log(format!(
+                    "建仓中止，进入冷却: {reason}"
+                )));
             }
         }
 
@@ -552,10 +561,10 @@ pub fn step(
                 next.opened_at_ms = None;
                 next.accrued_funding_usd = 0.0;
                 next.last_funding_bucket = None;
-            next.last_funding_ts_ms = None;
-            next.closed_tranche_notional_usd = 0.0;
-            next.closed_tranche_fee_usd = 0.0;
-            next.closed_tranche_pnl_usd = 0.0;
+                next.last_funding_ts_ms = None;
+                next.closed_tranche_notional_usd = 0.0;
+                next.closed_tranche_fee_usd = 0.0;
+                next.closed_tranche_pnl_usd = 0.0;
                 next.cycle_count += 1;
                 next.resume_at_ms =
                     Some(now_ms + (params.cooldown_seconds.max(0.0) * 1000.0) as i64);
@@ -581,8 +590,17 @@ pub fn step(
                 .opened_at_ms
                 .map(|t| (now_ms - t).max(0) / 1000)
                 .unwrap_or(0);
-            let min_hold_sec = (params.hold_minutes * 60.0) as i64;
-            let max_hold_sec = (params.hold_minutes_max * 60.0) as i64;
+            let hold_min_m = legs
+                .auto_hold_min
+                .filter(|v| v.is_finite() && *v >= 1.0)
+                .unwrap_or(60.0);
+            let hold_max_m = legs
+                .auto_hold_max
+                .filter(|v| v.is_finite() && *v >= hold_min_m)
+                .unwrap_or(120.0)
+                .max(hold_min_m);
+            let min_hold_sec = (hold_min_m * 60.0) as i64;
+            let max_hold_sec = (hold_max_m * 60.0) as i64;
 
             // 2. Urgent corridor breach exit (bypasses settlement defer & min_hold).
             if let Some(plan) = corridor {
@@ -686,12 +704,11 @@ pub fn step(
 
             // 6b. Ω fee-elastic early profit-taking (`G_target(C_rt) = C_rt + 0.80 + 0.14 * C_rt`).
             if let Some(target_bps) = legs.elastic_tp_bps {
-                if target_bps.is_finite()
-                    && held_sec >= TAKE_PROFIT_MIN_HOLD_SEC
-                    && notional > 0.0
+                if target_bps.is_finite() && held_sec >= TAKE_PROFIT_MIN_HOLD_SEC && notional > 0.0
                 {
-                    let gross_gain_bps =
-                        ((legs.unrealized_pnl_usd + legs.accrued_funding_usd) / notional) * 10_000.0;
+                    let gross_gain_bps = ((legs.unrealized_pnl_usd + legs.accrued_funding_usd)
+                        / notional)
+                        * 10_000.0;
                     if gross_gain_bps >= target_bps && real_net_pnl >= 0.0 {
                         next.phase = RotationPhase::Closing;
                         next.close_urgent = false;
@@ -719,7 +736,8 @@ pub fn step(
                     next.phase = RotationPhase::Closing;
                     next.close_urgent = false;
                     next.wait_started_ms = Some(now_ms);
-                    next.last_reason = Some("已满最短持仓且净年化低于门槛，保本平仓释放资金".to_string());
+                    next.last_reason =
+                        Some("已满最短持仓且净年化低于门槛，保本平仓释放资金".to_string());
                     next.close_reason = Some("breakeven_decay".into());
                     cmds.push(RotationCommand::StartClose {
                         reason: "breakeven_decay".into(),
@@ -730,7 +748,8 @@ pub fn step(
                     next.phase = RotationPhase::Closing;
                     next.close_urgent = false;
                     next.wait_started_ms = Some(now_ms);
-                    next.last_reason = Some("已满最短持仓且发现迁移回本更优标的，保本轮换".to_string());
+                    next.last_reason =
+                        Some("已满最短持仓且发现迁移回本更优标的，保本轮换".to_string());
                     next.close_reason = Some("migration_switch".into());
                     cmds.push(RotationCommand::StartClose {
                         reason: "migration_switch".into(),
@@ -757,7 +776,7 @@ pub fn step(
                 next.phase = RotationPhase::Closing;
                 next.close_urgent = false;
                 next.wait_started_ms = Some(now_ms);
-                let detail = format!("达到轮换周期上限 ({:.0} 分钟)", params.hold_minutes_max);
+                let detail = format!("达到自动轮换周期上限 ({:.0} 分钟)", hold_max_m);
                 next.last_reason = Some(detail);
                 next.close_reason = Some("max_hold".into());
                 cmds.push(RotationCommand::StartClose {
@@ -802,10 +821,10 @@ pub fn step(
                 next.wait_started_ms = None;
                 next.accrued_funding_usd = 0.0;
                 next.last_funding_bucket = None;
-            next.last_funding_ts_ms = None;
-            next.closed_tranche_notional_usd = 0.0;
-            next.closed_tranche_fee_usd = 0.0;
-            next.closed_tranche_pnl_usd = 0.0;
+                next.last_funding_ts_ms = None;
+                next.closed_tranche_notional_usd = 0.0;
+                next.closed_tranche_fee_usd = 0.0;
+                next.closed_tranche_pnl_usd = 0.0;
                 next.cycle_count += 1;
                 next.close_reason = None;
                 next.resume_at_ms =
@@ -878,6 +897,8 @@ mod tests {
             elastic_tp_bps: None,
             pay_next_funding_ms: None,
             next_settlement_carry_bps: None,
+            auto_hold_min: None,
+            auto_hold_max: None,
         }
     }
 
@@ -945,6 +966,8 @@ mod tests {
                     elastic_tp_bps: None,
                     pay_next_funding_ms: None,
                     next_settlement_carry_bps: None,
+                    auto_hold_min: None,
+                    auto_hold_max: None,
                 },
                 step_a: 0.001,
                 step_b: 0.001,
@@ -957,7 +980,10 @@ mod tests {
             &params,
         );
         assert_eq!(s3.phase, RotationPhase::Closing);
-        assert!(matches!(c3[0], RotationCommand::StartClose { urgent: false, .. }));
+        assert!(matches!(
+            c3[0],
+            RotationCommand::StartClose { urgent: false, .. }
+        ));
 
         let (s4, _) = step(
             &s3,
@@ -1004,6 +1030,8 @@ mod tests {
                     elastic_tp_bps: None,
                     pay_next_funding_ms: None,
                     next_settlement_carry_bps: None,
+                    auto_hold_min: None,
+                    auto_hold_max: None,
                 },
                 step_a: 0.001,
                 step_b: 0.001,
@@ -1164,8 +1192,8 @@ mod tests {
                     RotationEvent::CandidateSelected {
                         now_ms: 100_000,
                         symbol: "SOL".into(),
-                leg_a_symbol: "SOL".into(),
-                leg_b_symbol: format!("{}-USD", "SOL"),
+                        leg_a_symbol: "SOL".into(),
+                        leg_b_symbol: format!("{}-USD", "SOL"),
                         direction: DirectionChoice::ShortALongB,
                         anchor_px: 200.0,
                         safe_leverage: 5.0,
@@ -1214,12 +1242,12 @@ mod tests {
                         now_ms: 9_999_999,
                         legs: ObservedLegs::default(),
                         step_a: 0.001,
-                step_b: 0.001,
+                        step_b: 0.001,
                         corridor: Some(sample_corridor(3_000.0)),
                         current_gross_apr_pct: Some(50.0),
-                current_net_apr_pct: Some(-100.0),
+                        current_net_apr_pct: Some(-100.0),
                         next_funding_time_ms: None,
-                switch_migration_justified: true,
+                        switch_migration_justified: true,
                     },
                     &params,
                 );
@@ -1243,7 +1271,8 @@ mod tests {
 
             // TimerTick only acts in Paused or Cooldown.
             if !matches!(phase, RotationPhase::Paused | RotationPhase::Cooldown) {
-                let (next, cmds) = step(&st, RotationEvent::TimerTick { now_ms: 9_999_999 }, &params);
+                let (next, cmds) =
+                    step(&st, RotationEvent::TimerTick { now_ms: 9_999_999 }, &params);
                 assert_eq!(next, st, "TimerTick must be no-op in {phase:?}");
                 assert!(cmds.is_empty());
             }
@@ -1309,8 +1338,7 @@ mod tests {
             assert!(c_before.is_empty());
 
             // now == until: expires into Idle (kills `>=` -> `>`).
-            let (s_exact, c_exact) =
-                step(&st, RotationEvent::TimerTick { now_ms: until }, &params);
+            let (s_exact, c_exact) = step(&st, RotationEvent::TimerTick { now_ms: until }, &params);
             assert_eq!(s_exact.phase, RotationPhase::Idle);
             assert_eq!(s_exact.resume_at_ms, None);
             assert_eq!(s_exact.cycle_count, st.cycle_count);
@@ -1362,13 +1390,21 @@ mod tests {
         let resume_at = paused.resume_at_ms.expect("resume_at_ms");
 
         // Before expiry: remains Paused.
-        let (still_paused, _) =
-            step(&paused, RotationEvent::TimerTick { now_ms: resume_at - 1 }, &params);
+        let (still_paused, _) = step(
+            &paused,
+            RotationEvent::TimerTick {
+                now_ms: resume_at - 1,
+            },
+            &params,
+        );
         assert_eq!(still_paused.phase, RotationPhase::Paused);
 
         // At expiry with active_symbol present: MUST enter Reconciling and keep active_symbol + leg symbols.
-        let (resumed, _) =
-            step(&paused, RotationEvent::TimerTick { now_ms: resume_at }, &params);
+        let (resumed, _) = step(
+            &paused,
+            RotationEvent::TimerTick { now_ms: resume_at },
+            &params,
+        );
         assert_eq!(resumed.phase, RotationPhase::Reconciling);
         assert_eq!(resumed.active_symbol.as_deref(), Some("SOL"));
         assert_eq!(resumed.leg_a_symbol.as_deref(), Some("SOL"));
@@ -1380,8 +1416,11 @@ mod tests {
         paused_flat.active_symbol = None;
         paused_flat.leg_a_symbol = None;
         paused_flat.leg_b_symbol = None;
-        let (resumed_idle, _) =
-            step(&paused_flat, RotationEvent::TimerTick { now_ms: resume_at }, &params);
+        let (resumed_idle, _) = step(
+            &paused_flat,
+            RotationEvent::TimerTick { now_ms: resume_at },
+            &params,
+        );
         assert_eq!(resumed_idle.phase, RotationPhase::Idle);
         assert_eq!(resumed_idle.active_symbol, None);
     }
@@ -1530,7 +1569,8 @@ mod tests {
         assert!(c_noprot.is_empty());
 
         // OpenAborted enforces 10s minimum cooldown floor when cooldown_seconds < 10.
-        for (cd_sec, expected_ms) in [(0.0, 10_000), (5.0, 10_000), (10.0, 10_000), (60.0, 60_000)] {
+        for (cd_sec, expected_ms) in [(0.0, 10_000), (5.0, 10_000), (10.0, 10_000), (60.0, 60_000)]
+        {
             let (aborted, cmds) = step(
                 &opening,
                 RotationEvent::OpenAborted {
@@ -1578,6 +1618,8 @@ mod tests {
                     elastic_tp_bps: None,
                     pay_next_funding_ms: None,
                     next_settlement_carry_bps: None,
+                    auto_hold_min: None,
+                    auto_hold_max: None,
                 },
                 step_a: 0.001,
                 step_b: 0.001,
@@ -1614,6 +1656,8 @@ mod tests {
                     elastic_tp_bps: None,
                     pay_next_funding_ms: None,
                     next_settlement_carry_bps: None,
+                    auto_hold_min: None,
+                    auto_hold_max: None,
                 },
                 step_a: 0.001,
                 step_b: 0.001,
@@ -1689,12 +1733,12 @@ mod tests {
                     now_ms: 20_000,
                     legs: hedged_legs(px),
                     step_a: 0.001,
-                step_b: 0.001,
+                    step_b: 0.001,
                     corridor: Some(corridor),
                     current_gross_apr_pct: Some(50.0),
-                current_net_apr_pct: Some(50.0),
+                    current_net_apr_pct: Some(50.0),
                     next_funding_time_ms: None,
-                switch_migration_justified: false,
+                    switch_migration_justified: false,
                 },
                 &params,
             );
@@ -1710,8 +1754,6 @@ mod tests {
     #[test]
     fn holding_tick_max_hold_exact_boundary_and_clock_skew() {
         let params = RotationParams {
-            hold_minutes: 60.0,
-            hold_minutes_max: 120.0,
             ..Default::default()
         };
         let mut holding = populated_state(RotationPhase::Holding);
@@ -1817,10 +1859,12 @@ mod tests {
             unrealized_pnl_usd: pnl,
             mark_px: 5_000.0,
             accrued_funding_usd: 0.0,
-                    est_round_trip_cost_usd: 3.0,
+            est_round_trip_cost_usd: 3.0,
             elastic_tp_bps: None,
             pay_next_funding_ms: None,
             next_settlement_carry_bps: None,
+            auto_hold_min: None,
+            auto_hold_max: None,
         };
 
         // held_sec == 119 (< TAKE_PROFIT_MIN_HOLD_SEC = 120) -> does NOT trigger.
@@ -1907,8 +1951,6 @@ mod tests {
     #[test]
     fn holding_tick_min_hold_apr_and_better_candidate_exact_boundaries() {
         let params = RotationParams {
-            hold_minutes: 60.0,
-            hold_minutes_max: 120.0,
             min_apr_pct: 15.0,
             protect_orders: false,
             ..Default::default()
@@ -2095,6 +2137,8 @@ mod tests {
                     elastic_tp_bps: None,
                     pay_next_funding_ms: None,
                     next_settlement_carry_bps: None,
+                    auto_hold_min: None,
+                    auto_hold_max: None,
                 },
                 step_a: 0.001,
                 step_b: 0.001,
@@ -2123,6 +2167,8 @@ mod tests {
                     elastic_tp_bps: None,
                     pay_next_funding_ms: None,
                     next_settlement_carry_bps: None,
+                    auto_hold_min: None,
+                    auto_hold_max: None,
                 },
                 step_a: 0.001,
                 step_b: 0.001,
@@ -2135,14 +2181,15 @@ mod tests {
             &params,
         );
         assert_eq!(s_tp.phase, RotationPhase::Closing);
-        assert!(matches!(c_tp[0], RotationCommand::StartClose { urgent: false, .. }));
+        assert!(matches!(
+            c_tp[0],
+            RotationCommand::StartClose { urgent: false, .. }
+        ));
     }
 
     #[test]
     fn holding_tick_negative_gross_apr_fast_exits_bypassing_min_hold_and_settlement_defer() {
         let params = RotationParams {
-            hold_minutes: 60.0,
-            hold_minutes_max: 240.0,
             ..Default::default()
         };
         let mut holding = populated_state(RotationPhase::Holding);
@@ -2175,10 +2222,9 @@ mod tests {
     }
 
     #[test]
-    fn holding_tick_settlement_defer_holds_positive_carry_within_5m_but_never_blocks_urgent_corridor() {
+    fn holding_tick_settlement_defer_holds_positive_carry_within_5m_but_never_blocks_urgent_corridor(
+    ) {
         let params = RotationParams {
-            hold_minutes: 60.0,
-            hold_minutes_max: 120.0,
             take_profit_min_usd: 10.0,
             protect_orders: true,
             ..Default::default()
@@ -2226,7 +2272,10 @@ mod tests {
             &params,
         );
         assert_eq!(s_outside.phase, RotationPhase::Closing);
-        assert!(matches!(c_outside[0], RotationCommand::StartClose { urgent: false, .. }));
+        assert!(matches!(
+            c_outside[0],
+            RotationCommand::StartClose { urgent: false, .. }
+        ));
 
         // Urgent corridor breach inside 5m window -> MUST NOT defer (urgent: true).
         let (s_urg, c_urg) = step(
@@ -2245,7 +2294,10 @@ mod tests {
             &params,
         );
         assert_eq!(s_urg.phase, RotationPhase::Closing);
-        assert!(matches!(c_urg[0], RotationCommand::StartClose { urgent: true, .. }));
+        assert!(matches!(
+            c_urg[0],
+            RotationCommand::StartClose { urgent: true, .. }
+        ));
     }
 
     #[test]
@@ -2455,6 +2507,8 @@ mod tests {
                                 elastic_tp_bps: None,
                                 pay_next_funding_ms: None,
                                 next_settlement_carry_bps: None,
+            auto_hold_min: None,
+            auto_hold_max: None,
                             },
                             step_a: 0.001,
                 step_b: 0.001,
@@ -2479,6 +2533,8 @@ mod tests {
                                 elastic_tp_bps: None,
                                 pay_next_funding_ms: None,
                                 next_settlement_carry_bps: None,
+            auto_hold_min: None,
+            auto_hold_max: None,
                             },
                             step_a: 0.001,
                 step_b: 0.001,
@@ -2563,15 +2619,8 @@ mod tests {
             ..Default::default()
         };
 
-        let settled = RotationState::settle_manual_close(
-            Some(&st),
-            400.0,
-            0.24,
-            8.0,
-            500,
-            "FALLBACK",
-            2000,
-        );
+        let settled =
+            RotationState::settle_manual_close(Some(&st), 400.0, 0.24, 8.0, 500, "FALLBACK", 2000);
         assert_eq!(settled.opened_at, 1000);
         assert_eq!(settled.symbol, "ETH");
         assert!((settled.notional_usd - 1000.0).abs() < 1e-9);
@@ -2642,8 +2691,6 @@ mod tests {
     #[test]
     fn omega_elastic_tp_and_soft_extension_at_max_hold() {
         let params = RotationParams {
-            hold_minutes: 60.0,
-            hold_minutes_max: 120.0,
             take_profit_min_usd: 0.0,
             ..Default::default()
         };
@@ -2653,7 +2700,7 @@ mod tests {
         // 1. Elastic TP triggers when held >= 120s and gross gain >= elastic_tp_bps & real_net_pnl >= 0
         let mut legs_tp = hedged_legs(3_000.0); // notional = 3000
         legs_tp.est_round_trip_cost_usd = 1.5; // 5 bps
-        legs_tp.unrealized_pnl_usd = 3.0;      // 10 bps
+        legs_tp.unrealized_pnl_usd = 3.0; // 10 bps
         legs_tp.elastic_tp_bps = Some(6.5);
         let (s_tp, c_tp) = step(
             &holding,

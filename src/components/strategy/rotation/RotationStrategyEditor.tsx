@@ -241,12 +241,29 @@ export default function RotationStrategyEditor({
         </div>
 
         <div className={`${SECTION_CARD_CLS} space-y-3`}>
-          <div className="text-[13px] font-semibold text-ds-text-1">策略参数</div>
+          <div className="flex items-center justify-between gap-2">
+            <div className="text-[13px] font-semibold text-ds-text-1">策略参数</div>
+            <span className="text-xs text-ds-text-3">
+              持仓周期、平仓走廊与深度上限由 Ω 按实时费率自动推导
+            </span>
+          </div>
 
-          <div className={PARAM_ROW_CLS}>
+          {/* Row 1 (2 cols): 选标门槛 */}
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
             {numField("autoPoolSize", "标的池上限", "参与费率排序的共同标的数量上限", "个", true)}
             {numField("minAprPct", "净年化门槛", "扣减轮换手续费后的最低开仓年化", "%")}
-            {numField("depthCostCapBps", "深度成本上限", "双腿盘口来回冲击成本高于此值拦截", "bps")}
+          </div>
+
+          {/* Row 2 (4 cols): 基差择时 */}
+          <div className={PARAM_ROW_CLS}>
+            {numField("entryEdgeBps", "开仓基差优势", "开仓需相对基差中线占优的最低点数", "bps")}
+            {numField("exitEdgeBps", "平仓基差优势", "常规平仓需相对基差中线占优的点数", "bps")}
+            {numField("timingTimeoutMin", "择时超时", "等待基差优势超过此时长后直接执行", "分钟")}
+            {numField("basisWindowHours", "基差均值窗口", "计算开平仓基差中线的滚动窗口", "小时")}
+          </div>
+
+          {/* Row 3 (3 cols): 挂单与滑点执行 */}
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
             <div className="flex flex-col justify-between">
               <div>
                 <label className="block text-xs font-medium text-ds-text-1">Maker 挂单腿</label>
@@ -260,33 +277,21 @@ export default function RotationStrategyEditor({
                 onChange={(v) => patchRot({ makerLegMode: v as MakerLegMode })}
               />
             </div>
+            {numField("makerTimeoutSec", "Maker 超时", "Post-Only 挂单等待超时后转吃单", "秒")}
+            {numField("orderSlippageBps", "吃单滑点上限", "IOC 吃单允许的最大价格偏移上限", "bps")}
           </div>
 
-          <div className={PARAM_ROW_CLS}>
-            {numField("holdMinutes", "轮换周期下限", "常规费率退化或换仓的最短持仓", "分钟")}
-            {numField("holdMinutesMax", "轮换周期上限", "到达上限后触发本轮平仓轮换", "分钟")}
-            {numField("cooldownSeconds", "轮换冷却", "平仓或修复结束后进入下轮扫描间隔", "秒")}
-          </div>
-
-          <div className={PARAM_ROW_CLS}>
+          {/* Row 4 (2 cols): 安全走廊 */}
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
             {numField("minCorridorPct", "开仓走廊下限", "双腿强平距离下限，用于反推安全杠杆", "%")}
-            {numField("closeCorridorPct", "绝对平仓走廊", "价格偏离锚点达到此幅度即紧急平仓", "%")}
-            {numField("monitorCloseFraction", "走廊平仓比例", "实际强平走廊乘以此比例作为软平仓线", "比例")}
             {numField("protectLiqBufferPct", "防强平缓冲", "保护止损单距强平价向内预留的缓冲", "%")}
           </div>
 
-          <div className={PARAM_ROW_CLS}>
-            {numField("basisWindowHours", "基差均值窗口", "计算开平仓基差中线的滚动窗口", "小时")}
-            {numField("entryEdgeBps", "开仓基差优势", "开仓需相对基差中线占优的最低点数", "bps")}
-            {numField("exitEdgeBps", "平仓基差优势", "常规平仓需相对基差中线占优的点数", "bps")}
-            {numField("timingTimeoutMin", "择时超时", "等待基差优势超过此时长后直接执行", "分钟")}
-          </div>
-
-          <div className={PARAM_ROW_CLS}>
-            {numField("makerTimeoutSec", "Maker 超时", "Post-Only 挂单等待超时后转吃单", "秒")}
-            {numField("orderSlippageBps", "吃单滑点上限", "IOC 吃单允许的最大价格偏移上限", "bps")}
+          {/* Row 5 (3 cols): 止盈与冷却 */}
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
             {numField("tpBufferBps", "浮盈止盈缓冲", "浮盈止盈额外覆盖的滑点与成本缓冲", "bps")}
             {numField("takeProfitMinUsd", "止盈最低净赚", "净浮盈达到此金额触发提前止盈，0 关闭", "USD")}
+            {numField("cooldownSeconds", "轮换冷却", "平仓或修复结束后进入下轮扫描间隔", "秒")}
           </div>
         </div>
       </div>

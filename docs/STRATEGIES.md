@@ -75,17 +75,17 @@
 
 ### 2. 自适应开平仓、全成本核算与预热机制
 - **开仓 `net_apr` 摊销与反尖峰门控（`src-tauri/src/strategy/funding.rs` & `src-tauri/src/strategy/rotation/signal.rs`）**：
-  - 开仓评估 `net_apr` 时，手续费摊销周期采用保守中点 `0.5 * (hold_minutes + hold_minutes_max)`，`BothMaker` 按现实 `1 Maker + 1 Taker` 计费；`Idle` 开仓再经 `FundingSpreadRing` 30m `p25` 反尖峰净年化校验；
+  - 开仓评估 `net_apr` 时，手续费摊销周期由 Ω 自动中点周期推导，`BothMaker` 按现实 `1 Maker + 1 Taker` 计费；`Idle` 开仓再经 `FundingSpreadRing` 30m `p25` 反尖峰净年化校验；
   - 同步保留正费率套利硬底线 `gross_apr > 0`，绝不开立负毛利头寸。
 - **真实全成本净盈亏核算（`src-tauri/src/strategy/rotation/exec.rs` & `src-tauri/src/strategy/rotation/state_machine.rs`）**：
   - 统一按 `real_net_pnl = unrealized_pnl_usd + accrued_funding_usd - est_round_trip_cost_usd - buffer_usd` 评估持仓真实净收益；
   - `RotationState` 按小时边界累计并持久化 `accrued_funding_usd`（经 `src-tauri/src/strategy/rotation/store.rs` 写入 `rotation_state`，重启不丢）；
   - `observe_legs` 基于双腿真实账户费率与实时订单簿深度测算 `est_round_trip_cost_usd`（含往返手续费与深度滑点成本）。
 - **4 级自适应平仓优先级（`src-tauri/src/strategy/rotation/state_machine.rs`）**：
-  1. **紧急走廊 / 敞口失衡（最高优先）**：强平走廊触及 `closeCorridorPct` 或双腿名义敞口失衡时立即平仓，不受锁仓或结算延迟约束；
-  2. **费率反转快撤**：持仓方向资金费率差反转时**绕过 `hold_minutes` 最小持仓锁**，快速平仓止损；
+  1. **紧急走廊 / 敞口失衡（最高优先）**：强平走廊触及自动软平仓线（`closeCorridorPct`）或双腿名义敞口失衡时立即平仓，不受锁仓或结算延迟约束；
+  2. **费率反转快撤**：持仓方向资金费率差反转时**绕过自动最小持仓锁**，快速平仓止损；
   3. **结算前延迟平仓（Settlement-Aware Defer）**：在交易所 `next_funding_time_ms` 资金费率结算前 `5m` 内且当前仍保持正向持仓收益（positive carry）时，自动延迟非紧急平仓直至结算落袋后再评估；
-  4. **常规自适应平仓**：依次覆盖**快速止盈**（基于 `real_net_pnl` 达标）、**衰减保本释放**（持仓满 `hold_minutes` 后若净年化低于门槛且 `real_net_pnl >= 0` 即保本平仓释放资金）、**迁移回本切换**（新候选标的 1h 增益满足 `gain_1h_bps * max_hold_h >= round_trip_fee_bps` 才触发换标轮换）以及 **`hold_minutes_max` 硬上限**强制结清。
+  4. **常规自适应平仓**：依次覆盖**快速止盈 / Ω 弹性止盈**（基于 `real_net_pnl` 达标）、**衰减保本释放**（持仓满自动最短周期后若净年化低于门槛且 `real_net_pnl >= 0` 即保本平仓释放资金）、**迁移回本切换**（新候选标的 1h 增益满足 `gain_1h_bps * auto_hold_max_h >= round_trip_fee_bps` 才触发换标轮换）以及**自动周期上限**（正费率未回本时有界软延展 60m）。
 - **`Idle` 持续 Top-K 预热与按需盘口订阅（`src-tauri/src/strategy/rotation/exec.rs` & `src-tauri/src/strategy/rotation/timing.rs`）**：
   - 策略处于 `Idle` 空仓巡检期时，持续对综合排序 Top-K 候选标的按需订阅双所公开盘口（public order book）并同步灌入 `BasisMidlineRing` 预热，避免选中头部标的时才冷启动等待基差中线就绪。
 
@@ -97,11 +97,8 @@
 | `basisWindowHours` | `4` | 基差均值窗口 (小时) |
 | `makerLegMode` | `"AutoLowFee"` | Maker 挂单腿（`AutoLowFee` / `LegA` / `LegB` / `None`） |
 | `minAprPct` | `0` | 净年化门槛 (%) |
-| `holdMinutes` / `holdMinutesMax` | `60` / `120` | 轮换周期下限 / 上限 (分钟) |
 | `cooldownSeconds` | `60` | 轮换冷却 (秒) |
-| `minCorridorPct` / `closeCorridorPct` | `3.0` / `1.5` | 开仓走廊下限 / 绝对平仓走廊 (%) |
-| `monitorCloseFraction` / `protectLiqBufferPct` | `0.5` / `1.0` | 走廊平仓比例 / 防强平缓冲 (%) |
-| `depthCostCapBps` | `4.0` | 双边深度成本上限 (bps) |
+| `minCorridorPct` / `protectLiqBufferPct` | `3.0` / `1.0` | 开仓走廊下限 / 防强平缓冲 (%) |
 | `entryEdgeBps` / `exitEdgeBps` / `timingTimeoutMin` | `2.0` / `2.0` / `30` | 开平仓基差优势 (bps) 与择时超时 (分钟) |
 | `makerTimeoutSec` / `orderSlippageBps` | `120` / `10` | Maker 超时 (秒) 与吃单滑点上限 (bps) |
 | `tpBufferBps` / `takeProfitMinUsd` | `1.0` / `0` | 浮盈止盈缓冲 (bps) 与止盈最低净赚 (USD，0 关闭) |

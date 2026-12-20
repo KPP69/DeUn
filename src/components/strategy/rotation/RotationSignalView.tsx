@@ -214,6 +214,12 @@ export default function RotationSignalView({ legs, report }: RotationSignalViewP
                                   </span>
                                 </div>
                                 <div className="flex justify-between">
+                                  <span className="text-ds-text-3">预期净收益</span>
+                                  <span className="num text-ds-text-1">
+                                    {fmtFixed(row.expectedNetUsd, 2, "", "$")}
+                                  </span>
+                                </div>
+                                <div className="flex justify-between">
                                   <span className="text-ds-text-3">弹性止盈 / 节奏</span>
                                   <span className="num text-ds-text-1">
                                     {fmtFixed(row.elasticTpBps, 2, " bps")} · {fmtFixed(row.autoHoldMin, 0)}~{fmtFixed(row.autoHoldMax, 0, "m")}
@@ -259,6 +265,18 @@ export default function RotationSignalView({ legs, report }: RotationSignalViewP
                                   <span className="text-ds-text-3">实时基差</span>
                                   <span className="num text-ds-text-1">
                                     {fmtFixed(row.basisBps, 2, " bps")}
+                                  </span>
+                                </div>
+                                <div className="flex justify-between">
+                                  <span className="text-ds-text-3">自动深度上限</span>
+                                  <span className="num text-ds-text-1">
+                                    {fmtFixed(row.autoDepthCapBps, 2, " bps")}
+                                  </span>
+                                </div>
+                                <div className="flex justify-between">
+                                  <span className="text-ds-text-3">60/40 量费分</span>
+                                  <span className="num text-ds-text-1">
+                                    {fmtFixed((row.volumeScore ?? 0) * 100, 0)} / {fmtFixed((row.fundingScore ?? 0) * 100, 0)}
                                   </span>
                                 </div>
                                 <div className="flex justify-between">

@@ -296,14 +296,9 @@ export type RotationParams = {
   basisWindowHours: number;
   makerLegMode: MakerLegMode;
   minAprPct: number;
-  holdMinutes: number;
-  holdMinutesMax: number;
   cooldownSeconds: number;
   minCorridorPct: number;
-  closeCorridorPct: number;
-  monitorCloseFraction: number;
   protectLiqBufferPct: number;
-  depthCostCapBps: number;
   entryEdgeBps: number;
   exitEdgeBps: number;
   timingTimeoutMin: number;
@@ -321,14 +316,9 @@ export const DEFAULT_ROTATION_PARAMS: RotationParams = {
   basisWindowHours: 4,
   makerLegMode: "AutoLowFee",
   minAprPct: 0,
-  holdMinutes: 60,
-  holdMinutesMax: 120,
   cooldownSeconds: 60,
   minCorridorPct: 3.0,
-  closeCorridorPct: 1.5,
-  monitorCloseFraction: 0.5,
   protectLiqBufferPct: 1.0,
-  depthCostCapBps: 4.0,
   entryEdgeBps: 2.0,
   exitEdgeBps: 2.0,
   timingTimeoutMin: 30,
@@ -403,6 +393,8 @@ export type RotationSignalRow = {
   autoMakerTimeoutSec?: number;
   volumeScore?: number;
   fundingScore?: number;
+  autoDepthCapBps?: number;
+  expectedNetUsd?: number;
 };
 
 export type RotationSignalReport = {

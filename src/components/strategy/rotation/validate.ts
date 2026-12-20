@@ -11,14 +11,9 @@ export const ROTATION_NUMERIC_KEYS: RotationNumericParamKey[] = [
   "autoPoolSize",
   "basisWindowHours",
   "minAprPct",
-  "holdMinutes",
-  "holdMinutesMax",
   "cooldownSeconds",
   "minCorridorPct",
-  "closeCorridorPct",
-  "monitorCloseFraction",
   "protectLiqBufferPct",
-  "depthCostCapBps",
   "entryEdgeBps",
   "exitEdgeBps",
   "timingTimeoutMin",
@@ -87,12 +82,6 @@ export function validateRotationForm(
   ) {
     errors.minAprPct = "需在 -1000% ~ 100000% 之间";
   }
-  if (!errors.holdMinutes && parsed.holdMinutes < 1) {
-    errors.holdMinutes = "需 ≥ 1 分钟";
-  }
-  if (!errors.holdMinutes && !errors.holdMinutesMax && parsed.holdMinutesMax < parsed.holdMinutes) {
-    errors.holdMinutesMax = "需 ≥ 轮换周期下限";
-  }
   if (!errors.cooldownSeconds && parsed.cooldownSeconds < 0) {
     errors.cooldownSeconds = "不能为负数";
   }
@@ -103,30 +92,10 @@ export function validateRotationForm(
     errors.minCorridorPct = "需在 0.5% ~ 80% 之间";
   }
   if (
-    !errors.closeCorridorPct &&
-    (parsed.closeCorridorPct < 0.1 ||
-      parsed.closeCorridorPct > 80 ||
-      (!errors.minCorridorPct && parsed.closeCorridorPct >= parsed.minCorridorPct))
-  ) {
-    errors.closeCorridorPct = "需在 0.1% ~ 80% 之间且严格小于开仓走廊下限";
-  }
-  if (
-    !errors.monitorCloseFraction &&
-    (parsed.monitorCloseFraction < 0.1 || parsed.monitorCloseFraction > 0.95)
-  ) {
-    errors.monitorCloseFraction = "需在 0.1 ~ 0.95 之间";
-  }
-  if (
     !errors.protectLiqBufferPct &&
     (parsed.protectLiqBufferPct < 0.2 || parsed.protectLiqBufferPct > 25)
   ) {
     errors.protectLiqBufferPct = "需在 0.2% ~ 25% 之间";
-  }
-  if (
-    !errors.depthCostCapBps &&
-    (parsed.depthCostCapBps < 0 || parsed.depthCostCapBps > 500)
-  ) {
-    errors.depthCostCapBps = "需在 0 ~ 500 bps 之间";
   }
   if (!errors.entryEdgeBps && parsed.entryEdgeBps < 0) {
     errors.entryEdgeBps = "不能为负数";
