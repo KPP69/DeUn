@@ -53,8 +53,10 @@ pub struct RotationRuntimeCache {
     pub(crate) spread_rings: Mutex<HashMap<String, FundingSpreadRing>>,
     /// Last UTC minute bucket persisted to SQLite `premium_minutes` per `"{strategy_id}:{pair_key}"`.
     pub(crate) last_basis_persist_min: Mutex<HashMap<String, i64>>,
-    /// Last UTC hour bucket reconciled against `ExchangeAdapter::query_funding_payments`.
+    /// Last UTC hour bucket successfully reconciled against `ExchangeAdapter::query_funding_payments`.
     pub(crate) last_funding_reconcile_bucket: Mutex<HashMap<String, i64>>,
+    /// Timestamp (ms) of the last hourly funding reconcile attempt for retry throttling.
+    pub(crate) last_funding_reconcile_attempt_ms: Mutex<HashMap<String, i64>>,
     /// Last `(RotationState, record_only)` successfully persisted to SQLite, used to skip
     /// redundant disk writes on unchanged ticks.
     pub(crate) last_persisted: Mutex<HashMap<String, (RotationState, bool)>>,
@@ -81,6 +83,7 @@ impl RotationRuntimeCache {
         lock_recover(&self.spread_rings).retain(|k, _| !k.starts_with(&prefix));
         lock_recover(&self.last_basis_persist_min).retain(|k, _| !k.starts_with(&prefix));
         lock_recover(&self.last_funding_reconcile_bucket).remove(strategy_id);
+        lock_recover(&self.last_funding_reconcile_attempt_ms).remove(strategy_id);
     }
 }
 
@@ -465,6 +468,8 @@ async fn complete_rotation_close(
         );
     }
     let _ = reconcile_real_funding_payments(deps, inst, state, sym_a, sym_b).await;
+    lock_recover(&cache.last_funding_reconcile_bucket).remove(&inst.id);
+    lock_recover(&cache.last_funding_reconcile_attempt_ms).remove(&inst.id);
     let final_funding = state.accrued_funding_usd;
     clear_active_symbol_and_invalidate(deps, &inst.id);
     if cancel_open_orders {
@@ -681,11 +686,13 @@ pub async fn tick_rotation_strategy(
                 pin_symbol: None,
             });
 
-            // Pre-warm BasisMidlineRing (hydrated from SQLite once per symbol) and FundingSpreadRing.
+            // Pre-warm Top-5 BasisMidlineRing (hydrated from SQLite) and Top-10 FundingSpreadRing.
+            // Rank #6+ symbols stay absent from `cache.rings` until selected so they also hydrate
+            // from SQLite history before evaluating entry timing.
             for (idx, row) in report.rows.iter().take(10).enumerate() {
-                if let Some(b) = row.basis_bps {
-                    let key = format!("{}:{}", inst.id, row.symbol);
-                    if idx < 5 {
+                if idx < 5 {
+                    if let Some(b) = row.basis_bps {
+                        let key = format!("{}:{}", inst.id, row.symbol);
                         let pair_key = rotation_basis_pair_key(
                             &inst.leg_a.exchange_id,
                             &row.leg_a_symbol,
@@ -705,12 +712,6 @@ pub async fn tick_rotation_strategy(
                             },
                         )
                         .await;
-                    } else {
-                        let mut rings = lock_recover(&cache.rings);
-                        let ring = rings
-                            .entry(key)
-                            .or_insert_with(|| BasisMidlineRing::new(params.basis_window_hours));
-                        ring.push(ts, b);
                     }
                 }
                 let mut spread_rings = lock_recover(&cache.spread_rings);
@@ -735,38 +736,28 @@ pub async fn tick_rotation_strategy(
                 deps.exec.streams.replace_wanted_for(&owner, wanted_keys);
             }
 
-            let Some(best) = report
-                .rows
-                .iter()
-                .find(|r| r.tradable && !state.is_symbol_cooled_down(&r.symbol, ts))
-            else {
-                state.wait_started_ms = None;
-                lock_recover(&cache.wait_candidates).remove(&inst.id);
-                update_stats_note(deps, &inst.id, "暂无满足门槛的可交易标的", ts);
-                persist_and_cache(deps, cache, inst, &state, ts).await;
-                return;
-            };
-
-            // Push best candidate spread sample if outside Top-10, then enforce 30m p25 anti-spike gate.
-            let best_in_top10 = report
-                .rows
-                .iter()
-                .take(10)
-                .any(|r| r.symbol == best.symbol);
-            let spread_gate = {
+            let best = {
                 let mut spread_rings = lock_recover(&cache.spread_rings);
-                let skey = format!("{}:{}:{}", inst.id, best.symbol, best.direction);
-                let sring = spread_rings.entry(skey).or_default();
-                if !best_in_top10 {
-                    sring.push(ts, best.gross_spread_1h_bps);
-                }
-                check_conservative_spread_gate(sring, best, &params)
+                select_best_idle_candidate(
+                    &report.rows,
+                    &state,
+                    &mut spread_rings,
+                    &inst.id,
+                    &params,
+                    ts,
+                )
             };
-            if let Err(note) = spread_gate {
-                update_stats_note(deps, &inst.id, &note, ts);
-                persist_and_cache(deps, cache, inst, &state, ts).await;
-                return;
-            }
+            let best = match best {
+                Ok(row) => row,
+                Err(spike_note) => {
+                    state.wait_started_ms = None;
+                    lock_recover(&cache.wait_candidates).remove(&inst.id);
+                    let note = spike_note.as_deref().unwrap_or("暂无满足门槛的可交易标的");
+                    update_stats_note(deps, &inst.id, note, ts);
+                    persist_and_cache(deps, cache, inst, &state, ts).await;
+                    return;
+                }
+            };
 
             // Track entry wait start timestamp; reset if the top candidate symbol changed.
             let candidate_changed = {
@@ -780,18 +771,41 @@ pub async fn tick_rotation_strategy(
             }
             let wait_since = state.wait_started_ms.unwrap_or(ts);
 
-            // Evaluate rolling basis ring for the candidate symbol (push only if outside Top-10).
+            // Hydrate & record SQLite basis history when selected candidate ranked outside Top-5.
+            let best_in_top5 = report
+                .rows
+                .iter()
+                .take(5)
+                .any(|r| r.symbol == best.symbol);
             let ring_key = format!("{}:{}", inst.id, best.symbol);
+            if !best_in_top5 {
+                if let Some(b) = best.basis_bps {
+                    let pair_key = rotation_basis_pair_key(
+                        &inst.leg_a.exchange_id,
+                        &best.leg_a_symbol,
+                        &inst.leg_b.exchange_id,
+                        &best.leg_b_symbol,
+                    );
+                    hydrate_and_record_basis(
+                        deps,
+                        cache,
+                        &BasisPersistCtx {
+                            strategy_id: &inst.id,
+                            ring_key: &ring_key,
+                            pair_key: &pair_key,
+                            window_hours: params.basis_window_hours,
+                            ts_ms: ts,
+                            basis_bps: b,
+                        },
+                    )
+                    .await;
+                }
+            }
             let timing_decision = {
                 let mut rings = lock_recover(&cache.rings);
                 let ring = rings
                     .entry(ring_key)
                     .or_insert_with(|| BasisMidlineRing::new(params.basis_window_hours));
-                if !best_in_top10 {
-                    if let Some(b) = best.basis_bps {
-                        ring.push(ts, b);
-                    }
-                }
                 let dir_long_a = best.direction == "longAShortB";
                 ring.evaluate_entry(
                     ts,
@@ -1210,19 +1224,30 @@ pub async fn tick_rotation_strategy(
             if !legs.both_flat(step_a, step_b) {
                 let notional_usd = position_notional_usd(legs.qty_a, legs.qty_b, legs.mark_px);
                 accrue_hourly_funding(&mut state, ts, notional_usd, legs.mark_px, cur_row);
-                // Reconcile accrued funding against exchange funding ledger once per completed hour bucket.
-                let cur_bucket = ts.div_euclid(3_600_000);
-                let should_reconcile = state
-                    .opened_at_ms
-                    .is_some_and(|opened| ts.saturating_sub(opened) >= 3_600_000)
-                    && lock_recover(&cache.last_funding_reconcile_bucket)
+                // Reconcile accrued funding against exchange funding ledger after each crossed UTC hour
+                // (waiting 30s post-hour for settlement posting, retrying every 60s until confirmed).
+                let reconcile_bucket = {
+                    let last_ok = lock_recover(&cache.last_funding_reconcile_bucket)
                         .get(&inst.id)
-                        .copied()
-                        != Some(cur_bucket);
-                if should_reconcile {
-                    lock_recover(&cache.last_funding_reconcile_bucket)
-                        .insert(inst.id.clone(), cur_bucket);
-                    let _ = reconcile_real_funding_payments(deps, inst, &mut state, &sym_a, &sym_b).await;
+                        .copied();
+                    let last_attempt = lock_recover(&cache.last_funding_reconcile_attempt_ms)
+                        .get(&inst.id)
+                        .copied();
+                    should_attempt_hourly_funding_reconcile(
+                        state.opened_at_ms,
+                        ts,
+                        last_ok,
+                        last_attempt,
+                    )
+                };
+                if let Some(cur_bucket) = reconcile_bucket {
+                    lock_recover(&cache.last_funding_reconcile_attempt_ms)
+                        .insert(inst.id.clone(), ts);
+                    if reconcile_real_funding_payments(deps, inst, &mut state, &sym_a, &sym_b).await
+                    {
+                        lock_recover(&cache.last_funding_reconcile_bucket)
+                            .insert(inst.id.clone(), cur_bucket);
+                    }
                 }
                 legs.accrued_funding_usd = state.accrued_funding_usd;
                 legs.elastic_tp_bps = cur_row.map(|r| r.elastic_tp_bps);
@@ -3594,6 +3619,70 @@ async fn reconcile_real_funding_payments(
     sym_b: &str,
 ) -> bool {
     reconcile_real_funding_payments_with_sync(&deps.exec.sync, inst, state, sym_a, sym_b).await
+}
+
+/// Delay after each UTC hour boundary before polling exchange funding ledgers (30s).
+const FUNDING_RECONCILE_POST_HOUR_DELAY_MS: i64 = 30_000;
+
+/// Minimum interval between failed/empty hourly funding reconcile retries (60s).
+const FUNDING_RECONCILE_RETRY_COOLDOWN_MS: i64 = 60_000;
+
+/// Returns `Some(cur_bucket)` when an opened position crossed a UTC hour boundary,
+/// at least 30s elapsed past the boundary, `cur_bucket` has not yet been reconciled,
+/// and at least 60s elapsed since the previous attempt.
+fn should_attempt_hourly_funding_reconcile(
+    opened_at_ms: Option<i64>,
+    now_ms: i64,
+    last_ok_bucket: Option<i64>,
+    last_attempt_ms: Option<i64>,
+) -> Option<i64> {
+    let opened = opened_at_ms?;
+    let cur_bucket = now_ms.div_euclid(3_600_000);
+    if cur_bucket <= opened.div_euclid(3_600_000) {
+        return None;
+    }
+    if now_ms.rem_euclid(3_600_000) < FUNDING_RECONCILE_POST_HOUR_DELAY_MS {
+        return None;
+    }
+    if last_ok_bucket == Some(cur_bucket) {
+        return None;
+    }
+    if last_attempt_ms.is_some_and(|t| now_ms.saturating_sub(t) < FUNDING_RECONCILE_RETRY_COOLDOWN_MS) {
+        return None;
+    }
+    Some(cur_bucket)
+}
+
+/// Select the highest-ranked tradable, non-cooled-down candidate that also clears the
+/// 30m `p25` `FundingSpreadRing` anti-spike gate (preventing rank-#1 spikes from blocking rank-#2).
+fn select_best_idle_candidate<'a>(
+    rows: &'a [RotationSignalRow],
+    state: &RotationState,
+    spread_rings: &mut HashMap<String, FundingSpreadRing>,
+    strategy_id: &str,
+    params: &RotationParams,
+    ts: i64,
+) -> Result<&'a RotationSignalRow, Option<String>> {
+    let mut first_spike_note: Option<String> = None;
+    for (idx, row) in rows.iter().enumerate() {
+        if !row.tradable || state.is_symbol_cooled_down(&row.symbol, ts) {
+            continue;
+        }
+        let skey = format!("{strategy_id}:{}:{}", row.symbol, row.direction);
+        let sring = spread_rings.entry(skey).or_default();
+        if idx >= 10 {
+            sring.push(ts, row.gross_spread_1h_bps);
+        }
+        match check_conservative_spread_gate(sring, row, params) {
+            Ok(()) => return Ok(row),
+            Err(note) => {
+                if first_spike_note.is_none() {
+                    first_spike_note = Some(note);
+                }
+            }
+        }
+    }
+    Err(first_spike_note)
 }
 
 fn check_conservative_spread_gate(
@@ -5979,5 +6068,103 @@ mod tests {
             !reconcile_real_funding_payments_with_sync(&sync, &env.instance, &mut st, "BTC", "BTC-USD").await
         );
         assert!((st.accrued_funding_usd - 2.50).abs() < 1e-12);
+    }
+
+    #[test]
+    fn select_best_idle_candidate_skips_spiked_rank1_and_picks_sustained_rank2() {
+        let mut spike_row = sample_signal_row("SPIKE", "longAShortB", true, 10.0, 12.0);
+        spike_row.net_apr_pct = 700.0;
+        let sustained_row = sample_signal_row("GOOD", "longAShortB", true, 4.0, 12.0);
+        let mut spread_rings = HashMap::new();
+        let mut r_spike = FundingSpreadRing::default();
+        r_spike.push(1_000, 0.2);
+        r_spike.push(2_000, 0.2);
+        r_spike.push(3_000, 0.2);
+        r_spike.push(4_000, 10.0);
+        spread_rings.insert("s1:SPIKE:longAShortB".into(), r_spike);
+        let mut r_good = FundingSpreadRing::default();
+        for i in 1..=4 {
+            r_good.push(i * 1_000, 4.0);
+        }
+        spread_rings.insert("s1:GOOD:longAShortB".into(), r_good);
+
+        let params = RotationParams {
+            min_apr_pct: 20.0,
+            ..Default::default()
+        };
+        let state = RotationState::default();
+        let rows = [spike_row.clone(), sustained_row];
+        let picked =
+            select_best_idle_candidate(&rows, &state, &mut spread_rings, "s1", &params, 5_000)
+                .expect("must skip spiked rank-1 and pick rank-2");
+        assert_eq!(picked.symbol, "GOOD");
+
+        // When only spiked candidates exist, return Err(Some(note)).
+        let only_spike = [spike_row];
+        let err =
+            select_best_idle_candidate(&only_spike, &state, &mut spread_rings, "s1", &params, 5_000)
+                .expect_err("must block spiked-only set");
+        assert!(err.is_some_and(|m| m.contains("SPIKE")));
+    }
+
+    #[test]
+    fn hourly_funding_reconcile_waits_30s_past_hour_retries_on_failure_and_locks_on_success() {
+        let hour = 3_600_000i64;
+        // Opened at 10:55 (5 minutes before 11:00 settlement).
+        let opened = 10 * hour + 55 * 60_000;
+        // Same hour (10:59) -> None.
+        assert_eq!(
+            should_attempt_hourly_funding_reconcile(Some(opened), 10 * hour + 59 * 60_000, None, None),
+            None
+        );
+        // Right after 11:00 (< 30s posting delay) -> None.
+        assert_eq!(
+            should_attempt_hourly_funding_reconcile(Some(opened), 11 * hour + 5_000, None, None),
+            None
+        );
+        // At 11:00:30 -> triggers bucket 11 even though held < 60m!
+        assert_eq!(
+            should_attempt_hourly_funding_reconcile(Some(opened), 11 * hour + 30_000, None, None),
+            Some(11)
+        );
+        // Failed attempt at 11:00:30 throttles retry for 60s.
+        assert_eq!(
+            should_attempt_hourly_funding_reconcile(
+                Some(opened),
+                11 * hour + 60_000,
+                None,
+                Some(11 * hour + 30_000)
+            ),
+            None
+        );
+        // Retries at 11:01:30 after cooldown.
+        assert_eq!(
+            should_attempt_hourly_funding_reconcile(
+                Some(opened),
+                11 * hour + 90_000,
+                None,
+                Some(11 * hour + 30_000)
+            ),
+            Some(11)
+        );
+        // Once bucket 11 succeeded, stays locked until 12:00:30.
+        assert_eq!(
+            should_attempt_hourly_funding_reconcile(
+                Some(opened),
+                11 * hour + 30 * 60_000,
+                Some(11),
+                Some(11 * hour + 90_000)
+            ),
+            None
+        );
+        assert_eq!(
+            should_attempt_hourly_funding_reconcile(
+                Some(opened),
+                12 * hour + 30_000,
+                Some(11),
+                Some(11 * hour + 90_000)
+            ),
+            Some(12)
+        );
     }
 }

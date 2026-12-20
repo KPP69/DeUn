@@ -6,7 +6,7 @@
 | --- | --- | --- |
 | 前端单测 | 0 失败、单次 ≤ 30s（当前 `136` tests） | `npm test` |
 | 前端体积 | 主 JS gzip ≤ 120 kB（当前 `82.24 kB`）· CSS ≤ 12 kB（`6.97 kB`） | `scripts/check-bundle-budget.mjs` |
-| 后端检查 | 0 失败、0 跳过（`1,021` tests）、Clippy 0 warning | `cargo test` / `cargo clippy` |
+| 后端检查 | 0 失败、0 跳过（`1,023` tests）、Clippy 0 warning | `cargo test` / `cargo clippy` |
 | SQLite 并发写 | 0 丢写、0 原子回滚失败 | `writer_tx_tests` |
 
 ## 二、可复现验证命令
