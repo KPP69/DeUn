@@ -156,7 +156,7 @@ pub fn run() {
             )
             .title("DeUn")
             .inner_size(1280.0, 800.0)
-            .min_inner_size(960.0, 640.0)
+            .min_inner_size(1280.0, 800.0)
             .data_directory(portable::data_dir().join("webview"))
             .build()?;
             let handle = app.handle().clone();

@@ -855,6 +855,75 @@ impl OrderStore {
         out
     }
 
+    /// Sum real exchange-reported USD/stablecoin fees across fills belonging to orders
+    /// with `origin == expected_origin` within `[since_ms - 5s, until_ms + 5s]`.
+    ///
+    /// Returns `Some(total_usd)` only when at least `min_fills` non-synthetic fills match
+    /// and every matched fill carries a finite USD-denominated fee (including explicit `0.0`
+    /// on zero-fee venues). Otherwise returns `None` so callers fall back to fee estimates.
+    pub fn sum_real_fill_fees_usd(
+        &self,
+        expected_origin: &str,
+        since_ms: i64,
+        until_ms: i64,
+        min_fills: usize,
+    ) -> Option<f64> {
+        let orders_guard = crate::core::util::read_recover(&self.orders);
+        let prefix = format!("{expected_origin}:");
+        let mut cloids: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut order_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+        for (cloid, o) in orders_guard.iter() {
+            if o.origin == expected_origin || o.origin.starts_with(&prefix) {
+                cloids.insert(cloid.clone());
+                if !o.order_id.trim().is_empty() {
+                    order_ids.insert(o.order_id.clone());
+                }
+            }
+        }
+        drop(orders_guard);
+        if cloids.is_empty() && order_ids.is_empty() {
+            return None;
+        }
+        let lo = since_ms.saturating_sub(5_000);
+        let hi = until_ms.saturating_add(5_000);
+        let fills_guard = crate::core::util::read_recover(&self.fills);
+        let mut matched = 0usize;
+        let mut total = 0.0_f64;
+        for (cloid, list) in fills_guard.iter() {
+            let cloid_match = cloids.contains(cloid);
+            for f in list {
+                if !(cloid_match || order_ids.contains(&f.order_id)) {
+                    continue;
+                }
+                if f.timestamp < lo || f.timestamp > hi {
+                    continue;
+                }
+                if f.trade_id.starts_with("local:") {
+                    return None;
+                }
+                let cur = f
+                    .fee_currency
+                    .as_deref()
+                    .unwrap_or("")
+                    .trim()
+                    .to_ascii_uppercase();
+                let is_usd = cur.is_empty()
+                    || matches!(cur.as_str(), "USD" | "USDC" | "USDT" | "USDG");
+                let fee = f.fee.filter(|v| v.is_finite())?;
+                if !is_usd {
+                    return None;
+                }
+                total += fee.abs();
+                matched += 1;
+            }
+        }
+        if matched >= min_fills.max(1) {
+            Some(total)
+        } else {
+            None
+        }
+    }
+
     fn backfill_vwap_and_notify(&self, cloid: &str, vwap: f64) {
         if !vwap.is_finite() || vwap <= 0.0 {
             return;

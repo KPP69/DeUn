@@ -810,7 +810,7 @@ pub async fn tick_rotation_strategy(
                     )
                     .await;
                     let ev = match outcome {
-                        TwoLegOutcome::Hedged { filled_qty, avg_px } => {
+                        TwoLegOutcome::Hedged { filled_qty, avg_px, .. } => {
                             RotationEvent::OpenCompleted {
                                 now_ms: now_ms(),
                                 anchor_px: avg_px,
@@ -1028,6 +1028,12 @@ pub async fn tick_rotation_strategy(
                         sync_protect_orders(deps, cache, inst, &mut state, &params).await;
                     }
                     RotationCommand::StartClose { reason, urgent } => {
+                        let detail = state.last_reason.as_deref().unwrap_or(&reason);
+                        deps.exec.bus.log(
+                            "info",
+                            "策略",
+                            format!("[触发平仓] {}/{} {}：{}", inst.leg_a.exchange_id, inst.leg_b.exchange_id, base_sym, detail),
+                        );
                         if !urgent {
                             let long_a = state.direction == Some(DirectionChoice::LongAShortB);
                             let ring_key = format!("{}:{}", inst.id, base_sym);
@@ -1048,11 +1054,12 @@ pub async fn tick_rotation_strategy(
                                 needed_bps,
                             }) = exit_dec
                             {
+                                let detail = state.last_reason.as_deref().unwrap_or(&reason);
                                 update_stats_note(
                                     deps,
                                     &inst.id,
                                     &format!(
-                                        "等待平仓基差 ({:.2}/{:.2} bps): {reason}",
+                                        "等待平仓基差 ({:.2}/{:.2} bps): {detail}",
                                         edge_bps, needed_bps
                                     ),
                                     ts,
@@ -1136,7 +1143,11 @@ pub async fn tick_rotation_strategy(
                         (inst.leg_b.exchange_id.clone(), sym_b.clone()),
                     ],
                 );
-                let reason = state
+                let mut reason = state
+                    .close_reason
+                    .clone()
+                    .unwrap_or_else(|| "signal_close".into());
+                let detail_reason = state
                     .last_reason
                     .clone()
                     .unwrap_or_else(|| "继续执行平仓".into());
@@ -1232,8 +1243,16 @@ pub async fn tick_rotation_strategy(
                     if should_escalate_closing_to_urgent(urgent, legs.mark_px, corridor.as_ref()) {
                         urgent = true;
                         state.close_urgent = true;
-                        state.last_reason =
-                            Some(format!("平仓等待期触及平仓走廊，升级紧急平仓: {reason}"));
+                        reason = "corridor_breach".into();
+                        state.close_reason = Some(reason.clone());
+                        let esc_detail =
+                            format!("平仓等待期触及平仓走廊，升级紧急平仓: {detail_reason}");
+                        state.last_reason = Some(esc_detail.clone());
+                        deps.exec.bus.log(
+                            "warn",
+                            "策略",
+                            format!("[紧急平仓] {}/{} {}：{}", inst.leg_a.exchange_id, inst.leg_b.exchange_id, base_sym, esc_detail),
+                        );
                         persist_and_cache(deps, cache, inst, &state, ts).await;
                     }
                 }
@@ -1276,7 +1295,7 @@ pub async fn tick_rotation_strategy(
                             deps,
                             &inst.id,
                             &format!(
-                                "等待平仓基差 ({:.2}/{:.2} bps): {reason}",
+                                "等待平仓基差 ({:.2}/{:.2} bps): {detail_reason}",
                                 edge_bps, needed_bps
                             ),
                             ts,
@@ -1770,6 +1789,69 @@ fn observe_legs(
     }
 }
 
+/// Read weighted average entry prices for Leg A and Leg B from live account snapshots.
+fn observe_leg_entry_prices(
+    deps: &RunnerDeps,
+    inst: &StrategyInstance,
+    sym_a: &str,
+    sym_b: &str,
+) -> (Option<f64>, Option<f64>) {
+    let live_states = deps.exec.sync.live_states();
+    let entry_of = |acc_id: &str, sym: &str| -> Option<f64> {
+        let acct = live_states.iter().find(|a| a.account_id == acc_id)?;
+        let mut total_qty = 0.0_f64;
+        let mut weighted_px = 0.0_f64;
+        for p in &acct.positions {
+            if !p.symbol.eq_ignore_ascii_case(sym) {
+                continue;
+            }
+            let q = p.qty.abs();
+            if q.is_finite() && q > 0.0 && p.entry_price.is_finite() && p.entry_price > 0.0 {
+                total_qty += q;
+                weighted_px += q * p.entry_price;
+            }
+        }
+        if total_qty > 0.0 {
+            Some(weighted_px / total_qty)
+        } else {
+            None
+        }
+    };
+    (
+        entry_of(&inst.leg_a.account_id, sym_a),
+        entry_of(&inst.leg_b.account_id, sym_b),
+    )
+}
+
+/// Compute realized price PnL (USD) from signed leg quantities, pre-close entry prices,
+/// and actual execution average fill prices. Returns `None` if either leg lacks valid
+/// entry or fill prices so callers can fall back to pre-close mark-price uPnL.
+fn compute_leg_realized_price_pnl(
+    qty_a: f64,
+    entry_px_a: Option<f64>,
+    exit_px_a: Option<f64>,
+    qty_b: f64,
+    entry_px_b: Option<f64>,
+    exit_px_b: Option<f64>,
+) -> Option<f64> {
+    let (ea, xa, eb, xb) = (entry_px_a?, exit_px_a?, entry_px_b?, exit_px_b?);
+    if !(ea.is_finite()
+        && ea > 0.0
+        && xa.is_finite()
+        && xa > 0.0
+        && eb.is_finite()
+        && eb > 0.0
+        && xb.is_finite()
+        && xb > 0.0
+        && qty_a.is_finite()
+        && qty_b.is_finite())
+    {
+        return None;
+    }
+    let pnl = qty_a * (xa - ea) + qty_b * (xb - eb);
+    pnl.is_finite().then_some(pnl)
+}
+
 fn observe_liq_prices(
     deps: &RunnerDeps,
     inst: &StrategyInstance,
@@ -1998,7 +2080,9 @@ async fn run_close(
     } else {
         params.maker_leg_mode
     };
+    let (entry_px_a, entry_px_b) = observe_leg_entry_prices(deps, inst, sym_a, sym_b);
     let origin = format!("strategy:{}:close", inst.id);
+    let strat_origin_prefix = format!("strategy:{}", inst.id);
     let cancel_flag = deps.get_or_create_cancel_flag(&inst.id);
     let outcome = execute_two_leg_with_cancel(
         &deps.exec,
@@ -2014,7 +2098,12 @@ async fn run_close(
     .await;
 
     match outcome {
-        TwoLegOutcome::Hedged { filled_qty, .. } => {
+        TwoLegOutcome::Hedged {
+            filled_qty,
+            avg_px_a,
+            avg_px_b,
+            ..
+        } => {
             let mut post_legs = observe_legs(deps, inst, sym_a, sym_b, 0.0, None, 0.0);
             let mut post_flat = legs_both_flat(post_legs, step_a, step_b);
             let mut auth_confirmed =
@@ -2072,8 +2161,27 @@ async fn run_close(
                     );
                     let prev_funding = state.accrued_funding_usd;
                     let total_notional = state.closed_tranche_notional_usd + close_notional;
-                    let total_fee = state.closed_tranche_fee_usd + est_fee;
-                    let total_pnl = state.closed_tranche_pnl_usd + legs.unrealized_pnl_usd;
+                    let est_total_fee = state.closed_tranche_fee_usd + est_fee;
+                    let total_fee = prev_opened_at
+                        .and_then(|opened| {
+                            deps.exec.orders.sum_real_fill_fees_usd(
+                                &strat_origin_prefix,
+                                opened,
+                                now,
+                                2,
+                            )
+                        })
+                        .unwrap_or(est_total_fee);
+                    let close_price_pnl = compute_leg_realized_price_pnl(
+                        legs.qty_a,
+                        entry_px_a,
+                        avg_px_a,
+                        legs.qty_b,
+                        entry_px_b,
+                        avg_px_b,
+                    )
+                    .unwrap_or(legs.unrealized_pnl_usd);
+                    let total_pnl = state.closed_tranche_pnl_usd + close_price_pnl;
                     clear_active_symbol_and_invalidate(deps, &inst.id);
                     cancel_both_legs_open_orders(deps, inst, sym_a, sym_b, true).await;
                     record_completed_rotation_cycle(
@@ -2118,7 +2226,15 @@ async fn run_close(
                         );
                         let pre_close_notional =
                             position_notional_usd(legs.qty_a, legs.qty_b, legs.mark_px);
-                        let tranche_pnl = legs.unrealized_pnl_usd * tranche_ratio;
+                        let tranche_pnl = compute_leg_realized_price_pnl(
+                            legs.qty_a.signum() * filled_qty,
+                            entry_px_a,
+                            avg_px_a,
+                            legs.qty_b.signum() * filled_qty,
+                            entry_px_b,
+                            avg_px_b,
+                        )
+                        .unwrap_or(legs.unrealized_pnl_usd * tranche_ratio);
                         record_closed_tranche_with_funding(
                             deps,
                             inst,
@@ -3426,6 +3542,7 @@ mod tests {
             closed_tranche_notional_usd: 0.0,
             closed_tranche_fee_usd: 0.0,
             closed_tranche_pnl_usd: 0.0,
+            close_reason: None,
         }
     }
 
@@ -3728,6 +3845,33 @@ mod tests {
     }
 
     #[test]
+    fn compute_leg_realized_price_pnl_uses_actual_fills_and_falls_back_when_missing() {
+        // Long Leg A (+0.858 @ 139.50 -> 139.89) and Short Leg B (-0.858 @ 139.52 -> 139.87)
+        let pnl = compute_leg_realized_price_pnl(
+            0.858,
+            Some(139.50),
+            Some(139.89),
+            -0.858,
+            Some(139.52),
+            Some(139.87),
+        )
+        .expect("both legs have valid entry and fill prices");
+        let expected = 0.858 * (139.89 - 139.50) + (-0.858) * (139.87 - 139.52);
+        assert!((pnl - expected).abs() < 1e-9, "got {pnl}, expected {expected}");
+
+        // Missing real fill price on either leg -> None (caller falls back to uPnL).
+        assert!(compute_leg_realized_price_pnl(
+            0.858,
+            Some(139.50),
+            None,
+            -0.858,
+            Some(139.52),
+            Some(139.87),
+        )
+        .is_none());
+    }
+
+    #[test]
     fn compute_est_round_trip_cost_uses_min_hedged_notional_and_includes_depth() {
         // Hedged: min(1.0, 1.05) * 10_000 = 10_000 USD; (12 + 3) bps = 15 USD.
         let cost = compute_est_round_trip_cost_usd(1.0, -1.05, 10_000.0, 12.0, Some(3.0));
@@ -3938,7 +4082,7 @@ mod tests {
             &inst,
             "SOL",
             Some(DirectionChoice::ShortALongB),
-            "达到轮换周期上限",
+            "max_hold",
             false,
             Some(1_700_000_000_000),
             10_000.0,
@@ -3952,14 +4096,14 @@ mod tests {
         assert_eq!(cycles.len(), 1);
         assert_eq!(cycles[0].symbol, "SOL");
         assert_eq!(cycles[0].plan, "空A多B");
-        assert_eq!(cycles[0].reason.as_deref(), Some("达到轮换周期上限"));
+        assert_eq!(cycles[0].reason.as_deref(), Some("max_hold"));
 
         let records = db.list_strategy_records(10).unwrap();
         assert_eq!(records.len(), 1);
         assert_eq!(records[0].strategy_id, "rot-rec-1");
         assert_eq!(records[0].strategy_kind, "rotation");
         assert_eq!(records[0].symbol, "SOL");
-        assert_eq!(records[0].close_reason, "达到轮换周期上限");
+        assert_eq!(records[0].close_reason, "max_hold");
         assert!((records[0].net_pnl_usd - 6.5).abs() < 1e-9);
         assert!((records[0].return_pct - 0.065).abs() < 1e-9);
 

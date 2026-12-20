@@ -15,6 +15,7 @@ export default function Badge({
   tone = "neutral",
   size = "sm",
   variant = "status",
+  className = "",
   children,
 }: {
   tone?: Tone;
@@ -22,6 +23,7 @@ export default function Badge({
   size?: "sm" | "md";
   /** "status" = pill with live indicator dot; "tag" = compact square-ish label without dot. */
   variant?: Variant;
+  className?: string;
   children: React.ReactNode;
 }) {
   const t = tones[tone];
@@ -30,12 +32,12 @@ export default function Badge({
     <span
       className={`inline-flex items-center gap-1 ${shape} border leading-none ${
         size === "md" ? "h-6 px-2 text-xs" : "h-5 px-1.5 text-[11px]"
-      } ${t.cls}`}
+      } ${t.cls} ${className}`}
     >
       {variant === "status" && (
         <span className={`inline-block w-[5px] h-[5px] rounded-full shrink-0 ${t.dot}`} />
       )}
-      {children}
+      <span className="truncate">{children}</span>
     </span>
   );
 }

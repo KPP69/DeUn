@@ -1398,10 +1398,18 @@ pub async fn close_strategy_positions_with_context(
             .map(|p| p.unrealized_pnl)
             .unwrap_or(0.0)
     };
+    let entry_px_of = |live: &Option<crate::core::types::AccountLive>, sym: &str| -> Option<f64> {
+        live.as_ref()
+            .and_then(|l| l.positions.iter().find(|p| p.symbol.eq_ignore_ascii_case(sym)))
+            .map(|p| p.entry_price)
+            .filter(|px| px.is_finite() && *px > 0.0)
+    };
     let mark_a = rescue::fallback_px_for(exec, live_a.as_ref(), &leg_a.exchange_id, &leg_a.symbol);
     let mark_b = rescue::fallback_px_for(exec, live_b.as_ref(), &leg_b.exchange_id, &leg_b.symbol);
     let upnl_a = pnl_of(&live_a, &leg_a.symbol);
     let upnl_b = pnl_of(&live_b, &leg_b.symbol);
+    let entry_a = entry_px_of(&live_a, &leg_a.symbol);
+    let entry_b = entry_px_of(&live_b, &leg_b.symbol);
     let origin = format!("strategy:{strategy_id}");
 
     let fut_a = async {
@@ -1473,7 +1481,14 @@ pub async fn close_strategy_positions_with_context(
                 };
                 notional_usd += qty * px;
                 exit_fee_usd += qty * px * fee_rate_a;
-                realized_pnl += upnl_a;
+                let leg_pnl_a = match (
+                    entry_a,
+                    info.average_fill_price.filter(|p| p.is_finite() && *p > 0.0),
+                ) {
+                    (Some(ep), Some(fp)) => net_a.signum() * qty * (fp - ep),
+                    _ => upnl_a,
+                };
+                realized_pnl += leg_pnl_a;
             }
             Err(e) => errors.push(format!("A 腿（{}）平仓失败：{e}", leg_a.symbol)),
         }
@@ -1491,7 +1506,14 @@ pub async fn close_strategy_positions_with_context(
                 };
                 notional_usd += qty * px;
                 exit_fee_usd += qty * px * fee_rate_b;
-                realized_pnl += upnl_b;
+                let leg_pnl_b = match (
+                    entry_b,
+                    info.average_fill_price.filter(|p| p.is_finite() && *p > 0.0),
+                ) {
+                    (Some(ep), Some(fp)) => net_b.signum() * qty * (fp - ep),
+                    _ => upnl_b,
+                };
+                realized_pnl += leg_pnl_b;
             }
             Err(e) => errors.push(format!("B 腿（{}）平仓失败：{e}", leg_b.symbol)),
         }
@@ -1623,13 +1645,19 @@ pub async fn close_strategy_positions_with_context(
                     fallback_sym,
                     now,
                 );
+                let final_fee = exec
+                    .orders
+                    .sum_real_fill_fees_usd(&origin, settled.opened_at, now, 2)
+                    .unwrap_or(settled.fee_usd);
+                let final_net_pnl =
+                    settled.price_pnl_usd + settled.accrued_funding_usd - final_fee;
                 rot_settled_detail = Some((settled.price_pnl_usd, settled.accrued_funding_usd));
                 (
                     settled.opened_at,
                     settled.symbol,
                     settled.notional_usd,
-                    settled.fee_usd,
-                    settled.net_pnl_usd,
+                    final_fee,
+                    final_net_pnl,
                 )
             } else {
                 let symbol = inst

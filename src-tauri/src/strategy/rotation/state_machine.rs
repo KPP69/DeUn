@@ -96,6 +96,10 @@ pub struct RotationState {
     pub closed_tranche_fee_usd: f64,
     #[serde(default)]
     pub closed_tranche_pnl_usd: f64,
+    /// Canonical short machine key for the active close (e.g. `negative_funding`, `corridor_breach`),
+    /// kept separate from human-readable `last_reason` so multi-tick Closing preserves both.
+    #[serde(default)]
+    pub close_reason: Option<String>,
 }
 
 /// Settled accounting totals for manually closing a rotation strategy, preserving
@@ -467,7 +471,7 @@ pub fn step(
                     Some(now_ms + (params.cooldown_seconds.max(0.0) * 1000.0) as i64);
                 next.last_reason = Some("持仓已归零（可能触发保护单），进入冷却".into());
                 cmds.push(RotationCommand::RecordCycle {
-                    reason: "保护单或外部已平仓".into(),
+                    reason: "external_flat".into(),
                 });
                 return (next, cmds);
             }
@@ -499,13 +503,14 @@ pub fn step(
                     next.phase = RotationPhase::Closing;
                     next.close_urgent = true;
                     next.wait_started_ms = Some(now_ms);
-                    let reason = format!(
+                    let detail = format!(
                         "价格触及平仓走廊 (mark={:.4}, [{:.4}, {:.4}])",
                         legs.mark_px, plan.lower_close_px, plan.upper_close_px
                     );
-                    next.last_reason = Some(reason.clone());
+                    next.last_reason = Some(detail);
+                    next.close_reason = Some("corridor_breach".into());
                     cmds.push(RotationCommand::StartClose {
-                        reason,
+                        reason: "corridor_breach".into(),
                         urgent: true,
                     });
                     return (next, cmds);
@@ -517,10 +522,10 @@ pub fn step(
                 next.phase = RotationPhase::Closing;
                 next.close_urgent = false;
                 next.wait_started_ms = Some(now_ms);
-                let reason = "实时费率差反转倒贴，提前平仓避险".to_string();
-                next.last_reason = Some(reason.clone());
+                next.last_reason = Some("实时费率差反转倒贴，提前平仓避险".to_string());
+                next.close_reason = Some("negative_funding".into());
                 cmds.push(RotationCommand::StartClose {
-                    reason,
+                    reason: "negative_funding".into(),
                     urgent: false,
                 });
                 return (next, cmds);
@@ -552,13 +557,14 @@ pub fn step(
                 next.phase = RotationPhase::Closing;
                 next.close_urgent = false;
                 next.wait_started_ms = Some(now_ms);
-                let reason = format!(
+                let detail = format!(
                     "触发浮盈止盈 (净浮盈 {:.2} USD >= {:.2} USD)",
                     real_net_pnl, params.take_profit_min_usd
                 );
-                next.last_reason = Some(reason.clone());
+                next.last_reason = Some(detail);
+                next.close_reason = Some("take_profit".into());
                 cmds.push(RotationCommand::StartClose {
-                    reason,
+                    reason: "take_profit".into(),
                     urgent: false,
                 });
                 return (next, cmds);
@@ -573,10 +579,10 @@ pub fn step(
                     next.phase = RotationPhase::Closing;
                     next.close_urgent = false;
                     next.wait_started_ms = Some(now_ms);
-                    let reason = "已满最短持仓且净年化低于门槛，保本平仓释放资金".to_string();
-                    next.last_reason = Some(reason.clone());
+                    next.last_reason = Some("已满最短持仓且净年化低于门槛，保本平仓释放资金".to_string());
+                    next.close_reason = Some("breakeven_decay".into());
                     cmds.push(RotationCommand::StartClose {
-                        reason,
+                        reason: "breakeven_decay".into(),
                         urgent: false,
                     });
                     return (next, cmds);
@@ -584,10 +590,10 @@ pub fn step(
                     next.phase = RotationPhase::Closing;
                     next.close_urgent = false;
                     next.wait_started_ms = Some(now_ms);
-                    let reason = "已满最短持仓且发现迁移回本更优标的，保本轮换".to_string();
-                    next.last_reason = Some(reason.clone());
+                    next.last_reason = Some("已满最短持仓且发现迁移回本更优标的，保本轮换".to_string());
+                    next.close_reason = Some("migration_switch".into());
                     cmds.push(RotationCommand::StartClose {
-                        reason,
+                        reason: "migration_switch".into(),
                         urgent: false,
                     });
                     return (next, cmds);
@@ -599,10 +605,11 @@ pub fn step(
                 next.phase = RotationPhase::Closing;
                 next.close_urgent = false;
                 next.wait_started_ms = Some(now_ms);
-                let reason = format!("达到轮换周期上限 ({:.0} 分钟)", params.hold_minutes_max);
-                next.last_reason = Some(reason.clone());
+                let detail = format!("达到轮换周期上限 ({:.0} 分钟)", params.hold_minutes_max);
+                next.last_reason = Some(detail);
+                next.close_reason = Some("max_hold".into());
                 cmds.push(RotationCommand::StartClose {
-                    reason,
+                    reason: "max_hold".into(),
                     urgent: false,
                 });
                 return (next, cmds);
@@ -633,9 +640,16 @@ pub fn step(
             next.closed_tranche_fee_usd = 0.0;
             next.closed_tranche_pnl_usd = 0.0;
                 next.cycle_count += 1;
+                next.close_reason = None;
                 next.resume_at_ms =
                     Some(now_ms + (params.cooldown_seconds.max(0.0) * 1000.0) as i64);
-                next.last_reason = Some(reason.clone());
+                let is_short_key = !reason.is_empty()
+                    && reason
+                        .bytes()
+                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_');
+                if !is_short_key || next.last_reason.is_none() {
+                    next.last_reason = Some(reason.clone());
+                }
                 cmds.push(RotationCommand::RecordCycle { reason });
             }
         }
@@ -681,6 +695,7 @@ mod tests {
             closed_tranche_notional_usd: 0.0,
             closed_tranche_fee_usd: 0.0,
             closed_tranche_pnl_usd: 0.0,
+            close_reason: None,
         }
     }
 
@@ -1810,7 +1825,7 @@ mod tests {
         assert_eq!(s_apr.phase, RotationPhase::Closing);
         assert!(matches!(
             &c_apr[0],
-            RotationCommand::StartClose { reason, urgent: false } if reason.contains("净年化")
+            RotationCommand::StartClose { reason, urgent: false } if reason == "breakeven_decay"
         ));
 
         // At exact min_hold with healthy APR and switch_migration_justified == true & breakeven -> closes with better-candidate reason.
@@ -1832,7 +1847,7 @@ mod tests {
         assert_eq!(s_bet.phase, RotationPhase::Closing);
         assert!(matches!(
             &c_bet[0],
-            RotationCommand::StartClose { reason, urgent: false } if reason.contains("更优标的")
+            RotationCommand::StartClose { reason, urgent: false } if reason == "migration_switch"
         ));
     }
 
@@ -1963,7 +1978,7 @@ mod tests {
         assert!(matches!(
             &c_rev[0],
             RotationCommand::StartClose { reason, urgent: false }
-            if reason == "实时费率差反转倒贴，提前平仓避险"
+            if reason == "negative_funding"
         ));
     }
 

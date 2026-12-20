@@ -697,7 +697,15 @@ fn record_round_close_inner(
             0.0
         }
     });
-    let fee_usd = entry_fee_share + exit_fee_usd;
+    let est_fee_usd = entry_fee_share + exit_fee_usd;
+    let fee_usd = if close_a && close_b && !open.partial_closed {
+        deps.exec
+            .orders
+            .sum_real_fill_fees_usd(&format!("strategy:{}", inst.id), open.opened_at, now, 2)
+            .unwrap_or(est_fee_usd)
+    } else {
+        est_fee_usd
+    };
     let net_pnl_usd = pnl_a + pnl_b - fee_usd;
     let return_pct = if open.notional_usd > 0.0 {
         net_pnl_usd / open.notional_usd * 100.0

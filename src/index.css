@@ -108,21 +108,21 @@ input[type="number"] {
 .pos-grid {
   display: grid;
   grid-template-columns:
-    minmax(155px, 1.35fr)
-    72px
-    128px
-    minmax(420px, 2.5fr)
-    142px
-    88px;
+    minmax(140px, 1.35fr)
+    66px
+    116px
+    minmax(340px, 2.5fr)
+    136px
+    82px;
   align-items: center;
-  gap: 12px;
-  min-width: 970px;
+  gap: 10px;
+  min-width: 0;
 }
 
 .leg-detail-grid {
   display: grid;
-  grid-template-columns: 150px 124px 1fr;
+  grid-template-columns: 128px 112px 1fr;
   align-items: center;
-  gap: 12px;
+  gap: 10px;
   min-width: 0;
 }

@@ -463,4 +463,95 @@ describe("Frontend repo-wide static & design gates", () => {
       );
     }
   });
+
+  it("static_default_window_zero_horizontal_overflow_gate: min window equals 1280x800 and no grid/table exceeds 1060px net budget", () => {
+    const repoRoot: string = fileURLToPath(new URL("../../", import.meta.url));
+    const libRs: string = readFileSync(join(repoRoot, "src-tauri/src/lib.rs"), "utf-8");
+    expect(libRs).toContain(".inner_size(1280.0, 800.0)");
+    expect(libRs).toContain(".min_inner_size(1280.0, 800.0)");
+
+    // Default 1280px - 160px expanded sidebar - 40px main px-5 - 2px border - 15px scrollbar = 1063px -> cap at 1060px.
+    const DEFAULT_NET_BUDGET_PX = 1060;
+    const indexCss: string = readFileSync(join(repoRoot, "src/index.css"), "utf-8");
+    const posBlockMatch = indexCss.match(/\.pos-grid\s*\{([\s\S]*?)\}/);
+    expect(posBlockMatch).not.toBeNull();
+    const posBlock = posBlockMatch![1];
+    const colsMatch = posBlock.match(/grid-template-columns\s*:([\s\S]*?);/);
+    expect(colsMatch).not.toBeNull();
+    const trackMins = Array.from(colsMatch![1].matchAll(/(?:minmax\(\s*)?(\d+)px/g)).map((m) =>
+      Number(m[1]),
+    );
+    expect(trackMins.length).toBe(6);
+    const gapMatch = posBlock.match(/gap\s*:\s*(\d+)px/);
+    const gapPx = gapMatch ? Number(gapMatch[1]) : 0;
+    const minWMatch = posBlock.match(/min-width\s*:\s*(\d+)px/);
+    const explicitMinW = minWMatch ? Number(minWMatch[1]) : 0;
+    const rowPadPx = 32; // px-4 left+right
+    const effectiveMinW = Math.max(
+      trackMins.reduce((a, b) => a + b, 0) + gapPx * (trackMins.length - 1) + rowPadPx,
+      explicitMinW,
+    );
+    expect(effectiveMinW).toBeLessThanOrEqual(DEFAULT_NET_BUDGET_PX);
+
+    const srcRoot: string = fileURLToPath(new URL("../", import.meta.url));
+    const walk = (dir: string, out: string[] = []): string[] => {
+      for (const entry of readdirSync(dir, { withFileTypes: true })) {
+        const full: string = join(dir, entry.name);
+        if (entry.isDirectory()) {
+          if (entry.name !== "__tests__") walk(full, out);
+        } else if (entry.name.endsWith(".tsx")) {
+          out.push(full);
+        }
+      }
+      return out;
+    };
+    for (const file of walk(srcRoot)) {
+      const text: string = readFileSync(file, "utf-8");
+      for (const m of text.matchAll(/minWidth=\{(\d+)\}/g)) {
+        expect(Number(m[1]), `${relative(srcRoot, file)} DataTable minWidth exceeds 1280px budget`).toBeLessThanOrEqual(
+          DEFAULT_NET_BUDGET_PX,
+        );
+      }
+    }
+  });
+
+  it("static_close_reason_rust_to_ui_sync_gate: all Rust close_reason emitters are canonical short keys mapped in REASON_LABEL", () => {
+    const repoRoot: string = fileURLToPath(new URL("../../", import.meta.url));
+    const smRs: string = readFileSync(
+      join(repoRoot, "src-tauri/src/strategy/rotation/state_machine.rs"),
+      "utf-8",
+    );
+    const prodSm = smRs.split("#[cfg(test)]")[0];
+    const emitted = new Set<string>();
+    for (const m of prodSm.matchAll(
+      /(?:StartClose|RecordCycle)\s*\{[\s\S]*?reason\s*:\s*"([^"]+)"\.into\(\)/g,
+    )) {
+      emitted.add(m[1]);
+    }
+    expect(emitted.size).toBeGreaterThanOrEqual(7);
+    for (const key of emitted) {
+      expect(key, `rotation state_machine emitted non-canonical close_reason: ${key}`).toMatch(
+        /^[a-z0-9_]+$/,
+      );
+      expect(
+        REASON_LABEL[key],
+        `REASON_LABEL missing rotation close_reason key: ${key}`,
+      ).toBeTruthy();
+    }
+
+    const spreadFiles = [
+      "src-tauri/src/strategy/spread/engine.rs",
+      "src-tauri/src/strategy/spread/auto_pool.rs",
+      "src-tauri/src/strategy/rescue/mod.rs",
+      "src-tauri/src/strategy/runtime/mod.rs",
+    ];
+    for (const rel of spreadFiles) {
+      const src: string = readFileSync(join(repoRoot, rel), "utf-8").split("#[cfg(test)]")[0];
+      for (const m of src.matchAll(
+        /"(signal_close|signal_close_partial|auto_flat_reconcile|external_flat|orphan_flatten|manual_strategy_close)"/g,
+      )) {
+        expect(REASON_LABEL[m[1]], `REASON_LABEL missing key ${m[1]} from ${rel}`).toBeTruthy();
+      }
+    }
+  });
 });

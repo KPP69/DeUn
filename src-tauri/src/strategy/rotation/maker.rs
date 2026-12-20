@@ -30,7 +30,14 @@ pub const TOPUP_MIN_FRACTION: f64 = 0.02;
 #[derive(Debug, Clone)]
 pub enum TwoLegOutcome {
     /// Both legs filled cleanly and are hedged.
-    Hedged { filled_qty: f64, avg_px: f64 },
+    Hedged {
+        filled_qty: f64,
+        avg_px: f64,
+        /// Actual average fill price for `leg_a` when reported by the exchange.
+        avg_px_a: Option<f64>,
+        /// Actual average fill price for `leg_b` when reported by the exchange.
+        avg_px_b: Option<f64>,
+    },
     /// Neither leg filled (or clean zero-fill timeout).
     NoFill { reason: String },
     /// One leg filled and was rolled back flat via `ORPHAN_SLIPPAGE_STEPS`.
@@ -213,12 +220,12 @@ pub async fn execute_two_leg_with_cancel(
     );
 
     let maker_pair = match role {
-        MakerFeeRole::LegA => Some((leg_a, leg_b)),
-        MakerFeeRole::LegB => Some((leg_b, leg_a)),
+        MakerFeeRole::LegA => Some((leg_a, leg_b, true)),
+        MakerFeeRole::LegB => Some((leg_b, leg_a, false)),
         MakerFeeRole::None | MakerFeeRole::AutoLowFee => None,
     };
 
-    if let Some((maker_leg, taker_leg)) = maker_pair {
+    if let Some((maker_leg, taker_leg, maker_is_a)) = maker_pair {
         let supports_post_only = crate::venues::by_id(&maker_leg.exchange_id)
             .map(|v| v.capabilities().post_only_orders)
             .unwrap_or(false);
@@ -227,6 +234,7 @@ pub async fn execute_two_leg_with_cancel(
                 exec,
                 maker_leg,
                 taker_leg,
+                maker_is_a,
                 quantity,
                 maker_timeout_sec,
                 origin,
@@ -239,10 +247,12 @@ pub async fn execute_two_leg_with_cancel(
     execute_dual_ioc(exec, leg_a, leg_b, quantity, order_slippage_bps, origin).await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn execute_maker_then_taker(
     exec: &ExecDeps,
     maker_leg: &LegExecSpec,
     taker_leg: &LegExecSpec,
+    maker_is_a: bool,
     quantity: f64,
     maker_timeout_sec: f64,
     origin: &str,
@@ -405,15 +415,26 @@ async fn execute_maker_then_taker(
 
     let filled_taker = hedge_res.as_ref().map(|o| o.filled_quantity).unwrap_or(0.0);
     if filled_taker > 0.0 && (filled_maker - filled_taker).abs() / filled_maker <= 0.02 {
-        let avg_m = maker_order.average_fill_price.unwrap_or(maker_leg.mark_px);
-        let avg_t = hedge_res
+        let avg_m_opt = maker_order
+            .average_fill_price
+            .filter(|p| p.is_finite() && *p > 0.0);
+        let avg_t_opt = hedge_res
             .as_ref()
             .ok()
             .and_then(|o| o.average_fill_price)
-            .unwrap_or(taker_leg.mark_px);
+            .filter(|p| p.is_finite() && *p > 0.0);
+        let avg_m = avg_m_opt.unwrap_or(maker_leg.mark_px);
+        let avg_t = avg_t_opt.unwrap_or(taker_leg.mark_px);
+        let (avg_px_a, avg_px_b) = if maker_is_a {
+            (avg_m_opt, avg_t_opt)
+        } else {
+            (avg_t_opt, avg_m_opt)
+        };
         return TwoLegOutcome::Hedged {
             filled_qty: filled_maker.min(filled_taker),
             avg_px: (avg_m + avg_t) * 0.5,
+            avg_px_a,
+            avg_px_b,
         };
     }
 
@@ -588,19 +609,23 @@ async fn execute_dual_ioc(
     let max_fill = filled_a.max(filled_b);
     let diff = (filled_a - filled_b).abs();
     if filled_a > 0.0 && filled_b > 0.0 && diff / max_fill <= 0.02 {
-        let avg_a = res_a
+        let avg_a_opt = res_a
             .as_ref()
             .ok()
             .and_then(|o| o.average_fill_price)
-            .unwrap_or(leg_a.mark_px);
-        let avg_b = res_b
+            .filter(|p| p.is_finite() && *p > 0.0);
+        let avg_b_opt = res_b
             .as_ref()
             .ok()
             .and_then(|o| o.average_fill_price)
-            .unwrap_or(leg_b.mark_px);
+            .filter(|p| p.is_finite() && *p > 0.0);
+        let avg_a = avg_a_opt.unwrap_or(leg_a.mark_px);
+        let avg_b = avg_b_opt.unwrap_or(leg_b.mark_px);
         return TwoLegOutcome::Hedged {
             filled_qty: filled_a.min(filled_b),
             avg_px: (avg_a + avg_b) * 0.5,
+            avg_px_a: avg_a_opt,
+            avg_px_b: avg_b_opt,
         };
     }
 
@@ -730,6 +755,8 @@ where
                 TwoLegOutcome::Hedged {
                     filled_qty: hedged_qty,
                     avg_px,
+                    avg_px_a: None,
+                    avg_px_b: None,
                 }
             }
         }
@@ -835,7 +862,7 @@ mod tests {
         .await;
 
         match outcome {
-            TwoLegOutcome::Hedged { filled_qty, avg_px } => {
+            TwoLegOutcome::Hedged { filled_qty, avg_px, .. } => {
                 assert!((filled_qty - 0.6).abs() < 1e-9);
                 assert!((avg_px - 100.0).abs() < 1e-9);
             }
