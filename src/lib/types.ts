@@ -288,7 +288,7 @@ export const DEFAULT_PARAMS: SpreadParams = {
 
 export const PARAM_KEYS = Object.keys(DEFAULT_PARAMS) as (keyof SpreadParams)[];
 
-export type MakerLegMode = "AutoLowFee" | "LegA" | "LegB" | "None";
+export type MakerLegMode = "AutoLowFee" | "LegA" | "LegB" | "BothMaker" | "None";
 
 export type RotationParams = {
   marginPerLegUsd: number;
@@ -395,6 +395,14 @@ export type RotationSignalRow = {
   depthCostBps: number | null;
   volume24hUsd: number | null;
   makerLegLabel: string;
+  recvNextFundingMs?: number | null;
+  payNextFundingMs?: number | null;
+  elasticTpBps?: number;
+  autoHoldMin?: number;
+  autoHoldMax?: number;
+  autoMakerTimeoutSec?: number;
+  volumeScore?: number;
+  fundingScore?: number;
 };
 
 export type RotationSignalReport = {

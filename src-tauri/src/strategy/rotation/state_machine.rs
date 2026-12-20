@@ -9,6 +9,8 @@
 //! - Venue trading-bound errors (e.g. Arcus price band) transition to `Paused` for
 //!   `ARCUS_BOUND_PAUSE_MINUTES` (`30` min) rather than spinning in a hot retry loop.
 
+use std::collections::HashMap;
+
 use serde::{Deserialize, Serialize};
 
 use crate::strategy::funding::DirectionChoice;
@@ -27,6 +29,24 @@ pub const TRADING_BOUND_PAUSE_MINUTES: i64 = 30;
 /// Window before the next funding settlement during which non-urgent closes are deferred
 /// while the held position has positive carry (`5` minutes).
 pub const SETTLEMENT_DEFER_WINDOW_MS: i64 = 5 * 60_000;
+
+/// Severe negative gross APR threshold (%) that escalates funding-flip exit to `urgent = true`.
+pub const SEVERE_NEGATIVE_APR_PCT: f64 = -20.0;
+
+/// Maximum soft-extension duration (seconds) past `max_hold` when carry is still positive
+/// and real net PnL is negative (`60` minutes).
+pub const MAX_HOLD_SOFT_EXTEND_SEC: i64 = 3600;
+
+/// Base per-symbol backoff duration (ms) after a stop-bleed/corridor loss (`15` minutes).
+pub const SYMBOL_BACKOFF_BASE_MS: i64 = 15 * 60_000;
+
+/// Per-symbol exponential backoff state (`15m -> 30m -> 60m -> 120m`).
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SymbolCooldown {
+    pub consecutive_stops: u32,
+    pub blocked_until_ms: i64,
+}
 
 /// 7-state lifecycle for one rotation strategy instance.
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -100,6 +120,9 @@ pub struct RotationState {
     /// kept separate from human-readable `last_reason` so multi-tick Closing preserves both.
     #[serde(default)]
     pub close_reason: Option<String>,
+    /// Per-symbol exponential backoff after stop-bleed/corridor exits (15m -> 30m -> 60m -> 120m).
+    #[serde(default)]
+    pub symbol_cooldowns: HashMap<String, SymbolCooldown>,
 }
 
 /// Settled accounting totals for manually closing a rotation strategy, preserving
@@ -116,6 +139,14 @@ pub struct SettledRotationManualClose {
 }
 
 impl RotationState {
+    /// True if `symbol` is currently in exponential backoff cooldown at `now_ms`.
+    pub fn is_symbol_cooled_down(&self, symbol: &str, now_ms: i64) -> bool {
+        let key = symbol.to_uppercase();
+        self.symbol_cooldowns
+            .get(&key)
+            .is_some_and(|c| c.blocked_until_ms > now_ms)
+    }
+
     pub fn settle_manual_close(
         state: Option<&Self>,
         fallback_notional: f64,
@@ -181,6 +212,10 @@ pub struct ObservedLegs {
     pub est_round_trip_cost_usd: f64,
     /// Accrued funding PnL (USD) accumulated during the current holding cycle.
     pub accrued_funding_usd: f64,
+    /// Optional Ω fee-elastic early profit-taking threshold in bps (`G_target(C_rt)`).
+    /// When `Some`, triggers non-urgent `omega_elastic_tp` once `held_sec >= 120` and
+    /// `(unrealized_pnl_usd + accrued_funding_usd) / notional * 10_000 >= elastic_tp_bps`.
+    pub elastic_tp_bps: Option<f64>,
 }
 
 impl ObservedLegs {
@@ -517,18 +552,27 @@ pub fn step(
                 }
             }
 
-            // 3. Funding reversal fast-exit (bypasses min_hold_sec).
-            if current_gross_apr_pct.is_some_and(|g| g < 0.0) {
-                next.phase = RotationPhase::Closing;
-                next.close_urgent = false;
-                next.wait_started_ms = Some(now_ms);
-                next.last_reason = Some("实时费率差反转倒贴，提前平仓避险".to_string());
-                next.close_reason = Some("negative_funding".into());
-                cmds.push(RotationCommand::StartClose {
-                    reason: "negative_funding".into(),
-                    urgent: false,
-                });
-                return (next, cmds);
+            // 3. Two-zone funding reversal stop-bleed (bypasses min_hold_sec):
+            //    - Severe bleed (gross APR < -20%): urgent immediate exit (`StopBleedUrgent`).
+            //    - Mild flip (-20% <= gross APR < 0%): non-urgent basis-reversion exit (`BasisReversionExit`).
+            if let Some(g) = current_gross_apr_pct {
+                if g < 0.0 {
+                    let urgent = g < SEVERE_NEGATIVE_APR_PCT;
+                    next.phase = RotationPhase::Closing;
+                    next.close_urgent = urgent;
+                    next.wait_started_ms = Some(now_ms);
+                    next.last_reason = Some(if urgent {
+                        format!("实时费率差严重倒贴 ({g:.1}%)，紧急平仓止血")
+                    } else {
+                        "实时费率差反转倒贴，提前平仓避险".to_string()
+                    });
+                    next.close_reason = Some("negative_funding".into());
+                    cmds.push(RotationCommand::StartClose {
+                        reason: "negative_funding".into(),
+                        urgent,
+                    });
+                    return (next, cmds);
+                }
             }
 
             // 4. Settlement-aware defer for positive carry within 5m of next funding settlement.
@@ -570,6 +614,32 @@ pub fn step(
                 return (next, cmds);
             }
 
+            // 6b. Ω fee-elastic early profit-taking (`G_target(C_rt) = C_rt + 0.80 + 0.14 * C_rt`).
+            if let Some(target_bps) = legs.elastic_tp_bps {
+                if target_bps.is_finite()
+                    && held_sec >= TAKE_PROFIT_MIN_HOLD_SEC
+                    && notional > 0.0
+                {
+                    let gross_gain_bps =
+                        ((legs.unrealized_pnl_usd + legs.accrued_funding_usd) / notional) * 10_000.0;
+                    if gross_gain_bps >= target_bps && real_net_pnl >= 0.0 {
+                        next.phase = RotationPhase::Closing;
+                        next.close_urgent = false;
+                        next.wait_started_ms = Some(now_ms);
+                        next.last_reason = Some(format!(
+                            "触发 Ω 弹性止盈 (综合收益 {:.2} bps >= {:.2} bps)",
+                            gross_gain_bps, target_bps
+                        ));
+                        next.close_reason = Some("omega_elastic_tp".into());
+                        cmds.push(RotationCommand::StartClose {
+                            reason: "omega_elastic_tp".into(),
+                            urgent: false,
+                        });
+                        return (next, cmds);
+                    }
+                }
+            }
+
             // 7. Min hold elapsed + funding degraded or migration-justified candidate (breakeven gated).
             if held_sec >= min_hold_sec {
                 let apr_dropped = current_net_apr_pct
@@ -600,8 +670,20 @@ pub fn step(
                 }
             }
 
-            // 8. Max hold hard cap exit.
+            // 8. Max hold exit with bounded soft-extension (up to 60m) when carry is still
+            //    positive and breakeven_net_pnl < 0 (protecting the `至少不亏` floor inside safe corridor).
             if held_sec >= max_hold_sec {
+                let breakeven_net_pnl = legs.unrealized_pnl_usd + legs.accrued_funding_usd
+                    - legs.est_round_trip_cost_usd;
+                let can_soft_extend = held_sec < max_hold_sec + MAX_HOLD_SOFT_EXTEND_SEC
+                    && current_gross_apr_pct.is_some_and(|g| g > 0.0)
+                    && breakeven_net_pnl < 0.0;
+                if can_soft_extend {
+                    if params.protect_orders {
+                        cmds.push(RotationCommand::SyncProtect);
+                    }
+                    return (next, cmds);
+                }
                 next.phase = RotationPhase::Closing;
                 next.close_urgent = false;
                 next.wait_started_ms = Some(now_ms);
@@ -623,6 +705,21 @@ pub fn step(
 
         RotationEvent::CloseCompleted { now_ms, reason } => {
             if next.phase == RotationPhase::Closing {
+                if let Some(sym) = next.active_symbol.clone() {
+                    let key = sym.to_uppercase();
+                    if matches!(reason.as_str(), "negative_funding" | "corridor_breach") {
+                        let entry = next.symbol_cooldowns.entry(key).or_default();
+                        entry.consecutive_stops = entry.consecutive_stops.saturating_add(1);
+                        let shift = entry.consecutive_stops.saturating_sub(1).min(3);
+                        let backoff_ms = SYMBOL_BACKOFF_BASE_MS.saturating_mul(1i64 << shift);
+                        entry.blocked_until_ms = now_ms.saturating_add(backoff_ms);
+                    } else if matches!(
+                        reason.as_str(),
+                        "omega_elastic_tp" | "take_profit" | "breakeven_decay" | "migration_switch"
+                    ) {
+                        next.symbol_cooldowns.remove(&key);
+                    }
+                }
                 next.phase = RotationPhase::Cooldown;
                 next.active_symbol = None;
                 next.leg_a_symbol = None;
@@ -696,6 +793,7 @@ mod tests {
             closed_tranche_fee_usd: 0.0,
             closed_tranche_pnl_usd: 0.0,
             close_reason: None,
+            symbol_cooldowns: HashMap::new(),
         }
     }
 
@@ -707,6 +805,7 @@ mod tests {
             mark_px,
             est_round_trip_cost_usd: 0.0,
             accrued_funding_usd: 0.0,
+            elastic_tp_bps: None,
         }
     }
 
@@ -771,6 +870,7 @@ mod tests {
                     mark_px: 100_100.0,
                     accrued_funding_usd: 0.0,
                     est_round_trip_cost_usd: 1.0,
+                    elastic_tp_bps: None,
                 },
                 step_a: 0.001,
                 step_b: 0.001,
@@ -827,6 +927,7 @@ mod tests {
                     mark_px: 3000.0,
                     accrued_funding_usd: 0.0,
                     est_round_trip_cost_usd: 1.0,
+                    elastic_tp_bps: None,
                 },
                 step_a: 0.001,
                 step_b: 0.001,
@@ -1398,6 +1499,7 @@ mod tests {
                     mark_px: 5_000.0, // breaches corridor
                     accrued_funding_usd: 0.0,
                     est_round_trip_cost_usd: 0.0,
+                    elastic_tp_bps: None,
                 },
                 step_a: 0.001,
                 step_b: 0.001,
@@ -1431,6 +1533,7 @@ mod tests {
                     mark_px: 5_000.0,
                     accrued_funding_usd: 0.0,
                     est_round_trip_cost_usd: 0.0,
+                    elastic_tp_bps: None,
                 },
                 step_a: 0.001,
                 step_b: 0.001,
@@ -1635,6 +1738,7 @@ mod tests {
             mark_px: 5_000.0,
             accrued_funding_usd: 0.0,
                     est_round_trip_cost_usd: 3.0,
+            elastic_tp_bps: None,
         };
 
         // held_sec == 119 (< TAKE_PROFIT_MIN_HOLD_SEC = 120) -> does NOT trigger.
@@ -1906,6 +2010,7 @@ mod tests {
                     mark_px: 5_000.0,
                     est_round_trip_cost_usd: 12.0,
                     accrued_funding_usd: 0.0,
+                    elastic_tp_bps: None,
                 },
                 step_a: 0.001,
                 step_b: 0.001,
@@ -1931,6 +2036,7 @@ mod tests {
                     mark_px: 5_000.0,
                     est_round_trip_cost_usd: 12.0,
                     accrued_funding_usd: 7.0,
+                    elastic_tp_bps: None,
                 },
                 step_a: 0.001,
                 step_b: 0.001,
@@ -2260,6 +2366,7 @@ mod tests {
                                 mark_px: 100_000.0,
                                 accrued_funding_usd: 0.0,
                     est_round_trip_cost_usd: 1.0,
+                                elastic_tp_bps: None,
                             },
                             step_a: 0.001,
                 step_b: 0.001,
@@ -2281,6 +2388,7 @@ mod tests {
                                 mark_px: 100_000.0,
                                 accrued_funding_usd: 0.0,
                     est_round_trip_cost_usd: 1.0,
+                                elastic_tp_bps: None,
                             },
                             step_a: 0.001,
                 step_b: 0.001,
@@ -2381,5 +2489,122 @@ mod tests {
         assert!((settled.price_pnl_usd - 20.0).abs() < 1e-9);
         assert!((settled.accrued_funding_usd - 4.5).abs() < 1e-9);
         assert!((settled.net_pnl_usd - (20.0 + 4.5 - 1.2)).abs() < 1e-9);
+    }
+
+    #[test]
+    fn omega_two_zone_stop_bleed_and_exponential_backoff() {
+        let params = RotationParams::default();
+        let mut holding = populated_state(RotationPhase::Holding);
+        holding.opened_at_ms = Some(10_000);
+        let now = 70_000;
+
+        // Severe negative gross APR (-25%) -> urgent: true
+        let (s_sev, c_sev) = step(
+            &holding,
+            RotationEvent::HoldingTick {
+                now_ms: now,
+                legs: hedged_legs(3_000.0),
+                step_a: 0.001,
+                step_b: 0.001,
+                corridor: None,
+                current_gross_apr_pct: Some(-25.0),
+                current_net_apr_pct: Some(-30.0),
+                next_funding_time_ms: None,
+                switch_migration_justified: false,
+            },
+            &params,
+        );
+        assert_eq!(s_sev.phase, RotationPhase::Closing);
+        assert!(s_sev.close_urgent);
+        assert!(matches!(
+            &c_sev[0],
+            RotationCommand::StartClose { reason, urgent: true } if reason == "negative_funding"
+        ));
+
+        // CloseCompleted records 15m backoff -> 30m on 2nd consecutive stop
+        let (s_cd1, _) = step(
+            &s_sev,
+            RotationEvent::CloseCompleted {
+                now_ms: now + 1_000,
+                reason: "negative_funding".into(),
+            },
+            &params,
+        );
+        assert!(s_cd1.is_symbol_cooled_down("ETH", now + 1_000 + 10 * 60_000));
+        assert!(!s_cd1.is_symbol_cooled_down("ETH", now + 1_000 + 15 * 60_000));
+
+        // Second consecutive stop doubles to 30m
+        let mut s_closing2 = s_cd1.clone();
+        s_closing2.phase = RotationPhase::Closing;
+        s_closing2.active_symbol = Some("ETH".into());
+        let (s_cd2, _) = step(
+            &s_closing2,
+            RotationEvent::CloseCompleted {
+                now_ms: now + 2_000,
+                reason: "negative_funding".into(),
+            },
+            &params,
+        );
+        assert!(s_cd2.is_symbol_cooled_down("ETH", now + 2_000 + 25 * 60_000));
+        assert!(!s_cd2.is_symbol_cooled_down("ETH", now + 2_000 + 30 * 60_000));
+    }
+
+    #[test]
+    fn omega_elastic_tp_and_soft_extension_at_max_hold() {
+        let params = RotationParams {
+            hold_minutes: 60.0,
+            hold_minutes_max: 120.0,
+            take_profit_min_usd: 0.0,
+            ..Default::default()
+        };
+        let mut holding = populated_state(RotationPhase::Holding);
+        holding.opened_at_ms = Some(10_000);
+
+        // 1. Elastic TP triggers when held >= 120s and gross gain >= elastic_tp_bps & real_net_pnl >= 0
+        let mut legs_tp = hedged_legs(3_000.0); // notional = 3000
+        legs_tp.est_round_trip_cost_usd = 1.5; // 5 bps
+        legs_tp.unrealized_pnl_usd = 3.0;      // 10 bps
+        legs_tp.elastic_tp_bps = Some(6.5);
+        let (s_tp, c_tp) = step(
+            &holding,
+            RotationEvent::HoldingTick {
+                now_ms: 10_000 + TAKE_PROFIT_MIN_HOLD_SEC * 1_000,
+                legs: legs_tp,
+                step_a: 0.001,
+                step_b: 0.001,
+                corridor: None,
+                current_gross_apr_pct: Some(50.0),
+                current_net_apr_pct: Some(40.0),
+                next_funding_time_ms: None,
+                switch_migration_justified: false,
+            },
+            &params,
+        );
+        assert_eq!(s_tp.phase, RotationPhase::Closing);
+        assert!(matches!(
+            &c_tp[0],
+            RotationCommand::StartClose { reason, urgent: false } if reason == "omega_elastic_tp"
+        ));
+
+        // 2. Bounded soft-extension past max_hold when carry > 0 and real_net_pnl < 0
+        let mut legs_loss = hedged_legs(3_000.0);
+        legs_loss.est_round_trip_cost_usd = 5.0;
+        legs_loss.unrealized_pnl_usd = 0.0; // real_net_pnl < 0
+        let (s_ext, _) = step(
+            &holding,
+            RotationEvent::HoldingTick {
+                now_ms: 10_000 + 130 * 60_000, // 10m past max_hold (< 60m soft-extend cap)
+                legs: legs_loss,
+                step_a: 0.001,
+                step_b: 0.001,
+                corridor: None,
+                current_gross_apr_pct: Some(30.0),
+                current_net_apr_pct: Some(10.0),
+                next_funding_time_ms: None,
+                switch_migration_justified: false,
+            },
+            &params,
+        );
+        assert_eq!(s_ext.phase, RotationPhase::Holding);
     }
 }

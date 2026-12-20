@@ -215,6 +215,7 @@ fn entry_leg_fee_rates(
         MakerLegMode::None => (taker_a, taker_b),
         MakerLegMode::LegA => (maker_a, taker_b),
         MakerLegMode::LegB => (taker_a, maker_b),
+        MakerLegMode::BothMaker => (maker_a, maker_b),
         MakerLegMode::AutoLowFee => {
             if maker_a + taker_b <= taker_a + maker_b {
                 (maker_a, taker_b)
@@ -393,6 +394,7 @@ async fn fetch_authoritative_observed_legs_detailed(
             mark_px,
             est_round_trip_cost_usd: base.est_round_trip_cost_usd,
             accrued_funding_usd: base.accrued_funding_usd,
+            elastic_tp_bps: None,
         },
         upnl_a,
         upnl_b,
@@ -505,10 +507,16 @@ pub async fn tick_rotation_strategy(
     update_stats_phase(deps, &inst.id, &state, ts);
 
     match state.phase {
-        RotationPhase::Paused | RotationPhase::Cooldown => {
+        RotationPhase::Paused => {
             deps.exec
                 .streams
-                .release_all_for(&format!("strategy:{}", inst.id), "轮换暂停/冷却");
+                .release_all_for(&format!("strategy:{}", inst.id), "轮换暂停保护");
+            persist_and_cache(deps, cache, inst, &state, ts).await;
+        }
+
+        RotationPhase::Cooldown => {
+            // Warm Cooldown: keep active Top-K WS orderbooks subscribed so post-cooldown
+            // entry never hits a cold/stale basis window or depth gate.
             persist_and_cache(deps, cache, inst, &state, ts).await;
         }
 
@@ -554,7 +562,11 @@ pub async fn tick_rotation_strategy(
                 deps.exec.streams.replace_wanted_for(&owner, wanted_keys);
             }
 
-            let Some(best) = report.rows.iter().find(|r| r.tradable) else {
+            let Some(best) = report
+                .rows
+                .iter()
+                .find(|r| r.tradable && !state.is_symbol_cooled_down(&r.symbol, ts))
+            else {
                 state.wait_started_ms = None;
                 lock_recover(&cache.wait_candidates).remove(&inst.id);
                 update_stats_note(deps, &inst.id, "暂无满足门槛的可交易标的", ts);
@@ -980,6 +992,7 @@ pub async fn tick_rotation_strategy(
                 let notional_usd = position_notional_usd(legs.qty_a, legs.qty_b, legs.mark_px);
                 accrue_hourly_funding(&mut state, ts, notional_usd, legs.mark_px, cur_row);
                 legs.accrued_funding_usd = state.accrued_funding_usd;
+                legs.elastic_tp_bps = cur_row.map(|r| r.elastic_tp_bps);
                 lock_recover(&cache.last_non_flat_pnl).insert(
                     inst.id.clone(),
                     (legs.unrealized_pnl_usd, legs.est_round_trip_cost_usd),
@@ -1014,7 +1027,9 @@ pub async fn tick_rotation_strategy(
                     corridor,
                     current_gross_apr_pct,
                     current_net_apr_pct,
-                    next_funding_time_ms,
+                    next_funding_time_ms: cur_row
+                        .and_then(|r| r.recv_next_funding_ms)
+                        .or(next_funding_time_ms),
                     switch_migration_justified,
                 },
                 &params,
@@ -1459,9 +1474,10 @@ fn fallback_round_trip_fee_bps(
         MakerLegMode::None => taker_a + taker_b,
         MakerLegMode::LegA => maker_a + taker_b,
         MakerLegMode::LegB => taker_a + maker_b,
+        MakerLegMode::BothMaker => maker_a + maker_b,
         MakerLegMode::AutoLowFee => (maker_a + taker_b).min(taker_a + maker_b),
     };
-    (2.0 * one_way * 10_000.0).max(0.0)
+    2.0 * one_way * 10_000.0
 }
 
 fn compute_est_round_trip_cost_usd(
@@ -1472,8 +1488,7 @@ fn compute_est_round_trip_cost_usd(
     depth_cost_bps: Option<f64>,
 ) -> f64 {
     let notional = position_notional_usd(qty_a, qty_b, mark_px);
-    let total_bps =
-        round_trip_fee_bps.max(0.0) + depth_cost_bps.unwrap_or(0.0).max(0.0);
+    let total_bps = round_trip_fee_bps + depth_cost_bps.unwrap_or(0.0).max(0.0);
     notional * (total_bps / 10_000.0)
 }
 
@@ -1493,25 +1508,19 @@ fn accrue_hourly_funding(
     cur_row: Option<&RotationSignalRow>,
 ) {
     let cur_bucket = ts / 3_600_000;
-    let Some(last_bucket) = state.last_funding_bucket else {
+    let Some(last_ts) = state.last_funding_ts_ms else {
         state.last_funding_bucket = Some(cur_bucket);
         state.last_funding_ts_ms = Some(ts);
         return;
     };
-    // Strictly monotonic per-hour bucket: never accrue twice in the same hour
-    // even if `next_funding_time_ms` transiently flips between None and Some.
-    if cur_bucket <= last_bucket {
+    // Strictly monotonic continuous tick-delta accrual: tracks real-time continuously
+    // changing funding rates on every tick without waiting for an integer UTC hour bucket.
+    if ts <= last_ts {
         return;
     }
     if let Some(row) = cur_row {
         if mark_px.is_finite() && mark_px > 0.0 && notional_usd.is_finite() && notional_usd > 0.0 {
-            let hours = match state.last_funding_ts_ms {
-                Some(last_ts) if ts > last_ts => {
-                    ((ts - last_ts) as f64 / 3_600_000.0).clamp(0.0, 24.0)
-                }
-                Some(_) => 0.0,
-                None => (cur_bucket - last_bucket).clamp(1, 24) as f64,
-            };
+            let hours = ((ts - last_ts) as f64 / 3_600_000.0).clamp(0.0, 24.0);
             let sign = if direction_matches(state.direction, &row.direction) {
                 1.0
             } else {
@@ -1786,6 +1795,7 @@ fn observe_legs(
         mark_px,
         est_round_trip_cost_usd,
         accrued_funding_usd,
+        elastic_tp_bps: None,
     }
 }
 
@@ -3543,6 +3553,7 @@ mod tests {
             closed_tranche_fee_usd: 0.0,
             closed_tranche_pnl_usd: 0.0,
             close_reason: None,
+            symbol_cooldowns: std::collections::HashMap::new(),
         }
     }
 
@@ -3841,6 +3852,14 @@ mod tests {
             depth_cost_bps: Some(2.0),
             volume_24h_usd: Some(1_000_000.0),
             maker_leg_label: "自动低费腿".into(),
+            recv_next_funding_ms: None,
+            pay_next_funding_ms: None,
+            elastic_tp_bps: 0.0,
+            auto_hold_min: 60.0,
+            auto_hold_max: 120.0,
+            auto_maker_timeout_sec: 60.0,
+            volume_score: 0.5,
+            funding_score: 0.5,
         }
     }
 
@@ -3899,18 +3918,18 @@ mod tests {
         assert_eq!(st.last_funding_ts_ms, Some(hour0));
         assert!((st.accrued_funding_usd - 0.0).abs() < 1e-9);
 
-        // Repeated tick in the same hour bucket is a strict no-op.
+        // Mid-hour tick (+30m) continuously accrues half-hour funding: +1.0 USD.
         accrue_hourly_funding(&mut st, hour0 + 1_800_000, 10_000.0, 100.0, Some(&row_pos));
-        assert!((st.accrued_funding_usd - 0.0).abs() < 1e-9);
+        assert!((st.accrued_funding_usd - 1.0).abs() < 1e-9);
 
-        // Next hour bucket (+1h exact): +10_000 * (2 / 10_000) * 1.0 = +2.0 USD.
+        // Next hour bucket (+1h exact): total +10_000 * (2 / 10_000) * 1.0 = +2.0 USD.
         accrue_hourly_funding(&mut st, hour0 + 3_600_000, 10_000.0, 100.0, Some(&row_pos));
         assert_eq!(st.last_funding_bucket, Some(101));
         assert_eq!(st.last_funding_ts_ms, Some(hour0 + 3_600_000));
         assert!((st.accrued_funding_usd - 2.0).abs() < 1e-9);
 
-        // Same bucket 101 again -> idempotent.
-        accrue_hourly_funding(&mut st, hour0 + 3_700_000, 10_000.0, 100.0, Some(&row_pos));
+        // Non-increasing timestamp -> strict no-op (monotonic idempotency).
+        accrue_hourly_funding(&mut st, hour0 + 3_600_000, 10_000.0, 100.0, Some(&row_pos));
         assert!((st.accrued_funding_usd - 2.0).abs() < 1e-9);
 
         // Opposite direction in bucket 103 (+2h exact): -10_000 * (3 / 10_000) * 2.0 = -6.0 USD => net -4.0 USD.
@@ -4330,6 +4349,14 @@ mod tests {
                 depth_cost_bps: None,
                 volume_24h_usd: None,
                 maker_leg_label: "A".to_string(),
+                recv_next_funding_ms: None,
+                pay_next_funding_ms: None,
+                elastic_tp_bps: 0.0,
+                auto_hold_min: 60.0,
+                auto_hold_max: 120.0,
+                auto_maker_timeout_sec: 60.0,
+                volume_score: 0.5,
+                funding_score: 0.5,
             }
         };
         let rows = vec![
@@ -4445,6 +4472,7 @@ mod tests {
             unrealized_pnl_usd: 0.0,
             est_round_trip_cost_usd: 0.0,
             accrued_funding_usd: 0.0,
+            elastic_tp_bps: None,
         };
         promote_reconciled_to_holding(&mut st, &legs, 5_000);
         assert_eq!(st.phase, RotationPhase::Holding);
@@ -4469,6 +4497,7 @@ mod tests {
             unrealized_pnl_usd: 0.0,
             est_round_trip_cost_usd: 0.0,
             accrued_funding_usd: 0.0,
+            elastic_tp_bps: None,
         };
 
         // 1. Some(0.0) anchor_px/target_qty and stale flipped direction must be overwritten.
@@ -4677,6 +4706,7 @@ mod tests {
             unrealized_pnl_usd: 0.0,
             est_round_trip_cost_usd: 0.0,
             accrued_funding_usd: 0.0,
+            elastic_tp_bps: None,
         };
         assert!(flat_legs.both_flat(0.001, 0.001) && st.opened_at_ms.is_none());
 
@@ -4918,6 +4948,14 @@ mod tests {
             depth_cost_bps: Some(1.0),
             volume_24h_usd: None,
             maker_leg_label: "A 腿 Maker".into(),
+            recv_next_funding_ms: None,
+            pay_next_funding_ms: None,
+            elastic_tp_bps: 0.0,
+            auto_hold_min: 60.0,
+            auto_hold_max: 120.0,
+            auto_maker_timeout_sec: 60.0,
+            volume_score: 0.5,
+            funding_score: 0.5,
         };
 
         accrue_final_funding_on_close(&mut st, close_ms, 10_000.0, 100_000.0, Some(&row));
@@ -5058,6 +5096,7 @@ mod tests {
                     unrealized_pnl_usd: 0.0,
                     est_round_trip_cost_usd: 0.0,
                     accrued_funding_usd: 4.5,
+                    elastic_tp_bps: None,
                 },
                 step_a: 0.001,
                 step_b: 0.001,

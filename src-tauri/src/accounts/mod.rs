@@ -111,9 +111,14 @@ pub fn validate_credentials(
     v.validate_credentials(creds)
 }
 
-fn validate_fee_pct(value: f64, field_label: &str) -> Result<f64, String> {
-    if !value.is_finite() || value < 0.0 || value > 10.0 {
-        return Err(format!("{field_label} 必须在 0% 到 10% 之间"));
+fn validate_fee_pct(value: f64, field_label: &str, allow_rebate: bool) -> Result<f64, String> {
+    let min_pct = if allow_rebate { -0.5 } else { 0.0 };
+    if !value.is_finite() || value < min_pct || value > 10.0 {
+        return Err(if allow_rebate {
+            format!("{field_label} 必须在 -0.5% 到 10% 之间")
+        } else {
+            format!("{field_label} 必须在 0% 到 10% 之间")
+        });
     }
     Ok(value)
 }
@@ -198,8 +203,8 @@ pub fn create_account(
 ) -> Result<AccountView, String> {
     let mut creds_guard = ZeroizeValueGuard::from_map(credentials);
     let label = validate_label(label)?;
-    let maker_fee_pct = validate_fee_pct(maker_fee_pct.unwrap_or(0.0), "Maker 费率")?;
-    let taker_fee_pct = validate_fee_pct(taker_fee_pct.unwrap_or(0.0), "Taker 费率")?;
+    let maker_fee_pct = validate_fee_pct(maker_fee_pct.unwrap_or(0.0), "Maker 费率", true)?;
+    let taker_fee_pct = validate_fee_pct(taker_fee_pct.unwrap_or(0.0), "Taker 费率", false)?;
     if !crate::venues::all().iter().any(|v| v.id() == exchange_id) {
         return Err(format!("不支持的交易所：{exchange_id}"));
     }
@@ -260,9 +265,9 @@ pub fn update_account(
     }
     let label = validate_label(label)?;
     let maker_fee_pct =
-        validate_fee_pct(maker_fee_pct.unwrap_or(existing.maker_fee_pct), "Maker 费率")?;
+        validate_fee_pct(maker_fee_pct.unwrap_or(existing.maker_fee_pct), "Maker 费率", true)?;
     let taker_fee_pct =
-        validate_fee_pct(taker_fee_pct.unwrap_or(existing.taker_fee_pct), "Taker 费率")?;
+        validate_fee_pct(taker_fee_pct.unwrap_or(existing.taker_fee_pct), "Taker 费率", false)?;
     let now = now_ms();
 
     let replacing = creds_guard

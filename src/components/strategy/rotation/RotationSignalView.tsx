@@ -105,7 +105,7 @@ export default function RotationSignalView({ legs, report }: RotationSignalViewP
         <div className="rounded-ds-md border border-ds-line bg-ds-panel px-3 py-2 min-w-0">
           <div className="text-xs text-ds-text-3">排序规则</div>
           <div className="mt-0.5 flex items-baseline gap-1.5">
-            <span className="text-base font-semibold text-ds-text-1 truncate">综合最优排序</span>
+            <span className="text-base font-semibold text-ds-text-1 truncate">保本 60/40（量/费）</span>
           </div>
         </div>
       </div>
@@ -211,6 +211,12 @@ export default function RotationSignalView({ legs, report }: RotationSignalViewP
                                   <span className="text-ds-text-3">下期预测年化</span>
                                   <span className="num text-ds-text-1">
                                     {fmtPct1(row.nextAprPct)}
+                                  </span>
+                                </div>
+                                <div className="flex justify-between">
+                                  <span className="text-ds-text-3">弹性止盈 / 节奏</span>
+                                  <span className="num text-ds-text-1">
+                                    {fmtFixed(row.elasticTpBps, 2, " bps")} · {fmtFixed(row.autoHoldMin, 0)}~{fmtFixed(row.autoHoldMax, 0, "m")}
                                   </span>
                                 </div>
                               </div>

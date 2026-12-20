@@ -43,6 +43,7 @@ pub struct BasisStats {
     pub is_fresh: bool,
     pub smoothed_basis_bps: Option<f64>,
     pub midline_bps: Option<f64>,
+    pub sigma_basis_bps: Option<f64>,
 }
 
 /// Time-windowed basis ring buffer (`basis_bps = (px_b - px_a) / mid * 10_000`).
@@ -108,6 +109,7 @@ impl BasisMidlineRing {
                 is_fresh: false,
                 smoothed_basis_bps: None,
                 midline_bps: None,
+                sigma_basis_bps: None,
             };
         };
         let &(last_ts, _) = self.samples.back().unwrap_or(&(first_ts, 0.0));
@@ -132,7 +134,19 @@ impl BasisMidlineRing {
         } else {
             None
         };
-        let midline = Some(all_sum / self.samples.len() as f64);
+        let mean = all_sum / self.samples.len() as f64;
+        let midline = Some(mean);
+        let sigma_basis_bps = if self.samples.len() >= 2 {
+            let var = self
+                .samples
+                .iter()
+                .map(|&(_, v)| (v - mean).powi(2))
+                .sum::<f64>()
+                / (self.samples.len() as f64);
+            Some(var.sqrt())
+        } else {
+            None
+        };
 
         BasisStats {
             sample_count: self.samples.len(),
@@ -141,6 +155,7 @@ impl BasisMidlineRing {
             is_fresh,
             smoothed_basis_bps: smoothed,
             midline_bps: midline,
+            sigma_basis_bps,
         }
     }
 
@@ -171,14 +186,30 @@ impl BasisMidlineRing {
         let waited_sec = ((now_ms - wait_started_ms).max(0) as f64) / 1000.0;
         let timeout_sec = timing_timeout_min.max(0.0) * 60.0;
 
-        if entry_edge_bps <= 0.0 || !stats.is_warm || !stats.is_fresh {
+        if entry_edge_bps <= 0.0 {
             return TimingDecision::Execute {
                 edge_bps: 0.0,
-                reason: if entry_edge_bps <= 0.0 {
-                    "基差门槛为 0，立即执行"
-                } else {
-                    "基差窗口预热中，直接执行"
-                },
+                reason: "基差门槛为 0，立即执行",
+            };
+        }
+        // Fail-closed when a warm ring goes stale: wait for fresh WS quote instead of
+        // opening blindly, respecting `timing_timeout_min` so we never deadlock.
+        if stats.is_warm && !stats.is_fresh {
+            if timeout_sec <= 0.0 || waited_sec >= timeout_sec {
+                return TimingDecision::TimeoutExecute {
+                    waited_sec,
+                    edge_bps: None,
+                };
+            }
+            return TimingDecision::Wait {
+                edge_bps: 0.0,
+                needed_bps: entry_edge_bps,
+            };
+        }
+        if !stats.is_warm {
+            return TimingDecision::Execute {
+                edge_bps: 0.0,
+                reason: "基差窗口预热中，直接执行",
             };
         }
 
@@ -263,6 +294,72 @@ impl BasisMidlineRing {
                 needed_bps: exit_edge_bps,
             }
         }
+    }
+}
+
+/// Rolling 30-minute real-time funding spread tracker (bps/h) for anti-spike entry gating.
+#[derive(Debug, Clone)]
+pub struct FundingSpreadRing {
+    window_ms: i64,
+    samples: VecDeque<(i64, f64)>,
+}
+
+impl Default for FundingSpreadRing {
+    fn default() -> Self {
+        Self::new(30 * 60_000)
+    }
+}
+
+impl FundingSpreadRing {
+    pub fn new(window_ms: i64) -> Self {
+        Self {
+            window_ms: window_ms.max(60_000),
+            samples: VecDeque::with_capacity(128),
+        }
+    }
+
+    pub fn push(&mut self, ts_ms: i64, spread_1h_bps: f64) {
+        if !spread_1h_bps.is_finite() {
+            return;
+        }
+        if let Some(&(last_ts, _)) = self.samples.back() {
+            if ts_ms < last_ts {
+                return;
+            }
+        }
+        self.samples.push_back((ts_ms, spread_1h_bps));
+        let cutoff = ts_ms.saturating_sub(self.window_ms);
+        while let Some(&(front_ts, _)) = self.samples.front() {
+            if front_ts < cutoff {
+                self.samples.pop_front();
+            } else {
+                break;
+            }
+        }
+    }
+
+    /// Anti-spike conservative 1h funding spread (bps/h):
+    /// combines live spread, optional next-interval preview, and rolling median/lower-quartile
+    /// once >= 4 samples exist, preventing 1-tick funding spikes from triggering bad entries.
+    pub fn conservative_spread_1h_bps(
+        &self,
+        live_spread_1h_bps: f64,
+        next_spread_1h_bps: Option<f64>,
+    ) -> f64 {
+        let mut base = live_spread_1h_bps;
+        if let Some(next_s) = next_spread_1h_bps {
+            if next_s.is_finite() {
+                base = base.min(next_s);
+            }
+        }
+        if self.samples.len() < 4 {
+            return base;
+        }
+        let mut vals: Vec<f64> = self.samples.iter().map(|&(_, v)| v).collect();
+        vals.sort_by(|a, b| a.total_cmp(b));
+        let p25_idx = vals.len() / 4;
+        let p25 = vals[p25_idx];
+        base.min(p25)
     }
 }
 
@@ -409,6 +506,7 @@ mod tests {
                 is_fresh: false,
                 smoothed_basis_bps: None,
                 midline_bps: None,
+                sigma_basis_bps: None,
             }
         );
     }
@@ -559,12 +657,12 @@ mod tests {
             }
         );
 
-        // Stale ring (now == last_ts + FRESH_MS + 1) -> bypass with warm-up reason.
+        // Stale warm ring (now == last_ts + FRESH_MS + 1) -> fail-closed Wait until fresh or timeout.
         assert_eq!(
             ring.evaluate_entry(now + FRESH_MS + 1, now, 0.0, true, 2.0, 30.0),
-            TimingDecision::Execute {
+            TimingDecision::Wait {
                 edge_bps: 0.0,
-                reason: "基差窗口预热中，直接执行",
+                needed_bps: 2.0,
             }
         );
 

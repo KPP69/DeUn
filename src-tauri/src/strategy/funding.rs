@@ -36,9 +36,32 @@ pub enum MakerFeeRole {
     LegA,
     /// Leg B opens/closes as Maker, Leg A as Taker.
     LegB,
+    /// Both legs execute as Maker (Post-Only) when both venues support it.
+    BothMaker,
     /// Automatically assign Maker to whichever leg has the lower maker fee
     /// (or higher taker-minus-maker saving).
     AutoLowFee,
+}
+
+/// Type-safe per-leg fee schedule as decimal fractions (e.g. `0.00045` = 4.5 bps).
+/// Negative `maker` represents a maker rebate.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct LegFeeFrac {
+    pub taker: f64,
+    pub maker: f64,
+}
+
+impl LegFeeFrac {
+    pub fn from_pct(maker_pct: f64, taker_pct: f64) -> Self {
+        Self {
+            taker: taker_pct / 100.0,
+            maker: maker_pct / 100.0,
+        }
+    }
+
+    pub fn as_tuple(self) -> (f64, f64) {
+        (self.taker, self.maker)
+    }
 }
 
 /// Direction of a two-leg funding hedge.
@@ -139,17 +162,69 @@ pub fn normalize_hourly_rate(rate_raw: f64, interval_hours: f64) -> Option<Decim
     Some(rate / hours)
 }
 
-/// Resolve which leg acts as Maker given the configured mode and leg fee schedules.
-pub fn resolve_maker_role(
+/// Resolve which leg acts as Maker given the configured mode, per-leg fee schedules,
+/// and each venue's `post_only_orders` capability.
+///
+/// Supports negative Maker rebates (e.g. `-0.0001` = -1 bps rebate) and automatically
+/// falls back when a requested Maker venue does not support Post-Only orders.
+pub fn resolve_maker_role_with_caps(
     role: MakerFeeRole,
     leg_a: &FundingLegInput,
     leg_b: &FundingLegInput,
+    a_supports_post_only: bool,
+    b_supports_post_only: bool,
 ) -> MakerFeeRole {
     match role {
-        MakerFeeRole::None | MakerFeeRole::LegA | MakerFeeRole::LegB => role,
+        MakerFeeRole::None => MakerFeeRole::None,
+        MakerFeeRole::LegA => {
+            if a_supports_post_only {
+                MakerFeeRole::LegA
+            } else {
+                MakerFeeRole::None
+            }
+        }
+        MakerFeeRole::LegB => {
+            if b_supports_post_only {
+                MakerFeeRole::LegB
+            } else {
+                MakerFeeRole::None
+            }
+        }
+        MakerFeeRole::BothMaker => {
+            if a_supports_post_only && b_supports_post_only {
+                MakerFeeRole::BothMaker
+            } else {
+                resolve_maker_role_with_caps(
+                    MakerFeeRole::AutoLowFee,
+                    leg_a,
+                    leg_b,
+                    a_supports_post_only,
+                    b_supports_post_only,
+                )
+            }
+        }
         MakerFeeRole::AutoLowFee => {
-            let save_a = (leg_a.taker_fee - leg_a.maker_fee).max(0.0);
-            let save_b = (leg_b.taker_fee - leg_b.maker_fee).max(0.0);
+            if !a_supports_post_only && !b_supports_post_only {
+                return MakerFeeRole::None;
+            }
+            if a_supports_post_only && !b_supports_post_only {
+                return if leg_a.maker_fee <= leg_a.taker_fee {
+                    MakerFeeRole::LegA
+                } else {
+                    MakerFeeRole::None
+                };
+            }
+            if !a_supports_post_only && b_supports_post_only {
+                return if leg_b.maker_fee <= leg_b.taker_fee {
+                    MakerFeeRole::LegB
+                } else {
+                    MakerFeeRole::None
+                };
+            }
+            // Both venues support Post-Only: pick the leg with larger taker-minus-maker
+            // fee saving (handles negative Maker rebates naturally).
+            let save_a = leg_a.taker_fee - leg_a.maker_fee;
+            let save_b = leg_b.taker_fee - leg_b.maker_fee;
             if save_a >= save_b && save_a > 0.0 {
                 MakerFeeRole::LegA
             } else if save_b > 0.0 {
@@ -163,6 +238,15 @@ pub fn resolve_maker_role(
     }
 }
 
+/// Resolve which leg acts as Maker assuming both venues support Post-Only orders.
+pub fn resolve_maker_role(
+    role: MakerFeeRole,
+    leg_a: &FundingLegInput,
+    leg_b: &FundingLegInput,
+) -> MakerFeeRole {
+    resolve_maker_role_with_caps(role, leg_a, leg_b, true, true)
+}
+
 /// Evaluate funding carry, direction, fee amortization, breakeven hours, and
 /// floor-rate warnings for a symbol across two legs.
 ///
@@ -172,6 +256,19 @@ pub fn evaluate_funding(
     leg_b: &FundingLegInput,
     maker_role: MakerFeeRole,
     hold_minutes: f64,
+) -> Option<FundingEval> {
+    evaluate_funding_with_caps(leg_a, leg_b, maker_role, hold_minutes, true, true)
+}
+
+/// Evaluate funding carry, direction, fee amortization, breakeven hours, and
+/// floor-rate warnings using explicit venue `post_only_orders` capabilities.
+pub fn evaluate_funding_with_caps(
+    leg_a: &FundingLegInput,
+    leg_b: &FundingLegInput,
+    maker_role: MakerFeeRole,
+    hold_minutes: f64,
+    a_supports_post_only: bool,
+    b_supports_post_only: bool,
 ) -> Option<FundingEval> {
     let rate_a_1h = normalize_hourly_rate(leg_a.rate_raw?, leg_a.interval_hours.unwrap_or(1.0))?;
     let rate_b_1h = normalize_hourly_rate(leg_b.rate_raw?, leg_b.interval_hours.unwrap_or(1.0))?;
@@ -208,14 +305,20 @@ pub fn evaluate_funding(
         (None, None)
     };
 
-    let resolved_maker_role = resolve_maker_role(maker_role, leg_a, leg_b);
+    let resolved_maker_role = resolve_maker_role_with_caps(
+        maker_role,
+        leg_a,
+        leg_b,
+        a_supports_post_only,
+        b_supports_post_only,
+    );
     let fee_a = Decimal::from_f64(match resolved_maker_role {
-        MakerFeeRole::LegA => leg_a.maker_fee,
+        MakerFeeRole::LegA | MakerFeeRole::BothMaker => leg_a.maker_fee,
         _ => leg_a.taker_fee,
     })
     .unwrap_or(Decimal::ZERO);
     let fee_b = Decimal::from_f64(match resolved_maker_role {
-        MakerFeeRole::LegB => leg_b.maker_fee,
+        MakerFeeRole::LegB | MakerFeeRole::BothMaker => leg_b.maker_fee,
         _ => leg_b.taker_fee,
     })
     .unwrap_or(Decimal::ZERO);
@@ -306,6 +409,51 @@ pub fn composite_rank_score(
     }
 }
 
+/// Weight on volume turnover rate in the Ω breakeven-gated objective (`60%`).
+pub const OMEGA_WEIGHT_VOLUME: f64 = 0.60;
+
+/// Weight on net funding capture rate in the Ω breakeven-gated objective (`40%`).
+pub const OMEGA_WEIGHT_FUNDING: f64 = 0.40;
+
+/// Ω composite utility score (`至少不亏` hard floor + `60% 交易量 + 40% 资金费`).
+///
+/// - `tradable`: all hard risk/corridor/depth/breakeven gates passed.
+/// - `expected_net_bps`: expected net profit per cycle in bps (`>= 0.0` satisfies `至少不亏`).
+/// - `volume_norm`: normalized `[0.0, 1.0]` hourly volume turnover score within the pool.
+/// - `funding_norm`: normalized `[0.0, 1.0]` hourly net funding capture score within the pool.
+/// - `tie_net_apr_pct`: fallback tie-breaker (net APR %).
+pub fn omega_rank_score(
+    tradable: bool,
+    expected_net_bps: f64,
+    volume_norm: f64,
+    funding_norm: f64,
+    tie_net_apr_pct: f64,
+) -> f64 {
+    let v = if volume_norm.is_finite() {
+        volume_norm.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let f = if funding_norm.is_finite() {
+        funding_norm.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let apr = if tie_net_apr_pct.is_finite() {
+        tie_net_apr_pct.clamp(-10_000.0, 100_000.0)
+    } else {
+        -10_000.0
+    };
+    let utility_60_40 = (OMEGA_WEIGHT_VOLUME * v + OMEGA_WEIGHT_FUNDING * f) * 100.0;
+    if tradable && expected_net_bps.is_finite() && expected_net_bps >= 0.0 {
+        1_000_000.0 + utility_60_40 * 10.0 + apr * 1e-3
+    } else if tradable {
+        500_000.0 + expected_net_bps.clamp(-10_000.0, 0.0) + utility_60_40
+    } else {
+        apr
+    }
+}
+
 /// Helper converting `Decimal` to `f64` safely for UI/DTO serialization.
 pub fn dec_to_f64(d: Decimal) -> f64 {
     d.to_f64().unwrap_or(0.0)
@@ -357,6 +505,41 @@ mod tests {
         let ev = evaluate_funding(&a, &b, MakerFeeRole::None, 60.0).expect("sane");
         assert!(ev.next_apr_pct.unwrap() < ev.gross_apr_pct);
         assert_eq!(ev.net_apr_pct, ev.next_apr_pct.unwrap() - ev.hold_fee_apr_pct);
+    }
+
+    #[test]
+    fn both_maker_and_negative_rebates_reduce_round_trip_fee_accurately() {
+        let a = leg(0.0001, 1.0, 0.00045, -0.0001); // -1 bps maker rebate
+        let b = leg(0.0003, 1.0, 0.00045, 0.0000);  // 0 bps maker
+        let ev = evaluate_funding_with_caps(&a, &b, MakerFeeRole::BothMaker, 60.0, true, true)
+            .expect("sane");
+        assert_eq!(ev.resolved_maker_role, MakerFeeRole::BothMaker);
+        // 2 * (-1.0 + 0.0) = -2.0 bps net rebate
+        assert_eq!(ev.round_trip_fee_bps, Decimal::new(-20, 1));
+        assert_eq!(ev.breakeven_hours, Some(Decimal::ZERO));
+    }
+
+    #[test]
+    fn capability_fallback_avoids_non_post_only_venue() {
+        let a = leg(0.0001, 1.0, 0.0005, 0.0);
+        let b = leg(0.0003, 1.0, 0.0003, 0.0001);
+        // Leg A has bigger saving, but does NOT support post_only -> must choose Leg B
+        let role = resolve_maker_role_with_caps(MakerFeeRole::AutoLowFee, &a, &b, false, true);
+        assert_eq!(role, MakerFeeRole::LegB);
+        // BothMaker falls back to LegB when A lacks post_only
+        let role_both = resolve_maker_role_with_caps(MakerFeeRole::BothMaker, &a, &b, false, true);
+        assert_eq!(role_both, MakerFeeRole::LegB);
+    }
+
+    #[test]
+    fn omega_rank_score_enforces_breakeven_floor_and_60_40_weights() {
+        let breakeven_high_vol = omega_rank_score(true, 1.0, 1.0, 0.2, 20.0);
+        let breakeven_high_fund = omega_rank_score(true, 1.0, 0.2, 1.0, 80.0);
+        let negative_net = omega_rank_score(true, -0.5, 1.0, 1.0, 100.0);
+        // 0.60*1.0 + 0.40*0.2 = 0.68 > 0.60*0.2 + 0.40*1.0 = 0.52
+        assert!(breakeven_high_vol > breakeven_high_fund);
+        // Breakeven-positive always beats negative expected net PnL
+        assert!(breakeven_high_fund > negative_net);
     }
 
     #[test]

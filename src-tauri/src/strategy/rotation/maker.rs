@@ -11,11 +11,17 @@ use crate::core::error::{classify_order_error, is_trading_bound_error, OrderErro
 use crate::core::types::{OrderInfo, OrderStatus};
 use crate::core::util::now_ms;
 use crate::execution::{self, ExecDeps, PlaceIntent};
-use crate::strategy::funding::{resolve_maker_role, FundingLegInput, MakerFeeRole};
+use crate::strategy::funding::{resolve_maker_role_with_caps, FundingLegInput, MakerFeeRole};
 use crate::strategy::rotation::params::MakerLegMode;
 
 /// Taker hedge slippage allowance (bps) once the Maker leg fills.
 pub const HEDGE_SLIPPAGE_BPS: f64 = 25.0;
+
+/// Resting Maker order poll cadence (ms) for fast adverse-selection cancellation.
+pub const MAKER_POLL_MS: u64 = 100;
+
+/// Adverse Taker-leg price drift (bps) that triggers immediate cancellation of a 0-filled Maker order.
+pub const ADVERSE_TAKER_DRIFT_BPS: f64 = 6.0;
 
 /// Progressive orphan rollback slippage ladder (bps), capped at 150 bps.
 pub const ORPHAN_SLIPPAGE_STEPS: &[f64] = &[3.0, 6.0, 10.0, 15.0, 30.0, 60.0, 100.0, 150.0];
@@ -167,6 +173,36 @@ pub fn passive_maker_price(
     }
 }
 
+/// Taker-anchored Maker price: computes passive Maker BBO price, then ensures it does not
+/// worsen the entry/exit basis relative to the live opposite Taker BBO beyond `max_adverse_bps`.
+pub fn anchored_maker_price(
+    exec: &ExecDeps,
+    maker_leg: &LegExecSpec,
+    taker_leg: &LegExecSpec,
+    extra_ticks: u32,
+    anchor_taker_ref: f64,
+) -> f64 {
+    let passive = passive_maker_price(exec, maker_leg, extra_ticks);
+    let live_taker = fresh_taker_ref_price(exec, taker_leg, now_ms());
+    if !anchor_taker_ref.is_finite() || anchor_taker_ref <= 0.0 || !live_taker.is_finite() || live_taker <= 0.0 {
+        return passive;
+    }
+    // If Taker leg moved adversely since initial snapshot, shift Maker quote defensively by that delta.
+    let drift_frac = if taker_leg.side == "buy" {
+        ((live_taker - anchor_taker_ref) / anchor_taker_ref).max(0.0)
+    } else {
+        ((anchor_taker_ref - live_taker) / anchor_taker_ref).max(0.0)
+    };
+    if drift_frac <= 0.0 {
+        return passive;
+    }
+    if maker_leg.side == "buy" {
+        (passive * (1.0 - drift_frac)).max(f64::EPSILON)
+    } else {
+        passive * (1.0 + drift_frac)
+    }
+}
+
 /// Execute a two-leg open or close via DeUn's single write path (`crate::execution`).
 ///
 /// - When `maker_mode` selects a leg whose venue supports `post_only_orders` and
@@ -201,7 +237,14 @@ pub async fn execute_two_leg_with_cancel(
         };
     }
 
-    let role = resolve_maker_role(
+    let a_post_only = crate::venues::by_id(&leg_a.exchange_id)
+        .map(|v| v.capabilities().post_only_orders)
+        .unwrap_or(false);
+    let b_post_only = crate::venues::by_id(&leg_b.exchange_id)
+        .map(|v| v.capabilities().post_only_orders)
+        .unwrap_or(false);
+
+    let role = resolve_maker_role_with_caps(
         maker_mode.into(),
         &FundingLegInput {
             rate_raw: None,
@@ -217,30 +260,51 @@ pub async fn execute_two_leg_with_cancel(
             taker_fee: leg_b.taker_fee,
             maker_fee: leg_b.maker_fee,
         },
+        a_post_only,
+        b_post_only,
     );
 
-    let maker_pair = match role {
-        MakerFeeRole::LegA => Some((leg_a, leg_b, true)),
-        MakerFeeRole::LegB => Some((leg_b, leg_a, false)),
-        MakerFeeRole::None | MakerFeeRole::AutoLowFee => None,
-    };
-
-    if let Some((maker_leg, taker_leg, maker_is_a)) = maker_pair {
-        let supports_post_only = crate::venues::by_id(&maker_leg.exchange_id)
-            .map(|v| v.capabilities().post_only_orders)
-            .unwrap_or(false);
-        if supports_post_only && maker_timeout_sec > 0.0 {
-            return execute_maker_then_taker(
-                exec,
-                maker_leg,
-                taker_leg,
-                maker_is_a,
-                quantity,
-                maker_timeout_sec,
-                origin,
-                cancel_flag,
-            )
-            .await;
+    if maker_timeout_sec > 0.0 {
+        match role {
+            MakerFeeRole::BothMaker if a_post_only && b_post_only => {
+                return execute_both_maker_then_hedge(
+                    exec,
+                    leg_a,
+                    leg_b,
+                    quantity,
+                    maker_timeout_sec,
+                    origin,
+                    cancel_flag,
+                )
+                .await;
+            }
+            MakerFeeRole::LegA if a_post_only => {
+                return execute_maker_then_taker(
+                    exec,
+                    leg_a,
+                    leg_b,
+                    true,
+                    quantity,
+                    maker_timeout_sec,
+                    origin,
+                    cancel_flag,
+                )
+                .await;
+            }
+            MakerFeeRole::LegB if b_post_only => {
+                return execute_maker_then_taker(
+                    exec,
+                    leg_b,
+                    leg_a,
+                    false,
+                    quantity,
+                    maker_timeout_sec,
+                    origin,
+                    cancel_flag,
+                )
+                .await;
+            }
+            _ => {}
         }
     }
 
@@ -258,6 +322,10 @@ async fn execute_maker_then_taker(
     origin: &str,
     cancel_flag: Option<&AtomicBool>,
 ) -> TwoLegOutcome {
+    // Snapshot initial Taker opposite BBO so we can anchor Maker quotes and guard against
+    // adverse selection if Taker runs away while our Maker order is still resting.
+    let initial_taker_ref = fresh_taker_ref_price(exec, taker_leg, now_ms());
+
     // 1. Place Post-Only Maker order, backing off 1 tick on PostOnlyCrossed (up to 3 tries).
     let mut placed = None;
     for attempt in 0..3u32 {
@@ -266,7 +334,7 @@ async fn execute_maker_then_taker(
                 reason: "策略已停用或删除，取消 Maker 挂单".into(),
             };
         }
-        let px = passive_maker_price(exec, maker_leg, attempt);
+        let px = anchored_maker_price(exec, maker_leg, taker_leg, attempt, initial_taker_ref);
         let intent = PlaceIntent {
             account_id: maker_leg.account_id.clone(),
             symbol: maker_leg.symbol.clone(),
@@ -308,8 +376,10 @@ async fn execute_maker_then_taker(
         };
     };
 
-    // 2. Poll order store until filled, canceled by strategy command, or `maker_timeout_sec` elapses.
+    // 2. Poll order store every 100ms until filled, adverse Taker drift triggers protective cancel,
+    //    canceled by strategy command, or `maker_timeout_sec` elapses.
     let mut canceled_by_flag = false;
+    let mut canceled_by_adverse_drift = false;
     let deadline_ms = now_ms() + (maker_timeout_sec.clamp(1.0, 600.0) * 1000.0) as i64;
     while !maker_order.status.is_terminal() && now_ms() < deadline_ms {
         if maker_order.filled_quantity >= quantity * 0.98 {
@@ -319,7 +389,23 @@ async fn execute_maker_then_taker(
             canceled_by_flag = true;
             break;
         }
-        tokio::time::sleep(Duration::from_millis(250)).await;
+        // Adverse-selection guard: if Maker has zero fill and Taker opposite BBO drifted adversely
+        // by > ADVERSE_TAKER_DRIFT_BPS, pull our stale resting Maker quote immediately.
+        if maker_order.filled_quantity <= 0.0 && initial_taker_ref > 0.0 {
+            let live_taker = fresh_taker_ref_price(exec, taker_leg, now_ms());
+            if live_taker.is_finite() && live_taker > 0.0 {
+                let adverse_bps = if taker_leg.side == "buy" {
+                    (live_taker - initial_taker_ref) / initial_taker_ref * 10_000.0
+                } else {
+                    (initial_taker_ref - live_taker) / initial_taker_ref * 10_000.0
+                };
+                if adverse_bps > ADVERSE_TAKER_DRIFT_BPS {
+                    canceled_by_adverse_drift = true;
+                    break;
+                }
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(MAKER_POLL_MS)).await;
         if let Some(latest) = exec.orders.get(&maker_order.client_order_id) {
             maker_order = latest;
         }
@@ -369,6 +455,8 @@ async fn execute_maker_then_taker(
         return TwoLegOutcome::NoFill {
             reason: if canceled_by_flag {
                 "策略已停用/删除，Maker 挂单已撤单".into()
+            } else if canceled_by_adverse_drift {
+                "对冲腿盘口反向漂移超阈值，主动撤离防逆向选择".into()
             } else {
                 "Maker 挂单超时未成交，已撤单".into()
             },
@@ -510,6 +598,230 @@ fn validate_dual_ioc_fills(filled_a: f64, filled_b: f64) -> Option<TwoLegOutcome
         });
     }
     None
+}
+
+/// Conditional dual-Maker Post-Only execution: places passive Post-Only orders on both legs
+/// simultaneously; polls every `MAKER_POLL_MS`; as soon as either leg fills (or timeout/cancel),
+/// cancels both resting remainders and hedges any net filled imbalance via Taker IOC.
+#[allow(clippy::too_many_arguments)]
+async fn execute_both_maker_then_hedge(
+    exec: &ExecDeps,
+    leg_a: &LegExecSpec,
+    leg_b: &LegExecSpec,
+    quantity: f64,
+    maker_timeout_sec: f64,
+    origin: &str,
+    cancel_flag: Option<&AtomicBool>,
+) -> TwoLegOutcome {
+    let px_a = passive_maker_price(exec, leg_a, 0);
+    let px_b = passive_maker_price(exec, leg_b, 0);
+    let intent_a = PlaceIntent {
+        account_id: leg_a.account_id.clone(),
+        symbol: leg_a.symbol.clone(),
+        side: leg_a.side.clone(),
+        order_type: "post_only".to_string(),
+        quantity,
+        price: px_a,
+        reduce_only: leg_a.reduce_only,
+        trigger_px: None,
+        tpsl: None,
+        is_market: None,
+        trigger_is_market: None,
+        origin: origin.to_string(),
+        client_order_id: None,
+        trigger_slippage_bps: None,
+    };
+    let intent_b = PlaceIntent {
+        account_id: leg_b.account_id.clone(),
+        symbol: leg_b.symbol.clone(),
+        side: leg_b.side.clone(),
+        order_type: "post_only".to_string(),
+        quantity,
+        price: px_b,
+        reduce_only: leg_b.reduce_only,
+        trigger_px: None,
+        tpsl: None,
+        is_market: None,
+        trigger_is_market: None,
+        origin: origin.to_string(),
+        client_order_id: None,
+        trigger_slippage_bps: None,
+    };
+
+    let (res_a, res_b) = tokio::join!(
+        execution::place_order(exec, intent_a),
+        execution::place_order(exec, intent_b),
+    );
+    let (mut ord_a, mut ord_b) = match (res_a, res_b) {
+        (Ok(a), Ok(b)) => (a, b),
+        (Ok(a), Err(e)) => {
+            best_effort_cancel_non_terminal(exec, leg_a, &a).await;
+            if is_trading_bound_error(&e) {
+                return TwoLegOutcome::TradingBound { reason: e };
+            }
+            return TwoLegOutcome::NoFill {
+                reason: format!("双腿 Maker B 腿挂单失败，已撤 A 腿: {e}"),
+            };
+        }
+        (Err(e), Ok(b)) => {
+            best_effort_cancel_non_terminal(exec, leg_b, &b).await;
+            if is_trading_bound_error(&e) {
+                return TwoLegOutcome::TradingBound { reason: e };
+            }
+            return TwoLegOutcome::NoFill {
+                reason: format!("双腿 Maker A 腿挂单失败，已撤 B 腿: {e}"),
+            };
+        }
+        (Err(ea), Err(eb)) => {
+            if is_trading_bound_error(&ea) {
+                return TwoLegOutcome::TradingBound { reason: ea };
+            }
+            if is_trading_bound_error(&eb) {
+                return TwoLegOutcome::TradingBound { reason: eb };
+            }
+            return TwoLegOutcome::NoFill {
+                reason: format!("双腿 Maker 挂单均失败: A={ea}; B={eb}"),
+            };
+        }
+    };
+
+    let deadline_ms = now_ms() + (maker_timeout_sec.clamp(1.0, 600.0) * 1000.0) as i64;
+    while (!ord_a.status.is_terminal() || !ord_b.status.is_terminal()) && now_ms() < deadline_ms {
+        if ord_a.filled_quantity > 0.0 || ord_b.filled_quantity > 0.0 {
+            // Give the opposite resting Maker a brief 200ms grace window to also fill passively.
+            if ord_a.filled_quantity >= quantity * 0.98 && ord_b.filled_quantity >= quantity * 0.98 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            if let Some(la) = exec.orders.get(&ord_a.client_order_id) {
+                ord_a = la;
+            }
+            if let Some(lb) = exec.orders.get(&ord_b.client_order_id) {
+                ord_b = lb;
+            }
+            break;
+        }
+        if cancel_flag.is_some_and(|f| f.load(Ordering::Relaxed)) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(MAKER_POLL_MS)).await;
+        if let Some(la) = exec.orders.get(&ord_a.client_order_id) {
+            ord_a = la;
+        }
+        if let Some(lb) = exec.orders.get(&ord_b.client_order_id) {
+            ord_b = lb;
+        }
+    }
+
+    // Cancel any resting remainders on both legs and refresh terminal state.
+    if !ord_a.status.is_terminal() {
+        best_effort_cancel_non_terminal(exec, leg_a, &ord_a).await;
+        if let Some(la) = exec.orders.get(&ord_a.client_order_id) {
+            ord_a = la;
+        }
+    }
+    if !ord_b.status.is_terminal() {
+        best_effort_cancel_non_terminal(exec, leg_b, &ord_b).await;
+        if let Some(lb) = exec.orders.get(&ord_b.client_order_id) {
+            ord_b = lb;
+        }
+    }
+
+    if !ord_a.status.is_terminal() || !ord_b.status.is_terminal() {
+        return TwoLegOutcome::Imbalanced {
+            reason: format!(
+                "双腿 Maker 撤单后未达终态 (A={:?}, B={:?})，交由单腿修复核实",
+                ord_a.status, ord_b.status
+            ),
+        };
+    }
+
+    let fa = ord_a.filled_quantity.max(0.0);
+    let fb = ord_b.filled_quantity.max(0.0);
+    if fa <= 0.0 && fb <= 0.0 {
+        return TwoLegOutcome::NoFill {
+            reason: "双腿 Maker 挂单未成交，已撤单".into(),
+        };
+    }
+
+    let max_f = fa.max(fb);
+    if (fa - fb).abs() / max_f <= 0.02 {
+        let avg_a = ord_a.average_fill_price.filter(|p| p.is_finite() && *p > 0.0);
+        let avg_b = ord_b.average_fill_price.filter(|p| p.is_finite() && *p > 0.0);
+        let avg_px = match (avg_a, avg_b) {
+            (Some(a), Some(b)) => (a + b) * 0.5,
+            (Some(a), None) => a,
+            (None, Some(b)) => b,
+            (None, None) => (leg_a.mark_px + leg_b.mark_px) * 0.5,
+        };
+        return TwoLegOutcome::Hedged {
+            filled_qty: fa.min(fb),
+            avg_px,
+            avg_px_a: avg_a,
+            avg_px_b: avg_b,
+        };
+    }
+
+    // Hedge the remaining delta via Taker IOC on the lagging leg.
+    let (lag_leg, delta, lag_is_a) = if fa > fb {
+        (leg_b, fa - fb, false)
+    } else {
+        (leg_a, fb - fa, true)
+    };
+    let ref_px = fresh_taker_ref_price(exec, lag_leg, now_ms());
+    let hedge_px = ioc_price(ref_px, &lag_leg.side, HEDGE_SLIPPAGE_BPS);
+    let hedge_res = execution::place_order(
+        exec,
+        PlaceIntent {
+            account_id: lag_leg.account_id.clone(),
+            symbol: lag_leg.symbol.clone(),
+            side: lag_leg.side.clone(),
+            order_type: "ioc".to_string(),
+            quantity: delta,
+            price: hedge_px,
+            reduce_only: lag_leg.reduce_only,
+            trigger_px: None,
+            tpsl: None,
+            is_market: None,
+            trigger_is_market: None,
+            origin: origin.to_string(),
+            client_order_id: None,
+            trigger_slippage_bps: None,
+        },
+    )
+    .await;
+
+    if let Ok(ref h) = hedge_res {
+        if h.status == OrderStatus::Unresolved || !h.status.is_terminal() {
+            best_effort_cancel_non_terminal(exec, lag_leg, h).await;
+            return TwoLegOutcome::Imbalanced {
+                reason: format!("双腿 Maker 差额对冲未达终态 (status={:?})，交由单腿修复", h.status),
+            };
+        }
+        let total_lag = (if lag_is_a { fa } else { fb }) + h.filled_quantity.max(0.0);
+        let lead = fa.max(fb);
+        if total_lag > 0.0 && (lead - total_lag).abs() / lead <= 0.02 {
+            let h_px = h.average_fill_price.filter(|p| p.is_finite() && *p > 0.0);
+            let avg_a = ord_a.average_fill_price.filter(|p| p.is_finite() && *p > 0.0).or(if lag_is_a { h_px } else { None });
+            let avg_b = ord_b.average_fill_price.filter(|p| p.is_finite() && *p > 0.0).or(if !lag_is_a { h_px } else { None });
+            let avg_px = match (avg_a, avg_b) {
+                (Some(a), Some(b)) => (a + b) * 0.5,
+                (Some(a), None) => a,
+                (None, Some(b)) => b,
+                (None, None) => (leg_a.mark_px + leg_b.mark_px) * 0.5,
+            };
+            return TwoLegOutcome::Hedged {
+                filled_qty: lead.min(total_lag),
+                avg_px,
+                avg_px_a: avg_a,
+                avg_px_b: avg_b,
+            };
+        }
+    }
+
+    TwoLegOutcome::Imbalanced {
+        reason: format!("双腿 Maker 差额补齐未完全对冲 (fa={fa:.6}, fb={fb:.6})，交由单腿修复"),
+    }
 }
 
 async fn execute_dual_ioc(

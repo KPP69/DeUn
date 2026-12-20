@@ -29,6 +29,7 @@ const MAKER_LEG_OPTIONS: { value: MakerLegMode; label: string }[] = [
   { value: "AutoLowFee", label: "自动低费腿" },
   { value: "LegA", label: "固定 A 腿 Maker" },
   { value: "LegB", label: "固定 B 腿 Maker" },
+  { value: "BothMaker", label: "双腿 Maker（条件）" },
   { value: "None", label: "双腿吃单 IOC" },
 ];
 

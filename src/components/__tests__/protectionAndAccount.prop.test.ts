@@ -324,7 +324,7 @@ describe("AccountModal pure helpers & secret isolation property tests", () => {
     fc.assert(
       fc.property(
         fc.oneof(
-          fc.double({ min: -100, max: -0.001, noNaN: true, noDefaultInfinity: true }),
+          fc.double({ min: -100, max: -0.501, noNaN: true, noDefaultInfinity: true }),
           fc.double({ min: 10.001, max: 100, noNaN: true, noDefaultInfinity: true }),
         ),
         (badFee) => {

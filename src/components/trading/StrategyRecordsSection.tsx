@@ -21,6 +21,7 @@ export const REASON_LABEL: Record<string, string> = {
   corridor_breach: "突破价格走廊",
   negative_funding: "费率转负退出",
   take_profit: "达到止盈目标",
+  omega_elastic_tp: "弹性止盈",
   breakeven_decay: "保本衰减退出",
   migration_switch: "费率迁移轮换",
   max_hold: "到达最大持仓",

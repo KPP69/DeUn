@@ -17,6 +17,8 @@ pub enum MakerLegMode {
     LegA,
     /// Use Leg B as Maker, Leg A as Taker hedge.
     LegB,
+    /// Conditional dual-Maker Post-Only on both legs (when both venues support post-only).
+    BothMaker,
     /// Dual-Taker IOC on both legs.
     None,
 }
@@ -27,6 +29,7 @@ impl From<MakerLegMode> for MakerFeeRole {
             MakerLegMode::AutoLowFee => MakerFeeRole::AutoLowFee,
             MakerLegMode::LegA => MakerFeeRole::LegA,
             MakerLegMode::LegB => MakerFeeRole::LegB,
+            MakerLegMode::BothMaker => MakerFeeRole::BothMaker,
             MakerLegMode::None => MakerFeeRole::None,
         }
     }

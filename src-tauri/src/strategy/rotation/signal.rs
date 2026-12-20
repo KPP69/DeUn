@@ -17,7 +17,8 @@ use crate::core::types::OrderBook;
 use crate::data_engine::realtime::RealtimeEngine;
 use crate::market::catalog::MarketCatalog;
 use crate::strategy::funding::{
-    composite_rank_score, dec_to_f64, evaluate_funding, DirectionChoice, FundingLegInput,
+    dec_to_f64, evaluate_funding_with_caps, omega_rank_score, DirectionChoice, FundingLegInput,
+    MakerFeeRole,
 };
 use crate::strategy::guard::BOOK_STALE_MS;
 use crate::strategy::rotation::corridor::{compute_corridor_plan, LegMarginSpec};
@@ -64,6 +65,65 @@ pub struct RotationSignalRow {
     pub depth_cost_bps: Option<f64>,
     pub volume_24h_usd: Option<f64>,
     pub maker_leg_label: String,
+
+    // Ω diagnostics (split settlement clocks, fee-elastic auto rhythm, 60/40 sub-scores)
+    #[serde(default)]
+    pub recv_next_funding_ms: Option<i64>,
+    #[serde(default)]
+    pub pay_next_funding_ms: Option<i64>,
+    #[serde(default)]
+    pub elastic_tp_bps: f64,
+    #[serde(default)]
+    pub auto_hold_min: f64,
+    #[serde(default)]
+    pub auto_hold_max: f64,
+    #[serde(default)]
+    pub auto_maker_timeout_sec: f64,
+    #[serde(default)]
+    pub volume_score: f64,
+    #[serde(default)]
+    pub funding_score: f64,
+}
+
+/// Fee-elastic automatic rhythm derived continuously from all-in round-trip cost `C_rt` (bps)
+/// and live hourly funding spread `s_1h` (bps/h).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct OmegaRhythm {
+    pub all_in_cost_bps: f64,
+    pub elastic_tp_bps: f64,
+    pub auto_hold_min: f64,
+    pub auto_hold_max: f64,
+    pub auto_maker_timeout_sec: f64,
+}
+
+pub fn compute_omega_rhythm(all_in_cost_bps: f64, gross_spread_1h_bps: f64) -> OmegaRhythm {
+    let c_rt = if all_in_cost_bps.is_finite() {
+        all_in_cost_bps
+    } else {
+        0.0
+    };
+    let c_pos = c_rt.max(0.0);
+    let elastic_tp_bps = c_rt + (0.80 + 0.14 * c_pos);
+    let t_be_min = if c_rt <= 0.0 {
+        0.0
+    } else if gross_spread_1h_bps.is_finite() && gross_spread_1h_bps > 0.0 {
+        60.0 * c_rt / gross_spread_1h_bps
+    } else {
+        240.0
+    };
+    let auto_hold_min = (1.05 * t_be_min).max(2.0).clamp(2.0, 240.0);
+    let auto_hold_max = (1.80 * t_be_min + 10.0)
+        .max(auto_hold_min + 10.0)
+        .max(12.0)
+        .clamp(12.0, 480.0);
+    let auto_maker_timeout_sec = (15.0 + 12.0 * c_pos).clamp(15.0, 180.0);
+    OmegaRhythm {
+        all_in_cost_bps: c_rt,
+        elastic_tp_bps,
+        auto_hold_min,
+        auto_hold_max,
+        auto_maker_timeout_sec,
+    }
 }
 
 /// Complete `信号数据` report returned by `analyze_rotation_signals`.
@@ -210,6 +270,12 @@ pub fn analyze_rotation_signals_with_pin(
 
     let (taker_a, maker_a) = fees_a.unwrap_or_else(|| default_fees_for_exchange(exchange_a));
     let (taker_b, maker_b) = fees_b.unwrap_or_else(|| default_fees_for_exchange(exchange_b));
+    let a_post_only = crate::venues::by_id(exchange_a)
+        .map(|v| v.capabilities().post_only_orders)
+        .unwrap_or(true);
+    let b_post_only = crate::venues::by_id(exchange_b)
+        .map(|v| v.capabilities().post_only_orders)
+        .unwrap_or(true);
 
     let mut rows = Vec::new();
     let pool_limit = params.auto_pool_size.max(1) as usize;
@@ -223,11 +289,13 @@ pub fn analyze_rotation_signals_with_pin(
         let leg_a_in = leg_funding_input(&inst_a, taker_a, maker_a);
         let leg_b_in = leg_funding_input(inst_b, taker_b, maker_b);
 
-        let Some(fev) = evaluate_funding(
+        let Some(fev) = evaluate_funding_with_caps(
             &leg_a_in,
             &leg_b_in,
             params.maker_leg_mode.into(),
             eval_hold_minutes,
+            a_post_only,
+            b_post_only,
         ) else {
             continue;
         };
@@ -327,11 +395,36 @@ pub fn analyze_rotation_signals_with_pin(
         let gross_apr = dec_to_f64(fev.gross_apr_pct);
         let gross_spread_1h_bps = dec_to_f64(fev.gross_spread_1h) * 10_000.0;
         let be_hours = fev.breakeven_hours.map(dec_to_f64);
-        let next_funding_time_ms = [inst_a.next_funding_time, inst_b.next_funding_time]
-            .into_iter()
-            .flatten()
-            .filter(|&t| t > now_ms)
-            .min();
+        // Split settlement clocks: separate legs where we RECEIVE funding vs PAY funding.
+        let rate_a_1h_bps = dec_to_f64(fev.rate_a_1h) * 10_000.0;
+        let rate_b_1h_bps = dec_to_f64(fev.rate_b_1h) * 10_000.0;
+        let a_receives = if long_a {
+            rate_a_1h_bps < 0.0
+        } else {
+            rate_a_1h_bps > 0.0
+        };
+        let b_receives = if long_a {
+            rate_b_1h_bps > 0.0
+        } else {
+            rate_b_1h_bps < 0.0
+        };
+        let nft_a = inst_a.next_funding_time.filter(|&t| t > now_ms);
+        let nft_b = inst_b.next_funding_time.filter(|&t| t > now_ms);
+        let recv_next_funding_ms = [
+            if a_receives { nft_a } else { None },
+            if b_receives { nft_b } else { None },
+        ]
+        .into_iter()
+        .flatten()
+        .min();
+        let pay_next_funding_ms = [
+            if !a_receives { nft_a } else { None },
+            if !b_receives { nft_b } else { None },
+        ]
+        .into_iter()
+        .flatten()
+        .min();
+        let next_funding_time_ms = recv_next_funding_ms.or_else(|| [nft_a, nft_b].into_iter().flatten().min());
 
         let mut block_reasons = Vec::new();
         if gross_apr <= 0.0 {
@@ -386,12 +479,15 @@ pub fn analyze_rotation_signals_with_pin(
         }
 
         let tradable = block_reasons.is_empty();
-        let rank_score = composite_rank_score(tradable, net_apr, depth_cost, be_hours);
+        let rt_fee_bps = dec_to_f64(fev.round_trip_fee_bps);
+        let all_in_cost_bps = rt_fee_bps + depth_cost.unwrap_or(0.0).max(0.0);
+        let rhythm = compute_omega_rhythm(all_in_cost_bps, gross_spread_1h_bps);
         let maker_leg_label = match fev.resolved_maker_role {
-            crate::strategy::funding::MakerFeeRole::LegA => "A 腿 Maker".to_string(),
-            crate::strategy::funding::MakerFeeRole::LegB => "B 腿 Maker".to_string(),
-            crate::strategy::funding::MakerFeeRole::None => "双腿吃单".to_string(),
-            crate::strategy::funding::MakerFeeRole::AutoLowFee => "自动低费腿".to_string(),
+            MakerFeeRole::LegA => "A 腿 Maker".to_string(),
+            MakerFeeRole::LegB => "B 腿 Maker".to_string(),
+            MakerFeeRole::BothMaker => "双腿 Maker".to_string(),
+            MakerFeeRole::None => "双腿吃单".to_string(),
+            MakerFeeRole::AutoLowFee => "自动低费腿".to_string(),
         };
 
         let vol = match (inst_a.volume_24h_usd, inst_b.volume_24h_usd) {
@@ -411,15 +507,15 @@ pub fn analyze_rotation_signals_with_pin(
             direction_label: fev.direction.label_cn().into(),
             tradable,
             block_reasons,
-            rank_score,
-            rate_a_1h_bps: dec_to_f64(fev.rate_a_1h) * 10_000.0,
-            rate_b_1h_bps: dec_to_f64(fev.rate_b_1h) * 10_000.0,
+            rank_score: 0.0,
+            rate_a_1h_bps,
+            rate_b_1h_bps,
             gross_spread_1h_bps,
             gross_apr_pct: gross_apr,
             net_apr_pct: net_apr,
             next_apr_pct: fev.next_apr_pct.map(dec_to_f64),
             next_funding_time_ms,
-            round_trip_fee_bps: dec_to_f64(fev.round_trip_fee_bps),
+            round_trip_fee_bps: rt_fee_bps,
             breakeven_hours: be_hours,
             floor_rate_warning: fev.floor_rate_warning,
             mark_px,
@@ -434,7 +530,52 @@ pub fn analyze_rotation_signals_with_pin(
             depth_cost_bps: depth_cost,
             volume_24h_usd: vol,
             maker_leg_label,
+            recv_next_funding_ms,
+            pay_next_funding_ms,
+            elastic_tp_bps: rhythm.elastic_tp_bps,
+            auto_hold_min: rhythm.auto_hold_min,
+            auto_hold_max: rhythm.auto_hold_max,
+            auto_maker_timeout_sec: rhythm.auto_maker_timeout_sec,
+            volume_score: 0.0,
+            funding_score: 0.0,
         });
+    }
+
+    // Stage-2 Ω ranking: breakeven hard floor (`至少不亏`) + `60% 交易量 + 40% 资金费`.
+    let mut max_vol_rate = 0.0f64;
+    let mut max_fund_rate = 0.0f64;
+    for r in &rows {
+        let hold_h = (r.auto_hold_max / 60.0).max(1.0 / 30.0);
+        let vol_rate = (r.target_notional_usd.max(0.0) * 2.0) / hold_h;
+        let fund_rate = (r.gross_spread_1h_bps.max(0.0) / 10_000.0) * r.target_notional_usd.max(0.0);
+        if r.tradable {
+            if vol_rate > max_vol_rate {
+                max_vol_rate = vol_rate;
+            }
+            if fund_rate > max_fund_rate {
+                max_fund_rate = fund_rate;
+            }
+        }
+    }
+    for r in &mut rows {
+        let hold_h = (r.auto_hold_max / 60.0).max(1.0 / 30.0);
+        let vol_rate = (r.target_notional_usd.max(0.0) * 2.0) / hold_h;
+        let fund_rate = (r.gross_spread_1h_bps.max(0.0) / 10_000.0) * r.target_notional_usd.max(0.0);
+        let v_norm = if max_vol_rate > 0.0 {
+            (vol_rate / max_vol_rate).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let f_norm = if max_fund_rate > 0.0 {
+            (fund_rate / max_fund_rate).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let all_in_cost = r.round_trip_fee_bps + r.depth_cost_bps.unwrap_or(0.0).max(0.0);
+        let expected_net_bps = r.gross_spread_1h_bps * hold_h - all_in_cost;
+        r.volume_score = v_norm;
+        r.funding_score = f_norm;
+        r.rank_score = omega_rank_score(r.tradable, expected_net_bps, v_norm, f_norm, r.net_apr_pct);
     }
 
     // Sort deterministically by composite optimal score descending, tie-breaking by symbol.

@@ -62,8 +62,8 @@ export function buildAccountPayload({
   if (label.trim() === "") errors.label = "请填写账户名";
   const parsedMakerFee = makerFeePct.trim() === "" ? 0 : Number(makerFeePct.trim());
   const parsedTakerFee = takerFeePct.trim() === "" ? 0 : Number(takerFeePct.trim());
-  if (!Number.isFinite(parsedMakerFee) || parsedMakerFee < 0 || parsedMakerFee > 10) {
-    errors.makerFeePct = "Maker 费率需在 0% ~ 10% 之间";
+  if (!Number.isFinite(parsedMakerFee) || parsedMakerFee < -0.5 || parsedMakerFee > 10) {
+    errors.makerFeePct = "Maker 费率需在 -0.5% ~ 10% 之间";
   }
   if (!Number.isFinite(parsedTakerFee) || parsedTakerFee < 0 || parsedTakerFee > 10) {
     errors.takerFeePct = "Taker 费率需在 0% ~ 10% 之间";

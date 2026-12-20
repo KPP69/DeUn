@@ -349,6 +349,7 @@ fn build_event_alphabet(
         mark_px: 100_000.0,
         accrued_funding_usd: 0.0,
         est_round_trip_cost_usd: 1.0,
+        elastic_tp_bps: None,
     };
     let breached_legs = ObservedLegs {
         qty_a: 0.1,
@@ -357,6 +358,7 @@ fn build_event_alphabet(
         mark_px: 103_000.0, // > upper_close_px (102_500)
         accrued_funding_usd: 0.0,
         est_round_trip_cost_usd: 1.0,
+        elastic_tp_bps: None,
     };
     let tp_legs = ObservedLegs {
         qty_a: 0.1,
@@ -365,6 +367,7 @@ fn build_event_alphabet(
         mark_px: 100_000.0,
         accrued_funding_usd: 0.0,
         est_round_trip_cost_usd: 1.0,
+        elastic_tp_bps: None,
     };
     let imbalanced_legs = ObservedLegs {
         qty_a: 0.1,
@@ -373,6 +376,7 @@ fn build_event_alphabet(
         mark_px: 100_000.0,
         accrued_funding_usd: 0.0,
         est_round_trip_cost_usd: 1.0,
+        elastic_tp_bps: None,
     };
 
     vec![
