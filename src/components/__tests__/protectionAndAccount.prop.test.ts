@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import fc from "fast-check";
-import { isCancelConfirmed, parseQty, selectReplaceableProtectionOrders } from "../trading/ProtectionModal";
+import { isCancelConfirmed, matchLivePosition, nonAtomicTpslEntries, parseQty, selectReplaceableProtectionOrders } from "../trading/ProtectionModal";
 import { classifyCloseOutcome } from "../trading/CloseConfirm";
 import { fmtFixed, fmtPct1, fmtPrec } from "../strategy/rotation/RotationSignalView";
 import {
@@ -119,6 +119,7 @@ describe("ProtectionModal & useTradingData pure helper property tests", () => {
     const orderArb = fc.record({
       accountId: fc.constantFrom("acc-1", "acc-2"),
       symbol: fc.constantFrom("BTC", "ETH"),
+      side: fc.constantFrom("buy", "sell"),
       triggerPx: fc.option(fc.double({ min: 1, max: 200, noNaN: true, noDefaultInfinity: true }), { nil: null }),
       tpsl: fc.constantFrom<string | null>(null, "tp", "sl"),
     });
@@ -130,12 +131,14 @@ describe("ProtectionModal & useTradingData pure helper property tests", () => {
         fc.array(orderArb, { maxLength: 20 }),
         (side, markPrice, specs) => {
           const pos = mkPosition({ side, markPrice });
+          const expectedCloseSide = side === "long" ? "sell" : "buy";
           const open = specs.map((s, idx) =>
             mkOrder({
               orderId: `ord-${idx}`,
               clientOrderId: `cid-${idx}`,
               accountId: s.accountId,
               symbol: s.symbol,
+              side: s.side,
               triggerPx: s.triggerPx,
               tpsl: s.tpsl,
             }),
@@ -144,6 +147,7 @@ describe("ProtectionModal & useTradingData pure helper property tests", () => {
           for (const o of prot.orders) {
             expect(o.accountId).toBe("acc-1");
             expect(o.symbol).toBe("BTC");
+            expect(o.side).toBe(expectedCloseSide);
             expect(o.triggerPx).not.toBeNull();
           }
           expect(prot.tpCount + prot.slCount).toBe(prot.orders.length);
@@ -396,6 +400,18 @@ describe("AccountModal pure helpers & secret isolation property tests", () => {
     const { replaceable, skippedProtected } = selectReplaceableProtectionOrders("acc-1", "BTC", orders);
     expect(replaceable.map((o) => o.orderId)).toEqual(["m1", "e1"]);
     expect(skippedProtected.map((o) => o.orderId)).toEqual(["p1", "s1"]);
+
+    // Hedge-mode side filtering isolates long (sell-to-close) vs short (buy-to-close) triggers.
+    const hedgeOrders: OrderInfo[] = [
+      mkOrder({ orderId: "long-sl", side: "sell", origin: "manual", triggerPx: 90, tpsl: "sl" }),
+      mkOrder({ orderId: "short-sl", side: "buy", origin: "manual", triggerPx: 110, tpsl: "sl" }),
+    ];
+    expect(
+      selectReplaceableProtectionOrders("acc-1", "BTC", hedgeOrders, "long").replaceable.map((o) => o.orderId),
+    ).toEqual(["long-sl"]);
+    expect(
+      selectReplaceableProtectionOrders("acc-1", "BTC", hedgeOrders, "short").replaceable.map((o) => o.orderId),
+    ).toEqual(["short-sl"]);
   });
 
   it("isCancelConfirmed returns true iff error is absent and status is canceled/filled/expired", () => {
@@ -439,5 +455,20 @@ describe("AccountModal pure helpers & secret isolation property tests", () => {
     expect(fmtFixed(3.5, 2, "%", "±")).toBe("±3.50%");
     expect(fmtPct1(12.34)).toBe("12.3%");
     expect(fmtPrec(0.012345, 4)).toBe("0.01235");
+  });
+});
+
+describe("Wave 16: modal position-side matching & SL-first ordering", () => {
+  it("matchLivePosition returns undefined when position flips side on the same symbol", () => {
+    const flipped = [mkPosition({ symbol: "BTC", side: "short", qty: 3 })];
+    expect(matchLivePosition(flipped, { symbol: "btc", side: "long" })).toBeUndefined();
+    expect(matchLivePosition(flipped, { symbol: "btc", side: "short" })?.qty).toBe(3);
+  });
+
+  it("nonAtomicTpslEntries places SL before TP", () => {
+    const entries = nonAtomicTpslEntries(95, 1.5, 110, 1.5);
+    expect(entries.map((e) => e[2])).toEqual(["sl", "tp"]);
+    expect(entries[0]).toEqual([95, 1.5, "sl"]);
+    expect(entries[1]).toEqual([110, 1.5, "tp"]);
   });
 });

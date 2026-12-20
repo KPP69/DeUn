@@ -15,6 +15,27 @@ import { useLiveStore } from "../../store/useLiveStore";
 import { useVenueStore } from "../../store/useVenueStore";
 
 /** Parse and validate an optional TP/SL quantity against the position's max size. */
+export function matchLivePosition<T extends { symbol: string; side: string }>(
+  positions: readonly T[] | undefined,
+  target: { symbol: string; side: string } | null | undefined,
+): T | undefined {
+  if (!positions || !target) return undefined;
+  const sym = target.symbol.toUpperCase();
+  return positions.find((p) => p.symbol.toUpperCase() === sym && p.side === target.side);
+}
+
+export function nonAtomicTpslEntries(
+  slNum: number | null,
+  slQty: number,
+  tpNum: number | null,
+  tpQty: number,
+): readonly (readonly [number | null, number, "sl" | "tp"])[] {
+  return [
+    [slNum, slQty, "sl"],
+    [tpNum, tpQty, "tp"],
+  ] as const;
+}
+
 export function parseQty(raw: string, maxQty: number): { val: number; err?: string } {
   if (raw.trim() === "") return { val: maxQty };
   const n = Number(raw);
@@ -28,12 +49,21 @@ export function selectReplaceableProtectionOrders(
   accountId: string,
   symbol: string,
   openOrders: readonly OrderInfo[],
+  positionSide?: string,
 ): { replaceable: OrderInfo[]; skippedProtected: OrderInfo[] } {
   const symUpper = symbol.toUpperCase();
+  const closeSide =
+    positionSide === "long" ? "sell" : positionSide === "short" ? "buy" : null;
   const replaceable: OrderInfo[] = [];
   const skippedProtected: OrderInfo[] = [];
   for (const o of openOrders) {
-    if (o.accountId !== accountId || o.symbol.toUpperCase() !== symUpper || !isTriggerOrder(o)) continue;
+    if (
+      o.accountId !== accountId ||
+      o.symbol.toUpperCase() !== symUpper ||
+      (closeSide != null && o.side !== closeSide) ||
+      !isTriggerOrder(o)
+    )
+      continue;
     if (o.origin === "manual" || o.origin === "external") {
       replaceable.push(o);
     } else {
@@ -83,9 +113,7 @@ export default function ProtectionModal({
   const supportsLimitTrigger = venueCaps?.triggerLimitOrders ?? true;
   const atomicTpslPair = venueCaps?.atomicTpslPair ?? false;
   const liveAccount = useLiveStore((s) => (target ? s.live[target.accountId] : undefined));
-  const livePosition = liveAccount?.positions.find(
-    (p) => p.symbol.toUpperCase() === target?.symbol.toUpperCase(),
-  );
+  const livePosition = matchLivePosition(liveAccount?.positions, target);
   const liveQty = !target
     ? 0
     : livePosition
@@ -115,9 +143,7 @@ export default function ProtectionModal({
   const save = async () => {
     if (!target || busy || busyRef.current) return;
     const acctLive = useLiveStore.getState().live[target.accountId];
-    const currentPos = acctLive?.positions.find(
-      (p) => p.symbol.toUpperCase() === target.symbol.toUpperCase(),
-    );
+    const currentPos = matchLivePosition(acctLive?.positions, target);
     const maxQty = currentPos ? Math.abs(currentPos.qty) : acctLive ? 0 : Math.abs(target.qty);
     if (maxQty <= 0) {
       toast.error("该持仓已平仓，无需设置止盈止损");
@@ -149,11 +175,30 @@ export default function ProtectionModal({
     let cancelled = 0;
 
     try {
-      const { replaceable } = selectReplaceableProtectionOrders(accountId, symbol, openOrders);
+      const { replaceable } = selectReplaceableProtectionOrders(
+        accountId,
+        symbol,
+        openOrders,
+        side,
+      );
       let firstErr: string | null = null;
-      if (atomicTpslPair && tpNum != null && slNum != null) {
+      if (atomicTpslPair) {
         for (const o of replaceable) {
-          const res = await api.cancelOrder(accountId, o.orderId || o.clientOrderId, symbol);
+          let res;
+          try {
+            res = await api.cancelOrder(accountId, o.orderId || o.clientOrderId, symbol);
+          } catch (cancelErr) {
+            const rawErr = cancelErr instanceof Error ? cancelErr.message : String(cancelErr);
+            const reason = `撤销旧保护单异常，已中止替换保护单：${rawErr}`;
+            toast.error(reason);
+            onSaved();
+            setNote(
+              cancelled > 0
+                ? `已撤 ${cancelled} 笔旧单，后续撤单异常，已中止下新单：${rawErr}`
+                : reason,
+            );
+            return;
+          }
           if (!isCancelConfirmed(res)) {
             const reason = res.error ?? `撤单未确认（状态：${res.status}），已中止替换保护单`;
             toast.error(reason);
@@ -167,44 +212,70 @@ export default function ProtectionModal({
           }
           cancelled++;
         }
-        const placedList = await api.placeTpslPair(
-          {
+        if (tpNum != null && slNum != null) {
+          const placedList = await api.placeTpslPair(
+            {
+              accountId,
+              symbol,
+              side: closeSide,
+              orderType: "trigger",
+              quantity: maxQty,
+              price: slNum,
+              reduceOnly: true,
+              triggerPx: slNum,
+              tpsl: "sl",
+              isMarket,
+              triggerIsMarket: isMarket,
+            },
+            {
+              accountId,
+              symbol,
+              side: closeSide,
+              orderType: "trigger",
+              quantity: maxQty,
+              price: tpNum,
+              reduceOnly: true,
+              triggerPx: tpNum,
+              tpsl: "tp",
+              isMarket,
+              triggerIsMarket: isMarket,
+            },
+          );
+          for (const placed of placedList) {
+            if (
+              placed.error ||
+              placed.status === "unresolved" ||
+              placed.status === "rejected" ||
+              placed.status === "failed"
+            ) {
+              if (!firstErr) {
+                firstErr = placed.error ?? `保护单状态异常（${placed.status}），请确认持仓保护`;
+              }
+            }
+          }
+        } else if (tpNum != null || slNum != null) {
+          const tpsl = slNum != null ? "sl" : "tp";
+          const px = slNum != null ? slNum : tpNum!;
+          const placed = await api.placeOrder({
             accountId,
             symbol,
             side: closeSide,
             orderType: "trigger",
             quantity: maxQty,
-            price: slNum,
+            price: px,
             reduceOnly: true,
-            triggerPx: slNum,
-            tpsl: "sl",
+            triggerPx: px,
+            tpsl,
             isMarket,
             triggerIsMarket: isMarket,
-          },
-          {
-            accountId,
-            symbol,
-            side: closeSide,
-            orderType: "trigger",
-            quantity: maxQty,
-            price: tpNum,
-            reduceOnly: true,
-            triggerPx: tpNum,
-            tpsl: "tp",
-            isMarket,
-            triggerIsMarket: isMarket,
-          },
-        );
-        for (const placed of placedList) {
+          });
           if (
             placed.error ||
             placed.status === "unresolved" ||
             placed.status === "rejected" ||
             placed.status === "failed"
           ) {
-            if (!firstErr) {
-              firstErr = placed.error ?? `保护单状态异常（${placed.status}），请确认持仓保护`;
-            }
+            firstErr = placed.error ?? `保护单状态异常（${placed.status}），请确认持仓保护`;
           }
         }
       } else {
@@ -215,10 +286,7 @@ export default function ProtectionModal({
           tp: tpNum == null,
           sl: slNum == null,
         };
-        for (const [px, qty, tpsl] of [
-          [tpNum, tpQ.val, "tp"],
-          [slNum, slQ.val, "sl"],
-        ] as const) {
+        for (const [px, qty, tpsl] of nonAtomicTpslEntries(slNum, slQ.val, tpNum, tpQ.val)) {
           if (px == null) continue;
           try {
             const placed = await api.placeOrder({
@@ -315,7 +383,7 @@ export default function ProtectionModal({
   };
 
   const { skippedProtected } = target
-    ? selectReplaceableProtectionOrders(target.accountId, target.symbol, openOrders)
+    ? selectReplaceableProtectionOrders(target.accountId, target.symbol, openOrders, target.side)
     : { skippedProtected: [] };
 
   return (

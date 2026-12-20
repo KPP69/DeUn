@@ -1109,8 +1109,12 @@ impl ArcusAdapter {
                     mark_fresh = true;
                 }
             }
-            if mark_fresh
-                && market.mark_price > 0.0
+            if !mark_fresh {
+                return Err(VenueError::rejected(
+                    "归整后价格偏离缓存标记价超过 10%，且实时标记价刷新失败，已拒绝下单".to_string(),
+                ));
+            }
+            if market.mark_price > 0.0
                 && (rounded - market.mark_price).abs() / market.mark_price > 0.10
             {
                 return Err(VenueError::rejected(

@@ -94,8 +94,12 @@ fn default_fees_for_exchange(exchange_id: &str) -> (f64, f64) {
 ///   so venues like Lighter are never double-divided by their settlement interval.
 fn leg_funding_input(inst: &MarketInfo, taker_fee: f64, maker_fee: f64) -> FundingLegInput {
     if inst.next_funding_rate.is_some() {
+        let rate_raw = inst.funding_rate_raw.or_else(|| {
+            let h = inst.funding_interval_hours.filter(|h| h.is_finite() && *h > 0.0)?;
+            inst.funding_1h.map(|r| r * h)
+        });
         FundingLegInput {
-            rate_raw: inst.funding_rate_raw.or(inst.funding_1h),
+            rate_raw,
             next_rate_raw: inst.next_funding_rate,
             interval_hours: inst.funding_interval_hours,
             taker_fee,
@@ -913,5 +917,22 @@ mod tests {
         assert!(!eee.tradable, "EEE sub-step qty must not be tradable");
         assert_eq!(eee.target_qty, 0.0);
         assert!(eee.block_reasons.iter().any(|r| r.contains("步长")));
+    }
+
+    #[test]
+    fn leg_funding_input_does_not_double_divide_funding_1h_when_next_rate_present() {
+        let mut inst = sample_market("arcus", "BTC", "BTC", 100.0, 0.0001);
+        inst.funding_1h = Some(0.0001);
+        inst.funding_rate_raw = None;
+        inst.next_funding_rate = Some(0.0008);
+        inst.funding_interval_hours = Some(8.0);
+        let input = leg_funding_input(&inst, 0.00045, 0.00015);
+        assert_eq!(input.interval_hours, Some(8.0));
+        let rate_raw = input.rate_raw.expect("scaled rate_raw");
+        assert!(
+            (rate_raw / 8.0 - 0.0001).abs() < 1e-12,
+            "normalized 1h rate must remain 0.0001, got {}",
+            rate_raw / 8.0
+        );
     }
 }

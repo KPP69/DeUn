@@ -52,7 +52,7 @@ pub(crate) type MarketCache = Arc<Mutex<HashMap<String, (Arc<MarketRow>, Instant
 #[derive(Clone, Default)]
 pub(crate) struct Snapshot {
     equity_usd: f64,
-    available_usd: f64,
+    available_usd: Option<f64>,
     pnl_usd: f64,
     positions: Vec<LivePosition>,
 }

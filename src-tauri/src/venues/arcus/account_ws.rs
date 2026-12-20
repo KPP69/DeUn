@@ -26,7 +26,12 @@ const PING_INTERVAL: Duration = Duration::from_secs(20);
 
 /// Parse an Arcus WS `account` `contents` object into a `Snapshot`.
 /// Accepts both `accountEquity` (WS docs) and `equity` (REST shape).
+#[cfg(test)]
 pub(crate) fn parse_ws_account_contents(contents: &Value) -> Option<Snapshot> {
+    parse_ws_account_contents_opt(contents).map(|(snap, _)| snap)
+}
+
+pub(crate) fn parse_ws_account_contents_opt(contents: &Value) -> Option<(Snapshot, Option<f64>)> {
     let eq_val = contents
         .get("accountEquity")
         .or_else(|| contents.get("equity"))?;
@@ -34,10 +39,11 @@ pub(crate) fn parse_ws_account_contents(contents: &Value) -> Option<Snapshot> {
         return None;
     }
     let equity_usd = parse_finite_f64(eq_val)?;
-    let available_usd = match contents.get("freeCollateral") {
-        Some(v) if !v.is_null() => parse_finite_f64(v)?,
-        _ => 0.0,
+    let available_opt = match contents.get("freeCollateral") {
+        Some(v) if !v.is_null() => Some(parse_finite_f64(v)?),
+        _ => None,
     };
+    let available_usd = available_opt;
     let is_snapshot = contents
         .get("isSnapshot")
         .and_then(|v| v.as_bool())
@@ -65,12 +71,15 @@ pub(crate) fn parse_ws_account_contents(contents: &Value) -> Option<Snapshot> {
         }
     }
     let pnl_usd = positions.iter().map(|p| p.unrealized_pnl).sum();
-    Some(Snapshot {
-        equity_usd,
-        available_usd,
-        pnl_usd,
-        positions,
-    })
+    Some((
+        Snapshot {
+            equity_usd,
+            available_usd,
+            pnl_usd,
+            positions,
+        },
+        available_opt,
+    ))
 }
 
 /// Parse one Arcus `userFills` row into `TradeInfo`.
@@ -153,7 +162,13 @@ impl ArcusAdapter {
         if v.get("method").is_some() || (v.get("status").is_some() && v.get("id").is_some()) {
             let rid = id_str(&v["id"]);
             if !rid.is_empty() && self.ws_rpc.resolve(&rid, v.clone()) {
-                self.note_ws_frame();
+                let is_err = v["status"].as_u64().is_some_and(|s| s >= 400)
+                    || v.get("error").is_some_and(|e| !e.is_null());
+                if is_err {
+                    self.note_ws_heartbeat();
+                } else {
+                    self.note_ws_frame();
+                }
                 return None;
             }
         }
@@ -197,10 +212,9 @@ impl ArcusAdapter {
     }
 
     fn on_account_frame(&self, contents: &Value, recv: Instant) {
-        let Some(snap) = parse_ws_account_contents(contents) else {
+        let Some((snap, available_opt)) = parse_ws_account_contents_opt(contents) else {
             return;
         };
-        self.note_ws_frame();
         let has_positions = contents
             .get("positions")
             .is_some_and(|v| v.is_object() || v.is_array());
@@ -208,14 +222,11 @@ impl ArcusAdapter {
             .get("isSnapshot")
             .and_then(|v| v.as_bool())
             .unwrap_or(true);
-        let (equity, available) = (snap.equity_usd, snap.available_usd);
-        let (ws_healthy, degraded) = {
-            let st = self.ws_state.lock().unwrap_or_else(|e| e.into_inner());
-            (st.is_healthy(), st.degraded)
-        };
-        let ok = self.rest_ok.load(std::sync::atomic::Ordering::SeqCst) || ws_healthy;
+        let equity = snap.equity_usd;
         let latency_ms = crate::venues::common::latency_ms_from(&self.last_rest_rtt);
-        let source = if ws_healthy { "ws" } else { "rest" }.to_string();
+        let source = "ws".to_string();
+        let degraded = false;
+        let ok = true;
 
         if has_positions {
             let live = {
@@ -264,6 +275,7 @@ impl ArcusAdapter {
                     snap.positions
                 };
                 let pnl: f64 = positions.iter().map(|p| p.unrealized_pnl).sum();
+                let available = available_opt.or(cur.available_usd);
                 cur.equity_usd = equity;
                 cur.available_usd = available;
                 cur.pnl_usd = pnl;
@@ -278,7 +290,7 @@ impl ArcusAdapter {
                     status,
                     latency_ms,
                     equity_usd: equity,
-                    available_usd: Some(available),
+                    available_usd: available,
                     pnl_usd: Some(pnl),
                     currency: "USDG".to_string(),
                     positions,
@@ -288,15 +300,22 @@ impl ArcusAdapter {
                     ts: now_ms(),
                 };
                 map.insert(self.account_id.clone(), live.clone());
+                *self.last_error.lock().unwrap_or_else(|e| e.into_inner()) = None;
                 live
             };
-            *self.last_error.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            self.note_ws_frame();
             self.orders.note_snapshot(&self.account_id, recv);
             self.bus.publish(crate::bus::AppEvent::AccountLive(live));
         } else {
             // Balance-only account frame: patch balance/status fields in place so
             // fresh fill-derived `live.positions` and unrealized `pnl_usd` are never overwritten.
-            *self.last_error.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            self.note_ws_heartbeat();
+            let (ws_healthy, bal_degraded) = {
+                let st = self.ws_state.lock().unwrap_or_else(|e| e.into_inner());
+                (st.is_healthy(), st.degraded)
+            };
+            let bal_ok = self.rest_ok.load(std::sync::atomic::Ordering::SeqCst) || ws_healthy;
+            let bal_source = if ws_healthy { "ws" } else { "rest" }.to_string();
             let live = {
                 let mut map = crate::core::util::write_recover(&self.live);
                 if !self.running.load(std::sync::atomic::Ordering::SeqCst) {
@@ -304,20 +323,24 @@ impl ArcusAdapter {
                 }
                 let mut cur = self.snapshot.lock().unwrap_or_else(|e| e.into_inner());
                 cur.equity_usd = equity;
+                let available = available_opt.or(cur.available_usd);
                 cur.available_usd = available;
                 let fallback_pnl = cur.pnl_usd;
                 let fallback_positions = cur.positions.clone();
                 drop(cur);
 
-                let status = crate::core::util::live_status(ok, false).to_string();
+                let prev_err = self.last_error.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                let status = crate::core::util::live_status(bal_ok, prev_err.is_some()).to_string();
                 if let Some(entry) = map.get_mut(&self.account_id) {
                     entry.equity_usd = equity;
-                    entry.available_usd = Some(available);
+                    if let Some(avail) = available_opt {
+                        entry.available_usd = Some(avail);
+                    }
                     entry.status = status;
                     entry.latency_ms = latency_ms;
-                    entry.source = source;
-                    entry.degraded = degraded;
-                    entry.error = None;
+                    entry.source = bal_source;
+                    entry.degraded = bal_degraded;
+                    entry.error = prev_err;
                     entry.ts = now_ms();
                     entry.clone()
                 } else {
@@ -328,13 +351,13 @@ impl ArcusAdapter {
                         status,
                         latency_ms,
                         equity_usd: equity,
-                        available_usd: Some(available),
+                        available_usd: available,
                         pnl_usd: Some(fallback_pnl),
                         currency: "USDG".to_string(),
                         positions: fallback_positions,
-                        source,
-                        degraded,
-                        error: None,
+                        source: bal_source,
+                        degraded: bal_degraded,
+                        error: prev_err,
                         ts: now_ms(),
                     };
                     map.insert(self.account_id.clone(), live.clone());
@@ -362,6 +385,9 @@ impl ArcusAdapter {
     }
 
     fn on_orders_frame(&self, contents: &Value) {
+        if !self.running.load(std::sync::atomic::Ordering::Acquire) {
+            return;
+        }
         self.note_ws_frame();
         if let Some(open_arr) = contents["openOrders"].as_array() {
             let open: Vec<Order> = open_arr
@@ -398,6 +424,9 @@ impl ArcusAdapter {
     }
 
     fn on_fills_frame(&self, contents: &Value) {
+        if !self.running.load(std::sync::atomic::Ordering::Acquire) {
+            return;
+        }
         let Some(arr) = contents["fills"].as_array() else {
             return;
         };
@@ -542,7 +571,7 @@ mod tests {
         });
         let snap = parse_ws_account_contents(&contents).expect("snap");
         assert!((snap.equity_usd - 10250.0).abs() < 1e-6);
-        assert!((snap.available_usd - 9500.0).abs() < 1e-6);
+        assert!((snap.available_usd.expect("avail") - 9500.0).abs() < 1e-6);
         assert!((snap.pnl_usd - 50.0).abs() < 1e-6);
         assert_eq!(snap.positions.len(), 1);
         assert_eq!(snap.positions[0].symbol, "BTC-USD");
@@ -926,13 +955,132 @@ mod tests {
                 "bad freeCollateral={bad} must return None"
             );
         }
-        // Valid equity with missing/null freeCollateral falls back to 0.0.
+        // Valid equity with missing/null freeCollateral stays None (not synthesized as 0.0).
         let missing_avail = serde_json::json!({
             "accountEquity": "10000.0",
             "positions": []
         });
         let snap = parse_ws_account_contents(&missing_avail).expect("valid snapshot");
         assert!((snap.equity_usd - 10000.0).abs() < 1e-12);
-        assert!((snap.available_usd - 0.0).abs() < 1e-12);
+        assert_eq!(snap.available_usd, None);
+    }
+
+    #[test]
+    fn parse_ws_account_contents_opt_distinguishes_missing_and_null_free_collateral() {
+        let missing = serde_json::json!({ "accountEquity": "1000.0" });
+        let (snap1, avail1) = parse_ws_account_contents_opt(&missing).expect("missing avail");
+        assert!((snap1.equity_usd - 1000.0).abs() < 1e-12);
+        assert!(avail1.is_none());
+
+        let null_val = serde_json::json!({ "accountEquity": "1000.0", "freeCollateral": null });
+        let (_, avail2) = parse_ws_account_contents_opt(&null_val).expect("null avail");
+        assert!(avail2.is_none());
+
+        let explicit_zero = serde_json::json!({ "accountEquity": "1000.0", "freeCollateral": "0" });
+        let (_, avail3) = parse_ws_account_contents_opt(&explicit_zero).expect("zero avail");
+        assert_eq!(avail3, Some(0.0));
+    }
+
+    #[test]
+    fn on_account_frame_initial_missing_free_collateral_stays_none_and_stopped_preserves_last_error() {
+        use std::collections::HashMap;
+        use std::sync::{Arc, RwLock};
+        use crate::bus::EventBus;
+        use crate::reconcile::ReconcileState;
+        use crate::store::orders::OrderStore;
+        use crate::venues::arcus::sign::ArcusSigner;
+
+        let adapter = ArcusAdapter::new(
+            "arcus",
+            "0x1111111111111111111111111111111111111111".to_string(),
+            "acc-arcus-init-none".to_string(),
+            Arc::new(ArcusSigner::from_seed(&[0x11; 32]).expect("keypair")),
+            EventBus::new(16),
+            Arc::new(RwLock::new(HashMap::new())),
+            Arc::new(OrderStore::new()),
+            Arc::new(ReconcileState::new()),
+        );
+        adapter
+            .running
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let initial_missing = serde_json::json!({
+            "isSnapshot": true,
+            "accountEquity": "5000.0",
+            "positions": []
+        });
+        adapter.on_account_frame(&initial_missing, Instant::now());
+        {
+            let map = adapter.live.read().unwrap();
+            let entry = map.get(&adapter.account_id).expect("live entry");
+            assert_eq!(entry.available_usd, None);
+        }
+
+        // Stopped adapter receiving a late balance-only frame must not clear last_error.
+        adapter
+            .running
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        *adapter.last_error.lock().unwrap() = Some("disconnect err".to_string());
+        let late_balance = serde_json::json!({
+            "accountEquity": "5100.0"
+        });
+        adapter.on_account_frame(&late_balance, Instant::now());
+        assert_eq!(
+            adapter.last_error.lock().unwrap().as_deref(),
+            Some("disconnect err")
+        );
+    }
+
+    #[test]
+    fn on_ws_text_error_rpc_and_stale_account_frame_do_not_clear_degraded_or_last_error() {
+        use std::collections::HashMap;
+        use std::sync::{Arc, RwLock};
+        use crate::bus::EventBus;
+        use crate::reconcile::ReconcileState;
+        use crate::store::orders::OrderStore;
+        use crate::venues::arcus::sign::ArcusSigner;
+
+        let reconcile = Arc::new(ReconcileState::new());
+        let adapter = ArcusAdapter::new(
+            "arcus",
+            "0x1111111111111111111111111111111111111111".to_string(),
+            "acc-arcus-err-rpc".to_string(),
+            Arc::new(ArcusSigner::from_seed(&[0x22; 32]).expect("keypair")),
+            EventBus::new(16),
+            Arc::new(RwLock::new(HashMap::new())),
+            Arc::new(OrderStore::new()),
+            reconcile.clone(),
+        );
+        adapter
+            .running
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+
+        // 1) Correlated error RPC response (status >= 400) must NOT clear degraded or last_error.
+        adapter.ws_state.lock().unwrap().degraded = true;
+        *adapter.last_error.lock().unwrap() = Some("ws disconnected".to_string());
+        let (rpc_tx, _rpc_rx) = tokio::sync::mpsc::unbounded_channel();
+        adapter.ws_rpc.attach(rpc_tx);
+        let _waiter = adapter.ws_rpc.enqueue("req-400".to_string(), "{}".to_string()).expect("enqueue");
+        let err_rpc = r#"{"method":"placeOrder","id":"req-400","status":400,"error":"bad order"}"#;
+        adapter.on_ws_text(err_rpc);
+        assert!(adapter.ws_state.lock().unwrap().degraded);
+        assert_eq!(
+            adapter.last_error.lock().unwrap().as_deref(),
+            Some("ws disconnected")
+        );
+
+        // 2) Stale account frame rejected by reconcile watermark must NOT clear degraded or last_error.
+        let newer = Instant::now() + Duration::from_secs(5);
+        assert!(reconcile.accept_snapshot(&adapter.account_id, newer));
+        let stale_frame = serde_json::json!({
+            "isSnapshot": true,
+            "accountEquity": "5000.0",
+            "positions": []
+        });
+        adapter.on_account_frame(&stale_frame, Instant::now());
+        assert!(adapter.ws_state.lock().unwrap().degraded);
+        assert_eq!(
+            adapter.last_error.lock().unwrap().as_deref(),
+            Some("ws disconnected")
+        );
     }
 }

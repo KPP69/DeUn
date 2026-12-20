@@ -1524,6 +1524,9 @@ mod tests {
                         side_a: "sell".to_string(),
                         notional_usd: 900.0,
                         entry_fee_usd: 0.5,
+                        partial_closed: false,
+                        qty_a: None,
+                        qty_b: None,
                     },
                 );
             },

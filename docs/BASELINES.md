@@ -4,7 +4,7 @@
 
 | 维度 | 目标 / 预算 | 验证来源 |
 | --- | --- | --- |
-| 前端单测 | 0 失败、单次 ≤ 30s（当前 `126` tests） | `npm test` |
+| 前端单测 | 0 失败、单次 ≤ 30s（当前 `133` tests） | `npm test` |
 | 前端体积 | 主 JS gzip ≤ 120 kB（当前 `~81 kB`）· CSS ≤ 12 kB | `scripts/check-bundle-budget.mjs` |
 | 后端检查 | 0 失败、0 跳过、Clippy 0 warning | `cargo test` / `cargo clippy` |
 | SQLite 并发写 | 0 丢写、0 原子回滚失败 | `writer_tx_tests` |

@@ -461,7 +461,11 @@ impl LighterAdapter {
         }
         *self.last_poll.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
         let started = Instant::now();
-        match self.fetch_account().await {
+        let res = self.fetch_account().await;
+        if !self.running.load(Ordering::Acquire) {
+            return;
+        }
+        match res {
             Ok((snap, unknown_upnl_symbols)) => {
                 crate::venues::common::rest_poll_record_ok(&backoff_key);
                 self.apply_polled_snapshot(snap, unknown_upnl_symbols, force, started);

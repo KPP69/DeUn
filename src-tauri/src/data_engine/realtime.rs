@@ -1398,11 +1398,13 @@ impl RealtimeEngine {
                     return FrameAction::None;
                 };
                 if let Err(gap) = book.apply_snapshot(&bids, &asks) {
+                    book.clear();
+                    self.clear_stream_state(key);
                     self.bus.log(
                         "warn",
                         "行情",
                         format!(
-                            "[公共 WS] {} {} 快照异常（{gap}），跳过发布",
+                            "[公共 WS] {} {} 快照异常（{gap}），已清空盘口等待重连/新快照",
                             crate::core::util::exchange_label(&key.0),
                             key.1
                         ),
@@ -1480,11 +1482,13 @@ impl RealtimeEngine {
                     return FrameAction::None;
                 };
                 if let Err(gap) = book.apply_snapshot(&bids, &asks) {
+                    book.clear();
+                    self.clear_stream_state(key);
                     self.bus.log(
                         "warn",
                         "行情",
                         format!(
-                            "[公共 WS] {} {} 快照异常（{gap}），跳过发布",
+                            "[公共 WS] {} {} 快照异常（{gap}），已清空盘口等待重连/新快照",
                             crate::core::util::exchange_label(&key.0),
                             key.1
                         ),
@@ -1500,11 +1504,13 @@ impl RealtimeEngine {
                     return FrameAction::None;
                 };
                 if let Err(gap) = book.apply_snapshot(&bids, &asks) {
+                    book.clear();
+                    self.clear_stream_state(key);
                     self.bus.log(
                         "warn",
                         "行情",
                         format!(
-                            "[公共 WS] {} {} 快照异常（{gap}），跳过发布",
+                            "[公共 WS] {} {} 快照异常（{gap}），已清空盘口等待重连/新快照",
                             crate::core::util::exchange_label(&key.0),
                             key.1
                         ),

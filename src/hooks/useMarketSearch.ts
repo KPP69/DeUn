@@ -179,7 +179,9 @@ export function useMarketSearch() {
       await api.refreshQuotes(checked, true);
       if (r.updatedAt > 0) setCacheUpdatedAt(r.updatedAt);
       status.refresh();
-      if (submittedQuery.trim()) await runSearch(submittedQuery, checked, "fresh");
+      const { submittedQuery: latestQuery, checked: latestChecked } =
+        useDataUiStore.getState();
+      if (latestQuery.trim()) await runSearch(latestQuery, latestChecked, "fresh");
     } catch (e) {
       toast.error(e instanceof Error ? e.message : String(e));
     } finally {

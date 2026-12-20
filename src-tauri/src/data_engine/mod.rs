@@ -126,11 +126,11 @@ fn execute_order_write_batch_once(
                    payload_json = excluded.payload_json
                  WHERE NOT (
                        json_extract(order_history.payload_json, '$.status') IN ('filled', 'canceled', 'rejected', 'failed', 'expired')
-                       AND COALESCE(json_extract(excluded.payload_json, '$.status'), '') NOT IN ('filled', 'canceled', 'rejected', 'failed', 'expired')
+                       AND COALESCE(json_extract(excluded.payload_json, '$.status'), '')
+                           != json_extract(order_history.payload_json, '$.status')
                      )
                    AND NOT (
-                       json_extract(order_history.payload_json, '$.status') IN ('filled', 'canceled', 'rejected', 'failed', 'expired')
-                       AND excluded.updated_at >= order_history.updated_at
+                       excluded.updated_at >= order_history.updated_at
                        AND COALESCE(json_extract(excluded.payload_json, '$.filledQuantity'), 0.0)
                            < COALESCE(json_extract(order_history.payload_json, '$.filledQuantity'), 0.0)
                      )
@@ -210,13 +210,25 @@ fn execute_order_write_batch_once(
                     f.quantity
                 );
             }
-            if !f.exchange_id.is_empty() {
+            let base = if !f.exchange_id.is_empty() {
                 let prefix = format!("{}:", f.exchange_id);
-                if !raw.starts_with(&prefix) {
-                    return format!("{prefix}{raw}");
+                if raw.starts_with(&prefix) {
+                    raw.to_string()
+                } else {
+                    format!("{prefix}{raw}")
+                }
+            } else {
+                raw.to_string()
+            };
+            // Lighter self-trades share the same `trade_id` across the sell (ask) and buy (bid) legs.
+            // Suffix with `:side` so SQLite `PRIMARY KEY (trade_id)` retains both legs cleanly.
+            if f.exchange_id.starts_with("lighter") && !f.side.is_empty() {
+                let side_suffix = format!(":{}", f.side);
+                if !base.ends_with(&side_suffix) {
+                    return format!("{base}{side_suffix}");
                 }
             }
-            raw.to_string()
+            base
         }
 
         fn apply_cmd(
@@ -1527,9 +1539,22 @@ mod writer_tx_tests {
         db.save_trade_fills("c-1", false, &[make_fill("local:c-1", "lighter", "c-1", 999)]);
         db.flush_order_history().expect("flush");
 
+        // Lighter self-trade (same trade_id, sell + buy legs) must persist both legs without clobbering.
+        let mut self_sell = make_fill("77777", "lighter", "c-self-sell", 1010);
+        self_sell.side = "sell".to_string();
+        self_sell.order_id = "ask-1".to_string();
+        let mut self_buy = make_fill("77777", "lighter", "c-self-buy", 1010);
+        self_buy.side = "buy".to_string();
+        self_buy.order_id = "bid-1".to_string();
+        db.save_trade_fills("c-self-sell", false, &[self_sell]);
+        db.save_trade_fills("c-self-buy", false, &[self_buy]);
+        db.flush_order_history().expect("flush self-trade");
+
         let rows = db.load_trade_fills(20);
-        assert_eq!(rows.len(), 4, "expected 4 distinct fills without overwrite or stale local duplicate");
+        assert_eq!(rows.len(), 6, "expected 6 distinct fills including both legs of Lighter self-trade");
         assert!(rows.iter().all(|r| !r.trade_id.starts_with("local:")));
+        assert!(rows.iter().any(|r| r.client_order_id == "c-self-sell" && r.side == "sell"));
+        assert!(rows.iter().any(|r| r.client_order_id == "c-self-buy" && r.side == "buy"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1654,6 +1679,61 @@ mod writer_tx_tests {
         assert_eq!(rows.len(), 2, "empty-cloid replace_local must not delete unrelated local placeholders");
         assert!(rows.iter().any(|r| r.trade_id == "local:order-a"));
         assert!(rows.iter().any(|r| r.trade_id.ends_with("real-b") && !r.trade_id.starts_with("local:")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn order_history_newer_ts_guards_non_terminal_filled_qty_regression() {
+        let dir = std::env::temp_dir().join(format!(
+            "deun_order_non_term_guard_{}_{}",
+            std::process::id(),
+            crate::core::util::now_ms()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let paths = PortablePaths {
+            root: dir.clone(),
+            data_dir: dir.clone(),
+            log_dir: dir.clone(),
+            db_path: dir.join("deun.db"),
+            vault_key_path: dir.join("vault.key"),
+            vault_enc_path: dir.join("vault.enc"),
+        };
+        let db = DataEngine::open(paths).expect("open db");
+        let make = |status: crate::core::types::OrderStatus, filled_qty: f64, updated_at: i64| {
+            crate::core::types::OrderInfo {
+                order_id: "oid-part-1".into(),
+                client_order_id: "ord-part-1".into(),
+                exchange_id: "hyperliquid".into(),
+                account_id: "acc-1".into(),
+                symbol: "BTC".into(),
+                side: "buy".into(),
+                order_type: "limit".into(),
+                status,
+                price: Some(60000.0),
+                quantity: 1.0,
+                filled_quantity: filled_qty,
+                remaining_quantity: 1.0 - filled_qty,
+                average_fill_price: if filled_qty > 0.0 { Some(60000.0) } else { None },
+                trigger_px: None,
+                tpsl: None,
+                error: None,
+                origin: "manual".into(),
+                created_at: 1000,
+                updated_at,
+                reduce_only: false,
+                is_position_tpsl: false,
+            }
+        };
+        db.save_order_history(&make(crate::core::types::OrderStatus::PartiallyFilled, 0.5, 1000));
+        db.flush_order_history().unwrap();
+
+        db.save_order_history(&make(crate::core::types::OrderStatus::Open, 0.0, 1001));
+        db.flush_order_history().unwrap();
+
+        let loaded = db.load_order_history(10);
+        let row = loaded.iter().find(|o| o.client_order_id == "ord-part-1").unwrap();
+        assert_eq!(row.status, crate::core::types::OrderStatus::PartiallyFilled);
+        assert!((row.filled_quantity - 0.5).abs() < 1e-9);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1825,4 +1905,80 @@ mod writer_tx_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn order_history_blocks_terminal_to_different_terminal_overwrite_while_allowing_same_terminal_price_backfill() {
+        let dir = std::env::temp_dir().join(format!(
+            "deun_term_overwrite_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let paths = PortablePaths {
+            root: dir.clone(),
+            data_dir: dir.clone(),
+            log_dir: dir.clone(),
+            db_path: dir.join("deun.db"),
+            vault_key_path: dir.join("vault.key"),
+            vault_enc_path: dir.join("vault.enc"),
+        };
+        let db = DataEngine::open(paths).expect("open db");
+        let filled_no_vwap = crate::core::types::OrderInfo {
+            order_id: "oid-term".into(),
+            client_order_id: "c-term".into(),
+            exchange_id: "hyperliquid".into(),
+            account_id: "acc-1".into(),
+            symbol: "BTC".into(),
+            side: "buy".into(),
+            order_type: "limit".into(),
+            status: crate::core::types::OrderStatus::Filled,
+            price: Some(60000.0),
+            quantity: 1.0,
+            filled_quantity: 1.0,
+            remaining_quantity: 0.0,
+            average_fill_price: None,
+            trigger_px: None,
+            tpsl: None,
+            error: None,
+            origin: "manual".into(),
+            created_at: 1000,
+            updated_at: 2000,
+            reduce_only: false,
+            is_position_tpsl: false,
+        };
+        db.save_order_history(&filled_no_vwap);
+        db.flush_order_history().expect("flush filled");
+
+        // A later write with a DIFFERENT terminal status (canceled) and newer ts must be rejected.
+        let mut wrong_terminal = filled_no_vwap.clone();
+        wrong_terminal.status = crate::core::types::OrderStatus::Canceled;
+        wrong_terminal.updated_at = 3000;
+        db.save_order_history(&wrong_terminal);
+        db.flush_order_history().expect("flush canceled");
+
+        let rows = db.load_order_history(10);
+        let saved = rows
+            .iter()
+            .find(|r| r.client_order_id == "c-term")
+            .expect("c-term row");
+        assert_eq!(saved.status, crate::core::types::OrderStatus::Filled);
+
+        // Same terminal status with averageFillPrice backfill must still succeed.
+        let mut same_terminal_backfill = filled_no_vwap.clone();
+        same_terminal_backfill.average_fill_price = Some(60050.0);
+        same_terminal_backfill.updated_at = 4000;
+        db.save_order_history(&same_terminal_backfill);
+        db.flush_order_history().expect("flush backfill");
+
+        let rows2 = db.load_order_history(10);
+        let saved2 = rows2
+            .iter()
+            .find(|r| r.client_order_id == "c-term")
+            .expect("c-term row");
+        assert_eq!(saved2.status, crate::core::types::OrderStatus::Filled);
+        assert_eq!(saved2.average_fill_price, Some(60050.0));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

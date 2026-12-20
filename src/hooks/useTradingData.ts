@@ -311,8 +311,13 @@ export function protectionFor(
   position: PositionRow,
 ): { tp: number | null; sl: number | null; tpCount: number; slCount: number; orders: OrderInfo[] } {
   const symUpper = symbol.toUpperCase();
+  const closeSide = position.side === "long" ? "sell" : "buy";
   const orders = open.filter(
-    (o) => o.accountId === accountId && o.symbol.toUpperCase() === symUpper && isTriggerOrder(o),
+    (o) =>
+      o.accountId === accountId &&
+      o.symbol.toUpperCase() === symUpper &&
+      o.side === closeSide &&
+      isTriggerOrder(o),
   );
   let tp: number | null = null;
   let sl: number | null = null;

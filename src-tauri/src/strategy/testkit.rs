@@ -284,6 +284,38 @@ impl ExchangeAdapter for FakeStrategyAdapter {
         self.query_cloid_calls
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let Some(req) = self.placed_req(cloid) else {
+            let was_canceled = self
+                .cancels
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .find(|(id, _)| id == cloid)
+                .cloned();
+            if let Some((_, sym)) = was_canceled {
+                return Ok(OrderInfo {
+                    order_id: cloid.to_string(),
+                    client_order_id: cloid.to_string(),
+                    exchange_id: self.id.to_string(),
+                    account_id: account_id.to_string(),
+                    symbol: sym,
+                    side: "buy".to_string(),
+                    order_type: "limit".to_string(),
+                    status: OrderStatus::Canceled,
+                    price: None,
+                    quantity: 0.0,
+                    filled_quantity: 0.0,
+                    remaining_quantity: 0.0,
+                    average_fill_price: None,
+                    error: None,
+                    origin: "manual".to_string(),
+                    created_at: 0,
+                    updated_at: crate::core::util::now_ms(),
+                    trigger_px: None,
+                    tpsl: None,
+                    reduce_only: false,
+                    is_position_tpsl: false,
+                });
+            }
             return Err(VenueError::rejected(
                 crate::core::error::UNKNOWN_OID.to_string(),
             ));

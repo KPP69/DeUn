@@ -238,6 +238,14 @@ pub fn apply_cum_fill_deduped(
     fill_price: f64,
     fill_ts: Instant,
 ) {
+    if !cum_qty.is_finite()
+        || cum_qty <= 0.0
+        || !fill_price.is_finite()
+        || fill_price <= 0.0
+        || !matches!(side.to_ascii_lowercase().as_str(), "buy" | "sell")
+    {
+        return;
+    }
     let delta = orders.note_applied_cum_fill(account_id, order_key, cum_qty);
     if delta > 0.0 && orders.fill_fresh(account_id, fill_ts) {
         if let Some(sync_mgr) = sync {
@@ -2138,5 +2146,82 @@ mod tests {
         assert!(orders.list_fills().is_empty());
         record_synthetic_fill_for(&orders, &info, "oid-sf", "buy", 0.5, 100.0, 1_000);
         assert_eq!(orders.list_fills().len(), 1);
+    }
+
+    #[test]
+    fn apply_cum_fill_deduped_does_not_advance_watermark_on_zero_price_or_bad_side() {
+        let orders = OrderStore::new();
+        let bus = crate::bus::EventBus::new(16);
+        let sync = crate::market::sync::SyncManager::new();
+        let now = Instant::now();
+        // Seed live account entry so SyncManager::apply_fill can apply fills.
+        sync.live_map().write().unwrap().insert(
+            "acc-wm".to_string(),
+            crate::core::types::AccountLive {
+                account_id: "acc-wm".to_string(),
+                adapter_id: "hyperliquid".to_string(),
+                wallet_key: None,
+                status: "ok".to_string(),
+                latency_ms: Some(10),
+                equity_usd: 1_000.0,
+                available_usd: Some(1_000.0),
+                pnl_usd: Some(0.0),
+                currency: "USDC".to_string(),
+                positions: vec![],
+                source: "ws".to_string(),
+                degraded: false,
+                error: None,
+                ts: 1_000,
+            },
+        );
+        // First update arrives with cum_qty > 0 but missing/zero fill_price -> must NOT advance watermark.
+        apply_cum_fill_deduped(
+            &orders,
+            Some(&sync),
+            &bus,
+            "acc-wm",
+            "oid-wm-1",
+            "BTC",
+            "buy",
+            1.5,
+            0.0,
+            now,
+        );
+        assert!(
+            sync.get_live("acc-wm")
+                .map(|l| l.positions.is_empty())
+                .unwrap_or(true),
+            "zero-price fill must not mutate position"
+        );
+        // Invalid side must also NOT advance watermark.
+        apply_cum_fill_deduped(
+            &orders,
+            Some(&sync),
+            &bus,
+            "acc-wm",
+            "oid-wm-1",
+            "BTC",
+            "unknown",
+            1.5,
+            100.0,
+            now,
+        );
+        // Now the real fill price arrives for the same cum_qty -> must apply full 1.5 delta.
+        apply_cum_fill_deduped(
+            &orders,
+            Some(&sync),
+            &bus,
+            "acc-wm",
+            "oid-wm-1",
+            "BTC",
+            "buy",
+            1.5,
+            100.0,
+            now,
+        );
+        let live = sync.get_live("acc-wm").expect("live account");
+        assert_eq!(live.positions.len(), 1);
+        assert!((live.positions[0].qty - 1.5).abs() < 1e-9);
+        assert!((live.positions[0].entry_price - 100.0).abs() < 1e-9);
     }
 }

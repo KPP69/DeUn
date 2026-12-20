@@ -143,6 +143,7 @@ pub async fn ensure_leverage(
 }
 
 /// A manual order intent from the Trading page.
+#[derive(Clone)]
 pub struct PlaceIntent {
     pub account_id: String,
     pub symbol: String,
@@ -361,6 +362,9 @@ pub async fn place_order(deps: &ExecDeps, intent: PlaceIntent) -> Result<OrderIn
     };
     let aligned_price =
         align_price_for_order_type(price_dec, tick, intent.side == "buy", &intent.order_type);
+    if aligned_price <= Decimal::ZERO {
+        return Err("价格对齐步长后为 0 或负数".to_string());
+    }
     let aligned_trigger_px = intent.trigger_px.map(|tp| {
         crate::core::precision::align_trigger_price(
             to_decimal(tp),
@@ -369,6 +373,11 @@ pub async fn place_order(deps: &ExecDeps, intent: PlaceIntent) -> Result<OrderIn
             intent.tpsl.as_deref().unwrap_or("sl"),
         )
     });
+    if let Some(tp) = aligned_trigger_px {
+        if tp <= Decimal::ZERO {
+            return Err("触发价对齐步长后为 0 或负数".to_string());
+        }
+    }
     let aligned_qty = align_down(qty_dec, step);
     if aligned_qty <= Decimal::ZERO {
         return Err("数量对齐步长后为 0（数量小于最小步长）".to_string());
@@ -709,7 +718,11 @@ pub async fn place_order(deps: &ExecDeps, intent: PlaceIntent) -> Result<OrderIn
                         adapter.wake_sync();
                         info.filled_quantity = filled;
                         info.average_fill_price = resolved_avg;
-                        info.remaining_quantity = 0.0;
+                        info.remaining_quantity = if other.is_terminal() {
+                            0.0
+                        } else {
+                            (info.quantity - filled).max(0.0)
+                        };
                         maybe_record_synthetic_fill(
                             &deps.orders,
                             &info,
@@ -760,9 +773,7 @@ pub async fn place_order(deps: &ExecDeps, intent: PlaceIntent) -> Result<OrderIn
                         );
                     }
                     deps.orders.insert(info.clone());
-                    if other == OrderStatus::Submitted
-                        || (other == OrderStatus::Unresolved && filled == 0.0)
-                    {
+                    if matches!(other, OrderStatus::Submitted | OrderStatus::Unresolved) {
                         let is_resting = matches!(
                             intent.order_type.as_str(),
                             "post_only" | "limit" | "trigger"
@@ -1359,17 +1370,113 @@ pub async fn place_position_tpsl_pair(
         .map(|v| v.capabilities().atomic_tpsl_pair)
         .unwrap_or(false);
     if !atomic {
+        if !deps.catalog.has_rows_for(&exchange_id) {
+            deps.catalog.ensure_exchange_loaded(&exchange_id).await;
+        }
+        let (canonical_sym, tick_opt, _) =
+            resolve_catalog_instrument(&deps.catalog, &exchange_id, &sl_intent.symbol);
+        sl_intent.symbol = canonical_sym.clone();
+        tp_intent.symbol = canonical_sym;
+        if let Some(tick) = tick_opt.map(to_decimal).filter(|t| *t > Decimal::ZERO) {
+            let mut sl_check = sl_intent.clone();
+            let mut tp_check = tp_intent.clone();
+            for (leg, default_tpsl) in [(&mut sl_check, "sl"), (&mut tp_check, "tp")] {
+                if let Some(tp) = leg.trigger_px {
+                    let aligned_tp = crate::core::precision::align_trigger_price(
+                        to_decimal(tp),
+                        tick,
+                        leg.side == "buy",
+                        leg.tpsl.as_deref().unwrap_or(default_tpsl),
+                    );
+                    if aligned_tp <= Decimal::ZERO {
+                        return Err("触发价对齐步长后为 0 或负数".to_string());
+                    }
+                    leg.trigger_px = aligned_tp.to_f64();
+                }
+            }
+            hedge::validate_tpsl_pair_guardrails(&sl_check, &tp_check, reference_px)?;
+        }
+
+        let leg_ok = |st: OrderStatus| {
+            matches!(
+                st,
+                OrderStatus::Open | OrderStatus::PartiallyFilled | OrderStatus::Filled
+            )
+        };
         let sl = place_order(deps, sl_intent).await?;
+        let sl_cur = deps.orders.get(&sl.client_order_id).unwrap_or(sl);
+        if !leg_ok(sl_cur.status) {
+            if !sl_cur.status.is_terminal() {
+                let _ = cancel_order(
+                    deps,
+                    &sl_cur.account_id,
+                    &sl_cur.client_order_id,
+                    &sl_cur.symbol,
+                )
+                .await;
+            }
+            return Err(format!("止损腿未确认生效（状态：{:?}）", sl_cur.status));
+        }
         match place_order(deps, tp_intent).await {
-            Ok(tp) => return Ok((sl, tp)),
-            Err(tp_err) => {
-                let sl_cur = deps.orders.get(&sl.client_order_id).unwrap_or(sl);
-                if !sl_cur.status.is_terminal() {
+            Ok(tp) => {
+                let tp_cur = deps.orders.get(&tp.client_order_id).unwrap_or(tp);
+                let sl_latest = deps
+                    .orders
+                    .get(&sl_cur.client_order_id)
+                    .unwrap_or(sl_cur);
+                if leg_ok(tp_cur.status) && leg_ok(sl_latest.status) {
+                    return Ok((sl_latest, tp_cur));
+                }
+                if !sl_latest.status.is_terminal() {
                     if let Err(cancel_err) = cancel_order(
                         deps,
-                        &sl_cur.account_id,
-                        &sl_cur.client_order_id,
-                        &sl_cur.symbol,
+                        &sl_latest.account_id,
+                        &sl_latest.client_order_id,
+                        &sl_latest.symbol,
+                    )
+                    .await
+                    {
+                        log(
+                            deps,
+                            "warn",
+                            format!(
+                                "[TPSL] {} {} 止盈腿状态异常({:?})后补偿撤单止损腿({})失败：{}",
+                                deps.bus
+                                    .account_tag_with_exchange(&sl_latest.account_id, &exchange_id),
+                                sl_latest.symbol,
+                                tp_cur.status,
+                                crate::core::util::short_id(&sl_latest.client_order_id),
+                                crate::core::util::sanitize_error(&cancel_err),
+                            ),
+                        );
+                    }
+                }
+                if !tp_cur.status.is_terminal() {
+                    let _ = cancel_order(
+                        deps,
+                        &tp_cur.account_id,
+                        &tp_cur.client_order_id,
+                        &tp_cur.symbol,
+                    )
+                    .await;
+                }
+                return Err(if !leg_ok(sl_latest.status) && leg_ok(tp_cur.status) {
+                    format!("止损腿在止盈下单期间失效（状态：{:?}）", sl_latest.status)
+                } else {
+                    format!("止盈腿未确认生效（状态：{:?}，止损腿状态：{:?}）", tp_cur.status, sl_latest.status)
+                });
+            }
+            Err(tp_err) => {
+                let sl_latest = deps
+                    .orders
+                    .get(&sl_cur.client_order_id)
+                    .unwrap_or(sl_cur);
+                if !sl_latest.status.is_terminal() {
+                    if let Err(cancel_err) = cancel_order(
+                        deps,
+                        &sl_latest.account_id,
+                        &sl_latest.client_order_id,
+                        &sl_latest.symbol,
                     )
                     .await
                     {
@@ -1379,9 +1486,9 @@ pub async fn place_position_tpsl_pair(
                             format!(
                                 "[TPSL] {} {} 止盈腿下单失败后补偿撤单止损腿({})失败：{}",
                                 deps.bus
-                                    .account_tag_with_exchange(&sl_cur.account_id, &exchange_id),
-                                sl_cur.symbol,
-                                crate::core::util::short_id(&sl_cur.client_order_id),
+                                    .account_tag_with_exchange(&sl_latest.account_id, &exchange_id),
+                                sl_latest.symbol,
+                                crate::core::util::short_id(&sl_latest.client_order_id),
                                 crate::core::util::sanitize_error(&cancel_err),
                             ),
                         );
@@ -1474,6 +1581,11 @@ pub async fn place_position_tpsl_pair(
                 tpsl_kind,
             )
         });
+        if let Some(tp) = aligned_trigger_px {
+            if tp <= Decimal::ZERO {
+                return Err("触发价对齐步长后为 0 或负数".to_string());
+            }
+        }
         let aligned_qty = align_down(qty_dec, step);
         if aligned_qty <= Decimal::ZERO {
             return Err("数量对齐步长后为 0（数量小于最小步长）".to_string());
@@ -1485,6 +1597,7 @@ pub async fn place_position_tpsl_pair(
     };
     align_atomic_leg(&mut sl_intent, "sl")?;
     align_atomic_leg(&mut tp_intent, "tp")?;
+    hedge::validate_tpsl_pair_guardrails(&sl_intent, &tp_intent, reference_px)?;
 
     let build_req = |intent: &PlaceIntent, default_tpsl: &str| -> OrderRequest {
         let cloid = intent
@@ -4480,6 +4593,342 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn place_position_tpsl_pair_non_atomic_rejects_crossed_triggers_after_tick_alignment() {
+        use crate::core::error::VenueResult;
+
+        struct RejectIfCalledAdapter {
+            calls: std::sync::atomic::AtomicUsize,
+        }
+        #[async_trait::async_trait]
+        impl ExchangeAdapter for RejectIfCalledAdapter {
+            fn id(&self) -> &str {
+                "hyperliquid"
+            }
+            fn name(&self) -> &str {
+                "Hyperliquid"
+            }
+            async fn connect(&self) -> VenueResult<()> {
+                Ok(())
+            }
+            async fn disconnect(&self) -> VenueResult<()> {
+                Ok(())
+            }
+            async fn get_open_orders(&self, _account_id: &str) -> VenueResult<Vec<Order>> {
+                Ok(vec![])
+            }
+            async fn place_order(&self, _req: OrderRequest) -> VenueResult<Order> {
+                self.calls
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Err(VenueError::rejected("must not be called"))
+            }
+            async fn cancel_order(
+                &self,
+                _account_id: &str,
+                _order_id: &str,
+                _symbol: &str,
+            ) -> VenueResult<()> {
+                Ok(())
+            }
+        }
+
+        let (sync, _fake, bus, catalog, streams) = filled_harness();
+        let adapter = Arc::new(RejectIfCalledAdapter {
+            calls: std::sync::atomic::AtomicUsize::new(0),
+        });
+        sync.insert("acc-1".to_string(), adapter.clone());
+        // filled_harness seeds hyperliquid BTC with tick_size = 1.0 and live acc-1.
+        if let Some(live) = sync.live_map().write().unwrap().get_mut("acc-1") {
+            live.positions.push(crate::core::types::LivePosition {
+                symbol: "BTC".to_string(),
+                side: "long".to_string(),
+                qty: 1.0,
+                entry_price: 100.0,
+                mark_price: 100.0,
+                unrealized_pnl: 0.0,
+                leverage: Some(5.0),
+                liquidation_price: Some(80.0),
+                margin_used: Some(20.0),
+                is_isolated: Some(false),
+            });
+        }
+        let deps = ExecDeps {
+            orders: Arc::new(OrderStore::new()),
+            sync,
+            streams,
+            catalog,
+            bus,
+        };
+
+        // Raw triggers 99.6 < 100.0 < 100.4 pass pre-alignment, but tick=1.0 rounds both to 100.0.
+        let sl_intent = PlaceIntent {
+            client_order_id: Some("cloid-sl-cross".to_string()),
+            side: "sell".to_string(),
+            quantity: 1.0,
+            price: 99.6,
+            reduce_only: true,
+            trigger_px: Some(99.6),
+            tpsl: Some("sl".to_string()),
+            origin: "protect:test".to_string(),
+            ..mk_intent()
+        };
+        let tp_intent = PlaceIntent {
+            client_order_id: Some("cloid-tp-cross".to_string()),
+            side: "sell".to_string(),
+            quantity: 1.0,
+            price: 100.4,
+            reduce_only: true,
+            trigger_px: Some(100.4),
+            tpsl: Some("tp".to_string()),
+            origin: "protect:test".to_string(),
+            ..mk_intent()
+        };
+
+        let res = place_position_tpsl_pair(&deps, sl_intent, tp_intent).await;
+        assert!(res.is_err(), "aligned equal triggers must be rejected before submit");
+        assert_eq!(adapter.calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn place_position_tpsl_pair_non_atomic_cancels_sl_when_tp_returns_canceled_status() {
+        use crate::core::error::VenueResult;
+
+        struct TpCanceledNonAtomicAdapter {
+            place_calls: std::sync::atomic::AtomicUsize,
+            canceled: std::sync::Mutex<Vec<String>>,
+        }
+        #[async_trait::async_trait]
+        impl ExchangeAdapter for TpCanceledNonAtomicAdapter {
+            fn id(&self) -> &str {
+                "hyperliquid"
+            }
+            fn name(&self) -> &str {
+                "Hyperliquid"
+            }
+            async fn connect(&self) -> VenueResult<()> {
+                Ok(())
+            }
+            async fn disconnect(&self) -> VenueResult<()> {
+                Ok(())
+            }
+            async fn get_open_orders(&self, _account_id: &str) -> VenueResult<Vec<Order>> {
+                Ok(vec![])
+            }
+            async fn place_order(&self, req: OrderRequest) -> VenueResult<Order> {
+                let n = self
+                    .place_calls
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(Order {
+                    order_id: if n == 0 {
+                        "sl-oid-c".to_string()
+                    } else {
+                        "tp-oid-c".to_string()
+                    },
+                    client_order_id: req.client_order_id.unwrap_or_default(),
+                    exchange_id: req.exchange_id,
+                    account_id: req.account_id,
+                    symbol: req.symbol,
+                    side: req.side,
+                    order_type: req.order_type,
+                    status: if n == 0 {
+                        OrderStatus::Open
+                    } else {
+                        OrderStatus::Canceled
+                    },
+                    price: req.price,
+                    quantity: req.quantity,
+                    filled_quantity: 0.0,
+                    average_fill_price: None,
+                    trigger_px: req.trigger_px,
+                    tpsl: req.tpsl,
+                    reduce_only: true,
+                    is_position_tpsl: true,
+                    ts: crate::core::util::now_ms(),
+                })
+            }
+            async fn cancel_order(
+                &self,
+                _account_id: &str,
+                order_id: &str,
+                _symbol: &str,
+            ) -> VenueResult<()> {
+                self.canceled
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(order_id.to_string());
+                Ok(())
+            }
+        }
+
+        let (sync, _fake, bus, catalog, streams) = filled_harness();
+        let adapter = Arc::new(TpCanceledNonAtomicAdapter {
+            place_calls: std::sync::atomic::AtomicUsize::new(0),
+            canceled: std::sync::Mutex::new(Vec::new()),
+        });
+        sync.insert("acc-1".to_string(), adapter.clone());
+        let deps = ExecDeps {
+            orders: Arc::new(OrderStore::new()),
+            sync,
+            streams,
+            catalog,
+            bus,
+        };
+        let sl_intent = PlaceIntent {
+            client_order_id: Some("cloid-sl-ok".to_string()),
+            side: "sell".to_string(),
+            quantity: 1.0,
+            price: 89.0,
+            reduce_only: true,
+            trigger_px: Some(90.0),
+            tpsl: Some("sl".to_string()),
+            origin: "protect:test".to_string(),
+            ..mk_intent()
+        };
+        let tp_intent = PlaceIntent {
+            client_order_id: Some("cloid-tp-can".to_string()),
+            side: "sell".to_string(),
+            quantity: 1.0,
+            price: 120.0,
+            reduce_only: true,
+            trigger_px: Some(120.0),
+            tpsl: Some("tp".to_string()),
+            origin: "protect:test".to_string(),
+            ..mk_intent()
+        };
+
+        let res = place_position_tpsl_pair(&deps, sl_intent, tp_intent).await;
+        assert!(res.is_err(), "Canceled TP leg must fail the pair");
+        let canceled = adapter
+            .canceled
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        assert_eq!(canceled, vec!["cloid-sl-ok".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn place_position_tpsl_pair_non_atomic_cancels_tp_when_sl_dies_during_tp_submit() {
+        use crate::core::error::VenueResult;
+
+        struct SlDiesDuringTpAdapter {
+            place_calls: std::sync::atomic::AtomicUsize,
+            canceled: std::sync::Mutex<Vec<String>>,
+            orders: Arc<OrderStore>,
+        }
+        #[async_trait::async_trait]
+        impl ExchangeAdapter for SlDiesDuringTpAdapter {
+            fn id(&self) -> &str {
+                "hyperliquid"
+            }
+            fn name(&self) -> &str {
+                "Hyperliquid"
+            }
+            async fn connect(&self) -> VenueResult<()> {
+                Ok(())
+            }
+            async fn disconnect(&self) -> VenueResult<()> {
+                Ok(())
+            }
+            async fn get_open_orders(&self, _account_id: &str) -> VenueResult<Vec<Order>> {
+                Ok(vec![])
+            }
+            async fn place_order(&self, req: OrderRequest) -> VenueResult<Order> {
+                let n = self
+                    .place_calls
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if n == 1 {
+                    // Simulate WS canceling SL while TP is being placed.
+                    if let Some(mut sl_ord) = self.orders.get("cloid-sl-dies") {
+                        let _ = sl_ord.transition(OrderStatus::Canceled, crate::core::util::now_ms());
+                        self.orders.insert(sl_ord);
+                    }
+                }
+                Ok(Order {
+                    order_id: if n == 0 {
+                        "sl-oid-d".to_string()
+                    } else {
+                        "tp-oid-d".to_string()
+                    },
+                    client_order_id: req.client_order_id.unwrap_or_default(),
+                    exchange_id: req.exchange_id,
+                    account_id: req.account_id,
+                    symbol: req.symbol,
+                    side: req.side,
+                    order_type: req.order_type,
+                    status: OrderStatus::Open,
+                    price: req.price,
+                    quantity: req.quantity,
+                    filled_quantity: 0.0,
+                    average_fill_price: None,
+                    trigger_px: req.trigger_px,
+                    tpsl: req.tpsl,
+                    reduce_only: true,
+                    is_position_tpsl: true,
+                    ts: crate::core::util::now_ms(),
+                })
+            }
+            async fn cancel_order(
+                &self,
+                _account_id: &str,
+                order_id: &str,
+                _symbol: &str,
+            ) -> VenueResult<()> {
+                self.canceled
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(order_id.to_string());
+                Ok(())
+            }
+        }
+
+        let (sync, _fake, bus, catalog, streams) = filled_harness();
+        let orders = Arc::new(OrderStore::new());
+        let adapter = Arc::new(SlDiesDuringTpAdapter {
+            place_calls: std::sync::atomic::AtomicUsize::new(0),
+            canceled: std::sync::Mutex::new(Vec::new()),
+            orders: orders.clone(),
+        });
+        sync.insert("acc-1".to_string(), adapter.clone());
+        let deps = ExecDeps {
+            orders,
+            sync,
+            streams,
+            catalog,
+            bus,
+        };
+        let sl_intent = PlaceIntent {
+            client_order_id: Some("cloid-sl-dies".to_string()),
+            side: "sell".to_string(),
+            quantity: 1.0,
+            price: 89.0,
+            reduce_only: true,
+            trigger_px: Some(90.0),
+            tpsl: Some("sl".to_string()),
+            origin: "protect:test".to_string(),
+            ..mk_intent()
+        };
+        let tp_intent = PlaceIntent {
+            client_order_id: Some("cloid-tp-live".to_string()),
+            side: "sell".to_string(),
+            quantity: 1.0,
+            price: 120.0,
+            reduce_only: true,
+            trigger_px: Some(120.0),
+            tpsl: Some("tp".to_string()),
+            origin: "protect:test".to_string(),
+            ..mk_intent()
+        };
+
+        let res = place_position_tpsl_pair(&deps, sl_intent, tp_intent).await;
+        assert!(res.is_err(), "pair must fail when SL dies while TP is placed");
+        let canceled = adapter
+            .canceled
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        assert_eq!(canceled, vec!["cloid-tp-live".to_string()]);
+    }
+
+    #[tokio::test]
     async fn place_position_tpsl_pair_atomic_rejects_expired_confirmation() {
         use crate::core::error::VenueResult;
         use crate::core::market::Instrument;
@@ -4904,6 +5353,17 @@ mod prop_tests {
             assert!(sell_px > Decimal::ZERO);
             assert!(buy_px > Decimal::ZERO);
         }
+    }
+
+    #[test]
+    fn align_price_below_tick_rounds_to_zero_and_is_caught() {
+        use crate::core::precision::to_decimal;
+        use rust_decimal::Decimal;
+        let tick = to_decimal(0.1);
+        let aligned =
+            crate::execution::align_price_for_order_type(to_decimal(0.05), tick, true, "limit");
+        assert_eq!(aligned, Decimal::ZERO);
+        assert!(aligned <= Decimal::ZERO);
     }
 
 }

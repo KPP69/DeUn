@@ -430,7 +430,7 @@ export default function PositionsSection({
   const freshnessMask = useLiveStore((s) =>
     positions.map((p) => (bookFresh(s.books[`${p.adapterId}:${p.symbol}`]) ? "1" : "0")).join(""),
   );
-  const positionKey = (p: PositionRow) => `${p.accountId}:${p.symbol}`;
+  const positionKey = (p: PositionRow) => `${p.accountId}:${p.symbol}:${p.side}`;
   const canTrade = (p: PositionRow) => {
     void freshnessMask;
     void freshTick;

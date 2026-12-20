@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { openPath } from "@tauri-apps/plugin-opener";
 import { Button, Input, Skeleton } from "../components/ui";
 import ThemeSwitcher from "../components/ThemeSwitcher";
@@ -24,6 +24,7 @@ export default function SystemPage() {
   const [input, setInput] = useState("");
   const [savedProxy, setSavedProxy] = useState<string | null | undefined>(undefined);
   const [saving, setSaving] = useState(false);
+  const savingRef = useRef(false);
   const names = useVenueStore((s) => s.names);
   const venueName = (id: string) => names[id] ?? id;
 
@@ -39,6 +40,8 @@ export default function SystemPage() {
   }, [proxy.data]);
 
   const save = async () => {
+    if (savingRef.current) return;
+    savingRef.current = true;
     setSaving(true);
     try {
       const updated = await api.setProxy(input);
@@ -48,6 +51,7 @@ export default function SystemPage() {
     } catch (e) {
       toast.error(e instanceof Error ? e.message : String(e));
     } finally {
+      savingRef.current = false;
       setSaving(false);
     }
   };

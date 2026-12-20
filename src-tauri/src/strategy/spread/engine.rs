@@ -13,7 +13,9 @@ use crate::strategy::guard::{
 #[cfg(test)]
 pub(crate) use crate::strategy::rescue::close_rescue_amounts;
 use crate::strategy::rescue::{self, ExposureAnomaly, PairSettlementPlan};
-use crate::strategy::round_tracker::{fmt_num, record_round_close, record_round_open};
+use crate::strategy::round_tracker::{
+    fmt_num, record_round_close, record_round_close_leg, record_round_open, ClosedLeg,
+};
 use crate::strategy::runtime::{
     clear_skip, invalidate_strategy_cache, log,
     record_strategy_outcome, set_status_note, set_status_phase, skip,
@@ -809,6 +811,40 @@ pub(crate) async fn execute(
                         record_round_open(deps, inst, &ia.side, matched, px_a, px_b, now);
                     }
                 }
+                if is_closing {
+                    let rem_a = (total_fill_a - matched).max(0.0);
+                    let rem_b = (total_fill_b - matched).max(0.0);
+                    if rem_a > 1e-9 {
+                        let px_a = blend_px(&ra, None, triggered_rescue, false, ia.price, fill_a, rescue_fill_a);
+                        record_round_close_leg(
+                            deps,
+                            inst,
+                            Some(rem_a),
+                            px_a,
+                            0.0,
+                            "signal_close_partial",
+                            now,
+                            Some(&live_a),
+                            Some(&live_b),
+                            ClosedLeg::LegA,
+                        );
+                    }
+                    if rem_b > 1e-9 {
+                        let px_b = blend_px(&rb, None, triggered_rescue, false, ib.price, fill_b, rescue_fill_b);
+                        record_round_close_leg(
+                            deps,
+                            inst,
+                            Some(rem_b),
+                            0.0,
+                            px_b,
+                            "signal_close_partial",
+                            now,
+                            Some(&live_a),
+                            Some(&live_b),
+                            ClosedLeg::LegB,
+                        );
+                    }
+                }
                 return;
             }
         }
@@ -1147,6 +1183,9 @@ mod tests {
                         side_a: "sell".to_string(),
                         notional_usd: 4_500.25,
                         entry_fee_usd: 1.0,
+                        partial_closed: false,
+                        qty_a: None,
+                        qty_b: None,
                     },
                 );
             },

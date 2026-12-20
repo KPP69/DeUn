@@ -366,9 +366,9 @@ impl OndoPerpsAdapter {
             };
             map.insert(self.account_id.clone(), live.clone());
             *self.snapshot.lock().unwrap_or_else(|e| e.into_inner()) = snap;
+            *self.last_error.lock().unwrap_or_else(|e| e.into_inner()) = None;
             live
         };
-        *self.last_error.lock().unwrap_or_else(|e| e.into_inner()) = None;
         crate::venues::common::record_rest_state(
             &self.rest_ok,
             &self.last_rest_rtt,
@@ -393,7 +393,11 @@ impl OndoPerpsAdapter {
         }
         *self.last_poll.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
         let started = Instant::now();
-        match self.fetch_account_state().await {
+        let res = self.fetch_account_state().await;
+        if !self.running.load(Ordering::Acquire) {
+            return;
+        }
+        match res {
             Ok(snap) => {
                 crate::venues::common::rest_poll_record_ok(&backoff_key);
                 self.apply_polled_snapshot(snap, force, started);

@@ -556,8 +556,17 @@ impl OrderStore {
                             info.average_fill_price = Some(prev_avg);
                         }
                     }
+                    info.reduce_only |= prev.reduce_only;
+                    info.is_position_tpsl |= prev.is_position_tpsl;
+                    if info.trigger_px.is_none() {
+                        info.trigger_px = prev.trigger_px;
+                    }
+                    if info.tpsl.is_none() {
+                        info.tpsl = prev.tpsl.clone();
+                    }
                 }
                 if info.status.is_terminal() {
+                    self.clear_unknown_oid(&info.client_order_id);
                     self.push_terminal_order(&info.client_order_id);
                 }
                 m.insert(info.client_order_id.clone(), info.clone());
@@ -889,7 +898,7 @@ impl OrderStore {
                 if replace_local && f.trade_id.starts_with("local:") {
                     continue;
                 }
-                if !entry.iter().any(|e| e.trade_id == f.trade_id) {
+                if !entry.iter().any(|e| e.trade_id == f.trade_id && e.side == f.side) {
                     added.push(f.clone());
                     entry.push(f);
                 }
@@ -966,7 +975,7 @@ impl OrderStore {
                 if has_real && f.trade_id.starts_with("local:") {
                     continue;
                 }
-                if !entry.iter().any(|e| e.trade_id == f.trade_id) {
+                if !entry.iter().any(|e| e.trade_id == f.trade_id && e.side == f.side) {
                     added.push(f.clone());
                     entry.push(f);
                 }
@@ -2310,6 +2319,31 @@ mod tests {
     }
 
     #[test]
+    fn append_and_record_fills_preserve_both_sides_of_self_trade_in_same_bucket() {
+        let store = OrderStore::new();
+        let make = |side: &str| TradeInfo {
+            trade_id: "self-999".into(),
+            order_id: String::new(),
+            client_order_id: String::new(),
+            account_id: "acc-l".into(),
+            exchange_id: "lighter".into(),
+            symbol: "BTC".into(),
+            side: side.into(),
+            price: 100.0,
+            quantity: 0.5,
+            fee: Some(0.0),
+            fee_currency: None,
+            timestamp: 1000,
+        };
+        store.append_fills("", vec![make("sell"), make("buy")]);
+        let fills = store.list_fills();
+        assert_eq!(fills.len(), 2, "both self-trade sides must be kept in RAM");
+        // Duplicate same (trade_id, side) is still deduplicated.
+        store.record_fills("", vec![make("sell"), make("buy")]);
+        assert_eq!(store.list_fills().len(), 2);
+    }
+
+    #[test]
     fn fill_cleanup_isolates_accounts_on_colliding_order_id() {
         let store = OrderStore::new();
         let shared_oid = "colliding-oid-77";
@@ -3288,5 +3322,49 @@ mod prop_tests {
         let loaded = db.load_trade_fills(100);
         assert!(loaded.iter().all(|f| f.client_order_id != "cloid-purge"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn insert_preserves_protection_metadata_from_existing_entry() {
+        let store = OrderStore::new();
+        let mut initial =
+            crate::store::orders::tests::sample_order("cloid-prot-keep", OrderStatus::Submitted, 1_000);
+        initial.reduce_only = true;
+        initial.is_position_tpsl = true;
+        initial.trigger_px = Some(95.5);
+        initial.tpsl = Some("sl".to_string());
+        store.insert(initial);
+
+        let mut update =
+            crate::store::orders::tests::sample_order("cloid-prot-keep", OrderStatus::Open, 2_000);
+        update.order_id = "oid-prot-1".to_string();
+        update.reduce_only = false;
+        update.is_position_tpsl = false;
+        update.trigger_px = None;
+        update.tpsl = None;
+        store.insert(update);
+
+        let stored = store.get("cloid-prot-keep").expect("stored order");
+        assert!(stored.reduce_only);
+        assert!(stored.is_position_tpsl);
+        assert_eq!(stored.trigger_px, Some(95.5));
+        assert_eq!(stored.tpsl.as_deref(), Some("sl"));
+    }
+
+    #[test]
+    fn insert_terminal_clears_unknown_oid_strikes() {
+        let store = OrderStore::new();
+        let initial =
+            crate::store::orders::tests::sample_order("cloid-unk-clear", OrderStatus::Unresolved, 1_000);
+        store.insert(initial);
+        assert_eq!(store.unknown_oid_strike("cloid-unk-clear", 1_500), 1);
+        assert_eq!(store.unknown_oid_strike("cloid-unk-clear", 2_000), 2);
+
+        let terminal =
+            crate::store::orders::tests::sample_order("cloid-unk-clear", OrderStatus::Canceled, 2_500);
+        store.insert(terminal);
+
+        // Strike table entry was cleared, so a fresh note restarts from 1.
+        assert_eq!(store.unknown_oid_strike("cloid-unk-clear", 3_000), 1);
     }
 }

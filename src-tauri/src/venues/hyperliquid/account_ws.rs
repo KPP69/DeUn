@@ -300,6 +300,9 @@ impl HyperliquidAdapter {
     /// ignored; a server `error` frame is logged (a rejected
     /// subscription must never fail silently).
     fn on_ws_text(&self, text: &str) {
+        if !self.running.load(std::sync::atomic::Ordering::Acquire) {
+            return;
+        }
         let Ok(v) = serde_json::from_str::<Value>(text) else {
             return;
         };
@@ -368,20 +371,7 @@ impl HyperliquidAdapter {
         if !dex.is_empty() && dex != "io" {
             return;
         }
-        let (ws_healthy, degraded) = {
-            let st = self.ws_state.lock().unwrap_or_else(|e| e.into_inner());
-            (st.is_healthy(), st.degraded)
-        };
-        let error = self
-            .last_error
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
-        let ok = self
-            .rest_ok
-            .load(std::sync::atomic::Ordering::SeqCst)
-            || ws_healthy;
-        let status = crate::core::util::live_status(ok, error.is_some()).to_string();
+        let status = crate::core::util::live_status(true, false).to_string();
         let latency_ms = self.latency_ms();
         let check_drift = !self.reconcile.in_grace(&self.account_id);
 
@@ -505,11 +495,13 @@ impl HyperliquidAdapter {
                 currency: "USDC".to_string(),
                 positions: merged.positions,
                 source: "ws".to_string(),
-                degraded,
-                error,
+                degraded: false,
+                error: None,
                 ts: crate::core::util::now_ms(),
             };
             map.insert(self.account_id.clone(), live.clone());
+            // Acyclic lock order `live -> last_error`.
+            *self.last_error.lock().unwrap_or_else(|e| e.into_inner()) = None;
             (live, old_positions, margin_changed)
         };
         let (live, old_positions, margin_changed) = outcome;

@@ -6,6 +6,7 @@ import { api } from "../../lib/tauri";
 import type { OrderInfo } from "../../lib/types";
 import { bookFresh, closePrice, type CloseTarget } from "../../hooks/useTradingData";
 import { useLiveStore } from "../../store/useLiveStore";
+import { matchLivePosition } from "./ProtectionModal";
 import { toast } from "../../store/useToastStore";
 
 /** Compute clamped fractional close quantity so 100% never rounds above `qty`. */
@@ -74,9 +75,7 @@ export default function CloseConfirm({
     target ? s.books[`${target.adapterId}:${target.symbol}`] : undefined,
   );
   const liveAccount = useLiveStore((s) => (target ? s.live[target.accountId] : undefined));
-  const livePosition = liveAccount?.positions.find(
-    (p) => p.symbol.toUpperCase() === target?.symbol.toUpperCase(),
-  );
+  const livePosition = matchLivePosition(liveAccount?.positions, target);
   const liveQty = !target
     ? 0
     : livePosition
@@ -96,9 +95,7 @@ export default function CloseConfirm({
   const confirm = async () => {
     if (!target || closing || closingRef.current) return;
     const acctLive = useLiveStore.getState().live[target.accountId];
-    const currentPos = acctLive?.positions.find(
-      (p) => p.symbol.toUpperCase() === target.symbol.toUpperCase(),
-    );
+    const currentPos = matchLivePosition(acctLive?.positions, target);
     const maxQty = currentPos ? Math.abs(currentPos.qty) : acctLive ? 0 : target.qty;
     if (maxQty <= 0) {
       toast.error("该持仓已平仓，无需重复下单");

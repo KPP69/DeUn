@@ -772,7 +772,27 @@ pub(crate) async fn cancel_open_orders_for_origin(
                 match crate::execution::cancel_order(&deps, &o.account_id, cancel_ref, &o.symbol)
                     .await
                 {
-                    Ok(_) => true,
+                    Ok(info)
+                        if info.error.is_none()
+                            && matches!(
+                                info.status,
+                                crate::core::types::OrderStatus::Canceled
+                                    | crate::core::types::OrderStatus::Filled
+                                    | crate::core::types::OrderStatus::Expired
+                            ) =>
+                    {
+                        true
+                    }
+                    Ok(info) => {
+                        tracing::warn!(
+                            order_id = %cancel_ref,
+                            symbol = %o.symbol,
+                            status = ?info.status,
+                            error = ?info.error,
+                            "[cancel_open_orders_for_origin] cancel order not confirmed"
+                        );
+                        false
+                    }
                     Err(e) => {
                         tracing::warn!(
                             order_id = %cancel_ref,

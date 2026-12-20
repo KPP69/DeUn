@@ -82,11 +82,8 @@ fn extract_ws_position_symbol(
         .map(|s| s.to_string())
         .or_else(|| {
             p.get("market_id")
-                .or_else(|| p.get("market_index"))
-                .and_then(|m| {
-                    m.as_u64()
-                        .or_else(|| m.as_str().and_then(|s| s.parse::<u64>().ok()))
-                })
+                .and_then(super::rest::u64_from)
+                .or_else(|| p.get("market_index").and_then(super::rest::u64_from))
                 .or_else(|| key_opt.and_then(|k| k.parse::<u64>().ok()))
                 .map(symbol_for)
         })
@@ -446,13 +443,13 @@ impl LighterAdapter {
         if !self.running.load(std::sync::atomic::Ordering::Acquire) {
             return;
         }
+        self.note_ws_heartbeat();
         let published = {
             let (ws_healthy, degraded) = {
                 let st = self.ws_state.lock().unwrap_or_else(|e| e.into_inner());
                 (st.is_healthy(), st.degraded)
             };
             let ok = self.rest_ok.load(std::sync::atomic::Ordering::SeqCst) || ws_healthy;
-            let status = crate::core::util::live_status(ok, false).to_string();
             let latency_ms = crate::venues::common::latency_ms_from(&self.last_rest_rtt);
             // Strict acyclic lock order: `live -> snapshot`, `live -> last_error`.
             let mut map = crate::core::util::write_recover(&self.live);
@@ -464,7 +461,8 @@ impl LighterAdapter {
                 snap.equity = equity;
                 snap.available = available;
             }
-            *self.last_error.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            let prev_err = self.last_error.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            let status = crate::core::util::live_status(ok, prev_err.is_some()).to_string();
             if let Some(entry) = map.get_mut(&self.account_id) {
                 entry.equity_usd = equity;
                 entry.available_usd = Some(available);
@@ -472,14 +470,13 @@ impl LighterAdapter {
                 entry.latency_ms = latency_ms;
                 entry.source = if ws_healthy { "ws" } else { "rest" }.to_string();
                 entry.degraded = degraded;
-                entry.error = None;
+                entry.error = prev_err;
                 entry.ts = now_ms();
                 Some(entry.clone())
             } else {
                 None
             }
         };
-        self.note_ws_frame();
         if let Some(live) = published {
             self.bus.publish(crate::bus::AppEvent::AccountLive(live));
         } else {
@@ -494,12 +491,7 @@ impl LighterAdapter {
         if is_snapshot && parse_ws_positions(pos_val, &|id| self.symbol_for(id)).is_none() {
             return;
         }
-        let (ws_healthy, degraded) = {
-            let st = self.ws_state.lock().unwrap_or_else(|e| e.into_inner());
-            (st.is_healthy(), st.degraded)
-        };
-        let ok = self.rest_ok.load(std::sync::atomic::Ordering::SeqCst) || ws_healthy;
-        let status = crate::core::util::live_status(ok, false).to_string();
+        let status = crate::core::util::live_status(true, false).to_string();
         let latency_ms = crate::venues::common::latency_ms_from(&self.last_rest_rtt);
         let published = {
             let mut map = crate::core::util::write_recover(&self.live);
@@ -546,8 +538,8 @@ impl LighterAdapter {
                 pnl_usd: pnl,
                 currency: self.network.currency().to_string(),
                 positions,
-                source: if ws_healthy { "ws" } else { "rest" }.to_string(),
-                degraded,
+                source: "ws".to_string(),
+                degraded: false,
                 error: None,
                 ts: now_ms(),
             };
@@ -579,15 +571,24 @@ impl LighterAdapter {
     }
 
     fn on_orders_frame(&self, v: &Value, is_snapshot: bool) {
+        if !self.running.load(std::sync::atomic::Ordering::Acquire) {
+            return;
+        }
         let Some(orders_map) = v["orders"].as_object() else {
             return;
         };
         self.note_ws_frame();
         let mut open_orders: Vec<Order> = Vec::new();
-        for list in orders_map.values() {
+        for (mkt_key, list) in orders_map {
+            let map_mkt_id = mkt_key.parse::<u64>().ok();
             if let Some(arr) = list.as_array() {
                 for item in arr {
                     let mut info = self.parse_order_object(item, "");
+                    if info.symbol.is_empty() {
+                        if let Some(id) = map_mkt_id {
+                            info.symbol = self.symbol_for(id);
+                        }
+                    }
                     // Lighter WS carries its 48-bit decimal `client_order_index`, not
                     // DeUn's 128-bit `0x...` `client_order_id`. Correlate via
                     // `client_index_to_cloid` first (works even before `order_id` is
@@ -629,6 +630,9 @@ impl LighterAdapter {
     }
 
     fn on_trades_frame(&self, v: &Value) {
+        if !self.running.load(std::sync::atomic::Ordering::Acquire) {
+            return;
+        }
         let Some(trades_map) = v["trades"].as_object() else {
             return;
         };
@@ -647,58 +651,66 @@ impl LighterAdapter {
                     }
                     let ask_acc = u64_from(&t["ask_account_id"]);
                     let bid_acc = u64_from(&t["bid_account_id"]);
-                    let (side, order_id, client_id_val) = if ask_acc == Some(self.account_index) {
-                        ("sell", id_str(&t["ask_id"]), t.get("ask_client_id"))
-                    } else if bid_acc == Some(self.account_index) {
-                        ("buy", id_str(&t["bid_id"]), t.get("bid_client_id"))
-                    } else {
+                    let mut legs: Vec<(&str, String, Option<&Value>)> = Vec::with_capacity(2);
+                    if ask_acc == Some(self.account_index) {
+                        legs.push(("sell", id_str(&t["ask_id"]), t.get("ask_client_id")));
+                    }
+                    if bid_acc == Some(self.account_index) {
+                        legs.push(("buy", id_str(&t["bid_id"]), t.get("bid_client_id")));
+                    }
+                    if legs.is_empty() {
                         let is_ask = t["is_maker_ask"].as_bool().unwrap_or(false);
-                        (
+                        legs.push((
                             if is_ask { "sell" } else { "buy" },
                             id_str(&t["trade_id"]),
                             None,
-                        )
-                    };
-                    let cloid = client_id_val
-                        .and_then(|v| {
-                            v.as_i64()
-                                .or_else(|| v.as_str().and_then(|s| s.parse::<i64>().ok()))
-                        })
-                        .and_then(|idx| self.cloid_for_client_index(idx))
-                        .or_else(|| {
-                            self.orders
-                                .get_by_account_oid(&self.account_id, &order_id)
-                                .map(|o| o.client_order_id)
-                        })
-                        .unwrap_or_else(|| {
-                            if order_id.is_empty() {
-                                String::new()
-                            } else {
-                                format!("{}:oid:{}", self.account_id, order_id)
-                            }
-                        });
+                        ));
+                    }
                     let symbol = t["symbol"]
                         .as_str()
                         .filter(|s| !s.is_empty())
                         .map(|s| s.to_string())
                         .unwrap_or_else(|| sym_fallback.clone());
-                    let fill = TradeInfo {
-                        trade_id: id_str(&t["trade_id"]),
-                        exchange_id: self.id.clone(),
-                        order_id,
-                        client_order_id: cloid.clone(),
-                        account_id: self.account_id.clone(),
-                        symbol,
-                        side: side.to_string(),
-                        price: f64_from(&t["price"]),
-                        quantity: qty,
-                        fee: None,
-                        fee_currency: Some(self.network.currency().to_string()),
-                        timestamp: t["timestamp"].as_i64().map(to_ms).unwrap_or_else(now_ms),
-                    };
-                    match by_cloid.iter_mut().find(|(c, _)| *c == cloid) {
-                        Some((_, vec)) => vec.push(fill),
-                        None => by_cloid.push((cloid, vec![fill])),
+                    let price = f64_from(&t["price"]);
+                    let ts = t["timestamp"].as_i64().map(to_ms).unwrap_or_else(now_ms);
+                    let trade_id = id_str(&t["trade_id"]);
+                    for (side, order_id, client_id_val) in legs {
+                        let cloid = client_id_val
+                            .and_then(|v| {
+                                v.as_i64()
+                                    .or_else(|| v.as_str().and_then(|s| s.parse::<i64>().ok()))
+                            })
+                            .and_then(|idx| self.cloid_for_client_index(idx))
+                            .or_else(|| {
+                                self.orders
+                                    .get_by_account_oid(&self.account_id, &order_id)
+                                    .map(|o| o.client_order_id)
+                            })
+                            .unwrap_or_else(|| {
+                                if order_id.is_empty() {
+                                    String::new()
+                                } else {
+                                    format!("{}:oid:{}", self.account_id, order_id)
+                                }
+                            });
+                        let fill = TradeInfo {
+                            trade_id: trade_id.clone(),
+                            exchange_id: self.id.clone(),
+                            order_id,
+                            client_order_id: cloid.clone(),
+                            account_id: self.account_id.clone(),
+                            symbol: symbol.clone(),
+                            side: side.to_string(),
+                            price,
+                            quantity: qty,
+                            fee: None,
+                            fee_currency: Some(self.network.currency().to_string()),
+                            timestamp: ts,
+                        };
+                        match by_cloid.iter_mut().find(|(c, _)| *c == cloid) {
+                            Some((_, vec)) => vec.push(fill),
+                            None => by_cloid.push((cloid, vec![fill])),
+                        }
                     }
                 }
             }
@@ -1062,6 +1074,7 @@ mod tests {
             orders.clone(),
             reconcile,
         );
+        adapter.running.store(true, std::sync::atomic::Ordering::SeqCst);
 
         let cloid = "0x00112233445566778899aabbccddeeff".to_string();
         let cidx = cloid_to_client_order_index(&cloid).expect("client_order_index");
@@ -1366,6 +1379,7 @@ mod tests {
             orders.clone(),
             Arc::new(ReconcileState::new()),
         );
+        adapter.running.store(true, std::sync::atomic::Ordering::SeqCst);
 
         let ask_cloid = "0x00112233445566778899aabbccddeeff".to_string();
         let ask_cidx = cloid_to_client_order_index(&ask_cloid).expect("ask_cidx");
@@ -1497,6 +1511,8 @@ mod tests {
         };
         let acc_a = make_adapter("acc-a", 101);
         let acc_b = make_adapter("acc-b", 202);
+        acc_a.running.store(true, std::sync::atomic::Ordering::SeqCst);
+        acc_b.running.store(true, std::sync::atomic::Ordering::SeqCst);
 
         let frame_a = serde_json::json!({
             "orders": {
@@ -1732,5 +1748,130 @@ mod tests {
         });
         let res2 = merge_ws_positions(&mut merged, &mut unknown, &inc, &|_| String::new(), false);
         assert_eq!(res2, Some(None));
+    }
+
+    #[test]
+    fn extract_ws_position_symbol_falls_back_when_primary_market_id_is_null() {
+        let p = serde_json::json!({
+            "market_id": null,
+            "market_index": "2"
+        });
+        let sym = extract_ws_position_symbol(None, &p, &|id| match id {
+            2 => "ETH".to_string(),
+            _ => String::new(),
+        });
+        assert_eq!(sym, "ETH");
+    }
+
+    #[test]
+    fn on_orders_frame_falls_back_to_orders_map_key_market_id() {
+        use std::collections::HashMap;
+        use std::sync::{Arc, RwLock};
+        use crate::bus::EventBus;
+        use crate::reconcile::ReconcileState;
+        use crate::store::orders::OrderStore;
+        use crate::venues::lighter::sign::LighterSigner;
+        use crate::venues::lighter::{LighterAdapter, LighterNetwork};
+
+        let sk = "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728";
+        let signer = Arc::new(LighterSigner::new(304, 4, 10, sk.to_string()).expect("signer"));
+        let adapter = LighterAdapter::new(
+            "lighter",
+            LighterNetwork::Mainnet,
+            10,
+            4,
+            signer,
+            "acc-lighter-map-key".into(),
+            EventBus::new(16),
+            Arc::new(RwLock::new(HashMap::new())),
+            Arc::new(OrderStore::new()),
+            Arc::new(ReconcileState::new()),
+        );
+        adapter.running.store(true, std::sync::atomic::Ordering::SeqCst);
+        {
+            let mut syms = adapter.symbols.lock().unwrap();
+            syms.insert(7, "SOL".to_string());
+        }
+        let frame = serde_json::json!({
+            "orders": {
+                "7": [{
+                    "order_index": "555",
+                    "client_order_index": 42,
+                    "is_ask": false,
+                    "price": "150.0",
+                    "initial_base_amount": "1.0",
+                    "filled_base_amount": "0.0",
+                    "status": "open"
+                }]
+            }
+        });
+        adapter.on_orders_frame(&frame, true);
+        let all = adapter.orders.list();
+        let ord = all.iter().find(|o| o.order_id == "555").expect("order stored");
+        assert_eq!(ord.symbol, "SOL");
+    }
+
+    #[test]
+    fn on_trades_frame_records_both_legs_on_self_trade_and_ignores_frames_when_stopped() {
+        use std::collections::HashMap;
+        use std::sync::{Arc, RwLock};
+        use crate::bus::EventBus;
+        use crate::reconcile::ReconcileState;
+        use crate::store::orders::OrderStore;
+        use crate::venues::lighter::sign::{cloid_to_client_order_index, LighterSigner};
+        use crate::venues::lighter::{LighterAdapter, LighterNetwork};
+
+        let orders = Arc::new(OrderStore::new());
+        let sk = "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728";
+        let signer = Arc::new(LighterSigner::new(304, 4, 42, sk.to_string()).expect("signer"));
+        let adapter = LighterAdapter::new(
+            "lighter",
+            LighterNetwork::Mainnet,
+            42,
+            4,
+            signer,
+            "acc-lighter-self-trade".into(),
+            EventBus::new(16),
+            Arc::new(RwLock::new(HashMap::new())),
+            orders.clone(),
+            Arc::new(ReconcileState::new()),
+        );
+        let ask_cloid = "0xaa112233445566778899aabbccddeeff".to_string();
+        let bid_cloid = "0xbb112233445566778899aabbccddeeff".to_string();
+        let ask_cidx = cloid_to_client_order_index(&ask_cloid).expect("ask_cidx");
+        let bid_cidx = cloid_to_client_order_index(&bid_cloid).expect("bid_cidx");
+        adapter.remember_client_index(ask_cidx, &ask_cloid);
+        adapter.remember_client_index(bid_cidx, &bid_cloid);
+
+        let frame = serde_json::json!({
+            "type": "update/account_all_trades",
+            "trades": {
+                "0": [{
+                    "trade_id": 2001,
+                    "ask_account_id": 42,
+                    "bid_account_id": 42,
+                    "ask_id": 9001,
+                    "bid_id": 9002,
+                    "ask_client_id": ask_cidx,
+                    "bid_client_id": bid_cidx,
+                    "symbol": "ETH",
+                    "price": "2500.0",
+                    "size": "0.5",
+                    "timestamp": 1700000100
+                }]
+            }
+        });
+
+        // Stopped adapter must ignore the frame completely.
+        adapter.on_trades_frame(&frame);
+        assert!(orders.list_fills().is_empty());
+
+        // Running adapter must record BOTH sell and buy fills for the self-trade.
+        adapter.running.store(true, std::sync::atomic::Ordering::SeqCst);
+        adapter.on_trades_frame(&frame);
+        let fills = orders.list_fills();
+        assert_eq!(fills.len(), 2);
+        assert!(fills.iter().any(|f| f.client_order_id == ask_cloid && f.side == "sell"));
+        assert!(fills.iter().any(|f| f.client_order_id == bid_cloid && f.side == "buy"));
     }
 }

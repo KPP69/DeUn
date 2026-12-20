@@ -462,8 +462,8 @@ impl LighterAdapter {
             .filter(|s| !s.is_empty())
             .or_else(|| {
                 v.get("market_index")
-                    .or_else(|| v.get("market_id"))
-                    .and_then(|m| m.as_u64())
+                    .and_then(super::rest::u64_from)
+                    .or_else(|| v.get("market_id").and_then(super::rest::u64_from))
                     .map(|id| self.symbol_for(id))
             })
             .unwrap_or_default();
@@ -482,7 +482,7 @@ impl LighterAdapter {
         };
         let order_id = v
             .get("order_index")
-            .and_then(|n| n.as_u64())
+            .and_then(super::rest::u64_from)
             .map(|n| n.to_string())
             .unwrap_or_else(|| id_str(&v["order_id"]));
         let client_order_id = if cloid.is_empty() {
@@ -576,7 +576,7 @@ impl LighterAdapter {
                 if let Some(idx) = Self::orders_of(&v)
                     .first()
                     .and_then(|o| o.get("order_index"))
-                    .and_then(|n| n.as_u64())
+                    .and_then(super::rest::u64_from)
                 {
                     return Some(idx);
                 }
@@ -1191,7 +1191,7 @@ impl LighterAdapter {
         for row in Self::orders_of(&active) {
             if row
                 .get("order_index")
-                .and_then(|n| n.as_u64())
+                .and_then(super::rest::u64_from)
                 .is_some_and(|n| n == oid)
             {
                 return Ok(self.parse_order_object(&row, &cloid));
@@ -1206,7 +1206,7 @@ impl LighterAdapter {
         for row in Self::orders_of(&inactive) {
             if row
                 .get("order_index")
-                .and_then(|n| n.as_u64())
+                .and_then(super::rest::u64_from)
                 .is_some_and(|n| n == oid)
             {
                 return Ok(self.parse_order_object(&row, &cloid));
@@ -1867,5 +1867,57 @@ mod tests {
                 assert!((exec_px - 100.0).abs() < 1e-9);
             }
         }
+    }
+
+    #[test]
+    fn parse_order_object_resolves_string_encoded_market_index_and_market_id() {
+        let adapter = test_adapter();
+        {
+            let mut syms = adapter.symbols.lock().unwrap();
+            syms.insert(1, "BTC".to_string());
+            syms.insert(2, "ETH".to_string());
+        }
+        let by_index = serde_json::json!({
+            "order_index": 1001,
+            "client_order_index": 123,
+            "market_symbol": "",
+            "market_index": "1",
+            "is_ask": false,
+            "price": "100.0",
+            "initial_base_amount": "1.0",
+            "filled_base_amount": "0.0",
+            "status": "open"
+        });
+        let info1 = adapter.parse_order_object(&by_index, "cloid-1");
+        assert_eq!(info1.symbol, "BTC");
+
+        let by_id = serde_json::json!({
+            "order_index": 1002,
+            "client_order_index": 124,
+            "market_id": "2",
+            "is_ask": true,
+            "price": "200.0",
+            "initial_base_amount": "1.0",
+            "filled_base_amount": "0.0",
+            "status": "open"
+        });
+        let info2 = adapter.parse_order_object(&by_id, "cloid-2");
+        assert_eq!(info2.symbol, "ETH");
+
+        // Null primary market_index must fall back to market_id, and string order_index must parse.
+        let null_primary = serde_json::json!({
+            "order_index": "998877",
+            "client_order_index": 125,
+            "market_index": null,
+            "market_id": "2",
+            "is_ask": false,
+            "price": "205.0",
+            "initial_base_amount": "1.0",
+            "filled_base_amount": "0.0",
+            "status": "open"
+        });
+        let info3 = adapter.parse_order_object(&null_primary, "cloid-3");
+        assert_eq!(info3.symbol, "ETH");
+        assert_eq!(info3.order_id, "998877");
     }
 }

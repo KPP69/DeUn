@@ -1590,6 +1590,8 @@ pub async fn close_strategy_positions_with_context(
         };
         let (opened_at, rec_symbol, rec_notional, rec_fee, net_pnl_usd) =
             if let Some(open) = open_round {
+                let qty_a = if open_a { open.rem_qty_a() } else { 0.0 };
+                let qty_b = if open_b { open.rem_qty_b() } else { 0.0 };
                 let px_a = if exit_px_a > 0.0 {
                     exit_px_a
                 } else {
@@ -1600,20 +1602,36 @@ pub async fn close_strategy_positions_with_context(
                 } else {
                     open.entry_px_b
                 };
-                let pnl_a = if open.side_a == "buy" {
-                    (px_a - open.entry_px_a) * open.qty
+                let pnl_a = if qty_a > 0.0 {
+                    if open.side_a == "buy" {
+                        (px_a - open.entry_px_a) * qty_a
+                    } else {
+                        (open.entry_px_a - px_a) * qty_a
+                    }
                 } else {
-                    (open.entry_px_a - px_a) * open.qty
+                    0.0
                 };
-                let pnl_b = if open.side_a == "buy" {
-                    (open.entry_px_b - px_b) * open.qty
+                let pnl_b = if qty_b > 0.0 {
+                    if open.side_a == "buy" {
+                        (open.entry_px_b - px_b) * qty_b
+                    } else {
+                        (px_b - open.entry_px_b) * qty_b
+                    }
                 } else {
-                    (px_b - open.entry_px_b) * open.qty
+                    0.0
                 };
-                let calc_exit_fee = open.qty * px_a * fee_rate_a + open.qty * px_b * fee_rate_b;
+                let calc_exit_fee = qty_a * px_a * fee_rate_a + qty_b * px_b * fee_rate_b;
                 let total_fee = open.entry_fee_usd + calc_exit_fee;
                 let net_pnl = pnl_a + pnl_b - total_fee;
-                let rec_notional = if open.notional_usd > 0.0 {
+                let rec_notional = if open_a && open_b && !open.partial_closed && open.notional_usd > 0.0 {
+                    open.notional_usd
+                } else if qty_a > 0.0 && qty_b > 0.0 {
+                    let n = 0.5 * (qty_a * open.entry_px_a + qty_b * open.entry_px_b);
+                    if n > 0.0 { n } else { fallback_notional }
+                } else if qty_a > 0.0 || qty_b > 0.0 {
+                    let n = qty_a * open.entry_px_a + qty_b * open.entry_px_b;
+                    if n > 0.0 { n } else { fallback_notional }
+                } else if open.notional_usd > 0.0 {
                     open.notional_usd
                 } else {
                     fallback_notional

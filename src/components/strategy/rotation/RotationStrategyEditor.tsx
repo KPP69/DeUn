@@ -83,7 +83,7 @@ export default function RotationStrategyEditor({
   const handleSubmit = async () => {
     if (saving) return;
     const res = await saveRotation({
-      id: instance?.id ?? null,
+      id: editingId,
       legA: { exchangeId: rotDraft.exA, accountId: rotDraft.accA, symbol: "" },
       legB: { exchangeId: rotDraft.exB, accountId: rotDraft.accB, symbol: "" },
       params: rotDraft.params,

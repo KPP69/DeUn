@@ -182,6 +182,67 @@ fn resolve_cached_close_pnl(
     }
 }
 
+/// Compute notional and one-way taker close fee for residual legs flattened during
+/// `run_reconcile` after prior partial closes. Uses `max(qa, qb)` for notional and
+/// sums each flattened leg's taker fee so imbalanced residual legs are never undercounted.
+#[cfg(test)]
+fn compute_residual_flatten_tranche(
+    res_qa: f64,
+    res_qb: f64,
+    mark_px: f64,
+    taker_fee_a: f64,
+    taker_fee_b: f64,
+) -> (f64, f64) {
+    if !mark_px.is_finite() || mark_px <= 0.0 {
+        return (0.0, 0.0);
+    }
+    let qa = if res_qa.is_finite() && res_qa > 0.0 { res_qa } else { 0.0 };
+    let qb = if res_qb.is_finite() && res_qb > 0.0 { res_qb } else { 0.0 };
+    let notional = (qa.max(qb) * mark_px).max(0.0);
+    let fee_a = if taker_fee_a.is_finite() && taker_fee_a > 0.0 { qa * mark_px * taker_fee_a } else { 0.0 };
+    let fee_b = if taker_fee_b.is_finite() && taker_fee_b > 0.0 { qb * mark_px * taker_fee_b } else { 0.0 };
+    (notional, (fee_a + fee_b).max(0.0))
+}
+
+/// Compute per-leg notional, taker fee, and realized uPnL for reconcile flatten fills.
+/// Each leg contributes half of paired notional (`0.5 * (qa * px_a + qb * px_b)`) and
+/// its own proportional share of `upnl_a` / `upnl_b`, guaranteeing exact conservation
+/// across multi-tick asynchronous reconciles without cross-leg uPnL skew or notional inflation.
+#[allow(clippy::too_many_arguments)]
+fn compute_reconcile_fill_tranche(
+    filled_a: f64,
+    filled_b: f64,
+    pre_qa: f64,
+    pre_qb: f64,
+    px_a: f64,
+    px_b: f64,
+    upnl_a: f64,
+    upnl_b: f64,
+    taker_fee_a: f64,
+    taker_fee_b: f64,
+) -> (f64, f64, f64) {
+    let fa = if filled_a.is_finite() && filled_a > 0.0 { filled_a } else { 0.0 };
+    let fb = if filled_b.is_finite() && filled_b > 0.0 { filled_b } else { 0.0 };
+    let pa = if px_a.is_finite() && px_a > 0.0 { px_a } else { 0.0 };
+    let pb = if px_b.is_finite() && px_b > 0.0 { px_b } else { 0.0 };
+    let notional = (0.5 * (fa * pa + fb * pb)).max(0.0);
+    let fee_a = if taker_fee_a.is_finite() && taker_fee_a > 0.0 { fa * pa * taker_fee_a } else { 0.0 };
+    let fee_b = if taker_fee_b.is_finite() && taker_fee_b > 0.0 { fb * pb * taker_fee_b } else { 0.0 };
+    let share_a = if pre_qa.is_finite() && pre_qa.abs() > 1e-12 {
+        (fa / pre_qa.abs()).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let share_b = if pre_qb.is_finite() && pre_qb.abs() > 1e-12 {
+        (fb / pre_qb.abs()).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let ua = if upnl_a.is_finite() { upnl_a * share_a } else { 0.0 };
+    let ub = if upnl_b.is_finite() { upnl_b * share_b } else { 0.0 };
+    (notional, (fee_a + fee_b).max(0.0), ua + ub)
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn complete_rotation_close(
     deps: &RunnerDeps,
@@ -202,12 +263,14 @@ async fn complete_rotation_close(
     urgent: bool,
     now: i64,
     cancel_open_orders: bool,
+    funding_notional_override: Option<f64>,
 ) {
     let cached = lock_recover(&cache.last_non_flat_pnl).remove(&inst.id);
     let cached_pnl = resolve_cached_close_pnl(cached, fallback_cached_pnl);
     let fallback_fee_bps = fallback_round_trip_fee_bps(params.maker_leg_mode, fees_a, fees_b);
     let (final_notional, final_fee, final_upnl) =
         compute_flat_close_totals(state, cached_pnl, mark_px, fallback_fee_bps);
+    let funding_notional = funding_notional_override.unwrap_or(final_notional);
     accrue_final_funding_on_close_live(
         deps,
         inst,
@@ -216,7 +279,7 @@ async fn complete_rotation_close(
         fees_a,
         fees_b,
         base_sym,
-        final_notional,
+        funding_notional,
         mark_px,
         now,
     );
@@ -269,13 +332,13 @@ fn leg_step_sizes(
 
 /// Confirm both legs' live positions via authoritative REST (`crate::reconcile::fetch_pair_positions_authoritative`).
 /// Fails closed (`None`) if either adapter is unavailable or REST fails.
-async fn fetch_authoritative_observed_legs(
+async fn fetch_authoritative_observed_legs_detailed(
     deps: &RunnerDeps,
     inst: &StrategyInstance,
     sym_a: &str,
     sym_b: &str,
     base: &ObservedLegs,
-) -> Option<ObservedLegs> {
+) -> Option<(ObservedLegs, f64, f64)> {
     let adapter_a = deps.exec.sync.adapter(&inst.leg_a.account_id)?;
     let adapter_b = deps.exec.sync.adapter(&inst.leg_b.account_id)?;
     let (pos_list_a, pos_list_b) =
@@ -284,14 +347,30 @@ async fn fetch_authoritative_observed_legs(
     let (qty_b, upnl_b, mark_b) = sum_leg_positions(&pos_list_b, sym_b);
     let upnl = upnl_a + upnl_b;
     let mark_px = mark_a.or(mark_b).unwrap_or(base.mark_px);
-    Some(ObservedLegs {
-        qty_a,
-        qty_b,
-        unrealized_pnl_usd: upnl,
-        mark_px,
-        est_round_trip_cost_usd: base.est_round_trip_cost_usd,
-        accrued_funding_usd: base.accrued_funding_usd,
-    })
+    Some((
+        ObservedLegs {
+            qty_a,
+            qty_b,
+            unrealized_pnl_usd: upnl,
+            mark_px,
+            est_round_trip_cost_usd: base.est_round_trip_cost_usd,
+            accrued_funding_usd: base.accrued_funding_usd,
+        },
+        upnl_a,
+        upnl_b,
+    ))
+}
+
+async fn fetch_authoritative_observed_legs(
+    deps: &RunnerDeps,
+    inst: &StrategyInstance,
+    sym_a: &str,
+    sym_b: &str,
+    base: &ObservedLegs,
+) -> Option<ObservedLegs> {
+    fetch_authoritative_observed_legs_detailed(deps, inst, sym_a, sym_b, base)
+        .await
+        .map(|(legs, _, _)| legs)
 }
 
 /// Map `RotationPhase` to the canonical frontend `statusPhase` keys used by `StrategyList.tsx`.
@@ -721,7 +800,7 @@ pub async fn tick_rotation_strategy(
                     persist_and_cache(deps, cache, inst, &state, now_ms()).await;
                     for ac in after_cmds {
                         if matches!(ac, RotationCommand::SyncProtect) {
-                            sync_protect_orders(deps, inst, &mut state, &params).await;
+                            sync_protect_orders(deps, cache, inst, &mut state, &params).await;
                         }
                     }
                 }
@@ -908,7 +987,7 @@ pub async fn tick_rotation_strategy(
             for cmd in cmds {
                 match cmd {
                     RotationCommand::SyncProtect => {
-                        sync_protect_orders(deps, inst, &mut state, &params).await;
+                        sync_protect_orders(deps, cache, inst, &mut state, &params).await;
                     }
                     RotationCommand::StartClose { reason, urgent } => {
                         if !urgent {
@@ -985,6 +1064,7 @@ pub async fn tick_rotation_strategy(
                             false,
                             now,
                             true,
+                            None,
                         )
                         .await;
                     }
@@ -1075,6 +1155,7 @@ pub async fn tick_rotation_strategy(
                                     urgent,
                                     now,
                                     true,
+                                    None,
                                 )
                                 .await;
                                 let (s_next, _) = step(
@@ -1154,7 +1235,7 @@ pub async fn tick_rotation_strategy(
                         needed_bps,
                     }) = exit_dec
                     {
-                        sync_protect_orders(deps, inst, &mut state, &params).await;
+                        sync_protect_orders(deps, cache, inst, &mut state, &params).await;
                         update_stats_note(
                             deps,
                             &inst.id,
@@ -1287,7 +1368,7 @@ pub async fn tick_rotation_strategy(
                 state = s_next;
                 persist_and_cache(deps, cache, inst, &state, ts).await;
                 if cmds.iter().any(|c| matches!(c, RotationCommand::SyncProtect)) {
-                    sync_protect_orders(deps, inst, &mut state, &params).await;
+                    sync_protect_orders(deps, cache, inst, &mut state, &params).await;
                 }
                 return;
             } else {
@@ -1760,6 +1841,7 @@ async fn run_close(
                     urgent,
                     now,
                     false,
+                    None,
                 )
                 .await;
                 let (s_next, _) = step(
@@ -1968,7 +2050,7 @@ async fn run_close(
                     state.last_reason = Some(note.clone());
                     deps.exec.bus.log("info", "策略", note.clone());
                     update_stats_note(deps, &inst.id, &note, now);
-                    sync_protect_orders(deps, inst, state, params).await;
+                    sync_protect_orders(deps, cache, inst, state, params).await;
                 }
                 CloseHedgedDecision::ImbalanceDetected => {
                     let imb_reason = format!(
@@ -1988,7 +2070,7 @@ async fn run_close(
             }
         }
         TwoLegOutcome::TradingBound { reason } => {
-            sync_protect_orders(deps, inst, state, params).await;
+            sync_protect_orders(deps, cache, inst, state, params).await;
             let (s_next, _) = step(
                 state,
                 RotationEvent::TradingBoundHit {
@@ -2011,7 +2093,7 @@ async fn run_close(
             *state = s_next;
         }
         TwoLegOutcome::NoFill { .. } | TwoLegOutcome::RolledBack { .. } => {
-            sync_protect_orders(deps, inst, state, params).await;
+            sync_protect_orders(deps, cache, inst, state, params).await;
         }
     }
     persist_and_cache(deps, cache, inst, state, now_ms()).await;
@@ -2092,7 +2174,8 @@ async fn run_reconcile(
     }
     let (step_a, step_b) = leg_step_sizes(deps, inst, sym_a, sym_b);
     let base_legs = observe_legs(deps, inst, sym_a, sym_b, 0.0, None, 0.0);
-    let Some(legs) = fetch_authoritative_observed_legs(deps, inst, sym_a, sym_b, &base_legs).await
+    let Some((legs, upnl_a, upnl_b)) =
+        fetch_authoritative_observed_legs_detailed(deps, inst, sym_a, sym_b, &base_legs).await
     else {
         return;
     };
@@ -2110,7 +2193,7 @@ async fn run_reconcile(
             ),
         );
         persist_and_cache(deps, cache, inst, state, now).await;
-        sync_protect_orders(deps, inst, state, params).await;
+        sync_protect_orders(deps, cache, inst, state, params).await;
         return;
     }
     if legs.both_flat(step_a, step_b) && state.opened_at_ms.is_none() {
@@ -2152,9 +2235,9 @@ async fn run_reconcile(
             ORPHAN_SLIPPAGE_STEPS,
         )
         .await
-        .map(|_| ())
+        .map(Some)
     } else {
-        Ok(())
+        Ok(None)
     };
 
     let res_b = if legs.qty_b.abs() >= eps_b {
@@ -2171,10 +2254,80 @@ async fn run_reconcile(
             ORPHAN_SLIPPAGE_STEPS,
         )
         .await
-        .map(|_| ())
+        .map(Some)
     } else {
-        Ok(())
+        Ok(None)
     };
+
+    let fees_a = account_fees_fraction(&deps.db, &inst.leg_a.account_id).unwrap_or((0.00045, 0.00015));
+    let fees_b = account_fees_fraction(&deps.db, &inst.leg_b.account_id).unwrap_or((0.00045, 0.00015));
+    let record_partial_reconcile_fills =
+        |st: &mut RotationState,
+         ord_a: Option<&crate::core::types::OrderInfo>,
+         ord_b: Option<&crate::core::types::OrderInfo>,
+         now_ts: i64| -> f64 {
+            let filled_a = ord_a
+                .map(|o| {
+                    if o.filled_quantity.is_finite() && o.filled_quantity > 0.0 {
+                        o.filled_quantity.min(legs.qty_a.abs())
+                    } else {
+                        0.0
+                    }
+                })
+                .unwrap_or(0.0);
+            let filled_b = ord_b
+                .map(|o| {
+                    if o.filled_quantity.is_finite() && o.filled_quantity > 0.0 {
+                        o.filled_quantity.min(legs.qty_b.abs())
+                    } else {
+                        0.0
+                    }
+                })
+                .unwrap_or(0.0);
+            if filled_a <= 1e-12 && filled_b <= 1e-12 {
+                return 0.0;
+            }
+            let px_a = ord_a
+                .and_then(|o| o.average_fill_price)
+                .filter(|p| p.is_finite() && *p > 0.0)
+                .unwrap_or(mark_px_a);
+            let px_b = ord_b
+                .and_then(|o| o.average_fill_price)
+                .filter(|p| p.is_finite() && *p > 0.0)
+                .unwrap_or(mark_px_b);
+            let (part_notional, part_fee, part_upnl) = compute_reconcile_fill_tranche(
+                filled_a,
+                filled_b,
+                legs.qty_a,
+                legs.qty_b,
+                px_a,
+                px_b,
+                upnl_a,
+                upnl_b,
+                fees_a.0,
+                fees_b.0,
+            );
+            accumulate_closed_tranche(st, part_notional, part_fee, part_upnl);
+            if part_notional > 0.0 {
+                let funding_sym = st
+                    .active_symbol
+                    .clone()
+                    .unwrap_or_else(|| sym_a.to_string());
+                accrue_final_funding_on_close_live(
+                    deps,
+                    inst,
+                    st,
+                    params,
+                    fees_a,
+                    fees_b,
+                    &funding_sym,
+                    part_notional,
+                    legs.mark_px,
+                    now_ts,
+                );
+            }
+            part_notional
+        };
 
     let now = now_ms();
     if let Some(bound_err) = [res_a.as_ref().err(), res_b.as_ref().err()]
@@ -2183,6 +2336,12 @@ async fn run_reconcile(
         .find(|e| crate::core::error::is_trading_bound_error(e))
         .cloned()
     {
+        record_partial_reconcile_fills(
+            state,
+            res_a.as_ref().ok().and_then(|o| o.as_ref()),
+            res_b.as_ref().ok().and_then(|o| o.as_ref()),
+            now,
+        );
         let (s_next, _) = step(
             state,
             RotationEvent::TradingBoundHit {
@@ -2195,7 +2354,19 @@ async fn run_reconcile(
         persist_and_cache(deps, cache, inst, state, now).await;
         return;
     }
-    if let Err(err) = res_a.and(res_b) {
+    if res_a.is_err() || res_b.is_err() {
+        record_partial_reconcile_fills(
+            state,
+            res_a.as_ref().ok().and_then(|o| o.as_ref()),
+            res_b.as_ref().ok().and_then(|o| o.as_ref()),
+            now,
+        );
+        let err = res_a
+            .as_ref()
+            .err()
+            .or_else(|| res_b.as_ref().err())
+            .cloned()
+            .unwrap_or_default();
         let note = format!("单腿修复平仓失败，保持修复状态重试: {err}");
         state.phase = RotationPhase::Reconciling;
         state.last_reason = Some(note.clone());
@@ -2209,6 +2380,12 @@ async fn run_reconcile(
         .await
         .is_some_and(|post| post.both_flat(step_a, step_b));
     if !post_flat {
+        record_partial_reconcile_fills(
+            state,
+            res_a.as_ref().ok().and_then(|o| o.as_ref()),
+            res_b.as_ref().ok().and_then(|o| o.as_ref()),
+            now,
+        );
         let note = "单腿修复后 REST 核验尚未归零或查仓失败，保持修复状态等待重试".to_string();
         state.phase = RotationPhase::Reconciling;
         state.last_reason = Some(note.clone());
@@ -2223,8 +2400,21 @@ async fn run_reconcile(
         .active_symbol
         .clone()
         .unwrap_or_else(|| sym_a.to_string());
-    let fees_a = account_fees_fraction(&deps.db, &inst.leg_a.account_id).unwrap_or((0.00045, 0.00015));
-    let fees_b = account_fees_fraction(&deps.db, &inst.leg_b.account_id).unwrap_or((0.00045, 0.00015));
+    let residual_funding_notional = if state.closed_tranche_notional_usd > 0.0
+        || state.closed_tranche_fee_usd > 0.0
+        || state.closed_tranche_pnl_usd != 0.0
+    {
+        let _ = record_partial_reconcile_fills(
+            state,
+            res_a.as_ref().ok().and_then(|o| o.as_ref()),
+            res_b.as_ref().ok().and_then(|o| o.as_ref()),
+            now,
+        );
+        // All tranches (including any final-tick fills above) have already accrued funding.
+        Some(0.0)
+    } else {
+        None
+    };
     complete_rotation_close(
         deps,
         cache,
@@ -2244,6 +2434,7 @@ async fn run_reconcile(
         true,
         now,
         true,
+        residual_funding_notional,
     )
     .await;
     let (s_next, _) = step(
@@ -2268,6 +2459,7 @@ fn is_confirmed_live_protect_order(status: crate::core::types::OrderStatus) -> b
 
 async fn sync_protect_orders(
     deps: &RunnerDeps,
+    cache: &RotationRuntimeCache,
     inst: &StrategyInstance,
     state: &mut RotationState,
     params: &RotationParams,
@@ -2466,6 +2658,7 @@ async fn sync_protect_orders(
                     );
                     deps.exec.bus.log("error", "策略", msg.clone());
                     state.last_reason = Some(msg.clone());
+                    persist_and_cache(deps, cache, inst, state, now_ms()).await;
                     update_stats_note(deps, &inst.id, &msg, now_ms());
                     let mut stats = lock_recover(&deps.stats);
                     let entry = stats.entry(inst.id.clone()).or_default();
@@ -4670,4 +4863,34 @@ mod tests {
         assert!((raw_notional - 200.0).abs() < 1e-9);
     }
 
+    #[test]
+    fn compute_reconcile_fill_tranche_conserves_per_leg_upnl_and_notional_across_ticks() {
+        // Tick 1: Leg A (uPnL +100) flattens 0.4 of 1.0 @ 102; Leg B (uPnL -90) fails (0.0 filled).
+        let (n1, f1, u1) = compute_reconcile_fill_tranche(
+            0.4, 0.0, 1.0, -1.0, 102.0, 100.0, 100.0, -90.0, 0.0005, 0.0004,
+        );
+        // Tick 2: Leg A remaining 0.6 (uPnL +60) @ 102 and Leg B 1.0 (uPnL -90) @ 100 flatten.
+        let (n2, f2, u2) = compute_reconcile_fill_tranche(
+            0.6, 1.0, 0.6, -1.0, 102.0, 100.0, 60.0, -90.0, 0.0005, 0.0004,
+        );
+        // Total notional = 0.5 * (1.0 * 102 + 1.0 * 100) = 101.0 (no 1.4x inflation).
+        assert!(((n1 + n2) - 101.0).abs() < 1e-9, "got notional {}", n1 + n2);
+        // Total fee = 1.0 * 102 * 0.0005 + 1.0 * 100 * 0.0004 = 0.051 + 0.04 = 0.091.
+        assert!(((f1 + f2) - 0.091).abs() < 1e-9, "got fee {}", f1 + f2);
+        // Total uPnL = +40 + (+60 - 90) = +10.0 (no cross-leg skew).
+        assert!(((u1 + u2) - 10.0).abs() < 1e-9, "got upnl {}", u1 + u2);
+        // Tick 3 stale REST zero-fill adds nothing (no double-counting).
+        let (n3, f3, u3) = compute_reconcile_fill_tranche(
+            0.0, 0.0, 1.0, -1.0, 102.0, 100.0, 100.0, -90.0, 0.0005, 0.0004,
+        );
+        assert_eq!((n3, f3, u3), (0.0, 0.0, 0.0));
+    }
+
+    #[test]
+    fn compute_residual_flatten_tranche_accounts_for_imbalanced_legs() {
+        let (notional, fee) = compute_residual_flatten_tranche(0.4, 0.2, 100.0, 0.0005, 0.0004);
+        assert!((notional - 40.0).abs() < 1e-9);
+        // 40 * 0.0005 + 20 * 0.0004 = 0.02 + 0.008 = 0.028
+        assert!((fee - 0.028).abs() < 1e-9);
+    }
 }

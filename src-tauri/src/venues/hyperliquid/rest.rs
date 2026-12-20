@@ -792,9 +792,9 @@ impl HyperliquidAdapter {
                 }
             }
             *self.snapshot.lock().unwrap_or_else(|e| e.into_inner()) = snap.clone();
+            *self.last_error.lock().unwrap_or_else(|e| e.into_inner()) = None;
             (live, old_positions, check_drift, held_sticky)
         };
-        *self.last_error.lock().unwrap_or_else(|e| e.into_inner()) = None;
         crate::venues::common::record_rest_state(
             &self.rest_ok,
             &self.last_rest_rtt,
@@ -858,7 +858,11 @@ impl HyperliquidAdapter {
         }
         *self.last_poll.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
         let started = Instant::now();
-        match self.fetch_account_state_raw(force, started).await {
+        let res = self.fetch_account_state_raw(force, started).await;
+        if !self.running.load(Ordering::Acquire) {
+            return;
+        }
+        match res {
             Ok(fetched) => {
                 crate::venues::common::rest_poll_record_ok(&backoff_key);
                 self.apply_fetched_account_state(fetched, force, started);

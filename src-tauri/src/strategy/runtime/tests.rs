@@ -627,6 +627,68 @@ async fn close_strategy_positions_flattens_both_legs_and_records_history() {
 }
 
 #[tokio::test]
+async fn manual_close_after_partial_leg_a_close_books_only_open_leg_b_pnl_and_fee() {
+    let now = now_ms();
+    let h = harness(now).await;
+    fill_both(&h);
+    let inst = cached_strategies(&h.deps.db)
+        .unwrap()
+        .into_iter()
+        .find(|s| s.id == h.inst_id)
+        .unwrap();
+    // Simulate an OpenRound where Leg A was already closed (qty_a = Some(0.0)) and only Leg B (0.05 short @ 90_000) remains.
+    // Set Leg A mark_px way off (99_000) so any phantom Leg A PnL would be huge (+450 USD).
+    {
+        let mut rounds = h.deps.open_rounds.lock().unwrap();
+        rounds.insert(
+            inst.id.clone(),
+            crate::strategy::round_tracker::OpenRound {
+                opened_at: now - 10_000,
+                symbol: "BTC".to_string(),
+                exchange_a: inst.leg_a.exchange_id.clone(),
+                exchange_b: inst.leg_b.exchange_id.clone(),
+                entry_px_a: 90_000.0,
+                entry_px_b: 90_000.0,
+                qty: 0.05,
+                side_a: "buy".to_string(),
+                notional_usd: 4_500.0,
+                entry_fee_usd: 0.0,
+                partial_closed: true,
+                qty_a: Some(0.0),
+                qty_b: Some(0.05),
+            },
+        );
+    }
+    // Live positions: Leg A is flat, Leg B has 0.05 short.
+    set_position_pnl(&h.deps, "acc-a", "BTC", "long", 0.0, 99_000.0, 0.0);
+    set_position_pnl(&h.deps, "acc-b", "io:BTC", "short", 0.05, 90_000.0, 0.0);
+    *h.fake_a.rest_positions.lock().unwrap() = Some(Ok(vec![]));
+    *h.fake_b.rest_positions.lock().unwrap() = Some(Ok(
+        h.deps.exec.sync.live_states().into_iter().find(|l| l.account_id == "acc-b").unwrap().positions
+    ));
+
+    let msg = close_strategy_positions_with_rounds(
+        &h.deps.exec,
+        &h.deps.db,
+        &h.inst_id,
+        Some(&h.deps.open_rounds),
+    )
+    .await
+    .expect("manual close succeeds");
+    assert!(msg.contains("1"), "only leg B closed: {msg}");
+
+    let recs = h.deps.db.list_strategy_records(10).expect("list records");
+    assert_eq!(recs.len(), 1, "one StrategyRecord persisted");
+    // Leg B short entered @ 90_000 and exited near 90_000; if Leg A phantom PnL (+450 USD) were booked,
+    // net_pnl_usd would be far from ~0.
+    assert!(
+        recs[0].net_pnl_usd.abs() < 50.0,
+        "must not book phantom Leg A PnL when only Leg B was open, got net_pnl_usd={}",
+        recs[0].net_pnl_usd
+    );
+}
+
+#[tokio::test]
 async fn manual_close_partial_failure_does_not_double_record_strategy_pnl() {
     let now = now_ms();
     let h = harness(now).await;
@@ -1219,6 +1281,9 @@ mod prop_tests {
                 side_a: "buy".into(),
                 notional_usd: 8975.0,
                 entry_fee_usd: 1.5,
+                partial_closed: false,
+                qty_a: None,
+                qty_b: None,
             },
         );
 

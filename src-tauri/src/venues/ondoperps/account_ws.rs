@@ -227,8 +227,7 @@ impl OndoPerpsAdapter {
         let Ok((equity, available, pnl)) = parse_balance(bal_obj) else {
             return;
         };
-        self.note_ws_frame();
-        *self.last_error.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        self.note_ws_heartbeat();
         // Merge only balance fields into the existing `self.live` entry so
         // balance-only frames never overwrite fresh fill-updated `live.positions`
         // and never reset fill deduplication via `orders.note_snapshot`.
@@ -238,12 +237,6 @@ impl OndoPerpsAdapter {
                 (st.is_healthy(), st.degraded)
             };
             let ok = self.rest_ok.load(std::sync::atomic::Ordering::SeqCst) || ws_healthy;
-            let error = self
-                .last_error
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .clone();
-            let status = crate::core::util::live_status(ok, error.is_some()).to_string();
             let latency_ms = crate::venues::common::latency_ms_from(&self.last_rest_rtt);
             let mut map = crate::core::util::write_recover(&self.live);
             if !self.running.load(std::sync::atomic::Ordering::Acquire) {
@@ -255,6 +248,8 @@ impl OndoPerpsAdapter {
                 snap.available_usd = available;
                 snap.pnl_usd = pnl;
             }
+            let prev_err = self.last_error.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            let status = crate::core::util::live_status(ok, prev_err.is_some()).to_string();
             if let Some(entry) = map.get_mut(&self.account_id) {
                 entry.equity_usd = equity;
                 entry.available_usd = Some(available);
@@ -263,7 +258,7 @@ impl OndoPerpsAdapter {
                 entry.latency_ms = latency_ms;
                 entry.source = if ws_healthy { "ws" } else { "rest" }.to_string();
                 entry.degraded = degraded;
-                entry.error = error;
+                entry.error = prev_err;
                 entry.ts = now_ms();
                 Some(entry.clone())
             } else {
@@ -290,14 +285,10 @@ impl OndoPerpsAdapter {
         } else {
             None
         };
-        self.note_ws_frame();
-        let (ws_healthy, degraded) = {
-            let st = self.ws_state.lock().unwrap_or_else(|e| e.into_inner());
-            (st.is_healthy(), st.degraded)
-        };
-        let ok = self.rest_ok.load(std::sync::atomic::Ordering::SeqCst) || ws_healthy;
         let latency_ms = crate::venues::common::latency_ms_from(&self.last_rest_rtt);
-        let source = if ws_healthy { "ws" } else { "rest" }.to_string();
+        let source = "ws".to_string();
+        let degraded = false;
+        let ok = true;
 
         let live = {
             let mut map = crate::core::util::write_recover(&self.live);
@@ -340,15 +331,19 @@ impl OndoPerpsAdapter {
                 ts: now_ms(),
             };
             map.insert(self.account_id.clone(), live.clone());
+            *self.last_error.lock().unwrap_or_else(|e| e.into_inner()) = None;
             live
         };
-        *self.last_error.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        self.note_ws_frame();
         self.orders.note_snapshot(&self.account_id, recv);
         self.bus.publish(crate::bus::AppEvent::AccountLive(live));
         self.maybe_log_first_frame(recv);
     }
 
     fn on_orders_frame(&self, data: &Value) {
+        if !self.running.load(std::sync::atomic::Ordering::Acquire) {
+            return;
+        }
         let Some(arr) = data.as_array() else {
             return;
         };
@@ -368,6 +363,9 @@ impl OndoPerpsAdapter {
     }
 
     fn on_fills_frame(&self, data: &Value, is_snapshot: bool) {
+        if !self.running.load(std::sync::atomic::Ordering::Acquire) {
+            return;
+        }
         let Some(arr) = data.as_array() else {
             return;
         };
@@ -946,5 +944,21 @@ mod tests {
         // Stale full snapshot older than watermark `t1` must be rejected by accept_snapshot.
         adapter.on_positions_frame(&serde_json::json!([]), true, t1 - Duration::from_millis(5));
         assert_eq!(live.read().unwrap().get("acc-ondo-inc").unwrap().positions.len(), 2);
+
+        // Stopped adapter receiving a late balancePerps frame must not clear last_error.
+        adapter.running.store(false, std::sync::atomic::Ordering::SeqCst);
+        *adapter.last_error.lock().unwrap() = Some("disconnect err".to_string());
+        adapter.on_balance_frame(
+            &serde_json::json!({
+                "totalEquity": "5000.0",
+                "availableBalance": "4000.0",
+                "unrealizedPnl": "0.0"
+            }),
+            Instant::now(),
+        );
+        assert_eq!(
+            adapter.last_error.lock().unwrap().as_deref(),
+            Some("disconnect err")
+        );
     }
 }

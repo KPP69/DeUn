@@ -348,6 +348,13 @@ async fn execute_maker_then_taker(
     }
 
     let filled_maker = maker_order.filled_quantity;
+    if !filled_maker.is_finite() || filled_maker < 0.0 {
+        return TwoLegOutcome::Imbalanced {
+            reason: format!(
+                "Maker 成交数量异常 ({filled_maker})，禁止对冲并交由单腿修复"
+            ),
+        };
+    }
     if filled_maker <= 0.0 {
         return TwoLegOutcome::NoFill {
             reason: if canceled_by_flag {
@@ -664,10 +671,10 @@ async fn execute_dual_ioc(
 /// 2% hedge tolerance relative to `filled_maker`, preventing `(filled_maker - filled_taker).max(0.0)`
 /// from clamping the excess to `0.0` and calling `rollback_fn(0.0)`.
 fn check_taker_overfill(filled_maker: f64, filled_taker: f64) -> Option<TwoLegOutcome> {
-    if !filled_maker.is_finite() || !filled_taker.is_finite() {
+    if !filled_maker.is_finite() || !filled_taker.is_finite() || filled_maker < 0.0 || filled_taker < 0.0 {
         Some(TwoLegOutcome::Imbalanced {
             reason: format!(
-                "成交数量非有限值 (Maker={filled_maker}, Taker={filled_taker})，交由单腿修复核实"
+                "成交数量非法 (Maker={filled_maker}, Taker={filled_taker})，交由单腿修复核实"
             ),
         })
     } else if filled_taker > filled_maker * 1.02 {
@@ -942,6 +949,14 @@ mod tests {
         ));
         assert!(matches!(
             check_taker_overfill(1.0, f64::INFINITY),
+            Some(TwoLegOutcome::Imbalanced { .. })
+        ));
+        assert!(matches!(
+            check_taker_overfill(1.0, -0.5),
+            Some(TwoLegOutcome::Imbalanced { .. })
+        ));
+        assert!(matches!(
+            check_taker_overfill(-0.1, 0.0),
             Some(TwoLegOutcome::Imbalanced { .. })
         ));
     }

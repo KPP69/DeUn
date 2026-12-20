@@ -115,7 +115,7 @@ impl ArcusAdapter {
             &self.account_id,
             &self.id,
             snap.equity_usd,
-            Some(snap.available_usd),
+            snap.available_usd,
             Some(snap.pnl_usd),
             "USDG".to_string(),
             snap.positions,
@@ -178,7 +178,7 @@ impl ArcusAdapter {
         let (equity, available, pnl, positions) = parse_account(&v)?;
         Ok(Snapshot {
             equity_usd: equity,
-            available_usd: available,
+            available_usd: Some(available),
             pnl_usd: pnl,
             positions,
         })
@@ -217,7 +217,7 @@ impl ArcusAdapter {
                 status: crate::core::util::live_status(true, false).to_string(),
                 latency_ms: Some(rtt.as_millis() as u64),
                 equity_usd: snap.equity_usd,
-                available_usd: Some(snap.available_usd),
+                available_usd: snap.available_usd,
                 pnl_usd: Some(snap.pnl_usd),
                 currency: "USDG".to_string(),
                 positions: snap.positions.clone(),
@@ -228,9 +228,9 @@ impl ArcusAdapter {
             };
             map.insert(self.account_id.clone(), live.clone());
             *self.snapshot.lock().unwrap_or_else(|e| e.into_inner()) = snap;
+            *self.last_error.lock().unwrap_or_else(|e| e.into_inner()) = None;
             live
         };
-        *self.last_error.lock().unwrap_or_else(|e| e.into_inner()) = None;
         crate::venues::common::record_rest_state(
             &self.rest_ok,
             &self.last_rest_rtt,
@@ -255,7 +255,11 @@ impl ArcusAdapter {
         }
         *self.last_poll.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
         let started = Instant::now();
-        match self.fetch_account_state().await {
+        let res = self.fetch_account_state().await;
+        if !self.running.load(Ordering::Acquire) {
+            return;
+        }
+        match res {
             Ok(snap) => {
                 crate::venues::common::rest_poll_record_ok(&backoff_key);
                 self.apply_polled_snapshot(snap, force, started);
@@ -1065,7 +1069,7 @@ mod tests {
 
         let stale_snap = Snapshot {
             equity_usd: 10000.0,
-            available_usd: 10000.0,
+            available_usd: Some(10000.0),
             pnl_usd: 0.0,
             positions: vec![],
         };

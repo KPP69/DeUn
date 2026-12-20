@@ -585,6 +585,9 @@ pub(crate) trait AccountWsLifecycle {
     /// A heartbeat/pong frame arrived: refresh monotonic last-frame time
     /// without clearing `degraded`, `last_error`, or flipping `source` to `"ws"`.
     fn note_ws_heartbeat(&self) {
+        if !self.ws_running_flag().load(Ordering::Acquire) {
+            return;
+        }
         let mut st = self.ws_state_lock().lock().unwrap_or_else(|e| e.into_inner());
         st.on_frame(Instant::now());
     }
@@ -601,13 +604,13 @@ pub(crate) trait AccountWsLifecycle {
         if was_degraded {
             st.degraded = false;
             drop(st);
-            *self.last_error_lock().lock().unwrap_or_else(|e| e.into_inner()) = None;
             let status = crate::core::util::live_status(true, false).to_string();
             let updated = {
                 let mut map = crate::core::util::write_recover(self.live_map_ref());
                 if !self.ws_running_flag().load(Ordering::Acquire) {
                     return;
                 }
+                *self.last_error_lock().lock().unwrap_or_else(|e| e.into_inner()) = None;
                 if let Some(entry) = map.get_mut(self.ws_account_id()) {
                     entry.degraded = false;
                     entry.status = status;
@@ -667,7 +670,13 @@ pub(crate) trait AccountWsLifecycle {
     }
 
     fn touch_live_ts(&self) {
+        if !self.ws_running_flag().load(Ordering::Acquire) {
+            return;
+        }
         let mut map = crate::core::util::write_recover(self.live_map_ref());
+        if !self.ws_running_flag().load(Ordering::Acquire) {
+            return;
+        }
         if let Some(entry) = map.get_mut(self.ws_account_id()) {
             entry.ts = crate::core::util::now_ms();
         }
@@ -1048,6 +1057,8 @@ async fn run_private_ws_once<H: PrivateWsHandler>(
                         detach(&format!("{venue} 私有 WS RPC 发送超时"));
                         return Err((format!("账户 WS RPC 发送失败：{e}"), false));
                     }
+                } else {
+                    rpc_rx = None;
                 }
             }
             _ = ping_tick.tick() => {
