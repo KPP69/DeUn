@@ -395,6 +395,13 @@ export type RotationSignalRow = {
   fundingScore?: number;
   autoDepthCapBps?: number;
   expectedNetUsd?: number;
+  effectiveCostBps?: number;
+  stressCostBps?: number;
+  optimalQtyRatio?: number;
+  optimalHoldHours?: number;
+  diffusionHorizonHours?: number;
+  expectedNetBps?: number;
+  hasFreshBook?: boolean;
 };
 
 export type RotationSignalReport = {

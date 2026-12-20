@@ -436,6 +436,81 @@ pub fn round_trip_cost_bps(
     cost.is_finite().then_some(cost)
 }
 
+/// Executable basis in bps using actual top-of-book taker prices (`long_ask` to buy,
+/// `short_bid` to sell): positive means selling higher than buying.
+pub fn executable_bbo_basis_bps(
+    long_asks: &[(f64, f64)],
+    short_bids: &[(f64, f64)],
+) -> Option<f64> {
+    let long_ask = long_asks.first().map(|l| l.0)?;
+    let short_bid = short_bids.first().map(|l| l.0)?;
+    basis_bps(long_ask, short_bid)
+}
+
+/// Role-aware round-trip execution depth cost `(effective_depth_bps, stress_4x_depth_bps)` for `qty`.
+///
+/// - `stress_4x_depth_bps` is always the worst-case 4x Taker L2 sweep cost (used for corridor solvency).
+/// - `effective_depth_bps` prices Taker legs at exact L2 VWAP round-trip cost, and Maker legs at a
+///   realistic fallback + adverse-selection expectation (`p_fb = 0.25` taker fallback + `0.75` passive
+///   adverse-selection reserve bounded in `[0.30, 1.50] bps` per leg).
+/// - When both legs are flagged as Maker (`BothMaker`), one leg fills passively and the other hedges
+///   as Taker, so the tighter-spread leg is priced as Taker and the wider-spread leg as Maker.
+pub fn role_aware_depth_cost_bps(
+    long_asks: &[(f64, f64)],
+    long_bids: &[(f64, f64)],
+    short_asks: &[(f64, f64)],
+    short_bids: &[(f64, f64)],
+    qty: f64,
+    long_is_maker: bool,
+    short_is_maker: bool,
+) -> Option<(f64, f64)> {
+    let long_buy = strict_vwap_for_qty(long_asks, qty)?;
+    let long_sell = strict_vwap_for_qty(long_bids, qty)?;
+    let short_buy = strict_vwap_for_qty(short_asks, qty)?;
+    let short_sell = strict_vwap_for_qty(short_bids, qty)?;
+    let mid4 = 0.25 * (long_buy + long_sell + short_buy + short_sell);
+    if !mid4.is_finite() || mid4 <= 0.0 {
+        return None;
+    }
+    let long_taker_bps = ((long_buy - long_sell).max(0.0) / mid4) * 10_000.0;
+    let short_taker_bps = ((short_buy - short_sell).max(0.0) / mid4) * 10_000.0;
+    let stress_4x = long_taker_bps + short_taker_bps;
+    if !stress_4x.is_finite() {
+        return None;
+    }
+
+    let top_spread_bps = |asks: &[(f64, f64)], bids: &[(f64, f64)]| -> f64 {
+        match (asks.first(), bids.first()) {
+            (Some(&(a, _)), Some(&(b, _))) if a > b && b > 0.0 => {
+                ((a - b) / (0.5 * (a + b))) * 10_000.0
+            }
+            _ => 0.0,
+        }
+    };
+    let maker_leg_cost = |taker_bps: f64, top_sp: f64| -> f64 {
+        let p_fb = 0.25_f64;
+        let adv_reserve = (0.25 * top_sp).clamp(0.30, 1.50);
+        // Never exceed full taker crossing cost on ultra-tight books.
+        (p_fb * taker_bps + (1.0 - p_fb) * adv_reserve).min(taker_bps)
+    };
+
+    let long_top = top_spread_bps(long_asks, long_bids);
+    let short_top = top_spread_bps(short_asks, short_bids);
+
+    let effective = match (long_is_maker, short_is_maker) {
+        (false, false) => stress_4x,
+        (true, false) => maker_leg_cost(long_taker_bps, long_top) + short_taker_bps,
+        (false, true) => long_taker_bps + maker_leg_cost(short_taker_bps, short_top),
+        (true, true) => {
+            // BothMaker executes as 1 Maker + 1 Taker hedge; average both symmetric possibilities.
+            let c1 = maker_leg_cost(long_taker_bps, long_top) + short_taker_bps;
+            let c2 = long_taker_bps + maker_leg_cost(short_taker_bps, short_top);
+            0.5 * (c1 + c2)
+        }
+    };
+    effective.is_finite().then_some((effective, stress_4x))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

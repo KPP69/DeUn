@@ -471,6 +471,236 @@ pub fn omega_rank_score(
     }
 }
 
+/// Outlier-resistant median saturation mapping `[0, +inf) -> [0, 1)`.
+/// Maps `val == median` to `0.5`, preventing a single extreme squeeze from
+/// compressing all other candidates' normalized scores toward `0.0`.
+pub fn median_saturate(val: f64, median: f64) -> f64 {
+    if !val.is_finite() || val <= 0.0 {
+        return 0.0;
+    }
+    if !median.is_finite() || median <= 0.0 {
+        return 1.0;
+    }
+    (val / (val + median)).clamp(0.0, 1.0)
+}
+
+/// Pure real-time data inputs for continuous survival-EV evaluation (zero static asset/time/depth fences).
+#[derive(Clone, Copy, Debug)]
+pub struct SurvivalEvInput {
+    /// Conservative hourly funding spread in bps/h (`min(live, next)` when next is published).
+    pub s_1h_bps: f64,
+    /// Role-aware effective round-trip cost in bps (`rt_fee + effective_depth`).
+    pub c_eff_bps: f64,
+    /// Online funding-spread decay hazard rate (`h^-1`, >= 0.0).
+    pub lambda_f: f64,
+    /// Live basis volatility estimate in bps (`>= 0.0`).
+    pub sigma_basis_bps: f64,
+    /// Ornstein-Uhlenbeck basis mean-reversion rate (`h^-1`, > 0.0).
+    pub kappa_b: f64,
+    /// Soft-close corridor half-width in percent (e.g. `1.76` for `±1.76%`).
+    pub close_corridor_pct: f64,
+    /// Live 1h mark-price volatility estimate in percent (e.g. `0.50` for `0.50%/h`).
+    pub sigma_mark_1h_pct: f64,
+}
+
+/// Pure real-time survival-EV evaluation output on a single unified clock.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SurvivalEvEval {
+    /// Brownian corridor diffusion survival horizon `H_diff` in hours.
+    pub h_diff_hours: f64,
+    /// Exact all-in breakeven hours `T_be` where cumulative funding covers `c_eff_bps` (`None` if unrecoverable).
+    pub breakeven_hours: Option<f64>,
+    /// Optimal target holding horizon `H*` in hours (maximizing 60% turnover velocity subject to `EV >= 0`).
+    pub optimal_hold_hours: f64,
+    /// Risk-adjusted expected net PnL in bps at `H*` (`>= 0.0` satisfies `至少不亏`).
+    pub expected_net_bps: f64,
+    /// Annualized net APR (%) consistent with `(expected_net_bps / optimal_hold_hours) * 87.60`.
+    pub net_apr_pct: f64,
+    /// True iff `s_1h_bps > 0`, `T_be <= H_diff`, and `expected_net_bps >= 0`.
+    pub feasible: bool,
+}
+
+/// Evaluate expected cumulative carry, saturating OU basis risk, Brownian corridor diffusion
+/// survival horizon `H_diff`, exact breakeven `T_be`, and optimal horizon `H*`.
+pub fn evaluate_survival_ev(input: &SurvivalEvInput) -> SurvivalEvEval {
+    let s0 = if input.s_1h_bps.is_finite() {
+        input.s_1h_bps
+    } else {
+        0.0
+    };
+    let c_eff = if input.c_eff_bps.is_finite() {
+        input.c_eff_bps
+    } else {
+        f64::INFINITY
+    };
+    let lam = if input.lambda_f.is_finite() && input.lambda_f > 0.0 {
+        input.lambda_f
+    } else {
+        0.0
+    };
+    let sig_b = if input.sigma_basis_bps.is_finite() && input.sigma_basis_bps > 0.0 {
+        input.sigma_basis_bps
+    } else {
+        0.0
+    };
+    let kappa_b = if input.kappa_b.is_finite() && input.kappa_b > 0.0 {
+        input.kappa_b
+    } else {
+        1.0
+    };
+    let d_close = if input.close_corridor_pct.is_finite() && input.close_corridor_pct > 0.0 {
+        input.close_corridor_pct
+    } else {
+        0.5
+    };
+    let sig_m = if input.sigma_mark_1h_pct.is_finite() && input.sigma_mark_1h_pct > 0.05 {
+        input.sigma_mark_1h_pct
+    } else {
+        0.05
+    };
+
+    // Brownian Mean First Passage Time conservative survival horizon (50% of d^2 / sigma^2).
+    let ratio = d_close / sig_m;
+    let h_diff_hours = (0.50 * ratio * ratio).clamp(0.25, 720.0);
+
+    let carry_at = |t_h: f64| -> f64 {
+        if lam > 1e-9 {
+            s0 * (1.0 - (-lam * t_h).exp()) / lam
+        } else {
+            s0 * t_h
+        }
+    };
+    let ou_risk_at = |t_h: f64| -> f64 {
+        0.25 * sig_b * (1.0 - (-2.0 * kappa_b * t_h).exp()).max(0.0).sqrt()
+    };
+    let ev_at = |t_h: f64| -> f64 { carry_at(t_h) - c_eff - ou_risk_at(t_h) };
+
+    if !c_eff.is_finite() || s0 <= 0.0 {
+        let h_opt = h_diff_hours.clamp(0.25, 1.0);
+        let ev = if c_eff.is_finite() {
+            ev_at(h_opt)
+        } else {
+            -10_000.0
+        };
+        return SurvivalEvEval {
+            h_diff_hours,
+            breakeven_hours: None,
+            optimal_hold_hours: h_opt,
+            expected_net_bps: ev,
+            net_apr_pct: (ev / h_opt) * 87.60,
+            feasible: false,
+        };
+    }
+
+    // Closed-form raw breakeven T_be where G(T_be) = c_eff.
+    let breakeven_hours = if c_eff <= 0.0 {
+        Some(0.0)
+    } else if lam > 1e-9 {
+        let x = lam * c_eff / s0;
+        if x < 1.0 {
+            Some(-(1.0 - x).ln() / lam)
+        } else {
+            None
+        }
+    } else {
+        Some(c_eff / s0)
+    };
+
+    // Find earliest risk-adjusted breakeven T_risk_be in [0.25, h_diff_hours] where EV(T) >= 0.
+    // Because EV(T) is concave-then-decreasing under exponential decay, also track best EV on grid.
+    let mut best_t = h_diff_hours;
+    let mut best_ev = ev_at(h_diff_hours);
+    let mut first_nonneg_t: Option<f64> = None;
+
+    let steps = 48usize;
+    let log_lo = 0.25_f64.ln();
+    let log_hi = h_diff_hours.ln();
+    for i in 0..=steps {
+        let frac = i as f64 / steps as f64;
+        let t = (log_lo + frac * (log_hi - log_lo)).exp().clamp(0.25, h_diff_hours);
+        let ev = ev_at(t);
+        if ev >= 0.0 && first_nonneg_t.is_none() {
+            first_nonneg_t = Some(t);
+        }
+        if ev > best_ev {
+            best_ev = ev;
+            best_t = t;
+        }
+    }
+
+    let (optimal_hold_hours, expected_net_bps, feasible) = match (breakeven_hours, first_nonneg_t) {
+        (Some(t_be), Some(t_ok)) if t_be <= h_diff_hours => {
+            // Earliest risk-adjusted breakeven with a modest 1.15x carry cushion (bounded by best_t
+            // and h_diff_hours) maximizes 60% volume turnover while protecting `至少不亏`.
+            let target = (t_ok.max(t_be) * 1.15).clamp(t_ok, best_t.max(t_ok).min(h_diff_hours));
+            let ev_target = ev_at(target);
+            if ev_target >= 0.0 {
+                (target, ev_target, true)
+            } else {
+                (t_ok, ev_at(t_ok), true)
+            }
+        }
+        _ => (best_t, best_ev, false),
+    };
+
+    let net_apr_pct = if optimal_hold_hours > 0.0 && expected_net_bps.is_finite() {
+        (expected_net_bps / optimal_hold_hours) * 87.60
+    } else {
+        -10_000.0
+    };
+
+    SurvivalEvEval {
+        h_diff_hours,
+        breakeven_hours,
+        optimal_hold_hours,
+        expected_net_bps,
+        net_apr_pct,
+        feasible,
+    }
+}
+
+/// 3-tier Ω composite score enforcing:
+/// 1. Tradable & `expected_net_bps >= 0` (`至少不亏`) ranked by `60% volume + 40% net funding`.
+/// 2. Blocked with fresh book ranked by closeness to breakeven (`expected_net_bps` deficit).
+/// 3. Stale/missing book ranked at the bottom.
+pub fn omega_rank_score_tiered(
+    tradable: bool,
+    has_fresh_book: bool,
+    expected_net_bps: f64,
+    volume_norm: f64,
+    funding_norm: f64,
+    tie_net_apr_pct: f64,
+) -> f64 {
+    let v = if volume_norm.is_finite() {
+        volume_norm.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let f = if funding_norm.is_finite() {
+        funding_norm.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let apr = if tie_net_apr_pct.is_finite() {
+        tie_net_apr_pct.clamp(-10_000.0, 100_000.0)
+    } else {
+        -10_000.0
+    };
+    let ev = if expected_net_bps.is_finite() {
+        expected_net_bps.clamp(-50_000.0, 50_000.0)
+    } else {
+        -50_000.0
+    };
+    let utility_60_40 = (OMEGA_WEIGHT_VOLUME * v + OMEGA_WEIGHT_FUNDING * f) * 100.0;
+    if tradable && ev >= 0.0 {
+        1_000_000.0 + utility_60_40 * 10.0 + apr * 1e-3
+    } else if has_fresh_book {
+        ev + utility_60_40 * 1e-3
+    } else {
+        -100_000.0 + apr * 1e-3
+    }
+}
+
 /// Helper converting `Decimal` to `f64` safely for UI/DTO serialization.
 pub fn dec_to_f64(d: Decimal) -> f64 {
     d.to_f64().unwrap_or(0.0)

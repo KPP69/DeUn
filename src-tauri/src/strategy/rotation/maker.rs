@@ -503,7 +503,7 @@ async fn execute_maker_then_taker(
         }
         // Adverse-selection guard: if Maker has zero fill and Taker opposite BBO drifted adversely
         // by > ADVERSE_TAKER_DRIFT_BPS, pull our stale resting Maker quote immediately.
-        if maker_order.filled_quantity <= 0.0 && initial_taker_ref > 0.0 {
+        if (quantity - maker_order.filled_quantity) > quantity * 0.02 && initial_taker_ref > 0.0 {
             let live_taker = fresh_taker_ref_price(exec, taker_leg, now_ms());
             if live_taker.is_finite() && live_taker > 0.0 {
                 let adverse_bps = if taker_leg.side == "buy" {
@@ -519,7 +519,7 @@ async fn execute_maker_then_taker(
         }
         // Toxic-fill OBI guard: cancel resting 0-filled Maker quote when top-3 opposing
         // order-book imbalance exceeds OBI_CANCEL_THRESHOLD.
-        if maker_order.filled_quantity <= 0.0 {
+        if (quantity - maker_order.filled_quantity) > quantity * 0.02 {
             let mkey = (maker_leg.exchange_id.clone(), maker_leg.symbol.clone());
             let toxic = exec
                 .bus

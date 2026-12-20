@@ -581,6 +581,7 @@ async fn fetch_authoritative_observed_legs_detailed(
             mark_px,
             est_round_trip_cost_usd: base.est_round_trip_cost_usd,
             accrued_funding_usd: base.accrued_funding_usd,
+            settled_funding_usd: None,
             elastic_tp_bps: None,
             pay_next_funding_ms: base.pay_next_funding_ms,
             next_settlement_carry_bps: base.next_settlement_carry_bps,
@@ -640,8 +641,8 @@ pub async fn tick_rotation_strategy(
     let ts = now_ms();
     let fees_a = account_fees_fraction(&deps.db, &inst.leg_a.account_id);
     let fees_b = account_fees_fraction(&deps.db, &inst.leg_b.account_id);
-    let (taker_a, maker_a) = fees_a.unwrap_or((0.00045, 0.00015));
-    let (taker_b, maker_b) = fees_b.unwrap_or((0.00045, 0.00015));
+    let (taker_a, maker_a) = fees_a.unwrap_or((0.0, 0.0));
+    let (taker_b, maker_b) = fees_b.unwrap_or((0.0, 0.0));
 
     // Load cached or SQLite-persisted state (offloaded to blocking pool on cold start).
     let cached = lock_recover(&cache.states).get(&inst.id).cloned();
@@ -1046,6 +1047,13 @@ pub async fn tick_rotation_strategy(
                     };
                     let origin = format!("strategy:{}", inst.id);
                     let cancel_flag = deps.get_or_create_cancel_flag(&inst.id);
+                    let open_maker_timeout_sec = if best.auto_maker_timeout_sec.is_finite()
+                        && best.auto_maker_timeout_sec > 0.0
+                    {
+                        best.auto_maker_timeout_sec
+                    } else {
+                        params.maker_timeout_sec
+                    };
                     let outcome = execute_two_leg_with_cancel(
                         &deps.exec,
                         &TwoLegExecCtx {
@@ -1053,21 +1061,27 @@ pub async fn tick_rotation_strategy(
                             leg_b: &leg_b,
                             quantity: target_qty,
                             maker_mode: params.maker_leg_mode,
-                            maker_timeout_sec: params.maker_timeout_sec,
+                            maker_timeout_sec: open_maker_timeout_sec,
                             order_slippage_bps: params.order_slippage_bps,
                             origin: &origin,
                             cancel_flag: Some(&cancel_flag),
                         },
                     )
                     .await;
+                    let mut opened_entry_fee_usd = 0.0_f64;
                     let ev = match outcome {
                         TwoLegOutcome::Hedged {
                             filled_qty, avg_px, ..
-                        } => RotationEvent::OpenCompleted {
-                            now_ms: now_ms(),
-                            anchor_px: avg_px,
-                            filled_qty,
-                        },
+                        } => {
+                            let one_way_fee_bps = 0.5 * best.round_trip_fee_bps.max(0.0);
+                            opened_entry_fee_usd =
+                                (filled_qty * avg_px) * (one_way_fee_bps / 10_000.0);
+                            RotationEvent::OpenCompleted {
+                                now_ms: now_ms(),
+                                anchor_px: avg_px,
+                                filled_qty,
+                            }
+                        }
                         TwoLegOutcome::NoFill { reason } | TwoLegOutcome::RolledBack { reason } => {
                             clear_active_symbol_and_invalidate(deps, &inst.id);
                             RotationEvent::OpenAborted {
@@ -1086,6 +1100,9 @@ pub async fn tick_rotation_strategy(
                     };
                     let (s_after, after_cmds) = step(&state, ev, &params);
                     state = s_after;
+                    if state.phase == RotationPhase::Holding && opened_entry_fee_usd.is_finite() {
+                        state.entry_fee_usd = opened_entry_fee_usd.max(0.0);
+                    }
                     persist_and_cache(deps, cache, inst, &state, now_ms()).await;
                     for ac in after_cmds {
                         if matches!(ac, RotationCommand::SyncProtect) {
@@ -1295,6 +1312,7 @@ pub async fn tick_rotation_strategy(
                     }
                 }
                 legs.accrued_funding_usd = state.accrued_funding_usd;
+                legs.settled_funding_usd = Some(state.ledger_funding_usd);
                 legs.elastic_tp_bps = cur_row.map(|r| r.elastic_tp_bps);
                 legs.auto_hold_min = cur_row.map(|r| r.auto_hold_min);
                 legs.auto_hold_max = cur_row.map(|r| r.auto_hold_max);
@@ -1842,6 +1860,18 @@ fn compute_est_round_trip_cost_usd(
     notional * (total_bps / 10_000.0)
 }
 
+/// Remaining one-way exit cost (half of round-trip fees + depth) used in `HoldingTick`
+/// because entry slippage is already baked into live `unrealized_pnl_usd`.
+fn compute_est_exit_cost_usd(
+    qty_a: f64,
+    qty_b: f64,
+    mark_px: f64,
+    round_trip_fee_bps: f64,
+    depth_cost_bps: Option<f64>,
+) -> f64 {
+    0.5 * compute_est_round_trip_cost_usd(qty_a, qty_b, mark_px, round_trip_fee_bps, depth_cost_bps)
+}
+
 fn direction_matches(state_dir: Option<DirectionChoice>, row_dir: &str) -> bool {
     match state_dir {
         Some(DirectionChoice::LongAShortB) => row_dir == "longAShortB",
@@ -2026,8 +2056,27 @@ fn is_switch_migration_justified(
             }
         })
         .unwrap_or(0.0);
+    let cur_eff_cost = cur_row
+        .map(|r| {
+            if r.effective_cost_bps.is_finite() && r.effective_cost_bps > 0.0 {
+                r.effective_cost_bps
+            } else {
+                r.round_trip_fee_bps + r.depth_cost_bps.unwrap_or(0.0).max(0.0)
+            }
+        })
+        .unwrap_or(0.0);
+    let best_eff_cost = if best.effective_cost_bps.is_finite() && best.effective_cost_bps > 0.0 {
+        best.effective_cost_bps
+    } else {
+        best.round_trip_fee_bps + best.depth_cost_bps.unwrap_or(0.0).max(0.0)
+    };
+    let h_next = if best.optimal_hold_hours.is_finite() && best.optimal_hold_hours > 0.0 {
+        best.optimal_hold_hours
+    } else {
+        (hold_minutes_max / 60.0).max(0.25)
+    };
     let gain_1h_bps = best.gross_spread_1h_bps - cur_spread_1h_bps;
-    gain_1h_bps > 0.0 && gain_1h_bps * (hold_minutes_max / 60.0) >= best.round_trip_fee_bps
+    gain_1h_bps > 0.0 && gain_1h_bps * h_next >= 0.5 * cur_eff_cost + best_eff_cost
 }
 
 fn sum_leg_positions(
@@ -2154,7 +2203,7 @@ fn observe_legs(
         .unwrap_or(0.0);
 
     let est_round_trip_cost_usd =
-        compute_est_round_trip_cost_usd(qty_a, qty_b, mark_px, round_trip_fee_bps, depth_cost_bps);
+        compute_est_exit_cost_usd(qty_a, qty_b, mark_px, round_trip_fee_bps, depth_cost_bps);
     ObservedLegs {
         qty_a,
         qty_b,
@@ -2162,6 +2211,7 @@ fn observe_legs(
         mark_px,
         est_round_trip_cost_usd,
         accrued_funding_usd,
+        settled_funding_usd: None,
         elastic_tp_bps: None,
         pay_next_funding_ms: None,
         next_settlement_carry_bps: None,
@@ -2485,7 +2535,18 @@ async fn run_close(
             leg_b: &leg_b,
             quantity: close_qty,
             maker_mode: mode,
-            maker_timeout_sec: params.maker_timeout_sec,
+            maker_timeout_sec: if urgent {
+                params.maker_timeout_sec
+            } else {
+                let close_caps = venue_post_only_caps(&inst.leg_a.exchange_id, &inst.leg_b.exchange_id);
+                let close_rt_fee = fallback_round_trip_fee_bps_with_caps(
+                    params.maker_leg_mode,
+                    fees_a,
+                    fees_b,
+                    close_caps,
+                );
+                (15.0 + 12.0 * close_rt_fee.max(0.0)).clamp(15.0, 180.0)
+            },
             order_slippage_bps: slip,
             origin: &origin,
             cancel_flag: Some(&cancel_flag),
@@ -2885,9 +2946,9 @@ async fn run_reconcile(
     };
 
     let fees_a =
-        account_fees_fraction(&deps.db, &inst.leg_a.account_id).unwrap_or((0.00045, 0.00015));
+        account_fees_fraction(&deps.db, &inst.leg_a.account_id).unwrap_or((0.0, 0.0));
     let fees_b =
-        account_fees_fraction(&deps.db, &inst.leg_b.account_id).unwrap_or((0.00045, 0.00015));
+        account_fees_fraction(&deps.db, &inst.leg_b.account_id).unwrap_or((0.0, 0.0));
     let record_partial_reconcile_fills = |st: &mut RotationState,
                                           ord_a: Option<&crate::core::types::OrderInfo>,
                                           ord_b: Option<&crate::core::types::OrderInfo>,
@@ -3672,6 +3733,7 @@ async fn reconcile_real_funding_payments_with_sync(
         .filter(|v| v.is_finite())
         .sum();
     if total.is_finite() {
+        state.ledger_funding_usd = total;
         state.accrued_funding_usd = total;
         return true;
     }
@@ -4202,6 +4264,8 @@ mod tests {
             last_reason: Some("closing".into()),
             cycle_count: 0,
             accrued_funding_usd: 0.0,
+            ledger_funding_usd: 0.0,
+            entry_fee_usd: 0.0,
             last_funding_bucket: None,
             last_funding_ts_ms: None,
             closed_tranche_notional_usd: 0.0,
@@ -4517,6 +4581,13 @@ mod tests {
             funding_score: 0.5,
             auto_depth_cap_bps: 4.0,
             expected_net_usd: 0.0,
+            effective_cost_bps: 0.0,
+            stress_cost_bps: 0.0,
+            optimal_qty_ratio: 1.0,
+            optimal_hold_hours: 0.0,
+            diffusion_horizon_hours: 24.0,
+            expected_net_bps: 1.0,
+            has_fresh_book: true,
         }
     }
 
@@ -4633,8 +4704,9 @@ mod tests {
             120.0,
         ));
 
-        // +5.99 bps/h over 2h = 11.98 bps < 12.0 bps -> reject.
-        let just_short = sample_signal_row("ETH", "longAShortB", true, 6.99, 12.0);
+        // Full migration cost = 0.5 * cur_eff + best_eff (includes exit of current + RT of new).
+        // +6.0 bps/h over 2h = 12.0 bps < 18.0+ bps -> MUST reject.
+        let just_short = sample_signal_row("ETH", "longAShortB", true, 7.0, 12.0);
         assert!(!is_switch_migration_justified(
             "BTC",
             Some(DirectionChoice::LongAShortB),
@@ -4643,8 +4715,8 @@ mod tests {
             120.0,
         ));
 
-        // +6.0 bps/h over 2h = 12.0 bps >= 12.0 bps -> accept!
-        let payback_ok = sample_signal_row("ETH", "longAShortB", true, 7.0, 12.0);
+        // +12.0 bps/h over 2h = 24.0 bps >= 0.5*cur_eff + best_eff -> accept!
+        let payback_ok = sample_signal_row("ETH", "longAShortB", true, 13.0, 12.0);
         assert!(is_switch_migration_justified(
             "BTC",
             Some(DirectionChoice::LongAShortB),
@@ -5032,6 +5104,13 @@ mod tests {
                 funding_score: 0.5,
                 auto_depth_cap_bps: 4.0,
                 expected_net_usd: 0.0,
+                effective_cost_bps: 0.0,
+                stress_cost_bps: 0.0,
+                optimal_qty_ratio: 1.0,
+                optimal_hold_hours: 0.0,
+                diffusion_horizon_hours: 24.0,
+                expected_net_bps: 1.0,
+                has_fresh_book: true,
             };
         let rows = vec![
             make_row("S0", false),
@@ -5163,6 +5242,13 @@ mod tests {
             funding_score: 0.5,
             auto_depth_cap_bps: 4.0,
             expected_net_usd: 0.0,
+            effective_cost_bps: 0.0,
+            stress_cost_bps: 0.0,
+            optimal_qty_ratio: 1.0,
+            optimal_hold_hours: 0.0,
+            diffusion_horizon_hours: 24.0,
+            expected_net_bps: 1.0,
+            has_fresh_book: true,
         };
         let params = RotationParams {
             min_apr_pct: 20.0,
@@ -5242,6 +5328,7 @@ mod tests {
             unrealized_pnl_usd: 0.0,
             est_round_trip_cost_usd: 0.0,
             accrued_funding_usd: 0.0,
+            settled_funding_usd: None,
             elastic_tp_bps: None,
             pay_next_funding_ms: None,
             next_settlement_carry_bps: None,
@@ -5271,6 +5358,7 @@ mod tests {
             unrealized_pnl_usd: 0.0,
             est_round_trip_cost_usd: 0.0,
             accrued_funding_usd: 0.0,
+            settled_funding_usd: None,
             elastic_tp_bps: None,
             pay_next_funding_ms: None,
             next_settlement_carry_bps: None,
@@ -5488,6 +5576,7 @@ mod tests {
             unrealized_pnl_usd: 0.0,
             est_round_trip_cost_usd: 0.0,
             accrued_funding_usd: 0.0,
+            settled_funding_usd: None,
             elastic_tp_bps: None,
             pay_next_funding_ms: None,
             next_settlement_carry_bps: None,
@@ -5742,6 +5831,13 @@ mod tests {
             funding_score: 0.5,
             auto_depth_cap_bps: 4.0,
             expected_net_usd: 0.0,
+            effective_cost_bps: 0.0,
+            stress_cost_bps: 0.0,
+            optimal_qty_ratio: 1.0,
+            optimal_hold_hours: 0.0,
+            diffusion_horizon_hours: 24.0,
+            expected_net_bps: 1.0,
+            has_fresh_book: true,
         };
 
         accrue_final_funding_on_close(&mut st, close_ms, 10_000.0, 100_000.0, Some(&row));
@@ -5866,6 +5962,8 @@ mod tests {
             anchor_px: Some(100.0),
             opened_at_ms: Some(1_000),
             accrued_funding_usd: 4.5,
+            ledger_funding_usd: 0.0,
+            entry_fee_usd: 0.0,
             last_funding_ts_ms: Some(2_000),
             closed_tranche_notional_usd: 150.0,
             closed_tranche_fee_usd: 1.5,
@@ -5884,6 +5982,7 @@ mod tests {
                     unrealized_pnl_usd: 0.0,
                     est_round_trip_cost_usd: 0.0,
                     accrued_funding_usd: 4.5,
+                    settled_funding_usd: None,
                     elastic_tp_bps: None,
                     pay_next_funding_ms: None,
                     next_settlement_carry_bps: None,
@@ -6151,6 +6250,8 @@ mod tests {
         let mut st = RotationState {
             opened_at_ms: Some(1_000),
             accrued_funding_usd: 0.99,
+            ledger_funding_usd: 0.0,
+            entry_fee_usd: 0.0,
             ..Default::default()
         };
         assert!(

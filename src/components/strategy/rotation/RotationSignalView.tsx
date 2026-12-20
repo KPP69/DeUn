@@ -30,17 +30,33 @@ function fmtPx(v: number | null | undefined): string {
   return v >= 1000 ? v.toFixed(2) : v >= 1 ? v.toFixed(4) : v.toPrecision(4);
 }
 
+function shortBlockLabel(reasons: string[]): string {
+  const first = reasons[0] ?? "";
+  if (first.includes("盘口缺失") || first.includes("过期")) return "缺盘口";
+  if (first.includes("回本") || first.includes("预期净值")) return "EV<0";
+  if (first.includes("极端滑点") || first.includes("偿付")) return "超走廊";
+  if (first.includes("深度不足")) return "深度缺";
+  if (first.includes("净年化")) return "年化低";
+  if (first.includes("毛年化")) return "无正差";
+  if (first.includes("基差")) return "基差大";
+  if (first.includes("最小下单") || first.includes("步长")) return "仓位小";
+  return "已拦截";
+}
+
 function StatusBadge({ row }: { row: RotationSignalRow }) {
   if (row.tradable) {
     return (
-      <span className="inline-flex items-center px-2 py-0.5 rounded-ds-xs text-xs font-semibold bg-ds-accent/12 text-ds-accent border border-ds-accent">
+      <span className="inline-flex items-center px-2 py-0.5 rounded-ds-xs text-xs font-semibold bg-ds-accent/12 text-ds-accent border border-ds-accent whitespace-nowrap">
         可交易
       </span>
     );
   }
   return (
-    <span className="inline-flex items-center px-2 py-0.5 rounded-ds-xs text-xs text-ds-text-3 border border-ds-line">
-      已拦截
+    <span
+      title={row.blockReasons.join("；")}
+      className="inline-flex items-center px-2 py-0.5 rounded-ds-xs text-xs text-ds-text-3 border border-ds-line whitespace-nowrap"
+    >
+      {shortBlockLabel(row.blockReasons)}
     </span>
   );
 }
@@ -170,10 +186,18 @@ export default function RotationSignalView({ legs, report }: RotationSignalViewP
                         <td className="py-2.5 px-3 num text-ds-text-1">
                           {fmtFixed(row.corridorPct, 2, "%")}
                         </td>
-                        <td className="py-2.5 px-3 num text-ds-text-2">
-                          {fmtFixed(row.depthCostBps, 2, " bps")}
+                        <td
+                          className="py-2.5 px-3 num text-ds-text-2"
+                          title={`有效成本 ${fmtFixed(row.effectiveCostBps, 1, " bps")} / 极端4x ${fmtFixed(row.stressCostBps, 1, " bps")}`}
+                        >
+                          {row.hasFreshBook === false
+                            ? "—"
+                            : fmtFixed(row.effectiveCostBps ?? row.depthCostBps, 1, " bps")}
                         </td>
-                        <td className="py-2.5 px-3 num text-ds-text-2">
+                        <td
+                          className="py-2.5 px-3 num text-ds-text-2"
+                          title={`回本 ${fmtFixed(row.breakevenHours, 1, "h")} / 最优持仓 ${fmtFixed(row.optimalHoldHours, 1, "h")} / 生存期 ${fmtFixed(row.diffusionHorizonHours, 1, "h")}`}
+                        >
                           {fmtFixed(row.breakevenHours, 1, "h")}
                         </td>
                         <td className="py-2.5 px-3">
@@ -214,15 +238,21 @@ export default function RotationSignalView({ legs, report }: RotationSignalViewP
                                   </span>
                                 </div>
                                 <div className="flex justify-between">
-                                  <span className="text-ds-text-3">预期净收益</span>
+                                  <span className="text-ds-text-3">预期净值 (EV)</span>
                                   <span className="num text-ds-text-1">
-                                    {fmtFixed(row.expectedNetUsd, 2, "", "$")}
+                                    {fmtFixed(row.expectedNetUsd, 2, "", "$")} ({fmtFixed(row.expectedNetBps, 1, " bps")})
+                                  </span>
+                                </div>
+                                <div className="flex justify-between">
+                                  <span className="text-ds-text-3">最优持仓 / 生存期</span>
+                                  <span className="num text-ds-text-1">
+                                    {fmtFixed(row.optimalHoldHours, 1, "h")} / {fmtFixed(row.diffusionHorizonHours, 1, "h")}
                                   </span>
                                 </div>
                                 <div className="flex justify-between">
                                   <span className="text-ds-text-3">弹性止盈 / 节奏</span>
                                   <span className="num text-ds-text-1">
-                                    {fmtFixed(row.elasticTpBps, 2, " bps")} · {fmtFixed(row.autoHoldMin, 0)}~{fmtFixed(row.autoHoldMax, 0, "m")}
+                                    {fmtFixed(row.elasticTpBps, 1, " bps")} · {fmtFixed(row.autoHoldMin, 0)}~{fmtFixed(row.autoHoldMax, 0, "m")}
                                   </span>
                                 </div>
                               </div>
@@ -254,6 +284,12 @@ export default function RotationSignalView({ legs, report }: RotationSignalViewP
                                     {fmtFixed(row.targetNotionalUsd, 0, "", "$")} / {fmtPrec(row.targetQty, 4)}
                                   </span>
                                 </div>
+                                <div className="flex justify-between">
+                                  <span className="text-ds-text-3">L2 最优缩仓比</span>
+                                  <span className="num text-ds-text-1">
+                                    {fmtFixed((row.optimalQtyRatio ?? 1) * 100, 0, "%")}
+                                  </span>
+                                </div>
                               </div>
 
                               {/* Col 3: Depth & Reasons */}
@@ -268,9 +304,15 @@ export default function RotationSignalView({ legs, report }: RotationSignalViewP
                                   </span>
                                 </div>
                                 <div className="flex justify-between">
-                                  <span className="text-ds-text-3">自动深度上限</span>
+                                  <span className="text-ds-text-3">有效 / 极端成本</span>
                                   <span className="num text-ds-text-1">
-                                    {fmtFixed(row.autoDepthCapBps, 2, " bps")}
+                                    {fmtFixed(row.effectiveCostBps, 1)} / {fmtFixed(row.stressCostBps, 1, " bps")}
+                                  </span>
+                                </div>
+                                <div className="flex justify-between">
+                                  <span className="text-ds-text-3">走廊偿付上限</span>
+                                  <span className="num text-ds-text-1">
+                                    {fmtFixed(row.autoDepthCapBps, 1, " bps")}
                                   </span>
                                 </div>
                                 <div className="flex justify-between">

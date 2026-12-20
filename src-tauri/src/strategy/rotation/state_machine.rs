@@ -157,6 +157,13 @@ pub struct RotationState {
     pub cycle_count: u64,
     #[serde(default)]
     pub accrued_funding_usd: f64,
+    /// REST-reconciled settled funding cash (USD) used to gate voluntary profit/breakeven exits.
+    #[serde(default)]
+    pub ledger_funding_usd: f64,
+    /// Realized entry fee (USD) recorded when opening fills complete so manual/close settlement
+    /// uses exact `entry_fee_usd + exit_fee_usd` instead of assuming symmetric `exit_fee_usd * 2`.
+    #[serde(default)]
+    pub entry_fee_usd: f64,
     #[serde(default)]
     pub last_funding_bucket: Option<i64>,
     #[serde(default)]
@@ -227,7 +234,13 @@ impl RotationState {
             .map(|s| s.closed_tranche_pnl_usd)
             .filter(|v| v.is_finite())
             .unwrap_or(0.0);
-        let two_way_fee = exit_fee_usd * 2.0;
+        let recorded_entry_fee = state
+            .map(|s| s.entry_fee_usd)
+            .filter(|v| v.is_finite() && *v > 0.0);
+        let two_way_fee = match recorded_entry_fee {
+            Some(ef) => ef + exit_fee_usd,
+            None => exit_fee_usd * 2.0,
+        };
         let notional_usd = tranche_notional + fallback_notional;
         let fee_usd = tranche_fee + two_way_fee;
         let price_pnl_usd = tranche_pnl + realized_pnl;
@@ -261,8 +274,11 @@ pub struct ObservedLegs {
     pub mark_px: f64,
     /// Estimated round-trip execution cost in USD (fees + depth).
     pub est_round_trip_cost_usd: f64,
-    /// Accrued funding PnL (USD) accumulated during the current holding cycle.
+    /// Accrued funding PnL (USD) accumulated during the current holding cycle (UI preview).
     pub accrued_funding_usd: f64,
+    /// REST-settled funding cash (USD). When `Some`, voluntary profit/breakeven exits gate on
+    /// settled funding rather than linear accrued preview so phantom funding cannot trigger exits.
+    pub settled_funding_usd: Option<f64>,
     /// Optional Ω fee-elastic early profit-taking threshold in bps (`G_target(C_rt)`).
     /// When `Some`, triggers non-urgent `omega_elastic_tp` once `held_sec >= 120` and
     /// `(unrealized_pnl_usd + accrued_funding_usd) / notional * 10_000 >= elastic_tp_bps`.
@@ -468,6 +484,8 @@ pub fn step(
                 next.target_qty = Some(target_qty);
                 next.wait_started_ms = Some(now_ms);
                 next.accrued_funding_usd = 0.0;
+                next.ledger_funding_usd = 0.0;
+                next.entry_fee_usd = 0.0;
                 next.last_funding_bucket = None;
                 next.last_funding_ts_ms = None;
                 next.closed_tranche_notional_usd = 0.0;
@@ -648,14 +666,19 @@ pub fn step(
                 }
             }
 
-            // 4. Real net PnL including accrued funding and round-trip execution cost.
+            // 4. Real net PnL using REST-settled funding when available (preventing phantom linear
+            //    accrual from firing premature voluntary exits) and remaining exit execution cost.
+            let exit_funding_usd = legs
+                .settled_funding_usd
+                .filter(|v| v.is_finite())
+                .unwrap_or(legs.accrued_funding_usd);
             let notional = legs.qty_a.abs() * legs.mark_px;
             let buffer_usd = notional * (params.tp_buffer_bps / 10_000.0);
-            let real_net_pnl = legs.unrealized_pnl_usd + legs.accrued_funding_usd
+            let real_net_pnl = legs.unrealized_pnl_usd + exit_funding_usd
                 - legs.est_round_trip_cost_usd
                 - buffer_usd;
             let net_gain_bps = if notional > 0.0 {
-                ((legs.unrealized_pnl_usd + legs.accrued_funding_usd
+                ((legs.unrealized_pnl_usd + exit_funding_usd
                     - legs.est_round_trip_cost_usd)
                     / notional)
                     * 10_000.0
@@ -706,7 +729,7 @@ pub fn step(
             if let Some(target_bps) = legs.elastic_tp_bps {
                 if target_bps.is_finite() && held_sec >= TAKE_PROFIT_MIN_HOLD_SEC && notional > 0.0
                 {
-                    let gross_gain_bps = ((legs.unrealized_pnl_usd + legs.accrued_funding_usd)
+                    let gross_gain_bps = ((legs.unrealized_pnl_usd + exit_funding_usd)
                         / notional)
                         * 10_000.0;
                     if gross_gain_bps >= target_bps && real_net_pnl >= 0.0 {
@@ -762,7 +785,7 @@ pub fn step(
             // 8. Max hold exit with bounded soft-extension (up to 60m) when carry is still
             //    positive and breakeven_net_pnl < 0 (protecting the `至少不亏` floor inside safe corridor).
             if held_sec >= max_hold_sec {
-                let breakeven_net_pnl = legs.unrealized_pnl_usd + legs.accrued_funding_usd
+                let breakeven_net_pnl = legs.unrealized_pnl_usd + exit_funding_usd
                     - legs.est_round_trip_cost_usd;
                 let can_soft_extend = held_sec < max_hold_sec + MAX_HOLD_SOFT_EXTEND_SEC
                     && current_gross_apr_pct.is_some_and(|g| g > 0.0)
@@ -876,6 +899,8 @@ mod tests {
             last_reason: Some("prev".into()),
             cycle_count: 3,
             accrued_funding_usd: 1.25,
+            ledger_funding_usd: 0.0,
+            entry_fee_usd: 0.0,
             last_funding_bucket: Some(472_222),
             last_funding_ts_ms: Some(1_700_000_000_000),
             closed_tranche_notional_usd: 0.0,
@@ -894,6 +919,7 @@ mod tests {
             mark_px,
             est_round_trip_cost_usd: 0.0,
             accrued_funding_usd: 0.0,
+            settled_funding_usd: None,
             elastic_tp_bps: None,
             pay_next_funding_ms: None,
             next_settlement_carry_bps: None,
@@ -963,6 +989,7 @@ mod tests {
                     mark_px: 100_100.0,
                     accrued_funding_usd: 0.0,
                     est_round_trip_cost_usd: 1.0,
+                    settled_funding_usd: None,
                     elastic_tp_bps: None,
                     pay_next_funding_ms: None,
                     next_settlement_carry_bps: None,
@@ -1027,6 +1054,7 @@ mod tests {
                     mark_px: 3000.0,
                     accrued_funding_usd: 0.0,
                     est_round_trip_cost_usd: 1.0,
+                    settled_funding_usd: None,
                     elastic_tp_bps: None,
                     pay_next_funding_ms: None,
                     next_settlement_carry_bps: None,
@@ -1615,6 +1643,7 @@ mod tests {
                     mark_px: 5_000.0, // breaches corridor
                     accrued_funding_usd: 0.0,
                     est_round_trip_cost_usd: 0.0,
+                    settled_funding_usd: None,
                     elastic_tp_bps: None,
                     pay_next_funding_ms: None,
                     next_settlement_carry_bps: None,
@@ -1653,6 +1682,7 @@ mod tests {
                     mark_px: 5_000.0,
                     accrued_funding_usd: 0.0,
                     est_round_trip_cost_usd: 0.0,
+                    settled_funding_usd: None,
                     elastic_tp_bps: None,
                     pay_next_funding_ms: None,
                     next_settlement_carry_bps: None,
@@ -1860,6 +1890,7 @@ mod tests {
             mark_px: 5_000.0,
             accrued_funding_usd: 0.0,
             est_round_trip_cost_usd: 3.0,
+            settled_funding_usd: None,
             elastic_tp_bps: None,
             pay_next_funding_ms: None,
             next_settlement_carry_bps: None,
@@ -2134,6 +2165,7 @@ mod tests {
                     mark_px: 5_000.0,
                     est_round_trip_cost_usd: 12.0,
                     accrued_funding_usd: 0.0,
+                    settled_funding_usd: None,
                     elastic_tp_bps: None,
                     pay_next_funding_ms: None,
                     next_settlement_carry_bps: None,
@@ -2164,6 +2196,7 @@ mod tests {
                     mark_px: 5_000.0,
                     est_round_trip_cost_usd: 12.0,
                     accrued_funding_usd: 7.0,
+                    settled_funding_usd: None,
                     elastic_tp_bps: None,
                     pay_next_funding_ms: None,
                     next_settlement_carry_bps: None,
@@ -2504,6 +2537,7 @@ mod tests {
                                 mark_px: 100_000.0,
                                 accrued_funding_usd: 0.0,
                     est_round_trip_cost_usd: 1.0,
+                                settled_funding_usd: None,
                                 elastic_tp_bps: None,
                                 pay_next_funding_ms: None,
                                 next_settlement_carry_bps: None,
@@ -2530,6 +2564,7 @@ mod tests {
                                 mark_px: 100_000.0,
                                 accrued_funding_usd: 0.0,
                     est_round_trip_cost_usd: 1.0,
+                                settled_funding_usd: None,
                                 elastic_tp_bps: None,
                                 pay_next_funding_ms: None,
                                 next_settlement_carry_bps: None,
@@ -2613,6 +2648,8 @@ mod tests {
             active_symbol: Some("ETH".to_string()),
             opened_at_ms: Some(1000),
             accrued_funding_usd: 4.5,
+            ledger_funding_usd: 0.0,
+            entry_fee_usd: 0.0,
             closed_tranche_notional_usd: 600.0,
             closed_tranche_fee_usd: 0.72,
             closed_tranche_pnl_usd: 12.0,
@@ -2788,5 +2825,82 @@ mod tests {
             net_gain_bps: 10.0,
             next_settlement_carry_bps: Some(3.0),
         }));
+    }
+
+    #[test]
+    fn phantom_accrued_funding_cannot_trigger_voluntary_tp_when_settled_is_zero() {
+        let st = RotationState {
+            phase: RotationPhase::Holding,
+            active_symbol: Some("BTC".into()),
+            direction: Some(DirectionChoice::LongAShortB),
+            anchor_px: Some(100_000.0),
+            safe_leverage: Some(5.0),
+            target_qty: Some(0.1),
+            opened_at_ms: Some(1_000_000),
+            ..Default::default()
+        };
+
+        let params = RotationParams {
+            take_profit_min_usd: 5.0,
+            ..Default::default()
+        };
+        let legs = ObservedLegs {
+            qty_a: 0.1,
+            qty_b: -0.1,
+            unrealized_pnl_usd: 0.0,
+            mark_px: 100_000.0,
+            est_round_trip_cost_usd: 1.0,
+            accrued_funding_usd: 12.0,         // phantom linear preview
+            settled_funding_usd: Some(0.0),    // REST-settled cash is still 0
+            elastic_tp_bps: Some(5.0),
+            ..Default::default()
+        };
+        let (next, cmds) = step(
+            &st,
+            RotationEvent::HoldingTick {
+                now_ms: 1_000_000 + 300_000,
+                legs,
+                step_a: 0.001,
+                step_b: 0.001,
+                corridor: None,
+                current_gross_apr_pct: Some(50.0),
+                current_net_apr_pct: Some(40.0),
+                next_funding_time_ms: None,
+                switch_migration_justified: false,
+            },
+            &params,
+        );
+        assert_eq!(
+            next.phase,
+            RotationPhase::Holding,
+            "phantom accrued funding must not trigger premature take-profit, cmds={:?}",
+            cmds
+        );
+    }
+
+    #[test]
+    fn settle_manual_close_uses_recorded_entry_fee_instead_of_doubling_exit_fee() {
+        let st = RotationState {
+            active_symbol: Some("ETH".into()),
+            opened_at_ms: Some(1_000),
+            entry_fee_usd: 0.25, // maker entry
+            accrued_funding_usd: 4.0,
+            ..Default::default()
+        };
+        let settled = RotationState::settle_manual_close(
+            Some(&st),
+            1_000.0,
+            1.50, // taker urgent exit
+            2.0,
+            500,
+            "ETH",
+            2_000,
+        );
+        assert!(
+            (settled.fee_usd - 1.75).abs() < 1e-9,
+            "expected entry(0.25) + exit(1.50) = 1.75, got {}",
+            settled.fee_usd
+        );
+        assert!((settled.net_pnl_usd - (2.0 + 4.0 - 1.75)).abs() < 1e-9);
     }
 }
