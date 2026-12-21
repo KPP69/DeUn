@@ -1,14 +1,16 @@
 import React, { useEffect, useState } from "react";
-import { Icon } from "../../ui";
+import { Badge, Icon } from "../../ui";
 import {
   fmtFixed as fmtFixedBase,
   fmtNum1,
   fmtPrice,
   fmtSig,
+  fmtSignedUsdEv,
   fmtUsd,
   fmtUsdCompact,
 } from "../../../lib/format";
 import type { RotationSignalReport, RotationSignalRow } from "../../../lib/types";
+import { KvCard, KvRow } from "../SignalKv";
 
 type RotationSignalViewProps = {
   legs: string;
@@ -44,13 +46,33 @@ export function fmtPrec(v: number | null | undefined, sigFigs = 4): string {
 
 function fmtPx(v: number | null | undefined): string {
   if (v == null || !Number.isFinite(v) || v <= 0) return "—";
-  return fmtPrice(v);
+  return `$${fmtPrice(v)}`;
 }
 
-function shortBlockLabel(reasons: string[]): string {
-  const first = reasons[0] ?? "";
+function fmtRate1h(v: number | null | undefined): string {
+  if (v == null || !Number.isFinite(v)) return "—";
+  const digits = Math.abs(v) > 0 && Math.abs(v) < 0.1 ? 3 : 2;
+  return fmtFixedBase(v, digits, "", true);
+}
+
+function isRowUnfeasible(row: RotationSignalRow): boolean {
+  if (row.tradable) return false;
+  const netBps = row.expectedNetBps;
+  const diffH = row.diffusionHorizonHours;
+  return (
+    netBps == null ||
+    !Number.isFinite(netBps) ||
+    netBps < 0 ||
+    row.breakevenHours == null ||
+    (diffH != null && Number.isFinite(diffH) && diffH > 0 && row.breakevenHours > diffH)
+  );
+}
+
+function shortBlockLabel(row: RotationSignalRow): string {
+  if (isRowUnfeasible(row)) return "无法回本";
+  const first = row.blockReasons[0] ?? "";
   if (first.includes("盘口缺失") || first.includes("过期")) return "缺盘口";
-  if (first.includes("回本") || first.includes("预期净值")) return "EV<0";
+  if (first.includes("回本") || first.includes("预期净值")) return "无法回本";
   if (first.includes("极端滑点") || first.includes("偿付")) return "超走廊";
   if (first.includes("深度不足")) return "深度缺";
   if (first.includes("净年化")) return "年化低";
@@ -60,20 +82,31 @@ function shortBlockLabel(reasons: string[]): string {
   return "已拦截";
 }
 
+function makerWayLabel(raw: string): string {
+  if (raw === "A 腿 Maker") return "A 腿 Maker + B 腿 Taker";
+  if (raw === "B 腿 Maker") return "A 腿 Taker + B 腿 Maker";
+  return raw || "—";
+}
+
+function buildRotationVerdict(row: RotationSignalRow, unfeasible: boolean): string {
+  const spreadStr = fmtRate1h(row.grossSpread1hBps);
+  const costStr = fmtFixed(row.effectiveCostBps, 1, " bps");
+  if (row.tradable) {
+    return `可开仓：每小时净赚 ${spreadStr} bps 费率差，预计 ${fmtFixed(row.breakevenHours, 1, " 小时")}覆盖 ${costStr} 开平成本，建议持仓 ${fmtFixed(row.optimalHoldHours, 1, " 小时")}`;
+  }
+  if (unfeasible) {
+    return `无法开仓：每小时净费率差 ${spreadStr} bps，覆盖不了 ${costStr} 开平总成本，预计亏 ${fmtSignedUsdEv(row.expectedNetUsd)}`;
+  }
+  return `无法开仓：${row.blockReasons.join("；") || "未通过风控门槛"}`;
+}
+
 function StatusBadge({ row }: { row: RotationSignalRow }) {
   if (row.tradable) {
-    return (
-      <span className="inline-flex items-center px-2 py-0.5 rounded-ds-xs text-xs font-semibold bg-ds-accent/12 text-ds-accent border border-ds-accent whitespace-nowrap">
-        可交易
-      </span>
-    );
+    return <Badge tone="up">可开仓</Badge>;
   }
   return (
-    <span
-      title={row.blockReasons.join("；")}
-      className="inline-flex items-center px-2 py-0.5 rounded-ds-xs text-xs text-ds-text-3 border border-ds-line whitespace-nowrap"
-    >
-      {shortBlockLabel(row.blockReasons)}
+    <span title={row.blockReasons.join("；")}>
+      <Badge tone="warn">{shortBlockLabel(row)}</Badge>
     </span>
   );
 }
@@ -97,15 +130,17 @@ export default function RotationSignalView({
     if (match) setExpandedSymbol(match.symbol);
   }, [focusSymbol, report.rows]);
 
+  let nextTradableRank = 0;
+
   return (
     <div className="h-full flex flex-col min-h-0 gap-2.5">
       {!embedded && (
         <div className="shrink-0 flex flex-wrap items-center justify-between gap-2 pb-2.5 border-b border-ds-line">
           <div className="flex flex-wrap items-center gap-2.5">
             <div className="text-base font-semibold text-ds-text-1">信号数据</div>
-            <span className="text-xs px-2 py-0.5 rounded-ds-xs font-medium bg-ds-panel-2 text-ds-text-2 border border-ds-line-strong">
+            <Badge variant="tag" tone="neutral">
               {legs}
-            </span>
+            </Badge>
             <span className="text-xs text-ds-text-3">按综合最优自动排序</span>
           </div>
         </div>
@@ -113,67 +148,64 @@ export default function RotationSignalView({
 
       {/* 4 KPI Tiles */}
       <div className="shrink-0 grid grid-cols-2 lg:grid-cols-4 gap-2.5">
-        <div className="rounded-ds-md border border-ds-line bg-ds-panel px-3 py-2 min-w-0">
+        <div className="rounded-ds-md border border-ds-line bg-ds-panel px-3.5 py-2.5 min-w-0">
           <div className="text-xs text-ds-text-3">共同标的池</div>
-          <div className="mt-0.5 flex items-baseline gap-1.5">
-            <span className="num text-base font-semibold text-ds-text-1">
-              {report.totalCommon}
-            </span>
-            <span className="text-xs text-ds-text-3 truncate">全部纳入综合排序</span>
+          <div className="mt-1 num text-base font-semibold text-ds-text-1">
+            {report.totalCommon}
           </div>
+          <div className="mt-0.5 text-xs text-ds-text-3 truncate">全部纳入实时费率扫描</div>
         </div>
-        <div className="rounded-ds-md border border-ds-line bg-ds-panel px-3 py-2 min-w-0">
+        <div className="rounded-ds-md border border-ds-line bg-ds-panel px-3.5 py-2.5 min-w-0">
           <div className="text-xs text-ds-text-3">当前可交易</div>
-          <div className="mt-0.5 flex items-baseline gap-1.5">
-            <span className="num text-base font-semibold text-ds-up">
-              {report.tradableCount}
-            </span>
-            <span className="text-xs text-ds-text-3 truncate">
-              拦截 {Math.max(0, report.totalCommon - report.tradableCount)} 个
-            </span>
+          <div
+            className={`mt-1 num text-base font-semibold ${
+              report.tradableCount > 0 ? "text-ds-up" : "text-ds-text-1"
+            }`}
+          >
+            {report.tradableCount}
+          </div>
+          <div className="mt-0.5 text-xs text-ds-text-3 truncate">
+            拦截 {Math.max(0, report.totalCommon - report.tradableCount)} 个
           </div>
         </div>
-        <div className="rounded-ds-md border border-ds-line bg-ds-panel px-3 py-2 min-w-0">
+        <div className="rounded-ds-md border border-ds-line bg-ds-panel px-3.5 py-2.5 min-w-0">
           <div className="text-xs text-ds-text-3">首选最优标的</div>
-          <div className="mt-0.5 flex items-baseline gap-1.5 min-w-0">
-            {report.bestSymbol && bestRow ? (
-              <>
-                <span className="text-base font-semibold text-ds-accent shrink-0">
-                  {report.bestSymbol}
-                </span>
-                <span className="text-xs num text-ds-text-3 truncate">
-                  净年化 {fmtPct1(bestRow.netAprPct)} · {bestRow.directionLabel}
-                </span>
-              </>
-            ) : (
-              <span className="text-base font-semibold text-ds-text-2 truncate">暂无可交易</span>
-            )}
+          <div className="mt-1 text-base font-semibold text-ds-text-1 truncate">
+            {report.bestSymbol && bestRow
+              ? `${report.bestSymbol} · ${bestRow.directionLabel}`
+              : "暂无可交易"}
+          </div>
+          <div className="mt-0.5 text-xs num text-ds-text-3 truncate">
+            {report.bestSymbol && bestRow
+              ? `净年化 ${fmtFixedBase(bestRow.netAprPct, 1, "%", true)} · ${fmtFixed(bestRow.breakevenHours, 1, "h")} 回本`
+              : "等待费率差扩大"}
           </div>
         </div>
-        <div className="rounded-ds-md border border-ds-line bg-ds-panel px-3 py-2 min-w-0">
+        <div className="rounded-ds-md border border-ds-line bg-ds-panel px-3.5 py-2.5 min-w-0">
           <div className="text-xs text-ds-text-3">排序规则</div>
-          <div className="mt-0.5 flex items-baseline gap-1.5">
-            <span className="text-base font-semibold text-ds-text-1 truncate">保本 60/40（量/费）</span>
+          <div className="mt-1 text-base font-semibold text-ds-text-1 truncate">
+            先保本，再 60/40
           </div>
+          <div className="mt-0.5 text-xs text-ds-text-3 truncate">无法回本不显示假年化</div>
         </div>
       </div>
 
-      {/* Full Symbol Table (zero filter pills, zero sort selector, inline 3-column expand) */}
+      {/* Full Symbol Table */}
       <div className="flex-1 min-h-0 flex flex-col rounded-ds-md border border-ds-line bg-ds-panel overflow-hidden">
         <div className="flex-1 min-h-0 overflow-auto">
           <table className="w-full text-left border-collapse text-xs">
-            <thead className="sticky top-0 z-ds-sticky bg-ds-panel-2">
-              <tr className="text-ds-text-3 border-b border-ds-line">
-                <th className="py-2.5 px-3 font-medium w-12">排名</th>
-                <th className="py-2.5 px-3 font-medium">标的</th>
-                <th className="py-2.5 px-3 font-medium">方向</th>
-                <th className="py-2.5 px-3 font-medium">净年化</th>
-                <th className="py-2.5 px-3 font-medium">毛年化</th>
-                <th className="py-2.5 px-3 font-medium">安全杠杆</th>
-                <th className="py-2.5 px-3 font-medium">安全走廊</th>
-                <th className="py-2.5 px-3 font-medium">深度成本</th>
-                <th className="py-2.5 px-3 font-medium">回本时长</th>
-                <th className="py-2.5 px-3 font-medium">状态</th>
+            <thead>
+              <tr className="text-[11px] text-ds-text-3 bg-ds-bg-2/55 border-b border-ds-line">
+                <th className="py-2 pl-3 pr-2 font-medium w-[58px]">排名</th>
+                <th className="py-2 px-2 font-medium w-[100px]">标的</th>
+                <th className="py-2 px-2 font-medium w-[84px]">方向</th>
+                <th className="py-2 px-2 font-medium w-[92px]">净年化</th>
+                <th className="py-2 px-2 font-medium w-[86px]">毛年化</th>
+                <th className="py-2 px-2 font-medium w-[80px]">安全杠杆</th>
+                <th className="py-2 px-2 font-medium w-[88px]">安全走廊</th>
+                <th className="py-2 px-2 font-medium w-[90px]">深度成本</th>
+                <th className="py-2 px-2 font-medium w-[92px]">回本时长</th>
+                <th className="py-2 pl-2 pr-3 font-medium w-[94px] text-right">状态</th>
               </tr>
             </thead>
             <tbody>
@@ -184,192 +216,166 @@ export default function RotationSignalView({
                   </td>
                 </tr>
               ) : (
-                report.rows.map((row, idx) => {
+                report.rows.map((row) => {
                   const expanded = expandedSymbol === row.symbol;
+                  const unfeasible = isRowUnfeasible(row);
+                  if (row.tradable) nextTradableRank += 1;
+                  const rankLabel = row.tradable ? `#${nextTradableRank}` : "—";
+                  const netAprDisplay = unfeasible
+                    ? "—"
+                    : fmtFixedBase(row.netAprPct, 1, "%", true);
+                  const netAprCls = unfeasible
+                    ? "text-ds-text-3"
+                    : row.netAprPct > 0
+                      ? "text-ds-up"
+                      : row.netAprPct < 0
+                        ? "text-ds-down"
+                        : "text-ds-text-3";
+                  const breakevenDisplay = unfeasible
+                    ? "无法回本"
+                    : fmtFixed(row.breakevenHours, 1, "h");
+
                   return (
                     <React.Fragment key={row.symbol}>
                       <tr
                         onClick={() => setExpandedSymbol(expanded ? null : row.symbol)}
-                        className="border-b border-ds-line/60 hover:bg-ds-hover cursor-pointer transition-colors"
+                        className={`border-b border-ds-line/55 hover:bg-ds-hover/50 cursor-pointer transition-colors ${
+                          expanded ? "bg-ds-hover/40" : ""
+                        } ${!row.tradable ? "opacity-85" : ""}`}
                       >
-                        <td className="py-2.5 px-3 num text-ds-text-3">#{idx + 1}</td>
-                        <td className="py-2.5 px-3 font-semibold text-ds-text-1">
+                        <td
+                          className={`py-2.5 pl-3 pr-2 num whitespace-nowrap ${
+                            row.tradable ? "font-semibold text-ds-text-1" : "text-ds-text-3"
+                          }`}
+                        >
+                          {rankLabel}
+                        </td>
+                        <td className="py-2.5 px-2 font-semibold text-ds-text-1 whitespace-nowrap">
                           <span className="inline-flex items-center gap-1.5">
                             <Icon
                               name={expanded ? "chevron-down" : "chevron-right"}
                               size={12}
-                              className="text-ds-text-3"
+                              className="text-ds-text-3 shrink-0"
                             />
-                            {row.symbol}
+                            <span className="num">{row.symbol}</span>
                           </span>
                         </td>
-                        <td className="py-2.5 px-3 text-ds-text-2">{row.directionLabel}</td>
-                        <td
-                          className={`py-2.5 px-3 num font-semibold ${
-                            row.netAprPct >= 0 ? "text-ds-up" : "text-ds-down"
-                          }`}
-                        >
-                          {fmtPct1(row.netAprPct)}
+                        <td className="py-2.5 px-2 text-ds-text-2 whitespace-nowrap">
+                          {row.directionLabel}
                         </td>
-                        <td className="py-2.5 px-3 num text-ds-text-2">
+                        <td className={`py-2.5 px-2 num font-semibold whitespace-nowrap ${netAprCls}`}>
+                          {netAprDisplay}
+                        </td>
+                        <td className="py-2.5 px-2 num text-ds-text-2 whitespace-nowrap">
                           {fmtPct1(row.grossAprPct)}
                         </td>
-                        <td className="py-2.5 px-3 num text-ds-text-1">{row.safeLeverage}x</td>
-                        <td className="py-2.5 px-3 num text-ds-text-1">
+                        <td className="py-2.5 px-2 num text-ds-text-2 whitespace-nowrap">
+                          {row.safeLeverage}x
+                        </td>
+                        <td className="py-2.5 px-2 num text-ds-text-2 whitespace-nowrap">
                           {fmtFixed(row.corridorPct, 2, "%")}
                         </td>
-                        <td
-                          className="py-2.5 px-3 num text-ds-text-2"
-                          title={`有效成本 ${fmtFixed(row.effectiveCostBps, 1, " bps")} / 极端4x ${fmtFixed(row.stressCostBps, 1, " bps")}`}
-                        >
+                        <td className="py-2.5 px-2 num text-ds-text-2 whitespace-nowrap">
                           {row.hasFreshBook === false
                             ? "—"
                             : fmtFixed(row.depthCostBps, 1, " bps")}
                         </td>
                         <td
-                          className="py-2.5 px-3 num text-ds-text-2"
-                          title={`回本 ${fmtFixed(row.breakevenHours, 1, "h")} / 最优持仓 ${fmtFixed(row.optimalHoldHours, 1, "h")} / 生存期 ${fmtFixed(row.diffusionHorizonHours, 1, "h")}`}
+                          className={`py-2.5 px-2 num whitespace-nowrap ${
+                            unfeasible ? "text-ds-text-3" : "text-ds-text-1"
+                          }`}
                         >
-                          {fmtFixed(row.breakevenHours, 1, "h")}
+                          {breakevenDisplay}
                         </td>
-                        <td className="py-2.5 px-3">
+                        <td className="py-2.5 pl-2 pr-3 whitespace-nowrap text-right">
                           <StatusBadge row={row} />
                         </td>
                       </tr>
                       {expanded && (
-                        <tr className="bg-ds-panel-2/50 border-b border-ds-line">
+                        <tr className="bg-ds-bg-2/75 border-b border-ds-line">
                           <td colSpan={10} className="px-4 py-3">
-                            <div className="grid grid-cols-1 md:grid-cols-3 gap-3 text-xs">
-                              {/* Col 1: Funding */}
-                              <div className="rounded-ds-sm border border-ds-line bg-ds-panel p-2.5 space-y-1">
-                                <div className="font-semibold text-ds-text-1 mb-1">
-                                  费率与收益拆解
-                                </div>
-                                <div className="flex justify-between">
-                                  <span className="text-ds-text-3">A 腿 1h 费率</span>
-                                  <span className="num text-ds-text-1">
-                                    {fmtFixed(row.rateA1hBps, 3, " bps/h")}
-                                  </span>
-                                </div>
-                                <div className="flex justify-between">
-                                  <span className="text-ds-text-3">B 腿 1h 费率</span>
-                                  <span className="num text-ds-text-1">
-                                    {fmtFixed(row.rateB1hBps, 3, " bps/h")}
-                                  </span>
-                                </div>
-                                <div className="flex justify-between">
-                                  <span className="text-ds-text-3">双边来回手续费</span>
-                                  <span className="num text-ds-text-1">
-                                    {fmtFixed(row.roundTripFeeBps, 2, " bps")} ({row.makerLegLabel})
-                                  </span>
-                                </div>
-                                <div className="flex justify-between">
-                                  <span className="text-ds-text-3">下期预测年化</span>
-                                  <span className="num text-ds-text-1">
-                                    {fmtPct1(row.nextAprPct)}
-                                  </span>
-                                </div>
-                                <div className="flex justify-between">
-                                  <span className="text-ds-text-3">预期净值 (EV)</span>
-                                  <span className="num text-ds-text-1">
-                                    {fmtSignedUsd(row.expectedNetUsd, 2)} ({fmtFixed(row.expectedNetBps, 1, " bps")})
-                                  </span>
-                                </div>
-                                <div className="flex justify-between">
-                                  <span className="text-ds-text-3">最优持仓 / 生存期</span>
-                                  <span className="num text-ds-text-1">
-                                    {fmtFixed(row.optimalHoldHours, 1, "h")} / {fmtFixed(row.diffusionHorizonHours, 1, "h")}
-                                  </span>
-                                </div>
-                                <div className="flex justify-between">
-                                  <span className="text-ds-text-3">弹性止盈 / 节奏</span>
-                                  <span className="num text-ds-text-1">
-                                    {fmtFixed(row.elasticTpBps, 1, " bps")} · {fmtFixed(row.autoHoldMin, 0)}~{fmtFixed(row.autoHoldMax, 0, "m")}
-                                  </span>
-                                </div>
+                            <div className="space-y-2.5">
+                              <div
+                                className={`rounded-ds-sm border px-3 py-2 text-xs leading-relaxed ${
+                                  row.tradable
+                                    ? "border-ds-up/30 bg-ds-up/10 text-ds-up"
+                                    : "border-ds-warn/30 bg-ds-warn/10 text-ds-warn"
+                                }`}
+                              >
+                                {buildRotationVerdict(row, unfeasible)}
                               </div>
 
-                              {/* Col 2: Corridor */}
-                              <div className="rounded-ds-sm border border-ds-line bg-ds-panel p-2.5 space-y-1">
-                                <div className="font-semibold text-ds-text-1 mb-1">
-                                  走廊与仓位测算
-                                </div>
-                                <div className="flex justify-between">
-                                  <span className="text-ds-text-3">当前标记价</span>
-                                  <span className="num text-ds-text-1">{fmtPx(row.markPx)}</span>
-                                </div>
-                                <div className="flex justify-between">
-                                  <span className="text-ds-text-3">安全走廊区间</span>
-                                  <span className="num text-ds-text-1">
-                                    {fmtPx(row.lowerLiqPx)} ~ {fmtPx(row.upperLiqPx)}
-                                  </span>
-                                </div>
-                                <div className="flex justify-between">
-                                  <span className="text-ds-text-3">触发平仓线</span>
-                                  <span className="num text-ds-text-1">
-                                    {fmtFixed(row.closeCorridorPct, 2, "%", "±")}
-                                  </span>
-                                </div>
-                                <div className="flex justify-between">
-                                  <span className="text-ds-text-3">单腿名义 / 数量</span>
-                                  <span className="num text-ds-text-1">
-                                    {fmtFixed(row.targetNotionalUsd, 0, "", "$")} / {fmtPrec(row.targetQty, 4)}
-                                  </span>
-                                </div>
-                                <div className="flex justify-between">
-                                  <span className="text-ds-text-3">L2 最优缩仓比</span>
-                                  <span className="num text-ds-text-1">
-                                    {fmtFixed((row.optimalQtyRatio ?? 1) * 100, 0, "%")}
-                                  </span>
-                                </div>
-                              </div>
+                              <div className="grid grid-cols-1 md:grid-cols-3 gap-3 text-xs">
+                                <KvCard title="收支账本" sub="能不能赚">
+                                  <KvRow
+                                    label="A / B 腿 1h 费率"
+                                    value={`${fmtRate1h(row.rateA1hBps)} / ${fmtRate1h(row.rateB1hBps)} bps/h（净 ${fmtRate1h(row.grossSpread1hBps)}）`}
+                                    tone={row.tradable ? "up" : "default"}
+                                  />
+                                  <KvRow
+                                    label="开平总成本"
+                                    value={`${fmtFixed(row.effectiveCostBps, 1, " bps")}（手续费 ${fmtFixed(row.roundTripFeeBps, 1)} + 滑点 ${row.hasFreshBook === false ? "—" : fmtFixed(row.depthCostBps, 1)}）`}
+                                  />
+                                  <KvRow
+                                    label="回本 / 建议持仓"
+                                    value={
+                                      unfeasible
+                                        ? "无法回本"
+                                        : `${fmtFixed(row.breakevenHours, 1, "h")} 回本 · 建议拿 ${fmtFixed(row.optimalHoldHours, 1, "h")}`
+                                    }
+                                    tone={unfeasible ? "warn" : "default"}
+                                  />
+                                  <KvRow
+                                    label="预计单次净赚"
+                                    value={`${fmtSignedUsdEv(row.expectedNetUsd)}（${fmtFixedBase(row.expectedNetBps, 1, " bps", true)}）`}
+                                    tone={
+                                      row.expectedNetUsd != null && row.expectedNetUsd < -1e-6
+                                        ? "down"
+                                        : row.expectedNetUsd != null && row.expectedNetUsd >= 0.005
+                                          ? "up"
+                                          : "muted"
+                                    }
+                                  />
+                                </KvCard>
 
-                              {/* Col 3: Depth & Reasons */}
-                              <div className="rounded-ds-sm border border-ds-line bg-ds-panel p-2.5 space-y-1">
-                                <div className="font-semibold text-ds-text-1 mb-1">
-                                  盘口与风控诊断
-                                </div>
-                                <div className="flex justify-between">
-                                  <span className="text-ds-text-3">实时基差</span>
-                                  <span className="num text-ds-text-1">
-                                    {fmtFixed(row.basisBps, 2, " bps")}
-                                  </span>
-                                </div>
-                                <div className="flex justify-between">
-                                  <span className="text-ds-text-3">有效 / 极端成本</span>
-                                  <span className="num text-ds-text-1">
-                                    {fmtFixed(row.effectiveCostBps, 1)} / {fmtFixed(row.stressCostBps, 1, " bps")}
-                                  </span>
-                                </div>
-                                <div className="flex justify-between">
-                                  <span className="text-ds-text-3">走廊偿付上限</span>
-                                  <span className="num text-ds-text-1">
-                                    {fmtFixed(row.autoDepthCapBps, 1, " bps")}
-                                  </span>
-                                </div>
-                                <div className="flex justify-between">
-                                  <span className="text-ds-text-3">60/40 量费分</span>
-                                  <span className="num text-ds-text-1">
-                                    {fmtFixed((row.volumeScore ?? 0) * 100, 0)} / {fmtFixed((row.fundingScore ?? 0) * 100, 0)}
-                                  </span>
-                                </div>
-                                <div className="flex justify-between">
-                                  <span className="text-ds-text-3">24h 最小成交额</span>
-                                  <span className="num text-ds-text-1">
-                                    {fmtUsdCompact(row.volume24hUsd)}
-                                  </span>
-                                </div>
-                                <div className="pt-1 border-t border-ds-line/60">
-                                  {row.blockReasons.length === 0 ? (
-                                    <span className="text-ds-up">全部风控门槛通过</span>
-                                  ) : (
-                                    <div className="space-y-0.5 text-ds-warn">
-                                      {row.blockReasons.map((r) => (
-                                        <div key={r}>· {r}</div>
-                                      ))}
-                                    </div>
-                                  )}
-                                </div>
+                                <KvCard title="仓位与防爆" sub="安不安全">
+                                  <KvRow label="当前标记价" value={fmtPx(row.markPx)} />
+                                  <KvRow
+                                    label="单腿仓位"
+                                    value={`${fmtFixed(row.targetNotionalUsd, 0, "", "$")}（${fmtPrec(row.targetQty, 4)} ${row.symbol} · ${row.safeLeverage}x）`}
+                                  />
+                                  <KvRow
+                                    label="安全波动区间"
+                                    value={`${fmtPx(row.lowerLiqPx)} ~ ${fmtPx(row.upperLiqPx)}（宽 ${fmtFixed(row.corridorPct, 2, "%")}）`}
+                                  />
+                                  <KvRow
+                                    label="触发保护平仓"
+                                    value={`涨跌超 ±${fmtFixed(row.closeCorridorPct, 2, "%")} 自动平仓`}
+                                  />
+                                </KvCard>
+
+                                <KvCard title="盘口与成交" sub="好不好进出">
+                                  <KvRow
+                                    label="当前实时基差"
+                                    value={fmtFixedBase(row.basisBps, 2, " bps", true)}
+                                  />
+                                  <KvRow
+                                    label="挂单方式"
+                                    value={makerWayLabel(row.makerLegLabel)}
+                                  />
+                                  <KvRow
+                                    label="24h 较薄腿成交额"
+                                    value={fmtUsdCompact(row.volume24hUsd)}
+                                  />
+                                  <KvRow
+                                    label="下期预测年化"
+                                    value={
+                                      row.nextAprPct != null && Number.isFinite(row.nextAprPct)
+                                        ? fmtFixedBase(row.nextAprPct, 1, "%", true)
+                                        : "—"
+                                    }
+                                  />
+                                </KvCard>
                               </div>
                             </div>
                           </td>

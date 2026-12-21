@@ -621,7 +621,7 @@ pub fn evaluate_survival_ev(input: &SurvivalEvInput) -> SurvivalEvEval {
             breakeven_hours: None,
             optimal_hold_hours: h_opt,
             expected_net_bps: ev,
-            net_apr_pct: (ev / h_opt) * 87.60,
+            net_apr_pct: (ev / h_diff_hours.max(1.0)) * 87.60,
             feasible: false,
         };
     }
@@ -680,8 +680,13 @@ pub fn evaluate_survival_ev(input: &SurvivalEvInput) -> SurvivalEvEval {
         _ => (best_t, best_ev, false),
     };
 
-    let net_apr_pct = if optimal_hold_hours > 0.0 && expected_net_bps.is_finite() {
+    let net_apr_pct = if feasible && optimal_hold_hours > 0.0 && expected_net_bps.is_finite() {
         (expected_net_bps / optimal_hold_hours) * 87.60
+    } else if expected_net_bps.is_finite() {
+        // When unfeasible (cannot break even within survival horizon), annualize over
+        // `h_diff_hours.max(1.0)` instead of dividing by `MIN_SURVIVAL_HOLD_HOURS = 0.1h`,
+        // preventing -2500% / -39966% distortion while keeping net_apr_pct strictly negative.
+        (expected_net_bps / h_diff_hours.max(1.0)) * 87.60
     } else {
         -10_000.0
     };

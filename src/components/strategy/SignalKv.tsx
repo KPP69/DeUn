@@ -2,14 +2,19 @@ import type { ReactNode } from "react";
 
 export function KvCard({
   title,
+  sub,
   children,
 }: {
   title: string;
+  sub?: string;
   children: ReactNode;
 }) {
   return (
     <div className="rounded-ds-sm border border-ds-line bg-ds-panel p-3 space-y-1.5">
-      <div className="text-xs font-semibold text-ds-text-1">{title}</div>
+      <div className="flex items-center justify-between gap-2 pb-1.5 border-b border-ds-line/65">
+        <span className="text-xs font-semibold text-ds-text-1">{title}</span>
+        {sub && <span className="text-[11px] text-ds-text-3">{sub}</span>}
+      </div>
       {children}
     </div>
   );
@@ -36,12 +41,12 @@ export function KvRow({
             : tone === "info"
               ? "text-ds-info"
               : tone === "muted"
-                ? "text-ds-text-2"
+                ? "text-ds-text-3"
                 : "text-ds-text-1";
   return (
-    <div className="flex justify-between gap-2 text-xs">
+    <div className="flex items-baseline justify-between gap-2 text-xs">
       <span className="text-ds-text-3 shrink-0">{label}</span>
-      <span className={`num truncate ${valueCls}`}>{value}</span>
+      <span className={`num text-right truncate ${valueCls}`}>{value}</span>
     </div>
   );
 }

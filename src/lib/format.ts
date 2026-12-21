@@ -159,6 +159,14 @@ export function fmtSignedUsd(v: number | null | undefined): string {
   return fmtUsd(v, true);
 }
 
+/** Signed EV USD amount: shows `<-$0.01` for small negative losses (`-0.005 < v < -1e-6`)
+ * so red text never says `$0.00` without a minus sign, and `$0.00` for true zero. */
+export function fmtSignedUsdEv(v: number | null | undefined): string {
+  if (v == null || !Number.isFinite(v)) return "—";
+  if (v < -1e-6 && v > -0.005) return "<-$0.01";
+  return fmtUsd(v, true);
+}
+
 /** Significant-digit finite number formatter; non-finite/null returns `—`. */
 export function fmtSig(v: number | null | undefined, sigFigs = 4): string {
   if (v == null || !Number.isFinite(v)) return "—";

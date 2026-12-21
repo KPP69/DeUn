@@ -631,15 +631,26 @@ pub fn analyze_rotation_signals_with_pin(ctx: &RotationSignalCtx<'_>) -> Rotatio
                             .cloned();
                         selected = best;
                     } else {
-                        // No feasible breakpoint: pick the candidate closest to breakeven so
-                        // diagnostics reflect the least-lossy real-time sizing.
-                        selected = candidates
-                            .into_iter()
+                        // No feasible breakpoint: prefer the largest corridor-solvent sizing so
+                        // liquid symbols (e.g. $13M+ daily volume) report their true full target
+                        // notional instead of shrinking to a misleading 15% ratio just because EV < 0.
+                        // Only fall back to least-lossy bps when no candidate is corridor-solvent.
+                        let best_solvent = candidates
+                            .iter()
+                            .filter(|c| c.corr_solvent)
                             .max_by(|a, b| {
+                                a.qty
+                                    .total_cmp(&b.qty)
+                                    .then_with(|| a.ev.expected_net_bps.total_cmp(&b.ev.expected_net_bps))
+                            })
+                            .cloned();
+                        selected = best_solvent.or_else(|| {
+                            candidates.into_iter().max_by(|a, b| {
                                 a.ev.expected_net_bps
                                     .total_cmp(&b.ev.expected_net_bps)
                                     .then_with(|| a.qty.total_cmp(&b.qty))
-                            });
+                            })
+                        });
                     }
                 }
             }

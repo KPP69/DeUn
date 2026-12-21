@@ -28,6 +28,10 @@ use crate::strategy::StrategyInstance;
 pub const ARBITER_WEIGHT_VOL: f64 = 0.60;
 /// Weight of hourly profit efficiency (`R_profit`) in the composite arbiter score.
 pub const ARBITER_WEIGHT_PROFIT: f64 = 0.40;
+/// Absolute reference anchor when only 1 active strategy has Tier A candidates (`K = 1`),
+/// preventing every single-strategy leader from flattening to a constant `50.0` score.
+pub const ARBITER_SINGLE_STRATEGY_REF_VOL: f64 = 10.0;
+pub const ARBITER_SINGLE_STRATEGY_REF_PROFIT: f64 = 10.0;
 
 /// Single key-value proof/diagnostic item displayed in the unified 3-column inline card.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -163,6 +167,41 @@ pub fn sanitize_hold_hours(v: f64, min_h: f64, max_h: f64, fallback_h: f64) -> f
         v.clamp(min_h, max_h)
     } else {
         fallback_h
+    }
+}
+
+#[inline]
+fn fmt_num1(v: f64) -> String {
+    if !v.is_finite() {
+        return "—".to_string();
+    }
+    let n = if v.abs() < 0.05 { 0.0 } else { v };
+    format!("{n:.1}")
+}
+
+#[inline]
+fn fmt_signed_num1(v: f64) -> String {
+    if !v.is_finite() {
+        return "—".to_string();
+    }
+    let n = if v.abs() < 0.05 { 0.0 } else { v };
+    if n > 0.0 {
+        format!("+{n:.1}")
+    } else {
+        format!("{n:.1}")
+    }
+}
+
+#[inline]
+fn fmt_rate_1h(v: f64) -> String {
+    if !v.is_finite() {
+        return "—".to_string();
+    }
+    let n = if v.abs() < 0.0005 { 0.0 } else { v };
+    if n.abs() < 0.1 && n != 0.0 {
+        format!("{n:.3}")
+    } else {
+        format!("{n:.2}")
     }
 }
 
@@ -523,21 +562,40 @@ pub fn adapt_spread_auto_candidates(
             };
             let eff_lev = fin_or_zero(eff_lev).max(1.0);
             let leg_notional = fin_or_zero(margin_per_leg * eff_lev * slice_frac).max(0.0);
-            let expected_volume_usd = fin_or_zero(4.0 * leg_notional).max(0.0);
-            let rt_room_bps = fin_or_zero(e.rt_room_bps.unwrap_or(0.0));
-            let expected_net_usd = fin_or_zero(leg_notional * rt_room_bps / 10_000.0);
+            let expected_volume_usd = if e.is_warmup {
+                0.0
+            } else {
+                fin_or_zero(4.0 * leg_notional).max(0.0)
+            };
+            let upper_clean = fin_or_zero(e.upper_bps.unwrap_or(0.0));
+            let lower_clean = fin_or_zero(e.lower_bps.unwrap_or(0.0));
+            // Conservative 50%-reversion single-trip net bps (midline / opposite-band half capture).
+            let single_trip_bps = 0.5 * (upper_clean.max(0.0) + lower_clean.max(0.0));
+            let expected_net_usd = if e.is_warmup {
+                0.0
+            } else {
+                fin_or_zero(leg_notional * single_trip_bps / 10_000.0)
+            };
             let raw_hold_h = if e.min_freq_per_day.is_finite() && e.min_freq_per_day > 0.0 {
                 24.0 / e.min_freq_per_day.max(0.5)
             } else {
                 24.0
             };
-            let expected_hold_hours = sanitize_hold_hours(raw_hold_h, 0.08, 24.0, 24.0);
-            let (r_vol, r_profit) = compute_efficiency_rates(
-                expected_net_usd,
-                required_margin_usd,
-                expected_hold_hours,
-                expected_volume_usd,
-            );
+            let expected_hold_hours = if e.is_warmup {
+                0.0
+            } else {
+                sanitize_hold_hours(raw_hold_h, 0.08, 24.0, 24.0)
+            };
+            let (r_vol, r_profit) = if e.is_warmup {
+                (0.0, 0.0)
+            } else {
+                compute_efficiency_rates(
+                    expected_net_usd,
+                    required_margin_usd,
+                    expected_hold_hours,
+                    expected_volume_usd,
+                )
+            };
 
             let is_holding_this = active_for_self
                 .is_some_and(|sym| sym.eq_ignore_ascii_case(&e.symbol));
@@ -545,13 +603,26 @@ pub fn adapt_spread_auto_candidates(
             let actionable_now = e.qualified
                 && !e.is_warmup
                 && !drifting
+                && e.is_top_hit
                 && expected_net_usd.is_finite()
                 && expected_net_usd >= 0.0;
+
+            let upper_str = e.upper_bps.map(fmt_num1).unwrap_or_else(|| "—".into());
+            let lower_str = e.lower_bps.map(fmt_num1).unwrap_or_else(|| "—".into());
+            let mid_str = e.midline_bps.map(fmt_signed_num1).unwrap_or_else(|| "—".into());
+            let gap_bps = (pool.min_upper_bps - upper_clean)
+                .max(pool.min_lower_bps - lower_clean)
+                .max(0.0);
+            let thresh_label = if (pool.min_upper_bps - pool.min_lower_bps).abs() < 0.05 {
+                format!("{} bps", fmt_num1(pool.min_upper_bps))
+            } else {
+                format!("{}/{} bps", fmt_num1(pool.min_upper_bps), fmt_num1(pool.min_lower_bps))
+            };
 
             let (tier, status_label, block_reason) = if is_holding_this {
                 ("P".to_string(), "持仓中".to_string(), None)
             } else if inst.record_only {
-                ("D".to_string(), "演练中".to_string(), Some("演练模式不参与实盘竞标".to_string()))
+                ("D".to_string(), "演练中".to_string(), Some("演练模式，不参与实盘竞标".to_string()))
             } else if !master_enabled || !inst.enabled {
                 (
                     "D".to_string(),
@@ -560,66 +631,77 @@ pub fn adapt_spread_auto_candidates(
                 )
             } else if e.is_warmup {
                 (
-                    "C".to_string(),
+                    "D".to_string(),
                     "预热中".to_string(),
-                    Some(format!("24h 样本录制中（{} 分钟 / {} 条）", e.minutes, e.samples)),
+                    Some(format!("样本预热中（{}/30 分钟 · {} 条）", e.minutes, e.samples)),
                 )
             } else if drifting {
                 (
                     "C".to_string(),
                     "价差漂移".to_string(),
                     Some(format!(
-                        "24h 漂移 {:.1} bps，暂停新开仓",
-                        e.drift_bps
+                        "近 2 小时中线漂移 {} bps，暂不开仓",
+                        fmt_num1(e.drift_bps)
                     )),
                 )
             } else if !e.qualified {
-                let mut reasons = Vec::new();
-                if !e.upper_ok {
-                    reasons.push(format!("上轨净空间不足（门槛 ≥ {:.1} bps）", pool.min_upper_bps));
-                }
-                if !e.lower_ok {
-                    reasons.push(format!("下轨净空间不足（门槛 ≥ {:.1} bps）", pool.min_lower_bps));
-                }
-                if reasons.is_empty() {
-                    reasons.push("未通过 24h 轨线门槛".to_string());
-                }
-                ("C".to_string(), "未达门槛".to_string(), Some(reasons.join("；")))
+                (
+                    "C".to_string(),
+                    "未达门槛".to_string(),
+                    Some(format!(
+                        "上轨 {upper_str} / 下轨 {lower_str} bps，未达到设定的 {thresh_label} 门槛"
+                    )),
+                )
             } else if !(expected_net_usd.is_finite() && expected_net_usd >= 0.0) {
                 (
                     "C".to_string(),
-                    "EV 拦截".to_string(),
-                    Some(format!("单次期望净收益为负 (${:.2})", expected_net_usd)),
+                    "无法回本".to_string(),
+                    Some(format!("预计单次净赚为负 (${:.2})", expected_net_usd)),
                 )
             } else if e.is_top_hit {
-                ("A".to_string(), "竞标就绪".to_string(), None)
+                ("A".to_string(), "首选可开".to_string(), None)
             } else {
-                ("A".to_string(), "竞标中".to_string(), None)
+                ("A".to_string(), "达标待触发".to_string(), None)
             };
 
-            let upper_str = e.upper_bps.map(|v| format!("{v:.1}")).unwrap_or_else(|| "—".into());
-            let lower_str = e.lower_bps.map(|v| format!("{v:.1}")).unwrap_or_else(|| "—".into());
-            let mid_str = e.midline_bps.map(|v| format!("{v:.1}")).unwrap_or_else(|| "—".into());
+            let trigger_summary = if e.is_warmup {
+                format!("样本预热中（{}/30 分钟）", e.minutes)
+            } else if e.qualified && e.is_top_hit {
+                format!("上 {upper_str} / 下 {lower_str} bps · 池内首选可开")
+            } else if e.qualified {
+                format!("上 {upper_str} / 下 {lower_str} bps · 已达标待触发")
+            } else {
+                format!("上 {upper_str} / 下 {lower_str} bps · 距门槛差 {}", fmt_num1(gap_bps))
+            };
+
+            let (gate_label, gate_val, gate_tone) = if e.qualified && e.is_top_hit {
+                ("触发状态", format!("已达 {thresh_label} 门槛 · 池内首选"), "up")
+            } else if e.qualified {
+                ("触发状态", format!("已达 {thresh_label} 门槛 · 备选待触发"), "info")
+            } else {
+                ("设定门槛", format!("上/下轨 ≥ {thresh_label}（差 {} bps）", fmt_num1(gap_bps)), "warn")
+            };
 
             let proof_items = vec![
                 ProofItem {
-                    label: "24h 轨线 (上/中/下)".to_string(),
+                    label: "24h 轨线（上 / 中 / 下）".to_string(),
                     value: format!("{upper_str} / {mid_str} / {lower_str} bps"),
                     tone: if e.qualified { "up" } else { "neutral" }.to_string(),
                 },
                 ProofItem {
-                    label: "往返净空间".to_string(),
-                    value: format!("{rt_room_bps:.1} bps"),
-                    tone: if rt_room_bps > 0.0 { "up" } else { "down" }.to_string(),
+                    label: gate_label.to_string(),
+                    value: gate_val,
+                    tone: gate_tone.to_string(),
                 },
                 ProofItem {
-                    label: "双向触轨频次".to_string(),
-                    value: format!("{:.1} 次/天（卖 {:.1} / 买 {:.1}）", e.min_freq_per_day, e.sell_min_per_day, e.buy_min_per_day),
-                    tone: "info".to_string(),
-                },
-                ProofItem {
-                    label: "单笔生效杠杆".to_string(),
-                    value: format!("{eff_lev:.0}x · 切片 {:.0}%", slice_frac * 100.0),
+                    label: "已录样本与杠杆".to_string(),
+                    value: format!(
+                        "{} 分钟 · {} 条（{:.0}x · 切片 {:.0}%）",
+                        e.minutes,
+                        e.samples,
+                        eff_lev,
+                        slice_frac * 100.0
+                    ),
                     tone: "neutral".to_string(),
                 },
             ];
@@ -641,7 +723,7 @@ pub fn adapt_spread_auto_candidates(
                 s_vol: 0.0,
                 s_profit: 0.0,
                 composite_score: 0.0,
-                trigger_summary: format!("轨 ±{upper_str}/{lower_str} bps · {rt_room_bps:.1} bps 净空间"),
+                trigger_summary,
                 status_label,
                 block_reason,
                 proof_items,
@@ -665,13 +747,22 @@ pub fn adapt_spread_manual_candidate(
     let slice_frac = inst.params.effective_order_slice_frac();
     let eff_lev = fin_or_zero(eff_lev).max(1.0);
     let leg_notional = fin_or_zero(margin_per_leg * eff_lev * slice_frac).max(0.0);
-    let expected_volume_usd = fin_or_zero(4.0 * leg_notional).max(0.0);
+    let is_warmup = analysis.minutes < 30;
+    let expected_volume_usd = if is_warmup {
+        0.0
+    } else {
+        fin_or_zero(4.0 * leg_notional).max(0.0)
+    };
     let min_upper = inst.params.effective_auto_min_upper_bps();
     let min_lower = inst.params.effective_auto_min_lower_bps();
     let upper_clean = fin_or_zero(analysis.upper);
     let lower_clean = fin_or_zero(analysis.lower);
-    let rt_room_bps = upper_clean.min(lower_clean).max(0.0);
-    let expected_net_usd = fin_or_zero(leg_notional * rt_room_bps / 10_000.0);
+    let single_trip_bps = 0.5 * (upper_clean.max(0.0) + lower_clean.max(0.0));
+    let expected_net_usd = if is_warmup {
+        0.0
+    } else {
+        fin_or_zero(leg_notional * single_trip_bps / 10_000.0)
+    };
     let min_freq = analysis
         .trigger_per_day
         .first()
@@ -682,25 +773,36 @@ pub fn adapt_spread_manual_candidate(
     } else {
         24.0
     };
-    let expected_hold_hours = sanitize_hold_hours(raw_hold_h, 0.08, 24.0, 24.0);
-    let (r_vol, r_profit) = compute_efficiency_rates(
-        expected_net_usd,
-        required_margin_usd,
-        expected_hold_hours,
-        expected_volume_usd,
-    );
+    let expected_hold_hours = if is_warmup {
+        0.0
+    } else {
+        sanitize_hold_hours(raw_hold_h, 0.08, 24.0, 24.0)
+    };
+    let (r_vol, r_profit) = if is_warmup {
+        (0.0, 0.0)
+    } else {
+        compute_efficiency_rates(
+            expected_net_usd,
+            required_margin_usd,
+            expected_hold_hours,
+            expected_volume_usd,
+        )
+    };
 
     let is_holding_this = lease
         .filter(|l| l.owner_strategy_id == inst.id)
         .is_some_and(|l| l.symbol.eq_ignore_ascii_case(symbol));
-    let is_warmup = analysis.minutes < 30;
-    let qualified = !is_warmup && analysis.upper >= min_upper && analysis.lower >= min_lower;
+    let qualified = !is_warmup && upper_clean >= min_upper && lower_clean >= min_lower;
     let actionable_now = qualified && expected_net_usd >= 0.0;
+    let upper_str = fmt_num1(upper_clean);
+    let lower_str = fmt_num1(lower_clean);
+    let mid_str = fmt_signed_num1(fin_or_zero(analysis.midline));
+    let gap_bps = (min_upper - upper_clean).max(min_lower - lower_clean).max(0.0);
 
     let (tier, status_label, block_reason) = if is_holding_this {
         ("P".to_string(), "持仓中".to_string(), None)
     } else if inst.record_only {
-        ("D".to_string(), "演练中".to_string(), Some("演练模式不参与实盘竞标".to_string()))
+        ("D".to_string(), "演练中".to_string(), Some("演练模式，不参与实盘竞标".to_string()))
     } else if !master_enabled || !inst.enabled {
         (
             "D".to_string(),
@@ -709,37 +811,46 @@ pub fn adapt_spread_manual_candidate(
         )
     } else if is_warmup {
         (
-            "C".to_string(),
+            "D".to_string(),
             "预热中".to_string(),
-            Some(format!("24h 样本录制中（{} 分钟）", analysis.minutes)),
+            Some(format!("样本预热中（{}/30 分钟）", analysis.minutes)),
         )
     } else if !qualified {
         (
             "C".to_string(),
             "未达门槛".to_string(),
             Some(format!(
-                "上/下轨 {:.1}/{:.1} bps 未达门槛 {:.1}/{:.1} bps",
-                analysis.upper, analysis.lower, min_upper, min_lower
+                "上轨 {upper_str} / 下轨 {lower_str} bps，未达到设定的 {}/{} bps 门槛",
+                fmt_num1(min_upper),
+                fmt_num1(min_lower)
             )),
         )
     } else {
-        ("A".to_string(), "竞标中".to_string(), None)
+        ("A".to_string(), "可开仓".to_string(), None)
+    };
+
+    let trigger_summary = if is_warmup {
+        format!("样本预热中（{}/30 分钟）", analysis.minutes)
+    } else if qualified {
+        format!("上 {upper_str} / 下 {lower_str} bps · 手动标的")
+    } else {
+        format!("上 {upper_str} / 下 {lower_str} bps · 距门槛差 {}", fmt_num1(gap_bps))
     };
 
     let proof_items = vec![
         ProofItem {
-            label: "24h 轨线 (上/中/下)".to_string(),
-            value: format!("{:.1} / {:.1} / {:.1} bps", analysis.upper, analysis.midline, analysis.lower),
+            label: "24h 轨线（上 / 中 / 下）".to_string(),
+            value: format!("{upper_str} / {mid_str} / {lower_str} bps"),
             tone: if qualified { "up" } else { "neutral" }.to_string(),
         },
         ProofItem {
-            label: "双边最大杠杆".to_string(),
-            value: format!("{:.0}x（手动自动匹配）", eff_lev.max(1.0)),
+            label: "生效杠杆与切片".to_string(),
+            value: format!("{:.0}x · 切片 {:.0}%（手动标的）", eff_lev.max(1.0), slice_frac * 100.0),
             tone: "info".to_string(),
         },
         ProofItem {
-            label: "样本覆盖".to_string(),
-            value: format!("{} 分钟 / {} 条", analysis.minutes, analysis.samples),
+            label: "已录样本".to_string(),
+            value: format!("{} 分钟 · {} 条", analysis.minutes, analysis.samples),
             tone: "neutral".to_string(),
         },
     ];
@@ -761,7 +872,7 @@ pub fn adapt_spread_manual_candidate(
         s_vol: 0.0,
         s_profit: 0.0,
         composite_score: 0.0,
-        trigger_summary: format!("轨 ±{:.1}/{:.1} bps · 手动标的", analysis.upper, analysis.lower),
+        trigger_summary,
         status_label,
         block_reason,
         proof_items,
@@ -798,27 +909,53 @@ pub fn adapt_rotation_candidates(
             } else {
                 f64::NAN
             };
-            let expected_hold_hours = sanitize_hold_hours(r.optimal_hold_hours, 0.1, 72.0, 4.0);
-            let (r_vol, r_profit) = compute_efficiency_rates(
-                expected_net_usd,
-                required_margin_usd,
-                expected_hold_hours,
-                expected_volume_usd,
-            );
+            let unfeasible = !r.tradable
+                && (r.expected_net_bps < 0.0
+                    || r.breakeven_hours.is_none()
+                    || (r.diffusion_horizon_hours > 0.0
+                        && r.breakeven_hours
+                            .is_some_and(|t| t > r.diffusion_horizon_hours)));
+            let expected_hold_hours = if unfeasible {
+                0.0
+            } else {
+                sanitize_hold_hours(r.optimal_hold_hours, 0.1, 72.0, 4.0)
+            };
+            let (r_vol, r_profit) = if unfeasible {
+                (0.0, 0.0)
+            } else {
+                compute_efficiency_rates(
+                    expected_net_usd,
+                    required_margin_usd,
+                    expected_hold_hours,
+                    expected_volume_usd,
+                )
+            };
 
             let is_holding_this = active_for_self
                 .is_some_and(|sym| sym.eq_ignore_ascii_case(&r.symbol));
             let actionable_now = r.tradable && expected_net_usd.is_finite() && expected_net_usd >= 0.0;
 
+            let spread_str = fmt_rate_1h(r.gross_spread_1h_bps);
+            let cost_str = fmt_num1(r.effective_cost_bps);
+            let deficit_bps = (-r.expected_net_bps).max(0.0);
+
             let (tier, status_label, block_reason) = if is_holding_this {
                 ("P".to_string(), "持仓中".to_string(), None)
             } else if inst.record_only {
-                ("D".to_string(), "演练中".to_string(), Some("演练模式不参与实盘竞标".to_string()))
+                ("D".to_string(), "演练中".to_string(), Some("演练模式，不参与实盘竞标".to_string()))
             } else if !master_enabled || !inst.enabled {
                 (
                     "D".to_string(),
                     if !master_enabled { "总闸关闭" } else { "策略已停" }.to_string(),
                     Some("开关未启用，不参与实盘竞标".to_string()),
+                )
+            } else if unfeasible {
+                (
+                    "C".to_string(),
+                    "无法回本".to_string(),
+                    Some(format!(
+                        "每小时净费率差 +{spread_str} bps，覆盖不了 {cost_str} bps 开平总成本，无法回本"
+                    )),
                 )
             } else if !r.tradable {
                 let reason = if r.block_reasons.is_empty() {
@@ -830,33 +967,49 @@ pub fn adapt_rotation_candidates(
             } else if !(expected_net_usd.is_finite() && expected_net_usd >= 0.0) {
                 (
                     "C".to_string(),
-                    "EV 拦截".to_string(),
-                    Some(format!("期望净收益为负 (${:.2})", expected_net_usd)),
+                    "无法回本".to_string(),
+                    Some(format!("预计单次净赚为负 (${:.2})", expected_net_usd)),
                 )
             } else {
-                ("A".to_string(), "竞标中".to_string(), None)
+                ("A".to_string(), "可开仓".to_string(), None)
             };
 
+            let trigger_summary = if unfeasible {
+                format!(
+                    "{} · 费差 +{spread_str} bps/h（差 {} bps 回本）",
+                    r.direction_label,
+                    fmt_num1(deficit_bps)
+                )
+            } else {
+                format!(
+                    "{} · 净年化 {}%",
+                    r.direction_label,
+                    fmt_signed_num1(r.net_apr_pct)
+                )
+            };
+
+            let depth_str = r.depth_cost_bps.map(fmt_num1).unwrap_or_else(|| "—".into());
             let proof_items = vec![
                 ProofItem {
-                    label: "净年化 / 毛费差".to_string(),
-                    value: format!("{:.1}% / {:.2} bps/h", r.net_apr_pct, r.gross_spread_1h_bps),
-                    tone: if r.net_apr_pct > 0.0 { "up" } else { "down" }.to_string(),
+                    label: "方向与小时费差".to_string(),
+                    value: format!("{} · 净收 +{spread_str} bps/h", r.direction_label),
+                    tone: if r.tradable { "up" } else { "neutral" }.to_string(),
                 },
                 ProofItem {
-                    label: "安全走廊 / 杠杆".to_string(),
-                    value: format!("{:.2}% · {:.1}x", r.corridor_pct, r.safe_leverage),
+                    label: "开平总成本".to_string(),
+                    value: format!(
+                        "{cost_str} bps（手续费 {} + 滑点 {depth_str}）",
+                        fmt_num1(r.round_trip_fee_bps)
+                    ),
+                    tone: "neutral".to_string(),
+                },
+                ProofItem {
+                    label: "安全走廊 / 保护线".to_string(),
+                    value: format!(
+                        "宽度 {:.2}% · 涨跌 ±{:.2}% 平仓",
+                        r.corridor_pct, r.close_corridor_pct
+                    ),
                     tone: "info".to_string(),
-                },
-                ProofItem {
-                    label: "最优持仓 T*".to_string(),
-                    value: format!("{:.1} h（Maker：{}）", r.optimal_hold_hours, r.maker_leg_label),
-                    tone: "neutral".to_string(),
-                },
-                ProofItem {
-                    label: "原生评分".to_string(),
-                    value: format!("{:.1}（量 {:.0} / 费 {:.0}）", r.rank_score, r.volume_score, r.funding_score),
-                    tone: "neutral".to_string(),
                 },
             ];
 
@@ -877,7 +1030,7 @@ pub fn adapt_rotation_candidates(
                 s_vol: 0.0,
                 s_profit: 0.0,
                 composite_score: 0.0,
-                trigger_summary: format!("{} · 净年化 {:.1}%", r.direction_label, r.net_apr_pct),
+                trigger_summary,
                 status_label,
                 block_reason,
                 proof_items,
@@ -889,8 +1042,12 @@ pub fn adapt_rotation_candidates(
 
 /// Layer 3 Core Algorithm: Strategy-Equal Geometric Mean Anchor & 60/40 Saturation Ranking.
 ///
-/// Completely strategy-agnostic: works identically for K = 1, 2, 3, ... strategies
-/// without ever requiring hard-coded strategy-pair weights or pool-size distortion.
+/// - `K >= 2` active Tier A strategies: neutral equal-weight geometric mean anchor across
+///   each strategy's top representative (immune to pool-size asymmetry).
+/// - `K == 1` active Tier A strategy: absolute reference anchor (`10x/h`, `10 bp/h`) so
+///   strong vs weak opportunities are separated instead of flattening to `50.0`.
+/// - Tier C (`未达门槛 / 无法回本`): positive-EV valid-hold items rank first by `r_profit`
+///   then `r_vol`, followed by negative-EV / unfeasible items ranked by bps-to-breakeven.
 pub fn rank_arbiter_candidates(
     mut all: Vec<ArbiterCandidate>,
 ) -> (PairArbiterAnchor, Vec<ArbiterCandidate>, Vec<ArbiterCandidate>) {
@@ -898,14 +1055,18 @@ pub fn rank_arbiter_candidates(
     for c in &mut all {
         c.expected_net_usd = fin_or_zero(c.expected_net_usd);
         c.required_margin_usd = fin_or_zero(c.required_margin_usd).max(0.0);
-        c.expected_hold_hours = sanitize_hold_hours(c.expected_hold_hours, 0.08, 72.0, 4.0);
+        c.expected_hold_hours = if c.expected_hold_hours.is_finite() && c.expected_hold_hours > 0.0 {
+            c.expected_hold_hours.clamp(0.08, 72.0)
+        } else {
+            0.0
+        };
         c.expected_volume_usd = fin_or_zero(c.expected_volume_usd).max(0.0);
         c.r_vol = fin_or_zero(c.r_vol).max(0.0);
         c.r_profit = fin_or_zero(c.r_profit);
     }
+
     // 1. Identify each active Tier A strategy's representative top candidate.
-    //    Within each strategy, pick the item maximizing `(r_vol.max(0) * r_profit.max(0))`
-    //    then `r_vol`, then `r_profit` so each strategy contributes exactly 1 vote to the anchor.
+    //    Prefer `actionable_now` first, then `(r_vol.max(0) * r_profit.max(0))`, `r_vol`, `r_profit`.
     let mut best_per_strategy: BTreeMap<String, usize> = BTreeMap::new();
     for (idx, c) in all.iter().enumerate() {
         if c.tier != "A" {
@@ -917,8 +1078,9 @@ pub fn rank_arbiter_candidates(
                 let prev = &all[prev_idx];
                 let prod_cur = c.r_vol.max(0.0) * c.r_profit.max(0.0);
                 let prod_prev = prev.r_vol.max(0.0) * prev.r_profit.max(0.0);
-                prod_cur
-                    .total_cmp(&prod_prev)
+                c.actionable_now
+                    .cmp(&prev.actionable_now)
+                    .then_with(|| prod_cur.total_cmp(&prod_prev))
                     .then_with(|| c.r_vol.total_cmp(&prev.r_vol))
                     .then_with(|| c.r_profit.total_cmp(&prev.r_profit))
                     .is_gt()
@@ -930,27 +1092,37 @@ pub fn rank_arbiter_candidates(
     }
 
     let k = best_per_strategy.len();
-    let pos_vols: Vec<f64> = best_per_strategy
-        .values()
-        .map(|&i| all[i].r_vol)
-        .filter(|&v| v.is_finite() && v > 0.0)
-        .collect();
-    let m_vol = if !pos_vols.is_empty() {
-        let log_sum: f64 = pos_vols.iter().map(|v| v.max(1e-9).ln()).sum();
-        fin_or_zero((log_sum / pos_vols.len() as f64).exp())
+    let (m_vol, m_profit) = if k == 0 {
+        (0.0, 0.0)
+    } else if k == 1 {
+        (
+            ARBITER_SINGLE_STRATEGY_REF_VOL,
+            ARBITER_SINGLE_STRATEGY_REF_PROFIT,
+        )
     } else {
-        0.0
-    };
-    let pos_profits: Vec<f64> = best_per_strategy
-        .values()
-        .map(|&i| all[i].r_profit)
-        .filter(|&v| v.is_finite() && v > 0.0)
-        .collect();
-    let m_profit = if !pos_profits.is_empty() {
-        let log_sum: f64 = pos_profits.iter().map(|v| v.ln()).sum();
-        (log_sum / pos_profits.len() as f64).exp()
-    } else {
-        0.0
+        let pos_vols: Vec<f64> = best_per_strategy
+            .values()
+            .map(|&i| all[i].r_vol)
+            .filter(|&v| v.is_finite() && v > 0.0)
+            .collect();
+        let mv = if !pos_vols.is_empty() {
+            let log_sum: f64 = pos_vols.iter().map(|v| v.max(1e-9).ln()).sum();
+            fin_or_zero((log_sum / pos_vols.len() as f64).exp())
+        } else {
+            0.0
+        };
+        let pos_profits: Vec<f64> = best_per_strategy
+            .values()
+            .map(|&i| all[i].r_profit)
+            .filter(|&v| v.is_finite() && v > 0.0)
+            .collect();
+        let mp = if !pos_profits.is_empty() {
+            let log_sum: f64 = pos_profits.iter().map(|v| v.ln()).sum();
+            (log_sum / pos_profits.len() as f64).exp()
+        } else {
+            0.0
+        };
+        (mv, mp)
     };
 
     // 2. Score all candidates against the neutral cross-strategy anchor.
@@ -990,7 +1162,7 @@ pub fn rank_arbiter_candidates(
         strategy_leaders,
     };
 
-    // 4. Partition Tier D (dry-run / off) into collapsible footer rows; sort P -> A -> B -> C.
+    // 4. Partition Tier D (warmup / dry-run / off) into collapsible footer rows; sort P -> A -> B -> C.
     let (mut tier_d, mut active): (Vec<ArbiterCandidate>, Vec<ArbiterCandidate>) =
         all.into_iter().partition(|c| c.tier == "D");
 
@@ -1001,12 +1173,51 @@ pub fn rank_arbiter_candidates(
         "C" => 3u8,
         _ => 4u8,
     };
+    let net_bps_proxy = |c: &ArbiterCandidate| -> f64 {
+        let leg_notional = c.expected_volume_usd / 4.0;
+        if leg_notional > 1e-6 && c.expected_net_usd.is_finite() {
+            (c.expected_net_usd / leg_notional) * 10_000.0
+        } else {
+            -10_000.0
+        }
+    };
+
     active.sort_by(|a, b| {
-        tier_order(&a.tier)
-            .cmp(&tier_order(&b.tier))
-            .then_with(|| b.composite_score.total_cmp(&a.composite_score))
-            .then_with(|| b.expected_net_usd.total_cmp(&a.expected_net_usd))
-            .then_with(|| a.symbol.cmp(&b.symbol))
+        let ord = tier_order(&a.tier).cmp(&tier_order(&b.tier));
+        if ord != std::cmp::Ordering::Equal {
+            return ord;
+        }
+        if a.tier == "A" {
+            b.actionable_now
+                .cmp(&a.actionable_now)
+                .then_with(|| b.composite_score.total_cmp(&a.composite_score))
+                .then_with(|| b.r_profit.total_cmp(&a.r_profit))
+                .then_with(|| b.r_vol.total_cmp(&a.r_vol))
+                .then_with(|| a.symbol.cmp(&b.symbol))
+        } else if a.tier == "C" {
+            let a_pos = a.expected_net_usd >= 0.0 && a.expected_hold_hours > 0.0;
+            let b_pos = b.expected_net_usd >= 0.0 && b.expected_hold_hours > 0.0;
+            b_pos
+                .cmp(&a_pos)
+                .then_with(|| {
+                    if a_pos && b_pos {
+                        b.r_profit
+                            .total_cmp(&a.r_profit)
+                            .then_with(|| b.r_vol.total_cmp(&a.r_vol))
+                            .then_with(|| b.expected_net_usd.total_cmp(&a.expected_net_usd))
+                    } else {
+                        net_bps_proxy(b)
+                            .total_cmp(&net_bps_proxy(a))
+                            .then_with(|| b.expected_net_usd.total_cmp(&a.expected_net_usd))
+                    }
+                })
+                .then_with(|| a.symbol.cmp(&b.symbol))
+        } else {
+            b.composite_score
+                .total_cmp(&a.composite_score)
+                .then_with(|| b.expected_net_usd.total_cmp(&a.expected_net_usd))
+                .then_with(|| a.symbol.cmp(&b.symbol))
+        }
     });
     tier_d.sort_by(|a, b| {
         b.r_vol
@@ -1086,16 +1297,55 @@ mod tests {
     }
 
     #[test]
-    fn zero_ev_guard_never_produces_nan_and_k1_works_cleanly() {
+    fn zero_ev_guard_never_produces_nan_and_k1_uses_absolute_reference_anchor() {
         let cands = vec![make_cand("spread", "BTC", "A", 2.5, 0.0)];
         let (anchor, ranked, _) = rank_arbiter_candidates(cands);
         assert_eq!(anchor.active_strategy_count, 1);
-        assert!((anchor.m_vol - 2.5).abs() < 1e-6);
-        assert_eq!(anchor.m_profit, 0.0);
+        assert!((anchor.m_vol - ARBITER_SINGLE_STRATEGY_REF_VOL).abs() < 1e-6);
+        assert!((anchor.m_profit - ARBITER_SINGLE_STRATEGY_REF_PROFIT).abs() < 1e-6);
         assert_eq!(ranked.len(), 1);
         assert!(ranked[0].composite_score.is_finite());
-        // 0.6 * (2.5 / 5.0) + 0.4 * 0 = 30.0
-        assert!((ranked[0].composite_score - 30.0).abs() < 1e-6);
+        // 0.6 * (2.5 / 12.5) + 0.4 * 0 = 12.0
+        assert!((ranked[0].composite_score - 12.0).abs() < 1e-6);
+
+        // K = 1 must distinguish strong vs weak opportunities instead of flattening to 50.0.
+        let strong = make_cand("rotation", "TSLA", "A", 7.1, 64.3);
+        let weak = make_cand("rotation", "SOL", "A", 4.2, 4.2);
+        let (_, k1_ranked, _) = rank_arbiter_candidates(vec![weak, strong]);
+        assert_eq!(k1_ranked[0].symbol, "TSLA");
+        assert_eq!(k1_ranked[1].symbol, "SOL");
+        assert!(k1_ranked[0].composite_score > 55.0);
+        assert!(k1_ranked[1].composite_score < 35.0);
+    }
+
+    #[test]
+    fn tier_a_prioritizes_actionable_now_and_tier_c_ranks_by_efficiency_then_bps_to_breakeven() {
+        let mut standby = make_cand("spread", "ETH", "A", 80.0, 90.0);
+        standby.actionable_now = false;
+        let mut ready = make_cand("rotation", "TSLA", "A", 6.0, 20.0);
+        ready.actionable_now = true;
+
+        let mut soxl = make_cand("spread", "SOXL", "C", 90.0, 45.0);
+        soxl.expected_net_usd = 0.012;
+        soxl.expected_hold_hours = 0.16;
+        let mut nvda_spr = make_cand("spread", "NVDA", "C", 60.0, 22.5);
+        nvda_spr.expected_net_usd = 0.012;
+        nvda_spr.expected_hold_hours = 0.33;
+
+        let mut aapl_rot = make_cand("rotation", "AAPL", "C", 0.0, 0.0);
+        aapl_rot.expected_net_usd = -0.0144; // -1.2 bps on $120 leg notional ($480 vol)
+        aapl_rot.expected_volume_usd = 480.0;
+        aapl_rot.expected_hold_hours = 0.0;
+        let mut nvda_rot = make_cand("rotation", "NVDA_R", "C", 0.0, 0.0);
+        nvda_rot.expected_net_usd = -0.0288; // -2.4 bps on $120 leg notional ($480 vol)
+        nvda_rot.expected_volume_usd = 480.0;
+        nvda_rot.expected_hold_hours = 0.0;
+
+        let (_, ranked, _) = rank_arbiter_candidates(vec![
+            nvda_rot, nvda_spr, standby, aapl_rot, soxl, ready,
+        ]);
+        let syms: Vec<&str> = ranked.iter().map(|c| c.symbol.as_str()).collect();
+        assert_eq!(syms, vec!["TSLA", "ETH", "SOXL", "NVDA", "AAPL", "NVDA_R"]);
     }
 
     fn healthy_flat_live(acc: &str) -> AccountLive {

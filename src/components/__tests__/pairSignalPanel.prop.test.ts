@@ -1,6 +1,6 @@
 import fc from "fast-check";
 import { describe, expect, it } from "vitest";
-import { fmtFeePair, fmtFixed, fmtSig, fmtSignedUsd } from "../../lib/format";
+import { fmtFeePair, fmtFixed, fmtSig, fmtSignedUsd, fmtSignedUsdEv } from "../../lib/format";
 import {
   fmtFixed as rotFmtFixed,
   fmtPct1,
@@ -33,6 +33,7 @@ describe("PairSignalPanel / RotationSignalView formatting safety (P1-9)", () => 
           fmtFixed(val, digits),
           fmtFixed(val, digits, "%", true),
           fmtSignedUsd(val),
+          fmtSignedUsdEv(val),
           fmtSig(val, 4),
           fmtFeePair(val, val),
           rotFmtFixed(val, digits, " bps"),
@@ -49,5 +50,16 @@ describe("PairSignalPanel / RotationSignalView formatting safety (P1-9)", () => 
         }
       }),
     );
+  });
+});
+
+describe("fmtSignedUsdEv micro-loss clarity", () => {
+  it("distinguishes tiny negative EV (<-$0.01) from true zero ($0.00)", () => {
+    expect(fmtSignedUsdEv(-0.0043)).toBe("<-$0.01");
+    expect(fmtSignedUsdEv(-0.0001)).toBe("<-$0.01");
+    expect(fmtSignedUsdEv(0)).toBe("$0.00");
+    expect(fmtSignedUsdEv(-0)).toBe("$0.00");
+    expect(fmtSignedUsdEv(0.012)).toBe("+$0.01");
+    expect(fmtSignedUsdEv(-0.012)).toBe("-$0.01");
   });
 });

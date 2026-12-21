@@ -1,9 +1,8 @@
 import { Fragment, useEffect, useState } from "react";
 import { Badge, Button, Icon, SegmentedControl, StatCard, UnstyledButton } from "../ui";
-import { fmtFixed, fmtSignedUsd } from "../../lib/format";
+import { fmtFixed, fmtSignedUsdEv } from "../../lib/format";
 import { displaySymbol } from "../../lib/symbol";
 import {
-  strategyKindLabel,
   strategyKindShort,
   type ArbiterCandidate,
   type PairSignalBundle,
@@ -13,10 +12,29 @@ import AnalyzePanel from "./AnalyzePanel";
 import RotationSignalView from "./rotation/RotationSignalView";
 import { KvCard, KvRow } from "./SignalKv";
 
-function fmtHold(hours: number): string {
+function fmtHold(hours: number, isUnfeasible: boolean): string {
+  if (isUnfeasible) return "无法回本";
   if (!Number.isFinite(hours) || hours <= 0) return "—";
   if (hours < 1) return `${Math.round(hours * 60)}m`;
   return fmtFixed(hours, 1, "h");
+}
+
+function fmtHoldVerbose(hours: number, isUnfeasible: boolean): string {
+  if (isUnfeasible) return "无法回本";
+  if (!Number.isFinite(hours) || hours <= 0) return "—";
+  if (hours < 1) return `约 ${Math.round(hours * 60)} 分钟`;
+  return `约 ${fmtFixed(hours, 1, " 小时")}`;
+}
+
+function isUnfeasibleCandidate(c: ArbiterCandidate): boolean {
+  return (
+    c.statusLabel === "无法回本" ||
+    (c.tier === "C" && (!Number.isFinite(c.expectedHoldHours) || c.expectedHoldHours <= 0))
+  );
+}
+
+function isWarmupCandidate(c: ArbiterCandidate): boolean {
+  return c.statusLabel === "预热中";
 }
 
 function tierBadge(c: ArbiterCandidate): {
@@ -24,19 +42,76 @@ function tierBadge(c: ArbiterCandidate): {
   tone: "up" | "info" | "warn" | "down" | "neutral";
 } {
   if (c.tier === "P") return { label: "持仓中", tone: "up" };
-  if (c.tier === "A") return { label: c.statusLabel || "竞标中", tone: "info" };
+  if (c.tier === "A") {
+    return {
+      label: c.statusLabel || (c.actionableNow ? "可开仓" : "达标待触发"),
+      tone: c.actionableNow ? "up" : "info",
+    };
+  }
   if (c.tier === "B") return { label: c.statusLabel || "观察中", tone: "neutral" };
   if (c.tier === "D") return { label: c.statusLabel || "未参竞", tone: "neutral" };
-  return { label: c.statusLabel || "拦截", tone: "warn" };
+  return { label: c.statusLabel || "未达门槛", tone: "warn" };
 }
 
 function rowKey(c: ArbiterCandidate): string {
   return `${c.strategyId}:${c.symbol}`;
 }
 
-function fmtMarginHold(marginUsd: number, holdHours: number): string {
+function evTone(v: number, warmup: boolean): "up" | "down" | "muted" {
+  if (warmup || !Number.isFinite(v)) return "muted";
+  if (v < -1e-6) return "down";
+  if (v >= 0.005) return "up";
+  return "muted";
+}
+
+function evTextClass(tone: "up" | "down" | "muted"): string {
+  if (tone === "up") return "text-ds-up";
+  if (tone === "down") return "text-ds-down";
+  return "text-ds-text-3";
+}
+
+function fmtMarginHold(marginUsd: number, holdHours: number, isUnfeasible: boolean): string {
   const m = fmtFixed(marginUsd, 0);
-  return `${m === "—" ? "—" : `$${m}`} · ${fmtHold(holdHours)}`;
+  return `${m === "—" ? "—" : `$${m}`} · ${fmtHold(holdHours, isUnfeasible)}`;
+}
+
+function buildVerdict(
+  c: ArbiterCandidate,
+  activeStrategyCount: number,
+): { text: string; tone: "up" | "info" | "warn" } {
+  if (c.tier === "P") {
+    return {
+      text: `当前持仓中 · 独占本组 AB 腿仓位，其他策略暂停新开仓`,
+      tone: "up",
+    };
+  }
+  if (c.tier === "A") {
+    const scoreStr = fmtFixed(c.compositeScore, 1);
+    const rankStr = c.rank != null ? `#${c.rank}` : "";
+    if (c.actionableNow) {
+      if (activeStrategyCount === 1) {
+        return {
+          text: `此刻可开仓 · 单策略达标第 ${rankStr}，按绝对基准（10x/h · 10 bp/h）评得 ${scoreStr} 分`,
+          tone: "up",
+        };
+      }
+      const volPts = fmtFixed(c.sVol * 100, 0);
+      const profPts = fmtFixed(c.sProfit * 100, 0);
+      return {
+        text: `此刻可开仓 · 跨策略第 ${rankStr}（刷量 ${volPts} 分 × 60% + 收益 ${profPts} 分 × 40% = ${scoreStr} 分，可直接抢占租约）`,
+        tone: "up",
+      };
+    }
+    return {
+      text: `已达标待触发 · 综合第 ${rankStr}（${scoreStr} 分），不空占租约，等价格触发后再进场`,
+      tone: "info",
+    };
+  }
+  const reason = c.blockReason || c.statusLabel || "暂未满足开仓条件";
+  return {
+    text: `未开仓原因：${reason}`,
+    tone: "warn",
+  };
 }
 
 type PairSignalPanelProps = {
@@ -83,12 +158,22 @@ export function PairSignalPanel({
   const exA = names[pair.legA.exchangeId] ?? pair.legA.exchangeId;
   const exB = names[pair.legB.exchangeId] ?? pair.legB.exchangeId;
 
+  const activeRows = arbiter.rows.filter((r) => r.tier !== "C");
+  const blockedRows = arbiter.rows.filter((r) => r.tier === "C");
   const tierACount = arbiter.rows.filter((r) => r.tier === "A").length;
-  const totalEvaluated = arbiter.rows.length + arbiter.tierDRows.length;
+  const totalMain = arbiter.rows.length;
   const topCandidate =
     arbiter.rows.find((r) => r.tier === "P") ??
     arbiter.rows.find((r) => r.tier === "A") ??
     null;
+
+  const activeStratCount = arbiter.anchor.activeStrategyCount;
+  const ruleSub =
+    activeStratCount >= 2
+      ? `${activeStratCount} 个策略各派第 1 名等权定基准`
+      : activeStratCount === 1
+        ? "单策略合格 · 绝对基准 (10x/h · 10 bp/h)"
+        : "当前暂无合格标的，等待触发";
 
   const renderExpandedDetail = (c: ArbiterCandidate) => {
     const targetTab: SignalTabKey =
@@ -99,58 +184,76 @@ export function PairSignalPanel({
         : hasRotation
           ? "rotation"
           : "arbiter";
+    const unfeasible = isUnfeasibleCandidate(c);
+    const warmup = isWarmupCandidate(c);
+    const verdict = buildVerdict(c, activeStratCount);
+    const verdictCls =
+      verdict.tone === "up"
+        ? "border-ds-up/30 bg-ds-up/10 text-ds-up"
+        : verdict.tone === "info"
+          ? "border-ds-info/30 bg-ds-info/10 text-ds-info"
+          : "border-ds-warn/30 bg-ds-warn/10 text-ds-warn";
+    const halfMargin = fmtFixed(c.requiredMarginUsd / 2, 0);
+    const fullMargin = fmtFixed(c.requiredMarginUsd, 0);
     const volUsd = fmtFixed(c.expectedVolumeUsd, 0);
+    const legNotional = fmtFixed(c.expectedVolumeUsd / 4, 0);
+    const netTone = evTone(c.expectedNetUsd, warmup);
+
     return (
-      <div className="bg-ds-bg-2/70 border-t border-ds-line/60 px-4 py-3 space-y-2.5">
-        <div className="grid grid-cols-1 gap-3 lg:grid-cols-3">
-          <KvCard title="跨策略评分与对位">
+      <div className="bg-ds-bg-2/75 border-b border-ds-line px-4 py-3 space-y-2.5">
+        <div
+          className={`flex flex-wrap items-center justify-between gap-2 rounded-ds-sm border px-3 py-2 text-xs ${verdictCls}`}
+        >
+          <span className="leading-relaxed">{verdict.text}</span>
+          {targetTab !== "arbiter" && (
+            <Button
+              size="sm"
+              variant="secondary"
+              onClick={(e) => {
+                e.stopPropagation();
+                onTabChange(targetTab, c.symbol);
+              }}
+            >
+              查看「{strategyKindShort(c.strategyKind)}」明细 →
+            </Button>
+          )}
+        </div>
+
+        <div className="grid grid-cols-1 gap-3 lg:grid-cols-2">
+          <KvCard title="这笔账怎么算" sub="单次完整开平估算">
             <KvRow
-              label="综合仲裁分 (60/40)"
-              value={c.compositeScore > 0 ? fmtFixed(c.compositeScore, 1) : "—"}
-              tone="accent"
+              label="投入保证金"
+              value={
+                fullMargin === "—" ? "—" : `$${fullMargin}（$${halfMargin} / 腿）`
+              }
             />
             <KvRow
-              label="量效饱和 S_vol"
-              value={fmtFixed(Number.isFinite(c.sVol) ? c.sVol * 100 : null, 1, "%")}
+              label={unfeasible ? "单腿满仓计划" : "单次往返成交量"}
+              value={
+                warmup
+                  ? "—"
+                  : unfeasible
+                    ? legNotional === "—"
+                      ? "—"
+                      : `$${legNotional}（双向往返 $${volUsd}）`
+                    : volUsd === "—"
+                      ? "—"
+                      : `$${volUsd}（单腿 $${legNotional}）`
+              }
             />
             <KvRow
-              label="利效饱和 S_profit"
-              value={fmtFixed(Number.isFinite(c.sProfit) ? c.sProfit * 100 : null, 1, "%")}
+              label="预计持仓"
+              value={fmtHoldVerbose(c.expectedHoldHours, unfeasible)}
+              tone={unfeasible ? "warn" : "default"}
             />
             <KvRow
-              label="策略等权锚点"
-              value={`${fmtFixed(arbiter.anchor.mVol, 2, "x/h")} · ${fmtFixed(arbiter.anchor.mProfit, 1, " bp/h")}`}
-              tone="muted"
+              label="预计单次净赚"
+              value={warmup ? "—" : fmtSignedUsdEv(c.expectedNetUsd)}
+              tone={netTone}
             />
           </KvCard>
 
-          <KvCard title="单位小时经济性">
-            <KvRow
-              label="单次期望净赚 EV"
-              value={fmtSignedUsd(c.expectedNetUsd)}
-              tone={c.expectedNetUsd >= 0 ? "up" : "down"}
-            />
-            <KvRow
-              label="双腿保证金 / 预计持仓"
-              value={fmtMarginHold(c.requiredMarginUsd, c.expectedHoldHours)}
-            />
-            <KvRow
-              label="预计往返成交量"
-              value={volUsd === "—" ? "—" : `$${volUsd}`}
-            />
-            <KvRow
-              label="效率 (量效 / 利效)"
-              value={`${fmtFixed(c.rVol, 2, "x/h")} · ${fmtFixed(c.rProfit, 1, " bp/h")}`}
-              tone="muted"
-            />
-          </KvCard>
-
-          <KvCard title={c.blockReason ? "拦截原因与诊断" : "策略核心佐证"}>
-            {c.blockReason && (
-              <div className="rounded-ds-xs border border-ds-warn/30 bg-ds-bg-2 px-2 py-1 text-xs text-ds-warn">
-                {c.blockReason}
-              </div>
-            )}
+          <KvCard title="策略核心依据" sub={strategyKindShort(c.strategyKind)}>
             {c.proofItems.map((item) => (
               <KvRow
                 key={item.label}
@@ -168,18 +271,6 @@ export function PairSignalPanel({
             ))}
           </KvCard>
         </div>
-
-        {targetTab !== "arbiter" && (
-          <div className="flex items-center justify-end">
-            <Button
-              size="sm"
-              variant="secondary"
-              onClick={() => onTabChange(targetTab, c.symbol)}
-            >
-              跳转至「{strategyKindLabel(c.strategyKind)}」原生明细
-            </Button>
-          </div>
-        )}
       </div>
     );
   };
@@ -188,16 +279,21 @@ export function PairSignalPanel({
     const k = rowKey(c);
     const expanded = expandedKey === k;
     const tb = tierBadge(c);
+    const unfeasible = isUnfeasibleCandidate(c);
+    const warmup = isWarmupCandidate(c);
+    const noEff = unfeasible || warmup || !Number.isFinite(c.expectedHoldHours) || c.expectedHoldHours <= 0;
     const dim = c.tier === "C" || c.tier === "D";
+    const netTone = evTone(c.expectedNetUsd, warmup);
+
     return (
       <Fragment key={k}>
         <tr
           onClick={() => setExpandedKey(expanded ? null : k)}
-          className={`cursor-pointer border-b border-ds-line/50 transition-colors hover:bg-ds-hover/50 ${
-            expanded ? "bg-ds-hover/35" : ""
-          } ${dim ? "opacity-75" : ""}`}
+          className={`cursor-pointer border-b border-ds-line/55 transition-colors hover:bg-ds-hover/50 ${
+            expanded ? "bg-ds-hover/40" : ""
+          } ${dim ? "opacity-85" : ""}`}
         >
-          <td className="py-2 pl-3 pr-2 num text-xs text-ds-text-2 whitespace-nowrap">
+          <td className="py-2.5 pl-3 pr-2 num text-xs text-ds-text-3 whitespace-nowrap">
             {c.tier === "P" ? (
               <Badge tone="up">持仓</Badge>
             ) : c.rank != null ? (
@@ -206,7 +302,7 @@ export function PairSignalPanel({
               "—"
             )}
           </td>
-          <td className="py-2 px-2 whitespace-nowrap">
+          <td className="py-2.5 px-2 whitespace-nowrap">
             <span className="inline-flex items-center gap-1.5">
               <Icon
                 name={expanded ? "chevron-down" : "chevron-right"}
@@ -218,34 +314,44 @@ export function PairSignalPanel({
               </span>
             </span>
           </td>
-          <td className="py-2 px-2 whitespace-nowrap">
+          <td className="py-2.5 px-2 whitespace-nowrap">
             <Badge variant="tag" tone={c.strategyKind === "spread" ? "info" : "neutral"}>
               {strategyKindShort(c.strategyKind)}
             </Badge>
           </td>
-          <td className="py-2 px-2 text-xs text-ds-text-2 max-w-[190px] truncate">
+          <td className="py-2.5 px-2 text-xs text-ds-text-2 truncate">
             {c.triggerSummary}
           </td>
           <td
-            className={`py-2 px-2 num text-xs font-medium whitespace-nowrap ${
-              c.expectedNetUsd >= 0 ? "text-ds-up" : "text-ds-down"
+            className={`py-2.5 px-2 num text-xs font-semibold whitespace-nowrap ${evTextClass(netTone)}`}
+          >
+            {warmup ? "—" : fmtSignedUsdEv(c.expectedNetUsd)}
+          </td>
+          <td className="py-2.5 px-2 num text-xs text-ds-text-2 whitespace-nowrap">
+            {fmtMarginHold(c.requiredMarginUsd, c.expectedHoldHours, unfeasible)}
+          </td>
+          <td
+            className={`py-2.5 px-2 num text-xs whitespace-nowrap ${
+              noEff ? "text-ds-text-3" : "text-ds-text-1"
             }`}
           >
-            {fmtSignedUsd(c.expectedNetUsd)}
+            {noEff ? "—" : fmtFixed(c.rVol, 1, "x/h")}
           </td>
-          <td className="py-2 px-2 num text-xs text-ds-text-2 whitespace-nowrap">
-            {fmtMarginHold(c.requiredMarginUsd, c.expectedHoldHours)}
+          <td
+            className={`py-2.5 px-2 num text-xs whitespace-nowrap ${
+              noEff ? "text-ds-text-3" : "text-ds-text-1"
+            }`}
+          >
+            {noEff ? "—" : fmtFixed(c.rProfit, 1, " bp/h")}
           </td>
-          <td className="py-2 px-2 num text-xs text-ds-text-1 whitespace-nowrap">
-            {fmtFixed(c.rVol, 2, "x/h")}
-          </td>
-          <td className="py-2 px-2 num text-xs text-ds-text-1 whitespace-nowrap">
-            {fmtFixed(c.rProfit, 1, " bp/h")}
-          </td>
-          <td className="py-2 px-2 num text-xs font-semibold text-ds-accent whitespace-nowrap">
+          <td
+            className={`py-2.5 px-2 num text-xs font-semibold whitespace-nowrap ${
+              c.compositeScore > 0 ? "text-ds-accent" : "text-ds-text-3"
+            }`}
+          >
             {c.compositeScore > 0 ? fmtFixed(c.compositeScore, 1) : "—"}
           </td>
-          <td className="py-2 pl-2 pr-3 whitespace-nowrap text-right">
+          <td className="py-2.5 pl-2 pr-3 whitespace-nowrap text-right">
             <Badge tone={tb.tone}>{tb.label}</Badge>
           </td>
         </tr>
@@ -283,9 +389,9 @@ export function PairSignalPanel({
           {/* 4 KPI Tiles */}
           <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
             <StatCard
-              title="竞标池覆盖"
-              value={`${tierACount} / ${totalEvaluated}`}
-              sub={`${arbiter.anchor.activeStrategyCount} 个活跃策略参与等权竞标`}
+              title="可开仓竞标"
+              value={`${tierACount} / ${totalMain}`}
+              sub={tierACount > 0 ? "仅达标标的参与 #1/#2 排名" : "当前均未达各策略门槛"}
             />
             <StatCard
               title="当前榜首 / 持仓"
@@ -296,48 +402,52 @@ export function PairSignalPanel({
               }
               sub={
                 topCandidate
-                  ? `综合分 ${fmtFixed(topCandidate.compositeScore, 1)} · EV ${fmtSignedUsd(topCandidate.expectedNetUsd)}`
+                  ? `综合 ${fmtFixed(topCandidate.compositeScore, 1)} 分 · ${fmtSignedUsdEv(topCandidate.expectedNetUsd)}`
                   : "等待策略产生合格信号"
               }
             />
             <StatCard
-              title="策略等权锚点"
-              value={fmtFixed(arbiter.anchor.mVol, 2, "x/h")}
-              sub={`利效锚点 ${fmtFixed(arbiter.anchor.mProfit, 1, " bp/h")}（60/40 饱和）`}
+              title="跨策略排序规则"
+              value="60% 刷量 + 40% 收益"
+              sub={ruleSub}
             />
             <StatCard
               title="容器调度状态"
               value={arbiter.dispatchStatus}
-              sub={pair.masterEnabled ? "总闸开启 · 独立拉取仲裁" : "总闸关闭 · 已有持仓仅护仓"}
+              sub={
+                pair.masterEnabled
+                  ? "总闸开启 · 仅此刻可开标的抢租约"
+                  : "总闸关闭 · 已有持仓仅护仓"
+              }
             />
           </div>
 
-          {/* 10-Column Unified Arbiter Table (shared colgroup for Tier D) */}
+          {/* 10-Column Unified Arbiter Table */}
           <div className="rounded-ds-md border border-ds-line bg-ds-panel shadow-ds-card overflow-hidden">
             <div className="overflow-x-auto">
               <table className="w-full border-collapse text-left">
                 <colgroup>
-                  <col className="w-[62px]" />
-                  <col className="w-[108px]" />
-                  <col className="w-[88px]" />
+                  <col className="w-[54px]" />
+                  <col className="w-[96px]" />
+                  <col className="w-[86px]" />
                   <col />
                   <col className="w-[82px]" />
-                  <col className="w-[112px]" />
+                  <col className="w-[116px]" />
                   <col className="w-[80px]" />
-                  <col className="w-[88px]" />
-                  <col className="w-[68px]" />
                   <col className="w-[84px]" />
+                  <col className="w-[62px]" />
+                  <col className="w-[104px]" />
                 </colgroup>
                 <thead>
-                  <tr className="border-b border-ds-line bg-ds-bg-2/50 text-[11px] font-medium text-ds-text-3">
+                  <tr className="border-b border-ds-line bg-ds-bg-2/55 text-[11px] font-medium text-ds-text-3">
                     <th className="py-2 pl-3 pr-2">排名</th>
                     <th className="py-2 px-2">标的</th>
                     <th className="py-2 px-2">策略</th>
-                    <th className="py-2 px-2">方向 / 触发</th>
-                    <th className="py-2 px-2">单次EV</th>
+                    <th className="py-2 px-2">触发与现状</th>
+                    <th className="py-2 px-2">预计净赚</th>
                     <th className="py-2 px-2">保证金·持仓</th>
-                    <th className="py-2 px-2">量效</th>
-                    <th className="py-2 px-2">利效</th>
+                    <th className="py-2 px-2">刷量效率</th>
+                    <th className="py-2 px-2">净赚效率</th>
                     <th className="py-2 px-2">综合分</th>
                     <th className="py-2 pl-2 pr-3 text-right">状态</th>
                   </tr>
@@ -350,7 +460,17 @@ export function PairSignalPanel({
                       </td>
                     </tr>
                   ) : (
-                    arbiter.rows.map(renderArbiterRow)
+                    <>
+                      {activeRows.map(renderArbiterRow)}
+                      {blockedRows.length > 0 && (
+                        <tr className="border-b border-ds-line/70 bg-ds-bg-2/50">
+                          <td colSpan={10} className="px-3 py-1.5 text-[11px] font-medium text-ds-text-3">
+                            未达门槛 / 无法回本（不参与实盘竞标：先按净赚效率排，再按距回本 bps 排）
+                          </td>
+                        </tr>
+                      )}
+                      {blockedRows.map(renderArbiterRow)}
+                    </>
                   )}
                 </tbody>
                 {arbiter.tierDRows.length > 0 && (
@@ -359,7 +479,7 @@ export function PairSignalPanel({
                       <td colSpan={10} className="p-0">
                         <UnstyledButton
                           onClick={() => setShowTierD((s) => !s)}
-                          className="w-full flex items-center justify-between px-3 py-2 text-xs text-ds-text-2 hover:bg-ds-hover/40 cursor-pointer"
+                          className="w-full flex items-center justify-between px-3 py-2 text-xs text-ds-text-2 hover:bg-ds-hover/45 cursor-pointer"
                         >
                           <span className="inline-flex items-center gap-1.5">
                             <Icon
@@ -368,7 +488,7 @@ export function PairSignalPanel({
                               className="text-ds-text-3"
                             />
                             <span>
-                              演练 / 已停用策略信号（{arbiter.tierDRows.length} 条，不参与实盘竞标）
+                              预热中 / 演练 / 已停用（{arbiter.tierDRows.length} 条，默认折叠不刷屏）
                             </span>
                           </span>
                           <span className="text-ds-text-3">
