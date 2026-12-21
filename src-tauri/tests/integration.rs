@@ -395,6 +395,7 @@ proptest! {
         // 1) SaveStrategyInput (Serialize + Deserialize roundtrip)
         let save_input = SaveStrategyInput {
             id: Some("strat-1".into()),
+            pair_id: None,
             kind: "spread".into(),
             mode: "manual".into(),
             leg_a: leg_a.clone(),
@@ -412,6 +413,7 @@ proptest! {
         // 2) StrategyView (Serialize)
         let view = StrategyView {
             id: "strat-1".into(),
+            pair_id: None,
             kind: "spread".into(),
             mode: "auto".into(),
             active_symbol: Some("BTC".into()),

@@ -428,6 +428,11 @@ pub(crate) fn resolve_auto(
             };
             if holding {
                 let mut out = inst.clone();
+                if out.params.leverage_a <= 0.0 || out.params.leverage_b <= 0.0 {
+                    let auto_lev = runtime::auto_leverage_for_pair(deps, &out);
+                    out.params.leverage_a = auto_lev;
+                    out.params.leverage_b = auto_lev;
+                }
                 if let Some(prof) = prof_opt {
                     out.params.midline_bps = prof.midline_bps;
                     out.params.upper_bps = prof.upper_bps.max(min_upper_bps);
@@ -521,7 +526,13 @@ pub(crate) fn resolve_auto(
                 }
                 return None;
             }
+            deps.pair_leases.release(&inst.leg_a.account_id, &inst.leg_b.account_id, &inst.id);
             let mut out = inst.clone();
+            if out.params.leverage_a <= 0.0 || out.params.leverage_b <= 0.0 {
+                let auto_lev = runtime::auto_leverage_for_pair(deps, &out);
+                out.params.leverage_a = auto_lev;
+                out.params.leverage_b = auto_lev;
+            }
             out.params.midline_bps = prof.midline_bps;
             out.params.upper_bps = prof.upper_bps;
             out.params.lower_bps = prof.lower_bps;
@@ -540,8 +551,14 @@ pub(crate) fn resolve_auto(
                 lease: None,
             });
         }
+        let mut out = inst.clone();
+        if out.params.leverage_a <= 0.0 || out.params.leverage_b <= 0.0 {
+            let auto_lev = runtime::auto_leverage_for_pair(deps, &out);
+            out.params.leverage_a = auto_lev;
+            out.params.leverage_b = auto_lev;
+        }
         return Some(ResolvedSpreadAuto {
-            inst: inst.clone(),
+            inst: out,
             precomputed: None,
             lease: None,
         });
@@ -672,6 +689,7 @@ pub(crate) fn resolve_auto(
         // Confirmed flat on both healthy legs with no inflight/unresolved orders:
         // release lock, clear stale dust flags, and close any remaining open_rounds entry.
         crate::strategy::runtime::clear_dust_state(deps, &inst.id);
+        deps.pair_leases.release(&inst.leg_a.account_id, &inst.leg_b.account_id, &inst.id);
         crate::strategy::round_tracker::close_open_round_if_external_flat(
             deps,
             inst,

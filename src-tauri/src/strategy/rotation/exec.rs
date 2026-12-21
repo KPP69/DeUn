@@ -181,6 +181,7 @@ fn clear_active_symbol_and_invalidate(deps: &RunnerDeps, strategy_id: &str) {
         Some(String::new()),
         Some(String::new()),
     );
+    deps.pair_leases.release_by_strategy(strategy_id);
     crate::strategy::runtime::invalidate_strategy_cache(&deps.db);
 }
 
@@ -926,6 +927,20 @@ pub async fn tick_rotation_strategy(
             let avail_b = live_b.and_then(|a| a.available_usd);
             if let Err(note) = check_pre_open_margin(avail_a, avail_b, params.margin_per_leg_usd) {
                 update_stats_note(deps, &inst.id, &note, ts);
+                persist_and_cache(deps, cache, inst, &state, ts).await;
+                return;
+            }
+            let master_on = crate::strategy::pairs::is_master_enabled_for_instance(&deps.db, inst);
+            if let Err(reason) = deps.pair_leases.try_acquire(
+                &inst.leg_a.account_id,
+                &inst.leg_b.account_id,
+                &inst.id,
+                &inst.kind,
+                &best.symbol,
+                master_on,
+                inst.record_only,
+            ) {
+                update_stats_note(deps, &inst.id, &reason, ts);
                 persist_and_cache(deps, cache, inst, &state, ts).await;
                 return;
             }
@@ -5084,6 +5099,7 @@ mod tests {
         let db = crate::data_engine::DataEngine::open(paths).unwrap();
         let inst = StrategyInstance {
             id: "rot-rec-1".into(),
+            pair_id: None,
             kind: "rotation".into(),
             mode: "auto".into(),
             active_symbol: Some("SOL".into()),
@@ -5714,6 +5730,7 @@ mod tests {
         let catalog = MarketCatalog::with_db(EventBus::new(16), engine);
         let inst = StrategyInstance {
             id: "rot-sym-1".into(),
+            pair_id: None,
             kind: "rotation".into(),
             mode: "auto".into(),
             leg_a: LegRef {
@@ -6025,6 +6042,7 @@ mod tests {
         );
         let inst = StrategyInstance {
             id: "rot-stale-sym".into(),
+            pair_id: None,
             kind: "rotation".into(),
             mode: "auto".into(),
             leg_a: crate::strategy::LegRef {

@@ -53,6 +53,8 @@ pub struct AppState {
     pub auto_pools: Arc<std::sync::Mutex<std::collections::HashMap<String, Vec<String>>>>,
     /// Shared in-memory runtime cache for rotation strategies (`states` / `rings` / `last_persisted`).
     pub rotation_cache: Arc<crate::strategy::rotation::exec::RotationRuntimeCache>,
+    /// Exclusive AB-leg position lease manager coordinated by the Pull-Based Pair Arbiter.
+    pub pair_leases: Arc<crate::strategy::arbiter::PairLeaseManager>,
     /// Background task handles (bus forwarder, boot auto-connect and its child
     /// connect tasks, catalog refresh loop) aborted on `RunEvent::Exit` before
     /// draining `sync` and running final `checkpoint_wal()`.
@@ -102,6 +104,7 @@ pub fn run() {
     let dust_bump_tried_qty = Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
     let auto_pools = Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
     let rotation_cache = crate::strategy::rotation::RotationRuntimeCache::new();
+    let pair_leases = crate::strategy::arbiter::PairLeaseManager::new();
     let background_tasks = Arc::new(std::sync::Mutex::new(Vec::new()));
     let state = Arc::new(AppState {
         paths,
@@ -120,6 +123,7 @@ pub fn run() {
         dust_bump_tried_qty,
         auto_pools,
         rotation_cache,
+        pair_leases,
         background_tasks,
     });
     let s2 = state.clone();
@@ -272,6 +276,7 @@ pub fn run() {
                     deps.dust_bump_tried_qty = state.dust_bump_tried_qty.clone();
                     deps.auto_pools = state.auto_pools.clone();
                     deps.rotation_cache = state.rotation_cache.clone();
+                    deps.pair_leases = state.pair_leases.clone();
                     crate::strategy::runtime::run(deps).await;
                 });
                 crate::core::util::lock_recover(&s2.background_tasks).push(strategy_handle);
@@ -305,6 +310,11 @@ pub fn run() {
             commands::orders::list_order_records,
             commands::orders::list_order_fills,
             commands::strategy::list_strategies,
+            commands::strategy::list_strategy_pairs,
+            commands::strategy::create_strategy_pair,
+            commands::strategy::set_pair_enabled,
+            commands::strategy::delete_strategy_pair,
+            commands::strategy::analyze_pair_signals,
             commands::strategy::save_strategy,
             commands::strategy::set_strategy_enabled,
             commands::strategy::delete_strategy,

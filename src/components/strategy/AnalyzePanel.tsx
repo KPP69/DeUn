@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import { Icon } from "../ui";
 import { fmtNum1 } from "../../lib/format";
 import type { AutoPoolAnalysis, AutoPoolEntry, PremiumAnalysis, TriggerTier } from "../../lib/types";
@@ -7,6 +7,8 @@ import RotationSignalView from "./rotation/RotationSignalView";
 
 type AnalyzePanelProps = {
   analysis: AnalyzeTarget;
+  focusSymbol?: string | null;
+  embedded?: boolean;
 };
 
 function AnalyzeHeader({
@@ -157,25 +159,39 @@ function TierMatrix({
 function AutoPoolView({
   legs,
   pool,
+  focusSymbol,
+  embedded = false,
 }: {
   legs: string;
   pool: AutoPoolAnalysis;
+  focusSymbol?: string | null;
+  embedded?: boolean;
 }) {
-  const [expandedSymbol, setExpandedSymbol] = useState<string | null>(null);
+  const [expandedSymbol, setExpandedSymbol] = useState<string | null>(focusSymbol ?? null);
   const topHit = useMemo(() => pool.entries.find((e) => e.isTopHit) ?? null, [pool.entries]);
   const highestReady = useMemo(() => pool.entries.find((e) => !e.isWarmup) ?? null, [pool.entries]);
 
+  useEffect(() => {
+    if (!focusSymbol) return;
+    const match = pool.entries.find(
+      (e) => !e.isWarmup && e.symbol.toUpperCase() === focusSymbol.toUpperCase(),
+    );
+    if (match) setExpandedSymbol(match.symbol);
+  }, [focusSymbol, pool.entries]);
+
   return (
     <div className="h-full flex flex-col min-h-0 gap-2.5">
-      <AnalyzeHeader
-        legs={legs}
-        subtitle={
-          <span className="text-xs num text-ds-text-3">
-            参数门槛：上轨 ≥ {fmtNum1(pool.minUpperBps)} / 下轨 ≥ {fmtNum1(pool.minLowerBps)} bps · 费率{" "}
-            {fmtNum1(pool.feesBps)} bps
-          </span>
-        }
-      />
+      {!embedded && (
+        <AnalyzeHeader
+          legs={legs}
+          subtitle={
+            <span className="text-xs num text-ds-text-3">
+              参数门槛：上轨 ≥ {fmtNum1(pool.minUpperBps)} / 下轨 ≥ {fmtNum1(pool.minLowerBps)} bps · 费率{" "}
+              {fmtNum1(pool.feesBps)} bps
+            </span>
+          }
+        />
+      )}
 
       <div className="shrink-0 grid grid-cols-2 lg:grid-cols-4 gap-2.5">
         <KpiTile label="录制池状态">
@@ -295,12 +311,12 @@ function AutoPoolView({
                         </td>
                         <td className={`py-2.5 px-3 font-semibold ${primaryCls}`}>
                           <span className="inline-flex items-center gap-1.5">
-                            <span>{r.symbol}</span>
                             <Icon
                               name={expanded ? "chevron-down" : "chevron-right"}
                               size={12}
                               className="text-ds-text-3"
                             />
+                            <span>{r.symbol}</span>
                           </span>
                         </td>
                         <td className="py-2.5 px-3 num text-ds-text-3">{r.minutes}m</td>
@@ -396,14 +412,16 @@ function AutoPoolView({
 function ManualSingleView({
   legs,
   result,
+  embedded = false,
 }: {
   legs: string;
   result: PremiumAnalysis;
+  embedded?: boolean;
 }) {
   const minTrip = Math.min(result.upper + 0.5 * result.lower, result.lower + 0.5 * result.upper);
   return (
     <div className="max-h-full overflow-y-auto space-y-3">
-      <AnalyzeHeader legs={legs} />
+      {!embedded && <AnalyzeHeader legs={legs} />}
 
       <div className="grid grid-cols-2 gap-2.5 lg:grid-cols-4 text-[13px]">
         <KpiTile label="24h 建议中线">
@@ -464,12 +482,30 @@ function ManualSingleView({
 }
 
 /** In-page 24h calibration analysis view (Auto ranked pool + Manual single-symbol). */
-export default function AnalyzePanel({ analysis }: AnalyzePanelProps) {
+export default function AnalyzePanel({
+  analysis,
+  focusSymbol,
+  embedded = false,
+}: AnalyzePanelProps) {
   if (analysis.mode === "rotation") {
-    return <RotationSignalView legs={analysis.legs} report={analysis.report} />;
+    return (
+      <RotationSignalView
+        legs={analysis.legs}
+        report={analysis.report}
+        focusSymbol={focusSymbol}
+        embedded={embedded}
+      />
+    );
   }
   if (analysis.mode === "auto") {
-    return <AutoPoolView legs={analysis.legs} pool={analysis.pool} />;
+    return (
+      <AutoPoolView
+        legs={analysis.legs}
+        pool={analysis.pool}
+        focusSymbol={focusSymbol}
+        embedded={embedded}
+      />
+    );
   }
-  return <ManualSingleView legs={analysis.legs} result={analysis.result} />;
+  return <ManualSingleView legs={analysis.legs} result={analysis.result} embedded={embedded} />;
 }

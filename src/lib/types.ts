@@ -334,6 +334,7 @@ export type RotationNumericParamKey = Exclude<
 
 export type SaveRotationStrategyInput = {
   id?: string | null;
+  pairId?: string | null;
   legA: LegRef;
   legB: LegRef;
   params: RotationParams;
@@ -343,6 +344,7 @@ export type SaveRotationStrategyInput = {
 
 export type RotationFormValues = {
   id: string | null;
+  pairId?: string | null;
   legA: LegRef;
   legB: LegRef;
   params: Record<RotationNumericParamKey, string>;
@@ -429,6 +431,7 @@ export const toNativeSymbol = (
 
 export type StrategyInstance = {
   id: string;
+  pairId?: string | null;
   kind: string;
   mode?: "manual" | "auto";
   activeSymbol?: string | null;
@@ -466,6 +469,7 @@ export type StrategyView = StrategyInstance & {
 
 export type SaveStrategyInput = {
   id?: string | null;
+  pairId?: string | null;
   kind: string;
   mode?: "manual" | "auto";
   legA: LegRef;
@@ -555,6 +559,7 @@ export type SaveStrategyResult = { instance: StrategyInstance; warning: string |
 /** The form values a strategy save needs. */
 export type StrategyFormValues = {
   id: string | null;
+  pairId?: string | null;
   kind: string;
   mode: "manual" | "auto";
   legA: LegRef;
@@ -571,3 +576,93 @@ export type SaveOutcome =
   | { ok: true; warning: string | null }
   | { ok: false; errors: Record<string, string> }
   | null;
+
+/** Persisted AB-leg strategy pair container. */
+export type StrategyPair = {
+  id: string;
+  legA: LegRef;
+  legB: LegRef;
+  masterEnabled: boolean;
+  createdAt: number;
+};
+
+/** AB-leg pair container with child strategies and live Position Lease telemetry. */
+export type StrategyPairView = StrategyPair & {
+  leaseOwnerStrategyId: string | null;
+  leaseOwnerKind: string | null;
+  leaseSymbol: string | null;
+  strategies: StrategyView[];
+};
+
+export type ProofItem = {
+  label: string;
+  value: string;
+  tone: "neutral" | "up" | "down" | "warn" | "info" | string;
+};
+
+export type ArbiterCandidate = {
+  strategyId: string;
+  strategyKind: string;
+  symbol: string;
+  directionLabel: string;
+  tier: "P" | "A" | "B" | "C" | "D" | string;
+  rank: number | null;
+  actionableNow: boolean;
+  expectedNetUsd: number;
+  requiredMarginUsd: number;
+  expectedHoldHours: number;
+  expectedVolumeUsd: number;
+  rVol: number;
+  rProfit: number;
+  sVol: number;
+  sProfit: number;
+  compositeScore: number;
+  triggerSummary: string;
+  statusLabel: string;
+  blockReason: string | null;
+  proofItems: ProofItem[];
+  nativeTab: "spread" | "rotation" | string;
+};
+
+export type StrategyLeaderSummary = {
+  strategyKind: string;
+  strategyId: string;
+  symbol: string;
+  rVol: number;
+  rProfit: number;
+  compositeScore: number;
+};
+
+export type PairArbiterAnchor = {
+  activeStrategyCount: number;
+  mVol: number;
+  mProfit: number;
+  strategyLeaders: StrategyLeaderSummary[];
+};
+
+export type PairArbiterReport = {
+  pairId: string;
+  exchangeA: string;
+  exchangeB: string;
+  masterEnabled: boolean;
+  leaseOwnerStrategyId: string | null;
+  leaseOwnerKind: string | null;
+  leaseSymbol: string | null;
+  dispatchStatus: string;
+  anchor: PairArbiterAnchor;
+  rows: ArbiterCandidate[];
+  tierDRows: ArbiterCandidate[];
+  generatedAtMs: number;
+};
+
+export type PairSignalBundle = {
+  pair: StrategyPairView;
+  arbiter: PairArbiterReport;
+  spreadAuto: AutoPoolAnalysis | null;
+  spreadManual: PremiumAnalysis | null;
+  spreadStrategyId: string | null;
+  spreadMode: string | null;
+  spreadLegsLabel: string | null;
+  rotationReport: RotationSignalReport | null;
+  rotationStrategyId: string | null;
+};

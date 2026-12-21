@@ -397,7 +397,7 @@ describe("Frontend repo-wide static & design gates", () => {
       sortedRegisteredCmds,
       "generate_handler![] commands must match Rust #[tauri::command] 1-to-1",
     ).toEqual(sortedRustCmds);
-    expect(sortedTsCmds.length).toBe(36);
+    expect(sortedTsCmds.length).toBe(41);
 
     const sortedTsEvents = [...tsEvents].sort();
     const sortedRustEvents = [...rustEvents].sort();

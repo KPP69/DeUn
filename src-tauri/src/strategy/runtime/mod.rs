@@ -483,6 +483,8 @@ pub struct RunnerDeps {
     pub spread_guard: Arc<Mutex<super::spread::rate_guard::SpreadGuard>>,
     /// Strategy 2 (`rotation`) shared in-memory state/ring/persistence-dedup cache.
     pub rotation_cache: Arc<super::rotation::exec::RotationRuntimeCache>,
+    /// Exclusive AB-leg position lease manager coordinated by the Pull-Based Pair Arbiter.
+    pub pair_leases: Arc<super::arbiter::PairLeaseManager>,
 }
 
 impl RunnerDeps {
@@ -504,6 +506,7 @@ impl RunnerDeps {
             dust_bump_tried_qty: Default::default(),
             spread_guard: Default::default(),
             rotation_cache: super::rotation::RotationRuntimeCache::new(),
+            pair_leases: super::arbiter::PairLeaseManager::new(),
         }
     }
 
@@ -686,10 +689,14 @@ async fn run_one_instance(deps: &RunnerDeps, inst: &StrategyInstance, now: i64) 
     else {
         return;
     };
+    let master_on = super::pairs::is_master_enabled_for_instance(&deps.db, &fresh);
     if fresh.kind == "rotation" {
         super::rotation::tick_rotation_strategy(deps, &deps.rotation_cache, &fresh).await;
     } else {
         let mut base = fresh;
+        if !master_on {
+            base.params.close_only = true;
+        }
         apply_account_fees(&deps.db, &mut base);
         super::spread::run_tick(deps, &base, now, true).await;
     }
@@ -839,6 +846,31 @@ pub async fn run(deps: RunnerDeps) {
     let deps = Arc::new(deps);
     if super::enforce_startup_account_exclusivity(&deps.db, &deps.exec.bus) > 0 {
         invalidate_strategy_cache(&deps.db);
+    }
+    // Cold-start lease hydration: preserve ownership for any strategy with a persisted open symbol.
+    if let Ok(initial) = cached_strategies(&deps.db) {
+        for inst in &initial {
+            if let Some(sym) = inst.active_symbol.as_deref().filter(|s| !s.trim().is_empty()) {
+                deps.pair_leases.hydrate_if_vacant(
+                    &inst.leg_a.account_id,
+                    &inst.leg_b.account_id,
+                    &inst.id,
+                    &inst.kind,
+                    sym,
+                );
+            } else if inst.kind == "rotation" {
+                let rot = super::rotation::store::load_rotation_state(&deps.db, &inst.id);
+                if let Some(sym) = rot.active_symbol.as_deref().filter(|s| !s.trim().is_empty()) {
+                    deps.pair_leases.hydrate_if_vacant(
+                        &inst.leg_a.account_id,
+                        &inst.leg_b.account_id,
+                        &inst.id,
+                        &inst.kind,
+                        sym,
+                    );
+                }
+            }
+        }
     }
     let mut actors: HashMap<String, tokio::sync::watch::Sender<Option<StrategyInstance>>> =
         HashMap::new();
@@ -1990,6 +2022,7 @@ mod cache_tests {
             &sync,
             crate::strategy::rotation::SaveRotationStrategyInput {
                 id: None,
+            pair_id: None,
                 leg_a: crate::strategy::LegRef {
                     account_id: "acc-a".to_string(),
                     exchange_id: "hyperliquid".to_string(),
@@ -2133,6 +2166,7 @@ mod cache_tests {
             &sync,
             crate::strategy::rotation::SaveRotationStrategyInput {
                 id: None,
+            pair_id: None,
                 leg_a: crate::strategy::LegRef {
                     account_id: "acc-a".to_string(),
                     exchange_id: "hyperliquid".to_string(),

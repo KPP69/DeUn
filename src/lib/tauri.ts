@@ -17,6 +17,10 @@ import type {
   OrderInfo,
   TradeInfo,
   VenueSchema,
+  LegRef,
+  PairSignalBundle,
+  StrategyPair,
+  StrategyPairView,
   StrategyView,
   StrategyInstance,
   StrategyRecord,
@@ -118,8 +122,17 @@ export const api = {
   listOrderRecords: () => invoke<OrderInfo[]>("list_order_records"),
   listOrderFills: () => invoke<TradeInfo[]>("list_order_fills"),
 
-  // Strategies
+  // Strategies & AB-leg Pair Containers
   listStrategies: () => invoke<StrategyView[]>("list_strategies"),
+  listStrategyPairs: () => invoke<StrategyPairView[]>("list_strategy_pairs"),
+  createStrategyPair: (legA: LegRef, legB: LegRef) =>
+    invoke<StrategyPair>("create_strategy_pair", { legA, legB }),
+  setPairEnabled: (pairId: string, enabled: boolean) =>
+    invoke<StrategyPair>("set_pair_enabled", { pairId, enabled }),
+  deleteStrategyPair: (pairId: string) =>
+    invoke<StrategyPair>("delete_strategy_pair", { pairId }),
+  analyzePairSignals: (pairId: string) =>
+    invoke<PairSignalBundle>("analyze_pair_signals", { pairId }),
   listStrategyRecords: (limit?: number) =>
     invoke<StrategyRecord[]>("list_strategy_records", limit != null ? { limit } : {}),
   saveStrategy: (input: SaveStrategyInput) =>

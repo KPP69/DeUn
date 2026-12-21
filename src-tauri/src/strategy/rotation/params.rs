@@ -171,6 +171,8 @@ impl RotationParams {
 #[serde(rename_all = "camelCase")]
 pub struct SaveRotationStrategyInput {
     pub id: Option<String>,
+    #[serde(default)]
+    pub pair_id: Option<String>,
     pub leg_a: LegRef,
     pub leg_b: LegRef,
     pub params: RotationParams,

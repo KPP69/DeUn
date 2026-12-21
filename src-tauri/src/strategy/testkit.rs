@@ -489,6 +489,7 @@ pub fn params() -> SpreadParams {
 pub fn input() -> SaveStrategyInput {
     SaveStrategyInput {
         id: None,
+            pair_id: None,
         kind: "spread".to_string(),
         mode: "manual".to_string(),
         leg_a: LegRef {

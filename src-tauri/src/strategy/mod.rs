@@ -16,7 +16,9 @@ use crate::market::sync::SyncManager;
 use crate::store::orders::OrderStore;
 
 
+pub mod arbiter;
 pub mod guard;
+pub mod pairs;
 pub mod pool;
 pub mod rescue;
 pub mod round_tracker;
@@ -274,6 +276,8 @@ impl SpreadParams {
 #[serde(rename_all = "camelCase")]
 pub struct StrategyInstance {
     pub id: String,
+    #[serde(default)]
+    pub pair_id: Option<String>,
     pub kind: String,
     /// `"manual"` (user picks legs) | `"auto"` (runner picks top ranked common symbol).
     #[serde(default = "default_mode")]
@@ -326,6 +330,8 @@ impl StrategyInstance {
 #[serde(rename_all = "camelCase")]
 pub struct SaveStrategyInput {
     pub id: Option<String>,
+    #[serde(default)]
+    pub pair_id: Option<String>,
     pub kind: String,
     #[serde(default = "default_mode")]
     pub mode: String,
@@ -391,6 +397,8 @@ pub type StrategyStatsMap = Arc<Mutex<HashMap<String, StrategyStats>>>;
 #[serde(rename_all = "camelCase")]
 pub struct StrategyView {
     pub id: String,
+    #[serde(default)]
+    pub pair_id: Option<String>,
     pub kind: String,
     pub mode: String,
     pub active_symbol: Option<String>,
@@ -532,9 +540,10 @@ fn validate_params(p: &SpreadParams, kind: &str, mode: &str) -> Result<(), Strin
     if p.margin_per_leg_usd <= 0.0 {
         return Err("每腿保证金必须大于 0".to_string());
     }
-    // N31: Auto mode always normalizes leverage to 0 (min of both venues' max leverage).
-    if mode != "auto" && (p.leverage_a < 1.0 || p.leverage_b < 1.0) {
-        return Err("杠杆必须大于等于 1".to_string());
+    // N31 + Manual auto-max: 0/0 means auto bilateral max leverage `min(levA_max, levB_max)`.
+    let both_auto_max = p.leverage_a == 0.0 && p.leverage_b == 0.0;
+    if mode != "auto" && !both_auto_max && (p.leverage_a < 1.0 || p.leverage_b < 1.0) {
+        return Err("杠杆必须大于等于 1（或双腿为 0 自动双边最大杠杆）".to_string());
     }
     if kind == "spread" && !(p.order_slice_frac > 0.0 && p.order_slice_frac <= 1.0) {
         return Err("单笔比例必须大于 0 且不超过 1".to_string());
@@ -559,6 +568,39 @@ fn validate_params(p: &SpreadParams, kind: &str, mode: &str) -> Result<(), Strin
     }
     if p.auto_pool_size > MAX_AUTO_RECORDING_SYMBOLS {
         return Err(format!("标的池上限不能超过 {MAX_AUTO_RECORDING_SYMBOLS}"));
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_legs_public(
+    sync: &SyncManager,
+    db: &DataEngine,
+    a: &LegRef,
+    b: &LegRef,
+) -> Result<(), String> {
+    validate_legs(sync, db, a, b)
+}
+
+pub(crate) fn assign_strategy_pair_ids(
+    db: &DataEngine,
+    updates: &[(String, String)],
+) -> Result<(), String> {
+    if updates.is_empty() {
+        return Ok(());
+    }
+    let _guard = strategy_cfg_lock();
+    let mut list = load_strategies_unlocked(db)?;
+    let mut changed = false;
+    for (sid, pid) in updates {
+        if let Some(slot) = list.iter_mut().find(|s| &s.id == sid) {
+            if slot.pair_id.as_deref() != Some(pid.as_str()) {
+                slot.pair_id = Some(pid.clone());
+                changed = true;
+            }
+        }
+    }
+    if changed {
+        store_strategies(db, &list)?;
     }
     Ok(())
 }
@@ -595,19 +637,36 @@ fn validate_legs(
     Ok(())
 }
 
-/// Enforce strict 1-account-1-strategy exclusivity (I4): each account may
-/// participate in at most one strategy across all modes (`manual` / `auto`)
-/// and enabled states.
+/// Enforce per-AB-pair account exclusivity:
+/// - Two different AB pairs may NOT share any account.
+/// - Inside the SAME canonical AB account pair, multiple sub-strategies CAN
+///   coexist (coordinated by the Pull-Based Pair Arbiter & Position Lease),
+///   with at most 1 sub-strategy per `kind`.
 pub fn check_strategy_account_conflict(
     existing: &[StrategyInstance],
     target: &StrategyInstance,
 ) -> Result<(), String> {
+    let target_pair_key = pairs::canonical_pair_key(&target.leg_a.account_id, &target.leg_b.account_id);
     let target_legs = [
         (&target.leg_a.account_id, "A 腿"),
         (&target.leg_b.account_id, "B 腿"),
     ];
     for other in existing {
         if other.id == target.id {
+            continue;
+        }
+        let other_pair_key = pairs::canonical_pair_key(&other.leg_a.account_id, &other.leg_b.account_id);
+        if !target.leg_a.account_id.is_empty()
+            && !target.leg_b.account_id.is_empty()
+            && target_pair_key == other_pair_key
+        {
+            if other.kind == target.kind {
+                return Err(format!(
+                    "账户冲突：同一 AB 腿策略组已存在相同类型的策略（{}）",
+                    other.display_tag()
+                ));
+            }
+            // Different strategy kind inside the same AB pair container is allowed.
             continue;
         }
         let other_accounts = [&other.leg_a.account_id, &other.leg_b.account_id];
@@ -617,7 +676,7 @@ pub fn check_strategy_account_conflict(
             }
             if other_accounts.contains(acc) {
                 return Err(format!(
-                    "账户冲突：{leg_name}账户已被其他策略（{}）占用，每个账户只能参加一个策略",
+                    "账户冲突：{leg_name}账户已被其他策略（{}）占用，每个账户只能参加一个策略组",
                     other.display_tag()
                 ));
             }
@@ -680,8 +739,16 @@ pub fn save_strategy(
         }
     };
     let warning = None;
+    let resolved_pair_id = pairs::ensure_pair_for_legs(
+        db,
+        input.pair_id.as_deref(),
+        &leg_a,
+        &leg_b,
+        input.enabled,
+    )?;
     let instance = StrategyInstance {
         id,
+        pair_id: Some(resolved_pair_id),
         kind: input.kind,
         mode,
         active_symbol,
@@ -735,8 +802,16 @@ pub fn save_rotation_strategy(
             (uuid::Uuid::new_v4().to_string(), now, reconciled_active)
         }
     };
+    let resolved_pair_id = pairs::ensure_pair_for_legs(
+        db,
+        input.pair_id.as_deref(),
+        &leg_a,
+        &leg_b,
+        input.enabled,
+    )?;
     let instance = StrategyInstance {
         id,
+        pair_id: Some(resolved_pair_id),
         kind: "rotation".to_string(),
         mode,
         active_symbol,
@@ -932,10 +1007,14 @@ pub fn strategy_referencing_account(
     account_id: &str,
 ) -> Result<Option<String>, String> {
     let strategies = load_strategies(db)?;
-    Ok(strategies
+    if let Some(tag) = strategies
         .iter()
         .find(|s| s.leg_a.account_id == account_id || s.leg_b.account_id == account_id)
-        .map(|s| s.display_tag()))
+        .map(|s| s.display_tag())
+    {
+        return Ok(Some(tag));
+    }
+    pairs::pair_referencing_account(db, account_id)
 }
 
 /// Startup I4 guard: scan enabled strategies in creation order; if two
@@ -957,31 +1036,43 @@ pub fn enforce_startup_account_exclusivity(
             .cmp(&list[b].created_at)
             .then_with(|| list[a].id.cmp(&list[b].id))
     });
-    let mut claimed: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut claimed_pair_for_acc: HashMap<String, String> = HashMap::new();
+    let mut claimed_pair_kinds: std::collections::HashSet<(String, String)> =
+        std::collections::HashSet::new();
     let mut disabled = 0usize;
     for idx in order {
         let a = list[idx].leg_a.account_id.clone();
         let b = list[idx].leg_b.account_id.clone();
-        let conflict = (!a.is_empty() && claimed.contains(&a))
-            || (!b.is_empty() && claimed.contains(&b));
-        if conflict {
+        let pkey = pairs::canonical_pair_key(&a, &b);
+        let kind = list[idx].kind.clone();
+        let acc_conflict = (!a.is_empty()
+            && claimed_pair_for_acc
+                .get(&a)
+                .is_some_and(|existing| existing != &pkey))
+            || (!b.is_empty()
+                && claimed_pair_for_acc
+                    .get(&b)
+                    .is_some_and(|existing| existing != &pkey));
+        let dup_kind = claimed_pair_kinds.contains(&(pkey.clone(), kind.clone()));
+        if acc_conflict || dup_kind {
             list[idx].enabled = false;
             disabled += 1;
             bus.log(
                 "warn",
                 "策略",
                 format!(
-                    "启动校验检测到账户冲突，已自动停用策略 {}（每账户仅允许参与一个策略）",
+                    "启动校验检测到账户冲突，已自动停用策略 {}（每账户仅允许参与一个策略组，且同组同类型策略唯一）",
                     list[idx].display_tag()
                 ),
             );
         } else {
             if !a.is_empty() {
-                claimed.insert(a);
+                claimed_pair_for_acc.insert(a, pkey.clone());
             }
             if !b.is_empty() {
-                claimed.insert(b);
+                claimed_pair_for_acc.insert(b, pkey.clone());
             }
+            claimed_pair_kinds.insert((pkey, kind));
         }
     }
     if disabled > 0 {
@@ -1138,6 +1229,7 @@ pub fn list_strategy_views(
             };
             StrategyView {
                 id: s.id.clone(),
+                pair_id: s.pair_id.clone(),
                 kind: s.kind.clone(),
                 mode: s.mode.clone(),
                 active_symbol: s.active_symbol.clone(),
@@ -1343,6 +1435,7 @@ mod tests {
         let input = testkit::input();
         let inst = StrategyInstance {
             id: "strat-del".to_string(),
+            pair_id: None,
             kind: input.kind,
             mode: "manual".to_string(),
             active_symbol: None,
@@ -1475,6 +1568,7 @@ mod tests {
     fn auto_display_tag_hides_stale_leg_symbol_when_flat() {
         let inst = StrategyInstance {
             id: "ec436f42-0000-0000-0000-000000000000".to_string(),
+            pair_id: None,
             kind: "spread".to_string(),
             mode: "auto".to_string(),
             active_symbol: None,
@@ -1558,6 +1652,7 @@ mod prop_tests {
     fn mk_inst(s: MkInstSpec<'_>) -> StrategyInstance {
         StrategyInstance {
             id: s.id.to_string(),
+            pair_id: None,
             kind: "spread".to_string(),
             mode: s.mode.to_string(),
             active_symbol: s.active_symbol.map(|v| v.to_string()),
@@ -1815,6 +1910,7 @@ mod prop_tests {
         for i in 0..6 {
             seed.push(StrategyInstance {
                 id: format!("strat-{i}"),
+            pair_id: None,
                 kind: "spread".into(),
                 mode: "auto".into(),
                 active_symbol: None,

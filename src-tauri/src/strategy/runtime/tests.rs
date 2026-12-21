@@ -542,6 +542,7 @@ pub(crate) fn set_margin_params(
         .unwrap();
     let mut input = crate::strategy::SaveStrategyInput {
         id: Some(inst.id),
+            pair_id: None,
         kind: inst.kind,
         mode: inst.mode,
         enabled: inst.enabled,
@@ -926,6 +927,7 @@ mod prop_tests {
     fn mk_inst(id: &str, sym_a: &str, sym_b: &str) -> StrategyInstance {
         StrategyInstance {
             id: id.to_string(),
+            pair_id: None,
             kind: "spread".to_string(),
             mode: "manual".to_string(),
             active_symbol: None,

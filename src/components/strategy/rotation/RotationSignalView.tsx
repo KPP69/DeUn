@@ -1,4 +1,4 @@
-import React, { useState } from "react";
+import React, { useEffect, useState } from "react";
 import { Icon } from "../../ui";
 import { fmtNum1, fmtUsdCompact } from "../../../lib/format";
 import type { RotationSignalReport, RotationSignalRow } from "../../../lib/types";
@@ -6,6 +6,8 @@ import type { RotationSignalReport, RotationSignalRow } from "../../../lib/types
 type RotationSignalViewProps = {
   legs: string;
   report: RotationSignalReport;
+  focusSymbol?: string | null;
+  embedded?: boolean;
 };
 
 export function fmtFixed(
@@ -66,23 +68,38 @@ function StatusBadge({ row }: { row: RotationSignalRow }) {
   );
 }
 
-export default function RotationSignalView({ legs, report }: RotationSignalViewProps) {
-  const [expandedSymbol, setExpandedSymbol] = useState<string | null>(null);
+export default function RotationSignalView({
+  legs,
+  report,
+  focusSymbol,
+  embedded = false,
+}: RotationSignalViewProps) {
+  const [expandedSymbol, setExpandedSymbol] = useState<string | null>(focusSymbol ?? null);
   const bestRow = report.bestSymbol
     ? (report.rows.find((r) => r.symbol === report.bestSymbol) ?? null)
     : null;
 
+  useEffect(() => {
+    if (!focusSymbol) return;
+    const match = report.rows.find(
+      (r) => r.symbol.toUpperCase() === focusSymbol.toUpperCase(),
+    );
+    if (match) setExpandedSymbol(match.symbol);
+  }, [focusSymbol, report.rows]);
+
   return (
     <div className="h-full flex flex-col min-h-0 gap-2.5">
-      <div className="shrink-0 flex flex-wrap items-center justify-between gap-2 pb-2.5 border-b border-ds-line">
-        <div className="flex flex-wrap items-center gap-2.5">
-          <div className="text-base font-semibold text-ds-text-1">信号数据</div>
-          <span className="text-xs px-2 py-0.5 rounded-ds-xs font-medium bg-ds-panel-2 text-ds-text-2 border border-ds-line-strong">
-            {legs}
-          </span>
-          <span className="text-xs text-ds-text-3">按综合最优自动排序</span>
+      {!embedded && (
+        <div className="shrink-0 flex flex-wrap items-center justify-between gap-2 pb-2.5 border-b border-ds-line">
+          <div className="flex flex-wrap items-center gap-2.5">
+            <div className="text-base font-semibold text-ds-text-1">信号数据</div>
+            <span className="text-xs px-2 py-0.5 rounded-ds-xs font-medium bg-ds-panel-2 text-ds-text-2 border border-ds-line-strong">
+              {legs}
+            </span>
+            <span className="text-xs text-ds-text-3">按综合最优自动排序</span>
+          </div>
         </div>
-      </div>
+      )}
 
       {/* 4 KPI Tiles */}
       <div className="shrink-0 grid grid-cols-2 lg:grid-cols-4 gap-2.5">

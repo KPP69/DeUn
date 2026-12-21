@@ -1,5 +1,6 @@
 import { useMemo, useState } from "react";
-import { Button, SelectDropdown } from "../../ui";
+import { Badge, Button, SelectDropdown } from "../../ui";
+import { fmtUsd } from "../../../lib/format";
 import { displaySymbol } from "../../../lib/symbol";
 import { DEFAULT_ROTATION_PARAMS } from "../../../lib/types";
 import type {
@@ -32,6 +33,13 @@ const MAKER_LEG_OPTIONS: { value: MakerLegMode; label: string }[] = [
   { value: "BothMaker", label: "双腿 Maker（条件）" },
   { value: "None", label: "双腿吃单 IOC" },
 ];
+
+function fmtFeePair(makerPct?: number, takerPct?: number): string {
+  if (makerPct == null || takerPct == null) return "—";
+  const m = (makerPct * 100).toFixed(1).replace(/\.0$/, "");
+  const t = (takerPct * 100).toFixed(1).replace(/\.0$/, "");
+  return `${m}/${t} bps`;
+}
 
 type RotationStrategyEditorProps = {
   instance: StrategyView | null;
@@ -78,6 +86,7 @@ export default function RotationStrategyEditor({
   );
   const editTarget = resolveStrategyEditTarget(editingId);
   const isEdit = editTarget.kind === "edit";
+  const isPairScoped = rotDraft.pairId != null;
 
   const exchangeOptions = useMemo(
     () => tradable.map((v) => ({ value: v.id, label: names[v.id] ?? v.name })),
@@ -88,6 +97,7 @@ export default function RotationStrategyEditor({
     if (saving) return;
     const res = await saveRotation({
       id: strategyTargetId(editTarget),
+      pairId: rotDraft.pairId,
       legA: { exchangeId: rotDraft.exA, accountId: rotDraft.accA, symbol: "" },
       legB: { exchangeId: rotDraft.exB, accountId: rotDraft.accB, symbol: "" },
       params: rotDraft.params,
@@ -136,6 +146,9 @@ export default function RotationStrategyEditor({
   const requiredMarginUsd =
     marginUsd != null ? marginUsd * PRE_OPEN_MARGIN_BUFFER : null;
 
+  const exAName = names[rotDraft.exA] ?? rotDraft.exA;
+  const exBName = names[rotDraft.exB] ?? rotDraft.exB;
+
   const p = (k: RotationNumericParamKey) => rotDraft.params[k] ?? "";
   const setP = (k: RotationNumericParamKey) => (v: string) => {
     setRotParam(k, v);
@@ -146,15 +159,6 @@ export default function RotationStrategyEditor({
         return next;
       });
     }
-  };
-
-  const clearFieldErrors = (...keys: string[]) => {
-    setErrors((prev) => {
-      if (!keys.some((k) => prev[k])) return prev;
-      const next = { ...prev };
-      for (const k of keys) delete next[k];
-      return next;
-    });
   };
 
   const numField = (
@@ -183,8 +187,13 @@ export default function RotationStrategyEditor({
   return (
     <div className="max-h-full flex flex-col overflow-hidden rounded-ds-md border border-ds-line bg-ds-panel shadow-ds-card">
       <div className="shrink-0 min-h-[55px] flex flex-wrap items-center justify-between gap-2 px-4 py-3 border-b border-ds-line">
-        <div className="flex items-center gap-3">
+        <div className="flex items-center gap-2.5">
           <div className="text-base font-semibold text-ds-text-1">费率对冲轮换</div>
+          {rotDraft.exA && rotDraft.exB && (
+            <Badge tone="neutral">
+              {exAName} ↔ {exBName}
+            </Badge>
+          )}
         </div>
         {isEdit && instance && onAnalyze && (
           <Button
@@ -200,75 +209,116 @@ export default function RotationStrategyEditor({
       </div>
 
       <div ref={formBodyRef} className="flex-1 min-h-0 overflow-y-auto p-4 space-y-3">
-        <div className="grid grid-cols-1 gap-3 lg:grid-cols-3">
-          <LegPairCard
-            title="A 腿"
-            exchangeOptions={exchangeOptions}
-            exchangeValue={rotDraft.exA}
-            onExchangeChange={(v) => {
-              patchRot({ exA: v, accA: "" });
-              clearFieldErrors("accA", "legA");
-            }}
-            availableAccounts={accountsA}
-            allAccountsCount={allAccountsA.length}
-            accountValue={rotDraft.accA}
-            onAccountChange={(v) => {
-              patchRot({ accA: v });
-              clearFieldErrors("accA", "legA");
-            }}
-            accountError={errors.accA ?? errors.legA}
-            availableUsd={availA}
-            lowMargin={availA != null && requiredMarginUsd != null && availA < requiredMarginUsd}
-            takerFeePct={accountAObj?.takerFeePct ?? 0}
-          />
-          <LegPairCard
-            title="B 腿"
-            exchangeOptions={exchangeOptions}
-            exchangeValue={rotDraft.exB}
-            onExchangeChange={(v) => {
-              patchRot({ exB: v, accB: "" });
-              clearFieldErrors("accB", "legB");
-            }}
-            availableAccounts={accountsB}
-            allAccountsCount={allAccountsB.length}
-            accountValue={rotDraft.accB}
-            onAccountChange={(v) => {
-              patchRot({ accB: v });
-              clearFieldErrors("accB", "legB");
-            }}
-            accountError={errors.accB ?? errors.legB}
-            availableUsd={availB}
-            lowMargin={availB != null && requiredMarginUsd != null && availB < requiredMarginUsd}
-            takerFeePct={accountBObj?.takerFeePct ?? 0}
-          />
-
-          <div className={`${SECTION_CARD_CLS} flex flex-col justify-between gap-3`}>
-            <div className="space-y-2.5">
-              <div className="text-[13px] font-semibold text-ds-text-1">仓位参数</div>
-              <ReadonlyBadgeField label="选择标的" badge={lockedBadge} tone="info" />
+        {isPairScoped ? (
+          <div className={`${SECTION_CARD_CLS} grid grid-cols-1 gap-3 sm:grid-cols-2`}>
+            <div className="flex items-center justify-between gap-3 text-xs min-w-0">
+              <div className="truncate">
+                <span className="text-ds-text-3 mr-1.5">A 腿</span>
+                <span className="font-semibold text-ds-text-1">{exAName}</span>
+                <span className="text-ds-text-2 ml-1.5">
+                  {accountAObj?.label ?? rotDraft.accA}
+                </span>
+              </div>
+              <div className="num flex items-center gap-2.5 shrink-0 text-ds-text-3">
+                <span
+                  className={
+                    availA != null && requiredMarginUsd != null && availA < requiredMarginUsd
+                      ? "text-ds-warn font-medium"
+                      : "text-ds-text-1"
+                  }
+                >
+                  {availA != null ? fmtUsd(availA) : "—"}
+                </span>
+                <span>{fmtFeePair(accountAObj?.makerFeePct, accountAObj?.takerFeePct)}</span>
+              </div>
             </div>
-
-            <div className="grid grid-cols-2 gap-3">
-              <ReadonlyBadgeField
-                label="两腿杠杆"
-                unit="x"
-                hint="按开仓走廊自动测算安全杠杆"
-                badge="自动安全杠杆"
-                tone="info"
-              />
-              {numField("marginPerLegUsd", "每腿保证金", "每条腿投入的最大保证金本金", "USD")}
+            <div className="flex items-center justify-between gap-3 text-xs min-w-0 sm:border-l sm:border-ds-line/70 sm:pl-3">
+              <div className="truncate">
+                <span className="text-ds-text-3 mr-1.5">B 腿</span>
+                <span className="font-semibold text-ds-text-1">{exBName}</span>
+                <span className="text-ds-text-2 ml-1.5">
+                  {accountBObj?.label ?? rotDraft.accB}
+                </span>
+              </div>
+              <div className="num flex items-center gap-2.5 shrink-0 text-ds-text-3">
+                <span
+                  className={
+                    availB != null && requiredMarginUsd != null && availB < requiredMarginUsd
+                      ? "text-ds-warn font-medium"
+                      : "text-ds-text-1"
+                  }
+                >
+                  {availB != null ? fmtUsd(availB) : "—"}
+                </span>
+                <span>{fmtFeePair(accountBObj?.makerFeePct, accountBObj?.takerFeePct)}</span>
+              </div>
             </div>
+          </div>
+        ) : (
+          <div className="grid grid-cols-1 gap-3 lg:grid-cols-2">
+            <LegPairCard
+              title="A 腿"
+              exchangeOptions={exchangeOptions}
+              exchangeValue={rotDraft.exA}
+              onExchangeChange={(v) => patchRot({ exA: v, accA: "" })}
+              availableAccounts={accountsA}
+              allAccountsCount={allAccountsA.length}
+              accountValue={rotDraft.accA}
+              onAccountChange={(v) => patchRot({ accA: v })}
+              accountError={errors.accA ?? errors.legA}
+              availableUsd={availA}
+              lowMargin={availA != null && requiredMarginUsd != null && availA < requiredMarginUsd}
+              takerFeePct={accountAObj?.takerFeePct ?? 0}
+            />
+            <LegPairCard
+              title="B 腿"
+              exchangeOptions={exchangeOptions}
+              exchangeValue={rotDraft.exB}
+              onExchangeChange={(v) => patchRot({ exB: v, accB: "" })}
+              availableAccounts={accountsB}
+              allAccountsCount={allAccountsB.length}
+              accountValue={rotDraft.accB}
+              onAccountChange={(v) => patchRot({ accB: v })}
+              accountError={errors.accB ?? errors.legB}
+              availableUsd={availB}
+              lowMargin={availB != null && requiredMarginUsd != null && availB < requiredMarginUsd}
+              takerFeePct={accountBObj?.takerFeePct ?? 0}
+            />
+          </div>
+        )}
+
+        {/* Row 1 (3 fields): 选择标的 | 两腿杠杆(x) | 每腿保证金(USD) */}
+        <div className={`${SECTION_CARD_CLS} space-y-3`}>
+          <div className="text-[13px] font-semibold text-ds-text-1">仓位参数</div>
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+            <ReadonlyBadgeField
+              label="选择标的"
+              hint="自动扫描两所共同标的并择优轮换"
+              badge={lockedBadge}
+              tone="info"
+            />
+            <ReadonlyBadgeField
+              label="两腿杠杆"
+              unit="x"
+              hint="按开仓走廊自动测算安全杠杆"
+              badge="自动安全杠杆"
+              tone="info"
+            />
+            {numField("marginPerLegUsd", "每腿保证金", "每条腿投入的最大保证金本金", "USD")}
           </div>
         </div>
 
+        {/* Rows 2–5 (13 fields): exact locked order */}
         <div className={`${SECTION_CARD_CLS} space-y-3`}>
           <div className="text-[13px] font-semibold text-ds-text-1">策略参数</div>
 
+          {/* Row 2: 标的池上限(个) | 净年化门槛(%) */}
           <div className={PARAM_ROW_CLS}>
             {numField("autoPoolSize", "标的池上限", "参与费率排序的共同标的数量上限", "个", true)}
             {numField("minAprPct", "净年化门槛", "扣减轮换手续费后的最低开仓年化", "%")}
           </div>
 
+          {/* Row 3: 开仓基差优势(bps) | 平仓基差优势(bps) | 择时超时(分钟) | 基差均值窗口(小时) */}
           <div className={PARAM_ROW_CLS}>
             {numField("entryEdgeBps", "开仓基差优势", "开仓需相对基差中线占优的最低点数", "bps")}
             {numField("exitEdgeBps", "平仓基差优势", "常规平仓需相对基差中线占优的点数", "bps")}
@@ -276,6 +326,7 @@ export default function RotationStrategyEditor({
             {numField("basisWindowHours", "基差均值窗口", "计算开平仓基差中线的滚动窗口", "小时")}
           </div>
 
+          {/* Row 4: Maker 挂单腿 | 吃单滑点上限(bps) | 浮盈止盈缓冲(bps) | 止盈最低净赚(USD) */}
           <div className={PARAM_ROW_CLS}>
             <div className="flex flex-col justify-between">
               <div>
@@ -295,6 +346,7 @@ export default function RotationStrategyEditor({
             {numField("takeProfitMinUsd", "止盈最低净赚", "净浮盈达到此金额触发提前止盈，0 关闭", "USD")}
           </div>
 
+          {/* Row 5: 开仓走廊下限(%) | 防强平缓冲(%) | 轮换冷却(秒) */}
           <div className={PARAM_ROW_CLS}>
             {numField("minCorridorPct", "开仓走廊下限", "双腿强平距离下限，用于反推安全杠杆", "%")}
             {numField("protectLiqBufferPct", "防强平缓冲", "保护止损单距强平价向内预留的缓冲", "%")}

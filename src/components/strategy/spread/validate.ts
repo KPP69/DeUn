@@ -92,8 +92,8 @@ export function validateSpreadForm(
     persistSec: DEFAULT_PARAMS.persistSec,
     takeFraction: DEFAULT_PARAMS.takeFraction,
     marginPerLegUsd: DEFAULT_PARAMS.marginPerLegUsd,
-    leverageA: isAuto ? 0 : DEFAULT_PARAMS.leverageA,
-    leverageB: isAuto ? 0 : DEFAULT_PARAMS.leverageB,
+    leverageA: 0,
+    leverageB: 0,
     orderSliceFrac: DEFAULT_PARAMS.orderSliceFrac ?? 0.5,
     maxConsecutiveFailures: DEFAULT_PARAMS.maxConsecutiveFailures ?? 3,
     feeBpsA: DEFAULT_PARAMS.feeBpsA,
@@ -131,11 +131,14 @@ export function validateSpreadForm(
     errors.marginPerLegUsd = "每腿保证金必须大于 0。";
   }
   if (!isAuto) {
-    if (parsed.leverageA !== undefined && parsed.leverageA < 1) {
-      errors.leverageA = "杠杆必须大于等于 1。";
-    }
-    if (parsed.leverageB !== undefined && parsed.leverageB < 1) {
-      errors.leverageB = "杠杆必须大于等于 1。";
+    const bothAutoMax = parsed.leverageA === 0 && parsed.leverageB === 0;
+    if (!bothAutoMax) {
+      if (parsed.leverageA !== undefined && parsed.leverageA < 1) {
+        errors.leverageA = "杠杆必须大于等于 1。";
+      }
+      if (parsed.leverageB !== undefined && parsed.leverageB < 1) {
+        errors.leverageB = "杠杆必须大于等于 1。";
+      }
     }
   }
   if (
@@ -195,6 +198,7 @@ export function validateSpreadForm(
     ok: true,
     input: {
       id: form.id,
+      pairId: form.pairId ?? null,
       kind: form.kind,
       mode: form.mode,
       legA: { ...form.legA, symbol: symA },

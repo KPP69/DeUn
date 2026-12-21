@@ -126,6 +126,7 @@ export function validateRotationForm(
     ok: true,
     input: {
       id: form.id,
+      pairId: form.pairId ?? null,
       legA: { ...form.legA, symbol: "" },
       legB: { ...form.legB, symbol: "" },
       params: parsed,

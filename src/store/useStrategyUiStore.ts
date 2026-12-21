@@ -4,25 +4,29 @@ import { DEFAULT_PARAMS, DEFAULT_ROTATION_PARAMS } from "../lib/types";
 import type {
   AutoPoolAnalysis,
   MakerLegMode,
+  PairSignalBundle,
   PremiumAnalysis,
   RotationNumericParamKey,
   RotationSignalReport,
   SpreadParams,
+  StrategyPairView,
   StrategyView,
 } from "../lib/types";
 import { ROTATION_NUMERIC_KEYS } from "../components/strategy/rotation/validate";
 
 type StrategyUiView = "list" | "pick" | "edit" | "analyze";
 export type StrategyKind = "spread" | "rotation";
+export type SignalTabKey = "arbiter" | "spread" | "rotation";
 
 type StrategyDraft = {
+  pairId: string | null;
   mode: "manual" | "auto";
   exA: string;
   accA: string;
   exB: string;
   accB: string;
   symbol: string;
-  /** Single unified leverage input written to both leverageA & leverageB on save. */
+  /** Always 0/0 (auto bilateral max leverage) in new/edited spread configs unless legacy asymmetric. */
   leverage: string;
   params: Record<keyof SpreadParams, string>;
   enabled: boolean;
@@ -30,6 +34,7 @@ type StrategyDraft = {
 };
 
 export type RotationDraft = {
+  pairId: string | null;
   exA: string;
   accA: string;
   exB: string;
@@ -54,15 +59,22 @@ const toStrings = <T extends Record<string, number | undefined>>(p: T): Record<k
 const toBlankStrings = <T extends Record<string, number | undefined>>(p: T): Record<keyof T, string> =>
   Object.fromEntries(Object.keys(p).map((k) => [k, ""])) as Record<keyof T, string>;
 
-function makeBlankDraft(exA: string, exB: string): StrategyDraft {
+function makeBlankDraft(
+  exA: string,
+  exB: string,
+  pairId: string | null = null,
+  accA = "",
+  accB = "",
+): StrategyDraft {
   return {
+    pairId,
     mode: "manual",
     exA,
-    accA: "",
+    accA,
     exB,
-    accB: "",
+    accB,
     symbol: "",
-    leverage: "",
+    leverage: "0",
     params: toBlankStrings(DEFAULT_PARAMS),
     enabled: true,
     recordOnly: false,
@@ -74,30 +86,37 @@ function makeEditDraft(
   override?: Partial<Record<keyof SpreadParams, string>>,
 ): StrategyDraft {
   const merged = { ...toStrings({ ...DEFAULT_PARAMS, ...v.params }), ...override };
-  const levNum = v.params.leverageA || v.params.leverageB || 0;
   return {
+    pairId: v.pairId ?? null,
     mode: v.mode ?? "manual",
     exA: v.legA.exchangeId,
     accA: v.legA.accountId,
     exB: v.legB.exchangeId,
     accB: v.legB.accountId,
     symbol: v.legA.symbol ? displaySymbol(v.legA.symbol) : "",
-    leverage: v.mode === "auto" ? "" : String(levNum || 1),
+    leverage: "0",
     params: merged,
     enabled: v.enabled,
     recordOnly: v.recordOnly,
   };
 }
 
-function makeBlankRotationDraft(exA: string, exB: string): RotationDraft {
+function makeBlankRotationDraft(
+  exA: string,
+  exB: string,
+  pairId: string | null = null,
+  accA = "",
+  accB = "",
+): RotationDraft {
   const params = Object.fromEntries(
     ROTATION_NUMERIC_KEYS.map((k) => [k, ""]),
   ) as Record<RotationNumericParamKey, string>;
   return {
+    pairId,
     exA,
-    accA: "",
+    accA,
     exB,
-    accB: "",
+    accB,
     params,
     makerLegMode: DEFAULT_ROTATION_PARAMS.makerLegMode,
     protectOrders: DEFAULT_ROTATION_PARAMS.protectOrders,
@@ -112,6 +131,7 @@ function makeEditRotationDraft(v: StrategyView): RotationDraft {
     ROTATION_NUMERIC_KEYS.map((k) => [k, String(src[k])]),
   ) as Record<RotationNumericParamKey, string>;
   return {
+    pairId: v.pairId ?? null,
     exA: v.legA.exchangeId,
     accA: v.legA.accountId,
     exB: v.legB.exchangeId,
@@ -126,6 +146,7 @@ function makeEditRotationDraft(v: StrategyView): RotationDraft {
 
 type S = {
   view: StrategyUiView;
+  activePairId: string | null;
   editingId: string | null;
   editingKind: StrategyKind;
   draft: StrategyDraft;
@@ -133,14 +154,26 @@ type S = {
   rotationDraft: RotationDraft;
   initialRotationSnap: string;
   analyzeTarget: AnalyzeTarget | null;
+  pairSignalBundle: PairSignalBundle | null;
+  analyzeTab: SignalTabKey;
+  analyzeFocusSymbol: string | null;
   openPick: () => void;
+  openPickForPair: (pairId: string) => void;
   openNew: (defaultExA: string, defaultExB: string) => void;
   openNewRotation: (defaultExA: string, defaultExB: string) => void;
+  openNewForPair: (pair: StrategyPairView, kind: StrategyKind) => void;
   openEdit: (
     instance: StrategyView,
     override?: Partial<Record<keyof SpreadParams, string>>,
   ) => void;
   openAnalyze: (target: AnalyzeTarget) => void;
+  openPairAnalyze: (
+    pairId: string,
+    bundle: PairSignalBundle,
+    initialTab?: SignalTabKey,
+    focusSymbol?: string | null,
+  ) => void;
+  setAnalyzeTab: (tab: SignalTabKey, focusSymbol?: string | null) => void;
   backToList: () => void;
   patchDraft: (partial: Partial<StrategyDraft>) => void;
   setParam: (key: keyof SpreadParams, value: string) => void;
@@ -153,6 +186,7 @@ const INITIAL_ROT_BLANK = makeBlankRotationDraft("", "");
 
 export const useStrategyUiStore = create<S>((set) => ({
   view: "list",
+  activePairId: null,
   editingId: null,
   editingKind: "spread",
   draft: INITIAL_BLANK,
@@ -160,11 +194,17 @@ export const useStrategyUiStore = create<S>((set) => ({
   rotationDraft: INITIAL_ROT_BLANK,
   initialRotationSnap: JSON.stringify(INITIAL_ROT_BLANK),
   analyzeTarget: null,
+  pairSignalBundle: null,
+  analyzeTab: "arbiter",
+  analyzeFocusSymbol: null,
   openPick: () => set({ view: "pick", editingId: null, analyzeTarget: null }),
+  openPickForPair: (pairId) =>
+    set({ view: "pick", activePairId: pairId, editingId: null, analyzeTarget: null }),
   openNew: (defaultExA, defaultExB) => {
     const draft = makeBlankDraft(defaultExA, defaultExB);
     set({
       view: "edit",
+      activePairId: null,
       editingId: null,
       editingKind: "spread",
       draft,
@@ -175,10 +215,46 @@ export const useStrategyUiStore = create<S>((set) => ({
     const rotationDraft = makeBlankRotationDraft(defaultExA, defaultExB);
     set({
       view: "edit",
+      activePairId: null,
       editingId: null,
       editingKind: "rotation",
       rotationDraft,
       initialRotationSnap: JSON.stringify(rotationDraft),
+    });
+  },
+  openNewForPair: (pair, kind) => {
+    if (kind === "rotation") {
+      const rotationDraft = makeBlankRotationDraft(
+        pair.legA.exchangeId,
+        pair.legB.exchangeId,
+        pair.id,
+        pair.legA.accountId,
+        pair.legB.accountId,
+      );
+      set({
+        view: "edit",
+        activePairId: pair.id,
+        editingId: null,
+        editingKind: "rotation",
+        rotationDraft,
+        initialRotationSnap: JSON.stringify(rotationDraft),
+      });
+      return;
+    }
+    const draft = makeBlankDraft(
+      pair.legA.exchangeId,
+      pair.legB.exchangeId,
+      pair.id,
+      pair.legA.accountId,
+      pair.legB.accountId,
+    );
+    set({
+      view: "edit",
+      activePairId: pair.id,
+      editingId: null,
+      editingKind: "spread",
+      draft,
+      initialDraftSnap: JSON.stringify(draft),
     });
   },
   openEdit: (instance, override) => {
@@ -186,6 +262,7 @@ export const useStrategyUiStore = create<S>((set) => ({
       const rotationDraft = makeEditRotationDraft(instance);
       set({
         view: "edit",
+        activePairId: instance.pairId ?? null,
         editingId: instance.id,
         editingKind: "rotation",
         rotationDraft,
@@ -196,14 +273,33 @@ export const useStrategyUiStore = create<S>((set) => ({
     const draft = makeEditDraft(instance, override);
     set({
       view: "edit",
+      activePairId: instance.pairId ?? null,
       editingId: instance.id,
       editingKind: "spread",
       draft,
       initialDraftSnap: JSON.stringify(draft),
     });
   },
-  openAnalyze: (target) => set({ view: "analyze", analyzeTarget: target }),
-  backToList: () => set({ view: "list", editingId: null, analyzeTarget: null }),
+  openAnalyze: (target) => set({ view: "analyze", analyzeTarget: target, pairSignalBundle: null }),
+  openPairAnalyze: (pairId, bundle, initialTab = "arbiter", focusSymbol = null) =>
+    set({
+      view: "analyze",
+      activePairId: pairId,
+      pairSignalBundle: bundle,
+      analyzeTarget: null,
+      analyzeTab: initialTab,
+      analyzeFocusSymbol: focusSymbol,
+    }),
+  setAnalyzeTab: (tab, focusSymbol = null) =>
+    set({ analyzeTab: tab, analyzeFocusSymbol: focusSymbol }),
+  backToList: () =>
+    set({
+      view: "list",
+      editingId: null,
+      analyzeTarget: null,
+      pairSignalBundle: null,
+      analyzeFocusSymbol: null,
+    }),
   patchDraft: (partial) => set((s) => ({ draft: { ...s.draft, ...partial } })),
   setParam: (key, value) =>
     set((s) => ({ draft: { ...s.draft, params: { ...s.draft.params, [key]: value } } })),

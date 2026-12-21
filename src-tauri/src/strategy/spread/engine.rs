@@ -448,6 +448,28 @@ pub(crate) async fn execute(
         }
     }
     let _margin_guard = if !is_closing {
+        let master_on = crate::strategy::pairs::is_master_enabled_for_instance(&deps.db, inst);
+        let was_holding_lease = deps
+            .pair_leases
+            .get(&inst.leg_a.account_id, &inst.leg_b.account_id)
+            .is_some_and(|l| l.owner_strategy_id == inst.id);
+        let lease_sym = inst
+            .active_symbol
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&inst.leg_a.symbol);
+        if let Err(reason) = deps.pair_leases.try_acquire(
+            &inst.leg_a.account_id,
+            &inst.leg_b.account_id,
+            &inst.id,
+            &inst.kind,
+            lease_sym,
+            master_on,
+            inst.record_only,
+        ) {
+            return skip(deps, inst, &reason);
+        }
+        let acquired_fresh_pair_lease = !was_holding_lease;
         if inst.params.leverage_a <= 0.0 || inst.params.leverage_b <= 0.0 {
             return skip(deps, inst, "杠杆配置无效");
         }
@@ -470,7 +492,12 @@ pub(crate) async fn execute(
             avail_b,
         ) {
             Ok(guard) => Some(guard),
-            Err(reason) => return skip(deps, inst, &reason),
+            Err(reason) => {
+                if acquired_fresh_pair_lease {
+                    deps.pair_leases.release(&inst.leg_a.account_id, &inst.leg_b.account_id, &inst.id);
+                }
+                return skip(deps, inst, &reason);
+            }
         }
     } else {
         None

@@ -20,6 +20,7 @@ pub async fn disable_all_strategies(state: State<'_, Arc<AppState>>) -> Result<u
     //    and invalidate cache under `strategy_control_lock()` (never held across `.await`).
     let (ids, epochs) = {
         let _ctl = crate::strategy::runtime::strategy_control_lock();
+        let _ = crate::strategy::pairs::disable_all_pairs_db_only(&state.db);
         let ids = crate::strategy::disable_all_strategies_db_only(&state.db)?;
         if let Ok(all) = crate::strategy::load_strategies(&state.db) {
             for s in &all {
@@ -544,6 +545,7 @@ pub async fn delete_strategy(
             .log("warn", "策略", format!("[删除策略] 清理轮换状态失败：{e}"));
     }
     state.rotation_cache.evict(&id);
+    state.pair_leases.release_by_strategy(&id);
     crate::core::util::lock_recover(&state.strategy_stats).remove(&id);
     crate::strategy::round_tracker::mutate_and_persist_open_rounds(
         &state.db,
@@ -619,6 +621,9 @@ pub async fn close_strategy_positions(
                 .remove(&strategy_id_for_cleanup);
             crate::core::util::lock_recover(&state_for_cleanup.dust_bump_tried_qty)
                 .remove(&strategy_id_for_cleanup);
+            state_for_cleanup
+                .pair_leases
+                .release_by_strategy(&strategy_id_for_cleanup);
             if let Some(st) = crate::core::util::lock_recover(&state_for_cleanup.strategy_stats)
                 .get_mut(&strategy_id_for_cleanup)
             {
@@ -947,6 +952,471 @@ pub async fn analyze_rotation_signals(
     .map_err(|e| format!("信号分析任务异常：{e}"))?
 }
 
+
+/// Build the full `Vec<StrategyPairView>` with automatic backward-compatible
+/// migration for legacy standalone strategies and live Position Lease metadata.
+fn build_strategy_pair_views(
+    state: &Arc<AppState>,
+) -> Result<Vec<crate::strategy::pairs::StrategyPairView>, String> {
+    let pairs = crate::strategy::pairs::load_pairs_with_migration(&state.db)?;
+    let views = crate::strategy::list_strategy_views(&state.db, &state.orders, &state.strategy_stats)?;
+    let mut grouped: std::collections::HashMap<String, Vec<StrategyView>> =
+        std::collections::HashMap::new();
+    for v in views {
+        let key = v.pair_id.clone().unwrap_or_else(|| {
+            crate::strategy::pairs::canonical_pair_key(&v.leg_a.account_id, &v.leg_b.account_id)
+        });
+        grouped.entry(key).or_default().push(v);
+    }
+    let out = pairs
+        .into_iter()
+        .map(|p| {
+            let mut children = grouped.remove(&p.id).unwrap_or_default();
+            if children.is_empty() {
+                children = grouped.remove(&p.pair_key()).unwrap_or_default();
+            }
+            // Sort children deterministically: spread first, rotation second, then created_at.
+            children.sort_by(|a, b| {
+                let ord = |k: &str| match k {
+                    "spread" => 0u8,
+                    "rotation" => 1u8,
+                    _ => 2u8,
+                };
+                ord(&a.kind)
+                    .cmp(&ord(&b.kind))
+                    .then_with(|| a.created_at.cmp(&b.created_at))
+            });
+            let lease = state
+                .pair_leases
+                .get(&p.leg_a.account_id, &p.leg_b.account_id);
+            let (lease_owner_strategy_id, lease_owner_kind, lease_symbol) = match lease {
+                Some(l) => (Some(l.owner_strategy_id), Some(l.owner_kind), Some(l.symbol)),
+                None => {
+                    // Fallback to persisted active_symbol on any child holding a position.
+                    children
+                        .iter()
+                        .find_map(|c| {
+                            c.active_symbol
+                                .as_deref()
+                                .filter(|s| !s.is_empty())
+                                .map(|s| (Some(c.id.clone()), Some(c.kind.clone()), Some(s.to_string())))
+                        })
+                        .unwrap_or((None, None, None))
+                }
+            };
+            crate::strategy::pairs::StrategyPairView {
+                id: p.id,
+                leg_a: p.leg_a,
+                leg_b: p.leg_b,
+                master_enabled: p.master_enabled,
+                created_at: p.created_at,
+                lease_owner_strategy_id,
+                lease_owner_kind,
+                lease_symbol,
+                strategies: children,
+            }
+        })
+        .collect();
+    Ok(out)
+}
+
+/// List all AB-leg strategy pair containers with their child strategies and live lease info.
+#[tauri::command]
+pub fn list_strategy_pairs(
+    state: State<'_, Arc<AppState>>,
+) -> Result<Vec<crate::strategy::pairs::StrategyPairView>, String> {
+    build_strategy_pair_views(state.inner())
+}
+
+/// Create a new AB-leg strategy pair container.
+#[tauri::command]
+pub fn create_strategy_pair(
+    state: State<'_, Arc<AppState>>,
+    leg_a: crate::strategy::LegRef,
+    leg_b: crate::strategy::LegRef,
+) -> Result<crate::strategy::pairs::StrategyPair, String> {
+    let pair = crate::strategy::pairs::create_pair(&state.db, &state.sync, leg_a, leg_b)?;
+    state.bus.log(
+        "info",
+        "策略",
+        format!("[新建策略组] {}", pair.display_tag()),
+    );
+    Ok(pair)
+}
+
+/// Toggle the master breaker of one AB-leg pair container without mutating
+/// child strategies' remembered enabled states or auto-flattening positions.
+#[tauri::command]
+pub async fn set_pair_enabled(
+    state: State<'_, Arc<AppState>>,
+    pair_id: String,
+    enabled: bool,
+) -> Result<crate::strategy::pairs::StrategyPair, String> {
+    let pair = crate::strategy::pairs::set_pair_enabled(&state.db, &pair_id, enabled)?;
+    crate::strategy::runtime::invalidate_strategy_cache(&state.db);
+    state.bus.log(
+        "info",
+        "策略",
+        format!(
+            "[策略组总闸] {} {}",
+            pair.display_tag(),
+            if enabled { "已开启" } else { "已关闭（已有持仓进入护仓/只平不开）" }
+        ),
+    );
+    Ok(pair)
+}
+
+/// Delete an AB-leg pair container and all of its child strategies cleanly.
+#[tauri::command]
+pub async fn delete_strategy_pair(
+    state: State<'_, Arc<AppState>>,
+    pair_id: String,
+) -> Result<crate::strategy::pairs::StrategyPair, String> {
+    let all = crate::strategy::load_strategies(&state.db)?;
+    let pair_opt = crate::strategy::pairs::load_pairs(&state.db)?
+        .into_iter()
+        .find(|p| p.id == pair_id);
+    let pair_key = pair_opt.as_ref().map(|p| p.pair_key());
+    let child_ids: Vec<String> = all
+        .into_iter()
+        .filter(|s| {
+            s.pair_id.as_deref() == Some(pair_id.as_str())
+                || pair_key.as_deref().is_some_and(|pk| {
+                    crate::strategy::pairs::canonical_pair_key(
+                        &s.leg_a.account_id,
+                        &s.leg_b.account_id,
+                    ) == pk
+                })
+        })
+        .map(|s| s.id)
+        .collect();
+    for cid in child_ids {
+        let _guard = acquire_delete_round_guard(
+            &state.db,
+            &state.bus,
+            &cid,
+            std::time::Duration::from_secs(3),
+        )
+        .await?;
+        let canceled = if _guard.is_some() {
+            cancel_strategy_open_orders(state.inner(), Some(&format!("strategy:{cid}"))).await
+        } else {
+            0
+        };
+        let _ = crate::strategy::delete_strategy_with_canceled(
+            &state.db,
+            &state.streams,
+            &cid,
+            canceled,
+        );
+        state.rotation_cache.evict(&cid);
+        state.pair_leases.release_by_strategy(&cid);
+        crate::core::util::lock_recover(&state.strategy_stats).remove(&cid);
+        crate::core::util::lock_recover(&state.auto_pools).remove(&cid);
+    }
+    let removed = crate::strategy::pairs::delete_pair_record(&state.db, &pair_id)?;
+    crate::strategy::runtime::invalidate_strategy_cache(&state.db);
+    state.bus.log(
+        "info",
+        "策略",
+        format!("[删除策略组] {}", removed.display_tag()),
+    );
+    Ok(removed)
+}
+
+/// Pull-Based Pair Arbiter analysis for one AB-leg pair container:
+/// pulls native read-only snapshots from every child strategy in the pair,
+/// adapts them into unified `ArbiterCandidate`s, computes Strategy-Equal
+/// Geometric Mean Anchors & 60/40 saturation scores, and returns the unified
+/// `PairSignalBundle` powering `[综合排行]` + every native strategy tab.
+#[tauri::command]
+pub async fn analyze_pair_signals(
+    state: State<'_, Arc<AppState>>,
+    pair_id: String,
+) -> Result<crate::strategy::arbiter::PairSignalBundle, String> {
+    let state = Arc::clone(state.inner());
+    tokio::task::spawn_blocking(move || {
+        let pairs = build_strategy_pair_views(&state)?;
+        let pair = pairs
+            .into_iter()
+            .find(|p| p.id == pair_id)
+            .ok_or_else(|| format!("未找到策略组：{pair_id}"))?;
+        let all_insts = crate::strategy::load_strategies(&state.db)?;
+        let child_insts: Vec<StrategyInstance> = all_insts
+            .into_iter()
+            .filter(|s| {
+                s.pair_id.as_deref() == Some(pair.id.as_str())
+                    || crate::strategy::pairs::canonical_pair_key(
+                        &s.leg_a.account_id,
+                        &s.leg_b.account_id,
+                    ) == crate::strategy::pairs::canonical_pair_key(
+                        &pair.leg_a.account_id,
+                        &pair.leg_b.account_id,
+                    )
+            })
+            .collect();
+
+        let lease = state
+            .pair_leases
+            .get(&pair.leg_a.account_id, &pair.leg_b.account_id);
+        let accounts = state.db.list_accounts().unwrap_or_default();
+
+        let mut all_candidates = Vec::new();
+        let mut spread_auto = None;
+        let mut spread_manual = None;
+        let mut spread_strategy_id = None;
+        let mut spread_mode = None;
+        let mut spread_legs_label = None;
+        let mut rotation_report = None;
+        let mut rotation_strategy_id = None;
+
+        for inst in &child_insts {
+            if inst.kind == "spread" {
+                spread_strategy_id = Some(inst.id.clone());
+                spread_mode = Some(inst.mode.clone());
+                let acc_a = accounts.iter().find(|a| a.id == inst.leg_a.account_id);
+                let acc_b = accounts.iter().find(|a| a.id == inst.leg_b.account_id);
+                let fees_bps = if acc_a.is_some() || acc_b.is_some() {
+                    (acc_a.map(|a| a.taker_fee_pct).unwrap_or(0.0)
+                        + acc_b.map(|a| a.taker_fee_pct).unwrap_or(0.0))
+                        * 100.0
+                } else {
+                    inst.params.effective_fee_a() + inst.params.effective_fee_b()
+                };
+                let ranked = state.catalog.rank_common_symbols_with_max_diff(
+                    &inst.leg_a.exchange_id,
+                    &inst.leg_b.exchange_id,
+                    &inst.kind,
+                    inst.params.effective_max_price_diff_bps(),
+                );
+                let lev_by_base: std::collections::HashMap<String, f64> = ranked
+                    .iter()
+                    .map(|r| {
+                        (
+                            r.base_symbol.to_ascii_uppercase(),
+                            r.max_leverage.unwrap_or(1) as f64,
+                        )
+                    })
+                    .collect();
+
+                if inst.mode == "auto" {
+                    let cap = inst.params.effective_auto_pool_size();
+                    let runtime_bases: Option<Vec<String>> =
+                        crate::core::util::lock_recover(&state.auto_pools)
+                            .get(&inst.id)
+                            .cloned()
+                            .filter(|v| !v.is_empty());
+                    let pool: Vec<(String, String)> = if let Some(bases) = runtime_bases {
+                        let by_base: std::collections::HashMap<
+                            &str,
+                            &crate::market::catalog::CommonSymbolRank,
+                        > = ranked
+                            .iter()
+                            .map(|c| (c.base_symbol.as_str(), c))
+                            .collect();
+                        let mut matched: Vec<(String, String)> = bases
+                            .iter()
+                            .filter_map(|b| by_base.get(b.as_str()).copied())
+                            .map(|c| {
+                                let pk = format!(
+                                    "{}|{}|{}|{}",
+                                    inst.leg_a.exchange_id,
+                                    c.symbol_a,
+                                    inst.leg_b.exchange_id,
+                                    c.symbol_b
+                                );
+                                (c.base_symbol.clone(), pk)
+                            })
+                            .collect();
+                        if matched.is_empty() {
+                            matched = ranked
+                                .iter()
+                                .take(cap)
+                                .map(|c| {
+                                    let pk = format!(
+                                        "{}|{}|{}|{}",
+                                        inst.leg_a.exchange_id,
+                                        c.symbol_a,
+                                        inst.leg_b.exchange_id,
+                                        c.symbol_b
+                                    );
+                                    (c.base_symbol.clone(), pk)
+                                })
+                                .collect();
+                        }
+                        matched
+                    } else {
+                        ranked
+                            .iter()
+                            .take(cap)
+                            .map(|c| {
+                                let pk = format!(
+                                    "{}|{}|{}|{}",
+                                    inst.leg_a.exchange_id,
+                                    c.symbol_a,
+                                    inst.leg_b.exchange_id,
+                                    c.symbol_b
+                                );
+                                (c.base_symbol.clone(), pk)
+                            })
+                            .collect()
+                    };
+                    let analysis = crate::strategy::spread::premium::analyze_auto_pool(
+                        &state.db,
+                        &pool,
+                        24,
+                        fees_bps,
+                        inst.params.effective_auto_min_upper_bps(),
+                        inst.params.effective_auto_min_lower_bps(),
+                    )?;
+                    let cands = crate::strategy::arbiter::adapt_spread_auto_candidates(
+                        inst,
+                        &analysis,
+                        pair.master_enabled,
+                        lease.as_ref(),
+                        |sym| {
+                            lev_by_base
+                                .get(&sym.to_ascii_uppercase())
+                                .copied()
+                                .unwrap_or(1.0)
+                        },
+                    );
+                    all_candidates.extend(cands);
+                    spread_legs_label = Some(format!(
+                        "{} ↔ {}",
+                        crate::core::util::exchange_label(&inst.leg_a.exchange_id),
+                        crate::core::util::exchange_label(&inst.leg_b.exchange_id)
+                    ));
+                    spread_auto = Some(analysis);
+                } else if !inst.leg_a.symbol.is_empty() && !inst.leg_b.symbol.is_empty() {
+                    let pair_key = format!(
+                        "{}|{}|{}|{}",
+                        inst.leg_a.exchange_id,
+                        inst.leg_a.symbol,
+                        inst.leg_b.exchange_id,
+                        inst.leg_b.symbol
+                    );
+                    let analysis = crate::strategy::spread::premium::analyze_premium(
+                        &state.db, &pair_key, 24.0, fees_bps,
+                    )?;
+                    let base_sym = inst
+                        .leg_a
+                        .symbol
+                        .split(':')
+                        .next_back()
+                        .unwrap_or(&inst.leg_a.symbol)
+                        .to_string();
+                    let eff_lev = if inst.params.leverage_a >= 1.0 && inst.params.leverage_b >= 1.0
+                    {
+                        inst.params.leverage_a.min(inst.params.leverage_b)
+                    } else {
+                        lev_by_base
+                            .get(&base_sym.to_ascii_uppercase())
+                            .copied()
+                            .unwrap_or(1.0)
+                    };
+                    let cand = crate::strategy::arbiter::adapt_spread_manual_candidate(
+                        inst,
+                        &base_sym,
+                        &analysis,
+                        pair.master_enabled,
+                        lease.as_ref(),
+                        eff_lev,
+                    );
+                    all_candidates.push(cand);
+                    spread_legs_label =
+                        Some(format!("{} ↔ {}", inst.leg_a.symbol, inst.leg_b.symbol));
+                    spread_manual = Some(analysis);
+                }
+            } else if inst.kind == "rotation" {
+                rotation_strategy_id = Some(inst.id.clone());
+                let params = inst.rotation_params.clone().unwrap_or_default();
+                let fees_a = crate::strategy::rotation::exec::account_fees_fraction(
+                    &state.db,
+                    &inst.leg_a.account_id,
+                );
+                let fees_b = crate::strategy::rotation::exec::account_fees_fraction(
+                    &state.db,
+                    &inst.leg_b.account_id,
+                );
+                let report = crate::strategy::rotation::analyze_rotation_signals(
+                    &crate::strategy::rotation::signal::RotationSignalCtx {
+                        catalog: &state.catalog,
+                        bus: &state.bus,
+                        streams: None,
+                        exchange_a: &inst.leg_a.exchange_id,
+                        exchange_b: &inst.leg_b.exchange_id,
+                        params: &params,
+                        fees_a,
+                        fees_b,
+                        now_ms: crate::core::util::now_ms(),
+                        pin_symbol: None,
+                    },
+                );
+                let cands = crate::strategy::arbiter::adapt_rotation_candidates(
+                    inst,
+                    &report,
+                    pair.master_enabled,
+                    lease.as_ref(),
+                );
+                all_candidates.extend(cands);
+                rotation_report = Some(report);
+            }
+        }
+
+        let (anchor, rows, tier_d_rows) =
+            crate::strategy::arbiter::rank_arbiter_candidates(all_candidates);
+
+        let dispatch_status = if !pair.master_enabled {
+            if pair.lease_symbol.is_some() {
+                "总关·护仓（只平不开）".to_string()
+            } else {
+                "整组暂停".to_string()
+            }
+        } else if let Some(ref sym) = pair.lease_symbol {
+            let owner = match pair.lease_owner_kind.as_deref() {
+                Some("spread") => "均值回归",
+                Some("rotation") => "费率轮换",
+                _ => "子策略",
+            };
+            format!("锁仓运行 · {owner} 持有 {sym}")
+        } else if rows.iter().any(|r| r.tier == "A") {
+            "空仓竞标中".to_string()
+        } else {
+            "空仓待命".to_string()
+        };
+
+        let arbiter = crate::strategy::arbiter::PairArbiterReport {
+            pair_id: pair.id.clone(),
+            exchange_a: pair.leg_a.exchange_id.clone(),
+            exchange_b: pair.leg_b.exchange_id.clone(),
+            master_enabled: pair.master_enabled,
+            lease_owner_strategy_id: pair.lease_owner_strategy_id.clone(),
+            lease_owner_kind: pair.lease_owner_kind.clone(),
+            lease_symbol: pair.lease_symbol.clone(),
+            dispatch_status,
+            anchor,
+            rows,
+            tier_d_rows,
+            generated_at_ms: crate::core::util::now_ms(),
+        };
+
+        Ok(crate::strategy::arbiter::PairSignalBundle {
+            pair,
+            arbiter,
+            spread_auto,
+            spread_manual,
+            spread_strategy_id,
+            spread_mode,
+            spread_legs_label,
+            rotation_report,
+            rotation_strategy_id,
+        })
+    })
+    .await
+    .map_err(|e| format!("策略组信号分析任务异常：{e}"))?
+}
+
 #[cfg(test)]
 mod lock_concurrency_tests {
     struct CancelFlagRollback<'a> {
@@ -1167,6 +1637,7 @@ mod lock_concurrency_tests {
             &cache,
             crate::strategy::rotation::SaveRotationStrategyInput {
                 id: None,
+            pair_id: None,
                 leg_a: crate::strategy::LegRef {
                     account_id: "acc-a".to_string(),
                     exchange_id: "hyperliquid".to_string(),
@@ -1200,6 +1671,7 @@ mod lock_concurrency_tests {
 
         let edit_input = crate::strategy::rotation::SaveRotationStrategyInput {
             id: Some(id.clone()),
+            pair_id: None,
             leg_a: crate::strategy::LegRef {
                 account_id: "acc-c".to_string(),
                 exchange_id: "hyperliquid".to_string(),
@@ -1346,6 +1818,7 @@ mod lock_concurrency_tests {
         let _inflight = lock.lock_owned().await;
         let input = crate::strategy::rotation::SaveRotationStrategyInput {
             id: Some(id.clone()),
+            pair_id: None,
             leg_a: env.instance.leg_a.clone(),
             leg_b: env.instance.leg_b.clone(),
             enabled: true,

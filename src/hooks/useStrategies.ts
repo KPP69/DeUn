@@ -1,14 +1,17 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api } from "../lib/tauri";
 import type {
   AccountView,
   AutoPoolAnalysis,
   CommonSymbolRank,
+  LegRef,
+  PairSignalBundle,
   PremiumAnalysis,
   RotationFormValues,
   RotationSignalReport,
   SaveOutcome,
   StrategyFormValues,
+  StrategyPairView,
   StrategyView,
 } from "../lib/types";
 import { validateSpreadForm } from "../components/strategy/spread/validate";
@@ -21,7 +24,11 @@ import { toast } from "../store/useToastStore";
 
 /** Resolve round-trip taker fees in bps with independent per-leg fallback. */
 export function resolveStrategyFeesBps(
-  v: { legA: Pick<StrategyView["legA"], "accountId">; legB: Pick<StrategyView["legB"], "accountId">; params: Pick<StrategyView["params"], "feeBpsA" | "feeBpsB"> },
+  v: {
+    legA: Pick<StrategyView["legA"], "accountId">;
+    legB: Pick<StrategyView["legB"], "accountId">;
+    params: Pick<StrategyView["params"], "feeBpsA" | "feeBpsB">;
+  },
   accounts: readonly Pick<AccountView, "id" | "takerFeePct">[],
 ): number {
   const accA = accounts.find((a) => a.id === v.legA.accountId);
@@ -32,7 +39,7 @@ export function resolveStrategyFeesBps(
 }
 
 export function useStrategies() {
-  const list = useInvoke(() => api.listStrategies(), []);
+  const pairList = useInvoke(() => api.listStrategyPairs(), []);
   const { schemas: venueSchemas } = useVenueSchemas();
   const names = useVenueStore((s) => s.names);
   const accounts = useAccountStore((s) => s.accounts);
@@ -42,14 +49,19 @@ export function useStrategies() {
     void fetchAll();
   }, [fetchAll]);
 
-  const refreshList = list.refresh;
+  const refreshList = pairList.refresh;
   useEffect(() => {
     const t = setInterval(() => refreshList(), 10_000);
     return () => clearInterval(t);
   }, [refreshList]);
 
   const tradable = (venueSchemas ?? []).filter((s) => s.capabilities.trading);
-  const instances = list.data ?? [];
+  const pairs: StrategyPairView[] = useMemo(() => pairList.data ?? [], [pairList.data]);
+  const instances: StrategyView[] = useMemo(
+    () => pairs.flatMap((p) => p.strategies),
+    [pairs],
+  );
+  const listData: StrategyView[] | null = pairList.data === null ? null : instances;
 
   const [rankedSymbols, setRankedSymbols] = useState<CommonSymbolRank[] | null>(null);
   const [symbolsLoading, setSymbolsLoading] = useState(false);
@@ -74,17 +86,69 @@ export function useStrategies() {
 
   const resetSymbols = useCallback(() => setRankedSymbols(null), []);
 
+  const [creatingPair, setCreatingPair] = useState(false);
+  const createPair = async (legA: LegRef, legB: LegRef): Promise<boolean> => {
+    if (creatingPair) return false;
+    setCreatingPair(true);
+    try {
+      await api.createStrategyPair(legA, legB);
+      pairList.refresh();
+      return true;
+    } catch (e) {
+      toast.error(e instanceof Error ? e.message : String(e));
+      return false;
+    } finally {
+      setCreatingPair(false);
+    }
+  };
+
+  const [togglingPairId, setTogglingPairId] = useState<string | null>(null);
+  const togglePair = async (pairId: string, enabled: boolean) => {
+    if (togglingPairId) return;
+    setTogglingPairId(pairId);
+    try {
+      await api.setPairEnabled(pairId, enabled);
+      pairList.refresh();
+    } catch (e) {
+      toast.error(e instanceof Error ? e.message : String(e));
+    } finally {
+      setTogglingPairId(null);
+    }
+  };
+
+  const [deletingPairId, setDeletingPairId] = useState<string | null>(null);
+  const deletePair = async (pairId: string) => {
+    if (deletingPairId) return;
+    setDeletingPairId(pairId);
+    try {
+      await api.deleteStrategyPair(pairId);
+      pairList.refresh();
+    } catch (e) {
+      toast.error(e instanceof Error ? e.message : String(e));
+    } finally {
+      setDeletingPairId(null);
+    }
+  };
+
   const [saving, setSaving] = useState(false);
   const savingRef = useRef(false);
+
+  const [masterOffNoticePairId, setMasterOffNoticePairId] = useState<string | null>(null);
+
+  const notifyIfMasterOff = (pairId: string | null | undefined, subEnabled: boolean) => {
+    if (!subEnabled || !pairId) return;
+    const p = pairs.find((x) => x.id === pairId);
+    if (p && !p.masterEnabled) {
+      setMasterOffNoticePairId(p.id);
+    }
+  };
 
   const save = async (
     form: StrategyFormValues,
     ranked: CommonSymbolRank[] | null,
   ): Promise<SaveOutcome> => {
     if (savingRef.current) return null;
-    const existing = form.id
-      ? instances.find((i) => i.id === form.id) ?? null
-      : null;
+    const existing = form.id ? instances.find((i) => i.id === form.id) ?? null : null;
     const validated = validateSpreadForm(form, ranked, venueSchemas, existing);
     if (!validated.ok) {
       return { ok: false, errors: validated.errors };
@@ -95,7 +159,8 @@ export function useStrategies() {
     setSaving(true);
     try {
       const res = await api.saveStrategy(input);
-      list.refresh();
+      notifyIfMasterOff(res.instance.pairId ?? form.pairId, form.enabled);
+      pairList.refresh();
       return { ok: true, warning: res.warning };
     } catch (e) {
       toast.error(e instanceof Error ? e.message : String(e));
@@ -105,7 +170,6 @@ export function useStrategies() {
       setSaving(false);
     }
   };
-
 
   const saveRotation = async (form: RotationFormValues): Promise<SaveOutcome> => {
     if (savingRef.current) return null;
@@ -117,7 +181,8 @@ export function useStrategies() {
     setSaving(true);
     try {
       const res = await api.saveRotationStrategy(validated.input);
-      list.refresh();
+      notifyIfMasterOff(res.instance.pairId ?? form.pairId, form.enabled);
+      pairList.refresh();
       return { ok: true, warning: res.warning };
     } catch (e) {
       toast.error(e instanceof Error ? e.message : String(e));
@@ -136,7 +201,7 @@ export function useStrategies() {
     setTogglingId(v.id);
     try {
       await api.setStrategyEnabled(v.id, next);
-      list.refresh();
+      pairList.refresh();
     } catch (e) {
       toast.error(e instanceof Error ? e.message : String(e));
     } finally {
@@ -153,7 +218,7 @@ export function useStrategies() {
     setDeletingId(v.id);
     try {
       await api.deleteStrategy(v.id);
-      list.refresh();
+      pairList.refresh();
     } catch (e) {
       toast.error(e instanceof Error ? e.message : String(e));
     } finally {
@@ -170,7 +235,7 @@ export function useStrategies() {
     setDisablingAll(true);
     try {
       await api.disableAllStrategies();
-      list.refresh();
+      pairList.refresh();
     } catch (e) {
       toast.error(e instanceof Error ? e.message : String(e));
     } finally {
@@ -181,6 +246,22 @@ export function useStrategies() {
 
   const [analyzingId, setAnalyzingId] = useState<string | null>(null);
   const analyzingRef = useRef<string | null>(null);
+
+  const analyzePair = async (pairId: string): Promise<PairSignalBundle | null> => {
+    if (analyzingRef.current) return null;
+    analyzingRef.current = pairId;
+    setAnalyzingId(pairId);
+    try {
+      return await api.analyzePairSignals(pairId);
+    } catch (e) {
+      toast.error(e instanceof Error ? e.message : String(e));
+      return null;
+    } finally {
+      analyzingRef.current = null;
+      setAnalyzingId(null);
+    }
+  };
+
   const analyze = async (
     v: StrategyView,
   ): Promise<
@@ -215,11 +296,13 @@ export function useStrategies() {
   };
 
   return {
+    pairs,
+    pairsData: pairList.data,
     instances,
-    listData: list.data,
-    listLoading: list.loading,
-    listError: list.error,
-    refreshList: list.refresh,
+    listData,
+    listLoading: pairList.loading,
+    listError: pairList.error,
+    refreshList: pairList.refresh,
     tradable,
     names,
     accounts,
@@ -227,6 +310,14 @@ export function useStrategies() {
     symbolsLoading,
     loadRankedSymbols,
     resetSymbols,
+    createPair,
+    creatingPair,
+    togglePair,
+    togglingPairId,
+    deletePair,
+    deletingPairId,
+    masterOffNoticePairId,
+    dismissMasterOffNotice: () => setMasterOffNoticePairId(null),
     save,
     saveRotation,
     saving,
@@ -236,6 +327,7 @@ export function useStrategies() {
     deletingId,
     disableAll,
     disablingAll,
+    analyzePair,
     analyze,
     analyzingId,
   };
