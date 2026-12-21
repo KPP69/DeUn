@@ -1069,4 +1069,36 @@ mod tests {
             prop_assert_eq!(is_blocked, open_basis.abs() > MAX_OPEN_BASIS_BPS);
         }
     }
+    #[test]
+    fn funding_spread_ring_requires_60s_min_span_and_uses_5m_window() {
+        let mut ring = FundingSpreadRing::default();
+        // 4 samples in 3 seconds (< 60s min_span_ms) must NOT be warm.
+        for i in 0..4 {
+            ring.push(i * 1_000, 10.0);
+        }
+        assert!(!ring.is_warm());
+        assert_eq!(ring.min_span_ms(), DEFAULT_FUNDING_SPREAD_MIN_SPAN_MS);
+
+        // Reaching 60s elapsed span warms the ring.
+        ring.push(60_000, 10.0);
+        assert!(ring.is_warm());
+        assert!((ring.conservative_spread_1h_bps(10.0, None) - 10.0).abs() < 1e-9);
+
+        // Old low samples roll off after 5 minutes (300s), not 30 minutes.
+        let mut r2 = FundingSpreadRing::default();
+        r2.push(0, 0.1);
+        r2.push(20_000, 0.1);
+        r2.push(40_000, 0.1);
+        r2.push(60_000, 0.1);
+        assert!(r2.is_warm());
+        assert!((r2.conservative_spread_1h_bps(10.0, None) - 0.1).abs() < 1e-9);
+        // Push high samples 5m+ later so old 0.1 samples evict.
+        r2.push(361_000, 8.0);
+        r2.push(381_000, 8.0);
+        r2.push(401_000, 8.0);
+        r2.push(421_000, 8.0);
+        assert!(r2.is_warm());
+        assert!((r2.conservative_spread_1h_bps(8.0, None) - 8.0).abs() < 1e-9);
+    }
+
 }
