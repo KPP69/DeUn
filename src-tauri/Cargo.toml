@@ -32,7 +32,7 @@ rustls = { version = "0.23", default-features = false, features = ["std", "tls12
 webpki-roots = "0.26"
 # Hyperliquid / Entropy EIP-712 signing (pure Rust, no OpenSSL).
 k256 = { version = "0.13", features = ["ecdsa"] }
-sha3 = "0.10"
+sha3 = "0.12"
 hex = "0.4"
 # Arcus: Ed25519 order signing. ring is already in the build graph
 # (rustls 0.23 uses it for TLS); this makes it a direct dependency
