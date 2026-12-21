@@ -182,6 +182,7 @@ pub(crate) fn merge_spot_with_overlap(
             margin_used: None,
             is_isolated: None,
             leverage: None,
+            cum_funding_usd: None,
         });
     }
     snap.pnl_usd += spot_pnl;
@@ -282,6 +283,10 @@ pub(crate) fn try_parse_clearinghouse_state(v: &Value) -> Result<Snapshot, Strin
                 .as_str()
                 .map(|t| t.eq_ignore_ascii_case("isolated"));
             let leverage = crate::core::market::opt_f64(&p["leverage"]["value"]).filter(|v| *v > 0.0);
+            // Hyperliquid `cumFunding.sinceOpen` is positive when the user PAID funding;
+            // negate so `cum_funding_usd` uses `+` = received, `-` = paid uniformly.
+            let cum_funding_usd = crate::core::market::opt_f64(&p["cumFunding"]["sinceOpen"])
+                .map(|v| -v);
             positions.push(LivePosition {
                 symbol: p["coin"].as_str().unwrap_or("").to_string(),
                 side: if szi >= 0.0 {
@@ -297,6 +302,7 @@ pub(crate) fn try_parse_clearinghouse_state(v: &Value) -> Result<Snapshot, Strin
                 margin_used,
                 is_isolated,
                 leverage,
+                cum_funding_usd,
             });
         }
     }
@@ -965,6 +971,7 @@ mod tests {
                 margin_used: None,
                 is_isolated: None,
                 leverage: None,
+                cum_funding_usd: None,
             }],
         };
         let io = Snapshot {
@@ -983,6 +990,7 @@ mod tests {
                 margin_used: None,
                 is_isolated: None,
                 leverage: None,
+                cum_funding_usd: None,
             }],
         };
         let merged = merge_perp(main, io);
@@ -1202,6 +1210,7 @@ mod tests {
             margin_used: None,
             is_isolated: None,
             leverage: None,
+            cum_funding_usd: None,
         }];
         let mut streak = 0u8;
         let mut snap1 = Snapshot::default();
@@ -1293,6 +1302,7 @@ mod tests {
             margin_used: None,
             is_isolated: Some(false),
             leverage: Some(10.0),
+            cum_funding_usd: None,
         };
         let ws_main = Snapshot {
             equity_usd: 15000.0,
@@ -1425,6 +1435,7 @@ mod tests {
                     margin_used: None,
                     is_isolated: Some(false),
                     leverage: Some(10.0),
+                    cum_funding_usd: None,
                 }],
                 source: "ws".to_string(),
                 degraded: false,
@@ -1476,6 +1487,7 @@ mod tests {
             margin_used: Some(4500.0),
             is_isolated: Some(false),
             leverage: Some(10.0),
+            cum_funding_usd: None,
         };
         let io_pos = LivePosition {
             symbol: "io:NVDA".to_string(),
@@ -1488,6 +1500,7 @@ mod tests {
             margin_used: Some(12.0),
             is_isolated: Some(true),
             leverage: Some(10.0),
+            cum_funding_usd: None,
         };
         let prev_ts = Instant::now() - Duration::from_secs(5);
         *adapter.snapshot.lock().unwrap() = Snapshot {
@@ -1638,6 +1651,7 @@ mod prop_tests {
                 margin_used: None,
                 is_isolated: None,
                 leverage: None,
+                cum_funding_usd: None,
             }];
             let mut streak = 0u8;
             let mut snap = Snapshot::default();
@@ -1685,6 +1699,7 @@ mod flash0_pnl_tests {
             margin_used: Some(3_000.0),
             is_isolated: Some(false),
             leverage: Some(10.0),
+            cum_funding_usd: None,
         };
         let prev_snap = Snapshot {
             equity_usd: 10_500.0,

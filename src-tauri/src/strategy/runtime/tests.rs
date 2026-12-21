@@ -486,6 +486,7 @@ pub(crate) fn set_position(deps: &RunnerDeps, account_id: &str, symbol: &str, si
             margin_used: None,
             is_isolated: None,
             leverage: None,
+            cum_funding_usd: None,
         }];
     }
 }
@@ -522,6 +523,7 @@ pub(crate) fn set_position_pnl(
             margin_used: None,
             is_isolated: None,
             leverage: None,
+            cum_funding_usd: None,
         });
     }
 }
@@ -964,6 +966,7 @@ mod prop_tests {
                 margin_used: None,
                 is_isolated: None,
                 leverage: None,
+                cum_funding_usd: None,
             }],
             error: None,
             source: "ws".to_string(),
@@ -1113,6 +1116,7 @@ mod prop_tests {
                             margin_used: None,
                             is_isolated: None,
                             leverage: None,
+                            cum_funding_usd: None,
                         }],
                         now,
                     ),
@@ -1133,6 +1137,7 @@ mod prop_tests {
                             margin_used: None,
                             is_isolated: None,
                             leverage: None,
+                            cum_funding_usd: None,
                         }],
                         now,
                     ),
@@ -1248,6 +1253,7 @@ mod prop_tests {
                         margin_used: None,
                         is_isolated: None,
                         leverage: None,
+                        cum_funding_usd: None,
                     }],
                     now,
                 ),
@@ -1268,6 +1274,7 @@ mod prop_tests {
                         margin_used: None,
                         is_isolated: None,
                         leverage: None,
+                        cum_funding_usd: None,
                     }],
                     now,
                 ),
@@ -1489,6 +1496,7 @@ async fn stage2_i4_non_terminal_leg_cancels_before_authoritative_reconcile() {
         margin_used: None,
         is_isolated: None,
         leverage: None,
+        cum_funding_usd: None,
     }]));
     *h.fake_b.rest_positions.lock().unwrap() = Some(Ok(vec![]));
 

@@ -106,6 +106,11 @@ impl Default for RotationParams {
 }
 
 impl RotationParams {
+    /// Clamped auto-pool size matching WS fan-out safety bounds (`1..=200`).
+    pub fn effective_auto_pool_size(&self) -> usize {
+        self.auto_pool_size.clamp(1, 200) as usize
+    }
+
     /// Validate all numeric bounds and cross-field constraints before saving.
     pub fn validate(&self) -> Result<(), String> {
         let check_fin = |v: f64, name: &str| -> Result<(), String> {

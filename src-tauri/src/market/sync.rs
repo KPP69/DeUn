@@ -119,7 +119,10 @@ impl SyncManager {
         // Strictly acyclic lock order: `live -> reconcile`, and never mutate
         // `reconcile` for an unknown account.
         self.reconcile.note_fill(account_id);
-        let idx = entry.positions.iter().position(|p| p.symbol == symbol);
+        let idx = entry
+            .positions
+            .iter()
+            .position(|p| p.symbol.eq_ignore_ascii_case(symbol));
         match idx {
             Some(i) => {
                 let p = entry.positions[i].clone();
@@ -169,6 +172,7 @@ impl SyncManager {
                     margin_used: None,
                     is_isolated: None,
                     leverage: None,
+                    cum_funding_usd: None,
                 });
             }
         }
@@ -387,6 +391,7 @@ mod tests {
                 margin_used: None,
                 is_isolated: None,
                 leverage: None,
+                cum_funding_usd: None,
             }],
             source: "rest".to_string(),
             degraded: false,
@@ -704,6 +709,7 @@ mod tests {
             margin_used: Some(1000.0),
             is_isolated: Some(true),
             leverage: Some(20.0),
+            cum_funding_usd: None,
         });
         m.live_map()
             .write()
@@ -891,6 +897,7 @@ mod tests {
             margin_used: Some(800.0),
             is_isolated: Some(false),
             leverage: Some(10.0),
+            cum_funding_usd: None,
         }];
         let updated = m
             .replace_positions("acc-1", replacement, 1_700_000_123_000)
@@ -996,6 +1003,7 @@ mod prop_tests {
                 margin_used: None,
                 is_isolated: None,
                 leverage: None,
+                cum_funding_usd: None,
             }],
             source: "ws".to_string(),
             degraded,

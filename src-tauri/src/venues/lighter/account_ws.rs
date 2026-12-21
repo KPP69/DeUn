@@ -217,6 +217,7 @@ pub(crate) fn merge_ws_positions(
             margin_used,
             is_isolated,
             leverage,
+            cum_funding_usd: crate::core::market::opt_f64(&p["total_funding_paid_out"]),
         };
         if let Some(slot) = existing.iter_mut().find(|pos| pos.symbol == symbol) {
             *slot = next;
@@ -325,6 +326,7 @@ pub(crate) fn parse_ws_positions(
             margin_used,
             is_isolated,
             leverage,
+            cum_funding_usd: crate::core::market::opt_f64(&p["total_funding_paid_out"]),
         });
     }
     Some((out, pnl_known.then_some(pnl_sum)))
@@ -887,6 +889,7 @@ mod tests {
             margin_used: None,
             is_isolated: None,
             leverage: None,
+            cum_funding_usd: None,
         }];
         let sym_fn = |id: u64| match id {
             1 => "BTC".to_string(),
@@ -1294,6 +1297,7 @@ mod tests {
             margin_used: None,
             is_isolated: None,
             leverage: None,
+            cum_funding_usd: None,
         }];
 
         // Snapshot with corrupt/missing position aborts without wiping existing positions.

@@ -1089,6 +1089,7 @@ impl RealtimeEngine {
         let mut pending_tick = tokio::time::interval(Duration::from_secs(2));
         pending_tick.tick().await;
         let mut last_rx = std::time::Instant::now();
+        let mut last_dynamic_sub_at: Option<std::time::Instant> = None;
 
         loop {
             tokio::select! {
@@ -1101,7 +1102,7 @@ impl RealtimeEngine {
                     }
                 }
                 _ = pending_tick.tick(), if !sub_ctx.pending_lighter.is_empty() => {
-                    let retries: Vec<String> = sub_ctx.pending_lighter.iter().cloned().collect();
+                    let retries: Vec<String> = sub_ctx.pending_lighter.iter().take(5).cloned().collect();
                     for sym in retries {
                         sub_ctx.try_subscribe(&mut write, &sym, "补订阅发送失败").await?;
                     }
@@ -1115,7 +1116,15 @@ impl RealtimeEngine {
                             if sub_ctx.subscribed.contains(&sym) {
                                 continue;
                             }
+                            if let Some(prev) = last_dynamic_sub_at {
+                                let elapsed = prev.elapsed();
+                                let min_gap = Duration::from_millis(50);
+                                if elapsed < min_gap {
+                                    tokio::time::sleep(min_gap - elapsed).await;
+                                }
+                            }
                             sub_ctx.try_subscribe(&mut write, &sym, "动态订阅发送失败").await?;
+                            last_dynamic_sub_at = Some(std::time::Instant::now());
                         }
                         MuxCmd::Unsubscribe(sym) => {
                             sub_ctx.pending_lighter.remove(&sym);

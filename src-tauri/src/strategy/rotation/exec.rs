@@ -6050,6 +6050,7 @@ mod tests {
                 liquidation_price: None,
                 margin_used: None,
                 is_isolated: None,
+                cum_funding_usd: None,
             },
             LivePosition {
                 symbol: "btc".into(),
@@ -6062,6 +6063,7 @@ mod tests {
                 liquidation_price: None,
                 margin_used: None,
                 is_isolated: None,
+                cum_funding_usd: None,
             },
             LivePosition {
                 symbol: "ETH".into(),
@@ -6074,6 +6076,7 @@ mod tests {
                 liquidation_price: None,
                 margin_used: None,
                 is_isolated: None,
+                cum_funding_usd: None,
             },
         ];
 

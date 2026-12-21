@@ -447,6 +447,10 @@ pub struct LivePosition {
     pub is_isolated: Option<bool>,
     #[serde(default)]
     pub leverage: Option<f64>,
+    /// Cumulative funding cashflow since position open (USD; `+` received, `-` paid),
+    /// populated when the venue reports it via WS or REST.
+    #[serde(default)]
+    pub cum_funding_usd: Option<f64>,
 }
 
 /// Live read-only state of one connected real account, pushed on every

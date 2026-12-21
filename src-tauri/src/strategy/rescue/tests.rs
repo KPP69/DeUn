@@ -109,6 +109,7 @@ async fn holding_orphan_persistent_flattens_and_disables() {
                     margin_used: None,
                     is_isolated: None,
                     leverage: None,
+                    cum_funding_usd: None,
                 }),
                 now,
             ),
@@ -166,6 +167,7 @@ async fn holding_orphan_transient_zero_recovers_without_flatten() {
                     margin_used: None,
                     is_isolated: None,
                     leverage: None,
+                    cum_funding_usd: None,
                 }),
                 now,
             ),
@@ -202,6 +204,7 @@ async fn holding_orphan_transient_zero_recovers_without_flatten() {
                         margin_used: None,
                         is_isolated: None,
                         leverage: None,
+                        cum_funding_usd: None,
                     }),
                     now,
                 ),
@@ -328,6 +331,7 @@ async fn holding_orphan_detects_same_direction_double_exposure() {
                     margin_used: None,
                     is_isolated: None,
                     leverage: None,
+                    cum_funding_usd: None,
                 }),
                 now,
             ),
@@ -348,6 +352,7 @@ async fn holding_orphan_detects_same_direction_double_exposure() {
                     margin_used: None,
                     is_isolated: None,
                     leverage: None,
+                    cum_funding_usd: None,
                 }),
                 now,
             ),
@@ -406,6 +411,7 @@ async fn holding_orphan_aborts_when_rest_shows_hedged_despite_stale_ws_zero() {
                     margin_used: None,
                     is_isolated: None,
                     leverage: None,
+                    cum_funding_usd: None,
                 }),
                 now,
             ),
@@ -423,6 +429,7 @@ async fn holding_orphan_aborts_when_rest_shows_hedged_despite_stale_ws_zero() {
         margin_used: None,
         is_isolated: None,
         leverage: None,
+        cum_funding_usd: None,
     }]));
     *fake_b.rest_positions.lock().unwrap() = Some(Ok(vec![LivePosition {
         symbol: "io:BTC".into(),
@@ -435,6 +442,7 @@ async fn holding_orphan_aborts_when_rest_shows_hedged_despite_stale_ws_zero() {
         margin_used: None,
         is_isolated: None,
         leverage: None,
+        cum_funding_usd: None,
     }]));
 
     let handled = check_holding_orphan_with_delay(
@@ -478,6 +486,7 @@ async fn holding_orphan_aborts_when_rest_confirm_fails() {
                     margin_used: None,
                     is_isolated: None,
                     leverage: None,
+                    cum_funding_usd: None,
                 }),
                 now,
             ),
@@ -495,6 +504,7 @@ async fn holding_orphan_aborts_when_rest_confirm_fails() {
         margin_used: None,
         is_isolated: None,
         leverage: None,
+        cum_funding_usd: None,
     }]));
     *fake_b.rest_positions.lock().unwrap() = Some(Err("timeout".to_string()));
 
@@ -545,6 +555,7 @@ async fn holding_orphan_failure_keeps_strategy_enabled_for_auto_retry() {
                     margin_used: None,
                     is_isolated: None,
                     leverage: None,
+                    cum_funding_usd: None,
                 }),
                 now,
             ),
@@ -736,6 +747,7 @@ async fn dust_step_1_min_notional_falls_back_to_step_2_lighter_top_up() {
                     margin_used: None,
                     is_isolated: None,
                     leverage: None,
+                    cum_funding_usd: None,
                 }),
                 now,
             ),
@@ -756,6 +768,7 @@ async fn dust_step_1_min_notional_falls_back_to_step_2_lighter_top_up() {
                     margin_used: None,
                     is_isolated: None,
                     leverage: None,
+                    cum_funding_usd: None,
                 }),
                 now,
             ),
@@ -861,6 +874,7 @@ async fn dust_step_3_exempts_both_min_notional_and_retriggers_on_growth() {
                     margin_used: None,
                     is_isolated: None,
                     leverage: None,
+                    cum_funding_usd: None,
                 }),
                 now,
             ),
@@ -881,6 +895,7 @@ async fn dust_step_3_exempts_both_min_notional_and_retriggers_on_growth() {
                     margin_used: None,
                     is_isolated: None,
                     leverage: None,
+                    cum_funding_usd: None,
                 }),
                 now,
             ),
@@ -994,6 +1009,7 @@ async fn dust_step_5_bump_and_flatten_runs_once_and_guards_zero_fill() {
                     margin_used: None,
                     is_isolated: None,
                     leverage: None,
+                    cum_funding_usd: None,
                 }),
                 now,
             ),
@@ -1066,6 +1082,7 @@ async fn dust_step_5_bump_and_flatten_runs_once_and_guards_zero_fill() {
                     margin_used: None,
                     is_isolated: None,
                     leverage: None,
+                    cum_funding_usd: None,
                 }),
                 now,
             ),
@@ -1131,6 +1148,7 @@ async fn dust_step_5_bump_and_flatten_succeeds_and_clears_dust_state() {
                     margin_used: None,
                     is_isolated: None,
                     leverage: None,
+                    cum_funding_usd: None,
                 }),
                 now,
             ),
@@ -1409,6 +1427,7 @@ mod prop_tests {
                     margin_used: None,
                     is_isolated: None,
                     leverage: None,
+                    cum_funding_usd: None,
                 };
                 let (pos_a, pos_b) = if on_leg_a {
                     (vec![pos], vec![])
@@ -1523,6 +1542,7 @@ mod prop_tests {
                         margin_used: None,
                         is_isolated: None,
                         leverage: None,
+                        cum_funding_usd: None,
                     }],
                     now,
                 ),
@@ -1740,6 +1760,7 @@ mod prop_tests {
                             margin_used: None,
                             is_isolated: None,
                             leverage: None,
+                            cum_funding_usd: None,
                         }]
                     } else {
                         vec![]

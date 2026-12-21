@@ -469,11 +469,22 @@ impl HyperliquidAdapter {
                 }
                 m
             };
-            let margin_changed = {
+            let (margin_changed, positions_changed) = {
                 let mut snap_guard = self.snapshot.lock().unwrap_or_else(|e| e.into_inner());
                 let prev_margin_used = snap_guard.margin_used_usd;
+                let pos_changed = snap_guard.positions.len() != merged.positions.len()
+                    || snap_guard.positions.iter().any(|prev| {
+                        !merged.positions.iter().any(|cur| {
+                            cur.symbol == prev.symbol
+                                && cur.side == prev.side
+                                && (cur.qty - prev.qty).abs() <= 1e-9
+                        })
+                    });
                 *snap_guard = merged.clone();
-                (merged.margin_used_usd - prev_margin_used).abs() > 1e-6
+                (
+                    (merged.margin_used_usd - prev_margin_used).abs() > 1e-6,
+                    pos_changed,
+                )
             };
             let old_positions = if check_drift {
                 map.get(&self.account_id).map(|old| old.positions.clone())
@@ -499,9 +510,9 @@ impl HyperliquidAdapter {
             map.insert(self.account_id.clone(), live.clone());
             // Acyclic lock order `live -> last_error`.
             *self.last_error.lock().unwrap_or_else(|e| e.into_inner()) = None;
-            (live, old_positions, margin_changed)
+            (live, old_positions, margin_changed, positions_changed)
         };
-        let (live, old_positions, margin_changed) = outcome;
+        let (live, old_positions, margin_changed, positions_changed) = outcome;
         self.orders.note_snapshot(&self.account_id, recv);
         if let Some(old_ps) = old_positions {
             let mut syms: Vec<&str> = live.positions.iter().map(|p| p.symbol.as_str()).collect();
@@ -534,7 +545,14 @@ impl HyperliquidAdapter {
         // P2: Unified Account `spotClearinghouseState.USDC.hold` can go stale
         // when perp `margin_used_usd` shifts on WS; wake the 350ms coalesced
         // `rest_loop` (`poll_account(true)` bypasses the 3s wallet cache).
-        if margin_changed {
+        let margin_wake_due = margin_changed
+            && self
+                .last_poll
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .map(|t| t.elapsed() >= std::time::Duration::from_secs(15))
+                .unwrap_or(true);
+        if positions_changed || margin_wake_due {
             self.wake.notify_one();
         }
         // First-frame instrumentation: dial → frame

@@ -112,7 +112,7 @@ pub async fn cancel_order(
     crate::execution::cancel_order(&deps, &account_id, order_id, &symbol).await
 }
 
-/// Live open orders from the exchange, merged with our records.
+/// Live open orders from the in-memory `OrderStore` (maintained by private WS & background reconcile).
 #[tauri::command]
 pub async fn list_open_orders(
     state: State<'_, Arc<AppState>>,

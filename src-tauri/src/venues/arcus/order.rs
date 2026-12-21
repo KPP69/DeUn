@@ -1189,6 +1189,7 @@ impl ArcusAdapter {
                 let v = self.await_ws_post("placeOrder", waiter).await?;
                 (ts, v)
             } else {
+                drop(_write_guard);
                 let v = self
                     .signed_post("/v1/placeOrder", &msg, &body_str, ts)
                     .await?;

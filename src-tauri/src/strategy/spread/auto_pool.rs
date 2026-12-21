@@ -1340,6 +1340,7 @@ mod tests {
             margin_used: None,
             is_isolated: None,
             leverage: None,
+            cum_funding_usd: None,
         };
         {
             let map = env.exec.sync.live_map();
@@ -1566,6 +1567,7 @@ mod tests {
             margin_used: None,
             is_isolated: None,
             leverage: None,
+            cum_funding_usd: None,
         };
         {
             let map = env.exec.sync.live_map();

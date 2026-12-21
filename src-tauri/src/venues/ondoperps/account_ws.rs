@@ -578,6 +578,7 @@ mod tests {
                 margin_used: None,
                 is_isolated: None,
                 leverage: None,
+                cum_funding_usd: None,
             },
             LivePosition {
                 symbol: "NVDA-USD.P".into(),
@@ -590,6 +591,7 @@ mod tests {
                 margin_used: None,
                 is_isolated: None,
                 leverage: None,
+                cum_funding_usd: None,
             },
         ];
         // Update NVDA to 0 (closed) and add BTC; AAPL is omitted (incremental) and must survive.
@@ -803,6 +805,7 @@ mod tests {
                     margin_used: None,
                     is_isolated: None,
                     leverage: None,
+                    cum_funding_usd: None,
                 },
                 LivePosition {
                     symbol: "NVDA-USD.P".into(),
@@ -815,6 +818,7 @@ mod tests {
                     margin_used: None,
                     is_isolated: None,
                     leverage: None,
+                    cum_funding_usd: None,
                 },
             ];
             let snap_rows = vec![serde_json::json!({

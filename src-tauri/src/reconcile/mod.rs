@@ -27,7 +27,12 @@ pub const RECONCILE_GRACE_MS: i64 = 5_000;
 
 /// Healthy private-WS periodic unified reconciliation cadence (20s):
 /// reconciles balance + positions + open orders + unresolved orders together.
-pub const HEALTHY_RECONCILE_INTERVAL: Duration = Duration::from_secs(20);
+/// Active healthy-WS reconcile cadence when holding positions or open/unresolved orders (30s).
+pub const HEALTHY_RECONCILE_ACTIVE_INTERVAL: Duration = Duration::from_secs(30);
+/// Idle healthy-WS reconcile cadence when completely flat with no open/unresolved orders (120s).
+pub const HEALTHY_RECONCILE_IDLE_INTERVAL: Duration = Duration::from_secs(120);
+/// Backward-compatible alias for the active healthy-WS reconcile cadence (30s).
+pub const HEALTHY_RECONCILE_INTERVAL: Duration = HEALTHY_RECONCILE_ACTIVE_INTERVAL;
 
 /// When private WS is degraded/disconnected (1s / Lighter 1.05s polling),
 /// also reconcile open orders + unresolved orders every N ticks (~5s).
@@ -1045,6 +1050,8 @@ pub struct AccountReconcileLoop<'a> {
     pub stop: &'a tokio::sync::Notify,
     pub last_poll: &'a Mutex<Option<Instant>>,
     pub reconcile: &'a ReconcileState,
+    pub live: Option<&'a std::sync::RwLock<std::collections::HashMap<String, crate::core::types::AccountLive>>>,
+    pub orders: Option<&'a OrderStore>,
 }
 
 impl<'a> AccountReconcileLoop<'a> {
@@ -1057,6 +1064,8 @@ impl<'a> AccountReconcileLoop<'a> {
             stop: &base.stop,
             last_poll: &base.last_poll,
             reconcile: &base.reconcile,
+            live: Some(&base.live),
+            orders: Some(&base.orders),
         }
     }
 }
@@ -1081,6 +1090,8 @@ pub async fn run_account_reconcile_loop<FA, FutA, FO, FutO, H>(
         stop,
         last_poll,
         reconcile,
+        live,
+        orders,
     } = ctx;
     poll_account(false).await;
     sync_orders().await;
@@ -1101,11 +1112,25 @@ pub async fn run_account_reconcile_loop<FA, FutA, FO, FutO, H>(
         }
         let healthy = ws_healthy();
         let in_grace = reconcile.in_grace(account_id);
+        let is_active = live.is_none_or(|m| {
+            crate::core::util::read_recover(m)
+                .get(account_id)
+                .is_some_and(|a| !a.positions.is_empty())
+        }) || orders.is_some_and(|o| {
+            o.list_open()
+                .iter()
+                .any(|ord| ord.account_id == account_id)
+        });
+        let healthy_interval = if is_active {
+            HEALTHY_RECONCILE_ACTIVE_INTERVAL
+        } else {
+            HEALTHY_RECONCILE_IDLE_INTERVAL
+        };
         let before_poll = *last_poll.lock().unwrap_or_else(|e| e.into_inner());
         let acct_due = before_poll
-            .map(|t| t.elapsed() >= HEALTHY_RECONCILE_INTERVAL)
+            .map(|t| t.elapsed() >= healthy_interval)
             .unwrap_or(true);
-        let orders_due = last_orders_sync.elapsed() >= HEALTHY_RECONCILE_INTERVAL;
+        let orders_due = last_orders_sync.elapsed() >= healthy_interval;
         if !woken && healthy && !orders_due && (!acct_due || in_grace) {
             continue;
         }
@@ -1128,8 +1153,10 @@ pub async fn run_account_reconcile_loop<FA, FutA, FO, FutO, H>(
         }
         let mut polled_account = false;
         if woken {
-            poll_account(true).await;
-            polled_account = true;
+            if !healthy || !reconcile.in_grace(account_id) {
+                poll_account(true).await;
+                polled_account = true;
+            }
         } else if (!healthy || acct_due) && !reconcile.in_grace(account_id) {
             poll_account(false).await;
             polled_account = true;
@@ -1230,6 +1257,8 @@ mod tests {
                     stop: &s2,
                     last_poll: &lp2,
                     reconcile: &rec2,
+                    live: None,
+                    orders: None,
                 },
                 || false, // degraded WS
                 |force| {
@@ -1294,6 +1323,8 @@ mod tests {
                     stop: &s2,
                     last_poll: &lp2,
                     reconcile: &rec2,
+                    live: None,
+                    orders: None,
                 },
                 || true, // healthy WS
                 |force| {
@@ -1455,6 +1486,7 @@ mod tests {
                         margin_used: None,
                         is_isolated: None,
                         leverage: None,
+                        cum_funding_usd: None,
                     }],
                     source: "ws".to_string(),
                     degraded: false,
@@ -1634,6 +1666,8 @@ mod tests {
                     stop: &s2,
                     last_poll: &lp2,
                     reconcile: &rec2,
+                    live: None,
+                    orders: None,
                 },
                 || false, // degraded WS so periodic ticks would normally poll every 100ms
                 |force| {
@@ -1857,6 +1891,8 @@ mod tests {
                     stop: &s2,
                     last_poll: &lp2,
                     reconcile: &rec2,
+                    live: None,
+                    orders: None,
                 },
                 || true, // healthy WS
                 |_force| async {
@@ -1889,8 +1925,8 @@ mod tests {
             "stale acct_due must not trigger 1 Hz sync_orders"
         );
 
-        // Advance past HEALTHY_RECONCILE_INTERVAL (20s): orders_due fires sync_orders once.
-        tokio::time::advance(Duration::from_secs(16)).await;
+        // Advance past HEALTHY_RECONCILE_ACTIVE_INTERVAL (30s): orders_due fires sync_orders once.
+        tokio::time::advance(Duration::from_secs(26)).await;
         tokio::task::yield_now().await;
         assert_eq!(order_syncs.load(Ordering::SeqCst), 2);
 

@@ -458,6 +458,8 @@ mod tests {
                     stop: &s2,
                     last_poll: &lp2,
                     reconcile: &rec2,
+                    live: None,
+                    orders: None,
                 },
                 || true, // healthy WS: 30s cadence won't fire on its own
                 |_force| {
@@ -1681,6 +1683,7 @@ pub(crate) mod test_support {
             margin_used: None,
             is_isolated: None,
             leverage: None,
+            cum_funding_usd: None,
         }
     }
 

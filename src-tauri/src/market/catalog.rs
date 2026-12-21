@@ -144,6 +144,9 @@ pub struct MarketCatalog {
     /// 2-level index `exchange_id -> symbol -> MarketInfo` for O(1) per-exchange
     /// checks and zero-allocation lookups without scanning the entire catalog.
     data: RwLock<HashMap<String, HashMap<String, MarketInfo>>>,
+    /// Timestamps of on-demand REST BBO enrichments (`(exchange_id, symbol) -> Instant`)
+    /// so `rank_common_symbols` expires stale enriched BBO after 60s.
+    enriched_at: RwLock<HashMap<(String, String), Instant>>,
     last_errors: Mutex<HashMap<String, String>>,
     /// When each exchange last failed a refresh (unix `Instant`):
     /// automatic refreshes skip it inside [`ERROR_BACKOFF`].
@@ -185,6 +188,7 @@ impl MarketCatalog {
             bus,
             db: None,
             data: RwLock::new(HashMap::new()),
+            enriched_at: RwLock::new(HashMap::new()),
             last_errors: Mutex::new(HashMap::new()),
             error_at: Mutex::new(HashMap::new()),
             quote_error_at: Mutex::new(HashMap::new()),
@@ -353,13 +357,44 @@ impl MarketCatalog {
         }
         {
             let mut data = self.data.write().unwrap_or_else(|e| e.into_inner());
-            let bucket = data.entry(exchange_id.to_string()).or_default();
-            bucket.clear();
-            for row in rows {
-                bucket.insert(row.symbol.clone(), row);
+            let prev_bucket = data.remove(exchange_id).unwrap_or_default();
+            let mut next_bucket = HashMap::with_capacity(rows.len());
+            for mut row in rows {
+                if let Some(prev) = prev_bucket.get(&row.symbol) {
+                    // Preserve fresher live Quote fields when a periodic 6h catalog
+                    // refresh returns None for dynamic pricing/funding columns.
+                    if row.mark_px.is_none() {
+                        row.mark_px = prev.mark_px;
+                    }
+                    if row.bid_px.is_none() {
+                        row.bid_px = prev.bid_px;
+                    }
+                    if row.ask_px.is_none() {
+                        row.ask_px = prev.ask_px;
+                    }
+                    if row.mid_px.is_none() {
+                        row.mid_px = prev.mid_px;
+                    }
+                    if row.funding_apr.is_none() {
+                        row.funding_apr = prev.funding_apr;
+                    }
+                    if row.next_funding_rate.is_none() {
+                        row.next_funding_rate = prev.next_funding_rate;
+                    }
+                    if row.next_funding_time.is_none() {
+                        row.next_funding_time = prev.next_funding_time;
+                    }
+                    if row.open_interest_usd.is_none() {
+                        row.open_interest_usd = prev.open_interest_usd;
+                    }
+                    if row.volume_24h_usd.is_none() {
+                        row.volume_24h_usd = prev.volume_24h_usd;
+                    }
+                }
+                next_bucket.insert(row.symbol.clone(), row);
             }
-            if bucket.is_empty() {
-                data.remove(exchange_id);
+            if !next_bucket.is_empty() {
+                data.insert(exchange_id.to_string(), next_bucket);
             }
             self.version
                 .fetch_add(1, std::sync::atomic::Ordering::Release);
@@ -953,6 +988,8 @@ impl MarketCatalog {
             .collect();
         let enriched = self.enrich_rows(rows).await;
         let mut changed = false;
+        let now_enrich = Instant::now();
+        let mut enriched_bbo_keys: Vec<(String, String)> = Vec::new();
         let mut data = self.data.write().unwrap_or_else(|e| e.into_inner());
         for row in enriched {
             let key = (row.exchange_id.clone(), row.symbol.clone());
@@ -963,13 +1000,19 @@ impl MarketCatalog {
                 .get_mut(&row.exchange_id)
                 .and_then(|bucket| bucket.get_mut(&row.symbol))
             {
+                let mut bbo_updated = false;
                 if row.bid_px != old_bid && cur.bid_px != row.bid_px {
                     cur.bid_px = row.bid_px;
                     changed = true;
+                    bbo_updated = true;
                 }
                 if row.ask_px != old_ask && cur.ask_px != row.ask_px {
                     cur.ask_px = row.ask_px;
                     changed = true;
+                    bbo_updated = true;
+                }
+                if bbo_updated {
+                    enriched_bbo_keys.push(key);
                 }
                 if row.mid_px != old_mid && cur.mid_px != row.mid_px {
                     cur.mid_px = row.mid_px;
@@ -980,6 +1023,13 @@ impl MarketCatalog {
                     cur.open_interest_usd = row.open_interest_usd;
                     changed = true;
                 }
+            }
+        }
+        drop(data);
+        if !enriched_bbo_keys.is_empty() {
+            let mut ts_map = self.enriched_at.write().unwrap_or_else(|e| e.into_inner());
+            for k in enriched_bbo_keys {
+                ts_map.insert(k, now_enrich);
             }
         }
         if changed {
@@ -1150,15 +1200,24 @@ impl MarketCatalog {
         fill_map(data.get(exchange_a), &mut map_a);
         fill_map(data.get(exchange_b), &mut map_b);
 
-        fn best_price(row: &MarketInfo) -> Option<f64> {
-            match (row.bid_px, row.ask_px) {
-                (Some(b), Some(a)) if b > 0.0 && a > 0.0 => Some((b + a) * 0.5),
-                _ => row
-                    .mid_px
-                    .filter(|p| *p > 0.0)
-                    .or_else(|| row.mark_px.filter(|p| *p > 0.0)),
+        const ENRICH_BBO_TTL: Duration = Duration::from_secs(60);
+        let enriched_ts = self.enriched_at.read().unwrap_or_else(|e| e.into_inner());
+        let best_price = |row: &MarketInfo| -> Option<f64> {
+            let bbo_fresh = enriched_ts
+                .get(&(row.exchange_id.clone(), row.symbol.clone()))
+                .map(|t| t.elapsed() <= ENRICH_BBO_TTL)
+                .unwrap_or(true);
+            if bbo_fresh {
+                if let (Some(b), Some(a)) = (row.bid_px, row.ask_px) {
+                    if b > 0.0 && a > 0.0 {
+                        return Some((b + a) * 0.5);
+                    }
+                }
             }
-        }
+            row.mark_px
+                .filter(|p| *p > 0.0)
+                .or_else(|| row.mid_px.filter(|p| *p > 0.0))
+        };
 
         fn lev_u32(v: Option<f64>) -> Option<u32> {
             v.filter(|x| x.is_finite() && *x >= 1.0)

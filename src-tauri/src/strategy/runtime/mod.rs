@@ -1978,6 +1978,7 @@ mod cache_tests {
             margin_used: None,
             is_isolated: None,
             leverage: None,
+            cum_funding_usd: None,
         };
         fake_a
             .fill_fraction

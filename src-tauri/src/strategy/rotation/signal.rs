@@ -338,7 +338,7 @@ pub fn analyze_rotation_signals_with_pin(ctx: &RotationSignalCtx<'_>) -> Rotatio
         .unwrap_or(true);
 
     let mut rows = Vec::new();
-    let pool_limit = params.auto_pool_size.max(1) as usize;
+    let pool_limit = params.effective_auto_pool_size();
     // 60.0m (1h unit) is passed solely to extract direction, 1h rates, fee bps, and maker role;
     // net APR, breakeven, and hold cadence are computed exclusively by `evaluate_survival_ev`.
     const UNIT_HOUR_MINUTES: f64 = 60.0;

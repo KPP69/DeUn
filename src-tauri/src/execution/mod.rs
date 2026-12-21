@@ -2655,6 +2655,7 @@ mod tests {
                         margin_used: None,
                         is_isolated: None,
                         leverage: None,
+                        cum_funding_usd: None,
                     }],
                     source: "rest".to_string(),
                     degraded: false,
@@ -4747,6 +4748,7 @@ mod tests {
                 liquidation_price: Some(80.0),
                 margin_used: Some(20.0),
                 is_isolated: Some(false),
+                cum_funding_usd: None,
             });
         }
         let deps = ExecDeps {

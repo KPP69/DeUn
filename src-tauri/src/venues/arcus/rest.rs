@@ -63,6 +63,7 @@ pub(crate) fn try_parse_position(p: &Value) -> Result<Option<LivePosition>, Stri
         margin_used,
         is_isolated,
         leverage,
+        cum_funding_usd: None,
     }))
 }
 
@@ -1004,6 +1005,7 @@ mod tests {
             margin_used: None,
             is_isolated: Some(false),
             leverage: Some(10.0),
+            cum_funding_usd: None,
         };
         live.write().unwrap().insert(
             "acc-arcus-stale".to_string(),
@@ -1083,6 +1085,7 @@ mod tests {
                     margin_used: None,
                     is_isolated: Some(false),
                     leverage: Some(10.0),
+                    cum_funding_usd: None,
                 }],
                 source: "ws".to_string(),
                 degraded: false,

@@ -282,6 +282,7 @@ impl LighterAdapter {
                             .map(|imf| 10_000.0 / imf)
                             .filter(|v| v.is_finite() && *v > 0.0)
                     });
+                let cum_funding_usd = crate::core::market::opt_f64(&p["total_funding_paid_out"]);
                 positions.push(LivePosition {
                     symbol,
                     side: if sign >= 0 {
@@ -297,6 +298,7 @@ impl LighterAdapter {
                     margin_used,
                     is_isolated,
                     leverage,
+                    cum_funding_usd,
                 });
             }
         }
@@ -1126,6 +1128,7 @@ mod tests {
                 margin_used: Some(900.0),
                 is_isolated: Some(false),
                 leverage: Some(10.0),
+                cum_funding_usd: None,
             }];
             *adapter.snapshot.lock().unwrap() = Snapshot {
                 equity: 10120.5,
@@ -1188,6 +1191,7 @@ mod tests {
             margin_used: Some(900.0),
             is_isolated: Some(false),
             leverage: Some(10.0),
+            cum_funding_usd: None,
         }];
         let mut streak = 0u8;
         let mut s1 = Vec::new();
@@ -1216,6 +1220,7 @@ mod tests {
             margin_used: None,
             is_isolated: Some(false),
             leverage: Some(10.0),
+            cum_funding_usd: None,
         };
         adapter.live.write().unwrap().insert(
             "acc-1".to_string(),
@@ -1387,6 +1392,7 @@ mod tests {
                         margin_used: None,
                         is_isolated: Some(false),
                         leverage: Some(10.0),
+                        cum_funding_usd: None,
                     },
                     LivePosition {
                         symbol: "ETH".into(),
@@ -1399,6 +1405,7 @@ mod tests {
                         margin_used: None,
                         is_isolated: Some(false),
                         leverage: Some(10.0),
+                        cum_funding_usd: None,
                     },
                 ],
             },

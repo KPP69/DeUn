@@ -1764,6 +1764,7 @@ mod prop_tests {
                         margin_used: None,
                         is_isolated: None,
                         leverage: None,
+                        cum_funding_usd: None,
                     }]
                 }
             };
@@ -1968,6 +1969,7 @@ mod prop_tests {
                         margin_used: None,
                         is_isolated: None,
                         leverage: None,
+                        cum_funding_usd: None,
                     }],
                     error: None,
                     source: "ws".into(),
