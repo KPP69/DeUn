@@ -161,7 +161,7 @@ impl Venue for ArcusVenue {
             isolated_margin_only: false,
             post_only_orders: true,
             atomic_tpsl_pair: true,
-            native_liquidation_price: false,
+            native_liquidation_price: true,
             server_time_endpoint: true,
             market_trigger_slippage_bps: 500,
             max_position_tpsl_groups: 1,

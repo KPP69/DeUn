@@ -655,13 +655,24 @@ async fn try_top_up_or_exempt(
             ));
             (info.filled_quantity, fill_px, true)
         }
-        _ => {
+        Err(ref e) if execution::is_min_notional_rejection(e) => {
             record_dust_exempt(deps, &inst.id, &heavy_leg.symbol, excess);
             deps.exec.bus.log("warn", "策略", format!(
                 "[敞口补平] 策略 {} 差额 {} 双边均低于最小名义限制，已转入持有期粉尘豁免（平仓时随整仓归零）",
                 inst.display_tag(), crate::core::util::fmt_num(excess)
             ));
             (0.0, None, false)
+        }
+        other => {
+            let reason = match other {
+                Err(e) => e,
+                Ok((info, _)) => format!("状态={:?}，成交=0", info.status),
+            };
+            deps.exec.bus.log("warn", "策略", format!(
+                "[敞口补平] 策略 {} 较轻腿 {} 补仓未成交（{reason}），非最小名义限制，不予粉尘豁免并下轮重试",
+                inst.display_tag(), lighter_leg.symbol
+            ));
+            (0.0, None, true)
         }
     }
 }
@@ -1256,11 +1267,13 @@ pub(crate) async fn check_holding_orphan_with_policy(
         return false;
     };
     let reconcile = deps.exec.sync.reconcile_state();
+    let strat_origin = format!("strategy:{}", inst.id);
     let live_ready = |la: &crate::core::types::AccountLive, lb: &crate::core::types::AccountLive, ts: i64| {
         la.status == "connected" && lb.status == "connected"
             && !la.degraded && !lb.degraded && la.ts > 0 && lb.ts > 0
             && !has_inflight_order(&deps.exec, &inst.id)
             && fresh_unresolved(&deps.exec, &inst.id, ts).is_none()
+            && !deps.exec.orders.has_any_unresolved_for_origin(&strat_origin)
             && (bypass_grace || (!reconcile.in_grace(&leg_a.account_id) && !reconcile.in_grace(&leg_b.account_id)))
     };
     if !live_ready(&live_a, &live_b, now) {
@@ -1325,7 +1338,19 @@ pub(crate) async fn check_holding_orphan_with_policy(
     //    new opens for this tick (`return true`) and keep retrying on next ticks
     //    until REST confirms both legs are flat.
     if confirm_delay_ms > 0 {
-        tokio::time::sleep(Duration::from_millis(confirm_delay_ms)).await;
+        let cancel_flag = deps.get_or_create_cancel_flag(&inst.id);
+        let mut remaining = confirm_delay_ms;
+        while remaining > 0 {
+            if cancel_flag.load(std::sync::atomic::Ordering::Relaxed) {
+                return false;
+            }
+            let step_ms = remaining.min(50);
+            tokio::time::sleep(Duration::from_millis(step_ms)).await;
+            remaining = remaining.saturating_sub(step_ms);
+        }
+        if cancel_flag.load(std::sync::atomic::Ordering::Relaxed) {
+            return false;
+        }
     }
 
     let (Some(adapter_a), Some(adapter_b)) = (

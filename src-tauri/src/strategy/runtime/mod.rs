@@ -590,9 +590,9 @@ pub(crate) fn auto_leverage_for_pair(deps: &RunnerDeps, locked: &StrategyInstanc
         .and_then(|r| r.max_leverage);
     match (lev_a, lev_b) {
         (Some(a), Some(b)) => a.min(b).max(1.0),
-        (Some(a), None) => a.max(1.0),
-        (None, Some(b)) => b.max(1.0),
-        (None, None) => 1.0,
+        // Fail safe to 1x when either venue's max_leverage is unknown so we never
+        // adopt the other venue's higher leverage on a lower-capped market.
+        (Some(_), None) | (None, Some(_)) | (None, None) => 1.0,
     }
 }
 
@@ -1067,12 +1067,13 @@ pub(crate) async fn top_up_isolated_legs_after_open(
         if !adapter.is_isolated_symbol(&leg.symbol).await {
             continue;
         }
-        let Some(avail_usd) = crate::core::util::read_recover(&deps.exec.sync.live_map())
+        let Some((raw_avail_usd, margin_key)) = crate::core::util::read_recover(&deps.exec.sync.live_map())
             .get(&leg.account_id)
-            .and_then(|s| s.available_usd)
+            .and_then(|s| s.available_usd.map(|a| (a, crate::strategy::pool::effective_margin_key(s))))
         else {
             continue;
         };
+        let avail_usd = (raw_avail_usd - deps.margin_res.reserved_for(&margin_key)).max(0.0);
         let consumed_this_fill_usd = if filled_qty > 0.0 && px > 0.0 {
             filled_qty * px / lev.max(1.0)
         } else {

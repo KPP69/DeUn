@@ -129,7 +129,15 @@ export default function ProtectionModal({
 
   useEffect(() => {
     if (!target) return;
-    const prot = protectionFor(target.accountId, target.symbol, openOrdersRef.current, target);
+    // Only pre-fill editable manual/external trigger orders so strategy-managed
+    // `protect:*` orders are never duplicated as manual orders on Save.
+    const { replaceable } = selectReplaceableProtectionOrders(
+      target.accountId,
+      target.symbol,
+      openOrdersRef.current,
+      target.side,
+    );
+    const prot = protectionFor(target.accountId, target.symbol, replaceable, target);
     setMode("market");
     setTpInput(prot.tp != null ? String(prot.tp) : "");
     setSlInput(prot.sl != null ? String(prot.sl) : "");
@@ -180,7 +188,7 @@ export default function ProtectionModal({
       const { replaceable } = selectReplaceableProtectionOrders(
         accountId,
         symbol,
-        openOrders,
+        openOrdersRef.current,
         side,
       );
       let firstErr: string | null = null;

@@ -291,6 +291,7 @@ struct MakerTakerCtx<'a> {
     maker_is_a: bool,
     quantity: f64,
     maker_timeout_sec: f64,
+    order_slippage_bps: f64,
     origin: &'a str,
     cancel_flag: Option<&'a AtomicBool>,
 }
@@ -300,6 +301,7 @@ struct BothMakerCtx<'a> {
     leg_b: &'a LegExecSpec,
     quantity: f64,
     maker_timeout_sec: f64,
+    order_slippage_bps: f64,
     origin: &'a str,
     cancel_flag: Option<&'a AtomicBool>,
 }
@@ -377,6 +379,7 @@ pub async fn execute_two_leg_with_cancel(
                         leg_b,
                         quantity,
                         maker_timeout_sec,
+                        order_slippage_bps,
                         origin,
                         cancel_flag,
                     },
@@ -392,6 +395,7 @@ pub async fn execute_two_leg_with_cancel(
                         maker_is_a: true,
                         quantity,
                         maker_timeout_sec,
+                        order_slippage_bps,
                         origin,
                         cancel_flag,
                     },
@@ -407,6 +411,7 @@ pub async fn execute_two_leg_with_cancel(
                         maker_is_a: false,
                         quantity,
                         maker_timeout_sec,
+                        order_slippage_bps,
                         origin,
                         cancel_flag,
                     },
@@ -430,9 +435,15 @@ async fn execute_maker_then_taker(
         maker_is_a,
         quantity,
         maker_timeout_sec,
+        order_slippage_bps,
         origin,
         cancel_flag,
     } = *ctx;
+    let hedge_slippage_bps = if order_slippage_bps.is_finite() && order_slippage_bps > 0.0 {
+        order_slippage_bps
+    } else {
+        HEDGE_SLIPPAGE_BPS
+    };
     // Snapshot initial Taker opposite BBO so we can anchor Maker quotes and guard against
     // adverse selection if Taker runs away while our Maker order is still resting.
     let initial_taker_ref = fresh_taker_ref_price(exec, taker_leg, now_ms());
@@ -594,7 +605,7 @@ async fn execute_maker_then_taker(
 
     // 3. Refresh live Taker book after Maker wait, then hedge exact filled qty via IOC.
     let taker_ref_px = fresh_taker_ref_price(exec, taker_leg, now_ms());
-    let hedge_px = ioc_price(taker_ref_px, &taker_leg.side, HEDGE_SLIPPAGE_BPS);
+    let hedge_px = ioc_price(taker_ref_px, &taker_leg.side, hedge_slippage_bps);
     let hedge_res = execution::place_order(
         exec,
         PlaceIntent {
@@ -794,6 +805,52 @@ pub fn classify_both_maker_single_leg_error(
 /// Conditional dual-Maker Post-Only execution: places passive Post-Only orders on both legs
 /// simultaneously; polls every `MAKER_POLL_MS`; as soon as either leg fills (or timeout/cancel),
 /// cancels both resting remainders and hedges any net filled imbalance via Taker IOC.
+async fn place_post_only_with_backoff(
+    exec: &ExecDeps,
+    leg: &LegExecSpec,
+    quantity: f64,
+    origin: &str,
+    cancel_flag: Option<&AtomicBool>,
+) -> Result<OrderInfo, String> {
+    let mut last_err = "Maker 挂单连续穿过盘口".to_string();
+    for attempt in 0..3u32 {
+        if cancel_flag.is_some_and(|f| f.load(Ordering::Relaxed)) {
+            return Err("策略已停用或删除，取消 Maker 挂单".to_string());
+        }
+        let px = passive_maker_price(exec, leg, attempt);
+        let intent = PlaceIntent {
+            account_id: leg.account_id.clone(),
+            symbol: leg.symbol.clone(),
+            side: leg.side.clone(),
+            order_type: "post_only".to_string(),
+            quantity,
+            price: px,
+            reduce_only: leg.reduce_only,
+            trigger_px: None,
+            tpsl: None,
+            is_market: None,
+            trigger_is_market: None,
+            origin: origin.to_string(),
+            client_order_id: None,
+            trigger_slippage_bps: None,
+        };
+        match execution::place_order(exec, intent).await {
+            Ok(order) => return Ok(order),
+            Err(e) => {
+                if !is_trading_bound_error(&e)
+                    && classify_order_error(&e) == OrderErrorKind::PostOnlyCrossed
+                    && attempt < 2
+                {
+                    last_err = e;
+                    continue;
+                }
+                return Err(e);
+            }
+        }
+    }
+    Err(last_err)
+}
+
 async fn execute_both_maker_then_hedge(
     exec: &ExecDeps,
     ctx: &BothMakerCtx<'_>,
@@ -803,47 +860,21 @@ async fn execute_both_maker_then_hedge(
         leg_b,
         quantity,
         maker_timeout_sec,
+        order_slippage_bps,
         origin,
         cancel_flag,
     } = *ctx;
-    let px_a = passive_maker_price(exec, leg_a, 0);
-    let px_b = passive_maker_price(exec, leg_b, 0);
-    let intent_a = PlaceIntent {
-        account_id: leg_a.account_id.clone(),
-        symbol: leg_a.symbol.clone(),
-        side: leg_a.side.clone(),
-        order_type: "post_only".to_string(),
-        quantity,
-        price: px_a,
-        reduce_only: leg_a.reduce_only,
-        trigger_px: None,
-        tpsl: None,
-        is_market: None,
-        trigger_is_market: None,
-        origin: origin.to_string(),
-        client_order_id: None,
-        trigger_slippage_bps: None,
+    let hedge_slippage_bps = if order_slippage_bps.is_finite() && order_slippage_bps > 0.0 {
+        order_slippage_bps
+    } else {
+        HEDGE_SLIPPAGE_BPS
     };
-    let intent_b = PlaceIntent {
-        account_id: leg_b.account_id.clone(),
-        symbol: leg_b.symbol.clone(),
-        side: leg_b.side.clone(),
-        order_type: "post_only".to_string(),
-        quantity,
-        price: px_b,
-        reduce_only: leg_b.reduce_only,
-        trigger_px: None,
-        tpsl: None,
-        is_market: None,
-        trigger_is_market: None,
-        origin: origin.to_string(),
-        client_order_id: None,
-        trigger_slippage_bps: None,
-    };
+    let initial_ref_a = fresh_taker_ref_price(exec, leg_a, now_ms());
+    let initial_ref_b = fresh_taker_ref_price(exec, leg_b, now_ms());
 
     let (res_a, res_b) = tokio::join!(
-        execution::place_order(exec, intent_a),
-        execution::place_order(exec, intent_b),
+        place_post_only_with_backoff(exec, leg_a, quantity, origin, cancel_flag),
+        place_post_only_with_backoff(exec, leg_b, quantity, origin, cancel_flag),
     );
     let (mut ord_a, mut ord_b) = match (res_a, res_b) {
         (Ok(a), Ok(b)) => (a, b),
@@ -891,6 +922,40 @@ async fn execute_both_maker_then_hedge(
             break;
         }
         if cancel_flag.is_some_and(|f| f.load(Ordering::Relaxed)) {
+            break;
+        }
+        // Adverse-selection drift guard while both legs have zero fills.
+        let now_t = now_ms();
+        let drifted = [(leg_a, initial_ref_a), (leg_b, initial_ref_b)]
+            .iter()
+            .any(|(leg, init_ref)| {
+                if *init_ref <= 0.0 {
+                    return false;
+                }
+                let live_ref = fresh_taker_ref_price(exec, leg, now_t);
+                if !live_ref.is_finite() || live_ref <= 0.0 {
+                    return false;
+                }
+                let adverse_bps = if leg.side == "buy" {
+                    (live_ref - *init_ref) / *init_ref * 10_000.0
+                } else {
+                    (*init_ref - live_ref) / *init_ref * 10_000.0
+                };
+                adverse_bps > ADVERSE_TAKER_DRIFT_BPS
+            });
+        if drifted {
+            break;
+        }
+        // Toxic-fill OBI guard while both legs have zero fills.
+        let toxic_obi = [leg_a, leg_b].iter().any(|leg| {
+            let key = (leg.exchange_id.clone(), leg.symbol.clone());
+            exec.bus
+                .get_book(&leg.exchange_id, &leg.symbol)
+                .filter(|b| exec.streams.is_fresh_at(&key, Some(b.ts), now_t))
+                .and_then(|b| orderbook_top_imbalance(&b, OBI_DEPTH_LEVELS))
+                .is_some_and(|obi| is_toxic_obi(&leg.side, obi, OBI_CANCEL_THRESHOLD))
+        });
+        if toxic_obi {
             break;
         }
         tokio::time::sleep(Duration::from_millis(MAKER_POLL_MS)).await;
@@ -962,7 +1027,7 @@ async fn execute_both_maker_then_hedge(
         (leg_a, fb - fa, true)
     };
     let ref_px = fresh_taker_ref_price(exec, lag_leg, now_ms());
-    let hedge_px = ioc_price(ref_px, &lag_leg.side, HEDGE_SLIPPAGE_BPS);
+    let hedge_px = ioc_price(ref_px, &lag_leg.side, hedge_slippage_bps);
     let hedge_res = execution::place_order(
         exec,
         PlaceIntent {

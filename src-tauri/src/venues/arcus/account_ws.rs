@@ -205,7 +205,14 @@ impl ArcusAdapter {
         match channel {
             "account" => self.on_account_frame(contents, recv),
             "orders" => self.on_orders_frame(contents),
-            "userFills" => self.on_fills_frame(contents),
+            "userFills" => {
+                let is_snapshot = msg_type == "subscribed"
+                    || contents
+                        .get("isSnapshot")
+                        .and_then(|b| b.as_bool())
+                        .unwrap_or(false);
+                self.on_fills_frame(contents, is_snapshot);
+            }
             _ => {}
         }
         None
@@ -404,7 +411,7 @@ impl ArcusAdapter {
         }
     }
 
-    fn on_fills_frame(&self, contents: &Value) {
+    fn on_fills_frame(&self, contents: &Value, is_snapshot: bool) {
         if !self.running.load(std::sync::atomic::Ordering::Acquire) {
             return;
         }
@@ -414,7 +421,8 @@ impl ArcusAdapter {
         if arr.is_empty() {
             return;
         }
-        self.note_ws_frame();
+        let now = Instant::now();
+        let mut parsed_fills: Vec<TradeInfo> = Vec::with_capacity(arr.len());
         let mut by_cloid: Vec<(String, Vec<TradeInfo>)> = Vec::new();
         for f in arr {
             if let Some(fill) = parse_ws_fill(f, &self.id, &self.account_id, &|oid| {
@@ -422,6 +430,7 @@ impl ArcusAdapter {
                     .get_by_account_oid(&self.account_id, oid)
                     .map(|o| o.client_order_id)
             }) {
+                parsed_fills.push(fill.clone());
                 match by_cloid.iter_mut().find(|(c, _)| *c == fill.client_order_id) {
                     Some((_, v)) => v.push(fill),
                     None => by_cloid.push((fill.client_order_id.clone(), vec![fill])),
@@ -430,6 +439,39 @@ impl ArcusAdapter {
         }
         for (cloid, v) in by_cloid {
             self.orders.append_fills(&cloid, v);
+        }
+        let mut any_applied = false;
+        let mut latest_live = None;
+        for f in &parsed_fills {
+            let trade_key = if !f.trade_id.is_empty() {
+                f.trade_id.clone()
+            } else {
+                format!("{}:{}", f.timestamp, f.quantity.to_bits())
+            };
+            let delta = self.orders.note_applied_trade_fill(
+                &self.account_id,
+                &f.order_id,
+                &trade_key,
+                f.quantity,
+            );
+            if !is_snapshot && delta > 1e-12 && self.orders.fill_fresh(&self.account_id, now) {
+                any_applied = true;
+                if let Some(sync) = self.sync.as_deref() {
+                    if let Some(live) =
+                        sync.apply_fill(&self.account_id, &f.symbol, &f.side, delta, f.price)
+                    {
+                        latest_live = Some(live);
+                    }
+                }
+            }
+        }
+        if !is_snapshot && any_applied {
+            self.reconcile.note_fill(&self.account_id);
+        }
+        if let Some(live) = latest_live {
+            self.publish_ws_recovered_live(live);
+        } else {
+            self.note_ws_frame();
         }
     }
 

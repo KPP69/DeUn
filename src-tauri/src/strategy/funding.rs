@@ -208,31 +208,30 @@ pub fn resolve_maker_role_with_caps(
                 return MakerFeeRole::None;
             }
             if a_supports_post_only && !b_supports_post_only {
-                return if leg_a.maker_fee <= leg_a.taker_fee {
+                return if leg_a.maker_fee < leg_a.taker_fee {
                     MakerFeeRole::LegA
                 } else {
                     MakerFeeRole::None
                 };
             }
             if !a_supports_post_only && b_supports_post_only {
-                return if leg_b.maker_fee <= leg_b.taker_fee {
+                return if leg_b.maker_fee < leg_b.taker_fee {
                     MakerFeeRole::LegB
                 } else {
                     MakerFeeRole::None
                 };
             }
-            // Both venues support Post-Only: pick the leg with larger taker-minus-maker
-            // fee saving (handles negative Maker rebates naturally).
+            // Both venues support Post-Only: pick the leg with strictly positive
+            // taker-minus-maker fee saving (handles negative Maker rebates naturally).
+            // When neither leg saves fees (e.g. 0/0 fee pair), use dual Taker IOC.
             let save_a = leg_a.taker_fee - leg_a.maker_fee;
             let save_b = leg_b.taker_fee - leg_b.maker_fee;
             if save_a >= save_b && save_a > 0.0 {
                 MakerFeeRole::LegA
             } else if save_b > 0.0 {
                 MakerFeeRole::LegB
-            } else if leg_a.maker_fee <= leg_b.maker_fee {
-                MakerFeeRole::LegA
             } else {
-                MakerFeeRole::LegB
+                MakerFeeRole::None
             }
         }
     }
@@ -786,6 +785,12 @@ mod tests {
         // BothMaker falls back to LegB when A lacks post_only
         let role_both = resolve_maker_role_with_caps(MakerFeeRole::BothMaker, &a, &b, false, true);
         assert_eq!(role_both, MakerFeeRole::LegB);
+        // 0/0 fee pair must NOT force Maker when neither leg saves fees
+        let z = leg(0.0001, 1.0, 0.0, 0.0);
+        assert_eq!(
+            resolve_maker_role_with_caps(MakerFeeRole::AutoLowFee, &z, &z, true, true),
+            MakerFeeRole::None
+        );
     }
 
     #[test]

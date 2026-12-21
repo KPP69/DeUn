@@ -35,54 +35,40 @@ pub async fn disable_all_strategies(state: State<'_, Arc<AppState>>) -> Result<u
         (ids, epochs)
     };
     let count = ids.len();
-    // 2. Acquire per-strategy round guards in deterministic sorted order under a
-    //    shared 3s deadline (prevents AB-BA livelock across concurrent disable_all calls)
-    //    and HOLD them across order cancellation and stream release.
+    // 2. Run per-strategy round-lock acquisition, order cancellation, and stream release
+    //    concurrently with an independent 3s deadline per strategy so one slow strategy
+    //    never starves cancellation or stream cleanup for strategies 2..N.
     let mut sorted_ids = ids.clone();
     sorted_ids.sort();
     sorted_ids.dedup();
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
-    let mut guards: Vec<(String, Option<tokio::sync::OwnedMutexGuard<()>>)> =
-        Vec::with_capacity(sorted_ids.len());
-    for id in &sorted_ids {
-        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-        let guard = crate::strategy::runtime::acquire_strategy_round_lock_with_barrier(
-            id,
-            &state.bus,
-            "全部停止",
-            remaining,
-            Some(&state.runner_shutdown),
-        )
-        .await
-        .into_guard();
-        guards.push((id.clone(), guard));
-    }
-    // 3. Concurrently cancel open non-TPSL `strategy:*` orders ONLY for strategies whose
-    //    round guard was acquired and that were not concurrently re-enabled/mutated.
-    let mut canceled = 0usize;
-    for (id, guard) in &guards {
-        if guard.is_some() {
-            let expected_epoch = epochs.get(id).copied().unwrap_or(0);
-            if is_strategy_still_disabled(&state.db, id, expected_epoch) {
-                canceled +=
-                    cancel_strategy_open_orders(state.inner(), Some(&format!("strategy:{id}"))).await;
+    let app = state.inner();
+    let tasks = sorted_ids.into_iter().map(|id| {
+        let expected_epoch = epochs.get(&id).copied().unwrap_or(0);
+        async move {
+            let guard = crate::strategy::runtime::acquire_strategy_round_lock_with_barrier(
+                &id,
+                &app.bus,
+                "全部停止",
+                std::time::Duration::from_secs(3),
+                Some(&app.runner_shutdown),
+            )
+            .await
+            .into_guard();
+            let mut strategy_canceled = 0usize;
+            if let Some(_g) = guard {
+                if is_strategy_still_disabled(&app.db, &id, expected_epoch) {
+                    strategy_canceled =
+                        cancel_strategy_open_orders(app, Some(&format!("strategy:{id}"))).await;
+                }
+                if is_strategy_still_disabled(&app.db, &id, expected_epoch) {
+                    app.streams
+                        .release_all_for(&format!("strategy:{id}"), "全部停止策略");
+                }
             }
+            strategy_canceled
         }
-    }
-    // 4. Release pinned market streams only for strategies whose round guard was acquired
-    //    and that are still disabled at the expected epoch (skip immediate stream teardown
-    //    on 3s timeout so an in-flight round is not starved; its actor releases streams on exit).
-    for (id, guard) in &guards {
-        if guard.is_some() {
-            let expected_epoch = epochs.get(id).copied().unwrap_or(0);
-            if is_strategy_still_disabled(&state.db, id, expected_epoch) {
-                state
-                    .streams
-                    .release_all_for(&format!("strategy:{id}"), "全部停止策略");
-            }
-        }
-    }
-    drop(guards);
+    });
+    let canceled: usize = futures_util::future::join_all(tasks).await.into_iter().sum();
     state.bus.log(
         "warn",
         "策略",

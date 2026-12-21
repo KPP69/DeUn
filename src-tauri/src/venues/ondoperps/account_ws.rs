@@ -216,7 +216,7 @@ impl OndoPerpsAdapter {
         match channel {
             "balancePerps" => self.on_balance_frame(data, recv),
             "positionsPerps" => self.on_positions_frame(data, is_snapshot, recv),
-            "ordersPerps" => self.on_orders_frame(data),
+            "ordersPerps" => self.on_orders_frame(data, is_snapshot),
             "fillsPerps" => self.on_fills_frame(data, is_snapshot),
             _ => {}
         }
@@ -318,7 +318,7 @@ impl OndoPerpsAdapter {
         self.maybe_log_first_frame(recv);
     }
 
-    fn on_orders_frame(&self, data: &Value) {
+    fn on_orders_frame(&self, data: &Value, is_snapshot: bool) {
         if !self.running.load(std::sync::atomic::Ordering::Acquire) {
             return;
         }
@@ -326,6 +326,7 @@ impl OndoPerpsAdapter {
             return;
         };
         self.note_ws_frame();
+        let mut open_orders: Vec<crate::core::types::Order> = Vec::new();
         for item in arr {
             let mut info = self.parse_order_object(item);
             if info.origin.is_empty() {
@@ -335,8 +336,14 @@ impl OndoPerpsAdapter {
                 info.client_order_id = info.order_id.clone();
             }
             if !info.client_order_id.is_empty() {
+                if is_snapshot && !info.status.is_terminal() {
+                    open_orders.push(crate::core::types::Order::from(&info));
+                }
                 self.orders.apply_query(&info);
             }
+        }
+        if is_snapshot {
+            let _ = self.orders.merge_open_orders(&self.account_id, &open_orders);
         }
     }
 

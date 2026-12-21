@@ -164,6 +164,12 @@ pub struct RotationState {
     /// Timestamp (epoch ms) of the last successful REST funding ledger reconciliation.
     #[serde(default)]
     pub last_ledger_reconcile_ms: Option<i64>,
+    /// Per-leg last settled funding timestamp (epoch ms) so a 1h leg's settlement
+    /// never resets an 8h paying leg's unpaid liability accrual clock.
+    #[serde(default)]
+    pub last_settled_ms_a: Option<i64>,
+    #[serde(default)]
+    pub last_settled_ms_b: Option<i64>,
     /// Realized entry fee (USD, signed: `0.0` for zero-fee venues, negative for maker rebates)
     /// recorded when opening fills complete so manual/close settlement uses exact `entry + exit`.
     #[serde(default)]
@@ -207,6 +213,8 @@ impl RotationState {
         self.accrued_funding_usd = 0.0;
         self.ledger_funding_usd = None;
         self.last_ledger_reconcile_ms = None;
+        self.last_settled_ms_a = None;
+        self.last_settled_ms_b = None;
         self.entry_fee_usd = None;
         self.last_funding_bucket = None;
         self.last_funding_ts_ms = None;
@@ -887,6 +895,8 @@ mod tests {
             accrued_funding_usd: 1.25,
             ledger_funding_usd: None,
             last_ledger_reconcile_ms: None,
+            last_settled_ms_a: None,
+            last_settled_ms_b: None,
             entry_fee_usd: None,
             last_funding_bucket: Some(472_222),
             last_funding_ts_ms: Some(1_700_000_000_000),
@@ -2637,6 +2647,8 @@ mod tests {
             accrued_funding_usd: 4.5,
             ledger_funding_usd: None,
             last_ledger_reconcile_ms: None,
+            last_settled_ms_a: None,
+            last_settled_ms_b: None,
             entry_fee_usd: None,
             closed_tranche_notional_usd: 600.0,
             closed_tranche_fee_usd: 0.72,

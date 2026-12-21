@@ -138,6 +138,7 @@ pub fn run() {
                         let _ = crate::strategy::spread::premium::prune_old(&prune_db);
                         prune_db.prune_order_history(90);
                         let _ = prune_db.prune_strategy_records(90);
+                        prune_db.prune_rotation_cycles(90);
                     })
                     .await;
                 });

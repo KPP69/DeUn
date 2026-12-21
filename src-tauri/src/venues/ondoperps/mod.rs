@@ -210,9 +210,6 @@ impl Venue for OndoPerpsVenue {
     }
 
     async fn enrich(&self, http: &reqwest::Client, row: &mut MarketInfo) -> Result<(), String> {
-        if row.bid_px.is_some() && row.ask_px.is_some() {
-            return Ok(());
-        }
         let (bid, ask) = catalog::fetch_ondoperps_bbo(http, &row.symbol).await?;
         if bid.is_some() {
             row.bid_px = bid;

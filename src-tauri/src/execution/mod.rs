@@ -668,6 +668,12 @@ pub async fn place_order(deps: &ExecDeps, intent: PlaceIntent) -> Result<OrderIn
                         .average_fill_price
                         .or_else(|| deps.orders.real_fill_vwap(&cloid));
                     let est_px = resolved_avg.or(order.price).unwrap_or(0.0);
+                    let now_ts = crate::core::util::now_ms();
+                    info.filled_quantity = fill_qty;
+                    info.average_fill_price = resolved_avg;
+                    info.remaining_quantity = 0.0;
+                    info.transition(OrderStatus::Filled, now_ts).ok();
+                    deps.orders.insert(info.clone());
                     apply_cum_fill_deduped(
                         deps,
                         &crate::reconcile::CumFillApply {
@@ -681,12 +687,6 @@ pub async fn place_order(deps: &ExecDeps, intent: PlaceIntent) -> Result<OrderIn
                         },
                     );
                     adapter.wake_sync();
-                    let now_ts = crate::core::util::now_ms();
-                    info.filled_quantity = fill_qty;
-                    info.average_fill_price = resolved_avg;
-                    info.remaining_quantity = 0.0;
-                    info.transition(OrderStatus::Filled, now_ts).ok();
-                    deps.orders.insert(info.clone());
                     maybe_record_synthetic_fill(
                         &deps.orders,
                         &info,
@@ -713,6 +713,14 @@ pub async fn place_order(deps: &ExecDeps, intent: PlaceIntent) -> Result<OrderIn
                         .or_else(|| deps.orders.real_fill_vwap(&cloid));
                     let est_px = resolved_avg.or(order.price).unwrap_or(0.0);
                     let order_key = order_key_for(&order.order_id, &cloid);
+                    let now_ts = crate::core::util::now_ms();
+                    if filled > 0.0 {
+                        info.filled_quantity = filled;
+                        info.average_fill_price = resolved_avg;
+                        info.remaining_quantity = (info.quantity - filled).max(0.0);
+                    }
+                    info.transition(OrderStatus::PartiallyFilled, now_ts).ok();
+                    deps.orders.insert(info.clone());
                     if filled > 0.0 {
                         apply_cum_fill_deduped(
                             deps,
@@ -727,13 +735,7 @@ pub async fn place_order(deps: &ExecDeps, intent: PlaceIntent) -> Result<OrderIn
                             },
                         );
                         adapter.wake_sync();
-                        info.filled_quantity = filled;
-                        info.average_fill_price = resolved_avg;
-                        info.remaining_quantity = (info.quantity - filled).max(0.0);
                     }
-                    let now_ts = crate::core::util::now_ms();
-                    info.transition(OrderStatus::PartiallyFilled, now_ts).ok();
-                    deps.orders.insert(info.clone());
                     maybe_record_synthetic_fill(
                         &deps.orders,
                         &info,

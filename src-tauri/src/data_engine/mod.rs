@@ -900,6 +900,18 @@ impl DataEngine {
         }
     }
 
+    /// Delete `rotation_cycles` rows older than `keep_days`.
+    pub fn prune_rotation_cycles(&self, keep_days: i64) {
+        let cutoff = chrono::Utc::now().timestamp_millis() - keep_days.max(0) * 86_400_000;
+        let conn = self.lock();
+        if let Err(e) = conn.execute(
+            "DELETE FROM rotation_cycles WHERE created_at_ms < ?1",
+            params![cutoff],
+        ) {
+            tracing::warn!("[rotation_cycles] prune failed: {e}");
+        }
+    }
+
     /// Persist (upsert) one closed strategy round into `strategy_records`.
     pub fn save_strategy_record(&self, rec: &StrategyRecord) -> Result<(), String> {
         let conn = self.lock();

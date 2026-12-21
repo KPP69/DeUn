@@ -35,7 +35,10 @@ pub(crate) fn parse_balance(v: &Value) -> Result<(f64, f64, f64), String> {
     let wallet = wallet_balance.unwrap_or(0.0);
     let unrealized = parse_opt_finite("unrealizedPnl")?.unwrap_or(0.0);
     let equity = margin_balance.unwrap_or(wallet + unrealized);
-    let used_margin = parse_opt_finite("usedMargin")?.unwrap_or(0.0);
+    let used_margin = match parse_opt_finite("usedMargin")? {
+        Some(v) => v,
+        None => parse_opt_finite("marginUsed")?.unwrap_or(0.0),
+    };
     let available =
         parse_opt_finite("availableMargin")?.unwrap_or_else(|| (equity - used_margin).max(0.0));
     // AccountPage aggregates unrealized PnL across venues (never historical realizedPnl).
@@ -71,6 +74,7 @@ pub(crate) fn try_parse_position(p: &Value) -> Result<Option<LivePosition>, Stri
     };
     let liq_px = crate::core::market::opt_f64(&p["liquidationPrice"]).filter(|v| *v > 0.0);
     let margin_used = crate::core::market::opt_f64(&p["marginUsed"])
+        .or_else(|| crate::core::market::opt_f64(&p["usedMargin"]))
         .or_else(|| crate::core::market::opt_f64(&p["initialMargin"]))
         .filter(|v| *v >= 0.0);
     let is_isolated = p["marginMode"]

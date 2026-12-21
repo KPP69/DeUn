@@ -1317,7 +1317,8 @@ mod tests {
             soxl.block_reasons
         );
         assert!(soxl.stress_cost_bps > 10.0);
-        assert!(soxl.effective_cost_bps < soxl.stress_cost_bps);
+        // 0/0 fee pair resolves AutoLowFee -> Dual Taker (no artificial Post-Only lag)
+        assert!(soxl.effective_cost_bps <= soxl.stress_cost_bps + 1e-9);
         assert!(soxl.expected_net_bps >= 0.0);
     }
 

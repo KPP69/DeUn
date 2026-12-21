@@ -730,7 +730,7 @@ pub async fn tick_rotation_strategy(
             // from SQLite history before evaluating entry timing.
             for (idx, row) in report.rows.iter().take(10).enumerate() {
                 if idx < 5 {
-                    if let Some(b) = row.raw_basis_bps.or(row.basis_bps) {
+                    if let Some(b) = row.raw_basis_bps {
                         let key = format!("{}:{}", inst.id, row.symbol);
                         let pair_key = rotation_basis_pair_key(
                             &inst.leg_a.exchange_id,
@@ -812,7 +812,7 @@ pub async fn tick_rotation_strategy(
             let best_in_top5 = report.rows.iter().take(5).any(|r| r.symbol == best.symbol);
             let ring_key = format!("{}:{}", inst.id, best.symbol);
             if !best_in_top5 {
-                if let Some(b) = best.raw_basis_bps.or(best.basis_bps) {
+                if let Some(b) = best.raw_basis_bps {
                     let pair_key = rotation_basis_pair_key(
                         &inst.leg_a.exchange_id,
                         &best.leg_a_symbol,
@@ -840,14 +840,21 @@ pub async fn tick_rotation_strategy(
                     .entry(ring_key)
                     .or_insert_with(|| BasisMidlineRing::new(params.basis_window_hours));
                 let dir_long_a = best.direction == "longAShortB";
-                ring.evaluate_entry(
-                    ts,
-                    wait_since,
-                    best.raw_basis_bps.or(best.basis_bps).unwrap_or(0.0),
-                    dir_long_a,
-                    params.entry_edge_bps,
-                    params.timing_timeout_min,
-                )
+                if let Some(raw_b) = best.raw_basis_bps {
+                    ring.evaluate_entry(
+                        ts,
+                        wait_since,
+                        raw_b,
+                        dir_long_a,
+                        params.entry_edge_bps,
+                        params.timing_timeout_min,
+                    )
+                } else {
+                    TimingDecision::Execute {
+                        edge_bps: 0.0,
+                        reason: "缺少实时原始基差，跳过基差择时",
+                    }
+                }
             };
 
             match timing_decision {
@@ -1189,6 +1196,17 @@ pub async fn tick_rotation_strategy(
                 depth_cost_bps,
                 state.accrued_funding_usd,
             );
+            // Exchange `unrealized_pnl_usd` excludes entry fees; include realized entry fee
+            // (or configured one-way fee fallback) so `real_net_pnl` never double-counts
+            // entry slippage yet never omits entry fee.
+            let entry_fee_usd = state
+                .entry_fee_usd
+                .filter(|v| v.is_finite())
+                .unwrap_or_else(|| {
+                    position_notional_usd(legs.qty_a, legs.qty_b, legs.mark_px)
+                        * (0.5 * rt_fee_bps / 10_000.0)
+                });
+            legs.est_round_trip_cost_usd += entry_fee_usd;
 
             let current_gross_apr_pct = cur_row.map(|r| {
                 if direction_matches(state.direction, &r.direction) {
@@ -1223,7 +1241,7 @@ pub async fn tick_rotation_strategy(
             );
 
             // Feed basis midline ring (hydrated from SQLite) while holding so exit timing gate is warm.
-            if let Some(b) = cur_row.and_then(|r| r.raw_basis_bps.or(r.basis_bps)) {
+            if let Some(b) = cur_row.and_then(|r| r.raw_basis_bps) {
                 let ring_key = format!("{}:{}", inst.id, base_sym);
                 let pair_key = rotation_basis_pair_key(
                     &inst.leg_a.exchange_id,
@@ -3756,34 +3774,36 @@ fn compute_effective_settled_funding_usd(ctx: &SettledFundingCtx<'_>) -> Option<
     let mut unpaid_pay_liability = 0.0_f64;
     if let Some(row) = cur_row {
         if notional_usd.is_finite() && notional_usd > 0.0 {
-            let ref_ms = state.last_ledger_reconcile_ms.or(state.opened_at_ms);
-            if let Some(since_ms) = ref_ms {
-                let hours = ((ts - since_ms).max(0) as f64 / 3_600_000.0).min(8.0);
-                let long_a = state.direction == Some(DirectionChoice::LongAShortB);
-                let interval_a = catalog
-                    .get_exact(&inst.leg_a.exchange_id, sym_a)
-                    .and_then(|m| m.funding_interval_h)
-                    .unwrap_or(1.0);
-                let interval_b = catalog
-                    .get_exact(&inst.leg_b.exchange_id, sym_b)
-                    .and_then(|m| m.funding_interval_h)
-                    .unwrap_or(1.0);
-                // Leg A cashflow sign: Long pays positive rate, Short pays negative rate.
-                let a_cf_1h_bps = if long_a {
-                    -row.rate_a_1h_bps
-                } else {
-                    row.rate_a_1h_bps
-                };
-                let b_cf_1h_bps = if long_a {
-                    row.rate_b_1h_bps
-                } else {
-                    -row.rate_b_1h_bps
-                };
-                if interval_a > 1.0 && a_cf_1h_bps < 0.0 {
-                    unpaid_pay_liability += notional_usd * (a_cf_1h_bps / 10_000.0) * hours;
+            let long_a = state.direction == Some(DirectionChoice::LongAShortB);
+            let interval_a = catalog
+                .get_exact(&inst.leg_a.exchange_id, sym_a)
+                .and_then(|m| m.funding_interval_h)
+                .unwrap_or(1.0);
+            let interval_b = catalog
+                .get_exact(&inst.leg_b.exchange_id, sym_b)
+                .and_then(|m| m.funding_interval_h)
+                .unwrap_or(1.0);
+            // Leg A cashflow sign: Long pays positive rate, Short pays negative rate.
+            let a_cf_1h_bps = if long_a {
+                -row.rate_a_1h_bps
+            } else {
+                row.rate_a_1h_bps
+            };
+            let b_cf_1h_bps = if long_a {
+                row.rate_b_1h_bps
+            } else {
+                -row.rate_b_1h_bps
+            };
+            if interval_a > 1.0 && a_cf_1h_bps < 0.0 {
+                if let Some(since_a) = state.last_settled_ms_a.or(state.opened_at_ms) {
+                    let hours_a = ((ts - since_a).max(0) as f64 / 3_600_000.0).min(interval_a);
+                    unpaid_pay_liability += notional_usd * (a_cf_1h_bps / 10_000.0) * hours_a;
                 }
-                if interval_b > 1.0 && b_cf_1h_bps < 0.0 {
-                    unpaid_pay_liability += notional_usd * (b_cf_1h_bps / 10_000.0) * hours;
+            }
+            if interval_b > 1.0 && b_cf_1h_bps < 0.0 {
+                if let Some(since_b) = state.last_settled_ms_b.or(state.opened_at_ms) {
+                    let hours_b = ((ts - since_b).max(0) as f64 / 3_600_000.0).min(interval_b);
+                    unpaid_pay_liability += notional_usd * (b_cf_1h_bps / 10_000.0) * hours_b;
                 }
             }
         }
@@ -3791,11 +3811,10 @@ fn compute_effective_settled_funding_usd(ctx: &SettledFundingCtx<'_>) -> Option<
     if let Some(ledger) = state.ledger_funding_usd.filter(|v| v.is_finite()) {
         return Some(ledger + unpaid_pay_liability);
     }
-    if let Some(opened) = state.opened_at_ms {
-        let first_settlement_done_ms = ((opened / 3_600_000) + 1) * 3_600_000 + 90_000;
-        if ts < first_settlement_done_ms {
-            return Some(unpaid_pay_liability.min(0.0));
-        }
+    // Fail-closed: before or past the first settlement boundary, never credit optimistic
+    // linear accrual when REST ledger reconciliation has not yet succeeded.
+    if state.opened_at_ms.is_some() {
+        return Some(unpaid_pay_liability.min(0.0));
     }
     None
 }
@@ -3833,8 +3852,27 @@ async fn reconcile_real_funding_payments_with_sync(
         .filter(|v| v.is_finite())
         .sum();
     if total.is_finite() {
+        let now = now_ms();
         state.ledger_funding_usd = Some(total);
-        state.last_ledger_reconcile_ms = Some(now_ms());
+        state.last_ledger_reconcile_ms = Some(now);
+        if !pa.is_empty() {
+            state.last_settled_ms_a = Some(
+                pa.iter()
+                    .map(|p| p.ts_ms)
+                    .filter(|&t| t > 0)
+                    .max()
+                    .unwrap_or(now),
+            );
+        }
+        if !pb.is_empty() {
+            state.last_settled_ms_b = Some(
+                pb.iter()
+                    .map(|p| p.ts_ms)
+                    .filter(|&t| t > 0)
+                    .max()
+                    .unwrap_or(now),
+            );
+        }
         state.accrued_funding_usd = total;
         return true;
     }
@@ -4378,6 +4416,8 @@ mod tests {
             accrued_funding_usd: 0.0,
             ledger_funding_usd: None,
             last_ledger_reconcile_ms: None,
+            last_settled_ms_a: None,
+            last_settled_ms_b: None,
             entry_fee_usd: None,
             last_funding_bucket: None,
             last_funding_ts_ms: None,
@@ -6085,6 +6125,8 @@ mod tests {
             accrued_funding_usd: 4.5,
             ledger_funding_usd: None,
             last_ledger_reconcile_ms: None,
+            last_settled_ms_a: None,
+            last_settled_ms_b: None,
             entry_fee_usd: None,
             last_funding_ts_ms: Some(2_000),
             closed_tranche_notional_usd: 150.0,
@@ -6374,6 +6416,8 @@ mod tests {
             accrued_funding_usd: 0.99,
             ledger_funding_usd: None,
             last_ledger_reconcile_ms: None,
+            last_settled_ms_a: None,
+            last_settled_ms_b: None,
             entry_fee_usd: None,
             ..Default::default()
         };

@@ -877,6 +877,7 @@ impl OrderStore {
         })
     }
 
+
     /// All records, newest first.
     pub fn list(&self) -> Vec<OrderInfo> {
         let mut out: Vec<OrderInfo> = crate::core::util::read_recover(&self.orders)
