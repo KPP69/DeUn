@@ -57,7 +57,7 @@ winreg = "0.52"
 # Test-only: generate a self-signed cert for the local mock CONNECT +
 # TLS WebSocket integration test (net/ws.rs).
 [dev-dependencies]
-rcgen = "0.13"
+rcgen = "0.14"
 proptest = "1"
 rust_decimal = { version = "1", features = ["macros"] }
 
