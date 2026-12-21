@@ -932,13 +932,15 @@ pub async fn tick_rotation_strategy(
             }
             let master_on = crate::strategy::pairs::is_master_enabled_for_instance(&deps.db, inst);
             if let Err(reason) = deps.pair_leases.try_acquire(
-                &inst.leg_a.account_id,
-                &inst.leg_b.account_id,
-                &inst.id,
-                &inst.kind,
-                &best.symbol,
-                master_on,
-                inst.record_only,
+                crate::strategy::arbiter::LeaseAcquireRequest {
+                    acc_a: &inst.leg_a.account_id,
+                    acc_b: &inst.leg_b.account_id,
+                    strategy_id: &inst.id,
+                    kind: &inst.kind,
+                    symbol: &best.symbol,
+                    master_enabled: master_on,
+                    record_only: inst.record_only,
+                },
             ) {
                 update_stats_note(deps, &inst.id, &reason, ts);
                 persist_and_cache(deps, cache, inst, &state, ts).await;

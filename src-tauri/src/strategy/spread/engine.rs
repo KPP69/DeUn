@@ -459,13 +459,15 @@ pub(crate) async fn execute(
             .filter(|s| !s.is_empty())
             .unwrap_or(&inst.leg_a.symbol);
         if let Err(reason) = deps.pair_leases.try_acquire(
-            &inst.leg_a.account_id,
-            &inst.leg_b.account_id,
-            &inst.id,
-            &inst.kind,
-            lease_sym,
-            master_on,
-            inst.record_only,
+            crate::strategy::arbiter::LeaseAcquireRequest {
+                acc_a: &inst.leg_a.account_id,
+                acc_b: &inst.leg_b.account_id,
+                strategy_id: &inst.id,
+                kind: &inst.kind,
+                symbol: lease_sym,
+                master_enabled: master_on,
+                record_only: inst.record_only,
+            },
         ) {
             return skip(deps, inst, &reason);
         }

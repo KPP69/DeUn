@@ -141,6 +141,18 @@ pub struct PairLeaseManager {
     leases: Mutex<HashMap<String, PositionLease>>,
 }
 
+/// Request payload for acquiring an exclusive AB-leg position lease.
+#[derive(Debug, Clone, Copy)]
+pub struct LeaseAcquireRequest<'a> {
+    pub acc_a: &'a str,
+    pub acc_b: &'a str,
+    pub strategy_id: &'a str,
+    pub kind: &'a str,
+    pub symbol: &'a str,
+    pub master_enabled: bool,
+    pub record_only: bool,
+}
+
 impl PairLeaseManager {
     pub fn new() -> Arc<Self> {
         Arc::new(Self::default())
@@ -178,29 +190,19 @@ impl PairLeaseManager {
     /// - Succeeds immediately if `strategy_id` already owns the lease (allows adds/slices).
     /// - Rejects if another strategy in the same AB pair holds the lease.
     /// - Grants lease atomically when vacant.
-    #[allow(clippy::too_many_arguments)]
-    pub fn try_acquire(
-        &self,
-        acc_a: &str,
-        acc_b: &str,
-        strategy_id: &str,
-        kind: &str,
-        symbol: &str,
-        master_enabled: bool,
-        record_only: bool,
-    ) -> Result<PositionLease, String> {
-        if record_only {
+    pub fn try_acquire(&self, req: LeaseAcquireRequest<'_>) -> Result<PositionLease, String> {
+        if req.record_only {
             return Err("演练模式不申请持仓租约".to_string());
         }
-        if !master_enabled {
+        if !req.master_enabled {
             return Err("策略组总闸已关闭，暂停新开仓".to_string());
         }
-        let key = canonical_pair_key(acc_a, acc_b);
+        let key = canonical_pair_key(req.acc_a, req.acc_b);
         let mut map = lock_recover(&self.leases);
         if let Some(existing) = map.get_mut(&key) {
-            if existing.owner_strategy_id == strategy_id {
-                if !symbol.is_empty() {
-                    existing.symbol = symbol.to_string();
+            if existing.owner_strategy_id == req.strategy_id {
+                if !req.symbol.is_empty() {
+                    existing.symbol = req.symbol.to_string();
                 }
                 return Ok(existing.clone());
             }
@@ -215,9 +217,9 @@ impl PairLeaseManager {
             ));
         }
         let lease = PositionLease {
-            owner_strategy_id: strategy_id.to_string(),
-            owner_kind: kind.to_string(),
-            symbol: symbol.to_string(),
+            owner_strategy_id: req.strategy_id.to_string(),
+            owner_kind: req.kind.to_string(),
+            symbol: req.symbol.to_string(),
             acquired_at_ms: now_ms(),
         };
         map.insert(key, lease.clone());
@@ -851,22 +853,33 @@ mod tests {
     #[test]
     fn lease_manager_enforces_exclusivity_dry_run_and_release() {
         let mgr = PairLeaseManager::new();
+        let req = |acc_a, acc_b, strategy_id, kind, symbol, master_enabled, record_only| {
+            LeaseAcquireRequest {
+                acc_a,
+                acc_b,
+                strategy_id,
+                kind,
+                symbol,
+                master_enabled,
+                record_only,
+            }
+        };
         // Dry run cannot acquire
-        assert!(mgr.try_acquire("acc-a", "acc-b", "s1", "spread", "ETH", true, true).is_err());
+        assert!(mgr.try_acquire(req("acc-a", "acc-b", "s1", "spread", "ETH", true, true)).is_err());
         // Master OFF cannot acquire
-        assert!(mgr.try_acquire("acc-a", "acc-b", "s1", "spread", "ETH", false, false).is_err());
+        assert!(mgr.try_acquire(req("acc-a", "acc-b", "s1", "spread", "ETH", false, false)).is_err());
         // Live acquire succeeds
-        let lease = mgr.try_acquire("acc-a", "acc-b", "s1", "spread", "ETH", true, false).unwrap();
+        let lease = mgr.try_acquire(req("acc-a", "acc-b", "s1", "spread", "ETH", true, false)).unwrap();
         assert_eq!(lease.owner_strategy_id, "s1");
         // Re-entrant acquire for same owner succeeds
-        assert!(mgr.try_acquire("acc-b", "acc-a", "s1", "spread", "ETH", true, false).is_ok());
+        assert!(mgr.try_acquire(req("acc-b", "acc-a", "s1", "spread", "ETH", true, false)).is_ok());
         // Rival strategy in same AB pair is blocked
-        assert!(mgr.try_acquire("acc-a", "acc-b", "s2", "rotation", "SOL", true, false).is_err());
+        assert!(mgr.try_acquire(req("acc-a", "acc-b", "s2", "rotation", "SOL", true, false)).is_err());
         // Rival cannot release s1's lease
         assert!(!mgr.release("acc-a", "acc-b", "s2"));
         // Owner releases lease -> rival can now acquire
         assert!(mgr.release("acc-a", "acc-b", "s1"));
-        let lease2 = mgr.try_acquire("acc-a", "acc-b", "s2", "rotation", "SOL", true, false).unwrap();
+        let lease2 = mgr.try_acquire(req("acc-a", "acc-b", "s2", "rotation", "SOL", true, false)).unwrap();
         assert_eq!(lease2.owner_strategy_id, "s2");
     }
 }
