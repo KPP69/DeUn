@@ -11,6 +11,9 @@ import {
   type StrategyView,
 } from "../../lib/types";
 
+const PAIR_GRID =
+  "grid grid-cols-[48px_148px_184px_minmax(0,1fr)_112px_204px] items-center gap-x-4 px-4";
+
 function legLine(
   tag: "A 腿" | "B 腿",
   leg: LegRef,
@@ -21,18 +24,18 @@ function legLine(
   const acc = accounts.find((a) => a.id === leg.accountId);
   const feeText = fmtFeePair(acc?.makerFeePct, acc?.takerFeePct, true);
   return (
-    <div className="grid grid-cols-[36px_minmax(150px,auto)_auto] items-center gap-2 text-xs min-w-0">
-      <span className="text-ds-text-3 font-medium whitespace-nowrap">{tag}：</span>
-      <span className="truncate">
-        <span className={`font-semibold ${dim ? "text-ds-text-2" : "text-ds-text-1"}`}>
-          {names[leg.exchangeId] ?? leg.exchangeId}
-        </span>
-        <span className={`ml-1.5 ${dim ? "text-ds-text-3" : "text-ds-text-2"}`}>
-          {acc?.label ?? leg.accountId}
-        </span>
+    <div className="flex items-center gap-2 text-xs min-w-0">
+      <span className="text-ds-text-3 font-medium w-[30px] shrink-0 whitespace-nowrap">{tag}</span>
+      <span className={`font-semibold whitespace-nowrap ${dim ? "text-ds-text-2" : "text-ds-text-1"}`}>
+        {names[leg.exchangeId] ?? leg.exchangeId}
+      </span>
+      <span className={`truncate ${dim ? "text-ds-text-3" : "text-ds-text-2"}`}>
+        {acc?.label ?? leg.accountId}
       </span>
       {feeText && (
-        <span className="num text-ds-text-3 whitespace-nowrap">{feeText}</span>
+        <span className="num text-xs text-ds-text-3 whitespace-nowrap shrink-0">
+          {feeText}
+        </span>
       )}
     </div>
   );
@@ -295,129 +298,129 @@ export default function StrategyList({
             key={pair.id}
             className="rounded-ds-md border border-ds-line bg-ds-panel shadow-ds-card overflow-hidden"
           >
-            {/* Container Header */}
-            <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3 border-b border-ds-line bg-ds-bg-2/40">
-              <div className="flex items-center gap-3 min-w-0">
-                <Switch
-                  checked={pair.masterEnabled}
-                  disabled={isTogglingPair || isDeletingPair || !onTogglePair}
-                  label={pair.masterEnabled ? "关闭策略组总闸" : "开启策略组总闸"}
-                  onChange={(next) => {
-                    if (!onTogglePair) return;
-                    if (next) void onTogglePair(pair.id, true);
-                    else setPendingDisablePair(pair);
-                  }}
-                />
-                <Badge tone={hdr.tone}>{hdr.label}</Badge>
-                <div className="space-y-0.5 min-w-0">
-                  {legLine("A 腿", pair.legA, names, accounts, dimPair)}
-                  {legLine("B 腿", pair.legB, names, accounts, dimPair)}
-                </div>
-              </div>
-
-              <div className="flex items-center gap-4 shrink-0">
-                <div className="text-right text-xs leading-tight">
-                  <div className={`num font-medium ${dimPair ? "text-ds-text-3" : "text-ds-text-1"}`}>
-                    {enabledSubCount}/{totalSubCount} 运行
+            <div className="overflow-x-auto">
+              <div className="min-w-[992px]">
+                {/* Container Header (shares exact 6-column grid with sub-strategy rows) */}
+                <div className={`${PAIR_GRID} py-3 border-b border-ds-line bg-ds-bg-2/40`}>
+                  <div>
+                    <Switch
+                      checked={pair.masterEnabled}
+                      disabled={isTogglingPair || isDeletingPair || !onTogglePair}
+                      label={pair.masterEnabled ? "关闭策略组总闸" : "开启策略组总闸"}
+                      onChange={(next) => {
+                        if (!onTogglePair) return;
+                        if (next) void onTogglePair(pair.id, true);
+                        else setPendingDisablePair(pair);
+                      }}
+                    />
                   </div>
-                  <div className="num text-ds-text-3 mt-0.5">
-                    {pair.leaseSymbol
-                      ? `持仓 ${displaySymbol(pair.leaseSymbol)}`
-                      : pair.persistedActiveSymbol
-                        ? `残留 ${displaySymbol(pair.persistedActiveSymbol)}`
-                        : "空仓"}
+                  <div className="min-w-0">
+                    <Badge tone={hdr.tone}>{hdr.label}</Badge>
+                  </div>
+                  <div className="col-span-2 space-y-0.5 min-w-0">
+                    {legLine("A 腿", pair.legA, names, accounts, dimPair)}
+                    {legLine("B 腿", pair.legB, names, accounts, dimPair)}
+                  </div>
+                  <div className="text-left text-xs leading-tight min-w-0">
+                    <div className={`num font-medium ${dimPair ? "text-ds-text-3" : "text-ds-text-1"}`}>
+                      {enabledSubCount}/{totalSubCount} 运行
+                    </div>
+                    <div className="num text-ds-text-3 mt-0.5 truncate">
+                      {pair.leaseSymbol
+                        ? `持仓 ${displaySymbol(pair.leaseSymbol)}`
+                        : pair.persistedActiveSymbol
+                          ? `残留 ${displaySymbol(pair.persistedActiveSymbol)}`
+                          : "空仓"}
+                    </div>
+                  </div>
+                  <div className="flex items-center justify-end gap-1.5 whitespace-nowrap">
+                    <Button
+                      size="sm"
+                      variant="secondary"
+                      disabled={isDeletingPair || !onAddStrategy}
+                      onClick={() => onAddStrategy?.(pair)}
+                    >
+                      添加策略
+                    </Button>
+                    <Button
+                      size="sm"
+                      variant="secondary"
+                      loading={analyzingId === pair.id}
+                      disabled={!canAnalyzePair || !onAnalyzePair}
+                      onClick={() => onAnalyzePair?.(pair)}
+                    >
+                      信号数据
+                    </Button>
+                    <Button
+                      size="sm"
+                      variant="ghost-danger"
+                      disabled={isDeletingPair || !onDeletePair}
+                      onClick={() => setPendingDeletePair(pair)}
+                    >
+                      {isDeletingPair ? "删除中..." : "删除"}
+                    </Button>
                   </div>
                 </div>
-                <div className="flex items-center gap-1.5">
-                  <Button
-                    size="sm"
-                    variant="secondary"
-                    disabled={isDeletingPair || !onAddStrategy}
-                    onClick={() => onAddStrategy?.(pair)}
-                  >
-                    添加策略
-                  </Button>
-                  <Button
-                    size="sm"
-                    variant="secondary"
-                    loading={analyzingId === pair.id}
-                    disabled={!canAnalyzePair || !onAnalyzePair}
-                    onClick={() => onAnalyzePair?.(pair)}
-                  >
-                    信号数据
-                  </Button>
-                  <Button
-                    size="sm"
-                    variant="ghost-danger"
-                    disabled={isDeletingPair || !onDeletePair}
-                    onClick={() => setPendingDeletePair(pair)}
-                  >
-                    {isDeletingPair ? "删除中..." : "删除"}
-                  </Button>
-                </div>
-              </div>
-            </div>
 
-            {/* Child Strategies Table */}
-            {pair.strategies.length === 0 ? (
-              <div className="px-4 py-4 text-xs text-ds-text-3">
-                当前策略组暂无子策略，请点击右上角「添加策略」进行配置。
-              </div>
-            ) : (
-              <div className="overflow-x-auto">
-                <table className="w-full border-collapse text-left">
-                  <thead>
-                    <tr className="border-b border-ds-line/70 text-[11px] font-medium text-ds-text-3">
-                      <th className="py-2 pl-4 pr-2 w-[64px]">启用</th>
-                      <th className="py-2 px-2 w-[170px]">状态</th>
-                      <th className="py-2 px-2">策略与核心参数摘要</th>
-                      <th className="py-2 px-2 w-[110px]">执行</th>
-                      <th className="py-2 pl-2 pr-4 w-[132px] text-right">操作</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-ds-line/50">
-                    {pair.strategies.map((v) => {
-                      const hasLease = pair.leaseOwnerStrategyId === v.id;
-                      const pm = phaseMeta(v, pair.masterEnabled, hasLease);
-                      const isRotation = v.kind === "rotation";
-                      const isAuto = isRotation || v.mode === "auto";
-                      const rp = v.rotationParams;
-                      const poolSize = isRotation
-                        ? rp?.autoPoolSize ?? 200
-                        : v.params.autoPoolSize || 200;
-                      const marginUsd = isRotation
-                        ? rp?.marginPerLegUsd ?? 1000
-                        : v.params.marginPerLegUsd;
-                      const symbolLabel = isAuto
-                        ? v.activeSymbol
-                          ? displaySymbol(v.activeSymbol)
-                          : `${poolSize} 池`
-                        : displaySymbol(v.legA.symbol);
-                      const levText = isRotation ? "自动安全杠杆" : "自动双边最大";
-                      const ruleText = isRotation
-                        ? `净年化 ≥ ${rp?.minAprPct ?? 0}% · 走廊 ≥ ${rp?.minCorridorPct ?? 3}% · 防强平 ${rp?.protectLiqBufferPct ?? 1}%`
-                        : `上轨 ≥ ${v.params.autoMinUpperBps || 4} / 下轨 ≥ ${v.params.autoMinLowerBps || 4} bps · 持续 ${v.params.persistSec}s`;
-                      const fullParamText = `$${marginUsd}/腿 · ${levText} · ${ruleText}`;
-                      const isDeleting = deletingId === v.id || isDeletingPair;
-                      const dim = !pair.masterEnabled || !v.enabled;
+                {/* Child Strategies */}
+                {pair.strategies.length === 0 ? (
+                  <div className="px-4 py-3.5 text-xs text-ds-text-3">
+                    当前策略组暂无子策略，请点击右上角「添加策略」进行配置。
+                  </div>
+                ) : (
+                  <div>
+                    <div
+                      className={`${PAIR_GRID} py-2 border-b border-ds-line/70 bg-ds-bg-2/20 text-[11px] font-medium text-ds-text-3`}
+                    >
+                      <div>启用</div>
+                      <div>状态</div>
+                      <div>策略与标的</div>
+                      <div>核心参数</div>
+                      <div className="text-left">执行</div>
+                      <div className="text-right">操作</div>
+                    </div>
+                    <div className="divide-y divide-ds-line/50">
+                      {pair.strategies.map((v) => {
+                        const hasLease = pair.leaseOwnerStrategyId === v.id;
+                        const pm = phaseMeta(v, pair.masterEnabled, hasLease);
+                        const isRotation = v.kind === "rotation";
+                        const isAuto = isRotation || v.mode === "auto";
+                        const rp = v.rotationParams;
+                        const poolSize = isRotation
+                          ? rp?.autoPoolSize ?? 200
+                          : v.params.autoPoolSize || 200;
+                        const marginUsd = isRotation
+                          ? rp?.marginPerLegUsd ?? 1000
+                          : v.params.marginPerLegUsd;
+                        const symbolLabel = isAuto
+                          ? v.activeSymbol
+                            ? displaySymbol(v.activeSymbol)
+                            : `${poolSize} 池`
+                          : displaySymbol(v.legA.symbol);
+                        const levText = isRotation ? "自动安全杠杆" : "自动双边最大";
+                        const ruleText = isRotation
+                          ? `净年化 ≥ ${rp?.minAprPct ?? 0}% · 走廊 ≥ ${rp?.minCorridorPct ?? 3}% · 防强平 ${rp?.protectLiqBufferPct ?? 1}%`
+                          : `上轨 ≥ ${v.params.autoMinUpperBps || 4} / 下轨 ≥ ${v.params.autoMinLowerBps || 4} bps · 持续 ${v.params.persistSec}s`;
+                        const fullParamText = `$${marginUsd}/腿 · ${levText} · ${ruleText}`;
+                        const isDeleting = deletingId === v.id || isDeletingPair;
+                        const dim = !pair.masterEnabled || !v.enabled;
 
-                      return (
-                        <tr
-                          key={v.id}
-                          className={`transition-colors hover:bg-ds-hover/40 ${dim ? "opacity-70" : ""}`}
-                        >
-                          <td className="py-2.5 pl-4 pr-2 align-middle">
-                            <Switch
-                              checked={v.enabled}
-                              disabled={togglingId === v.id || isDeleting}
-                              label={v.enabled ? `停用策略 ${v.id}` : `启用策略 ${v.id}`}
-                              onChange={(next) => {
-                                if (next) void onToggle(v, true);
-                                else setPendingDisableSub({ sub: v, pair });
-                              }}
-                            />
-                          </td>
-                          <td className="py-2.5 px-2 align-middle">
+                        return (
+                          <div
+                            key={v.id}
+                            className={`${PAIR_GRID} py-2.5 transition-colors hover:bg-ds-hover/40 ${dim ? "opacity-70" : ""}`}
+                          >
+                            <div>
+                              <Switch
+                                checked={v.enabled}
+                                disabled={togglingId === v.id || isDeleting}
+                                label={v.enabled ? `停用策略 ${v.id}` : `启用策略 ${v.id}`}
+                                onChange={(next) => {
+                                  if (next) void onToggle(v, true);
+                                  else setPendingDisableSub({ sub: v, pair });
+                                }}
+                              />
+                            </div>
                             <div className="flex items-center gap-1.5 min-w-0">
                               <span className="shrink-0">
                                 <Badge tone={pm.tone}>{pm.label}</Badge>
@@ -425,7 +428,7 @@ export default function StrategyList({
                               {pm.sub && (
                                 <Tooltip content={pm.sub}>
                                   <span
-                                    className={`truncate text-xs ${
+                                    className={`truncate text-xs num ${
                                       pm.tone === "down"
                                         ? "text-ds-down"
                                         : pm.tone === "warn"
@@ -438,9 +441,7 @@ export default function StrategyList({
                                 </Tooltip>
                               )}
                             </div>
-                          </td>
-                          <td className="py-2.5 px-2 align-middle min-w-0">
-                            <div className="flex items-center gap-1.5 whitespace-nowrap">
+                            <div className="flex items-center gap-1.5 min-w-0 whitespace-nowrap">
                               <span
                                 className={`text-[13px] font-semibold ${
                                   dim ? "text-ds-text-2" : "text-ds-text-1"
@@ -457,34 +458,35 @@ export default function StrategyList({
                                 </Badge>
                               )}
                             </div>
-                            <Tooltip content={fullParamText}>
-                              <div className="truncate text-xs num text-ds-text-3 mt-0.5 max-w-[520px]">
-                                <span className={dim ? "text-ds-text-3" : "text-ds-text-2 font-medium"}>
-                                  ${marginUsd}/腿
-                                </span>
-                                <span className="mx-1">·</span>
-                                <span>{levText}</span>
-                                <span className="mx-1">·</span>
-                                <span>{ruleText}</span>
+                            <div className="min-w-0">
+                              <Tooltip content={fullParamText}>
+                                <div className="text-xs num text-ds-text-3 leading-snug min-w-0">
+                                  <div className="truncate">
+                                    <span className={dim ? "text-ds-text-3" : "text-ds-text-2 font-medium"}>
+                                      ${marginUsd}/腿
+                                    </span>
+                                    <span className="mx-1">·</span>
+                                    <span>{levText}</span>
+                                  </div>
+                                  <div className="truncate mt-0.5">{ruleText}</div>
+                                </div>
+                              </Tooltip>
+                            </div>
+                            <div className="text-left min-w-0">
+                              <div
+                                className={`num text-[13px] leading-tight ${
+                                  v.ordersPlaced > 0
+                                    ? `font-semibold ${dim ? "text-ds-text-2" : "text-ds-text-1"}`
+                                    : "text-ds-text-3"
+                                }`}
+                              >
+                                {v.ordersPlaced}
                               </div>
-                            </Tooltip>
-                          </td>
-                          <td className="py-2.5 px-2 align-middle">
-                            <div
-                              className={`num text-[13px] ${
-                                v.ordersPlaced > 0
-                                  ? `font-semibold ${dim ? "text-ds-text-2" : "text-ds-text-1"}`
-                                  : "text-ds-text-3"
-                              }`}
-                            >
-                              {v.ordersPlaced}
+                              <div className="num text-xs text-ds-text-3 mt-0.5 whitespace-nowrap">
+                                {fmtClock(v.lastEvalMs)}
+                              </div>
                             </div>
-                            <div className="num text-xs text-ds-text-3 whitespace-nowrap">
-                              {fmtClock(v.lastEvalMs)}
-                            </div>
-                          </td>
-                          <td className="py-2.5 pl-2 pr-4 align-middle text-right whitespace-nowrap">
-                            <span className="inline-flex items-center gap-1">
+                            <div className="flex items-center justify-end gap-1 whitespace-nowrap">
                               <Button
                                 size="sm"
                                 variant="ghost"
@@ -501,15 +503,15 @@ export default function StrategyList({
                               >
                                 {deletingId === v.id ? "删除中..." : "删除"}
                               </Button>
-                            </span>
-                          </td>
-                        </tr>
-                      );
-                    })}
-                  </tbody>
-                </table>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
               </div>
-            )}
+            </div>
           </div>
         );
       })}

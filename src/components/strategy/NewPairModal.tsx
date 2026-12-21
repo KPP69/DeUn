@@ -36,7 +36,7 @@ function LegAccountSelectCard({
   availUsd: number | null;
 }) {
   return (
-    <div className="rounded-ds-md border border-ds-line bg-ds-bg-2/40 p-3.5 space-y-2.5">
+    <div className="rounded-ds-md border border-ds-line bg-ds-bg-2/40 p-3.5 space-y-2.5 min-w-0">
       <div className="text-[13px] font-semibold text-ds-text-1">{title}</div>
       <div>
         <label className="block text-xs text-ds-text-2 mb-1">交易所</label>
@@ -51,15 +51,15 @@ function LegAccountSelectCard({
           placeholder={accounts.length === 0 ? "无可用账户" : "请选择账户"}
         />
       </div>
-      <div className="pt-2 border-t border-ds-line/70 flex items-center justify-between text-xs">
-        <span className="text-ds-text-3">
+      <div className="pt-2 border-t border-ds-line/70 flex items-center justify-between gap-2 text-xs min-w-0">
+        <span className="text-ds-text-3 truncate min-w-0">
           可用资金：
-          <span className="num text-ds-text-1 ml-1">
+          <span className="num text-ds-text-1 font-medium ml-1">
             {availUsd != null ? fmtUsd(availUsd) : "—"}
           </span>
         </span>
-        <span className="num text-ds-text-3">
-          {fmtFeePair(accObj?.makerFeePct, accObj?.takerFeePct)}
+        <span className="num text-ds-text-3 whitespace-nowrap shrink-0">
+          {fmtFeePair(accObj?.makerFeePct, accObj?.takerFeePct) || "—"}
         </span>
       </div>
     </div>
@@ -161,54 +161,60 @@ export function NewPairModal({
         if (!saving) onClose();
       }}
       title="新建策略（选择 AB 双腿）"
-      widthClass="max-w-2xl"
-    >
-      <div className="space-y-4">
-        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-          <LegAccountSelectCard
-            title="A 腿"
-            exchangeOptions={exchangeOptions}
-            ex={exA}
-            onExChange={(v) => {
-              setExA(v);
-              setAccA("");
-            }}
-            accounts={accountsA}
-            acc={accA}
-            onAccChange={setAccA}
-            accObj={accAObj}
-            availUsd={availA}
-          />
-          <LegAccountSelectCard
-            title="B 腿"
-            exchangeOptions={exchangeOptions}
-            ex={exB}
-            onExChange={(v) => {
-              setExB(v);
-              setAccB("");
-            }}
-            accounts={accountsB}
-            acc={accB}
-            onAccChange={setAccB}
-            accObj={accBObj}
-            availUsd={availB}
-          />
-        </div>
-
-        {error && (
-          <div className="rounded-ds-sm border border-ds-down/40 bg-ds-panel-2 px-3 py-2 text-xs text-ds-down">
-            {error}
+      widthClass="w-[640px]"
+      footer={
+        <div className="w-full flex items-center justify-between gap-3">
+          <div className="min-w-0 truncate text-xs text-ds-down" role={error ? "alert" : undefined}>
+            {error ?? ""}
           </div>
-        )}
-
-        <div className="flex items-center justify-end gap-2 pt-1">
-          <Button variant="secondary" onClick={onClose} disabled={saving}>
-            取消
-          </Button>
-          <Button onClick={() => void handleSubmit()} loading={saving}>
-            确认
-          </Button>
+          <div className="flex items-center gap-2 shrink-0">
+            <Button variant="secondary" onClick={onClose} disabled={saving}>
+              取消
+            </Button>
+            <Button onClick={() => void handleSubmit()} loading={saving}>
+              确认
+            </Button>
+          </div>
         </div>
+      }
+    >
+      <div className="grid grid-cols-2 gap-3.5">
+        <LegAccountSelectCard
+          title="A 腿"
+          exchangeOptions={exchangeOptions}
+          ex={exA}
+          onExChange={(v) => {
+            setExA(v);
+            setAccA("");
+            setError(null);
+          }}
+          accounts={accountsA}
+          acc={accA}
+          onAccChange={(v) => {
+            setAccA(v);
+            setError(null);
+          }}
+          accObj={accAObj}
+          availUsd={availA}
+        />
+        <LegAccountSelectCard
+          title="B 腿"
+          exchangeOptions={exchangeOptions}
+          ex={exB}
+          onExChange={(v) => {
+            setExB(v);
+            setAccB("");
+            setError(null);
+          }}
+          accounts={accountsB}
+          acc={accB}
+          onAccChange={(v) => {
+            setAccB(v);
+            setError(null);
+          }}
+          accObj={accBObj}
+          availUsd={availB}
+        />
       </div>
     </Modal>
   );
