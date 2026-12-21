@@ -1149,16 +1149,6 @@ pub async fn tick_rotation_strategy(
                     return;
                 }
             };
-            let owner = format!("strategy:{}", inst.id);
-            deps.exec.streams.replace_wanted_for(
-                &owner,
-                vec![
-                    (inst.leg_a.exchange_id.clone(), sym_a.clone()),
-                    (inst.leg_b.exchange_id.clone(), sym_b.clone()),
-                ],
-            );
-            let (step_a, step_b) = leg_step_sizes(deps, inst, &sym_a, &sym_b);
-
             // Live signal refresh for current APR, migration payback detection, and basis ring feed.
             // Pin the active held symbol so pool_limit truncation never drops it.
             let report = analyze_rotation_signals_with_pin(&RotationSignalCtx {
@@ -1173,6 +1163,24 @@ pub async fn tick_rotation_strategy(
                 now_ms: ts,
                 pin_symbol: state.active_symbol.as_deref(),
             });
+            // Keep competing pool symbols subscribed alongside the active pair so
+            // `migration_switch` / `has_better_candidate` retain live L2 depth during Holding.
+            let owner = format!("strategy:{}", inst.id);
+            let mut wanted_keys = idle_wanted_stream_keys(
+                &report.rows,
+                &inst.leg_a.exchange_id,
+                &inst.leg_b.exchange_id,
+            );
+            let active_a = (inst.leg_a.exchange_id.clone(), sym_a.clone());
+            if !wanted_keys.contains(&active_a) {
+                wanted_keys.push(active_a);
+            }
+            let active_b = (inst.leg_b.exchange_id.clone(), sym_b.clone());
+            if !wanted_keys.contains(&active_b) {
+                wanted_keys.push(active_b);
+            }
+            deps.exec.streams.replace_wanted_for(&owner, wanted_keys);
+            let (step_a, step_b) = leg_step_sizes(deps, inst, &sym_a, &sym_b);
             let cur_row = report
                 .rows
                 .iter()
@@ -3848,8 +3856,21 @@ fn compute_effective_settled_funding_usd(ctx: &SettledFundingCtx<'_>) -> Option<
     if let Some(ledger) = state.ledger_funding_usd.filter(|v| v.is_finite()) {
         return Some(ledger + unpaid_pay_liability);
     }
-    // Fail-closed: before or past the first settlement boundary, never credit optimistic
-    // linear accrual when REST ledger reconciliation has not yet succeeded.
+    // Once a UTC hour boundary + post-hour delay has elapsed while REST ledger
+    // reconciliation is still absent/unsupported, fall back gracefully to `accrued_funding_usd`
+    // (still subtracting any unsettled >1h paying-leg liability) rather than blinding exits forever.
+    let crossed_settlement = state.opened_at_ms.is_some_and(|opened| {
+        ts.div_euclid(3_600_000) > opened.div_euclid(3_600_000)
+            && ts.rem_euclid(3_600_000) >= FUNDING_RECONCILE_POST_HOUR_DELAY_MS
+    });
+    if crossed_settlement {
+        return if unpaid_pay_liability < 0.0 && state.accrued_funding_usd.is_finite() {
+            Some(state.accrued_funding_usd + unpaid_pay_liability)
+        } else {
+            None
+        };
+    }
+    // Fail-closed before the first settlement boundary: never credit optimistic linear accrual.
     if state.opened_at_ms.is_some() {
         return Some(unpaid_pay_liability.min(0.0));
     }
@@ -4036,8 +4057,9 @@ fn check_conservative_spread_gate(
     let adverse_basis = best.basis_bps.map(|b| (-b).max(0.0)).unwrap_or(0.0);
     let tail_depth = (best.stress_cost_bps - c_eff).max(0.0);
     let sigma_basis = (adverse_basis + 0.35 * tail_depth).clamp(1.0, 150.0);
-    let stress_clamped = if best.stress_cost_bps.is_finite() {
-        best.stress_cost_bps.clamp(0.0, 150.0)
+    let stress_depth = (best.stress_cost_bps - best.round_trip_fee_bps).max(0.0);
+    let stress_clamped = if stress_depth.is_finite() {
+        stress_depth.clamp(0.0, 150.0)
     } else {
         0.0
     };
@@ -6697,5 +6719,59 @@ mod tests {
                 && keys.contains(&("arcus".into(), "SURGE-USD".into())),
             "surging Tier-3 symbol must grab WS book slot via prior exploration, keys={keys:?}"
         );
+    }
+
+    #[test]
+    fn settled_funding_fails_closed_pre_boundary_and_falls_back_post_boundary() {
+        let hour = 3_600_000i64;
+        let opened = 10 * hour + 15 * 60_000; // 10:15 UTC
+        let catalog = crate::market::catalog::MarketCatalog::new(crate::bus::EventBus::new(16));
+        let inst = crate::strategy::testkit::pair_env(opened, crate::strategy::testkit::input()).instance;
+        let mut state = RotationState {
+            phase: RotationPhase::Holding,
+            direction: Some(DirectionChoice::LongAShortB),
+            opened_at_ms: Some(opened),
+            accrued_funding_usd: 2.5,
+            ledger_funding_usd: None,
+            ..Default::default()
+        };
+        let row = sample_signal_row("BTC", "longAShortB", true, 5.0, 2.0);
+        // Before first UTC hour boundary: fails closed to Some(0.0) so phantom linear accrual cannot trigger TP.
+        let pre = compute_effective_settled_funding_usd(&SettledFundingCtx {
+            state: &state,
+            inst: &inst,
+            catalog: &catalog,
+            sym_a: "BTC",
+            sym_b: "BTC-USD",
+            cur_row: Some(&row),
+            notional_usd: 1_000.0,
+            ts: 10 * hour + 45 * 60_000,
+        });
+        assert_eq!(pre, Some(0.0));
+        // After crossing 11:00:30 with no REST ledger (e.g. Lighter/Arcus/Ondo): returns None so HoldingTick falls back to accrued_funding_usd.
+        let post = compute_effective_settled_funding_usd(&SettledFundingCtx {
+            state: &state,
+            inst: &inst,
+            catalog: &catalog,
+            sym_a: "BTC",
+            sym_b: "BTC-USD",
+            cur_row: Some(&row),
+            notional_usd: 1_000.0,
+            ts: 11 * hour + 30_000,
+        });
+        assert_eq!(post, None);
+        // With REST ledger present, always returns exact ledger value.
+        state.ledger_funding_usd = Some(1.75);
+        let ledger = compute_effective_settled_funding_usd(&SettledFundingCtx {
+            state: &state,
+            inst: &inst,
+            catalog: &catalog,
+            sym_a: "BTC",
+            sym_b: "BTC-USD",
+            cur_row: Some(&row),
+            notional_usd: 1_000.0,
+            ts: 11 * hour + 30_000,
+        });
+        assert_eq!(ledger, Some(1.75));
     }
 }

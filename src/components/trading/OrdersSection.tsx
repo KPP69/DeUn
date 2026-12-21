@@ -126,9 +126,11 @@ export default function OrdersSection({
                 {pendingCancel.side === "buy" ? "买入" : "卖出"} {fmtQty(pendingCancel.quantity)}
                 {pendingCancel.price != null ? ` @ ${fmtPrice(pendingCancel.price)}` : ""}
               </div>
-              {pendingCancel.origin.startsWith("strategy:") && (
+              {(pendingCancel.origin.startsWith("strategy:") ||
+                pendingCancel.origin.startsWith("protect:") ||
+                pendingCancel.origin.startsWith("rescue:")) && (
                 <div className="text-ds-warn text-xs">
-                  这笔单由{originLabel(pendingCancel.origin)}挂出，撤单会影响策略的持仓判断。
+                  这笔单由{originLabel(pendingCancel.origin)}挂出，撤单会影响策略或持仓保护。
                 </div>
               )}
             </div>

@@ -522,10 +522,7 @@ impl RealtimeEngine {
 
     /// True when at least one owner currently pins `key`.
     pub fn is_wanted(&self, key: &StreamKey) -> bool {
-        self.registry
-            .lock()
-            .map(|r| r.is_wanted(key))
-            .unwrap_or(false)
+        crate::core::util::lock_recover(&self.registry).is_wanted(key)
     }
 
     /// True when `owner` currently pins `key`.
@@ -871,11 +868,8 @@ impl RealtimeEngine {
 
         let mut backoff = WsBackoff::new();
         loop {
-            let has_demand = self
-                .registry
-                .lock()
-                .map(|r| r.has_any_wanted_for(&exchange_id))
-                .unwrap_or(false);
+            let has_demand = crate::core::util::lock_recover(&self.registry)
+                .has_any_wanted_for(&exchange_id);
             if !has_demand {
                 return;
             }
@@ -889,11 +883,8 @@ impl RealtimeEngine {
                     self.clear_exchange_state(&exchange_id);
                     crate::core::util::lock_recover(&self.dropped_exchanges)
                         .insert(exchange_id.clone());
-                    let has_demand = self
-                        .registry
-                        .lock()
-                        .map(|r| r.has_any_wanted_for(&exchange_id))
-                        .unwrap_or(false);
+                    let has_demand = crate::core::util::lock_recover(&self.registry)
+                        .has_any_wanted_for(&exchange_id);
                     if !has_demand {
                         return;
                     }
@@ -973,11 +964,24 @@ impl RealtimeEngine {
             catalog: &'a MarketCatalog,
             req_id: u64,
             subscribed: HashSet<String>,
-            pending_lighter: HashSet<String>,
+            pending_lighter: std::collections::VecDeque<String>,
+            pending_lighter_set: HashSet<String>,
             lighter_id_to_sym: HashMap<u64, String>,
             lighter_sym_to_id: HashMap<String, u64>,
         }
         impl<'a> MuxSubCtx<'a> {
+            fn enqueue_pending_lighter(&mut self, sym: &str) {
+                if self.pending_lighter_set.insert(sym.to_string()) {
+                    self.pending_lighter.push_back(sym.to_string());
+                }
+            }
+
+            fn remove_pending_lighter(&mut self, sym: &str) {
+                if self.pending_lighter_set.remove(sym) {
+                    self.pending_lighter.retain(|s| s != sym);
+                }
+            }
+
             fn build_sub(&mut self, sym: &str) -> Option<String> {
                 let market_id = if self.kind == StreamKind::Lighter {
                     let mid = self
@@ -987,9 +991,9 @@ impl RealtimeEngine {
                     if let Some(id) = mid {
                         self.lighter_id_to_sym.insert(id, sym.to_string());
                         self.lighter_sym_to_id.insert(sym.to_string(), id);
-                        self.pending_lighter.remove(sym);
+                        self.remove_pending_lighter(sym);
                     } else {
-                        self.pending_lighter.insert(sym.to_string());
+                        self.enqueue_pending_lighter(sym);
                         return None;
                     }
                     mid
@@ -1028,7 +1032,8 @@ impl RealtimeEngine {
             catalog: &self.catalog,
             req_id: 1,
             subscribed: HashSet::new(),
-            pending_lighter: HashSet::new(),
+            pending_lighter: std::collections::VecDeque::new(),
+            pending_lighter_set: HashSet::new(),
             lighter_id_to_sym: HashMap::new(),
             lighter_sym_to_id: HashMap::new(),
         };
@@ -1044,11 +1049,10 @@ impl RealtimeEngine {
         }
 
         // Snapshot current wanted symbols for this exchange and subscribe all of them.
-        let initial_syms: Vec<String> = self
-            .registry
-            .lock()
-            .map(|r| r.wanted_symbols_for(exchange_id).into_iter().collect())
-            .unwrap_or_default();
+        let initial_syms: Vec<String> = crate::core::util::lock_recover(&self.registry)
+            .wanted_symbols_for(exchange_id)
+            .into_iter()
+            .collect();
         if initial_syms.is_empty() {
             return Ok(());
         }
@@ -1102,8 +1106,20 @@ impl RealtimeEngine {
                     }
                 }
                 _ = pending_tick.tick(), if !sub_ctx.pending_lighter.is_empty() => {
-                    let retries: Vec<String> = sub_ctx.pending_lighter.iter().take(5).cloned().collect();
+                    // Round-robin FIFO retry so unresolvable symbols can never starve valid symbols.
+                    let batch = sub_ctx.pending_lighter.len().min(5);
+                    let mut retries = Vec::with_capacity(batch);
+                    for _ in 0..batch {
+                        if let Some(sym) = sub_ctx.pending_lighter.pop_front() {
+                            sub_ctx.pending_lighter_set.remove(&sym);
+                            retries.push(sym);
+                        }
+                    }
                     for sym in retries {
+                        let key = (exchange_id.to_string(), sym.clone());
+                        if !self.is_wanted(&key) {
+                            continue;
+                        }
                         sub_ctx.try_subscribe(&mut write, &sym, "补订阅发送失败").await?;
                     }
                 }
@@ -1123,11 +1139,12 @@ impl RealtimeEngine {
                                     tokio::time::sleep(min_gap - elapsed).await;
                                 }
                             }
-                            sub_ctx.try_subscribe(&mut write, &sym, "动态订阅发送失败").await?;
-                            last_dynamic_sub_at = Some(std::time::Instant::now());
+                            if sub_ctx.try_subscribe(&mut write, &sym, "动态订阅发送失败").await? {
+                                last_dynamic_sub_at = Some(std::time::Instant::now());
+                            }
                         }
                         MuxCmd::Unsubscribe(sym) => {
-                            sub_ctx.pending_lighter.remove(&sym);
+                            sub_ctx.remove_pending_lighter(&sym);
                             books.remove(&sym);
                             if sub_ctx.subscribed.remove(&sym) {
                                 let mid = sub_ctx.lighter_sym_to_id.remove(&sym);
@@ -1327,10 +1344,19 @@ impl RealtimeEngine {
         let has_both_sides = !book.bids.is_empty() && !book.asks.is_empty();
         if has_both_sides {
             let book_ts = book.ts;
-            let was_unprimed = crate::core::util::write_recover(&self.last_update)
-                .insert(key.clone(), book_ts)
-                .is_none();
+            // Publish to EventBus BEFORE marking `last_update` so any waiter unblocked by
+            // `last_update_at(key).is_some()` or `first_frame_notify` always sees the book.
             self.bus.publish(AppEvent::Book(book));
+            let was_unprimed = {
+                let mut lu = crate::core::util::write_recover(&self.last_update);
+                if let Some(slot) = lu.get_mut(key) {
+                    *slot = book_ts;
+                    false
+                } else {
+                    lu.insert(key.clone(), book_ts);
+                    true
+                }
+            };
             if was_unprimed {
                 self.first_frame_notify.notify_waiters();
             }

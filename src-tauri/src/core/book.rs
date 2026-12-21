@@ -94,8 +94,11 @@ impl Side {
             }
         }
 
-        // Fast path: top level not deleted and no crossing deletion needed.
-        if !deleted_any || !mutated_existing {
+        // Fast path: only valid when no deletions occurred in this batch.
+        // An intra-batch add-then-delete leaves `deleted_any = true` even if
+        // the original top level was untouched, so deletions must resolve final
+        // per-price quantities in O(L + U).
+        if !deleted_any {
             return match (self.levels.first().map(|&(p, _)| p), best_update) {
                 (Some(cur), Some(upd)) => Some(if is_better(upd, cur) { upd } else { cur }),
                 (Some(cur), None) => Some(cur),
@@ -104,39 +107,26 @@ impl Side {
             };
         }
 
-        // Slow path: current top level was deleted; scan for first surviving existing level.
-        let mut best_existing: Option<f64> = None;
-        for &(px, _) in &self.levels {
-            let mut last_qty: Option<f64> = None;
-            for &(upx, uqty) in updates {
-                if !upx.is_finite() || upx <= 0.0 || !uqty.is_finite() || uqty < 0.0 {
-                    continue;
-                }
-                if upx.to_bits() == px.to_bits() {
-                    last_qty = Some(uqty);
-                }
-            }
-            if last_qty != Some(0.0) {
-                best_existing = Some(px);
-                break;
-            }
-        }
-        // Recompute best added/positive update properly (handling delete-then-readd or add-then-delete).
-        let mut best_pos_update: Option<f64> = None;
+        // Slow path (O(L + U)): record the final valid quantity for each updated price.
+        let mut final_qty: std::collections::HashMap<u64, (f64, f64)> =
+            std::collections::HashMap::with_capacity(updates.len());
         for &(upx, uqty) in updates {
             if !upx.is_finite() || upx <= 0.0 || !uqty.is_finite() || uqty < 0.0 {
                 continue;
             }
-            let mut final_qty = uqty;
-            for &(upx2, uqty2) in updates {
-                if !upx2.is_finite() || upx2 <= 0.0 || !uqty2.is_finite() || uqty2 < 0.0 {
-                    continue;
-                }
-                if upx2.to_bits() == upx.to_bits() {
-                    final_qty = uqty2;
-                }
-            }
-            if final_qty > 0.0 && best_pos_update.is_none_or(|b| is_better(upx, b)) {
+            final_qty.insert(upx.to_bits(), (upx, uqty));
+        }
+        let best_existing = if mutated_existing {
+            self.levels
+                .iter()
+                .find(|&&(px, _)| final_qty.get(&px.to_bits()).is_none_or(|&(_, q)| q > 0.0))
+                .map(|&(px, _)| px)
+        } else {
+            self.levels.first().map(|&(px, _)| px)
+        };
+        let mut best_pos_update: Option<f64> = None;
+        for &(upx, uqty) in final_qty.values() {
+            if uqty > 0.0 && best_pos_update.is_none_or(|b| is_better(upx, b)) {
                 best_pos_update = Some(upx);
             }
         }
@@ -903,5 +893,58 @@ mod prop_tests {
             prop_assert_eq!(snap.asks[0].0, ask);
             prop_assert!(st.apply_delta(&[], &[], Some(nonce), Some(nonce + 1)).is_ok());
         }
+
+        #[test]
+        fn prop_intra_batch_add_then_delete_never_triggers_false_crossed(
+            base_bid in 100.0f64..1000.0,
+            spread in 1.0f64..5.0,
+            offset in 0.0f64..10.0,
+            nonce in 1u64..100_000,
+        ) {
+            let mut st = BookState::new();
+            let ask = base_bid + spread;
+            prop_assert!(st
+                .apply_snapshot_with_nonce(Some(nonce), &[(base_bid, 2.0)], &[(ask, 2.0)])
+                .is_ok());
+            // Temporarily cross bid above ask, then delete it inside the SAME delta batch.
+            let cross_bid = ask + offset;
+            let res = st.apply_delta(
+                &[(cross_bid, 1.0), (cross_bid, 0.0)],
+                &[],
+                Some(nonce),
+                Some(nonce + 1),
+            );
+            prop_assert!(res.is_ok(), "intra-batch add-then-delete must not trigger Crossed: {res:?}");
+            let out = st.to_book("li", "BTC", 10, 0);
+            prop_assert_eq!(out.bids.len(), 1);
+            prop_assert_eq!(out.bids[0].0, base_bid);
+            prop_assert_eq!(out.asks[0].0, ask);
+        }
+    }
+
+    #[test]
+    fn slow_path_candidate_best_matches_naive_reference_with_deletes_and_adds() {
+        let mut st = BookState::new();
+        let bids: Vec<(f64, f64)> = (1..=200).map(|i| (1000.0 - i as f64, 1.0)).collect();
+        let asks: Vec<(f64, f64)> = (1..=200).map(|i| (1000.0 + i as f64, 1.0)).collect();
+        st.apply_snapshot_with_nonce(Some(1), &bids, &asks).expect("snap");
+        // Delete top 3 bids, insert a higher non-crossing bid (999.5), update an ask to 0.0,
+        // and add+delete a temporarily crossing bid (1005.0) in the same batch.
+        let bid_updates = vec![
+            (999.0, 0.0),
+            (998.0, 0.0),
+            (997.0, 0.0),
+            (1005.0, 1.0),
+            (1005.0, 0.0),
+            (999.5, 3.0),
+        ];
+        let ask_updates = vec![(1001.0, 0.0), (1000.5, 2.0)];
+        assert!(st.apply_delta(&bid_updates, &ask_updates, Some(1), Some(2)).is_ok());
+        let out = st.to_book("li", "BTC", 5, 0);
+        assert_eq!(out.bids[0].0, 999.5);
+        assert_eq!(out.bids[0].1, 3.0);
+        assert_eq!(out.bids[1].0, 996.0);
+        assert_eq!(out.asks[0].0, 1000.5);
+        assert_eq!(out.asks[1].0, 1002.0);
     }
 }

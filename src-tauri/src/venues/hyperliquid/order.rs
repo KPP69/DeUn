@@ -517,7 +517,9 @@ impl HyperliquidAdapter {
         if let Some(o) = v["order"]["order"].as_object() {
             let oid = o["oid"].as_u64().unwrap_or(0);
             let ts = o["timestamp"].as_i64().unwrap_or(0);
-            if oid != 0 && ts > 0 {
+            let orig_sz = o["origSz"].as_str().and_then(|s| s.parse::<f64>().ok()).unwrap_or(0.0);
+            let rem_sz = o["sz"].as_str().and_then(|s| s.parse::<f64>().ok()).unwrap_or(orig_sz);
+            if oid != 0 && ts > 0 && orig_sz > rem_sz + 1e-12 {
                 fills_avg = self.fills_avg(oid, ts).await;
             }
         }
@@ -822,13 +824,13 @@ impl ExchangeAdapter for HyperliquidAdapter {
             let io_val = self.post_info(body_io).await?;
             let mut merged = Vec::new();
             let mut seen = std::collections::HashSet::new();
-            if let Ok(orders) = parse_open_orders(&io_val, &self.id, &self.account_id) {
-                for o in orders {
-                    if super::account_ws::coin_matches_dex(&o.symbol, dex)
-                        && seen.insert(o.order_id.clone())
-                    {
-                        merged.push(o);
-                    }
+            let orders = parse_open_orders(&io_val, &self.id, &self.account_id)
+                .map_err(VenueError::transport)?;
+            for o in orders {
+                if super::account_ws::coin_matches_dex(&o.symbol, dex)
+                    && seen.insert(o.order_id.clone())
+                {
+                    merged.push(o);
                 }
             }
             return Ok(merged);
@@ -842,30 +844,29 @@ impl ExchangeAdapter for HyperliquidAdapter {
         });
         let (res_io, res_main) = tokio::join!(self.post_info(body_io), self.post_info(body_main));
         let io_val = res_io?;
+        let main_val = res_main?;
         let mut merged = Vec::new();
         let mut seen = std::collections::HashSet::new();
-        if let Ok(orders) = parse_open_orders(&io_val, &self.id, &self.account_id) {
-            for o in orders {
-                if seen.insert(o.order_id.clone()) {
-                    merged.push(o);
-                }
+        for o in parse_open_orders(&io_val, &self.id, &self.account_id)
+            .map_err(VenueError::transport)?
+        {
+            if seen.insert(o.order_id.clone()) {
+                merged.push(o);
             }
         }
-        if let Ok(main_val) = res_main {
-            if let Ok(orders) = parse_open_orders(&main_val, &self.id, &self.account_id) {
-                let (foreign_oids, foreign_cloids) =
-                    super::account_ws::foreign_order_keys(&self.orders, &self.account_id);
-                for o in orders {
-                    if foreign_oids.contains(&o.order_id)
-                        || (!o.client_order_id.is_empty()
-                            && foreign_cloids.contains(&o.client_order_id))
-                    {
-                        continue;
-                    }
-                    if seen.insert(o.order_id.clone()) {
-                        merged.push(o);
-                    }
-                }
+        let main_orders = parse_open_orders(&main_val, &self.id, &self.account_id)
+            .map_err(VenueError::transport)?;
+        let (foreign_oids, foreign_cloids) =
+            super::account_ws::foreign_order_keys(&self.orders, &self.account_id);
+        for o in main_orders {
+            if foreign_oids.contains(&o.order_id)
+                || (!o.client_order_id.is_empty()
+                    && foreign_cloids.contains(&o.client_order_id))
+            {
+                continue;
+            }
+            if seen.insert(o.order_id.clone()) {
+                merged.push(o);
             }
         }
         Ok(merged)
@@ -1007,7 +1008,7 @@ impl ExchangeAdapter for HyperliquidAdapter {
                 None
             },
             reduce_only: req.reduce_only,
-            is_position_tpsl: false,
+            is_position_tpsl: req.trigger_px.is_some(),
         })
     }
 
@@ -1199,14 +1200,39 @@ impl ExchangeAdapter for HyperliquidAdapter {
         symbol: &str,
         since_ms: i64,
     ) -> VenueResult<Vec<crate::core::types::FundingPayment>> {
-        let clamped_since = since_ms.max(0);
-        let body = serde_json::json!({
-            "type": "userFunding",
-            "user": self.address,
-            "startTime": clamped_since,
-        });
-        let v = self.post_info(body).await?;
-        Ok(parse_hl_user_funding(&v, symbol, clamped_since))
+        const PAGE_LIMIT: usize = 500;
+        const MAX_PAGES: usize = 10;
+        let mut cursor_start = since_ms.max(0);
+        let mut seen = std::collections::HashSet::new();
+        let mut out = Vec::new();
+        for _ in 0..MAX_PAGES {
+            let body = serde_json::json!({
+                "type": "userFunding",
+                "user": self.address,
+                "startTime": cursor_start,
+            });
+            let v = self.post_info(body).await?;
+            let Some(arr) = v.as_array() else {
+                break;
+            };
+            let max_ts = arr
+                .iter()
+                .filter_map(|e| e["time"].as_i64())
+                .max();
+            for p in parse_hl_user_funding(&v, symbol, cursor_start) {
+                if seen.insert((p.ts_ms, p.symbol.clone(), p.amount_usd.to_bits())) {
+                    out.push(p);
+                }
+            }
+            if arr.len() < PAGE_LIMIT {
+                break;
+            }
+            let Some(mt) = max_ts.filter(|&t| t >= cursor_start) else {
+                break;
+            };
+            cursor_start = mt.saturating_add(1);
+        }
+        Ok(out)
     }
 }
 

@@ -14,8 +14,7 @@ use crate::strategy::guard::{
 pub(crate) use crate::strategy::rescue::close_rescue_amounts;
 use crate::strategy::rescue::{self, ExposureAnomaly, PairSettlementPlan};
 use crate::strategy::round_tracker::{
-    fmt_num, record_round_close, record_round_close_leg, record_round_external_flat,
-    record_round_open, ClosedLeg,
+    fmt_num, record_round_close, record_round_close_leg, record_round_open, ClosedLeg,
 };
 use crate::strategy::runtime::{
     clear_skip, invalidate_strategy_cache, log,
@@ -289,51 +288,15 @@ pub(crate) async fn execute(
             && fresh_unresolved(&deps.exec, &inst.id, now).is_none()
             && !deps.exec.orders.has_any_unresolved_for_origin(&origin)
         {
-            let open_entry_px = deps
-                .open_rounds
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .get(&inst.id)
-                .map(|r| (r.entry_px_a, r.entry_px_b));
-            if let Some((entry_a, entry_b)) = open_entry_px {
-                let mut px_a = rescue::fallback_px_for(
-                    &deps.exec,
-                    Some(&live_a),
-                    &inst.leg_a.exchange_id,
-                    &inst.leg_a.symbol,
-                );
-                let mut px_b = rescue::fallback_px_for(
-                    &deps.exec,
-                    Some(&live_b),
-                    &inst.leg_b.exchange_id,
-                    &inst.leg_b.symbol,
-                );
-                if px_a <= 0.0 || px_b <= 0.0 {
-                    tracing::warn!(
-                        strategy_id = %inst.id,
-                        "[spread] manual-mode flat with open_rounds entry but missing live exit prices (px_a={px_a}, px_b={px_b}); falling back to entry prices to close round cleanly"
-                    );
-                    if px_a <= 0.0 {
-                        px_a = entry_a;
-                    }
-                    if px_b <= 0.0 {
-                        px_b = entry_b;
-                    }
-                }
-                record_round_external_flat(
-                    deps,
-                    inst,
-                    &crate::strategy::round_tracker::RoundCloseInput {
-                        closed_qty: None,
-                        exit_px_a: px_a,
-                        exit_px_b: px_b,
-                        close_reason: "external_flat",
-                        now,
-                        pre_live_a: Some(&live_a),
-                        pre_live_b: Some(&live_b),
-                    },
-                );
-            }
+            crate::strategy::round_tracker::close_open_round_if_external_flat(
+                deps,
+                inst,
+                &live_a,
+                &live_b,
+                "external_flat",
+                now,
+                "spread",
+            );
         }
         if let Some(rem_ms) = deps
             .spread_guard
@@ -718,6 +681,7 @@ pub(crate) async fn execute(
     let mut reconcile_px_b: Option<f64> = None;
     let mut reconcile_post_net: Option<(f64, f64)> = None;
     let mut reconcile_snapshot_ok = true;
+    let mut reconcile_recovered = true;
     match rescue::plan_pair_settlement(&ra, &rb, is_closing, ia.quantity, ib.quantity) {
         PairSettlementPlan::CancelThenReconcile { .. } => {
             let st_a = ra.as_ref().map(|i| i.status.label_zh()).unwrap_or("错误");
@@ -751,6 +715,7 @@ pub(crate) async fn execute(
             triggered_rescue = outcome.triggered_rescue;
             reconcile_heavy_leg_reduced = outcome.heavy_leg_reduced;
             reconcile_snapshot_ok = outcome.snapshot_ok;
+            reconcile_recovered = outcome.recovered;
             if outcome.snapshot_ok {
                 let delta_a = directional_fill_delta(&ia.side, net, outcome.post_net_a);
                 let delta_b = directional_fill_delta(&ib.side, net_b, outcome.post_net_b);
@@ -868,6 +833,66 @@ pub(crate) async fn execute(
             }
         }
         PairSettlementPlan::Aligned => {}
+    }
+    if !reconcile_snapshot_ok || !reconcile_recovered {
+        // Preserve Step 5 manual-close `last_error` and failure counters when immediate
+        // reconciliation did not fully recover or snapshot was incomplete.
+        if is_closing && reconcile_snapshot_ok && !reconcile_recovered {
+            if matched > 0.0 {
+                let px_a = blend_px(&ra, reconcile_px_a, triggered_rescue, false, ia.price, fill_a, rescue_fill_a);
+                let px_b = blend_px(&rb, reconcile_px_b, triggered_rescue, false, ib.price, fill_b, rescue_fill_b);
+                record_round_close(
+                    deps,
+                    inst,
+                    &crate::strategy::round_tracker::RoundCloseInput {
+                        closed_qty: Some(matched),
+                        exit_px_a: px_a,
+                        exit_px_b: px_b,
+                        close_reason: "signal_close",
+                        now,
+                        pre_live_a: Some(&live_a),
+                        pre_live_b: Some(&live_b),
+                    },
+                );
+            }
+            let rem_a = (eff_fill_a - matched).max(0.0);
+            let rem_b = (eff_fill_b - matched).max(0.0);
+            if rem_a > 1e-9 {
+                let px_a = blend_px(&ra, reconcile_px_a, triggered_rescue, false, ia.price, fill_a, rescue_fill_a);
+                record_round_close_leg(
+                    deps,
+                    inst,
+                    &crate::strategy::round_tracker::RoundCloseInput {
+                        closed_qty: Some(rem_a),
+                        exit_px_a: px_a,
+                        exit_px_b: 0.0,
+                        close_reason: "signal_close_partial",
+                        now,
+                        pre_live_a: Some(&live_a),
+                        pre_live_b: Some(&live_b),
+                    },
+                    ClosedLeg::LegA,
+                );
+            }
+            if rem_b > 1e-9 {
+                let px_b = blend_px(&rb, reconcile_px_b, triggered_rescue, false, ib.price, fill_b, rescue_fill_b);
+                record_round_close_leg(
+                    deps,
+                    inst,
+                    &crate::strategy::round_tracker::RoundCloseInput {
+                        closed_qty: Some(rem_b),
+                        exit_px_a: 0.0,
+                        exit_px_b: px_b,
+                        close_reason: "signal_close_partial",
+                        now,
+                        pre_live_a: Some(&live_a),
+                        pre_live_b: Some(&live_b),
+                    },
+                    ClosedLeg::LegB,
+                );
+            }
+        }
+        return;
     }
     if let Some(ref err_msg) = single_leg_err {
         if had_hard_err {
@@ -1209,6 +1234,9 @@ mod tests {
                         partial_closed: false,
                         qty_a: None,
                         qty_b: None,
+                        closed_tranche_notional_usd: 0.0,
+                        closed_tranche_fee_usd: 0.0,
+                        closed_tranche_pnl_usd: 0.0,
                     },
                 );
             },

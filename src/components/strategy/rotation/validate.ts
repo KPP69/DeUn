@@ -65,9 +65,9 @@ export function validateRotationForm(
     !errors.autoPoolSize &&
     (!Number.isInteger(parsed.autoPoolSize) ||
       parsed.autoPoolSize < 1 ||
-      parsed.autoPoolSize > 2000)
+      parsed.autoPoolSize > 200)
   ) {
-    errors.autoPoolSize = "需为 1 ~ 2000 之间的整数";
+    errors.autoPoolSize = "需为 1 ~ 200 之间的整数";
   }
   if (
     !errors.basisWindowHours &&

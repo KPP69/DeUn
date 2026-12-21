@@ -164,11 +164,9 @@ impl ReconcileState {
     }
 
     pub fn grace_remaining_ms_at(&self, account_id: &str, now: Instant) -> i64 {
-        let last = self
-            .last_fill_at
-            .lock()
-            .map(|m| m.get(account_id).copied())
-            .unwrap_or(None);
+        let last = crate::core::util::lock_recover(&self.last_fill_at)
+            .get(account_id)
+            .copied();
         let grace = Duration::from_millis(RECONCILE_GRACE_MS as u64);
         match last {
             Some(t) => {
@@ -247,11 +245,12 @@ pub fn apply_cum_fill_deduped(
     bus: &EventBus,
     fill: &CumFillApply<'_>,
 ) {
+    let side_lower = fill.side.to_ascii_lowercase();
     if !fill.cum_qty.is_finite()
         || fill.cum_qty <= 0.0
         || !fill.fill_price.is_finite()
         || fill.fill_price <= 0.0
-        || !matches!(fill.side.to_ascii_lowercase().as_str(), "buy" | "sell")
+        || !matches!(side_lower.as_str(), "buy" | "sell")
     {
         return;
     }
@@ -259,7 +258,7 @@ pub fn apply_cum_fill_deduped(
     if delta > 0.0 && orders.fill_fresh(fill.account_id, fill.fill_ts) {
         if let Some(sync_mgr) = sync {
             if let Some(live) =
-                sync_mgr.apply_fill(fill.account_id, fill.symbol, fill.side, delta, fill.fill_price)
+                sync_mgr.apply_fill(fill.account_id, fill.symbol, &side_lower, delta, fill.fill_price)
             {
                 bus.publish(AppEvent::AccountLive(live));
             }
@@ -561,7 +560,7 @@ pub async fn reconcile_order_with_unknown_oid(
     bus: &EventBus,
     info: &OrderInfo,
 ) -> (OrderInfo, bool) {
-    reconcile_order_inner_with_unknown_oid(adapter, orders, sync, bus, info, true).await
+    reconcile_order_inner_with_unknown_oid(adapter, orders, sync, bus, info, true, None).await
 }
 
 async fn reconcile_order_inner(
@@ -571,10 +570,21 @@ async fn reconcile_order_inner(
     bus: &EventBus,
     info: &OrderInfo,
     emit_log: bool,
+    fill_ts_override: Option<Instant>,
 ) -> OrderInfo {
-    reconcile_order_inner_with_unknown_oid(adapter, orders, sync, bus, info, emit_log)
+    reconcile_order_inner_with_unknown_oid(adapter, orders, sync, bus, info, emit_log, fill_ts_override)
         .await
         .0
+}
+
+fn conservative_fill_ts(info: &OrderInfo, query_at: Instant, fill_ts_override: Option<Instant>) -> Instant {
+    if let Some(sent_at) = fill_ts_override {
+        return sent_at;
+    }
+    let age_ms = crate::core::util::now_ms().saturating_sub(info.created_at).max(0) as u64;
+    query_at
+        .checked_sub(Duration::from_millis(age_ms))
+        .unwrap_or(query_at)
 }
 
 async fn reconcile_order_inner_with_unknown_oid(
@@ -584,12 +594,14 @@ async fn reconcile_order_inner_with_unknown_oid(
     bus: &EventBus,
     info: &OrderInfo,
     emit_log: bool,
+    fill_ts_override: Option<Instant>,
 ) -> (OrderInfo, bool) {
     let prev_filled = orders
         .get(&info.client_order_id)
         .map(|o| o.filled_quantity)
         .unwrap_or(0.0);
     let query_at = Instant::now();
+    let fill_ts = conservative_fill_ts(info, query_at, fill_ts_override);
     match query_order_latest(adapter, info).await {
         Ok(queried) => {
             let merged = orders.apply_query(&queried);
@@ -604,7 +616,7 @@ async fn reconcile_order_inner_with_unknown_oid(
                     },
                     info,
                     &merged,
-                    query_at,
+                    fill_ts,
                 )
                 .await;
                 if emit_log {
@@ -620,10 +632,17 @@ async fn reconcile_order_inner_with_unknown_oid(
                     > = std::sync::OnceLock::new();
                     let attempts_map =
                         VWAP_BACKFILL_ATTEMPTS.get_or_init(|| std::sync::Mutex::new(Default::default()));
+                    let present = {
+                        let need_prune = crate::core::util::lock_recover(attempts_map).len()
+                            >= MAX_VWAP_BACKFILL_KEYS;
+                        need_prune.then(|| orders.present_cloids())
+                    };
                     let should_try = {
                         let mut m = crate::core::util::lock_recover(attempts_map);
                         if m.len() >= MAX_VWAP_BACKFILL_KEYS {
-                            m.retain(|k, _| orders.get(k).is_some());
+                            if let Some(ref present_set) = present {
+                                m.retain(|k, _| present_set.contains(k));
+                            }
                         }
                         if m.len() >= MAX_VWAP_BACKFILL_KEYS {
                             if let Some(evict_key) = m
@@ -735,6 +754,30 @@ pub async fn confirm_order_after_submit(
     initial: OrderInfo,
     is_resting_order: bool,
 ) -> OrderInfo {
+    confirm_order_after_submit_at(
+        adapter,
+        orders,
+        sync,
+        bus,
+        initial,
+        is_resting_order,
+        Instant::now(),
+    )
+    .await
+}
+
+/// Same as [`confirm_order_after_submit`], anchored to the caller's pre-send
+/// `sent_at` monotonic timestamp so any WS position snapshot that arrived while
+/// the order RPC was in flight prevents double-counting local fill estimates.
+pub async fn confirm_order_after_submit_at(
+    adapter: &dyn ExchangeAdapter,
+    orders: &OrderStore,
+    sync: Option<&SyncManager>,
+    bus: &EventBus,
+    initial: OrderInfo,
+    is_resting_order: bool,
+    sent_at: Instant,
+) -> OrderInfo {
     let cloid = initial.client_order_id.clone();
     let is_settled = |st: &OrderStatus| order_is_settled(st, is_resting_order);
     if is_settled(&initial.status) {
@@ -746,10 +789,6 @@ pub async fn confirm_order_after_submit(
     #[cfg(not(test))]
     const DELAYS_MS: [u64; 4] = [300, 500, 800, 1200];
 
-    // Capture pre-wait monotonic anchor before listening for WS settlement:
-    // if a fresher WS position snapshot lands during the wait (`recv > submit_anchor`),
-    // `fill_fresh` returns false and prevents double-counting on top of that snapshot.
-    let submit_anchor = Instant::now();
     let notifier = orders.notifier_for(&cloid);
     let mut latest = initial;
 
@@ -779,7 +818,7 @@ pub async fn confirm_order_after_submit(
                             side: &settled.side,
                             cum_qty: settled.filled_quantity,
                             fill_price: fill_px,
-                            fill_ts: submit_anchor,
+                            fill_ts: sent_at,
                         },
                     );
                 }
@@ -813,7 +852,7 @@ pub async fn confirm_order_after_submit(
             }
         }
 
-        latest = reconcile_order_inner(adapter, orders, sync, bus, &latest, false).await;
+        latest = reconcile_order_inner(adapter, orders, sync, bus, &latest, false, Some(sent_at)).await;
         if is_settled(&latest.status) {
             adapter.wake_sync();
             log_order_outcome(bus, "[REST]", &latest);
@@ -877,6 +916,20 @@ pub async fn fetch_pair_positions_authoritative_opt(
     Err(last_err)
 }
 
+fn promote_stale_submitted_to_unresolved(orders: &OrderStore, record: &OrderInfo, now: i64) {
+    if record.status == OrderStatus::Submitted
+        && !orders.is_in_flight(&record.client_order_id)
+        && now.saturating_sub(record.updated_at) >= 15_000
+    {
+        if let Some(mut cur) = orders.get(&record.client_order_id) {
+            if cur.status == OrderStatus::Submitted {
+                cur.transition(OrderStatus::Unresolved, now).ok();
+                orders.insert(cur);
+            }
+        }
+    }
+}
+
 /// Re-query `Unresolved` / `Submitted` orders older than 3s for `account_id`.
 /// 5 consecutive `UNKNOWN_OID` responses mark the record `Failed` so the
 /// duplicate guard releases cleanly.
@@ -889,21 +942,11 @@ pub async fn reconcile_unresolved_for_adapter(
 ) {
     let now = crate::core::util::now_ms();
     orders.prune_unknown_oid_strikes(now);
-    let stale: Vec<OrderInfo> = orders
-        .list()
-        .into_iter()
-        .filter(|o| {
-            o.account_id == account_id
-                && matches!(o.status, OrderStatus::Unresolved | OrderStatus::Submitted)
-                && now - o.updated_at > 3_000
-                && !(o.status == OrderStatus::Submitted
-                    && orders.is_in_flight(&o.client_order_id)
-                    && now - o.updated_at < 35_000)
-        })
-        .collect();
+    let stale = orders.list_stale_unresolved_or_submitted(account_id, now, 3_000, 35_000);
     for record in stale {
         let prev_filled = record.filled_quantity;
         let query_at = Instant::now();
+        let fill_ts = conservative_fill_ts(&record, query_at, None);
         match query_order_latest(adapter, &record).await {
             Ok(queried)
                 if queried.status.is_terminal()
@@ -927,7 +970,7 @@ pub async fn reconcile_unresolved_for_adapter(
                         },
                         &record,
                         &merged,
-                        query_at,
+                        fill_ts,
                     )
                     .await
                 } else {
@@ -935,19 +978,7 @@ pub async fn reconcile_unresolved_for_adapter(
                 };
                 log_order_outcome(bus, "[REST]", &merged);
             }
-            Ok(_) => {
-                if record.status == OrderStatus::Submitted
-                    && !orders.is_in_flight(&record.client_order_id)
-                    && now.saturating_sub(record.updated_at) >= 15_000
-                {
-                    if let Some(mut cur) = orders.get(&record.client_order_id) {
-                        if cur.status == OrderStatus::Submitted {
-                            cur.transition(OrderStatus::Unresolved, now).ok();
-                            orders.insert(cur);
-                        }
-                    }
-                }
-            }
+            Ok(_) => promote_stale_submitted_to_unresolved(orders, &record, now),
             Err(VenueError::Rejected { msg, .. }) if msg == UNKNOWN_OID => {
                 if orders.unknown_oid_strike(&record.client_order_id, now) >= 5 {
                     if orders
@@ -978,19 +1009,7 @@ pub async fn reconcile_unresolved_for_adapter(
                     }
                 }
             }
-            Err(_) => {
-                if record.status == OrderStatus::Submitted
-                    && !orders.is_in_flight(&record.client_order_id)
-                    && now.saturating_sub(record.updated_at) >= 15_000
-                {
-                    if let Some(mut cur) = orders.get(&record.client_order_id) {
-                        if cur.status == OrderStatus::Submitted {
-                            cur.transition(OrderStatus::Unresolved, now).ok();
-                            orders.insert(cur);
-                        }
-                    }
-                }
-            }
+            Err(_) => promote_stale_submitted_to_unresolved(orders, &record, now),
         }
     }
 }
@@ -1100,12 +1119,29 @@ pub async fn run_account_reconcile_loop<FA, FutA, FO, FutO, H>(
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     tick.tick().await;
     let mut degraded_ticks: u32 = 0;
+    let mut pending_post_grace_wake = false;
 
     while running.load(Ordering::SeqCst) {
-        let woken = tokio::select! {
-            _ = tick.tick() => false,
-            _ = wake.notified() => true,
-            _ = stop.notified() => break,
+        let grace_wait_ms = if pending_post_grace_wake {
+            reconcile.grace_remaining_ms(account_id).max(0) as u64
+        } else {
+            0
+        };
+        let (woken, grace_expired) = if pending_post_grace_wake && grace_wait_ms > 0 {
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_millis(grace_wait_ms)) => (false, true),
+                _ = tick.tick() => (false, false),
+                _ = wake.notified() => (true, false),
+                _ = stop.notified() => break,
+            }
+        } else if pending_post_grace_wake {
+            (false, true)
+        } else {
+            tokio::select! {
+                _ = tick.tick() => (false, false),
+                _ = wake.notified() => (true, false),
+                _ = stop.notified() => break,
+            }
         };
         if !running.load(Ordering::SeqCst) {
             break;
@@ -1116,22 +1152,19 @@ pub async fn run_account_reconcile_loop<FA, FutA, FO, FutO, H>(
             crate::core::util::read_recover(m)
                 .get(account_id)
                 .is_some_and(|a| !a.positions.is_empty())
-        }) || orders.is_some_and(|o| {
-            o.list_open()
-                .iter()
-                .any(|ord| ord.account_id == account_id)
-        });
+        }) || orders.is_some_and(|o| o.has_active_for_account(account_id));
         let healthy_interval = if is_active {
             HEALTHY_RECONCILE_ACTIVE_INTERVAL
         } else {
             HEALTHY_RECONCILE_IDLE_INTERVAL
         };
-        let before_poll = *last_poll.lock().unwrap_or_else(|e| e.into_inner());
+        let before_poll = *crate::core::util::lock_recover(last_poll);
         let acct_due = before_poll
             .map(|t| t.elapsed() >= healthy_interval)
             .unwrap_or(true);
         let orders_due = last_orders_sync.elapsed() >= healthy_interval;
-        if !woken && healthy && !orders_due && (!acct_due || in_grace) {
+        let run_deferred_wake = pending_post_grace_wake && (grace_expired || !in_grace) && !in_grace;
+        if !woken && !run_deferred_wake && healthy && !orders_due && (!acct_due || in_grace) {
             continue;
         }
         if woken {
@@ -1152,17 +1185,29 @@ pub async fn run_account_reconcile_loop<FA, FutA, FO, FutO, H>(
             break;
         }
         let mut polled_account = false;
+        let now_in_grace = reconcile.in_grace(account_id);
         if woken {
-            if !healthy || !reconcile.in_grace(account_id) {
+            if !healthy || !now_in_grace {
+                pending_post_grace_wake = false;
                 poll_account(true).await;
                 polled_account = true;
+            } else {
+                // Never drop a healthy-WS post-fill / margin wake that arrived inside
+                // the 5s grace window — re-arm so an authoritative poll fires as soon
+                // as grace expires.
+                pending_post_grace_wake = true;
             }
-        } else if (!healthy || acct_due) && !reconcile.in_grace(account_id) {
+        } else if run_deferred_wake {
+            pending_post_grace_wake = false;
+            poll_account(true).await;
+            polled_account = true;
+        } else if (!healthy || acct_due) && !now_in_grace {
+            pending_post_grace_wake = false;
             poll_account(false).await;
             polled_account = true;
         }
         let poll_succeeded = polled_account
-            && *last_poll.lock().unwrap_or_else(|e| e.into_inner()) != before_poll;
+            && *crate::core::util::lock_recover(last_poll) != before_poll;
         if healthy {
             degraded_ticks = 0;
             if orders_due || (!woken && poll_succeeded) {
@@ -2225,7 +2270,7 @@ mod tests {
         };
 
         for _ in 0..5 {
-            let out = reconcile_order_inner(&adapter, &orders, None, &bus, &info, false).await;
+            let out = reconcile_order_inner(&adapter, &orders, None, &bus, &info, false, None).await;
             assert!(out.average_fill_price.is_none());
         }
 

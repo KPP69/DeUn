@@ -124,8 +124,8 @@ impl RotationParams {
         if self.margin_per_leg_usd <= 0.0 {
             return Err("单腿保证金必须大于 0".into());
         }
-        if self.auto_pool_size == 0 || self.auto_pool_size > 2000 {
-            return Err("标的池上限必须在 1 ~ 2000 之间".into());
+        if self.auto_pool_size == 0 || self.auto_pool_size > 200 {
+            return Err("标的池上限必须在 1 ~ 200 之间".into());
         }
         check_fin(self.basis_window_hours, "基差均值窗口")?;
         if !(0.5..=48.0).contains(&self.basis_window_hours) {

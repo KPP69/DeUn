@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import fc from "fast-check";
-import { isCancelConfirmed, matchLivePosition, nonAtomicTpslEntries, parseQty, selectReplaceableProtectionOrders } from "../trading/ProtectionModal";
+import { isCancelConfirmed, isProtectOrderAccepted, matchLivePosition, nonAtomicTpslEntries, parseQty, selectReplaceableProtectionOrders } from "../trading/ProtectionModal";
 import { classifyCloseOutcome } from "../trading/CloseConfirm";
 import { fmtFixed, fmtPct1, fmtPrec } from "../strategy/rotation/RotationSignalView";
 import {
@@ -470,5 +470,18 @@ describe("Wave 16: modal position-side matching & SL-first ordering", () => {
     expect(entries.map((e) => e[2])).toEqual(["sl", "tp"]);
     expect(entries[0]).toEqual([95, 1.5, "sl"]);
     expect(entries[1]).toEqual([110, 1.5, "tp"]);
+  });
+
+  it("isProtectOrderAccepted uses a strict positive allowlist and rejects canceled/expired/unresolved", () => {
+    for (const ok of ["open", "submitted", "pending", "partially_filled", "filled"] as const) {
+      expect(isProtectOrderAccepted({ error: null, status: ok })).toBe(true);
+      expect(isProtectOrderAccepted({ error: "boom", status: ok })).toBe(false);
+    }
+    for (const bad of ["canceled", "expired", "unresolved", "rejected", "failed"] as const) {
+      expect(isProtectOrderAccepted({ error: null, status: bad })).toBe(false);
+    }
+    expect(
+      isProtectOrderAccepted({ error: null, status: "unknown" as unknown as OrderInfo["status"] }),
+    ).toBe(false);
   });
 });

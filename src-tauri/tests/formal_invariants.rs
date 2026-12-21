@@ -1658,3 +1658,91 @@ mod kani_proofs {
         assert_eq!(to_ms_spec(from_ns), expected_ms);
     }
 }
+
+#[test]
+fn order_store_concurrent_insert_and_get_by_account_oid_has_no_deadlock() {
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+    use deun_lib::core::types::{OrderInfo, OrderStatus};
+    use deun_lib::store::orders::OrderStore;
+
+    let store = Arc::new(OrderStore::new());
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut handles = Vec::new();
+    for t in 0..4 {
+        let s = Arc::clone(&store);
+        handles.push(std::thread::spawn(move || {
+            for i in 0..200 {
+                let ord = OrderInfo {
+                    order_id: format!("oid-{t}-{i}"),
+                    client_order_id: format!("cloid-{t}-{i}"),
+                    exchange_id: "hyperliquid".into(),
+                    account_id: format!("acc-{}", t % 2),
+                    symbol: "BTC".into(),
+                    side: "buy".into(),
+                    order_type: "limit".into(),
+                    status: OrderStatus::Open,
+                    price: Some(100.0),
+                    quantity: 1.0,
+                    filled_quantity: 0.0,
+                    remaining_quantity: 1.0,
+                    average_fill_price: None,
+                    reduce_only: false,
+                    trigger_px: None,
+                    tpsl: None,
+                    is_position_tpsl: false,
+                    error: None,
+                    origin: "manual".into(),
+                    created_at: i as i64,
+                    updated_at: i as i64,
+                };
+                s.insert(ord);
+                let _ = s.get_by_account_oid(&format!("acc-{}", t % 2), &format!("oid-{t}-{i}"));
+                let _ = s.list_open_for_account(&format!("acc-{}", t % 2));
+                assert!(Instant::now() < deadline, "potential deadlock exceeded 10s");
+            }
+        }));
+    }
+    for h in handles {
+        h.join().expect("thread must finish without deadlock or panic");
+    }
+}
+
+#[test]
+fn book_state_exhaustive_intra_batch_add_delete_preserves_invariants() {
+    let mut checked = 0usize;
+    for &op1_qty in &[0.0, 1.0, 2.0] {
+        for &op2_qty in &[0.0, 1.0] {
+            for &op3_qty in &[0.0, 1.0] {
+                for &cross_px in &[99.0, 100.0, 101.0, 102.0] {
+                    let mut st = BookState::new();
+                    st.apply_snapshot_with_nonce(Some(1), &[(99.0, 5.0)], &[(101.0, 5.0)])
+                        .expect("init");
+                    let updates = [(cross_px, op1_qty), (cross_px, op2_qty), (98.0, op3_qty)];
+                    let res = st.apply_delta(&updates, &[], Some(1), Some(2));
+                    let final_cross_qty = if op2_qty > 0.0 {
+                        op2_qty
+                    } else if op2_qty == 0.0 && op1_qty >= 0.0 {
+                        0.0
+                    } else {
+                        op1_qty
+                    };
+                    if cross_px >= 101.0 && final_cross_qty > 0.0 {
+                        assert!(
+                            res.is_err(),
+                            "surviving crossing bid must error: px={cross_px} ops={updates:?}"
+                        );
+                    } else {
+                        assert!(
+                            res.is_ok(),
+                            "non-crossing final batch must succeed: px={cross_px} ops={updates:?} res={res:?}"
+                        );
+                        assert_book_ordering_and_uniqueness(&st, true);
+                    }
+                    checked += 1;
+                }
+            }
+        }
+    }
+    assert_eq!(checked, 3 * 2 * 2 * 4);
+}

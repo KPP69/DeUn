@@ -7,6 +7,7 @@ import type { OrderInfo } from "../../lib/types";
 import {
   isTriggerOrder,
   protectionFor,
+  tpslLabel,
   validateProtect,
   type PositionRow,
 } from "../../hooks/useTradingData";
@@ -81,6 +82,18 @@ export function isCancelConfirmed(info: Pick<OrderInfo, "error" | "status">): bo
   );
 }
 
+/** True only when a placed protection order is confirmed active or filled (positive allowlist). */
+export function isProtectOrderAccepted(info: Pick<OrderInfo, "error" | "status">): boolean {
+  return (
+    !info.error &&
+    (info.status === "open" ||
+      info.status === "submitted" ||
+      info.status === "pending" ||
+      info.status === "partially_filled" ||
+      info.status === "filled")
+  );
+}
+
 /** Minimal TP/SL protection modal with real 市价 / 限价 mode & per-order quantity. */
 export default function ProtectionModal({
   target,
@@ -91,7 +104,7 @@ export default function ProtectionModal({
   target: PositionRow | null;
   openOrders: OrderInfo[];
   onClose: () => void;
-  onSaved: () => void;
+  onSaved: () => void | Promise<void>;
 }) {
   const [mode, setMode] = useState<"market" | "limit">("market");
   const [tpInput, setTpInput] = useState("");
@@ -138,11 +151,26 @@ export default function ProtectionModal({
       target.side,
     );
     const prot = protectionFor(target.accountId, target.symbol, replaceable, target);
+    const acctLive = useLiveStore.getState().live[target.accountId];
+    const currentPos = matchLivePosition(acctLive?.positions, target);
+    const posQty = currentPos ? Math.abs(currentPos.qty) : acctLive ? 0 : Math.abs(target.qty);
+    let tpOrderQty: number | undefined;
+    let slOrderQty: number | undefined;
+    for (const o of replaceable) {
+      if (o.status === "unresolved" || o.status === "pending") continue;
+      const lbl = tpslLabel(o, target);
+      if (lbl === "tp" && o.quantity > 0) tpOrderQty = o.quantity;
+      if (lbl === "sl" && o.quantity > 0) slOrderQty = o.quantity;
+    }
     setMode("market");
     setTpInput(prot.tp != null ? String(prot.tp) : "");
     setSlInput(prot.sl != null ? String(prot.sl) : "");
-    setTpQtyInput("");
-    setSlQtyInput("");
+    setTpQtyInput(
+      tpOrderQty != null && posQty > 0 && tpOrderQty < posQty - 1e-9 ? String(tpOrderQty) : "",
+    );
+    setSlQtyInput(
+      slOrderQty != null && posQty > 0 && slOrderQty < posQty - 1e-9 ? String(slOrderQty) : "",
+    );
     setTpError(undefined);
     setTpQtyError(undefined);
     setSlError(undefined);
@@ -201,7 +229,7 @@ export default function ProtectionModal({
             const rawErr = cancelErr instanceof Error ? cancelErr.message : String(cancelErr);
             const reason = `撤销旧保护单异常，已中止替换保护单：${rawErr}`;
             toast.error(reason);
-            onSaved();
+            await Promise.resolve(onSaved());
             setNote(
               cancelled > 0
                 ? `已撤 ${cancelled} 笔旧单，后续撤单异常，已中止下新单：${rawErr}`
@@ -212,7 +240,7 @@ export default function ProtectionModal({
           if (!isCancelConfirmed(res)) {
             const reason = res.error ?? `撤单未确认（状态：${res.status}），已中止替换保护单`;
             toast.error(reason);
-            onSaved();
+            await Promise.resolve(onSaved());
             setNote(
               cancelled > 0
                 ? `已撤 ${cancelled} 笔旧单，后续撤单未确认，已中止下新单：${reason}`
@@ -252,12 +280,7 @@ export default function ProtectionModal({
             },
           );
           for (const placed of placedList) {
-            if (
-              placed.error ||
-              placed.status === "unresolved" ||
-              placed.status === "rejected" ||
-              placed.status === "failed"
-            ) {
+            if (!isProtectOrderAccepted(placed)) {
               if (!firstErr) {
                 firstErr = placed.error ?? `保护单状态异常（${placed.status}），请确认持仓保护`;
               }
@@ -279,12 +302,7 @@ export default function ProtectionModal({
             isMarket,
             triggerIsMarket: isMarket,
           });
-          if (
-            placed.error ||
-            placed.status === "unresolved" ||
-            placed.status === "rejected" ||
-            placed.status === "failed"
-          ) {
+          if (!isProtectOrderAccepted(placed)) {
             firstErr = placed.error ?? `保护单状态异常（${placed.status}），请确认持仓保护`;
           }
         }
@@ -314,12 +332,7 @@ export default function ProtectionModal({
             });
             // H19: backend returns Ok(OrderInfo) with `error` set for `unresolved`
             // trigger orders — surface it and keep the modal open instead of silently closing.
-            if (
-              placed.error ||
-              placed.status === "unresolved" ||
-              placed.status === "rejected" ||
-              placed.status === "failed"
-            ) {
+            if (!isProtectOrderAccepted(placed)) {
               if (!firstErr) {
                 firstErr = placed.error ?? `保护单状态异常（${placed.status}），请确认持仓保护`;
               }
@@ -357,7 +370,7 @@ export default function ProtectionModal({
             ? `旧保护单已撤销（${cancelled} 笔），新保护单设置失败，持仓当前无保护，请立即重设：${firstErr}`
             : firstErr;
         toast.error(msg);
-        onSaved();
+        await Promise.resolve(onSaved());
         if (cancelled > 0) {
           setNote(
             atomicTpslPair
@@ -369,7 +382,7 @@ export default function ProtectionModal({
         }
         return;
       }
-      onSaved();
+      await Promise.resolve(onSaved());
       onClose();
     } catch (e) {
       const raw = e instanceof Error ? e.message : String(e);
@@ -377,12 +390,12 @@ export default function ProtectionModal({
         toast.error(
           `旧保护单已撤销（${cancelled} 笔），新保护单设置失败，持仓当前无保护，请立即重设：${raw}`,
         );
-        onSaved();
+        await Promise.resolve(onSaved());
         setNote(`已撤 ${cancelled} 笔旧单，不会自动恢复，请立即重设：${raw}`);
       } else {
         toast.error(raw);
         if (cancelled > 0) {
-          onSaved();
+          await Promise.resolve(onSaved());
           setNote(`已撤 ${cancelled} 笔旧单，不会自动恢复，可重试`);
         }
       }

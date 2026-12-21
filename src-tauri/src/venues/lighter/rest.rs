@@ -24,6 +24,76 @@ pub(super) fn u64_from(v: &Value) -> Option<u64> {
     }
 }
 
+/// Shared Lighter position-object parser used by REST `/api/v1/account` and
+/// private WS `account_all_positions` (both snapshot and incremental frames).
+///
+/// Returns `Err` when `position` is missing/non-finite, `Ok(None)` when flat (`0`),
+/// or `Ok(Some((pos, opt_upnl)))`. `cum_funding_usd` is always `None` because
+/// Lighter's `total_funding_paid_out` is a lifetime inverted-sign metric.
+pub(super) fn parse_lighter_position(
+    p: &Value,
+    symbol: String,
+) -> Result<Option<(LivePosition, Option<f64>)>, String> {
+    let Some(qty_raw) = parse_finite_f64(&p["position"]) else {
+        return Err(format!("Lighter 持仓数量格式异常：position={}", p["position"]));
+    };
+    if qty_raw == 0.0 {
+        return Ok(None);
+    }
+    let sign = p["sign"]
+        .as_i64()
+        .unwrap_or(if qty_raw >= 0.0 { 1 } else { -1 });
+    let qty = qty_raw.abs();
+    let entry = f64_from(&p["avg_entry_price"]);
+    let value = f64_from(&p["position_value"]);
+    let mark = if qty > 0.0 && value != 0.0 {
+        let m = value / qty;
+        if m.is_finite() { m } else { entry }
+    } else {
+        entry
+    };
+    let opt_upnl = parse_finite_f64(&p["unrealized_pnl"]);
+    let upnl = opt_upnl.unwrap_or(0.0);
+    let liq_px = crate::core::market::opt_f64(&p["liquidation_price"]).filter(|v| *v > 0.0);
+    let imf_bps =
+        crate::core::market::opt_f64(&p["initial_margin_fraction"]).filter(|v| *v > 0.0);
+    let margin_used = crate::core::market::opt_f64(&p["allocated_margin"])
+        .filter(|v| *v > 0.0)
+        .or_else(|| {
+            imf_bps
+                .map(|imf| (qty * mark) * imf / 10_000.0)
+                .filter(|v| v.is_finite() && *v > 0.0)
+        });
+    let is_isolated = p["margin_mode"].as_i64().map(|m| m == 1);
+    let leverage = crate::core::market::opt_f64(&p["leverage"])
+        .filter(|v| *v > 0.0)
+        .or_else(|| {
+            imf_bps
+                .map(|imf| 10_000.0 / imf)
+                .filter(|v| v.is_finite() && *v > 0.0)
+        });
+    Ok(Some((
+        LivePosition {
+            symbol,
+            side: if sign >= 0 {
+                "long".to_string()
+            } else {
+                "short".to_string()
+            },
+            qty,
+            entry_price: entry,
+            mark_price: mark,
+            unrealized_pnl: upnl,
+            liquidation_price: liq_px,
+            margin_used,
+            is_isolated,
+            leverage,
+            cum_funding_usd: None,
+        },
+        opt_upnl,
+    )))
+}
+
 /// Parse the market list from a `GET /api/v1/orderBooks` response, lenient
 /// about the wire shape: the outer list is `order_books` (snake_case) on
 /// the live API, with `orderBooks` accepted as a fallback. Only active
@@ -228,79 +298,27 @@ impl LighterAdapter {
         let mut unknown_upnl_symbols = HashSet::new();
         let mut pnl_sum = 0.0;
         let mut pnl_known = true;
-        if let Some(list) = acc["positions"].as_array() {
-            for p in list {
-                let Some(qty_raw) = parse_finite_f64(&p["position"]) else {
-                    return Err(format!("Lighter 持仓数量格式异常：position={}", p["position"]));
-                };
-                if qty_raw == 0.0 {
-                    continue;
+        let list = acc["positions"]
+            .as_array()
+            .ok_or_else(|| "Lighter 账户数据缺少 positions 数组".to_string())?;
+        for p in list {
+            let symbol = p["symbol"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_string())
+                .or_else(|| u64_from(&p["market_id"]).map(|id| self.symbol_for(id)))
+                .unwrap_or_default();
+            let Some((pos, opt_upnl)) = parse_lighter_position(p, symbol)? else {
+                continue;
+            };
+            match opt_upnl {
+                Some(v) => pnl_sum += v,
+                None => {
+                    pnl_known = false;
+                    unknown_upnl_symbols.insert(pos.symbol.clone());
                 }
-                let symbol = p["symbol"]
-                    .as_str()
-                    .filter(|s| !s.is_empty())
-                    .map(|s| s.to_string())
-                    .or_else(|| u64_from(&p["market_id"]).map(|id| self.symbol_for(id)))
-                    .unwrap_or_default();
-                let sign = p["sign"]
-                    .as_i64()
-                    .unwrap_or(if qty_raw >= 0.0 { 1 } else { -1 });
-                let qty = qty_raw.abs();
-                let entry = f64_from(&p["avg_entry_price"]);
-                let value = f64_from(&p["position_value"]);
-                let mark = if qty > 0.0 && value != 0.0 {
-                    let m = value / qty;
-                    if m.is_finite() { m } else { entry }
-                } else {
-                    entry
-                };
-                let upnl = match parse_finite_f64(&p["unrealized_pnl"]) {
-                    Some(v) => {
-                        pnl_sum += v;
-                        v
-                    }
-                    None => {
-                        pnl_known = false;
-                        unknown_upnl_symbols.insert(symbol.clone());
-                        0.0
-                    }
-                };
-                let liq_px = crate::core::market::opt_f64(&p["liquidation_price"]).filter(|v| *v > 0.0);
-                let imf_bps = crate::core::market::opt_f64(&p["initial_margin_fraction"]).filter(|v| *v > 0.0);
-                let margin_used = crate::core::market::opt_f64(&p["allocated_margin"])
-                    .filter(|v| *v > 0.0)
-                    .or_else(|| {
-                        imf_bps
-                            .map(|imf| (qty * mark) * imf / 10_000.0)
-                            .filter(|v| v.is_finite() && *v > 0.0)
-                    });
-                let is_isolated = p["margin_mode"].as_i64().map(|m| m == 1);
-                let leverage = crate::core::market::opt_f64(&p["leverage"])
-                    .filter(|v| *v > 0.0)
-                    .or_else(|| {
-                        imf_bps
-                            .map(|imf| 10_000.0 / imf)
-                            .filter(|v| v.is_finite() && *v > 0.0)
-                    });
-                let cum_funding_usd = crate::core::market::opt_f64(&p["total_funding_paid_out"]);
-                positions.push(LivePosition {
-                    symbol,
-                    side: if sign >= 0 {
-                        "long".to_string()
-                    } else {
-                        "short".to_string()
-                    },
-                    qty,
-                    entry_price: entry,
-                    mark_price: mark,
-                    unrealized_pnl: upnl,
-                    liquidation_price: liq_px,
-                    margin_used,
-                    is_isolated,
-                    leverage,
-                    cum_funding_usd,
-                });
             }
+            positions.push(pos);
         }
         Ok((
             equity,

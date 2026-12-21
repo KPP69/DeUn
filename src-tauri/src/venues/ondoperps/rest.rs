@@ -208,7 +208,7 @@ impl OndoPerpsAdapter {
             self.maybe_note_cooldown(status);
             return Ok((status, body));
         }
-        unreachable!()
+        Err(format!("Ondo Perps {path_and_query} 时钟同步重试后仍失败"))
     }
 
     /// Execute one signed GET and unwrap `{"success": true, "result": ...}`.
@@ -230,6 +230,9 @@ impl OndoPerpsAdapter {
     }
 
     /// Execute one signed POST / DELETE request against Ondo Perps REST API.
+    /// Core Rule #1: strictly ONE-SHOT (never retries writes). If the venue
+    /// returns a clock-skew error, calibrates `CLOCK_OFFSET_MS` for subsequent
+    /// requests and returns the raw response for `execution/` to handle.
     pub(crate) async fn signed_write_raw(
         &self,
         method: reqwest::Method,
@@ -238,54 +241,48 @@ impl OndoPerpsAdapter {
     ) -> Result<(reqwest::StatusCode, String), String> {
         let url = format!("{ONDOPERPS_REST_URL}{path_and_query}");
         let method_str = method.as_str();
-        for attempt in 0..2u8 {
-            let (ts, sig) = self.signer.sign_rest(
-                super::sign::adjusted_now_ms(),
-                method_str,
-                path_and_query,
-                body,
-            );
-            let mut req = match method {
-                reqwest::Method::POST => self.http().post(&url),
-                reqwest::Method::DELETE => self.http().delete(&url),
-                _ => self.http().request(method.clone(), &url),
-            }
-            .header("ONDO-KEY-ID", self.signer.api_key_id())
-            .header("ONDO-TIMESTAMP", ts)
-            .header("ONDO-SIGN", sig);
-            if !body.is_empty() {
-                req = req
-                    .header("Content-Type", "application/json")
-                    .body(body.to_string());
-            }
-            let resp = crate::net::send_write(req)
-                .await
-                .map_err(|e| format!("Ondo Perps {path_and_query} 请求失败：{}", crate::net::http_error(&e)))?;
-            let date_hdr = resp
-                .headers()
-                .get(reqwest::header::DATE)
-                .and_then(|v| v.to_str().ok())
-                .map(|s| s.to_string());
-            let status = resp.status();
-            let resp_body = resp.text().await.map_err(|e| {
-                format!(
-                    "Ondo Perps {path_and_query} 读取响应体失败：{}",
-                    crate::net::http_error(&e)
-                )
-            })?;
-            let synced_from_err = super::sign::sync_clock_from_error_msg(&resp_body);
-            if !synced_from_err {
-                if let Some(d) = date_hdr {
-                    super::sign::sync_clock_from_http_date(&d);
-                }
-            }
-            self.maybe_note_cooldown(status);
-            if attempt == 0 && !status.is_success() && synced_from_err {
-                continue;
-            }
-            return Ok((status, resp_body));
+        let (ts, sig) = self.signer.sign_rest(
+            super::sign::adjusted_now_ms(),
+            method_str,
+            path_and_query,
+            body,
+        );
+        let mut req = match method {
+            reqwest::Method::POST => self.http().post(&url),
+            reqwest::Method::DELETE => self.http().delete(&url),
+            _ => self.http().request(method, &url),
         }
-        unreachable!()
+        .header("ONDO-KEY-ID", self.signer.api_key_id())
+        .header("ONDO-TIMESTAMP", ts)
+        .header("ONDO-SIGN", sig);
+        if !body.is_empty() {
+            req = req
+                .header("Content-Type", "application/json")
+                .body(body.to_string());
+        }
+        let resp = crate::net::send_write(req)
+            .await
+            .map_err(|e| format!("Ondo Perps {path_and_query} 请求失败：{}", crate::net::http_error(&e)))?;
+        let date_hdr = resp
+            .headers()
+            .get(reqwest::header::DATE)
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.to_string());
+        let status = resp.status();
+        let resp_body = resp.text().await.map_err(|e| {
+            format!(
+                "Ondo Perps {path_and_query} 读取响应体失败：{}",
+                crate::net::http_error(&e)
+            )
+        })?;
+        let synced_from_err = super::sign::sync_clock_from_error_msg(&resp_body);
+        if !synced_from_err {
+            if let Some(d) = date_hdr {
+                super::sign::sync_clock_from_http_date(&d);
+            }
+        }
+        self.maybe_note_cooldown(status);
+        Ok((status, resp_body))
     }
 
     /// Fetch authoritative account balance + positions via REST concurrently.

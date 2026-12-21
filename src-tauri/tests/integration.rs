@@ -1562,3 +1562,235 @@ fn rotation_basis_ring_persists_across_sqlite_restart_without_spread_collision()
     assert!((spread_hist[0].1 - 88.0).abs() < 1e-12);
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn save_trade_fills_preserves_fifo_order_across_burst_and_restart() {
+    let root = std::env::temp_dir().join(format!("deun_fills_fifo_{}", uuid::Uuid::new_v4()));
+    let data_dir = root.join("data");
+    let paths = PortablePaths {
+        db_path: data_dir.join("deun.db"),
+        log_dir: data_dir.join("logs"),
+        vault_key_path: data_dir.join("vault.key"),
+        vault_enc_path: data_dir.join("vault.enc"),
+        root: root.clone(),
+        data_dir,
+    };
+    {
+        let db = DataEngine::open(paths.clone()).expect("open db");
+        // Enqueue > 512 writes sharing the same trade_id with monotonically increasing price
+        // so FIFO ordering guarantees the LAST enqueued price wins on restart.
+        for seq in 0..600usize {
+            let t = TradeInfo {
+                trade_id: "fifo-same-id".into(),
+                exchange_id: "hyperliquid".into(),
+                order_id: "oid-fifo".into(),
+                client_order_id: "cloid-fifo".into(),
+                account_id: "acc-fifo".into(),
+                symbol: "BTC".into(),
+                side: "buy".into(),
+                price: 100.0 + seq as f64,
+                quantity: 1.0,
+                fee: Some(0.01),
+                fee_currency: Some("USDC".into()),
+                timestamp: 1_700_000_000_000 + seq as i64,
+            };
+            db.save_trade_fills("cloid-fifo", false, &[t]);
+        }
+        db.flush_order_history().expect("flush");
+    }
+    let db2 = DataEngine::open(paths).expect("reopen db");
+    let fills = db2.load_trade_fills(10);
+    assert_eq!(fills.len(), 1);
+    assert!(
+        (fills[0].price - 699.0).abs() < 1e-9,
+        "FIFO burst write must retain final update price 699.0, got {}",
+        fills[0].price
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+#[ignore]
+fn bench_phase3_improvements() {
+    use std::time::Instant;
+    use deun_lib::core::book::BookState;
+    use deun_lib::strategy::spread::premium::rolling_profile_with_thresholds;
+
+    let pct = |samples: &mut [f64], p: f64| -> f64 {
+        samples.sort_by(f64::total_cmp);
+        let idx = ((samples.len() as f64 - 1.0) * p).round() as usize;
+        samples[idx.min(samples.len() - 1)]
+    };
+
+    // 1) BookState::apply_delta slow path: 200 levels + 50 updates (with top-level deletes & adds)
+    //    compared against the legacy O(L*U + U^2) linear scan candidate_best algorithm.
+    let bids: Vec<(f64, f64)> = (1..=200).map(|i| (1000.0 - i as f64, 1.0)).collect();
+    let asks: Vec<(f64, f64)> = (1..=200).map(|i| (1000.0 + i as f64, 1.0)).collect();
+    let mut updates: Vec<(f64, f64)> = (1..=25).map(|i| (1000.0 - i as f64, 0.0)).collect();
+    for i in 1..=25 {
+        updates.push((970.0 - i as f64 * 0.5, 2.0));
+    }
+    let n_book = 2_000usize;
+    let legacy_candidate_best = |levels: &[(f64, f64)], upd: &[(f64, f64)]| -> Option<f64> {
+        let mut best: Option<f64> = None;
+        for &(px, qty) in levels {
+            let mut eff = qty;
+            for &(up, uq) in upd {
+                if up.to_bits() == px.to_bits() {
+                    eff = uq;
+                }
+            }
+            if eff > 0.0 && best.is_none_or(|b| px > b) {
+                best = Some(px);
+            }
+        }
+        for &(up, uq) in upd {
+            if uq <= 0.0 {
+                continue;
+            }
+            let mut final_q = uq;
+            for &(up2, uq2) in upd {
+                if up2.to_bits() == up.to_bits() {
+                    final_q = uq2;
+                }
+            }
+            if final_q > 0.0 && best.is_none_or(|b| up > b) {
+                best = Some(up);
+            }
+        }
+        best
+    };
+    let mut legacy_book_us = Vec::with_capacity(n_book);
+    for _ in 0..n_book {
+        let t0 = Instant::now();
+        let _ = std::hint::black_box(legacy_candidate_best(&bids, &updates));
+        legacy_book_us.push(t0.elapsed().as_nanos() as f64 / 1_000.0);
+    }
+    let mut new_book_us = Vec::with_capacity(n_book);
+    let mut st = BookState::new();
+    st.apply_snapshot_with_nonce(Some(1), &bids, &asks).expect("snap");
+    for i in 0..n_book {
+        let n = 1 + i as u64;
+        let t0 = Instant::now();
+        let _ = std::hint::black_box(st.apply_delta(&updates, &[], Some(n), Some(n + 1)));
+        new_book_us.push(t0.elapsed().as_nanos() as f64 / 1_000.0);
+    }
+    let legacy_book_mean = legacy_book_us.iter().sum::<f64>() / n_book as f64;
+    let new_book_mean = new_book_us.iter().sum::<f64>() / n_book as f64;
+    println!(
+        "BENCH book_slow_path (L=200,U=50,N={n_book}): legacy mean={legacy_book_mean:.3}us p50={:.3}us p95={:.3}us | new mean={new_book_mean:.3}us p50={:.3}us p95={:.3}us | ratio={:.2}x",
+        pct(&mut legacy_book_us, 0.50),
+        pct(&mut legacy_book_us, 0.95),
+        pct(&mut new_book_us, 0.50),
+        pct(&mut new_book_us, 0.95),
+        legacy_book_mean / new_book_mean.max(1e-9),
+    );
+
+    // 2) OrderStore::list_open_for_account vs legacy list().into_iter().filter(...) with 500 terminals + 5 open
+    let store = OrderStore::new();
+    for i in 0..500 {
+        store.insert(sample_order("acc-a", &format!("t-{i}"), &format!("ot-{i}"), OrderStatus::Filled, i as i64));
+    }
+    for i in 0..5 {
+        store.insert(sample_order("acc-a", &format!("o-{i}"), &format!("oo-{i}"), OrderStatus::Open, 1_000 + i as i64));
+    }
+    let n_ord = 2_000usize;
+    let mut legacy_ord_us = Vec::with_capacity(n_ord);
+    for _ in 0..n_ord {
+        let t0 = Instant::now();
+        let res: Vec<_> = store
+            .list()
+            .into_iter()
+            .filter(|o| o.account_id == "acc-a" && !o.status.is_terminal())
+            .collect();
+        std::hint::black_box(res);
+        legacy_ord_us.push(t0.elapsed().as_nanos() as f64 / 1_000.0);
+    }
+    let mut new_ord_us = Vec::with_capacity(n_ord);
+    for _ in 0..n_ord {
+        let t0 = Instant::now();
+        let res = store.list_open_for_account("acc-a");
+        std::hint::black_box(res);
+        new_ord_us.push(t0.elapsed().as_nanos() as f64 / 1_000.0);
+    }
+    let legacy_ord_mean = legacy_ord_us.iter().sum::<f64>() / n_ord as f64;
+    let new_ord_mean = new_ord_us.iter().sum::<f64>() / n_ord as f64;
+    println!(
+        "BENCH list_open_for_account (500 term + 5 open, N={n_ord}): legacy mean={legacy_ord_mean:.3}us p50={:.3}us p95={:.3}us | new mean={new_ord_mean:.3}us p50={:.3}us p95={:.3}us | speedup={:.2}x",
+        pct(&mut legacy_ord_us, 0.50),
+        pct(&mut legacy_ord_us, 0.95),
+        pct(&mut new_ord_us, 0.50),
+        pct(&mut new_ord_us, 0.95),
+        legacy_ord_mean / new_ord_mean.max(1e-9),
+    );
+
+    // 3) OrderStore::fills bounded cap under 5,000 distinct fills
+    let fstore = OrderStore::new();
+    for i in 0..5_000 {
+        let k = format!("bench-ext-{i}");
+        fstore.record_fills(
+            &k,
+            vec![TradeInfo {
+                trade_id: format!("bf-{i}"),
+                exchange_id: "hyperliquid".into(),
+                order_id: format!("boid-{i}"),
+                client_order_id: k.clone(),
+                account_id: "acc-b".into(),
+                symbol: "BTC".into(),
+                side: "buy".into(),
+                price: 100.0,
+                quantity: 0.1,
+                fee: Some(0.001),
+                fee_currency: Some("USDC".into()),
+                timestamp: 10_000 + i as i64,
+            }],
+        );
+    }
+    let retained_fills = fstore.list_fills().len();
+    println!("BENCH fills_cap (5000 distinct inserts): legacy=5000 rows | new={retained_fills} rows (cap<=4096)");
+
+    // 4) premium::rolling_profile_with_thresholds cold-start cache hit vs cold miss (N=1,000)
+    let root = std::env::temp_dir().join(format!("deun_bench_prem_{}", uuid::Uuid::new_v4()));
+    let data_dir = root.join("data");
+    let paths = PortablePaths {
+        db_path: data_dir.join("deun.db"),
+        log_dir: data_dir.join("logs"),
+        vault_key_path: data_dir.join("vault.key"),
+        vault_enc_path: data_dir.join("vault.enc"),
+        root: root.clone(),
+        data_dir,
+    };
+    let db = DataEngine::open(paths).expect("open bench db");
+    let n_prem = 1_000usize;
+    let t_miss0 = Instant::now();
+    for i in 0..n_prem {
+        let _ = std::hint::black_box(rolling_profile_with_thresholds(
+            &db,
+            &format!("hl|COLD{i}|arc|COLD{i}-USD"),
+            24,
+            60,
+            6.0,
+            10.0,
+            10.0,
+        ));
+    }
+    let miss_mean_us = t_miss0.elapsed().as_nanos() as f64 / 1_000.0 / n_prem as f64;
+    let t_hit0 = Instant::now();
+    for _ in 0..n_prem {
+        let _ = std::hint::black_box(rolling_profile_with_thresholds(
+            &db,
+            "hl|COLD0|arc|COLD0-USD",
+            24,
+            60,
+            6.0,
+            10.0,
+            10.0,
+        ));
+    }
+    let hit_mean_us = t_hit0.elapsed().as_nanos() as f64 / 1_000.0 / n_prem as f64;
+    println!(
+        "BENCH premium_cold_start (N={n_prem}): miss/recompute mean={miss_mean_us:.3}us | cached_empty_hit mean={hit_mean_us:.3}us | speedup={:.2}x",
+        miss_mean_us / hit_mean_us.max(1e-9),
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}

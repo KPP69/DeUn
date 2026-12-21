@@ -106,23 +106,33 @@ fn pause_on_bump_failure(
         .log("error", "策略", format!("[敞口补平] 策略 {} {alert}", inst.display_tag()));
 }
 
+/// Strict symbol-level single-shot guard for Step 5 non-`reduce_only` bump orders:
+/// returns `false` once a bump has already been attempted for `(inst_id, symbol)`
+/// (even if a partial bump fill enlarged `naked_qty_abs`), while updating
+/// `dust_bump_tried_qty` so `is_bump_tried` reflects the enlarged size.
 fn mark_bump_tried(
     deps: &RunnerDeps,
     inst_id: &str,
     symbol: &str,
     naked_qty_abs: f64,
-    step: f64,
+    _step: f64,
 ) -> bool {
-    let tol = 0.5 * step.max(1e-9);
+    let already_bumped = deps
+        .dust_bump_tried
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(inst_id)
+        .is_some_and(|s| s.eq_ignore_ascii_case(symbol));
     {
         let mut mq = crate::core::util::lock_recover(&deps.dust_bump_tried_qty);
-        if mq
-            .get(inst_id)
-            .is_some_and(|(s, tried_qty)| s == symbol && naked_qty_abs <= *tried_qty + tol)
-        {
-            return false;
-        }
-        mq.insert(inst_id.to_string(), (symbol.to_string(), naked_qty_abs));
+        let next_qty = match mq.get(inst_id) {
+            Some((s, prev)) if s.eq_ignore_ascii_case(symbol) => prev.max(naked_qty_abs),
+            _ => naked_qty_abs,
+        };
+        mq.insert(inst_id.to_string(), (symbol.to_string(), next_qty));
+    }
+    if already_bumped {
+        return false;
     }
     let mut m = deps
         .dust_bump_tried
@@ -519,6 +529,35 @@ pub async fn reconcile_pair_immediately(
             orders_terminal,
         };
     };
+
+    // Fail-closed NaN safety: NEVER fire counter-orders while either non-terminal
+    // order failed cancellation (`orders_terminal == false`); let background
+    // reconciliation confirm terminal state before rescuing residual exposure.
+    if !orders_terminal {
+        deps.exec.bus.log(
+            "warn",
+            "策略",
+            format!(
+                "[对账中] 策略 {} 非终态订单撤单未确认终态，暂不触发补平防反向裸敞口（A={} / B={}）",
+                inst.display_tag(),
+                crate::core::util::fmt_num(net_a),
+                crate::core::util::fmt_num(net_b)
+            ),
+        );
+        return ImmediateReconcileOutcome {
+            post_net_a: net_a,
+            post_net_b: net_b,
+            filled_delta_a: net_a - pre_net_a,
+            filled_delta_b: net_b - pre_net_b,
+            px_a: snap_px_a,
+            px_b: snap_px_b,
+            triggered_rescue: false,
+            heavy_leg_reduced: false,
+            recovered: false,
+            snapshot_ok: false,
+            orders_terminal: false,
+        };
+    }
 
     let outcome = execute_anomaly_rescue(
         deps,

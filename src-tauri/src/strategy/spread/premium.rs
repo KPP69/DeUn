@@ -1066,6 +1066,29 @@ pub fn rolling_profile_with_thresholds(
                 .collect();
             let valid_minutes = pts.len();
             if valid_minutes == 0 {
+                // Cache empty cold-start result so 200 warming symbols do not take
+                // `MIDLINE_CACHE.write()` on every 8ms tick.
+                let empty_prof = RollingProfile {
+                    midline_bps: 0.0,
+                    upper_bps: 0.0,
+                    lower_bps: 0.0,
+                    qualified: false,
+                    sell_min_per_day: 0.0,
+                    buy_min_per_day: 0.0,
+                    min_freq_per_day: 0.0,
+                    valid_minutes: 0,
+                    midline_2h_bps: None,
+                    drift_bps: 0.0,
+                    drifting: false,
+                };
+                ring.cached_profile = Some((
+                    cutoff_min,
+                    window_ms,
+                    fees_bits,
+                    min_upper_bits,
+                    min_lower_bits,
+                    empty_prof,
+                ));
                 return None;
             }
             let stats = compute_pair_stats(&pts, now, fees);

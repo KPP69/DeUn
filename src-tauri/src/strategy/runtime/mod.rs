@@ -121,15 +121,6 @@ pub fn bump_epoch_and_clear_cancel(strategy_id: &str) -> u64 {
     })
 }
 
-/// Advance the control mutation epoch for every tracked strategy (called on `disable_all_strategies`).
-pub fn bump_all_strategy_control_epochs() {
-    let next = next_control_epoch();
-    let mut map = crate::core::util::lock_recover(strategy_control_state());
-    for v in map.values_mut() {
-        v.epoch = next;
-    }
-}
-
 /// Current control mutation epoch for `strategy_id` (0 if never bumped).
 pub fn strategy_control_epoch(strategy_id: &str) -> u64 {
     crate::core::util::lock_recover(strategy_control_state())
@@ -518,14 +509,6 @@ impl RunnerDeps {
 
     pub fn get_or_create_cancel_flag(&self, id: &str) -> Arc<std::sync::atomic::AtomicBool> {
         get_or_create_cancel_flag(id)
-    }
-
-    pub fn signal_strategy_cancel(&self, id: &str) {
-        signal_strategy_cancel(id);
-    }
-
-    pub fn clear_strategy_cancel(&self, id: &str) {
-        clear_strategy_cancel(id);
     }
 }
 
@@ -1274,7 +1257,7 @@ pub async fn close_strategy_positions_with_context(
         .ok_or_else(|| format!("策略不存在：{strategy_id}"))?;
 
     let is_rotation = inst.kind == "rotation";
-    let rot_state = if is_rotation {
+    let mut rot_state = if is_rotation {
         Some(super::rotation::store::load_rotation_state(db, strategy_id))
     } else {
         None
@@ -1471,24 +1454,52 @@ pub async fn close_strategy_positions_with_context(
         return Ok("当前无持仓需要平仓".to_string());
     }
 
-    let pnl_of = |live: &Option<crate::core::types::AccountLive>, sym: &str| -> f64 {
-        live.as_ref()
-            .and_then(|l| l.positions.iter().find(|p| p.symbol.eq_ignore_ascii_case(sym)))
+    let pnl_of = |auth: &[crate::core::types::LivePosition],
+                  live: &Option<crate::core::types::AccountLive>,
+                  sym: &str|
+     -> f64 {
+        auth.iter()
+            .find(|p| p.symbol.eq_ignore_ascii_case(sym))
             .map(|p| p.unrealized_pnl)
+            .or_else(|| {
+                live.as_ref()
+                    .and_then(|l| l.positions.iter().find(|p| p.symbol.eq_ignore_ascii_case(sym)))
+                    .map(|p| p.unrealized_pnl)
+            })
             .unwrap_or(0.0)
     };
-    let entry_px_of = |live: &Option<crate::core::types::AccountLive>, sym: &str| -> Option<f64> {
-        live.as_ref()
-            .and_then(|l| l.positions.iter().find(|p| p.symbol.eq_ignore_ascii_case(sym)))
+    let entry_px_of = |auth: &[crate::core::types::LivePosition],
+                       live: &Option<crate::core::types::AccountLive>,
+                       sym: &str|
+     -> Option<f64> {
+        auth.iter()
+            .find(|p| p.symbol.eq_ignore_ascii_case(sym))
             .map(|p| p.entry_price)
             .filter(|px| px.is_finite() && *px > 0.0)
+            .or_else(|| {
+                live.as_ref()
+                    .and_then(|l| l.positions.iter().find(|p| p.symbol.eq_ignore_ascii_case(sym)))
+                    .map(|p| p.entry_price)
+                    .filter(|px| px.is_finite() && *px > 0.0)
+            })
     };
-    let mark_a = rescue::fallback_px_for(exec, live_a.as_ref(), &leg_a.exchange_id, &leg_a.symbol);
-    let mark_b = rescue::fallback_px_for(exec, live_b.as_ref(), &leg_b.exchange_id, &leg_b.symbol);
-    let upnl_a = pnl_of(&live_a, &leg_a.symbol);
-    let upnl_b = pnl_of(&live_b, &leg_b.symbol);
-    let entry_a = entry_px_of(&live_a, &leg_a.symbol);
-    let entry_b = entry_px_of(&live_b, &leg_b.symbol);
+    let mark_of = |auth: &[crate::core::types::LivePosition],
+                   live: &Option<crate::core::types::AccountLive>,
+                   ex: &str,
+                   sym: &str|
+     -> f64 {
+        auth.iter()
+            .find(|p| p.symbol.eq_ignore_ascii_case(sym))
+            .map(|p| p.mark_price)
+            .filter(|px| px.is_finite() && *px > 0.0)
+            .unwrap_or_else(|| rescue::fallback_px_for(exec, live.as_ref(), ex, sym))
+    };
+    let mark_a = mark_of(&pa, &live_a, &leg_a.exchange_id, &leg_a.symbol);
+    let mark_b = mark_of(&pb, &live_b, &leg_b.exchange_id, &leg_b.symbol);
+    let upnl_a = pnl_of(&pa, &live_a, &leg_a.symbol);
+    let upnl_b = pnl_of(&pb, &live_b, &leg_b.symbol);
+    let entry_a = entry_px_of(&pa, &live_a, &leg_a.symbol);
+    let entry_b = entry_px_of(&pb, &live_b, &leg_b.symbol);
     let origin = format!("strategy:{strategy_id}");
 
     let fut_a = async {
@@ -1547,6 +1558,7 @@ pub async fn close_strategy_positions_with_context(
         .map(|(_, t)| t / 100.0)
         .unwrap_or_else(|| inst.params.effective_fee_b() / 10_000.0);
 
+    let mut succeeded_leg: Option<(crate::strategy::round_tracker::ClosedLeg, f64, f64)> = None;
     if let Some(res) = ra {
         match res {
             Ok(info) => {
@@ -1558,6 +1570,7 @@ pub async fn close_strategy_positions_with_context(
                 } else {
                     net_a.abs()
                 };
+                succeeded_leg = Some((crate::strategy::round_tracker::ClosedLeg::LegA, px, qty));
                 notional_usd += qty * px;
                 exit_fee_usd += qty * px * fee_rate_a;
                 let leg_pnl_a = match (
@@ -1583,6 +1596,7 @@ pub async fn close_strategy_positions_with_context(
                 } else {
                     net_b.abs()
                 };
+                succeeded_leg = Some((crate::strategy::round_tracker::ClosedLeg::LegB, px, qty));
                 notional_usd += qty * px;
                 exit_fee_usd += qty * px * fee_rate_b;
                 let leg_pnl_b = match (
@@ -1665,8 +1679,52 @@ pub async fn close_strategy_positions_with_context(
     }
 
     if !errors.is_empty() {
-        // Keep persisted `open_rounds` intact and do NOT write a partial-failure
-        // `StrategyRecord` so retrying the remaining leg never double-counts PnL.
+        // Persist the single succeeded leg's slice before returning Err so retrying
+        // the failed leg settles only the remaining leg with zero PnL/fee loss or double-counting.
+        if closed_legs == 1 {
+            if is_rotation {
+                if let Some(ref mut rs) = rot_state {
+                    if notional_usd.is_finite() && notional_usd > 0.0 {
+                        rs.closed_tranche_notional_usd += notional_usd;
+                    }
+                    if exit_fee_usd.is_finite() && exit_fee_usd > 0.0 {
+                        rs.closed_tranche_fee_usd += exit_fee_usd;
+                    }
+                    if realized_pnl.is_finite() {
+                        rs.closed_tranche_pnl_usd += realized_pnl;
+                    }
+                    if let Err(e) = super::rotation::store::save_rotation_state(
+                        db,
+                        strategy_id,
+                        rs,
+                        inst.record_only,
+                        now_ms(),
+                    ) {
+                        tracing::warn!(
+                            "[manual_close] save partial rotation_state failed for {strategy_id}: {e}"
+                        );
+                    }
+                    if let Some(cache) = rotation_cache {
+                        cache.evict(strategy_id);
+                    }
+                }
+            } else if let (Some(map), Some((leg, exit_px, closed_qty))) =
+                (open_rounds, succeeded_leg)
+            {
+                crate::strategy::round_tracker::record_partial_manual_close_leg(
+                    crate::strategy::round_tracker::PartialManualCloseInput {
+                        db,
+                        open_rounds: map,
+                        strategy_id: &inst.id,
+                        leg,
+                        exit_px,
+                        closed_qty,
+                        fee_rate_a,
+                        fee_rate_b,
+                    },
+                );
+            }
+        }
         let msg = errors.join("；");
         exec.bus.log(
             "error",

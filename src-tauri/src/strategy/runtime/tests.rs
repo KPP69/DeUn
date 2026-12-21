@@ -658,6 +658,9 @@ async fn manual_close_after_partial_leg_a_close_books_only_open_leg_b_pnl_and_fe
                 partial_closed: true,
                 qty_a: Some(0.0),
                 qty_b: Some(0.05),
+                closed_tranche_notional_usd: 0.0,
+                closed_tranche_fee_usd: 0.0,
+                closed_tranche_pnl_usd: 0.0,
             },
         );
     }
@@ -1299,6 +1302,9 @@ mod prop_tests {
                 partial_closed: false,
                 qty_a: None,
                 qty_b: None,
+                closed_tranche_notional_usd: 0.0,
+                closed_tranche_fee_usd: 0.0,
+                closed_tranche_pnl_usd: 0.0,
             },
         );
 

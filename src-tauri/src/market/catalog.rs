@@ -133,7 +133,7 @@ pub struct CommonSymbolRank {
 }
 
 type RankCacheKey = (String, String, u64);
-type RankCacheMap = HashMap<RankCacheKey, (u64, Arc<Vec<CommonSymbolRank>>)>;
+type RankCacheMap = HashMap<RankCacheKey, (u64, Option<Instant>, Arc<Vec<CommonSymbolRank>>)>;
 
 pub struct MarketCatalog {
     bus: EventBus,
@@ -359,7 +359,13 @@ impl MarketCatalog {
             let mut data = self.data.write().unwrap_or_else(|e| e.into_inner());
             let prev_bucket = data.remove(exchange_id).unwrap_or_default();
             let mut next_bucket = HashMap::with_capacity(rows.len());
+            let mut clear_enriched_syms: Vec<String> = Vec::new();
             for mut row in rows {
+                let has_fresh_bulk_bbo = row.bid_px.is_some_and(|p| p.is_finite() && p > 0.0)
+                    && row.ask_px.is_some_and(|p| p.is_finite() && p > 0.0);
+                if has_fresh_bulk_bbo {
+                    clear_enriched_syms.push(row.symbol.clone());
+                }
                 if let Some(prev) = prev_bucket.get(&row.symbol) {
                     // Preserve fresher live Quote fields when a periodic 6h catalog
                     // refresh returns None for dynamic pricing/funding columns.
@@ -395,6 +401,16 @@ impl MarketCatalog {
             }
             if !next_bucket.is_empty() {
                 data.insert(exchange_id.to_string(), next_bucket);
+            }
+            drop(data);
+            if !removed.is_empty() || !clear_enriched_syms.is_empty() {
+                let mut ts_map = self.enriched_at.write().unwrap_or_else(|e| e.into_inner());
+                for sym in &removed {
+                    ts_map.remove(&(exchange_id.to_string(), (*sym).to_string()));
+                }
+                for sym in clear_enriched_syms {
+                    ts_map.remove(&(exchange_id.to_string(), sym));
+                }
             }
             self.version
                 .fetch_add(1, std::sync::atomic::Ordering::Release);
@@ -452,6 +468,10 @@ impl MarketCatalog {
                 if rows.is_empty() {
                     let (existing_rows, _) = self.venue_status(exchange_id);
                     if existing_rows > 0 {
+                        self.error_at
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .insert(exchange_id.to_string(), Instant::now());
                         tracing::warn!(
                             "[REST] {} 全量行情刷新返回空列表，保留现有 {existing_rows} 个交易对",
                             crate::core::util::exchange_label(exchange_id)
@@ -1000,18 +1020,19 @@ impl MarketCatalog {
                 .get_mut(&row.exchange_id)
                 .and_then(|bucket| bucket.get_mut(&row.symbol))
             {
-                let mut bbo_updated = false;
                 if row.bid_px != old_bid && cur.bid_px != row.bid_px {
                     cur.bid_px = row.bid_px;
                     changed = true;
-                    bbo_updated = true;
                 }
                 if row.ask_px != old_ask && cur.ask_px != row.ask_px {
                     cur.ask_px = row.ask_px;
                     changed = true;
-                    bbo_updated = true;
                 }
-                if bbo_updated {
+                // Refresh `enriched_at` whenever live enrichment returns a valid BBO,
+                // even if values are unchanged, so re-enriched rows never falsely expire.
+                if row.bid_px.is_some_and(|p| p.is_finite() && p > 0.0)
+                    && row.ask_px.is_some_and(|p| p.is_finite() && p > 0.0)
+                {
                     enriched_bbo_keys.push(key);
                 }
                 if row.mid_px != old_mid && cur.mid_px != row.mid_px {
@@ -1026,13 +1047,21 @@ impl MarketCatalog {
             }
         }
         drop(data);
+        let mut refreshed_expired = false;
         if !enriched_bbo_keys.is_empty() {
+            const ENRICH_BBO_TTL: Duration = Duration::from_secs(60);
             let mut ts_map = self.enriched_at.write().unwrap_or_else(|e| e.into_inner());
             for k in enriched_bbo_keys {
+                if ts_map
+                    .get(&k)
+                    .is_some_and(|prev| now_enrich.saturating_duration_since(*prev) > ENRICH_BBO_TTL)
+                {
+                    refreshed_expired = true;
+                }
                 ts_map.insert(k, now_enrich);
             }
         }
-        if changed {
+        if changed || refreshed_expired {
             self.version
                 .fetch_add(1, std::sync::atomic::Ordering::Release);
         }
@@ -1162,10 +1191,12 @@ impl MarketCatalog {
         );
         let data = self.data.read().unwrap_or_else(|e| e.into_inner());
         let ver = self.catalog_version();
+        let now_rank = Instant::now();
         {
             let c = crate::core::util::lock_recover(&self.rank_cache);
-            if let Some((cached_ver, rows)) = c.get(&cache_key) {
-                if *cached_ver == ver {
+            if let Some((cached_ver, earliest_exp, rows)) = c.get(&cache_key) {
+                let not_expired = earliest_exp.is_none_or(|exp| now_rank < exp);
+                if *cached_ver == ver && not_expired {
                     return (**rows).clone();
                 }
             }
@@ -1202,21 +1233,33 @@ impl MarketCatalog {
 
         const ENRICH_BBO_TTL: Duration = Duration::from_secs(60);
         let enriched_ts = self.enriched_at.read().unwrap_or_else(|e| e.into_inner());
+        let earliest_expiry = std::cell::Cell::new(None::<Instant>);
         let best_price = |row: &MarketInfo| -> Option<f64> {
-            let bbo_fresh = enriched_ts
+            let bbo_fresh = if let Some(&ts) = enriched_ts
                 .get(&(row.exchange_id.clone(), row.symbol.clone()))
-                .map(|t| t.elapsed() <= ENRICH_BBO_TTL)
-                .unwrap_or(true);
+            {
+                let fresh = now_rank.saturating_duration_since(ts) <= ENRICH_BBO_TTL;
+                if fresh {
+                    let exp = ts + ENRICH_BBO_TTL;
+                    let cur = earliest_expiry.get();
+                    if cur.is_none_or(|prev| exp < prev) {
+                        earliest_expiry.set(Some(exp));
+                    }
+                }
+                fresh
+            } else {
+                true
+            };
             if bbo_fresh {
                 if let (Some(b), Some(a)) = (row.bid_px, row.ask_px) {
-                    if b > 0.0 && a > 0.0 {
+                    if b.is_finite() && a.is_finite() && b > 0.0 && a > 0.0 {
                         return Some((b + a) * 0.5);
                     }
                 }
             }
             row.mark_px
-                .filter(|p| *p > 0.0)
-                .or_else(|| row.mid_px.filter(|p| *p > 0.0))
+                .filter(|p| p.is_finite() && *p > 0.0)
+                .or_else(|| row.mid_px.filter(|p| p.is_finite() && *p > 0.0))
         };
 
         fn lev_u32(v: Option<f64>) -> Option<u32> {
@@ -1294,8 +1337,13 @@ impl MarketCatalog {
                 })
                 .then_with(|| a.base_symbol.cmp(&b.base_symbol))
         });
-        crate::core::util::lock_recover(&self.rank_cache)
-            .insert(cache_key, (ver, Arc::new(out.clone())));
+        let mut rc = crate::core::util::lock_recover(&self.rank_cache);
+        if rc.len() > 32 {
+            rc.retain(|_, (cached_ver, exp, _)| {
+                *cached_ver == ver && exp.is_none_or(|e| now_rank < e)
+            });
+        }
+        rc.insert(cache_key, (ver, earliest_expiry.get(), Arc::new(out.clone())));
         out
     }
 }

@@ -162,13 +162,7 @@ impl ArcusAdapter {
         if v.get("method").is_some() || (v.get("status").is_some() && v.get("id").is_some()) {
             let rid = id_str(&v["id"]);
             if !rid.is_empty() && self.ws_rpc.resolve(&rid, v.clone()) {
-                let is_err = v["status"].as_u64().is_some_and(|s| s >= 400)
-                    || v.get("error").is_some_and(|e| !e.is_null());
-                if is_err {
-                    self.note_ws_heartbeat();
-                } else {
-                    self.note_ws_frame();
-                }
+                self.note_ws_heartbeat();
                 return None;
             }
         }
@@ -354,29 +348,16 @@ impl ArcusAdapter {
                 }
             });
         }
-        let mut st = self.ws_state.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(sess) = st.session.as_mut() {
-            if sess.first_frame_ms.is_none() {
-                let connect_ms = recv.saturating_duration_since(sess.connected_at).as_millis();
-                sess.first_frame_ms = Some(connect_ms);
-                let apply_ms = recv.elapsed().as_millis();
-                drop(st);
-                self.log(
-                    "debug",
-                    format!(
-                        "[私有 WS] {} 首帧：连接后 {connect_ms}ms，帧到持仓 {apply_ms}ms",
-                        self.account_tag()
-                    ),
-                );
-            }
-        }
+        self.maybe_log_first_frame(recv);
     }
 
     fn on_orders_frame(&self, contents: &Value) {
         if !self.running.load(std::sync::atomic::Ordering::Acquire) {
             return;
         }
-        self.note_ws_frame();
+        // Order-only frames prove socket liveness but must not clear `degraded`
+        // before an authoritative position snapshot arrives.
+        self.note_ws_heartbeat();
         if let Some(open_arr) = contents["openOrders"].as_array() {
             let open: Vec<Order> = open_arr
                 .iter()
@@ -471,7 +452,7 @@ impl ArcusAdapter {
         if let Some(live) = latest_live {
             self.publish_ws_recovered_live(live);
         } else {
-            self.note_ws_frame();
+            self.note_ws_heartbeat();
         }
     }
 
@@ -788,9 +769,10 @@ mod tests {
             assert!(entry.degraded);
             assert_eq!(entry.source, "rest");
         }
-        // Degraded recovery via `note_ws_frame()` must patch status/degraded/source in place
+        // Degraded recovery via `publish_ws_recovered_live` must clear degraded/source
         // without wiping fill-derived `live.positions`.
-        adapter.note_ws_frame();
+        let recovered = live.read().unwrap().get("acc-arcus-bal").unwrap().clone();
+        adapter.publish_ws_recovered_live(recovered);
         {
             let map = live.read().unwrap();
             let entry = map.get("acc-arcus-bal").unwrap();

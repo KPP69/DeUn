@@ -148,6 +148,15 @@ export default function RotationStrategyEditor({
     }
   };
 
+  const clearFieldErrors = (...keys: string[]) => {
+    setErrors((prev) => {
+      if (!keys.some((k) => prev[k])) return prev;
+      const next = { ...prev };
+      for (const k of keys) delete next[k];
+      return next;
+    });
+  };
+
   const numField = (
     k: RotationNumericParamKey,
     label: string,
@@ -196,11 +205,17 @@ export default function RotationStrategyEditor({
             title="A 腿"
             exchangeOptions={exchangeOptions}
             exchangeValue={rotDraft.exA}
-            onExchangeChange={(v) => patchRot({ exA: v, accA: "" })}
+            onExchangeChange={(v) => {
+              patchRot({ exA: v, accA: "" });
+              clearFieldErrors("accA", "legA");
+            }}
             availableAccounts={accountsA}
             allAccountsCount={allAccountsA.length}
             accountValue={rotDraft.accA}
-            onAccountChange={(v) => patchRot({ accA: v })}
+            onAccountChange={(v) => {
+              patchRot({ accA: v });
+              clearFieldErrors("accA", "legA");
+            }}
             accountError={errors.accA ?? errors.legA}
             availableUsd={availA}
             lowMargin={availA != null && requiredMarginUsd != null && availA < requiredMarginUsd}
@@ -210,11 +225,17 @@ export default function RotationStrategyEditor({
             title="B 腿"
             exchangeOptions={exchangeOptions}
             exchangeValue={rotDraft.exB}
-            onExchangeChange={(v) => patchRot({ exB: v, accB: "" })}
+            onExchangeChange={(v) => {
+              patchRot({ exB: v, accB: "" });
+              clearFieldErrors("accB", "legB");
+            }}
             availableAccounts={accountsB}
             allAccountsCount={allAccountsB.length}
             accountValue={rotDraft.accB}
-            onAccountChange={(v) => patchRot({ accB: v })}
+            onAccountChange={(v) => {
+              patchRot({ accB: v });
+              clearFieldErrors("accB", "legB");
+            }}
             accountError={errors.accB ?? errors.legB}
             availableUsd={availB}
             lowMargin={availB != null && requiredMarginUsd != null && availB < requiredMarginUsd}

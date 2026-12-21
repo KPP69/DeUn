@@ -255,56 +255,59 @@ pub(crate) fn apply_flash0_stickiness(
 /// corrupt payloads never silently drop live positions.
 pub(crate) fn try_parse_clearinghouse_state(v: &Value) -> Result<Snapshot, String> {
     let margin = &v["marginSummary"];
-    let equity = f64_from(&margin["accountValue"]);
+    let equity = parse_finite_f64(&margin["accountValue"])
+        .ok_or_else(|| "Hyperliquid clearinghouseState 缺少有效 marginSummary.accountValue".to_string())?;
     let margin_used = f64_from(&margin["totalMarginUsed"]);
-    let withdrawable = f64_from(&v["withdrawable"]);
+    let withdrawable = parse_finite_f64(&v["withdrawable"])
+        .ok_or_else(|| "Hyperliquid clearinghouseState 缺少有效 withdrawable".to_string())?;
+    let list = v["assetPositions"]
+        .as_array()
+        .ok_or_else(|| "Hyperliquid clearinghouseState 缺少 assetPositions 数组".to_string())?;
     let mut positions = Vec::new();
     let mut pnl = 0.0;
-    if let Some(list) = v["assetPositions"].as_array() {
-        for item in list {
-            let p = &item["position"];
-            if p.is_null() {
-                continue;
-            }
-            let Some(szi) = parse_finite_f64(&p["szi"]) else {
-                return Err(format!(
-                    "Hyperliquid 持仓数量格式异常：coin={} szi={}",
-                    p["coin"], p["szi"]
-                ));
-            };
-            if szi == 0.0 {
-                continue;
-            }
-            let upnl = f64_from(&p["unrealizedPnl"]);
-            pnl += upnl;
-            let liq_px = crate::core::market::opt_f64(&p["liquidationPx"]).filter(|v| *v > 0.0);
-            let margin_used = crate::core::market::opt_f64(&p["marginUsed"]).filter(|v| *v >= 0.0);
-            let is_isolated = p["leverage"]["type"]
-                .as_str()
-                .map(|t| t.eq_ignore_ascii_case("isolated"));
-            let leverage = crate::core::market::opt_f64(&p["leverage"]["value"]).filter(|v| *v > 0.0);
-            // Hyperliquid `cumFunding.sinceOpen` is positive when the user PAID funding;
-            // negate so `cum_funding_usd` uses `+` = received, `-` = paid uniformly.
-            let cum_funding_usd = crate::core::market::opt_f64(&p["cumFunding"]["sinceOpen"])
-                .map(|v| -v);
-            positions.push(LivePosition {
-                symbol: p["coin"].as_str().unwrap_or("").to_string(),
-                side: if szi >= 0.0 {
-                    "long".to_string()
-                } else {
-                    "short".to_string()
-                },
-                qty: szi.abs(),
-                entry_price: f64_from(&p["entryPx"]),
-                mark_price: f64_from(&p["positionValue"]) / szi.abs().max(1e-12),
-                unrealized_pnl: upnl,
-                liquidation_price: liq_px,
-                margin_used,
-                is_isolated,
-                leverage,
-                cum_funding_usd,
-            });
+    for item in list {
+        let p = &item["position"];
+        if p.is_null() {
+            continue;
         }
+        let Some(szi) = parse_finite_f64(&p["szi"]) else {
+            return Err(format!(
+                "Hyperliquid 持仓数量格式异常：coin={} szi={}",
+                p["coin"], p["szi"]
+            ));
+        };
+        if szi == 0.0 {
+            continue;
+        }
+        let upnl = f64_from(&p["unrealizedPnl"]);
+        pnl += upnl;
+        let liq_px = crate::core::market::opt_f64(&p["liquidationPx"]).filter(|v| *v > 0.0);
+        let margin_used = crate::core::market::opt_f64(&p["marginUsed"]).filter(|v| *v >= 0.0);
+        let is_isolated = p["leverage"]["type"]
+            .as_str()
+            .map(|t| t.eq_ignore_ascii_case("isolated"));
+        let leverage = crate::core::market::opt_f64(&p["leverage"]["value"]).filter(|v| *v > 0.0);
+        // Hyperliquid `cumFunding.sinceOpen` is positive when the user PAID funding;
+        // negate so `cum_funding_usd` uses `+` = received, `-` = paid uniformly.
+        let cum_funding_usd = crate::core::market::opt_f64(&p["cumFunding"]["sinceOpen"])
+            .map(|v| -v);
+        positions.push(LivePosition {
+            symbol: p["coin"].as_str().unwrap_or("").to_string(),
+            side: if szi >= 0.0 {
+                "long".to_string()
+            } else {
+                "short".to_string()
+            },
+            qty: szi.abs(),
+            entry_price: f64_from(&p["entryPx"]),
+            mark_price: f64_from(&p["positionValue"]) / szi.abs().max(1e-12),
+            unrealized_pnl: upnl,
+            liquidation_price: liq_px,
+            margin_used,
+            is_isolated,
+            leverage,
+            cum_funding_usd,
+        });
     }
     Ok(Snapshot {
         equity_usd: equity,
@@ -346,6 +349,33 @@ impl HyperliquidAdapter {
             }
         }
         None
+    }
+
+    pub(super) fn log_position_drift(&self, old_ps: &[LivePosition], new_ps: &[LivePosition]) {
+        let mut syms: Vec<&str> = new_ps.iter().map(|p| p.symbol.as_str()).collect();
+        for q in old_ps {
+            if !syms.contains(&q.symbol.as_str()) {
+                syms.push(&q.symbol);
+            }
+        }
+        let signed = |ps: &[LivePosition], s: &str| {
+            ps.iter()
+                .find(|p| p.symbol == s)
+                .map(|p| if p.side == "long" { p.qty } else { -p.qty })
+                .unwrap_or(0.0)
+        };
+        for s in syms {
+            let (o, n) = (signed(old_ps, s), signed(new_ps, s));
+            if (o - n).abs() > self.step_for(s).unwrap_or(0.0).max(1e-9) {
+                self.log(
+                    "warn",
+                    format!(
+                        "[REST] {} 持仓对账偏差：{s} 本地 {o:+} → 快照 {n:+}",
+                        self.account_tag()
+                    ),
+                );
+            }
+        }
     }
 
     pub(crate) fn publish_live(&self, source: &'static str) {
@@ -401,27 +431,7 @@ impl HyperliquidAdapter {
         // D10 §6: flag drift bigger than one step (snapshot wins; log
         // only, never block or retry). Logged outside `self.live.write()`.
         if let Some(old_ps) = old_positions {
-            let mut syms: Vec<&str> = live.positions.iter().map(|p| p.symbol.as_str()).collect();
-            for q in &old_ps {
-                if !syms.contains(&q.symbol.as_str()) {
-                    syms.push(&q.symbol);
-                }
-            }
-            for s in syms {
-                let signed = |ps: &[LivePosition]| {
-                    ps.iter()
-                        .find(|p| p.symbol == s)
-                        .map(|p| if p.side == "long" { p.qty } else { -p.qty })
-                        .unwrap_or(0.0)
-                };
-                let (o, n) = (signed(&old_ps), signed(&live.positions));
-                if (o - n).abs() > self.step_for(s).unwrap_or(0.0).max(1e-9) {
-                    self.log(
-                        "warn",
-                        format!("[REST] {} 持仓对账偏差：{s} 本地 {o:+} → 快照 {n:+}", self.account_tag()),
-                    );
-                }
-            }
+            self.log_position_drift(&old_ps, &live.positions);
         }
         self.bus.publish(AppEvent::AccountLive(live));
     }
@@ -593,8 +603,12 @@ impl HyperliquidAdapter {
         match io {
             Ok(io_snap) => snap = merge_perp(snap, io_snap),
             Err(e) => {
-                // Preserve cached `io` leg on transient error so Entropy positions never
-                // vanish; do not mutate `ws_legs` before `accept_snapshot` passes.
+                // Fail closed when this adapter owns `dex = Some("io")` (Entropy) or
+                // during an authoritative forced fetch so stale/empty `io` cache can
+                // never be mistaken for live zero positions.
+                if self.dex.is_some() || force {
+                    return Err(format!("子账户(io)读取失败：{e}"));
+                }
                 let cached_io = self
                     .ws_legs
                     .lock()
@@ -803,28 +817,7 @@ impl HyperliquidAdapter {
             .note_snapshot(&self.account_id, fetched.effective_ts);
         if check_drift {
             if let Some(old_ps) = old_positions {
-                let mut syms: Vec<&str> =
-                    snap.positions.iter().map(|p| p.symbol.as_str()).collect();
-                for q in &old_ps {
-                    if !syms.contains(&q.symbol.as_str()) {
-                        syms.push(&q.symbol);
-                    }
-                }
-                for s in syms {
-                    let signed = |ps: &[LivePosition]| {
-                        ps.iter()
-                            .find(|p| p.symbol == s)
-                            .map(|p| if p.side == "long" { p.qty } else { -p.qty })
-                            .unwrap_or(0.0)
-                    };
-                    let (o, n) = (signed(&old_ps), signed(&snap.positions));
-                    if (o - n).abs() > self.step_for(s).unwrap_or(0.0).max(1e-9) {
-                        self.log(
-                            "warn",
-                            format!("[REST] {} 持仓对账偏差：{s} 本地 {o:+} → 快照 {n:+}", self.account_tag()),
-                        );
-                    }
-                }
+                self.log_position_drift(&old_ps, &snap.positions);
             }
         }
         self.bus.publish(AppEvent::AccountLive(live));

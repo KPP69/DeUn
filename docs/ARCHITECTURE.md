@@ -27,7 +27,7 @@
 | `src-tauri/src/market/` | 双层索引目录（`catalog.rs`）与账户唯一写者（`sync.rs`） |
 | `src-tauri/src/data_engine/` | SQLite WAL（`mod.rs`，含 `PRAGMA user_version` v1 迁移）与行情 WS |
 | `src-tauri/src/store/` | 内存订单/成交存储（`orders.rs`，`VecDeque` O(1) 终态淘汰） |
-| `src-tauri/src/reconcile/` | 统一对账中心（20s/1s 校对 + `SyncWatermark` 单调守卫） |
+| `src-tauri/src/reconcile/` | 统一对账中心（30s/120s 校对 + `SyncWatermark` 单调守卫） |
 | `src-tauri/src/execution/` | 唯一写路径、保证金硬熔断（`validate_pre_trade_margin_cap`）与 `hedge.rs` |
 | `src-tauri/src/strategy/` | `runtime/`（含 `RoundLockOutcome`）、`rescue/`、`spread/` 与 `rotation/` |
 | `src-tauri/src/commands/` | Tauri IPC 薄封装（36 命令，统一 `camelCase` DTO） |

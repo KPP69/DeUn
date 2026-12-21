@@ -777,19 +777,37 @@ impl DataEngine {
             replace_local,
             fills: fills.to_vec(),
         };
-        if let Err(err) = tx.try_send(cmd) {
-            let (reason, failed_cmd) = match err {
-                std::sync::mpsc::TrySendError::Full(c) => ("channel full", c),
-                std::sync::mpsc::TrySendError::Disconnected(c) => ("channel disconnected", c),
-            };
-            tracing::error!(
-                "[order_history] writer {reason} for fills ({cloid}); falling back to sync write"
-            );
-            let mut conn = self.lock();
-            if let Err(e) = execute_order_write_batch(&mut conn, &[failed_cmd]) {
-                tracing::error!(
-                    "[order_history] sync fallback failed for fills ({cloid}): {e}"
+        match tx.try_send(cmd) {
+            Ok(()) => {}
+            Err(std::sync::mpsc::TrySendError::Full(cmd)) => {
+                // Preserve strict FIFO ordering against queued saves/purges when saturated:
+                // block on the cloned sender (`tx`, no mutex held); only bypass to `self.conn`
+                // if the writer thread has disconnected.
+                tracing::warn!(
+                    "[order_history] writer channel full for fills ({cloid}); blocking to preserve FIFO order"
                 );
+                if let Err(std::sync::mpsc::SendError(failed_cmd)) = tx.send(cmd) {
+                    tracing::error!(
+                        "[order_history] writer disconnected for fills ({cloid}); falling back to sync write"
+                    );
+                    let mut conn = self.lock();
+                    if let Err(e) = execute_order_write_batch(&mut conn, &[failed_cmd]) {
+                        tracing::error!(
+                            "[order_history] sync fallback failed for fills ({cloid}): {e}"
+                        );
+                    }
+                }
+            }
+            Err(std::sync::mpsc::TrySendError::Disconnected(failed_cmd)) => {
+                tracing::error!(
+                    "[order_history] writer channel disconnected for fills ({cloid}); falling back to sync write"
+                );
+                let mut conn = self.lock();
+                if let Err(e) = execute_order_write_batch(&mut conn, &[failed_cmd]) {
+                    tracing::error!(
+                        "[order_history] sync fallback failed for fills ({cloid}): {e}"
+                    );
+                }
             }
         }
     }

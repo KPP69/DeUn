@@ -325,7 +325,7 @@ impl OndoPerpsAdapter {
         let Some(arr) = data.as_array() else {
             return;
         };
-        self.note_ws_frame();
+        self.note_ws_heartbeat();
         let mut open_orders: Vec<crate::core::types::Order> = Vec::new();
         for item in arr {
             let mut info = self.parse_order_object(item);
@@ -410,29 +410,9 @@ impl OndoPerpsAdapter {
         if let Some(live) = latest_live {
             self.publish_ws_recovered_live(live);
         } else {
-            self.note_ws_frame();
+            self.note_ws_heartbeat();
         }
     }
-
-    fn maybe_log_first_frame(&self, recv: Instant) {
-        let mut st = self.ws_state.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(sess) = st.session.as_mut() {
-            if sess.first_frame_ms.is_none() {
-                let connect_ms = recv.saturating_duration_since(sess.connected_at).as_millis();
-                sess.first_frame_ms = Some(connect_ms);
-                let apply_ms = recv.elapsed().as_millis();
-                drop(st);
-                self.log(
-                    "debug",
-                    format!(
-                        "[私有 WS] {} 首帧：连接后 {connect_ms}ms，帧到持仓 {apply_ms}ms",
-                        self.account_tag()
-                    ),
-                );
-            }
-        }
-    }
-
 }
 
 #[async_trait::async_trait]
@@ -744,8 +724,9 @@ mod tests {
         }
 
         adapter.running.store(true, std::sync::atomic::Ordering::SeqCst);
-        // Degraded recovery must patch in place without wiping `live.positions`.
-        adapter.note_ws_frame();
+        // Degraded recovery must clear degraded/source without wiping `live.positions`.
+        let recovered = live.read().unwrap().get("acc-ondo-2").unwrap().clone();
+        adapter.publish_ws_recovered_live(recovered);
         {
             let map = live.read().unwrap();
             let entry = map.get("acc-ondo-2").unwrap();

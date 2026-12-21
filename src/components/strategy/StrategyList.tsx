@@ -309,9 +309,12 @@ export default function StrategyList({
           pendingDisable && (
             <>
               <div>停用后该策略不再开仓，正在执行的平仓逻辑也会停止，并撤销该策略挂出的活动委托。</div>
-              {pendingDisable.statusPhase === "holding" && (
+              {pendingDisable.statusPhase != null &&
+                ["holding", "rescuing", "reconciling", "paused"].includes(
+                  pendingDisable.statusPhase,
+                ) && (
                 <div className="mt-1.5 text-xs text-ds-warn">
-                  当前策略存在持仓，停用不会自动平仓，请前往交易页处理。
+                  当前策略存在持仓或异常状态（{pendingDisable.statusPhase}），停用不会自动平仓，请前往交易页处理。
                 </div>
               )}
             </>
@@ -333,11 +336,21 @@ export default function StrategyList({
         message={
           pendingDelete && (
             <>
-              删除策略实例「
-              {pendingDelete.mode === "auto"
-                ? "自动选标的"
-                : `${displaySymbol(pendingDelete.legA.symbol)} ↔ ${displaySymbol(pendingDelete.legB.symbol)}`}
-              」？该操作不可撤销。
+              <div>
+                删除策略实例「
+                {pendingDelete.mode === "auto"
+                  ? "自动选标的"
+                  : `${displaySymbol(pendingDelete.legA.symbol)} ↔ ${displaySymbol(pendingDelete.legB.symbol)}`}
+                」？该操作不可撤销。
+              </div>
+              {pendingDelete.statusPhase != null &&
+                ["holding", "rescuing", "reconciling", "paused"].includes(
+                  pendingDelete.statusPhase,
+                ) && (
+                <div className="mt-1.5 text-xs text-ds-warn">
+                  当前策略存在持仓或异常状态（{pendingDelete.statusPhase}），删除不会自动平仓，请确认持仓已妥善处理。
+                </div>
+              )}
             </>
           )
         }

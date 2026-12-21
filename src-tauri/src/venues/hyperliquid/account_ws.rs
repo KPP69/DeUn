@@ -515,30 +515,7 @@ impl HyperliquidAdapter {
         let (live, old_positions, margin_changed, positions_changed) = outcome;
         self.orders.note_snapshot(&self.account_id, recv);
         if let Some(old_ps) = old_positions {
-            let mut syms: Vec<&str> = live.positions.iter().map(|p| p.symbol.as_str()).collect();
-            for q in &old_ps {
-                if !syms.contains(&q.symbol.as_str()) {
-                    syms.push(&q.symbol);
-                }
-            }
-            for s in syms {
-                let signed = |ps: &[crate::core::types::LivePosition]| {
-                    ps.iter()
-                        .find(|p| p.symbol == s)
-                        .map(|p| if p.side == "long" { p.qty } else { -p.qty })
-                        .unwrap_or(0.0)
-                };
-                let (o, n) = (signed(&old_ps), signed(&live.positions));
-                if (o - n).abs() > self.step_for(s).unwrap_or(0.0).max(1e-9) {
-                    self.log(
-                        "warn",
-                        format!(
-                            "[REST] {} 持仓对账偏差：{s} 本地 {o:+} → 快照 {n:+}",
-                            self.account_tag()
-                        ),
-                    );
-                }
-            }
+            self.log_position_drift(&old_ps, &live.positions);
         }
         // Mark the socket alive and publish once only after `accept_snapshot` and merge.
         self.publish_ws_recovered_live(live);
@@ -557,22 +534,7 @@ impl HyperliquidAdapter {
         }
         // First-frame instrumentation: dial → frame
         // plus frame → published position, logged once per connection.
-        let mut st = self.ws_state.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(sess) = st.session.as_mut() {
-            if sess.first_frame_ms.is_none() {
-                let connect_ms = recv.saturating_duration_since(sess.connected_at).as_millis();
-                sess.first_frame_ms = Some(connect_ms);
-                let apply_ms = recv.elapsed().as_millis();
-                drop(st);
-                self.log(
-                    "debug",
-                    format!(
-                        "[私有 WS] {} 首帧：连接后 {connect_ms}ms，帧到持仓 {apply_ms}ms",
-                        self.account_tag()
-                    ),
-                );
-            }
-        }
+        self.maybe_log_first_frame(recv);
     }
 
     /// An `openOrders` frame replaces the store's open list for this
@@ -586,7 +548,7 @@ impl HyperliquidAdapter {
         if !dex.is_empty() && dex != "io" {
             return;
         }
-        self.note_ws_frame();
+        self.note_ws_heartbeat();
         let my_dex = self.dex_name();
         let has_sibling_hl = !my_dex.is_empty() && self.has_sibling_main_hl_account();
         let merged = {
@@ -655,7 +617,7 @@ impl HyperliquidAdapter {
         if updates.is_empty() {
             return;
         }
-        self.note_ws_frame();
+        self.note_ws_heartbeat();
         for info in &updates {
             if is_owned_by_other_account(
                 &self.orders,
@@ -733,7 +695,7 @@ impl HyperliquidAdapter {
         if let Some(live) = latest_live {
             self.publish_ws_recovered_live(live);
         } else {
-            self.note_ws_frame();
+            self.note_ws_heartbeat();
         }
         // Group by cloid: one append per order keeps the store write
         // to one lock per order, not one per fill.
@@ -1328,7 +1290,8 @@ mod tests {
             st.degraded = true;
         }
 
-        a.note_ws_frame();
+        let recovered = live_of(&live);
+        a.publish_ws_recovered_live(recovered);
 
         let l = live_of(&live);
         assert!(!l.degraded);

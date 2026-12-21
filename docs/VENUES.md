@@ -68,6 +68,6 @@
 ### 能力矩阵扩展（保护单与轮换策略契约）
 `src-tauri/src/venues/mod.rs` 中的 `VenueCapabilities` 统一声明所有交易所差异，策略层零硬编码交易所 ID：
 - `atomic_tpsl_pair` / `max_position_tpsl_groups`：Arcus 需通过 `ExchangeAdapter::place_tpsl_pair` 原子提交 SL+TP 对（单标的最多 1 组 `positionTpsl`），其余支持条件单的交易所按独立 SL/TP 同步。
-- `native_liquidation_price`：Hyperliquid / Entropy / Lighter / Ondo Perps 直接回报强平价；Arcus 为 `false`，由走廊模型反推保护止损基准。
+- `native_liquidation_price`：Hyperliquid / Entropy / Lighter / Arcus / Ondo Perps 均直接回报强平价（`true`）；缺失时由走廊模型反推保护止损基准。
 - `trigger_limit_orders` / `isolated_margin_only` / `ws_trading` / `server_time_endpoint`：统一驱动保护单类型、逐仓保证金约束与服务器校时 (`Venue::fetch_server_time_ms`)。
 - 所有条件单触发价统一经 `src-tauri/src/core/precision.rs::align_trigger_price` 按「宁早勿晚」方向对齐。

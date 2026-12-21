@@ -734,7 +734,7 @@ impl LighterAdapter {
             // Fast path: if private WS already pushed a terminal/filled frame
             // while `sendTx` was in flight, return immediately (0ms, 0 REST).
             if let Some(o) = self.orders.get(&cloid) {
-                if o.status.is_terminal() || o.filled_quantity > 0.0 {
+                if o.status.is_terminal() {
                     return Ok(Order::from(&o));
                 }
             }
@@ -755,7 +755,7 @@ impl LighterAdapter {
                     _ = tokio::time::sleep(wait_dur) => false,
                 };
                 if let Some(o) = self.orders.get(&cloid) {
-                    if o.status.is_terminal() || o.filled_quantity > 0.0 {
+                    if o.status.is_terminal() {
                         return Ok(Order::from(&o));
                     }
                 }
@@ -767,7 +767,7 @@ impl LighterAdapter {
                 if let Ok(v) = self.account_orders_by_client_index(client_order_index).await {
                     if let Some(row) = Self::orders_of(&v).into_iter().next() {
                         let parsed = self.parse_order_object(&row, &cloid);
-                        if parsed.status.is_terminal() || parsed.filled_quantity > 0.0 {
+                        if parsed.status.is_terminal() {
                             return Ok(Order::from(&parsed));
                         }
                         last_parsed = Some(parsed);
@@ -791,9 +791,7 @@ impl LighterAdapter {
                                 {
                                     if let Some(row) = Self::orders_of(&v).into_iter().next() {
                                         let parsed = self.parse_order_object(&row, &cloid);
-                                        if parsed.status.is_terminal()
-                                            || parsed.filled_quantity > 0.0
-                                        {
+                                        if parsed.status.is_terminal() {
                                             return Ok(Order::from(&parsed));
                                         }
                                         last_parsed = Some(parsed);

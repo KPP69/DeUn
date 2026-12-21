@@ -19,14 +19,27 @@ enum ProxyFileState {
     Invalid,
 }
 
+fn resolve_proxy_with(
+    file_state: ProxyFileState,
+    env_p: Option<String>,
+    reg_p: Option<String>,
+) -> Option<String> {
+    match file_state {
+        ProxyFileState::Valid(u) => Some(u),
+        ProxyFileState::Invalid => None,
+        ProxyFileState::Absent => env_p.or(reg_p),
+    }
+}
+
 /// Effective proxy URL, if any.
 /// When `proxy.json` exists but is invalid/unsupported, fail closed (return `None`
 /// for direct connection with `.no_proxy()`) rather than falling back to env/registry.
 pub fn resolve_proxy() -> Option<String> {
     match read_proxy_file_state() {
-        ProxyFileState::Valid(u) => Some(u),
-        ProxyFileState::Invalid => None,
-        ProxyFileState::Absent => env_proxy().or_else(registry_proxy),
+        s @ (ProxyFileState::Valid(_) | ProxyFileState::Invalid) => {
+            resolve_proxy_with(s, None, None)
+        }
+        ProxyFileState::Absent => resolve_proxy_with(ProxyFileState::Absent, env_proxy(), registry_proxy()),
     }
 }
 
@@ -72,9 +85,8 @@ fn env_proxy() -> Option<String> {
     None
 }
 
-fn read_proxy_file_state() -> ProxyFileState {
-    let path = crate::portable::data_dir().join("proxy.json");
-    let text = match std::fs::read_to_string(&path) {
+fn parse_proxy_file_state_at(path: &std::path::Path) -> ProxyFileState {
+    let text = match std::fs::read_to_string(path) {
         Ok(t) => t,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return ProxyFileState::Absent,
         Err(e) => {
@@ -99,6 +111,11 @@ fn read_proxy_file_state() -> ProxyFileState {
         Some(u) => ProxyFileState::Valid(u),
         None => ProxyFileState::Invalid,
     }
+}
+
+fn read_proxy_file_state() -> ProxyFileState {
+    let path = crate::portable::data_dir().join("proxy.json");
+    parse_proxy_file_state_at(&path)
 }
 
 /// The user-configured proxy from `./data/proxy.json`, if set.
@@ -560,54 +577,44 @@ mod tests {
 
     #[test]
     fn invalid_proxy_file_does_not_fallback_to_env_proxy() {
-        let saved: Vec<(String, Option<String>)> =
-            ["HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy"]
-                .iter()
-                .map(|k| (k.to_string(), std::env::var(k).ok()))
-                .collect();
-        for k in ["HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy"] {
-            std::env::remove_var(k);
-        }
-        std::env::set_var("HTTP_PROXY", "http://127.0.0.1:8888");
+        // Pure temp-dir test: never mutates global HTTP_PROXY env vars or real ./data/proxy.json
+        // so parallel WS/network tests never race with this test.
+        let dir = std::env::temp_dir().join(format!("deun-proxy-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let path = dir.join("proxy.json");
+        let env_p = Some("http://127.0.0.1:8888".to_string());
 
-        let path = crate::portable::data_dir().join("proxy.json");
-        let prev = std::fs::read_to_string(&path).ok();
-        if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
+        // Absent file: falls back to env proxy.
+        assert_eq!(parse_proxy_file_state_at(&path), ProxyFileState::Absent);
+        assert_eq!(
+            resolve_proxy_with(parse_proxy_file_state_at(&path), env_p.clone(), None),
+            env_p
+        );
 
-        // Absent file: falls back to HTTP_PROXY.
-        let _ = std::fs::remove_file(&path);
-        assert_eq!(read_proxy_file_state(), ProxyFileState::Absent);
-        assert_eq!(resolve_proxy(), Some("http://127.0.0.1:8888".to_string()));
-
-        // Invalid socks5 proxy.json: fails closed (None), does NOT fall back to HTTP_PROXY.
+        // Invalid socks5 proxy.json: fails closed (None), does NOT fall back to env proxy.
         std::fs::write(&path, r#"{"url":"socks5://127.0.0.1:1080"}"#)
             .expect("write socks5 proxy.json");
-        assert_eq!(read_proxy_file_state(), ProxyFileState::Invalid);
-        assert_eq!(read_proxy_file_pub(), None);
-        assert_eq!(resolve_proxy(), None);
+        let st_socks = parse_proxy_file_state_at(&path);
+        assert_eq!(st_socks, ProxyFileState::Invalid);
+        assert_eq!(resolve_proxy_with(st_socks, env_p.clone(), None), None);
 
-        // Corrupt JSON proxy.json: fails closed (None), does NOT fall back to HTTP_PROXY.
+        // Corrupt JSON proxy.json: fails closed (None), does NOT fall back to env proxy.
         std::fs::write(&path, "{not valid json").expect("write corrupt proxy.json");
-        assert_eq!(read_proxy_file_state(), ProxyFileState::Invalid);
-        assert_eq!(read_proxy_file_pub(), None);
-        assert_eq!(resolve_proxy(), None);
+        let st_corrupt = parse_proxy_file_state_at(&path);
+        assert_eq!(st_corrupt, ProxyFileState::Invalid);
+        assert_eq!(resolve_proxy_with(st_corrupt, env_p.clone(), None), None);
 
-        match prev {
-            Some(old) => {
-                let _ = std::fs::write(&path, old);
-            }
-            None => {
-                let _ = std::fs::remove_file(&path);
-            }
-        }
-        for (k, v) in saved {
-            match v {
-                Some(v) => std::env::set_var(&k, v),
-                None => std::env::remove_var(&k),
-            }
-        }
+        // Valid proxy.json overrides env proxy.
+        std::fs::write(&path, r#"{"url":"http://127.0.0.1:7897"}"#)
+            .expect("write valid proxy.json");
+        let st_valid = parse_proxy_file_state_at(&path);
+        assert_eq!(st_valid, ProxyFileState::Valid("http://127.0.0.1:7897".to_string()));
+        assert_eq!(
+            resolve_proxy_with(st_valid, env_p, None),
+            Some("http://127.0.0.1:7897".to_string())
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

@@ -685,7 +685,7 @@ pub fn analyze_rotation_signals_with_pin(ctx: &RotationSignalCtx<'_>) -> Rotatio
                 s_1h_bps: s_1h_conservative,
                 c_eff_bps: rt_fee_bps,
                 lambda_f,
-                sigma_basis_bps: cur_basis.map(|b| b.abs()).unwrap_or(2.0).clamp(1.0, 150.0),
+                sigma_basis_bps: cur_basis.map(|b| (-b).max(0.0)).unwrap_or(2.0).clamp(1.0, 150.0),
                 kappa_b: 1.0,
                 close_corridor_pct: prelim_corr.close_trigger_fraction * 100.0,
                 sigma_mark_1h_pct: 0.60,

@@ -612,6 +612,26 @@ pub(crate) trait AccountWsLifecycle {
         self.ws_publish_live(source);
     }
 
+    /// Log first-frame latency (`connect -> frame`, `frame -> published`) once per WS session.
+    fn maybe_log_first_frame(&self, recv: Instant) {
+        let mut st = self.ws_state_lock().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(sess) = st.session.as_mut() {
+            if sess.first_frame_ms.is_none() {
+                let connect_ms = recv.saturating_duration_since(sess.connected_at).as_millis();
+                sess.first_frame_ms = Some(connect_ms);
+                let apply_ms = recv.elapsed().as_millis();
+                drop(st);
+                self.ws_log(
+                    "debug",
+                    format!(
+                        "[私有 WS] {} 首帧：连接后 {connect_ms}ms，帧到持仓 {apply_ms}ms",
+                        self.ws_account_tag()
+                    ),
+                );
+            }
+        }
+    }
+
     /// A heartbeat/pong frame arrived: refresh monotonic last-frame time
     /// without clearing `degraded`, `last_error`, or flipping `source` to `"ws"`.
     fn note_ws_heartbeat(&self) {
@@ -620,45 +640,6 @@ pub(crate) trait AccountWsLifecycle {
         }
         let mut st = self.ws_state_lock().lock().unwrap_or_else(|e| e.into_inner());
         st.on_frame(Instant::now());
-    }
-
-    /// One account data frame arrived: mark the socket live, clear degradation
-    /// and `last_error` (single lock), and log recovery once.
-    fn note_ws_frame(&self) {
-        if !self.ws_running_flag().load(Ordering::Acquire) {
-            return;
-        }
-        let mut st = self.ws_state_lock().lock().unwrap_or_else(|e| e.into_inner());
-        let was_degraded = st.degraded;
-        st.on_frame(Instant::now());
-        if was_degraded {
-            st.degraded = false;
-            drop(st);
-            let status = crate::core::util::live_status(true, false).to_string();
-            let updated = {
-                let mut map = crate::core::util::write_recover(self.live_map_ref());
-                if !self.ws_running_flag().load(Ordering::Acquire) {
-                    return;
-                }
-                *self.last_error_lock().lock().unwrap_or_else(|e| e.into_inner()) = None;
-                if let Some(entry) = map.get_mut(self.ws_account_id()) {
-                    entry.degraded = false;
-                    entry.status = status;
-                    entry.source = "ws".to_string();
-                    entry.error = None;
-                    entry.ts = crate::core::util::now_ms();
-                    Some(entry.clone())
-                } else {
-                    None
-                }
-            };
-            if let Some(live) = updated {
-                self.ws_bus_ref().publish(crate::bus::AppEvent::AccountLive(live));
-            } else {
-                self.ws_publish_live("ws");
-            }
-            self.ws_log("info", format!("[私有 WS] {} 数据已恢复", self.ws_account_tag()));
-        }
     }
 
     /// Complete a full account/positions WS frame: mark the socket healthy, clear
@@ -1273,15 +1254,17 @@ async fn run_private_ws_once<H: PrivateWsHandler>(
             }
             _ = health_tick.tick() => {
                 h.ws_health_tick();
-                let zombie = h
-                    .ws_state_lock()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .is_zombie_at(Instant::now());
+                let (zombie, silence_secs) = {
+                    let st = h
+                        .ws_state_lock()
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    (st.is_zombie_at(Instant::now()), st.silence_disconnect.as_secs())
+                };
                 if zombie {
                     detach(&format!("{venue} 私有 WS 僵尸连接重连"));
                     crate::net::ws::ws_close_timeout(&mut ws).await;
-                    return Err(("账户 WS 50 秒无帧，主动重连".to_string(), false));
+                    return Err((format!("账户 WS {silence_secs} 秒无帧，主动重连"), false));
                 }
             }
             _ = async {

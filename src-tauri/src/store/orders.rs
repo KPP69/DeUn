@@ -17,6 +17,11 @@ const MAX_TERMINAL_ORDERS: usize = 500;
 /// operation without local terminal orders stays bounded.
 const MAX_FILL_WATERMARKS: usize = 2048;
 
+/// Maximum fill buckets / total trade fill rows retained in RAM so external or
+/// WS-only fills without local terminal orders never grow without bound.
+const MAX_FILL_BUCKETS: usize = 2048;
+const MAX_FILL_ROWS: usize = 4096;
+
 /// Dust epsilon for cumulative fill watermark comparisons (prevents IEEE 754
 /// `0.1 + 0.2 - 0.3` phantom deltas).
 const FILL_WATERMARK_EPS: f64 = 1e-12;
@@ -552,6 +557,7 @@ impl OrderStore {
 
     pub fn insert(&self, mut info: OrderInfo) {
         let mut post_insert_info: Option<OrderInfo> = None;
+        let mut plain_oid_idx: Option<((String, String), String)> = None;
         let need_evict = {
             let mut m = crate::core::util::write_recover(&self.orders);
             let existing = m.get(&info.client_order_id);
@@ -634,10 +640,10 @@ impl OrderStore {
                     m.insert(cloid_key, info);
                 } else {
                     if !info.order_id.is_empty() {
-                        crate::core::util::write_recover(&self.oid_to_cloid).insert(
+                        plain_oid_idx = Some((
                             (info.account_id.clone(), info.order_id.clone()),
                             cloid_key.clone(),
-                        );
+                        ));
                     }
                     m.insert(cloid_key, info);
                 }
@@ -646,6 +652,9 @@ impl OrderStore {
                 false
             }
         };
+        if let Some((idx_key, cloid_val)) = plain_oid_idx {
+            crate::core::util::write_recover(&self.oid_to_cloid).insert(idx_key, cloid_val);
+        }
         if let Some(updated_info) = post_insert_info {
             self.after_order_change(&updated_info);
         } else if need_evict {
@@ -740,20 +749,30 @@ impl OrderStore {
             .insert(info.client_order_id.clone(), info);
     }
 
+    /// Remove `cloid` ONLY if it is still in `OrderStatus::Pending` (used by
+    /// cancel-safety RAII guards before a request is submitted to the exchange).
+    pub fn remove_if_pending(&self, cloid: &str) {
+        let mut m = crate::core::util::write_recover(&self.orders);
+        if m.get(cloid).is_some_and(|o| o.status == OrderStatus::Pending) {
+            m.remove(cloid);
+        }
+    }
+
     pub fn get(&self, cloid: &str) -> Option<OrderInfo> {
         crate::core::util::read_recover(&self.orders).get(cloid).cloned()
     }
 
     /// Account-isolated O(1) lookup by `(account_id, order_id)` via
     /// `oid_to_cloid` index, preventing cross-venue/cross-account oid collisions.
+    /// Drops `oid_to_cloid` read lock before reading `orders` to preserve acyclic lock order.
     pub fn get_by_account_oid(&self, account_id: &str, oid: &str) -> Option<OrderInfo> {
         if oid.is_empty() {
             return None;
         }
-        if let Some(cloid) = crate::core::util::read_recover(&self.oid_to_cloid)
+        let cloid = crate::core::util::read_recover(&self.oid_to_cloid)
             .get(&(account_id.to_string(), oid.to_string()))
-            .cloned()
-        {
+            .cloned();
+        if let Some(cloid) = cloid {
             if let Some(order) = self.get(&cloid) {
                 if order.account_id == account_id {
                     return Some(order);
@@ -791,6 +810,70 @@ impl OrderStore {
         crate::core::util::read_recover(&self.orders)
             .values()
             .any(|o| o.account_id == account_id && !o.status.is_terminal())
+    }
+
+    /// Zero-clone check whether `origin_prefix` (exact or `"{prefix}:"`) owns any order
+    /// on `(account_id, symbol)`.
+    pub fn has_origin_for_account_symbol(
+        &self,
+        origin_prefix: &str,
+        account_id: &str,
+        symbol: &str,
+    ) -> bool {
+        crate::core::util::read_recover(&self.orders)
+            .values()
+            .any(|o| {
+                o.account_id == account_id
+                    && o.symbol.eq_ignore_ascii_case(symbol)
+                    && (o.origin == origin_prefix
+                        || o.origin
+                            .strip_prefix(origin_prefix)
+                            .is_some_and(|rest| rest.starts_with(':')))
+            })
+    }
+
+    /// Non-terminal orders for a single `account_id` (filters under read lock, zero full-store sort).
+    pub fn list_open_for_account(&self, account_id: &str) -> Vec<OrderInfo> {
+        crate::core::util::read_recover(&self.orders)
+            .values()
+            .filter(|o| o.account_id == account_id && !o.status.is_terminal())
+            .cloned()
+            .collect()
+    }
+
+    /// Stale `Unresolved | Submitted` orders eligible for background reconciliation.
+    pub fn list_stale_unresolved_or_submitted(
+        &self,
+        account_id: &str,
+        now_ms: i64,
+        min_age_ms: i64,
+        in_flight_grace_ms: i64,
+    ) -> Vec<OrderInfo> {
+        let candidates: Vec<OrderInfo> = crate::core::util::read_recover(&self.orders)
+            .values()
+            .filter(|o| {
+                o.account_id == account_id
+                    && matches!(o.status, OrderStatus::Unresolved | OrderStatus::Submitted)
+                    && now_ms.saturating_sub(o.updated_at) > min_age_ms
+            })
+            .cloned()
+            .collect();
+        candidates
+            .into_iter()
+            .filter(|o| {
+                !(o.status == OrderStatus::Submitted
+                    && self.is_in_flight(&o.client_order_id)
+                    && now_ms.saturating_sub(o.updated_at) < in_flight_grace_ms)
+            })
+            .collect()
+    }
+
+    /// Snapshot of keys currently present in `self.orders` (single read lock).
+    pub fn present_cloids(&self) -> HashSet<String> {
+        crate::core::util::read_recover(&self.orders)
+            .keys()
+            .cloned()
+            .collect()
     }
 
     /// Purge all in-memory state associated with `account_id` (orders,
@@ -930,11 +1013,14 @@ impl OrderStore {
     }
 
     /// Sum real exchange-reported USD/stablecoin fees across fills belonging to orders
-    /// with `origin == expected_origin` within `[since_ms - 5s, until_ms + 5s]`.
+    /// with `origin == expected_origin` (or `expected_origin:*`) within `[since_ms, until_ms]`.
     ///
-    /// Returns `Some(total_usd)` only when at least `min_fills` non-synthetic fills match
-    /// and every matched fill carries a finite USD-denominated fee (including explicit `0.0`
-    /// on zero-fee venues). Otherwise returns `None` so callers fall back to fee estimates.
+    /// Enforces:
+    /// - Account-isolated `(account_id, order_id)` matching (no cross-account `order_id` collision).
+    /// - Order creation/update window scoping (no ±5s back-to-back round bleed).
+    /// - Per-order fill coverage: returns `None` if any matched filled order lacks real fills
+    ///   covering its `filled_quantity`, or if any matched fill is synthetic / non-USD / non-finite.
+    /// - Preserves signed maker rebates verbatim (never negates or clips negative fees).
     pub fn sum_real_fill_fees_usd(
         &self,
         expected_origin: &str,
@@ -942,53 +1028,100 @@ impl OrderStore {
         until_ms: i64,
         min_fills: usize,
     ) -> Option<f64> {
-        let orders_guard = crate::core::util::read_recover(&self.orders);
-        let prefix = format!("{expected_origin}:");
-        let mut cloids: std::collections::HashSet<String> = std::collections::HashSet::new();
-        let mut order_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
-        for (cloid, o) in orders_guard.iter() {
-            if o.origin == expected_origin || o.origin.starts_with(&prefix) {
-                cloids.insert(cloid.clone());
-                if !o.order_id.trim().is_empty() {
-                    order_ids.insert(o.order_id.clone());
+        let hi_ord = until_ms.saturating_add(5_000);
+        let mut order_expected_qty: HashMap<String, f64> = HashMap::new();
+        let mut oid_to_cloid: HashMap<(String, String), String> = HashMap::new();
+        {
+            let orders_guard = crate::core::util::read_recover(&self.orders);
+            for (cloid, o) in orders_guard.iter() {
+                let origin_ok = o.origin == expected_origin
+                    || o.origin
+                        .strip_prefix(expected_origin)
+                        .is_some_and(|rest| rest.starts_with(':'));
+                if !origin_ok {
+                    continue;
+                }
+                if o.created_at < since_ms || o.created_at > hi_ord {
+                    continue;
+                }
+                if o.filled_quantity > 0.0
+                    || !o.status.is_terminal()
+                    || o.status == OrderStatus::Filled
+                {
+                    order_expected_qty.insert(cloid.clone(), o.filled_quantity);
+                    if !o.order_id.trim().is_empty() {
+                        oid_to_cloid
+                            .insert((o.account_id.clone(), o.order_id.clone()), cloid.clone());
+                    }
                 }
             }
         }
-        drop(orders_guard);
-        if cloids.is_empty() && order_ids.is_empty() {
+        if order_expected_qty.is_empty() && oid_to_cloid.is_empty() {
             return None;
         }
-        let lo = since_ms.saturating_sub(5_000);
+        let lo = since_ms;
         let hi = until_ms.saturating_add(5_000);
-        let fills_guard = crate::core::util::read_recover(&self.fills);
         let mut matched = 0usize;
         let mut total = 0.0_f64;
-        for (cloid, list) in fills_guard.iter() {
-            let cloid_match = cloids.contains(cloid);
-            for f in list {
-                if !(cloid_match || order_ids.contains(&f.order_id)) {
-                    continue;
+        let mut matched_qty_by_cloid: HashMap<String, f64> = HashMap::new();
+        let mut seen_trade_keys: HashSet<(String, String, String)> = HashSet::new();
+        {
+            let fills_guard = crate::core::util::read_recover(&self.fills);
+            for (bucket_key, list) in fills_guard.iter() {
+                let bucket_is_known = order_expected_qty.contains_key(bucket_key);
+                for f in list {
+                    let resolved_cloid = if bucket_is_known {
+                        Some(bucket_key.as_str())
+                    } else {
+                        oid_to_cloid
+                            .get(&(f.account_id.clone(), f.order_id.clone()))
+                            .map(String::as_str)
+                    };
+                    let Some(ord_cloid) = resolved_cloid else {
+                        continue;
+                    };
+                    if f.timestamp < lo || f.timestamp > hi {
+                        continue;
+                    }
+                    if f.trade_id.starts_with("local:") {
+                        return None;
+                    }
+                    let dedup_key = (
+                        f.account_id.clone(),
+                        f.trade_id.clone(),
+                        f.side.clone(),
+                    );
+                    if !seen_trade_keys.insert(dedup_key) {
+                        continue;
+                    }
+                    let cur = f
+                        .fee_currency
+                        .as_deref()
+                        .unwrap_or("")
+                        .trim()
+                        .to_ascii_uppercase();
+                    let is_usd = cur.is_empty()
+                        || matches!(cur.as_str(), "USD" | "USDC" | "USDT" | "USDG");
+                    let fee = f.fee.filter(|v| v.is_finite())?;
+                    if !is_usd {
+                        return None;
+                    }
+                    if f.quantity.is_finite() && f.quantity > 0.0 {
+                        *matched_qty_by_cloid
+                            .entry(ord_cloid.to_string())
+                            .or_insert(0.0) += f.quantity;
+                    }
+                    total += fee;
+                    matched += 1;
                 }
-                if f.timestamp < lo || f.timestamp > hi {
-                    continue;
-                }
-                if f.trade_id.starts_with("local:") {
+            }
+        }
+        for (cloid, expected_qty) in &order_expected_qty {
+            if *expected_qty > 0.0 {
+                let got_qty = matched_qty_by_cloid.get(cloid).copied().unwrap_or(0.0);
+                if got_qty + 1e-9 < *expected_qty * 0.98 {
                     return None;
                 }
-                let cur = f
-                    .fee_currency
-                    .as_deref()
-                    .unwrap_or("")
-                    .trim()
-                    .to_ascii_uppercase();
-                let is_usd = cur.is_empty()
-                    || matches!(cur.as_str(), "USD" | "USDC" | "USDT" | "USDG");
-                let fee = f.fee.filter(|v| v.is_finite())?;
-                if !is_usd {
-                    return None;
-                }
-                total += fee;
-                matched += 1;
             }
         }
         if matched >= min_fills.max(1) {
@@ -1023,14 +1156,64 @@ impl OrderStore {
         }
     }
 
-    pub fn record_fills(&self, cloid: &str, fills: Vec<TradeInfo>) {
+    fn active_order_cloids(&self) -> HashSet<String> {
+        crate::core::util::read_recover(&self.orders)
+            .iter()
+            .filter(|(_, o)| !o.status.is_terminal())
+            .map(|(k, _)| k.clone())
+            .collect()
+    }
+
+    fn prune_fills_locked(
+        map: &mut HashMap<String, Vec<TradeInfo>>,
+        active_cloids: &HashSet<String>,
+        keep_key: &str,
+    ) {
+        let total_rows: usize = map.values().map(Vec::len).sum();
+        if map.len() <= MAX_FILL_BUCKETS && total_rows <= MAX_FILL_ROWS {
+            return;
+        }
+        let mut buckets: Vec<(i64, usize, String)> = map
+            .iter()
+            .filter(|(k, _)| k.as_str() != keep_key && !active_cloids.contains(k.as_str()))
+            .map(|(k, v)| {
+                let latest_ts = v.iter().map(|t| t.timestamp).max().unwrap_or(i64::MIN);
+                (latest_ts, v.len(), k.clone())
+            })
+            .collect();
+        buckets.sort_by_key(|(ts, _, _)| *ts);
+        let target_buckets = MAX_FILL_BUCKETS * 3 / 4;
+        let target_rows = MAX_FILL_ROWS * 3 / 4;
+        let mut cur_rows = total_rows;
+        for (_, rows, key) in buckets {
+            if map.len() <= target_buckets && cur_rows <= target_rows {
+                break;
+            }
+            if map.remove(&key).is_some() {
+                cur_rows = cur_rows.saturating_sub(rows);
+            }
+        }
+    }
+
+    fn upsert_fills_inner(&self, cloid: &str, fills: Vec<TradeInfo>, always_compute_vwap: bool) {
         if fills.is_empty() {
             return;
         }
         let replace_local = fills.iter().any(|f| !f.trade_id.starts_with("local:"));
+        let active_cloids = if self.has_fills.load(std::sync::atomic::Ordering::Acquire) {
+            let need_active = crate::core::util::read_recover(&self.fills).len() >= MAX_FILL_BUCKETS;
+            if need_active {
+                Some(self.active_order_cloids())
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         let mut added = Vec::new();
         let mut removed_local = false;
-        let real_vwap = {
+        let mut real_vwap: Option<f64> = None;
+        {
             let mut m = crate::core::util::write_recover(&self.fills);
             self.has_fills
                 .store(true, std::sync::atomic::Ordering::Release);
@@ -1049,8 +1232,17 @@ impl OrderStore {
                     entry.push(f);
                 }
             }
-            vwap_of_real_fills(entry)
-        };
+            if always_compute_vwap || replace_local {
+                real_vwap = vwap_of_real_fills(entry);
+            }
+            if m.len() > MAX_FILL_BUCKETS
+                || m.values().map(Vec::len).sum::<usize>() > MAX_FILL_ROWS
+            {
+                let empty = HashSet::new();
+                let active_ref = active_cloids.as_ref().unwrap_or(&empty);
+                Self::prune_fills_locked(&mut m, active_ref, cloid);
+            }
+        }
         if !added.is_empty() || (replace_local && removed_local) {
             if let Some(db) = &self.db {
                 db.save_trade_fills(cloid, replace_local, &added);
@@ -1059,6 +1251,10 @@ impl OrderStore {
         if let Some(vwap) = real_vwap {
             self.backfill_vwap_and_notify(cloid, vwap);
         }
+    }
+
+    pub fn record_fills(&self, cloid: &str, fills: Vec<TradeInfo>) {
+        self.upsert_fills_inner(cloid, fills, true);
     }
 
     /// Record a synthetic fill from a synchronous `place_order` / `query_order`
@@ -1073,6 +1269,14 @@ impl OrderStore {
         {
             return;
         }
+        let active_cloids = {
+            let need_active = crate::core::util::read_recover(&self.fills).len() >= MAX_FILL_BUCKETS;
+            if need_active {
+                Some(self.active_order_cloids())
+            } else {
+                None
+            }
+        };
         let stored = {
             let mut m = crate::core::util::write_recover(&self.fills);
             self.has_fills
@@ -1083,6 +1287,12 @@ impl OrderStore {
             }
             entry.clear();
             entry.push(fill.clone());
+            if m.len() > MAX_FILL_BUCKETS
+                || m.values().map(Vec::len).sum::<usize>() > MAX_FILL_ROWS
+            {
+                let empty = HashSet::new();
+                Self::prune_fills_locked(&mut m, active_cloids.as_ref().unwrap_or(&empty), cloid);
+            }
             true
         };
         if stored {
@@ -1092,10 +1302,6 @@ impl OrderStore {
         }
     }
 
-    /// Append fills for one order, keyed by trade id: the WS
-    /// userFills channel sends a snapshot on subscribe and then
-    /// live fills, so the same fill can arrive twice — a second
-    /// copy must never duplicate the record.
     /// Volume-weighted average price of real (non-synthetic) fills for `cloid`.
     pub fn real_fill_vwap(&self, cloid: &str) -> Option<f64> {
         let m = crate::core::util::read_recover(&self.fills);
@@ -1103,45 +1309,12 @@ impl OrderStore {
         vwap_of_real_fills(entry)
     }
 
+    /// Append fills for one order, keyed by trade id: the WS
+    /// userFills channel sends a snapshot on subscribe and then
+    /// live fills, so the same fill can arrive twice — a second
+    /// copy must never duplicate the record.
     pub fn append_fills(&self, cloid: &str, fills: Vec<TradeInfo>) {
-        if fills.is_empty() {
-            return;
-        }
-        let has_real = fills.iter().any(|f| !f.trade_id.starts_with("local:"));
-        let mut added = Vec::new();
-        let mut removed_local = false;
-        let mut real_vwap: Option<f64> = None;
-        {
-            let mut m = crate::core::util::write_recover(&self.fills);
-            self.has_fills
-                .store(true, std::sync::atomic::Ordering::Release);
-            let entry = m.entry(cloid.to_string()).or_default();
-            if has_real {
-                let before = entry.len();
-                entry.retain(|e| !e.trade_id.starts_with("local:"));
-                removed_local = entry.len() < before;
-            }
-            for f in fills {
-                if has_real && f.trade_id.starts_with("local:") {
-                    continue;
-                }
-                if !entry.iter().any(|e| e.trade_id == f.trade_id && e.side == f.side) {
-                    added.push(f.clone());
-                    entry.push(f);
-                }
-            }
-            if has_real {
-                real_vwap = vwap_of_real_fills(entry);
-            }
-        }
-        if !added.is_empty() || (has_real && removed_local) {
-            if let Some(db) = &self.db {
-                db.save_trade_fills(cloid, has_real, &added);
-            }
-        }
-        if let Some(vwap) = real_vwap {
-            self.backfill_vwap_and_notify(cloid, vwap);
-        }
+        self.upsert_fills_inner(cloid, fills, false);
     }
 
     /// Merge the exchange's live open orders into the store (pure step,
@@ -1257,9 +1430,8 @@ impl OrderStore {
             }
             live.push(row);
         }
-        let missing: Vec<OrderInfo> = self
-            .list()
-            .into_iter()
+        let missing: Vec<OrderInfo> = crate::core::util::read_recover(&self.orders)
+            .values()
             .filter(|r| {
                 r.account_id == account_id
                     && matches!(
@@ -1269,6 +1441,7 @@ impl OrderStore {
                     && !r.order_id.is_empty()
                     && !live_oids.contains(r.order_id.as_str())
             })
+            .cloned()
             .collect();
         (live, missing)
     }
@@ -1607,9 +1780,11 @@ impl OrderStore {
                     if merged.tpsl.is_none() {
                         merged.tpsl = stored.tpsl.clone();
                     }
-                    // F4: leaving Unresolved for a terminal state clears
+                    // F4: leaving Unresolved/Submitted for a terminal state clears
                     // the strike entry, whatever path applied the update.
-                    if stored.status == OrderStatus::Unresolved && merged.status.is_terminal() {
+                    if matches!(stored.status, OrderStatus::Unresolved | OrderStatus::Submitted)
+                        && merged.status.is_terminal()
+                    {
                         self.clear_unknown_oid(&queried.client_order_id);
                     }
                     if merged.status.is_terminal() {
@@ -3699,5 +3874,137 @@ mod prop_tests {
                 .expect("finite USD fees must sum");
             proptest::prop_assert!((got - (f1 + f2)).abs() < 1e-9);
         }
+    }
+
+    #[test]
+    fn fills_store_is_bounded_and_preserves_active_order_fills() {
+        let store = OrderStore::new();
+        let active = crate::store::orders::tests::sample_order("cloid-active-keep", OrderStatus::Open, 1_000);
+        store.insert(active);
+        store.record_fills(
+            "cloid-active-keep",
+            vec![crate::core::types::TradeInfo {
+                trade_id: "t-keep".into(),
+                exchange_id: "hyperliquid".into(),
+                order_id: "oid-keep".into(),
+                client_order_id: "cloid-active-keep".into(),
+                account_id: "acc-1".into(),
+                symbol: "BTC".into(),
+                side: "buy".into(),
+                price: 100.0,
+                quantity: 1.0,
+                fee: Some(0.01),
+                fee_currency: Some("USDC".into()),
+                timestamp: 1_000,
+            }],
+        );
+        // Push 2,500 distinct terminal/external fill buckets (> MAX_FILL_BUCKETS = 2048).
+        for i in 0..2_500 {
+            let k = format!("ext-{i}");
+            store.record_fills(
+                &k,
+                vec![crate::core::types::TradeInfo {
+                    trade_id: format!("tf-{i}"),
+                    exchange_id: "hyperliquid".into(),
+                    order_id: format!("oid-{i}"),
+                    client_order_id: k.clone(),
+                    account_id: "acc-1".into(),
+                    symbol: "BTC".into(),
+                    side: "buy".into(),
+                    price: 100.0,
+                    quantity: 0.1,
+                    fee: Some(0.001),
+                    fee_currency: Some("USDC".into()),
+                    timestamp: 2_000 + i as i64,
+                }],
+            );
+        }
+        let map = crate::core::util::read_recover(&store.fills);
+        assert!(map.len() <= 2_048, "fills buckets must stay bounded <= 2048, got {}", map.len());
+        let total_rows: usize = map.values().map(|v| v.len()).sum();
+        assert!(total_rows <= 4_096, "fills rows must stay bounded <= 4096, got {total_rows}");
+        assert!(
+            map.contains_key("cloid-active-keep"),
+            "active non-terminal order fills must be preserved during pruning"
+        );
+    }
+
+    #[test]
+    fn sum_real_fill_fees_usd_isolates_accounts_and_rejects_partial_coverage() {
+        let store = OrderStore::new();
+        let mut o1 = crate::store::orders::tests::sample_order("c-acc1", OrderStatus::Filled, 10_000);
+        o1.origin = "strategy:s-iso".into();
+        o1.account_id = "acc-1".into();
+        o1.order_id = "shared-oid".into();
+        o1.filled_quantity = 1.0;
+        let mut o2 = crate::store::orders::tests::sample_order("c-acc2", OrderStatus::Filled, 10_000);
+        o2.origin = "strategy:other".into();
+        o2.account_id = "acc-2".into();
+        o2.order_id = "shared-oid".into();
+        o2.filled_quantity = 1.0;
+        store.insert(o1);
+        store.insert(o2);
+        // Only half filled on acc-1 -> coverage 0.5 < 0.98 must return None.
+        store.record_fills(
+            "c-acc1",
+            vec![crate::core::types::TradeInfo {
+                trade_id: "t-a1".into(),
+                exchange_id: "hyperliquid".into(),
+                order_id: "shared-oid".into(),
+                client_order_id: "c-acc1".into(),
+                account_id: "acc-1".into(),
+                symbol: "BTC".into(),
+                side: "buy".into(),
+                price: 100.0,
+                quantity: 0.5,
+                fee: Some(0.1),
+                fee_currency: Some("USDC".into()),
+                timestamp: 10_050,
+            }],
+        );
+        // Full fill on acc-2 sharing the exact same order_id must NOT leak into acc-1.
+        store.record_fills(
+            "c-acc2",
+            vec![crate::core::types::TradeInfo {
+                trade_id: "t-a2".into(),
+                exchange_id: "hyperliquid".into(),
+                order_id: "shared-oid".into(),
+                client_order_id: "c-acc2".into(),
+                account_id: "acc-2".into(),
+                symbol: "BTC".into(),
+                side: "buy".into(),
+                price: 100.0,
+                quantity: 1.0,
+                fee: Some(9.9),
+                fee_currency: Some("USDC".into()),
+                timestamp: 10_050,
+            }],
+        );
+        assert_eq!(
+            store.sum_real_fill_fees_usd("strategy:s-iso", 10_000, 11_000, 1),
+            None
+        );
+        // Complete acc-1's fill -> exact 0.2 (never polluted by acc-2's 9.9).
+        store.record_fills(
+            "c-acc1",
+            vec![crate::core::types::TradeInfo {
+                trade_id: "t-a1-b".into(),
+                exchange_id: "hyperliquid".into(),
+                order_id: "shared-oid".into(),
+                client_order_id: "c-acc1".into(),
+                account_id: "acc-1".into(),
+                symbol: "BTC".into(),
+                side: "buy".into(),
+                price: 100.0,
+                quantity: 0.5,
+                fee: Some(0.1),
+                fee_currency: Some("USDC".into()),
+                timestamp: 10_060,
+            }],
+        );
+        let sum = store
+            .sum_real_fill_fees_usd("strategy:s-iso", 10_000, 11_000, 1)
+            .expect("full coverage");
+        assert!((sum - 0.2).abs() < 1e-12, "expected 0.2, got {sum}");
     }
 }

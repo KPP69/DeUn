@@ -93,24 +93,46 @@ fn strategy_owns_leg_order(
     symbol: &str,
     base_symbol: &str,
 ) -> bool {
-    if deps.exec.orders.list().iter().any(|o| {
-        o.account_id == account_id && o.symbol == symbol && origin_matches_strategy(&o.origin, inst_id)
-    }) {
+    let origin_prefix = format!("strategy:{inst_id}");
+    if deps
+        .exec
+        .orders
+        .has_origin_for_account_symbol(&origin_prefix, account_id, symbol)
+    {
         return true;
     }
-    if deps.db.load_order_history(200).iter().any(|o| {
-        o.account_id == account_id && o.symbol == symbol && origin_matches_strategy(&o.origin, inst_id)
-    }) {
-        return true;
+    // Memoize cold SQLite ownership checks for 15s per (inst_id, account_id, symbol)
+    // so a flat Auto-mode strategy next to a manual position never hammers SQLite at 125 Hz.
+    type NegOwnCacheMap = HashMap<(String, String, String), (bool, std::time::Instant)>;
+    static NEG_OWN_CACHE: std::sync::OnceLock<std::sync::Mutex<NegOwnCacheMap>> =
+        std::sync::OnceLock::new();
+    const CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(15);
+    let key = (inst_id.to_string(), account_id.to_string(), symbol.to_string());
+    let cache = NEG_OWN_CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+    if let Some(&(owned, at)) = crate::core::util::lock_recover(cache).get(&key) {
+        if at.elapsed() < CACHE_TTL {
+            return owned;
+        }
     }
-    deps.db
+    let db_owned = deps.db.load_order_history(200).iter().any(|o| {
+        o.account_id == account_id
+            && o.symbol == symbol
+            && origin_matches_strategy(&o.origin, inst_id)
+    }) || deps
+        .db
         .list_strategy_records(50)
         .map(|recs| {
             recs.iter().any(|r| {
                 r.strategy_id == inst_id && (r.symbol == symbol || r.symbol == base_symbol)
             })
         })
-        .unwrap_or(false)
+        .unwrap_or(false);
+    let mut map = crate::core::util::lock_recover(cache);
+    if map.len() > 256 {
+        map.retain(|_, (_, at)| at.elapsed() < CACHE_TTL);
+    }
+    map.insert(key, (db_owned, std::time::Instant::now()));
+    db_owned
 }
 
 fn cached_auto_pool_hit(
@@ -447,51 +469,15 @@ pub(crate) fn resolve_auto(
                         && guard::fresh_unresolved(&deps.exec, &inst.id, now).is_none()
                         && !deps.exec.orders.has_any_unresolved_for_origin(&origin)
                     {
-                        let open_entry_px = deps
-                            .open_rounds
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .get(&inst.id)
-                            .map(|r| (r.entry_px_a, r.entry_px_b));
-                        if let Some((entry_a, entry_b)) = open_entry_px {
-                            let mut px_a = crate::strategy::rescue::fallback_px_for(
-                                &deps.exec,
-                                Some(live_a),
-                                &inst.leg_a.exchange_id,
-                                &inst.leg_a.symbol,
-                            );
-                            let mut px_b = crate::strategy::rescue::fallback_px_for(
-                                &deps.exec,
-                                Some(live_b),
-                                &inst.leg_b.exchange_id,
-                                &inst.leg_b.symbol,
-                            );
-                            if px_a <= 0.0 || px_b <= 0.0 {
-                                tracing::warn!(
-                                    strategy_id = %inst.id,
-                                    "[auto_pool] manual auto-calibrated flat with open_rounds entry but missing live exit prices (px_a={px_a}, px_b={px_b}); falling back to entry prices to close round cleanly"
-                                );
-                                if px_a <= 0.0 {
-                                    px_a = entry_a;
-                                }
-                                if px_b <= 0.0 {
-                                    px_b = entry_b;
-                                }
-                            }
-                            crate::strategy::round_tracker::record_round_external_flat(
-                                deps,
-                                inst,
-                                &crate::strategy::round_tracker::RoundCloseInput {
-                                    closed_qty: None,
-                                    exit_px_a: px_a,
-                                    exit_px_b: px_b,
-                                    close_reason: "external_flat",
-                                    now,
-                                    pre_live_a: Some(live_a),
-                                    pre_live_b: Some(live_b),
-                                },
-                            );
-                        }
+                        crate::strategy::round_tracker::close_open_round_if_external_flat(
+                            deps,
+                            inst,
+                            live_a,
+                            live_b,
+                            "external_flat",
+                            now,
+                            "auto_pool",
+                        );
                     }
                 }
             }
@@ -680,61 +666,21 @@ pub(crate) fn resolve_auto(
             || guard::fresh_unresolved(&deps.exec, &inst.id, now).is_some()
             || deps.exec.orders.has_any_unresolved_for_origin(&origin)
         {
-            return Some(ResolvedSpreadAuto {
-                inst: inst.clone(),
-                precomputed: None,
-                lease: None,
-            });
+            skip(deps, inst, "存在在途或未决订单，保持当前标的等待对账");
+            return None;
         }
         // Confirmed flat on both healthy legs with no inflight/unresolved orders:
-        // release lock, clear stale dust flags, and close any remaining open_rounds entry
-        // via record_round_close instead of silently dropping it.
+        // release lock, clear stale dust flags, and close any remaining open_rounds entry.
         crate::strategy::runtime::clear_dust_state(deps, &inst.id);
-        let open_entry_px = deps
-            .open_rounds
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&inst.id)
-            .map(|r| (r.entry_px_a, r.entry_px_b));
-        if let Some((entry_a, entry_b)) = open_entry_px {
-            let mut px_a = crate::strategy::rescue::fallback_px_for(
-                &deps.exec,
-                Some(&live_a),
-                &inst.leg_a.exchange_id,
-                &inst.leg_a.symbol,
-            );
-            let mut px_b = crate::strategy::rescue::fallback_px_for(
-                &deps.exec,
-                Some(&live_b),
-                &inst.leg_b.exchange_id,
-                &inst.leg_b.symbol,
-            );
-            if px_a <= 0.0 || px_b <= 0.0 {
-                tracing::warn!(
-                    strategy_id = %inst.id,
-                    "[auto_pool] flat with open_rounds entry but missing live exit prices (px_a={px_a}, px_b={px_b}); falling back to entry prices to close round cleanly"
-                );
-                if px_a <= 0.0 {
-                    px_a = entry_a;
-                }
-                if px_b <= 0.0 {
-                    px_b = entry_b;
-                }
-            }
-            crate::strategy::round_tracker::record_round_external_flat(
-                deps,
-                inst,
-                &crate::strategy::round_tracker::RoundCloseInput {
-                    closed_qty: None,
-                    exit_px_a: px_a,
-                    exit_px_b: px_b,
-                    close_reason: "auto_flat_reconcile",
-                    now,
-                    pre_live_a: Some(&live_a),
-                    pre_live_b: Some(&live_b),
-                },
-            );
-        }
+        crate::strategy::round_tracker::close_open_round_if_external_flat(
+            deps,
+            inst,
+            &live_a,
+            &live_b,
+            "auto_flat_reconcile",
+            now,
+            "auto_pool",
+        );
         let _ = update_active_symbol(
             &deps.db,
             &inst.id,
@@ -780,13 +726,27 @@ pub(crate) fn resolve_auto(
         let has_any_pos = live_a.positions.iter().any(|p| p.qty.abs() > 0.0)
             || live_b.positions.iter().any(|p| p.qty.abs() > 0.0);
         if has_any_pos {
+            // Only inspect symbols actually present in live positions instead of running
+            // full catalog ranking at up to 125 Hz next to an unrelated manual position.
+            let mut held_bases = std::collections::HashSet::new();
+            for p in live_a.positions.iter().chain(&live_b.positions) {
+                if p.qty.abs() > 0.0 {
+                    let b = crate::core::symbol::normalize_base_symbol(&p.symbol);
+                    if !b.is_empty() {
+                        held_bases.insert(b);
+                    }
+                }
+            }
             let ranked = deps.exec.catalog.rank_common_symbols_with_max_diff(
                 &inst.leg_a.exchange_id,
                 &inst.leg_b.exchange_id,
                 &inst.kind,
                 inst.params.effective_max_price_diff_bps(),
             );
-            if let Some(existing) = ranked.iter().find(|cand| {
+            if let Some(existing) = ranked
+                .iter()
+                .filter(|cand| held_bases.contains(&cand.base_symbol))
+                .find(|cand| {
                 let step_a = deps
                     .exec
                     .catalog
@@ -1471,6 +1431,9 @@ mod tests {
                         partial_closed: false,
                         qty_a: None,
                         qty_b: None,
+                        closed_tranche_notional_usd: 0.0,
+                        closed_tranche_fee_usd: 0.0,
+                        closed_tranche_pnl_usd: 0.0,
                     },
                 );
             },

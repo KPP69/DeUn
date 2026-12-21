@@ -1,3 +1,4 @@
+import { useMemo } from "react";
 import { Badge, Button, DataTable, EmptyState, SymbolLabel } from "../ui";
 import PageState from "../PageState";
 import { fmtPrice, fmtQty, fmtTimeSmart } from "../../lib/format";
@@ -22,19 +23,25 @@ export default function TradesSection({
   labelOf: (accountId: string) => string;
   venueName: (id: string) => string;
 }) {
+  const originByOrder = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const o of records) {
+      if (o.orderId) map.set(`${o.accountId}:${o.orderId}`, o.origin);
+      if (o.clientOrderId) map.set(`${o.accountId}:${o.clientOrderId}`, o.origin);
+    }
+    return map;
+  }, [records]);
+  const sorted = useMemo(
+    () => [...fills].sort((a, b) => b.timestamp - a.timestamp),
+    [fills],
+  );
+
   if (loading) {
     return <PageState loading loadingText="加载成交记录…" />;
   }
   if (error && fills.length === 0) {
     return <PageState error={`成交记录加载失败：${error}`} onRetry={onRetry} />;
   }
-
-  const originByOrder = new Map<string, string>();
-  for (const o of records) {
-    if (o.orderId) originByOrder.set(`${o.accountId}:${o.orderId}`, o.origin);
-    if (o.clientOrderId) originByOrder.set(`${o.accountId}:${o.clientOrderId}`, o.origin);
-  }
-  const sorted = [...fills].sort((a, b) => b.timestamp - a.timestamp);
 
   return sorted.length === 0 ? (
     <EmptyState>暂无成交 — 订单成交后，成交明细（含手续费）会显示在这里。</EmptyState>

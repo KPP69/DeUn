@@ -125,36 +125,46 @@ impl SyncManager {
             .position(|p| p.symbol.eq_ignore_ascii_case(symbol));
         match idx {
             Some(i) => {
-                let p = entry.positions[i].clone();
-                let cur_signed = if p.side == "long" { p.qty } else { -p.qty };
+                let (cur_side_is_long, cur_qty, cur_entry, cur_mark, cur_pnl) = {
+                    let p = &entry.positions[i];
+                    (p.side == "long", p.qty, p.entry_price, p.mark_price, p.unrealized_pnl)
+                };
+                let cur_signed = if cur_side_is_long { cur_qty } else { -cur_qty };
                 let net = cur_signed + signed;
                 if net.abs() < 1e-12 {
                     entry.positions.remove(i);
                     return Some(entry.clone());
                 }
-                let new_side = if net > 0.0 { "long" } else { "short" };
-                let (new_entry, new_mark, new_pnl) =
-                    if new_side == p.side && net.abs() > cur_signed.abs() {
-                        // Increased: volume-weighted average entry price.
-                        let added = signed.abs();
-                        (
-                            (p.entry_price * cur_signed.abs() + fill_price * added) / net.abs(),
-                            p.mark_price,
-                            p.unrealized_pnl,
-                        )
-                    } else if new_side != p.side {
-                        // Flipped: the new side starts at the fill price.
-                        (fill_price, fill_price, 0.0)
-                    } else {
-                        // Reduced: entry price unchanged.
-                        (p.entry_price, p.mark_price, p.unrealized_pnl)
-                    };
+                let new_is_long = net > 0.0;
+                let new_side = if new_is_long { "long" } else { "short" };
+                let flipped = new_is_long != cur_side_is_long;
+                let (new_entry, new_mark, new_pnl) = if !flipped && net.abs() > cur_signed.abs() {
+                    // Increased: volume-weighted average entry price.
+                    let added = signed.abs();
+                    (
+                        (cur_entry * cur_signed.abs() + fill_price * added) / net.abs(),
+                        cur_mark,
+                        cur_pnl,
+                    )
+                } else if flipped {
+                    // Flipped: the new side starts at the fill price.
+                    (fill_price, fill_price, 0.0)
+                } else {
+                    // Reduced: entry price unchanged.
+                    (cur_entry, cur_mark, cur_pnl)
+                };
                 let pos = &mut entry.positions[i];
                 pos.side = new_side.to_string();
                 pos.qty = net.abs();
                 pos.entry_price = new_entry;
                 pos.mark_price = new_mark;
                 pos.unrealized_pnl = new_pnl;
+                if flipped {
+                    // Never carry stale opposite-side liquidation price, margin, or funding.
+                    pos.liquidation_price = None;
+                    pos.margin_used = None;
+                    pos.cum_funding_usd = None;
+                }
             }
             None => {
                 entry.positions.push(LivePosition {
@@ -181,6 +191,8 @@ impl SyncManager {
 
     /// Replace the live positions for an existing account snapshot and update
     /// its timestamp, returning the updated snapshot (or `None` if unknown).
+    /// Test-only: production callers MUST use `replace_positions_if_fresh` to honor `SyncWatermark`.
+    #[cfg(test)]
     pub fn replace_positions(
         &self,
         account_id: &str,
@@ -251,10 +263,10 @@ impl SyncManager {
     }
 
     pub fn live_states(&self) -> Vec<AccountLive> {
-        self.live
-            .read()
-            .map(|m| m.values().cloned().collect())
-            .unwrap_or_default()
+        crate::core::util::read_recover(&self.live)
+            .values()
+            .cloned()
+            .collect()
     }
 
     /// O(1) lookup of one account's live snapshot without cloning all accounts.

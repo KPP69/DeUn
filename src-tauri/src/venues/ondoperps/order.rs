@@ -130,7 +130,11 @@ pub(crate) fn parse_stop_order_ack(res: &Value) -> VenueResult<(OrderStatus, f64
     } else {
         None
     };
-    let stop_status = map_order_status(res["status"].as_str().unwrap_or("open"), filled);
+    let stop_status = match res["status"].as_str() {
+        Some(s) if !s.trim().is_empty() => map_order_status(s, filled),
+        _ if res.is_null() => OrderStatus::Unresolved,
+        _ => map_order_status("", filled),
+    };
     check_ack_rejected(res, stop_status, None)?;
     Ok((stop_status, filled, avg_px))
 }

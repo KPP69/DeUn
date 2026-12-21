@@ -83,12 +83,17 @@ fn parse_account(v: &Value) -> Result<(f64, f64, f64, Vec<LivePosition>), String
         .ok_or_else(|| format!("账户数据格式异常（freeCollateral={}）", v["freeCollateral"]))?;
     let mut positions = Vec::new();
     let mut pnl = 0.0;
-    if let Some(map) = v["positions"].as_object() {
-        for p in map.values() {
-            if let Some(pos) = try_parse_position(p)? {
-                pnl += pos.unrealized_pnl;
-                positions.push(pos);
-            }
+    let pos_items: Vec<&Value> = if let Some(map) = v["positions"].as_object() {
+        map.values().collect()
+    } else if let Some(arr) = v["positions"].as_array() {
+        arr.iter().collect()
+    } else {
+        return Err(format!("账户数据缺少有效 positions 字段（positions={}）", v["positions"]));
+    };
+    for p in pos_items {
+        if let Some(pos) = try_parse_position(p)? {
+            pnl += pos.unrealized_pnl;
+            positions.push(pos);
         }
     }
     Ok((equity, available, pnl, positions))

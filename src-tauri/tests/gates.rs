@@ -1356,10 +1356,17 @@ fn static_structural_root_cause_invariants_gate() {
         let raw = fs::read_to_string(src_dir.join(rel)).expect(rel);
         let prod = strip_comments(&strip_test_code(&raw));
         assert!(
-            prod.contains("record_round_external_flat("),
-            "{rel} must settle confirmed external flat via round_tracker::record_round_external_flat"
+            prod.contains("record_round_external_flat(")
+                || prod.contains("close_open_round_if_external_flat("),
+            "{rel} must settle confirmed external flat via round_tracker"
         );
     }
+    let rt_raw = fs::read_to_string(src_dir.join("strategy/round_tracker.rs")).expect("round_tracker");
+    let rt_prod = strip_comments(&strip_test_code(&rt_raw));
+    assert!(
+        rt_prod.contains("record_round_external_flat("),
+        "strategy/round_tracker.rs must delegate external flat settlement to record_round_external_flat"
+    );
 
     // 5) `AccountWsLifecycle::publish_ws_recovered_live` must reconcile `self.live` +
     //    `self.last_error` on stale REST errors even when `was_degraded == false`.
@@ -1452,5 +1459,44 @@ fn static_phase3_converged_invariants_and_zero_too_many_arguments() {
     assert!(
         maker_src.contains("classify_both_maker_single_leg_error("),
         "strategy/rotation/maker.rs must classify BothMaker single-leg errors fail-closed"
+    );
+
+    // Phase 4 gates: forbid `unreachable!(` and `.replace_positions(` in production Rust code.
+    let strip_comments = |s: &str| -> String {
+        s.lines()
+            .filter(|l| !l.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let mut bad_unreachable = Vec::new();
+    let mut bad_replace_pos = Vec::new();
+    for path in &files {
+        let raw = fs::read_to_string(path).expect("read rs");
+        let prod = strip_comments(&strip_test_code(&raw));
+        for (idx, line) in prod.lines().enumerate() {
+            if line.contains("unreachable!(") {
+                bad_unreachable.push(format!("{}:{}", path.display(), idx + 1));
+            }
+            if line.contains(".replace_positions(") {
+                bad_replace_pos.push(format!("{}:{}", path.display(), idx + 1));
+            }
+        }
+    }
+    assert!(
+        bad_unreachable.is_empty(),
+        "production Rust must not call unreachable!( — found: {bad_unreachable:?}"
+    );
+    assert!(
+        bad_replace_pos.is_empty(),
+        "production Rust must not call unwatermarked .replace_positions( — found: {bad_replace_pos:?}"
+    );
+
+    let ondo_rest = fs::read_to_string(src_dir.join("venues/ondoperps/rest.rs")).expect("ondo rest");
+    let sw_start = ondo_rest.find("pub(crate) async fn signed_write_raw(").expect("signed_write_raw");
+    let sw_end = ondo_rest[sw_start..].find("pub(crate) async fn fetch_account_state(").unwrap_or(ondo_rest.len() - sw_start);
+    let sw_body = &ondo_rest[sw_start..sw_start + sw_end];
+    assert!(
+        !sw_body.contains("for attempt") && !sw_body.contains("continue;"),
+        "ondoperps signed_write_raw must remain strictly one-shot without retry loops"
     );
 }
