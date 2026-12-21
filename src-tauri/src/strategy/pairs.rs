@@ -1,17 +1,21 @@
 //! AB-leg multi-strategy pair containers (`StrategyPair`).
 //!
-//! Persisted in SQLite `settings` under key `"strategy_pairs"` (JSON array).
-//! Existing standalone `StrategyInstance` records without a `pair_id` are
-//! seamlessly migrated into containers grouped by their canonical `(acc_a, acc_b)`
-//! account pair so upgrades never lose user configuration.
+//! Persisted in SQLite `settings` under key `"strategy_pairs"` (JSON array)
+//! with a generation-tracked in-memory cache (`PAIRS_CACHE`) so hot-path
+//! `is_master_enabled_for_instance` calls execute in O(1) without touching SQLite.
+//!
+//! Lock hierarchy invariant: whenever both strategy config and pair config locks
+//! are acquired, callers MUST acquire `STRATEGY_CFG_LOCK` before `PAIRS_CFG_LOCK`.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::Mutex;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock, RwLock};
 
 use serde::{Deserialize, Serialize};
 
 use crate::core::types::LegRef;
-use crate::core::util::now_ms;
+use crate::core::util::{now_ms, read_recover, write_recover};
 use crate::data_engine::DataEngine;
 use crate::market::sync::SyncManager;
 
@@ -19,13 +23,34 @@ use super::{StrategyInstance, StrategyView};
 
 const PAIRS_SETTINGS_KEY: &str = "strategy_pairs";
 
-static PAIRS_CFG_LOCK: std::sync::OnceLock<Mutex<()>> = std::sync::OnceLock::new();
+static PAIRS_CFG_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+static PAIRS_CACHE_GEN: AtomicU64 = AtomicU64::new(1);
 
-fn pairs_cfg_lock() -> std::sync::MutexGuard<'static, ()> {
+type PairsCacheMap = HashMap<PathBuf, (u64, Vec<StrategyPair>)>;
+static PAIRS_CACHE: OnceLock<RwLock<PairsCacheMap>> = OnceLock::new();
+
+pub(crate) fn pairs_cfg_lock() -> std::sync::MutexGuard<'static, ()> {
     PAIRS_CFG_LOCK
         .get_or_init(|| Mutex::new(()))
         .lock()
         .unwrap_or_else(|e| e.into_inner())
+}
+
+fn pairs_cache() -> &'static RwLock<PairsCacheMap> {
+    PAIRS_CACHE.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+/// Invalidate the cached pair list for `db` (or all DBs when testing).
+pub fn invalidate_pairs_cache(db: &DataEngine) {
+    PAIRS_CACHE_GEN.fetch_add(1, Ordering::AcqRel);
+    let mut map = write_recover(pairs_cache());
+    map.remove(&db.paths.db_path);
+}
+
+fn update_pairs_cache_unlocked(db: &DataEngine, pairs: &[StrategyPair]) {
+    let gen = PAIRS_CACHE_GEN.fetch_add(1, Ordering::AcqRel) + 1;
+    let mut map = write_recover(pairs_cache());
+    map.insert(db.paths.db_path.clone(), (gen, pairs.to_vec()));
 }
 
 /// Canonical, order-independent key for an AB account pair.
@@ -79,10 +104,12 @@ pub struct StrategyPairView {
     pub lease_owner_strategy_id: Option<String>,
     pub lease_owner_kind: Option<String>,
     pub lease_symbol: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub persisted_active_symbol: Option<String>,
     pub strategies: Vec<StrategyView>,
 }
 
-fn load_pairs_unlocked(db: &DataEngine) -> Result<Vec<StrategyPair>, String> {
+pub(crate) fn load_pairs_unlocked(db: &DataEngine) -> Result<Vec<StrategyPair>, String> {
     match db.get_setting(PAIRS_SETTINGS_KEY)? {
         None => Ok(Vec::new()),
         Some(raw) => serde_json::from_str(&raw)
@@ -93,14 +120,20 @@ fn load_pairs_unlocked(db: &DataEngine) -> Result<Vec<StrategyPair>, String> {
 fn store_pairs_unlocked(db: &DataEngine, list: &[StrategyPair]) -> Result<(), String> {
     let raw = serde_json::to_string(list)
         .map_err(|e| format!("AB 腿策略组配置序列化失败：{e}"))?;
-    db.set_setting(PAIRS_SETTINGS_KEY, &raw)
+    db.set_setting(PAIRS_SETTINGS_KEY, &raw)?;
+    update_pairs_cache_unlocked(db, list);
+    Ok(())
 }
 
-/// Load all persisted AB-leg pairs, automatically migrating any legacy
-/// `StrategyInstance` records that do not yet belong to a container.
-pub fn load_pairs_with_migration(db: &DataEngine) -> Result<Vec<StrategyPair>, String> {
-    let strategies = super::load_strategies(db)?;
-    let _guard = pairs_cfg_lock();
+/// One-time startup migration: group any legacy `StrategyInstance` records lacking
+/// a valid `pair_id` into AB-leg containers under the strict lock order
+/// `STRATEGY_CFG_LOCK -> PAIRS_CFG_LOCK`.
+///
+/// Never mutates `master_enabled` of an already existing `StrategyPair`.
+pub fn migrate_legacy_pairs_on_startup(db: &DataEngine) -> Result<Vec<StrategyPair>, String> {
+    let _strat_guard = super::strategy_cfg_lock();
+    let _pairs_guard = pairs_cfg_lock();
+    let strategies = super::load_strategies_unlocked(db)?;
     let mut pairs = load_pairs_unlocked(db)?;
     let mut pairs_changed = false;
 
@@ -117,20 +150,16 @@ pub fn load_pairs_with_migration(db: &DataEngine) -> Result<Vec<StrategyPair>, S
 
     let mut strategy_pair_updates: Vec<(String, String)> = Vec::new();
     for inst in &strategies {
+        let key = canonical_pair_key(&inst.leg_a.account_id, &inst.leg_b.account_id);
         let valid_existing = inst
             .pair_id
             .as_deref()
-            .filter(|pid| by_id.contains_key(*pid))
-            .map(str::to_string);
+            .and_then(|pid| by_id.get(pid).copied())
+            .filter(|&idx| pairs[idx].pair_key() == key);
         if valid_existing.is_some() {
             continue;
         }
-        let key = canonical_pair_key(&inst.leg_a.account_id, &inst.leg_b.account_id);
         let pair_id = if let Some(&idx) = by_key.get(&key) {
-            if inst.enabled && !pairs[idx].master_enabled {
-                pairs[idx].master_enabled = true;
-                pairs_changed = true;
-            }
             pairs[idx].id.clone()
         } else {
             let new_id = uuid::Uuid::new_v4().to_string();
@@ -161,27 +190,54 @@ pub fn load_pairs_with_migration(db: &DataEngine) -> Result<Vec<StrategyPair>, S
 
     if pairs_changed {
         store_pairs_unlocked(db, &pairs)?;
+    } else {
+        update_pairs_cache_unlocked(db, &pairs);
     }
-    drop(_guard);
 
     if !strategy_pair_updates.is_empty() {
-        let _ = super::assign_strategy_pair_ids(db, &strategy_pair_updates);
+        super::assign_strategy_pair_ids_locked(db, &strategy_pair_updates)?;
     }
 
     Ok(pairs)
 }
 
-/// Fast read of persisted pairs without running migration writes.
-pub fn load_pairs(db: &DataEngine) -> Result<Vec<StrategyPair>, String> {
+/// Pure read-only cached lookup of persisted pairs (zero SQLite I/O on cache hit).
+pub fn load_pairs_cached(db: &DataEngine) -> Result<Vec<StrategyPair>, String> {
+    let gen_before = PAIRS_CACHE_GEN.load(Ordering::Acquire);
+    {
+        let map = read_recover(pairs_cache());
+        if let Some((cached_gen, list)) = map.get(&db.paths.db_path) {
+            if *cached_gen == gen_before {
+                return Ok(list.clone());
+            }
+        }
+    }
     let _guard = pairs_cfg_lock();
-    load_pairs_unlocked(db)
+    let gen_locked = PAIRS_CACHE_GEN.load(Ordering::Acquire);
+    let pairs = load_pairs_unlocked(db)?;
+    let mut map = write_recover(pairs_cache());
+    if PAIRS_CACHE_GEN.load(Ordering::Acquire) == gen_locked {
+        map.insert(db.paths.db_path.clone(), (gen_locked, pairs.clone()));
+    }
+    Ok(pairs)
+}
+
+/// Fast pure read of persisted pairs without any migration writes.
+pub fn load_pairs(db: &DataEngine) -> Result<Vec<StrategyPair>, String> {
+    load_pairs_cached(db)
 }
 
 /// Check whether `pair_id` (or canonical account pair) has `master_enabled == true`.
-/// Defaults to `true` when no pair record exists yet (preserving standalone test compatibility).
+///
+/// **Fail-closed**: if the pair configuration cannot be read or is corrupted,
+/// returns `false` so new openings are paused rather than silently bypassing the breaker.
 pub fn is_master_enabled_for_instance(db: &DataEngine, inst: &StrategyInstance) -> bool {
-    let Ok(pairs) = load_pairs(db) else {
-        return true;
+    let pairs = match load_pairs_cached(db) {
+        Ok(list) => list,
+        Err(e) => {
+            tracing::error!("读取策略组总闸失败，fail-closed 暂停新开仓: {e}");
+            return false;
+        }
     };
     if let Some(pid) = inst.pair_id.as_deref() {
         if let Some(p) = pairs.iter().find(|p| p.id == pid) {
@@ -197,7 +253,7 @@ pub fn is_master_enabled_for_instance(db: &DataEngine, inst: &StrategyInstance) 
 }
 
 /// Create a new AB-leg container after validating both accounts and checking
-/// cross-container account exclusivity.
+/// cross-container account exclusivity under `STRATEGY_CFG_LOCK -> PAIRS_CFG_LOCK`.
 pub fn create_pair(
     db: &DataEngine,
     sync: &SyncManager,
@@ -208,13 +264,18 @@ pub fn create_pair(
     leg_b.symbol.clear();
     super::validate_legs_public(sync, db, &leg_a, &leg_b)?;
 
-    let existing_pairs = load_pairs_with_migration(db)?;
-    let _guard = pairs_cfg_lock();
-    let mut pairs = load_pairs_unlocked(db)?;
-    if pairs.is_empty() && !existing_pairs.is_empty() {
-        pairs = existing_pairs;
+    let _strat_guard = super::strategy_cfg_lock();
+    let _pairs_guard = pairs_cfg_lock();
+
+    // Re-verify both accounts still exist in SQLite under the config lock (closes delete_account TOCTOU).
+    if db.get_account(&leg_a.account_id)?.is_none() {
+        return Err("A 腿账户不存在或已被删除".to_string());
+    }
+    if db.get_account(&leg_b.account_id)?.is_none() {
+        return Err("B 腿账户不存在或已被删除".to_string());
     }
 
+    let mut pairs = load_pairs_unlocked(db)?;
     let mut used_accounts: HashSet<String> = HashSet::new();
     for p in &pairs {
         used_accounts.insert(p.leg_a.account_id.clone());
@@ -239,26 +300,60 @@ pub fn create_pair(
     Ok(pair)
 }
 
-/// Ensure a pair container exists for `(leg_a, leg_b)` when saving a strategy
-/// directly (e.g. legacy API call or unit tests), returning its `pair_id`.
-pub fn ensure_pair_for_legs(
+/// Ensure a pair container exists for `(leg_a, leg_b)` while caller already holds
+/// `STRATEGY_CFG_LOCK`.
+///
+/// Enforces:
+/// 1. If `requested_pair_id` is supplied, that pair must exist AND match `canonical_pair_key(leg_a, leg_b)`.
+/// 2. Creating an implicit pair enforces cross-pair account exclusivity and DB account existence.
+pub(crate) fn ensure_pair_for_legs_locked(
     db: &DataEngine,
     requested_pair_id: Option<&str>,
     leg_a: &LegRef,
     leg_b: &LegRef,
     default_master: bool,
 ) -> Result<String, String> {
-    let _guard = pairs_cfg_lock();
+    let _pairs_guard = pairs_cfg_lock();
     let mut pairs = load_pairs_unlocked(db)?;
-    if let Some(pid) = requested_pair_id.filter(|s| !s.trim().is_empty()) {
-        if let Some(p) = pairs.iter().find(|p| p.id == pid) {
-            return Ok(p.id.clone());
-        }
-    }
     let key = canonical_pair_key(&leg_a.account_id, &leg_b.account_id);
+
+    if let Some(pid) = requested_pair_id.filter(|s| !s.trim().is_empty()) {
+        let Some(p) = pairs.iter().find(|p| p.id == pid) else {
+            return Err(format!("指定的策略组不存在或已被删除：{pid}"));
+        };
+        if p.pair_key() != key {
+            return Err("策略组与策略账户腿不匹配，请重新选择策略组".to_string());
+        }
+        return Ok(p.id.clone());
+    }
+
     if let Some(p) = pairs.iter().find(|p| p.pair_key() == key) {
         return Ok(p.id.clone());
     }
+
+    // Cross-pair account exclusivity check before inserting a new container.
+    for p in &pairs {
+        if p.leg_a.account_id == leg_a.account_id || p.leg_b.account_id == leg_a.account_id {
+            return Err(format!(
+                "账户冲突：A 腿账户已被策略组 {} 占用，无法跨组复用",
+                p.display_tag()
+            ));
+        }
+        if p.leg_a.account_id == leg_b.account_id || p.leg_b.account_id == leg_b.account_id {
+            return Err(format!(
+                "账户冲突：B 腿账户已被策略组 {} 占用，无法跨组复用",
+                p.display_tag()
+            ));
+        }
+    }
+
+    if db.get_account(&leg_a.account_id)?.is_none() {
+        return Err("A 腿账户不存在或已被删除".to_string());
+    }
+    if db.get_account(&leg_b.account_id)?.is_none() {
+        return Err("B 腿账户不存在或已被删除".to_string());
+    }
+
     let new_id = uuid::Uuid::new_v4().to_string();
     let pair = StrategyPair {
         id: new_id.clone(),
@@ -315,9 +410,11 @@ pub fn disable_all_pairs_db_only(db: &DataEngine) -> Result<usize, String> {
     Ok(changed)
 }
 
-/// Remove a pair container record from SQLite (caller deletes child strategies first).
-pub fn delete_pair_record(db: &DataEngine, pair_id: &str) -> Result<StrategyPair, String> {
-    let _guard = pairs_cfg_lock();
+/// Remove a pair container record from SQLite while caller already holds `PAIRS_CFG_LOCK`.
+pub(crate) fn delete_pair_record_unlocked(
+    db: &DataEngine,
+    pair_id: &str,
+) -> Result<StrategyPair, String> {
     let mut pairs = load_pairs_unlocked(db)?;
     let Some(pos) = pairs.iter().position(|p| p.id == pair_id) else {
         return Err(format!("策略组不存在：{pair_id}"));
@@ -327,12 +424,31 @@ pub fn delete_pair_record(db: &DataEngine, pair_id: &str) -> Result<StrategyPair
     Ok(removed)
 }
 
+/// Remove a pair container record from SQLite (caller deletes child strategies first).
+pub fn delete_pair_record(db: &DataEngine, pair_id: &str) -> Result<StrategyPair, String> {
+    let _guard = pairs_cfg_lock();
+    delete_pair_record_unlocked(db, pair_id)
+}
+
+/// Return the display tag of the first pair container referencing `account_id`
+/// while caller already holds `PAIRS_CFG_LOCK`.
+pub(crate) fn pair_referencing_account_unlocked(
+    db: &DataEngine,
+    account_id: &str,
+) -> Result<Option<String>, String> {
+    let pairs = load_pairs_unlocked(db)?;
+    Ok(pairs
+        .iter()
+        .find(|p| p.leg_a.account_id == account_id || p.leg_b.account_id == account_id)
+        .map(|p| p.display_tag()))
+}
+
 /// Return the display tag of the first pair container referencing `account_id`.
 pub fn pair_referencing_account(
     db: &DataEngine,
     account_id: &str,
 ) -> Result<Option<String>, String> {
-    let pairs = load_pairs(db)?;
+    let pairs = load_pairs_cached(db)?;
     Ok(pairs
         .iter()
         .find(|p| p.leg_a.account_id == account_id || p.leg_b.account_id == account_id)
@@ -349,5 +465,123 @@ mod tests {
             canonical_pair_key("acc-a", "acc-b"),
             canonical_pair_key("acc-b", "acc-a")
         );
+    }
+
+    fn make_test_db() -> (std::path::PathBuf, DataEngine) {
+        let root = std::env::temp_dir().join(format!("deun_pairs_prop_{}", uuid::Uuid::new_v4()));
+        let data_dir = root.join("data");
+        let paths = crate::portable::PortablePaths {
+            db_path: data_dir.join("deun.db"),
+            log_dir: data_dir.join("logs"),
+            vault_key_path: data_dir.join("vault.key"),
+            vault_enc_path: data_dir.join("vault.enc"),
+            root: root.clone(),
+            data_dir,
+        };
+        let db = DataEngine::open(paths).unwrap();
+        for i in 0..6 {
+            let acc = crate::store::accounts::AccountRow {
+                id: format!("acc-{i}"),
+                label: format!("Acc {i}"),
+                exchange_id: "hyperliquid".into(),
+                masked_identifier: format!("0x{i}"),
+                created_at: 1,
+                updated_at: 1,
+                status: "connected".into(),
+                credential_configured: true,
+                maker_fee_pct: 0.015,
+                taker_fee_pct: 0.045,
+            };
+            db.insert_account(&acc).unwrap();
+        }
+        (root, db)
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(32))]
+        #[test]
+        fn prop_pair_operations_preserve_account_disjointness_and_fail_closed(
+            ops in proptest::collection::vec((0u8..5, 0usize..6, 0usize..6), 1..20)
+        ) {
+            let (root, db) = make_test_db();
+            let mut created_ids: Vec<String> = Vec::new();
+            let mut deleted_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+
+            for (op, a_idx, b_idx) in ops {
+                let acc_a = format!("acc-{a_idx}");
+                let acc_b = format!("acc-{b_idx}");
+                let leg_a = LegRef { account_id: acc_a.clone(), exchange_id: "hyperliquid".into(), symbol: String::new() };
+                let leg_b = LegRef { account_id: acc_b.clone(), exchange_id: "hyperliquid".into(), symbol: String::new() };
+                match op {
+                    0 => {
+                        if acc_a != acc_b {
+                            if let Ok(pid) = ensure_pair_for_legs_locked(&db, None, &leg_a, &leg_b, true) {
+                                if !created_ids.contains(&pid) {
+                                    created_ids.push(pid);
+                                }
+                            }
+                        }
+                    }
+                    1 => {
+                        if let Some(pid) = created_ids.last().cloned() {
+                            if delete_pair_record(&db, &pid).is_ok() {
+                                deleted_ids.insert(pid);
+                            }
+                        }
+                    }
+                    2 => {
+                        // Mismatched pair_id must always be rejected
+                        if let Some(pid) = created_ids.first() {
+                            let pairs_now = load_pairs(&db).unwrap();
+                            if let Some(existing) = pairs_now.iter().find(|p| p.id == *pid) {
+                                let req_key = canonical_pair_key(&acc_a, &acc_b);
+                                let res = ensure_pair_for_legs_locked(&db, Some(pid), &leg_a, &leg_b, true);
+                                if existing.pair_key() != req_key {
+                                    proptest::prop_assert!(res.is_err());
+                                }
+                            }
+                        }
+                    }
+                    3 => {
+                        if let Some(pid) = created_ids.first() {
+                            let _ = set_pair_enabled(&db, pid, a_idx % 2 == 0);
+                        }
+                    }
+                    _ => {
+                        let _ = disable_all_pairs_db_only(&db);
+                    }
+                }
+
+                // Invariant 1: all pairs have strictly disjoint accounts & deleted never resurrect
+                let all_pairs = load_pairs(&db).unwrap();
+                let mut used_accs = std::collections::HashSet::new();
+                for p in &all_pairs {
+                    proptest::prop_assert!(!deleted_ids.contains(&p.id));
+                    proptest::prop_assert_ne!(&p.leg_a.account_id, &p.leg_b.account_id);
+                    proptest::prop_assert!(used_accs.insert(p.leg_a.account_id.clone()));
+                    proptest::prop_assert!(used_accs.insert(p.leg_b.account_id.clone()));
+                }
+            }
+
+            // Invariant 2: corrupt JSON in settings["strategy_pairs"] must fail-closed -> false
+            db.set_setting(PAIRS_SETTINGS_KEY, "{not valid json").unwrap();
+            invalidate_pairs_cache(&db);
+            let inst = StrategyInstance {
+                id: "s-corrupt".into(),
+                mode: "manual".into(),
+                kind: "spread".into(),
+                pair_id: created_ids.first().cloned(),
+                enabled: true,
+                record_only: false,
+                leg_a: LegRef { account_id: "acc-0".into(), exchange_id: "hyperliquid".into(), symbol: "BTC".into() },
+                leg_b: LegRef { account_id: "acc-1".into(), exchange_id: "hyperliquid".into(), symbol: "BTC".into() },
+                params: crate::strategy::SpreadParams::default(),
+                rotation_params: None,
+                active_symbol: None,
+                created_at: 1,
+            };
+            proptest::prop_assert!(!is_master_enabled_for_instance(&db, &inst));
+            let _ = std::fs::remove_dir_all(&root);
+        }
     }
 }

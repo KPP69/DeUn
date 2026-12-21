@@ -17,6 +17,7 @@ use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 
+use crate::core::types::AccountLive;
 use crate::core::util::{lock_recover, now_ms};
 use crate::strategy::pairs::{canonical_pair_key, StrategyPairView};
 use crate::strategy::rotation::signal::RotationSignalReport;
@@ -135,8 +136,151 @@ pub struct PositionLease {
     pub acquired_at_ms: i64,
 }
 
+/// Human-readable label for a strategy kind.
+#[inline]
+pub fn strategy_kind_label(kind: &str) -> &str {
+    match kind {
+        "spread" => "均值回归",
+        "rotation" => "费率轮换",
+        other => other,
+    }
+}
+
+/// Finite float sanitizer: maps `NaN` and `±Inf` to `0.0`.
+#[inline]
+pub fn fin_or_zero(v: f64) -> f64 {
+    if v.is_finite() {
+        v
+    } else {
+        0.0
+    }
+}
+
+/// Sanitize expected holding duration in hours, avoiding `NaN.clamp(...) == NaN`.
+#[inline]
+pub fn sanitize_hold_hours(v: f64, min_h: f64, max_h: f64, fallback_h: f64) -> f64 {
+    if v.is_finite() && v > 0.0 {
+        v.clamp(min_h, max_h)
+    } else {
+        fallback_h
+    }
+}
+
+/// Access decision primitive for a strategy operating on an AB account pair.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PairAccess {
+    Vacant,
+    OwnedBySelf(PositionLease),
+    BlockedBySibling(PositionLease),
+}
+
+/// Proof that both legs are healthy (`connected && !degraded && ts > 0`), flat on
+/// the target symbol, and free of in-flight/unresolved orders for `strategy_id`.
+///
+/// Fields are private so callers cannot forge a proof without passing through
+/// `verify_confirmed_flat`.
+#[derive(Debug, Clone)]
+pub struct ConfirmedFlatProof {
+    acc_a: String,
+    acc_b: String,
+    strategy_id: String,
+}
+
+/// Input parameters for constructing a `ConfirmedFlatProof`.
+pub struct FlatCheckInput<'a> {
+    pub acc_a: &'a str,
+    pub acc_b: &'a str,
+    pub strategy_id: &'a str,
+    pub sym_a: &'a str,
+    pub sym_b: &'a str,
+    pub live_a: Option<&'a AccountLive>,
+    pub live_b: Option<&'a AccountLive>,
+    pub step_a: f64,
+    pub step_b: f64,
+    pub has_inflight_order: bool,
+    pub has_unresolved_for_origin: bool,
+}
+
+fn leg_is_healthy_and_flat(live: Option<&AccountLive>, sym: &str, step: f64) -> bool {
+    let Some(snap) = live else {
+        return false;
+    };
+    if snap.status != "connected" || snap.degraded || snap.ts <= 0 {
+        return false;
+    }
+    let tol = if step.is_finite() && step > 0.0 {
+        step.max(1e-9)
+    } else {
+        1e-9
+    };
+    for pos in &snap.positions {
+        if !sym.is_empty() && !pos.symbol.eq_ignore_ascii_case(sym) {
+            continue;
+        }
+        if !pos.qty.is_finite() || pos.qty.abs() >= tol {
+            return false;
+        }
+    }
+    true
+}
+
+/// Construct a `ConfirmedFlatProof` iff both legs are confirmed healthy, flat,
+/// and free of in-flight or unresolved orders. Any unknown/degraded/NaN state
+/// fails closed and returns `None`.
+pub fn verify_confirmed_flat(input: FlatCheckInput<'_>) -> Option<ConfirmedFlatProof> {
+    if input.has_inflight_order || input.has_unresolved_for_origin {
+        return None;
+    }
+    if !leg_is_healthy_and_flat(input.live_a, input.sym_a, input.step_a) {
+        return None;
+    }
+    if !leg_is_healthy_and_flat(input.live_b, input.sym_b, input.step_b) {
+        return None;
+    }
+    Some(ConfirmedFlatProof {
+        acc_a: input.acc_a.to_string(),
+        acc_b: input.acc_b.to_string(),
+        strategy_id: input.strategy_id.to_string(),
+    })
+}
+
+/// Two-phase RAII guard for acquiring an exclusive AB-leg position lease.
+///
+/// - If a new lease was acquired (`!was_existing_owner`) and `.commit()` is never
+///   called (e.g. pre-trade abort, margin reservation failure, zero-fill IOC),
+///   `Drop` automatically releases the lease.
+/// - If `strategy_id` already held the lease (`was_existing_owner == true`),
+///   `Drop` preserves the existing holding lease.
+#[derive(Debug)]
+pub struct PendingLeaseGuard<'a> {
+    mgr: &'a PairLeaseManager,
+    key: String,
+    strategy_id: String,
+    committed: bool,
+    was_existing_owner: bool,
+}
+
+impl PendingLeaseGuard<'_> {
+    pub fn commit(&mut self) {
+        self.committed = true;
+    }
+
+    pub fn is_committed(&self) -> bool {
+        self.committed
+    }
+}
+
+impl Drop for PendingLeaseGuard<'_> {
+    fn drop(&mut self) {
+        if !self.committed && !self.was_existing_owner {
+            self.mgr
+                .release_by_key_and_owner(&self.key, &self.strategy_id);
+        }
+    }
+}
+
 /// Thread-safe in-memory Position Lease manager keyed by `canonical_pair_key(acc_a, acc_b)`.
-#[derive(Default)]
+#[derive(Debug, Default)]
 pub struct PairLeaseManager {
     leases: Mutex<HashMap<String, PositionLease>>,
 }
@@ -163,6 +307,56 @@ impl PairLeaseManager {
         lock_recover(&self.leases).get(&key).cloned()
     }
 
+    /// Snapshot all currently active `(pair_key, PositionLease)` entries.
+    pub fn all_leases(&self) -> Vec<(String, PositionLease)> {
+        lock_recover(&self.leases)
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect()
+    }
+
+    /// Map each account id involved in an active lease to its leased symbol(s) (uppercased).
+    pub fn active_symbols_by_account(&self) -> HashMap<String, Vec<String>> {
+        let map = lock_recover(&self.leases);
+        let mut out: HashMap<String, Vec<String>> = HashMap::new();
+        for (key, lease) in map.iter() {
+            if lease.symbol.trim().is_empty() {
+                continue;
+            }
+            let sym = lease.symbol.to_uppercase();
+            if let Some((a, b)) = key.split_once('|') {
+                for acc in [a, b] {
+                    let entry = out.entry(acc.to_string()).or_default();
+                    if !entry.contains(&sym) {
+                        entry.push(sym.clone());
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Single-source access check for a strategy on `(acc_a, acc_b)`.
+    pub fn check_access(&self, acc_a: &str, acc_b: &str, strategy_id: &str) -> PairAccess {
+        let key = canonical_pair_key(acc_a, acc_b);
+        let map = lock_recover(&self.leases);
+        match map.get(&key) {
+            None => PairAccess::Vacant,
+            Some(lease) if lease.owner_strategy_id == strategy_id => {
+                PairAccess::OwnedBySelf(lease.clone())
+            }
+            Some(lease) => PairAccess::BlockedBySibling(lease.clone()),
+        }
+    }
+
+    /// True iff `(acc_a, acc_b)` has no lease or is already owned by `strategy_id`.
+    pub fn is_vacant_or_owned_by(&self, acc_a: &str, acc_b: &str, strategy_id: &str) -> bool {
+        !matches!(
+            self.check_access(acc_a, acc_b, strategy_id),
+            PairAccess::BlockedBySibling(_)
+        )
+    }
+
     /// Hydrate a lease on cold start or when an existing persisted holding is detected.
     /// Does not overwrite an existing lease held by a different strategy.
     pub fn hydrate_if_vacant(
@@ -183,14 +377,17 @@ impl PairLeaseManager {
         });
     }
 
-    /// Attempt to acquire (or re-enter) the exclusive AB-leg position lease before opening.
+    /// Acquire (or re-enter) an exclusive AB-leg position lease with automatic RAII rollback.
     ///
     /// Rules:
     /// - Rejects when `master_enabled == false` or `record_only == true`.
-    /// - Succeeds immediately if `strategy_id` already owns the lease (allows adds/slices).
-    /// - Rejects if another strategy in the same AB pair holds the lease.
-    /// - Grants lease atomically when vacant.
-    pub fn try_acquire(&self, req: LeaseAcquireRequest<'_>) -> Result<PositionLease, String> {
+    /// - Re-entering an already-owned lease preserves it on `Drop` (`was_existing_owner = true`).
+    /// - Rejects if a sibling strategy in the same AB pair holds the lease.
+    /// - Newly acquired leases auto-release on `Drop` unless `.commit()` is called.
+    pub fn try_acquire_pending<'a>(
+        &'a self,
+        req: LeaseAcquireRequest<'_>,
+    ) -> Result<PendingLeaseGuard<'a>, String> {
         if req.record_only {
             return Err("演练模式不申请持仓租约".to_string());
         }
@@ -204,13 +401,15 @@ impl PairLeaseManager {
                 if !req.symbol.is_empty() {
                     existing.symbol = req.symbol.to_string();
                 }
-                return Ok(existing.clone());
+                return Ok(PendingLeaseGuard {
+                    mgr: self,
+                    key,
+                    strategy_id: req.strategy_id.to_string(),
+                    committed: false,
+                    was_existing_owner: true,
+                });
             }
-            let owner_label = match existing.owner_kind.as_str() {
-                "spread" => "均值回归",
-                "rotation" => "费率轮换",
-                other => other,
-            };
+            let owner_label = strategy_kind_label(&existing.owner_kind);
             return Err(format!(
                 "锁仓暂停：{owner_label} 持仓 {} 中",
                 existing.symbol
@@ -222,26 +421,36 @@ impl PairLeaseManager {
             symbol: req.symbol.to_string(),
             acquired_at_ms: now_ms(),
         };
-        map.insert(key, lease.clone());
-        Ok(lease)
+        map.insert(key.clone(), lease);
+        Ok(PendingLeaseGuard {
+            mgr: self,
+            key,
+            strategy_id: req.strategy_id.to_string(),
+            committed: false,
+            was_existing_owner: false,
+        })
     }
 
-    /// Release the lease iff `strategy_id` is the current owner.
-    pub fn release(&self, acc_a: &str, acc_b: &str, strategy_id: &str) -> bool {
-        let key = canonical_pair_key(acc_a, acc_b);
+    fn release_by_key_and_owner(&self, key: &str, strategy_id: &str) -> bool {
         let mut map = lock_recover(&self.leases);
         if map
-            .get(&key)
+            .get(key)
             .is_some_and(|l| l.owner_strategy_id == strategy_id)
         {
-            map.remove(&key);
+            map.remove(key);
             true
         } else {
             false
         }
     }
 
-    /// Release any lease held by `strategy_id` across all pairs (used on delete / manual close).
+    /// Release the lease iff the caller supplies a verified `ConfirmedFlatProof`.
+    pub fn release_if_confirmed_flat(&self, proof: ConfirmedFlatProof) -> bool {
+        let key = canonical_pair_key(&proof.acc_a, &proof.acc_b);
+        self.release_by_key_and_owner(&key, &proof.strategy_id)
+    }
+
+    /// Release any lease held by `strategy_id` across all pairs (used on delete / leg-change / confirmed manual close).
     pub fn release_by_strategy(&self, strategy_id: &str) -> bool {
         let mut map = lock_recover(&self.leases);
         let before = map.len();
@@ -306,11 +515,17 @@ pub fn adapt_spread_auto_candidates(
             } else {
                 leverage_lookup(&e.symbol).max(1.0)
             };
-            let leg_notional = margin_per_leg * eff_lev * slice_frac;
-            let expected_volume_usd = 4.0 * leg_notional;
-            let rt_room_bps = e.rt_room_bps.unwrap_or(0.0);
-            let expected_net_usd = leg_notional * rt_room_bps / 10_000.0;
-            let expected_hold_hours = (24.0 / e.min_freq_per_day.max(0.5)).clamp(0.08, 24.0);
+            let eff_lev = fin_or_zero(eff_lev).max(1.0);
+            let leg_notional = fin_or_zero(margin_per_leg * eff_lev * slice_frac).max(0.0);
+            let expected_volume_usd = fin_or_zero(4.0 * leg_notional).max(0.0);
+            let rt_room_bps = fin_or_zero(e.rt_room_bps.unwrap_or(0.0));
+            let expected_net_usd = fin_or_zero(leg_notional * rt_room_bps / 10_000.0);
+            let raw_hold_h = if e.min_freq_per_day.is_finite() && e.min_freq_per_day > 0.0 {
+                24.0 / e.min_freq_per_day.max(0.5)
+            } else {
+                24.0
+            };
+            let expected_hold_hours = sanitize_hold_hours(raw_hold_h, 0.08, 24.0, 24.0);
             let (r_vol, r_profit) = compute_efficiency_rates(
                 expected_net_usd,
                 required_margin_usd,
@@ -321,7 +536,11 @@ pub fn adapt_spread_auto_candidates(
             let is_holding_this = active_for_self
                 .is_some_and(|sym| sym.eq_ignore_ascii_case(&e.symbol));
             let drifting = e.drifting;
-            let actionable_now = e.qualified && !e.is_warmup && !drifting && expected_net_usd >= 0.0;
+            let actionable_now = e.qualified
+                && !e.is_warmup
+                && !drifting
+                && expected_net_usd.is_finite()
+                && expected_net_usd >= 0.0;
 
             let (tier, status_label, block_reason) = if is_holding_this {
                 ("P".to_string(), "持仓中".to_string(), None)
@@ -360,7 +579,7 @@ pub fn adapt_spread_auto_candidates(
                     reasons.push("未通过 24h 轨线门槛".to_string());
                 }
                 ("C".to_string(), "未达门槛".to_string(), Some(reasons.join("；")))
-            } else if expected_net_usd < 0.0 {
+            } else if !(expected_net_usd.is_finite() && expected_net_usd >= 0.0) {
                 (
                     "C".to_string(),
                     "EV 拦截".to_string(),
@@ -438,18 +657,26 @@ pub fn adapt_spread_manual_candidate(
     let margin_per_leg = inst.params.margin_per_leg_usd.max(1.0);
     let required_margin_usd = 2.0 * margin_per_leg;
     let slice_frac = inst.params.effective_order_slice_frac();
-    let leg_notional = margin_per_leg * eff_lev.max(1.0) * slice_frac;
-    let expected_volume_usd = 4.0 * leg_notional;
+    let eff_lev = fin_or_zero(eff_lev).max(1.0);
+    let leg_notional = fin_or_zero(margin_per_leg * eff_lev * slice_frac).max(0.0);
+    let expected_volume_usd = fin_or_zero(4.0 * leg_notional).max(0.0);
     let min_upper = inst.params.effective_auto_min_upper_bps();
     let min_lower = inst.params.effective_auto_min_lower_bps();
-    let rt_room_bps = analysis.upper.min(analysis.lower).max(0.0);
-    let expected_net_usd = leg_notional * rt_room_bps / 10_000.0;
+    let upper_clean = fin_or_zero(analysis.upper);
+    let lower_clean = fin_or_zero(analysis.lower);
+    let rt_room_bps = upper_clean.min(lower_clean).max(0.0);
+    let expected_net_usd = fin_or_zero(leg_notional * rt_room_bps / 10_000.0);
     let min_freq = analysis
         .trigger_per_day
         .first()
-        .map(|t| t.sell_per_day.min(t.buy_per_day))
+        .map(|t| fin_or_zero(t.sell_per_day).min(fin_or_zero(t.buy_per_day)))
         .unwrap_or(1.0);
-    let expected_hold_hours = (24.0 / min_freq.max(0.5)).clamp(0.08, 24.0);
+    let raw_hold_h = if min_freq.is_finite() && min_freq > 0.0 {
+        24.0 / min_freq.max(0.5)
+    } else {
+        24.0
+    };
+    let expected_hold_hours = sanitize_hold_hours(raw_hold_h, 0.08, 24.0, 24.0);
     let (r_vol, r_profit) = compute_efficiency_rates(
         expected_net_usd,
         required_margin_usd,
@@ -559,9 +786,13 @@ pub fn adapt_rotation_candidates(
         .rows
         .iter()
         .map(|r| {
-            let expected_volume_usd = 4.0 * r.target_notional_usd.max(0.0);
-            let expected_net_usd = r.expected_net_usd;
-            let expected_hold_hours = r.optimal_hold_hours.clamp(0.1, 72.0);
+            let expected_volume_usd = fin_or_zero(4.0 * fin_or_zero(r.target_notional_usd).max(0.0));
+            let expected_net_usd = if r.expected_net_usd.is_finite() {
+                r.expected_net_usd
+            } else {
+                f64::NAN
+            };
+            let expected_hold_hours = sanitize_hold_hours(r.optimal_hold_hours, 0.1, 72.0, 4.0);
             let (r_vol, r_profit) = compute_efficiency_rates(
                 expected_net_usd,
                 required_margin_usd,
@@ -571,7 +802,7 @@ pub fn adapt_rotation_candidates(
 
             let is_holding_this = active_for_self
                 .is_some_and(|sym| sym.eq_ignore_ascii_case(&r.symbol));
-            let actionable_now = r.tradable && expected_net_usd >= 0.0;
+            let actionable_now = r.tradable && expected_net_usd.is_finite() && expected_net_usd >= 0.0;
 
             let (tier, status_label, block_reason) = if is_holding_this {
                 ("P".to_string(), "持仓中".to_string(), None)
@@ -590,7 +821,7 @@ pub fn adapt_rotation_candidates(
                     r.block_reasons.join("；")
                 };
                 ("C".to_string(), "风控拦截".to_string(), Some(reason))
-            } else if expected_net_usd < 0.0 {
+            } else if !(expected_net_usd.is_finite() && expected_net_usd >= 0.0) {
                 (
                     "C".to_string(),
                     "EV 拦截".to_string(),
@@ -631,8 +862,8 @@ pub fn adapt_rotation_candidates(
                 tier,
                 rank: None,
                 actionable_now,
-                expected_net_usd,
-                required_margin_usd,
+                expected_net_usd: fin_or_zero(expected_net_usd),
+                required_margin_usd: fin_or_zero(required_margin_usd),
                 expected_hold_hours,
                 expected_volume_usd,
                 r_vol,
@@ -657,6 +888,15 @@ pub fn adapt_rotation_candidates(
 pub fn rank_arbiter_candidates(
     mut all: Vec<ArbiterCandidate>,
 ) -> (PairArbiterAnchor, Vec<ArbiterCandidate>, Vec<ArbiterCandidate>) {
+    // Sanitize all input candidate floats before leader selection & anchor computation.
+    for c in &mut all {
+        c.expected_net_usd = fin_or_zero(c.expected_net_usd);
+        c.required_margin_usd = fin_or_zero(c.required_margin_usd).max(0.0);
+        c.expected_hold_hours = sanitize_hold_hours(c.expected_hold_hours, 0.08, 72.0, 4.0);
+        c.expected_volume_usd = fin_or_zero(c.expected_volume_usd).max(0.0);
+        c.r_vol = fin_or_zero(c.r_vol).max(0.0);
+        c.r_profit = fin_or_zero(c.r_profit);
+    }
     // 1. Identify each active Tier A strategy's representative top candidate.
     //    Within each strategy, pick the item maximizing `(r_vol.max(0) * r_profit.max(0))`
     //    then `r_vol`, then `r_profit` so each strategy contributes exactly 1 vote to the anchor.
@@ -684,12 +924,14 @@ pub fn rank_arbiter_candidates(
     }
 
     let k = best_per_strategy.len();
-    let m_vol = if k > 0 {
-        let log_sum: f64 = best_per_strategy
-            .values()
-            .map(|&i| all[i].r_vol.max(1e-9).ln())
-            .sum();
-        (log_sum / k as f64).exp()
+    let pos_vols: Vec<f64> = best_per_strategy
+        .values()
+        .map(|&i| all[i].r_vol)
+        .filter(|&v| v.is_finite() && v > 0.0)
+        .collect();
+    let m_vol = if !pos_vols.is_empty() {
+        let log_sum: f64 = pos_vols.iter().map(|v| v.max(1e-9).ln()).sum();
+        fin_or_zero((log_sum / pos_vols.len() as f64).exp())
     } else {
         0.0
     };
@@ -850,8 +1092,27 @@ mod tests {
         assert!((ranked[0].composite_score - 30.0).abs() < 1e-6);
     }
 
+    fn healthy_flat_live(acc: &str) -> AccountLive {
+        AccountLive {
+            account_id: acc.to_string(),
+            adapter_id: "hyperliquid".to_string(),
+            wallet_key: None,
+            status: "connected".to_string(),
+            latency_ms: Some(10),
+            equity_usd: 1000.0,
+            available_usd: Some(1000.0),
+            pnl_usd: Some(0.0),
+            currency: "USDC".to_string(),
+            positions: Vec::new(),
+            error: None,
+            source: "ws".to_string(),
+            degraded: false,
+            ts: 1_700_000_000_000,
+        }
+    }
+
     #[test]
-    fn lease_manager_enforces_exclusivity_dry_run_and_release() {
+    fn lease_manager_enforces_exclusivity_raii_rollback_and_flat_proof() {
         let mgr = PairLeaseManager::new();
         let req = |acc_a, acc_b, strategy_id, kind, symbol, master_enabled, record_only| {
             LeaseAcquireRequest {
@@ -864,22 +1125,238 @@ mod tests {
                 record_only,
             }
         };
-        // Dry run cannot acquire
-        assert!(mgr.try_acquire(req("acc-a", "acc-b", "s1", "spread", "ETH", true, true)).is_err());
-        // Master OFF cannot acquire
-        assert!(mgr.try_acquire(req("acc-a", "acc-b", "s1", "spread", "ETH", false, false)).is_err());
-        // Live acquire succeeds
-        let lease = mgr.try_acquire(req("acc-a", "acc-b", "s1", "spread", "ETH", true, false)).unwrap();
-        assert_eq!(lease.owner_strategy_id, "s1");
-        // Re-entrant acquire for same owner succeeds
-        assert!(mgr.try_acquire(req("acc-b", "acc-a", "s1", "spread", "ETH", true, false)).is_ok());
+        // Dry run & Master OFF cannot acquire
+        assert!(mgr.try_acquire_pending(req("acc-a", "acc-b", "s1", "spread", "ETH", true, true)).is_err());
+        assert!(mgr.try_acquire_pending(req("acc-a", "acc-b", "s1", "spread", "ETH", false, false)).is_err());
+
+        // Uncommitted guard auto-releases on Drop
+        {
+            let _g = mgr.try_acquire_pending(req("acc-a", "acc-b", "s1", "spread", "ETH", true, false)).unwrap();
+            assert!(matches!(mgr.check_access("acc-a", "acc-b", "s2"), PairAccess::BlockedBySibling(_)));
+        }
+        assert!(matches!(mgr.check_access("acc-a", "acc-b", "s2"), PairAccess::Vacant));
+
+        // Committed guard holds the lease
+        {
+            let mut g = mgr.try_acquire_pending(req("acc-a", "acc-b", "s1", "spread", "ETH", true, false)).unwrap();
+            g.commit();
+        }
+        assert_eq!(mgr.get("acc-a", "acc-b").unwrap().owner_strategy_id, "s1");
+
+        // Re-entrant acquire for same owner preserves lease even if dropped uncommitted
+        {
+            let _g = mgr.try_acquire_pending(req("acc-b", "acc-a", "s1", "spread", "ETH", true, false)).unwrap();
+        }
+        assert_eq!(mgr.get("acc-a", "acc-b").unwrap().owner_strategy_id, "s1");
+
         // Rival strategy in same AB pair is blocked
-        assert!(mgr.try_acquire(req("acc-a", "acc-b", "s2", "rotation", "SOL", true, false)).is_err());
-        // Rival cannot release s1's lease
-        assert!(!mgr.release("acc-a", "acc-b", "s2"));
-        // Owner releases lease -> rival can now acquire
-        assert!(mgr.release("acc-a", "acc-b", "s1"));
-        let lease2 = mgr.try_acquire(req("acc-a", "acc-b", "s2", "rotation", "SOL", true, false)).unwrap();
-        assert_eq!(lease2.owner_strategy_id, "s2");
+        assert!(mgr.try_acquire_pending(req("acc-a", "acc-b", "s2", "rotation", "SOL", true, false)).is_err());
+
+        // Degraded or missing live cannot construct ConfirmedFlatProof
+        let live_a = healthy_flat_live("acc-a");
+        let mut degraded_b = healthy_flat_live("acc-b");
+        degraded_b.degraded = true;
+        assert!(verify_confirmed_flat(FlatCheckInput {
+            acc_a: "acc-a",
+            acc_b: "acc-b",
+            strategy_id: "s1",
+            sym_a: "ETH",
+            sym_b: "ETH",
+            live_a: Some(&live_a),
+            live_b: Some(&degraded_b),
+            step_a: 0.001,
+            step_b: 0.001,
+            has_inflight_order: false,
+            has_unresolved_for_origin: false,
+        }).is_none());
+
+        // Healthy flat proof for rival cannot release s1's lease
+        let live_b = healthy_flat_live("acc-b");
+        let rival_proof = verify_confirmed_flat(FlatCheckInput {
+            acc_a: "acc-a",
+            acc_b: "acc-b",
+            strategy_id: "s2",
+            sym_a: "ETH",
+            sym_b: "ETH",
+            live_a: Some(&live_a),
+            live_b: Some(&live_b),
+            step_a: 0.001,
+            step_b: 0.001,
+            has_inflight_order: false,
+            has_unresolved_for_origin: false,
+        }).unwrap();
+        assert!(!mgr.release_if_confirmed_flat(rival_proof));
+
+        // Healthy flat proof for owner releases lease -> rival can now acquire
+        let owner_proof = verify_confirmed_flat(FlatCheckInput {
+            acc_a: "acc-a",
+            acc_b: "acc-b",
+            strategy_id: "s1",
+            sym_a: "ETH",
+            sym_b: "ETH",
+            live_a: Some(&live_a),
+            live_b: Some(&live_b),
+            step_a: 0.001,
+            step_b: 0.001,
+            has_inflight_order: false,
+            has_unresolved_for_origin: false,
+        }).unwrap();
+        assert!(mgr.release_if_confirmed_flat(owner_proof));
+        let mut g2 = mgr.try_acquire_pending(req("acc-a", "acc-b", "s2", "rotation", "SOL", true, false)).unwrap();
+        g2.commit();
+        assert_eq!(mgr.get("acc-a", "acc-b").unwrap().owner_strategy_id, "s2");
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn prop_pending_lease_guard_auto_releases_uncommitted(
+            record_only in proptest::prelude::any::<bool>(),
+            master_enabled in proptest::prelude::any::<bool>(),
+            commit in proptest::prelude::any::<bool>(),
+            was_existing in proptest::prelude::any::<bool>(),
+        ) {
+            let mgr = PairLeaseManager::new();
+            if was_existing {
+                let mut g = mgr.try_acquire_pending(LeaseAcquireRequest {
+                    acc_a: "acc-a",
+                    acc_b: "acc-b",
+                    strategy_id: "s1",
+                    kind: "spread",
+                    symbol: "BTC",
+                    master_enabled: true,
+                    record_only: false,
+                }).unwrap();
+                g.commit();
+            }
+
+            let res = mgr.try_acquire_pending(LeaseAcquireRequest {
+                acc_a: "acc-a",
+                acc_b: "acc-b",
+                strategy_id: "s1",
+                kind: "spread",
+                symbol: "BTC",
+                master_enabled,
+                record_only,
+            });
+
+            if record_only || !master_enabled {
+                proptest::prop_assert!(res.is_err());
+                proptest::prop_assert_eq!(mgr.get("acc-a", "acc-b").is_some(), was_existing);
+            } else {
+                let mut g = res.unwrap();
+                if commit {
+                    g.commit();
+                }
+                drop(g);
+                let expected_held = was_existing || commit;
+                proptest::prop_assert_eq!(mgr.get("acc-a", "acc-b").is_some(), expected_held);
+            }
+        }
+
+        #[test]
+        fn prop_confirmed_flat_proof_rejects_any_unknown_or_dirty_state(
+            has_live_a in proptest::prelude::any::<bool>(),
+            has_live_b in proptest::prelude::any::<bool>(),
+            conn_a in proptest::prelude::any::<bool>(),
+            conn_b in proptest::prelude::any::<bool>(),
+            deg_a in proptest::prelude::any::<bool>(),
+            deg_b in proptest::prelude::any::<bool>(),
+            ts_a_ok in proptest::prelude::any::<bool>(),
+            ts_b_ok in proptest::prelude::any::<bool>(),
+            pos_a_mode in 0u8..4, // 0=flat, 1=dust(0.0005), 2=real(0.05), 3=NaN
+            pos_b_mode in 0u8..4,
+            has_inflight in proptest::prelude::any::<bool>(),
+            has_unresolved in proptest::prelude::any::<bool>(),
+        ) {
+            let build_live = |acc: &str, conn: bool, deg: bool, ts_ok: bool, pos_mode: u8| -> AccountLive {
+                let mut l = healthy_flat_live(acc);
+                l.status = if conn { "connected".into() } else { "disconnected".into() };
+                l.degraded = deg;
+                l.ts = if ts_ok { 1_700_000_000_000 } else { 0 };
+                if pos_mode > 0 {
+                    let qty = match pos_mode {
+                        1 => 0.0005, // < step 0.001 (dust)
+                        2 => 0.05,   // real position
+                        _ => f64::NAN,
+                    };
+                    l.positions.push(crate::core::types::LivePosition {
+                        symbol: "BTC".into(),
+                        side: "long".into(),
+                        qty,
+                        entry_price: 50_000.0,
+                        mark_price: 50_000.0,
+                        unrealized_pnl: 0.0,
+                        liquidation_price: None,
+                        margin_used: Some(100.0),
+                        is_isolated: Some(true),
+                        leverage: Some(5.0),
+                        cum_funding_usd: None,
+                    });
+                }
+                l
+            };
+
+            let la = has_live_a.then(|| build_live("acc-a", conn_a, deg_a, ts_a_ok, pos_a_mode));
+            let lb = has_live_b.then(|| build_live("acc-b", conn_b, deg_b, ts_b_ok, pos_b_mode));
+
+            let proof = verify_confirmed_flat(FlatCheckInput {
+                acc_a: "acc-a",
+                acc_b: "acc-b",
+                strategy_id: "s1",
+                sym_a: "BTC",
+                sym_b: "BTC",
+                live_a: la.as_ref(),
+                live_b: lb.as_ref(),
+                step_a: 0.001,
+                step_b: 0.001,
+                has_inflight_order: has_inflight,
+                has_unresolved_for_origin: has_unresolved,
+            });
+
+            let is_clean = has_live_a
+                && has_live_b
+                && conn_a
+                && conn_b
+                && !deg_a
+                && !deg_b
+                && ts_a_ok
+                && ts_b_ok
+                && (pos_a_mode == 0 || pos_a_mode == 1)
+                && (pos_b_mode == 0 || pos_b_mode == 1)
+                && !has_inflight
+                && !has_unresolved;
+            proptest::prop_assert_eq!(proof.is_some(), is_clean);
+        }
+
+        #[test]
+        fn prop_arbiter_rank_outputs_strictly_finite_and_no_nan_tier_a(
+            r_vol_a_idx in 0usize..6,
+            r_prof_a_idx in 0usize..6,
+            r_vol_b_idx in 0usize..6,
+            r_prof_b_idx in 0usize..6,
+            tier_b_idx in 0usize..5,
+        ) {
+            let vals = [0.0, 1e-9, 5.0, 1e6, f64::NAN, f64::INFINITY];
+            let tiers = ["P", "A", "B", "C", "D"];
+            let c1 = make_cand("spread", "BTC", "A", vals[r_vol_a_idx], vals[r_prof_a_idx]);
+            let mut c2 = make_cand("rotation", "ETH", tiers[tier_b_idx], vals[r_vol_b_idx], vals[r_prof_b_idx]);
+            c2.strategy_id = "s-rot".into();
+            let c3 = make_cand("spread", "SOL", "A", 4.0, 20.0);
+
+            let (anchor, ranked, tier_d) = rank_arbiter_candidates(vec![c1, c2, c3]);
+            proptest::prop_assert!(anchor.m_vol.is_finite() && anchor.m_vol >= 0.0);
+            proptest::prop_assert!(anchor.m_profit.is_finite() && anchor.m_profit >= 0.0);
+            for c in ranked.iter().chain(tier_d.iter()) {
+                proptest::prop_assert!(c.r_vol.is_finite());
+                proptest::prop_assert!(c.r_profit.is_finite());
+                proptest::prop_assert!(c.s_vol.is_finite());
+                proptest::prop_assert!(c.s_profit.is_finite());
+                proptest::prop_assert!(c.composite_score.is_finite());
+            }
+            // Valid finite sibling SOL must never have its s_vol collapsed to 0 by a +Inf sibling.
+            if let Some(sol) = ranked.iter().find(|c| c.symbol == "SOL") {
+                proptest::prop_assert!(sol.s_vol > 0.0, "SOL s_vol collapsed: {:?}", sol);
+            }
+        }
     }
 }

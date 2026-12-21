@@ -250,8 +250,15 @@ pub(crate) async fn execute(
     deps: &RunnerDeps,
     inst: &StrategyInstance,
     now: i64,
+    master_on: bool,
     precomputed_intents: Option<Vec<signal::PlaceIntent>>,
 ) {
+    if matches!(
+        deps.pair_leases.check_access(&inst.leg_a.account_id, &inst.leg_b.account_id, &inst.id),
+        crate::strategy::arbiter::PairAccess::BlockedBySibling(_)
+    ) {
+        return;
+    }
     let pair_key = premium::pair_key(&inst.leg_a, &inst.leg_b);
     let last_trade_ts = deps
         .spread_guard
@@ -283,20 +290,38 @@ pub(crate) async fn execute(
     let net_b = net_qty(&live_b, &inst.leg_b.symbol);
     if signal::is_flat_pos(net, spec_a.step_size) && signal::is_flat_pos(net_b, spec_b.step_size) {
         let origin = format!("strategy:{}", inst.id);
-        if inst.mode != "auto"
-            && !has_inflight_order(&deps.exec, &inst.id)
-            && fresh_unresolved(&deps.exec, &inst.id, now).is_none()
-            && !deps.exec.orders.has_any_unresolved_for_origin(&origin)
-        {
-            crate::strategy::round_tracker::close_open_round_if_external_flat(
-                deps,
-                inst,
-                &live_a,
-                &live_b,
-                "external_flat",
-                now,
-                "spread",
-            );
+        let no_inflight = !has_inflight_order(&deps.exec, &inst.id);
+        let no_unresolved = fresh_unresolved(&deps.exec, &inst.id, now).is_none()
+            && !deps.exec.orders.has_any_unresolved_for_origin(&origin);
+        if no_inflight && no_unresolved {
+            if let Some(proof) = crate::strategy::arbiter::verify_confirmed_flat(
+                crate::strategy::arbiter::FlatCheckInput {
+                    acc_a: &inst.leg_a.account_id,
+                    acc_b: &inst.leg_b.account_id,
+                    strategy_id: &inst.id,
+                    sym_a: &inst.leg_a.symbol,
+                    sym_b: &inst.leg_b.symbol,
+                    live_a: Some(&live_a),
+                    live_b: Some(&live_b),
+                    step_a: spec_a.step_size,
+                    step_b: spec_b.step_size,
+                    has_inflight_order: false,
+                    has_unresolved_for_origin: false,
+                },
+            ) {
+                deps.pair_leases.release_if_confirmed_flat(proof);
+            }
+            if inst.mode != "auto" {
+                crate::strategy::round_tracker::close_open_round_if_external_flat(
+                    deps,
+                    inst,
+                    &live_a,
+                    &live_b,
+                    "external_flat",
+                    now,
+                    "spread",
+                );
+            }
         }
         if let Some(rem_ms) = deps
             .spread_guard
@@ -447,18 +472,13 @@ pub(crate) async fn execute(
             }
         }
     }
-    let _margin_guard = if !is_closing {
-        let master_on = crate::strategy::pairs::is_master_enabled_for_instance(&deps.db, inst);
-        let was_holding_lease = deps
-            .pair_leases
-            .get(&inst.leg_a.account_id, &inst.leg_b.account_id)
-            .is_some_and(|l| l.owner_strategy_id == inst.id);
+    let (mut lease_guard, _margin_guard) = if !is_closing {
         let lease_sym = inst
             .active_symbol
             .as_deref()
             .filter(|s| !s.is_empty())
             .unwrap_or(&inst.leg_a.symbol);
-        if let Err(reason) = deps.pair_leases.try_acquire(
+        let lg = match deps.pair_leases.try_acquire_pending(
             crate::strategy::arbiter::LeaseAcquireRequest {
                 acc_a: &inst.leg_a.account_id,
                 acc_b: &inst.leg_b.account_id,
@@ -469,9 +489,9 @@ pub(crate) async fn execute(
                 record_only: inst.record_only,
             },
         ) {
-            return skip(deps, inst, &reason);
-        }
-        let acquired_fresh_pair_lease = !was_holding_lease;
+            Ok(g) => g,
+            Err(reason) => return skip(deps, inst, &reason),
+        };
         if inst.params.leverage_a <= 0.0 || inst.params.leverage_b <= 0.0 {
             return skip(deps, inst, "杠杆配置无效");
         }
@@ -493,16 +513,11 @@ pub(crate) async fn execute(
             margin_b,
             avail_b,
         ) {
-            Ok(guard) => Some(guard),
-            Err(reason) => {
-                if acquired_fresh_pair_lease {
-                    deps.pair_leases.release(&inst.leg_a.account_id, &inst.leg_b.account_id, &inst.id);
-                }
-                return skip(deps, inst, &reason);
-            }
+            Ok(mg) => (Some(lg), Some(mg)),
+            Err(reason) => return skip(deps, inst, &reason),
         }
     } else {
-        None
+        (None, None)
     };
     clear_skip(deps, inst);
     let dir_label = if ia.side == "sell" {
@@ -935,6 +950,11 @@ pub(crate) async fn execute(
     // clean two-leg fills.
     let zero_fill_miss =
         reconcile_snapshot_ok && ra.is_ok() && rb.is_ok() && eff_fill_a == 0.0 && eff_fill_b == 0.0;
+    if !zero_fill_miss {
+        if let Some(ref mut lg) = lease_guard {
+            lg.commit();
+        }
+    }
     if zero_fill_miss {
         log(
             deps,
@@ -997,6 +1017,27 @@ pub(crate) async fn execute(
             let detail = if signal::is_flat_pos(rem_a, spec_a.step_size)
                 && signal::is_flat_pos(rem_b, spec_b.step_size)
             {
+                let post_live_a = live_of(&deps.exec, &inst.leg_a.account_id);
+                let post_live_b = live_of(&deps.exec, &inst.leg_b.account_id);
+                let origin = format!("strategy:{}", inst.id);
+                if let Some(proof) = crate::strategy::arbiter::verify_confirmed_flat(
+                    crate::strategy::arbiter::FlatCheckInput {
+                        acc_a: &inst.leg_a.account_id,
+                        acc_b: &inst.leg_b.account_id,
+                        strategy_id: &inst.id,
+                        sym_a: &inst.leg_a.symbol,
+                        sym_b: &inst.leg_b.symbol,
+                        live_a: post_live_a.as_ref(),
+                        live_b: post_live_b.as_ref(),
+                        step_a: spec_a.step_size,
+                        step_b: spec_b.step_size,
+                        has_inflight_order: has_inflight_order(&deps.exec, &inst.id),
+                        has_unresolved_for_origin: fresh_unresolved(&deps.exec, &inst.id, now).is_some()
+                            || deps.exec.orders.has_any_unresolved_for_origin(&origin),
+                    },
+                ) {
+                    deps.pair_leases.release_if_confirmed_flat(proof);
+                }
                 "平仓完成：双腿归零，恢复监控".to_string()
             } else {
                 format!("减仓完成：剩余持仓 {}", fmt_num(rem_a.max(rem_b)))
@@ -1202,7 +1243,7 @@ mod tests {
                 price: 90_010.0,
             },
         ];
-        execute(&deps, &env.instance, now, Some(intents)).await;
+        execute(&deps, &env.instance, now, true, Some(intents)).await;
 
         // 1) Round must NOT be booked into `open_rounds` or `strategy_records`.
         assert!(
@@ -1272,7 +1313,7 @@ mod tests {
         );
 
         // Pass empty precomputed_intents so execute() runs flat cleanup without placing orders.
-        execute(&deps, &inst, now, None).await;
+        execute(&deps, &inst, now, true, None).await;
 
         assert!(
             !deps

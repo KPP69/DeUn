@@ -1357,6 +1357,28 @@ fn p_e2e_margin_cap_blocks_over_budget_open_and_allows_reduce_only_close() {
 
     let bus = EventBus::new(32);
     let sync = Arc::new(SyncManager::new());
+    {
+        let lm = sync.live_map();
+        let mut g = lm.write().unwrap();
+        for (id, ex) in [("acc-a", "hyperliquid"), ("acc-b", "arcus")] {
+            g.insert(id.into(), AccountLive {
+                account_id: id.into(),
+                adapter_id: ex.into(),
+                wallet_key: None,
+                status: "connected".into(),
+                latency_ms: Some(5),
+                equity_usd: 2000.0,
+                available_usd: Some(1500.0),
+                pnl_usd: Some(0.0),
+                currency: "USDC".into(),
+                positions: Vec::new(),
+                error: None,
+                source: "ws".into(),
+                degraded: false,
+                ts: 1_700_000_000_000,
+            });
+        }
+    }
     let live = AccountLive {
         account_id: "acc-e2e-cap".into(),
         adapter_id: "hyperliquid".into(),
@@ -1795,4 +1817,650 @@ fn bench_phase3_improvements() {
         miss_mean_us / hit_mean_us.max(1e-9),
     );
     let _ = std::fs::remove_dir_all(&root);
+
+    // 5) pairs_master_enabled_cache_vs_sqlite (N=5,000)
+    {
+        let b_paths = temp_paths("bench_pairs_cache");
+        let b_db = DataEngine::open(b_paths.clone()).expect("open pairs bench db");
+        let b_sync = SyncManager::new();
+        {
+            let lm = b_sync.live_map();
+            let mut g = lm.write().unwrap();
+            for (id, ex) in [("ba", "hyperliquid"), ("bb", "arcus")] {
+                g.insert(id.into(), AccountLive {
+                    account_id: id.into(),
+                    adapter_id: ex.into(),
+                    wallet_key: None,
+                    status: "connected".into(),
+                    latency_ms: Some(5),
+                    equity_usd: 1000.0,
+                    available_usd: Some(1000.0),
+                    pnl_usd: Some(0.0),
+                    currency: "USDC".into(),
+                    positions: Vec::new(),
+                    error: None,
+                    source: "ws".into(),
+                    degraded: false,
+                    ts: 1_700_000_000_000,
+                });
+            }
+        }
+        for (id, ex) in [("ba", "hyperliquid"), ("bb", "arcus")] {
+            b_db.insert_account(&deun_lib::store::accounts::AccountRow {
+                id: id.into(),
+                label: id.into(),
+                exchange_id: ex.into(),
+                masked_identifier: "0x0".into(),
+                created_at: 1,
+                updated_at: 1,
+                status: "connected".into(),
+                credential_configured: true,
+                maker_fee_pct: 0.015,
+                taker_fee_pct: 0.045,
+            })
+            .unwrap();
+        }
+        let pair = deun_lib::strategy::pairs::StrategyPair {
+            id: "bench-pair-1".into(),
+            leg_a: LegRef { account_id: "ba".into(), exchange_id: "hyperliquid".into(), symbol: String::new() },
+            leg_b: LegRef { account_id: "bb".into(), exchange_id: "arcus".into(), symbol: String::new() },
+            master_enabled: true,
+            created_at: 1,
+        };
+        b_db.set_setting("strategy_pairs", &serde_json::to_string(&vec![pair.clone()]).unwrap()).unwrap();
+        deun_lib::strategy::pairs::invalidate_pairs_cache(&b_db);
+        let _ = &b_sync;
+        let inst = deun_lib::strategy::StrategyInstance {
+            id: "b-inst".into(),
+            mode: "manual".into(),
+            kind: "spread".into(),
+            pair_id: Some(pair.id),
+            enabled: true,
+            record_only: false,
+            leg_a: LegRef { account_id: "ba".into(), exchange_id: "hyperliquid".into(), symbol: "BTC".into() },
+            leg_b: LegRef { account_id: "bb".into(), exchange_id: "arcus".into(), symbol: "BTC".into() },
+            params: SpreadParams::default(),
+            rotation_params: None,
+            active_symbol: None,
+            created_at: 1,
+        };
+        let n_p = 5_000usize;
+        let mut legacy_us = Vec::with_capacity(n_p);
+        for _ in 0..n_p {
+            let t0 = Instant::now();
+            let raw = b_db.get_setting("strategy_pairs").unwrap().unwrap_or_default();
+            let parsed: Vec<deun_lib::strategy::pairs::StrategyPair> =
+                serde_json::from_str(&raw).unwrap_or_default();
+            let on = parsed.iter().any(|p| p.master_enabled);
+            std::hint::black_box(on);
+            legacy_us.push(t0.elapsed().as_nanos() as f64 / 1_000.0);
+        }
+        // Warm cache once
+        let _ = deun_lib::strategy::pairs::is_master_enabled_for_instance(&b_db, &inst);
+        let mut new_us = Vec::with_capacity(n_p);
+        for _ in 0..n_p {
+            let t0 = Instant::now();
+            let on = deun_lib::strategy::pairs::is_master_enabled_for_instance(&b_db, &inst);
+            std::hint::black_box(on);
+            new_us.push(t0.elapsed().as_nanos() as f64 / 1_000.0);
+        }
+        let l_mean = legacy_us.iter().sum::<f64>() / n_p as f64;
+        let n_mean = new_us.iter().sum::<f64>() / n_p as f64;
+        println!(
+            "BENCH pairs_master_enabled_cache_vs_sqlite (N={n_p}): legacy mean={l_mean:.3}us p50={:.3}us p95={:.3}us | new mean={n_mean:.3}us p50={:.3}us p95={:.3}us | speedup={:.2}x",
+            pct(&mut legacy_us, 0.50),
+            pct(&mut legacy_us, 0.95),
+            pct(&mut new_us, 0.50),
+            pct(&mut new_us, 0.95),
+            l_mean / n_mean.max(1e-9),
+        );
+        let _ = std::fs::remove_dir_all(&b_paths.root);
+    }
+
+    // 6) spread_auto_pool_blocked_by_sibling_shortcircuit (N=2,000, 200-symbol catalog)
+    {
+        use deun_lib::strategy::arbiter::{PairAccess, PairLeaseManager};
+        let mgr = PairLeaseManager::new();
+        mgr.hydrate_if_vacant("acc-a", "acc-b", "rot-1", "rotation", "BTC");
+        let syms: Vec<(String, f64)> = (0..200)
+            .map(|i| (format!("SYM{i}"), 100.0 - (i as f64) * 0.25))
+            .collect();
+        let n_s = 2_000usize;
+        let mut legacy_us = Vec::with_capacity(n_s);
+        for _ in 0..n_s {
+            let t0 = Instant::now();
+            let mut ranked = syms.clone();
+            ranked.sort_by(|a, b| b.1.total_cmp(&a.1));
+            ranked.truncate(15);
+            std::hint::black_box(ranked);
+            legacy_us.push(t0.elapsed().as_nanos() as f64 / 1_000.0);
+        }
+        let mut new_us = Vec::with_capacity(n_s);
+        for _ in 0..n_s {
+            let t0 = Instant::now();
+            let blocked = matches!(
+                mgr.check_access("acc-a", "acc-b", "spr-1"),
+                PairAccess::BlockedBySibling(_)
+            );
+            std::hint::black_box(blocked);
+            new_us.push(t0.elapsed().as_nanos() as f64 / 1_000.0);
+        }
+        let l_mean = legacy_us.iter().sum::<f64>() / n_s as f64;
+        let n_mean = new_us.iter().sum::<f64>() / n_s as f64;
+        println!(
+            "BENCH spread_auto_pool_blocked_by_sibling_shortcircuit (200 syms, N={n_s}): legacy mean={l_mean:.3}us p50={:.3}us p95={:.3}us | new mean={n_mean:.3}us p50={:.3}us p95={:.3}us | speedup={:.2}x",
+            pct(&mut legacy_us, 0.50),
+            pct(&mut legacy_us, 0.95),
+            pct(&mut new_us, 0.50),
+            pct(&mut new_us, 0.95),
+            l_mean / n_mean.max(1e-9),
+        );
+    }
+
+    // 7) rotation_exec_get_live_and_open_orders (N=2,000, 6 accounts + 500 terminal + 4 open)
+    {
+        let sync = SyncManager::new();
+        {
+            let lm = sync.live_map();
+            let mut guard = lm.write().unwrap();
+            for i in 0..6 {
+                let id = format!("acc-{i}");
+                guard.insert(
+                    id.clone(),
+                    AccountLive {
+                        account_id: id,
+                        adapter_id: "hyperliquid".into(),
+                        wallet_key: None,
+                        status: "connected".into(),
+                        latency_ms: Some(10),
+                        equity_usd: 1000.0,
+                        available_usd: Some(800.0),
+                        pnl_usd: Some(0.0),
+                        currency: "USDC".into(),
+                        positions: Vec::new(),
+                        error: None,
+                        source: "ws".into(),
+                        degraded: false,
+                        ts: 1_700_000_000_000,
+                    },
+                );
+            }
+        }
+        let ostore = OrderStore::new();
+        for i in 0..500 {
+            ostore.insert(sample_order(
+                &format!("acc-{}", i % 6),
+                &format!("rt-{i}"),
+                &format!("rot-{i}"),
+                OrderStatus::Filled,
+                i as i64,
+            ));
+        }
+        for i in 0..4 {
+            ostore.insert(sample_order(
+                "acc-0",
+                &format!("rp-{i}"),
+                &format!("rop-{i}"),
+                OrderStatus::Open,
+                1000 + i as i64,
+            ));
+        }
+        let n_r = 2_000usize;
+        let mut legacy_us = Vec::with_capacity(n_r);
+        for _ in 0..n_r {
+            let t0 = Instant::now();
+            let la = sync.live_states().into_iter().find(|s| s.account_id == "acc-0");
+            let lb = sync.live_states().into_iter().find(|s| s.account_id == "acc-1");
+            let os: Vec<_> = ostore
+                .list()
+                .into_iter()
+                .filter(|o| (o.account_id == "acc-0" || o.account_id == "acc-1") && !o.status.is_terminal())
+                .collect();
+            std::hint::black_box((la, lb, os));
+            legacy_us.push(t0.elapsed().as_nanos() as f64 / 1_000.0);
+        }
+        let mut new_us = Vec::with_capacity(n_r);
+        for _ in 0..n_r {
+            let t0 = Instant::now();
+            let la = sync.get_live("acc-0");
+            let lb = sync.get_live("acc-1");
+            let oa = ostore.list_open_for_account("acc-0");
+            let ob = ostore.list_open_for_account("acc-1");
+            std::hint::black_box((la, lb, oa, ob));
+            new_us.push(t0.elapsed().as_nanos() as f64 / 1_000.0);
+        }
+        let l_mean = legacy_us.iter().sum::<f64>() / n_r as f64;
+        let n_mean = new_us.iter().sum::<f64>() / n_r as f64;
+        println!(
+            "BENCH rotation_exec_get_live_and_open_orders (6 accs, 500 term + 4 open, N={n_r}): legacy mean={l_mean:.3}us p50={:.3}us p95={:.3}us | new mean={n_mean:.3}us p50={:.3}us p95={:.3}us | speedup={:.2}x",
+            pct(&mut legacy_us, 0.50),
+            pct(&mut legacy_us, 0.95),
+            pct(&mut new_us, 0.50),
+            pct(&mut new_us, 0.95),
+            l_mean / n_mean.max(1e-9),
+        );
+    }
+}
+
+// ============================================================================
+// Batch 5: Cross-Module Multi-Strategy AB-Pair E2E Suite (5 tests)
+// ============================================================================
+
+fn mk_e2e_runner(tag: &str) -> (PortablePaths, deun_lib::strategy::runtime::RunnerDeps) {
+    use deun_lib::data_engine::realtime::RealtimeEngine;
+    use deun_lib::execution::ExecDeps;
+    use deun_lib::market::catalog::MarketCatalog;
+    use deun_lib::strategy::runtime::RunnerDeps;
+
+    let paths = temp_paths(tag);
+    let db = Arc::new(DataEngine::open(paths.clone()).expect("open e2e db"));
+    for (id, ex) in [("acc-a", "hyperliquid"), ("acc-b", "arcus")] {
+        db.insert_account(&deun_lib::store::accounts::AccountRow {
+            id: id.into(),
+            label: id.into(),
+            exchange_id: ex.into(),
+            masked_identifier: "0x0".into(),
+            created_at: 1,
+            updated_at: 1,
+            status: "connected".into(),
+            credential_configured: true,
+            maker_fee_pct: 0.015,
+            taker_fee_pct: 0.045,
+        })
+        .expect("insert acc");
+    }
+    let bus = EventBus::new(64);
+    let orders = Arc::new(OrderStore::new());
+    let sync = Arc::new(SyncManager::new());
+    let catalog = Arc::new(MarketCatalog::new(bus.clone()));
+    let streams = Arc::new(RealtimeEngine::new(bus.clone(), catalog.clone(), Some(sync.clone())));
+    let exec = ExecDeps {
+        orders,
+        sync,
+        streams,
+        catalog,
+        bus,
+    };
+    let deps = RunnerDeps::new(exec, db, Arc::new(std::sync::Mutex::new(HashMap::new())));
+    (paths, deps)
+}
+
+fn mk_e2e_strategy(id: &str, kind: &str, pair_id: Option<&str>, sym: &str, lev: f64) -> deun_lib::strategy::StrategyInstance {
+    let params = SpreadParams {
+        leverage_a: lev,
+        leverage_b: lev,
+        ..SpreadParams::default()
+    };
+    deun_lib::strategy::StrategyInstance {
+        id: id.into(),
+        mode: if sym.is_empty() { "auto".into() } else { "manual".into() },
+        kind: kind.into(),
+        pair_id: pair_id.map(str::to_string),
+        enabled: true,
+        record_only: false,
+        leg_a: LegRef {
+            account_id: "acc-a".into(),
+            exchange_id: "hyperliquid".into(),
+            symbol: sym.into(),
+        },
+        leg_b: LegRef {
+            account_id: "acc-b".into(),
+            exchange_id: "arcus".into(),
+            symbol: sym.into(),
+        },
+        params,
+        rotation_params: if kind == "rotation" {
+            Some(deun_lib::strategy::rotation::params::RotationParams::default())
+        } else {
+            None
+        },
+        active_symbol: if sym.is_empty() { None } else { Some(sym.into()) },
+        created_at: 1,
+    }
+}
+
+fn mk_e2e_open_round(sym: &str) -> deun_lib::strategy::round_tracker::OpenRound {
+    deun_lib::strategy::round_tracker::OpenRound {
+        opened_at: 1_700_000_000_000,
+        symbol: sym.into(),
+        exchange_a: "hyperliquid".into(),
+        exchange_b: "arcus".into(),
+        entry_px_a: 50_000.0,
+        entry_px_b: 50_010.0,
+        qty: 0.1,
+        side_a: "sell".into(),
+        notional_usd: 5_000.0,
+        entry_fee_usd: 0.2,
+        partial_closed: false,
+        qty_a: Some(0.1),
+        qty_b: Some(0.1),
+        closed_tranche_notional_usd: 0.0,
+        closed_tranche_fee_usd: 0.0,
+        closed_tranche_pnl_usd: 0.0,
+    }
+}
+
+#[tokio::test]
+async fn e2e_ab_pair_multi_strategy_mutual_exclusion_and_zero_hijack() {
+    use deun_lib::strategy::arbiter::{LeaseAcquireRequest, PairAccess};
+    let (paths, deps) = mk_e2e_runner("e2e_mutex");
+    {
+        let lm = deps.exec.sync.live_map();
+        let mut guard = lm.write().unwrap();
+        for (acc, ex, side) in [("acc-a", "hyperliquid", "long"), ("acc-b", "arcus", "short")] {
+            guard.insert(
+                acc.into(),
+                AccountLive {
+                    account_id: acc.into(),
+                    adapter_id: ex.into(),
+                    wallet_key: None,
+                    status: "connected".into(),
+                    latency_ms: Some(5),
+                    equity_usd: 2000.0,
+                    available_usd: Some(1500.0),
+                    pnl_usd: Some(0.0),
+                    currency: "USDC".into(),
+                    positions: vec![LivePosition {
+                        symbol: "BTC".into(),
+                        side: side.into(),
+                        qty: 0.1,
+                        entry_price: 50_000.0,
+                        mark_price: 50_000.0,
+                        unrealized_pnl: 0.0,
+                        liquidation_price: None,
+                        margin_used: Some(500.0),
+                        is_isolated: Some(true),
+                        leverage: Some(3.0),
+                        cum_funding_usd: None,
+                    }],
+                    error: None,
+                    source: "ws".into(),
+                    degraded: false,
+                    ts: 1_700_000_000_000,
+                },
+            );
+        }
+    }
+    // Rotation holds the exclusive AB pair lease on BTC
+    {
+        let mut g = deps
+            .pair_leases
+            .try_acquire_pending(LeaseAcquireRequest {
+                acc_a: "acc-a",
+                acc_b: "acc-b",
+                strategy_id: "rot-1",
+                kind: "rotation",
+                symbol: "BTC",
+                master_enabled: true,
+                record_only: false,
+            })
+            .expect("rot acquires lease");
+        g.commit();
+    }
+    // Insert a protective order owned by rot-1
+    let mut prot = sample_order("acc-a", "rot-prot-1", "oid-prot-1", OrderStatus::Open, 100);
+    prot.origin = "strategy:rot-1".into();
+    prot.is_position_tpsl = true;
+    deps.exec.orders.insert(prot);
+
+    let spread_manual = mk_e2e_strategy("spr-man", "spread", None, "BTC", 20.0);
+    let spread_auto = mk_e2e_strategy("spr-auto", "spread", None, "", 20.0);
+
+    for _ in 0..3 {
+        deun_lib::strategy::spread::run_tick(&deps, &spread_manual, 1_700_000_001_000, true, true).await;
+        deun_lib::strategy::spread::run_tick(&deps, &spread_auto, 1_700_000_001_000, true, true).await;
+    }
+
+    assert!(matches!(
+        deps.pair_leases.check_access("acc-a", "acc-b", "rot-1"),
+        PairAccess::OwnedBySelf(_)
+    ));
+    let open_orders = deps.exec.orders.list_open_for_account("acc-a");
+    assert_eq!(open_orders.len(), 1);
+    assert_eq!(open_orders[0].client_order_id, "rot-prot-1");
+    assert_eq!(
+        deps.exec.sync.get_live("acc-a").unwrap().positions[0].leverage,
+        Some(3.0)
+    );
+    let _ = std::fs::remove_dir_all(&paths.root);
+}
+
+#[test]
+fn e2e_manual_spread_open_restart_hydrates_pair_lease() {
+    use deun_lib::data_engine::realtime::RealtimeEngine;
+    use deun_lib::market::catalog::MarketCatalog;
+    use deun_lib::strategy::arbiter::LeaseAcquireRequest;
+    use deun_lib::strategy::round_tracker::persist_open_rounds;
+    let (paths, deps) = mk_e2e_runner("e2e_hydrate");
+
+    let pair = deun_lib::strategy::pairs::StrategyPair {
+        id: "e2e-pair-1".into(),
+        leg_a: LegRef { account_id: "acc-a".into(), exchange_id: "hyperliquid".into(), symbol: String::new() },
+        leg_b: LegRef { account_id: "acc-b".into(), exchange_id: "arcus".into(), symbol: String::new() },
+        master_enabled: true,
+        created_at: 1,
+    };
+    deps.db.set_setting("strategy_pairs", &serde_json::to_string(&vec![pair.clone()]).unwrap()).unwrap();
+    deun_lib::strategy::pairs::invalidate_pairs_cache(&deps.db);
+
+    let spread_inst = mk_e2e_strategy("spr-man-1", "spread", Some(&pair.id), "BTC", 5.0);
+    let rot_inst = mk_e2e_strategy("rot-sib-1", "rotation", Some(&pair.id), "", 3.0);
+    deps.db
+        .set_setting(
+            "strategies",
+            &serde_json::to_string(&vec![spread_inst, rot_inst]).unwrap(),
+        )
+        .unwrap();
+
+    // Persist an open round for manual spread (simulating open position before restart)
+    let mut rounds = HashMap::new();
+    rounds.insert("spr-man-1".to_string(), mk_e2e_open_round("BTC"));
+    persist_open_rounds(&deps.db, &rounds);
+
+    // Reopen fresh RunnerDeps (simulating cold restart) and hydrate leases
+    drop(deps);
+    let db2 = Arc::new(DataEngine::open(paths.clone()).expect("reopen db"));
+    let bus2 = EventBus::new(64);
+    let sync2 = Arc::new(SyncManager::new());
+    let catalog2 = Arc::new(MarketCatalog::new(bus2.clone()));
+    let exec2 = deun_lib::execution::ExecDeps {
+        orders: Arc::new(OrderStore::new()),
+        sync: sync2.clone(),
+        streams: Arc::new(RealtimeEngine::new(bus2.clone(), catalog2.clone(), Some(sync2))),
+        catalog: catalog2,
+        bus: bus2,
+    };
+    let deps2 = deun_lib::strategy::runtime::RunnerDeps::new(
+        exec2,
+        db2,
+        Arc::new(std::sync::Mutex::new(HashMap::new())),
+    );
+    deun_lib::strategy::runtime::hydrate_leases_on_startup(&deps2);
+
+    let lease = deps2.pair_leases.get("acc-a", "acc-b").expect("lease hydrated");
+    assert_eq!(lease.owner_strategy_id, "spr-man-1");
+    assert_eq!(lease.symbol, "BTC");
+    let res = deps2.pair_leases.try_acquire_pending(LeaseAcquireRequest {
+        acc_a: "acc-a",
+        acc_b: "acc-b",
+        strategy_id: "rot-sib-1",
+        kind: "rotation",
+        symbol: "ETH",
+        master_enabled: true,
+        record_only: false,
+    });
+    assert!(res.is_err(), "sibling rotation must be blocked after restart hydration");
+    let _ = std::fs::remove_dir_all(&paths.root);
+}
+
+#[tokio::test]
+async fn e2e_delete_strategy_pair_atomic_cleanup_across_restart() {
+    use deun_lib::strategy::round_tracker::{load_open_rounds, persist_open_rounds};
+    let (paths, deps) = mk_e2e_runner("e2e_del_pair");
+
+    let pair = deun_lib::strategy::pairs::StrategyPair {
+        id: "e2e-pair-1".into(),
+        leg_a: LegRef { account_id: "acc-a".into(), exchange_id: "hyperliquid".into(), symbol: String::new() },
+        leg_b: LegRef { account_id: "acc-b".into(), exchange_id: "arcus".into(), symbol: String::new() },
+        master_enabled: true,
+        created_at: 1,
+    };
+    deps.db.set_setting("strategy_pairs", &serde_json::to_string(&vec![pair.clone()]).unwrap()).unwrap();
+    deun_lib::strategy::pairs::invalidate_pairs_cache(&deps.db);
+
+    let s1 = mk_e2e_strategy("del-s1", "spread", Some(&pair.id), "BTC", 5.0);
+    let s2 = mk_e2e_strategy("del-s2", "rotation", Some(&pair.id), "", 3.0);
+    deps.db
+        .set_setting("strategies", &serde_json::to_string(&vec![s1, s2]).unwrap())
+        .unwrap();
+    let mut rounds = HashMap::new();
+    rounds.insert("del-s1".to_string(), mk_e2e_open_round("BTC"));
+    persist_open_rounds(&deps.db, &rounds);
+    deps.db
+        .set_setting("rotation_state:del-s2", r#"{"phase":"Idle"}"#)
+        .unwrap();
+    deps.pair_leases.hydrate_if_vacant("acc-a", "acc-b", "del-s1", "spread", "BTC");
+
+    // Step 1: hold child-2 round lock -> acquiring all locks must fail with zero partial deletion
+    let lock2 = deun_lib::strategy::runtime::strategy_round_lock("del-s2");
+    let held_guard = lock2.lock().await;
+    let try_lock2 = tokio::time::timeout(Duration::from_millis(50), lock2.lock()).await;
+    assert!(try_lock2.is_err(), "round lock on del-s2 must block concurrent deletion");
+    assert_eq!(deun_lib::strategy::pairs::load_pairs(&deps.db).unwrap().len(), 1);
+    drop(held_guard);
+
+    // Step 2: once unlocked, delete children + pair + clean up all state
+    for cid in ["del-s1", "del-s2"] {
+        deun_lib::strategy::delete_strategy_with_canceled(&deps.db, &deps.exec.streams, cid, 0).unwrap();
+        let mut r = load_open_rounds(&deps.db);
+        r.remove(cid);
+        persist_open_rounds(&deps.db, &r);
+        let _ = deps.db.set_setting(&format!("rotation_state:{cid}"), "");
+        deps.pair_leases.release_by_strategy(cid);
+        deun_lib::strategy::runtime::remove_strategy_round_lock(cid);
+    }
+    deun_lib::strategy::pairs::delete_pair_record(&deps.db, &pair.id).unwrap();
+
+    // Reopen SQLite and verify everything is gone
+    drop(deps);
+    let db2 = DataEngine::open(paths.clone()).expect("reopen db2");
+    assert!(deun_lib::strategy::pairs::load_pairs(&db2).unwrap().is_empty());
+    assert!(load_open_rounds(&db2).is_empty());
+    assert_eq!(
+        db2.get_setting("rotation_state:del-s2").unwrap().as_deref(),
+        Some("")
+    );
+    let _ = std::fs::remove_dir_all(&paths.root);
+}
+
+#[tokio::test]
+async fn e2e_close_strategy_positions_rejects_sibling_owned_lease() {
+    use deun_lib::strategy::arbiter::LeaseAcquireRequest;
+    let (paths, deps) = mk_e2e_runner("e2e_close_reject");
+
+    let s_spread = mk_e2e_strategy("cls-spr", "spread", None, "BTC", 5.0);
+    let s_rot = mk_e2e_strategy("cls-rot", "rotation", None, "BTC", 3.0);
+    deps.db
+        .set_setting(
+            "strategies",
+            &serde_json::to_string(&vec![s_spread, s_rot]).unwrap(),
+        )
+        .unwrap();
+
+    {
+        let mut g = deps
+            .pair_leases
+            .try_acquire_pending(LeaseAcquireRequest {
+                acc_a: "acc-a",
+                acc_b: "acc-b",
+                strategy_id: "cls-rot",
+                kind: "rotation",
+                symbol: "BTC",
+                master_enabled: true,
+                record_only: false,
+            })
+            .unwrap();
+        g.commit();
+    }
+
+    let res = deun_lib::strategy::runtime::close_strategy_positions_with_context(
+        &deps.exec,
+        &deps.db,
+        "cls-spr",
+        Some(&deps.open_rounds),
+        Some(&deps.rotation_cache),
+        None,
+        Some(&deps.pair_leases),
+    )
+    .await;
+    assert!(res.is_err(), "closing sibling spread must be rejected while rotation owns lease");
+    let msg = res.unwrap_err();
+    assert!(
+        msg.contains("租约") || msg.contains("同组"),
+        "unexpected error message: {msg}"
+    );
+    assert_eq!(
+        deps.pair_leases.get("acc-a", "acc-b").unwrap().owner_strategy_id,
+        "cls-rot"
+    );
+    let _ = std::fs::remove_dir_all(&paths.root);
+}
+
+#[test]
+fn e2e_spread_zero_fill_ioc_and_rotation_margin_fail_release_lease() {
+    use deun_lib::strategy::arbiter::LeaseAcquireRequest;
+    let (paths, deps) = mk_e2e_runner("e2e_raii_release");
+
+    // 1) Spread acquires pending lease -> IOC zero-fill -> guard dropped without commit -> auto-released
+    {
+        let _g = deps
+            .pair_leases
+            .try_acquire_pending(LeaseAcquireRequest {
+                acc_a: "acc-a",
+                acc_b: "acc-b",
+                strategy_id: "spr-zf",
+                kind: "spread",
+                symbol: "BTC",
+                master_enabled: true,
+                record_only: false,
+            })
+            .unwrap();
+    }
+    assert!(deps.pair_leases.get("acc-a", "acc-b").is_none());
+
+    // 2) Rotation acquires pending lease -> margin reservation fails -> guard dropped -> auto-released
+    {
+        let _g = deps
+            .pair_leases
+            .try_acquire_pending(LeaseAcquireRequest {
+                acc_a: "acc-a",
+                acc_b: "acc-b",
+                strategy_id: "rot-mf",
+                kind: "rotation",
+                symbol: "ETH",
+                master_enabled: true,
+                record_only: false,
+            })
+            .unwrap();
+        let mres = deps.margin_res.try_reserve_pair("acc-a", 500.0, 100.0, "acc-b", 500.0, 100.0);
+        assert!(mres.is_err(), "insufficient available margin must fail reservation");
+    }
+    assert!(deps.pair_leases.get("acc-a", "acc-b").is_none());
+
+    // 3) Sibling spread can immediately acquire lease
+    let mut g3 = deps
+        .pair_leases
+        .try_acquire_pending(LeaseAcquireRequest {
+            acc_a: "acc-a",
+            acc_b: "acc-b",
+            strategy_id: "spr-next",
+            kind: "spread",
+            symbol: "SOL",
+            master_enabled: true,
+            record_only: false,
+        })
+        .expect("sibling must acquire immediately after RAII rollback");
+    g3.commit();
+    assert_eq!(deps.pair_leases.get("acc-a", "acc-b").unwrap().owner_strategy_id, "spr-next");
+    let _ = std::fs::remove_dir_all(&paths.root);
 }

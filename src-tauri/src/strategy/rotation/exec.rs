@@ -173,6 +173,30 @@ fn resolve_and_backfill_leg_symbols(
     Ok((sym_a, sym_b))
 }
 
+fn release_rotation_lease_if_confirmed_flat(deps: &RunnerDeps, inst: &StrategyInstance) {
+    let live_a = deps.exec.sync.get_live(&inst.leg_a.account_id);
+    let live_b = deps.exec.sync.get_live(&inst.leg_b.account_id);
+    let origin = format!("strategy:{}", inst.id);
+    let has_unresolved = deps.exec.orders.has_any_unresolved_for_origin(&origin);
+    if let Some(proof) = crate::strategy::arbiter::verify_confirmed_flat(
+        crate::strategy::arbiter::FlatCheckInput {
+            acc_a: &inst.leg_a.account_id,
+            acc_b: &inst.leg_b.account_id,
+            strategy_id: &inst.id,
+            sym_a: &inst.leg_a.symbol,
+            sym_b: &inst.leg_b.symbol,
+            live_a: live_a.as_ref(),
+            live_b: live_b.as_ref(),
+            step_a: 0.0,
+            step_b: 0.0,
+            has_inflight_order: false,
+            has_unresolved_for_origin: has_unresolved,
+        },
+    ) {
+        deps.pair_leases.release_if_confirmed_flat(proof);
+    }
+}
+
 fn clear_active_symbol_and_invalidate(deps: &RunnerDeps, strategy_id: &str) {
     let _ = strategy::update_active_symbol(
         &deps.db,
@@ -509,10 +533,10 @@ async fn complete_rotation_close(
     lock_recover(&cache.last_funding_reconcile_bucket).remove(&inst.id);
     lock_recover(&cache.last_funding_reconcile_attempt_ms).remove(&inst.id);
     let final_funding = state.accrued_funding_usd;
-    clear_active_symbol_and_invalidate(deps, &inst.id);
     if cancel_open_orders {
         cancel_both_legs_open_orders(deps, inst, sym_a, sym_b, true).await;
     }
+    clear_active_symbol_and_invalidate(deps, &inst.id);
     record_completed_rotation_cycle(
         &deps.db,
         inst,
@@ -637,6 +661,7 @@ pub async fn tick_rotation_strategy(
     deps: &RunnerDeps,
     cache: &RotationRuntimeCache,
     inst: &StrategyInstance,
+    master_on: bool,
 ) {
     let params: RotationParams = inst.rotation_params.clone().unwrap_or_default();
     let ts = now_ms();
@@ -797,6 +822,26 @@ pub async fn tick_rotation_strategy(
                 }
             };
 
+            // When a sibling strategy in the same AB pair holds the exclusive position lease,
+            // stay strictly read-only (keep basis rings warm) and reset `wait_started_ms` so
+            // timing timeout cannot accumulate while blocked and force a bad-basis entry on release.
+            if let crate::strategy::arbiter::PairAccess::BlockedBySibling(lease) = deps
+                .pair_leases
+                .check_access(&inst.leg_a.account_id, &inst.leg_b.account_id, &inst.id)
+            {
+                if state.wait_started_ms.is_some() {
+                    state.wait_started_ms = None;
+                }
+                let note = format!(
+                    "锁仓暂停：同组{}持仓 {} 中（只读预热）",
+                    crate::strategy::arbiter::strategy_kind_label(&lease.owner_kind),
+                    lease.symbol
+                );
+                update_stats_note(deps, &inst.id, &note, ts);
+                persist_and_cache(deps, cache, inst, &state, ts).await;
+                return;
+            }
+
             // Track entry wait start timestamp; reset if the top candidate symbol changed.
             let candidate_changed = {
                 let mut wc = lock_recover(&cache.wait_candidates);
@@ -911,13 +956,10 @@ pub async fn tick_rotation_strategy(
                 return;
             }
 
-            let live_states = deps.exec.sync.live_states();
-            let live_a = live_states
-                .iter()
-                .find(|a| a.account_id == inst.leg_a.account_id);
-            let live_b = live_states
-                .iter()
-                .find(|a| a.account_id == inst.leg_b.account_id);
+            let live_a_owned = deps.exec.sync.get_live(&inst.leg_a.account_id);
+            let live_b_owned = deps.exec.sync.get_live(&inst.leg_b.account_id);
+            let live_a = live_a_owned.as_ref();
+            let live_b = live_b_owned.as_ref();
             if let Err(note) = check_pre_open_live_health(live_a, live_b) {
                 update_stats_note(deps, &inst.id, &note, ts);
                 persist_and_cache(deps, cache, inst, &state, ts).await;
@@ -930,8 +972,7 @@ pub async fn tick_rotation_strategy(
                 persist_and_cache(deps, cache, inst, &state, ts).await;
                 return;
             }
-            let master_on = crate::strategy::pairs::is_master_enabled_for_instance(&deps.db, inst);
-            if let Err(reason) = deps.pair_leases.try_acquire(
+            let mut lease_guard = match deps.pair_leases.try_acquire_pending(
                 crate::strategy::arbiter::LeaseAcquireRequest {
                     acc_a: &inst.leg_a.account_id,
                     acc_b: &inst.leg_b.account_id,
@@ -942,10 +983,13 @@ pub async fn tick_rotation_strategy(
                     record_only: inst.record_only,
                 },
             ) {
-                update_stats_note(deps, &inst.id, &reason, ts);
-                persist_and_cache(deps, cache, inst, &state, ts).await;
-                return;
-            }
+                Ok(g) => g,
+                Err(reason) => {
+                    update_stats_note(deps, &inst.id, &reason, ts);
+                    persist_and_cache(deps, cache, inst, &state, ts).await;
+                    return;
+                }
+            };
             let (Some(la), Some(lb)) = (live_a, live_b) else {
                 return;
             };
@@ -1096,6 +1140,7 @@ pub async fn tick_rotation_strategy(
                         TwoLegOutcome::Hedged {
                             filled_qty, avg_px, ..
                         } => {
+                            lease_guard.commit();
                             let fill_end_ms = now_ms();
                             let fallback_entry_fee =
                                 (filled_qty * avg_px) * (0.5 * best.round_trip_fee_bps / 10_000.0);
@@ -1120,14 +1165,20 @@ pub async fn tick_rotation_strategy(
                                 reason: format!("{symbol}: {reason}"),
                             }
                         }
-                        TwoLegOutcome::TradingBound { reason } => RotationEvent::TradingBoundHit {
-                            now_ms: now_ms(),
-                            reason,
-                        },
-                        TwoLegOutcome::Imbalanced { reason } => RotationEvent::ImbalanceDetected {
-                            now_ms: now_ms(),
-                            reason,
-                        },
+                        TwoLegOutcome::TradingBound { reason } => {
+                            lease_guard.commit();
+                            RotationEvent::TradingBoundHit {
+                                now_ms: now_ms(),
+                                reason,
+                            }
+                        }
+                        TwoLegOutcome::Imbalanced { reason } => {
+                            lease_guard.commit();
+                            RotationEvent::ImbalanceDetected {
+                                now_ms: now_ms(),
+                                reason,
+                            }
+                        }
                     };
                     let (s_after, after_cmds) = step(&state, ev, &params);
                     state = s_after;
@@ -1147,6 +1198,7 @@ pub async fn tick_rotation_strategy(
         RotationPhase::Holding => {
             let Some(base_sym) = state.active_symbol.clone() else {
                 state.phase = RotationPhase::Idle;
+                release_rotation_lease_if_confirmed_flat(deps, inst);
                 persist_and_cache(deps, cache, inst, &state, ts).await;
                 return;
             };
@@ -1771,6 +1823,7 @@ pub async fn tick_rotation_strategy(
                 .await;
             } else {
                 state.phase = RotationPhase::Idle;
+                release_rotation_lease_if_confirmed_flat(deps, inst);
                 persist_and_cache(deps, cache, inst, &state, ts).await;
             }
         }
@@ -1892,6 +1945,7 @@ pub async fn tick_rotation_strategy(
                 return;
             } else {
                 state.phase = RotationPhase::Idle;
+                release_rotation_lease_if_confirmed_flat(deps, inst);
             }
             persist_and_cache(deps, cache, inst, &state, ts).await;
         }
@@ -2258,11 +2312,10 @@ fn observe_legs(
     depth_cost_bps: Option<f64>,
     accrued_funding_usd: f64,
 ) -> ObservedLegs {
-    let live_states = deps.exec.sync.live_states();
     let leg_obs = |acc_id: &str, sym: &str| {
-        live_states
-            .iter()
-            .find(|a| a.account_id == acc_id)
+        deps.exec
+            .sync
+            .get_live(acc_id)
             .map(|a| sum_leg_positions(&a.positions, sym))
             .unwrap_or((0.0, 0.0, None))
     };
@@ -2303,9 +2356,8 @@ fn observe_leg_entry_prices(
     sym_a: &str,
     sym_b: &str,
 ) -> (Option<f64>, Option<f64>) {
-    let live_states = deps.exec.sync.live_states();
     let entry_of = |acc_id: &str, sym: &str| -> Option<f64> {
-        let acct = live_states.iter().find(|a| a.account_id == acc_id)?;
+        let acct = deps.exec.sync.get_live(acc_id)?;
         let mut total_qty = 0.0_f64;
         let mut weighted_px = 0.0_f64;
         for p in &acct.positions {
@@ -2365,11 +2417,10 @@ fn observe_liq_prices(
     sym_a: &str,
     sym_b: &str,
 ) -> (Option<f64>, Option<f64>) {
-    let live_states = deps.exec.sync.live_states();
     let find_liq = |acc_id: &str, sym: &str| {
-        live_states
-            .iter()
-            .find(|a| a.account_id == acc_id)
+        deps.exec
+            .sync
+            .get_live(acc_id)
             .and_then(|a| {
                 a.positions
                     .iter()
@@ -2745,8 +2796,8 @@ async fn run_close(
                     )
                     .unwrap_or(legs.unrealized_pnl_usd);
                     let total_pnl = state.closed_tranche_pnl_usd + close_price_pnl;
-                    clear_active_symbol_and_invalidate(deps, &inst.id);
                     cancel_both_legs_open_orders(deps, inst, sym_a, sym_b, true).await;
+                    clear_active_symbol_and_invalidate(deps, &inst.id);
                     record_completed_rotation_cycle(
                         &deps.db,
                         inst,
@@ -3304,9 +3355,7 @@ async fn sync_protect_orders(
         let native_liq = deps
             .exec
             .sync
-            .live_states()
-            .into_iter()
-            .find(|a| a.account_id == leg_ref.account_id)
+            .get_live(&leg_ref.account_id)
             .and_then(|a| {
                 a.positions
                     .into_iter()
@@ -3315,7 +3364,7 @@ async fn sync_protect_orders(
             });
 
         let existing = collect_confirmed_protect_orders(
-            deps.exec.orders.list(),
+            deps.exec.orders.list_open_for_account(&leg_ref.account_id),
             &leg_ref.account_id,
             sym,
             qty > 0.0,
@@ -3917,10 +3966,9 @@ async fn reconcile_real_funding_payments_with_sync(
     let (Ok(pa), Ok(pb)) = (res_a, res_b) else {
         // Fallback: if both legs expose real exchange-reported `cum_funding_usd` on their live
         // positions, update `accrued_funding_usd` without claiming a full ledger reconcile.
-        let live_all = sync.live_states();
         if let (Some(la), Some(lb)) = (
-            live_all.iter().find(|l| l.account_id == inst.leg_a.account_id),
-            live_all.iter().find(|l| l.account_id == inst.leg_b.account_id),
+            sync.get_live(&inst.leg_a.account_id),
+            sync.get_live(&inst.leg_b.account_id),
         ) {
             let fa = la
                 .positions
@@ -4243,11 +4291,10 @@ fn resolve_leg_mark_prices(
     sym_b: &str,
     fallback_px: f64,
 ) -> (f64, f64) {
-    let live_states = deps.exec.sync.live_states();
     let find_mark = |acc_id: &str, ex_id: &str, sym: &str| -> f64 {
-        live_states
-            .iter()
-            .find(|a| a.account_id == acc_id)
+        deps.exec
+            .sync
+            .get_live(acc_id)
             .and_then(|a| {
                 a.positions
                     .iter()

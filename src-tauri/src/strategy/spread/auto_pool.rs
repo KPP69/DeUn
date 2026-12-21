@@ -356,6 +356,30 @@ pub(crate) async fn prewarm_auto_rings_async(deps: &RunnerDeps, inst: &StrategyI
     .await;
 }
 
+/// Strictly read-only 1m premium sampling executed when a sibling strategy in
+/// the same AB pair holds the position lease. Never ranks the full catalog,
+/// never claims symbols, and never performs any exchange write.
+pub(super) fn sample_readonly_while_blocked(
+    deps: &RunnerDeps,
+    inst: &StrategyInstance,
+    now: i64,
+) {
+    if inst.leg_a.symbol.is_empty() || inst.leg_b.symbol.is_empty() {
+        return;
+    }
+    if let (Some(ba), Some(bb)) = (
+        find_book(&deps.exec, &inst.leg_a),
+        find_book(&deps.exec, &inst.leg_b),
+    ) {
+        if guard::book_is_fresh(&deps.exec, &inst.leg_a, &ba, now)
+            && guard::book_is_fresh(&deps.exec, &inst.leg_b, &bb, now)
+        {
+            let pk = premium::pair_key(&inst.leg_a, &inst.leg_b);
+            premium::sample_nonblocking(&deps.recorder, &deps.db, &pk, &ba, &bb, now);
+        }
+    }
+}
+
 pub(crate) fn resolve_auto(
     deps: &RunnerDeps,
     inst: &StrategyInstance,
@@ -427,6 +451,15 @@ pub(crate) fn resolve_auto(
                 None => false,
             };
             if holding {
+                if !inst.record_only {
+                    deps.pair_leases.hydrate_if_vacant(
+                        &inst.leg_a.account_id,
+                        &inst.leg_b.account_id,
+                        &inst.id,
+                        &inst.kind,
+                        &inst.leg_a.symbol,
+                    );
+                }
                 let mut out = inst.clone();
                 if out.params.leverage_a <= 0.0 || out.params.leverage_b <= 0.0 {
                     let auto_lev = runtime::auto_leverage_for_pair(deps, &out);
@@ -526,7 +559,29 @@ pub(crate) fn resolve_auto(
                 }
                 return None;
             }
-            deps.pair_leases.release(&inst.leg_a.account_id, &inst.leg_b.account_id, &inst.id);
+            let origin = format!("strategy:{}", inst.id);
+            let step_a = spec_for(&deps.exec, &inst.leg_a).map(|s| s.step_size).unwrap_or(0.0);
+            let step_b = spec_for(&deps.exec, &inst.leg_b).map(|s| s.step_size).unwrap_or(0.0);
+            let has_inflight = guard::has_inflight_order(&deps.exec, &inst.id);
+            let has_unresolved = guard::fresh_unresolved(&deps.exec, &inst.id, now).is_some()
+                || deps.exec.orders.has_any_unresolved_for_origin(&origin);
+            if let Some(proof) = crate::strategy::arbiter::verify_confirmed_flat(
+                crate::strategy::arbiter::FlatCheckInput {
+                    acc_a: &inst.leg_a.account_id,
+                    acc_b: &inst.leg_b.account_id,
+                    strategy_id: &inst.id,
+                    sym_a: &inst.leg_a.symbol,
+                    sym_b: &inst.leg_b.symbol,
+                    live_a: live_pair.as_ref().map(|(la, _)| la),
+                    live_b: live_pair.as_ref().map(|(_, lb)| lb),
+                    step_a,
+                    step_b,
+                    has_inflight_order: has_inflight,
+                    has_unresolved_for_origin: has_unresolved,
+                },
+            ) {
+                deps.pair_leases.release_if_confirmed_flat(proof);
+            }
             let mut out = inst.clone();
             if out.params.leverage_a <= 0.0 || out.params.leverage_b <= 0.0 {
                 let auto_lev = runtime::auto_leverage_for_pair(deps, &out);
@@ -687,9 +742,27 @@ pub(crate) fn resolve_auto(
             return None;
         }
         // Confirmed flat on both healthy legs with no inflight/unresolved orders:
-        // release lock, clear stale dust flags, and close any remaining open_rounds entry.
+        // require a verified ConfirmedFlatProof before releasing lock or clearing active_symbol.
+        let Some(proof) = crate::strategy::arbiter::verify_confirmed_flat(
+            crate::strategy::arbiter::FlatCheckInput {
+                acc_a: &inst.leg_a.account_id,
+                acc_b: &inst.leg_b.account_id,
+                strategy_id: &inst.id,
+                sym_a: &inst.leg_a.symbol,
+                sym_b: &inst.leg_b.symbol,
+                live_a: Some(&live_a),
+                live_b: Some(&live_b),
+                step_a,
+                step_b,
+                has_inflight_order: false,
+                has_unresolved_for_origin: false,
+            },
+        ) else {
+            skip(deps, inst, "账户快照未确认健康空仓，保持当前标的与租约");
+            return None;
+        };
         crate::strategy::runtime::clear_dust_state(deps, &inst.id);
-        deps.pair_leases.release(&inst.leg_a.account_id, &inst.leg_b.account_id, &inst.id);
+        deps.pair_leases.release_if_confirmed_flat(proof);
         crate::strategy::round_tracker::close_open_round_if_external_flat(
             deps,
             inst,
@@ -740,6 +813,12 @@ pub(crate) fn resolve_auto(
     let live_a_opt = live_of(&deps.exec, &inst.leg_a.account_id);
     let live_b_opt = live_of(&deps.exec, &inst.leg_b.account_id);
     let mut ranked_for_pool: Option<Vec<crate::market::catalog::CommonSymbolRank>> = None;
+    let sibling_blocked = matches!(
+        deps.pair_leases.check_access(&inst.leg_a.account_id, &inst.leg_b.account_id, &inst.id),
+        crate::strategy::arbiter::PairAccess::BlockedBySibling(_)
+    );
+    let has_sibling_in_pair = runtime::pair_has_sibling_strategy(deps, inst);
+    if !sibling_blocked {
     if let (Some(live_a), Some(live_b)) = (&live_a_opt, &live_b_opt) {
         let has_any_pos = live_a.positions.iter().any(|p| p.qty.abs() > 0.0)
             || live_b.positions.iter().any(|p| p.qty.abs() > 0.0);
@@ -779,7 +858,7 @@ pub(crate) fn resolve_auto(
                     .unwrap_or(0.0);
                 let flat_a = super::signal::is_flat_pos(net_qty(live_a, &cand.symbol_a), step_a);
                 let flat_b = super::signal::is_flat_pos(net_qty(live_b, &cand.symbol_b), step_b);
-                should_recover_auto_candidate(
+                let base_ok = should_recover_auto_candidate(
                     &claimed,
                     &AutoRecoveryCandidate {
                         account_a: &inst.leg_a.account_id,
@@ -790,7 +869,14 @@ pub(crate) fn resolve_auto(
                         flat_b,
                     },
                     |acc, sym| strategy_owns_leg_order(deps, &inst.id, acc, sym, &cand.base_symbol),
-                )
+                );
+                if has_sibling_in_pair {
+                    base_ok
+                        && (strategy_owns_leg_order(deps, &inst.id, &inst.leg_a.account_id, &cand.symbol_a, &cand.base_symbol)
+                            || strategy_owns_leg_order(deps, &inst.id, &inst.leg_b.account_id, &cand.symbol_b, &cand.base_symbol))
+                } else {
+                    base_ok
+                }
             }) {
                 let pk = format!(
                     "{}|{}|{}|{}",
@@ -809,6 +895,15 @@ pub(crate) fn resolve_auto(
                 let mut locked = apply_candidate(inst, existing, prof);
                 locked.params.close_only |= close_only;
                 let lease = runtime::try_acquire_auto_lease(deps, &locked)?;
+                if !locked.record_only {
+                    deps.pair_leases.hydrate_if_vacant(
+                        &locked.leg_a.account_id,
+                        &locked.leg_b.account_id,
+                        &locked.id,
+                        &locked.kind,
+                        &existing.base_symbol,
+                    );
+                }
                 let _ = update_active_symbol(
                     &deps.db,
                     &inst.id,
@@ -831,6 +926,7 @@ pub(crate) fn resolve_auto(
             }
             ranked_for_pool = Some(ranked);
         }
+    }
     }
 
     let pool = sync_auto_spread_pool_and_sample(

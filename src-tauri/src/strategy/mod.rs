@@ -425,7 +425,7 @@ const SETTINGS_KEY: &str = "strategies";
 /// `settings(key="strategies")` JSON blob to prevent concurrent Lost Updates.
 static STRATEGY_CFG_LOCK: std::sync::OnceLock<Mutex<()>> = std::sync::OnceLock::new();
 
-fn strategy_cfg_lock() -> std::sync::MutexGuard<'static, ()> {
+pub(crate) fn strategy_cfg_lock() -> std::sync::MutexGuard<'static, ()> {
     STRATEGY_CFG_LOCK
         .get_or_init(|| Mutex::new(()))
         .lock()
@@ -479,7 +479,7 @@ pub fn load_strategies(db: &DataEngine) -> Result<Vec<StrategyInstance>, String>
     load_strategies_unlocked(db)
 }
 
-fn load_strategies_unlocked(db: &DataEngine) -> Result<Vec<StrategyInstance>, String> {
+pub(crate) fn load_strategies_unlocked(db: &DataEngine) -> Result<Vec<StrategyInstance>, String> {
     match db.get_setting(SETTINGS_KEY)? {
         None => Ok(Vec::new()),
         Some(raw) => {
@@ -581,14 +581,13 @@ pub(crate) fn validate_legs_public(
     validate_legs(sync, db, a, b)
 }
 
-pub(crate) fn assign_strategy_pair_ids(
+pub(crate) fn assign_strategy_pair_ids_locked(
     db: &DataEngine,
     updates: &[(String, String)],
 ) -> Result<(), String> {
     if updates.is_empty() {
         return Ok(());
     }
-    let _guard = strategy_cfg_lock();
     let mut list = load_strategies_unlocked(db)?;
     let mut changed = false;
     for (sid, pid) in updates {
@@ -601,6 +600,7 @@ pub(crate) fn assign_strategy_pair_ids(
     }
     if changed {
         store_strategies(db, &list)?;
+        runtime::invalidate_strategy_cache(db);
     }
     Ok(())
 }
@@ -685,6 +685,48 @@ pub fn check_strategy_account_conflict(
     Ok(())
 }
 
+
+/// When editing an existing strategy whose legs changed and no other strategy
+/// remains in its previous AB-leg pair, clean up the now-empty previous pair so
+/// the leg swap is not blocked by its own orphaned container.
+fn prune_orphaned_prev_pair_locked(
+    db: &DataEngine,
+    list: &[StrategyInstance],
+    prev: Option<&StrategyInstance>,
+    new_inst: &StrategyInstance,
+) -> Result<(), String> {
+    let Some(prev) = prev else {
+        return Ok(());
+    };
+    let prev_key = pairs::canonical_pair_key(&prev.leg_a.account_id, &prev.leg_b.account_id);
+    let new_key = pairs::canonical_pair_key(&new_inst.leg_a.account_id, &new_inst.leg_b.account_id);
+    if prev_key == new_key {
+        return Ok(());
+    }
+    let has_other_child = list.iter().any(|s| {
+        if s.id == new_inst.id {
+            return false;
+        }
+        if let (Some(p1), Some(p2)) = (prev.pair_id.as_deref(), s.pair_id.as_deref()) {
+            if p1 == p2 {
+                return true;
+            }
+        }
+        pairs::canonical_pair_key(&s.leg_a.account_id, &s.leg_b.account_id) == prev_key
+    });
+    if has_other_child {
+        return Ok(());
+    }
+    let _pg = pairs::pairs_cfg_lock();
+    let existing_pairs = pairs::load_pairs_unlocked(db)?;
+    if let Some(old_pair) = existing_pairs.iter().find(|p| {
+        prev.pair_id.as_deref() == Some(p.id.as_str()) || p.pair_key() == prev_key
+    }) {
+        pairs::delete_pair_record_unlocked(db, &old_pair.id)?;
+    }
+    Ok(())
+}
+
 pub fn save_strategy(
     db: &DataEngine,
     sync: &SyncManager,
@@ -739,16 +781,15 @@ pub fn save_strategy(
         }
     };
     let warning = None;
-    let resolved_pair_id = pairs::ensure_pair_for_legs(
-        db,
-        input.pair_id.as_deref(),
-        &leg_a,
-        &leg_b,
-        input.enabled,
-    )?;
-    let instance = StrategyInstance {
+    if db.get_account(&leg_a.account_id)?.is_none() {
+        return Err("A 腿账户不存在或已被删除".to_string());
+    }
+    if db.get_account(&leg_b.account_id)?.is_none() {
+        return Err("B 腿账户不存在或已被删除".to_string());
+    }
+    let mut instance = StrategyInstance {
         id,
-        pair_id: Some(resolved_pair_id),
+        pair_id: None,
         kind: input.kind,
         mode,
         active_symbol,
@@ -761,6 +802,16 @@ pub fn save_strategy(
         created_at,
     };
     check_strategy_account_conflict(&list, &instance)?;
+    let prev_snapshot = list.iter().find(|s| s.id == instance.id).cloned();
+    prune_orphaned_prev_pair_locked(db, &list, prev_snapshot.as_ref(), &instance)?;
+    let resolved_pair_id = pairs::ensure_pair_for_legs_locked(
+        db,
+        input.pair_id.as_deref(),
+        &instance.leg_a,
+        &instance.leg_b,
+        input.enabled,
+    )?;
+    instance.pair_id = Some(resolved_pair_id);
     match list.iter_mut().find(|s| s.id == instance.id) {
         Some(slot) => *slot = instance.clone(),
         None => list.push(instance.clone()),
@@ -802,16 +853,15 @@ pub fn save_rotation_strategy(
             (uuid::Uuid::new_v4().to_string(), now, reconciled_active)
         }
     };
-    let resolved_pair_id = pairs::ensure_pair_for_legs(
-        db,
-        input.pair_id.as_deref(),
-        &leg_a,
-        &leg_b,
-        input.enabled,
-    )?;
-    let instance = StrategyInstance {
+    if db.get_account(&leg_a.account_id)?.is_none() {
+        return Err("A 腿账户不存在或已被删除".to_string());
+    }
+    if db.get_account(&leg_b.account_id)?.is_none() {
+        return Err("B 腿账户不存在或已被删除".to_string());
+    }
+    let mut instance = StrategyInstance {
         id,
-        pair_id: Some(resolved_pair_id),
+        pair_id: None,
         kind: "rotation".to_string(),
         mode,
         active_symbol,
@@ -824,6 +874,16 @@ pub fn save_rotation_strategy(
         created_at,
     };
     check_strategy_account_conflict(&list, &instance)?;
+    let prev_snapshot = list.iter().find(|s| s.id == instance.id).cloned();
+    prune_orphaned_prev_pair_locked(db, &list, prev_snapshot.as_ref(), &instance)?;
+    let resolved_pair_id = pairs::ensure_pair_for_legs_locked(
+        db,
+        input.pair_id.as_deref(),
+        &instance.leg_a,
+        &instance.leg_b,
+        input.enabled,
+    )?;
+    instance.pair_id = Some(resolved_pair_id);
     match list.iter_mut().find(|s| s.id == instance.id) {
         Some(slot) => *slot = instance.clone(),
         None => list.push(instance.clone()),
@@ -1002,6 +1062,17 @@ pub fn update_active_symbol(
 /// Return the display tag of the first strategy (enabled or disabled) that
 /// references `account_id`, or `None` if the account is unreferenced.
 /// Propagates DB/deserialization errors so callers fail closed.
+pub(crate) fn strategy_referencing_account_unlocked(
+    db: &DataEngine,
+    account_id: &str,
+) -> Result<Option<String>, String> {
+    let list = load_strategies_unlocked(db)?;
+    Ok(list
+        .iter()
+        .find(|s| s.leg_a.account_id == account_id || s.leg_b.account_id == account_id)
+        .map(|s| s.display_tag()))
+}
+
 pub fn strategy_referencing_account(
     db: &DataEngine,
     account_id: &str,
@@ -1242,11 +1313,23 @@ pub fn list_strategy_views(
                 created_at: s.created_at,
                 last_eval_ms: st.and_then(|x| x.last_eval_ms),
                 last_error: st.and_then(|x| x.last_error.clone()),
-                status_phase: if !s.enabled {
-                    "disabled".to_string()
-                } else {
-                    st.and_then(|x| x.status_phase.clone())
-                        .unwrap_or_else(|| "monitoring".to_string())
+                status_phase: {
+                    let live_phase = st.and_then(|x| x.status_phase.clone());
+                    if !s.enabled {
+                        let is_critical_or_holding = matches!(
+                            live_phase.as_deref(),
+                            Some("holding" | "trading" | "rescuing" | "reconciling" | "paused")
+                        );
+                        if is_critical_or_holding {
+                            live_phase.unwrap_or_else(|| "holding".to_string())
+                        } else if s.active_symbol.as_deref().is_some_and(|x| !x.trim().is_empty()) {
+                            "holding".to_string()
+                        } else {
+                            "disabled".to_string()
+                        }
+                    } else {
+                        live_phase.unwrap_or_else(|| "monitoring".to_string())
+                    }
                 },
                 status_note: st.and_then(|x| x.status_note.clone()),
                 orders_placed,

@@ -2,13 +2,10 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api } from "../lib/tauri";
 import type {
   AccountView,
-  AutoPoolAnalysis,
   CommonSymbolRank,
   LegRef,
   PairSignalBundle,
-  PremiumAnalysis,
   RotationFormValues,
-  RotationSignalReport,
   SaveOutcome,
   StrategyFormValues,
   StrategyPairView,
@@ -55,7 +52,10 @@ export function useStrategies() {
     return () => clearInterval(t);
   }, [refreshList]);
 
-  const tradable = (venueSchemas ?? []).filter((s) => s.capabilities.trading);
+  const tradable = useMemo(
+    () => (venueSchemas ?? []).filter((s) => s.capabilities.trading),
+    [venueSchemas],
+  );
   const pairs: StrategyPairView[] = useMemo(() => pairList.data ?? [], [pairList.data]);
   const instances: StrategyView[] = useMemo(
     () => pairs.flatMap((p) => p.strategies),
@@ -69,7 +69,9 @@ export function useStrategies() {
 
   const loadRankedSymbols = useCallback(async (exA: string, exB: string, kind: string) => {
     if (!exA || !exB) {
+      loadGen.current += 1;
       setRankedSymbols(null);
+      setSymbolsLoading(false);
       return;
     }
     const gen = ++loadGen.current;
@@ -84,11 +86,17 @@ export function useStrategies() {
     }
   }, []);
 
-  const resetSymbols = useCallback(() => setRankedSymbols(null), []);
+  const resetSymbols = useCallback(() => {
+    loadGen.current += 1;
+    setRankedSymbols(null);
+    setSymbolsLoading(false);
+  }, []);
 
   const [creatingPair, setCreatingPair] = useState(false);
+  const creatingPairRef = useRef(false);
   const createPair = async (legA: LegRef, legB: LegRef): Promise<boolean> => {
-    if (creatingPair) return false;
+    if (creatingPairRef.current) return false;
+    creatingPairRef.current = true;
     setCreatingPair(true);
     try {
       await api.createStrategyPair(legA, legB);
@@ -98,13 +106,16 @@ export function useStrategies() {
       toast.error(e instanceof Error ? e.message : String(e));
       return false;
     } finally {
+      creatingPairRef.current = false;
       setCreatingPair(false);
     }
   };
 
   const [togglingPairId, setTogglingPairId] = useState<string | null>(null);
+  const togglingPairRef = useRef<string | null>(null);
   const togglePair = async (pairId: string, enabled: boolean) => {
-    if (togglingPairId) return;
+    if (togglingPairRef.current) return;
+    togglingPairRef.current = pairId;
     setTogglingPairId(pairId);
     try {
       await api.setPairEnabled(pairId, enabled);
@@ -112,13 +123,16 @@ export function useStrategies() {
     } catch (e) {
       toast.error(e instanceof Error ? e.message : String(e));
     } finally {
+      togglingPairRef.current = null;
       setTogglingPairId(null);
     }
   };
 
   const [deletingPairId, setDeletingPairId] = useState<string | null>(null);
+  const deletingPairRef = useRef<string | null>(null);
   const deletePair = async (pairId: string) => {
-    if (deletingPairId) return;
+    if (deletingPairRef.current) return;
+    deletingPairRef.current = pairId;
     setDeletingPairId(pairId);
     try {
       await api.deleteStrategyPair(pairId);
@@ -126,6 +140,7 @@ export function useStrategies() {
     } catch (e) {
       toast.error(e instanceof Error ? e.message : String(e));
     } finally {
+      deletingPairRef.current = null;
       setDeletingPairId(null);
     }
   };
@@ -262,39 +277,6 @@ export function useStrategies() {
     }
   };
 
-  const analyze = async (
-    v: StrategyView,
-  ): Promise<
-    | { mode: "auto"; pool: AutoPoolAnalysis }
-    | { mode: "manual"; result: PremiumAnalysis }
-    | { mode: "rotation"; report: RotationSignalReport }
-    | null
-  > => {
-    if (analyzingRef.current) return null;
-    analyzingRef.current = v.id;
-    setAnalyzingId(v.id);
-    try {
-      if (v.kind === "rotation") {
-        const report = await api.analyzeRotationSignals(v.id);
-        return { mode: "rotation", report };
-      }
-      if (v.mode === "auto") {
-        const pool = await api.analyzeAutoPool(v.id);
-        return { mode: "auto", pool };
-      }
-      const pairKey = `${v.legA.exchangeId}|${v.legA.symbol}|${v.legB.exchangeId}|${v.legB.symbol}`;
-      const feesBps = resolveStrategyFeesBps(v, accounts);
-      const result = await api.analyzePremium(pairKey, 24, feesBps);
-      return { mode: "manual", result };
-    } catch (e) {
-      toast.error(e instanceof Error ? e.message : String(e));
-      return null;
-    } finally {
-      analyzingRef.current = null;
-      setAnalyzingId(null);
-    }
-  };
-
   return {
     pairs,
     pairsData: pairList.data,
@@ -328,7 +310,6 @@ export function useStrategies() {
     disableAll,
     disablingAll,
     analyzePair,
-    analyze,
     analyzingId,
   };
 }

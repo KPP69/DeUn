@@ -2,21 +2,14 @@ import { useState } from "react";
 import { Badge, Button, ConfirmDialog, Switch, Tooltip } from "../ui";
 import PageState from "../PageState";
 import { displaySymbol } from "../../lib/symbol";
-import { fmtClock } from "../../lib/format";
-import type { AccountView, LegRef, StrategyPairView, StrategyView } from "../../lib/types";
-
-const KIND_NAMES: Record<string, string> = {
-  spread: "均值回归",
-  rotation: "费率轮换",
-};
-const kindName = (kind: string) => KIND_NAMES[kind] ?? kind;
-
-function fmtFeePair(acc?: AccountView): string {
-  if (!acc) return "";
-  const m = (acc.makerFeePct * 100).toFixed(1).replace(/\.0$/, "");
-  const t = (acc.takerFeePct * 100).toFixed(1).replace(/\.0$/, "");
-  return `(${m}/${t} bps)`;
-}
+import { fmtClock, fmtFeePair } from "../../lib/format";
+import {
+  strategyKindShort,
+  type AccountView,
+  type LegRef,
+  type StrategyPairView,
+  type StrategyView,
+} from "../../lib/types";
 
 function legLine(
   tag: "A 腿" | "B 腿",
@@ -26,7 +19,7 @@ function legLine(
   dim: boolean,
 ) {
   const acc = accounts.find((a) => a.id === leg.accountId);
-  const feeText = fmtFeePair(acc);
+  const feeText = fmtFeePair(acc?.makerFeePct, acc?.takerFeePct, true);
   return (
     <div className="grid grid-cols-[36px_minmax(150px,auto)_auto] items-center gap-2 text-xs min-w-0">
       <span className="text-ds-text-3 font-medium whitespace-nowrap">{tag}：</span>
@@ -46,32 +39,22 @@ function legLine(
 }
 
 export function phaseMeta(
-  v: Pick<StrategyView, "enabled" | "statusPhase" | "lastError" | "statusNote">,
+  v: Pick<StrategyView, "enabled" | "statusPhase" | "lastError" | "statusNote"> & {
+    activeSymbol?: string | null;
+  },
   masterEnabled = true,
+  hasLease = false,
 ): {
   label: string;
   tone: "neutral" | "info" | "up" | "down" | "warn";
   sub: string | null;
 } {
-  const isHolding = v.statusPhase === "holding";
-  if (!masterEnabled) {
-    if (isHolding) {
-      return { label: "总关·护仓", tone: "warn", sub: "只平不开，保护单维持" };
-    }
-    if (!v.enabled) return { label: "已停用", tone: "neutral", sub: null };
-    return { label: "整组暂停", tone: "neutral", sub: null };
-  }
-  if (!v.enabled) {
-    if (isHolding) {
-      return { label: "停用·护仓", tone: "warn", sub: "只平不开，保护单维持" };
-    }
-    return { label: "已停用", tone: "neutral", sub: null };
-  }
+  // Priority 1: critical / abnormal states are NEVER masked by !masterEnabled or !v.enabled.
   if (v.statusPhase === "rescuing") {
     return { label: "补平中", tone: "warn", sub: v.statusNote || "正在对冲残余敞口" };
   }
   if (v.statusPhase === "reconciling") {
-    return { label: "对账中", tone: "warn", sub: v.statusNote || null };
+    return { label: "对账中", tone: "warn", sub: v.statusNote || "正在核对交易所仓位" };
   }
   if (v.statusPhase === "paused") {
     return { label: "暂停保护", tone: "warn", sub: v.lastError || v.statusNote || null };
@@ -79,12 +62,35 @@ export function phaseMeta(
   if (Boolean(v.lastError)) {
     return { label: "异常", tone: "down", sub: v.lastError || v.statusNote || null };
   }
+
+  // Priority 2: active holding / lease / in-flight trading.
+  const isHolding =
+    hasLease ||
+    v.statusPhase === "holding" ||
+    v.statusPhase === "trading" ||
+    Boolean(v.activeSymbol);
   if (isHolding) {
+    if (!masterEnabled) {
+      return { label: "总关·护仓", tone: "warn", sub: "只平不开，保护单维持" };
+    }
+    if (!v.enabled) {
+      return { label: "停用·护仓", tone: "warn", sub: "只平不开，保护单维持" };
+    }
+    if (v.statusPhase === "trading") {
+      return { label: "下单中", tone: "info", sub: null };
+    }
     return { label: "持仓中", tone: "up", sub: null };
   }
-  if (v.statusPhase === "trading") {
-    return { label: "下单中", tone: "info", sub: null };
+
+  // Priority 3: flat idle paused/disabled.
+  if (!v.enabled) {
+    return { label: "已停用", tone: "neutral", sub: null };
   }
+  if (!masterEnabled) {
+    return { label: "整组暂停", tone: "neutral", sub: null };
+  }
+
+  // Priority 4: normal monitoring / recording.
   if (v.statusPhase === "recording") {
     return {
       label: v.statusNote?.startsWith("预热 ") ? "预热中" : "录制中",
@@ -95,19 +101,53 @@ export function phaseMeta(
   return { label: "监控中", tone: "info", sub: null };
 }
 
+const DANGER_PHASES = new Set(["holding", "trading", "rescuing", "reconciling", "paused"]);
+
+export function dangerExposureSummary(
+  targets: readonly StrategyView[],
+  pair?: StrategyPairView | null,
+): string | null {
+  const affected: string[] = [];
+  for (const t of targets) {
+    const ownsLease = Boolean(pair?.leaseOwnerStrategyId && pair.leaseOwnerStrategyId === t.id);
+    const riskyPhase = Boolean(t.statusPhase && DANGER_PHASES.has(t.statusPhase));
+    const hasSym = Boolean(t.activeSymbol);
+    if (ownsLease || riskyPhase || hasSym) {
+      const sym =
+        t.activeSymbol || (ownsLease ? pair?.leaseSymbol : null) || t.legA.symbol || "";
+      const symPart = sym ? `（${displaySymbol(sym)}）` : "";
+      const phasePart = t.statusPhase ? `[${t.statusPhase}]` : "";
+      affected.push(`${strategyKindShort(t.kind)}${symPart}${phasePart}`);
+    }
+  }
+  if (affected.length === 0) return null;
+  return `高危风险：${affected.join("、")} 当前存在持仓或救援/对账状态。停用或删除不会自动平仓，可能导致单边敞口失管，请先在交易页确认平仓后再操作。`;
+}
+
 function pairHeaderStatus(p: StrategyPairView): {
   label: string;
-  tone: "neutral" | "info" | "up" | "warn";
+  tone: "neutral" | "info" | "up" | "warn" | "down";
 } {
+  const hasCritical = p.strategies.some(
+    (s) =>
+      s.statusPhase === "rescuing" ||
+      s.statusPhase === "paused" ||
+      Boolean(s.lastError),
+  );
+  if (hasCritical) {
+    return { label: "风险保护", tone: "down" };
+  }
   const hasHolding =
-    Boolean(p.leaseSymbol) || p.strategies.some((s) => s.statusPhase === "holding");
+    Boolean(p.leaseSymbol) ||
+    Boolean(p.persistedActiveSymbol) ||
+    p.strategies.some((s) => s.statusPhase === "holding" || Boolean(s.activeSymbol));
   if (!p.masterEnabled) {
     return hasHolding
       ? { label: "总关·护仓", tone: "warn" }
       : { label: "整组暂停", tone: "neutral" };
   }
   if (p.leaseSymbol) {
-    const owner = p.leaseOwnerKind ? kindName(p.leaseOwnerKind) : "子策略";
+    const owner = p.leaseOwnerKind ? strategyKindShort(p.leaseOwnerKind) : "子策略";
     return { label: `持仓·${owner}`, tone: "up" };
   }
   const activeCount = p.strategies.filter((s) => s.enabled).length;
@@ -127,10 +167,10 @@ type StrategyListProps = {
   togglingPairId?: string | null;
   deletingId?: string | null;
   deletingPairId?: string | null;
-  onToggle: (v: StrategyView, next: boolean) => void;
-  onTogglePair?: (pairId: string, next: boolean) => void;
-  onDelete: (v: StrategyView) => void;
-  onDeletePair?: (pairId: string) => void;
+  onToggle: (v: StrategyView, next: boolean) => void | Promise<void>;
+  onTogglePair?: (pairId: string, next: boolean) => void | Promise<void>;
+  onDelete: (v: StrategyView) => void | Promise<void>;
+  onDeletePair?: (pairId: string) => void | Promise<void>;
   onAddStrategy?: (pair: StrategyPairView) => void;
   onEdit: (v: StrategyView) => void;
   analyzingId: string | null;
@@ -161,8 +201,14 @@ export default function StrategyList({
   names,
   accounts,
 }: StrategyListProps) {
-  const [pendingDisableSub, setPendingDisableSub] = useState<StrategyView | null>(null);
-  const [pendingDeleteSub, setPendingDeleteSub] = useState<StrategyView | null>(null);
+  const [pendingDisableSub, setPendingDisableSub] = useState<{
+    sub: StrategyView;
+    pair: StrategyPairView;
+  } | null>(null);
+  const [pendingDeleteSub, setPendingDeleteSub] = useState<{
+    sub: StrategyView;
+    pair: StrategyPairView;
+  } | null>(null);
   const [pendingDisablePair, setPendingDisablePair] = useState<StrategyPairView | null>(null);
   const [pendingDeletePair, setPendingDeletePair] = useState<StrategyPairView | null>(null);
 
@@ -210,6 +256,19 @@ export default function StrategyList({
       </PageState>
     );
   }
+
+  const disablePairWarn = pendingDisablePair
+    ? dangerExposureSummary(pendingDisablePair.strategies, pendingDisablePair)
+    : null;
+  const deletePairWarn = pendingDeletePair
+    ? dangerExposureSummary(pendingDeletePair.strategies, pendingDeletePair)
+    : null;
+  const disableSubWarn = pendingDisableSub
+    ? dangerExposureSummary([pendingDisableSub.sub], pendingDisableSub.pair)
+    : null;
+  const deleteSubWarn = pendingDeleteSub
+    ? dangerExposureSummary([pendingDeleteSub.sub], pendingDeleteSub.pair)
+    : null;
 
   return (
     <div className="space-y-3">
@@ -262,7 +321,11 @@ export default function StrategyList({
                     {enabledSubCount}/{totalSubCount} 运行
                   </div>
                   <div className="num text-ds-text-3 mt-0.5">
-                    {pair.leaseSymbol ? `持仓 ${displaySymbol(pair.leaseSymbol)}` : "空仓"}
+                    {pair.leaseSymbol
+                      ? `持仓 ${displaySymbol(pair.leaseSymbol)}`
+                      : pair.persistedActiveSymbol
+                        ? `残留 ${displaySymbol(pair.persistedActiveSymbol)}`
+                        : "空仓"}
                   </div>
                 </div>
                 <div className="flex items-center gap-1.5">
@@ -314,7 +377,8 @@ export default function StrategyList({
                   </thead>
                   <tbody className="divide-y divide-ds-line/50">
                     {pair.strategies.map((v) => {
-                      const pm = phaseMeta(v, pair.masterEnabled);
+                      const hasLease = pair.leaseOwnerStrategyId === v.id;
+                      const pm = phaseMeta(v, pair.masterEnabled, hasLease);
                       const isRotation = v.kind === "rotation";
                       const isAuto = isRotation || v.mode === "auto";
                       const rp = v.rotationParams;
@@ -329,9 +393,7 @@ export default function StrategyList({
                           ? displaySymbol(v.activeSymbol)
                           : `${poolSize} 池`
                         : displaySymbol(v.legA.symbol);
-                      const levText = isRotation
-                        ? "自动安全杠杆"
-                        : "自动双边最大";
+                      const levText = isRotation ? "自动安全杠杆" : "自动双边最大";
                       const ruleText = isRotation
                         ? `净年化 ≥ ${rp?.minAprPct ?? 0}% · 走廊 ≥ ${rp?.minCorridorPct ?? 3}% · 防强平 ${rp?.protectLiqBufferPct ?? 1}%`
                         : `上轨 ≥ ${v.params.autoMinUpperBps || 4} / 下轨 ≥ ${v.params.autoMinLowerBps || 4} bps · 持续 ${v.params.persistSec}s`;
@@ -351,7 +413,7 @@ export default function StrategyList({
                               label={v.enabled ? `停用策略 ${v.id}` : `启用策略 ${v.id}`}
                               onChange={(next) => {
                                 if (next) void onToggle(v, true);
-                                else setPendingDisableSub(v);
+                                else setPendingDisableSub({ sub: v, pair });
                               }}
                             />
                           </td>
@@ -384,7 +446,7 @@ export default function StrategyList({
                                   dim ? "text-ds-text-2" : "text-ds-text-1"
                                 }`}
                               >
-                                {kindName(v.kind)}
+                                {strategyKindShort(v.kind)}
                               </span>
                               <Badge variant="tag" tone={isAuto ? "info" : "neutral"}>
                                 {isAuto ? `自动·${symbolLabel}` : `手动·${symbolLabel}`}
@@ -435,7 +497,7 @@ export default function StrategyList({
                                 size="sm"
                                 variant="ghost-danger"
                                 disabled={isDeleting}
-                                onClick={() => setPendingDeleteSub(v)}
+                                onClick={() => setPendingDeleteSub({ sub: v, pair })}
                               >
                                 {deletingId === v.id ? "删除中..." : "删除"}
                               </Button>
@@ -457,22 +519,22 @@ export default function StrategyList({
         open={pendingDisablePair !== null}
         title="确认关闭策略组总闸"
         confirmText="确认关闭"
+        tone={disablePairWarn ? "danger" : "primary"}
         message={
           pendingDisablePair && (
             <>
               <div>关闭总闸后，该 AB 腿策略组将停止新开仓，并保留各子策略原本的开关记忆。</div>
-              {(pendingDisablePair.leaseSymbol ||
-                pendingDisablePair.strategies.some((s) => s.statusPhase === "holding")) && (
-                <div className="mt-1.5 text-xs text-ds-warn">
-                  当前存在持仓：关闭总闸不会自动撤保护单或市价强平，持仓策略将进入「只平不开 / 护仓」模式。
+              {disablePairWarn && (
+                <div className="mt-2 rounded-ds-sm border border-ds-down/40 bg-ds-panel-2 px-2.5 py-2 text-xs text-ds-down">
+                  {disablePairWarn}
                 </div>
               )}
             </>
           )
         }
-        onConfirm={() => {
+        onConfirm={async () => {
           if (pendingDisablePair && onTogglePair) {
-            void onTogglePair(pendingDisablePair.id, false);
+            await onTogglePair(pendingDisablePair.id, false);
           }
           setPendingDisablePair(null);
         }}
@@ -484,19 +546,27 @@ export default function StrategyList({
         open={pendingDeletePair !== null}
         title="确认删除策略组"
         confirmText="确认删除"
+        tone="danger"
         message={
           pendingDeletePair && (
             <>
-              删除 AB 腿策略组「
-              {names[pendingDeletePair.legA.exchangeId] ?? pendingDeletePair.legA.exchangeId} ↔{" "}
-              {names[pendingDeletePair.legB.exchangeId] ?? pendingDeletePair.legB.exchangeId}
-              」及其下的 {pendingDeletePair.strategies.length} 个子策略？该操作不可撤销。
+              <div>
+                删除 AB 腿策略组「
+                {names[pendingDeletePair.legA.exchangeId] ?? pendingDeletePair.legA.exchangeId} ↔{" "}
+                {names[pendingDeletePair.legB.exchangeId] ?? pendingDeletePair.legB.exchangeId}
+                」及其下的 {pendingDeletePair.strategies.length} 个子策略？该操作不可撤销。
+              </div>
+              {deletePairWarn && (
+                <div className="mt-2 rounded-ds-sm border border-ds-down/40 bg-ds-panel-2 px-2.5 py-2 text-xs text-ds-down">
+                  {deletePairWarn}
+                </div>
+              )}
             </>
           )
         }
-        onConfirm={() => {
+        onConfirm={async () => {
           if (pendingDeletePair && onDeletePair) {
-            void onDeletePair(pendingDeletePair.id);
+            await onDeletePair(pendingDeletePair.id);
           }
           setPendingDeletePair(null);
         }}
@@ -508,21 +578,22 @@ export default function StrategyList({
         open={pendingDisableSub !== null}
         title="确认停用子策略"
         confirmText="确认停用"
+        tone={disableSubWarn ? "danger" : "primary"}
         message={
           pendingDisableSub && (
             <>
               <div>停用后该子策略不再参与开仓竞标，并撤销该策略挂出的非保护活动委托。</div>
-              {pendingDisableSub.statusPhase === "holding" && (
-                <div className="mt-1.5 text-xs text-ds-warn">
-                  当前子策略存在持仓，停用不会自动撤保护单或市价平仓，请在交易页处理。
+              {disableSubWarn && (
+                <div className="mt-2 rounded-ds-sm border border-ds-down/40 bg-ds-panel-2 px-2.5 py-2 text-xs text-ds-down">
+                  {disableSubWarn}
                 </div>
               )}
             </>
           )
         }
-        onConfirm={() => {
+        onConfirm={async () => {
           if (pendingDisableSub) {
-            void onToggle(pendingDisableSub, false);
+            await onToggle(pendingDisableSub.sub, false);
           }
           setPendingDisableSub(null);
         }}
@@ -534,16 +605,24 @@ export default function StrategyList({
         open={pendingDeleteSub !== null}
         title="确认删除子策略"
         confirmText="确认删除"
+        tone="danger"
         message={
           pendingDeleteSub && (
             <>
-              删除子策略「{kindName(pendingDeleteSub.kind)}」？该操作不可撤销。
+              <div>
+                删除子策略「{strategyKindShort(pendingDeleteSub.sub.kind)}」？该操作不可撤销。
+              </div>
+              {deleteSubWarn && (
+                <div className="mt-2 rounded-ds-sm border border-ds-down/40 bg-ds-panel-2 px-2.5 py-2 text-xs text-ds-down">
+                  {deleteSubWarn}
+                </div>
+              )}
             </>
           )
         }
-        onConfirm={() => {
+        onConfirm={async () => {
           if (pendingDeleteSub) {
-            void onDelete(pendingDeleteSub);
+            await onDelete(pendingDeleteSub.sub);
           }
           setPendingDeleteSub(null);
         }}

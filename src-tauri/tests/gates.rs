@@ -1500,3 +1500,174 @@ fn static_phase3_converged_invariants_and_zero_too_many_arguments() {
         "ondoperps signed_write_raw must remain strictly one-shot without retry loops"
     );
 }
+
+
+/// Gate 13: No raw `.release(` on PairLeaseManager outside `strategy/arbiter.rs` production code.
+#[test]
+fn no_raw_pair_lease_release_outside_arbiter() {
+    use std::fs;
+    use std::path::{Path, PathBuf};
+
+    fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
+        if let Ok(entries) = fs::read_dir(dir) {
+            for e in entries.flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    walk(&p, out);
+                } else if p.extension().and_then(|s| s.to_str()) == Some("rs") {
+                    out.push(p);
+                }
+            }
+        }
+    }
+
+    let src_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut files = Vec::new();
+    walk(&src_dir, &mut files);
+    let mut bad = Vec::new();
+    for path in files {
+        let rel = path
+            .strip_prefix(&src_dir)
+            .unwrap_or(&path)
+            .to_string_lossy()
+            .replace('\\', "/");
+        if rel == "strategy/arbiter.rs" || rel.contains("test") {
+            continue;
+        }
+        let raw = fs::read_to_string(&path).expect("read rs");
+        let prod = raw.split("#[cfg(test)]").next().unwrap_or(&raw);
+        for (idx, line) in prod.lines().enumerate() {
+            let t = line.trim_start();
+            if t.starts_with("//") {
+                continue;
+            }
+            if t.contains("pair_leases.release(") || t.contains("pair_leases.try_acquire(") {
+                bad.push(format!("{rel}:{}: {t}", idx + 1));
+            }
+        }
+    }
+    assert!(
+        bad.is_empty(),
+        "raw pair_leases.release()/try_acquire() forbidden outside arbiter.rs: {bad:?}"
+    );
+}
+
+/// Gate 14: Multi-strategy entry points must enforce `pair_leases` access checks.
+#[test]
+fn multi_strategy_entry_must_check_pair_leases() {
+    use std::fs;
+    use std::path::Path;
+
+    let src_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    for rel in [
+        "strategy/spread/mod.rs",
+        "strategy/spread/auto_pool.rs",
+        "strategy/runtime/mod.rs",
+    ] {
+        let raw = fs::read_to_string(src_dir.join(rel)).expect(rel);
+        let prod = strip_test_code(&raw);
+        assert!(
+            prod.contains(".check_access(") && prod.contains("pair_leases"),
+            "{rel} must enforce pair_leases.check_access(...) gate"
+        );
+    }
+    let rt = fs::read_to_string(src_dir.join("strategy/runtime/mod.rs")).expect("runtime");
+    let start = rt
+        .find("pub async fn close_strategy_positions_with_context(")
+        .expect("close_strategy_positions_with_context");
+    let body = &rt[start..start + 2500.min(rt.len() - start)];
+    assert!(
+        body.contains(".check_access(") && body.contains("pair_leases"),
+        "close_strategy_positions_with_context must reject sibling-owned pair leases"
+    );
+}
+
+/// Gate 15: `is_master_enabled_for_instance` in `strategy/pairs.rs` must fail-closed on Err.
+#[test]
+fn master_enabled_check_must_fail_closed() {
+    use std::fs;
+    use std::path::Path;
+
+    let pairs_rs = fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("src/strategy/pairs.rs"),
+    )
+    .expect("read strategy/pairs.rs");
+    let start = pairs_rs
+        .find("pub fn is_master_enabled_for_instance(")
+        .expect("is_master_enabled_for_instance");
+    let rest = &pairs_rs[start..];
+    let end = rest.find("\n///").or_else(|| rest.find("\npub fn ")).unwrap_or(rest.len());
+    let body = &rest[..end];
+    assert!(
+        body.contains("Err(") && body.contains("return false"),
+        "is_master_enabled_for_instance must return false on Err"
+    );
+    assert!(
+        !body.contains("Err(_) => true"),
+        "is_master_enabled_for_instance must never fail-open with Err(_) => true"
+    );
+}
+
+/// Gate 16: `strategy/rotation/exec.rs` production code must not call O(N) `.live_states()` or `orders.list()`.
+#[test]
+fn rotation_exec_no_full_clone_hot_queries() {
+    use std::fs;
+    use std::path::Path;
+
+    let raw = fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("src/strategy/rotation/exec.rs"),
+    )
+    .expect("read strategy/rotation/exec.rs");
+    let prod = raw.split("#[cfg(test)]").next().unwrap_or(&raw);
+    for (idx, line) in prod.lines().enumerate() {
+        let t = line.trim_start();
+        if t.starts_with("//") {
+            continue;
+        }
+        assert!(
+            !t.contains(".live_states()"),
+            "rotation/exec.rs:{} must use get_live() instead of .live_states(): {t}",
+            idx + 1
+        );
+        assert!(
+            !t.contains("orders.list()"),
+            "rotation/exec.rs:{} must use list_open_for_account() instead of orders.list(): {t}",
+            idx + 1
+        );
+    }
+}
+
+/// Gate 17: `delete_strategy_pair` must use shared `cleanup_deleted_strategy_state` and never swallow errors.
+#[test]
+fn delete_strategy_pair_uses_shared_cleanup_and_propagates_errors() {
+    use std::fs;
+    use std::path::Path;
+
+    let raw = fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("src/commands/strategy.rs"),
+    )
+    .expect("read commands/strategy.rs");
+    let prod = raw.split("#[cfg(test)]").next().unwrap_or(&raw);
+    assert!(
+        prod.contains("fn cleanup_deleted_strategy_state("),
+        "commands/strategy.rs must define shared cleanup_deleted_strategy_state"
+    );
+    let del_start = prod
+        .find("pub async fn delete_strategy_pair(")
+        .expect("delete_strategy_pair");
+    let del_rest = &prod[del_start..];
+    let del_end = del_rest.find("\n#[tauri::command]").unwrap_or(del_rest.len());
+    let del_body = &del_rest[..del_end];
+    assert!(
+        del_body.contains("cleanup_deleted_strategy_state("),
+        "delete_strategy_pair must call cleanup_deleted_strategy_state"
+    );
+    assert!(
+        !prod.contains("let _ = crate::strategy::delete_strategy_with_canceled"),
+        "commands/strategy.rs must propagate delete_strategy_with_canceled errors"
+    );
+    assert!(
+        !prod.contains("let _ = crate::strategy::pairs::disable_all_pairs_db_only"),
+        "commands/strategy.rs must propagate disable_all_pairs_db_only errors"
+    );
+}

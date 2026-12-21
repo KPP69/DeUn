@@ -1,6 +1,13 @@
 import React, { useEffect, useState } from "react";
 import { Icon } from "../../ui";
-import { fmtNum1, fmtUsdCompact } from "../../../lib/format";
+import {
+  fmtFixed as fmtFixedBase,
+  fmtNum1,
+  fmtPrice,
+  fmtSig,
+  fmtUsd,
+  fmtUsdCompact,
+} from "../../../lib/format";
 import type { RotationSignalReport, RotationSignalRow } from "../../../lib/types";
 
 type RotationSignalViewProps = {
@@ -16,12 +23,15 @@ export function fmtFixed(
   suffix = "",
   prefix = "",
 ): string {
-  return v != null && Number.isFinite(v) ? `${prefix}${v.toFixed(digits)}${suffix}` : "—";
+  if (v == null || !Number.isFinite(v)) return "—";
+  return `${prefix}${fmtFixedBase(v, digits, suffix)}`;
 }
 
 export function fmtSignedUsd(v: number | null | undefined, digits = 2): string {
   if (v == null || !Number.isFinite(v)) return "—";
-  return v < 0 ? `-$${Math.abs(v).toFixed(digits)}` : `$${v.toFixed(digits)}`;
+  if (digits === 2) return fmtUsd(v, false);
+  const abs = fmtFixedBase(Math.abs(v), digits);
+  return v < 0 && abs !== "0" && !/^0\.0+$/.test(abs) ? `-$${abs}` : `$${abs}`;
 }
 
 export function fmtPct1(v: number | null | undefined): string {
@@ -29,12 +39,12 @@ export function fmtPct1(v: number | null | undefined): string {
 }
 
 export function fmtPrec(v: number | null | undefined, sigFigs = 4): string {
-  return v != null && Number.isFinite(v) ? v.toPrecision(sigFigs) : "—";
+  return fmtSig(v, sigFigs);
 }
 
 function fmtPx(v: number | null | undefined): string {
   if (v == null || !Number.isFinite(v) || v <= 0) return "—";
-  return v >= 1000 ? v.toFixed(2) : v >= 1 ? v.toFixed(4) : v.toPrecision(4);
+  return fmtPrice(v);
 }
 
 function shortBlockLabel(reasons: string[]): string {

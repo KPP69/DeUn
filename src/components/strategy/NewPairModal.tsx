@@ -1,6 +1,6 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { Button, Modal, SelectDropdown } from "../ui";
-import { fmtUsd } from "../../lib/format";
+import { fmtFeePair, fmtUsd } from "../../lib/format";
 import type { AccountView, LegRef, StrategyPairView, VenueSchema } from "../../lib/types";
 import { useLiveStore } from "../../store/useLiveStore";
 
@@ -14,7 +14,59 @@ type NewPairModalProps = {
   existingPairs: StrategyPairView[];
 };
 
-export default function NewPairModal({
+function LegAccountSelectCard({
+  title,
+  exchangeOptions,
+  ex,
+  onExChange,
+  accounts,
+  acc,
+  onAccChange,
+  accObj,
+  availUsd,
+}: {
+  title: "A 腿" | "B 腿";
+  exchangeOptions: { value: string; label: string }[];
+  ex: string;
+  onExChange: (v: string) => void;
+  accounts: AccountView[];
+  acc: string;
+  onAccChange: (v: string) => void;
+  accObj: AccountView | null;
+  availUsd: number | null;
+}) {
+  return (
+    <div className="rounded-ds-md border border-ds-line bg-ds-bg-2/40 p-3.5 space-y-2.5">
+      <div className="text-[13px] font-semibold text-ds-text-1">{title}</div>
+      <div>
+        <label className="block text-xs text-ds-text-2 mb-1">交易所</label>
+        <SelectDropdown options={exchangeOptions} value={ex} onChange={onExChange} />
+      </div>
+      <div>
+        <label className="block text-xs text-ds-text-2 mb-1">账户</label>
+        <SelectDropdown
+          options={accounts.map((a) => ({ value: a.id, label: a.label }))}
+          value={acc}
+          onChange={onAccChange}
+          placeholder={accounts.length === 0 ? "无可用账户" : "请选择账户"}
+        />
+      </div>
+      <div className="pt-2 border-t border-ds-line/70 flex items-center justify-between text-xs">
+        <span className="text-ds-text-3">
+          可用资金：
+          <span className="num text-ds-text-1 ml-1">
+            {availUsd != null ? fmtUsd(availUsd) : "—"}
+          </span>
+        </span>
+        <span className="num text-ds-text-3">
+          {fmtFeePair(accObj?.makerFeePct, accObj?.takerFeePct)}
+        </span>
+      </div>
+    </div>
+  );
+}
+
+export function NewPairModal({
   open,
   onClose,
   onConfirm,
@@ -23,22 +75,30 @@ export default function NewPairModal({
   accounts,
   existingPairs,
 }: NewPairModalProps) {
-  const live = useLiveStore((s) => s.live);
   const [exA, setExA] = useState("");
   const [accA, setAccA] = useState("");
   const [exB, setExB] = useState("");
   const [accB, setAccB] = useState("");
   const [error, setError] = useState<string | null>(null);
+  const prevOpenRef = useRef(false);
 
+  // Narrow per-account selectors: avoid 125 Hz full-live-map re-renders.
+  const availA = useLiveStore((s) => (accA ? s.live[accA]?.availableUsd ?? null : null));
+  const availB = useLiveStore((s) => (accB ? s.live[accB]?.availableUsd ?? null : null));
+
+  // Initialize defaults ONLY on the false -> true open edge so 10s polls never wipe user draft.
   useEffect(() => {
-    if (!open) return;
-    const defaultA = tradable[0]?.id ?? "";
-    const defaultB = tradable[1]?.id ?? defaultA;
-    setExA(defaultA);
-    setExB(defaultB);
-    setAccA("");
-    setAccB("");
-    setError(null);
+    const wasOpen = prevOpenRef.current;
+    prevOpenRef.current = open;
+    if (open && !wasOpen) {
+      const defaultA = tradable[0]?.id ?? "";
+      const defaultB = tradable[1]?.id ?? defaultA;
+      setExA(defaultA);
+      setExB(defaultB);
+      setAccA("");
+      setAccB("");
+      setError(null);
+    }
   }, [open, tradable]);
 
   const usedAccountIds = useMemo(() => {
@@ -95,82 +155,44 @@ export default function NewPairModal({
   };
 
   return (
-    <Modal open={open} onClose={onClose} title="新建策略（选择 AB 双腿）" widthClass="max-w-2xl">
+    <Modal
+      open={open}
+      onClose={() => {
+        if (!saving) onClose();
+      }}
+      title="新建策略（选择 AB 双腿）"
+      widthClass="max-w-2xl"
+    >
       <div className="space-y-4">
         <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-          <div className="rounded-ds-md border border-ds-line bg-ds-bg-2/40 p-3.5 space-y-2.5">
-            <div className="text-[13px] font-semibold text-ds-text-1">A 腿</div>
-            <div>
-              <label className="block text-xs text-ds-text-2 mb-1">交易所</label>
-              <SelectDropdown
-                options={exchangeOptions}
-                value={exA}
-                onChange={(v) => {
-                  setExA(v);
-                  setAccA("");
-                }}
-              />
-            </div>
-            <div>
-              <label className="block text-xs text-ds-text-2 mb-1">账户</label>
-              <SelectDropdown
-                options={accountsA.map((a) => ({ value: a.id, label: a.label }))}
-                value={accA}
-                onChange={setAccA}
-                placeholder={accountsA.length === 0 ? "无可用账户" : "请选择账户"}
-              />
-            </div>
-            <div className="pt-2 border-t border-ds-line/70 flex items-center justify-between text-xs">
-              <span className="text-ds-text-3">
-                可用资金：
-                <span className="num text-ds-text-1 ml-1">
-                  {accA && live[accA]?.availableUsd != null ? fmtUsd(live[accA].availableUsd!) : "—"}
-                </span>
-              </span>
-              <span className="num text-ds-text-3">
-                {accAObj
-                  ? `${(accAObj.makerFeePct * 100).toFixed(1)}/${(accAObj.takerFeePct * 100).toFixed(1)} bps`
-                  : "—"}
-              </span>
-            </div>
-          </div>
-
-          <div className="rounded-ds-md border border-ds-line bg-ds-bg-2/40 p-3.5 space-y-2.5">
-            <div className="text-[13px] font-semibold text-ds-text-1">B 腿</div>
-            <div>
-              <label className="block text-xs text-ds-text-2 mb-1">交易所</label>
-              <SelectDropdown
-                options={exchangeOptions}
-                value={exB}
-                onChange={(v) => {
-                  setExB(v);
-                  setAccB("");
-                }}
-              />
-            </div>
-            <div>
-              <label className="block text-xs text-ds-text-2 mb-1">账户</label>
-              <SelectDropdown
-                options={accountsB.map((a) => ({ value: a.id, label: a.label }))}
-                value={accB}
-                onChange={setAccB}
-                placeholder={accountsB.length === 0 ? "无可用账户" : "请选择账户"}
-              />
-            </div>
-            <div className="pt-2 border-t border-ds-line/70 flex items-center justify-between text-xs">
-              <span className="text-ds-text-3">
-                可用资金：
-                <span className="num text-ds-text-1 ml-1">
-                  {accB && live[accB]?.availableUsd != null ? fmtUsd(live[accB].availableUsd!) : "—"}
-                </span>
-              </span>
-              <span className="num text-ds-text-3">
-                {accBObj
-                  ? `${(accBObj.makerFeePct * 100).toFixed(1)}/${(accBObj.takerFeePct * 100).toFixed(1)} bps`
-                  : "—"}
-              </span>
-            </div>
-          </div>
+          <LegAccountSelectCard
+            title="A 腿"
+            exchangeOptions={exchangeOptions}
+            ex={exA}
+            onExChange={(v) => {
+              setExA(v);
+              setAccA("");
+            }}
+            accounts={accountsA}
+            acc={accA}
+            onAccChange={setAccA}
+            accObj={accAObj}
+            availUsd={availA}
+          />
+          <LegAccountSelectCard
+            title="B 腿"
+            exchangeOptions={exchangeOptions}
+            ex={exB}
+            onExChange={(v) => {
+              setExB(v);
+              setAccB("");
+            }}
+            accounts={accountsB}
+            acc={accB}
+            onAccChange={setAccB}
+            accObj={accBObj}
+            availUsd={availB}
+          />
         </div>
 
         {error && (
@@ -191,3 +213,5 @@ export default function NewPairModal({
     </Modal>
   );
 }
+
+export default NewPairModal;

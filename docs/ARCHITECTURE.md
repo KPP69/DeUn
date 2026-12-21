@@ -55,3 +55,9 @@
 - **新增策略**：在 `src-tauri/src/strategy/<name>/` 与 `src/components/strategy/` 独立实现，并在 `src-tauri/src/strategy/runtime/mod.rs` 与 `src/pages/StrategyPage.tsx` 注册。
 - **新增 IPC**：同步修改 `src-tauri/src/commands/`、`src-tauri/src/lib.rs` 与 `src/lib/tauri.ts`。
 - **门禁**：`src-tauri/tests/gates.rs` 与 `src/__tests__/gates.test.ts` 自动守门。
+
+## 五、AB 腿策略组并发与锁序约束
+
+- **两阶段租约守卫（`src-tauri/src/strategy/arbiter.rs`）**：`PairLeaseManager` 通过 `try_acquire_pending` 返回 `PendingLeaseGuard`（RAII 守卫，未 `.commit()` 自动回滚释放）；运行期空仓释放强制依赖 `ConfirmedFlatProof`（双腿 `connected && !degraded && ts > 0`、仓位归零、无在途/未决单）。
+- **只读总闸缓存（`src-tauri/src/strategy/pairs.rs`）**：`load_pairs_cached` 与 `is_master_enabled_for_instance` 走内存 `PAIRS_CACHE`（写入失效、`Err` 强制 fail-closed 返回 `false`），一次性旧配置迁移收敛于启动阶段 `migrate_legacy_pairs_on_startup`。
+- **全局锁偏序**：`STRATEGY_CONTROL_LOCK -> STRATEGY_CFG_LOCK -> PAIRS_CFG_LOCK -> DataEngine.conn`；严禁持 `std::sync::Mutex`/`RwLock` 跨越 `.await`。

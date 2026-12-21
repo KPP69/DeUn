@@ -170,8 +170,8 @@ pub fn run() {
             // P0 #1: Enforce startup account exclusivity and auto-connect all
             // stored credentialed accounts in the background on cold boot,
             // regardless of which UI page mounts first.
-            if crate::strategy::enforce_startup_account_exclusivity(&s2.db, &s2.bus) > 0 {
-                crate::strategy::runtime::invalidate_strategy_cache(&s2.db);
+            if let Err(e) = crate::strategy::pairs::migrate_legacy_pairs_on_startup(&s2.db) {
+                tracing::warn!("[boot] migrate_legacy_pairs_on_startup failed: {e}");
             }
             {
                 let boot_state = s2.clone();

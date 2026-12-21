@@ -1,3 +1,4 @@
+import type { StrategyPairView, StrategyView } from "../../lib/types";
 import { describe, expect, it } from "vitest";
 import fc from "fast-check";
 import {
@@ -11,6 +12,7 @@ import {
   shouldApplyRestFills,
   validateProtect,
   type PositionRow,
+  buildStrategyByLegMap,
 } from "../useTradingData";
 import { shouldAcceptOrderUpdate } from "../../store/useLiveStore";
 import type { AccountLive, OrderBook, OrderInfo, OrderStatus } from "../../lib/types";
@@ -500,5 +502,64 @@ describe("useTradingData pure helper property tests", () => {
     expect(shouldApplyRestFills(pollStartedAt, wsFillTriggeredAt)).toBe(false);
     expect(shouldApplyRestFills(wsFillTriggeredAt, wsFillTriggeredAt)).toBe(true);
     expect(shouldApplyRestFills(wsFillTriggeredAt + 1, wsFillTriggeredAt)).toBe(true);
+  });
+});
+
+describe("buildStrategyByLegMap ownership priority (P0-8)", () => {
+  const makeStrat = (
+    id: string,
+    kind: "spread" | "rotation",
+    enabled: boolean,
+    statusPhase: string,
+    symbol: string,
+    mode: "manual" | "auto" = "manual",
+  ): StrategyView =>
+    ({
+      id,
+      pairId: "pair-1",
+      kind,
+      mode,
+      activeSymbol: mode === "auto" ? symbol : null,
+      legA: { accountId: "acc-a", exchangeId: "hyperliquid", symbol },
+      legB: { accountId: "acc-b", exchangeId: "entropy", symbol },
+      params: {} as StrategyView["params"],
+      enabled,
+      recordOnly: false,
+      createdAt: 1,
+      lastEvalMs: null,
+      lastError: null,
+      statusPhase,
+      statusNote: null,
+      ordersPlaced: 0,
+    }) as StrategyView;
+
+  it("prop: always resolves active lease owner ahead of any sibling regardless of array order or enabled flag", () => {
+    fc.assert(
+      fc.property(
+        fc.boolean(),
+        fc.boolean(),
+        fc.boolean(),
+        fc.constantFrom("idle", "monitoring", "holding", "rescuing", "paused"),
+        fc.constantFrom("idle", "monitoring", "holding", "rescuing", "paused"),
+        (ownerFirst, ownerEnabled, siblingEnabled, ownerPhase, siblingPhase) => {
+          const owner = makeStrat("strat-rot", "rotation", ownerEnabled, ownerPhase, "BTC", "auto");
+          const sibling = makeStrat("strat-spread", "spread", siblingEnabled, siblingPhase, "BTC", "manual");
+          const pair: StrategyPairView = {
+            id: "pair-1",
+            legA: { accountId: "acc-a", exchangeId: "hyperliquid", symbol: "" },
+            legB: { accountId: "acc-b", exchangeId: "entropy", symbol: "" },
+            masterEnabled: true,
+            createdAt: 1,
+            leaseOwnerStrategyId: owner.id,
+            leaseOwnerKind: owner.kind,
+            leaseSymbol: "BTC",
+            strategies: ownerFirst ? [owner, sibling] : [sibling, owner],
+          };
+          const map = buildStrategyByLegMap([pair]);
+          expect(map.get("acc-a:btc")?.id).toBe(owner.id);
+          expect(map.get("acc-b:btc")?.id).toBe(owner.id);
+        },
+      ),
+    );
   });
 });

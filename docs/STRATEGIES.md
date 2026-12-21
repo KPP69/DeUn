@@ -103,3 +103,9 @@
 | `makerTimeoutSec` / `orderSlippageBps` | `120` / `10` | Maker 超时 (秒) 与吃单滑点上限 (bps) |
 | `tpBufferBps` / `takeProfitMinUsd` | `1.0` / `0` | 浮盈止盈缓冲 (bps) 与止盈最低净赚 (USD，0 关闭) |
 | `protectOrders` | `true` | 持仓期间维持交易所侧保护性 TP/SL 委托 |
+
+## 七、AB 腿多策略互斥与只读降级（`src-tauri/src/strategy/arbiter.rs`）
+
+- **入口硬门禁**：`src-tauri/src/strategy/spread/mod.rs`、`src-tauri/src/strategy/spread/auto_pool.rs` 与 `src-tauri/src/strategy/rotation/exec.rs` 在执行 `prewarm_leverage`、孤儿复核或开平仓前均通过 `pair_leases.check_access` 校验；遇 `BlockedBySibling` 时仅允许只读盘口/溢价采样，严禁发单、改杠杆或撤同组兄弟策略保护单。
+- **阻塞期择时防漂移**：`rotation` 在 `Idle` 阶段被同组 `spread` 持仓阻塞时保持盘口预热并清空 `wait_started_ms`，防止释放后误触发 `TimeoutExecute`。
+- **停用护仓与手动平仓守卫**：`src-tauri/src/strategy/runtime/mod.rs` 在冷启动 `hydrate_leases_on_startup` 回填 `active_symbol`、`rotation_state` 与 `open_rounds` 持仓租约，并在主循环每 5s 通过 `reconcile_disabled_lease_holders` 仅在双腿健康确认空仓后核销已停用策略租约；`close_strategy_positions_with_context` 严禁平仓或撤单同组兄弟策略持有的租约仓位。

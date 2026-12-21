@@ -577,4 +577,41 @@ describe("Frontend repo-wide static & design gates", () => {
     }
     expect(hits, `found forbidden eslint-disable suppressions: ${hits.join(", ")}`).toEqual([]);
   });
+
+  it("static_no_raw_tofixed_in_signal_views_gate: PairSignalPanel, RotationSignalView, and AnalyzePanel never call raw .toFixed( or .toPrecision(", () => {
+    const srcRoot: string = fileURLToPath(new URL("../", import.meta.url));
+    const files = [
+      "components/strategy/PairSignalPanel.tsx",
+      "components/strategy/rotation/RotationSignalView.tsx",
+      "components/strategy/AnalyzePanel.tsx",
+    ];
+    for (const rel of files) {
+      const text: string = readFileSync(join(srcRoot, rel), "utf8");
+      expect(text, `raw .toFixed( forbidden in ${rel}`).not.toMatch(/\.toFixed\(/);
+      expect(text, `raw .toPrecision( forbidden in ${rel}`).not.toMatch(/\.toPrecision\(/);
+    }
+  });
+
+  it("static_trading_data_uses_pair_leases_gate: useTradingData uses listStrategyPairs and buildStrategyByLegMap", () => {
+    const srcRoot: string = fileURLToPath(new URL("../", import.meta.url));
+    const text: string = readFileSync(join(srcRoot, "hooks/useTradingData.ts"), "utf8");
+    expect(text).toContain("api.listStrategyPairs()");
+    expect(text).toContain("buildStrategyByLegMap(");
+    expect(text).not.toContain("api.listStrategies()");
+  });
+
+  it("static_strategy_page_lazy_chunks_gate: StrategyPage lazy-loads heavy subviews", () => {
+    const srcRoot: string = fileURLToPath(new URL("../", import.meta.url));
+    const text: string = readFileSync(join(srcRoot, "pages/StrategyPage.tsx"), "utf8");
+    for (const sym of [
+      "PairSignalPanel",
+      "SpreadStrategyEditor",
+      "RotationStrategyEditor",
+      "NewPairModal",
+    ]) {
+      expect(text, `${sym} must be lazy-loaded in StrategyPage.tsx`).toMatch(
+        new RegExp(`const\\s+${sym}\\s*=\\s*lazy\\(`),
+      );
+    }
+  });
 });

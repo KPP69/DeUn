@@ -4,9 +4,9 @@
 
 | 维度 | 目标 / 预算 | 验证来源 |
 | --- | --- | --- |
-| 前端单测 | 0 失败、单次 ≤ 30s（当前 `136` tests） | `npm test` |
-| 前端体积 | 主 JS gzip ≤ 120 kB（当前 `82.24 kB`）· CSS ≤ 12 kB（`6.97 kB`） | `scripts/check-bundle-budget.mjs` |
-| 后端检查 | 0 失败、0 跳过（`1,023` tests）、Clippy 0 warning | `cargo test` / `cargo clippy` |
+| 前端单测 | 0 失败、单次 ≤ 30s（当前 `141` tests） | `npm test` |
+| 前端体积 | 主 JS gzip ≤ 120 kB（当前 `82.81 kB`）· CSS ≤ 12 kB（`7.31 kB`） | `scripts/check-bundle-budget.mjs` |
+| 后端检查 | 0 失败、0 跳过（`1,065` tests）、Clippy 0 warning | `cargo test` / `cargo clippy` |
 | SQLite 并发写 | 0 丢写、0 原子回滚失败 | `writer_tx_tests` |
 
 ## 二、可复现验证命令
@@ -40,3 +40,12 @@ cargo bench --locked --manifest-path src-tauri/Cargo.toml --bench hot_paths
 ## 四、文档消融结论
 
 2026-12-17（`c594000`）3×3 盲评结论：禁止全量预载全部文档（`Full` 均分 `8.83` vs `Domain` `9.33` / `Minimal` `9.00`）；IPC、UI 纪律与安全红线由 `src-tauri/tests/gates.rs` 与 `src/__tests__/gates.test.ts` 守门，仅写/对账/交易所任务按需查阅 `docs/STRATEGIES.md` 或 `docs/VENUES.md`。
+
+## 五、`a3d7ed8` 多策略重构实测基线（Release）
+
+| 指标 / 基准项 | 重构前 | 重构后 | 提升 / 结果 |
+| --- | --- | --- | --- |
+| `StrategyPage-*.js` 首屏包体 | `99.88 kB` | `35.34 kB` | `-64.6%`（gzip `11.46 kB`） |
+| `pairs_master_enabled_cache_vs_sqlite` | `2.504 us` | `0.153 us` | `16.32x`（热路径 0 SQLite） |
+| `spread_auto_pool_blocked_by_sibling_shortcircuit` | `6.370 us` | `0.130 us` | `48.99x`（0 目录重排） |
+| `rotation_exec_get_live_and_open_orders` | `184.703 us` | `3.847 us` | `48.01x` |

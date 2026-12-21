@@ -1,3 +1,4 @@
+import fc from "fast-check";
 import { describe, expect, it } from "vitest";
 import { phaseMeta } from "../strategy/StrategyList";
 
@@ -7,10 +8,32 @@ describe("StrategyList phaseMeta status stratification", () => {
     statusPhase: "idle",
     lastError: null as string | null,
     statusNote: null as string | null,
+    activeSymbol: null as string | null,
   };
 
-  it("maps disabled strategy to neutral 已停用 regardless of phase", () => {
-    expect(phaseMeta({ ...base, enabled: false, statusPhase: "paused", lastError: "err" })).toEqual({
+  it("never masks critical phases or lastError when disabled or master off (P1-7)", () => {
+    expect(
+      phaseMeta({ ...base, enabled: false, statusPhase: "paused", lastError: "err" }, false),
+    ).toEqual({
+      label: "暂停保护",
+      tone: "warn",
+      sub: "err",
+    });
+    expect(
+      phaseMeta({ ...base, enabled: false, statusPhase: "rescuing", statusNote: "补平中" }, false),
+    ).toEqual({
+      label: "补平中",
+      tone: "warn",
+      sub: "补平中",
+    });
+    expect(
+      phaseMeta({ ...base, enabled: false, statusPhase: "idle", lastError: "API 异常" }, false),
+    ).toEqual({
+      label: "异常",
+      tone: "down",
+      sub: "API 异常",
+    });
+    expect(phaseMeta({ ...base, enabled: false, statusPhase: "idle" }, true)).toEqual({
       label: "已停用",
       tone: "neutral",
       sub: null,
@@ -74,5 +97,46 @@ describe("StrategyList phaseMeta status stratification", () => {
       tone: "info",
       sub: null,
     });
+  });
+
+  it("prop: critical states are never masked by !masterEnabled or !enabled, and disabled/master-off holdings show guard warning", () => {
+    fc.assert(
+      fc.property(
+        fc.boolean(),
+        fc.boolean(),
+        fc.boolean(),
+        fc.constantFrom("idle", "monitoring", "recording", "holding", "trading", "rescuing", "reconciling", "paused"),
+        fc.option(fc.string({ minLength: 1, maxLength: 20 }), { nil: null }),
+        fc.option(fc.constantFrom("BTC", "ETH", "SOL"), { nil: null }),
+        (enabled, masterEnabled, hasLease, statusPhase, lastError, activeSymbol) => {
+          const res = phaseMeta(
+            { enabled, statusPhase, lastError, statusNote: null, activeSymbol },
+            masterEnabled,
+            hasLease,
+          );
+          if (statusPhase === "rescuing") {
+            expect(res.label).toBe("补平中");
+            expect(res.tone).toBe("warn");
+          } else if (statusPhase === "reconciling") {
+            expect(res.label).toBe("对账中");
+            expect(res.tone).toBe("warn");
+          } else if (statusPhase === "paused") {
+            expect(res.label).toBe("暂停保护");
+            expect(res.tone).toBe("warn");
+          } else if (lastError) {
+            expect(res.label).toBe("异常");
+            expect(res.tone).toBe("down");
+          } else if (hasLease || statusPhase === "holding" || statusPhase === "trading" || activeSymbol) {
+            if (!masterEnabled) {
+              expect(res.label).toBe("总关·护仓");
+              expect(res.tone).toBe("warn");
+            } else if (!enabled) {
+              expect(res.label).toBe("停用·护仓");
+              expect(res.tone).toBe("warn");
+            }
+          }
+        },
+      ),
+    );
   });
 });

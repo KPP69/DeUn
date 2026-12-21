@@ -4,7 +4,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useInvoke } from "./useInvoke";
 import { useVenueSchemas } from "./useVenueSchemas";
 import { api } from "../lib/tauri";
-import type { AccountLive, AccountView, OrderBook, OrderInfo, StrategyRecord, StrategyView, TradeInfo } from "../lib/types";
+import type { AccountLive, AccountView, OrderBook, OrderInfo, StrategyRecord, StrategyPairView, StrategyView, TradeInfo } from "../lib/types";
 import { useAccountStore } from "../store/useAccountStore";
 import {
   isTerminalOrderStatus,
@@ -419,6 +419,61 @@ export function shouldApplyRestFills(
   return pollStartedAt >= lastWsFillTriggerAt;
 }
 
+const CRITICAL_OR_HOLDING_PHASES = new Set([
+  "holding",
+  "rescuing",
+  "reconciling",
+  "paused",
+  "trading",
+]);
+
+function legOwnershipPriority(v: StrategyView, pair: StrategyPairView): number {
+  if (pair.leaseOwnerStrategyId && pair.leaseOwnerStrategyId === v.id) return 4;
+  if (v.statusPhase && CRITICAL_OR_HOLDING_PHASES.has(v.statusPhase)) return 3;
+  if (v.enabled) return 2;
+  return 1;
+}
+
+/**
+ * Build an O(1) `${accountId}:${symbol.toLowerCase()} -> StrategyView` map
+ * from AB-leg pair views with 4-tier ownership priority:
+ * 4: active lease owner > 3: holding/rescuing/reconciling/paused/trading > 2: enabled > 1: disabled.
+ */
+export function buildStrategyByLegMap(pairs: readonly StrategyPairView[]): Map<string, StrategyView> {
+  const map = new Map<string, { v: StrategyView; prio: number; leaseMatch: boolean }>();
+  const put = (key: string, v: StrategyView, prio: number, leaseMatch: boolean) => {
+    const existing = map.get(key);
+    if (
+      !existing ||
+      prio > existing.prio ||
+      (prio === existing.prio && leaseMatch && !existing.leaseMatch)
+    ) {
+      map.set(key, { v, prio, leaseMatch });
+    }
+  };
+  for (const pair of pairs) {
+    const leaseSym = pair.leaseSymbol?.toLowerCase() ?? null;
+    for (const v of pair.strategies) {
+      const isLeaseOwner = Boolean(pair.leaseOwnerStrategyId && pair.leaseOwnerStrategyId === v.id);
+      if (v.mode === "auto" && !v.activeSymbol && !isLeaseOwner) continue;
+      const prio = legOwnershipPriority(v, pair);
+      const symA = v.legA.symbol || (isLeaseOwner ? pair.leaseSymbol ?? "" : "");
+      const symB = v.legB.symbol || (isLeaseOwner ? pair.leaseSymbol ?? "" : "");
+      if (v.legA.accountId && symA) {
+        const k = `${v.legA.accountId}:${symA.toLowerCase()}`;
+        put(k, v, prio, Boolean(leaseSym && symA.toLowerCase() === leaseSym));
+      }
+      if (v.legB.accountId && symB) {
+        const k = `${v.legB.accountId}:${symB.toLowerCase()}`;
+        put(k, v, prio, Boolean(leaseSym && symB.toLowerCase() === leaseSym));
+      }
+    }
+  }
+  const out = new Map<string, StrategyView>();
+  for (const [k, entry] of map) out.set(k, entry.v);
+  return out;
+}
+
 export function useTradingData() {
   const live = useLiveStore((s) => s.live);
   const orderUpdateSeq = useLiveStore((s) => s.orderUpdateSeq);
@@ -624,11 +679,11 @@ export function useTradingData() {
   const [manualRefreshing, setManualRefreshing] = useState(false);
   // Strategy instances (F4.1 + P12): O(1) lookup map prioritizing enabled
   // strategies and preserving a stable `strategyFor` reference for memoized children.
-  const strategies = useInvoke(() => api.listStrategies(), []);
+  const strategyPairs = useInvoke(() => api.listStrategyPairs(), []);
   const refreshAll = useCallback(() => {
     lists.refresh();
-    strategies.refresh();
-  }, [lists.refresh, strategies.refresh]);
+    strategyPairs.refresh();
+  }, [lists.refresh, strategyPairs.refresh]);
 
   const manualSeenLoadingRef = useRef(false);
   const refreshManual = useCallback(() => {
@@ -638,7 +693,7 @@ export function useTradingData() {
   }, [refreshAll]);
   useEffect(() => {
     if (!manualRefreshing) return;
-    if (lists.loading || strategies.loading) {
+    if (lists.loading || strategyPairs.loading) {
       manualSeenLoadingRef.current = true;
       return;
     }
@@ -646,26 +701,12 @@ export function useTradingData() {
       manualSeenLoadingRef.current = false;
       setManualRefreshing(false);
     }
-  }, [manualRefreshing, lists.loading, strategies.loading]);
+  }, [manualRefreshing, lists.loading, strategyPairs.loading]);
 
-  const strategyByLeg = useMemo(() => {
-    const map = new Map<string, StrategyView>();
-    const list = strategies.data ?? [];
-    // Insert disabled first, enabled second so enabled strategies take precedence.
-    for (const pass of [false, true]) {
-      for (const v of list) {
-        if (Boolean(v.enabled) !== pass) continue;
-        if (v.mode === "auto" && !v.activeSymbol) continue;
-        if (v.legA.accountId && v.legA.symbol) {
-          map.set(`${v.legA.accountId}:${v.legA.symbol.toLowerCase()}`, v);
-        }
-        if (v.legB.accountId && v.legB.symbol) {
-          map.set(`${v.legB.accountId}:${v.legB.symbol.toLowerCase()}`, v);
-        }
-      }
-    }
-    return map;
-  }, [strategies.data]);
+  const strategyByLeg = useMemo(
+    () => buildStrategyByLegMap(strategyPairs.data ?? []),
+    [strategyPairs.data],
+  );
   const strategyFor = useCallback(
     (accountId: string, symbol: string): StrategyView | null =>
       strategyByLeg.get(`${accountId}:${symbol.toLowerCase()}`) ?? null,
@@ -673,7 +714,7 @@ export function useTradingData() {
   );
 
   const refreshLists = lists.refresh;
-  const refreshStrategies = strategies.refresh;
+  const refreshStrategies = strategyPairs.refresh;
   useEffect(() => {
     const t = setInterval(() => {
       refreshLists();

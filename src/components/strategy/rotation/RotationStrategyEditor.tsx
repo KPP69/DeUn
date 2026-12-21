@@ -1,6 +1,5 @@
 import { useMemo, useState } from "react";
 import { Badge, Button, SelectDropdown } from "../../ui";
-import { fmtUsd } from "../../../lib/format";
 import { displaySymbol } from "../../../lib/symbol";
 import { DEFAULT_ROTATION_PARAMS } from "../../../lib/types";
 import type {
@@ -14,6 +13,7 @@ import type {
 } from "../../../lib/types";
 import { useLiveStore } from "../../../store/useLiveStore";
 import { useStrategyUiStore } from "../../../store/useStrategyUiStore";
+import { PairLegSummaryStrip } from "../PairLegSummaryStrip";
 import {
   EditorActionBar,
   EditorField,
@@ -33,13 +33,6 @@ const MAKER_LEG_OPTIONS: { value: MakerLegMode; label: string }[] = [
   { value: "BothMaker", label: "双腿 Maker（条件）" },
   { value: "None", label: "双腿吃单 IOC" },
 ];
-
-function fmtFeePair(makerPct?: number, takerPct?: number): string {
-  if (makerPct == null || takerPct == null) return "—";
-  const m = (makerPct * 100).toFixed(1).replace(/\.0$/, "");
-  const t = (takerPct * 100).toFixed(1).replace(/\.0$/, "");
-  return `${m}/${t} bps`;
-}
 
 type RotationStrategyEditorProps = {
   instance: StrategyView | null;
@@ -70,7 +63,6 @@ export default function RotationStrategyEditor({
   saveRotation,
   saving,
 }: RotationStrategyEditorProps) {
-  const live = useLiveStore((s) => s.live);
   const editingId = useStrategyUiStore((x) => x.editingId);
   const rotDraft = useStrategyUiStore((x) => x.rotationDraft);
   const initialSnap = useStrategyUiStore((x) => x.initialRotationSnap);
@@ -138,8 +130,8 @@ export default function RotationStrategyEditor({
   );
   const accountAObj = accounts.find((a) => a.id === rotDraft.accA) ?? null;
   const accountBObj = accounts.find((a) => a.id === rotDraft.accB) ?? null;
-  const availA = rotDraft.accA ? live[rotDraft.accA]?.availableUsd : undefined;
-  const availB = rotDraft.accB ? live[rotDraft.accB]?.availableUsd : undefined;
+  const availA = useLiveStore((s) => (rotDraft.accA ? s.live[rotDraft.accA]?.availableUsd ?? null : null));
+  const availB = useLiveStore((s) => (rotDraft.accB ? s.live[rotDraft.accB]?.availableUsd ?? null : null));
   const PRE_OPEN_MARGIN_BUFFER = 1.05;
   const parsedMargin = Number(rotDraft.params.marginPerLegUsd);
   const marginUsd = Number.isFinite(parsedMargin) && parsedMargin > 0 ? parsedMargin : null;
@@ -210,50 +202,17 @@ export default function RotationStrategyEditor({
 
       <div ref={formBodyRef} className="flex-1 min-h-0 overflow-y-auto p-4 space-y-3">
         {isPairScoped ? (
-          <div className={`${SECTION_CARD_CLS} grid grid-cols-1 gap-3 sm:grid-cols-2`}>
-            <div className="flex items-center justify-between gap-3 text-xs min-w-0">
-              <div className="truncate">
-                <span className="text-ds-text-3 mr-1.5">A 腿</span>
-                <span className="font-semibold text-ds-text-1">{exAName}</span>
-                <span className="text-ds-text-2 ml-1.5">
-                  {accountAObj?.label ?? rotDraft.accA}
-                </span>
-              </div>
-              <div className="num flex items-center gap-2.5 shrink-0 text-ds-text-3">
-                <span
-                  className={
-                    availA != null && requiredMarginUsd != null && availA < requiredMarginUsd
-                      ? "text-ds-warn font-medium"
-                      : "text-ds-text-1"
-                  }
-                >
-                  {availA != null ? fmtUsd(availA) : "—"}
-                </span>
-                <span>{fmtFeePair(accountAObj?.makerFeePct, accountAObj?.takerFeePct)}</span>
-              </div>
-            </div>
-            <div className="flex items-center justify-between gap-3 text-xs min-w-0 sm:border-l sm:border-ds-line/70 sm:pl-3">
-              <div className="truncate">
-                <span className="text-ds-text-3 mr-1.5">B 腿</span>
-                <span className="font-semibold text-ds-text-1">{exBName}</span>
-                <span className="text-ds-text-2 ml-1.5">
-                  {accountBObj?.label ?? rotDraft.accB}
-                </span>
-              </div>
-              <div className="num flex items-center gap-2.5 shrink-0 text-ds-text-3">
-                <span
-                  className={
-                    availB != null && requiredMarginUsd != null && availB < requiredMarginUsd
-                      ? "text-ds-warn font-medium"
-                      : "text-ds-text-1"
-                  }
-                >
-                  {availB != null ? fmtUsd(availB) : "—"}
-                </span>
-                <span>{fmtFeePair(accountBObj?.makerFeePct, accountBObj?.takerFeePct)}</span>
-              </div>
-            </div>
-          </div>
+          <PairLegSummaryStrip
+            exAName={exAName}
+            exBName={exBName}
+            accAId={rotDraft.accA}
+            accBId={rotDraft.accB}
+            accountA={accountAObj}
+            accountB={accountBObj}
+            availA={availA}
+            availB={availB}
+            requiredMarginUsd={requiredMarginUsd}
+          />
         ) : (
           <div className="grid grid-cols-1 gap-3 lg:grid-cols-2">
             <LegPairCard

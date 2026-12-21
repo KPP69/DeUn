@@ -1,10 +1,11 @@
 import { useEffect, useMemo, useState } from "react";
 import { Badge, Button, SegmentedControl, SelectDropdown } from "../../ui";
-import { fmtBps, fmtUsd } from "../../../lib/format";
+import { fmtBps } from "../../../lib/format";
 import { displaySymbol } from "../../../lib/symbol";
 import type { SpreadParams } from "../../../lib/types";
 import { useLiveStore } from "../../../store/useLiveStore";
 import { useStrategyUiStore } from "../../../store/useStrategyUiStore";
+import { PairLegSummaryStrip } from "../PairLegSummaryStrip";
 import {
   EditorActionBar,
   EditorField,
@@ -17,13 +18,6 @@ import {
   useStrategyEditorGuards,
   type StrategyEditorProps,
 } from "../shared/EditorPrimitives";
-
-function fmtFeePair(makerPct?: number, takerPct?: number): string {
-  if (makerPct == null || takerPct == null) return "—";
-  const m = (makerPct * 100).toFixed(1).replace(/\.0$/, "");
-  const t = (takerPct * 100).toFixed(1).replace(/\.0$/, "");
-  return `${m}/${t} bps`;
-}
 
 /**
  * Independent editor for the mean-reversion spread (`spread`) strategy:
@@ -49,7 +43,6 @@ export default function SpreadStrategyEditor({
   save,
   saving,
 }: StrategyEditorProps) {
-  const live = useLiveStore((s) => s.live);
   const editingId = useStrategyUiStore((s) => s.editingId);
   const draft = useStrategyUiStore((s) => s.draft);
   const initialDraftSnap = useStrategyUiStore((s) => s.initialDraftSnap);
@@ -157,8 +150,8 @@ export default function SpreadStrategyEditor({
   );
   const accountAObj = accounts.find((a) => a.id === draft.accA) ?? null;
   const accountBObj = accounts.find((a) => a.id === draft.accB) ?? null;
-  const availA = draft.accA ? live[draft.accA]?.availableUsd : undefined;
-  const availB = draft.accB ? live[draft.accB]?.availableUsd : undefined;
+  const availA = useLiveStore((s) => (draft.accA ? s.live[draft.accA]?.availableUsd ?? null : null));
+  const availB = useLiveStore((s) => (draft.accB ? s.live[draft.accB]?.availableUsd ?? null : null));
   const parsedMargin = Number(draft.params.marginPerLegUsd);
   const marginUsd = Number.isFinite(parsedMargin) && parsedMargin > 0 ? parsedMargin : null;
 
@@ -202,56 +195,19 @@ export default function SpreadStrategyEditor({
 
       <div ref={formBodyRef} className="flex-1 min-h-0 overflow-y-auto p-4 space-y-3">
         {isPairScoped ? (
-          <div className={`${SECTION_CARD_CLS} grid grid-cols-1 gap-3 sm:grid-cols-2`}>
-            <div className="flex items-center justify-between gap-3 text-xs min-w-0">
-              <div className="truncate">
-                <span className="text-ds-text-3 mr-1.5">A 腿</span>
-                <span className="font-semibold text-ds-text-1">{exAName}</span>
-                <span className="text-ds-text-2 ml-1.5">
-                  {accountAObj?.label ?? draft.accA}
-                </span>
-              </div>
-              <div className="num flex items-center gap-2.5 shrink-0 text-ds-text-3">
-                <span
-                  className={
-                    availA != null && marginUsd != null && availA < marginUsd
-                      ? "text-ds-warn font-medium"
-                      : "text-ds-text-1"
-                  }
-                >
-                  {availA != null ? fmtUsd(availA) : "—"}
-                </span>
-                <span>{fmtFeePair(accountAObj?.makerFeePct, accountAObj?.takerFeePct)}</span>
-                {selectedRank?.maxLeverageA != null && (
-                  <span className="text-ds-text-2">上限 {selectedRank.maxLeverageA}x</span>
-                )}
-              </div>
-            </div>
-            <div className="flex items-center justify-between gap-3 text-xs min-w-0 sm:border-l sm:border-ds-line/70 sm:pl-3">
-              <div className="truncate">
-                <span className="text-ds-text-3 mr-1.5">B 腿</span>
-                <span className="font-semibold text-ds-text-1">{exBName}</span>
-                <span className="text-ds-text-2 ml-1.5">
-                  {accountBObj?.label ?? draft.accB}
-                </span>
-              </div>
-              <div className="num flex items-center gap-2.5 shrink-0 text-ds-text-3">
-                <span
-                  className={
-                    availB != null && marginUsd != null && availB < marginUsd
-                      ? "text-ds-warn font-medium"
-                      : "text-ds-text-1"
-                  }
-                >
-                  {availB != null ? fmtUsd(availB) : "—"}
-                </span>
-                <span>{fmtFeePair(accountBObj?.makerFeePct, accountBObj?.takerFeePct)}</span>
-                {selectedRank?.maxLeverageB != null && (
-                  <span className="text-ds-text-2">上限 {selectedRank.maxLeverageB}x</span>
-                )}
-              </div>
-            </div>
-          </div>
+          <PairLegSummaryStrip
+            exAName={exAName}
+            exBName={exBName}
+            accAId={draft.accA}
+            accBId={draft.accB}
+            accountA={accountAObj}
+            accountB={accountBObj}
+            availA={availA}
+            availB={availB}
+            requiredMarginUsd={marginUsd}
+            maxLeverageA={selectedRank?.maxLeverageA}
+            maxLeverageB={selectedRank?.maxLeverageB}
+          />
         ) : (
           <div className="grid grid-cols-1 gap-3 lg:grid-cols-2">
             <LegPairCard

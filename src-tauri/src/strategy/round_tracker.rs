@@ -58,12 +58,17 @@ pub(crate) struct SettledManualClose {
 }
 
 impl OpenRound {
-    fn rem_qty_a(&self) -> f64 {
+    pub(crate) fn rem_qty_a(&self) -> f64 {
         self.qty_a.unwrap_or(self.qty).max(0.0)
     }
 
-    fn rem_qty_b(&self) -> f64 {
+    pub(crate) fn rem_qty_b(&self) -> f64 {
         self.qty_b.unwrap_or(self.qty).max(0.0)
+    }
+
+    /// True if either leg still tracks an unclosed quantity above dust epsilon.
+    pub fn has_remaining_qty(&self) -> bool {
+        self.rem_qty_a() > 1e-12 || self.rem_qty_b() > 1e-12
     }
 
     /// Settle remaining open leg(s) of this round on manual close, keeping all

@@ -1,17 +1,26 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { Badge, Button, ConfirmDialog, RefreshButton, UnstyledButton } from "../components/ui";
-import AnalyzePanel from "../components/strategy/AnalyzePanel";
-import NewPairModal from "../components/strategy/NewPairModal";
-import PairSignalPanel from "../components/strategy/PairSignalPanel";
-import SpreadStrategyEditor from "../components/strategy/spread/SpreadStrategyEditor";
-import RotationStrategyEditor from "../components/strategy/rotation/RotationStrategyEditor";
+import PageState from "../components/PageState";
 import StrategyList from "../components/strategy/StrategyList";
 import { useStrategies } from "../hooks/useStrategies";
 import { pushEscape } from "../lib/escapeStack";
-import { displaySymbol } from "../lib/symbol";
 import type { StrategyView } from "../lib/types";
 import { useShellActions } from "../store/useShellActions";
 import { useStrategyUiStore, type SignalTabKey } from "../store/useStrategyUiStore";
+import { toast } from "../store/useToastStore";
+
+const PairSignalPanel = lazy(() =>
+  import("../components/strategy/PairSignalPanel").then((m) => ({ default: m.PairSignalPanel })),
+);
+const SpreadStrategyEditor = lazy(() =>
+  import("../components/strategy/spread/SpreadStrategyEditor"),
+);
+const RotationStrategyEditor = lazy(() =>
+  import("../components/strategy/rotation/RotationStrategyEditor"),
+);
+const NewPairModal = lazy(() =>
+  import("../components/strategy/NewPairModal").then((m) => ({ default: m.NewPairModal })),
+);
 
 const STRATEGY_CARDS = [
   {
@@ -32,7 +41,6 @@ export default function StrategyPage() {
   const activePairId = useStrategyUiStore((x) => x.activePairId);
   const editingId = useStrategyUiStore((x) => x.editingId);
   const editingKind = useStrategyUiStore((x) => x.editingKind);
-  const analyzeTarget = useStrategyUiStore((x) => x.analyzeTarget);
   const pairSignalBundle = useStrategyUiStore((x) => x.pairSignalBundle);
   const analyzeTab = useStrategyUiStore((x) => x.analyzeTab);
   const analyzeFocusSymbol = useStrategyUiStore((x) => x.analyzeFocusSymbol);
@@ -42,14 +50,21 @@ export default function StrategyPage() {
   const openNewRotation = useStrategyUiStore((x) => x.openNewRotation);
   const openNewForPair = useStrategyUiStore((x) => x.openNewForPair);
   const openEdit = useStrategyUiStore((x) => x.openEdit);
-  const openAnalyze = useStrategyUiStore((x) => x.openAnalyze);
   const openPairAnalyze = useStrategyUiStore((x) => x.openPairAnalyze);
+  const refreshPairBundle = useStrategyUiStore((x) => x.refreshPairBundle);
   const setAnalyzeTab = useStrategyUiStore((x) => x.setAnalyzeTab);
-  const backToList = useStrategyUiStore((x) => x.backToList);
+  const storeBackToList = useStrategyUiStore((x) => x.backToList);
 
   const [newPairOpen, setNewPairOpen] = useState(false);
   const [confirmDisableAll, setConfirmDisableAll] = useState(false);
+  const [togglingMaster, setTogglingMaster] = useState(false);
   const editBackRef = useRef<(() => void) | null>(null);
+  const analyzeReqIdRef = useRef(0);
+
+  const backToList = useCallback(() => {
+    analyzeReqIdRef.current += 1;
+    storeBackToList();
+  }, [storeBackToList]);
 
   useEffect(() => {
     if (view !== "pick" && view !== "analyze") return;
@@ -64,66 +79,46 @@ export default function StrategyPage() {
     activePairId != null ? s.pairs.find((p) => p.id === activePairId) ?? null : null;
   const editingInstance =
     editingId != null ? s.instances.find((x) => x.id === editingId) ?? null : null;
-  const analyzeInstance =
-    analyzeTarget != null ? s.instances.find((x) => x.id === analyzeTarget.id) ?? null : null;
+
+  // Guard: if the pair being picked for was deleted in the background, return to list cleanly.
+  useEffect(() => {
+    if (view === "pick" && activePairId != null && s.pairsData != null && !activePair) {
+      toast.error("目标策略组已不存在，已返回列表。");
+      backToList();
+    }
+  }, [view, activePairId, s.pairsData, activePair, backToList]);
 
   const handleAnalyzePair = async (
     pairId: string,
     initialTab: SignalTabKey = "arbiter",
     focusSymbol: string | null = null,
+    isRefresh = false,
   ) => {
+    const reqId = ++analyzeReqIdRef.current;
     const bundle = await s.analyzePair(pairId);
-    if (!bundle) return;
-    openPairAnalyze(pairId, bundle, initialTab, focusSymbol);
+    if (!bundle || reqId !== analyzeReqIdRef.current) return;
+    if (isRefresh) {
+      refreshPairBundle(bundle);
+    } else {
+      openPairAnalyze(pairId, bundle, initialTab, focusSymbol);
+    }
   };
 
   const handleAnalyzeStrategy = async (v: StrategyView) => {
-    // Always jump to the unified Pair Signal Data page on the strategy's native tab.
     const pairId =
       v.pairId ??
       s.pairs.find((p) => p.strategies.some((st) => st.id === v.id))?.id ??
       null;
-    if (pairId) {
-      const targetTab: SignalTabKey = v.kind === "rotation" ? "rotation" : "spread";
-      await handleAnalyzePair(pairId, targetTab);
+    if (!pairId) {
+      toast.error("未找到该策略所属的 AB 策略组，请刷新列表后重试。");
       return;
     }
-    // Legacy standalone fallback
-    const outcome = await s.analyze(v);
-    if (!outcome) return;
-    if (outcome.mode === "rotation") {
-      const exA = s.names[v.legA.exchangeId] ?? v.legA.exchangeId;
-      const exB = s.names[v.legB.exchangeId] ?? v.legB.exchangeId;
-      openAnalyze({
-        mode: "rotation",
-        id: v.id,
-        legs: `${exA} ↔ ${exB}`,
-        report: outcome.report,
-      });
-    } else if (outcome.mode === "auto") {
-      const exA = s.names[v.legA.exchangeId] ?? v.legA.exchangeId;
-      const exB = s.names[v.legB.exchangeId] ?? v.legB.exchangeId;
-      openAnalyze({
-        mode: "auto",
-        id: v.id,
-        legs: `${exA} ↔ ${exB}`,
-        pool: outcome.pool,
-      });
-    } else {
-      const legs = `${displaySymbol(v.legA.symbol)} ↔ ${displaySymbol(v.legB.symbol)}`;
-      openAnalyze({
-        mode: "manual",
-        id: v.id,
-        legs,
-        result: outcome.result,
-      });
-    }
+    const targetTab: SignalTabKey = v.kind === "rotation" ? "rotation" : "spread";
+    await handleAnalyzePair(pairId, targetTab);
   };
 
   const handleAnalyzePairRef = useRef(handleAnalyzePair);
   handleAnalyzePairRef.current = handleAnalyzePair;
-  const handleAnalyzeStrategyRef = useRef(handleAnalyzeStrategy);
-  handleAnalyzeStrategyRef.current = handleAnalyzeStrategy;
 
   const register = useShellActions((x) => x.register);
   const unregister = useShellActions((x) => x.unregister);
@@ -179,7 +174,7 @@ export default function StrategyPage() {
             <Button variant="secondary" size="md" onClick={backToList}>
               返回列表
             </Button>
-            {pairSignalBundle ? (
+            {pairSignalBundle && (
               <Button
                 variant="secondary"
                 size="md"
@@ -188,22 +183,14 @@ export default function StrategyPage() {
                     pairSignalBundle.pair.id,
                     analyzeTab,
                     analyzeFocusSymbol,
+                    true,
                   )
                 }
                 loading={s.analyzingId === pairSignalBundle.pair.id}
               >
                 刷新信号
               </Button>
-            ) : analyzeInstance ? (
-              <Button
-                variant="secondary"
-                size="md"
-                onClick={() => void handleAnalyzeStrategyRef.current(analyzeInstance)}
-                loading={s.analyzingId === analyzeInstance.id}
-              >
-                刷新信号
-              </Button>
-            ) : null}
+            )}
           </>
         ),
       });
@@ -221,7 +208,6 @@ export default function StrategyPage() {
     pairSignalBundle,
     analyzeTab,
     analyzeFocusSymbol,
-    analyzeInstance,
     backToList,
   ]);
 
@@ -247,14 +233,27 @@ export default function StrategyPage() {
               <div className="flex items-center gap-2 shrink-0">
                 <Button
                   size="sm"
+                  disabled={togglingMaster}
+                  loading={togglingMaster}
                   onClick={async () => {
-                    await s.togglePair(masterOffPair.id, true);
-                    s.dismissMasterOffNotice();
+                    if (togglingMaster) return;
+                    setTogglingMaster(true);
+                    try {
+                      await s.togglePair(masterOffPair.id, true);
+                      s.dismissMasterOffNotice();
+                    } finally {
+                      setTogglingMaster(false);
+                    }
                   }}
                 >
-                  立即开启总闸
+                  {togglingMaster ? "开启中…" : "立即开启总闸"}
                 </Button>
-                <Button size="sm" variant="secondary" onClick={s.dismissMasterOffNotice}>
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  disabled={togglingMaster}
+                  onClick={s.dismissMasterOffNotice}
+                >
                   稍后
                 </Button>
               </div>
@@ -274,12 +273,17 @@ export default function StrategyPage() {
             onToggle={(v, next) => s.toggle(v, next)}
             onTogglePair={(pairId, enabled) => s.togglePair(pairId, enabled)}
             onDelete={(v) => s.remove(v)}
-            onDeletePair={(pairId) => s.deletePair(pairId)}
+            onDeletePair={async (pairId) => {
+              analyzeReqIdRef.current += 1;
+              await s.deletePair(pairId);
+            }}
             onAddStrategy={(pair) => {
+              analyzeReqIdRef.current += 1;
               s.resetSymbols();
               openPickForPair(pair.id);
             }}
             onEdit={(v) => {
+              analyzeReqIdRef.current += 1;
               s.resetSymbols();
               openEdit(v);
             }}
@@ -343,73 +347,79 @@ export default function StrategyPage() {
       )}
 
       {view === "edit" && editingKind === "rotation" && (
-        <RotationStrategyEditor
-          instance={editingInstance}
-          instances={s.instances}
-          onSaved={backToList}
-          onCancel={backToList}
-          registerBack={registerEditBack}
-          onAnalyze={(v) => void handleAnalyzeStrategy(v)}
-          analyzing={
-            editingInstance != null &&
-            (s.analyzingId === editingInstance.id ||
-              (editingInstance.pairId != null && s.analyzingId === editingInstance.pairId))
-          }
-          tradable={s.tradable}
-          names={s.names}
-          accounts={s.accounts}
-          saveRotation={s.saveRotation}
-          saving={s.saving}
-        />
+        <Suspense fallback={<PageState loading loadingText="加载策略编辑器…" />}>
+          <RotationStrategyEditor
+            instance={editingInstance}
+            instances={s.instances}
+            onSaved={backToList}
+            onCancel={backToList}
+            registerBack={registerEditBack}
+            onAnalyze={(v) => void handleAnalyzeStrategy(v)}
+            analyzing={
+              editingInstance != null &&
+              (s.analyzingId === editingInstance.id ||
+                (editingInstance.pairId != null && s.analyzingId === editingInstance.pairId))
+            }
+            tradable={s.tradable}
+            names={s.names}
+            accounts={s.accounts}
+            saveRotation={s.saveRotation}
+            saving={s.saving}
+          />
+        </Suspense>
       )}
 
       {view === "edit" && editingKind === "spread" && (
-        <SpreadStrategyEditor
-          instance={editingInstance}
-          instances={s.instances}
-          onSaved={backToList}
-          onCancel={backToList}
-          registerBack={registerEditBack}
-          onAnalyze={(v) => void handleAnalyzeStrategy(v)}
-          analyzing={
-            editingInstance != null &&
-            (s.analyzingId === editingInstance.id ||
-              (editingInstance.pairId != null && s.analyzingId === editingInstance.pairId))
-          }
-          tradable={s.tradable}
-          names={s.names}
-          accounts={s.accounts}
-          rankedSymbols={s.rankedSymbols}
-          symbolsLoading={s.symbolsLoading}
-          loadRankedSymbols={s.loadRankedSymbols}
-          save={s.save}
-          saving={s.saving}
-        />
+        <Suspense fallback={<PageState loading loadingText="加载策略编辑器…" />}>
+          <SpreadStrategyEditor
+            instance={editingInstance}
+            instances={s.instances}
+            onSaved={backToList}
+            onCancel={backToList}
+            registerBack={registerEditBack}
+            onAnalyze={(v) => void handleAnalyzeStrategy(v)}
+            analyzing={
+              editingInstance != null &&
+              (s.analyzingId === editingInstance.id ||
+                (editingInstance.pairId != null && s.analyzingId === editingInstance.pairId))
+            }
+            tradable={s.tradable}
+            names={s.names}
+            accounts={s.accounts}
+            rankedSymbols={s.rankedSymbols}
+            symbolsLoading={s.symbolsLoading}
+            loadRankedSymbols={s.loadRankedSymbols}
+            save={s.save}
+            saving={s.saving}
+          />
+        </Suspense>
       )}
 
       {view === "analyze" && pairSignalBundle && (
-        <PairSignalPanel
-          bundle={pairSignalBundle}
-          activeTab={analyzeTab}
-          focusSymbol={analyzeFocusSymbol}
-          onTabChange={setAnalyzeTab}
-          names={s.names}
-        />
+        <Suspense fallback={<PageState loading loadingText="加载信号数据…" />}>
+          <PairSignalPanel
+            bundle={pairSignalBundle}
+            activeTab={analyzeTab}
+            focusSymbol={analyzeFocusSymbol}
+            onTabChange={setAnalyzeTab}
+            names={s.names}
+          />
+        </Suspense>
       )}
 
-      {view === "analyze" && !pairSignalBundle && analyzeTarget && (
-        <AnalyzePanel analysis={analyzeTarget} focusSymbol={analyzeFocusSymbol} />
+      {newPairOpen && (
+        <Suspense fallback={null}>
+          <NewPairModal
+            open={newPairOpen}
+            onClose={() => setNewPairOpen(false)}
+            onConfirm={s.createPair}
+            saving={s.creatingPair}
+            tradable={s.tradable}
+            accounts={s.accounts}
+            existingPairs={s.pairs}
+          />
+        </Suspense>
       )}
-
-      <NewPairModal
-        open={newPairOpen}
-        onClose={() => setNewPairOpen(false)}
-        onConfirm={s.createPair}
-        saving={s.creatingPair}
-        tradable={s.tradable}
-        accounts={s.accounts}
-        existingPairs={s.pairs}
-      />
 
       <ConfirmDialog
         open={confirmDisableAll}

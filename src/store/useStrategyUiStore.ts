@@ -173,6 +173,7 @@ type S = {
     initialTab?: SignalTabKey,
     focusSymbol?: string | null,
   ) => void;
+  refreshPairBundle: (bundle: PairSignalBundle) => void;
   setAnalyzeTab: (tab: SignalTabKey, focusSymbol?: string | null) => void;
   backToList: () => void;
   patchDraft: (partial: Partial<StrategyDraft>) => void;
@@ -290,14 +291,17 @@ export const useStrategyUiStore = create<S>((set) => ({
       analyzeTab: initialTab,
       analyzeFocusSymbol: focusSymbol,
     }),
+  refreshPairBundle: (bundle) => set({ pairSignalBundle: bundle }),
   setAnalyzeTab: (tab, focusSymbol = null) =>
     set({ analyzeTab: tab, analyzeFocusSymbol: focusSymbol }),
   backToList: () =>
     set({
       view: "list",
+      activePairId: null,
       editingId: null,
       analyzeTarget: null,
       pairSignalBundle: null,
+      analyzeTab: "arbiter",
       analyzeFocusSymbol: null,
     }),
   patchDraft: (partial) => set((s) => ({ draft: { ...s.draft, ...partial } })),

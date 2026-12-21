@@ -138,3 +138,56 @@ export function fmtTime(ms: number | null | undefined): string {
   if (ms == null || !Number.isFinite(ms)) return "—";
   return new Date(ms).toLocaleString("zh-CN", { hour12: false });
 }
+
+/** Fixed-decimal finite number formatter; non-finite/null returns fallback, normalizes -0. */
+export function fmtFixed(
+  v: number | null | undefined,
+  digits = 2,
+  suffix = "",
+  signed = false,
+  fallback = "—",
+): string {
+  if (v == null || !Number.isFinite(v)) return fallback;
+  const threshold = 0.5 * 10 ** -digits;
+  const normalized = Object.is(v, -0) || Math.abs(v) < threshold ? 0 : v;
+  const prefix = signed && normalized > 0 ? "+" : "";
+  return `${prefix}${normalized.toFixed(digits)}${suffix}`;
+}
+
+/** Signed USD amount (`+$12.34` / `-$12.34` / `$0.00`), never outputs `-$0.00` or `NaN`. */
+export function fmtSignedUsd(v: number | null | undefined): string {
+  return fmtUsd(v, true);
+}
+
+/** Significant-digit finite number formatter; non-finite/null returns `—`. */
+export function fmtSig(v: number | null | undefined, sigFigs = 4): string {
+  if (v == null || !Number.isFinite(v)) return "—";
+  const normalized = Object.is(v, -0) ? 0 : v;
+  return normalized.toPrecision(sigFigs);
+}
+
+/** Unified Maker/Taker fee pair string in bps (e.g. `1.5/4.5 bps`); missing returns `—`. */
+export function fmtFeePair(
+  makerPct: number | null | undefined,
+  takerPct: number | null | undefined,
+  wrapParens = false,
+): string {
+  if (
+    makerPct == null ||
+    takerPct == null ||
+    !Number.isFinite(makerPct) ||
+    !Number.isFinite(takerPct)
+  ) {
+    return wrapParens ? "" : "—";
+  }
+  const mVal = makerPct * 100;
+  const tVal = takerPct * 100;
+  if (!Number.isFinite(mVal) || !Number.isFinite(tVal)) {
+    return wrapParens ? "" : "—";
+  }
+  const mNorm = Object.is(mVal, -0) || Math.abs(mVal) < 0.05 ? 0 : mVal;
+  const tNorm = Object.is(tVal, -0) || Math.abs(tVal) < 0.05 ? 0 : tVal;
+  const m = trimZeros(mNorm.toFixed(1));
+  const t = trimZeros(tNorm.toFixed(1));
+  return wrapParens ? `(${m}/${t} bps)` : `${m}/${t} bps`;
+}

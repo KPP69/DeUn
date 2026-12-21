@@ -582,30 +582,77 @@ pub(crate) fn auto_leverage_for_pair(deps: &RunnerDeps, locked: &StrategyInstanc
     }
 }
 
-/// Collect `(account_id, symbol)` pairs currently claimed by other enabled
-/// strategies (both persisted and in-flight Auto leases).
+/// True iff another strategy shares the same canonical AB account pair as `inst`.
+pub(crate) fn pair_has_sibling_strategy(deps: &RunnerDeps, inst: &StrategyInstance) -> bool {
+    let key = super::pairs::canonical_pair_key(&inst.leg_a.account_id, &inst.leg_b.account_id);
+    cached_strategies(&deps.db)
+        .unwrap_or_default()
+        .iter()
+        .any(|s| {
+            s.id != inst.id
+                && super::pairs::canonical_pair_key(&s.leg_a.account_id, &s.leg_b.account_id) == key
+        })
+}
+
+/// Collect `(account_id, symbol)` pairs currently claimed by other strategies
+/// (enabled OR disabled-holding, rotation_state active symbols, in-flight Auto leases,
+/// and active `PairLeaseManager` entries).
 pub(crate) fn claimed_account_symbols(
     deps: &RunnerDeps,
     self_id: &str,
 ) -> HashSet<(String, String)> {
-    let mut claimed: HashSet<(String, String)> = cached_strategies(&deps.db)
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|s| {
-            s.id != self_id && s.enabled && (s.mode != "auto" || s.active_symbol.is_some())
-        })
-        .flat_map(|s| {
-            [
-                (s.leg_a.account_id, s.leg_a.symbol),
-                (s.leg_b.account_id, s.leg_b.symbol),
-            ]
-        })
-        .collect();
+    let mut claimed: HashSet<(String, String)> = HashSet::new();
+    let mut insert_pair = |acc: &str, sym: &str| {
+        if !acc.is_empty() && !sym.is_empty() {
+            claimed.insert((acc.to_string(), sym.to_string()));
+            claimed.insert((acc.to_string(), sym.to_uppercase()));
+        }
+    };
+    let all_strats = cached_strategies(&deps.db).unwrap_or_default();
+    for s in &all_strats {
+        if s.id == self_id {
+            continue;
+        }
+        let has_active = s
+            .active_symbol
+            .as_deref()
+            .is_some_and(|x| !x.trim().is_empty());
+        if has_active || (s.enabled && s.mode != "auto") {
+            insert_pair(&s.leg_a.account_id, &s.leg_a.symbol);
+            insert_pair(&s.leg_b.account_id, &s.leg_b.symbol);
+            if let Some(sym) = s.active_symbol.as_deref().filter(|x| !x.trim().is_empty()) {
+                insert_pair(&s.leg_a.account_id, sym);
+                insert_pair(&s.leg_b.account_id, sym);
+            }
+        }
+        if s.kind == "rotation" {
+            let rot = {
+                let states = crate::core::util::lock_recover(&deps.rotation_cache.states);
+                states.get(&s.id).cloned()
+            }
+            .unwrap_or_else(|| super::rotation::store::load_rotation_state(&deps.db, &s.id));
+            if let Some(sym) = rot.active_symbol.as_deref().filter(|x| !x.trim().is_empty()) {
+                insert_pair(&s.leg_a.account_id, sym);
+                insert_pair(&s.leg_b.account_id, sym);
+            }
+            if let Some(sym) = rot.leg_a_symbol.as_deref().filter(|x| !x.trim().is_empty()) {
+                insert_pair(&s.leg_a.account_id, sym);
+            }
+            if let Some(sym) = rot.leg_b_symbol.as_deref().filter(|x| !x.trim().is_empty()) {
+                insert_pair(&s.leg_b.account_id, sym);
+            }
+        }
+    }
     let leases = crate::core::util::lock_recover(&deps.auto_leases);
     for (other_id, pair) in leases.iter() {
         if other_id != self_id {
-            claimed.insert(pair[0].clone());
-            claimed.insert(pair[1].clone());
+            insert_pair(&pair[0].0, &pair[0].1);
+            insert_pair(&pair[1].0, &pair[1].1);
+        }
+    }
+    for (acc, syms) in deps.pair_leases.active_symbols_by_account() {
+        for sym in syms {
+            insert_pair(&acc, &sym);
         }
     }
     claimed
@@ -627,7 +674,14 @@ fn apply_account_fees(db: &DataEngine, inst: &mut StrategyInstance) {
 /// Non-blocking leverage pre-warming so the very first trade on a strategy or
 /// Auto-selected symbol hits `SyncManager`'s 0ms leverage cache.
 pub(crate) fn prewarm_leverage(deps: &RunnerDeps, inst: &StrategyInstance, now_ms: i64) {
-    if inst.record_only {
+    if inst.record_only || inst.params.close_only {
+        return;
+    }
+    if !deps.pair_leases.is_vacant_or_owned_by(
+        &inst.leg_a.account_id,
+        &inst.leg_b.account_id,
+        &inst.id,
+    ) {
         return;
     }
     type AttemptMap = HashMap<(String, String), (u32, i64)>;
@@ -691,14 +745,14 @@ async fn run_one_instance(deps: &RunnerDeps, inst: &StrategyInstance, now: i64) 
     };
     let master_on = super::pairs::is_master_enabled_for_instance(&deps.db, &fresh);
     if fresh.kind == "rotation" {
-        super::rotation::tick_rotation_strategy(deps, &deps.rotation_cache, &fresh).await;
+        super::rotation::tick_rotation_strategy(deps, &deps.rotation_cache, &fresh, master_on).await;
     } else {
         let mut base = fresh;
         if !master_on {
             base.params.close_only = true;
         }
         apply_account_fees(&deps.db, &mut base);
-        super::spread::run_tick(deps, &base, now, true).await;
+        super::spread::run_tick(deps, &base, now, true, master_on).await;
     }
 }
 
@@ -842,15 +896,31 @@ async fn run_strategy_actor(
 
 /// Production Supervisor (v4.0): manages one independent event-driven Actor
 /// per enabled strategy.
-pub async fn run(deps: RunnerDeps) {
-    let deps = Arc::new(deps);
-    if super::enforce_startup_account_exclusivity(&deps.db, &deps.exec.bus) > 0 {
-        invalidate_strategy_cache(&deps.db);
-    }
-    // Cold-start lease hydration: preserve ownership for any strategy with a persisted open symbol.
-    if let Ok(initial) = cached_strategies(&deps.db) {
-        for inst in &initial {
-            if let Some(sym) = inst.active_symbol.as_deref().filter(|s| !s.trim().is_empty()) {
+/// Cold-start lease hydration: preserve ownership for any non-dry-run strategy with
+/// a persisted open symbol (`active_symbol`, `rotation_state`, or manual `open_rounds`).
+pub fn hydrate_leases_on_startup(deps: &RunnerDeps) {
+    let Ok(initial) = cached_strategies(&deps.db) else {
+        return;
+    };
+    let rounds_snapshot: HashMap<String, OpenRound> =
+        crate::core::util::lock_recover(&deps.open_rounds).clone();
+    for inst in &initial {
+        if inst.record_only {
+            continue;
+        }
+        if let Some(sym) = inst.active_symbol.as_deref().filter(|s| !s.trim().is_empty()) {
+            deps.pair_leases.hydrate_if_vacant(
+                &inst.leg_a.account_id,
+                &inst.leg_b.account_id,
+                &inst.id,
+                &inst.kind,
+                sym,
+            );
+            continue;
+        }
+        if inst.kind == "rotation" {
+            let rot = super::rotation::store::load_rotation_state(&deps.db, &inst.id);
+            if let Some(sym) = rot.active_symbol.as_deref().filter(|s| !s.trim().is_empty()) {
                 deps.pair_leases.hydrate_if_vacant(
                     &inst.leg_a.account_id,
                     &inst.leg_b.account_id,
@@ -858,25 +928,106 @@ pub async fn run(deps: RunnerDeps) {
                     &inst.kind,
                     sym,
                 );
-            } else if inst.kind == "rotation" {
-                let rot = super::rotation::store::load_rotation_state(&deps.db, &inst.id);
-                if let Some(sym) = rot.active_symbol.as_deref().filter(|s| !s.trim().is_empty()) {
-                    deps.pair_leases.hydrate_if_vacant(
-                        &inst.leg_a.account_id,
-                        &inst.leg_b.account_id,
-                        &inst.id,
-                        &inst.kind,
-                        sym,
-                    );
-                }
+                continue;
+            }
+        }
+        if let Some(r) = rounds_snapshot.get(&inst.id) {
+            if r.has_remaining_qty() {
+                let sym = if !inst.leg_a.symbol.is_empty() {
+                    inst.leg_a.symbol.as_str()
+                } else {
+                    inst.leg_b.symbol.as_str()
+                };
+                deps.pair_leases.hydrate_if_vacant(
+                    &inst.leg_a.account_id,
+                    &inst.leg_b.account_id,
+                    &inst.id,
+                    &inst.kind,
+                    sym,
+                );
             }
         }
     }
+}
+
+/// Periodically reconcile leases held by disabled or deleted strategies so an
+/// externally-flattened disabled holder never deadlocks its enabled sibling.
+/// Fails closed: only releases when `verify_confirmed_flat` succeeds on both healthy legs.
+fn reconcile_disabled_lease_holders(deps: &RunnerDeps, instances: &[StrategyInstance]) {
+    let active_leases = deps.pair_leases.all_leases();
+    if active_leases.is_empty() {
+        return;
+    }
+    for (_key, lease) in active_leases {
+        let Some(inst) = instances.iter().find(|s| s.id == lease.owner_strategy_id) else {
+            deps.pair_leases.release_by_strategy(&lease.owner_strategy_id);
+            continue;
+        };
+        if inst.enabled {
+            continue;
+        }
+        let has_open_round = crate::core::util::lock_recover(&deps.open_rounds)
+            .get(&inst.id)
+            .is_some_and(|r| r.has_remaining_qty());
+        if has_open_round {
+            continue;
+        }
+        let sym_a = if !inst.leg_a.symbol.is_empty() {
+            inst.leg_a.symbol.as_str()
+        } else {
+            lease.symbol.as_str()
+        };
+        let sym_b = if !inst.leg_b.symbol.is_empty() {
+            inst.leg_b.symbol.as_str()
+        } else {
+            lease.symbol.as_str()
+        };
+        let live_a = deps.exec.sync.get_live(&inst.leg_a.account_id);
+        let live_b = deps.exec.sync.get_live(&inst.leg_b.account_id);
+        let origin = format!("strategy:{}", inst.id);
+        let has_unresolved = deps.exec.orders.has_any_unresolved_for_origin(&origin);
+        if let Some(proof) = super::arbiter::verify_confirmed_flat(
+            super::arbiter::FlatCheckInput {
+                acc_a: &inst.leg_a.account_id,
+                acc_b: &inst.leg_b.account_id,
+                strategy_id: &inst.id,
+                sym_a,
+                sym_b,
+                live_a: live_a.as_ref(),
+                live_b: live_b.as_ref(),
+                step_a: 0.0,
+                step_b: 0.0,
+                has_inflight_order: false,
+                has_unresolved_for_origin: has_unresolved,
+            },
+        ) {
+            if inst.active_symbol.is_some() {
+                let _ = super::update_active_symbol(
+                    &deps.db,
+                    &inst.id,
+                    None,
+                    Some(String::new()),
+                    Some(String::new()),
+                );
+                invalidate_strategy_cache(&deps.db);
+            }
+            deps.pair_leases.release_if_confirmed_flat(proof);
+        }
+    }
+}
+
+pub async fn run(deps: RunnerDeps) {
+    let deps = Arc::new(deps);
+    if super::enforce_startup_account_exclusivity(&deps.db, &deps.exec.bus) > 0 {
+        invalidate_strategy_cache(&deps.db);
+    }
+    hydrate_leases_on_startup(&deps);
     let mut actors: HashMap<String, tokio::sync::watch::Sender<Option<StrategyInstance>>> =
         HashMap::new();
     let actor_gen: Arc<Mutex<HashMap<String, u64>>> = Arc::new(Mutex::new(HashMap::new()));
     let mut sync_tick = tokio::time::interval(Duration::from_millis(500));
     sync_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut last_lease_reconcile_ms: i64 = 0;
     let cfg_notify = strategy_cfg_notify().clone();
     loop {
         if deps.shutdown.is_stopping() {
@@ -899,6 +1050,11 @@ pub async fn run(deps: RunnerDeps) {
                 continue;
             }
         };
+        let now_loop = now_ms();
+        if now_loop.saturating_sub(last_lease_reconcile_ms) >= 5_000 {
+            last_lease_reconcile_ms = now_loop;
+            reconcile_disabled_lease_holders(&deps, &instances);
+        }
         let mut active_ids = HashSet::new();
         for inst in instances {
             if !inst.enabled || (inst.kind != "spread" && inst.kind != "rotation") {
@@ -1235,7 +1391,7 @@ pub async fn close_strategy_positions_with_rounds(
     strategy_id: &str,
     open_rounds: Option<&Arc<Mutex<HashMap<String, OpenRound>>>>,
 ) -> Result<String, String> {
-    close_strategy_positions_with_context(exec, db, strategy_id, open_rounds, None, None).await
+    close_strategy_positions_with_context(exec, db, strategy_id, open_rounds, None, None, None).await
 }
 
 struct ClearCancelIfEnabledOnDrop<'a> {
@@ -1264,6 +1420,7 @@ pub async fn close_strategy_positions_with_context(
     open_rounds: Option<&Arc<Mutex<HashMap<String, OpenRound>>>>,
     rotation_cache: Option<&super::rotation::exec::RotationRuntimeCache>,
     post_close_cleanup: Option<Box<dyn FnOnce() + Send>>,
+    pair_leases: Option<&super::arbiter::PairLeaseManager>,
 ) -> Result<String, String> {
     let epoch = signal_strategy_cancel_with_epoch(strategy_id);
     let _cancel_guard = ClearCancelIfEnabledOnDrop {
@@ -1287,6 +1444,20 @@ pub async fn close_strategy_positions_with_context(
         .into_iter()
         .find(|s| s.id == strategy_id)
         .ok_or_else(|| format!("策略不存在：{strategy_id}"))?;
+
+    if let Some(leases) = pair_leases {
+        if let super::arbiter::PairAccess::BlockedBySibling(lease) = leases.check_access(
+            &inst.leg_a.account_id,
+            &inst.leg_b.account_id,
+            &inst.id,
+        ) {
+            return Err(format!(
+                "无法平仓：当前账户对租约由同组{}（{}）持有，请对该策略执行平仓",
+                super::arbiter::strategy_kind_label(&lease.owner_kind),
+                lease.symbol
+            ));
+        }
+    }
 
     let is_rotation = inst.kind == "rotation";
     let mut rot_state = if is_rotation {
@@ -1944,13 +2115,17 @@ pub async fn run_round(deps: &RunnerDeps, now: i64) {
         let Some(_inflight) = deps.shutdown.enter() else {
             return;
         };
+        let master_on = super::pairs::is_master_enabled_for_instance(&deps.db, &inst);
         if inst.kind == "rotation" {
-            super::rotation::tick_rotation_strategy(deps, &deps.rotation_cache, &inst).await;
+            super::rotation::tick_rotation_strategy(deps, &deps.rotation_cache, &inst, master_on).await;
             return;
         }
         let mut base = inst.clone();
+        if !master_on {
+            base.params.close_only = true;
+        }
         apply_account_fees(&deps.db, &mut base);
-        super::spread::run_tick(deps, &base, now, false).await;
+        super::spread::run_tick(deps, &base, now, false, master_on).await;
     }))
     .await;
 }
@@ -2127,6 +2302,7 @@ mod cache_tests {
             None,
             Some(&cache),
             None,
+            None,
         )
         .await
         .expect("manual close should flatten BTC-USD position");
@@ -2268,6 +2444,7 @@ mod cache_tests {
             &strategy_id,
             None,
             Some(&cache),
+            None,
             None,
         )
         .await

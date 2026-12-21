@@ -389,28 +389,38 @@ pub async fn delete_account(state: State<'_, Arc<AppState>>, id: String) -> Resu
             .log("warn", "账户", format!("[账户已断开] {tag} · 删除未完成：{msg}"));
         msg
     };
-    // Re-check strategy references after awaiting disconnect so a concurrent
-    // save_strategy cannot bind an account that is mid-deletion.
-    match crate::strategy::strategy_referencing_account(&state.db, &id) {
-        Ok(Some(used_by)) => {
-            return Err(abort_after_disconnect(format!(
-                "该账户正被策略 {used_by} 使用，请先修改或删除该策略后再移除账户"
-            )));
+    // P1 #5 & P1-6: Re-check strategy + pair references and perform the final DB/vault
+    // deletion under `STRATEGY_CFG_LOCK -> PAIRS_CFG_LOCK` (no `.await` inside) so
+    // concurrent `create_pair` / `save_strategy` cannot bind an account mid-deletion.
+    {
+        let _strat_guard = crate::strategy::strategy_cfg_lock();
+        let _pairs_guard = crate::strategy::pairs::pairs_cfg_lock();
+        match crate::strategy::strategy_referencing_account_unlocked(&state.db, &id) {
+            Ok(Some(used_by)) => {
+                return Err(abort_after_disconnect(format!(
+                    "该账户正被策略 {used_by} 使用，请先修改或删除该策略后再移除账户"
+                )));
+            }
+            Ok(None) => {}
+            Err(e) => return Err(abort_after_disconnect(e)),
         }
-        Ok(None) => {}
-        Err(e) => return Err(abort_after_disconnect(e)),
+        match crate::strategy::pairs::pair_referencing_account_unlocked(&state.db, &id) {
+            Ok(Some(used_by)) => {
+                return Err(abort_after_disconnect(format!(
+                    "该账户正被策略组 {used_by} 使用，请先删除该策略组后再移除账户"
+                )));
+            }
+            Ok(None) => {}
+            Err(e) => return Err(abort_after_disconnect(e)),
+        }
+        if state.orders.has_active_for_account(&id) {
+            return Err(abort_after_disconnect(
+                "该账户仍有在途/未平挂单，请先撤单后再删除".to_string(),
+            ));
+        }
+        let vault = state.vault.store().map_err(&abort_after_disconnect)?;
+        crate::accounts::delete_account(&state.db, vault, &id).map_err(&abort_after_disconnect)?;
     }
-    // P1 #5: Re-check active orders after `stop_account_sync_parts_locked`
-    // (after `sync.remove(&id)` has stopped new adapter lookups) so a
-    // concurrent `place_order` that slipped in before disconnect cannot leave
-    // an orphaned live exchange order with a deleted DB row / vault entry.
-    if state.orders.has_active_for_account(&id) {
-        return Err(abort_after_disconnect(
-            "该账户仍有在途/未平挂单，请先撤单后再删除".to_string(),
-        ));
-    }
-    let vault = state.vault.store().map_err(&abort_after_disconnect)?;
-    crate::accounts::delete_account(&state.db, vault, &id).map_err(&abort_after_disconnect)?;
     state.orders.remove_account(&id);
     state.bus.remove_account_label(&id);
     drop(lc_guard);

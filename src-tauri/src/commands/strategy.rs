@@ -20,7 +20,7 @@ pub async fn disable_all_strategies(state: State<'_, Arc<AppState>>) -> Result<u
     //    and invalidate cache under `strategy_control_lock()` (never held across `.await`).
     let (ids, epochs) = {
         let _ctl = crate::strategy::runtime::strategy_control_lock();
-        let _ = crate::strategy::pairs::disable_all_pairs_db_only(&state.db);
+        crate::strategy::pairs::disable_all_pairs_db_only(&state.db)?;
         let ids = crate::strategy::disable_all_strategies_db_only(&state.db)?;
         if let Ok(all) = crate::strategy::load_strategies(&state.db) {
             for s in &all {
@@ -242,6 +242,7 @@ struct SaveStrategyDeps<'a> {
         std::sync::Mutex<std::collections::HashMap<String, (String, f64)>>,
     >,
     auto_pools: &'a std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, Vec<String>>>>,
+    pair_leases: &'a crate::strategy::arbiter::PairLeaseManager,
 }
 
 async fn save_strategy_inner(
@@ -257,6 +258,7 @@ async fn save_strategy_inner(
         dust_bump_tried,
         dust_bump_tried_qty,
         auto_pools,
+        pair_leases,
     } = deps;
 
     let edit_id = input
@@ -283,6 +285,12 @@ async fn save_strategy_inner(
             || old.leg_b.symbol != res.instance.leg_b.symbol;
         let disabling = old.enabled && !res.instance.enabled;
         cancel_and_release_if_needed(exec, &res.instance.id, changed, disabling).await;
+        let legs_or_dry_changed = old.leg_a.account_id != res.instance.leg_a.account_id
+            || old.leg_b.account_id != res.instance.leg_b.account_id
+            || (!old.record_only && res.instance.record_only);
+        if legs_or_dry_changed {
+            pair_leases.release_by_strategy(&res.instance.id);
+        }
         if changed {
             crate::core::util::lock_recover(dust_exempt).remove(&res.instance.id);
             crate::core::util::lock_recover(dust_bump_tried).remove(&res.instance.id);
@@ -328,6 +336,7 @@ pub async fn save_strategy(
             dust_bump_tried: &state.dust_bump_tried,
             dust_bump_tried_qty: &state.dust_bump_tried_qty,
             auto_pools: &state.auto_pools,
+            pair_leases: &state.pair_leases,
         },
         input,
         std::time::Duration::from_secs(3),
@@ -407,6 +416,28 @@ pub async fn set_strategy_enabled(
                 return Ok(inst);
             }
             state.streams.release_all_for(&format!("strategy:{id}"), "策略已停用");
+            let sym_a = inst.active_symbol.as_deref().filter(|s| !s.is_empty()).unwrap_or(&inst.leg_a.symbol);
+            let sym_b = inst.active_symbol.as_deref().filter(|s| !s.is_empty()).unwrap_or(&inst.leg_b.symbol);
+            let live_a = state.sync.get_live(&inst.leg_a.account_id);
+            let live_b = state.sync.get_live(&inst.leg_b.account_id);
+            let origin = format!("strategy:{id}");
+            if let Some(proof) = crate::strategy::arbiter::verify_confirmed_flat(
+                crate::strategy::arbiter::FlatCheckInput {
+                    acc_a: &inst.leg_a.account_id,
+                    acc_b: &inst.leg_b.account_id,
+                    strategy_id: &id,
+                    sym_a,
+                    sym_b,
+                    live_a: live_a.as_ref(),
+                    live_b: live_b.as_ref(),
+                    step_a: 0.0,
+                    step_b: 0.0,
+                    has_inflight_order: false,
+                    has_unresolved_for_origin: state.orders.has_any_unresolved_for_origin(&origin),
+                },
+            ) {
+                state.pair_leases.release_if_confirmed_flat(proof);
+            }
         }
         drop(guard);
         if timed_out {
@@ -532,40 +563,52 @@ pub async fn delete_strategy(
         0
     };
     let res = crate::strategy::delete_strategy_with_canceled(&state.db, &state.streams, &id, canceled)?;
+    cleanup_deleted_strategy_state(state.inner(), &id, _guard);
+    Ok(res)
+}
+
+/// Shared post-delete cleanup for both `delete_strategy` and `delete_strategy_pair`:
+/// evicts rotation_state, open_rounds, dust maps, stats, auto_pools, pair_leases,
+/// and per-strategy control/round-lock entries so deleted strategies leave zero leaks.
+fn cleanup_deleted_strategy_state(
+    state: &Arc<AppState>,
+    id: &str,
+    round_guard: Option<tokio::sync::OwnedMutexGuard<()>>,
+) {
     {
         let _ctl = crate::strategy::runtime::strategy_control_lock();
-        if is_strategy_absent_in_db(&state.db, &id) {
-            crate::strategy::runtime::clear_strategy_cancel(&id);
+        if is_strategy_absent_in_db(&state.db, id) {
+            crate::strategy::runtime::clear_strategy_cancel(id);
         }
     }
-    if let Err(e) = crate::strategy::rotation::store::delete_rotation_state(&state.db, &id) {
+    if let Err(e) = crate::strategy::rotation::store::delete_rotation_state(&state.db, id) {
         tracing::warn!("[delete_strategy] delete_rotation_state failed for {id}: {e}");
         state
             .bus
             .log("warn", "策略", format!("[删除策略] 清理轮换状态失败：{e}"));
     }
-    state.rotation_cache.evict(&id);
-    state.pair_leases.release_by_strategy(&id);
-    crate::core::util::lock_recover(&state.strategy_stats).remove(&id);
+    state.rotation_cache.evict(id);
+    state.pair_leases.release_by_strategy(id);
+    crate::core::util::lock_recover(&state.strategy_stats).remove(id);
     crate::strategy::round_tracker::mutate_and_persist_open_rounds(
         &state.db,
         &state.open_rounds,
-        |rounds| rounds.remove(&id),
+        |rounds| rounds.remove(id),
     );
-    crate::core::util::lock_recover(&state.dust_exempt).remove(&id);
-    crate::core::util::lock_recover(&state.dust_bump_tried).remove(&id);
-    crate::core::util::lock_recover(&state.dust_bump_tried_qty).remove(&id);
-    crate::core::util::lock_recover(&state.auto_pools).remove(&id);
+    crate::core::util::lock_recover(&state.dust_exempt).remove(id);
+    crate::core::util::lock_recover(&state.dust_bump_tried).remove(id);
+    crate::core::util::lock_recover(&state.dust_bump_tried_qty).remove(id);
+    crate::core::util::lock_recover(&state.auto_pools).remove(id);
     crate::strategy::runtime::invalidate_strategy_cache(&state.db);
-    drop(_guard);
+    drop(round_guard);
     let round_lock_removed = {
         let _ctl = crate::strategy::runtime::strategy_control_lock();
-        if is_strategy_absent_in_db(&state.db, &id) {
-            let removed = crate::strategy::runtime::remove_strategy_round_lock_only(&id);
+        if is_strategy_absent_in_db(&state.db, id) {
+            let removed = crate::strategy::runtime::remove_strategy_round_lock_only(id);
             if removed {
-                crate::strategy::runtime::clear_strategy_control_and_cancel(&id);
+                crate::strategy::runtime::clear_strategy_control_and_cancel(id);
             } else {
-                crate::strategy::runtime::clear_strategy_control_epoch(&id);
+                crate::strategy::runtime::clear_strategy_control_epoch(id);
             }
             removed
         } else {
@@ -573,7 +616,7 @@ pub async fn delete_strategy(
         }
     };
     if !round_lock_removed {
-        let cleanup_id = id.clone();
+        let cleanup_id = id.to_string();
         let cleanup_db = state.db.clone();
         tokio::spawn(async move {
             let lock = crate::strategy::runtime::strategy_round_lock(&cleanup_id);
@@ -585,7 +628,6 @@ pub async fn delete_strategy(
             }
         });
     }
-    Ok(res)
 }
 
 /// Recent completed strategy trade rounds (`strategy_records` table).
@@ -630,6 +672,7 @@ pub async fn close_strategy_positions(
                 st.rotation_live = None;
             }
         })),
+        Some(&state.pair_leases),
     )
     .await
 }
@@ -651,6 +694,65 @@ pub fn analyze_premium(
 /// strategy's recording pool, ranks by 50% space + 50% bidirectional frequency
 /// within-pool percentiles, and matches top-down against `auto_min_upper_bps`
 /// and `auto_min_lower_bps`.
+fn compute_spread_fees_bps(
+    inst: &StrategyInstance,
+    accounts: &[crate::store::accounts::AccountRow],
+) -> f64 {
+    let acc_a = accounts.iter().find(|a| a.id == inst.leg_a.account_id);
+    let acc_b = accounts.iter().find(|a| a.id == inst.leg_b.account_id);
+    if acc_a.is_some() || acc_b.is_some() {
+        (acc_a.map(|a| a.taker_fee_pct).unwrap_or(0.0)
+            + acc_b.map(|a| a.taker_fee_pct).unwrap_or(0.0))
+            * 100.0
+    } else {
+        inst.params.effective_fee_a() + inst.params.effective_fee_b()
+    }
+}
+
+fn build_spread_auto_analysis(
+    state: &AppState,
+    inst: &StrategyInstance,
+    ranked: &[crate::market::catalog::CommonSymbolRank],
+    fees_bps: f64,
+) -> Result<crate::strategy::spread::premium::AutoPoolAnalysis, String> {
+    let cap = inst.params.effective_auto_pool_size();
+    let runtime_bases: Option<Vec<String>> = crate::core::util::lock_recover(&state.auto_pools)
+        .get(&inst.id)
+        .cloned()
+        .filter(|v| !v.is_empty());
+    let to_pair = |c: &crate::market::catalog::CommonSymbolRank| {
+        let pk = format!(
+            "{}|{}|{}|{}",
+            inst.leg_a.exchange_id, c.symbol_a, inst.leg_b.exchange_id, c.symbol_b
+        );
+        (c.base_symbol.clone(), pk)
+    };
+    let pool: Vec<(String, String)> = if let Some(bases) = runtime_bases {
+        let by_base: std::collections::HashMap<&str, &crate::market::catalog::CommonSymbolRank> =
+            ranked.iter().map(|c| (c.base_symbol.as_str(), c)).collect();
+        let matched: Vec<(String, String)> = bases
+            .iter()
+            .filter_map(|b| by_base.get(b.as_str()).copied())
+            .map(to_pair)
+            .collect();
+        if matched.is_empty() {
+            ranked.iter().take(cap).map(to_pair).collect()
+        } else {
+            matched
+        }
+    } else {
+        ranked.iter().take(cap).map(to_pair).collect()
+    };
+    crate::strategy::spread::premium::analyze_auto_pool(
+        &state.db,
+        &pool,
+        24,
+        fees_bps,
+        inst.params.effective_auto_min_upper_bps(),
+        inst.params.effective_auto_min_lower_bps(),
+    )
+}
+
 #[tauri::command]
 pub async fn analyze_auto_pool(
     state: State<'_, Arc<AppState>>,
@@ -668,75 +770,9 @@ pub async fn analyze_auto_pool(
             &inst.kind,
             inst.params.effective_max_price_diff_bps(),
         );
-        let cap = inst.params.effective_auto_pool_size();
-        // Prefer the strategy's live runtime recording pool when active so
-        // the analysis table matches the exact symbols being recorded/evaluated.
-        let runtime_bases: Option<Vec<String>> =
-            crate::core::util::lock_recover(&state.auto_pools)
-                .get(&inst.id)
-                .cloned()
-                .filter(|v| !v.is_empty());
-        let pool: Vec<(String, String)> = if let Some(bases) = runtime_bases {
-            let by_base: std::collections::HashMap<&str, &crate::market::catalog::CommonSymbolRank> =
-                ranked.iter().map(|c| (c.base_symbol.as_str(), c)).collect();
-            let mut matched: Vec<(String, String)> = bases
-                .iter()
-                .filter_map(|b| by_base.get(b.as_str()).copied())
-                .map(|c| {
-                    let pk = format!(
-                        "{}|{}|{}|{}",
-                        inst.leg_a.exchange_id, c.symbol_a, inst.leg_b.exchange_id, c.symbol_b
-                    );
-                    (c.base_symbol.clone(), pk)
-                })
-                .collect();
-            if matched.is_empty() {
-                matched = ranked
-                    .into_iter()
-                    .take(cap)
-                    .map(|c| {
-                        let pk = format!(
-                            "{}|{}|{}|{}",
-                            inst.leg_a.exchange_id, c.symbol_a, inst.leg_b.exchange_id, c.symbol_b
-                        );
-                        (c.base_symbol, pk)
-                    })
-                    .collect();
-            }
-            matched
-        } else {
-            ranked
-                .into_iter()
-                .take(cap)
-                .map(|c| {
-                    let pk = format!(
-                        "{}|{}|{}|{}",
-                        inst.leg_a.exchange_id, c.symbol_a, inst.leg_b.exchange_id, c.symbol_b
-                    );
-                    (c.base_symbol, pk)
-                })
-                .collect()
-        };
-        let fees_bps = {
-            let accounts = state.db.list_accounts().unwrap_or_default();
-            let acc_a = accounts.iter().find(|a| a.id == inst.leg_a.account_id);
-            let acc_b = accounts.iter().find(|a| a.id == inst.leg_b.account_id);
-            if acc_a.is_some() || acc_b.is_some() {
-                (acc_a.map(|a| a.taker_fee_pct).unwrap_or(0.0)
-                    + acc_b.map(|a| a.taker_fee_pct).unwrap_or(0.0))
-                    * 100.0
-            } else {
-                inst.params.effective_fee_a() + inst.params.effective_fee_b()
-            }
-        };
-        crate::strategy::spread::premium::analyze_auto_pool(
-            &state.db,
-            &pool,
-            24,
-            fees_bps,
-            inst.params.effective_auto_min_upper_bps(),
-            inst.params.effective_auto_min_lower_bps(),
-        )
+        let accounts = state.db.list_accounts().unwrap_or_default();
+        let fees_bps = compute_spread_fees_bps(&inst, &accounts);
+        build_spread_auto_analysis(&state, &inst, &ranked, fees_bps)
     })
     .await
     .map_err(|e| format!("自动池分析任务异常：{e}"))?
@@ -834,6 +870,7 @@ async fn save_rotation_strategy_inner(
     db: &crate::data_engine::DataEngine,
     exec: &crate::execution::ExecDeps,
     rotation_cache: &crate::strategy::rotation::exec::RotationRuntimeCache,
+    pair_leases: &crate::strategy::arbiter::PairLeaseManager,
     input: crate::strategy::rotation::SaveRotationStrategyInput,
     lock_timeout: std::time::Duration,
 ) -> Result<crate::strategy::SaveStrategyResult, String> {
@@ -867,6 +904,9 @@ async fn save_rotation_strategy_inner(
         // `protect:*` TP/SL orders stay intact while positions remain open.
         cancel_and_release_if_needed(exec, &inst.id, accounts_or_exchanges_changed, disabling)
             .await;
+        if accounts_or_exchanges_changed || (!old.record_only && inst.record_only) {
+            pair_leases.release_by_strategy(&inst.id);
+        }
         if accounts_or_exchanges_changed {
             if let Err(e) =
                 crate::strategy::rotation::store::delete_rotation_state(db, &inst.id)
@@ -907,6 +947,7 @@ pub async fn save_rotation_strategy(
         &state.db,
         &exec,
         &state.rotation_cache,
+        &state.pair_leases,
         input,
         std::time::Duration::from_secs(3),
     )
@@ -958,7 +999,7 @@ pub async fn analyze_rotation_signals(
 fn build_strategy_pair_views(
     state: &Arc<AppState>,
 ) -> Result<Vec<crate::strategy::pairs::StrategyPairView>, String> {
-    let pairs = crate::strategy::pairs::load_pairs_with_migration(&state.db)?;
+    let pairs = crate::strategy::pairs::load_pairs(&state.db)?;
     let views = crate::strategy::list_strategy_views(&state.db, &state.orders, &state.strategy_stats)?;
     let mut grouped: std::collections::HashMap<String, Vec<StrategyView>> =
         std::collections::HashMap::new();
@@ -972,8 +1013,12 @@ fn build_strategy_pair_views(
         .into_iter()
         .map(|p| {
             let mut children = grouped.remove(&p.id).unwrap_or_default();
-            if children.is_empty() {
-                children = grouped.remove(&p.pair_key()).unwrap_or_default();
+            if let Some(by_key) = grouped.remove(&p.pair_key()) {
+                for c in by_key {
+                    if !children.iter().any(|existing| existing.id == c.id) {
+                        children.push(c);
+                    }
+                }
             }
             // Sort children deterministically: spread first, rotation second, then created_at.
             children.sort_by(|a, b| {
@@ -991,19 +1036,16 @@ fn build_strategy_pair_views(
                 .get(&p.leg_a.account_id, &p.leg_b.account_id);
             let (lease_owner_strategy_id, lease_owner_kind, lease_symbol) = match lease {
                 Some(l) => (Some(l.owner_strategy_id), Some(l.owner_kind), Some(l.symbol)),
-                None => {
-                    // Fallback to persisted active_symbol on any child holding a position.
-                    children
-                        .iter()
-                        .find_map(|c| {
-                            c.active_symbol
-                                .as_deref()
-                                .filter(|s| !s.is_empty())
-                                .map(|s| (Some(c.id.clone()), Some(c.kind.clone()), Some(s.to_string())))
-                        })
-                        .unwrap_or((None, None, None))
-                }
+                None => (None, None, None),
             };
+            let persisted_active_symbol = children
+                .iter()
+                .find_map(|c| {
+                    c.active_symbol
+                        .as_deref()
+                        .filter(|s| !s.trim().is_empty())
+                        .map(str::to_string)
+                });
             crate::strategy::pairs::StrategyPairView {
                 id: p.id,
                 leg_a: p.leg_a,
@@ -1013,6 +1055,7 @@ fn build_strategy_pair_views(
                 lease_owner_strategy_id,
                 lease_owner_kind,
                 lease_symbol,
+                persisted_active_symbol,
                 strategies: children,
             }
         })
@@ -1077,7 +1120,7 @@ pub async fn delete_strategy_pair(
         .into_iter()
         .find(|p| p.id == pair_id);
     let pair_key = pair_opt.as_ref().map(|p| p.pair_key());
-    let child_ids: Vec<String> = all
+    let mut child_ids: Vec<String> = all
         .into_iter()
         .filter(|s| {
             s.pair_id.as_deref() == Some(pair_id.as_str())
@@ -1090,31 +1133,49 @@ pub async fn delete_strategy_pair(
         })
         .map(|s| s.id)
         .collect();
-    for cid in child_ids {
-        let _guard = acquire_delete_round_guard(
+    // Deterministic lock ordering across children prevents deadlock and ensures
+    // zero partial deletion if any child's round lock times out.
+    child_ids.sort();
+    child_ids.dedup();
+
+    let mut guards: Vec<(String, Option<tokio::sync::OwnedMutexGuard<()>>)> =
+        Vec::with_capacity(child_ids.len());
+    for cid in &child_ids {
+        let g = acquire_delete_round_guard(
             &state.db,
             &state.bus,
-            &cid,
+            cid,
             std::time::Duration::from_secs(3),
         )
         .await?;
-        let canceled = if _guard.is_some() {
+        guards.push((cid.clone(), g));
+    }
+
+    let mut canceled_counts: Vec<(String, usize)> = Vec::with_capacity(guards.len());
+    for (cid, g) in &guards {
+        let canceled = if g.is_some() {
             cancel_strategy_open_orders(state.inner(), Some(&format!("strategy:{cid}"))).await
         } else {
             0
         };
-        let _ = crate::strategy::delete_strategy_with_canceled(
+        canceled_counts.push((cid.clone(), canceled));
+    }
+
+    // Delete all child strategies (propagating any DB error) and the pair record.
+    for (cid, canceled) in &canceled_counts {
+        crate::strategy::delete_strategy_with_canceled(
             &state.db,
             &state.streams,
-            &cid,
-            canceled,
-        );
-        state.rotation_cache.evict(&cid);
-        state.pair_leases.release_by_strategy(&cid);
-        crate::core::util::lock_recover(&state.strategy_stats).remove(&cid);
-        crate::core::util::lock_recover(&state.auto_pools).remove(&cid);
+            cid,
+            *canceled,
+        )?;
     }
     let removed = crate::strategy::pairs::delete_pair_record(&state.db, &pair_id)?;
+
+    // Run full 6-store cleanup for every deleted child strategy.
+    for (cid, g) in guards {
+        cleanup_deleted_strategy_state(state.inner(), &cid, g);
+    }
     crate::strategy::runtime::invalidate_strategy_cache(&state.db);
     state.bus.log(
         "info",
@@ -1174,15 +1235,7 @@ pub async fn analyze_pair_signals(
             if inst.kind == "spread" {
                 spread_strategy_id = Some(inst.id.clone());
                 spread_mode = Some(inst.mode.clone());
-                let acc_a = accounts.iter().find(|a| a.id == inst.leg_a.account_id);
-                let acc_b = accounts.iter().find(|a| a.id == inst.leg_b.account_id);
-                let fees_bps = if acc_a.is_some() || acc_b.is_some() {
-                    (acc_a.map(|a| a.taker_fee_pct).unwrap_or(0.0)
-                        + acc_b.map(|a| a.taker_fee_pct).unwrap_or(0.0))
-                        * 100.0
-                } else {
-                    inst.params.effective_fee_a() + inst.params.effective_fee_b()
-                };
+                let fees_bps = compute_spread_fees_bps(inst, &accounts);
                 let ranked = state.catalog.rank_common_symbols_with_max_diff(
                     &inst.leg_a.exchange_id,
                     &inst.leg_b.exchange_id,
@@ -1200,75 +1253,7 @@ pub async fn analyze_pair_signals(
                     .collect();
 
                 if inst.mode == "auto" {
-                    let cap = inst.params.effective_auto_pool_size();
-                    let runtime_bases: Option<Vec<String>> =
-                        crate::core::util::lock_recover(&state.auto_pools)
-                            .get(&inst.id)
-                            .cloned()
-                            .filter(|v| !v.is_empty());
-                    let pool: Vec<(String, String)> = if let Some(bases) = runtime_bases {
-                        let by_base: std::collections::HashMap<
-                            &str,
-                            &crate::market::catalog::CommonSymbolRank,
-                        > = ranked
-                            .iter()
-                            .map(|c| (c.base_symbol.as_str(), c))
-                            .collect();
-                        let mut matched: Vec<(String, String)> = bases
-                            .iter()
-                            .filter_map(|b| by_base.get(b.as_str()).copied())
-                            .map(|c| {
-                                let pk = format!(
-                                    "{}|{}|{}|{}",
-                                    inst.leg_a.exchange_id,
-                                    c.symbol_a,
-                                    inst.leg_b.exchange_id,
-                                    c.symbol_b
-                                );
-                                (c.base_symbol.clone(), pk)
-                            })
-                            .collect();
-                        if matched.is_empty() {
-                            matched = ranked
-                                .iter()
-                                .take(cap)
-                                .map(|c| {
-                                    let pk = format!(
-                                        "{}|{}|{}|{}",
-                                        inst.leg_a.exchange_id,
-                                        c.symbol_a,
-                                        inst.leg_b.exchange_id,
-                                        c.symbol_b
-                                    );
-                                    (c.base_symbol.clone(), pk)
-                                })
-                                .collect();
-                        }
-                        matched
-                    } else {
-                        ranked
-                            .iter()
-                            .take(cap)
-                            .map(|c| {
-                                let pk = format!(
-                                    "{}|{}|{}|{}",
-                                    inst.leg_a.exchange_id,
-                                    c.symbol_a,
-                                    inst.leg_b.exchange_id,
-                                    c.symbol_b
-                                );
-                                (c.base_symbol.clone(), pk)
-                            })
-                            .collect()
-                    };
-                    let analysis = crate::strategy::spread::premium::analyze_auto_pool(
-                        &state.db,
-                        &pool,
-                        24,
-                        fees_bps,
-                        inst.params.effective_auto_min_upper_bps(),
-                        inst.params.effective_auto_min_lower_bps(),
-                    )?;
+                    let analysis = build_spread_auto_analysis(&state, inst, &ranked, fees_bps)?;
                     let cands = crate::strategy::arbiter::adapt_spread_auto_candidates(
                         inst,
                         &analysis,
@@ -1630,11 +1615,13 @@ mod lock_concurrency_tests {
             bus: bus.clone(),
         };
         let cache = crate::strategy::rotation::exec::RotationRuntimeCache::new();
+        let leases = crate::strategy::arbiter::PairLeaseManager::new();
 
         let created = super::save_rotation_strategy_inner(
             &db,
             &exec,
             &cache,
+            &leases,
             crate::strategy::rotation::SaveRotationStrategyInput {
                 id: None,
             pair_id: None,
@@ -1695,6 +1682,7 @@ mod lock_concurrency_tests {
             &db,
             &exec,
             &cache,
+            &leases,
             edit_input.clone(),
             Duration::from_millis(25),
         )
@@ -1728,6 +1716,7 @@ mod lock_concurrency_tests {
             &db,
             &exec,
             &cache,
+            &leases,
             edit_input,
             Duration::from_secs(2),
         )
@@ -1826,10 +1815,12 @@ mod lock_concurrency_tests {
             params: crate::strategy::rotation::RotationParams::default(),
         };
         let cache = crate::strategy::rotation::exec::RotationRuntimeCache::default();
+        let leases = crate::strategy::arbiter::PairLeaseManager::new();
         let err = super::save_rotation_strategy_inner(
             &env.db,
             &env.exec,
             &cache,
+            &leases,
             input,
             Duration::from_millis(20),
         )
@@ -1867,6 +1858,7 @@ mod lock_concurrency_tests {
                 dust_bump_tried: &dust_bump_tried,
                 dust_bump_tried_qty: &dust_bump_tried_qty,
                 auto_pools: &auto_pools,
+                pair_leases: &crate::strategy::arbiter::PairLeaseManager::new(),
             },
             input,
             Duration::from_millis(20),

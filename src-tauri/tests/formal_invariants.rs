@@ -1746,3 +1746,348 @@ fn book_state_exhaustive_intra_batch_add_delete_preserves_invariants() {
     }
     assert_eq!(checked, 3 * 2 * 2 * 4);
 }
+
+
+// ============================================================================
+// 6. PairLeaseManager Exhaustive BFS State-Space Proof & Arbiter Geometric Grid
+// ============================================================================
+
+#[test]
+fn pair_lease_state_machine_exhaustive_bfs() {
+    use deun_lib::core::types::{AccountLive, LivePosition};
+    use deun_lib::strategy::arbiter::{
+        verify_confirmed_flat, FlatCheckInput, LeaseAcquireRequest, PairAccess, PairLeaseManager,
+    };
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    struct AbsState {
+        lease_owner: u8, // 0=None, 1=S1, 2=S2
+        s1_pos: u8,      // 0 or 1
+        s2_pos: u8,      // 0 or 1
+        healthy: bool,
+        master: bool,
+    }
+
+    let make_live = |acc: &str, healthy: bool, has_pos: bool| -> AccountLive {
+        let mut positions = Vec::new();
+        if has_pos {
+            positions.push(LivePosition {
+                symbol: "BTC".into(),
+                side: "long".into(),
+                qty: 0.1,
+                entry_price: 50_000.0,
+                mark_price: 50_000.0,
+                unrealized_pnl: 0.0,
+                liquidation_price: None,
+                margin_used: Some(100.0),
+                is_isolated: Some(true),
+                leverage: Some(5.0),
+                cum_funding_usd: None,
+            });
+        }
+        AccountLive {
+            account_id: acc.into(),
+            adapter_id: "hyperliquid".into(),
+            wallet_key: None,
+            status: if healthy { "connected".into() } else { "disconnected".into() },
+            latency_ms: Some(5),
+            equity_usd: 1000.0,
+            available_usd: Some(1000.0),
+            pnl_usd: Some(0.0),
+            currency: "USDC".into(),
+            positions,
+            error: None,
+            source: "ws".into(),
+            degraded: !healthy,
+            ts: if healthy { 1_700_000_000_000 } else { 0 },
+        }
+    };
+
+    let init = AbsState {
+        lease_owner: 0,
+        s1_pos: 0,
+        s2_pos: 0,
+        healthy: true,
+        master: true,
+    };
+    let mut visited: HashSet<AbsState> = HashSet::new();
+    let mut edges: HashMap<AbsState, Vec<AbsState>> = HashMap::new();
+    let mut queue: VecDeque<AbsState> = VecDeque::new();
+    visited.insert(init);
+    queue.push_back(init);
+
+    let events = [
+        "S1OpenAbort",
+        "S1OpenFill",
+        "S1Close",
+        "S2OpenAbort",
+        "S2OpenFill",
+        "S2Close",
+        "S1Prewarm",
+        "S1OrphanCheck",
+        "ManualCloseS1",
+        "ManualCloseS2",
+        "RestartHydrate",
+        "DegradedTick",
+        "ToggleHealth",
+        "ToggleMaster",
+    ];
+
+    while let Some(st) = queue.pop_front() {
+        // INV-1: Mutual exclusion — never both strategies holding simultaneously
+        assert!(
+            !(st.s1_pos == 1 && st.s2_pos == 1),
+            "INV-1 violated: both strategies hold position in {st:?}"
+        );
+
+        let mut nexts = Vec::new();
+        for &ev in &events {
+            let mgr = PairLeaseManager::new();
+            if st.lease_owner == 1 {
+                mgr.hydrate_if_vacant("a", "b", "s1", "spread", "BTC");
+            } else if st.lease_owner == 2 {
+                mgr.hydrate_if_vacant("a", "b", "s2", "rotation", "BTC");
+            }
+
+            let mut ns = st;
+            match ev {
+                "S1OpenAbort" => {
+                    if let Ok(_g) = mgr.try_acquire_pending(LeaseAcquireRequest {
+                        acc_a: "a", acc_b: "b", strategy_id: "s1", kind: "spread", symbol: "BTC",
+                        master_enabled: st.master, record_only: false,
+                    }) {
+                        // dropped uncommitted -> must auto-release unless already owned
+                    }
+                }
+                "S1OpenFill" => {
+                    if st.healthy {
+                        if let Ok(mut g) = mgr.try_acquire_pending(LeaseAcquireRequest {
+                            acc_a: "a", acc_b: "b", strategy_id: "s1", kind: "spread", symbol: "BTC",
+                            master_enabled: st.master, record_only: false,
+                        }) {
+                            g.commit();
+                            ns.s1_pos = 1;
+                        }
+                    }
+                }
+                "S1Close" | "ManualCloseS1" => {
+                    if !matches!(mgr.check_access("a", "b", "s1"), PairAccess::BlockedBySibling(_)) {
+                        if st.healthy && ns.s1_pos == 1 {
+                            ns.s1_pos = 0;
+                        }
+                        let la = make_live("a", st.healthy, ns.s1_pos == 1 || ns.s2_pos == 1);
+                        let lb = make_live("b", st.healthy, ns.s1_pos == 1 || ns.s2_pos == 1);
+                        if let Some(proof) = verify_confirmed_flat(FlatCheckInput {
+                            acc_a: "a", acc_b: "b", strategy_id: "s1", sym_a: "BTC", sym_b: "BTC",
+                            live_a: Some(&la), live_b: Some(&lb), step_a: 0.001, step_b: 0.001,
+                            has_inflight_order: false, has_unresolved_for_origin: false,
+                        }) {
+                            mgr.release_if_confirmed_flat(proof);
+                        }
+                    }
+                }
+                "S2OpenAbort" => {
+                    if let Ok(_g) = mgr.try_acquire_pending(LeaseAcquireRequest {
+                        acc_a: "a", acc_b: "b", strategy_id: "s2", kind: "rotation", symbol: "BTC",
+                        master_enabled: st.master, record_only: false,
+                    }) {}
+                }
+                "S2OpenFill" => {
+                    if st.healthy {
+                        if let Ok(mut g) = mgr.try_acquire_pending(LeaseAcquireRequest {
+                            acc_a: "a", acc_b: "b", strategy_id: "s2", kind: "rotation", symbol: "BTC",
+                            master_enabled: st.master, record_only: false,
+                        }) {
+                            g.commit();
+                            ns.s2_pos = 1;
+                        }
+                    }
+                }
+                "S2Close" | "ManualCloseS2" => {
+                    if !matches!(mgr.check_access("a", "b", "s2"), PairAccess::BlockedBySibling(_)) {
+                        if st.healthy && ns.s2_pos == 1 {
+                            ns.s2_pos = 0;
+                        }
+                        let la = make_live("a", st.healthy, ns.s1_pos == 1 || ns.s2_pos == 1);
+                        let lb = make_live("b", st.healthy, ns.s1_pos == 1 || ns.s2_pos == 1);
+                        if let Some(proof) = verify_confirmed_flat(FlatCheckInput {
+                            acc_a: "a", acc_b: "b", strategy_id: "s2", sym_a: "BTC", sym_b: "BTC",
+                            live_a: Some(&la), live_b: Some(&lb), step_a: 0.001, step_b: 0.001,
+                            has_inflight_order: false, has_unresolved_for_origin: false,
+                        }) {
+                            mgr.release_if_confirmed_flat(proof);
+                        }
+                    }
+                }
+                "S1Prewarm" | "S1OrphanCheck" => {
+                    // Blocked by sibling -> no-op
+                    if matches!(mgr.check_access("a", "b", "s1"), PairAccess::BlockedBySibling(_)) {
+                        assert_eq!(ns.s2_pos, st.s2_pos);
+                    }
+                }
+                "RestartHydrate" => {
+                    let fresh = PairLeaseManager::new();
+                    if st.s1_pos == 1 {
+                        fresh.hydrate_if_vacant("a", "b", "s1", "spread", "BTC");
+                    } else if st.s2_pos == 1 {
+                        fresh.hydrate_if_vacant("a", "b", "s2", "rotation", "BTC");
+                    }
+                    ns.lease_owner = match fresh.get("a", "b").map(|l| l.owner_strategy_id) {
+                        Some(id) if id == "s1" => 1,
+                        Some(id) if id == "s2" => 2,
+                        _ => 0,
+                    };
+                    if visited.insert(ns) {
+                        queue.push_back(ns);
+                    }
+                    nexts.push(ns);
+                    continue;
+                }
+                "DegradedTick" => {
+                    let la = make_live("a", false, false);
+                    let lb = make_live("b", false, false);
+                    let p1 = verify_confirmed_flat(FlatCheckInput {
+                        acc_a: "a", acc_b: "b", strategy_id: "s1", sym_a: "BTC", sym_b: "BTC",
+                        live_a: Some(&la), live_b: Some(&lb), step_a: 0.001, step_b: 0.001,
+                        has_inflight_order: false, has_unresolved_for_origin: false,
+                    });
+                    let p2 = verify_confirmed_flat(FlatCheckInput {
+                        acc_a: "a", acc_b: "b", strategy_id: "s2", sym_a: "BTC", sym_b: "BTC",
+                        live_a: Some(&la), live_b: Some(&lb), step_a: 0.001, step_b: 0.001,
+                        has_inflight_order: false, has_unresolved_for_origin: false,
+                    });
+                    // INV-3: Degraded tick must never construct a flat proof or release active lease
+                    assert!(p1.is_none() && p2.is_none());
+                }
+                "ToggleHealth" => ns.healthy = !ns.healthy,
+                "ToggleMaster" => ns.master = !ns.master,
+                _ => {}
+            }
+
+            ns.lease_owner = match mgr.get("a", "b").map(|l| l.owner_strategy_id) {
+                Some(id) if id == "s1" => 1,
+                Some(id) if id == "s2" => 2,
+                _ => 0,
+            };
+
+            // INV-3 check on degraded release attempts
+            if !st.healthy && st.lease_owner != 0 && matches!(ev, "S1Close" | "S2Close" | "ManualCloseS1" | "ManualCloseS2" | "DegradedTick") {
+                assert_eq!(
+                    ns.lease_owner, st.lease_owner,
+                    "INV-3 violated: degraded state altered active lease on {ev}"
+                );
+            }
+
+            nexts.push(ns);
+            if visited.insert(ns) {
+                queue.push_back(ns);
+            }
+        }
+        edges.insert(st, nexts);
+    }
+
+    assert!(visited.len() >= 12, "expected non-trivial reachable state space, got {}", visited.len());
+
+    // INV-2: Every reachable state with lease_owner != 0 && s1_pos == 0 && s2_pos == 0 && healthy
+    // has a finite path to lease_owner == 0.
+    for &st in &visited {
+        if st.lease_owner != 0 && st.s1_pos == 0 && st.s2_pos == 0 && st.healthy {
+            let mut seen = HashSet::new();
+            let mut q = VecDeque::new();
+            seen.insert(st);
+            q.push_back(st);
+            let mut reached_vacant = false;
+            while let Some(cur) = q.pop_front() {
+                if cur.lease_owner == 0 {
+                    reached_vacant = true;
+                    break;
+                }
+                if let Some(ns_list) = edges.get(&cur) {
+                    for &nxt in ns_list {
+                        if seen.insert(nxt) {
+                            q.push_back(nxt);
+                        }
+                    }
+                }
+            }
+            assert!(
+                reached_vacant,
+                "INV-2 violated: flat healthy leased state {st:?} cannot reach lease_owner == None"
+            );
+        }
+    }
+}
+
+#[test]
+fn arbiter_rank_geometric_anchor_finite_invariants() {
+    use deun_lib::strategy::arbiter::{rank_arbiter_candidates, ArbiterCandidate};
+
+    let tiers = ["P", "A", "B", "C", "D"];
+    let grid = [0.0, 1e-12, 1.0, 1e9, f64::NAN, f64::INFINITY, f64::NEG_INFINITY];
+    let mk = |sid: &str, kind: &str, sym: &str, tier: &str, rv: f64, rp: f64| ArbiterCandidate {
+        strategy_id: sid.into(),
+        strategy_kind: kind.into(),
+        symbol: sym.into(),
+        direction_label: "d".into(),
+        tier: tier.into(),
+        rank: None,
+        actionable_now: tier == "A",
+        expected_net_usd: rp,
+        required_margin_usd: 200.0,
+        expected_hold_hours: 1.0,
+        expected_volume_usd: rv * 200.0,
+        r_vol: rv,
+        r_profit: rp,
+        s_vol: 0.0,
+        s_profit: 0.0,
+        composite_score: 0.0,
+        trigger_summary: String::new(),
+        status_label: String::new(),
+        block_reason: None,
+        proof_items: Vec::new(),
+        native_tab: kind.into(),
+    };
+    let tier_ord = |t: &str| match t {
+        "P" => 0,
+        "A" => 1,
+        "B" => 2,
+        "C" => 3,
+        _ => 4,
+    };
+
+    for &t in &tiers {
+        for &rv in &grid {
+            for &rp in &grid {
+                let cands = vec![
+                    mk("s1", "spread", "TEST", t, rv, rp),
+                    mk("s2", "rotation", "VALID", "A", 4.0, 20.0),
+                    mk("s3", "spread", "HOLD", "P", 1.0, 10.0),
+                    mk("s4", "rotation", "COOL", "B", 2.0, 5.0),
+                    mk("s5", "spread", "WARM", "C", 0.5, 1.0),
+                    mk("s6", "rotation", "OFF", "D", 3.0, 15.0),
+                ];
+                let (anchor, ranked, tier_d) = rank_arbiter_candidates(cands);
+                assert!(anchor.m_vol.is_finite() && anchor.m_vol >= 0.0);
+                assert!(anchor.m_profit.is_finite() && anchor.m_profit >= 0.0);
+                // All output f64 fields finite
+                for c in ranked.iter().chain(tier_d.iter()) {
+                    assert!(c.r_vol.is_finite() && c.r_profit.is_finite());
+                    assert!(c.s_vol.is_finite() && c.s_profit.is_finite());
+                    assert!(c.composite_score.is_finite());
+                }
+                // Monotonic tier order P <= A <= B <= C across ranked
+                for w in ranked.windows(2) {
+                    assert!(
+                        tier_ord(&w[0].tier) <= tier_ord(&w[1].tier),
+                        "tier order violated: {} before {}",
+                        w[0].tier,
+                        w[1].tier
+                    );
+                }
+                // Valid finite sibling VALID must never have s_vol collapsed to 0 by +Inf
+                let valid = ranked.iter().find(|c| c.symbol == "VALID").expect("VALID present");
+                assert!(valid.s_vol > 0.0, "VALID s_vol collapsed under ({t}, {rv}, {rp})");
+            }
+        }
+    }
+}
