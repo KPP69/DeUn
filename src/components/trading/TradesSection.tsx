@@ -1,4 +1,4 @@
-import { Badge, DataTable, EmptyState, SymbolLabel } from "../ui";
+import { Badge, Button, DataTable, EmptyState, SymbolLabel } from "../ui";
 import PageState from "../PageState";
 import { fmtPrice, fmtQty, fmtTimeSmart } from "../../lib/format";
 import type { OrderInfo, TradeInfo } from "../../lib/types";
@@ -25,7 +25,7 @@ export default function TradesSection({
   if (loading) {
     return <PageState loading loadingText="加载成交记录…" />;
   }
-  if (error) {
+  if (error && fills.length === 0) {
     return <PageState error={`成交记录加载失败：${error}`} onRetry={onRetry} />;
   }
 
@@ -39,7 +39,16 @@ export default function TradesSection({
   return sorted.length === 0 ? (
     <EmptyState>暂无成交 — 订单成交后，成交明细（含手续费）会显示在这里。</EmptyState>
   ) : (
-    <DataTable
+    <div>
+      {error && (
+        <div className="mb-2 flex items-center justify-between gap-2 rounded-[var(--r-md)] border border-[var(--amber-bdr)] bg-[var(--amber-bg)] px-3 py-1.5 text-[11.5px] text-[var(--amber)]">
+          <span className="truncate">成交刷新暂时失败（保留上次数据）：{error}</span>
+          <Button size="sm" variant="secondary" onClick={onRetry}>
+            重试
+          </Button>
+        </div>
+      )}
+      <DataTable
       headers={["时间", "账户 · 交易所", "标的", "方向", "数量", "价格", "手续费", "来源"]}
       minWidth={860}
       colWidths={["12%", "18%", "10%", "10%", "10%", "10%", "15%", "15%"]}
@@ -68,6 +77,7 @@ export default function TradesSection({
           <span key="o" className="block truncate">{origin != null ? originLabel(origin) : "—"}</span>,
         ];
       })}
-    />
+      />
+    </div>
   );
 }

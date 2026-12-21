@@ -175,9 +175,14 @@ export function useMarketSearch() {
   const onRefresh = useCallback(async () => {
     setRefreshing(true);
     try {
-      const r = await api.refreshMarketCatalog(checked);
-      await api.refreshQuotes(checked, true);
-      if (r.updatedAt > 0) setCacheUpdatedAt(r.updatedAt);
+      const staleCatalog =
+        !cacheUpdatedAt || Date.now() - cacheUpdatedAt > 10 * 60_000;
+      if (staleCatalog) {
+        const r = await api.refreshMarketCatalog(checked);
+        if (r.updatedAt > 0) setCacheUpdatedAt(r.updatedAt);
+      } else {
+        await api.refreshQuotes(checked, true);
+      }
       refreshStatus();
       const { submittedQuery: latestQuery, checked: latestChecked } =
         useDataUiStore.getState();
@@ -187,7 +192,7 @@ export function useMarketSearch() {
     } finally {
       setRefreshing(false);
     }
-  }, [checked, runSearch, refreshStatus, setCacheUpdatedAt]);
+  }, [checked, cacheUpdatedAt, runSearch, refreshStatus, setCacheUpdatedAt]);
 
   return {
     query,

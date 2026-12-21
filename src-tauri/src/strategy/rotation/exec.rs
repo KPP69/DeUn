@@ -21,7 +21,7 @@ use crate::strategy::pool::effective_margin_key;
 use crate::strategy::rotation::corridor::{
     can_safely_rebase, compute_corridor_plan_with_config, cross_corridor_fraction,
     is_close_corridor_breached, tighten_corridor_with_native_liq, CorridorConfig, CorridorPlan,
-    LegMarginSpec, AUTO_MONITOR_CLOSE_FRACTION, OPEN_FEE_SLIPPAGE_BUFFER,
+    LegMarginSpec, AUTO_MONITOR_CLOSE_FRACTION,
 };
 use crate::strategy::rotation::maker::{
     execute_two_leg_with_cancel, LegExecSpec, TwoLegExecCtx, TwoLegOutcome, ORPHAN_SLIPPAGE_STEPS,
@@ -1349,7 +1349,20 @@ pub async fn tick_rotation_strategy(
                     notional_usd,
                     ts,
                 });
-                legs.elastic_tp_bps = cur_row.map(|r| r.elastic_tp_bps);
+                let has_better_candidate = cur_row.is_some_and(|cur| {
+                    report.rows.iter().any(|r| {
+                        r.tradable
+                            && !r.symbol.eq_ignore_ascii_case(&base_sym)
+                            && (!cur.tradable || r.rank_score > cur.rank_score)
+                    })
+                });
+                legs.elastic_tp_bps = cur_row.map(|r| {
+                    if has_better_candidate {
+                        r.elastic_tp_bps
+                    } else {
+                        r.elastic_tp_bps * 1.5
+                    }
+                });
                 legs.auto_hold_min = cur_row.map(|r| r.auto_hold_min);
                 legs.auto_hold_max = cur_row.map(|r| r.auto_hold_max);
                 legs.pay_next_funding_ms = cur_row.and_then(|r| r.pay_next_funding_ms);
@@ -2077,30 +2090,25 @@ fn is_switch_migration_justified(
     rows: &[RotationSignalRow],
     hold_minutes_max: f64,
 ) -> bool {
+    let Some(cur) = cur_row else {
+        return false;
+    };
     let Some(best) = rows
         .iter()
         .find(|r| r.tradable && !r.symbol.eq_ignore_ascii_case(base_sym))
     else {
         return false;
     };
-    let cur_spread_1h_bps = cur_row
-        .map(|r| {
-            if direction_matches(state_dir, &r.direction) {
-                r.gross_spread_1h_bps
-            } else {
-                -r.gross_spread_1h_bps
-            }
-        })
-        .unwrap_or(0.0);
-    let cur_eff_cost = cur_row
-        .map(|r| {
-            if r.effective_cost_bps.is_finite() && r.effective_cost_bps > 0.0 {
-                r.effective_cost_bps
-            } else {
-                r.round_trip_fee_bps + r.depth_cost_bps.unwrap_or(0.0).max(0.0)
-            }
-        })
-        .unwrap_or(0.0);
+    let cur_spread_1h_bps = if direction_matches(state_dir, &cur.direction) {
+        cur.gross_spread_1h_bps
+    } else {
+        -cur.gross_spread_1h_bps
+    };
+    let cur_eff_cost = if cur.effective_cost_bps.is_finite() && cur.effective_cost_bps > 0.0 {
+        cur.effective_cost_bps
+    } else {
+        cur.round_trip_fee_bps + cur.depth_cost_bps.unwrap_or(0.0).max(0.0)
+    };
     let best_eff_cost = if best.effective_cost_bps.is_finite() && best.effective_cost_bps > 0.0 {
         best.effective_cost_bps
     } else {
@@ -2119,7 +2127,7 @@ fn is_switch_migration_justified(
     const MIGRATION_DECAY_LAMBDA: f64 = 0.08;
     let decayed_gain_bps =
         gain_1h_bps * (1.0 - (-MIGRATION_DECAY_LAMBDA * h_next).exp()) / MIGRATION_DECAY_LAMBDA;
-    decayed_gain_bps >= 0.5 * cur_eff_cost + best_eff_cost
+    decayed_gain_bps >= 1.2 * (0.5 * cur_eff_cost + best_eff_cost)
 }
 
 fn sum_leg_positions(
@@ -2378,8 +2386,18 @@ fn build_corridor_for_holding(
         maintenance_margin_fraction: inst_b.maintenance_margin_fraction,
         is_long: !long_a,
     };
-    let plan =
-        build_corridor_with_locked_leverage(anchor, state.safe_leverage, spec_a, spec_b, params)?;
+    let fee_a = account_fees_fraction(&deps.db, &inst.leg_a.account_id).unwrap_or((0.0, 0.0));
+    let fee_b = account_fees_fraction(&deps.db, &inst.leg_b.account_id).unwrap_or((0.0, 0.0));
+    let caps = venue_post_only_caps(&inst.leg_a.exchange_id, &inst.leg_b.exchange_id);
+    let rt_fee_bps = fallback_round_trip_fee_bps_with_caps(params.maker_leg_mode, fee_a, fee_b, caps);
+    let plan = build_corridor_with_locked_leverage_and_buffer(
+        anchor,
+        state.safe_leverage,
+        spec_a,
+        spec_b,
+        params,
+        crate::strategy::rotation::corridor::dynamic_corridor_buffer_fraction(None, rt_fee_bps),
+    )?;
     let (liq_a, liq_b) = observe_liq_prices(deps, inst, sym_a, sym_b);
     Some(tighten_corridor_with_native_liq(
         plan,
@@ -2390,12 +2408,31 @@ fn build_corridor_for_holding(
     ))
 }
 
+#[cfg(test)]
 fn build_corridor_with_locked_leverage(
     anchor: f64,
     locked_safe_leverage: Option<f64>,
     spec_a: LegMarginSpec,
     spec_b: LegMarginSpec,
     params: &RotationParams,
+) -> Option<CorridorPlan> {
+    build_corridor_with_locked_leverage_and_buffer(
+        anchor,
+        locked_safe_leverage,
+        spec_a,
+        spec_b,
+        params,
+        crate::strategy::rotation::corridor::OPEN_FEE_SLIPPAGE_BUFFER,
+    )
+}
+
+fn build_corridor_with_locked_leverage_and_buffer(
+    anchor: f64,
+    locked_safe_leverage: Option<f64>,
+    spec_a: LegMarginSpec,
+    spec_b: LegMarginSpec,
+    params: &RotationParams,
+    buffer_fraction: f64,
 ) -> Option<CorridorPlan> {
     if !anchor.is_finite() || anchor <= 0.0 {
         return None;
@@ -2422,7 +2459,7 @@ fn build_corridor_with_locked_leverage(
         anchor,
         spec_a,
         spec_b,
-        CorridorConfig::auto_for(params.min_corridor_pct, OPEN_FEE_SLIPPAGE_BUFFER),
+        CorridorConfig::auto_for(params.min_corridor_pct, buffer_fraction),
     )
 }
 
@@ -3840,6 +3877,29 @@ async fn reconcile_real_funding_payments_with_sync(
         ad_b.query_funding_payments(&inst.leg_b.account_id, sym_b, opened_at),
     );
     let (Ok(pa), Ok(pb)) = (res_a, res_b) else {
+        // Fallback: if both legs expose real exchange-reported `cum_funding_usd` on their live
+        // positions, update `accrued_funding_usd` without claiming a full ledger reconcile.
+        let live_all = sync.live_states();
+        if let (Some(la), Some(lb)) = (
+            live_all.iter().find(|l| l.account_id == inst.leg_a.account_id),
+            live_all.iter().find(|l| l.account_id == inst.leg_b.account_id),
+        ) {
+            let fa = la
+                .positions
+                .iter()
+                .find(|p| p.symbol.eq_ignore_ascii_case(sym_a))
+                .and_then(|p| p.cum_funding_usd)
+                .filter(|v| v.is_finite());
+            let fb = lb
+                .positions
+                .iter()
+                .find(|p| p.symbol.eq_ignore_ascii_case(sym_b))
+                .and_then(|p| p.cum_funding_usd)
+                .filter(|v| v.is_finite());
+            if let (Some(a), Some(b)) = (fa, fb) {
+                state.accrued_funding_usd = a + b;
+            }
+        }
         return false;
     };
     if pa.is_empty() && pb.is_empty() {
@@ -3968,15 +4028,29 @@ fn check_conservative_spread_gate(
     } else {
         best.round_trip_fee_bps + best.depth_cost_bps.unwrap_or(0.0).max(0.0)
     };
+    let lambda_f = crate::strategy::funding::estimate_funding_decay_lambda(
+        best.gross_spread_1h_bps,
+        next_spread_1h_bps,
+        1.0,
+    );
+    let adverse_basis = best.basis_bps.map(|b| (-b).max(0.0)).unwrap_or(0.0);
+    let tail_depth = (best.stress_cost_bps - c_eff).max(0.0);
+    let sigma_basis = (adverse_basis + 0.35 * tail_depth).clamp(1.0, 150.0);
+    let stress_clamped = if best.stress_cost_bps.is_finite() {
+        best.stress_cost_bps.clamp(0.0, 150.0)
+    } else {
+        0.0
+    };
+    let sigma_mark_1h_pct = (0.35 + 0.01 * stress_clamped).clamp(0.35, 2.5);
     let ev = crate::strategy::funding::evaluate_survival_ev(
         &crate::strategy::funding::SurvivalEvInput {
             s_1h_bps: cons_1h_bps,
             c_eff_bps: c_eff,
-            lambda_f: 0.08,
-            sigma_basis_bps: best.depth_cost_bps.unwrap_or(1.0).clamp(1.0, 50.0),
+            lambda_f,
+            sigma_basis_bps: sigma_basis,
             kappa_b: 1.0,
             close_corridor_pct: best.close_corridor_pct.max(0.5),
-            sigma_mark_1h_pct: 0.45,
+            sigma_mark_1h_pct,
         },
     );
     if !ev.feasible || ev.net_apr_pct + 1e-9 < params.min_apr_pct {
@@ -4418,6 +4492,7 @@ mod tests {
             last_ledger_reconcile_ms: None,
             last_settled_ms_a: None,
             last_settled_ms_b: None,
+            mild_neg_since_ms: None,
             entry_fee_usd: None,
             last_funding_bucket: None,
             last_funding_ts_ms: None,
@@ -4869,8 +4944,27 @@ mod tests {
             120.0,
         ));
 
-        // +12.0 bps/h over 2h = 24.0 bps >= 0.5*cur_eff + best_eff -> accept!
-        let payback_ok = sample_signal_row("ETH", "longAShortB", true, 13.0, 12.0);
+        // Missing current row -> MUST reject (never migrate blindly without live current row).
+        let payback_ok = sample_signal_row("ETH", "longAShortB", true, 15.0, 12.0);
+        assert!(!is_switch_migration_justified(
+            "BTC",
+            Some(DirectionChoice::LongAShortB),
+            None,
+            std::slice::from_ref(&payback_ok),
+            120.0,
+        ));
+
+        // +12.0 bps/h over 2h (decayed ~22.2 bps) < 1.2x * (0.5*13 + 13) = 23.4 bps -> reject!
+        let below_hurdle = sample_signal_row("ETH", "longAShortB", true, 13.0, 12.0);
+        assert!(!is_switch_migration_justified(
+            "BTC",
+            Some(DirectionChoice::LongAShortB),
+            Some(&cur),
+            &[below_hurdle],
+            120.0,
+        ));
+
+        // +14.0 bps/h over 2h (decayed ~25.9 bps) >= 1.2x * (0.5*cur_eff + best_eff) -> accept!
         assert!(is_switch_migration_justified(
             "BTC",
             Some(DirectionChoice::LongAShortB),
@@ -5319,7 +5413,7 @@ mod tests {
             100.0,
             spec_a,
             spec_b,
-            CorridorConfig::auto_for(params.min_corridor_pct, OPEN_FEE_SLIPPAGE_BUFFER),
+            CorridorConfig::auto_for(params.min_corridor_pct, crate::strategy::rotation::corridor::OPEN_FEE_SLIPPAGE_BUFFER),
         )
         .expect("computed plan");
         assert_eq!(fallback.safe_leverage, computed.safe_leverage);
@@ -6130,6 +6224,7 @@ mod tests {
             last_ledger_reconcile_ms: None,
             last_settled_ms_a: None,
             last_settled_ms_b: None,
+            mild_neg_since_ms: None,
             entry_fee_usd: None,
             last_funding_ts_ms: Some(2_000),
             closed_tranche_notional_usd: 150.0,
@@ -6421,6 +6516,7 @@ mod tests {
             last_ledger_reconcile_ms: None,
             last_settled_ms_a: None,
             last_settled_ms_b: None,
+            mild_neg_since_ms: None,
             entry_fee_usd: None,
             ..Default::default()
         };

@@ -84,6 +84,10 @@ pub const SETTLEMENT_DEFER_WINDOW_MS: i64 = 5 * 60_000;
 /// Severe negative gross APR threshold (%) that escalates funding-flip exit to `urgent = true`.
 pub const SEVERE_NEGATIVE_APR_PCT: f64 = -20.0;
 
+/// Persistence debounce (ms) for mild negative funding flips (`-20% <= gross APR < 0%`)
+/// so transient 1-tick negative blips do not trigger unnecessary close churn (`60` seconds).
+pub const MILD_NEG_DEBOUNCE_MS: i64 = 60_000;
+
 /// Maximum soft-extension duration (seconds) past `max_hold` when carry is still positive
 /// and real net PnL is negative (`60` minutes).
 pub const MAX_HOLD_SOFT_EXTEND_SEC: i64 = 3600;
@@ -170,6 +174,10 @@ pub struct RotationState {
     pub last_settled_ms_a: Option<i64>,
     #[serde(default)]
     pub last_settled_ms_b: Option<i64>,
+    /// Timestamp (epoch ms) when mild negative funding (`-20% <= gross APR < 0%`) was first
+    /// continuously observed during `Holding`, cleared whenever carry returns `>= 0%`.
+    #[serde(default)]
+    pub mild_neg_since_ms: Option<i64>,
     /// Realized entry fee (USD, signed: `0.0` for zero-fee venues, negative for maker rebates)
     /// recorded when opening fills complete so manual/close settlement uses exact `entry + exit`.
     #[serde(default)]
@@ -215,6 +223,7 @@ impl RotationState {
         self.last_ledger_reconcile_ms = None;
         self.last_settled_ms_a = None;
         self.last_settled_ms_b = None;
+        self.mild_neg_since_ms = None;
         self.entry_fee_usd = None;
         self.last_funding_bucket = None;
         self.last_funding_ts_ms = None;
@@ -644,24 +653,39 @@ pub fn step(
 
             // 3. Two-zone funding reversal stop-bleed (bypasses min_hold_sec):
             //    - Severe bleed (gross APR < -20%): urgent immediate exit (`StopBleedUrgent`).
-            //    - Mild flip (-20% <= gross APR < 0%): non-urgent basis-reversion exit (`BasisReversionExit`).
+            //    - Mild flip (-20% <= gross APR < 0%): 60s persistence debounce before non-urgent exit.
             if let Some(g) = current_gross_apr_pct {
-                if g < 0.0 {
-                    let urgent = g < SEVERE_NEGATIVE_APR_PCT;
+                if g < SEVERE_NEGATIVE_APR_PCT {
+                    next.mild_neg_since_ms = None;
                     next.phase = RotationPhase::Closing;
-                    next.close_urgent = urgent;
+                    next.close_urgent = true;
                     next.wait_started_ms = Some(now_ms);
-                    next.last_reason = Some(if urgent {
-                        format!("实时费率差严重倒贴 ({g:.1}%)，紧急平仓止血")
-                    } else {
-                        "实时费率差反转倒贴，提前平仓避险".to_string()
-                    });
+                    next.last_reason =
+                        Some(format!("实时费率差严重倒贴 ({g:.1}%)，紧急平仓止血"));
                     next.close_reason = Some("negative_funding".into());
                     cmds.push(RotationCommand::StartClose {
                         reason: "negative_funding".into(),
-                        urgent,
+                        urgent: true,
                     });
                     return (next, cmds);
+                } else if g < 0.0 {
+                    let since = *next.mild_neg_since_ms.get_or_insert(now_ms);
+                    if now_ms.saturating_sub(since) >= MILD_NEG_DEBOUNCE_MS {
+                        next.mild_neg_since_ms = None;
+                        next.phase = RotationPhase::Closing;
+                        next.close_urgent = false;
+                        next.wait_started_ms = Some(now_ms);
+                        next.last_reason =
+                            Some("实时费率差持续反转倒贴超过 60s，提前平仓避险".to_string());
+                        next.close_reason = Some("negative_funding".into());
+                        cmds.push(RotationCommand::StartClose {
+                            reason: "negative_funding".into(),
+                            urgent: false,
+                        });
+                        return (next, cmds);
+                    }
+                } else {
+                    next.mild_neg_since_ms = None;
                 }
             }
 
@@ -897,6 +921,7 @@ mod tests {
             last_ledger_reconcile_ms: None,
             last_settled_ms_a: None,
             last_settled_ms_b: None,
+            mild_neg_since_ms: None,
             entry_fee_usd: None,
             last_funding_bucket: Some(472_222),
             last_funding_ts_ms: Some(1_700_000_000_000),
@@ -2225,10 +2250,10 @@ mod tests {
         let mut holding = populated_state(RotationPhase::Holding);
         holding.opened_at_ms = Some(10_000);
 
-        // Only 10 seconds held (< min_hold_sec) and 2 minutes before settlement,
-        // but gross APR reversed negative -> MUST close immediately to avoid paying funding!
+        // Mild negative (-12.5%) applies a 60s persistence debounce before non-urgent exit:
+        // first tick records `mild_neg_since_ms` and stays Holding (no 1-tick churn).
         let now = 20_000;
-        let (s_rev, c_rev) = step(
+        let (s_first, _) = step(
             &holding,
             RotationEvent::HoldingTick {
                 now_ms: now,
@@ -2243,10 +2268,54 @@ mod tests {
             },
             &params,
         );
+        assert_eq!(s_first.phase, RotationPhase::Holding);
+        assert_eq!(s_first.mild_neg_since_ms, Some(now));
+
+        // After 60s of continuous mild negative carry (still < min_hold_sec and within
+        // settlement defer window), transitions to Closing (`urgent: false`).
+        let now_after = now + MILD_NEG_DEBOUNCE_MS;
+        let (s_rev, c_rev) = step(
+            &s_first,
+            RotationEvent::HoldingTick {
+                now_ms: now_after,
+                legs: hedged_legs(3_000.0),
+                step_a: 0.001,
+                step_b: 0.001,
+                corridor: None,
+                current_gross_apr_pct: Some(-12.5),
+                current_net_apr_pct: Some(-20.0),
+                next_funding_time_ms: Some(now_after + 2 * 60_000),
+                switch_migration_justified: false,
+            },
+            &params,
+        );
         assert_eq!(s_rev.phase, RotationPhase::Closing);
         assert!(matches!(
             &c_rev[0],
             RotationCommand::StartClose { reason, urgent: false }
+            if reason == "negative_funding"
+        ));
+
+        // Severe bleed (< -20%) still exits immediately with `urgent: true` (zero debounce).
+        let (s_sev, c_sev) = step(
+            &holding,
+            RotationEvent::HoldingTick {
+                now_ms: now,
+                legs: hedged_legs(3_000.0),
+                step_a: 0.001,
+                step_b: 0.001,
+                corridor: None,
+                current_gross_apr_pct: Some(-25.0),
+                current_net_apr_pct: Some(-30.0),
+                next_funding_time_ms: Some(now + 2 * 60_000),
+                switch_migration_justified: false,
+            },
+            &params,
+        );
+        assert_eq!(s_sev.phase, RotationPhase::Closing);
+        assert!(matches!(
+            &c_sev[0],
+            RotationCommand::StartClose { reason, urgent: true }
             if reason == "negative_funding"
         ));
     }
@@ -2649,6 +2718,7 @@ mod tests {
             last_ledger_reconcile_ms: None,
             last_settled_ms_a: None,
             last_settled_ms_b: None,
+            mild_neg_since_ms: None,
             entry_fee_usd: None,
             closed_tranche_notional_usd: 600.0,
             closed_tranche_fee_usd: 0.72,

@@ -483,6 +483,39 @@ pub fn median_saturate(val: f64, median: f64) -> f64 {
     (val / (val + median)).clamp(0.0, 1.0)
 }
 
+/// Minimum optimal holding horizon floor in hours (`5` minutes = `1/12` h) so ultra-low-cost
+/// pairs can achieve lossless high-velocity turnover without artificial 15-minute throttling.
+pub const MIN_SURVIVAL_HOLD_HOURS: f64 = 1.0 / 12.0;
+
+/// Conservative online funding-spread decay hazard rate (`h^-1`) when no next-interval preview
+/// is published (`0.12/h` ≈ 5.8h half-life).
+pub const DEFAULT_DECAY_LAMBDA_NO_NEXT: f64 = 0.12;
+
+/// Logarithmic online funding-spread decay hazard rate (`h^-1`) inferred purely from live vs
+/// next-interval funding spread over `interval_hours`, with a conservative floor when absent.
+pub fn estimate_funding_decay_lambda(
+    gross_spread_1h_bps: f64,
+    next_spread_1h_bps: Option<f64>,
+    interval_hours: f64,
+) -> f64 {
+    let dt_h = if interval_hours.is_finite() && interval_hours > 0.0 {
+        interval_hours.max(1.0)
+    } else {
+        1.0
+    };
+    match next_spread_1h_bps {
+        Some(ns) if ns.is_finite() && gross_spread_1h_bps.is_finite() && gross_spread_1h_bps > 0.0 => {
+            if ns < gross_spread_1h_bps {
+                let ratio = (ns / gross_spread_1h_bps).clamp(0.05, 1.0);
+                (-ratio.ln() / dt_h).clamp(0.04, 2.0)
+            } else {
+                0.06
+            }
+        }
+        _ => DEFAULT_DECAY_LAMBDA_NO_NEXT,
+    }
+}
+
 /// Pure real-time data inputs for continuous survival-EV evaluation (zero static asset/time/depth fences).
 #[derive(Clone, Copy, Debug)]
 pub struct SurvivalEvInput {
@@ -560,7 +593,7 @@ pub fn evaluate_survival_ev(input: &SurvivalEvInput) -> SurvivalEvEval {
 
     // Brownian Mean First Passage Time conservative survival horizon (50% of d^2 / sigma^2).
     let ratio = d_close / sig_m;
-    let h_diff_hours = (0.50 * ratio * ratio).clamp(0.25, 720.0);
+    let h_diff_hours = (0.50 * ratio * ratio).clamp(MIN_SURVIVAL_HOLD_HOURS, 720.0);
 
     let carry_at = |t_h: f64| -> f64 {
         if lam > 1e-9 {
@@ -570,12 +603,14 @@ pub fn evaluate_survival_ev(input: &SurvivalEvInput) -> SurvivalEvEval {
         }
     };
     let ou_risk_at = |t_h: f64| -> f64 {
-        0.25 * sig_b * (1.0 - (-2.0 * kappa_b * t_h).exp()).max(0.0).sqrt()
+        let ou_sat = 0.25 * sig_b * (1.0 - (-2.0 * kappa_b * t_h).exp()).max(0.0).sqrt();
+        let tail_disp = 0.08 * sig_b * (t_h / h_diff_hours.max(1e-6)).clamp(0.0, 1.0).sqrt();
+        ou_sat + tail_disp
     };
     let ev_at = |t_h: f64| -> f64 { carry_at(t_h) - c_eff - ou_risk_at(t_h) };
 
     if !c_eff.is_finite() || s0 <= 0.0 {
-        let h_opt = h_diff_hours.clamp(0.25, 1.0);
+        let h_opt = h_diff_hours.clamp(MIN_SURVIVAL_HOLD_HOURS, 1.0);
         let ev = if c_eff.is_finite() {
             ev_at(h_opt)
         } else {
@@ -605,18 +640,21 @@ pub fn evaluate_survival_ev(input: &SurvivalEvInput) -> SurvivalEvEval {
         Some(c_eff / s0)
     };
 
-    // Find earliest risk-adjusted breakeven T_risk_be in [0.25, h_diff_hours] where EV(T) >= 0.
-    // Because EV(T) is concave-then-decreasing under exponential decay, also track best EV on grid.
+    // Find earliest risk-adjusted breakeven T_risk_be in [MIN_SURVIVAL_HOLD_HOURS, h_diff_hours]
+    // where EV(T) >= 0. Because EV(T) is concave-then-decreasing under exponential decay, also
+    // track best EV on grid.
     let mut best_t = h_diff_hours;
     let mut best_ev = ev_at(h_diff_hours);
     let mut first_nonneg_t: Option<f64> = None;
 
-    let steps = 48usize;
-    let log_lo = 0.25_f64.ln();
+    let steps = 56usize;
+    let log_lo = MIN_SURVIVAL_HOLD_HOURS.ln();
     let log_hi = h_diff_hours.ln();
     for i in 0..=steps {
         let frac = i as f64 / steps as f64;
-        let t = (log_lo + frac * (log_hi - log_lo)).exp().clamp(0.25, h_diff_hours);
+        let t = (log_lo + frac * (log_hi - log_lo))
+            .exp()
+            .clamp(MIN_SURVIVAL_HOLD_HOURS, h_diff_hours);
         let ev = ev_at(t);
         if ev >= 0.0 && first_nonneg_t.is_none() {
             first_nonneg_t = Some(t);
@@ -802,6 +840,29 @@ mod tests {
         assert!(breakeven_high_vol > breakeven_high_fund);
         // Breakeven-positive always beats negative expected net PnL
         assert!(breakeven_high_fund > negative_net);
+    }
+
+    #[test]
+    fn logarithmic_decay_lambda_and_5m_hold_floor_behave_consistently() {
+        // 50% decay over 1h => ln(2) ≈ 0.693/h
+        let lam_drop = estimate_funding_decay_lambda(10.0, Some(5.0), 1.0);
+        assert!((lam_drop - 2.0_f64.ln()).abs() < 1e-6);
+        // Missing next preview falls back to conservative 0.18/h floor
+        assert_eq!(estimate_funding_decay_lambda(10.0, None, 1.0), DEFAULT_DECAY_LAMBDA_NO_NEXT);
+        // Ultra-low-cost positive-carry pair can reach optimal_hold_hours < 0.25h (down to 5m floor)
+        let ev = evaluate_survival_ev(&SurvivalEvInput {
+            s_1h_bps: 20.0,
+            c_eff_bps: 0.5,
+            lambda_f: 0.08,
+            sigma_basis_bps: 1.0,
+            kappa_b: 1.0,
+            close_corridor_pct: 2.0,
+            sigma_mark_1h_pct: 0.35,
+        });
+        assert!(ev.feasible);
+        assert!(ev.expected_net_bps >= 0.0);
+        assert!(ev.optimal_hold_hours < 0.25);
+        assert!(ev.optimal_hold_hours >= MIN_SURVIVAL_HOLD_HOURS);
     }
 
     #[test]

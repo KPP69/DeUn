@@ -21,9 +21,10 @@ use crate::core::types::OrderBook;
 use crate::data_engine::realtime::RealtimeEngine;
 use crate::market::catalog::MarketCatalog;
 use crate::strategy::funding::{
-    dec_to_f64, evaluate_funding_with_caps, evaluate_survival_ev, median_saturate,
-    omega_rank_score_tiered, DirectionChoice, FundingLegInput, MakerFeeRole, SurvivalEvEval,
-    SurvivalEvInput, OMEGA_WEIGHT_FUNDING, OMEGA_WEIGHT_VOLUME,
+    dec_to_f64, estimate_funding_decay_lambda, evaluate_funding_with_caps, evaluate_survival_ev,
+    median_saturate, omega_rank_score_tiered, DirectionChoice, FundingLegInput, MakerFeeRole,
+    SurvivalEvEval, SurvivalEvInput, MIN_SURVIVAL_HOLD_HOURS, OMEGA_WEIGHT_FUNDING,
+    OMEGA_WEIGHT_VOLUME,
 };
 use crate::strategy::guard::BOOK_STALE_MS;
 use crate::strategy::rotation::corridor::{
@@ -122,7 +123,7 @@ pub const DEFAULT_AUTO_HOLD_MIN: f64 = 60.0;
 pub const DEFAULT_AUTO_HOLD_MAX: f64 = 120.0;
 
 /// Discrete L2 breakpoint size multipliers evaluated from full margin down to `15%`.
-const L2_QTY_MULTIPLIERS: [f64; 6] = [1.0, 0.75, 0.55, 0.40, 0.25, 0.15];
+const L2_QTY_MULTIPLIERS: [f64; 7] = [1.0, 0.88, 0.75, 0.60, 0.45, 0.30, 0.15];
 
 /// Fee-elastic automatic rhythm derived continuously from all-in effective cost `C_eff` (bps)
 /// and live hourly funding spread `s_1h` (bps/h).
@@ -438,20 +439,16 @@ pub fn analyze_rotation_signals_with_pin(ctx: &RotationSignalCtx<'_>) -> Rotatio
         };
         let rt_fee_bps = dec_to_f64(fev.round_trip_fee_bps);
 
-        // Online funding decay hazard rate (h^-1): purely inferred from live vs next spread
-        // when published, else a gentle asset-agnostic baseline (0.08/h ~ 8.7h half-life).
-        let interval_h = inst_a
-            .funding_interval_hours
-            .or(inst_b.funding_interval_hours)
+        // Logarithmic online funding decay hazard rate (h^-1) using the faster per-leg
+        // settlement interval, with conservative online floor when next preview is absent.
+        let interval_h = [inst_a.funding_interval_hours, inst_b.funding_interval_hours]
+            .into_iter()
+            .flatten()
             .filter(|h| h.is_finite() && *h > 0.0)
+            .reduce(f64::min)
             .unwrap_or(1.0);
-        let lambda_f = match next_spread_1h_bps {
-            Some(ns) if gross_spread_1h_bps > 0.0 && ns < gross_spread_1h_bps => {
-                (((gross_spread_1h_bps - ns) / gross_spread_1h_bps).clamp(0.0, 0.90) / interval_h)
-                    .max(0.04)
-            }
-            _ => 0.08,
-        };
+        let lambda_f =
+            estimate_funding_decay_lambda(gross_spread_1h_bps, next_spread_1h_bps, interval_h);
 
         // Fixed leg-order mark basis `(mark_b - mark_a)/mid` for BasisMidlineRing & SQLite,
         // kept strictly separate from directional executable BBO basis to prevent double-inversion.
@@ -557,13 +554,14 @@ pub fn analyze_rotation_signals_with_pin(ctx: &RotationSignalCtx<'_>) -> Rotatio
                     let corridor_bps = corr.corridor_pct * 100.0;
                     let corr_solvent = corr.meets_min_corridor && corridor_bps >= 2.0 * c_stress;
 
-                    // Only penalize adverse (negative) executable basis + book spread; never punish
-                    // a favorable positive basis windfall as OU variance risk.
+                    // Only penalize adverse (negative) executable basis + excess tail depth
+                    // beyond `eff_depth` (avoiding double-counting `eff_depth` already in `c_eff`).
                     let adverse_basis = exec_basis
                         .or(dir_mark_basis)
                         .map(|b| (-b).max(0.0))
                         .unwrap_or(0.0);
-                    let sigma_basis = (eff_depth * 0.5 + adverse_basis * 0.5).clamp(1.0, 150.0);
+                    let tail_depth = (stress_4x - eff_depth).max(0.0);
+                    let sigma_basis = (adverse_basis + 0.35 * tail_depth).clamp(1.0, 150.0);
                     let sigma_mark_1h_pct = (0.35 + 0.01 * stress_4x.min(150.0)).clamp(0.35, 2.5);
 
                     let ev = evaluate_survival_ev(&SurvivalEvInput {
@@ -583,8 +581,10 @@ pub fn analyze_rotation_signals_with_pin(ctx: &RotationSignalCtx<'_>) -> Rotatio
                         && meets_min_notional
                         && ev.net_apr_pct >= params.min_apr_pct;
 
-                    let h_opt = ev.optimal_hold_hours.max(0.25);
-                    let v_rate = (2.0 * adj_notional) / h_opt;
+                    let h_opt = ev.optimal_hold_hours.max(MIN_SURVIVAL_HOLD_HOURS);
+                    let t_be = ev.breakeven_hours.unwrap_or(h_opt).max(0.0);
+                    let p_be_fill = (1.0 - (t_be / ev.h_diff_hours.max(1e-6)).clamp(0.0, 0.95)).max(0.05);
+                    let v_rate = (2.0 * adj_notional * p_be_fill) / h_opt;
                     let f_rate = (ev.expected_net_bps.max(0.0) / 10_000.0) * adj_notional / h_opt;
 
                     candidates.push(QtyCandidateEval {
@@ -806,7 +806,15 @@ pub fn analyze_rotation_signals_with_pin(ctx: &RotationSignalCtx<'_>) -> Rotatio
         let auto_hold_min = (ev.breakeven_hours.unwrap_or(ev.optimal_hold_hours) * 60.0)
             .clamp(2.0, 240.0)
             .min(auto_hold_max);
-        let auto_maker_timeout_sec = (15.0 + 12.0 * c_pos).clamp(15.0, 180.0);
+        let one_way_maker_saving_bps = match fev.resolved_maker_role {
+            MakerFeeRole::LegA => ((taker_a - maker_a) * 10_000.0).max(0.0),
+            MakerFeeRole::LegB => ((taker_b - maker_b) * 10_000.0).max(0.0),
+            MakerFeeRole::BothMaker | MakerFeeRole::AutoLowFee => {
+                (((taker_a - maker_a).max(taker_b - maker_b)) * 10_000.0).max(0.0)
+            }
+            MakerFeeRole::None => 0.0,
+        };
+        let auto_maker_timeout_sec = (5.0 + 8.0 * one_way_maker_saving_bps).clamp(5.0, 60.0);
 
         let maker_leg_label = match fev.resolved_maker_role {
             MakerFeeRole::LegA => "A 腿 Maker".to_string(),
@@ -886,8 +894,11 @@ pub fn analyze_rotation_signals_with_pin(ctx: &RotationSignalCtx<'_>) -> Rotatio
     let mut fresh_f = Vec::new();
 
     for r in &rows {
-        let hold_h = r.optimal_hold_hours.max(0.25);
-        let v_rate = (r.target_notional_usd.max(0.0) * 2.0) / (hold_h * margin_usd);
+        let hold_h = r.optimal_hold_hours.max(MIN_SURVIVAL_HOLD_HOURS);
+        let t_be = r.breakeven_hours.unwrap_or(hold_h).max(0.0);
+        let p_be_fill =
+            (1.0 - (t_be / r.diffusion_horizon_hours.max(1e-6)).clamp(0.0, 0.95)).max(0.05);
+        let v_rate = (r.target_notional_usd.max(0.0) * 2.0 * p_be_fill) / (hold_h * margin_usd);
         let f_rate = (r.expected_net_bps.max(0.0) / 10_000.0) * r.target_notional_usd.max(0.0)
             / (hold_h * margin_usd);
         if r.tradable {
@@ -912,8 +923,11 @@ pub fn analyze_rotation_signals_with_pin(ctx: &RotationSignalCtx<'_>) -> Rotatio
     };
 
     for r in &mut rows {
-        let hold_h = r.optimal_hold_hours.max(0.25);
-        let v_rate = (r.target_notional_usd.max(0.0) * 2.0) / (hold_h * margin_usd);
+        let hold_h = r.optimal_hold_hours.max(MIN_SURVIVAL_HOLD_HOURS);
+        let t_be = r.breakeven_hours.unwrap_or(hold_h).max(0.0);
+        let p_be_fill =
+            (1.0 - (t_be / r.diffusion_horizon_hours.max(1e-6)).clamp(0.0, 0.95)).max(0.05);
+        let v_rate = (r.target_notional_usd.max(0.0) * 2.0 * p_be_fill) / (hold_h * margin_usd);
         let f_rate = (r.expected_net_bps.max(0.0) / 10_000.0) * r.target_notional_usd.max(0.0)
             / (hold_h * margin_usd);
         let v_norm = median_saturate(v_rate, med_v);

@@ -51,7 +51,7 @@ export default function OrdersSection({
   if (loading) {
     return <PageState loading loadingText="加载委托挂单…" />;
   }
-  if (error) {
+  if (error && openOrders.length === 0) {
     return (
       <PageState
         error={`委托加载失败：${error}`}
@@ -62,6 +62,14 @@ export default function OrdersSection({
 
   return (
     <div>
+      {error && (
+        <div className="mb-2 flex items-center justify-between gap-2 rounded-[var(--r-md)] border border-[var(--amber-bdr)] bg-[var(--amber-bg)] px-3 py-1.5 text-[11.5px] text-[var(--amber)]">
+          <span className="truncate">委托刷新暂时失败（保留上次数据）：{error}</span>
+          <Button size="sm" variant="secondary" onClick={onRetry}>
+            重试
+          </Button>
+        </div>
+      )}
       <>
           {tradeAccounts.length === 0 ? (
             <EmptyState>还没有可交易账户 — 先在账户中心添加并连接。</EmptyState>

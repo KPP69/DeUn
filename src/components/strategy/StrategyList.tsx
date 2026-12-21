@@ -126,7 +126,7 @@ export default function StrategyList({
   if (loading && data === null) {
     return <PageState loading loadingText="加载策略…" />;
   }
-  if (error) {
+  if (error && data === null) {
     return <PageState error={`策略列表加载失败：${error}`} onRetry={onRetry} />;
   }
   if (instances.length === 0) {
@@ -142,6 +142,14 @@ export default function StrategyList({
 
   return (
     <>
+      {error && (
+        <div className="mb-2 flex items-center justify-between gap-2 rounded-[var(--r-md)] border border-[var(--amber-bdr)] bg-[var(--amber-bg)] px-3 py-1.5 text-[11.5px] text-[var(--amber)]">
+          <span className="truncate">轮询暂时失败（保留上次数据）：{error}</span>
+          <Button size="sm" variant="secondary" onClick={onRetry}>
+            重试
+          </Button>
+        </div>
+      )}
       <DataTable
         headers={["启用", "状态", "双腿通道", "策略与标的", "执行", "操作"]}
         minWidth={860}

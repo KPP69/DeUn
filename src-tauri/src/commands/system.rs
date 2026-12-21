@@ -142,6 +142,11 @@ pub fn spawn_bus_forwarder(
                         tracing::warn!(
                             "[bus] forwarder lagged, skipped {n} events; re-hydrating snapshots"
                         );
+                        state.bus.log(
+                            "warn",
+                            "系统",
+                            format!("事件流积压，已跳过 {n} 条实时事件并重新同步快照"),
+                        );
                         for a in state.sync.live_states() {
                             if let Err(e) = handle.emit("account://live", a) {
                                 tracing::debug!("[bus] emit account://live (lag replay) failed: {e}");
