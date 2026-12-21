@@ -416,23 +416,30 @@ pub async fn set_strategy_enabled(
                 return Ok(inst);
             }
             state.streams.release_all_for(&format!("strategy:{id}"), "策略已停用");
-            let sym_a = inst.active_symbol.as_deref().filter(|s| !s.is_empty()).unwrap_or(&inst.leg_a.symbol);
-            let sym_b = inst.active_symbol.as_deref().filter(|s| !s.is_empty()).unwrap_or(&inst.leg_b.symbol);
+            let fallback = inst.active_symbol.as_deref().unwrap_or("");
+            let (sym_a, sym_b, step_a, step_b) =
+                crate::strategy::resolve_flat_check_symbols_and_steps(
+                    &state.db,
+                    &state.catalog,
+                    &inst,
+                    fallback,
+                );
             let live_a = state.sync.get_live(&inst.leg_a.account_id);
             let live_b = state.sync.get_live(&inst.leg_b.account_id);
             let origin = format!("strategy:{id}");
+            let has_inflight = state.orders.has_active_for_origin(&origin);
             if let Some(proof) = crate::strategy::arbiter::verify_confirmed_flat(
                 crate::strategy::arbiter::FlatCheckInput {
                     acc_a: &inst.leg_a.account_id,
                     acc_b: &inst.leg_b.account_id,
                     strategy_id: &id,
-                    sym_a,
-                    sym_b,
+                    sym_a: &sym_a,
+                    sym_b: &sym_b,
                     live_a: live_a.as_ref(),
                     live_b: live_b.as_ref(),
-                    step_a: 0.0,
-                    step_b: 0.0,
-                    has_inflight_order: false,
+                    step_a,
+                    step_b,
+                    has_inflight_order: has_inflight,
                     has_unresolved_for_origin: state.orders.has_any_unresolved_for_origin(&origin),
                 },
             ) {
@@ -1161,16 +1168,42 @@ pub async fn delete_strategy_pair(
         canceled_counts.push((cid.clone(), canceled));
     }
 
-    // Delete all child strategies (propagating any DB error) and the pair record.
-    for (cid, canceled) in &canceled_counts {
-        crate::strategy::delete_strategy_with_canceled(
-            &state.db,
-            &state.streams,
-            cid,
-            *canceled,
-        )?;
+    // Atomically re-verify under STRATEGY_CFG_LOCK -> PAIRS_CFG_LOCK (zero `.await`)
+    // that no concurrent `save_strategy` added a new child to this pair while we were
+    // acquiring round locks and canceling orders, then delete all children and the pair.
+    let removed = {
+        let _cfg_guard = crate::strategy::strategy_cfg_lock();
+        let _pairs_guard = crate::strategy::pairs::pairs_cfg_lock();
+        let mut current_strategies = crate::strategy::load_strategies_unlocked(&state.db)?;
+        let current_pairs = crate::strategy::pairs::load_pairs_unlocked(&state.db)?;
+        let current_pair_key = current_pairs
+            .iter()
+            .find(|p| p.id == pair_id)
+            .map(|p| p.pair_key());
+        let locked_set: std::collections::HashSet<&str> =
+            child_ids.iter().map(String::as_str).collect();
+        let has_concurrent_new_child = current_strategies.iter().any(|s| {
+            let belongs = s.pair_id.as_deref() == Some(pair_id.as_str())
+                || current_pair_key.as_deref().is_some_and(|pk| {
+                    crate::strategy::pairs::canonical_pair_key(
+                        &s.leg_a.account_id,
+                        &s.leg_b.account_id,
+                    ) == pk
+                });
+            belongs && !locked_set.contains(s.id.as_str())
+        });
+        if has_concurrent_new_child {
+            return Err("删除期间策略组内有新策略加入，请重试删除".to_string());
+        }
+        current_strategies.retain(|s| !locked_set.contains(s.id.as_str()));
+        crate::strategy::store_strategies(&state.db, &current_strategies)?;
+        crate::strategy::pairs::delete_pair_record_unlocked(&state.db, &pair_id)?
+    };
+    for (cid, _canceled) in &canceled_counts {
+        state
+            .streams
+            .release_all_for(&format!("strategy:{cid}"), "策略已删除");
     }
-    let removed = crate::strategy::pairs::delete_pair_record(&state.db, &pair_id)?;
 
     // Run full 6-store cleanup for every deleted child strategy.
     for (cid, g) in guards {

@@ -488,7 +488,7 @@ pub(crate) fn load_strategies_unlocked(db: &DataEngine) -> Result<Vec<StrategyIn
     }
 }
 
-fn store_strategies(db: &DataEngine, list: &[StrategyInstance]) -> Result<(), String> {
+pub(crate) fn store_strategies(db: &DataEngine, list: &[StrategyInstance]) -> Result<(), String> {
     let raw = serde_json::to_string(list).map_err(|e| format!("策略配置序列化失败：{e}"))?;
     db.set_setting(SETTINGS_KEY, &raw)
 }
@@ -689,19 +689,23 @@ pub fn check_strategy_account_conflict(
 /// When editing an existing strategy whose legs changed and no other strategy
 /// remains in its previous AB-leg pair, clean up the now-empty previous pair so
 /// the leg swap is not blocked by its own orphaned container.
-fn prune_orphaned_prev_pair_locked(
+/// Pure read-only lookup: if editing `new_inst` moves it off its previous AB pair
+/// and no other strategy remains on that previous pair, return the orphaned old pair's ID
+/// (if present in SQLite) WITHOUT mutating SQLite yet. The actual delete + target validation
+/// runs atomically inside `pairs::rebind_or_ensure_pair_for_legs_locked`.
+fn find_orphaned_prev_pair_id_locked(
     db: &DataEngine,
     list: &[StrategyInstance],
     prev: Option<&StrategyInstance>,
     new_inst: &StrategyInstance,
-) -> Result<(), String> {
+) -> Result<Option<String>, String> {
     let Some(prev) = prev else {
-        return Ok(());
+        return Ok(None);
     };
     let prev_key = pairs::canonical_pair_key(&prev.leg_a.account_id, &prev.leg_b.account_id);
     let new_key = pairs::canonical_pair_key(&new_inst.leg_a.account_id, &new_inst.leg_b.account_id);
     if prev_key == new_key {
-        return Ok(());
+        return Ok(None);
     }
     let has_other_child = list.iter().any(|s| {
         if s.id == new_inst.id {
@@ -715,16 +719,51 @@ fn prune_orphaned_prev_pair_locked(
         pairs::canonical_pair_key(&s.leg_a.account_id, &s.leg_b.account_id) == prev_key
     });
     if has_other_child {
-        return Ok(());
+        return Ok(None);
     }
-    let _pg = pairs::pairs_cfg_lock();
-    let existing_pairs = pairs::load_pairs_unlocked(db)?;
-    if let Some(old_pair) = existing_pairs.iter().find(|p| {
-        prev.pair_id.as_deref() == Some(p.id.as_str()) || p.pair_key() == prev_key
-    }) {
-        pairs::delete_pair_record_unlocked(db, &old_pair.id)?;
-    }
-    Ok(())
+    let existing_pairs = pairs::load_pairs_cached(db)?;
+    let old_id = existing_pairs
+        .iter()
+        .find(|p| prev.pair_id.as_deref() == Some(p.id.as_str()) || p.pair_key() == prev_key)
+        .map(|p| p.id.clone());
+    Ok(old_id)
+}
+
+/// Resolve native per-leg symbols and catalog step sizes for `verify_confirmed_flat`.
+/// For `rotation`, prefers persisted `rotation_state.leg_a_symbol`/`leg_b_symbol` so
+/// cross-venue native names (`BTC-USD`, `io:NVDA`, `NVDA/USDG`, `rhSPY/USDC`, `NVDA-USD.P`)
+/// are always matched accurately alongside base-symbol fallback.
+pub(crate) fn resolve_flat_check_symbols_and_steps(
+    db: &DataEngine,
+    catalog: &MarketCatalog,
+    inst: &StrategyInstance,
+    fallback_sym: &str,
+) -> (String, String, f64, f64) {
+    let (rot_a, rot_b) = if inst.kind == "rotation" {
+        let st = rotation::store::load_rotation_state(db, &inst.id);
+        (st.leg_a_symbol, st.leg_b_symbol)
+    } else {
+        (None, None)
+    };
+    let sym_a = rot_a
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| (!inst.leg_a.symbol.trim().is_empty()).then(|| inst.leg_a.symbol.clone()))
+        .or_else(|| inst.active_symbol.clone().filter(|s| !s.trim().is_empty()))
+        .unwrap_or_else(|| fallback_sym.to_string());
+    let sym_b = rot_b
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| (!inst.leg_b.symbol.trim().is_empty()).then(|| inst.leg_b.symbol.clone()))
+        .or_else(|| inst.active_symbol.clone().filter(|s| !s.trim().is_empty()))
+        .unwrap_or_else(|| fallback_sym.to_string());
+    let step_a = catalog
+        .get_exact(&inst.leg_a.exchange_id, &sym_a)
+        .and_then(|i| i.step_size)
+        .unwrap_or(0.0);
+    let step_b = catalog
+        .get_exact(&inst.leg_b.exchange_id, &sym_b)
+        .and_then(|i| i.step_size)
+        .unwrap_or(0.0);
+    (sym_a, sym_b, step_a, step_b)
 }
 
 pub fn save_strategy(
@@ -803,13 +842,15 @@ pub fn save_strategy(
     };
     check_strategy_account_conflict(&list, &instance)?;
     let prev_snapshot = list.iter().find(|s| s.id == instance.id).cloned();
-    prune_orphaned_prev_pair_locked(db, &list, prev_snapshot.as_ref(), &instance)?;
-    let resolved_pair_id = pairs::ensure_pair_for_legs_locked(
+    let orphan_prev_pair_id =
+        find_orphaned_prev_pair_id_locked(db, &list, prev_snapshot.as_ref(), &instance)?;
+    let resolved_pair_id = pairs::rebind_or_ensure_pair_for_legs_locked(
         db,
         input.pair_id.as_deref(),
         &instance.leg_a,
         &instance.leg_b,
         input.enabled,
+        orphan_prev_pair_id.as_deref(),
     )?;
     instance.pair_id = Some(resolved_pair_id);
     match list.iter_mut().find(|s| s.id == instance.id) {
@@ -875,13 +916,15 @@ pub fn save_rotation_strategy(
     };
     check_strategy_account_conflict(&list, &instance)?;
     let prev_snapshot = list.iter().find(|s| s.id == instance.id).cloned();
-    prune_orphaned_prev_pair_locked(db, &list, prev_snapshot.as_ref(), &instance)?;
-    let resolved_pair_id = pairs::ensure_pair_for_legs_locked(
+    let orphan_prev_pair_id =
+        find_orphaned_prev_pair_id_locked(db, &list, prev_snapshot.as_ref(), &instance)?;
+    let resolved_pair_id = pairs::rebind_or_ensure_pair_for_legs_locked(
         db,
         input.pair_id.as_deref(),
         &instance.leg_a,
         &instance.leg_b,
         input.enabled,
+        orphan_prev_pair_id.as_deref(),
     )?;
     instance.pair_id = Some(resolved_pair_id);
     match list.iter_mut().find(|s| s.id == instance.id) {

@@ -2464,3 +2464,141 @@ fn e2e_spread_zero_fill_ioc_and_rotation_margin_fail_release_lease() {
     assert_eq!(deps.pair_leases.get("acc-a", "acc-b").unwrap().owner_strategy_id, "spr-next");
     let _ = std::fs::remove_dir_all(&paths.root);
 }
+
+
+#[test]
+fn e2e_disabled_native_symbol_protection_and_external_flat_cleanup() {
+    use deun_lib::strategy::rotation::state_machine::{RotationPhase, RotationState};
+    use deun_lib::strategy::rotation::store::{load_rotation_state, save_rotation_state};
+    use deun_lib::strategy::round_tracker::{load_open_rounds, persist_open_rounds};
+    use deun_lib::strategy::runtime::reconcile_disabled_lease_holders;
+
+    let (paths, deps) = mk_e2e_runner("e2e_dis_native_flat");
+    let now_live = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    {
+        let lm = deps.exec.sync.live_map();
+        let mut g = lm.write().unwrap();
+        for (acc, exch) in [("acc-a", "hyperliquid"), ("acc-b", "arcus")] {
+            g.insert(
+                acc.to_string(),
+                deun_lib::core::types::AccountLive {
+                    account_id: acc.into(),
+                    adapter_id: exch.into(),
+                    wallet_key: None,
+                    status: "connected".into(),
+                    latency_ms: Some(10),
+                    equity_usd: 1000.0,
+                    available_usd: Some(1000.0),
+                    pnl_usd: Some(0.0),
+                    currency: "USDC".into(),
+                    positions: Vec::new(),
+                    error: None,
+                    source: "ws".into(),
+                    degraded: false,
+                    ts: now_live,
+                },
+            );
+        }
+    }
+
+    // Case A: Disabled manual spread with open_round & native "BTC-USD" live position on Arcus
+    let mut spr = mk_e2e_strategy("dis-spr", "spread", None, "BTC", 5.0);
+    spr.enabled = false;
+    let mut rounds = HashMap::new();
+    rounds.insert("dis-spr".to_string(), mk_e2e_open_round("BTC"));
+    persist_open_rounds(&deps.db, &rounds);
+    *deps.open_rounds.lock().unwrap() = rounds;
+    deps.pair_leases.hydrate_if_vacant("acc-a", "acc-b", "dis-spr", "spread", "BTC");
+
+    // Seed native "BTC-USD" live position on acc-b (Arcus)
+    {
+        let lm = deps.exec.sync.live_map();
+        let mut g = lm.write().unwrap();
+        g.get_mut("acc-b").unwrap().positions.push(LivePosition {
+            symbol: "BTC-USD".into(),
+            side: "short".into(),
+            qty: -0.1,
+            entry_price: 50_000.0,
+            mark_price: 50_000.0,
+            unrealized_pnl: 0.0,
+            liquidation_price: None,
+            margin_used: Some(100.0),
+            is_isolated: Some(true),
+            leverage: Some(5.0),
+            cum_funding_usd: None,
+        });
+    }
+    // Must NOT release lease while native "BTC-USD" position is open!
+    reconcile_disabled_lease_holders(&deps, std::slice::from_ref(&spr));
+    assert!(
+        deps.pair_leases.get("acc-a", "acc-b").is_some(),
+        "must NOT release lease while Arcus native BTC-USD position is open"
+    );
+
+    // Now user closes externally on exchange -> both legs flat -> reconcile MUST clear open_rounds & release lease
+    {
+        let lm = deps.exec.sync.live_map();
+        let mut g = lm.write().unwrap();
+        g.get_mut("acc-b").unwrap().positions.clear();
+    }
+    reconcile_disabled_lease_holders(&deps, std::slice::from_ref(&spr));
+    assert!(
+        deps.pair_leases.get("acc-a", "acc-b").is_none(),
+        "externally flattened disabled manual spread must release lease"
+    );
+    assert!(
+        load_open_rounds(&deps.db).is_empty(),
+        "externally flattened disabled manual spread must settle & clear open_rounds"
+    );
+
+    // Case B: Disabled rotation with rotation_state.active_symbol & native "io:NVDA" position
+    let mut rot = mk_e2e_strategy("dis-rot", "rotation", None, "", 3.0);
+    rot.enabled = false;
+    rot.active_symbol = Some("NVDA".into());
+    let rot_st = RotationState {
+        phase: RotationPhase::Holding,
+        active_symbol: Some("NVDA".into()),
+        leg_a_symbol: Some("io:NVDA".into()),
+        leg_b_symbol: Some("NVDA/USDG".into()),
+        ..Default::default()
+    };
+    save_rotation_state(&deps.db, "dis-rot", &rot_st, false, 1_700_000_000_000).unwrap();
+    deps.pair_leases.hydrate_if_vacant("acc-a", "acc-b", "dis-rot", "rotation", "NVDA");
+
+    // Seed native "NVDA/USDG" position -> must keep lease
+    {
+        let lm = deps.exec.sync.live_map();
+        let mut g = lm.write().unwrap();
+        g.get_mut("acc-b").unwrap().positions.push(LivePosition {
+            symbol: "NVDA/USDG".into(),
+            side: "short".into(),
+            qty: -1.0,
+            entry_price: 120.0,
+            mark_price: 120.0,
+            unrealized_pnl: 0.0,
+            liquidation_price: None,
+            margin_used: Some(40.0),
+            is_isolated: Some(true),
+            leverage: Some(3.0),
+            cum_funding_usd: None,
+        });
+    }
+    reconcile_disabled_lease_holders(&deps, std::slice::from_ref(&rot));
+    assert!(deps.pair_leases.get("acc-a", "acc-b").is_some());
+
+    // Flatten externally -> reconcile MUST clear rotation_state.active_symbol AND release lease
+    {
+        let lm = deps.exec.sync.live_map();
+        let mut g = lm.write().unwrap();
+        g.get_mut("acc-b").unwrap().positions.clear();
+    }
+    reconcile_disabled_lease_holders(&deps, std::slice::from_ref(&rot));
+    assert!(deps.pair_leases.get("acc-a", "acc-b").is_none());
+    let after_rot = load_rotation_state(&deps.db, "dis-rot");
+    assert_eq!(after_rot.phase, RotationPhase::Idle);
+    assert!(after_rot.active_symbol.is_none());
+    let _ = std::fs::remove_dir_all(&paths.root);
+}

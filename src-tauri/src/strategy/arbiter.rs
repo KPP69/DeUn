@@ -213,9 +213,15 @@ fn leg_is_healthy_and_flat(live: Option<&AccountLive>, sym: &str, step: f64) -> 
     } else {
         1e-9
     };
+    let sym_base = crate::core::symbol::normalize_base_symbol(sym);
     for pos in &snap.positions {
-        if !sym.is_empty() && !pos.symbol.eq_ignore_ascii_case(sym) {
-            continue;
+        if !sym.is_empty() {
+            let exact = pos.symbol.eq_ignore_ascii_case(sym);
+            let base_match = !sym_base.is_empty()
+                && crate::core::symbol::normalize_base_symbol(&pos.symbol) == sym_base;
+            if !exact && !base_match {
+                continue;
+            }
         }
         if !pos.qty.is_finite() || pos.qty.abs() >= tol {
             return false;
@@ -1358,5 +1364,66 @@ mod tests {
                 proptest::prop_assert!(sol.s_vol > 0.0, "SOL s_vol collapsed: {:?}", sol);
             }
         }
+    }
+
+    #[test]
+    fn verify_confirmed_flat_matches_cross_venue_native_symbols_and_inflight_orders() {
+        let cases = [
+            ("BTC", "BTC-USD"),
+            ("NVDA", "io:NVDA"),
+            ("NVDA", "NVDA/USDG"),
+            ("SPY", "rhSPY/USDC"),
+            ("NVDA", "NVDA-USD.P"),
+            ("BTC-USD", "BTC"),
+        ];
+        for (query_sym, live_pos_sym) in cases {
+            let mut la = healthy_flat_live("acc-a");
+            la.positions.push(crate::core::types::LivePosition {
+                symbol: live_pos_sym.to_string(),
+                side: "long".into(),
+                qty: 0.25,
+                entry_price: 100.0,
+                mark_price: 100.0,
+                unrealized_pnl: 0.0,
+                liquidation_price: None,
+                margin_used: Some(10.0),
+                is_isolated: Some(true),
+                leverage: Some(5.0),
+                cum_funding_usd: None,
+            });
+            let lb = healthy_flat_live("acc-b");
+            let proof = verify_confirmed_flat(FlatCheckInput {
+                acc_a: "acc-a",
+                acc_b: "acc-b",
+                strategy_id: "s1",
+                sym_a: query_sym,
+                sym_b: query_sym,
+                live_a: Some(&la),
+                live_b: Some(&lb),
+                step_a: 0.001,
+                step_b: 0.001,
+                has_inflight_order: false,
+                has_unresolved_for_origin: false,
+            });
+            assert!(
+                proof.is_none(),
+                "must NOT report flat when live position {live_pos_sym} matches {query_sym}"
+            );
+        }
+        let la = healthy_flat_live("acc-a");
+        let lb = healthy_flat_live("acc-b");
+        assert!(verify_confirmed_flat(FlatCheckInput {
+            acc_a: "acc-a",
+            acc_b: "acc-b",
+            strategy_id: "s1",
+            sym_a: "BTC",
+            sym_b: "BTC",
+            live_a: Some(&la),
+            live_b: Some(&lb),
+            step_a: 0.001,
+            step_b: 0.001,
+            has_inflight_order: true,
+            has_unresolved_for_origin: false,
+        }).is_none());
     }
 }

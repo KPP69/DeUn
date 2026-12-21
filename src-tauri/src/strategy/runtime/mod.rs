@@ -953,7 +953,7 @@ pub fn hydrate_leases_on_startup(deps: &RunnerDeps) {
 /// Periodically reconcile leases held by disabled or deleted strategies so an
 /// externally-flattened disabled holder never deadlocks its enabled sibling.
 /// Fails closed: only releases when `verify_confirmed_flat` succeeds on both healthy legs.
-fn reconcile_disabled_lease_holders(deps: &RunnerDeps, instances: &[StrategyInstance]) {
+pub fn reconcile_disabled_lease_holders(deps: &RunnerDeps, instances: &[StrategyInstance]) {
     let active_leases = deps.pair_leases.all_leases();
     if active_leases.is_empty() {
         return;
@@ -966,41 +966,64 @@ fn reconcile_disabled_lease_holders(deps: &RunnerDeps, instances: &[StrategyInst
         if inst.enabled {
             continue;
         }
-        let has_open_round = crate::core::util::lock_recover(&deps.open_rounds)
-            .get(&inst.id)
-            .is_some_and(|r| r.has_remaining_qty());
-        if has_open_round {
-            continue;
-        }
-        let sym_a = if !inst.leg_a.symbol.is_empty() {
-            inst.leg_a.symbol.as_str()
-        } else {
-            lease.symbol.as_str()
-        };
-        let sym_b = if !inst.leg_b.symbol.is_empty() {
-            inst.leg_b.symbol.as_str()
-        } else {
-            lease.symbol.as_str()
-        };
+        let (sym_a, sym_b, step_a, step_b) = super::resolve_flat_check_symbols_and_steps(
+            &deps.db,
+            &deps.exec.catalog,
+            inst,
+            &lease.symbol,
+        );
         let live_a = deps.exec.sync.get_live(&inst.leg_a.account_id);
         let live_b = deps.exec.sync.get_live(&inst.leg_b.account_id);
         let origin = format!("strategy:{}", inst.id);
+        let has_inflight = deps.exec.orders.has_active_for_origin(&origin);
         let has_unresolved = deps.exec.orders.has_any_unresolved_for_origin(&origin);
         if let Some(proof) = super::arbiter::verify_confirmed_flat(
             super::arbiter::FlatCheckInput {
                 acc_a: &inst.leg_a.account_id,
                 acc_b: &inst.leg_b.account_id,
                 strategy_id: &inst.id,
-                sym_a,
-                sym_b,
+                sym_a: &sym_a,
+                sym_b: &sym_b,
                 live_a: live_a.as_ref(),
                 live_b: live_b.as_ref(),
-                step_a: 0.0,
-                step_b: 0.0,
-                has_inflight_order: false,
+                step_a,
+                step_b,
+                has_inflight_order: has_inflight,
                 has_unresolved_for_origin: has_unresolved,
             },
         ) {
+            let now = crate::core::util::now_ms();
+            if let (Some(la), Some(lb)) = (live_a.as_ref(), live_b.as_ref()) {
+                super::round_tracker::close_open_round_if_external_flat(
+                    deps,
+                    inst,
+                    la,
+                    lb,
+                    "外部平仓（策略停用核销）",
+                    now,
+                    "reconcile_disabled_lease_holders",
+                );
+            }
+            if inst.kind == "rotation" {
+                let mut rot_state = super::rotation::store::load_rotation_state(&deps.db, &inst.id);
+                if rot_state.active_symbol.is_some()
+                    || rot_state.phase != super::rotation::state_machine::RotationPhase::Idle
+                {
+                    rot_state.phase = super::rotation::state_machine::RotationPhase::Idle;
+                    rot_state.active_symbol = None;
+                    rot_state.leg_a_symbol = None;
+                    rot_state.leg_b_symbol = None;
+                    rot_state.wait_started_ms = None;
+                    let _ = super::rotation::store::save_rotation_state(
+                        &deps.db,
+                        &inst.id,
+                        &rot_state,
+                        inst.record_only,
+                        now,
+                    );
+                    deps.rotation_cache.evict(&inst.id);
+                }
+            }
             if inst.active_symbol.is_some() {
                 let _ = super::update_active_symbol(
                     &deps.db,

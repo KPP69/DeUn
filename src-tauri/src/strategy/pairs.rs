@@ -306,42 +306,61 @@ pub fn create_pair(
 /// Enforces:
 /// 1. If `requested_pair_id` is supplied, that pair must exist AND match `canonical_pair_key(leg_a, leg_b)`.
 /// 2. Creating an implicit pair enforces cross-pair account exclusivity and DB account existence.
-pub(crate) fn ensure_pair_for_legs_locked(
+///
+/// Atomically validate target legs (optionally ignoring an orphaned previous pair
+/// that belongs solely to the strategy being edited) and commit pair changes in a
+/// single `PAIRS_CFG_LOCK` write. Any validation error performs ZERO SQLite writes.
+pub(crate) fn rebind_or_ensure_pair_for_legs_locked(
     db: &DataEngine,
     requested_pair_id: Option<&str>,
     leg_a: &LegRef,
     leg_b: &LegRef,
     default_master: bool,
+    orphan_prev_pair_id: Option<&str>,
 ) -> Result<String, String> {
     let _pairs_guard = pairs_cfg_lock();
-    let mut pairs = load_pairs_unlocked(db)?;
+    let pairs = load_pairs_unlocked(db)?;
+    let mut next_pairs = pairs.clone();
+    let mut dirty = false;
+    if let Some(old_pid) = orphan_prev_pair_id.filter(|s| !s.trim().is_empty()) {
+        let before = next_pairs.len();
+        next_pairs.retain(|p| p.id != old_pid);
+        if next_pairs.len() < before {
+            dirty = true;
+        }
+    }
     let key = canonical_pair_key(&leg_a.account_id, &leg_b.account_id);
 
     if let Some(pid) = requested_pair_id.filter(|s| !s.trim().is_empty()) {
-        let Some(p) = pairs.iter().find(|p| p.id == pid) else {
+        let Some(p) = next_pairs.iter().find(|p| p.id == pid) else {
             return Err(format!("指定的策略组不存在或已被删除：{pid}"));
         };
         if p.pair_key() != key {
             return Err("策略组与策略账户腿不匹配，请重新选择策略组".to_string());
         }
-        return Ok(p.id.clone());
-    }
-
-    if let Some(p) = pairs.iter().find(|p| p.pair_key() == key) {
-        return Ok(p.id.clone());
-    }
-
-    // Cross-pair account exclusivity check before inserting a new container.
-    for p in &pairs {
-        if p.leg_a.account_id == leg_a.account_id || p.leg_b.account_id == leg_a.account_id {
-            return Err(format!(
-                "账户冲突：A 腿账户已被策略组 {} 占用，无法跨组复用",
-                p.display_tag()
-            ));
+        let resolved = p.id.clone();
+        if dirty {
+            store_pairs_unlocked(db, &next_pairs)?;
         }
-        if p.leg_a.account_id == leg_b.account_id || p.leg_b.account_id == leg_b.account_id {
+        return Ok(resolved);
+    }
+
+    if let Some(p) = next_pairs.iter().find(|p| p.pair_key() == key) {
+        let resolved = p.id.clone();
+        if dirty {
+            store_pairs_unlocked(db, &next_pairs)?;
+        }
+        return Ok(resolved);
+    }
+
+    for p in &next_pairs {
+        if p.leg_a.account_id == leg_a.account_id
+            || p.leg_b.account_id == leg_a.account_id
+            || p.leg_a.account_id == leg_b.account_id
+            || p.leg_b.account_id == leg_b.account_id
+        {
             return Err(format!(
-                "账户冲突：B 腿账户已被策略组 {} 占用，无法跨组复用",
+                "账户已被策略组 {} 占用，无法跨组复用",
                 p.display_tag()
             ));
         }
@@ -370,9 +389,20 @@ pub(crate) fn ensure_pair_for_legs_locked(
         master_enabled: default_master,
         created_at: now_ms(),
     };
-    pairs.push(pair);
-    store_pairs_unlocked(db, &pairs)?;
+    next_pairs.push(pair);
+    store_pairs_unlocked(db, &next_pairs)?;
     Ok(new_id)
+}
+
+#[cfg(test)]
+pub(crate) fn ensure_pair_for_legs_locked(
+    db: &DataEngine,
+    requested_pair_id: Option<&str>,
+    leg_a: &LegRef,
+    leg_b: &LegRef,
+    default_master: bool,
+) -> Result<String, String> {
+    rebind_or_ensure_pair_for_legs_locked(db, requested_pair_id, leg_a, leg_b, default_master, None)
 }
 
 /// Flip the master breaker of one AB-leg container without touching child
@@ -583,5 +613,61 @@ mod tests {
             proptest::prop_assert!(!is_master_enabled_for_instance(&db, &inst));
             let _ = std::fs::remove_dir_all(&root);
         }
+    }
+
+    #[test]
+    fn rebind_or_ensure_pair_preserves_original_pair_when_validation_fails() {
+        let (root, db) = make_test_db();
+        let leg0 = LegRef { account_id: "acc-0".into(), exchange_id: "hyperliquid".into(), symbol: String::new() };
+        let leg1 = LegRef { account_id: "acc-1".into(), exchange_id: "hyperliquid".into(), symbol: String::new() };
+        let leg2 = LegRef { account_id: "acc-2".into(), exchange_id: "hyperliquid".into(), symbol: String::new() };
+        let leg3 = LegRef { account_id: "acc-3".into(), exchange_id: "hyperliquid".into(), symbol: String::new() };
+
+        // Create two existing pairs: p1 = (acc-0, acc-1), p2 = (acc-2, acc-3)
+        let p1 = ensure_pair_for_legs_locked(&db, None, &leg0, &leg1, true).unwrap();
+        let p2 = ensure_pair_for_legs_locked(&db, None, &leg2, &leg3, true).unwrap();
+
+        // Case 1: Rebind from p1 (orphaned) to (acc-0, acc-2) -> acc-2 is occupied by p2 -> Err, p1 MUST survive intact
+        let err1 = rebind_or_ensure_pair_for_legs_locked(
+            &db,
+            None,
+            &leg0,
+            &leg2,
+            true,
+            Some(&p1),
+        );
+        assert!(err1.is_err(), "expected account conflict error");
+        let after1 = load_pairs(&db).unwrap();
+        assert!(after1.iter().any(|p| p.id == p1), "original pair p1 must not be deleted on conflict");
+        assert!(after1.iter().any(|p| p.id == p2), "other pair p2 must remain intact");
+
+        // Case 2: Rebind from p1 (orphaned) with mismatched requested_pair_id = Some(&p2) -> Err, p1 MUST survive intact
+        let leg4 = LegRef { account_id: "acc-4".into(), exchange_id: "hyperliquid".into(), symbol: String::new() };
+        let err2 = rebind_or_ensure_pair_for_legs_locked(
+            &db,
+            Some(&p2),
+            &leg0,
+            &leg4,
+            true,
+            Some(&p1),
+        );
+        assert!(err2.is_err(), "expected mismatched pair_id error");
+        let after2 = load_pairs(&db).unwrap();
+        assert!(after2.iter().any(|p| p.id == p1), "original pair p1 must not be deleted on pair_id mismatch");
+
+        // Case 3: Valid rebind from p1 (orphaned) to (acc-0, acc-4) -> Ok(new_p), p1 pruned atomically
+        let new_p = rebind_or_ensure_pair_for_legs_locked(
+            &db,
+            None,
+            &leg0,
+            &leg4,
+            true,
+            Some(&p1),
+        ).unwrap();
+        let after3 = load_pairs(&db).unwrap();
+        assert!(!after3.iter().any(|p| p.id == p1), "orphaned p1 should be pruned on successful rebind");
+        assert!(after3.iter().any(|p| p.id == new_p && p.leg_a.account_id == "acc-0" && p.leg_b.account_id == "acc-4"));
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

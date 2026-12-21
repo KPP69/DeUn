@@ -58,11 +58,11 @@ pub(crate) struct SettledManualClose {
 }
 
 impl OpenRound {
-    pub(crate) fn rem_qty_a(&self) -> f64 {
+    fn rem_qty_a(&self) -> f64 {
         self.qty_a.unwrap_or(self.qty).max(0.0)
     }
 
-    pub(crate) fn rem_qty_b(&self) -> f64 {
+    fn rem_qty_b(&self) -> f64 {
         self.qty_b.unwrap_or(self.qty).max(0.0)
     }
 

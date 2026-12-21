@@ -177,19 +177,27 @@ fn release_rotation_lease_if_confirmed_flat(deps: &RunnerDeps, inst: &StrategyIn
     let live_a = deps.exec.sync.get_live(&inst.leg_a.account_id);
     let live_b = deps.exec.sync.get_live(&inst.leg_b.account_id);
     let origin = format!("strategy:{}", inst.id);
+    let has_inflight = deps.exec.orders.has_active_for_origin(&origin);
     let has_unresolved = deps.exec.orders.has_any_unresolved_for_origin(&origin);
+    let fallback = inst.active_symbol.as_deref().unwrap_or("");
+    let (sym_a, sym_b, step_a, step_b) = crate::strategy::resolve_flat_check_symbols_and_steps(
+        &deps.db,
+        &deps.exec.catalog,
+        inst,
+        fallback,
+    );
     if let Some(proof) = crate::strategy::arbiter::verify_confirmed_flat(
         crate::strategy::arbiter::FlatCheckInput {
             acc_a: &inst.leg_a.account_id,
             acc_b: &inst.leg_b.account_id,
             strategy_id: &inst.id,
-            sym_a: &inst.leg_a.symbol,
-            sym_b: &inst.leg_b.symbol,
+            sym_a: &sym_a,
+            sym_b: &sym_b,
             live_a: live_a.as_ref(),
             live_b: live_b.as_ref(),
-            step_a: 0.0,
-            step_b: 0.0,
-            has_inflight_order: false,
+            step_a,
+            step_b,
+            has_inflight_order: has_inflight,
             has_unresolved_for_origin: has_unresolved,
         },
     ) {
