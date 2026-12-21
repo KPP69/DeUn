@@ -487,9 +487,40 @@ pub fn median_saturate(val: f64, median: f64) -> f64 {
 /// pairs can achieve lossless high-velocity turnover without artificial 15-minute throttling.
 pub const MIN_SURVIVAL_HOLD_HOURS: f64 = 1.0 / 12.0;
 
+/// Maximum survival evaluation & automatic holding horizon cap in hours (`24h`), aligned with
+/// `auto_hold_max = 1440m` so execution never force-closes a feasible trade before breakeven.
+pub const MAX_SURVIVAL_HOLD_HOURS: f64 = 24.0;
+
 /// Conservative online funding-spread decay hazard rate (`h^-1`) when no next-interval preview
-/// is published (`0.12/h` ≈ 5.8h half-life).
-pub const DEFAULT_DECAY_LAMBDA_NO_NEXT: f64 = 0.12;
+/// is published (`0.06/h` ≈ 11.5h half-life).
+pub const DEFAULT_DECAY_LAMBDA_NO_NEXT: f64 = 0.06;
+
+/// Unified online basis-volatility & 1h mark-volatility risk inputs shared by
+/// `rotation/signal.rs` and `rotation/exec.rs` so entry gating and signal scoring never diverge.
+pub fn estimate_ev_risk_inputs(
+    adverse_basis_bps: f64,
+    tail_depth_bps: f64,
+    stress_4x_bps: f64,
+) -> (f64, f64) {
+    let adv = if adverse_basis_bps.is_finite() {
+        adverse_basis_bps.max(0.0)
+    } else {
+        0.0
+    };
+    let tail = if tail_depth_bps.is_finite() {
+        tail_depth_bps.max(0.0)
+    } else {
+        0.0
+    };
+    let stress = if stress_4x_bps.is_finite() {
+        stress_4x_bps.clamp(0.0, 150.0)
+    } else {
+        0.0
+    };
+    let sigma_basis = (0.50 * adv + 0.35 * tail).clamp(1.0, 150.0);
+    let sigma_mark_1h_pct = (0.40 + 0.008 * stress).clamp(0.40, 2.2);
+    (sigma_basis, sigma_mark_1h_pct)
+}
 
 /// Logarithmic online funding-spread decay hazard rate (`h^-1`) inferred purely from live vs
 /// next-interval funding spread over `interval_hours`, with a conservative floor when absent.
@@ -591,9 +622,11 @@ pub fn evaluate_survival_ev(input: &SurvivalEvInput) -> SurvivalEvEval {
         0.05
     };
 
-    // Brownian Mean First Passage Time conservative survival horizon (50% of d^2 / sigma^2).
+    // Brownian median first-passage survival horizon (~0.75 * d^2 / sigma^2, q50 ≈ 0.7575),
+    // capped at MAX_SURVIVAL_HOLD_HOURS (24h) to stay strictly aligned with `auto_hold_max`.
     let ratio = d_close / sig_m;
-    let h_diff_hours = (0.50 * ratio * ratio).clamp(MIN_SURVIVAL_HOLD_HOURS, 720.0);
+    let h_diff_hours =
+        (0.75 * ratio * ratio).clamp(MIN_SURVIVAL_HOLD_HOURS, MAX_SURVIVAL_HOLD_HOURS);
 
     let carry_at = |t_h: f64| -> f64 {
         if lam > 1e-9 {
@@ -603,8 +636,8 @@ pub fn evaluate_survival_ev(input: &SurvivalEvInput) -> SurvivalEvEval {
         }
     };
     let ou_risk_at = |t_h: f64| -> f64 {
-        let ou_sat = 0.25 * sig_b * (1.0 - (-2.0 * kappa_b * t_h).exp()).max(0.0).sqrt();
-        let tail_disp = 0.08 * sig_b * (t_h / h_diff_hours.max(1e-6)).clamp(0.0, 1.0).sqrt();
+        let ou_sat = 0.20 * sig_b * (1.0 - (-2.0 * kappa_b * t_h).exp()).max(0.0).sqrt();
+        let tail_disp = 0.06 * sig_b * (t_h / h_diff_hours.max(1e-6)).clamp(0.0, 1.0).sqrt();
         ou_sat + tail_disp
     };
     let ev_at = |t_h: f64| -> f64 { carry_at(t_h) - c_eff - ou_risk_at(t_h) };
@@ -852,7 +885,7 @@ mod tests {
         // 50% decay over 1h => ln(2) ≈ 0.693/h
         let lam_drop = estimate_funding_decay_lambda(10.0, Some(5.0), 1.0);
         assert!((lam_drop - 2.0_f64.ln()).abs() < 1e-6);
-        // Missing next preview falls back to conservative 0.18/h floor
+        // Missing next preview falls back to conservative 0.06/h floor
         assert_eq!(estimate_funding_decay_lambda(10.0, None, 1.0), DEFAULT_DECAY_LAMBDA_NO_NEXT);
         // Ultra-low-cost positive-carry pair can reach optimal_hold_hours < 0.25h (down to 5m floor)
         let ev = evaluate_survival_ev(&SurvivalEvInput {
@@ -868,6 +901,22 @@ mod tests {
         assert!(ev.expected_net_bps >= 0.0);
         assert!(ev.optimal_hold_hours < 0.25);
         assert!(ev.optimal_hold_hours >= MIN_SURVIVAL_HOLD_HOURS);
+
+        // Shared risk inputs stay bounded and survival horizon caps at 24h to match auto_hold_max.
+        let (sig_b, sig_m) = estimate_ev_risk_inputs(10.0, 8.0, 10.0);
+        assert!((sig_b - 7.8).abs() < 1e-9);
+        assert!((sig_m - 0.48).abs() < 1e-9);
+        let junk = evaluate_survival_ev(&SurvivalEvInput {
+            s_1h_bps: 5.0 / 87.60, // 5% APR junk trade
+            c_eff_bps: 12.0,
+            lambda_f: DEFAULT_DECAY_LAMBDA_NO_NEXT,
+            sigma_basis_bps: sig_b,
+            kappa_b: 1.0,
+            close_corridor_pct: 5.0,
+            sigma_mark_1h_pct: sig_m,
+        });
+        assert!(!junk.feasible);
+        assert!(junk.h_diff_hours <= MAX_SURVIVAL_HOLD_HOURS);
     }
 
     #[test]

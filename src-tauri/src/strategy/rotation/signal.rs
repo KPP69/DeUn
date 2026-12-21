@@ -122,8 +122,8 @@ pub const DEFAULT_AUTO_HOLD_MIN: f64 = 60.0;
 /// Default automatic hold window ceiling (minutes) used when per-symbol rhythm is unavailable.
 pub const DEFAULT_AUTO_HOLD_MAX: f64 = 120.0;
 
-/// Discrete L2 breakpoint size multipliers evaluated from full margin down to `15%`.
-const L2_QTY_MULTIPLIERS: [f64; 7] = [1.0, 0.88, 0.75, 0.60, 0.45, 0.30, 0.15];
+/// Discrete L2 breakpoint size multipliers evaluated from full margin down to `10%`.
+const L2_QTY_MULTIPLIERS: [f64; 8] = [1.0, 0.88, 0.75, 0.60, 0.45, 0.30, 0.15, 0.10];
 
 /// Fee-elastic automatic rhythm derived continuously from all-in effective cost `C_eff` (bps)
 /// and live hourly funding spread `s_1h` (bps/h).
@@ -155,7 +155,7 @@ pub fn compute_omega_rhythm(all_in_cost_bps: f64, gross_spread_1h_bps: f64) -> O
     let auto_hold_max = (1.80 * t_be_min + 10.0)
         .max(auto_hold_min + 10.0)
         .max(12.0);
-    let auto_maker_timeout_sec = (15.0 + 12.0 * c_pos).clamp(15.0, 180.0);
+    let auto_maker_timeout_sec = (15.0 + 8.0 * c_pos).clamp(15.0, 60.0);
     OmegaRhythm {
         all_in_cost_bps: c_rt,
         elastic_tp_bps,
@@ -561,8 +561,12 @@ pub fn analyze_rotation_signals_with_pin(ctx: &RotationSignalCtx<'_>) -> Rotatio
                         .map(|b| (-b).max(0.0))
                         .unwrap_or(0.0);
                     let tail_depth = (stress_4x - eff_depth).max(0.0);
-                    let sigma_basis = (adverse_basis + 0.35 * tail_depth).clamp(1.0, 150.0);
-                    let sigma_mark_1h_pct = (0.35 + 0.01 * stress_4x.min(150.0)).clamp(0.35, 2.5);
+                    let (sigma_basis, sigma_mark_1h_pct) =
+                        crate::strategy::funding::estimate_ev_risk_inputs(
+                            adverse_basis,
+                            tail_depth,
+                            stress_4x,
+                        );
 
                     let ev = evaluate_survival_ev(&SurvivalEvInput {
                         s_1h_bps: s_1h_conservative,
@@ -813,9 +817,9 @@ pub fn analyze_rotation_signals_with_pin(ctx: &RotationSignalCtx<'_>) -> Rotatio
         let tradable = block_reasons.is_empty();
         let c_pos = c_eff_bps.max(0.0);
         let elastic_tp_bps = c_eff_bps + (0.80 + 0.14 * c_pos);
-        let auto_hold_max = (ev.optimal_hold_hours * 60.0).clamp(12.0, 480.0);
+        let auto_hold_max = (ev.optimal_hold_hours * 60.0).clamp(12.0, 1440.0);
         let auto_hold_min = (ev.breakeven_hours.unwrap_or(ev.optimal_hold_hours) * 60.0)
-            .clamp(2.0, 240.0)
+            .clamp(2.0, 720.0)
             .min(auto_hold_max);
         let one_way_maker_saving_bps = match fev.resolved_maker_role {
             MakerFeeRole::LegA => ((taker_a - maker_a) * 10_000.0).max(0.0),
@@ -825,7 +829,7 @@ pub fn analyze_rotation_signals_with_pin(ctx: &RotationSignalCtx<'_>) -> Rotatio
             }
             MakerFeeRole::None => 0.0,
         };
-        let auto_maker_timeout_sec = (5.0 + 8.0 * one_way_maker_saving_bps).clamp(5.0, 60.0);
+        let auto_maker_timeout_sec = (15.0 + 8.0 * one_way_maker_saving_bps).clamp(15.0, 60.0);
 
         let maker_leg_label = match fev.resolved_maker_role {
             MakerFeeRole::LegA => "A 腿 Maker".to_string(),

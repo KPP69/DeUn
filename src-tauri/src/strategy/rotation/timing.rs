@@ -329,25 +329,50 @@ impl BasisMidlineRing {
     }
 }
 
-/// Rolling 30-minute real-time funding spread tracker (bps/h) for anti-spike entry gating.
+/// Default rolling window for anti-spike funding spread gating (`5` minutes).
+pub const DEFAULT_FUNDING_SPREAD_WINDOW_MS: i64 = 5 * 60_000;
+
+/// Minimum sustained elapsed span (`60` seconds) required before the anti-spike ring
+/// can pass a candidate, blocking 3-15s cold-start funding glitches.
+pub const DEFAULT_FUNDING_SPREAD_MIN_SPAN_MS: i64 = 60_000;
+
+/// Rolling 5-minute real-time funding spread tracker (bps/h) for anti-spike entry gating.
 #[derive(Debug, Clone)]
 pub struct FundingSpreadRing {
     window_ms: i64,
+    min_span_ms: i64,
     samples: VecDeque<(i64, f64)>,
 }
 
 impl Default for FundingSpreadRing {
     fn default() -> Self {
-        Self::new(30 * 60_000)
+        Self::new(DEFAULT_FUNDING_SPREAD_WINDOW_MS)
     }
 }
 
 impl FundingSpreadRing {
     pub fn new(window_ms: i64) -> Self {
+        let win = window_ms.max(60_000);
         Self {
-            window_ms: window_ms.max(60_000),
+            window_ms: win,
+            min_span_ms: DEFAULT_FUNDING_SPREAD_MIN_SPAN_MS.min(win),
             samples: VecDeque::with_capacity(128),
         }
+    }
+
+    pub fn elapsed_ms(&self) -> i64 {
+        match (self.samples.front(), self.samples.back()) {
+            (Some(&(first_ts, _)), Some(&(last_ts, _))) => last_ts.saturating_sub(first_ts),
+            _ => 0,
+        }
+    }
+
+    pub fn min_span_ms(&self) -> i64 {
+        self.min_span_ms
+    }
+
+    pub fn is_warm(&self) -> bool {
+        self.samples.len() >= 4 && self.elapsed_ms() >= self.min_span_ms
     }
 
     pub fn push(&mut self, ts_ms: i64, spread_1h_bps: f64) {

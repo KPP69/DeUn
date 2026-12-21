@@ -46,11 +46,14 @@ use crate::strategy::runtime::RunnerDeps;
 use crate::strategy::{self, StrategyInstance};
 
 /// In-memory cache of rotation state + basis midline rings + last persisted snapshot per strategy ID.
+/// Per-candidate `(symbol, direction) -> (wait_started_ms, last_seen_ms)` timing map.
+pub(crate) type CandidateWaitMap = HashMap<(String, String), (i64, i64)>;
+
 #[derive(Default)]
 pub struct RotationRuntimeCache {
     pub states: Mutex<HashMap<String, RotationState>>,
     pub rings: Mutex<HashMap<String, BasisMidlineRing>>,
-    /// Rolling 30-minute funding spread rings keyed by `"{strategy_id}:{symbol}:{direction}"`.
+    /// Rolling 5-minute funding spread rings keyed by `"{strategy_id}:{symbol}:{direction}"`.
     pub(crate) spread_rings: Mutex<HashMap<String, FundingSpreadRing>>,
     /// Last UTC minute bucket persisted to SQLite `premium_minutes` per `"{strategy_id}:{pair_key}"`.
     pub(crate) last_basis_persist_min: Mutex<HashMap<String, i64>>,
@@ -61,8 +64,10 @@ pub struct RotationRuntimeCache {
     /// Last `(RotationState, record_only)` successfully persisted to SQLite, used to skip
     /// redundant disk writes on unchanged ticks.
     pub(crate) last_persisted: Mutex<HashMap<String, (RotationState, bool)>>,
-    /// Top candidate symbol currently waited on in `Idle` (used to reset `wait_started_ms` on change).
-    pub(crate) wait_candidates: Mutex<HashMap<String, String>>,
+    /// Per-strategy map of `(symbol, direction) -> (wait_started_ms, last_seen_ms)` in `Idle`.
+    /// Prevents rank #1/#2 oscillation from resetting timing timeout, isolates direction flips,
+    /// and is cleared on non-actionable states (`BlockedBySibling`, `Paused`, `Cooldown`, inflight).
+    pub(crate) wait_started_by_candidate: Mutex<HashMap<String, CandidateWaitMap>>,
     /// Last observed non-flat `(unrealized_pnl_usd, est_round_trip_cost_usd)` per strategy ID,
     /// used as fallback when an external or exchange-side TP/SL close flattens both legs.
     pub(crate) last_non_flat_pnl: Mutex<HashMap<String, (f64, f64)>>,
@@ -77,7 +82,7 @@ impl RotationRuntimeCache {
     pub fn evict(&self, strategy_id: &str) {
         lock_recover(&self.states).remove(strategy_id);
         lock_recover(&self.last_persisted).remove(strategy_id);
-        lock_recover(&self.wait_candidates).remove(strategy_id);
+        lock_recover(&self.wait_started_by_candidate).remove(strategy_id);
         lock_recover(&self.last_non_flat_pnl).remove(strategy_id);
         let prefix = format!("{strategy_id}:");
         lock_recover(&self.rings).retain(|k, _| !k.starts_with(&prefix));
@@ -715,6 +720,7 @@ pub async fn tick_rotation_strategy(
     // Never block `Reconciling`, `Closing`, `Holding` (corridor breach), or `Opening` recovery.
     if should_defer_for_inflight_order(state.phase) {
         if let Some((oid, age_sec)) = fresh_unresolved(&deps.exec, &inst.id, ts) {
+            lock_recover(&cache.wait_started_by_candidate).remove(&inst.id);
             update_stats_note(
                 deps,
                 &inst.id,
@@ -724,6 +730,7 @@ pub async fn tick_rotation_strategy(
             return;
         }
         if has_inflight_order(&deps.exec, &inst.id) {
+            lock_recover(&cache.wait_started_by_candidate).remove(&inst.id);
             update_stats_note(deps, &inst.id, "存在在途订单，等待成交或撤单完成", ts);
             return;
         }
@@ -733,6 +740,7 @@ pub async fn tick_rotation_strategy(
 
     match state.phase {
         RotationPhase::Paused => {
+            lock_recover(&cache.wait_started_by_candidate).remove(&inst.id);
             deps.exec
                 .streams
                 .release_all_for(&format!("strategy:{}", inst.id), "轮换暂停保护");
@@ -740,6 +748,7 @@ pub async fn tick_rotation_strategy(
         }
 
         RotationPhase::Cooldown => {
+            lock_recover(&cache.wait_started_by_candidate).remove(&inst.id);
             // Warm Cooldown: keep active Top-K WS orderbooks subscribed so post-cooldown
             // entry never hits a cold/stale basis window or depth gate.
             persist_and_cache(deps, cache, inst, &state, ts).await;
@@ -807,22 +816,31 @@ pub async fn tick_rotation_strategy(
                 deps.exec.streams.replace_wanted_for(&owner, wanted_keys);
             }
 
-            let best = {
+            let timing_candidates = {
                 let mut spread_rings = lock_recover(&cache.spread_rings);
-                select_best_idle_candidate(
+                select_idle_candidates_for_timing(
                     &report.rows,
                     &state,
                     &mut spread_rings,
                     &inst.id,
                     &params,
                     ts,
+                    |row| {
+                        resolve_pair_funding_interval_hours(
+                            &deps.exec.catalog,
+                            &inst.leg_a.exchange_id,
+                            &row.leg_a_symbol,
+                            &inst.leg_b.exchange_id,
+                            &row.leg_b_symbol,
+                        )
+                    },
                 )
             };
-            let best = match best {
-                Ok(row) => row,
+            let timing_candidates = match timing_candidates {
+                Ok(rows) => rows,
                 Err(spike_note) => {
                     state.wait_started_ms = None;
-                    lock_recover(&cache.wait_candidates).remove(&inst.id);
+                    lock_recover(&cache.wait_started_by_candidate).remove(&inst.id);
                     let note = spike_note.as_deref().unwrap_or("暂无满足门槛的可交易标的");
                     update_stats_note(deps, &inst.id, note, ts);
                     persist_and_cache(deps, cache, inst, &state, ts).await;
@@ -831,7 +849,7 @@ pub async fn tick_rotation_strategy(
             };
 
             // When a sibling strategy in the same AB pair holds the exclusive position lease,
-            // stay strictly read-only (keep basis rings warm) and reset `wait_started_ms` so
+            // stay strictly read-only (keep basis rings warm) and clear all wait timers so
             // timing timeout cannot accumulate while blocked and force a bad-basis entry on release.
             if let crate::strategy::arbiter::PairAccess::BlockedBySibling(lease) = deps
                 .pair_leases
@@ -840,6 +858,7 @@ pub async fn tick_rotation_strategy(
                 if state.wait_started_ms.is_some() {
                     state.wait_started_ms = None;
                 }
+                lock_recover(&cache.wait_started_by_candidate).remove(&inst.id);
                 let note = format!(
                     "锁仓暂停：同组{}持仓 {} 中（只读预热）",
                     crate::strategy::arbiter::strategy_kind_label(&lease.owner_kind),
@@ -850,91 +869,114 @@ pub async fn tick_rotation_strategy(
                 return;
             }
 
-            // Track entry wait start timestamp; reset if the top candidate symbol changed.
-            let candidate_changed = {
-                let mut wc = lock_recover(&cache.wait_candidates);
-                let changed = wc.get(&inst.id).map(|s| s.as_str()) != Some(best.symbol.as_str());
-                wc.insert(inst.id.clone(), best.symbol.clone());
-                changed
-            };
-            if candidate_changed || state.wait_started_ms.is_none() {
-                state.wait_started_ms = Some(ts);
-            }
-            let wait_since = state.wait_started_ms.unwrap_or(ts);
-
-            // Hydrate & record SQLite basis history when selected candidate ranked outside Top-5.
-            let best_in_top5 = report.rows.iter().take(5).any(|r| r.symbol == best.symbol);
-            let ring_key = format!("{}:{}", inst.id, best.symbol);
-            if !best_in_top5 {
-                if let Some(b) = best.raw_basis_bps {
-                    let pair_key = rotation_basis_pair_key(
-                        &inst.leg_a.exchange_id,
-                        &best.leg_a_symbol,
-                        &inst.leg_b.exchange_id,
-                        &best.leg_b_symbol,
-                    );
-                    hydrate_and_record_basis(
-                        deps,
-                        cache,
-                        &BasisPersistCtx {
-                            strategy_id: &inst.id,
-                            ring_key: &ring_key,
-                            pair_key: &pair_key,
-                            window_hours: params.basis_window_hours,
-                            ts_ms: ts,
-                            basis_bps: b,
-                        },
-                    )
-                    .await;
+            // Maintain per-(symbol, direction) wait timers so #1/#2 rank swaps never reset
+            // timeout countdown, while direction flips start fresh and stale entries prune after 60s.
+            let candidate_wait_starts: Vec<i64> = {
+                let mut by_strat = lock_recover(&cache.wait_started_by_candidate);
+                let map = by_strat.entry(inst.id.clone()).or_default();
+                let mut starts = Vec::with_capacity(timing_candidates.len());
+                for row in &timing_candidates {
+                    let key = (row.symbol.clone(), row.direction.clone());
+                    let entry = map.entry(key).or_insert((ts, ts));
+                    entry.1 = ts;
+                    starts.push(entry.0);
                 }
-            }
-            let timing_decision = {
-                let mut rings = lock_recover(&cache.rings);
-                let ring = rings
-                    .entry(ring_key)
-                    .or_insert_with(|| BasisMidlineRing::new(params.basis_window_hours));
-                let dir_long_a = best.direction == "longAShortB";
-                if let Some(raw_b) = best.raw_basis_bps {
-                    ring.evaluate_entry(
-                        ts,
-                        wait_since,
-                        raw_b,
-                        dir_long_a,
-                        params.entry_edge_bps,
-                        params.timing_timeout_min,
-                    )
-                } else {
-                    TimingDecision::Execute {
-                        edge_bps: 0.0,
-                        reason: "缺少实时原始基差，跳过基差择时",
+                map.retain(|_, (_, last_seen)| ts.saturating_sub(*last_seen) <= 60_000);
+                starts
+            };
+
+            // Evaluate Top-5 high-scoring passing candidates in rank order: open the first
+            // candidate whose basis timing triggers Execute or TimeoutExecute.
+            let mut chosen_candidate: Option<&RotationSignalRow> = None;
+            let mut lead_wait_note: Option<String> = None;
+            for (cand_idx, &cand) in timing_candidates.iter().enumerate() {
+                let wait_since = candidate_wait_starts.get(cand_idx).copied().unwrap_or(ts);
+                let in_top5 = report.rows.iter().take(5).any(|r| r.symbol == cand.symbol);
+                let ring_key = format!("{}:{}", inst.id, cand.symbol);
+                if !in_top5 {
+                    if let Some(b) = cand.raw_basis_bps {
+                        let pair_key = rotation_basis_pair_key(
+                            &inst.leg_a.exchange_id,
+                            &cand.leg_a_symbol,
+                            &inst.leg_b.exchange_id,
+                            &cand.leg_b_symbol,
+                        );
+                        hydrate_and_record_basis(
+                            deps,
+                            cache,
+                            &BasisPersistCtx {
+                                strategy_id: &inst.id,
+                                ring_key: &ring_key,
+                                pair_key: &pair_key,
+                                window_hours: params.basis_window_hours,
+                                ts_ms: ts,
+                                basis_bps: b,
+                            },
+                        )
+                        .await;
                     }
                 }
-            };
-
-            match timing_decision {
-                TimingDecision::Wait {
-                    edge_bps,
-                    needed_bps,
-                } => {
-                    update_stats_note(
-                        deps,
-                        &inst.id,
-                        &format!(
-                            "候选 {} 等待基差 ({:.2}/{:.2} bps)",
-                            best.symbol, edge_bps, needed_bps
-                        ),
-                        ts,
-                    );
-                    persist_and_cache(deps, cache, inst, &state, ts).await;
-                    return;
+                let decision = {
+                    let mut rings = lock_recover(&cache.rings);
+                    let ring = rings
+                        .entry(ring_key)
+                        .or_insert_with(|| BasisMidlineRing::new(params.basis_window_hours));
+                    let dir_long_a = cand.direction == "longAShortB";
+                    if let Some(raw_b) = cand.raw_basis_bps {
+                        ring.evaluate_entry(
+                            ts,
+                            wait_since,
+                            raw_b,
+                            dir_long_a,
+                            params.entry_edge_bps,
+                            params.timing_timeout_min,
+                        )
+                    } else {
+                        TimingDecision::Execute {
+                            edge_bps: 0.0,
+                            reason: "缺少实时原始基差，跳过基差择时",
+                        }
+                    }
+                };
+                match decision {
+                    TimingDecision::Execute { .. } | TimingDecision::TimeoutExecute { .. } => {
+                        state.wait_started_ms = Some(wait_since);
+                        chosen_candidate = Some(cand);
+                        break;
+                    }
+                    TimingDecision::Wait {
+                        edge_bps,
+                        needed_bps,
+                    } => {
+                        if cand_idx == 0 {
+                            state.wait_started_ms = Some(wait_since);
+                            let rem_sec = ((params.timing_timeout_min * 60.0)
+                                - (ts.saturating_sub(wait_since) as f64 / 1000.0))
+                                .max(0.0)
+                                .ceil() as i64;
+                            lead_wait_note = Some(format!(
+                                "候选 {} 等待基差 ({:.2}/{:.2} bps · 超时剩余 {}s)",
+                                cand.symbol, edge_bps, needed_bps, rem_sec
+                            ));
+                        }
+                    }
+                    TimingDecision::Blocked { reason, .. } => {
+                        if cand_idx == 0 {
+                            state.wait_started_ms = Some(wait_since);
+                            lead_wait_note = Some(reason.to_string());
+                        }
+                    }
                 }
-                TimingDecision::Blocked { reason, .. } => {
-                    update_stats_note(deps, &inst.id, reason, ts);
-                    persist_and_cache(deps, cache, inst, &state, ts).await;
-                    return;
-                }
-                TimingDecision::Execute { .. } | TimingDecision::TimeoutExecute { .. } => {}
             }
+
+            let Some(best) = chosen_candidate else {
+                let note = lead_wait_note
+                    .as_deref()
+                    .unwrap_or("候选等待基差择时触发");
+                update_stats_note(deps, &inst.id, note, ts);
+                persist_and_cache(deps, cache, inst, &state, ts).await;
+                return;
+            };
 
             if inst.record_only {
                 update_stats_note(
@@ -1037,6 +1079,7 @@ pub async fn tick_rotation_strategy(
                 &params,
             );
             state = next_state;
+            lock_recover(&cache.wait_started_by_candidate).remove(&inst.id);
             let _ = strategy::update_active_symbol(
                 &deps.db,
                 &inst.id,
@@ -4077,8 +4120,90 @@ fn should_attempt_hourly_funding_reconcile(
     Some(cur_bucket)
 }
 
-/// Select the highest-ranked tradable, non-cooled-down candidate that also clears the
-/// 30m `p25` `FundingSpreadRing` anti-spike gate (preventing rank-#1 spikes from blocking rank-#2).
+/// Resolve the pair's faster funding settlement interval (in hours, clamped to `[1.0, 8.0]`)
+/// from `MarketCatalog`, matching `signal.rs` so 8h venues never have decay amplified 8x.
+fn resolve_pair_funding_interval_hours(
+    catalog: &crate::market::catalog::MarketCatalog,
+    ex_a: &str,
+    sym_a: &str,
+    ex_b: &str,
+    sym_b: &str,
+) -> f64 {
+    [
+        catalog.get_exact(ex_a, sym_a).and_then(|m| m.funding_interval_h),
+        catalog.get_exact(ex_b, sym_b).and_then(|m| m.funding_interval_h),
+    ]
+    .into_iter()
+    .flatten()
+    .filter(|h| h.is_finite() && *h > 0.0)
+    .reduce(f64::min)
+    .unwrap_or(1.0)
+    .clamp(1.0, 8.0)
+}
+
+/// Select up to 5 highest-ranked tradable, non-cooled-down candidates that pass the
+/// 5m `p25` (min 60s span) `FundingSpreadRing` anti-spike gate and lie within 15% of
+/// the top passing candidate's `rank_score`.
+fn select_idle_candidates_for_timing<'a, F>(
+    rows: &'a [RotationSignalRow],
+    state: &RotationState,
+    spread_rings: &mut HashMap<String, FundingSpreadRing>,
+    strategy_id: &str,
+    params: &RotationParams,
+    ts: i64,
+    mut interval_for_row: F,
+) -> Result<Vec<&'a RotationSignalRow>, Option<String>>
+where
+    F: FnMut(&RotationSignalRow) -> f64,
+{
+    const MAX_TIMING_CANDIDATES: usize = 5;
+    const SCORE_TOLERANCE_RATIO: f64 = 0.85;
+
+    let mut first_spike_note: Option<String> = None;
+    let mut passed: Vec<&'a RotationSignalRow> = Vec::with_capacity(MAX_TIMING_CANDIDATES);
+    let mut top_score: Option<f64> = None;
+
+    for (idx, row) in rows.iter().enumerate() {
+        if !row.tradable || state.is_symbol_cooled_down(&row.symbol, ts) {
+            continue;
+        }
+        if let Some(best_s) = top_score {
+            if best_s > 0.0 && row.rank_score < best_s * SCORE_TOLERANCE_RATIO {
+                break;
+            }
+        }
+        let skey = format!("{strategy_id}:{}:{}", row.symbol, row.direction);
+        let sring = spread_rings.entry(skey).or_default();
+        if idx >= 10 {
+            sring.push(ts, row.gross_spread_1h_bps);
+        }
+        let interval_h = interval_for_row(row);
+        match check_conservative_spread_gate(sring, row, params, interval_h) {
+            Ok(()) => {
+                if top_score.is_none() {
+                    top_score = Some(row.rank_score);
+                }
+                passed.push(row);
+                if passed.len() >= MAX_TIMING_CANDIDATES || top_score.unwrap_or(0.0) <= 0.0 {
+                    break;
+                }
+            }
+            Err(note) => {
+                if first_spike_note.is_none() {
+                    first_spike_note = Some(note);
+                }
+            }
+        }
+    }
+    if passed.is_empty() {
+        Err(first_spike_note)
+    } else {
+        Ok(passed)
+    }
+}
+
+/// Select the single highest-ranked passing candidate (thin wrapper used by unit tests).
+#[cfg(test)]
 fn select_best_idle_candidate<'a>(
     rows: &'a [RotationSignalRow],
     state: &RotationState,
@@ -4087,33 +4212,24 @@ fn select_best_idle_candidate<'a>(
     params: &RotationParams,
     ts: i64,
 ) -> Result<&'a RotationSignalRow, Option<String>> {
-    let mut first_spike_note: Option<String> = None;
-    for (idx, row) in rows.iter().enumerate() {
-        if !row.tradable || state.is_symbol_cooled_down(&row.symbol, ts) {
-            continue;
-        }
-        let skey = format!("{strategy_id}:{}:{}", row.symbol, row.direction);
-        let sring = spread_rings.entry(skey).or_default();
-        if idx >= 10 {
-            sring.push(ts, row.gross_spread_1h_bps);
-        }
-        match check_conservative_spread_gate(sring, row, params) {
-            Ok(()) => return Ok(row),
-            Err(note) => {
-                if first_spike_note.is_none() {
-                    first_spike_note = Some(note);
-                }
-            }
-        }
-    }
-    Err(first_spike_note)
+    select_idle_candidates_for_timing(rows, state, spread_rings, strategy_id, params, ts, |_| 1.0)
+        .map(|list| list[0])
 }
 
 fn check_conservative_spread_gate(
     ring: &FundingSpreadRing,
     best: &RotationSignalRow,
     params: &RotationParams,
+    interval_hours: f64,
 ) -> Result<(), String> {
+    if !ring.is_warm() {
+        return Err(format!(
+            "候选 {} 5m 稳健费率差预热中 ({}/{}s)，等待确认持续性",
+            best.symbol,
+            ring.elapsed_ms() / 1_000,
+            ring.min_span_ms() / 1_000
+        ));
+    }
     const APR_PER_1H_BPS: f64 = 87.60;
     let next_spread_1h_bps = best.next_apr_pct.map(|n| n / APR_PER_1H_BPS);
     let cons_1h_bps = ring.conservative_spread_1h_bps(best.gross_spread_1h_bps, next_spread_1h_bps);
@@ -4125,18 +4241,13 @@ fn check_conservative_spread_gate(
     let lambda_f = crate::strategy::funding::estimate_funding_decay_lambda(
         best.gross_spread_1h_bps,
         next_spread_1h_bps,
-        1.0,
+        interval_hours,
     );
     let adverse_basis = best.basis_bps.map(|b| (-b).max(0.0)).unwrap_or(0.0);
     let tail_depth = (best.stress_cost_bps - c_eff).max(0.0);
-    let sigma_basis = (adverse_basis + 0.35 * tail_depth).clamp(1.0, 150.0);
     let stress_depth = (best.stress_cost_bps - best.round_trip_fee_bps).max(0.0);
-    let stress_clamped = if stress_depth.is_finite() {
-        stress_depth.clamp(0.0, 150.0)
-    } else {
-        0.0
-    };
-    let sigma_mark_1h_pct = (0.35 + 0.01 * stress_clamped).clamp(0.35, 2.5);
+    let (sigma_basis, sigma_mark_1h_pct) =
+        crate::strategy::funding::estimate_ev_risk_inputs(adverse_basis, tail_depth, stress_depth);
     let ev = crate::strategy::funding::evaluate_survival_ev(
         &crate::strategy::funding::SurvivalEvInput {
             s_1h_bps: cons_1h_bps,
@@ -4150,7 +4261,7 @@ fn check_conservative_spread_gate(
     );
     if !ev.feasible || ev.net_apr_pct + 1e-9 < params.min_apr_pct {
         return Err(format!(
-            "候选 {} 30m 稳健费率差(p25)净年化 {:.1}% < {:.1}%，过滤瞬时尖峰",
+            "候选 {} 5m 稳健费率差(p25)净年化 {:.1}% < {:.1}%，过滤瞬时尖峰",
             best.symbol, ev.net_apr_pct, params.min_apr_pct
         ));
     }
@@ -5544,11 +5655,11 @@ mod tests {
     #[test]
     fn conservative_spread_gate_blocks_single_tick_spike() {
         let mut ring = FundingSpreadRing::default();
-        // 3 normal ticks at 0.5 bps/h, then a 1-tick spike to 10.0 bps/h.
-        ring.push(1_000, 0.5);
-        ring.push(2_000, 0.5);
-        ring.push(3_000, 0.5);
-        ring.push(4_000, 10.0);
+        // 3 normal ticks over 60s at 0.5 bps/h, then a 1-tick spike to 10.0 bps/h.
+        ring.push(0, 0.5);
+        ring.push(20_000, 0.5);
+        ring.push(40_000, 0.5);
+        ring.push(60_000, 10.0);
         let row = RotationSignalRow {
             symbol: "BTC".into(),
             leg_a_symbol: "BTC".into(),
@@ -5603,15 +5714,33 @@ mod tests {
             min_apr_pct: 20.0,
             ..Default::default()
         };
-        // p25 = 0.5 bps/h => cons gross APR = 43.8%, fee drag = 176% => cons net = -132.2% < 20%.
-        assert!(check_conservative_spread_gate(&ring, &row, &params).is_err());
+        // p25 = 0.5 bps/h => cons gross APR = 43.8% cannot clear 20% net APR hurdle.
+        assert!(check_conservative_spread_gate(&ring, &row, &params, 1.0).is_err());
 
-        // Sustained 10.0 bps/h passes cleanly.
+        // Cold-start 3-second spike (< 60s min span) is strictly blocked.
+        let mut cold_spike = FundingSpreadRing::default();
+        for i in 0..4 {
+            cold_spike.push(i * 1_000, 10.0);
+        }
+        assert!(check_conservative_spread_gate(&cold_spike, &row, &params, 1.0).is_err());
+
+        // Sustained 10.0 bps/h over >= 60s passes cleanly.
         let mut warm = FundingSpreadRing::default();
         for i in 0..4 {
-            warm.push(i * 1_000, 10.0);
+            warm.push(i * 20_000, 10.0);
         }
-        assert!(check_conservative_spread_gate(&warm, &row, &params).is_ok());
+        assert!(check_conservative_spread_gate(&warm, &row, &params, 1.0).is_ok());
+
+        // 8h settlement interval prevents false 8x decay amplification when next preview dips.
+        let mut row_8h = row.clone();
+        row_8h.gross_spread_1h_bps = 6.0;
+        row_8h.next_apr_pct = Some(3.0 * 87.60); // 50% dip over 8h => lam ≈ 0.0866/h (vs 0.693/h at 1h)
+        let mut warm_8h = FundingSpreadRing::default();
+        for i in 0..4 {
+            warm_8h.push(i * 20_000, 6.0);
+        }
+        assert!(check_conservative_spread_gate(&warm_8h, &row_8h, &params, 1.0).is_err());
+        assert!(check_conservative_spread_gate(&warm_8h, &row_8h, &params, 8.0).is_ok());
     }
 
     #[test]
@@ -6667,14 +6796,14 @@ mod tests {
         let sustained_row = sample_signal_row("GOOD", "longAShortB", true, 4.0, 12.0);
         let mut spread_rings = HashMap::new();
         let mut r_spike = FundingSpreadRing::default();
-        r_spike.push(1_000, 0.2);
-        r_spike.push(2_000, 0.2);
-        r_spike.push(3_000, 0.2);
-        r_spike.push(4_000, 10.0);
+        r_spike.push(0, 0.2);
+        r_spike.push(20_000, 0.2);
+        r_spike.push(40_000, 0.2);
+        r_spike.push(60_000, 10.0);
         spread_rings.insert("s1:SPIKE:longAShortB".into(), r_spike);
         let mut r_good = FundingSpreadRing::default();
-        for i in 1..=4 {
-            r_good.push(i * 1_000, 4.0);
+        for i in 0..4 {
+            r_good.push(i * 20_000, 4.0);
         }
         spread_rings.insert("s1:GOOD:longAShortB".into(), r_good);
 
@@ -6685,7 +6814,7 @@ mod tests {
         let state = RotationState::default();
         let rows = [spike_row.clone(), sustained_row];
         let picked =
-            select_best_idle_candidate(&rows, &state, &mut spread_rings, "s1", &params, 5_000)
+            select_best_idle_candidate(&rows, &state, &mut spread_rings, "s1", &params, 61_000)
                 .expect("must skip spiked rank-1 and pick rank-2");
         assert_eq!(picked.symbol, "GOOD");
 
@@ -6697,10 +6826,48 @@ mod tests {
             &mut spread_rings,
             "s1",
             &params,
-            5_000,
+            61_000,
         )
         .expect_err("must block spiked-only set");
         assert!(err.is_some_and(|m| m.contains("SPIKE")));
+    }
+
+    #[test]
+    fn select_idle_candidates_for_timing_returns_top5_within_15pct_score() {
+        let mut rows = Vec::new();
+        let mut spread_rings = HashMap::new();
+        for (sym, score) in [
+            ("C1", 100.0),
+            ("C2", 92.0),
+            ("C3", 86.0),
+            ("C4", 84.9), // < 85% of 100.0 => excluded
+        ] {
+            let mut r = sample_signal_row(sym, "longAShortB", true, 5.0, 10.0);
+            r.rank_score = score;
+            rows.push(r);
+            let mut ring = FundingSpreadRing::default();
+            for i in 0..4 {
+                ring.push(i * 20_000, 5.0);
+            }
+            spread_rings.insert(format!("s1:{sym}:longAShortB"), ring);
+        }
+        let params = RotationParams {
+            min_apr_pct: 0.0,
+            ..Default::default()
+        };
+        let state = RotationState::default();
+        let picked = select_idle_candidates_for_timing(
+            &rows,
+            &state,
+            &mut spread_rings,
+            "s1",
+            &params,
+            61_000,
+            |_| 1.0,
+        )
+        .expect("must return top candidates within 15% score tolerance");
+        let syms: Vec<&str> = picked.iter().map(|r| r.symbol.as_str()).collect();
+        assert_eq!(syms, vec!["C1", "C2", "C3"]);
     }
 
     #[test]
