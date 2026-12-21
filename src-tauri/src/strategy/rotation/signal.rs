@@ -125,46 +125,6 @@ pub const DEFAULT_AUTO_HOLD_MAX: f64 = 120.0;
 /// Discrete L2 breakpoint size multipliers evaluated from full margin down to `10%`.
 const L2_QTY_MULTIPLIERS: [f64; 8] = [1.0, 0.88, 0.75, 0.60, 0.45, 0.30, 0.15, 0.10];
 
-/// Fee-elastic automatic rhythm derived continuously from all-in effective cost `C_eff` (bps)
-/// and live hourly funding spread `s_1h` (bps/h).
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct OmegaRhythm {
-    pub all_in_cost_bps: f64,
-    pub elastic_tp_bps: f64,
-    pub auto_hold_min: f64,
-    pub auto_hold_max: f64,
-    pub auto_maker_timeout_sec: f64,
-}
-
-pub fn compute_omega_rhythm(all_in_cost_bps: f64, gross_spread_1h_bps: f64) -> OmegaRhythm {
-    let c_rt = if all_in_cost_bps.is_finite() {
-        all_in_cost_bps
-    } else {
-        0.0
-    };
-    let c_pos = c_rt.max(0.0);
-    let elastic_tp_bps = c_rt + (0.80 + 0.14 * c_pos);
-    let t_be_min = if c_rt <= 0.0 {
-        0.0
-    } else if gross_spread_1h_bps.is_finite() && gross_spread_1h_bps > 0.0 {
-        60.0 * c_rt / gross_spread_1h_bps
-    } else {
-        240.0
-    };
-    let auto_hold_min = (1.05 * t_be_min).max(2.0);
-    let auto_hold_max = (1.80 * t_be_min + 10.0)
-        .max(auto_hold_min + 10.0)
-        .max(12.0);
-    let auto_maker_timeout_sec = (15.0 + 8.0 * c_pos).clamp(15.0, 60.0);
-    OmegaRhythm {
-        all_in_cost_bps: c_rt,
-        elastic_tp_bps,
-        auto_hold_min,
-        auto_hold_max,
-        auto_maker_timeout_sec,
-    }
-}
-
 /// Complete `信号数据` report returned by `analyze_rotation_signals`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -790,14 +750,14 @@ pub fn analyze_rotation_signals_with_pin(ctx: &RotationSignalCtx<'_>) -> Rotatio
             ));
         }
         if has_fresh_book && (!ev.feasible || ev.expected_net_bps < 0.0) {
-            if let Some(t_be) = ev.breakeven_hours {
+            if let Some(t_be) = ev.breakeven_hours.filter(|&t| t > ev.h_diff_hours) {
                 block_reasons.push(format!(
                     "回本 {:.1}h > 生存期 {:.1}h (EV {:.1} bps)",
                     t_be, ev.h_diff_hours, ev.expected_net_bps
                 ));
             } else {
                 block_reasons.push(format!(
-                    "预期净值 {:.1} bps < 0，成本无法覆盖",
+                    "扣基差波动风险后预期净值 {:.1} bps < 0",
                     ev.expected_net_bps
                 ));
             }
@@ -821,15 +781,11 @@ pub fn analyze_rotation_signals_with_pin(ctx: &RotationSignalCtx<'_>) -> Rotatio
         let auto_hold_min = (ev.breakeven_hours.unwrap_or(ev.optimal_hold_hours) * 60.0)
             .clamp(2.0, 720.0)
             .min(auto_hold_max);
-        let one_way_maker_saving_bps = match fev.resolved_maker_role {
-            MakerFeeRole::LegA => ((taker_a - maker_a) * 10_000.0).max(0.0),
-            MakerFeeRole::LegB => ((taker_b - maker_b) * 10_000.0).max(0.0),
-            MakerFeeRole::BothMaker | MakerFeeRole::AutoLowFee => {
-                (((taker_a - maker_a).max(taker_b - maker_b)) * 10_000.0).max(0.0)
-            }
-            MakerFeeRole::None => 0.0,
-        };
-        let auto_maker_timeout_sec = (15.0 + 8.0 * one_way_maker_saving_bps).clamp(15.0, 60.0);
+        let auto_maker_timeout_sec = crate::strategy::funding::compute_maker_timeout_sec(
+            fev.resolved_maker_role,
+            (taker_a, maker_a),
+            (taker_b, maker_b),
+        );
 
         let maker_leg_label = match fev.resolved_maker_role {
             MakerFeeRole::LegA => "A 腿 Maker".to_string(),

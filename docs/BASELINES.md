@@ -4,9 +4,9 @@
 
 | 维度 | 目标 / 预算 | 验证来源 |
 | --- | --- | --- |
-| 前端单测 | 0 失败、单次 ≤ 30s（当前 `141` tests） | `npm test` |
-| 前端体积 | 主 JS gzip ≤ 120 kB（当前 `82.81 kB`）· CSS ≤ 12 kB（`7.31 kB`） | `scripts/check-bundle-budget.mjs` |
-| 后端检查 | 0 失败、0 跳过（`1,068` tests）、Clippy 0 warning | `cargo test` / `cargo clippy` |
+| 前端单测 | 0 失败、单次 ≤ 30s（当前 `147` tests） | `npm test` |
+| 前端体积 | 主 JS gzip ≤ 120 kB（当前 `82.82 kB`）· CSS ≤ 12 kB（`7.41 kB`） | `scripts/check-bundle-budget.mjs` |
+| 后端检查 | 0 失败、0 跳过（`1,082` tests：`1,008` lib + `20` gates + `19` formal_invariants + `2` perf_stress + `33` integration）、Clippy 0 warning | `cargo test` / `cargo clippy` |
 | SQLite 并发写 | 0 丢写、0 原子回滚失败 | `writer_tx_tests` |
 
 ## 二、可复现验证命令
@@ -45,7 +45,7 @@ cargo bench --locked --manifest-path src-tauri/Cargo.toml --bench hot_paths
 
 | 指标 / 基准项 | 重构前 | 重构后 | 提升 / 结果 |
 | --- | --- | --- | --- |
-| `StrategyPage-*.js` 首屏包体 | `99.88 kB` | `35.34 kB` | `-64.6%`（gzip `11.46 kB`） |
+| `StrategyPage-*.js` 首屏包体 | `99.88 kB` | `36.11 kB` | `-63.8%`（gzip `11.69 kB`） |
 | `pairs_master_enabled_cache_vs_sqlite` | `2.504 us` | `0.153 us` | `16.32x`（热路径 0 SQLite） |
 | `spread_auto_pool_blocked_by_sibling_shortcircuit` | `6.370 us` | `0.130 us` | `48.99x`（0 目录重排） |
 | `rotation_exec_get_live_and_open_orders` | `184.703 us` | `3.847 us` | `48.01x` |

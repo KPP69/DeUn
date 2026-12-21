@@ -1014,6 +1014,7 @@ pub fn reconcile_disabled_lease_holders(deps: &RunnerDeps, instances: &[Strategy
                     rot_state.leg_a_symbol = None;
                     rot_state.leg_b_symbol = None;
                     rot_state.wait_started_ms = None;
+                    rot_state.reset_cycle_fields();
                     let _ = super::rotation::store::save_rotation_state(
                         &deps.db,
                         &inst.id,

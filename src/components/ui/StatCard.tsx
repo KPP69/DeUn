@@ -30,19 +30,20 @@ export default function StatCard({
         : "";
   return (
     <div
-      className={`bg-ds-panel border border-ds-line rounded-ds-md shadow-ds-card flex flex-col items-start text-left ${accentBorder} ${
+      className={`bg-ds-panel border border-ds-line rounded-ds-md shadow-ds-card flex flex-col items-start text-left min-w-0 ${accentBorder} ${
         compact ? "px-3 py-2" : "px-4 py-3"
       }`}
     >
-      <div className="text-xs text-ds-text-2">{title}</div>
+      <div className="text-xs text-ds-text-2 truncate max-w-full" title={title}>{title}</div>
       <div
-        className={`num font-semibold tracking-tight mt-1 ${
+        className={`num font-semibold tracking-tight mt-1 truncate max-w-full ${
           compact ? "text-base" : "text-xl"
         } ${valueColor}`}
+        title={value}
       >
         {value}
       </div>
-      {sub && <div className="text-xs text-ds-text-3 mt-1">{sub}</div>}
+      {sub && <div className="text-xs text-ds-text-3 mt-1 truncate max-w-full" title={sub}>{sub}</div>}
     </div>
   );
 }

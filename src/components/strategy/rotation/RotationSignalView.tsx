@@ -1,10 +1,10 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { Badge, Icon } from "../../ui";
 import {
-  fmtFixed as fmtFixedBase,
+  fmtFixed,
   fmtNum1,
   fmtPrice,
-  fmtSig,
+  fmtQty,
   fmtSignedUsdEv,
   fmtUsd,
   fmtUsdCompact,
@@ -19,31 +19,6 @@ type RotationSignalViewProps = {
   embedded?: boolean;
 };
 
-export function fmtFixed(
-  v: number | null | undefined,
-  digits: number,
-  suffix = "",
-  prefix = "",
-): string {
-  if (v == null || !Number.isFinite(v)) return "—";
-  return `${prefix}${fmtFixedBase(v, digits, suffix)}`;
-}
-
-export function fmtSignedUsd(v: number | null | undefined, digits = 2): string {
-  if (v == null || !Number.isFinite(v)) return "—";
-  if (digits === 2) return fmtUsd(v, false);
-  const abs = fmtFixedBase(Math.abs(v), digits);
-  return v < 0 && abs !== "0" && !/^0\.0+$/.test(abs) ? `-$${abs}` : `$${abs}`;
-}
-
-export function fmtPct1(v: number | null | undefined): string {
-  return v != null && Number.isFinite(v) ? `${fmtNum1(v)}%` : "—";
-}
-
-export function fmtPrec(v: number | null | undefined, sigFigs = 4): string {
-  return fmtSig(v, sigFigs);
-}
-
 function fmtPx(v: number | null | undefined): string {
   if (v == null || !Number.isFinite(v) || v <= 0) return "—";
   return `$${fmtPrice(v)}`;
@@ -52,7 +27,7 @@ function fmtPx(v: number | null | undefined): string {
 function fmtRate1h(v: number | null | undefined): string {
   if (v == null || !Number.isFinite(v)) return "—";
   const digits = Math.abs(v) > 0 && Math.abs(v) < 0.1 ? 3 : 2;
-  return fmtFixedBase(v, digits, "", true);
+  return fmtFixed(v, digits, "", true);
 }
 
 function isRowUnfeasible(row: RotationSignalRow): boolean {
@@ -68,17 +43,25 @@ function isRowUnfeasible(row: RotationSignalRow): boolean {
   );
 }
 
-function shortBlockLabel(row: RotationSignalRow): string {
-  if (isRowUnfeasible(row)) return "无法回本";
+export function shortBlockLabel(row: RotationSignalRow): string {
   const first = row.blockReasons[0] ?? "";
-  if (first.includes("盘口缺失") || first.includes("过期")) return "缺盘口";
-  if (first.includes("回本") || first.includes("预期净值")) return "无法回本";
+  if (row.hasFreshBook === false || first.includes("盘口缺失") || first.includes("过期")) {
+    return "缺盘口";
+  }
+  if (
+    (row.grossAprPct != null && Number.isFinite(row.grossAprPct) && row.grossAprPct <= 0) ||
+    first.includes("毛年化")
+  ) {
+    return "无正差";
+  }
   if (first.includes("极端滑点") || first.includes("偿付")) return "超走廊";
   if (first.includes("深度不足")) return "深度缺";
-  if (first.includes("净年化")) return "年化低";
-  if (first.includes("毛年化")) return "无正差";
   if (first.includes("基差")) return "基差大";
   if (first.includes("最小下单") || first.includes("步长")) return "仓位小";
+  if (isRowUnfeasible(row) || first.includes("回本") || first.includes("预期净值")) {
+    return "无法回本";
+  }
+  if (first.includes("净年化")) return "年化低";
   return "已拦截";
 }
 
@@ -88,14 +71,26 @@ function makerWayLabel(raw: string): string {
   return raw || "—";
 }
 
-function buildRotationVerdict(row: RotationSignalRow, unfeasible: boolean): string {
+export function buildRotationVerdict(row: RotationSignalRow, unfeasible: boolean): string {
   const spreadStr = fmtRate1h(row.grossSpread1hBps);
   const costStr = fmtFixed(row.effectiveCostBps, 1, " bps");
   if (row.tradable) {
     return `可开仓：每小时净赚 ${spreadStr} bps 费率差，预计 ${fmtFixed(row.breakevenHours, 1, " 小时")}覆盖 ${costStr} 开平成本，建议持仓 ${fmtFixed(row.optimalHoldHours, 1, " 小时")}`;
   }
+  if (row.hasFreshBook === false) {
+    return `无法开仓：${row.blockReasons.join("；") || "盘口缺失或过期，无法评估深度成本"}`;
+  }
+  if (row.grossAprPct != null && Number.isFinite(row.grossAprPct) && row.grossAprPct <= 0) {
+    return `无法开仓：${row.blockReasons.join("；") || "双腿费率差无正向收益"}`;
+  }
   if (unfeasible) {
-    return `无法开仓：每小时净费率差 ${spreadStr} bps，覆盖不了 ${costStr} 开平总成本，预计亏 ${fmtSignedUsdEv(row.expectedNetUsd)}`;
+    const ev = row.expectedNetUsd;
+    const evDesc =
+      ev != null && Number.isFinite(ev) && ev < -1e-6
+        ? `预计亏损 ${ev > -0.005 ? "<$0.01" : fmtUsd(Math.abs(ev))}`
+        : `预计净赚 ${fmtSignedUsdEv(ev)}`;
+    const extra = row.blockReasons.length > 0 ? `（${row.blockReasons.join("；")}）` : "";
+    return `无法开仓：每小时净费率差 ${spreadStr} bps，覆盖不了 ${costStr} 开平总成本，${evDesc}${extra}`;
   }
   return `无法开仓：${row.blockReasons.join("；") || "未通过风控门槛"}`;
 }
@@ -118,16 +113,26 @@ export default function RotationSignalView({
   embedded = false,
 }: RotationSignalViewProps) {
   const [expandedSymbol, setExpandedSymbol] = useState<string | null>(focusSymbol ?? null);
+  const appliedFocusRef = useRef<string | null>(null);
+  const rowRefs = useRef<Map<string, HTMLTableRowElement>>(new Map());
   const bestRow = report.bestSymbol
     ? (report.rows.find((r) => r.symbol === report.bestSymbol) ?? null)
     : null;
 
   useEffect(() => {
-    if (!focusSymbol) return;
-    const match = report.rows.find(
-      (r) => r.symbol.toUpperCase() === focusSymbol.toUpperCase(),
-    );
-    if (match) setExpandedSymbol(match.symbol);
+    if (!focusSymbol) {
+      appliedFocusRef.current = null;
+      return;
+    }
+    const key = focusSymbol.toUpperCase();
+    if (appliedFocusRef.current === key) return;
+    const match = report.rows.find((r) => r.symbol.toUpperCase() === key);
+    if (!match) return;
+    appliedFocusRef.current = key;
+    setExpandedSymbol(match.symbol);
+    requestAnimationFrame(() => {
+      rowRefs.current.get(match.symbol)?.scrollIntoView?.({ block: "center" });
+    });
   }, [focusSymbol, report.rows]);
 
   let nextTradableRank = 0;
@@ -177,7 +182,7 @@ export default function RotationSignalView({
           </div>
           <div className="mt-0.5 text-xs num text-ds-text-3 truncate">
             {report.bestSymbol && bestRow
-              ? `净年化 ${fmtFixedBase(bestRow.netAprPct, 1, "%", true)} · ${fmtFixed(bestRow.breakevenHours, 1, "h")} 回本`
+              ? `净年化 ${fmtFixed(bestRow.netAprPct, 1, "%", true)} · ${fmtFixed(bestRow.breakevenHours, 1, "h")} 回本`
               : "等待费率差扩大"}
           </div>
         </div>
@@ -223,12 +228,12 @@ export default function RotationSignalView({
                   const rankLabel = row.tradable ? `#${nextTradableRank}` : "—";
                   const netAprDisplay = unfeasible
                     ? "—"
-                    : fmtFixedBase(row.netAprPct, 1, "%", true);
+                    : fmtFixed(row.netAprPct, 1, "%", true);
                   const netAprCls = unfeasible
                     ? "text-ds-text-3"
-                    : row.netAprPct > 0
+                    : Number.isFinite(row.netAprPct) && row.netAprPct > 0
                       ? "text-ds-up"
-                      : row.netAprPct < 0
+                      : Number.isFinite(row.netAprPct) && row.netAprPct < 0
                         ? "text-ds-down"
                         : "text-ds-text-3";
                   const breakevenDisplay = unfeasible
@@ -238,8 +243,20 @@ export default function RotationSignalView({
                   return (
                     <React.Fragment key={row.symbol}>
                       <tr
+                        ref={(el) => {
+                          if (el) rowRefs.current.set(row.symbol, el);
+                          else rowRefs.current.delete(row.symbol);
+                        }}
+                        tabIndex={0}
+                        aria-expanded={expanded}
                         onClick={() => setExpandedSymbol(expanded ? null : row.symbol)}
-                        className={`border-b border-ds-line/55 hover:bg-ds-hover/50 cursor-pointer transition-colors ${
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter" || e.key === " ") {
+                            e.preventDefault();
+                            setExpandedSymbol(expanded ? null : row.symbol);
+                          }
+                        }}
+                        className={`border-b border-ds-line/55 hover:bg-ds-hover/50 cursor-pointer transition-colors ds-focus-ring ${
                           expanded ? "bg-ds-hover/40" : ""
                         } ${!row.tradable ? "opacity-85" : ""}`}
                       >
@@ -267,10 +284,10 @@ export default function RotationSignalView({
                           {netAprDisplay}
                         </td>
                         <td className="py-2.5 px-2 num text-ds-text-2 whitespace-nowrap">
-                          {fmtPct1(row.grossAprPct)}
+                          {row.grossAprPct != null && Number.isFinite(row.grossAprPct) ? `${fmtNum1(row.grossAprPct)}%` : "—"}
                         </td>
                         <td className="py-2.5 px-2 num text-ds-text-2 whitespace-nowrap">
-                          {row.safeLeverage}x
+                          {fmtFixed(row.safeLeverage, 0, "x")}
                         </td>
                         <td className="py-2.5 px-2 num text-ds-text-2 whitespace-nowrap">
                           {fmtFixed(row.corridorPct, 2, "%")}
@@ -327,11 +344,11 @@ export default function RotationSignalView({
                                   />
                                   <KvRow
                                     label="预计单次净赚"
-                                    value={`${fmtSignedUsdEv(row.expectedNetUsd)}（${fmtFixedBase(row.expectedNetBps, 1, " bps", true)}）`}
+                                    value={`${fmtSignedUsdEv(row.expectedNetUsd)}（${fmtFixed(row.expectedNetBps, 1, " bps", true)}）`}
                                     tone={
-                                      row.expectedNetUsd != null && row.expectedNetUsd < -1e-6
+                                      row.expectedNetUsd != null && Number.isFinite(row.expectedNetUsd) && row.expectedNetUsd < -1e-6
                                         ? "down"
-                                        : row.expectedNetUsd != null && row.expectedNetUsd >= 0.005
+                                        : row.expectedNetUsd != null && Number.isFinite(row.expectedNetUsd) && row.expectedNetUsd >= 0.005
                                           ? "up"
                                           : "muted"
                                     }
@@ -342,7 +359,7 @@ export default function RotationSignalView({
                                   <KvRow label="当前标记价" value={fmtPx(row.markPx)} />
                                   <KvRow
                                     label="单腿仓位"
-                                    value={`${fmtFixed(row.targetNotionalUsd, 0, "", "$")}（${fmtPrec(row.targetQty, 4)} ${row.symbol} · ${row.safeLeverage}x）`}
+                                    value={`${row.targetNotionalUsd != null && Number.isFinite(row.targetNotionalUsd) ? `$${fmtFixed(row.targetNotionalUsd, 0)}` : "—"}（${fmtQty(row.targetQty)} ${row.symbol} · ${fmtFixed(row.safeLeverage, 0, "x")}）`}
                                   />
                                   <KvRow
                                     label="安全波动区间"
@@ -350,14 +367,14 @@ export default function RotationSignalView({
                                   />
                                   <KvRow
                                     label="触发保护平仓"
-                                    value={`涨跌超 ±${fmtFixed(row.closeCorridorPct, 2, "%")} 自动平仓`}
+                                    value={row.closeCorridorPct != null && Number.isFinite(row.closeCorridorPct) ? `涨跌超 ±${fmtFixed(row.closeCorridorPct, 2, "%")} 自动平仓` : "—"}
                                   />
                                 </KvCard>
 
                                 <KvCard title="盘口与成交" sub="好不好进出">
                                   <KvRow
                                     label="当前实时基差"
-                                    value={fmtFixedBase(row.basisBps, 2, " bps", true)}
+                                    value={fmtFixed(row.basisBps, 2, " bps", true)}
                                   />
                                   <KvRow
                                     label="挂单方式"
@@ -371,7 +388,7 @@ export default function RotationSignalView({
                                     label="下期预测年化"
                                     value={
                                       row.nextAprPct != null && Number.isFinite(row.nextAprPct)
-                                        ? fmtFixedBase(row.nextAprPct, 1, "%", true)
+                                        ? fmtFixed(row.nextAprPct, 1, "%", true)
                                         : "—"
                                     }
                                   />

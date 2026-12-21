@@ -49,7 +49,6 @@ pub struct BasisStats {
     pub is_fresh: bool,
     pub smoothed_basis_bps: Option<f64>,
     pub midline_bps: Option<f64>,
-    pub sigma_basis_bps: Option<f64>,
 }
 
 /// Time-windowed basis ring buffer (`basis_bps = (px_b - px_a) / mid * 10_000`).
@@ -57,6 +56,8 @@ pub struct BasisStats {
 pub struct BasisMidlineRing {
     window_ms: i64,
     samples: VecDeque<(i64, f64)>,
+    running_sum: f64,
+    pushes_since_recalc: u16,
 }
 
 impl BasisMidlineRing {
@@ -69,11 +70,17 @@ impl BasisMidlineRing {
         Self {
             window_ms: (clamped_h * 3_600_000.0) as i64,
             samples: VecDeque::with_capacity(512),
+            running_sum: 0.0,
+            pushes_since_recalc: 0,
         }
     }
 
     pub fn window_ms(&self) -> i64 {
         self.window_ms
+    }
+
+    pub fn last_ts_ms(&self) -> Option<i64> {
+        self.samples.back().map(|&(ts, _)| ts)
     }
 
     pub fn len(&self) -> usize {
@@ -95,13 +102,23 @@ impl BasisMidlineRing {
             }
         }
         self.samples.push_back((ts_ms, basis_bps));
+        self.running_sum += basis_bps;
+        self.pushes_since_recalc = self.pushes_since_recalc.wrapping_add(1);
         let cutoff = ts_ms.saturating_sub(self.window_ms);
-        while let Some(&(front_ts, _)) = self.samples.front() {
+        while let Some(&(front_ts, old_val)) = self.samples.front() {
             if front_ts < cutoff {
                 self.samples.pop_front();
+                self.running_sum -= old_val;
             } else {
                 break;
             }
+        }
+        if self.samples.is_empty() {
+            self.running_sum = 0.0;
+            self.pushes_since_recalc = 0;
+        } else if self.pushes_since_recalc >= 1024 {
+            self.running_sum = self.samples.iter().map(|&(_, v)| v).sum();
+            self.pushes_since_recalc = 0;
         }
     }
 
@@ -112,7 +129,7 @@ impl BasisMidlineRing {
         }
     }
 
-    /// Compute rolling statistics at `now_ms`.
+    /// Compute rolling statistics at `now_ms` in O(smooth_window) via incremental `running_sum`.
     pub fn stats(&self, now_ms: i64) -> BasisStats {
         let Some(&(first_ts, _)) = self.samples.front() else {
             return BasisStats {
@@ -122,7 +139,6 @@ impl BasisMidlineRing {
                 is_fresh: false,
                 smoothed_basis_bps: None,
                 midline_bps: None,
-                sigma_basis_bps: None,
             };
         };
         let &(last_ts, _) = self.samples.back().unwrap_or(&(first_ts, 0.0));
@@ -130,36 +146,24 @@ impl BasisMidlineRing {
         let is_warm = span_ms >= MIN_WINDOW_MS && self.samples.len() >= 10;
         let is_fresh = (now_ms - last_ts).abs() <= FRESH_MS;
 
-        // Smoothed current basis: mean over the most recent SMOOTH_MS.
+        // Smoothed current basis: tail-reverse scan over the most recent SMOOTH_MS.
         let smooth_cutoff = last_ts.saturating_sub(SMOOTH_MS);
         let mut smooth_sum = 0.0;
         let mut smooth_n = 0usize;
-        let mut all_sum = 0.0;
-        for &(ts, val) in &self.samples {
-            all_sum += val;
-            if ts >= smooth_cutoff {
-                smooth_sum += val;
-                smooth_n += 1;
+        for &(ts, val) in self.samples.iter().rev() {
+            if ts < smooth_cutoff {
+                break;
             }
+            smooth_sum += val;
+            smooth_n += 1;
         }
         let smoothed = if smooth_n > 0 {
             Some(smooth_sum / smooth_n as f64)
         } else {
             None
         };
-        let mean = all_sum / self.samples.len() as f64;
+        let mean = self.running_sum / self.samples.len() as f64;
         let midline = Some(mean);
-        let sigma_basis_bps = if self.samples.len() >= 2 {
-            let var = self
-                .samples
-                .iter()
-                .map(|&(_, v)| (v - mean).powi(2))
-                .sum::<f64>()
-                / (self.samples.len() as f64);
-            Some(var.sqrt())
-        } else {
-            None
-        };
 
         BasisStats {
             sample_count: self.samples.len(),
@@ -168,7 +172,6 @@ impl BasisMidlineRing {
             is_fresh,
             smoothed_basis_bps: smoothed,
             midline_bps: midline,
-            sigma_basis_bps,
         }
     }
 
@@ -371,8 +374,26 @@ impl FundingSpreadRing {
         self.min_span_ms
     }
 
+    pub fn last_ts_ms(&self) -> Option<i64> {
+        self.samples.back().map(|&(ts, _)| ts)
+    }
+
+    /// True iff the ring has a continuous segment of >= 10 samples spanning >= `min_span_ms`
+    /// with the latest sample within 30s of `now_ms`.
+    pub fn is_warm_at(&self, now_ms: i64) -> bool {
+        let Some(&(last_ts, _)) = self.samples.back() else {
+            return false;
+        };
+        self.samples.len() >= 10
+            && self.elapsed_ms() >= self.min_span_ms
+            && now_ms.saturating_sub(last_ts) <= 30_000
+    }
+
     pub fn is_warm(&self) -> bool {
-        self.samples.len() >= 4 && self.elapsed_ms() >= self.min_span_ms
+        let Some(&(last_ts, _)) = self.samples.back() else {
+            return false;
+        };
+        self.is_warm_at(last_ts)
     }
 
     pub fn push(&mut self, ts_ms: i64, spread_1h_bps: f64) {
@@ -382,6 +403,9 @@ impl FundingSpreadRing {
         if let Some(&(last_ts, _)) = self.samples.back() {
             if ts_ms < last_ts {
                 return;
+            }
+            if ts_ms.saturating_sub(last_ts) > 30_000 {
+                self.samples.clear();
             }
         }
         self.samples.push_back((ts_ms, spread_1h_bps));
@@ -396,25 +420,28 @@ impl FundingSpreadRing {
     }
 
     /// Anti-spike conservative 1h funding spread (bps/h):
-    /// combines live spread, optional next-interval preview, and rolling median/lower-quartile
-    /// once >= 4 samples exist, preventing 1-tick funding spikes from triggering bad entries.
+    /// combines live spread, optional next-interval preview, and rolling lower-quartile (p25)
+    /// once >= 10 continuous samples exist, preventing short funding spikes from triggering entries.
     pub fn conservative_spread_1h_bps(
         &self,
         live_spread_1h_bps: f64,
         next_spread_1h_bps: Option<f64>,
     ) -> f64 {
+        if !live_spread_1h_bps.is_finite() {
+            return 0.0;
+        }
         let mut base = live_spread_1h_bps;
         if let Some(next_s) = next_spread_1h_bps {
             if next_s.is_finite() {
                 base = base.min(next_s);
             }
         }
-        if self.samples.len() < 4 {
+        if self.samples.len() < 10 {
             return base;
         }
         let mut vals: Vec<f64> = self.samples.iter().map(|&(_, v)| v).collect();
         vals.sort_by(|a, b| a.total_cmp(b));
-        let p25_idx = vals.len() / 4;
+        let p25_idx = vals.len().saturating_sub(1) / 4;
         let p25 = vals[p25_idx];
         base.min(p25)
     }
@@ -597,7 +624,6 @@ mod tests {
                 is_fresh: false,
                 smoothed_basis_bps: None,
                 midline_bps: None,
-                sigma_basis_bps: None,
             }
         );
     }
@@ -1072,33 +1098,87 @@ mod tests {
     #[test]
     fn funding_spread_ring_requires_60s_min_span_and_uses_5m_window() {
         let mut ring = FundingSpreadRing::default();
-        // 4 samples in 3 seconds (< 60s min_span_ms) must NOT be warm.
-        for i in 0..4 {
+        // 10 samples in 9 seconds (< 60s min_span_ms) must NOT be warm.
+        for i in 0..10 {
             ring.push(i * 1_000, 10.0);
         }
-        assert!(!ring.is_warm());
+        assert!(!ring.is_warm_at(9_000));
         assert_eq!(ring.min_span_ms(), DEFAULT_FUNDING_SPREAD_MIN_SPAN_MS);
 
-        // Reaching 60s elapsed span warms the ring.
-        ring.push(60_000, 10.0);
-        assert!(ring.is_warm());
+        // Continuous samples reaching >= 60s elapsed span warm the ring.
+        for i in 1..=7 {
+            ring.push(i * 10_000, 10.0);
+        }
+        assert!(ring.is_warm_at(70_000));
+        assert!(!ring.is_warm_at(105_000)); // >30s stale must not be warm
         assert!((ring.conservative_spread_1h_bps(10.0, None) - 10.0).abs() < 1e-9);
+
+        // Gap > 30s + 2s spike must NOT bypass warm check (P1-2).
+        let mut gap_ring = FundingSpreadRing::default();
+        gap_ring.push(0, 0.1);
+        gap_ring.push(60_000, 50.0);
+        gap_ring.push(61_000, 50.0);
+        gap_ring.push(62_000, 50.0);
+        assert!(!gap_ring.is_warm_at(62_000));
+
+        // NaN live spread must fail-closed to 0.0 (P2-2).
+        assert_eq!(ring.conservative_spread_1h_bps(f64::NAN, Some(5.0)), 0.0);
 
         // Old low samples roll off after 5 minutes (300s), not 30 minutes.
         let mut r2 = FundingSpreadRing::default();
-        r2.push(0, 0.1);
-        r2.push(20_000, 0.1);
-        r2.push(40_000, 0.1);
-        r2.push(60_000, 0.1);
-        assert!(r2.is_warm());
+        for i in 0..10 {
+            r2.push(i * 7_000, 0.1);
+        }
+        assert!(r2.is_warm_at(63_000));
         assert!((r2.conservative_spread_1h_bps(10.0, None) - 0.1).abs() < 1e-9);
-        // Push high samples 5m+ later so old 0.1 samples evict.
-        r2.push(361_000, 8.0);
-        r2.push(381_000, 8.0);
-        r2.push(401_000, 8.0);
-        r2.push(421_000, 8.0);
-        assert!(r2.is_warm());
+        // Push continuous high samples 5m+ later (after gap reset, 63s continuous segment).
+        for i in 0..10 {
+            r2.push(361_000 + i * 7_000, 8.0);
+        }
+        assert!(r2.is_warm_at(424_000));
         assert!((r2.conservative_spread_1h_bps(8.0, None) - 8.0).abs() < 1e-9);
+    }
+
+    proptest! {
+        #[test]
+        fn prop_funding_spread_ring_rejects_gap_bypass_and_nan_live(
+            gap_ms in 30_001i64..600_000i64,
+            spike in 1.0f64..500.0f64,
+            next_hint in prop::option::of(0.1f64..100.0f64),
+        ) {
+            let mut ring = FundingSpreadRing::default();
+            ring.push(0, 0.1);
+            ring.push(gap_ms, spike);
+            ring.push(gap_ms + 1_000, spike);
+            ring.push(gap_ms + 2_000, spike);
+            prop_assert!(!ring.is_warm_at(gap_ms + 2_000));
+            prop_assert_eq!(ring.conservative_spread_1h_bps(f64::NAN, next_hint), 0.0);
+        }
+
+        #[test]
+        fn prop_basis_ring_o1_running_sum_matches_naive_oracle(
+            vals in prop::collection::vec(-500.0f64..500.0f64, 1..1200),
+        ) {
+            let mut ring = BasisMidlineRing::new(0.5); // 30m = 1_800_000 ms
+            let mut oracle: VecDeque<(i64, f64)> = VecDeque::new();
+            let mut ts = 1_000_000i64;
+            for v in vals {
+                ts += 2_000;
+                ring.push(ts, v);
+                oracle.push_back((ts, v));
+                let cutoff = ts - ring.window_ms();
+                while let Some(&(ft, _)) = oracle.front() {
+                    if ft < cutoff {
+                        oracle.pop_front();
+                    } else {
+                        break;
+                    }
+                }
+            }
+            let st = ring.stats(ts);
+            let expected_mean = oracle.iter().map(|&(_, v)| v).sum::<f64>() / oracle.len() as f64;
+            prop_assert!((st.midline_bps.unwrap() - expected_mean).abs() < 1e-9);
+        }
     }
 
 }

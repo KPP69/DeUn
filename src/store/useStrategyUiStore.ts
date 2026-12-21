@@ -2,12 +2,9 @@ import { create } from "zustand";
 import { displaySymbol } from "../lib/symbol";
 import { DEFAULT_PARAMS, DEFAULT_ROTATION_PARAMS } from "../lib/types";
 import type {
-  AutoPoolAnalysis,
   MakerLegMode,
   PairSignalBundle,
-  PremiumAnalysis,
   RotationNumericParamKey,
-  RotationSignalReport,
   SpreadParams,
   StrategyPairView,
   StrategyView,
@@ -45,11 +42,6 @@ export type RotationDraft = {
   enabled: boolean;
   recordOnly: boolean;
 };
-
-export type AnalyzeTarget =
-  | { mode: "auto"; id: string; legs: string; pool: AutoPoolAnalysis }
-  | { mode: "manual"; id: string; legs: string; result: PremiumAnalysis }
-  | { mode: "rotation"; id: string; legs: string; report: RotationSignalReport };
 
 const toStrings = <T extends Record<string, number | undefined>>(p: T): Record<keyof T, string> =>
   Object.fromEntries(
@@ -153,7 +145,6 @@ type S = {
   initialDraftSnap: string;
   rotationDraft: RotationDraft;
   initialRotationSnap: string;
-  analyzeTarget: AnalyzeTarget | null;
   pairSignalBundle: PairSignalBundle | null;
   analyzeTab: SignalTabKey;
   analyzeFocusSymbol: string | null;
@@ -166,7 +157,6 @@ type S = {
     instance: StrategyView,
     override?: Partial<Record<keyof SpreadParams, string>>,
   ) => void;
-  openAnalyze: (target: AnalyzeTarget) => void;
   openPairAnalyze: (
     pairId: string,
     bundle: PairSignalBundle,
@@ -194,13 +184,12 @@ export const useStrategyUiStore = create<S>((set) => ({
   initialDraftSnap: JSON.stringify(INITIAL_BLANK),
   rotationDraft: INITIAL_ROT_BLANK,
   initialRotationSnap: JSON.stringify(INITIAL_ROT_BLANK),
-  analyzeTarget: null,
   pairSignalBundle: null,
   analyzeTab: "arbiter",
   analyzeFocusSymbol: null,
-  openPick: () => set({ view: "pick", editingId: null, analyzeTarget: null }),
+  openPick: () => set({ view: "pick", editingId: null }),
   openPickForPair: (pairId) =>
-    set({ view: "pick", activePairId: pairId, editingId: null, analyzeTarget: null }),
+    set({ view: "pick", activePairId: pairId, editingId: null }),
   openNew: (defaultExA, defaultExB) => {
     const draft = makeBlankDraft(defaultExA, defaultExB);
     set({
@@ -281,13 +270,11 @@ export const useStrategyUiStore = create<S>((set) => ({
       initialDraftSnap: JSON.stringify(draft),
     });
   },
-  openAnalyze: (target) => set({ view: "analyze", analyzeTarget: target, pairSignalBundle: null }),
   openPairAnalyze: (pairId, bundle, initialTab = "arbiter", focusSymbol = null) =>
     set({
       view: "analyze",
       activePairId: pairId,
       pairSignalBundle: bundle,
-      analyzeTarget: null,
       analyzeTab: initialTab,
       analyzeFocusSymbol: focusSymbol,
     }),
@@ -299,7 +286,6 @@ export const useStrategyUiStore = create<S>((set) => ({
       view: "list",
       activePairId: null,
       editingId: null,
-      analyzeTarget: null,
       pairSignalBundle: null,
       analyzeTab: "arbiter",
       analyzeFocusSymbol: null,

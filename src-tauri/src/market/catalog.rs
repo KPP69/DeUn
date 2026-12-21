@@ -336,7 +336,7 @@ impl MarketCatalog {
     /// halves to SQLite, and log the symbol diff. Quotes are never
     /// persisted. A first load logs the whole list (capped at 10
     /// symbols per side); later cycles log only what changed.
-    pub(crate) fn store(&self, exchange_id: &str, rows: Vec<MarketInfo>) {
+    pub fn store(&self, exchange_id: &str, rows: Vec<MarketInfo>) {
         let old: std::collections::HashSet<String> = {
             let data = self.data.read().unwrap_or_else(|e| e.into_inner());
             data.get(exchange_id)

@@ -614,4 +614,22 @@ describe("Frontend repo-wide static & design gates", () => {
       );
     }
   });
+
+  it("static_strategy_list_id_confirm_and_ds_tokens_gate: StrategyList resolves confirm targets by ID and uses no undefined legacy tokens", () => {
+    const srcRoot: string = fileURLToPath(new URL("../", import.meta.url));
+    const text: string = readFileSync(join(srcRoot, "components/strategy/StrategyList.tsx"), "utf8");
+    expect(text).toContain("pendingDisablePairId");
+    expect(text).toContain("pendingDeletePairId");
+    expect(text).toContain("pendingDisableSubKey");
+    expect(text).toContain("pendingDeleteSubKey");
+    expect(text).not.toContain("var(--amber");
+    expect(text).not.toContain("var(--r-md)");
+  });
+
+  it("static_pair_signal_panel_table_fixed_gate: PairSignalPanel uses table-fixed and max-w-0 truncation for 1280px layout safety", () => {
+    const srcRoot: string = fileURLToPath(new URL("../", import.meta.url));
+    const text: string = readFileSync(join(srcRoot, "components/strategy/PairSignalPanel.tsx"), "utf8");
+    expect(text).toContain("table-fixed");
+    expect(text).toContain("max-w-0");
+  });
 });

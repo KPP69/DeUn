@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { Badge, Button, ConfirmDialog, Switch, Tooltip } from "../ui";
 import PageState from "../PageState";
 import { displaySymbol } from "../../lib/symbol";
@@ -18,10 +18,10 @@ function legLine(
   tag: "A 腿" | "B 腿",
   leg: LegRef,
   names: Record<string, string>,
-  accounts: AccountView[],
+  accountMap: Map<string, AccountView>,
   dim: boolean,
 ) {
-  const acc = accounts.find((a) => a.id === leg.accountId);
+  const acc = accountMap.get(leg.accountId);
   const feeText = fmtFeePair(acc?.makerFeePct, acc?.takerFeePct, true);
   return (
     <div className="flex items-center gap-2 text-xs min-w-0">
@@ -106,6 +106,17 @@ export function phaseMeta(
 
 const DANGER_PHASES = new Set(["holding", "trading", "rescuing", "reconciling", "paused"]);
 
+export const PHASE_LABELS: Record<string, string> = {
+  holding: "持仓中",
+  trading: "下单中",
+  rescuing: "补平中",
+  reconciling: "对账中",
+  paused: "暂停保护",
+  recording: "录制中",
+  monitoring: "监控中",
+  idle: "空闲",
+};
+
 export function dangerExposureSummary(
   targets: readonly StrategyView[],
   pair?: StrategyPairView | null,
@@ -119,7 +130,8 @@ export function dangerExposureSummary(
       const sym =
         t.activeSymbol || (ownsLease ? pair?.leaseSymbol : null) || t.legA.symbol || "";
       const symPart = sym ? `（${displaySymbol(sym)}）` : "";
-      const phasePart = t.statusPhase ? `[${t.statusPhase}]` : "";
+      const phaseLabel = t.statusPhase ? (PHASE_LABELS[t.statusPhase] ?? t.statusPhase) : "";
+      const phasePart = phaseLabel ? `[${phaseLabel}]` : "";
       affected.push(`${strategyKindShort(t.kind)}${symPart}${phasePart}`);
     }
   }
@@ -127,13 +139,14 @@ export function dangerExposureSummary(
   return `高危风险：${affected.join("、")} 当前存在持仓或救援/对账状态。停用或删除不会自动平仓，可能导致单边敞口失管，请先在交易页确认平仓后再操作。`;
 }
 
-function pairHeaderStatus(p: StrategyPairView): {
+export function pairHeaderStatus(p: StrategyPairView): {
   label: string;
   tone: "neutral" | "info" | "up" | "warn" | "down";
 } {
   const hasCritical = p.strategies.some(
     (s) =>
       s.statusPhase === "rescuing" ||
+      s.statusPhase === "reconciling" ||
       s.statusPhase === "paused" ||
       Boolean(s.lastError),
   );
@@ -143,7 +156,9 @@ function pairHeaderStatus(p: StrategyPairView): {
   const hasHolding =
     Boolean(p.leaseSymbol) ||
     Boolean(p.persistedActiveSymbol) ||
-    p.strategies.some((s) => s.statusPhase === "holding" || Boolean(s.activeSymbol));
+    p.strategies.some(
+      (s) => s.statusPhase === "holding" || s.statusPhase === "trading" || Boolean(s.activeSymbol),
+    );
   if (!p.masterEnabled) {
     return hasHolding
       ? { label: "总关·护仓", tone: "warn" }
@@ -152,6 +167,9 @@ function pairHeaderStatus(p: StrategyPairView): {
   if (p.leaseSymbol) {
     const owner = p.leaseOwnerKind ? strategyKindShort(p.leaseOwnerKind) : "子策略";
     return { label: `持仓·${owner}`, tone: "up" };
+  }
+  if (p.persistedActiveSymbol || hasHolding) {
+    return { label: "残留待核", tone: "warn" };
   }
   const activeCount = p.strategies.filter((s) => s.enabled).length;
   if (activeCount > 0) {
@@ -177,7 +195,6 @@ type StrategyListProps = {
   onAddStrategy?: (pair: StrategyPairView) => void;
   onEdit: (v: StrategyView) => void;
   analyzingId: string | null;
-  onAnalyze?: (v: StrategyView) => void;
   onAnalyzePair?: (pair: StrategyPairView) => void;
   names: Record<string, string>;
   accounts: AccountView[];
@@ -204,42 +221,93 @@ export default function StrategyList({
   names,
   accounts,
 }: StrategyListProps) {
-  const [pendingDisableSub, setPendingDisableSub] = useState<{
-    sub: StrategyView;
-    pair: StrategyPairView;
+  const [pendingDisableSubKey, setPendingDisableSubKey] = useState<{
+    pairId: string;
+    subId: string;
   } | null>(null);
-  const [pendingDeleteSub, setPendingDeleteSub] = useState<{
-    sub: StrategyView;
-    pair: StrategyPairView;
+  const [pendingDeleteSubKey, setPendingDeleteSubKey] = useState<{
+    pairId: string;
+    subId: string;
   } | null>(null);
-  const [pendingDisablePair, setPendingDisablePair] = useState<StrategyPairView | null>(null);
-  const [pendingDeletePair, setPendingDeletePair] = useState<StrategyPairView | null>(null);
+  const [pendingDisablePairId, setPendingDisablePairId] = useState<string | null>(null);
+  const [pendingDeletePairId, setPendingDeletePairId] = useState<string | null>(null);
+
+  const accountMap = useMemo(
+    () => new Map(accounts.map((a) => [a.id, a])),
+    [accounts],
+  );
 
   // Derive pairs from flat `data` if `pairs` prop is not passed (test compatibility).
-  const resolvedPairs: StrategyPairView[] =
-    pairs ??
-    (data ?? []).reduce<StrategyPairView[]>((acc, s) => {
-      const key =
-        s.pairId ??
-        [s.legA.accountId, s.legB.accountId].sort().join("|");
-      let group = acc.find((g) => g.id === key);
-      if (!group) {
-        group = {
-          id: key,
-          legA: { ...s.legA, symbol: "" },
-          legB: { ...s.legB, symbol: "" },
-          masterEnabled: true,
-          createdAt: s.createdAt,
-          leaseOwnerStrategyId: s.activeSymbol ? s.id : null,
-          leaseOwnerKind: s.activeSymbol ? s.kind : null,
-          leaseSymbol: s.activeSymbol ?? null,
-          strategies: [],
-        };
-        acc.push(group);
-      }
-      group.strategies.push(s);
-      return acc;
-    }, []);
+  const resolvedPairs: StrategyPairView[] = useMemo(
+    () =>
+      pairs ??
+      (data ?? []).reduce<StrategyPairView[]>((acc, s) => {
+        const key =
+          s.pairId ??
+          [s.legA.accountId, s.legB.accountId].sort().join("|");
+        let group = acc.find((g) => g.id === key);
+        if (!group) {
+          group = {
+            id: key,
+            legA: { ...s.legA, symbol: "" },
+            legB: { ...s.legB, symbol: "" },
+            masterEnabled: true,
+            createdAt: s.createdAt,
+            leaseOwnerStrategyId: s.activeSymbol ? s.id : null,
+            leaseOwnerKind: s.activeSymbol ? s.kind : null,
+            leaseSymbol: s.activeSymbol ?? null,
+            strategies: [],
+          };
+          acc.push(group);
+        }
+        group.strategies.push(s);
+        return acc;
+      }, []),
+    [pairs, data],
+  );
+
+  const pendingDisablePair = useMemo(
+    () =>
+      pendingDisablePairId
+        ? resolvedPairs.find((p) => p.id === pendingDisablePairId) ?? null
+        : null,
+    [pendingDisablePairId, resolvedPairs],
+  );
+  const pendingDeletePair = useMemo(
+    () =>
+      pendingDeletePairId
+        ? resolvedPairs.find((p) => p.id === pendingDeletePairId) ?? null
+        : null,
+    [pendingDeletePairId, resolvedPairs],
+  );
+  const pendingDisableSub = useMemo(() => {
+    if (!pendingDisableSubKey) return null;
+    const pair = resolvedPairs.find((p) => p.id === pendingDisableSubKey.pairId);
+    const sub = pair?.strategies.find((s) => s.id === pendingDisableSubKey.subId);
+    return pair && sub ? { sub, pair } : null;
+  }, [pendingDisableSubKey, resolvedPairs]);
+  const pendingDeleteSub = useMemo(() => {
+    if (!pendingDeleteSubKey) return null;
+    const pair = resolvedPairs.find((p) => p.id === pendingDeleteSubKey.pairId);
+    const sub = pair?.strategies.find((s) => s.id === pendingDeleteSubKey.subId);
+    return pair && sub ? { sub, pair } : null;
+  }, [pendingDeleteSubKey, resolvedPairs]);
+
+  useEffect(() => {
+    if (pendingDisablePairId && !pendingDisablePair) setPendingDisablePairId(null);
+    if (pendingDeletePairId && !pendingDeletePair) setPendingDeletePairId(null);
+    if (pendingDisableSubKey && !pendingDisableSub) setPendingDisableSubKey(null);
+    if (pendingDeleteSubKey && !pendingDeleteSub) setPendingDeleteSubKey(null);
+  }, [
+    pendingDisablePairId,
+    pendingDisablePair,
+    pendingDeletePairId,
+    pendingDeletePair,
+    pendingDisableSubKey,
+    pendingDisableSub,
+    pendingDeleteSubKey,
+    pendingDeleteSub,
+  ]);
 
   const isNullData = pairs === undefined ? data === null : pairs === null;
 
@@ -276,7 +344,7 @@ export default function StrategyList({
   return (
     <div className="space-y-3">
       {error && (
-        <div className="flex items-center justify-between gap-2 rounded-[var(--r-md)] border border-[var(--amber-bdr)] bg-[var(--amber-bg)] px-3 py-1.5 text-[11.5px] text-[var(--amber)]">
+        <div className="flex items-center justify-between gap-2 rounded-ds-md border border-ds-warn/40 bg-ds-warn/10 px-3 py-1.5 text-xs text-ds-warn">
           <span className="truncate">轮询暂时失败（保留上次数据）：{error}</span>
           <Button size="sm" variant="secondary" onClick={onRetry}>
             重试
@@ -310,7 +378,7 @@ export default function StrategyList({
                       onChange={(next) => {
                         if (!onTogglePair) return;
                         if (next) void onTogglePair(pair.id, true);
-                        else setPendingDisablePair(pair);
+                        else setPendingDisablePairId(pair.id);
                       }}
                     />
                   </div>
@@ -318,8 +386,8 @@ export default function StrategyList({
                     <Badge tone={hdr.tone}>{hdr.label}</Badge>
                   </div>
                   <div className="col-span-2 space-y-0.5 min-w-0">
-                    {legLine("A 腿", pair.legA, names, accounts, dimPair)}
-                    {legLine("B 腿", pair.legB, names, accounts, dimPair)}
+                    {legLine("A 腿", pair.legA, names, accountMap, dimPair)}
+                    {legLine("B 腿", pair.legB, names, accountMap, dimPair)}
                   </div>
                   <div className="text-left text-xs leading-tight min-w-0">
                     <div className={`num font-medium ${dimPair ? "text-ds-text-3" : "text-ds-text-1"}`}>
@@ -354,10 +422,11 @@ export default function StrategyList({
                     <Button
                       size="sm"
                       variant="ghost-danger"
+                      loading={isDeletingPair}
                       disabled={isDeletingPair || !onDeletePair}
-                      onClick={() => setPendingDeletePair(pair)}
+                      onClick={() => setPendingDeletePairId(pair.id)}
                     >
-                      {isDeletingPair ? "删除中..." : "删除"}
+                      删除
                     </Button>
                   </div>
                 </div>
@@ -417,7 +486,7 @@ export default function StrategyList({
                                 label={v.enabled ? `停用策略 ${v.id}` : `启用策略 ${v.id}`}
                                 onChange={(next) => {
                                   if (next) void onToggle(v, true);
-                                  else setPendingDisableSub({ sub: v, pair });
+                                  else setPendingDisableSubKey({ pairId: pair.id, subId: v.id });
                                 }}
                               />
                             </div>
@@ -441,7 +510,7 @@ export default function StrategyList({
                                 </Tooltip>
                               )}
                             </div>
-                            <div className="flex items-center gap-1.5 min-w-0 whitespace-nowrap">
+                            <div className="flex items-center gap-1.5 min-w-0 overflow-hidden whitespace-nowrap">
                               <span
                                 className={`text-[13px] font-semibold ${
                                   dim ? "text-ds-text-2" : "text-ds-text-1"
@@ -449,7 +518,7 @@ export default function StrategyList({
                               >
                                 {strategyKindShort(v.kind)}
                               </span>
-                              <Badge variant="tag" tone={isAuto ? "info" : "neutral"}>
+                              <Badge variant="tag" tone={isAuto ? "info" : "neutral"} className="min-w-0">
                                 {isAuto ? `自动·${symbolLabel}` : `手动·${symbolLabel}`}
                               </Badge>
                               {v.recordOnly && (
@@ -498,10 +567,11 @@ export default function StrategyList({
                               <Button
                                 size="sm"
                                 variant="ghost-danger"
+                                loading={deletingId === v.id}
                                 disabled={isDeleting}
-                                onClick={() => setPendingDeleteSub({ sub: v, pair })}
+                                onClick={() => setPendingDeleteSubKey({ pairId: pair.id, subId: v.id })}
                               >
-                                {deletingId === v.id ? "删除中..." : "删除"}
+                                删除
                               </Button>
                             </div>
                           </div>
@@ -538,9 +608,9 @@ export default function StrategyList({
           if (pendingDisablePair && onTogglePair) {
             await onTogglePair(pendingDisablePair.id, false);
           }
-          setPendingDisablePair(null);
+          setPendingDisablePairId(null);
         }}
-        onCancel={() => setPendingDisablePair(null)}
+        onCancel={() => setPendingDisablePairId(null)}
       />
 
       {/* Confirm Delete Pair */}
@@ -570,9 +640,9 @@ export default function StrategyList({
           if (pendingDeletePair && onDeletePair) {
             await onDeletePair(pendingDeletePair.id);
           }
-          setPendingDeletePair(null);
+          setPendingDeletePairId(null);
         }}
-        onCancel={() => setPendingDeletePair(null)}
+        onCancel={() => setPendingDeletePairId(null)}
       />
 
       {/* Confirm Disable Sub Strategy */}
@@ -597,9 +667,9 @@ export default function StrategyList({
           if (pendingDisableSub) {
             await onToggle(pendingDisableSub.sub, false);
           }
-          setPendingDisableSub(null);
+          setPendingDisableSubKey(null);
         }}
-        onCancel={() => setPendingDisableSub(null)}
+        onCancel={() => setPendingDisableSubKey(null)}
       />
 
       {/* Confirm Delete Sub Strategy */}
@@ -626,9 +696,9 @@ export default function StrategyList({
           if (pendingDeleteSub) {
             await onDelete(pendingDeleteSub.sub);
           }
-          setPendingDeleteSub(null);
+          setPendingDeleteSubKey(null);
         }}
-        onCancel={() => setPendingDeleteSub(null)}
+        onCancel={() => setPendingDeleteSubKey(null)}
       />
     </div>
   );

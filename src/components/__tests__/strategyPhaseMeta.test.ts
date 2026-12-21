@@ -1,6 +1,6 @@
 import fc from "fast-check";
 import { describe, expect, it } from "vitest";
-import { phaseMeta } from "../strategy/StrategyList";
+import { dangerExposureSummary, pairHeaderStatus, phaseMeta } from "../strategy/StrategyList";
 
 describe("StrategyList phaseMeta status stratification", () => {
   const base = {
@@ -138,5 +138,42 @@ describe("StrategyList phaseMeta status stratification", () => {
         },
       ),
     );
+  });
+
+  it("dangerExposureSummary uses Chinese phase labels and pairHeaderStatus surfaces reconciling & persisted residual (P1-8)", () => {
+    const sub = {
+      id: "s-1",
+      kind: "rotation" as const,
+      enabled: true,
+      recordOnly: false,
+      mode: "auto" as const,
+      legA: { exchangeId: "hyperliquid", accountId: "a1", symbol: "BTC" },
+      legB: { exchangeId: "arcus", accountId: "b1", symbol: "BTC-USD" },
+      params: {} as never,
+      createdAt: 0,
+      ordersPlaced: 0,
+      statusPhase: "reconciling",
+      activeSymbol: "BTC",
+    };
+    const msg = dangerExposureSummary([sub as never]);
+    expect(msg).toContain("[对账中]");
+    expect(msg).not.toContain("[reconciling]");
+
+    const pairReconciling = {
+      id: "p-1",
+      legA: sub.legA,
+      legB: sub.legB,
+      masterEnabled: true,
+      createdAt: 0,
+      strategies: [sub],
+    };
+    expect(pairHeaderStatus(pairReconciling as never)).toEqual({ label: "风险保护", tone: "down" });
+
+    const pairResidual = {
+      ...pairReconciling,
+      persistedActiveSymbol: "BTC",
+      strategies: [{ ...sub, statusPhase: "idle", activeSymbol: null }],
+    };
+    expect(pairHeaderStatus(pairResidual as never)).toEqual({ label: "残留待核", tone: "warn" });
   });
 });

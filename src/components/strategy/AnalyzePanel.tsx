@@ -1,12 +1,14 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import { Icon } from "../ui";
 import { fmtNum1 } from "../../lib/format";
 import type { AutoPoolAnalysis, AutoPoolEntry, PremiumAnalysis, TriggerTier } from "../../lib/types";
-import type { AnalyzeTarget } from "../../store/useStrategyUiStore";
-import RotationSignalView from "./rotation/RotationSignalView";
+
+export type SpreadAnalyzeTarget =
+  | { mode: "auto"; id?: string; legs: string; pool: AutoPoolAnalysis }
+  | { mode: "manual"; id?: string; legs: string; result: PremiumAnalysis };
 
 type AnalyzePanelProps = {
-  analysis: AnalyzeTarget;
+  analysis: SpreadAnalyzeTarget;
   focusSymbol?: string | null;
   embedded?: boolean;
 };
@@ -168,15 +170,27 @@ function AutoPoolView({
   embedded?: boolean;
 }) {
   const [expandedSymbol, setExpandedSymbol] = useState<string | null>(focusSymbol ?? null);
+  const appliedFocusRef = useRef<string | null>(null);
+  const rowRefs = useRef<Map<string, HTMLTableRowElement>>(new Map());
   const topHit = useMemo(() => pool.entries.find((e) => e.isTopHit) ?? null, [pool.entries]);
   const highestReady = useMemo(() => pool.entries.find((e) => !e.isWarmup) ?? null, [pool.entries]);
 
   useEffect(() => {
-    if (!focusSymbol) return;
+    if (!focusSymbol) {
+      appliedFocusRef.current = null;
+      return;
+    }
+    const key = focusSymbol.toUpperCase();
+    if (appliedFocusRef.current === key) return;
     const match = pool.entries.find(
-      (e) => !e.isWarmup && e.symbol.toUpperCase() === focusSymbol.toUpperCase(),
+      (e) => !e.isWarmup && e.symbol.toUpperCase() === key,
     );
-    if (match) setExpandedSymbol(match.symbol);
+    if (!match) return;
+    appliedFocusRef.current = key;
+    setExpandedSymbol(match.symbol);
+    requestAnimationFrame(() => {
+      rowRefs.current.get(match.symbol)?.scrollIntoView?.({ block: "center" });
+    });
   }, [focusSymbol, pool.entries]);
 
   return (
@@ -301,8 +315,20 @@ function AutoPoolView({
                   return (
                     <React.Fragment key={r.pairKey}>
                       <tr
+                        ref={(el) => {
+                          if (el) rowRefs.current.set(r.symbol, el);
+                          else rowRefs.current.delete(r.symbol);
+                        }}
+                        tabIndex={0}
+                        aria-expanded={expanded}
                         onClick={() => setExpandedSymbol(expanded ? null : r.symbol)}
-                        className={`border-t border-ds-line cursor-pointer transition-colors hover:bg-ds-hover ${
+                        onKeyDown={(ev) => {
+                          if (ev.key === "Enter" || ev.key === " ") {
+                            ev.preventDefault();
+                            setExpandedSymbol(expanded ? null : r.symbol);
+                          }
+                        }}
+                        className={`border-t border-ds-line cursor-pointer transition-colors hover:bg-ds-hover ds-focus-ring ${
                           expanded ? "bg-ds-hover" : ""
                         } ${r.isTopHit ? "shadow-[inset_2px_0_0_rgb(var(--ds-accent))]" : ""}`}
                       >
@@ -487,16 +513,6 @@ export default function AnalyzePanel({
   focusSymbol,
   embedded = false,
 }: AnalyzePanelProps) {
-  if (analysis.mode === "rotation") {
-    return (
-      <RotationSignalView
-        legs={analysis.legs}
-        report={analysis.report}
-        focusSymbol={focusSymbol}
-        embedded={embedded}
-      />
-    );
-  }
   if (analysis.mode === "auto") {
     return (
       <AutoPoolView

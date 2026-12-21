@@ -1,7 +1,7 @@
 import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { Badge, Button, ConfirmDialog, RefreshButton, UnstyledButton } from "../components/ui";
 import PageState from "../components/PageState";
-import StrategyList from "../components/strategy/StrategyList";
+import StrategyList, { dangerExposureSummary } from "../components/strategy/StrategyList";
 import { useStrategies } from "../hooks/useStrategies";
 import { pushEscape } from "../lib/escapeStack";
 import type { StrategyView } from "../lib/types";
@@ -178,14 +178,16 @@ export default function StrategyPage() {
               <Button
                 variant="secondary"
                 size="md"
-                onClick={() =>
+                onClick={() => {
+                  const st = useStrategyUiStore.getState();
+                  if (!st.pairSignalBundle) return;
                   void handleAnalyzePairRef.current(
-                    pairSignalBundle.pair.id,
-                    analyzeTab,
-                    analyzeFocusSymbol,
+                    st.pairSignalBundle.pair.id,
+                    st.analyzeTab,
+                    st.analyzeFocusSymbol,
                     true,
-                  )
-                }
+                  );
+                }}
                 loading={s.analyzingId === pairSignalBundle.pair.id}
               >
                 刷新信号
@@ -205,9 +207,7 @@ export default function StrategyPage() {
     s.listLoading,
     s.analyzingId,
     s.refreshList,
-    pairSignalBundle,
-    analyzeTab,
-    analyzeFocusSymbol,
+    pairSignalBundle?.pair.id,
     backToList,
   ]);
 
@@ -425,7 +425,20 @@ export default function StrategyPage() {
         open={confirmDisableAll}
         title="确认全部停止策略"
         confirmText="确认全部停止"
-        message="将关闭全部 AB 策略组总闸并停用全部策略实例，撤销活动委托；已有持仓的保护单不受影响，请在交易页处理。"
+        tone={dangerExposureSummary(s.instances) ? "danger" : "primary"}
+        message={(() => {
+          const warn = dangerExposureSummary(s.instances);
+          return (
+            <>
+              <div>将关闭全部 AB 策略组总闸并停用全部策略实例，撤销活动委托；已有持仓的保护单不受影响，请在交易页处理。</div>
+              {warn && (
+                <div className="mt-2 rounded-ds-sm border border-ds-down/40 bg-ds-panel-2 px-2.5 py-2 text-xs text-ds-down">
+                  {warn}
+                </div>
+              )}
+            </>
+          );
+        })()}
         onCancel={() => setConfirmDisableAll(false)}
         onConfirm={async () => {
           await s.disableAll();

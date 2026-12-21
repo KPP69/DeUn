@@ -24,6 +24,7 @@ function LegAccountSelectCard({
   onAccChange,
   accObj,
   availUsd,
+  disabled = false,
 }: {
   title: "A 腿" | "B 腿";
   exchangeOptions: { value: string; label: string }[];
@@ -34,13 +35,14 @@ function LegAccountSelectCard({
   onAccChange: (v: string) => void;
   accObj: AccountView | null;
   availUsd: number | null;
+  disabled?: boolean;
 }) {
   return (
     <div className="rounded-ds-md border border-ds-line bg-ds-bg-2/40 p-3.5 space-y-2.5 min-w-0">
       <div className="text-[13px] font-semibold text-ds-text-1">{title}</div>
       <div>
         <label className="block text-xs text-ds-text-2 mb-1">交易所</label>
-        <SelectDropdown options={exchangeOptions} value={ex} onChange={onExChange} />
+        <SelectDropdown options={exchangeOptions} value={ex} onChange={onExChange} disabled={disabled} />
       </div>
       <div>
         <label className="block text-xs text-ds-text-2 mb-1">账户</label>
@@ -49,6 +51,7 @@ function LegAccountSelectCard({
           value={acc}
           onChange={onAccChange}
           placeholder={accounts.length === 0 ? "无可用账户" : "请选择账户"}
+          disabled={disabled}
         />
       </div>
       <div className="pt-2 border-t border-ds-line/70 flex items-center justify-between gap-2 text-xs min-w-0">
@@ -101,6 +104,13 @@ export function NewPairModal({
     }
   }, [open, tradable]);
 
+  // If modal opened before `tradable` finished loading, populate defaults once `tradable` arrives.
+  useEffect(() => {
+    if (!open || tradable.length === 0) return;
+    if (!exA) setExA(tradable[0].id);
+    if (!exB) setExB(tradable[1]?.id ?? tradable[0].id);
+  }, [open, tradable, exA, exB]);
+
   const usedAccountIds = useMemo(() => {
     const used = new Set<string>();
     for (const p of existingPairs) {
@@ -129,6 +139,17 @@ export function NewPairModal({
       ),
     [accounts, exB, usedAccountIds, accA],
   );
+
+  // Auto-clear selected account if a background poll shows it became occupied or deleted.
+  useEffect(() => {
+    if (!open) return;
+    if (accA && !accountsA.some((a) => a.id === accA)) {
+      setAccA("");
+    }
+    if (accB && !accountsB.some((a) => a.id === accB)) {
+      setAccB("");
+    }
+  }, [open, accA, accB, accountsA, accountsB]);
 
   const accAObj = accounts.find((a) => a.id === accA) ?? null;
   const accBObj = accounts.find((a) => a.id === accB) ?? null;
@@ -196,6 +217,7 @@ export function NewPairModal({
           }}
           accObj={accAObj}
           availUsd={availA}
+          disabled={saving}
         />
         <LegAccountSelectCard
           title="B 腿"
@@ -214,6 +236,7 @@ export function NewPairModal({
           }}
           accObj={accBObj}
           availUsd={availB}
+          disabled={saving}
         />
       </div>
     </Modal>

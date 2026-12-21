@@ -393,81 +393,37 @@ pub fn evaluate_funding_with_caps(
     })
 }
 
-/// Deterministic composite ranking score for `信号数据` (higher is better).
-///
-/// Tradable symbols always rank ahead of blocked symbols. Within tradable symbols,
-/// ranking favors higher `net_apr_pct`, lower round-trip depth cost (`depth_cost_bps`),
-/// and faster breakeven (`breakeven_hours`).
-pub fn composite_rank_score(
-    tradable: bool,
-    net_apr_pct: f64,
-    depth_cost_bps: Option<f64>,
-    breakeven_hours: Option<f64>,
-) -> f64 {
-    let apr = if net_apr_pct.is_finite() {
-        net_apr_pct
-    } else {
-        -1e6
-    };
-    let depth_penalty = depth_cost_bps
-        .filter(|d| d.is_finite() && *d >= 0.0)
-        .map(|d| d * 2.5)
-        .unwrap_or(25.0);
-    let be_penalty = breakeven_hours
-        .filter(|h| h.is_finite() && *h >= 0.0)
-        .map(|h| h.min(168.0) * 0.5)
-        .unwrap_or(50.0);
-    let base = apr - depth_penalty - be_penalty;
-    if tradable {
-        1_000_000.0 + base
-    } else {
-        base
-    }
-}
-
 /// Weight on volume turnover rate in the Ω breakeven-gated objective (`60%`).
 pub const OMEGA_WEIGHT_VOLUME: f64 = 0.60;
 
 /// Weight on net funding capture rate in the Ω breakeven-gated objective (`40%`).
 pub const OMEGA_WEIGHT_FUNDING: f64 = 0.40;
 
-/// Ω composite utility score (`至少不亏` hard floor + `60% 交易量 + 40% 资金费`).
-///
-/// - `tradable`: all hard risk/corridor/depth/breakeven gates passed.
-/// - `expected_net_bps`: expected net profit per cycle in bps (`>= 0.0` satisfies `至少不亏`).
-/// - `volume_norm`: normalized `[0.0, 1.0]` hourly volume turnover score within the pool.
-/// - `funding_norm`: normalized `[0.0, 1.0]` hourly net funding capture score within the pool.
-/// - `tie_net_apr_pct`: fallback tie-breaker (net APR %).
-pub fn omega_rank_score(
-    tradable: bool,
-    expected_net_bps: f64,
-    volume_norm: f64,
-    funding_norm: f64,
-    tie_net_apr_pct: f64,
+/// Shared Maker Post-Only timeout (seconds) derived from one-way taker-minus-maker fee saving.
+pub fn compute_maker_timeout_sec(
+    role: MakerFeeRole,
+    fees_a: (f64, f64),
+    fees_b: (f64, f64),
 ) -> f64 {
-    let v = if volume_norm.is_finite() {
-        volume_norm.clamp(0.0, 1.0)
+    let (taker_a, maker_a) = fees_a;
+    let (taker_b, maker_b) = fees_b;
+    let saving_a = if taker_a.is_finite() && maker_a.is_finite() {
+        (taker_a - maker_a) * 10_000.0
     } else {
         0.0
     };
-    let f = if funding_norm.is_finite() {
-        funding_norm.clamp(0.0, 1.0)
+    let saving_b = if taker_b.is_finite() && maker_b.is_finite() {
+        (taker_b - maker_b) * 10_000.0
     } else {
         0.0
     };
-    let apr = if tie_net_apr_pct.is_finite() {
-        tie_net_apr_pct.clamp(-10_000.0, 100_000.0)
-    } else {
-        -10_000.0
+    let one_way_maker_saving_bps = match role {
+        MakerFeeRole::LegA => saving_a.max(0.0),
+        MakerFeeRole::LegB => saving_b.max(0.0),
+        MakerFeeRole::BothMaker | MakerFeeRole::AutoLowFee => saving_a.max(saving_b).max(0.0),
+        MakerFeeRole::None => 0.0,
     };
-    let utility_60_40 = (OMEGA_WEIGHT_VOLUME * v + OMEGA_WEIGHT_FUNDING * f) * 100.0;
-    if tradable && expected_net_bps.is_finite() && expected_net_bps >= 0.0 {
-        1_000_000.0 + utility_60_40 * 10.0 + apr * 1e-3
-    } else if tradable {
-        500_000.0 + expected_net_bps.clamp(-10_000.0, 0.0) + utility_60_40
-    } else {
-        apr
-    }
+    (15.0 + 8.0 * one_way_maker_saving_bps).clamp(15.0, 60.0)
 }
 
 /// Outlier-resistant median saturation mapping `[0, +inf) -> [0, 1)`.
@@ -540,7 +496,7 @@ pub fn estimate_funding_decay_lambda(
                 let ratio = (ns / gross_spread_1h_bps).clamp(0.05, 1.0);
                 (-ratio.ln() / dt_h).clamp(0.04, 2.0)
             } else {
-                0.06
+                0.04
             }
         }
         _ => DEFAULT_DECAY_LAMBDA_NO_NEXT,
@@ -629,10 +585,17 @@ pub fn evaluate_survival_ev(input: &SurvivalEvInput) -> SurvivalEvEval {
         (0.75 * ratio * ratio).clamp(MIN_SURVIVAL_HOLD_HOURS, MAX_SURVIVAL_HOLD_HOURS);
 
     let carry_at = |t_h: f64| -> f64 {
-        if lam > 1e-9 {
+        let raw = if lam > 1e-9 {
             s0 * (1.0 - (-lam * t_h).exp()) / lam
         } else {
             s0 * t_h
+        };
+        if raw.is_finite() {
+            raw
+        } else if raw.is_sign_positive() {
+            1e12
+        } else {
+            -1e12
         }
     };
     let ou_risk_at = |t_h: f64| -> f64 {
@@ -664,13 +627,15 @@ pub fn evaluate_survival_ev(input: &SurvivalEvInput) -> SurvivalEvEval {
         Some(0.0)
     } else if lam > 1e-9 {
         let x = lam * c_eff / s0;
-        if x < 1.0 {
-            Some(-(1.0 - x).ln() / lam)
+        if x.is_finite() && x < 1.0 {
+            let t = -(1.0 - x).ln() / lam;
+            t.is_finite().then_some(t)
         } else {
             None
         }
     } else {
-        Some(c_eff / s0)
+        let t = c_eff / s0;
+        t.is_finite().then_some(t)
     };
 
     // Find earliest risk-adjusted breakeven T_risk_be in [MIN_SURVIVAL_HOLD_HOURS, h_diff_hours]
@@ -870,17 +835,6 @@ mod tests {
     }
 
     #[test]
-    fn omega_rank_score_enforces_breakeven_floor_and_60_40_weights() {
-        let breakeven_high_vol = omega_rank_score(true, 1.0, 1.0, 0.2, 20.0);
-        let breakeven_high_fund = omega_rank_score(true, 1.0, 0.2, 1.0, 80.0);
-        let negative_net = omega_rank_score(true, -0.5, 1.0, 1.0, 100.0);
-        // 0.60*1.0 + 0.40*0.2 = 0.68 > 0.60*0.2 + 0.40*1.0 = 0.52
-        assert!(breakeven_high_vol > breakeven_high_fund);
-        // Breakeven-positive always beats negative expected net PnL
-        assert!(breakeven_high_fund > negative_net);
-    }
-
-    #[test]
     fn logarithmic_decay_lambda_and_5m_hold_floor_behave_consistently() {
         // 50% decay over 1h => ln(2) ≈ 0.693/h
         let lam_drop = estimate_funding_decay_lambda(10.0, Some(5.0), 1.0);
@@ -919,14 +873,48 @@ mod tests {
         assert!(junk.h_diff_hours <= MAX_SURVIVAL_HOLD_HOURS);
     }
 
-    #[test]
-    fn composite_rank_always_puts_tradable_ahead_of_blocked() {
-        let tradable_low = composite_rank_score(true, 5.0, Some(3.0), Some(10.0));
-        let blocked_high = composite_rank_score(false, 500.0, Some(0.5), Some(1.0));
-        assert!(tradable_low > blocked_high);
-    }
-
     proptest! {
+        #[test]
+        fn prop_estimate_funding_decay_lambda_monotonic_in_next_spread(
+            gross in 0.01f64..1000.0f64,
+            dt_h in 1.0f64..8.0f64,
+            n1 in -100.0f64..1500.0f64,
+            n2 in -100.0f64..1500.0f64,
+        ) {
+            let (lo, hi) = if n1 <= n2 { (n1, n2) } else { (n2, n1) };
+            let lam_lo = estimate_funding_decay_lambda(gross, Some(lo), dt_h);
+            let lam_hi = estimate_funding_decay_lambda(gross, Some(hi), dt_h);
+            prop_assert!(lam_lo.is_finite() && lam_hi.is_finite());
+            prop_assert!(
+                lam_lo + 1e-12 >= lam_hi,
+                "monotonicity violated: gross={gross}, dt={dt_h}, lo={lo}->{lam_lo}, hi={hi}->{lam_hi}"
+            );
+        }
+
+        #[test]
+        fn prop_evaluate_survival_ev_always_finite_at_extreme_s0_and_zero_lambda(
+            exp_s0 in -310i32..150i32,
+            c_eff in prop::sample::select(vec![-5.0f64, 0.0, 1.0, 10.0, 1e6, f64::NAN, f64::INFINITY]),
+            lam in prop::sample::select(vec![0.0f64, 1e-12, 0.04, 0.06, 2.0, f64::NAN]),
+        ) {
+            let s0 = 10.0_f64.powi(exp_s0);
+            let ev = evaluate_survival_ev(&SurvivalEvInput {
+                s_1h_bps: s0,
+                c_eff_bps: c_eff,
+                lambda_f: lam,
+                sigma_basis_bps: 5.0,
+                kappa_b: 1.0,
+                close_corridor_pct: 3.0,
+                sigma_mark_1h_pct: 0.5,
+            });
+            prop_assert!(ev.h_diff_hours.is_finite());
+            prop_assert!(ev.optimal_hold_hours.is_finite());
+            prop_assert!(ev.expected_net_bps.is_finite());
+            prop_assert!(ev.net_apr_pct.is_finite());
+            if let Some(be) = ev.breakeven_hours {
+                prop_assert!(be.is_finite());
+            }
+        }
         #[test]
         fn both_maker_fee_bounded_between_double_maker_and_double_taker(
             taker_a in 0.0f64..0.002f64,

@@ -29,7 +29,8 @@ function fmtHoldVerbose(hours: number, isUnfeasible: boolean): string {
 function isUnfeasibleCandidate(c: ArbiterCandidate): boolean {
   return (
     c.statusLabel === "无法回本" ||
-    (c.tier === "C" && (!Number.isFinite(c.expectedHoldHours) || c.expectedHoldHours <= 0))
+    ((c.tier === "C" || c.tier === "D") &&
+      (!Number.isFinite(c.expectedHoldHours) || c.expectedHoldHours <= 0))
   );
 }
 
@@ -87,23 +88,23 @@ function buildVerdict(
   }
   if (c.tier === "A") {
     const scoreStr = fmtFixed(c.compositeScore, 1);
-    const rankStr = c.rank != null ? `#${c.rank}` : "";
+    const rankStr = c.rank != null ? `第 ${c.rank}` : "";
     if (c.actionableNow) {
       if (activeStrategyCount === 1) {
         return {
-          text: `此刻可开仓 · 单策略达标第 ${rankStr}，按绝对基准（10x/h · 10 bp/h）评得 ${scoreStr} 分`,
+          text: `此刻可开仓 · 单策略达标 ${rankStr}，按绝对基准（10x/h · 10 bp/h）评得 ${scoreStr} 分`,
           tone: "up",
         };
       }
       const volPts = fmtFixed(c.sVol * 100, 0);
       const profPts = fmtFixed(c.sProfit * 100, 0);
       return {
-        text: `此刻可开仓 · 跨策略第 ${rankStr}（刷量 ${volPts} 分 × 60% + 收益 ${profPts} 分 × 40% = ${scoreStr} 分，可直接抢占租约）`,
+        text: `此刻可开仓 · 跨策略 ${rankStr}（刷量 ${volPts} 分 × 60% + 收益 ${profPts} 分 × 40% = ${scoreStr} 分，可直接抢占租约）`,
         tone: "up",
       };
     }
     return {
-      text: `已达标待触发 · 综合第 ${rankStr}（${scoreStr} 分），不空占租约，等价格触发后再进场`,
+      text: `已达标待触发 · 综合 ${rankStr}（${scoreStr} 分），不空占租约，等价格触发后再进场`,
       tone: "info",
     };
   }
@@ -181,8 +182,10 @@ export function PairSignalPanel({
         ? hasSpread
           ? "spread"
           : "arbiter"
-        : hasRotation
-          ? "rotation"
+        : c.nativeTab === "rotation"
+          ? hasRotation
+            ? "rotation"
+            : "arbiter"
           : "arbiter";
     const unfeasible = isUnfeasibleCandidate(c);
     const warmup = isWarmupCandidate(c);
@@ -288,8 +291,16 @@ export function PairSignalPanel({
     return (
       <Fragment key={k}>
         <tr
+          tabIndex={0}
+          aria-expanded={expanded}
           onClick={() => setExpandedKey(expanded ? null : k)}
-          className={`cursor-pointer border-b border-ds-line/55 transition-colors hover:bg-ds-hover/50 ${
+          onKeyDown={(e) => {
+            if (e.key === "Enter" || e.key === " ") {
+              e.preventDefault();
+              setExpandedKey(expanded ? null : k);
+            }
+          }}
+          className={`cursor-pointer border-b border-ds-line/55 transition-colors hover:bg-ds-hover/50 ds-focus-ring ${
             expanded ? "bg-ds-hover/40" : ""
           } ${dim ? "opacity-85" : ""}`}
         >
@@ -319,7 +330,7 @@ export function PairSignalPanel({
               {strategyKindShort(c.strategyKind)}
             </Badge>
           </td>
-          <td className="py-2.5 px-2 text-xs text-ds-text-2 truncate">
+          <td className="py-2.5 px-2 text-xs text-ds-text-2 truncate max-w-0" title={c.triggerSummary}>
             {c.triggerSummary}
           </td>
           <td
@@ -402,7 +413,13 @@ export function PairSignalPanel({
               }
               sub={
                 topCandidate
-                  ? `综合 ${fmtFixed(topCandidate.compositeScore, 1)} 分 · ${fmtSignedUsdEv(topCandidate.expectedNetUsd)}`
+                  ? `${
+                      topCandidate.compositeScore > 0
+                        ? `综合 ${fmtFixed(topCandidate.compositeScore, 1)} 分`
+                        : topCandidate.tier === "P"
+                          ? "当前独占租约持仓"
+                          : "综合 —"
+                    } · ${isWarmupCandidate(topCandidate) ? "—" : fmtSignedUsdEv(topCandidate.expectedNetUsd)}`
                   : "等待策略产生合格信号"
               }
             />
@@ -425,7 +442,7 @@ export function PairSignalPanel({
           {/* 10-Column Unified Arbiter Table */}
           <div className="rounded-ds-md border border-ds-line bg-ds-panel shadow-ds-card overflow-hidden">
             <div className="overflow-x-auto">
-              <table className="w-full border-collapse text-left">
+              <table className="w-full min-w-[960px] table-fixed border-collapse text-left">
                 <colgroup>
                   <col className="w-[54px]" />
                   <col className="w-[96px]" />

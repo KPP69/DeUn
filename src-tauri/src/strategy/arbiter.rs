@@ -597,15 +597,13 @@ pub fn adapt_spread_auto_candidates(
                 )
             };
 
-            let is_holding_this = active_for_self
-                .is_some_and(|sym| sym.eq_ignore_ascii_case(&e.symbol));
+            let sym_base = crate::core::symbol::normalize_base_symbol(&e.symbol);
+            let is_holding_this = !inst.record_only
+                && active_for_self.is_some_and(|sym| {
+                    sym.eq_ignore_ascii_case(&e.symbol)
+                        || crate::core::symbol::normalize_base_symbol(sym) == sym_base
+                });
             let drifting = e.drifting;
-            let actionable_now = e.qualified
-                && !e.is_warmup
-                && !drifting
-                && e.is_top_hit
-                && expected_net_usd.is_finite()
-                && expected_net_usd >= 0.0;
 
             let upper_str = e.upper_bps.map(fmt_num1).unwrap_or_else(|| "—".into());
             let lower_str = e.lower_bps.map(fmt_num1).unwrap_or_else(|| "—".into());
@@ -652,17 +650,12 @@ pub fn adapt_spread_auto_candidates(
                         "上轨 {upper_str} / 下轨 {lower_str} bps，未达到设定的 {thresh_label} 门槛"
                     )),
                 )
-            } else if !(expected_net_usd.is_finite() && expected_net_usd >= 0.0) {
-                (
-                    "C".to_string(),
-                    "无法回本".to_string(),
-                    Some(format!("预计单次净赚为负 (${:.2})", expected_net_usd)),
-                )
             } else if e.is_top_hit {
                 ("A".to_string(), "首选可开".to_string(), None)
             } else {
                 ("A".to_string(), "达标待触发".to_string(), None)
             };
+            let actionable_now = tier == "A" && e.is_top_hit;
 
             let trigger_summary = if e.is_warmup {
                 format!("样本预热中（{}/30 分钟）", e.minutes)
@@ -763,9 +756,15 @@ pub fn adapt_spread_manual_candidate(
     } else {
         fin_or_zero(leg_notional * single_trip_bps / 10_000.0)
     };
+    let target_bw = min_upper.max(min_lower);
     let min_freq = analysis
         .trigger_per_day
-        .first()
+        .iter()
+        .min_by(|a, b| {
+            (a.bandwidth - target_bw)
+                .abs()
+                .total_cmp(&(b.bandwidth - target_bw).abs())
+        })
         .map(|t| fin_or_zero(t.sell_per_day).min(fin_or_zero(t.buy_per_day)))
         .unwrap_or(1.0);
     let raw_hold_h = if min_freq.is_finite() && min_freq > 0.0 {
@@ -789,11 +788,17 @@ pub fn adapt_spread_manual_candidate(
         )
     };
 
-    let is_holding_this = lease
+    let sym_base = crate::core::symbol::normalize_base_symbol(symbol);
+    let active_for_self = lease
         .filter(|l| l.owner_strategy_id == inst.id)
-        .is_some_and(|l| l.symbol.eq_ignore_ascii_case(symbol));
+        .map(|l| l.symbol.as_str())
+        .or(inst.active_symbol.as_deref());
+    let is_holding_this = !inst.record_only
+        && active_for_self.is_some_and(|sym| {
+            sym.eq_ignore_ascii_case(symbol)
+                || crate::core::symbol::normalize_base_symbol(sym) == sym_base
+        });
     let qualified = !is_warmup && upper_clean >= min_upper && lower_clean >= min_lower;
-    let actionable_now = qualified && expected_net_usd >= 0.0;
     let upper_str = fmt_num1(upper_clean);
     let lower_str = fmt_num1(lower_clean);
     let mid_str = fmt_signed_num1(fin_or_zero(analysis.midline));
@@ -828,6 +833,7 @@ pub fn adapt_spread_manual_candidate(
     } else {
         ("A".to_string(), "可开仓".to_string(), None)
     };
+    let actionable_now = tier == "A";
 
     let trigger_summary = if is_warmup {
         format!("样本预热中（{}/30 分钟）", analysis.minutes)
@@ -909,16 +915,23 @@ pub fn adapt_rotation_candidates(
             } else {
                 f64::NAN
             };
-            let unfeasible = !r.tradable
-                && (r.expected_net_bps < 0.0
-                    || r.breakeven_hours.is_none()
-                    || (r.diffusion_horizon_hours > 0.0
-                        && r.breakeven_hours
-                            .is_some_and(|t| t > r.diffusion_horizon_hours)));
+            let unfeasible = !r.has_fresh_book
+                || !r.expected_net_bps.is_finite()
+                || (!r.tradable
+                    && (r.expected_net_bps < 0.0
+                        || r.breakeven_hours.is_none()
+                        || (r.diffusion_horizon_hours > 0.0
+                            && r.breakeven_hours
+                                .is_some_and(|t| t > r.diffusion_horizon_hours))));
             let expected_hold_hours = if unfeasible {
                 0.0
             } else {
-                sanitize_hold_hours(r.optimal_hold_hours, 0.1, 72.0, 4.0)
+                sanitize_hold_hours(
+                    r.optimal_hold_hours,
+                    crate::strategy::funding::MIN_SURVIVAL_HOLD_HOURS,
+                    72.0,
+                    4.0,
+                )
             };
             let (r_vol, r_profit) = if unfeasible {
                 (0.0, 0.0)
@@ -931,9 +944,12 @@ pub fn adapt_rotation_candidates(
                 )
             };
 
-            let is_holding_this = active_for_self
-                .is_some_and(|sym| sym.eq_ignore_ascii_case(&r.symbol));
-            let actionable_now = r.tradable && expected_net_usd.is_finite() && expected_net_usd >= 0.0;
+            let sym_base = crate::core::symbol::normalize_base_symbol(&r.symbol);
+            let is_holding_this = !inst.record_only
+                && active_for_self.is_some_and(|sym| {
+                    sym.eq_ignore_ascii_case(&r.symbol)
+                        || crate::core::symbol::normalize_base_symbol(sym) == sym_base
+                });
 
             let spread_str = fmt_rate_1h(r.gross_spread_1h_bps);
             let cost_str = fmt_num1(r.effective_cost_bps);
@@ -965,14 +981,16 @@ pub fn adapt_rotation_candidates(
                 };
                 ("C".to_string(), "风控拦截".to_string(), Some(reason))
             } else if !(expected_net_usd.is_finite() && expected_net_usd >= 0.0) {
-                (
-                    "C".to_string(),
-                    "无法回本".to_string(),
-                    Some(format!("预计单次净赚为负 (${:.2})", expected_net_usd)),
-                )
+                let reason = if expected_net_usd.is_finite() {
+                    format!("预计单次净赚为负 (${:.2})", expected_net_usd)
+                } else {
+                    "预计单次净赚异常".to_string()
+                };
+                ("C".to_string(), "无法回本".to_string(), Some(reason))
             } else {
                 ("A".to_string(), "可开仓".to_string(), None)
             };
+            let actionable_now = tier == "A";
 
             let trigger_summary = if unfeasible {
                 format!(
@@ -1076,8 +1094,10 @@ pub fn rank_arbiter_candidates(
             None => true,
             Some(&prev_idx) => {
                 let prev = &all[prev_idx];
-                let prod_cur = c.r_vol.max(0.0) * c.r_profit.max(0.0);
-                let prod_prev = prev.r_vol.max(0.0) * prev.r_profit.max(0.0);
+                let prod_cur =
+                    (c.r_vol.max(0.0) + 1e-6).powf(0.6) * (c.r_profit.max(0.0) + 1e-6).powf(0.4);
+                let prod_prev = (prev.r_vol.max(0.0) + 1e-6).powf(0.6)
+                    * (prev.r_profit.max(0.0) + 1e-6).powf(0.4);
                 c.actionable_now
                     .cmp(&prev.actionable_now)
                     .then_with(|| prod_cur.total_cmp(&prod_prev))
@@ -1117,8 +1137,8 @@ pub fn rank_arbiter_candidates(
             .filter(|&v| v.is_finite() && v > 0.0)
             .collect();
         let mp = if !pos_profits.is_empty() {
-            let log_sum: f64 = pos_profits.iter().map(|v| v.ln()).sum();
-            (log_sum / pos_profits.len() as f64).exp()
+            let log_sum: f64 = pos_profits.iter().map(|v| v.max(1e-9).ln()).sum();
+            fin_or_zero((log_sum / pos_profits.len() as f64).exp())
         } else {
             0.0
         };
@@ -1195,8 +1215,8 @@ pub fn rank_arbiter_candidates(
                 .then_with(|| b.r_vol.total_cmp(&a.r_vol))
                 .then_with(|| a.symbol.cmp(&b.symbol))
         } else if a.tier == "C" {
-            let a_pos = a.expected_net_usd >= 0.0 && a.expected_hold_hours > 0.0;
-            let b_pos = b.expected_net_usd >= 0.0 && b.expected_hold_hours > 0.0;
+            let a_pos = a.expected_net_usd > 0.0 && a.expected_hold_hours > 0.0;
+            let b_pos = b.expected_net_usd > 0.0 && b.expected_hold_hours > 0.0;
             b_pos
                 .cmp(&a_pos)
                 .then_with(|| {
@@ -1614,6 +1634,155 @@ mod tests {
                 proptest::prop_assert!(sol.s_vol > 0.0, "SOL s_vol collapsed: {:?}", sol);
             }
         }
+    }
+
+    #[test]
+    fn arbiter_guards_missing_book_native_symbol_tier_p_and_tier_d_actionable() {
+        // 1) Tier D candidates never claim actionable_now, and native "io:NVDA" lease matches "NVDA" in Tier P.
+        let mut inst = crate::strategy::StrategyInstance {
+            id: "spr-1".into(),
+            pair_id: Some("pair-1".into()),
+            kind: "spread".into(),
+            mode: "manual".into(),
+            active_symbol: None,
+            leg_a: crate::strategy::LegRef {
+                exchange_id: "hyperliquid".into(),
+                account_id: "acc-a".into(),
+                symbol: "io:NVDA".into(),
+            },
+            leg_b: crate::strategy::LegRef {
+                exchange_id: "arcus".into(),
+                account_id: "acc-b".into(),
+                symbol: "NVDA-USD".into(),
+            },
+            params: crate::strategy::SpreadParams {
+                auto_min_upper_bps: 10.0,
+                auto_min_lower_bps: 10.0,
+                ..Default::default()
+            },
+            rotation_params: None,
+            enabled: true,
+            record_only: false,
+            created_at: 0,
+        };
+        let lease = PositionLease {
+            owner_strategy_id: "spr-1".into(),
+            owner_kind: "spread".into(),
+            symbol: "io:NVDA".into(),
+            acquired_at_ms: 1_000,
+        };
+        let analysis = crate::strategy::spread::premium::PremiumAnalysis {
+            minutes: 60,
+            samples: 100,
+            midline: 0.0,
+            upper: 15.0,
+            lower: 15.0,
+            trigger_per_day: vec![
+                crate::strategy::spread::premium::TriggerTier {
+                    bandwidth: 1.0,
+                    per_day: 400.0,
+                    sell_per_day: 200.0,
+                    buy_per_day: 200.0,
+                },
+                crate::strategy::spread::premium::TriggerTier {
+                    bandwidth: 10.0,
+                    per_day: 8.0,
+                    sell_per_day: 4.0,
+                    buy_per_day: 4.0,
+                },
+            ],
+            warnings: vec![],
+        };
+        let c = adapt_spread_manual_candidate(&inst, "NVDA", &analysis, true, Some(&lease), 5.0);
+        assert_eq!(c.tier, "P", "native io:NVDA lease must match NVDA in Tier P");
+        assert!(!c.actionable_now);
+        // Closest trigger bucket to 10 bps is sell/buy=4/day (6.0h hold), not 1 bps bucket (200/day -> 0.12h).
+        assert!(c.expected_hold_hours >= 5.0, "got {}", c.expected_hold_hours);
+
+        // When switched to record_only, must drop to Tier D and never be actionable_now.
+        inst.record_only = true;
+        let c_rec =
+            adapt_spread_manual_candidate(&inst, "NVDA", &analysis, true, Some(&lease), 5.0);
+        assert_eq!(c_rec.tier, "D");
+        assert!(!c_rec.actionable_now);
+
+        // 2) Rotation row with !has_fresh_book must be marked unfeasible (0 hold / 0 r_profit) and not outrank positive Tier C.
+        let mut rot_inst = inst.clone();
+        rot_inst.id = "rot-1".into();
+        rot_inst.kind = "rotation".into();
+        rot_inst.record_only = false;
+        let mut no_book_row = crate::strategy::rotation::signal::RotationSignalRow {
+            symbol: "NOBOOK".into(),
+            leg_a_symbol: "NOBOOK".into(),
+            leg_b_symbol: "NOBOOK-USD".into(),
+            direction: "longAShortB".into(),
+            direction_label: "多A空B".into(),
+            tradable: false,
+            block_reasons: vec!["实时盘口缺失或过期".into()],
+            rank_score: 0.0,
+            rate_a_1h_bps: 0.0,
+            rate_b_1h_bps: 10.0,
+            gross_spread_1h_bps: 10.0,
+            gross_apr_pct: 876.0,
+            net_apr_pct: 876.0,
+            next_apr_pct: None,
+            next_funding_time_ms: None,
+            round_trip_fee_bps: 0.0,
+            breakeven_hours: Some(0.0),
+            floor_rate_warning: false,
+            mark_px: 100.0,
+            safe_leverage: 5.0,
+            corridor_pct: 5.0,
+            close_corridor_pct: 2.0,
+            upper_liq_px: 105.0,
+            lower_liq_px: 95.0,
+            target_notional_usd: 1_000.0,
+            target_qty: 10.0,
+            basis_bps: None,
+            raw_basis_bps: None,
+            depth_cost_bps: None,
+            volume_24h_usd: None,
+            maker_leg_label: "双腿吃单".into(),
+            recv_next_funding_ms: None,
+            pay_next_funding_ms: None,
+            elastic_tp_bps: 1.0,
+            auto_hold_min: 5.0,
+            auto_hold_max: 60.0,
+            auto_maker_timeout_sec: 15.0,
+            volume_score: 0.5,
+            funding_score: 0.5,
+            auto_depth_cap_bps: 5.0,
+            expected_net_usd: 50.0,
+            effective_cost_bps: 0.0,
+            stress_cost_bps: 0.0,
+            optimal_qty_ratio: 1.0,
+            optimal_hold_hours: 1.0,
+            diffusion_horizon_hours: 24.0,
+            expected_net_bps: 50.0,
+            has_fresh_book: false,
+        };
+        let mut real_c_row = no_book_row.clone();
+        real_c_row.symbol = "REAL".into();
+        real_c_row.has_fresh_book = true;
+        real_c_row.expected_net_usd = 2.0;
+        real_c_row.expected_net_bps = 2.0;
+        real_c_row.block_reasons = vec!["净年化不足".into()];
+        no_book_row.expected_net_usd = 50.0;
+        let rep = crate::strategy::rotation::signal::RotationSignalReport {
+            exchange_a: "hyperliquid".into(),
+            exchange_b: "arcus".into(),
+            total_common: 2,
+            tradable_count: 0,
+            rows: vec![no_book_row, real_c_row],
+            best_symbol: None,
+            generated_at_ms: 1_000,
+        };
+        let cands = adapt_rotation_candidates(&rot_inst, &rep, true, None);
+        let (_, ranked, _) = rank_arbiter_candidates(cands);
+        assert_eq!(ranked[0].symbol, "REAL", "fresh-book Tier C must outrank missing-book fallback");
+        assert_eq!(ranked[1].symbol, "NOBOOK");
+        assert_eq!(ranked[1].r_profit, 0.0);
+        assert_eq!(ranked[1].expected_hold_hours, 0.0);
     }
 
     #[test]

@@ -92,7 +92,8 @@ export function fmtPct(n: number | null | undefined, decimals = 2, signed = true
 /** Basis points (e.g. 12.3 -> "+12.3 bps"). */
 export function fmtBps(n: number | null | undefined, decimals = 1, signed = false): string {
   if (n == null || !Number.isFinite(n)) return "—";
-  const normalized = Object.is(n, -0) ? 0 : n;
+  const threshold = 0.5 * 10 ** -decimals;
+  const normalized = Object.is(n, -0) || Math.abs(n) < threshold ? 0 : n;
   const prefix = signed && normalized > 0 ? "+" : "";
   return `${prefix}${trimZeros(normalized.toFixed(decimals))} bps`;
 }
@@ -154,11 +155,6 @@ export function fmtFixed(
   return `${prefix}${normalized.toFixed(digits)}${suffix}`;
 }
 
-/** Signed USD amount (`+$12.34` / `-$12.34` / `$0.00`), never outputs `-$0.00` or `NaN`. */
-export function fmtSignedUsd(v: number | null | undefined): string {
-  return fmtUsd(v, true);
-}
-
 /** Signed EV USD amount: shows `<-$0.01` for small negative losses (`-0.005 < v < -1e-6`)
  * so red text never says `$0.00` without a minus sign, and `$0.00` for true zero. */
 export function fmtSignedUsdEv(v: number | null | undefined): string {
@@ -167,11 +163,23 @@ export function fmtSignedUsdEv(v: number | null | undefined): string {
   return fmtUsd(v, true);
 }
 
-/** Significant-digit finite number formatter; non-finite/null returns `—`. */
+/** Significant-digit finite number formatter; non-finite/null returns `—`.
+ * Never emits scientific notation for `1 <= |v| < 1e21` (e.g. `12345` -> `"12345"`, not `"1.235e+4"`). */
 export function fmtSig(v: number | null | undefined, sigFigs = 4): string {
   if (v == null || !Number.isFinite(v)) return "—";
   const normalized = Object.is(v, -0) ? 0 : v;
-  return normalized.toPrecision(sigFigs);
+  const abs = Math.abs(normalized);
+  if (abs === 0) return "0";
+  if (abs >= 1e21) return fmtHugeInteger(normalized);
+  if (abs >= 1) {
+    const intDigits = Math.floor(Math.log10(abs)) + 1;
+    const dec = Math.max(0, sigFigs - intDigits);
+    return trimZeros(normalized.toFixed(dec));
+  }
+  const leadZeros = Math.max(0, -Math.floor(Math.log10(abs)) - 1);
+  const dec = Math.min(12, leadZeros + sigFigs);
+  const out = trimZeros(normalized.toFixed(dec));
+  return out === "-0" ? "0" : out;
 }
 
 /** Unified Maker/Taker fee pair string in bps (e.g. `1.5/4.5 bps`); missing returns `—`. */

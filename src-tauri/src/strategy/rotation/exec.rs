@@ -542,28 +542,73 @@ async fn complete_rotation_close(
             },
         );
     }
-    let _ = reconcile_real_funding_payments(deps, inst, state, sym_a, sym_b).await;
+    finalize_rotation_cycle_accounting(
+        deps,
+        cache,
+        inst,
+        state,
+        FinalizeCycleAccountingCtx {
+            base_sym,
+            sym_a,
+            sym_b,
+            prev_direction,
+            prev_opened_at,
+            reason,
+            urgent,
+            notional_usd: final_notional,
+            fee_usd: final_fee,
+            realized_price_pnl_usd: final_upnl,
+            now_ms: now,
+            cancel_open_orders,
+        },
+    )
+    .await;
+}
+
+struct FinalizeCycleAccountingCtx<'a> {
+    base_sym: &'a str,
+    sym_a: &'a str,
+    sym_b: &'a str,
+    prev_direction: Option<DirectionChoice>,
+    prev_opened_at: Option<i64>,
+    reason: &'a str,
+    urgent: bool,
+    notional_usd: f64,
+    fee_usd: f64,
+    realized_price_pnl_usd: f64,
+    now_ms: i64,
+    cancel_open_orders: bool,
+}
+
+async fn finalize_rotation_cycle_accounting(
+    deps: &RunnerDeps,
+    cache: &RotationRuntimeCache,
+    inst: &StrategyInstance,
+    state: &mut RotationState,
+    ctx: FinalizeCycleAccountingCtx<'_>,
+) {
+    let _ = reconcile_real_funding_payments(deps, inst, state, ctx.sym_a, ctx.sym_b).await;
     lock_recover(&cache.last_funding_reconcile_bucket).remove(&inst.id);
     lock_recover(&cache.last_funding_reconcile_attempt_ms).remove(&inst.id);
     let final_funding = state.accrued_funding_usd;
-    if cancel_open_orders {
-        cancel_both_legs_open_orders(deps, inst, sym_a, sym_b, true).await;
+    if ctx.cancel_open_orders {
+        cancel_both_legs_open_orders(deps, inst, ctx.sym_a, ctx.sym_b, true).await;
     }
     clear_active_symbol_and_invalidate(deps, &inst.id);
     record_completed_rotation_cycle(
         &deps.db,
         inst,
         &CompletedCycleInput {
-            symbol: base_sym,
-            direction: prev_direction,
-            reason,
-            urgent,
-            opened_at_ms: prev_opened_at,
-            notional_usd: final_notional,
-            fee_usd: final_fee,
-            realized_price_pnl_usd: final_upnl,
+            symbol: ctx.base_sym,
+            direction: ctx.prev_direction,
+            reason: ctx.reason,
+            urgent: ctx.urgent,
+            opened_at_ms: ctx.prev_opened_at,
+            notional_usd: ctx.notional_usd,
+            fee_usd: ctx.fee_usd,
+            realized_price_pnl_usd: ctx.realized_price_pnl_usd,
             accrued_funding_usd: final_funding,
-            now_ms: now,
+            now_ms: ctx.now_ms,
         },
     );
 }
@@ -803,6 +848,20 @@ pub async fn tick_rotation_strategy(
                     .or_default()
                     .push(ts, row.gross_spread_1h_bps);
             }
+            {
+                let prefix = format!("{}:", inst.id);
+                lock_recover(&cache.spread_rings).retain(|k, r| {
+                    !k.starts_with(&prefix)
+                        || r.last_ts_ms().is_some_and(|t| {
+                            ts.saturating_sub(t) <= super::timing::DEFAULT_FUNDING_SPREAD_WINDOW_MS
+                        })
+                });
+                lock_recover(&cache.rings).retain(|k, r| {
+                    !k.starts_with(&prefix)
+                        || r.last_ts_ms()
+                            .is_some_and(|t| ts.saturating_sub(t) <= r.window_ms())
+                });
+            }
 
             // Subscribe all common symbols in the auto_pool_size-capped signal pool
             // (matching spread/auto_pool.rs) so every candidate has live WS L2 depth.
@@ -867,6 +926,38 @@ pub async fn tick_rotation_strategy(
                 update_stats_note(deps, &inst.id, &note, ts);
                 persist_and_cache(deps, cache, inst, &state, ts).await;
                 return;
+            }
+
+            // Non-openable states (!master_on, unhealthy live snapshots, insufficient margin)
+            // must never accumulate wait timers or trigger TimeoutExecute on resume (INV-14).
+            if !master_on {
+                state.wait_started_ms = None;
+                lock_recover(&cache.wait_started_by_candidate).remove(&inst.id);
+                update_stats_note(deps, &inst.id, "总闸关闭，暂停开仓计时", ts);
+                persist_and_cache(deps, cache, inst, &state, ts).await;
+                return;
+            }
+            if !inst.record_only {
+                let pre_live_a = deps.exec.sync.get_live(&inst.leg_a.account_id);
+                let pre_live_b = deps.exec.sync.get_live(&inst.leg_b.account_id);
+                if let Err(note) = check_pre_open_live_health(pre_live_a.as_ref(), pre_live_b.as_ref())
+                {
+                    state.wait_started_ms = None;
+                    lock_recover(&cache.wait_started_by_candidate).remove(&inst.id);
+                    update_stats_note(deps, &inst.id, &note, ts);
+                    persist_and_cache(deps, cache, inst, &state, ts).await;
+                    return;
+                }
+                let avail_a = pre_live_a.as_ref().and_then(|a| a.available_usd);
+                let avail_b = pre_live_b.as_ref().and_then(|a| a.available_usd);
+                if let Err(note) = check_pre_open_margin(avail_a, avail_b, params.margin_per_leg_usd)
+                {
+                    state.wait_started_ms = None;
+                    lock_recover(&cache.wait_started_by_candidate).remove(&inst.id);
+                    update_stats_note(deps, &inst.id, &note, ts);
+                    persist_and_cache(deps, cache, inst, &state, ts).await;
+                    return;
+                }
             }
 
             // Maintain per-(symbol, direction) wait timers so #1/#2 rank swaps never reset
@@ -2354,7 +2445,11 @@ fn accrue_final_funding_on_close_live(
     accrue_final_funding_on_close(state, now, notional_usd, mark_px, cur_row);
 }
 
-fn observe_legs(
+fn is_live_snapshot_healthy(snap: Option<&crate::core::types::AccountLive>) -> bool {
+    matches!(snap, Some(s) if s.status == "connected" && !s.degraded && s.ts > 0)
+}
+
+fn observe_legs_with_health(
     deps: &RunnerDeps,
     inst: &StrategyInstance,
     sym_a: &str,
@@ -2362,16 +2457,19 @@ fn observe_legs(
     round_trip_fee_bps: f64,
     depth_cost_bps: Option<f64>,
     accrued_funding_usd: f64,
-) -> ObservedLegs {
-    let leg_obs = |acc_id: &str, sym: &str| {
-        deps.exec
-            .sync
-            .get_live(acc_id)
-            .map(|a| sum_leg_positions(&a.positions, sym))
-            .unwrap_or((0.0, 0.0, None))
-    };
-    let (qty_a, upnl_a, mark_a) = leg_obs(&inst.leg_a.account_id, sym_a);
-    let (qty_b, upnl_b, mark_b) = leg_obs(&inst.leg_b.account_id, sym_b);
+) -> (ObservedLegs, bool) {
+    let live_a = deps.exec.sync.get_live(&inst.leg_a.account_id);
+    let live_b = deps.exec.sync.get_live(&inst.leg_b.account_id);
+    let both_healthy =
+        is_live_snapshot_healthy(live_a.as_ref()) && is_live_snapshot_healthy(live_b.as_ref());
+    let (qty_a, upnl_a, mark_a) = live_a
+        .as_ref()
+        .map(|a| sum_leg_positions(&a.positions, sym_a))
+        .unwrap_or((0.0, 0.0, None));
+    let (qty_b, upnl_b, mark_b) = live_b
+        .as_ref()
+        .map(|a| sum_leg_positions(&a.positions, sym_b))
+        .unwrap_or((0.0, 0.0, None));
     let upnl = upnl_a + upnl_b;
     let mark_px = mark_a
         .or(mark_b)
@@ -2384,20 +2482,44 @@ fn observe_legs(
 
     let est_round_trip_cost_usd =
         compute_est_exit_cost_usd(qty_a, qty_b, mark_px, round_trip_fee_bps, depth_cost_bps);
-    ObservedLegs {
-        qty_a,
-        qty_b,
-        unrealized_pnl_usd: upnl,
-        mark_px,
-        est_round_trip_cost_usd,
+    (
+        ObservedLegs {
+            qty_a,
+            qty_b,
+            unrealized_pnl_usd: upnl,
+            mark_px,
+            est_round_trip_cost_usd,
+            accrued_funding_usd,
+            settled_funding_usd: None,
+            elastic_tp_bps: None,
+            pay_next_funding_ms: None,
+            next_settlement_carry_bps: None,
+            auto_hold_min: None,
+            auto_hold_max: None,
+        },
+        both_healthy,
+    )
+}
+
+fn observe_legs(
+    deps: &RunnerDeps,
+    inst: &StrategyInstance,
+    sym_a: &str,
+    sym_b: &str,
+    round_trip_fee_bps: f64,
+    depth_cost_bps: Option<f64>,
+    accrued_funding_usd: f64,
+) -> ObservedLegs {
+    observe_legs_with_health(
+        deps,
+        inst,
+        sym_a,
+        sym_b,
+        round_trip_fee_bps,
+        depth_cost_bps,
         accrued_funding_usd,
-        settled_funding_usd: None,
-        elastic_tp_bps: None,
-        pay_next_funding_ms: None,
-        next_settlement_carry_bps: None,
-        auto_hold_min: None,
-        auto_hold_max: None,
-    }
+    )
+    .0
 }
 
 /// Read weighted average entry prices for Leg A and Leg B from live account snapshots.
@@ -2746,13 +2868,28 @@ async fn run_close(
                 0.0
             } else {
                 let close_caps = venue_post_only_caps(&inst.leg_a.exchange_id, &inst.leg_b.exchange_id);
-                let close_rt_fee = fallback_round_trip_fee_bps_with_caps(
-                    params.maker_leg_mode,
-                    fees_a,
-                    fees_b,
-                    close_caps,
+                let leg_a_in = FundingLegInput {
+                    rate_raw: None,
+                    next_rate_raw: None,
+                    interval_hours: None,
+                    taker_fee: fees_a.0,
+                    maker_fee: fees_a.1,
+                };
+                let leg_b_in = FundingLegInput {
+                    rate_raw: None,
+                    next_rate_raw: None,
+                    interval_hours: None,
+                    taker_fee: fees_b.0,
+                    maker_fee: fees_b.1,
+                };
+                let resolved_role = resolve_maker_role_with_caps(
+                    mode.into(),
+                    &leg_a_in,
+                    &leg_b_in,
+                    close_caps.0,
+                    close_caps.1,
                 );
-                (15.0 + 12.0 * close_rt_fee.max(0.0)).clamp(15.0, 180.0)
+                crate::strategy::funding::compute_maker_timeout_sec(resolved_role, fees_a, fees_b)
             },
             order_slippage_bps: slip,
             origin: &origin,
@@ -2768,10 +2905,11 @@ async fn run_close(
             avg_px_b,
             ..
         } => {
-            let mut post_legs = observe_legs(deps, inst, sym_a, sym_b, 0.0, None, 0.0);
+            let (mut post_legs, both_live_healthy) =
+                observe_legs_with_health(deps, inst, sym_a, sym_b, 0.0, None, 0.0);
             let mut post_flat = legs_both_flat(post_legs, step_a, step_b);
             let mut auth_confirmed =
-                post_flat && filled_qty >= close_qty * CLOSE_COMPLETE_FILL_RATIO;
+                both_live_healthy && post_flat && filled_qty >= close_qty * CLOSE_COMPLETE_FILL_RATIO;
             if !auth_confirmed && !any_leg_in_grace(deps, inst) {
                 if let Some(auth_legs) =
                     fetch_authoritative_observed_legs(deps, inst, sym_a, sym_b, &post_legs).await
@@ -2829,7 +2967,6 @@ async fn run_close(
                         legs.mark_px,
                         cur_row,
                     );
-                    let prev_funding = state.accrued_funding_usd;
                     let total_notional = state.closed_tranche_notional_usd + close_notional;
                     let est_total_fee = state.closed_tranche_fee_usd + est_fee;
                     let total_fee = prev_opened_at
@@ -2847,24 +2984,27 @@ async fn run_close(
                     )
                     .unwrap_or(legs.unrealized_pnl_usd);
                     let total_pnl = state.closed_tranche_pnl_usd + close_price_pnl;
-                    cancel_both_legs_open_orders(deps, inst, sym_a, sym_b, true).await;
-                    clear_active_symbol_and_invalidate(deps, &inst.id);
-                    record_completed_rotation_cycle(
-                        &deps.db,
+                    finalize_rotation_cycle_accounting(
+                        deps,
+                        cache,
                         inst,
-                        &CompletedCycleInput {
-                            symbol: base_sym,
-                            direction: prev_direction,
+                        state,
+                        FinalizeCycleAccountingCtx {
+                            base_sym,
+                            sym_a,
+                            sym_b,
+                            prev_direction,
+                            prev_opened_at,
                             reason,
                             urgent,
-                            opened_at_ms: prev_opened_at,
                             notional_usd: total_notional,
                             fee_usd: total_fee,
                             realized_price_pnl_usd: total_pnl,
-                            accrued_funding_usd: prev_funding,
                             now_ms: now,
+                            cancel_open_orders: true,
                         },
-                    );
+                    )
+                    .await;
                     let (s_next, _) = step(
                         state,
                         RotationEvent::CloseCompleted {
@@ -4141,9 +4281,24 @@ fn resolve_pair_funding_interval_hours(
     .clamp(1.0, 8.0)
 }
 
+fn idle_utility_score(row: &RotationSignalRow) -> f64 {
+    let v = if row.volume_score.is_finite() {
+        row.volume_score.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let f = if row.funding_score.is_finite() {
+        row.funding_score.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    crate::strategy::funding::OMEGA_WEIGHT_VOLUME * v
+        + crate::strategy::funding::OMEGA_WEIGHT_FUNDING * f
+}
+
 /// Select up to 5 highest-ranked tradable, non-cooled-down candidates that pass the
-/// 5m `p25` (min 60s span) `FundingSpreadRing` anti-spike gate and lie within 15% of
-/// the top passing candidate's `rank_score`.
+/// 5m `p25` (min 60s continuous span) `FundingSpreadRing` anti-spike gate and lie within 15% of
+/// the top passing candidate's pure 60/40 utility score (never scaling tiered `+1e6` offsets).
 fn select_idle_candidates_for_timing<'a, F>(
     rows: &'a [RotationSignalRow],
     state: &RotationState,
@@ -4161,14 +4316,15 @@ where
 
     let mut first_spike_note: Option<String> = None;
     let mut passed: Vec<&'a RotationSignalRow> = Vec::with_capacity(MAX_TIMING_CANDIDATES);
-    let mut top_score: Option<f64> = None;
+    let mut top_utility: Option<f64> = None;
 
     for (idx, row) in rows.iter().enumerate() {
         if !row.tradable || state.is_symbol_cooled_down(&row.symbol, ts) {
             continue;
         }
-        if let Some(best_s) = top_score {
-            if best_s > 0.0 && row.rank_score < best_s * SCORE_TOLERANCE_RATIO {
+        let util = idle_utility_score(row);
+        if let Some(best_u) = top_utility {
+            if best_u <= 0.0 || util < best_u * SCORE_TOLERANCE_RATIO {
                 break;
             }
         }
@@ -4178,13 +4334,13 @@ where
             sring.push(ts, row.gross_spread_1h_bps);
         }
         let interval_h = interval_for_row(row);
-        match check_conservative_spread_gate(sring, row, params, interval_h) {
+        match check_conservative_spread_gate(sring, row, params, interval_h, ts) {
             Ok(()) => {
-                if top_score.is_none() {
-                    top_score = Some(row.rank_score);
+                if top_utility.is_none() {
+                    top_utility = Some(util);
                 }
                 passed.push(row);
-                if passed.len() >= MAX_TIMING_CANDIDATES || top_score.unwrap_or(0.0) <= 0.0 {
+                if passed.len() >= MAX_TIMING_CANDIDATES || top_utility.unwrap_or(0.0) <= 0.0 {
                     break;
                 }
             }
@@ -4221,8 +4377,9 @@ fn check_conservative_spread_gate(
     best: &RotationSignalRow,
     params: &RotationParams,
     interval_hours: f64,
+    now_ms: i64,
 ) -> Result<(), String> {
-    if !ring.is_warm() {
+    if !ring.is_warm_at(now_ms) {
         return Err(format!(
             "候选 {} 5m 稳健费率差预热中 ({}/{}s)，等待确认持续性",
             best.symbol,
@@ -4255,7 +4412,7 @@ fn check_conservative_spread_gate(
             lambda_f,
             sigma_basis_bps: sigma_basis,
             kappa_b: 1.0,
-            close_corridor_pct: best.close_corridor_pct.max(0.5),
+            close_corridor_pct: best.close_corridor_pct.max(0.1),
             sigma_mark_1h_pct,
         },
     );
@@ -5655,11 +5812,11 @@ mod tests {
     #[test]
     fn conservative_spread_gate_blocks_single_tick_spike() {
         let mut ring = FundingSpreadRing::default();
-        // 3 normal ticks over 60s at 0.5 bps/h, then a 1-tick spike to 10.0 bps/h.
-        ring.push(0, 0.5);
-        ring.push(20_000, 0.5);
-        ring.push(40_000, 0.5);
-        ring.push(60_000, 10.0);
+        // 9 normal ticks over 60s at 0.5 bps/h, then a 1-tick spike to 10.0 bps/h.
+        for i in 0..9 {
+            ring.push(i * 7_000, 0.5);
+        }
+        ring.push(63_000, 10.0);
         let row = RotationSignalRow {
             symbol: "BTC".into(),
             leg_a_symbol: "BTC".into(),
@@ -5715,32 +5872,32 @@ mod tests {
             ..Default::default()
         };
         // p25 = 0.5 bps/h => cons gross APR = 43.8% cannot clear 20% net APR hurdle.
-        assert!(check_conservative_spread_gate(&ring, &row, &params, 1.0).is_err());
+        assert!(check_conservative_spread_gate(&ring, &row, &params, 1.0, 63_000).is_err());
 
         // Cold-start 3-second spike (< 60s min span) is strictly blocked.
         let mut cold_spike = FundingSpreadRing::default();
-        for i in 0..4 {
+        for i in 0..10 {
             cold_spike.push(i * 1_000, 10.0);
         }
-        assert!(check_conservative_spread_gate(&cold_spike, &row, &params, 1.0).is_err());
+        assert!(check_conservative_spread_gate(&cold_spike, &row, &params, 1.0, 9_000).is_err());
 
-        // Sustained 10.0 bps/h over >= 60s passes cleanly.
+        // Sustained 10.0 bps/h over >= 60s continuous samples passes cleanly.
         let mut warm = FundingSpreadRing::default();
-        for i in 0..4 {
-            warm.push(i * 20_000, 10.0);
+        for i in 0..10 {
+            warm.push(i * 7_000, 10.0);
         }
-        assert!(check_conservative_spread_gate(&warm, &row, &params, 1.0).is_ok());
+        assert!(check_conservative_spread_gate(&warm, &row, &params, 1.0, 63_000).is_ok());
 
         // 8h settlement interval prevents false 8x decay amplification when next preview dips.
         let mut row_8h = row.clone();
         row_8h.gross_spread_1h_bps = 6.0;
         row_8h.next_apr_pct = Some(3.0 * 87.60); // 50% dip over 8h => lam ≈ 0.0866/h (vs 0.693/h at 1h)
         let mut warm_8h = FundingSpreadRing::default();
-        for i in 0..4 {
-            warm_8h.push(i * 20_000, 6.0);
+        for i in 0..10 {
+            warm_8h.push(i * 7_000, 6.0);
         }
-        assert!(check_conservative_spread_gate(&warm_8h, &row_8h, &params, 1.0).is_err());
-        assert!(check_conservative_spread_gate(&warm_8h, &row_8h, &params, 8.0).is_ok());
+        assert!(check_conservative_spread_gate(&warm_8h, &row_8h, &params, 1.0, 63_000).is_err());
+        assert!(check_conservative_spread_gate(&warm_8h, &row_8h, &params, 8.0, 63_000).is_ok());
     }
 
     #[test]
@@ -6796,14 +6953,14 @@ mod tests {
         let sustained_row = sample_signal_row("GOOD", "longAShortB", true, 4.0, 12.0);
         let mut spread_rings = HashMap::new();
         let mut r_spike = FundingSpreadRing::default();
-        r_spike.push(0, 0.2);
-        r_spike.push(20_000, 0.2);
-        r_spike.push(40_000, 0.2);
-        r_spike.push(60_000, 10.0);
+        for i in 0..9 {
+            r_spike.push(i * 7_000, 0.2);
+        }
+        r_spike.push(63_000, 10.0);
         spread_rings.insert("s1:SPIKE:longAShortB".into(), r_spike);
         let mut r_good = FundingSpreadRing::default();
-        for i in 0..4 {
-            r_good.push(i * 20_000, 4.0);
+        for i in 0..10 {
+            r_good.push(i * 7_000, 4.0);
         }
         spread_rings.insert("s1:GOOD:longAShortB".into(), r_good);
 
@@ -6814,7 +6971,7 @@ mod tests {
         let state = RotationState::default();
         let rows = [spike_row.clone(), sustained_row];
         let picked =
-            select_best_idle_candidate(&rows, &state, &mut spread_rings, "s1", &params, 61_000)
+            select_best_idle_candidate(&rows, &state, &mut spread_rings, "s1", &params, 64_000)
                 .expect("must skip spiked rank-1 and pick rank-2");
         assert_eq!(picked.symbol, "GOOD");
 
@@ -6826,7 +6983,7 @@ mod tests {
             &mut spread_rings,
             "s1",
             &params,
-            61_000,
+            64_000,
         )
         .expect_err("must block spiked-only set");
         assert!(err.is_some_and(|m| m.contains("SPIKE")));
@@ -6836,18 +6993,25 @@ mod tests {
     fn select_idle_candidates_for_timing_returns_top5_within_15pct_score() {
         let mut rows = Vec::new();
         let mut spread_rings = HashMap::new();
-        for (sym, score) in [
-            ("C1", 100.0),
-            ("C2", 92.0),
-            ("C3", 86.0),
-            ("C4", 84.9), // < 85% of 100.0 => excluded
+        // Use real omega_rank_score_tiered (+1_000_000 tier offset) so regression against
+        // naive rank_score * 0.85 scaling is permanently guarded (INV-12).
+        for (sym, util) in [
+            ("C1", 0.95),
+            ("C2", 0.88),
+            ("C3", 0.81),
+            ("C4", 0.80), // < 85% of 0.95 (0.8075) => excluded even with +1_000_000 rank_score
+            ("JUNK", 0.005),
         ] {
             let mut r = sample_signal_row(sym, "longAShortB", true, 5.0, 10.0);
-            r.rank_score = score;
+            r.volume_score = util;
+            r.funding_score = util;
+            r.rank_score = crate::strategy::funding::omega_rank_score_tiered(
+                true, true, 1.0, util, util, 200.0,
+            );
             rows.push(r);
             let mut ring = FundingSpreadRing::default();
-            for i in 0..4 {
-                ring.push(i * 20_000, 5.0);
+            for i in 0..10 {
+                ring.push(i * 7_000, 5.0);
             }
             spread_rings.insert(format!("s1:{sym}:longAShortB"), ring);
         }
@@ -6862,10 +7026,10 @@ mod tests {
             &mut spread_rings,
             "s1",
             &params,
-            61_000,
+            64_000,
             |_| 1.0,
         )
-        .expect("must return top candidates within 15% score tolerance");
+        .expect("must return top candidates within 15% utility tolerance");
         let syms: Vec<&str> = picked.iter().map(|r| r.symbol.as_str()).collect();
         assert_eq!(syms, vec!["C1", "C2", "C3"]);
     }

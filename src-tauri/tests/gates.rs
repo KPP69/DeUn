@@ -1618,7 +1618,7 @@ fn rotation_exec_no_full_clone_hot_queries() {
         Path::new(env!("CARGO_MANIFEST_DIR")).join("src/strategy/rotation/exec.rs"),
     )
     .expect("read strategy/rotation/exec.rs");
-    let prod = raw.split("#[cfg(test)]").next().unwrap_or(&raw);
+    let prod = raw.split("\n#[cfg(test)]\nmod tests").next().unwrap_or(&raw);
     for (idx, line) in prod.lines().enumerate() {
         let t = line.trim_start();
         if t.starts_with("//") {
@@ -1669,5 +1669,93 @@ fn delete_strategy_pair_uses_shared_cleanup_and_propagates_errors() {
     assert!(
         !prod.contains("let _ = crate::strategy::pairs::disable_all_pairs_db_only"),
         "commands/strategy.rs must propagate disable_all_pairs_db_only errors"
+    );
+}
+
+/// Gate 18: `rotation/exec.rs::run_close` must check live health and reconcile real funding payments.
+#[test]
+fn run_close_checks_live_health_and_reconciles_funding() {
+    use std::fs;
+    use std::path::Path;
+
+    let raw = fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("src/strategy/rotation/exec.rs"),
+    )
+    .expect("read strategy/rotation/exec.rs");
+    let prod = raw.split("\n#[cfg(test)]\nmod tests").next().unwrap_or(&raw);
+    assert!(
+        prod.contains("fn observe_legs_with_health("),
+        "exec.rs must define observe_legs_with_health"
+    );
+    assert!(
+        prod.contains("async fn finalize_rotation_cycle_accounting("),
+        "exec.rs must define shared finalize_rotation_cycle_accounting"
+    );
+    let rc_start = prod.find("async fn run_close(").expect("run_close");
+    let rc_rest = &prod[rc_start..];
+    let rc_end = rc_rest[1..].find("
+async fn ").map(|i| i + 1).unwrap_or(rc_rest.len());
+    let rc_body = &rc_rest[..rc_end];
+    assert!(
+        rc_body.contains("observe_legs_with_health(") && rc_body.contains("both_live_healthy"),
+        "run_close must gate skipping REST on observe_legs_with_health"
+    );
+    assert!(
+        rc_body.contains("finalize_rotation_cycle_accounting("),
+        "run_close must finalize via finalize_rotation_cycle_accounting"
+    );
+}
+
+/// Gate 19: `commands/strategy.rs` rotation analysis IPCs must pass live `streams` and `pin_symbol`.
+#[test]
+fn commands_rotation_analysis_passes_streams_and_pin() {
+    use std::fs;
+    use std::path::Path;
+
+    let raw = fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("src/commands/strategy.rs"),
+    )
+    .expect("read commands/strategy.rs");
+    let prod = raw.split("#[cfg(test)]").next().unwrap_or(&raw);
+    assert!(
+        !prod.contains("crate::strategy::rotation::analyze_rotation_signals("),
+        "commands/strategy.rs must call analyze_rotation_signals_with_pin instead of stripping pin_symbol"
+    );
+    let with_pin_calls = prod.matches("analyze_rotation_signals_with_pin(").count();
+    assert!(
+        with_pin_calls >= 2,
+        "commands/strategy.rs must call analyze_rotation_signals_with_pin in both rotation and pair IPCs (found {with_pin_calls})"
+    );
+    assert!(
+        prod.matches("streams: Some(&state.streams)").count() >= 2,
+        "commands/strategy.rs must pass streams: Some(&state.streams) in both rotation analysis IPCs"
+    );
+}
+
+/// Gate 20: `select_idle_candidates_for_timing` must compare pure 60/40 utility, never tiered `rank_score`.
+#[test]
+fn idle_timing_pool_never_scales_tiered_rank_score() {
+    use std::fs;
+    use std::path::Path;
+
+    let raw = fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("src/strategy/rotation/exec.rs"),
+    )
+    .expect("read strategy/rotation/exec.rs");
+    let prod = raw.split("\n#[cfg(test)]\nmod tests").next().unwrap_or(&raw);
+    let start = prod
+        .find("fn select_idle_candidates_for_timing")
+        .expect("select_idle_candidates_for_timing");
+    let rest = &prod[start..];
+    let end = rest[1..].find("
+fn ").map(|i| i + 1).unwrap_or(rest.len());
+    let body = &rest[..end];
+    assert!(
+        body.contains("idle_utility_score("),
+        "select_idle_candidates_for_timing must use pure idle_utility_score"
+    );
+    assert!(
+        !body.contains("row.rank_score"),
+        "select_idle_candidates_for_timing must never scale tiered row.rank_score"
     );
 }

@@ -2040,6 +2040,75 @@ fn bench_phase3_improvements() {
             l_mean / n_mean.max(1e-9),
         );
     }
+
+    // 8) basis_midline_ring_48h_o1_vs_legacy_two_pass (20,000 samples, N=1,000 push+stats)
+    {
+        use std::collections::VecDeque;
+        use deun_lib::strategy::rotation::timing::BasisMidlineRing;
+
+        let mut ring = BasisMidlineRing::new(48.0);
+        let mut legacy_q: VecDeque<(i64, f64)> = VecDeque::with_capacity(20_500);
+        let base_ts = 1_700_000_000_000i64;
+        for i in 0..20_000i64 {
+            let ts = base_ts + i * 1_000;
+            let v = ((i % 97) as f64 - 48.0) * 0.25;
+            ring.push(ts, v);
+            legacy_q.push_back((ts, v));
+        }
+        let n_b = 1_000usize;
+        let win_ms = 48 * 3_600_000i64;
+        let mut legacy_us = Vec::with_capacity(n_b);
+        for i in 0..n_b {
+            let ts = base_ts + (20_000 + i as i64) * 1_000;
+            let v = (i as f64 * 0.13).sin() * 5.0;
+            let t0 = Instant::now();
+            legacy_q.push_back((ts, v));
+            let cutoff = ts - win_ms;
+            while let Some(&(ft, _)) = legacy_q.front() {
+                if ft < cutoff {
+                    legacy_q.pop_front();
+                } else {
+                    break;
+                }
+            }
+            let smooth_cutoff = ts - 60_000;
+            let mut all_sum = 0.0;
+            let mut smooth_sum = 0.0;
+            let mut smooth_n = 0usize;
+            for &(sts, sv) in &legacy_q {
+                all_sum += sv;
+                if sts >= smooth_cutoff {
+                    smooth_sum += sv;
+                    smooth_n += 1;
+                }
+            }
+            let mean = all_sum / legacy_q.len() as f64;
+            let var = legacy_q.iter().map(|&(_, sv)| (sv - mean).powi(2)).sum::<f64>()
+                / legacy_q.len() as f64;
+            std::hint::black_box((mean, smooth_sum / smooth_n.max(1) as f64, var.sqrt()));
+            legacy_us.push(t0.elapsed().as_nanos() as f64 / 1_000.0);
+        }
+        let mut new_us = Vec::with_capacity(n_b);
+        for i in 0..n_b {
+            let ts = base_ts + (20_000 + i as i64) * 1_000;
+            let v = (i as f64 * 0.13).sin() * 5.0;
+            let t0 = Instant::now();
+            ring.push(ts, v);
+            let st = ring.stats(ts);
+            std::hint::black_box(st);
+            new_us.push(t0.elapsed().as_nanos() as f64 / 1_000.0);
+        }
+        let l_mean = legacy_us.iter().sum::<f64>() / n_b as f64;
+        let n_mean = new_us.iter().sum::<f64>() / n_b as f64;
+        println!(
+            "BENCH basis_midline_ring_48h_o1_vs_legacy_two_pass (20k samples, N={n_b}): legacy mean={l_mean:.3}us p50={:.3}us p95={:.3}us | new mean={n_mean:.3}us p50={:.3}us p95={:.3}us | speedup={:.2}x",
+            pct(&mut legacy_us, 0.50),
+            pct(&mut legacy_us, 0.95),
+            pct(&mut new_us, 0.50),
+            pct(&mut new_us, 0.95),
+            l_mean / n_mean.max(1e-9),
+        );
+    }
 }
 
 // ============================================================================
@@ -2600,5 +2669,238 @@ fn e2e_disabled_native_symbol_protection_and_external_flat_cleanup() {
     let after_rot = load_rotation_state(&deps.db, "dis-rot");
     assert_eq!(after_rot.phase, RotationPhase::Idle);
     assert!(after_rot.active_symbol.is_none());
+    let _ = std::fs::remove_dir_all(&paths.root);
+}
+
+#[tokio::test]
+async fn e2e_run_close_degraded_ws_forces_rest_and_reconciles_funding_ledger() {
+    use deun_lib::strategy::arbiter::{verify_confirmed_flat, FlatCheckInput};
+    use deun_lib::strategy::rotation::state_machine::{RotationPhase, RotationState};
+    use deun_lib::strategy::rotation::store::{load_rotation_state, save_rotation_state};
+    use deun_lib::strategy::runtime::reconcile_disabled_lease_holders;
+
+    let (paths, deps) = mk_e2e_runner("e2e-run-close-degraded");
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    {
+        let lm = deps.exec.sync.live_map();
+        let mut g = lm.write().unwrap();
+        for (acc, exch) in [("acc-a", "hyperliquid"), ("acc-b", "arcus")] {
+            g.insert(
+                acc.to_string(),
+                deun_lib::core::types::AccountLive {
+                    account_id: acc.into(),
+                    adapter_id: exch.into(),
+                    wallet_key: None,
+                    status: "connected".into(),
+                    latency_ms: Some(10),
+                    equity_usd: 1000.0,
+                    available_usd: Some(1000.0),
+                    pnl_usd: Some(0.0),
+                    currency: "USDC".into(),
+                    positions: Vec::new(),
+                    error: None,
+                    source: "ws".into(),
+                    degraded: false,
+                    ts: now,
+                },
+            );
+        }
+    }
+    let mut rot = mk_e2e_strategy("rot-deg", "rotation", Some("pair-deg"), "BTC", 5.0);
+    rot.enabled = false;
+    rot.active_symbol = Some("BTC".into());
+    let rot_st = RotationState {
+        phase: RotationPhase::Holding,
+        active_symbol: Some("BTC".into()),
+        leg_a_symbol: Some("BTC".into()),
+        leg_b_symbol: Some("BTC-USD".into()),
+        accrued_funding_usd: 2.35,
+        ..Default::default()
+    };
+    save_rotation_state(&deps.db, "rot-deg", &rot_st, false, now).unwrap();
+    deps.pair_leases
+        .hydrate_if_vacant("acc-a", "acc-b", "rot-deg", "rotation", "BTC");
+
+    // Degraded Leg A with empty positions MUST fail-closed (never confirm flat or release lease).
+    {
+        let lm = deps.exec.sync.live_map();
+        let mut g = lm.write().unwrap();
+        g.get_mut("acc-a").unwrap().degraded = true;
+    }
+    let la = deps.exec.sync.get_live("acc-a");
+    let lb = deps.exec.sync.get_live("acc-b");
+    let proof = verify_confirmed_flat(FlatCheckInput {
+        acc_a: "acc-a",
+        acc_b: "acc-b",
+        strategy_id: "rot-deg",
+        sym_a: "BTC",
+        sym_b: "BTC-USD",
+        live_a: la.as_ref(),
+        live_b: lb.as_ref(),
+        step_a: 0.001,
+        step_b: 0.001,
+        has_inflight_order: false,
+        has_unresolved_for_origin: false,
+    });
+    assert!(proof.is_none(), "degraded WS must never produce ConfirmedFlatProof");
+    reconcile_disabled_lease_holders(&deps, std::slice::from_ref(&rot));
+    assert!(
+        deps.pair_leases.get("acc-a", "acc-b").is_some(),
+        "degraded WS must keep lease locked"
+    );
+
+    // Once both legs recover healthy & flat, disabled reconcile clears lease AND resets cycle fields (P2-7④).
+    {
+        let lm = deps.exec.sync.live_map();
+        let mut g = lm.write().unwrap();
+        g.get_mut("acc-a").unwrap().degraded = false;
+    }
+    reconcile_disabled_lease_holders(&deps, std::slice::from_ref(&rot));
+    assert!(deps.pair_leases.get("acc-a", "acc-b").is_none());
+    let after = load_rotation_state(&deps.db, "rot-deg");
+    assert_eq!(after.phase, RotationPhase::Idle);
+    assert_eq!(after.accrued_funding_usd, 0.0);
+    let _ = std::fs::remove_dir_all(&paths.root);
+}
+
+#[tokio::test]
+async fn e2e_idle_master_off_never_accumulates_timing_timeout() {
+    use deun_lib::strategy::rotation::exec::tick_rotation_strategy;
+    use deun_lib::strategy::rotation::state_machine::RotationPhase;
+    use deun_lib::strategy::rotation::store::load_rotation_state;
+
+    let (paths, deps) = mk_e2e_runner("e2e-idle-master-off");
+    let rot = mk_e2e_strategy("rot-off", "rotation", Some("pair-off"), "", 5.0);
+
+    // Tick while master_on = false: must stay Idle with wait_started_ms = None.
+    tick_rotation_strategy(&deps, &deps.rotation_cache, &rot, false).await;
+    let st_off = load_rotation_state(&deps.db, "rot-off");
+    assert_eq!(st_off.phase, RotationPhase::Idle);
+    assert!(
+        st_off.wait_started_ms.is_none(),
+        "master_on=false must never start or retain wait_started_ms"
+    );
+
+    // Flip master_on = true on next tick: must still never jump into Opening via stale timeout.
+    tick_rotation_strategy(&deps, &deps.rotation_cache, &rot, true).await;
+    let st_on = load_rotation_state(&deps.db, "rot-off");
+    assert_eq!(st_on.phase, RotationPhase::Idle);
+    let _ = std::fs::remove_dir_all(&paths.root);
+}
+
+#[test]
+fn e2e_analyze_pair_signals_shares_stream_freshness_and_pins_held_symbol() {
+    use deun_lib::bus::AppEvent;
+    use deun_lib::core::types::{OrderBook, PriceLevel};
+    use deun_lib::core::market::MarketInfo;
+    use deun_lib::strategy::rotation::signal::{
+        analyze_rotation_signals_with_pin, RotationSignalCtx,
+    };
+    use deun_lib::strategy::rotation::RotationParams;
+
+    let (paths, deps) = mk_e2e_runner("e2e-pin-stream");
+    let now = 1_700_000_000_000i64;
+    let mut insts_a = Vec::new();
+    let mut insts_b = Vec::new();
+    for i in 0..8 {
+        let sym = if i == 7 { "PINNED".to_string() } else { format!("SYM{i}") };
+        let rate_b = if i == 7 { 0.0001 } else { 0.0010 + i as f64 * 0.0001 };
+        insts_a.push(MarketInfo {
+            exchange_id: "hyperliquid".into(),
+            symbol: sym.clone(),
+            base_symbol: sym.clone(),
+            market_id: None,
+            settlement_currency: "USDC".into(),
+            max_leverage: Some(10.0),
+            tick_size: Some(0.01),
+            step_size: Some(0.001),
+            min_notional: Some(5.0),
+            bid_px: None,
+            ask_px: None,
+            mid_px: Some(100.0),
+            mark_px: Some(100.0),
+            index_px: Some(100.0),
+            funding_rate_raw: Some(0.0),
+            funding_interval_hours: Some(1.0),
+            funding_1h: Some(0.0),
+            funding_apr: Some(0.0),
+            next_funding_time: Some(now + 1_800_000),
+            volume_24h_usd: Some(50_000_000.0),
+            open_interest_usd: Some(10_000_000.0),
+            change_24h: None,
+            quote_at: Some(now),
+            updated_at: now,
+            maintenance_margin_fraction: None,
+            next_funding_rate: None,
+        });
+        insts_b.push(MarketInfo {
+            exchange_id: "arcus".into(),
+            symbol: format!("{sym}-USD"),
+            base_symbol: sym.clone(),
+            market_id: None,
+            settlement_currency: "USDC".into(),
+            max_leverage: Some(10.0),
+            tick_size: Some(0.01),
+            step_size: Some(0.001),
+            min_notional: Some(5.0),
+            bid_px: None,
+            ask_px: None,
+            mid_px: Some(100.0),
+            mark_px: Some(100.0),
+            index_px: Some(100.0),
+            funding_rate_raw: Some(rate_b),
+            funding_interval_hours: Some(1.0),
+            funding_1h: Some(rate_b),
+            funding_apr: Some(rate_b * 876_000.0),
+            next_funding_time: Some(now + 1_800_000),
+            volume_24h_usd: Some(50_000_000.0),
+            open_interest_usd: Some(10_000_000.0),
+            change_24h: None,
+            quote_at: Some(now),
+            updated_at: now,
+            maintenance_margin_fraction: None,
+            next_funding_rate: None,
+        });
+        deps.exec.bus.publish(AppEvent::Book(OrderBook {
+            adapter_id: "hyperliquid".into(),
+            symbol: sym.clone(),
+            bids: vec![PriceLevel(99.99, 1_000.0)],
+            asks: vec![PriceLevel(100.01, 1_000.0)],
+            ts: now,
+        }));
+        deps.exec.bus.publish(AppEvent::Book(OrderBook {
+            adapter_id: "arcus".into(),
+            symbol: format!("{sym}-USD"),
+            bids: vec![PriceLevel(99.99, 1_000.0)],
+            asks: vec![PriceLevel(100.01, 1_000.0)],
+            ts: now,
+        }));
+    }
+    deps.exec.catalog.store("hyperliquid", insts_a);
+    deps.exec.catalog.store("arcus", insts_b);
+
+    let params = RotationParams {
+        auto_pool_size: 3,
+        ..Default::default()
+    };
+    let rep = analyze_rotation_signals_with_pin(&RotationSignalCtx {
+        catalog: &deps.exec.catalog,
+        bus: &deps.exec.bus,
+        streams: Some(&deps.exec.streams),
+        exchange_a: "hyperliquid",
+        exchange_b: "arcus",
+        params: &params,
+        fees_a: Some((0.0004, 0.0001)),
+        fees_b: Some((0.0004, 0.0001)),
+        now_ms: now,
+        pin_symbol: Some("PINNED"),
+    });
+    assert!(
+        rep.rows.iter().any(|r| r.symbol == "PINNED"),
+        "held symbol outside auto_pool_size=3 must remain pinned in report"
+    );
     let _ = std::fs::remove_dir_all(&paths.root);
 }

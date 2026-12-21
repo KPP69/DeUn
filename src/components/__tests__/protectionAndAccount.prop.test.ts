@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import fc from "fast-check";
 import { isCancelConfirmed, isProtectOrderAccepted, matchLivePosition, nonAtomicTpslEntries, parseQty, selectReplaceableProtectionOrders } from "../trading/ProtectionModal";
 import { classifyCloseOutcome } from "../trading/CloseConfirm";
-import { fmtFixed, fmtPct1, fmtPrec } from "../strategy/rotation/RotationSignalView";
+import { fmtFixed, fmtNum1, fmtSig } from "../../lib/format";
 import {
   bookFresh,
   protectionFor,
@@ -445,16 +445,15 @@ describe("AccountModal pure helpers & secret isolation property tests", () => {
     ).toBe("ok");
   });
 
-  it("RotationSignalView fmtFixed / fmtPct1 / fmtPrec never throw on null, NaN, or Infinity", () => {
+  it("lib/format fmtFixed / fmtNum1 / fmtSig never throw on null, NaN, or Infinity", () => {
     for (const bad of [null, undefined, Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY]) {
       expect(fmtFixed(bad, 2, "%")).toBe("—");
-      expect(fmtPct1(bad)).toBe("—");
-      expect(fmtPrec(bad, 4)).toBe("—");
+      expect(fmtNum1(bad)).toBe("—");
+      expect(fmtSig(bad, 4)).toBe("—");
     }
     expect(fmtFixed(12.345, 2, "%")).toBe("12.35%");
-    expect(fmtFixed(3.5, 2, "%", "±")).toBe("±3.50%");
-    expect(fmtPct1(12.34)).toBe("12.3%");
-    expect(fmtPrec(0.012345, 4)).toBe("0.01235");
+    expect(fmtNum1(12.34)).toBe("12.3");
+    expect(fmtSig(0.012345, 4)).toBe("0.01235");
   });
 });
 

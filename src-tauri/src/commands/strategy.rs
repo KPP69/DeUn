@@ -981,18 +981,18 @@ pub async fn analyze_rotation_signals(
             &state.db,
             &inst.leg_b.account_id,
         );
-        Ok(crate::strategy::rotation::analyze_rotation_signals(
+        Ok(crate::strategy::rotation::signal::analyze_rotation_signals_with_pin(
             &crate::strategy::rotation::signal::RotationSignalCtx {
                 catalog: &state.catalog,
                 bus: &state.bus,
-                streams: None,
+                streams: Some(&state.streams),
                 exchange_a: &inst.leg_a.exchange_id,
                 exchange_b: &inst.leg_b.exchange_id,
                 params: &params,
                 fees_a,
                 fees_b,
                 now_ms: crate::core::util::now_ms(),
-                pin_symbol: None,
+                pin_symbol: inst.active_symbol.as_deref(),
             },
         ))
     })
@@ -1357,18 +1357,23 @@ pub async fn analyze_pair_signals(
                     &state.db,
                     &inst.leg_b.account_id,
                 );
-                let report = crate::strategy::rotation::analyze_rotation_signals(
+                let pin_sym = lease
+                    .as_ref()
+                    .filter(|l| l.owner_strategy_id == inst.id)
+                    .map(|l| l.symbol.as_str())
+                    .or(inst.active_symbol.as_deref());
+                let report = crate::strategy::rotation::signal::analyze_rotation_signals_with_pin(
                     &crate::strategy::rotation::signal::RotationSignalCtx {
                         catalog: &state.catalog,
                         bus: &state.bus,
-                        streams: None,
+                        streams: Some(&state.streams),
                         exchange_a: &inst.leg_a.exchange_id,
                         exchange_b: &inst.leg_b.exchange_id,
                         params: &params,
                         fees_a,
                         fees_b,
                         now_ms: crate::core::util::now_ms(),
-                        pin_symbol: None,
+                        pin_symbol: pin_sym,
                     },
                 );
                 let cands = crate::strategy::arbiter::adapt_rotation_candidates(
