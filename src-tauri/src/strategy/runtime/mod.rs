@@ -2151,11 +2151,13 @@ fn resolve_native_leg_symbol_fail_closed(
     }
     let cfg = configured.trim();
     if !cfg.is_empty() {
-        let matches_base = base_sym.is_none_or(|base| {
-            catalog.list_exchange(exchange_id).into_iter().any(|m| {
-                m.symbol.eq_ignore_ascii_case(cfg) && m.base_symbol.eq_ignore_ascii_case(base)
-            })
-        });
+        let exchange_markets = catalog.list_exchange(exchange_id);
+        let matches_base = exchange_markets.is_empty()
+            || base_sym.is_none_or(|base| {
+                exchange_markets.iter().any(|m| {
+                    m.symbol.eq_ignore_ascii_case(cfg) && m.base_symbol.eq_ignore_ascii_case(base)
+                })
+            });
         if matches_base {
             return Ok(cfg.to_string());
         }
@@ -2759,6 +2761,18 @@ mod cache_tests {
             "A 腿",
         );
         assert!(err.is_err(), "unresolvable symbol must fail closed");
+
+        // Cold-start empty catalog with non-empty configured symbol -> trust configured symbol.
+        let cold_cfg = resolve_native_leg_symbol_fail_closed(
+            &empty_catalog,
+            "venue-x",
+            None,
+            "BTC-USD",
+            Some("BTC"),
+            "A 腿",
+        )
+        .expect("configured symbol allowed on empty cold-start catalog");
+        assert_eq!(cold_cfg, "BTC-USD");
 
         // Persisted native symbol always wins.
         let persisted = resolve_native_leg_symbol_fail_closed(

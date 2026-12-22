@@ -2528,6 +2528,13 @@ fn inv22_hl_sign_l1_action_cached_eip712_deterministic() {
     ]);
     let nonce = 1_700_000_000_000u64;
 
+    let is_nonzero_hex32 = |s: &str| {
+        s.starts_with("0x")
+            && s.len() == 66
+            && s[2..].bytes().any(|b| b != b'0')
+            && s[2..].bytes().all(|b| b.is_ascii_hexdigit())
+    };
+
     let first = sign_l1_action(&secret, &action, nonce).expect("first signature");
     for _ in 0..8 {
         let again = sign_l1_action(&secret, &action, nonce).expect("repeated signature");
@@ -2542,5 +2549,234 @@ fn inv22_hl_sign_l1_action_cached_eip712_deterministic() {
         first.s,
         "0x78c359113c7f8ce401cfaeba766be53bf7239481b9bd74a0f0dcc917a9118e97"
     );
+
+    // Varied nonces and action payloads must remain deterministic with valid (r, s, v).
+    let varied_cases = [
+        (1_700_000_000_001u64, "90001", "0.02", true),
+        (1_700_000_001_234u64, "88500.5", "0.15", false),
+        (1_750_123_456_789u64, "102345", "1.0", true),
+    ];
+    let mut seen_rs = std::collections::HashSet::new();
+    for (n, price, size, is_buy) in varied_cases {
+        let varied_action = Mp::Map(vec![
+            ("type", Mp::Str("order")),
+            (
+                "orders",
+                Mp::Array(vec![Mp::Map(vec![
+                    ("a", Mp::UInt(0)),
+                    ("b", Mp::Bool(is_buy)),
+                    ("p", Mp::Str(price)),
+                    ("s", Mp::Str(size)),
+                    ("r", Mp::Bool(!is_buy)),
+                    (
+                        "t",
+                        Mp::Map(vec![("limit", Mp::Map(vec![("tif", Mp::Str("Gtc"))]))]),
+                    ),
+                    ("c", Mp::Str("0x1234567890abcdef1234567890abcdef")),
+                ])]),
+            ),
+            ("grouping", Mp::Str("na")),
+        ]);
+        let sig_a = sign_l1_action(&secret, &varied_action, n).expect("varied sig a");
+        let sig_b = sign_l1_action(&secret, &varied_action, n).expect("varied sig b");
+        assert_eq!(sig_a, sig_b, "signature must be deterministic for nonce {n}");
+        assert!(sig_a.v == 27 || sig_a.v == 28, "invalid v={}", sig_a.v);
+        assert!(is_nonzero_hex32(&sig_a.r), "invalid r={}", sig_a.r);
+        assert!(is_nonzero_hex32(&sig_a.s), "invalid s={}", sig_a.s);
+        assert!(
+            seen_rs.insert((sig_a.r.clone(), sig_a.s.clone())),
+            "distinct actions/nonces must not collide"
+        );
+    }
+}
+
+/// INV-23: `PendingLeaseGuard` retains a newly acquired pair lease only when `.commit()` is
+/// called; dropping an uncommitted guard releases the lease, while an existing owner's lease is
+/// preserved across an uncommitted guard drop.
+/// Note: `strategy::spread::engine::should_commit_pending_lease` is a private `fn`, so this test
+/// verifies the public RAII contract via `PairLeaseManager::try_acquire_pending` +
+/// `PendingLeaseGuard`.
+#[test]
+fn inv23_pending_lease_guard_commits_only_when_committed() {
+    use deun_lib::strategy::arbiter::{LeaseAcquireRequest, PairLeaseManager};
+
+    let mgr = PairLeaseManager::new();
+    let req = |strategy_id: &'static str| LeaseAcquireRequest {
+        acc_a: "acc_a",
+        acc_b: "acc_b",
+        strategy_id,
+        kind: "spread",
+        symbol: "BTC",
+        master_enabled: true,
+        record_only: false,
+    };
+
+    // 1) Clean drop without commit releases a newly acquired lease.
+    {
+        let guard = mgr.try_acquire_pending(req("s1")).expect("acquire s1");
+        assert!(!guard.is_committed());
+        assert!(mgr.get("acc_a", "acc_b").is_some());
+    }
+    assert!(
+        mgr.get("acc_a", "acc_b").is_none(),
+        "uncommitted drop must release newly acquired lease"
+    );
+
+    // 2) Commit retains the lease after guard drop.
+    {
+        let mut guard = mgr.try_acquire_pending(req("s1")).expect("re-acquire s1");
+        guard.commit();
+        assert!(guard.is_committed());
+    }
+    let active = mgr.get("acc_a", "acc_b").expect("committed lease retained");
+    assert_eq!(active.owner_strategy_id, "s1");
+
+    // 3) Re-acquiring as existing owner and dropping uncommitted must preserve the lease.
+    {
+        let guard = mgr
+            .try_acquire_pending(req("s1"))
+            .expect("existing owner re-acquire");
+        assert!(!guard.is_committed());
+    }
+    let still_active = mgr
+        .get("acc_a", "acc_b")
+        .expect("existing owner lease preserved on uncommitted drop");
+    assert_eq!(still_active.owner_strategy_id, "s1");
+
+    // 4) Sibling strategy is rejected while s1 holds the lease.
+    assert!(
+        mgr.try_acquire_pending(req("s2")).is_err(),
+        "sibling strategy must not steal active lease"
+    );
+}
+
+/// INV-24: Flash-0 stickiness holds the first transient empty REST poll when prior positions are
+/// non-empty (`streak` 0 -> 1), clears on the second consecutive empty poll (`streak` 1 -> 2),
+/// and resets `streak` to 0 on any non-empty poll, `live_is_empty`, or `force`.
+/// Note: `venues::common::apply_flash0_stickiness` is `pub(crate)`, so this mirrors its exact
+/// logic (same pattern as `kani_proofs` above).
+#[test]
+fn inv24_flash0_stickiness_holds_first_empty_and_clears_on_second() {
+    use proptest::prelude::*;
+    use proptest::test_runner::TestRunner;
+    fn mirror_apply_flash0_stickiness<T: Clone>(
+        prev: &[T],
+        next: &mut Vec<T>,
+        empty_streak: &mut u8,
+        live_is_empty: bool,
+        force: bool,
+    ) -> bool {
+        if force || !next.is_empty() || live_is_empty {
+            *empty_streak = 0;
+            false
+        } else if !prev.is_empty() {
+            *empty_streak = empty_streak.saturating_add(1);
+            if *empty_streak < 2 {
+                next.extend_from_slice(prev);
+                true
+            } else {
+                false
+            }
+        } else {
+            *empty_streak = 0;
+            false
+        }
+    }
+
+    let mut runner = TestRunner::default();
+    runner
+        .run(
+            &(
+                prop::collection::vec(1i32..1000, 1..5),
+                prop::collection::vec(1i32..1000, 1..5),
+                any::<bool>(),
+            ),
+            |(prev, non_empty_next, live_is_empty)| {
+                let mut streak = 0u8;
+
+                // First transient empty poll with non-empty prior holds sticky.
+                let mut next1 = Vec::new();
+                let held1 =
+                    mirror_apply_flash0_stickiness(&prev, &mut next1, &mut streak, false, false);
+                prop_assert!(held1);
+                prop_assert_eq!(streak, 1);
+                prop_assert_eq!(next1, prev.clone());
+
+                // Second consecutive empty poll clears.
+                let mut next2 = Vec::new();
+                let held2 =
+                    mirror_apply_flash0_stickiness(&prev, &mut next2, &mut streak, false, false);
+                prop_assert!(!held2);
+                prop_assert_eq!(streak, 2);
+                prop_assert!(next2.is_empty());
+
+                // Any non-empty poll resets streak to 0.
+                let mut next3 = non_empty_next.clone();
+                let held3 = mirror_apply_flash0_stickiness(
+                    &prev,
+                    &mut next3,
+                    &mut streak,
+                    live_is_empty,
+                    false,
+                );
+                prop_assert!(!held3);
+                prop_assert_eq!(streak, 0);
+                prop_assert_eq!(next3, non_empty_next);
+
+                // Force or live_is_empty resets streak to 0 without sticking.
+                streak = 1;
+                let mut next4 = Vec::new();
+                let held4 =
+                    mirror_apply_flash0_stickiness(&prev, &mut next4, &mut streak, false, true);
+                prop_assert!(!held4);
+                prop_assert_eq!(streak, 0);
+                prop_assert!(next4.is_empty());
+
+                Ok(())
+            },
+        )
+        .expect("inv24 proptest");
+}
+
+/// INV-25: Both `is_flat` and `is_order_flat` fail closed (`false`) on any non-finite input
+/// (`NaN`, `+Inf`, `-Inf`).
+#[test]
+fn inv25_is_flat_and_is_order_flat_fail_closed_on_non_finite() {
+    use deun_lib::core::precision::{is_flat, is_order_flat};
+
+    let non_finite = [f64::NAN, f64::INFINITY, f64::NEG_INFINITY];
+    let finite_samples = [0.0, 1e-15, 0.001, -0.001, 1.0, -1.0];
+
+    for bad in non_finite {
+        for sample in finite_samples {
+            assert!(
+                !is_flat(bad, sample),
+                "is_flat({bad}, {sample}) must fail closed"
+            );
+            assert!(
+                !is_flat(sample, bad),
+                "is_flat({sample}, {bad}) must fail closed"
+            );
+            assert!(
+                !is_order_flat(bad, sample),
+                "is_order_flat({bad}, {sample}) must fail closed"
+            );
+            assert!(
+                !is_order_flat(sample, bad),
+                "is_order_flat({sample}, {bad}) must fail closed"
+            );
+        }
+        for bad2 in non_finite {
+            assert!(!is_flat(bad, bad2));
+            assert!(!is_order_flat(bad, bad2));
+        }
+    }
+
+    // Finite sanity checks.
+    assert!(is_flat(0.0, 0.01));
+    assert!(is_order_flat(0.0, 0.01));
+    assert!(!is_flat(0.006, 0.01));
+    assert!(is_order_flat(0.006, 0.01));
+    assert!(!is_order_flat(0.02, 0.01));
 }
 

@@ -1808,17 +1808,62 @@ fn wave0_wave1_regression_static_gates_hold() {
     let db_raw = fs::read_to_string(src.join("data_engine/mod.rs")).expect("read data_engine/mod.rs");
     let db_prod = db_raw.split("\n#[cfg(test)]\nmod tests").next().unwrap_or(&db_raw);
     assert!(
-        db_prod.contains("idx_trade_fills_cloid"),
-        "data_engine/mod.rs must define idx_trade_fills_cloid index"
+        db_prod.contains("CREATE INDEX IF NOT EXISTS idx_trade_fills_cloid ON trade_fills(client_order_id)"),
+        "data_engine/mod.rs must define exact CREATE INDEX IF NOT EXISTS idx_trade_fills_cloid ON trade_fills(client_order_id)"
     );
 
-    // 4) Arcus reduce_only exemption from 10% mark-price guard.
+    // 4) Arcus reduce_only exemption scoped to place_order_arcus function body.
     let arcus_raw =
         fs::read_to_string(src.join("venues/arcus/order.rs")).expect("read venues/arcus/order.rs");
     let arcus_prod = arcus_raw.split("\n#[cfg(test)]\nmod tests").next().unwrap_or(&arcus_raw);
+    let place_start = arcus_prod
+        .find("fn place_order_arcus(")
+        .expect("missing place_order_arcus in venues/arcus/order.rs");
+    let place_rest = &arcus_prod[place_start..];
+    let place_end = place_rest[1..]
+        .find("\n    fn ")
+        .or_else(|| place_rest[1..].find("\n    pub"))
+        .map(|i| i + 1)
+        .unwrap_or(place_rest.len());
+    let place_body = &place_rest[..place_end];
     assert!(
-        arcus_prod.contains("!req.reduce_only"),
-        "venues/arcus/order.rs must exempt req.reduce_only from the 10% mark-price rejection"
+        place_body.contains("!req.reduce_only"),
+        "place_order_arcus in venues/arcus/order.rs must exempt req.reduce_only from the 10% mark-price rejection"
     );
+
+    // 5) Forbid raw `o.origin ==` comparisons in production order/strategy code.
+    fn collect_prod_rs(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
+        if let Ok(entries) = fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    collect_prod_rs(&path, out);
+                } else if path.extension().and_then(|e| e.to_str()) == Some("rs") {
+                    let fname = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                    if fname == "tests.rs" || fname.ends_with("_tests.rs") || fname.ends_with("_props.rs") {
+                        continue;
+                    }
+                    out.push(path);
+                }
+            }
+        }
+    }
+
+    let mut origin_check_files = vec![
+        src.join("store/orders.rs"),
+        src.join("commands/strategy.rs"),
+    ];
+    collect_prod_rs(&src.join("strategy"), &mut origin_check_files);
+
+    for path in origin_check_files {
+        let raw = fs::read_to_string(&path)
+            .unwrap_or_else(|_| panic!("read {}", path.display()));
+        let prod = strip_test_code(&raw);
+        assert!(
+            !prod.contains("o.origin =="),
+            "{} must not use raw `o.origin ==` in production code (use origin_matches_prefix)",
+            path.display()
+        );
+    }
 }
 

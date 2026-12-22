@@ -876,28 +876,27 @@ impl OrderStore {
     /// Returns `true` when an order identified by `cloid` and/or `oid` is already
     /// tracked in this store under any `account_id` other than `my_account_id`.
     pub fn is_owned_by_other_account(&self, my_account_id: &str, cloid: &str, oid: &str) -> bool {
-        if !cloid.is_empty()
-            && crate::core::util::read_recover(&self.orders)
-                .get(cloid)
-                .is_some_and(|o| o.account_id != my_account_id)
-        {
-            return true;
-        }
-        if !oid.is_empty() {
-            if crate::core::util::read_recover(&self.orders)
-                .get(oid)
-                .is_some_and(|o| o.account_id != my_account_id)
+        if !cloid.is_empty() || !oid.is_empty() {
+            let orders = crate::core::util::read_recover(&self.orders);
+            if !cloid.is_empty()
+                && orders
+                    .get(cloid)
+                    .is_some_and(|o| o.account_id != my_account_id)
             {
                 return true;
             }
-            if crate::core::util::read_recover(&self.oid_owners)
+            if !oid.is_empty()
+                && orders
+                    .get(oid)
+                    .is_some_and(|o| o.account_id != my_account_id)
+            {
+                return true;
+            }
+        }
+        !oid.is_empty()
+            && crate::core::util::read_recover(&self.oid_owners)
                 .get(oid)
                 .is_some_and(|owners| owners.iter().any(|acc| acc != my_account_id))
-            {
-                return true;
-            }
-        }
-        false
     }
 
     /// B6: O(N) read-only check without cloning or sorting all orders.

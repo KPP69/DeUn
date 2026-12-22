@@ -180,7 +180,7 @@ impl ArcusAdapter {
             let st = self.ws_state.lock().unwrap_or_else(|e| e.into_inner());
             (st.is_healthy(), st.degraded)
         };
-        let (live, held_sticky) = {
+        let live = {
             let mut map = crate::core::util::write_recover(&self.live);
             if !self.running.load(Ordering::Acquire) {
                 return false;
@@ -203,22 +203,14 @@ impl ArcusAdapter {
                 .get(&self.account_id)
                 .map(|l| l.positions.is_empty())
                 .unwrap_or(false);
-            let held_sticky = {
-                let mut streak = self
-                    .empty_pos_streak
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                crate::venues::common::apply_flash0_stickiness(
-                    &prev_positions,
-                    &mut snap.positions,
-                    &mut streak,
-                    live_is_empty,
-                    force,
-                )
-            };
-            if held_sticky {
-                snap.pnl_usd = prev_pnl;
-            }
+            self.apply_flash0_and_schedule_repoll(
+                &prev_positions,
+                prev_pnl,
+                &mut snap.positions,
+                &mut snap.pnl_usd,
+                live_is_empty,
+                force,
+            );
             let live = crate::core::types::AccountLive {
                 account_id: self.account_id.clone(),
                 adapter_id: self.id.clone(),
@@ -238,7 +230,7 @@ impl ArcusAdapter {
             map.insert(self.account_id.clone(), live.clone());
             *self.snapshot.lock().unwrap_or_else(|e| e.into_inner()) = snap;
             *self.last_error.lock().unwrap_or_else(|e| e.into_inner()) = None;
-            (live, held_sticky)
+            live
         };
         crate::venues::common::record_rest_state(
             &self.rest_ok,
@@ -248,16 +240,6 @@ impl ArcusAdapter {
         );
         self.orders.note_snapshot(&self.account_id, started);
         self.bus.publish(crate::bus::AppEvent::AccountLive(live));
-        if held_sticky && tokio::runtime::Handle::try_current().is_ok() {
-            let wake = std::sync::Arc::clone(&self.wake);
-            let running = std::sync::Arc::clone(&self.running);
-            tokio::spawn(async move {
-                tokio::time::sleep(Duration::from_secs(1)).await;
-                if running.load(Ordering::Acquire) {
-                    wake.notify_one();
-                }
-            });
-        }
         true
     }
 

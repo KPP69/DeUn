@@ -210,7 +210,7 @@ export default function RotationSignalView({
                 <th className="py-2 px-2 font-medium w-[88px]">安全走廊</th>
                 <th className="py-2 px-2 font-medium w-[90px]">深度成本</th>
                 <th className="py-2 px-2 font-medium w-[92px]">回本时长</th>
-                <th className="py-2 pl-2 pr-3 font-medium w-[94px] text-right">状态</th>
+                <th className="py-2 pl-2 pr-3 font-medium w-[94px]">状态</th>
               </tr>
             </thead>
             <tbody>
@@ -304,7 +304,7 @@ export default function RotationSignalView({
                         >
                           {breakevenDisplay}
                         </td>
-                        <td className="py-2.5 pl-2 pr-3 whitespace-nowrap text-right">
+                        <td className="py-2.5 pl-2 pr-3 whitespace-nowrap">
                           <StatusBadge row={row} />
                         </td>
                       </tr>

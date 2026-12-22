@@ -1,7 +1,6 @@
 import { useMemo, useState } from "react";
 import { Badge, Button, SelectDropdown } from "../../ui";
 import { displaySymbol } from "../../../lib/symbol";
-import { api } from "../../../lib/tauri";
 import { DEFAULT_ROTATION_PARAMS } from "../../../lib/types";
 import type {
   AccountView,
@@ -111,22 +110,8 @@ export default function RotationStrategyEditor({
     if (res.warning) {
       setFormWarning(res.warning);
       useStrategyUiStore.setState({ initialRotationSnap: JSON.stringify(rotDraft) });
-      if (editTarget.kind === "create") {
-        void api
-          .listStrategies()
-          .then((list) => {
-            const match = list.find(
-              (x) =>
-                x.kind === "rotation" &&
-                (rotDraft.pairId == null || x.pairId === rotDraft.pairId) &&
-                x.legA.accountId === rotDraft.accA &&
-                x.legB.accountId === rotDraft.accB,
-            );
-            if (match) {
-              useStrategyUiStore.setState({ editingId: match.id });
-            }
-          })
-          .catch(() => {});
+      if (editTarget.kind === "create" && res.savedId) {
+        useStrategyUiStore.setState({ editingId: res.savedId });
       }
       return;
     }

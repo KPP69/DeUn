@@ -16,6 +16,8 @@ describe("useConsoleStore & filterConsoleLogs", () => {
   beforeEach(() => {
     useConsoleStore.setState({
       logs: [],
+      warnTotal: 0,
+      errorTotal: 0,
       filter: "all",
       showDebug: false,
       unreadErrorCount: 0,
@@ -177,5 +179,43 @@ describe("useConsoleStore & filterConsoleLogs", () => {
     expect(logs[0].message).toBe("newer-same-ms");
     expect(logs[1].message).toBe("older-same-ms");
     expect(logs[0].seq).toBeGreaterThan(logs[1].seq);
+  });
+
+  it("keeps warnTotal and errorTotal equal to warnCount and errorCount past MAX_CONSOLE_LOGS", () => {
+    const store = useConsoleStore.getState();
+    // Fill buffer with a mix of debug, info, warn, and error entries via addLog
+    for (let i = 0; i < MAX_CONSOLE_LOGS + 40; i++) {
+      const mod = i % 4;
+      const lvl: LogEntry["level"] =
+        mod === 0 ? "error" : mod === 1 ? "warn" : mod === 2 ? "info" : "debug";
+      store.addLog(entry(lvl, "策略", `log-${i}`, i + 1));
+    }
+    let state = useConsoleStore.getState();
+    expect(state.logs.length).toBe(MAX_CONSOLE_LOGS);
+    expect(state.warnTotal).toBe(warnCount(state.logs));
+    expect(state.errorTotal).toBe(errorCount(state.logs));
+
+    // Push past cap with only warn/error so non-debug entries are evicted
+    for (let i = 0; i < 60; i++) {
+      const lvl: LogEntry["level"] = i % 2 === 0 ? "warn" : "error";
+      store.addLog(entry(lvl, "委托", `evict-${i}`, 1000 + i));
+    }
+    state = useConsoleStore.getState();
+    expect(state.logs.length).toBe(MAX_CONSOLE_LOGS);
+    expect(state.warnTotal).toBe(warnCount(state.logs));
+    expect(state.errorTotal).toBe(errorCount(state.logs));
+
+    // Batch-add past cap via addLogs
+    const batch: LogEntry[] = [];
+    for (let i = 0; i < 120; i++) {
+      const mod = i % 3;
+      const lvl: LogEntry["level"] = mod === 0 ? "error" : mod === 1 ? "warn" : "info";
+      batch.push(entry(lvl, "账户", `batch-${i}`, 2000 + i));
+    }
+    store.addLogs(batch);
+    state = useConsoleStore.getState();
+    expect(state.logs.length).toBe(MAX_CONSOLE_LOGS);
+    expect(state.warnTotal).toBe(warnCount(state.logs));
+    expect(state.errorTotal).toBe(errorCount(state.logs));
   });
 });

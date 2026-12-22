@@ -176,7 +176,7 @@ export function useStrategies() {
       const res = await api.saveStrategy(input);
       notifyIfMasterOff(res.instance.pairId ?? form.pairId, form.enabled);
       pairList.refresh();
-      return { ok: true, warning: res.warning };
+      return { ok: true, warning: res.warning, savedId: res.instance.id };
     } catch (e) {
       toast.error(e instanceof Error ? e.message : String(e));
       return null;
@@ -198,7 +198,7 @@ export function useStrategies() {
       const res = await api.saveRotationStrategy(validated.input);
       notifyIfMasterOff(res.instance.pairId ?? form.pairId, form.enabled);
       pairList.refresh();
-      return { ok: true, warning: res.warning };
+      return { ok: true, warning: res.warning, savedId: res.instance.id };
     } catch (e) {
       toast.error(e instanceof Error ? e.message : String(e));
       return null;

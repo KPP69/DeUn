@@ -45,6 +45,7 @@ function trimMergedLogsPreservingBusiness<T extends LogEntry>(
   fresh: readonly T[],
   existing: readonly T[],
   max: number = MAX_CONSOLE_LOGS,
+  onEvict?: (entry: T) => void,
 ): T[] {
   const fLen = fresh.length;
   const eLen = existing.length;
@@ -82,6 +83,7 @@ function trimMergedLogsPreservingBusiness<T extends LogEntry>(
       const item = existing[i];
       if (item.level === "debug" && debugToDrop > 0) {
         debugToDrop--;
+        onEvict?.(item);
       } else {
         out[writeIdx--] = item;
       }
@@ -90,6 +92,7 @@ function trimMergedLogsPreservingBusiness<T extends LogEntry>(
       const item = fresh[i];
       if (item.level === "debug" && debugToDrop > 0) {
         debugToDrop--;
+        onEvict?.(item);
       } else {
         out[writeIdx--] = item;
       }
@@ -98,18 +101,26 @@ function trimMergedLogsPreservingBusiness<T extends LogEntry>(
     let otherToDrop = excess - totalDebug;
     for (let i = eLen - 1; i >= 0; i--) {
       const item = existing[i];
-      if (item.level === "debug") continue;
+      if (item.level === "debug") {
+        onEvict?.(item);
+        continue;
+      }
       if (otherToDrop > 0) {
         otherToDrop--;
+        onEvict?.(item);
       } else {
         out[writeIdx--] = item;
       }
     }
     for (let i = fLen - 1; i >= 0; i--) {
       const item = fresh[i];
-      if (item.level === "debug") continue;
+      if (item.level === "debug") {
+        onEvict?.(item);
+        continue;
+      }
       if (otherToDrop > 0) {
         otherToDrop--;
+        onEvict?.(item);
       } else {
         out[writeIdx--] = item;
       }
@@ -200,23 +211,20 @@ export const useConsoleStore = create<S>((set) => ({
         }
         if (!hasDebug) return s;
       }
+      let warnDelta = l.level === "warn" || l.level === "error" ? 1 : 0;
+      let errorDelta = l.level === "error" ? 1 : 0;
       const nextLogs = trimMergedLogsPreservingBusiness(
         [stampSeq(l)],
         s.logs,
         MAX_CONSOLE_LOGS,
+        (evicted) => {
+          if (evicted.level === "warn" || evicted.level === "error") warnDelta -= 1;
+          if (evicted.level === "error") errorDelta -= 1;
+        },
       );
       if (nextLogs === s.logs && nextUnread === s.unreadErrorCount) return s;
-      let nextWarnTotal = s.warnTotal;
-      let nextErrorTotal = s.errorTotal;
-      if (nextLogs !== s.logs) {
-        if (s.logs.length < MAX_CONSOLE_LOGS) {
-          if (l.level === "warn" || l.level === "error") nextWarnTotal += 1;
-          if (l.level === "error") nextErrorTotal += 1;
-        } else {
-          nextWarnTotal = warnCount(nextLogs);
-          nextErrorTotal = errorCount(nextLogs);
-        }
-      }
+      const nextWarnTotal = nextLogs !== s.logs ? s.warnTotal + warnDelta : s.warnTotal;
+      const nextErrorTotal = nextLogs !== s.logs ? s.errorTotal + errorDelta : s.errorTotal;
       return {
         logs: nextLogs,
         warnTotal: nextWarnTotal,
@@ -233,6 +241,8 @@ export const useConsoleStore = create<S>((set) => ({
         seen.add(`${l.ts}|${l.level}|${l.source}|${l.message}`);
       }
       const fresh: ConsoleLogItem[] = [];
+      let warnDelta = 0;
+      let errorDelta = 0;
       // Stamp from oldest to newest so same-ms newest-first snapshot batches
       // assign larger seq to newer items (ls[0]) and keep their order under b.seq - a.seq.
       for (let i = ls.length - 1; i >= 0; i--) {
@@ -241,17 +251,27 @@ export const useConsoleStore = create<S>((set) => ({
         if (!seen.has(key)) {
           seen.add(key);
           fresh.push(stampSeq(l));
+          if (l.level === "warn" || l.level === "error") warnDelta += 1;
+          if (l.level === "error") errorDelta += 1;
         }
       }
       if (fresh.length === 0) return s;
       const combined = [...fresh, ...s.logs].sort((a, b) =>
         b.ts !== a.ts ? b.ts - a.ts : b.seq - a.seq,
       );
-      const nextLogs = trimMergedLogsPreservingBusiness(combined, [], MAX_CONSOLE_LOGS);
+      const nextLogs = trimMergedLogsPreservingBusiness(
+        combined,
+        [],
+        MAX_CONSOLE_LOGS,
+        (evicted) => {
+          if (evicted.level === "warn" || evicted.level === "error") warnDelta -= 1;
+          if (evicted.level === "error") errorDelta -= 1;
+        },
+      );
       return {
         logs: nextLogs,
-        warnTotal: warnCount(nextLogs),
-        errorTotal: errorCount(nextLogs),
+        warnTotal: s.warnTotal + warnDelta,
+        errorTotal: s.errorTotal + errorDelta,
       };
     }),
   setFilter: (filter) => set((s) => (s.filter === filter ? s : { filter })),

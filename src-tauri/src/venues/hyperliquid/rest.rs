@@ -34,6 +34,9 @@ struct FetchedAccountState {
 /// `userAbstraction` cache TTL per wallet: account abstraction mode changes rarely.
 const USER_ABSTRACTION_TTL: Duration = Duration::from_secs(300);
 
+const GLOBAL_CACHE_PRUNE_THRESHOLD: usize = 64;
+const GLOBAL_CACHE_MAX_ENTRIES: usize = 256;
+
 static WALLET_SNAP_CACHE: OnceLock<Mutex<HashMap<String, CachedWalletState>>> = OnceLock::new();
 static USER_ABSTRACTION_CACHE: OnceLock<Mutex<HashMap<String, (Instant, bool)>>> = OnceLock::new();
 static WALLET_FETCH_LOCKS: OnceLock<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> =
@@ -47,6 +50,28 @@ fn user_abstraction_cache() -> &'static Mutex<HashMap<String, (Instant, bool)>> 
     USER_ABSTRACTION_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+fn prune_timed_cache<V>(
+    map: &mut HashMap<String, V>,
+    ttl: Duration,
+    fetched_at: impl Fn(&V) -> Instant,
+) {
+    if map.len() <= GLOBAL_CACHE_PRUNE_THRESHOLD {
+        return;
+    }
+    map.retain(|_, v| fetched_at(v).elapsed() < ttl);
+    if map.len() > GLOBAL_CACHE_MAX_ENTRIES {
+        let mut entries: Vec<(String, Instant)> = map
+            .iter()
+            .map(|(k, v)| (k.clone(), fetched_at(v)))
+            .collect();
+        entries.sort_by_key(|(_, t)| *t);
+        let drop_count = entries.len().saturating_sub(GLOBAL_CACHE_MAX_ENTRIES);
+        for (k, _) in entries.into_iter().take(drop_count) {
+            map.remove(&k);
+        }
+    }
+}
+
 /// Hyperliquid `userAbstraction` returns `"disabled"` for standard (non-unified)
 /// accounts, and strings such as `"unifiedAccount"` / `"portfolioMargin"` otherwise.
 /// Defaults to `true` when unknown/missing so unified accounts never double-count.
@@ -55,19 +80,23 @@ pub(crate) fn parse_is_unified_account(v: &Value) -> bool {
 }
 
 pub(crate) fn cached_is_unified_account(addr_lower: &str) -> bool {
-    user_abstraction_cache()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+    crate::core::util::lock_recover(user_abstraction_cache())
         .get(addr_lower)
         .map(|(_, unified)| *unified)
         .unwrap_or(true)
 }
 
+fn prune_idle_wallet_fetch_locks(map: &mut HashMap<String, Arc<tokio::sync::Mutex<()>>>) {
+    if map.len() > GLOBAL_CACHE_PRUNE_THRESHOLD {
+        map.retain(|_, lock| Arc::strong_count(lock) > 1);
+    }
+}
+
 fn wallet_fetch_lock(addr_lower: &str) -> Arc<tokio::sync::Mutex<()>> {
-    let mut map = WALLET_FETCH_LOCKS
-        .get_or_init(|| Mutex::new(HashMap::new()))
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+    let mut map = crate::core::util::lock_recover(
+        WALLET_FETCH_LOCKS.get_or_init(|| Mutex::new(HashMap::new())),
+    );
+    prune_idle_wallet_fetch_locks(&mut map);
     Arc::clone(
         map.entry(addr_lower.to_string())
             .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
@@ -532,10 +561,11 @@ impl HyperliquidAdapter {
             },
             _ => return cached_is_unified_account(&addr_key),
         };
-        user_abstraction_cache()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(addr_key, (Instant::now(), unified));
+        {
+            let mut cache = crate::core::util::lock_recover(user_abstraction_cache());
+            cache.insert(addr_key, (Instant::now(), unified));
+            prune_timed_cache(&mut cache, USER_ABSTRACTION_TTL, |(t, _)| *t);
+        }
         unified
     }
 
@@ -659,19 +689,18 @@ impl HyperliquidAdapter {
         // Never poison the shared wallet cache with a partial snapshot when the
         // `io` (Entropy) or `spot` leg failed to load.
         if io_ok.is_some() && spot_ok.is_some() {
-            wallet_snap_cache()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(
-                    addr_key,
-                    CachedWalletState {
-                        fetched_at: started,
-                        main: main_snap.clone(),
-                        io: io_ok.clone(),
-                        spot: spot_ok.clone(),
-                        merged: snap.clone(),
-                    },
-                );
+            let mut cache = crate::core::util::lock_recover(wallet_snap_cache());
+            cache.insert(
+                addr_key,
+                CachedWalletState {
+                    fetched_at: started,
+                    main: main_snap.clone(),
+                    io: io_ok.clone(),
+                    spot: spot_ok.clone(),
+                    merged: snap.clone(),
+                },
+            );
+            prune_timed_cache(&mut cache, WALLET_SNAP_CACHE_TTL, |s| s.fetched_at);
         }
         Ok(FetchedAccountState {
             merged: snap,
@@ -713,7 +742,7 @@ impl HyperliquidAdapter {
             .unwrap_or_else(|e| e.into_inner())
             .degraded;
         let mut snap = fetched.merged;
-        let (live, old_positions, check_drift, held_sticky) = {
+        let (live, old_positions, check_drift) = {
             let mut map = crate::core::util::write_recover(&self.live);
             if !self.running.load(Ordering::Acquire) {
                 return false;
@@ -741,20 +770,14 @@ impl HyperliquidAdapter {
                 .map(|ps| ps.is_empty())
                 .unwrap_or(false);
             let (check_drift, held_sticky) = {
-                let mut streak = self
-                    .empty_pos_streak
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                let held_sticky = crate::venues::common::apply_flash0_stickiness(
+                let held_sticky = self.apply_flash0_and_schedule_repoll(
                     &prev_positions,
+                    prev_pnl,
                     &mut snap.positions,
-                    &mut streak,
+                    &mut snap.pnl_usd,
                     live_is_empty,
                     force,
                 );
-                if held_sticky {
-                    snap.pnl_usd = prev_pnl;
-                }
                 (!self.reconcile.in_grace(&self.account_id), held_sticky)
             };
             let live = AccountLive {
@@ -804,7 +827,7 @@ impl HyperliquidAdapter {
             }
             *self.snapshot.lock().unwrap_or_else(|e| e.into_inner()) = snap.clone();
             *self.last_error.lock().unwrap_or_else(|e| e.into_inner()) = None;
-            (live, old_positions, check_drift, held_sticky)
+            (live, old_positions, check_drift)
         };
         crate::venues::common::record_rest_state(
             &self.rest_ok,
@@ -822,16 +845,6 @@ impl HyperliquidAdapter {
             }
         }
         self.bus.publish(AppEvent::AccountLive(live));
-        if held_sticky && tokio::runtime::Handle::try_current().is_ok() {
-            let wake = std::sync::Arc::clone(&self.wake);
-            let running = std::sync::Arc::clone(&self.running);
-            tokio::spawn(async move {
-                tokio::time::sleep(Duration::from_secs(1)).await;
-                if running.load(Ordering::Acquire) {
-                    wake.notify_one();
-                }
-            });
-        }
         true
     }
 
@@ -1579,6 +1592,59 @@ mod tests {
         assert_eq!(legs.spot_perp_margin_at_fetch, Some(4512.0));
         drop(legs);
         assert_eq!(adapter.snapshot.lock().unwrap().positions.len(), 2);
+    }
+
+    #[test]
+    fn prune_timed_cache_evicts_expired_and_caps_at_max() {
+        let mut map: HashMap<String, (Instant, bool)> = HashMap::new();
+        let now = Instant::now();
+        let expired = now.checked_sub(Duration::from_secs(600)).unwrap_or(now);
+        // Below threshold: no pruning runs.
+        for i in 0..10 {
+            map.insert(format!("small_{i}"), (expired, false));
+        }
+        prune_timed_cache(&mut map, Duration::from_secs(300), |(t, _)| *t);
+        assert_eq!(map.len(), 10);
+
+        // Above threshold: expired entries are removed while fresh ones survive.
+        map.clear();
+        for i in 0..60 {
+            map.insert(format!("expired_{i}"), (expired, false));
+        }
+        for i in 0..10 {
+            map.insert(format!("fresh_{i}"), (now, true));
+        }
+        prune_timed_cache(&mut map, Duration::from_secs(300), |(t, _)| *t);
+        assert_eq!(map.len(), 10);
+        assert!(map.keys().all(|k| k.starts_with("fresh_")));
+
+        // More fresh entries than GLOBAL_CACHE_MAX_ENTRIES: cap at 256, dropping oldest.
+        map.clear();
+        for i in 0..300 {
+            let t = now
+                .checked_sub(Duration::from_millis((300 - i) as u64))
+                .unwrap_or(now);
+            map.insert(format!("k_{i}"), (t, true));
+        }
+        prune_timed_cache(&mut map, Duration::from_secs(300), |(t, _)| *t);
+        assert_eq!(map.len(), GLOBAL_CACHE_MAX_ENTRIES);
+        assert!(map.contains_key("k_299"), "newest entry must be retained");
+        assert!(!map.contains_key("k_0"), "oldest entry must be evicted");
+    }
+
+    #[test]
+    fn prune_idle_wallet_fetch_locks_keeps_in_use_only() {
+        let mut map: HashMap<String, Arc<tokio::sync::Mutex<()>>> = HashMap::new();
+        for i in 0..70 {
+            map.insert(format!("idle_{i}"), Arc::new(tokio::sync::Mutex::new(())));
+        }
+        let active_lock = Arc::new(tokio::sync::Mutex::new(()));
+        map.insert("active".to_string(), Arc::clone(&active_lock));
+        assert!(map.len() > GLOBAL_CACHE_PRUNE_THRESHOLD);
+        prune_idle_wallet_fetch_locks(&mut map);
+        assert_eq!(map.len(), 1);
+        assert!(map.contains_key("active"));
+        assert_eq!(Arc::strong_count(&active_lock), 2);
     }
 }
 

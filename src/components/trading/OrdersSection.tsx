@@ -6,6 +6,7 @@ import { displaySymbol } from "../../lib/symbol";
 import { fmtPrice, fmtQty, fmtTimeSmart } from "../../lib/format";
 import type { AccountView, OrderInfo } from "../../lib/types";
 import { orderMapKey, originLabel, statusTone, STATUS_LABEL } from "../../hooks/useTradingData";
+import { useAsyncAction } from "../../hooks/useAsyncAction";
 
 export function AccountCell({
   accountId,
@@ -48,6 +49,9 @@ export default function OrdersSection({
   onCancel: (o: OrderInfo) => void;
 }) {
   const [pendingCancel, setPendingCancel] = useState<OrderInfo | null>(null);
+  const retryAction = useAsyncAction(async () => {
+    await Promise.resolve(onRetry());
+  });
 
   if (loading) {
     return <PageState loading loadingText="加载委托挂单…" />;
@@ -56,7 +60,7 @@ export default function OrdersSection({
     return (
       <PageState
         error={`委托加载失败：${error}`}
-        onRetry={onRetry}
+        onRetry={() => void retryAction.run()}
       />
     );
   }
@@ -66,7 +70,7 @@ export default function OrdersSection({
       {error && (
         <StalePollBanner
           error={error}
-          onRetry={onRetry}
+          onRetry={() => void retryAction.run()}
           prefix="委托刷新暂时失败（保留上次数据）："
         />
       )}

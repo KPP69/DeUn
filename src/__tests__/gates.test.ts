@@ -615,15 +615,35 @@ describe("Frontend repo-wide static & design gates", () => {
     }
   });
 
-  it("static_strategy_list_id_confirm_and_ds_tokens_gate: StrategyList resolves confirm targets by ID and uses no undefined legacy tokens", () => {
+  it("static_strategy_list_id_confirm_and_ds_tokens_gate: StrategyList resolves confirm targets by ID and no production file uses undefined legacy tokens", () => {
     const srcRoot: string = fileURLToPath(new URL("../", import.meta.url));
     const text: string = readFileSync(join(srcRoot, "components/strategy/StrategyList.tsx"), "utf8");
     expect(text).toContain("pendingDisablePairId");
     expect(text).toContain("pendingDeletePairId");
     expect(text).toContain("pendingDisableSubKey");
     expect(text).toContain("pendingDeleteSubKey");
-    expect(text).not.toContain("var(--amber");
-    expect(text).not.toContain("var(--r-md)");
+
+    const walk = (dir: string, out: string[] = []): string[] => {
+      for (const entry of readdirSync(dir, { withFileTypes: true })) {
+        if (entry.name === "__tests__") continue;
+        const full = join(dir, entry.name);
+        if (entry.isDirectory()) {
+          walk(full, out);
+        } else if (entry.name.endsWith(".ts") || entry.name.endsWith(".tsx")) {
+          out.push(full);
+        }
+      }
+      return out;
+    };
+
+    const hits: string[] = [];
+    for (const file of walk(srcRoot)) {
+      const content = readFileSync(file, "utf8");
+      if (content.includes("var(--amber") || content.includes("var(--r-md)")) {
+        hits.push(file);
+      }
+    }
+    expect(hits, `legacy CSS tokens (--amber / --r-md) forbidden in production src: ${hits.join(", ")}`).toEqual([]);
   });
 
   it("static_pair_signal_panel_table_fixed_gate: PairSignalPanel uses table-fixed and max-w-0 truncation for 1280px layout safety", () => {

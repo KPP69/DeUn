@@ -573,7 +573,7 @@ export type StrategyFormValues = {
  * warning (null when the save is clean), or null when the API call
  * itself failed. */
 export type SaveOutcome =
-  | { ok: true; warning: string | null }
+  | { ok: true; warning: string | null; savedId?: string }
   | { ok: false; errors: Record<string, string> }
   | null;
 

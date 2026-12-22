@@ -134,7 +134,7 @@ fn parse_order_books(v: &Value) -> Result<Vec<(String, u64)>, String> {
     Ok(out)
 }
 
-use crate::venues::common::{apply_flash0_stickiness, body_snippet};
+use crate::venues::common::body_snippet;
 
 impl LighterAdapter {
     pub(crate) fn publish_live(&self, _source: &str) {
@@ -354,7 +354,7 @@ impl LighterAdapter {
             let st = self.ws_state.lock().unwrap_or_else(|e| e.into_inner());
             (st.is_healthy(), st.degraded)
         };
-        let (live, held_sticky) = {
+        let live = {
             let mut map = crate::core::util::write_recover(&self.live);
             if !self.running.load(Ordering::Acquire) {
                 return false;
@@ -379,22 +379,14 @@ impl LighterAdapter {
                 .get(&self.account_id)
                 .map(|l| l.positions.is_empty())
                 .unwrap_or(false);
-            let held_sticky = {
-                let mut streak = self
-                    .empty_pos_streak
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                apply_flash0_stickiness(
-                    &prev_positions,
-                    &mut snap.positions,
-                    &mut streak,
-                    live_is_empty,
-                    force,
-                )
-            };
-            if held_sticky {
-                snap.pnl = prev_pnl;
-            }
+            let held_sticky = self.apply_flash0_and_schedule_repoll(
+                &prev_positions,
+                prev_pnl,
+                &mut snap.positions,
+                &mut snap.pnl,
+                live_is_empty,
+                force,
+            );
             let live = crate::core::types::AccountLive {
                 account_id: self.account_id.clone(),
                 adapter_id: self.id.clone(),
@@ -424,7 +416,7 @@ impl LighterAdapter {
             }
             // Acyclic lock order `live -> last_error` (matches `on_positions_frame` / `on_user_stats_frame`).
             *self.last_error.lock().unwrap_or_else(|e| e.into_inner()) = None;
-            (live, held_sticky)
+            live
         };
         crate::venues::common::record_rest_state(
             &self.rest_ok,
@@ -434,16 +426,6 @@ impl LighterAdapter {
         );
         self.orders.note_snapshot(&self.account_id, started);
         self.bus.publish(crate::bus::AppEvent::AccountLive(live));
-        if held_sticky && tokio::runtime::Handle::try_current().is_ok() {
-            let wake = std::sync::Arc::clone(&self.wake);
-            let running = std::sync::Arc::clone(&self.running);
-            tokio::spawn(async move {
-                tokio::time::sleep(Duration::from_secs(1)).await;
-                if running.load(Ordering::Acquire) {
-                    wake.notify_one();
-                }
-            });
-        }
         true
     }
 
@@ -1219,13 +1201,13 @@ mod tests {
         }];
         let mut streak = 0u8;
         let mut s1 = Vec::new();
-        apply_flash0_stickiness(&cur, &mut s1, &mut streak, false, false);
+        crate::venues::common::apply_flash0_stickiness(&cur, &mut s1, &mut streak, false, false);
         assert_eq!(s1.len(), 1);
         assert_eq!(streak, 1);
 
         // Forced poll resets streak and accepts empty snapshot immediately.
         let mut s_force = Vec::new();
-        apply_flash0_stickiness(&cur, &mut s_force, &mut streak, false, true);
+        crate::venues::common::apply_flash0_stickiness(&cur, &mut s_force, &mut streak, false, true);
         assert!(s_force.is_empty());
         assert_eq!(streak, 0);
     }

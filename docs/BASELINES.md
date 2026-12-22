@@ -4,9 +4,9 @@
 
 | 维度 | 目标 / 预算 | 验证来源 |
 | --- | --- | --- |
-| 前端单测 | 0 失败、单次 ≤ 30s（当前 `148` tests） | `npm test` |
-| 前端体积 | 主 JS gzip ≤ 120 kB（当前 `83.31 kB`）· CSS ≤ 12 kB（`7.36 kB`） | `scripts/check-bundle-budget.mjs` |
-| 后端检查 | 0 失败、0 跳过（`1,107` tests：`1,026` lib + `21` gates + `25` formal_invariants + `2` perf_stress + `33` integration）、Clippy 0 warning | `cargo test` / `cargo clippy` |
+| 前端单测 | 0 失败、单次 ≤ 30s（当前 `149` tests） | `npm test` |
+| 前端体积 | 主 JS gzip ≤ 120 kB（当前 `83.47 kB`）· CSS ≤ 12 kB（`7.36 kB`） | `scripts/check-bundle-budget.mjs` |
+| 后端检查 | 0 失败、0 跳过（`1,112` tests：`1,028` lib + `21` gates + `28` formal_invariants + `2` perf_stress + `33` integration）、Clippy 0 warning | `cargo test` / `cargo clippy` |
 | SQLite 并发写 | 0 丢写、0 原子回滚失败 | `writer_tx_tests` |
 
 ## 二、可复现验证命令
@@ -49,3 +49,21 @@ cargo bench --locked --manifest-path src-tauri/Cargo.toml --bench hot_paths
 | `pairs_master_enabled_cache_vs_sqlite` | `2.504 us` | `0.153 us` | `16.32x`（热路径 0 SQLite） |
 | `spread_auto_pool_blocked_by_sibling_shortcircuit` | `6.370 us` | `0.130 us` | `48.99x`（0 目录重排） |
 | `rotation_exec_get_live_and_open_orders` | `184.703 us` | `3.847 us` | `48.01x` |
+
+## 六、Wave 4 新增热路径微基准（`src-tauri/benches/hot_paths.rs`）
+
+以下 5 项基准已合入 `src-tauri/benches/hot_paths.rs`（复用既有 `report()`，零新增依赖；不覆盖上方第三节 Release 基线）：
+
+| 基准项 | 覆盖路径 | 验证状态 |
+| --- | --- | --- |
+| `order_book_delta_with_deletes` | 盘口 ≤16 档栈上删改 vs 扩容路径 | 待 Release 实测采集 |
+| `event_bus_publish_6_venues` | 6 线程并发 `BookSlot` 发布与读取 | 待 Release 实测采集 |
+| `order_store_foreign_owner_500x10` | `OrderStore` O(1) 跨账户归属检查 | 待 Release 实测采集 |
+| `catalog_market_id_o1_lookup` | `market_id` 索引 O(1) 查找 | 待 Release 实测采集 |
+| `hl_sign_l1_action_cached` | `OnceLock` 缓存 EIP-712 哈希 L1 签名 | 待 Release 实测采集 |
+
+```bash
+# 复现运行（启用 mimalloc 对齐生产分配器）
+cargo bench --locked --manifest-path src-tauri/Cargo.toml --bench hot_paths
+```
+

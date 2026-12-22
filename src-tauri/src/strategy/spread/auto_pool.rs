@@ -212,10 +212,7 @@ pub(crate) fn spread_state_key(inst_id: &str, pair_key: &str) -> String {
 
 fn origin_matches_strategy(order_origin: &str, inst_id: &str) -> bool {
     let prefix = format!("strategy:{inst_id}");
-    order_origin == prefix
-        || order_origin
-            .strip_prefix(&prefix)
-            .is_some_and(|rest| rest.starts_with(':'))
+    crate::store::orders::origin_matches_prefix(order_origin, &prefix)
 }
 
 /// Decide whether an unlocked Auto-mode candidate pair with existing account
@@ -505,6 +502,9 @@ fn sync_auto_spread_pool_and_sample(
     if sampled_any {
         let lock = LAST_SAMPLE_SEC.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
         let mut map = crate::core::util::lock_recover(lock);
+        if map.len() > 256 {
+            map.retain(|_, &mut sec| sample_sec.saturating_sub(sec) <= 60);
+        }
         let _ = should_sample_sec(&mut map, sample_key, now);
     }
     if !finished_batch.is_empty() {

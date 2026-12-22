@@ -875,12 +875,7 @@ macro_rules! impl_account_ws_lifecycle {
                 self.publish_live(source);
             }
             fn ws_reconnect_notify(&self) -> Option<std::sync::Arc<tokio::sync::Notify>> {
-                Some(
-                    self.ws_state
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .reconnect_notify(),
-                )
+                Some($crate::core::util::lock_recover(&self.ws_state).reconnect_notify())
             }
             fn ws_patch_live_status(&self, source: &'static str) {
                 self.patch_live_status(Some(source));
@@ -1050,6 +1045,43 @@ impl VenueBase {
         } else {
             false
         }
+    }
+    /// Apply flash-0 stickiness to `next_positions`, preserve `next_pnl` from `prev_pnl`
+    /// when held sticky, and schedule a 1s delayed re-poll wake on `self.wake`.
+    /// Must be called under `self.live.write()` (`live -> empty_pos_streak`).
+    pub(crate) fn apply_flash0_and_schedule_repoll<P: Copy>(
+        &self,
+        prev_positions: &[crate::core::types::LivePosition],
+        prev_pnl: P,
+        next_positions: &mut Vec<crate::core::types::LivePosition>,
+        next_pnl: &mut P,
+        live_is_empty: bool,
+        force: bool,
+    ) -> bool {
+        let held_sticky = {
+            let mut streak = crate::core::util::lock_recover(&self.empty_pos_streak);
+            apply_flash0_stickiness(
+                prev_positions,
+                next_positions,
+                &mut streak,
+                live_is_empty,
+                force,
+            )
+        };
+        if held_sticky {
+            *next_pnl = prev_pnl;
+            if tokio::runtime::Handle::try_current().is_ok() {
+                let wake = Arc::clone(&self.wake);
+                let running = Arc::clone(&self.running);
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    if running.load(Ordering::Acquire) {
+                        wake.notify_one();
+                    }
+                });
+            }
+        }
+        held_sticky
     }
 }
 

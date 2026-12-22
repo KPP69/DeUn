@@ -25,7 +25,7 @@ pub struct StrategyRecord {
     pub close_reason: String,
 }
 
-const ORDER_WRITER_CHANNEL_CAPACITY: usize = 4096;
+const ORDER_WRITER_BACKLOG_WARN_THRESHOLD: usize = 4096;
 
 enum OrderWriteCmd {
     Save(Box<crate::core::types::OrderInfo>),
@@ -75,8 +75,9 @@ pub struct DataEngine {
     pub conn: Mutex<Connection>,
     pub paths: PortablePaths,
     /// Dedicated background writer for `order_history` so terminal-order
-    /// persistence never stalls order execution hot paths.
-    order_writer: Mutex<std::sync::mpsc::SyncSender<OrderWriteCmd>>,
+    /// persistence never stalls order execution hot paths while preserving FIFO order.
+    order_writer: Mutex<std::sync::mpsc::Sender<OrderWriteCmd>>,
+    order_writer_pending: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     pub(crate) account_fees_cache: Mutex<AccountFeesCache>,
     #[cfg(test)]
     writer_started: std::sync::Arc<(Mutex<usize>, std::sync::Condvar)>,
@@ -389,10 +390,11 @@ fn execute_order_write_batch(conn: &mut Connection, batch: &[OrderWriteCmd]) -> 
 
 fn spawn_order_history_writer(
     db_path: std::path::PathBuf,
+    pending: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     #[cfg(test)] writer_started: std::sync::Arc<(Mutex<usize>, std::sync::Condvar)>,
     #[cfg(test)] writer_batches: std::sync::Arc<(Mutex<usize>, std::sync::Condvar)>,
-) -> Result<std::sync::mpsc::SyncSender<OrderWriteCmd>, String> {
-    let (tx, rx) = std::sync::mpsc::sync_channel::<OrderWriteCmd>(ORDER_WRITER_CHANNEL_CAPACITY);
+) -> Result<std::sync::mpsc::Sender<OrderWriteCmd>, String> {
+    let (tx, rx) = std::sync::mpsc::channel::<OrderWriteCmd>();
     let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
     match std::thread::Builder::new()
         .name("deun-order-history".into())
@@ -429,6 +431,12 @@ fn spawn_order_history_writer(
                         Err(_) => break,
                     }
                 }
+                let drained = batch.len();
+                let _ = pending.try_update(
+                    std::sync::atomic::Ordering::AcqRel,
+                    std::sync::atomic::Ordering::Acquire,
+                    |cur| Some(cur.saturating_sub(drained)),
+                );
                 #[cfg(test)]
                 {
                     let (lock, cvar) = &*writer_started;
@@ -702,8 +710,11 @@ impl DataEngine {
         let writer_started = std::sync::Arc::new((Mutex::new(0usize), std::sync::Condvar::new()));
         #[cfg(test)]
         let writer_batches = std::sync::Arc::new((Mutex::new(0usize), std::sync::Condvar::new()));
+        let order_writer_pending =
+            std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let order_writer = Mutex::new(spawn_order_history_writer(
             paths.db_path.clone(),
+            std::sync::Arc::clone(&order_writer_pending),
             #[cfg(test)]
             std::sync::Arc::clone(&writer_started),
             #[cfg(test)]
@@ -713,6 +724,7 @@ impl DataEngine {
             conn: Mutex::new(conn),
             paths,
             order_writer,
+            order_writer_pending,
             account_fees_cache: Mutex::new((0, None)),
             #[cfg(test)]
             writer_started,
@@ -779,61 +791,54 @@ impl DataEngine {
         Ok(())
     }
 
-    /// Clone the `SyncSender` while holding `order_writer` and immediately drop
-    /// the mutex guard so a full channel never stalls or deadlocks other callers.
-    fn order_writer_tx(&self) -> std::sync::mpsc::SyncSender<OrderWriteCmd> {
+    /// Clone the `Sender` while holding `order_writer` and immediately drop
+    /// the mutex guard so senders never contend across threads.
+    fn order_writer_tx(&self) -> std::sync::mpsc::Sender<OrderWriteCmd> {
         let guard = crate::core::util::lock_recover(&self.order_writer);
         guard.clone()
     }
 
-    /// Persist (upsert) one order record into `order_history` via the
-    /// non-blocking background writer thread (never stalls order hot paths).
-    /// When the channel is saturated, blocks on the cloned sender to preserve
-    /// strict FIFO ordering with queued saves/purges; only bypasses to `self.conn`
-    /// if the writer thread has disconnected.
-    pub fn save_order_history(&self, o: &crate::core::types::OrderInfo) {
+    fn enqueue_order_cmd(&self, cmd: OrderWriteCmd, label: &str) {
         let tx = self.order_writer_tx();
-        let cmd = OrderWriteCmd::Save(Box::new(o.clone()));
-        match tx.try_send(cmd) {
-            Ok(()) => {}
-            Err(std::sync::mpsc::TrySendError::Full(cmd)) => {
-                tracing::warn!(
-                    "[order_history] writer channel full for order {}; blocking to preserve FIFO order",
-                    o.client_order_id
-                );
-                if let Err(std::sync::mpsc::SendError(failed_cmd)) = tx.send(cmd) {
-                    tracing::error!(
-                        "[order_history] writer disconnected for order {}; falling back to sync write",
-                        o.client_order_id
-                    );
-                    let mut conn = self.lock();
-                    if let Err(e) = execute_order_write_batch(&mut conn, &[failed_cmd]) {
-                        tracing::error!(
-                            "[order_history] sync fallback failed for order {}: {e}",
-                            o.client_order_id
-                        );
-                    }
-                }
-            }
-            Err(std::sync::mpsc::TrySendError::Disconnected(failed_cmd)) => {
-                tracing::error!(
-                    "[order_history] writer channel disconnected for order {}; falling back to sync write",
-                    o.client_order_id
-                );
-                let mut conn = self.lock();
-                if let Err(e) = execute_order_write_batch(&mut conn, &[failed_cmd]) {
-                    tracing::error!(
-                        "[order_history] sync fallback failed for order {}: {e}",
-                        o.client_order_id
-                    );
-                }
+        let depth = self
+            .order_writer_pending
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
+            .saturating_add(1);
+        if depth >= ORDER_WRITER_BACKLOG_WARN_THRESHOLD
+            && (depth == ORDER_WRITER_BACKLOG_WARN_THRESHOLD || depth.is_multiple_of(1024))
+        {
+            tracing::warn!(
+                "[order_history] writer backlog high ({depth} pending) while enqueueing {label}"
+            );
+        }
+        if let Err(std::sync::mpsc::SendError(failed_cmd)) = tx.send(cmd) {
+            let _ = self.order_writer_pending.try_update(
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Acquire,
+                |cur| Some(cur.saturating_sub(1)),
+            );
+            tracing::error!(
+                "[order_history] writer disconnected for {label}; falling back to sync write"
+            );
+            let mut conn = self.lock();
+            if let Err(e) = execute_order_write_batch(&mut conn, &[failed_cmd]) {
+                tracing::error!("[order_history] sync fallback failed for {label}: {e}");
             }
         }
     }
 
-    /// Persist trade fills asynchronously via the shared background writer.
-    /// On a full or disconnected channel, logs at error level and falls back
-    /// to a synchronous write via `self.conn` so no fill is silently dropped.
+    /// Persist (upsert) one order record into `order_history` via the
+    /// non-blocking unbounded background writer thread (never stalls Tokio
+    /// workers while preserving strict FIFO ordering). Only falls back to
+    /// `self.conn` if the writer thread has disconnected.
+    pub fn save_order_history(&self, o: &crate::core::types::OrderInfo) {
+        let label = format!("order {}", o.client_order_id);
+        self.enqueue_order_cmd(OrderWriteCmd::Save(Box::new(o.clone())), &label);
+    }
+
+    /// Persist trade fills asynchronously via the shared unbounded background
+    /// writer (never blocks Tokio workers, strict FIFO order). Falls back to
+    /// a synchronous write via `self.conn` only if the writer disconnected.
     pub fn save_trade_fills(
         &self,
         cloid: &str,
@@ -843,45 +848,15 @@ impl DataEngine {
         if fills.is_empty() && !(replace_local && !cloid.is_empty()) {
             return;
         }
-        let tx = self.order_writer_tx();
-        let cmd = OrderWriteCmd::SaveFills {
-            cloid: cloid.to_string(),
-            replace_local,
-            fills: fills.to_vec(),
-        };
-        match tx.try_send(cmd) {
-            Ok(()) => {}
-            Err(std::sync::mpsc::TrySendError::Full(cmd)) => {
-                // Preserve strict FIFO ordering against queued saves/purges when saturated:
-                // block on the cloned sender (`tx`, no mutex held); only bypass to `self.conn`
-                // if the writer thread has disconnected.
-                tracing::warn!(
-                    "[order_history] writer channel full for fills ({cloid}); blocking to preserve FIFO order"
-                );
-                if let Err(std::sync::mpsc::SendError(failed_cmd)) = tx.send(cmd) {
-                    tracing::error!(
-                        "[order_history] writer disconnected for fills ({cloid}); falling back to sync write"
-                    );
-                    let mut conn = self.lock();
-                    if let Err(e) = execute_order_write_batch(&mut conn, &[failed_cmd]) {
-                        tracing::error!(
-                            "[order_history] sync fallback failed for fills ({cloid}): {e}"
-                        );
-                    }
-                }
-            }
-            Err(std::sync::mpsc::TrySendError::Disconnected(failed_cmd)) => {
-                tracing::error!(
-                    "[order_history] writer channel disconnected for fills ({cloid}); falling back to sync write"
-                );
-                let mut conn = self.lock();
-                if let Err(e) = execute_order_write_batch(&mut conn, &[failed_cmd]) {
-                    tracing::error!(
-                        "[order_history] sync fallback failed for fills ({cloid}): {e}"
-                    );
-                }
-            }
-        }
+        let label = format!("fills ({cloid})");
+        self.enqueue_order_cmd(
+            OrderWriteCmd::SaveFills {
+                cloid: cloid.to_string(),
+                replace_local,
+                fills: fills.to_vec(),
+            },
+            &label,
+        );
     }
 
     /// Hydrate recent trade fills from SQLite (newest first).
@@ -910,28 +885,17 @@ impl DataEngine {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(6);
         let (ack_tx, ack_rx) = std::sync::mpsc::sync_channel(1);
         let tx = self.order_writer_tx();
-        let mut cmd = OrderWriteCmd::Flush(ack_tx);
-        loop {
-            match tx.try_send(cmd) {
-                Ok(()) => break,
-                Err(std::sync::mpsc::TrySendError::Full(returned)) => {
-                    cmd = returned;
-                    let now = std::time::Instant::now();
-                    if now >= deadline {
-                        let msg = "等待订单落库 Flush 通道入队超时（写入队列已满）".to_string();
-                        tracing::error!("[order_history] {msg}");
-                        return Err(msg);
-                    }
-                    std::thread::sleep(
-                        std::time::Duration::from_millis(10).min(deadline - now),
-                    );
-                }
-                Err(std::sync::mpsc::TrySendError::Disconnected(_)) => {
-                    let msg = "异步订单写入通道已关闭".to_string();
-                    tracing::error!("[order_history] {msg}");
-                    return Err(msg);
-                }
-            }
+        self.order_writer_pending
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        if tx.send(OrderWriteCmd::Flush(ack_tx)).is_err() {
+            let _ = self.order_writer_pending.try_update(
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Acquire,
+                |cur| Some(cur.saturating_sub(1)),
+            );
+            let msg = "异步订单写入通道已关闭".to_string();
+            tracing::error!("[order_history] {msg}");
+            return Err(msg);
         }
         let remaining = deadline.saturating_duration_since(std::time::Instant::now());
         match ack_rx.recv_timeout(remaining) {
@@ -1358,7 +1322,7 @@ mod writer_tx_tests {
         // SQLite cannot open a directory path as a database file.
         let started = std::sync::Arc::new((Mutex::new(0usize), std::sync::Condvar::new()));
         let batches = std::sync::Arc::new((Mutex::new(0usize), std::sync::Condvar::new()));
-        let res = spawn_order_history_writer(dir.clone(), started, batches);
+        let res = spawn_order_history_writer(dir.clone(), std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)), started, batches);
         assert!(res.is_err(), "writer must fail fast when SQLite cannot open db_path");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1377,7 +1341,7 @@ mod writer_tx_tests {
         let db = DataEngine::open(paths).expect("open db");
 
         // Replace writer sender with a disconnected channel.
-        let (dead_tx, dead_rx) = std::sync::mpsc::sync_channel(1);
+        let (dead_tx, dead_rx) = std::sync::mpsc::channel();
         drop(dead_rx);
         *db.order_writer.lock().expect("writer lock") = dead_tx;
 

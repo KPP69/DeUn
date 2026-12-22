@@ -507,6 +507,15 @@ async fn execute_maker_then_taker(
     let order_notify = exec.orders.notifier_for(&maker_order.client_order_id);
     let taker_book_notify = exec.bus.book_notify(&taker_leg.exchange_id, &taker_leg.symbol);
     let maker_book_notify = exec.bus.book_notify(&maker_leg.exchange_id, &maker_leg.symbol);
+    let mut order_wake = Box::pin(order_notify.notified());
+    order_wake.as_mut().enable();
+    let mut taker_book_wake = Box::pin(taker_book_notify.notified());
+    taker_book_wake.as_mut().enable();
+    let mut maker_book_wake = Box::pin(maker_book_notify.notified());
+    maker_book_wake.as_mut().enable();
+    if let Some(latest) = exec.orders.get(&maker_order.client_order_id) {
+        maker_order = latest;
+    }
     while !maker_order.status.is_terminal() && now_ms() < deadline_ms {
         if maker_order.filled_quantity >= quantity * 0.98 {
             break;
@@ -549,9 +558,19 @@ async fn execute_maker_then_taker(
         let remaining_ms = deadline_ms.saturating_sub(now_ms()).max(0) as u64;
         let sleep_ms = MAKER_POLL_MS.min(remaining_ms.max(1));
         tokio::select! {
-            _ = order_notify.notified() => {}
-            _ = taker_book_notify.notified() => {}
-            _ = maker_book_notify.notified() => {}
+            biased;
+            _ = order_wake.as_mut() => {
+                order_wake.set(order_notify.notified());
+                order_wake.as_mut().enable();
+            }
+            _ = taker_book_wake.as_mut() => {
+                taker_book_wake.set(taker_book_notify.notified());
+                taker_book_wake.as_mut().enable();
+            }
+            _ = maker_book_wake.as_mut() => {
+                maker_book_wake.set(maker_book_notify.notified());
+                maker_book_wake.as_mut().enable();
+            }
             _ = tokio::time::sleep(Duration::from_millis(sleep_ms)) => {}
         }
         if let Some(latest) = exec.orders.get(&maker_order.client_order_id) {
@@ -920,6 +939,20 @@ async fn execute_both_maker_then_hedge(
     let notify_b = exec.orders.notifier_for(&ord_b.client_order_id);
     let book_notify_a = exec.bus.book_notify(&leg_a.exchange_id, &leg_a.symbol);
     let book_notify_b = exec.bus.book_notify(&leg_b.exchange_id, &leg_b.symbol);
+    let mut wake_a = Box::pin(notify_a.notified());
+    wake_a.as_mut().enable();
+    let mut wake_b = Box::pin(notify_b.notified());
+    wake_b.as_mut().enable();
+    let mut book_wake_a = Box::pin(book_notify_a.notified());
+    book_wake_a.as_mut().enable();
+    let mut book_wake_b = Box::pin(book_notify_b.notified());
+    book_wake_b.as_mut().enable();
+    if let Some(la) = exec.orders.get(&ord_a.client_order_id) {
+        ord_a = la;
+    }
+    if let Some(lb) = exec.orders.get(&ord_b.client_order_id) {
+        ord_b = lb;
+    }
     while (!ord_a.status.is_terminal() || !ord_b.status.is_terminal()) && now_ms() < deadline_ms {
         if ord_a.filled_quantity > 0.0 || ord_b.filled_quantity > 0.0 {
             // Give the opposite resting Maker a brief 200ms grace window to also fill passively.
@@ -975,10 +1008,23 @@ async fn execute_both_maker_then_hedge(
         let remaining_ms = deadline_ms.saturating_sub(now_ms()).max(0) as u64;
         let sleep_ms = MAKER_POLL_MS.min(remaining_ms.max(1));
         tokio::select! {
-            _ = notify_a.notified() => {}
-            _ = notify_b.notified() => {}
-            _ = book_notify_a.notified() => {}
-            _ = book_notify_b.notified() => {}
+            biased;
+            _ = wake_a.as_mut() => {
+                wake_a.set(notify_a.notified());
+                wake_a.as_mut().enable();
+            }
+            _ = wake_b.as_mut() => {
+                wake_b.set(notify_b.notified());
+                wake_b.as_mut().enable();
+            }
+            _ = book_wake_a.as_mut() => {
+                book_wake_a.set(book_notify_a.notified());
+                book_wake_a.as_mut().enable();
+            }
+            _ = book_wake_b.as_mut() => {
+                book_wake_b.set(book_notify_b.notified());
+                book_wake_b.as_mut().enable();
+            }
             _ = tokio::time::sleep(Duration::from_millis(sleep_ms)) => {}
         }
         if let Some(la) = exec.orders.get(&ord_a.client_order_id) {

@@ -78,7 +78,7 @@ const Row = React.memo(function Row({ log }: { log: ConsoleLogItem }) {
 
   return (
     <div
-      className={`group flex items-baseline gap-2 px-3 py-2 text-[13px] leading-relaxed border-b border-ds-line/50 ${rowBg}`}
+      className={`group h-9 flex items-center gap-2 px-3 text-[13px] border-b border-ds-line/50 ${rowBg}`}
     >
       <span className="font-mono num text-xs text-ds-text-3 shrink-0">{fmtClock(log.ts)}</span>
       <span className={`shrink-0 w-11 flex items-center gap-1.5 ${lvlCls}`}>
@@ -86,7 +86,7 @@ const Row = React.memo(function Row({ log }: { log: ConsoleLogItem }) {
         {levelLabel(log.level)}
       </span>
       <span className="shrink-0 w-10 text-ds-text-2">{log.source}</span>
-      <span className={`${msgCls} break-words min-w-0 flex-1`}>{log.message}</span>
+      <span className={`${msgCls} truncate min-w-0 flex-1`} title={log.message}>{log.message}</span>
       <UnstyledButton
         onClick={() => void copyRow()}
         title="复制此行"

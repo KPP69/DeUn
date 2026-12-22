@@ -362,7 +362,7 @@ export function PairSignalPanel({
           >
             {c.compositeScore > 0 ? fmtFixed(c.compositeScore, 1) : "—"}
           </td>
-          <td className="py-2.5 pl-2 pr-3 whitespace-nowrap overflow-hidden text-right">
+          <td className="py-2.5 pl-2 pr-3 whitespace-nowrap overflow-hidden">
             <Badge tone={tb.tone}>{tb.label}</Badge>
           </td>
         </tr>
@@ -466,7 +466,7 @@ export function PairSignalPanel({
                     <th className="py-2 px-2">刷量效率</th>
                     <th className="py-2 px-2">净赚效率</th>
                     <th className="py-2 px-2">综合分</th>
-                    <th className="py-2 pl-2 pr-3 text-right">状态</th>
+                    <th className="py-2 pl-2 pr-3">状态</th>
                   </tr>
                 </thead>
                 <tbody>

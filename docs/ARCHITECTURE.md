@@ -9,7 +9,7 @@
 | `src/pages/` | 5 个固定业务页（`React.lazy` 按路由懒加载，主 JS gzip `~81 kB`） |
 | `src/components/ui/` | 基础组件库（原生控件边界由 `src/__tests__/gates.test.ts` 守门） |
 | `src/components/` | 壳层、控制台与业务子组件（`strategy/`、`trading/`） |
-| `src/hooks/` | `useLiveStream`（33ms 批量 `market://books`）、`useTradingData`、`useStrategies` |
+| `src/hooks/` | `useLiveStream`（5 Hz BBO `market://books`）、`useTradingData`、`useStrategies` |
 | `src/store/` | Zustand 全局状态与切页表单草稿持久化 |
 | `src/lib/` | Tauri IPC（`tauri.ts`）、类型定义（`types.ts`）、格式化（`format.ts`） |
 | `src/__tests__/` | 全仓前端静态门禁（`gates.test.ts`） |
@@ -20,7 +20,7 @@
 | --- | --- |
 | `src-tauri/src/core/` | 类型、Decimal 精度、盘口状态机、`error.rs` 统一错误分类 |
 | `src-tauri/src/net/` | HTTP 读写分离（`send_read`/`send_write`）、热代理与 `ws.rs` |
-| `src-tauri/src/bus/` | 内存事件总线与 33ms 批量 `market://books` 合帧推送 |
+| `src-tauri/src/bus/` | 内存事件总线（`BookSlot` 每币对独立槽位零全局锁）与 5 Hz BBO `market://books` 节流推送 |
 | `src-tauri/src/vault/` | `./data/vault.key` + `vault.enc`（AES-256-GCM） |
 | `src-tauri/src/accounts/` | 账户 CRUD 与凭证边界校验 |
 | `src-tauri/src/venues/` | 6 家 DEX 适配器（组合 `VenueBase`）+ `common.rs` 公共 WS 循环 |
@@ -30,13 +30,13 @@
 | `src-tauri/src/reconcile/` | 统一对账中心（30s/120s 校对 + `SyncWatermark` 单调守卫） |
 | `src-tauri/src/execution/` | 唯一写路径、保证金硬熔断（`validate_pre_trade_margin_cap`）与 `hedge.rs` |
 | `src-tauri/src/strategy/` | `runtime/`（含 `RoundLockOutcome`）、`rescue/`、`spread/` 与 `rotation/` |
-| `src-tauri/src/commands/` | Tauri IPC 薄封装（36 命令，统一 `camelCase` DTO） |
+| `src-tauri/src/commands/` | Tauri IPC 薄封装（41 命令，统一 `camelCase` DTO） |
 | `src-tauri/tests/` | `gates.rs`、`integration.rs`、`formal_invariants.rs`（含 Kani 钩子） |
 
 ## 二、核心数据流
 
 ```text
-行情: 公共 WS -> data_engine/realtime.rs -> EventBus (33ms market://books)
+行情: 公共 WS -> data_engine/realtime.rs -> BookSlot -> EventBus (5 Hz BBO)
                                               +-> strategy/ + useLiveStream
 写链: 前端/strategy -> execution/ + hedge.rs -> venues/ (send_write 不重试)
                     -> store/orders.rs -> 超时交 reconcile/ 对账收敛

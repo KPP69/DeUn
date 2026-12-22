@@ -1448,9 +1448,15 @@ impl RealtimeEngine {
             return false;
         };
         if has_both_sides {
-            if was_unprimed && slot.wanted.load(Ordering::Acquire) {
-                crate::core::util::write_recover(&self.last_update).insert(key.clone(), book_ts);
-                self.first_frame_notify.notify_waiters();
+            if was_unprimed {
+                let mut lu = crate::core::util::write_recover(&self.last_update);
+                if slot.last_update_ms.load(Ordering::Acquire) > 0
+                    && slot.wanted.load(Ordering::Acquire)
+                {
+                    lu.insert(key.clone(), book_ts);
+                    drop(lu);
+                    self.first_frame_notify.notify_waiters();
+                }
             }
         } else {
             crate::core::util::write_recover(&self.last_update).remove(key);

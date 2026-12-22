@@ -283,12 +283,12 @@ function StrategyGroupCard({
 
         <div className="num min-w-0">{metricCol}</div>
 
-        <div className="num text-right">
+        <div className="num">
           <div className={`text-sm font-semibold ${pnlMain.cls}`}>{pnlMain.text}</div>
           {pnlSub}
         </div>
 
-        <div className="text-right" onClick={(e) => e.stopPropagation()}>
+        <div onClick={(e) => e.stopPropagation()}>
           <Button
             variant="danger"
             size="sm"
@@ -381,7 +381,7 @@ function PositionLegRow({
         {rightDetailCol}
       </div>
 
-      <div className={`num font-medium text-right ${lf.cls}`}>{lf.text}</div>
+      <div className={`num font-medium ${lf.cls}`}>{lf.text}</div>
 
       {actionCol}
     </div>
@@ -637,7 +637,7 @@ export default function PositionsSection({
                         </span>
                       }
                       rightDetailCol={
-                        <span className="text-[11px] text-ds-text-3 whitespace-nowrap text-right">
+                        <span className="text-[11px] text-ds-text-3 whitespace-nowrap">
                           <ProtTriggerText label="SL" value={prot.sl} protectExpected={protectExpected} />{" "}
                           ·{" "}
                           <ProtTriggerText label="TP" value={prot.tp} protectExpected={protectExpected} />
@@ -755,7 +755,7 @@ export default function PositionsSection({
                 <div className="text-xs text-ds-text-3">{g.rows.length} 笔</div>
                 <div />
                 <div />
-                <div className={`num text-sm font-semibold text-right ${manTotalFmt.cls}`}>
+                <div className={`num text-sm font-semibold ${manTotalFmt.cls}`}>
                   {manTotalFmt.text}
                 </div>
                 <div />
@@ -782,7 +782,7 @@ export default function PositionsSection({
                         onKeyDown={(e) => toggleKeyDown(e, () => onToggleExpand(key), true)}
                         rightDetailCol={
                           <span
-                            className="text-[11px] text-ds-text-3 whitespace-nowrap text-right"
+                            className="text-[11px] text-ds-text-3 whitespace-nowrap"
                             onClick={(e) => {
                               if (hasProt && act) {
                                 e.stopPropagation();

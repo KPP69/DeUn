@@ -447,7 +447,7 @@ export default function StrategyList({
                       <div>策略与标的</div>
                       <div>核心参数</div>
                       <div className="text-left">执行</div>
-                      <div className="text-right">操作</div>
+                      <div>操作</div>
                     </div>
                     <div className="divide-y divide-ds-line/50">
                       {pair.strategies.map((v) => {

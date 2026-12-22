@@ -31,7 +31,10 @@ pub fn is_flat(qty: f64, step: f64) -> bool {
 
 /// True when `qty` is effectively flat or uncloseable dust smaller than one step (`step.max(1e-12)`).
 pub fn is_order_flat(qty: f64, step: f64) -> bool {
-    is_flat(qty, step) || (qty.is_finite() && qty.abs() < step.max(1e-12))
+    if !qty.is_finite() || !step.is_finite() {
+        return false;
+    }
+    is_flat(qty, step) || qty.abs() < step.max(1e-12)
 }
 
 /// Round `value` DOWN to a whole multiple of `step`.
