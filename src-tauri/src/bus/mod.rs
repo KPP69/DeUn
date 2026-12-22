@@ -20,6 +20,8 @@ pub enum AppEvent {
 /// One runtime log line (console drawer). Kept in the bus so a refresh
 /// can restore the recent console via the runtime snapshot.
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, ts(export, export_to = "../../src/lib/generated/"))]
 pub struct LogEntry {
     pub level: String,
     pub source: String,

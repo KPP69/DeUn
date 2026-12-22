@@ -95,6 +95,8 @@ fn default_auto_min_lower_bps() -> f64 {
 /// Mean-reversion spread parameters (all bps unless noted).
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, ts(export, export_to = "../../src/lib/generated/"))]
 pub struct SpreadParams {
     pub midline_bps: f64,
     pub upper_bps: f64,

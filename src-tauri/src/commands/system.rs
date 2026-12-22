@@ -4,6 +4,8 @@ use tauri::{AppHandle, Emitter, State};
 
 #[derive(serde::Serialize)]
 #[serde(rename_all = "camelCase")]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, ts(export, export_to = "../../src/lib/generated/"))]
 pub struct AppInfo {
     pub name: String,
     pub version: String,
@@ -204,6 +206,8 @@ pub fn get_runtime_snapshot(state: State<'_, Arc<AppState>>) -> RuntimeSnapshot 
 /// effect (custom file > env vars > Windows system proxy).
 #[derive(serde::Serialize)]
 #[serde(rename_all = "camelCase")]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, ts(export, export_to = "../../src/lib/generated/"))]
 pub struct ProxyState {
     pub custom: Option<String>,
     pub effective: Option<String>,

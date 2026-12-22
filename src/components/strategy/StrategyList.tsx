@@ -222,16 +222,12 @@ export default function StrategyList({
   names,
   accounts,
 }: StrategyListProps) {
-  const [pendingDisableSubKey, setPendingDisableSubKey] = useState<{
-    pairId: string;
-    subId: string;
-  } | null>(null);
-  const [pendingDeleteSubKey, setPendingDeleteSubKey] = useState<{
-    pairId: string;
-    subId: string;
-  } | null>(null);
-  const [pendingDisablePairId, setPendingDisablePairId] = useState<string | null>(null);
-  const [pendingDeletePairId, setPendingDeletePairId] = useState<string | null>(null);
+  type PendingAction =
+    | { kind: "disablePair"; pairId: string }
+    | { kind: "deletePair"; pairId: string }
+    | { kind: "disableSub"; pairId: string; subId: string }
+    | { kind: "deleteSub"; pairId: string; subId: string };
+  const [pendingAction, setPendingAction] = useState<PendingAction | null>(null);
 
   const accountMap = useMemo(
     () => new Map(accounts.map((a) => [a.id, a])),
@@ -267,48 +263,20 @@ export default function StrategyList({
     [pairs, data],
   );
 
-  const pendingDisablePair = useMemo(
-    () =>
-      pendingDisablePairId
-        ? resolvedPairs.find((p) => p.id === pendingDisablePairId) ?? null
-        : null,
-    [pendingDisablePairId, resolvedPairs],
-  );
-  const pendingDeletePair = useMemo(
-    () =>
-      pendingDeletePairId
-        ? resolvedPairs.find((p) => p.id === pendingDeletePairId) ?? null
-        : null,
-    [pendingDeletePairId, resolvedPairs],
-  );
-  const pendingDisableSub = useMemo(() => {
-    if (!pendingDisableSubKey) return null;
-    const pair = resolvedPairs.find((p) => p.id === pendingDisableSubKey.pairId);
-    const sub = pair?.strategies.find((s) => s.id === pendingDisableSubKey.subId);
-    return pair && sub ? { sub, pair } : null;
-  }, [pendingDisableSubKey, resolvedPairs]);
-  const pendingDeleteSub = useMemo(() => {
-    if (!pendingDeleteSubKey) return null;
-    const pair = resolvedPairs.find((p) => p.id === pendingDeleteSubKey.pairId);
-    const sub = pair?.strategies.find((s) => s.id === pendingDeleteSubKey.subId);
-    return pair && sub ? { sub, pair } : null;
-  }, [pendingDeleteSubKey, resolvedPairs]);
+  const resolvedPending = useMemo(() => {
+    if (!pendingAction) return null;
+    const pair = resolvedPairs.find((p) => p.id === pendingAction.pairId);
+    if (!pair) return null;
+    if (pendingAction.kind === "disablePair" || pendingAction.kind === "deletePair") {
+      return { kind: pendingAction.kind, pair, sub: null as StrategyView | null };
+    }
+    const sub = pair.strategies.find((s) => s.id === pendingAction.subId);
+    return sub ? { kind: pendingAction.kind, pair, sub } : null;
+  }, [pendingAction, resolvedPairs]);
 
   useEffect(() => {
-    if (pendingDisablePairId && !pendingDisablePair) setPendingDisablePairId(null);
-    if (pendingDeletePairId && !pendingDeletePair) setPendingDeletePairId(null);
-    if (pendingDisableSubKey && !pendingDisableSub) setPendingDisableSubKey(null);
-    if (pendingDeleteSubKey && !pendingDeleteSub) setPendingDeleteSubKey(null);
-  }, [
-    pendingDisablePairId,
-    pendingDisablePair,
-    pendingDeletePairId,
-    pendingDeletePair,
-    pendingDisableSubKey,
-    pendingDisableSub,
-    pendingDeleteSubKey,
-    pendingDeleteSub,
-  ]);
+    if (pendingAction && !resolvedPending) setPendingAction(null);
+  }, [pendingAction, resolvedPending]);
 
   const isNullData = pairs === undefined ? data === null : pairs === null;
 
@@ -329,17 +297,11 @@ export default function StrategyList({
     );
   }
 
-  const disablePairWarn = pendingDisablePair
-    ? dangerExposureSummary(pendingDisablePair.strategies, pendingDisablePair)
-    : null;
-  const deletePairWarn = pendingDeletePair
-    ? dangerExposureSummary(pendingDeletePair.strategies, pendingDeletePair)
-    : null;
-  const disableSubWarn = pendingDisableSub
-    ? dangerExposureSummary([pendingDisableSub.sub], pendingDisableSub.pair)
-    : null;
-  const deleteSubWarn = pendingDeleteSub
-    ? dangerExposureSummary([pendingDeleteSub.sub], pendingDeleteSub.pair)
+  const pendingWarn = resolvedPending
+    ? dangerExposureSummary(
+        resolvedPending.sub ? [resolvedPending.sub] : resolvedPending.pair.strategies,
+        resolvedPending.pair,
+      )
     : null;
 
   return (
@@ -379,7 +341,7 @@ export default function StrategyList({
                       onChange={(next) => {
                         if (!onTogglePair) return;
                         if (next) void onTogglePair(pair.id, true);
-                        else setPendingDisablePairId(pair.id);
+                        else setPendingAction({ kind: "disablePair", pairId: pair.id });
                       }}
                     />
                   </div>
@@ -425,7 +387,7 @@ export default function StrategyList({
                       variant="ghost-danger"
                       loading={isDeletingPair}
                       disabled={isDeletingPair || !onDeletePair}
-                      onClick={() => setPendingDeletePairId(pair.id)}
+                      onClick={() => setPendingAction({ kind: "deletePair", pairId: pair.id })}
                     >
                       删除
                     </Button>
@@ -487,7 +449,7 @@ export default function StrategyList({
                                 label={v.enabled ? `停用策略 ${v.id}` : `启用策略 ${v.id}`}
                                 onChange={(next) => {
                                   if (next) void onToggle(v, true);
-                                  else setPendingDisableSubKey({ pairId: pair.id, subId: v.id });
+                                  else setPendingAction({ kind: "disableSub", pairId: pair.id, subId: v.id });
                                 }}
                               />
                             </div>
@@ -570,7 +532,7 @@ export default function StrategyList({
                                 variant="ghost-danger"
                                 loading={deletingId === v.id}
                                 disabled={isDeleting}
-                                onClick={() => setPendingDeleteSubKey({ pairId: pair.id, subId: v.id })}
+                                onClick={() => setPendingAction({ kind: "deleteSub", pairId: pair.id, subId: v.id })}
                               >
                                 删除
                               </Button>
@@ -587,119 +549,68 @@ export default function StrategyList({
         );
       })}
 
-      {/* Confirm Disable Pair Master */}
       <ConfirmDialog
-        open={pendingDisablePair !== null}
-        title="确认关闭策略组总闸"
-        confirmText="确认关闭"
-        tone={disablePairWarn ? "danger" : "primary"}
-        message={
-          pendingDisablePair && (
-            <>
-              <div>关闭总闸后，该 AB 腿策略组将停止新开仓，并保留各子策略原本的开关记忆。</div>
-              {disablePairWarn && (
-                <div className="mt-2 rounded-ds-sm border border-ds-down/40 bg-ds-panel-2 px-2.5 py-2 text-xs text-ds-down">
-                  {disablePairWarn}
-                </div>
-              )}
-            </>
-          )
+        open={resolvedPending !== null}
+        title={
+          resolvedPending?.kind === "disablePair"
+            ? "确认关闭策略组总闸"
+            : resolvedPending?.kind === "deletePair"
+              ? "确认删除策略组"
+              : resolvedPending?.kind === "disableSub"
+                ? "确认停用子策略"
+                : "确认删除子策略"
         }
-        onConfirm={async () => {
-          if (pendingDisablePair && onTogglePair) {
-            await onTogglePair(pendingDisablePair.id, false);
-          }
-          setPendingDisablePairId(null);
-        }}
-        onCancel={() => setPendingDisablePairId(null)}
-      />
-
-      {/* Confirm Delete Pair */}
-      <ConfirmDialog
-        open={pendingDeletePair !== null}
-        title="确认删除策略组"
-        confirmText="确认删除"
-        tone="danger"
+        confirmText={
+          resolvedPending?.kind === "disablePair"
+            ? "确认关闭"
+            : resolvedPending?.kind === "disableSub"
+              ? "确认停用"
+              : "确认删除"
+        }
+        tone={
+          resolvedPending?.kind === "deletePair" ||
+          resolvedPending?.kind === "deleteSub" ||
+          pendingWarn
+            ? "danger"
+            : "primary"
+        }
         message={
-          pendingDeletePair && (
+          resolvedPending && (
             <>
               <div>
-                删除 AB 腿策略组「
-                {names[pendingDeletePair.legA.exchangeId] ?? pendingDeletePair.legA.exchangeId} ↔{" "}
-                {names[pendingDeletePair.legB.exchangeId] ?? pendingDeletePair.legB.exchangeId}
-                」及其下的 {pendingDeletePair.strategies.length} 个子策略？该操作不可撤销。
+                {resolvedPending.kind === "disablePair" &&
+                  "关闭总闸后，该 AB 腿策略组将停止新开仓，并保留各子策略原本的开关记忆。"}
+                {resolvedPending.kind === "deletePair" &&
+                  `删除 AB 腿策略组「${names[resolvedPending.pair.legA.exchangeId] ?? resolvedPending.pair.legA.exchangeId} ↔ ${names[resolvedPending.pair.legB.exchangeId] ?? resolvedPending.pair.legB.exchangeId}」及其下的 ${resolvedPending.pair.strategies.length} 个子策略？该操作不可撤销。`}
+                {resolvedPending.kind === "disableSub" &&
+                  "停用后该子策略不再参与开仓竞标，并撤销该策略挂出的非保护活动委托。"}
+                {resolvedPending.kind === "deleteSub" &&
+                  resolvedPending.sub &&
+                  `删除子策略「${strategyKindShort(resolvedPending.sub.kind)}」？该操作不可撤销。`}
               </div>
-              {deletePairWarn && (
+              {pendingWarn && (
                 <div className="mt-2 rounded-ds-sm border border-ds-down/40 bg-ds-panel-2 px-2.5 py-2 text-xs text-ds-down">
-                  {deletePairWarn}
+                  {pendingWarn}
                 </div>
               )}
             </>
           )
         }
         onConfirm={async () => {
-          if (pendingDeletePair && onDeletePair) {
-            await onDeletePair(pendingDeletePair.id);
+          if (resolvedPending) {
+            if (resolvedPending.kind === "disablePair" && onTogglePair) {
+              await onTogglePair(resolvedPending.pair.id, false);
+            } else if (resolvedPending.kind === "deletePair" && onDeletePair) {
+              await onDeletePair(resolvedPending.pair.id);
+            } else if (resolvedPending.kind === "disableSub" && resolvedPending.sub) {
+              await onToggle(resolvedPending.sub, false);
+            } else if (resolvedPending.kind === "deleteSub" && resolvedPending.sub) {
+              await onDelete(resolvedPending.sub);
+            }
           }
-          setPendingDeletePairId(null);
+          setPendingAction(null);
         }}
-        onCancel={() => setPendingDeletePairId(null)}
-      />
-
-      {/* Confirm Disable Sub Strategy */}
-      <ConfirmDialog
-        open={pendingDisableSub !== null}
-        title="确认停用子策略"
-        confirmText="确认停用"
-        tone={disableSubWarn ? "danger" : "primary"}
-        message={
-          pendingDisableSub && (
-            <>
-              <div>停用后该子策略不再参与开仓竞标，并撤销该策略挂出的非保护活动委托。</div>
-              {disableSubWarn && (
-                <div className="mt-2 rounded-ds-sm border border-ds-down/40 bg-ds-panel-2 px-2.5 py-2 text-xs text-ds-down">
-                  {disableSubWarn}
-                </div>
-              )}
-            </>
-          )
-        }
-        onConfirm={async () => {
-          if (pendingDisableSub) {
-            await onToggle(pendingDisableSub.sub, false);
-          }
-          setPendingDisableSubKey(null);
-        }}
-        onCancel={() => setPendingDisableSubKey(null)}
-      />
-
-      {/* Confirm Delete Sub Strategy */}
-      <ConfirmDialog
-        open={pendingDeleteSub !== null}
-        title="确认删除子策略"
-        confirmText="确认删除"
-        tone="danger"
-        message={
-          pendingDeleteSub && (
-            <>
-              <div>
-                删除子策略「{strategyKindShort(pendingDeleteSub.sub.kind)}」？该操作不可撤销。
-              </div>
-              {deleteSubWarn && (
-                <div className="mt-2 rounded-ds-sm border border-ds-down/40 bg-ds-panel-2 px-2.5 py-2 text-xs text-ds-down">
-                  {deleteSubWarn}
-                </div>
-              )}
-            </>
-          )
-        }
-        onConfirm={async () => {
-          if (pendingDeleteSub) {
-            await onDelete(pendingDeleteSub.sub);
-          }
-          setPendingDeleteSubKey(null);
-        }}
-        onCancel={() => setPendingDeleteSubKey(null)}
+        onCancel={() => setPendingAction(null)}
       />
     </div>
   );

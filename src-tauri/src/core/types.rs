@@ -545,6 +545,8 @@ pub struct AccountLive {
 /// main and Entropy are two account rows (same wallet).
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, ts(export, export_to = "../../src/lib/generated/"))]
 pub struct LegRef {
     pub account_id: String,
     pub exchange_id: String,

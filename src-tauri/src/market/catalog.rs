@@ -109,6 +109,8 @@ enum RefreshOutcome {
 /// applies (backoff skips report the backoff, not a fetch error).
 #[derive(Clone, Debug, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, ts(export, export_to = "../../src/lib/generated/"))]
 pub struct QuoteVenueResult {
     pub exchange_id: String,
     pub ok: bool,
@@ -119,6 +121,8 @@ pub struct QuoteVenueResult {
 /// Cross-exchange common symbol ranking row (Auto-mode strategy selection).
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, ts(export, export_to = "../../src/lib/generated/"))]
 pub struct CommonSymbolRank {
     pub base_symbol: String,
     pub symbol_a: String,

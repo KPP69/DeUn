@@ -36,6 +36,8 @@ pub const ARBITER_SINGLE_STRATEGY_REF_PROFIT: f64 = 10.0;
 /// Single key-value proof/diagnostic item displayed in the unified 3-column inline card.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, ts(export, export_to = "../../src/lib/generated/"))]
 pub struct ProofItem {
     pub label: String,
     pub value: String,
@@ -79,6 +81,8 @@ pub struct ArbiterCandidate {
 /// Representative top item contributed by one active strategy into the equal-weight geometric anchor.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, ts(export, export_to = "../../src/lib/generated/"))]
 pub struct StrategyLeaderSummary {
     pub strategy_kind: String,
     pub strategy_id: String,

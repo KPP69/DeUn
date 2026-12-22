@@ -618,10 +618,10 @@ describe("Frontend repo-wide static & design gates", () => {
   it("static_strategy_list_id_confirm_and_ds_tokens_gate: StrategyList resolves confirm targets by ID and no production file uses undefined legacy tokens", () => {
     const srcRoot: string = fileURLToPath(new URL("../", import.meta.url));
     const text: string = readFileSync(join(srcRoot, "components/strategy/StrategyList.tsx"), "utf8");
-    expect(text).toContain("pendingDisablePairId");
-    expect(text).toContain("pendingDeletePairId");
-    expect(text).toContain("pendingDisableSubKey");
-    expect(text).toContain("pendingDeleteSubKey");
+    expect(text).toContain("type PendingAction");
+    expect(text).toContain("pendingAction.pairId");
+    expect(text).toContain("pendingAction.subId");
+    expect(text).toContain("resolvedPairs.find((p) => p.id === pendingAction.pairId)");
 
     const walk = (dir: string, out: string[] = []): string[] => {
       for (const entry of readdirSync(dir, { withFileTypes: true })) {

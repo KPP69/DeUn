@@ -9,6 +9,8 @@ use crate::strategy::LegRef;
 
 /// Which leg executes as Maker (Post-Only) during open/close.
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, ts(export, export_to = "../../src/lib/generated/"))]
 pub enum MakerLegMode {
     /// Automatically choose the leg with greater taker-minus-maker fee savings.
     #[default]
@@ -38,6 +40,8 @@ impl From<MakerLegMode> for MakerFeeRole {
 /// Complete parameter set for `费率对冲轮换` (`kind = "rotation"`).
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase", default)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, ts(export, export_to = "../../src/lib/generated/"))]
 pub struct RotationParams {
     /// Single-leg margin in USD (Card 3).
     pub margin_per_leg_usd: f64,

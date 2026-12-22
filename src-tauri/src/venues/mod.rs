@@ -23,6 +23,8 @@ pub mod ondoperps;
 /// the frontend schema.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, ts(export, export_to = "../../src/lib/generated/"))]
 pub struct VenueCapabilities {
     pub trading: bool,
     pub trigger_orders: bool,
@@ -366,6 +368,8 @@ pub fn by_id(id: &str) -> Option<&'static dyn Venue> {
 /// frontend table.
 #[derive(serde::Serialize, Debug)]
 #[serde(rename_all = "camelCase")]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, ts(export, export_to = "../../src/lib/generated/"))]
 pub struct VenueSchemaField {
     pub key: &'static str,
     pub label: &'static str,
@@ -386,6 +390,8 @@ pub struct VenueSchemaField {
 /// One venue as the account form sees it.
 #[derive(serde::Serialize, Debug)]
 #[serde(rename_all = "camelCase")]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, ts(export, export_to = "../../src/lib/generated/"))]
 pub struct VenueSchema {
     pub id: &'static str,
     pub name: &'static str,

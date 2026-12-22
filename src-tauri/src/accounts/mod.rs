@@ -18,6 +18,8 @@ use crate::vault::{VaultError, VaultStore};
 
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, ts(export, export_to = "../../src/lib/generated/"))]
 pub struct AccountView {
     pub id: String,
     pub label: String,

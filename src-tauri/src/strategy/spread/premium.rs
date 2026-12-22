@@ -262,6 +262,8 @@ fn cached_midline_summary(
 /// One bandwidth tier's expected trigger minutes per day of observation.
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, ts(export, export_to = "../../src/lib/generated/"))]
 pub struct TriggerTier {
     pub bandwidth: f64,
     /// Combined (either direction) trigger minutes per day.

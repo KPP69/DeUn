@@ -81,6 +81,8 @@ pub async fn search_market_info(
 
 #[derive(serde::Serialize)]
 #[serde(rename_all = "camelCase")]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, ts(export, export_to = "../../src/lib/generated/"))]
 pub struct CatalogRefresh {
     pub count: usize,
     pub updated_at: i64,
@@ -128,6 +130,8 @@ pub async fn refresh_quotes(
 /// command — reads memory only.
 #[derive(serde::Serialize)]
 #[serde(rename_all = "camelCase")]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, ts(export, export_to = "../../src/lib/generated/"))]
 pub struct VenueCatalogStatus {
     pub exchange_id: String,
     pub updated_at: Option<i64>,
@@ -137,6 +141,8 @@ pub struct VenueCatalogStatus {
 
 #[derive(serde::Serialize)]
 #[serde(rename_all = "camelCase")]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, ts(export, export_to = "../../src/lib/generated/"))]
 pub struct CatalogStatus {
     pub venues: Vec<VenueCatalogStatus>,
     pub log_dir: String,

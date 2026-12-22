@@ -9,6 +9,8 @@ use crate::portable::PortablePaths;
 /// Persisted closed-round PnL & execution summary for a strategy instance.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, ts(export, export_to = "../../src/lib/generated/"))]
 pub struct StrategyRecord {
     pub id: String,
     pub strategy_id: String,
