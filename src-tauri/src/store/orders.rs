@@ -299,7 +299,7 @@ impl OrderStore {
     }
 
     fn evict_old_terminal_orders(&self) {
-        let evicted: Vec<(String, String, String)> = {
+        let evicted: Vec<(String, String, String, bool)> = {
             let mut m = crate::core::util::write_recover(&self.orders);
             let mut q = crate::core::util::lock_recover(&self.terminal_queue);
             let total_terminal = q.len();
@@ -315,7 +315,11 @@ impl OrderStore {
                     break;
                 };
                 if let Some(removed) = m.remove(&key) {
-                    dropped.push((key, removed.order_id, removed.account_id));
+                    let still_owned = !removed.order_id.is_empty()
+                        && m.values().any(|o| {
+                            o.account_id == removed.account_id && o.order_id == removed.order_id
+                        });
+                    dropped.push((key, removed.order_id, removed.account_id, still_owned));
                 }
             }
             self.terminal_count
@@ -326,7 +330,7 @@ impl OrderStore {
             if self.has_fills.load(std::sync::atomic::Ordering::Acquire) {
                 let mut f = crate::core::util::write_recover(&self.fills);
                 let mut removed_rows = 0usize;
-                for (cloid, oid, acc) in &evicted {
+                for (cloid, oid, acc, _) in &evicted {
                     if let Some(v) = f.remove(cloid) {
                         removed_rows = removed_rows.saturating_add(v.len());
                     }
@@ -356,16 +360,16 @@ impl OrderStore {
             }
             {
                 let mut idx = crate::core::util::write_recover(&self.oid_to_cloid);
-                for (_, oid, acc) in &evicted {
-                    if !oid.is_empty() {
+                for (_, oid, acc, still_owned) in &evicted {
+                    if !oid.is_empty() && !still_owned {
                         idx.remove(&(acc.clone(), oid.clone()));
                     }
                 }
             }
             {
                 let mut owners_map = crate::core::util::write_recover(&self.oid_owners);
-                for (_, oid, acc) in &evicted {
-                    if !oid.is_empty() {
+                for (_, oid, acc, still_owned) in &evicted {
+                    if !oid.is_empty() && !still_owned {
                         if let Some(owners) = owners_map.get_mut(oid) {
                             owners.retain(|a| a != acc);
                             if owners.is_empty() {
@@ -377,7 +381,7 @@ impl OrderStore {
             }
             if self.has_notifiers.load(std::sync::atomic::Ordering::Acquire) {
                 let mut notifiers = crate::core::util::lock_recover(&self.order_notifiers);
-                for (cloid, _, _) in &evicted {
+                for (cloid, _, _, _) in &evicted {
                     notifiers.remove(cloid);
                 }
                 if notifiers.is_empty() {
@@ -387,7 +391,7 @@ impl OrderStore {
             }
             if self.has_watermarks.load(std::sync::atomic::Ordering::Acquire) {
                 let mut wm = crate::core::util::lock_recover(&self.fill_watermarks);
-                for (cloid, oid, acc) in &evicted {
+                for (cloid, oid, acc, _) in &evicted {
                     wm.remove(&(acc.clone(), cloid.clone()));
                     if !oid.is_empty() {
                         wm.remove(&(acc.clone(), oid.clone()));
@@ -608,6 +612,7 @@ impl OrderStore {
     pub fn insert(&self, mut info: OrderInfo) {
         let mut post_insert_info: Option<OrderInfo> = None;
         let mut plain_oid_idx: Option<((String, String), String)> = None;
+        let mut stale_oid_owner: Option<(String, String)> = None;
         let need_evict = {
             let mut m = crate::core::util::write_recover(&self.orders);
             let existing = m.get(&info.client_order_id);
@@ -684,6 +689,13 @@ impl OrderStore {
                     || self.has_notifiers.load(std::sync::atomic::Ordering::Acquire)
                     || (!info.order_id.is_empty()
                         && self.has_watermarks.load(std::sync::atomic::Ordering::Acquire));
+                let prev_owner = m
+                    .get(&info.client_order_id)
+                    .filter(|p| {
+                        !p.order_id.is_empty()
+                            && (p.account_id != info.account_id || p.order_id != info.order_id)
+                    })
+                    .map(|p| (p.account_id.clone(), p.order_id.clone()));
                 let cloid_key = info.client_order_id.clone();
                 if need_clone {
                     post_insert_info = Some(info.clone());
@@ -697,11 +709,30 @@ impl OrderStore {
                     }
                     m.insert(cloid_key, info);
                 }
+                if let Some((old_acc, old_oid)) = prev_owner {
+                    let still_owned = m
+                        .values()
+                        .any(|o| o.account_id == old_acc && o.order_id == old_oid);
+                    if !still_owned {
+                        stale_oid_owner = Some((old_acc, old_oid));
+                    }
+                }
                 is_term && self.terminal_count.load(std::sync::atomic::Ordering::Acquire) > MAX_TERMINAL_ORDERS
             } else {
                 false
             }
         };
+        if let Some((old_acc, old_oid)) = stale_oid_owner {
+            crate::core::util::write_recover(&self.oid_to_cloid)
+                .remove(&(old_acc.clone(), old_oid.clone()));
+            let mut owners_map = crate::core::util::write_recover(&self.oid_owners);
+            if let Some(owners) = owners_map.get_mut(&old_oid) {
+                owners.retain(|a| a != &old_acc);
+                if owners.is_empty() {
+                    owners_map.remove(&old_oid);
+                }
+            }
+        }
         if let Some(((acc, oid), cloid_val)) = plain_oid_idx {
             crate::core::util::write_recover(&self.oid_to_cloid)
                 .insert((acc.clone(), oid.clone()), cloid_val);
@@ -1157,11 +1188,7 @@ impl OrderStore {
         {
             let orders_guard = crate::core::util::read_recover(&self.orders);
             for (cloid, o) in orders_guard.iter() {
-                let origin_ok = o.origin == expected_origin
-                    || o.origin
-                        .strip_prefix(expected_origin)
-                        .is_some_and(|rest| rest.starts_with(':'));
-                if !origin_ok {
+                if !origin_matches_prefix(&o.origin, expected_origin) {
                     continue;
                 }
                 if o.created_at < since_ms || o.created_at > hi_ord {

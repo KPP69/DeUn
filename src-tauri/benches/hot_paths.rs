@@ -300,9 +300,231 @@ fn bench_catalog_hot_lookups(iters: usize) {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+fn bench_order_book_with_deletes(iters: usize) {
+    let mut book = BookState::new();
+    let init_bids: Vec<(f64, f64)> = (0..40)
+        .map(|k| (90_000.0 - (k as f64) * 0.5, 1.0 + (k as f64) * 0.1))
+        .collect();
+    let init_asks: Vec<(f64, f64)> = (0..40)
+        .map(|k| (90_001.0 + (k as f64) * 0.5, 1.0 + (k as f64) * 0.1))
+        .collect();
+    book.apply_snapshot_with_nonce(Some(0), &init_bids, &init_asks)
+        .expect("bench init snapshot");
+
+    let mut samples = Vec::with_capacity(iters);
+    let suite_start = Instant::now();
+    for i in 0..iters {
+        let prev = i as u64;
+        let next = prev + 1;
+        let offset = (i % 5) as f64;
+        let bid_px = 90_000.0 - offset * 0.5;
+        let ask_px = 90_001.0 + offset * 0.5;
+        let qty = if i.is_multiple_of(2) { 0.0 } else { 1.5 };
+
+        let t0 = Instant::now();
+        book.apply_delta(&[(bid_px, qty)], &[(ask_px, qty)], Some(prev), Some(next))
+            .expect("contiguous non-crossed delta with deletes");
+        let snap = book.to_book("hyperliquid", "BTC", 5, i as i64);
+        black_box((
+            snap.bids.first().map(|l| l.0),
+            snap.asks.first().map(|l| l.0),
+        ));
+        samples.push(t0.elapsed().as_nanos());
+    }
+    report(
+        "order_book_delta_with_deletes",
+        &mut samples,
+        suite_start.elapsed().as_nanos(),
+    );
+}
+
+fn bench_event_bus_publish_6_venues(iters: usize) {
+    use deun_lib::bus::EventBus;
+    use deun_lib::core::types::{OrderBook, PriceLevel};
+    use std::sync::{Arc, Barrier};
+
+    const VENUES: [&str; 6] = [
+        "hyperliquid",
+        "entropy",
+        "lighter",
+        "lighter_robinhood",
+        "arcus",
+        "ondoperps",
+    ];
+    let per_venue = (iters / VENUES.len()).max(1);
+    let bus = Arc::new(EventBus::new(256));
+    let gate = Arc::new(Barrier::new(VENUES.len()));
+
+    let suite_start = Instant::now();
+    let mut handles = Vec::with_capacity(VENUES.len());
+    for (vi, &venue) in VENUES.iter().enumerate() {
+        let b = Arc::clone(&bus);
+        let g = Arc::clone(&gate);
+        handles.push(std::thread::spawn(move || {
+            let slots: Vec<_> = (0..20)
+                .map(|s| b.get_or_register_slot(venue, &format!("SYM{s}")))
+                .collect();
+            let mut local = Vec::with_capacity(per_venue);
+            g.wait();
+            for i in 0..per_venue {
+                let slot = &slots[i % slots.len()];
+                let book = Arc::new(OrderBook {
+                    adapter_id: venue.to_string(),
+                    symbol: slot.symbol.to_string(),
+                    bids: vec![PriceLevel(90_000.0 - vi as f64, 1.0)],
+                    asks: vec![PriceLevel(90_001.0 + vi as f64, 1.0)],
+                    ts: 1_700_000_000_000 + i as i64,
+                });
+                let t0 = Instant::now();
+                b.publish_slot(slot, book);
+                local.push(t0.elapsed().as_nanos());
+            }
+            local
+        }));
+    }
+    let mut samples = Vec::with_capacity(per_venue * VENUES.len());
+    for h in handles {
+        samples.extend(h.join().expect("venue publisher join"));
+    }
+    report(
+        "event_bus_publish_6_venues",
+        &mut samples,
+        suite_start.elapsed().as_nanos(),
+    );
+}
+
+fn bench_order_store_foreign_owner(iters: usize) {
+    let store = OrderStore::new();
+    for i in 0..500usize {
+        let mut o = make_terminal_order(i);
+        o.account_id = if i.is_multiple_of(2) {
+            "acc-a".to_string()
+        } else {
+            "acc-b".to_string()
+        };
+        store.insert(o);
+    }
+    let mut samples = Vec::with_capacity(iters);
+    let suite_start = Instant::now();
+    for i in 0..iters {
+        let idx = i % 500;
+        let cloid = format!("cloid-{idx}");
+        let oid = format!("oid-{idx}");
+        let t0 = Instant::now();
+        for _ in 0..10 {
+            black_box(store.is_owned_by_other_account("acc-a", &cloid, &oid));
+        }
+        samples.push(t0.elapsed().as_nanos());
+    }
+    report(
+        "order_store_foreign_owner_500x10",
+        &mut samples,
+        suite_start.elapsed().as_nanos(),
+    );
+}
+
+fn bench_catalog_market_id_lookup(iters: usize) {
+    let root = std::env::temp_dir().join(format!("deun-bench-mid-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let data_dir = root.join("data");
+    let paths = deun_lib::portable::PortablePaths {
+        db_path: data_dir.join("deun.db"),
+        log_dir: data_dir.join("logs"),
+        vault_key_path: data_dir.join("vault.key"),
+        vault_enc_path: data_dir.join("vault.enc"),
+        root: root.clone(),
+        data_dir,
+    };
+    let db =
+        std::sync::Arc::new(deun_lib::data_engine::DataEngine::open(paths).expect("bench db"));
+    let bus = deun_lib::bus::EventBus::new(16);
+    let catalog = deun_lib::market::catalog::MarketCatalog::with_db(bus, db);
+    let rows: Vec<_> = (0..200usize)
+        .map(|si| deun_lib::core::market::Instrument {
+            exchange_id: "lighter".to_string(),
+            symbol: format!("SYM{si}"),
+            market_id: Some(si as u64),
+            tick_size: Some(0.01),
+            step_size: Some(0.01),
+            min_notional: Some(10.0),
+            max_leverage: Some(20.0),
+            funding_interval_h: Some(1.0),
+            settlement_currency: "USDC".to_string(),
+            status: "trading".to_string(),
+            updated_at: 1_700_000_000_000,
+            maintenance_margin_fraction: Some(0.025),
+        })
+        .collect();
+    catalog.replace_rows_for_bench("lighter", &rows);
+
+    let mut samples = Vec::with_capacity(iters);
+    let suite_start = Instant::now();
+    for i in 0..iters {
+        let mid = (i % 200) as u64;
+        let t0 = Instant::now();
+        let sym = catalog.symbol_for_market_id("lighter", mid);
+        black_box(sym);
+        samples.push(t0.elapsed().as_nanos());
+    }
+    report(
+        "catalog_market_id_o1_lookup",
+        &mut samples,
+        suite_start.elapsed().as_nanos(),
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+fn bench_hl_sign_l1_action(iters: usize) {
+    use deun_lib::core::signing::{sign_l1_action, Mp};
+
+    let secret = [0x11u8; 32];
+    let action = Mp::Map(vec![
+        ("type", Mp::Str("order")),
+        (
+            "orders",
+            Mp::Array(vec![Mp::Map(vec![
+                ("a", Mp::UInt(0)),
+                ("b", Mp::Bool(true)),
+                ("p", Mp::Str("90000")),
+                ("s", Mp::Str("0.01")),
+                ("r", Mp::Bool(false)),
+                (
+                    "t",
+                    Mp::Map(vec![("limit", Mp::Map(vec![("tif", Mp::Str("Gtc"))]))]),
+                ),
+                ("c", Mp::Str("0x1234567890abcdef1234567890abcdef")),
+            ])]),
+        ),
+        ("grouping", Mp::Str("na")),
+    ]);
+    // Warm OnceLock EIP-712 caches.
+    black_box(sign_l1_action(&secret, &action, 1_700_000_000_000).expect("warmup sign"));
+
+    let mut samples = Vec::with_capacity(iters);
+    let suite_start = Instant::now();
+    for i in 0..iters {
+        let nonce = 1_700_000_000_000 + i as u64;
+        let t0 = Instant::now();
+        let sig = sign_l1_action(&secret, &action, nonce).expect("bench sign");
+        black_box(sig);
+        samples.push(t0.elapsed().as_nanos());
+    }
+    report(
+        "hl_sign_l1_action_cached",
+        &mut samples,
+        suite_start.elapsed().as_nanos(),
+    );
+}
+
 fn main() {
     bench_order_book(10_000);
+    bench_order_book_with_deletes(10_000);
     bench_order_store(5_000);
+    bench_order_store_foreign_owner(5_000);
     bench_spread_signal(10_000);
     bench_catalog_hot_lookups(10_000);
+    bench_catalog_market_id_lookup(10_000);
+    bench_event_bus_publish_6_venues(6_000);
+    bench_hl_sign_l1_action(500);
 }
+

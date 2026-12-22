@@ -21,6 +21,7 @@ const KNOWN_SUFFIXES = [
   "-USDC",
   "-USDG",
   "-USD1",
+  "-PERP",
   "-USD",
   "USDT",
   "USDC",
@@ -50,7 +51,7 @@ export function splitSymbol(
   symbol: string,
   opts?: { exchangeId?: string; settlementCurrency?: string | null },
 ): { base: string; quote: string | null } {
-  const raw = stripVenuePrefix(symbol);
+  const raw = stripVenuePrefix(symbol).toUpperCase();
   let base = raw;
   let inferredQuote: string | null = null;
 
@@ -59,6 +60,8 @@ export function splitSymbol(
       base = raw.slice(0, raw.length - suffix.length);
       if (suffix === "-USD.P") {
         inferredQuote = "USD";
+      } else if (suffix === "-PERP") {
+        inferredQuote = null;
       } else {
         inferredQuote = suffix.startsWith("-") ? suffix.slice(1) : suffix;
       }

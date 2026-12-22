@@ -63,6 +63,24 @@ impl BookSlot {
         self.notify.notify_waiters();
     }
 
+    /// Atomically store an orderbook snapshot only while `self.wanted` is true.
+    /// Acquires `self.book` write lock before re-checking `wanted` so a concurrent
+    /// `clear()` after `wanted.store(false)` cannot be resurrected. Sets
+    /// `last_update_ms` to `0` on one-sided books before notifying waiters.
+    pub fn store_if_wanted(&self, book: Arc<OrderBook>, has_both_sides: bool) -> Option<bool> {
+        let mut w = crate::core::util::write_recover(&self.book);
+        if !self.wanted.load(Ordering::Acquire) {
+            return None;
+        }
+        let was_unprimed = self.last_update_ms.load(Ordering::Acquire) == 0;
+        let ts = if has_both_sides { book.ts } else { 0 };
+        *w = Some(book);
+        self.last_update_ms.store(ts, Ordering::Release);
+        drop(w);
+        self.notify.notify_waiters();
+        Some(was_unprimed)
+    }
+
     /// Clear the cached orderbook snapshot and reset `last_update_ms` to 0.
     pub fn clear(&self) {
         *crate::core::util::write_recover(&self.book) = None;
@@ -71,6 +89,7 @@ impl BookSlot {
 }
 
 type NotifyMap = HashMap<String, HashMap<String, Arc<Notify>>>;
+type BookSlotMap = HashMap<(String, String), Arc<BookSlot>>;
 
 /// Dual-channel EventBus (v4.0):
 /// - Control events (`OrderUpdate`, `AccountLive`, `Log`, `CatalogUpdated`) flow
@@ -84,7 +103,7 @@ type NotifyMap = HashMap<String, HashMap<String, Arc<Notify>>>;
 pub struct EventBus {
     control_tx: broadcast::Sender<AppEvent>,
     book_tx: broadcast::Sender<Arc<OrderBook>>,
-    slots: Arc<RwLock<HashMap<(String, String), Arc<BookSlot>>>>,
+    slots: Arc<RwLock<BookSlotMap>>,
     book_notifiers: Arc<RwLock<NotifyMap>>,
     exchange_notifiers: Arc<RwLock<HashMap<String, Arc<Notify>>>>,
     recent_logs: Arc<Mutex<VecDeque<LogEntry>>>,
@@ -128,6 +147,23 @@ impl EventBus {
     /// without acquiring the global `slots` map lock.
     pub fn publish_slot(&self, slot: &BookSlot, arc_book: Arc<OrderBook>) {
         slot.store(Arc::clone(&arc_book));
+        self.notify_and_broadcast_slot(slot, arc_book);
+    }
+
+    /// Atomic wanted-checked hot-path orderbook publish into a `BookSlot`.
+    /// Returns `Some(was_unprimed)` if stored, or `None` if the slot is no longer wanted.
+    pub fn publish_slot_if_wanted(
+        &self,
+        slot: &BookSlot,
+        arc_book: Arc<OrderBook>,
+        has_both_sides: bool,
+    ) -> Option<bool> {
+        let was_unprimed = slot.store_if_wanted(Arc::clone(&arc_book), has_both_sides)?;
+        self.notify_and_broadcast_slot(slot, arc_book);
+        Some(was_unprimed)
+    }
+
+    fn notify_and_broadcast_slot(&self, slot: &BookSlot, arc_book: Arc<OrderBook>) {
         {
             let n = crate::core::util::read_recover(&self.book_notifiers);
             if let Some(notify) = n

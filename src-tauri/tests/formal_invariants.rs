@@ -2187,3 +2187,360 @@ fn arbiter_rank_geometric_anchor_finite_invariants() {
         }
     }
 }
+
+// ============================================================================
+// 7. Wave 4 Formal Invariants (INV-17 .. INV-22)
+// ============================================================================
+
+#[test]
+fn inv17_origin_matches_prefix_closure_and_sibling_isolation() {
+    use deun_lib::store::orders::{origin_matches_prefix, OrderStore};
+    use proptest::prelude::*;
+
+    fn mk_origin_order(cloid: &str, origin: &str, status: OrderStatus, ts: i64) -> OrderInfo {
+        let mut o = make_order(status, ts);
+        o.client_order_id = cloid.to_string();
+        o.order_id = format!("oid-{cloid}");
+        o.origin = origin.to_string();
+        o.created_at = ts;
+        o
+    }
+
+    let mut runner = proptest::test_runner::TestRunner::default();
+    let strategy = (
+        "[a-z0-9]{1,8}",
+        prop_oneof![Just(""), Just(":close"), Just(":reconcile"), Just(":orphan")],
+        prop_oneof![Just("0"), Just("1"), Just("a"), Just("_x")],
+    );
+    runner
+        .run(&strategy, |(id, suffix, sibling_tail)| {
+            let parent = format!("strategy:{id}");
+            let child = format!("{parent}{suffix}");
+            let sibling = format!("{parent}{sibling_tail}");
+
+            prop_assert!(origin_matches_prefix(&child, &parent));
+            prop_assert!(!origin_matches_prefix(&sibling, &parent));
+
+            // OrderStore gate methods must gate all child origins and ignore siblings.
+            let now = 1_700_000_010_000i64;
+            let store_active = OrderStore::new();
+            store_active.insert(mk_origin_order("c-sib", &sibling, OrderStatus::Open, now));
+            prop_assert!(!store_active.has_active_for_origin(&parent));
+
+            store_active.insert(mk_origin_order("c-child", &child, OrderStatus::Open, now));
+            prop_assert!(store_active.has_active_for_origin(&parent));
+
+            let store_unres = OrderStore::new();
+            store_unres.insert(mk_origin_order(
+                "u-sib",
+                &sibling,
+                OrderStatus::Unresolved,
+                now,
+            ));
+            prop_assert!(!store_unres.has_any_unresolved_for_origin(&parent));
+            prop_assert!(store_unres
+                .fresh_unresolved_for_origin(&parent, now, 60_000)
+                .is_none());
+
+            store_unres.insert(mk_origin_order(
+                "u-child",
+                &child,
+                OrderStatus::Unresolved,
+                now,
+            ));
+            prop_assert!(store_unres.has_any_unresolved_for_origin(&parent));
+            prop_assert!(store_unres
+                .fresh_unresolved_for_origin(&parent, now, 60_000)
+                .is_some());
+            Ok(())
+        })
+        .expect("inv17 proptest");
+}
+
+#[test]
+fn inv18_order_store_o1_foreign_owner_matches_full_scan() {
+    use deun_lib::store::orders::OrderStore;
+    use proptest::prelude::*;
+
+    fn brute_force_foreign(
+        store: &OrderStore,
+        my_account_id: &str,
+        cloid: &str,
+        oid: &str,
+    ) -> bool {
+        store.list().iter().any(|o| {
+            o.account_id != my_account_id
+                && ((!cloid.is_empty() && o.client_order_id == cloid)
+                    || (!oid.is_empty() && (o.client_order_id == oid || o.order_id == oid)))
+        })
+    }
+
+    let mut runner = proptest::test_runner::TestRunner::default();
+    let op_strat = prop::collection::vec(
+        (0u8..3, 0u16..16, 0u16..12, any::<bool>()),
+        1..40,
+    );
+    runner
+        .run(&op_strat, |ops| {
+            let store = OrderStore::new();
+            let accounts = ["acc-a", "acc-b", "acc-c"];
+            for (step_idx, &(acc_idx, cloid_n, oid_n, remove_mid)) in ops.iter().enumerate() {
+                if remove_mid && step_idx == ops.len() / 2 {
+                    store.remove_account(accounts[acc_idx as usize]);
+                } else {
+                    let mut o = make_order(OrderStatus::Open, 1_700_000_000_000 + step_idx as i64);
+                    o.account_id = accounts[acc_idx as usize].to_string();
+                    o.client_order_id = format!("cl-{cloid_n}");
+                    o.order_id = format!("oid-{oid_n}");
+                    store.insert(o);
+                }
+
+                for &probe_acc in &accounts {
+                    for p in 0u16..16 {
+                        let cl = format!("cl-{p}");
+                        let oid = format!("oid-{}", p % 12);
+                        let fast = store.is_owned_by_other_account(probe_acc, &cl, &oid);
+                        let slow = brute_force_foreign(&store, probe_acc, &cl, &oid);
+                        prop_assert_eq!(
+                            fast,
+                            slow,
+                            "mismatch for acc={} cl={} oid={}",
+                            probe_acc,
+                            cl,
+                            oid
+                        );
+                    }
+                }
+            }
+            Ok(())
+        })
+        .expect("inv18 proptest");
+}
+
+#[test]
+fn inv19_is_flat_fail_closed_on_non_finite_inputs() {
+    use deun_lib::core::precision::is_flat;
+    use proptest::prelude::*;
+
+    let non_finite = [f64::NAN, f64::INFINITY, f64::NEG_INFINITY];
+    for &nf in &non_finite {
+        for &finite in &[0.0, 1e-12, 0.01, 1.0, 1_000_000.0, -1.0] {
+            assert!(!is_flat(nf, finite), "is_flat({nf}, {finite}) must be false");
+            assert!(!is_flat(finite, nf), "is_flat({finite}, {nf}) must be false");
+        }
+        for &nf2 in &non_finite {
+            assert!(!is_flat(nf, nf2), "is_flat({nf}, {nf2}) must be false");
+        }
+    }
+
+    let mut runner = proptest::test_runner::TestRunner::default();
+    runner
+        .run(&(prop::num::f64::ANY, prop::num::f64::ANY), |(qty, step)| {
+            if !qty.is_finite() || !step.is_finite() {
+                prop_assert!(!is_flat(qty, step));
+            }
+            Ok(())
+        })
+        .expect("inv19 proptest");
+}
+
+#[test]
+fn inv20_book_slot_concurrent_publish_and_read_no_deadlock() {
+    use deun_lib::bus::EventBus;
+    use deun_lib::core::types::OrderBook;
+
+    const VENUES: [&str; 6] = [
+        "hyperliquid",
+        "entropy",
+        "lighter",
+        "lighter_robinhood",
+        "arcus",
+        "ondoperps",
+    ];
+    const ITERS: i64 = 300;
+
+    let bus = Arc::new(EventBus::new(128));
+    let gate = Arc::new(Barrier::new(VENUES.len() + 2));
+    let done = Arc::new(AtomicBool::new(false));
+    let slots: Vec<_> = VENUES
+        .iter()
+        .map(|v| bus.get_or_register_slot(v, "BTC"))
+        .collect();
+
+    let mut handles = Vec::with_capacity(VENUES.len() + 2);
+    for (vi, slot) in slots.iter().cloned().enumerate() {
+        let b = Arc::clone(&bus);
+        let g = Arc::clone(&gate);
+        handles.push(thread::spawn(move || {
+            g.wait();
+            for i in 1..=ITERS {
+                let ts = 1_700_000_000_000 + i;
+                let book = Arc::new(OrderBook {
+                    adapter_id: VENUES[vi].to_string(),
+                    symbol: "BTC".to_string(),
+                    bids: vec![PriceLevel(90_000.0 - vi as f64, 1.0)],
+                    asks: vec![PriceLevel(90_001.0 + vi as f64, 1.0)],
+                    ts,
+                });
+                b.publish_slot(&slot, book);
+            }
+        }));
+    }
+
+    for _ in 0..2 {
+        let r_slots = slots.clone();
+        let g = Arc::clone(&gate);
+        let d = Arc::clone(&done);
+        handles.push(thread::spawn(move || {
+            let mut last_ts = vec![0i64; r_slots.len()];
+            g.wait();
+            while !d.load(Ordering::Acquire) {
+                for (idx, slot) in r_slots.iter().enumerate() {
+                    if let Some(book) = slot.get() {
+                        assert!(!book.bids.is_empty() && !book.asks.is_empty());
+                        assert!(
+                            book.ts >= last_ts[idx],
+                            "BookSlot ts regressed for venue {idx}: {} < {}",
+                            book.ts,
+                            last_ts[idx]
+                        );
+                        last_ts[idx] = book.ts;
+                    }
+                }
+                thread::yield_now();
+            }
+        }));
+    }
+
+    // First join all 6 publisher threads, then stop readers and verify final timestamps.
+    let writer_handles: Vec<_> = handles.drain(..VENUES.len()).collect();
+    for h in writer_handles {
+        h.join().expect("publisher join");
+    }
+    done.store(true, Ordering::Release);
+    for h in handles {
+        h.join().expect("reader join");
+    }
+    for slot in &slots {
+        let ts = slot.last_update_ms.load(Ordering::Acquire);
+        assert_eq!(ts, 1_700_000_000_000 + ITERS);
+        assert!(slot.get().is_some());
+    }
+}
+
+#[test]
+fn inv21_order_book_stack_delete_matches_hashmap_reference() {
+    use proptest::prelude::*;
+
+    fn ref_best(
+        init: &[(f64, f64)],
+        updates: &[(f64, f64)],
+        desc: bool,
+    ) -> Option<f64> {
+        let mut map: HashMap<u64, (f64, f64)> = HashMap::new();
+        for &(p, q) in init {
+            if p.is_finite() && p > 0.0 && q.is_finite() && q > 0.0 {
+                map.insert(p.to_bits(), (p, q));
+            }
+        }
+        for &(p, q) in updates {
+            if !p.is_finite() || p <= 0.0 || !q.is_finite() || q < 0.0 {
+                continue;
+            }
+            if q == 0.0 {
+                map.remove(&p.to_bits());
+            } else {
+                map.insert(p.to_bits(), (p, q));
+            }
+        }
+        map.values().map(|&(p, _)| p).reduce(|a, b| {
+            if desc {
+                a.max(b)
+            } else {
+                a.min(b)
+            }
+        })
+    }
+
+    let init_bids: Vec<(f64, f64)> = (0..20).map(|k| (100.0 - k as f64, 1.0)).collect();
+    let init_asks: Vec<(f64, f64)> = (0..20).map(|k| (101.0 + k as f64, 1.0)).collect();
+
+    let mut runner = proptest::test_runner::TestRunner::default();
+    let delta_strat = (
+        prop::collection::vec((85u32..100, 0u8..4), 1..=24),
+        prop::collection::vec((101u32..116, 0u8..4), 1..=24),
+    );
+    runner
+        .run(&delta_strat, |(bid_raw, ask_raw)| {
+            let bid_upd: Vec<(f64, f64)> = bid_raw
+                .into_iter()
+                .map(|(p, q)| (p as f64, q as f64))
+                .collect();
+            let ask_upd: Vec<(f64, f64)> = ask_raw
+                .into_iter()
+                .map(|(p, q)| (p as f64, q as f64))
+                .collect();
+
+            let exp_bid = ref_best(&init_bids, &bid_upd, true);
+            let exp_ask = ref_best(&init_asks, &ask_upd, false);
+            let is_crossed = matches!((exp_bid, exp_ask), (Some(b), Some(a)) if b >= a);
+
+            let mut book = BookState::new();
+            book.apply_snapshot_with_nonce(Some(1), &init_bids, &init_asks)
+                .expect("seed snapshot");
+            let res = book.apply_delta(&bid_upd, &ask_upd, Some(1), Some(2));
+            if is_crossed {
+                let is_crossed = matches!(res, Err(BookGap::Crossed { .. })); prop_assert!(is_crossed);
+            } else {
+                prop_assert!(res.is_ok());
+                let snap = book.to_book("lighter", "BTC", 5, 100);
+                prop_assert_eq!(snap.bids.first().map(|l| l.0), exp_bid);
+                prop_assert_eq!(snap.asks.first().map(|l| l.0), exp_ask);
+            }
+            Ok(())
+        })
+        .expect("inv21 proptest");
+}
+
+#[test]
+fn inv22_hl_sign_l1_action_cached_eip712_deterministic() {
+    use deun_lib::core::signing::{sign_l1_action, Mp};
+
+    let secret = [0x11u8; 32];
+    let action = Mp::Map(vec![
+        ("type", Mp::Str("order")),
+        (
+            "orders",
+            Mp::Array(vec![Mp::Map(vec![
+                ("a", Mp::UInt(0)),
+                ("b", Mp::Bool(true)),
+                ("p", Mp::Str("90000")),
+                ("s", Mp::Str("0.01")),
+                ("r", Mp::Bool(false)),
+                (
+                    "t",
+                    Mp::Map(vec![("limit", Mp::Map(vec![("tif", Mp::Str("Gtc"))]))]),
+                ),
+                ("c", Mp::Str("0x1234567890abcdef1234567890abcdef")),
+            ])]),
+        ),
+        ("grouping", Mp::Str("na")),
+    ]);
+    let nonce = 1_700_000_000_000u64;
+
+    let first = sign_l1_action(&secret, &action, nonce).expect("first signature");
+    for _ in 0..8 {
+        let again = sign_l1_action(&secret, &action, nonce).expect("repeated signature");
+        assert_eq!(again, first);
+    }
+    assert_eq!(first.v, 27);
+    assert_eq!(
+        first.r,
+        "0xe10269ab7ef1aeb276caed45037bc41ef59cdc51e09a09d5f8019958e5e0a00b"
+    );
+    assert_eq!(
+        first.s,
+        "0x78c359113c7f8ce401cfaeba766be53bf7239481b9bd74a0f0dcc917a9118e97"
+    );
+}
+

@@ -25,7 +25,18 @@ export function useInvoke<T>(fn: () => Promise<T>, deps: unknown[]): InvokeResul
   fnRef.current = fn;
   const refresh = useCallback(() => setTick((t) => t + 1), []);
 
-  const depsKey = JSON.stringify(deps);
+  const prevDepsRef = useRef<unknown[] | null>(null);
+  const depsVersionRef = useRef(0);
+  const prev = prevDepsRef.current;
+  if (
+    prev === null ||
+    prev.length !== deps.length ||
+    deps.some((d, i) => !Object.is(d, prev[i]))
+  ) {
+    prevDepsRef.current = deps;
+    depsVersionRef.current += 1;
+  }
+  const depsVersion = depsVersionRef.current;
 
   useEffect(() => {
     let cancelled = false;
@@ -45,7 +56,7 @@ export function useInvoke<T>(fn: () => Promise<T>, deps: unknown[]): InvokeResul
     return () => {
       cancelled = true;
     };
-  }, [tick, depsKey]);
+  }, [tick, depsVersion]);
 
   return { data, loading, error, refresh };
 }

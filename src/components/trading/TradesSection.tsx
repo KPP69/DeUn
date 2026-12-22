@@ -1,5 +1,6 @@
 import { useMemo } from "react";
-import { Badge, Button, DataTable, EmptyState, SymbolLabel } from "../ui";
+import { Badge, DataTable, EmptyState, SymbolLabel } from "../ui";
+import StalePollBanner from "../ui/StalePollBanner";
 import PageState from "../PageState";
 import { fmtPrice, fmtQty, fmtTimeSmart } from "../../lib/format";
 import type { OrderInfo, TradeInfo } from "../../lib/types";
@@ -48,12 +49,11 @@ export default function TradesSection({
   ) : (
     <div>
       {error && (
-        <div className="mb-2 flex items-center justify-between gap-2 rounded-ds-md border border-ds-warn/50 bg-ds-warn/10 px-3 py-1.5 text-xs text-ds-warn">
-          <span className="truncate">成交刷新暂时失败（保留上次数据）：{error}</span>
-          <Button size="sm" variant="secondary" onClick={onRetry}>
-            重试
-          </Button>
-        </div>
+        <StalePollBanner
+          error={error}
+          onRetry={onRetry}
+          prefix="成交刷新暂时失败（保留上次数据）："
+        />
       )}
       <DataTable
       headers={["时间", "账户 · 交易所", "标的", "方向", "数量", "价格", "手续费", "来源"]}

@@ -1759,3 +1759,66 @@ fn ").map(|i| i + 1).unwrap_or(rest.len());
         "select_idle_candidates_for_timing must never scale tiered row.rank_score"
     );
 }
+
+/// Gate 21: Wave 0 & Wave 1 regression static gates.
+/// - `net/ws.rs` must set `set_nodelay(true)` on both direct and proxy TCP sockets.
+/// - `store/orders.rs` must use `origin_matches_prefix` in all 3 origin gate methods.
+/// - `data_engine/mod.rs` must index `trade_fills(client_order_id)` via `idx_trade_fills_cloid`.
+/// - `venues/arcus/order.rs` must exempt `req.reduce_only` from the 10% mark-price rejection.
+#[test]
+fn wave0_wave1_regression_static_gates_hold() {
+    use std::fs;
+    use std::path::Path;
+
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+
+    // 1) TCP_NODELAY on direct + proxy WebSocket connections.
+    let ws_raw = fs::read_to_string(src.join("net/ws.rs")).expect("read net/ws.rs");
+    let ws_prod = ws_raw.split("#[cfg(test)]").next().unwrap_or(&ws_raw);
+    let nodelay_count = ws_prod.matches("set_nodelay(true)").count();
+    assert!(
+        nodelay_count >= 2,
+        "net/ws.rs must call set_nodelay(true) on both direct and proxy sockets (found {nodelay_count})"
+    );
+
+    // 2) origin_matches_prefix in all 3 OrderStore gate methods.
+    let orders_raw = fs::read_to_string(src.join("store/orders.rs")).expect("read store/orders.rs");
+    let orders_prod = orders_raw.split("\n#[cfg(test)]\nmod tests").next().unwrap_or(&orders_raw);
+    for fn_sig in [
+        "pub fn has_active_for_origin(",
+        "pub fn fresh_unresolved_for_origin(",
+        "pub fn has_any_unresolved_for_origin(",
+    ] {
+        let start = orders_prod
+            .find(fn_sig)
+            .unwrap_or_else(|| panic!("missing `{fn_sig}` in store/orders.rs"));
+        let rest = &orders_prod[start..];
+        let end = rest[1..]
+            .find("\n    pub fn ")
+            .map(|i| i + 1)
+            .unwrap_or(rest.len());
+        let body = &rest[..end];
+        assert!(
+            body.contains("origin_matches_prefix("),
+            "`{fn_sig}` in store/orders.rs must use origin_matches_prefix"
+        );
+    }
+
+    // 3) SQLite trade_fills(client_order_id) index.
+    let db_raw = fs::read_to_string(src.join("data_engine/mod.rs")).expect("read data_engine/mod.rs");
+    let db_prod = db_raw.split("\n#[cfg(test)]\nmod tests").next().unwrap_or(&db_raw);
+    assert!(
+        db_prod.contains("idx_trade_fills_cloid"),
+        "data_engine/mod.rs must define idx_trade_fills_cloid index"
+    );
+
+    // 4) Arcus reduce_only exemption from 10% mark-price guard.
+    let arcus_raw =
+        fs::read_to_string(src.join("venues/arcus/order.rs")).expect("read venues/arcus/order.rs");
+    let arcus_prod = arcus_raw.split("\n#[cfg(test)]\nmod tests").next().unwrap_or(&arcus_raw);
+    assert!(
+        arcus_prod.contains("!req.reduce_only"),
+        "venues/arcus/order.rs must exempt req.reduce_only from the 10% mark-price rejection"
+    );
+}
+

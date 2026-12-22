@@ -1,4 +1,5 @@
-import { Badge, Button, DataTable, EmptyState, SymbolLabel } from "../ui";
+import { Badge, DataTable, EmptyState, SymbolLabel } from "../ui";
+import StalePollBanner from "../ui/StalePollBanner";
 import PageState from "../PageState";
 import { fmtPct, fmtTimeSmart, fmtUsd } from "../../lib/format";
 import type { StrategyRecord } from "../../lib/types";
@@ -80,12 +81,11 @@ export default function StrategyRecordsSection({
   ) : (
     <div>
       {error && (
-        <div className="mb-2 flex items-center justify-between gap-2 rounded-ds-md border border-ds-warn/50 bg-ds-warn/10 px-3 py-1.5 text-xs text-ds-warn">
-          <span className="truncate">策略记录刷新暂时失败（保留上次数据）：{error}</span>
-          <Button size="sm" variant="secondary" onClick={onRetry}>
-            重试
-          </Button>
-        </div>
+        <StalePollBanner
+          error={error}
+          onRetry={onRetry}
+          prefix="策略记录刷新暂时失败（保留上次数据）："
+        />
       )}
       <DataTable
         headers={["完成时间", "策略", "标的 · 双所", "持仓时长", "成交额", "手续费", "净收益", "结束方式"]}

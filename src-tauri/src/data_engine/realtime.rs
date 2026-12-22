@@ -1441,15 +1441,18 @@ impl RealtimeEngine {
         }
         let has_both_sides = !book.bids.is_empty() && !book.asks.is_empty();
         let book_ts = book.ts;
-        let was_unprimed = slot.last_update_ms.load(Ordering::Acquire) == 0;
-        self.bus.publish_slot(slot, Arc::new(book));
+        let Some(was_unprimed) =
+            self.bus
+                .publish_slot_if_wanted(slot, Arc::new(book), has_both_sides)
+        else {
+            return false;
+        };
         if has_both_sides {
-            if was_unprimed {
+            if was_unprimed && slot.wanted.load(Ordering::Acquire) {
                 crate::core::util::write_recover(&self.last_update).insert(key.clone(), book_ts);
                 self.first_frame_notify.notify_waiters();
             }
         } else {
-            slot.last_update_ms.store(0, Ordering::Release);
             crate::core::util::write_recover(&self.last_update).remove(key);
         }
         true

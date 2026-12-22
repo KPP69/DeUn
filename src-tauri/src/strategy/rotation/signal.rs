@@ -338,16 +338,14 @@ fn evaluate_rotation_symbol_inner(
     let leg_a_in = leg_funding_input(inst_a, taker_a, maker_a);
     let leg_b_in = leg_funding_input(inst_b, taker_b, maker_b);
 
-    let Some(fev) = evaluate_funding_with_caps(
+    let fev = evaluate_funding_with_caps(
         &leg_a_in,
         &leg_b_in,
         params.maker_leg_mode.into(),
         UNIT_HOUR_MINUTES,
         a_post_only,
         b_post_only,
-    ) else {
-        return None;
-    };
+    )?;
 
     let mark_a = inst_a.mark_px.or(inst_a.mid_px).unwrap_or(0.0);
     let mark_b = inst_b.mark_px.or(inst_b.mid_px).unwrap_or(0.0);
@@ -372,14 +370,12 @@ fn evaluate_rotation_symbol_inner(
         is_long: !long_a,
     };
 
-    let Some(prelim_corr) = compute_corridor_plan_with_config(
+    let prelim_corr = compute_corridor_plan_with_config(
         mark_px,
         spec_a,
         spec_b,
         CorridorConfig::auto_for(params.min_corridor_pct, OPEN_FEE_SLIPPAGE_BUFFER),
-    ) else {
-        return None;
-    };
+    )?;
 
     let raw_max_notional_usd = params.margin_per_leg_usd * prelim_corr.safe_leverage;
     let raw_max_qty = raw_max_notional_usd / mark_px;

@@ -563,20 +563,6 @@ pub async fn reconcile_order_with_unknown_oid(
     reconcile_order_inner_with_unknown_oid(adapter, orders, sync, bus, info, true, None).await
 }
 
-async fn reconcile_order_inner(
-    adapter: &dyn ExchangeAdapter,
-    orders: &OrderStore,
-    sync: Option<&SyncManager>,
-    bus: &EventBus,
-    info: &OrderInfo,
-    emit_log: bool,
-    fill_ts_override: Option<Instant>,
-) -> OrderInfo {
-    reconcile_order_inner_with_unknown_oid(adapter, orders, sync, bus, info, emit_log, fill_ts_override)
-        .await
-        .0
-}
-
 fn conservative_fill_ts(info: &OrderInfo, query_at: Instant, fill_ts_override: Option<Instant>) -> Instant {
     if let Some(sent_at) = fill_ts_override {
         return sent_at;
@@ -852,7 +838,17 @@ pub async fn confirm_order_after_submit_at(
             }
         }
 
-        latest = reconcile_order_inner(adapter, orders, sync, bus, &latest, false, Some(sent_at)).await;
+        latest = reconcile_order_inner_with_unknown_oid(
+            adapter,
+            orders,
+            sync,
+            bus,
+            &latest,
+            false,
+            Some(sent_at),
+        )
+        .await
+        .0;
         if is_settled(&latest.status) {
             adapter.wake_sync();
             log_order_outcome(bus, "[REST]", &latest);
@@ -2270,7 +2266,17 @@ mod tests {
         };
 
         for _ in 0..5 {
-            let out = reconcile_order_inner(&adapter, &orders, None, &bus, &info, false, None).await;
+            let out = reconcile_order_inner_with_unknown_oid(
+                &adapter,
+                &orders,
+                None,
+                &bus,
+                &info,
+                false,
+                None,
+            )
+            .await
+            .0;
             assert!(out.average_fill_price.is_none());
         }
 

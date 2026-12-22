@@ -588,7 +588,15 @@ fn migrate_order_history_scalar_columns(conn: &mut Connection) -> Result<(), Box
             Err(e) => return Err(Box::new(e)),
         }
     }
-    if added_any {
+    let needs_backfill = added_any
+        || conn
+            .query_row(
+                "SELECT 1 FROM order_history WHERE status IS NULL LIMIT 1",
+                [],
+                |_| Ok(true),
+            )
+            .unwrap_or(false);
+    if needs_backfill {
         conn.execute_batch(
             "UPDATE order_history
              SET status = json_extract(payload_json, '$.status'),

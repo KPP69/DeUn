@@ -838,6 +838,58 @@ pub(crate) struct LiveSnapshotPayload {
     pub(crate) positions: Vec<crate::core::types::LivePosition>,
 }
 
+/// Implement [`AccountWsLifecycle`] for any venue adapter that dereferences to
+/// [`VenueBase`] and exposes `account_tag`, `log`, `publish_live`, and `patch_live_status`.
+macro_rules! impl_account_ws_lifecycle {
+    ($adapter:ty) => {
+        impl $crate::venues::common::AccountWsLifecycle for $adapter {
+            fn ws_state_lock(&self) -> &std::sync::Mutex<$crate::venues::common::AccountWsState> {
+                &self.ws_state
+            }
+            fn live_map_ref(
+                &self,
+            ) -> &std::sync::RwLock<
+                std::collections::HashMap<String, $crate::core::types::AccountLive>,
+            > {
+                &self.live
+            }
+            fn last_error_lock(&self) -> &std::sync::Mutex<Option<String>> {
+                &self.last_error
+            }
+            fn ws_running_flag(&self) -> &std::sync::atomic::AtomicBool {
+                &self.running
+            }
+            fn ws_bus_ref(&self) -> &$crate::bus::EventBus {
+                &self.bus
+            }
+            fn ws_account_id(&self) -> &str {
+                &self.account_id
+            }
+            fn ws_account_tag(&self) -> String {
+                self.account_tag()
+            }
+            fn ws_log(&self, level: &str, msg: String) {
+                self.log(level, msg);
+            }
+            fn ws_publish_live(&self, source: &'static str) {
+                self.publish_live(source);
+            }
+            fn ws_reconnect_notify(&self) -> Option<std::sync::Arc<tokio::sync::Notify>> {
+                Some(
+                    self.ws_state
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .reconnect_notify(),
+                )
+            }
+            fn ws_patch_live_status(&self, source: &'static str) {
+                self.patch_live_status(Some(source));
+            }
+        }
+    };
+}
+pub(crate) use impl_account_ws_lifecycle;
+
 /// Shared runtime state embedded in all 4 venue adapters via `Deref<Target = VenueBase>`.
 /// Public so `pub struct *Adapter` can expose `impl Deref<Target = VenueBase>` without `E0446`;
 /// all fields remain crate-private.
@@ -857,6 +909,9 @@ pub struct VenueBase {
     pub(crate) ws_state: Mutex<AccountWsState>,
     pub(crate) last_poll: Mutex<Option<Instant>>,
     pub(crate) stop: Arc<tokio::sync::Notify>,
+    /// Flash-0 position stickiness: consecutive empty REST snapshots while a previous
+    /// non-zero position snapshot existed (require 2 consecutive empties before clearing).
+    pub(crate) empty_pos_streak: Mutex<u8>,
 }
 
 impl VenueBase {
@@ -884,6 +939,7 @@ impl VenueBase {
             ws_state: Mutex::new(AccountWsState::default()),
             last_poll: Mutex::new(None),
             stop: Arc::new(tokio::sync::Notify::new()),
+            empty_pos_streak: Mutex::new(0),
         }
     }
 

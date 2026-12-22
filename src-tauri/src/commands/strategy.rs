@@ -547,19 +547,6 @@ async fn acquire_delete_round_guard_armed<'a>(
     Ok((Some(guard), Some(rollback)))
 }
 
-async fn acquire_delete_round_guard(
-    db: &crate::data_engine::DataEngine,
-    bus: &crate::bus::EventBus,
-    id: &str,
-    timeout: std::time::Duration,
-) -> Result<Option<tokio::sync::OwnedMutexGuard<()>>, String> {
-    let (guard, rollback) = acquire_delete_round_guard_armed(db, bus, id, timeout).await?;
-    if let Some(mut rb) = rollback {
-        rb.armed = false;
-    }
-    Ok(guard)
-}
-
 /// Delete one instance. Signals cancel first, waits for any in-flight round lock,
 /// cancels this strategy's non-TPSL open orders, and then removes the DB row so
 /// deleting a running strategy never leaves orphaned resting orders or a
@@ -569,20 +556,12 @@ pub async fn delete_strategy(
     state: State<'_, Arc<AppState>>,
     id: String,
 ) -> Result<StrategyInstance, String> {
-    let _guard = acquire_delete_round_guard(
-        &state.db,
-        &state.bus,
-        &id,
-        std::time::Duration::from_secs(3),
-    )
-    .await?;
-    let canceled = if _guard.is_some() {
-        cancel_strategy_open_orders(state.inner(), Some(&format!("strategy:{id}"))).await
-    } else {
-        0
-    };
+    let (mut guards, canceled_counts) =
+        lock_and_cancel_children(state.inner(), std::slice::from_ref(&id)).await?;
+    let guard = guards.pop().and_then(|(_, g)| g);
+    let canceled = canceled_counts.first().map(|(_, c)| *c).unwrap_or(0);
     let res = crate::strategy::delete_strategy_with_canceled(&state.db, &state.streams, &id, canceled)?;
-    cleanup_deleted_strategy_state(state.inner(), &id, _guard);
+    cleanup_deleted_strategy_state(state.inner(), &id, guard);
     Ok(res)
 }
 
@@ -808,10 +787,7 @@ fn origin_matches(order_origin: &str, filter: Option<&str>) -> bool {
                 .strip_prefix("strategy:")
                 .unwrap_or(orig);
             let strat_prefix = format!("strategy:{id}");
-            order_origin == strat_prefix
-                || order_origin
-                    .strip_prefix(&strat_prefix)
-                    .is_some_and(|rest| rest.starts_with(':'))
+            crate::store::orders::origin_matches_prefix(order_origin, &strat_prefix)
         }
     }
 }
@@ -1128,6 +1104,47 @@ pub async fn set_pair_enabled(
     Ok(pair)
 }
 
+/// Deterministically lock and disable every strategy in `child_ids`, disarming
+/// all rollback guards together only after every round lock succeeds, then cancel
+/// open non-TPSL orders for each locked strategy.
+async fn lock_and_cancel_children(
+    state: &Arc<AppState>,
+    child_ids: &[String],
+) -> Result<(Vec<(String, Option<tokio::sync::OwnedMutexGuard<()>>)>, Vec<(String, usize)>), String> {
+    let mut ids = child_ids.to_vec();
+    ids.sort();
+    ids.dedup();
+    let mut guards: Vec<(String, Option<tokio::sync::OwnedMutexGuard<()>>)> =
+        Vec::with_capacity(ids.len());
+    let mut rollbacks: Vec<DeleteGuardRollback<'_>> = Vec::with_capacity(ids.len());
+    for cid in &ids {
+        let (g, rb) = acquire_delete_round_guard_armed(
+            &state.db,
+            &state.bus,
+            cid,
+            std::time::Duration::from_secs(3),
+        )
+        .await?;
+        guards.push((cid.clone(), g));
+        if let Some(rb) = rb {
+            rollbacks.push(rb);
+        }
+    }
+    for rb in &mut rollbacks {
+        rb.armed = false;
+    }
+    let mut canceled_counts: Vec<(String, usize)> = Vec::with_capacity(guards.len());
+    for (cid, g) in &guards {
+        let canceled = if g.is_some() {
+            cancel_strategy_open_orders(state, Some(&format!("strategy:{cid}"))).await
+        } else {
+            0
+        };
+        canceled_counts.push((cid.clone(), canceled));
+    }
+    Ok((guards, canceled_counts))
+}
+
 /// Delete an AB-leg pair container and all of its child strategies cleanly.
 #[tauri::command]
 pub async fn delete_strategy_pair(
@@ -1157,36 +1174,7 @@ pub async fn delete_strategy_pair(
     child_ids.sort();
     child_ids.dedup();
 
-    let mut guards: Vec<(String, Option<tokio::sync::OwnedMutexGuard<()>>)> =
-        Vec::with_capacity(child_ids.len());
-    let mut rollbacks: Vec<DeleteGuardRollback<'_>> = Vec::with_capacity(child_ids.len());
-    for cid in &child_ids {
-        let (g, rb) = acquire_delete_round_guard_armed(
-            &state.db,
-            &state.bus,
-            cid,
-            std::time::Duration::from_secs(3),
-        )
-        .await?;
-        guards.push((cid.clone(), g));
-        if let Some(rb) = rb {
-            rollbacks.push(rb);
-        }
-    }
-    // Every child strategy is now disabled and round-locked; disarm all rollback guards together.
-    for rb in &mut rollbacks {
-        rb.armed = false;
-    }
-
-    let mut canceled_counts: Vec<(String, usize)> = Vec::with_capacity(guards.len());
-    for (cid, g) in &guards {
-        let canceled = if g.is_some() {
-            cancel_strategy_open_orders(state.inner(), Some(&format!("strategy:{cid}"))).await
-        } else {
-            0
-        };
-        canceled_counts.push((cid.clone(), canceled));
-    }
+    let (guards, canceled_counts) = lock_and_cancel_children(state.inner(), &child_ids).await?;
 
     // Atomically re-verify under STRATEGY_CFG_LOCK -> PAIRS_CFG_LOCK (zero `.await`)
     // that no concurrent `save_strategy` added a new child to this pair while we were
@@ -1462,6 +1450,19 @@ pub async fn analyze_pair_signals(
 
 #[cfg(test)]
 mod lock_concurrency_tests {
+    async fn acquire_delete_round_guard(
+        db: &crate::data_engine::DataEngine,
+        bus: &crate::bus::EventBus,
+        id: &str,
+        timeout: std::time::Duration,
+    ) -> Result<Option<tokio::sync::OwnedMutexGuard<()>>, String> {
+        let (guard, rollback) = super::acquire_delete_round_guard_armed(db, bus, id, timeout).await?;
+        if let Some(mut rb) = rollback {
+            rb.armed = false;
+        }
+        Ok(guard)
+    }
+
     struct CancelFlagRollback<'a> {
         db: &'a crate::data_engine::DataEngine,
         id: &'a str,
@@ -1589,7 +1590,7 @@ mod lock_concurrency_tests {
         let lock = strategy_round_lock(&id);
         let inflight = lock.lock_owned().await;
 
-        let err = super::acquire_delete_round_guard(
+        let err = acquire_delete_round_guard(
             &env.db,
             &env.exec.bus,
             &id,
@@ -1614,7 +1615,7 @@ mod lock_concurrency_tests {
 
         // Once the active round releases the lock, delete guard acquisition succeeds cleanly.
         drop(inflight);
-        let guard = super::acquire_delete_round_guard(
+        let guard = acquire_delete_round_guard(
             &env.db,
             &env.exec.bus,
             &id,
@@ -2195,7 +2196,7 @@ mod lock_concurrency_tests {
         let lock = strategy_round_lock(&id);
         let _inflight = lock.lock_owned().await;
 
-        let err = super::acquire_delete_round_guard(
+        let err = acquire_delete_round_guard(
             &env.db,
             &env.exec.bus,
             &id,

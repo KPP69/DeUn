@@ -144,9 +144,6 @@ pub struct LighterAdapter {
     /// Shared sync manager for unified open-order/unresolved fill reconciliation.
     sync: Option<Arc<crate::market::sync::SyncManager>>,
     snapshot: Mutex<Snapshot>,
-    /// Flash-0 position stickiness: require 2 consecutive empty REST snapshots
-    /// before clearing a previously non-zero position list.
-    empty_pos_streak: Mutex<u8>,
     /// Per-symbol order precision, from /api/v1/orderBookDetails
     /// (session cache; decimals are static; prewarmed asynchronously on connect).
     pub(crate) precision: Arc<Mutex<HashMap<String, Arc<MarketPrecision>>>>,
@@ -194,7 +191,6 @@ impl LighterAdapter {
             catalog: None,
             sync: None,
             snapshot: Mutex::new(Snapshot::default()),
-            empty_pos_streak: Mutex::new(0),
             precision: Arc::new(Mutex::new(HashMap::new())),
             write_lock: tokio::sync::Mutex::new(()),
             tx_hashes: Mutex::new(std::collections::VecDeque::new()),

@@ -309,13 +309,6 @@ impl OndoPerpsAdapter {
         self.poll_account_inner(true).await;
     }
 
-    fn flash0_streaks() -> &'static std::sync::Mutex<std::collections::HashMap<String, u8>> {
-        static STREAKS: std::sync::OnceLock<
-            std::sync::Mutex<std::collections::HashMap<String, u8>>,
-        > = std::sync::OnceLock::new();
-        STREAKS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
-    }
-
     fn apply_polled_snapshot(&self, mut snap: Snapshot, force: bool, started: Instant) -> bool {
         if !force && self.reconcile.in_grace(&self.account_id) {
             return false;
@@ -348,16 +341,15 @@ impl OndoPerpsAdapter {
                 .get(&self.account_id)
                 .map(|l| l.positions.is_empty())
                 .unwrap_or(false);
-            let streak_key = format!("{}:{}", self.id, self.account_id);
             let held_sticky = {
-                let mut streaks = Self::flash0_streaks()
+                let mut streak = self
+                    .empty_pos_streak
                     .lock()
                     .unwrap_or_else(|e| e.into_inner());
-                let streak = streaks.entry(streak_key).or_insert(0);
                 crate::venues::common::apply_flash0_stickiness(
                     &prev_positions,
                     &mut snap.positions,
-                    streak,
+                    &mut streak,
                     live_is_empty,
                     force,
                 )

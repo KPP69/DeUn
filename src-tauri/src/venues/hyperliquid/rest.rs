@@ -229,27 +229,6 @@ pub(crate) fn check_extra_agents_expiry(
     }
 }
 
-/// Flash-0 position stickiness: require 2 consecutive empty `assetPositions`
-/// snapshots before clearing a previously non-zero position list — UNLESS
-/// `live_is_empty` is already true (C5: local `apply_fill` or private WS
-/// already cleared positions on an intentional close, so REST `[]` confirms
-/// flat immediately instead of resurrecting the closed position).
-pub(crate) fn apply_flash0_stickiness(
-    prev_positions: &[LivePosition],
-    live_is_empty: bool,
-    force: bool,
-    new_snap: &mut Snapshot,
-    empty_streak: &mut u8,
-) -> bool {
-    crate::venues::common::apply_flash0_stickiness(
-        prev_positions,
-        &mut new_snap.positions,
-        empty_streak,
-        live_is_empty,
-        force,
-    )
-}
-
 /// Strictly parse one `clearinghouseState` object for REST polling:
 /// returns `Err` when any position's `szi` is non-finite or unparseable so
 /// corrupt payloads never silently drop live positions.
@@ -766,12 +745,12 @@ impl HyperliquidAdapter {
                     .empty_pos_streak
                     .lock()
                     .unwrap_or_else(|e| e.into_inner());
-                let held_sticky = apply_flash0_stickiness(
+                let held_sticky = crate::venues::common::apply_flash0_stickiness(
                     &prev_positions,
+                    &mut snap.positions,
+                    &mut streak,
                     live_is_empty,
                     force,
-                    &mut snap,
-                    &mut streak,
                 );
                 if held_sticky {
                     snap.pnl_usd = prev_pnl;
@@ -1241,12 +1220,12 @@ mod tests {
         }];
         let mut streak = 0u8;
         let mut snap1 = Snapshot::default();
-        apply_flash0_stickiness(&prev, false, false, &mut snap1, &mut streak);
+        crate::venues::common::apply_flash0_stickiness(&prev, &mut snap1.positions, &mut streak, false, false);
         assert_eq!(streak, 1);
         assert_eq!(snap1.positions.len(), 1, "first empty poll must keep previous positions");
 
         let mut snap2 = Snapshot::default();
-        apply_flash0_stickiness(&snap1.positions, false, false, &mut snap2, &mut streak);
+        crate::venues::common::apply_flash0_stickiness(&snap1.positions, &mut snap2.positions, &mut streak, false, false);
         assert_eq!(streak, 2);
         assert!(snap2.positions.is_empty(), "second consecutive empty poll clears positions");
 
@@ -1254,14 +1233,14 @@ mod tests {
         // single empty REST snapshot confirms flat immediately without resurrecting.
         let mut streak3 = 0u8;
         let mut snap3 = Snapshot::default();
-        apply_flash0_stickiness(&prev, true, false, &mut snap3, &mut streak3);
+        crate::venues::common::apply_flash0_stickiness(&prev, &mut snap3.positions, &mut streak3, true, false);
         assert_eq!(streak3, 0);
         assert!(snap3.positions.is_empty(), "intentional close must not be resurrected by flash-0");
 
         // Forced baseline sync must reset streak and accept empty positions immediately.
         let mut streak4 = 1u8;
         let mut snap4 = Snapshot::default();
-        apply_flash0_stickiness(&prev, false, true, &mut snap4, &mut streak4);
+        crate::venues::common::apply_flash0_stickiness(&prev, &mut snap4.positions, &mut streak4, false, true);
         assert_eq!(streak4, 0);
         assert!(snap4.positions.is_empty(), "force=true must bypass flash-0 stickiness");
     }
@@ -1608,7 +1587,8 @@ mod tests {
 mod prop_tests {
     use proptest::prelude::*;
 
-    use super::{apply_flash0_stickiness, merge_perp, merge_spot, SpotBalance};
+    use super::{merge_perp, merge_spot, SpotBalance};
+    use crate::venues::common::apply_flash0_stickiness;
     use crate::core::types::LivePosition;
     use crate::venues::hyperliquid::Snapshot;
 
@@ -1682,7 +1662,7 @@ mod prop_tests {
             }];
             let mut streak = 0u8;
             let mut snap = Snapshot::default();
-            apply_flash0_stickiness(&prev, live_is_empty, false, &mut snap, &mut streak);
+            apply_flash0_stickiness(&prev, &mut snap.positions, &mut streak, live_is_empty, false);
             if live_is_empty {
                 prop_assert!(snap.positions.is_empty(), "C5: intentional close must stay flat");
                 prop_assert_eq!(streak, 0);
@@ -1775,12 +1755,12 @@ mod flash0_pnl_tests {
             .unwrap_or(false);
         let held_sticky = {
             let mut streak = adapter.empty_pos_streak.lock().unwrap();
-            let held = apply_flash0_stickiness(
+            let held = crate::venues::common::apply_flash0_stickiness(
                 &prev_positions,
+                &mut snap.positions,
+                &mut streak,
                 live_is_empty,
                 false,
-                &mut snap,
-                &mut streak,
             );
             if held {
                 snap.pnl_usd = prev_pnl;

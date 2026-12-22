@@ -95,6 +95,8 @@ fn cached_claimed_account_symbols(
 struct ReadyRankCacheKey {
     minute_bucket: i64,
     catalog_version: u64,
+    account_a: String,
+    account_b: String,
     exchange_a: String,
     exchange_b: String,
     auto_pool_size: usize,
@@ -103,6 +105,7 @@ struct ReadyRankCacheKey {
     min_upper_bits: u64,
     min_lower_bits: u64,
     pool_len: usize,
+    pool_hash: u64,
 }
 
 #[derive(Clone)]
@@ -1204,9 +1207,20 @@ pub(crate) fn resolve_auto(
 
     // Step 1: Reuse minute- and version-keyed ranked ready_list so we avoid
     // re-scoring and re-sorting 200 symbols at 125 Hz; filter claimed/cooldown live.
+    let pool_hash = {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        for c in &pool {
+            c.symbol_a.hash(&mut h);
+            c.symbol_b.hash(&mut h);
+        }
+        h.finish()
+    };
     let current_rank_key = ReadyRankCacheKey {
         minute_bucket: now.div_euclid(60_000),
         catalog_version: deps.exec.catalog.catalog_version(),
+        account_a: inst.leg_a.account_id.clone(),
+        account_b: inst.leg_b.account_id.clone(),
         exchange_a: inst.leg_a.exchange_id.clone(),
         exchange_b: inst.leg_b.exchange_id.clone(),
         auto_pool_size: inst.params.effective_auto_pool_size(),
@@ -1215,6 +1229,7 @@ pub(crate) fn resolve_auto(
         min_upper_bits: min_upper.to_bits(),
         min_lower_bits: min_lower.to_bits(),
         pool_len: pool.len(),
+        pool_hash,
     };
     let ready_list = get_or_build_ready_list(
         deps,
@@ -2011,6 +2026,8 @@ mod tests {
         let k1 = ReadyRankCacheKey {
             minute_bucket: 100,
             catalog_version: 5,
+            account_a: "acc-a".to_string(),
+            account_b: "acc-b".to_string(),
             exchange_a: "hyperliquid".to_string(),
             exchange_b: "lighter".to_string(),
             auto_pool_size: 200,
@@ -2019,6 +2036,7 @@ mod tests {
             min_upper_bits: 10.0_f64.to_bits(),
             min_lower_bits: 10.0_f64.to_bits(),
             pool_len: 100,
+            pool_hash: 42,
         };
         let mut k2 = k1.clone();
         assert_eq!(k1, k2);

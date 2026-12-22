@@ -12,7 +12,6 @@ import { fmtPrice, fmtQty } from "../../lib/format";
 import type { OrderInfo, StrategyView } from "../../lib/types";
 import { useLiveStore } from "../../store/useLiveStore";
 import {
-  bookFresh,
   orderMapKey,
   protectionFor,
   statusTone,
@@ -31,6 +30,43 @@ type Group = {
   strategy: StrategyView | null;
   rows: PositionRow[];
 };
+
+const FRESH_MS = 10_000;
+
+function useSingleBookFresh(adapterId: string, symbol: string): boolean {
+  const ts = useLiveStore((s) => s.books[`${adapterId}:${symbol}`]?.ts ?? 0);
+  const [expired, setExpired] = useState(() => ts === 0 || Date.now() - ts > FRESH_MS);
+  useEffect(() => {
+    if (ts === 0) {
+      setExpired(true);
+      return;
+    }
+    const remaining = Math.max(0, FRESH_MS - (Date.now() - ts));
+    if (remaining === 0) {
+      setExpired(true);
+      return;
+    }
+    setExpired(false);
+    const t = setTimeout(() => setExpired(true), remaining + 16);
+    return () => clearTimeout(t);
+  }, [ts]);
+  return ts > 0 && !expired;
+}
+
+const FreshnessBadge = React.memo(function FreshnessBadge({
+  adapterId,
+  symbol,
+  enabled,
+  children,
+}: {
+  adapterId: string;
+  symbol: string;
+  enabled: boolean;
+  children: (fresh: boolean) => React.ReactNode;
+}) {
+  const fresh = useSingleBookFresh(adapterId, symbol);
+  return <>{children(enabled && fresh)}</>;
+});
 
 function fmtSignedUsd(v: number, withDollar = true): { text: string; cls: string } {
   if (!Number.isFinite(v)) return { text: "—", cls: "text-ds-text-3" };
@@ -412,34 +448,8 @@ export default function PositionsSection({
   const [pendingStrategyClose, setPendingStrategyClose] = useState<StrategyView | null>(null);
   const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>({});
 
-  const [freshTick, setFreshTick] = useState(0);
-  useEffect(() => {
-    if (positions.length === 0) return;
-    const t = setInterval(() => setFreshTick((n) => n + 1), 2_000);
-    return () => clearInterval(t);
-  }, [positions.length]);
-
-  const nowMs = useMemo(() => {
-    void freshTick;
-    return Date.now();
-  }, [freshTick]);
-
-  // Subscribe ONLY to a boolean freshness bitmap for current positions so
-  // 4Hz orderbook ticks never re-render PositionsSection unless freshness flips,
-  // while `freshTick` re-evaluates staleness every 2s when frames stop arriving.
-  const freshnessMask = useLiveStore((s) =>
-    positions.map((p) => (bookFresh(s.books[`${p.adapterId}:${p.symbol}`]) ? "1" : "0")).join(""),
-  );
+  const nowMs = Date.now();
   const positionKey = (p: PositionRow) => `${p.accountId}:${p.symbol}:${p.side}`;
-  const canTrade = (p: PositionRow) => {
-    void freshnessMask;
-    void freshTick;
-    return (
-      tradable.has(p.adapterId) &&
-      Math.abs(p.qty) > 0 &&
-      bookFresh(useLiveStore.getState().books[`${p.adapterId}:${p.symbol}`])
-    );
-  };
 
   const toggleGroup = (key: string) => {
     setCollapsedGroups((cur) => ({ ...cur, [key]: !cur[key] }));
@@ -756,11 +766,14 @@ export default function PositionsSection({
                   const key = positionKey(p);
                   const isExpanded = expandedKey === key;
                   const prot = protectionFor(p.accountId, p.symbol, openOrders, p);
-                  const act = canTrade(p);
+                  const canAct = tradable.has(p.adapterId) && Math.abs(p.qty) > 0;
                   const hasProt = prot.tp != null || prot.sl != null;
 
                   return (
                     <React.Fragment key={key}>
+                      <FreshnessBadge adapterId={p.adapterId} symbol={p.symbol} enabled={canAct}>
+                        {(act) => (
+                      <>
                       <PositionLegRow
                         p={p}
                         venueLabel={venueName(p.adapterId)}
@@ -918,6 +931,9 @@ export default function PositionsSection({
                           )}
                         </div>
                       )}
+                      </>
+                        )}
+                      </FreshnessBadge>
                     </React.Fragment>
                   );
                 })}

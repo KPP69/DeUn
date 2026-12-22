@@ -97,9 +97,6 @@ pub struct HyperliquidAdapter {
     /// published snapshot is main + io + spot, exactly like the REST
     /// aggregation in `fetch_account_state`.
     ws_legs: Mutex<WsLegs>,
-    /// Consecutive empty `assetPositions` REST responses while a previous
-    /// non-zero position snapshot existed (flash-0 stickiness: require 2).
-    empty_pos_streak: Mutex<u8>,
     /// Outbound WS RPC hub for `method: "post"` writes (order / cancel / leverage).
     pub(crate) ws_rpc: crate::venues::common::WsRpcHub,
     /// Monotonic WS RPC request id counter.
@@ -155,7 +152,6 @@ impl HyperliquidAdapter {
             main_asset_meta_refreshing: Arc::new(AtomicBool::new(false)),
             sync,
             ws_legs: Mutex::new(WsLegs::default()),
-            empty_pos_streak: Mutex::new(0),
             ws_rpc: crate::venues::common::WsRpcHub::new(),
             ws_rpc_seq: std::sync::atomic::AtomicU64::new(1),
         }

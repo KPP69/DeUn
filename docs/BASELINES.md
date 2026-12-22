@@ -4,9 +4,9 @@
 
 | 维度 | 目标 / 预算 | 验证来源 |
 | --- | --- | --- |
-| 前端单测 | 0 失败、单次 ≤ 30s（当前 `147` tests） | `npm test` |
-| 前端体积 | 主 JS gzip ≤ 120 kB（当前 `82.82 kB`）· CSS ≤ 12 kB（`7.41 kB`） | `scripts/check-bundle-budget.mjs` |
-| 后端检查 | 0 失败、0 跳过（`1,082` tests：`1,008` lib + `20` gates + `19` formal_invariants + `2` perf_stress + `33` integration）、Clippy 0 warning | `cargo test` / `cargo clippy` |
+| 前端单测 | 0 失败、单次 ≤ 30s（当前 `148` tests） | `npm test` |
+| 前端体积 | 主 JS gzip ≤ 120 kB（当前 `83.31 kB`）· CSS ≤ 12 kB（`7.36 kB`） | `scripts/check-bundle-budget.mjs` |
+| 后端检查 | 0 失败、0 跳过（`1,107` tests：`1,026` lib + `21` gates + `25` formal_invariants + `2` perf_stress + `33` integration）、Clippy 0 warning | `cargo test` / `cargo clippy` |
 | SQLite 并发写 | 0 丢写、0 原子回滚失败 | `writer_tx_tests` |
 
 ## 二、可复现验证命令

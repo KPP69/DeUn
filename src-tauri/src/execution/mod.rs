@@ -1472,6 +1472,42 @@ pub async fn bump_and_flatten_leg(
 /// Atomically submit a paired `(SL, TP)` protection bracket on venues where
 /// `capabilities().atomic_tpsl_pair == true` (Arcus), or fall back to two
 /// independent `place_order` calls on all other venues.
+/// Cancel a non-terminal TPSL leg during pair compensation, optionally logging a
+/// sanitized warning with `warn_context` if the cancel fails.
+async fn compensate_cancel_leg(
+    deps: &ExecDeps,
+    exchange_id: &str,
+    order: &OrderInfo,
+    warn_context: Option<&str>,
+) {
+    if order.status.is_terminal() {
+        return;
+    }
+    if let Err(cancel_err) = cancel_order(
+        deps,
+        &order.account_id,
+        &order.client_order_id,
+        &order.symbol,
+    )
+    .await
+    {
+        if let Some(ctx) = warn_context {
+            log(
+                deps,
+                "warn",
+                format!(
+                    "[TPSL] {} {} {ctx}({})失败：{}",
+                    deps.bus
+                        .account_tag_with_exchange(&order.account_id, exchange_id),
+                    order.symbol,
+                    crate::core::util::short_id(&order.client_order_id),
+                    crate::core::util::sanitize_error(&cancel_err),
+                ),
+            );
+        }
+    }
+}
+
 pub async fn place_position_tpsl_pair(
     deps: &ExecDeps,
     mut sl_intent: PlaceIntent,
@@ -1547,15 +1583,7 @@ pub async fn place_position_tpsl_pair(
         let sl = place_order(deps, sl_intent).await?;
         let sl_cur = deps.orders.get(&sl.client_order_id).unwrap_or(sl);
         if !leg_ok(sl_cur.status) {
-            if !sl_cur.status.is_terminal() {
-                let _ = cancel_order(
-                    deps,
-                    &sl_cur.account_id,
-                    &sl_cur.client_order_id,
-                    &sl_cur.symbol,
-                )
-                .await;
-            }
+            compensate_cancel_leg(deps, &exchange_id, &sl_cur, None).await;
             return Err(format!("止损腿未确认生效（状态：{:?}）", sl_cur.status));
         }
         match place_order(deps, tp_intent).await {
@@ -1568,39 +1596,9 @@ pub async fn place_position_tpsl_pair(
                 if leg_ok(tp_cur.status) && leg_ok(sl_latest.status) {
                     return Ok((sl_latest, tp_cur));
                 }
-                if !sl_latest.status.is_terminal() {
-                    if let Err(cancel_err) = cancel_order(
-                        deps,
-                        &sl_latest.account_id,
-                        &sl_latest.client_order_id,
-                        &sl_latest.symbol,
-                    )
-                    .await
-                    {
-                        log(
-                            deps,
-                            "warn",
-                            format!(
-                                "[TPSL] {} {} 止盈腿状态异常({:?})后补偿撤单止损腿({})失败：{}",
-                                deps.bus
-                                    .account_tag_with_exchange(&sl_latest.account_id, &exchange_id),
-                                sl_latest.symbol,
-                                tp_cur.status,
-                                crate::core::util::short_id(&sl_latest.client_order_id),
-                                crate::core::util::sanitize_error(&cancel_err),
-                            ),
-                        );
-                    }
-                }
-                if !tp_cur.status.is_terminal() {
-                    let _ = cancel_order(
-                        deps,
-                        &tp_cur.account_id,
-                        &tp_cur.client_order_id,
-                        &tp_cur.symbol,
-                    )
-                    .await;
-                }
+                let sl_ctx = format!("止盈腿状态异常({:?})后补偿撤单止损腿", tp_cur.status);
+                compensate_cancel_leg(deps, &exchange_id, &sl_latest, Some(&sl_ctx)).await;
+                compensate_cancel_leg(deps, &exchange_id, &tp_cur, None).await;
                 return Err(if !leg_ok(sl_latest.status) && leg_ok(tp_cur.status) {
                     format!("止损腿在止盈下单期间失效（状态：{:?}）", sl_latest.status)
                 } else {
@@ -1612,29 +1610,13 @@ pub async fn place_position_tpsl_pair(
                     .orders
                     .get(&sl_cur.client_order_id)
                     .unwrap_or(sl_cur);
-                if !sl_latest.status.is_terminal() {
-                    if let Err(cancel_err) = cancel_order(
-                        deps,
-                        &sl_latest.account_id,
-                        &sl_latest.client_order_id,
-                        &sl_latest.symbol,
-                    )
-                    .await
-                    {
-                        log(
-                            deps,
-                            "warn",
-                            format!(
-                                "[TPSL] {} {} 止盈腿下单失败后补偿撤单止损腿({})失败：{}",
-                                deps.bus
-                                    .account_tag_with_exchange(&sl_latest.account_id, &exchange_id),
-                                sl_latest.symbol,
-                                crate::core::util::short_id(&sl_latest.client_order_id),
-                                crate::core::util::sanitize_error(&cancel_err),
-                            ),
-                        );
-                    }
-                }
+                compensate_cancel_leg(
+                    deps,
+                    &exchange_id,
+                    &sl_latest,
+                    Some("止盈腿下单失败后补偿撤单止损腿"),
+                )
+                .await;
                 return Err(tp_err);
             }
         }
@@ -2236,6 +2218,8 @@ pub async fn cancel_order(
                         }
                         match tokio::time::timeout(remaining, wake.as_mut()).await {
                             Ok(()) => {
+                                wake.set(notify.notified());
+                                wake.as_mut().enable();
                                 if let Some(o) = deps
                                     .orders
                                     .get(&info.client_order_id)
@@ -2244,8 +2228,6 @@ pub async fn cancel_order(
                                     found = Some(o);
                                     break;
                                 }
-                                wake.set(notify.notified());
-                                wake.as_mut().enable();
                             }
                             Err(_) => break,
                         }

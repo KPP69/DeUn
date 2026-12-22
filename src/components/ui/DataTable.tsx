@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import { computeFixedWindow, computeWindow } from "../../lib/virtualWindow";
 
-const VIRTUAL_THRESHOLD = 200;
+const VIRTUAL_THRESHOLD = 60;
 const OVERSCAN = 5;
 const VIEWPORT_MAX_H = 560;
 const ROW_ESTIMATE = 36;

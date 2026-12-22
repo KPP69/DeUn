@@ -154,6 +154,8 @@ export function errorCount(logs: readonly LogEntry[]): number {
 
 type S = {
   logs: ConsoleLogItem[];
+  warnTotal: number;
+  errorTotal: number;
   filter: ConsoleLevelFilter;
   showDebug: boolean;
   /** Error logs that arrived while the drawer was closed. */
@@ -174,6 +176,8 @@ type S = {
 
 export const useConsoleStore = create<S>((set) => ({
   logs: [],
+  warnTotal: 0,
+  errorTotal: 0,
   filter: "all",
   showDebug: false,
   unreadErrorCount: 0,
@@ -202,7 +206,23 @@ export const useConsoleStore = create<S>((set) => ({
         MAX_CONSOLE_LOGS,
       );
       if (nextLogs === s.logs && nextUnread === s.unreadErrorCount) return s;
-      return { logs: nextLogs, unreadErrorCount: nextUnread };
+      let nextWarnTotal = s.warnTotal;
+      let nextErrorTotal = s.errorTotal;
+      if (nextLogs !== s.logs) {
+        if (s.logs.length < MAX_CONSOLE_LOGS) {
+          if (l.level === "warn" || l.level === "error") nextWarnTotal += 1;
+          if (l.level === "error") nextErrorTotal += 1;
+        } else {
+          nextWarnTotal = warnCount(nextLogs);
+          nextErrorTotal = errorCount(nextLogs);
+        }
+      }
+      return {
+        logs: nextLogs,
+        warnTotal: nextWarnTotal,
+        errorTotal: nextErrorTotal,
+        unreadErrorCount: nextUnread,
+      };
     }),
   addLogs: (ls) =>
     set((s) => {
@@ -228,7 +248,11 @@ export const useConsoleStore = create<S>((set) => ({
         b.ts !== a.ts ? b.ts - a.ts : b.seq - a.seq,
       );
       const nextLogs = trimMergedLogsPreservingBusiness(combined, [], MAX_CONSOLE_LOGS);
-      return { logs: nextLogs };
+      return {
+        logs: nextLogs,
+        warnTotal: warnCount(nextLogs),
+        errorTotal: errorCount(nextLogs),
+      };
     }),
   setFilter: (filter) => set((s) => (s.filter === filter ? s : { filter })),
   setShowDebug: (showDebug) => set((s) => (s.showDebug === showDebug ? s : { showDebug })),
@@ -244,5 +268,12 @@ export const useConsoleStore = create<S>((set) => ({
       return s.consoleHeight === clamped ? s : { consoleHeight: clamped };
     }),
   clear: () =>
-    set((s) => (s.logs.length === 0 && s.unreadErrorCount === 0 ? s : { logs: [], unreadErrorCount: 0 })),
+    set((s) =>
+      s.logs.length === 0 &&
+      s.unreadErrorCount === 0 &&
+      s.warnTotal === 0 &&
+      s.errorTotal === 0
+        ? s
+        : { logs: [], warnTotal: 0, errorTotal: 0, unreadErrorCount: 0 },
+    ),
 }));

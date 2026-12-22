@@ -100,4 +100,16 @@ describe("symbol.ts property invariants", () => {
     expect(splitSymbol("xyz:NVDA-USD")).toEqual({ base: "NVDA", quote: "USD" });
     expect(splitSymbol("io:TSLA")).toEqual({ base: "TSLA", quote: null });
   });
+
+  it("normalizes lowercase symbols and -PERP suffixes case-insensitively", () => {
+    expect(splitSymbol("btcusdt")).toEqual({ base: "BTC", quote: "USDT" });
+    expect(displaySymbol("btcusdt")).toBe("BTC");
+    expect(splitSymbol("BTC-PERP")).toEqual({ base: "BTC", quote: null });
+    expect(displaySymbol("BTC-PERP")).toBe("BTC");
+    expect(displaySymbol("io:eth-perp")).toBe("ETH");
+    expect(splitSymbol("btc-perp", { exchangeId: "hyperliquid" })).toEqual({
+      base: "BTC",
+      quote: "USDC",
+    });
+  });
 });

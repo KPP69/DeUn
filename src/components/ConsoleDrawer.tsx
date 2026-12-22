@@ -1,14 +1,13 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { Button, Icon, SegmentedControl, UnstyledButton } from "./ui";
 import { fmtClock } from "../lib/format";
+import { computeFixedWindow } from "../lib/virtualWindow";
 import {
   CONSOLE_HEIGHT_KEY,
   MAX_CONSOLE_HEIGHT,
   MIN_CONSOLE_HEIGHT,
-  errorCount,
   filterConsoleLogs,
   useConsoleStore,
-  warnCount,
   type ConsoleLevelFilter,
   type ConsoleLogItem,
 } from "../store/useConsoleStore";
@@ -99,9 +98,14 @@ const Row = React.memo(function Row({ log }: { log: ConsoleLogItem }) {
   );
 });
 
+const LOG_ROW_HEIGHT = 36;
+const LOG_OVERSCAN = 6;
+
 /** Mounted only when open so hidden drawer never subscribes to `logs`. */
 function ConsoleDrawerBody({ onClose }: { onClose: () => void }) {
   const logs = useConsoleStore((s) => s.logs);
+  const warnings = useConsoleStore((s) => s.warnTotal);
+  const errors = useConsoleStore((s) => s.errorTotal);
   const filter = useConsoleStore((s) => s.filter);
   const setFilter = useConsoleStore((s) => s.setFilter);
   const showDebug = useConsoleStore((s) => s.showDebug);
@@ -111,9 +115,11 @@ function ConsoleDrawerBody({ onClose }: { onClose: () => void }) {
   const setHeight = useConsoleStore((s) => s.setConsoleHeight);
 
   const [copiedAll, setCopiedAll] = useState(false);
+  const [scrollTop, setScrollTop] = useState(0);
 
   const dragCleanupRef = useRef<(() => void) | null>(null);
   const copyAllTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const scrollRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(
     () => () => {
@@ -152,8 +158,20 @@ function ConsoleDrawerBody({ onClose }: { onClose: () => void }) {
     [logs, filter, showDebug],
   );
 
-  const warnings = useMemo(() => warnCount(logs), [logs]);
-  const errors = useMemo(() => errorCount(logs), [logs]);
+  useEffect(() => {
+    setScrollTop(0);
+    if (scrollRef.current) scrollRef.current.scrollTop = 0;
+  }, [filter, showDebug]);
+
+  const viewportH = Math.max(120, height - 44);
+  const win = computeFixedWindow(
+    shown.length,
+    LOG_ROW_HEIGHT,
+    scrollTop,
+    viewportH,
+    LOG_OVERSCAN,
+  );
+  const visibleRows = shown.slice(win.start, win.end);
 
   const copyAll = async () => {
     if (shown.length === 0) return;
@@ -229,11 +247,21 @@ function ConsoleDrawerBody({ onClose }: { onClose: () => void }) {
           收起
         </Button>
       </div>
-      <div className="flex-1 overflow-y-auto bg-ds-bg-2/40">
+      <div
+        ref={scrollRef}
+        onScroll={(e) => setScrollTop(e.currentTarget.scrollTop)}
+        className="flex-1 overflow-y-auto bg-ds-bg-2/40"
+      >
         {shown.length === 0 ? (
           <div className="px-4 py-4 text-xs text-ds-text-3">{emptyText}</div>
         ) : (
-          shown.map((l) => <Row key={l.seq} log={l} />)
+          <div>
+            {win.offsetBefore > 0 && <div style={{ height: win.offsetBefore }} aria-hidden="true" />}
+            {visibleRows.map((l) => (
+              <Row key={l.seq} log={l} />
+            ))}
+            {win.offsetAfter > 0 && <div style={{ height: win.offsetAfter }} aria-hidden="true" />}
+          </div>
         )}
       </div>
     </div>

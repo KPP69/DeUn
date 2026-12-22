@@ -1,5 +1,6 @@
 import { useState } from "react";
 import { Badge, Button, ConfirmDialog, DataTable, EmptyState, SymbolLabel, Tooltip } from "../ui";
+import StalePollBanner from "../ui/StalePollBanner";
 import PageState from "../PageState";
 import { displaySymbol } from "../../lib/symbol";
 import { fmtPrice, fmtQty, fmtTimeSmart } from "../../lib/format";
@@ -63,12 +64,11 @@ export default function OrdersSection({
   return (
     <div>
       {error && (
-        <div className="mb-2 flex items-center justify-between gap-2 rounded-ds-md border border-ds-warn/50 bg-ds-warn/10 px-3 py-1.5 text-xs text-ds-warn">
-          <span className="truncate">委托刷新暂时失败（保留上次数据）：{error}</span>
-          <Button size="sm" variant="secondary" onClick={onRetry}>
-            重试
-          </Button>
-        </div>
+        <StalePollBanner
+          error={error}
+          onRetry={onRetry}
+          prefix="委托刷新暂时失败（保留上次数据）："
+        />
       )}
       <>
           {tradeAccounts.length === 0 ? (
