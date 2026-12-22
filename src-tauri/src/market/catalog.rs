@@ -135,6 +135,34 @@ pub struct CommonSymbolRank {
 type RankCacheKey = (String, String, u64);
 type RankCacheMap = HashMap<RankCacheKey, (u64, Option<Instant>, Arc<Vec<CommonSymbolRank>>)>;
 
+
+/// Per-key error-backoff tracker shared by catalog & quote refresh paths.
+#[derive(Default)]
+struct BackoffMap {
+    inner: Mutex<HashMap<String, Instant>>,
+}
+
+impl BackoffMap {
+    fn is_active(&self, key: &str, ttl: Duration) -> bool {
+        crate::core::util::lock_recover(&self.inner)
+            .get(key)
+            .map(|t| t.elapsed() < ttl)
+            .unwrap_or(false)
+    }
+
+    fn record_failure(&self, key: &str) {
+        crate::core::util::lock_recover(&self.inner).insert(key.to_string(), Instant::now());
+    }
+
+    fn clear_key(&self, key: &str) {
+        crate::core::util::lock_recover(&self.inner).remove(key);
+    }
+
+    fn clear_all(&self) {
+        crate::core::util::lock_recover(&self.inner).clear();
+    }
+}
+
 pub struct MarketCatalog {
     bus: EventBus,
     /// SQLite handle for the `instruments` table. `None` in tests and
@@ -153,12 +181,12 @@ pub struct MarketCatalog {
     last_errors: Mutex<HashMap<String, String>>,
     /// When each exchange last failed a refresh (unix `Instant`):
     /// automatic refreshes skip it inside [`ERROR_BACKOFF`].
-    error_at: Mutex<HashMap<String, Instant>>,
+    error_at: BackoffMap,
     /// When each exchange last failed a *quote* refresh (unix
     /// `Instant`): automatic quote refreshes skip it inside
     /// [`QUOTE_ERROR_BACKOFF`]. Separate from `error_at` — a quote
     /// failure must not surface as a catalog error.
-    quote_error_at: Mutex<HashMap<String, Instant>>,
+    quote_error_at: BackoffMap,
     /// Latest quote-refresh failure text per exchange (deduped log).
     last_quote_errors: Mutex<HashMap<String, String>>,
     /// Last time the 5s-staleness fallback was claimed, to keep the
@@ -194,8 +222,8 @@ impl MarketCatalog {
             market_id_index: RwLock::new(HashMap::new()),
             enriched_at: RwLock::new(HashMap::new()),
             last_errors: Mutex::new(HashMap::new()),
-            error_at: Mutex::new(HashMap::new()),
-            quote_error_at: Mutex::new(HashMap::new()),
+            error_at: BackoffMap::default(),
+            quote_error_at: BackoffMap::default(),
             last_quote_errors: Mutex::new(HashMap::new()),
             last_fallback: Mutex::new(None),
             fetched_at: Mutex::new(HashMap::new()),
@@ -289,14 +317,8 @@ impl MarketCatalog {
 
     /// Clear both catalog (`ERROR_BACKOFF`) and quote (`QUOTE_ERROR_BACKOFF`) error backoffs.
     pub fn clear_error_backoffs(&self) {
-        self.error_at
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clear();
-        self.quote_error_at
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clear();
+        self.error_at.clear_all();
+        self.quote_error_at.clear_all();
     }
 
     /// The latest refresh failure for one exchange, if its most recent
@@ -490,10 +512,7 @@ impl MarketCatalog {
                 if rows.is_empty() {
                     let (existing_rows, _) = self.venue_status(exchange_id);
                     if existing_rows > 0 {
-                        self.error_at
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .insert(exchange_id.to_string(), Instant::now());
+                        self.error_at.record_failure(exchange_id);
                         tracing::warn!(
                             "[REST] {} 全量行情刷新返回空列表，保留现有 {existing_rows} 个交易对",
                             crate::core::util::exchange_label(exchange_id)
@@ -502,19 +521,13 @@ impl MarketCatalog {
                     }
                 }
                 self.log_refresh_ok(exchange_id);
-                self.error_at
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .remove(exchange_id);
+                self.error_at.clear_key(exchange_id);
                 self.store(exchange_id, rows);
                 self.mark_fetched(exchange_id);
                 true
             }
             Err(e) => {
-                self.error_at
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .insert(exchange_id.to_string(), Instant::now());
+                self.error_at.record_failure(exchange_id);
                 self.log_refresh_error(exchange_id, format!("[REST] {} 全量行情刷新失败：{e}", crate::core::util::exchange_label(exchange_id)));
                 false
             }
@@ -524,12 +537,7 @@ impl MarketCatalog {
     /// True when the exchange failed a refresh inside [`ERROR_BACKOFF`]:
     /// automatic refreshes skip it (manual refresh bypasses this).
     fn in_backoff(&self, exchange_id: &str) -> bool {
-        self.error_at
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(exchange_id)
-            .map(|t| t.elapsed() < ERROR_BACKOFF)
-            .unwrap_or(false)
+        self.error_at.is_active(exchange_id, ERROR_BACKOFF)
     }
 
     /// Pure refresh gate (no network): fresh (inside [`CACHE_TTL`])
@@ -758,12 +766,7 @@ impl MarketCatalog {
     /// [`QUOTE_ERROR_BACKOFF`]: automatic quote refreshes skip it
     /// (manual refresh bypasses this).
     fn quote_in_backoff(&self, exchange_id: &str) -> bool {
-        self.quote_error_at
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(exchange_id)
-            .map(|t| t.elapsed() < QUOTE_ERROR_BACKOFF)
-            .unwrap_or(false)
+        self.quote_error_at.is_active(exchange_id, QUOTE_ERROR_BACKOFF)
     }
 
     /// Log a quote-refresh failure as a console warning, but only when
@@ -789,19 +792,13 @@ impl MarketCatalog {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         last.remove(exchange_id);
-        self.quote_error_at
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(exchange_id);
+        self.quote_error_at.clear_key(exchange_id);
     }
 
     /// Record a quote-refresh failure: arm the 30s backoff and log one
     /// deduped warning line.
     fn record_quote_failure(&self, exchange_id: &str, e: String) -> QuoteVenueResult {
-        self.quote_error_at
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(exchange_id.to_string(), Instant::now());
+        self.quote_error_at.record_failure(exchange_id);
         self.log_quote_error(exchange_id, format!("[REST] {} 报价刷新失败：{e}", crate::core::util::exchange_label(exchange_id)));
         QuoteVenueResult {
             exchange_id: exchange_id.to_string(),
