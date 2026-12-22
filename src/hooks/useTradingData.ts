@@ -483,11 +483,44 @@ export function buildStrategyByLegMap(pairs: readonly StrategyPairView[]): Map<s
   return out;
 }
 
+function positionsEqual(a: PositionRow[], b: PositionRow[]): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    const x = a[i];
+    const y = b[i];
+    if (
+      x.accountId !== y.accountId ||
+      x.adapterId !== y.adapterId ||
+      x.symbol !== y.symbol ||
+      x.side !== y.side ||
+      x.qty !== y.qty ||
+      x.entryPrice !== y.entryPrice ||
+      x.markPrice !== y.markPrice ||
+      x.unrealizedPnl !== y.unrealizedPnl ||
+      x.currency !== y.currency
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
 export function useTradingData(segment: "positions" | "open" | "records" | "fills" = "positions") {
-  const live = useLiveStore((s) => s.live);
   const orderUpdateSeq = useLiveStore((s) => s.orderUpdateSeq);
   const accounts = useAccountStore((s) => s.accounts);
-  const positions = useMemo(() => deriveVisiblePositions(live, accounts), [live, accounts]);
+  const lastPositionsRef = useRef<PositionRow[]>([]);
+  const selectPositions = useCallback(
+    (s: { live: Record<string, AccountLive> }) => {
+      const next = deriveVisiblePositions(s.live, accounts);
+      if (positionsEqual(lastPositionsRef.current, next)) {
+        return lastPositionsRef.current;
+      }
+      lastPositionsRef.current = next;
+      return next;
+    },
+    [accounts],
+  );
+  const positions = useLiveStore(selectPositions);
   const labelOf = (accountId: string) =>
     accounts.find((a) => a.id === accountId)?.label ?? accountId;
 

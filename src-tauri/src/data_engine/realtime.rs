@@ -1117,7 +1117,12 @@ impl RealtimeEngine {
         let mut pending_tick = tokio::time::interval(Duration::from_secs(2));
         pending_tick.tick().await;
         let mut last_rx = std::time::Instant::now();
-        let mut last_dynamic_sub_at: Option<std::time::Instant> = None;
+        let mut pending_dynamic_subs: std::collections::VecDeque<String> =
+            std::collections::VecDeque::new();
+        let mut pending_dynamic_set: HashSet<String> = HashSet::new();
+        let mut dynamic_sub_tick = tokio::time::interval(Duration::from_millis(50));
+        dynamic_sub_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        dynamic_sub_tick.tick().await;
         let mut scratch_bids: Vec<(f64, f64)> = Vec::with_capacity(32);
         let mut scratch_asks: Vec<(f64, f64)> = Vec::with_capacity(32);
 
@@ -1153,30 +1158,40 @@ impl RealtimeEngine {
                         }
                     }
                 }
+                _ = dynamic_sub_tick.tick(), if !pending_dynamic_subs.is_empty() => {
+                    while let Some(sym) = pending_dynamic_subs.pop_front() {
+                        pending_dynamic_set.remove(&sym);
+                        if sub_ctx.subscribed.contains(&sym) {
+                            continue;
+                        }
+                        let key = (exchange_id.to_string(), sym.clone());
+                        if !self.is_wanted(&key) {
+                            continue;
+                        }
+                        if sub_ctx.try_subscribe(&mut write, &sym, "动态订阅发送失败").await? {
+                            slots
+                                .entry(sym.clone())
+                                .or_insert_with(|| self.bus.get_or_register_slot(exchange_id, &sym));
+                            break;
+                        }
+                    }
+                }
                 cmd = cmd_rx.recv() => {
                     let Some(cmd) = cmd else {
                         return Ok(());
                     };
                     match cmd {
                         MuxCmd::Subscribe(sym) => {
-                            if sub_ctx.subscribed.contains(&sym) {
+                            if sub_ctx.subscribed.contains(&sym) || pending_dynamic_set.contains(&sym) {
                                 continue;
                             }
-                            if let Some(prev) = last_dynamic_sub_at {
-                                let elapsed = prev.elapsed();
-                                let min_gap = Duration::from_millis(50);
-                                if elapsed < min_gap {
-                                    tokio::time::sleep(min_gap - elapsed).await;
-                                }
-                            }
-                            if sub_ctx.try_subscribe(&mut write, &sym, "动态订阅发送失败").await? {
-                                slots
-                                    .entry(sym.clone())
-                                    .or_insert_with(|| self.bus.get_or_register_slot(exchange_id, &sym));
-                                last_dynamic_sub_at = Some(std::time::Instant::now());
-                            }
+                            pending_dynamic_set.insert(sym.clone());
+                            pending_dynamic_subs.push_back(sym);
                         }
                         MuxCmd::Unsubscribe(sym) => {
+                            if pending_dynamic_set.remove(&sym) {
+                                pending_dynamic_subs.retain(|s| s != &sym);
+                            }
                             sub_ctx.remove_pending_lighter(&sym);
                             books.remove(&sym);
                             slots.remove(&sym);
@@ -1333,6 +1348,82 @@ impl RealtimeEngine {
                                             }
                                         }
                                     }
+                                    continue;
+                                }
+                            } else if kind == StreamKind::Arcus {
+                                if let Some(sym) = crate::venues::arcus::stream::try_parse_arcus_l2_str(
+                                    text.as_str(),
+                                    &mut scratch_bids,
+                                    &mut scratch_asks,
+                                ) {
+                                    if sub_ctx.subscribed.contains(sym) {
+                                        let key = (exchange_id.to_string(), sym.to_string());
+                                        let book = books.entry(key.1.clone()).or_default();
+                                        if let Err(gap) = book.apply_snapshot(&scratch_bids, &scratch_asks) {
+                                            book.clear();
+                                            self.clear_stream_state(&key);
+                                            self.bus.log(
+                                                "warn",
+                                                "行情",
+                                                format!(
+                                                    "[公共 WS] {} {} 快照异常（{gap}），已清空盘口等待重连/新快照",
+                                                    crate::core::util::exchange_label(&key.0),
+                                                    key.1
+                                                ),
+                                            );
+                                        } else {
+                                            let slot = Arc::clone(
+                                                slots
+                                                    .entry(key.1.clone())
+                                                    .or_insert_with(|| self.bus.get_or_register_slot(&key.0, &key.1)),
+                                            );
+                                            self.publish_slot_if_wanted(
+                                                &key,
+                                                &slot,
+                                                book.to_book(&key.0, &key.1, 10, now_ms()),
+                                            );
+                                        }
+                                    }
+                                    continue;
+                                }
+                            } else if kind == StreamKind::OndoPerps {
+                                let handled = crate::venues::ondoperps::stream::try_parse_ondoperps_depth_str(
+                                    text.as_str(),
+                                    &mut scratch_bids,
+                                    &mut scratch_asks,
+                                    |mkt, bids, asks| {
+                                        if !sub_ctx.subscribed.contains(mkt) {
+                                            return;
+                                        }
+                                        let key = (exchange_id.to_string(), mkt.to_string());
+                                        let book = books.entry(key.1.clone()).or_default();
+                                        if let Err(gap) = book.apply_snapshot(bids, asks) {
+                                            book.clear();
+                                            self.clear_stream_state(&key);
+                                            self.bus.log(
+                                                "warn",
+                                                "行情",
+                                                format!(
+                                                    "[公共 WS] {} {} 快照异常（{gap}），跳过发布",
+                                                    crate::core::util::exchange_label(&key.0),
+                                                    key.1
+                                                ),
+                                            );
+                                            return;
+                                        }
+                                        let slot = Arc::clone(
+                                            slots
+                                                .entry(key.1.clone())
+                                                .or_insert_with(|| self.bus.get_or_register_slot(&key.0, &key.1)),
+                                        );
+                                        self.publish_slot_if_wanted(
+                                            &key,
+                                            &slot,
+                                            book.to_book(&key.0, &key.1, 10, now_ms()),
+                                        );
+                                    },
+                                );
+                                if handled {
                                     continue;
                                 }
                             }

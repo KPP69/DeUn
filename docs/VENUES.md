@@ -18,9 +18,9 @@
 
 ## 二、统一架构与传输契约
 
-- **写路径与实时推送**：由 `VenueCapabilities.ws_trading` 决定交易写路径（前 5 所走私有 WS，Ondo Perps 走 REST）；6 所全部接入私有 WS 实时推送订单、成交与持仓（统一复用 `src-tauri/src/venues/common.rs` 的 `VenueBase` + `PrivateWsHandler` + `run_private_ws_loop`）；主动查单与权威持仓同步统一走 REST。
+- **写路径与实时推送**：由 `VenueCapabilities.ws_trading` 决定交易写路径（前 5 所走私有 WS，Ondo Perps 走 REST）；6 所全部接入私有 WS 实时推送订单、成交与持仓（经 `Deref<Target = VenueBase>` 统一复用 `src-tauri/src/venues/common.rs` 的 `VenueBase` + `PrivateWsHandler` + `run_private_ws_loop` + `apply_polled_snapshot` 闪 0 粘性）；主动查单与权威持仓同步统一走 REST。
 - **真实资金费账本对账**：6 所全部实现 `ExchangeAdapter::query_funding_payments`（Hyperliquid / Entropy `POST /info` `userFunding`、Lighter / RH Lighter `GET /api/v1/positionFunding`、Arcus `GET /v1/funding` 微秒时间戳、Ondo Perps `GET /v1/perps/funding_fees`），游标分页严格有界并按 ID 去重。
-- **解析与并发加固**：全所仓位数量统一经 `parse_finite_f64` 校验（拒收 `NaN` / 无穷大，阻断异常持仓污染）；`to_ms` 统一支持秒、毫秒、微秒与纳秒（ns）四级 Unix 时间戳归一；`src-tauri/src/net/ws.rs` 中 `WsRpcHub` 采用统一锁保护请求映射与写入，消除并发竞态。
+- **解析与并发加固**：全所仓位数量统一经 `parse_finite_f64` 校验（拒收 `NaN` / 无穷大，阻断异常持仓污染）；`to_ms` 统一支持秒、毫秒、微秒与纳秒（ns）四级 Unix 时间戳归一；`src-tauri/src/net/ws.rs` 中 `WsRpcHub` 采用统一锁保护请求映射与写入，消除并发竞态；全 4 所公共 WS 热路径采用借用 `&str` 的零拷贝快速解析器（`src-tauri/src/venues/hyperliquid/stream.rs::try_parse_hl_l2book_str`、`src-tauri/src/venues/lighter/stream.rs::try_parse_lighter_book_str`、`src-tauri/src/venues/arcus/stream.rs::try_parse_arcus_l2_str`、`src-tauri/src/venues/ondoperps/stream.rs::try_parse_ondoperps_depth_str`），复用连接级 scratch 缓冲跳过 `serde_json::Value` 建树，控制/错误帧自动回退。
 - **心跳与重连**：公/私 WS 统一 **20s** 心跳（HL / Entropy 发 JSON `{"method":"ping"}`，Ondo Perps 发 JSON `{"op":"ping"}`，Lighter / Arcus 发协议层 `Ping` 并被动回复应用层 ping）；私有 WS **30s** 无帧标降级、**50s** 静默强制断线；公共 WS **45s** 读静默断线；重连退避 `0.5s → 1s → 2s → 4s → 10s`；任意入站帧刷新 `alive_ts`。
 - **统一对账（`src-tauri/src/reconcile/mod.rs`）**：私有 WS 健康时每 **20s** 全量校对一次；断线时切换 **1s** REST 账户接管（Lighter 遵守 **1.05s** 串行门禁防 429）并每 5 轮同步挂单与未决单；WS 重连（`force = true`）穿透宽限期立即校对，交易唤醒原生合并为宽限期后 1 次权威 REST 同步。内置 `reconcile::SyncWatermark` 按账户单调快照水位守卫，且在 `await` 返回后执行二次 `in_grace` 宽限期复核（post-await recheck），防止过期 REST 快照覆盖较新的 WS 成交与持仓态。
 - **代理热生效与写安全（`src-tauri/src/net/mod.rs`）**：HTTP 客户端统一经 `shared_http_client()` 读取全局代理，修改代理后自动重建生效；所有写请求走 `send_write`（单次发送、30s 超时、绝不重试）。
@@ -49,7 +49,7 @@
 ### 5. Arcus（`arcus`）
 
 - **认证与签名**：Ed25519；Scheme 1（按键排序紧凑 JSON，下单 `op=1` / 撤单 `op=2` / 整仓 TPSL `op=4` 扁平键 `q=0, r=1` 无嵌套 `os`，`goodTilTime = now + 40d`，`g = gtt_us * 1000` ns）；Scheme 2（`ts + action + canonicalJSON`，用于设杠杆）；进程级单调 `now_ns()` + `write_lock`（私有 WS 仅锁取时/签名/入队，不跨 RTT；整仓 TPSL 走 REST `POST /v1/batchPlaceOrders` 及 REST 回退持锁串行）。
-- **协议与防坑**：`tickTiers` 分段步长全程走 `Decimal` 直通 `to_ticks_decimal`（零 `f64` 漂移）；整仓保护单传 `isPositionTPSL: true` + `quantity: "0"` + `tpslType` + `stopPrice`，对子项与顶层 HTTP `200` 返回的 `REJECTED` / `ERROR` / `FAILED` / `MARGIN_CANCELED` 或空 `responses` 数组均强制判失败，HTTP `202` 映射 `Submitted`；`GET /v1/openOrders` 与 `cloid` 恢复查询均并发合并默认活动单与 `status=UNTRIGGERED` 未触发单并按 `orderId` / 小写 `clientId` 去重；撤单通过私有 WS `OrderStore::notifier_for` 0ms 早退（仅 WS 未推到时最多兜底 250ms）；显式识别盘后价格带拒单 `FILL_WILL_EXCEED_TRADING_BOUND`；市场规格采用 60s SWR 缓存（热路径零阻塞 REST）+ 连接时预热 `/v1/markets` 与预检 `/v1/time`（时钟偏差 >30s 告警）。
+- **协议与防坑**：`tickTiers` 分段步长全程走 `Decimal` 直通 `to_ticks_decimal`（零 `f64` 漂移）；整仓保护单传 `isPositionTPSL: true` + `quantity: "0"` + `tpslType` + `stopPrice`，对子项与顶层 HTTP `200` 返回的 `REJECTED` / `ERROR` / `FAILED` / `MARGIN_CANCELED` 或空 `responses` 数组均强制判失败，HTTP `202` 映射 `Submitted`；`GET /v1/openOrders` 与 `cloid` 恢复查询均并发合并默认活动单与 `status=UNTRIGGERED` 未触发单并按 `orderId` / 小写 `clientId` 去重；撤单通过私有 WS `OrderStore::notifier_for` 0ms 早退（仅 WS 未推到时最多兜底 250ms）；非 `reduce_only` 订单偏离标记价 >10% 由 `src-tauri/src/venues/arcus/order.rs::exceeds_arcus_mark_deviation` 拦截，`reduce_only` 减仓/平仓单始终豁免；显式识别盘后价格带拒单 `FILL_WILL_EXCEED_TRADING_BOUND`；市场规格采用 60s SWR 缓存（热路径零阻塞 REST）+ 连接时预热 `/v1/markets` 与预检 `/v1/time`（时钟偏差 >30s 告警）。
 
 ### 6. Ondo Perps（`ondoperps`）
 

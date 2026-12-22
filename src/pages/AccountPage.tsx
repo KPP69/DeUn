@@ -1,3 +1,4 @@
+import { useShallow } from "zustand/react/shallow";
 import { Suspense, lazy, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 const AccountModal = lazy(() => import("../components/AccountModal"));
 import PageState from "../components/PageState";
@@ -97,8 +98,7 @@ const AccountSummaryStrip = memo(function AccountSummaryStrip({
 }: {
   accounts: AccountView[];
 }) {
-  const live = useLiveStore((s) => s.live);
-  const summary = useMemo(() => summarizeAccounts(accounts, live), [accounts, live]);
+  const summary = useLiveStore(useShallow((s) => summarizeAccounts(accounts, s.live)));
   return (
     <div className="grid grid-cols-3 gap-3 mb-4">
       <StatCard

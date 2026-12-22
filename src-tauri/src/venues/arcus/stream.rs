@@ -24,6 +24,57 @@ pub(crate) fn parse_arcus_l2(v: &serde_json::Value) -> Option<L2Sides> {
     ))
 }
 
+
+#[derive(serde::Deserialize)]
+struct ArcusL2ContentsRef<'a> {
+    #[serde(borrow)]
+    bids: Vec<[&'a str; 2]>,
+    #[serde(borrow)]
+    asks: Vec<[&'a str; 2]>,
+}
+
+#[derive(serde::Deserialize)]
+struct ArcusL2FrameRef<'a> {
+    #[serde(rename = "type")]
+    frame_type: &'a str,
+    channel: &'a str,
+    id: &'a str,
+    #[serde(borrow)]
+    contents: ArcusL2ContentsRef<'a>,
+}
+
+/// Zero-copy fast path for Arcus `channel_data` / `l2Orderbook` WS frames.
+pub(crate) fn try_parse_arcus_l2_str<'a>(
+    text: &'a str,
+    bids_out: &mut Vec<(f64, f64)>,
+    asks_out: &mut Vec<(f64, f64)>,
+) -> Option<&'a str> {
+    if !text.contains("\"l2Orderbook\"") {
+        return None;
+    }
+    let frame: ArcusL2FrameRef<'a> = serde_json::from_str(text).ok()?;
+    if frame.frame_type != "channel_data" || frame.channel != "l2Orderbook" {
+        return None;
+    }
+    bids_out.clear();
+    asks_out.clear();
+    for [px_s, sz_s] in &frame.contents.bids {
+        if let (Ok(px), Ok(sz)) = (px_s.parse::<f64>(), sz_s.parse::<f64>()) {
+            if px.is_finite() && sz.is_finite() && px > 0.0 && sz >= 0.0 {
+                bids_out.push((px, sz));
+            }
+        }
+    }
+    for [px_s, sz_s] in &frame.contents.asks {
+        if let (Ok(px), Ok(sz)) = (px_s.parse::<f64>(), sz_s.parse::<f64>()) {
+            if px.is_finite() && sz.is_finite() && px > 0.0 && sz >= 0.0 {
+                asks_out.push((px, sz));
+            }
+        }
+    }
+    Some(frame.id)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -40,5 +91,18 @@ mod tests {
         let (bids, asks) = parse_arcus_l2(&v).expect("book");
         assert_eq!(bids, vec![(64822.9, 0.85)]);
         assert_eq!(asks, vec![(64826.9, 0.85)]);
+    }
+
+    #[test]
+    fn try_parse_arcus_l2_str_matches_value_parser_and_skips_control() {
+        let raw = r#"{"type":"channel_data","channel":"l2Orderbook","id":"BTC-USD","contents":{"bids":[["64822.9","0.85"],["NaN","1"]],"asks":[["64826.9","0.85"],["0","1"]]}}"#;
+        let mut bids = Vec::new();
+        let mut asks = Vec::new();
+        let id = try_parse_arcus_l2_str(raw, &mut bids, &mut asks).unwrap();
+        assert_eq!(id, "BTC-USD");
+        let (vb, va) = parse_arcus_l2(&val(raw)).unwrap();
+        assert_eq!(bids, vb);
+        assert_eq!(asks, va);
+        assert!(try_parse_arcus_l2_str(r#"{"type":"subscribed","channel":"l2Orderbook"}"#, &mut bids, &mut asks).is_none());
     }
 }
