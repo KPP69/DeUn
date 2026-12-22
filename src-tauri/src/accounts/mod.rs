@@ -196,6 +196,10 @@ pub fn list_accounts(db: &DataEngine) -> Result<Vec<AccountView>, String> {
     Ok(db.list_accounts()?.iter().map(AccountView::from).collect())
 }
 
+/// Serializes concurrent Vault <-> SQLite account mutations (create/update/delete)
+/// so interleaved edits cannot race or corrupt rollback state.
+static ACCOUNT_MUTATION_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 pub fn create_account(
     db: &DataEngine,
     vault: &VaultStore,
@@ -205,6 +209,7 @@ pub fn create_account(
     maker_fee_pct: Option<f64>,
     taker_fee_pct: Option<f64>,
 ) -> Result<AccountView, String> {
+    let _mutation_guard = crate::core::util::lock_recover(&ACCOUNT_MUTATION_LOCK);
     let mut creds_guard = ZeroizeValueGuard::from_map(credentials);
     let label = validate_label(label)?;
     let maker_fee_pct = validate_fee_pct(maker_fee_pct.unwrap_or(0.0), "Maker 费率", true)?;
@@ -262,6 +267,7 @@ pub fn update_account(
     vault: &VaultStore,
     input: AccountUpdateInput<'_>,
 ) -> Result<AccountView, String> {
+    let _mutation_guard = crate::core::util::lock_recover(&ACCOUNT_MUTATION_LOCK);
     let mut creds_guard = ZeroizeValueGuard::from_opt_map(input.credentials);
     let existing = db
         .get_account(input.id)?
@@ -348,6 +354,7 @@ pub fn update_account(
 }
 
 pub fn delete_account(db: &DataEngine, vault: &VaultStore, id: &str) -> Result<(), String> {
+    let _mutation_guard = crate::core::util::lock_recover(&ACCOUNT_MUTATION_LOCK);
     let existing = db
         .get_account(id)?
         .ok_or_else(|| "找不到该账户".to_string())?;

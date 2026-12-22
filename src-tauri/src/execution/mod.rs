@@ -747,6 +747,7 @@ pub async fn place_order(deps: &ExecDeps, intent: PlaceIntent) -> Result<OrderIn
         tpsl: intent.tpsl.clone(),
         is_market: intent.is_market,
         trigger_is_market: intent.trigger_is_market.or(intent.is_market),
+        trigger_slippage_bps: intent.trigger_slippage_bps,
     };
     info.transition(OrderStatus::Submitted, crate::core::util::now_ms())
         .ok();
@@ -1635,7 +1636,8 @@ pub async fn place_position_tpsl_pair(
         let sl = place_order(deps, sl_intent).await?;
         let sl_cur = deps.orders.get(&sl.client_order_id).unwrap_or(sl);
         if !leg_ok(sl_cur.status) {
-            compensate_cancel_leg(deps, &exchange_id, &sl_cur, None).await;
+            let sl_ctx = format!("止损腿未确认生效({:?})后补偿撤单", sl_cur.status);
+            compensate_cancel_leg(deps, &exchange_id, &sl_cur, Some(&sl_ctx)).await;
             return Err(format!("止损腿未确认生效（状态：{:?}）", sl_cur.status));
         }
         match place_order(deps, tp_intent).await {
@@ -1649,8 +1651,9 @@ pub async fn place_position_tpsl_pair(
                     return Ok((sl_latest, tp_cur));
                 }
                 let sl_ctx = format!("止盈腿状态异常({:?})后补偿撤单止损腿", tp_cur.status);
+                let tp_ctx = format!("双腿保护校验失败(SL:{:?}/TP:{:?})后补偿撤单止盈腿", sl_latest.status, tp_cur.status);
                 compensate_cancel_leg(deps, &exchange_id, &sl_latest, Some(&sl_ctx)).await;
-                compensate_cancel_leg(deps, &exchange_id, &tp_cur, None).await;
+                compensate_cancel_leg(deps, &exchange_id, &tp_cur, Some(&tp_ctx)).await;
                 return Err(if !leg_ok(sl_latest.status) && leg_ok(tp_cur.status) {
                     format!("止损腿在止盈下单期间失效（状态：{:?}）", sl_latest.status)
                 } else {
@@ -1753,6 +1756,7 @@ pub async fn place_position_tpsl_pair(
             tpsl: intent.tpsl.clone().or_else(|| Some(default_tpsl.to_string())),
             is_market: intent.is_market.or(Some(true)),
             trigger_is_market: intent.trigger_is_market.or(intent.is_market).or(Some(true)),
+            trigger_slippage_bps: intent.trigger_slippage_bps,
         }
     };
     let sl_req = build_req(&sl_intent, "sl");

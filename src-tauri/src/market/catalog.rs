@@ -679,45 +679,46 @@ impl MarketCatalog {
             };
             let mut moved = false;
             let mut changed = false;
-            if let Some(v) = u.mark_px {
+            if let Some(v) = u.mark_px.filter(|v| v.is_finite()) {
                 if row.mark_px != Some(v) {
                     row.mark_px = Some(v);
                     changed = true;
                 }
                 moved = true;
             }
-            if let Some(v) = u.index_px {
+            if let Some(v) = u.index_px.filter(|v| v.is_finite()) {
                 if row.index_px != Some(v) {
                     row.index_px = Some(v);
                     changed = true;
                 }
                 moved = true;
             }
-            if let Some(v) = u.funding_rate_raw {
+            let next_funding_finite = u.next_funding_rate.filter(|v| v.is_finite());
+            if let Some(v) = u.funding_rate_raw.filter(|v| v.is_finite()) {
                 if row.funding_rate_raw != Some(v) {
                     row.funding_rate_raw = Some(v);
                     changed = true;
                 }
-                if row.next_funding_rate != u.next_funding_rate {
-                    row.next_funding_rate = u.next_funding_rate;
+                if row.next_funding_rate != next_funding_finite {
+                    row.next_funding_rate = next_funding_finite;
                     changed = true;
                 }
                 moved = true;
-            } else if let Some(v) = u.next_funding_rate {
+            } else if let Some(v) = next_funding_finite {
                 if row.next_funding_rate != Some(v) {
                     row.next_funding_rate = Some(v);
                     changed = true;
                 }
                 moved = true;
             }
-            if let Some(v) = u.funding_1h {
+            if let Some(v) = u.funding_1h.filter(|v| v.is_finite()) {
                 if row.funding_1h != Some(v) {
                     row.funding_1h = Some(v);
                     changed = true;
                 }
                 moved = true;
             }
-            if let Some(v) = u.funding_apr {
+            if let Some(v) = u.funding_apr.filter(|v| v.is_finite()) {
                 if row.funding_apr != Some(v) {
                     row.funding_apr = Some(v);
                     changed = true;
@@ -731,21 +732,21 @@ impl MarketCatalog {
                 }
                 moved = true;
             }
-            if let Some(v) = u.volume_24h_usd {
+            if let Some(v) = u.volume_24h_usd.filter(|v| v.is_finite()) {
                 if row.volume_24h_usd != Some(v) {
                     row.volume_24h_usd = Some(v);
                     changed = true;
                 }
                 moved = true;
             }
-            if let Some(v) = u.open_interest_usd {
+            if let Some(v) = u.open_interest_usd.filter(|v| v.is_finite()) {
                 if row.open_interest_usd != Some(v) {
                     row.open_interest_usd = Some(v);
                     changed = true;
                 }
                 moved = true;
             }
-            if let Some(v) = u.change_24h {
+            if let Some(v) = u.change_24h.filter(|v| v.is_finite()) {
                 if row.change_24h != Some(v) {
                     row.change_24h = Some(v);
                     changed = true;

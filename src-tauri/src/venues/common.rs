@@ -52,6 +52,22 @@ pub(crate) fn body_snippet(text: &str, max_chars: usize) -> &str {
     }
 }
 
+/// Compute market-trigger protection execution price from `trigger_px` and
+/// optional `slippage_bps` (default 500 bps = ±5%, clamped to `0..=9_999`).
+pub(crate) fn market_trigger_exec_price(
+    trigger_px: f64,
+    is_buy: bool,
+    slippage_bps: Option<i64>,
+) -> f64 {
+    let bps = slippage_bps.unwrap_or(500).clamp(0, 9_999) as f64;
+    let factor = if is_buy {
+        1.0 + bps / 10_000.0
+    } else {
+        1.0 - bps / 10_000.0
+    };
+    trigger_px * factor
+}
+
 /// Directional price alignment shared across venue adapters:
 /// taker buy / passive sell round up; passive buy / taker sell round down.
 pub fn align_price_directional(

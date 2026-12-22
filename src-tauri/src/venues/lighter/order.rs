@@ -55,6 +55,7 @@ pub const COOL_DOWN_SECS: u64 = 120;
 /// Resolve Lighter trigger order parameters: `(order_type, tif, expiry, exec_price)`.
 /// Market triggers apply a ±5% protection price (sell: ×0.95, buy: ×1.05); limit triggers
 /// use `limit_px` (or `trigger_px` if absent). Always uses 28-day expiry (`ORDER_EXPIRY_GTT`).
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn resolve_lighter_trigger(
     tpsl: Option<&str>,
     req_order_type: &str,
@@ -63,6 +64,7 @@ pub(crate) fn resolve_lighter_trigger(
     is_ask: bool,
     trigger_is_market: bool,
     price_decimals: u32,
+    slippage_bps: Option<i64>,
 ) -> Result<(u8, u8, i64, f64), VenueError> {
     use rust_decimal::prelude::ToPrimitive;
     if !trigger_px.is_finite() || trigger_px <= 0.0 {
@@ -78,7 +80,7 @@ pub(crate) fn resolve_lighter_trigger(
         }
     };
     let (otype, tif, raw_px) = if trigger_is_market {
-        let prot = trigger_px * if is_ask { 0.95 } else { 1.05 };
+        let prot = crate::venues::common::market_trigger_exec_price(trigger_px, !is_ask, slippage_bps);
         (
             if is_tp {
                 ORDER_TYPE_TAKE_PROFIT
@@ -631,6 +633,7 @@ impl LighterAdapter {
                     is_ask,
                     trigger_is_market,
                     precision.price_decimals,
+                    req.trigger_slippage_bps,
                 )?;
                 let tick_step = rust_decimal::Decimal::try_new(1, precision.price_decimals)
                     .map_err(|_| {
@@ -1784,7 +1787,7 @@ mod tests {
     fn resolve_lighter_trigger_handles_market_protection_and_limit() {
         // Sell stop-loss market: -5% protection price, 28d expiry.
         let (ot, tif, exp, px) =
-            resolve_lighter_trigger(Some("sl"), "trigger", 60_000.0, None, true, true, 1).unwrap();
+            resolve_lighter_trigger(Some("sl"), "trigger", 60_000.0, None, true, true, 1, None).unwrap();
         assert_eq!(ot, ORDER_TYPE_STOP_LOSS);
         assert_eq!(tif, TIF_IOC);
         assert_eq!(exp, ORDER_EXPIRY_GTT);
@@ -1798,6 +1801,7 @@ mod tests {
             false,
             false,
             1,
+            None,
         )
         .unwrap();
         assert_eq!(ot, ORDER_TYPE_TAKE_PROFIT_LIMIT);
@@ -1805,9 +1809,9 @@ mod tests {
         assert_eq!(exp, ORDER_EXPIRY_GTT);
         assert!((px - 55_100.5).abs() < 1e-9);
         // Missing or invalid tpsl must be rejected explicitly (no silent default to SL).
-        assert!(resolve_lighter_trigger(None, "trigger", 60_000.0, None, true, true, 1).is_err());
+        assert!(resolve_lighter_trigger(None, "trigger", 60_000.0, None, true, true, 1, None).is_err());
         assert!(
-            resolve_lighter_trigger(Some("bad"), "trigger", 60_000.0, None, true, true, 1).is_err()
+            resolve_lighter_trigger(Some("bad"), "trigger", 60_000.0, None, true, true, 1, None).is_err()
         );
         // Directional alignment: buy limit floors (100.09 -> 100.0), sell market floors (99.99 -> 99.9).
         let (_, _, _, buy_lim_px) = resolve_lighter_trigger(
@@ -1818,11 +1822,12 @@ mod tests {
             false,
             false,
             1,
+            None,
         )
         .unwrap();
         assert!((buy_lim_px - 100.0).abs() < 1e-9);
         let (_, _, _, buy_mkt_px) =
-            resolve_lighter_trigger(Some("sl"), "trigger", 100.01, None, false, true, 1).unwrap();
+            resolve_lighter_trigger(Some("sl"), "trigger", 100.01, None, false, true, 1, None).unwrap();
         // 100.01 * 1.05 = 105.0105 -> buy market ceils to 105.1
         assert!((buy_mkt_px - 105.1).abs() < 1e-9);
     }
@@ -1999,7 +2004,7 @@ mod tests {
             assert_eq!(rows.len(), 2);
             assert!(rows.iter().any(|(s, p)| s == "BTC" && p.market_id == 1 && p.size_decimals == 4));
             assert!(rows.iter().any(|(s, p)| s == "ETH" && p.market_id == 0 && p.price_decimals == 2));
-            assert!(resolve_lighter_trigger(Some("sl"), "trigger", 100.0, None, true, true, 29).is_err());
+            assert!(resolve_lighter_trigger(Some("sl"), "trigger", 100.0, None, true, true, 29, None).is_err());
         }
 
         #[test]
@@ -2013,6 +2018,7 @@ mod tests {
                     false,
                     false,
                     2,
+                    None,
                 )
                 .expect("should fall back to trigger_px");
                 assert!((exec_px - 100.0).abs() < 1e-9);

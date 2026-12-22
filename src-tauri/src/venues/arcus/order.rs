@@ -833,7 +833,11 @@ impl ArcusAdapter {
                 _ => default_tpsl,
             };
             let exec_px = if is_market {
-                trigger_px * if side == 0 { 1.05 } else { 0.95 }
+                crate::venues::common::market_trigger_exec_price(
+                    trigger_px,
+                    side == 0,
+                    req.trigger_slippage_bps,
+                )
             } else {
                 req.price.filter(|p| p.is_finite() && *p > 0.0).unwrap_or(trigger_px)
             };
@@ -1019,7 +1023,11 @@ impl ArcusAdapter {
                 _ => "sl",
             };
             let exec_px = if is_market {
-                trigger_px * if side == 0 { 1.05 } else { 0.95 }
+                crate::venues::common::market_trigger_exec_price(
+                    trigger_px,
+                    side == 0,
+                    req.trigger_slippage_bps,
+                )
             } else {
                 req.price.filter(|p| p.is_finite() && *p > 0.0).unwrap_or(trigger_px)
             };
@@ -2332,6 +2340,7 @@ mod tests {
             client_order_id: Some("0x00000000000000000000000000000001".into()),
             trigger_px: None,
             tpsl: None,
+            trigger_slippage_bps: None,
         };
         let t0 = Instant::now();
         let (r1, r2) = tokio::join!(
@@ -2696,6 +2705,7 @@ mod tests {
             tpsl: None,
             is_market: None,
             trigger_is_market: None,
+            trigger_slippage_bps: None,
         };
         let ack = json!({"orderId": "ord-1", "status": "FILLED", "filledSize": "0.1"});
         let info = a.parse_place_response(&ack, &req, 90000.0, 1_000_000_000);
@@ -2833,6 +2843,7 @@ mod tests {
             tpsl: None,
             is_market: None,
             trigger_is_market: None,
+            trigger_slippage_bps: None,
         };
         let nested_ack = json!({
             "order": {

@@ -33,6 +33,9 @@ pub struct OrderRequest {
     /// Explicit trigger execution mode (`Some(true)` = market, `Some(false)` = limit).
     #[serde(default)]
     pub trigger_is_market: Option<bool>,
+    /// Optional slippage buffer in bps for market-trigger protection prices (default 500 bps).
+    #[serde(default)]
+    pub trigger_slippage_bps: Option<i64>,
 }
 
 /// The `place_order` command's input, exactly as the Trading page sends

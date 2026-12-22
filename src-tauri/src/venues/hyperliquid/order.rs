@@ -1169,7 +1169,8 @@ impl ExchangeAdapter for HyperliquidAdapter {
     /// The local fill estimate is skipped while the
     /// account WS is live — the full snapshot carries every fill.
     fn ws_healthy(&self) -> bool {
-        !self.ws_degraded()
+        let ws = self.ws_state.lock().unwrap_or_else(|e| e.into_inner());
+        !ws.degraded && ws.session.is_some()
     }
 
     /// Degraded is the stored WS flag (socket down or 30s without a frame).

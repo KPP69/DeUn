@@ -3874,10 +3874,15 @@ async fn persist_and_cache(
 fn update_stats_phase(deps: &RunnerDeps, id: &str, state: &RotationState, ts: i64) {
     let mut map = lock_recover(&deps.stats);
     let st = map.entry(id.to_string()).or_default();
+    let next_phase = canonical_status_phase(state.phase);
+    let phase_changed = st.status_phase.as_deref() != Some(next_phase);
+    let note_is_fresher = st.last_eval_ms.is_some_and(|prev| prev >= ts) && st.status_note.is_some();
     st.last_eval_ms = Some(ts);
-    st.status_phase = Some(canonical_status_phase(state.phase).to_string());
+    st.status_phase = Some(next_phase.to_string());
     if let Some(r) = &state.last_reason {
-        st.status_note = Some(r.clone());
+        if phase_changed || !note_is_fresher {
+            st.status_note = Some(r.clone());
+        }
     }
     if matches!(state.phase, RotationPhase::Idle | RotationPhase::Cooldown) {
         st.rotation_live = None;
