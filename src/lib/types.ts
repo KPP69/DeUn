@@ -1,63 +1,50 @@
-export type AppInfo = { name: string; version: string; dataDir: string; dbPath: string; portable: boolean };
+import type { AccountView } from "./generated/AccountView";
+import type { AppInfo } from "./generated/AppInfo";
+import type { CatalogRefresh } from "./generated/CatalogRefresh";
+import type { CatalogStatus } from "./generated/CatalogStatus";
+import type { CommonSymbolRank } from "./generated/CommonSymbolRank";
+import type { LegRef } from "./generated/LegRef";
+import type { LogEntry } from "./generated/LogEntry";
+import type { MakerLegMode } from "./generated/MakerLegMode";
+import type { ProofItem } from "./generated/ProofItem";
+import type { ProxyState } from "./generated/ProxyState";
+import type { QuoteVenueResult } from "./generated/QuoteVenueResult";
+import type { RotationParams } from "./generated/RotationParams";
+import type { SpreadParams } from "./generated/SpreadParams";
+import type { StrategyLeaderSummary } from "./generated/StrategyLeaderSummary";
+import type { StrategyRecord } from "./generated/StrategyRecord";
+import type { TriggerTier } from "./generated/TriggerTier";
+import type { VenueCapabilities } from "./generated/VenueCapabilities";
+import type { VenueCatalogStatus } from "./generated/VenueCatalogStatus";
+import type { VenueSchema } from "./generated/VenueSchema";
+import type { VenueSchemaField } from "./generated/VenueSchemaField";
 
-/** Account metadata as returned by the Rust backend. Never contains secrets. */
-export type AccountView = {
-  id: string;
-  label: string;
-  exchangeId: string;
-  maskedIdentifier: string;
-  createdAt: number;
-  updatedAt: number;
-  status: string;
-  credentialConfigured: boolean;
-  makerFeePct: number;
-  takerFeePct: number;
+export type {
+  AccountView,
+  AppInfo,
+  CatalogRefresh,
+  CatalogStatus,
+  CommonSymbolRank,
+  LegRef,
+  LogEntry,
+  MakerLegMode,
+  ProofItem,
+  ProxyState,
+  QuoteVenueResult,
+  RotationParams,
+  SpreadParams,
+  StrategyLeaderSummary,
+  StrategyRecord,
+  TriggerTier,
+  VenueCapabilities,
+  VenueCatalogStatus,
+  VenueSchema,
+  VenueSchemaField,
 };
 
 /** Credential values keyed by the field keys of the backend venue
  * schemas (`get_venue_schemas`); the frontend holds no field table. */
 export type CredentialMap = Record<string, string | number>;
-
-/** One credential field as the backend venue schema defines it
- * (Phase 2, I10). The account form renders exactly this. */
-export type VenueSchemaField = {
-  key: string;
-  label: string;
-  kind: "text" | "password" | "number";
-  required: boolean;
-  min?: number;
-  max?: number;
-  forbidden?: number[];
-  hint?: string;
-};
-
-/** Per-venue runtime capabilities reported by `get_venue_schemas`. */
-type VenueCapabilities = {
-  trading: boolean;
-  triggerOrders: boolean;
-  triggerLimitOrders?: boolean;
-  accountWs: boolean;
-  setLeverage?: boolean;
-  wsTrading?: boolean;
-  isolatedMarginOnly?: boolean;
-  postOnlyOrders?: boolean;
-  atomicTpslPair?: boolean;
-  nativeLiquidationPrice?: boolean;
-  serverTimeEndpoint?: boolean;
-  marketTriggerSlippageBps?: number;
-  maxPositionTpslGroups?: number;
-};
-
-/** One venue's form definition from `get_venue_schemas`. */
-export type VenueSchema = {
-  id: string;
-  name: string;
-  note?: string;
-  /** Optional native wire symbol prefix declared by the backend venue registry. */
-  symbolPrefix?: string;
-  capabilities: VenueCapabilities;
-  fields: VenueSchemaField[];
-};
 
 /** One price level of an order book: [price, quantity]. */
 type PriceLevel = [number, number];
@@ -66,20 +53,9 @@ export type OrderBook = { adapterId: string; symbol: string; bids: PriceLevel[];
 
 type LivePosition = { symbol: string; side: string; qty: number; entryPrice: number; markPrice: number; unrealizedPnl: number };
 
-/** One runtime log line pushed by the Rust backend for the console drawer. */
-export type LogEntry = {
-  level: "debug" | "info" | "warn" | "error" | string;
-  source: string;
-  message: string;
-  ts: number;
-};
-
 /** Latest in-memory books + account states + recent logs, fetched once
  * on load so a refresh shows numbers instantly. */
 export type RuntimeSnapshot = { books: OrderBook[]; live: AccountLive[]; logs: LogEntry[] };
-
-/** Proxy configuration: the user-set value plus what is actually in effect. */
-export type ProxyState = { custom: string | null; effective: string | null };
 
 export type AccountLive = {
   accountId: string;
@@ -134,30 +110,6 @@ export type MarketInfo = {
    * until the first bulk or quote refresh (e.g. after a restart). */
   quoteAt: number | null;
   updatedAt: number;
-};
-
-/** Result of a manual catalog refresh: cached rows + refresh timestamp. */
-export type CatalogRefresh = { count: number; updatedAt: number };
-
-/** Per-venue result of a batch quote refresh (PR-B1). */
-export type QuoteVenueResult = { exchangeId: string; ok: boolean; rows: number; error: string | null };
-
-/** Per-venue catalog status (PR-0.3): row count, newest row time, last error. */
-type VenueCatalogStatus = { exchangeId: string; updatedAt: number | null; rows: number; error: string | null };
-export type CatalogStatus = { venues: VenueCatalogStatus[]; logDir: string; dataDir: string };
-
-/** Ranked common symbol across two exchanges (`rank_common_symbols`). */
-export type CommonSymbolRank = {
-  baseSymbol: string;
-  symbolA: string;
-  symbolB: string;
-  spreadBps: number;
-  maxLeverageA: number | null;
-  maxLeverageB: number | null;
-  maxLeverage: number | null;
-  priceA: number | null;
-  priceB: number | null;
-  volume24hUsd: number;
 };
 
 /** Canonical order status (snake_case wire names). */
@@ -219,45 +171,6 @@ export type TradeInfo = {
   timestamp: number;
 };
 
-/** Spread strategy (Phase 3.1): one leg = one account row. HL main
- * and Entropy are two rows of the same wallet. */
-export type LegRef = { accountId: string; exchangeId: string; symbol: string };
-
-
-/** Mean-reversion spread parameters (all bps unless noted). */
-export type SpreadParams = {
-  midlineBps: number;
-  upperBps: number;
-  lowerBps: number;
-  persistSec: number;
-  takeFraction: number;
-  feeBpsA: number;
-  feeBpsB: number;
-
-  /** Margin per leg, USD. */
-  marginPerLegUsd: number;
-  leverageA: number;
-  leverageB: number;
-  /** Strategy 1 (`spread`) single-order opening/adding fraction of total cap (`margin * eff_lev`), (0, 1], default 0.5. */
-  orderSliceFrac?: number;
-
-  /** Auto-disable this strategy after N consecutive order failures (0 = off). */
-  maxConsecutiveFailures?: number;
-  /** Advanced mean-reversion parameters (optional, backend defaults apply). */
-  inventoryScaleBps?: number;
-  inventoryFloorFrac?: number;
-  legSlippageBps?: number;
-  hedgeSlippageBps?: number;
-  cooldownSec?: number;
-  /** Maximum cross-venue price deviation in bps (default 500 = 5%). */
-  maxPriceDiffBps?: number;
-  /** Maximum common symbols recorded concurrently in Auto mode (default 200, 0–200; 0 = full recording up to 200). */
-  autoPoolSize?: number;
-  /** Auto-mode minimum upper p90 net space in bps (default 4; 0 falls back to 4). */
-  autoMinUpperBps?: number;
-  /** Auto-mode minimum lower p90 net space in bps (default 4; 0 falls back to 4). */
-  autoMinLowerBps?: number;
-};
 
 /** Mean-reversion spread defaults (aligned with Rust backend & docs/STRATEGIES.md). */
 export const DEFAULT_PARAMS: SpreadParams = {
@@ -287,26 +200,6 @@ export const DEFAULT_PARAMS: SpreadParams = {
 };
 
 export const PARAM_KEYS = Object.keys(DEFAULT_PARAMS) as (keyof SpreadParams)[];
-
-export type MakerLegMode = "AutoLowFee" | "LegA" | "LegB" | "BothMaker" | "None";
-
-export type RotationParams = {
-  marginPerLegUsd: number;
-  autoPoolSize: number;
-  basisWindowHours: number;
-  makerLegMode: MakerLegMode;
-  minAprPct: number;
-  cooldownSeconds: number;
-  minCorridorPct: number;
-  protectLiqBufferPct: number;
-  entryEdgeBps: number;
-  exitEdgeBps: number;
-  timingTimeoutMin: number;
-  orderSlippageBps: number;
-  tpBufferBps: number;
-  takeProfitMinUsd: number;
-  protectOrders: boolean;
-};
 
 /** Funding-hedge rotation defaults (aligned with Rust backend & docs/STRATEGIES.md). */
 export const DEFAULT_ROTATION_PARAMS: RotationParams = {
@@ -479,13 +372,6 @@ export type SaveStrategyInput = {
   recordOnly: boolean;
 };
 
-export type TriggerTier = {
-  bandwidth: number;
-  perDay: number;
-  sellPerDay: number;
-  buyPerDay: number;
-};
-
 /** One ranked row in the Auto-pool 24h calibration table. */
 export type AutoPoolEntry = {
   rank: number | null;
@@ -524,23 +410,6 @@ export type AutoPoolAnalysis = {
   warmupCount: number;
   qualifiedCount: number;
   entries: AutoPoolEntry[];
-};
-
-/** Completed strategy round record (`list_strategy_records`). */
-export type StrategyRecord = {
-  id: string;
-  strategyId: string;
-  strategyKind: string;
-  symbol: string;
-  exchangeA: string;
-  exchangeB: string;
-  openedAt: number;
-  closedAt: number;
-  notionalUsd: number;
-  feeUsd: number;
-  netPnlUsd: number;
-  returnPct: number;
-  closeReason: string;
 };
 
 /** Mean-reversion calibration result (analyze_premium). */
@@ -613,12 +482,6 @@ export type StrategyPairView = StrategyPair & {
   strategies: StrategyView[];
 };
 
-export type ProofItem = {
-  label: string;
-  value: string;
-  tone: "neutral" | "up" | "down" | "warn" | "info" | string;
-};
-
 export type ArbiterCandidate = {
   strategyId: string;
   strategyKind: string;
@@ -641,15 +504,6 @@ export type ArbiterCandidate = {
   blockReason: string | null;
   proofItems: ProofItem[];
   nativeTab: "spread" | "rotation" | string;
-};
-
-export type StrategyLeaderSummary = {
-  strategyKind: string;
-  strategyId: string;
-  symbol: string;
-  rVol: number;
-  rProfit: number;
-  compositeScore: number;
 };
 
 export type PairArbiterAnchor = {

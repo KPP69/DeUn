@@ -1,5 +1,5 @@
-import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import AccountModal from "../components/AccountModal";
+import { Suspense, lazy, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+const AccountModal = lazy(() => import("../components/AccountModal"));
 import PageState from "../components/PageState";
 import {
   Badge,
@@ -403,7 +403,11 @@ export default function AccountPage() {
   return (
     <>
       {body}
-      <AccountModal open={modalOpen} editing={editing} onClose={closeModal} />
+      {modalOpen && (
+        <Suspense fallback={null}>
+          <AccountModal open={modalOpen} editing={editing} onClose={closeModal} />
+        </Suspense>
+      )}
     </>
   );
 }

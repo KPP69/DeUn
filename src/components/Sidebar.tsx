@@ -1,9 +1,9 @@
 import { useEffect, useState } from "react";
 import { Icon, Tooltip, UnstyledButton, type IconName } from "./ui";
-import { api } from "../lib/tauri";
 import type { StrategyView } from "../lib/types";
 import { useAppStore, type PageKey } from "../store/useAppStore";
 import { useLiveStore } from "../store/useLiveStore";
+import { useStrategyStore } from "../store/useStrategyStore";
 import { useThemeStore } from "../store/useThemeStore";
 
 export function hasStrategyAlert(
@@ -118,26 +118,16 @@ export default function Sidebar() {
     }
     return count;
   });
-  const [strategyAlert, setStrategyAlert] = useState(false);
+  const strategyAlert = useStrategyStore((s) =>
+    s.strategies ? hasStrategyAlert(s.strategies) : false,
+  );
+  const refreshStrategies = useStrategyStore((s) => s.refresh);
 
   useEffect(() => {
-    let cancelled = false;
-    const poll = () => {
-      api
-        .listStrategies()
-        .then((rows) => {
-          if (cancelled) return;
-          setStrategyAlert(hasStrategyAlert(rows));
-        })
-        .catch(() => {});
-    };
-    poll();
-    const t = setInterval(poll, 15_000);
-    return () => {
-      cancelled = true;
-      clearInterval(t);
-    };
-  }, []);
+    void refreshStrategies({ maxAgeMs: 5_000 });
+    const t = setInterval(() => void refreshStrategies({ maxAgeMs: 12_000 }), 15_000);
+    return () => clearInterval(t);
+  }, [refreshStrategies]);
 
   const [collapsed, setCollapsed] = useState<boolean>(() => {
     try {

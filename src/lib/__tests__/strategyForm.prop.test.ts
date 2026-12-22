@@ -141,14 +141,17 @@ describe("Strategy form real validation property tests", () => {
       {
         id: "entropy",
         name: "Entropy",
+        note: null,
         symbolPrefix: "xyz:",
-        capabilities: { trading: true, triggerOrders: true, accountWs: true },
+        capabilities: { trading: true, triggerOrders: true, triggerLimitOrders: false, accountWs: true, setLeverage: true, wsTrading: false, isolatedMarginOnly: false, postOnlyOrders: true, atomicTpslPair: false, nativeLiquidationPrice: true, serverTimeEndpoint: false, marketTriggerSlippageBps: 500, maxPositionTpslGroups: 1 },
         fields: [],
       },
       {
         id: "hyperliquid",
         name: "Hyperliquid",
-        capabilities: { trading: true, triggerOrders: true, accountWs: true },
+        note: null,
+        symbolPrefix: null,
+        capabilities: { trading: true, triggerOrders: true, triggerLimitOrders: false, accountWs: true, setLeverage: true, wsTrading: false, isolatedMarginOnly: false, postOnlyOrders: true, atomicTpslPair: false, nativeLiquidationPrice: true, serverTimeEndpoint: false, marketTriggerSlippageBps: 500, maxPositionTpslGroups: 1 },
         fields: [],
       },
     ];

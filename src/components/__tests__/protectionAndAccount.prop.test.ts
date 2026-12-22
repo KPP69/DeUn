@@ -227,9 +227,9 @@ describe("ProtectionModal & useTradingData pure helper property tests", () => {
 
 describe("AccountModal pure helpers & secret isolation property tests", () => {
   const sampleFields: VenueSchemaField[] = [
-    { key: "apiKey", label: "API Key", kind: "text", required: true },
-    { key: "apiSecret", label: "API Secret", kind: "password", required: true },
-    { key: "accountIndex", label: "账户索引", kind: "number", required: true, min: 0, max: 255, forbidden: [1, 2] },
+    { key: "apiKey", label: "API Key", kind: "text", required: true, min: null, max: null, forbidden: [], hint: null },
+    { key: "apiSecret", label: "API Secret", kind: "password", required: true, min: null, max: null, forbidden: [], hint: null },
+    { key: "accountIndex", label: "账户索引", kind: "number", required: true, min: 0, max: 255, forbidden: [1, 2], hint: null },
   ];
 
   it("validateField enforces required, integer, min/max, and forbidden bounds", () => {

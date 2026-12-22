@@ -8,33 +8,41 @@ interface StrategyStoreState {
   loading: boolean;
   error: string | null;
   lastUpdatedAt: number | null;
-  refresh: () => Promise<void>;
+  refresh: (opts?: { maxAgeMs?: number }) => Promise<void>;
 }
 
 let inFlightRefresh: Promise<void> | null = null;
 
 /**
  * Shared strategy list & pair store — single source of truth so Sidebar,
- * StrategyPage, and TradingPage never run redundant parallel IPC pollers.
+ * StrategyPage, and TradingPage share one IPC poller via `api.listStrategyPairs()`.
  */
-export const useStrategyStore = create<StrategyStoreState>((set) => ({
+export const useStrategyStore = create<StrategyStoreState>((set, get) => ({
   strategies: null,
   pairs: null,
   loading: false,
   error: null,
   lastUpdatedAt: null,
-  refresh: async () => {
+  refresh: async (opts) => {
+    const maxAgeMs = opts?.maxAgeMs ?? 0;
+    const state = get();
+    if (
+      maxAgeMs > 0 &&
+      state.pairs !== null &&
+      state.lastUpdatedAt !== null &&
+      Date.now() - state.lastUpdatedAt < maxAgeMs
+    ) {
+      return;
+    }
     if (inFlightRefresh) return inFlightRefresh;
-    set((s) => ({ loading: s.strategies === null }));
+    set((s) => ({ loading: s.pairs === null }));
     inFlightRefresh = (async () => {
       try {
-        const [strategies, pairs] = await Promise.all([
-          api.listStrategies(),
-          api.listStrategyPairs(),
-        ]);
+        const pairs = await api.listStrategyPairs();
+        const strategies = pairs.flatMap((p) => p.strategies);
         set({
-          strategies,
           pairs,
+          strategies,
           loading: false,
           error: null,
           lastUpdatedAt: Date.now(),

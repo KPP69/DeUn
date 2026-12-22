@@ -19,8 +19,8 @@ export function validateField(field: VenueSchemaField, raw: string): string | nu
   if (field.kind === "number") {
     const n = Number(value);
     if (!Number.isFinite(n) || !Number.isInteger(n)) return `${field.label} 必须是整数`;
-    if (field.min !== undefined && n < field.min) return `${field.label} 不能小于 ${field.min}`;
-    if (field.max !== undefined && n > field.max) return `${field.label} 不能大于 ${field.max}`;
+    if (field.min != null && n < field.min) return `${field.label} 不能小于 ${field.min}`;
+    if (field.max != null && n > field.max) return `${field.label} 不能大于 ${field.max}`;
     if (field.forbidden?.includes(n)) return `${field.label} 的值 ${n} 不可用`;
   }
   return null;

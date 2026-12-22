@@ -592,12 +592,15 @@ describe("Frontend repo-wide static & design gates", () => {
     }
   });
 
-  it("static_trading_data_uses_pair_leases_gate: useTradingData uses listStrategyPairs and buildStrategyByLegMap", () => {
+  it("static_trading_data_uses_pair_leases_gate: useTradingData uses shared useStrategyStore (backed by listStrategyPairs) and buildStrategyByLegMap", () => {
     const srcRoot: string = fileURLToPath(new URL("../", import.meta.url));
     const text: string = readFileSync(join(srcRoot, "hooks/useTradingData.ts"), "utf8");
-    expect(text).toContain("api.listStrategyPairs()");
+    const storeText: string = readFileSync(join(srcRoot, "store/useStrategyStore.ts"), "utf8");
+    expect(text).toContain("useStrategyStore");
     expect(text).toContain("buildStrategyByLegMap(");
     expect(text).not.toContain("api.listStrategies()");
+    expect(storeText).toContain("api.listStrategyPairs()");
+    expect(storeText).not.toContain("api.listStrategies()");
   });
 
   it("static_strategy_page_lazy_chunks_gate: StrategyPage lazy-loads heavy subviews", () => {

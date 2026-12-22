@@ -13,9 +13,10 @@ import type {
 } from "../lib/types";
 import { validateSpreadForm } from "../components/strategy/spread/validate";
 import { validateRotationForm } from "../components/strategy/rotation/validate";
-import { useInvoke } from "./useInvoke";
+import { useSingleKeyAction } from "./useKeyedAction";
 import { useVenueSchemas } from "./useVenueSchemas";
 import { useAccountStore } from "../store/useAccountStore";
+import { useStrategyStore } from "../store/useStrategyStore";
 import { useVenueStore } from "../store/useVenueStore";
 import { toast } from "../store/useToastStore";
 
@@ -36,7 +37,13 @@ export function resolveStrategyFeesBps(
 }
 
 export function useStrategies() {
-  const pairList = useInvoke(() => api.listStrategyPairs(), []);
+  const pairsData = useStrategyStore((s) => s.pairs);
+  const listLoading = useStrategyStore((s) => s.loading);
+  const listError = useStrategyStore((s) => s.error);
+  const storeRefresh = useStrategyStore((s) => s.refresh);
+  const refreshList = useCallback(() => {
+    void storeRefresh();
+  }, [storeRefresh]);
   const { schemas: venueSchemas } = useVenueSchemas();
   const names = useVenueStore((s) => s.names);
   const accounts = useAccountStore((s) => s.accounts);
@@ -44,24 +51,24 @@ export function useStrategies() {
 
   useEffect(() => {
     void fetchAll();
-  }, [fetchAll]);
+    void storeRefresh();
+  }, [fetchAll, storeRefresh]);
 
-  const refreshList = pairList.refresh;
   useEffect(() => {
-    const t = setInterval(() => refreshList(), 10_000);
+    const t = setInterval(() => void storeRefresh(), 10_000);
     return () => clearInterval(t);
-  }, [refreshList]);
+  }, [storeRefresh]);
 
   const tradable = useMemo(
     () => (venueSchemas ?? []).filter((s) => s.capabilities.trading),
     [venueSchemas],
   );
-  const pairs: StrategyPairView[] = useMemo(() => pairList.data ?? [], [pairList.data]);
+  const pairs: StrategyPairView[] = useMemo(() => pairsData ?? [], [pairsData]);
   const instances: StrategyView[] = useMemo(
     () => pairs.flatMap((p) => p.strategies),
     [pairs],
   );
-  const listData: StrategyView[] | null = pairList.data === null ? null : instances;
+  const listData: StrategyView[] | null = pairsData === null ? null : instances;
 
   const [rankedSymbols, setRankedSymbols] = useState<CommonSymbolRank[] | null>(null);
   const [symbolsLoading, setSymbolsLoading] = useState(false);
@@ -100,7 +107,7 @@ export function useStrategies() {
     setCreatingPair(true);
     try {
       await api.createStrategyPair(legA, legB);
-      pairList.refresh();
+      refreshList();
       return true;
     } catch (e) {
       toast.error(e instanceof Error ? e.message : String(e));
@@ -111,38 +118,22 @@ export function useStrategies() {
     }
   };
 
-  const [togglingPairId, setTogglingPairId] = useState<string | null>(null);
-  const togglingPairRef = useRef<string | null>(null);
-  const togglePair = async (pairId: string, enabled: boolean) => {
-    if (togglingPairRef.current) return;
-    togglingPairRef.current = pairId;
-    setTogglingPairId(pairId);
-    try {
+  const togglePairAct = useSingleKeyAction();
+  const togglingPairId = togglePairAct.activeKey;
+  const togglePair = async (pairId: string, enabled: boolean): Promise<void> => {
+    await togglePairAct.run(pairId, async () => {
       await api.setPairEnabled(pairId, enabled);
-      pairList.refresh();
-    } catch (e) {
-      toast.error(e instanceof Error ? e.message : String(e));
-    } finally {
-      togglingPairRef.current = null;
-      setTogglingPairId(null);
-    }
+      refreshList();
+    });
   };
 
-  const [deletingPairId, setDeletingPairId] = useState<string | null>(null);
-  const deletingPairRef = useRef<string | null>(null);
-  const deletePair = async (pairId: string) => {
-    if (deletingPairRef.current) return;
-    deletingPairRef.current = pairId;
-    setDeletingPairId(pairId);
-    try {
+  const deletePairAct = useSingleKeyAction();
+  const deletingPairId = deletePairAct.activeKey;
+  const deletePair = async (pairId: string): Promise<void> => {
+    await deletePairAct.run(pairId, async () => {
       await api.deleteStrategyPair(pairId);
-      pairList.refresh();
-    } catch (e) {
-      toast.error(e instanceof Error ? e.message : String(e));
-    } finally {
-      deletingPairRef.current = null;
-      setDeletingPairId(null);
-    }
+      refreshList();
+    });
   };
 
   const [saving, setSaving] = useState(false);
@@ -175,7 +166,7 @@ export function useStrategies() {
     try {
       const res = await api.saveStrategy(input);
       notifyIfMasterOff(res.instance.pairId ?? form.pairId, form.enabled);
-      pairList.refresh();
+      refreshList();
       return { ok: true, warning: res.warning, savedId: res.instance.id };
     } catch (e) {
       toast.error(e instanceof Error ? e.message : String(e));
@@ -197,7 +188,7 @@ export function useStrategies() {
     try {
       const res = await api.saveRotationStrategy(validated.input);
       notifyIfMasterOff(res.instance.pairId ?? form.pairId, form.enabled);
-      pairList.refresh();
+      refreshList();
       return { ok: true, warning: res.warning, savedId: res.instance.id };
     } catch (e) {
       toast.error(e instanceof Error ? e.message : String(e));
@@ -208,38 +199,22 @@ export function useStrategies() {
     }
   };
 
-  const [togglingId, setTogglingId] = useState<string | null>(null);
-  const togglingRef = useRef<string | null>(null);
-  const toggle = async (v: StrategyView, next: boolean) => {
-    if (togglingRef.current) return;
-    togglingRef.current = v.id;
-    setTogglingId(v.id);
-    try {
+  const toggleAct = useSingleKeyAction();
+  const togglingId = toggleAct.activeKey;
+  const toggle = async (v: StrategyView, next: boolean): Promise<void> => {
+    await toggleAct.run(v.id, async () => {
       await api.setStrategyEnabled(v.id, next);
-      pairList.refresh();
-    } catch (e) {
-      toast.error(e instanceof Error ? e.message : String(e));
-    } finally {
-      togglingRef.current = null;
-      setTogglingId(null);
-    }
+      refreshList();
+    });
   };
 
-  const [deletingId, setDeletingId] = useState<string | null>(null);
-  const deletingRef = useRef<string | null>(null);
-  const remove = async (v: StrategyView) => {
-    if (deletingRef.current) return;
-    deletingRef.current = v.id;
-    setDeletingId(v.id);
-    try {
+  const deleteAct = useSingleKeyAction();
+  const deletingId = deleteAct.activeKey;
+  const remove = async (v: StrategyView): Promise<void> => {
+    await deleteAct.run(v.id, async () => {
       await api.deleteStrategy(v.id);
-      pairList.refresh();
-    } catch (e) {
-      toast.error(e instanceof Error ? e.message : String(e));
-    } finally {
-      deletingRef.current = null;
-      setDeletingId(null);
-    }
+      refreshList();
+    });
   };
 
   const [disablingAll, setDisablingAll] = useState(false);
@@ -250,7 +225,7 @@ export function useStrategies() {
     setDisablingAll(true);
     try {
       await api.disableAllStrategies();
-      pairList.refresh();
+      refreshList();
     } catch (e) {
       toast.error(e instanceof Error ? e.message : String(e));
     } finally {
@@ -259,32 +234,19 @@ export function useStrategies() {
     }
   };
 
-  const [analyzingId, setAnalyzingId] = useState<string | null>(null);
-  const analyzingRef = useRef<string | null>(null);
-
-  const analyzePair = async (pairId: string): Promise<PairSignalBundle | null> => {
-    if (analyzingRef.current) return null;
-    analyzingRef.current = pairId;
-    setAnalyzingId(pairId);
-    try {
-      return await api.analyzePairSignals(pairId);
-    } catch (e) {
-      toast.error(e instanceof Error ? e.message : String(e));
-      return null;
-    } finally {
-      analyzingRef.current = null;
-      setAnalyzingId(null);
-    }
-  };
+  const analyzeAct = useSingleKeyAction();
+  const analyzingId = analyzeAct.activeKey;
+  const analyzePair = (pairId: string): Promise<PairSignalBundle | null> =>
+    analyzeAct.run(pairId, () => api.analyzePairSignals(pairId));
 
   return {
     pairs,
-    pairsData: pairList.data,
+    pairsData,
     instances,
     listData,
-    listLoading: pairList.loading,
-    listError: pairList.error,
-    refreshList: pairList.refresh,
+    listLoading,
+    listError,
+    refreshList,
     tradable,
     names,
     accounts,

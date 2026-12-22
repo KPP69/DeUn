@@ -6,6 +6,7 @@ import { useVenueSchemas } from "./useVenueSchemas";
 import { api } from "../lib/tauri";
 import type { AccountLive, AccountView, OrderBook, OrderInfo, StrategyRecord, StrategyPairView, StrategyView, TradeInfo } from "../lib/types";
 import { useAccountStore } from "../store/useAccountStore";
+import { useStrategyStore } from "../store/useStrategyStore";
 import {
   isTerminalOrderStatus,
   sameOrder,
@@ -687,11 +688,19 @@ export function useTradingData() {
   const [manualRefreshing, setManualRefreshing] = useState(false);
   // Strategy instances (F4.1 + P12): O(1) lookup map prioritizing enabled
   // strategies and preserving a stable `strategyFor` reference for memoized children.
-  const strategyPairs = useInvoke(() => api.listStrategyPairs(), []);
+  const strategyPairsData = useStrategyStore((s) => s.pairs);
+  const strategyPairsLoading = useStrategyStore((s) => s.loading);
+  const refreshStrategyStore = useStrategyStore((s) => s.refresh);
+  const refreshStrategies = useCallback(() => {
+    void refreshStrategyStore();
+  }, [refreshStrategyStore]);
+  useEffect(() => {
+    void refreshStrategyStore();
+  }, [refreshStrategyStore]);
   const refreshAll = useCallback(() => {
     lists.refresh();
-    strategyPairs.refresh();
-  }, [lists.refresh, strategyPairs.refresh]);
+    refreshStrategies();
+  }, [lists.refresh, refreshStrategies]);
 
   const manualSeenLoadingRef = useRef(false);
   const refreshManual = useCallback(() => {
@@ -701,7 +710,7 @@ export function useTradingData() {
   }, [refreshAll]);
   useEffect(() => {
     if (!manualRefreshing) return;
-    if (lists.loading || strategyPairs.loading) {
+    if (lists.loading || strategyPairsLoading) {
       manualSeenLoadingRef.current = true;
       return;
     }
@@ -709,11 +718,11 @@ export function useTradingData() {
       manualSeenLoadingRef.current = false;
       setManualRefreshing(false);
     }
-  }, [manualRefreshing, lists.loading, strategyPairs.loading]);
+  }, [manualRefreshing, lists.loading, strategyPairsLoading]);
 
   const strategyByLeg = useMemo(
-    () => buildStrategyByLegMap(strategyPairs.data ?? []),
-    [strategyPairs.data],
+    () => buildStrategyByLegMap(strategyPairsData ?? []),
+    [strategyPairsData],
   );
   const strategyFor = useCallback(
     (accountId: string, symbol: string): StrategyView | null =>
@@ -722,7 +731,6 @@ export function useTradingData() {
   );
 
   const refreshLists = lists.refresh;
-  const refreshStrategies = strategyPairs.refresh;
   useEffect(() => {
     const t = setInterval(() => {
       refreshLists();

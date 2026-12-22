@@ -1,6 +1,6 @@
-import React from "react";
+import React, { Suspense, lazy } from "react";
 import Sidebar from "./Sidebar";
-import ConsoleDrawer from "./ConsoleDrawer";
+const ConsoleDrawer = lazy(() => import("./ConsoleDrawer"));
 import Toast from "./Toast";
 import { Button, Icon } from "./ui";
 import { useAppStore } from "../store/useAppStore";
@@ -72,7 +72,11 @@ export default function AppShell({
           </div>
         </header>
         <main className="flex-1 min-w-0 overflow-y-auto px-5 py-4">{children}</main>
-        <ConsoleDrawer open={consoleOpen} onClose={() => setConsoleOpen(false)} />
+        {consoleOpen && (
+          <Suspense fallback={null}>
+            <ConsoleDrawer open={consoleOpen} onClose={() => setConsoleOpen(false)} />
+          </Suspense>
+        )}
       </div>
       <Toast />
     </div>

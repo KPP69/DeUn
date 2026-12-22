@@ -1,16 +1,17 @@
-import { useLayoutEffect, useMemo, useState } from "react";
+import { Suspense, lazy, useLayoutEffect, useMemo, useState } from "react";
 import { RefreshButton, SegmentedControl, StatCard } from "../components/ui";
 import {
   useTradingData,
   type CloseTarget,
   type PositionRow,
 } from "../hooks/useTradingData";
-import CloseConfirm from "../components/trading/CloseConfirm";
-import OrdersSection from "../components/trading/OrdersSection";
 import PositionsSection from "../components/trading/PositionsSection";
-import ProtectionModal from "../components/trading/ProtectionModal";
-import StrategyRecordsSection from "../components/trading/StrategyRecordsSection";
-import TradesSection from "../components/trading/TradesSection";
+
+const CloseConfirm = lazy(() => import("../components/trading/CloseConfirm"));
+const OrdersSection = lazy(() => import("../components/trading/OrdersSection"));
+const ProtectionModal = lazy(() => import("../components/trading/ProtectionModal"));
+const StrategyRecordsSection = lazy(() => import("../components/trading/StrategyRecordsSection"));
+const TradesSection = lazy(() => import("../components/trading/TradesSection"));
 import { fmtUsd } from "../lib/format";
 import { useShellActions } from "../store/useShellActions";
 
@@ -148,6 +149,7 @@ export default function TradingPage() {
         />
       )}
 
+      <Suspense fallback={null}>
       {segment === "open" && (
         <OrdersSection
           openOrders={data.openOrders}
@@ -184,8 +186,18 @@ export default function TradingPage() {
         />
       )}
 
-      <CloseConfirm target={closeTarget} onClose={() => setCloseTarget(null)} onSuccess={data.refresh} />
-      <ProtectionModal target={protectTarget} openOrders={data.openOrders} onClose={() => setProtectTarget(null)} onSaved={data.refresh} />
+      </Suspense>
+
+      {closeTarget !== null && (
+        <Suspense fallback={null}>
+          <CloseConfirm target={closeTarget} onClose={() => setCloseTarget(null)} onSuccess={data.refresh} />
+        </Suspense>
+      )}
+      {protectTarget !== null && (
+        <Suspense fallback={null}>
+          <ProtectionModal target={protectTarget} openOrders={data.openOrders} onClose={() => setProtectTarget(null)} onSaved={data.refresh} />
+        </Suspense>
+      )}
     </div>
   );
 }
