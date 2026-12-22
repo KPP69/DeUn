@@ -19,7 +19,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 use tokio_tungstenite::tungstenite::handshake::client::Response;
-use tokio_tungstenite::{client_async, MaybeTlsStream, WebSocketStream};
+use tokio_tungstenite::{client_async, WebSocketStream};
 
 use crate::bus::EventBus;
 
@@ -207,9 +207,9 @@ pub async fn connect_ws_with_proxy(
                 let tls_stream = tokio::time::timeout(rem, tls_wrap(reader, &host))
                     .await
                     .map_err(|_| "TLS 握手超时".to_string())??;
-                Box::new(MaybeTlsStream::Rustls(tls_stream))
+                Box::new(tls_stream)
             } else {
-                Box::new(MaybeTlsStream::Plain(reader))
+                Box::new(reader)
             }
         }
         None => {
@@ -225,9 +225,9 @@ pub async fn connect_ws_with_proxy(
                     tokio::time::timeout(rem, tls_wrap(BufReader::new(tcp), &host))
                         .await
                         .map_err(|_| "TLS 握手超时".to_string())??;
-                Box::new(MaybeTlsStream::Rustls(tls_stream))
+                Box::new(tls_stream)
             } else {
-                Box::new(MaybeTlsStream::Plain(tcp))
+                Box::new(tcp)
             }
         }
     };

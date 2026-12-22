@@ -62,6 +62,77 @@ pub(crate) fn parse_lighter_book_frame(v: &serde_json::Value) -> Option<LighterF
     }
 }
 
+
+pub(crate) enum LighterFastKind {
+    Snapshot { nonce: u64 },
+    Delta { begin_nonce: u64, nonce: u64 },
+}
+
+#[derive(serde::Deserialize)]
+struct LighterLevelRef<'a> {
+    price: &'a str,
+    size: &'a str,
+}
+
+#[derive(serde::Deserialize)]
+struct LighterBookRef<'a> {
+    #[serde(borrow)]
+    bids: Vec<LighterLevelRef<'a>>,
+    #[serde(borrow)]
+    asks: Vec<LighterLevelRef<'a>>,
+    nonce: u64,
+    begin_nonce: Option<u64>,
+}
+
+#[derive(serde::Deserialize)]
+struct LighterFrameRef<'a> {
+    #[serde(rename = "type")]
+    frame_type: &'a str,
+    channel: &'a str,
+    #[serde(borrow)]
+    order_book: LighterBookRef<'a>,
+}
+
+/// Zero-copy fast path for Lighter `subscribed/order_book` & `update/order_book` frames.
+/// Writes valid levels into caller-owned scratch vectors and returns `(channel, kind)`.
+pub(crate) fn try_parse_lighter_book_str<'a>(
+    text: &'a str,
+    bids_out: &mut Vec<(f64, f64)>,
+    asks_out: &mut Vec<(f64, f64)>,
+) -> Option<(&'a str, LighterFastKind)> {
+    if !text.contains("\"order_book\"") {
+        return None;
+    }
+    let frame: LighterFrameRef<'a> = serde_json::from_str(text).ok()?;
+    let kind = match frame.frame_type {
+        "subscribed/order_book" => LighterFastKind::Snapshot {
+            nonce: frame.order_book.nonce,
+        },
+        "update/order_book" => LighterFastKind::Delta {
+            begin_nonce: frame.order_book.begin_nonce?,
+            nonce: frame.order_book.nonce,
+        },
+        _ => return None,
+    };
+    bids_out.clear();
+    asks_out.clear();
+    for r in &frame.order_book.bids {
+        if let (Ok(px), Ok(sz)) = (r.price.parse::<f64>(), r.size.parse::<f64>()) {
+            if px.is_finite() && sz.is_finite() && px > 0.0 && sz >= 0.0 {
+                bids_out.push((px, sz));
+            }
+        }
+    }
+    for r in &frame.order_book.asks {
+        if let (Ok(px), Ok(sz)) = (r.price.parse::<f64>(), r.size.parse::<f64>()) {
+            if px.is_finite() && sz.is_finite() && px > 0.0 && sz >= 0.0 {
+                asks_out.push((px, sz));
+            }
+        }
+    }
+    Some((frame.channel, kind))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -99,5 +170,26 @@ mod tests {
             }
             _ => panic!("expected delta"),
         }
+    }
+
+    #[test]
+    fn try_parse_lighter_book_str_matches_value_parser() {
+        let snap_raw = r#"{"type":"subscribed/order_book","channel":"order_book:1","order_book":{"asks":[{"price":"100","size":"1"}],"bids":[{"price":"99","size":"2"}],"offset":5,"nonce":10,"begin_nonce":9}}"#;
+        let mut bids = Vec::new();
+        let mut asks = Vec::new();
+        let (ch, kind) = try_parse_lighter_book_str(snap_raw, &mut bids, &mut asks).unwrap();
+        assert_eq!(ch, "order_book:1");
+        assert!(matches!(kind, LighterFastKind::Snapshot { nonce: 10 }));
+        assert_eq!(bids, vec![(99.0, 2.0)]);
+        assert_eq!(asks, vec![(100.0, 1.0)]);
+
+        let delta_raw = r#"{"type":"update/order_book","channel":"order_book:1","order_book":{"asks":[],"bids":[{"price":"99","size":"0"}],"offset":6,"nonce":12,"begin_nonce":10}}"#;
+        let (ch, kind) = try_parse_lighter_book_str(delta_raw, &mut bids, &mut asks).unwrap();
+        assert_eq!(ch, "order_book:1");
+        assert!(matches!(kind, LighterFastKind::Delta { begin_nonce: 10, nonce: 12 }));
+        assert_eq!(bids, vec![(99.0, 0.0)]);
+        assert!(asks.is_empty());
+
+        assert!(try_parse_lighter_book_str(r#"{"type":"ping"}"#, &mut bids, &mut asks).is_none());
     }
 }

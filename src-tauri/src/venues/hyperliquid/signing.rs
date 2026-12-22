@@ -245,10 +245,11 @@ pub struct HlSignature {
 static SIGNING_KEY_CACHE: OnceLock<Mutex<HashMap<[u8; 32], SigningKey>>> = OnceLock::new();
 
 fn cached_signing_key(secret: &[u8; 32]) -> Result<SigningKey, String> {
+    let key_id = keccak256(secret);
     let cache = SIGNING_KEY_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     {
         let map = crate::core::util::lock_recover(cache);
-        if let Some(sk) = map.get(secret) {
+        if let Some(sk) = map.get(&key_id) {
             return Ok(sk.clone());
         }
     }
@@ -258,7 +259,7 @@ fn cached_signing_key(secret: &[u8; 32]) -> Result<SigningKey, String> {
     if map.len() >= 64 {
         map.clear();
     }
-    map.insert(*secret, sk.clone());
+    map.insert(key_id, sk.clone());
     Ok(sk)
 }
 
@@ -319,14 +320,17 @@ pub fn generate_cloid() -> String {
 /// valid non-zero secp256k1 scalar < N). Shared by Hyperliquid/Entropy.
 pub fn decode_agent_secret(hex_str: &str) -> Result<[u8; 32], String> {
     let s = hex_str.strip_prefix("0x").unwrap_or(hex_str);
-    let bytes =
-        hex::decode(s).map_err(|_| "Agent 钱包私钥格式不正确（应为 64 位十六进制）".to_string())?;
-    let arr: [u8; 32] = bytes
-        .try_into()
-        .map_err(|_| "Agent 钱包私钥格式不正确（应为 64 位十六进制）".to_string())?;
+    let bytes = zeroize::Zeroizing::new(
+        hex::decode(s).map_err(|_| "Agent 钱包私钥格式不正确（应为 64 位十六进制）".to_string())?,
+    );
+    if bytes.len() != 32 {
+        return Err("Agent 钱包私钥格式不正确（应为 64 位十六进制）".to_string());
+    }
+    let mut arr = zeroize::Zeroizing::new([0u8; 32]);
+    arr.copy_from_slice(&bytes);
     k256::ecdsa::SigningKey::from_bytes((&arr[..]).into())
         .map_err(|_| "Agent 钱包私钥无效（超出 secp256k1 合法范围）".to_string())?;
-    Ok(arr)
+    Ok(*arr)
 }
 
 /// Ethereum address of an EVM agent private key (lowercase, no checksum).

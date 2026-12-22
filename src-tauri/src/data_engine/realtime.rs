@@ -1118,6 +1118,8 @@ impl RealtimeEngine {
         pending_tick.tick().await;
         let mut last_rx = std::time::Instant::now();
         let mut last_dynamic_sub_at: Option<std::time::Instant> = None;
+        let mut scratch_bids: Vec<(f64, f64)> = Vec::with_capacity(32);
+        let mut scratch_asks: Vec<(f64, f64)> = Vec::with_capacity(32);
 
         loop {
             tokio::select! {
@@ -1202,6 +1204,138 @@ impl RealtimeEngine {
                     match msg {
                         Some(Ok(Message::Text(text))) => {
                             alive_handle.store(now_ms(), Ordering::Relaxed);
+                            // Hot-path zero-copy typed parser for high-frequency L2 frames
+                            // (Hyperliquid l2Book / Lighter order_book): skips serde_json::Value
+                            // tree allocation and reuses per-connection scratch Vecs.
+                            if kind == StreamKind::Hyperliquid {
+                                if let Some(coin) = crate::venues::hyperliquid::stream::try_parse_hl_l2book_str(
+                                    text.as_str(),
+                                    &mut scratch_bids,
+                                    &mut scratch_asks,
+                                ) {
+                                    if sub_ctx.subscribed.contains(coin) {
+                                        let key = (exchange_id.to_string(), coin.to_string());
+                                        let book = books.entry(key.1.clone()).or_default();
+                                        if let Err(gap) = book.apply_snapshot(&scratch_bids, &scratch_asks) {
+                                            book.clear();
+                                            self.clear_stream_state(&key);
+                                            self.bus.log(
+                                                "warn",
+                                                "行情",
+                                                format!(
+                                                    "[公共 WS] {} {} 快照异常（{gap}），已清空盘口等待重连/新快照",
+                                                    crate::core::util::exchange_label(&key.0),
+                                                    key.1
+                                                ),
+                                            );
+                                        } else {
+                                            let slot = Arc::clone(
+                                                slots
+                                                    .entry(key.1.clone())
+                                                    .or_insert_with(|| self.bus.get_or_register_slot(&key.0, &key.1)),
+                                            );
+                                            self.publish_slot_if_wanted(
+                                                &key,
+                                                &slot,
+                                                book.to_book(&key.0, &key.1, 10, now_ms()),
+                                            );
+                                        }
+                                    }
+                                    continue;
+                                }
+                            } else if kind == StreamKind::Lighter {
+                                if let Some((ch, fast_kind)) = crate::venues::lighter::stream::try_parse_lighter_book_str(
+                                    text.as_str(),
+                                    &mut scratch_bids,
+                                    &mut scratch_asks,
+                                ) {
+                                    let sym = ch
+                                        .strip_prefix("order_book:")
+                                        .or_else(|| ch.strip_prefix("order_book/"))
+                                        .and_then(|id_str| id_str.parse::<u64>().ok())
+                                        .and_then(|id| sub_ctx.lighter_id_to_sym.get(&id))
+                                        .cloned();
+                                    if let Some(sym) = sym {
+                                        if sub_ctx.subscribed.contains(&sym) {
+                                            let key = (exchange_id.to_string(), sym.clone());
+                                            let book = books.entry(sym.clone()).or_default();
+                                            let action = match fast_kind {
+                                                crate::venues::lighter::stream::LighterFastKind::Snapshot { nonce } => {
+                                                    if let Err(gap) = book.apply_snapshot_with_nonce(Some(nonce), &scratch_bids, &scratch_asks) {
+                                                        self.bus.log(
+                                                            "warn",
+                                                            "行情",
+                                                            format!(
+                                                                "[公共 WS] {} {} 快照异常（{gap}），重新订阅",
+                                                                crate::core::util::exchange_label(&key.0),
+                                                                key.1
+                                                            ),
+                                                        );
+                                                        FrameAction::Resubscribe
+                                                    } else {
+                                                        FrameAction::Publish(book.to_book(&key.0, &key.1, 10, now_ms()))
+                                                    }
+                                                }
+                                                crate::venues::lighter::stream::LighterFastKind::Delta { begin_nonce, nonce } => {
+                                                    if !book.is_synced() {
+                                                        FrameAction::None
+                                                    } else {
+                                                        match book.apply_delta(&scratch_bids, &scratch_asks, Some(begin_nonce), Some(nonce)) {
+                                                            Ok(()) => FrameAction::Publish(book.to_book(&key.0, &key.1, 10, now_ms())),
+                                                            Err(gap) => {
+                                                                let label = crate::core::util::exchange_label(&key.0);
+                                                                let msg = match gap {
+                                                                    crate::core::book::BookGap::NonceGap { expected, got } => format!(
+                                                                        "[公共 WS] {label} {} 盘口跳号（期望 {expected}，收到 {got}），重新订阅",
+                                                                        key.1
+                                                                    ),
+                                                                    crate::core::book::BookGap::Crossed { best_bid, best_ask } => format!(
+                                                                        "[公共 WS] {label} {} 盘口交叉（买一 {best_bid} >= 卖一 {best_ask}），重新订阅",
+                                                                        key.1
+                                                                    ),
+                                                                };
+                                                                self.bus.log("warn", "行情", msg);
+                                                                FrameAction::Resubscribe
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            };
+                                            match action {
+                                                FrameAction::Publish(b) => {
+                                                    let slot = Arc::clone(
+                                                        slots
+                                                            .entry(sym.clone())
+                                                            .or_insert_with(|| self.bus.get_or_register_slot(&key.0, &key.1)),
+                                                    );
+                                                    self.publish_slot_if_wanted(&key, &slot, b);
+                                                }
+                                                FrameAction::Resubscribe => {
+                                                    book.clear();
+                                                    self.clear_stream_state(&key);
+                                                    let mid = sub_ctx.lighter_sym_to_id.get(&sym).copied();
+                                                    let unsub_id = sub_ctx.req_id;
+                                                    sub_ctx.req_id += 1;
+                                                    if let Some(unsub) = build_unsubscribe_msg(kind, &sym, mid, unsub_id) {
+                                                        if let Err(e) = crate::net::ws::ws_send_timeout(&mut write, Message::Text(unsub.into())).await {
+                                                            return Err((format!("重订阅退订发送失败：{e}"), false));
+                                                        }
+                                                    }
+                                                    let sub_id = sub_ctx.req_id;
+                                                    sub_ctx.req_id += 1;
+                                                    if let Some(sub) = build_subscribe_msg(kind, &sym, mid, sub_id) {
+                                                        if let Err(e) = crate::net::ws::ws_send_timeout(&mut write, Message::Text(sub.into())).await {
+                                                            return Err((format!("重订阅发送失败：{e}"), false));
+                                                        }
+                                                    }
+                                                }
+                                                FrameAction::None => {}
+                                            }
+                                        }
+                                    }
+                                    continue;
+                                }
+                            }
                             let v: serde_json::Value = match serde_json::from_str(text.as_str()) {
                                 Ok(v) => v,
                                 Err(_) => continue,
