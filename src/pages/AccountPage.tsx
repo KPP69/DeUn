@@ -310,12 +310,12 @@ export default function AccountPage() {
     if (listError) toast.error(listError);
   }, [listError]);
 
-  const onConnect = useCallback(
-    async (a: AccountView) => {
+  const runAccountAction = useCallback(
+    async (a: AccountView, kind: "connect" | "disconnect", fn: (id: string) => Promise<unknown>) => {
       if (busyByIdRef.current[a.id]) return;
-      setBusyById((m) => ({ ...m, [a.id]: "connect" }));
+      setBusyById((m) => ({ ...m, [a.id]: kind }));
       try {
-        await connect(a.id);
+        await fn(a.id);
       } finally {
         setBusyById((m) => {
           const next = { ...m };
@@ -324,24 +324,17 @@ export default function AccountPage() {
         });
       }
     },
-    [connect],
+    [],
+  );
+
+  const onConnect = useCallback(
+    (a: AccountView) => runAccountAction(a, "connect", connect),
+    [runAccountAction, connect],
   );
 
   const onDisconnect = useCallback(
-    async (a: AccountView) => {
-      if (busyByIdRef.current[a.id]) return;
-      setBusyById((m) => ({ ...m, [a.id]: "disconnect" }));
-      try {
-        await disconnect(a.id);
-      } finally {
-        setBusyById((m) => {
-          const next = { ...m };
-          delete next[a.id];
-          return next;
-        });
-      }
-    },
-    [disconnect],
+    (a: AccountView) => runAccountAction(a, "disconnect", disconnect),
+    [runAccountAction, disconnect],
   );
 
   const body =

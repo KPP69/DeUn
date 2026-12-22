@@ -20,6 +20,27 @@ export function hasStrategyAlert(
 
 const COLLAPSE_KEY = "deun:sidebar-collapsed";
 
+function NavAlertDot({
+  collapsed,
+  label,
+  colorClass,
+}: {
+  collapsed: boolean;
+  label: string;
+  colorClass: string;
+}) {
+  return (
+    <span
+      aria-label={label}
+      className={
+        collapsed
+          ? `absolute top-1.5 right-2 w-1.5 h-1.5 rounded-full ${colorClass}`
+          : `ml-auto w-1.5 h-1.5 rounded-full ${colorClass} shrink-0`
+      }
+    />
+  );
+}
+
 function BrandIcon({ compact }: { compact?: boolean }) {
   return (
     <svg
@@ -198,31 +219,14 @@ export default function Sidebar() {
               />
               {!collapsed && <span className="truncate">{i.label}</span>}
               {i.key === "account" && accountAlert && (
-                <span
-                  aria-label="存在异常或断开的账户"
-                  className={
-                    collapsed
-                      ? "absolute top-1.5 right-2 w-1.5 h-1.5 rounded-full bg-ds-down"
-                      : "ml-auto w-1.5 h-1.5 rounded-full bg-ds-down shrink-0"
-                  }
-                />
+                <NavAlertDot collapsed={collapsed} label="存在异常或断开的账户" colorClass="bg-ds-down" />
               )}
               {i.key === "strategy" && strategyAlert && (
-                <span
-                  aria-label="存在暂停或异常的策略"
-                  className={
-                    collapsed
-                      ? "absolute top-1.5 right-2 w-1.5 h-1.5 rounded-full bg-ds-warn"
-                      : "ml-auto w-1.5 h-1.5 rounded-full bg-ds-warn shrink-0"
-                  }
-                />
+                <NavAlertDot collapsed={collapsed} label="存在暂停或异常的策略" colorClass="bg-ds-warn" />
               )}
               {i.key === "trading" && tradingCount > 0 && (
                 collapsed ? (
-                  <span
-                    aria-label={`${tradingCount} 个活跃持仓`}
-                    className="absolute top-1.5 right-2 w-1.5 h-1.5 rounded-full bg-ds-accent"
-                  />
+                  <NavAlertDot collapsed label={`${tradingCount} 个活跃持仓`} colorClass="bg-ds-accent" />
                 ) : (
                   <span className="ml-auto text-[11px] num text-ds-text-3 bg-ds-bg-2 px-1.5 py-0.5 rounded-ds-pill leading-none shrink-0">
                     {tradingCount}

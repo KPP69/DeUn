@@ -19,6 +19,7 @@ import {
   STATUS_LABEL,
   type PositionRow,
 } from "../../hooks/useTradingData";
+import { CancelOrderConfirmDialog } from "./tradingShared";
 
 const KIND_LABEL: Record<string, string> = {
   spread: "均值回归",
@@ -964,24 +965,12 @@ export default function PositionsSection({
         onCancel={() => setPendingStrategyClose(null)}
       />
 
-      <ConfirmDialog
-        open={pendingCancel != null}
-        title="确认撤单"
-        confirmText="确认撤单"
-        message={
-          pendingCancel && (
-            <div className="text-[13px]">
-              {displaySymbol(pendingCancel.symbol)} · 触发价{" "}
-              {fmtPrice(pendingCancel.triggerPx)}
-            </div>
-          )
-        }
-        onConfirm={() => {
-          if (pendingCancel) {
-            const o = pendingCancel;
-            setPendingCancel(null);
-            onCancelOrder(o);
-          }
+      <CancelOrderConfirmDialog
+        order={pendingCancel}
+        variant="trigger"
+        onConfirm={(o) => {
+          setPendingCancel(null);
+          onCancelOrder(o);
         }}
         onCancel={() => setPendingCancel(null)}
       />

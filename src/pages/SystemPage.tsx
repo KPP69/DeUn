@@ -1,8 +1,9 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useState } from "react";
 import { openPath } from "@tauri-apps/plugin-opener";
 import { Button, Input, Skeleton } from "../components/ui";
 import ThemeSwitcher from "../components/ThemeSwitcher";
 import { useInvoke } from "../hooks/useInvoke";
+import { useAsyncAction } from "../hooks/useAsyncAction";
 import { fmtTime } from "../lib/format";
 import { api } from "../lib/tauri";
 import { useAppStore } from "../store/useAppStore";
@@ -23,8 +24,6 @@ export default function SystemPage() {
   const loadAppInfo = useAppStore((s) => s.loadAppInfo);
   const [input, setInput] = useState("");
   const [savedProxy, setSavedProxy] = useState<string | null | undefined>(undefined);
-  const [saving, setSaving] = useState(false);
-  const savingRef = useRef(false);
   const names = useVenueStore((s) => s.names);
   const venueName = (id: string) => names[id] ?? id;
 
@@ -39,22 +38,15 @@ export default function SystemPage() {
     }
   }, [proxy.data]);
 
-  const save = async () => {
-    if (savingRef.current) return;
-    savingRef.current = true;
-    setSaving(true);
-    try {
+  const { run: save, busy: saving } = useAsyncAction(
+    async () => {
       const updated = await api.setProxy(input);
       setInput(updated.custom ?? "");
       setSavedProxy(updated.custom ?? null);
       proxy.refresh();
-    } catch (e) {
-      toast.error(e instanceof Error ? e.message : String(e));
-    } finally {
-      savingRef.current = false;
-      setSaving(false);
-    }
-  };
+    },
+    { onError: (e) => toast.error(e instanceof Error ? e.message : String(e)) },
+  );
 
   const openDir = async (path: string) => {
     try {

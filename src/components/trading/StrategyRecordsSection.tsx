@@ -1,8 +1,7 @@
-import { Badge, DataTable, EmptyState, SymbolLabel } from "../ui";
-import StalePollBanner from "../ui/StalePollBanner";
-import PageState from "../PageState";
+import { Badge, DataTable, SymbolLabel } from "../ui";
 import { fmtPct, fmtTimeSmart, fmtUsd } from "../../lib/format";
 import type { StrategyRecord } from "../../lib/types";
+import { TradingTableSection } from "./tradingShared";
 
 export const KIND_LABEL: Record<string, string> = {
   spread: "均值回归",
@@ -69,24 +68,17 @@ export default function StrategyRecordsSection({
   onRetry: () => void;
   venueName: (id: string) => string;
 }) {
-  if (loading) {
-    return <PageState loading loadingText="加载策略记录…" />;
-  }
-  if (error && records.length === 0) {
-    return <PageState error={`策略记录加载失败：${error}`} onRetry={onRetry} />;
-  }
-
-  return records.length === 0 ? (
-    <EmptyState>暂无策略记录 — 策略完成一轮开平仓后，完整收益明细会记录在这里。</EmptyState>
-  ) : (
-    <div>
-      {error && (
-        <StalePollBanner
-          error={error}
-          onRetry={onRetry}
-          prefix="策略记录刷新暂时失败（保留上次数据）："
-        />
-      )}
+  return (
+    <TradingTableSection
+      loading={loading}
+      loadingText="加载策略记录…"
+      error={error}
+      errorPrefix="策略记录加载失败："
+      stalePrefix="策略记录刷新暂时失败（保留上次数据）："
+      onRetry={onRetry}
+      isEmpty={records.length === 0}
+      emptyMessage="暂无策略记录 — 策略完成一轮开平仓后，完整收益明细会记录在这里。"
+    >
       <DataTable
         headers={["完成时间", "策略", "标的 · 双所", "持仓时长", "成交额", "手续费", "净收益", "结束方式"]}
         minWidth={860}
@@ -128,6 +120,6 @@ export default function StrategyRecordsSection({
           ];
         })}
       />
-    </div>
+    </TradingTableSection>
   );
 }

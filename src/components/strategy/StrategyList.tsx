@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { Badge, Button, ConfirmDialog, Switch, Tooltip } from "../ui";
 import PageState from "../PageState";
+import StalePollBanner from "../ui/StalePollBanner";
 import { displaySymbol } from "../../lib/symbol";
 import { fmtClock, fmtFeePair } from "../../lib/format";
 import {
@@ -10,6 +11,13 @@ import {
   type StrategyPairView,
   type StrategyView,
 } from "../../lib/types";
+
+const PENDING_ACTION_META = {
+  disablePair: { title: "确认关闭策略组总闸", confirmText: "确认关闭", danger: false },
+  deletePair: { title: "确认删除策略组", confirmText: "确认删除", danger: true },
+  disableSub: { title: "确认停用子策略", confirmText: "确认停用", danger: false },
+  deleteSub: { title: "确认删除子策略", confirmText: "确认删除", danger: true },
+} as const;
 
 const PAIR_GRID =
   "grid grid-cols-[48px_148px_184px_minmax(0,1fr)_112px_204px] items-center gap-x-4 px-4";
@@ -307,12 +315,11 @@ export default function StrategyList({
   return (
     <div className="space-y-3">
       {error && (
-        <div className="flex items-center justify-between gap-2 rounded-ds-md border border-ds-warn/40 bg-ds-warn/10 px-3 py-1.5 text-xs text-ds-warn">
-          <span className="truncate">轮询暂时失败（保留上次数据）：{error}</span>
-          <Button size="sm" variant="secondary" onClick={onRetry}>
-            重试
-          </Button>
-        </div>
+        <StalePollBanner
+          error={error}
+          onRetry={onRetry}
+          prefix="轮询暂时失败（保留上次数据）："
+        />
       )}
 
       {resolvedPairs.map((pair) => {
@@ -551,26 +558,10 @@ export default function StrategyList({
 
       <ConfirmDialog
         open={resolvedPending !== null}
-        title={
-          resolvedPending?.kind === "disablePair"
-            ? "确认关闭策略组总闸"
-            : resolvedPending?.kind === "deletePair"
-              ? "确认删除策略组"
-              : resolvedPending?.kind === "disableSub"
-                ? "确认停用子策略"
-                : "确认删除子策略"
-        }
-        confirmText={
-          resolvedPending?.kind === "disablePair"
-            ? "确认关闭"
-            : resolvedPending?.kind === "disableSub"
-              ? "确认停用"
-              : "确认删除"
-        }
+        title={resolvedPending ? PENDING_ACTION_META[resolvedPending.kind].title : "确认删除子策略"}
+        confirmText={resolvedPending ? PENDING_ACTION_META[resolvedPending.kind].confirmText : "确认删除"}
         tone={
-          resolvedPending?.kind === "deletePair" ||
-          resolvedPending?.kind === "deleteSub" ||
-          pendingWarn
+          (resolvedPending && PENDING_ACTION_META[resolvedPending.kind].danger) || pendingWarn
             ? "danger"
             : "primary"
         }
