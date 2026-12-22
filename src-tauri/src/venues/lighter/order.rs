@@ -55,22 +55,25 @@ pub const COOL_DOWN_SECS: u64 = 120;
 /// Resolve Lighter trigger order parameters: `(order_type, tif, expiry, exec_price)`.
 /// Market triggers apply a ±5% protection price (sell: ×0.95, buy: ×1.05); limit triggers
 /// use `limit_px` (or `trigger_px` if absent). Always uses 28-day expiry (`ORDER_EXPIRY_GTT`).
-#[allow(clippy::too_many_arguments)]
+pub(crate) struct LighterTriggerSpec<'a> {
+    pub tpsl: Option<&'a str>,
+    pub req_order_type: &'a str,
+    pub trigger_px: f64,
+    pub limit_px: Option<f64>,
+    pub is_ask: bool,
+    pub trigger_is_market: bool,
+    pub price_decimals: u32,
+    pub slippage_bps: Option<i64>,
+}
+
 pub(crate) fn resolve_lighter_trigger(
-    tpsl: Option<&str>,
-    req_order_type: &str,
-    trigger_px: f64,
-    limit_px: Option<f64>,
-    is_ask: bool,
-    trigger_is_market: bool,
-    price_decimals: u32,
-    slippage_bps: Option<i64>,
+    spec: &LighterTriggerSpec<'_>,
 ) -> Result<(u8, u8, i64, f64), VenueError> {
     use rust_decimal::prelude::ToPrimitive;
-    if !trigger_px.is_finite() || trigger_px <= 0.0 {
+    if !spec.trigger_px.is_finite() || spec.trigger_px <= 0.0 {
         return Err(VenueError::rejected("触发价必须大于 0".to_string()));
     }
-    let is_tp = match (tpsl, req_order_type) {
+    let is_tp = match (spec.tpsl, spec.req_order_type) {
         (Some("tp"), _) | (_, "tp") => true,
         (Some("sl"), _) | (_, "sl") => false,
         _ => {
@@ -79,8 +82,12 @@ pub(crate) fn resolve_lighter_trigger(
             ))
         }
     };
-    let (otype, tif, raw_px) = if trigger_is_market {
-        let prot = crate::venues::common::market_trigger_exec_price(trigger_px, !is_ask, slippage_bps);
+    let (otype, tif, raw_px) = if spec.trigger_is_market {
+        let prot = crate::venues::common::market_trigger_exec_price(
+            spec.trigger_px,
+            !spec.is_ask,
+            spec.slippage_bps,
+        );
         (
             if is_tp {
                 ORDER_TYPE_TAKE_PROFIT
@@ -98,16 +105,19 @@ pub(crate) fn resolve_lighter_trigger(
                 ORDER_TYPE_STOP_LOSS_LIMIT
             },
             TIF_GTT,
-            limit_px.filter(|p| p.is_finite() && *p > 0.0).unwrap_or(trigger_px),
+            spec.limit_px
+                .filter(|p| p.is_finite() && *p > 0.0)
+                .unwrap_or(spec.trigger_px),
         )
     };
-    let tick = rust_decimal::Decimal::try_new(1, price_decimals)
-        .map_err(|_| VenueError::rejected(format!("价格精度位数 {price_decimals} 超出范围")))?;
-    let align_order_type = if trigger_is_market { "market" } else { "limit" };
+    let tick = rust_decimal::Decimal::try_new(1, spec.price_decimals).map_err(|_| {
+        VenueError::rejected(format!("价格精度位数 {} 超出范围", spec.price_decimals))
+    })?;
+    let align_order_type = if spec.trigger_is_market { "market" } else { "limit" };
     let d = crate::core::precision::align_price_for_order_type(
         crate::core::precision::to_decimal(raw_px),
         tick,
-        !is_ask,
+        !spec.is_ask,
         align_order_type,
     );
     let exec_px = d.to_f64().unwrap_or(raw_px);
@@ -625,16 +635,16 @@ impl LighterAdapter {
         let (order_type, time_in_force, order_expiry, price, trigger_price_int, reduce_only) =
             if let Some(tp) = req.trigger_px {
                 let trigger_is_market = req.trigger_is_market.or(req.is_market).unwrap_or(true);
-                let (ot, tif, exp, exec_px) = resolve_lighter_trigger(
-                    req.tpsl.as_deref(),
-                    &req.order_type,
-                    tp,
-                    req.price,
+                let (ot, tif, exp, exec_px) = resolve_lighter_trigger(&LighterTriggerSpec {
+                    tpsl: req.tpsl.as_deref(),
+                    req_order_type: &req.order_type,
+                    trigger_px: tp,
+                    limit_px: req.price,
                     is_ask,
                     trigger_is_market,
-                    precision.price_decimals,
-                    req.trigger_slippage_bps,
-                )?;
+                    price_decimals: precision.price_decimals,
+                    slippage_bps: req.trigger_slippage_bps,
+                })?;
                 let tick_step = rust_decimal::Decimal::try_new(1, precision.price_decimals)
                     .map_err(|_| {
                         VenueError::rejected(format!(
@@ -1785,49 +1795,37 @@ mod tests {
 
     #[test]
     fn resolve_lighter_trigger_handles_market_protection_and_limit() {
+        let mk = |tpsl, trigger_px, limit_px, is_ask, trigger_is_market, price_decimals| {
+            resolve_lighter_trigger(&LighterTriggerSpec {
+                tpsl,
+                req_order_type: "trigger",
+                trigger_px,
+                limit_px,
+                is_ask,
+                trigger_is_market,
+                price_decimals,
+                slippage_bps: None,
+            })
+        };
         // Sell stop-loss market: -5% protection price, 28d expiry.
-        let (ot, tif, exp, px) =
-            resolve_lighter_trigger(Some("sl"), "trigger", 60_000.0, None, true, true, 1, None).unwrap();
+        let (ot, tif, exp, px) = mk(Some("sl"), 60_000.0, None, true, true, 1).unwrap();
         assert_eq!(ot, ORDER_TYPE_STOP_LOSS);
         assert_eq!(tif, TIF_IOC);
         assert_eq!(exp, ORDER_EXPIRY_GTT);
         assert!((px - 57_000.0).abs() < 1e-9);
         // Buy take-profit limit: uses explicit limit price.
-        let (ot, tif, exp, px) = resolve_lighter_trigger(
-            Some("tp"),
-            "trigger",
-            55_000.0,
-            Some(55_100.5),
-            false,
-            false,
-            1,
-            None,
-        )
-        .unwrap();
+        let (ot, tif, exp, px) = mk(Some("tp"), 55_000.0, Some(55_100.5), false, false, 1).unwrap();
         assert_eq!(ot, ORDER_TYPE_TAKE_PROFIT_LIMIT);
         assert_eq!(tif, TIF_GTT);
         assert_eq!(exp, ORDER_EXPIRY_GTT);
         assert!((px - 55_100.5).abs() < 1e-9);
         // Missing or invalid tpsl must be rejected explicitly (no silent default to SL).
-        assert!(resolve_lighter_trigger(None, "trigger", 60_000.0, None, true, true, 1, None).is_err());
-        assert!(
-            resolve_lighter_trigger(Some("bad"), "trigger", 60_000.0, None, true, true, 1, None).is_err()
-        );
+        assert!(mk(None, 60_000.0, None, true, true, 1).is_err());
+        assert!(mk(Some("bad"), 60_000.0, None, true, true, 1).is_err());
         // Directional alignment: buy limit floors (100.09 -> 100.0), sell market floors (99.99 -> 99.9).
-        let (_, _, _, buy_lim_px) = resolve_lighter_trigger(
-            Some("tp"),
-            "trigger",
-            100.0,
-            Some(100.09),
-            false,
-            false,
-            1,
-            None,
-        )
-        .unwrap();
+        let (_, _, _, buy_lim_px) = mk(Some("tp"), 100.0, Some(100.09), false, false, 1).unwrap();
         assert!((buy_lim_px - 100.0).abs() < 1e-9);
-        let (_, _, _, buy_mkt_px) =
-            resolve_lighter_trigger(Some("sl"), "trigger", 100.01, None, false, true, 1, None).unwrap();
+        let (_, _, _, buy_mkt_px) = mk(Some("sl"), 100.01, None, false, true, 1).unwrap();
         // 100.01 * 1.05 = 105.0105 -> buy market ceils to 105.1
         assert!((buy_mkt_px - 105.1).abs() < 1e-9);
     }
@@ -2004,22 +2002,22 @@ mod tests {
             assert_eq!(rows.len(), 2);
             assert!(rows.iter().any(|(s, p)| s == "BTC" && p.market_id == 1 && p.size_decimals == 4));
             assert!(rows.iter().any(|(s, p)| s == "ETH" && p.market_id == 0 && p.price_decimals == 2));
-            assert!(resolve_lighter_trigger(Some("sl"), "trigger", 100.0, None, true, true, 29, None).is_err());
+            assert!(resolve_lighter_trigger(&LighterTriggerSpec { tpsl: Some("sl"), req_order_type: "trigger", trigger_px: 100.0, limit_px: None, is_ask: true, trigger_is_market: true, price_decimals: 29, slippage_bps: None }).is_err());
         }
 
         #[test]
         fn resolve_lighter_trigger_falls_back_on_non_finite_limit_px() {
             for bad in [f64::INFINITY, f64::NEG_INFINITY, f64::NAN] {
-                let (_, _, _, exec_px) = resolve_lighter_trigger(
-                    Some("sl"),
-                    "trigger",
-                    100.0,
-                    Some(bad),
-                    false,
-                    false,
-                    2,
-                    None,
-                )
+                let (_, _, _, exec_px) = resolve_lighter_trigger(&LighterTriggerSpec {
+                    tpsl: Some("sl"),
+                    req_order_type: "trigger",
+                    trigger_px: 100.0,
+                    limit_px: Some(bad),
+                    is_ask: false,
+                    trigger_is_market: false,
+                    price_decimals: 2,
+                    slippage_bps: None,
+                })
                 .expect("should fall back to trigger_px");
                 assert!((exec_px - 100.0).abs() < 1e-9);
             }

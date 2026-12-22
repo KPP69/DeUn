@@ -1166,6 +1166,16 @@ impl MarketCatalog {
     }
 
     #[doc(hidden)]
+    #[doc(hidden)]
+    pub fn apply_quotes_for_bench(
+        &self,
+        exchange_id: &str,
+        updates: Vec<QuoteUpdate>,
+        now_ms: i64,
+    ) -> usize {
+        self.apply_quotes(exchange_id, updates, now_ms)
+    }
+
     pub fn replace_rows_for_bench(&self, exchange_id: &str, instruments: &[Instrument]) {
         let rows: Vec<MarketInfo> = instruments
             .iter()

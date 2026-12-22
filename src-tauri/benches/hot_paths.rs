@@ -695,6 +695,150 @@ fn bench_ipc_market_books_bbo_serialize(iters: usize) {
     );
 }
 
+
+fn bench_rotation_maker_fill_wakeup(iters: usize) {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("bench rt");
+    let store = std::sync::Arc::new(OrderStore::new());
+    let mut samples = Vec::with_capacity(iters);
+    let suite_start = Instant::now();
+    rt.block_on(async {
+        for i in 0..iters {
+            let cloid = format!("maker-wake-{i}");
+            let mut info = make_terminal_order(i);
+            info.client_order_id = cloid.clone();
+            info.status = OrderStatus::Open;
+            info.filled_quantity = 0.0;
+            info.remaining_quantity = 0.05;
+            store.insert(info.clone());
+
+            let notify = store.notifier_for(&cloid);
+            let mut fut = Box::pin(notify.notified());
+            fut.as_mut().enable();
+
+            let store_tx = std::sync::Arc::clone(&store);
+            let t0 = Instant::now();
+            tokio::spawn(async move {
+                let mut filled = info;
+                filled.status = OrderStatus::Filled;
+                filled.filled_quantity = 0.05;
+                filled.remaining_quantity = 0.0;
+                store_tx.insert(filled);
+            });
+            fut.await;
+            samples.push(t0.elapsed().as_nanos());
+        }
+    });
+    report(
+        "rotation_maker_fill_to_hedge_wakeup",
+        &mut samples,
+        suite_start.elapsed().as_nanos(),
+    );
+}
+
+fn bench_rotation_close_single_sym_vs_full_scan(iters: usize) {
+    use deun_lib::core::market::{Instrument, QuoteUpdate};
+    use deun_lib::strategy::rotation::signal::{
+        analyze_rotation_signals_with_pin, evaluate_single_rotation_symbol_from_catalog,
+        RotationSignalCtx,
+    };
+    use deun_lib::strategy::rotation::RotationParams;
+
+    let root = std::env::temp_dir().join(format!("deun-bench-rot-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let data_dir = root.join("data");
+    let paths = deun_lib::portable::PortablePaths {
+        db_path: data_dir.join("deun.db"),
+        log_dir: data_dir.join("logs"),
+        vault_key_path: data_dir.join("vault.key"),
+        vault_enc_path: data_dir.join("vault.enc"),
+        root: root.clone(),
+        data_dir,
+    };
+    let db = std::sync::Arc::new(deun_lib::data_engine::DataEngine::open(paths).expect("bench db"));
+    let bus = deun_lib::bus::EventBus::new(16);
+    let catalog = deun_lib::market::catalog::MarketCatalog::with_db(bus.clone(), db);
+    let now_ms = 1_700_000_000_000i64;
+    for (ex, rate) in [("hyperliquid", 0.00012), ("lighter", -0.00008)] {
+        let mut rows = Vec::with_capacity(200);
+        let mut quotes = Vec::with_capacity(200);
+        for si in 0..200usize {
+            let sym = format!("SYM{si}");
+            rows.push(Instrument {
+                exchange_id: ex.to_string(),
+                symbol: sym.clone(),
+                market_id: Some(si as u64 + 1),
+                tick_size: Some(0.01),
+                step_size: Some(0.01),
+                min_notional: Some(10.0),
+                max_leverage: Some(20.0),
+                funding_interval_h: Some(1.0),
+                settlement_currency: "USDC".to_string(),
+                status: "trading".to_string(),
+                updated_at: now_ms,
+                maintenance_margin_fraction: Some(0.025),
+            });
+            quotes.push(QuoteUpdate {
+                symbol: sym,
+                mark_px: Some(100.0 + si as f64),
+                index_px: Some(100.0 + si as f64),
+                funding_rate_raw: Some(rate),
+                next_funding_rate: Some(rate),
+                funding_1h: Some(rate),
+                funding_apr: Some(rate * 8760.0 * 100.0),
+                next_funding_time: Some(now_ms + 1_800_000),
+                volume_24h_usd: Some(5_000_000.0 + si as f64 * 10_000.0),
+                open_interest_usd: Some(2_000_000.0),
+                change_24h: Some(0.01),
+            });
+        }
+        catalog.replace_rows_for_bench(ex, &rows);
+        catalog.apply_quotes_for_bench(ex, quotes, now_ms);
+    }
+
+    let params = RotationParams::default();
+    let ctx = RotationSignalCtx {
+        catalog: &catalog,
+        bus: &bus,
+        streams: None,
+        exchange_a: "hyperliquid",
+        exchange_b: "lighter",
+        params: &params,
+        fees_a: Some((1.0, 3.5)),
+        fees_b: Some((0.0, 0.0)),
+        now_ms,
+        pin_symbol: Some("SYM123"),
+    };
+
+    let full_iters = (iters / 10).max(100);
+    let mut full_samples = Vec::with_capacity(full_iters);
+    let full_start = Instant::now();
+    for _ in 0..full_iters {
+        let t0 = Instant::now();
+        let rep = analyze_rotation_signals_with_pin(&ctx);
+        black_box(rep.rows.len());
+        full_samples.push(t0.elapsed().as_nanos());
+    }
+    let full_total = full_start.elapsed().as_nanos();
+    report("rotation_close_full_200sym_scan", &mut full_samples, full_total);
+
+    let mut single_samples = Vec::with_capacity(iters);
+    let single_start = Instant::now();
+    for _ in 0..iters {
+        let t0 = Instant::now();
+        let row = evaluate_single_rotation_symbol_from_catalog(&ctx, "SYM123");
+        assert!(row.is_some());
+        black_box(row);
+        single_samples.push(t0.elapsed().as_nanos());
+    }
+    let single_total = single_start.elapsed().as_nanos();
+    report("rotation_close_single_sym_lookup", &mut single_samples, single_total);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 fn main() {
     bench_order_book(10_000);
     bench_order_book_with_deletes(10_000);
@@ -708,5 +852,7 @@ fn main() {
     bench_sqlite_trade_fills_at_50k_rows(500);
     bench_spread_auto_pool_200sym_eval_tick(5_000);
     bench_ipc_market_books_bbo_serialize(1_000);
+    bench_rotation_maker_fill_wakeup(2_000);
+    bench_rotation_close_single_sym_vs_full_scan(2_000);
 }
 

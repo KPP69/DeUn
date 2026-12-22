@@ -5,7 +5,7 @@
 | 维度 | 目标 / 预算 | 验证来源 |
 | --- | --- | --- |
 | 前端单测 | 0 失败、单次 ≤ 30s（当前 `149` tests） | `npm test` |
-| 前端体积 | 主 JS gzip ≤ 120 kB（当前 `83.47 kB`）· CSS ≤ 12 kB（`7.43 kB`） | `scripts/check-bundle-budget.mjs` |
+| 前端体积 | 主 JS gzip ≤ 120 kB（当前 `74.94 kB`）· CSS ≤ 12 kB（`7.36 kB`） | `scripts/check-bundle-budget.mjs` |
 | 后端检查 | 0 失败、0 跳过（`1,135` tests：`1,048` lib 含 20 `ts-rs` 契约导出 + `22` gates + `30` formal_invariants + `2` perf_stress + `33` integration）、Clippy 0 warning | `cargo test` / `cargo clippy` |
 | SQLite 并发写 | 0 丢写、0 原子回滚失败 | `writer_tx_tests` |
 
@@ -50,25 +50,28 @@ cargo bench --locked --manifest-path src-tauri/Cargo.toml --bench hot_paths
 | `spread_auto_pool_blocked_by_sibling_shortcircuit` | `6.370 us` | `0.130 us` | `48.99x`（0 目录重排） |
 | `rotation_exec_get_live_and_open_orders` | `184.703 us` | `3.847 us` | `48.01x` |
 
-## 六、Wave 1–4 全部 12 项热路径微基准 Release 实测（`src-tauri/benches/hot_paths.rs`）
+## 六、Wave 1–4 全部 14 项热路径微基准 Release 实测（`src-tauri/benches/hot_paths.rs`）
 
 `cargo bench --locked --manifest-path src-tauri/Cargo.toml --bench hot_paths`（`--release`，`mimalloc`）实测结果：
 
 | 基准项 | 覆盖路径 | 吞吐（ops/s） | 延迟（p50 / p99） |
 | --- | --- | --- | --- |
-| `order_book_delta_and_bbo` (10k) | L2 增量盘口更新 + BBO 读取 | `1,561,704` | `131ns` / `213ns` |
-| `order_book_delta_with_deletes` (10k) | 盘口 ≤16 档栈上零堆分配删改 | `5,156,689` | `148ns` / `204ns` |
-| `order_store_churn_and_eviction` (5k) | 委托写入与终态淘汰 | `187,901` | `3,475ns` / `3,999ns` |
-| `order_store_foreign_owner_500x10` (5k) | `OrderStore` O(1) 跨账户归属检查 | `1,624,106` | `653ns` / `846ns` |
-| `spread_signal_evaluate_detailed` (10k) | 价差信号详细评估 | `1,514,766` | `612ns` / `691ns` |
-| `catalog_legacy_list_exchange_scan` (2k) | 旧全表扫描对照基线 | `21,868` | `43,837ns` / `50,934ns` |
-| `catalog_2level_hot_lookups` (10k) | 两级热表查找（较旧扫描 **218×**） | `3,490,667` | `201ns` / `437ns` |
-| `catalog_market_id_o1_lookup` (10k) | `market_id` O(1) 索引查找 | `7,654,336` | `96ns` / `125ns` |
-| `event_bus_publish_6_venues` (6k) | 6 线程并发 `BookSlot` 发布与读取 | `537,149` | `189ns` / `451ns` |
-| `hl_sign_l1_action_cached` (500) | `OnceLock` EIP-712 + `SigningKey` 缓存 L1 签名 | `21,814` | `45,502ns` / `54,529ns` |
-| `sqlite_trade_fills_write_at_50k_rows` (500) | 50k 历史成交下 `idx_trade_fills_cloid` 写入与读取 | `12,357` | `70,866ns` / `372,608ns` |
-| `spread_auto_pool_200sym_eval_tick` (5k) | 200 标的 `Arc` 公共排序缓存评估 | `5,713,835` | `127ns` / `176ns` |
-| `ipc_market_books_bytes_per_sec` (1k) | 50 标的 1 档 BBO 序列化（`33,501 B → 5,351 B`，单帧 **6.3×** 缩减） | `87,486` | `10,691ns` / `16,965ns` |
+| `order_book_delta_and_bbo` (10k) | L2 增量盘口更新 + BBO 读取 | `1,535,648` | `122ns` / `201ns` |
+| `order_book_delta_with_deletes` (10k) | 盘口 ≤16 档栈上零堆分配删改 | `5,186,310` | `147ns` / `202ns` |
+| `order_store_churn_and_eviction` (5k) | 委托写入与终态淘汰 | `161,300` | `2,974ns` / `4,303ns` |
+| `order_store_foreign_owner_500x10` (5k) | `OrderStore` O(1) 跨账户归属检查 | `1,622,673` | `628ns` / `816ns` |
+| `spread_signal_evaluate_detailed` (10k) | 价差信号详细评估 | `1,506,838` | `607ns` / `675ns` |
+| `catalog_legacy_list_exchange_scan` (2k) | 旧全表扫描对照基线 | `25,768` | `36,883ns` / `43,800ns` |
+| `catalog_2level_hot_lookups` (10k) | 两级热表查找（较旧扫描 **188×**） | `3,559,731` | `196ns` / `458ns` |
+| `catalog_market_id_o1_lookup` (10k) | `market_id` O(1) 索引查找 | `7,106,073` | `96ns` / `206ns` |
+| `event_bus_publish_6_venues` (6k) | 6 线程并发 `ArcSwapOption` `BookSlot` 发布与无锁读取 | `523,771` | `316ns` / `518ns` |
+| `hl_sign_l1_action_cached` (500) | `OnceLock` EIP-712 + `SigningKey` 缓存 L1 签名 | `22,467` | `43,066ns` / `51,955ns` |
+| `sqlite_trade_fills_write_at_50k_rows` (500) | 50k 历史成交下 `idx_trade_fills_cloid` 写入与读取 | `12,942` | `69,749ns` / `132,708ns` |
+| `spread_auto_pool_200sym_eval_tick` (5k) | 200 标的 `Arc` 公共排序缓存评估 | `6,562,817` | `110ns` / `135ns` |
+| `ipc_market_books_bytes_per_sec` (1k) | 50 标的 1 档 BBO 序列化（`33,501 B → 5,351 B`，单帧 **6.3×** 缩减） | `96,194` | `9,698ns` / `15,363ns` |
+| `rotation_maker_fill_to_hedge_wakeup` (2k) | `OrderStore` `Notify` 事件唤醒（较旧 50ms 轮询 p99 **2,686×**） | `55,685` | `12,230ns` / `18,615ns` |
+| `rotation_close_full_200sym_scan` (200) | 旧平仓路径 200 标的目录全扫描对照基线 | `1,842` | `544,884ns` / `625,862ns` |
+| `rotation_close_single_sym_lookup` (2k) | 单标的直接查询（较 200 标的全扫描 **146×**） | `259,230` | `3,725ns` / `4,561ns` |
 
 ```bash
 # 复现运行（启用 mimalloc 对齐生产分配器）
