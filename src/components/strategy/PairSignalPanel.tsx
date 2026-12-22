@@ -304,7 +304,7 @@ export function PairSignalPanel({
             expanded ? "bg-ds-hover/40" : ""
           } ${dim ? "opacity-85" : ""}`}
         >
-          <td className="py-2.5 pl-3 pr-2 num text-xs text-ds-text-3 whitespace-nowrap">
+          <td className="py-2.5 pl-3 pr-2 num text-xs text-ds-text-3 whitespace-nowrap overflow-hidden">
             {c.tier === "P" ? (
               <Badge tone="up">持仓</Badge>
             ) : c.rank != null ? (
@@ -313,56 +313,56 @@ export function PairSignalPanel({
               "—"
             )}
           </td>
-          <td className="py-2.5 px-2 whitespace-nowrap">
-            <span className="inline-flex items-center gap-1.5">
+          <td className="py-2.5 px-2 whitespace-nowrap overflow-hidden">
+            <span className="inline-flex items-center gap-1.5 max-w-full min-w-0">
               <Icon
                 name={expanded ? "chevron-down" : "chevron-right"}
                 size={12}
                 className="text-ds-text-3 shrink-0"
               />
-              <span className="font-semibold text-xs text-ds-text-1 num">
+              <span className="font-semibold text-xs text-ds-text-1 num truncate" title={displaySymbol(c.symbol)}>
                 {displaySymbol(c.symbol)}
               </span>
             </span>
           </td>
-          <td className="py-2.5 px-2 whitespace-nowrap">
+          <td className="py-2.5 px-2 whitespace-nowrap overflow-hidden">
             <Badge variant="tag" tone={c.strategyKind === "spread" ? "info" : "neutral"}>
               {strategyKindShort(c.strategyKind)}
             </Badge>
           </td>
-          <td className="py-2.5 px-2 text-xs text-ds-text-2 truncate max-w-0" title={c.triggerSummary}>
+          <td className="py-2.5 px-2 text-xs text-ds-text-2 truncate max-w-0 overflow-hidden" title={c.triggerSummary}>
             {c.triggerSummary}
           </td>
           <td
-            className={`py-2.5 px-2 num text-xs font-semibold whitespace-nowrap ${evTextClass(netTone)}`}
+            className={`py-2.5 px-2 num text-xs font-semibold whitespace-nowrap overflow-hidden ${evTextClass(netTone)}`}
           >
             {warmup ? "—" : fmtSignedUsdEv(c.expectedNetUsd)}
           </td>
-          <td className="py-2.5 px-2 num text-xs text-ds-text-2 whitespace-nowrap">
+          <td className="py-2.5 px-2 num text-xs text-ds-text-2 whitespace-nowrap overflow-hidden">
             {fmtMarginHold(c.requiredMarginUsd, c.expectedHoldHours, unfeasible)}
           </td>
           <td
-            className={`py-2.5 px-2 num text-xs whitespace-nowrap ${
+            className={`py-2.5 px-2 num text-xs whitespace-nowrap overflow-hidden ${
               noEff ? "text-ds-text-3" : "text-ds-text-1"
             }`}
           >
             {noEff ? "—" : fmtFixed(c.rVol, 1, "x/h")}
           </td>
           <td
-            className={`py-2.5 px-2 num text-xs whitespace-nowrap ${
+            className={`py-2.5 px-2 num text-xs whitespace-nowrap overflow-hidden ${
               noEff ? "text-ds-text-3" : "text-ds-text-1"
             }`}
           >
             {noEff ? "—" : fmtFixed(c.rProfit, 1, " bp/h")}
           </td>
           <td
-            className={`py-2.5 px-2 num text-xs font-semibold whitespace-nowrap ${
+            className={`py-2.5 px-2 num text-xs font-semibold whitespace-nowrap overflow-hidden ${
               c.compositeScore > 0 ? "text-ds-accent" : "text-ds-text-3"
             }`}
           >
             {c.compositeScore > 0 ? fmtFixed(c.compositeScore, 1) : "—"}
           </td>
-          <td className="py-2.5 pl-2 pr-3 whitespace-nowrap text-right">
+          <td className="py-2.5 pl-2 pr-3 whitespace-nowrap overflow-hidden text-right">
             <Badge tone={tb.tone}>{tb.label}</Badge>
           </td>
         </tr>

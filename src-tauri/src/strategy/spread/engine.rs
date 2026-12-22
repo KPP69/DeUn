@@ -671,6 +671,14 @@ pub(crate) async fn execute(
     } else {
         None
     };
+    if fill_a > 0.0
+        || fill_b > 0.0
+        || should_commit_pending_lease(&ra, &rb, fill_a, fill_b, true, true, false)
+    {
+        if let Some(ref mut lg) = lease_guard {
+            lg.commit();
+        }
+    }
     if inst.mode == "auto" && (fill_a > 0.0 || fill_b > 0.0) {
         let _ = update_active_symbol(
             &deps.db,
@@ -807,6 +815,9 @@ pub(crate) async fn execute(
             rescue_fill_a = outcome.fill_a;
             rescue_fill_b = outcome.fill_b;
             if outcome.failed {
+                if let Some(ref mut lg) = lease_guard {
+                    lg.commit();
+                }
                 let err_msg = single_leg_err
                     .as_deref()
                     .unwrap_or("终态不平衡补平失败");
@@ -879,6 +890,9 @@ pub(crate) async fn execute(
         PairSettlementPlan::Aligned => {}
     }
     if !reconcile_snapshot_ok || !reconcile_recovered {
+        if let Some(ref mut lg) = lease_guard {
+            lg.commit();
+        }
         // Preserve Step 5 manual-close `last_error` and failure counters when immediate
         // reconciliation did not fully recover or snapshot was incomplete.
         if is_closing && reconcile_snapshot_ok && !reconcile_recovered {
@@ -950,7 +964,15 @@ pub(crate) async fn execute(
     // clean two-leg fills.
     let zero_fill_miss =
         reconcile_snapshot_ok && ra.is_ok() && rb.is_ok() && eff_fill_a == 0.0 && eff_fill_b == 0.0;
-    if !zero_fill_miss {
+    if should_commit_pending_lease(
+        &ra,
+        &rb,
+        eff_fill_a,
+        eff_fill_b,
+        reconcile_snapshot_ok,
+        reconcile_recovered,
+        false,
+    ) {
         if let Some(ref mut lg) = lease_guard {
             lg.commit();
         }
@@ -1077,9 +1099,84 @@ pub(crate) async fn execute(
     }
 }
 
+/// Decides whether a `PendingLeaseGuard` must be committed (retained) after a
+/// dual-leg spread send. Commits whenever either leg filled, remained non-terminal
+/// (e.g. `Unresolved`), rescue failed, or reconciliation did not fully recover.
+/// Leaves the guard uncommitted (releasing the empty lease on drop) when one leg
+/// returned `Err` (no live/unresolved write) and the other cleanly canceled with zero fill.
+fn should_commit_pending_lease(
+    ra: &Result<crate::core::types::OrderInfo, String>,
+    rb: &Result<crate::core::types::OrderInfo, String>,
+    eff_fill_a: f64,
+    eff_fill_b: f64,
+    reconcile_snapshot_ok: bool,
+    reconcile_recovered: bool,
+    rescue_failed: bool,
+) -> bool {
+    let has_non_terminal = |r: &Result<crate::core::types::OrderInfo, String>| {
+        r.as_ref().is_ok_and(|o| !o.status.is_terminal())
+    };
+    eff_fill_a > 0.0
+        || eff_fill_b > 0.0
+        || has_non_terminal(ra)
+        || has_non_terminal(rb)
+        || !reconcile_snapshot_ok
+        || !reconcile_recovered
+        || rescue_failed
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn mk_order(status: crate::core::types::OrderStatus, filled: f64) -> crate::core::types::OrderInfo {
+        crate::core::types::OrderInfo {
+            account_id: "acc".into(),
+            exchange_id: "ex".into(),
+            symbol: "BTC".into(),
+            side: "buy".into(),
+            order_type: "limit".into(),
+            quantity: 1.0,
+            filled_quantity: filled,
+            remaining_quantity: (1.0 - filled).max(0.0),
+            price: Some(100.0),
+            average_fill_price: None,
+            status,
+            order_id: "oid".into(),
+            client_order_id: "cid".into(),
+            reduce_only: false,
+            tpsl: None,
+            trigger_px: None,
+            origin: "strategy:s1".into(),
+            created_at: 0,
+            updated_at: 0,
+            is_position_tpsl: false,
+            error: None,
+        }
+    }
+
+    #[test]
+    fn pending_lease_commit_semantics_cover_p0_2_and_p1_6() {
+        use crate::core::types::OrderStatus;
+        // Both cleanly canceled with 0 fill -> do NOT commit (release empty lease).
+        let c0 = Ok(mk_order(OrderStatus::Canceled, 0.0));
+        assert!(!should_commit_pending_lease(&c0, &c0, 0.0, 0.0, true, true, false));
+        // P1-6: One leg Err, other leg cleanly canceled with 0 fill -> do NOT commit.
+        let err: Result<crate::core::types::OrderInfo, String> = Err("reject".into());
+        assert!(!should_commit_pending_lease(&err, &c0, 0.0, 0.0, true, true, false));
+        assert!(!should_commit_pending_lease(&c0, &err, 0.0, 0.0, true, true, false));
+        // P0-2: Any fill -> commit.
+        let f1 = Ok(mk_order(OrderStatus::Filled, 0.5));
+        assert!(should_commit_pending_lease(&err, &f1, 0.0, 0.5, true, true, false));
+        // P0-2: Unresolved / non-terminal -> commit.
+        let unres = Ok(mk_order(OrderStatus::Unresolved, 0.0));
+        assert!(should_commit_pending_lease(&unres, &c0, 0.0, 0.0, true, true, false));
+        // P0-2: Rescue failed or reconcile incomplete -> commit.
+        assert!(should_commit_pending_lease(&c0, &c0, 0.0, 0.0, true, true, true));
+        assert!(should_commit_pending_lease(&c0, &c0, 0.0, 0.0, false, true, false));
+        assert!(should_commit_pending_lease(&c0, &c0, 0.0, 0.0, true, false, false));
+    }
+
     #[test]
     fn anomaly_guard_blocks_single_leg_and_same_direction_only() {
         // AZeroBOpen (net_a=0, net_b=-10)

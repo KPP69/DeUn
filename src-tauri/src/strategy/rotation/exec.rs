@@ -1870,15 +1870,59 @@ pub async fn tick_rotation_strategy(
                         }
                     }
 
+                    // P1-2(c): Keep funding accrued and last_non_flat_pnl fresh during the wait window
+                    // so external/TP-SL closes never settle against stale 30m-old values.
+                    let closing_report = analyze_rotation_signals_with_pin(&RotationSignalCtx {
+                        catalog: &deps.exec.catalog,
+                        bus: &deps.exec.bus,
+                        streams: Some(&deps.exec.streams),
+                        exchange_a: &inst.leg_a.exchange_id,
+                        exchange_b: &inst.leg_b.exchange_id,
+                        params: &params,
+                        fees_a: Some((taker_a, maker_a)),
+                        fees_b: Some((taker_b, maker_b)),
+                        now_ms: ts,
+                        pin_symbol: Some(&base_sym),
+                    });
+                    let cur_row = closing_report
+                        .rows
+                        .iter()
+                        .find(|r| r.symbol.eq_ignore_ascii_case(&base_sym));
+                    let notional_usd = position_notional_usd(legs.qty_a, legs.qty_b, legs.mark_px);
+                    if !legs.both_flat(step_a, step_b) {
+                        accrue_hourly_funding(&mut state, ts, notional_usd, legs.mark_px, cur_row);
+                        lock_recover(&cache.last_non_flat_pnl).insert(
+                            inst.id.clone(),
+                            (legs.unrealized_pnl_usd, legs.est_round_trip_cost_usd),
+                        );
+                    }
+                    let current_gross_apr_pct = cur_row.map(|r| {
+                        if direction_matches(state.direction, &r.direction) {
+                            r.gross_apr_pct
+                        } else {
+                            -r.gross_apr_pct
+                        }
+                    });
                     let corridor =
                         build_corridor_for_holding(deps, inst, &state, &sym_a, &sym_b, &params);
-                    if should_escalate_closing_to_urgent(urgent, legs.mark_px, corridor.as_ref()) {
+                    let esc_corridor =
+                        should_escalate_closing_to_urgent(urgent, legs.mark_px, corridor.as_ref());
+                    let esc_funding =
+                        should_escalate_closing_funding_to_urgent(urgent, current_gross_apr_pct);
+                    if esc_corridor || esc_funding {
                         urgent = true;
                         state.close_urgent = true;
-                        reason = "corridor_breach".into();
+                        let esc_detail = if esc_corridor {
+                            reason = "corridor_breach".into();
+                            format!("平仓等待期触及平仓走廊，升级紧急平仓: {detail_reason}")
+                        } else {
+                            reason = "negative_funding".into();
+                            let apr_val = current_gross_apr_pct.unwrap_or(0.0);
+                            format!(
+                                "平仓等待期出现严重负费率 (APR {apr_val:.1}% < -20%)，升级紧急平仓: {detail_reason}"
+                            )
+                        };
                         state.close_reason = Some(reason.clone());
-                        let esc_detail =
-                            format!("平仓等待期触及平仓走廊，升级紧急平仓: {detail_reason}");
                         state.last_reason = Some(esc_detail.clone());
                         deps.exec.bus.log(
                             "warn",
@@ -1897,6 +1941,12 @@ pub async fn tick_rotation_strategy(
                 if !urgent {
                     let long_a = state.direction == Some(DirectionChoice::LongAShortB);
                     let ring_key = format!("{}:{}", inst.id, base_sym);
+                    let pair_key = rotation_basis_pair_key(
+                        &inst.leg_a.exchange_id,
+                        &sym_a,
+                        &inst.leg_b.exchange_id,
+                        &sym_b,
+                    );
                     let live_basis = match (
                         deps.exec
                             .catalog
@@ -1908,15 +1958,43 @@ pub async fn tick_rotation_strategy(
                         (Some(pa), Some(pb)) if pa > 0.0 && pb > 0.0 => basis_bps(pa, pb),
                         _ => None,
                     };
+                    // P1-2(b): Hydrate empty BasisMidlineRing from SQLite after restart before
+                    // evaluating the exit basis timing gate.
+                    if let Some(b) = live_basis {
+                        hydrate_and_record_basis(
+                            deps,
+                            cache,
+                            &BasisPersistCtx {
+                                strategy_id: &inst.id,
+                                ring_key: &ring_key,
+                                pair_key: &pair_key,
+                                window_hours: params.basis_window_hours,
+                                ts_ms: ts,
+                                basis_bps: b,
+                            },
+                        )
+                        .await;
+                    } else if !lock_recover(&cache.rings).contains_key(&ring_key) {
+                        let db = Arc::clone(&deps.db);
+                        let pk = pair_key.clone();
+                        let lookback_ms =
+                            (params.basis_window_hours.clamp(0.5, 48.0) * 3_600_000.0) as i64;
+                        let since_ms = ts.saturating_sub(lookback_ms);
+                        let hist = tokio::task::spawn_blocking(move || {
+                            load_rotation_basis_history(&db, &pk, since_ms)
+                        })
+                        .await
+                        .unwrap_or_default();
+                        let mut rings = lock_recover(&cache.rings);
+                        rings.entry(ring_key.clone()).or_insert_with(|| {
+                            let mut r = BasisMidlineRing::new(params.basis_window_hours);
+                            r.hydrate(&hist);
+                            r
+                        });
+                    }
                     let wait_started = ensure_closing_wait_started(&mut state, ts);
                     let exit_dec = {
-                        let mut rings = lock_recover(&cache.rings);
-                        if let Some(b) = live_basis {
-                            let ring = rings.entry(ring_key.clone()).or_insert_with(|| {
-                                BasisMidlineRing::new(params.basis_window_hours)
-                            });
-                            ring.push(ts, b);
-                        }
+                        let rings = lock_recover(&cache.rings);
                         rings.get(&ring_key).map(|ring| {
                             ring.evaluate_exit(
                                 ts,
@@ -2910,7 +2988,7 @@ async fn run_close(
             let mut post_flat = legs_both_flat(post_legs, step_a, step_b);
             let mut auth_confirmed =
                 both_live_healthy && post_flat && filled_qty >= close_qty * CLOSE_COMPLETE_FILL_RATIO;
-            if !auth_confirmed && !any_leg_in_grace(deps, inst) {
+            if !auth_confirmed {
                 if let Some(auth_legs) =
                     fetch_authoritative_observed_legs(deps, inst, sym_a, sym_b, &post_legs).await
                 {
@@ -2920,11 +2998,13 @@ async fn run_close(
                 }
             }
             let now = now_ms();
-            let decision = if !auth_confirmed {
-                CloseHedgedDecision::ContinueClosing
-            } else {
-                decide_close_hedged(post_legs, step_a, step_b, post_flat)
-            };
+            let decision = decide_close_hedged_after_fill(
+                post_legs,
+                step_a,
+                step_b,
+                post_flat,
+                auth_confirmed,
+            );
             match decision {
                 CloseHedgedDecision::CompleteClose => {
                     lock_recover(&cache.last_non_flat_pnl).remove(&inst.id);
@@ -3198,9 +3278,8 @@ async fn run_reconcile(
         sym_b,
         reason,
     } = *ctx;
-    if any_leg_in_grace(deps, inst) {
-        return;
-    }
+    // P0-3: Do NOT defer reconciliation for the 5s grace window; `run_reconcile`
+    // queries authoritative dual-leg REST positions immediately below.
     let (step_a, step_b) = leg_step_sizes(deps, inst, sym_a, sym_b);
     let base_legs = observe_legs(deps, inst, sym_a, sym_b, 0.0, None, 0.0);
     let Some((legs, upnl_a, upnl_b)) =
@@ -4134,7 +4213,7 @@ fn compute_effective_settled_funding_usd(ctx: &SettledFundingCtx<'_>) -> Option<
     None
 }
 
-async fn reconcile_real_funding_payments_with_sync(
+pub(crate) async fn reconcile_real_funding_payments_with_sync(
     sync: &crate::market::sync::SyncManager,
     inst: &StrategyInstance,
     state: &mut RotationState,
@@ -4559,6 +4638,16 @@ fn should_escalate_closing_to_urgent(
     !urgent && corridor.is_some_and(|plan| is_close_corridor_breached(mark_px, plan))
 }
 
+/// P1-2(a): Escalate a non-urgent `Closing` wait immediately to forced close
+/// when funding flips severely negative (`APR < -20%`).
+fn should_escalate_closing_funding_to_urgent(
+    urgent: bool,
+    current_gross_apr_pct: Option<f64>,
+) -> bool {
+    !urgent
+        && current_gross_apr_pct.is_some_and(|apr| apr.is_finite() && apr < -20.0)
+}
+
 /// Resolve distinct per-leg mark prices (`live position mark_price` -> `catalog` -> `fallback_px`).
 fn resolve_leg_mark_prices(
     deps: &RunnerDeps,
@@ -4820,6 +4909,30 @@ fn decide_close_hedged(
     } else {
         CloseHedgedDecision::ContinueClosing
     }
+}
+
+/// P1-1: Never mask an asymmetric partial close inside `ContinueClosing`.
+/// Only `CompleteClose` requires `auth_confirmed == true`; an observed imbalance
+/// routes immediately to `ImbalanceDetected` (`Reconciling`).
+fn decide_close_hedged_after_fill(
+    post_legs: ObservedLegs,
+    step_a: f64,
+    step_b: f64,
+    post_legs_both_flat: bool,
+    auth_confirmed: bool,
+) -> CloseHedgedDecision {
+    if !auth_confirmed {
+        if !post_legs.both_flat(step_a, step_b)
+            && matches!(
+                decide_close_hedged(post_legs, step_a, step_b, post_legs_both_flat),
+                CloseHedgedDecision::ImbalanceDetected
+            )
+        {
+            return CloseHedgedDecision::ImbalanceDetected;
+        }
+        return CloseHedgedDecision::ContinueClosing;
+    }
+    decide_close_hedged(post_legs, step_a, step_b, post_legs_both_flat)
 }
 
 fn update_stats_note(deps: &RunnerDeps, id: &str, note: &str, ts: i64) {
@@ -7179,5 +7292,55 @@ mod tests {
             ts: 11 * hour + 30_000,
         });
         assert_eq!(ledger, Some(1.75));
+    }
+
+    #[test]
+    fn closing_funding_escalation_triggers_below_minus_20_apr() {
+        assert!(!should_escalate_closing_funding_to_urgent(false, None));
+        assert!(!should_escalate_closing_funding_to_urgent(false, Some(-20.0)));
+        assert!(!should_escalate_closing_funding_to_urgent(false, Some(15.0)));
+        assert!(!should_escalate_closing_funding_to_urgent(false, Some(f64::NAN)));
+        assert!(should_escalate_closing_funding_to_urgent(false, Some(-20.1)));
+        assert!(should_escalate_closing_funding_to_urgent(false, Some(-80.0)));
+        // Already urgent -> stays false (no duplicate escalation log).
+        assert!(!should_escalate_closing_funding_to_urgent(true, Some(-80.0)));
+    }
+
+    #[test]
+    fn partial_close_imbalance_routes_to_reconciling_even_when_unconfirmed() {
+        let mk = |qa: f64, qb: f64| ObservedLegs {
+            qty_a: qa,
+            qty_b: qb,
+            unrealized_pnl_usd: 0.0,
+            mark_px: 100.0,
+            est_round_trip_cost_usd: 0.0,
+            accrued_funding_usd: 0.0,
+            settled_funding_usd: None,
+            elastic_tp_bps: None,
+            pay_next_funding_ms: None,
+            next_settlement_carry_bps: None,
+            auto_hold_min: None,
+            auto_hold_max: None,
+        };
+        // Unconfirmed flat -> ContinueClosing (never prematurely complete close).
+        assert!(matches!(
+            decide_close_hedged_after_fill(mk(0.0, 0.0), 0.01, 0.01, true, false),
+            CloseHedgedDecision::ContinueClosing
+        ));
+        // Unconfirmed symmetric partial close -> ContinueClosing.
+        assert!(matches!(
+            decide_close_hedged_after_fill(mk(0.4, -0.4), 0.01, 0.01, false, false),
+            CloseHedgedDecision::ContinueClosing
+        ));
+        // Unconfirmed asymmetric partial close -> ImbalanceDetected (Reconciling).
+        assert!(matches!(
+            decide_close_hedged_after_fill(mk(0.4, -0.1), 0.01, 0.01, false, false),
+            CloseHedgedDecision::ImbalanceDetected
+        ));
+        // Confirmed flat -> CompleteClose.
+        assert!(matches!(
+            decide_close_hedged_after_fill(mk(0.0, 0.0), 0.01, 0.01, true, true),
+            CloseHedgedDecision::CompleteClose
+        ));
     }
 }

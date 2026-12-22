@@ -84,8 +84,9 @@ export function fmtUsdCompact(v: number | null | undefined): string {
 /** Percentage (input already in %, e.g. 12.34 -> "+12.34%"). */
 export function fmtPct(n: number | null | undefined, decimals = 2, signed = true): string {
   if (n == null || !Number.isFinite(n)) return "—";
-  const normalized = Object.is(n, -0) || Math.abs(n) < 10 ** -(decimals + 1) ? 0 : n;
-  const prefix = signed && normalized >= 0 ? "+" : "";
+  const threshold = 0.5 * 10 ** -decimals;
+  const normalized = Object.is(n, -0) || Math.abs(n) < threshold ? 0 : n;
+  const prefix = signed && normalized > 0 ? "+" : "";
   return `${prefix}${trimZeros(normalized.toFixed(decimals))}%`;
 }
 

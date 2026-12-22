@@ -1,6 +1,7 @@
 import { useMemo, useState } from "react";
 import { Badge, Button, SelectDropdown } from "../../ui";
 import { displaySymbol } from "../../../lib/symbol";
+import { api } from "../../../lib/tauri";
 import { DEFAULT_ROTATION_PARAMS } from "../../../lib/types";
 import type {
   AccountView,
@@ -70,6 +71,7 @@ export default function RotationStrategyEditor({
   const setRotParam = useStrategyUiStore((x) => x.setRotationParam);
 
   const [errors, setErrors] = useState<Record<string, string>>({});
+  const [formWarning, setFormWarning] = useState<string | null>(null);
   const [confirmDiscard, setConfirmDiscard] = useState<"cancel" | "analyze" | null>(null);
 
   const isDirty = useMemo(
@@ -87,6 +89,7 @@ export default function RotationStrategyEditor({
 
   const handleSubmit = async () => {
     if (saving) return;
+    setFormWarning(null);
     const res = await saveRotation({
       id: strategyTargetId(editTarget),
       pairId: rotDraft.pairId,
@@ -105,6 +108,28 @@ export default function RotationStrategyEditor({
       return;
     }
     setErrors({});
+    if (res.warning) {
+      setFormWarning(res.warning);
+      useStrategyUiStore.setState({ initialRotationSnap: JSON.stringify(rotDraft) });
+      if (editTarget.kind === "create") {
+        void api
+          .listStrategies()
+          .then((list) => {
+            const match = list.find(
+              (x) =>
+                x.kind === "rotation" &&
+                (rotDraft.pairId == null || x.pairId === rotDraft.pairId) &&
+                x.legA.accountId === rotDraft.accA &&
+                x.legB.accountId === rotDraft.accB,
+            );
+            if (match) {
+              useStrategyUiStore.setState({ editingId: match.id });
+            }
+          })
+          .catch(() => {});
+      }
+      return;
+    }
     onSaved();
   };
 
@@ -311,6 +336,12 @@ export default function RotationStrategyEditor({
             {numField("protectLiqBufferPct", "防强平缓冲", "保护止损单距强平价向内预留的缓冲", "%")}
             {numField("cooldownSeconds", "轮换冷却", "平仓或修复结束后进入下轮扫描间隔", "秒")}
           </div>
+
+          {formWarning && (
+            <div className="rounded-ds-sm border border-ds-warn/50 bg-ds-panel-2 px-3 py-2 text-xs text-ds-warn">
+              {formWarning}
+            </div>
+          )}
         </div>
       </div>
 

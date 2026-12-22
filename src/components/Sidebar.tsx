@@ -11,8 +11,10 @@ export function hasStrategyAlert(
 ): boolean {
   return rows.some(
     (r) =>
-      r.enabled &&
-      (r.statusPhase === "paused" || r.statusPhase === "rescuing" || Boolean(r.lastError)),
+      r.statusPhase === "paused" ||
+      r.statusPhase === "rescuing" ||
+      r.statusPhase === "reconciling" ||
+      Boolean(r.lastError),
   );
 }
 

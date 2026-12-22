@@ -434,8 +434,12 @@ function legOwnershipPriority(v: StrategyView, pair: StrategyPairView): number {
   return 1;
 }
 
+function normLegSymbol(sym: string): string {
+  return displaySymbol(sym).trim().toLowerCase();
+}
+
 /**
- * Build an O(1) `${accountId}:${symbol.toLowerCase()} -> StrategyView` map
+ * Build an O(1) `${accountId}:${normalizedBaseSymbol} -> StrategyView` map
  * from AB-leg pair views with 4-tier ownership priority:
  * 4: active lease owner > 3: holding/rescuing/reconciling/paused/trading > 2: enabled > 1: disabled.
  */
@@ -452,20 +456,24 @@ export function buildStrategyByLegMap(pairs: readonly StrategyPairView[]): Map<s
     }
   };
   for (const pair of pairs) {
-    const leaseSym = pair.leaseSymbol?.toLowerCase() ?? null;
+    const leaseSym = pair.leaseSymbol ? normLegSymbol(pair.leaseSymbol) : null;
     for (const v of pair.strategies) {
       const isLeaseOwner = Boolean(pair.leaseOwnerStrategyId && pair.leaseOwnerStrategyId === v.id);
       if (v.mode === "auto" && !v.activeSymbol && !isLeaseOwner) continue;
       const prio = legOwnershipPriority(v, pair);
-      const symA = v.legA.symbol || (isLeaseOwner ? pair.leaseSymbol ?? "" : "");
-      const symB = v.legB.symbol || (isLeaseOwner ? pair.leaseSymbol ?? "" : "");
+      const symA = v.legA.symbol || v.activeSymbol || (isLeaseOwner ? pair.leaseSymbol ?? "" : "");
+      const symB = v.legB.symbol || v.activeSymbol || (isLeaseOwner ? pair.leaseSymbol ?? "" : "");
       if (v.legA.accountId && symA) {
-        const k = `${v.legA.accountId}:${symA.toLowerCase()}`;
-        put(k, v, prio, Boolean(leaseSym && symA.toLowerCase() === leaseSym));
+        const normA = normLegSymbol(symA);
+        if (normA) {
+          put(`${v.legA.accountId}:${normA}`, v, prio, Boolean(leaseSym && normA === leaseSym));
+        }
       }
       if (v.legB.accountId && symB) {
-        const k = `${v.legB.accountId}:${symB.toLowerCase()}`;
-        put(k, v, prio, Boolean(leaseSym && symB.toLowerCase() === leaseSym));
+        const normB = normLegSymbol(symB);
+        if (normB) {
+          put(`${v.legB.accountId}:${normB}`, v, prio, Boolean(leaseSym && normB === leaseSym));
+        }
       }
     }
   }
@@ -709,7 +717,7 @@ export function useTradingData() {
   );
   const strategyFor = useCallback(
     (accountId: string, symbol: string): StrategyView | null =>
-      strategyByLeg.get(`${accountId}:${symbol.toLowerCase()}`) ?? null,
+      strategyByLeg.get(`${accountId}:${normLegSymbol(symbol)}`) ?? null,
     [strategyByLeg],
   );
 

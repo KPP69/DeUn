@@ -118,7 +118,7 @@ pub(crate) fn parse_ws_fill(
         side: f["side"].as_str().unwrap_or("").to_ascii_lowercase(),
         price: f64_from(&f["price"]),
         quantity: qty,
-        fee: Some(f64_from(&f["fee"]).abs()),
+        fee: Some(f64_from(&f["fee"])),
         fee_currency: Some("USDG".to_string()),
         timestamp: ts,
     })

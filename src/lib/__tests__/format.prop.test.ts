@@ -57,7 +57,9 @@ describe("format.ts property tests", () => {
       expect(fmtBps(bad)).toBe("—");
       expect(fmtClock(bad)).toBe("—");
     }
-    expect(fmtPct(-0)).toBe("+0%");
+    expect(fmtPct(-0)).toBe("0%");
+    expect(fmtPct(-0.004, 2, false)).toBe("0%");
+    expect(fmtPct(-0.004, 2, true)).toBe("0%");
     expect(fmtBps(-0)).toBe("0 bps");
   });
 });

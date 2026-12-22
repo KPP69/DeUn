@@ -218,6 +218,7 @@ pub async fn connect_ws_with_proxy(
                 .await
                 .map_err(|_| format!("TCP 连接超时：{host}:{port}"))?
                 .map_err(|e| format!("TCP 连接失败：{e:?}"))?;
+            let _ = tcp.set_nodelay(true);
             if tls {
                 let rem = remaining_budget(deadline, "TLS 握手")?;
                 let tls_stream =
@@ -317,6 +318,7 @@ async fn connect_via_proxy(
             let safe_proxy = super::redact_url_for_log(proxy_url);
             format!("代理 TCP 连接失败（{safe_proxy}）：{e:?}")
         })?;
+    let _ = stream.set_nodelay(true);
     let mut reader = BufReader::new(stream);
     let authority = if host.contains(':') {
         format!("[{host}]:{port}")
@@ -361,7 +363,10 @@ async fn connect_via_proxy(
         let remaining = MAX_CONNECT_HEADER_BYTES.saturating_sub(header_bytes);
         let line = read_line_bounded(&mut reader, remaining, "代理 CONNECT 响应头过大").await?;
         header_bytes = header_bytes.saturating_add(line.len());
-        if line == "\r\n" || line == "\n" || line.is_empty() {
+        if line.is_empty() {
+            return Err("代理在 CONNECT 响应头结束前关闭了连接".to_string());
+        }
+        if line == "\r\n" || line == "\n" {
             break;
         }
     }

@@ -291,8 +291,15 @@ pub(crate) fn try_parse_clearinghouse_state(v: &Value) -> Result<Snapshot, Strin
         // negate so `cum_funding_usd` uses `+` = received, `-` = paid uniformly.
         let cum_funding_usd = crate::core::market::opt_f64(&p["cumFunding"]["sinceOpen"])
             .map(|v| -v);
+        let symbol = p["coin"].as_str().unwrap_or("").to_string();
+        if symbol.trim().is_empty() {
+            return Err(format!(
+                "Hyperliquid 非零持仓缺少有效 coin 字段：szi={szi} coin={}",
+                p["coin"]
+            ));
+        }
         positions.push(LivePosition {
-            symbol: p["coin"].as_str().unwrap_or("").to_string(),
+            symbol,
             side: if szi >= 0.0 {
                 "long".to_string()
             } else {
@@ -465,9 +472,21 @@ impl HyperliquidAdapter {
         self.publish_live("rest");
     }
 
+    fn check_cool(&self) -> crate::core::error::VenueResult<()> {
+        self.cool_down.check("Hyperliquid")
+    }
+
+    fn record_info_status(&self, status: reqwest::StatusCode) {
+        let code = status.as_u16();
+        if code == 418 || code == 429 {
+            self.cool_down.note(Some(code as i64), 120);
+        }
+    }
+
     /// One REST read of clearinghouseState for one dex (`None` = mainnet
     /// perp, `Some("io")` = Entropy).
     async fn fetch_clearinghouse(&self, dex: Option<&str>) -> Result<Snapshot, String> {
+        self.check_cool().map_err(|e| e.to_string())?;
         let mut body = serde_json::json!({
             "type": "clearinghouseState",
             "user": self.address,
@@ -479,6 +498,7 @@ impl HyperliquidAdapter {
             .await
             .map_err(|e| format!("Hyperliquid 账户请求失败：{e}"))?;
         if !resp.status().is_success() {
+            self.record_info_status(resp.status());
             return Err(format!("Hyperliquid 账户接口返回 HTTP {}", resp.status()));
         }
         let v: Value = resp
@@ -491,11 +511,13 @@ impl HyperliquidAdapter {
     /// One REST read of spotClearinghouseState (mainnet only; the dex
     /// variant has no spot side). Returns the raw balance rows.
     async fn fetch_spot_state(&self) -> Result<Vec<SpotBalance>, String> {
+        self.check_cool().map_err(|e| e.to_string())?;
         let body = serde_json::json!({ "type": "spotClearinghouseState", "user": self.address });
         let resp = crate::net::send_read(|| self.http().post(HL_INFO_URL).json(&body))
             .await
             .map_err(|e| format!("Hyperliquid 现货账户请求失败：{e}"))?;
         if !resp.status().is_success() {
+            self.record_info_status(resp.status());
             return Err(format!(
                 "hyperliquid spot info returned HTTP {}",
                 resp.status()
@@ -841,6 +863,9 @@ impl HyperliquidAdapter {
         if !force && self.reconcile.in_grace(&self.account_id) {
             return;
         }
+        if self.check_cool().is_err() {
+            return;
+        }
         let backoff_key = format!("{}:{}", self.id, self.account_id);
         if !force && !crate::venues::common::rest_poll_backoff_allows(&backoff_key) {
             return;
@@ -923,13 +948,22 @@ impl HyperliquidAdapter {
 
     /// One `/info` read (read-only: retry-once via `send_read`).
     pub(crate) async fn post_info(&self, body: Value) -> Result<Value, VenueError> {
+        self.check_cool()?;
         let resp = crate::net::send_read(|| self.http().post(HL_INFO_URL).json(&body))
             .await
             .map_err(|e| VenueError::transport(format!("Hyperliquid 查询失败：{e}")))?;
         if !resp.status().is_success() {
+            let status = resp.status();
+            self.record_info_status(status);
+            let code = status.as_u16();
+            if code == 418 || code == 429 {
+                return Err(VenueError::RateLimited {
+                    code: Some(code as i64),
+                    msg: format!("Hyperliquid 查询触发限流（HTTP {code}）"),
+                });
+            }
             return Err(VenueError::transport(format!(
-                "Hyperliquid 查询返回 HTTP {}",
-                resp.status()
+                "Hyperliquid 查询返回 HTTP {status}"
             )));
         }
         resp.json()

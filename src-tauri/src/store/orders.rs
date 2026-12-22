@@ -787,13 +787,14 @@ impl OrderStore {
 
     /// B6: O(N) read-only check without cloning or sorting all orders.
     /// Matches non-trigger in-flight orders (`Pending | Submitted | Open |
-    /// PartiallyFilled`) for `origin`, excluding resting TP/SL protection
-    /// orders (`trigger_px.is_some()`) and `Unresolved` (checked separately).
+    /// PartiallyFilled`) for `origin` (including `:close`, `:reconcile`, `:orphan`
+    /// child orders), excluding resting TP/SL protection orders (`trigger_px.is_some()`)
+    /// and `Unresolved` (checked separately).
     pub fn has_active_for_origin(&self, origin: &str) -> bool {
         crate::core::util::read_recover(&self.orders)
             .values()
             .any(|o| {
-                o.origin == origin
+                origin_matches_prefix(&o.origin, origin)
                     && o.trigger_px.is_none()
                     && matches!(
                         o.status,
@@ -825,10 +826,7 @@ impl OrderStore {
             .any(|o| {
                 o.account_id == account_id
                     && o.symbol.eq_ignore_ascii_case(symbol)
-                    && (o.origin == origin_prefix
-                        || o.origin
-                            .strip_prefix(origin_prefix)
-                            .is_some_and(|rest| rest.starts_with(':')))
+                    && origin_matches_prefix(&o.origin, origin_prefix)
             })
     }
 
@@ -945,7 +943,8 @@ impl OrderStore {
     }
 
     /// Zero-clone hot-path check for the first fresh `Unresolved` order of
-    /// `origin` younger than `gate_ms` (v4.0: avoids cloning/sorting 500 orders).
+    /// `origin` (including `:close`, `:reconcile`, `:orphan` child orders) younger
+    /// than `gate_ms` (v4.0: avoids cloning/sorting 500 orders).
     pub fn fresh_unresolved_for_origin(
         &self,
         origin: &str,
@@ -955,7 +954,9 @@ impl OrderStore {
         let guard = crate::core::util::read_recover(&self.orders);
         guard.values().find_map(|o| {
             let age = now - o.updated_at;
-            (o.origin == origin && o.status == OrderStatus::Unresolved && age < gate_ms)
+            (origin_matches_prefix(&o.origin, origin)
+                && o.status == OrderStatus::Unresolved
+                && age < gate_ms)
                 .then(|| (o.client_order_id.clone(), (age.max(0) / 1000) as u64))
         })
     }
@@ -983,22 +984,34 @@ impl OrderStore {
         out
     }
 
-    /// P7: zero-clone O(O) count of stored orders per `origin` for `list_strategy_views`.
+    /// P7: zero-clone O(O) count of stored orders per canonical `origin` for
+    /// `list_strategy_views`. Child origins (`strategy:<id>:close`, `:reconcile`,
+    /// `:orphan`) are folded into their parent `strategy:<id>` key.
     pub fn counts_by_origin(&self) -> HashMap<String, usize> {
         let mut counts = HashMap::new();
         let m = crate::core::util::read_recover(&self.orders);
         for o in m.values() {
-            *counts.entry(o.origin.clone()).or_insert(0) += 1;
+            let key = if let Some(rest) = o.origin.strip_prefix("strategy:") {
+                if let Some(colon) = rest.find(':') {
+                    &o.origin[.."strategy:".len() + colon]
+                } else {
+                    o.origin.as_str()
+                }
+            } else {
+                o.origin.as_str()
+            };
+            *counts.entry(key.to_string()).or_insert(0) += 1;
         }
         counts
     }
 
-    /// True if any order for `origin` is currently in `OrderStatus::Unresolved`
-    /// (age-unbounded: never expires at 60s).
+    /// True if any order for `origin` (including `:close`, `:reconcile`, `:orphan`
+    /// child orders) is currently in `OrderStatus::Unresolved` (age-unbounded:
+    /// never expires at 60s).
     pub fn has_any_unresolved_for_origin(&self, origin: &str) -> bool {
         crate::core::util::read_recover(&self.orders)
             .values()
-            .any(|o| o.origin == origin && o.status == OrderStatus::Unresolved)
+            .any(|o| origin_matches_prefix(&o.origin, origin) && o.status == OrderStatus::Unresolved)
     }
 
     /// All recorded fills, newest first.
@@ -1505,9 +1518,10 @@ impl OrderStore {
     /// Returns `Err(dup_cloid)` if an unresolved duplicate already exists.
     pub fn try_insert_if_no_unresolved_duplicate(
         &self,
-        info: OrderInfo,
+        mut info: OrderInfo,
         dup_price: f64,
     ) -> Result<(), String> {
+        sanitize_order_fields(&mut info);
         let in_flight = {
             let g = crate::core::util::lock_recover(&self.in_flight_writes);
             if g.is_empty() {
@@ -1560,11 +1574,13 @@ impl OrderStore {
     /// collision on the second leg never leaves an orphaned `Submitted` first leg.
     pub fn try_insert_pair_if_no_unresolved_duplicate(
         &self,
-        sl: OrderInfo,
+        mut sl: OrderInfo,
         sl_price: f64,
-        tp: OrderInfo,
+        mut tp: OrderInfo,
         tp_price: f64,
     ) -> Result<(), (&'static str, String)> {
+        sanitize_order_fields(&mut sl);
+        sanitize_order_fields(&mut tp);
         let in_flight = {
             let g = crate::core::util::lock_recover(&self.in_flight_writes);
             if g.is_empty() {
@@ -1808,6 +1824,15 @@ impl OrderStore {
         }
         result
     }
+}
+
+/// Returns true when `order_origin` equals `prefix` or starts with `"{prefix}:"`
+/// (matching child orders such as `:close`, `:reconcile`, and `:orphan` while
+/// never matching sibling IDs like `strategy:10` for `strategy:1`).
+pub fn origin_matches_prefix(order_origin: &str, prefix: &str) -> bool {
+    order_origin == prefix
+        || (order_origin.starts_with(prefix)
+            && order_origin.as_bytes().get(prefix.len()) == Some(&b':'))
 }
 
 fn sanitize_order_fields(info: &mut OrderInfo) {
@@ -4006,5 +4031,130 @@ mod prop_tests {
             .sum_real_fill_fees_usd("strategy:s-iso", 10_000, 11_000, 1)
             .expect("full coverage");
         assert!((sum - 0.2).abs() < 1e-12, "expected 0.2, got {sum}");
+    }
+
+    #[test]
+    fn origin_matches_prefix_covers_children_and_excludes_siblings() {
+        use super::origin_matches_prefix;
+        assert!(origin_matches_prefix("strategy:1", "strategy:1"));
+        assert!(origin_matches_prefix("strategy:1:close", "strategy:1"));
+        assert!(origin_matches_prefix("strategy:1:reconcile", "strategy:1"));
+        assert!(origin_matches_prefix("strategy:1:orphan", "strategy:1"));
+        assert!(!origin_matches_prefix("strategy:10", "strategy:1"));
+        assert!(!origin_matches_prefix("strategy:10:close", "strategy:1"));
+        assert!(!origin_matches_prefix("strategy:1a", "strategy:1"));
+        assert!(!origin_matches_prefix("manual", "strategy:1"));
+    }
+
+    #[test]
+    fn child_origins_gate_active_unresolved_and_counts() {
+        let store = OrderStore::new();
+        let make = |cloid: &str, origin: &str, status: OrderStatus, updated_at: i64| OrderInfo {
+            account_id: "acc-1".into(),
+            exchange_id: "hyperliquid".into(),
+            symbol: "BTC".into(),
+            side: "sell".into(),
+            order_type: "market".into(),
+            quantity: 1.0,
+            filled_quantity: 0.0,
+            remaining_quantity: 1.0,
+            price: Some(100.0),
+            average_fill_price: None,
+            status,
+            order_id: format!("oid-{cloid}"),
+            client_order_id: cloid.into(),
+            reduce_only: true,
+            tpsl: None,
+            trigger_px: None,
+            origin: origin.into(),
+            created_at: updated_at,
+            updated_at,
+            is_position_tpsl: false,
+            error: None,
+        };
+        store.insert(make("c-close", "strategy:1:close", OrderStatus::Open, 1_000));
+        store.insert(make("c-rec", "strategy:1:reconcile", OrderStatus::Unresolved, 1_000));
+        store.insert(make("c-orph", "strategy:1:orphan", OrderStatus::Submitted, 1_000));
+        store.insert(make("c-sib", "strategy:10:close", OrderStatus::Unresolved, 1_000));
+
+        assert!(store.has_active_for_origin("strategy:1"));
+        assert!(store.has_any_unresolved_for_origin("strategy:1"));
+        let fresh = store.fresh_unresolved_for_origin("strategy:1", 2_000, 60_000);
+        assert_eq!(fresh.as_ref().map(|(c, _)| c.as_str()), Some("c-rec"));
+
+        assert!(!store.has_active_for_origin("strategy:10"));
+        assert!(store.has_any_unresolved_for_origin("strategy:10"));
+        let fresh_10 = store.fresh_unresolved_for_origin("strategy:10", 2_000, 60_000);
+        assert_eq!(fresh_10.as_ref().map(|(c, _)| c.as_str()), Some("c-sib"));
+
+        let counts = store.counts_by_origin();
+        assert_eq!(counts.get("strategy:1").copied(), Some(3));
+        assert_eq!(counts.get("strategy:10").copied(), Some(1));
+    }
+
+    #[test]
+    fn try_insert_if_no_unresolved_duplicate_sanitizes_non_finite_fields() {
+        let store = OrderStore::new();
+        let bad = OrderInfo {
+            account_id: "acc-1".into(),
+            exchange_id: "hyperliquid".into(),
+            symbol: "ETH".into(),
+            side: "buy".into(),
+            order_type: "limit".into(),
+            quantity: f64::NAN,
+            filled_quantity: -1.0,
+            remaining_quantity: f64::INFINITY,
+            price: Some(f64::INFINITY),
+            average_fill_price: Some(f64::NAN),
+            status: OrderStatus::Submitted,
+            order_id: String::new(),
+            client_order_id: "c-sanitize-1".into(),
+            reduce_only: false,
+            tpsl: None,
+            trigger_px: Some(-5.0),
+            origin: "strategy:s1".into(),
+            created_at: 100,
+            updated_at: 100,
+            is_position_tpsl: false,
+            error: None,
+        };
+        store
+            .try_insert_if_no_unresolved_duplicate(bad, 2000.0)
+            .expect("insert succeeds");
+        let saved = store.get("c-sanitize-1").expect("stored");
+        assert_eq!(saved.quantity, 0.0);
+        assert_eq!(saved.filled_quantity, 0.0);
+        assert_eq!(saved.remaining_quantity, 0.0);
+        assert_eq!(saved.price, None);
+        assert_eq!(saved.average_fill_price, None);
+        assert_eq!(saved.trigger_px, None);
+
+        let bad_sl = OrderInfo {
+            client_order_id: "c-sanitize-sl".into(),
+            tpsl: Some("sl".into()),
+            trigger_px: Some(f64::NAN),
+            price: Some(f64::NEG_INFINITY),
+            quantity: f64::INFINITY,
+            ..saved.clone()
+        };
+        let bad_tp = OrderInfo {
+            client_order_id: "c-sanitize-tp".into(),
+            tpsl: Some("tp".into()),
+            trigger_px: Some(f64::INFINITY),
+            price: Some(0.0),
+            quantity: -2.0,
+            ..saved
+        };
+        store
+            .try_insert_pair_if_no_unresolved_duplicate(bad_sl, 1900.0, bad_tp, 2100.0)
+            .expect("pair insert succeeds");
+        let sl = store.get("c-sanitize-sl").expect("sl stored");
+        let tp = store.get("c-sanitize-tp").expect("tp stored");
+        assert_eq!(sl.quantity, 0.0);
+        assert_eq!(sl.price, None);
+        assert_eq!(sl.trigger_px, None);
+        assert_eq!(tp.quantity, 0.0);
+        assert_eq!(tp.price, None);
+        assert_eq!(tp.trigger_px, None);
     }
 }

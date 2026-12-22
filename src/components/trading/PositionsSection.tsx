@@ -500,8 +500,10 @@ export default function PositionsSection({
               ? Math.max(3, Math.min(97, ((avgMark - corrLow) / (corrHigh - corrLow)) * 100))
               : null;
             const nearEdge = corrPct != null && (corrPct > 88 || corrPct < 12);
-            const netApr =
+            const rawNetApr =
               live?.netAprPct != null && Number.isFinite(live.netAprPct) ? live.netAprPct : null;
+            const netApr =
+              rawNetApr != null ? (Math.abs(rawNetApr) < 0.05 ? 0 : rawNetApr) : null;
             const aprNeg = netApr != null && netApr < 0;
 
             const legProtections = g.rows.map((p) =>
@@ -646,7 +648,12 @@ export default function PositionsSection({
               typeof strat.params?.midlineBps === "number" ? strat.params.midlineBps : null;
             const spread = computeSpreadMetrics(g.rows, targetBps, strat);
             const rawRoiPct = avgNotional > 0 ? (netPnl / avgNotional) * 100 : null;
-            const roiPct = rawRoiPct != null && Number.isFinite(rawRoiPct) ? rawRoiPct : null;
+            const roiPct =
+              rawRoiPct != null && Number.isFinite(rawRoiPct)
+                ? Math.abs(rawRoiPct) < 0.005
+                  ? 0
+                  : rawRoiPct
+                : null;
 
             return (
               <StrategyGroupCard

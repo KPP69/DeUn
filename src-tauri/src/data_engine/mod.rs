@@ -642,7 +642,8 @@ impl DataEngine {
                timestamp INTEGER NOT NULL,
                payload_json TEXT NOT NULL
              );
-             CREATE INDEX IF NOT EXISTS idx_trade_fills_ts ON trade_fills(timestamp DESC);",
+             CREATE INDEX IF NOT EXISTS idx_trade_fills_ts ON trade_fills(timestamp DESC);
+             CREATE INDEX IF NOT EXISTS idx_trade_fills_cloid ON trade_fills(client_order_id);",
         )?;
         migrate_schema(&mut conn)?;
         #[cfg(test)]
@@ -735,26 +736,45 @@ impl DataEngine {
 
     /// Persist (upsert) one order record into `order_history` via the
     /// non-blocking background writer thread (never stalls order hot paths).
-    /// On a full or disconnected channel, logs at error level and falls back
-    /// to a synchronous write via `self.conn` so no order is silently dropped.
+    /// When the channel is saturated, blocks on the cloned sender to preserve
+    /// strict FIFO ordering with queued saves/purges; only bypasses to `self.conn`
+    /// if the writer thread has disconnected.
     pub fn save_order_history(&self, o: &crate::core::types::OrderInfo) {
         let tx = self.order_writer_tx();
         let cmd = OrderWriteCmd::Save(Box::new(o.clone()));
-        if let Err(err) = tx.try_send(cmd) {
-            let (reason, failed_cmd) = match err {
-                std::sync::mpsc::TrySendError::Full(c) => ("channel full", c),
-                std::sync::mpsc::TrySendError::Disconnected(c) => ("channel disconnected", c),
-            };
-            tracing::error!(
-                "[order_history] writer {reason} for order {}; falling back to sync write",
-                o.client_order_id
-            );
-            let mut conn = self.lock();
-            if let Err(e) = execute_order_write_batch(&mut conn, &[failed_cmd]) {
-                tracing::error!(
-                    "[order_history] sync fallback failed for order {}: {e}",
+        match tx.try_send(cmd) {
+            Ok(()) => {}
+            Err(std::sync::mpsc::TrySendError::Full(cmd)) => {
+                tracing::warn!(
+                    "[order_history] writer channel full for order {}; blocking to preserve FIFO order",
                     o.client_order_id
                 );
+                if let Err(std::sync::mpsc::SendError(failed_cmd)) = tx.send(cmd) {
+                    tracing::error!(
+                        "[order_history] writer disconnected for order {}; falling back to sync write",
+                        o.client_order_id
+                    );
+                    let mut conn = self.lock();
+                    if let Err(e) = execute_order_write_batch(&mut conn, &[failed_cmd]) {
+                        tracing::error!(
+                            "[order_history] sync fallback failed for order {}: {e}",
+                            o.client_order_id
+                        );
+                    }
+                }
+            }
+            Err(std::sync::mpsc::TrySendError::Disconnected(failed_cmd)) => {
+                tracing::error!(
+                    "[order_history] writer channel disconnected for order {}; falling back to sync write",
+                    o.client_order_id
+                );
+                let mut conn = self.lock();
+                if let Err(e) = execute_order_write_batch(&mut conn, &[failed_cmd]) {
+                    tracing::error!(
+                        "[order_history] sync fallback failed for order {}: {e}",
+                        o.client_order_id
+                    );
+                }
             }
         }
     }

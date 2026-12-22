@@ -63,7 +63,7 @@ export default function OrdersSection({
   return (
     <div>
       {error && (
-        <div className="mb-2 flex items-center justify-between gap-2 rounded-[var(--r-md)] border border-[var(--amber-bdr)] bg-[var(--amber-bg)] px-3 py-1.5 text-[11.5px] text-[var(--amber)]">
+        <div className="mb-2 flex items-center justify-between gap-2 rounded-ds-md border border-ds-warn/50 bg-ds-warn/10 px-3 py-1.5 text-xs text-ds-warn">
           <span className="truncate">委托刷新暂时失败（保留上次数据）：{error}</span>
           <Button size="sm" variant="secondary" onClick={onRetry}>
             重试

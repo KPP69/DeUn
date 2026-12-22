@@ -58,8 +58,11 @@ pub(crate) fn try_parse_position(p: &Value) -> Result<Option<LivePosition>, Stri
         return Ok(None);
     }
     let symbol = p["market"].as_str().unwrap_or("").to_string();
-    if symbol.is_empty() {
-        return Ok(None);
+    if symbol.trim().is_empty() {
+        return Err(format!(
+            "Ondo Perps 非零持仓缺少有效 market 字段：netQuantity={raw_qty} market={}",
+            p["market"]
+        ));
     }
     let side = match p["direction"].as_str().map(|s| s.to_ascii_lowercase()) {
         Some(s) if s == "long" => "long",
@@ -306,7 +309,14 @@ impl OndoPerpsAdapter {
         self.poll_account_inner(true).await;
     }
 
-    fn apply_polled_snapshot(&self, snap: Snapshot, force: bool, started: Instant) -> bool {
+    fn flash0_streaks() -> &'static std::sync::Mutex<std::collections::HashMap<String, u8>> {
+        static STREAKS: std::sync::OnceLock<
+            std::sync::Mutex<std::collections::HashMap<String, u8>>,
+        > = std::sync::OnceLock::new();
+        STREAKS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+    }
+
+    fn apply_polled_snapshot(&self, mut snap: Snapshot, force: bool, started: Instant) -> bool {
         if !force && self.reconcile.in_grace(&self.account_id) {
             return false;
         }
@@ -315,7 +325,7 @@ impl OndoPerpsAdapter {
             let st = self.ws_state.lock().unwrap_or_else(|e| e.into_inner());
             (st.is_healthy(), st.degraded)
         };
-        let live = {
+        let (live, held_sticky) = {
             let mut map = crate::core::util::write_recover(&self.live);
             if !self.running.load(Ordering::Acquire) {
                 return false;
@@ -329,6 +339,31 @@ impl OndoPerpsAdapter {
                     Some(rtt),
                 );
                 return false;
+            }
+            let (prev_positions, prev_pnl) = {
+                let prev = self.snapshot.lock().unwrap_or_else(|e| e.into_inner());
+                (prev.positions.clone(), prev.pnl_usd)
+            };
+            let live_is_empty = map
+                .get(&self.account_id)
+                .map(|l| l.positions.is_empty())
+                .unwrap_or(false);
+            let streak_key = format!("{}:{}", self.id, self.account_id);
+            let held_sticky = {
+                let mut streaks = Self::flash0_streaks()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                let streak = streaks.entry(streak_key).or_insert(0);
+                crate::venues::common::apply_flash0_stickiness(
+                    &prev_positions,
+                    &mut snap.positions,
+                    streak,
+                    live_is_empty,
+                    force,
+                )
+            };
+            if held_sticky {
+                snap.pnl_usd = prev_pnl;
             }
             let live = crate::core::types::AccountLive {
                 account_id: self.account_id.clone(),
@@ -349,7 +384,7 @@ impl OndoPerpsAdapter {
             map.insert(self.account_id.clone(), live.clone());
             *self.snapshot.lock().unwrap_or_else(|e| e.into_inner()) = snap;
             *self.last_error.lock().unwrap_or_else(|e| e.into_inner()) = None;
-            live
+            (live, held_sticky)
         };
         crate::venues::common::record_rest_state(
             &self.rest_ok,
@@ -359,6 +394,16 @@ impl OndoPerpsAdapter {
         );
         self.orders.note_snapshot(&self.account_id, started);
         self.bus.publish(crate::bus::AppEvent::AccountLive(live));
+        if held_sticky && tokio::runtime::Handle::try_current().is_ok() {
+            let wake = std::sync::Arc::clone(&self.wake);
+            let running = std::sync::Arc::clone(&self.running);
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                if running.load(Ordering::Acquire) {
+                    wake.notify_one();
+                }
+            });
+        }
         true
     }
 

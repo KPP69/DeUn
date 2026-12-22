@@ -449,15 +449,25 @@ pub fn step(
         RotationEvent::ReconcileCompleted { now_ms, reason } => {
             let had_active =
                 next.phase == RotationPhase::Reconciling && next.active_symbol.is_some();
+            if let Some(sym) = next.active_symbol.clone() {
+                let key = sym.to_uppercase();
+                let entry = next.symbol_cooldowns.entry(key).or_default();
+                entry.consecutive_stops = entry.consecutive_stops.saturating_add(1);
+                let shift = entry.consecutive_stops.saturating_sub(1).min(3);
+                let backoff_ms = SYMBOL_BACKOFF_BASE_MS.saturating_mul(1i64 << shift);
+                entry.blocked_until_ms = now_ms.saturating_add(backoff_ms);
+            }
             next.phase = RotationPhase::Cooldown;
             next.active_symbol = None;
             next.leg_a_symbol = None;
             next.leg_b_symbol = None;
             next.close_urgent = false;
+            next.close_reason = None;
             next.direction = None;
             next.anchor_px = None;
             next.target_qty = None;
             next.opened_at_ms = None;
+            next.wait_started_ms = None;
             next.reset_cycle_fields();
             if had_active {
                 next.cycle_count = next.cycle_count.saturating_add(1);
@@ -508,6 +518,7 @@ pub fn step(
                 next.leg_a_symbol = Some(leg_a_symbol);
                 next.leg_b_symbol = Some(leg_b_symbol);
                 next.close_urgent = false;
+                next.close_reason = None;
                 next.direction = Some(direction);
                 next.anchor_px = Some(anchor_px);
                 next.safe_leverage = Some(safe_leverage);
@@ -551,6 +562,7 @@ pub fn step(
                 next.leg_a_symbol = None;
                 next.leg_b_symbol = None;
                 next.close_urgent = false;
+                next.close_reason = None;
                 next.direction = None;
                 next.anchor_px = None;
                 next.target_qty = None;
@@ -586,10 +598,12 @@ pub fn step(
                 next.leg_a_symbol = None;
                 next.leg_b_symbol = None;
                 next.close_urgent = false;
+                next.close_reason = None;
                 next.direction = None;
                 next.anchor_px = None;
                 next.target_qty = None;
                 next.opened_at_ms = None;
+                next.wait_started_ms = None;
                 next.reset_cycle_fields();
                 next.cycle_count += 1;
                 next.resume_at_ms =
@@ -3009,5 +3023,111 @@ mod tests {
             2_000,
         );
         assert!((settled_rebate.fee_usd - 1.30).abs() < 1e-9);
+    }
+
+    #[test]
+    fn reconcile_open_aborted_and_both_flat_clear_stale_fields_and_backoff() {
+        let params = RotationParams::default();
+
+        // 1. ReconcileCompleted clears close_reason & wait_started_ms and applies exponential backoff.
+        let st_rec = RotationState {
+            phase: RotationPhase::Reconciling,
+            active_symbol: Some("sol".into()),
+            close_reason: Some("corridor_breach".into()),
+            wait_started_ms: Some(1_000),
+            ..Default::default()
+        };
+        let (after_rec, _) = step(
+            &st_rec,
+            RotationEvent::ReconcileCompleted {
+                now_ms: 10_000,
+                reason: "fixed".into(),
+            },
+            &params,
+        );
+        assert_eq!(after_rec.phase, RotationPhase::Cooldown);
+        assert_eq!(after_rec.close_reason, None);
+        assert_eq!(after_rec.wait_started_ms, None);
+        assert!(after_rec.is_symbol_cooled_down("SOL", 10_001));
+        assert_eq!(
+            after_rec.symbol_cooldowns.get("SOL").map(|c| c.consecutive_stops),
+            Some(1)
+        );
+        // Second ReconcileCompleted on same symbol doubles the backoff window.
+        let mut st_rec2 = after_rec.clone();
+        st_rec2.phase = RotationPhase::Reconciling;
+        st_rec2.active_symbol = Some("SOL".into());
+        let (after_rec2, _) = step(
+            &st_rec2,
+            RotationEvent::ReconcileCompleted {
+                now_ms: 20_000,
+                reason: "fixed again".into(),
+            },
+            &params,
+        );
+        let cd2 = after_rec2.symbol_cooldowns.get("SOL").expect("cooldown");
+        assert_eq!(cd2.consecutive_stops, 2);
+        assert_eq!(cd2.blocked_until_ms, 20_000 + SYMBOL_BACKOFF_BASE_MS * 2);
+
+        // 2. OpenAborted clears close_reason & wait_started_ms.
+        let st_open = RotationState {
+            phase: RotationPhase::Opening,
+            active_symbol: Some("BTC".into()),
+            close_reason: Some("stale".into()),
+            wait_started_ms: Some(2_000),
+            ..Default::default()
+        };
+        let (after_abort, _) = step(
+            &st_open,
+            RotationEvent::OpenAborted {
+                now_ms: 5_000,
+                reason: "aborted".into(),
+            },
+            &params,
+        );
+        assert_eq!(after_abort.phase, RotationPhase::Cooldown);
+        assert_eq!(after_abort.close_reason, None);
+        assert_eq!(after_abort.wait_started_ms, None);
+
+        // 3. HoldingTick::both_flat clears close_reason & wait_started_ms.
+        let st_hold = RotationState {
+            phase: RotationPhase::Holding,
+            active_symbol: Some("ETH".into()),
+            close_reason: Some("stale_close".into()),
+            wait_started_ms: Some(3_000),
+            opened_at_ms: Some(1_000),
+            ..Default::default()
+        };
+        let (after_flat, _) = step(
+            &st_hold,
+            RotationEvent::HoldingTick {
+                now_ms: 15_000,
+                legs: ObservedLegs {
+                    qty_a: 0.0,
+                    qty_b: 0.0,
+                    mark_px: 3_000.0,
+                    unrealized_pnl_usd: 0.0,
+                    est_round_trip_cost_usd: 0.0,
+                    accrued_funding_usd: 0.0,
+                    settled_funding_usd: None,
+                    elastic_tp_bps: None,
+                    auto_hold_min: None,
+                    auto_hold_max: None,
+                    pay_next_funding_ms: None,
+                    next_settlement_carry_bps: None,
+                },
+                step_a: 0.001,
+                step_b: 0.001,
+                corridor: None,
+                current_gross_apr_pct: Some(0.0),
+                current_net_apr_pct: Some(0.0),
+                next_funding_time_ms: None,
+                switch_migration_justified: false,
+            },
+            &params,
+        );
+        assert_eq!(after_flat.phase, RotationPhase::Cooldown);
+        assert_eq!(after_flat.close_reason, None);
+        assert_eq!(after_flat.wait_started_ms, None);
     }
 }

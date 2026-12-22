@@ -595,6 +595,8 @@ impl OndoPerpsAdapter {
             } else {
                 format_client_order_path_id(order_id)
             }
+        } else if is_internal_order_id(order_id) {
+            format_order_path_id(order_id)
         } else {
             format_client_order_path_id(order_id)
         };

@@ -116,11 +116,13 @@ describe("UI component interaction invariants", () => {
     );
   });
 
-  it("hasStrategyAlert flags rescuing, paused, and lastError on enabled strategies only", () => {
+  it("hasStrategyAlert flags rescuing, reconciling, paused, and lastError even when disabled", () => {
     expect(hasStrategyAlert([{ enabled: true, statusPhase: "rescuing", lastError: null }])).toBe(true);
+    expect(hasStrategyAlert([{ enabled: true, statusPhase: "reconciling", lastError: null }])).toBe(true);
     expect(hasStrategyAlert([{ enabled: true, statusPhase: "paused", lastError: null }])).toBe(true);
     expect(hasStrategyAlert([{ enabled: true, statusPhase: "monitoring", lastError: "err" }])).toBe(true);
-    expect(hasStrategyAlert([{ enabled: false, statusPhase: "rescuing", lastError: "err" }])).toBe(false);
+    expect(hasStrategyAlert([{ enabled: false, statusPhase: "rescuing", lastError: "err" }])).toBe(true);
+    expect(hasStrategyAlert([{ enabled: false, statusPhase: "idle", lastError: null }])).toBe(false);
     expect(hasStrategyAlert([{ enabled: true, statusPhase: "monitoring", lastError: null }])).toBe(false);
   });
 

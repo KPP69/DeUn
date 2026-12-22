@@ -1123,7 +1123,9 @@ impl ArcusAdapter {
                 "归整后价格不大于 0，无法下单".to_string(),
             ));
         }
-        if market.mark_price > 0.0 && (rounded - market.mark_price).abs() / market.mark_price > 0.10
+        if !req.reduce_only
+            && market.mark_price > 0.0
+            && (rounded - market.mark_price).abs() / market.mark_price > 0.10
         {
             if !mark_fresh {
                 if let Ok(fresh) = self.refresh_market_row_sync(&req.symbol).await {
@@ -1767,7 +1769,7 @@ fn parse_fill(f: &Value, info: &OrderInfo) -> TradeInfo {
         side: f["side"].as_str().unwrap_or("").to_ascii_lowercase(),
         price: f64_from(&f["price"]),
         quantity: f64_from(&f["size"]),
-        fee: Some(f64_from(&f["fee"]).abs()),
+        fee: Some(f64_from(&f["fee"])),
         fee_currency: Some("USDG".to_string()),
         timestamp: to_ms(f["createdAt"].as_i64().unwrap_or(0)),
     }
@@ -2191,7 +2193,7 @@ mod tests {
         assert_eq!(t.client_order_id, "0xabc");
         assert_eq!(t.side, "buy");
         assert!((t.price - 60000.1).abs() < 1e-9);
-        assert!((t.fee.unwrap() - 0.05).abs() < 1e-9);
+        assert!((t.fee.unwrap() - (-0.05)).abs() < 1e-9);
         assert_eq!(t.fee_currency.as_deref(), Some("USDG"));
         assert_eq!(t.timestamp, 1795588490732);
     }

@@ -112,7 +112,13 @@ export default function TradingPage() {
               ? `今日 ${stats.roundCount} 轮 · 未实现 ${fmtUsd(stats.unrealized, true)}（含费率 ${fmtUsd(stats.rotationFunding, true)}）`
               : `今日 ${stats.roundCount} 轮 · 未实现 ${fmtUsd(stats.unrealized, true)}`
           }
-          tone={stats.realized > 0 ? "profit" : stats.realized < 0 ? "loss" : "default"}
+          tone={
+            stats.roundCount > 0 && Math.abs(stats.realized) >= 0.005
+              ? stats.realized > 0
+                ? "profit"
+                : "loss"
+              : "default"
+          }
           compact
         />
         <StatCard

@@ -80,13 +80,23 @@ export default function StrategyPage() {
   const editingInstance =
     editingId != null ? s.instances.find((x) => x.id === editingId) ?? null : null;
 
-  // Guard: if the pair being picked for was deleted in the background, return to list cleanly.
+  // Guard: if the pair or strategy being picked/edited/analyzed was deleted in the background, return to list cleanly.
   useEffect(() => {
-    if (view === "pick" && activePairId != null && s.pairsData != null && !activePair) {
+    if (s.pairsData == null) return;
+    if (
+      (view === "pick" || view === "analyze" || view === "edit") &&
+      activePairId != null &&
+      !activePair
+    ) {
       toast.error("目标策略组已不存在，已返回列表。");
       backToList();
+      return;
     }
-  }, [view, activePairId, s.pairsData, activePair, backToList]);
+    if (view === "edit" && editingId != null && !editingInstance) {
+      toast.error("目标策略已不存在，已返回列表。");
+      backToList();
+    }
+  }, [view, activePairId, editingId, s.pairsData, activePair, editingInstance, backToList]);
 
   const handleAnalyzePair = async (
     pairId: string,

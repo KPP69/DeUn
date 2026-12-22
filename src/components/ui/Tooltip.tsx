@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useId, useRef, useState } from "react";
 import { createPortal } from "react-dom";
+import { pushEscape } from "../../lib/escapeStack";
 import { useFloatingPosition } from "./useFloatingPosition";
 
 const HOVER_DELAY_MS = 400;
@@ -42,11 +43,7 @@ export default function Tooltip({
 
   useEffect(() => {
     if (!open) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") hide();
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
+    return pushEscape(hide);
   }, [open, hide]);
 
   const { style } = useFloatingPosition({

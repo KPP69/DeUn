@@ -311,6 +311,12 @@ impl LighterAdapter {
             let Some((pos, opt_upnl)) = parse_lighter_position(p, symbol)? else {
                 continue;
             };
+            if pos.symbol.trim().is_empty() {
+                return Err(format!(
+                    "Lighter 非零持仓缺少有效 symbol 字段：qty={} market_id={}",
+                    pos.qty, p["market_id"]
+                ));
+            }
             match opt_upnl {
                 Some(v) => pnl_sum += v,
                 None => {
@@ -1534,8 +1540,7 @@ mod tests {
                 }
             ]
         });
-        let (_, _, pnl, _, unknown) = adapter.parse_account(&body).expect("parsed");
-        assert_eq!(pnl, None);
-        assert!(unknown.contains(""));
+        // P0-5 fail-closed: non-zero position with empty symbol must return Err.
+        assert!(adapter.parse_account(&body).is_err());
     }
 }

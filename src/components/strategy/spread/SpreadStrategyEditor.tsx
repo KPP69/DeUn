@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from "react";
 import { Badge, Button, SegmentedControl, SelectDropdown } from "../../ui";
 import { fmtBps } from "../../../lib/format";
 import { displaySymbol } from "../../../lib/symbol";
+import { api } from "../../../lib/tauri";
 import type { SpreadParams } from "../../../lib/types";
 import { useLiveStore } from "../../../store/useLiveStore";
 import { useStrategyUiStore } from "../../../store/useStrategyUiStore";
@@ -124,8 +125,32 @@ export default function SpreadStrategyEditor({
       scrollToFirstInvalid();
       return;
     }
-    if (out.warning) setFormWarning(out.warning);
-    else onSaved();
+    if (out.warning) {
+      setFormWarning(out.warning);
+      useStrategyUiStore.setState({ initialDraftSnap: JSON.stringify(draft) });
+      if (editTarget.kind === "create") {
+        void api
+          .listStrategies()
+          .then((list) => {
+            const match = list.find(
+              (x) =>
+                x.kind === "spread" &&
+                (draft.pairId == null || x.pairId === draft.pairId) &&
+                x.legA.accountId === draft.accA &&
+                x.legB.accountId === draft.accB &&
+                x.mode === draft.mode &&
+                (draft.mode === "auto" ||
+                  displaySymbol(x.legA.symbol) === displaySymbol(draft.symbol)),
+            );
+            if (match) {
+              useStrategyUiStore.setState({ editingId: match.id });
+            }
+          })
+          .catch(() => {});
+      }
+    } else {
+      onSaved();
+    }
   };
 
   const { formBodyRef, usedAccountIds, scrollToFirstInvalid, requestCancel } =

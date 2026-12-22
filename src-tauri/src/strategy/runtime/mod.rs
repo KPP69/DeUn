@@ -1504,32 +1504,25 @@ pub async fn close_strategy_positions_with_context(
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
             });
-        // Match `strategy::rotation::exec::resolve_leg_symbols` precedence:
-        // persisted `rot_state.leg_*_symbol` -> `inst.leg_*.symbol` -> `base_sym`.
-        // Never overwrite a venue-native symbol with normalized `base_sym`.
-        let resolve_leg_sym = |persisted: Option<&str>, configured: &str| -> Option<String> {
-            persisted
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string)
-                .or_else(|| {
-                    let s = configured.trim();
-                    (!s.is_empty()).then(|| s.to_string())
-                })
-                .or_else(|| base_sym.map(str::to_string))
-        };
-        if let Some(sym_a) = resolve_leg_sym(
+        // P0-4: Never fall back to bare `base_sym` (e.g. "BTC") when comparing
+        // against venue-native symbols ("BTC-USD" / "io:BTC"). Resolve via
+        // `MarketCatalog` and fail-closed on ambiguity or missing metadata.
+        leg_a_owned.symbol = resolve_native_leg_symbol_fail_closed(
+            &exec.catalog,
+            &inst.leg_a.exchange_id,
             rot_state.as_ref().and_then(|s| s.leg_a_symbol.as_deref()),
             &inst.leg_a.symbol,
-        ) {
-            leg_a_owned.symbol = sym_a;
-        }
-        if let Some(sym_b) = resolve_leg_sym(
+            base_sym,
+            "A 腿",
+        )?;
+        leg_b_owned.symbol = resolve_native_leg_symbol_fail_closed(
+            &exec.catalog,
+            &inst.leg_b.exchange_id,
             rot_state.as_ref().and_then(|s| s.leg_b_symbol.as_deref()),
             &inst.leg_b.symbol,
-        ) {
-            leg_b_owned.symbol = sym_b;
-        }
+            base_sym,
+            "B 腿",
+        )?;
     }
     let _ = crate::commands::strategy::cancel_open_orders_for_origin(
         exec,
@@ -1619,6 +1612,10 @@ pub async fn close_strategy_positions_with_context(
             let idle = super::rotation::state_machine::RotationState {
                 phase: super::rotation::state_machine::RotationPhase::Idle,
                 cycle_count: rot_state.as_ref().map(|s| s.cycle_count).unwrap_or(0),
+                symbol_cooldowns: rot_state
+                    .as_ref()
+                    .map(|s| s.symbol_cooldowns.clone())
+                    .unwrap_or_default(),
                 ..Default::default()
             };
             if let Err(e) = super::rotation::store::save_rotation_state(
@@ -1862,6 +1859,10 @@ pub async fn close_strategy_positions_with_context(
             let idle = super::rotation::state_machine::RotationState {
                 phase: super::rotation::state_machine::RotationPhase::Idle,
                 cycle_count: rot_state.as_ref().map(|s| s.cycle_count).unwrap_or(0),
+                symbol_cooldowns: rot_state
+                    .as_ref()
+                    .map(|s| s.symbol_cooldowns.clone())
+                    .unwrap_or_default(),
                 ..Default::default()
             };
             if let Err(e) = super::rotation::store::save_rotation_state(
@@ -1912,7 +1913,9 @@ pub async fn close_strategy_positions_with_context(
             if is_rotation {
                 if let Some(ref mut rs) = rot_state {
                     if notional_usd.is_finite() && notional_usd > 0.0 {
-                        rs.closed_tranche_notional_usd += notional_usd;
+                        // Each leg contributes half of the paired position notional (matching
+                        // `closed_legs == 2 => notional_usd * 0.5`).
+                        rs.closed_tranche_notional_usd += notional_usd * 0.5;
                     }
                     if exit_fee_usd.is_finite() && exit_fee_usd > 0.0 {
                         rs.closed_tranche_fee_usd += exit_fee_usd;
@@ -1969,11 +1972,15 @@ pub async fn close_strategy_positions_with_context(
 
     if closed_legs > 0 {
         let now = now_ms();
-        let fallback_notional = if closed_legs == 2 {
-            notional_usd * 0.5
-        } else {
-            notional_usd
-        };
+        let has_prior_rot_tranche = is_rotation
+            && rot_state
+                .as_ref()
+                .is_some_and(|s| s.closed_tranche_notional_usd > 0.0);
+        let fallback_notional = manual_close_leg_notional(
+            closed_legs,
+            notional_usd,
+            has_prior_rot_tranche,
+        );
         let mut rot_settled_detail: Option<(f64, f64)> = None;
         let (opened_at, rec_symbol, rec_notional, rec_fee, net_pnl_usd) =
             if let Some(open) = open_round {
@@ -1995,6 +2002,16 @@ pub async fn close_strategy_positions_with_context(
                     settled.net_pnl_usd,
                 )
             } else if is_rotation {
+                if let Some(ref mut rs) = rot_state {
+                    let _ = super::rotation::exec::reconcile_real_funding_payments_with_sync(
+                        &exec.sync,
+                        &inst,
+                        rs,
+                        &leg_a.symbol,
+                        &leg_b.symbol,
+                    )
+                    .await;
+                }
                 let fallback_sym = inst
                     .active_symbol
                     .as_deref()
@@ -2116,6 +2133,68 @@ pub async fn close_strategy_positions_with_context(
     Ok(summary)
 }
 
+
+/// P0-4: Resolve a venue-native symbol for manual close without ever falling back
+/// to a bare `base_symbol` (e.g. "BTC") that could falsely compare flat against
+/// native symbols ("BTC-USD" / "io:BTC"). Fails closed (`Err`) when unresolvable
+/// or ambiguous in `MarketCatalog`.
+fn resolve_native_leg_symbol_fail_closed(
+    catalog: &crate::market::catalog::MarketCatalog,
+    exchange_id: &str,
+    persisted: Option<&str>,
+    configured: &str,
+    base_sym: Option<&str>,
+    label: &str,
+) -> Result<String, String> {
+    if let Some(s) = persisted.map(str::trim).filter(|s| !s.is_empty()) {
+        return Ok(s.to_string());
+    }
+    let cfg = configured.trim();
+    if !cfg.is_empty() {
+        let matches_base = base_sym.is_none_or(|base| {
+            catalog.list_exchange(exchange_id).into_iter().any(|m| {
+                m.symbol.eq_ignore_ascii_case(cfg) && m.base_symbol.eq_ignore_ascii_case(base)
+            })
+        });
+        if matches_base {
+            return Ok(cfg.to_string());
+        }
+    }
+    if let Some(base) = base_sym.map(str::trim).filter(|s| !s.is_empty()) {
+        let matches: Vec<_> = catalog
+            .list_exchange(exchange_id)
+            .into_iter()
+            .filter(|m| m.base_symbol.eq_ignore_ascii_case(base))
+            .collect();
+        if matches.len() == 1 {
+            return Ok(matches[0].symbol.clone());
+        }
+        if let Some(exact) = matches.iter().find(|m| m.symbol.eq_ignore_ascii_case(base)) {
+            return Ok(exact.symbol.clone());
+        }
+        return Err(format!(
+            "{label} ({exchange_id}) 缺失原生交易对且无法从目录唯一解析 {base}，已拒绝按裸币名判空仓"
+        ));
+    }
+    Err(format!(
+        "{label} ({exchange_id}) 缺失原生交易对且无活跃标的，已拒绝手动平仓判定"
+    ))
+}
+
+/// P1-4: Compute the per-close fallback notional so two-step manual close retries
+/// never double-count the paired position notional (step 1 saves `0.5x`, step 2
+/// contributes `0.5x`, summing to `1.0x`).
+fn manual_close_leg_notional(
+    closed_legs: usize,
+    notional_usd: f64,
+    has_prior_tranche: bool,
+) -> f64 {
+    if closed_legs == 2 || (closed_legs == 1 && has_prior_tranche) {
+        notional_usd * 0.5
+    } else {
+        notional_usd
+    }
+}
 
 /// One deterministic round over all enabled strategy instances (used by tests).
 #[cfg(test)]
@@ -2643,6 +2722,100 @@ mod cache_tests {
 
         clear_strategy_control_epoch(&id);
         let _ = remove_strategy_round_lock(&id);
+    }
+
+    #[test]
+    fn resolve_native_leg_symbol_fail_closed_blocks_bare_fallback() {
+        use crate::bus::EventBus;
+        use crate::core::market::Instrument;
+        use crate::data_engine::DataEngine;
+        use crate::market::catalog::MarketCatalog;
+        use crate::portable::PortablePaths;
+        use std::sync::Arc;
+
+        let root = std::env::temp_dir().join(format!(
+            "deun_rt_sym_test_{}",
+            uuid::Uuid::new_v4()
+        ));
+        let data_dir = root.join("data");
+        let paths = PortablePaths {
+            db_path: data_dir.join("deun.db"),
+            log_dir: data_dir.join("logs"),
+            vault_key_path: data_dir.join("vault.key"),
+            vault_enc_path: data_dir.join("vault.enc"),
+            root: root.clone(),
+            data_dir,
+        };
+        let engine = Arc::new(DataEngine::open(paths).expect("open temp db"));
+        let empty_catalog = MarketCatalog::with_db(EventBus::new(16), Arc::clone(&engine));
+
+        // Empty catalog with missing leg_*_symbol -> MUST fail closed (Err), never return bare "BTC".
+        let err = resolve_native_leg_symbol_fail_closed(
+            &empty_catalog,
+            "venue-x",
+            None,
+            "",
+            Some("BTC"),
+            "A 腿",
+        );
+        assert!(err.is_err(), "unresolvable symbol must fail closed");
+
+        // Persisted native symbol always wins.
+        let persisted = resolve_native_leg_symbol_fail_closed(
+            &empty_catalog,
+            "venue-x",
+            Some("BTC-USD"),
+            "",
+            Some("BTC"),
+            "A 腿",
+        )
+        .expect("persisted native symbol");
+        assert_eq!(persisted, "BTC-USD");
+
+        // Unique catalog match resolves to venue-native symbol.
+        engine
+            .replace_instruments(
+                "venue-x",
+                &[Instrument {
+                    exchange_id: "venue-x".into(),
+                    symbol: "BTC-USD".into(),
+                    tick_size: Some(0.1),
+                    step_size: Some(0.001),
+                    min_notional: Some(10.0),
+                    max_leverage: Some(20.0),
+                    maintenance_margin_fraction: None,
+                    funding_interval_h: Some(1.0),
+                    settlement_currency: "USD".into(),
+                    market_id: None,
+                    status: "trading".into(),
+                    updated_at: 1_000,
+                }],
+            )
+            .expect("seed venue-x instrument");
+        let catalog = MarketCatalog::with_db(EventBus::new(16), engine);
+        let resolved = resolve_native_leg_symbol_fail_closed(
+            &catalog,
+            "venue-x",
+            None,
+            "",
+            Some("BTC"),
+            "A 腿",
+        )
+        .expect("unique catalog native symbol");
+        assert_eq!(resolved, "BTC-USD");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn manual_close_leg_notional_prevents_two_step_double_count() {
+        // Both legs closed together: 1000 + 1000 = 2000 -> 1000.0.
+        assert!((manual_close_leg_notional(2, 2_000.0, false) - 1_000.0).abs() < 1e-9);
+        // Single leg closed with no prior tranche (e.g. one-sided residual): stays 1000.0.
+        assert!((manual_close_leg_notional(1, 1_000.0, false) - 1_000.0).abs() < 1e-9);
+        // Two-step retry: step 1 saved 0.5 * 1000 = 500, step 2 returns 0.5 * 1000 = 500 -> sum = 1000.0.
+        let step1_saved = 1_000.0 * 0.5;
+        let step2_fallback = manual_close_leg_notional(1, 1_000.0, true);
+        assert!((step1_saved + step2_fallback - 1_000.0).abs() < 1e-9);
     }
 }
 

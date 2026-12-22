@@ -114,6 +114,7 @@ export const PHASE_LABELS: Record<string, string> = {
   paused: "暂停保护",
   recording: "录制中",
   monitoring: "监控中",
+  disabled: "已停用",
   idle: "空闲",
 };
 

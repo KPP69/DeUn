@@ -23,6 +23,9 @@ pub fn to_decimal(v: f64) -> Decimal {
 
 /// True when `qty` is effectively flat (smaller than half a step or `1e-12`).
 pub fn is_flat(qty: f64, step: f64) -> bool {
+    if !qty.is_finite() || !step.is_finite() {
+        return false;
+    }
     qty.abs() < (step * 0.5).max(1e-12)
 }
 
@@ -261,13 +264,14 @@ mod tests {
             assert!(!is_flat(1.000001e-12, small_step), "step={small_step}");
         }
 
-        // Non-finite qty/step behavior.
+        // Non-finite qty/step behavior (fail-closed: never treat abnormal step or qty as flat).
         assert!(!is_flat(f64::NAN, 0.01));
         assert!(!is_flat(f64::INFINITY, 0.01));
         assert!(!is_flat(f64::NEG_INFINITY, 0.01));
-        assert!(is_flat(0.0, f64::NAN));
+        assert!(!is_flat(0.0, f64::NAN));
         assert!(!is_flat(1e-12, f64::NAN));
-        assert!(is_flat(1.0, f64::INFINITY));
+        assert!(!is_flat(1.0, f64::INFINITY));
+        assert!(!is_flat(0.0, f64::NEG_INFINITY));
     }
 
     #[test]

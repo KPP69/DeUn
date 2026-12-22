@@ -651,6 +651,20 @@ pub(crate) fn resolve_auto(
         let holding_a = !super::signal::is_flat_pos(net_qty(&live_a, &inst.leg_a.symbol), step_a);
         let holding_b = !super::signal::is_flat_pos(net_qty(&live_b, &inst.leg_b.symbol), step_b);
         if holding_a || holding_b {
+            if !inst.record_only {
+                let lease_sym = inst
+                    .active_symbol
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(&inst.leg_a.symbol);
+                deps.pair_leases.hydrate_if_vacant(
+                    &inst.leg_a.account_id,
+                    &inst.leg_b.account_id,
+                    &inst.id,
+                    &inst.kind,
+                    lease_sym,
+                );
+            }
             let mut locked = inst.clone();
             let auto_lev = runtime::auto_leverage_for_pair(deps, &locked);
             locked.params.leverage_a = auto_lev;
@@ -1715,6 +1729,71 @@ mod tests {
             .expect("strategy exists");
         assert_eq!(saved_after_win.active_symbol.as_deref(), Some("BTC"));
         drop(resolved);
+    }
+
+    #[test]
+    fn auto_lock_holding_hydrates_vacant_pair_lease() {
+        let now = crate::core::util::now_ms();
+        let mut inp = crate::strategy::testkit::input();
+        inp.mode = "auto".to_string();
+        let env = crate::strategy::testkit::pair_env(now, inp);
+        let mut inst = env.instance.clone();
+        inst.active_symbol = Some("BTC".to_string());
+        inst.leg_a.symbol = "BTC".to_string();
+        inst.leg_b.symbol = "io:BTC".to_string();
+        inst.record_only = false;
+        let open_pos = |sym: &str, side: &str| crate::core::types::LivePosition {
+            symbol: sym.to_string(),
+            side: side.to_string(),
+            qty: 0.05,
+            entry_price: 90_000.0,
+            mark_price: 90_000.0,
+            unrealized_pnl: 0.0,
+            liquidation_price: None,
+            margin_used: None,
+            is_isolated: None,
+            leverage: None,
+            cum_funding_usd: None,
+        };
+        {
+            let map = env.exec.sync.live_map();
+            let mut m = map.write().unwrap_or_else(|e| e.into_inner());
+            m.insert(
+                "acc-a".to_string(),
+                crate::strategy::testkit::live_account(
+                    "acc-a",
+                    "hyperliquid",
+                    vec![open_pos("BTC", "long")],
+                    now,
+                ),
+            );
+            m.insert(
+                "acc-b".to_string(),
+                crate::strategy::testkit::live_account(
+                    "acc-b",
+                    "entropy",
+                    vec![open_pos("io:BTC", "short")],
+                    now,
+                ),
+            );
+        }
+        let deps = RunnerDeps::new(
+            env.exec.clone(),
+            std::sync::Arc::clone(&env.db),
+            Default::default(),
+        );
+        // Simulate post-restart vacant lease manager.
+        assert!(deps
+            .pair_leases
+            .get(&inst.leg_a.account_id, &inst.leg_b.account_id)
+            .is_none());
+        let resolved = resolve_auto(&deps, &inst, now).expect("holding auto-lock resolves");
+        assert_eq!(resolved.inst.active_symbol.as_deref(), Some("BTC"));
+        let owner = deps
+            .pair_leases
+            .get(&inst.leg_a.account_id, &inst.leg_b.account_id)
+            .expect("auto-lock holding must hydrate vacant pair lease");
+        assert_eq!(owner.owner_strategy_id, inst.id);
     }
 
     #[test]

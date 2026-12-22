@@ -160,6 +160,7 @@ export default function AccountModal({ open, editing, onClose }: Props) {
     f.kind === "password" ? (secretValues[f.key] ?? "") : (values[f.key] ?? "");
 
   function close() {
+    if (submittingRef.current) return;
     setSecretValues({});
     setFieldErrors({});
     setFormError(null);
@@ -286,7 +287,6 @@ export default function AccountModal({ open, editing, onClose }: Props) {
               <Input
                 type="number"
                 step="any"
-                min="0"
                 max="10"
                 suffix="%"
                 value={makerFeePct}

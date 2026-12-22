@@ -103,20 +103,21 @@ function TierMatrix({
   minUpper?: number;
   minLower?: number;
 }) {
+  const safeNum = (v: number | null | undefined) => (v != null && Number.isFinite(v) ? v : 0);
   const maxVal = Math.max(
     1,
-    ...tiers.map((t) => Math.max(t.sellPerDay ?? 0, t.buyPerDay ?? 0)),
+    ...tiers.map((t) => Math.max(safeNum(t.sellPerDay), safeNum(t.buyPerDay))),
   );
   return (
     <div className="grid grid-cols-4 sm:grid-cols-6 lg:grid-cols-11 gap-1.5">
       {tiers.map((t, idx) => {
-        const s = Math.round(t.sellPerDay ?? 0);
-        const b = Math.round(t.buyPerDay ?? 0);
+        const s = Math.round(safeNum(t.sellPerDay));
+        const b = Math.round(safeNum(t.buyPerDay));
         const isGate =
           (minUpper != null && Math.abs(t.bandwidth - minUpper) < 1e-6) ||
           (minLower != null && Math.abs(t.bandwidth - minLower) < 1e-6);
-        const sPct = Math.min(100, (s / maxVal) * 100);
-        const bPct = Math.min(100, (b / maxVal) * 100);
+        const sPct = Math.min(100, Math.max(0, (s / maxVal) * 100));
+        const bPct = Math.min(100, Math.max(0, (b / maxVal) * 100));
         const bw = fmtNum1(t.bandwidth);
         return (
           <div
@@ -355,16 +356,22 @@ function AutoPoolView({
                         </td>
                         <td className={`py-2.5 px-3 num font-semibold ${primaryCls}`}>{fmtNum1(r.rtRoomBps)}</td>
                         <td className="py-2.5 px-3 num">
-                          <span className="text-ds-down">{Math.round(r.sellMinPerDay)}</span>
+                          <span className="text-ds-down">
+                            {Number.isFinite(r.sellMinPerDay) ? Math.round(r.sellMinPerDay) : "—"}
+                          </span>
                           <span className="text-ds-text-3"> / </span>
-                          <span className="text-ds-up">{Math.round(r.buyMinPerDay)}</span>
+                          <span className="text-ds-up">
+                            {Number.isFinite(r.buyMinPerDay) ? Math.round(r.buyMinPerDay) : "—"}
+                          </span>
                         </td>
                         <td className="py-2.5 px-3">
                           <div className="flex items-center gap-2">
                             <div className="flex-1 h-1.5 rounded-full overflow-hidden bg-ds-bg-2">
                               <div
                                 className={`h-full rounded-full ${barCls}`}
-                                style={{ width: `${Math.min(100, Math.max(0, r.totalScore))}%` }}
+                                style={{
+                                  width: `${Number.isFinite(r.totalScore) ? Math.min(100, Math.max(0, r.totalScore)) : 0}%`,
+                                }}
                               />
                             </div>
                             <span className={`num w-8 font-medium ${primaryCls}`}>

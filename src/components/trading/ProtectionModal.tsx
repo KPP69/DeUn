@@ -346,8 +346,9 @@ export default function ProtectionModal({
           }
         }
         for (const o of replaceable) {
+          const inferred = tpslLabel(o, target);
           const allowCancel =
-            o.tpsl === "tp" ? legOk.tp : o.tpsl === "sl" ? legOk.sl : legOk.tp && legOk.sl;
+            inferred === "tp" ? legOk.tp : inferred === "sl" ? legOk.sl : legOk.tp && legOk.sl;
           if (!allowCancel) continue;
           try {
             const res = await api.cancelOrder(accountId, o.orderId || o.clientOrderId, symbol);

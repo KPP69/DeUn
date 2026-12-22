@@ -622,8 +622,42 @@ impl LighterAdapter {
                 }
             }
         }
+        let mut applied_candidates: Vec<TradeInfo> = Vec::new();
         for (cloid, vec) in by_cloid {
+            applied_candidates.extend(vec.iter().cloned());
             self.orders.append_fills(&cloid, vec);
+        }
+        let now = std::time::Instant::now();
+        let mut any_applied = false;
+        let mut latest_live = None;
+        for f in &applied_candidates {
+            let trade_key = if !f.trade_id.is_empty() {
+                f.trade_id.clone()
+            } else {
+                format!("{}:{}", f.timestamp, f.quantity.to_bits())
+            };
+            let delta = self.orders.note_applied_trade_fill(
+                &self.account_id,
+                &f.order_id,
+                &trade_key,
+                f.quantity,
+            );
+            if delta > 1e-12 && self.orders.fill_fresh(&self.account_id, now) {
+                any_applied = true;
+                if let Some(sync) = self.sync.as_deref() {
+                    if let Some(live) =
+                        sync.apply_fill(&self.account_id, &f.symbol, &f.side, delta, f.price)
+                    {
+                        latest_live = Some(live);
+                    }
+                }
+            }
+        }
+        if any_applied {
+            self.reconcile.note_fill(&self.account_id);
+        }
+        if let Some(live) = latest_live {
+            self.publish_ws_recovered_live(live);
         }
     }
 
