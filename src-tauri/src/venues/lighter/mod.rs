@@ -1,4 +1,4 @@
-//! Lighter / RH Lighter venue (PR-1.3 commit 1): one implementation,
+//! Lighter / RH Lighter venue: one implementation,
 //! two registry entries — mainnet (chain 304, USDC) and Robinhood
 //! Chain (chain 466324, USDG) differ only by the `LighterNetwork`
 //! parameter, never by a branch on the exchange id.
@@ -16,7 +16,7 @@
 //!   Goldilocks Poseidon2 signing + REST `sendTx` submit, order reads
 //!   (`accountActiveOrders` / `accountOrders` /
 //!   `accountInactiveOrders`, auth-token required) and fills
-//!   (`/api/v1/trades`). `supports_trading()` is true (enabled by
+//!   (`/api/v1/trades`). `capabilities().trading` is true (enabled by
 //!   user order 2026-11-28); no real-machine minimal order has
 //!   passed yet.
 
@@ -28,20 +28,17 @@ pub mod sign;
 pub mod stream;
 pub mod tx;
 
-use std::collections::HashMap;
-use std::sync::atomic::AtomicBool;
-use std::sync::{Arc, Mutex, RwLock};
-use std::time::Duration;
+use std::collections::{HashMap, VecDeque};
+use std::ops::Deref;
+use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 
 use self::order::MarketPrecision;
 use self::sign::LighterSigner;
-use crate::bus::EventBus;
 use crate::core::market::MarketInfo;
-use crate::core::types::{AccountLive, LivePosition};
-use crate::reconcile::ReconcileState;
-use crate::store::orders::OrderStore;
+use crate::core::types::LivePosition;
+use crate::venues::common::VenueBase;
 use crate::venues::ExchangeAdapter;
 use crate::venues::{
     CredentialField, CredentialKind, Venue, VenueCapabilities, VenueCtx,
@@ -85,6 +82,42 @@ impl LighterNetwork {
     }
 }
 
+pub(crate) const CLIENT_INDEX_MAP_CAP: usize = 512;
+
+/// Bounded FIFO map of Lighter 48-bit `client_order_index -> DeUn cloid`
+/// so oldest entries evict deterministically once the cap (512) is reached.
+#[derive(Default)]
+pub(crate) struct ClientIndexMap {
+    map: HashMap<i64, String>,
+    order: VecDeque<i64>,
+}
+
+impl ClientIndexMap {
+    pub(crate) fn insert(&mut self, key: i64, value: String) {
+        if let Some(existing) = self.map.get_mut(&key) {
+            *existing = value;
+            return;
+        }
+        while self.map.len() >= CLIENT_INDEX_MAP_CAP {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            self.map.remove(&oldest);
+        }
+        self.map.insert(key, value);
+        self.order.push_back(key);
+    }
+
+    pub(crate) fn get(&self, key: &i64) -> Option<&String> {
+        self.map.get(key)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.map.len()
+    }
+}
+
 /// Last REST snapshot, published as `AccountLive`.
 #[derive(Clone, Default)]
 struct Snapshot {
@@ -97,17 +130,13 @@ struct Snapshot {
 }
 
 pub struct LighterAdapter {
-    id: String,
+    pub(crate) base: VenueBase,
     network: LighterNetwork,
     account_index: u64,
     /// The API key index, for the nonce URL and the signer.
     api_key_index: i32,
     /// Pure Rust ECgFp5 Schnorr + Goldilocks Poseidon2 signer.
     signer: Arc<LighterSigner>,
-    account_id: String,
-    bus: EventBus,
-    live: Arc<RwLock<HashMap<String, AccountLive>>>,
-    running: Arc<AtomicBool>,
     /// market_id -> symbol fallback cache (used only if global catalog has not loaded yet).
     symbols: Mutex<HashMap<u64, String>>,
     /// Global market catalog (primary `market_id -> symbol` lookup to avoid redundant `/orderBooks`).
@@ -118,95 +147,61 @@ pub struct LighterAdapter {
     /// Flash-0 position stickiness: require 2 consecutive empty REST snapshots
     /// before clearing a previously non-zero position list.
     empty_pos_streak: Mutex<u8>,
-    rest_ok: AtomicBool,
-    last_error: Mutex<Option<String>>,
-    last_rest_rtt: Mutex<Option<Duration>>,
-    /// Post-fill reconciliation grace (spec §3): polls skip their write
-    /// while the account is inside the window.
-    reconcile: Arc<ReconcileState>,
-    /// Woken by `wake_sync` for an immediate out-of-cycle poll.
-    wake: Arc<tokio::sync::Notify>,
-    /// The order store (cloid -> order id resolution for cancel
-    /// and query paths, same as Arcus).
-    orders: Arc<OrderStore>,
-    /// Cool-down after a 429/5xx: order calls fail fast until it
-    /// expires (same as Arcus).
-    cool_down: crate::venues::common::CoolDown,
     /// Per-symbol order precision, from /api/v1/orderBookDetails
-    /// (session cache; decimals are static).
-    precision: Mutex<HashMap<String, Arc<MarketPrecision>>>,
+    /// (session cache; decimals are static; prewarmed asynchronously on connect).
+    pub(crate) precision: Arc<Mutex<HashMap<String, Arc<MarketPrecision>>>>,
     /// Serializes `nextNonce` + sign + `sendTx` per adapter so concurrent
     /// place/cancel calls never collide on the same nonce.
     pub(crate) write_lock: tokio::sync::Mutex<()>,
     /// Bounded cache of `cloid -> tx_hash` returned by `sendTx` so
     /// `/api/v1/tx` can confirm sequencer execution or rejection.
     pub(crate) tx_hashes: Mutex<std::collections::VecDeque<(String, String)>>,
-    /// Private account WS health state (30s degraded, 50s disconnect with 20s Ping).
-    pub(crate) ws_state: Mutex<crate::venues::common::AccountWsState>,
+    /// Bounded map of Lighter 48-bit `client_order_index -> DeUn cloid` (capped at 512)
+    /// so private WS `account_all_orders` frames correlate back to tracked orders at 0ms.
+    pub(crate) client_index_to_cloid: Mutex<ClientIndexMap>,
     /// Outbound WS RPC hub for `jsonapi/sendtx`.
     pub(crate) ws_rpc: crate::venues::common::WsRpcHub,
     /// Monotonic RPC request id counter.
     pub(crate) ws_rpc_seq: std::sync::atomic::AtomicU64,
-    /// Last REST poll timestamp (for 20s healthy reconciliation cadence).
-    pub(crate) last_poll: Mutex<Option<std::time::Instant>>,
-    /// Shutdown signal for ws_loop + rest_loop.
-    pub(crate) stop: Arc<tokio::sync::Notify>,
+}
+
+impl Deref for LighterAdapter {
+    type Target = VenueBase;
+
+    fn deref(&self) -> &Self::Target {
+        &self.base
+    }
 }
 
 impl LighterAdapter {
-    #[allow(clippy::too_many_arguments)]
     pub fn new(
-        id: &str,
+        base: VenueBase,
         network: LighterNetwork,
         account_index: u64,
         api_key_index: i32,
         signer: Arc<LighterSigner>,
-        account_id: String,
-        bus: EventBus,
-        live: Arc<RwLock<HashMap<String, AccountLive>>>,
-        orders: Arc<OrderStore>,
-        reconcile: Arc<ReconcileState>,
     ) -> Self {
         Self {
-            id: id.to_string(),
+            base: base.with_ws_thresholds(
+                account_ws::LIGHTER_DEGRADED_AFTER,
+                account_ws::LIGHTER_SILENCE_DISCONNECT,
+            ),
             network,
             account_index,
             api_key_index,
             signer,
-            account_id,
-            bus,
-            live,
-            running: Arc::new(AtomicBool::new(false)),
             symbols: Mutex::new(HashMap::new()),
             catalog: None,
             sync: None,
             snapshot: Mutex::new(Snapshot::default()),
             empty_pos_streak: Mutex::new(0),
-            rest_ok: AtomicBool::new(false),
-            last_error: Mutex::new(None),
-            last_rest_rtt: Mutex::new(None),
-            reconcile,
-            wake: Arc::new(tokio::sync::Notify::new()),
-            orders,
-            cool_down: crate::venues::common::CoolDown::new(),
-            precision: Mutex::new(HashMap::new()),
+            precision: Arc::new(Mutex::new(HashMap::new())),
             write_lock: tokio::sync::Mutex::new(()),
             tx_hashes: Mutex::new(std::collections::VecDeque::new()),
-            ws_state: Mutex::new(crate::venues::common::AccountWsState::new(
-                account_ws::LIGHTER_DEGRADED_AFTER,
-                account_ws::LIGHTER_SILENCE_DISCONNECT,
-            )),
+            client_index_to_cloid: Mutex::new(ClientIndexMap::default()),
             ws_rpc: crate::venues::common::WsRpcHub::new(),
             ws_rpc_seq: std::sync::atomic::AtomicU64::new(1),
-            last_poll: Mutex::new(None),
-            stop: Arc::new(tokio::sync::Notify::new()),
         }
-    }
-
-    /// Attach the shared global market catalog so `symbol_for` reads it first
-    /// without firing a redundant `/api/v1/orderBooks` request on connect.
-    pub(crate) fn http(&self) -> reqwest::Client {
-        crate::net::shared_http_client()
     }
 
     pub fn with_catalog(mut self, catalog: Arc<crate::market::catalog::MarketCatalog>) -> Self {
@@ -331,6 +326,12 @@ impl Venue for LighterVenue {
             set_leverage: true,
             ws_trading: true,
             isolated_margin_only: false,
+            post_only_orders: true,
+            atomic_tpsl_pair: false,
+            native_liquidation_price: true,
+            server_time_endpoint: false,
+            market_trigger_slippage_bps: 500,
+            max_position_tpsl_groups: 0,
         }
     }
 
@@ -417,20 +418,19 @@ impl Venue for LighterVenue {
         )?);
         Ok(Arc::new(
             LighterAdapter::new(
-                self.id,
+                VenueBase::from_ctx(self.id, ctx),
                 self.network,
                 index,
                 api_key_index,
                 signer,
-                ctx.account_id.clone(),
-                ctx.bus.clone(),
-                ctx.live.clone(),
-                ctx.orders.clone(),
-                ctx.reconcile.clone(),
             )
             .with_catalog(ctx.catalog.clone())
             .with_sync(ctx.sync.clone()),
         ))
+    }
+
+    async fn fetch_server_time_ms(&self, http: &reqwest::Client) -> Result<i64, String> {
+        crate::venues::common::fetch_http_date_ms(http, self.network.rest_base()).await
     }
 
     async fn catalog(&self, http: &reqwest::Client) -> Result<Vec<MarketInfo>, String> {

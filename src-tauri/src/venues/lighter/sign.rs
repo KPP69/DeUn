@@ -32,11 +32,11 @@ use super::tx::{
 };
 
 /// Separates hedged Schnorr nonces from any other hash of the key.
-const NONCE_DOMAIN: &[u8] = b"desss/lighter/schnorr-nonce/v1";
+const NONCE_DOMAIN: &[u8] = b"deun/lighter/schnorr-nonce/v1";
 /// Separates per-signer startup seed derivation.
-const SEED_DOMAIN: &[u8] = b"desss/lighter/signer-seed/v1";
+const SEED_DOMAIN: &[u8] = b"deun/lighter/signer-seed/v1";
 /// Separates nonce fingerprints stored for repeat detection.
-const FINGERPRINT_DOMAIN: &[u8] = b"desss/lighter/nonce-fingerprint/v1";
+const FINGERPRINT_DOMAIN: &[u8] = b"deun/lighter/nonce-fingerprint/v1";
 /// ECgFp5 group order `n`, big-endian hex.
 const ORDER_HEX: &str =
     "7ffffffd800000077ffffff1000000167fffffe6cfb80639e8885c39d724a09ce80fd996948bffe1";
@@ -329,12 +329,19 @@ pub fn cloid_to_client_order_index(cloid: &str) -> Option<i64> {
 }
 
 /// 10^`decimals` as a Decimal (rust_decimal has no `powi`).
-fn scale_10(decimals: u32) -> rust_decimal::Decimal {
+/// Rejects `decimals > 28` and overflow instead of panicking.
+fn scale_10(decimals: u32) -> Result<rust_decimal::Decimal, String> {
+    if decimals > 28 {
+        return Err(format!("精度位数 {decimals} 超出 Decimal 支持范围 (0..=28)"));
+    }
+    let ten = rust_decimal::Decimal::from(10i64);
     let mut s = rust_decimal::Decimal::ONE;
     for _ in 0..decimals {
-        s *= rust_decimal::Decimal::from(10i64);
+        s = s
+            .checked_mul(ten)
+            .ok_or_else(|| format!("精度缩放 10^{decimals} 超出范围"))?;
     }
-    s
+    Ok(s)
 }
 
 /// Exact conversion quantity → integer base amount
@@ -342,8 +349,14 @@ fn scale_10(decimals: u32) -> rust_decimal::Decimal {
 /// an exact multiple of the step, and values outside i64.
 pub fn to_base_amount(quantity: f64, size_decimals: u32) -> Result<i64, String> {
     use rust_decimal::prelude::ToPrimitive;
+    if !quantity.is_finite() || quantity < 0.0 {
+        return Err("数量必须为非负有限数值".to_string());
+    }
     let q = crate::core::precision::to_decimal(quantity);
-    let v = q * scale_10(size_decimals);
+    let scale = scale_10(size_decimals)?;
+    let v = q
+        .checked_mul(scale)
+        .ok_or_else(|| format!("数量 {quantity} 超出范围"))?;
     if v.fract() != rust_decimal::Decimal::ZERO {
         return Err(format!(
             "数量 {quantity} 不是最小步长 10^-{size_decimals} 的倍数"
@@ -362,7 +375,10 @@ pub fn to_price_int(price: f64, price_decimals: u32) -> Result<u32, String> {
         return Err("价格必须大于 0".to_string());
     }
     let p = crate::core::precision::to_decimal(price);
-    let v = p * scale_10(price_decimals);
+    let scale = scale_10(price_decimals)?;
+    let v = p
+        .checked_mul(scale)
+        .ok_or_else(|| format!("价格 {price} 超出范围"))?;
     if v.fract() != rust_decimal::Decimal::ZERO {
         return Err(format!(
             "价格 {price} 不是最小 tick 10^-{price_decimals} 的倍数"
@@ -432,6 +448,22 @@ impl Drop for LighterSigner {
         self.secret.zeroize();
         self.seed.zeroize();
     }
+}
+
+/// Parameters for signing a Lighter create-order transaction.
+#[derive(Clone, Copy, Debug)]
+pub struct CreateOrderSignParams {
+    pub market_index: i64,
+    pub client_order_index: i64,
+    pub base_amount: i64,
+    pub price: u32,
+    pub is_ask: bool,
+    pub order_type: u8,
+    pub time_in_force: u8,
+    pub reduce_only: bool,
+    pub trigger_price: u32,
+    pub order_expiry: i64,
+    pub nonce: i64,
 }
 
 impl LighterSigner {
@@ -552,69 +584,31 @@ impl LighterSigner {
     }
 
     /// Sign one create-order tx (explicit nonce, offline).
-    #[allow(clippy::too_many_arguments)]
-    pub fn sign_create_order(
-        &self,
-        market_index: i64,
-        client_order_index: i64,
-        base_amount: i64,
-        price: u32,
-        is_ask: bool,
-        order_type: u8,
-        time_in_force: u8,
-        reduce_only: bool,
-        trigger_price: u32,
-        order_expiry: i64,
-        nonce: i64,
-    ) -> Result<SignedTx, String> {
+    pub fn sign_create_order(&self, mut params: CreateOrderSignParams) -> Result<SignedTx, String> {
         let now_ms = crate::core::util::now_ms();
         let expired_at_ms = now_ms + DEFAULT_TX_EXPIRE_MS;
-        let resolved_expiry = resolve_order_expiry(order_expiry, now_ms)?;
-        self.sign_create_order_at(
-            market_index,
-            client_order_index,
-            base_amount,
-            price,
-            is_ask,
-            order_type,
-            time_in_force,
-            reduce_only,
-            trigger_price,
-            resolved_expiry,
-            nonce,
-            expired_at_ms,
-        )
+        params.order_expiry = resolve_order_expiry(params.order_expiry, now_ms)?;
+        self.sign_create_order_at(params, expired_at_ms)
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn sign_create_order_at(
         &self,
-        market_index: i64,
-        client_order_index: i64,
-        base_amount: i64,
-        price: u32,
-        is_ask: bool,
-        order_type: u8,
-        time_in_force: u8,
-        reduce_only: bool,
-        trigger_price: u32,
-        resolved_order_expiry: i64,
-        nonce: i64,
+        params: CreateOrderSignParams,
         expired_at_ms: i64,
     ) -> Result<SignedTx, String> {
         let tx = Tx::CreateOrder {
-            market_index,
-            client_order_index,
-            base_amount,
-            price,
-            is_ask,
-            order_type,
-            time_in_force,
-            reduce_only,
-            trigger_price,
-            order_expiry: resolved_order_expiry,
+            market_index: params.market_index,
+            client_order_index: params.client_order_index,
+            base_amount: params.base_amount,
+            price: params.price,
+            is_ask: params.is_ask,
+            order_type: params.order_type,
+            time_in_force: params.time_in_force,
+            reduce_only: params.reduce_only,
+            trigger_price: params.trigger_price,
+            order_expiry: params.order_expiry,
         };
-        self.sign_tx(&tx, nonce, expired_at_ms)
+        self.sign_tx(&tx, params.nonce, expired_at_ms)
     }
 
     /// Sign one cancel-order tx (explicit nonce, offline).
@@ -693,39 +687,14 @@ impl LighterSigner {
         Ok(format!("{message}:{}", hex::encode(signature)))
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub async fn sign_create_order_async(
         self: &Arc<Self>,
-        market_index: i64,
-        client_order_index: i64,
-        base_amount: i64,
-        price: u32,
-        is_ask: bool,
-        order_type: u8,
-        time_in_force: u8,
-        reduce_only: bool,
-        trigger_price: u32,
-        order_expiry: i64,
-        nonce: i64,
+        params: CreateOrderSignParams,
     ) -> Result<SignedTx, String> {
         let signer = Arc::clone(self);
-        tokio::task::spawn_blocking(move || {
-            signer.sign_create_order(
-                market_index,
-                client_order_index,
-                base_amount,
-                price,
-                is_ask,
-                order_type,
-                time_in_force,
-                reduce_only,
-                trigger_price,
-                order_expiry,
-                nonce,
-            )
-        })
-        .await
-        .map_err(|e| format!("Lighter 签名任务异常：{e}"))?
+        tokio::task::spawn_blocking(move || signer.sign_create_order(params))
+            .await
+            .map_err(|e| format!("Lighter 签名任务异常：{e}"))?
     }
 
     pub async fn sign_cancel_order_async(
@@ -1013,19 +982,19 @@ mod tests {
         // 1. Order expiry == -1 expands to ~now + 28d - 60s (never -1 in JSON or hash).
         let before_ms = crate::core::util::now_ms();
         let signed_sl = signer
-            .sign_create_order(
-                1,
-                42,
-                500,
-                59_000,
-                true,
-                super::super::order::ORDER_TYPE_STOP_LOSS,
-                super::super::order::TIF_IOC,
-                true,
-                60_000,
-                super::super::order::ORDER_EXPIRY_GTT, // -1
-                100,
-            )
+            .sign_create_order(CreateOrderSignParams {
+                market_index: 1,
+                client_order_index: 42,
+                base_amount: 500,
+                price: 59_000,
+                is_ask: true,
+                order_type: super::super::order::ORDER_TYPE_STOP_LOSS,
+                time_in_force: super::super::order::TIF_IOC,
+                reduce_only: true,
+                trigger_price: 60_000,
+                order_expiry: super::super::order::ORDER_EXPIRY_GTT, // -1
+                nonce: 100,
+            })
             .unwrap();
         let after_ms = crate::core::util::now_ms();
         assert_eq!(signed_sl.tx_type, 14);
@@ -1051,19 +1020,19 @@ mod tests {
 
         // 2. Market + IOC with order_expiry == 0 stays 0; TP Limit with trigger_price > 0 & reduce_only.
         let signed_mkt = signer
-            .sign_create_order(
-                1,
-                43,
-                500,
-                61_000,
-                false,
-                super::super::order::ORDER_TYPE_MARKET,
-                super::super::order::TIF_IOC,
-                false,
-                0,
-                super::super::order::ORDER_EXPIRY_IOC,
-                101,
-            )
+            .sign_create_order(CreateOrderSignParams {
+                market_index: 1,
+                client_order_index: 43,
+                base_amount: 500,
+                price: 61_000,
+                is_ask: false,
+                order_type: super::super::order::ORDER_TYPE_MARKET,
+                time_in_force: super::super::order::TIF_IOC,
+                reduce_only: false,
+                trigger_price: 0,
+                order_expiry: super::super::order::ORDER_EXPIRY_IOC,
+                nonce: 101,
+            })
             .unwrap();
         let vm: Value = serde_json::from_str(&signed_mkt.tx_info).unwrap();
         assert_eq!(vm["Type"], 1);
@@ -1072,19 +1041,19 @@ mod tests {
         assert_eq!(vm["TriggerPrice"], 0);
 
         let signed_tp = signer
-            .sign_create_order(
-                1,
-                44,
-                500,
-                65_000,
-                true,
-                super::super::order::ORDER_TYPE_TAKE_PROFIT_LIMIT,
-                super::super::order::TIF_GTT,
-                true,
-                64_500,
-                super::super::order::ORDER_EXPIRY_GTT,
-                102,
-            )
+            .sign_create_order(CreateOrderSignParams {
+                market_index: 1,
+                client_order_index: 44,
+                base_amount: 500,
+                price: 65_000,
+                is_ask: true,
+                order_type: super::super::order::ORDER_TYPE_TAKE_PROFIT_LIMIT,
+                time_in_force: super::super::order::TIF_GTT,
+                reduce_only: true,
+                trigger_price: 64_500,
+                order_expiry: super::super::order::ORDER_EXPIRY_GTT,
+                nonce: 102,
+            })
             .unwrap();
         let vt: Value = serde_json::from_str(&signed_tp.tx_info).unwrap();
         assert_eq!(vt["Type"], 5);
@@ -1279,5 +1248,25 @@ mod tests {
             proptest::prop_assert_eq!(sc_pk, sec);
             proptest::prop_assert!(verify(&pk, &msg, &fast));
         }
+    }
+
+    #[test]
+    fn to_base_amount_rejects_non_finite_and_negative() {
+        assert!(to_base_amount(f64::NAN, 4).is_err());
+        assert!(to_base_amount(f64::INFINITY, 4).is_err());
+        assert!(to_base_amount(f64::NEG_INFINITY, 4).is_err());
+        assert!(to_base_amount(-0.5, 4).is_err());
+        assert_eq!(to_base_amount(0.0, 4).unwrap(), 0);
+        assert_eq!(to_base_amount(0.25, 4).unwrap(), 2500);
+    }
+
+    #[test]
+    fn scale_10_and_conversions_reject_decimals_gt_28_and_overflow() {
+        assert!(scale_10(29).is_err());
+        assert!(scale_10(u32::MAX).is_err());
+        assert!(to_base_amount(1.0, 29).is_err());
+        assert!(to_price_int(1.0, 29).is_err());
+        assert!(to_base_amount(1e20, 12).is_err());
+        assert!(to_price_int(1e20, 12).is_err());
     }
 }

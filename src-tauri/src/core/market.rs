@@ -1,9 +1,5 @@
-//! Market rows + shared catalog parse helpers (PR-1.3 commit 3).
-//! Moved from `adapters/market_catalog.rs`: the row types
-//! (`MarketInfo` / `Instrument` / `Quote`) and the JSON/number
-//! helpers every venue catalog shares. `MarketCatalog` itself
-//! (cache, freshness, refresh, search, enrich, persistence) stays
-//! in `adapters/market_catalog.rs`.
+//! Market rows (`MarketInfo` / `Instrument` / `Quote`) and shared
+//! JSON/number catalog parse helpers used across all venue catalogs.
 
 use serde::{Deserialize, Serialize};
 
@@ -30,6 +26,8 @@ pub struct MarketInfo {
     pub market_id: Option<u64>,
     pub settlement_currency: String,
     pub max_leverage: Option<f64>,
+    #[serde(default)]
+    pub maintenance_margin_fraction: Option<f64>,
     pub tick_size: Option<f64>,
     pub step_size: Option<f64>,
     pub min_notional: Option<f64>,
@@ -38,14 +36,16 @@ pub struct MarketInfo {
     pub mid_px: Option<f64>,
     pub mark_px: Option<f64>,
     pub index_px: Option<f64>,
+    /// Raw funding rate, always expressed per `funding_interval_hours`
+    /// (each venue parser normalizes any non-matching wire quote period, such as
+    /// Lighter's 8h-equivalent wire rate, into the settlement interval).
     pub funding_rate_raw: Option<f64>,
+    #[serde(default)]
+    pub next_funding_rate: Option<f64>,
     /// Funding settlement period in hours: 1 on HL/Entropy/Lighter/Arcus/Ondo Perps.
     /// `None` means the period could not be confirmed — then `funding_1h` and
-    /// `funding_apr` are `None` too.
-    /// Note the two Lighter numbers differ by design: the published `rate`
-    /// is an 8h-equivalent quote, so funding_1h = raw / 8, while the venue
-    /// settles hourly (interval 1h). Never derive funding_1h from this
-    /// field alone — each parser applies its venue's quote period.
+    /// `funding_apr` are `None` too. `funding_rate_raw` is always per
+    /// `funding_interval_hours`.
     pub funding_interval_hours: Option<f64>,
     /// Funding rate normalized to one hour (raw / interval).
     pub funding_1h: Option<f64>,
@@ -87,6 +87,7 @@ pub struct Instrument {
     pub step_size: Option<f64>,
     pub min_notional: Option<f64>,
     pub max_leverage: Option<f64>,
+    pub maintenance_margin_fraction: Option<f64>,
     pub funding_interval_h: Option<f64>,
     pub settlement_currency: String,
     pub market_id: Option<u64>,
@@ -107,6 +108,7 @@ pub struct Quote {
     pub ask_px: Option<f64>,
     pub mid_px: Option<f64>,
     pub funding_rate_raw: Option<f64>,
+    pub next_funding_rate: Option<f64>,
     pub funding_1h: Option<f64>,
     pub funding_apr: Option<f64>,
     pub next_funding_time: Option<i64>,
@@ -130,6 +132,7 @@ pub struct QuoteUpdate {
     pub mark_px: Option<f64>,
     pub index_px: Option<f64>,
     pub funding_rate_raw: Option<f64>,
+    pub next_funding_rate: Option<f64>,
     pub funding_1h: Option<f64>,
     pub funding_apr: Option<f64>,
     pub next_funding_time: Option<i64>,
@@ -151,6 +154,7 @@ impl MarketInfo {
                 step_size: self.step_size,
                 min_notional: self.min_notional,
                 max_leverage: self.max_leverage,
+                maintenance_margin_fraction: self.maintenance_margin_fraction,
                 funding_interval_h: self.funding_interval_hours,
                 settlement_currency: self.settlement_currency.clone(),
                 market_id: self.market_id,
@@ -165,6 +169,7 @@ impl MarketInfo {
                 ask_px: self.ask_px,
                 mid_px: self.mid_px,
                 funding_rate_raw: self.funding_rate_raw,
+                next_funding_rate: self.next_funding_rate,
                 funding_1h: self.funding_1h,
                 funding_apr: self.funding_apr,
                 next_funding_time: self.next_funding_time,
@@ -187,6 +192,7 @@ impl MarketInfo {
             market_id: ins.market_id,
             settlement_currency: ins.settlement_currency.clone(),
             max_leverage: ins.max_leverage,
+            maintenance_margin_fraction: ins.maintenance_margin_fraction,
             tick_size: ins.tick_size,
             step_size: ins.step_size,
             min_notional: ins.min_notional,
@@ -196,6 +202,7 @@ impl MarketInfo {
             mark_px: q.mark_px,
             index_px: q.index_px,
             funding_rate_raw: q.funding_rate_raw,
+            next_funding_rate: q.next_funding_rate,
             funding_interval_hours: ins.funding_interval_h,
             funding_1h: q.funding_1h,
             funding_apr: q.funding_apr,
@@ -217,6 +224,7 @@ impl MarketInfo {
             mark_px: self.mark_px,
             index_px: self.index_px,
             funding_rate_raw: self.funding_rate_raw,
+            next_funding_rate: self.next_funding_rate,
             funding_1h: self.funding_1h,
             funding_apr: self.funding_apr,
             next_funding_time: self.next_funding_time,
@@ -245,15 +253,12 @@ pub fn next_hour_utc_ms(now_ms: i64) -> i64 {
     (now_ms / 3_600_000 + 1) * 3_600_000
 }
 
-/// A JSON number-or-numeric-string as f64; missing / non-numeric reads as
-/// None (unlike `f64_from`, which defaults to 0.0 — wrong for optional
-/// market fields, where absence must stay absent).
+/// A JSON number-or-numeric-string as a finite `f64`; missing, non-numeric, or
+/// non-finite (`"NaN"`, `"Infinity"`, `"-Infinity"`) reads as `None` (unlike
+/// `f64_from`, which defaults to 0.0 — wrong for optional market fields, where
+/// absence must stay absent).
 pub(crate) fn opt_f64(v: &serde_json::Value) -> Option<f64> {
-    match v {
-        serde_json::Value::Number(n) => n.as_f64(),
-        serde_json::Value::String(s) => s.parse().ok(),
-        _ => None,
-    }
+    crate::core::util::parse_finite_f64(v)
 }
 
 fn opt_str(v: &serde_json::Value) -> Option<&str> {
@@ -355,6 +360,8 @@ mod tests {
             change_24h: Some(0.018),
             quote_at: Some(1_700_000_000_000),
             updated_at: 1_700_000_000_000,
+            maintenance_margin_fraction: None,
+            next_funding_rate: None,
         };
         let q = row.to_quote_update();
         assert_eq!(q.symbol, "BTC");
@@ -363,7 +370,7 @@ mod tests {
         assert_eq!(q.change_24h, Some(0.018));
     }
 
-    /// PR-0.3: the Instrument/Quote split is lossless — assembling the
+    /// The Instrument/Quote split is lossless — assembling the
     /// pair returns the original row, field for field, on both the
     /// plain and the `io:`-prefixed (Entropy) shapes.
     #[test]
@@ -397,9 +404,32 @@ mod tests {
                 change_24h: Some(0.0123),
                 quote_at: Some(1_700_000_000_000),
                 updated_at: 1_700_000_000_000,
+                maintenance_margin_fraction: None,
+                next_funding_rate: None,
             };
             let (ins, quote) = row.split();
             assert_eq!(MarketInfo::assemble(&ins, &quote), row);
         }
+    }
+
+    #[test]
+    fn opt_f64_rejects_nan_and_infinity_strings() {
+        for bad in [
+            serde_json::json!("NaN"),
+            serde_json::json!("nan"),
+            serde_json::json!("Infinity"),
+            serde_json::json!("-Infinity"),
+            serde_json::json!("inf"),
+            serde_json::json!("-inf"),
+            serde_json::json!(""),
+            serde_json::json!("   "),
+            serde_json::json!(null),
+            serde_json::json!(true),
+        ] {
+            assert_eq!(opt_f64(&bad), None, "expected None for {bad:?}");
+        }
+        assert_eq!(opt_f64(&serde_json::json!("  123.45  ")), Some(123.45));
+        assert_eq!(opt_f64(&serde_json::json!(42.5)), Some(42.5));
+        assert_eq!(opt_f64(&serde_json::json!("-0.0001")), Some(-0.0001));
     }
 }

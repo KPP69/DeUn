@@ -16,10 +16,14 @@ use crate::market::sync::SyncManager;
 use crate::store::orders::OrderStore;
 
 
+pub mod arbiter;
 pub mod guard;
+pub mod pairs;
 pub mod pool;
 pub mod rescue;
 pub mod round_tracker;
+pub mod funding;
+pub mod rotation;
 pub mod runtime;
 #[cfg(test)]
 mod sim_props;
@@ -52,8 +56,12 @@ fn default_order_slice_frac() -> f64 {
     0.5
 }
 
+fn default_persist_sec() -> f64 {
+    1.0
+}
+
 fn default_leg_slippage_bps() -> f64 {
-    20.0
+    15.0
 }
 
 fn default_hedge_slippage_bps() -> f64 {
@@ -90,15 +98,12 @@ pub struct SpreadParams {
     pub midline_bps: f64,
     pub upper_bps: f64,
     pub lower_bps: f64,
+    #[serde(default = "default_persist_sec")]
     pub persist_sec: f64,
     pub take_fraction: f64,
-    /// Legacy per-order notional cap (kept for migration only). The
-    /// live cap is derived: per-order notional = margin * leverage,
-    /// per-leg position cap = margin * leverage * pairs.
-    pub max_notional_usd: f64,
-    #[serde(default, alias = "feeABps")]
+    #[serde(default)]
     pub fee_bps_a: f64,
-    #[serde(default, alias = "feeBBps")]
+    #[serde(default)]
     pub fee_bps_b: f64,
 
     /// Margin allocated per leg, in USD.
@@ -110,9 +115,6 @@ pub struct SpreadParams {
     /// Leverage for leg B (>= 1 in manual mode; 0 = auto max in auto mode).
     #[serde(default)]
     pub leverage_b: f64,
-    /// Legacy compatibility field (kept on `SpreadParams` for backward compatibility with old DB configs).
-    #[serde(default)]
-    pub pairs: f64,
     /// Strategy 1 (`spread`) single-order opening/adding fraction of total position cap (`margin * eff_lev`), (0, 1], default 0.5.
     #[serde(default = "default_order_slice_frac")]
     pub order_slice_frac: f64,
@@ -126,7 +128,7 @@ pub struct SpreadParams {
     /// Utilization fraction above which inventory skew starts ramping (0..1).
     #[serde(default = "default_inventory_floor_frac")]
     pub inventory_floor_frac: f64,
-    /// IOC slippage protection (bps) for entry/close legs (0 falls back to 20.0).
+    /// IOC slippage protection (bps) for entry/close legs (0 falls back to 15.0).
     #[serde(default = "default_leg_slippage_bps")]
     pub leg_slippage_bps: f64,
     /// Starting slippage (bps) for orphan-leg rescue ladder.
@@ -153,6 +155,35 @@ pub struct SpreadParams {
     /// holding an existing position: blocks adding slices while keeping closes active.
     #[serde(skip)]
     pub close_only: bool,
+}
+
+impl Default for SpreadParams {
+    fn default() -> Self {
+        Self {
+            midline_bps: 0.0,
+            upper_bps: 0.0,
+            lower_bps: 0.0,
+            persist_sec: default_persist_sec(),
+            take_fraction: 0.0,
+            fee_bps_a: 0.0,
+            fee_bps_b: 0.0,
+            margin_per_leg_usd: 0.0,
+            leverage_a: 0.0,
+            leverage_b: 0.0,
+            order_slice_frac: default_order_slice_frac(),
+            max_consecutive_failures: default_max_failures(),
+            inventory_scale_bps: default_inventory_scale_bps(),
+            inventory_floor_frac: default_inventory_floor_frac(),
+            leg_slippage_bps: default_leg_slippage_bps(),
+            hedge_slippage_bps: default_hedge_slippage_bps(),
+            cooldown_sec: default_cooldown_sec(),
+            max_price_diff_bps: default_max_price_diff_bps(),
+            auto_pool_size: default_auto_pool_size(),
+            auto_min_upper_bps: default_auto_min_upper_bps(),
+            auto_min_lower_bps: default_auto_min_lower_bps(),
+            close_only: false,
+        }
+    }
 }
 
 impl SpreadParams {
@@ -245,6 +276,8 @@ impl SpreadParams {
 #[serde(rename_all = "camelCase")]
 pub struct StrategyInstance {
     pub id: String,
+    #[serde(default)]
+    pub pair_id: Option<String>,
     pub kind: String,
     /// `"manual"` (user picks legs) | `"auto"` (runner picks top ranked common symbol).
     #[serde(default = "default_mode")]
@@ -255,6 +288,8 @@ pub struct StrategyInstance {
     pub leg_a: LegRef,
     pub leg_b: LegRef,
     pub params: SpreadParams,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rotation_params: Option<rotation::RotationParams>,
     pub enabled: bool,
     /// Record-only (calibration): sample the books, never order.
     /// `#[serde(default)]` keeps old saved configs readable.
@@ -295,6 +330,8 @@ impl StrategyInstance {
 #[serde(rename_all = "camelCase")]
 pub struct SaveStrategyInput {
     pub id: Option<String>,
+    #[serde(default)]
+    pub pair_id: Option<String>,
     pub kind: String,
     #[serde(default = "default_mode")]
     pub mode: String,
@@ -319,6 +356,24 @@ pub struct SaveStrategyResult {
 /// Runtime stats for one instance (memory only, restart resets).
 /// `last_skip` is the last round-skip reason, kept so the runner logs
 /// a skip only when the reason changes; it is never sent to the frontend.
+/// Live telemetry for an active `费率对冲轮换` (`rotation`) strategy position,
+/// populated in-memory by the rotation runner (and hydrated from persisted
+/// `RotationState` on cold start / pause) so `交易 → 持仓` displays native
+/// funding/corridor metrics without extra network calls.
+#[derive(Clone, Debug, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RotationLiveSummary {
+    pub phase: String,
+    pub accrued_funding_usd: f64,
+    pub opened_at_ms: Option<i64>,
+    pub net_apr_pct: Option<f64>,
+    pub next_funding_time_ms: Option<i64>,
+    pub rate_a_1h_bps: Option<f64>,
+    pub rate_b_1h_bps: Option<f64>,
+    pub corridor_lower_px: Option<f64>,
+    pub corridor_upper_px: Option<f64>,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct StrategyStats {
     pub last_eval_ms: Option<i64>,
@@ -329,6 +384,8 @@ pub struct StrategyStats {
     pub status_note: Option<String>,
     /// Last timestamp (ms) when `[监控中]` heartbeat log was emitted (60s cadence).
     pub last_ready_log_ms: Option<i64>,
+    /// Live telemetry snapshot for `rotation` strategies while a position is open.
+    pub rotation_live: Option<RotationLiveSummary>,
 }
 
 pub type StrategyStatsMap = Arc<Mutex<HashMap<String, StrategyStats>>>;
@@ -340,12 +397,16 @@ pub type StrategyStatsMap = Arc<Mutex<HashMap<String, StrategyStats>>>;
 #[serde(rename_all = "camelCase")]
 pub struct StrategyView {
     pub id: String,
+    #[serde(default)]
+    pub pair_id: Option<String>,
     pub kind: String,
     pub mode: String,
     pub active_symbol: Option<String>,
     pub leg_a: LegRef,
     pub leg_b: LegRef,
     pub params: SpreadParams,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rotation_params: Option<rotation::RotationParams>,
     pub enabled: bool,
     pub record_only: bool,
     pub created_at: i64,
@@ -354,6 +415,8 @@ pub struct StrategyView {
     pub status_phase: String,
     pub status_note: Option<String>,
     pub orders_placed: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rotation_live: Option<RotationLiveSummary>,
 }
 
 const SETTINGS_KEY: &str = "strategies";
@@ -362,7 +425,7 @@ const SETTINGS_KEY: &str = "strategies";
 /// `settings(key="strategies")` JSON blob to prevent concurrent Lost Updates.
 static STRATEGY_CFG_LOCK: std::sync::OnceLock<Mutex<()>> = std::sync::OnceLock::new();
 
-fn strategy_cfg_lock() -> std::sync::MutexGuard<'static, ()> {
+pub(crate) fn strategy_cfg_lock() -> std::sync::MutexGuard<'static, ()> {
     STRATEGY_CFG_LOCK
         .get_or_init(|| Mutex::new(()))
         .lock()
@@ -396,11 +459,13 @@ pub fn reconcile_saved_leg_symbols(
             && !p.leg_a.symbol.is_empty()
             && !p.leg_b.symbol.is_empty()
         {
-            if leg_a.symbol.is_empty() || leg_b.symbol.is_empty() {
+            let both_empty = leg_a.symbol.is_empty() && leg_b.symbol.is_empty();
+            let both_match = leg_a.symbol == p.leg_a.symbol && leg_b.symbol == p.leg_b.symbol;
+            if both_empty || both_match {
                 leg_a.symbol = p.leg_a.symbol.clone();
                 leg_b.symbol = p.leg_b.symbol.clone();
+                return p.active_symbol.clone();
             }
-            return p.active_symbol.clone();
         }
     }
     leg_a.symbol.clear();
@@ -409,61 +474,21 @@ pub fn reconcile_saved_leg_symbols(
 }
 
 /// All persisted instances (empty when nothing was saved yet).
-/// One-time migration: configs saved before the margin model carry
-/// only `max_notional_usd`. Margin is back-derived as
-/// notional / leverage (leverage defaults to 1, so margin = notional),
-/// pairs = 1, close = 100%. The migrated list is persisted once so
-/// later loads see the new fields.
 pub fn load_strategies(db: &DataEngine) -> Result<Vec<StrategyInstance>, String> {
     let _guard = strategy_cfg_lock();
     load_strategies_unlocked(db)
 }
 
-fn load_strategies_unlocked(db: &DataEngine) -> Result<Vec<StrategyInstance>, String> {
+pub(crate) fn load_strategies_unlocked(db: &DataEngine) -> Result<Vec<StrategyInstance>, String> {
     match db.get_setting(SETTINGS_KEY)? {
         None => Ok(Vec::new()),
         Some(raw) => {
-            let mut list: Vec<StrategyInstance> =
-                serde_json::from_str(&raw).map_err(|e| format!("策略配置损坏，无法解析：{e}"))?;
-            let before_len = list.len();
-            list.retain(|s| s.kind == "spread");
-            let mut changed = list.len() != before_len;
-            for inst in &mut list {
-                let p = &mut inst.params;
-                let is_auto = inst.mode == "auto";
-                if p.margin_per_leg_usd == 0.0 && p.max_notional_usd > 0.0 {
-                    if p.leverage_a == 0.0 {
-                        p.leverage_a = 1.0;
-                    }
-                    if p.leverage_b == 0.0 {
-                        p.leverage_b = 1.0;
-                    }
-                    p.margin_per_leg_usd = p.max_notional_usd / p.leverage_a;
-                    changed = true;
-                }
-                if !is_auto && p.leverage_a == 0.0 {
-                    p.leverage_a = 1.0;
-                    changed = true;
-                }
-                if !is_auto && p.leverage_b == 0.0 {
-                    p.leverage_b = 1.0;
-                    changed = true;
-                }
-                if p.pairs == 0.0 {
-                    p.pairs = 1.0;
-                    changed = true;
-                }
-
-            }
-            if changed {
-                let _ = store_strategies(db, &list);
-            }
-            Ok(list)
+            serde_json::from_str(&raw).map_err(|e| format!("策略配置损坏，无法解析：{e}"))
         }
     }
 }
 
-fn store_strategies(db: &DataEngine, list: &[StrategyInstance]) -> Result<(), String> {
+pub(crate) fn store_strategies(db: &DataEngine, list: &[StrategyInstance]) -> Result<(), String> {
     let raw = serde_json::to_string(list).map_err(|e| format!("策略配置序列化失败：{e}"))?;
     db.set_setting(SETTINGS_KEY, &raw)
 }
@@ -475,13 +500,11 @@ fn validate_params(p: &SpreadParams, kind: &str, mode: &str) -> Result<(), Strin
         (p.lower_bps, "下轨"),
         (p.persist_sec, "持续秒数"),
         (p.take_fraction, "吃深度比例"),
-        (p.max_notional_usd, "最大名义额"),
         (p.fee_bps_a, "A 腿费率"),
         (p.fee_bps_b, "B 腿费率"),
         (p.margin_per_leg_usd, "每腿保证金"),
         (p.leverage_a, "A 腿杠杆"),
         (p.leverage_b, "B 腿杠杆"),
-        (p.pairs, "配对"),
         (p.order_slice_frac, "单笔比例"),
         (p.inventory_scale_bps, "加仓步进"),
         (p.inventory_floor_frac, "偏移起点"),
@@ -511,17 +534,16 @@ fn validate_params(p: &SpreadParams, kind: &str, mode: &str) -> Result<(), Strin
     if !(p.take_fraction > 0.0 && p.take_fraction <= 1.0) {
         return Err("吃深度比例必须大于 0 且不超过 1".to_string());
     }
-    // max_notional_usd is legacy (migration source only); the live
-    // cap is margin * leverage, so it is no longer required > 0.
     if p.fee_bps_a < 0.0 || p.fee_bps_b < 0.0 {
         return Err("费率不能小于 0".to_string());
     }
     if p.margin_per_leg_usd <= 0.0 {
         return Err("每腿保证金必须大于 0".to_string());
     }
-    // N31: Auto mode always normalizes leverage to 0 (min of both venues' max leverage).
-    if mode != "auto" && (p.leverage_a < 1.0 || p.leverage_b < 1.0) {
-        return Err("杠杆必须大于等于 1".to_string());
+    // N31 + Manual auto-max: 0/0 means auto bilateral max leverage `min(levA_max, levB_max)`.
+    let both_auto_max = p.leverage_a == 0.0 && p.leverage_b == 0.0;
+    if mode != "auto" && !both_auto_max && (p.leverage_a < 1.0 || p.leverage_b < 1.0) {
+        return Err("杠杆必须大于等于 1（或双腿为 0 自动双边最大杠杆）".to_string());
     }
     if kind == "spread" && !(p.order_slice_frac > 0.0 && p.order_slice_frac <= 1.0) {
         return Err("单笔比例必须大于 0 且不超过 1".to_string());
@@ -550,6 +572,39 @@ fn validate_params(p: &SpreadParams, kind: &str, mode: &str) -> Result<(), Strin
     Ok(())
 }
 
+pub(crate) fn validate_legs_public(
+    sync: &SyncManager,
+    db: &DataEngine,
+    a: &LegRef,
+    b: &LegRef,
+) -> Result<(), String> {
+    validate_legs(sync, db, a, b)
+}
+
+pub(crate) fn assign_strategy_pair_ids_locked(
+    db: &DataEngine,
+    updates: &[(String, String)],
+) -> Result<(), String> {
+    if updates.is_empty() {
+        return Ok(());
+    }
+    let mut list = load_strategies_unlocked(db)?;
+    let mut changed = false;
+    for (sid, pid) in updates {
+        if let Some(slot) = list.iter_mut().find(|s| &s.id == sid) {
+            if slot.pair_id.as_deref() != Some(pid.as_str()) {
+                slot.pair_id = Some(pid.clone());
+                changed = true;
+            }
+        }
+    }
+    if changed {
+        store_strategies(db, &list)?;
+        runtime::invalidate_strategy_cache(db);
+    }
+    Ok(())
+}
+
 fn validate_legs(
     sync: &SyncManager,
     db: &DataEngine,
@@ -566,7 +621,7 @@ fn validate_legs(
         else {
             return Err(format!("{name} 腿：未知交易所 {}", leg.exchange_id));
         };
-        if !venue.supports_trading() {
+        if !venue.capabilities().trading {
             return Err(format!("{name} 腿：{} 暂不支持下单", venue.display_name()));
         }
         let row = db
@@ -582,19 +637,36 @@ fn validate_legs(
     Ok(())
 }
 
-/// Enforce strict 1-account-1-strategy exclusivity (I4): each account may
-/// participate in at most one strategy across all modes (`manual` / `auto`)
-/// and enabled states.
+/// Enforce per-AB-pair account exclusivity:
+/// - Two different AB pairs may NOT share any account.
+/// - Inside the SAME canonical AB account pair, multiple sub-strategies CAN
+///   coexist (coordinated by the Pull-Based Pair Arbiter & Position Lease),
+///   with at most 1 sub-strategy per `kind`.
 pub fn check_strategy_account_conflict(
     existing: &[StrategyInstance],
     target: &StrategyInstance,
 ) -> Result<(), String> {
+    let target_pair_key = pairs::canonical_pair_key(&target.leg_a.account_id, &target.leg_b.account_id);
     let target_legs = [
         (&target.leg_a.account_id, "A 腿"),
         (&target.leg_b.account_id, "B 腿"),
     ];
     for other in existing {
         if other.id == target.id {
+            continue;
+        }
+        let other_pair_key = pairs::canonical_pair_key(&other.leg_a.account_id, &other.leg_b.account_id);
+        if !target.leg_a.account_id.is_empty()
+            && !target.leg_b.account_id.is_empty()
+            && target_pair_key == other_pair_key
+        {
+            if other.kind == target.kind {
+                return Err(format!(
+                    "账户冲突：同一 AB 腿策略组已存在相同类型的策略（{}）",
+                    other.display_tag()
+                ));
+            }
+            // Different strategy kind inside the same AB pair container is allowed.
             continue;
         }
         let other_accounts = [&other.leg_a.account_id, &other.leg_b.account_id];
@@ -604,13 +676,94 @@ pub fn check_strategy_account_conflict(
             }
             if other_accounts.contains(acc) {
                 return Err(format!(
-                    "账户冲突：{leg_name}账户已被其他策略（{}）占用，每个账户只能参加一个策略",
+                    "账户冲突：{leg_name}账户已被其他策略（{}）占用，每个账户只能参加一个策略组",
                     other.display_tag()
                 ));
             }
         }
     }
     Ok(())
+}
+
+
+/// When editing an existing strategy whose legs changed and no other strategy
+/// remains in its previous AB-leg pair, clean up the now-empty previous pair so
+/// the leg swap is not blocked by its own orphaned container.
+/// Pure read-only lookup: if editing `new_inst` moves it off its previous AB pair
+/// and no other strategy remains on that previous pair, return the orphaned old pair's ID
+/// (if present in SQLite) WITHOUT mutating SQLite yet. The actual delete + target validation
+/// runs atomically inside `pairs::rebind_or_ensure_pair_for_legs_locked`.
+fn find_orphaned_prev_pair_id_locked(
+    db: &DataEngine,
+    list: &[StrategyInstance],
+    prev: Option<&StrategyInstance>,
+    new_inst: &StrategyInstance,
+) -> Result<Option<String>, String> {
+    let Some(prev) = prev else {
+        return Ok(None);
+    };
+    let prev_key = pairs::canonical_pair_key(&prev.leg_a.account_id, &prev.leg_b.account_id);
+    let new_key = pairs::canonical_pair_key(&new_inst.leg_a.account_id, &new_inst.leg_b.account_id);
+    if prev_key == new_key {
+        return Ok(None);
+    }
+    let has_other_child = list.iter().any(|s| {
+        if s.id == new_inst.id {
+            return false;
+        }
+        if let (Some(p1), Some(p2)) = (prev.pair_id.as_deref(), s.pair_id.as_deref()) {
+            if p1 == p2 {
+                return true;
+            }
+        }
+        pairs::canonical_pair_key(&s.leg_a.account_id, &s.leg_b.account_id) == prev_key
+    });
+    if has_other_child {
+        return Ok(None);
+    }
+    let existing_pairs = pairs::load_pairs_cached(db)?;
+    let old_id = existing_pairs
+        .iter()
+        .find(|p| prev.pair_id.as_deref() == Some(p.id.as_str()) || p.pair_key() == prev_key)
+        .map(|p| p.id.clone());
+    Ok(old_id)
+}
+
+/// Resolve native per-leg symbols and catalog step sizes for `verify_confirmed_flat`.
+/// For `rotation`, prefers persisted `rotation_state.leg_a_symbol`/`leg_b_symbol` so
+/// cross-venue native names (`BTC-USD`, `io:NVDA`, `NVDA/USDG`, `rhSPY/USDC`, `NVDA-USD.P`)
+/// are always matched accurately alongside base-symbol fallback.
+pub(crate) fn resolve_flat_check_symbols_and_steps(
+    db: &DataEngine,
+    catalog: &MarketCatalog,
+    inst: &StrategyInstance,
+    fallback_sym: &str,
+) -> (String, String, f64, f64) {
+    let (rot_a, rot_b) = if inst.kind == "rotation" {
+        let st = rotation::store::load_rotation_state(db, &inst.id);
+        (st.leg_a_symbol, st.leg_b_symbol)
+    } else {
+        (None, None)
+    };
+    let sym_a = rot_a
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| (!inst.leg_a.symbol.trim().is_empty()).then(|| inst.leg_a.symbol.clone()))
+        .or_else(|| inst.active_symbol.clone().filter(|s| !s.trim().is_empty()))
+        .unwrap_or_else(|| fallback_sym.to_string());
+    let sym_b = rot_b
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| (!inst.leg_b.symbol.trim().is_empty()).then(|| inst.leg_b.symbol.clone()))
+        .or_else(|| inst.active_symbol.clone().filter(|s| !s.trim().is_empty()))
+        .unwrap_or_else(|| fallback_sym.to_string());
+    let step_a = catalog
+        .get_exact(&inst.leg_a.exchange_id, &sym_a)
+        .and_then(|i| i.step_size)
+        .unwrap_or(0.0);
+    let step_b = catalog
+        .get_exact(&inst.leg_b.exchange_id, &sym_b)
+        .and_then(|i| i.step_size)
+        .unwrap_or(0.0);
+    (sym_a, sym_b, step_a, step_b)
 }
 
 pub fn save_strategy(
@@ -649,6 +802,11 @@ pub fn save_strategy(
     let (id, created_at, active_symbol) = match &input.id {
         Some(id) if !id.is_empty() => {
             let prev = list.iter().find(|s| &s.id == id);
+            if let Some(p) = prev {
+                if p.kind != input.kind {
+                    return Err("不能通过此接口修改策略类型".to_string());
+                }
+            }
             let reconciled_active = reconcile_saved_leg_symbols(prev, &mode, &mut leg_a, &mut leg_b);
             (
                 id.clone(),
@@ -662,25 +820,122 @@ pub fn save_strategy(
         }
     };
     let warning = None;
-    let instance = StrategyInstance {
+    if db.get_account(&leg_a.account_id)?.is_none() {
+        return Err("A 腿账户不存在或已被删除".to_string());
+    }
+    if db.get_account(&leg_b.account_id)?.is_none() {
+        return Err("B 腿账户不存在或已被删除".to_string());
+    }
+    let mut instance = StrategyInstance {
         id,
+        pair_id: None,
         kind: input.kind,
         mode,
         active_symbol,
         leg_a,
         leg_b,
         params,
+        rotation_params: None,
         enabled: input.enabled,
         record_only: input.record_only,
         created_at,
     };
     check_strategy_account_conflict(&list, &instance)?;
+    let prev_snapshot = list.iter().find(|s| s.id == instance.id).cloned();
+    let orphan_prev_pair_id =
+        find_orphaned_prev_pair_id_locked(db, &list, prev_snapshot.as_ref(), &instance)?;
+    let resolved_pair_id = pairs::rebind_or_ensure_pair_for_legs_locked(
+        db,
+        input.pair_id.as_deref(),
+        &instance.leg_a,
+        &instance.leg_b,
+        input.enabled,
+        orphan_prev_pair_id.as_deref(),
+    )?;
+    instance.pair_id = Some(resolved_pair_id);
     match list.iter_mut().find(|s| s.id == instance.id) {
         Some(slot) => *slot = instance.clone(),
         None => list.push(instance.clone()),
     }
     store_strategies(db, &list)?;
     Ok(SaveStrategyResult { instance, warning })
+}
+
+pub fn save_rotation_strategy(
+    db: &DataEngine,
+    sync: &SyncManager,
+    input: rotation::SaveRotationStrategyInput,
+) -> Result<SaveStrategyResult, String> {
+    input.params.validate()?;
+    validate_legs(sync, db, &input.leg_a, &input.leg_b)?;
+    let _cfg_guard = strategy_cfg_lock();
+    let mut list = load_strategies_unlocked(db)?;
+    let now = now_ms();
+    let mut leg_a = input.leg_a;
+    let mut leg_b = input.leg_b;
+    let mode = "auto".to_string();
+    let (id, created_at, active_symbol) = match &input.id {
+        Some(id) if !id.is_empty() => {
+            let prev = list.iter().find(|s| &s.id == id);
+            if let Some(p) = prev {
+                if p.kind != "rotation" {
+                    return Err("不能通过此接口修改策略类型".to_string());
+                }
+            }
+            let reconciled_active = reconcile_saved_leg_symbols(prev, &mode, &mut leg_a, &mut leg_b);
+            (
+                id.clone(),
+                prev.map(|s| s.created_at).unwrap_or(now),
+                reconciled_active,
+            )
+        }
+        _ => {
+            let reconciled_active = reconcile_saved_leg_symbols(None, &mode, &mut leg_a, &mut leg_b);
+            (uuid::Uuid::new_v4().to_string(), now, reconciled_active)
+        }
+    };
+    if db.get_account(&leg_a.account_id)?.is_none() {
+        return Err("A 腿账户不存在或已被删除".to_string());
+    }
+    if db.get_account(&leg_b.account_id)?.is_none() {
+        return Err("B 腿账户不存在或已被删除".to_string());
+    }
+    let mut instance = StrategyInstance {
+        id,
+        pair_id: None,
+        kind: "rotation".to_string(),
+        mode,
+        active_symbol,
+        leg_a,
+        leg_b,
+        params: SpreadParams::default(),
+        rotation_params: Some(input.params),
+        enabled: input.enabled,
+        record_only: input.record_only,
+        created_at,
+    };
+    check_strategy_account_conflict(&list, &instance)?;
+    let prev_snapshot = list.iter().find(|s| s.id == instance.id).cloned();
+    let orphan_prev_pair_id =
+        find_orphaned_prev_pair_id_locked(db, &list, prev_snapshot.as_ref(), &instance)?;
+    let resolved_pair_id = pairs::rebind_or_ensure_pair_for_legs_locked(
+        db,
+        input.pair_id.as_deref(),
+        &instance.leg_a,
+        &instance.leg_b,
+        input.enabled,
+        orphan_prev_pair_id.as_deref(),
+    )?;
+    instance.pair_id = Some(resolved_pair_id);
+    match list.iter_mut().find(|s| s.id == instance.id) {
+        Some(slot) => *slot = instance.clone(),
+        None => list.push(instance.clone()),
+    }
+    store_strategies(db, &list)?;
+    Ok(SaveStrategyResult {
+        instance,
+        warning: None,
+    })
 }
 
 /// Residual net position for a strategy instance, if either leg exceeds one
@@ -691,7 +946,63 @@ pub fn residual_position_warn(
     catalog: &MarketCatalog,
     inst: &StrategyInstance,
 ) -> Option<String> {
-    if inst.leg_a.symbol.is_empty() && inst.leg_b.symbol.is_empty() {
+    residual_position_warn_inner(
+        sync,
+        catalog,
+        inst,
+        &inst.leg_a.symbol,
+        &inst.leg_b.symbol,
+    )
+}
+
+/// Like [`residual_position_warn`], but for `kind == "rotation"` resolves
+/// venue-native leg symbols from persisted `RotationState` before checking live positions.
+pub fn residual_position_warn_with_db(
+    db: &DataEngine,
+    sync: &SyncManager,
+    catalog: &MarketCatalog,
+    inst: &StrategyInstance,
+) -> Option<String> {
+    let (mut sym_a, mut sym_b) = (inst.leg_a.symbol.clone(), inst.leg_b.symbol.clone());
+    if inst.kind == "rotation" {
+        let rot = crate::strategy::rotation::store::load_rotation_state(db, &inst.id);
+        let base_sym = rot
+            .active_symbol
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                inst.active_symbol
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            });
+        let pick = |persisted: Option<&str>, configured: &str| -> String {
+            persisted
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .or_else(|| {
+                    let s = configured.trim();
+                    (!s.is_empty()).then(|| s.to_string())
+                })
+                .or_else(|| base_sym.map(str::to_string))
+                .unwrap_or_default()
+        };
+        sym_a = pick(rot.leg_a_symbol.as_deref(), &inst.leg_a.symbol);
+        sym_b = pick(rot.leg_b_symbol.as_deref(), &inst.leg_b.symbol);
+    }
+    residual_position_warn_inner(sync, catalog, inst, &sym_a, &sym_b)
+}
+
+fn residual_position_warn_inner(
+    sync: &SyncManager,
+    catalog: &MarketCatalog,
+    inst: &StrategyInstance,
+    sym_a: &str,
+    sym_b: &str,
+) -> Option<String> {
+    if sym_a.is_empty() && sym_b.is_empty() {
         return None;
     }
     let live_states = sync.live_states();
@@ -705,35 +1016,31 @@ pub fn residual_position_warn(
             .map(|live| {
                 live.positions
                     .iter()
-                    .filter(|p| p.symbol == symbol)
+                    .filter(|p| p.symbol.eq_ignore_ascii_case(symbol))
                     .map(|p| if p.side == "short" { -p.qty } else { p.qty })
                     .sum()
             })
             .unwrap_or(0.0)
     };
-    let pos_a = signed(&inst.leg_a.account_id, &inst.leg_a.symbol);
-    let pos_b = signed(&inst.leg_b.account_id, &inst.leg_b.symbol);
+    let pos_a = signed(&inst.leg_a.account_id, sym_a);
+    let pos_b = signed(&inst.leg_b.account_id, sym_b);
     let step_a = catalog
-        .get_exact(&inst.leg_a.exchange_id, &inst.leg_a.symbol)
+        .get_exact(&inst.leg_a.exchange_id, sym_a)
         .and_then(|r| r.step_size)
         .unwrap_or(0.0);
     let step_b = catalog
-        .get_exact(&inst.leg_b.exchange_id, &inst.leg_b.symbol)
+        .get_exact(&inst.leg_b.exchange_id, sym_b)
         .and_then(|r| r.step_size)
         .unwrap_or(0.0);
-    let open_a = !crate::core::precision::is_flat(pos_a, step_a);
-    let open_b = !crate::core::precision::is_flat(pos_b, step_b);
+    let open_a = !crate::core::precision::is_order_flat(pos_a, step_a);
+    let open_b = !crate::core::precision::is_order_flat(pos_b, step_b);
     if open_a || open_b {
-        let label = "价差回归";
+        let label = if inst.kind == "rotation" { "费率轮换" } else { "价差回归" };
         let sym = inst
             .active_symbol
             .as_deref()
             .filter(|s| !s.is_empty())
-            .unwrap_or(if !inst.leg_a.symbol.is_empty() {
-                inst.leg_a.symbol.as_str()
-            } else {
-                inst.leg_b.symbol.as_str()
-            });
+            .unwrap_or(if !sym_a.is_empty() { sym_a } else { sym_b });
         Some(format!(
             "{label}停止时仍有未平仓位：{sym}（A {} / B {}），请在交易页平仓",
             crate::core::util::fmt_num(pos_a),
@@ -758,21 +1065,36 @@ pub fn update_active_symbol(
         return Ok(());
     };
     let mut changed = false;
+    let clearing_auto = active_symbol.is_none() && slot.mode == "auto";
     if slot.active_symbol != active_symbol {
         slot.active_symbol = active_symbol;
         changed = true;
     }
-    if let Some(sa) = leg_a_symbol {
-        if slot.leg_a.symbol != sa {
-            slot.leg_a.symbol = sa;
+    match leg_a_symbol {
+        Some(sa) => {
+            if slot.leg_a.symbol != sa {
+                slot.leg_a.symbol = sa;
+                changed = true;
+            }
+        }
+        None if clearing_auto && !slot.leg_a.symbol.is_empty() => {
+            slot.leg_a.symbol.clear();
             changed = true;
         }
+        None => {}
     }
-    if let Some(sb) = leg_b_symbol {
-        if slot.leg_b.symbol != sb {
-            slot.leg_b.symbol = sb;
+    match leg_b_symbol {
+        Some(sb) => {
+            if slot.leg_b.symbol != sb {
+                slot.leg_b.symbol = sb;
+                changed = true;
+            }
+        }
+        None if clearing_auto && !slot.leg_b.symbol.is_empty() => {
+            slot.leg_b.symbol.clear();
             changed = true;
         }
+        None => {}
     }
     if changed {
         store_strategies(db, &list)?;
@@ -782,13 +1104,31 @@ pub fn update_active_symbol(
 
 /// Return the display tag of the first strategy (enabled or disabled) that
 /// references `account_id`, or `None` if the account is unreferenced.
-pub fn strategy_referencing_account(db: &DataEngine, account_id: &str) -> Option<String> {
-    load_strategies(db).ok().and_then(|strategies| {
-        strategies
-            .iter()
-            .find(|s| s.leg_a.account_id == account_id || s.leg_b.account_id == account_id)
-            .map(|s| s.display_tag())
-    })
+/// Propagates DB/deserialization errors so callers fail closed.
+pub(crate) fn strategy_referencing_account_unlocked(
+    db: &DataEngine,
+    account_id: &str,
+) -> Result<Option<String>, String> {
+    let list = load_strategies_unlocked(db)?;
+    Ok(list
+        .iter()
+        .find(|s| s.leg_a.account_id == account_id || s.leg_b.account_id == account_id)
+        .map(|s| s.display_tag()))
+}
+
+pub fn strategy_referencing_account(
+    db: &DataEngine,
+    account_id: &str,
+) -> Result<Option<String>, String> {
+    let strategies = load_strategies(db)?;
+    if let Some(tag) = strategies
+        .iter()
+        .find(|s| s.leg_a.account_id == account_id || s.leg_b.account_id == account_id)
+        .map(|s| s.display_tag())
+    {
+        return Ok(Some(tag));
+    }
+    pairs::pair_referencing_account(db, account_id)
 }
 
 /// Startup I4 guard: scan enabled strategies in creation order; if two
@@ -810,31 +1150,43 @@ pub fn enforce_startup_account_exclusivity(
             .cmp(&list[b].created_at)
             .then_with(|| list[a].id.cmp(&list[b].id))
     });
-    let mut claimed: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut claimed_pair_for_acc: HashMap<String, String> = HashMap::new();
+    let mut claimed_pair_kinds: std::collections::HashSet<(String, String)> =
+        std::collections::HashSet::new();
     let mut disabled = 0usize;
     for idx in order {
         let a = list[idx].leg_a.account_id.clone();
         let b = list[idx].leg_b.account_id.clone();
-        let conflict = (!a.is_empty() && claimed.contains(&a))
-            || (!b.is_empty() && claimed.contains(&b));
-        if conflict {
+        let pkey = pairs::canonical_pair_key(&a, &b);
+        let kind = list[idx].kind.clone();
+        let acc_conflict = (!a.is_empty()
+            && claimed_pair_for_acc
+                .get(&a)
+                .is_some_and(|existing| existing != &pkey))
+            || (!b.is_empty()
+                && claimed_pair_for_acc
+                    .get(&b)
+                    .is_some_and(|existing| existing != &pkey));
+        let dup_kind = claimed_pair_kinds.contains(&(pkey.clone(), kind.clone()));
+        if acc_conflict || dup_kind {
             list[idx].enabled = false;
             disabled += 1;
             bus.log(
                 "warn",
                 "策略",
                 format!(
-                    "启动校验检测到账户冲突，已自动停用策略 {}（每账户仅允许参与一个策略）",
+                    "启动校验检测到账户冲突，已自动停用策略 {}（每账户仅允许参与一个策略组，且同组同类型策略唯一）",
                     list[idx].display_tag()
                 ),
             );
         } else {
             if !a.is_empty() {
-                claimed.insert(a);
+                claimed_pair_for_acc.insert(a, pkey.clone());
             }
             if !b.is_empty() {
-                claimed.insert(b);
+                claimed_pair_for_acc.insert(b, pkey.clone());
             }
+            claimed_pair_kinds.insert((pkey, kind));
         }
     }
     if disabled > 0 {
@@ -897,6 +1249,15 @@ pub fn delete_strategy(
     streams: &RealtimeEngine,
     id: &str,
 ) -> Result<StrategyInstance, String> {
+    delete_strategy_with_canceled(db, streams, id, 0)
+}
+
+pub fn delete_strategy_with_canceled(
+    db: &DataEngine,
+    streams: &RealtimeEngine,
+    id: &str,
+    canceled: usize,
+) -> Result<StrategyInstance, String> {
     let _cfg_guard = strategy_cfg_lock();
     let mut list = load_strategies_unlocked(db)?;
     let Some(pos) = list.iter().position(|s| s.id == id) else {
@@ -904,8 +1265,16 @@ pub fn delete_strategy(
     };
     let removed = list.remove(pos);
     store_strategies(db, &list)?;
-    streams.release_all_for(&format!("strategy:{id}"));
-    streams.log("info", "策略", format!("策略 {} 已删除", crate::core::util::short_id(id)));
+    streams.release_all_for(&format!("strategy:{id}"), "策略已删除");
+    let msg = if canceled > 0 {
+        format!(
+            "[策略删除] {}（撤销在途委托 {canceled} 笔）",
+            removed.display_tag()
+        )
+    } else {
+        format!("[策略删除] {}", removed.display_tag())
+    };
+    streams.log("info", "策略", msg);
     Ok(removed)
 }
 
@@ -920,34 +1289,94 @@ pub fn list_strategy_views(
     // P7: use cached strategies + zero-clone origin counts instead of cloning all 500 orders.
     let list = runtime::cached_strategies(db)?;
     let counts = orders.counts_by_origin();
-    let stats = stats.lock().unwrap_or_else(|e| e.into_inner());
+    // Snapshot runtime stats and drop the Mutex guard BEFORE any SQLite I/O.
+    let stats_snap: HashMap<String, StrategyStats> = {
+        let guard = stats.lock().unwrap_or_else(|e| e.into_inner());
+        list.iter()
+            .filter_map(|s| guard.get(&s.id).cloned().map(|st| (s.id.clone(), st)))
+            .collect()
+    };
     Ok(list
         .into_iter()
         .map(|s| {
             let origin = format!("strategy:{}", s.id);
             let orders_placed = counts.get(&origin).copied().unwrap_or(0);
-            let st = stats.get(&s.id);
+            let st = stats_snap.get(&s.id);
+            let rotation_live = if s.kind == "rotation" {
+                st.and_then(|x| x.rotation_live.clone()).or_else(|| {
+                    let persisted = rotation::store::load_rotation_state(db, &s.id);
+                    let is_flat_phase = matches!(
+                        persisted.phase,
+                        rotation::state_machine::RotationPhase::Idle
+                            | rotation::state_machine::RotationPhase::Cooldown
+                    );
+                    if !is_flat_phase
+                        || persisted.active_symbol.is_some()
+                        || persisted.accrued_funding_usd.abs() > 1e-9
+                    {
+                        Some(RotationLiveSummary {
+                            phase: match persisted.phase {
+                                rotation::state_machine::RotationPhase::Idle
+                                | rotation::state_machine::RotationPhase::Cooldown => "monitoring",
+                                rotation::state_machine::RotationPhase::Opening
+                                | rotation::state_machine::RotationPhase::Closing => "trading",
+                                rotation::state_machine::RotationPhase::Holding => "holding",
+                                rotation::state_machine::RotationPhase::Reconciling => "reconciling",
+                                rotation::state_machine::RotationPhase::Paused => "paused",
+                            }
+                            .to_string(),
+                            accrued_funding_usd: persisted.accrued_funding_usd,
+                            opened_at_ms: persisted.opened_at_ms,
+                            net_apr_pct: None,
+                            next_funding_time_ms: None,
+                            rate_a_1h_bps: None,
+                            rate_b_1h_bps: None,
+                            corridor_lower_px: None,
+                            corridor_upper_px: None,
+                        })
+                    } else {
+                        None
+                    }
+                })
+            } else {
+                None
+            };
             StrategyView {
                 id: s.id.clone(),
+                pair_id: s.pair_id.clone(),
                 kind: s.kind.clone(),
                 mode: s.mode.clone(),
                 active_symbol: s.active_symbol.clone(),
                 leg_a: s.leg_a.clone(),
                 leg_b: s.leg_b.clone(),
                 params: s.params.clone(),
+                rotation_params: s.rotation_params.clone(),
                 enabled: s.enabled,
                 record_only: s.record_only,
                 created_at: s.created_at,
                 last_eval_ms: st.and_then(|x| x.last_eval_ms),
                 last_error: st.and_then(|x| x.last_error.clone()),
-                status_phase: if !s.enabled {
-                    "disabled".to_string()
-                } else {
-                    st.and_then(|x| x.status_phase.clone())
-                        .unwrap_or_else(|| "monitoring".to_string())
+                status_phase: {
+                    let live_phase = st.and_then(|x| x.status_phase.clone());
+                    if !s.enabled {
+                        let is_critical_or_holding = matches!(
+                            live_phase.as_deref(),
+                            Some("holding" | "trading" | "rescuing" | "reconciling" | "paused")
+                        );
+                        if is_critical_or_holding {
+                            live_phase.unwrap_or_else(|| "holding".to_string())
+                        } else if s.active_symbol.as_deref().is_some_and(|x| !x.trim().is_empty()) {
+                            "holding".to_string()
+                        } else {
+                            "disabled".to_string()
+                        }
+                    } else {
+                        live_phase.unwrap_or_else(|| "monitoring".to_string())
+                    }
                 },
                 status_note: st.and_then(|x| x.status_note.clone()),
                 orders_placed,
+                rotation_live,
             }
         })
         .collect())
@@ -1099,6 +1528,8 @@ mod tests {
             origin: "manual".to_string(),
             created_at: 0,
             updated_at: 0,
+            reduce_only: false,
+            is_position_tpsl: false,
         };
         orders.insert(manual.clone());
         manual.client_order_id = "0xstrat".to_string();
@@ -1130,12 +1561,14 @@ mod tests {
         let input = testkit::input();
         let inst = StrategyInstance {
             id: "strat-del".to_string(),
+            pair_id: None,
             kind: input.kind,
             mode: "manual".to_string(),
             active_symbol: None,
             leg_a: input.leg_a,
             leg_b: input.leg_b,
             params: testkit::params(),
+            rotation_params: None,
             enabled: true,
             record_only: false,
             created_at: 0,
@@ -1146,27 +1579,27 @@ mod tests {
         streams.ensure_wanted_for("strategy:strat-del", vec![leg_a.clone()]);
         streams.ensure_wanted_for("strategy:strat-del", vec![leg_b.clone()]);
         // The A leg is also on the Data page: its stream must survive.
-        streams.set_wanted(vec![leg_a.clone()]);
+        streams.ensure_wanted_for("page:data", vec![leg_a.clone()]);
         let removed = delete_strategy(&db, &streams, "strat-del").expect("delete");
         assert_eq!(removed.id, "strat-del");
         assert!(load_strategies(&db).unwrap().is_empty());
         assert!(!streams.is_wanted(&leg_b), "released leg is gone");
         assert!(streams.is_wanted(&leg_a), "ui leg survives the delete");
-        let msgs: Vec<String> = bus.snapshot_logs().into_iter().map(|l| l.message).collect();
-        for key in [&leg_a, &leg_b] {
-            let line = format!("[公共 WS] {} {} 已释放（策略停止）", crate::core::util::exchange_label(&key.0), key.1);
-            assert_eq!(
-                msgs.iter().filter(|m| m.as_str() == line.as_str()).count(),
-                1,
-                "release log appears once per leg: {msgs:?}"
-            );
-        }
+        let logs = bus.snapshot_logs();
+        let msgs: Vec<String> = logs.iter().map(|l| l.message.clone()).collect();
         assert_eq!(
-            msgs.iter()
-                .filter(|m| m.as_str() == "策略 #strat-del 已删除")
+            logs.iter()
+                .filter(|l| l.level == "debug" && l.message == "[行情退订] Entropy io:BTC（原因：策略已删除）")
                 .count(),
             1,
-            "delete logs one line: {msgs:?}"
+            "only truly unsubscribed leg logs release at debug with exact reason: {msgs:?}"
+        );
+        assert_eq!(
+            logs.iter()
+                .filter(|l| l.level == "info" && l.message.starts_with("[策略删除]") && l.message.contains("#strat-del"))
+                .count(),
+            1,
+            "delete logs one info line with display_tag: {msgs:?}"
         );
         let err = delete_strategy(&db, &streams, "no-such-id").unwrap_err();
         assert!(err.contains("策略不存在"), "{err}");
@@ -1180,29 +1613,6 @@ mod tests {
         p.leverage_a = 10.0;
         p.leverage_b = 5.0;
         assert!((p.spread_max_pos_usd() - 500.0).abs() < 1e-12);
-    }
-
-    /// §二-14: an old config (max_notional_usd only, no new fields)
-    /// migrates once: margin = notional / leverage (leverage 1, so
-    /// margin = notional), pairs = 1, close = 100%.
-    #[test]
-    fn old_config_migrates_margin_from_notional() {
-        let (db, _dir) = testkit::temp_db();
-        let old = r#"[{"id":"old-1","kind":"spread","legA":{"accountId":"acc-a","exchangeId":"hyperliquid","symbol":"BTC"},"legB":{"accountId":"acc-b","exchangeId":"entropy","symbol":"io:BTC"},"params":{"midlineBps":0,"upperBps":10,"lowerBps":10,"persistSec":0,"takeFraction":1,"maxNotionalUsd":5000,"feeBpsA":0,"feeBpsB":0,"tpBps":0,"slBps":0},"enabled":true,"recordOnly":false,"createdAt":0}]"#;
-        db.set_setting(SETTINGS_KEY, old).expect("seed old config");
-        let list = load_strategies(&db).expect("load migrates");
-        assert_eq!(list.len(), 1);
-        let p = &list[0].params;
-        assert!((p.margin_per_leg_usd - 5000.0).abs() < 1e-12);
-        assert!((p.leverage_a - 1.0).abs() < 1e-12);
-        assert!((p.leverage_b - 1.0).abs() < 1e-12);
-        assert!((p.pairs - 1.0).abs() < 1e-12);
-
-        // Migrated once: the stored JSON now carries the new fields.
-        let again = load_strategies(&db).expect("load again");
-        assert!((again[0].params.margin_per_leg_usd - 5000.0).abs() < 1e-12);
-        let raw = db.get_setting(SETTINGS_KEY).expect("read").expect("set");
-        assert!(raw.contains("marginPerLegUsd"), "{raw}");
     }
 
     #[tokio::test]
@@ -1234,8 +1644,8 @@ mod tests {
         let (db, _dir) = testkit::temp_db();
         let bus = EventBus::new(16);
         let raw = r#"[
-            {"id":"s-early","kind":"spread","mode":"manual","legA":{"accountId":"acc-a","exchangeId":"hyperliquid","symbol":"BTC"},"legB":{"accountId":"acc-b","exchangeId":"entropy","symbol":"io:BTC"},"params":{"midlineBps":0,"upperBps":10,"lowerBps":10,"persistSec":0,"takeFraction":1,"marginPerLegUsd":100,"leverageA":2,"leverageB":2,"pairs":1,"maxNotionalUsd":0,"feeBpsA":0,"feeBpsB":0},"enabled":true,"recordOnly":false,"createdAt":100},
-            {"id":"s-late","kind":"spread","mode":"manual","legA":{"accountId":"acc-a","exchangeId":"hyperliquid","symbol":"ETH"},"legB":{"accountId":"acc-c","exchangeId":"entropy","symbol":"io:ETH"},"params":{"midlineBps":0,"upperBps":10,"lowerBps":10,"persistSec":0,"takeFraction":1,"marginPerLegUsd":100,"leverageA":2,"leverageB":2,"pairs":1,"maxNotionalUsd":0,"feeBpsA":0,"feeBpsB":0},"enabled":true,"recordOnly":false,"createdAt":200}
+            {"id":"s-early","kind":"spread","mode":"manual","legA":{"accountId":"acc-a","exchangeId":"hyperliquid","symbol":"BTC"},"legB":{"accountId":"acc-b","exchangeId":"entropy","symbol":"io:BTC"},"params":{"midlineBps":0,"upperBps":10,"lowerBps":10,"persistSec":0,"takeFraction":1,"marginPerLegUsd":100,"leverageA":2,"leverageB":2,"feeBpsA":0,"feeBpsB":0},"enabled":true,"recordOnly":false,"createdAt":100},
+            {"id":"s-late","kind":"spread","mode":"manual","legA":{"accountId":"acc-a","exchangeId":"hyperliquid","symbol":"ETH"},"legB":{"accountId":"acc-c","exchangeId":"entropy","symbol":"io:ETH"},"params":{"midlineBps":0,"upperBps":10,"lowerBps":10,"persistSec":0,"takeFraction":1,"marginPerLegUsd":100,"leverageA":2,"leverageB":2,"feeBpsA":0,"feeBpsB":0},"enabled":true,"recordOnly":false,"createdAt":200}
         ]"#;
         db.set_setting(SETTINGS_KEY, raw).expect("seed");
         let disabled = enforce_startup_account_exclusivity(&db, &bus);
@@ -1284,6 +1694,7 @@ mod tests {
     fn auto_display_tag_hides_stale_leg_symbol_when_flat() {
         let inst = StrategyInstance {
             id: "ec436f42-0000-0000-0000-000000000000".to_string(),
+            pair_id: None,
             kind: "spread".to_string(),
             mode: "auto".to_string(),
             active_symbol: None,
@@ -1298,6 +1709,7 @@ mod tests {
                 symbol: "ZEC".to_string(),
             },
             params: testkit::params(),
+            rotation_params: None,
             enabled: true,
             record_only: false,
             created_at: 0,
@@ -1307,20 +1719,6 @@ mod tests {
         assert!(tag.contains("Arcus/Lighter"), "got {tag}");
     }
 
-    #[test]
-    fn legacy_spread_instant_is_pruned_on_load() {
-        let (db, _dir) = testkit::temp_db();
-        let raw = r#"[
-            {"id":"keep-1","kind":"spread","mode":"manual","legA":{"accountId":"acc-a","exchangeId":"hyperliquid","symbol":"BTC"},"legB":{"accountId":"acc-b","exchangeId":"entropy","symbol":"io:BTC"},"params":{"midlineBps":0,"upperBps":10,"lowerBps":10,"persistSec":0,"takeFraction":1,"marginPerLegUsd":100,"leverageA":2,"leverageB":2,"pairs":1,"maxNotionalUsd":0,"feeBpsA":0,"feeBpsB":0},"enabled":true,"recordOnly":false,"createdAt":0},
-            {"id":"drop-1","kind":"spread_instant","mode":"manual","legA":{"accountId":"acc-c","exchangeId":"hyperliquid","symbol":"ETH"},"legB":{"accountId":"acc-d","exchangeId":"entropy","symbol":"io:ETH"},"params":{"midlineBps":0,"upperBps":10,"lowerBps":10,"persistSec":0,"takeFraction":1,"marginPerLegUsd":100,"leverageA":2,"leverageB":2,"pairs":1,"maxNotionalUsd":0,"feeBpsA":0,"feeBpsB":0},"instantParams":{"sizeBase":0.1},"enabled":true,"recordOnly":false,"createdAt":0}
-        ]"#;
-        db.set_setting(SETTINGS_KEY, raw).expect("seed");
-        let list = load_strategies(&db).expect("load");
-        assert_eq!(list.len(), 1);
-        assert_eq!(list[0].id, "keep-1");
-        let persisted = db.get_setting(SETTINGS_KEY).unwrap().unwrap();
-        assert!(!persisted.contains("spread_instant"), "cleaned list must be persisted: {persisted}");
-    }
 }
 
 
@@ -1336,7 +1734,7 @@ mod prop_tests {
         testkit, update_active_symbol, LegRef, SaveStrategyInput, StrategyInstance,
         MAX_AUTO_RECORDING_SYMBOLS,
     };
-    use crate::core::precision::is_flat;
+    use crate::core::precision::is_order_flat;
     use crate::core::types::LivePosition;
     use crate::core::util::now_ms;
 
@@ -1366,34 +1764,37 @@ mod prop_tests {
         ]
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn mk_inst(
-        id: &str,
-        mode: &str,
+    struct MkInstSpec<'a> {
+        id: &'a str,
+        mode: &'a str,
         enabled: bool,
-        active_symbol: Option<&str>,
-        acc_a: &str,
-        sym_a: &str,
-        acc_b: &str,
-        sym_b: &str,
-    ) -> StrategyInstance {
+        active_symbol: Option<&'a str>,
+        acc_a: &'a str,
+        sym_a: &'a str,
+        acc_b: &'a str,
+        sym_b: &'a str,
+    }
+
+    fn mk_inst(s: MkInstSpec<'_>) -> StrategyInstance {
         StrategyInstance {
-            id: id.to_string(),
+            id: s.id.to_string(),
+            pair_id: None,
             kind: "spread".to_string(),
-            mode: mode.to_string(),
-            active_symbol: active_symbol.map(|s| s.to_string()),
+            mode: s.mode.to_string(),
+            active_symbol: s.active_symbol.map(|v| v.to_string()),
             leg_a: LegRef {
-                account_id: acc_a.to_string(),
+                account_id: s.acc_a.to_string(),
                 exchange_id: "hyperliquid".to_string(),
-                symbol: sym_a.to_string(),
+                symbol: s.sym_a.to_string(),
             },
             leg_b: LegRef {
-                account_id: acc_b.to_string(),
+                account_id: s.acc_b.to_string(),
                 exchange_id: "entropy".to_string(),
-                symbol: sym_b.to_string(),
+                symbol: s.sym_b.to_string(),
             },
             params: testkit::params(),
-            enabled,
+            rotation_params: None,
+            enabled: s.enabled,
             record_only: false,
             created_at: 0,
         }
@@ -1413,26 +1814,26 @@ mod prop_tests {
         ) {
             let other_acc_a = if share_leg_a { "acc-1" } else { "acc-3" };
             let other_acc_b = if share_leg_b { "acc-2" } else { "acc-4" };
-            let other = mk_inst(
-                "s-other",
-                if other_auto { "auto" } else { "manual" },
-                other_enabled,
-                None,
-                other_acc_a,
-                "ETH",
-                other_acc_b,
-                "io:ETH",
-            );
-            let target = mk_inst(
-                "s-target",
-                if target_auto { "auto" } else { "manual" },
-                target_enabled,
-                None,
-                "acc-1",
-                "BTC",
-                "acc-2",
-                "io:BTC",
-            );
+            let other = mk_inst(MkInstSpec {
+                id: "s-other",
+                mode: if other_auto { "auto" } else { "manual" },
+                enabled: other_enabled,
+                active_symbol: None,
+                acc_a: other_acc_a,
+                sym_a: "ETH",
+                acc_b: other_acc_b,
+                sym_b: "io:ETH",
+            });
+            let target = mk_inst(MkInstSpec {
+                id: "s-target",
+                mode: if target_auto { "auto" } else { "manual" },
+                enabled: target_enabled,
+                active_symbol: None,
+                acc_a: "acc-1",
+                sym_a: "BTC",
+                acc_b: "acc-2",
+                sym_b: "io:BTC",
+            });
 
             let res = check_strategy_account_conflict(&[other, target.clone()], &target);
             prop_assert_eq!(res.is_err(), share_leg_a || share_leg_b);
@@ -1442,7 +1843,16 @@ mod prop_tests {
         fn p7_01_auto_edit_preserves_or_clears_active_symbol_consistently(
             ops in prop::collection::vec(op_arb(), 1..30)
         ) {
-            let mut inst = mk_inst("s-auto", "auto", true, None, "acc-a", "", "acc-b", "");
+            let mut inst = mk_inst(MkInstSpec {
+                id: "s-auto",
+                mode: "auto",
+                enabled: true,
+                active_symbol: None,
+                acc_a: "acc-a",
+                sym_a: "",
+                acc_b: "acc-b",
+                sym_b: "",
+            });
 
             for op in ops {
                 match op {
@@ -1571,6 +1981,11 @@ mod prop_tests {
                         entry_price: 90000.0,
                         mark_price: 90000.0,
                         unrealized_pnl: 0.0,
+                        liquidation_price: None,
+                        margin_used: None,
+                        is_isolated: None,
+                        leverage: None,
+                        cum_funding_usd: None,
                     }]
                 }
             };
@@ -1584,7 +1999,7 @@ mod prop_tests {
             let mut inst = env.instance.clone();
             inst.kind = "spread".into();
             let warn = residual_position_warn(&env.exec.sync, &env.exec.catalog, &inst);
-            let expect_warn = !is_flat(pos_a, step_a) || !is_flat(pos_b, step_b);
+            let expect_warn = !is_order_flat(pos_a, step_a) || !is_order_flat(pos_b, step_b);
             prop_assert_eq!(warn.is_some(), expect_warn);
         }
 
@@ -1605,7 +2020,9 @@ mod prop_tests {
             db.set_setting("strategies", &blob).unwrap();
 
             let target = format!("acc-{query_idx}");
-            let blocked = strategy_referencing_account(&db, &target).is_some();
+            let blocked = strategy_referencing_account(&db, &target)
+                .map_err(proptest::test_runner::TestCaseError::fail)?
+                .is_some();
             prop_assert_eq!(blocked, query_idx == 0 || query_idx == 1);
         }
     }
@@ -1619,6 +2036,7 @@ mod prop_tests {
         for i in 0..6 {
             seed.push(StrategyInstance {
                 id: format!("strat-{i}"),
+            pair_id: None,
                 kind: "spread".into(),
                 mode: "auto".into(),
                 active_symbol: None,
@@ -1633,6 +2051,7 @@ mod prop_tests {
                     symbol: String::new(),
                 },
                 params: testkit::input().params,
+                rotation_params: None,
                 enabled: false,
                 record_only: false,
                 created_at: 1000 + i as i64,
@@ -1694,5 +2113,94 @@ mod prop_tests {
         bad_pool.params.auto_pool_size = MAX_AUTO_RECORDING_SYMBOLS + 1;
         let err = save_strategy(&env.db, &env.exec.sync, bad_pool).unwrap_err();
         assert!(err.contains("标的池上限"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn spread_params_defaults_and_update_active_symbol_clears_legs() {
+        use crate::strategy::SpreadParams;
+        let d = SpreadParams::default();
+        assert!((d.persist_sec - 1.0).abs() < 1e-12);
+        assert!((d.leg_slippage_bps - 15.0).abs() < 1e-12);
+        assert!((d.hedge_slippage_bps - 20.0).abs() < 1e-12);
+        assert!((d.effective_leg_slippage_bps() - 15.0).abs() < 1e-12);
+
+        let parsed: SpreadParams = serde_json::from_str(
+            r#"{"midlineBps":0,"upperBps":5,"lowerBps":5,"takeFraction":0.5}"#,
+        )
+        .expect("serde defaults");
+        assert!((parsed.persist_sec - 1.0).abs() < 1e-12);
+        assert!((parsed.leg_slippage_bps - 15.0).abs() < 1e-12);
+        assert!((parsed.hedge_slippage_bps - 20.0).abs() < 1e-12);
+
+        let now = now_ms();
+        let env = testkit::pair_env(now, testkit::input());
+        let mut auto_inst = env.instance.clone();
+        auto_inst.id = "auto-clear-test".into();
+        auto_inst.mode = "auto".into();
+        auto_inst.active_symbol = Some("BTC".into());
+        auto_inst.leg_a.symbol = "BTC".into();
+        auto_inst.leg_b.symbol = "io:BTC".into();
+        env.db
+            .set_setting("strategies", &serde_json::to_string(&vec![auto_inst]).unwrap())
+            .unwrap();
+
+        update_active_symbol(
+            &env.db,
+            "auto-clear-test",
+            None,
+            Some(String::new()),
+            Some(String::new()),
+        )
+        .unwrap();
+        let reloaded = load_strategies(&env.db).unwrap();
+        assert_eq!(reloaded[0].active_symbol, None);
+        assert_eq!(reloaded[0].leg_a.symbol, "");
+        assert_eq!(reloaded[0].leg_b.symbol, "");
+    }
+
+    #[test]
+    fn residual_position_warn_matches_case_insensitively() {
+        let now = now_ms();
+        let env = testkit::pair_env(now, testkit::input());
+        let mut inst = env.instance.clone();
+        inst.leg_a.symbol = "btc-usd".into();
+        inst.leg_b.symbol = "BTC-USD".into();
+        {
+            let map = env.exec.sync.live_map();
+            let mut m = map.write().unwrap();
+            m.insert(
+                inst.leg_a.account_id.clone(),
+                crate::core::types::AccountLive {
+                    account_id: inst.leg_a.account_id.clone(),
+                    adapter_id: inst.leg_a.exchange_id.clone(),
+                    wallet_key: None,
+                    status: "connected".into(),
+                    latency_ms: Some(10),
+                    equity_usd: 1000.0,
+                    available_usd: Some(1000.0),
+                    pnl_usd: Some(0.0),
+                    currency: "USD".into(),
+                    positions: vec![crate::core::types::LivePosition {
+                        symbol: "BTC-USD".into(),
+                        side: "long".into(),
+                        qty: 1.0,
+                        entry_price: 100.0,
+                        mark_price: 100.0,
+                        unrealized_pnl: 0.0,
+                        liquidation_price: None,
+                        margin_used: None,
+                        is_isolated: None,
+                        leverage: None,
+                        cum_funding_usd: None,
+                    }],
+                    error: None,
+                    source: "ws".into(),
+                    degraded: false,
+                    ts: now,
+                },
+            );
+        }
+        let warn = residual_position_warn(&env.exec.sync, &env.exec.catalog, &inst);
+        assert!(warn.is_some(), "case-insensitive symbol mismatch must still warn");
     }
 }

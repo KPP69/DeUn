@@ -1,10 +1,7 @@
-import React, { useCallback, useEffect, useId, useRef, useState } from "react";
+import React, { useCallback } from "react";
 import { createPortal } from "react-dom";
 import Badge from "./Badge";
-import { pushEscape } from "../../lib/escapeStack";
-import Icon from "./Icon";
-import type { SelectOption } from "./SelectDropdown";
-import { useFloatingPosition } from "./useFloatingPosition";
+import { DropdownTrigger, useDropdownMenu, type SelectOption } from "./SelectDropdown";
 
 /**
  * Portal-mounted MultiSelectDropdown with viewport collision flip,
@@ -25,56 +22,20 @@ export default function MultiSelectDropdown({
   disabled?: boolean;
   error?: string;
 }) {
-  const errId = useId();
-  const btnRef = useRef<HTMLButtonElement>(null);
-  const menuRef = useRef<HTMLDivElement>(null);
-  const [open, setOpen] = useState(false);
-  const [highlight, setHighlight] = useState(0);
-
   const selected = new Set(values);
   const allSelected = options.length > 0 && values.length === options.length;
 
-  const openMenu = useCallback(() => {
-    if (disabled) return;
-    setHighlight(0);
-    setOpen(true);
-  }, [disabled]);
-
-  const close = useCallback(() => setOpen(false), []);
-
-  const { style } = useFloatingPosition({
-    open,
-    triggerRef: btnRef,
-    floatingRef: menuRef,
-    placement: "bottom-start",
-    offset: 4,
-    matchWidth: true,
-  });
-
-  useEffect(() => {
-    if (!open) return;
-    const onPointerDown = (e: PointerEvent) => {
-      const t = e.target as Node;
-      if (!btnRef.current?.contains(t) && !menuRef.current?.contains(t)) close();
-    };
-    window.addEventListener("pointerdown", onPointerDown, true);
-    const popEsc = pushEscape(close);
-    return () => {
-      window.removeEventListener("pointerdown", onPointerDown, true);
-      popEsc();
-    };
-  }, [open, close]);
+  const { errId, btnRef, menuRef, open, highlight, setHighlight, openMenu, close, style } =
+    useDropdownMenu({
+      disabled,
+      onOpen: useCallback(() => setHighlight(0), []),
+    });
 
   const toggle = (value: string) => {
     onChange(
-      selected.has(value)
-        ? values.filter((v) => v !== value)
-        : [...values, value],
+      selected.has(value) ? values.filter((v) => v !== value) : [...values, value],
     );
   };
-
-  const selectAll = () => onChange(options.map((o) => o.value));
-  const clearAll = () => onChange([]);
 
   const onTriggerKey = (e: React.KeyboardEvent) => {
     if (disabled) return;
@@ -99,42 +60,16 @@ export default function MultiSelectDropdown({
 
   return (
     <span className="block">
-      <button
-        ref={btnRef}
-        type="button"
+      <DropdownTrigger
+        btnRef={btnRef}
+        errId={errId}
+        open={open}
         disabled={disabled}
-        onClick={() => (open ? close() : openMenu())}
+        error={error}
+        label={`${label} (${values.length}/${options.length})`}
+        onToggle={() => (open ? close() : openMenu())}
         onKeyDown={onTriggerKey}
-        aria-haspopup="listbox"
-        aria-expanded={open}
-        aria-invalid={error ? true : undefined}
-        aria-describedby={error ? errId : undefined}
-        className={`w-full h-8 px-3 rounded-ds-sm border flex items-center justify-between gap-2 text-[13px] transition-colors duration-ds-fast ease-ds-out ds-focus-ring ${
-          disabled
-            ? "bg-ds-bg-disabled border-ds-line text-ds-text-disabled cursor-not-allowed"
-            : error
-              ? "bg-ds-panel-2 border-ds-down text-ds-text-1 active:bg-ds-active"
-              : "bg-ds-panel-2 border-ds-control-line text-ds-text-1 hover:border-ds-text-3 active:bg-ds-active"
-        }`}
-      >
-        <span className="truncate whitespace-nowrap">
-          {label} ({values.length}/{options.length})
-        </span>
-        {!disabled && (
-          <Icon
-            name="chevron-down"
-            size={14}
-            className={`text-ds-text-3 transition-transform duration-ds-fast ease-ds-out ${
-              open ? "rotate-180" : ""
-            }`}
-          />
-        )}
-      </button>
-      {error && (
-        <span id={errId} className="mt-1 block text-xs text-ds-down">
-          {error}
-        </span>
-      )}
+      />
       {open &&
         !disabled &&
         typeof document !== "undefined" &&
@@ -149,7 +84,7 @@ export default function MultiSelectDropdown({
             <div className="flex items-center justify-between px-3 py-1.5 border-b border-ds-line">
               <button
                 type="button"
-                onClick={selectAll}
+                onClick={() => onChange(options.map((o) => o.value))}
                 disabled={allSelected}
                 className="text-xs text-ds-accent hover:underline disabled:text-ds-text-disabled disabled:no-underline rounded-ds-xs ds-focus-ring"
               >
@@ -157,7 +92,7 @@ export default function MultiSelectDropdown({
               </button>
               <button
                 type="button"
-                onClick={clearAll}
+                onClick={() => onChange([])}
                 disabled={values.length === 0}
                 className="text-xs text-ds-text-2 hover:text-ds-text-1 disabled:text-ds-text-disabled rounded-ds-xs ds-focus-ring"
               >

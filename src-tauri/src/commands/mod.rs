@@ -10,9 +10,8 @@
 //     so EVERY struct that crosses the boundary needs
 //     `#[serde(rename_all = "camelCase")]` — otherwise the frontend's
 //     camelCase payload fails with "missing field ...". Wire DTOs live
-//     in the module that owns them (`core::types`, `risk`,
-//     `data_engine::realtime`), NOT here, so their alignment tests run
-//     in the scratch crate (this file is not included there).
+//     in their owning modules (`core::types`, `data_engine::realtime`),
+//     NOT here, so serde alignment tests stay decoupled from Tauri commands.
 pub mod accounts;
 pub mod market;
 pub mod orders;
@@ -24,7 +23,17 @@ pub mod system;
 // generates its `__tauri_command_name_*` / `__cmd__*` helpers in the
 // module where the function is defined — a plain `pub use` of the
 // function would not carry them, and `generate_handler!` would fail
-// with E0433 (PR-1.4 CI double-red, fixed here). Only the bus forwarder
+// with E0433. Only the bus forwarder
 // is re-exported: it is a plain function, and `lib.rs` calls it as
 // `commands::spawn_bus_forwarder`.
 pub use system::spawn_bus_forwarder;
+
+pub(crate) fn exec_deps(state: &crate::AppState) -> crate::execution::ExecDeps {
+    crate::execution::ExecDeps {
+        orders: state.orders.clone(),
+        sync: state.sync.clone(),
+        streams: state.streams.clone(),
+        catalog: state.catalog.clone(),
+        bus: state.bus.clone(),
+    }
+}

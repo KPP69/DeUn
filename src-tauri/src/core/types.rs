@@ -40,9 +40,9 @@ pub struct OrderRequest {
 /// without it serde expects snake_case (`account_id`, `order_type`) while
 /// the frontend sends camelCase, and the command fails with
 /// "missing field `account_id`" (real-machine incident 2026-11-26).
-/// Wire DTOs live here — not in `commands/` — so the serde alignment
-/// tests below run in the scratch crate; see `commands/mod.rs` for the
-/// two alignment rules that every new command must follow.
+/// Wire DTOs live here — not in `commands/` — so serde alignment tests
+/// stay decoupled from Tauri commands; see `commands/mod.rs` for the
+/// two alignment rules every new command must follow.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PlaceOrderInput {
@@ -52,7 +52,7 @@ pub struct PlaceOrderInput {
     pub order_type: String,
     pub quantity: f64,
     pub price: f64,
-    /// Reduce-only (PR-3.1.1): close / TP/SL orders set this.
+    /// Reduce-only: close / TP/SL orders set this.
     #[serde(default)]
     pub reduce_only: Option<bool>,
     /// Trigger price: when set, this is a trigger (TP/SL) order.
@@ -96,11 +96,13 @@ pub struct Order {
     /// Actual average fill price when `filled_quantity > 0.0`.
     #[serde(default)]
     pub average_fill_price: Option<f64>,
+    #[serde(default)]
+    pub reduce_only: bool,
+    #[serde(default)]
+    pub is_position_tpsl: bool,
 }
 
-/// Canonical order status (phase 5A §3, task-book §三.1). Serialized as
-/// the snake_case name, so the frontend and the console see the same
-/// words the task book uses.
+/// Canonical order status, serialized as snake_case across IPC and logs.
 ///
 /// Timeouts are NEVER treated as fills: a send that times out or whose
 /// outcome is unknown lands in `Unresolved` and must be reconciled by
@@ -163,15 +165,12 @@ impl OrderStatus {
     }
 }
 
-/// Canonical order record (phase 5A §3, field names per the §3 spec).
-/// `Order` above is the thin wire shape the adapter trait and
-/// `AppEvent::OrderUpdate` carry; this is the record the order store,
-/// the execution engine and the Trading page reason about. The two agree by
-/// construction (`Order::from_info`).
+/// Canonical order record used by the order store, execution engine,
+/// and Trading page. `Order` above is the thin wire shape carried by
+/// `ExchangeAdapter` and `AppEvent::OrderUpdate` (`Order::from`).
 ///
-/// `account_id` is not in the spec's wire shape but the order path
-/// routes by account, so it is kept. `remaining_quantity` is always
-/// `quantity - filled_quantity`, maintained by `apply_fill`.
+/// `remaining_quantity` is always `quantity - filled_quantity`,
+/// maintained by `apply_fill`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OrderInfo {
@@ -200,6 +199,10 @@ pub struct OrderInfo {
     /// or when the exchange did not report it).
     #[serde(default)]
     pub tpsl: Option<String>,
+    #[serde(default)]
+    pub reduce_only: bool,
+    #[serde(default)]
+    pub is_position_tpsl: bool,
     /// Last rejection / failure / reconciliation note, if any.
     pub error: Option<String>,
     /// Where the order came from: "manual", or "strategy:<id>" for a
@@ -217,8 +220,8 @@ impl OrderInfo {
     /// Submitted) are rejected — a state machine that accepts anything
     /// silently is not a state machine.
     ///
-    /// Rules (§3 spec §2; the chain is Pending → Submitted → Open →
-    /// PartiallyFilled → Filled, plus the terminal / abnormal states):
+    /// Legal transitions (Pending → Submitted → Open → PartiallyFilled → Filled,
+    /// plus terminal and abnormal states):
     /// - Pending → Submitted | Rejected | Failed
     /// - Submitted → Open | PartiallyFilled | Filled | Canceled |
     ///   Rejected | Failed (an IOC / market order can fill, or be
@@ -318,7 +321,9 @@ impl OrderInfo {
         }
         let qty = crate::core::precision::to_decimal(fill_qty);
         let price = crate::core::precision::to_decimal(fill_price);
-        let filled = crate::core::precision::to_decimal(self.filled_quantity) + qty;
+        let filled = crate::core::precision::to_decimal(self.filled_quantity)
+            .checked_add(qty)
+            .ok_or_else(|| "成交量累加溢出".to_string())?;
         let total = crate::core::precision::to_decimal(self.quantity);
         if filled > total {
             return Err(format!(
@@ -329,7 +334,16 @@ impl OrderInfo {
         let new_avg = match self.average_fill_price {
             Some(prev) => {
                 let prev_filled = crate::core::precision::to_decimal(self.filled_quantity);
-                (crate::core::precision::to_decimal(prev) * prev_filled + price * qty) / filled
+                let prev_notional = crate::core::precision::to_decimal(prev)
+                    .checked_mul(prev_filled)
+                    .ok_or_else(|| "成交均价计算溢出".to_string())?;
+                let fill_notional = price
+                    .checked_mul(qty)
+                    .ok_or_else(|| "成交金额计算溢出".to_string())?;
+                prev_notional
+                    .checked_add(fill_notional)
+                    .and_then(|n| n.checked_div(filled))
+                    .ok_or_else(|| "成交均价计算溢出".to_string())?
             }
             None => price,
         };
@@ -364,14 +378,15 @@ impl From<&OrderInfo> for Order {
             tpsl: info.tpsl.clone(),
             filled_quantity: info.filled_quantity,
             average_fill_price: info.average_fill_price,
+            reduce_only: info.reduce_only,
+            is_position_tpsl: info.is_position_tpsl,
         }
     }
 }
 
-/// One fill against an order (§3 spec field names). `fee_currency`
-/// matters because fees are not always in the settlement currency;
-/// `client_order_id` / `account_id` are kept for reconciliation and
-/// routing although the spec's wire shape omits them.
+/// One fill against an order. `fee_currency` is tracked explicitly
+/// because fees are not always denominated in the settlement currency;
+/// `client_order_id` and `account_id` are kept for reconciliation and routing.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TradeInfo {
@@ -405,6 +420,15 @@ pub struct OrderBook {
     pub ts: i64,
 }
 
+/// One realized funding payment row reported by a venue's funding ledger.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct FundingPayment {
+    pub symbol: String,
+    pub amount_usd: f64,
+    pub ts_ms: i64,
+}
+
 /// One open position in the live-account snapshot.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -415,6 +439,18 @@ pub struct LivePosition {
     pub entry_price: f64,
     pub mark_price: f64,
     pub unrealized_pnl: f64,
+    #[serde(default)]
+    pub liquidation_price: Option<f64>,
+    #[serde(default)]
+    pub margin_used: Option<f64>,
+    #[serde(default)]
+    pub is_isolated: Option<bool>,
+    #[serde(default)]
+    pub leverage: Option<f64>,
+    /// Cumulative funding cashflow since position open (USD; `+` received, `-` paid),
+    /// populated when the venue reports it via WS or REST.
+    #[serde(default)]
+    pub cum_funding_usd: Option<f64>,
 }
 
 /// Live read-only state of one connected real account, pushed on every
@@ -478,7 +514,7 @@ fn default_source_rest() -> String {
     "rest".to_string()
 }
 
-/// C17: graceful shutdown barrier for the strategy runner. Prevents new
+/// Graceful shutdown barrier for the strategy runner. Prevents new
 /// rounds from starting once `request_stop()` is called and lets
 /// `RunEvent::Exit` await all in-flight rounds up to a bounded timeout.
 pub struct ShutdownBarrier {
@@ -496,7 +532,7 @@ impl Drop for InflightGuard<'_> {
         if self
             .barrier
             .inflight
-            .fetch_sub(1, std::sync::atomic::Ordering::AcqRel)
+            .fetch_sub(1, std::sync::atomic::Ordering::SeqCst)
             == 1
         {
             self.barrier.notify.notify_waiters();
@@ -514,12 +550,12 @@ impl ShutdownBarrier {
     }
 
     pub fn is_stopping(&self) -> bool {
-        self.cancel.load(std::sync::atomic::Ordering::Acquire)
+        self.cancel.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     pub fn request_stop(&self) {
         self.cancel
-            .store(true, std::sync::atomic::Ordering::Release);
+            .store(true, std::sync::atomic::Ordering::SeqCst);
         self.notify.notify_waiters();
     }
 
@@ -528,11 +564,11 @@ impl ShutdownBarrier {
             return None;
         }
         self.inflight
-            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         if self.is_stopping() {
             if self
                 .inflight
-                .fetch_sub(1, std::sync::atomic::Ordering::AcqRel)
+                .fetch_sub(1, std::sync::atomic::Ordering::SeqCst)
                 == 1
             {
                 self.notify.notify_waiters();
@@ -542,13 +578,25 @@ impl ShutdownBarrier {
         Some(InflightGuard { barrier: self })
     }
 
+    pub async fn wait_stopping(&self) {
+        loop {
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.is_stopping() {
+                return;
+            }
+            notified.await;
+        }
+    }
+
     pub async fn wait_drained(&self, timeout: std::time::Duration) {
         let _ = tokio::time::timeout(timeout, async {
             loop {
                 let notified = self.notify.notified();
                 tokio::pin!(notified);
                 notified.as_mut().enable();
-                if self.inflight.load(std::sync::atomic::Ordering::Acquire) == 0 {
+                if self.inflight.load(std::sync::atomic::Ordering::SeqCst) == 0 {
                     return;
                 }
                 notified.await;
@@ -565,7 +613,7 @@ mod tests {
     fn info() -> OrderInfo {
         OrderInfo {
             order_id: String::new(),
-            client_order_id: "desss-test-1".to_string(),
+            client_order_id: "deun-test-1".to_string(),
             exchange_id: "hyperliquid".to_string(),
             account_id: "acc-1".to_string(),
             symbol: "BTC".to_string(),
@@ -583,6 +631,8 @@ mod tests {
             origin: "manual".to_string(),
             created_at: 0,
             updated_at: 0,
+            reduce_only: false,
+            is_position_tpsl: false,
         }
     }
 
@@ -682,7 +732,7 @@ mod tests {
         assert_eq!(w.status, OrderStatus::Submitted);
         assert_eq!(w.quantity, 0.01);
         assert_eq!(w.price, Some(90000.0));
-        assert_eq!(w.client_order_id, "desss-test-1");
+        assert_eq!(w.client_order_id, "deun-test-1");
     }
 
     #[test]
@@ -776,7 +826,7 @@ mod tests {
     fn order_info_serializes_with_camel_case_keys() {
         let json = serde_json::to_string(&info()).unwrap();
         assert!(
-            json.contains("\"clientOrderId\":\"desss-test-1\""),
+            json.contains("\"clientOrderId\":\"deun-test-1\""),
             "{json}"
         );
         assert!(json.contains("\"filledQuantity\""), "{json}");
@@ -801,5 +851,30 @@ mod tests {
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         drop(guard);
         waiter.await.expect("wait_drained completes on drop");
+    }
+
+    #[test]
+    fn apply_fill_overflow_returns_err_instead_of_panicking() {
+        let mut o = info();
+        o.quantity = 1e20;
+        o.remaining_quantity = 1e20;
+        o.filled_quantity = 1e18;
+        o.average_fill_price = Some(1e18);
+        o.status = OrderStatus::PartiallyFilled;
+        let res = o.apply_fill(1e18, 1e18, 10);
+        assert!(res.is_err(), "extreme Decimal notional must return Err");
+
+        // Decimal::MAX is ~7.9e28; adding two 5e28 values overflows checked_add.
+        let mut o2 = info();
+        o2.quantity = 1e29;
+        o2.remaining_quantity = 5e28;
+        o2.filled_quantity = 5e28;
+        o2.average_fill_price = None;
+        o2.status = OrderStatus::PartiallyFilled;
+        let res2 = o2.apply_fill(5e28, 1.0, 10);
+        assert!(
+            res2.is_err(),
+            "filled_quantity checked_add overflow must return Err"
+        );
     }
 }

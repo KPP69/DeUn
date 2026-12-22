@@ -26,7 +26,7 @@ import { useVenueStore } from "../store/useVenueStore";
 
 const COL_WIDTHS = ["14%", "14%", "16%", "22%", "22%", "12%"];
 
-export function sortPriceOf(m: MarketInfo, books: Record<string, OrderBook>): number {
+function sortPriceOf(m: MarketInfo, books: Record<string, OrderBook>): number {
   if (m.markPx != null && m.markPx > 0) return m.markPx;
   const book = books[`${m.exchangeId}:${m.symbol}`];
   const bid = book?.bids[0]?.[0] ?? m.bidPx;
@@ -274,6 +274,15 @@ function marketRowNodes({
   });
 }
 
+/** Pure visibility predicate for the top-bar Reset button on DataPage. */
+export function shouldShowDataReset(
+  query: string,
+  submittedQuery: string,
+  searched: boolean,
+): boolean {
+  return Boolean(query.trim() || submittedQuery || searched);
+}
+
 export default function DataPage() {
   const search = useMarketSearch();
   const { schemas } = useVenueSchemas();
@@ -306,16 +315,18 @@ export default function DataPage() {
     onRefresh,
   } = search;
 
+  const resultsRef = useRef(results);
+  resultsRef.current = results;
+
   // Lock row order ONLY on fresh search (`searchGen`) or explicit header sort toggle (`priceSort`).
   useEffect(() => {
     const { keys, allMissing } = computeLockedOrder(
-      results,
+      resultsRef.current,
       useLiveStore.getState().books,
       priceSort,
     );
     lockedWithoutPricesRef.current = allMissing;
     setOrderedKeys(keys);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [searchGen, priceSort]);
 
   // C31 + N25: If initial lock ran on cold start while all rows had missing prices (-1),
@@ -362,20 +373,22 @@ export default function DataPage() {
 
   const register = useShellActions((s) => s.register);
   const unregister = useShellActions((s) => s.unregister);
+  const showReset = shouldShowDataReset(query, submittedQuery, searched);
   useLayoutEffect(() => {
     register("data", {
       left: (
         <>
           <RefreshButton onClick={onRefresh} loading={refreshing} />
-          <Button variant="secondary" size="md" onClick={clearSearch}>
-            重置
-          </Button>
+          {showReset && (
+            <Button variant="secondary" size="md" onClick={clearSearch}>
+              重置
+            </Button>
+          )}
         </>
       ),
     });
     return () => unregister("data");
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [register, unregister, refreshing, onRefresh, clearSearch]);
+  }, [register, unregister, refreshing, onRefresh, clearSearch, showReset]);
 
   const submitSearch = useCallback(
     (override?: string) => {

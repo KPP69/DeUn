@@ -66,7 +66,32 @@ let lastVaultErrorLogged: string | null = null;
  * retried by the list reload, only by the manual 连接 button. */
 const connectTried = new Set<string>();
 
+/** Per-account generation counter so an in-flight connect() completing after
+ * disconnect() or remove() cannot resurrect the account in useLiveStore. */
+const connectGenById = new Map<string, number>();
+
+function bumpConnectGen(id: string): number {
+  const next = (connectGenById.get(id) ?? 0) + 1;
+  connectGenById.set(id, next);
+  return next;
+}
+
 export const useAccountStore = create<AccountState>((set, get) => {
+  /** Monotonic generation counter to drop stale in-flight fetchAll() responses. */
+  let fetchGen = 0;
+
+  /** Hydrate live snapshots while honoring an optional `fetchAll` generation guard. */
+  const runHydrateLive = async (expectedGen?: number) => {
+    try {
+      const requestStartedAt = Date.now();
+      const list = await api.listAccountLive();
+      if (expectedGen !== undefined && expectedGen !== fetchGen) return;
+      useLiveStore.getState().hydrateLiveBatch(list, requestStartedAt);
+    } catch {
+      // Live states hydrate again on the next list load.
+    }
+  };
+
   /** Connect every credentialed account that is not already live.
    * Runs after the list + live hydration; also after create/update
    * (they reload the list). */
@@ -74,7 +99,11 @@ export const useAccountStore = create<AccountState>((set, get) => {
     const live = useLiveStore.getState().live;
     for (const a of get().accounts) {
       if (!a.credentialConfigured) continue;
-      if (live[a.id] || connectTried.has(a.id)) continue;
+      if (live[a.id]) {
+        connectTried.add(a.id);
+        continue;
+      }
+      if (connectTried.has(a.id)) continue;
       connectTried.add(a.id);
       void get().connect(a.id, true);
     }
@@ -86,12 +115,14 @@ export const useAccountStore = create<AccountState>((set, get) => {
     error: null,
     listError: null,
     fetchAll: async () => {
+      const gen = ++fetchGen;
       set({ loading: true });
       try {
         const [accounts, vaultError] = await Promise.all([
           api.listAccounts(),
           api.getVaultStatus().catch(() => null),
         ]);
+        if (gen !== fetchGen) return;
         if (vaultError && vaultError !== lastVaultErrorLogged) {
           lastVaultErrorLogged = vaultError;
           consoleError(
@@ -101,9 +132,11 @@ export const useAccountStore = create<AccountState>((set, get) => {
           lastVaultErrorLogged = null;
         }
         set({ accounts, error: null, listError: null, loading: false });
-        await get().hydrateLive();
+        await runHydrateLive(gen);
+        if (gen !== fetchGen) return;
         autoConnect();
       } catch (e) {
+        if (gen !== fetchGen) return;
         consoleError(`加载账户列表失败：${errText(e)}`);
         set({ loading: false, listError: errText(e) });
       }
@@ -122,6 +155,13 @@ export const useAccountStore = create<AccountState>((set, get) => {
       try {
         await api.updateAccount(id, label, exchangeId, credentials, makerFeePct, takerFeePct);
         connectTried.delete(id);
+        const hasCredentialValues =
+          credentials !== null &&
+          Object.values(credentials).some((v) => String(v ?? "").trim() !== "");
+        if (hasCredentialValues) {
+          bumpConnectGen(id);
+          useLiveStore.getState().removeLive(id);
+        }
         await get().fetchAll();
         return true;
       } catch (e) {
@@ -130,10 +170,14 @@ export const useAccountStore = create<AccountState>((set, get) => {
       }
     },
     remove: async (id) => {
+      bumpConnectGen(id);
       try {
         await api.deleteAccount(id);
+        ++fetchGen;
+        connectGenById.delete(id);
         connectTried.delete(id);
         useLiveStore.getState().removeLive(id);
+        set((s) => ({ accounts: s.accounts.filter((a) => a.id !== id) }));
         await get().fetchAll();
         return true;
       } catch (e) {
@@ -145,9 +189,16 @@ export const useAccountStore = create<AccountState>((set, get) => {
       }
     },
     connect: async (id, silent = false) => {
+      const gen = bumpConnectGen(id);
       try {
         const a = await api.connectAccount(id);
-        useLiveStore.getState().setLive(a);
+        if (
+          connectGenById.get(id) !== gen ||
+          !get().accounts.some((acc) => acc.id === id)
+        ) {
+          return false;
+        }
+        useLiveStore.getState().setLive(a, true);
         return true;
       } catch (e) {
         // Backend logs the failure too; the manual button toasts it
@@ -158,23 +209,19 @@ export const useAccountStore = create<AccountState>((set, get) => {
       }
     },
     disconnect: async (id) => {
+      connectTried.add(id);
+      bumpConnectGen(id);
       try {
         await api.disconnectAccount(id);
       } catch (e) {
         toast.error(errText(e));
-        useLiveStore.getState().removeLive(id);
         return false;
       }
       useLiveStore.getState().removeLive(id);
       return true;
     },
     hydrateLive: async () => {
-      try {
-        const list = await api.listAccountLive();
-        useLiveStore.getState().hydrateLiveBatch(list);
-      } catch {
-        // Live states hydrate again on the next list load.
-      }
+      await runHydrateLive();
     },
   };
 });

@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from "react";
+import { useMemo, useRef, useState } from "react";
 import { useVenueSchemas } from "../hooks/useVenueSchemas";
 import type { AccountView, CredentialMap, VenueSchemaField } from "../lib/types";
 import { useAccountStore } from "../store/useAccountStore";
@@ -12,7 +12,7 @@ type Props = {
   onClose: () => void;
 };
 
-function validateField(field: VenueSchemaField, raw: string): string | null {
+export function validateField(field: VenueSchemaField, raw: string): string | null {
   const value = raw.trim();
   if (field.required && value === "") return `请填写${field.label}`;
   if (value === "") return null;
@@ -24,6 +24,95 @@ function validateField(field: VenueSchemaField, raw: string): string | null {
     if (field.forbidden?.includes(n)) return `${field.label} 的值 ${n} 不可用`;
   }
   return null;
+}
+
+export type AccountPayloadInput = {
+  isEdit: boolean;
+  label: string;
+  makerFeePct: string;
+  takerFeePct: string;
+  fields: VenueSchemaField[];
+  getRawValue: (f: VenueSchemaField) => string;
+};
+
+export type AccountPayloadResult =
+  | {
+      ok: true;
+      label: string;
+      makerFeePct: number;
+      takerFeePct: number;
+      credentials: CredentialMap | null;
+    }
+  | {
+      ok: false;
+      fieldErrors: Record<string, string>;
+      formError: string | null;
+    };
+
+/** Pure validator & payload builder for AccountModal (enforces edit-mode all-or-nothing credentials). */
+export function buildAccountPayload({
+  isEdit,
+  label,
+  makerFeePct,
+  takerFeePct,
+  fields,
+  getRawValue,
+}: AccountPayloadInput): AccountPayloadResult {
+  const errors: Record<string, string> = {};
+  if (label.trim() === "") errors.label = "请填写账户名";
+  const parsedMakerFee = makerFeePct.trim() === "" ? 0 : Number(makerFeePct.trim());
+  const parsedTakerFee = takerFeePct.trim() === "" ? 0 : Number(takerFeePct.trim());
+  if (!Number.isFinite(parsedMakerFee) || parsedMakerFee < -0.5 || parsedMakerFee > 10) {
+    errors.makerFeePct = "Maker 费率需在 -0.5% ~ 10% 之间";
+  }
+  if (!Number.isFinite(parsedTakerFee) || parsedTakerFee < 0 || parsedTakerFee > 10) {
+    errors.takerFeePct = "Taker 费率需在 0% ~ 10% 之间";
+  }
+  const filled = fields.filter((f) => getRawValue(f).trim() !== "");
+  let credentials: CredentialMap | null = null;
+  let formError: string | null = null;
+
+  if (!isEdit || filled.length > 0) {
+    for (const f of fields) {
+      const err = validateField(f, getRawValue(f));
+      if (err) errors[f.key] = err;
+    }
+    if (Object.keys(errors).length > 0) {
+      if (isEdit && errors.label === undefined) {
+        formError = "更新凭证时请填写完整。";
+      }
+      return { ok: false, fieldErrors: errors, formError };
+    }
+    credentials = {};
+    for (const f of fields) {
+      const raw = getRawValue(f).trim();
+      credentials[f.key] = f.kind === "number" ? Number(raw) : raw;
+    }
+  }
+  if (Object.keys(errors).length > 0) {
+    return { ok: false, fieldErrors: errors, formError };
+  }
+  return {
+    ok: true,
+    label: label.trim(),
+    makerFeePct: parsedMakerFee,
+    takerFeePct: parsedTakerFee,
+    credentials,
+  };
+}
+
+/** Route a credential field edit so `password` secrets stay in component-local state and never enter `useAccountUiStore`. */
+export function routeAccountFieldInput(
+  field: VenueSchemaField,
+  value: string,
+  setSecret: (key: string, v: string) => void,
+  setPublic: (key: string, v: string) => void,
+): void {
+  if (field.kind === "password") {
+    setSecret(field.key, value);
+  } else {
+    setPublic(field.key, value);
+  }
 }
 
 function fieldForBackendError(message: string, fields: VenueSchemaField[]): string | null {
@@ -57,6 +146,7 @@ export default function AccountModal({ open, editing, onClose }: Props) {
   const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
   const [formError, setFormError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
+  const submittingRef = useRef(false);
 
   const def = useMemo(
     () =>
@@ -85,66 +175,51 @@ export default function AccountModal({ open, editing, onClose }: Props) {
   }
 
   async function submit() {
+    if (submittingRef.current) return;
     setFieldErrors({});
     setFormError(null);
-    const errors: Record<string, string> = {};
-    if (label.trim() === "") errors.label = "请填写账户名";
-    const parsedMakerFee = makerFeePct.trim() === "" ? 0 : Number(makerFeePct.trim());
-    const parsedTakerFee = takerFeePct.trim() === "" ? 0 : Number(takerFeePct.trim());
-    if (!Number.isFinite(parsedMakerFee) || parsedMakerFee < 0 || parsedMakerFee > 10) {
-      errors.makerFeePct = "Maker 费率需在 0% ~ 10% 之间";
-    }
-    if (!Number.isFinite(parsedTakerFee) || parsedTakerFee < 0 || parsedTakerFee > 10) {
-      errors.takerFeePct = "Taker 费率需在 0% ~ 10% 之间";
-    }
     if (!def) {
       setFormError("交易所信息加载中，请稍后再试");
       return;
     }
-    const filled = fields.filter((f) => getRawValue(f).trim() !== "");
-    let credentials: CredentialMap | null = null;
-
-    if (!isEdit || filled.length > 0) {
-      for (const f of fields) {
-        const err = validateField(f, getRawValue(f));
-        if (err) errors[f.key] = err;
-      }
-      if (Object.keys(errors).length > 0) {
-        if (isEdit && errors.label === undefined) {
-          setFormError("更新凭证时请填写完整。");
-        }
-        setFieldErrors(errors);
-        return;
-      }
-      credentials = {};
-      for (const f of fields) {
-        const raw = getRawValue(f).trim();
-        credentials[f.key] = f.kind === "number" ? Number(raw) : raw;
-      }
-    }
-    if (Object.keys(errors).length > 0) {
-      setFieldErrors(errors);
+    const built = buildAccountPayload({
+      isEdit,
+      label,
+      makerFeePct,
+      takerFeePct,
+      fields,
+      getRawValue,
+    });
+    if (!built.ok) {
+      setFieldErrors(built.fieldErrors);
+      setFormError(built.formError);
       return;
     }
 
+    submittingRef.current = true;
     setSubmitting(true);
-    const ok = isEdit
-      ? await update(
-          editing.id,
-          label.trim(),
-          exchangeId,
-          credentials,
-          parsedMakerFee,
-          parsedTakerFee,
-        )
-      : await create(
-          label.trim(),
-          def.id,
-          credentials ?? {},
-          parsedMakerFee,
-          parsedTakerFee,
-        );
-    setSubmitting(false);
+    let ok = false;
+    try {
+      ok = isEdit
+        ? await update(
+            editing.id,
+            built.label,
+            exchangeId,
+            built.credentials,
+            built.makerFeePct,
+            built.takerFeePct,
+          )
+        : await create(
+            built.label,
+            def.id,
+            built.credentials ?? {},
+            built.makerFeePct,
+            built.takerFeePct,
+          );
+    } finally {
+      submittingRef.current = false;
+      setSubmitting(false);
+    }
     if (ok) {
       close();
     } else {
@@ -295,13 +370,14 @@ export default function AccountModal({ open, editing, onClose }: Props) {
                   type={f.kind === "password" ? "password" : f.kind === "number" ? "number" : "text"}
                   value={getRawValue(f)}
                   autoComplete="off"
-                  onChange={(e) => {
-                    if (f.kind === "password") {
-                      setSecretValues((s) => ({ ...s, [f.key]: e.target.value }));
-                    } else {
-                      setFieldValue(f.key, e.target.value);
-                    }
-                  }}
+                  onChange={(e) =>
+                    routeAccountFieldInput(
+                      f,
+                      e.target.value,
+                      (k, v) => setSecretValues((s) => ({ ...s, [k]: v })),
+                      setFieldValue,
+                    )
+                  }
                   placeholder={isEdit ? "留空保留原凭证" : undefined}
                   error={fieldErrors[f.key]}
                 />

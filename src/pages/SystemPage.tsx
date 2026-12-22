@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { openPath } from "@tauri-apps/plugin-opener";
 import { Button, Input, Skeleton } from "../components/ui";
 import ThemeSwitcher from "../components/ThemeSwitcher";
@@ -11,13 +11,20 @@ import { useVenueStore } from "../store/useVenueStore";
 
 const CARD = "bg-ds-panel border border-ds-line rounded-ds-md shadow-ds-card p-4";
 
+/** Pure dirty predicate for the local proxy input vs. persisted config. */
+export function isProxyDirty(input: string, configured: string | null | undefined): boolean {
+  return input.trim() !== (configured ?? "").trim();
+}
+
 export default function SystemPage() {
   const proxy = useInvoke(() => api.getProxy(), []);
   const catalog = useInvoke(() => api.getCatalogStatus(), []);
   const appInfo = useAppStore((s) => s.appInfo);
   const loadAppInfo = useAppStore((s) => s.loadAppInfo);
   const [input, setInput] = useState("");
+  const [savedProxy, setSavedProxy] = useState<string | null | undefined>(undefined);
   const [saving, setSaving] = useState(false);
+  const savingRef = useRef(false);
   const names = useVenueStore((s) => s.names);
   const venueName = (id: string) => names[id] ?? id;
 
@@ -26,17 +33,25 @@ export default function SystemPage() {
   }, [loadAppInfo]);
 
   useEffect(() => {
-    if (proxy.data) setInput(proxy.data.custom ?? "");
+    if (proxy.data) {
+      setInput(proxy.data.custom ?? "");
+      setSavedProxy(proxy.data.custom ?? null);
+    }
   }, [proxy.data]);
 
   const save = async () => {
+    if (savingRef.current) return;
+    savingRef.current = true;
     setSaving(true);
     try {
-      await api.setProxy(input);
+      const updated = await api.setProxy(input);
+      setInput(updated.custom ?? "");
+      setSavedProxy(updated.custom ?? null);
       proxy.refresh();
     } catch (e) {
       toast.error(e instanceof Error ? e.message : String(e));
     } finally {
+      savingRef.current = false;
       setSaving(false);
     }
   };
@@ -54,7 +69,7 @@ export default function SystemPage() {
       <div className={CARD}>
         <div className="text-base font-semibold text-ds-text-1 mb-1">外观主题</div>
         <div className="text-[13px] text-ds-text-2 mb-3 leading-relaxed">
-          深色（默认）/ 暖纸，切换后立即生效并保存在本机。
+          深色（默认）/ 石纸，切换后立即生效并保存在本机。
         </div>
         <ThemeSwitcher />
       </div>
@@ -72,7 +87,16 @@ export default function SystemPage() {
               placeholder="http://127.0.0.1:7897"
             />
           </div>
-          <Button onClick={() => void save()} loading={saving}>
+          <Button
+            onClick={() => void save()}
+            loading={saving}
+            disabled={
+              !proxy.data ||
+              proxy.loading ||
+              !isProxyDirty(input, savedProxy !== undefined ? savedProxy : proxy.data.custom) ||
+              saving
+            }
+          >
             保存
           </Button>
         </div>
@@ -83,7 +107,7 @@ export default function SystemPage() {
         ) : proxy.error && !proxy.data ? (
           <div className="mt-2 flex items-center gap-2 text-xs text-ds-down">
             <span>代理设置加载失败：{proxy.error}</span>
-            <Button variant="ghost" size="sm" onClick={() => proxy.refresh()}>
+            <Button variant="secondary" size="sm" onClick={() => proxy.refresh()}>
               重试
             </Button>
           </div>
@@ -121,7 +145,7 @@ export default function SystemPage() {
         ) : catalog.error && !catalog.data ? (
           <div className="flex items-center gap-2 text-xs text-ds-down">
             <span>目录状态加载失败：{catalog.error}</span>
-            <Button variant="ghost" size="sm" onClick={() => catalog.refresh()}>
+            <Button variant="secondary" size="sm" onClick={() => catalog.refresh()}>
               重试
             </Button>
           </div>
@@ -194,7 +218,7 @@ export default function SystemPage() {
         ) : catalog.error && !catalog.data ? (
           <div className="flex items-center gap-2 text-xs text-ds-down">
             <span>目录状态加载失败：{catalog.error}</span>
-            <Button variant="ghost" size="sm" onClick={() => catalog.refresh()}>
+            <Button variant="secondary" size="sm" onClick={() => catalog.refresh()}>
               重试
             </Button>
           </div>

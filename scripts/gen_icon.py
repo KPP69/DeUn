@@ -1,4 +1,4 @@
-"""Generate DeSSS geometric 'De' + 3-bar app icons (binaries, not committed).
+"""Generate DeUn geometric 'De' + 3-bar app icons (binaries, not committed).
 
 Writes src-tauri/icons/icon.png (512x512) and src-tauri/icons/icon.ico
 (256x256 PNG embedded in an ICO container, required by tauri-build on
@@ -13,15 +13,15 @@ root = pathlib.Path(__file__).resolve().parent.parent
 icons_dir = root / "src-tauri" / "icons"
 icons_dir.mkdir(parents=True, exist_ok=True)
 
-# Proposal 3 universal app icon palette (viewBox 112x112):
-BG_TL = (29, 36, 44)        # #1D242C top-left gradient stop
-BG_BR = (16, 20, 25)        # #101419 bottom-right gradient stop
-BORDER_RGB = (57, 70, 85)   # #394655 outer border
-FG_RGB = (244, 239, 230)    # #F4EFE6 warm white 'De'
-BAR1_RGB = (75, 91, 110)    # #4B5B6E slate bar
-BAR2_RGB = (226, 168, 100)  # #E2A864 amber bar
-BAR3_L = (46, 196, 182)     # #2EC4B6 mint-teal gradient start
-BAR3_R = (92, 224, 210)     # #5CE0D2 mint-teal gradient end
+# Matte Carbon universal app icon palette (viewBox 112x112):
+BG_TL = (27, 30, 34)        # #1B1E22 top-left gradient stop
+BG_BR = (21, 23, 26)        # #15171A bottom-right gradient stop
+BORDER_RGB = (60, 67, 76)   # #3C434C outer border
+FG_RGB = (214, 217, 212)    # #D6D9D4 soft warm silver 'De'
+BAR1_RGB = (136, 141, 147)  # #888D93 muted slate bar
+BAR2_RGB = (194, 152, 86)   # #C29856 matte ochre-gold bar
+BAR3_L = (96, 152, 166)     # #6098A6 matte teal gradient start
+BAR3_R = (110, 165, 178)    # #6EA5B2 matte teal gradient end
 
 
 def _cubic(p0, p1, p2, p3, steps=24):

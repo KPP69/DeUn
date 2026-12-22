@@ -1,7 +1,14 @@
 import { describe, expect, it } from "vitest";
 import fc from "fast-check";
-import { DEFAULT_PARAMS, type StrategyFormValues } from "../types";
+import {
+  DEFAULT_PARAMS,
+  DEFAULT_ROTATION_PARAMS,
+  toNativeSymbol,
+  type StrategyFormValues,
+  type VenueSchema,
+} from "../types";
 import { validateSpreadForm } from "../../components/strategy/spread/validate";
+import { validateRotationForm, ROTATION_NUMERIC_KEYS } from "../../components/strategy/rotation/validate";
 import { useStrategyUiStore } from "../../store/useStrategyUiStore";
 
 function mkForm(overrides: Partial<StrategyFormValues> = {}): StrategyFormValues {
@@ -23,41 +30,184 @@ function mkForm(overrides: Partial<StrategyFormValues> = {}): StrategyFormValues
 }
 
 describe("Strategy form real validation property tests", () => {
-  it("validateSpreadForm enforces autoPoolSize integer bounds [0, 200] in BOTH auto and manual modes", () => {
+  it("validateSpreadForm enforces autoPoolSize integer bounds [0, 200] in auto mode (rejecting floats & out-of-range)", () => {
     fc.assert(
       fc.property(
-        fc.constantFrom<"auto" | "manual">("auto", "manual"),
-        fc.integer({ min: -50, max: 350 }),
-        (mode, poolSize) => {
-          const base = mkForm({
-            mode,
-            legA: { exchangeId: "arcus", accountId: "acc-a", symbol: mode === "manual" ? "NVDA" : "" },
-            legB: { exchangeId: "ondoperps", accountId: "acc-b", symbol: mode === "manual" ? "NVDA" : "" },
-          });
+        fc.oneof(
+          fc.integer({ min: -50, max: 350 }),
+          fc.double({ min: 0.1, max: 199.9, noNaN: true, noDefaultInfinity: true }).filter((n) => !Number.isInteger(n)),
+        ),
+        (poolSize) => {
+          const base = mkForm({ mode: "auto" });
           base.params.autoPoolSize = String(poolSize);
-          const ranked =
-            mode === "manual"
-              ? [
-                  {
-                    baseSymbol: "NVDA",
-                    symbolA: "NVDA-USD",
-                    symbolB: "NVDA-USD.P",
-                    spreadBps: 1,
-                    maxLeverageA: 10,
-                    maxLeverageB: 10,
-                    maxLeverage: 10,
-                    priceA: 130,
-                    priceB: 130,
-                    volume24hUsd: 1_000_000,
-                  },
-                ]
-              : null;
-          const res = validateSpreadForm(base, ranked, null, null);
-          if (poolSize >= 0 && poolSize <= 200) {
+          const res = validateSpreadForm(base, null, null, null);
+          if (Number.isInteger(poolSize) && poolSize >= 0 && poolSize <= 200) {
             expect(res.ok).toBe(true);
           } else {
             expect(res.ok).toBe(false);
             if (!res.ok) expect(res.errors.autoPoolSize).toBeTruthy();
+          }
+        },
+      ),
+      { numRuns: 150 },
+    );
+  });
+
+  it("validateSpreadForm zeroes leverageA, leverageB, and leg symbols in auto mode regardless of stale form values", () => {
+    fc.assert(
+      fc.property(
+        fc.integer({ min: 1, max: 100 }),
+        fc.integer({ min: 1, max: 100 }),
+        fc.string({ minLength: 1, maxLength: 12 }),
+        (levA, levB, staleSym) => {
+          const form = mkForm({
+            mode: "auto",
+            legA: { exchangeId: "arcus", accountId: "acc-a", symbol: staleSym },
+            legB: { exchangeId: "ondoperps", accountId: "acc-b", symbol: staleSym },
+          });
+          form.params.leverageA = String(levA);
+          form.params.leverageB = String(levB);
+          const res = validateSpreadForm(form, null, null, null);
+          expect(res.ok).toBe(true);
+          if (res.ok) {
+            expect(res.input.params.leverageA).toBe(0);
+            expect(res.input.params.leverageB).toBe(0);
+            expect(res.input.legA.symbol).toBe("");
+            expect(res.input.legB.symbol).toBe("");
+          }
+        },
+      ),
+      { numRuns: 100 },
+    );
+  });
+
+  it("validateSpreadForm enforces takeFraction in (0, 1]", () => {
+    fc.assert(
+      fc.property(
+        fc.double({ min: -5, max: 5, noNaN: true, noDefaultInfinity: true }),
+        (tf) => {
+          const form = mkForm({ mode: "auto" });
+          form.params.takeFraction = String(tf);
+          const res = validateSpreadForm(form, null, null, null);
+          const valid = tf > 0 && tf <= 1;
+          expect(res.ok).toBe(valid);
+          if (!res.ok) expect(res.errors.takeFraction).toBeTruthy();
+        },
+      ),
+      { numRuns: 150 },
+    );
+  });
+
+  it("validateSpreadForm enforces inventoryFloorFrac in [0, 1]", () => {
+    fc.assert(
+      fc.property(
+        fc.double({ min: -5, max: 5, noNaN: true, noDefaultInfinity: true }),
+        (floorFrac) => {
+          const form = mkForm({ mode: "auto" });
+          form.params.inventoryFloorFrac = String(floorFrac);
+          const res = validateSpreadForm(form, null, null, null);
+          const valid = floorFrac >= 0 && floorFrac <= 1;
+          expect(res.ok).toBe(valid);
+          if (!res.ok) expect(res.errors.inventoryFloorFrac).toBeTruthy();
+        },
+      ),
+      { numRuns: 150 },
+    );
+  });
+
+  it("validateSpreadForm enforces maxConsecutiveFailures as a u32 integer [0, 0xffff_ffff]", () => {
+    fc.assert(
+      fc.property(
+        fc.oneof(
+          fc.integer({ min: -20, max: 100 }),
+          fc.constantFrom(0xffff_ffff, 0x1_0000_0000, 5_000_000_000),
+          fc.double({ min: 0.05, max: 20, noNaN: true, noDefaultInfinity: true }).filter((n) => !Number.isInteger(n)),
+        ),
+        (failures) => {
+          const form = mkForm({ mode: "auto" });
+          form.params.maxConsecutiveFailures = String(failures);
+          const res = validateSpreadForm(form, null, null, null);
+          const valid = Number.isInteger(failures) && failures >= 0 && failures <= 0xffff_ffff;
+          expect(res.ok).toBe(valid);
+          if (!res.ok) expect(res.errors.maxConsecutiveFailures).toBeTruthy();
+        },
+      ),
+      { numRuns: 150 },
+    );
+  });
+
+  it("toNativeSymbol is idempotent across prefixed and unprefixed venues", () => {
+    const schemas: VenueSchema[] = [
+      {
+        id: "entropy",
+        name: "Entropy",
+        symbolPrefix: "xyz:",
+        capabilities: { trading: true, triggerOrders: true, accountWs: true },
+        fields: [],
+      },
+      {
+        id: "hyperliquid",
+        name: "Hyperliquid",
+        capabilities: { trading: true, triggerOrders: true, accountWs: true },
+        fields: [],
+      },
+    ];
+    fc.assert(
+      fc.property(
+        fc.constantFrom("entropy", "hyperliquid", "unknown"),
+        fc.oneof(
+          fc.string({ minLength: 1, maxLength: 12 }),
+          fc.string({ minLength: 1, maxLength: 12 }).map((s) => `xyz:${s}`),
+        ),
+        (exchangeId, sym) => {
+          const once = toNativeSymbol(exchangeId, sym, schemas);
+          const twice = toNativeSymbol(exchangeId, once, schemas);
+          expect(twice).toBe(once);
+          if (exchangeId === "entropy") {
+            expect(once.startsWith("xyz:")).toBe(true);
+          } else {
+            expect(once).toBe(sym);
+          }
+        },
+      ),
+      { numRuns: 150 },
+    );
+  });
+
+  it("validateSpreadForm ignores arbitrary invalid autoPoolSize strings in manual mode and falls back to default", () => {
+    const ranked = [
+      {
+        baseSymbol: "NVDA",
+        symbolA: "NVDA-USD",
+        symbolB: "NVDA-USD.P",
+        spreadBps: 1,
+        maxLeverageA: 10,
+        maxLeverageB: 10,
+        maxLeverage: 10,
+        priceA: 130,
+        priceB: 130,
+        volume24hUsd: 1_000_000,
+      },
+    ];
+    fc.assert(
+      fc.property(
+        fc.oneof(
+          fc.string({ minLength: 1, maxLength: 16 }),
+          fc.integer({ min: -500, max: -1 }).map(String),
+          fc.integer({ min: 201, max: 9999 }).map(String),
+          fc.constantFrom("abc", "NaN", "Infinity", "12.5", "-0.1", "99999"),
+        ),
+        (badPoolSize) => {
+          const base = mkForm({
+            mode: "manual",
+            legA: { exchangeId: "arcus", accountId: "acc-a", symbol: "NVDA" },
+            legB: { exchangeId: "ondoperps", accountId: "acc-b", symbol: "NVDA" },
+          });
+          base.params.autoPoolSize = badPoolSize;
+          const res = validateSpreadForm(base, ranked, null, null);
+          expect(res.ok).toBe(true);
+          if (res.ok) {
+            expect(res.input.params.autoPoolSize).toBe(DEFAULT_PARAMS.autoPoolSize ?? 200);
           }
         },
       ),
@@ -70,7 +220,8 @@ describe("Strategy form real validation property tests", () => {
     expect(DEFAULT_PARAMS.autoPoolSize).toBe(200);
     expect(DEFAULT_PARAMS.upperBps).toBe(10);
     expect(DEFAULT_PARAMS.lowerBps).toBe(10);
-    expect(DEFAULT_PARAMS.legSlippageBps).toBe(20);
+    expect(DEFAULT_PARAMS.persistSec).toBe(1);
+    expect(DEFAULT_PARAMS.legSlippageBps).toBe(15);
     expect(DEFAULT_PARAMS.hedgeSlippageBps).toBe(20);
     expect(DEFAULT_PARAMS.autoMinUpperBps).toBe(4);
     expect(DEFAULT_PARAMS.autoMinLowerBps).toBe(4);
@@ -158,5 +309,109 @@ describe("Strategy form real validation property tests", () => {
     expect(JSON.stringify(useStrategyUiStore.getState().draft)).not.toBe(snap0);
     useStrategyUiStore.getState().backToList();
     expect(useStrategyUiStore.getState().view).toBe("list");
+  });
+});
+
+describe("validateRotationForm property invariants", () => {
+  it("accepts blank numeric strings by falling back to DEFAULT_ROTATION_PARAMS", () => {
+    const blankParams = Object.fromEntries(ROTATION_NUMERIC_KEYS.map((k) => [k, ""])) as Record<
+      (typeof ROTATION_NUMERIC_KEYS)[number],
+      string
+    >;
+    const res = validateRotationForm({
+      id: null,
+      legA: { exchangeId: "hyperliquid", accountId: "acc-a", symbol: "" },
+      legB: { exchangeId: "arcus", accountId: "acc-b", symbol: "" },
+      params: blankParams,
+      makerLegMode: "AutoLowFee",
+      protectOrders: true,
+      enabled: true,
+      recordOnly: false,
+    });
+    expect(res.ok).toBe(true);
+    if (res.ok) {
+      expect(res.input.params).toEqual(DEFAULT_ROTATION_PARAMS);
+    }
+  });
+
+  it("rejects out-of-range minCorridorPct and protectLiqBufferPct", () => {
+    fc.assert(
+      fc.property(
+        fc.double({ min: 80.1, max: 200.0, noNaN: true }),
+        (badCorr) => {
+          const base = Object.fromEntries(
+            ROTATION_NUMERIC_KEYS.map((k) => [k, String(DEFAULT_ROTATION_PARAMS[k])]),
+          ) as Record<(typeof ROTATION_NUMERIC_KEYS)[number], string>;
+          const res = validateRotationForm({
+            id: null,
+            legA: { exchangeId: "hyperliquid", accountId: "acc-a", symbol: "" },
+            legB: { exchangeId: "arcus", accountId: "acc-b", symbol: "" },
+            params: {
+              ...base,
+              minCorridorPct: String(badCorr),
+            },
+            makerLegMode: "AutoLowFee",
+            protectOrders: true,
+            enabled: true,
+            recordOnly: false,
+          });
+          expect(res.ok).toBe(false);
+          if (!res.ok) expect(res.errors.minCorridorPct).toBeTruthy();
+        },
+      ),
+      { numRuns: 50 },
+    );
+  });
+
+  it("validateRotationForm enforces minAprPct in [-1000, 100_000]", () => {
+    const base = Object.fromEntries(
+      ROTATION_NUMERIC_KEYS.map((k) => [k, String(DEFAULT_ROTATION_PARAMS[k])]),
+    ) as Record<(typeof ROTATION_NUMERIC_KEYS)[number], string>;
+    for (const [val, expectedOk] of [
+      [-1000, true],
+      [0, true],
+      [100_000, true],
+      [-1000.1, false],
+      [100_000.1, false],
+    ] as const) {
+      const res = validateRotationForm({
+        id: null,
+        legA: { exchangeId: "hyperliquid", accountId: "acc-a", symbol: "" },
+        legB: { exchangeId: "arcus", accountId: "acc-b", symbol: "" },
+        params: { ...base, minAprPct: String(val) },
+        makerLegMode: "AutoLowFee",
+        protectOrders: true,
+        enabled: true,
+        recordOnly: false,
+      });
+      expect(res.ok).toBe(expectedOk);
+      if (!res.ok) expect(res.errors.minAprPct).toBeTruthy();
+    }
+  });
+
+
+  it("validateRotationForm enforces protectLiqBufferPct in [0.2, 25]", () => {
+    const base = Object.fromEntries(
+      ROTATION_NUMERIC_KEYS.map((k) => [k, String(DEFAULT_ROTATION_PARAMS[k])]),
+    ) as Record<(typeof ROTATION_NUMERIC_KEYS)[number], string>;
+    for (const [val, expectedOk] of [
+      [0.1, false],
+      [0.2, true],
+      [25, true],
+      [25.1, false],
+    ] as const) {
+      const res = validateRotationForm({
+        id: null,
+        legA: { exchangeId: "hyperliquid", accountId: "acc-a", symbol: "" },
+        legB: { exchangeId: "arcus", accountId: "acc-b", symbol: "" },
+        params: { ...base, protectLiqBufferPct: String(val) },
+        makerLegMode: "AutoLowFee",
+        protectOrders: true,
+        enabled: true,
+        recordOnly: false,
+      });
+      expect(res.ok).toBe(expectedOk);
+      if (!res.ok) expect(res.errors.protectLiqBufferPct).toBeTruthy();
+    }
   });
 });

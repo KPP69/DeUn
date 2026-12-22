@@ -1,15 +1,18 @@
-import React, { useEffect } from "react";
+import { Suspense, lazy, useEffect } from "react";
 import AppShell from "./components/AppShell";
 import ErrorBoundary from "./components/ErrorBoundary";
+import PageState from "./components/PageState";
 import { useLiveStream } from "./hooks/useLiveStream";
 import { useVenueSchemas } from "./hooks/useVenueSchemas";
+import { useAccountStore } from "./store/useAccountStore";
 import { useAppStore, type PageKey } from "./store/useAppStore";
 import { useConsoleStore } from "./store/useConsoleStore";
-import AccountPage from "./pages/AccountPage";
-import StrategyPage from "./pages/StrategyPage";
 import TradingPage from "./pages/TradingPage";
-import DataPage from "./pages/DataPage";
-import SystemPage from "./pages/SystemPage";
+
+const AccountPage = lazy(() => import("./pages/AccountPage"));
+const StrategyPage = lazy(() => import("./pages/StrategyPage"));
+const DataPage = lazy(() => import("./pages/DataPage"));
+const SystemPage = lazy(() => import("./pages/SystemPage"));
 
 const PAGE_TITLES: Record<PageKey, string> = {
   account: "账户",
@@ -21,7 +24,7 @@ const PAGE_TITLES: Record<PageKey, string> = {
 
 const PAGE_KEYS: PageKey[] = ["account", "strategy", "trading", "data", "system"];
 
-export type GlobalShortcutMatch =
+type GlobalShortcutMatch =
   | { kind: "page"; index: number }
   | { kind: "console" }
   | null;
@@ -45,6 +48,10 @@ export default function App() {
 
   useLiveStream();
   useVenueSchemas();
+
+  useEffect(() => {
+    void useAccountStore.getState().fetchAll();
+  }, []);
 
   useEffect(() => {
     const fromHash = () => {
@@ -80,11 +87,13 @@ export default function App() {
   return (
     <ErrorBoundary>
       <AppShell title={PAGE_TITLES[page]}>
-        {page === "account" && <AccountPage />}
-        {page === "strategy" && <StrategyPage />}
-        {page === "trading" && <TradingPage />}
-        {page === "data" && <DataPage />}
-        {page === "system" && <SystemPage />}
+        <Suspense fallback={<PageState loading />}>
+          {page === "account" && <AccountPage />}
+          {page === "strategy" && <StrategyPage />}
+          {page === "trading" && <TradingPage />}
+          {page === "data" && <DataPage />}
+          {page === "system" && <SystemPage />}
+        </Suspense>
       </AppShell>
     </ErrorBoundary>
   );

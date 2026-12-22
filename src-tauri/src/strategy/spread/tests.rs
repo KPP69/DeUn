@@ -304,7 +304,7 @@ async fn spread_margin_unknown_rejects_as_unavailable() {
 async fn spread_pairs_cap_blocks_adding_but_allows_closing() {
     let now = now_ms();
     let h = harness(now).await;
-    set_margin_params(&h.deps, &h.inst_id, 10000.0, 1.0, 1.0, 1.0);
+    set_margin_params(&h.deps, &h.inst_id, 10000.0, 1.0, 1.0);
     // Short A 0.11 ≈ 2 pairs at mid ~91005 (0.11 * 91005 / 5000).
     // The wide books fire SellA, which would add to the short.
     set_position(&h.deps, "acc-a", "BTC", "short", 0.11);
@@ -355,7 +355,6 @@ async fn three_consecutive_misses_trigger_cooldown_until_elapsed() {
     let mut input = testkit::input();
     input.id = Some(h.inst_id.clone());
     input.params.cooldown_sec = 10.0;
-    input.params.pairs = 2.0;
     crate::strategy::save_strategy(&h.deps.db, &h.deps.exec.sync, input)
         .expect("save cooldown");
     invalidate_strategy_cache(&h.deps.db);
@@ -686,7 +685,7 @@ proptest::proptest! {
 mod prop_tests {
     use proptest::prelude::*;
 
-    use crate::strategy::spread::signal::{evaluate_detailed, SpreadState};
+    use crate::strategy::spread::signal::{evaluate_detailed, LegMarket, SpreadState};
     use crate::strategy::spread::{evaluate, BookSnapshot, MarketSpec};
     use crate::strategy::testkit;
 
@@ -730,7 +729,6 @@ mod prop_tests {
             p.margin_per_leg_usd = margin;
             p.leverage_a = lev;
             p.leverage_b = lev;
-            p.pairs = 2.0;
             p.upper_bps = 10.0;
             p.lower_bps = 10.0;
             p.midline_bps = 0.0;
@@ -738,19 +736,19 @@ mod prop_tests {
             p.take_fraction = 1.0;
 
             let mut st = SpreadState::default();
-            if let Some(intents) = evaluate(&book_a, &book_b, &spec_a, &spec_b, &p, &mut st, net_qty, 10_000) {
+            if let Some(intents) = evaluate(LegMarket { book: &book_a, spec: &spec_a }, LegMarket { book: &book_b, spec: &spec_b }, &p, &mut st, net_qty, 10_000) {
                 let qty = intents[0].quantity;
                 prop_assert!(qty <= net_qty + 1e-9, "closing qty {qty} exceeded net_qty {net_qty}");
             }
 
             let mut st_open = SpreadState::default();
-            if let Some(intents) = evaluate(&book_a, &book_b, &spec_a, &spec_b, &p, &mut st_open, 0.0, 10_000) {
+            if let Some(intents) = evaluate(LegMarket { book: &book_a, spec: &spec_a }, LegMarket { book: &book_b, spec: &spec_b }, &p, &mut st_open, 0.0, 10_000) {
                 let qty = intents[0].quantity;
                 prop_assert!(qty * ask_b1 <= margin * lev + 1e-6);
             }
 
             let mut st_dust = SpreadState::default();
-            let dust_res = evaluate(&book_a, &book_b, &spec_a, &spec_b, &p, &mut st_dust, 0.004, 10_000);
+            let dust_res = evaluate(LegMarket { book: &book_a, spec: &spec_a }, LegMarket { book: &book_b, spec: &spec_b }, &p, &mut st_dust, 0.004, 10_000);
             prop_assert!(dust_res.is_some(), "sub-step dust must not suppress opening order");
         }
 
@@ -790,7 +788,6 @@ mod prop_tests {
             p.margin_per_leg_usd = 5.0;
             p.leverage_a = 1.0;
             p.leverage_b = 1.0;
-            p.pairs = 2.0;
             p.upper_bps = 10.0;
             p.lower_bps = 10.0;
             p.midline_bps = 0.0;
@@ -798,7 +795,7 @@ mod prop_tests {
             p.take_fraction = 1.0;
 
             let mut st = SpreadState::default();
-            let res = evaluate(&book_a, &book_b, &spec_a, &spec_b, &p, &mut st, net_qty, 10_000);
+            let res = evaluate(LegMarket { book: &book_a, spec: &spec_a }, LegMarket { book: &book_b, spec: &spec_b }, &p, &mut st, net_qty, 10_000);
             if depth + 1e-12 >= net_qty {
                 let intents = res.expect("full close with sufficient depth must fire");
                 prop_assert!(
@@ -856,7 +853,7 @@ mod prop_tests {
             };
             let spec = make_spec(0.01, 0.01);
             let mut st = SpreadState::default();
-            if let Some(intents) = evaluate(&book_a, &book_b, &spec, &spec, &p, &mut st, open_qty, 1000) {
+            if let Some(intents) = evaluate(LegMarket { book: &book_a, spec: &spec }, LegMarket { book: &book_b, spec: &spec }, &p, &mut st, open_qty, 1000) {
                 let added = intents[0].quantity;
                 let total_notional = (open_qty + added) * px;
                 prop_assert!(total_notional <= max_pos_usd + 1e-4);
@@ -900,7 +897,7 @@ mod prop_tests {
             };
             let mut st = SpreadState::default();
             prop_assert!(
-                evaluate_detailed(&a_loss_close, &b_loss_close, &spec, &spec, &p, &mut st, 1.0, 1_000)
+                evaluate_detailed(LegMarket { book: &a_loss_close, spec: &spec }, LegMarket { book: &b_loss_close, spec: &spec }, &p, &mut st, 1.0, 1_000)
                     .is_none(),
                 "negative upper_bps ({raw_p90}) must never trigger a losing close"
             );
@@ -918,10 +915,16 @@ mod prop_tests {
                 last_update_ms: 1_000,
             };
             let mut st2 = SpreadState::default();
-            prop_assert!(
-                evaluate_detailed(&a_tiny_add, &b_tiny_add, &spec, &spec, &p, &mut st2, 1.0, 1_000)
-                    .is_none()
+            let got_tiny = evaluate_detailed(
+                LegMarket { book: &a_tiny_add, spec: &spec },
+                LegMarket { book: &b_tiny_add, spec: &spec },
+                &p,
+                &mut st2,
+                1.0,
+                1_000,
             );
+            prop_assert!(got_tiny.is_none());
         }
     }
 }
+

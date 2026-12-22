@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 
-export type InvokeResult<T> = {
+type InvokeResult<T> = {
   data: T | null;
   loading: boolean;
   error: string | null;
@@ -25,6 +25,8 @@ export function useInvoke<T>(fn: () => Promise<T>, deps: unknown[]): InvokeResul
   fnRef.current = fn;
   const refresh = useCallback(() => setTick((t) => t + 1), []);
 
+  const depsKey = JSON.stringify(deps);
+
   useEffect(() => {
     let cancelled = false;
     setLoading(true);
@@ -43,8 +45,7 @@ export function useInvoke<T>(fn: () => Promise<T>, deps: unknown[]): InvokeResul
     return () => {
       cancelled = true;
     };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [tick, ...deps]);
+  }, [tick, depsKey]);
 
   return { data, loading, error, refresh };
 }

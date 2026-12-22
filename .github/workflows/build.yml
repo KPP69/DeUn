@@ -1,10 +1,14 @@
 name: Build
 
 on:
-  workflow_dispatch:
   push:
-    branches-ignore: [main]
+    branches: ["**"]
   pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.event.pull_request.head.repo.full_name || github.repository }}-${{ github.head_ref || github.ref_name }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
   build-windows:
@@ -16,22 +20,21 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: swatinem/rust-cache@v2
         with: { workspaces: src-tauri }
-      - run: npm install --no-audit --no-fund
+      - run: npm ci --no-audit --no-fund
       - run: python scripts/gen_icon.py
-      - run: npm run build
       - name: Build portable exe (no installer)
-        run: npx tauri build --no-bundle
+        run: npx tauri build --no-bundle -- --locked
       - name: Stage portable folder
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Force -Path portable/DeSSS
-          Copy-Item src-tauri/target/release/desss.exe portable/DeSSS/
-          New-Item -ItemType Directory -Force -Path portable/DeSSS/data
-          New-Item -ItemType File -Force -Path portable/DeSSS/data/.keep
+          New-Item -ItemType Directory -Force -Path portable/DeUn
+          Copy-Item src-tauri/target/release/deun.exe portable/DeUn/
+          New-Item -ItemType Directory -Force -Path portable/DeUn/data
+          New-Item -ItemType File -Force -Path portable/DeUn/data/.keep
       - uses: actions/upload-artifact@v4
         with:
-          name: DeSSS-windows-portable
-          path: portable/DeSSS
+          name: DeUn-windows-portable
+          path: portable/DeUn
           if-no-files-found: error
   check-linux:
     runs-on: ubuntu-22.04
@@ -46,13 +49,16 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf libsoup-3.0-dev
-      - run: npm install --no-audit --no-fund
+      - run: npm ci --no-audit --no-fund
       - run: python scripts/gen_icon.py
       - run: npm run build
+      - name: Frontend bundle budget
+        run: npm run check:budget
       - name: Frontend property tests
         run: npm test
-      - run: cargo check --locked --manifest-path src-tauri/Cargo.toml --all-targets
       - name: Clippy gate
         run: cargo clippy --locked --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
       - name: Rust tests
         run: cargo test --locked --manifest-path src-tauri/Cargo.toml
+      - name: Hot-path benchmarks
+        run: cargo bench --locked --manifest-path src-tauri/Cargo.toml --bench hot_paths

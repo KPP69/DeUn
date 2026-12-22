@@ -39,7 +39,7 @@ pub fn sync_clock_from_http_date(date_hdr: &str) {
         return;
     };
     let cur = CLOCK_OFFSET_MS.load(Ordering::Relaxed);
-    if (new_offset - cur).abs() > 600 {
+    if new_offset.saturating_sub(cur).unsigned_abs() > 600 {
         CLOCK_OFFSET_MS.store(new_offset, Ordering::Relaxed);
     }
 }

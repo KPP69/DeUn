@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 
 /// Portable root: directory of the executable. All persistence lives in ./data next to the exe.
-/// In dev (cargo run) current_exe is target/debug/desss(.exe) — data still sits next to that exe, never in OS config dirs.
+/// In dev (cargo run) current_exe is target/debug/deun(.exe) — data still sits next to that exe, never in OS config dirs.
 #[derive(Clone, Debug)]
 pub struct PortablePaths {
     pub root: PathBuf,
@@ -21,7 +21,7 @@ impl PortablePaths {
             .unwrap_or_else(|| PathBuf::from("."));
         let data_dir = root.join("data");
         let log_dir = data_dir.join("logs");
-        let db_path = data_dir.join("desss.db");
+        let db_path = data_dir.join("deun.db");
         let vault_key_path = data_dir.join("vault.key");
         let vault_enc_path = data_dir.join("vault.enc");
         Self {

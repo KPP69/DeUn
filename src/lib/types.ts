@@ -32,7 +32,7 @@ export type VenueSchemaField = {
 };
 
 /** Per-venue runtime capabilities reported by `get_venue_schemas`. */
-export type VenueCapabilities = {
+type VenueCapabilities = {
   trading: boolean;
   triggerOrders: boolean;
   triggerLimitOrders?: boolean;
@@ -40,6 +40,12 @@ export type VenueCapabilities = {
   setLeverage?: boolean;
   wsTrading?: boolean;
   isolatedMarginOnly?: boolean;
+  postOnlyOrders?: boolean;
+  atomicTpslPair?: boolean;
+  nativeLiquidationPrice?: boolean;
+  serverTimeEndpoint?: boolean;
+  marketTriggerSlippageBps?: number;
+  maxPositionTpslGroups?: number;
 };
 
 /** One venue's form definition from `get_venue_schemas`. */
@@ -49,22 +55,20 @@ export type VenueSchema = {
   note?: string;
   /** Optional native wire symbol prefix declared by the backend venue registry. */
   symbolPrefix?: string;
-  /** Whether the venue can take orders (legacy flag; prefer `capabilities.trading`). */
-  supportsTrading: boolean;
-  capabilities?: VenueCapabilities;
+  capabilities: VenueCapabilities;
   fields: VenueSchemaField[];
 };
 
 /** One price level of an order book: [price, quantity]. */
-export type PriceLevel = [number, number];
+type PriceLevel = [number, number];
 
 export type OrderBook = { adapterId: string; symbol: string; bids: PriceLevel[]; asks: PriceLevel[]; ts: number };
 
-export type LivePosition = { symbol: string; side: string; qty: number; entryPrice: number; markPrice: number; unrealizedPnl: number };
+type LivePosition = { symbol: string; side: string; qty: number; entryPrice: number; markPrice: number; unrealizedPnl: number };
 
 /** One runtime log line pushed by the Rust backend for the console drawer. */
 export type LogEntry = {
-  level: "info" | "warn" | "error" | string;
+  level: "debug" | "info" | "warn" | "error" | string;
   source: string;
   message: string;
   ts: number;
@@ -139,7 +143,7 @@ export type CatalogRefresh = { count: number; updatedAt: number };
 export type QuoteVenueResult = { exchangeId: string; ok: boolean; rows: number; error: string | null };
 
 /** Per-venue catalog status (PR-0.3): row count, newest row time, last error. */
-export type VenueCatalogStatus = { exchangeId: string; updatedAt: number | null; rows: number; error: string | null };
+type VenueCatalogStatus = { exchangeId: string; updatedAt: number | null; rows: number; error: string | null };
 export type CatalogStatus = { venues: VenueCatalogStatus[]; logDir: string; dataDir: string };
 
 /** Ranked common symbol across two exchanges (`rank_common_symbols`). */
@@ -189,6 +193,10 @@ export type OrderInfo = {
   triggerPx: number | null;
   /** Trigger purpose: "tp" | "sl", null for non-trigger orders. */
   tpsl: string | null;
+  /** Whether the order can only reduce an existing position. */
+  reduceOnly?: boolean;
+  /** Whether the order is a position-scoped TP/SL trigger. */
+  isPositionTpsl?: boolean;
   /** Where the order came from: "manual", or "strategy:<id>". */
   origin: string;
   createdAt: number;
@@ -215,8 +223,6 @@ export type TradeInfo = {
  * and Entropy are two rows of the same wallet. */
 export type LegRef = { accountId: string; exchangeId: string; symbol: string };
 
-/** One leg of the strategy form (editable; same shape as LegRef). */
-export type LegForm = { exchangeId: string; accountId: string; symbol: string };
 
 /** Mean-reversion spread parameters (all bps unless noted). */
 export type SpreadParams = {
@@ -225,8 +231,6 @@ export type SpreadParams = {
   lowerBps: number;
   persistSec: number;
   takeFraction: number;
-  /** Legacy per-order notional cap (migration source only). */
-  maxNotionalUsd: number;
   feeBpsA: number;
   feeBpsB: number;
 
@@ -234,8 +238,6 @@ export type SpreadParams = {
   marginPerLegUsd: number;
   leverageA: number;
   leverageB: number;
-  /** Legacy compatibility field (kept for old DB configs; default 1). */
-  pairs: number;
   /** Strategy 1 (`spread`) single-order opening/adding fraction of total cap (`margin * eff_lev`), (0, 1], default 0.5. */
   orderSliceFrac?: number;
 
@@ -262,22 +264,20 @@ export const DEFAULT_PARAMS: SpreadParams = {
   midlineBps: 0,
   upperBps: 10,
   lowerBps: 10,
-  persistSec: 0.3,
+  persistSec: 1,
   takeFraction: 0.5,
-  maxNotionalUsd: 5000,
   feeBpsA: 0,
   feeBpsB: 0,
 
   marginPerLegUsd: 10,
   leverageA: 1,
   leverageB: 1,
-  pairs: 1,
   orderSliceFrac: 0.5,
 
   maxConsecutiveFailures: 3,
   inventoryScaleBps: 5,
   inventoryFloorFrac: 0,
-  legSlippageBps: 20,
+  legSlippageBps: 15,
   hedgeSlippageBps: 20,
   cooldownSec: 10,
   maxPriceDiffBps: 500,
@@ -287,6 +287,134 @@ export const DEFAULT_PARAMS: SpreadParams = {
 };
 
 export const PARAM_KEYS = Object.keys(DEFAULT_PARAMS) as (keyof SpreadParams)[];
+
+export type MakerLegMode = "AutoLowFee" | "LegA" | "LegB" | "BothMaker" | "None";
+
+export type RotationParams = {
+  marginPerLegUsd: number;
+  autoPoolSize: number;
+  basisWindowHours: number;
+  makerLegMode: MakerLegMode;
+  minAprPct: number;
+  cooldownSeconds: number;
+  minCorridorPct: number;
+  protectLiqBufferPct: number;
+  entryEdgeBps: number;
+  exitEdgeBps: number;
+  timingTimeoutMin: number;
+  orderSlippageBps: number;
+  tpBufferBps: number;
+  takeProfitMinUsd: number;
+  protectOrders: boolean;
+};
+
+/** Funding-hedge rotation defaults (aligned with Rust backend & docs/STRATEGIES.md). */
+export const DEFAULT_ROTATION_PARAMS: RotationParams = {
+  marginPerLegUsd: 1000,
+  autoPoolSize: 200,
+  basisWindowHours: 4,
+  makerLegMode: "AutoLowFee",
+  minAprPct: 0,
+  cooldownSeconds: 60,
+  minCorridorPct: 3.0,
+  protectLiqBufferPct: 1.0,
+  entryEdgeBps: 2.0,
+  exitEdgeBps: 2.0,
+  timingTimeoutMin: 30,
+  orderSlippageBps: 10,
+  tpBufferBps: 1.0,
+  takeProfitMinUsd: 0,
+  protectOrders: true,
+};
+
+export type RotationNumericParamKey = Exclude<
+  keyof RotationParams,
+  "makerLegMode" | "protectOrders"
+>;
+
+export type SaveRotationStrategyInput = {
+  id?: string | null;
+  pairId?: string | null;
+  legA: LegRef;
+  legB: LegRef;
+  params: RotationParams;
+  enabled: boolean;
+  recordOnly: boolean;
+};
+
+export type RotationFormValues = {
+  id: string | null;
+  pairId?: string | null;
+  legA: LegRef;
+  legB: LegRef;
+  params: Record<RotationNumericParamKey, string>;
+  makerLegMode: MakerLegMode;
+  protectOrders: boolean;
+  enabled: boolean;
+  recordOnly: boolean;
+};
+
+export type RotationSignalRow = {
+  symbol: string;
+  legASymbol: string;
+  legBSymbol: string;
+  direction: string;
+  directionLabel: string;
+  tradable: boolean;
+  blockReasons: string[];
+  rankScore: number;
+  rateA1hBps: number;
+  rateB1hBps: number;
+  grossSpread1hBps: number;
+  grossAprPct: number;
+  netAprPct: number;
+  nextAprPct: number | null;
+  nextFundingTimeMs: number | null;
+  roundTripFeeBps: number;
+  breakevenHours: number | null;
+  floorRateWarning: boolean;
+  markPx: number;
+  safeLeverage: number;
+  corridorPct: number;
+  closeCorridorPct: number;
+  upperLiqPx: number;
+  lowerLiqPx: number;
+  targetNotionalUsd: number;
+  targetQty: number;
+  basisBps: number | null;
+  rawBasisBps?: number | null;
+  depthCostBps: number | null;
+  volume24hUsd: number | null;
+  makerLegLabel: string;
+  recvNextFundingMs?: number | null;
+  payNextFundingMs?: number | null;
+  elasticTpBps?: number;
+  autoHoldMin?: number;
+  autoHoldMax?: number;
+  autoMakerTimeoutSec?: number;
+  volumeScore?: number;
+  fundingScore?: number;
+  autoDepthCapBps?: number;
+  expectedNetUsd?: number;
+  effectiveCostBps?: number;
+  stressCostBps?: number;
+  optimalQtyRatio?: number;
+  optimalHoldHours?: number;
+  diffusionHorizonHours?: number;
+  expectedNetBps?: number;
+  hasFreshBook?: boolean;
+};
+
+export type RotationSignalReport = {
+  exchangeA: string;
+  exchangeB: string;
+  totalCommon: number;
+  tradableCount: number;
+  bestSymbol: string | null;
+  generatedAtMs: number;
+  rows: RotationSignalRow[];
+};
+
 
 /** Native wire symbol for a display name, driven by backend `VenueSchema.symbolPrefix`. */
 export const toNativeSymbol = (
@@ -303,12 +431,14 @@ export const toNativeSymbol = (
 
 export type StrategyInstance = {
   id: string;
+  pairId?: string | null;
   kind: string;
   mode?: "manual" | "auto";
   activeSymbol?: string | null;
   legA: LegRef;
   legB: LegRef;
   params: SpreadParams;
+  rotationParams?: RotationParams | null;
   enabled: boolean;
   /** Record-only (calibration): sample the books, never order. */
   recordOnly: boolean;
@@ -316,16 +446,30 @@ export type StrategyInstance = {
 };
 
 /** One instance plus its live view state (Phase 3.1, commit 2). */
+export type RotationLiveSummary = {
+  phase: string;
+  accruedFundingUsd: number;
+  openedAtMs?: number | null;
+  netAprPct?: number | null;
+  nextFundingTimeMs?: number | null;
+  rateA1hBps?: number | null;
+  rateB1hBps?: number | null;
+  corridorLowerPx?: number | null;
+  corridorUpperPx?: number | null;
+};
+
 export type StrategyView = StrategyInstance & {
   lastEvalMs: number | null;
   lastError: string | null;
   statusPhase?: string;
   statusNote?: string | null;
   ordersPlaced: number;
+  rotationLive?: RotationLiveSummary | null;
 };
 
 export type SaveStrategyInput = {
   id?: string | null;
+  pairId?: string | null;
   kind: string;
   mode?: "manual" | "auto";
   legA: LegRef;
@@ -415,10 +559,11 @@ export type SaveStrategyResult = { instance: StrategyInstance; warning: string |
 /** The form values a strategy save needs. */
 export type StrategyFormValues = {
   id: string | null;
+  pairId?: string | null;
   kind: string;
   mode: "manual" | "auto";
-  legA: LegForm;
-  legB: LegForm;
+  legA: LegRef;
+  legB: LegRef;
   params: Record<keyof SpreadParams, string>;
   enabled: boolean;
   recordOnly: boolean;
@@ -431,3 +576,112 @@ export type SaveOutcome =
   | { ok: true; warning: string | null }
   | { ok: false; errors: Record<string, string> }
   | null;
+
+/** Persisted AB-leg strategy pair container. */
+export type StrategyPair = {
+  id: string;
+  legA: LegRef;
+  legB: LegRef;
+  masterEnabled: boolean;
+  createdAt: number;
+};
+
+/** AB-leg pair container with child strategies and live Position Lease telemetry. */
+export const STRATEGY_KIND_LABELS: Record<string, string> = {
+  spread: "价差均值回归",
+  rotation: "费率对冲轮换",
+};
+
+export const STRATEGY_KIND_SHORT: Record<string, string> = {
+  spread: "均值回归",
+  rotation: "费率轮换",
+};
+
+export function strategyKindLabel(kind: string): string {
+  return STRATEGY_KIND_LABELS[kind] ?? kind;
+}
+
+export function strategyKindShort(kind: string): string {
+  return STRATEGY_KIND_SHORT[kind] ?? kind;
+}
+
+export type StrategyPairView = StrategyPair & {
+  leaseOwnerStrategyId: string | null;
+  leaseOwnerKind: string | null;
+  leaseSymbol: string | null;
+  persistedActiveSymbol?: string | null;
+  strategies: StrategyView[];
+};
+
+export type ProofItem = {
+  label: string;
+  value: string;
+  tone: "neutral" | "up" | "down" | "warn" | "info" | string;
+};
+
+export type ArbiterCandidate = {
+  strategyId: string;
+  strategyKind: string;
+  symbol: string;
+  directionLabel: string;
+  tier: "P" | "A" | "B" | "C" | "D" | string;
+  rank: number | null;
+  actionableNow: boolean;
+  expectedNetUsd: number;
+  requiredMarginUsd: number;
+  expectedHoldHours: number;
+  expectedVolumeUsd: number;
+  rVol: number;
+  rProfit: number;
+  sVol: number;
+  sProfit: number;
+  compositeScore: number;
+  triggerSummary: string;
+  statusLabel: string;
+  blockReason: string | null;
+  proofItems: ProofItem[];
+  nativeTab: "spread" | "rotation" | string;
+};
+
+export type StrategyLeaderSummary = {
+  strategyKind: string;
+  strategyId: string;
+  symbol: string;
+  rVol: number;
+  rProfit: number;
+  compositeScore: number;
+};
+
+export type PairArbiterAnchor = {
+  activeStrategyCount: number;
+  mVol: number;
+  mProfit: number;
+  strategyLeaders: StrategyLeaderSummary[];
+};
+
+export type PairArbiterReport = {
+  pairId: string;
+  exchangeA: string;
+  exchangeB: string;
+  masterEnabled: boolean;
+  leaseOwnerStrategyId: string | null;
+  leaseOwnerKind: string | null;
+  leaseSymbol: string | null;
+  dispatchStatus: string;
+  anchor: PairArbiterAnchor;
+  rows: ArbiterCandidate[];
+  tierDRows: ArbiterCandidate[];
+  generatedAtMs: number;
+};
+
+export type PairSignalBundle = {
+  pair: StrategyPairView;
+  arbiter: PairArbiterReport;
+  spreadAuto: AutoPoolAnalysis | null;
+  spreadManual: PremiumAnalysis | null;
+  spreadStrategyId: string | null;
+  spreadMode: string | null;
+  spreadLegsLabel: string | null;
+  rotationReport: RotationSignalReport | null;
+  rotationStrategyId: string | null;
+};

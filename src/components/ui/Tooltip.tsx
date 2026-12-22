@@ -1,4 +1,4 @@
-import React, { useEffect, useId, useRef, useState } from "react";
+import React, { useCallback, useEffect, useId, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { useFloatingPosition } from "./useFloatingPosition";
 
@@ -21,24 +21,24 @@ export default function Tooltip({
   const floatingRef = useRef<HTMLSpanElement>(null);
   const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
-  const clearTimer = () => {
+  const clearTimer = useCallback(() => {
     if (timer.current) {
       clearTimeout(timer.current);
       timer.current = null;
     }
-  };
+  }, []);
 
-  const showSoon = () => {
+  const showSoon = useCallback(() => {
     clearTimer();
     timer.current = setTimeout(() => setOpen(true), HOVER_DELAY_MS);
-  };
+  }, [clearTimer]);
 
-  const hide = () => {
+  const hide = useCallback(() => {
     clearTimer();
     setOpen(false);
-  };
+  }, [clearTimer]);
 
-  useEffect(() => () => clearTimer(), []);
+  useEffect(() => () => clearTimer(), [clearTimer]);
 
   useEffect(() => {
     if (!open) return;
@@ -47,8 +47,7 @@ export default function Tooltip({
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [open]);
+  }, [open, hide]);
 
   const { style } = useFloatingPosition({
     open,

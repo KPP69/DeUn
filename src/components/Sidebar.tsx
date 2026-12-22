@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import { useEffect, useState } from "react";
 import { Icon, Tooltip, UnstyledButton, type IconName } from "./ui";
 import { api } from "../lib/tauri";
 import type { StrategyView } from "../lib/types";
@@ -16,7 +16,7 @@ export function hasStrategyAlert(
   );
 }
 
-const COLLAPSE_KEY = "desss:sidebar-collapsed";
+const COLLAPSE_KEY = "deun:sidebar-collapsed";
 
 function BrandIcon({ compact }: { compact?: boolean }) {
   return (
@@ -26,7 +26,7 @@ function BrandIcon({ compact }: { compact?: boolean }) {
       height={26}
       className="block shrink-0"
       role={compact ? "img" : undefined}
-      aria-label={compact ? "DeSSS" : undefined}
+      aria-label={compact ? "DeUn" : undefined}
       aria-hidden={compact ? undefined : true}
     >
       <rect
@@ -47,9 +47,9 @@ function BrandIcon({ compact }: { compact?: boolean }) {
         d="M84.5 53.5 H68.2 C69 57.8 72.3 60.4 77.2 60.4 C80.4 60.4 82.8 59.3 84.6 57.6 L88.8 62.6 C85.8 66 81.6 68 76.2 68 C66.2 68 60 61.3 60 51.4 C60 41.7 66.2 35 75.5 35 C84.5 35 89.8 41.4 89.8 50.6 C89.8 51.7 89.7 52.7 89.5 53.5 Z M68.3 47.2 H81.4 C81.1 43.2 78.7 41 75.2 41 C71.6 41 69 43.2 68.3 47.2 Z"
         fill="rgb(var(--ds-text-1))"
       />
-      <rect x={24} y={79} width={22} height={7} rx={3.5} fill="#4B5B6E" />
-      <rect x={50} y={79} width={16} height={7} rx={3.5} fill="#E2A864" />
-      <rect x={70} y={79} width={19} height={7} rx={3.5} fill="#2EC4B6" />
+      <rect x={24} y={79} width={22} height={7} rx={3.5} fill="rgb(var(--ds-text-3))" />
+      <rect x={50} y={79} width={16} height={7} rx={3.5} fill="rgb(var(--ds-warn))" />
+      <rect x={70} y={79} width={19} height={7} rx={3.5} fill="rgb(var(--ds-accent))" />
     </svg>
   );
 }
@@ -57,12 +57,12 @@ function BrandIcon({ compact }: { compact?: boolean }) {
 function BrandWordmark() {
   return (
     <svg
-      viewBox="0 0 138 30"
-      width={69}
+      viewBox="0 0 100 30"
+      width={50}
       height={15}
       fill="none"
       role="img"
-      aria-label="DeSSS"
+      aria-label="DeUn"
       className="block shrink-0"
     >
       <path
@@ -74,15 +74,11 @@ function BrandWordmark() {
         fill="rgb(var(--ds-accent))"
       />
       <path
-        d="M72.8 9.2 C70.8 7.5 68.1 6.7 65.1 6.7 C61.5 6.7 59.3 8.1 59.3 10.2 C59.3 12.3 61.3 13.1 65.5 13.9 L67.8 14.4 C73.2 15.4 76.2 17.6 76.2 21.7 C76.2 26.2 72.1 29 65.8 29 C61.1 29 57.1 27.6 54.4 25.1 L57.5 21.2 C59.7 23.2 62.6 24.3 65.9 24.3 C69.1 24.3 70.9 23.2 70.9 21.5 C70.9 19.7 69.3 18.8 65.3 18 L63 17.5 C57.3 16.4 54.1 14.3 54.1 10.4 C54.1 5.9 58.3 2.5 65.2 2.5 C69.4 2.5 73 3.7 75.5 5.8 Z"
+        d="M52 3 H57.6 V18.2 C57.6 21.8 59.8 23.8 62.8 23.8 C65.8 23.8 68 21.8 68 18.2 V3 H73.6 V18.2 C73.6 25 69.2 29 62.8 29 C56.4 29 52 25 52 18.2 Z"
         fill="rgb(var(--ds-text-1))"
       />
       <path
-        d="M101.8 9.2 C99.8 7.5 97.1 6.7 94.1 6.7 C90.5 6.7 88.3 8.1 88.3 10.2 C88.3 12.3 90.3 13.1 94.5 13.9 L96.8 14.4 C102.2 15.4 105.2 17.6 105.2 21.7 C105.2 26.2 101.1 29 94.8 29 C90.1 29 86.1 27.6 83.4 25.1 L86.5 21.2 C88.7 23.2 91.6 24.3 94.9 24.3 C98.1 24.3 99.9 23.2 99.9 21.5 C99.9 19.7 98.3 18.8 94.3 18 L92 17.5 C86.3 16.4 83.1 14.3 83.1 10.4 C83.1 5.9 87.3 2.5 94.2 2.5 C98.4 2.5 102 3.7 104.5 5.8 Z"
-        fill="rgb(var(--ds-text-1))"
-      />
-      <path
-        d="M130.8 9.2 C128.8 7.5 126.1 6.7 123.1 6.7 C119.5 6.7 117.3 8.1 117.3 10.2 C117.3 12.3 119.3 13.1 123.5 13.9 L125.8 14.4 C131.2 15.4 134.2 17.6 134.2 21.7 C134.2 26.2 130.1 29 123.8 29 C119.1 29 115.1 27.6 112.4 25.1 L115.5 21.2 C117.7 23.2 120.6 24.3 123.9 24.3 C127.1 24.3 128.9 23.2 128.9 21.5 C128.9 19.7 127.3 18.8 123.3 18 L121 17.5 C115.3 16.4 112.1 14.3 112.1 10.4 C112.1 5.9 116.3 2.5 123.2 2.5 C127.4 2.5 131 3.7 133.5 5.8 Z"
+        d="M78.2 7.6 H83.4 V10.6 C84.9 8.2 87.3 7 90.2 7 C95.1 7 98 10.2 98 15.6 V28 H92.6 V16.4 C92.6 13.3 90.9 11.7 88.4 11.7 C85.6 11.7 83.6 13.5 83.6 16.6 V28 H78.2 Z"
         fill="rgb(var(--ds-text-1))"
       />
     </svg>
@@ -175,7 +171,7 @@ export default function Sidebar() {
         className={`shrink-0 h-[52px] flex items-center border-b border-ds-line/60 ${
           collapsed ? "justify-center px-2" : "pl-[18px] pr-3.5 gap-[9px]"
         }`}
-        title="DeSSS"
+        title="DeUn"
       >
         <BrandIcon compact={collapsed} />
         {!collapsed && <BrandWordmark />}
@@ -262,17 +258,17 @@ export default function Sidebar() {
       >
         {!collapsed && (
           <div className="min-w-0 truncate text-xs text-ds-text-3">
-            {appInfo ? `v${appInfo.version}` : "DeSSS"}
+            {appInfo ? `v${appInfo.version}` : "DeUn"}
           </div>
         )}
         <div className={`flex items-center ${collapsed ? "flex-col gap-1.5" : "gap-1"}`}>
           <UnstyledButton
             onClick={() => setTheme(nextTheme)}
-            title={theme === "dark" ? "切换到暖纸主题" : "切换到深色主题"}
-            aria-label={theme === "dark" ? "切换到暖纸主题" : "切换到深色主题"}
+            title={theme === "dark" ? "切换到石纸主题" : "切换到深色主题"}
+            aria-label={theme === "dark" ? "切换到石纸主题" : "切换到深色主题"}
             className="h-6 px-2 rounded-ds-xs border border-ds-control-line bg-ds-panel-2 text-xs text-ds-text-2 hover:text-ds-text-1 hover:bg-ds-hover-strong transition-colors ds-focus-ring inline-flex items-center gap-1"
           >
-            <span>{collapsed ? (theme === "dark" ? "暗" : "暖") : theme === "dark" ? "深色" : "暖纸"}</span>
+            <span>{collapsed ? (theme === "dark" ? "暗" : "浅") : theme === "dark" ? "深色" : "石纸"}</span>
           </UnstyledButton>
           <UnstyledButton
             onClick={toggleCollapsed}

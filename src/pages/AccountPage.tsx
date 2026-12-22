@@ -1,4 +1,4 @@
-import React, { useEffect, useLayoutEffect, useMemo, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import AccountModal from "../components/AccountModal";
 import PageState from "../components/PageState";
 import {
@@ -124,6 +124,8 @@ export default function AccountPage() {
     }
   };
 
+  const onRefreshRef = useRef(onRefresh);
+  onRefreshRef.current = onRefresh;
   const register = useShellActions((s) => s.register);
   const unregister = useShellActions((s) => s.unregister);
   useLayoutEffect(() => {
@@ -131,12 +133,11 @@ export default function AccountPage() {
       left: (
         <>
           <Button onClick={openAdd}>添加账户</Button>
-          <RefreshButton onClick={() => void onRefresh()} loading={refreshing} />
+          <RefreshButton onClick={() => void onRefreshRef.current()} loading={refreshing} />
         </>
       ),
     });
     return () => unregister("account");
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [register, unregister, openAdd, refreshing]);
 
   const summary = useMemo(() => summarizeAccounts(accounts, live), [accounts, live]);
@@ -291,7 +292,7 @@ export default function AccountPage() {
                       </Button>
                     ) : lv && (lv.status === "connected" || lv.status === "error" || lv.status === "connecting") ? (
                       <Button
-                        variant="ghost"
+                        variant="secondary"
                         size="sm"
                         loading={disconnecting}
                         disabled={Boolean(rowBusy)}
@@ -320,7 +321,6 @@ export default function AccountPage() {
                     <Button
                       variant="ghost-danger"
                       size="sm"
-                      className="!text-ds-text-3 hover:!text-ds-down"
                       disabled={Boolean(rowBusy)}
                       onClick={() => setPendingDelete(a)}
                     >

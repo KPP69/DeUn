@@ -15,8 +15,9 @@ pub const TX_TYPE_CREATE_ORDER: u8 = 14;
 pub const TX_TYPE_CANCEL_ORDER: u8 = 15;
 pub const TX_TYPE_UPDATE_LEVERAGE: u8 = 20;
 
-/// Default transaction expiry: 10 minutes minus 1 second (`lighter-go` `DefaultExpireTime`).
-pub const DEFAULT_TX_EXPIRE_MS: i64 = 10 * 60 * 1000 - 1_000;
+/// Default transaction expiry: 9 minutes (`540_000` ms) so local Windows clock
+/// skew (e.g. +4.5s) never exceeds Lighter's 600s max expiry.
+pub const DEFAULT_TX_EXPIRE_MS: i64 = 9 * 60 * 1000;
 
 /// Default 28-day order expiry offset (`lighter-go` `Default28DayOrderExpiry`).
 pub const DEFAULT_28_DAY_ORDER_EXPIRY_MS: i64 = 28 * 24 * 3600 * 1000 - 60_000;
@@ -32,7 +33,7 @@ pub struct TxContext {
     pub api_key_index: u8,
 }
 
-/// Lighter L2 transactions signed by DeSSS.
+/// Lighter L2 transactions signed by DeUn.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Tx {
     CreateOrder {
@@ -223,4 +224,217 @@ pub fn auth_message_hash(message: &str) -> [u8; ELEMENT_BYTES] {
         })
         .collect();
     hash_to_quintic_extension(&elements).to_bytes_le()
+}
+
+#[cfg(test)]
+mod tests {
+    use proptest::prelude::*;
+    use serde_json::Value;
+
+    use super::*;
+
+    #[test]
+    fn default_tx_expire_ms_leaves_clock_skew_margin() {
+        assert_eq!(DEFAULT_TX_EXPIRE_MS, 540_000);
+        const { assert!(DEFAULT_TX_EXPIRE_MS + 10_000 < 600_000) };
+    }
+
+    fn boundary_u32() -> impl Strategy<Value = u32> {
+        prop_oneof![
+            Just(0u32),
+            Just(1u32),
+            Just(u32::MAX - 1),
+            Just(u32::MAX),
+            any::<u32>(),
+        ]
+    }
+
+    fn boundary_nonneg_i64() -> impl Strategy<Value = i64> {
+        prop_oneof![
+            Just(0i64),
+            Just(1i64),
+            Just(i64::MAX - 1),
+            Just(i64::MAX),
+            0i64..=i64::MAX,
+        ]
+    }
+
+    fn tx_context_strategy() -> impl Strategy<Value = TxContext> {
+        (
+            prop_oneof![Just(304u32), Just(466_324u32), any::<u32>()],
+            boundary_nonneg_i64(),
+            any::<u8>(),
+        )
+            .prop_map(|(chain_id, account_index, api_key_index)| TxContext {
+                chain_id,
+                account_index,
+                api_key_index,
+            })
+    }
+
+    proptest! {
+        #[test]
+        fn prop_create_order_encoding_deterministic_and_roundtrips_json(
+            ctx in tx_context_strategy(),
+            market_index in 0i64..=10_000,
+            client_order_index in boundary_nonneg_i64(),
+            base_amount in boundary_nonneg_i64(),
+            price in boundary_u32(),
+            is_ask in any::<bool>(),
+            order_type in any::<u8>(),
+            time_in_force in any::<u8>(),
+            reduce_only in any::<bool>(),
+            trigger_price in boundary_u32(),
+            order_expiry in boundary_nonneg_i64(),
+            nonce in boundary_nonneg_i64(),
+            expired_at_ms in boundary_nonneg_i64(),
+            sig in proptest::collection::vec(any::<u8>(), 0..=80),
+        ) {
+            let tx = Tx::CreateOrder {
+                market_index,
+                client_order_index,
+                base_amount,
+                price,
+                is_ask,
+                order_type,
+                time_in_force,
+                reduce_only,
+                trigger_price,
+                order_expiry,
+            };
+            prop_assert_eq!(tx.tx_type(), TX_TYPE_CREATE_ORDER);
+
+            let h1 = tx.message_hash(&ctx, nonce, expired_at_ms);
+            let h2 = tx.message_hash(&ctx, nonce, expired_at_ms);
+            prop_assert_eq!(h1, h2);
+            prop_assert_eq!(h1.len(), ELEMENT_BYTES);
+
+            // Sensitivity to nonce and price mutations.
+            let alt_nonce = nonce.wrapping_add(1) & i64::MAX;
+            if alt_nonce != nonce {
+                prop_assert_ne!(h1, tx.message_hash(&ctx, alt_nonce, expired_at_ms));
+            }
+            let alt_tx = Tx::CreateOrder {
+                market_index,
+                client_order_index,
+                base_amount,
+                price: price.wrapping_add(1),
+                is_ask,
+                order_type,
+                time_in_force,
+                reduce_only,
+                trigger_price,
+                order_expiry,
+            };
+            prop_assert_ne!(h1, alt_tx.message_hash(&ctx, nonce, expired_at_ms));
+
+            // Deterministic tx_info JSON with exact fields and lossless base64 signature.
+            let info1 = tx.tx_info(&ctx, nonce, expired_at_ms, &sig);
+            let info2 = tx.tx_info(&ctx, nonce, expired_at_ms, &sig);
+            prop_assert_eq!(&info1, &info2);
+
+            let parsed: Value = serde_json::from_str(&info1).expect("valid tx_info JSON");
+            prop_assert_eq!(parsed["AccountIndex"].as_i64(), Some(ctx.account_index));
+            prop_assert_eq!(parsed["ApiKeyIndex"].as_u64(), Some(u64::from(ctx.api_key_index)));
+            prop_assert_eq!(parsed["MarketIndex"].as_i64(), Some(market_index));
+            prop_assert_eq!(parsed["ClientOrderIndex"].as_i64(), Some(client_order_index));
+            prop_assert_eq!(parsed["BaseAmount"].as_i64(), Some(base_amount));
+            prop_assert_eq!(parsed["Price"].as_u64(), Some(u64::from(price)));
+            prop_assert_eq!(parsed["IsAsk"].as_u64(), Some(u64::from(is_ask)));
+            prop_assert_eq!(parsed["Type"].as_u64(), Some(u64::from(order_type)));
+            prop_assert_eq!(parsed["TimeInForce"].as_u64(), Some(u64::from(time_in_force)));
+            prop_assert_eq!(parsed["ReduceOnly"].as_u64(), Some(u64::from(reduce_only)));
+            prop_assert_eq!(parsed["TriggerPrice"].as_u64(), Some(u64::from(trigger_price)));
+            prop_assert_eq!(parsed["OrderExpiry"].as_i64(), Some(order_expiry));
+            prop_assert_eq!(parsed["ExpiredAt"].as_i64(), Some(expired_at_ms));
+            prop_assert_eq!(parsed["Nonce"].as_i64(), Some(nonce));
+            prop_assert!(parsed["L2TxAttributes"].is_null());
+
+            let decoded_sig = base64::engine::general_purpose::STANDARD
+                .decode(parsed["Sig"].as_str().expect("Sig string"))
+                .expect("valid base64 Sig");
+            prop_assert_eq!(decoded_sig, sig);
+        }
+
+        #[test]
+        fn prop_cancel_and_leverage_encoding_deterministic_and_distinct(
+            ctx in tx_context_strategy(),
+            market_index in 0i64..=10_000,
+            index in boundary_nonneg_i64(),
+            initial_margin_fraction in 1u16..=10_000,
+            margin_mode in 0u8..=1,
+            nonce in boundary_nonneg_i64(),
+            expired_at_ms in boundary_nonneg_i64(),
+            sig in proptest::collection::vec(any::<u8>(), 0..=80),
+        ) {
+            let cancel = Tx::CancelOrder { market_index, index };
+            let leverage = Tx::UpdateLeverage {
+                market_index,
+                initial_margin_fraction,
+                margin_mode,
+            };
+            prop_assert_eq!(cancel.tx_type(), TX_TYPE_CANCEL_ORDER);
+            prop_assert_eq!(leverage.tx_type(), TX_TYPE_UPDATE_LEVERAGE);
+
+            let hc = cancel.message_hash(&ctx, nonce, expired_at_ms);
+            let hl = leverage.message_hash(&ctx, nonce, expired_at_ms);
+            prop_assert_eq!(hc, cancel.message_hash(&ctx, nonce, expired_at_ms));
+            prop_assert_eq!(hl, leverage.message_hash(&ctx, nonce, expired_at_ms));
+            prop_assert_ne!(hc, hl);
+
+            let pc: Value = serde_json::from_str(&cancel.tx_info(&ctx, nonce, expired_at_ms, &sig))
+                .expect("valid cancel JSON");
+            prop_assert_eq!(pc["MarketIndex"].as_i64(), Some(market_index));
+            prop_assert_eq!(pc["Index"].as_i64(), Some(index));
+            prop_assert!(pc["L2TxAttributes"].is_null());
+
+            let pl: Value = serde_json::from_str(&leverage.tx_info(&ctx, nonce, expired_at_ms, &sig))
+                .expect("valid leverage JSON");
+            prop_assert_eq!(pl["MarketIndex"].as_i64(), Some(market_index));
+            prop_assert_eq!(
+                pl["InitialMarginFraction"].as_u64(),
+                Some(u64::from(initial_margin_fraction))
+            );
+            prop_assert_eq!(pl["MarginMode"].as_u64(), Some(u64::from(margin_mode)));
+            prop_assert!(pl["L2TxAttributes"].is_null());
+        }
+
+        #[test]
+        fn prop_resolve_order_expiry_handles_boundaries_and_rejects_invalid_or_overflow(
+            now_valid in i64::MIN..=(i64::MAX - DEFAULT_28_DAY_ORDER_EXPIRY_MS),
+            now_overflow in (i64::MAX - DEFAULT_28_DAY_ORDER_EXPIRY_MS + 1)..=i64::MAX,
+            explicit_nonneg in boundary_nonneg_i64(),
+            invalid_neg in prop_oneof![Just(i64::MIN), Just(-2i64), i64::MIN..=-2i64],
+        ) {
+            // Sentinel -1 expands cleanly within bounds and rejects on i64 overflow.
+            prop_assert_eq!(
+                resolve_order_expiry(-1, now_valid),
+                Ok(now_valid + DEFAULT_28_DAY_ORDER_EXPIRY_MS)
+            );
+            prop_assert!(resolve_order_expiry(-1, now_overflow).is_err());
+
+            // Non-negative values (including 0 and i64::MAX) pass through verbatim.
+            prop_assert_eq!(resolve_order_expiry(0, now_valid), Ok(0));
+            prop_assert_eq!(resolve_order_expiry(explicit_nonneg, now_valid), Ok(explicit_nonneg));
+
+            // Any negative value other than -1 is rejected.
+            prop_assert!(resolve_order_expiry(invalid_neg, now_valid).is_err());
+        }
+
+        #[test]
+        fn prop_auth_message_hash_deterministic_across_chunk_boundaries(
+            deadline in boundary_nonneg_i64(),
+            account_index in boundary_nonneg_i64(),
+            api_key_index in any::<u8>(),
+        ) {
+            let msg = format!("{deadline}:{account_index}:{api_key_index}");
+            let h1 = auth_message_hash(&msg);
+            let h2 = auth_message_hash(&msg);
+            prop_assert_eq!(h1, h2);
+            prop_assert_eq!(h1.len(), ELEMENT_BYTES);
+
+            let alt = format!("{deadline}:{account_index}:{}", api_key_index.wrapping_add(1));
+            prop_assert_ne!(h1, auth_message_hash(&alt));
+        }
+    }
 }

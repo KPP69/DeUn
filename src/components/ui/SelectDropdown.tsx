@@ -6,6 +6,132 @@ import { pushEscape } from "../../lib/escapeStack";
 
 export type SelectOption = { value: string; label: string };
 
+export function useDropdownMenu({
+  disabled,
+  closeOnScroll = false,
+  onOpen,
+  onClose,
+}: {
+  disabled: boolean;
+  closeOnScroll?: boolean;
+  onOpen?: () => void;
+  onClose?: () => void;
+}) {
+  const errId = useId();
+  const btnRef = useRef<HTMLButtonElement>(null);
+  const menuRef = useRef<HTMLDivElement>(null);
+  const [open, setOpen] = useState(false);
+  const [highlight, setHighlight] = useState(0);
+
+  const openMenu = useCallback(() => {
+    if (disabled) return;
+    onOpen?.();
+    setOpen(true);
+  }, [disabled, onOpen]);
+
+  const close = useCallback(() => {
+    setOpen(false);
+    onClose?.();
+  }, [onClose]);
+
+  const { style } = useFloatingPosition({
+    open,
+    triggerRef: btnRef,
+    floatingRef: menuRef,
+    placement: "bottom-start",
+    offset: 4,
+    matchWidth: true,
+  });
+
+  useEffect(() => {
+    if (!open) return;
+    const onPointerDown = (e: PointerEvent) => {
+      const t = e.target as Node;
+      if (!btnRef.current?.contains(t) && !menuRef.current?.contains(t)) close();
+    };
+    const onScroll = closeOnScroll
+      ? (e: Event) => {
+          const t = e.target as Node | null;
+          if (t && menuRef.current?.contains(t)) return;
+          close();
+        }
+      : null;
+    const popEscape = pushEscape(close);
+    window.addEventListener("pointerdown", onPointerDown, true);
+    if (onScroll) window.addEventListener("scroll", onScroll, true);
+    return () => {
+      popEscape();
+      window.removeEventListener("pointerdown", onPointerDown, true);
+      if (onScroll) window.removeEventListener("scroll", onScroll, true);
+    };
+  }, [open, close, closeOnScroll]);
+
+  return { errId, btnRef, menuRef, open, highlight, setHighlight, openMenu, close, style };
+}
+
+export function DropdownTrigger({
+  btnRef,
+  errId,
+  open,
+  disabled,
+  error,
+  label,
+  muted = false,
+  onToggle,
+  onKeyDown,
+}: {
+  btnRef: React.RefObject<HTMLButtonElement>;
+  errId: string;
+  open: boolean;
+  disabled: boolean;
+  error?: string;
+  label: string;
+  muted?: boolean;
+  onToggle: () => void;
+  onKeyDown: (e: React.KeyboardEvent) => void;
+}) {
+  return (
+    <>
+      <button
+        ref={btnRef}
+        type="button"
+        disabled={disabled}
+        onClick={onToggle}
+        onKeyDown={onKeyDown}
+        aria-haspopup="listbox"
+        aria-expanded={open}
+        aria-invalid={error ? true : undefined}
+        aria-describedby={error ? errId : undefined}
+        className={`w-full h-8 px-3 rounded-ds-sm border flex items-center justify-between gap-2 text-[13px] transition-colors duration-ds-fast ease-ds-out ds-focus-ring ${
+          disabled
+            ? "bg-ds-bg-disabled border-ds-line text-ds-text-disabled cursor-not-allowed"
+            : error
+              ? "bg-ds-panel-2 border-ds-down text-ds-text-1 active:bg-ds-active"
+              : "bg-ds-panel-2 border-ds-control-line text-ds-text-1 hover:border-ds-text-3 active:bg-ds-active"
+        }`}
+      >
+        <span className={`truncate whitespace-nowrap ${muted ? "text-ds-text-3" : ""}`}>
+          {label}
+        </span>
+        {!disabled && (
+          <Icon
+            name="chevron-down"
+            size={14}
+            className={`text-ds-text-3 transition-transform duration-ds-fast ease-ds-out ${
+              open ? "rotate-180" : ""
+            }`}
+          />
+        )}
+      </button>
+      {error && (
+        <span id={errId} className="mt-1 block text-xs text-ds-down">
+          {error}
+        </span>
+      )}
+    </>
+  );
+}
+
 /**
  * Portal-mounted SelectDropdown with automatic viewport collision flip,
  * `z-ds-popover`, rotating `chevron-down` Icon, optional search filter
@@ -29,13 +155,8 @@ export default function SelectDropdown({
   error?: string;
   searchable?: boolean;
 }) {
-  const errId = useId();
-  const btnRef = useRef<HTMLButtonElement>(null);
-  const menuRef = useRef<HTMLDivElement>(null);
   const searchRef = useRef<HTMLInputElement>(null);
   const optionRefs = useRef<Array<HTMLButtonElement | null>>([]);
-  const [open, setOpen] = useState(false);
-  const [highlight, setHighlight] = useState(0);
   const [query, setQuery] = useState("");
 
   const showSearch = searchable ?? options.length >= 12;
@@ -49,48 +170,17 @@ export default function SelectDropdown({
     );
   }, [options, query, showSearch]);
 
-  const openMenu = useCallback(() => {
-    if (disabled) return;
-    setQuery("");
-    const idx = options.findIndex((o) => o.value === value);
-    setHighlight(idx >= 0 ? idx : 0);
-    setOpen(true);
-  }, [disabled, options, value]);
-
-  const close = useCallback(() => {
-    setOpen(false);
-    setQuery("");
-  }, []);
-
-  const { style } = useFloatingPosition({
-    open,
-    triggerRef: btnRef,
-    floatingRef: menuRef,
-    placement: "bottom-start",
-    offset: 4,
-    matchWidth: true,
-  });
-
-  useEffect(() => {
-    if (!open) return;
-    const onPointerDown = (e: PointerEvent) => {
-      const t = e.target as Node;
-      if (!btnRef.current?.contains(t) && !menuRef.current?.contains(t)) close();
-    };
-    const onScroll = (e: Event) => {
-      const t = e.target as Node | null;
-      if (t && menuRef.current?.contains(t)) return;
-      close();
-    };
-    const popEscape = pushEscape(close);
-    window.addEventListener("pointerdown", onPointerDown, true);
-    window.addEventListener("scroll", onScroll, true);
-    return () => {
-      popEscape();
-      window.removeEventListener("pointerdown", onPointerDown, true);
-      window.removeEventListener("scroll", onScroll, true);
-    };
-  }, [open, close]);
+  const { errId, btnRef, menuRef, open, highlight, setHighlight, openMenu, close, style } =
+    useDropdownMenu({
+      disabled,
+      closeOnScroll: true,
+      onOpen: useCallback(() => {
+        setQuery("");
+        const idx = options.findIndex((o) => o.value === value);
+        setHighlight(idx >= 0 ? idx : 0);
+      }, [options, value]),
+      onClose: useCallback(() => setQuery(""), []),
+    });
 
   useEffect(() => {
     if (!open || !showSearch) return;
@@ -104,16 +194,12 @@ export default function SelectDropdown({
   }, [open, highlight, visibleOptions.length]);
 
   const handleNavKey = (e: React.KeyboardEvent) => {
-    if (e.key === "ArrowDown") {
+    if (e.key === "ArrowDown" && visibleOptions.length > 0) {
       e.preventDefault();
-      if (visibleOptions.length > 0) {
-        setHighlight((h) => Math.min(h + 1, visibleOptions.length - 1));
-      }
-    } else if (e.key === "ArrowUp") {
+      setHighlight((h) => Math.min(h + 1, visibleOptions.length - 1));
+    } else if (e.key === "ArrowUp" && visibleOptions.length > 0) {
       e.preventDefault();
-      if (visibleOptions.length > 0) {
-        setHighlight((h) => Math.max(h - 1, 0));
-      }
+      setHighlight((h) => Math.max(h - 1, 0));
     } else if (e.key === "Enter") {
       e.preventDefault();
       const opt = visibleOptions[highlight];
@@ -131,48 +217,22 @@ export default function SelectDropdown({
       openMenu();
       return;
     }
-    if (!open) return;
-    handleNavKey(e);
+    if (open) handleNavKey(e);
   };
 
   return (
     <span className="block">
-      <button
-        ref={btnRef}
-        type="button"
+      <DropdownTrigger
+        btnRef={btnRef}
+        errId={errId}
+        open={open}
         disabled={disabled}
-        onClick={() => (open ? close() : openMenu())}
+        error={error}
+        label={selected?.label ?? placeholder}
+        muted={!selected}
+        onToggle={() => (open ? close() : openMenu())}
         onKeyDown={onTriggerKey}
-        aria-haspopup="listbox"
-        aria-expanded={open}
-        aria-invalid={error ? true : undefined}
-        aria-describedby={error ? errId : undefined}
-        className={`w-full h-8 px-3 rounded-ds-sm border flex items-center justify-between gap-2 text-[13px] transition-colors duration-ds-fast ease-ds-out ds-focus-ring ${
-          disabled
-            ? "bg-ds-bg-disabled border-ds-line text-ds-text-disabled cursor-not-allowed"
-            : error
-              ? "bg-ds-panel-2 border-ds-down text-ds-text-1 active:bg-ds-active"
-              : "bg-ds-panel-2 border-ds-control-line text-ds-text-1 hover:border-ds-text-3 active:bg-ds-active"
-        }`}
-      >
-        <span className={`truncate ${selected ? "" : "text-ds-text-3"}`}>
-          {selected?.label ?? placeholder}
-        </span>
-        {!disabled && (
-          <Icon
-            name="chevron-down"
-            size={14}
-            className={`text-ds-text-3 transition-transform duration-ds-fast ease-ds-out ${
-              open ? "rotate-180" : ""
-            }`}
-          />
-        )}
-      </button>
-      {error && (
-        <span id={errId} className="mt-1 block text-xs text-ds-down">
-          {error}
-        </span>
-      )}
+      />
       {open &&
         !disabled &&
         typeof document !== "undefined" &&

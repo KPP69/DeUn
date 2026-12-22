@@ -1,4 +1,3 @@
-import React from "react";
 import { Badge, DataTable, EmptyState, SymbolLabel } from "../ui";
 import PageState from "../PageState";
 import { fmtPct, fmtTimeSmart, fmtUsd } from "../../lib/format";
@@ -6,17 +5,45 @@ import type { StrategyRecord } from "../../lib/types";
 
 export const KIND_LABEL: Record<string, string> = {
   spread: "均值回归",
+  rotation: "费率轮换",
 };
 
 export const REASON_LABEL: Record<string, string> = {
   signal_close: "信号平仓",
+  signal_close_partial: "部分信号平仓",
+  auto_flat_reconcile: "自动归零平仓",
   reversion: "均值回归",
   mean_reversion: "均值回归",
   mean_revert: "均值回归",
   orphan_flatten: "敞口补平",
   manual: "手动平仓",
   manual_strategy_close: "策略平仓",
+  corridor_breach: "突破价格走廊",
+  negative_funding: "费率转负退出",
+  take_profit: "达到止盈目标",
+  omega_elastic_tp: "弹性止盈",
+  breakeven_decay: "保本衰减退出",
+  migration_switch: "费率迁移轮换",
+  max_hold: "到达最大持仓",
+  external_flat: "外部平仓归零",
+  imbalance_reconcile: "不平衡补平",
+  emergency_stop: "紧急停止",
+  risk_stop: "风控止损",
 };
+
+/** Normalize canonical keys and legacy verbose DB sentences into compact labels. */
+export function formatCloseReason(raw: string): string {
+  const direct = REASON_LABEL[raw];
+  if (direct) return direct;
+  if (raw.includes("费率差反转")) return REASON_LABEL.negative_funding;
+  if (raw.includes("平仓走廊")) return REASON_LABEL.corridor_breach;
+  if (raw.includes("浮盈止盈")) return REASON_LABEL.take_profit;
+  if (raw.includes("净年化低于门槛")) return REASON_LABEL.breakeven_decay;
+  if (raw.includes("迁移回本") || raw.includes("更优标的")) return REASON_LABEL.migration_switch;
+  if (raw.includes("轮换周期上限")) return REASON_LABEL.max_hold;
+  if (raw.includes("保护单或外部已平仓")) return REASON_LABEL.external_flat;
+  return raw;
+}
 
 function fmtDuration(openedAt: number, closedAt: number): string {
   const sec = Math.max(0, Math.round((closedAt - openedAt) / 1000));
@@ -53,7 +80,7 @@ export default function StrategyRecordsSection({
     <DataTable
       headers={["完成时间", "策略", "标的 · 双所", "持仓时长", "成交额", "手续费", "净收益", "结束方式"]}
       minWidth={860}
-      colWidths={["12%", "11%", "22%", "10%", "11%", "10%", "13%", "11%"]}
+      colWidths={["12%", "10%", "20%", "9%", "11%", "9%", "14%", "15%"]}
       rows={records.map((r) => {
         const pnlCls =
           r.netPnlUsd > 0 ? "text-ds-up" : r.netPnlUsd < 0 ? "text-ds-down" : "text-ds-text-1";
@@ -75,9 +102,13 @@ export default function StrategyRecordsSection({
             <span className="block">{fmtUsd(r.netPnlUsd, true)}</span>
             <span className="block text-xs">{fmtPct(r.returnPct, 2, true)}</span>
           </span>,
-          <span key="res" className="whitespace-nowrap">
-            <Badge variant="tag" tone={r.closeReason === "orphan_flatten" ? "warn" : "neutral"}>
-              {REASON_LABEL[r.closeReason] ?? r.closeReason}
+          <span key="res" className="block max-w-full" title={r.closeReason}>
+            <Badge
+              variant="tag"
+              tone={r.closeReason === "orphan_flatten" ? "warn" : "neutral"}
+              className="max-w-full truncate"
+            >
+              {formatCloseReason(r.closeReason)}
             </Badge>
           </span>,
         ];

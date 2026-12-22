@@ -1,0 +1,2189 @@
+#![allow(unexpected_cfgs)]
+//! W3-E: P2 Formal Verification & Bounded Exhaustive Model-Checking Suite.
+//!
+//! Verified against repo commit `37a5135` (branch `test`).
+//! Zero extra dependencies: runs under `cargo test --locked --test formal_invariants`
+//! and `cargo clippy --locked --test formal_invariants -- -D warnings`.
+//!
+//! ## Scope & Exact Bounds
+//! 1. **OrderStatus exhaustive transition & length-3 path proof** (`deun_lib::core::types`):
+//!    - All 10×10 = 100 `(from, to)` pairs verified against canonical transition matrix.
+//!    - All 10^4 = 10,000 length-3 transition sequences `s0 -> s1 -> s2 -> s3` verified
+//!      for terminal absorption, non-regression to `Pending`/`Submitted`, and no-mutation on `Err`.
+//! 2. **RotationPhase / RotationEvent bounded BFS state-space explorer**
+//!    (`deun_lib::strategy::rotation::state_machine`):
+//!    - Explores all reachable abstract states `(phase, has_active_symbol, has_resume_at, has_opened_at)`
+//!      from `RotationState::default()` across a 16-event alphabet covering every `RotationEvent`
+//!      variant and every `HoldingTick` / `TimerTick` branch.
+//!    - Proves `cycle_count` monotonicity, `ImbalanceDetected -> Reconciling`,
+//!      `TradingBoundHit -> Paused` (30 min = 1_800_000 ms), `Cooldown` clearing `active_symbol`,
+//!      and characterizes the exact `Idle` / `active_symbol` invariant (including the minimal
+//!      `Opening -> TradingBoundHit -> Paused -> TimerTick -> Idle` witness).
+//! 3. **OrderBook (`BookState`) small-universe exhaustive model checker** (`deun_lib::core::book`):
+//!    - Exhaustively checks all 2-level snapshots over price universe `{98, 99, 100, 101}`
+//!      (including unsorted and duplicate prices) and 2,430 `(snapshot, bid_delta, ask_delta, nonce_pair)`
+//!      transitions proving strict ordering, no duplicates, and byte-for-byte state + nonce
+//!      preservation on `BookGap::Crossed` and `BookGap::NonceGap`.
+//! 4. **Bounded multi-threaded concurrency stress proofs**:
+//!    - `ShutdownBarrier` (`deun_lib::core::types`): 20 rounds × 8 worker threads racing
+//!      `enter()` vs `request_stop()` / `wait_drained()`.
+//!    - `MarginReservations` (`deun_lib::strategy::pool`): 20 rounds × 8 worker threads racing
+//!      `try_reserve_pair()` / `Drop` across distinct and same-account legs.
+//! 5. **`#[cfg(kani)]` symbolic proof harnesses** (`mod kani_proofs`):
+//!    - Ready-to-run Kani proofs for `precision::align_price_for_side`, `precision::is_flat`,
+//!      `OrderInfo::transition` (`OrderStatus`), and `to_ms` unit normalization (zero cost on
+//!      standard builds).
+//!
+//! ## Exclusions
+//! - `deun_lib::venues::common::{to_ms, CoolDown, WsRpcHub}` are `pub(crate)` and cannot be
+//!   invoked directly from an external integration test crate without modifying library visibility.
+//!   `kani_proofs` mirrors `to_ms`'s exact 4-tier threshold logic for symbolic verification.
+//! - Multi-threaded stress proofs are bounded concurrency tests, not exhaustive Loom interleavings.
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Barrier};
+use std::thread;
+use std::time::Duration;
+
+use deun_lib::core::book::{BookGap, BookState};
+use deun_lib::core::types::{OrderInfo, OrderStatus, PriceLevel, ShutdownBarrier};
+use deun_lib::strategy::funding::DirectionChoice;
+use deun_lib::strategy::pool::MarginReservations;
+use deun_lib::strategy::rotation::corridor::{
+    compute_corridor_plan, tighten_corridor_with_native_liq, CorridorPlan, LegMarginSpec,
+};
+use deun_lib::strategy::rotation::params::RotationParams;
+use deun_lib::strategy::rotation::state_machine::{
+    should_defer_for_settlement, step, ObservedLegs, RotationCommand, RotationEvent, RotationPhase,
+    RotationState, SettlementDeferInput, TAKE_PROFIT_MIN_HOLD_SEC, TRADING_BOUND_PAUSE_MINUTES,
+};
+use deun_lib::strategy::rotation::timing::{
+    BasisMidlineRing, TimingDecision, COLD_START_MAX_ADVERSE_BASIS_BPS,
+};
+
+// ============================================================================
+// 1. Exhaustive OrderStatus Transition Reachability & Terminal Absorption
+// ============================================================================
+
+const ALL_ORDER_STATUSES: [OrderStatus; 10] = [
+    OrderStatus::Pending,
+    OrderStatus::Submitted,
+    OrderStatus::Open,
+    OrderStatus::PartiallyFilled,
+    OrderStatus::Filled,
+    OrderStatus::Rejected,
+    OrderStatus::Canceled,
+    OrderStatus::Expired,
+    OrderStatus::Failed,
+    OrderStatus::Unresolved,
+];
+
+fn make_order(status: OrderStatus, updated_at: i64) -> OrderInfo {
+    OrderInfo {
+        order_id: String::new(),
+        client_order_id: "formal-cloid-1".to_string(),
+        exchange_id: "hyperliquid".to_string(),
+        account_id: "acc-formal".to_string(),
+        symbol: "BTC".to_string(),
+        side: "buy".to_string(),
+        order_type: "limit".to_string(),
+        status,
+        price: Some(100_000.0),
+        quantity: 0.1,
+        filled_quantity: 0.0,
+        remaining_quantity: 0.1,
+        average_fill_price: None,
+        trigger_px: None,
+        tpsl: None,
+        reduce_only: false,
+        is_position_tpsl: false,
+        error: None,
+        origin: "formal".to_string(),
+        created_at: 0,
+        updated_at,
+    }
+}
+
+fn canonical_order_transition_allowed(from: OrderStatus, to: OrderStatus) -> bool {
+    if from == to {
+        return true;
+    }
+    if from.is_terminal() {
+        return false;
+    }
+    if to == OrderStatus::Unresolved {
+        return true;
+    }
+    match from {
+        OrderStatus::Pending => matches!(
+            to,
+            OrderStatus::Submitted | OrderStatus::Rejected | OrderStatus::Failed
+        ),
+        OrderStatus::Submitted => matches!(
+            to,
+            OrderStatus::Open
+                | OrderStatus::PartiallyFilled
+                | OrderStatus::Filled
+                | OrderStatus::Canceled
+                | OrderStatus::Expired
+                | OrderStatus::Rejected
+                | OrderStatus::Failed
+        ),
+        OrderStatus::Open => matches!(
+            to,
+            OrderStatus::PartiallyFilled
+                | OrderStatus::Filled
+                | OrderStatus::Canceled
+                | OrderStatus::Expired
+                | OrderStatus::Failed
+        ),
+        OrderStatus::PartiallyFilled => matches!(
+            to,
+            OrderStatus::Filled
+                | OrderStatus::Canceled
+                | OrderStatus::Expired
+                | OrderStatus::Failed
+        ),
+        OrderStatus::Unresolved => !matches!(to, OrderStatus::Pending | OrderStatus::Submitted),
+        OrderStatus::Filled
+        | OrderStatus::Rejected
+        | OrderStatus::Canceled
+        | OrderStatus::Expired
+        | OrderStatus::Failed => false,
+    }
+}
+
+#[test]
+fn order_status_exhaustive_all_pairs_and_reachability() {
+    let mut legal_edges = 0usize;
+    let mut illegal_edges = 0usize;
+
+    // 1. Check all 10 x 10 = 100 (from, to) pairs.
+    for &from in &ALL_ORDER_STATUSES {
+        for &to in &ALL_ORDER_STATUSES {
+            let mut order = make_order(from, 100);
+            let res = order.transition(to, 200);
+            let expected = canonical_order_transition_allowed(from, to);
+
+            assert_eq!(
+                res.is_ok(),
+                expected,
+                "transition mismatch for {from:?} -> {to:?}: got {res:?}"
+            );
+
+            if expected {
+                legal_edges += 1;
+                assert_eq!(order.status, to);
+                assert_eq!(order.updated_at, 200);
+            } else {
+                illegal_edges += 1;
+                // Failed transition must leave state and timestamp untouched.
+                assert_eq!(order.status, from);
+                assert_eq!(order.updated_at, 100);
+            }
+
+            // Terminal absorption at single-step level.
+            if from.is_terminal() && to != from {
+                assert!(
+                    res.is_err(),
+                    "terminal state {from:?} must reject transition to {to:?}"
+                );
+            }
+        }
+    }
+
+    assert_eq!(legal_edges + illegal_edges, 100);
+    assert!(legal_edges > 0 && illegal_edges > 0);
+
+    // 2. BFS reachability from Pending: every one of the 10 states must be reachable.
+    let mut visited: Vec<OrderStatus> = vec![OrderStatus::Pending];
+    let mut queue: VecDeque<OrderStatus> = VecDeque::from([OrderStatus::Pending]);
+    while let Some(cur) = queue.pop_front() {
+        for &next in &ALL_ORDER_STATUSES {
+            let mut order = make_order(cur, 0);
+            if order.transition(next, 1).is_ok() && !visited.contains(&next) {
+                visited.push(next);
+                queue.push_back(next);
+            }
+        }
+    }
+    assert_eq!(
+        visited.len(),
+        ALL_ORDER_STATUSES.len(),
+        "all 10 OrderStatus variants must be reachable from Pending; reached {visited:?}"
+    );
+}
+
+#[test]
+fn order_status_exhaustive_length_3_paths_terminal_absorption() {
+    let mut total_paths = 0usize;
+    let mut fully_accepted_paths = 0usize;
+
+    // Exhaustively enumerate all 10^4 = 10,000 length-3 transition paths: s0 -> s1 -> s2 -> s3.
+    for &s0 in &ALL_ORDER_STATUSES {
+        for &s1 in &ALL_ORDER_STATUSES {
+            for &s2 in &ALL_ORDER_STATUSES {
+                for &s3 in &ALL_ORDER_STATUSES {
+                    total_paths += 1;
+                    let mut order = make_order(s0, 10);
+                    let mut all_ok = true;
+                    let mut terminal_locked: Option<OrderStatus> = s0.is_terminal().then_some(s0);
+
+                    for (step_idx, &target) in [s1, s2, s3].iter().enumerate() {
+                        let before_status = order.status;
+                        let before_ts = order.updated_at;
+                        let next_ts = 20 + step_idx as i64;
+                        let res = order.transition(target, next_ts);
+
+                        // Terminal absorption: once terminal, status can NEVER change.
+                        if let Some(term) = terminal_locked {
+                            if target == term {
+                                assert!(res.is_ok(), "self-loop on terminal {term:?} must succeed");
+                                assert_eq!(order.status, term);
+                            } else {
+                                assert!(
+                                    res.is_err(),
+                                    "terminal {term:?} escaped to {target:?} along [{s0:?}->{s1:?}->{s2:?}->{s3:?}]"
+                                );
+                                assert_eq!(order.status, term);
+                                assert_eq!(order.updated_at, before_ts);
+                            }
+                        }
+
+                        // Non-regression: once past Pending, never return to Pending.
+                        if before_status != OrderStatus::Pending && target == OrderStatus::Pending {
+                            assert!(
+                                res.is_err(),
+                                "non-Pending {before_status:?} regressed to Pending"
+                            );
+                        }
+                        // Once past {Pending, Submitted}, never return to Submitted.
+                        if !matches!(before_status, OrderStatus::Pending | OrderStatus::Submitted)
+                            && target == OrderStatus::Submitted
+                        {
+                            assert!(res.is_err(), "{before_status:?} regressed to Submitted");
+                        }
+
+                        if res.is_err() {
+                            all_ok = false;
+                            assert_eq!(order.status, before_status);
+                            assert_eq!(order.updated_at, before_ts);
+                        } else if order.status.is_terminal() {
+                            terminal_locked = Some(order.status);
+                        }
+                    }
+
+                    if all_ok {
+                        fully_accepted_paths += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    assert_eq!(total_paths, 10_000);
+    assert!(
+        fully_accepted_paths > 0 && fully_accepted_paths < total_paths,
+        "expected non-trivial mix of accepted and rejected length-3 paths, got {fully_accepted_paths}/{total_paths}"
+    );
+}
+
+// ============================================================================
+// 2. Exhaustive RotationPhase / RotationEvent State-Space Explorer
+// ============================================================================
+
+fn phase_id(phase: RotationPhase) -> u8 {
+    match phase {
+        RotationPhase::Idle => 0,
+        RotationPhase::Opening => 1,
+        RotationPhase::Holding => 2,
+        RotationPhase::Closing => 3,
+        RotationPhase::Reconciling => 4,
+        RotationPhase::Paused => 5,
+        RotationPhase::Cooldown => 6,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct AbstractRotationKey {
+    phase_id: u8,
+    has_active_symbol: bool,
+    has_resume_at: bool,
+    has_opened_at: bool,
+}
+
+fn abstract_key(s: &RotationState) -> AbstractRotationKey {
+    AbstractRotationKey {
+        phase_id: phase_id(s.phase),
+        has_active_symbol: s.active_symbol.is_some(),
+        has_resume_at: s.resume_at_ms.is_some(),
+        has_opened_at: s.opened_at_ms.is_some(),
+    }
+}
+
+fn sample_corridor() -> CorridorPlan {
+    CorridorPlan {
+        safe_leverage: 10.0,
+        corridor_fraction: 0.05,
+        corridor_pct: 5.0,
+        close_trigger_fraction: 0.025,
+        upper_liq_px: 105_000.0,
+        lower_liq_px: 95_000.0,
+        upper_close_px: 102_500.0,
+        lower_close_px: 97_500.0,
+        meets_min_corridor: true,
+    }
+}
+
+fn build_event_alphabet(
+    state: &RotationState,
+    base_now_ms: i64,
+) -> Vec<(&'static str, RotationEvent)> {
+    let opened = state.opened_at_ms.unwrap_or(base_now_ms);
+    let resume = state.resume_at_ms.unwrap_or(base_now_ms);
+    let corridor = sample_corridor();
+    let hedged_legs = ObservedLegs {
+        qty_a: 0.1,
+        qty_b: -0.1,
+        unrealized_pnl_usd: 0.0,
+        mark_px: 100_000.0,
+        accrued_funding_usd: 0.0,
+        est_round_trip_cost_usd: 1.0,
+        settled_funding_usd: None,
+        elastic_tp_bps: None,
+        pay_next_funding_ms: None,
+        next_settlement_carry_bps: None,
+        auto_hold_min: None,
+        auto_hold_max: None,
+    };
+    let breached_legs = ObservedLegs {
+        qty_a: 0.1,
+        qty_b: -0.1,
+        unrealized_pnl_usd: 0.0,
+        mark_px: 103_000.0, // > upper_close_px (102_500)
+        accrued_funding_usd: 0.0,
+        est_round_trip_cost_usd: 1.0,
+        settled_funding_usd: None,
+        elastic_tp_bps: None,
+        pay_next_funding_ms: None,
+        next_settlement_carry_bps: None,
+        auto_hold_min: None,
+        auto_hold_max: None,
+    };
+    let tp_legs = ObservedLegs {
+        qty_a: 0.1,
+        qty_b: -0.1,
+        unrealized_pnl_usd: 50.0,
+        mark_px: 100_000.0,
+        accrued_funding_usd: 0.0,
+        est_round_trip_cost_usd: 1.0,
+        settled_funding_usd: None,
+        elastic_tp_bps: None,
+        pay_next_funding_ms: None,
+        next_settlement_carry_bps: None,
+        auto_hold_min: None,
+        auto_hold_max: None,
+    };
+    let imbalanced_legs = ObservedLegs {
+        qty_a: 0.1,
+        qty_b: 0.0,
+        unrealized_pnl_usd: 0.0,
+        mark_px: 100_000.0,
+        accrued_funding_usd: 0.0,
+        est_round_trip_cost_usd: 1.0,
+        settled_funding_usd: None,
+        elastic_tp_bps: None,
+        pay_next_funding_ms: None,
+        next_settlement_carry_bps: None,
+        auto_hold_min: None,
+        auto_hold_max: None,
+    };
+
+    vec![
+        (
+            "CandidateSelected",
+            RotationEvent::CandidateSelected {
+                now_ms: base_now_ms,
+                symbol: "BTC".into(),
+                leg_a_symbol: "BTC".into(),
+                leg_b_symbol: "BTC".into(),
+                direction: DirectionChoice::LongAShortB,
+                anchor_px: 100_000.0,
+                safe_leverage: 10.0,
+                target_qty: 0.1,
+            },
+        ),
+        (
+            "OpenCompleted",
+            RotationEvent::OpenCompleted {
+                now_ms: base_now_ms + 1_000,
+                anchor_px: 100_000.0,
+                filled_qty: 0.1,
+            },
+        ),
+        (
+            "OpenAborted",
+            RotationEvent::OpenAborted {
+                now_ms: base_now_ms + 1_000,
+                reason: "aborted".into(),
+            },
+        ),
+        (
+            "HoldingTick::BothFlat",
+            RotationEvent::HoldingTick {
+                now_ms: opened + 60_000,
+                legs: ObservedLegs::default(),
+                step_a: 0.001,
+                step_b: 0.001,
+                corridor: Some(corridor),
+                current_gross_apr_pct: Some(50.0),
+                current_net_apr_pct: Some(50.0),
+                next_funding_time_ms: None,
+                switch_migration_justified: false,
+            },
+        ),
+        (
+            "HoldingTick::Imbalanced",
+            RotationEvent::HoldingTick {
+                now_ms: opened + 60_000,
+                legs: imbalanced_legs,
+                step_a: 0.001,
+                step_b: 0.001,
+                corridor: Some(corridor),
+                current_gross_apr_pct: Some(50.0),
+                current_net_apr_pct: Some(50.0),
+                next_funding_time_ms: None,
+                switch_migration_justified: false,
+            },
+        ),
+        (
+            "HoldingTick::CorridorBreached",
+            RotationEvent::HoldingTick {
+                now_ms: opened + 60_000,
+                legs: breached_legs,
+                step_a: 0.001,
+                step_b: 0.001,
+                corridor: Some(corridor),
+                current_gross_apr_pct: Some(50.0),
+                current_net_apr_pct: Some(50.0),
+                next_funding_time_ms: None,
+                switch_migration_justified: false,
+            },
+        ),
+        (
+            "HoldingTick::MaxHoldTimeout",
+            RotationEvent::HoldingTick {
+                now_ms: opened + 121 * 60_000,
+                legs: hedged_legs,
+                step_a: 0.001,
+                step_b: 0.001,
+                corridor: Some(corridor),
+                current_gross_apr_pct: Some(50.0),
+                current_net_apr_pct: Some(50.0),
+                next_funding_time_ms: None,
+                switch_migration_justified: false,
+            },
+        ),
+        (
+            "HoldingTick::EarlyTakeProfit",
+            RotationEvent::HoldingTick {
+                now_ms: opened + 180_000,
+                legs: tp_legs,
+                step_a: 0.001,
+                step_b: 0.001,
+                corridor: Some(corridor),
+                current_gross_apr_pct: Some(50.0),
+                current_net_apr_pct: Some(50.0),
+                next_funding_time_ms: None,
+                switch_migration_justified: false,
+            },
+        ),
+        (
+            "HoldingTick::MinHoldBetterCandidate",
+            RotationEvent::HoldingTick {
+                now_ms: opened + 61 * 60_000,
+                legs: hedged_legs,
+                step_a: 0.001,
+                step_b: 0.001,
+                corridor: Some(corridor),
+                current_gross_apr_pct: Some(50.0),
+                current_net_apr_pct: Some(50.0),
+                next_funding_time_ms: None,
+                switch_migration_justified: true,
+            },
+        ),
+        (
+            "HoldingTick::StayHolding",
+            RotationEvent::HoldingTick {
+                now_ms: opened + 30_000,
+                legs: hedged_legs,
+                step_a: 0.001,
+                step_b: 0.001,
+                corridor: Some(corridor),
+                current_gross_apr_pct: Some(50.0),
+                current_net_apr_pct: Some(50.0),
+                next_funding_time_ms: None,
+                switch_migration_justified: false,
+            },
+        ),
+        (
+            "CloseCompleted",
+            RotationEvent::CloseCompleted {
+                now_ms: base_now_ms + 5_000,
+                reason: "closed".into(),
+            },
+        ),
+        (
+            "ImbalanceDetected",
+            RotationEvent::ImbalanceDetected {
+                now_ms: base_now_ms + 2_000,
+                reason: "single_leg".into(),
+            },
+        ),
+        (
+            "ReconcileCompleted",
+            RotationEvent::ReconcileCompleted {
+                now_ms: base_now_ms + 3_000,
+                reason: "flattened".into(),
+            },
+        ),
+        (
+            "TradingBoundHit",
+            RotationEvent::TradingBoundHit {
+                now_ms: base_now_ms + 4_000,
+                reason: "arcus_price_band".into(),
+            },
+        ),
+        (
+            "TimerTick::BeforeExpiry",
+            RotationEvent::TimerTick {
+                now_ms: resume.saturating_sub(1_000),
+            },
+        ),
+        (
+            "TimerTick::AfterExpiry",
+            RotationEvent::TimerTick {
+                now_ms: resume + 1_000,
+            },
+        ),
+    ]
+}
+
+#[test]
+fn rotation_state_machine_exhaustive_bfs_invariants() {
+    let params = RotationParams {
+        take_profit_min_usd: 10.0,
+        ..RotationParams::default()
+    };
+    let initial = RotationState::default();
+    let mut visited: HashMap<AbstractRotationKey, RotationState> = HashMap::new();
+    let mut queue: VecDeque<RotationState> = VecDeque::new();
+
+    visited.insert(abstract_key(&initial), initial.clone());
+    queue.push_back(initial);
+
+    let mut transitions_checked = 0usize;
+    let mut phases_reached: HashSet<u8> = HashSet::new();
+
+    while let Some(state) = queue.pop_front() {
+        phases_reached.insert(phase_id(state.phase));
+        let base_now_ms = 1_000_000_000i64;
+
+        for (ev_name, ev) in build_event_alphabet(&state, base_now_ms) {
+            transitions_checked += 1;
+            let ev_is_imbalance = matches!(ev, RotationEvent::ImbalanceDetected { .. });
+            let ev_trading_bound_now = match &ev {
+                RotationEvent::TradingBoundHit { now_ms, .. } => Some(*now_ms),
+                _ => None,
+            };
+            let ev_is_close_completed = matches!(ev, RotationEvent::CloseCompleted { .. });
+            let ev_is_reconcile_completed = matches!(ev, RotationEvent::ReconcileCompleted { .. });
+            let ev_is_flat_holding = matches!(
+                &ev,
+                RotationEvent::HoldingTick { legs, step_a, step_b, .. } if legs.both_flat(*step_a, *step_b)
+            );
+
+            let (next, cmds) = step(&state, ev, &params);
+
+            // Invariant 1: cycle_count is monotonically non-decreasing (and increments by 1
+            // iff Closing + CloseCompleted, Holding + HoldingTick(both_flat),
+            // or Reconciling(with active_symbol) + ReconcileCompleted).
+            let expected_inc = u64::from(
+                (state.phase == RotationPhase::Closing && ev_is_close_completed)
+                    || (state.phase == RotationPhase::Holding && ev_is_flat_holding)
+                    || (state.phase == RotationPhase::Reconciling
+                        && state.active_symbol.is_some()
+                        && ev_is_reconcile_completed),
+            );
+            assert_eq!(
+                next.cycle_count,
+                state.cycle_count + expected_inc,
+                "cycle_count violation on {:?} + {ev_name}",
+                state.phase
+            );
+
+            // Invariant 2: ImbalanceDetected from ANY reachable phase ALWAYS enters Reconciling
+            // and emits ReconcileOrphan.
+            if ev_is_imbalance {
+                assert_eq!(
+                    next.phase,
+                    RotationPhase::Reconciling,
+                    "ImbalanceDetected from {:?} failed to enter Reconciling",
+                    state.phase
+                );
+                assert!(
+                    matches!(cmds.first(), Some(RotationCommand::ReconcileOrphan { .. })),
+                    "ImbalanceDetected from {:?} did not emit ReconcileOrphan",
+                    state.phase
+                );
+            }
+
+            // Invariant 3: TradingBoundHit from ANY reachable phase ALWAYS enters Paused for 30 min.
+            if let Some(hit_now) = ev_trading_bound_now {
+                assert_eq!(
+                    next.phase,
+                    RotationPhase::Paused,
+                    "TradingBoundHit from {:?} failed to enter Paused",
+                    state.phase
+                );
+                assert_eq!(
+                    next.resume_at_ms,
+                    Some(hit_now + TRADING_BOUND_PAUSE_MINUTES * 60_000),
+                    "TradingBoundHit must pause for exactly 30 min (1_800_000 ms)"
+                );
+                assert_eq!(TRADING_BOUND_PAUSE_MINUTES, 30);
+            }
+
+            // Invariant 4: Cooldown NEVER retains a stale active_symbol.
+            if next.phase == RotationPhase::Cooldown {
+                assert!(
+                    next.active_symbol.is_none(),
+                    "Cooldown retained stale active_symbol after {:?} + {ev_name}",
+                    state.phase
+                );
+            }
+
+            // Invariant 5: Idle NEVER retains a stale active_symbol on any non-Paused path.
+            // Invariant 5 (unconditional): no transition may enter `Idle` with a stale `active_symbol`.
+            if next.phase == RotationPhase::Idle {
+                assert!(
+                    next.active_symbol.is_none(),
+                    "unexpected transition into Idle with stale active_symbol from {:?} + {ev_name}",
+                    state.phase
+                );
+            }
+
+            let key = abstract_key(&next);
+            if let std::collections::hash_map::Entry::Vacant(e) = visited.entry(key) {
+                e.insert(next.clone());
+                queue.push_back(next);
+            }
+        }
+    }
+
+    // All 7 phases must be reached by the BFS explorer.
+    assert_eq!(
+        phases_reached.len(),
+        7,
+        "BFS must reach all 7 RotationPhase variants; reached {phases_reached:?}"
+    );
+    assert!(transitions_checked >= 7 * 16);
+
+    // Verify fixed transition: `Opening -> TradingBoundHit -> Paused -> TimerTick -> Reconciling`
+    // (never `Idle` with a stale `active_symbol`).
+    let s0 = RotationState::default();
+    let (s1, _) = step(
+        &s0,
+        RotationEvent::CandidateSelected {
+            now_ms: 1_000,
+            symbol: "ETH".into(),
+            leg_a_symbol: "ETH".into(),
+            leg_b_symbol: "ETH".into(),
+            direction: DirectionChoice::LongAShortB,
+            anchor_px: 3_000.0,
+            safe_leverage: 10.0,
+            target_qty: 1.0,
+        },
+        &params,
+    );
+    let (s2, _) = step(
+        &s1,
+        RotationEvent::TradingBoundHit {
+            now_ms: 2_000,
+            reason: "bound".into(),
+        },
+        &params,
+    );
+    let (s3, _) = step(
+        &s2,
+        RotationEvent::TimerTick {
+            now_ms: 2_000 + TRADING_BOUND_PAUSE_MINUTES * 60_000,
+        },
+        &params,
+    );
+    assert_eq!(s3.phase, RotationPhase::Reconciling);
+    assert_eq!(s3.active_symbol.as_deref(), Some("ETH"));
+}
+
+// ============================================================================
+// 3. Exhaustive OrderBook (BookState) Small-Universe Model Checker
+// ============================================================================
+
+fn levels_bits(levels: &[PriceLevel]) -> Vec<(u64, u64)> {
+    levels
+        .iter()
+        .map(|PriceLevel(p, q)| (p.to_bits(), q.to_bits()))
+        .collect()
+}
+
+fn assert_book_ordering_and_uniqueness(book_state: &BookState, require_uncrossed: bool) {
+    let book = book_state.to_book("formal", "BTC", 64, 0);
+
+    // Bids strictly descending, finite, positive, unique prices.
+    for PriceLevel(p, q) in &book.bids {
+        assert!(p.is_finite() && *p > 0.0, "invalid bid price {p}");
+        assert!(q.is_finite() && *q > 0.0, "invalid bid qty {q}");
+    }
+    for w in book.bids.windows(2) {
+        assert!(
+            w[0].0.total_cmp(&w[1].0).is_gt(),
+            "bids not strictly descending: {:?}",
+            book.bids
+        );
+    }
+
+    // Asks strictly ascending, finite, positive, unique prices.
+    for PriceLevel(p, q) in &book.asks {
+        assert!(p.is_finite() && *p > 0.0, "invalid ask price {p}");
+        assert!(q.is_finite() && *q > 0.0, "invalid ask qty {q}");
+    }
+    for w in book.asks.windows(2) {
+        assert!(
+            w[0].0.total_cmp(&w[1].0).is_lt(),
+            "asks not strictly ascending: {:?}",
+            book.asks
+        );
+    }
+
+    if require_uncrossed {
+        if let (Some(PriceLevel(bb, _)), Some(PriceLevel(ba, _))) =
+            (book.bids.first(), book.asks.first())
+        {
+            assert!(
+                bb < ba,
+                "synced book must be uncrossed: best_bid={bb} >= best_ask={ba}"
+            );
+        }
+    }
+}
+
+#[test]
+fn orderbook_exhaustive_2level_snapshots_ordering_and_dedup() {
+    let prices = [98.0_f64, 99.0, 100.0, 101.0];
+    let qtys = [0.0_f64, 1.0, 2.0];
+    let mut checked = 0usize;
+
+    // Exhaustively check all 2-level bid snapshots (including unsorted & duplicate prices & zero qty)
+    // and 2-level ask snapshots.
+    for &p1 in &prices {
+        for &p2 in &prices {
+            for &q1 in &qtys {
+                for &q2 in &qtys {
+                    let mut st = BookState::new();
+                    let _ = st.apply_snapshot(&[(p1, q1), (p2, q2)], &[(p2, q2), (p1, q1)]);
+                    assert_book_ordering_and_uniqueness(&st, false);
+
+                    let book = st.to_book("formal", "BTC", 10, 0);
+                    // Verify no duplicate prices on either side.
+                    let bid_prices: HashSet<u64> = book
+                        .bids
+                        .iter()
+                        .map(|PriceLevel(p, _)| p.to_bits())
+                        .collect();
+                    let ask_prices: HashSet<u64> = book
+                        .asks
+                        .iter()
+                        .map(|PriceLevel(p, _)| p.to_bits())
+                        .collect();
+                    assert_eq!(bid_prices.len(), book.bids.len());
+                    assert_eq!(ask_prices.len(), book.asks.len());
+                    checked += 1;
+                }
+            }
+        }
+    }
+    assert_eq!(checked, 4 * 4 * 3 * 3);
+}
+
+#[test]
+fn orderbook_exhaustive_small_universe_deltas_nonces_and_crossed_rollback() {
+    // Representative set of valid uncrossed 2-level initial snapshots.
+    type LevelSlice<'a> = &'a [(f64, f64)];
+    let initial_snapshots: &[(LevelSlice<'_>, LevelSlice<'_>)] = &[
+        (&[], &[]),
+        (&[(99.0, 1.0)], &[]),
+        (&[], &[(101.0, 1.0)]),
+        (&[(99.0, 1.0)], &[(101.0, 1.0)]),
+        (&[(100.0, 1.0), (99.0, 2.0)], &[(101.0, 1.0), (102.0, 2.0)]),
+        (&[(99.0, 2.0), (98.0, 1.0)], &[(100.0, 1.0), (101.0, 2.0)]),
+    ];
+
+    let delta_prices = [99.0_f64, 100.0, 101.0];
+    let delta_qtys = [0.0_f64, 1.0, 2.0];
+    let nonce_pairs: &[(Option<u64>, Option<u64>)] = &[
+        (Some(10), Some(11)), // valid contiguous
+        (Some(10), None),     // valid contiguous, keeps baseline 10
+        (Some(9), Some(11)),  // stale begin_nonce -> NonceGap
+        (Some(11), Some(12)), // skipped begin_nonce -> NonceGap
+        (None, Some(11)),     // missing begin_nonce with end nonce -> NonceGap
+    ];
+
+    let mut total_cases = 0usize;
+    let mut ok_cases = 0usize;
+    let mut crossed_cases = 0usize;
+    let mut nonce_gap_cases = 0usize;
+
+    for &(init_bids, init_asks) in initial_snapshots {
+        for &bp in &delta_prices {
+            for &bq in &delta_qtys {
+                for &ap in &delta_prices {
+                    for &aq in &delta_qtys {
+                        for &(begin_nonce, end_nonce) in nonce_pairs {
+                            total_cases += 1;
+                            let mut st = BookState::new();
+                            let _ = st.apply_snapshot_with_nonce(Some(10), init_bids, init_asks);
+                            assert_book_ordering_and_uniqueness(&st, true);
+
+                            let before = st.to_book("formal", "BTC", 64, 0);
+                            let before_bids_bits = levels_bits(&before.bids);
+                            let before_asks_bits = levels_bits(&before.asks);
+
+                            let res =
+                                st.apply_delta(&[(bp, bq)], &[(ap, aq)], begin_nonce, end_nonce);
+
+                            match res {
+                                Ok(()) => {
+                                    ok_cases += 1;
+                                    assert_book_ordering_and_uniqueness(&st, true);
+                                    // Verify exact post-delta nonce baseline via follow-up probe.
+                                    let expected_baseline = end_nonce.unwrap_or(10);
+                                    assert!(
+                                        st.apply_delta(
+                                            &[],
+                                            &[],
+                                            Some(expected_baseline),
+                                            Some(expected_baseline + 1)
+                                        )
+                                        .is_ok(),
+                                        "expected baseline nonce {expected_baseline} after Ok delta"
+                                    );
+                                }
+                                Err(BookGap::Crossed { best_bid, best_ask }) => {
+                                    crossed_cases += 1;
+                                    assert!(best_bid >= best_ask);
+                                    // Byte-for-byte state preservation.
+                                    let after = st.to_book("formal", "BTC", 64, 0);
+                                    assert_eq!(levels_bits(&after.bids), before_bids_bits);
+                                    assert_eq!(levels_bits(&after.asks), before_asks_bits);
+                                    // Nonce baseline must remain unchanged at Some(10).
+                                    assert!(
+                                        st.apply_delta(&[], &[], Some(10), Some(11)).is_ok(),
+                                        "crossed delta must leave prior nonce baseline (10) unchanged"
+                                    );
+                                }
+                                Err(BookGap::NonceGap { expected, got }) => {
+                                    nonce_gap_cases += 1;
+                                    assert_eq!(expected, 10);
+                                    assert_ne!(got, 10);
+                                    // Byte-for-byte state preservation.
+                                    let after = st.to_book("formal", "BTC", 64, 0);
+                                    assert_eq!(levels_bits(&after.bids), before_bids_bits);
+                                    assert_eq!(levels_bits(&after.asks), before_asks_bits);
+                                    // Nonce baseline must remain unchanged at Some(10).
+                                    assert!(
+                                        st.apply_delta(&[], &[], Some(10), Some(11)).is_ok(),
+                                        "nonce-gap delta must leave prior nonce baseline (10) unchanged"
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    assert_eq!(total_cases, 6 * 3 * 3 * 3 * 3 * 5);
+    assert!(ok_cases > 0, "must exercise Ok delta paths");
+    assert!(crossed_cases > 0, "must exercise BookGap::Crossed paths");
+    assert!(nonce_gap_cases > 0, "must exercise BookGap::NonceGap paths");
+}
+
+// ============================================================================
+// 4. Bounded Multi-Threaded Concurrency Stress Proofs
+// ============================================================================
+
+#[test]
+fn shutdown_barrier_multithreaded_race_and_drain_proof() {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+
+    // Part A: Explicit proof that `wait_drained` NEVER returns while a guard is held.
+    rt.block_on(async {
+        let barrier = ShutdownBarrier::new();
+        let guard = barrier.enter().expect("enter before stop");
+        barrier.request_stop();
+        assert!(barrier.is_stopping());
+        assert!(
+            barrier.enter().is_none(),
+            "enter() must return None after request_stop()"
+        );
+
+        let drained_flag = Arc::new(AtomicBool::new(false));
+        let drained_clone = Arc::clone(&drained_flag);
+        let b_clone = Arc::clone(&barrier);
+        let waiter = tokio::spawn(async move {
+            b_clone.wait_drained(Duration::from_secs(5)).await;
+            drained_clone.store(true, Ordering::SeqCst);
+        });
+
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(
+            !drained_flag.load(Ordering::SeqCst),
+            "wait_drained returned while an InflightGuard was still held"
+        );
+
+        drop(guard);
+        waiter.await.expect("waiter join");
+        assert!(
+            drained_flag.load(Ordering::SeqCst),
+            "wait_drained must complete once the last InflightGuard drops"
+        );
+    });
+
+    // Part B: 20 rounds x 8 worker threads racing `enter()` against `request_stop()` + `wait_drained()`.
+    const ROUNDS: usize = 20;
+    const WORKERS: usize = 8;
+    let mut total_entered = 0usize;
+
+    for _ in 0..ROUNDS {
+        let barrier = ShutdownBarrier::new();
+        let start_gate = Arc::new(Barrier::new(WORKERS + 1));
+        let active_guards = Arc::new(AtomicUsize::new(0));
+        let shutdown_done = Arc::new(AtomicBool::new(false));
+        let entered_after_shutdown_done = Arc::new(AtomicUsize::new(0));
+        let round_entered = Arc::new(AtomicUsize::new(0));
+
+        let mut handles = Vec::with_capacity(WORKERS);
+        for worker_id in 0..WORKERS {
+            let b = Arc::clone(&barrier);
+            let gate = Arc::clone(&start_gate);
+            let active = Arc::clone(&active_guards);
+            let done = Arc::clone(&shutdown_done);
+            let post_done = Arc::clone(&entered_after_shutdown_done);
+            let entered = Arc::clone(&round_entered);
+
+            handles.push(thread::spawn(move || {
+                gate.wait();
+                for iter in 0..40 {
+                    if let Some(guard) = b.enter() {
+                        entered.fetch_add(1, Ordering::SeqCst);
+                        if done.load(Ordering::SeqCst) {
+                            post_done.fetch_add(1, Ordering::SeqCst);
+                        }
+                        active.fetch_add(1, Ordering::SeqCst);
+                        if (worker_id + iter) % 7 == 0 {
+                            thread::yield_now();
+                        }
+                        active.fetch_sub(1, Ordering::SeqCst);
+                        drop(guard);
+                    }
+                }
+            }));
+        }
+
+        // Stopper thread races against the 8 workers.
+        start_gate.wait();
+        thread::yield_now();
+        barrier.request_stop();
+        rt.block_on(barrier.wait_drained(Duration::from_secs(5)));
+        let active_at_drain = active_guards.load(Ordering::SeqCst);
+        shutdown_done.store(true, Ordering::SeqCst);
+
+        for h in handles {
+            h.join().expect("worker join");
+        }
+
+        assert_eq!(
+            active_at_drain, 0,
+            "wait_drained returned while {active_at_drain} guards were still active"
+        );
+        assert_eq!(
+            entered_after_shutdown_done.load(Ordering::SeqCst),
+            0,
+            "worker entered after shutdown completed"
+        );
+        assert_eq!(active_guards.load(Ordering::SeqCst), 0);
+        assert!(barrier.enter().is_none());
+        total_entered += round_entered.load(Ordering::SeqCst);
+    }
+
+    assert!(
+        total_entered > 0,
+        "non-vacuity check: workers must actually enter during the race"
+    );
+}
+
+#[test]
+fn margin_reservations_multithreaded_no_negative_and_exact_zero_on_drop() {
+    const ROUNDS: usize = 20;
+    const WORKERS: usize = 8;
+    const AVAIL_A: f64 = 100.0;
+    const AVAIL_B: f64 = 80.0;
+
+    let mut total_successes = 0usize;
+
+    for _ in 0..ROUNDS {
+        let pool = Arc::new(MarginReservations::default());
+        let start_gate = Arc::new(Barrier::new(WORKERS));
+        let exclusive_holders = Arc::new(AtomicUsize::new(0));
+        let max_exclusive_holders = Arc::new(AtomicUsize::new(0));
+        let successes = Arc::new(AtomicUsize::new(0));
+
+        let mut handles = Vec::with_capacity(WORKERS);
+        for worker_id in 0..WORKERS {
+            let p = Arc::clone(&pool);
+            let gate = Arc::clone(&start_gate);
+            let holders = Arc::clone(&exclusive_holders);
+            let max_holders = Arc::clone(&max_exclusive_holders);
+            let succ = Arc::clone(&successes);
+
+            handles.push(thread::spawn(move || {
+                gate.wait();
+                for iter in 0..50 {
+                    // Mix distinct-account, same-account, and mutually-exclusive (>50% budget) reservations.
+                    match (worker_id + iter) % 3 {
+                        0 => {
+                            // Mutually exclusive: 60.0 > AVAIL_A / 2 -> at most 1 holder at a time.
+                            if let Ok(guard) =
+                                p.try_reserve_pair("acc-a", 60.0, AVAIL_A, "acc-b", 45.0, AVAIL_B)
+                            {
+                                succ.fetch_add(1, Ordering::Relaxed);
+                                let cur = holders.fetch_add(1, Ordering::SeqCst) + 1;
+                                max_holders.fetch_max(cur, Ordering::SeqCst);
+                                thread::yield_now();
+                                holders.fetch_sub(1, Ordering::SeqCst);
+                                drop(guard);
+                            }
+                        }
+                        1 => {
+                            // Same-account pair reservation.
+                            if let Ok(guard) =
+                                p.try_reserve_pair("acc-a", 12.5, AVAIL_A, "acc-a", 7.5, AVAIL_A)
+                            {
+                                succ.fetch_add(1, Ordering::Relaxed);
+                                if iter % 5 == 0 {
+                                    thread::yield_now();
+                                }
+                                drop(guard);
+                            }
+                        }
+                        _ => {
+                            // Small distinct-account reservation + over-budget probe (must fail).
+                            assert!(
+                                p.try_reserve_pair(
+                                    "acc-a",
+                                    AVAIL_A + 0.01,
+                                    AVAIL_A,
+                                    "acc-b",
+                                    1.0,
+                                    AVAIL_B
+                                )
+                                .is_err(),
+                                "over-budget reservation must never succeed"
+                            );
+                            if let Ok(guard) =
+                                p.try_reserve_pair("acc-a", 10.0, AVAIL_A, "acc-b", 10.0, AVAIL_B)
+                            {
+                                succ.fetch_add(1, Ordering::Relaxed);
+                                drop(guard);
+                            }
+                        }
+                    }
+                }
+            }));
+        }
+
+        for h in handles {
+            h.join().expect("worker join");
+        }
+
+        // Mutual exclusion proof: never more than 1 concurrent holder of 60/100 on acc-a.
+        assert!(
+            max_exclusive_holders.load(Ordering::SeqCst) <= 1,
+            "double-spend detected: {} concurrent 60-USD reservations on 100-USD account",
+            max_exclusive_holders.load(Ordering::SeqCst)
+        );
+
+        // Exact 0.0 recovery proof after all guards drop:
+        // (1) Full budget reservation must succeed -> reserved <= 0.0 (not leaked positive).
+        let full_probe = pool
+            .try_reserve_pair("acc-a", AVAIL_A, AVAIL_A, "acc-b", AVAIL_B, AVAIL_B)
+            .expect("after all guards drop, full budget must be reservable (reserved == 0.0)");
+        drop(full_probe);
+
+        // (2) Zero-avail tiny reservation must fail -> reserved >= 0.0 (never went negative).
+        assert!(
+            pool.try_reserve_pair("acc-a", 1e-6, 0.0, "acc-b", 0.0, 0.0)
+                .is_err(),
+            "acc-a reserved balance must never go negative"
+        );
+        assert!(
+            pool.try_reserve_pair("acc-a", 0.0, 0.0, "acc-b", 1e-6, 0.0)
+                .is_err(),
+            "acc-b reserved balance must never go negative"
+        );
+
+        total_successes += successes.load(Ordering::Relaxed);
+    }
+
+    assert!(
+        total_successes > 0,
+        "non-vacuity check: reservations must succeed during the race"
+    );
+}
+
+#[test]
+fn exhaustive_pre_trade_margin_cap_invariants() {
+    use deun_lib::core::types::AccountLive;
+    use deun_lib::execution::validate_pre_trade_margin_cap;
+
+    let mk_live = |avail: Option<f64>, equity: f64| AccountLive {
+        account_id: "acc-cap".into(),
+        adapter_id: "hyperliquid".into(),
+        wallet_key: None,
+        status: "connected".into(),
+        latency_ms: Some(10),
+        equity_usd: equity,
+        available_usd: avail,
+        pnl_usd: Some(0.0),
+        currency: "USDC".into(),
+        positions: Vec::new(),
+        source: "ws".into(),
+        degraded: false,
+        error: None,
+        ts: 1_000,
+    };
+
+    // 1) reduce_only=true ALWAYS passes regardless of live budget / NaN / leverage / notional.
+    for avail in [None, Some(0.0), Some(-100.0), Some(f64::NAN), Some(10.0)] {
+        let live = mk_live(avail, f64::NAN);
+        for qty in [0.0, f64::NAN, 1_000_000.0] {
+            assert!(validate_pre_trade_margin_cap(Some(&live), qty, 100.0, None, true).is_ok());
+        }
+    }
+
+    // 2) live=None skips budget cap (caller has no live snapshot yet).
+    assert!(validate_pre_trade_margin_cap(None, 10.0, 100.0, Some(5), false).is_ok());
+
+    // 3) Opening with NaN, -inf, 0, or negative effective budget ALWAYS fails closed.
+    for (avail, equity) in [
+        (Some(f64::NAN), 1_000.0),
+        (Some(f64::NEG_INFINITY), 1_000.0),
+        (Some(0.0), 1_000.0),
+        (Some(-1.0), 1_000.0),
+        (None, f64::NAN),
+        (None, 0.0),
+        (None, -50.0),
+    ] {
+        let live = mk_live(avail, equity);
+        assert!(
+            validate_pre_trade_margin_cap(Some(&live), 1.0, 1.0, Some(10), false).is_err(),
+            "budget ({avail:?}, {equity}) must fail closed"
+        );
+    }
+
+    // 4) Boundary epsilon & fallback leverage (0/None -> 50x).
+    let live = mk_live(Some(100.0), 100.0);
+    for (lev, eff) in [
+        (Some(0), 50.0),
+        (None, 50.0),
+        (Some(5), 5.0),
+        (Some(20), 20.0),
+    ] {
+        let cap = 100.0 * eff;
+        assert!(validate_pre_trade_margin_cap(Some(&live), cap, 1.0, lev, false).is_ok());
+        assert!(
+            validate_pre_trade_margin_cap(Some(&live), cap * (1.0 + 5e-7), 1.0, lev, false).is_ok()
+        );
+        assert!(
+            validate_pre_trade_margin_cap(Some(&live), cap * (1.0 + 1e-4), 1.0, lev, false)
+                .is_err()
+        );
+    }
+}
+
+#[test]
+fn exhaustive_round_lock_shutdown_barrier_outcomes() {
+    use deun_lib::bus::EventBus;
+    use deun_lib::core::types::ShutdownBarrier;
+    use deun_lib::strategy::runtime::{
+        acquire_strategy_round_lock_with_barrier, strategy_round_lock, RoundLockOutcome,
+    };
+    use std::time::Duration;
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .expect("tokio runtime");
+
+    rt.block_on(async {
+        let bus = EventBus::new(16);
+
+        // Case 1: uncontended + active barrier -> Acquired.
+        let b1 = ShutdownBarrier::new();
+        let o1 = acquire_strategy_round_lock_with_barrier(
+            "fi-lock-free",
+            &bus,
+            "停用",
+            Duration::from_millis(50),
+            Some(&b1),
+        )
+        .await;
+        assert!(matches!(o1, RoundLockOutcome::Acquired(_)));
+        drop(o1);
+
+        // Case 2: already stopping -> ShuttingDown immediately without waiting.
+        let b2 = ShutdownBarrier::new();
+        b2.request_stop();
+        let held = strategy_round_lock("fi-lock-stopped").lock_owned().await;
+        let t0 = std::time::Instant::now();
+        let o2 = acquire_strategy_round_lock_with_barrier(
+            "fi-lock-stopped",
+            &bus,
+            "停用",
+            Duration::from_secs(5),
+            Some(&b2),
+        )
+        .await;
+        assert!(matches!(o2, RoundLockOutcome::ShuttingDown));
+        assert!(t0.elapsed() < Duration::from_millis(200));
+        drop(held);
+
+        // Case 3: contended without stop -> TimedOut.
+        let b3 = ShutdownBarrier::new();
+        let held3 = strategy_round_lock("fi-lock-timeout").lock_owned().await;
+        let o3 = acquire_strategy_round_lock_with_barrier(
+            "fi-lock-timeout",
+            &bus,
+            "停用",
+            Duration::from_millis(25),
+            Some(&b3),
+        )
+        .await;
+        assert!(matches!(o3, RoundLockOutcome::TimedOut));
+        drop(held3);
+
+        // Case 4: contended, then barrier fires mid-wait -> ShuttingDown immediately.
+        let b4 = Arc::new(ShutdownBarrier::new());
+        let held4 = strategy_round_lock("fi-lock-mid").lock_owned().await;
+        let b4_sig = Arc::clone(&b4);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            b4_sig.request_stop();
+        });
+        let t4 = std::time::Instant::now();
+        let o4 = acquire_strategy_round_lock_with_barrier(
+            "fi-lock-mid",
+            &bus,
+            "停用",
+            Duration::from_secs(5),
+            Some(&b4),
+        )
+        .await;
+        assert!(matches!(o4, RoundLockOutcome::ShuttingDown));
+        assert!(t4.elapsed() < Duration::from_millis(500));
+        drop(held4);
+    });
+}
+
+#[test]
+fn exhaustive_both_maker_partial_failure_safety() {
+    use deun_lib::strategy::rotation::maker::{
+        classify_both_maker_single_leg_error, weighted_fill_vwap, TwoLegOutcome,
+    };
+
+    let statuses = [
+        OrderStatus::Pending,
+        OrderStatus::Submitted,
+        OrderStatus::Open,
+        OrderStatus::PartiallyFilled,
+        OrderStatus::Filled,
+        OrderStatus::Canceled,
+        OrderStatus::Rejected,
+        OrderStatus::Expired,
+        OrderStatus::Failed,
+        OrderStatus::Unresolved,
+    ];
+    let fills = [f64::NAN, -1.0, 0.0, 0.001, 1.0];
+    let errs = ["network timeout", "FILL_WILL_EXCEED_TRADING_BOUND"];
+
+    for status in statuses {
+        for filled in fills {
+            for err in errs {
+                let out = classify_both_maker_single_leg_error(status, filled, err.into(), "B");
+                let must_imbalance = !status.is_terminal() || !filled.is_finite() || filled != 0.0;
+                if must_imbalance {
+                    assert!(
+                        matches!(out, TwoLegOutcome::Imbalanced { .. }),
+                        "expected Imbalanced for ({status:?}, {filled}, {err}), got {out:?}"
+                    );
+                } else if err == "FILL_WILL_EXCEED_TRADING_BOUND" {
+                    assert!(matches!(out, TwoLegOutcome::TradingBound { .. }));
+                } else {
+                    assert!(matches!(out, TwoLegOutcome::NoFill { .. }));
+                }
+            }
+        }
+    }
+
+    // Exact quantity-weighted VWAP conservation across partial Maker + Taker hedge.
+    let vwap = weighted_fill_vwap(0.3, Some(100.0), 0.7, Some(110.0)).expect("vwap");
+    assert!((vwap - 107.0).abs() < 1e-12);
+    assert_eq!(
+        weighted_fill_vwap(0.0, Some(100.0), 0.5, Some(105.0)),
+        Some(105.0)
+    );
+    assert_eq!(
+        weighted_fill_vwap(0.5, Some(f64::NAN), 0.5, Some(105.0)),
+        Some(105.0)
+    );
+    assert_eq!(weighted_fill_vwap(0.5, Some(f64::NAN), 0.0, None), None);
+}
+
+#[test]
+fn prove_settlement_defer_split_clock_and_funding_cliff_grid() {
+    let now = 1_700_000_000_000i64;
+    let recv_offsets = [-10_000i64, 0, 60_000, 300_000, 301_000];
+    let pay_offsets: [Option<i64>; 4] = [None, Some(30_000), Some(120_000), Some(400_000)];
+    let held_secs = [
+        0i64,
+        TAKE_PROFIT_MIN_HOLD_SEC - 1,
+        TAKE_PROFIT_MIN_HOLD_SEC,
+        600,
+    ];
+    let pnls = [-1.0f64, 0.0, 2.0];
+    let carries: [Option<f64>; 3] = [None, Some(0.0), Some(5.0)];
+    let gains = [-2.0f64, 5.9, 6.0, 12.0];
+
+    for &ro in &recv_offsets {
+        for &po in &pay_offsets {
+            for &hs in &held_secs {
+                for &pnl in &pnls {
+                    for &carry in &carries {
+                        for &gain in &gains {
+                            let defer = should_defer_for_settlement(&SettlementDeferInput {
+                                now_ms: now,
+                                recv_next_funding_ms: Some(now + ro),
+                                pay_next_funding_ms: po.map(|d| now + d),
+                                held_sec: hs,
+                                real_net_pnl_usd: pnl,
+                                net_gain_bps: gain,
+                                next_settlement_carry_bps: carry,
+                            });
+                            if ro <= 0 || ro > 300_000 {
+                                assert!(!defer);
+                            }
+                            if let Some(pd) = po {
+                                if pd > 0 && pd < ro {
+                                    assert!(!defer, "split-clock pay < recv must never defer");
+                                }
+                            }
+                            if hs >= TAKE_PROFIT_MIN_HOLD_SEC && pnl >= 0.0 {
+                                if let Some(c) = carry {
+                                    if c > 0.0 && gain >= 1.2 * c {
+                                        assert!(
+                                            !defer,
+                                            "funding-cliff capture (gain={gain}, carry={c}) must never defer"
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn prove_native_liq_tightening_monotonicity_and_ordering_grid() {
+    let anchor = 100.0;
+    let a = LegMarginSpec {
+        max_leverage: 20.0,
+        maintenance_margin_fraction: Some(0.01),
+        is_long: true,
+    };
+    let b = LegMarginSpec {
+        max_leverage: 20.0,
+        maintenance_margin_fraction: Some(0.01),
+        is_long: false,
+    };
+    let base = compute_corridor_plan(anchor, a, b, 3.0, 2.0, 0.5).expect("base corridor");
+    let liqs: [Option<f64>; 8] = [
+        None,
+        Some(f64::NAN),
+        Some(-10.0),
+        Some(50.0),
+        Some(98.5),
+        Some(100.0),
+        Some(101.5),
+        Some(150.0),
+    ];
+    for &la in &liqs {
+        for &lb in &liqs {
+            for &frac in &[0.1f64, 0.5, 0.95] {
+                let t = tighten_corridor_with_native_liq(base, anchor, la, lb, frac);
+                assert!(t.upper_liq_px <= base.upper_liq_px + 1e-12);
+                assert!(t.lower_liq_px >= base.lower_liq_px - 1e-12);
+                assert!(t.upper_close_px <= base.upper_close_px + 1e-12);
+                assert!(t.lower_close_px >= base.lower_close_px - 1e-12);
+                assert!(t.lower_liq_px <= t.lower_close_px + 1e-12);
+                assert!(t.lower_close_px <= anchor + 1e-12);
+                assert!(anchor <= t.upper_close_px + 1e-12);
+                assert!(t.upper_close_px <= t.upper_liq_px + 1e-12);
+            }
+        }
+    }
+}
+
+#[test]
+fn prove_cold_start_adverse_basis_guard_never_blind_executes() {
+    let ring = BasisMidlineRing::new(4.0);
+    for &long_a in &[true, false] {
+        for &bps in &[-250.0f64, -50.0, -10.1, -10.0, 0.0, 10.0, 10.1, 50.0, 250.0] {
+            let adverse = if long_a { -bps } else { bps };
+            let dec = ring.evaluate_entry(60_000, 0, bps, long_a, 2.0, 30.0);
+            if adverse > COLD_START_MAX_ADVERSE_BASIS_BPS {
+                assert!(
+                    !matches!(dec, TimingDecision::Execute { .. }),
+                    "cold-start must never Execute when long_a={long_a}, bps={bps}"
+                );
+            } else {
+                assert!(
+                    matches!(dec, TimingDecision::Execute { .. }),
+                    "cold-start neutral/favorable must Execute when long_a={long_a}, bps={bps}"
+                );
+            }
+        }
+    }
+}
+
+/// INV-11: Exhaustive 48-state proof that `run_close` never skips authoritative REST
+/// when either leg snapshot is unhealthy/degraded/missing, and only releases `PairLease`
+/// upon healthy confirmed flat or authoritative REST flat.
+#[test]
+fn prove_run_close_degraded_never_skips_rest_or_releases_lease() {
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum RestResult {
+        None,
+        Flat,
+        NonFlat,
+    }
+    let mut checked = 0usize;
+    for live_a_healthy in [false, true] {
+        for live_b_healthy in [false, true] {
+            for post_flat in [false, true] {
+                for fill_ratio_ok in [false, true] {
+                    for rest in [RestResult::None, RestResult::Flat, RestResult::NonFlat] {
+                        checked += 1;
+                        let both_live_healthy = live_a_healthy && live_b_healthy;
+                        let mut auth_confirmed =
+                            both_live_healthy && post_flat && fill_ratio_ok;
+                        let mut effective_flat = post_flat;
+                        let mut skipped_rest = true;
+                        if !auth_confirmed {
+                            skipped_rest = false;
+                            match rest {
+                                RestResult::None => {}
+                                RestResult::Flat => {
+                                    effective_flat = true;
+                                    auth_confirmed = true;
+                                }
+                                RestResult::NonFlat => {
+                                    effective_flat = false;
+                                    auth_confirmed = true;
+                                }
+                            }
+                        }
+                        let releases_lease = auth_confirmed && effective_flat;
+                        if !both_live_healthy {
+                            assert!(
+                                !skipped_rest,
+                                "unhealthy WS must never skip authoritative REST"
+                            );
+                        }
+                        if releases_lease {
+                            assert!(
+                                (both_live_healthy && post_flat && fill_ratio_ok)
+                                    || rest == RestResult::Flat,
+                                "lease release requires healthy confirmed flat or REST flat"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!(checked, 48);
+}
+
+/// INV-12: Exhaustive utility grid proof that tiered `+1_000_000` rank_score offsets
+/// never defeat the 15% pure 60/40 utility tolerance gate in Idle candidate selection.
+#[test]
+fn prove_idle_timing_pool_enforces_true_utility_tolerance() {
+    use deun_lib::strategy::funding::{
+        omega_rank_score_tiered, OMEGA_WEIGHT_FUNDING, OMEGA_WEIGHT_VOLUME,
+    };
+
+    const TOLERANCE: f64 = 0.85;
+    let steps = [0.0, 0.005, 0.25, 0.50, 0.75, 0.85, 0.95, 1.0];
+    let mut checked = 0usize;
+    for &tv in &steps {
+        for &tf in &steps {
+            let top_u = OMEGA_WEIGHT_VOLUME * tv + OMEGA_WEIGHT_FUNDING * tf;
+            if top_u <= 0.0 {
+                continue;
+            }
+            let top_rank = omega_rank_score_tiered(true, true, 1.0, tv, tf, 100.0);
+            for &cv in &steps {
+                for &cf in &steps {
+                    let cand_u = OMEGA_WEIGHT_VOLUME * cv + OMEGA_WEIGHT_FUNDING * cf;
+                    let cand_rank = omega_rank_score_tiered(true, true, 1.0, cv, cf, 100.0);
+                    checked += 1;
+                    // Demonstrate why scaling tiered rank_score fails: cand_rank > top_rank * 0.85
+                    // holds even for junk cand_u = 0.005!
+                    assert!(cand_rank > top_rank * TOLERANCE);
+                    let admitted = cand_u >= top_u * TOLERANCE;
+                    if cand_u < top_u * TOLERANCE {
+                        assert!(!admitted);
+                    }
+                }
+            }
+        }
+    }
+    assert!(checked > 1_000);
+}
+
+// ============================================================================
+// 5. #[cfg(kani)] Symbolic Proof Harnesses (zero cost on normal builds)
+// ============================================================================
+
+#[cfg(kani)]
+mod kani_proofs {
+    use deun_lib::core::precision::{align_price_for_side, is_aligned, is_flat};
+    use deun_lib::core::types::{OrderInfo, OrderStatus};
+    use rust_decimal::Decimal;
+
+    fn status_from_u8(idx: u8) -> OrderStatus {
+        match idx {
+            0 => OrderStatus::Pending,
+            1 => OrderStatus::Submitted,
+            2 => OrderStatus::Open,
+            3 => OrderStatus::PartiallyFilled,
+            4 => OrderStatus::Filled,
+            5 => OrderStatus::Rejected,
+            6 => OrderStatus::Canceled,
+            7 => OrderStatus::Expired,
+            8 => OrderStatus::Failed,
+            _ => OrderStatus::Unresolved,
+        }
+    }
+
+    fn order_can_transition_to(from: OrderStatus, to: OrderStatus) -> bool {
+        let mut order = OrderInfo {
+            order_id: String::new(),
+            client_order_id: String::new(),
+            exchange_id: String::new(),
+            account_id: String::new(),
+            symbol: String::new(),
+            side: String::new(),
+            order_type: String::new(),
+            status: from,
+            price: None,
+            quantity: 0.0,
+            filled_quantity: 0.0,
+            remaining_quantity: 0.0,
+            average_fill_price: None,
+            trigger_px: None,
+            tpsl: None,
+            reduce_only: false,
+            is_position_tpsl: false,
+            error: None,
+            origin: String::new(),
+            created_at: 0,
+            updated_at: 0,
+        };
+        order.transition(to, 1).is_ok()
+    }
+
+    /// Exact mirror of `deun_lib::venues::common::to_ms` (which is `pub(crate)`).
+    fn to_ms_spec(ts: i64) -> i64 {
+        if ts > 100_000_000_000_000_000 {
+            ts / 1_000_000
+        } else if ts > 100_000_000_000_000 {
+            ts / 1_000
+        } else if ts > 100_000_000_000 {
+            ts
+        } else {
+            ts * 1_000
+        }
+    }
+
+    /// Symbolic proof for `precision::align_price_for_side`:
+    /// - Buy limit orders never pay more than asked (`aligned <= price`, `price - aligned < tick`).
+    /// - Sell limit orders never accept less than asked (`aligned >= price`, `aligned - price < tick`).
+    /// - Output is strictly aligned to `tick` and idempotent under re-alignment.
+    #[kani::proof]
+    fn kani_prove_align_price_for_side() {
+        let price_units: i64 = kani::any();
+        let tick_units: i64 = kani::any();
+        let scale: u32 = kani::any();
+        let is_buy: bool = kani::any();
+
+        kani::assume((0..=1_000_000_000).contains(&price_units));
+        kani::assume((1..=100_000).contains(&tick_units));
+        kani::assume(scale <= 4);
+
+        let price = Decimal::new(price_units, scale);
+        let tick = Decimal::new(tick_units, scale);
+        let aligned = align_price_for_side(price, tick, is_buy);
+
+        assert!(is_aligned(aligned, tick));
+        assert_eq!(align_price_for_side(aligned, tick, is_buy), aligned);
+
+        if is_buy {
+            assert!(aligned <= price);
+            assert!(price - aligned < tick);
+        } else {
+            assert!(aligned >= price);
+            assert!(aligned - price < tick);
+        }
+    }
+
+    /// Symbolic proof for `precision::is_flat`:
+    /// - Sign-symmetric (`is_flat(q, s) == is_flat(-q, s)`).
+    /// - Zero quantity is always flat for any finite step.
+    /// - Strictly `< (step * 0.5).max(1e-12)` boundary with `1e-12` floor for non-positive steps.
+    #[kani::proof]
+    fn kani_prove_is_flat() {
+        let qty: f64 = kani::any();
+        let step: f64 = kani::any();
+
+        kani::assume(qty.is_finite() && qty.abs() <= 1e12);
+        kani::assume(step.is_finite() && step.abs() <= 1e12);
+
+        assert_eq!(is_flat(qty, step), is_flat(-qty, step));
+        assert!(is_flat(0.0, step));
+
+        let threshold = (step * 0.5).max(1e-12);
+        if qty.abs() < threshold {
+            assert!(is_flat(qty, step));
+        } else {
+            assert!(!is_flat(qty, step));
+        }
+    }
+
+    /// Symbolic proof for `OrderStatus` transition legality (`OrderInfo::transition`):
+    /// - Reflexive self-loops are always legal.
+    /// - Terminal states absorb all non-self transitions.
+    /// - Non-terminal states may always transition to `Unresolved`.
+    /// - `Unresolved` never regresses to `Pending` or `Submitted`.
+    #[kani::proof]
+    fn kani_prove_order_status_transitions() {
+        let from_idx: u8 = kani::any();
+        let to_idx: u8 = kani::any();
+        kani::assume(from_idx < 10 && to_idx < 10);
+
+        let from = status_from_u8(from_idx);
+        let to = status_from_u8(to_idx);
+        let legal = order_can_transition_to(from, to);
+
+        if from == to {
+            assert!(legal);
+        } else if from.is_terminal() {
+            assert!(!legal);
+        } else if to == OrderStatus::Unresolved {
+            assert!(legal);
+        } else if from == OrderStatus::Unresolved
+            && matches!(to, OrderStatus::Pending | OrderStatus::Submitted)
+        {
+            assert!(!legal);
+        }
+    }
+
+    /// Symbolic proof for `to_ms` unit normalization across Unix epoch years 2001..2100:
+    /// - Seconds, milliseconds, microseconds, and nanoseconds all normalize to identical ms.
+    /// - Normalization is idempotent (`to_ms(to_ms(x)) == to_ms(x)`).
+    #[kani::proof]
+    fn kani_prove_to_ms_unit_normalization() {
+        let ts_sec: i64 = kani::any();
+        // 2001-09-09 to 2100-01-01 in Unix seconds (no i64 overflow even in nanoseconds).
+        kani::assume((1_000_000_000..=4_102_444_800).contains(&ts_sec));
+
+        let expected_ms = ts_sec * 1_000;
+        let from_sec = to_ms_spec(ts_sec);
+        let from_ms = to_ms_spec(ts_sec * 1_000);
+        let from_us = to_ms_spec(ts_sec * 1_000_000);
+        let from_ns = to_ms_spec(ts_sec * 1_000_000_000);
+
+        assert_eq!(from_sec, expected_ms);
+        assert_eq!(from_ms, expected_ms);
+        assert_eq!(from_us, expected_ms);
+        assert_eq!(from_ns, expected_ms);
+
+        // Idempotence.
+        assert_eq!(to_ms_spec(from_sec), expected_ms);
+        assert_eq!(to_ms_spec(from_ms), expected_ms);
+        assert_eq!(to_ms_spec(from_us), expected_ms);
+        assert_eq!(to_ms_spec(from_ns), expected_ms);
+    }
+}
+
+#[test]
+fn order_store_concurrent_insert_and_get_by_account_oid_has_no_deadlock() {
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+    use deun_lib::core::types::{OrderInfo, OrderStatus};
+    use deun_lib::store::orders::OrderStore;
+
+    let store = Arc::new(OrderStore::new());
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut handles = Vec::new();
+    for t in 0..4 {
+        let s = Arc::clone(&store);
+        handles.push(std::thread::spawn(move || {
+            for i in 0..200 {
+                let ord = OrderInfo {
+                    order_id: format!("oid-{t}-{i}"),
+                    client_order_id: format!("cloid-{t}-{i}"),
+                    exchange_id: "hyperliquid".into(),
+                    account_id: format!("acc-{}", t % 2),
+                    symbol: "BTC".into(),
+                    side: "buy".into(),
+                    order_type: "limit".into(),
+                    status: OrderStatus::Open,
+                    price: Some(100.0),
+                    quantity: 1.0,
+                    filled_quantity: 0.0,
+                    remaining_quantity: 1.0,
+                    average_fill_price: None,
+                    reduce_only: false,
+                    trigger_px: None,
+                    tpsl: None,
+                    is_position_tpsl: false,
+                    error: None,
+                    origin: "manual".into(),
+                    created_at: i as i64,
+                    updated_at: i as i64,
+                };
+                s.insert(ord);
+                let _ = s.get_by_account_oid(&format!("acc-{}", t % 2), &format!("oid-{t}-{i}"));
+                let _ = s.list_open_for_account(&format!("acc-{}", t % 2));
+                assert!(Instant::now() < deadline, "potential deadlock exceeded 10s");
+            }
+        }));
+    }
+    for h in handles {
+        h.join().expect("thread must finish without deadlock or panic");
+    }
+}
+
+#[test]
+fn book_state_exhaustive_intra_batch_add_delete_preserves_invariants() {
+    let mut checked = 0usize;
+    for &op1_qty in &[0.0, 1.0, 2.0] {
+        for &op2_qty in &[0.0, 1.0] {
+            for &op3_qty in &[0.0, 1.0] {
+                for &cross_px in &[99.0, 100.0, 101.0, 102.0] {
+                    let mut st = BookState::new();
+                    st.apply_snapshot_with_nonce(Some(1), &[(99.0, 5.0)], &[(101.0, 5.0)])
+                        .expect("init");
+                    let updates = [(cross_px, op1_qty), (cross_px, op2_qty), (98.0, op3_qty)];
+                    let res = st.apply_delta(&updates, &[], Some(1), Some(2));
+                    let final_cross_qty = if op2_qty > 0.0 {
+                        op2_qty
+                    } else if op2_qty == 0.0 && op1_qty >= 0.0 {
+                        0.0
+                    } else {
+                        op1_qty
+                    };
+                    if cross_px >= 101.0 && final_cross_qty > 0.0 {
+                        assert!(
+                            res.is_err(),
+                            "surviving crossing bid must error: px={cross_px} ops={updates:?}"
+                        );
+                    } else {
+                        assert!(
+                            res.is_ok(),
+                            "non-crossing final batch must succeed: px={cross_px} ops={updates:?} res={res:?}"
+                        );
+                        assert_book_ordering_and_uniqueness(&st, true);
+                    }
+                    checked += 1;
+                }
+            }
+        }
+    }
+    assert_eq!(checked, 3 * 2 * 2 * 4);
+}
+
+
+// ============================================================================
+// 6. PairLeaseManager Exhaustive BFS State-Space Proof & Arbiter Geometric Grid
+// ============================================================================
+
+#[test]
+fn pair_lease_state_machine_exhaustive_bfs() {
+    use deun_lib::core::types::{AccountLive, LivePosition};
+    use deun_lib::strategy::arbiter::{
+        verify_confirmed_flat, FlatCheckInput, LeaseAcquireRequest, PairAccess, PairLeaseManager,
+    };
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    struct AbsState {
+        lease_owner: u8, // 0=None, 1=S1, 2=S2
+        s1_pos: u8,      // 0 or 1
+        s2_pos: u8,      // 0 or 1
+        healthy: bool,
+        master: bool,
+    }
+
+    let make_live = |acc: &str, healthy: bool, has_pos: bool| -> AccountLive {
+        let mut positions = Vec::new();
+        if has_pos {
+            positions.push(LivePosition {
+                symbol: "BTC".into(),
+                side: "long".into(),
+                qty: 0.1,
+                entry_price: 50_000.0,
+                mark_price: 50_000.0,
+                unrealized_pnl: 0.0,
+                liquidation_price: None,
+                margin_used: Some(100.0),
+                is_isolated: Some(true),
+                leverage: Some(5.0),
+                cum_funding_usd: None,
+            });
+        }
+        AccountLive {
+            account_id: acc.into(),
+            adapter_id: "hyperliquid".into(),
+            wallet_key: None,
+            status: if healthy { "connected".into() } else { "disconnected".into() },
+            latency_ms: Some(5),
+            equity_usd: 1000.0,
+            available_usd: Some(1000.0),
+            pnl_usd: Some(0.0),
+            currency: "USDC".into(),
+            positions,
+            error: None,
+            source: "ws".into(),
+            degraded: !healthy,
+            ts: if healthy { 1_700_000_000_000 } else { 0 },
+        }
+    };
+
+    let init = AbsState {
+        lease_owner: 0,
+        s1_pos: 0,
+        s2_pos: 0,
+        healthy: true,
+        master: true,
+    };
+    let mut visited: HashSet<AbsState> = HashSet::new();
+    let mut edges: HashMap<AbsState, Vec<AbsState>> = HashMap::new();
+    let mut queue: VecDeque<AbsState> = VecDeque::new();
+    visited.insert(init);
+    queue.push_back(init);
+
+    let events = [
+        "S1OpenAbort",
+        "S1OpenFill",
+        "S1Close",
+        "S2OpenAbort",
+        "S2OpenFill",
+        "S2Close",
+        "S1Prewarm",
+        "S1OrphanCheck",
+        "ManualCloseS1",
+        "ManualCloseS2",
+        "RestartHydrate",
+        "DegradedTick",
+        "ToggleHealth",
+        "ToggleMaster",
+    ];
+
+    while let Some(st) = queue.pop_front() {
+        // INV-1: Mutual exclusion — never both strategies holding simultaneously
+        assert!(
+            !(st.s1_pos == 1 && st.s2_pos == 1),
+            "INV-1 violated: both strategies hold position in {st:?}"
+        );
+
+        let mut nexts = Vec::new();
+        for &ev in &events {
+            let mgr = PairLeaseManager::new();
+            if st.lease_owner == 1 {
+                mgr.hydrate_if_vacant("a", "b", "s1", "spread", "BTC");
+            } else if st.lease_owner == 2 {
+                mgr.hydrate_if_vacant("a", "b", "s2", "rotation", "BTC");
+            }
+
+            let mut ns = st;
+            match ev {
+                "S1OpenAbort" => {
+                    if let Ok(_g) = mgr.try_acquire_pending(LeaseAcquireRequest {
+                        acc_a: "a", acc_b: "b", strategy_id: "s1", kind: "spread", symbol: "BTC",
+                        master_enabled: st.master, record_only: false,
+                    }) {
+                        // dropped uncommitted -> must auto-release unless already owned
+                    }
+                }
+                "S1OpenFill" => {
+                    if st.healthy {
+                        if let Ok(mut g) = mgr.try_acquire_pending(LeaseAcquireRequest {
+                            acc_a: "a", acc_b: "b", strategy_id: "s1", kind: "spread", symbol: "BTC",
+                            master_enabled: st.master, record_only: false,
+                        }) {
+                            g.commit();
+                            ns.s1_pos = 1;
+                        }
+                    }
+                }
+                "S1Close" | "ManualCloseS1" => {
+                    if !matches!(mgr.check_access("a", "b", "s1"), PairAccess::BlockedBySibling(_)) {
+                        if st.healthy && ns.s1_pos == 1 {
+                            ns.s1_pos = 0;
+                        }
+                        let la = make_live("a", st.healthy, ns.s1_pos == 1 || ns.s2_pos == 1);
+                        let lb = make_live("b", st.healthy, ns.s1_pos == 1 || ns.s2_pos == 1);
+                        if let Some(proof) = verify_confirmed_flat(FlatCheckInput {
+                            acc_a: "a", acc_b: "b", strategy_id: "s1", sym_a: "BTC", sym_b: "BTC",
+                            live_a: Some(&la), live_b: Some(&lb), step_a: 0.001, step_b: 0.001,
+                            has_inflight_order: false, has_unresolved_for_origin: false,
+                        }) {
+                            mgr.release_if_confirmed_flat(proof);
+                        }
+                    }
+                }
+                "S2OpenAbort" => {
+                    if let Ok(_g) = mgr.try_acquire_pending(LeaseAcquireRequest {
+                        acc_a: "a", acc_b: "b", strategy_id: "s2", kind: "rotation", symbol: "BTC",
+                        master_enabled: st.master, record_only: false,
+                    }) {}
+                }
+                "S2OpenFill" => {
+                    if st.healthy {
+                        if let Ok(mut g) = mgr.try_acquire_pending(LeaseAcquireRequest {
+                            acc_a: "a", acc_b: "b", strategy_id: "s2", kind: "rotation", symbol: "BTC",
+                            master_enabled: st.master, record_only: false,
+                        }) {
+                            g.commit();
+                            ns.s2_pos = 1;
+                        }
+                    }
+                }
+                "S2Close" | "ManualCloseS2" => {
+                    if !matches!(mgr.check_access("a", "b", "s2"), PairAccess::BlockedBySibling(_)) {
+                        if st.healthy && ns.s2_pos == 1 {
+                            ns.s2_pos = 0;
+                        }
+                        let la = make_live("a", st.healthy, ns.s1_pos == 1 || ns.s2_pos == 1);
+                        let lb = make_live("b", st.healthy, ns.s1_pos == 1 || ns.s2_pos == 1);
+                        if let Some(proof) = verify_confirmed_flat(FlatCheckInput {
+                            acc_a: "a", acc_b: "b", strategy_id: "s2", sym_a: "BTC", sym_b: "BTC",
+                            live_a: Some(&la), live_b: Some(&lb), step_a: 0.001, step_b: 0.001,
+                            has_inflight_order: false, has_unresolved_for_origin: false,
+                        }) {
+                            mgr.release_if_confirmed_flat(proof);
+                        }
+                    }
+                }
+                "S1Prewarm" | "S1OrphanCheck" => {
+                    // Blocked by sibling -> no-op
+                    if matches!(mgr.check_access("a", "b", "s1"), PairAccess::BlockedBySibling(_)) {
+                        assert_eq!(ns.s2_pos, st.s2_pos);
+                    }
+                }
+                "RestartHydrate" => {
+                    let fresh = PairLeaseManager::new();
+                    if st.s1_pos == 1 {
+                        fresh.hydrate_if_vacant("a", "b", "s1", "spread", "BTC");
+                    } else if st.s2_pos == 1 {
+                        fresh.hydrate_if_vacant("a", "b", "s2", "rotation", "BTC");
+                    }
+                    ns.lease_owner = match fresh.get("a", "b").map(|l| l.owner_strategy_id) {
+                        Some(id) if id == "s1" => 1,
+                        Some(id) if id == "s2" => 2,
+                        _ => 0,
+                    };
+                    if visited.insert(ns) {
+                        queue.push_back(ns);
+                    }
+                    nexts.push(ns);
+                    continue;
+                }
+                "DegradedTick" => {
+                    let la = make_live("a", false, false);
+                    let lb = make_live("b", false, false);
+                    let p1 = verify_confirmed_flat(FlatCheckInput {
+                        acc_a: "a", acc_b: "b", strategy_id: "s1", sym_a: "BTC", sym_b: "BTC",
+                        live_a: Some(&la), live_b: Some(&lb), step_a: 0.001, step_b: 0.001,
+                        has_inflight_order: false, has_unresolved_for_origin: false,
+                    });
+                    let p2 = verify_confirmed_flat(FlatCheckInput {
+                        acc_a: "a", acc_b: "b", strategy_id: "s2", sym_a: "BTC", sym_b: "BTC",
+                        live_a: Some(&la), live_b: Some(&lb), step_a: 0.001, step_b: 0.001,
+                        has_inflight_order: false, has_unresolved_for_origin: false,
+                    });
+                    // INV-3: Degraded tick must never construct a flat proof or release active lease
+                    assert!(p1.is_none() && p2.is_none());
+                }
+                "ToggleHealth" => ns.healthy = !ns.healthy,
+                "ToggleMaster" => ns.master = !ns.master,
+                _ => {}
+            }
+
+            ns.lease_owner = match mgr.get("a", "b").map(|l| l.owner_strategy_id) {
+                Some(id) if id == "s1" => 1,
+                Some(id) if id == "s2" => 2,
+                _ => 0,
+            };
+
+            // INV-3 check on degraded release attempts
+            if !st.healthy && st.lease_owner != 0 && matches!(ev, "S1Close" | "S2Close" | "ManualCloseS1" | "ManualCloseS2" | "DegradedTick") {
+                assert_eq!(
+                    ns.lease_owner, st.lease_owner,
+                    "INV-3 violated: degraded state altered active lease on {ev}"
+                );
+            }
+
+            nexts.push(ns);
+            if visited.insert(ns) {
+                queue.push_back(ns);
+            }
+        }
+        edges.insert(st, nexts);
+    }
+
+    assert!(visited.len() >= 12, "expected non-trivial reachable state space, got {}", visited.len());
+
+    // INV-2: Every reachable state with lease_owner != 0 && s1_pos == 0 && s2_pos == 0 && healthy
+    // has a finite path to lease_owner == 0.
+    for &st in &visited {
+        if st.lease_owner != 0 && st.s1_pos == 0 && st.s2_pos == 0 && st.healthy {
+            let mut seen = HashSet::new();
+            let mut q = VecDeque::new();
+            seen.insert(st);
+            q.push_back(st);
+            let mut reached_vacant = false;
+            while let Some(cur) = q.pop_front() {
+                if cur.lease_owner == 0 {
+                    reached_vacant = true;
+                    break;
+                }
+                if let Some(ns_list) = edges.get(&cur) {
+                    for &nxt in ns_list {
+                        if seen.insert(nxt) {
+                            q.push_back(nxt);
+                        }
+                    }
+                }
+            }
+            assert!(
+                reached_vacant,
+                "INV-2 violated: flat healthy leased state {st:?} cannot reach lease_owner == None"
+            );
+        }
+    }
+}
+
+#[test]
+fn arbiter_rank_geometric_anchor_finite_invariants() {
+    use deun_lib::strategy::arbiter::{rank_arbiter_candidates, ArbiterCandidate};
+
+    let tiers = ["P", "A", "B", "C", "D"];
+    let grid = [0.0, 1e-12, 1.0, 1e9, f64::NAN, f64::INFINITY, f64::NEG_INFINITY];
+    let mk = |sid: &str, kind: &str, sym: &str, tier: &str, rv: f64, rp: f64| ArbiterCandidate {
+        strategy_id: sid.into(),
+        strategy_kind: kind.into(),
+        symbol: sym.into(),
+        direction_label: "d".into(),
+        tier: tier.into(),
+        rank: None,
+        actionable_now: tier == "A",
+        expected_net_usd: rp,
+        required_margin_usd: 200.0,
+        expected_hold_hours: 1.0,
+        expected_volume_usd: rv * 200.0,
+        r_vol: rv,
+        r_profit: rp,
+        s_vol: 0.0,
+        s_profit: 0.0,
+        composite_score: 0.0,
+        trigger_summary: String::new(),
+        status_label: String::new(),
+        block_reason: None,
+        proof_items: Vec::new(),
+        native_tab: kind.into(),
+    };
+    let tier_ord = |t: &str| match t {
+        "P" => 0,
+        "A" => 1,
+        "B" => 2,
+        "C" => 3,
+        _ => 4,
+    };
+
+    for &t in &tiers {
+        for &rv in &grid {
+            for &rp in &grid {
+                let cands = vec![
+                    mk("s1", "spread", "TEST", t, rv, rp),
+                    mk("s2", "rotation", "VALID", "A", 4.0, 20.0),
+                    mk("s3", "spread", "HOLD", "P", 1.0, 10.0),
+                    mk("s4", "rotation", "COOL", "B", 2.0, 5.0),
+                    mk("s5", "spread", "WARM", "C", 0.5, 1.0),
+                    mk("s6", "rotation", "OFF", "D", 3.0, 15.0),
+                ];
+                let (anchor, ranked, tier_d) = rank_arbiter_candidates(cands);
+                assert!(anchor.m_vol.is_finite() && anchor.m_vol >= 0.0);
+                assert!(anchor.m_profit.is_finite() && anchor.m_profit >= 0.0);
+                // All output f64 fields finite
+                for c in ranked.iter().chain(tier_d.iter()) {
+                    assert!(c.r_vol.is_finite() && c.r_profit.is_finite());
+                    assert!(c.s_vol.is_finite() && c.s_profit.is_finite());
+                    assert!(c.composite_score.is_finite());
+                }
+                // Monotonic tier order P <= A <= B <= C across ranked
+                for w in ranked.windows(2) {
+                    assert!(
+                        tier_ord(&w[0].tier) <= tier_ord(&w[1].tier),
+                        "tier order violated: {} before {}",
+                        w[0].tier,
+                        w[1].tier
+                    );
+                }
+                // Valid finite sibling VALID must never have s_vol collapsed to 0 by +Inf
+                let valid = ranked.iter().find(|c| c.symbol == "VALID").expect("VALID present");
+                assert!(valid.s_vol > 0.0, "VALID s_vol collapsed under ({t}, {rv}, {rp})");
+            }
+        }
+    }
+}

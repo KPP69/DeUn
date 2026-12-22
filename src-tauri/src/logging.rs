@@ -93,6 +93,6 @@ pub fn init(log_dir: &Path) {
     let _ = tracing_subscriber::fmt()
         .with_writer(writer)
         .with_ansi(false)
-        .with_env_filter("warn,desss_lib=info")
+        .with_env_filter("warn,deun_lib=info")
         .try_init();
 }

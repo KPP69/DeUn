@@ -1,10 +1,10 @@
 import { useEffect } from "react";
-import { api, onAccountLive, onBook, onLog, onOrderUpdate } from "../lib/tauri";
+import { api, onAccountLive, onBooks, onLog, onOrderUpdate } from "../lib/tauri";
 import { useConsoleStore } from "../store/useConsoleStore";
 import { useLiveStore } from "../store/useLiveStore";
 
 /**
- * Root-only Tauri event subscriptions: market://book, account://live,
+ * Root-only Tauri event subscriptions: market://books, account://live,
  * order://update, and app://log, plus one-shot runtime snapshot hydration.
  */
 export function useLiveStream() {
@@ -15,7 +15,7 @@ export function useLiveStream() {
     let unorder: (() => void) | undefined;
     let unlog: (() => void) | undefined;
 
-    void onBook((b) => useLiveStore.getState().setBook(b))
+    void onBooks((books) => useLiveStore.getState().pushBookBatch(books))
       .then((u) => {
         if (cancelled) u();
         else unbook = u;
@@ -40,12 +40,13 @@ export function useLiveStream() {
       })
       .catch(() => {});
 
+    const requestStartedAt = Date.now();
     api
       .getRuntimeSnapshot()
       .then((snap) => {
         if (cancelled) return;
-        useLiveStore.getState().hydrateLiveBatch(snap.live);
-        snap.books.forEach((b) => useLiveStore.getState().setBook(b));
+        useLiveStore.getState().hydrateLiveBatch(snap.live, requestStartedAt);
+        useLiveStore.getState().pushBookBatch(snap.books);
         useConsoleStore.getState().addLogs(snap.logs ?? []);
       })
       .catch((e) => {

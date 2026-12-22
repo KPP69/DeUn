@@ -1,9 +1,9 @@
 [package]
-name = "desss"
+name = "deun"
 version = "0.1.0"
 edition = "2021"
 [lib]
-name = "desss_lib"
+name = "deun_lib"
 crate-type = ["rlib"]
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
@@ -57,12 +57,21 @@ winreg = "0.52"
 # Test-only: generate a self-signed cert for the local mock CONNECT +
 # TLS WebSocket integration test (net/ws.rs).
 [dev-dependencies]
+tokio = { version = "1", features = ["test-util"] }
 rcgen = "0.13"
 proptest = "1"
 rust_decimal = { version = "1", features = ["macros"] }
+
+[[bench]]
+name = "hot_paths"
+harness = false
 
 [profile.release]
 opt-level = 3
 lto = "thin"
 codegen-units = 1
 strip = "symbols"
+
+[profile.bench]
+lto = false
+codegen-units = 16

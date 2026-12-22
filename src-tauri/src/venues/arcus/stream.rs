@@ -13,7 +13,7 @@ pub(crate) fn parse_arcus_l2(v: &serde_json::Value) -> Option<L2Sides> {
                     let pair = r.as_array()?;
                     let px = pair.first().and_then(|p| p.as_str())?.parse::<f64>().ok()?;
                     let sz = pair.get(1).and_then(|s| s.as_str())?.parse::<f64>().ok()?;
-                    Some((px, sz))
+                    (px.is_finite() && sz.is_finite() && px > 0.0 && sz >= 0.0).then_some((px, sz))
                 })
                 .collect()
         })

@@ -2,7 +2,7 @@
 //! for all six exchanges, standardized into [`MarketInfo`] and served to the
 //! Data page's symbol search.
 //!
-//! Search is zero-network (PR-0.3): static fields live in SQLite
+//! Search is zero-network: static fields live in SQLite
 //! `instruments` as [`Instrument`] and load into memory at startup, so
 //! the first search after a restart reads local data only; live fields
 //! ([`Quote`]) stay in memory and come from bulk refreshes, WS frames,
@@ -133,7 +133,7 @@ pub struct CommonSymbolRank {
 }
 
 type RankCacheKey = (String, String, u64);
-type RankCacheMap = HashMap<RankCacheKey, (u64, Arc<Vec<CommonSymbolRank>>)>;
+type RankCacheMap = HashMap<RankCacheKey, (u64, Option<Instant>, Arc<Vec<CommonSymbolRank>>)>;
 
 pub struct MarketCatalog {
     bus: EventBus,
@@ -141,7 +141,12 @@ pub struct MarketCatalog {
     /// in any catalog built without a database (memory-only, no
     /// persistence); `Some` in the app via [`MarketCatalog::with_db`].
     db: Option<Arc<crate::data_engine::DataEngine>>,
-    data: RwLock<HashMap<(String, String), MarketInfo>>,
+    /// 2-level index `exchange_id -> symbol -> MarketInfo` for O(1) per-exchange
+    /// checks and zero-allocation lookups without scanning the entire catalog.
+    data: RwLock<HashMap<String, HashMap<String, MarketInfo>>>,
+    /// Timestamps of on-demand REST BBO enrichments (`(exchange_id, symbol) -> Instant`)
+    /// so `rank_common_symbols` expires stale enriched BBO after 60s.
+    enriched_at: RwLock<HashMap<(String, String), Instant>>,
     last_errors: Mutex<HashMap<String, String>>,
     /// When each exchange last failed a refresh (unix `Instant`):
     /// automatic refreshes skip it inside [`ERROR_BACKOFF`].
@@ -171,7 +176,7 @@ pub struct MarketCatalog {
     /// Caps concurrent per-market enrichment requests (BBO / OI fills).
     enrich_sem: tokio::sync::Semaphore,
     /// P3/P1: monotonic version bumped on every `self.data` mutation so
-    /// `rank_common_symbols` cache and `verify_coin` stay bit-for-bit fresh.
+    /// `rank_common_symbols` cache stays bit-for-bit fresh.
     version: std::sync::atomic::AtomicU64,
     /// P3: O(1) version-keyed cache for `rank_common_symbols_with_max_diff`.
     rank_cache: Mutex<RankCacheMap>,
@@ -183,6 +188,7 @@ impl MarketCatalog {
             bus,
             db: None,
             data: RwLock::new(HashMap::new()),
+            enriched_at: RwLock::new(HashMap::new()),
             last_errors: Mutex::new(HashMap::new()),
             error_at: Mutex::new(HashMap::new()),
             quote_error_at: Mutex::new(HashMap::new()),
@@ -216,7 +222,9 @@ impl MarketCatalog {
                 let mut data = catalog.data.write().unwrap_or_else(|e| e.into_inner());
                 for ins in &instruments {
                     let row = MarketInfo::assemble(ins, &Quote::default());
-                    data.insert((row.exchange_id.clone(), row.symbol.clone()), row);
+                    data.entry(row.exchange_id.clone())
+                        .or_default()
+                        .insert(row.symbol.clone(), row);
                 }
                 tracing::info!(
                     "catalog loaded {} instruments from sqlite, network=0",
@@ -255,7 +263,29 @@ impl MarketCatalog {
     /// "不在标的目录中" before even trying to load it.
     pub fn has_rows_for(&self, exchange_id: &str) -> bool {
         let data = self.data.read().unwrap_or_else(|e| e.into_inner());
-        data.values().any(|row| row.exchange_id == exchange_id)
+        data.get(exchange_id).is_some_and(|m| !m.is_empty())
+    }
+
+    /// Return the subset of `exchanges` that currently have 0 cached instruments in `self.data`.
+    pub fn empty_exchanges(&self, exchanges: &[&str]) -> Vec<String> {
+        let data = self.data.read().unwrap_or_else(|e| e.into_inner());
+        exchanges
+            .iter()
+            .filter(|&&ex| !data.get(ex).is_some_and(|m| !m.is_empty()))
+            .map(|&ex| ex.to_string())
+            .collect()
+    }
+
+    /// Clear both catalog (`ERROR_BACKOFF`) and quote (`QUOTE_ERROR_BACKOFF`) error backoffs.
+    pub fn clear_error_backoffs(&self) {
+        self.error_at
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        self.quote_error_at
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
     }
 
     /// The latest refresh failure for one exchange, if its most recent
@@ -306,13 +336,12 @@ impl MarketCatalog {
     /// halves to SQLite, and log the symbol diff. Quotes are never
     /// persisted. A first load logs the whole list (capped at 10
     /// symbols per side); later cycles log only what changed.
-    pub(crate) fn store(&self, exchange_id: &str, rows: Vec<MarketInfo>) {
+    pub fn store(&self, exchange_id: &str, rows: Vec<MarketInfo>) {
         let old: std::collections::HashSet<String> = {
             let data = self.data.read().unwrap_or_else(|e| e.into_inner());
-            data.values()
-                .filter(|r| r.exchange_id == exchange_id)
-                .map(|r| r.symbol.clone())
-                .collect()
+            data.get(exchange_id)
+                .map(|m| m.keys().cloned().collect())
+                .unwrap_or_default()
         };
         let new: std::collections::HashSet<String> =
             rows.iter().map(|r| r.symbol.clone()).collect();
@@ -328,13 +357,64 @@ impl MarketCatalog {
         }
         {
             let mut data = self.data.write().unwrap_or_else(|e| e.into_inner());
-            data.retain(|(ex, _), _| ex != exchange_id);
-            for row in rows {
-                data.insert((row.exchange_id.clone(), row.symbol.clone()), row);
+            let prev_bucket = data.remove(exchange_id).unwrap_or_default();
+            let mut next_bucket = HashMap::with_capacity(rows.len());
+            let mut clear_enriched_syms: Vec<String> = Vec::new();
+            for mut row in rows {
+                let has_fresh_bulk_bbo = row.bid_px.is_some_and(|p| p.is_finite() && p > 0.0)
+                    && row.ask_px.is_some_and(|p| p.is_finite() && p > 0.0);
+                if has_fresh_bulk_bbo {
+                    clear_enriched_syms.push(row.symbol.clone());
+                }
+                if let Some(prev) = prev_bucket.get(&row.symbol) {
+                    // Preserve fresher live Quote fields when a periodic 6h catalog
+                    // refresh returns None for dynamic pricing/funding columns.
+                    if row.mark_px.is_none() {
+                        row.mark_px = prev.mark_px;
+                    }
+                    if row.bid_px.is_none() {
+                        row.bid_px = prev.bid_px;
+                    }
+                    if row.ask_px.is_none() {
+                        row.ask_px = prev.ask_px;
+                    }
+                    if row.mid_px.is_none() {
+                        row.mid_px = prev.mid_px;
+                    }
+                    if row.funding_apr.is_none() {
+                        row.funding_apr = prev.funding_apr;
+                    }
+                    if row.next_funding_rate.is_none() {
+                        row.next_funding_rate = prev.next_funding_rate;
+                    }
+                    if row.next_funding_time.is_none() {
+                        row.next_funding_time = prev.next_funding_time;
+                    }
+                    if row.open_interest_usd.is_none() {
+                        row.open_interest_usd = prev.open_interest_usd;
+                    }
+                    if row.volume_24h_usd.is_none() {
+                        row.volume_24h_usd = prev.volume_24h_usd;
+                    }
+                }
+                next_bucket.insert(row.symbol.clone(), row);
             }
+            if !next_bucket.is_empty() {
+                data.insert(exchange_id.to_string(), next_bucket);
+            }
+            drop(data);
+            if !removed.is_empty() || !clear_enriched_syms.is_empty() {
+                let mut ts_map = self.enriched_at.write().unwrap_or_else(|e| e.into_inner());
+                for sym in &removed {
+                    ts_map.remove(&(exchange_id.to_string(), (*sym).to_string()));
+                }
+                for sym in clear_enriched_syms {
+                    ts_map.remove(&(exchange_id.to_string(), sym));
+                }
+            }
+            self.version
+                .fetch_add(1, std::sync::atomic::Ordering::Release);
         }
-        self.version
-            .fetch_add(1, std::sync::atomic::Ordering::Release);
         if !added.is_empty() || !removed.is_empty() {
             tracing::info!(
                 "catalog venue={exchange_id} added=[{}] removed=[{}]",
@@ -362,13 +442,14 @@ impl MarketCatalog {
     /// "目录更新于" time — a failed cycle leaves it untouched).
     pub fn venue_status(&self, exchange_id: &str) -> (usize, Option<i64>) {
         let data = self.data.read().unwrap_or_else(|e| e.into_inner());
-        let mut rows = 0;
+        let Some(bucket) = data.get(exchange_id) else {
+            return (0, None);
+        };
         let mut updated_at = None;
-        for row in data.values().filter(|r| r.exchange_id == exchange_id) {
-            rows += 1;
+        for row in bucket.values() {
             updated_at = Some(updated_at.unwrap_or(0).max(row.updated_at));
         }
-        (rows, updated_at)
+        (bucket.len(), updated_at)
     }
 
     fn mark_fetched(&self, exchange_id: &str) {
@@ -384,6 +465,20 @@ impl MarketCatalog {
     fn apply(&self, exchange_id: &str, result: Result<Vec<MarketInfo>, String>) -> bool {
         match result {
             Ok(rows) => {
+                if rows.is_empty() {
+                    let (existing_rows, _) = self.venue_status(exchange_id);
+                    if existing_rows > 0 {
+                        self.error_at
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .insert(exchange_id.to_string(), Instant::now());
+                        tracing::warn!(
+                            "[REST] {} 全量行情刷新返回空列表，保留现有 {existing_rows} 个交易对",
+                            crate::core::util::exchange_label(exchange_id)
+                        );
+                        return false;
+                    }
+                }
                 self.log_refresh_ok(exchange_id);
                 self.error_at
                     .lock()
@@ -530,9 +625,9 @@ impl MarketCatalog {
     /// alone. A `None` field in an update leaves the stored value in
     /// place (never cleared). Rows missing from the update keep their
     /// old `quote_at` — they age out and the frontend shows
-    /// 无实时数据. `quote_at` is set to `now_ms` only for rows where at
-    /// least one quote field actually moved. Returns the number of
-    /// rows updated.
+    /// 无实时数据. `quote_at` is set to `now_ms` when at least one quote
+    /// field is present, while `self.version` and the returned changed-row
+    /// count only bump when at least one quote field value actually changed.
     pub(crate) fn apply_quotes(
         &self,
         exchange_id: &str,
@@ -540,54 +635,99 @@ impl MarketCatalog {
         now_ms: i64,
     ) -> usize {
         let mut data = self.data.write().unwrap_or_else(|e| e.into_inner());
+        let Some(bucket) = data.get_mut(exchange_id) else {
+            return 0;
+        };
         let mut updated = 0;
-        self.version
-            .fetch_add(1, std::sync::atomic::Ordering::Release);
         for u in updates {
-            let Some(row) = data.get_mut(&(exchange_id.to_string(), u.symbol.clone())) else {
+            let Some(row) = bucket.get_mut(&u.symbol) else {
                 continue;
             };
             let mut moved = false;
+            let mut changed = false;
             if let Some(v) = u.mark_px {
-                row.mark_px = Some(v);
+                if row.mark_px != Some(v) {
+                    row.mark_px = Some(v);
+                    changed = true;
+                }
                 moved = true;
             }
             if let Some(v) = u.index_px {
-                row.index_px = Some(v);
+                if row.index_px != Some(v) {
+                    row.index_px = Some(v);
+                    changed = true;
+                }
                 moved = true;
             }
             if let Some(v) = u.funding_rate_raw {
-                row.funding_rate_raw = Some(v);
+                if row.funding_rate_raw != Some(v) {
+                    row.funding_rate_raw = Some(v);
+                    changed = true;
+                }
+                if row.next_funding_rate != u.next_funding_rate {
+                    row.next_funding_rate = u.next_funding_rate;
+                    changed = true;
+                }
+                moved = true;
+            } else if let Some(v) = u.next_funding_rate {
+                if row.next_funding_rate != Some(v) {
+                    row.next_funding_rate = Some(v);
+                    changed = true;
+                }
                 moved = true;
             }
             if let Some(v) = u.funding_1h {
-                row.funding_1h = Some(v);
+                if row.funding_1h != Some(v) {
+                    row.funding_1h = Some(v);
+                    changed = true;
+                }
                 moved = true;
             }
             if let Some(v) = u.funding_apr {
-                row.funding_apr = Some(v);
+                if row.funding_apr != Some(v) {
+                    row.funding_apr = Some(v);
+                    changed = true;
+                }
                 moved = true;
             }
             if let Some(v) = u.next_funding_time {
-                row.next_funding_time = Some(v);
+                if row.next_funding_time != Some(v) {
+                    row.next_funding_time = Some(v);
+                    changed = true;
+                }
                 moved = true;
             }
             if let Some(v) = u.volume_24h_usd {
-                row.volume_24h_usd = Some(v);
+                if row.volume_24h_usd != Some(v) {
+                    row.volume_24h_usd = Some(v);
+                    changed = true;
+                }
                 moved = true;
             }
             if let Some(v) = u.open_interest_usd {
-                row.open_interest_usd = Some(v);
+                if row.open_interest_usd != Some(v) {
+                    row.open_interest_usd = Some(v);
+                    changed = true;
+                }
                 moved = true;
             }
             if let Some(v) = u.change_24h {
-                row.change_24h = Some(v);
+                if row.change_24h != Some(v) {
+                    row.change_24h = Some(v);
+                    changed = true;
+                }
                 moved = true;
             }
             if moved {
                 row.quote_at = Some(now_ms);
+            }
+            if changed {
                 updated += 1;
             }
+        }
+        if updated > 0 {
+            self.version
+                .fetch_add(1, std::sync::atomic::Ordering::Release);
         }
         updated
     }
@@ -742,23 +882,61 @@ impl MarketCatalog {
             return Vec::new();
         }
         let data = self.data.read().unwrap_or_else(|e| e.into_inner());
-        let mut out: Vec<MarketInfo> = data
-            .values()
-            .filter(|row| {
-                if !exchange_ids.iter().any(|x| x == &row.exchange_id) {
-                    return false;
-                }
+        let mut out = Vec::new();
+        for ex in exchange_ids {
+            let Some(bucket) = data.get(ex.as_str()) else {
+                continue;
+            };
+            for row in bucket.values() {
                 let base = row.base_symbol.to_lowercase();
-                base == q || base.starts_with(&q) || row.symbol.to_lowercase().contains(&q)
-            })
-            .cloned()
-            .collect();
+                if base == q || base.starts_with(&q) || row.symbol.to_lowercase().contains(&q) {
+                    out.push(row.clone());
+                }
+            }
+        }
         out.sort_by(|a, b| {
             a.exchange_id
                 .cmp(&b.exchange_id)
                 .then_with(|| a.symbol.cmp(&b.symbol))
         });
         out
+    }
+
+    /// Return all cached rows for a single exchange, sorted deterministically
+    /// by native `symbol`. Unlike [`Self::search`], this does not require a
+    /// non-empty query string and is intended for backend strategy scanners
+    /// while preserving `search("", ...)` returning `Vec::new()` for the Data page.
+    pub fn list_exchange(&self, exchange_id: &str) -> Vec<MarketInfo> {
+        let data = self.data.read().unwrap_or_else(|e| e.into_inner());
+        let Some(bucket) = data.get(exchange_id) else {
+            return Vec::new();
+        };
+        let mut out: Vec<MarketInfo> = bucket.values().cloned().collect();
+        out.sort_by(|a, b| a.symbol.cmp(&b.symbol));
+        out
+    }
+
+    /// Deduplicate one exchange's rows directly under the read lock by uppercase
+    /// `base_symbol`, keeping the entry with the highest `volume_24h_usd`.
+    pub fn dedup_exchange_by_highest_volume(&self, exchange_id: &str) -> HashMap<String, MarketInfo> {
+        let data = self.data.read().unwrap_or_else(|e| e.into_inner());
+        let Some(bucket) = data.get(exchange_id) else {
+            return HashMap::new();
+        };
+        let mut map: HashMap<String, MarketInfo> = HashMap::with_capacity(bucket.len());
+        for inst in bucket.values() {
+            let key = inst.base_symbol.to_uppercase();
+            let replace = match map.get(&key) {
+                None => true,
+                Some(existing) => {
+                    inst.volume_24h_usd.unwrap_or(-1.0) > existing.volume_24h_usd.unwrap_or(-1.0)
+                }
+            };
+            if replace {
+                map.insert(key, inst.clone());
+            }
+        }
+        map
     }
 
     /// Fill the per-symbol gaps the bulk endpoints cannot provide, for
@@ -818,26 +996,72 @@ impl MarketCatalog {
     }
 
     pub async fn merge_enriched(&self, rows: Vec<MarketInfo>) -> bool {
+        type EnrichSnapshot = (Option<f64>, Option<f64>, Option<f64>, Option<f64>);
+        let before: HashMap<(String, String), EnrichSnapshot> = rows
+            .iter()
+            .map(|r| {
+                (
+                    (r.exchange_id.clone(), r.symbol.clone()),
+                    (r.bid_px, r.ask_px, r.mid_px, r.open_interest_usd),
+                )
+            })
+            .collect();
         let enriched = self.enrich_rows(rows).await;
         let mut changed = false;
+        let now_enrich = Instant::now();
+        let mut enriched_bbo_keys: Vec<(String, String)> = Vec::new();
         let mut data = self.data.write().unwrap_or_else(|e| e.into_inner());
         for row in enriched {
-            if let Some(cur) = data.get_mut(&(row.exchange_id.clone(), row.symbol.clone())) {
-                if cur.bid_px != row.bid_px
-                    || cur.ask_px != row.ask_px
-                    || cur.mid_px != row.mid_px
-                    || cur.open_interest_usd != row.open_interest_usd
-                {
+            let key = (row.exchange_id.clone(), row.symbol.clone());
+            let Some(&(old_bid, old_ask, old_mid, old_oi)) = before.get(&key) else {
+                continue;
+            };
+            if let Some(cur) = data
+                .get_mut(&row.exchange_id)
+                .and_then(|bucket| bucket.get_mut(&row.symbol))
+            {
+                if row.bid_px != old_bid && cur.bid_px != row.bid_px {
                     cur.bid_px = row.bid_px;
+                    changed = true;
+                }
+                if row.ask_px != old_ask && cur.ask_px != row.ask_px {
                     cur.ask_px = row.ask_px;
+                    changed = true;
+                }
+                // Refresh `enriched_at` whenever live enrichment returns a valid BBO,
+                // even if values are unchanged, so re-enriched rows never falsely expire.
+                if row.bid_px.is_some_and(|p| p.is_finite() && p > 0.0)
+                    && row.ask_px.is_some_and(|p| p.is_finite() && p > 0.0)
+                {
+                    enriched_bbo_keys.push(key);
+                }
+                if row.mid_px != old_mid && cur.mid_px != row.mid_px {
                     cur.mid_px = row.mid_px;
+                    changed = true;
+                }
+                if row.open_interest_usd != old_oi && cur.open_interest_usd != row.open_interest_usd
+                {
                     cur.open_interest_usd = row.open_interest_usd;
-                    cur.updated_at = row.updated_at;
                     changed = true;
                 }
             }
         }
-        if changed {
+        drop(data);
+        let mut refreshed_expired = false;
+        if !enriched_bbo_keys.is_empty() {
+            const ENRICH_BBO_TTL: Duration = Duration::from_secs(60);
+            let mut ts_map = self.enriched_at.write().unwrap_or_else(|e| e.into_inner());
+            for k in enriched_bbo_keys {
+                if ts_map
+                    .get(&k)
+                    .is_some_and(|prev| now_enrich.saturating_duration_since(*prev) > ENRICH_BBO_TTL)
+                {
+                    refreshed_expired = true;
+                }
+                ts_map.insert(k, now_enrich);
+            }
+        }
+        if changed || refreshed_expired {
             self.version
                 .fetch_add(1, std::sync::atomic::Ordering::Release);
         }
@@ -865,7 +1089,8 @@ impl MarketCatalog {
     /// exchange has no numeric ids.
     pub fn market_id(&self, exchange_id: &str, symbol: &str) -> Option<u64> {
         let data = self.data.read().unwrap_or_else(|e| e.into_inner());
-        data.get(&(exchange_id.to_string(), symbol.to_string()))
+        data.get(exchange_id)
+            .and_then(|bucket| bucket.get(symbol))
             .and_then(|row| row.market_id)
     }
 
@@ -874,20 +1099,36 @@ impl MarketCatalog {
     }
 
     pub fn len(&self) -> usize {
-        self.data.read().unwrap_or_else(|e| e.into_inner()).len()
+        self.data
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .map(HashMap::len)
+            .sum()
+    }
+
+    #[doc(hidden)]
+    pub fn replace_rows_for_bench(&self, exchange_id: &str, instruments: &[Instrument]) {
+        let rows: Vec<MarketInfo> = instruments
+            .iter()
+            .map(|ins| MarketInfo::assemble(ins, &Quote::default()))
+            .collect();
+        self.store(exchange_id, rows);
     }
 
     /// B6: O(1) exact instrument spec lookup by `(exchange_id, symbol)`.
     pub fn get_exact(&self, exchange_id: &str, symbol: &str) -> Option<Instrument> {
         let data = self.data.read().unwrap_or_else(|e| e.into_inner());
-        data.get(&(exchange_id.to_string(), symbol.to_string()))
+        data.get(exchange_id)
+            .and_then(|bucket| bucket.get(symbol))
             .map(|row| row.split().0)
     }
 
     /// C9: O(1) latest catalog quote reference price (`mark_px -> mid_px -> index_px`).
     pub fn get_quote_px(&self, exchange_id: &str, symbol: &str) -> Option<f64> {
         let data = self.data.read().unwrap_or_else(|e| e.into_inner());
-        data.get(&(exchange_id.to_string(), symbol.to_string()))
+        data.get(exchange_id)
+            .and_then(|bucket| bucket.get(symbol))
             .and_then(|row| row.mark_px.or(row.mid_px).or(row.index_px))
             .filter(|px| px.is_finite() && *px > 0.0)
     }
@@ -896,8 +1137,9 @@ impl MarketCatalog {
     /// (used by Lighter account adapters to avoid redundant `/api/v1/orderBooks` calls).
     pub fn symbol_for_market_id(&self, exchange_id: &str, market_id: u64) -> Option<String> {
         let data = self.data.read().unwrap_or_else(|e| e.into_inner());
-        data.values()
-            .find(|row| row.exchange_id == exchange_id && row.market_id == Some(market_id))
+        data.get(exchange_id)?
+            .values()
+            .find(|row| row.market_id == Some(market_id))
             .map(|row| row.symbol.clone())
     }
 
@@ -942,55 +1184,83 @@ impl MarketCatalog {
         max_price_diff_bps: f64,
     ) -> Vec<CommonSymbolRank> {
         // P3: version-keyed O(1) cache (invalidated on every catalog/quote write).
-        let ver = self.catalog_version();
         let cache_key = (
             exchange_a.to_string(),
             exchange_b.to_string(),
             max_price_diff_bps.to_bits(),
         );
-        if let Ok(c) = self.rank_cache.lock() {
-            if let Some((cached_ver, rows)) = c.get(&cache_key) {
-                if *cached_ver == ver {
+        let data = self.data.read().unwrap_or_else(|e| e.into_inner());
+        let ver = self.catalog_version();
+        let now_rank = Instant::now();
+        {
+            let c = crate::core::util::lock_recover(&self.rank_cache);
+            if let Some((cached_ver, earliest_exp, rows)) = c.get(&cache_key) {
+                let not_expired = earliest_exp.is_none_or(|exp| now_rank < exp);
+                if *cached_ver == ver && not_expired {
                     return (**rows).clone();
                 }
             }
         }
-        let data = self.data.read().unwrap_or_else(|e| e.into_inner());
         let mut map_a: HashMap<String, &MarketInfo> = HashMap::new();
         let mut map_b: HashMap<String, &MarketInfo> = HashMap::new();
-        for row in data.values() {
-            let base = crate::core::symbol::normalize_base_symbol(&row.symbol);
-            if base.is_empty() {
-                continue;
-            }
-            if row.exchange_id == exchange_a {
-                let replace = map_a
-                    .get(&base)
-                    .map(|cur| row.volume_24h_usd.unwrap_or(0.0) > cur.volume_24h_usd.unwrap_or(0.0))
-                    .unwrap_or(true);
-                if replace {
-                    map_a.insert(base, row);
+        fn fill_map<'a>(
+            bucket: Option<&'a HashMap<String, MarketInfo>>,
+            dst: &mut HashMap<String, &'a MarketInfo>,
+        ) {
+            let Some(bucket) = bucket else {
+                return;
+            };
+            for row in bucket.values() {
+                let base = if row.base_symbol.is_empty() {
+                    crate::core::symbol::normalize_base_symbol(&row.symbol)
+                } else {
+                    row.base_symbol.clone()
+                };
+                if base.is_empty() {
+                    continue;
                 }
-            } else if row.exchange_id == exchange_b {
-                let replace = map_b
+                let replace = dst
                     .get(&base)
                     .map(|cur| row.volume_24h_usd.unwrap_or(0.0) > cur.volume_24h_usd.unwrap_or(0.0))
                     .unwrap_or(true);
                 if replace {
-                    map_b.insert(base, row);
+                    dst.insert(base, row);
                 }
             }
         }
+        fill_map(data.get(exchange_a), &mut map_a);
+        fill_map(data.get(exchange_b), &mut map_b);
 
-        fn best_price(row: &MarketInfo) -> Option<f64> {
-            match (row.bid_px, row.ask_px) {
-                (Some(b), Some(a)) if b > 0.0 && a > 0.0 => Some((b + a) * 0.5),
-                _ => row
-                    .mid_px
-                    .filter(|p| *p > 0.0)
-                    .or_else(|| row.mark_px.filter(|p| *p > 0.0)),
+        const ENRICH_BBO_TTL: Duration = Duration::from_secs(60);
+        let enriched_ts = self.enriched_at.read().unwrap_or_else(|e| e.into_inner());
+        let earliest_expiry = std::cell::Cell::new(None::<Instant>);
+        let best_price = |row: &MarketInfo| -> Option<f64> {
+            let bbo_fresh = if let Some(&ts) = enriched_ts
+                .get(&(row.exchange_id.clone(), row.symbol.clone()))
+            {
+                let fresh = now_rank.saturating_duration_since(ts) <= ENRICH_BBO_TTL;
+                if fresh {
+                    let exp = ts + ENRICH_BBO_TTL;
+                    let cur = earliest_expiry.get();
+                    if cur.is_none_or(|prev| exp < prev) {
+                        earliest_expiry.set(Some(exp));
+                    }
+                }
+                fresh
+            } else {
+                true
+            };
+            if bbo_fresh {
+                if let (Some(b), Some(a)) = (row.bid_px, row.ask_px) {
+                    if b.is_finite() && a.is_finite() && b > 0.0 && a > 0.0 {
+                        return Some((b + a) * 0.5);
+                    }
+                }
             }
-        }
+            row.mark_px
+                .filter(|p| p.is_finite() && *p > 0.0)
+                .or_else(|| row.mid_px.filter(|p| p.is_finite() && *p > 0.0))
+        };
 
         fn lev_u32(v: Option<f64>) -> Option<u32> {
             v.filter(|x| x.is_finite() && *x >= 1.0)
@@ -1015,10 +1285,20 @@ impl MarketCatalog {
                     if mid > 0.0 {
                         ((pa - pb) / mid) * 10_000.0
                     } else {
-                        0.0
+                        continue;
                     }
                 }
-                _ => 0.0,
+                (Some(_), None) | (None, Some(_)) => {
+                    if max_price_diff_bps > 0.0 {
+                        continue;
+                    }
+                    0.0
+                }
+                // Cold-start instruments loaded from SQLite before quotes arrive have
+                // (None, None): keep them discoverable so auto-mode recovery and WS book
+                // subscriptions can bind; once quotes/BBO land, catalog_version bumps and
+                // max_price_diff_bps filters any mismatched pair.
+                (None, None) => 0.0,
             };
             let max_leverage_a = lev_u32(row_a.max_leverage);
             let max_leverage_b = lev_u32(row_b.max_leverage);
@@ -1057,9 +1337,13 @@ impl MarketCatalog {
                 })
                 .then_with(|| a.base_symbol.cmp(&b.base_symbol))
         });
-        if let Ok(mut c) = self.rank_cache.lock() {
-            c.insert(cache_key, (ver, Arc::new(out.clone())));
+        let mut rc = crate::core::util::lock_recover(&self.rank_cache);
+        if rc.len() > 32 {
+            rc.retain(|_, (cached_ver, exp, _)| {
+                *cached_ver == ver && exp.is_none_or(|e| now_rank < e)
+            });
         }
+        rc.insert(cache_key, (ver, earliest_expiry.get(), Arc::new(out.clone())));
         out
     }
 }
@@ -1103,6 +1387,8 @@ mod tests {
                 change_24h: None,
                 quote_at: None,
                 updated_at: 0,
+                maintenance_margin_fraction: None,
+                next_funding_rate: None,
             }],
         );
         catalog.store(
@@ -1132,6 +1418,8 @@ mod tests {
                 change_24h: None,
                 quote_at: None,
                 updated_at: 0,
+                maintenance_margin_fraction: None,
+                next_funding_rate: None,
             }],
         );
         assert_eq!(catalog.search("", all), Vec::<MarketInfo>::new());
@@ -1236,6 +1524,8 @@ mod tests {
                 change_24h: None,
                 quote_at: None,
                 updated_at: 0,
+                maintenance_margin_fraction: None,
+                next_funding_rate: None,
             }],
         );
         assert!(catalog.has_rows_for("hyperliquid"));
@@ -1246,7 +1536,7 @@ mod tests {
         assert!(catalog.last_refresh_error("entropy").is_none());
     }
 
-    /// PR-0.3: the refresh gate is TTL + backoff, decided without
+    /// The refresh gate is TTL + backoff, decided without
     /// network. Fresh (inside 30s) skips; a failed exchange backs off
     /// 60s; `force` (manual refresh) overrides both; a later success
     /// clears the backoff.
@@ -1270,7 +1560,7 @@ mod tests {
         assert!(!catalog.in_backoff("entropy"));
     }
 
-    /// PR-0.3: an unknown symbol misses locally but the exchange is
+    /// An unknown symbol misses locally but the exchange is
     /// due exactly one forced refresh; once that fails, the 60s
     /// backoff stops further retries (no retry on every keystroke).
     #[test]
@@ -1303,6 +1593,8 @@ mod tests {
                 change_24h: None,
                 quote_at: None,
                 updated_at: 0,
+                maintenance_margin_fraction: None,
+                next_funding_rate: None,
             }],
         );
         let all: Vec<String> = crate::venues::all()
@@ -1317,7 +1609,7 @@ mod tests {
         assert!(!catalog.should_refresh("hyperliquid", false));
     }
 
-    /// PR-0.3: cold start loads instruments from SQLite with no
+    /// Cold start loads instruments from SQLite with no
     /// network — statics survive, quotes start empty (prices show
     /// "—" until a refresh or WS frame). Timings are asserted
     /// generously (temp dir, tiny DB) and printed for the record.
@@ -1325,13 +1617,13 @@ mod tests {
     fn cold_start_loads_instruments_from_sqlite() {
         use crate::data_engine::DataEngine;
         use crate::portable::PortablePaths;
-        let dir = std::env::temp_dir().join(format!("desss-pr03-test-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("deun-pr03-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let paths = PortablePaths {
             root: dir.clone(),
             data_dir: dir.clone(),
-            db_path: dir.join("desss.db"),
+            db_path: dir.join("deun.db"),
             log_dir: dir.join("logs"),
             vault_key_path: dir.join("vault.key"),
             vault_enc_path: dir.join("vault.enc"),
@@ -1362,6 +1654,8 @@ mod tests {
             change_24h: Some(0.0123),
             quote_at: Some(1_700_000_000_000),
             updated_at: 1_700_000_000_000,
+            maintenance_margin_fraction: None,
+            next_funding_rate: None,
         };
         // Seed via one catalog, then cold-load via a fresh one.
         {
@@ -1424,6 +1718,8 @@ mod tests {
             change_24h: None,
             quote_at: Some(quote_at),
             updated_at: 1_700_000_000_000,
+            maintenance_margin_fraction: None,
+            next_funding_rate: None,
         }
     }
 
@@ -1455,6 +1751,7 @@ mod tests {
                     volume_24h_usd: Some(3_500_000_000.0),
                     open_interest_usd: None, // untouched
                     change_24h: Some(0.02),
+                    next_funding_rate: None,
                 },
                 QuoteUpdate {
                     symbol: "NOPE".into(), // no such row: ignored
@@ -1467,6 +1764,7 @@ mod tests {
                     volume_24h_usd: None,
                     open_interest_usd: None,
                     change_24h: None,
+                    next_funding_rate: None,
                 },
             ],
             now,
@@ -1512,6 +1810,7 @@ mod tests {
                 volume_24h_usd: None,
                 open_interest_usd: None,
                 change_24h: None,
+                next_funding_rate: None,
             }],
             1_700_000_100_000,
         );
@@ -1569,5 +1868,483 @@ mod tests {
         assert_eq!(ranked[1].base_symbol, "BTC");
         assert_eq!(ranked[1].max_leverage, Some(20));
         assert_eq!(ranked[1].volume_24h_usd, 3_000_000.0);
+    }
+
+    #[test]
+    fn list_exchange_returns_sorted_rows_and_preserves_empty_search_contract() {
+        let catalog = MarketCatalog::new(EventBus::new(16));
+        let hl_eth = quote_row("ETH", 3_000.0, 1);
+        let hl_btc = quote_row("BTC", 100_000.0, 1);
+        catalog.store("hyperliquid", vec![hl_eth, hl_btc]);
+
+        let mut as_sol = quote_row("SOL-USD", 200.0, 1);
+        as_sol.exchange_id = "arcus".into();
+        as_sol.base_symbol = "SOL".into();
+        catalog.store("arcus", vec![as_sol]);
+
+        let hl_rows = catalog.list_exchange("hyperliquid");
+        assert_eq!(hl_rows.len(), 2);
+        assert_eq!(hl_rows[0].symbol, "BTC");
+        assert_eq!(hl_rows[1].symbol, "ETH");
+
+        let as_rows = catalog.list_exchange("arcus");
+        assert_eq!(as_rows.len(), 1);
+        assert_eq!(as_rows[0].symbol, "SOL-USD");
+
+        assert!(catalog.list_exchange("unknown").is_empty());
+        // Preserve Data page contract: empty search query still returns empty.
+        assert!(catalog
+            .search("", &["hyperliquid".to_string()])
+            .is_empty());
+    }
+
+    #[test]
+    fn apply_quotes_bumps_version_only_when_fields_change() {
+        let catalog = MarketCatalog::new(EventBus::new(16));
+        catalog.store(
+            "hyperliquid",
+            vec![quote_row("BTC", 58033.0, 1_700_000_000_000)],
+        );
+        let v0 = catalog.catalog_version();
+
+        // Empty update batch does not bump version.
+        assert_eq!(catalog.apply_quotes("hyperliquid", vec![], 1_700_000_010_000), 0);
+        assert_eq!(catalog.catalog_version(), v0);
+
+        // Identical quote values refresh quote_at (liveness) but do not bump version.
+        let unchanged = catalog.apply_quotes(
+            "hyperliquid",
+            vec![QuoteUpdate {
+                symbol: "BTC".into(),
+                mark_px: Some(58033.0),
+                index_px: Some(58056.0),
+                funding_rate_raw: Some(0.0000069845),
+                funding_1h: Some(0.0000069845),
+                funding_apr: Some(6.11),
+                next_funding_time: Some(1_795_626_000_000),
+                volume_24h_usd: Some(3_411_439_784.874),
+                open_interest_usd: Some(1_997_000_000.0),
+                change_24h: None,
+                next_funding_rate: None,
+            }],
+            1_700_000_020_000,
+        );
+        assert_eq!(unchanged, 0);
+        assert_eq!(catalog.catalog_version(), v0);
+        let btc = catalog.search("BTC", &["hyperliquid".to_string()]);
+        assert_eq!(btc[0].quote_at, Some(1_700_000_020_000));
+
+        // Changing at least one quote field bumps version by 1.
+        let changed = catalog.apply_quotes(
+            "hyperliquid",
+            vec![QuoteUpdate {
+                symbol: "BTC".into(),
+                mark_px: Some(58100.0),
+                index_px: None,
+                funding_rate_raw: None,
+                funding_1h: None,
+                funding_apr: None,
+                next_funding_time: None,
+                volume_24h_usd: None,
+                open_interest_usd: None,
+                change_24h: None,
+                next_funding_rate: None,
+            }],
+            1_700_000_030_000,
+        );
+        assert_eq!(changed, 1);
+        assert_eq!(catalog.catalog_version(), v0 + 1);
+
+        // Re-polling the same updated value does not bump version again.
+        let repeated = catalog.apply_quotes(
+            "hyperliquid",
+            vec![QuoteUpdate {
+                symbol: "BTC".into(),
+                mark_px: Some(58100.0),
+                index_px: None,
+                funding_rate_raw: None,
+                funding_1h: None,
+                funding_apr: None,
+                next_funding_time: None,
+                volume_24h_usd: None,
+                open_interest_usd: None,
+                change_24h: None,
+                next_funding_rate: None,
+            }],
+            1_700_000_040_000,
+        );
+        assert_eq!(repeated, 0);
+        assert_eq!(catalog.catalog_version(), v0 + 1);
+    }
+
+    #[test]
+    fn apply_quotes_merges_next_funding_rate() {
+        let catalog = MarketCatalog::new(EventBus::new(16));
+        catalog.store(
+            "hyperliquid",
+            vec![quote_row("BTC", 58033.0, 1_700_000_000_000)],
+        );
+        let v0 = catalog.catalog_version();
+
+        let changed = catalog.apply_quotes(
+            "hyperliquid",
+            vec![QuoteUpdate {
+                symbol: "BTC".into(),
+                mark_px: None,
+                index_px: None,
+                funding_rate_raw: None,
+                next_funding_rate: Some(0.000015),
+                funding_1h: None,
+                funding_apr: None,
+                next_funding_time: None,
+                volume_24h_usd: None,
+                open_interest_usd: None,
+                change_24h: None,
+            }],
+            1_700_000_050_000,
+        );
+        assert_eq!(changed, 1);
+        assert_eq!(catalog.catalog_version(), v0 + 1);
+        let btc = catalog.search("BTC", &["hyperliquid".to_string()]);
+        assert_eq!(btc[0].next_funding_rate, Some(0.000015));
+        assert_eq!(btc[0].quote_at, Some(1_700_000_050_000));
+
+        // Identical next_funding_rate refreshes quote_at (moved = true) without bumping version.
+        let repeated = catalog.apply_quotes(
+            "hyperliquid",
+            vec![QuoteUpdate {
+                symbol: "BTC".into(),
+                mark_px: None,
+                index_px: None,
+                funding_rate_raw: None,
+                next_funding_rate: Some(0.000015),
+                funding_1h: None,
+                funding_apr: None,
+                next_funding_time: None,
+                volume_24h_usd: None,
+                open_interest_usd: None,
+                change_24h: None,
+            }],
+            1_700_000_060_000,
+        );
+        assert_eq!(repeated, 0);
+        assert_eq!(catalog.catalog_version(), v0 + 1);
+        let btc2 = catalog.search("BTC", &["hyperliquid".to_string()]);
+        assert_eq!(btc2[0].next_funding_rate, Some(0.000015));
+        assert_eq!(btc2[0].quote_at, Some(1_700_000_060_000));
+
+        // None leaves stored next_funding_rate untouched.
+        let cleared = catalog.apply_quotes(
+            "hyperliquid",
+            vec![QuoteUpdate {
+                symbol: "BTC".into(),
+                mark_px: None,
+                index_px: None,
+                funding_rate_raw: None,
+                next_funding_rate: None,
+                funding_1h: None,
+                funding_apr: None,
+                next_funding_time: None,
+                volume_24h_usd: None,
+                open_interest_usd: None,
+                change_24h: None,
+            }],
+            1_700_000_070_000,
+        );
+        assert_eq!(cleared, 0);
+        let btc3 = catalog.search("BTC", &["hyperliquid".to_string()]);
+        assert_eq!(btc3[0].next_funding_rate, Some(0.000015));
+        assert_eq!(btc3[0].quote_at, Some(1_700_000_060_000));
+    }
+
+    #[test]
+    fn apply_quotes_clears_stale_next_funding_rate_on_fresh_funding_update() {
+        let catalog = MarketCatalog::new(EventBus::new(16));
+        let mut row = quote_row("BTC", 58033.0, 1_700_000_000_000);
+        row.next_funding_rate = Some(0.00002);
+        catalog.store("hyperliquid", vec![row]);
+        let v0 = catalog.catalog_version();
+
+        let changed = catalog.apply_quotes(
+            "hyperliquid",
+            vec![QuoteUpdate {
+                symbol: "BTC".into(),
+                mark_px: None,
+                index_px: None,
+                funding_rate_raw: Some(0.0000069845),
+                next_funding_rate: None,
+                funding_1h: None,
+                funding_apr: None,
+                next_funding_time: None,
+                volume_24h_usd: None,
+                open_interest_usd: None,
+                change_24h: None,
+            }],
+            1_700_000_080_000,
+        );
+        assert_eq!(changed, 1);
+        assert_eq!(catalog.catalog_version(), v0 + 1);
+        let btc = catalog.search("BTC", &["hyperliquid".to_string()]);
+        assert_eq!(btc[0].next_funding_rate, None);
+        assert_eq!(btc[0].quote_at, Some(1_700_000_080_000));
+    }
+
+    #[test]
+    fn rank_skips_pairs_missing_price() {
+        let catalog = MarketCatalog::new(EventBus::new(16));
+        let make = |ex: &str, sym: &str, mid: Option<f64>| MarketInfo {
+            exchange_id: ex.into(),
+            symbol: sym.into(),
+            base_symbol: sym.into(),
+            market_id: None,
+            settlement_currency: "USDC".into(),
+            max_leverage: Some(10.0),
+            tick_size: Some(0.1),
+            step_size: Some(0.01),
+            min_notional: Some(10.0),
+            bid_px: None,
+            ask_px: None,
+            mid_px: mid,
+            mark_px: None,
+            index_px: None,
+            funding_rate_raw: None,
+            funding_interval_hours: Some(1.0),
+            funding_1h: None,
+            funding_apr: None,
+            next_funding_time: None,
+            next_funding_rate: None,
+            volume_24h_usd: Some(1000.0),
+            open_interest_usd: None,
+            change_24h: None,
+            quote_at: None,
+            maintenance_margin_fraction: None,
+            updated_at: 0,
+        };
+        catalog.store(
+            "hyperliquid",
+            vec![
+                make("hyperliquid", "BTC", Some(100.0)),
+                make("hyperliquid", "NO_PX", None),
+                make("hyperliquid", "BOTH_NONE", None),
+            ],
+        );
+        catalog.store(
+            "lighter",
+            vec![
+                make("lighter", "BTC", Some(101.0)),
+                make("lighter", "NO_PX", Some(50.0)),
+                make("lighter", "BOTH_NONE", None),
+            ],
+        );
+        let ranked = catalog.rank_common_symbols_with_max_diff("hyperliquid", "lighter", "perp", 500.0);
+        // One-sided missing price (NO_PX) is skipped; cold-start (None, None) (BOTH_NONE) stays discoverable.
+        let syms: Vec<&str> = ranked.iter().map(|r| r.base_symbol.as_str()).collect();
+        assert!(syms.contains(&"BTC"), "priced pair must be included");
+        assert!(syms.contains(&"BOTH_NONE"), "cold-start (None, None) pair must remain discoverable");
+        assert!(!syms.contains(&"NO_PX"), "one-sided missing price pair must be skipped");
+    }
+
+    #[test]
+    fn empty_refresh_on_populated_venue_preserves_instruments() {
+        let catalog = MarketCatalog::new(EventBus::new(16));
+        let row = MarketInfo {
+            exchange_id: "hyperliquid".into(),
+            symbol: "BTC".into(),
+            base_symbol: "BTC".into(),
+            market_id: None,
+            settlement_currency: "USDC".into(),
+            max_leverage: Some(40.0),
+            tick_size: Some(1.0),
+            step_size: Some(0.00001),
+            min_notional: Some(10.0),
+            bid_px: None,
+            ask_px: None,
+            mid_px: Some(60_000.0),
+            mark_px: Some(60_000.0),
+            index_px: None,
+            funding_rate_raw: None,
+            funding_interval_hours: Some(1.0),
+            funding_1h: None,
+            funding_apr: None,
+            next_funding_time: None,
+            next_funding_rate: None,
+            volume_24h_usd: Some(1000.0),
+            open_interest_usd: None,
+            change_24h: None,
+            quote_at: None,
+            maintenance_margin_fraction: None,
+            updated_at: 1_700_000_000_000,
+        };
+        assert!(catalog.apply("hyperliquid", Ok(vec![row])));
+        assert_eq!(catalog.venue_status("hyperliquid").0, 1);
+
+        // Empty refresh on an already-populated venue must NOT wipe rows or return true.
+        assert!(!catalog.apply("hyperliquid", Ok(vec![])));
+        let (rows, updated_at) = catalog.venue_status("hyperliquid");
+        assert_eq!(rows, 1);
+        assert_eq!(updated_at, Some(1_700_000_000_000));
+    }
+
+    #[test]
+    fn rank_prefers_non_empty_base_symbol() {
+        let catalog = MarketCatalog::new(EventBus::new(16));
+        let make = |ex: &str, sym: &str, base: &str, mid: f64| MarketInfo {
+            exchange_id: ex.into(),
+            symbol: sym.into(),
+            base_symbol: base.into(),
+            market_id: None,
+            settlement_currency: "USDC".into(),
+            max_leverage: Some(10.0),
+            tick_size: Some(0.1),
+            step_size: Some(0.01),
+            min_notional: Some(10.0),
+            bid_px: None,
+            ask_px: None,
+            mid_px: Some(mid),
+            mark_px: None,
+            index_px: None,
+            funding_rate_raw: None,
+            funding_interval_hours: Some(1.0),
+            funding_1h: None,
+            funding_apr: None,
+            next_funding_time: None,
+            next_funding_rate: None,
+            volume_24h_usd: Some(1000.0),
+            open_interest_usd: None,
+            change_24h: None,
+            quote_at: None,
+            maintenance_margin_fraction: None,
+            updated_at: 0,
+        };
+        catalog.store(
+            "hyperliquid",
+            vec![
+                make("hyperliquid", "xyz:FOO", "CUSTOMBASE", 100.0),
+                make("hyperliquid", "BAR-USD", "", 50.0),
+            ],
+        );
+        catalog.store(
+            "lighter",
+            vec![
+                make("lighter", "CUSTOMBASE", "CUSTOMBASE", 101.0),
+                make("lighter", "BAR", "BAR", 50.5),
+            ],
+        );
+        let ranked = catalog.rank_common_symbols_with_max_diff("hyperliquid", "lighter", "perp", 500.0);
+        let syms: Vec<&str> = ranked.iter().map(|r| r.base_symbol.as_str()).collect();
+        assert!(
+            syms.contains(&"CUSTOMBASE"),
+            "non-empty base_symbol must be used for matching"
+        );
+        assert!(
+            syms.contains(&"BAR"),
+            "empty base_symbol must fall back to normalize_base_symbol"
+        );
+    }
+
+    mod catalog_2level_props {
+        use std::collections::HashMap;
+
+        use proptest::prelude::*;
+
+        use super::*;
+
+        fn mk_row(exchange_id: &str, symbol: &str, market_id: Option<u64>, vol: f64) -> MarketInfo {
+            MarketInfo {
+                exchange_id: exchange_id.to_string(),
+                symbol: symbol.to_string(),
+                base_symbol: crate::core::symbol::normalize_base_symbol(symbol),
+                market_id,
+                settlement_currency: "USDC".to_string(),
+                max_leverage: Some(10.0),
+                tick_size: Some(0.1),
+                step_size: Some(0.01),
+                min_notional: Some(10.0),
+                bid_px: None,
+                ask_px: None,
+                mid_px: Some(100.0),
+                mark_px: None,
+                index_px: None,
+                funding_rate_raw: None,
+                funding_interval_hours: Some(1.0),
+                funding_1h: None,
+                funding_apr: None,
+                next_funding_time: None,
+                next_funding_rate: None,
+                volume_24h_usd: Some(vol),
+                open_interest_usd: None,
+                change_24h: None,
+                quote_at: None,
+                maintenance_margin_fraction: None,
+                updated_at: 0,
+            }
+        }
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(64))]
+
+            #[test]
+            fn prop_two_level_catalog_matches_flat_map_oracle(
+                ops in prop::collection::vec((0usize..4, prop::collection::vec((0usize..8, any::<bool>(), 1.0f64..1000.0), 0..8)), 1..12)
+            ) {
+                let venues = ["hyperliquid", "entropy", "lighter", "arcus"];
+                let catalog = MarketCatalog::new(EventBus::new(16));
+                let mut oracle: HashMap<(String, String), MarketInfo> = HashMap::new();
+
+                for (op_idx, (vi, batch)) in ops.into_iter().enumerate() {
+                    let ex = venues[vi];
+                    let rows: Vec<MarketInfo> = batch
+                        .into_iter()
+                        .enumerate()
+                        .map(|(j, (si, has_mid, vol))| {
+                            let sym = format!("S{si}-USD");
+                            let mid = has_mid.then_some(((vi * 100 + op_idx * 10 + j) as u64) + 1);
+                            mk_row(ex, &sym, mid, vol)
+                        })
+                        .collect();
+
+                    oracle.retain(|(kex, _), _| kex != ex);
+                    for r in &rows {
+                        oracle.insert((r.exchange_id.clone(), r.symbol.clone()), r.clone());
+                    }
+                    catalog.store(ex, rows);
+
+                    for v in venues {
+                        let expected_has = oracle.keys().any(|(kex, _)| kex == v);
+                        prop_assert_eq!(catalog.has_rows_for(v), expected_has);
+
+                        let mut expected_list: Vec<MarketInfo> = oracle
+                            .iter()
+                            .filter(|((kex, _), _)| kex == v)
+                            .map(|(_, row)| row.clone())
+                            .collect();
+                        expected_list.sort_by(|a, b| a.symbol.cmp(&b.symbol));
+                        let got_list = catalog.list_exchange(v);
+                        prop_assert_eq!(got_list.len(), expected_list.len());
+                        for (g, e) in got_list.iter().zip(expected_list.iter()) {
+                            prop_assert_eq!(&g.symbol, &e.symbol);
+                            prop_assert_eq!(g.market_id, e.market_id);
+                        }
+
+                        for si in 0..8usize {
+                            let sym = format!("S{si}-USD");
+                            let expected_row = oracle.get(&(v.to_string(), sym.clone()));
+                            let expected_mid = expected_row.and_then(|r| r.market_id);
+                            let expected_spec = expected_row.map(|r| r.split().0);
+                            prop_assert_eq!(catalog.market_id(v, &sym), expected_mid);
+                            prop_assert_eq!(catalog.get_exact(v, &sym), expected_spec);
+                            if let Some(mid) = expected_mid {
+                                let matches_mid = oracle
+                                    .get(&(v.to_string(), sym.clone()))
+                                    .and_then(|r| r.market_id);
+                                if matches_mid == Some(mid) {
+                                    prop_assert!(catalog.symbol_for_market_id(v, mid).is_some());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }

@@ -35,7 +35,7 @@ export default function AppShell({
       <div className="flex-1 min-w-0 flex flex-col">
         <header className="shrink-0 min-h-[52px] flex flex-wrap items-center justify-between gap-2 px-5 py-2 border-b border-ds-line bg-ds-panel">
           <div className="flex flex-wrap items-center gap-3 min-w-0">
-            <h1 className="text-[15px] font-semibold tracking-[-0.015em] text-ds-text-1 shrink-0">
+            <h1 className="text-base font-semibold tracking-[-0.015em] text-ds-text-1 shrink-0">
               {title}
             </h1>
             {left != null && (
@@ -54,7 +54,7 @@ export default function AppShell({
             )}
             <Button
               variant="secondary"
-              size="sm"
+              size="md"
               onClick={() => setConsoleOpen(!consoleOpen)}
               title="切换控制台 (Ctrl/Cmd + `)"
               className="relative"

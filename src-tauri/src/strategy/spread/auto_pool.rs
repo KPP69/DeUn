@@ -1,9 +1,8 @@
 //! Strategy 1 (`spread`) Auto-mode pool recording, 3-gate qualification, and
 //! 3-tier deterministic candidate ranking.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
-use crate::core::precision::is_flat;
 use crate::strategy::guard::{self, find_book, live_of, net_qty, spec_for, BookSnapshot};
 use crate::strategy::pool::AutoPoolCacheEntry;
 use crate::strategy::runtime::{
@@ -19,10 +18,121 @@ const AUTO_POOL_CACHE_TTL_MS: i64 = 15_000;
 pub(crate) struct ResolvedSpreadAuto {
     pub inst: StrategyInstance,
     pub precomputed: Option<Vec<signal::PlaceIntent>>,
+    pub lease: Option<runtime::AutoLeaseGuard>,
 }
 
 pub(crate) fn spread_state_key(inst_id: &str, pair_key: &str) -> String {
     format!("{inst_id}|{pair_key}")
+}
+
+fn origin_matches_strategy(order_origin: &str, inst_id: &str) -> bool {
+    let prefix = format!("strategy:{inst_id}");
+    order_origin == prefix
+        || order_origin
+            .strip_prefix(&prefix)
+            .is_some_and(|rest| rest.starts_with(':'))
+}
+
+/// Decide whether an unlocked Auto-mode candidate pair with existing account
+/// positions should be recovered and locked by this strategy instance.
+///
+/// - Never lock a candidate if either `(account_id, symbol)` is already claimed
+///   by another enabled strategy or in-flight Auto lease.
+/// - Both legs non-flat (`!flat_a && !flat_b`): allow recovery lock.
+/// - Only one leg non-flat (`!flat_a ^ !flat_b`): allow recovery lock ONLY when
+///   `has_strategy_order(open_account, open_symbol)` confirms this strategy
+///   owns an order/record on that leg, preventing hijacking of manual positions.
+struct AutoRecoveryCandidate<'a> {
+    account_a: &'a str,
+    symbol_a: &'a str,
+    flat_a: bool,
+    account_b: &'a str,
+    symbol_b: &'a str,
+    flat_b: bool,
+}
+
+fn should_recover_auto_candidate<F>(
+    claimed: &HashSet<(String, String)>,
+    cand: &AutoRecoveryCandidate<'_>,
+    has_strategy_order: F,
+) -> bool
+where
+    F: FnOnce(&str, &str) -> bool,
+{
+    let AutoRecoveryCandidate {
+        account_a,
+        symbol_a,
+        flat_a,
+        account_b,
+        symbol_b,
+        flat_b,
+    } = *cand;
+    if claimed.contains(&(account_a.to_string(), symbol_a.to_string()))
+        || claimed.contains(&(account_b.to_string(), symbol_b.to_string()))
+    {
+        return false;
+    }
+    if flat_a && flat_b {
+        return false;
+    }
+    if !flat_a && !flat_b {
+        return true;
+    }
+    let (open_account, open_symbol) = if !flat_a {
+        (account_a, symbol_a)
+    } else {
+        (account_b, symbol_b)
+    };
+    has_strategy_order(open_account, open_symbol)
+}
+
+fn strategy_owns_leg_order(
+    deps: &RunnerDeps,
+    inst_id: &str,
+    account_id: &str,
+    symbol: &str,
+    base_symbol: &str,
+) -> bool {
+    let origin_prefix = format!("strategy:{inst_id}");
+    if deps
+        .exec
+        .orders
+        .has_origin_for_account_symbol(&origin_prefix, account_id, symbol)
+    {
+        return true;
+    }
+    // Memoize cold SQLite ownership checks for 15s per (inst_id, account_id, symbol)
+    // so a flat Auto-mode strategy next to a manual position never hammers SQLite at 125 Hz.
+    type NegOwnCacheMap = HashMap<(String, String, String), (bool, std::time::Instant)>;
+    static NEG_OWN_CACHE: std::sync::OnceLock<std::sync::Mutex<NegOwnCacheMap>> =
+        std::sync::OnceLock::new();
+    const CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(15);
+    let key = (inst_id.to_string(), account_id.to_string(), symbol.to_string());
+    let cache = NEG_OWN_CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+    if let Some(&(owned, at)) = crate::core::util::lock_recover(cache).get(&key) {
+        if at.elapsed() < CACHE_TTL {
+            return owned;
+        }
+    }
+    let db_owned = deps.db.load_order_history(200).iter().any(|o| {
+        o.account_id == account_id
+            && o.symbol == symbol
+            && origin_matches_strategy(&o.origin, inst_id)
+    }) || deps
+        .db
+        .list_strategy_records(50)
+        .map(|recs| {
+            recs.iter().any(|r| {
+                r.strategy_id == inst_id && (r.symbol == symbol || r.symbol == base_symbol)
+            })
+        })
+        .unwrap_or(false);
+    let mut map = crate::core::util::lock_recover(cache);
+    if map.len() > 256 {
+        map.retain(|_, (_, at)| at.elapsed() < CACHE_TTL);
+    }
+    map.insert(key, (db_owned, std::time::Instant::now()));
+    db_owned
 }
 
 fn cached_auto_pool_hit(
@@ -39,6 +149,8 @@ fn cached_auto_pool_hit(
         .unwrap_or_else(|e| e.into_inner());
     cache.get(&inst.id).and_then(|e| {
         if now.saturating_sub(e.ts_ms) < AUTO_POOL_CACHE_TTL_MS
+            && e.exchange_a == inst.leg_a.exchange_id
+            && e.exchange_b == inst.leg_b.exchange_id
             && &e.extra_pair == extra_owned
             && e.auto_pool_size == eff_pool_size
             && e.max_price_diff_bps_bits == eff_max_diff_bits
@@ -83,6 +195,20 @@ fn sync_auto_spread_pool_and_sample(
             }
         };
         if ranked.is_empty() {
+            let owner = format!("strategy:{}", inst.id);
+            let keep = match extra_pair {
+                Some((sa, sb)) => {
+                    let ka = (inst.leg_a.exchange_id.clone(), sa.to_string());
+                    let kb = (inst.leg_b.exchange_id.clone(), sb.to_string());
+                    if ka == kb {
+                        vec![ka]
+                    } else {
+                        vec![ka, kb]
+                    }
+                }
+                None => Vec::new(),
+            };
+            deps.exec.streams.replace_wanted_for(&owner, keep);
             return Vec::new();
         }
         let ranked_by_base: HashMap<&str, _> = ranked
@@ -142,6 +268,8 @@ fn sync_auto_spread_pool_and_sample(
                 inst.id.clone(),
                 AutoPoolCacheEntry {
                     ts_ms: now,
+                    exchange_a: inst.leg_a.exchange_id.clone(),
+                    exchange_b: inst.leg_b.exchange_id.clone(),
                     extra_pair: extra_owned,
                     auto_pool_size: eff_pool_size,
                     max_price_diff_bps_bits: eff_max_diff_bits,
@@ -228,6 +356,30 @@ pub(crate) async fn prewarm_auto_rings_async(deps: &RunnerDeps, inst: &StrategyI
     .await;
 }
 
+/// Strictly read-only 1m premium sampling executed when a sibling strategy in
+/// the same AB pair holds the position lease. Never ranks the full catalog,
+/// never claims symbols, and never performs any exchange write.
+pub(super) fn sample_readonly_while_blocked(
+    deps: &RunnerDeps,
+    inst: &StrategyInstance,
+    now: i64,
+) {
+    if inst.leg_a.symbol.is_empty() || inst.leg_b.symbol.is_empty() {
+        return;
+    }
+    if let (Some(ba), Some(bb)) = (
+        find_book(&deps.exec, &inst.leg_a),
+        find_book(&deps.exec, &inst.leg_b),
+    ) {
+        if guard::book_is_fresh(&deps.exec, &inst.leg_a, &ba, now)
+            && guard::book_is_fresh(&deps.exec, &inst.leg_b, &bb, now)
+        {
+            let pk = premium::pair_key(&inst.leg_a, &inst.leg_b);
+            premium::sample_nonblocking(&deps.recorder, &deps.db, &pk, &ba, &bb, now);
+        }
+    }
+}
+
 pub(crate) fn resolve_auto(
     deps: &RunnerDeps,
     inst: &StrategyInstance,
@@ -242,7 +394,7 @@ pub(crate) fn resolve_auto(
             let mut missing = Vec::new();
             for leg in [&inst.leg_a, &inst.leg_b] {
                 let key = (leg.exchange_id.clone(), leg.symbol.clone());
-                if !deps.exec.streams.is_wanted(&key) {
+                if !deps.exec.streams.is_wanted_by(&owner, &key) {
                     missing.push(key);
                 }
             }
@@ -278,29 +430,47 @@ pub(crate) fn resolve_auto(
                 min_upper_bps,
                 min_lower_bps,
             );
-            let holding = match (
+            let live_pair = match (
                 live_of(&deps.exec, &inst.leg_a.account_id),
                 live_of(&deps.exec, &inst.leg_b.account_id),
             ) {
-                (Some(la), Some(lb)) => {
+                (Some(la), Some(lb)) => Some((la, lb)),
+                _ => None,
+            };
+            let holding = match &live_pair {
+                Some((la, lb)) => {
                     let step_a = spec_for(&deps.exec, &inst.leg_a)
                         .map(|s| s.step_size)
                         .unwrap_or(0.0);
                     let step_b = spec_for(&deps.exec, &inst.leg_b)
                         .map(|s| s.step_size)
                         .unwrap_or(0.0);
-                    !is_flat(net_qty(&la, &inst.leg_a.symbol), step_a)
-                        || !is_flat(net_qty(&lb, &inst.leg_b.symbol), step_b)
+                    !super::signal::is_flat_pos(net_qty(la, &inst.leg_a.symbol), step_a)
+                        || !super::signal::is_flat_pos(net_qty(lb, &inst.leg_b.symbol), step_b)
                 }
-                _ => false,
+                None => false,
             };
             if holding {
+                if !inst.record_only {
+                    deps.pair_leases.hydrate_if_vacant(
+                        &inst.leg_a.account_id,
+                        &inst.leg_b.account_id,
+                        &inst.id,
+                        &inst.kind,
+                        &inst.leg_a.symbol,
+                    );
+                }
                 let mut out = inst.clone();
+                if out.params.leverage_a <= 0.0 || out.params.leverage_b <= 0.0 {
+                    let auto_lev = runtime::auto_leverage_for_pair(deps, &out);
+                    out.params.leverage_a = auto_lev;
+                    out.params.leverage_b = auto_lev;
+                }
                 if let Some(prof) = prof_opt {
                     out.params.midline_bps = prof.midline_bps;
                     out.params.upper_bps = prof.upper_bps.max(min_upper_bps);
                     out.params.lower_bps = prof.lower_bps.max(min_lower_bps);
-                    out.params.close_only = prof.drifting || !prof.qualified;
+                    out.params.close_only |= prof.drifting || !prof.qualified;
                 } else if let Some((mid, _)) = premium::rolling_midline(&deps.db, &pk, 24, 30) {
                     out.params.midline_bps = mid;
                     out.params.upper_bps = out.params.upper_bps.max(min_upper_bps);
@@ -321,7 +491,33 @@ pub(crate) fn resolve_auto(
                 return Some(ResolvedSpreadAuto {
                     inst: out,
                     precomputed: None,
+                    lease: None,
                 });
+            }
+            if prof_opt.as_ref().is_none_or(|p| !p.qualified) {
+                if let Some((live_a, live_b)) = &live_pair {
+                    let origin = format!("strategy:{}", inst.id);
+                    if live_a.status == "connected"
+                        && live_b.status == "connected"
+                        && !live_a.degraded
+                        && !live_b.degraded
+                        && live_a.ts > 0
+                        && live_b.ts > 0
+                        && !guard::has_inflight_order(&deps.exec, &inst.id)
+                        && guard::fresh_unresolved(&deps.exec, &inst.id, now).is_none()
+                        && !deps.exec.orders.has_any_unresolved_for_origin(&origin)
+                    {
+                        crate::strategy::round_tracker::close_open_round_if_external_flat(
+                            deps,
+                            inst,
+                            live_a,
+                            live_b,
+                            "external_flat",
+                            now,
+                            "auto_pool",
+                        );
+                    }
+                }
             }
             let Some(prof) = prof_opt else {
                 let mins = premium::recent_minute_count(&deps.db, &pk, 24);
@@ -363,7 +559,35 @@ pub(crate) fn resolve_auto(
                 }
                 return None;
             }
+            let origin = format!("strategy:{}", inst.id);
+            let step_a = spec_for(&deps.exec, &inst.leg_a).map(|s| s.step_size).unwrap_or(0.0);
+            let step_b = spec_for(&deps.exec, &inst.leg_b).map(|s| s.step_size).unwrap_or(0.0);
+            let has_inflight = guard::has_inflight_order(&deps.exec, &inst.id);
+            let has_unresolved = guard::fresh_unresolved(&deps.exec, &inst.id, now).is_some()
+                || deps.exec.orders.has_any_unresolved_for_origin(&origin);
+            if let Some(proof) = crate::strategy::arbiter::verify_confirmed_flat(
+                crate::strategy::arbiter::FlatCheckInput {
+                    acc_a: &inst.leg_a.account_id,
+                    acc_b: &inst.leg_b.account_id,
+                    strategy_id: &inst.id,
+                    sym_a: &inst.leg_a.symbol,
+                    sym_b: &inst.leg_b.symbol,
+                    live_a: live_pair.as_ref().map(|(la, _)| la),
+                    live_b: live_pair.as_ref().map(|(_, lb)| lb),
+                    step_a,
+                    step_b,
+                    has_inflight_order: has_inflight,
+                    has_unresolved_for_origin: has_unresolved,
+                },
+            ) {
+                deps.pair_leases.release_if_confirmed_flat(proof);
+            }
             let mut out = inst.clone();
+            if out.params.leverage_a <= 0.0 || out.params.leverage_b <= 0.0 {
+                let auto_lev = runtime::auto_leverage_for_pair(deps, &out);
+                out.params.leverage_a = auto_lev;
+                out.params.leverage_b = auto_lev;
+            }
             out.params.midline_bps = prof.midline_bps;
             out.params.upper_bps = prof.upper_bps;
             out.params.lower_bps = prof.lower_bps;
@@ -379,11 +603,19 @@ pub(crate) fn resolve_auto(
             return Some(ResolvedSpreadAuto {
                 inst: out,
                 precomputed: None,
+                lease: None,
             });
         }
+        let mut out = inst.clone();
+        if out.params.leverage_a <= 0.0 || out.params.leverage_b <= 0.0 {
+            let auto_lev = runtime::auto_leverage_for_pair(deps, &out);
+            out.params.leverage_a = auto_lev;
+            out.params.leverage_b = auto_lev;
+        }
         return Some(ResolvedSpreadAuto {
-            inst: inst.clone(),
+            inst: out,
             precomputed: None,
+            lease: None,
         });
     }
     let fees_bps = inst.params.effective_fee_a() + inst.params.effective_fee_b();
@@ -416,8 +648,8 @@ pub(crate) fn resolve_auto(
         let step_b = spec_for(&deps.exec, &inst.leg_b)
             .map(|s| s.step_size)
             .unwrap_or(0.0);
-        let holding_a = !is_flat(net_qty(&live_a, &inst.leg_a.symbol), step_a);
-        let holding_b = !is_flat(net_qty(&live_b, &inst.leg_b.symbol), step_b);
+        let holding_a = !super::signal::is_flat_pos(net_qty(&live_a, &inst.leg_a.symbol), step_a);
+        let holding_b = !super::signal::is_flat_pos(net_qty(&live_b, &inst.leg_b.symbol), step_b);
         if holding_a || holding_b {
             let mut locked = inst.clone();
             let auto_lev = runtime::auto_leverage_for_pair(deps, &locked);
@@ -446,7 +678,7 @@ pub(crate) fn resolve_auto(
                 locked.params.midline_bps = prof.midline_bps;
                 locked.params.upper_bps = prof.upper_bps.max(min_upper_bps);
                 locked.params.lower_bps = prof.lower_bps.max(min_lower_bps);
-                locked.params.close_only = prof.drifting || !prof.qualified;
+                locked.params.close_only |= prof.drifting || !prof.qualified;
             } else if let Some((mid, _)) = premium::rolling_midline(&deps.db, &pk, 24, 30) {
                 locked.params.midline_bps = mid;
                 locked.params.upper_bps = locked.params.upper_bps.max(min_upper_bps);
@@ -496,12 +728,59 @@ pub(crate) fn resolve_auto(
             return Some(ResolvedSpreadAuto {
                 inst: locked,
                 precomputed: None,
+                lease: None,
             });
         }
-        // Confirmed flat on both healthy legs: release lock and clear any stale dust flags.
+        // Do NOT clear dust state, open_rounds, or active_symbol while an order is
+        // still in-flight or unresolved (age-unbounded) — keep the current symbol locked.
+        let origin = format!("strategy:{}", inst.id);
+        if guard::has_inflight_order(&deps.exec, &inst.id)
+            || guard::fresh_unresolved(&deps.exec, &inst.id, now).is_some()
+            || deps.exec.orders.has_any_unresolved_for_origin(&origin)
+        {
+            skip(deps, inst, "存在在途或未决订单，保持当前标的等待对账");
+            return None;
+        }
+        // Confirmed flat on both healthy legs with no inflight/unresolved orders:
+        // require a verified ConfirmedFlatProof before releasing lock or clearing active_symbol.
+        let Some(proof) = crate::strategy::arbiter::verify_confirmed_flat(
+            crate::strategy::arbiter::FlatCheckInput {
+                acc_a: &inst.leg_a.account_id,
+                acc_b: &inst.leg_b.account_id,
+                strategy_id: &inst.id,
+                sym_a: &inst.leg_a.symbol,
+                sym_b: &inst.leg_b.symbol,
+                live_a: Some(&live_a),
+                live_b: Some(&live_b),
+                step_a,
+                step_b,
+                has_inflight_order: false,
+                has_unresolved_for_origin: false,
+            },
+        ) else {
+            skip(deps, inst, "账户快照未确认健康空仓，保持当前标的与租约");
+            return None;
+        };
         crate::strategy::runtime::clear_dust_state(deps, &inst.id);
-        let _ = update_active_symbol(&deps.db, &inst.id, None, None, None);
+        deps.pair_leases.release_if_confirmed_flat(proof);
+        crate::strategy::round_tracker::close_open_round_if_external_flat(
+            deps,
+            inst,
+            &live_a,
+            &live_b,
+            "auto_flat_reconcile",
+            now,
+            "auto_pool",
+        );
+        let _ = update_active_symbol(
+            &deps.db,
+            &inst.id,
+            None,
+            Some(String::new()),
+            Some(String::new()),
+        );
         invalidate_strategy_cache(&deps.db);
+        return None;
     }
 
     let apply_candidate = |base: &StrategyInstance,
@@ -530,20 +809,41 @@ pub(crate) fn resolve_auto(
     // Guard against async `Unresolved` fills escaping the auto lock.
     // Only rank the full catalog when either account actually holds a non-zero
     // position so flat hot-path ticks stay O(1) via the 15s `auto_pool_cache`.
+    let claimed = runtime::claimed_account_symbols(deps, &inst.id);
     let live_a_opt = live_of(&deps.exec, &inst.leg_a.account_id);
     let live_b_opt = live_of(&deps.exec, &inst.leg_b.account_id);
     let mut ranked_for_pool: Option<Vec<crate::market::catalog::CommonSymbolRank>> = None;
+    let sibling_blocked = matches!(
+        deps.pair_leases.check_access(&inst.leg_a.account_id, &inst.leg_b.account_id, &inst.id),
+        crate::strategy::arbiter::PairAccess::BlockedBySibling(_)
+    );
+    let has_sibling_in_pair = runtime::pair_has_sibling_strategy(deps, inst);
+    if !sibling_blocked {
     if let (Some(live_a), Some(live_b)) = (&live_a_opt, &live_b_opt) {
         let has_any_pos = live_a.positions.iter().any(|p| p.qty.abs() > 0.0)
             || live_b.positions.iter().any(|p| p.qty.abs() > 0.0);
         if has_any_pos {
+            // Only inspect symbols actually present in live positions instead of running
+            // full catalog ranking at up to 125 Hz next to an unrelated manual position.
+            let mut held_bases = std::collections::HashSet::new();
+            for p in live_a.positions.iter().chain(&live_b.positions) {
+                if p.qty.abs() > 0.0 {
+                    let b = crate::core::symbol::normalize_base_symbol(&p.symbol);
+                    if !b.is_empty() {
+                        held_bases.insert(b);
+                    }
+                }
+            }
             let ranked = deps.exec.catalog.rank_common_symbols_with_max_diff(
                 &inst.leg_a.exchange_id,
                 &inst.leg_b.exchange_id,
                 &inst.kind,
                 inst.params.effective_max_price_diff_bps(),
             );
-            if let Some(existing) = ranked.iter().find(|cand| {
+            if let Some(existing) = ranked
+                .iter()
+                .filter(|cand| held_bases.contains(&cand.base_symbol))
+                .find(|cand| {
                 let step_a = deps
                     .exec
                     .catalog
@@ -556,8 +856,27 @@ pub(crate) fn resolve_auto(
                     .get_exact(&inst.leg_b.exchange_id, &cand.symbol_b)
                     .and_then(|i| i.step_size)
                     .unwrap_or(0.0);
-                !is_flat(net_qty(live_a, &cand.symbol_a), step_a)
-                    || !is_flat(net_qty(live_b, &cand.symbol_b), step_b)
+                let flat_a = super::signal::is_flat_pos(net_qty(live_a, &cand.symbol_a), step_a);
+                let flat_b = super::signal::is_flat_pos(net_qty(live_b, &cand.symbol_b), step_b);
+                let base_ok = should_recover_auto_candidate(
+                    &claimed,
+                    &AutoRecoveryCandidate {
+                        account_a: &inst.leg_a.account_id,
+                        symbol_a: &cand.symbol_a,
+                        flat_a,
+                        account_b: &inst.leg_b.account_id,
+                        symbol_b: &cand.symbol_b,
+                        flat_b,
+                    },
+                    |acc, sym| strategy_owns_leg_order(deps, &inst.id, acc, sym, &cand.base_symbol),
+                );
+                if has_sibling_in_pair {
+                    base_ok
+                        && (strategy_owns_leg_order(deps, &inst.id, &inst.leg_a.account_id, &cand.symbol_a, &cand.base_symbol)
+                            || strategy_owns_leg_order(deps, &inst.id, &inst.leg_b.account_id, &cand.symbol_b, &cand.base_symbol))
+                } else {
+                    base_ok
+                }
             }) {
                 let pk = format!(
                     "{}|{}|{}|{}",
@@ -572,7 +891,19 @@ pub(crate) fn resolve_auto(
                     inst.params.effective_auto_min_upper_bps(),
                     inst.params.effective_auto_min_lower_bps(),
                 );
-                let locked = apply_candidate(inst, existing, prof);
+                let close_only = prof.as_ref().is_none_or(|p| p.drifting || !p.qualified);
+                let mut locked = apply_candidate(inst, existing, prof);
+                locked.params.close_only |= close_only;
+                let lease = runtime::try_acquire_auto_lease(deps, &locked)?;
+                if !locked.record_only {
+                    deps.pair_leases.hydrate_if_vacant(
+                        &locked.leg_a.account_id,
+                        &locked.leg_b.account_id,
+                        &locked.id,
+                        &locked.kind,
+                        &existing.base_symbol,
+                    );
+                }
                 let _ = update_active_symbol(
                     &deps.db,
                     &inst.id,
@@ -590,13 +921,14 @@ pub(crate) fn resolve_auto(
                 return Some(ResolvedSpreadAuto {
                     inst: locked,
                     precomputed: None,
+                    lease: Some(lease),
                 });
             }
             ranked_for_pool = Some(ranked);
         }
     }
+    }
 
-    let claimed = runtime::claimed_account_symbols(deps, &inst.id);
     let pool = sync_auto_spread_pool_and_sample(
         deps,
         inst,
@@ -615,7 +947,7 @@ pub(crate) fn resolve_auto(
     // arming timers or waste CPU scanning the pool.
     {
         let mut guard = deps.spread_guard.lock().unwrap_or_else(|e| e.into_inner());
-        for leg in [&inst.leg_a, &inst.leg_b] {
+        for (leg, live_opt) in [(&inst.leg_a, &live_a_opt), (&inst.leg_b, &live_b_opt)] {
             if let Some(rem_ms) = guard.rate_limit_remaining_ms(&leg.exchange_id, now) {
                 let rem_s = (rem_ms as f64 / 1000.0).ceil() as i64;
                 skip(
@@ -625,7 +957,11 @@ pub(crate) fn resolve_auto(
                 );
                 return None;
             }
-            if let Some(rem_ms) = guard.margin_pause_remaining_ms(&leg.account_id, now) {
+            let margin_key = live_opt
+                .as_ref()
+                .map(crate::strategy::pool::effective_margin_key)
+                .unwrap_or_else(|| leg.account_id.clone());
+            if let Some(rem_ms) = guard.margin_pause_remaining_ms(&margin_key, now) {
                 let rem_s = (rem_ms as f64 / 1000.0).ceil() as i64;
                 skip(
                     deps,
@@ -754,13 +1090,13 @@ pub(crate) fn resolve_auto(
         {
             continue;
         }
-        if let Some(last_ts) = deps
+        if let Some((ts_a, ts_b)) = deps
             .spread_guard
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .last_send_book_ts(&inst.id, &item.pk)
         {
-            if ba.ts <= last_ts || bb.ts <= last_ts {
+            if ba.ts <= ts_a && bb.ts <= ts_b {
                 continue;
             }
         }
@@ -796,10 +1132,8 @@ pub(crate) fn resolve_auto(
             states.get(&skey).cloned().unwrap_or_default()
         };
         let Some(detail) = signal::evaluate_detailed(
-            &sa,
-            &sb,
-            &spec_a,
-            &spec_b,
+            signal::LegMarket { book: &sa, spec: &spec_a },
+            signal::LegMarket { book: &sb, spec: &spec_b },
             &candidate_inst.params,
             &mut st_probe,
             0.0,
@@ -814,15 +1148,11 @@ pub(crate) fn resolve_auto(
             let ib = &detail.intents[1];
             let margin_a = ia.quantity * ia.price / candidate_inst.params.leverage_a.max(1.0);
             let margin_b = ib.quantity * ib.price / candidate_inst.params.leverage_b.max(1.0);
-            if let Some(avail_a) = live_a.available_usd {
-                if margin_a > avail_a {
-                    continue;
-                }
-            }
-            if let Some(avail_b) = live_b.available_usd {
-                if margin_b > avail_b {
-                    continue;
-                }
+            if insufficient_margin_with_reservations(&deps.margin_res, live_a, margin_a, live_b, margin_b) {
+                st_probe.clear();
+                let mut states = deps.states.lock().unwrap_or_else(|e| e.into_inner());
+                states.insert(skey, st_probe);
+                continue;
             }
         }
         {
@@ -847,6 +1177,7 @@ pub(crate) fn resolve_auto(
         return Some(ResolvedSpreadAuto {
             inst: candidate_inst,
             precomputed: Some(detail.intents),
+            lease: None,
         });
     }
 
@@ -855,6 +1186,7 @@ pub(crate) fn resolve_auto(
         return Some(ResolvedSpreadAuto {
             inst: sel,
             precomputed: None,
+            lease: None,
         });
     }
 
@@ -907,7 +1239,7 @@ pub(crate) fn resolve_auto(
             mins_a.cmp(mins_b).then_with(|| idx_b.cmp(idx_a))
         })
         .map(|(_, sym, mins)| (sym, mins))
-        .unwrap_or((pool[0].base_symbol.as_str(), 0));
+        .unwrap_or_else(|| (pool.first().map(|c| c.base_symbol.as_str()).unwrap_or(""), 0));
     let _ = best_sym;
     let note = format!("预热 {best_mins}/30m");
     {
@@ -918,4 +1250,515 @@ pub(crate) fn resolve_auto(
     }
     skip(deps, inst, &note);
     None
+}
+
+/// Check whether a candidate pair's required margin exceeds available USD after
+/// subtracting active `MarginReservations` keyed by `effective_margin_key`.
+/// When both legs share a wallet key, combines `margin_a + margin_b` against
+/// `min(avail_a, avail_b) - reserved`.
+fn insufficient_margin_with_reservations(
+    margin_res: &crate::strategy::pool::MarginReservations,
+    live_a: &crate::core::types::AccountLive,
+    margin_a: f64,
+    live_b: &crate::core::types::AccountLive,
+    margin_b: f64,
+) -> bool {
+    if !margin_a.is_finite() || !margin_b.is_finite() || margin_a < 0.0 || margin_b < 0.0 {
+        return true;
+    }
+    if live_a.available_usd.is_some_and(|v| !v.is_finite())
+        || live_b.available_usd.is_some_and(|v| !v.is_finite())
+    {
+        return true;
+    }
+    let key_a = crate::strategy::pool::effective_margin_key(live_a);
+    let key_b = crate::strategy::pool::effective_margin_key(live_b);
+    if key_a == key_b {
+        let reserved = margin_res.reserved_for(&key_a);
+        match (live_a.available_usd, live_b.available_usd) {
+            (Some(avail_a), Some(avail_b)) => {
+                margin_a + margin_b > (avail_a.min(avail_b) - reserved).max(0.0) + 1e-9
+            }
+            (Some(avail_a), None) => margin_a + margin_b > (avail_a - reserved).max(0.0) + 1e-9,
+            (None, Some(avail_b)) => margin_a + margin_b > (avail_b - reserved).max(0.0) + 1e-9,
+            (None, None) => false,
+        }
+    } else {
+        let res_a = margin_res.reserved_for(&key_a);
+        let res_b = margin_res.reserved_for(&key_b);
+        let insuff_a = live_a
+            .available_usd
+            .is_some_and(|avail_a| margin_a > (avail_a - res_a).max(0.0) + 1e-9);
+        let insuff_b = live_b
+            .available_usd
+            .is_some_and(|avail_b| margin_b > (avail_b - res_b).max(0.0) + 1e-9);
+        insuff_a || insuff_b
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recovery_skips_symbol_claimed_by_other_strategy() {
+        let mut claimed_a = HashSet::new();
+        claimed_a.insert(("acc-a".to_string(), "BTC".to_string()));
+        assert!(!should_recover_auto_candidate(&claimed_a, &AutoRecoveryCandidate { account_a: "acc-a", symbol_a: "BTC", flat_a: false, account_b: "acc-b", symbol_b: "io:BTC", flat_b: false }, |_, _| true));
+
+        let mut claimed_b = HashSet::new();
+        claimed_b.insert(("acc-b".to_string(), "io:BTC".to_string()));
+        assert!(!should_recover_auto_candidate(&claimed_b, &AutoRecoveryCandidate { account_a: "acc-a", symbol_a: "BTC", flat_a: false, account_b: "acc-b", symbol_b: "io:BTC", flat_b: true }, |_, _| true));
+    }
+
+    #[test]
+    fn recovery_skips_manual_single_leg_position_without_strategy_order() {
+        let claimed = HashSet::new();
+        assert!(!should_recover_auto_candidate(&claimed, &AutoRecoveryCandidate { account_a: "acc-a", symbol_a: "BTC", flat_a: false, account_b: "acc-b", symbol_b: "io:BTC", flat_b: true }, |_, _| false));
+        assert!(!should_recover_auto_candidate(&claimed, &AutoRecoveryCandidate { account_a: "acc-a", symbol_a: "BTC", flat_a: true, account_b: "acc-b", symbol_b: "io:BTC", flat_b: false }, |_, _| false));
+        assert!(!origin_matches_strategy("manual", "strat-1"));
+        assert!(!origin_matches_strategy("strategy:strat-10", "strat-1"));
+    }
+
+    #[test]
+    fn recovery_allows_dual_leg_and_strategy_owned_single_leg_positions() {
+        let claimed = HashSet::new();
+        // Both legs flat -> nothing to recover.
+        assert!(!should_recover_auto_candidate(&claimed, &AutoRecoveryCandidate { account_a: "acc-a", symbol_a: "BTC", flat_a: true, account_b: "acc-b", symbol_b: "io:BTC", flat_b: true }, |_, _| true));
+        // Both legs non-flat -> recover without needing order lookup.
+        assert!(should_recover_auto_candidate(&claimed, &AutoRecoveryCandidate { account_a: "acc-a", symbol_a: "BTC", flat_a: false, account_b: "acc-b", symbol_b: "io:BTC", flat_b: false }, |_, _| false));
+        // Single-leg non-flat on leg A owned by strategy -> recover.
+        assert!(should_recover_auto_candidate(&claimed, &AutoRecoveryCandidate { account_a: "acc-a", symbol_a: "BTC", flat_a: false, account_b: "acc-b", symbol_b: "io:BTC", flat_b: true }, |acc, sym| acc == "acc-a" && sym == "BTC"));
+        // Single-leg non-flat on leg B owned by strategy -> recover.
+        assert!(should_recover_auto_candidate(&claimed, &AutoRecoveryCandidate { account_a: "acc-a", symbol_a: "BTC", flat_a: true, account_b: "acc-b", symbol_b: "io:BTC", flat_b: false }, |acc, sym| acc == "acc-b" && sym == "io:BTC"));
+        assert!(origin_matches_strategy("strategy:strat-1", "strat-1"));
+        assert!(origin_matches_strategy("strategy:strat-1:rescue", "strat-1"));
+    }
+
+    #[test]
+    fn cached_auto_pool_hit_misses_when_exchanges_change() {
+        let now = crate::core::util::now_ms();
+        let env = crate::strategy::testkit::pair_env(now, crate::strategy::testkit::input());
+        let deps = RunnerDeps::new(
+            env.exec.clone(),
+            std::sync::Arc::clone(&env.db),
+            Default::default(),
+        );
+        let mut inst = env.instance.clone();
+        inst.leg_a.exchange_id = "hyperliquid".into();
+        inst.leg_b.exchange_id = "entropy".into();
+        let rank = crate::market::catalog::CommonSymbolRank {
+            base_symbol: "BTC".into(),
+            symbol_a: "BTC".into(),
+            symbol_b: "io:BTC".into(),
+            spread_bps: 10.0,
+            max_leverage_a: Some(20),
+            max_leverage_b: Some(20),
+            max_leverage: Some(20),
+            price_a: Some(90_000.0),
+            price_b: Some(90_000.0),
+            volume_24h_usd: 1_000_000.0,
+        };
+        deps.auto_pool_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(
+                inst.id.clone(),
+                AutoPoolCacheEntry {
+                    ts_ms: now,
+                    exchange_a: "hyperliquid".into(),
+                    exchange_b: "entropy".into(),
+                    extra_pair: None,
+                    auto_pool_size: inst.params.effective_auto_pool_size(),
+                    max_price_diff_bps_bits: inst.params.effective_max_price_diff_bps().to_bits(),
+                    top5: vec![rank],
+                },
+            );
+        assert!(cached_auto_pool_hit(&deps, &inst, &None, now + 1_000).is_some());
+        inst.leg_b.exchange_id = "lighter".into();
+        assert!(cached_auto_pool_hit(&deps, &inst, &None, now + 1_000).is_none());
+    }
+
+    #[test]
+    fn sub_step_dust_between_half_and_full_step_unlocks_instead_of_holding() {
+        let now = crate::core::util::now_ms();
+        let mut inp = crate::strategy::testkit::input();
+        inp.mode = "auto".to_string();
+        // `pair_env` seeds both instruments with `step_size = 0.001`.
+        let env = crate::strategy::testkit::pair_env(now, inp);
+        // Lock active_symbol = Some("BTC") in DB and reload instance so leg symbols match DB.
+        let mut inst = env.instance.clone();
+        inst.active_symbol = Some("BTC".to_string());
+        inst.leg_a.symbol = "BTC".to_string();
+        inst.leg_b.symbol = "io:BTC".to_string();
+        update_active_symbol(
+            &env.db,
+            &inst.id,
+            Some("BTC".to_string()),
+            Some("BTC".to_string()),
+            Some("io:BTC".to_string()),
+        )
+        .unwrap();
+
+        // Place sub-1-step dust (0.0007 in [0.5*step, 1.0*step) = [0.0005, 0.001)) on both legs:
+        // old `is_flat` (0.5*step) would falsely lock `holding`; unified `is_flat_pos` (1.0*step)
+        // must treat it as flat and release the `active_symbol` lock cleanly.
+        let dust_pos = |sym: &str, side: &str| crate::core::types::LivePosition {
+            symbol: sym.to_string(),
+            side: side.to_string(),
+            qty: 0.0007,
+            entry_price: 90_000.0,
+            mark_price: 90_000.0,
+            unrealized_pnl: 0.0,
+            liquidation_price: None,
+            margin_used: None,
+            is_isolated: None,
+            leverage: None,
+            cum_funding_usd: None,
+        };
+        {
+            let map = env.exec.sync.live_map();
+            let mut m = map.write().unwrap_or_else(|e| e.into_inner());
+            m.insert(
+                "acc-a".to_string(),
+                crate::strategy::testkit::live_account(
+                    "acc-a",
+                    "hyperliquid",
+                    vec![dust_pos("BTC", "long")],
+                    now,
+                ),
+            );
+            m.insert(
+                "acc-b".to_string(),
+                crate::strategy::testkit::live_account(
+                    "acc-b",
+                    "entropy",
+                    vec![dust_pos("io:BTC", "short")],
+                    now,
+                ),
+            );
+        }
+
+        let deps = RunnerDeps::new(
+            env.exec.clone(),
+            std::sync::Arc::clone(&env.db),
+            Default::default(),
+        );
+        let _ = resolve_auto(&deps, &inst, now);
+
+        let phase = deps
+            .stats
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&inst.id)
+            .and_then(|s| s.status_phase.clone());
+        assert_ne!(
+            phase.as_deref(),
+            Some("holding"),
+            "[0.5*step, 1.0*step) dust must not lock holding phase"
+        );
+        let reloaded = crate::strategy::load_strategies(&env.db)
+            .expect("reload strategies")
+            .into_iter()
+            .find(|s| s.id == inst.id)
+            .expect("instance exists");
+        assert!(
+            reloaded.active_symbol.is_none(),
+            "[0.5*step, 1.0*step) dust must unlock active_symbol in DB"
+        );
+    }
+
+    #[test]
+    fn manual_mode_pins_strategy_owner_even_when_page_data_pins_same_key() {
+        let now = crate::core::util::now_ms();
+        let mut inp = crate::strategy::testkit::input();
+        inp.mode = "manual".to_string();
+        let env = crate::strategy::testkit::pair_env(now, inp);
+        let inst = env.instance.clone();
+        let key_a = (inst.leg_a.exchange_id.clone(), inst.leg_a.symbol.clone());
+        let key_b = (inst.leg_b.exchange_id.clone(), inst.leg_b.symbol.clone());
+        env.exec
+            .streams
+            .ensure_wanted_for("page:data", vec![key_a.clone(), key_b.clone()]);
+        let owner = format!("strategy:{}", inst.id);
+        assert!(!env.exec.streams.is_wanted_by(&owner, &key_a));
+        assert!(!env.exec.streams.is_wanted_by(&owner, &key_b));
+
+        let deps = RunnerDeps::new(
+            env.exec.clone(),
+            std::sync::Arc::clone(&env.db),
+            Default::default(),
+        );
+        let _ = resolve_auto(&deps, &inst, now);
+
+        assert!(
+            env.exec.streams.is_wanted_by(&owner, &key_a),
+            "manual mode must hold its own strategy owner pin on leg A"
+        );
+        assert!(
+            env.exec.streams.is_wanted_by(&owner, &key_b),
+            "manual mode must hold its own strategy owner pin on leg B"
+        );
+    }
+
+    #[test]
+    fn flat_unlock_clears_stale_open_rounds() {
+        let now = crate::core::util::now_ms();
+        let mut inp = crate::strategy::testkit::input();
+        inp.mode = "auto".to_string();
+        let env = crate::strategy::testkit::pair_env(now, inp);
+        let mut inst = env.instance.clone();
+        inst.active_symbol = Some("BTC".to_string());
+        inst.leg_a.symbol = "BTC".to_string();
+        inst.leg_b.symbol = "io:BTC".to_string();
+        update_active_symbol(
+            &env.db,
+            &inst.id,
+            Some("BTC".to_string()),
+            Some("BTC".to_string()),
+            Some("io:BTC".to_string()),
+        )
+        .expect("lock active symbol");
+
+        let deps = RunnerDeps::new(
+            env.exec.clone(),
+            std::sync::Arc::clone(&env.db),
+            Default::default(),
+        );
+        crate::strategy::round_tracker::mutate_and_persist_open_rounds(
+            &deps.db,
+            &deps.open_rounds,
+            |rounds| {
+                rounds.insert(
+                    inst.id.clone(),
+                    crate::strategy::round_tracker::OpenRound {
+                        opened_at: now - 60_000,
+                        symbol: "BTC".to_string(),
+                        exchange_a: inst.leg_a.exchange_id.clone(),
+                        exchange_b: inst.leg_b.exchange_id.clone(),
+                        entry_px_a: 90_000.0,
+                        entry_px_b: 90_010.0,
+                        qty: 0.01,
+                        side_a: "sell".to_string(),
+                        notional_usd: 900.0,
+                        entry_fee_usd: 0.5,
+                        partial_closed: false,
+                        qty_a: None,
+                        qty_b: None,
+                        closed_tranche_notional_usd: 0.0,
+                        closed_tranche_fee_usd: 0.0,
+                        closed_tranche_pnl_usd: 0.0,
+                    },
+                );
+            },
+        );
+        let _ = resolve_auto(&deps, &inst, now);
+
+        assert!(
+            !deps
+                .open_rounds
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains_key(&inst.id),
+            "flat unlock must remove stale open_rounds from memory"
+        );
+        assert!(
+            !crate::strategy::round_tracker::load_open_rounds(&env.db).contains_key(&inst.id),
+            "flat unlock must persist stale open_rounds removal to DB"
+        );
+    }
+
+    #[test]
+    fn empty_ranked_preserves_extra_pair_ws_pins() {
+        let now = crate::core::util::now_ms();
+        let mut inp = crate::strategy::testkit::input();
+        inp.mode = "auto".to_string();
+        let env = crate::strategy::testkit::pair_env(now, inp);
+        let inst = env.instance.clone();
+        let owner = format!("strategy:{}", inst.id);
+        let key_a = (inst.leg_a.exchange_id.clone(), "BTC".to_string());
+        let key_b = (inst.leg_b.exchange_id.clone(), "io:BTC".to_string());
+        let stale_key = (inst.leg_a.exchange_id.clone(), "ETH".to_string());
+        env.exec.streams.replace_wanted_for(
+            &owner,
+            vec![key_a.clone(), key_b.clone(), stale_key.clone()],
+        );
+
+        let deps = RunnerDeps::new(
+            env.exec.clone(),
+            std::sync::Arc::clone(&env.db),
+            Default::default(),
+        );
+        let res = sync_auto_spread_pool_and_sample(
+            &deps,
+            &inst,
+            Some(&[]),
+            Some(("BTC", "io:BTC")),
+            now,
+        );
+        assert!(res.is_empty());
+        assert!(
+            env.exec.streams.is_wanted_by(&owner, &key_a),
+            "empty ranked with extra_pair must preserve leg A WS pin"
+        );
+        assert!(
+            env.exec.streams.is_wanted_by(&owner, &key_b),
+            "empty ranked with extra_pair must preserve leg B WS pin"
+        );
+        assert!(
+            !env.exec.streams.is_wanted_by(&owner, &stale_key),
+            "empty ranked with extra_pair must drop non-holding stale pins"
+        );
+
+        let res_none = sync_auto_spread_pool_and_sample(&deps, &inst, Some(&[]), None, now);
+        assert!(res_none.is_empty());
+        assert!(!env.exec.streams.is_wanted_by(&owner, &key_a));
+        assert!(!env.exec.streams.is_wanted_by(&owner, &key_b));
+    }
+
+    #[test]
+    fn recovery_acquires_lease_before_persisting_active_symbol() {
+        let now = crate::core::util::now_ms();
+        let mut inp = crate::strategy::testkit::input();
+        inp.mode = "auto".to_string();
+        let env = crate::strategy::testkit::pair_env(now, inp);
+        let mut inst = env.instance.clone();
+        inst.active_symbol = None;
+        update_active_symbol(
+            &env.db,
+            &inst.id,
+            None,
+            Some(String::new()),
+            Some(String::new()),
+        )
+        .expect("ensure unlocked in DB");
+
+        let open_pos = |sym: &str, side: &str| crate::core::types::LivePosition {
+            symbol: sym.to_string(),
+            side: side.to_string(),
+            qty: 0.05,
+            entry_price: 90_000.0,
+            mark_price: 90_000.0,
+            unrealized_pnl: 0.0,
+            liquidation_price: None,
+            margin_used: None,
+            is_isolated: None,
+            leverage: None,
+            cum_funding_usd: None,
+        };
+        {
+            let map = env.exec.sync.live_map();
+            let mut m = map.write().unwrap_or_else(|e| e.into_inner());
+            m.insert(
+                "acc-a".to_string(),
+                crate::strategy::testkit::live_account(
+                    "acc-a",
+                    "hyperliquid",
+                    vec![open_pos("BTC", "long")],
+                    now,
+                ),
+            );
+            m.insert(
+                "acc-b".to_string(),
+                crate::strategy::testkit::live_account(
+                    "acc-b",
+                    "entropy",
+                    vec![open_pos("io:BTC", "short")],
+                    now,
+                ),
+            );
+        }
+
+        let deps = RunnerDeps::new(
+            env.exec.clone(),
+            std::sync::Arc::clone(&env.db),
+            Default::default(),
+        );
+
+        // 1) With a competing lease already held on the same (account, symbol) pair,
+        //    resolve_auto must NOT persist active_symbol in SQLite and must return None.
+        let mut rival = inst.clone();
+        rival.id = "rival-inst".to_string();
+        rival.leg_a.symbol = "BTC".to_string();
+        rival.leg_b.symbol = "io:BTC".to_string();
+        let rival_lease = runtime::try_acquire_auto_lease(&deps, &rival)
+            .expect("rival should acquire initial lease");
+        assert!(resolve_auto(&deps, &inst, now).is_none());
+        let saved_while_contested = crate::strategy::load_strategies(&env.db)
+            .expect("load strategies")
+            .into_iter()
+            .find(|s| s.id == inst.id)
+            .expect("strategy exists");
+        assert_eq!(
+            saved_while_contested.active_symbol, None,
+            "lease loser must never persist active_symbol to DB"
+        );
+
+        // 2) Once the competing lease is released, resolve_auto acquires the lease
+        //    before persisting active_symbol, hands it back in ResolvedSpreadAuto::lease,
+        //    and blocks rival from re-acquiring while the guard is alive.
+        drop(rival_lease);
+        let resolved = resolve_auto(&deps, &inst, now).expect("recovery must succeed once free");
+        assert_eq!(resolved.inst.active_symbol.as_deref(), Some("BTC"));
+        assert!(
+            resolved.lease.is_some(),
+            "recovery must return the acquired AutoLeaseGuard for the tick"
+        );
+        assert!(
+            runtime::try_acquire_auto_lease(&deps, &rival).is_none(),
+            "held recovery lease must exclude rival instances on the same pair"
+        );
+        let saved_after_win = crate::strategy::load_strategies(&env.db)
+            .expect("load strategies")
+            .into_iter()
+            .find(|s| s.id == inst.id)
+            .expect("strategy exists");
+        assert_eq!(saved_after_win.active_symbol.as_deref(), Some("BTC"));
+        drop(resolved);
+    }
+
+    #[test]
+    fn insufficient_margin_with_reservations_combines_shared_wallet_and_subtracts_reserved() {
+        let pool = std::sync::Arc::new(crate::strategy::pool::MarginReservations::default());
+        let make_live = |account_id: &str, wallet_key: Option<&str>, avail: f64| {
+            crate::core::types::AccountLive {
+                account_id: account_id.to_string(),
+                adapter_id: "hyperliquid".to_string(),
+                wallet_key: wallet_key.map(|s| s.to_string()),
+                status: "connected".to_string(),
+                latency_ms: None,
+                equity_usd: 1_000.0,
+                available_usd: Some(avail),
+                pnl_usd: Some(0.0),
+                currency: "USDC".to_string(),
+                positions: Vec::new(),
+                error: None,
+                source: "ws".to_string(),
+                degraded: false,
+                ts: 1_000,
+            }
+        };
+
+        // Shared wallet: avail_min = 100, reserved = 60 -> eff = 40.
+        // 25 + 20 = 45 > 40 => insufficient; 20 + 20 = 40 <= 40 => sufficient.
+        let hl = make_live("hl-1", Some("0xshared"), 100.0);
+        let entropy = make_live("entropy-1", Some("0xshared"), 120.0);
+        let g = pool
+            .try_reserve_pair("0xshared", 60.0, 100.0, "other", 0.0, 100.0)
+            .expect("reserve 60 on shared wallet");
+        assert!(insufficient_margin_with_reservations(&pool, &hl, 25.0, &entropy, 20.0));
+        assert!(!insufficient_margin_with_reservations(&pool, &hl, 20.0, &entropy, 20.0));
+
+        // Distinct accounts: leg A has 100 - 60 = 40, leg B has 50 - 0 = 50.
+        let lighter = make_live("lighter-1", Some("0xlighter"), 50.0);
+        assert!(insufficient_margin_with_reservations(&pool, &hl, 41.0, &lighter, 10.0));
+        assert!(!insufficient_margin_with_reservations(&pool, &hl, 40.0, &lighter, 50.0));
+        // Non-finite or negative margins / non-finite availability must fail closed (insufficient).
+        assert!(insufficient_margin_with_reservations(&pool, &hl, f64::NAN, &lighter, 10.0));
+        assert!(insufficient_margin_with_reservations(&pool, &hl, -1.0, &lighter, 10.0));
+        assert!(insufficient_margin_with_reservations(&pool, &hl, f64::INFINITY, &lighter, 10.0));
+        let nan_live = make_live("nan-1", Some("0xnan"), f64::NAN);
+        assert!(insufficient_margin_with_reservations(&pool, &nan_live, 10.0, &lighter, 10.0));
+        drop(g);
+    }
 }

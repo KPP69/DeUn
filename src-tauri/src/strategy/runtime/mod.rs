@@ -12,36 +12,224 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::Duration;
 
-use futures_util::future::join_all;
 
-use crate::core::precision::is_flat;
-use crate::core::types::{OrderInfo, ShutdownBarrier};
+use crate::core::types::ShutdownBarrier;
 use crate::core::util::now_ms;
 use crate::data_engine::{DataEngine, StrategyRecord};
 use crate::execution::{self, ExecDeps};
 
-use super::guard::{live_of, net_qty, spec_for};
+use super::guard::{live_of, spec_for};
 use super::rescue;
 use super::spread::premium::RecorderState;
 use super::spread::SpreadState;
 use super::{
-    load_strategies, set_strategy_enabled, update_active_symbol, LegRef, StrategyInstance,
+    load_strategies, set_strategy_enabled, update_active_symbol, StrategyInstance,
     StrategyStatsMap,
 };
 
 /// Warm-up: an exchange with no successful runner request inside
 /// this window gets one light read before any order is placed.
-const WARMUP_IDLE_MS: i64 = 60_000;
 const ROUND_MS: u64 = 200;
 
-/// Per-DB in-memory strategy list cache (B5): avoids SQLite reads on the
-/// event-driven hot path while keeping parallel test DBs isolated by `db_path`.
-static STRATEGY_CACHE: OnceLock<RwLock<HashMap<PathBuf, Vec<StrategyInstance>>>> = OnceLock::new();
+/// Rotation actor tick interval (1s, woken early on config change / shutdown).
+const ROTATION_TICK_MS: u64 = 1000;
+
+type StrategyCacheMap = HashMap<PathBuf, (u64, Option<Vec<StrategyInstance>>)>;
+
+/// Per-DB in-memory strategy list cache (B5) with monotonic generation guard:
+/// avoids SQLite reads on the event-driven hot path while preventing stale DB
+/// reads from poisoning the cache after a concurrent invalidation.
+static STRATEGY_CACHE: OnceLock<RwLock<StrategyCacheMap>> = OnceLock::new();
 static STRATEGY_CFG_NOTIFY: OnceLock<Arc<tokio::sync::Notify>> = OnceLock::new();
 static STRATEGY_ROUND_LOCKS: OnceLock<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> =
     OnceLock::new();
+struct StrategyControlEntry {
+    cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
+    epoch: u64,
+    cancel_waiters: usize,
+}
 
-fn strategy_cache() -> &'static RwLock<HashMap<PathBuf, Vec<StrategyInstance>>> {
+static STRATEGY_CONTROL_STATE: OnceLock<Mutex<HashMap<String, StrategyControlEntry>>> =
+    OnceLock::new();
+static STRATEGY_CONTROL_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+static GLOBAL_CONTROL_EPOCH: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(1);
+
+fn strategy_control_state() -> &'static Mutex<HashMap<String, StrategyControlEntry>> {
+    STRATEGY_CONTROL_STATE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Process-level sync mutex serializing strategy enable/disable/delete/save
+/// DB writes together with their atomic `(control_epoch, cancel_flag)` updates.
+/// MUST NOT be held across `.await`.
+pub fn strategy_control_lock() -> std::sync::MutexGuard<'static, ()> {
+    crate::core::util::lock_recover(STRATEGY_CONTROL_LOCK.get_or_init(|| Mutex::new(())))
+}
+
+fn with_control_entry<R>(
+    strategy_id: &str,
+    f: impl FnOnce(&mut StrategyControlEntry) -> R,
+) -> R {
+    let mut map = crate::core::util::lock_recover(strategy_control_state());
+    let entry = map.entry(strategy_id.to_string()).or_insert(StrategyControlEntry {
+        cancel: None,
+        epoch: 0,
+        cancel_waiters: 0,
+    });
+    f(entry)
+}
+
+#[inline]
+fn next_control_epoch() -> u64 {
+    GLOBAL_CONTROL_EPOCH.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1
+}
+
+/// Advance the per-strategy control mutation epoch (called on enable/disable/save/fault-stop).
+pub fn bump_strategy_control_epoch(strategy_id: &str) -> u64 {
+    let next = next_control_epoch();
+    with_control_entry(strategy_id, |entry| {
+        entry.epoch = next;
+        next
+    })
+}
+
+/// Atomically advance the per-strategy control epoch AND set `cancel_flag = true`.
+pub fn bump_epoch_and_signal_cancel(strategy_id: &str) -> u64 {
+    let next = next_control_epoch();
+    with_control_entry(strategy_id, |entry| {
+        entry.epoch = next;
+        let flag = entry
+            .cancel
+            .get_or_insert_with(|| Arc::new(std::sync::atomic::AtomicBool::new(false)));
+        flag.store(true, std::sync::atomic::Ordering::Release);
+        next
+    })
+}
+
+/// Atomically advance the per-strategy control epoch AND clear `cancel_flag = false`
+/// when no active cancel waiter holds a reference.
+pub fn bump_epoch_and_clear_cancel(strategy_id: &str) -> u64 {
+    let next = next_control_epoch();
+    with_control_entry(strategy_id, |entry| {
+        entry.epoch = next;
+        if entry.cancel_waiters == 0 {
+            if let Some(flag) = &entry.cancel {
+                flag.store(false, std::sync::atomic::Ordering::Release);
+            }
+        }
+        next
+    })
+}
+
+/// Current control mutation epoch for `strategy_id` (0 if never bumped).
+pub fn strategy_control_epoch(strategy_id: &str) -> u64 {
+    crate::core::util::lock_recover(strategy_control_state())
+        .get(strategy_id)
+        .map(|e| e.epoch)
+        .unwrap_or(0)
+}
+
+/// Clean up the control mutation epoch entry after a strategy is deleted.
+pub fn clear_strategy_control_epoch(strategy_id: &str) {
+    let mut map = crate::core::util::lock_recover(strategy_control_state());
+    if let Some(entry) = map.get_mut(strategy_id) {
+        entry.epoch = 0;
+        if entry.cancel.is_none() && entry.cancel_waiters == 0 {
+            map.remove(strategy_id);
+        }
+    }
+}
+
+/// Get or create the cooperative cancellation flag for a strategy instance.
+pub fn get_or_create_cancel_flag(strategy_id: &str) -> Arc<std::sync::atomic::AtomicBool> {
+    with_control_entry(strategy_id, |entry| {
+        entry
+            .cancel
+            .get_or_insert_with(|| Arc::new(std::sync::atomic::AtomicBool::new(false)))
+            .clone()
+    })
+}
+
+/// Signal a strategy's cooperative cancellation flag so in-flight Maker polls abort promptly.
+/// Does NOT increment `cancel_waiters`; callers holding a temporary cancel guard must pair
+/// `signal_strategy_cancel_with_epoch` with `release_strategy_cancel_waiter`.
+pub fn signal_strategy_cancel(strategy_id: &str) {
+    with_control_entry(strategy_id, |entry| {
+        let flag = entry
+            .cancel
+            .get_or_insert_with(|| Arc::new(std::sync::atomic::AtomicBool::new(false)));
+        flag.store(true, std::sync::atomic::Ordering::Release);
+    });
+}
+
+/// Atomically increment `cancel_waiters`, signal `cancel_flag = true`, AND return
+/// the current control epoch under the same lock. Must be paired with
+/// `release_strategy_cancel_waiter`.
+pub fn signal_strategy_cancel_with_epoch(strategy_id: &str) -> u64 {
+    with_control_entry(strategy_id, |entry| {
+        entry.cancel_waiters = entry.cancel_waiters.saturating_add(1);
+        let flag = entry
+            .cancel
+            .get_or_insert_with(|| Arc::new(std::sync::atomic::AtomicBool::new(false)));
+        flag.store(true, std::sync::atomic::Ordering::Release);
+        entry.epoch
+    })
+}
+
+/// Release one reference-counted cancel waiter acquired via `signal_strategy_cancel_with_epoch`.
+///
+/// Always decrements `cancel_waiters` (saturating at 0). Clears `cancel_flag = false`
+/// ONLY when `allow_clear` (caller verified DB `enabled == true` under
+/// `strategy_control_lock()`) AND `cancel_waiters == 0`. Returns `true` when the
+/// cancel flag was cleared.
+///
+/// Intentionally does not reject when `entry.epoch` advanced concurrently: if a
+/// `disable -> enable` occurred while this waiter was active, `enable` deferred
+/// clearing `cancel_flag` while `cancel_waiters > 0`, so the last waiter seeing
+/// DB `enabled == true` under `strategy_control_lock()` must clear it to avoid
+/// leaving the strategy permanently canceled.
+pub fn release_strategy_cancel_waiter(strategy_id: &str, allow_clear: bool) -> bool {
+    let mut map = crate::core::util::lock_recover(strategy_control_state());
+    let Some(entry) = map.get_mut(strategy_id) else {
+        return false;
+    };
+    entry.cancel_waiters = entry.cancel_waiters.saturating_sub(1);
+    let mut cleared = false;
+    if allow_clear && entry.cancel_waiters == 0 {
+        if let Some(flag) = &entry.cancel {
+            flag.store(false, std::sync::atomic::Ordering::Release);
+        }
+        cleared = true;
+    }
+    if entry.epoch == 0 && entry.cancel.is_none() && entry.cancel_waiters == 0 {
+        map.remove(strategy_id);
+    }
+    cleared
+}
+
+/// Clear a strategy's cooperative cancellation flag (called on enable or delete cleanup).
+pub fn clear_strategy_cancel(strategy_id: &str) {
+    let map = crate::core::util::lock_recover(strategy_control_state());
+    if let Some(flag) = map.get(strategy_id).and_then(|e| e.cancel.as_ref()) {
+        flag.store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
+/// Atomically clear `cancel_flag = false` ONLY if the current control epoch matches
+/// `expected_epoch`. Returns `true` when the epoch matched (whether or not a flag existed).
+pub fn clear_strategy_cancel_if_epoch(strategy_id: &str, expected_epoch: u64) -> bool {
+    let map = crate::core::util::lock_recover(strategy_control_state());
+    let cur_epoch = map.get(strategy_id).map(|e| e.epoch).unwrap_or(0);
+    if cur_epoch != expected_epoch {
+        return false;
+    }
+    if let Some(flag) = map.get(strategy_id).and_then(|e| e.cancel.as_ref()) {
+        flag.store(false, std::sync::atomic::Ordering::Release);
+    }
+    true
+}
+
+fn strategy_cache() -> &'static RwLock<StrategyCacheMap> {
     STRATEGY_CACHE.get_or_init(|| RwLock::new(HashMap::new()))
 }
 
@@ -67,13 +255,155 @@ pub fn strategy_round_lock(strategy_id: &str) -> Arc<tokio::sync::Mutex<()>> {
         .clone()
 }
 
-/// Remove the per-strategy round lock entry when a strategy is deleted.
-pub fn remove_strategy_round_lock(strategy_id: &str) {
-    if let Some(locks) = STRATEGY_ROUND_LOCKS.get() {
-        if let Ok(mut map) = locks.lock() {
-            map.remove(strategy_id);
+/// Explicit outcome of waiting on a strategy's per-instance round lock.
+pub enum RoundLockOutcome {
+    Acquired(tokio::sync::OwnedMutexGuard<()>),
+    TimedOut,
+    ShuttingDown,
+}
+
+impl RoundLockOutcome {
+    pub fn into_guard(self) -> Option<tokio::sync::OwnedMutexGuard<()>> {
+        match self {
+            Self::Acquired(g) => Some(g),
+            Self::TimedOut | Self::ShuttingDown => None,
         }
     }
+}
+
+/// Acquire the per-strategy round lock with a bounded timeout and optional
+/// `ShutdownBarrier` abort so callers never hang behind a stuck round during
+/// graceful shutdown.
+pub async fn acquire_strategy_round_lock_with_barrier(
+    strategy_id: &str,
+    bus: &crate::bus::EventBus,
+    action: &str,
+    timeout: std::time::Duration,
+    barrier: Option<&crate::core::types::ShutdownBarrier>,
+) -> RoundLockOutcome {
+    if barrier.is_some_and(|b| b.is_stopping()) {
+        bus.log(
+            "warn",
+            "策略",
+            format!("[{action}] 策略 {strategy_id} 正在停机退出，拒绝等待在途轮次锁"),
+        );
+        return RoundLockOutcome::ShuttingDown;
+    }
+    let lock = strategy_round_lock(strategy_id);
+    if let Some(b) = barrier {
+        tokio::select! {
+            biased;
+            _ = b.wait_stopping() => {
+                bus.log(
+                    "warn",
+                    "策略",
+                    format!("[{action}] 策略 {strategy_id} 收到停机信号，中止等待在途轮次锁"),
+                );
+                RoundLockOutcome::ShuttingDown
+            }
+            res = tokio::time::timeout(timeout, lock.lock_owned()) => match res {
+                Ok(guard) => RoundLockOutcome::Acquired(guard),
+                Err(_) => {
+                    bus.log(
+                        "warn",
+                        "策略",
+                        format!(
+                            "[{action}] 策略 {strategy_id} 等待在途轮次锁超时（{}s），已中止后续操作",
+                            timeout.as_secs()
+                        ),
+                    );
+                    RoundLockOutcome::TimedOut
+                }
+            },
+        }
+    } else {
+        match tokio::time::timeout(timeout, lock.lock_owned()).await {
+            Ok(guard) => RoundLockOutcome::Acquired(guard),
+            Err(_) => {
+                bus.log(
+                    "warn",
+                    "策略",
+                    format!(
+                        "[{action}] 策略 {strategy_id} 等待在途轮次锁超时（{}s），已中止后续操作",
+                        timeout.as_secs()
+                    ),
+                );
+                RoundLockOutcome::TimedOut
+            }
+        }
+    }
+}
+
+/// Acquire the per-strategy round lock with a bounded timeout so callers
+/// hold the `OwnedMutexGuard` across their entire critical section. Logs a
+/// warning on `bus` if the timeout elapses instead of silently dropping the lock.
+pub async fn acquire_strategy_round_lock(
+    strategy_id: &str,
+    bus: &crate::bus::EventBus,
+    action: &str,
+    timeout: std::time::Duration,
+) -> Option<tokio::sync::OwnedMutexGuard<()>> {
+    acquire_strategy_round_lock_with_barrier(strategy_id, bus, action, timeout, None)
+        .await
+        .into_guard()
+}
+
+fn remove_cancel_entry(strategy_id: &str) {
+    if let Some(state) = STRATEGY_CONTROL_STATE.get() {
+        let mut map = crate::core::util::lock_recover(state);
+        if let Some(entry) = map.get_mut(strategy_id) {
+            entry.cancel = None;
+            if entry.epoch == 0 && entry.cancel_waiters == 0 {
+                map.remove(strategy_id);
+            }
+        }
+    }
+}
+
+/// Remove the cancel flag and reset the control epoch for `strategy_id`.
+/// Callers must hold `strategy_control_lock()` and verify the strategy is
+/// still absent from the DB before calling.
+pub fn clear_strategy_control_and_cancel(strategy_id: &str) {
+    if let Some(state) = STRATEGY_CONTROL_STATE.get() {
+        let mut map = crate::core::util::lock_recover(state);
+        if let Some(entry) = map.get_mut(strategy_id) {
+            entry.epoch = 0;
+            entry.cancel = None;
+            if entry.cancel_waiters == 0 {
+                map.remove(strategy_id);
+            }
+        }
+    }
+}
+
+/// Remove the per-strategy round lock entry only when no other task holds a
+/// strong reference (`Arc::strong_count == 1`), preventing orphan-lock forks.
+/// Does not touch `STRATEGY_CONTROL_STATE`.
+pub fn remove_strategy_round_lock_only(strategy_id: &str) -> bool {
+    if let Some(locks) = STRATEGY_ROUND_LOCKS.get() {
+        let mut map = locks.lock().unwrap_or_else(|e| {
+            tracing::warn!("[strategy_round_locks] mutex poisoned; recovering");
+            e.into_inner()
+        });
+        if let Some(arc) = map.get(strategy_id) {
+            if Arc::strong_count(arc) == 1 {
+                map.remove(strategy_id);
+                return true;
+            }
+            return false;
+        }
+    }
+    true
+}
+
+/// Remove the per-strategy round lock entry only when no other task holds a
+/// strong reference (`Arc::strong_count == 1`), preventing orphan-lock forks.
+pub fn remove_strategy_round_lock(strategy_id: &str) -> bool {
+    let removed = remove_strategy_round_lock_only(strategy_id);
+    if removed {
+        remove_cancel_entry(strategy_id);
+    }
+    removed
 }
 
 /// Invalidate the cached strategy list for `db` after any mutation
@@ -81,21 +411,29 @@ pub fn remove_strategy_round_lock(strategy_id: &str) {
 /// `disable_all_strategies`, `disable_instance`, `update_active_symbol`)
 /// and wake the Supervisor immediately.
 pub fn invalidate_strategy_cache(db: &DataEngine) {
-    if let Ok(mut map) = strategy_cache().write() {
-        map.remove(&db.paths.db_path);
+    {
+        let mut map = crate::core::util::write_recover(strategy_cache());
+        let entry = map.entry(db.paths.db_path.clone()).or_insert((0, None));
+        entry.0 = entry.0.wrapping_add(1);
+        entry.1 = None;
     }
     notify_strategy_config_changed();
 }
 
 pub(crate) fn cached_strategies(db: &DataEngine) -> Result<Vec<StrategyInstance>, String> {
-    if let Ok(map) = strategy_cache().read() {
-        if let Some(list) = map.get(&db.paths.db_path) {
-            return Ok(list.clone());
+    let read_gen = {
+        let map = crate::core::util::read_recover(strategy_cache());
+        match map.get(&db.paths.db_path) {
+            Some((_, Some(list))) => return Ok(list.clone()),
+            Some((gen, None)) => *gen,
+            None => 0,
         }
-    }
+    };
     let list = load_strategies(db)?;
-    if let Ok(mut map) = strategy_cache().write() {
-        map.insert(db.paths.db_path.clone(), list.clone());
+    let mut map = crate::core::util::write_recover(strategy_cache());
+    let entry = map.entry(db.paths.db_path.clone()).or_insert((0, None));
+    if entry.0 == read_gen {
+        entry.1 = Some(list.clone());
     }
     Ok(list)
 }
@@ -103,9 +441,7 @@ pub(crate) fn cached_strategies(db: &DataEngine) -> Result<Vec<StrategyInstance>
 pub use super::pool::{AutoPoolCacheEntry, MarginReservationGuard, MarginReservations};
 pub(crate) use super::pool::isolated_margin_top_up_usd;
 pub use super::round_tracker::OpenRound;
-pub(crate) use super::round_tracker::record_round_close;
 
-type VerifiedCoinKey = (String, String, usize, u64);
 type AutoLeasePair = [(String, String); 2];
 type AutoLeaseMap = HashMap<String, AutoLeasePair>;
 
@@ -115,8 +451,6 @@ pub struct RunnerDeps {
     pub stats: StrategyStatsMap,
     /// Armed spread state per instance (memory only, restart resets).
     pub states: Arc<Mutex<HashMap<String, SpreadState>>>,
-    /// Last successful runner request per exchange id (warm-up).
-    pub last_success: Arc<Mutex<HashMap<String, i64>>>,
     /// Premium recorder (calibration): per-pair minute aggregations.
     pub recorder: RecorderState,
     /// Instant instances currently executing a maker-hedge cycle.
@@ -132,10 +466,6 @@ pub struct RunnerDeps {
     /// I4: atomic per-account margin reservation pool preventing concurrent
     /// strategies from double-spending `available_usd`.
     pub margin_res: Arc<MarginReservations>,
-    /// C3/P1: `(account_id, symbol, adapter_ptr, catalog_version)` tuples that have
-    /// already passed first-order coin verification on the current adapter connection
-    /// and catalog version (auto-invalidates on account reconnect OR catalog refresh).
-    pub verified_coins: Arc<Mutex<HashSet<VerifiedCoinKey>>>,
     /// H10: in-memory RAII leases of `strategy_id -> [(acc_a, sym_a), (acc_b, sym_b)]`
     /// preventing two concurrent Auto strategies sharing an account from simultaneously
     /// selecting and entering the same symbol before `active_symbol` persists.
@@ -145,9 +475,16 @@ pub struct RunnerDeps {
     /// fail due to exchange minimum-notional limits, preventing infinite retry loops.
     pub dust_exempt: Arc<Mutex<HashMap<String, (String, f64)>>>,
     /// Step 5 single-shot guard (`strategy_id -> symbol`) for naked dust bump-and-flatten.
+    /// Kept as `String` for `AppState` ABI compatibility; quantity guard lives in `dust_bump_tried_qty`.
     pub dust_bump_tried: Arc<Mutex<HashMap<String, String>>>,
+    /// Step 5 single-shot guard with tried quantity (`strategy_id -> (symbol, tried_qty_abs)`).
+    pub dust_bump_tried_qty: Arc<Mutex<HashMap<String, (String, f64)>>>,
     /// Strategy 1 (`spread`) rate-budget, 429/margin 10s pause, and 3-strike symbol cooldown.
     pub spread_guard: Arc<Mutex<super::spread::rate_guard::SpreadGuard>>,
+    /// Strategy 2 (`rotation`) shared in-memory state/ring/persistence-dedup cache.
+    pub rotation_cache: Arc<super::rotation::exec::RotationRuntimeCache>,
+    /// Exclusive AB-leg position lease manager coordinated by the Pull-Based Pair Arbiter.
+    pub pair_leases: Arc<super::arbiter::PairLeaseManager>,
 }
 
 impl RunnerDeps {
@@ -157,31 +494,33 @@ impl RunnerDeps {
             db,
             stats,
             states: Default::default(),
-            last_success: Default::default(),
             recorder: Default::default(),
             open_rounds: Default::default(),
             shutdown: ShutdownBarrier::new(),
             auto_pools: Default::default(),
             auto_pool_cache: Default::default(),
             margin_res: Default::default(),
-            verified_coins: Default::default(),
             auto_leases: Default::default(),
             dust_exempt: Default::default(),
             dust_bump_tried: Default::default(),
+            dust_bump_tried_qty: Default::default(),
             spread_guard: Default::default(),
+            rotation_cache: super::rotation::RotationRuntimeCache::new(),
+            pair_leases: super::arbiter::PairLeaseManager::new(),
         }
+    }
+
+    pub fn get_or_create_cancel_flag(&self, id: &str) -> Arc<std::sync::atomic::AtomicBool> {
+        get_or_create_cancel_flag(id)
     }
 }
 
 /// Clear both in-memory dust caches for `strategy_id` (called when both legs
 /// return flat or when the strategy is disabled / its actor exits).
 pub(crate) fn clear_dust_state(deps: &RunnerDeps, strategy_id: &str) {
-    if let Ok(mut m) = deps.dust_exempt.lock() {
-        m.remove(strategy_id);
-    }
-    if let Ok(mut m) = deps.dust_bump_tried.lock() {
-        m.remove(strategy_id);
-    }
+    crate::core::util::lock_recover(&deps.dust_exempt).remove(strategy_id);
+    crate::core::util::lock_recover(&deps.dust_bump_tried).remove(strategy_id);
+    crate::core::util::lock_recover(&deps.dust_bump_tried_qty).remove(strategy_id);
 }
 
 pub(crate) struct AutoLeaseGuard {
@@ -237,37 +576,83 @@ pub(crate) fn auto_leverage_for_pair(deps: &RunnerDeps, locked: &StrategyInstanc
         .and_then(|r| r.max_leverage);
     match (lev_a, lev_b) {
         (Some(a), Some(b)) => a.min(b).max(1.0),
-        (Some(a), None) => a.max(1.0),
-        (None, Some(b)) => b.max(1.0),
-        (None, None) => 1.0,
+        // Fail safe to 1x when either venue's max_leverage is unknown so we never
+        // adopt the other venue's higher leverage on a lower-capped market.
+        (Some(_), None) | (None, Some(_)) | (None, None) => 1.0,
     }
 }
 
-/// Collect `(account_id, symbol)` pairs currently claimed by other enabled
-/// strategies (both persisted and in-flight Auto leases).
+/// True iff another strategy shares the same canonical AB account pair as `inst`.
+pub(crate) fn pair_has_sibling_strategy(deps: &RunnerDeps, inst: &StrategyInstance) -> bool {
+    let key = super::pairs::canonical_pair_key(&inst.leg_a.account_id, &inst.leg_b.account_id);
+    cached_strategies(&deps.db)
+        .unwrap_or_default()
+        .iter()
+        .any(|s| {
+            s.id != inst.id
+                && super::pairs::canonical_pair_key(&s.leg_a.account_id, &s.leg_b.account_id) == key
+        })
+}
+
+/// Collect `(account_id, symbol)` pairs currently claimed by other strategies
+/// (enabled OR disabled-holding, rotation_state active symbols, in-flight Auto leases,
+/// and active `PairLeaseManager` entries).
 pub(crate) fn claimed_account_symbols(
     deps: &RunnerDeps,
     self_id: &str,
 ) -> HashSet<(String, String)> {
-    let mut claimed: HashSet<(String, String)> = cached_strategies(&deps.db)
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|s| {
-            s.id != self_id && s.enabled && (s.mode != "auto" || s.active_symbol.is_some())
-        })
-        .flat_map(|s| {
-            [
-                (s.leg_a.account_id, s.leg_a.symbol),
-                (s.leg_b.account_id, s.leg_b.symbol),
-            ]
-        })
-        .collect();
-    if let Ok(leases) = deps.auto_leases.lock() {
-        for (other_id, pair) in leases.iter() {
-            if other_id != self_id {
-                claimed.insert(pair[0].clone());
-                claimed.insert(pair[1].clone());
+    let mut claimed: HashSet<(String, String)> = HashSet::new();
+    let mut insert_pair = |acc: &str, sym: &str| {
+        if !acc.is_empty() && !sym.is_empty() {
+            claimed.insert((acc.to_string(), sym.to_string()));
+            claimed.insert((acc.to_string(), sym.to_uppercase()));
+        }
+    };
+    let all_strats = cached_strategies(&deps.db).unwrap_or_default();
+    for s in &all_strats {
+        if s.id == self_id {
+            continue;
+        }
+        let has_active = s
+            .active_symbol
+            .as_deref()
+            .is_some_and(|x| !x.trim().is_empty());
+        if has_active || (s.enabled && s.mode != "auto") {
+            insert_pair(&s.leg_a.account_id, &s.leg_a.symbol);
+            insert_pair(&s.leg_b.account_id, &s.leg_b.symbol);
+            if let Some(sym) = s.active_symbol.as_deref().filter(|x| !x.trim().is_empty()) {
+                insert_pair(&s.leg_a.account_id, sym);
+                insert_pair(&s.leg_b.account_id, sym);
             }
+        }
+        if s.kind == "rotation" {
+            let rot = {
+                let states = crate::core::util::lock_recover(&deps.rotation_cache.states);
+                states.get(&s.id).cloned()
+            }
+            .unwrap_or_else(|| super::rotation::store::load_rotation_state(&deps.db, &s.id));
+            if let Some(sym) = rot.active_symbol.as_deref().filter(|x| !x.trim().is_empty()) {
+                insert_pair(&s.leg_a.account_id, sym);
+                insert_pair(&s.leg_b.account_id, sym);
+            }
+            if let Some(sym) = rot.leg_a_symbol.as_deref().filter(|x| !x.trim().is_empty()) {
+                insert_pair(&s.leg_a.account_id, sym);
+            }
+            if let Some(sym) = rot.leg_b_symbol.as_deref().filter(|x| !x.trim().is_empty()) {
+                insert_pair(&s.leg_b.account_id, sym);
+            }
+        }
+    }
+    let leases = crate::core::util::lock_recover(&deps.auto_leases);
+    for (other_id, pair) in leases.iter() {
+        if other_id != self_id {
+            insert_pair(&pair[0].0, &pair[0].1);
+            insert_pair(&pair[1].0, &pair[1].1);
+        }
+    }
+    for (acc, syms) in deps.pair_leases.active_symbols_by_account() {
+        for sym in syms {
+            insert_pair(&acc, &sym);
         }
     }
     claimed
@@ -289,7 +674,14 @@ fn apply_account_fees(db: &DataEngine, inst: &mut StrategyInstance) {
 /// Non-blocking leverage pre-warming so the very first trade on a strategy or
 /// Auto-selected symbol hits `SyncManager`'s 0ms leverage cache.
 pub(crate) fn prewarm_leverage(deps: &RunnerDeps, inst: &StrategyInstance, now_ms: i64) {
-    if inst.record_only {
+    if inst.record_only || inst.params.close_only {
+        return;
+    }
+    if !deps.pair_leases.is_vacant_or_owned_by(
+        &inst.leg_a.account_id,
+        &inst.leg_b.account_id,
+        &inst.id,
+    ) {
         return;
     }
     type AttemptMap = HashMap<(String, String), (u32, i64)>;
@@ -331,7 +723,7 @@ pub(crate) fn prewarm_leverage(deps: &RunnerDeps, inst: &StrategyInstance, now_m
         let acc = account_id.clone();
         let sym = symbol.clone();
         tokio::spawn(async move {
-            execution::ensure_leverage(&exec, &acc, &sym, lev).await;
+            let _ = execution::ensure_leverage(&exec, &acc, &sym, lev).await;
         });
     }
 }
@@ -344,16 +736,24 @@ async fn run_one_instance(deps: &RunnerDeps, inst: &StrategyInstance, now: i64) 
     let _round_guard = round_lock.lock().await;
     // Re-check enabled status after acquiring the round lock so a concurrent
     // disable / emergency stop never starts a new trade cycle.
-    let still_enabled = cached_strategies(&deps.db)
+    let Some(fresh) = cached_strategies(&deps.db)
         .ok()
         .and_then(|list| list.into_iter().find(|s| s.id == inst.id))
-        .is_some_and(|s| s.enabled);
-    if !still_enabled {
+        .filter(|s| s.enabled)
+    else {
         return;
+    };
+    let master_on = super::pairs::is_master_enabled_for_instance(&deps.db, &fresh);
+    if fresh.kind == "rotation" {
+        super::rotation::tick_rotation_strategy(deps, &deps.rotation_cache, &fresh, master_on).await;
+    } else {
+        let mut base = fresh;
+        if !master_on {
+            base.params.close_only = true;
+        }
+        apply_account_fees(&deps.db, &mut base);
+        super::spread::run_tick(deps, &base, now, true, master_on).await;
     }
-    let mut base = inst.clone();
-    apply_account_fees(&deps.db, &mut base);
-    super::spread::run_tick(deps, &base, now, true).await;
 }
 
 /// Per-strategy event-driven Actor (v4.0): wakes in `<1ms` on either leg's
@@ -367,9 +767,14 @@ async fn run_strategy_actor(
     actor_gen: Arc<Mutex<HashMap<String, u64>>>,
     mut cfg_rx: tokio::sync::watch::Receiver<Option<StrategyInstance>>,
 ) {
+    const AUTO_MIN_EVAL_INTERVAL: Duration = Duration::from_millis(8);
     let mut fallback = tokio::time::interval(Duration::from_millis(ROUND_MS));
     fallback.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     fallback.tick().await;
+    let mut rotation_tick = tokio::time::interval(Duration::from_millis(ROTATION_TICK_MS));
+    rotation_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    rotation_tick.tick().await;
+    let mut last_auto_eval: Option<std::time::Instant> = None;
     loop {
         if deps.shutdown.is_stopping() {
             break;
@@ -380,12 +785,46 @@ async fn run_strategy_actor(
         if !inst.enabled {
             break;
         }
+        if inst.kind == "rotation" {
+            run_one_instance(&deps, &inst, now_ms()).await;
+            tokio::select! {
+                changed = cfg_rx.changed() => {
+                    if changed.is_err() || cfg_rx.borrow().is_none() {
+                        break;
+                    }
+                }
+                _ = rotation_tick.tick() => {}
+            }
+            continue;
+        }
+        let is_auto = inst.mode == "auto";
+        let is_auto_flat =
+            is_auto && inst.leg_a.symbol.is_empty() && inst.leg_b.symbol.is_empty();
+        if is_auto_flat {
+            if let Some(prev) = last_auto_eval {
+                let elapsed = prev.elapsed();
+                if elapsed < AUTO_MIN_EVAL_INTERVAL {
+                    let wait = AUTO_MIN_EVAL_INTERVAL - elapsed;
+                    tokio::select! {
+                        changed = cfg_rx.changed() => {
+                            if changed.is_err() || cfg_rx.borrow().is_none() {
+                                break;
+                            }
+                            continue;
+                        }
+                        _ = tokio::time::sleep(wait) => {}
+                    }
+                }
+            }
+        }
         let notify_a = if !inst.leg_a.symbol.is_empty() {
             Some(
                 deps.exec
                     .bus
                     .book_notify(&inst.leg_a.exchange_id, &inst.leg_a.symbol),
             )
+        } else if is_auto && !inst.leg_a.exchange_id.is_empty() {
+            Some(deps.exec.bus.exchange_book_notify(&inst.leg_a.exchange_id))
         } else {
             None
         };
@@ -395,10 +834,12 @@ async fn run_strategy_actor(
                     .bus
                     .book_notify(&inst.leg_b.exchange_id, &inst.leg_b.symbol),
             )
+        } else if is_auto && !inst.leg_b.exchange_id.is_empty() {
+            Some(deps.exec.bus.exchange_book_notify(&inst.leg_b.exchange_id))
         } else {
             None
         };
-        // Stage 3 (H5): arm & enable `notified` BEFORE `run_one_instance` so
+        // Arm & enable `notified` BEFORE `run_one_instance` so
         // any orderbook update arriving during execution is queued rather than lost.
         let mut armed_a = notify_a.as_ref().map(|n| Box::pin(n.notified()));
         if let Some(ref mut f) = armed_a {
@@ -410,6 +851,9 @@ async fn run_strategy_actor(
         }
 
         run_one_instance(&deps, &inst, now_ms()).await;
+        if is_auto_flat {
+            last_auto_eval = Some(std::time::Instant::now());
+        }
 
         let fut_a = async {
             if let Some(f) = armed_a {
@@ -446,22 +890,168 @@ async fn run_strategy_actor(
         clear_dust_state(&deps, &inst_id);
         deps.exec
             .streams
-            .release_all_for(&format!("strategy:{inst_id}"));
+            .release_all_for(&format!("strategy:{inst_id}"), "自动池切换/暂停");
     }
 }
 
 /// Production Supervisor (v4.0): manages one independent event-driven Actor
 /// per enabled strategy.
+/// Cold-start lease hydration: preserve ownership for any non-dry-run strategy with
+/// a persisted open symbol (`active_symbol`, `rotation_state`, or manual `open_rounds`).
+pub fn hydrate_leases_on_startup(deps: &RunnerDeps) {
+    let Ok(initial) = cached_strategies(&deps.db) else {
+        return;
+    };
+    let rounds_snapshot: HashMap<String, OpenRound> =
+        crate::core::util::lock_recover(&deps.open_rounds).clone();
+    for inst in &initial {
+        if inst.record_only {
+            continue;
+        }
+        if let Some(sym) = inst.active_symbol.as_deref().filter(|s| !s.trim().is_empty()) {
+            deps.pair_leases.hydrate_if_vacant(
+                &inst.leg_a.account_id,
+                &inst.leg_b.account_id,
+                &inst.id,
+                &inst.kind,
+                sym,
+            );
+            continue;
+        }
+        if inst.kind == "rotation" {
+            let rot = super::rotation::store::load_rotation_state(&deps.db, &inst.id);
+            if let Some(sym) = rot.active_symbol.as_deref().filter(|s| !s.trim().is_empty()) {
+                deps.pair_leases.hydrate_if_vacant(
+                    &inst.leg_a.account_id,
+                    &inst.leg_b.account_id,
+                    &inst.id,
+                    &inst.kind,
+                    sym,
+                );
+                continue;
+            }
+        }
+        if let Some(r) = rounds_snapshot.get(&inst.id) {
+            if r.has_remaining_qty() {
+                let sym = if !inst.leg_a.symbol.is_empty() {
+                    inst.leg_a.symbol.as_str()
+                } else {
+                    inst.leg_b.symbol.as_str()
+                };
+                deps.pair_leases.hydrate_if_vacant(
+                    &inst.leg_a.account_id,
+                    &inst.leg_b.account_id,
+                    &inst.id,
+                    &inst.kind,
+                    sym,
+                );
+            }
+        }
+    }
+}
+
+/// Periodically reconcile leases held by disabled or deleted strategies so an
+/// externally-flattened disabled holder never deadlocks its enabled sibling.
+/// Fails closed: only releases when `verify_confirmed_flat` succeeds on both healthy legs.
+pub fn reconcile_disabled_lease_holders(deps: &RunnerDeps, instances: &[StrategyInstance]) {
+    let active_leases = deps.pair_leases.all_leases();
+    if active_leases.is_empty() {
+        return;
+    }
+    for (_key, lease) in active_leases {
+        let Some(inst) = instances.iter().find(|s| s.id == lease.owner_strategy_id) else {
+            deps.pair_leases.release_by_strategy(&lease.owner_strategy_id);
+            continue;
+        };
+        if inst.enabled {
+            continue;
+        }
+        let (sym_a, sym_b, step_a, step_b) = super::resolve_flat_check_symbols_and_steps(
+            &deps.db,
+            &deps.exec.catalog,
+            inst,
+            &lease.symbol,
+        );
+        let live_a = deps.exec.sync.get_live(&inst.leg_a.account_id);
+        let live_b = deps.exec.sync.get_live(&inst.leg_b.account_id);
+        let origin = format!("strategy:{}", inst.id);
+        let has_inflight = deps.exec.orders.has_active_for_origin(&origin);
+        let has_unresolved = deps.exec.orders.has_any_unresolved_for_origin(&origin);
+        if let Some(proof) = super::arbiter::verify_confirmed_flat(
+            super::arbiter::FlatCheckInput {
+                acc_a: &inst.leg_a.account_id,
+                acc_b: &inst.leg_b.account_id,
+                strategy_id: &inst.id,
+                sym_a: &sym_a,
+                sym_b: &sym_b,
+                live_a: live_a.as_ref(),
+                live_b: live_b.as_ref(),
+                step_a,
+                step_b,
+                has_inflight_order: has_inflight,
+                has_unresolved_for_origin: has_unresolved,
+            },
+        ) {
+            let now = crate::core::util::now_ms();
+            if let (Some(la), Some(lb)) = (live_a.as_ref(), live_b.as_ref()) {
+                super::round_tracker::close_open_round_if_external_flat(
+                    deps,
+                    inst,
+                    la,
+                    lb,
+                    "外部平仓（策略停用核销）",
+                    now,
+                    "reconcile_disabled_lease_holders",
+                );
+            }
+            if inst.kind == "rotation" {
+                let mut rot_state = super::rotation::store::load_rotation_state(&deps.db, &inst.id);
+                if rot_state.active_symbol.is_some()
+                    || rot_state.phase != super::rotation::state_machine::RotationPhase::Idle
+                {
+                    rot_state.phase = super::rotation::state_machine::RotationPhase::Idle;
+                    rot_state.active_symbol = None;
+                    rot_state.leg_a_symbol = None;
+                    rot_state.leg_b_symbol = None;
+                    rot_state.wait_started_ms = None;
+                    rot_state.reset_cycle_fields();
+                    let _ = super::rotation::store::save_rotation_state(
+                        &deps.db,
+                        &inst.id,
+                        &rot_state,
+                        inst.record_only,
+                        now,
+                    );
+                    deps.rotation_cache.evict(&inst.id);
+                }
+            }
+            if inst.active_symbol.is_some() {
+                let _ = super::update_active_symbol(
+                    &deps.db,
+                    &inst.id,
+                    None,
+                    Some(String::new()),
+                    Some(String::new()),
+                );
+                invalidate_strategy_cache(&deps.db);
+            }
+            deps.pair_leases.release_if_confirmed_flat(proof);
+        }
+    }
+}
+
 pub async fn run(deps: RunnerDeps) {
     let deps = Arc::new(deps);
     if super::enforce_startup_account_exclusivity(&deps.db, &deps.exec.bus) > 0 {
         invalidate_strategy_cache(&deps.db);
     }
+    hydrate_leases_on_startup(&deps);
     let mut actors: HashMap<String, tokio::sync::watch::Sender<Option<StrategyInstance>>> =
         HashMap::new();
     let actor_gen: Arc<Mutex<HashMap<String, u64>>> = Arc::new(Mutex::new(HashMap::new()));
     let mut sync_tick = tokio::time::interval(Duration::from_millis(500));
     sync_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut last_lease_reconcile_ms: i64 = 0;
     let cfg_notify = strategy_cfg_notify().clone();
     loop {
         if deps.shutdown.is_stopping() {
@@ -480,13 +1070,18 @@ pub async fn run(deps: RunnerDeps) {
         let instances = match cached_strategies(&deps.db) {
             Ok(v) => v,
             Err(e) => {
-                log(&deps, "error", format!("策略配置读取失败：{e}"));
+                log(&deps, "error", format!("[策略配置异常] 策略配置读取失败：{e}"));
                 continue;
             }
         };
+        let now_loop = now_ms();
+        if now_loop.saturating_sub(last_lease_reconcile_ms) >= 5_000 {
+            last_lease_reconcile_ms = now_loop;
+            reconcile_disabled_lease_holders(&deps, &instances);
+        }
         let mut active_ids = HashSet::new();
         for inst in instances {
-            if !inst.enabled || inst.kind != "spread" {
+            if !inst.enabled || (inst.kind != "spread" && inst.kind != "rotation") {
                 continue;
             }
             active_ids.insert(inst.id.clone());
@@ -533,41 +1128,20 @@ pub async fn run(deps: RunnerDeps) {
     }
 }
 
-/// One deterministic round over all enabled strategy instances (used by tests).
-pub async fn run_round(deps: &RunnerDeps, now: i64) {
-    if deps.shutdown.is_stopping() {
-        return;
-    }
-    let instances = match cached_strategies(&deps.db) {
-        Ok(v) => v,
-        Err(e) => {
-            log(deps, "error", format!("策略配置读取失败：{e}"));
-            return;
-        }
-    };
-    let enabled: Vec<StrategyInstance> = instances
-        .into_iter()
-        .filter(|s| s.enabled && s.kind == "spread")
-        .collect();
-    join_all(enabled.into_iter().map(|inst| async move {
-        let Some(_inflight) = deps.shutdown.enter() else {
-            return;
-        };
-        let mut base = inst.clone();
-        apply_account_fees(&deps.db, &mut base);
-        super::spread::run_tick(deps, &base, now, false).await;
-    }))
-    .await;
+#[inline]
+fn with_stats<R>(deps: &RunnerDeps, inst_id: &str, f: impl FnOnce(&mut crate::strategy::StrategyStats) -> R) -> R {
+    let mut stats = deps.stats.lock().unwrap_or_else(|e| e.into_inner());
+    f(stats.entry(inst_id.to_string()).or_default())
 }
 
 pub(crate) fn set_status_note(deps: &RunnerDeps, inst_id: &str, note: Option<String>) {
-    let mut stats = deps.stats.lock().unwrap_or_else(|e| e.into_inner());
-    stats.entry(inst_id.to_string()).or_default().status_note = note;
+    with_stats(deps, inst_id, |entry| entry.status_note = note);
 }
 
 pub(crate) fn set_status_phase(deps: &RunnerDeps, inst_id: &str, phase: &str) {
-    let mut stats = deps.stats.lock().unwrap_or_else(|e| e.into_inner());
-    stats.entry(inst_id.to_string()).or_default().status_phase = Some(phase.to_string());
+    with_stats(deps, inst_id, |entry| {
+        entry.status_phase = Some(phase.to_string());
+    });
 }
 
 pub(crate) fn log_auto_pool_ready(
@@ -579,9 +1153,7 @@ pub(crate) fn log_auto_pool_ready(
 ) {
     let new_sym = sel.active_symbol.as_deref();
     let new_note = new_sym.map(|sym| format!("自动优选：{sym}"));
-    let should_log = {
-        let mut stats = deps.stats.lock().unwrap_or_else(|e| e.into_inner());
-        let entry = stats.entry(sel.id.clone()).or_default();
+    let should_log = with_stats(deps, &sel.id, |entry| {
         entry.status_phase = Some("monitoring".to_string());
         entry.status_note = new_note;
         if new_sym.is_some()
@@ -594,7 +1166,7 @@ pub(crate) fn log_auto_pool_ready(
         } else {
             false
         }
-    };
+    });
     if should_log {
         log(
             deps,
@@ -614,9 +1186,7 @@ pub(crate) fn record_strategy_outcome(
     success: bool,
     reason: &str,
 ) {
-    let tripped = {
-        let mut stats = deps.stats.lock().unwrap_or_else(|e| e.into_inner());
-        let entry = stats.entry(inst.id.clone()).or_default();
+    let tripped = with_stats(deps, &inst.id, |entry| {
         if success {
             entry.consecutive_failures = 0;
             false
@@ -625,7 +1195,7 @@ pub(crate) fn record_strategy_outcome(
             let limit = inst.params.max_consecutive_failures;
             limit > 0 && entry.consecutive_failures >= limit
         }
-    };
+    });
     if tripped {
         disable_instance(
             deps,
@@ -638,15 +1208,28 @@ pub(crate) fn record_strategy_outcome(
     }
 }
 
+pub(crate) struct IsolatedTopUpCtx<'a> {
+    pub(crate) side_a: &'a str,
+    pub(crate) side_b: &'a str,
+    pub(crate) new_abs_qty: f64,
+    pub(crate) filled_qty: f64,
+    pub(crate) px_a: f64,
+    pub(crate) px_b: f64,
+}
+
 pub(crate) async fn top_up_isolated_legs_after_open(
     deps: &RunnerDeps,
     inst: &StrategyInstance,
-    side_a: &str,
-    side_b: &str,
-    new_abs_qty: f64,
-    px_a: f64,
-    px_b: f64,
+    ctx: &IsolatedTopUpCtx<'_>,
 ) {
+    let IsolatedTopUpCtx {
+        side_a,
+        side_b,
+        new_abs_qty,
+        filled_qty,
+        px_a,
+        px_b,
+    } = *ctx;
     let max_pos_usd = inst.params.spread_max_pos_usd();
     let used_frac = if max_pos_usd > 0.0 && px_a > 0.0 {
         (new_abs_qty * px_a / max_pos_usd).min(1.0)
@@ -654,25 +1237,43 @@ pub(crate) async fn top_up_isolated_legs_after_open(
         1.0
     };
     let remaining_pairs = (1.0 - used_frac).max(0.0);
-    for (leg, side, _px) in [(&inst.leg_a, side_a, px_a), (&inst.leg_b, side_b, px_b)] {
+    let auto_lev = if inst.mode == "auto" {
+        auto_leverage_for_pair(deps, inst)
+    } else {
+        1.0
+    };
+    let lev_a = if inst.params.leverage_a >= 1.0 {
+        inst.params.leverage_a
+    } else {
+        auto_lev
+    };
+    let lev_b = if inst.params.leverage_b >= 1.0 {
+        inst.params.leverage_b
+    } else {
+        auto_lev
+    };
+    for (leg, side, px, lev) in [
+        (&inst.leg_a, side_a, px_a, lev_a),
+        (&inst.leg_b, side_b, px_b, lev_b),
+    ] {
         let Some(adapter) = deps.exec.sync.adapter(&leg.account_id) else {
             continue;
         };
         if !adapter.is_isolated_symbol(&leg.symbol).await {
             continue;
         }
-        let Some(avail_usd) = deps
-            .exec
-            .sync
-            .live_map()
-            .read()
-            .ok()
-            .and_then(|m| m.get(&leg.account_id).and_then(|s| s.available_usd))
+        let Some((raw_avail_usd, margin_key)) = crate::core::util::read_recover(&deps.exec.sync.live_map())
+            .get(&leg.account_id)
+            .and_then(|s| s.available_usd.map(|a| (a, crate::strategy::pool::effective_margin_key(s))))
         else {
             continue;
         };
-        let consumed_this_fill_usd =
-            inst.params.margin_per_leg_usd * inst.params.effective_order_slice_frac();
+        let avail_usd = (raw_avail_usd - deps.margin_res.reserved_for(&margin_key)).max(0.0);
+        let consumed_this_fill_usd = if filled_qty > 0.0 && px > 0.0 {
+            filled_qty * px / lev.max(1.0)
+        } else {
+            inst.params.margin_per_leg_usd * inst.params.effective_order_slice_frac()
+        };
         let top_up = isolated_margin_top_up_usd(
             avail_usd,
             remaining_pairs,
@@ -691,7 +1292,7 @@ pub(crate) async fn top_up_isolated_legs_after_open(
                 deps,
                 "warn",
                 format!(
-                    "策略 {} {} 逐仓补足保证金 ${top_up:.2} 失败：{e}",
+                    "[逐仓补保证金] 策略 {} {} 逐仓补足保证金 ${top_up:.2} 失败：{e}",
                     inst.display_tag(),
                     leg.symbol
                 ),
@@ -701,7 +1302,7 @@ pub(crate) async fn top_up_isolated_legs_after_open(
                 deps,
                 "info",
                 format!(
-                    "策略 {} {} 逐仓自动补足保证金 ${top_up:.2}（剩余可加 {remaining_pairs:.1} 组）",
+                    "[逐仓补保证金] 策略 {} {} 逐仓自动补足保证金 ${top_up:.2}（剩余可加 {remaining_pairs:.1} 组）",
                     inst.display_tag(),
                     leg.symbol
                 ),
@@ -750,120 +1351,59 @@ pub(crate) fn clear_skip(deps: &RunnerDeps, inst: &StrategyInstance) {
     }
 }
 
-pub(crate) fn note_success(deps: &RunnerDeps, exchange_id: &str, now: i64) {
-    if let Ok(mut m) = deps.last_success.lock() {
-        m.insert(exchange_id.to_string(), now);
-    }
-}
-
-pub(crate) fn recent_success(deps: &RunnerDeps, exchange_id: &str, now: i64) -> bool {
-    deps.last_success
-        .lock()
-        .ok()
-        .and_then(|m| m.get(exchange_id).copied())
-        .map(|t| now - t <= WARMUP_IDLE_MS)
-        .unwrap_or(false)
-}
-
-pub(crate) fn filled_of(r: &Result<OrderInfo, String>) -> f64 {
-    r.as_ref().map(|info| info.filled_quantity).unwrap_or(0.0)
-}
-
 pub(crate) fn disable_instance(deps: &RunnerDeps, inst: &StrategyInstance, reason: &str) {
-    if let Some(w) = super::residual_position_warn(&deps.exec.sync, &deps.exec.catalog, inst) {
+    if let Some(w) =
+        super::residual_position_warn_with_db(&deps.db, &deps.exec.sync, &deps.exec.catalog, inst)
+    {
         log(deps, "warn", w);
     }
-    if let Err(e) = set_strategy_enabled(&deps.db, &inst.id, false) {
-        log(
-            deps,
-            "error",
-            format!("策略 {} 停用失败（{}）：{e}", inst.display_tag(), reason),
-        );
-        return;
+    let disable_epoch = {
+        let _ctl = strategy_control_lock();
+        if let Err(e) = set_strategy_enabled(&deps.db, &inst.id, false) {
+            drop(_ctl);
+            log(
+                deps,
+                "error",
+                format!("[策略停用失败] 策略 {} 停用失败（{}）：{e}", inst.display_tag(), reason),
+            );
+            return;
+        }
+        let epoch = bump_epoch_and_signal_cancel(&inst.id);
+        invalidate_strategy_cache(&deps.db);
+        epoch
+    };
+    if crate::commands::strategy::is_strategy_still_disabled(&deps.db, &inst.id, disable_epoch) {
+        clear_dust_state(deps, &inst.id);
+        deps.exec
+            .streams
+            .release_all_for(&format!("strategy:{}", inst.id), "策略异常停用");
     }
-    clear_dust_state(deps, &inst.id);
-    invalidate_strategy_cache(&deps.db);
-    deps.exec
-        .streams
-        .release_all_for(&format!("strategy:{}", inst.id));
+    let exec_cancel = deps.exec.clone();
+    let db_cancel = deps.db.clone();
+    let id_cancel = inst.id.clone();
+    let origin_cancel = format!("strategy:{}", inst.id);
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        handle.spawn(async move {
+            if !crate::commands::strategy::is_strategy_still_disabled(
+                &db_cancel,
+                &id_cancel,
+                disable_epoch,
+            ) {
+                return;
+            }
+            let _ = crate::commands::strategy::cancel_open_orders_for_origin(
+                &exec_cancel,
+                Some(&origin_cancel),
+            )
+            .await;
+        });
+    }
     {
         let mut stats = deps.stats.lock().unwrap_or_else(|e| e.into_inner());
         let entry = stats.entry(inst.id.clone()).or_default();
         entry.last_error = Some(reason.to_string());
     }
-    log(deps, "error", format!("策略 {} 已停用：{reason}", inst.display_tag()));
-}
-
-pub(crate) async fn verify_coin(
-    deps: &RunnerDeps,
-    leg: &LegRef,
-    info: &OrderInfo,
-) -> Result<(), String> {
-    let Some(adapter) = deps.exec.sync.adapter(&leg.account_id) else {
-        return Err("账户未连接".to_string());
-    };
-    let cache_key = (
-        leg.account_id.clone(),
-        leg.symbol.clone(),
-        Arc::as_ptr(&adapter) as *const () as usize,
-        deps.exec.catalog.catalog_version(),
-    );
-    if info.symbol == leg.symbol
-        && deps
-            .verified_coins
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .contains(&cache_key)
-    {
-        return Ok(());
-    }
-    if let Ok(orders) = adapter.get_open_orders(&leg.account_id).await {
-        if let Some(o) = orders
-            .iter()
-            .find(|o| o.client_order_id == info.client_order_id)
-        {
-            if o.symbol == leg.symbol {
-                deps.verified_coins
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .insert(cache_key);
-                return Ok(());
-            }
-            return Err(format!(
-                "订单标的不符：期望 {}，实际 {}",
-                leg.symbol, o.symbol
-            ));
-        }
-    }
-    match adapter
-        .query_order_by_cloid(&leg.account_id, &info.client_order_id)
-        .await
-    {
-        Ok(q) if q.symbol == leg.symbol => {
-            deps.verified_coins
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(cache_key);
-            Ok(())
-        }
-        Ok(q) => Err(format!(
-            "订单标的不符：期望 {}，实际 {}",
-            leg.symbol, q.symbol
-        )),
-        Err(e)
-            if info.status.is_terminal()
-                && info.filled_quantity > 0.0
-                && info.symbol == leg.symbol
-                && e.to_string().contains("unknownOid") =>
-        {
-            deps.verified_coins
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(cache_key);
-            Ok(())
-        }
-        Err(e) => Err(format!("首单校验查询失败：{e}")),
-    }
+    log(deps, "error", format!("[策略异常停用] 策略 {} 已停用：{reason}", inst.display_tag()));
 }
 
 /// Manually flatten both legs of a strategy instance via the escalating
@@ -875,8 +1415,53 @@ pub async fn close_strategy_positions_with_rounds(
     strategy_id: &str,
     open_rounds: Option<&Arc<Mutex<HashMap<String, OpenRound>>>>,
 ) -> Result<String, String> {
-    let round_lock = strategy_round_lock(strategy_id);
-    let _round_guard = round_lock.lock().await;
+    close_strategy_positions_with_context(exec, db, strategy_id, open_rounds, None, None, None).await
+}
+
+struct ClearCancelIfEnabledOnDrop<'a> {
+    db: &'a DataEngine,
+    strategy_id: &'a str,
+    #[allow(dead_code)]
+    epoch: u64,
+}
+
+impl Drop for ClearCancelIfEnabledOnDrop<'_> {
+    fn drop(&mut self) {
+        let _ctl = strategy_control_lock();
+        let still_enabled = load_strategies(self.db)
+            .ok()
+            .and_then(|list| list.into_iter().find(|s| s.id == self.strategy_id))
+            .map(|s| s.enabled)
+            .unwrap_or(false);
+        release_strategy_cancel_waiter(self.strategy_id, still_enabled);
+    }
+}
+
+pub async fn close_strategy_positions_with_context(
+    exec: &ExecDeps,
+    db: &DataEngine,
+    strategy_id: &str,
+    open_rounds: Option<&Arc<Mutex<HashMap<String, OpenRound>>>>,
+    rotation_cache: Option<&super::rotation::exec::RotationRuntimeCache>,
+    post_close_cleanup: Option<Box<dyn FnOnce() + Send>>,
+    pair_leases: Option<&super::arbiter::PairLeaseManager>,
+) -> Result<String, String> {
+    let epoch = signal_strategy_cancel_with_epoch(strategy_id);
+    let _cancel_guard = ClearCancelIfEnabledOnDrop {
+        db,
+        strategy_id,
+        epoch,
+    };
+    let Some(_round_guard) = acquire_strategy_round_lock(
+        strategy_id,
+        &exec.bus,
+        "手动平仓",
+        Duration::from_secs(5),
+    )
+    .await
+    else {
+        return Err("策略正在执行当前轮次，请稍后重试手动平仓".to_string());
+    };
 
     let list = load_strategies(db)?;
     let inst = list
@@ -884,9 +1469,101 @@ pub async fn close_strategy_positions_with_rounds(
         .find(|s| s.id == strategy_id)
         .ok_or_else(|| format!("策略不存在：{strategy_id}"))?;
 
-    let leg_a = &inst.leg_a;
-    let leg_b = &inst.leg_b;
-    let base_slip = super::spread::hedge_slippage_bps(&inst);
+    if let Some(leases) = pair_leases {
+        if let super::arbiter::PairAccess::BlockedBySibling(lease) = leases.check_access(
+            &inst.leg_a.account_id,
+            &inst.leg_b.account_id,
+            &inst.id,
+        ) {
+            return Err(format!(
+                "无法平仓：当前账户对租约由同组{}（{}）持有，请对该策略执行平仓",
+                super::arbiter::strategy_kind_label(&lease.owner_kind),
+                lease.symbol
+            ));
+        }
+    }
+
+    let is_rotation = inst.kind == "rotation";
+    let mut rot_state = if is_rotation {
+        Some(super::rotation::store::load_rotation_state(db, strategy_id))
+    } else {
+        None
+    };
+
+    let mut leg_a_owned = inst.leg_a.clone();
+    let mut leg_b_owned = inst.leg_b.clone();
+    if is_rotation {
+        let base_sym = rot_state
+            .as_ref()
+            .and_then(|s| s.active_symbol.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                inst.active_symbol
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            });
+        // Match `strategy::rotation::exec::resolve_leg_symbols` precedence:
+        // persisted `rot_state.leg_*_symbol` -> `inst.leg_*.symbol` -> `base_sym`.
+        // Never overwrite a venue-native symbol with normalized `base_sym`.
+        let resolve_leg_sym = |persisted: Option<&str>, configured: &str| -> Option<String> {
+            persisted
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .or_else(|| {
+                    let s = configured.trim();
+                    (!s.is_empty()).then(|| s.to_string())
+                })
+                .or_else(|| base_sym.map(str::to_string))
+        };
+        if let Some(sym_a) = resolve_leg_sym(
+            rot_state.as_ref().and_then(|s| s.leg_a_symbol.as_deref()),
+            &inst.leg_a.symbol,
+        ) {
+            leg_a_owned.symbol = sym_a;
+        }
+        if let Some(sym_b) = resolve_leg_sym(
+            rot_state.as_ref().and_then(|s| s.leg_b_symbol.as_deref()),
+            &inst.leg_b.symbol,
+        ) {
+            leg_b_owned.symbol = sym_b;
+        }
+    }
+    let _ = crate::commands::strategy::cancel_open_orders_for_origin(
+        exec,
+        Some(&format!("strategy:{strategy_id}")),
+    )
+    .await;
+    if !leg_a_owned.symbol.trim().is_empty() {
+        let _ = crate::execution::cancel_open_orders_for_leg(
+            exec,
+            &leg_a_owned.account_id,
+            &leg_a_owned.symbol,
+        )
+        .await;
+    }
+    if !leg_b_owned.symbol.trim().is_empty() {
+        let _ = crate::execution::cancel_open_orders_for_leg(
+            exec,
+            &leg_b_owned.account_id,
+            &leg_b_owned.symbol,
+        )
+        .await;
+    }
+
+    let leg_a = &leg_a_owned;
+    let leg_b = &leg_b_owned;
+    let base_slip = if is_rotation {
+        inst.rotation_params
+            .as_ref()
+            .map(|p| p.order_slippage_bps)
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or(10.0)
+    } else {
+        super::spread::hedge_slippage_bps(&inst)
+    };
 
     let live_a = live_of(exec, &leg_a.account_id);
     let live_b = live_of(exec, &leg_b.account_id);
@@ -896,7 +1573,7 @@ pub async fn close_strategy_positions_with_rounds(
     let signed_from_slice = |positions: &[crate::core::types::LivePosition], sym: &str| -> f64 {
         positions
             .iter()
-            .filter(|p| p.symbol == sym)
+            .filter(|p| p.symbol.eq_ignore_ascii_case(sym))
             .map(|p| if p.side == "long" { p.qty } else { -p.qty })
             .sum()
     };
@@ -909,43 +1586,147 @@ pub async fn close_strategy_positions_with_rounds(
         }
         _ => None,
     };
-    let (net_a, net_b) = match auth_pos {
-        Some((pa, pb)) => (
-            signed_from_slice(&pa, &leg_a.symbol),
-            signed_from_slice(&pb, &leg_b.symbol),
-        ),
-        None => (
-            live_a
-                .as_ref()
-                .map(|l| net_qty(l, &leg_a.symbol))
-                .unwrap_or(0.0),
-            live_b
-                .as_ref()
-                .map(|l| net_qty(l, &leg_b.symbol))
-                .unwrap_or(0.0),
-        ),
+    let Some((pa, pb)) = auth_pos else {
+        return Err("查仓失败，请稍后重试手动平仓".to_string());
     };
+    let (net_a, net_b) = (
+        signed_from_slice(&pa, &leg_a.symbol),
+        signed_from_slice(&pb, &leg_b.symbol),
+    );
 
-    let open_a = !is_flat(net_a, step_a);
-    let open_b = !is_flat(net_b, step_b);
+    let open_a = !crate::core::precision::is_order_flat(net_a, step_a);
+    let open_b = !crate::core::precision::is_order_flat(net_b, step_b);
     if !open_a && !open_b {
-        if inst.mode == "auto" && inst.active_symbol.is_some() {
-            let _ = update_active_symbol(db, strategy_id, None, None, None);
+        if !leg_a.symbol.trim().is_empty() {
+            let _ = crate::execution::cancel_open_orders_for_leg_with_protect(
+                exec,
+                &leg_a.account_id,
+                &leg_a.symbol,
+                true,
+            )
+            .await;
+        }
+        if !leg_b.symbol.trim().is_empty() {
+            let _ = crate::execution::cancel_open_orders_for_leg_with_protect(
+                exec,
+                &leg_b.account_id,
+                &leg_b.symbol,
+                true,
+            )
+            .await;
+        }
+        if is_rotation {
+            let idle = super::rotation::state_machine::RotationState {
+                phase: super::rotation::state_machine::RotationPhase::Idle,
+                cycle_count: rot_state.as_ref().map(|s| s.cycle_count).unwrap_or(0),
+                ..Default::default()
+            };
+            if let Err(e) = super::rotation::store::save_rotation_state(
+                db,
+                strategy_id,
+                &idle,
+                inst.record_only,
+                now_ms(),
+            ) {
+                tracing::warn!("[manual_close] reset rotation_state failed for {strategy_id}: {e}");
+                exec.bus.log(
+                    "warn",
+                    "策略",
+                    format!("[手动平仓] 重置轮换状态失败：{e}"),
+                );
+            }
+            if let Some(cache) = rotation_cache {
+                cache.evict(strategy_id);
+            }
+            if inst.active_symbol.is_some() {
+                if let Err(e) = update_active_symbol(db, strategy_id, None, None, None) {
+                    tracing::warn!("[manual_close] clear active_symbol failed for {strategy_id}: {e}");
+                    exec.bus.log(
+                        "warn",
+                        "策略",
+                        format!("[手动平仓] 清理活跃标的失败：{e}"),
+                    );
+                }
+            }
             invalidate_strategy_cache(db);
+        } else if inst.mode == "auto" && inst.active_symbol.is_some() {
+            if let Err(e) = update_active_symbol(db, strategy_id, None, None, None) {
+                tracing::warn!("[manual_close] clear active_symbol failed for {strategy_id}: {e}");
+                exec.bus.log(
+                    "warn",
+                    "策略",
+                    format!("[手动平仓] 清理自动模式活跃标的失败：{e}"),
+                );
+            }
+            invalidate_strategy_cache(db);
+        }
+        if let Some(map) = open_rounds {
+            if let Some(removed) =
+                crate::strategy::round_tracker::mutate_and_persist_open_rounds(
+                    db,
+                    map,
+                    |rounds| rounds.remove(strategy_id),
+                )
+            {
+                tracing::warn!(
+                    strategy_id = %strategy_id,
+                    symbol = %removed.symbol,
+                    "[manual_close] cleared stale open_rounds entry while positions were already flat"
+                );
+            }
+        }
+        if let Some(cleanup) = post_close_cleanup {
+            cleanup();
         }
         return Ok("当前无持仓需要平仓".to_string());
     }
 
-    let pnl_of = |live: &Option<crate::core::types::AccountLive>, sym: &str| -> f64 {
-        live.as_ref()
-            .and_then(|l| l.positions.iter().find(|p| p.symbol == sym))
+    let pnl_of = |auth: &[crate::core::types::LivePosition],
+                  live: &Option<crate::core::types::AccountLive>,
+                  sym: &str|
+     -> f64 {
+        auth.iter()
+            .find(|p| p.symbol.eq_ignore_ascii_case(sym))
             .map(|p| p.unrealized_pnl)
+            .or_else(|| {
+                live.as_ref()
+                    .and_then(|l| l.positions.iter().find(|p| p.symbol.eq_ignore_ascii_case(sym)))
+                    .map(|p| p.unrealized_pnl)
+            })
             .unwrap_or(0.0)
     };
-    let mark_a = rescue::fallback_px_for(exec, live_a.as_ref(), &leg_a.exchange_id, &leg_a.symbol);
-    let mark_b = rescue::fallback_px_for(exec, live_b.as_ref(), &leg_b.exchange_id, &leg_b.symbol);
-    let upnl_a = pnl_of(&live_a, &leg_a.symbol);
-    let upnl_b = pnl_of(&live_b, &leg_b.symbol);
+    let entry_px_of = |auth: &[crate::core::types::LivePosition],
+                       live: &Option<crate::core::types::AccountLive>,
+                       sym: &str|
+     -> Option<f64> {
+        auth.iter()
+            .find(|p| p.symbol.eq_ignore_ascii_case(sym))
+            .map(|p| p.entry_price)
+            .filter(|px| px.is_finite() && *px > 0.0)
+            .or_else(|| {
+                live.as_ref()
+                    .and_then(|l| l.positions.iter().find(|p| p.symbol.eq_ignore_ascii_case(sym)))
+                    .map(|p| p.entry_price)
+                    .filter(|px| px.is_finite() && *px > 0.0)
+            })
+    };
+    let mark_of = |auth: &[crate::core::types::LivePosition],
+                   live: &Option<crate::core::types::AccountLive>,
+                   ex: &str,
+                   sym: &str|
+     -> f64 {
+        auth.iter()
+            .find(|p| p.symbol.eq_ignore_ascii_case(sym))
+            .map(|p| p.mark_price)
+            .filter(|px| px.is_finite() && *px > 0.0)
+            .unwrap_or_else(|| rescue::fallback_px_for(exec, live.as_ref(), ex, sym))
+    };
+    let mark_a = mark_of(&pa, &live_a, &leg_a.exchange_id, &leg_a.symbol);
+    let mark_b = mark_of(&pb, &live_b, &leg_b.exchange_id, &leg_b.symbol);
+    let upnl_a = pnl_of(&pa, &live_a, &leg_a.symbol);
+    let upnl_b = pnl_of(&pb, &live_b, &leg_b.symbol);
+    let entry_a = entry_px_of(&pa, &live_a, &leg_a.symbol);
+    let entry_b = entry_px_of(&pb, &live_b, &leg_b.symbol);
     let origin = format!("strategy:{strategy_id}");
 
     let fut_a = async {
@@ -1004,6 +1785,7 @@ pub async fn close_strategy_positions_with_rounds(
         .map(|(_, t)| t / 100.0)
         .unwrap_or_else(|| inst.params.effective_fee_b() / 10_000.0);
 
+    let mut succeeded_leg: Option<(crate::strategy::round_tracker::ClosedLeg, f64, f64)> = None;
     if let Some(res) = ra {
         match res {
             Ok(info) => {
@@ -1015,9 +1797,17 @@ pub async fn close_strategy_positions_with_rounds(
                 } else {
                     net_a.abs()
                 };
+                succeeded_leg = Some((crate::strategy::round_tracker::ClosedLeg::LegA, px, qty));
                 notional_usd += qty * px;
                 exit_fee_usd += qty * px * fee_rate_a;
-                realized_pnl += upnl_a;
+                let leg_pnl_a = match (
+                    entry_a,
+                    info.average_fill_price.filter(|p| p.is_finite() && *p > 0.0),
+                ) {
+                    (Some(ep), Some(fp)) => net_a.signum() * qty * (fp - ep),
+                    _ => upnl_a,
+                };
+                realized_pnl += leg_pnl_a;
             }
             Err(e) => errors.push(format!("A 腿（{}）平仓失败：{e}", leg_a.symbol)),
         }
@@ -1033,83 +1823,205 @@ pub async fn close_strategy_positions_with_rounds(
                 } else {
                     net_b.abs()
                 };
+                succeeded_leg = Some((crate::strategy::round_tracker::ClosedLeg::LegB, px, qty));
                 notional_usd += qty * px;
                 exit_fee_usd += qty * px * fee_rate_b;
-                realized_pnl += upnl_b;
+                let leg_pnl_b = match (
+                    entry_b,
+                    info.average_fill_price.filter(|p| p.is_finite() && *p > 0.0),
+                ) {
+                    (Some(ep), Some(fp)) => net_b.signum() * qty * (fp - ep),
+                    _ => upnl_b,
+                };
+                realized_pnl += leg_pnl_b;
             }
             Err(e) => errors.push(format!("B 腿（{}）平仓失败：{e}", leg_b.symbol)),
         }
     }
 
-    if inst.mode == "auto" && errors.is_empty() && inst.active_symbol.is_some() {
-        let _ = update_active_symbol(db, strategy_id, None, None, None);
-        invalidate_strategy_cache(db);
+    if errors.is_empty() {
+        if !leg_a.symbol.trim().is_empty() {
+            let _ = crate::execution::cancel_open_orders_for_leg_with_protect(
+                exec,
+                &leg_a.account_id,
+                &leg_a.symbol,
+                true,
+            )
+            .await;
+        }
+        if !leg_b.symbol.trim().is_empty() {
+            let _ = crate::execution::cancel_open_orders_for_leg_with_protect(
+                exec,
+                &leg_b.account_id,
+                &leg_b.symbol,
+                true,
+            )
+            .await;
+        }
+        if is_rotation {
+            let idle = super::rotation::state_machine::RotationState {
+                phase: super::rotation::state_machine::RotationPhase::Idle,
+                cycle_count: rot_state.as_ref().map(|s| s.cycle_count).unwrap_or(0),
+                ..Default::default()
+            };
+            if let Err(e) = super::rotation::store::save_rotation_state(
+                db,
+                strategy_id,
+                &idle,
+                inst.record_only,
+                now_ms(),
+            ) {
+                tracing::warn!("[manual_close] reset rotation_state failed for {strategy_id}: {e}");
+                exec.bus.log(
+                    "warn",
+                    "策略",
+                    format!("[手动平仓] 重置轮换状态失败：{e}"),
+                );
+            }
+            if let Some(cache) = rotation_cache {
+                cache.evict(strategy_id);
+            }
+            if inst.active_symbol.is_some() {
+                if let Err(e) = update_active_symbol(db, strategy_id, None, None, None) {
+                    tracing::warn!("[manual_close] clear active_symbol failed for {strategy_id}: {e}");
+                    exec.bus.log(
+                        "warn",
+                        "策略",
+                        format!("[手动平仓] 清理活跃标的失败：{e}"),
+                    );
+                }
+            }
+            invalidate_strategy_cache(db);
+        } else if inst.mode == "auto" && inst.active_symbol.is_some() {
+            if let Err(e) = update_active_symbol(db, strategy_id, None, None, None) {
+                tracing::warn!("[manual_close] clear active_symbol failed for {strategy_id}: {e}");
+                exec.bus.log(
+                    "warn",
+                    "策略",
+                    format!("[手动平仓] 清理自动模式活跃标的失败：{e}"),
+                );
+            }
+            invalidate_strategy_cache(db);
+        }
     }
 
     if !errors.is_empty() {
-        // Keep persisted `open_rounds` intact and do NOT write a partial-failure
-        // `StrategyRecord` so retrying the remaining leg never double-counts PnL.
+        // Persist the single succeeded leg's slice before returning Err so retrying
+        // the failed leg settles only the remaining leg with zero PnL/fee loss or double-counting.
+        if closed_legs == 1 {
+            if is_rotation {
+                if let Some(ref mut rs) = rot_state {
+                    if notional_usd.is_finite() && notional_usd > 0.0 {
+                        rs.closed_tranche_notional_usd += notional_usd;
+                    }
+                    if exit_fee_usd.is_finite() && exit_fee_usd > 0.0 {
+                        rs.closed_tranche_fee_usd += exit_fee_usd;
+                    }
+                    if realized_pnl.is_finite() {
+                        rs.closed_tranche_pnl_usd += realized_pnl;
+                    }
+                    if let Err(e) = super::rotation::store::save_rotation_state(
+                        db,
+                        strategy_id,
+                        rs,
+                        inst.record_only,
+                        now_ms(),
+                    ) {
+                        tracing::warn!(
+                            "[manual_close] save partial rotation_state failed for {strategy_id}: {e}"
+                        );
+                    }
+                    if let Some(cache) = rotation_cache {
+                        cache.evict(strategy_id);
+                    }
+                }
+            } else if let (Some(map), Some((leg, exit_px, closed_qty))) =
+                (open_rounds, succeeded_leg)
+            {
+                crate::strategy::round_tracker::record_partial_manual_close_leg(
+                    crate::strategy::round_tracker::PartialManualCloseInput {
+                        db,
+                        open_rounds: map,
+                        strategy_id: &inst.id,
+                        leg,
+                        exit_px,
+                        closed_qty,
+                        fee_rate_a,
+                        fee_rate_b,
+                    },
+                );
+            }
+        }
         let msg = errors.join("；");
         exec.bus.log(
             "error",
             "策略",
-            format!(
-                "策略 {} 手动平仓部分/全部失败：{msg}",
-                crate::core::util::short_id(strategy_id)
-            ),
+            format!("[手动平仓] 策略 {} 失败：{msg}", inst.display_tag()),
         );
         return Err(msg);
     }
 
     let open_round: Option<OpenRound> = open_rounds.and_then(|map| {
-        let mut guard = map.lock().ok()?;
-        let removed = guard.remove(strategy_id);
-        if removed.is_some() {
-            let snapshot = guard.clone();
-            drop(guard);
-            crate::strategy::round_tracker::persist_open_rounds(db, &snapshot);
-        }
-        removed
+        crate::strategy::round_tracker::mutate_and_persist_open_rounds(db, map, |rounds| {
+            rounds.remove(strategy_id)
+        })
     });
 
     if closed_legs > 0 {
         let now = now_ms();
+        let fallback_notional = if closed_legs == 2 {
+            notional_usd * 0.5
+        } else {
+            notional_usd
+        };
+        let mut rot_settled_detail: Option<(f64, f64)> = None;
         let (opened_at, rec_symbol, rec_notional, rec_fee, net_pnl_usd) =
             if let Some(open) = open_round {
-                let px_a = if exit_px_a > 0.0 {
-                    exit_px_a
-                } else {
-                    open.entry_px_a
-                };
-                let px_b = if exit_px_b > 0.0 {
-                    exit_px_b
-                } else {
-                    open.entry_px_b
-                };
-                let pnl_a = if open.side_a == "buy" {
-                    (px_a - open.entry_px_a) * open.qty
-                } else {
-                    (open.entry_px_a - px_a) * open.qty
-                };
-                let pnl_b = if open.side_a == "buy" {
-                    (open.entry_px_b - px_b) * open.qty
-                } else {
-                    (px_b - open.entry_px_b) * open.qty
-                };
-                let calc_exit_fee = open.qty * px_a * fee_rate_a + open.qty * px_b * fee_rate_b;
-                let total_fee = open.entry_fee_usd + calc_exit_fee;
-                let net_pnl = pnl_a + pnl_b - total_fee;
-                let rec_notional = if open.notional_usd > 0.0 {
-                    open.notional_usd
-                } else {
-                    notional_usd
-                };
+                let settled = open.settle_manual_close(crate::strategy::round_tracker::ManualCloseInput {
+                    open_a,
+                    open_b,
+                    exit_px_a,
+                    exit_px_b,
+                    fee_rate_a,
+                    fee_rate_b,
+                    fallback_notional,
+                    now,
+                });
                 (
-                    open.opened_at.min(now),
-                    open.symbol,
-                    rec_notional,
-                    total_fee,
-                    net_pnl,
+                    settled.opened_at,
+                    settled.symbol,
+                    settled.notional_usd,
+                    settled.total_fee_usd,
+                    settled.net_pnl_usd,
+                )
+            } else if is_rotation {
+                let fallback_sym = inst
+                    .active_symbol
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or(leg_a.symbol.as_str());
+                let settled = super::rotation::state_machine::RotationState::settle_manual_close(
+                    rot_state.as_ref(),
+                    fallback_notional,
+                    exit_fee_usd,
+                    realized_pnl,
+                    inst.created_at,
+                    fallback_sym,
+                    now,
+                );
+                let final_fee = exec
+                    .orders
+                    .sum_real_fill_fees_usd(&origin, settled.opened_at, now, 2)
+                    .unwrap_or(settled.fee_usd);
+                let final_net_pnl =
+                    settled.price_pnl_usd + settled.accrued_funding_usd - final_fee;
+                rot_settled_detail = Some((settled.price_pnl_usd, settled.accrued_funding_usd));
+                (
+                    settled.opened_at,
+                    settled.symbol,
+                    settled.notional_usd,
+                    final_fee,
+                    final_net_pnl,
                 )
             } else {
                 let symbol = inst
@@ -1119,7 +2031,7 @@ pub async fn close_strategy_positions_with_rounds(
                 (
                     inst.created_at.min(now),
                     symbol,
-                    notional_usd,
+                    fallback_notional,
                     exit_fee_usd,
                     realized_pnl - exit_fee_usd,
                 )
@@ -1129,6 +2041,48 @@ pub async fn close_strategy_positions_with_rounds(
         } else {
             0.0
         };
+        if is_rotation {
+            let rot_plan = rot_state
+                .as_ref()
+                .and_then(|s| s.direction)
+                .map(|d| d.label_cn())
+                .unwrap_or("-");
+            let (rot_price_pnl, rot_funding) = rot_settled_detail.unwrap_or_else(|| {
+                let f = rot_state
+                    .as_ref()
+                    .map(|s| s.accrued_funding_usd)
+                    .filter(|v| v.is_finite())
+                    .unwrap_or(0.0);
+                (realized_pnl, f)
+            });
+            let detail_json = serde_json::json!({
+                "notionalUsd": rec_notional,
+                "feeUsd": rec_fee,
+                "pricePnlUsd": rot_price_pnl,
+                "accruedFundingUsd": rot_funding,
+                "netPnlUsd": net_pnl_usd,
+                "returnPct": return_pct,
+                "openedAtMs": opened_at,
+                "closedAtMs": now,
+            })
+            .to_string();
+            if let Err(e) = super::rotation::store::record_rotation_cycle(
+                db,
+                &super::rotation::store::RotationCycleInput {
+                    strategy_id: &inst.id,
+                    symbol: &rec_symbol,
+                    plan: rot_plan,
+                    reason: "manual_strategy_close",
+                    urgent: true,
+                    dry_run: inst.record_only,
+                    detail_json: Some(&detail_json),
+                    now_ms: now,
+                },
+            ) {
+                tracing::warn!("[manual_close] record_rotation_cycle failed for {}: {e}", inst.id);
+                exec.bus.log("warn", "策略", format!("[记录轮换周期失败] 策略 {}：{e}", inst.display_tag()));
+            }
+        }
         let rec = StrategyRecord {
             id: uuid::Uuid::new_v4().to_string(),
             strategy_id: inst.id.clone(),
@@ -1144,21 +2098,553 @@ pub async fn close_strategy_positions_with_rounds(
             return_pct,
             close_reason: "manual_strategy_close".to_string(),
         };
-        let _ = db.save_strategy_record(&rec);
+        if let Err(e) = db.save_strategy_record(&rec) {
+            tracing::error!("[strategy_record] failed to save manual close record for {}: {e}", inst.id);
+            exec.bus.log("error", "策略", format!("[记录落库失败] 策略 {}：{e}", inst.display_tag()));
+        }
     }
 
     let summary = format!("已平仓 {closed_legs} 条腿");
     exec.bus.log(
         "info",
         "策略",
-        format!(
-            "策略 {} 手动平仓完成：{summary}",
-            crate::core::util::short_id(strategy_id)
-        ),
+        format!("[手动平仓] 策略 {} 完成：{summary}", inst.display_tag()),
     );
+    if let Some(cleanup) = post_close_cleanup {
+        cleanup();
+    }
     Ok(summary)
 }
 
+
+/// One deterministic round over all enabled strategy instances (used by tests).
+#[cfg(test)]
+pub async fn run_round(deps: &RunnerDeps, now: i64) {
+    use futures_util::future::join_all;
+    if deps.shutdown.is_stopping() {
+        return;
+    }
+    let instances = match cached_strategies(&deps.db) {
+        Ok(v) => v,
+        Err(e) => {
+            log(deps, "error", format!("[策略配置异常] 策略配置读取失败：{e}"));
+            return;
+        }
+    };
+    let enabled: Vec<StrategyInstance> = instances
+        .into_iter()
+        .filter(|s| s.enabled && (s.kind == "spread" || s.kind == "rotation"))
+        .collect();
+    join_all(enabled.into_iter().map(|inst| async move {
+        let Some(_inflight) = deps.shutdown.enter() else {
+            return;
+        };
+        let master_on = super::pairs::is_master_enabled_for_instance(&deps.db, &inst);
+        if inst.kind == "rotation" {
+            super::rotation::tick_rotation_strategy(deps, &deps.rotation_cache, &inst, master_on).await;
+            return;
+        }
+        let mut base = inst.clone();
+        if !master_on {
+            base.params.close_only = true;
+        }
+        apply_account_fees(&deps.db, &mut base);
+        super::spread::run_tick(deps, &base, now, false, master_on).await;
+    }))
+    .await;
+}
+
+#[cfg(test)]
+mod cache_tests {
+    use super::*;
+    use crate::strategy::testkit;
+
+    #[test]
+    fn strategy_cache_generation_guard_prevents_stale_read_poisoning() {
+        let env = testkit::pair_env(1_000, testkit::input());
+        let db = &env.db;
+        let id = env.instance.id.clone();
+
+        // Warm cache with initial enabled=true state.
+        invalidate_strategy_cache(db);
+        let initial = cached_strategies(db).expect("initial load");
+        assert!(initial.iter().any(|s| s.id == id && s.enabled));
+
+        // Simulate concurrent invalidation between a reader capturing `read_gen` and writing back.
+        invalidate_strategy_cache(db);
+        let stale_gen = {
+            let map = crate::core::util::read_recover(strategy_cache());
+            map.get(&db.paths.db_path).map(|(g, _)| *g).unwrap_or(0)
+        };
+        let stale_snapshot = initial.clone();
+
+        // Writer mutates SQLite (enabled=false) and bumps cache generation.
+        set_strategy_enabled(db, &id, false).expect("disable in db");
+        invalidate_strategy_cache(db);
+
+        // Stale reader attempts generation-guarded writeback using `stale_gen`.
+        {
+            let mut map = crate::core::util::write_recover(strategy_cache());
+            let entry = map.entry(db.paths.db_path.clone()).or_insert((0, None));
+            if entry.0 == stale_gen {
+                entry.1 = Some(stale_snapshot);
+            }
+            assert!(
+                entry.1.is_none(),
+                "stale reader must not populate cache after concurrent invalidation"
+            );
+        }
+
+        // Subsequent read must observe the fresh disabled state from SQLite.
+        let fresh = cached_strategies(db).expect("fresh load");
+        assert!(fresh.iter().any(|s| s.id == id && !s.enabled));
+    }
+
+    #[tokio::test]
+    async fn close_rotation_positions_preserves_venue_native_leg_symbol() {
+        let (db, _dir) = testkit::temp_db();
+        let now = 1_700_000_000_000_i64;
+        let sync = Arc::new(crate::market::sync::SyncManager::new());
+        let fake_a = Arc::new(testkit::FakeStrategyAdapter::new("hyperliquid"));
+        let fake_b = Arc::new(testkit::FakeStrategyAdapter::new("entropy"));
+        db.insert_account(&testkit::account_row("acc-a", "hyperliquid"))
+            .expect("insert acc-a");
+        db.insert_account(&testkit::account_row("acc-b", "entropy"))
+            .expect("insert acc-b");
+        sync.insert("acc-a".to_string(), fake_a.clone());
+        sync.insert("acc-b".to_string(), fake_b.clone());
+        testkit::seed_instrument(&db, "hyperliquid", "BTC-USD", now);
+        testkit::seed_instrument(&db, "entropy", "io:BTC", now);
+
+        let saved = crate::strategy::save_rotation_strategy(
+            &db,
+            &sync,
+            crate::strategy::rotation::SaveRotationStrategyInput {
+                id: None,
+            pair_id: None,
+                leg_a: crate::strategy::LegRef {
+                    account_id: "acc-a".to_string(),
+                    exchange_id: "hyperliquid".to_string(),
+                    symbol: String::new(),
+                },
+                leg_b: crate::strategy::LegRef {
+                    account_id: "acc-b".to_string(),
+                    exchange_id: "entropy".to_string(),
+                    symbol: String::new(),
+                },
+                params: crate::strategy::rotation::RotationParams::default(),
+                enabled: true,
+                record_only: false,
+            },
+        )
+        .expect("save rotation strategy");
+        let strategy_id = saved.instance.id.clone();
+        assert!(saved.instance.leg_a.symbol.is_empty());
+
+        let rot_state = crate::strategy::rotation::state_machine::RotationState {
+            phase: crate::strategy::rotation::state_machine::RotationPhase::Holding,
+            active_symbol: Some("BTC".to_string()),
+            leg_a_symbol: Some("BTC-USD".to_string()),
+            leg_b_symbol: Some("io:BTC".to_string()),
+            ..Default::default()
+        };
+        crate::strategy::rotation::store::save_rotation_state(
+            &db,
+            &strategy_id,
+            &rot_state,
+            false,
+            now,
+        )
+        .expect("save rotation state");
+
+        let pos_a = crate::core::types::LivePosition {
+            symbol: "BTC-USD".to_string(),
+            side: "long".to_string(),
+            qty: 0.05,
+            entry_price: 90_000.0,
+            mark_price: 90_000.0,
+            unrealized_pnl: 0.0,
+            liquidation_price: None,
+            margin_used: None,
+            is_isolated: None,
+            leverage: None,
+            cum_funding_usd: None,
+        };
+        fake_a
+            .fill_fraction
+            .lock()
+            .expect("fill_fraction lock")
+            .insert("acc-a".to_string(), 1.0);
+        *fake_a.rest_positions.lock().expect("rest_positions a") = Some(Ok(vec![pos_a.clone()]));
+        *fake_b.rest_positions.lock().expect("rest_positions b") = Some(Ok(vec![]));
+
+        let bus = crate::bus::EventBus::new(16);
+        let catalog = Arc::new(crate::market::catalog::MarketCatalog::with_db(
+            bus.clone(),
+            db.clone(),
+        ));
+        let streams = Arc::new(crate::data_engine::realtime::RealtimeEngine::new(
+            bus.clone(),
+            catalog.clone(),
+            None,
+        ));
+        {
+            let map = sync.live_map();
+            let mut m = map.write().expect("live_map write");
+            m.insert(
+                "acc-a".to_string(),
+                testkit::live_account("acc-a", "hyperliquid", vec![pos_a], now),
+            );
+            m.insert(
+                "acc-b".to_string(),
+                testkit::live_account("acc-b", "entropy", vec![], now),
+            );
+        }
+        streams.inject_book(
+            &("hyperliquid".to_string(), "BTC-USD".to_string()),
+            testkit::order_book(
+                "hyperliquid",
+                "BTC-USD",
+                &[(90_000.0, 1.0)],
+                &[(90_010.0, 1.0)],
+                now,
+            ),
+        );
+
+        let exec = ExecDeps {
+            orders: Arc::new(crate::store::orders::OrderStore::new()),
+            sync,
+            streams,
+            catalog,
+            bus,
+        };
+        let cache = crate::strategy::rotation::exec::RotationRuntimeCache::new();
+        let summary = close_strategy_positions_with_context(
+            &exec,
+            &db,
+            &strategy_id,
+            None,
+            Some(&cache),
+            None,
+            None,
+        )
+        .await
+        .expect("manual close should flatten BTC-USD position");
+
+        assert!(
+            summary.contains("已平仓 1 条腿"),
+            "must close leg A instead of falsely reporting flat; got: {summary}"
+        );
+        let placed = fake_a.placed.lock().expect("placed lock").clone();
+        assert!(!placed.is_empty(), "expected reduce-only close order on leg A");
+        assert_eq!(placed[0].symbol, "BTC-USD");
+        assert_eq!(placed[0].side, "sell");
+        assert!(placed[0].reduce_only);
+        assert_eq!(
+            crate::strategy::rotation::store::load_rotation_state(&db, &strategy_id).phase,
+            crate::strategy::rotation::state_machine::RotationPhase::Idle
+        );
+        assert!(remove_strategy_round_lock(&strategy_id));
+    }
+
+    #[tokio::test]
+    async fn close_strategy_positions_cancels_protective_tpsl_orders_when_flat_and_after_flatten() {
+        let now = now_ms();
+        let (db, _dir) = testkit::temp_db();
+        let sync = Arc::new(crate::market::sync::SyncManager::new());
+        let fake_a = Arc::new(testkit::FakeStrategyAdapter::new("hyperliquid"));
+        let fake_b = Arc::new(testkit::FakeStrategyAdapter::new("entropy"));
+        db.insert_account(&testkit::account_row("acc-a", "hyperliquid"))
+            .expect("insert acc-a");
+        db.insert_account(&testkit::account_row("acc-b", "entropy"))
+            .expect("insert acc-b");
+        sync.insert("acc-a".to_string(), fake_a.clone());
+        sync.insert("acc-b".to_string(), fake_b.clone());
+
+        let saved = crate::strategy::save_rotation_strategy(
+            &db,
+            &sync,
+            crate::strategy::rotation::SaveRotationStrategyInput {
+                id: None,
+            pair_id: None,
+                leg_a: crate::strategy::LegRef {
+                    account_id: "acc-a".to_string(),
+                    exchange_id: "hyperliquid".to_string(),
+                    symbol: String::new(),
+                },
+                leg_b: crate::strategy::LegRef {
+                    account_id: "acc-b".to_string(),
+                    exchange_id: "entropy".to_string(),
+                    symbol: String::new(),
+                },
+                params: crate::strategy::rotation::RotationParams::default(),
+                enabled: true,
+                record_only: false,
+            },
+        )
+        .expect("save rotation strategy");
+        let strategy_id = saved.instance.id.clone();
+        let rot_state = crate::strategy::rotation::state_machine::RotationState {
+            phase: crate::strategy::rotation::state_machine::RotationPhase::Holding,
+            active_symbol: Some("BTC".to_string()),
+            leg_a_symbol: Some("BTC-USD".to_string()),
+            leg_b_symbol: Some("io:BTC".to_string()),
+            ..Default::default()
+        };
+        crate::strategy::rotation::store::save_rotation_state(
+            &db,
+            &strategy_id,
+            &rot_state,
+            false,
+            now,
+        )
+        .expect("save rotation state");
+
+        *fake_a.rest_positions.lock().expect("rest_positions a") = Some(Ok(vec![]));
+        *fake_b.rest_positions.lock().expect("rest_positions b") = Some(Ok(vec![]));
+        {
+            let map = sync.live_map();
+            let mut m = map.write().expect("live_map write");
+            m.insert(
+                "acc-a".to_string(),
+                testkit::live_account("acc-a", "hyperliquid", vec![], now),
+            );
+            m.insert(
+                "acc-b".to_string(),
+                testkit::live_account("acc-b", "entropy", vec![], now),
+            );
+        }
+
+        let orders = Arc::new(crate::store::orders::OrderStore::new());
+        let mk_protect = |cid: &str, acc: &str, ex: &str, sym: &str, tpsl: &str| {
+            crate::core::types::OrderInfo {
+                order_id: format!("oid-{cid}"),
+                client_order_id: cid.to_string(),
+                account_id: acc.to_string(),
+                exchange_id: ex.to_string(),
+                symbol: sym.to_string(),
+                side: "sell".to_string(),
+                order_type: "limit".to_string(),
+                quantity: 0.05,
+                price: Some(85_000.0),
+                filled_quantity: 0.0,
+                remaining_quantity: 0.05,
+                average_fill_price: None,
+                status: crate::core::types::OrderStatus::Open,
+                reduce_only: true,
+                trigger_px: Some(85_000.0),
+                tpsl: Some(tpsl.to_string()),
+                is_position_tpsl: true,
+                error: None,
+                created_at: now,
+                updated_at: now,
+                origin: format!("protect:{strategy_id}:{tpsl}"),
+            }
+        };
+        orders.insert(mk_protect("p-a", "acc-a", "hyperliquid", "BTC-USD", "sl"));
+        orders.insert(mk_protect("p-b", "acc-b", "entropy", "io:BTC", "tp"));
+
+        let bus = crate::bus::EventBus::new(16);
+        let catalog = Arc::new(crate::market::catalog::MarketCatalog::with_db(
+            bus.clone(),
+            db.clone(),
+        ));
+        let streams = Arc::new(crate::data_engine::realtime::RealtimeEngine::new(
+            bus.clone(),
+            catalog.clone(),
+            None,
+        ));
+        let exec = ExecDeps {
+            orders: orders.clone(),
+            sync,
+            streams,
+            catalog,
+            bus,
+        };
+        let cache = crate::strategy::rotation::exec::RotationRuntimeCache::new();
+        let summary = close_strategy_positions_with_context(
+            &exec,
+            &db,
+            &strategy_id,
+            None,
+            Some(&cache),
+            None,
+            None,
+        )
+        .await
+        .expect("manual close on flat rotation strategy should succeed");
+        assert!(summary.contains("无持仓"), "got: {summary}");
+        let cancels_a = fake_a.cancels.lock().expect("cancels a").clone();
+        let cancels_b = fake_b.cancels.lock().expect("cancels b").clone();
+        assert!(
+            cancels_a.iter().any(|(id, sym)| id == "p-a" && sym == "BTC-USD"),
+            "protective SL order on leg A must be canceled; got {cancels_a:?}"
+        );
+        assert!(
+            cancels_b.iter().any(|(id, sym)| id == "p-b" && sym == "io:BTC"),
+            "protective TP order on leg B must be canceled; got {cancels_b:?}"
+        );
+        assert!(remove_strategy_round_lock(&strategy_id));
+    }
+
+    #[test]
+    fn clear_cancel_if_enabled_on_drop_respects_control_epoch_and_db_state() {
+        let env = testkit::pair_env(1000, testkit::input());
+        let id = env.instance.id.clone();
+        let flag = get_or_create_cancel_flag(&id);
+
+        // Case 1: DB enabled and last waiter exits => Drop clears cancel flag.
+        let epoch1 = signal_strategy_cancel_with_epoch(&id);
+        {
+            let _guard = super::ClearCancelIfEnabledOnDrop {
+                db: &env.db,
+                strategy_id: &id,
+                epoch: epoch1,
+            };
+        }
+        assert!(
+            !flag.load(std::sync::atomic::Ordering::Acquire),
+            "guard must clear cancel flag when DB enabled and last waiter drops"
+        );
+
+        // Case 2: concurrent disable -> enable while waiter is held => enable keeps
+        // cancel=true while waiter > 0; dropping the waiter clears cancel=false (no stuck canceled).
+        let epoch2 = signal_strategy_cancel_with_epoch(&id);
+        {
+            let _guard = super::ClearCancelIfEnabledOnDrop {
+                db: &env.db,
+                strategy_id: &id,
+                epoch: epoch2,
+            };
+            {
+                let _ctl = strategy_control_lock();
+                set_strategy_enabled(&env.db, &id, false).expect("disable in db");
+                bump_epoch_and_signal_cancel(&id);
+            }
+            {
+                let _ctl = strategy_control_lock();
+                set_strategy_enabled(&env.db, &id, true).expect("re-enable in db");
+                bump_epoch_and_clear_cancel(&id);
+            }
+            assert!(
+                flag.load(std::sync::atomic::Ordering::Acquire),
+                "re-enable must NOT clear cancel flag while a cancel waiter is still held"
+            );
+        }
+        assert!(
+            !flag.load(std::sync::atomic::Ordering::Acquire),
+            "dropping last waiter after disable->enable must clear cancel flag (no stuck canceled)"
+        );
+
+        // Case 3: DB concurrently disabled => Drop must NOT clear cancel flag.
+        let epoch3 = signal_strategy_cancel_with_epoch(&id);
+        set_strategy_enabled(&env.db, &id, false).expect("disable in db");
+        {
+            let _guard = super::ClearCancelIfEnabledOnDrop {
+                db: &env.db,
+                strategy_id: &id,
+                epoch: epoch3,
+            };
+        }
+        assert!(
+            flag.load(std::sync::atomic::Ordering::Acquire),
+            "guard must NOT clear cancel flag when SQLite reports enabled == false"
+        );
+
+        clear_strategy_control_epoch(&id);
+        let _ = remove_strategy_round_lock(&id);
+    }
+
+    #[test]
+    fn concurrent_cancel_waiters_only_clear_on_last_exit() {
+        let env = testkit::pair_env(1000, testkit::input());
+        let id = env.instance.id.clone();
+        let flag = get_or_create_cancel_flag(&id);
+
+        let e1 = signal_strategy_cancel_with_epoch(&id);
+        let g1 = super::ClearCancelIfEnabledOnDrop {
+            db: &env.db,
+            strategy_id: &id,
+            epoch: e1,
+        };
+        let e2 = signal_strategy_cancel_with_epoch(&id);
+        let g2 = super::ClearCancelIfEnabledOnDrop {
+            db: &env.db,
+            strategy_id: &id,
+            epoch: e2,
+        };
+        assert_eq!(e1, e2);
+        assert!(flag.load(std::sync::atomic::Ordering::Acquire));
+
+        // First waiter exits: cancel MUST remain true because g2 is still active.
+        drop(g1);
+        assert!(
+            flag.load(std::sync::atomic::Ordering::Acquire),
+            "first waiter exit must NOT clear cancel flag while second waiter is held"
+        );
+
+        // Second (last) waiter exits with DB enabled: cancel MUST now clear.
+        drop(g2);
+        assert!(
+            !flag.load(std::sync::atomic::Ordering::Acquire),
+            "last waiter exit must clear cancel flag when DB enabled"
+        );
+
+        clear_strategy_control_epoch(&id);
+        let _ = remove_strategy_round_lock(&id);
+    }
+
+    #[test]
+    fn signal_and_clear_cancel_with_epoch_are_atomic() {
+        let id = format!("test-atomic-ctrl-{}", uuid::Uuid::new_v4());
+        let flag = get_or_create_cancel_flag(&id);
+        assert!(!flag.load(std::sync::atomic::Ordering::Acquire));
+
+        let e0 = signal_strategy_cancel_with_epoch(&id);
+        assert_eq!(e0, 0);
+        assert!(flag.load(std::sync::atomic::Ordering::Acquire));
+
+        // Wrong epoch must not clear cancel flag.
+        assert!(!clear_strategy_cancel_if_epoch(&id, e0.wrapping_add(1)));
+        assert!(flag.load(std::sync::atomic::Ordering::Acquire));
+
+        // Releasing waiter with allow_clear=true clears cancel flag when last waiter exits.
+        assert!(release_strategy_cancel_waiter(&id, true));
+        assert!(!flag.load(std::sync::atomic::Ordering::Acquire));
+
+        // bump_epoch_and_signal_cancel advances epoch strictly and sets cancel=true.
+        let e1 = bump_epoch_and_signal_cancel(&id);
+        assert!(e1 > e0);
+        assert_eq!(strategy_control_epoch(&id), e1);
+        assert!(flag.load(std::sync::atomic::Ordering::Acquire));
+
+        // Stale epoch e0 must not clear after bump.
+        assert!(!clear_strategy_cancel_if_epoch(&id, e0));
+        assert!(flag.load(std::sync::atomic::Ordering::Acquire));
+
+        // bump_epoch_and_clear_cancel advances epoch strictly and sets cancel=false when waiters==0.
+        let e2 = bump_epoch_and_clear_cancel(&id);
+        assert!(e2 > e1);
+        assert_eq!(strategy_control_epoch(&id), e2);
+        assert!(!flag.load(std::sync::atomic::Ordering::Acquire));
+
+        // Re-signal returns e2 atomically and keeps cancel=true while waiter is held.
+        let e2_sig = signal_strategy_cancel_with_epoch(&id);
+        assert_eq!(e2_sig, e2);
+        assert!(flag.load(std::sync::atomic::Ordering::Acquire));
+        let e3 = bump_epoch_and_clear_cancel(&id);
+        assert!(e3 > e2);
+        assert!(
+            flag.load(std::sync::atomic::Ordering::Acquire),
+            "bump_epoch_and_clear_cancel must keep cancel=true while waiter is held"
+        );
+        assert!(release_strategy_cancel_waiter(&id, true));
+        assert!(!flag.load(std::sync::atomic::Ordering::Acquire));
+
+        clear_strategy_control_epoch(&id);
+        let _ = remove_strategy_round_lock(&id);
+    }
+}
 
 #[cfg(test)]
 pub(crate) mod tests;

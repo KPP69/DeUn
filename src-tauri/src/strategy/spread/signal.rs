@@ -16,7 +16,7 @@
 use rust_decimal::prelude::ToPrimitive;
 use rust_decimal::Decimal;
 
-use crate::core::precision::{align_down, align_qty_pair, align_up, is_flat, lcm_decimal, to_decimal};
+use crate::core::precision::{align_down, align_qty_pair, align_up, lcm_decimal, to_decimal};
 
 pub use crate::strategy::guard::{BookSnapshot, MarketSpec};
 use crate::strategy::SpreadParams;
@@ -61,6 +61,13 @@ pub const STALE_MS: i64 = 10_000;
 
 /// Closing target sits halfway between midline (0.0) and the opposite band (1.0).
 pub const CLOSE_BAND_RATIO: f64 = 0.5;
+
+/// Unified flatness predicate shared by signal evaluation and engine execution:
+/// sub-1-step dust (`|qty| < step`) cannot be closed by even a single step and
+/// counts as flat.
+pub(crate) fn is_flat_pos(qty: f64, step: f64) -> bool {
+    crate::core::precision::is_order_flat(qty, step)
+}
 
 
 
@@ -126,25 +133,37 @@ fn walk_depth(
     loop {
         if rem_a <= 0.0 {
             let Some(l) = levels_a.get(i) else { break };
+            if !l.1.is_finite() || l.1 <= 0.0 {
+                break;
+            }
             rem_a = l.1;
             i += 1;
         }
         if rem_b <= 0.0 {
             let Some(l) = levels_b.get(j) else { break };
+            if !l.1.is_finite() || l.1 <= 0.0 {
+                break;
+            }
             rem_b = l.1;
             j += 1;
         }
+        if !rem_a.is_finite() || rem_a <= 0.0 || !rem_b.is_finite() || rem_b <= 0.0 {
+            break;
+        }
         let (px_a, px_b) = (levels_a[i - 1].0, levels_b[j - 1].0);
+        if !(px_a > 0.0 && px_b > 0.0 && px_a.is_finite() && px_b.is_finite()) {
+            break;
+        }
         let (net_a, gross_b) = if sell_a {
             (px_a * (1.0 - fee_a), px_b * (1.0 + fee_b) * (1.0 + theta))
         } else {
             (px_b * (1.0 - fee_b), px_a * (1.0 + fee_a) * (1.0 + theta))
         };
-        if net_a < gross_b {
+        if !(net_a.is_finite() && gross_b.is_finite()) || net_a < gross_b {
             break;
         }
         let take = rem_a.min(rem_b);
-        if take > 0.0 {
+        if take > 0.0 && take.is_finite() {
             accum += take;
             worst = Some((px_a, px_b));
         }
@@ -172,38 +191,67 @@ pub(crate) fn vwap_for_qty(levels: &[(f64, f64)], qty: f64) -> Option<f64> {
         if rem <= 0.0 {
             break;
         }
-        let take = rem.min(sz.max(0.0));
-        if take > 0.0 {
+        if !(px.is_finite() && px > 0.0 && sz.is_finite() && sz > 0.0) {
+            break;
+        }
+        let take = rem.min(sz);
+        if take > 0.0 && take.is_finite() {
             notional += take * px;
             filled += take;
             rem -= take;
         }
     }
-    if filled > 0.0 {
-        Some(notional / filled)
+    if filled > 0.0 && filled.is_finite() && notional.is_finite() {
+        let vwap = notional / filled;
+        if vwap.is_finite() && vwap > 0.0 {
+            Some(vwap)
+        } else {
+            None
+        }
     } else {
         None
     }
 }
 
-/// Deepest price level actually touched when sweeping `qty` across `levels`.
-pub(crate) fn marginal_px_for_qty(levels: &[(f64, f64)], qty: f64) -> Option<f64> {
+/// Single-pass sweep returning `(vwap, marginal_px)` for `qty` across `levels`.
+pub(crate) fn sweep_vwap_and_marginal(
+    levels: &[(f64, f64)],
+    qty: f64,
+) -> (Option<f64>, Option<f64>) {
     if !(qty > 0.0 && qty.is_finite()) {
-        return None;
+        return (None, None);
     }
     let mut rem = qty;
+    let mut notional = 0.0;
+    let mut filled = 0.0;
     let mut last_px = None;
     for &(px, sz) in levels {
         if rem <= 1e-12 {
             break;
         }
-        let take = rem.min(sz.max(0.0));
-        if take > 0.0 {
+        if !(px.is_finite() && px > 0.0 && sz.is_finite() && sz > 0.0) {
+            break;
+        }
+        let take = rem.min(sz);
+        if take > 0.0 && take.is_finite() {
+            notional += take * px;
+            filled += take;
             last_px = Some(px);
             rem -= take;
         }
     }
-    last_px
+    let vwap = if filled > 0.0 && filled.is_finite() && notional.is_finite() {
+        let v = notional / filled;
+        (v.is_finite() && v > 0.0).then_some(v)
+    } else {
+        None
+    };
+    (vwap, last_px.filter(|&p| p.is_finite() && p > 0.0))
+}
+
+/// Deepest price level actually touched when sweeping `qty` across `levels`.
+pub(crate) fn marginal_px_for_qty(levels: &[(f64, f64)], qty: f64) -> Option<f64> {
+    sweep_vwap_and_marginal(levels, qty).1
 }
 
 /// Evaluate one spread instance. Returns the two leg intents
@@ -220,34 +268,51 @@ pub(crate) fn marginal_px_for_qty(levels: &[(f64, f64)], qty: f64) -> Option<f64
 ///   `take_fraction` and the per-order notional (margin * leverage,
 ///   per leg), step-aligned, and above both legs' minimum notional.
 /// - (f) Limit = the opposite side's top price × (1 ∓ protection).
-// Eight parameters is the spec-fixed signature (two books, two
-// specs, params, armed state, net qty, now) — not a smell to
-// refactor away.
-#[allow(clippy::too_many_arguments)]
+///
+/// Combined order-book snapshot and contract spec for one leg in signal evaluation.
+#[derive(Clone, Copy, Debug)]
+pub struct LegMarket<'a> {
+    pub book: &'a BookSnapshot,
+    pub spec: &'a MarketSpec,
+}
+
 pub fn evaluate(
-    a: &BookSnapshot,
-    b: &BookSnapshot,
-    spec_a: &MarketSpec,
-    spec_b: &MarketSpec,
+    leg_a: LegMarket<'_>,
+    leg_b: LegMarket<'_>,
     p: &SpreadParams,
     st: &mut SpreadState,
     net_qty: f64,
     now_ms: i64,
 ) -> Option<Vec<PlaceIntent>> {
-    evaluate_detailed(a, b, spec_a, spec_b, p, st, net_qty, now_ms).map(|d| d.intents)
+    evaluate_detailed(leg_a, leg_b, p, st, net_qty, now_ms).map(|d| d.intents)
 }
 
-#[allow(clippy::too_many_arguments)]
+/// Pure-`Decimal` minimum retained remainder quantity aligned up to `lcm` so
+/// `aligned * px >= min` holds without `f64` rounding fallback.
+fn min_rem_qty_decimal(min: Decimal, px: Decimal, lcm: Decimal) -> Decimal {
+    if min <= Decimal::ZERO || px <= Decimal::ZERO || lcm <= Decimal::ZERO {
+        return Decimal::ZERO;
+    }
+    let Some(need) = min.checked_div(px) else {
+        return Decimal::MAX;
+    };
+    let mut aligned = align_up(need, lcm);
+    if aligned.checked_mul(px).is_some_and(|n| n < min) {
+        aligned = aligned.checked_add(lcm).unwrap_or(Decimal::MAX);
+    }
+    aligned
+}
+
 pub fn evaluate_detailed(
-    a: &BookSnapshot,
-    b: &BookSnapshot,
-    spec_a: &MarketSpec,
-    spec_b: &MarketSpec,
+    leg_a: LegMarket<'_>,
+    leg_b: LegMarket<'_>,
     p: &SpreadParams,
     st: &mut SpreadState,
     net_qty: f64,
     now_ms: i64,
 ) -> Option<EvaluateDetail> {
+    let LegMarket { book: a, spec: spec_a } = leg_a;
+    let LegMarket { book: b, spec: spec_b } = leg_b;
     if now_ms - a.last_update_ms > STALE_MS || now_ms - b.last_update_ms > STALE_MS {
         st.clear();
         return None;
@@ -284,9 +349,9 @@ pub fn evaluate_detailed(
     // Sub-1-step dust on leg A (`|net_qty| < spec_a.step_size`) cannot be closed
     // by even a single step on A and counts as flat (never uses `max(step_a, step_b)`
     // so asymmetric step pairs like 0.01 vs 1.0 are not falsely treated as flat).
-    let is_flat_pos = is_flat(net_qty, spec_a.step_size) || net_qty.abs() < spec_a.step_size;
-    let sell_is_closing = !is_flat_pos && net_qty > 0.0;
-    let buy_is_closing = !is_flat_pos && net_qty < 0.0;
+    let flat_pos = is_flat_pos(net_qty, spec_a.step_size);
+    let sell_is_closing = !flat_pos && net_qty > 0.0;
+    let buy_is_closing = !flat_pos && net_qty < 0.0;
     let eff_upper = if sell_is_closing {
         p.upper_bps.max(0.0) * CLOSE_BAND_RATIO
     } else {
@@ -306,11 +371,15 @@ pub fn evaluate_detailed(
     // closing direction first so a saturated adding direction can never shadow
     // a valid close signal.
     let can_add = !p.close_only && pos_usd + 1e-6 < max_pos_usd;
-    let dir = if is_flat_pos {
-        if sell_ok {
-            Some(Dir::SellA)
-        } else if buy_ok {
-            Some(Dir::BuyA)
+    let dir = if flat_pos {
+        if !p.close_only {
+            if sell_ok {
+                Some(Dir::SellA)
+            } else if buy_ok {
+                Some(Dir::BuyA)
+            } else {
+                None
+            }
         } else {
             None
         }
@@ -333,18 +402,22 @@ pub fn evaluate_detailed(
         st.clear();
         return None;
     };
-    // (c) persistence gate: a new direction re-arms from now.
+    // (c) persistence gate: zero-allocation fast-path when `persist_sec <= 0`.
     let side = match dir {
         Dir::SellA => "sell_a",
         Dir::BuyA => "buy_a",
     };
-    if st.armed_side.as_deref() != Some(side) {
-        st.armed_side = Some(side.to_string());
-        st.armed_at_ms = Some(now_ms);
-    }
-    let armed_at = st.armed_at_ms.unwrap_or(now_ms);
-    if now_ms - armed_at < (p.persist_sec * 1000.0) as i64 {
-        return None;
+    if p.persist_sec > 0.0 {
+        if st.armed_side.as_deref() != Some(side) {
+            st.armed_side = Some(side.to_string());
+            st.armed_at_ms = Some(now_ms);
+        }
+        let armed_at = st.armed_at_ms.unwrap_or(now_ms);
+        if now_ms - armed_at < (p.persist_sec * 1000.0) as i64 {
+            return None;
+        }
+    } else if st.armed_side.is_some() || st.armed_at_ms.is_some() {
+        st.clear();
     }
     // (e) quantity: executable depth must clear the full band + fees
     // (not just fees + protection), capped, step-aligned. Only clear
@@ -365,7 +438,10 @@ pub fn evaluate_detailed(
     // I-6: Price notional caps off the conservative upper bound of walked prices
     // (`max(worst_px, best_bid)` on bid-sweeping legs, `worst_px` on ask-sweeping
     // legs) so multi-level sweeps can never exceed `margin * leverage`.
-    let is_closing = !is_flat_pos
+    if !p.take_fraction.is_finite() || p.take_fraction <= 0.0 {
+        return None;
+    }
+    let is_closing = !flat_pos
         && ((net_qty > 0.0 && dir == Dir::SellA) || (net_qty < 0.0 && dir == Dir::BuyA));
     let raw_qty = if is_closing {
         // Closing orders are never truncated by `cap_a`/`cap_b` (whose base qty
@@ -439,14 +515,7 @@ pub fn evaluate_detailed(
             let min_rem_for = |min_opt: Option<f64>, px: f64| -> Decimal {
                 match min_opt {
                     Some(min) if min > 0.0 && px > 0.0 => {
-                        let need = to_decimal(min)
-                            .checked_div(to_decimal(px))
-                            .unwrap_or(Decimal::ZERO);
-                        let mut aligned = align_up(need, lcm);
-                        if aligned.to_f64().unwrap_or(0.0) * px < min {
-                            aligned += lcm;
-                        }
-                        aligned
+                        min_rem_qty_decimal(to_decimal(min), to_decimal(px), lcm)
                     }
                     _ => Decimal::ZERO,
                 }
@@ -472,36 +541,57 @@ pub fn evaluate_detailed(
     // whether an opening/adding leg passes `min_notional` (prevents single-leg naked fills).
     let slip_bps = p.effective_leg_slippage_bps();
     let prot = slip_bps / 10_000.0;
-    let lim_base_a = marginal_px_for_qty(levels_a, qty).unwrap_or(worst_px_a);
-    let lim_base_b = marginal_px_for_qty(levels_b, qty).unwrap_or(worst_px_b);
+    let (vwap_a_opt, marg_a_opt) = sweep_vwap_and_marginal(levels_a, qty);
+    let (vwap_b_opt, marg_b_opt) = sweep_vwap_and_marginal(levels_b, qty);
+    let lim_base_a = marg_a_opt.unwrap_or(worst_px_a);
+    let lim_base_b = marg_b_opt.unwrap_or(worst_px_b);
     let (raw_lim_a, raw_lim_b, buy_a, buy_b) = match dir {
         Dir::SellA => (lim_base_a * (1.0 - prot), lim_base_b * (1.0 + prot), false, true),
         Dir::BuyA => (lim_base_a * (1.0 + prot), lim_base_b * (1.0 - prot), true, false),
     };
     if !is_full_close {
-        let aligned_lim = |raw: f64, tick: f64, is_buy: bool| -> Decimal {
-            let d = to_decimal(raw);
-            let t = to_decimal(tick);
-            if t > Decimal::ZERO {
-                crate::core::precision::align_price_for_taker(d, t, is_buy)
-            } else {
-                d
+        let min_a = spec_a.min_notional.filter(|&m| m > 0.0);
+        let min_b = spec_b.min_notional.filter(|&m| m > 0.0);
+        // Conservative f64 lower-bound fast-path avoids Decimal alignment when well above min_notional.
+        let need_dec_a = min_a.is_some_and(|min| {
+            raw_lim_a.min(lim_base_a) - spec_a.tick_size.max(0.0) <= min / qty * 1.001
+        });
+        let need_dec_b = min_b.is_some_and(|min| {
+            raw_lim_b.min(lim_base_b) - spec_b.tick_size.max(0.0) <= min / qty * 1.001
+        });
+        if need_dec_a || need_dec_b {
+            let aligned_lim = |raw: f64, tick: f64, is_buy: bool| -> Decimal {
+                let d = to_decimal(raw);
+                let t = to_decimal(tick);
+                if t > Decimal::ZERO {
+                    crate::core::precision::align_price_for_taker(d, t, is_buy)
+                } else {
+                    d
+                }
+            };
+            let qty_dec = to_decimal(qty);
+            if need_dec_a {
+                if let Some(min) = min_a {
+                    let eff_px_a = aligned_lim(raw_lim_a, spec_a.tick_size, buy_a)
+                        .min(to_decimal(lim_base_a));
+                    if eff_px_a * qty_dec < to_decimal(min) {
+                        return None;
+                    }
+                }
             }
-        };
-        let qty_dec = to_decimal(qty);
-        if let Some(min) = spec_a.min_notional {
-            if aligned_lim(raw_lim_a, spec_a.tick_size, buy_a) * qty_dec < to_decimal(min) {
-                return None;
-            }
-        }
-        if let Some(min) = spec_b.min_notional {
-            if aligned_lim(raw_lim_b, spec_b.tick_size, buy_b) * qty_dec < to_decimal(min) {
-                return None;
+            if need_dec_b {
+                if let Some(min) = min_b {
+                    let eff_px_b = aligned_lim(raw_lim_b, spec_b.tick_size, buy_b)
+                        .min(to_decimal(lim_base_b));
+                    if eff_px_b * qty_dec < to_decimal(min) {
+                        return None;
+                    }
+                }
             }
         }
     }
-    let vwap_a = vwap_for_qty(levels_a, qty).unwrap_or(worst_px_a);
-    let vwap_b = vwap_for_qty(levels_b, qty).unwrap_or(worst_px_b);
+    let vwap_a = vwap_a_opt.unwrap_or(worst_px_a);
+    let vwap_b = vwap_b_opt.unwrap_or(worst_px_b);
     let exec_net_bps = match dir {
         Dir::SellA if vwap_b > 0.0 => {
             ((vwap_a * (1.0 - fee_a)) / (vwap_b * (1.0 + fee_b)) - 1.0) * 10_000.0 - p.midline_bps
@@ -585,19 +675,27 @@ mod tests {
 
 
     #[test]
+    fn close_only_never_opens_when_flat_or_sub_step_dust() {
+        let (a, b) = wide_books(1000);
+        let mut p = params();
+        p.close_only = true;
+        let sp = spec(0.01, Some(10.0));
+        let mut st = SpreadState::default();
+        // Sub-1-step dust (`net_qty = 0.007 < step = 0.01`) is treated as flat_pos
+        // and must NEVER open a new position when `close_only == true`.
+        assert!(evaluate(LegMarket { book: &a, spec: &sp }, LegMarket { book: &b, spec: &sp }, &p, &mut st, 0.007, 1000).is_none());
+        assert!(evaluate(LegMarket { book: &a, spec: &sp }, LegMarket { book: &b, spec: &sp }, &p, &mut st, -0.007, 1000).is_none());
+        assert!(evaluate(LegMarket { book: &a, spec: &sp }, LegMarket { book: &b, spec: &sp }, &p, &mut st, 0.0, 1000).is_none());
+        // Control: disabling `close_only` fires on the exact same inputs.
+        p.close_only = false;
+        assert!(evaluate(LegMarket { book: &a, spec: &sp }, LegMarket { book: &b, spec: &sp }, &p, &mut st, 0.007, 1000).is_some());
+    }
+
+    #[test]
     fn fires_above_threshold_flat_book() {
         let (a, b) = wide_books(1000);
         let mut st = SpreadState::default();
-        let intents = evaluate(
-            &a,
-            &b,
-            &spec(0.001, Some(10.0)),
-            &spec(0.001, Some(10.0)),
-            &params(),
-            &mut st,
-            0.0,
-            1000,
-        )
+        let intents = evaluate(LegMarket { book: &a, spec: &spec(0.001, Some(10.0)) }, LegMarket { book: &b, spec: &spec(0.001, Some(10.0)) }, &params(), &mut st, 0.0, 1000)
         .expect("signal fires");
         assert_eq!(intents.len(), 2);
         // A sells at its bid less 2 bps protection; B buys at its ask
@@ -621,30 +719,12 @@ mod tests {
         // Threshold 111.2 bps > the 111.1 bps premium.
         p.upper_bps = 111.2;
         let mut st = SpreadState::default();
-        assert!(evaluate(
-            &a,
-            &b,
-            &spec(0.001, None),
-            &spec(0.001, None),
-            &p,
-            &mut st,
-            0.0,
-            1000
-        )
+        assert!(evaluate(LegMarket { book: &a, spec: &spec(0.001, None) }, LegMarket { book: &b, spec: &spec(0.001, None) }, &p, &mut st, 0.0, 1000)
         .is_none());
         // Exactly at the threshold does not fire either.
         let prem = (91000.0f64 / 90000.0 - 1.0) * 10_000.0;
         p.upper_bps = prem;
-        assert!(evaluate(
-            &a,
-            &b,
-            &spec(0.001, None),
-            &spec(0.001, None),
-            &p,
-            &mut st,
-            0.0,
-            1000
-        )
+        assert!(evaluate(LegMarket { book: &a, spec: &spec(0.001, None) }, LegMarket { book: &b, spec: &spec(0.001, None) }, &p, &mut st, 0.0, 1000)
         .is_none());
     }
 
@@ -655,41 +735,14 @@ mod tests {
         p.persist_sec = 5.0;
         let mut st = SpreadState::default();
         // First sight arms but does not fire.
-        assert!(evaluate(
-            &a,
-            &b,
-            &spec(0.001, None),
-            &spec(0.001, None),
-            &p,
-            &mut st,
-            0.0,
-            1000
-        )
+        assert!(evaluate(LegMarket { book: &a, spec: &spec(0.001, None) }, LegMarket { book: &b, spec: &spec(0.001, None) }, &p, &mut st, 0.0, 1000)
         .is_none());
         assert_eq!(st.armed_side.as_deref(), Some("sell_a"));
         // 4.9s later: still held.
-        assert!(evaluate(
-            &a,
-            &b,
-            &spec(0.001, None),
-            &spec(0.001, None),
-            &p,
-            &mut st,
-            0.0,
-            5900
-        )
+        assert!(evaluate(LegMarket { book: &a, spec: &spec(0.001, None) }, LegMarket { book: &b, spec: &spec(0.001, None) }, &p, &mut st, 0.0, 5900)
         .is_none());
         // 5s: fires.
-        assert!(evaluate(
-            &a,
-            &b,
-            &spec(0.001, None),
-            &spec(0.001, None),
-            &p,
-            &mut st,
-            0.0,
-            6000
-        )
+        assert!(evaluate(LegMarket { book: &a, spec: &spec(0.001, None) }, LegMarket { book: &b, spec: &spec(0.001, None) }, &p, &mut st, 0.0, 6000)
         .is_some());
     }
 
@@ -700,31 +753,13 @@ mod tests {
         let mut p = params();
         p.persist_sec = 5.0;
         let mut st = SpreadState::default();
-        assert!(evaluate(
-            &a,
-            &b,
-            &spec(0.001, None),
-            &spec(0.001, None),
-            &p,
-            &mut st,
-            0.0,
-            1000
-        )
+        assert!(evaluate(LegMarket { book: &a, spec: &spec(0.001, None) }, LegMarket { book: &b, spec: &spec(0.001, None) }, &p, &mut st, 0.0, 1000)
         .is_none());
         assert_eq!(st.armed_side.as_deref(), Some("sell_a"));
         // Mirror books: A ask 90000 / B bid 91000 → buy-A premium 111 bps.
         let a2 = book(&[(89990.0, 1.0)], &[(90000.0, 1.0)], 2000);
         let b2 = book(&[(91000.0, 1.0)], &[(91010.0, 1.0)], 2000);
-        assert!(evaluate(
-            &a2,
-            &b2,
-            &spec(0.001, None),
-            &spec(0.001, None),
-            &p,
-            &mut st,
-            0.0,
-            2000
-        )
+        assert!(evaluate(LegMarket { book: &a2, spec: &spec(0.001, None) }, LegMarket { book: &b2, spec: &spec(0.001, None) }, &p, &mut st, 0.0, 2000)
         .is_none());
         assert_eq!(st.armed_side.as_deref(), Some("buy_a"));
         assert_eq!(st.armed_at_ms, Some(2000));
@@ -736,30 +771,12 @@ mod tests {
         let mut p = params();
         p.persist_sec = 5.0;
         let mut st = SpreadState::default();
-        assert!(evaluate(
-            &a,
-            &b,
-            &spec(0.001, None),
-            &spec(0.001, None),
-            &p,
-            &mut st,
-            0.0,
-            1000
-        )
+        assert!(evaluate(LegMarket { book: &a, spec: &spec(0.001, None) }, LegMarket { book: &b, spec: &spec(0.001, None) }, &p, &mut st, 0.0, 1000)
         .is_none());
         assert!(st.armed_side.is_some());
         // B's book is STALE_MS + 1ms old: stale.
         let b_old = book(&[(89990.0, 1.0)], &[(90000.0, 1.0)], 1000);
-        assert!(evaluate(
-            &a,
-            &b_old,
-            &spec(0.001, None),
-            &spec(0.001, None),
-            &p,
-            &mut st,
-            0.0,
-            1000 + STALE_MS + 1
-        )
+        assert!(evaluate(LegMarket { book: &a, spec: &spec(0.001, None) }, LegMarket { book: &b_old, spec: &spec(0.001, None) }, &p, &mut st, 0.0, 1000 + STALE_MS + 1)
         .is_none());
         assert!(st.armed_side.is_none());
     }
@@ -775,16 +792,7 @@ mod tests {
         p.take_fraction = 1.0;
         p.margin_per_leg_usd = 100_000.0;
         let mut st = SpreadState::default();
-        let intents = evaluate(
-            &a,
-            &b,
-            &spec(0.001, None),
-            &spec(0.001, None),
-            &p,
-            &mut st,
-            0.0,
-            1000,
-        )
+        let intents = evaluate(LegMarket { book: &a, spec: &spec(0.001, None) }, LegMarket { book: &b, spec: &spec(0.001, None) }, &p, &mut st, 0.0, 1000)
         .expect("signal fires");
         // Only the first level pair clears: min(0.02, 0.5) = 0.02.
         assert!((intents[0].quantity - 0.02).abs() < 1e-12);
@@ -795,29 +803,11 @@ mod tests {
         let (a, b) = wide_books(1000);
         // Step 1.0: the 0.055 qty aligns to 0.
         let mut st = SpreadState::default();
-        assert!(evaluate(
-            &a,
-            &b,
-            &spec(1.0, None),
-            &spec(1.0, None),
-            &params(),
-            &mut st,
-            0.0,
-            1000
-        )
+        assert!(evaluate(LegMarket { book: &a, spec: &spec(1.0, None) }, LegMarket { book: &b, spec: &spec(1.0, None) }, &params(), &mut st, 0.0, 1000)
         .is_none());
         // Notional 0.055 * 90000 ≈ 4950 < 5000 min on leg B.
         let mut st = SpreadState::default();
-        assert!(evaluate(
-            &a,
-            &b,
-            &spec(0.001, Some(10.0)),
-            &spec(0.001, Some(5000.0)),
-            &params(),
-            &mut st,
-            0.0,
-            1000
-        )
+        assert!(evaluate(LegMarket { book: &a, spec: &spec(0.001, Some(10.0)) }, LegMarket { book: &b, spec: &spec(0.001, Some(5000.0)) }, &params(), &mut st, 0.0, 1000)
         .is_none());
     }
 
@@ -826,84 +816,30 @@ mod tests {
         let (a, b) = wide_books(1000);
         let mut st = SpreadState::default();
         // Flat: sell-A signal fires.
-        assert!(evaluate(
-            &a,
-            &b,
-            &spec(0.001, None),
-            &spec(0.001, None),
-            &params(),
-            &mut st,
-            0.0,
-            1000
-        )
+        assert!(evaluate(LegMarket { book: &a, spec: &spec(0.001, None) }, LegMarket { book: &b, spec: &spec(0.001, None) }, &params(), &mut st, 0.0, 1000)
         .is_some());
         // Short A (-0.1): only the buy-A direction may fire; the
         // sell-A signal is ignored.
         let mut st = SpreadState::default();
-        assert!(evaluate(
-            &a,
-            &b,
-            &spec(0.001, None),
-            &spec(0.001, None),
-            &params(),
-            &mut st,
-            -0.1,
-            1000
-        )
+        assert!(evaluate(LegMarket { book: &a, spec: &spec(0.001, None) }, LegMarket { book: &b, spec: &spec(0.001, None) }, &params(), &mut st, -0.1, 1000)
         .is_none());
         // Long A (+0.1): the sell-A signal fires (close direction).
         let mut st = SpreadState::default();
-        assert!(evaluate(
-            &a,
-            &b,
-            &spec(0.001, None),
-            &spec(0.001, None),
-            &params(),
-            &mut st,
-            0.1,
-            1000
-        )
+        assert!(evaluate(LegMarket { book: &a, spec: &spec(0.001, None) }, LegMarket { book: &b, spec: &spec(0.001, None) }, &params(), &mut st, 0.1, 1000)
         .is_some());
         // A dust position below one step counts as flat.
         let mut st = SpreadState::default();
-        assert!(evaluate(
-            &a,
-            &b,
-            &spec(0.001, None),
-            &spec(0.001, None),
-            &params(),
-            &mut st,
-            0.0005,
-            1000
-        )
+        assert!(evaluate(LegMarket { book: &a, spec: &spec(0.001, None) }, LegMarket { book: &b, spec: &spec(0.001, None) }, &params(), &mut st, 0.0005, 1000)
         .is_some());
         // Mirror: short A + buy-A signal fires.
         let a2 = book(&[(89990.0, 1.0)], &[(90000.0, 1.0)], 1000);
         let b2 = book(&[(91000.0, 1.0)], &[(91010.0, 1.0)], 1000);
         let mut st = SpreadState::default();
-        assert!(evaluate(
-            &a2,
-            &b2,
-            &spec(0.001, None),
-            &spec(0.001, None),
-            &params(),
-            &mut st,
-            -0.1,
-            1000
-        )
+        assert!(evaluate(LegMarket { book: &a2, spec: &spec(0.001, None) }, LegMarket { book: &b2, spec: &spec(0.001, None) }, &params(), &mut st, -0.1, 1000)
         .is_some());
         // Long A + buy-A signal is ignored (would add).
         let mut st = SpreadState::default();
-        assert!(evaluate(
-            &a2,
-            &b2,
-            &spec(0.001, None),
-            &spec(0.001, None),
-            &params(),
-            &mut st,
-            0.1,
-            1000
-        )
+        assert!(evaluate(LegMarket { book: &a2, spec: &spec(0.001, None) }, LegMarket { book: &b2, spec: &spec(0.001, None) }, &params(), &mut st, 0.1, 1000)
         .is_none());
     }
 
@@ -915,16 +851,7 @@ mod tests {
         p.fee_bps_a = 100.0;
         p.fee_bps_b = 100.0;
         let mut st = SpreadState::default();
-        assert!(evaluate(
-            &a,
-            &b,
-            &spec(0.001, None),
-            &spec(0.001, None),
-            &p,
-            &mut st,
-            0.0,
-            1000
-        )
+        assert!(evaluate(LegMarket { book: &a, spec: &spec(0.001, None) }, LegMarket { book: &b, spec: &spec(0.001, None) }, &p, &mut st, 0.0, 1000)
         .is_none());
     }
 
@@ -951,16 +878,7 @@ mod tests {
         let mut p = params();
         p.margin_per_leg_usd = 100_000.0;
         let mut st = SpreadState::default();
-        let intents = evaluate(
-            &a,
-            &b,
-            &spec(0.001, None),
-            &spec(0.001, None),
-            &p,
-            &mut st,
-            0.0,
-            1000,
-        )
+        let intents = evaluate(LegMarket { book: &a, spec: &spec(0.001, None) }, LegMarket { book: &b, spec: &spec(0.001, None) }, &p, &mut st, 0.0, 1000)
         .expect("fires across both levels");
         assert!((intents[0].quantity - 0.06).abs() < 1e-12);
         // Sell limit must price off deepest walked level (90950), not L1 (91000).
@@ -987,30 +905,41 @@ mod tests {
         // Already short A by 0.75 ($7,520 => u = 0.752 > 0.5 => ramp ~ 10.08 bps).
         // Adding short A needs > 20 + 10.08 = 30.08 bps -> 25 bps must NOT fire.
         let mut st = SpreadState::default();
-        assert!(evaluate(&a, &b, &spec(0.001, None), &spec(0.001, None), &p, &mut st, -0.75, 1000).is_none());
+        assert!(evaluate(LegMarket { book: &a, spec: &spec(0.001, None) }, LegMarket { book: &b, spec: &spec(0.001, None) }, &p, &mut st, -0.75, 1000).is_none());
         // Holding long A (+0.75): SellA is CLOSING -> 0 inventory skew -> 25 > 20 FIRES!
         let mut st2 = SpreadState::default();
-        assert!(evaluate(&a, &b, &spec(0.001, None), &spec(0.001, None), &p, &mut st2, 0.75, 1000).is_some());
+        assert!(evaluate(LegMarket { book: &a, spec: &spec(0.001, None) }, LegMarket { book: &b, spec: &spec(0.001, None) }, &p, &mut st2, 0.75, 1000).is_some());
     }
 
     #[test]
-    fn leg_slippage_bps_controls_ioc_protection_and_defaults_to_20() {
+    fn leg_slippage_bps_controls_ioc_protection_and_defaults_to_15() {
         let (a, b) = wide_books(1000);
         let mut p = params();
-        p.leg_slippage_bps = 0.0; // falls back to 20 bps uniformly
+        p.leg_slippage_bps = 0.0; // falls back to 15 bps uniformly
         let mut st_close = SpreadState::default();
         let close_intents =
-            evaluate(&a, &b, &spec(0.001, None), &spec(0.001, None), &p, &mut st_close, 1.0, 1000)
+            evaluate(LegMarket { book: &a, spec: &spec(0.001, None) }, LegMarket { book: &b, spec: &spec(0.001, None) }, &p, &mut st_close, 1.0, 1000)
                 .expect("closing fires");
-        assert!((close_intents[0].price - 91000.0 * 0.9980).abs() < 1e-9);
-        assert!((close_intents[1].price - 90000.0 * 1.0020).abs() < 1e-9);
+        assert!((close_intents[0].price - 91000.0 * 0.9985).abs() < 1e-9);
+        assert!((close_intents[1].price - 90000.0 * 1.0015).abs() < 1e-9);
 
         let mut st_open = SpreadState::default();
         let open_intents =
-            evaluate(&a, &b, &spec(0.001, None), &spec(0.001, None), &p, &mut st_open, 0.0, 1000)
+            evaluate(LegMarket { book: &a, spec: &spec(0.001, None) }, LegMarket { book: &b, spec: &spec(0.001, None) }, &p, &mut st_open, 0.0, 1000)
                 .expect("opening fires");
-        assert!((open_intents[0].price - 91000.0 * 0.9980).abs() < 1e-9);
-        assert!((open_intents[1].price - 90000.0 * 1.0020).abs() < 1e-9);
+        assert!((open_intents[0].price - 91000.0 * 0.9985).abs() < 1e-9);
+        assert!((open_intents[1].price - 90000.0 * 1.0015).abs() < 1e-9);
+    }
+
+    #[test]
+    fn is_flat_pos_treats_sub_step_dust_as_flat() {
+        assert!(is_flat_pos(0.0, 0.01));
+        assert!(is_flat_pos(0.0099, 0.01));
+        assert!(is_flat_pos(-0.0099, 0.01));
+        assert!(!is_flat_pos(0.01, 0.01));
+        assert!(!is_flat_pos(-0.01, 0.01));
+        assert!(is_flat_pos(1e-13, 0.0));
+        assert!(!is_flat_pos(1e-6, 0.0));
     }
 
     #[test]
@@ -1029,7 +958,7 @@ mod tests {
 
         let sp = MarketSpec { tick_size: 0.001, step_size: 0.01, min_notional: None };
         let mut st = SpreadState::default();
-        let d = evaluate_detailed(&a, &b, &sp, &sp, &p, &mut st, 0.0, 1000).expect("fires");
+        let d = evaluate_detailed(LegMarket { book: &a, spec: &sp }, LegMarket { book: &b, spec: &sp }, &p, &mut st, 0.0, 1000).expect("fires");
         let slip_a_bps = (1.0 - d.intents[0].price / 100.115) * 10_000.0;
         let slip_b_bps = (d.intents[1].price / 100.00 - 1.0) * 10_000.0;
         assert!((slip_a_bps - 8.0).abs() < 1e-4, "expected full 8.0 bps on leg A, got {slip_a_bps}");
@@ -1051,7 +980,7 @@ mod tests {
         p.leverage_b = 1.0;
 
         let mut st = SpreadState::default();
-        assert!(evaluate(&a, &b, &spec(0.01, None), &spec(0.01, None), &p, &mut st, 1.0, 1000).is_some());
+        assert!(evaluate(LegMarket { book: &a, spec: &spec(0.01, None) }, LegMarket { book: &b, spec: &spec(0.01, None) }, &p, &mut st, 1.0, 1000).is_some());
     }
 
     #[test]
@@ -1066,16 +995,7 @@ mod tests {
         p.leverage_b = 1.0;
         p.take_fraction = 1.0;
         let mut st = SpreadState::default();
-        let intents = evaluate(
-            &a,
-            &b,
-            &spec(0.0001, None),
-            &spec(0.0001, None),
-            &p,
-            &mut st,
-            -0.3413,
-            1000,
-        )
+        let intents = evaluate(LegMarket { book: &a, spec: &spec(0.0001, None) }, LegMarket { book: &b, spec: &spec(0.0001, None) }, &p, &mut st, -0.3413, 1000)
         .expect("closing buy-A fires");
         assert_eq!(intents[0].side, "buy");
         assert!((intents[0].quantity - 0.3413).abs() < 1e-9);
@@ -1105,7 +1025,7 @@ mod tests {
             min_notional: Some(10.0),
         };
         let mut st = SpreadState::default();
-        let detail = evaluate_detailed(&a, &b, &spec, &spec, &p, &mut st, 0.0, 1000)
+        let detail = evaluate_detailed(LegMarket { book: &a, spec: &spec }, LegMarket { book: &b, spec: &spec }, &p, &mut st, 0.0, 1000)
             .expect("should produce executable detail");
         assert!((detail.intents[0].quantity - 2.0).abs() < 1e-6);
         assert!(
@@ -1136,7 +1056,7 @@ mod tests {
         let a1 = book(&[(100.12, 20.0)], &[(100.14, 20.0)], 1000);
         let b1 = book(&[(99.98, 20.0)], &[(100.00, 20.0)], 1000);
         let mut st1 = SpreadState::default();
-        let intents1 = evaluate(&a1, &b1, &spec(0.01, None), &spec(0.01, None), &p, &mut st1, 0.0, 1000)
+        let intents1 = evaluate(LegMarket { book: &a1, spec: &spec(0.01, None) }, LegMarket { book: &b1, spec: &spec(0.01, None) }, &p, &mut st1, 0.0, 1000)
             .expect("slice 1 fires");
         assert!(
             intents1[0].quantity * 100.12 <= 300.0 + 1e-6,
@@ -1148,27 +1068,27 @@ mod tests {
         // +12 bps must NOT fire.
         let mut st2 = SpreadState::default();
         assert!(
-            evaluate(&a1, &b1, &spec(0.01, None), &spec(0.01, None), &p, &mut st2, -3.0, 1000)
+            evaluate(LegMarket { book: &a1, spec: &spec(0.01, None) }, LegMarket { book: &b1, spec: &spec(0.01, None) }, &p, &mut st2, -3.0, 1000)
                 .is_none()
         );
         // +14 bps (> 13 bps) MUST fire.
         let a2 = book(&[(100.14, 20.0)], &[(100.16, 20.0)], 2000);
         let b2 = book(&[(99.98, 20.0)], &[(100.00, 20.0)], 2000);
         let mut st3 = SpreadState::default();
-        let intents2 = evaluate(&a2, &b2, &spec(0.01, None), &spec(0.01, None), &p, &mut st3, -3.0, 2000)
+        let intents2 = evaluate(LegMarket { book: &a2, spec: &spec(0.01, None) }, LegMarket { book: &b2, spec: &spec(0.01, None) }, &p, &mut st3, -3.0, 2000)
             .expect("slice 2 fires at +14 bps");
         assert!(intents2[0].quantity * 100.14 <= 300.0 + 1e-4);
 
         // Slice 3 at 60% short (-6.0 @ 100 = $600): needs > 10 + 6 = 16 bps -> +14 bps blocked, +17 bps fires.
         let mut st4 = SpreadState::default();
         assert!(
-            evaluate(&a2, &b2, &spec(0.01, None), &spec(0.01, None), &p, &mut st4, -6.0, 2000)
+            evaluate(LegMarket { book: &a2, spec: &spec(0.01, None) }, LegMarket { book: &b2, spec: &spec(0.01, None) }, &p, &mut st4, -6.0, 2000)
                 .is_none()
         );
         let a3 = book(&[(100.17, 20.0)], &[(100.19, 20.0)], 3000);
         let mut st5 = SpreadState::default();
         assert!(
-            evaluate(&a3, &b2, &spec(0.01, None), &spec(0.01, None), &p, &mut st5, -6.0, 3000)
+            evaluate(LegMarket { book: &a3, spec: &spec(0.01, None) }, LegMarket { book: &b2, spec: &spec(0.01, None) }, &p, &mut st5, -6.0, 3000)
                 .is_some()
         );
     }
@@ -1194,13 +1114,13 @@ mod tests {
         let a_mid = book(&[(99.99, 5.0)], &[(100.00, 5.0)], 1000);
         let b_mid = book(&[(100.00, 5.0)], &[(100.01, 5.0)], 1000);
         let mut st = SpreadState::default();
-        assert!(evaluate_detailed(&a_mid, &b_mid, &sp, &sp, &p, &mut st, -1.0, 1000).is_none());
+        assert!(evaluate_detailed(LegMarket { book: &a_mid, spec: &sp }, LegMarket { book: &b_mid, spec: &sp }, &p, &mut st, -1.0, 1000).is_none());
 
         // 2. Past midline but below 0.5 * lower + fees (prem_buy = 10 bps < 12 bps): must NOT close.
         let a_sub = book(&[(99.99, 5.0)], &[(100.00, 5.0)], 1000);
         let b_sub = book(&[(100.10, 5.0)], &[(100.11, 5.0)], 1000);
         let mut st = SpreadState::default();
-        assert!(evaluate_detailed(&a_sub, &b_sub, &sp, &sp, &p, &mut st, -1.0, 1000).is_none());
+        assert!(evaluate_detailed(LegMarket { book: &a_sub, spec: &sp }, LegMarket { book: &b_sub, spec: &sp }, &p, &mut st, -1.0, 1000).is_none());
 
         // 3. Past 12 bps: L1 = 18 bps (0.4), L2 = 14 bps (0.4, clears 12 bps half-band but < 22 bps full-band),
         //    L3 = 5 bps (1.0, does not clear 12 bps). walk_depth must accumulate 0.8 (L1 + L2 only).
@@ -1211,7 +1131,7 @@ mod tests {
             1000,
         );
         let mut st = SpreadState::default();
-        let d = evaluate_detailed(&a_ok, &b_ok, &sp, &sp, &p, &mut st, -1.0, 1000)
+        let d = evaluate_detailed(LegMarket { book: &a_ok, spec: &sp }, LegMarket { book: &b_ok, spec: &sp }, &p, &mut st, -1.0, 1000)
             .expect("closes past 50% lower band");
         assert_eq!(d.intents[0].side, "buy");
         assert_eq!(d.intents[1].side, "sell");
@@ -1242,17 +1162,17 @@ mod tests {
         let a_mid = book(&[(100.00, 5.0)], &[(100.01, 5.0)], 1000);
         let b_mid = book(&[(99.99, 5.0)], &[(100.00, 5.0)], 1000);
         let mut st = SpreadState::default();
-        assert!(evaluate_detailed(&a_mid, &b_mid, &sp, &sp, &p, &mut st, 1.0, 1000).is_none());
+        assert!(evaluate_detailed(LegMarket { book: &a_mid, spec: &sp }, LegMarket { book: &b_mid, spec: &sp }, &p, &mut st, 1.0, 1000).is_none());
 
         // Below 12 bps (11 bps): no close.
         let a_sub = book(&[(100.11, 5.0)], &[(100.12, 5.0)], 1000);
         let mut st = SpreadState::default();
-        assert!(evaluate_detailed(&a_sub, &b_mid, &sp, &sp, &p, &mut st, 1.0, 1000).is_none());
+        assert!(evaluate_detailed(LegMarket { book: &a_sub, spec: &sp }, LegMarket { book: &b_mid, spec: &sp }, &p, &mut st, 1.0, 1000).is_none());
 
         // Above 12 bps (15 bps, still below 22 bps full band): closes!
         let a_ok = book(&[(100.15, 5.0)], &[(100.16, 5.0)], 1000);
         let mut st = SpreadState::default();
-        let d = evaluate_detailed(&a_ok, &b_mid, &sp, &sp, &p, &mut st, 1.0, 1000)
+        let d = evaluate_detailed(LegMarket { book: &a_ok, spec: &sp }, LegMarket { book: &b_mid, spec: &sp }, &p, &mut st, 1.0, 1000)
             .expect("closes past 50% upper band");
         assert_eq!(d.intents[0].side, "sell");
         assert_eq!(d.intents[1].side, "buy");
@@ -1270,16 +1190,7 @@ mod tests {
         p.take_fraction = 1.0;
         p.leg_slippage_bps = 2.0; // prot = 0.0002
         let mut st = SpreadState::default();
-        let intents = evaluate(
-            &a,
-            &b,
-            &spec(0.001, None),
-            &spec(0.001, None),
-            &p,
-            &mut st,
-            0.0,
-            1000,
-        )
+        let intents = evaluate(LegMarket { book: &a, spec: &spec(0.001, None) }, LegMarket { book: &b, spec: &spec(0.001, None) }, &p, &mut st, 0.0, 1000)
         .expect("fires");
         assert!(intents[0].quantity < 0.5, "qty should stay inside L1");
         assert!(
@@ -1292,6 +1203,104 @@ mod tests {
             "leg B limit must use L1 marginal price 90000, got {}",
             intents[1].price
         );
+    }
+
+    #[test]
+    fn min_rem_qty_decimal_never_panics_on_extreme_overflow() {
+        let huge = Decimal::MAX;
+        let tiny_px = Decimal::new(1, 28);
+        let lcm = Decimal::new(1, 0);
+        assert_eq!(min_rem_qty_decimal(huge, tiny_px, lcm), Decimal::MAX);
+        assert_eq!(min_rem_qty_decimal(Decimal::ZERO, tiny_px, lcm), Decimal::ZERO);
+    }
+
+    #[test]
+    fn walk_depth_stops_on_invalid_deeper_levels() {
+        // level 0 is valid (sell_a: bid_a=101, ask_b=100, qty=2.0 on both sides)
+        // level 1 contains invalid price (0.0 / NaN / Inf) or invalid qty (0.0 / -1.0 / NaN / Inf)
+        type Levels<'a> = &'a [(f64, f64)];
+        let cases: &[(Levels<'_>, Levels<'_>, bool)] = &[
+            // sell_a = true: levels_a = bids, levels_b = asks
+            (&[(101.0, 2.0), (0.0, 5.0)], &[(100.0, 2.0), (99.0, 5.0)], true),
+            (&[(101.0, 2.0), (100.5, 5.0)], &[(100.0, 2.0), (0.0, 5.0)], true),
+            (&[(101.0, 2.0), (f64::NAN, 5.0)], &[(100.0, 2.0), (99.0, 5.0)], true),
+            (&[(101.0, 2.0), (100.5, 5.0)], &[(100.0, 2.0), (f64::NAN, 5.0)], true),
+            (&[(101.0, 2.0), (f64::INFINITY, 5.0)], &[(100.0, 2.0), (99.0, 5.0)], true),
+            (&[(101.0, 2.0), (100.5, f64::NAN)], &[(100.0, 2.0), (99.0, 5.0)], true),
+            (&[(101.0, 2.0), (100.5, f64::INFINITY)], &[(100.0, 2.0), (99.0, 5.0)], true),
+            (&[(101.0, 2.0), (100.5, 0.0)], &[(100.0, 2.0), (99.0, 5.0)], true),
+            (&[(101.0, 2.0), (100.5, -1.0)], &[(100.0, 2.0), (99.0, 5.0)], true),
+            (&[(101.0, 2.0), (100.5, 5.0)], &[(100.0, 2.0), (99.0, f64::NAN)], true),
+            (&[(101.0, 2.0), (100.5, 5.0)], &[(100.0, 2.0), (99.0, f64::INFINITY)], true),
+            // sell_a = false: levels_a = asks, levels_b = bids
+            (&[(100.0, 2.0), (0.0, 5.0)], &[(101.0, 2.0), (102.0, 5.0)], false),
+            (&[(100.0, 2.0), (f64::NAN, 5.0)], &[(101.0, 2.0), (102.0, 5.0)], false),
+            (&[(100.0, 2.0), (100.5, f64::NAN)], &[(101.0, 2.0), (102.0, 5.0)], false),
+        ];
+        for (la, lb, sell_a) in cases {
+            let (a, b) = if *sell_a {
+                (book(la, &[(102.0, 1.0)], 1000), book(&[(99.0, 1.0)], lb, 1000))
+            } else {
+                (book(&[(99.0, 1.0)], la, 1000), book(lb, &[(102.0, 1.0)], 1000))
+            };
+            let (qty, worst) = walk_depth(&a, &b, 0.0, 0.0, 0.0, *sell_a);
+            assert!((qty - 2.0).abs() < 1e-12, "sell_a={sell_a} expected qty 2.0, got {qty}");
+            let expected_worst = if *sell_a { (101.0, 100.0) } else { (100.0, 101.0) };
+            assert_eq!(worst, Some(expected_worst), "sell_a={sell_a} worst polluted: {worst:?}");
+        }
+    }
+
+    #[test]
+    fn marginal_px_and_vwap_for_qty_stop_on_invalid_deeper_levels() {
+        // Valid level 0 followed by invalid level 1 (0.0 / NaN / Inf price, or invalid qty)
+        let deeper_invalid: &[&[(f64, f64)]] = &[
+            &[(101.0, 2.0), (0.0, 5.0)],
+            &[(101.0, 2.0), (-10.0, 5.0)],
+            &[(101.0, 2.0), (f64::NAN, 5.0)],
+            &[(101.0, 2.0), (f64::INFINITY, 5.0)],
+            &[(101.0, 2.0), (f64::NEG_INFINITY, 5.0)],
+            &[(101.0, 2.0), (99.0, 0.0)],
+            &[(101.0, 2.0), (99.0, -1.0)],
+            &[(101.0, 2.0), (99.0, f64::NAN)],
+            &[(101.0, 2.0), (99.0, f64::INFINITY)],
+            &[(101.0, 2.0), (99.0, f64::NEG_INFINITY)],
+        ];
+        for levels in deeper_invalid {
+            assert_eq!(
+                vwap_for_qty(levels, 5.0),
+                Some(101.0),
+                "vwap_for_qty should stop before invalid level 1: {levels:?}"
+            );
+            assert_eq!(
+                marginal_px_for_qty(levels, 5.0),
+                Some(101.0),
+                "marginal_px_for_qty should stop before invalid level 1: {levels:?}"
+            );
+        }
+
+        // Invalid level 0 should immediately stop and return None
+        let first_invalid: &[&[(f64, f64)]] = &[
+            &[(0.0, 2.0), (100.0, 5.0)],
+            &[(-5.0, 2.0), (100.0, 5.0)],
+            &[(f64::NAN, 2.0), (100.0, 5.0)],
+            &[(f64::INFINITY, 2.0), (100.0, 5.0)],
+            &[(100.0, 0.0), (99.0, 5.0)],
+            &[(100.0, -1.0), (99.0, 5.0)],
+            &[(100.0, f64::NAN), (99.0, 5.0)],
+            &[(100.0, f64::INFINITY), (99.0, 5.0)],
+        ];
+        for levels in first_invalid {
+            assert_eq!(
+                vwap_for_qty(levels, 2.0),
+                None,
+                "vwap_for_qty should return None on invalid level 0: {levels:?}"
+            );
+            assert_eq!(
+                marginal_px_for_qty(levels, 2.0),
+                None,
+                "marginal_px_for_qty should return None on invalid level 0: {levels:?}"
+            );
+        }
     }
 
     proptest::proptest! {
@@ -1352,7 +1361,7 @@ mod tests {
                 prem_buy > lower * CLOSE_BAND_RATIO + reciprocal_midline_bps(midline) + fees + 1.0
             };
             let mut st = SpreadState::default();
-            let res = evaluate_detailed(&a, &b, &sp, &sp, &p, &mut st, net_qty, 1000);
+            let res = evaluate_detailed(LegMarket { book: &a, spec: &sp }, LegMarket { book: &b, spec: &sp }, &p, &mut st, net_qty, 1000);
             if close_ok {
                 let d = res.expect("closing direction passed threshold and must not be shadowed");
                 let expected_side_a = if is_long_a { "sell" } else { "buy" };
@@ -1390,7 +1399,15 @@ mod tests {
             p.persist_sec = 0.0;
             let sp = spec(0.01, Some(5.0));
             let mut st = SpreadState::default();
-            proptest::prop_assert!(evaluate_detailed(&a, &b, &sp, &sp, &p, &mut st, 0.0, 1000).is_none());
+            let got = evaluate_detailed(
+                LegMarket { book: &a, spec: &sp },
+                LegMarket { book: &b, spec: &sp },
+                &p,
+                &mut st,
+                0.0,
+                1000,
+            );
+            proptest::prop_assert!(got.is_none());
         }
 
         /// P0-2 + P0-5 + multi-level SellA cap invariant:
@@ -1427,7 +1444,7 @@ mod tests {
 
             // 1) Multi-level SellA open must respect `max_pos_usd = 100` AND post-slippage min_notional.
             let mut st = SpreadState::default();
-            if let Some(d) = evaluate_detailed(&a, &b, &sp, &sp, &p, &mut st, 0.0, 1000) {
+            if let Some(d) = evaluate_detailed(LegMarket { book: &a, spec: &sp }, LegMarket { book: &b, spec: &sp }, &p, &mut st, 0.0, 1000) {
                 proptest::prop_assert!(
                     d.exec_notional_usd <= 100.0 + 1e-6,
                     "SellA open overshoot: {} > 100",
@@ -1453,13 +1470,52 @@ mod tests {
             p.close_only = true;
             let mut st2 = SpreadState::default();
             proptest::prop_assert!(
-                evaluate_detailed(&a, &b, &sp, &sp, &p, &mut st2, -0.1, 1000).is_none(),
+                evaluate_detailed(LegMarket { book: &a, spec: &sp }, LegMarket { book: &b, spec: &sp }, &p, &mut st2, -0.1, 1000).is_none(),
                 "close_only must block adding to existing Short A"
             );
             // But Long A closing via SellA MUST still fire.
             let mut st3 = SpreadState::default();
-            let close_res = evaluate_detailed(&a, &b, &sp, &sp, &p, &mut st3, 0.5, 1000);
+            let close_res = evaluate_detailed(LegMarket { book: &a, spec: &sp }, LegMarket { book: &b, spec: &sp }, &p, &mut st3, 0.5, 1000);
             proptest::prop_assert!(close_res.is_some(), "close_only must still allow closing");
         }
+
+        #[test]
+        fn prop_min_rem_qty_decimal_satisfies_min_notional(
+            min_cents in 100u64..100_000u64,
+            px_cents in 1u64..10_000_000u64,
+            step_exp in 0u32..5u32,
+            step_mul in 1u64..10u64,
+        ) {
+            let min = Decimal::new(min_cents as i64, 2);
+            let px = Decimal::new(px_cents as i64, 2);
+            let lcm = Decimal::new(step_mul as i64, step_exp);
+            let rem = min_rem_qty_decimal(min, px, lcm);
+            proptest::prop_assert!(
+                rem * px >= min,
+                "aligned remainder {} * px {} < min {}",
+                rem, px, min
+            );
+            proptest::prop_assert_eq!(rem % lcm, Decimal::ZERO, "remainder not aligned to lcm");
+            if rem > lcm {
+                proptest::prop_assert!(
+                    (rem - lcm) * px < min,
+                    "remainder {} is larger than minimal aligned multiple for min {} / px {}",
+                    rem, min, px
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn evaluate_detailed_rejects_non_finite_take_fraction() {
+        let mut p = params();
+        p.take_fraction = f64::NAN;
+        let a = book(&[(100.5, 5.0)], &[(100.6, 5.0)], 1000);
+        let b = book(&[(99.9, 5.0)], &[(100.0, 5.0)], 1000);
+        let sp = spec(0.01, Some(10.0));
+        let mut st = SpreadState::default();
+        assert!(evaluate_detailed(LegMarket { book: &a, spec: &sp }, LegMarket { book: &b, spec: &sp }, &p, &mut st, 0.0, 1000).is_none());
+        p.take_fraction = f64::INFINITY;
+        assert!(evaluate_detailed(LegMarket { book: &a, spec: &sp }, LegMarket { book: &b, spec: &sp }, &p, &mut st, 0.0, 1000).is_none());
     }
 }

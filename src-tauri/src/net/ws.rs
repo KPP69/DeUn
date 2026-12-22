@@ -16,7 +16,7 @@ use futures_util::{Sink, SinkExt};
 use std::fmt::Display;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 use tokio_tungstenite::tungstenite::handshake::client::Response;
 use tokio_tungstenite::{client_async, MaybeTlsStream, WebSocketStream};
@@ -78,15 +78,6 @@ where
     E: Display,
 {
     ws_send_with_timeout(sink, msg, WS_SEND_TIMEOUT).await
-}
-
-/// Close a WS sink with a hard timeout; if the peer is a blackhole, drop
-/// after `timeout` instead of hanging shutdown/reconnect.
-pub async fn ws_close_with_timeout<S, M, E>(sink: &mut S, timeout: Duration)
-where
-    S: Sink<M, Error = E> + Unpin,
-{
-    let _ = tokio::time::timeout(timeout, sink.close()).await;
 }
 
 /// Default 500ms bounded WS close helper.
@@ -168,10 +159,8 @@ impl WsBackoff {
 }
 
 /// Dial a WebSocket URL through the configured proxy when one exists.
-/// If the proxied attempt fails, try direct once as a fallback and log
-/// the proxy fallback with the caller's `source` and `tag`. Direct dial
-/// failures are returned to the caller so they are logged once with full
-/// venue/account context (no duplicate or mislabeled `[公共 WS]` lines).
+/// If the proxied attempt fails, fail closed and return `Err(...)` instead of
+/// silently falling back to a direct connection.
 pub async fn connect_ws_tagged(
     url: &str,
     timeout: Duration,
@@ -184,32 +173,18 @@ pub async fn connect_ws_tagged(
         Ok(v) => Ok(v),
         Err(e) => {
             if let Some(p) = &proxy {
+                let safe_proxy = super::redact_url_for_log(p);
                 bus.log(
                     "warn",
                     source,
-                    format!("[{tag}] 代理 {p} 连接失败：{e}，改用直连"),
+                    format!("[{tag}] 代理 {safe_proxy} 连接失败：{e}"),
                 );
-                match connect_ws_with_proxy(url, None, timeout).await {
-                    Ok(v) => {
-                        bus.log("warn", source, format!("[{tag}] 代理失败后已改用直连：{e}"));
-                        Ok(v)
-                    }
-                    Err(e2) => Err(format!("WS 连接失败：代理（{e}）与直连（{e2}）均失败")),
-                }
+                Err(format!("WS 代理连接失败（{safe_proxy}）：{e}"))
             } else {
                 Err(e)
             }
         }
     }
-}
-
-/// Convenience wrapper for public WS callers.
-pub async fn connect_ws(
-    url: &str,
-    timeout: Duration,
-    bus: &EventBus,
-) -> Result<(WsStream, Response), String> {
-    connect_ws_tagged(url, timeout, bus, "行情", "公共 WS").await
 }
 
 /// Dial with an explicit proxy (None = direct). Testable without env vars
@@ -259,32 +234,33 @@ pub async fn connect_ws_with_proxy(
     let (ws, resp) = tokio::time::timeout(rem, client_async(url, stream))
         .await
         .map_err(|_| "行情握手超时".to_string())?
-        .map_err(|e| format!("行情握手失败：{e}"))?;
+        .map_err(|e| format!("行情握手失败：{}", super::redact_url_query(&e.to_string())))?;
     Ok((ws, resp))
 }
 
 fn parse_ws_url(url: &str) -> Result<(String, u16, bool), String> {
+    let safe_url = || super::redact_url_for_log(url);
     let (tls, rest) = if let Some(r) = url.strip_prefix("wss://") {
         (true, r)
     } else if let Some(r) = url.strip_prefix("ws://") {
         (false, r)
     } else {
-        return Err(format!("不支持的行情地址：{url}"));
+        return Err(format!("不支持的行情地址：{}", safe_url()));
     };
     let hostport = rest.split(['/', '?']).next().unwrap_or("");
     let default_port = if tls { 443 } else { 80 };
     let (host, port) = if let Some(after_bracket) = hostport.strip_prefix('[') {
         let (h, tail) = after_bracket
             .split_once(']')
-            .ok_or_else(|| format!("行情地址 IPv6 格式无效：{url}"))?;
+            .ok_or_else(|| format!("行情地址 IPv6 格式无效：{}", safe_url()))?;
         let p = if let Some(port_str) = tail.strip_prefix(':') {
             port_str
                 .parse::<u16>()
-                .map_err(|_| format!("行情地址端口无效：{url}"))?
+                .map_err(|_| format!("行情地址端口无效：{}", safe_url()))?
         } else if tail.is_empty() {
             default_port
         } else {
-            return Err(format!("行情地址无效：{url}"));
+            return Err(format!("行情地址无效：{}", safe_url()));
         };
         (h.to_string(), p)
     } else {
@@ -292,15 +268,37 @@ fn parse_ws_url(url: &str) -> Result<(String, u16, bool), String> {
             Some((h, p)) => (
                 h.to_string(),
                 p.parse::<u16>()
-                    .map_err(|_| format!("行情地址端口无效：{url}"))?,
+                    .map_err(|_| format!("行情地址端口无效：{}", safe_url()))?,
             ),
             None => (hostport.to_string(), default_port),
         }
     };
     if host.is_empty() {
-        return Err(format!("行情地址无效：{url}"));
+        return Err(format!("行情地址无效：{}", safe_url()));
     }
     Ok((host, port, tls))
+}
+
+const MAX_CONNECT_STATUS_BYTES: usize = 4 * 1024;
+const MAX_CONNECT_HEADER_BYTES: usize = 32 * 1024;
+const MAX_CONNECT_HEADER_LINES: usize = 128;
+
+async fn read_line_bounded(
+    reader: &mut BufReader<TcpStream>,
+    max_bytes: usize,
+    err_msg: &str,
+) -> Result<String, String> {
+    let mut line = String::new();
+    let limit = max_bytes.saturating_add(1) as u64;
+    let n = (&mut *reader)
+        .take(limit)
+        .read_line(&mut line)
+        .await
+        .map_err(|e| format!("代理 CONNECT 读取失败：{e}"))?;
+    if n > max_bytes {
+        return Err(err_msg.to_string());
+    }
+    Ok(line)
 }
 
 /// Open a TCP connection to `host:port` through an HTTP proxy's CONNECT.
@@ -312,12 +310,25 @@ async fn connect_via_proxy(
     host: &str,
     port: u16,
 ) -> Result<BufReader<TcpStream>, String> {
-    let (phost, pport) = super::proxy::parse_proxy_url(proxy_url)?;
-    let stream = TcpStream::connect((phost.as_str(), pport))
+    let cfg = super::proxy::parse_proxy_url(proxy_url)?;
+    let stream = TcpStream::connect((cfg.host.as_str(), cfg.port))
         .await
-        .map_err(|e| format!("代理 TCP 连接失败（{proxy_url}）：{e:?}"))?;
+        .map_err(|e| {
+            let safe_proxy = super::redact_url_for_log(proxy_url);
+            format!("代理 TCP 连接失败（{safe_proxy}）：{e:?}")
+        })?;
     let mut reader = BufReader::new(stream);
-    let req = format!("CONNECT {host}:{port} HTTP/1.1\r\nHost: {host}:{port}\r\n\r\n");
+    let authority = if host.contains(':') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    };
+    let req = match &cfg.basic_auth {
+        Some(token) => format!(
+            "CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\nProxy-Authorization: Basic {token}\r\n\r\n"
+        ),
+        None => format!("CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n\r\n"),
+    };
     reader
         .write_all(req.as_bytes())
         .await
@@ -327,11 +338,12 @@ async fn connect_via_proxy(
         .await
         .map_err(|e| format!("代理 CONNECT 发送失败：{e}"))?;
     // Status line first, then the remaining headers until the blank line.
-    let mut status = String::new();
-    reader
-        .read_line(&mut status)
-        .await
-        .map_err(|e| format!("代理 CONNECT 读取失败：{e}"))?;
+    let status = read_line_bounded(
+        &mut reader,
+        MAX_CONNECT_STATUS_BYTES,
+        "代理 CONNECT 状态行过大",
+    )
+    .await?;
     if status.is_empty() {
         return Err("代理关闭了 CONNECT 连接".to_string());
     }
@@ -339,12 +351,16 @@ async fn connect_via_proxy(
     if status_code != Some("200") {
         return Err(format!("代理拒绝 CONNECT：{}", status.trim()));
     }
+    let mut header_bytes: usize = 0;
+    let mut header_lines: usize = 0;
     loop {
-        let mut line = String::new();
-        reader
-            .read_line(&mut line)
-            .await
-            .map_err(|e| format!("代理 CONNECT 读取失败：{e}"))?;
+        header_lines += 1;
+        if header_lines > MAX_CONNECT_HEADER_LINES {
+            return Err("代理 CONNECT 响应头行数过多".to_string());
+        }
+        let remaining = MAX_CONNECT_HEADER_BYTES.saturating_sub(header_bytes);
+        let line = read_line_bounded(&mut reader, remaining, "代理 CONNECT 响应头过大").await?;
+        header_bytes = header_bytes.saturating_add(line.len());
         if line == "\r\n" || line == "\n" || line.is_empty() {
             break;
         }
@@ -352,24 +368,8 @@ async fn connect_via_proxy(
     Ok(reader)
 }
 
-/// One global ring CryptoProvider, initialized exactly once (OnceLock is
-/// the std::sync::Once-based one-time init): building it per dial is
-/// wasteful, and a process-default install would fail on the second call.
-static CRYPTO_PROVIDER: std::sync::OnceLock<std::sync::Arc<rustls::crypto::CryptoProvider>> =
-    std::sync::OnceLock::new();
-
-#[allow(deprecated)]
-fn crypto_provider() -> std::sync::Arc<rustls::crypto::CryptoProvider> {
-    CRYPTO_PROVIDER
-        .get_or_init(|| std::sync::Arc::new(rustls::crypto::ring::default_provider()))
-        .clone()
-}
-
 fn tls_client_config() -> rustls::ClientConfig {
-    // Pick the crypto provider explicitly: with both `ring` and
-    // `aws-lc-rs` enabled (reqwest pulls the latter in), the plain
-    // `ClientConfig::builder()` cannot auto-detect one and panics.
-    let provider = crypto_provider();
+    let provider = super::crypto_provider();
     let mut config = rustls::ClientConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
         .expect("tls versions")
@@ -474,6 +474,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn connect_via_proxy_sends_basic_auth_and_brackets_ipv6_target() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 1024];
+            let n = sock.read(&mut buf).await.unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]).to_string();
+            sock.write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")
+                .await
+                .unwrap();
+            req
+        });
+        let proxy_url = format!("http://user:pass@127.0.0.1:{}", addr.port());
+        let reader = connect_via_proxy(&proxy_url, "::1", 443)
+            .await
+            .expect("connect");
+        drop(reader);
+        let req = server.await.unwrap();
+        assert!(
+            req.starts_with("CONNECT [::1]:443 HTTP/1.1\r\nHost: [::1]:443\r\n"),
+            "unexpected IPv6 CONNECT request: {req}"
+        );
+        assert!(
+            req.contains("Proxy-Authorization: Basic dXNlcjpwYXNz\r\n"),
+            "missing Proxy-Authorization header: {req}"
+        );
+    }
+
+    #[tokio::test]
     async fn connect_via_proxy_rejects_non_200() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -490,6 +520,68 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.contains("403"), "unexpected error: {err}");
+    }
+
+    #[tokio::test]
+    async fn connect_via_proxy_rejects_excessive_header_lines() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 1024];
+            let _ = sock.read(&mut buf).await;
+            let mut resp = String::from("HTTP/1.1 200 Connection established\r\n");
+            for i in 0..130 {
+                resp.push_str(&format!("X-H-{i}: v\r\n"));
+            }
+            resp.push_str("\r\n");
+            let _ = sock.write_all(resp.as_bytes()).await;
+        });
+        let proxy_url = format!("http://127.0.0.1:{}", addr.port());
+        let err = connect_via_proxy(&proxy_url, "api.rh.lighter.xyz", 443)
+            .await
+            .unwrap_err();
+        assert!(err.contains("行数过多"), "unexpected error: {err}");
+    }
+
+    #[tokio::test]
+    async fn connect_via_proxy_rejects_oversized_headers() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 1024];
+            let _ = sock.read(&mut buf).await;
+            let mut resp = String::from("HTTP/1.1 200 Connection established\r\nX-Big: ");
+            resp.push_str(&"a".repeat(33 * 1024));
+            resp.push_str("\r\n\r\n");
+            let _ = sock.write_all(resp.as_bytes()).await;
+        });
+        let proxy_url = format!("http://127.0.0.1:{}", addr.port());
+        let err = connect_via_proxy(&proxy_url, "api.rh.lighter.xyz", 443)
+            .await
+            .unwrap_err();
+        assert!(err.contains("响应头过大"), "unexpected error: {err}");
+    }
+
+    #[tokio::test]
+    async fn connect_via_proxy_rejects_oversized_status_line() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 1024];
+            let _ = sock.read(&mut buf).await;
+            let mut resp = String::from("HTTP/1.1 200 ");
+            resp.push_str(&"A".repeat(5 * 1024));
+            resp.push_str("\r\n\r\n");
+            let _ = sock.write_all(resp.as_bytes()).await;
+        });
+        let proxy_url = format!("http://127.0.0.1:{}", addr.port());
+        let err = connect_via_proxy(&proxy_url, "api.rh.lighter.xyz", 443)
+            .await
+            .unwrap_err();
+        assert!(err.contains("状态行过大"), "unexpected error: {err}");
     }
 
     /// Full chain: local TLS WebSocket server behind a mock HTTP CONNECT
@@ -548,7 +640,7 @@ mod tests {
         let key_der = certified.key_pair.serialize_der();
         set_test_tls_roots(vec![cert_der.clone()]);
 
-        let server_config = rustls::ServerConfig::builder_with_provider(crypto_provider())
+        let server_config = rustls::ServerConfig::builder_with_provider(crate::net::crypto_provider())
             .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
             .expect("tls versions")
             .with_no_client_auth()
@@ -629,6 +721,18 @@ mod tests {
         assert_eq!(format_delay(Duration::from_millis(1200)), "1s");
         assert_eq!(format_delay(Duration::from_secs(10)), "10s");
     }
+
+    #[test]
+    fn parse_ws_url_redacts_credentials_and_query_in_errors() {
+        let err1 = parse_ws_url("http://alice:secret@127.0.0.1:7897").unwrap_err();
+        assert!(!err1.contains("secret"), "leaked password: {err1}");
+        assert!(!err1.contains("alice"), "leaked username: {err1}");
+        assert!(err1.contains("127.0.0.1:7897"));
+
+        let err2 = parse_ws_url("wss://host:badport/ws?token=abc").unwrap_err();
+        assert!(!err2.contains("abc"), "leaked query token: {err2}");
+        assert!(!err2.contains("token"), "leaked query key: {err2}");
+    }
 }
 
 
@@ -640,7 +744,7 @@ mod prop_tests {
 
     use futures_util::Sink;
 
-    use super::{remaining_budget, ws_close_with_timeout, ws_send_with_timeout};
+    use super::{remaining_budget, ws_send_with_timeout};
 
     #[tokio::test]
     async fn p7_07_ws_send_and_close_timeout_never_hang() {
@@ -678,9 +782,6 @@ mod prop_tests {
         assert!(err.contains("超时"), "unexpected error: {err}");
         assert!(t0.elapsed() < Duration::from_millis(300));
 
-        let t1 = Instant::now();
-        ws_close_with_timeout::<_, String, _>(&mut sink, Duration::from_millis(30)).await;
-        assert!(t1.elapsed() < Duration::from_millis(300));
 
         let expired = Instant::now() - Duration::from_millis(1);
         assert!(remaining_budget(expired, "TLS 握手").is_err());

@@ -1,4 +1,4 @@
-import React, { useRef } from "react";
+import { useRef } from "react";
 
 export type SegmentedOption = { value: string; label: string; count?: number };
 

@@ -1,61 +1,40 @@
-<p align="center">
-  <img src="./docs/assets/logo.svg" alt="DeSSS" width="84" height="84" />
-</p>
+<div align="center">
+  <img src="./docs/assets/logo.svg" alt="DeUn" width="84" height="84" />
+  <h3>DeUn</h3>
+  <p>便携式桌面策略交易终端</p>
+</div>
 
-<h1 align="center">DeSSS</h1>
+<br />
 
-<p align="center">便携式桌面策略交易终端</p>
+## 核心功能
 
-## 界面功能
-
-深色低眩光默认主题（支持暖纸浅色切换），固定 5 个页面，切页自动保留草稿与视图状态：
+深色低眩光默认主题（支持石纸浅色切换），固定 5 个页面经 `React.lazy` 按路由懒加载（主 JS gzip `~81 kB`，`126` 项前端测试），切页保留草稿与视图状态：
 
 - **账户**：多所凭证本地 AES-256-GCM 加密（Vault）、单行独立连接/断开与同主钱包去重权益统计。
-- **策略**：策略类型选择页、双腿跨所价差均值回归编辑、24 小时标定分析面板与一键「全部停止」。
+- **策略**：跨所价差均值回归（`spread`）与费率对冲轮换（`rotation`）双引擎、24h 标定 / 信号数据面板与一键「全部停止」。
 - **交易**：实时持仓分组与一键平仓、部分减仓 IOC、原生止盈止损保护单、活动委托、策略回合与成交明细。
-- **数据**：本地标的目录手动搜索、六所实时盘口（33ms 合并）与资金费率对比、锁定排序防跳行。
+- **数据**：本地标的目录搜索、六所实时盘口（33ms 批量 `market://books`）与资金费率对比、锁定排序防跳行。
 - **系统**：主题切换、全局本地代理（REST + WS 热生效）、目录状态与数据/日志目录快捷入口。
 
-## 交易所
+内置 6 家永续 DEX（Hyperliquid、Entropy `io`、Lighter、RH Lighter、Arcus、Ondo Perps），详见 [`docs/VENUES.md`](./docs/VENUES.md)；策略算法与风控详见 [`docs/STRATEGIES.md`](./docs/STRATEGIES.md)。
 
-6 家永续 DEX 均支持实盘下单、原生止盈止损触发单、账户 WS 实时推送与杠杆调整，核心差异如下（协议与防坑细节见 [`docs/VENUES.md`](./docs/VENUES.md)）：
+## 架构与存储
 
-| 交易所 | ID | 交易写路径 | 费率周期 / 限频 |
-| --- | --- | --- | --- |
-| Hyperliquid | `hyperliquid` | 私有 WS | 1h · 120/分 |
-| Entropy (`io`) | `entropy` | 私有 WS（仅逐仓） | 1h · 120/分 |
-| Lighter | `lighter` | 私有 WS | 8h→1h · 30/分 |
-| RH Lighter | `lighter_robinhood` | 私有 WS | 8h→1h · 30/分 |
-| Arcus | `arcus` | 私有 WS | 1h · 60/分 |
-| Ondo Perps | `ondoperps` | REST 写 | 1h · 60/分 |
+Tauri v2（Rust + React 18 / TypeScript / Tailwind CSS / Zustand + SQLite WAL），TLS 统一纯 Rust `ring`。前端零直连外网（CSP `connect-src` 仅允许 `'self'`、`ipc:`、`http://ipc.localhost`）；写路径统一经 `execution/` 与 `net::send_write`（绝不重试），超时交 `reconcile/` 对账。
 
-## 策略
-
-内置双腿跨所**价差均值回归（`spread`）**引擎（完整算法与参数见 [`docs/STRATEGIES.md`](./docs/STRATEGIES.md)）：
-
-- **24h 标定与自动选标**：支持手动标的与自动标的池（上限 200），按 24h 中位数中线、扣费 `p90` 净上下轨与 2h vs 24h 防中枢漂移闸门筛选，50/50 综合排序命中锁标直至平清解锁。
-- **深度执行与 50% 对侧轨平仓**：L1 快筛 → 持续确认 → 多档深度乘法扣费 → 实际吃单边际价设 IOC 保护价；开/加仓按 100% 轨道，平仓固定瞄准 50% 对侧轨。
-- **兜底闭环与安全底线**：跨步长尘仓全平、5 步粉尘兜底闭环、60s 滑动下单预算与 429/保证金冷却；手动平仓与异常补平均绝不自动停用策略。
-
-## 技术架构
-
-- **核心技术栈**：Tauri v2（Rust 后端 + React 18 / TypeScript / Tailwind CSS / Zustand 前端 + 内嵌 SQLite WAL）；TLS 统一使用纯 Rust `ring`，无 OpenSSL/外部 DLL 依赖。
-- **安全与一致性**：前端零直连外网（CSP 仅允许 `'self'`、`ipc:` 与 `http://ipc.localhost`）；全部写操作经 `execution/` 单一写路径与 `net::send_write`（绝不重试），超时交 `reconcile/` 统一对账；全景链路见 [`docs/ARCHITECTURE.md`](./docs/ARCHITECTURE.md)。
-- **便携单目录持久化**：所有数据仅读写可执行文件同级 `./data`，不写入 `%APPDATA%` 或 `~/.config`：
+所有数据仅读写可执行文件同级 `./data`：
 
 ```text
-DeSSS/
-  desss.exe
+DeUn/
+  deun.exe
   data/
-    desss.db     # SQLite WAL（7 张业务表）
+    deun.db      # SQLite WAL（基础 7 表 + v1 迁移 2 表）
     vault.key    # AES-256-GCM 主密钥（迁移需与 vault.enc 同拷）
     vault.enc    # 加密后的交易所凭证
     proxy.json   # 自定义本地代理配置（可选）
     logs/        # app.log（5 MB 滚动）与 crash.log
     webview/     # WebView2 本地缓存
 ```
-
-`desss.db` 包含 7 张表：`settings`、`accounts`、`instruments`、`order_history`、`trade_fills`、`strategy_records`、`premium_minutes`。
 
 ## 快速开始
 
@@ -71,13 +50,15 @@ cargo clippy --locked --manifest-path src-tauri/Cargo.toml \
 cargo test --locked --manifest-path src-tauri/Cargo.toml
 ```
 
-推送非 `main` 分支或 PR 后，`.github/workflows/build.yml` 自动执行 Linux 全量检查与 Windows 便携包构建。
+推送分支或 PR 后，`.github/workflows/build.yml` 自动执行 Linux 全量检查与 Windows 便携包构建。
 
 ## 文档索引
 
 | 文档 | 说明 |
 | --- | --- |
-| [`docs/ARCHITECTURE.md`](./docs/ARCHITECTURE.md) | 系统全景地图、三大核心链路、存储边界与扩展入口 |
+| [`docs/ARCHITECTURE.md`](./docs/ARCHITECTURE.md) | 目录边界、核心数据流、存储约定与自动化门禁 |
 | [`docs/VENUES.md`](./docs/VENUES.md) | 6 家永续 DEX 能力、签名协议、统一对账与接入清单 |
-| [`docs/STRATEGIES.md`](./docs/STRATEGIES.md) | `spread` 策略标定、防漂移、信号、深度核算、兜底闭环与参数表 |
-| [`AGENTS.md`](./AGENTS.md) | 开发者与 AI Agent 工程入口（CI 门禁、文档同步与 5 条核心红线） |
+| [`docs/STRATEGIES.md`](./docs/STRATEGIES.md) | `spread` 与 `rotation` 策略引擎、风控守卫与参数表 |
+| [`docs/TECH_DEBT.md`](./docs/TECH_DEBT.md) | 已知技术债台账（定位、根因与退出标准） |
+| [`docs/BASELINES.md`](./docs/BASELINES.md) | 预算阈值、可复现验证命令与指令消融协议 |
+| [`AGENTS.md`](./AGENTS.md) | 开发者与 AI Agent 工程入口 |

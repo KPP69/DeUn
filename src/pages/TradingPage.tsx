@@ -1,4 +1,4 @@
-import React, { useLayoutEffect, useMemo, useState } from "react";
+import { useLayoutEffect, useMemo, useState } from "react";
 import { RefreshButton, SegmentedControl, StatCard } from "../components/ui";
 import {
   useTradingData,
@@ -50,8 +50,7 @@ export default function TradingPage() {
       ),
     });
     return () => unregister("trading");
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [register, unregister, segment, segmentOptions, data.manualRefreshing, data.refreshManual]);
+  }, [register, unregister, segment, segmentOptions, setSegment, data.manualRefreshing, data.refreshManual]);
 
   const stats = useMemo(() => {
     const start = new Date();
@@ -63,7 +62,10 @@ export default function TradingPage() {
     for (const f of data.fills) {
       if (f.timestamp >= startMs) {
         volume += Math.abs(f.price * f.quantity);
-        if (f.fee != null) fees += Math.abs(f.fee);
+        const cur = (f.feeCurrency ?? "").trim().toUpperCase();
+        if (f.fee != null && Number.isFinite(f.fee) && (cur === "" || cur === "USD" || cur === "USDC" || cur === "USDT" || cur === "USDG")) {
+          fees += f.fee;
+        }
         fillCount++;
       }
     }
@@ -75,9 +77,21 @@ export default function TradingPage() {
         roundCount++;
       }
     }
-    const unrealized = data.positions.reduce((s, p) => s + p.unrealizedPnl, 0);
-    return { volume, fees, fillCount, realized, roundCount, unrealized };
-  }, [data.fills, data.strategyRecords, data.positions]);
+    const priceUnrealized = data.positions.reduce((s, p) => s + p.unrealizedPnl, 0);
+    const seenRotationIds = new Set<string>();
+    let rotationFunding = 0;
+    for (const p of data.positions) {
+      const strat = data.strategyFor(p.accountId, p.symbol);
+      if (strat && strat.kind === "rotation" && !seenRotationIds.has(strat.id)) {
+        seenRotationIds.add(strat.id);
+        const rawFund = strat.rotationLive?.accruedFundingUsd ?? 0;
+        if (Number.isFinite(rawFund)) rotationFunding += rawFund;
+      }
+    }
+    const unrealized = priceUnrealized + rotationFunding;
+    const hasRotation = seenRotationIds.size > 0;
+    return { volume, fees, fillCount, realized, roundCount, unrealized, rotationFunding, hasRotation };
+  }, [data.fills, data.strategyRecords, data.positions, data.strategyFor]);
 
   const askClose = (p: PositionRow) => setCloseTarget(data.askClose(p));
 
@@ -93,7 +107,11 @@ export default function TradingPage() {
         <StatCard
           title="今日已实现盈亏"
           value={stats.roundCount > 0 ? fmtUsd(stats.realized, true) : fmtUsd(0)}
-          sub={`今日 ${stats.roundCount} 轮 · 未实现 ${fmtUsd(stats.unrealized, true)}`}
+          sub={
+            stats.hasRotation
+              ? `今日 ${stats.roundCount} 轮 · 未实现 ${fmtUsd(stats.unrealized, true)}（含费率 ${fmtUsd(stats.rotationFunding, true)}）`
+              : `今日 ${stats.roundCount} 轮 · 未实现 ${fmtUsd(stats.unrealized, true)}`
+          }
           tone={stats.realized > 0 ? "profit" : stats.realized < 0 ? "loss" : "default"}
           compact
         />
@@ -109,6 +127,7 @@ export default function TradingPage() {
         <PositionsSection
           positions={data.positions}
           openOrders={data.openOrders}
+          listsLoading={data.listsLoading}
           tradable={data.tradable}
           venueName={data.venueName}
           strategyFor={data.strategyFor}
@@ -118,7 +137,7 @@ export default function TradingPage() {
           onProtect={setProtectTarget}
           onCloseStrategy={data.closeStrategy}
           closingStrategyId={data.closingStrategyId}
-          cancelingId={data.cancelingId}
+          cancelingIds={data.cancelingIds}
           onCancelOrder={(o) => void data.cancel(o)}
         />
       )}
@@ -132,7 +151,7 @@ export default function TradingPage() {
           onRetry={data.refresh}
           labelOf={data.labelOf}
           venueName={data.venueName}
-          cancelingId={data.cancelingId}
+          cancelingIds={data.cancelingIds}
           onCancel={data.cancel}
         />
       )}

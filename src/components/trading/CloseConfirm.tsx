@@ -1,16 +1,59 @@
-import React, { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { ConfirmDialog, Input, UnstyledButton } from "../ui";
 import { fmtPrice, fmtQty } from "../../lib/format";
 import { displaySymbol } from "../../lib/symbol";
 import { api } from "../../lib/tauri";
+import type { OrderInfo } from "../../lib/types";
 import { bookFresh, closePrice, type CloseTarget } from "../../hooks/useTradingData";
 import { useLiveStore } from "../../store/useLiveStore";
+import { matchLivePosition } from "./ProtectionModal";
 import { toast } from "../../store/useToastStore";
 
 /** Compute clamped fractional close quantity so 100% never rounds above `qty`. */
 export function computeCloseFractionQty(qty: number, pct: number): number {
   if (pct >= 1) return qty;
   return Math.min(qty, Number((qty * pct).toPrecision(8)));
+}
+
+export type CloseOutcome =
+  | { kind: "ok" }
+  | { kind: "warn"; message: string }
+  | { kind: "error"; message: string };
+
+/** Classify an IOC close order result: error on failure/unresolved, warn on 0-fill or partial fill, silent on full fill. */
+export function classifyCloseOutcome(
+  info: Pick<OrderInfo, "error" | "status" | "filledQuantity" | "quantity">,
+  requestedQty: number,
+): CloseOutcome {
+  if (info.error) {
+    return { kind: "error", message: info.error };
+  }
+  if (
+    info.status === "unresolved" ||
+    info.status === "rejected" ||
+    info.status === "failed"
+  ) {
+    return {
+      kind: "error",
+      message: `平仓未确认（状态：${info.status}），请核对持仓`,
+    };
+  }
+  const filled = Number.isFinite(info.filledQuantity) ? info.filledQuantity : 0;
+  const target =
+    Number.isFinite(requestedQty) && requestedQty > 0 ? requestedQty : info.quantity;
+  if (filled <= 0) {
+    return {
+      kind: "warn",
+      message: "平仓未成交（IOC 已撤单），请稍后重试",
+    };
+  }
+  if (target > 0 && filled + Math.max(1e-12, target * 1e-9) < target) {
+    return {
+      kind: "warn",
+      message: `平仓部分成交（${fmtQty(filled)} / ${fmtQty(target)}），请核对剩余持仓`,
+    };
+  }
+  return { kind: "ok" };
 }
 
 /** Close / partial-reduce confirmation (20 bps IOC reduce-only). */
@@ -26,6 +69,22 @@ export default function CloseConfirm({
   const [qtyInput, setQtyInput] = useState("");
   const [qtyError, setQtyError] = useState<string | undefined>(undefined);
   const [closing, setClosing] = useState(false);
+  const closingRef = useRef(false);
+
+  const liveBook = useLiveStore((s) =>
+    target ? s.books[`${target.adapterId}:${target.symbol}`] : undefined,
+  );
+  const liveAccount = useLiveStore((s) => (target ? s.live[target.accountId] : undefined));
+  const livePosition = matchLivePosition(liveAccount?.positions, target);
+  const liveQty = !target
+    ? 0
+    : livePosition
+      ? Math.abs(livePosition.qty)
+      : liveAccount
+        ? 0
+        : target.qty;
+  const displayPx =
+    target && bookFresh(liveBook) ? (closePrice(target, liveBook) ?? target.price) : target?.price;
 
   useEffect(() => {
     if (!target) return;
@@ -34,14 +93,22 @@ export default function CloseConfirm({
   }, [target]);
 
   const confirm = async () => {
-    if (!target || closing) return;
-    const qty = qtyInput.trim() === "" ? target.qty : Number(qtyInput);
+    if (!target || closing || closingRef.current) return;
+    const acctLive = useLiveStore.getState().live[target.accountId];
+    const currentPos = matchLivePosition(acctLive?.positions, target);
+    const maxQty = currentPos ? Math.abs(currentPos.qty) : acctLive ? 0 : target.qty;
+    if (maxQty <= 0) {
+      toast.error("该持仓已平仓，无需重复下单");
+      onClose();
+      return;
+    }
+    const qty = qtyInput.trim() === "" ? maxQty : Number(qtyInput);
     if (!Number.isFinite(qty) || qty <= 0) {
       setQtyError("平仓数量必须大于 0");
       return;
     }
-    if (qty > target.qty) {
-      setQtyError(`不能超过持仓 ${fmtQty(target.qty)}`);
+    if (qty > maxQty) {
+      setQtyError(`不能超过持仓 ${fmtQty(maxQty)}`);
       return;
     }
     setQtyError(undefined);
@@ -53,6 +120,7 @@ export default function CloseConfirm({
       onClose();
       return;
     }
+    closingRef.current = true;
     setClosing(true);
     try {
       const info = await api.placeOrder({
@@ -64,13 +132,16 @@ export default function CloseConfirm({
         price: livePx,
         reduceOnly: true,
       });
-      if (info.error) toast.error(info.error);
+      const outcome = classifyCloseOutcome(info, qty);
+      if (outcome.kind === "error") toast.error(outcome.message);
+      else if (outcome.kind === "warn") toast.warn(outcome.message);
       onClose();
       onSuccess();
     } catch (e) {
       toast.error(e instanceof Error ? e.message : String(e));
       onClose();
     } finally {
+      closingRef.current = false;
       setClosing(false);
     }
   };
@@ -88,7 +159,7 @@ export default function CloseConfirm({
                 {displaySymbol(target.symbol)} · {target.side === "long" ? "平多" : "平空"}
               </span>
               <span className="num text-ds-text-2">
-                持仓 {fmtQty(target.qty)} · IOC {fmtPrice(target.price)}
+                持仓 {fmtQty(liveQty)} · IOC {fmtPrice(displayPx ?? target.price)}
               </span>
             </div>
             <div>
@@ -96,7 +167,7 @@ export default function CloseConfirm({
               <Input
                 type="number"
                 inputMode="decimal"
-                placeholder={`默认全部 (${fmtQty(target.qty)})`}
+                placeholder={`默认全部 (${fmtQty(liveQty)})`}
                 value={qtyInput}
                 disabled={closing}
                 error={qtyError}
@@ -108,7 +179,7 @@ export default function CloseConfirm({
                     key={pct}
                     disabled={closing}
                     onClick={() => {
-                      const v = computeCloseFractionQty(target.qty, pct);
+                      const v = computeCloseFractionQty(liveQty, pct);
                       setQtyInput(String(v));
                       setQtyError(undefined);
                     }}

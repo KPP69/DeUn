@@ -1,4 +1,3 @@
-import React from "react";
 
 /**
  * Toggle switch: a button with role="switch", so Enter/Space

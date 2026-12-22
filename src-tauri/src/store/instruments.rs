@@ -23,8 +23,8 @@ impl DataEngine {
             .map_err(|e| format!("写入目录失败：{e}"))?;
             let mut stmt = tx
                 .prepare(
-                    "INSERT INTO instruments(exchange_id, symbol, tick_size, step_size, min_notional, max_leverage, funding_interval_h, settlement_currency, market_id, status, updated_at)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                    "INSERT INTO instruments(exchange_id, symbol, tick_size, step_size, min_notional, max_leverage, maintenance_margin_fraction, funding_interval_h, settlement_currency, market_id, status, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
                 )
                 .map_err(|e| format!("写入目录失败：{e}"))?;
             for ins in instruments {
@@ -35,6 +35,7 @@ impl DataEngine {
                     ins.step_size,
                     ins.min_notional,
                     ins.max_leverage,
+                    ins.maintenance_margin_fraction,
                     ins.funding_interval_h,
                     ins.settlement_currency,
                     ins.market_id.map(|m| m as i64),
@@ -52,7 +53,7 @@ impl DataEngine {
         let conn = self.lock();
         let mut stmt = conn
             .prepare(
-                "SELECT exchange_id, symbol, tick_size, step_size, min_notional, max_leverage, funding_interval_h, settlement_currency, market_id, status, updated_at
+                "SELECT exchange_id, symbol, tick_size, step_size, min_notional, max_leverage, maintenance_margin_fraction, funding_interval_h, settlement_currency, market_id, status, updated_at
                  FROM instruments ORDER BY exchange_id, symbol",
             )
             .map_err(|e| format!("读取目录失败：{e}"))?;
@@ -65,11 +66,12 @@ impl DataEngine {
                     step_size: row.get(3)?,
                     min_notional: row.get(4)?,
                     max_leverage: row.get(5)?,
-                    funding_interval_h: row.get(6)?,
-                    settlement_currency: row.get(7)?,
-                    market_id: row.get::<_, Option<i64>>(8)?.map(|m| m as u64),
-                    status: row.get(9)?,
-                    updated_at: row.get(10)?,
+                    maintenance_margin_fraction: row.get(6)?,
+                    funding_interval_h: row.get(7)?,
+                    settlement_currency: row.get(8)?,
+                    market_id: row.get::<_, Option<i64>>(9)?.map(|m| m as u64),
+                    status: row.get(10)?,
+                    updated_at: row.get(11)?,
                 })
             })
             .map_err(|e| format!("读取目录失败：{e}"))?;

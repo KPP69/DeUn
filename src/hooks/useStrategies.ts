@@ -1,22 +1,42 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api } from "../lib/tauri";
 import type {
-  AutoPoolAnalysis,
+  AccountView,
   CommonSymbolRank,
-  PremiumAnalysis,
+  LegRef,
+  PairSignalBundle,
+  RotationFormValues,
   SaveOutcome,
   StrategyFormValues,
+  StrategyPairView,
   StrategyView,
 } from "../lib/types";
 import { validateSpreadForm } from "../components/strategy/spread/validate";
+import { validateRotationForm } from "../components/strategy/rotation/validate";
 import { useInvoke } from "./useInvoke";
 import { useVenueSchemas } from "./useVenueSchemas";
 import { useAccountStore } from "../store/useAccountStore";
 import { useVenueStore } from "../store/useVenueStore";
 import { toast } from "../store/useToastStore";
 
+/** Resolve round-trip taker fees in bps with independent per-leg fallback. */
+export function resolveStrategyFeesBps(
+  v: {
+    legA: Pick<StrategyView["legA"], "accountId">;
+    legB: Pick<StrategyView["legB"], "accountId">;
+    params: Pick<StrategyView["params"], "feeBpsA" | "feeBpsB">;
+  },
+  accounts: readonly Pick<AccountView, "id" | "takerFeePct">[],
+): number {
+  const accA = accounts.find((a) => a.id === v.legA.accountId);
+  const accB = accounts.find((a) => a.id === v.legB.accountId);
+  const feeBpsA = accA?.takerFeePct != null ? accA.takerFeePct * 100 : v.params.feeBpsA;
+  const feeBpsB = accB?.takerFeePct != null ? accB.takerFeePct * 100 : v.params.feeBpsB;
+  return feeBpsA + feeBpsB;
+}
+
 export function useStrategies() {
-  const list = useInvoke(() => api.listStrategies(), []);
+  const pairList = useInvoke(() => api.listStrategyPairs(), []);
   const { schemas: venueSchemas } = useVenueSchemas();
   const names = useVenueStore((s) => s.names);
   const accounts = useAccountStore((s) => s.accounts);
@@ -26,14 +46,22 @@ export function useStrategies() {
     void fetchAll();
   }, [fetchAll]);
 
+  const refreshList = pairList.refresh;
   useEffect(() => {
-    const t = setInterval(() => list.refresh(), 10_000);
+    const t = setInterval(() => refreshList(), 10_000);
     return () => clearInterval(t);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  }, [refreshList]);
 
-  const tradable = (venueSchemas ?? []).filter((s) => s.capabilities?.trading ?? s.supportsTrading);
-  const instances = list.data ?? [];
+  const tradable = useMemo(
+    () => (venueSchemas ?? []).filter((s) => s.capabilities.trading),
+    [venueSchemas],
+  );
+  const pairs: StrategyPairView[] = useMemo(() => pairList.data ?? [], [pairList.data]);
+  const instances: StrategyView[] = useMemo(
+    () => pairs.flatMap((p) => p.strategies),
+    [pairs],
+  );
+  const listData: StrategyView[] | null = pairList.data === null ? null : instances;
 
   const [rankedSymbols, setRankedSymbols] = useState<CommonSymbolRank[] | null>(null);
   const [symbolsLoading, setSymbolsLoading] = useState(false);
@@ -41,7 +69,9 @@ export function useStrategies() {
 
   const loadRankedSymbols = useCallback(async (exA: string, exB: string, kind: string) => {
     if (!exA || !exB) {
+      loadGen.current += 1;
       setRankedSymbols(null);
+      setSymbolsLoading(false);
       return;
     }
     const gen = ++loadGen.current;
@@ -56,111 +86,205 @@ export function useStrategies() {
     }
   }, []);
 
-  const resetSymbols = useCallback(() => setRankedSymbols(null), []);
+  const resetSymbols = useCallback(() => {
+    loadGen.current += 1;
+    setRankedSymbols(null);
+    setSymbolsLoading(false);
+  }, []);
+
+  const [creatingPair, setCreatingPair] = useState(false);
+  const creatingPairRef = useRef(false);
+  const createPair = async (legA: LegRef, legB: LegRef): Promise<boolean> => {
+    if (creatingPairRef.current) return false;
+    creatingPairRef.current = true;
+    setCreatingPair(true);
+    try {
+      await api.createStrategyPair(legA, legB);
+      pairList.refresh();
+      return true;
+    } catch (e) {
+      toast.error(e instanceof Error ? e.message : String(e));
+      return false;
+    } finally {
+      creatingPairRef.current = false;
+      setCreatingPair(false);
+    }
+  };
+
+  const [togglingPairId, setTogglingPairId] = useState<string | null>(null);
+  const togglingPairRef = useRef<string | null>(null);
+  const togglePair = async (pairId: string, enabled: boolean) => {
+    if (togglingPairRef.current) return;
+    togglingPairRef.current = pairId;
+    setTogglingPairId(pairId);
+    try {
+      await api.setPairEnabled(pairId, enabled);
+      pairList.refresh();
+    } catch (e) {
+      toast.error(e instanceof Error ? e.message : String(e));
+    } finally {
+      togglingPairRef.current = null;
+      setTogglingPairId(null);
+    }
+  };
+
+  const [deletingPairId, setDeletingPairId] = useState<string | null>(null);
+  const deletingPairRef = useRef<string | null>(null);
+  const deletePair = async (pairId: string) => {
+    if (deletingPairRef.current) return;
+    deletingPairRef.current = pairId;
+    setDeletingPairId(pairId);
+    try {
+      await api.deleteStrategyPair(pairId);
+      pairList.refresh();
+    } catch (e) {
+      toast.error(e instanceof Error ? e.message : String(e));
+    } finally {
+      deletingPairRef.current = null;
+      setDeletingPairId(null);
+    }
+  };
 
   const [saving, setSaving] = useState(false);
+  const savingRef = useRef(false);
+
+  const [masterOffNoticePairId, setMasterOffNoticePairId] = useState<string | null>(null);
+
+  const notifyIfMasterOff = (pairId: string | null | undefined, subEnabled: boolean) => {
+    if (!subEnabled || !pairId) return;
+    const p = pairs.find((x) => x.id === pairId);
+    if (p && !p.masterEnabled) {
+      setMasterOffNoticePairId(p.id);
+    }
+  };
 
   const save = async (
     form: StrategyFormValues,
     ranked: CommonSymbolRank[] | null,
   ): Promise<SaveOutcome> => {
-    const existing = form.id
-      ? instances.find((i) => i.id === form.id) ?? null
-      : null;
+    if (savingRef.current) return null;
+    const existing = form.id ? instances.find((i) => i.id === form.id) ?? null : null;
     const validated = validateSpreadForm(form, ranked, venueSchemas, existing);
     if (!validated.ok) {
       return { ok: false, errors: validated.errors };
     }
     const { input } = validated;
 
+    savingRef.current = true;
     setSaving(true);
     try {
       const res = await api.saveStrategy(input);
-      list.refresh();
+      notifyIfMasterOff(res.instance.pairId ?? form.pairId, form.enabled);
+      pairList.refresh();
       return { ok: true, warning: res.warning };
     } catch (e) {
       toast.error(e instanceof Error ? e.message : String(e));
       return null;
     } finally {
+      savingRef.current = false;
+      setSaving(false);
+    }
+  };
+
+  const saveRotation = async (form: RotationFormValues): Promise<SaveOutcome> => {
+    if (savingRef.current) return null;
+    const validated = validateRotationForm(form);
+    if (!validated.ok) {
+      return { ok: false, errors: validated.errors };
+    }
+    savingRef.current = true;
+    setSaving(true);
+    try {
+      const res = await api.saveRotationStrategy(validated.input);
+      notifyIfMasterOff(res.instance.pairId ?? form.pairId, form.enabled);
+      pairList.refresh();
+      return { ok: true, warning: res.warning };
+    } catch (e) {
+      toast.error(e instanceof Error ? e.message : String(e));
+      return null;
+    } finally {
+      savingRef.current = false;
       setSaving(false);
     }
   };
 
   const [togglingId, setTogglingId] = useState<string | null>(null);
+  const togglingRef = useRef<string | null>(null);
   const toggle = async (v: StrategyView, next: boolean) => {
-    if (togglingId) return;
+    if (togglingRef.current) return;
+    togglingRef.current = v.id;
     setTogglingId(v.id);
     try {
       await api.setStrategyEnabled(v.id, next);
-      list.refresh();
+      pairList.refresh();
     } catch (e) {
       toast.error(e instanceof Error ? e.message : String(e));
     } finally {
+      togglingRef.current = null;
       setTogglingId(null);
     }
   };
 
+  const [deletingId, setDeletingId] = useState<string | null>(null);
+  const deletingRef = useRef<string | null>(null);
   const remove = async (v: StrategyView) => {
+    if (deletingRef.current) return;
+    deletingRef.current = v.id;
+    setDeletingId(v.id);
     try {
       await api.deleteStrategy(v.id);
-      list.refresh();
+      pairList.refresh();
     } catch (e) {
       toast.error(e instanceof Error ? e.message : String(e));
+    } finally {
+      deletingRef.current = null;
+      setDeletingId(null);
     }
   };
 
   const [disablingAll, setDisablingAll] = useState(false);
+  const disablingAllRef = useRef(false);
   const disableAll = async () => {
-    if (disablingAll) return;
+    if (disablingAllRef.current) return;
+    disablingAllRef.current = true;
     setDisablingAll(true);
     try {
       await api.disableAllStrategies();
-      list.refresh();
+      pairList.refresh();
     } catch (e) {
       toast.error(e instanceof Error ? e.message : String(e));
     } finally {
+      disablingAllRef.current = false;
       setDisablingAll(false);
     }
   };
 
   const [analyzingId, setAnalyzingId] = useState<string | null>(null);
-  const analyze = async (
-    v: StrategyView,
-  ): Promise<
-    | { mode: "auto"; pool: AutoPoolAnalysis }
-    | { mode: "manual"; result: PremiumAnalysis }
-    | null
-  > => {
-    if (analyzingId) return null;
-    setAnalyzingId(v.id);
+  const analyzingRef = useRef<string | null>(null);
+
+  const analyzePair = async (pairId: string): Promise<PairSignalBundle | null> => {
+    if (analyzingRef.current) return null;
+    analyzingRef.current = pairId;
+    setAnalyzingId(pairId);
     try {
-      if (v.mode === "auto") {
-        const pool = await api.analyzeAutoPool(v.id);
-        return { mode: "auto", pool };
-      }
-      const pairKey = `${v.legA.exchangeId}|${v.legA.symbol}|${v.legB.exchangeId}|${v.legB.symbol}`;
-      const accA = accounts.find((a) => a.id === v.legA.accountId);
-      const accB = accounts.find((a) => a.id === v.legB.accountId);
-      const feesBps =
-        accA || accB
-          ? ((accA?.takerFeePct ?? 0) + (accB?.takerFeePct ?? 0)) * 100
-          : v.params.feeBpsA + v.params.feeBpsB;
-      const result = await api.analyzePremium(pairKey, 24, feesBps);
-      return { mode: "manual", result };
+      return await api.analyzePairSignals(pairId);
     } catch (e) {
       toast.error(e instanceof Error ? e.message : String(e));
       return null;
     } finally {
+      analyzingRef.current = null;
       setAnalyzingId(null);
     }
   };
 
   return {
+    pairs,
+    pairsData: pairList.data,
     instances,
-    listData: list.data,
-    listLoading: list.loading,
-    listError: list.error,
-    refreshList: list.refresh,
+    listData,
+    listLoading: pairList.loading,
+    listError: pairList.error,
+    refreshList: pairList.refresh,
     tradable,
     names,
     accounts,
@@ -168,14 +292,24 @@ export function useStrategies() {
     symbolsLoading,
     loadRankedSymbols,
     resetSymbols,
+    createPair,
+    creatingPair,
+    togglePair,
+    togglingPairId,
+    deletePair,
+    deletingPairId,
+    masterOffNoticePairId,
+    dismissMasterOffNotice: () => setMasterOffNoticePairId(null),
     save,
+    saveRotation,
     saving,
     toggle,
     togglingId,
     remove,
+    deletingId,
     disableAll,
     disablingAll,
-    analyze,
+    analyzePair,
     analyzingId,
   };
 }

@@ -1,4 +1,3 @@
-import React from "react";
 
 /** Indeterminate spinner (Button loading, PageState loading); inherits color via currentColor. */
 export default function Spinner({ size = "sm" }: { size?: "sm" | "md" }) {

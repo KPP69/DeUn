@@ -12,6 +12,37 @@ const LIVE_FLUSH_MS = 100;
 /** H17/P11: cap queued order updates when off TradingPage so memory stays bounded. */
 export const MAX_ORDER_QUEUE = 200;
 
+export function isTerminalOrderStatus(st: string): boolean {
+  return (
+    st === "filled" ||
+    st === "canceled" ||
+    st === "failed" ||
+    st === "rejected" ||
+    st === "expired"
+  );
+}
+
+/**
+ * Monotonic order update guard:
+ * - Never allow a non-terminal status to overwrite an already-terminal order.
+ * - Never allow a strictly older `updatedAt` (when both > 0) to overwrite a newer snapshot,
+ *   unless transitioning from non-terminal to terminal.
+ */
+export function shouldAcceptOrderUpdate(
+  prev: OrderInfo | undefined,
+  next: OrderInfo,
+): boolean {
+  if (!prev) return true;
+  const prevTerminal = isTerminalOrderStatus(prev.status);
+  const nextTerminal = isTerminalOrderStatus(next.status);
+  if (prevTerminal && !nextTerminal) return false;
+  if (prev.updatedAt > 0 && next.updatedAt > 0 && next.updatedAt < prev.updatedAt) {
+    if (!prevTerminal && nextTerminal) return true;
+    return false;
+  }
+  return true;
+}
+
 /** H16: match two OrderInfo records within the same account by clientOrderId or orderId. */
 export function sameOrder(a: OrderInfo, b: OrderInfo): boolean {
   if (a.accountId && b.accountId && a.accountId !== b.accountId) return false;
@@ -21,18 +52,18 @@ export function sameOrder(a: OrderInfo, b: OrderInfo): boolean {
   );
 }
 
-/** Monotonic timestamp guard: ignore out-of-order older snapshots for the same account. */
+/** Monotonic timestamp guard: ignore out-of-order older or delayed ts <= 0 snapshots for the same account. */
 export function mergeLiveUpdate(
   prev: AccountLive | undefined,
   next: AccountLive,
 ): AccountLive {
-  if (prev != null && prev.ts > 0 && next.ts > 0 && next.ts < prev.ts) {
+  if (prev != null && prev.ts > 0 && (next.ts <= 0 || next.ts < prev.ts)) {
     return prev;
   }
   return next;
 }
 
-/** Preserve last non-empty BBO if a WS reconnect emits an empty book frame. */
+/** Preserve last non-empty BBO if a WS reconnect emits an empty book frame without bumping ts. */
 export function mergeBookUpdate(
   prev: OrderBook | undefined,
   next: OrderBook,
@@ -46,29 +77,32 @@ export function mergeBookUpdate(
     prev != null &&
     (prev.bids.length > 0 || prev.asks.length > 0)
   ) {
-    return { ...prev, ts: next.ts };
+    return prev;
   }
   return next;
 }
 
 type S = {
   live: Record<string, AccountLive>;
+  /** Tombstone timestamps (ms) for removed/disconnected accounts so older hydration batches cannot resurrect them. */
+  removedAt: Record<string, number>;
   books: Record<string, OrderBook>;
   /** Bounded, coalesced FIFO queue of `order://update` events (N10 + H17/P11). */
   orderUpdateQueue: OrderInfo[];
   /** Preserves fill-refresh signal even if queue coalesces/trims while off TradingPage. */
   orderUpdateSawFill: boolean;
   orderUpdateSeq: number;
-  setLive: (a: AccountLive) => void;
-  hydrateLiveBatch: (list: AccountLive[]) => void;
+  setLive: (a: AccountLive, force?: boolean) => void;
+  hydrateLiveBatch: (list: AccountLive[], requestStartedAt?: number) => void;
   removeLive: (accountId: string) => void;
   setBook: (b: OrderBook) => void;
+  pushBookBatch: (books: OrderBook[]) => void;
   pushOrderUpdate: (o: OrderInfo) => void;
   drainOrderUpdates: () => OrderInfo[];
   consumeOrderFillFlag: () => boolean;
 };
 
-export const useLiveStore = create<S>((set) => {
+export const useLiveStore = create<S>((set, get) => {
   let pending = new Map<string, OrderBook>();
   let timer: ReturnType<typeof setTimeout> | null = null;
   let pendingLive = new Map<string, AccountLive>();
@@ -93,48 +127,94 @@ export const useLiveStore = create<S>((set) => {
     pendingLive = new Map();
     set((s) => {
       const nextLive = { ...s.live };
+      let nextRemovedAt: Record<string, number> | null = null;
       batch.forEach((acc, id) => {
         nextLive[id] = mergeLiveUpdate(nextLive[id], acc);
+        if (id in s.removedAt) {
+          if (nextRemovedAt === null) nextRemovedAt = { ...s.removedAt };
+          delete nextRemovedAt[id];
+        }
       });
-      return { live: nextLive };
+      return nextRemovedAt ? { live: nextLive, removedAt: nextRemovedAt } : { live: nextLive };
     });
   };
   return {
     live: {},
+    removedAt: {},
     books: {},
 
     orderUpdateQueue: [],
     orderUpdateSawFill: false,
     orderUpdateSeq: 0,
-    setLive: (a) => {
+    setLive: (a, force = false) => {
+      const tomb = get().removedAt[a.accountId];
+      if (tomb != null) {
+        if (!force && (a.ts <= 0 || a.ts <= tomb)) return;
+        set((s) => {
+          if (!(a.accountId in s.removedAt)) return s;
+          const nextRemovedAt = { ...s.removedAt };
+          delete nextRemovedAt[a.accountId];
+          return { removedAt: nextRemovedAt };
+        });
+      }
       pendingLive.set(a.accountId, mergeLiveUpdate(pendingLive.get(a.accountId), a));
       if (liveTimer === null) liveTimer = setTimeout(flushLive, LIVE_FLUSH_MS);
     },
-    hydrateLiveBatch: (list) => {
-      if (list.length === 0) return;
+    hydrateLiveBatch: (list, requestStartedAt) => {
       if (liveTimer !== null) {
         clearTimeout(liveTimer);
         liveTimer = null;
       }
-      const batch = pendingLive;
+      const drained = pendingLive;
       pendingLive = new Map();
-      for (const a of list) {
-        batch.set(a.accountId, mergeLiveUpdate(batch.get(a.accountId), a));
-      }
       set((s) => {
-        const nextLive = { ...s.live };
-        batch.forEach((acc, id) => {
-          nextLive[id] = mergeLiveUpdate(nextLive[id], acc);
-        });
-        return { live: nextLive };
+        const nextLive: Record<string, AccountLive> = {};
+        let nextRemovedAt: Record<string, number> | null = null;
+        const isTombstoned = (id: string, frameTs?: number) => {
+          const tomb = s.removedAt[id];
+          if (tomb === undefined) return false;
+          if (requestStartedAt != null) return tomb >= requestStartedAt;
+          return frameTs == null || frameTs <= 0 || frameTs < tomb;
+        };
+        for (const a of list) {
+          const id = a.accountId;
+          if (isTombstoned(id, a.ts)) continue;
+          let merged = mergeLiveUpdate(nextLive[id] ?? s.live[id], a);
+          const pendingAcc = drained.get(id);
+          if (pendingAcc) {
+            merged = mergeLiveUpdate(merged, pendingAcc);
+          }
+          nextLive[id] = merged;
+          if (id in s.removedAt) {
+            if (nextRemovedAt === null) nextRemovedAt = { ...s.removedAt };
+            delete nextRemovedAt[id];
+          }
+        }
+        if (requestStartedAt != null) {
+          for (const [id, existing] of Object.entries(s.live)) {
+            if (!(id in nextLive) && !isTombstoned(id) && existing.ts >= requestStartedAt) {
+              nextLive[id] = existing;
+            }
+          }
+          drained.forEach((pendingAcc, id) => {
+            if (isTombstoned(id)) return;
+            if (!(id in nextLive) && pendingAcc.ts >= requestStartedAt) {
+              nextLive[id] = pendingAcc;
+            } else if (id in nextLive) {
+              nextLive[id] = mergeLiveUpdate(nextLive[id], pendingAcc);
+            }
+          });
+        }
+        return nextRemovedAt ? { live: nextLive, removedAt: nextRemovedAt } : { live: nextLive };
       });
     },
     removeLive: (accountId) => {
       pendingLive.delete(accountId);
+      const now = Date.now();
       set((s) => {
         const live = { ...s.live };
         delete live[accountId];
-        return { live };
+        return { live, removedAt: { ...s.removedAt, [accountId]: now } };
       });
     },
     setBook: (b) => {
@@ -142,26 +222,42 @@ export const useLiveStore = create<S>((set) => {
       pending.set(key, mergeBookUpdate(pending.get(key), b));
       if (timer === null) timer = setTimeout(flush, BOOK_FLUSH_MS);
     },
+    pushBookBatch: (books) => {
+      if (books.length === 0) return;
+      for (const b of books) {
+        const key = `${b.adapterId}:${b.symbol}`;
+        pending.set(key, mergeBookUpdate(pending.get(key), b));
+      }
+      if (timer === null) timer = setTimeout(flush, BOOK_FLUSH_MS);
+    },
     pushOrderUpdate: (o) =>
       set((s) => {
-        const isFill =
-          o.status === "filled" ||
-          o.status === "partially_filled" ||
-          ((o.status === "canceled" || o.status === "expired") && o.filledQuantity > 0);
-        const idx = s.orderUpdateQueue.findIndex((x) => sameOrder(x, o));
-        let next: OrderInfo[];
-        if (idx >= 0) {
-          next = [...s.orderUpdateQueue];
-          next[idx] = o;
-        } else {
-          next = [...s.orderUpdateQueue, o];
-          if (next.length > MAX_ORDER_QUEUE) {
-            next = next.slice(next.length - MAX_ORDER_QUEUE);
+        const existingMatches = s.orderUpdateQueue.filter((x) => sameOrder(x, o));
+        if (existingMatches.some((prev) => !shouldAcceptOrderUpdate(prev, o))) {
+          return s;
+        }
+        const isFillOrder = (x: OrderInfo) =>
+          x.status === "filled" ||
+          x.status === "partially_filled" ||
+          x.filledQuantity > 0;
+        const replacedFill = existingMatches.some(isFillOrder) && !isFillOrder(o);
+        const next = [
+          ...(existingMatches.length > 0
+            ? s.orderUpdateQueue.filter((x) => !sameOrder(x, o))
+            : s.orderUpdateQueue),
+          o,
+        ];
+        let evictedFill = false;
+        while (next.length > MAX_ORDER_QUEUE) {
+          const dropIdx = next.findIndex((x) => isTerminalOrderStatus(x.status));
+          const [evicted] = dropIdx >= 0 ? next.splice(dropIdx, 1) : [next.shift()];
+          if (evicted && isFillOrder(evicted)) {
+            evictedFill = true;
           }
         }
         return {
           orderUpdateQueue: next,
-          orderUpdateSawFill: s.orderUpdateSawFill || isFill,
+          orderUpdateSawFill: s.orderUpdateSawFill || evictedFill || replacedFill,
           orderUpdateSeq: s.orderUpdateSeq + 1,
         };
       }),

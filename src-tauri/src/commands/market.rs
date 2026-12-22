@@ -3,11 +3,9 @@ use std::sync::Arc;
 use std::time::Instant;
 use tauri::State;
 
-/// The credential-form definition, straight from the registry
-/// (Phase 2, I10): every venue's id, display name, note and fields.
-/// The frontend renders the account form from this alone — no
-/// per-exchange table on the frontend side. Sync command, reads
-/// static data only.
+/// Credential-form definitions straight from the venue registry.
+/// The frontend renders the account form from this alone (no per-exchange
+/// table on the frontend). Reads static data only.
 #[tauri::command]
 pub fn get_venue_schemas() -> Vec<crate::venues::VenueSchema> {
     crate::venues::venue_schemas()
@@ -15,7 +13,7 @@ pub fn get_venue_schemas() -> Vec<crate::venues::VenueSchema> {
 
 /// Search the market catalog by base symbol (exact or prefix) or native
 /// symbol (substring, case insensitive), restricted to the checked
-/// exchanges. Zero-network (PR-0.3): it reads only the in-memory
+/// exchanges. Zero-network: it reads only the in-memory
 /// catalog (SQLite-backed at startup) and never awaits a fetch. An
 /// empty catalog answers "目录未就绪，正在拉取" and triggers one
 /// background refresh; a miss on a loaded catalog triggers one
@@ -89,7 +87,7 @@ pub struct CatalogRefresh {
 }
 
 /// Manually refresh the checked exchanges (ignoring the 30s cache).
-/// Fire-and-forget (PR-0.3): the refresh runs in the background and
+/// Fire-and-forget: the refresh runs in the background and
 /// this returns immediately with the current snapshot; the page
 /// re-searches when `CatalogUpdated` arrives. Async commands with a
 /// `State` input must return a `Result` (Tauri requirement).
@@ -108,7 +106,7 @@ pub async fn refresh_market_catalog(
     })
 }
 
-/// Batch quote refresh for the checked exchanges (PR-B1): one batch
+/// Batch quote refresh for the checked exchanges: one batch
 /// endpoint per venue, merged memory-only (SQLite instruments and the
 /// "目录更新于" timestamp are untouched). Returns per-venue ok/rows/
 /// error. `force` (the refresh button) bypasses the 30s failure
@@ -189,7 +187,7 @@ pub fn set_stream_symbols(
         .filter(|s| !s.is_empty())
         .unwrap_or("page:ui");
     if keys.is_empty() {
-        state.streams.release_all_for(owner);
+        state.streams.release_all_for(owner, "行情页清空/离开");
     } else {
         state.streams.replace_wanted_for(owner, keys);
     }

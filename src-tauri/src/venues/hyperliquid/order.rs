@@ -1,8 +1,8 @@
 //! Hyperliquid / Entropy orders: placement, cancel, status queries
-//! and fills, plus the `ExchangeAdapter` surface. Moved verbatim from
-//! `adapters/hyperliquid.rs` (PR-1.2).
+//! and fills, plus the `ExchangeAdapter` surface.
 
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use async_trait::async_trait;
@@ -60,11 +60,11 @@ pub(crate) fn align_hl_price(
 fn decimal_to_wire(v: f64) -> Result<String, String> {
     // `to_decimal` maps NaN / infinity to zero; the caller checks
     // > 0, so an invalid number can never reach the wire.
-    let d = crate::core::precision::to_decimal(v);
+    let d = crate::core::precision::to_decimal(v).normalize();
     if d.scale() > 8 {
         return Err("价格/数量精度超过 8 位小数".to_string());
     }
-    Ok(d.normalize().to_string())
+    Ok(d.to_string())
 }
 
 /// `openOrders` / `frontendOpenOrders` side: "A" is the ask (sell),
@@ -137,11 +137,7 @@ pub(crate) fn parse_order_status_response(
         status
     };
     let limit_px = f64_from(&o["limitPx"]);
-    let avg = if filled > 0.0 {
-        fills_avg.or(Some(limit_px))
-    } else {
-        None
-    };
+    let avg = if filled > 0.0 { fills_avg } else { None };
     let tif = o["tif"].as_str().unwrap_or("Gtc");
     // A trigger order's TIF is meaningless (it fires at market);
     // record it as "trigger" so the type tells the truth.
@@ -191,6 +187,8 @@ pub(crate) fn parse_order_status_response(
         origin: "manual".to_string(),
         created_at: o["timestamp"].as_i64().unwrap_or(0),
         updated_at: inner["statusTimestamp"].as_i64().unwrap_or(0),
+        reduce_only: o["reduceOnly"].as_bool().unwrap_or(false),
+        is_position_tpsl: o["isPositionTpsl"].as_bool().unwrap_or(false),
     })
 }
 
@@ -241,6 +239,8 @@ pub(crate) fn parse_open_orders(
                 },
                 filled_quantity: 0.0,
                 average_fill_price: None,
+                reduce_only: o["reduceOnly"].as_bool().unwrap_or(false),
+                is_position_tpsl: o["isPositionTpsl"].as_bool().unwrap_or(false),
             })
         })
         .collect())
@@ -401,6 +401,26 @@ pub(crate) fn is_ioc_no_match_error(err: &str) -> bool {
         .contains("order could not immediately match")
 }
 
+/// Reconcile an exchange `statuses[0]` result against the requested quantity:
+/// for IOC/market orders that only partially filled (`fill_qty + eps < aligned_qty`),
+/// Hyperliquid reports `filled` with `totalSz < requested` and cancels the remainder;
+/// surface `OrderStatus::Canceled` with `filled_quantity: fill_qty` instead of `Filled`.
+pub(crate) fn finalize_place_order_status(
+    raw_status: OrderStatus,
+    is_ioc: bool,
+    aligned_qty: f64,
+    fill_qty: f64,
+) -> (OrderStatus, f64) {
+    let eps = 1e-9_f64.max(aligned_qty * 1e-6);
+    if raw_status == OrderStatus::Filled && is_ioc && fill_qty + eps < aligned_qty {
+        (OrderStatus::Canceled, fill_qty)
+    } else if raw_status == OrderStatus::Filled || raw_status == OrderStatus::PartiallyFilled {
+        (raw_status, fill_qty)
+    } else {
+        (raw_status, 0.0)
+    }
+}
+
 fn parse_place_status(first: &Value) -> VenueResult<(String, OrderStatus, f64, f64)> {
     if let Some(resting) = first.get("resting") {
         Ok((
@@ -416,6 +436,8 @@ fn parse_place_status(first: &Value) -> VenueResult<(String, OrderStatus, f64, f
             f64_from(&filled["totalSz"]),
             f64_from(&filled["avgPx"]),
         ))
+    } else if first.as_str() == Some("waitingForTrigger") {
+        Ok((String::new(), OrderStatus::Open, 0.0, 0.0))
     } else if let Some(err) = first.get("error").and_then(|e| e.as_str()) {
         if is_ioc_no_match_error(err) {
             Ok((String::new(), OrderStatus::Canceled, 0.0, 0.0))
@@ -437,106 +459,25 @@ impl HyperliquidAdapter {
         let use_main_fallback = !primary_dex.is_empty() && !symbol.contains(':');
         let dex = if use_main_fallback { "" } else { primary_dex };
         let dex_is_isolated = !dex.is_empty();
-        let meta_slot = if use_main_fallback {
-            &self.main_asset_meta
+        let (meta_slot, refreshing) = if use_main_fallback {
+            (&self.main_asset_meta, &self.main_asset_meta_refreshing)
         } else {
-            &self.asset_meta
+            (&self.asset_meta, &self.asset_meta_refreshing)
         };
-        {
-            let cache = meta_slot.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(m) = cache.as_ref() {
-                if m.fetched_at.elapsed() < ASSET_META_TTL {
-                    return m
-                        .universe
-                        .iter()
-                        .position(|n| n == symbol)
-                        .map(|i| {
-                            (
-                                m.dex_offset + i as u32,
-                                m.sz_decimals.get(i).copied().unwrap_or(0),
-                                dex_is_isolated
-                                    || m.only_isolated.get(i).copied().unwrap_or(false),
-                            )
-                        })
-                        .ok_or_else(|| {
-                            VenueError::rejected(format!("{symbol} 不在该交易所的标的列表中"))
-                        });
-                }
-            }
-        }
-        let mut meta_body = serde_json::json!({"type": "meta"});
-        if !dex.is_empty() {
-            meta_body["dex"] = Value::String(dex.to_string());
-        }
-        let meta = self.post_info(meta_body).await?;
-        let universe: Vec<String> = meta["universe"]
-            .as_array()
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|u| u["name"].as_str().map(|s| s.to_string()))
-                    .collect()
-            })
-            .unwrap_or_default();
-        let sz_decimals: Vec<u8> = meta["universe"]
-            .as_array()
-            .map(|arr| {
-                arr.iter()
-                    .map(|u| u["szDecimals"].as_u64().unwrap_or(0) as u8)
-                    .collect()
-            })
-            .unwrap_or_default();
-        let only_isolated: Vec<bool> = meta["universe"]
-            .as_array()
-            .map(|arr| {
-                arr.iter()
-                    .map(|u| dex_is_isolated || u["onlyIsolated"].as_bool().unwrap_or(false))
-                    .collect()
-            })
-            .unwrap_or_default();
-        if universe.is_empty() {
-            return Err(VenueError::rejected(
-                "Hyperliquid 标的列表为空，无法解析标的".to_string(),
-            ));
-        }
-        let mut dex_offset = 0u32;
-        if !dex.is_empty() {
-            let dexs = self
-                .post_info(serde_json::json!({"type": "perpDexs"}))
-                .await?;
-            // Preserve exact positional index in `perpDexs[1..]` (SDK: `110000 + i * 10000`)
-            // even if a future slot after `[0]` is null.
-            let names: Vec<String> = dexs
-                .as_array()
-                .map(|arr| {
-                    arr.iter()
-                        .skip(1)
-                        .map(|d| d["name"].as_str().unwrap_or("").to_string())
-                        .collect()
-                })
-                .unwrap_or_default();
-            dex_offset = dex_offset_for(&names, dex).ok_or_else(|| {
-                VenueError::rejected(format!("交易所未返回 {dex} dex，无法解析标的"))
-            })?;
-        }
-        let (asset, sz_dec, iso) = universe
-            .iter()
-            .position(|n| n == symbol)
-            .map(|i| {
-                (
-                    dex_offset + i as u32,
-                    sz_decimals.get(i).copied().unwrap_or(0),
-                    only_isolated.get(i).copied().unwrap_or(dex_is_isolated),
-                )
-            })
-            .ok_or_else(|| VenueError::rejected(format!("{symbol} 不在该交易所的标的列表中")))?;
-        *meta_slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(AssetMeta {
-            fetched_at: Instant::now(),
-            universe,
-            sz_decimals,
-            only_isolated,
-            dex_offset,
-        });
-        Ok((asset, sz_dec, iso))
+        let http = self.http();
+        let dex_owned = dex.to_string();
+        resolve_asset_info_swr(
+            meta_slot,
+            refreshing,
+            symbol,
+            &dex_owned,
+            dex_is_isolated,
+            move |body| {
+                let http = http.clone();
+                async move { post_info_http(&http, body).await }
+            },
+        )
+        .await
     }
 
     async fn resolve_asset_with_decimals(&self, symbol: &str) -> Result<(u32, u8), VenueError> {
@@ -576,7 +517,9 @@ impl HyperliquidAdapter {
         if let Some(o) = v["order"]["order"].as_object() {
             let oid = o["oid"].as_u64().unwrap_or(0);
             let ts = o["timestamp"].as_i64().unwrap_or(0);
-            if oid != 0 && ts > 0 {
+            let orig_sz = o["origSz"].as_str().and_then(|s| s.parse::<f64>().ok()).unwrap_or(0.0);
+            let rem_sz = o["sz"].as_str().and_then(|s| s.parse::<f64>().ok()).unwrap_or(orig_sz);
+            if oid != 0 && ts > 0 && orig_sz > rem_sz + 1e-12 {
                 fills_avg = self.fills_avg(oid, ts).await;
             }
         }
@@ -617,6 +560,211 @@ impl HyperliquidAdapter {
     }
 }
 
+
+async fn post_info_http(http: &reqwest::Client, body: Value) -> Result<Value, VenueError> {
+    let resp = crate::net::send_read(|| http.post(super::HL_INFO_URL).json(&body))
+        .await
+        .map_err(|e| VenueError::transport(format!("Hyperliquid 查询失败：{e}")))?;
+    if !resp.status().is_success() {
+        return Err(VenueError::transport(format!(
+            "Hyperliquid 查询返回 HTTP {}",
+            resp.status()
+        )));
+    }
+    resp.json()
+        .await
+        .map_err(|e| VenueError::transport(format!("Hyperliquid 响应解析失败：{e}")))
+}
+
+fn lookup_asset_in_meta(m: &AssetMeta, symbol: &str, dex_is_isolated: bool) -> Option<(u32, u8, bool)> {
+    m.universe.iter().position(|n| n == symbol).map(|i| {
+        (
+            m.dex_offset + i as u32,
+            m.sz_decimals.get(i).copied().unwrap_or(0),
+            dex_is_isolated || m.only_isolated.get(i).copied().unwrap_or(false),
+        )
+    })
+}
+
+async fn fetch_asset_meta_with<F, Fut>(
+    dex: &str,
+    dex_is_isolated: bool,
+    post: F,
+) -> Result<AssetMeta, VenueError>
+where
+    F: Fn(Value) -> Fut,
+    Fut: std::future::Future<Output = Result<Value, VenueError>>,
+{
+    let mut meta_body = serde_json::json!({"type": "meta"});
+    if !dex.is_empty() {
+        meta_body["dex"] = Value::String(dex.to_string());
+    }
+    let (meta, dexs_opt) = if !dex.is_empty() {
+        let (m_res, d_res) = tokio::join!(
+            post(meta_body),
+            post(serde_json::json!({"type": "perpDexs"}))
+        );
+        (m_res?, Some(d_res?))
+    } else {
+        (post(meta_body).await?, None)
+    };
+    let universe: Vec<String> = meta["universe"]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|u| u["name"].as_str().map(|s| s.to_string()))
+                .collect()
+        })
+        .unwrap_or_default();
+    let sz_decimals: Vec<u8> = meta["universe"]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .map(|u| u["szDecimals"].as_u64().unwrap_or(0).min(u8::MAX as u64) as u8)
+                .collect()
+        })
+        .unwrap_or_default();
+    let only_isolated: Vec<bool> = meta["universe"]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .map(|u| dex_is_isolated || u["onlyIsolated"].as_bool().unwrap_or(false))
+                .collect()
+        })
+        .unwrap_or_default();
+    if universe.is_empty() {
+        return Err(VenueError::rejected(
+            "Hyperliquid 标的列表为空，无法解析标的".to_string(),
+        ));
+    }
+    let dex_offset = if let Some(dexs) = dexs_opt {
+        let names: Vec<String> = dexs
+            .as_array()
+            .map(|arr| {
+                arr.iter()
+                    .skip(1)
+                    .map(|d| d["name"].as_str().unwrap_or("").to_string())
+                    .collect()
+            })
+            .unwrap_or_default();
+        dex_offset_for(&names, dex).ok_or_else(|| {
+            VenueError::rejected(format!("交易所未返回 {dex} dex，无法解析标的"))
+        })?
+    } else {
+        0u32
+    };
+    Ok(AssetMeta {
+        fetched_at: Instant::now(),
+        universe,
+        sz_decimals,
+        only_isolated,
+        dex_offset,
+    })
+}
+
+fn spawn_swr_meta_refresh<F, Fut>(
+    meta_slot: &Arc<Mutex<Option<AssetMeta>>>,
+    refreshing: &Arc<AtomicBool>,
+    dex: String,
+    dex_is_isolated: bool,
+    post: F,
+) where
+    F: Fn(Value) -> Fut + Send + Sync + 'static,
+    Fut: std::future::Future<Output = Result<Value, VenueError>> + Send + 'static,
+{
+    if refreshing
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return;
+    }
+    let slot = Arc::clone(meta_slot);
+    let flag = Arc::clone(refreshing);
+    tokio::spawn(async move {
+        if let Ok(fresh) = fetch_asset_meta_with(&dex, dex_is_isolated, post).await {
+            *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(fresh);
+        }
+        flag.store(false, Ordering::Release);
+    });
+}
+
+async fn resolve_asset_info_swr<F, Fut>(
+    meta_slot: &Arc<Mutex<Option<AssetMeta>>>,
+    refreshing: &Arc<AtomicBool>,
+    symbol: &str,
+    dex: &str,
+    dex_is_isolated: bool,
+    post: F,
+) -> Result<(u32, u8, bool), VenueError>
+where
+    F: Fn(Value) -> Fut + Send + Sync + 'static,
+    Fut: std::future::Future<Output = Result<Value, VenueError>> + Send + 'static,
+{
+    let cached_hit = {
+        let cache = meta_slot.lock().unwrap_or_else(|e| e.into_inner());
+        cache.as_ref().map(|m| {
+            let stale = m.fetched_at.elapsed() >= ASSET_META_TTL;
+            (lookup_asset_in_meta(m, symbol, dex_is_isolated), stale)
+        })
+    };
+    if let Some((hit, stale)) = cached_hit {
+        if let Some(found) = hit {
+            if stale {
+                spawn_swr_meta_refresh(
+                    meta_slot,
+                    refreshing,
+                    dex.to_string(),
+                    dex_is_isolated,
+                    post,
+                );
+            }
+            return Ok(found);
+        }
+        if !stale {
+            return Err(VenueError::rejected(format!(
+                "{symbol} 不在该交易所的标的列表中"
+            )));
+        }
+        // Stale cache miss (e.g. newly listed symbol): fall through to synchronous refresh.
+    }
+    let fresh = fetch_asset_meta_with(dex, dex_is_isolated, post).await?;
+    let found = lookup_asset_in_meta(&fresh, symbol, dex_is_isolated)
+        .ok_or_else(|| VenueError::rejected(format!("{symbol} 不在该交易所的标的列表中")))?;
+    *meta_slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(fresh);
+    Ok(found)
+}
+
+impl HyperliquidAdapter {
+    fn spawn_asset_meta_prewarm(&self) {
+        let http = self.http();
+        let dex = self.dex_name().to_string();
+        let dex_is_isolated = !dex.is_empty();
+        spawn_swr_meta_refresh(
+            &self.asset_meta,
+            &self.asset_meta_refreshing,
+            dex,
+            dex_is_isolated,
+            move |body| {
+                let http = http.clone();
+                async move { post_info_http(&http, body).await }
+            },
+        );
+        if self.dex.is_some() {
+            let http = self.http();
+            spawn_swr_meta_refresh(
+                &self.main_asset_meta,
+                &self.main_asset_meta_refreshing,
+                String::new(),
+                false,
+                move |body| {
+                    let http = http.clone();
+                    async move { post_info_http(&http, body).await }
+                },
+            );
+        }
+    }
+}
+
 #[async_trait]
 impl ExchangeAdapter for HyperliquidAdapter {
     fn id(&self) -> &str {
@@ -631,16 +779,27 @@ impl ExchangeAdapter for HyperliquidAdapter {
     }
 
     async fn connect(&self) -> VenueResult<()> {
+        crate::core::util::lock_recover(super::active_hl_adapters()).insert(
+            self.account_id.clone(),
+            (self.instance_id, self.address.clone(), self.id.clone()),
+        );
         self.running.store(true, Ordering::SeqCst);
         self.spawn_agent_expiry_preflight();
+        self.spawn_asset_meta_prewarm();
         Ok(())
     }
 
     async fn disconnect(&self) -> VenueResult<()> {
+        crate::venues::common::rest_poll_clear(&format!("{}:{}", self.id, self.account_id));
+        self.unregister_active_adapter();
         self.running.store(false, Ordering::SeqCst);
         self.stop.notify_waiters();
         self.wake.notify_waiters();
         Ok(())
+    }
+
+    fn trigger_ws_reconnect(&self) {
+        self.trigger_ws_reconnect_hl();
     }
 
     async fn get_open_orders(&self, _account_id: &str) -> VenueResult<Vec<Order>> {
@@ -653,40 +812,62 @@ impl ExchangeAdapter for HyperliquidAdapter {
             let v = self.post_info(body).await?;
             return parse_open_orders(&v, &self.id, &self.account_id).map_err(VenueError::transport);
         }
-        // Entropy balances/positions merge `main` + `io`, so open orders must
-        // query both legs (deduped by order_id) so website orders on either
-        // dex always appear in DeSSS.
+        // When a sibling Hyperliquid main-dex account shares this wallet,
+        // it owns main-dex open orders; Entropy only tracks its own `dex` leg
+        // to avoid cross-account order hijacking.
         let body_io = serde_json::json!({
             "type": "frontendOpenOrders",
             "user": self.address,
             "dex": dex,
         });
+        if self.has_sibling_main_hl_account() {
+            let io_val = self.post_info(body_io).await?;
+            let mut merged = Vec::new();
+            let mut seen = std::collections::HashSet::new();
+            let orders = parse_open_orders(&io_val, &self.id, &self.account_id)
+                .map_err(VenueError::transport)?;
+            for o in orders {
+                if super::account_ws::coin_matches_dex(&o.symbol, dex)
+                    && seen.insert(o.order_id.clone())
+                {
+                    merged.push(o);
+                }
+            }
+            return Ok(merged);
+        }
+        // Standalone Entropy balances/positions merge `main` + `io`, so open
+        // orders query both legs (deduped by order_id) so website orders on
+        // either dex always appear in DeUn.
         let body_main = serde_json::json!({
             "type": "frontendOpenOrders",
             "user": self.address,
         });
         let (res_io, res_main) = tokio::join!(self.post_info(body_io), self.post_info(body_main));
+        let io_val = res_io?;
+        let main_val = res_main?;
         let mut merged = Vec::new();
         let mut seen = std::collections::HashSet::new();
-        let mut any_ok = false;
-        let mut last_err = None;
-        for res in [res_io, res_main] {
-            match res {
-                Ok(v) => {
-                    any_ok = true;
-                    if let Ok(orders) = parse_open_orders(&v, &self.id, &self.account_id) {
-                        for o in orders {
-                            if seen.insert(o.order_id.clone()) {
-                                merged.push(o);
-                            }
-                        }
-                    }
-                }
-                Err(e) => last_err = Some(e),
+        for o in parse_open_orders(&io_val, &self.id, &self.account_id)
+            .map_err(VenueError::transport)?
+        {
+            if seen.insert(o.order_id.clone()) {
+                merged.push(o);
             }
         }
-        if !any_ok {
-            return Err(last_err.unwrap_or_else(|| VenueError::transport("拉取挂单失败".to_string())));
+        let main_orders = parse_open_orders(&main_val, &self.id, &self.account_id)
+            .map_err(VenueError::transport)?;
+        let (foreign_oids, foreign_cloids) =
+            super::account_ws::foreign_order_keys(&self.orders, &self.account_id);
+        for o in main_orders {
+            if foreign_oids.contains(&o.order_id)
+                || (!o.client_order_id.is_empty()
+                    && foreign_cloids.contains(&o.client_order_id))
+            {
+                continue;
+            }
+            if seen.insert(o.order_id.clone()) {
+                merged.push(o);
+            }
         }
         Ok(merged)
     }
@@ -706,27 +887,56 @@ impl ExchangeAdapter for HyperliquidAdapter {
             || matches!(req.order_type.as_str(), "ioc" | "market");
         let price_wire = align_hl_price(price, sz_decimals, req.side == "buy", is_taker)
             .map_err(VenueError::rejected)?;
-        let qty_wire = decimal_to_wire(req.quantity).map_err(VenueError::rejected)?;
+        let aligned_price = price_wire.parse::<f64>().unwrap_or(price);
+        if sz_decimals > 28 {
+            return Err(VenueError::rejected(format!(
+                "标的精度 szDecimals 超出范围：{sz_decimals}"
+            )));
+        }
+        let qty_step =
+            rust_decimal::Decimal::try_new(1, u32::from(sz_decimals)).map_err(|_| {
+                VenueError::rejected(format!("标的精度 szDecimals 超出范围：{sz_decimals}"))
+            })?;
+        let qty_dec = crate::core::precision::align_down(
+            crate::core::precision::to_decimal(req.quantity),
+            qty_step,
+        );
+        if qty_dec <= rust_decimal::Decimal::ZERO {
+            return Err(VenueError::rejected(
+                "归整后数量不大于 0，无法下单".to_string(),
+            ));
+        }
+        let qty_f64 = rust_decimal::prelude::ToPrimitive::to_f64(&qty_dec).unwrap_or(0.0);
+        let qty_wire = decimal_to_wire(qty_f64).map_err(VenueError::rejected)?;
+        let aligned_qty = qty_wire.parse::<f64>().unwrap_or(qty_f64);
+        let is_ioc =
+            req.trigger_px.is_none() && matches!(req.order_type.as_str(), "ioc" | "market");
         let cloid = req
             .client_order_id
             .clone()
             .filter(|c| !c.is_empty())
             .unwrap_or_else(signing::generate_cloid);
         let trigger_px_wire: String;
+        let mut aligned_trigger_px: Option<f64> = None;
         let order_type = if let Some(tp) = req.trigger_px {
             if !tp.is_finite() || tp <= 0.0 {
                 return Err(VenueError::rejected("触发价必须大于 0".to_string()));
             }
             let tpsl = match req.tpsl.as_deref() {
-                Some("tp") | Some("sl") => req.tpsl.as_deref().unwrap(),
+                Some(tag @ ("tp" | "sl")) => tag,
                 _ => {
                     return Err(VenueError::rejected(
                         "触发单必须指定 tpsl 为 tp 或 sl".to_string(),
                     ))
                 }
             };
-            trigger_px_wire = align_hl_price(tp, sz_decimals, req.side == "buy", false)
+            let earlier_up = (req.side == "buy" && tpsl == "tp")
+                || (req.side != "buy" && tpsl == "sl");
+            // align_hl_price rounds UP when (is_buy && is_taker) || (!is_buy && !is_taker)
+            let hl_is_taker = earlier_up == (req.side == "buy");
+            trigger_px_wire = align_hl_price(tp, sz_decimals, req.side == "buy", hl_is_taker)
                 .map_err(VenueError::rejected)?;
+            aligned_trigger_px = trigger_px_wire.parse::<f64>().ok().or(Some(tp));
             OrderTypeWire::Trigger {
                 is_market: trigger_is_market,
                 trigger_px: &trigger_px_wire,
@@ -770,11 +980,9 @@ impl ExchangeAdapter for HyperliquidAdapter {
         let first = statuses.first().ok_or_else(|| {
             VenueError::UnknownOutcome("下单响应中没有订单状态，订单状态未知".to_string())
         })?;
-        let (oid, status, fill_qty, fill_px) = parse_place_status(first)?;
-        // D10: a filled response IS the fill — the returned Order
-        // carries it in quantity/price (totalSz, avgPx), not the
-        // request, so execution applies it without a query. A resting
-        // order keeps the requested qty and limit price.
+        let (oid, raw_status, fill_qty, fill_px) = parse_place_status(first)?;
+        let (status, filled_quantity) =
+            finalize_place_order_status(raw_status, is_ioc, aligned_qty, fill_qty);
         Ok(Order {
             order_id: oid,
             client_order_id: cloid,
@@ -783,32 +991,24 @@ impl ExchangeAdapter for HyperliquidAdapter {
             symbol: req.symbol,
             side: req.side,
             order_type: req.order_type,
-            quantity: if status == OrderStatus::Filled {
-                fill_qty
-            } else {
-                req.quantity
-            },
-            price: Some(if status == OrderStatus::Filled {
+            quantity: aligned_qty,
+            price: Some(if filled_quantity > 0.0 && fill_px > 0.0 {
                 fill_px
             } else {
-                price
+                aligned_price
             }),
             status,
             ts: now_ms(),
-            trigger_px: req.trigger_px,
+            trigger_px: aligned_trigger_px,
             tpsl: req.tpsl,
-            filled_quantity: if status == OrderStatus::Filled
-                || status == OrderStatus::PartiallyFilled
-            {
-                fill_qty
-            } else {
-                0.0
-            },
-            average_fill_price: if fill_qty > 0.0 && fill_px > 0.0 {
+            filled_quantity,
+            average_fill_price: if filled_quantity > 0.0 && fill_px > 0.0 {
                 Some(fill_px)
             } else {
                 None
             },
+            reduce_only: req.reduce_only,
+            is_position_tpsl: req.trigger_px.is_some(),
         })
     }
 
@@ -921,7 +1121,7 @@ impl ExchangeAdapter for HyperliquidAdapter {
     }
 
     async fn is_isolated_symbol(&self, symbol: &str) -> bool {
-        if !self.dex_name().is_empty() {
+        if !self.dex_name().is_empty() && symbol.contains(':') {
             return true;
         }
         self.resolve_asset_info(symbol)
@@ -960,13 +1160,13 @@ impl ExchangeAdapter for HyperliquidAdapter {
 
     async fn run(&self) {
         // Account sync is the REST poll loop plus the per-account
-        // private WS (Phase 3.3): both run until the adapter stops.
+        // private WS: both run until the adapter stops.
         // Public market data still comes from the on-demand catalog,
         // never from a per-account connection.
         tokio::join!(self.rest_loop(), self.ws_loop());
     }
 
-    /// Phase 3.3 §6: the local fill estimate is skipped while the
+    /// The local fill estimate is skipped while the
     /// account WS is live — the full snapshot carries every fill.
     fn ws_healthy(&self) -> bool {
         !self.ws_degraded()
@@ -993,6 +1193,93 @@ impl ExchangeAdapter for HyperliquidAdapter {
             .await
             .map(|s| Some(s.positions))
     }
+
+    async fn query_funding_payments(
+        &self,
+        _account_id: &str,
+        symbol: &str,
+        since_ms: i64,
+    ) -> VenueResult<Vec<crate::core::types::FundingPayment>> {
+        const PAGE_LIMIT: usize = 500;
+        const MAX_PAGES: usize = 10;
+        let mut cursor_start = since_ms.max(0);
+        let mut seen = std::collections::HashSet::new();
+        let mut out = Vec::new();
+        for _ in 0..MAX_PAGES {
+            let body = serde_json::json!({
+                "type": "userFunding",
+                "user": self.address,
+                "startTime": cursor_start,
+            });
+            let v = self.post_info(body).await?;
+            let Some(arr) = v.as_array() else {
+                break;
+            };
+            let max_ts = arr
+                .iter()
+                .filter_map(|e| e["time"].as_i64())
+                .max();
+            for p in parse_hl_user_funding(&v, symbol, cursor_start) {
+                if seen.insert((p.ts_ms, p.symbol.clone(), p.amount_usd.to_bits())) {
+                    out.push(p);
+                }
+            }
+            if arr.len() < PAGE_LIMIT {
+                break;
+            }
+            let Some(mt) = max_ts.filter(|&t| t >= cursor_start) else {
+                break;
+            };
+            cursor_start = mt.saturating_add(1);
+        }
+        Ok(out)
+    }
+}
+
+/// Parse Hyperliquid/Entropy `userFunding` ledger entries for an exact `symbol`
+/// (case-insensitive, keeping `io:BTC` isolated from mainnet `BTC`) since `since_ms`.
+pub(crate) fn parse_hl_user_funding(
+    v: &Value,
+    symbol: &str,
+    since_ms: i64,
+) -> Vec<crate::core::types::FundingPayment> {
+    let Some(arr) = v.as_array() else {
+        return Vec::new();
+    };
+    let target = symbol.trim();
+    if target.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for entry in arr {
+        let Some(ts_ms) = entry["time"].as_i64() else {
+            continue;
+        };
+        if ts_ms < since_ms {
+            continue;
+        }
+        let delta = &entry["delta"];
+        if let Some(ty) = delta["type"].as_str() {
+            if ty != "funding" {
+                continue;
+            }
+        }
+        let Some(coin) = delta["coin"].as_str() else {
+            continue;
+        };
+        if !coin.eq_ignore_ascii_case(target) {
+            continue;
+        }
+        let Some(amount_usd) = crate::core::util::parse_finite_f64(&delta["usdc"]) else {
+            continue;
+        };
+        out.push(crate::core::types::FundingPayment {
+            symbol: coin.to_string(),
+            amount_usd,
+            ts_ms,
+        });
+    }
+    out
 }
 
 #[cfg(test)]
@@ -1355,20 +1642,151 @@ mod tests {
                 let raw = format!("0x{hex_part}");
                 let sync = std::sync::Arc::new(crate::market::sync::SyncManager::new());
                 let adapter = HyperliquidAdapter::new(
-                    "hyperliquid",
-                    None,
-                    raw.clone(),
-                    "acc-prop".to_string(),
-                    crate::bus::EventBus::new(4),
-                    sync.live_map(),
-                    sync.reconcile_state(),
-                    None,
-                    std::sync::Arc::new(crate::store::orders::OrderStore::new()),
-                    sync,
-                );
-                prop_assert_eq!(adapter.address, raw.to_lowercase());
+            crate::venues::common::VenueBase::new("hyperliquid", "acc-prop".to_string(), crate::bus::EventBus::new(4), sync.live_map(), std::sync::Arc::new(crate::store::orders::OrderStore::new()), sync.reconcile_state()),
+            None,
+            raw.clone(),
+            None,
+            sync,
+        );
+                prop_assert_eq!(adapter.address.clone(), raw.to_lowercase());
             }
         }
+    }
+
+    #[tokio::test]
+    async fn hl_stale_asset_meta_swr_returns_zero_blocking_rest_and_refreshes_bg() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Duration;
+        let stale_at = Instant::now() - ASSET_META_TTL - Duration::from_secs(60);
+        let slot = Arc::new(Mutex::new(Some(AssetMeta {
+            fetched_at: stale_at,
+            universe: vec!["io:BTC".to_string()],
+            sz_decimals: vec![4],
+            only_isolated: vec![true],
+            dex_offset: 110_000,
+        })));
+        let refreshing = Arc::new(AtomicBool::new(false));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_bg = Arc::clone(&calls);
+
+        let t0 = Instant::now();
+        let res = resolve_asset_info_swr(&slot, &refreshing, "io:BTC", "io", true, move |body| {
+            let calls_bg = Arc::clone(&calls_bg);
+            async move {
+                calls_bg.fetch_add(1, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(60)).await;
+                if body["type"] == "perpDexs" {
+                    Ok(serde_json::json!([null, {"name": "io"}]))
+                } else {
+                    Ok(serde_json::json!({
+                        "universe": [{"name": "io:BTC", "szDecimals": 4, "onlyIsolated": true}]
+                    }))
+                }
+            }
+        })
+        .await
+        .unwrap();
+        let hot_ms = t0.elapsed().as_millis();
+        assert_eq!(res, (110_000, 4, true));
+        // Hot path must return immediately without awaiting the 60ms REST calls.
+        assert!(hot_ms < 20, "expected <20ms hot-path return, got {hot_ms}ms");
+
+        // Wait for single-flight background refresh to complete and update fetched_at.
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        let updated_elapsed = slot.lock().unwrap().as_ref().unwrap().fetched_at.elapsed();
+        assert!(updated_elapsed < Duration::from_secs(5));
+        assert!(!refreshing.load(Ordering::Acquire));
+    }
+
+    #[tokio::test]
+    async fn hl_cold_start_fetches_meta_and_perp_dexs_concurrently() {
+        use std::time::Duration;
+        let slot = Arc::new(Mutex::new(None));
+        let refreshing = Arc::new(AtomicBool::new(false));
+        let t0 = Instant::now();
+        let res = resolve_asset_info_swr(&slot, &refreshing, "io:BTC", "io", true, |body| async move {
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            if body["type"] == "perpDexs" {
+                Ok(serde_json::json!([null, {"name": "io"}]))
+            } else {
+                Ok(serde_json::json!({
+                    "universe": [{"name": "io:BTC", "szDecimals": 4, "onlyIsolated": true}]
+                }))
+            }
+        })
+        .await
+        .unwrap();
+        let elapsed_ms = t0.elapsed().as_millis();
+        assert_eq!(res, (110_000, 4, true));
+        // Two 60ms REST calls run concurrently via tokio::join! -> ~60ms, well below serial 120ms.
+        assert!(elapsed_ms < 105, "expected concurrent join <105ms, got {elapsed_ms}ms");
+    }
+
+    #[test]
+    fn order_status_does_not_fabricate_avg_price_from_limit_px() {
+        let v = serde_json::json!({
+            "status": "order",
+            "order": {
+                "order": {
+                    "coin": "ETH", "side": "B", "limitPx": "2500.0",
+                    "sz": "0.0", "oid": 77, "timestamp": 1724361546645i64,
+                    "isTrigger": false, "triggerPx": "0.0", "origSz": "0.1",
+                    "tif": "Ioc", "cloid": "0xabc"
+                },
+                "status": "filled",
+                "statusTimestamp": 1724361546650i64
+            }
+        });
+        let info = parse_order_status_response(&v, "hyperliquid", "acc-1", "0xabc", None).unwrap();
+        assert_eq!(info.status, OrderStatus::Filled);
+        assert!((info.filled_quantity - 0.1).abs() < 1e-12);
+        assert_eq!(info.average_fill_price, None);
+    }
+
+    #[test]
+    fn finalize_place_order_status_marks_partial_ioc_as_canceled() {
+        let (st, filled) = finalize_place_order_status(OrderStatus::Filled, true, 1.0, 0.4);
+        assert_eq!(st, OrderStatus::Canceled);
+        assert!((filled - 0.4).abs() < 1e-12);
+
+        let (st_full, filled_full) =
+            finalize_place_order_status(OrderStatus::Filled, true, 1.0, 1.0);
+        assert_eq!(st_full, OrderStatus::Filled);
+        assert!((filled_full - 1.0).abs() < 1e-12);
+
+        let (st_limit, filled_limit) =
+            finalize_place_order_status(OrderStatus::Filled, false, 1.0, 0.4);
+        assert_eq!(st_limit, OrderStatus::Filled);
+        assert!((filled_limit - 0.4).abs() < 1e-12);
+    }
+
+    #[tokio::test]
+    async fn entropy_is_isolated_symbol_checks_colon_for_main_dex_symbols() {
+        use crate::bus::EventBus;
+        use crate::reconcile::ReconcileState;
+        use crate::venues::hyperliquid::AssetMeta;
+        use std::collections::HashMap;
+        use std::sync::{Arc, RwLock};
+
+        let adapter = HyperliquidAdapter::new(
+            crate::venues::common::VenueBase::new("entropy", "acc-io-iso-test".to_string(), EventBus::new(16), Arc::new(RwLock::new(HashMap::new())), Arc::new(crate::store::orders::OrderStore::new()), Arc::new(ReconcileState::new())),
+            Some("io"),
+            "0x19e7e376e7c213b7e7e7e46cc70a5dd086daff2a".to_string(),
+            None,
+            Arc::new(crate::market::sync::SyncManager::new()),
+        );
+        *adapter.main_asset_meta.lock().unwrap() = Some(AssetMeta {
+            fetched_at: Instant::now(),
+            universe: vec!["BTC".to_string(), "ISO_ONLY".to_string()],
+            sz_decimals: vec![5, 2],
+            only_isolated: vec![false, true],
+            dex_offset: 0,
+        });
+
+        assert!(!adapter.is_isolated_symbol("BTC").await);
+        assert!(adapter.is_isolated_symbol("ISO_ONLY").await);
+        assert!(adapter.is_isolated_symbol("io:NVDA").await);
     }
 }
 
@@ -1402,5 +1820,98 @@ mod prop_tests {
             prop_assert!(!is_ioc_no_match_error("Insufficient margin to place order."));
             prop_assert!(!is_ioc_no_match_error("Invalid signature"));
         }
+    }
+
+    #[tokio::test]
+    async fn resolve_asset_info_swr_stale_cache_miss_refreshes_synchronously() {
+        use crate::venues::hyperliquid::{AssetMeta, ASSET_META_TTL};
+        use super::resolve_asset_info_swr;
+        use std::sync::{atomic::{AtomicBool, Ordering}, Arc, Mutex};
+        use std::time::Instant;
+        let slot = Arc::new(Mutex::new(Some(AssetMeta {
+            universe: vec!["BTC".to_string()],
+            sz_decimals: vec![5],
+            only_isolated: vec![false],
+            dex_offset: 0,
+            fetched_at: Instant::now() - ASSET_META_TTL - std::time::Duration::from_secs(5),
+        })));
+        let refreshing = Arc::new(AtomicBool::new(false));
+        let fetches = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let fetches_clone = fetches.clone();
+
+        let res = resolve_asset_info_swr(&slot, &refreshing, "NEWCOIN", "", false, move |_body| {
+            let f = fetches_clone.clone();
+            async move {
+                f.fetch_add(1, Ordering::SeqCst);
+                Ok(serde_json::json!({
+                    "universe": [
+                        {"name": "BTC", "szDecimals": 5},
+                        {"name": "NEWCOIN", "szDecimals": 2}
+                    ]
+                }))
+            }
+        })
+        .await
+        .expect("stale cache miss must synchronously refresh newly listed coin");
+
+        assert_eq!(res, (1, 2, false));
+        assert_eq!(fetches.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn fetch_asset_meta_with_saturates_huge_sz_decimals_instead_of_wrapping() {
+        use super::fetch_asset_meta_with;
+        let meta = fetch_asset_meta_with("", false, |_body| async {
+            Ok(serde_json::json!({
+                "universe": [
+                    {"name": "BAD256", "szDecimals": 256},
+                    {"name": "BAD30", "szDecimals": 30},
+                    {"name": "BTC", "szDecimals": 5}
+                ]
+            }))
+        })
+        .await
+        .expect("meta parses");
+        assert_eq!(meta.sz_decimals, vec![u8::MAX, 30, 5]);
+        assert!(rust_decimal::Decimal::try_new(1, u32::from(meta.sz_decimals[0])).is_err());
+        assert!(rust_decimal::Decimal::try_new(1, u32::from(meta.sz_decimals[1])).is_err());
+        assert!(rust_decimal::Decimal::try_new(1, u32::from(meta.sz_decimals[2])).is_ok());
+    }
+
+    #[test]
+    fn parse_hl_user_funding_filters_symbol_dex_prefix_time_and_non_finite() {
+        let payload = serde_json::json!([
+            {
+                "time": 1_700_000_000_000i64,
+                "delta": {"type": "funding", "coin": "BTC", "usdc": "1.25"}
+            },
+            {
+                "time": 1_700_003_600_000i64,
+                "delta": {"type": "funding", "coin": "btc", "usdc": -0.50}
+            },
+            {
+                "time": 1_700_003_600_000i64,
+                "delta": {"type": "funding", "coin": "io:BTC", "usdc": "9.99"}
+            },
+            {
+                "time": 1_699_999_000_000i64,
+                "delta": {"type": "funding", "coin": "BTC", "usdc": "100.0"}
+            },
+            {
+                "time": 1_700_003_600_000i64,
+                "delta": {"type": "funding", "coin": "BTC", "usdc": "NaN"}
+            },
+            {
+                "time": 1_700_003_600_000i64,
+                "delta": {"type": "deposit", "coin": "BTC", "usdc": "50.0"}
+            }
+        ]);
+        let main = super::parse_hl_user_funding(&payload, "BTC", 1_700_000_000_000);
+        assert_eq!(main.len(), 2);
+        assert!((main.iter().map(|p| p.amount_usd).sum::<f64>() - 0.75).abs() < 1e-12);
+
+        let hip3 = super::parse_hl_user_funding(&payload, "io:BTC", 1_700_000_000_000);
+        assert_eq!(hip3.len(), 1);
+        assert!((hip3[0].amount_usd - 9.99).abs() < 1e-12);
     }
 }

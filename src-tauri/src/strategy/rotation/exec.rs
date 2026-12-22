@@ -1,0 +1,7183 @@
+//! Live async runner tick for `费率对冲轮换` (`kind = "rotation"`).
+//!
+//! Invoked by `strategy/runtime/mod.rs` for every enabled `kind == "rotation"` instance.
+//! Reads live catalog/books/positions/account fees, feeds `state_machine::step`, executes
+//! emitted commands via `maker.rs` & `crate::execution`, ensures `L_safe` leverage,
+//! runs Rebase & exit timing gates, syncs protective TP/SL via `protect.rs`, and persists
+//! `RotationState` to SQLite (`store.rs`).
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+
+use crate::core::book::basis_bps;
+use crate::core::util::{lock_recover, now_ms};
+use crate::execution::{self, PlaceIntent};
+use crate::strategy::funding::{
+    both_maker_expected_one_way_rates, resolve_maker_role_with_caps, DirectionChoice,
+    FundingLegInput, MakerFeeRole,
+};
+use crate::strategy::guard::{fresh_unresolved, has_inflight_order};
+use crate::strategy::pool::effective_margin_key;
+use crate::strategy::rotation::corridor::{
+    can_safely_rebase, compute_corridor_plan_with_config, cross_corridor_fraction,
+    is_close_corridor_breached, tighten_corridor_with_native_liq, CorridorConfig, CorridorPlan,
+    LegMarginSpec, AUTO_MONITOR_CLOSE_FRACTION,
+};
+use crate::strategy::rotation::maker::{
+    execute_two_leg_with_cancel, LegExecSpec, TwoLegExecCtx, TwoLegOutcome, ORPHAN_SLIPPAGE_STEPS,
+};
+use crate::strategy::rotation::params::{MakerLegMode, RotationParams};
+use crate::strategy::rotation::protect::{
+    plan_protect_sync, ExistingProtectOrder, ProtectAction, ProtectLegInput,
+    PROTECT_TRIGGER_SLIPPAGE_BPS,
+};
+use crate::strategy::rotation::signal::{
+    analyze_rotation_signals_with_pin, RotationSignalCtx, RotationSignalRow, DEFAULT_AUTO_HOLD_MAX,
+};
+use crate::strategy::rotation::state_machine::{
+    step, ObservedLegs, RotationCommand, RotationEvent, RotationPhase, RotationState,
+};
+use crate::strategy::rotation::store::{
+    load_rotation_basis_history, load_rotation_state, record_rotation_basis_minute,
+    record_rotation_cycle, rotation_basis_pair_key, save_rotation_state, RotationCycleInput,
+};
+use crate::strategy::rotation::timing::{BasisMidlineRing, FundingSpreadRing, TimingDecision};
+use crate::strategy::runtime::RunnerDeps;
+use crate::strategy::{self, StrategyInstance};
+
+/// In-memory cache of rotation state + basis midline rings + last persisted snapshot per strategy ID.
+/// Per-candidate `(symbol, direction) -> (wait_started_ms, last_seen_ms)` timing map.
+pub(crate) type CandidateWaitMap = HashMap<(String, String), (i64, i64)>;
+
+#[derive(Default)]
+pub struct RotationRuntimeCache {
+    pub states: Mutex<HashMap<String, RotationState>>,
+    pub rings: Mutex<HashMap<String, BasisMidlineRing>>,
+    /// Rolling 5-minute funding spread rings keyed by `"{strategy_id}:{symbol}:{direction}"`.
+    pub(crate) spread_rings: Mutex<HashMap<String, FundingSpreadRing>>,
+    /// Last UTC minute bucket persisted to SQLite `premium_minutes` per `"{strategy_id}:{pair_key}"`.
+    pub(crate) last_basis_persist_min: Mutex<HashMap<String, i64>>,
+    /// Last UTC hour bucket successfully reconciled against `ExchangeAdapter::query_funding_payments`.
+    pub(crate) last_funding_reconcile_bucket: Mutex<HashMap<String, i64>>,
+    /// Timestamp (ms) of the last hourly funding reconcile attempt for retry throttling.
+    pub(crate) last_funding_reconcile_attempt_ms: Mutex<HashMap<String, i64>>,
+    /// Last `(RotationState, record_only)` successfully persisted to SQLite, used to skip
+    /// redundant disk writes on unchanged ticks.
+    pub(crate) last_persisted: Mutex<HashMap<String, (RotationState, bool)>>,
+    /// Per-strategy map of `(symbol, direction) -> (wait_started_ms, last_seen_ms)` in `Idle`.
+    /// Prevents rank #1/#2 oscillation from resetting timing timeout, isolates direction flips,
+    /// and is cleared on non-actionable states (`BlockedBySibling`, `Paused`, `Cooldown`, inflight).
+    pub(crate) wait_started_by_candidate: Mutex<HashMap<String, CandidateWaitMap>>,
+    /// Last observed non-flat `(unrealized_pnl_usd, est_round_trip_cost_usd)` per strategy ID,
+    /// used as fallback when an external or exchange-side TP/SL close flattens both legs.
+    pub(crate) last_non_flat_pnl: Mutex<HashMap<String, (f64, f64)>>,
+}
+
+impl RotationRuntimeCache {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    /// Evict all cached state, persistence tracking, wait candidate, PnL fallback, and basis rings for `strategy_id`.
+    pub fn evict(&self, strategy_id: &str) {
+        lock_recover(&self.states).remove(strategy_id);
+        lock_recover(&self.last_persisted).remove(strategy_id);
+        lock_recover(&self.wait_started_by_candidate).remove(strategy_id);
+        lock_recover(&self.last_non_flat_pnl).remove(strategy_id);
+        let prefix = format!("{strategy_id}:");
+        lock_recover(&self.rings).retain(|k, _| !k.starts_with(&prefix));
+        lock_recover(&self.spread_rings).retain(|k, _| !k.starts_with(&prefix));
+        lock_recover(&self.last_basis_persist_min).retain(|k, _| !k.starts_with(&prefix));
+        lock_recover(&self.last_funding_reconcile_bucket).remove(strategy_id);
+        lock_recover(&self.last_funding_reconcile_attempt_ms).remove(strategy_id);
+    }
+}
+
+/// Convert `DataEngine::cached_account_fees` `(maker_pct, taker_pct)` into `(taker_frac, maker_frac)`.
+pub(crate) fn account_fees_fraction(
+    db: &crate::data_engine::DataEngine,
+    account_id: &str,
+) -> Option<(f64, f64)> {
+    db.cached_account_fees(account_id)
+        .map(|(maker_pct, taker_pct)| (taker_pct / 100.0, maker_pct / 100.0))
+}
+
+/// Resolve a single leg's venue-native symbol from `catalog` by matching `base_symbol`
+/// (case-insensitive) for `exchange_id`. Returns `None` if missing or ambiguous.
+fn lookup_venue_native_symbol(
+    catalog: &crate::market::catalog::MarketCatalog,
+    exchange_id: &str,
+    base_symbol: &str,
+) -> Option<String> {
+    let base = base_symbol.trim();
+    if base.is_empty() {
+        return None;
+    }
+    let matches: Vec<String> = catalog
+        .list_exchange(exchange_id)
+        .into_iter()
+        .filter(|m| m.base_symbol.eq_ignore_ascii_case(base))
+        .map(|m| m.symbol)
+        .collect();
+    if matches.len() == 1 {
+        matches.into_iter().next()
+    } else {
+        None
+    }
+}
+
+/// Resolve `(leg_a_symbol, leg_b_symbol)` and backfill `state.leg_*_symbol` from
+/// `inst.leg_*.symbol` or `catalog` when missing (e.g., after corrupt-JSON fallback).
+/// Fails closed with `Err(reason)` if a leg has no persisted/instance symbol and
+/// cannot be uniquely resolved from `catalog` for its exchange.
+fn resolve_and_backfill_leg_symbols(
+    catalog: &crate::market::catalog::MarketCatalog,
+    state: &mut RotationState,
+    inst: &StrategyInstance,
+    base_symbol: &str,
+) -> Result<(String, String), String> {
+    let resolve_one = |current: &mut Option<String>,
+                       inst_sym: &str,
+                       exchange_id: &str,
+                       label: &str|
+     -> Result<String, String> {
+        if let Some(s) = current.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            return Ok(s.to_string());
+        }
+        let inst_trimmed = inst_sym.trim();
+        if !inst_trimmed.is_empty()
+            && catalog.list_exchange(exchange_id).into_iter().any(|m| {
+                m.symbol.eq_ignore_ascii_case(inst_trimmed)
+                    && m.base_symbol.eq_ignore_ascii_case(base_symbol)
+            })
+        {
+            *current = Some(inst_trimmed.to_string());
+            return Ok(inst_trimmed.to_string());
+        }
+        if let Some(native) = lookup_venue_native_symbol(catalog, exchange_id, base_symbol) {
+            *current = Some(native.clone());
+            return Ok(native);
+        }
+        Err(format!(
+            "{label} ({exchange_id}) 缺失原生交易对且无法从目录唯一解析 {base_symbol}，已暂停保护"
+        ))
+    };
+
+    let sym_a = resolve_one(
+        &mut state.leg_a_symbol,
+        &inst.leg_a.symbol,
+        &inst.leg_a.exchange_id,
+        "A 腿",
+    )?;
+    let sym_b = resolve_one(
+        &mut state.leg_b_symbol,
+        &inst.leg_b.symbol,
+        &inst.leg_b.exchange_id,
+        "B 腿",
+    )?;
+    Ok((sym_a, sym_b))
+}
+
+fn release_rotation_lease_if_confirmed_flat(deps: &RunnerDeps, inst: &StrategyInstance) {
+    let live_a = deps.exec.sync.get_live(&inst.leg_a.account_id);
+    let live_b = deps.exec.sync.get_live(&inst.leg_b.account_id);
+    let origin = format!("strategy:{}", inst.id);
+    let has_inflight = deps.exec.orders.has_active_for_origin(&origin);
+    let has_unresolved = deps.exec.orders.has_any_unresolved_for_origin(&origin);
+    let fallback = inst.active_symbol.as_deref().unwrap_or("");
+    let (sym_a, sym_b, step_a, step_b) = crate::strategy::resolve_flat_check_symbols_and_steps(
+        &deps.db,
+        &deps.exec.catalog,
+        inst,
+        fallback,
+    );
+    if let Some(proof) = crate::strategy::arbiter::verify_confirmed_flat(
+        crate::strategy::arbiter::FlatCheckInput {
+            acc_a: &inst.leg_a.account_id,
+            acc_b: &inst.leg_b.account_id,
+            strategy_id: &inst.id,
+            sym_a: &sym_a,
+            sym_b: &sym_b,
+            live_a: live_a.as_ref(),
+            live_b: live_b.as_ref(),
+            step_a,
+            step_b,
+            has_inflight_order: has_inflight,
+            has_unresolved_for_origin: has_unresolved,
+        },
+    ) {
+        deps.pair_leases.release_if_confirmed_flat(proof);
+    }
+}
+
+fn clear_active_symbol_and_invalidate(deps: &RunnerDeps, strategy_id: &str) {
+    let _ = strategy::update_active_symbol(
+        &deps.db,
+        strategy_id,
+        None,
+        Some(String::new()),
+        Some(String::new()),
+    );
+    deps.pair_leases.release_by_strategy(strategy_id);
+    crate::strategy::runtime::invalidate_strategy_cache(&deps.db);
+}
+
+/// Merge cached WS `(uPnL, fee)` with authoritative REST fallback `(uPnL, fee)`.
+/// When `fallback_cached_pnl` is present, its uPnL wins over the potentially stale
+/// WS snapshot while keeping the cached fee estimate if `fb_fee <= 0.0`.
+fn resolve_cached_close_pnl(
+    cached: Option<(f64, f64)>,
+    fallback_cached_pnl: Option<(f64, f64)>,
+) -> Option<(f64, f64)> {
+    match (cached, fallback_cached_pnl) {
+        (Some((_, c_fee)), Some((fb_u, fb_f))) => {
+            Some((fb_u, if fb_f > 0.0 { fb_f } else { c_fee }))
+        }
+        (None, fb) => fb,
+        (c, None) => c,
+    }
+}
+
+/// Compute notional and one-way taker close fee for residual legs flattened during
+/// `run_reconcile` after prior partial closes. Uses `max(qa, qb)` for notional and
+/// sums each flattened leg's taker fee so imbalanced residual legs are never undercounted.
+#[cfg(test)]
+fn compute_residual_flatten_tranche(
+    res_qa: f64,
+    res_qb: f64,
+    mark_px: f64,
+    taker_fee_a: f64,
+    taker_fee_b: f64,
+) -> (f64, f64) {
+    if !mark_px.is_finite() || mark_px <= 0.0 {
+        return (0.0, 0.0);
+    }
+    let qa = if res_qa.is_finite() && res_qa > 0.0 {
+        res_qa
+    } else {
+        0.0
+    };
+    let qb = if res_qb.is_finite() && res_qb > 0.0 {
+        res_qb
+    } else {
+        0.0
+    };
+    let notional = (qa.max(qb) * mark_px).max(0.0);
+    let fee_a = if taker_fee_a.is_finite() && taker_fee_a > 0.0 {
+        qa * mark_px * taker_fee_a
+    } else {
+        0.0
+    };
+    let fee_b = if taker_fee_b.is_finite() && taker_fee_b > 0.0 {
+        qb * mark_px * taker_fee_b
+    } else {
+        0.0
+    };
+    (notional, (fee_a + fee_b).max(0.0))
+}
+
+fn venue_post_only_caps(exchange_a: &str, exchange_b: &str) -> (bool, bool) {
+    let a = crate::venues::by_id(exchange_a)
+        .map(|v| v.capabilities().post_only_orders)
+        .unwrap_or(true);
+    let b = crate::venues::by_id(exchange_b)
+        .map(|v| v.capabilities().post_only_orders)
+        .unwrap_or(true);
+    (a, b)
+}
+
+fn entry_leg_fee_rates_with_caps(
+    mode: MakerLegMode,
+    fees_a: (f64, f64),
+    fees_b: (f64, f64),
+    caps: (bool, bool),
+) -> (f64, f64) {
+    let (taker_a, maker_a) = fees_a;
+    let (taker_b, maker_b) = fees_b;
+    let leg_a = FundingLegInput {
+        rate_raw: None,
+        next_rate_raw: None,
+        interval_hours: None,
+        taker_fee: taker_a,
+        maker_fee: maker_a,
+    };
+    let leg_b = FundingLegInput {
+        rate_raw: None,
+        next_rate_raw: None,
+        interval_hours: None,
+        taker_fee: taker_b,
+        maker_fee: maker_b,
+    };
+    match resolve_maker_role_with_caps(mode.into(), &leg_a, &leg_b, caps.0, caps.1) {
+        MakerFeeRole::None => (taker_a, taker_b),
+        MakerFeeRole::LegA => (maker_a, taker_b),
+        MakerFeeRole::LegB => (taker_a, maker_b),
+        MakerFeeRole::BothMaker | MakerFeeRole::AutoLowFee => {
+            both_maker_expected_one_way_rates(&leg_a, &leg_b)
+        }
+    }
+}
+
+#[cfg(test)]
+fn entry_leg_fee_rates(mode: MakerLegMode, fees_a: (f64, f64), fees_b: (f64, f64)) -> (f64, f64) {
+    entry_leg_fee_rates_with_caps(mode, fees_a, fees_b, (true, true))
+}
+
+/// Compute per-leg notional, round-trip (entry + taker exit) fee, and realized uPnL
+/// for reconcile flatten fills. Each leg contributes half of paired notional
+/// (`0.5 * (qa * px_a + qb * px_b)`) and its own proportional share of `upnl_a` / `upnl_b`,
+/// guaranteeing exact conservation across multi-tick asynchronous reconciles without
+/// cross-leg uPnL skew, notional inflation, or omitted entry fees.
+struct ReconcileFillTrancheInput {
+    filled_a: f64,
+    filled_b: f64,
+    pre_qa: f64,
+    pre_qb: f64,
+    px_a: f64,
+    px_b: f64,
+    upnl_a: f64,
+    upnl_b: f64,
+    mode: MakerLegMode,
+    fees_a: (f64, f64),
+    fees_b: (f64, f64),
+    caps: (bool, bool),
+}
+
+struct RotationCloseCtx<'a> {
+    params: &'a RotationParams,
+    fees_a: (f64, f64),
+    fees_b: (f64, f64),
+    base_sym: &'a str,
+    sym_a: &'a str,
+    sym_b: &'a str,
+    prev_direction: Option<DirectionChoice>,
+    prev_opened_at: Option<i64>,
+    mark_px: f64,
+    fallback_cached_pnl: Option<(f64, f64)>,
+    reason: &'a str,
+    urgent: bool,
+    now: i64,
+    cancel_open_orders: bool,
+}
+
+struct ClosedTrancheFundingCtx<'a> {
+    params: &'a RotationParams,
+    fees_a: (f64, f64),
+    fees_b: (f64, f64),
+    base_sym: &'a str,
+    pre_close_notional_usd: f64,
+    tranche_notional_usd: f64,
+    tranche_fee_usd: f64,
+    tranche_pnl_usd: f64,
+    mark_px: f64,
+    now: i64,
+}
+
+struct FinalFundingCtx<'a> {
+    params: &'a RotationParams,
+    fees_a: (f64, f64),
+    fees_b: (f64, f64),
+    base_sym: &'a str,
+    notional_usd: f64,
+    mark_px: f64,
+    now: i64,
+}
+
+struct RunCloseCtx<'a> {
+    params: &'a RotationParams,
+    base_sym: &'a str,
+    sym_a: &'a str,
+    sym_b: &'a str,
+    fees_a: (f64, f64),
+    fees_b: (f64, f64),
+    reason: &'a str,
+    urgent: bool,
+}
+
+struct RunReconcileCtx<'a> {
+    params: &'a RotationParams,
+    sym_a: &'a str,
+    sym_b: &'a str,
+    reason: &'a str,
+}
+
+struct CompletedCycleInput<'a> {
+    symbol: &'a str,
+    direction: Option<DirectionChoice>,
+    reason: &'a str,
+    urgent: bool,
+    opened_at_ms: Option<i64>,
+    notional_usd: f64,
+    fee_usd: f64,
+    realized_price_pnl_usd: f64,
+    accrued_funding_usd: f64,
+    now_ms: i64,
+}
+
+fn compute_reconcile_fill_tranche(input: &ReconcileFillTrancheInput) -> (f64, f64, f64) {
+    let ReconcileFillTrancheInput {
+        filled_a,
+        filled_b,
+        pre_qa,
+        pre_qb,
+        px_a,
+        px_b,
+        upnl_a,
+        upnl_b,
+        mode,
+        fees_a,
+        fees_b,
+        caps,
+    } = *input;
+    let fa = if filled_a.is_finite() && filled_a > 0.0 {
+        filled_a
+    } else {
+        0.0
+    };
+    let fb = if filled_b.is_finite() && filled_b > 0.0 {
+        filled_b
+    } else {
+        0.0
+    };
+    let pa = if px_a.is_finite() && px_a > 0.0 {
+        px_a
+    } else {
+        0.0
+    };
+    let pb = if px_b.is_finite() && px_b > 0.0 {
+        px_b
+    } else {
+        0.0
+    };
+    let notional = (0.5 * (fa * pa + fb * pb)).max(0.0);
+    let (entry_fee_a, entry_fee_b) = entry_leg_fee_rates_with_caps(mode, fees_a, fees_b, caps);
+    let rt_rate_a = (if entry_fee_a.is_finite() {
+        entry_fee_a
+    } else {
+        0.0
+    }) + (if fees_a.0.is_finite() { fees_a.0 } else { 0.0 });
+    let rt_rate_b = (if entry_fee_b.is_finite() {
+        entry_fee_b
+    } else {
+        0.0
+    }) + (if fees_b.0.is_finite() { fees_b.0 } else { 0.0 });
+    let fee_a = fa * pa * rt_rate_a;
+    let fee_b = fb * pb * rt_rate_b;
+    let share_a = if pre_qa.is_finite() && pre_qa.abs() > 1e-12 {
+        (fa / pre_qa.abs()).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let share_b = if pre_qb.is_finite() && pre_qb.abs() > 1e-12 {
+        (fb / pre_qb.abs()).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let ua = if upnl_a.is_finite() {
+        upnl_a * share_a
+    } else {
+        0.0
+    };
+    let ub = if upnl_b.is_finite() {
+        upnl_b * share_b
+    } else {
+        0.0
+    };
+    (notional, fee_a + fee_b, ua + ub)
+}
+
+async fn complete_rotation_close(
+    deps: &RunnerDeps,
+    cache: &RotationRuntimeCache,
+    inst: &StrategyInstance,
+    state: &mut RotationState,
+    ctx: &RotationCloseCtx<'_>,
+) {
+    let RotationCloseCtx {
+        params,
+        fees_a,
+        fees_b,
+        base_sym,
+        sym_a,
+        sym_b,
+        prev_direction,
+        prev_opened_at,
+        mark_px,
+        fallback_cached_pnl,
+        reason,
+        urgent,
+        now,
+        cancel_open_orders,
+    } = *ctx;
+    let cached = lock_recover(&cache.last_non_flat_pnl).remove(&inst.id);
+    let cached_pnl = resolve_cached_close_pnl(cached, fallback_cached_pnl);
+    let caps = venue_post_only_caps(&inst.leg_a.exchange_id, &inst.leg_b.exchange_id);
+    let fallback_fee_bps =
+        fallback_round_trip_fee_bps_with_caps(params.maker_leg_mode, fees_a, fees_b, caps);
+    let (final_notional, final_fee, final_upnl) =
+        compute_flat_close_totals(state, cached_pnl, mark_px, fallback_fee_bps);
+    let funding_notional = if !has_closed_tranches(state) {
+        final_notional
+    } else {
+        let initial_notional = position_notional_usd(
+            state.target_qty.unwrap_or(0.0),
+            state.target_qty.unwrap_or(0.0),
+            state.anchor_px.unwrap_or(mark_px),
+        );
+        (initial_notional - state.closed_tranche_notional_usd).max(0.0)
+    };
+    if funding_notional > 0.0 {
+        accrue_final_funding_on_close_live(
+            deps,
+            inst,
+            state,
+            &FinalFundingCtx {
+                params,
+                fees_a,
+                fees_b,
+                base_sym,
+                notional_usd: funding_notional,
+                mark_px,
+                now,
+            },
+        );
+    }
+    finalize_rotation_cycle_accounting(
+        deps,
+        cache,
+        inst,
+        state,
+        FinalizeCycleAccountingCtx {
+            base_sym,
+            sym_a,
+            sym_b,
+            prev_direction,
+            prev_opened_at,
+            reason,
+            urgent,
+            notional_usd: final_notional,
+            fee_usd: final_fee,
+            realized_price_pnl_usd: final_upnl,
+            now_ms: now,
+            cancel_open_orders,
+        },
+    )
+    .await;
+}
+
+struct FinalizeCycleAccountingCtx<'a> {
+    base_sym: &'a str,
+    sym_a: &'a str,
+    sym_b: &'a str,
+    prev_direction: Option<DirectionChoice>,
+    prev_opened_at: Option<i64>,
+    reason: &'a str,
+    urgent: bool,
+    notional_usd: f64,
+    fee_usd: f64,
+    realized_price_pnl_usd: f64,
+    now_ms: i64,
+    cancel_open_orders: bool,
+}
+
+async fn finalize_rotation_cycle_accounting(
+    deps: &RunnerDeps,
+    cache: &RotationRuntimeCache,
+    inst: &StrategyInstance,
+    state: &mut RotationState,
+    ctx: FinalizeCycleAccountingCtx<'_>,
+) {
+    let _ = reconcile_real_funding_payments(deps, inst, state, ctx.sym_a, ctx.sym_b).await;
+    lock_recover(&cache.last_funding_reconcile_bucket).remove(&inst.id);
+    lock_recover(&cache.last_funding_reconcile_attempt_ms).remove(&inst.id);
+    let final_funding = state.accrued_funding_usd;
+    if ctx.cancel_open_orders {
+        cancel_both_legs_open_orders(deps, inst, ctx.sym_a, ctx.sym_b, true).await;
+    }
+    clear_active_symbol_and_invalidate(deps, &inst.id);
+    record_completed_rotation_cycle(
+        &deps.db,
+        inst,
+        &CompletedCycleInput {
+            symbol: ctx.base_sym,
+            direction: ctx.prev_direction,
+            reason: ctx.reason,
+            urgent: ctx.urgent,
+            opened_at_ms: ctx.prev_opened_at,
+            notional_usd: ctx.notional_usd,
+            fee_usd: ctx.fee_usd,
+            realized_price_pnl_usd: ctx.realized_price_pnl_usd,
+            accrued_funding_usd: final_funding,
+            now_ms: ctx.now_ms,
+        },
+    );
+}
+
+fn any_leg_in_grace(deps: &RunnerDeps, inst: &StrategyInstance) -> bool {
+    let rec = deps.exec.sync.reconcile_state();
+    rec.in_grace(&inst.leg_a.account_id) || rec.in_grace(&inst.leg_b.account_id)
+}
+
+fn leg_step_sizes(
+    deps: &RunnerDeps,
+    inst: &StrategyInstance,
+    sym_a: &str,
+    sym_b: &str,
+) -> (f64, f64) {
+    let step_a = deps
+        .exec
+        .catalog
+        .get_exact(&inst.leg_a.exchange_id, sym_a)
+        .and_then(|i| i.step_size)
+        .unwrap_or(0.0001);
+    let step_b = deps
+        .exec
+        .catalog
+        .get_exact(&inst.leg_b.exchange_id, sym_b)
+        .and_then(|i| i.step_size)
+        .unwrap_or(0.0001);
+    (step_a, step_b)
+}
+
+/// Confirm both legs' live positions via authoritative REST (`crate::reconcile::fetch_pair_positions_authoritative`).
+/// Fails closed (`None`) if either adapter is unavailable or REST fails.
+async fn fetch_authoritative_observed_legs_detailed(
+    deps: &RunnerDeps,
+    inst: &StrategyInstance,
+    sym_a: &str,
+    sym_b: &str,
+    base: &ObservedLegs,
+) -> Option<(ObservedLegs, f64, f64)> {
+    let adapter_a = deps.exec.sync.adapter(&inst.leg_a.account_id)?;
+    let adapter_b = deps.exec.sync.adapter(&inst.leg_b.account_id)?;
+    let (pos_list_a, pos_list_b) =
+        crate::reconcile::fetch_pair_positions_authoritative(&adapter_a, &adapter_b).await?;
+    let (qty_a, upnl_a, mark_a) = sum_leg_positions(&pos_list_a, sym_a);
+    let (qty_b, upnl_b, mark_b) = sum_leg_positions(&pos_list_b, sym_b);
+    let upnl = upnl_a + upnl_b;
+    let mark_px = mark_a.or(mark_b).unwrap_or(base.mark_px);
+    Some((
+        ObservedLegs {
+            qty_a,
+            qty_b,
+            unrealized_pnl_usd: upnl,
+            mark_px,
+            est_round_trip_cost_usd: base.est_round_trip_cost_usd,
+            accrued_funding_usd: base.accrued_funding_usd,
+            settled_funding_usd: None,
+            elastic_tp_bps: None,
+            pay_next_funding_ms: base.pay_next_funding_ms,
+            next_settlement_carry_bps: base.next_settlement_carry_bps,
+            auto_hold_min: base.auto_hold_min,
+            auto_hold_max: base.auto_hold_max,
+        },
+        upnl_a,
+        upnl_b,
+    ))
+}
+
+async fn fetch_authoritative_observed_legs(
+    deps: &RunnerDeps,
+    inst: &StrategyInstance,
+    sym_a: &str,
+    sym_b: &str,
+    base: &ObservedLegs,
+) -> Option<ObservedLegs> {
+    fetch_authoritative_observed_legs_detailed(deps, inst, sym_a, sym_b, base)
+        .await
+        .map(|(legs, _, _)| legs)
+}
+
+/// Map `RotationPhase` to the canonical frontend `statusPhase` keys used by `StrategyList.tsx`.
+fn canonical_status_phase(phase: RotationPhase) -> &'static str {
+    match phase {
+        RotationPhase::Idle | RotationPhase::Cooldown => "monitoring",
+        RotationPhase::Opening | RotationPhase::Closing => "trading",
+        RotationPhase::Holding => "holding",
+        RotationPhase::Reconciling => "reconciling",
+        RotationPhase::Paused => "paused",
+    }
+}
+
+/// Whether an unresolved or inflight order should defer ticking for the given phase.
+/// Only `Idle` (new opens) is deferred so `Reconciling`, `Closing`, `Holding`, and
+/// `Opening` recovery are never blocked by stale/inflight open-order gates.
+fn should_defer_for_inflight_order(phase: RotationPhase) -> bool {
+    phase == RotationPhase::Idle
+}
+
+/// Fail-closed transition when `Reconciling` has no recoverable `active_symbol`.
+fn fail_closed_reconciling_without_symbol(state: &mut RotationState) {
+    state.phase = RotationPhase::Paused;
+    state.resume_at_ms = None;
+    state.last_reason =
+        Some("轮转状态损坏且无法恢复持仓标的，已暂停保护，请人工核对持仓后恢复".into());
+}
+
+/// Evaluate one tick of a `费率对冲轮换` strategy instance.
+pub async fn tick_rotation_strategy(
+    deps: &RunnerDeps,
+    cache: &RotationRuntimeCache,
+    inst: &StrategyInstance,
+    master_on: bool,
+) {
+    let params: RotationParams = inst.rotation_params.clone().unwrap_or_default();
+    let ts = now_ms();
+    let fees_a = account_fees_fraction(&deps.db, &inst.leg_a.account_id);
+    let fees_b = account_fees_fraction(&deps.db, &inst.leg_b.account_id);
+    let (taker_a, maker_a) = fees_a.unwrap_or((0.0, 0.0));
+    let (taker_b, maker_b) = fees_b.unwrap_or((0.0, 0.0));
+
+    // Load cached or SQLite-persisted state (offloaded to blocking pool on cold start).
+    let cached = lock_recover(&cache.states).get(&inst.id).cloned();
+    let mut state = match cached {
+        Some(s) => s,
+        None => {
+            let db = Arc::clone(&deps.db);
+            let id = inst.id.clone();
+            let loaded =
+                match tokio::task::spawn_blocking(move || load_rotation_state(&db, &id)).await {
+                    Ok(s) => s,
+                    Err(join_err) => {
+                        tracing::error!(
+                            "[rotation] 策略 {} 加载状态任务失败，fail-closed 暂停保护: {join_err}",
+                            inst.id
+                        );
+                        RotationState {
+                            phase: RotationPhase::Paused,
+                            last_reason: Some(format!(
+                            "加载轮转状态任务异常，已暂停保护，请人工核对持仓后恢复: {join_err}"
+                        )),
+                            ..Default::default()
+                        }
+                    }
+                };
+            lock_recover(&cache.states).insert(inst.id.clone(), loaded.clone());
+            loaded
+        }
+    };
+
+    // Advance Paused / Cooldown timers first.
+    let (s_timer, _) = step(&state, RotationEvent::TimerTick { now_ms: ts }, &params);
+    state = s_timer;
+
+    // Only defer new opens (`Idle`) when an unresolved or inflight order exists.
+    // Never block `Reconciling`, `Closing`, `Holding` (corridor breach), or `Opening` recovery.
+    if should_defer_for_inflight_order(state.phase) {
+        if let Some((oid, age_sec)) = fresh_unresolved(&deps.exec, &inst.id, ts) {
+            lock_recover(&cache.wait_started_by_candidate).remove(&inst.id);
+            update_stats_note(
+                deps,
+                &inst.id,
+                &format!("存在未决订单 {oid} ({age_sec}s)，等待确认"),
+                ts,
+            );
+            return;
+        }
+        if has_inflight_order(&deps.exec, &inst.id) {
+            lock_recover(&cache.wait_started_by_candidate).remove(&inst.id);
+            update_stats_note(deps, &inst.id, "存在在途订单，等待成交或撤单完成", ts);
+            return;
+        }
+    }
+
+    update_stats_phase(deps, &inst.id, &state, ts);
+
+    match state.phase {
+        RotationPhase::Paused => {
+            lock_recover(&cache.wait_started_by_candidate).remove(&inst.id);
+            deps.exec
+                .streams
+                .release_all_for(&format!("strategy:{}", inst.id), "轮换暂停保护");
+            persist_and_cache(deps, cache, inst, &state, ts).await;
+        }
+
+        RotationPhase::Cooldown => {
+            lock_recover(&cache.wait_started_by_candidate).remove(&inst.id);
+            // Warm Cooldown: keep active Top-K WS orderbooks subscribed so post-cooldown
+            // entry never hits a cold/stale basis window or depth gate.
+            persist_and_cache(deps, cache, inst, &state, ts).await;
+        }
+
+        RotationPhase::Idle => {
+            let report = analyze_rotation_signals_with_pin(&RotationSignalCtx {
+                catalog: &deps.exec.catalog,
+                bus: &deps.exec.bus,
+                streams: Some(&deps.exec.streams),
+                exchange_a: &inst.leg_a.exchange_id,
+                exchange_b: &inst.leg_b.exchange_id,
+                params: &params,
+                fees_a,
+                fees_b,
+                now_ms: ts,
+                pin_symbol: None,
+            });
+
+            // Pre-warm Top-5 BasisMidlineRing (hydrated from SQLite) and Top-10 FundingSpreadRing.
+            // Rank #6+ symbols stay absent from `cache.rings` until selected so they also hydrate
+            // from SQLite history before evaluating entry timing.
+            for (idx, row) in report.rows.iter().take(10).enumerate() {
+                if idx < 5 {
+                    if let Some(b) = row.raw_basis_bps {
+                        let key = format!("{}:{}", inst.id, row.symbol);
+                        let pair_key = rotation_basis_pair_key(
+                            &inst.leg_a.exchange_id,
+                            &row.leg_a_symbol,
+                            &inst.leg_b.exchange_id,
+                            &row.leg_b_symbol,
+                        );
+                        hydrate_and_record_basis(
+                            deps,
+                            cache,
+                            &BasisPersistCtx {
+                                strategy_id: &inst.id,
+                                ring_key: &key,
+                                pair_key: &pair_key,
+                                window_hours: params.basis_window_hours,
+                                ts_ms: ts,
+                                basis_bps: b,
+                            },
+                        )
+                        .await;
+                    }
+                }
+                let mut spread_rings = lock_recover(&cache.spread_rings);
+                let skey = format!("{}:{}:{}", inst.id, row.symbol, row.direction);
+                spread_rings
+                    .entry(skey)
+                    .or_default()
+                    .push(ts, row.gross_spread_1h_bps);
+            }
+            {
+                let prefix = format!("{}:", inst.id);
+                lock_recover(&cache.spread_rings).retain(|k, r| {
+                    !k.starts_with(&prefix)
+                        || r.last_ts_ms().is_some_and(|t| {
+                            ts.saturating_sub(t) <= super::timing::DEFAULT_FUNDING_SPREAD_WINDOW_MS
+                        })
+                });
+                lock_recover(&cache.rings).retain(|k, r| {
+                    !k.starts_with(&prefix)
+                        || r.last_ts_ms()
+                            .is_some_and(|t| ts.saturating_sub(t) <= r.window_ms())
+                });
+            }
+
+            // Subscribe all common symbols in the auto_pool_size-capped signal pool
+            // (matching spread/auto_pool.rs) so every candidate has live WS L2 depth.
+            {
+                let owner = format!("strategy:{}", inst.id);
+                let wanted_keys = idle_wanted_stream_keys(
+                    &report.rows,
+                    &inst.leg_a.exchange_id,
+                    &inst.leg_b.exchange_id,
+                );
+                deps.exec.streams.replace_wanted_for(&owner, wanted_keys);
+            }
+
+            let timing_candidates = {
+                let mut spread_rings = lock_recover(&cache.spread_rings);
+                select_idle_candidates_for_timing(
+                    &report.rows,
+                    &state,
+                    &mut spread_rings,
+                    &inst.id,
+                    &params,
+                    ts,
+                    |row| {
+                        resolve_pair_funding_interval_hours(
+                            &deps.exec.catalog,
+                            &inst.leg_a.exchange_id,
+                            &row.leg_a_symbol,
+                            &inst.leg_b.exchange_id,
+                            &row.leg_b_symbol,
+                        )
+                    },
+                )
+            };
+            let timing_candidates = match timing_candidates {
+                Ok(rows) => rows,
+                Err(spike_note) => {
+                    state.wait_started_ms = None;
+                    lock_recover(&cache.wait_started_by_candidate).remove(&inst.id);
+                    let note = spike_note.as_deref().unwrap_or("暂无满足门槛的可交易标的");
+                    update_stats_note(deps, &inst.id, note, ts);
+                    persist_and_cache(deps, cache, inst, &state, ts).await;
+                    return;
+                }
+            };
+
+            // When a sibling strategy in the same AB pair holds the exclusive position lease,
+            // stay strictly read-only (keep basis rings warm) and clear all wait timers so
+            // timing timeout cannot accumulate while blocked and force a bad-basis entry on release.
+            if let crate::strategy::arbiter::PairAccess::BlockedBySibling(lease) = deps
+                .pair_leases
+                .check_access(&inst.leg_a.account_id, &inst.leg_b.account_id, &inst.id)
+            {
+                if state.wait_started_ms.is_some() {
+                    state.wait_started_ms = None;
+                }
+                lock_recover(&cache.wait_started_by_candidate).remove(&inst.id);
+                let note = format!(
+                    "锁仓暂停：同组{}持仓 {} 中（只读预热）",
+                    crate::strategy::arbiter::strategy_kind_label(&lease.owner_kind),
+                    lease.symbol
+                );
+                update_stats_note(deps, &inst.id, &note, ts);
+                persist_and_cache(deps, cache, inst, &state, ts).await;
+                return;
+            }
+
+            // Non-openable states (!master_on, unhealthy live snapshots, insufficient margin)
+            // must never accumulate wait timers or trigger TimeoutExecute on resume (INV-14).
+            if !master_on {
+                state.wait_started_ms = None;
+                lock_recover(&cache.wait_started_by_candidate).remove(&inst.id);
+                update_stats_note(deps, &inst.id, "总闸关闭，暂停开仓计时", ts);
+                persist_and_cache(deps, cache, inst, &state, ts).await;
+                return;
+            }
+            if !inst.record_only {
+                let pre_live_a = deps.exec.sync.get_live(&inst.leg_a.account_id);
+                let pre_live_b = deps.exec.sync.get_live(&inst.leg_b.account_id);
+                if let Err(note) = check_pre_open_live_health(pre_live_a.as_ref(), pre_live_b.as_ref())
+                {
+                    state.wait_started_ms = None;
+                    lock_recover(&cache.wait_started_by_candidate).remove(&inst.id);
+                    update_stats_note(deps, &inst.id, &note, ts);
+                    persist_and_cache(deps, cache, inst, &state, ts).await;
+                    return;
+                }
+                let avail_a = pre_live_a.as_ref().and_then(|a| a.available_usd);
+                let avail_b = pre_live_b.as_ref().and_then(|a| a.available_usd);
+                if let Err(note) = check_pre_open_margin(avail_a, avail_b, params.margin_per_leg_usd)
+                {
+                    state.wait_started_ms = None;
+                    lock_recover(&cache.wait_started_by_candidate).remove(&inst.id);
+                    update_stats_note(deps, &inst.id, &note, ts);
+                    persist_and_cache(deps, cache, inst, &state, ts).await;
+                    return;
+                }
+            }
+
+            // Maintain per-(symbol, direction) wait timers so #1/#2 rank swaps never reset
+            // timeout countdown, while direction flips start fresh and stale entries prune after 60s.
+            let candidate_wait_starts: Vec<i64> = {
+                let mut by_strat = lock_recover(&cache.wait_started_by_candidate);
+                let map = by_strat.entry(inst.id.clone()).or_default();
+                let mut starts = Vec::with_capacity(timing_candidates.len());
+                for row in &timing_candidates {
+                    let key = (row.symbol.clone(), row.direction.clone());
+                    let entry = map.entry(key).or_insert((ts, ts));
+                    entry.1 = ts;
+                    starts.push(entry.0);
+                }
+                map.retain(|_, (_, last_seen)| ts.saturating_sub(*last_seen) <= 60_000);
+                starts
+            };
+
+            // Evaluate Top-5 high-scoring passing candidates in rank order: open the first
+            // candidate whose basis timing triggers Execute or TimeoutExecute.
+            let mut chosen_candidate: Option<&RotationSignalRow> = None;
+            let mut lead_wait_note: Option<String> = None;
+            for (cand_idx, &cand) in timing_candidates.iter().enumerate() {
+                let wait_since = candidate_wait_starts.get(cand_idx).copied().unwrap_or(ts);
+                let in_top5 = report.rows.iter().take(5).any(|r| r.symbol == cand.symbol);
+                let ring_key = format!("{}:{}", inst.id, cand.symbol);
+                if !in_top5 {
+                    if let Some(b) = cand.raw_basis_bps {
+                        let pair_key = rotation_basis_pair_key(
+                            &inst.leg_a.exchange_id,
+                            &cand.leg_a_symbol,
+                            &inst.leg_b.exchange_id,
+                            &cand.leg_b_symbol,
+                        );
+                        hydrate_and_record_basis(
+                            deps,
+                            cache,
+                            &BasisPersistCtx {
+                                strategy_id: &inst.id,
+                                ring_key: &ring_key,
+                                pair_key: &pair_key,
+                                window_hours: params.basis_window_hours,
+                                ts_ms: ts,
+                                basis_bps: b,
+                            },
+                        )
+                        .await;
+                    }
+                }
+                let decision = {
+                    let mut rings = lock_recover(&cache.rings);
+                    let ring = rings
+                        .entry(ring_key)
+                        .or_insert_with(|| BasisMidlineRing::new(params.basis_window_hours));
+                    let dir_long_a = cand.direction == "longAShortB";
+                    if let Some(raw_b) = cand.raw_basis_bps {
+                        ring.evaluate_entry(
+                            ts,
+                            wait_since,
+                            raw_b,
+                            dir_long_a,
+                            params.entry_edge_bps,
+                            params.timing_timeout_min,
+                        )
+                    } else {
+                        TimingDecision::Execute {
+                            edge_bps: 0.0,
+                            reason: "缺少实时原始基差，跳过基差择时",
+                        }
+                    }
+                };
+                match decision {
+                    TimingDecision::Execute { .. } | TimingDecision::TimeoutExecute { .. } => {
+                        state.wait_started_ms = Some(wait_since);
+                        chosen_candidate = Some(cand);
+                        break;
+                    }
+                    TimingDecision::Wait {
+                        edge_bps,
+                        needed_bps,
+                    } => {
+                        if cand_idx == 0 {
+                            state.wait_started_ms = Some(wait_since);
+                            let rem_sec = ((params.timing_timeout_min * 60.0)
+                                - (ts.saturating_sub(wait_since) as f64 / 1000.0))
+                                .max(0.0)
+                                .ceil() as i64;
+                            lead_wait_note = Some(format!(
+                                "候选 {} 等待基差 ({:.2}/{:.2} bps · 超时剩余 {}s)",
+                                cand.symbol, edge_bps, needed_bps, rem_sec
+                            ));
+                        }
+                    }
+                    TimingDecision::Blocked { reason, .. } => {
+                        if cand_idx == 0 {
+                            state.wait_started_ms = Some(wait_since);
+                            lead_wait_note = Some(reason.to_string());
+                        }
+                    }
+                }
+            }
+
+            let Some(best) = chosen_candidate else {
+                let note = lead_wait_note
+                    .as_deref()
+                    .unwrap_or("候选等待基差择时触发");
+                update_stats_note(deps, &inst.id, note, ts);
+                persist_and_cache(deps, cache, inst, &state, ts).await;
+                return;
+            };
+
+            if inst.record_only {
+                update_stats_note(
+                    deps,
+                    &inst.id,
+                    &format!(
+                        "[演练] 最优 {} ({}) 净年化 {:.1}% / 走廊 {:.2}%",
+                        best.symbol, best.direction_label, best.net_apr_pct, best.corridor_pct
+                    ),
+                    ts,
+                );
+                persist_and_cache(deps, cache, inst, &state, ts).await;
+                return;
+            }
+
+            if let Err(note) = check_pre_open_depth(best.depth_cost_bps, &best.symbol) {
+                let owner = format!("strategy:{}", inst.id);
+                deps.exec.streams.ensure_wanted_for(
+                    &owner,
+                    vec![
+                        (inst.leg_a.exchange_id.clone(), best.leg_a_symbol.clone()),
+                        (inst.leg_b.exchange_id.clone(), best.leg_b_symbol.clone()),
+                    ],
+                );
+                update_stats_note(deps, &inst.id, &note, ts);
+                persist_and_cache(deps, cache, inst, &state, ts).await;
+                return;
+            }
+
+            let live_a_owned = deps.exec.sync.get_live(&inst.leg_a.account_id);
+            let live_b_owned = deps.exec.sync.get_live(&inst.leg_b.account_id);
+            let live_a = live_a_owned.as_ref();
+            let live_b = live_b_owned.as_ref();
+            if let Err(note) = check_pre_open_live_health(live_a, live_b) {
+                update_stats_note(deps, &inst.id, &note, ts);
+                persist_and_cache(deps, cache, inst, &state, ts).await;
+                return;
+            }
+            let avail_a = live_a.and_then(|a| a.available_usd);
+            let avail_b = live_b.and_then(|a| a.available_usd);
+            if let Err(note) = check_pre_open_margin(avail_a, avail_b, params.margin_per_leg_usd) {
+                update_stats_note(deps, &inst.id, &note, ts);
+                persist_and_cache(deps, cache, inst, &state, ts).await;
+                return;
+            }
+            let mut lease_guard = match deps.pair_leases.try_acquire_pending(
+                crate::strategy::arbiter::LeaseAcquireRequest {
+                    acc_a: &inst.leg_a.account_id,
+                    acc_b: &inst.leg_b.account_id,
+                    strategy_id: &inst.id,
+                    kind: &inst.kind,
+                    symbol: &best.symbol,
+                    master_enabled: master_on,
+                    record_only: inst.record_only,
+                },
+            ) {
+                Ok(g) => g,
+                Err(reason) => {
+                    update_stats_note(deps, &inst.id, &reason, ts);
+                    persist_and_cache(deps, cache, inst, &state, ts).await;
+                    return;
+                }
+            };
+            let (Some(la), Some(lb)) = (live_a, live_b) else {
+                return;
+            };
+            let _margin_guard = match deps.margin_res.try_reserve_pair(
+                &effective_margin_key(la),
+                params.margin_per_leg_usd,
+                avail_a.unwrap_or(0.0),
+                &effective_margin_key(lb),
+                params.margin_per_leg_usd,
+                avail_b.unwrap_or(0.0),
+            ) {
+                Ok(g) => g,
+                Err(note) => {
+                    update_stats_note(deps, &inst.id, &note, ts);
+                    persist_and_cache(deps, cache, inst, &state, ts).await;
+                    return;
+                }
+            };
+
+            let direction = if best.direction == "longAShortB" {
+                DirectionChoice::LongAShortB
+            } else {
+                DirectionChoice::ShortALongB
+            };
+            let (next_state, cmds) = step(
+                &state,
+                RotationEvent::CandidateSelected {
+                    now_ms: ts,
+                    symbol: best.symbol.clone(),
+                    leg_a_symbol: best.leg_a_symbol.clone(),
+                    leg_b_symbol: best.leg_b_symbol.clone(),
+                    direction,
+                    anchor_px: best.mark_px,
+                    safe_leverage: best.safe_leverage,
+                    target_qty: best.target_qty,
+                },
+                &params,
+            );
+            state = next_state;
+            lock_recover(&cache.wait_started_by_candidate).remove(&inst.id);
+            let _ = strategy::update_active_symbol(
+                &deps.db,
+                &inst.id,
+                Some(best.symbol.clone()),
+                Some(best.leg_a_symbol.clone()),
+                Some(best.leg_b_symbol.clone()),
+            );
+            crate::strategy::runtime::invalidate_strategy_cache(&deps.db);
+            persist_and_cache(deps, cache, inst, &state, ts).await;
+
+            for cmd in cmds {
+                if let RotationCommand::StartOpen {
+                    symbol,
+                    direction,
+                    target_qty,
+                    safe_leverage,
+                } = cmd
+                {
+                    // Ensure safe leverage L_safe on both legs before placing open orders;
+                    // fail closed on any leverage error by aborting the open cleanly.
+                    let lev_u32 = safe_leverage.round().max(1.0) as u32;
+                    let (lev_a_res, lev_b_res) = tokio::join!(
+                        execution::ensure_leverage(
+                            &deps.exec,
+                            &inst.leg_a.account_id,
+                            &best.leg_a_symbol,
+                            lev_u32,
+                        ),
+                        execution::ensure_leverage(
+                            &deps.exec,
+                            &inst.leg_b.account_id,
+                            &best.leg_b_symbol,
+                            lev_u32,
+                        ),
+                    );
+                    if let Err(err) = lev_a_res.and(lev_b_res) {
+                        clear_active_symbol_and_invalidate(deps, &inst.id);
+                        let (s_after, _) = step(
+                            &state,
+                            RotationEvent::OpenAborted {
+                                now_ms: now_ms(),
+                                reason: format!("{symbol}: 杠杆设置失败 ({err})"),
+                            },
+                            &params,
+                        );
+                        state = s_after;
+                        persist_and_cache(deps, cache, inst, &state, now_ms()).await;
+                        continue;
+                    }
+
+                    let mark_px_a = deps
+                        .exec
+                        .catalog
+                        .get_quote_px(&inst.leg_a.exchange_id, &best.leg_a_symbol)
+                        .filter(|p| p.is_finite() && *p > 0.0)
+                        .unwrap_or(best.mark_px);
+                    let mark_px_b = deps
+                        .exec
+                        .catalog
+                        .get_quote_px(&inst.leg_b.exchange_id, &best.leg_b_symbol)
+                        .filter(|p| p.is_finite() && *p > 0.0)
+                        .unwrap_or(best.mark_px);
+                    let leg_a = LegExecSpec {
+                        account_id: inst.leg_a.account_id.clone(),
+                        exchange_id: inst.leg_a.exchange_id.clone(),
+                        symbol: best.leg_a_symbol.clone(),
+                        side: direction.leg_a_side().to_string(),
+                        mark_px: mark_px_a,
+                        reduce_only: false,
+                        taker_fee: taker_a,
+                        maker_fee: maker_a,
+                    };
+                    let leg_b = LegExecSpec {
+                        account_id: inst.leg_b.account_id.clone(),
+                        exchange_id: inst.leg_b.exchange_id.clone(),
+                        symbol: best.leg_b_symbol.clone(),
+                        side: direction.leg_b_side().to_string(),
+                        mark_px: mark_px_b,
+                        reduce_only: false,
+                        taker_fee: taker_b,
+                        maker_fee: maker_b,
+                    };
+                    let origin = format!("strategy:{}", inst.id);
+                    let cancel_flag = deps.get_or_create_cancel_flag(&inst.id);
+                    let open_started_ms = now_ms();
+                    let open_maker_timeout_sec = if best.auto_maker_timeout_sec.is_finite()
+                        && best.auto_maker_timeout_sec > 0.0
+                    {
+                        best.auto_maker_timeout_sec
+                    } else {
+                        60.0
+                    };
+                    let outcome = execute_two_leg_with_cancel(
+                        &deps.exec,
+                        &TwoLegExecCtx {
+                            leg_a: &leg_a,
+                            leg_b: &leg_b,
+                            quantity: target_qty,
+                            maker_mode: params.maker_leg_mode,
+                            maker_timeout_sec: open_maker_timeout_sec,
+                            order_slippage_bps: params.order_slippage_bps,
+                            origin: &origin,
+                            cancel_flag: Some(&cancel_flag),
+                        },
+                    )
+                    .await;
+                    let mut opened_entry_fee_usd: Option<f64> = None;
+                    let ev = match outcome {
+                        TwoLegOutcome::Hedged {
+                            filled_qty, avg_px, ..
+                        } => {
+                            lease_guard.commit();
+                            let fill_end_ms = now_ms();
+                            let fallback_entry_fee =
+                                (filled_qty * avg_px) * (0.5 * best.round_trip_fee_bps / 10_000.0);
+                            let real_or_est = deps
+                                .exec
+                                .orders
+                                .sum_real_fill_fees_usd(&origin, open_started_ms, fill_end_ms, 2)
+                                .unwrap_or(fallback_entry_fee);
+                            if real_or_est.is_finite() {
+                                opened_entry_fee_usd = Some(real_or_est);
+                            }
+                            RotationEvent::OpenCompleted {
+                                now_ms: fill_end_ms,
+                                anchor_px: avg_px,
+                                filled_qty,
+                            }
+                        }
+                        TwoLegOutcome::NoFill { reason } | TwoLegOutcome::RolledBack { reason } => {
+                            clear_active_symbol_and_invalidate(deps, &inst.id);
+                            RotationEvent::OpenAborted {
+                                now_ms: now_ms(),
+                                reason: format!("{symbol}: {reason}"),
+                            }
+                        }
+                        TwoLegOutcome::TradingBound { reason } => {
+                            lease_guard.commit();
+                            RotationEvent::TradingBoundHit {
+                                now_ms: now_ms(),
+                                reason,
+                            }
+                        }
+                        TwoLegOutcome::Imbalanced { reason } => {
+                            lease_guard.commit();
+                            RotationEvent::ImbalanceDetected {
+                                now_ms: now_ms(),
+                                reason,
+                            }
+                        }
+                    };
+                    let (s_after, after_cmds) = step(&state, ev, &params);
+                    state = s_after;
+                    if state.phase == RotationPhase::Holding {
+                        state.entry_fee_usd = opened_entry_fee_usd;
+                    }
+                    persist_and_cache(deps, cache, inst, &state, now_ms()).await;
+                    for ac in after_cmds {
+                        if matches!(ac, RotationCommand::SyncProtect) {
+                            sync_protect_orders(deps, cache, inst, &mut state, &params).await;
+                        }
+                    }
+                }
+            }
+        }
+
+        RotationPhase::Holding => {
+            let Some(base_sym) = state.active_symbol.clone() else {
+                state.phase = RotationPhase::Idle;
+                release_rotation_lease_if_confirmed_flat(deps, inst);
+                persist_and_cache(deps, cache, inst, &state, ts).await;
+                return;
+            };
+            let (sym_a, sym_b) = match resolve_and_backfill_leg_symbols(
+                &deps.exec.catalog,
+                &mut state,
+                inst,
+                &base_sym,
+            ) {
+                Ok(pair) => pair,
+                Err(reason) => {
+                    tracing::error!("[rotation] 策略 {} {reason}", inst.id);
+                    state.phase = RotationPhase::Paused;
+                    state.resume_at_ms = None;
+                    state.last_reason = Some(reason);
+                    persist_and_cache(deps, cache, inst, &state, ts).await;
+                    return;
+                }
+            };
+            // Live signal refresh for current APR, migration payback detection, and basis ring feed.
+            // Pin the active held symbol so pool_limit truncation never drops it.
+            let report = analyze_rotation_signals_with_pin(&RotationSignalCtx {
+                catalog: &deps.exec.catalog,
+                bus: &deps.exec.bus,
+                streams: Some(&deps.exec.streams),
+                exchange_a: &inst.leg_a.exchange_id,
+                exchange_b: &inst.leg_b.exchange_id,
+                params: &params,
+                fees_a,
+                fees_b,
+                now_ms: ts,
+                pin_symbol: state.active_symbol.as_deref(),
+            });
+            // Keep competing pool symbols subscribed alongside the active pair so
+            // `migration_switch` / `has_better_candidate` retain live L2 depth during Holding.
+            let owner = format!("strategy:{}", inst.id);
+            let mut wanted_keys = idle_wanted_stream_keys(
+                &report.rows,
+                &inst.leg_a.exchange_id,
+                &inst.leg_b.exchange_id,
+            );
+            let active_a = (inst.leg_a.exchange_id.clone(), sym_a.clone());
+            if !wanted_keys.contains(&active_a) {
+                wanted_keys.push(active_a);
+            }
+            let active_b = (inst.leg_b.exchange_id.clone(), sym_b.clone());
+            if !wanted_keys.contains(&active_b) {
+                wanted_keys.push(active_b);
+            }
+            deps.exec.streams.replace_wanted_for(&owner, wanted_keys);
+            let (step_a, step_b) = leg_step_sizes(deps, inst, &sym_a, &sym_b);
+            let cur_row = report
+                .rows
+                .iter()
+                .find(|r| r.symbol.eq_ignore_ascii_case(&base_sym));
+            let caps = venue_post_only_caps(&inst.leg_a.exchange_id, &inst.leg_b.exchange_id);
+            let rt_fee_bps = cur_row.map(|r| r.round_trip_fee_bps).unwrap_or_else(|| {
+                fallback_round_trip_fee_bps_with_caps(
+                    params.maker_leg_mode,
+                    (taker_a, maker_a),
+                    (taker_b, maker_b),
+                    caps,
+                )
+            });
+            let depth_cost_bps = cur_row.and_then(|r| r.depth_cost_bps);
+            let mut legs = observe_legs(
+                deps,
+                inst,
+                &sym_a,
+                &sym_b,
+                rt_fee_bps,
+                depth_cost_bps,
+                state.accrued_funding_usd,
+            );
+            // Exchange `unrealized_pnl_usd` excludes entry fees; include realized entry fee
+            // (or configured one-way fee fallback) so `real_net_pnl` never double-counts
+            // entry slippage yet never omits entry fee.
+            let entry_fee_usd = state
+                .entry_fee_usd
+                .filter(|v| v.is_finite())
+                .unwrap_or_else(|| {
+                    position_notional_usd(legs.qty_a, legs.qty_b, legs.mark_px)
+                        * (0.5 * rt_fee_bps / 10_000.0)
+                });
+            legs.est_round_trip_cost_usd += entry_fee_usd;
+
+            let current_gross_apr_pct = cur_row.map(|r| {
+                if direction_matches(state.direction, &r.direction) {
+                    r.gross_apr_pct
+                } else {
+                    -r.gross_apr_pct
+                }
+            });
+            let current_net_apr_pct = cur_row.map(|r| {
+                if direction_matches(state.direction, &r.direction) {
+                    r.net_apr_pct
+                } else {
+                    let eff_cost = if r.effective_cost_bps.is_finite() && r.effective_cost_bps > 0.0 {
+                        r.effective_cost_bps
+                    } else {
+                        r.round_trip_fee_bps
+                    };
+                    let hold_h = r.optimal_hold_hours.max(1.0);
+                    -r.gross_apr_pct - (eff_cost / hold_h) * 87.60
+                }
+            });
+            let next_funding_time_ms = cur_row.and_then(|r| r.next_funding_time_ms);
+            let auto_hold_max = cur_row
+                .map(|r| r.auto_hold_max)
+                .unwrap_or(DEFAULT_AUTO_HOLD_MAX);
+            let switch_migration_justified = is_switch_migration_justified(
+                &base_sym,
+                state.direction,
+                cur_row,
+                &report.rows,
+                auto_hold_max,
+            );
+
+            // Feed basis midline ring (hydrated from SQLite) while holding so exit timing gate is warm.
+            if let Some(b) = cur_row.and_then(|r| r.raw_basis_bps) {
+                let ring_key = format!("{}:{}", inst.id, base_sym);
+                let pair_key = rotation_basis_pair_key(
+                    &inst.leg_a.exchange_id,
+                    &sym_a,
+                    &inst.leg_b.exchange_id,
+                    &sym_b,
+                );
+                hydrate_and_record_basis(
+                    deps,
+                    cache,
+                    &BasisPersistCtx {
+                        strategy_id: &inst.id,
+                        ring_key: &ring_key,
+                        pair_key: &pair_key,
+                        window_hours: params.basis_window_hours,
+                        ts_ms: ts,
+                        basis_bps: b,
+                    },
+                )
+                .await;
+            }
+
+            // Gate Holding -> Reconciling / Cooldown transitions on grace window & authoritative REST.
+            if legs.both_flat(step_a, step_b) || !legs.is_hedged(step_a, step_b) {
+                let adl_suspected = is_suspected_adl_or_external_reduction(
+                    &deps.exec, &inst.id, &state, &legs, step_a, step_b, ts,
+                );
+                if adl_suspected {
+                    deps.exec.bus.log(
+                        "warn",
+                        "策略",
+                        format!(
+                            "[ADL/外部减仓快速感知] {}/{} {} 持仓失衡 (A={:.6}, B={:.6}) 且无在途/未决单，跳过宽限期立即核查",
+                            inst.leg_a.exchange_id, inst.leg_b.exchange_id, base_sym, legs.qty_a, legs.qty_b
+                        ),
+                    );
+                } else if any_leg_in_grace(deps, inst) {
+                    return;
+                }
+                let Some(auth_legs) =
+                    fetch_authoritative_observed_legs(deps, inst, &sym_a, &sym_b, &legs).await
+                else {
+                    return;
+                };
+                legs = auth_legs;
+            }
+
+            // Safe Rebase check: ONLY after confirming both legs are actively hedged,
+            // re-center corridor anchor if price drifted >= 1% and both legs' native
+            // liquidation prices remain safely outside `min_corridor_pct`.
+            if !legs.both_flat(step_a, step_b) && legs.is_hedged(step_a, step_b) {
+                if let Some(anchor) = state.anchor_px {
+                    let (liq_a, liq_b) = observe_liq_prices(deps, inst, &sym_a, &sym_b);
+                    if can_safely_rebase(
+                        anchor,
+                        legs.mark_px,
+                        liq_a,
+                        liq_b,
+                        params.min_corridor_pct,
+                    ) {
+                        state.anchor_px = Some(legs.mark_px);
+                    }
+                }
+            }
+
+            let corridor = build_corridor_for_holding(deps, inst, &state, &sym_a, &sym_b, &params);
+
+            // Accrue funding ONLY after confirming the position is still open (authoritative when flat).
+            if !legs.both_flat(step_a, step_b) {
+                let notional_usd = position_notional_usd(legs.qty_a, legs.qty_b, legs.mark_px);
+                accrue_hourly_funding(&mut state, ts, notional_usd, legs.mark_px, cur_row);
+                // Reconcile accrued funding against exchange funding ledger after each crossed UTC hour
+                // (waiting 30s post-hour for settlement posting, retrying every 60s until confirmed).
+                let reconcile_bucket = {
+                    let last_ok = lock_recover(&cache.last_funding_reconcile_bucket)
+                        .get(&inst.id)
+                        .copied();
+                    let last_attempt = lock_recover(&cache.last_funding_reconcile_attempt_ms)
+                        .get(&inst.id)
+                        .copied();
+                    should_attempt_hourly_funding_reconcile(
+                        state.opened_at_ms,
+                        ts,
+                        last_ok,
+                        last_attempt,
+                    )
+                };
+                if let Some(cur_bucket) = reconcile_bucket {
+                    lock_recover(&cache.last_funding_reconcile_attempt_ms)
+                        .insert(inst.id.clone(), ts);
+                    if reconcile_real_funding_payments(deps, inst, &mut state, &sym_a, &sym_b).await
+                    {
+                        lock_recover(&cache.last_funding_reconcile_bucket)
+                            .insert(inst.id.clone(), cur_bucket);
+                    }
+                }
+                legs.accrued_funding_usd = state.accrued_funding_usd;
+                legs.settled_funding_usd = compute_effective_settled_funding_usd(&SettledFundingCtx {
+                    state: &state,
+                    inst,
+                    catalog: &deps.exec.catalog,
+                    sym_a: &sym_a,
+                    sym_b: &sym_b,
+                    cur_row,
+                    notional_usd,
+                    ts,
+                });
+                let has_better_candidate = cur_row.is_some_and(|cur| {
+                    report.rows.iter().any(|r| {
+                        r.tradable
+                            && !r.symbol.eq_ignore_ascii_case(&base_sym)
+                            && (!cur.tradable || r.rank_score > cur.rank_score)
+                    })
+                });
+                legs.elastic_tp_bps = cur_row.map(|r| {
+                    if has_better_candidate {
+                        r.elastic_tp_bps
+                    } else {
+                        r.elastic_tp_bps * 1.5
+                    }
+                });
+                legs.auto_hold_min = cur_row.map(|r| r.auto_hold_min);
+                legs.auto_hold_max = cur_row.map(|r| r.auto_hold_max);
+                legs.pay_next_funding_ms = cur_row.and_then(|r| r.pay_next_funding_ms);
+                legs.next_settlement_carry_bps = cur_row.and_then(|r| {
+                    compute_next_settlement_carry_bps(
+                        &deps.exec.catalog,
+                        inst,
+                        &sym_a,
+                        &sym_b,
+                        state.direction,
+                        r,
+                    )
+                });
+                lock_recover(&cache.last_non_flat_pnl).insert(
+                    inst.id.clone(),
+                    (legs.unrealized_pnl_usd, legs.est_round_trip_cost_usd),
+                );
+                update_stats_rotation_live(
+                    deps,
+                    &inst.id,
+                    crate::strategy::RotationLiveSummary {
+                        phase: canonical_status_phase(state.phase).to_string(),
+                        accrued_funding_usd: state.accrued_funding_usd,
+                        opened_at_ms: state.opened_at_ms,
+                        net_apr_pct: current_net_apr_pct,
+                        next_funding_time_ms,
+                        rate_a_1h_bps: cur_row.map(|r| r.rate_a_1h_bps),
+                        rate_b_1h_bps: cur_row.map(|r| r.rate_b_1h_bps),
+                        corridor_lower_px: corridor.map(|c| c.lower_close_px),
+                        corridor_upper_px: corridor.map(|c| c.upper_close_px),
+                    },
+                );
+            }
+
+            let prev_direction = state.direction;
+            let prev_opened_at = state.opened_at_ms;
+            let mut pre_step_state = state.clone();
+            let (s_next, cmds) = step(
+                &state,
+                RotationEvent::HoldingTick {
+                    now_ms: ts,
+                    legs,
+                    step_a,
+                    step_b,
+                    corridor,
+                    current_gross_apr_pct,
+                    current_net_apr_pct,
+                    next_funding_time_ms: cur_row
+                        .and_then(|r| r.recv_next_funding_ms)
+                        .or(next_funding_time_ms),
+                    switch_migration_justified,
+                },
+                &params,
+            );
+            state = s_next;
+            persist_and_cache(deps, cache, inst, &state, ts).await;
+
+            for cmd in cmds {
+                match cmd {
+                    RotationCommand::SyncProtect => {
+                        sync_protect_orders(deps, cache, inst, &mut state, &params).await;
+                    }
+                    RotationCommand::StartClose { reason, urgent } => {
+                        let detail = state.last_reason.as_deref().unwrap_or(&reason);
+                        deps.exec.bus.log(
+                            "info",
+                            "策略",
+                            format!(
+                                "[触发平仓] {}/{} {}：{}",
+                                inst.leg_a.exchange_id, inst.leg_b.exchange_id, base_sym, detail
+                            ),
+                        );
+                        if !urgent {
+                            let long_a = state.direction == Some(DirectionChoice::LongAShortB);
+                            let ring_key = format!("{}:{}", inst.id, base_sym);
+                            let exit_dec = {
+                                let rings = lock_recover(&cache.rings);
+                                rings.get(&ring_key).map(|ring| {
+                                    ring.evaluate_exit(
+                                        ts,
+                                        state.wait_started_ms.unwrap_or(ts),
+                                        long_a,
+                                        params.exit_edge_bps,
+                                        params.timing_timeout_min,
+                                    )
+                                })
+                            };
+                            if let Some(TimingDecision::Wait {
+                                edge_bps,
+                                needed_bps,
+                            }) = exit_dec
+                            {
+                                let detail = state.last_reason.as_deref().unwrap_or(&reason);
+                                update_stats_note(
+                                    deps,
+                                    &inst.id,
+                                    &format!(
+                                        "等待平仓基差 ({:.2}/{:.2} bps): {detail}",
+                                        edge_bps, needed_bps
+                                    ),
+                                    ts,
+                                );
+                                persist_and_cache(deps, cache, inst, &state, ts).await;
+                                return;
+                            }
+                        }
+                        run_close(
+                            deps,
+                            cache,
+                            inst,
+                            &mut state,
+                            &RunCloseCtx {
+                                params: &params,
+                                base_sym: &base_sym,
+                                sym_a: &sym_a,
+                                sym_b: &sym_b,
+                                fees_a: (taker_a, maker_a),
+                                fees_b: (taker_b, maker_b),
+                                reason: &reason,
+                                urgent,
+                            },
+                        )
+                        .await;
+                    }
+                    RotationCommand::ReconcileOrphan { reason } => {
+                        run_reconcile(
+                            deps,
+                            cache,
+                            inst,
+                            &mut state,
+                            &RunReconcileCtx {
+                                params: &params,
+                                sym_a: &sym_a,
+                                sym_b: &sym_b,
+                                reason: &reason,
+                            },
+                        )
+                        .await;
+                    }
+                    RotationCommand::RecordCycle { reason } => {
+                        let now = now_ms();
+                        complete_rotation_close(
+                            deps,
+                            cache,
+                            inst,
+                            &mut pre_step_state,
+                            &RotationCloseCtx {
+                                params: &params,
+                                fees_a: (taker_a, maker_a),
+                                fees_b: (taker_b, maker_b),
+                                base_sym: &base_sym,
+                                sym_a: &sym_a,
+                                sym_b: &sym_b,
+                                prev_direction,
+                                prev_opened_at,
+                                mark_px: legs.mark_px,
+                                fallback_cached_pnl: None,
+                                reason: &reason,
+                                urgent: false,
+                                now,
+                                cancel_open_orders: true,
+                            },
+                        )
+                        .await;
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        RotationPhase::Closing => {
+            if let Some(base_sym) = state.active_symbol.clone() {
+                let (sym_a, sym_b) = match resolve_and_backfill_leg_symbols(
+                    &deps.exec.catalog,
+                    &mut state,
+                    inst,
+                    &base_sym,
+                ) {
+                    Ok(pair) => pair,
+                    Err(reason) => {
+                        tracing::error!("[rotation] 策略 {} {reason}", inst.id);
+                        state.phase = RotationPhase::Paused;
+                        state.resume_at_ms = None;
+                        state.last_reason = Some(reason);
+                        persist_and_cache(deps, cache, inst, &state, ts).await;
+                        return;
+                    }
+                };
+                let owner = format!("strategy:{}", inst.id);
+                deps.exec.streams.replace_wanted_for(
+                    &owner,
+                    vec![
+                        (inst.leg_a.exchange_id.clone(), sym_a.clone()),
+                        (inst.leg_b.exchange_id.clone(), sym_b.clone()),
+                    ],
+                );
+                let mut reason = state
+                    .close_reason
+                    .clone()
+                    .unwrap_or_else(|| "signal_close".into());
+                let detail_reason = state
+                    .last_reason
+                    .clone()
+                    .unwrap_or_else(|| "继续执行平仓".into());
+                let mut urgent = state.close_urgent;
+                if !urgent {
+                    let (step_a, step_b) = leg_step_sizes(deps, inst, &sym_a, &sym_b);
+                    let legs = observe_legs(
+                        deps,
+                        inst,
+                        &sym_a,
+                        &sym_b,
+                        0.0,
+                        None,
+                        state.accrued_funding_usd,
+                    );
+                    if legs.both_flat(step_a, step_b) || !legs.is_hedged(step_a, step_b) {
+                        if any_leg_in_grace(deps, inst) {
+                            return;
+                        }
+                        let Some(auth_legs) =
+                            fetch_authoritative_observed_legs(deps, inst, &sym_a, &sym_b, &legs)
+                                .await
+                        else {
+                            return;
+                        };
+                        match decide_pre_close_legs(auth_legs, step_a, step_b) {
+                            PreCloseLegsDecision::ProceedTwoLegClose => {}
+                            PreCloseLegsDecision::CompleteClose => {
+                                let prev_direction = state.direction;
+                                let prev_opened_at = state.opened_at_ms;
+                                let now = now_ms();
+                                complete_rotation_close(
+                                    deps,
+                                    cache,
+                                    inst,
+                                    &mut state,
+                                    &RotationCloseCtx {
+                                        params: &params,
+                                        fees_a: (taker_a, maker_a),
+                                        fees_b: (taker_b, maker_b),
+                                        base_sym: &base_sym,
+                                        sym_a: &sym_a,
+                                        sym_b: &sym_b,
+                                        prev_direction,
+                                        prev_opened_at,
+                                        mark_px: auth_legs.mark_px,
+                                        fallback_cached_pnl: None,
+                                        reason: &reason,
+                                        urgent,
+                                        now,
+                                        cancel_open_orders: true,
+                                    },
+                                )
+                                .await;
+                                let (s_next, _) = step(
+                                    &state,
+                                    RotationEvent::CloseCompleted {
+                                        now_ms: now,
+                                        reason: reason.clone(),
+                                    },
+                                    &params,
+                                );
+                                state = s_next;
+                                persist_and_cache(deps, cache, inst, &state, now).await;
+                                return;
+                            }
+                            PreCloseLegsDecision::ImbalanceDetected => {
+                                let now = now_ms();
+                                let imb_reason = format!(
+                                    "平仓等待期检测到双腿不对称/单腿残留持仓 (A={:.6}, B={:.6})，进入单腿修复",
+                                    auth_legs.qty_a, auth_legs.qty_b
+                                );
+                                let (s_next, _) = step(
+                                    &state,
+                                    RotationEvent::ImbalanceDetected {
+                                        now_ms: now,
+                                        reason: imb_reason,
+                                    },
+                                    &params,
+                                );
+                                state = s_next;
+                                persist_and_cache(deps, cache, inst, &state, now).await;
+                                return;
+                            }
+                        }
+                    }
+
+                    let corridor =
+                        build_corridor_for_holding(deps, inst, &state, &sym_a, &sym_b, &params);
+                    if should_escalate_closing_to_urgent(urgent, legs.mark_px, corridor.as_ref()) {
+                        urgent = true;
+                        state.close_urgent = true;
+                        reason = "corridor_breach".into();
+                        state.close_reason = Some(reason.clone());
+                        let esc_detail =
+                            format!("平仓等待期触及平仓走廊，升级紧急平仓: {detail_reason}");
+                        state.last_reason = Some(esc_detail.clone());
+                        deps.exec.bus.log(
+                            "warn",
+                            "策略",
+                            format!(
+                                "[紧急平仓] {}/{} {}：{}",
+                                inst.leg_a.exchange_id,
+                                inst.leg_b.exchange_id,
+                                base_sym,
+                                esc_detail
+                            ),
+                        );
+                        persist_and_cache(deps, cache, inst, &state, ts).await;
+                    }
+                }
+                if !urgent {
+                    let long_a = state.direction == Some(DirectionChoice::LongAShortB);
+                    let ring_key = format!("{}:{}", inst.id, base_sym);
+                    let live_basis = match (
+                        deps.exec
+                            .catalog
+                            .get_quote_px(&inst.leg_a.exchange_id, &sym_a),
+                        deps.exec
+                            .catalog
+                            .get_quote_px(&inst.leg_b.exchange_id, &sym_b),
+                    ) {
+                        (Some(pa), Some(pb)) if pa > 0.0 && pb > 0.0 => basis_bps(pa, pb),
+                        _ => None,
+                    };
+                    let wait_started = ensure_closing_wait_started(&mut state, ts);
+                    let exit_dec = {
+                        let mut rings = lock_recover(&cache.rings);
+                        if let Some(b) = live_basis {
+                            let ring = rings.entry(ring_key.clone()).or_insert_with(|| {
+                                BasisMidlineRing::new(params.basis_window_hours)
+                            });
+                            ring.push(ts, b);
+                        }
+                        rings.get(&ring_key).map(|ring| {
+                            ring.evaluate_exit(
+                                ts,
+                                wait_started,
+                                long_a,
+                                params.exit_edge_bps,
+                                params.timing_timeout_min,
+                            )
+                        })
+                    };
+                    if let Some(TimingDecision::Wait {
+                        edge_bps,
+                        needed_bps,
+                    }) = exit_dec
+                    {
+                        sync_protect_orders(deps, cache, inst, &mut state, &params).await;
+                        update_stats_note(
+                            deps,
+                            &inst.id,
+                            &format!(
+                                "等待平仓基差 ({:.2}/{:.2} bps): {detail_reason}",
+                                edge_bps, needed_bps
+                            ),
+                            ts,
+                        );
+                        persist_and_cache(deps, cache, inst, &state, ts).await;
+                        return;
+                    }
+                }
+                run_close(
+                    deps,
+                    cache,
+                    inst,
+                    &mut state,
+                    &RunCloseCtx {
+                        params: &params,
+                        base_sym: &base_sym,
+                        sym_a: &sym_a,
+                        sym_b: &sym_b,
+                        fees_a: (taker_a, maker_a),
+                        fees_b: (taker_b, maker_b),
+                        reason: &reason,
+                        urgent,
+                    },
+                )
+                .await;
+            } else {
+                state.phase = RotationPhase::Idle;
+                release_rotation_lease_if_confirmed_flat(deps, inst);
+                persist_and_cache(deps, cache, inst, &state, ts).await;
+            }
+        }
+
+        RotationPhase::Reconciling => {
+            if let Some(base_sym) = state.active_symbol.clone() {
+                let (sym_a, sym_b) = match resolve_and_backfill_leg_symbols(
+                    &deps.exec.catalog,
+                    &mut state,
+                    inst,
+                    &base_sym,
+                ) {
+                    Ok(pair) => pair,
+                    Err(reason) => {
+                        tracing::error!("[rotation] 策略 {} {reason}", inst.id);
+                        state.phase = RotationPhase::Paused;
+                        state.resume_at_ms = None;
+                        state.last_reason = Some(reason);
+                        persist_and_cache(deps, cache, inst, &state, ts).await;
+                        return;
+                    }
+                };
+                let owner = format!("strategy:{}", inst.id);
+                deps.exec.streams.replace_wanted_for(
+                    &owner,
+                    vec![
+                        (inst.leg_a.exchange_id.clone(), sym_a.clone()),
+                        (inst.leg_b.exchange_id.clone(), sym_b.clone()),
+                    ],
+                );
+                let reason = state
+                    .last_reason
+                    .clone()
+                    .unwrap_or_else(|| "单腿修复".into());
+                run_reconcile(
+                    deps,
+                    cache,
+                    inst,
+                    &mut state,
+                    &RunReconcileCtx {
+                        params: &params,
+                        sym_a: &sym_a,
+                        sym_b: &sym_b,
+                        reason: &reason,
+                    },
+                )
+                .await;
+            } else {
+                tracing::error!(
+                    "[rotation] 策略 {} 处于 Reconciling 但 active_symbol 为空，fail-closed 暂停保护",
+                    inst.id
+                );
+                fail_closed_reconciling_without_symbol(&mut state);
+                persist_and_cache(deps, cache, inst, &state, ts).await;
+            }
+        }
+
+        RotationPhase::Opening => {
+            if let Some(base_sym) = state.active_symbol.clone() {
+                if any_leg_in_grace(deps, inst) {
+                    return;
+                }
+                let (sym_a, sym_b) = match resolve_and_backfill_leg_symbols(
+                    &deps.exec.catalog,
+                    &mut state,
+                    inst,
+                    &base_sym,
+                ) {
+                    Ok(pair) => pair,
+                    Err(reason) => {
+                        tracing::warn!("[rotation] 策略 {} {reason}", inst.id);
+                        state.phase = RotationPhase::Paused;
+                        state.resume_at_ms = None;
+                        state.last_reason = Some(reason);
+                        persist_and_cache(deps, cache, inst, &state, ts).await;
+                        return;
+                    }
+                };
+                let (step_a, step_b) = leg_step_sizes(deps, inst, &sym_a, &sym_b);
+                let base_legs = observe_legs(deps, inst, &sym_a, &sym_b, 0.0, None, 0.0);
+                let auth_legs =
+                    fetch_authoritative_observed_legs(deps, inst, &sym_a, &sym_b, &base_legs).await;
+                if auth_legs.is_some() {
+                    cancel_both_legs_open_orders(deps, inst, &sym_a, &sym_b, false).await;
+                }
+                let ev = match decide_opening_recovery(false, auth_legs, step_a, step_b) {
+                    OpeningRecoveryDecision::Wait => return,
+                    OpeningRecoveryDecision::OpenCompleted {
+                        anchor_px,
+                        filled_qty,
+                    } => RotationEvent::OpenCompleted {
+                        now_ms: ts,
+                        anchor_px,
+                        filled_qty,
+                    },
+                    OpeningRecoveryDecision::OpenAborted => {
+                        clear_active_symbol_and_invalidate(deps, &inst.id);
+                        RotationEvent::OpenAborted {
+                            now_ms: ts,
+                            reason: "重启恢复时双腿均无持仓".into(),
+                        }
+                    }
+                    OpeningRecoveryDecision::ImbalanceDetected => {
+                        RotationEvent::ImbalanceDetected {
+                            now_ms: ts,
+                            reason: "重启恢复检测到单腿持仓".into(),
+                        }
+                    }
+                };
+                let (s_next, cmds) = step(&state, ev, &params);
+                state = s_next;
+                persist_and_cache(deps, cache, inst, &state, ts).await;
+                if cmds
+                    .iter()
+                    .any(|c| matches!(c, RotationCommand::SyncProtect))
+                {
+                    sync_protect_orders(deps, cache, inst, &mut state, &params).await;
+                }
+                return;
+            } else {
+                state.phase = RotationPhase::Idle;
+                release_rotation_lease_if_confirmed_flat(deps, inst);
+            }
+            persist_and_cache(deps, cache, inst, &state, ts).await;
+        }
+    }
+}
+
+fn position_notional_usd(qty_a: f64, qty_b: f64, mark_px: f64) -> f64 {
+    if !mark_px.is_finite() || mark_px <= 0.0 {
+        return 0.0;
+    }
+    let qa = qty_a.abs();
+    let qb = qty_b.abs();
+    let qty = if qa > 0.0 && qb > 0.0 {
+        qa.min(qb)
+    } else {
+        qa.max(qb)
+    };
+    qty * mark_px
+}
+
+fn fallback_round_trip_fee_bps_with_caps(
+    mode: MakerLegMode,
+    fees_a: (f64, f64),
+    fees_b: (f64, f64),
+    caps: (bool, bool),
+) -> f64 {
+    let (one_a, one_b) = entry_leg_fee_rates_with_caps(mode, fees_a, fees_b, caps);
+    2.0 * (one_a + one_b) * 10_000.0
+}
+
+fn compute_est_round_trip_cost_usd(
+    qty_a: f64,
+    qty_b: f64,
+    mark_px: f64,
+    round_trip_fee_bps: f64,
+    depth_cost_bps: Option<f64>,
+) -> f64 {
+    let notional = position_notional_usd(qty_a, qty_b, mark_px);
+    let total_bps = round_trip_fee_bps + depth_cost_bps.unwrap_or(0.0).max(0.0);
+    notional * (total_bps / 10_000.0)
+}
+
+/// Remaining one-way exit cost (half of round-trip fees + depth) used in `HoldingTick`
+/// because entry slippage is already baked into live `unrealized_pnl_usd`.
+fn compute_est_exit_cost_usd(
+    qty_a: f64,
+    qty_b: f64,
+    mark_px: f64,
+    round_trip_fee_bps: f64,
+    depth_cost_bps: Option<f64>,
+) -> f64 {
+    0.5 * compute_est_round_trip_cost_usd(qty_a, qty_b, mark_px, round_trip_fee_bps, depth_cost_bps)
+}
+
+fn direction_matches(state_dir: Option<DirectionChoice>, row_dir: &str) -> bool {
+    match state_dir {
+        Some(DirectionChoice::LongAShortB) => row_dir == "longAShortB",
+        Some(DirectionChoice::ShortALongB) => row_dir == "shortALongB",
+        None => true,
+    }
+}
+
+fn accrue_hourly_funding(
+    state: &mut RotationState,
+    ts: i64,
+    notional_usd: f64,
+    mark_px: f64,
+    cur_row: Option<&RotationSignalRow>,
+) {
+    let cur_bucket = ts / 3_600_000;
+    let Some(last_ts) = state.last_funding_ts_ms else {
+        state.last_funding_bucket = Some(cur_bucket);
+        state.last_funding_ts_ms = Some(ts);
+        return;
+    };
+    // Strictly monotonic continuous tick-delta accrual: tracks real-time continuously
+    // changing funding rates on every tick without waiting for an integer UTC hour bucket.
+    if ts <= last_ts {
+        return;
+    }
+    if let Some(row) = cur_row {
+        if mark_px.is_finite() && mark_px > 0.0 && notional_usd.is_finite() && notional_usd > 0.0 {
+            let hours = ((ts - last_ts) as f64 / 3_600_000.0).clamp(0.0, 24.0);
+            let sign = if direction_matches(state.direction, &row.direction) {
+                1.0
+            } else {
+                -1.0
+            };
+            let delta = notional_usd * (row.gross_spread_1h_bps / 10_000.0) * hours * sign;
+            if delta.is_finite() {
+                state.accrued_funding_usd += delta;
+            }
+            state.last_funding_bucket = Some(cur_bucket);
+            state.last_funding_ts_ms = Some(ts);
+        }
+    }
+}
+
+fn ensure_closing_wait_started(state: &mut RotationState, ts: i64) -> i64 {
+    if state.wait_started_ms.is_none() {
+        state.wait_started_ms = Some(ts);
+    }
+    state.wait_started_ms.unwrap_or(ts)
+}
+
+fn has_closed_tranches(state: &RotationState) -> bool {
+    state.closed_tranche_notional_usd > 0.0
+        || state.closed_tranche_fee_usd > 0.0
+        || state.closed_tranche_pnl_usd != 0.0
+}
+
+fn accumulate_closed_tranche(
+    state: &mut RotationState,
+    tranche_notional_usd: f64,
+    tranche_fee_usd: f64,
+    tranche_pnl_usd: f64,
+) {
+    if tranche_notional_usd.is_finite() && tranche_notional_usd > 0.0 {
+        state.closed_tranche_notional_usd += tranche_notional_usd;
+    }
+    if tranche_fee_usd.is_finite() && tranche_fee_usd > 0.0 {
+        state.closed_tranche_fee_usd += tranche_fee_usd;
+    }
+    if tranche_pnl_usd.is_finite() {
+        state.closed_tranche_pnl_usd += tranche_pnl_usd;
+    }
+}
+
+/// Single canonical entry point for recording any partially closed rotation tranche:
+/// accumulates tranche notional/fee/PnL AND accrues funding over `[last_funding_ts_ms, now]`
+/// against the FULL `pre_close_notional_usd` (closed tranche + remaining open position)
+/// before advancing `last_funding_ts_ms`, so remaining open notional never loses funding.
+fn record_closed_tranche_with_funding(
+    deps: &RunnerDeps,
+    inst: &StrategyInstance,
+    state: &mut RotationState,
+    ctx: &ClosedTrancheFundingCtx<'_>,
+) {
+    let ClosedTrancheFundingCtx {
+        params,
+        fees_a,
+        fees_b,
+        base_sym,
+        pre_close_notional_usd,
+        tranche_notional_usd,
+        tranche_fee_usd,
+        tranche_pnl_usd,
+        mark_px,
+        now,
+    } = *ctx;
+    accumulate_closed_tranche(
+        state,
+        tranche_notional_usd,
+        tranche_fee_usd,
+        tranche_pnl_usd,
+    );
+    let funding_notional = if pre_close_notional_usd.is_finite() && pre_close_notional_usd > 0.0 {
+        pre_close_notional_usd.max(if tranche_notional_usd.is_finite() {
+            tranche_notional_usd.max(0.0)
+        } else {
+            0.0
+        })
+    } else if tranche_notional_usd.is_finite() && tranche_notional_usd > 0.0 {
+        tranche_notional_usd
+    } else {
+        0.0
+    };
+    if funding_notional > 0.0 {
+        accrue_final_funding_on_close_live(
+            deps,
+            inst,
+            state,
+            &FinalFundingCtx {
+                params,
+                fees_a,
+                fees_b,
+                base_sym,
+                notional_usd: funding_notional,
+                mark_px,
+                now,
+            },
+        );
+    }
+}
+
+fn accrue_final_funding_on_close(
+    state: &mut RotationState,
+    now_ms: i64,
+    notional_usd: f64,
+    mark_px: f64,
+    cur_row: Option<&RotationSignalRow>,
+) {
+    let Some(last_ts) = state.last_funding_ts_ms else {
+        return;
+    };
+    if now_ms <= last_ts {
+        return;
+    }
+    if let Some(row) = cur_row {
+        if mark_px.is_finite() && mark_px > 0.0 && notional_usd.is_finite() && notional_usd > 0.0 {
+            let hours = ((now_ms - last_ts) as f64 / 3_600_000.0).clamp(0.0, 24.0);
+            let sign = if direction_matches(state.direction, &row.direction) {
+                1.0
+            } else {
+                -1.0
+            };
+            let delta = notional_usd * (row.gross_spread_1h_bps / 10_000.0) * hours * sign;
+            if delta.is_finite() {
+                state.accrued_funding_usd += delta;
+            }
+            state.last_funding_ts_ms = Some(now_ms);
+            state.last_funding_bucket = Some(now_ms / 3_600_000);
+        }
+    }
+}
+
+fn is_switch_migration_justified(
+    base_sym: &str,
+    state_dir: Option<DirectionChoice>,
+    cur_row: Option<&RotationSignalRow>,
+    rows: &[RotationSignalRow],
+    hold_minutes_max: f64,
+) -> bool {
+    let Some(cur) = cur_row else {
+        return false;
+    };
+    let Some(best) = rows
+        .iter()
+        .find(|r| r.tradable && !r.symbol.eq_ignore_ascii_case(base_sym))
+    else {
+        return false;
+    };
+    let cur_spread_1h_bps = if direction_matches(state_dir, &cur.direction) {
+        cur.gross_spread_1h_bps
+    } else {
+        -cur.gross_spread_1h_bps
+    };
+    let cur_eff_cost = if cur.effective_cost_bps.is_finite() && cur.effective_cost_bps > 0.0 {
+        cur.effective_cost_bps
+    } else {
+        cur.round_trip_fee_bps + cur.depth_cost_bps.unwrap_or(0.0).max(0.0)
+    };
+    let best_eff_cost = if best.effective_cost_bps.is_finite() && best.effective_cost_bps > 0.0 {
+        best.effective_cost_bps
+    } else {
+        best.round_trip_fee_bps + best.depth_cost_bps.unwrap_or(0.0).max(0.0)
+    };
+    let h_next = if best.optimal_hold_hours.is_finite() && best.optimal_hold_hours > 0.0 {
+        best.optimal_hold_hours.clamp(0.5, 8.0)
+    } else {
+        (hold_minutes_max / 60.0).clamp(0.5, 8.0)
+    };
+    let gain_1h_bps = best.gross_spread_1h_bps - cur_spread_1h_bps;
+    if gain_1h_bps <= 0.0 {
+        return false;
+    }
+    // Exponential carry decay (lambda = 0.08/h) prevents long-horizon linear extrapolation churn.
+    const MIGRATION_DECAY_LAMBDA: f64 = 0.08;
+    let decayed_gain_bps =
+        gain_1h_bps * (1.0 - (-MIGRATION_DECAY_LAMBDA * h_next).exp()) / MIGRATION_DECAY_LAMBDA;
+    decayed_gain_bps >= 1.2 * (0.5 * cur_eff_cost + best_eff_cost)
+}
+
+fn sum_leg_positions(
+    positions: &[crate::core::types::LivePosition],
+    sym: &str,
+) -> (f64, f64, Option<f64>) {
+    let mut net_qty = 0.0;
+    let mut upnl = 0.0;
+    let mut mark_px: Option<f64> = None;
+    for p in positions
+        .iter()
+        .filter(|p| p.symbol.eq_ignore_ascii_case(sym))
+    {
+        if p.qty.is_finite() {
+            net_qty += if p.side == "short" {
+                -p.qty.abs()
+            } else {
+                p.qty.abs()
+            };
+        }
+        if p.unrealized_pnl.is_finite() {
+            upnl += p.unrealized_pnl;
+        }
+        if mark_px.is_none() && p.mark_price.is_finite() && p.mark_price > 0.0 {
+            mark_px = Some(p.mark_price);
+        }
+    }
+    (net_qty, upnl, mark_px)
+}
+
+/// Resolve `(notional_usd, fee_usd, pnl_usd)` for a flat-position cycle close without
+/// double-counting `cached_pnl` when partial closes are already accumulated in
+/// `state.closed_tranche_*`.
+fn compute_flat_close_totals(
+    state: &RotationState,
+    cached_pnl: Option<(f64, f64)>,
+    mark_px: f64,
+    fallback_fee_bps: f64,
+) -> (f64, f64, f64) {
+    if has_closed_tranches(state) {
+        return (
+            state.closed_tranche_notional_usd,
+            state.closed_tranche_fee_usd,
+            state.closed_tranche_pnl_usd,
+        );
+    }
+    let prev_notional = position_notional_usd(
+        state.target_qty.unwrap_or(0.0),
+        state.target_qty.unwrap_or(0.0),
+        state.anchor_px.unwrap_or(mark_px),
+    );
+    let prev_upnl = cached_pnl.map(|(u, _)| u).unwrap_or(0.0);
+    let prev_fee = cached_pnl
+        .map(|(_, f)| f)
+        .filter(|f| f.is_finite())
+        .unwrap_or_else(|| prev_notional * (fallback_fee_bps / 10_000.0));
+    (prev_notional, prev_fee, prev_upnl)
+}
+
+fn accrue_final_funding_on_close_live(
+    deps: &RunnerDeps,
+    inst: &StrategyInstance,
+    state: &mut RotationState,
+    ctx: &FinalFundingCtx<'_>,
+) {
+    let FinalFundingCtx {
+        params,
+        fees_a,
+        fees_b,
+        base_sym,
+        notional_usd,
+        mark_px,
+        now,
+    } = *ctx;
+    if state.last_funding_ts_ms.is_none_or(|ts| now <= ts) {
+        return;
+    }
+    let close_report = analyze_rotation_signals_with_pin(&RotationSignalCtx {
+        catalog: &deps.exec.catalog,
+        bus: &deps.exec.bus,
+        streams: Some(&deps.exec.streams),
+        exchange_a: &inst.leg_a.exchange_id,
+        exchange_b: &inst.leg_b.exchange_id,
+        params,
+        fees_a: Some(fees_a),
+        fees_b: Some(fees_b),
+        now_ms: now,
+        pin_symbol: Some(base_sym),
+    });
+    let cur_row = close_report
+        .rows
+        .iter()
+        .find(|r| r.symbol.eq_ignore_ascii_case(base_sym));
+    accrue_final_funding_on_close(state, now, notional_usd, mark_px, cur_row);
+}
+
+fn is_live_snapshot_healthy(snap: Option<&crate::core::types::AccountLive>) -> bool {
+    matches!(snap, Some(s) if s.status == "connected" && !s.degraded && s.ts > 0)
+}
+
+fn observe_legs_with_health(
+    deps: &RunnerDeps,
+    inst: &StrategyInstance,
+    sym_a: &str,
+    sym_b: &str,
+    round_trip_fee_bps: f64,
+    depth_cost_bps: Option<f64>,
+    accrued_funding_usd: f64,
+) -> (ObservedLegs, bool) {
+    let live_a = deps.exec.sync.get_live(&inst.leg_a.account_id);
+    let live_b = deps.exec.sync.get_live(&inst.leg_b.account_id);
+    let both_healthy =
+        is_live_snapshot_healthy(live_a.as_ref()) && is_live_snapshot_healthy(live_b.as_ref());
+    let (qty_a, upnl_a, mark_a) = live_a
+        .as_ref()
+        .map(|a| sum_leg_positions(&a.positions, sym_a))
+        .unwrap_or((0.0, 0.0, None));
+    let (qty_b, upnl_b, mark_b) = live_b
+        .as_ref()
+        .map(|a| sum_leg_positions(&a.positions, sym_b))
+        .unwrap_or((0.0, 0.0, None));
+    let upnl = upnl_a + upnl_b;
+    let mark_px = mark_a
+        .or(mark_b)
+        .or_else(|| {
+            deps.exec
+                .catalog
+                .get_quote_px(&inst.leg_a.exchange_id, sym_a)
+        })
+        .unwrap_or(0.0);
+
+    let est_round_trip_cost_usd =
+        compute_est_exit_cost_usd(qty_a, qty_b, mark_px, round_trip_fee_bps, depth_cost_bps);
+    (
+        ObservedLegs {
+            qty_a,
+            qty_b,
+            unrealized_pnl_usd: upnl,
+            mark_px,
+            est_round_trip_cost_usd,
+            accrued_funding_usd,
+            settled_funding_usd: None,
+            elastic_tp_bps: None,
+            pay_next_funding_ms: None,
+            next_settlement_carry_bps: None,
+            auto_hold_min: None,
+            auto_hold_max: None,
+        },
+        both_healthy,
+    )
+}
+
+fn observe_legs(
+    deps: &RunnerDeps,
+    inst: &StrategyInstance,
+    sym_a: &str,
+    sym_b: &str,
+    round_trip_fee_bps: f64,
+    depth_cost_bps: Option<f64>,
+    accrued_funding_usd: f64,
+) -> ObservedLegs {
+    observe_legs_with_health(
+        deps,
+        inst,
+        sym_a,
+        sym_b,
+        round_trip_fee_bps,
+        depth_cost_bps,
+        accrued_funding_usd,
+    )
+    .0
+}
+
+/// Read weighted average entry prices for Leg A and Leg B from live account snapshots.
+fn observe_leg_entry_prices(
+    deps: &RunnerDeps,
+    inst: &StrategyInstance,
+    sym_a: &str,
+    sym_b: &str,
+) -> (Option<f64>, Option<f64>) {
+    let entry_of = |acc_id: &str, sym: &str| -> Option<f64> {
+        let acct = deps.exec.sync.get_live(acc_id)?;
+        let mut total_qty = 0.0_f64;
+        let mut weighted_px = 0.0_f64;
+        for p in &acct.positions {
+            if !p.symbol.eq_ignore_ascii_case(sym) {
+                continue;
+            }
+            let q = p.qty.abs();
+            if q.is_finite() && q > 0.0 && p.entry_price.is_finite() && p.entry_price > 0.0 {
+                total_qty += q;
+                weighted_px += q * p.entry_price;
+            }
+        }
+        if total_qty > 0.0 {
+            Some(weighted_px / total_qty)
+        } else {
+            None
+        }
+    };
+    (
+        entry_of(&inst.leg_a.account_id, sym_a),
+        entry_of(&inst.leg_b.account_id, sym_b),
+    )
+}
+
+/// Compute realized price PnL (USD) from signed leg quantities, pre-close entry prices,
+/// and actual execution average fill prices. Returns `None` if either leg lacks valid
+/// entry or fill prices so callers can fall back to pre-close mark-price uPnL.
+fn compute_leg_realized_price_pnl(
+    qty_a: f64,
+    entry_px_a: Option<f64>,
+    exit_px_a: Option<f64>,
+    qty_b: f64,
+    entry_px_b: Option<f64>,
+    exit_px_b: Option<f64>,
+) -> Option<f64> {
+    let (ea, xa, eb, xb) = (entry_px_a?, exit_px_a?, entry_px_b?, exit_px_b?);
+    if !(ea.is_finite()
+        && ea > 0.0
+        && xa.is_finite()
+        && xa > 0.0
+        && eb.is_finite()
+        && eb > 0.0
+        && xb.is_finite()
+        && xb > 0.0
+        && qty_a.is_finite()
+        && qty_b.is_finite())
+    {
+        return None;
+    }
+    let pnl = qty_a * (xa - ea) + qty_b * (xb - eb);
+    pnl.is_finite().then_some(pnl)
+}
+
+fn observe_liq_prices(
+    deps: &RunnerDeps,
+    inst: &StrategyInstance,
+    sym_a: &str,
+    sym_b: &str,
+) -> (Option<f64>, Option<f64>) {
+    let find_liq = |acc_id: &str, sym: &str| {
+        deps.exec
+            .sync
+            .get_live(acc_id)
+            .and_then(|a| {
+                a.positions
+                    .iter()
+                    .find(|p| p.symbol.eq_ignore_ascii_case(sym))
+                    .and_then(|p| p.liquidation_price)
+            })
+    };
+    (
+        find_liq(&inst.leg_a.account_id, sym_a),
+        find_liq(&inst.leg_b.account_id, sym_b),
+    )
+}
+
+fn build_corridor_for_holding(
+    deps: &RunnerDeps,
+    inst: &StrategyInstance,
+    state: &RotationState,
+    sym_a: &str,
+    sym_b: &str,
+    params: &RotationParams,
+) -> Option<CorridorPlan> {
+    let anchor = state.anchor_px?;
+    let inst_a = deps
+        .exec
+        .catalog
+        .get_exact(&inst.leg_a.exchange_id, sym_a)?;
+    let inst_b = deps
+        .exec
+        .catalog
+        .get_exact(&inst.leg_b.exchange_id, sym_b)?;
+    let long_a = state.direction == Some(DirectionChoice::LongAShortB);
+    let spec_a = LegMarginSpec {
+        max_leverage: inst_a.max_leverage.unwrap_or(10.0),
+        maintenance_margin_fraction: inst_a.maintenance_margin_fraction,
+        is_long: long_a,
+    };
+    let spec_b = LegMarginSpec {
+        max_leverage: inst_b.max_leverage.unwrap_or(10.0),
+        maintenance_margin_fraction: inst_b.maintenance_margin_fraction,
+        is_long: !long_a,
+    };
+    let fee_a = account_fees_fraction(&deps.db, &inst.leg_a.account_id).unwrap_or((0.0, 0.0));
+    let fee_b = account_fees_fraction(&deps.db, &inst.leg_b.account_id).unwrap_or((0.0, 0.0));
+    let caps = venue_post_only_caps(&inst.leg_a.exchange_id, &inst.leg_b.exchange_id);
+    let rt_fee_bps = fallback_round_trip_fee_bps_with_caps(params.maker_leg_mode, fee_a, fee_b, caps);
+    let plan = build_corridor_with_locked_leverage_and_buffer(
+        anchor,
+        state.safe_leverage,
+        spec_a,
+        spec_b,
+        params,
+        crate::strategy::rotation::corridor::dynamic_corridor_buffer_fraction(None, rt_fee_bps),
+    )?;
+    let (liq_a, liq_b) = observe_liq_prices(deps, inst, sym_a, sym_b);
+    Some(tighten_corridor_with_native_liq(
+        plan,
+        anchor,
+        liq_a,
+        liq_b,
+        AUTO_MONITOR_CLOSE_FRACTION,
+    ))
+}
+
+#[cfg(test)]
+fn build_corridor_with_locked_leverage(
+    anchor: f64,
+    locked_safe_leverage: Option<f64>,
+    spec_a: LegMarginSpec,
+    spec_b: LegMarginSpec,
+    params: &RotationParams,
+) -> Option<CorridorPlan> {
+    build_corridor_with_locked_leverage_and_buffer(
+        anchor,
+        locked_safe_leverage,
+        spec_a,
+        spec_b,
+        params,
+        crate::strategy::rotation::corridor::OPEN_FEE_SLIPPAGE_BUFFER,
+    )
+}
+
+fn build_corridor_with_locked_leverage_and_buffer(
+    anchor: f64,
+    locked_safe_leverage: Option<f64>,
+    spec_a: LegMarginSpec,
+    spec_b: LegMarginSpec,
+    params: &RotationParams,
+    buffer_fraction: f64,
+) -> Option<CorridorPlan> {
+    if !anchor.is_finite() || anchor <= 0.0 {
+        return None;
+    }
+    if let Some(locked_lev) = locked_safe_leverage.filter(|l| l.is_finite() && *l >= 1.0) {
+        let corridor_fraction = cross_corridor_fraction(locked_lev, spec_a, spec_b);
+        let corridor_pct = corridor_fraction * 100.0;
+        let close_trigger_fraction = (corridor_fraction * AUTO_MONITOR_CLOSE_FRACTION)
+            .max(0.001)
+            .min(corridor_fraction.max(0.001));
+        return Some(CorridorPlan {
+            safe_leverage: locked_lev,
+            corridor_fraction,
+            corridor_pct,
+            close_trigger_fraction,
+            upper_liq_px: anchor * (1.0 + corridor_fraction),
+            lower_liq_px: (anchor * (1.0 - corridor_fraction)).max(f64::EPSILON),
+            upper_close_px: anchor * (1.0 + close_trigger_fraction),
+            lower_close_px: (anchor * (1.0 - close_trigger_fraction)).max(f64::EPSILON),
+            meets_min_corridor: corridor_pct + 1e-9 >= params.min_corridor_pct,
+        });
+    }
+    compute_corridor_plan_with_config(
+        anchor,
+        spec_a,
+        spec_b,
+        CorridorConfig::auto_for(params.min_corridor_pct, buffer_fraction),
+    )
+}
+
+async fn run_close(
+    deps: &RunnerDeps,
+    cache: &RotationRuntimeCache,
+    inst: &StrategyInstance,
+    state: &mut RotationState,
+    ctx: &RunCloseCtx<'_>,
+) {
+    let RunCloseCtx {
+        params,
+        base_sym,
+        sym_a,
+        sym_b,
+        fees_a,
+        fees_b,
+        reason,
+        urgent,
+    } = *ctx;
+    let mut legs = observe_legs(
+        deps,
+        inst,
+        sym_a,
+        sym_b,
+        0.0,
+        None,
+        state.accrued_funding_usd,
+    );
+    let (step_a, step_b) = leg_step_sizes(deps, inst, sym_a, sym_b);
+    let mut close_qty = legs.qty_a.abs().min(legs.qty_b.abs());
+    if close_qty <= 0.0 || !legs.is_hedged(step_a, step_b) {
+        // Gate Closing -> Cooldown / Reconciling transitions on grace window & authoritative REST.
+        if any_leg_in_grace(deps, inst) {
+            return;
+        }
+        let Some(auth_legs) =
+            fetch_authoritative_observed_legs(deps, inst, sym_a, sym_b, &legs).await
+        else {
+            return;
+        };
+        legs = auth_legs;
+        close_qty = legs.qty_a.abs().min(legs.qty_b.abs());
+        match decide_pre_close_legs(legs, step_a, step_b) {
+            PreCloseLegsDecision::ProceedTwoLegClose => {}
+            PreCloseLegsDecision::CompleteClose => {
+                cancel_both_legs_open_orders(deps, inst, sym_a, sym_b, true).await;
+                let prev_direction = state.direction;
+                let prev_opened_at = state.opened_at_ms;
+                let now = now_ms();
+                complete_rotation_close(
+                    deps,
+                    cache,
+                    inst,
+                    state,
+                    &RotationCloseCtx {
+                        params,
+                        fees_a,
+                        fees_b,
+                        base_sym,
+                        sym_a,
+                        sym_b,
+                        prev_direction,
+                        prev_opened_at,
+                        mark_px: legs.mark_px,
+                        fallback_cached_pnl: None,
+                        reason,
+                        urgent,
+                        now,
+                        cancel_open_orders: false,
+                    },
+                )
+                .await;
+                let (s_next, _) = step(
+                    state,
+                    RotationEvent::CloseCompleted {
+                        now_ms: now,
+                        reason: reason.to_string(),
+                    },
+                    params,
+                );
+                *state = s_next;
+                persist_and_cache(deps, cache, inst, state, now).await;
+                return;
+            }
+            PreCloseLegsDecision::ImbalanceDetected => {
+                cancel_both_legs_open_orders(deps, inst, sym_a, sym_b, false).await;
+                let now = now_ms();
+                let imb_reason = format!(
+                    "平仓前检测到双腿不对称/单腿残留持仓 (A={:.6}, B={:.6})，进入单腿修复",
+                    legs.qty_a, legs.qty_b
+                );
+                let (s_next, _) = step(
+                    state,
+                    RotationEvent::ImbalanceDetected {
+                        now_ms: now,
+                        reason: imb_reason,
+                    },
+                    params,
+                );
+                *state = s_next;
+                persist_and_cache(deps, cache, inst, state, now).await;
+                return;
+            }
+        }
+    }
+
+    // Both legs confirmed hedged; cancel resting non-protect orders before submitting close.
+    cancel_both_legs_open_orders(deps, inst, sym_a, sym_b, false).await;
+
+    let side_a = if legs.qty_a > 0.0 { "sell" } else { "buy" };
+    let side_b = if legs.qty_b > 0.0 { "sell" } else { "buy" };
+    let (mark_px_a, mark_px_b) = resolve_leg_mark_prices(deps, inst, sym_a, sym_b, legs.mark_px);
+    let leg_a = LegExecSpec {
+        account_id: inst.leg_a.account_id.clone(),
+        exchange_id: inst.leg_a.exchange_id.clone(),
+        symbol: sym_a.to_string(),
+        side: side_a.to_string(),
+        mark_px: mark_px_a,
+        reduce_only: true,
+        taker_fee: fees_a.0,
+        maker_fee: fees_a.1,
+    };
+    let leg_b = LegExecSpec {
+        account_id: inst.leg_b.account_id.clone(),
+        exchange_id: inst.leg_b.exchange_id.clone(),
+        symbol: sym_b.to_string(),
+        side: side_b.to_string(),
+        mark_px: mark_px_b,
+        reduce_only: true,
+        taker_fee: fees_b.0,
+        maker_fee: fees_b.1,
+    };
+
+    let slip = if urgent {
+        params.order_slippage_bps.max(25.0)
+    } else {
+        params.order_slippage_bps
+    };
+    let mode = if urgent {
+        crate::strategy::rotation::params::MakerLegMode::None
+    } else {
+        params.maker_leg_mode
+    };
+    let (entry_px_a, entry_px_b) = observe_leg_entry_prices(deps, inst, sym_a, sym_b);
+    let origin = format!("strategy:{}:close", inst.id);
+    let strat_origin_prefix = format!("strategy:{}", inst.id);
+    let cancel_flag = deps.get_or_create_cancel_flag(&inst.id);
+    let outcome = execute_two_leg_with_cancel(
+        &deps.exec,
+        &TwoLegExecCtx {
+            leg_a: &leg_a,
+            leg_b: &leg_b,
+            quantity: close_qty,
+            maker_mode: mode,
+            maker_timeout_sec: if urgent {
+                0.0
+            } else {
+                let close_caps = venue_post_only_caps(&inst.leg_a.exchange_id, &inst.leg_b.exchange_id);
+                let leg_a_in = FundingLegInput {
+                    rate_raw: None,
+                    next_rate_raw: None,
+                    interval_hours: None,
+                    taker_fee: fees_a.0,
+                    maker_fee: fees_a.1,
+                };
+                let leg_b_in = FundingLegInput {
+                    rate_raw: None,
+                    next_rate_raw: None,
+                    interval_hours: None,
+                    taker_fee: fees_b.0,
+                    maker_fee: fees_b.1,
+                };
+                let resolved_role = resolve_maker_role_with_caps(
+                    mode.into(),
+                    &leg_a_in,
+                    &leg_b_in,
+                    close_caps.0,
+                    close_caps.1,
+                );
+                crate::strategy::funding::compute_maker_timeout_sec(resolved_role, fees_a, fees_b)
+            },
+            order_slippage_bps: slip,
+            origin: &origin,
+            cancel_flag: Some(&cancel_flag),
+        },
+    )
+    .await;
+
+    match outcome {
+        TwoLegOutcome::Hedged {
+            filled_qty,
+            avg_px_a,
+            avg_px_b,
+            ..
+        } => {
+            let (mut post_legs, both_live_healthy) =
+                observe_legs_with_health(deps, inst, sym_a, sym_b, 0.0, None, 0.0);
+            let mut post_flat = legs_both_flat(post_legs, step_a, step_b);
+            let mut auth_confirmed =
+                both_live_healthy && post_flat && filled_qty >= close_qty * CLOSE_COMPLETE_FILL_RATIO;
+            if !auth_confirmed && !any_leg_in_grace(deps, inst) {
+                if let Some(auth_legs) =
+                    fetch_authoritative_observed_legs(deps, inst, sym_a, sym_b, &post_legs).await
+                {
+                    post_legs = auth_legs;
+                    post_flat = post_legs.both_flat(step_a, step_b);
+                    auth_confirmed = true;
+                }
+            }
+            let now = now_ms();
+            let decision = if !auth_confirmed {
+                CloseHedgedDecision::ContinueClosing
+            } else {
+                decide_close_hedged(post_legs, step_a, step_b, post_flat)
+            };
+            match decision {
+                CloseHedgedDecision::CompleteClose => {
+                    lock_recover(&cache.last_non_flat_pnl).remove(&inst.id);
+                    let prev_direction = state.direction;
+                    let prev_opened_at = state.opened_at_ms;
+                    let close_notional =
+                        position_notional_usd(legs.qty_a, legs.qty_b, legs.mark_px);
+                    let est_fee = compute_est_round_trip_cost_usd(
+                        legs.qty_a,
+                        legs.qty_b,
+                        legs.mark_px,
+                        fallback_round_trip_fee_bps_with_caps(
+                            mode,
+                            fees_a,
+                            fees_b,
+                            venue_post_only_caps(&inst.leg_a.exchange_id, &inst.leg_b.exchange_id),
+                        ),
+                        None,
+                    );
+                    let close_report = analyze_rotation_signals_with_pin(&RotationSignalCtx {
+                        catalog: &deps.exec.catalog,
+                        bus: &deps.exec.bus,
+                        streams: Some(&deps.exec.streams),
+                        exchange_a: &inst.leg_a.exchange_id,
+                        exchange_b: &inst.leg_b.exchange_id,
+                        params,
+                        fees_a: Some(fees_a),
+                        fees_b: Some(fees_b),
+                        now_ms: now,
+                        pin_symbol: Some(base_sym),
+                    });
+                    let cur_row = close_report
+                        .rows
+                        .iter()
+                        .find(|r| r.symbol.eq_ignore_ascii_case(base_sym));
+                    accrue_final_funding_on_close(
+                        state,
+                        now,
+                        close_notional,
+                        legs.mark_px,
+                        cur_row,
+                    );
+                    let total_notional = state.closed_tranche_notional_usd + close_notional;
+                    let est_total_fee = state.closed_tranche_fee_usd + est_fee;
+                    let total_fee = prev_opened_at
+                        .and_then(|opened| {
+                            deps.exec.orders.sum_real_fill_fees_usd(
+                                &strat_origin_prefix,
+                                opened,
+                                now,
+                                2,
+                            )
+                        })
+                        .unwrap_or(est_total_fee);
+                    let close_price_pnl = compute_leg_realized_price_pnl(
+                        legs.qty_a, entry_px_a, avg_px_a, legs.qty_b, entry_px_b, avg_px_b,
+                    )
+                    .unwrap_or(legs.unrealized_pnl_usd);
+                    let total_pnl = state.closed_tranche_pnl_usd + close_price_pnl;
+                    finalize_rotation_cycle_accounting(
+                        deps,
+                        cache,
+                        inst,
+                        state,
+                        FinalizeCycleAccountingCtx {
+                            base_sym,
+                            sym_a,
+                            sym_b,
+                            prev_direction,
+                            prev_opened_at,
+                            reason,
+                            urgent,
+                            notional_usd: total_notional,
+                            fee_usd: total_fee,
+                            realized_price_pnl_usd: total_pnl,
+                            now_ms: now,
+                            cancel_open_orders: true,
+                        },
+                    )
+                    .await;
+                    let (s_next, _) = step(
+                        state,
+                        RotationEvent::CloseCompleted {
+                            now_ms: now,
+                            reason: reason.to_string(),
+                        },
+                        params,
+                    );
+                    *state = s_next;
+                }
+                CloseHedgedDecision::ContinueClosing => {
+                    if auth_confirmed && filled_qty > 0.0 {
+                        let tranche_ratio = if close_qty > 0.0 && close_qty.is_finite() {
+                            (filled_qty / close_qty).clamp(0.0, 1.0)
+                        } else {
+                            0.0
+                        };
+                        let tranche_notional =
+                            position_notional_usd(filled_qty, filled_qty, legs.mark_px);
+                        let tranche_fee = compute_est_round_trip_cost_usd(
+                            filled_qty,
+                            filled_qty,
+                            legs.mark_px,
+                            fallback_round_trip_fee_bps_with_caps(
+                                mode,
+                                fees_a,
+                                fees_b,
+                                venue_post_only_caps(
+                                    &inst.leg_a.exchange_id,
+                                    &inst.leg_b.exchange_id,
+                                ),
+                            ),
+                            None,
+                        );
+                        let pre_close_notional =
+                            position_notional_usd(legs.qty_a, legs.qty_b, legs.mark_px);
+                        let tranche_pnl = compute_leg_realized_price_pnl(
+                            legs.qty_a.signum() * filled_qty,
+                            entry_px_a,
+                            avg_px_a,
+                            legs.qty_b.signum() * filled_qty,
+                            entry_px_b,
+                            avg_px_b,
+                        )
+                        .unwrap_or(legs.unrealized_pnl_usd * tranche_ratio);
+                        record_closed_tranche_with_funding(
+                            deps,
+                            inst,
+                            state,
+                            &ClosedTrancheFundingCtx {
+                                params,
+                                fees_a,
+                                fees_b,
+                                base_sym,
+                                pre_close_notional_usd: pre_close_notional,
+                                tranche_notional_usd: tranche_notional,
+                                tranche_fee_usd: tranche_fee,
+                                tranche_pnl_usd: tranche_pnl,
+                                mark_px: legs.mark_px,
+                                now,
+                            },
+                        );
+                    }
+                    let note = format!(
+                        "平仓部分成交或未确认归零 ({:.6}/{:.6})，保持平仓状态等待下一轮继续平仓",
+                        filled_qty, close_qty
+                    );
+                    state.phase = RotationPhase::Closing;
+                    state.last_reason = Some(note.clone());
+                    deps.exec.bus.log("info", "策略", note.clone());
+                    update_stats_note(deps, &inst.id, &note, now);
+                    sync_protect_orders(deps, cache, inst, state, params).await;
+                }
+                CloseHedgedDecision::ImbalanceDetected => {
+                    let imb_reason = format!(
+                        "平仓后检测到单腿残留持仓 (A={:.6}, B={:.6})，进入单腿修复",
+                        post_legs.qty_a, post_legs.qty_b
+                    );
+                    let (s_next, _) = step(
+                        state,
+                        RotationEvent::ImbalanceDetected {
+                            now_ms: now,
+                            reason: imb_reason,
+                        },
+                        params,
+                    );
+                    *state = s_next;
+                }
+            }
+        }
+        TwoLegOutcome::TradingBound { reason } => {
+            sync_protect_orders(deps, cache, inst, state, params).await;
+            let (s_next, _) = step(
+                state,
+                RotationEvent::TradingBoundHit {
+                    now_ms: now_ms(),
+                    reason,
+                },
+                params,
+            );
+            *state = s_next;
+        }
+        TwoLegOutcome::Imbalanced { reason } => {
+            let (s_next, _) = step(
+                state,
+                RotationEvent::ImbalanceDetected {
+                    now_ms: now_ms(),
+                    reason,
+                },
+                params,
+            );
+            *state = s_next;
+        }
+        TwoLegOutcome::NoFill { .. } | TwoLegOutcome::RolledBack { .. } => {
+            sync_protect_orders(deps, cache, inst, state, params).await;
+        }
+    }
+    persist_and_cache(deps, cache, inst, state, now_ms()).await;
+}
+
+fn promote_reconciled_to_holding(state: &mut RotationState, legs: &ObservedLegs, now_ms: i64) {
+    state.phase = RotationPhase::Holding;
+    state.resume_at_ms = None;
+    state.close_urgent = false;
+    state.wait_started_ms = None;
+    state.last_reason = None;
+    if state.opened_at_ms.is_none() {
+        state.reset_cycle_fields();
+        state.opened_at_ms = Some(now_ms);
+    }
+    if !state.anchor_px.is_some_and(|v| v.is_finite() && v > 0.0)
+        && legs.mark_px.is_finite()
+        && legs.mark_px > 0.0
+    {
+        state.anchor_px = Some(legs.mark_px);
+    }
+    if !state.target_qty.is_some_and(|v| v.is_finite() && v > 0.0) {
+        let matched = legs.qty_a.abs().min(legs.qty_b.abs());
+        if matched.is_finite() && matched > 0.0 {
+            state.target_qty = Some(matched);
+        }
+    }
+    if legs.qty_a.is_finite() && legs.qty_a != 0.0 {
+        let observed_dir = if legs.qty_a > 0.0 {
+            DirectionChoice::LongAShortB
+        } else {
+            DirectionChoice::ShortALongB
+        };
+        if state.direction != Some(observed_dir) {
+            state.direction = Some(observed_dir);
+        }
+    }
+}
+
+fn complete_unopened_flat_reconcile(
+    state: &mut RotationState,
+    params: &RotationParams,
+    now_ms: i64,
+    reason: &str,
+) {
+    // Clear active fields before ReconcileCompleted so `had_active` is false
+    // and `cycle_count` is not incremented for a cycle that never opened.
+    state.active_symbol = None;
+    state.leg_a_symbol = None;
+    state.leg_b_symbol = None;
+    state.target_qty = None;
+    state.anchor_px = None;
+    state.direction = None;
+    state.wait_started_ms = None;
+    let (s_next, _) = step(
+        state,
+        RotationEvent::ReconcileCompleted {
+            now_ms,
+            reason: reason.to_string(),
+        },
+        params,
+    );
+    *state = s_next;
+}
+
+async fn run_reconcile(
+    deps: &RunnerDeps,
+    cache: &RotationRuntimeCache,
+    inst: &StrategyInstance,
+    state: &mut RotationState,
+    ctx: &RunReconcileCtx<'_>,
+) {
+    let RunReconcileCtx {
+        params,
+        sym_a,
+        sym_b,
+        reason,
+    } = *ctx;
+    if any_leg_in_grace(deps, inst) {
+        return;
+    }
+    let (step_a, step_b) = leg_step_sizes(deps, inst, sym_a, sym_b);
+    let base_legs = observe_legs(deps, inst, sym_a, sym_b, 0.0, None, 0.0);
+    let Some((legs, upnl_a, upnl_b)) =
+        fetch_authoritative_observed_legs_detailed(deps, inst, sym_a, sym_b, &base_legs).await
+    else {
+        return;
+    };
+    if legs.is_hedged(step_a, step_b) {
+        let now = now_ms();
+        promote_reconciled_to_holding(state, &legs, now);
+        deps.exec.bus.log(
+            "info",
+            "策略",
+            format!(
+                "[轮动对账] 策略 {} 权威查仓确认双腿仍保持对冲（A={:.6}, B={:.6}），恢复持仓监控而非单腿强平",
+                inst.display_tag(),
+                legs.qty_a,
+                legs.qty_b
+            ),
+        );
+        persist_and_cache(deps, cache, inst, state, now).await;
+        sync_protect_orders(deps, cache, inst, state, params).await;
+        return;
+    }
+    if legs.both_flat(step_a, step_b) && state.opened_at_ms.is_none() {
+        let now = now_ms();
+        cancel_both_legs_open_orders(deps, inst, sym_a, sym_b, true).await;
+        lock_recover(&cache.last_non_flat_pnl).remove(&inst.id);
+        clear_active_symbol_and_invalidate(deps, &inst.id);
+        complete_unopened_flat_reconcile(state, params, now, reason);
+        deps.exec.bus.log(
+            "info",
+            "策略",
+            format!(
+                "[轮动对账] 策略 {} 权威查仓确认双腿空仓且未曾建仓完成，跳过计次与费用记账并进入冷却",
+                inst.display_tag()
+            ),
+        );
+        persist_and_cache(deps, cache, inst, state, now).await;
+        return;
+    }
+    cancel_both_legs_open_orders(deps, inst, sym_a, sym_b, false).await;
+
+    let (mark_px_a, mark_px_b) = resolve_leg_mark_prices(deps, inst, sym_a, sym_b, legs.mark_px);
+    let origin = format!("strategy:{}:reconcile", inst.id);
+    let eps_a = step_a.max(1e-9);
+    let eps_b = step_b.max(1e-9);
+
+    let res_a = if legs.qty_a.abs() >= eps_a {
+        let orig_side = if legs.qty_a > 0.0 { "buy" } else { "sell" };
+        execution::flatten_leg_with_steps(
+            &deps.exec,
+            &execution::FlattenLegParams {
+                account_id: &inst.leg_a.account_id,
+                exchange_id: &inst.leg_a.exchange_id,
+                symbol: sym_a,
+                original_side: orig_side,
+                excess: legs.qty_a.abs(),
+                fallback_px: mark_px_a,
+                origin: &origin,
+                base_slippage_bps: 0.0,
+            },
+            ORPHAN_SLIPPAGE_STEPS,
+        )
+        .await
+        .map(Some)
+    } else {
+        Ok(None)
+    };
+
+    let res_b = if legs.qty_b.abs() >= eps_b {
+        let orig_side = if legs.qty_b > 0.0 { "buy" } else { "sell" };
+        execution::flatten_leg_with_steps(
+            &deps.exec,
+            &execution::FlattenLegParams {
+                account_id: &inst.leg_b.account_id,
+                exchange_id: &inst.leg_b.exchange_id,
+                symbol: sym_b,
+                original_side: orig_side,
+                excess: legs.qty_b.abs(),
+                fallback_px: mark_px_b,
+                origin: &origin,
+                base_slippage_bps: 0.0,
+            },
+            ORPHAN_SLIPPAGE_STEPS,
+        )
+        .await
+        .map(Some)
+    } else {
+        Ok(None)
+    };
+
+    let fees_a =
+        account_fees_fraction(&deps.db, &inst.leg_a.account_id).unwrap_or((0.0, 0.0));
+    let fees_b =
+        account_fees_fraction(&deps.db, &inst.leg_b.account_id).unwrap_or((0.0, 0.0));
+    let record_partial_reconcile_fills = |st: &mut RotationState,
+                                          ord_a: Option<&crate::core::types::OrderInfo>,
+                                          ord_b: Option<&crate::core::types::OrderInfo>,
+                                          now_ts: i64|
+     -> f64 {
+        let filled_a = ord_a
+            .map(|o| {
+                if o.filled_quantity.is_finite() && o.filled_quantity > 0.0 {
+                    o.filled_quantity.min(legs.qty_a.abs())
+                } else {
+                    0.0
+                }
+            })
+            .unwrap_or(0.0);
+        let filled_b = ord_b
+            .map(|o| {
+                if o.filled_quantity.is_finite() && o.filled_quantity > 0.0 {
+                    o.filled_quantity.min(legs.qty_b.abs())
+                } else {
+                    0.0
+                }
+            })
+            .unwrap_or(0.0);
+        if filled_a <= 1e-12 && filled_b <= 1e-12 {
+            return 0.0;
+        }
+        let px_a = ord_a
+            .and_then(|o| o.average_fill_price)
+            .filter(|p| p.is_finite() && *p > 0.0)
+            .unwrap_or(mark_px_a);
+        let px_b = ord_b
+            .and_then(|o| o.average_fill_price)
+            .filter(|p| p.is_finite() && *p > 0.0)
+            .unwrap_or(mark_px_b);
+        let (part_notional, part_fee, part_upnl) =
+            compute_reconcile_fill_tranche(&ReconcileFillTrancheInput {
+                filled_a,
+                filled_b,
+                pre_qa: legs.qty_a,
+                pre_qb: legs.qty_b,
+                px_a,
+                px_b,
+                upnl_a,
+                upnl_b,
+                mode: params.maker_leg_mode,
+                fees_a,
+                fees_b,
+                caps: venue_post_only_caps(&inst.leg_a.exchange_id, &inst.leg_b.exchange_id),
+            });
+        let pre_close_notional = position_notional_usd(legs.qty_a, legs.qty_b, legs.mark_px);
+        let funding_sym = st
+            .active_symbol
+            .clone()
+            .unwrap_or_else(|| sym_a.to_string());
+        record_closed_tranche_with_funding(
+            deps,
+            inst,
+            st,
+            &ClosedTrancheFundingCtx {
+                params,
+                fees_a,
+                fees_b,
+                base_sym: &funding_sym,
+                pre_close_notional_usd: pre_close_notional,
+                tranche_notional_usd: part_notional,
+                tranche_fee_usd: part_fee,
+                tranche_pnl_usd: part_upnl,
+                mark_px: legs.mark_px,
+                now: now_ts,
+            },
+        );
+        part_notional
+    };
+
+    let now = now_ms();
+    if let Some(bound_err) = [res_a.as_ref().err(), res_b.as_ref().err()]
+        .into_iter()
+        .flatten()
+        .find(|e| crate::core::error::is_trading_bound_error(e))
+        .cloned()
+    {
+        record_partial_reconcile_fills(
+            state,
+            res_a.as_ref().ok().and_then(|o| o.as_ref()),
+            res_b.as_ref().ok().and_then(|o| o.as_ref()),
+            now,
+        );
+        let (s_next, _) = step(
+            state,
+            RotationEvent::TradingBoundHit {
+                now_ms: now,
+                reason: bound_err,
+            },
+            params,
+        );
+        *state = s_next;
+        persist_and_cache(deps, cache, inst, state, now).await;
+        return;
+    }
+    if res_a.is_err() || res_b.is_err() {
+        record_partial_reconcile_fills(
+            state,
+            res_a.as_ref().ok().and_then(|o| o.as_ref()),
+            res_b.as_ref().ok().and_then(|o| o.as_ref()),
+            now,
+        );
+        let err = res_a
+            .as_ref()
+            .err()
+            .or_else(|| res_b.as_ref().err())
+            .cloned()
+            .unwrap_or_default();
+        let note = format!("单腿修复平仓失败，保持修复状态重试: {err}");
+        state.phase = RotationPhase::Reconciling;
+        state.last_reason = Some(note.clone());
+        update_stats_note(deps, &inst.id, &note, now);
+        persist_and_cache(deps, cache, inst, state, now).await;
+        return;
+    }
+
+    // Verify post-flatten authoritative REST positions are flat on both legs before completing.
+    let post_flat = fetch_authoritative_observed_legs(deps, inst, sym_a, sym_b, &legs)
+        .await
+        .is_some_and(|post| post.both_flat(step_a, step_b));
+    if !post_flat {
+        record_partial_reconcile_fills(
+            state,
+            res_a.as_ref().ok().and_then(|o| o.as_ref()),
+            res_b.as_ref().ok().and_then(|o| o.as_ref()),
+            now,
+        );
+        let note = "单腿修复后 REST 核验尚未归零或查仓失败，保持修复状态等待重试".to_string();
+        state.phase = RotationPhase::Reconciling;
+        state.last_reason = Some(note.clone());
+        update_stats_note(deps, &inst.id, &note, now);
+        persist_and_cache(deps, cache, inst, state, now).await;
+        return;
+    }
+
+    let prev_direction = state.direction;
+    let prev_opened_at = state.opened_at_ms;
+    let prev_base_sym = state
+        .active_symbol
+        .clone()
+        .unwrap_or_else(|| sym_a.to_string());
+    if has_closed_tranches(state) {
+        let _ = record_partial_reconcile_fills(
+            state,
+            res_a.as_ref().ok().and_then(|o| o.as_ref()),
+            res_b.as_ref().ok().and_then(|o| o.as_ref()),
+            now,
+        );
+    }
+    complete_rotation_close(
+        deps,
+        cache,
+        inst,
+        state,
+        &RotationCloseCtx {
+            params,
+            fees_a,
+            fees_b,
+            base_sym: &prev_base_sym,
+            sym_a,
+            sym_b,
+            prev_direction,
+            prev_opened_at,
+            mark_px: legs.mark_px,
+            fallback_cached_pnl: Some((legs.unrealized_pnl_usd, 0.0)),
+            reason,
+            urgent: true,
+            now,
+            cancel_open_orders: true,
+        },
+    )
+    .await;
+    let (s_next, _) = step(
+        state,
+        RotationEvent::ReconcileCompleted {
+            now_ms: now,
+            reason: reason.to_string(),
+        },
+        params,
+    );
+    *state = s_next;
+    persist_and_cache(deps, cache, inst, state, now).await;
+}
+
+fn is_confirmed_live_protect_order(status: crate::core::types::OrderStatus) -> bool {
+    matches!(
+        status,
+        crate::core::types::OrderStatus::Open | crate::core::types::OrderStatus::PartiallyFilled
+    )
+}
+
+async fn sync_protect_orders(
+    deps: &RunnerDeps,
+    cache: &RotationRuntimeCache,
+    inst: &StrategyInstance,
+    state: &mut RotationState,
+    params: &RotationParams,
+) {
+    if !params.protect_orders || inst.record_only {
+        return;
+    }
+    let Some(base_sym) = state.active_symbol.as_deref() else {
+        return;
+    };
+    let mut resolved_state = state.clone();
+    let (sym_a, sym_b) = match resolve_and_backfill_leg_symbols(
+        &deps.exec.catalog,
+        &mut resolved_state,
+        inst,
+        base_sym,
+    ) {
+        Ok(pair) => pair,
+        Err(reason) => {
+            tracing::warn!("[rotation] sync_protect_orders 策略 {} {reason}", inst.id);
+            return;
+        }
+    };
+    let Some(corridor) =
+        build_corridor_for_holding(deps, inst, &resolved_state, &sym_a, &sym_b, params)
+    else {
+        return;
+    };
+    let legs = observe_legs(deps, inst, &sym_a, &sym_b, 0.0, None, 0.0);
+    let (mark_a, mark_b) = resolve_leg_mark_prices(deps, inst, &sym_a, &sym_b, legs.mark_px);
+
+    for (leg_ref, sym, qty, leg_mark_px) in [
+        (&inst.leg_a, sym_a.as_str(), legs.qty_a, mark_a),
+        (&inst.leg_b, sym_b.as_str(), legs.qty_b, mark_b),
+    ] {
+        if qty.abs() <= 0.0 {
+            continue;
+        }
+        let Some(venue) = crate::venues::by_id(&leg_ref.exchange_id) else {
+            continue;
+        };
+        let caps = venue.capabilities();
+        let tick_size = deps
+            .exec
+            .catalog
+            .get_exact(&leg_ref.exchange_id, sym)
+            .and_then(|i| i.tick_size)
+            .unwrap_or(0.0);
+        let native_liq = deps
+            .exec
+            .sync
+            .get_live(&leg_ref.account_id)
+            .and_then(|a| {
+                a.positions
+                    .into_iter()
+                    .find(|p| p.symbol.eq_ignore_ascii_case(sym))
+                    .and_then(|p| p.liquidation_price)
+            });
+
+        let existing = collect_confirmed_protect_orders(
+            deps.exec.orders.list_open_for_account(&leg_ref.account_id),
+            &leg_ref.account_id,
+            sym,
+            qty > 0.0,
+            leg_mark_px,
+            Some(corridor.lower_liq_px),
+            Some(corridor.upper_liq_px),
+        );
+
+        let input = ProtectLegInput {
+            is_long: qty > 0.0,
+            quantity: qty.abs(),
+            mark_px: leg_mark_px,
+            tick_size,
+            corridor_upper_px: corridor.upper_liq_px,
+            corridor_lower_px: corridor.lower_liq_px,
+            native_liq_px: native_liq,
+            liq_buffer_pct: params.protect_liq_buffer_pct,
+            caps,
+        };
+        let Some(action) = plan_protect_sync(&input, &existing) else {
+            continue;
+        };
+
+        let origin = format!("protect:{}", inst.id);
+        match action {
+            ProtectAction::NoOp => {}
+            ProtectAction::ReplaceAtomicPair {
+                cancel_order_ids,
+                targets,
+            } => {
+                let mut all_cancels_settled = true;
+                for oid in cancel_order_ids {
+                    if oid.is_empty() {
+                        continue;
+                    }
+                    match execution::cancel_order(&deps.exec, &leg_ref.account_id, &oid, sym).await
+                    {
+                        Ok(info) if info.status.is_terminal() => {}
+                        Ok(info) => {
+                            all_cancels_settled = false;
+                            tracing::warn!(
+                                "[rotation] sync_protect_orders cancel not terminal for {} ({}/{} {}): {:?}",
+                                inst.id,
+                                leg_ref.exchange_id,
+                                sym,
+                                oid,
+                                info.status
+                            );
+                            deps.exec.bus.log(
+                                "warn",
+                                "策略",
+                                format!(
+                                    "[保护单] 策略 {} 撤销旧保护单尚未终态 ({}/{} {} 状态 {:?})，延后下一轮补挂新组",
+                                    inst.display_tag(),
+                                    leg_ref.exchange_id,
+                                    sym,
+                                    oid,
+                                    info.status
+                                ),
+                            );
+                        }
+                        Err(err) => {
+                            all_cancels_settled = false;
+                            tracing::warn!(
+                                "[rotation] sync_protect_orders cancel failed for {} ({}/{} {}): {err}",
+                                inst.id,
+                                leg_ref.exchange_id,
+                                sym,
+                                oid
+                            );
+                            deps.exec.bus.log(
+                                "warn",
+                                "策略",
+                                format!(
+                                    "[保护单] 策略 {} 撤销旧保护单失败 ({}/{} {}): {err}，延后下一轮重试",
+                                    inst.display_tag(),
+                                    leg_ref.exchange_id,
+                                    sym,
+                                    oid
+                                ),
+                            );
+                        }
+                    }
+                }
+                if !all_cancels_settled {
+                    continue;
+                }
+                let sl_intent = PlaceIntent {
+                    account_id: leg_ref.account_id.clone(),
+                    symbol: sym.to_string(),
+                    side: targets.close_side.to_string(),
+                    order_type: "market".to_string(),
+                    quantity: targets.quantity,
+                    price: targets.sl_trigger_px,
+                    reduce_only: true,
+                    trigger_px: Some(targets.sl_trigger_px),
+                    tpsl: Some("sl".to_string()),
+                    is_market: Some(true),
+                    trigger_is_market: Some(true),
+                    origin: origin.clone(),
+                    client_order_id: None,
+                    trigger_slippage_bps: Some(PROTECT_TRIGGER_SLIPPAGE_BPS as i64),
+                };
+                let tp_intent = PlaceIntent {
+                    account_id: leg_ref.account_id.clone(),
+                    symbol: sym.to_string(),
+                    side: targets.close_side.to_string(),
+                    order_type: "market".to_string(),
+                    quantity: targets.quantity,
+                    price: targets.tp_trigger_px,
+                    reduce_only: true,
+                    trigger_px: Some(targets.tp_trigger_px),
+                    tpsl: Some("tp".to_string()),
+                    is_market: Some(true),
+                    trigger_is_market: Some(true),
+                    origin: origin.clone(),
+                    client_order_id: None,
+                    trigger_slippage_bps: Some(PROTECT_TRIGGER_SLIPPAGE_BPS as i64),
+                };
+                if let Err(err) =
+                    execution::place_position_tpsl_pair(&deps.exec, sl_intent, tp_intent).await
+                {
+                    let msg = format!(
+                        "[保护单缺失] 策略 {} 撤销旧保护单后下达原子止盈止损失败 ({}/{}): {err}，当前持仓暂未受保护",
+                        inst.display_tag(),
+                        leg_ref.exchange_id,
+                        sym
+                    );
+                    tracing::error!(
+                        "[rotation] sync_protect_orders atomic tpsl pair failed (UNPROTECTED) for {} ({}/{}): {err}",
+                        inst.id,
+                        leg_ref.exchange_id,
+                        sym
+                    );
+                    deps.exec.bus.log("error", "策略", msg.clone());
+                    state.last_reason = Some(msg.clone());
+                    persist_and_cache(deps, cache, inst, state, now_ms()).await;
+                    update_stats_note(deps, &inst.id, &msg, now_ms());
+                    let mut stats = lock_recover(&deps.stats);
+                    let entry = stats.entry(inst.id.clone()).or_default();
+                    entry.last_error = Some(msg);
+                }
+            }
+            ProtectAction::SyncIndividual {
+                cancel_order_ids,
+                place_sl,
+                place_tp,
+                close_side,
+                quantity,
+            } => {
+                // Place replacement triggers BEFORE canceling stale triggers so the position
+                // is never left naked if replacement placement fails.
+                let mut sl_ok = place_sl.is_none();
+                let mut tp_ok = place_tp.is_none();
+                for (tpsl, maybe_px) in [("sl", place_sl), ("tp", place_tp)] {
+                    if let Some(trig) = maybe_px {
+                        match execution::place_order(
+                            &deps.exec,
+                            PlaceIntent {
+                                account_id: leg_ref.account_id.clone(),
+                                symbol: sym.to_string(),
+                                side: close_side.to_string(),
+                                order_type: "market".to_string(),
+                                quantity,
+                                price: trig,
+                                reduce_only: true,
+                                trigger_px: Some(trig),
+                                tpsl: Some(tpsl.to_string()),
+                                is_market: Some(true),
+                                trigger_is_market: Some(true),
+                                origin: origin.clone(),
+                                client_order_id: None,
+                                trigger_slippage_bps: Some(PROTECT_TRIGGER_SLIPPAGE_BPS as i64),
+                            },
+                        )
+                        .await
+                        {
+                            Ok(info) => {
+                                if is_confirmed_live_protect_order(info.status) {
+                                    if tpsl == "sl" {
+                                        sl_ok = true;
+                                    } else {
+                                        tp_ok = true;
+                                    }
+                                } else {
+                                    tracing::warn!(
+                                        "[rotation] sync_protect_orders place {tpsl} not confirmed live for {} ({}/{}): status={:?}",
+                                        inst.id,
+                                        leg_ref.exchange_id,
+                                        sym,
+                                        info.status
+                                    );
+                                    deps.exec.bus.log(
+                                        "warn",
+                                        "策略",
+                                        format!(
+                                            "[保护单] 策略 {} 下达 {tpsl} 保护单未确认存活 ({}/{}): status={:?}，保留旧保护单",
+                                            inst.display_tag(),
+                                            leg_ref.exchange_id,
+                                            sym,
+                                            info.status
+                                        ),
+                                    );
+                                }
+                            }
+                            Err(err) => {
+                                tracing::warn!(
+                                    "[rotation] sync_protect_orders place {tpsl} failed for {} ({}/{}): {err}",
+                                    inst.id,
+                                    leg_ref.exchange_id,
+                                    sym
+                                );
+                                deps.exec.bus.log(
+                                    "warn",
+                                    "策略",
+                                    format!(
+                                        "[保护单] 策略 {} 下达 {tpsl} 保护单失败 ({}/{}): {err}",
+                                        inst.display_tag(),
+                                        leg_ref.exchange_id,
+                                        sym
+                                    ),
+                                );
+                            }
+                        }
+                    }
+                }
+                for oid in cancel_order_ids {
+                    if oid.is_empty() {
+                        continue;
+                    }
+                    let leg_tpsl = existing
+                        .iter()
+                        .find(|o| o.order_id == oid)
+                        .map(|o| o.tpsl.as_str());
+                    let allow_cancel = match leg_tpsl {
+                        Some("sl") => sl_ok,
+                        Some("tp") => tp_ok,
+                        _ => sl_ok && tp_ok,
+                    };
+                    if !allow_cancel {
+                        continue;
+                    }
+                    if let Err(err) =
+                        execution::cancel_order(&deps.exec, &leg_ref.account_id, &oid, sym).await
+                    {
+                        tracing::warn!(
+                            "[rotation] sync_protect_orders cancel failed for {} ({}/{} {}): {err}",
+                            inst.id,
+                            leg_ref.exchange_id,
+                            sym,
+                            oid
+                        );
+                        deps.exec.bus.log(
+                            "warn",
+                            "策略",
+                            format!(
+                                "[保护单] 策略 {} 撤销旧保护单失败 ({}/{} {}): {err}",
+                                inst.display_tag(),
+                                leg_ref.exchange_id,
+                                sym,
+                                oid
+                            ),
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+async fn persist_state_if_dirty(
+    db: &Arc<crate::data_engine::DataEngine>,
+    cache: &RotationRuntimeCache,
+    strategy_id: &str,
+    record_only: bool,
+    state: &RotationState,
+    ts: i64,
+) -> bool {
+    lock_recover(&cache.states).insert(strategy_id.to_string(), state.clone());
+    let unchanged = {
+        let persisted = lock_recover(&cache.last_persisted);
+        persisted
+            .get(strategy_id)
+            .is_some_and(|(prev_state, prev_dry_run)| {
+                prev_state == state && *prev_dry_run == record_only
+            })
+    };
+    if unchanged {
+        return false;
+    }
+    let db_cloned = Arc::clone(db);
+    let id_owned = strategy_id.to_string();
+    let state_owned = state.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        save_rotation_state(&db_cloned, &id_owned, &state_owned, record_only, ts)
+    })
+    .await;
+    match res {
+        Ok(Ok(())) => {
+            lock_recover(&cache.last_persisted)
+                .insert(strategy_id.to_string(), (state.clone(), record_only));
+            true
+        }
+        Ok(Err(err)) => {
+            tracing::warn!("[rotation] persist state failed for {strategy_id}: {err}");
+            false
+        }
+        Err(err) => {
+            tracing::warn!("[rotation] persist task join error for {strategy_id}: {err}");
+            false
+        }
+    }
+}
+
+async fn persist_and_cache(
+    deps: &RunnerDeps,
+    cache: &RotationRuntimeCache,
+    inst: &StrategyInstance,
+    state: &RotationState,
+    ts: i64,
+) {
+    let _ = persist_state_if_dirty(&deps.db, cache, &inst.id, inst.record_only, state, ts).await;
+    update_stats_phase(deps, &inst.id, state, ts);
+}
+
+fn update_stats_phase(deps: &RunnerDeps, id: &str, state: &RotationState, ts: i64) {
+    let mut map = lock_recover(&deps.stats);
+    let st = map.entry(id.to_string()).or_default();
+    st.last_eval_ms = Some(ts);
+    st.status_phase = Some(canonical_status_phase(state.phase).to_string());
+    if let Some(r) = &state.last_reason {
+        st.status_note = Some(r.clone());
+    }
+    if matches!(state.phase, RotationPhase::Idle | RotationPhase::Cooldown) {
+        st.rotation_live = None;
+    } else if let Some(ref mut live) = st.rotation_live {
+        live.phase = canonical_status_phase(state.phase).to_string();
+        live.accrued_funding_usd = state.accrued_funding_usd;
+        live.opened_at_ms = state.opened_at_ms;
+    }
+}
+
+fn update_stats_rotation_live(
+    deps: &RunnerDeps,
+    id: &str,
+    live: crate::strategy::RotationLiveSummary,
+) {
+    let mut map = lock_recover(&deps.stats);
+    let st = map.entry(id.to_string()).or_default();
+    st.rotation_live = Some(live);
+}
+
+/// Require both legs' live WS orderbooks to be fresh and evaluated (`depth_cost_bps.is_some()`)
+/// before transitioning from `Idle` into `StartOpen` -> `execute_two_leg_with_cancel`.
+fn idle_wanted_stream_keys(
+    rows: &[crate::strategy::rotation::signal::RotationSignalRow],
+    ex_a: &str,
+    ex_b: &str,
+) -> Vec<(String, String)> {
+    let mut seen = std::collections::HashSet::with_capacity(rows.len() * 2);
+    let mut wanted_keys = Vec::with_capacity(rows.len() * 2);
+    for row in rows {
+        let ka = (ex_a.to_string(), row.leg_a_symbol.clone());
+        if seen.insert(ka.clone()) {
+            wanted_keys.push(ka);
+        }
+        let kb = (ex_b.to_string(), row.leg_b_symbol.clone());
+        if seen.insert(kb.clone()) {
+            wanted_keys.push(kb);
+        }
+    }
+    wanted_keys
+}
+
+struct BasisPersistCtx<'a> {
+    strategy_id: &'a str,
+    ring_key: &'a str,
+    pair_key: &'a str,
+    window_hours: f64,
+    ts_ms: i64,
+    basis_bps: f64,
+}
+
+async fn hydrate_and_record_basis(
+    deps: &RunnerDeps,
+    cache: &RotationRuntimeCache,
+    ctx: &BasisPersistCtx<'_>,
+) {
+    let missing = !lock_recover(&cache.rings).contains_key(ctx.ring_key);
+    if missing {
+        let db = Arc::clone(&deps.db);
+        let pair_key = ctx.pair_key.to_string();
+        let lookback_ms = (ctx.window_hours.clamp(0.5, 48.0) * 3_600_000.0) as i64;
+        let since_ms = ctx.ts_ms.saturating_sub(lookback_ms);
+        let hist = tokio::task::spawn_blocking(move || {
+            load_rotation_basis_history(&db, &pair_key, since_ms)
+        })
+        .await
+        .unwrap_or_default();
+        let mut rings = lock_recover(&cache.rings);
+        let ring = rings.entry(ctx.ring_key.to_string()).or_insert_with(|| {
+            let mut r = BasisMidlineRing::new(ctx.window_hours);
+            r.hydrate(&hist);
+            r
+        });
+        ring.push(ctx.ts_ms, ctx.basis_bps);
+    } else {
+        let mut rings = lock_recover(&cache.rings);
+        if let Some(ring) = rings.get_mut(ctx.ring_key) {
+            ring.push(ctx.ts_ms, ctx.basis_bps);
+        }
+    }
+    let minute_bucket = ctx.ts_ms.div_euclid(60_000);
+    let persist_key = format!("{}:{}", ctx.strategy_id, ctx.pair_key);
+    let should_persist = {
+        let mut last = lock_recover(&cache.last_basis_persist_min);
+        if last.get(&persist_key).copied() != Some(minute_bucket) {
+            last.insert(persist_key, minute_bucket);
+            true
+        } else {
+            false
+        }
+    };
+    if should_persist && ctx.basis_bps.is_finite() {
+        let db = Arc::clone(&deps.db);
+        let pair_key = ctx.pair_key.to_string();
+        let ts_ms = ctx.ts_ms;
+        let basis_bps = ctx.basis_bps;
+        let _ = tokio::task::spawn_blocking(move || {
+            let _ = record_rotation_basis_minute(&db, &pair_key, ts_ms, basis_bps);
+        })
+        .await;
+    }
+}
+
+fn is_suspected_adl_or_external_reduction(
+    exec: &crate::execution::ExecDeps,
+    inst_id: &str,
+    state: &RotationState,
+    legs: &ObservedLegs,
+    step_a: f64,
+    step_b: f64,
+    now: i64,
+) -> bool {
+    !legs.both_flat(step_a, step_b)
+        && !legs.is_hedged(step_a, step_b)
+        && state.target_qty.is_some()
+        && state
+            .opened_at_ms
+            .is_some_and(|t| now.saturating_sub(t) >= 15_000)
+        && !has_inflight_order(exec, inst_id)
+        && fresh_unresolved(exec, inst_id, now).is_none()
+}
+
+fn compute_next_settlement_carry_bps(
+    catalog: &crate::market::catalog::MarketCatalog,
+    inst: &StrategyInstance,
+    sym_a: &str,
+    sym_b: &str,
+    state_dir: Option<DirectionChoice>,
+    cur_row: &RotationSignalRow,
+) -> Option<f64> {
+    if !direction_matches(state_dir, &cur_row.direction) {
+        return Some(0.0);
+    }
+    let long_a = state_dir == Some(DirectionChoice::LongAShortB);
+    let a_receives = if long_a {
+        cur_row.rate_a_1h_bps < 0.0
+    } else {
+        cur_row.rate_a_1h_bps > 0.0
+    };
+    let (recv_ex, recv_sym) = if a_receives {
+        (&inst.leg_a.exchange_id, sym_a)
+    } else {
+        (&inst.leg_b.exchange_id, sym_b)
+    };
+    let interval_h = catalog
+        .get_exact(recv_ex, recv_sym)
+        .and_then(|m| m.funding_interval_h)
+        .filter(|h| h.is_finite() && *h > 0.0)
+        .unwrap_or(1.0)
+        .clamp(1.0, 8.0);
+    Some((cur_row.gross_spread_1h_bps * interval_h).max(0.0))
+}
+
+/// Compute conservative settled funding cash for voluntary exit gating:
+/// - Subtracts unpaid accrued liability (`<= 0.0`) on any paying leg whose settlement interval
+///   exceeds 1h (e.g. 8h venues) so a 1h receiving leg cannot mask an unsettled 8h paying leg.
+/// - Before the first settlement window elapses, returns `Some(unpaid_pay_liability)` (`<= 0.0`)
+///   so phantom linear positive accrual never triggers premature TP.
+/// - Once REST reconciliation succeeds (`state.ledger_funding_usd == Some(v)`), uses
+///   `Some(v + unpaid_pay_liability)`.
+/// - If a settlement boundary was crossed and REST reconciliation failed/rate-limited
+///   (`ledger_funding_usd == None`), returns `None` so `HoldingTick` falls back gracefully to
+///   `accrued_funding_usd` instead of permanently blinding voluntary exits.
+struct SettledFundingCtx<'a> {
+    state: &'a RotationState,
+    inst: &'a StrategyInstance,
+    catalog: &'a crate::market::catalog::MarketCatalog,
+    sym_a: &'a str,
+    sym_b: &'a str,
+    cur_row: Option<&'a RotationSignalRow>,
+    notional_usd: f64,
+    ts: i64,
+}
+
+fn compute_effective_settled_funding_usd(ctx: &SettledFundingCtx<'_>) -> Option<f64> {
+    let SettledFundingCtx {
+        state,
+        inst,
+        catalog,
+        sym_a,
+        sym_b,
+        cur_row,
+        notional_usd,
+        ts,
+    } = *ctx;
+    let mut unpaid_pay_liability = 0.0_f64;
+    if let Some(row) = cur_row {
+        if notional_usd.is_finite() && notional_usd > 0.0 {
+            let long_a = state.direction == Some(DirectionChoice::LongAShortB);
+            let interval_a = catalog
+                .get_exact(&inst.leg_a.exchange_id, sym_a)
+                .and_then(|m| m.funding_interval_h)
+                .unwrap_or(1.0);
+            let interval_b = catalog
+                .get_exact(&inst.leg_b.exchange_id, sym_b)
+                .and_then(|m| m.funding_interval_h)
+                .unwrap_or(1.0);
+            // Leg A cashflow sign: Long pays positive rate, Short pays negative rate.
+            let a_cf_1h_bps = if long_a {
+                -row.rate_a_1h_bps
+            } else {
+                row.rate_a_1h_bps
+            };
+            let b_cf_1h_bps = if long_a {
+                row.rate_b_1h_bps
+            } else {
+                -row.rate_b_1h_bps
+            };
+            if interval_a > 1.0 && a_cf_1h_bps < 0.0 {
+                if let Some(since_a) = state.last_settled_ms_a.or(state.opened_at_ms) {
+                    let hours_a = ((ts - since_a).max(0) as f64 / 3_600_000.0).min(interval_a);
+                    unpaid_pay_liability += notional_usd * (a_cf_1h_bps / 10_000.0) * hours_a;
+                }
+            }
+            if interval_b > 1.0 && b_cf_1h_bps < 0.0 {
+                if let Some(since_b) = state.last_settled_ms_b.or(state.opened_at_ms) {
+                    let hours_b = ((ts - since_b).max(0) as f64 / 3_600_000.0).min(interval_b);
+                    unpaid_pay_liability += notional_usd * (b_cf_1h_bps / 10_000.0) * hours_b;
+                }
+            }
+        }
+    }
+    if let Some(ledger) = state.ledger_funding_usd.filter(|v| v.is_finite()) {
+        return Some(ledger + unpaid_pay_liability);
+    }
+    // Once a UTC hour boundary + post-hour delay has elapsed while REST ledger
+    // reconciliation is still absent/unsupported, fall back gracefully to `accrued_funding_usd`
+    // (still subtracting any unsettled >1h paying-leg liability) rather than blinding exits forever.
+    let crossed_settlement = state.opened_at_ms.is_some_and(|opened| {
+        ts.div_euclid(3_600_000) > opened.div_euclid(3_600_000)
+            && ts.rem_euclid(3_600_000) >= FUNDING_RECONCILE_POST_HOUR_DELAY_MS
+    });
+    if crossed_settlement {
+        return if unpaid_pay_liability < 0.0 && state.accrued_funding_usd.is_finite() {
+            Some(state.accrued_funding_usd + unpaid_pay_liability)
+        } else {
+            None
+        };
+    }
+    // Fail-closed before the first settlement boundary: never credit optimistic linear accrual.
+    if state.opened_at_ms.is_some() {
+        return Some(unpaid_pay_liability.min(0.0));
+    }
+    None
+}
+
+async fn reconcile_real_funding_payments_with_sync(
+    sync: &crate::market::sync::SyncManager,
+    inst: &StrategyInstance,
+    state: &mut RotationState,
+    sym_a: &str,
+    sym_b: &str,
+) -> bool {
+    let Some(opened_at) = state.opened_at_ms else {
+        return false;
+    };
+    let (Some(ad_a), Some(ad_b)) = (
+        sync.adapter(&inst.leg_a.account_id),
+        sync.adapter(&inst.leg_b.account_id),
+    ) else {
+        return false;
+    };
+    let (res_a, res_b) = tokio::join!(
+        ad_a.query_funding_payments(&inst.leg_a.account_id, sym_a, opened_at),
+        ad_b.query_funding_payments(&inst.leg_b.account_id, sym_b, opened_at),
+    );
+    let (Ok(pa), Ok(pb)) = (res_a, res_b) else {
+        // Fallback: if both legs expose real exchange-reported `cum_funding_usd` on their live
+        // positions, update `accrued_funding_usd` without claiming a full ledger reconcile.
+        if let (Some(la), Some(lb)) = (
+            sync.get_live(&inst.leg_a.account_id),
+            sync.get_live(&inst.leg_b.account_id),
+        ) {
+            let fa = la
+                .positions
+                .iter()
+                .find(|p| p.symbol.eq_ignore_ascii_case(sym_a))
+                .and_then(|p| p.cum_funding_usd)
+                .filter(|v| v.is_finite());
+            let fb = lb
+                .positions
+                .iter()
+                .find(|p| p.symbol.eq_ignore_ascii_case(sym_b))
+                .and_then(|p| p.cum_funding_usd)
+                .filter(|v| v.is_finite());
+            if let (Some(a), Some(b)) = (fa, fb) {
+                state.accrued_funding_usd = a + b;
+            }
+        }
+        return false;
+    };
+    if pa.is_empty() && pb.is_empty() {
+        return false;
+    }
+    let total: f64 = pa
+        .iter()
+        .chain(pb.iter())
+        .map(|p| p.amount_usd)
+        .filter(|v| v.is_finite())
+        .sum();
+    if total.is_finite() {
+        let now = now_ms();
+        state.ledger_funding_usd = Some(total);
+        state.last_ledger_reconcile_ms = Some(now);
+        if !pa.is_empty() {
+            state.last_settled_ms_a = Some(
+                pa.iter()
+                    .map(|p| p.ts_ms)
+                    .filter(|&t| t > 0)
+                    .max()
+                    .unwrap_or(now),
+            );
+        }
+        if !pb.is_empty() {
+            state.last_settled_ms_b = Some(
+                pb.iter()
+                    .map(|p| p.ts_ms)
+                    .filter(|&t| t > 0)
+                    .max()
+                    .unwrap_or(now),
+            );
+        }
+        state.accrued_funding_usd = total;
+        return true;
+    }
+    false
+}
+
+async fn reconcile_real_funding_payments(
+    deps: &RunnerDeps,
+    inst: &StrategyInstance,
+    state: &mut RotationState,
+    sym_a: &str,
+    sym_b: &str,
+) -> bool {
+    reconcile_real_funding_payments_with_sync(&deps.exec.sync, inst, state, sym_a, sym_b).await
+}
+
+/// Delay after each UTC hour boundary before polling exchange funding ledgers (30s).
+const FUNDING_RECONCILE_POST_HOUR_DELAY_MS: i64 = 30_000;
+
+/// Minimum interval between failed/empty hourly funding reconcile retries (60s).
+const FUNDING_RECONCILE_RETRY_COOLDOWN_MS: i64 = 60_000;
+
+/// Returns `Some(cur_bucket)` when an opened position crossed a UTC hour boundary,
+/// at least 30s elapsed past the boundary, `cur_bucket` has not yet been reconciled,
+/// and at least 60s elapsed since the previous attempt.
+fn should_attempt_hourly_funding_reconcile(
+    opened_at_ms: Option<i64>,
+    now_ms: i64,
+    last_ok_bucket: Option<i64>,
+    last_attempt_ms: Option<i64>,
+) -> Option<i64> {
+    let opened = opened_at_ms?;
+    let cur_bucket = now_ms.div_euclid(3_600_000);
+    if cur_bucket <= opened.div_euclid(3_600_000) {
+        return None;
+    }
+    if now_ms.rem_euclid(3_600_000) < FUNDING_RECONCILE_POST_HOUR_DELAY_MS {
+        return None;
+    }
+    if last_ok_bucket == Some(cur_bucket) {
+        return None;
+    }
+    if last_attempt_ms
+        .is_some_and(|t| now_ms.saturating_sub(t) < FUNDING_RECONCILE_RETRY_COOLDOWN_MS)
+    {
+        return None;
+    }
+    Some(cur_bucket)
+}
+
+/// Resolve the pair's faster funding settlement interval (in hours, clamped to `[1.0, 8.0]`)
+/// from `MarketCatalog`, matching `signal.rs` so 8h venues never have decay amplified 8x.
+fn resolve_pair_funding_interval_hours(
+    catalog: &crate::market::catalog::MarketCatalog,
+    ex_a: &str,
+    sym_a: &str,
+    ex_b: &str,
+    sym_b: &str,
+) -> f64 {
+    [
+        catalog.get_exact(ex_a, sym_a).and_then(|m| m.funding_interval_h),
+        catalog.get_exact(ex_b, sym_b).and_then(|m| m.funding_interval_h),
+    ]
+    .into_iter()
+    .flatten()
+    .filter(|h| h.is_finite() && *h > 0.0)
+    .reduce(f64::min)
+    .unwrap_or(1.0)
+    .clamp(1.0, 8.0)
+}
+
+fn idle_utility_score(row: &RotationSignalRow) -> f64 {
+    let v = if row.volume_score.is_finite() {
+        row.volume_score.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let f = if row.funding_score.is_finite() {
+        row.funding_score.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    crate::strategy::funding::OMEGA_WEIGHT_VOLUME * v
+        + crate::strategy::funding::OMEGA_WEIGHT_FUNDING * f
+}
+
+/// Select up to 5 highest-ranked tradable, non-cooled-down candidates that pass the
+/// 5m `p25` (min 60s continuous span) `FundingSpreadRing` anti-spike gate and lie within 15% of
+/// the top passing candidate's pure 60/40 utility score (never scaling tiered `+1e6` offsets).
+fn select_idle_candidates_for_timing<'a, F>(
+    rows: &'a [RotationSignalRow],
+    state: &RotationState,
+    spread_rings: &mut HashMap<String, FundingSpreadRing>,
+    strategy_id: &str,
+    params: &RotationParams,
+    ts: i64,
+    mut interval_for_row: F,
+) -> Result<Vec<&'a RotationSignalRow>, Option<String>>
+where
+    F: FnMut(&RotationSignalRow) -> f64,
+{
+    const MAX_TIMING_CANDIDATES: usize = 5;
+    const SCORE_TOLERANCE_RATIO: f64 = 0.85;
+
+    let mut first_spike_note: Option<String> = None;
+    let mut passed: Vec<&'a RotationSignalRow> = Vec::with_capacity(MAX_TIMING_CANDIDATES);
+    let mut top_utility: Option<f64> = None;
+
+    for (idx, row) in rows.iter().enumerate() {
+        if !row.tradable || state.is_symbol_cooled_down(&row.symbol, ts) {
+            continue;
+        }
+        let util = idle_utility_score(row);
+        if let Some(best_u) = top_utility {
+            if best_u <= 0.0 || util < best_u * SCORE_TOLERANCE_RATIO {
+                break;
+            }
+        }
+        let skey = format!("{strategy_id}:{}:{}", row.symbol, row.direction);
+        let sring = spread_rings.entry(skey).or_default();
+        if idx >= 10 {
+            sring.push(ts, row.gross_spread_1h_bps);
+        }
+        let interval_h = interval_for_row(row);
+        match check_conservative_spread_gate(sring, row, params, interval_h, ts) {
+            Ok(()) => {
+                if top_utility.is_none() {
+                    top_utility = Some(util);
+                }
+                passed.push(row);
+                if passed.len() >= MAX_TIMING_CANDIDATES || top_utility.unwrap_or(0.0) <= 0.0 {
+                    break;
+                }
+            }
+            Err(note) => {
+                if first_spike_note.is_none() {
+                    first_spike_note = Some(note);
+                }
+            }
+        }
+    }
+    if passed.is_empty() {
+        Err(first_spike_note)
+    } else {
+        Ok(passed)
+    }
+}
+
+/// Select the single highest-ranked passing candidate (thin wrapper used by unit tests).
+#[cfg(test)]
+fn select_best_idle_candidate<'a>(
+    rows: &'a [RotationSignalRow],
+    state: &RotationState,
+    spread_rings: &mut HashMap<String, FundingSpreadRing>,
+    strategy_id: &str,
+    params: &RotationParams,
+    ts: i64,
+) -> Result<&'a RotationSignalRow, Option<String>> {
+    select_idle_candidates_for_timing(rows, state, spread_rings, strategy_id, params, ts, |_| 1.0)
+        .map(|list| list[0])
+}
+
+fn check_conservative_spread_gate(
+    ring: &FundingSpreadRing,
+    best: &RotationSignalRow,
+    params: &RotationParams,
+    interval_hours: f64,
+    now_ms: i64,
+) -> Result<(), String> {
+    if !ring.is_warm_at(now_ms) {
+        return Err(format!(
+            "候选 {} 5m 稳健费率差预热中 ({}/{}s)，等待确认持续性",
+            best.symbol,
+            ring.elapsed_ms() / 1_000,
+            ring.min_span_ms() / 1_000
+        ));
+    }
+    const APR_PER_1H_BPS: f64 = 87.60;
+    let next_spread_1h_bps = best.next_apr_pct.map(|n| n / APR_PER_1H_BPS);
+    let cons_1h_bps = ring.conservative_spread_1h_bps(best.gross_spread_1h_bps, next_spread_1h_bps);
+    let c_eff = if best.effective_cost_bps.is_finite() && best.effective_cost_bps > 0.0 {
+        best.effective_cost_bps
+    } else {
+        best.round_trip_fee_bps + best.depth_cost_bps.unwrap_or(0.0).max(0.0)
+    };
+    let lambda_f = crate::strategy::funding::estimate_funding_decay_lambda(
+        best.gross_spread_1h_bps,
+        next_spread_1h_bps,
+        interval_hours,
+    );
+    let adverse_basis = best.basis_bps.map(|b| (-b).max(0.0)).unwrap_or(0.0);
+    let tail_depth = (best.stress_cost_bps - c_eff).max(0.0);
+    let stress_depth = (best.stress_cost_bps - best.round_trip_fee_bps).max(0.0);
+    let (sigma_basis, sigma_mark_1h_pct) =
+        crate::strategy::funding::estimate_ev_risk_inputs(adverse_basis, tail_depth, stress_depth);
+    let ev = crate::strategy::funding::evaluate_survival_ev(
+        &crate::strategy::funding::SurvivalEvInput {
+            s_1h_bps: cons_1h_bps,
+            c_eff_bps: c_eff,
+            lambda_f,
+            sigma_basis_bps: sigma_basis,
+            kappa_b: 1.0,
+            close_corridor_pct: best.close_corridor_pct.max(0.1),
+            sigma_mark_1h_pct,
+        },
+    );
+    if !ev.feasible || ev.net_apr_pct + 1e-9 < params.min_apr_pct {
+        return Err(format!(
+            "候选 {} 5m 稳健费率差(p25)净年化 {:.1}% < {:.1}%，过滤瞬时尖峰",
+            best.symbol, ev.net_apr_pct, params.min_apr_pct
+        ));
+    }
+    Ok(())
+}
+
+fn check_pre_open_depth(depth_cost_bps: Option<f64>, symbol: &str) -> Result<(), String> {
+    match depth_cost_bps {
+        Some(v) if v.is_finite() => Ok(()),
+        _ => Err(format!("候选 {symbol} 等待双腿实时盘口深度就绪后再开仓")),
+    }
+}
+
+/// Filter live orders for `sync_protect_orders`:
+/// - Exclude terminal orders and `OrderStatus::Unresolved` (never treat unconfirmed orders as live protection).
+/// - When `o.tpsl` is `None` but `o.reduce_only || o.is_position_tpsl` and `o.trigger_px` is present,
+///   infer `"sl"` vs `"tp"` from `is_long` and `trigger_px` vs `mark_px` so Hyperliquid
+///   `"Trigger Market"` orders aren't duplicated on cold restart.
+/// - Fall back to `client_order_id` whenever `order_id` is empty so cancel calls always carry an identifier.
+fn collect_confirmed_protect_orders(
+    orders: Vec<crate::core::types::OrderInfo>,
+    account_id: &str,
+    sym: &str,
+    is_long: bool,
+    mark_px: f64,
+    corridor_lower_px: Option<f64>,
+    corridor_upper_px: Option<f64>,
+) -> Vec<ExistingProtectOrder> {
+    let valid_bounds = corridor_lower_px
+        .zip(corridor_upper_px)
+        .filter(|&(lo, hi)| lo.is_finite() && hi.is_finite() && lo > 0.0 && lo < hi);
+    orders
+        .into_iter()
+        .filter(|o| {
+            o.account_id == account_id
+                && o.symbol.eq_ignore_ascii_case(sym)
+                && !o.status.is_terminal()
+                && o.status != crate::core::types::OrderStatus::Unresolved
+                && (o.tpsl.is_some()
+                    || ((o.reduce_only || o.is_position_tpsl) && o.trigger_px.is_some()))
+        })
+        .filter_map(|o| {
+            let trig = o.trigger_px?;
+            let tpsl = match o.tpsl {
+                Some(t) => t,
+                None if (o.reduce_only || o.is_position_tpsl) && trig.is_finite() && trig > 0.0 => {
+                    if let Some((lo, hi)) = valid_bounds {
+                        let is_near_lower = (trig - lo).abs() <= (hi - trig).abs();
+                        if is_long == is_near_lower {
+                            "sl".to_string()
+                        } else {
+                            "tp".to_string()
+                        }
+                    } else if mark_px.is_finite() && mark_px > 0.0 && (trig - mark_px).abs() > 0.0 {
+                        if (is_long && trig < mark_px) || (!is_long && trig > mark_px) {
+                            "sl".to_string()
+                        } else {
+                            "tp".to_string()
+                        }
+                    } else {
+                        return None;
+                    }
+                }
+                None => return None,
+            };
+            let cancel_id = if o.order_id.is_empty() {
+                o.client_order_id
+            } else {
+                o.order_id
+            };
+            Some(ExistingProtectOrder {
+                order_id: cancel_id,
+                tpsl,
+                trigger_px: trig,
+                quantity: o.quantity,
+                is_position_tpsl: o.is_position_tpsl,
+            })
+        })
+        .collect()
+}
+
+/// Validate that BOTH legs have connected, non-degraded live account snapshots with `ts > 0`.
+fn check_pre_open_live_health(
+    live_a: Option<&crate::core::types::AccountLive>,
+    live_b: Option<&crate::core::types::AccountLive>,
+) -> Result<(), String> {
+    let check_leg =
+        |label: &str, live: Option<&crate::core::types::AccountLive>| -> Result<(), String> {
+            match live {
+                Some(a) if a.status == "connected" && !a.degraded && a.ts > 0 => Ok(()),
+                Some(a) => Err(format!(
+                    "{label} 账户状态未就绪 (status={}, degraded={}, ts={})，保持扫描",
+                    a.status, a.degraded, a.ts
+                )),
+                None => Err(format!("{label} 账户实时状态缺失，等待同步后再开仓")),
+            }
+        };
+    check_leg("A 腿", live_a)?;
+    check_leg("B 腿", live_b)?;
+    Ok(())
+}
+
+/// Minimum free-margin safety multiplier (`1.05x`) required on BOTH legs before opening.
+const PRE_OPEN_MARGIN_BUFFER: f64 = 1.05;
+
+/// Validate that BOTH legs report a finite `available_usd >= margin_per_leg_usd * 1.05`.
+/// Fails closed with a clear status note when either leg's available balance is unknown or insufficient.
+fn check_pre_open_margin(
+    avail_a: Option<f64>,
+    avail_b: Option<f64>,
+    margin_per_leg_usd: f64,
+) -> Result<(), String> {
+    let required = margin_per_leg_usd * PRE_OPEN_MARGIN_BUFFER;
+    if !required.is_finite() || required <= 0.0 {
+        return Err("单腿保证金配置无效，暂不开仓".to_string());
+    }
+    let check_leg = |label: &str, avail: Option<f64>| -> Result<(), String> {
+        match avail {
+            Some(v) if v.is_finite() && v >= required => Ok(()),
+            Some(v) if v.is_finite() => Err(format!(
+                "{label} 可用保证金不足 ({v:.2} < {required:.2} USD)，保持扫描"
+            )),
+            _ => Err(format!("{label} 可用保证金尚未就绪，等待余额同步后再开仓")),
+        }
+    };
+    check_leg("A 腿", avail_a)?;
+    check_leg("B 腿", avail_b)?;
+    Ok(())
+}
+
+/// True when a non-urgent `Closing` wait must immediately escalate to urgent close
+/// because the live mark price has breached the soft close corridor.
+fn should_escalate_closing_to_urgent(
+    urgent: bool,
+    mark_px: f64,
+    corridor: Option<&crate::strategy::rotation::corridor::CorridorPlan>,
+) -> bool {
+    !urgent && corridor.is_some_and(|plan| is_close_corridor_breached(mark_px, plan))
+}
+
+/// Resolve distinct per-leg mark prices (`live position mark_price` -> `catalog` -> `fallback_px`).
+fn resolve_leg_mark_prices(
+    deps: &RunnerDeps,
+    inst: &StrategyInstance,
+    sym_a: &str,
+    sym_b: &str,
+    fallback_px: f64,
+) -> (f64, f64) {
+    let find_mark = |acc_id: &str, ex_id: &str, sym: &str| -> f64 {
+        deps.exec
+            .sync
+            .get_live(acc_id)
+            .and_then(|a| {
+                a.positions
+                    .iter()
+                    .find(|p| p.symbol.eq_ignore_ascii_case(sym))
+                    .map(|p| p.mark_price)
+            })
+            .filter(|p| p.is_finite() && *p > 0.0)
+            .or_else(|| {
+                deps.exec
+                    .catalog
+                    .get_quote_px(ex_id, sym)
+                    .filter(|p| p.is_finite() && *p > 0.0)
+            })
+            .unwrap_or(fallback_px)
+    };
+    (
+        find_mark(&inst.leg_a.account_id, &inst.leg_a.exchange_id, sym_a),
+        find_mark(&inst.leg_b.account_id, &inst.leg_b.exchange_id, sym_b),
+    )
+}
+
+/// Best-effort cancel open orders (and optionally protective TP/SL orders) on both legs.
+async fn cancel_both_legs_open_orders(
+    deps: &RunnerDeps,
+    inst: &StrategyInstance,
+    sym_a: &str,
+    sym_b: &str,
+    include_protect: bool,
+) {
+    let _ = tokio::join!(
+        execution::cancel_open_orders_for_leg_with_protect(
+            &deps.exec,
+            &inst.leg_a.account_id,
+            sym_a,
+            include_protect,
+        ),
+        execution::cancel_open_orders_for_leg_with_protect(
+            &deps.exec,
+            &inst.leg_b.account_id,
+            sym_b,
+            include_protect,
+        ),
+    );
+}
+
+/// Persist a completed rotation cycle to BOTH `rotation_cycles` and `strategy_records`
+/// (with `strategy_kind = "rotation"` and net PnL including `accrued_funding_usd`) so
+/// completed automatic cycles appear in UI 「策略记录」.
+fn record_completed_rotation_cycle(
+    db: &crate::data_engine::DataEngine,
+    inst: &StrategyInstance,
+    input: &CompletedCycleInput<'_>,
+) {
+    let CompletedCycleInput {
+        symbol,
+        direction,
+        reason,
+        urgent,
+        opened_at_ms,
+        notional_usd,
+        fee_usd,
+        realized_price_pnl_usd,
+        accrued_funding_usd,
+        now_ms,
+    } = *input;
+    let plan = direction.map(|d| d.label_cn()).unwrap_or("-");
+    let safe_notional = if notional_usd.is_finite() && notional_usd > 0.0 {
+        notional_usd
+    } else {
+        0.0
+    };
+    let safe_fee = if fee_usd.is_finite() { fee_usd } else { 0.0 };
+    let safe_price_pnl = if realized_price_pnl_usd.is_finite() {
+        realized_price_pnl_usd
+    } else {
+        0.0
+    };
+    let safe_funding = if accrued_funding_usd.is_finite() {
+        accrued_funding_usd
+    } else {
+        0.0
+    };
+    let net_pnl_usd = safe_price_pnl + safe_funding - safe_fee;
+    let return_pct = if safe_notional > 0.0 {
+        net_pnl_usd / safe_notional * 100.0
+    } else {
+        0.0
+    };
+    let detail_json = serde_json::json!({
+        "notionalUsd": safe_notional,
+        "feeUsd": safe_fee,
+        "pricePnlUsd": safe_price_pnl,
+        "accruedFundingUsd": safe_funding,
+        "netPnlUsd": net_pnl_usd,
+        "returnPct": return_pct,
+    })
+    .to_string();
+
+    let _ = record_rotation_cycle(
+        db,
+        &RotationCycleInput {
+            strategy_id: &inst.id,
+            symbol,
+            plan,
+            reason,
+            urgent,
+            dry_run: inst.record_only,
+            detail_json: Some(&detail_json),
+            now_ms,
+        },
+    );
+
+    if !inst.record_only {
+        let rec = crate::data_engine::StrategyRecord {
+            id: uuid::Uuid::new_v4().to_string(),
+            strategy_id: inst.id.clone(),
+            strategy_kind: "rotation".to_string(),
+            symbol: symbol.to_string(),
+            exchange_a: inst.leg_a.exchange_id.clone(),
+            exchange_b: inst.leg_b.exchange_id.clone(),
+            opened_at: opened_at_ms.unwrap_or(inst.created_at).min(now_ms),
+            closed_at: now_ms,
+            notional_usd: safe_notional,
+            fee_usd: safe_fee,
+            net_pnl_usd,
+            return_pct,
+            close_reason: reason.to_string(),
+        };
+        if let Err(e) = db.save_strategy_record(&rec) {
+            tracing::warn!(
+                "[rotation] failed to save strategy_record for {}: {e}",
+                inst.id
+            );
+        }
+    }
+}
+
+/// Minimum filled fraction of `close_qty` required to consider a close complete
+/// without keeping `RotationPhase::Closing` for the next tick.
+const CLOSE_COMPLETE_FILL_RATIO: f64 = 0.98;
+
+#[derive(Debug, PartialEq)]
+enum OpeningRecoveryDecision {
+    Wait,
+    OpenCompleted { anchor_px: f64, filled_qty: f64 },
+    OpenAborted,
+    ImbalanceDetected,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum ZeroCloseQtyDecision {
+    CompleteClose,
+    ImbalanceDetected,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum PreCloseLegsDecision {
+    ProceedTwoLegClose,
+    CompleteClose,
+    ImbalanceDetected,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum CloseHedgedDecision {
+    CompleteClose,
+    ContinueClosing,
+    ImbalanceDetected,
+}
+
+/// Decide how `RotationPhase::Opening` crash-recovery should proceed after gating on
+/// startup grace window and authoritative REST positions.
+fn decide_opening_recovery(
+    in_grace: bool,
+    auth_legs: Option<ObservedLegs>,
+    step_a: f64,
+    step_b: f64,
+) -> OpeningRecoveryDecision {
+    if in_grace {
+        return OpeningRecoveryDecision::Wait;
+    }
+    let Some(legs) = auth_legs else {
+        return OpeningRecoveryDecision::Wait;
+    };
+    if legs.is_hedged(step_a, step_b) {
+        OpeningRecoveryDecision::OpenCompleted {
+            anchor_px: legs.mark_px,
+            filled_qty: legs.qty_a.abs().min(legs.qty_b.abs()),
+        }
+    } else if legs.both_flat(step_a, step_b) {
+        OpeningRecoveryDecision::OpenAborted
+    } else {
+        OpeningRecoveryDecision::ImbalanceDetected
+    }
+}
+
+/// True when both legs are flat relative to their respective venue step sizes.
+fn legs_both_flat(legs: ObservedLegs, step_a: f64, step_b: f64) -> bool {
+    legs.both_flat(step_a, step_b)
+}
+
+/// Decide how `run_close` should proceed when `close_qty <= 0.0`.
+fn decide_zero_close_qty(legs: ObservedLegs, step_a: f64, step_b: f64) -> ZeroCloseQtyDecision {
+    if legs_both_flat(legs, step_a, step_b) {
+        ZeroCloseQtyDecision::CompleteClose
+    } else {
+        ZeroCloseQtyDecision::ImbalanceDetected
+    }
+}
+
+/// Decide how `run_close` should proceed after authoritative REST confirmation when
+/// `close_qty <= 0.0` or `!legs.is_hedged(step_a, step_b)`.
+fn decide_pre_close_legs(legs: ObservedLegs, step_a: f64, step_b: f64) -> PreCloseLegsDecision {
+    let close_qty = legs.qty_a.abs().min(legs.qty_b.abs());
+    if close_qty <= 0.0 {
+        return match decide_zero_close_qty(legs, step_a, step_b) {
+            ZeroCloseQtyDecision::CompleteClose => PreCloseLegsDecision::CompleteClose,
+            ZeroCloseQtyDecision::ImbalanceDetected => PreCloseLegsDecision::ImbalanceDetected,
+        };
+    }
+    if legs.both_flat(step_a, step_b) {
+        PreCloseLegsDecision::CompleteClose
+    } else if !legs.is_hedged(step_a, step_b) {
+        PreCloseLegsDecision::ImbalanceDetected
+    } else {
+        PreCloseLegsDecision::ProceedTwoLegClose
+    }
+}
+
+/// Decide whether a hedged close fill completed the close, must keep `Closing`,
+/// or left residual single-leg exposure that must route to `Reconciling`.
+fn decide_close_hedged(
+    post_legs: ObservedLegs,
+    step_a: f64,
+    step_b: f64,
+    post_legs_both_flat: bool,
+) -> CloseHedgedDecision {
+    if post_legs_both_flat {
+        return CloseHedgedDecision::CompleteClose;
+    }
+    if post_legs.both_flat(step_a, step_b) {
+        return CloseHedgedDecision::ContinueClosing;
+    }
+    let residual_asymmetry = (post_legs.qty_a.abs() - post_legs.qty_b.abs()).abs();
+    let step_tol = step_a.max(step_b).max(1e-9);
+    if residual_asymmetry > step_tol || !post_legs.is_hedged(step_a, step_b) {
+        CloseHedgedDecision::ImbalanceDetected
+    } else {
+        CloseHedgedDecision::ContinueClosing
+    }
+}
+
+fn update_stats_note(deps: &RunnerDeps, id: &str, note: &str, ts: i64) {
+    let mut map = lock_recover(&deps.stats);
+    let st = map.entry(id.to_string()).or_default();
+    st.last_eval_ms = Some(ts);
+    st.status_note = Some(note.to_string());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn closing_state() -> RotationState {
+        RotationState {
+            phase: RotationPhase::Closing,
+            active_symbol: Some("BTC".into()),
+            leg_a_symbol: Some("BTC".into()),
+            leg_b_symbol: Some("BTC-USD".into()),
+            close_urgent: false,
+            direction: Some(DirectionChoice::LongAShortB),
+            anchor_px: Some(100_000.0),
+            safe_leverage: Some(5.0),
+            target_qty: Some(1.0),
+            opened_at_ms: Some(1_000),
+            wait_started_ms: Some(2_000),
+            resume_at_ms: None,
+            last_reason: Some("closing".into()),
+            cycle_count: 0,
+            accrued_funding_usd: 0.0,
+            ledger_funding_usd: None,
+            last_ledger_reconcile_ms: None,
+            last_settled_ms_a: None,
+            last_settled_ms_b: None,
+            mild_neg_since_ms: None,
+            entry_fee_usd: None,
+            last_funding_bucket: None,
+            last_funding_ts_ms: None,
+            closed_tranche_notional_usd: 0.0,
+            closed_tranche_fee_usd: 0.0,
+            closed_tranche_pnl_usd: 0.0,
+            close_reason: None,
+            symbol_cooldowns: std::collections::HashMap::new(),
+        }
+    }
+
+    #[test]
+    fn zero_close_qty_with_one_open_leg_triggers_imbalance_and_preserves_active_symbol() {
+        let legs = ObservedLegs {
+            qty_a: 1.0,
+            qty_b: 0.0,
+            ..Default::default()
+        };
+        assert_eq!(
+            decide_zero_close_qty(legs, 0.001, 0.001),
+            ZeroCloseQtyDecision::ImbalanceDetected
+        );
+
+        let params = RotationParams::default();
+        let st = closing_state();
+        let (next, _) = step(
+            &st,
+            RotationEvent::ImbalanceDetected {
+                now_ms: 3_000,
+                reason: "orphan leg".into(),
+            },
+            &params,
+        );
+        assert_eq!(next.phase, RotationPhase::Reconciling);
+        assert_eq!(next.active_symbol.as_deref(), Some("BTC"));
+    }
+
+    #[test]
+    fn partial_close_fill_does_not_complete_close() {
+        let hedged_remaining = ObservedLegs {
+            qty_a: 5.0,
+            qty_b: -5.0,
+            ..Default::default()
+        };
+        assert_eq!(
+            decide_close_hedged(hedged_remaining, 0.001, 0.001, false),
+            CloseHedgedDecision::ContinueClosing
+        );
+        let flat = ObservedLegs {
+            qty_a: 0.0,
+            qty_b: 0.0,
+            ..Default::default()
+        };
+        // Local flat without authoritative confirmation must not complete close or falsely alarm.
+        assert_eq!(
+            decide_close_hedged(flat, 0.001, 0.001, false),
+            CloseHedgedDecision::ContinueClosing
+        );
+        assert_eq!(
+            decide_close_hedged(flat, 0.001, 0.001, true),
+            CloseHedgedDecision::CompleteClose
+        );
+    }
+
+    #[test]
+    fn opening_crash_recovery_skips_when_in_grace_or_rest_unavailable() {
+        let flat = ObservedLegs {
+            qty_a: 0.0,
+            qty_b: 0.0,
+            mark_px: 100_000.0,
+            ..Default::default()
+        };
+        let hedged = ObservedLegs {
+            qty_a: 1.0,
+            qty_b: -1.0,
+            mark_px: 100_000.0,
+            ..Default::default()
+        };
+        let orphan = ObservedLegs {
+            qty_a: 1.0,
+            qty_b: 0.0,
+            mark_px: 100_000.0,
+            ..Default::default()
+        };
+
+        // Grace window active: never declare flat, hedged, or imbalanced.
+        assert_eq!(
+            decide_opening_recovery(true, Some(flat), 0.001, 0.001),
+            OpeningRecoveryDecision::Wait
+        );
+        assert_eq!(
+            decide_opening_recovery(true, Some(orphan), 0.001, 0.001),
+            OpeningRecoveryDecision::Wait
+        );
+
+        // Authoritative REST returned None: fail closed and wait.
+        assert_eq!(
+            decide_opening_recovery(false, None, 0.001, 0.001),
+            OpeningRecoveryDecision::Wait
+        );
+
+        // Authoritative REST confirmed states.
+        assert_eq!(
+            decide_opening_recovery(false, Some(hedged), 0.001, 0.001),
+            OpeningRecoveryDecision::OpenCompleted {
+                anchor_px: 100_000.0,
+                filled_qty: 1.0,
+            }
+        );
+        assert_eq!(
+            decide_opening_recovery(false, Some(flat), 0.001, 0.001),
+            OpeningRecoveryDecision::OpenAborted
+        );
+        assert_eq!(
+            decide_opening_recovery(false, Some(orphan), 0.001, 0.001),
+            OpeningRecoveryDecision::ImbalanceDetected
+        );
+    }
+
+    #[test]
+    fn asymmetric_legs_in_close_route_to_imbalance_and_never_complete_close() {
+        let asymmetric = ObservedLegs {
+            qty_a: 10.0,
+            qty_b: -1.0,
+            mark_px: 100.0,
+            ..Default::default()
+        };
+        assert_eq!(
+            decide_pre_close_legs(asymmetric, 0.001, 0.001),
+            PreCloseLegsDecision::ImbalanceDetected
+        );
+        assert_eq!(
+            decide_close_hedged(asymmetric, 0.001, 0.001, false),
+            CloseHedgedDecision::ImbalanceDetected
+        );
+
+        // After closing min(|10|, |-1|) = 1.0, 9.0 residual on leg A must also route to Reconciling.
+        let residual_orphan = ObservedLegs {
+            qty_a: 9.0,
+            qty_b: 0.0,
+            mark_px: 100.0,
+            ..Default::default()
+        };
+        assert_eq!(
+            decide_close_hedged(residual_orphan, 0.001, 0.001, false),
+            CloseHedgedDecision::ImbalanceDetected
+        );
+
+        // Symmetric hedged legs proceed normally to two-leg close.
+        let hedged = ObservedLegs {
+            qty_a: 10.0,
+            qty_b: -10.0,
+            mark_px: 100.0,
+            ..Default::default()
+        };
+        assert_eq!(
+            decide_pre_close_legs(hedged, 0.001, 0.001),
+            PreCloseLegsDecision::ProceedTwoLegClose
+        );
+
+        // Verify state machine preserves active_symbol when routing to Reconciling.
+        let params = RotationParams::default();
+        let st = closing_state();
+        let (next, _) = step(
+            &st,
+            RotationEvent::ImbalanceDetected {
+                now_ms: 4_000,
+                reason: "asymmetric close".into(),
+            },
+            &params,
+        );
+        assert_eq!(next.phase, RotationPhase::Reconciling);
+        assert_eq!(next.active_symbol.as_deref(), Some("BTC"));
+    }
+
+    #[test]
+    fn zero_close_qty_when_both_flat_completes_close_cleanly() {
+        let legs = ObservedLegs {
+            qty_a: 0.0,
+            qty_b: 0.0,
+            ..Default::default()
+        };
+        assert_eq!(
+            decide_zero_close_qty(legs, 0.001, 0.001),
+            ZeroCloseQtyDecision::CompleteClose
+        );
+
+        // Sub-step dust on each leg is treated as flat using per-leg step sizes.
+        let dust = ObservedLegs {
+            qty_a: 0.0005,
+            qty_b: -0.005,
+            ..Default::default()
+        };
+        assert_eq!(
+            decide_zero_close_qty(dust, 0.001, 0.01),
+            ZeroCloseQtyDecision::CompleteClose
+        );
+
+        let params = RotationParams::default();
+        let st = closing_state();
+        let (next, _) = step(
+            &st,
+            RotationEvent::CloseCompleted {
+                now_ms: 3_000,
+                reason: "done".into(),
+            },
+            &params,
+        );
+        assert_eq!(next.phase, RotationPhase::Cooldown);
+        assert_eq!(next.active_symbol, None);
+    }
+
+    #[tokio::test]
+    async fn persist_state_if_dirty_skips_unchanged_and_persists_changes_async() {
+        let root =
+            std::env::temp_dir().join(format!("deun_rot_exec_dirty_test_{}", uuid::Uuid::new_v4()));
+        let data_dir = root.join("data");
+        let paths = crate::portable::PortablePaths {
+            db_path: data_dir.join("deun.db"),
+            log_dir: data_dir.join("logs"),
+            vault_key_path: data_dir.join("vault.key"),
+            vault_enc_path: data_dir.join("vault.enc"),
+            root: root.clone(),
+            data_dir,
+        };
+        let db = Arc::new(crate::data_engine::DataEngine::open(paths).unwrap());
+        let cache = RotationRuntimeCache::new();
+        let mut st = closing_state();
+
+        let read_updated_at = |engine: &crate::data_engine::DataEngine, id: &str| -> i64 {
+            engine
+                .transaction(|conn| {
+                    conn.query_row(
+                        "SELECT updated_at_ms FROM rotation_state WHERE strategy_id = ?1",
+                        rusqlite::params![id],
+                        |r| r.get::<_, i64>(0),
+                    )
+                    .map_err(|e| e.to_string())
+                })
+                .unwrap()
+        };
+
+        // First persist must write to SQLite.
+        assert!(persist_state_if_dirty(&db, &cache, "rot-dirty", false, &st, 1_000).await);
+        assert_eq!(read_updated_at(&db, "rot-dirty"), 1_000);
+        assert_eq!(load_rotation_state(&db, "rot-dirty"), st);
+
+        // Identical state + record_only must skip SQLite write (timestamp stays 1_000).
+        assert!(!persist_state_if_dirty(&db, &cache, "rot-dirty", false, &st, 2_000).await);
+        assert_eq!(read_updated_at(&db, "rot-dirty"), 1_000);
+
+        // Mutating a state field must trigger an async SQLite write.
+        st.anchor_px = Some(101_500.0);
+        assert!(persist_state_if_dirty(&db, &cache, "rot-dirty", false, &st, 3_000).await);
+        assert_eq!(read_updated_at(&db, "rot-dirty"), 3_000);
+        assert_eq!(load_rotation_state(&db, "rot-dirty"), st);
+
+        // Toggling record_only must also trigger a SQLite write.
+        assert!(persist_state_if_dirty(&db, &cache, "rot-dirty", true, &st, 4_000).await);
+        assert_eq!(read_updated_at(&db, "rot-dirty"), 4_000);
+
+        // Unchanged after toggle must skip again.
+        assert!(!persist_state_if_dirty(&db, &cache, "rot-dirty", true, &st, 5_000).await);
+        assert_eq!(read_updated_at(&db, "rot-dirty"), 4_000);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn sample_signal_row(
+        symbol: &str,
+        direction: &str,
+        tradable: bool,
+        gross_spread_1h_bps: f64,
+        round_trip_fee_bps: f64,
+    ) -> RotationSignalRow {
+        RotationSignalRow {
+            symbol: symbol.into(),
+            leg_a_symbol: symbol.into(),
+            leg_b_symbol: format!("{symbol}-USD"),
+            direction: direction.into(),
+            direction_label: "多A空B".into(),
+            tradable,
+            block_reasons: vec![],
+            rank_score: 100.0,
+            rate_a_1h_bps: 0.0,
+            rate_b_1h_bps: gross_spread_1h_bps,
+            gross_spread_1h_bps,
+            gross_apr_pct: gross_spread_1h_bps * 87.6,
+            net_apr_pct: gross_spread_1h_bps * 87.6,
+            next_apr_pct: None,
+            next_funding_time_ms: None,
+            round_trip_fee_bps,
+            breakeven_hours: None,
+            floor_rate_warning: false,
+            mark_px: 100.0,
+            safe_leverage: 10.0,
+            corridor_pct: 5.0,
+            close_corridor_pct: 2.0,
+            upper_liq_px: 105.0,
+            lower_liq_px: 95.0,
+            target_notional_usd: 1_000.0,
+            target_qty: 10.0,
+            basis_bps: Some(0.0),
+            raw_basis_bps: Some(0.0),
+            depth_cost_bps: Some(2.0),
+            volume_24h_usd: Some(1_000_000.0),
+            maker_leg_label: "自动低费腿".into(),
+            recv_next_funding_ms: None,
+            pay_next_funding_ms: None,
+            elastic_tp_bps: 0.0,
+            auto_hold_min: 60.0,
+            auto_hold_max: 120.0,
+            auto_maker_timeout_sec: 60.0,
+            volume_score: 0.5,
+            funding_score: 0.5,
+            auto_depth_cap_bps: 4.0,
+            expected_net_usd: 0.0,
+            effective_cost_bps: 0.0,
+            stress_cost_bps: 0.0,
+            optimal_qty_ratio: 1.0,
+            optimal_hold_hours: 0.0,
+            diffusion_horizon_hours: 24.0,
+            expected_net_bps: 1.0,
+            has_fresh_book: true,
+        }
+    }
+
+    #[test]
+    fn compute_leg_realized_price_pnl_uses_actual_fills_and_falls_back_when_missing() {
+        // Long Leg A (+0.858 @ 139.50 -> 139.89) and Short Leg B (-0.858 @ 139.52 -> 139.87)
+        let pnl = compute_leg_realized_price_pnl(
+            0.858,
+            Some(139.50),
+            Some(139.89),
+            -0.858,
+            Some(139.52),
+            Some(139.87),
+        )
+        .expect("both legs have valid entry and fill prices");
+        let expected = 0.858 * (139.89 - 139.50) + (-0.858) * (139.87 - 139.52);
+        assert!(
+            (pnl - expected).abs() < 1e-9,
+            "got {pnl}, expected {expected}"
+        );
+
+        // Missing real fill price on either leg -> None (caller falls back to uPnL).
+        assert!(compute_leg_realized_price_pnl(
+            0.858,
+            Some(139.50),
+            None,
+            -0.858,
+            Some(139.52),
+            Some(139.87),
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn compute_est_round_trip_cost_uses_min_hedged_notional_and_includes_depth() {
+        // Hedged: min(1.0, 1.05) * 10_000 = 10_000 USD; (12 + 3) bps = 15 USD.
+        let cost = compute_est_round_trip_cost_usd(1.0, -1.05, 10_000.0, 12.0, Some(3.0));
+        assert!((cost - 15.0).abs() < 1e-9);
+
+        // Single leg: max(1.0, 0.0) * 10_000 = 10_000 USD; 12 bps = 12 USD.
+        let single = compute_est_round_trip_cost_usd(1.0, 0.0, 10_000.0, 12.0, None);
+        assert!((single - 12.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn accrue_hourly_funding_is_idempotent_per_bucket_and_respects_direction_sign() {
+        let mut st = RotationState {
+            phase: RotationPhase::Holding,
+            direction: Some(DirectionChoice::LongAShortB),
+            ..Default::default()
+        };
+        let row_pos = sample_signal_row("BTC", "longAShortB", true, 2.0, 12.0);
+        let row_neg = sample_signal_row("BTC", "shortALongB", true, 3.0, 12.0);
+
+        let hour0 = 100 * 3_600_000;
+        // First tick initializes bucket and timestamp without retroactive credit.
+        accrue_hourly_funding(&mut st, hour0, 10_000.0, 100.0, Some(&row_pos));
+        assert_eq!(st.last_funding_bucket, Some(100));
+        assert_eq!(st.last_funding_ts_ms, Some(hour0));
+        assert!((st.accrued_funding_usd - 0.0).abs() < 1e-9);
+
+        // Mid-hour tick (+30m) continuously accrues half-hour funding: +1.0 USD.
+        accrue_hourly_funding(&mut st, hour0 + 1_800_000, 10_000.0, 100.0, Some(&row_pos));
+        assert!((st.accrued_funding_usd - 1.0).abs() < 1e-9);
+
+        // Next hour bucket (+1h exact): total +10_000 * (2 / 10_000) * 1.0 = +2.0 USD.
+        accrue_hourly_funding(&mut st, hour0 + 3_600_000, 10_000.0, 100.0, Some(&row_pos));
+        assert_eq!(st.last_funding_bucket, Some(101));
+        assert_eq!(st.last_funding_ts_ms, Some(hour0 + 3_600_000));
+        assert!((st.accrued_funding_usd - 2.0).abs() < 1e-9);
+
+        // Non-increasing timestamp -> strict no-op (monotonic idempotency).
+        accrue_hourly_funding(&mut st, hour0 + 3_600_000, 10_000.0, 100.0, Some(&row_pos));
+        assert!((st.accrued_funding_usd - 2.0).abs() < 1e-9);
+
+        // Opposite direction in bucket 103 (+2h exact): -10_000 * (3 / 10_000) * 2.0 = -6.0 USD => net -4.0 USD.
+        accrue_hourly_funding(
+            &mut st,
+            hour0 + 3 * 3_600_000,
+            10_000.0,
+            100.0,
+            Some(&row_neg),
+        );
+        assert_eq!(st.last_funding_bucket, Some(103));
+        assert!((st.accrued_funding_usd - (-4.0)).abs() < 1e-9);
+    }
+
+    #[test]
+    fn accrue_hourly_funding_prorates_short_utc_hour_rollover() {
+        let mut st = RotationState {
+            phase: RotationPhase::Holding,
+            direction: Some(DirectionChoice::LongAShortB),
+            ..Default::default()
+        };
+        let row = sample_signal_row("BTC", "longAShortB", true, 360.0, 12.0);
+        let hour1 = 101 * 3_600_000;
+        // Open 10s before UTC hour rollover, next tick 10s after (20s elapsed total).
+        accrue_hourly_funding(&mut st, hour1 - 10_000, 10_000.0, 100.0, Some(&row));
+        accrue_hourly_funding(&mut st, hour1 + 10_000, 10_000.0, 100.0, Some(&row));
+        let expected = 10_000.0 * (360.0 / 10_000.0) * (20_000.0 / 3_600_000.0);
+        assert!((st.accrued_funding_usd - expected).abs() < 1e-9);
+    }
+
+    #[test]
+    fn switch_migration_payback_rejects_apr_noise_and_accepts_payback_positive_candidate() {
+        let cur = sample_signal_row("BTC", "longAShortB", true, 1.0, 12.0);
+        // +5% APR noise = +0.057 bps/h; over 2h = 0.114 bps << 12 bps fee -> MUST reject.
+        let noise = sample_signal_row("ETH", "longAShortB", true, 1.057, 12.0);
+        assert!(!is_switch_migration_justified(
+            "BTC",
+            Some(DirectionChoice::LongAShortB),
+            Some(&cur),
+            &[noise],
+            120.0,
+        ));
+
+        // Full migration cost = 0.5 * cur_eff + best_eff (includes exit of current + RT of new).
+        // +6.0 bps/h over 2h = 12.0 bps < 18.0+ bps -> MUST reject.
+        let just_short = sample_signal_row("ETH", "longAShortB", true, 7.0, 12.0);
+        assert!(!is_switch_migration_justified(
+            "BTC",
+            Some(DirectionChoice::LongAShortB),
+            Some(&cur),
+            &[just_short],
+            120.0,
+        ));
+
+        // Missing current row -> MUST reject (never migrate blindly without live current row).
+        let payback_ok = sample_signal_row("ETH", "longAShortB", true, 15.0, 12.0);
+        assert!(!is_switch_migration_justified(
+            "BTC",
+            Some(DirectionChoice::LongAShortB),
+            None,
+            std::slice::from_ref(&payback_ok),
+            120.0,
+        ));
+
+        // +12.0 bps/h over 2h (decayed ~22.2 bps) < 1.2x * (0.5*13 + 13) = 23.4 bps -> reject!
+        let below_hurdle = sample_signal_row("ETH", "longAShortB", true, 13.0, 12.0);
+        assert!(!is_switch_migration_justified(
+            "BTC",
+            Some(DirectionChoice::LongAShortB),
+            Some(&cur),
+            &[below_hurdle],
+            120.0,
+        ));
+
+        // +14.0 bps/h over 2h (decayed ~25.9 bps) >= 1.2x * (0.5*cur_eff + best_eff) -> accept!
+        assert!(is_switch_migration_justified(
+            "BTC",
+            Some(DirectionChoice::LongAShortB),
+            Some(&cur),
+            &[payback_ok],
+            120.0,
+        ));
+    }
+
+    #[test]
+    fn closing_timing_wait_escalates_to_urgent_on_corridor_breach() {
+        let plan = crate::strategy::rotation::corridor::compute_corridor_plan(
+            100.0,
+            LegMarginSpec {
+                max_leverage: 20.0,
+                maintenance_margin_fraction: Some(0.01),
+                is_long: true,
+            },
+            LegMarginSpec {
+                max_leverage: 20.0,
+                maintenance_margin_fraction: Some(0.01),
+                is_long: false,
+            },
+            3.0,
+            1.5,
+            0.5,
+        )
+        .unwrap();
+
+        // Inside soft close corridor -> stay non-urgent.
+        assert!(!should_escalate_closing_to_urgent(
+            false,
+            100.0,
+            Some(&plan)
+        ));
+        // Breaching upper or lower close corridor -> escalate to urgent immediately.
+        assert!(should_escalate_closing_to_urgent(
+            false,
+            plan.upper_close_px + 0.01,
+            Some(&plan)
+        ));
+        assert!(should_escalate_closing_to_urgent(
+            false,
+            plan.lower_close_px - 0.01,
+            Some(&plan)
+        ));
+        // Already urgent or missing corridor -> no escalation needed.
+        assert!(!should_escalate_closing_to_urgent(
+            true,
+            plan.upper_close_px + 0.01,
+            Some(&plan)
+        ));
+        assert!(!should_escalate_closing_to_urgent(false, 120.0, None));
+    }
+
+    #[test]
+    fn pre_open_margin_check_blocks_missing_or_insufficient_available_usd() {
+        // Missing available_usd on either leg must fail closed.
+        assert!(check_pre_open_margin(None, Some(2_000.0), 1_000.0).is_err());
+        assert!(check_pre_open_margin(Some(2_000.0), None, 1_000.0).is_err());
+        assert!(check_pre_open_margin(None, None, 1_000.0).is_err());
+
+        // Non-finite values must fail closed.
+        assert!(check_pre_open_margin(Some(f64::NAN), Some(2_000.0), 1_000.0).is_err());
+        assert!(check_pre_open_margin(Some(2_000.0), Some(f64::INFINITY), 1_000.0).is_err());
+
+        // Strictly below 1.05x margin_per_leg_usd must fail closed.
+        assert!(check_pre_open_margin(Some(1_049.99), Some(2_000.0), 1_000.0).is_err());
+        assert!(check_pre_open_margin(Some(2_000.0), Some(1_049.99), 1_000.0).is_err());
+
+        // At or above 1.05x on both legs must pass.
+        assert!(check_pre_open_margin(Some(1_050.0), Some(1_050.0), 1_000.0).is_ok());
+        assert!(check_pre_open_margin(Some(5_000.0), Some(2_500.0), 1_000.0).is_ok());
+    }
+
+    #[test]
+    fn record_completed_rotation_cycle_writes_both_rotation_cycles_and_strategy_records() {
+        use crate::core::types::LegRef;
+        use crate::strategy::rotation::store::list_rotation_cycles;
+        use crate::strategy::SpreadParams;
+
+        let root = std::env::temp_dir().join(format!(
+            "deun_rot_exec_record_test_{}",
+            uuid::Uuid::new_v4()
+        ));
+        let data_dir = root.join("data");
+        let paths = crate::portable::PortablePaths {
+            db_path: data_dir.join("deun.db"),
+            log_dir: data_dir.join("logs"),
+            vault_key_path: data_dir.join("vault.key"),
+            vault_enc_path: data_dir.join("vault.enc"),
+            root: root.clone(),
+            data_dir,
+        };
+        let db = crate::data_engine::DataEngine::open(paths).unwrap();
+        let inst = StrategyInstance {
+            id: "rot-rec-1".into(),
+            pair_id: None,
+            kind: "rotation".into(),
+            mode: "auto".into(),
+            active_symbol: Some("SOL".into()),
+            leg_a: LegRef {
+                account_id: "acc-a".into(),
+                exchange_id: "hyperliquid".into(),
+                symbol: "SOL".into(),
+            },
+            leg_b: LegRef {
+                account_id: "acc-b".into(),
+                exchange_id: "lighter".into(),
+                symbol: "SOL-USD".into(),
+            },
+            params: SpreadParams::default(),
+            rotation_params: Some(RotationParams::default()),
+            enabled: true,
+            record_only: false,
+            created_at: 1_700_000_000_000,
+        };
+
+        record_completed_rotation_cycle(
+            &db,
+            &inst,
+            &CompletedCycleInput {
+                symbol: "SOL",
+                direction: Some(DirectionChoice::ShortALongB),
+                reason: "max_hold",
+                urgent: false,
+                opened_at_ms: Some(1_700_000_000_000),
+                notional_usd: 10_000.0,
+                fee_usd: 2.0,
+                realized_price_pnl_usd: 5.0,
+                accrued_funding_usd: 3.5,
+                now_ms: 1_700_003_600_000,
+            },
+        );
+
+        let cycles = list_rotation_cycles(&db, &inst.id, 10);
+        assert_eq!(cycles.len(), 1);
+        assert_eq!(cycles[0].symbol, "SOL");
+        assert_eq!(cycles[0].plan, "空A多B");
+        assert_eq!(cycles[0].reason.as_deref(), Some("max_hold"));
+
+        let records = db.list_strategy_records(10).unwrap();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].strategy_id, "rot-rec-1");
+        assert_eq!(records[0].strategy_kind, "rotation");
+        assert_eq!(records[0].symbol, "SOL");
+        assert_eq!(records[0].close_reason, "max_hold");
+        assert!((records[0].net_pnl_usd - 6.5).abs() < 1e-9);
+        assert!((records[0].return_pct - 0.065).abs() < 1e-9);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn pre_open_depth_check_requires_fresh_evaluated_depth() {
+        assert!(check_pre_open_depth(None, "BTC").is_err());
+        assert!(check_pre_open_depth(Some(f64::NAN), "BTC").is_err());
+        assert!(check_pre_open_depth(Some(f64::INFINITY), "BTC").is_err());
+        assert!(check_pre_open_depth(Some(1.5), "BTC").is_ok());
+        assert!(check_pre_open_depth(Some(0.0), "BTC").is_ok());
+    }
+
+    #[test]
+    fn collect_confirmed_protect_orders_excludes_unresolved_and_falls_back_to_client_order_id() {
+        use crate::core::types::{OrderInfo, OrderStatus};
+
+        let mk =
+            |order_id: &str, client_order_id: &str, status: OrderStatus, tpsl: &str| OrderInfo {
+                order_id: order_id.into(),
+                client_order_id: client_order_id.into(),
+                exchange_id: "arcus".into(),
+                account_id: "acc-1".into(),
+                symbol: "BTC-USD".into(),
+                side: "sell".into(),
+                order_type: "market".into(),
+                status,
+                price: Some(95_000.0),
+                quantity: 1.0,
+                filled_quantity: 0.0,
+                remaining_quantity: 1.0,
+                average_fill_price: None,
+                error: None,
+                trigger_px: Some(95_000.0),
+                tpsl: Some(tpsl.into()),
+                reduce_only: true,
+                is_position_tpsl: true,
+                origin: "protect:rot-1".into(),
+                created_at: 1_000,
+                updated_at: 1_000,
+            };
+
+        let orders = vec![
+            mk("ord-open", "cli-open", OrderStatus::Open, "sl"),
+            mk("", "cli-empty-oid", OrderStatus::Submitted, "tp"),
+            mk("ord-unres", "cli-unres", OrderStatus::Unresolved, "sl"),
+            mk("ord-term", "cli-term", OrderStatus::Canceled, "tp"),
+        ];
+
+        let confirmed = collect_confirmed_protect_orders(
+            orders, "acc-1", "BTC-USD", true, 100_000.0, None, None,
+        );
+        assert_eq!(confirmed.len(), 2);
+        assert_eq!(confirmed[0].order_id, "ord-open");
+        assert_eq!(confirmed[0].tpsl, "sl");
+        assert_eq!(confirmed[1].order_id, "cli-empty-oid");
+        assert_eq!(confirmed[1].tpsl, "tp");
+    }
+
+    #[test]
+    fn collect_confirmed_protect_orders_infers_sl_tp_when_tpsl_is_none() {
+        use crate::core::types::{OrderInfo, OrderStatus};
+
+        let mk_trig =
+            |order_id: &str, trigger_px: f64, reduce_only: bool, is_pos: bool| OrderInfo {
+                order_id: order_id.into(),
+                client_order_id: order_id.into(),
+                exchange_id: "hyperliquid".into(),
+                account_id: "acc-1".into(),
+                symbol: "BTC".into(),
+                side: "sell".into(),
+                order_type: "market".into(),
+                status: OrderStatus::Open,
+                price: None,
+                quantity: 1.0,
+                filled_quantity: 0.0,
+                remaining_quantity: 1.0,
+                average_fill_price: None,
+                error: None,
+                trigger_px: Some(trigger_px),
+                tpsl: None,
+                reduce_only,
+                is_position_tpsl: is_pos,
+                origin: "external".into(),
+                created_at: 1_000,
+                updated_at: 1_000,
+            };
+
+        let orders = vec![
+            mk_trig("trig-low", 95_000.0, true, false),
+            mk_trig("trig-high", 105_000.0, false, true),
+            mk_trig("trig-non-protect", 94_000.0, false, false),
+        ];
+
+        // Long @ 100_000: below = sl, above = tp; non-reduce-only/non-position-tpsl ignored.
+        let long_res = collect_confirmed_protect_orders(
+            orders.clone(),
+            "acc-1",
+            "BTC",
+            true,
+            100_000.0,
+            None,
+            None,
+        );
+        assert_eq!(long_res.len(), 2);
+        assert_eq!(long_res[0].tpsl, "sl");
+        assert_eq!(long_res[1].tpsl, "tp");
+
+        // Short @ 100_000: below = tp, above = sl.
+        let short_res = collect_confirmed_protect_orders(
+            orders.clone(),
+            "acc-1",
+            "BTC",
+            false,
+            100_000.0,
+            None,
+            None,
+        );
+        assert_eq!(short_res.len(), 2);
+        assert_eq!(short_res[0].tpsl, "tp");
+        assert_eq!(short_res[1].tpsl, "sl");
+
+        // Even if mark_px transiently crosses below 95_000 (to 94_500), corridor bounds [94_000, 106_000]
+        // keep 95_000 classified as SL and 105_000 as TP for a long position (and vice-versa for short).
+        let crossed_long = collect_confirmed_protect_orders(
+            orders.clone(),
+            "acc-1",
+            "BTC",
+            true,
+            94_500.0,
+            Some(94_000.0),
+            Some(106_000.0),
+        );
+        assert_eq!(crossed_long.len(), 2);
+        assert_eq!(crossed_long[0].tpsl, "sl");
+        assert_eq!(crossed_long[1].tpsl, "tp");
+
+        let crossed_short = collect_confirmed_protect_orders(
+            orders,
+            "acc-1",
+            "BTC",
+            false,
+            94_500.0,
+            Some(94_000.0),
+            Some(106_000.0),
+        );
+        assert_eq!(crossed_short.len(), 2);
+        assert_eq!(crossed_short[0].tpsl, "tp");
+        assert_eq!(crossed_short[1].tpsl, "sl");
+    }
+
+    #[test]
+    fn check_pre_open_live_health_rejects_missing_disconnected_degraded_or_zero_ts() {
+        use crate::core::types::AccountLive;
+        let ok = AccountLive {
+            account_id: "a".into(),
+            adapter_id: "arcus".into(),
+            wallet_key: None,
+            status: "connected".into(),
+            latency_ms: None,
+            equity_usd: 1000.0,
+            available_usd: Some(500.0),
+            pnl_usd: Some(0.0),
+            currency: "USDC".into(),
+            positions: Vec::new(),
+            error: None,
+            source: "ws".into(),
+            degraded: false,
+            ts: 1_000,
+        };
+        let disc = AccountLive {
+            status: "disconnected".into(),
+            ..ok.clone()
+        };
+        let deg = AccountLive {
+            degraded: true,
+            ..ok.clone()
+        };
+        let zero_ts = AccountLive {
+            ts: 0,
+            ..ok.clone()
+        };
+
+        assert!(check_pre_open_live_health(Some(&ok), Some(&ok)).is_ok());
+        assert!(check_pre_open_live_health(None, Some(&ok)).is_err());
+        assert!(check_pre_open_live_health(Some(&ok), None).is_err());
+        assert!(check_pre_open_live_health(Some(&disc), Some(&ok)).is_err());
+        assert!(check_pre_open_live_health(Some(&ok), Some(&deg)).is_err());
+        assert!(check_pre_open_live_health(Some(&zero_ts), Some(&ok)).is_err());
+    }
+
+    #[test]
+    fn idle_wanted_stream_keys_includes_tradable_best_outside_top_five() {
+        let make_row =
+            |sym: &str, tradable: bool| crate::strategy::rotation::signal::RotationSignalRow {
+                symbol: sym.to_string(),
+                leg_a_symbol: format!("{sym}-A"),
+                leg_b_symbol: format!("{sym}-B"),
+                direction: "long_a_short_b".to_string(),
+                direction_label: "A多/B空".to_string(),
+                tradable,
+                block_reasons: if tradable {
+                    Vec::new()
+                } else {
+                    vec!["blocked".to_string()]
+                },
+                rank_score: 80.0,
+                rate_a_1h_bps: 0.0,
+                rate_b_1h_bps: 0.0,
+                gross_spread_1h_bps: 1.0,
+                gross_apr_pct: 100.0,
+                net_apr_pct: 80.0,
+                next_apr_pct: None,
+                next_funding_time_ms: None,
+                round_trip_fee_bps: 4.0,
+                breakeven_hours: Some(4.0),
+                floor_rate_warning: false,
+                mark_px: 100.0,
+                safe_leverage: 3.0,
+                corridor_pct: 20.0,
+                close_corridor_pct: 18.0,
+                upper_liq_px: 120.0,
+                lower_liq_px: 80.0,
+                target_notional_usd: 100.0,
+                target_qty: 1.0,
+                basis_bps: Some(0.0),
+                raw_basis_bps: Some(0.0),
+                depth_cost_bps: None,
+                volume_24h_usd: None,
+                maker_leg_label: "A".to_string(),
+                recv_next_funding_ms: None,
+                pay_next_funding_ms: None,
+                elastic_tp_bps: 0.0,
+                auto_hold_min: 60.0,
+                auto_hold_max: 120.0,
+                auto_maker_timeout_sec: 60.0,
+                volume_score: 0.5,
+                funding_score: 0.5,
+                auto_depth_cap_bps: 4.0,
+                expected_net_usd: 0.0,
+                effective_cost_bps: 0.0,
+                stress_cost_bps: 0.0,
+                optimal_qty_ratio: 1.0,
+                optimal_hold_hours: 0.0,
+                diffusion_horizon_hours: 24.0,
+                expected_net_bps: 1.0,
+                has_fresh_book: true,
+            };
+        let rows = vec![
+            make_row("S0", false),
+            make_row("S1", false),
+            make_row("S2", false),
+            make_row("S3", false),
+            make_row("S4", false),
+            {
+                let mut r = make_row("S5", false);
+                r.gross_apr_pct = 0.0;
+                r
+            },
+            make_row("BEST", true),
+        ];
+        let keys = idle_wanted_stream_keys(&rows, "arcus", "lighter");
+        assert!(keys.contains(&("arcus".to_string(), "BEST-A".to_string())));
+        assert!(keys.contains(&("lighter".to_string(), "BEST-B".to_string())));
+        assert!(keys.contains(&("arcus".to_string(), "S0-A".to_string())));
+        assert!(keys.contains(&("arcus".to_string(), "S5-A".to_string())));
+    }
+
+    #[test]
+    fn build_corridor_for_holding_honors_locked_safe_leverage() {
+        let params = RotationParams {
+            min_corridor_pct: 10.0,
+            ..RotationParams::default()
+        };
+        let spec_a = LegMarginSpec {
+            max_leverage: 20.0,
+            maintenance_margin_fraction: Some(0.01),
+            is_long: true,
+        };
+        let spec_b = LegMarginSpec {
+            max_leverage: 20.0,
+            maintenance_margin_fraction: Some(0.01),
+            is_long: false,
+        };
+        // Lock a lower leverage (3x) than what compute_corridor_plan would derive for 10% min corridor.
+        let locked = build_corridor_with_locked_leverage(100.0, Some(3.0), spec_a, spec_b, &params)
+            .expect("locked corridor plan");
+        let expected_frac = cross_corridor_fraction(3.0, spec_a, spec_b);
+        assert_eq!(locked.safe_leverage, 3.0);
+        assert!((locked.corridor_fraction - expected_frac).abs() < 1e-12);
+        assert!((locked.upper_liq_px - 100.0 * (1.0 + expected_frac)).abs() < 1e-9);
+        assert!((locked.lower_liq_px - 100.0 * (1.0 - expected_frac)).abs() < 1e-9);
+
+        // Falling back when safe_leverage is None matches compute_corridor_plan.
+        let fallback = build_corridor_with_locked_leverage(100.0, None, spec_a, spec_b, &params)
+            .expect("fallback corridor plan");
+        let computed = compute_corridor_plan_with_config(
+            100.0,
+            spec_a,
+            spec_b,
+            CorridorConfig::auto_for(params.min_corridor_pct, crate::strategy::rotation::corridor::OPEN_FEE_SLIPPAGE_BUFFER),
+        )
+        .expect("computed plan");
+        assert_eq!(fallback.safe_leverage, computed.safe_leverage);
+        assert!((fallback.corridor_fraction - computed.corridor_fraction).abs() < 1e-12);
+    }
+
+    #[test]
+    fn reconciling_without_active_symbol_fails_closed_to_paused() {
+        let mut state = RotationState {
+            phase: RotationPhase::Reconciling,
+            active_symbol: None,
+            resume_at_ms: Some(1_700_000_060_000),
+            ..Default::default()
+        };
+        fail_closed_reconciling_without_symbol(&mut state);
+        assert_eq!(state.phase, RotationPhase::Paused);
+        assert_eq!(state.resume_at_ms, None);
+        assert!(state
+            .last_reason
+            .as_deref()
+            .is_some_and(|r| r.contains("暂停保护")));
+        // Confirm TimerTick does not auto-resume a fail-closed Paused state with resume_at_ms = None.
+        let (after_tick, _) = step(
+            &state,
+            RotationEvent::TimerTick {
+                now_ms: 1_900_000_000_000,
+            },
+            &RotationParams::default(),
+        );
+        assert_eq!(after_tick.phase, RotationPhase::Paused);
+    }
+
+    #[test]
+    fn conservative_spread_gate_blocks_single_tick_spike() {
+        let mut ring = FundingSpreadRing::default();
+        // 9 normal ticks over 60s at 0.5 bps/h, then a 1-tick spike to 10.0 bps/h.
+        for i in 0..9 {
+            ring.push(i * 7_000, 0.5);
+        }
+        ring.push(63_000, 10.0);
+        let row = RotationSignalRow {
+            symbol: "BTC".into(),
+            leg_a_symbol: "BTC".into(),
+            leg_b_symbol: "BTC-USD".into(),
+            direction: "longAShortB".into(),
+            direction_label: "多A空B".into(),
+            tradable: true,
+            block_reasons: vec![],
+            rank_score: 0.0,
+            rate_a_1h_bps: 0.0,
+            rate_b_1h_bps: 10.0,
+            gross_spread_1h_bps: 10.0,
+            gross_apr_pct: 876.0,
+            net_apr_pct: 700.0,
+            next_apr_pct: None,
+            next_funding_time_ms: None,
+            round_trip_fee_bps: 12.0,
+            breakeven_hours: Some(1.2),
+            floor_rate_warning: false,
+            mark_px: 100_000.0,
+            safe_leverage: 10.0,
+            corridor_pct: 5.0,
+            close_corridor_pct: 2.0,
+            upper_liq_px: 105_000.0,
+            lower_liq_px: 95_000.0,
+            target_notional_usd: 1_000.0,
+            target_qty: 0.01,
+            basis_bps: Some(0.0),
+            raw_basis_bps: Some(0.0),
+            depth_cost_bps: Some(1.0),
+            volume_24h_usd: Some(1_000_000.0),
+            maker_leg_label: "双腿 Taker".into(),
+            recv_next_funding_ms: None,
+            pay_next_funding_ms: None,
+            elastic_tp_bps: 15.6,
+            auto_hold_min: 10.0,
+            auto_hold_max: 60.0,
+            auto_maker_timeout_sec: 60.0,
+            volume_score: 0.5,
+            funding_score: 0.5,
+            auto_depth_cap_bps: 4.0,
+            expected_net_usd: 0.0,
+            effective_cost_bps: 0.0,
+            stress_cost_bps: 0.0,
+            optimal_qty_ratio: 1.0,
+            optimal_hold_hours: 0.0,
+            diffusion_horizon_hours: 24.0,
+            expected_net_bps: 1.0,
+            has_fresh_book: true,
+        };
+        let params = RotationParams {
+            min_apr_pct: 20.0,
+            ..Default::default()
+        };
+        // p25 = 0.5 bps/h => cons gross APR = 43.8% cannot clear 20% net APR hurdle.
+        assert!(check_conservative_spread_gate(&ring, &row, &params, 1.0, 63_000).is_err());
+
+        // Cold-start 3-second spike (< 60s min span) is strictly blocked.
+        let mut cold_spike = FundingSpreadRing::default();
+        for i in 0..10 {
+            cold_spike.push(i * 1_000, 10.0);
+        }
+        assert!(check_conservative_spread_gate(&cold_spike, &row, &params, 1.0, 9_000).is_err());
+
+        // Sustained 10.0 bps/h over >= 60s continuous samples passes cleanly.
+        let mut warm = FundingSpreadRing::default();
+        for i in 0..10 {
+            warm.push(i * 7_000, 10.0);
+        }
+        assert!(check_conservative_spread_gate(&warm, &row, &params, 1.0, 63_000).is_ok());
+
+        // 8h settlement interval prevents false 8x decay amplification when next preview dips.
+        let mut row_8h = row.clone();
+        row_8h.gross_spread_1h_bps = 6.0;
+        row_8h.next_apr_pct = Some(3.0 * 87.60); // 50% dip over 8h => lam ≈ 0.0866/h (vs 0.693/h at 1h)
+        let mut warm_8h = FundingSpreadRing::default();
+        for i in 0..10 {
+            warm_8h.push(i * 7_000, 6.0);
+        }
+        assert!(check_conservative_spread_gate(&warm_8h, &row_8h, &params, 1.0, 63_000).is_err());
+        assert!(check_conservative_spread_gate(&warm_8h, &row_8h, &params, 8.0, 63_000).is_ok());
+    }
+
+    #[test]
+    fn adl_fast_detect_bypasses_grace_only_after_open_settles_with_no_inflight() {
+        let env = crate::strategy::testkit::pair_env(1_000, crate::strategy::testkit::input());
+        let state = RotationState {
+            phase: RotationPhase::Holding,
+            target_qty: Some(1.0),
+            opened_at_ms: Some(10_000),
+            ..Default::default()
+        };
+        let orphan = ObservedLegs {
+            qty_a: 1.0,
+            qty_b: 0.0,
+            mark_px: 100.0,
+            ..Default::default()
+        };
+        let hedged = ObservedLegs {
+            qty_a: 1.0,
+            qty_b: -1.0,
+            mark_px: 100.0,
+            ..Default::default()
+        };
+        // Within first 15s -> do not bypass grace yet.
+        assert!(!is_suspected_adl_or_external_reduction(
+            &env.exec, "s1", &state, &orphan, 0.001, 0.001, 20_000
+        ));
+        // After 15s with imbalance and no inflight/unresolved -> fast-detect triggers!
+        assert!(is_suspected_adl_or_external_reduction(
+            &env.exec, "s1", &state, &orphan, 0.001, 0.001, 30_000
+        ));
+        // Hedged positions never trigger ADL fast-detect.
+        assert!(!is_suspected_adl_or_external_reduction(
+            &env.exec, "s1", &state, &hedged, 0.001, 0.001, 30_000
+        ));
+    }
+
+    #[test]
+    fn inflight_order_gate_only_blocks_idle_phase() {
+        assert!(should_defer_for_inflight_order(RotationPhase::Idle));
+        assert!(!should_defer_for_inflight_order(RotationPhase::Reconciling));
+        assert!(!should_defer_for_inflight_order(RotationPhase::Closing));
+        assert!(!should_defer_for_inflight_order(RotationPhase::Holding));
+        assert!(!should_defer_for_inflight_order(RotationPhase::Opening));
+        assert!(!should_defer_for_inflight_order(RotationPhase::Paused));
+        assert!(!should_defer_for_inflight_order(RotationPhase::Cooldown));
+    }
+
+    #[test]
+    fn promote_reconciled_to_holding_backfills_missing_fields_and_preserves_existing() {
+        let mut st = RotationState {
+            phase: RotationPhase::Reconciling,
+            resume_at_ms: Some(999),
+            close_urgent: true,
+            wait_started_ms: Some(100),
+            last_reason: Some("imbalanced".into()),
+            ..Default::default()
+        };
+        let legs = ObservedLegs {
+            qty_a: 2.0,
+            qty_b: -2.0,
+            mark_px: 150.0,
+            unrealized_pnl_usd: 0.0,
+            est_round_trip_cost_usd: 0.0,
+            accrued_funding_usd: 0.0,
+            settled_funding_usd: None,
+            elastic_tp_bps: None,
+            pay_next_funding_ms: None,
+            next_settlement_carry_bps: None,
+            auto_hold_min: None,
+            auto_hold_max: None,
+        };
+        promote_reconciled_to_holding(&mut st, &legs, 5_000);
+        assert_eq!(st.phase, RotationPhase::Holding);
+        assert_eq!(st.opened_at_ms, Some(5_000));
+        assert_eq!(st.anchor_px, Some(150.0));
+        assert_eq!(st.target_qty, Some(2.0));
+        assert_eq!(st.direction, Some(DirectionChoice::LongAShortB));
+        assert_eq!(st.resume_at_ms, None);
+        assert!(!st.close_urgent);
+
+        // Existing values must be preserved on subsequent reconcile recovery.
+        promote_reconciled_to_holding(&mut st, &legs, 9_000);
+        assert_eq!(st.opened_at_ms, Some(5_000));
+    }
+
+    #[test]
+    fn promote_reconciled_to_holding_repairs_invalid_fields_and_flipped_direction() {
+        let legs = ObservedLegs {
+            qty_a: -3.5,
+            qty_b: 3.5,
+            mark_px: 200.0,
+            unrealized_pnl_usd: 0.0,
+            est_round_trip_cost_usd: 0.0,
+            accrued_funding_usd: 0.0,
+            settled_funding_usd: None,
+            elastic_tp_bps: None,
+            pay_next_funding_ms: None,
+            next_settlement_carry_bps: None,
+            auto_hold_min: None,
+            auto_hold_max: None,
+        };
+
+        // 1. Some(0.0) anchor_px/target_qty and stale flipped direction must be overwritten.
+        let mut st_zero = RotationState {
+            phase: RotationPhase::Reconciling,
+            anchor_px: Some(0.0),
+            target_qty: Some(0.0),
+            direction: Some(DirectionChoice::LongAShortB),
+            ..Default::default()
+        };
+        promote_reconciled_to_holding(&mut st_zero, &legs, 10_000);
+        assert_eq!(st_zero.anchor_px, Some(200.0));
+        assert_eq!(st_zero.target_qty, Some(3.5));
+        assert_eq!(st_zero.direction, Some(DirectionChoice::ShortALongB));
+
+        // 2. Some(f64::NAN) anchor_px/target_qty must be overwritten.
+        let mut st_nan = RotationState {
+            phase: RotationPhase::Reconciling,
+            anchor_px: Some(f64::NAN),
+            target_qty: Some(f64::NAN),
+            direction: Some(DirectionChoice::LongAShortB),
+            ..Default::default()
+        };
+        promote_reconciled_to_holding(&mut st_nan, &legs, 11_000);
+        assert_eq!(st_nan.anchor_px, Some(200.0));
+        assert_eq!(st_nan.target_qty, Some(3.5));
+        assert_eq!(st_nan.direction, Some(DirectionChoice::ShortALongB));
+    }
+
+    #[test]
+    fn resolve_and_backfill_leg_symbols_cross_venue_and_fail_closed() {
+        use crate::bus::EventBus;
+        use crate::core::market::Instrument;
+        use crate::data_engine::DataEngine;
+        use crate::market::catalog::MarketCatalog;
+        use crate::portable::PortablePaths;
+        use crate::strategy::LegRef;
+        use std::sync::Arc;
+
+        let root = std::env::temp_dir().join(format!("deun_rot_sym_test_{}", uuid::Uuid::new_v4()));
+        let data_dir = root.join("data");
+        let paths = PortablePaths {
+            db_path: data_dir.join("deun.db"),
+            log_dir: data_dir.join("logs"),
+            vault_key_path: data_dir.join("vault.key"),
+            vault_enc_path: data_dir.join("vault.enc"),
+            root: root.clone(),
+            data_dir,
+        };
+        let engine = Arc::new(DataEngine::open(paths).unwrap());
+        let mk_inst = |exchange_id: &str, symbol: &str| Instrument {
+            exchange_id: exchange_id.into(),
+            symbol: symbol.into(),
+            tick_size: Some(0.1),
+            step_size: Some(0.001),
+            min_notional: Some(10.0),
+            max_leverage: Some(20.0),
+            maintenance_margin_fraction: None,
+            funding_interval_h: Some(1.0),
+            settlement_currency: "USD".into(),
+            market_id: None,
+            status: "trading".into(),
+            updated_at: 1_000,
+        };
+        engine
+            .replace_instruments("arcus", &[mk_inst("arcus", "BTC-USD")])
+            .unwrap();
+        engine
+            .replace_instruments("hyperliquid", &[mk_inst("hyperliquid", "BTC")])
+            .unwrap();
+
+        let catalog = MarketCatalog::with_db(EventBus::new(16), engine);
+        let inst = StrategyInstance {
+            id: "rot-sym-1".into(),
+            pair_id: None,
+            kind: "rotation".into(),
+            mode: "auto".into(),
+            leg_a: LegRef {
+                account_id: "acc-a".into(),
+                exchange_id: "arcus".into(),
+                symbol: String::new(),
+            },
+            leg_b: LegRef {
+                account_id: "acc-b".into(),
+                exchange_id: "hyperliquid".into(),
+                symbol: String::new(),
+            },
+            active_symbol: Some("BTC".into()),
+            params: crate::strategy::SpreadParams::default(),
+            rotation_params: Some(crate::strategy::rotation::params::RotationParams::default()),
+            enabled: true,
+            record_only: false,
+            created_at: 0,
+        };
+
+        // 1. After corrupt-JSON fallback, leg_a_symbol/leg_b_symbol are None -> resolve via catalog.
+        let mut st = RotationState {
+            phase: RotationPhase::Reconciling,
+            active_symbol: Some("BTC".into()),
+            leg_a_symbol: None,
+            leg_b_symbol: None,
+            ..Default::default()
+        };
+        let resolved = resolve_and_backfill_leg_symbols(&catalog, &mut st, &inst, "BTC").unwrap();
+        assert_eq!(resolved, ("BTC-USD".to_string(), "BTC".to_string()));
+        assert_eq!(st.leg_a_symbol.as_deref(), Some("BTC-USD"));
+        assert_eq!(st.leg_b_symbol.as_deref(), Some("BTC"));
+
+        // 2. Unresolvable base symbol must fail closed with Err instead of falling back to bare base symbol.
+        let mut st_missing = RotationState {
+            phase: RotationPhase::Reconciling,
+            active_symbol: Some("DOGE".into()),
+            leg_a_symbol: None,
+            leg_b_symbol: None,
+            ..Default::default()
+        };
+        assert!(
+            resolve_and_backfill_leg_symbols(&catalog, &mut st_missing, &inst, "DOGE").is_err()
+        );
+
+        // 3. Opening phase recovery uses the same backfill and fail-closed contract.
+        let mut st_opening = RotationState {
+            phase: RotationPhase::Opening,
+            active_symbol: Some("BTC".into()),
+            leg_a_symbol: None,
+            leg_b_symbol: None,
+            ..Default::default()
+        };
+        let resolved_opening =
+            resolve_and_backfill_leg_symbols(&catalog, &mut st_opening, &inst, "BTC").unwrap();
+        assert_eq!(resolved_opening, ("BTC-USD".to_string(), "BTC".to_string()));
+        assert_eq!(st_opening.leg_a_symbol.as_deref(), Some("BTC-USD"));
+        assert_eq!(st_opening.leg_b_symbol.as_deref(), Some("BTC"));
+
+        let mut st_opening_missing = RotationState {
+            phase: RotationPhase::Opening,
+            active_symbol: Some("DOGE".into()),
+            leg_a_symbol: None,
+            leg_b_symbol: None,
+            ..Default::default()
+        };
+        assert!(
+            resolve_and_backfill_leg_symbols(&catalog, &mut st_opening_missing, &inst, "DOGE")
+                .is_err()
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn is_confirmed_live_protect_order_rejects_unresolved_and_terminal() {
+        use crate::core::types::OrderStatus;
+
+        assert!(is_confirmed_live_protect_order(OrderStatus::Open));
+        assert!(is_confirmed_live_protect_order(
+            OrderStatus::PartiallyFilled
+        ));
+
+        assert!(!is_confirmed_live_protect_order(OrderStatus::Pending));
+        assert!(!is_confirmed_live_protect_order(OrderStatus::Submitted));
+        assert!(!is_confirmed_live_protect_order(OrderStatus::Unresolved));
+        assert!(!is_confirmed_live_protect_order(OrderStatus::Canceled));
+        assert!(!is_confirmed_live_protect_order(OrderStatus::Failed));
+        assert!(!is_confirmed_live_protect_order(OrderStatus::Filled));
+    }
+
+    #[test]
+    fn trading_bound_hit_pause_expiry_flat_reconcile_skips_cycle_count() {
+        let params = RotationParams::default();
+        let (st, _) = step(
+            &RotationState::default(),
+            RotationEvent::CandidateSelected {
+                now_ms: 1_000,
+                symbol: "ETH".into(),
+                leg_a_symbol: "ETH".into(),
+                leg_b_symbol: "ETH-USD".into(),
+                direction: DirectionChoice::LongAShortB,
+                anchor_px: 3_000.0,
+                safe_leverage: 10.0,
+                target_qty: 1.0,
+            },
+            &params,
+        );
+        assert_eq!(st.phase, RotationPhase::Opening);
+        assert_eq!(st.opened_at_ms, None);
+
+        let (st, _) = step(
+            &st,
+            RotationEvent::TradingBoundHit {
+                now_ms: 2_000,
+                reason: "price outside trading bound".into(),
+            },
+            &params,
+        );
+        assert_eq!(st.phase, RotationPhase::Paused);
+        assert_eq!(st.active_symbol.as_deref(), Some("ETH"));
+        assert_eq!(st.target_qty, Some(1.0));
+        assert_eq!(st.anchor_px, Some(3_000.0));
+        assert_eq!(st.opened_at_ms, None);
+
+        // After 30-min pause expires, TimerTick moves Paused -> Reconciling.
+        let t_expire = 2_000 + 30 * 60_000;
+        let (mut st, _) = step(&st, RotationEvent::TimerTick { now_ms: t_expire }, &params);
+        assert_eq!(st.phase, RotationPhase::Reconciling);
+        assert_eq!(st.opened_at_ms, None);
+
+        let flat_legs = ObservedLegs {
+            qty_a: 0.0,
+            qty_b: 0.0,
+            mark_px: 3_000.0,
+            unrealized_pnl_usd: 0.0,
+            est_round_trip_cost_usd: 0.0,
+            accrued_funding_usd: 0.0,
+            settled_funding_usd: None,
+            elastic_tp_bps: None,
+            pay_next_funding_ms: None,
+            next_settlement_carry_bps: None,
+            auto_hold_min: None,
+            auto_hold_max: None,
+        };
+        assert!(flat_legs.both_flat(0.001, 0.001) && st.opened_at_ms.is_none());
+
+        let t_reconcile = t_expire + 1_000;
+        let reason = "暂停保护结束，恢复单腿修复检查";
+        complete_unopened_flat_reconcile(&mut st, &params, t_reconcile, reason);
+
+        assert_eq!(st.phase, RotationPhase::Cooldown);
+        assert_eq!(st.cycle_count, 0);
+        assert_eq!(st.active_symbol, None);
+        assert_eq!(st.leg_a_symbol, None);
+        assert_eq!(st.leg_b_symbol, None);
+        assert_eq!(st.target_qty, None);
+        assert_eq!(st.anchor_px, None);
+        assert_eq!(st.direction, None);
+        assert_eq!(st.opened_at_ms, None);
+        assert_eq!(st.wait_started_ms, None);
+        assert_eq!(
+            st.resume_at_ms,
+            Some(t_reconcile + (params.cooldown_seconds.max(0.0) * 1000.0) as i64)
+        );
+        assert_eq!(st.last_reason.as_deref(), Some(reason));
+    }
+
+    #[test]
+    fn accumulate_closed_tranche_sums_and_resets_on_close_completed() {
+        let params = RotationParams::default();
+        let mut st = closing_state();
+        accumulate_closed_tranche(&mut st, 600.0, 0.72, 12.5);
+        accumulate_closed_tranche(&mut st, f64::NAN, -1.0, f64::INFINITY);
+        assert!((st.closed_tranche_notional_usd - 600.0).abs() < 1e-9);
+        assert!((st.closed_tranche_fee_usd - 0.72).abs() < 1e-9);
+        assert!((st.closed_tranche_pnl_usd - 12.5).abs() < 1e-9);
+
+        let (done, _) = step(
+            &st,
+            RotationEvent::CloseCompleted {
+                now_ms: 5_000,
+                reason: "done".into(),
+            },
+            &params,
+        );
+        assert_eq!(done.closed_tranche_notional_usd, 0.0);
+        assert_eq!(done.closed_tranche_fee_usd, 0.0);
+        assert_eq!(done.closed_tranche_pnl_usd, 0.0);
+    }
+
+    #[test]
+    fn ensure_closing_wait_started_sets_once_and_preserves_existing() {
+        let mut st = closing_state();
+        st.wait_started_ms = None;
+        assert_eq!(ensure_closing_wait_started(&mut st, 10_000), 10_000);
+        assert_eq!(st.wait_started_ms, Some(10_000));
+        assert_eq!(ensure_closing_wait_started(&mut st, 25_000), 10_000);
+        assert_eq!(st.wait_started_ms, Some(10_000));
+    }
+
+    #[test]
+    fn resolve_and_backfill_leg_symbols_rejects_stale_mismatched_inst_symbol() {
+        let root =
+            std::env::temp_dir().join(format!("deun_rot_stale_sym_test_{}", uuid::Uuid::new_v4()));
+        let data_dir = root.join("data");
+        let paths = crate::portable::PortablePaths {
+            db_path: data_dir.join("deun.db"),
+            log_dir: data_dir.join("logs"),
+            vault_key_path: data_dir.join("vault.key"),
+            vault_enc_path: data_dir.join("vault.enc"),
+            root: root.clone(),
+            data_dir,
+        };
+        let engine = Arc::new(crate::data_engine::DataEngine::open(paths).unwrap());
+        let bus = crate::bus::EventBus::new(8);
+        let catalog = crate::market::catalog::MarketCatalog::new(bus);
+        catalog.store(
+            "arcus",
+            vec![
+                crate::core::market::MarketInfo {
+                    exchange_id: "arcus".into(),
+                    symbol: "BTC-USD".into(),
+                    base_symbol: "BTC".into(),
+                    market_id: None,
+                    settlement_currency: "USDC".into(),
+                    max_leverage: Some(20.0),
+                    tick_size: Some(0.1),
+                    step_size: Some(0.001),
+                    min_notional: Some(10.0),
+                    bid_px: None,
+                    ask_px: None,
+                    mid_px: Some(100_000.0),
+                    mark_px: Some(100_000.0),
+                    index_px: Some(100_000.0),
+                    funding_rate_raw: Some(0.0),
+                    funding_interval_hours: Some(1.0),
+                    funding_1h: Some(0.0),
+                    funding_apr: Some(0.0),
+                    next_funding_time: None,
+                    volume_24h_usd: None,
+                    open_interest_usd: None,
+                    change_24h: None,
+                    quote_at: None,
+                    updated_at: 0,
+                    maintenance_margin_fraction: None,
+                    next_funding_rate: None,
+                },
+                crate::core::market::MarketInfo {
+                    exchange_id: "arcus".into(),
+                    symbol: "ETH-USD".into(),
+                    base_symbol: "ETH".into(),
+                    market_id: None,
+                    settlement_currency: "USDC".into(),
+                    max_leverage: Some(20.0),
+                    tick_size: Some(0.1),
+                    step_size: Some(0.001),
+                    min_notional: Some(10.0),
+                    bid_px: None,
+                    ask_px: None,
+                    mid_px: Some(3_000.0),
+                    mark_px: Some(3_000.0),
+                    index_px: Some(3_000.0),
+                    funding_rate_raw: Some(0.0),
+                    funding_interval_hours: Some(1.0),
+                    funding_1h: Some(0.0),
+                    funding_apr: Some(0.0),
+                    next_funding_time: None,
+                    volume_24h_usd: None,
+                    open_interest_usd: None,
+                    change_24h: None,
+                    quote_at: None,
+                    updated_at: 0,
+                    maintenance_margin_fraction: None,
+                    next_funding_rate: None,
+                },
+            ],
+        );
+        catalog.store(
+            "hyperliquid",
+            vec![crate::core::market::MarketInfo {
+                exchange_id: "hyperliquid".into(),
+                symbol: "ETH".into(),
+                base_symbol: "ETH".into(),
+                market_id: None,
+                settlement_currency: "USDC".into(),
+                max_leverage: Some(20.0),
+                tick_size: Some(0.1),
+                step_size: Some(0.001),
+                min_notional: Some(10.0),
+                bid_px: None,
+                ask_px: None,
+                mid_px: Some(3_000.0),
+                mark_px: Some(3_000.0),
+                index_px: Some(3_000.0),
+                funding_rate_raw: Some(0.0),
+                funding_interval_hours: Some(1.0),
+                funding_1h: Some(0.0),
+                funding_apr: Some(0.0),
+                next_funding_time: None,
+                volume_24h_usd: None,
+                open_interest_usd: None,
+                change_24h: None,
+                quote_at: None,
+                updated_at: 0,
+                maintenance_margin_fraction: None,
+                next_funding_rate: None,
+            }],
+        );
+        let inst = StrategyInstance {
+            id: "rot-stale-sym".into(),
+            pair_id: None,
+            kind: "rotation".into(),
+            mode: "auto".into(),
+            leg_a: crate::strategy::LegRef {
+                account_id: "a".into(),
+                exchange_id: "arcus".into(),
+                symbol: "BTC-USD".into(), // stale relative to active_symbol=ETH
+            },
+            leg_b: crate::strategy::LegRef {
+                account_id: "b".into(),
+                exchange_id: "hyperliquid".into(),
+                symbol: "".into(),
+            },
+            active_symbol: Some("ETH".into()),
+            params: crate::strategy::SpreadParams::default(),
+            rotation_params: Some(RotationParams::default()),
+            enabled: true,
+            record_only: false,
+            created_at: 0,
+        };
+        let mut st = RotationState {
+            phase: RotationPhase::Reconciling,
+            active_symbol: Some("ETH".into()),
+            leg_a_symbol: None,
+            leg_b_symbol: None,
+            ..Default::default()
+        };
+        let resolved = resolve_and_backfill_leg_symbols(&catalog, &mut st, &inst, "ETH").unwrap();
+        assert_eq!(resolved, ("ETH-USD".to_string(), "ETH".to_string()));
+        drop(engine);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn accrue_final_funding_on_close_accrues_intra_hour_pro_rata_delta() {
+        let mut st = closing_state();
+        let start_ms = 3_600_000 * 10 + 5_000; // 10:00:05
+        let close_ms = start_ms + 3_590_000; // ~59m50s later, same hour bucket
+        st.last_funding_bucket = Some(start_ms / 3_600_000);
+        st.last_funding_ts_ms = Some(start_ms);
+        st.accrued_funding_usd = 0.05;
+
+        let row = RotationSignalRow {
+            symbol: "BTC".into(),
+            leg_a_symbol: "BTC".into(),
+            leg_b_symbol: "BTC-USD".into(),
+            direction: "longAShortB".into(),
+            direction_label: "多A空B".into(),
+            tradable: true,
+            block_reasons: vec![],
+            rank_score: 1.0,
+            rate_a_1h_bps: 0.0,
+            rate_b_1h_bps: 10.0,
+            gross_spread_1h_bps: 10.0,
+            gross_apr_pct: 876.0,
+            net_apr_pct: 800.0,
+            next_apr_pct: None,
+            next_funding_time_ms: None,
+            round_trip_fee_bps: 10.0,
+            breakeven_hours: Some(1.0),
+            floor_rate_warning: false,
+            mark_px: 100_000.0,
+            safe_leverage: 5.0,
+            corridor_pct: 10.0,
+            close_corridor_pct: 1.5,
+            upper_liq_px: 110_000.0,
+            lower_liq_px: 90_000.0,
+            target_notional_usd: 10_000.0,
+            target_qty: 0.1,
+            basis_bps: Some(0.0),
+            raw_basis_bps: Some(0.0),
+            depth_cost_bps: Some(1.0),
+            volume_24h_usd: None,
+            maker_leg_label: "A 腿 Maker".into(),
+            recv_next_funding_ms: None,
+            pay_next_funding_ms: None,
+            elastic_tp_bps: 0.0,
+            auto_hold_min: 60.0,
+            auto_hold_max: 120.0,
+            auto_maker_timeout_sec: 60.0,
+            volume_score: 0.5,
+            funding_score: 0.5,
+            auto_depth_cap_bps: 4.0,
+            expected_net_usd: 0.0,
+            effective_cost_bps: 0.0,
+            stress_cost_bps: 0.0,
+            optimal_qty_ratio: 1.0,
+            optimal_hold_hours: 0.0,
+            diffusion_horizon_hours: 24.0,
+            expected_net_bps: 1.0,
+            has_fresh_book: true,
+        };
+
+        accrue_final_funding_on_close(&mut st, close_ms, 10_000.0, 100_000.0, Some(&row));
+        let expected_delta = 10_000.0 * (10.0 / 10_000.0) * (3_590_000.0 / 3_600_000.0);
+        assert!((st.accrued_funding_usd - (0.05 + expected_delta)).abs() < 1e-9);
+        assert_eq!(st.last_funding_ts_ms, Some(close_ms));
+    }
+
+    #[test]
+    fn compute_flat_close_totals_prefers_tranches_without_double_counting_cached_pnl() {
+        let mut st = closing_state();
+        st.target_qty = Some(1.0);
+        st.anchor_px = Some(100_000.0);
+        st.closed_tranche_notional_usd = 60_000.0;
+        st.closed_tranche_fee_usd = 18.0;
+        st.closed_tranche_pnl_usd = 120.0;
+
+        let (notional, fee, pnl) =
+            compute_flat_close_totals(&st, Some((999.0, 42.0)), 100_000.0, 10.0);
+        assert!((notional - 60_000.0).abs() < 1e-9);
+        assert!((fee - 18.0).abs() < 1e-9);
+        assert!((pnl - 120.0).abs() < 1e-9);
+
+        // When no closed tranches were recorded, fall back to target_qty/anchor_px and cached_pnl.
+        let mut empty = closing_state();
+        empty.target_qty = Some(0.5);
+        empty.anchor_px = Some(100_000.0);
+        let (notional2, fee2, pnl2) =
+            compute_flat_close_totals(&empty, Some((-25.0, 15.0)), 100_000.0, 10.0);
+        let expected_notional = position_notional_usd(0.5, 0.5, 100_000.0);
+        assert!((notional2 - expected_notional).abs() < 1e-9);
+        assert!((fee2 - 15.0).abs() < 1e-9);
+        assert!((pnl2 - (-25.0)).abs() < 1e-9);
+    }
+
+    #[test]
+    fn sum_leg_positions_aggregates_dual_side_entries() {
+        use crate::core::types::LivePosition;
+
+        let positions = vec![
+            LivePosition {
+                symbol: "BTC".into(),
+                side: "long".into(),
+                qty: 0.6,
+                entry_price: 100_000.0,
+                mark_price: 101_000.0,
+                unrealized_pnl: 600.0,
+                leverage: None,
+                liquidation_price: None,
+                margin_used: None,
+                is_isolated: None,
+                cum_funding_usd: None,
+            },
+            LivePosition {
+                symbol: "btc".into(),
+                side: "short".into(),
+                qty: 0.25,
+                entry_price: 100_500.0,
+                mark_price: 101_000.0,
+                unrealized_pnl: -125.0,
+                leverage: None,
+                liquidation_price: None,
+                margin_used: None,
+                is_isolated: None,
+                cum_funding_usd: None,
+            },
+            LivePosition {
+                symbol: "ETH".into(),
+                side: "long".into(),
+                qty: 10.0,
+                entry_price: 3_000.0,
+                mark_price: 3_000.0,
+                unrealized_pnl: 999.0,
+                leverage: None,
+                liquidation_price: None,
+                margin_used: None,
+                is_isolated: None,
+                cum_funding_usd: None,
+            },
+        ];
+
+        let (net_qty, upnl, mark_px) = sum_leg_positions(&positions, "BTC");
+        assert!((net_qty - 0.35).abs() < 1e-9);
+        assert!((upnl - 475.0).abs() < 1e-9);
+        assert_eq!(mark_px, Some(101_000.0));
+    }
+
+    #[test]
+    fn resolve_cached_close_pnl_prefers_fallback_upnl_over_stale_cache() {
+        // Stale WS uPnL (-12.0) must not shadow authoritative REST fallback uPnL (+34.5);
+        // when fallback fee <= 0.0, keep the cached WS fee estimate (1.25).
+        assert_eq!(
+            resolve_cached_close_pnl(Some((-12.0, 1.25)), Some((34.5, 0.0))),
+            Some((34.5, 1.25))
+        );
+        // When fallback provides a positive fee, prefer both fallback values.
+        assert_eq!(
+            resolve_cached_close_pnl(Some((-12.0, 1.25)), Some((34.5, 2.5))),
+            Some((34.5, 2.5))
+        );
+        // Fall back cleanly when only one side is present.
+        assert_eq!(
+            resolve_cached_close_pnl(None, Some((10.0, 0.5))),
+            Some((10.0, 0.5))
+        );
+        assert_eq!(
+            resolve_cached_close_pnl(Some((-5.0, 0.75)), None),
+            Some((-5.0, 0.75))
+        );
+        assert_eq!(resolve_cached_close_pnl(None, None), None);
+    }
+
+    #[test]
+    fn record_cycle_after_holding_tick_uses_pre_step_state() {
+        let params = RotationParams {
+            ..RotationParams::default()
+        };
+        let state = RotationState {
+            phase: RotationPhase::Holding,
+            active_symbol: Some("BTC".to_string()),
+            leg_a_symbol: Some("BTC".to_string()),
+            leg_b_symbol: Some("BTC-USD".to_string()),
+            direction: Some(DirectionChoice::LongAShortB),
+            target_qty: Some(2.0),
+            anchor_px: Some(100.0),
+            opened_at_ms: Some(1_000),
+            accrued_funding_usd: 4.5,
+            ledger_funding_usd: None,
+            last_ledger_reconcile_ms: None,
+            last_settled_ms_a: None,
+            last_settled_ms_b: None,
+            mild_neg_since_ms: None,
+            entry_fee_usd: None,
+            last_funding_ts_ms: Some(2_000),
+            closed_tranche_notional_usd: 150.0,
+            closed_tranche_fee_usd: 1.5,
+            closed_tranche_pnl_usd: 12.0,
+            ..RotationState::default()
+        };
+        let mut pre_step_state = state.clone();
+        let (s_next, cmds) = step(
+            &state,
+            RotationEvent::HoldingTick {
+                now_ms: 5_000,
+                legs: crate::strategy::rotation::state_machine::ObservedLegs {
+                    qty_a: 0.0,
+                    qty_b: 0.0,
+                    mark_px: 105.0,
+                    unrealized_pnl_usd: 0.0,
+                    est_round_trip_cost_usd: 0.0,
+                    accrued_funding_usd: 4.5,
+                    settled_funding_usd: None,
+                    elastic_tp_bps: None,
+                    pay_next_funding_ms: None,
+                    next_settlement_carry_bps: None,
+                    auto_hold_min: None,
+                    auto_hold_max: None,
+                },
+                step_a: 0.001,
+                step_b: 0.001,
+                corridor: None,
+                current_gross_apr_pct: Some(10.0),
+                current_net_apr_pct: Some(5.0),
+                next_funding_time_ms: None,
+                switch_migration_justified: false,
+            },
+            &params,
+        );
+        assert_eq!(s_next.phase, RotationPhase::Cooldown);
+        assert!(
+            cmds.iter()
+                .any(|c| matches!(c, RotationCommand::RecordCycle { .. })),
+            "expected RecordCycle command on flat HoldingTick, got {cmds:?}"
+        );
+        // Post-step Idle state has wiped tranche/funding/target fields.
+        assert_eq!(s_next.closed_tranche_notional_usd, 0.0);
+        assert_eq!(s_next.accrued_funding_usd, 0.0);
+        // Pre-step snapshot retains intact totals for complete_rotation_close.
+        let (notional, fee, pnl) = compute_flat_close_totals(&pre_step_state, None, 105.0, 10.0);
+        assert!((notional - 150.0).abs() < 1e-9);
+        assert!((fee - 1.5).abs() < 1e-9);
+        assert!((pnl - 12.0).abs() < 1e-9);
+        assert!((pre_step_state.accrued_funding_usd - 4.5).abs() < 1e-9);
+        assert_eq!(pre_step_state.target_qty, Some(2.0));
+        assert_eq!(pre_step_state.anchor_px, Some(100.0));
+        assert_eq!(pre_step_state.last_funding_ts_ms, Some(2_000));
+        // Also verify pre_step_state without tranches preserves notional from target_qty * anchor_px.
+        pre_step_state.closed_tranche_notional_usd = 0.0;
+        pre_step_state.closed_tranche_fee_usd = 0.0;
+        pre_step_state.closed_tranche_pnl_usd = 0.0;
+        let (raw_notional, _, _) = compute_flat_close_totals(&pre_step_state, None, 105.0, 10.0);
+        assert!((raw_notional - 200.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn compute_reconcile_fill_tranche_conserves_per_leg_upnl_notional_and_round_trip_fees() {
+        let fees_a = (0.0005, 0.0002);
+        let fees_b = (0.0004, 0.0001);
+        // Tick 1: Leg A (uPnL +100) flattens 0.4 of 1.0 @ 102; Leg B (uPnL -90) fails (0.0 filled).
+        let (n1, f1, u1) = compute_reconcile_fill_tranche(&ReconcileFillTrancheInput {
+            filled_a: 0.4,
+            filled_b: 0.0,
+            pre_qa: 1.0,
+            pre_qb: -1.0,
+            px_a: 102.0,
+            px_b: 100.0,
+            upnl_a: 100.0,
+            upnl_b: -90.0,
+            mode: MakerLegMode::LegA,
+            fees_a,
+            fees_b,
+            caps: (true, true),
+        });
+        // Tick 2: Leg A remaining 0.6 (uPnL +60) @ 102 and Leg B 1.0 (uPnL -90) @ 100 flatten.
+        let (n2, f2, u2) = compute_reconcile_fill_tranche(&ReconcileFillTrancheInput {
+            filled_a: 0.6,
+            filled_b: 1.0,
+            pre_qa: 0.6,
+            pre_qb: -1.0,
+            px_a: 102.0,
+            px_b: 100.0,
+            upnl_a: 60.0,
+            upnl_b: -90.0,
+            mode: MakerLegMode::LegA,
+            fees_a,
+            fees_b,
+            caps: (true, true),
+        });
+        // Total notional = 0.5 * (1.0 * 102 + 1.0 * 100) = 101.0 (no 1.4x inflation).
+        assert!(((n1 + n2) - 101.0).abs() < 1e-9, "got notional {}", n1 + n2);
+        // Round-trip fee (LegA maker entry + taker exit; LegB taker entry + taker exit):
+        // 1.0 * 102 * (0.0002 + 0.0005) + 1.0 * 100 * (0.0004 + 0.0004) = 0.0714 + 0.08 = 0.1514.
+        assert!(((f1 + f2) - 0.1514).abs() < 1e-9, "got fee {}", f1 + f2);
+        // Total uPnL = +40 + (+60 - 90) = +10.0 (no cross-leg skew).
+        assert!(((u1 + u2) - 10.0).abs() < 1e-9, "got upnl {}", u1 + u2);
+        // Tick 3 stale REST zero-fill adds nothing (no double-counting).
+        let (n3, f3, u3) = compute_reconcile_fill_tranche(&ReconcileFillTrancheInput {
+            filled_a: 0.0,
+            filled_b: 0.0,
+            pre_qa: 1.0,
+            pre_qb: -1.0,
+            px_a: 102.0,
+            px_b: 100.0,
+            upnl_a: 100.0,
+            upnl_b: -90.0,
+            mode: MakerLegMode::LegA,
+            fees_a,
+            fees_b,
+            caps: (true, true),
+        });
+        assert_eq!((n3, f3, u3), (0.0, 0.0, 0.0));
+    }
+
+    #[test]
+    fn negative_maker_rebates_and_both_maker_cap_fallback_conserve_fees() {
+        let fees_a = (0.0003, -0.0005); // 3 bps taker, -5 bps maker rebate
+        let fees_b = (0.0002, -0.0004); // 2 bps taker, -4 bps maker rebate
+
+        // BothMaker with both supporting post-only prices realistic 1-maker + 1-taker:
+        // min(-5 + 2, 3 - 4) = -3 bps/side => (-0.0005, 0.0002).
+        assert_eq!(
+            entry_leg_fee_rates_with_caps(MakerLegMode::BothMaker, fees_a, fees_b, (true, true)),
+            (-0.0005, 0.0002)
+        );
+        // BothMaker when Leg A lacks post-only falls back to Leg B maker -> (taker_a, maker_b).
+        assert_eq!(
+            entry_leg_fee_rates_with_caps(MakerLegMode::BothMaker, fees_a, fees_b, (false, true)),
+            (0.0003, -0.0004)
+        );
+        assert_eq!(
+            entry_leg_fee_rates(MakerLegMode::BothMaker, fees_a, fees_b),
+            (-0.0005, 0.0002)
+        );
+
+        // Compute reconcile fill tranche fee using realistic 1-maker + 1-taker entry rates
+        // and verify net negative fee (rebate exceeding taker fee) is preserved without clamping.
+        let fees_reb_a = (0.0001, -0.0006);
+        let fees_reb_b = (0.0001, -0.0004);
+        let (_, fee, _) = compute_reconcile_fill_tranche(&ReconcileFillTrancheInput {
+            filled_a: 1.0,
+            filled_b: 1.0,
+            pre_qa: 1.0,
+            pre_qb: -1.0,
+            px_a: 100.0,
+            px_b: 100.0,
+            upnl_a: 0.0,
+            upnl_b: 0.0,
+            mode: MakerLegMode::BothMaker,
+            fees_a: fees_reb_a,
+            fees_b: fees_reb_b,
+            caps: (true, true),
+        });
+        // Cheaper 1M+1T entry is (-0.0006, 0.0001).
+        // A: 100 * (-0.0006 + 0.0001) = -0.05; B: 100 * (0.0001 + 0.0001) = +0.02 => -0.03
+        assert!(
+            (fee - (-0.03)).abs() < 1e-12,
+            "expected -0.03 rebate, got {fee}"
+        );
+
+        // Flat close totals preserve negative cached rebate and negative fallback_fee_bps.
+        let st = RotationState::default();
+        let (_, flat_fee, _) = compute_flat_close_totals(&st, Some((1.0, -0.5)), 100.0, -18.0);
+        assert!((flat_fee - (-0.5)).abs() < 1e-12);
+        let st2 = RotationState {
+            target_qty: Some(1.0),
+            anchor_px: Some(100.0),
+            ..Default::default()
+        };
+        let (_, fb_fee, _) = compute_flat_close_totals(&st2, None, 100.0, -18.0);
+        assert!((fb_fee - (-0.18)).abs() < 1e-12);
+
+        // Persisted rotation cycle preserves negative fee so net_pnl increases by rebate.
+        let env = crate::strategy::testkit::pair_env(1_000, crate::strategy::testkit::input());
+        record_completed_rotation_cycle(
+            &env.db,
+            &env.instance,
+            &CompletedCycleInput {
+                symbol: "BTC",
+                direction: Some(DirectionChoice::LongAShortB),
+                reason: "take_profit",
+                urgent: false,
+                opened_at_ms: Some(1_000),
+                notional_usd: 1_000.0,
+                fee_usd: -0.5,
+                realized_price_pnl_usd: 2.0,
+                accrued_funding_usd: 0.3,
+                now_ms: 2_000,
+            },
+        );
+        let recs = env.db.list_strategy_records(5).expect("list records");
+        assert_eq!(recs.len(), 1);
+        assert!((recs[0].fee_usd - (-0.5)).abs() < 1e-12);
+        assert!((recs[0].net_pnl_usd - 2.8).abs() < 1e-12);
+    }
+
+    #[test]
+    fn compute_residual_flatten_tranche_accounts_for_imbalanced_legs() {
+        let (notional, fee) = compute_residual_flatten_tranche(0.4, 0.2, 100.0, 0.0005, 0.0004);
+        assert!((notional - 40.0).abs() < 1e-9);
+        // 40 * 0.0005 + 20 * 0.0004 = 0.02 + 0.008 = 0.028
+        assert!((fee - 0.028).abs() < 1e-9);
+    }
+
+    #[tokio::test]
+    async fn reconcile_real_funding_payments_overwrites_on_dual_ok_and_falls_back_otherwise() {
+        use crate::core::error::{VenueError, VenueResult};
+        use crate::core::types::{FundingPayment, Order, OrderInfo, OrderRequest, TradeInfo};
+        use crate::venues::ExchangeAdapter;
+
+        struct FundingStub {
+            id: &'static str,
+            resp: Mutex<Result<Vec<FundingPayment>, String>>,
+        }
+
+        #[async_trait::async_trait]
+        impl ExchangeAdapter for FundingStub {
+            fn id(&self) -> &str {
+                self.id
+            }
+            fn name(&self) -> &str {
+                self.id
+            }
+            async fn connect(&self) -> VenueResult<()> {
+                Ok(())
+            }
+            async fn disconnect(&self) -> VenueResult<()> {
+                Ok(())
+            }
+            async fn get_open_orders(&self, _: &str) -> VenueResult<Vec<Order>> {
+                Ok(vec![])
+            }
+            async fn place_order(&self, _: OrderRequest) -> VenueResult<Order> {
+                Err(VenueError::Unsupported("stub"))
+            }
+            async fn cancel_order(&self, _: &str, _: &str, _: &str) -> VenueResult<()> {
+                Ok(())
+            }
+            async fn query_fills(&self, _: &str, _: &str) -> VenueResult<Vec<TradeInfo>> {
+                Ok(vec![])
+            }
+            async fn query_funding_payments(
+                &self,
+                _: &str,
+                _: &str,
+                _: i64,
+            ) -> VenueResult<Vec<FundingPayment>> {
+                lock_recover(&self.resp)
+                    .clone()
+                    .map_err(VenueError::transport)
+            }
+            async fn query_order_by_cloid(&self, _: &str, _: &str) -> VenueResult<OrderInfo> {
+                Err(VenueError::Unsupported("stub"))
+            }
+        }
+
+        let env = crate::strategy::testkit::pair_env(1_000, crate::strategy::testkit::input());
+        let stub_a = Arc::new(FundingStub {
+            id: "lighter",
+            resp: Mutex::new(Ok(vec![FundingPayment {
+                symbol: "BTC".into(),
+                amount_usd: 1.75,
+                ts_ms: 4_000_000,
+            }])),
+        });
+        let stub_b = Arc::new(FundingStub {
+            id: "arcus",
+            resp: Mutex::new(Ok(vec![FundingPayment {
+                symbol: "BTC-USD".into(),
+                amount_usd: -0.50,
+                ts_ms: 4_000_000,
+            }])),
+        });
+        let sync = crate::market::sync::SyncManager::new();
+        sync.insert(env.instance.leg_a.account_id.clone(), stub_a.clone());
+        sync.insert(env.instance.leg_b.account_id.clone(), stub_b.clone());
+
+        let mut st = RotationState {
+            opened_at_ms: Some(1_000),
+            accrued_funding_usd: 0.99,
+            ledger_funding_usd: None,
+            last_ledger_reconcile_ms: None,
+            last_settled_ms_a: None,
+            last_settled_ms_b: None,
+            mild_neg_since_ms: None,
+            entry_fee_usd: None,
+            ..Default::default()
+        };
+        assert!(
+            reconcile_real_funding_payments_with_sync(
+                &sync,
+                &env.instance,
+                &mut st,
+                "BTC",
+                "BTC-USD"
+            )
+            .await
+        );
+        assert!((st.accrued_funding_usd - 1.25).abs() < 1e-12);
+
+        // One leg error -> preserve existing local accrued_funding_usd.
+        *lock_recover(&stub_b.resp) = Err("timeout".to_string());
+        st.accrued_funding_usd = 2.50;
+        assert!(
+            !reconcile_real_funding_payments_with_sync(
+                &sync,
+                &env.instance,
+                &mut st,
+                "BTC",
+                "BTC-USD"
+            )
+            .await
+        );
+        assert!((st.accrued_funding_usd - 2.50).abs() < 1e-12);
+
+        // Both empty (intra-hour before first settlement) -> preserve local estimate.
+        *lock_recover(&stub_a.resp) = Ok(vec![]);
+        *lock_recover(&stub_b.resp) = Ok(vec![]);
+        assert!(
+            !reconcile_real_funding_payments_with_sync(
+                &sync,
+                &env.instance,
+                &mut st,
+                "BTC",
+                "BTC-USD"
+            )
+            .await
+        );
+        assert!((st.accrued_funding_usd - 2.50).abs() < 1e-12);
+    }
+
+    #[test]
+    fn select_best_idle_candidate_skips_spiked_rank1_and_picks_sustained_rank2() {
+        let mut spike_row = sample_signal_row("SPIKE", "longAShortB", true, 10.0, 12.0);
+        spike_row.net_apr_pct = 700.0;
+        let sustained_row = sample_signal_row("GOOD", "longAShortB", true, 4.0, 12.0);
+        let mut spread_rings = HashMap::new();
+        let mut r_spike = FundingSpreadRing::default();
+        for i in 0..9 {
+            r_spike.push(i * 7_000, 0.2);
+        }
+        r_spike.push(63_000, 10.0);
+        spread_rings.insert("s1:SPIKE:longAShortB".into(), r_spike);
+        let mut r_good = FundingSpreadRing::default();
+        for i in 0..10 {
+            r_good.push(i * 7_000, 4.0);
+        }
+        spread_rings.insert("s1:GOOD:longAShortB".into(), r_good);
+
+        let params = RotationParams {
+            min_apr_pct: 20.0,
+            ..Default::default()
+        };
+        let state = RotationState::default();
+        let rows = [spike_row.clone(), sustained_row];
+        let picked =
+            select_best_idle_candidate(&rows, &state, &mut spread_rings, "s1", &params, 64_000)
+                .expect("must skip spiked rank-1 and pick rank-2");
+        assert_eq!(picked.symbol, "GOOD");
+
+        // When only spiked candidates exist, return Err(Some(note)).
+        let only_spike = [spike_row];
+        let err = select_best_idle_candidate(
+            &only_spike,
+            &state,
+            &mut spread_rings,
+            "s1",
+            &params,
+            64_000,
+        )
+        .expect_err("must block spiked-only set");
+        assert!(err.is_some_and(|m| m.contains("SPIKE")));
+    }
+
+    #[test]
+    fn select_idle_candidates_for_timing_returns_top5_within_15pct_score() {
+        let mut rows = Vec::new();
+        let mut spread_rings = HashMap::new();
+        // Use real omega_rank_score_tiered (+1_000_000 tier offset) so regression against
+        // naive rank_score * 0.85 scaling is permanently guarded (INV-12).
+        for (sym, util) in [
+            ("C1", 0.95),
+            ("C2", 0.88),
+            ("C3", 0.81),
+            ("C4", 0.80), // < 85% of 0.95 (0.8075) => excluded even with +1_000_000 rank_score
+            ("JUNK", 0.005),
+        ] {
+            let mut r = sample_signal_row(sym, "longAShortB", true, 5.0, 10.0);
+            r.volume_score = util;
+            r.funding_score = util;
+            r.rank_score = crate::strategy::funding::omega_rank_score_tiered(
+                true, true, 1.0, util, util, 200.0,
+            );
+            rows.push(r);
+            let mut ring = FundingSpreadRing::default();
+            for i in 0..10 {
+                ring.push(i * 7_000, 5.0);
+            }
+            spread_rings.insert(format!("s1:{sym}:longAShortB"), ring);
+        }
+        let params = RotationParams {
+            min_apr_pct: 0.0,
+            ..Default::default()
+        };
+        let state = RotationState::default();
+        let picked = select_idle_candidates_for_timing(
+            &rows,
+            &state,
+            &mut spread_rings,
+            "s1",
+            &params,
+            64_000,
+            |_| 1.0,
+        )
+        .expect("must return top candidates within 15% utility tolerance");
+        let syms: Vec<&str> = picked.iter().map(|r| r.symbol.as_str()).collect();
+        assert_eq!(syms, vec!["C1", "C2", "C3"]);
+    }
+
+    #[test]
+    fn hourly_funding_reconcile_waits_30s_past_hour_retries_on_failure_and_locks_on_success() {
+        let hour = 3_600_000i64;
+        // Opened at 10:55 (5 minutes before 11:00 settlement).
+        let opened = 10 * hour + 55 * 60_000;
+        // Same hour (10:59) -> None.
+        assert_eq!(
+            should_attempt_hourly_funding_reconcile(
+                Some(opened),
+                10 * hour + 59 * 60_000,
+                None,
+                None
+            ),
+            None
+        );
+        // Right after 11:00 (< 30s posting delay) -> None.
+        assert_eq!(
+            should_attempt_hourly_funding_reconcile(Some(opened), 11 * hour + 5_000, None, None),
+            None
+        );
+        // At 11:00:30 -> triggers bucket 11 even though held < 60m!
+        assert_eq!(
+            should_attempt_hourly_funding_reconcile(Some(opened), 11 * hour + 30_000, None, None),
+            Some(11)
+        );
+        // Failed attempt at 11:00:30 throttles retry for 60s.
+        assert_eq!(
+            should_attempt_hourly_funding_reconcile(
+                Some(opened),
+                11 * hour + 60_000,
+                None,
+                Some(11 * hour + 30_000)
+            ),
+            None
+        );
+        // Retries at 11:01:30 after cooldown.
+        assert_eq!(
+            should_attempt_hourly_funding_reconcile(
+                Some(opened),
+                11 * hour + 90_000,
+                None,
+                Some(11 * hour + 30_000)
+            ),
+            Some(11)
+        );
+        // Once bucket 11 succeeded, stays locked until 12:00:30.
+        assert_eq!(
+            should_attempt_hourly_funding_reconcile(
+                Some(opened),
+                11 * hour + 30 * 60_000,
+                Some(11),
+                Some(11 * hour + 90_000)
+            ),
+            None
+        );
+        assert_eq!(
+            should_attempt_hourly_funding_reconcile(
+                Some(opened),
+                12 * hour + 30_000,
+                Some(11),
+                Some(11 * hour + 90_000)
+            ),
+            Some(12)
+        );
+    }
+
+    #[test]
+    fn idle_wanted_stream_keys_includes_surging_tier3_symbol_without_book() {
+        // 5 stale/zero-carry symbols hold fresh books (Tier 2), while SURGE has +1000% APR
+        // but no book yet (Tier 3, ranked #6). SURGE MUST still receive a WS subscription slot!
+        let mut rows: Vec<RotationSignalRow> = (1..=5)
+            .map(|i| {
+                let mut r = sample_signal_row(&format!("DEAD{i}"), "longAShortB", false, 0.0, 0.0);
+                r.gross_apr_pct = 0.0;
+                r.has_fresh_book = true;
+                r.rank_score = -10.0;
+                r
+            })
+            .collect();
+        let mut surge = sample_signal_row("SURGE", "longAShortB", false, 11.4, 0.0);
+        surge.gross_apr_pct = 1000.0;
+        surge.has_fresh_book = false;
+        surge.rank_score = -99_999.0;
+        rows.push(surge);
+
+        let keys = idle_wanted_stream_keys(&rows, "hyperliquid", "arcus");
+        assert!(
+            keys.contains(&("hyperliquid".into(), "SURGE".into()))
+                && keys.contains(&("arcus".into(), "SURGE-USD".into())),
+            "surging Tier-3 symbol must grab WS book slot via prior exploration, keys={keys:?}"
+        );
+    }
+
+    #[test]
+    fn settled_funding_fails_closed_pre_boundary_and_falls_back_post_boundary() {
+        let hour = 3_600_000i64;
+        let opened = 10 * hour + 15 * 60_000; // 10:15 UTC
+        let catalog = crate::market::catalog::MarketCatalog::new(crate::bus::EventBus::new(16));
+        let inst = crate::strategy::testkit::pair_env(opened, crate::strategy::testkit::input()).instance;
+        let mut state = RotationState {
+            phase: RotationPhase::Holding,
+            direction: Some(DirectionChoice::LongAShortB),
+            opened_at_ms: Some(opened),
+            accrued_funding_usd: 2.5,
+            ledger_funding_usd: None,
+            ..Default::default()
+        };
+        let row = sample_signal_row("BTC", "longAShortB", true, 5.0, 2.0);
+        // Before first UTC hour boundary: fails closed to Some(0.0) so phantom linear accrual cannot trigger TP.
+        let pre = compute_effective_settled_funding_usd(&SettledFundingCtx {
+            state: &state,
+            inst: &inst,
+            catalog: &catalog,
+            sym_a: "BTC",
+            sym_b: "BTC-USD",
+            cur_row: Some(&row),
+            notional_usd: 1_000.0,
+            ts: 10 * hour + 45 * 60_000,
+        });
+        assert_eq!(pre, Some(0.0));
+        // After crossing 11:00:30 with no REST ledger (e.g. Lighter/Arcus/Ondo): returns None so HoldingTick falls back to accrued_funding_usd.
+        let post = compute_effective_settled_funding_usd(&SettledFundingCtx {
+            state: &state,
+            inst: &inst,
+            catalog: &catalog,
+            sym_a: "BTC",
+            sym_b: "BTC-USD",
+            cur_row: Some(&row),
+            notional_usd: 1_000.0,
+            ts: 11 * hour + 30_000,
+        });
+        assert_eq!(post, None);
+        // With REST ledger present, always returns exact ledger value.
+        state.ledger_funding_usd = Some(1.75);
+        let ledger = compute_effective_settled_funding_usd(&SettledFundingCtx {
+            state: &state,
+            inst: &inst,
+            catalog: &catalog,
+            sym_a: "BTC",
+            sym_b: "BTC-USD",
+            cur_row: Some(&row),
+            notional_usd: 1_000.0,
+            ts: 11 * hour + 30_000,
+        });
+        assert_eq!(ledger, Some(1.75));
+    }
+}

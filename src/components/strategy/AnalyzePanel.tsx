@@ -1,47 +1,33 @@
-import React, { useMemo, useState } from "react";
-import { Button, Icon } from "../ui";
+import React, { useEffect, useMemo, useRef, useState } from "react";
+import { Icon } from "../ui";
 import { fmtNum1 } from "../../lib/format";
 import type { AutoPoolAnalysis, AutoPoolEntry, PremiumAnalysis, TriggerTier } from "../../lib/types";
-import type { AnalyzeTarget } from "../../store/useStrategyUiStore";
+
+export type SpreadAnalyzeTarget =
+  | { mode: "auto"; id?: string; legs: string; pool: AutoPoolAnalysis }
+  | { mode: "manual"; id?: string; legs: string; result: PremiumAnalysis };
 
 type AnalyzePanelProps = {
-  analysis: AnalyzeTarget;
-  onBack: () => void;
-  onRefresh?: () => void;
-  refreshing?: boolean;
+  analysis: SpreadAnalyzeTarget;
+  focusSymbol?: string | null;
+  embedded?: boolean;
 };
 
 function AnalyzeHeader({
   legs,
   subtitle,
-  onBack,
-  onRefresh,
-  refreshing,
 }: {
   legs: string;
   subtitle?: React.ReactNode;
-  onBack: () => void;
-  onRefresh?: () => void;
-  refreshing?: boolean;
 }) {
   return (
     <div className="shrink-0 flex flex-wrap items-center justify-between gap-2 pb-2.5 border-b border-ds-line">
       <div className="flex flex-wrap items-center gap-2.5">
-        <div className="text-base font-semibold text-ds-text-1">24h 标定分析</div>
+        <div className="text-base font-semibold text-ds-text-1">信号数据</div>
         <span className="text-xs px-2 py-0.5 rounded-ds-xs font-medium bg-ds-panel-2 text-ds-text-2 border border-ds-line-strong">
           {legs}
         </span>
         {subtitle}
-      </div>
-      <div className="flex items-center gap-2">
-        {onRefresh && (
-          <Button variant="secondary" size="sm" onClick={onRefresh} loading={refreshing}>
-            刷新分析
-          </Button>
-        )}
-        <Button variant="secondary" size="sm" onClick={onBack}>
-          返回列表
-        </Button>
       </div>
     </div>
   );
@@ -175,34 +161,51 @@ function TierMatrix({
 function AutoPoolView({
   legs,
   pool,
-  onBack,
-  onRefresh,
-  refreshing,
+  focusSymbol,
+  embedded = false,
 }: {
   legs: string;
   pool: AutoPoolAnalysis;
-  onBack: () => void;
-  onRefresh?: () => void;
-  refreshing?: boolean;
+  focusSymbol?: string | null;
+  embedded?: boolean;
 }) {
-  const [expandedSymbol, setExpandedSymbol] = useState<string | null>(null);
+  const [expandedSymbol, setExpandedSymbol] = useState<string | null>(focusSymbol ?? null);
+  const appliedFocusRef = useRef<string | null>(null);
+  const rowRefs = useRef<Map<string, HTMLTableRowElement>>(new Map());
   const topHit = useMemo(() => pool.entries.find((e) => e.isTopHit) ?? null, [pool.entries]);
   const highestReady = useMemo(() => pool.entries.find((e) => !e.isWarmup) ?? null, [pool.entries]);
 
+  useEffect(() => {
+    if (!focusSymbol) {
+      appliedFocusRef.current = null;
+      return;
+    }
+    const key = focusSymbol.toUpperCase();
+    if (appliedFocusRef.current === key) return;
+    const match = pool.entries.find(
+      (e) => !e.isWarmup && e.symbol.toUpperCase() === key,
+    );
+    if (!match) return;
+    appliedFocusRef.current = key;
+    setExpandedSymbol(match.symbol);
+    requestAnimationFrame(() => {
+      rowRefs.current.get(match.symbol)?.scrollIntoView?.({ block: "center" });
+    });
+  }, [focusSymbol, pool.entries]);
+
   return (
     <div className="h-full flex flex-col min-h-0 gap-2.5">
-      <AnalyzeHeader
-        legs={legs}
-        onBack={onBack}
-        onRefresh={onRefresh}
-        refreshing={refreshing}
-        subtitle={
-          <span className="text-xs num text-ds-text-3">
-            参数门槛：上轨 ≥ {fmtNum1(pool.minUpperBps)} / 下轨 ≥ {fmtNum1(pool.minLowerBps)} bps · 费率{" "}
-            {fmtNum1(pool.feesBps)} bps
-          </span>
-        }
-      />
+      {!embedded && (
+        <AnalyzeHeader
+          legs={legs}
+          subtitle={
+            <span className="text-xs num text-ds-text-3">
+              参数门槛：上轨 ≥ {fmtNum1(pool.minUpperBps)} / 下轨 ≥ {fmtNum1(pool.minLowerBps)} bps · 费率{" "}
+              {fmtNum1(pool.feesBps)} bps
+            </span>
+          }
+        />
+      )}
 
       <div className="shrink-0 grid grid-cols-2 lg:grid-cols-4 gap-2.5">
         <KpiTile label="录制池状态">
@@ -312,8 +315,20 @@ function AutoPoolView({
                   return (
                     <React.Fragment key={r.pairKey}>
                       <tr
+                        ref={(el) => {
+                          if (el) rowRefs.current.set(r.symbol, el);
+                          else rowRefs.current.delete(r.symbol);
+                        }}
+                        tabIndex={0}
+                        aria-expanded={expanded}
                         onClick={() => setExpandedSymbol(expanded ? null : r.symbol)}
-                        className={`border-t border-ds-line cursor-pointer transition-colors hover:bg-ds-hover ${
+                        onKeyDown={(ev) => {
+                          if (ev.key === "Enter" || ev.key === " ") {
+                            ev.preventDefault();
+                            setExpandedSymbol(expanded ? null : r.symbol);
+                          }
+                        }}
+                        className={`border-t border-ds-line cursor-pointer transition-colors hover:bg-ds-hover ds-focus-ring ${
                           expanded ? "bg-ds-hover" : ""
                         } ${r.isTopHit ? "shadow-[inset_2px_0_0_rgb(var(--ds-accent))]" : ""}`}
                       >
@@ -322,12 +337,12 @@ function AutoPoolView({
                         </td>
                         <td className={`py-2.5 px-3 font-semibold ${primaryCls}`}>
                           <span className="inline-flex items-center gap-1.5">
-                            <span>{r.symbol}</span>
                             <Icon
                               name={expanded ? "chevron-down" : "chevron-right"}
                               size={12}
                               className="text-ds-text-3"
                             />
+                            <span>{r.symbol}</span>
                           </span>
                         </td>
                         <td className="py-2.5 px-3 num text-ds-text-3">{r.minutes}m</td>
@@ -423,20 +438,16 @@ function AutoPoolView({
 function ManualSingleView({
   legs,
   result,
-  onBack,
-  onRefresh,
-  refreshing,
+  embedded = false,
 }: {
   legs: string;
   result: PremiumAnalysis;
-  onBack: () => void;
-  onRefresh?: () => void;
-  refreshing?: boolean;
+  embedded?: boolean;
 }) {
   const minTrip = Math.min(result.upper + 0.5 * result.lower, result.lower + 0.5 * result.upper);
   return (
     <div className="max-h-full overflow-y-auto space-y-3">
-      <AnalyzeHeader legs={legs} onBack={onBack} onRefresh={onRefresh} refreshing={refreshing} />
+      {!embedded && <AnalyzeHeader legs={legs} />}
 
       <div className="grid grid-cols-2 gap-2.5 lg:grid-cols-4 text-[13px]">
         <KpiTile label="24h 建议中线">
@@ -491,34 +502,26 @@ function ManualSingleView({
         <span className="text-xs text-ds-text-3">
           价差均值回归按近 24h 录制数据自动标定中线与上下轨，无需手动填入。
         </span>
-        <Button variant="secondary" size="sm" onClick={onBack}>
-          返回列表
-        </Button>
       </div>
     </div>
   );
 }
 
 /** In-page 24h calibration analysis view (Auto ranked pool + Manual single-symbol). */
-export default function AnalyzePanel({ analysis, onBack, onRefresh, refreshing }: AnalyzePanelProps) {
+export default function AnalyzePanel({
+  analysis,
+  focusSymbol,
+  embedded = false,
+}: AnalyzePanelProps) {
   if (analysis.mode === "auto") {
     return (
       <AutoPoolView
         legs={analysis.legs}
         pool={analysis.pool}
-        onBack={onBack}
-        onRefresh={onRefresh}
-        refreshing={refreshing}
+        focusSymbol={focusSymbol}
+        embedded={embedded}
       />
     );
   }
-  return (
-    <ManualSingleView
-      legs={analysis.legs}
-      result={analysis.result}
-      onBack={onBack}
-      onRefresh={onRefresh}
-      refreshing={refreshing}
-    />
-  );
+  return <ManualSingleView legs={analysis.legs} result={analysis.result} embedded={embedded} />;
 }

@@ -6,7 +6,6 @@
 
 use std::sync::Arc;
 
-use crate::core::market::MarketInfo;
 use crate::core::types::{AccountLive, OrderBook};
 use crate::execution::ExecDeps;
 
@@ -22,10 +21,6 @@ pub struct BookSnapshot {
 }
 
 impl BookSnapshot {
-    pub fn from_order_book(book: &OrderBook) -> Self {
-        Self::from_order_book_with_ts(book, book.ts)
-    }
-
     pub fn from_order_book_with_ts(book: &OrderBook, last_update_ms: i64) -> Self {
         Self {
             bids: book.bids.iter().map(|l| (l.0, l.1)).collect(),
@@ -62,16 +57,6 @@ pub struct MarketSpec {
     pub min_notional: Option<f64>,
 }
 
-impl MarketSpec {
-    pub fn from_row(row: &MarketInfo) -> Option<Self> {
-        let step = row.step_size.filter(|s| *s > 0.0)?;
-        Some(Self {
-            tick_size: row.tick_size.unwrap_or(0.0),
-            step_size: step,
-            min_notional: row.min_notional,
-        })
-    }
-}
 
 /// A book older than this (when connection has no heartbeat) is stale (10s).
 pub const BOOK_STALE_MS: i64 = 10_000;
@@ -87,9 +72,19 @@ pub fn effective_book_ts(exec: &ExecDeps, leg: &LegRef, book: &OrderBook) -> i64
         .unwrap_or(book.ts)
 }
 
-/// Freshness check for one leg using `max(book.ts, stream.alive_ts)`.
+/// Freshness and structural sanity check for one leg:
+/// fails closed on empty, non-finite, non-positive, or crossed books, and
+/// enforces two-tier stream freshness (`STREAM_STALE_MS` / `SYMBOL_QUIET_MAX_MS`).
 pub fn book_is_fresh(exec: &ExecDeps, leg: &LegRef, book: &OrderBook, now: i64) -> bool {
-    now - effective_book_ts(exec, leg, book) <= BOOK_STALE_MS
+    let (Some(bid_lvl), Some(ask_lvl)) = (book.bids.first(), book.asks.first()) else {
+        return false;
+    };
+    let (bid, ask) = (bid_lvl.0, ask_lvl.0);
+    if !bid.is_finite() || !ask.is_finite() || bid <= 0.0 || bid >= ask {
+        return false;
+    }
+    exec.streams
+        .is_fresh_at(&(leg.exchange_id.clone(), leg.symbol.clone()), Some(book.ts), now)
 }
 
 /// Verified inputs for one strategy evaluation round.
@@ -124,7 +119,7 @@ pub fn live_of(exec: &ExecDeps, account_id: &str) -> Option<AccountLive> {
 pub fn net_qty(live: &AccountLive, symbol: &str) -> f64 {
     live.positions
         .iter()
-        .filter(|p| p.symbol == symbol)
+        .filter(|p| p.symbol.eq_ignore_ascii_case(symbol))
         .map(|p| if p.side == "short" { -p.qty } else { p.qty })
         .sum()
 }
@@ -209,5 +204,66 @@ mod tests {
             spread::engine::check_ready(&exec, &inst, now, None),
             ReadyResult::Skip(_)
         ));
+    }
+
+    #[test]
+    fn book_is_fresh_fails_closed_on_empty_crossed_invalid_and_stalled_books() {
+        use crate::core::types::PriceLevel;
+
+        let now = now_ms();
+        let (exec, inst) = setup(now);
+        let leg = &inst.leg_a;
+        let mk = |bids: Vec<PriceLevel>, asks: Vec<PriceLevel>, ts: i64| OrderBook {
+            adapter_id: leg.exchange_id.clone(),
+            symbol: leg.symbol.clone(),
+            bids,
+            asks,
+            ts,
+        };
+
+        // Valid fresh book passes.
+        let valid = mk(vec![PriceLevel(100.0, 1.0)], vec![PriceLevel(100.5, 1.0)], now);
+        assert!(book_is_fresh(&exec, leg, &valid, now));
+
+        // Empty bids or asks fail closed.
+        let empty_bids = mk(vec![], vec![PriceLevel(100.5, 1.0)], now);
+        assert!(!book_is_fresh(&exec, leg, &empty_bids, now));
+        let empty_asks = mk(vec![PriceLevel(100.0, 1.0)], vec![], now);
+        assert!(!book_is_fresh(&exec, leg, &empty_asks, now));
+
+        // Crossed (bid == ask or bid > ask) fails closed.
+        let locked = mk(vec![PriceLevel(100.0, 1.0)], vec![PriceLevel(100.0, 1.0)], now);
+        assert!(!book_is_fresh(&exec, leg, &locked, now));
+        let crossed = mk(vec![PriceLevel(101.0, 1.0)], vec![PriceLevel(100.0, 1.0)], now);
+        assert!(!book_is_fresh(&exec, leg, &crossed, now));
+
+        // Non-positive or non-finite prices fail closed.
+        let zero_bid = mk(vec![PriceLevel(0.0, 1.0)], vec![PriceLevel(100.0, 1.0)], now);
+        assert!(!book_is_fresh(&exec, leg, &zero_bid, now));
+        let nan_ask = mk(vec![PriceLevel(100.0, 1.0)], vec![PriceLevel(f64::NAN, 1.0)], now);
+        assert!(!book_is_fresh(&exec, leg, &nan_ask, now));
+
+        // Stalled book (> 10s without socket heartbeat) fails closed.
+        let stale_no_hb = mk(
+            vec![PriceLevel(100.0, 1.0)],
+            vec![PriceLevel(100.5, 1.0)],
+            now - 15_000,
+        );
+        assert!(!book_is_fresh(&exec, leg, &stale_no_hb, now));
+
+        // Even with a fresh exchange socket heartbeat, a symbol stalled > 60s fails closed.
+        exec.streams.touch_alive_all(&leg.exchange_id, &std::collections::HashSet::new());
+        let quiet_ok = mk(
+            vec![PriceLevel(100.0, 1.0)],
+            vec![PriceLevel(100.5, 1.0)],
+            now - 30_000,
+        );
+        assert!(book_is_fresh(&exec, leg, &quiet_ok, now));
+        let stalled_over_60s = mk(
+            vec![PriceLevel(100.0, 1.0)],
+            vec![PriceLevel(100.5, 1.0)],
+            now - 65_000,
+        );
+        assert!(!book_is_fresh(&exec, leg, &stalled_over_60s, now));
     }
 }

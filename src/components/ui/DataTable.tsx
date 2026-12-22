@@ -1,4 +1,4 @@
-import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import { computeFixedWindow, computeWindow } from "../../lib/virtualWindow";
 
 const VIRTUAL_THRESHOLD = 200;
@@ -63,6 +63,13 @@ export default function DataTable({
   const heightAt = (i: number) => heightsRef.current.get(i) ?? ROW_ESTIMATE;
 
   useEffect(() => {
+    if (!virtualized) {
+      setScrollTop(0);
+      if (scrollRef.current) scrollRef.current.scrollTop = 0;
+    }
+  }, [virtualized]);
+
+  useEffect(() => {
     if (isRowsPath) return;
     for (const k of [...heightsRef.current.keys()]) {
       if (k >= count) heightsRef.current.delete(k);
@@ -105,50 +112,102 @@ export default function DataTable({
       ? childArray!.slice(win.start, win.end).map((g, k) => tagGroup(g, win.start + k))
       : childArray!;
 
-  // Only measure variable heights on the `children` path (expandable rows).
-  useLayoutEffect(() => {
-    if (isRowsPath || !virtualized || !tbodyRef.current) return;
-    const next = new Map(heightsRef.current);
-    let current: number | null = null;
-    let acc = 0;
-    const flush = () => {
-      if (current != null) next.set(current, acc);
-    };
-    tbodyRef.current.querySelectorAll("tr").forEach((tr) => {
-      const g = tr.getAttribute("data-vgroup");
-      if (g != null) {
-        flush();
-        current = Number(g);
-        acc = tr.offsetHeight;
-        return;
-      }
-      if (tr.hasAttribute("data-vspacer")) return;
-      if (current != null) acc += tr.offsetHeight;
-    });
-    flush();
-    let changed = next.size !== heightsRef.current.size;
-    if (!changed) {
-      next.forEach((h, i) => {
-        if (heightsRef.current.get(i) !== h) changed = true;
-      });
-    }
-    if (changed) {
-      heightsRef.current = next;
-      setMeasureTick((t) => t + 1);
-    }
-  }, [isRowsPath, virtualized, count, win?.start, win?.end]);
-
-  const rafRef = useRef(0);
-  const onScroll = () => {
+  // Track viewport height via ResizeObserver instead of reading clientHeight on scroll.
+  useEffect(() => {
     const el = scrollRef.current;
-    if (!el) return;
-    cancelAnimationFrame(rafRef.current);
-    rafRef.current = requestAnimationFrame(() => {
+    if (!virtualized || !el || typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver((entries) => {
+      const entry = entries[0];
+      if (!entry) return;
+      const nextH = Math.round(entry.contentRect.height);
+      if (nextH > 0) setViewportH((prev) => (prev === nextH ? prev : nextH));
+    });
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [virtualized]);
+
+  // Measure variable heights on the `children` path inside rAF (never synchronously
+  // in useLayoutEffect) to eliminate forced synchronous layout reflows.
+  const measureRafRef = useRef(0);
+  const scheduleMeasure = useCallback(() => {
+    if (isRowsPath || !virtualized) return;
+    if (measureRafRef.current) cancelAnimationFrame(measureRafRef.current);
+    measureRafRef.current = requestAnimationFrame(() => {
+      measureRafRef.current = 0;
+      const tbody = tbodyRef.current;
+      if (!tbody) return;
+      const measured = new Map<number, number>();
+      let current: number | null = null;
+      let acc = 0;
+      const flush = () => {
+        if (current != null) measured.set(current, acc);
+      };
+      tbody.querySelectorAll("tr").forEach((tr) => {
+        const g = tr.getAttribute("data-vgroup");
+        if (g != null) {
+          flush();
+          current = Number(g);
+          acc = tr.offsetHeight;
+          return;
+        }
+        if (tr.hasAttribute("data-vspacer")) return;
+        if (current != null) acc += tr.offsetHeight;
+      });
+      flush();
+
+      let changed = false;
+      measured.forEach((h, i) => {
+        if (heightsRef.current.get(i) !== h) {
+          heightsRef.current.set(i, h);
+          changed = true;
+        }
+      });
+      if (changed) {
+        setMeasureTick((t) => t + 1);
+      }
+    });
+  }, [isRowsPath, virtualized]);
+
+  useEffect(() => {
+    scheduleMeasure();
+    return () => {
+      if (measureRafRef.current) {
+        cancelAnimationFrame(measureRafRef.current);
+        measureRafRef.current = 0;
+      }
+    };
+  }, [scheduleMeasure, count, win?.start, win?.end]);
+
+  // Re-measure when an expandable child row resizes inside tbody without shifting window bounds.
+  useEffect(() => {
+    const tbody = tbodyRef.current;
+    if (isRowsPath || !virtualized || !tbody || typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver(() => {
+      scheduleMeasure();
+    });
+    ro.observe(tbody);
+    return () => ro.disconnect();
+  }, [isRowsPath, virtualized, scheduleMeasure]);
+
+  const scrollRafRef = useRef(0);
+  const onScroll = () => {
+    if (scrollRafRef.current) return;
+    scrollRafRef.current = requestAnimationFrame(() => {
+      scrollRafRef.current = 0;
+      const el = scrollRef.current;
+      if (!el) return;
       setScrollTop(el.scrollTop);
-      setViewportH(el.clientHeight);
     });
   };
-  useEffect(() => () => cancelAnimationFrame(rafRef.current), []);
+  useEffect(
+    () => () => {
+      if (scrollRafRef.current) {
+        cancelAnimationFrame(scrollRafRef.current);
+        scrollRafRef.current = 0;
+      }
+    },
+    [],
+  );
 
   return (
     <div

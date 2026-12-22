@@ -17,14 +17,34 @@ import type {
   OrderInfo,
   TradeInfo,
   VenueSchema,
+  LegRef,
+  PairSignalBundle,
+  StrategyPair,
+  StrategyPairView,
   StrategyView,
   StrategyInstance,
   StrategyRecord,
+  RotationSignalReport,
+  SaveRotationStrategyInput,
   SaveStrategyInput,
   SaveStrategyResult,
   AutoPoolAnalysis,
   PremiumAnalysis,
 } from "./types";
+
+export type PlaceOrderInput = {
+  accountId: string;
+  symbol: string;
+  side: string;
+  orderType: string;
+  quantity: number;
+  price: number;
+  reduceOnly?: boolean;
+  triggerPx?: number;
+  tpsl?: "tp" | "sl";
+  isMarket?: boolean;
+  triggerIsMarket?: boolean;
+};
 
 const FIELD_NAMES: Record<string, string> = {
   accountId: "账户",
@@ -90,19 +110,9 @@ export const api = {
   ) => invoke<void>("set_stream_symbols", { keys, owner }),
 
   // Orders & fills
-  placeOrder: (input: {
-    accountId: string;
-    symbol: string;
-    side: string;
-    orderType: string;
-    quantity: number;
-    price: number;
-    reduceOnly?: boolean;
-    triggerPx?: number;
-    tpsl?: "tp" | "sl";
-    isMarket?: boolean;
-    triggerIsMarket?: boolean;
-  }) => invoke<OrderInfo>("place_order", { input }),
+  placeOrder: (input: PlaceOrderInput) => invoke<OrderInfo>("place_order", { input }),
+  placeTpslPair: (sl: PlaceOrderInput, tp: PlaceOrderInput) =>
+    invoke<OrderInfo[]>("place_tpsl_pair", { sl, tp }),
   closeStrategyPositions: (strategyId: string) =>
     invoke<string>("close_strategy_positions", { strategyId }),
   cancelOrder: (accountId: string, orderId: string, symbol: string) =>
@@ -112,8 +122,17 @@ export const api = {
   listOrderRecords: () => invoke<OrderInfo[]>("list_order_records"),
   listOrderFills: () => invoke<TradeInfo[]>("list_order_fills"),
 
-  // Strategies
+  // Strategies & AB-leg Pair Containers
   listStrategies: () => invoke<StrategyView[]>("list_strategies"),
+  listStrategyPairs: () => invoke<StrategyPairView[]>("list_strategy_pairs"),
+  createStrategyPair: (legA: LegRef, legB: LegRef) =>
+    invoke<StrategyPair>("create_strategy_pair", { legA, legB }),
+  setPairEnabled: (pairId: string, enabled: boolean) =>
+    invoke<StrategyPair>("set_pair_enabled", { pairId, enabled }),
+  deleteStrategyPair: (pairId: string) =>
+    invoke<StrategyPair>("delete_strategy_pair", { pairId }),
+  analyzePairSignals: (pairId: string) =>
+    invoke<PairSignalBundle>("analyze_pair_signals", { pairId }),
   listStrategyRecords: (limit?: number) =>
     invoke<StrategyRecord[]>("list_strategy_records", limit != null ? { limit } : {}),
   saveStrategy: (input: SaveStrategyInput) =>
@@ -127,6 +146,10 @@ export const api = {
     invoke<PremiumAnalysis>("analyze_premium", { pairKey, hours, feesBps }),
   analyzeAutoPool: (strategyId: string) =>
     invoke<AutoPoolAnalysis>("analyze_auto_pool", { strategyId }),
+  saveRotationStrategy: (input: SaveRotationStrategyInput) =>
+    invoke<SaveStrategyResult>("save_rotation_strategy", { input }),
+  analyzeRotationSignals: (strategyId: string) =>
+    invoke<RotationSignalReport>("analyze_rotation_signals", { strategyId }),
 
   // Accounts & vault
   listAccounts: () => invoke<AccountView[]>("list_accounts"),
@@ -167,8 +190,8 @@ export const api = {
   listAccountLive: () => invoke<AccountLive[]>("list_account_live"),
 };
 
-export function onBook(cb: (b: OrderBook) => void): Promise<UnlistenFn> {
-  return listen<OrderBook>("market://book", (e) => cb(e.payload));
+export function onBooks(cb: (books: OrderBook[]) => void): Promise<UnlistenFn> {
+  return listen<OrderBook[]>("market://books", (e) => cb(e.payload));
 }
 export function onCatalogUpdated(cb: () => void): Promise<UnlistenFn> {
   return listen("catalog://updated", () => cb());

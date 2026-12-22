@@ -2,7 +2,7 @@ import { create } from "zustand";
 
 export type ThemeName = "dark" | "warm";
 
-const KEY = "desss.theme";
+const KEY = "deun.theme";
 
 /** Read the persisted theme; default is dark for long-session comfort. */
 function readInitial(): ThemeName {

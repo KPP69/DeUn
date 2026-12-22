@@ -26,8 +26,10 @@ export default class ErrorBoundary extends React.Component<Props, State> {
               {this.state.error.message || "未知错误"}
             </div>
             <div className="mt-4 flex gap-2">
-              <Button onClick={() => this.setState({ error: null })}>重试</Button>
-              <Button variant="secondary" onClick={() => window.location.reload()}>
+              <Button variant="secondary" size="sm" onClick={() => this.setState({ error: null })}>
+                重试
+              </Button>
+              <Button variant="secondary" size="sm" onClick={() => window.location.reload()}>
                 刷新页面
               </Button>
             </div>

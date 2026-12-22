@@ -1,4 +1,3 @@
-import React from "react";
 import { UnstyledButton } from "./ui";
 import { useThemeStore, type ThemeName } from "../store/useThemeStore";
 
@@ -19,26 +18,26 @@ const OPTIONS: {
     value: "dark",
     label: "深色（默认）",
     preview: {
-      bg: "#0B0E11",
-      panel: "#11161B",
-      panel2: "#181F26",
-      line: "#222B35",
-      accent: "#2EC4B6",
-      text: "#C6CFD9",
-      muted: "#7E8D9D",
+      bg: "#15171A",
+      panel: "#1B1E22",
+      panel2: "#22262B",
+      line: "#2E333A",
+      accent: "#6098A6",
+      text: "#AEB1AC",
+      muted: "#888D93",
     },
   },
   {
     value: "warm",
-    label: "暖纸",
+    label: "石纸",
     preview: {
-      bg: "#E7E0D2",
-      panel: "#EFE9DC",
-      panel2: "#F6F2E8",
-      line: "#D1C7B3",
-      accent: "#8E5924",
-      text: "#29221A",
-      muted: "#6C5E4C",
+      bg: "#DFE0DC",
+      panel: "#E8E9E6",
+      panel2: "#EFEFED",
+      line: "#C6C8C2",
+      accent: "#2E6270",
+      text: "#32363A",
+      muted: "#5E6368",
     },
   },
 ];

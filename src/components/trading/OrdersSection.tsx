@@ -1,10 +1,10 @@
-import React, { useState } from "react";
+import { useState } from "react";
 import { Badge, Button, ConfirmDialog, DataTable, EmptyState, SymbolLabel, Tooltip } from "../ui";
 import PageState from "../PageState";
 import { displaySymbol } from "../../lib/symbol";
 import { fmtPrice, fmtQty, fmtTimeSmart } from "../../lib/format";
 import type { AccountView, OrderInfo } from "../../lib/types";
-import { originLabel, statusTone, STATUS_LABEL } from "../../hooks/useTradingData";
+import { orderMapKey, originLabel, statusTone, STATUS_LABEL } from "../../hooks/useTradingData";
 
 export function AccountCell({
   accountId,
@@ -33,7 +33,7 @@ export default function OrdersSection({
   onRetry,
   labelOf,
   venueName,
-  cancelingId,
+  cancelingIds,
   onCancel,
 }: {
   openOrders: OrderInfo[];
@@ -43,7 +43,7 @@ export default function OrdersSection({
   onRetry: () => void;
   labelOf: (accountId: string) => string;
   venueName: (id: string) => string;
-  cancelingId: string | null;
+  cancelingIds: ReadonlySet<string>;
   onCancel: (o: OrderInfo) => void;
 }) {
   const [pendingCancel, setPendingCancel] = useState<OrderInfo | null>(null);
@@ -51,7 +51,7 @@ export default function OrdersSection({
   if (loading) {
     return <PageState loading loadingText="加载委托挂单…" />;
   }
-  if (error) {
+  if (error && openOrders.length === 0) {
     return (
       <PageState
         error={`委托加载失败：${error}`}
@@ -62,6 +62,14 @@ export default function OrdersSection({
 
   return (
     <div>
+      {error && (
+        <div className="mb-2 flex items-center justify-between gap-2 rounded-[var(--r-md)] border border-[var(--amber-bdr)] bg-[var(--amber-bg)] px-3 py-1.5 text-[11.5px] text-[var(--amber)]">
+          <span className="truncate">委托刷新暂时失败（保留上次数据）：{error}</span>
+          <Button size="sm" variant="secondary" onClick={onRetry}>
+            重试
+          </Button>
+        </div>
+      )}
       <>
           {tradeAccounts.length === 0 ? (
             <EmptyState>还没有可交易账户 — 先在账户中心添加并连接。</EmptyState>
@@ -71,7 +79,7 @@ export default function OrdersSection({
             <DataTable
               headers={["时间", "账户 · 交易所", "标的", "方向", "数量", "价格", "状态", "来源", "操作"]}
               minWidth={860}
-              colWidths={["12%", "17%", "11%", "7%", "10%", "11%", "10%", "12%", "10%"]}
+              colWidths={["12%", "16%", "11%", "6%", "10%", "11%", "11%", "12%", "11%"]}
               rows={openOrders.map((o) => [
                 <span key="t" className="num whitespace-nowrap">{fmtTimeSmart(o.createdAt)}</span>,
                 <AccountCell
@@ -95,10 +103,10 @@ export default function OrdersSection({
                   <Button
                     variant="ghost-danger"
                     size="sm"
-                    disabled={cancelingId === (o.orderId || o.clientOrderId)}
+                    disabled={cancelingIds.has(orderMapKey(o.accountId, o.orderId || o.clientOrderId))}
                     onClick={() => setPendingCancel(o)}
                   >
-                    {cancelingId === (o.orderId || o.clientOrderId) ? "撤单中…" : "撤单"}
+                    {cancelingIds.has(orderMapKey(o.accountId, o.orderId || o.clientOrderId)) ? "撤单中…" : "撤单"}
                   </Button>
                 </span>,
               ])}
@@ -118,9 +126,11 @@ export default function OrdersSection({
                 {pendingCancel.side === "buy" ? "买入" : "卖出"} {fmtQty(pendingCancel.quantity)}
                 {pendingCancel.price != null ? ` @ ${fmtPrice(pendingCancel.price)}` : ""}
               </div>
-              {pendingCancel.origin.startsWith("strategy:") && (
+              {(pendingCancel.origin.startsWith("strategy:") ||
+                pendingCancel.origin.startsWith("protect:") ||
+                pendingCancel.origin.startsWith("rescue:")) && (
                 <div className="text-ds-warn text-xs">
-                  这笔单由{originLabel(pendingCancel.origin)}挂出，撤单会影响策略的持仓判断。
+                  这笔单由{originLabel(pendingCancel.origin)}挂出，撤单会影响策略或持仓保护。
                 </div>
               )}
             </div>

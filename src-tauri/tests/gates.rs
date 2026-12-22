@@ -6,12 +6,12 @@ use proptest::prelude::*;
 proptest! {
     /// CE5 invariant: All 6 canonical exchange IDs map to capitalized display labels
     /// (never raw lowercase), and backend/frontend log sources stay inside the closed
-    /// Chinese set `["账户", "策略", "交易", "行情", "系统", "风控"]`.
+    /// Chinese set `["账户", "策略", "行情", "委托", "系统"]` (aligned with ConsoleDrawer SOURCE_OPTIONS).
     #[test]
     fn prop_log_source_closed_set_and_venue_labels(ex_idx in 0usize..6) {
-        let venues = desss_lib::venues::all();
+        let venues = deun_lib::venues::all();
         let ex_id = venues[ex_idx % venues.len()].id();
-        let label = desss_lib::core::util::exchange_label(ex_id);
+        let label = deun_lib::core::util::exchange_label(ex_id);
         prop_assert!(!label.is_empty());
         prop_assert_ne!(label, ex_id, "exchange_label must not return raw lowercase id: {}", ex_id);
 
@@ -82,7 +82,10 @@ fn docs_referenced_repo_paths_exist() {
 
     // Only `docs/assets/logo.svg` (referenced by README.md) is permitted in docs/assets/.
     let logo_svg = docs_dir.join("assets").join("logo.svg");
-    assert!(logo_svg.exists(), "README brand asset missing: docs/assets/logo.svg");
+    assert!(
+        logo_svg.exists(),
+        "README brand asset missing: docs/assets/logo.svg"
+    );
     let readme_text = fs::read_to_string(repo_root.join("README.md")).expect("read README.md");
     assert!(
         readme_text.contains("docs/assets/logo.svg"),
@@ -119,9 +122,8 @@ fn docs_referenced_repo_paths_exist() {
             );
         }
 
-        let display_width = |s: &str| -> usize {
-            s.chars().map(|c| if c.is_ascii() { 1 } else { 2 }).sum()
-        };
+        let display_width =
+            |s: &str| -> usize { s.chars().map(|c| if c.is_ascii() { 1 } else { 2 }).sum() };
 
         let mut in_fence = false;
         for line in content.lines() {
@@ -184,6 +186,10 @@ fn docs_referenced_repo_paths_exist() {
 /// 2) No `.place_order(` or `.cancel_order(` outside `execution/` and `venues/` (single write path).
 /// 3) No hardcoded venue IDs outside `venues/` and `core/util.rs` (capability-driven).
 /// 4) `Cargo.toml` contains no `aws-lc-rs` or `native-tls` (`ring` TLS only).
+/// 5) No UTF-8 BOM in Rust sources or build scripts.
+/// 6) Zero `.unwrap()` in production Rust sources (`#[cfg(test)]` excluded).
+/// 7) Redline #3: `strategy/rescue/` and `close_strategy_positions*` never auto-disable a strategy.
+/// 8) Single source of truth for order error classification (`core::error::classify_order_error`).
 #[test]
 fn static_architecture_gates_hold() {
     use std::fs;
@@ -217,6 +223,17 @@ fn static_architecture_gates_hold() {
         "\"arcus\"",
         "\"ondoperps\"",
     ];
+    const ORDER_ERROR_TOKENS: &[&str] = &[
+        "FILL_WILL_EXCEED_TRADING_BOUND",
+        "-2019",
+        "-4164",
+        "21753",
+        "21638",
+        "min_quote_amount",
+        "not enough margin",
+    ];
+    let mut checked_close_fns = 0usize;
+    let mut checked_log_calls = 0usize;
 
     for path in &files {
         let rel = path
@@ -230,6 +247,14 @@ fn static_architecture_gates_hold() {
         let raw = fs::read_to_string(path).expect("read rust source");
         let prod = raw.split("#[cfg(test)]").next().unwrap_or(&raw);
 
+        assert!(
+            !prod.contains("已释放（策略停止）"),
+            "hardcoded stream release reason forbidden in {rel}"
+        );
+        assert!(
+            !prod.contains("按 NaN"),
+            "internal NaN jargon forbidden in user-facing logs in {rel}"
+        );
         if rel != "net/mod.rs" {
             assert!(
                 !prod.contains(".send().await"),
@@ -263,7 +288,291 @@ fn static_architecture_gates_hold() {
                 }
             }
         }
+        // 6) Zero `.unwrap()`, `panic!`, `todo!`, `unimplemented!` in production code.
+        for (idx, line) in prod.lines().enumerate() {
+            let t = line.trim_start();
+            if t.starts_with("//") {
+                continue;
+            }
+            assert!(
+                !t.contains(".unwrap()"),
+                "`.unwrap()` forbidden in production {rel}:{}: {t}",
+                idx + 1
+            );
+            for macro_pat in ["panic!(", "todo!(", "unimplemented!("] {
+                assert!(
+                    !t.contains(macro_pat),
+                    "`{macro_pat}` forbidden in production {rel}:{}: {t}",
+                    idx + 1
+                );
+            }
+        }
+        // 6b) Strict zero cross-imports between strategy/spread/ and strategy/rotation/.
+        if rel.starts_with("strategy/spread/") {
+            for (idx, line) in prod.lines().enumerate() {
+                let t = line.trim_start();
+                if t.starts_with("//") {
+                    continue;
+                }
+                assert!(
+                    !t.contains("strategy::rotation"),
+                    "cross-import to strategy::rotation forbidden in {rel}:{}: {t}",
+                    idx + 1
+                );
+            }
+        }
+        if rel.starts_with("strategy/rotation/") {
+            for (idx, line) in prod.lines().enumerate() {
+                let t = line.trim_start();
+                if t.starts_with("//") {
+                    continue;
+                }
+                assert!(
+                    !t.contains("strategy::spread"),
+                    "cross-import to strategy::spread forbidden in {rel}:{}: {t}",
+                    idx + 1
+                );
+            }
+        }
+        // 7) Redline #3: rescue & manual strategy close never auto-disable a strategy.
+        if rel.starts_with("strategy/rescue/") {
+            for (idx, line) in prod.lines().enumerate() {
+                let t = line.trim_start();
+                if t.starts_with("//") {
+                    continue;
+                }
+                assert!(
+                    !t.contains("disable_instance") && !t.contains(".enabled = false"),
+                    "rescue must never auto-disable strategy in {rel}:{}: {t}",
+                    idx + 1
+                );
+            }
+        }
+        if rel == "strategy/runtime/mod.rs" {
+            let mut in_close_fn = false;
+            let mut depth: i32 = 0;
+            let mut saw_open = false;
+            for (idx, line) in prod.lines().enumerate() {
+                let t = line.trim_start();
+                if !in_close_fn && !t.starts_with("//") && t.contains("fn close_strategy_positions")
+                {
+                    in_close_fn = true;
+                    depth = 0;
+                    saw_open = false;
+                    checked_close_fns += 1;
+                }
+                if in_close_fn && !t.starts_with("//") {
+                    assert!(
+                        !t.contains("disable_instance") && !t.contains(".enabled = false"),
+                        "close_strategy_positions* must never auto-disable strategy in {rel}:{}: {t}",
+                        idx + 1
+                    );
+                    for ch in t.chars() {
+                        if ch == '{' {
+                            depth += 1;
+                            saw_open = true;
+                        } else if ch == '}' {
+                            depth -= 1;
+                        }
+                    }
+                    if saw_open && depth <= 0 {
+                        in_close_fn = false;
+                    }
+                }
+            }
+        }
+        // Strip `//` line comments outside string literals so multiline-normalized gates
+        // cannot be bypassed by rustfmt wrapping or trailing comments.
+        let no_line_comments: String = prod
+            .lines()
+            .map(|line| {
+                let mut in_str = false;
+                let mut escaped = false;
+                let bytes = line.as_bytes();
+                let mut i = 0;
+                while i < bytes.len() {
+                    let b = bytes[i];
+                    if in_str {
+                        if escaped {
+                            escaped = false;
+                        } else if b == b'\\' {
+                            escaped = true;
+                        } else if b == b'"' {
+                            in_str = false;
+                        }
+                    } else if b == b'"' {
+                        in_str = true;
+                    } else if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+                        return &line[..i];
+                    }
+                    i += 1;
+                }
+                line
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let compact_ws: String = no_line_comments
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect();
+
+        // Gate A: forbid lock-poisoning `.lock().ok()` / `.read().ok()` / `.write().ok()`
+        // and `if let Ok(...) = *.lock()` / `.read()` / `.write()` across both single-line
+        // and rustfmt-wrapped multi-line chains (use lock_recover/read_recover/write_recover).
+        for pat in [".lock().ok()", ".read().ok()", ".write().ok()"] {
+            assert!(
+                !compact_ws.contains(pat),
+                "lock-poisoning silent `{pat}` forbidden in production {rel}"
+            );
+        }
+        let mut if_cursor = compact_ws.as_str();
+        while let Some(pos) = if_cursor.find("ifletOk(") {
+            let after = &if_cursor[pos + "ifletOk(".len()..];
+            if_cursor = after;
+            let mut paren = 1i32;
+            let mut eq_idx = None;
+            for (i, ch) in after.char_indices() {
+                match ch {
+                    '(' => paren += 1,
+                    ')' => {
+                        paren -= 1;
+                        if paren == 0 {
+                            if after[i + 1..].starts_with('=') {
+                                eq_idx = Some(i + 2);
+                            }
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(start) = eq_idx {
+                let rest = &after[start..];
+                let mut depth = 0i32;
+                let mut end = rest.len();
+                for (i, ch) in rest.char_indices() {
+                    match ch {
+                        '(' | '[' => depth += 1,
+                        ')' | ']' => depth -= 1,
+                        '{' if depth == 0 => {
+                            end = i;
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+                let scrutinee = &rest[..end];
+                for pat in [".lock()", ".read()", ".write()"] {
+                    assert!(
+                        !scrutinee.contains(pat),
+                        "lock-poisoning silent `if let Ok(...) = ...{pat}` forbidden in production {rel} (use lock_recover/read_recover/write_recover)"
+                    );
+                }
+            }
+        }
+
+        // Gate B & C: statement-level scan (multiline-proof) for `let _ = ...;`
+        let mut stmt_cursor = no_line_comments.as_str();
+        while let Some(pos) = stmt_cursor.find("let _ =") {
+            let rest = &stmt_cursor[pos..];
+            let stmt_end = rest.find(';').unwrap_or(rest.len());
+            let stmt = &rest[..stmt_end];
+            stmt_cursor = &rest[7..];
+            if stmt.contains("save_strategy_record")
+                || stmt.contains("set_setting")
+                || stmt.contains("execute_batch(\"BEGIN")
+                || stmt.contains("execute_batch(\"COMMIT")
+            {
+                panic!(
+                    "critical persistence error swallowed via `let _ =` in production {rel}: {}",
+                    stmt.trim()
+                );
+            }
+            assert!(
+                !(stmt.contains("tokio::time::timeout") && stmt.contains(".lock()")),
+                "lock-and-drop race `let _ = tokio::time::timeout(..., lock.lock())` forbidden in {rel}: {}",
+                stmt.trim()
+            );
+        }
+
+        // Real repo-wide log-source closed-set check aligned with ConsoleDrawer SOURCE_OPTIONS
+        // (supports both single-line/multi-line calls and literal or variable `level` args).
+        const ALLOWED_LOG_SOURCES: &[&str] = &["账户", "策略", "行情", "委托", "系统"];
+        let mut cursor = no_line_comments.as_str();
+        while let Some(pos) = cursor.find(".log(") {
+            let after_open = &cursor[pos + 5..];
+            cursor = after_open;
+            // Find the first top-level comma separating arg1 (level) and arg2 (source).
+            let mut depth = 0i32;
+            let mut in_str = false;
+            let mut escaped = false;
+            let mut comma_idx = None;
+            for (i, ch) in after_open.char_indices() {
+                if in_str {
+                    if escaped {
+                        escaped = false;
+                    } else if ch == '\\' {
+                        escaped = true;
+                    } else if ch == '"' {
+                        in_str = false;
+                    }
+                    continue;
+                }
+                match ch {
+                    '"' => in_str = true,
+                    '(' | '[' | '{' => depth += 1,
+                    ')' | ']' | '}' => {
+                        if depth == 0 {
+                            break;
+                        }
+                        depth -= 1;
+                    }
+                    ',' if depth == 0 => {
+                        comma_idx = Some(i);
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(ci) = comma_idx {
+                let after_comma = after_open[ci + 1..].trim_start();
+                if let Some(after_q2) = after_comma.strip_prefix('"') {
+                    if let Some(end_q2) = after_q2.find('"') {
+                        let src_lit = &after_q2[..end_q2];
+                        checked_log_calls += 1;
+                        assert!(
+                            ALLOWED_LOG_SOURCES.contains(&src_lit),
+                            "log source `{src_lit}` outside closed set {ALLOWED_LOG_SOURCES:?} in {rel}"
+                        );
+                    }
+                }
+            }
+        }
+        // 8) Single source of truth for order error classification (`core::error::classify_order_error`).
+        if rel.starts_with("strategy/") || rel.starts_with("execution/") {
+            for (idx, line) in prod.lines().enumerate() {
+                let t = line.trim_start();
+                if t.starts_with("//") {
+                    continue;
+                }
+                for tok in ORDER_ERROR_TOKENS {
+                    assert!(
+                        !t.contains(tok),
+                        "hardcoded order error token `{tok}` in {rel}:{} (use core::error::classify_order_error): {t}",
+                        idx + 1
+                    );
+                }
+            }
+        }
     }
+    assert!(
+        checked_close_fns >= 1,
+        "expected at least one `close_strategy_positions*` function in strategy/runtime/mod.rs"
+    );
+    assert!(
+        checked_log_calls >= 30,
+        "expected >= 30 `.log(...)` literal calls checked repo-wide, got {checked_log_calls}"
+    );
 
     let cargo_toml = fs::read_to_string(manifest_dir.join("Cargo.toml")).expect("read Cargo.toml");
     assert!(
@@ -285,4 +594,1168 @@ fn static_architecture_gates_hold() {
             p.display()
         );
     }
+}
+
+/// Security gate: `src-tauri/capabilities/default.json` must NEVER grant wildcard `"path": "**"`.
+#[test]
+fn capabilities_default_forbids_wildcard_path() {
+    use std::fs;
+    use std::path::Path;
+
+    let cap_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("capabilities/default.json");
+    let raw = fs::read_to_string(&cap_path).expect("read capabilities/default.json");
+    let compact: String = raw.chars().filter(|c| !c.is_whitespace()).collect();
+    assert!(
+        !compact.contains("\"path\":\"**\""),
+        "wildcard `\"path\": \"**\"` is forbidden in src-tauri/capabilities/default.json"
+    );
+
+    let json: serde_json::Value =
+        serde_json::from_str(&raw).expect("capabilities/default.json must be valid JSON");
+    fn check_no_wildcard_path(v: &serde_json::Value) {
+        match v {
+            serde_json::Value::Object(map) => {
+                if let Some(serde_json::Value::String(p)) = map.get("path") {
+                    assert_ne!(
+                        p.trim(),
+                        "**",
+                        "wildcard `\"path\": \"**\"` is forbidden in src-tauri/capabilities/default.json"
+                    );
+                }
+                for val in map.values() {
+                    check_no_wildcard_path(val);
+                }
+            }
+            serde_json::Value::Array(arr) => {
+                for item in arr {
+                    check_no_wildcard_path(item);
+                }
+            }
+            _ => {}
+        }
+    }
+    check_no_wildcard_path(&json);
+}
+
+/// Security gate: `src-tauri/tauri.conf.json` CSP `connect-src` must strictly allow
+/// only `'self' ipc: http://ipc.localhost` (no wildcard `*` or external URLs).
+#[test]
+fn tauri_conf_csp_connect_src_is_strictly_local_ipc() {
+    use std::fs;
+    use std::path::Path;
+
+    let conf_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tauri.conf.json");
+    let raw = fs::read_to_string(&conf_path).expect("read tauri.conf.json");
+    let json: serde_json::Value =
+        serde_json::from_str(&raw).expect("tauri.conf.json must be valid JSON");
+    let csp = json
+        .pointer("/app/security/csp")
+        .and_then(|v| v.as_str())
+        .expect("app.security.csp must be a non-empty string in tauri.conf.json");
+
+    let connect_directives: Vec<&str> = csp
+        .split(';')
+        .map(str::trim)
+        .filter(|d| d.starts_with("connect-src ") || *d == "connect-src")
+        .collect();
+    assert_eq!(
+        connect_directives.len(),
+        1,
+        "expected exactly one `connect-src` directive in CSP, got: {connect_directives:?}"
+    );
+
+    let mut tokens: Vec<&str> = connect_directives[0].split_whitespace().skip(1).collect();
+    for tok in &tokens {
+        assert!(
+            !tok.contains('*'),
+            "wildcard token `{tok}` forbidden in CSP connect-src"
+        );
+    }
+    tokens.sort_unstable();
+    let expected = vec!["'self'", "http://ipc.localhost", "ipc:"];
+    assert_eq!(
+        tokens, expected,
+        "CSP `connect-src` must contain strictly `'self' ipc: http://ipc.localhost`, got: {tokens:?}"
+    );
+}
+
+/// Parity gate: Rust `SpreadParams` numeric defaults in `src-tauri/src/strategy/mod.rs`
+/// must match `DEFAULT_PARAMS` in `src/lib/types.ts`.
+#[test]
+fn spread_params_defaults_match_frontend_types() {
+    use std::collections::HashMap;
+    use std::fs;
+    use std::path::Path;
+
+    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let repo_root = manifest_dir
+        .parent()
+        .expect("src-tauri parent is repo root");
+    let ts_src =
+        fs::read_to_string(repo_root.join("src/lib/types.ts")).expect("read src/lib/types.ts");
+    let rs_src = fs::read_to_string(manifest_dir.join("src/strategy/mod.rs"))
+        .expect("read src-tauri/src/strategy/mod.rs");
+
+    // 1) Parse `export const DEFAULT_PARAMS: SpreadParams = { ... };` from `src/lib/types.ts`.
+    let marker = "export const DEFAULT_PARAMS: SpreadParams = {";
+    let start = ts_src
+        .find(marker)
+        .expect("DEFAULT_PARAMS block not found in src/lib/types.ts")
+        + marker.len();
+    let end = ts_src[start..]
+        .find("};")
+        .expect("closing `};` of DEFAULT_PARAMS not found in src/lib/types.ts");
+    let ts_block = &ts_src[start..start + end];
+
+    let mut ts_defaults: HashMap<String, f64> = HashMap::new();
+    for line in ts_block.lines() {
+        let trimmed = line.split("//").next().unwrap_or("").trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Some((k, v)) = trimmed.split_once(':') else {
+            continue;
+        };
+        let key = k.trim();
+        let val_str = v.trim().trim_end_matches(',');
+        if let Ok(num) = val_str.parse::<f64>() {
+            ts_defaults.insert(key.to_string(), num);
+        }
+    }
+    assert!(
+        ts_defaults.len() >= 21,
+        "expected >= 21 numeric fields in DEFAULT_PARAMS, parsed {}: {:?}",
+        ts_defaults.len(),
+        ts_defaults
+    );
+
+    // 2) Verify live Rust serde defaults on `SpreadParams` match `DEFAULT_PARAMS` in types.ts.
+    assert!(
+        (ts_defaults["persistSec"] - 1.0).abs() < 1e-9,
+        "DEFAULT_PARAMS.persistSec must be 1, got {}",
+        ts_defaults["persistSec"]
+    );
+    assert!(
+        (ts_defaults["legSlippageBps"] - 15.0).abs() < 1e-9,
+        "DEFAULT_PARAMS.legSlippageBps must be 15, got {}",
+        ts_defaults["legSlippageBps"]
+    );
+    let rust_defaults: deun_lib::strategy::SpreadParams = serde_json::from_str(
+        r#"{"midlineBps":0,"upperBps":10,"lowerBps":10,"persistSec":1,"takeFraction":0.5}"#,
+    )
+    .expect("deserialize minimal SpreadParams with Rust serde defaults");
+
+    let backend_pairs: &[(&str, f64)] = &[
+        ("feeBpsA", rust_defaults.fee_bps_a),
+        ("feeBpsB", rust_defaults.fee_bps_b),
+        ("orderSliceFrac", rust_defaults.order_slice_frac),
+        (
+            "maxConsecutiveFailures",
+            rust_defaults.max_consecutive_failures as f64,
+        ),
+        ("inventoryScaleBps", rust_defaults.inventory_scale_bps),
+        ("inventoryFloorFrac", rust_defaults.inventory_floor_frac),
+        ("legSlippageBps", rust_defaults.leg_slippage_bps),
+        ("hedgeSlippageBps", rust_defaults.hedge_slippage_bps),
+        ("cooldownSec", rust_defaults.cooldown_sec),
+        ("maxPriceDiffBps", rust_defaults.max_price_diff_bps),
+        ("autoPoolSize", rust_defaults.auto_pool_size as f64),
+        ("autoMinUpperBps", rust_defaults.auto_min_upper_bps),
+        ("autoMinLowerBps", rust_defaults.auto_min_lower_bps),
+    ];
+    for &(ts_key, rs_val) in backend_pairs {
+        let ts_val = ts_defaults
+            .get(ts_key)
+            .copied()
+            .unwrap_or_else(|| panic!("missing `{ts_key}` in DEFAULT_PARAMS (src/lib/types.ts)"));
+        assert!(
+            (ts_val - rs_val).abs() < 1e-9,
+            "SpreadParams default mismatch for `{ts_key}`: TS={ts_val} vs Rust={rs_val}"
+        );
+    }
+
+    // 3) Also parse literal `fn default_*()` numeric bodies directly from `strategy/mod.rs`.
+    let parse_rs_default_fn = |fn_name: &str| -> f64 {
+        let sig = format!("fn {fn_name}()");
+        let idx = rs_src
+            .find(&sig)
+            .unwrap_or_else(|| panic!("missing `{sig}` in src-tauri/src/strategy/mod.rs"));
+        let after = &rs_src[idx..];
+        let open = after.find('{').expect("fn body open brace") + 1;
+        let close = after[open..].find('}').expect("fn body close brace");
+        let body = after[open..open + close].trim();
+        body.parse::<f64>()
+            .unwrap_or_else(|e| panic!("failed to parse numeric body `{body}` of {fn_name}: {e}"))
+    };
+    for &(fn_name, ts_key) in &[
+        ("default_max_failures", "maxConsecutiveFailures"),
+        ("default_order_slice_frac", "orderSliceFrac"),
+        ("default_inventory_scale_bps", "inventoryScaleBps"),
+        ("default_inventory_floor_frac", "inventoryFloorFrac"),
+        ("default_leg_slippage_bps", "legSlippageBps"),
+        ("default_hedge_slippage_bps", "hedgeSlippageBps"),
+        ("default_cooldown_sec", "cooldownSec"),
+    ] {
+        let rs_lit = parse_rs_default_fn(fn_name);
+        let ts_val = ts_defaults[ts_key];
+        assert!(
+            (rs_lit - ts_val).abs() < 1e-9,
+            "strategy/mod.rs `{fn_name}` ({rs_lit}) != types.ts `DEFAULT_PARAMS.{ts_key}` ({ts_val})"
+        );
+    }
+
+    // 4) Ensure the full TS `DEFAULT_PARAMS` JSON object deserializes cleanly into `SpreadParams`.
+    let mut ts_obj = serde_json::Map::new();
+    for (k, &v) in &ts_defaults {
+        let jv = if v.fract() == 0.0
+            && v >= 0.0
+            && matches!(
+                k.as_str(),
+                "persistSec" | "cooldownSec" | "maxConsecutiveFailures" | "autoPoolSize"
+            ) {
+            serde_json::Value::from(v as u64)
+        } else {
+            serde_json::Value::from(v)
+        };
+        ts_obj.insert(k.clone(), jv);
+    }
+    let ts_json = serde_json::Value::Object(ts_obj);
+    let _: deun_lib::strategy::SpreadParams = serde_json::from_value(ts_json)
+        .expect("TS DEFAULT_PARAMS must deserialize into SpreadParams");
+}
+
+/// IPC contract gate: every `#[derive(Serialize)]` / `#[derive(Deserialize)]` struct in
+/// `src-tauri/src/commands/` must carry `#[serde(rename_all = "camelCase")]`.
+#[test]
+fn commands_serde_structs_enforce_camel_case() {
+    use std::fs;
+    use std::path::Path;
+
+    let commands_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/commands");
+    let mut entries: Vec<_> = fs::read_dir(&commands_dir)
+        .expect("read src-tauri/src/commands")
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("rs"))
+        .collect();
+    entries.sort();
+
+    let mut checked_structs = 0usize;
+    for path in entries {
+        let file_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("unknown");
+        let raw = fs::read_to_string(&path).expect("read command source");
+        let prod = raw.split("#[cfg(test)]").next().unwrap_or(&raw);
+
+        let mut attrs = String::new();
+        for (idx, line) in prod.lines().enumerate() {
+            let t = line.trim();
+            if t.is_empty() || t.starts_with("//") {
+                continue;
+            }
+            if t.starts_with('#') {
+                attrs.push_str(t);
+                attrs.push('\n');
+                continue;
+            }
+            let is_struct = t.starts_with("pub struct ")
+                || t.starts_with("pub(crate) struct ")
+                || t.starts_with("struct ");
+            if is_struct {
+                let compact_attrs: String = attrs.chars().filter(|c| !c.is_whitespace()).collect();
+                let has_serde_derive = attrs.lines().any(|a| {
+                    let c: String = a.chars().filter(|ch| !ch.is_whitespace()).collect();
+                    c.starts_with("#[derive(")
+                        && (c.contains("Serialize") || c.contains("Deserialize"))
+                });
+                if has_serde_derive {
+                    checked_structs += 1;
+                    assert!(
+                        compact_attrs.contains("#[serde(")
+                            && compact_attrs.contains("rename_all=\"camelCase\""),
+                        "serde struct in commands/{file_name}:{} missing `#[serde(rename_all = \"camelCase\")]`: {t}",
+                        idx + 1
+                    );
+                }
+            }
+            attrs.clear();
+        }
+    }
+    assert!(
+        checked_structs >= 6,
+        "expected >= 6 serde structs checked in src-tauri/src/commands/, got {checked_structs}"
+    );
+}
+
+/// Strip `#[cfg(test)]` items (modules, functions, impl blocks, declarations)
+/// from Rust source while preserving 1-based line numbers for accurate diagnostics.
+fn strip_test_code(raw: &str) -> String {
+    let lines: Vec<&str> = raw.lines().collect();
+    let mut out: Vec<&str> = Vec::with_capacity(lines.len());
+    let mut i = 0usize;
+    while i < lines.len() {
+        let t = lines[i].trim();
+        if t.starts_with("#[cfg(test)]") {
+            out.push("");
+            i += 1;
+            while i < lines.len() {
+                let s = lines[i].trim();
+                if s.starts_with("#[") || s.is_empty() || s.starts_with("//") {
+                    out.push("");
+                    i += 1;
+                } else {
+                    break;
+                }
+            }
+            let mut depth = 0i32;
+            let mut saw_brace = false;
+            while i < lines.len() {
+                let line = lines[i];
+                out.push("");
+                let chars: Vec<char> = line.chars().collect();
+                let mut j = 0usize;
+                let mut in_str = false;
+                let mut escaped = false;
+                let mut done_semi = false;
+                while j < chars.len() {
+                    let ch = chars[j];
+                    if in_str {
+                        if escaped {
+                            escaped = false;
+                        } else if ch == '\\' {
+                            escaped = true;
+                        } else if ch == '"' {
+                            in_str = false;
+                        }
+                    } else if ch == '/' && j + 1 < chars.len() && chars[j + 1] == '/' {
+                        break;
+                    } else if ch == '"' {
+                        in_str = true;
+                    } else if ch == '\'' && j + 2 < chars.len() && chars[j + 2] == '\'' {
+                        j += 2;
+                    } else if ch == '{' {
+                        depth += 1;
+                        saw_brace = true;
+                    } else if ch == '}' {
+                        depth -= 1;
+                    } else if ch == ';' && !saw_brace {
+                        done_semi = true;
+                        break;
+                    }
+                    j += 1;
+                }
+                i += 1;
+                if done_semi || (saw_brace && depth <= 0) {
+                    break;
+                }
+            }
+        } else {
+            out.push(lines[i]);
+            i += 1;
+        }
+    }
+    out.join("\n")
+}
+
+/// Static gate: production `.expect(` calls in `src-tauri/src/` (strictly excluding
+/// `#[cfg(test)]` blocks) may only appear in the verified allowlist of startup and
+/// static-invariant files, and total count must remain `<= 6`.
+#[test]
+fn prod_expect_calls_are_strictly_bounded() {
+    use std::fs;
+    use std::path::{Path, PathBuf};
+
+    const ALLOWED_EXPECT_FILES: &[&str] = &[
+        "lib.rs",
+        "net/ws.rs",
+        "market/catalog.rs",
+        "venues/lighter/sign.rs",
+    ];
+    const MAX_PROD_EXPECT_CALLS: usize = 6;
+
+    fn walk_rs(dir: &Path, out: &mut Vec<PathBuf>) {
+        if let Ok(entries) = fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.is_dir() {
+                    walk_rs(&p, out);
+                } else if p.extension().and_then(|e| e.to_str()) == Some("rs") {
+                    out.push(p);
+                }
+            }
+        }
+    }
+
+    let src_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut files = Vec::new();
+    walk_rs(&src_dir, &mut files);
+    files.sort();
+
+    let mut total_expects = 0usize;
+    let mut found: Vec<String> = Vec::new();
+
+    for path in &files {
+        let rel = path
+            .strip_prefix(&src_dir)
+            .unwrap_or(path)
+            .to_string_lossy()
+            .replace('\\', "/");
+        if rel.contains("test") || rel.contains("props") {
+            continue;
+        }
+        let raw = fs::read_to_string(path).expect("read rust source");
+        let prod = strip_test_code(&raw);
+        for (idx, line) in prod.lines().enumerate() {
+            let t = line.trim_start();
+            if t.starts_with("//") {
+                continue;
+            }
+            let count = t.matches(".expect(").count();
+            if count > 0 {
+                assert!(
+                    ALLOWED_EXPECT_FILES.contains(&rel.as_str()),
+                    "unexpected production `.expect(` outside allowlist {ALLOWED_EXPECT_FILES:?} at {rel}:{}: {t}",
+                    idx + 1
+                );
+                total_expects += count;
+                found.push(format!("{rel}:{}: {t}", idx + 1));
+            }
+        }
+    }
+
+    assert!(
+        total_expects <= MAX_PROD_EXPECT_CALLS,
+        "production `.expect(` count exceeded cap ({total_expects} > {MAX_PROD_EXPECT_CALLS}):\n{}",
+        found.join("\n")
+    );
+}
+
+/// Parity gate: Rust `RotationParams::default()` in `src-tauri/src/strategy/rotation/params.rs`
+/// must match `DEFAULT_ROTATION_PARAMS` in `src/lib/types.ts` 1-to-1.
+#[test]
+fn rotation_params_defaults_match_frontend_types() {
+    use std::fs;
+    use std::path::Path;
+
+    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let repo_root = manifest_dir
+        .parent()
+        .expect("src-tauri parent is repo root");
+    let ts_src =
+        fs::read_to_string(repo_root.join("src/lib/types.ts")).expect("read src/lib/types.ts");
+
+    let marker = "export const DEFAULT_ROTATION_PARAMS: RotationParams = {";
+    let start = ts_src
+        .find(marker)
+        .expect("DEFAULT_ROTATION_PARAMS block not found in src/lib/types.ts")
+        + marker.len();
+    let end = ts_src[start..]
+        .find("};")
+        .expect("closing `};` of DEFAULT_ROTATION_PARAMS not found in src/lib/types.ts");
+    let ts_block = &ts_src[start..start + end];
+
+    let mut ts_obj = serde_json::Map::new();
+    for line in ts_block.lines() {
+        let trimmed = line.split("//").next().unwrap_or("").trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Some((k, v)) = trimmed.split_once(':') else {
+            continue;
+        };
+        let key = k.trim();
+        let val_str = v.trim().trim_end_matches(',').trim();
+        let jv = if val_str == "true" {
+            serde_json::Value::Bool(true)
+        } else if val_str == "false" {
+            serde_json::Value::Bool(false)
+        } else if let Some(s) = val_str.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+            serde_json::Value::String(s.to_string())
+        } else if let Ok(num) = val_str.parse::<f64>() {
+            if key == "autoPoolSize" {
+                serde_json::Value::from(num as u64)
+            } else {
+                serde_json::Value::from(num)
+            }
+        } else {
+            panic!("unrecognized value `{val_str}` for `{key}` in DEFAULT_ROTATION_PARAMS");
+        };
+        ts_obj.insert(key.to_string(), jv);
+    }
+
+    assert_eq!(
+        ts_obj.len(),
+        15,
+        "expected exactly 15 fields in DEFAULT_ROTATION_PARAMS, got {}",
+        ts_obj.len()
+    );
+
+    let from_ts: deun_lib::strategy::rotation::RotationParams =
+        serde_json::from_value(serde_json::Value::Object(ts_obj))
+            .expect("TS DEFAULT_ROTATION_PARAMS must deserialize into Rust RotationParams");
+    let rust_default = deun_lib::strategy::rotation::RotationParams::default();
+    assert_eq!(
+        from_ts, rust_default,
+        "TS DEFAULT_ROTATION_PARAMS and Rust RotationParams::default() must match 1-to-1"
+    );
+}
+
+/// P0 regression static gates: permanently ban the fixed P0 bug classes so they can
+/// never be reintroduced across `venues/*/rest.rs`, `strategy/rotation/signal.rs`,
+/// `net/ws.rs`, `core/types.rs` (`ShutdownBarrier`), and `venues/common.rs`.
+#[test]
+fn p0_regression_static_gates_hold() {
+    use std::fs;
+    use std::path::Path;
+
+    let src_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+
+    let strip_line_comments = |src: &str| -> String {
+        src.lines()
+            .map(|line| {
+                let mut in_str = false;
+                let mut escaped = false;
+                let bytes = line.as_bytes();
+                let mut i = 0;
+                while i < bytes.len() {
+                    let b = bytes[i];
+                    if in_str {
+                        if escaped {
+                            escaped = false;
+                        } else if b == b'\\' {
+                            escaped = true;
+                        } else if b == b'"' {
+                            in_str = false;
+                        }
+                    } else if b == b'"' {
+                        in_str = true;
+                    } else if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+                        return &line[..i];
+                    }
+                    i += 1;
+                }
+                line
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+
+    // 1) `venues/*/rest.rs` production code must never parse position sizes with
+    //    `.parse::<f64>().unwrap_or(0.0)` (must use `parse_finite_f64` or explicit error handling).
+    let venues_dir = src_dir.join("venues");
+    let mut venue_rest_files = Vec::new();
+    for entry in fs::read_dir(&venues_dir)
+        .expect("read src/venues")
+        .flatten()
+    {
+        let rest_path = entry.path().join("rest.rs");
+        if rest_path.is_file() {
+            venue_rest_files.push(rest_path);
+        }
+    }
+    venue_rest_files.sort();
+    assert!(
+        venue_rest_files.len() >= 4,
+        "expected >= 4 `venues/*/rest.rs` files, found {}",
+        venue_rest_files.len()
+    );
+    for path in &venue_rest_files {
+        let rel = path
+            .strip_prefix(&src_dir)
+            .unwrap_or(path)
+            .to_string_lossy()
+            .replace('\\', "/");
+        let raw = fs::read_to_string(path).expect("read venue rest.rs");
+        let prod = strip_line_comments(&strip_test_code(&raw));
+        let compact_ws: String = prod.chars().filter(|c| !c.is_whitespace()).collect();
+
+        for forbidden in [
+            ".parse::<f64>().unwrap_or(0.0)",
+            ".parse::<f64>().unwrap_or(0.)",
+            ".parse::<f64>().unwrap_or_default()",
+        ] {
+            assert!(
+                !compact_ws.contains(forbidden),
+                "P0 regression in {rel}: forbidden `{forbidden}` (use `parse_finite_f64` or explicit error handling)"
+            );
+        }
+        assert!(
+            compact_ws.contains("parse_finite_f64("),
+            "P0 regression in {rel}: production code must use `parse_finite_f64` for numeric parsing"
+        );
+    }
+
+    // 2) `strategy/rotation/signal.rs` must never call `.search("")` on the catalog
+    //    (must use `.list_exchange(...)`).
+    let signal_raw =
+        fs::read_to_string(src_dir.join("strategy/rotation/signal.rs")).expect("read signal.rs");
+    let signal_prod = strip_line_comments(&strip_test_code(&signal_raw));
+    let signal_compact: String = signal_prod.chars().filter(|c| !c.is_whitespace()).collect();
+    assert!(
+        !signal_compact.contains(".search(\"\")"),
+        "P0 regression in strategy/rotation/signal.rs: `.search(\"\")` is forbidden (use `.list_exchange(...)`)"
+    );
+    assert!(
+        signal_compact.contains(".list_exchange(")
+            || signal_compact.contains(".dedup_exchange_by_highest_volume("),
+        "P0 regression in strategy/rotation/signal.rs: must query catalog via `.list_exchange(...)` or `.dedup_exchange_by_highest_volume(...)`"
+    );
+
+    // 3) `net/ws.rs` must use `redact_url_for_log` when formatting URLs into error/log strings.
+    let ws_raw = fs::read_to_string(src_dir.join("net/ws.rs")).expect("read net/ws.rs");
+    let ws_prod = strip_line_comments(&strip_test_code(&ws_raw));
+    let redact_calls = ws_prod.matches("redact_url_for_log(").count();
+    assert!(
+        redact_calls >= 3,
+        "P0 regression in net/ws.rs: expected >= 3 `redact_url_for_log(` calls in production code, got {redact_calls}"
+    );
+    for (idx, line) in ws_prod.lines().enumerate() {
+        for raw_interp in ["{url}", "{proxy_url}", "{p}"] {
+            assert!(
+                !line.contains(raw_interp),
+                "P0 regression in net/ws.rs:{}: unredacted URL interpolation `{raw_interp}` forbidden (use `redact_url_for_log`): {}",
+                idx + 1,
+                line.trim()
+            );
+        }
+        if line.contains("format!(") {
+            for raw_arg in [", url)", ", proxy_url)", ", p)"] {
+                assert!(
+                    !line.contains(raw_arg),
+                    "P0 regression in net/ws.rs:{}: unredacted URL arg `{raw_arg}` in format! forbidden (use `redact_url_for_log`): {}",
+                    idx + 1,
+                    line.trim()
+                );
+            }
+        }
+    }
+
+    // 4) `core/types.rs` `ShutdownBarrier` must not use `Ordering::Relaxed` on
+    //    shutdown flag or inflight counter.
+    let types_raw = fs::read_to_string(src_dir.join("core/types.rs")).expect("read core/types.rs");
+    let types_prod = strip_line_comments(&strip_test_code(&types_raw));
+    let sb_start = types_prod
+        .find("pub struct ShutdownBarrier")
+        .expect("ShutdownBarrier must exist in core/types.rs");
+    let sb_section = &types_prod[sb_start..];
+    assert!(
+        sb_section.contains("impl Drop for InflightGuard")
+            && sb_section.contains("impl ShutdownBarrier"),
+        "expected InflightGuard Drop and ShutdownBarrier impl in core/types.rs"
+    );
+    let sb_compact: String = sb_section.chars().filter(|c| !c.is_whitespace()).collect();
+    assert!(
+        !sb_compact.contains("Ordering::Relaxed") && !sb_compact.contains("::Relaxed"),
+        "P0 regression in core/types.rs ShutdownBarrier: `Ordering::Relaxed` is forbidden on shutdown flag or inflight counter"
+    );
+    assert!(
+        sb_compact.contains("Ordering::SeqCst"),
+        "P0 regression in core/types.rs ShutdownBarrier: expected strong atomic ordering (`SeqCst`)"
+    );
+
+    // 5) Defensive invariant check for `pub(crate)` `CoolDown` and `to_ms` in `venues/common.rs`.
+    let common_raw =
+        fs::read_to_string(src_dir.join("venues/common.rs")).expect("read venues/common.rs");
+    let common_prod = strip_line_comments(&strip_test_code(&common_raw));
+    let common_compact: String = common_prod.chars().filter(|c| !c.is_whitespace()).collect();
+    assert!(
+        common_compact.contains("prev_until.max(new_until)")
+            && common_compact.contains("ifprev_rl&&!new_rl{prev_code}"),
+        "regression in venues/common.rs CoolDown::note: must preserve monotonic window and active 418/429 code"
+    );
+    for threshold in [
+        "100_000_000_000_000_000",
+        "100_000_000_000_000",
+        "100_000_000_000",
+    ] {
+        assert!(
+            common_prod.contains(threshold),
+            "regression in venues/common.rs to_ms: missing unit threshold {threshold}"
+        );
+    }
+    assert!(
+        common_raw.contains("fn cooldown_never_shortens_or_downgrades_active_429")
+            && common_raw.contains("fn prop_to_ms_normalizes_all_four_unix_units_2020_to_2100"),
+        "regression in venues/common.rs: CoolDown and to_ms unit/proptest coverage must remain present"
+    );
+}
+
+/// Structural root-cause gates: lock unified WS lifecycle publish/patch paths,
+/// encapsulated `OpenRound::settle_manual_close`, and single-path rotation tranche funding.
+#[test]
+fn static_structural_root_cause_invariants_gate() {
+    use std::fs;
+    use std::path::Path;
+    let strip_comments = |s: &str| -> String {
+        s.lines()
+            .filter(|l| !l.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let src_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+
+    // 1) All 4 account_ws adapters must route position/snapshot recovery through
+    //    `publish_ws_recovered_live` (eliminating double-publish races).
+    for venue in ["arcus", "hyperliquid", "lighter", "ondoperps"] {
+        let rel = format!("venues/{venue}/account_ws.rs");
+        let raw = fs::read_to_string(src_dir.join(&rel)).expect(&rel);
+        let prod = strip_comments(&strip_test_code(&raw));
+        assert!(
+            prod.contains("publish_ws_recovered_live("),
+            "{rel} must publish recovered AccountLive via AccountWsLifecycle::publish_ws_recovered_live"
+        );
+        assert!(
+            !prod.contains("AppEvent::AccountLive("),
+            "{rel} must never bypass AccountWsLifecycle to call bus.publish(AppEvent::AccountLive(...)) directly"
+        );
+    }
+    // Balance-only WS venues must route through `patch_ws_balance_live`.
+    for venue in ["arcus", "lighter", "ondoperps"] {
+        let rel = format!("venues/{venue}/account_ws.rs");
+        let raw = fs::read_to_string(src_dir.join(&rel)).expect(&rel);
+        let prod = strip_comments(&strip_test_code(&raw));
+        assert!(
+            prod.contains("patch_ws_balance_live("),
+            "{rel} must handle balance-only WS frames via AccountWsLifecycle::patch_ws_balance_live"
+        );
+    }
+
+    // 2) `strategy/runtime/mod.rs` must delegate manual close accounting to `OpenRound::settle_manual_close`.
+    let runtime_raw = fs::read_to_string(src_dir.join("strategy/runtime/mod.rs"))
+        .expect("read strategy/runtime/mod.rs");
+    let runtime_prod = strip_comments(&strip_test_code(&runtime_raw));
+    assert!(
+        runtime_prod.contains("open.settle_manual_close(")
+            && runtime_prod.contains("RotationState::settle_manual_close("),
+        "strategy/runtime/mod.rs must delegate manual-close accounting to OpenRound::settle_manual_close and RotationState::settle_manual_close"
+    );
+    assert!(
+        !runtime_prod.contains("rem_qty_a(") && !runtime_prod.contains("rem_qty_b("),
+        "strategy/runtime/mod.rs must not access OpenRound::rem_qty_* directly"
+    );
+
+    // 3) `strategy/rotation/exec.rs` must never reintroduce `funding_notional_override`
+    //    and must record partial tranches through `record_closed_tranche_with_funding`.
+    let rot_raw = fs::read_to_string(src_dir.join("strategy/rotation/exec.rs"))
+        .expect("read strategy/rotation/exec.rs");
+    let rot_prod = strip_comments(&strip_test_code(&rot_raw));
+    assert!(
+        !rot_prod.contains("funding_notional_override"),
+        "strategy/rotation/exec.rs must not reintroduce funding_notional_override band-aid"
+    );
+    assert!(
+        rot_prod.contains("record_closed_tranche_with_funding("),
+        "strategy/rotation/exec.rs must unify partial-tranche funding via record_closed_tranche_with_funding"
+    );
+
+    // 4) Confirmed-flat spread callers must route through `record_round_external_flat`
+    //    so single-leg partial-close residuals are never orphaned as NoOp.
+    for rel in ["strategy/spread/engine.rs", "strategy/spread/auto_pool.rs"] {
+        let raw = fs::read_to_string(src_dir.join(rel)).expect(rel);
+        let prod = strip_comments(&strip_test_code(&raw));
+        assert!(
+            prod.contains("record_round_external_flat(")
+                || prod.contains("close_open_round_if_external_flat("),
+            "{rel} must settle confirmed external flat via round_tracker"
+        );
+    }
+    let rt_raw = fs::read_to_string(src_dir.join("strategy/round_tracker.rs")).expect("round_tracker");
+    let rt_prod = strip_comments(&strip_test_code(&rt_raw));
+    assert!(
+        rt_prod.contains("record_round_external_flat("),
+        "strategy/round_tracker.rs must delegate external flat settlement to record_round_external_flat"
+    );
+
+    // 5) `AccountWsLifecycle::publish_ws_recovered_live` must reconcile `self.live` +
+    //    `self.last_error` on stale REST errors even when `was_degraded == false`.
+    let common_raw =
+        fs::read_to_string(src_dir.join("venues/common.rs")).expect("read venues/common.rs");
+    let common_prod = strip_comments(&strip_test_code(&common_raw));
+    assert!(
+        common_prod.contains("had_stale_live") && common_prod.contains("has_last_error"),
+        "venues/common.rs publish_ws_recovered_live must reconcile stale live/last_error even when WS was not degraded"
+    );
+}
+
+#[test]
+fn static_phase3_converged_invariants_and_zero_too_many_arguments() {
+    use std::fs;
+    use std::path::{Path, PathBuf};
+
+    fn walk_rs(dir: &Path, out: &mut Vec<PathBuf>) {
+        if let Ok(entries) = fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.is_dir() {
+                    walk_rs(&p, out);
+                } else if p.extension().and_then(|e| e.to_str()) == Some("rs") {
+                    out.push(p);
+                }
+            }
+        }
+    }
+
+    let src_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut files = Vec::new();
+    walk_rs(&src_dir, &mut files);
+    let mut offending = Vec::new();
+    for path in &files {
+        let raw = fs::read_to_string(path).expect("read rs");
+        for (idx, line) in raw.lines().enumerate() {
+            if line.contains("too_many_arguments") {
+                offending.push(format!("{}:{}", path.display(), idx + 1));
+            }
+        }
+    }
+    assert!(
+        offending.is_empty(),
+        "zero #[allow(clippy::too_many_arguments)] allowed in src-tauri/src/, found: {offending:?}"
+    );
+
+    let exec_src = fs::read_to_string(src_dir.join("execution/mod.rs")).expect("exec");
+    assert!(
+        exec_src.contains("validate_pre_trade_margin_cap("),
+        "execution/mod.rs must enforce validate_pre_trade_margin_cap"
+    );
+
+    for rel in [
+        "venues/arcus/mod.rs",
+        "venues/hyperliquid/mod.rs",
+        "venues/lighter/mod.rs",
+        "venues/ondoperps/mod.rs",
+    ] {
+        let raw = fs::read_to_string(src_dir.join(rel)).expect(rel);
+        assert!(
+            raw.contains("VenueBase") && raw.contains("impl Deref for "),
+            "{rel} must embed VenueBase via Deref"
+        );
+    }
+
+    let rt_src = fs::read_to_string(src_dir.join("strategy/runtime/mod.rs")).expect("runtime");
+    assert!(
+        rt_src.contains("pub enum RoundLockOutcome")
+            && rt_src.contains("acquire_strategy_round_lock_with_barrier("),
+        "strategy/runtime/mod.rs must expose RoundLockOutcome and acquire_strategy_round_lock_with_barrier"
+    );
+
+    let orders_src = fs::read_to_string(src_dir.join("store/orders.rs")).expect("orders");
+    let start = orders_src
+        .find("pub fn sum_real_fill_fees_usd(")
+        .expect("sum_real_fill_fees_usd");
+    let rest = &orders_src[start..];
+    let end = rest
+        .find("\n    fn ")
+        .or_else(|| rest.find("\n    pub fn "))
+        .unwrap_or(rest.len());
+    let body = &rest[..end];
+    assert!(
+        !body.contains("fee.abs()") && !body.contains(".abs()"),
+        "sum_real_fill_fees_usd must conserve signed maker rebates without .abs()"
+    );
+
+    let maker_src = fs::read_to_string(src_dir.join("strategy/rotation/maker.rs")).expect("maker");
+    assert!(
+        maker_src.contains("classify_both_maker_single_leg_error("),
+        "strategy/rotation/maker.rs must classify BothMaker single-leg errors fail-closed"
+    );
+
+    // Phase 4 gates: forbid `unreachable!(` and `.replace_positions(` in production Rust code.
+    let strip_comments = |s: &str| -> String {
+        s.lines()
+            .filter(|l| !l.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let mut bad_unreachable = Vec::new();
+    let mut bad_replace_pos = Vec::new();
+    for path in &files {
+        let raw = fs::read_to_string(path).expect("read rs");
+        let prod = strip_comments(&strip_test_code(&raw));
+        for (idx, line) in prod.lines().enumerate() {
+            if line.contains("unreachable!(") {
+                bad_unreachable.push(format!("{}:{}", path.display(), idx + 1));
+            }
+            if line.contains(".replace_positions(") {
+                bad_replace_pos.push(format!("{}:{}", path.display(), idx + 1));
+            }
+        }
+    }
+    assert!(
+        bad_unreachable.is_empty(),
+        "production Rust must not call unreachable!( — found: {bad_unreachable:?}"
+    );
+    assert!(
+        bad_replace_pos.is_empty(),
+        "production Rust must not call unwatermarked .replace_positions( — found: {bad_replace_pos:?}"
+    );
+
+    let ondo_rest = fs::read_to_string(src_dir.join("venues/ondoperps/rest.rs")).expect("ondo rest");
+    let sw_start = ondo_rest.find("pub(crate) async fn signed_write_raw(").expect("signed_write_raw");
+    let sw_end = ondo_rest[sw_start..].find("pub(crate) async fn fetch_account_state(").unwrap_or(ondo_rest.len() - sw_start);
+    let sw_body = &ondo_rest[sw_start..sw_start + sw_end];
+    assert!(
+        !sw_body.contains("for attempt") && !sw_body.contains("continue;"),
+        "ondoperps signed_write_raw must remain strictly one-shot without retry loops"
+    );
+}
+
+
+/// Gate 13: No raw `.release(` on PairLeaseManager outside `strategy/arbiter.rs` production code.
+#[test]
+fn no_raw_pair_lease_release_outside_arbiter() {
+    use std::fs;
+    use std::path::{Path, PathBuf};
+
+    fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
+        if let Ok(entries) = fs::read_dir(dir) {
+            for e in entries.flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    walk(&p, out);
+                } else if p.extension().and_then(|s| s.to_str()) == Some("rs") {
+                    out.push(p);
+                }
+            }
+        }
+    }
+
+    let src_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut files = Vec::new();
+    walk(&src_dir, &mut files);
+    let mut bad = Vec::new();
+    for path in files {
+        let rel = path
+            .strip_prefix(&src_dir)
+            .unwrap_or(&path)
+            .to_string_lossy()
+            .replace('\\', "/");
+        if rel == "strategy/arbiter.rs" || rel.contains("test") {
+            continue;
+        }
+        let raw = fs::read_to_string(&path).expect("read rs");
+        let prod = raw.split("#[cfg(test)]").next().unwrap_or(&raw);
+        for (idx, line) in prod.lines().enumerate() {
+            let t = line.trim_start();
+            if t.starts_with("//") {
+                continue;
+            }
+            if t.contains("pair_leases.release(") || t.contains("pair_leases.try_acquire(") {
+                bad.push(format!("{rel}:{}: {t}", idx + 1));
+            }
+        }
+    }
+    assert!(
+        bad.is_empty(),
+        "raw pair_leases.release()/try_acquire() forbidden outside arbiter.rs: {bad:?}"
+    );
+}
+
+/// Gate 14: Multi-strategy entry points must enforce `pair_leases` access checks.
+#[test]
+fn multi_strategy_entry_must_check_pair_leases() {
+    use std::fs;
+    use std::path::Path;
+
+    let src_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    for rel in [
+        "strategy/spread/mod.rs",
+        "strategy/spread/auto_pool.rs",
+        "strategy/runtime/mod.rs",
+    ] {
+        let raw = fs::read_to_string(src_dir.join(rel)).expect(rel);
+        let prod = strip_test_code(&raw);
+        assert!(
+            prod.contains(".check_access(") && prod.contains("pair_leases"),
+            "{rel} must enforce pair_leases.check_access(...) gate"
+        );
+    }
+    let rt = fs::read_to_string(src_dir.join("strategy/runtime/mod.rs")).expect("runtime");
+    let start = rt
+        .find("pub async fn close_strategy_positions_with_context(")
+        .expect("close_strategy_positions_with_context");
+    let body = &rt[start..start + 2500.min(rt.len() - start)];
+    assert!(
+        body.contains(".check_access(") && body.contains("pair_leases"),
+        "close_strategy_positions_with_context must reject sibling-owned pair leases"
+    );
+}
+
+/// Gate 15: `is_master_enabled_for_instance` in `strategy/pairs.rs` must fail-closed on Err.
+#[test]
+fn master_enabled_check_must_fail_closed() {
+    use std::fs;
+    use std::path::Path;
+
+    let pairs_rs = fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("src/strategy/pairs.rs"),
+    )
+    .expect("read strategy/pairs.rs");
+    let start = pairs_rs
+        .find("pub fn is_master_enabled_for_instance(")
+        .expect("is_master_enabled_for_instance");
+    let rest = &pairs_rs[start..];
+    let end = rest.find("\n///").or_else(|| rest.find("\npub fn ")).unwrap_or(rest.len());
+    let body = &rest[..end];
+    assert!(
+        body.contains("Err(") && body.contains("return false"),
+        "is_master_enabled_for_instance must return false on Err"
+    );
+    assert!(
+        !body.contains("Err(_) => true"),
+        "is_master_enabled_for_instance must never fail-open with Err(_) => true"
+    );
+}
+
+/// Gate 16: `strategy/rotation/exec.rs` production code must not call O(N) `.live_states()` or `orders.list()`.
+#[test]
+fn rotation_exec_no_full_clone_hot_queries() {
+    use std::fs;
+    use std::path::Path;
+
+    let raw = fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("src/strategy/rotation/exec.rs"),
+    )
+    .expect("read strategy/rotation/exec.rs");
+    let prod = raw.split("\n#[cfg(test)]\nmod tests").next().unwrap_or(&raw);
+    for (idx, line) in prod.lines().enumerate() {
+        let t = line.trim_start();
+        if t.starts_with("//") {
+            continue;
+        }
+        assert!(
+            !t.contains(".live_states()"),
+            "rotation/exec.rs:{} must use get_live() instead of .live_states(): {t}",
+            idx + 1
+        );
+        assert!(
+            !t.contains("orders.list()"),
+            "rotation/exec.rs:{} must use list_open_for_account() instead of orders.list(): {t}",
+            idx + 1
+        );
+    }
+}
+
+/// Gate 17: `delete_strategy_pair` must use shared `cleanup_deleted_strategy_state` and never swallow errors.
+#[test]
+fn delete_strategy_pair_uses_shared_cleanup_and_propagates_errors() {
+    use std::fs;
+    use std::path::Path;
+
+    let raw = fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("src/commands/strategy.rs"),
+    )
+    .expect("read commands/strategy.rs");
+    let prod = raw.split("#[cfg(test)]").next().unwrap_or(&raw);
+    assert!(
+        prod.contains("fn cleanup_deleted_strategy_state("),
+        "commands/strategy.rs must define shared cleanup_deleted_strategy_state"
+    );
+    let del_start = prod
+        .find("pub async fn delete_strategy_pair(")
+        .expect("delete_strategy_pair");
+    let del_rest = &prod[del_start..];
+    let del_end = del_rest.find("\n#[tauri::command]").unwrap_or(del_rest.len());
+    let del_body = &del_rest[..del_end];
+    assert!(
+        del_body.contains("cleanup_deleted_strategy_state("),
+        "delete_strategy_pair must call cleanup_deleted_strategy_state"
+    );
+    assert!(
+        !prod.contains("let _ = crate::strategy::delete_strategy_with_canceled"),
+        "commands/strategy.rs must propagate delete_strategy_with_canceled errors"
+    );
+    assert!(
+        !prod.contains("let _ = crate::strategy::pairs::disable_all_pairs_db_only"),
+        "commands/strategy.rs must propagate disable_all_pairs_db_only errors"
+    );
+}
+
+/// Gate 18: `rotation/exec.rs::run_close` must check live health and reconcile real funding payments.
+#[test]
+fn run_close_checks_live_health_and_reconciles_funding() {
+    use std::fs;
+    use std::path::Path;
+
+    let raw = fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("src/strategy/rotation/exec.rs"),
+    )
+    .expect("read strategy/rotation/exec.rs");
+    let prod = raw.split("\n#[cfg(test)]\nmod tests").next().unwrap_or(&raw);
+    assert!(
+        prod.contains("fn observe_legs_with_health("),
+        "exec.rs must define observe_legs_with_health"
+    );
+    assert!(
+        prod.contains("async fn finalize_rotation_cycle_accounting("),
+        "exec.rs must define shared finalize_rotation_cycle_accounting"
+    );
+    let rc_start = prod.find("async fn run_close(").expect("run_close");
+    let rc_rest = &prod[rc_start..];
+    let rc_end = rc_rest[1..].find("
+async fn ").map(|i| i + 1).unwrap_or(rc_rest.len());
+    let rc_body = &rc_rest[..rc_end];
+    assert!(
+        rc_body.contains("observe_legs_with_health(") && rc_body.contains("both_live_healthy"),
+        "run_close must gate skipping REST on observe_legs_with_health"
+    );
+    assert!(
+        rc_body.contains("finalize_rotation_cycle_accounting("),
+        "run_close must finalize via finalize_rotation_cycle_accounting"
+    );
+}
+
+/// Gate 19: `commands/strategy.rs` rotation analysis IPCs must pass live `streams` and `pin_symbol`.
+#[test]
+fn commands_rotation_analysis_passes_streams_and_pin() {
+    use std::fs;
+    use std::path::Path;
+
+    let raw = fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("src/commands/strategy.rs"),
+    )
+    .expect("read commands/strategy.rs");
+    let prod = raw.split("#[cfg(test)]").next().unwrap_or(&raw);
+    assert!(
+        !prod.contains("crate::strategy::rotation::analyze_rotation_signals("),
+        "commands/strategy.rs must call analyze_rotation_signals_with_pin instead of stripping pin_symbol"
+    );
+    let with_pin_calls = prod.matches("analyze_rotation_signals_with_pin(").count();
+    assert!(
+        with_pin_calls >= 2,
+        "commands/strategy.rs must call analyze_rotation_signals_with_pin in both rotation and pair IPCs (found {with_pin_calls})"
+    );
+    assert!(
+        prod.matches("streams: Some(&state.streams)").count() >= 2,
+        "commands/strategy.rs must pass streams: Some(&state.streams) in both rotation analysis IPCs"
+    );
+}
+
+/// Gate 20: `select_idle_candidates_for_timing` must compare pure 60/40 utility, never tiered `rank_score`.
+#[test]
+fn idle_timing_pool_never_scales_tiered_rank_score() {
+    use std::fs;
+    use std::path::Path;
+
+    let raw = fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("src/strategy/rotation/exec.rs"),
+    )
+    .expect("read strategy/rotation/exec.rs");
+    let prod = raw.split("\n#[cfg(test)]\nmod tests").next().unwrap_or(&raw);
+    let start = prod
+        .find("fn select_idle_candidates_for_timing")
+        .expect("select_idle_candidates_for_timing");
+    let rest = &prod[start..];
+    let end = rest[1..].find("
+fn ").map(|i| i + 1).unwrap_or(rest.len());
+    let body = &rest[..end];
+    assert!(
+        body.contains("idle_utility_score("),
+        "select_idle_candidates_for_timing must use pure idle_utility_score"
+    );
+    assert!(
+        !body.contains("row.rank_score"),
+        "select_idle_candidates_for_timing must never scale tiered row.rank_score"
+    );
 }

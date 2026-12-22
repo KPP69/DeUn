@@ -273,10 +273,11 @@ impl NonceAllocator {
 
     /// Testable core: `now` is injected so tests are deterministic.
     pub fn next_at(address: &str, now: u64) -> u64 {
+        let key = address.to_ascii_lowercase();
         let mut map = nonce_last().lock().unwrap_or_else(|e| e.into_inner());
-        let last = map.get(address).copied().unwrap_or(0);
+        let last = map.get(&key).copied().unwrap_or(0);
         let next = now.max(last.saturating_add(1));
-        map.insert(address.to_string(), next);
+        map.insert(key, next);
         next
     }
 }
@@ -541,6 +542,16 @@ mod tests {
         assert_eq!(b, 1_001, "a smaller `now` must still move forward");
         let c = NonceAllocator::next_at("0xnonce-test-other", 500);
         assert_eq!(c, 500, "different addresses are independent");
+    }
+
+    #[test]
+    fn nonce_allocator_normalizes_address_case() {
+        let n1 = NonceAllocator::next_at("0xAbCdEf0000000000000000000000000000000099", 5_000);
+        let n2 = NonceAllocator::next_at("0xabcdef0000000000000000000000000000000099", 5_000);
+        let n3 = NonceAllocator::next_at("0xABCDEF0000000000000000000000000000000099", 4_000);
+        assert_eq!(n1, 5_000);
+        assert_eq!(n2, 5_001);
+        assert_eq!(n3, 5_002);
     }
 
     #[test]

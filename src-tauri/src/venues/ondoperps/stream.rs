@@ -42,9 +42,7 @@ pub(crate) fn parse_ondoperps_depth_all(v: &Value) -> Vec<(String, L2Sides)> {
         };
         let bids = item.get("bids").map(parse_levels).unwrap_or_default();
         let asks = item.get("asks").map(parse_levels).unwrap_or_default();
-        if !bids.is_empty() || !asks.is_empty() {
-            out.push((market.to_string(), (bids, asks)));
-        }
+        out.push((market.to_string(), (bids, asks)));
     }
     out
 }
@@ -80,5 +78,24 @@ mod tests {
         let single = parse_ondoperps_depth_for(&v, "AAPL-USD.P").unwrap();
         assert_eq!(single.0[0], (227.4, 100.0));
         assert!(parse_ondoperps_depth_for(&v, "BTC-USD.P").is_none());
+    }
+
+    #[test]
+    fn empty_depth_frame_is_emitted_not_dropped() {
+        let v: Value = serde_json::from_str(
+            r#"{"type":"update","channel":"depthBooksPerps","data":[
+                {"market":"AAPL-USD.P","time":"2026-12-10T12:00:00Z","bids":[],"asks":[]}
+            ]}"#,
+        )
+        .unwrap();
+        let all = parse_ondoperps_depth_all(&v);
+        assert_eq!(all.len(), 1);
+        assert_eq!(all[0].0, "AAPL-USD.P");
+        assert!(all[0].1 .0.is_empty());
+        assert!(all[0].1 .1.is_empty());
+
+        let single = parse_ondoperps_depth_for(&v, "AAPL-USD.P").unwrap();
+        assert!(single.0.is_empty());
+        assert!(single.1.is_empty());
     }
 }

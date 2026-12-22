@@ -1,7 +1,6 @@
-//! Lighter / RH Lighter catalog (PR-1.3 commit 1): bulk market rows
-//! from `orderBookDetails` + `funding-rates`, and the per-symbol BBO
-//! fill from `orderBookOrders`. Moved verbatim from
-//! `adapters/market_catalog.rs`.
+//! Lighter / RH Lighter catalog: bulk market rows from
+//! `orderBookDetails` + `funding-rates`, and per-symbol BBO fill
+//! from `orderBookOrders`.
 
 use std::collections::HashMap;
 
@@ -69,11 +68,18 @@ fn parse_lighter(
             .and_then(opt_f64)
             .filter(|f| *f > 0.0)
             .map(|f| 10000.0 / f);
+        let maintenance_margin_fraction = r
+            .get("maintenance_margin_fraction")
+            .and_then(opt_f64)
+            .filter(|f| *f > 0.0)
+            .map(|f| if f > 1.0 { f / 10_000.0 } else { f })
+            .filter(|f| *f > 0.0 && *f < 1.0)
+            .or_else(|| max_leverage.filter(|l| *l > 0.0).map(|l| 1.0 / (2.0 * l)));
         let mark_px = num_field(r, "mark_price");
         let funding_raw = funding_by_id.get(&mid).copied();
         // The funding-rates `rate` is an 8h-equivalent quote; the venue
-        // settles hourly, so the hourly rate is rate / 8. The settlement
-        // period stays 1h — the 8 belongs to the quote, not the interval.
+        // settles hourly, so the hourly rate is rate / 8. Store the 1h
+        // rate in `funding_rate_raw` so it always matches `funding_interval_hours: Some(1.0)`.
         let funding_1h = funding_raw.map(|x| funding_1h_from(x, 8.0));
         out.push(MarketInfo {
             exchange_id: exchange_id.to_string(),
@@ -82,8 +88,15 @@ fn parse_lighter(
             market_id: Some(mid),
             settlement_currency: settlement_currency.to_string(),
             max_leverage,
-            tick_size: Some(10f64.powi(-price_decimals as i32)),
-            step_size: Some(10f64.powi(-size_decimals as i32)),
+            maintenance_margin_fraction,
+            tick_size: (0..=28)
+                .contains(&price_decimals)
+                .then(|| 10f64.powi(-price_decimals as i32))
+                .filter(|v| v.is_finite() && *v > 0.0),
+            step_size: (0..=28)
+                .contains(&size_decimals)
+                .then(|| 10f64.powi(-size_decimals as i32))
+                .filter(|v| v.is_finite() && *v > 0.0),
             min_notional: num_field(r, "min_quote_amount"),
             bid_px: None,
             ask_px: None,
@@ -93,7 +106,8 @@ fn parse_lighter(
             mid_px: None,
             mark_px,
             index_px: num_field(r, "index_price"),
-            funding_rate_raw: funding_raw,
+            funding_rate_raw: funding_1h,
+            next_funding_rate: None,
             funding_interval_hours: Some(1.0),
             funding_1h,
             funding_apr: funding_1h.map(funding_apr_pct),
@@ -235,10 +249,36 @@ mod tests {
         assert_eq!(btc.mid_px, None);
         // 8h-equivalent rate 0.000088 -> 1h 0.000011.
         assert!((btc.funding_1h.unwrap() - 0.000011).abs() < 1e-12);
+        assert_eq!(btc.funding_rate_raw, btc.funding_1h);
         assert_eq!(btc.funding_interval_hours, Some(1.0));
         assert_eq!(btc.next_funding_time, Some(1_795_626_000_000));
         assert_eq!(btc.volume_24h_usd, Some(913793455.94));
         assert_eq!(btc.open_interest_usd, Some(224951137.406376));
+    }
+
+    #[test]
+    fn funding_rate_raw_matches_normalized_1h_rate() {
+        let raw_8h = 0.000096_f64;
+        let details = json(
+            r#"{"code":200,"order_book_details":[
+                {"symbol":"ETH","market_id":7,"market_type":"perp","status":"active",
+                 "price_decimals":2,"size_decimals":4,"min_quote_amount":"10.0",
+                 "min_initial_margin_fraction":250,"mark_price":"3200.0"}
+            ]}"#,
+        );
+        let funding = serde_json::json!({
+            "code": 200,
+            "funding_rates": [
+                {"market_id": 7, "exchange": "lighter", "symbol": "ETH", "rate": raw_8h}
+            ]
+        });
+        let rows = parse_lighter(&details, &funding, "lighter", "USDC", 1_795_622_400_000).unwrap();
+        assert_eq!(rows.len(), 1);
+        let eth = &rows[0];
+        let f1h = eth.funding_1h.unwrap();
+        assert_eq!(eth.funding_interval_hours, Some(1.0));
+        assert_eq!(eth.funding_rate_raw, eth.funding_1h);
+        assert!((f1h - raw_8h / 8.0).abs() < 1e-12);
     }
 
     mod prop_tests {

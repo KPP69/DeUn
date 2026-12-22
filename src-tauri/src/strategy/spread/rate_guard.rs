@@ -20,79 +20,24 @@ pub fn exchange_order_limit(exchange_id: &str) -> usize {
         .unwrap_or(60)
 }
 
-/// True if an order error indicates exchange HTTP 429 / 418 / 405 rate throttling.
-pub fn is_rate_limit_error(err: &str) -> bool {
-    let lower = err.to_ascii_lowercase();
-    lower.contains("429")
-        || lower.contains("http 418")
-        || lower.contains("rate limit")
-        || lower.contains("rate_limit")
-        || lower.contains("ratelimit")
-        || lower.contains("too many requests")
-        || err.contains("请求过于频繁")
-        || err.contains("限流")
-        || err.contains("频率超限")
-}
-
-/// True if an order error indicates insufficient margin / collateral
-/// (Hyperliquid `PerpMargin`, code `-2019`, Lighter `not enough margin`).
-/// Deliberately excludes generic `"margin"` config errors (e.g. `"invalid margin mode"`)
-/// so permanent configuration failures still trip `max_consecutive_failures`.
-pub fn is_margin_error(err: &str) -> bool {
-    let lower = err.to_ascii_lowercase();
-    lower.contains("-2019")
-        || lower.contains("insufficient margin")
-        || lower.contains("insufficient balance")
-        || lower.contains("insufficient available")
-        || lower.contains("not enough margin")
-        || lower.contains("insufficient collateral")
-        || lower.contains("margin is insufficient")
-        || lower.contains("exceeds available margin")
-        || err.contains("保证金不足")
-        || err.contains("余额不足")
-        || err.contains("可用保证金不足")
-}
-
-/// True if an order error is a symbol-specific exchange restriction rather than
-/// an account/system outage (Hyperliquid `Oracle` / `OpenInterestCap` /
-/// `MinTradeNtl` / `PerpMaxPosition`, Lighter `21753` / `21638` /
-/// `min_base_amount` / `min_quote_amount`, code `-4164`).
-/// In Auto mode (when `cooldown_sec > 0`), isolates & cools down only that
-/// symbol for `cooldown_sec` seconds instead of halting the entire strategy.
-pub fn is_symbol_limit_error(err: &str) -> bool {
-    let lower = err.to_ascii_lowercase();
-    lower.contains("order price too far from oracle")
-        || lower.contains("open interest")
-        || lower.contains("order must have minimum value")
-        || lower.contains("exceed margin tier limit")
-        || lower.contains("no liquidity available for market order")
-        || lower.contains("21753")
-        || lower.contains("21638")
-        || lower.contains("too far from the index price")
-        || lower.contains("min_base_amount")
-        || lower.contains("min_quote_amount")
-        || lower.contains("-4164")
-        || lower.contains("notional must be no smaller than")
-        || err.contains("订单名义价值低于")
-}
-
 #[derive(Debug, Default)]
 pub struct SpreadGuard {
     /// Sliding 60s timestamps of orders sent per `exchange_id`.
     sends: HashMap<String, VecDeque<i64>>,
     /// Exchange-wide 429 pause expiry (`exchange_id -> until_ms`).
     rate_limit_until: HashMap<String, i64>,
-    /// Account-scoped margin-rejection pause expiry (`account_id -> until_ms`).
+    /// Margin-rejection pause expiry (`effective_margin_key -> until_ms`,
+    /// using `wallet_key` when shared across venues, falling back to `account_id`).
     /// Blocks opening/adding only; never blocks `reduce_only` closes.
     margin_pause_until: HashMap<String, i64>,
     /// Consecutive zero-fill / single-leg-rescue strikes per `(inst_id, symbol)`.
     strikes: HashMap<(String, String), u32>,
     /// Per-symbol cooldown expiry after reaching `COOLDOWN_STRIKE_THRESHOLD`.
     symbol_cooldown_until: HashMap<(String, String), i64>,
-    /// Last book frame timestamp (`max(book_a.ts, book_b.ts)`) when an order
+    /// Last per-leg book frame timestamps `(book_a.ts, book_b.ts)` when an order
     /// pair was sent for `(inst_id, pair_key)`, preventing stale-book refires
-    /// without blocking other symbols in Auto mode.
-    last_send_book_ts: HashMap<(String, String), i64>,
+    /// without stalling when one venue is quiet or blocking other symbols in Auto mode.
+    last_send_book_ts: HashMap<(String, String), (i64, i64)>,
 }
 
 impl SpreadGuard {
@@ -226,14 +171,14 @@ impl SpreadGuard {
             .map(|until| until - now_ms)
     }
 
-    /// Record the book frame timestamp when an order pair is sent for `(inst_id, pair_key)`.
-    pub fn record_send_book_ts(&mut self, inst_id: &str, pair_key: &str, book_ts: i64) {
+    /// Record per-leg book frame timestamps `(ts_a, ts_b)` when an order pair is sent for `(inst_id, pair_key)`.
+    pub fn record_send_book_ts(&mut self, inst_id: &str, pair_key: &str, ts_a: i64, ts_b: i64) {
         self.last_send_book_ts
-            .insert((inst_id.to_string(), pair_key.to_string()), book_ts);
+            .insert((inst_id.to_string(), pair_key.to_string()), (ts_a, ts_b));
     }
 
-    /// Last sent book frame timestamp for `(inst_id, pair_key)`.
-    pub fn last_send_book_ts(&self, inst_id: &str, pair_key: &str) -> Option<i64> {
+    /// Last sent per-leg book frame timestamps `(ts_a, ts_b)` for `(inst_id, pair_key)`.
+    pub fn last_send_book_ts(&self, inst_id: &str, pair_key: &str) -> Option<(i64, i64)> {
         self.last_send_book_ts
             .get(&(inst_id.to_string(), pair_key.to_string()))
             .copied()
@@ -290,12 +235,47 @@ mod tests {
 
     #[test]
     fn error_classifiers_detect_429_and_margin() {
-        assert!(is_rate_limit_error("HTTP 429 Too Many Requests"));
-        assert!(is_rate_limit_error("exchange rate_limit exceeded"));
-        assert!(is_margin_error("Insufficient margin to open position"));
-        assert!(is_margin_error("账户可用保证金不足"));
-        assert!(!is_rate_limit_error("invalid signature"));
-        assert!(!is_margin_error("invalid margin mode: cross not supported"));
+        use crate::core::error::{classify_order_error, OrderErrorKind};
+        assert_eq!(classify_order_error("HTTP 429 Too Many Requests"), OrderErrorKind::RateLimited);
+        assert_eq!(classify_order_error("exchange rate_limit exceeded"), OrderErrorKind::RateLimited);
+        assert_eq!(classify_order_error("Insufficient margin to open position"), OrderErrorKind::InsufficientMargin);
+        assert_eq!(classify_order_error("账户可用保证金不足"), OrderErrorKind::InsufficientMargin);
+        assert_ne!(classify_order_error("invalid signature"), OrderErrorKind::RateLimited);
+        assert_ne!(classify_order_error("invalid margin mode: cross not supported"), OrderErrorKind::InsufficientMargin);
+    }
+
+    #[test]
+    fn margin_pause_shared_wallet_key_pauses_both_accounts() {
+        let mut g = SpreadGuard::default();
+        let t0 = 50_000;
+        let make_live = |account_id: &str, wallet_key: Option<&str>| crate::core::types::AccountLive {
+            account_id: account_id.to_string(),
+            adapter_id: "hyperliquid".to_string(),
+            wallet_key: wallet_key.map(|s| s.to_string()),
+            status: "connected".to_string(),
+            latency_ms: None,
+            equity_usd: 1_000.0,
+            available_usd: Some(500.0),
+            pnl_usd: Some(0.0),
+            currency: "USDC".to_string(),
+            positions: Vec::new(),
+            error: None,
+            source: "ws".to_string(),
+            degraded: false,
+            ts: t0,
+        };
+        let hl_live = make_live("hl-1", Some("0xshared"));
+        let entropy_live = make_live("entropy-1", Some("0xshared"));
+        let other_live = make_live("lighter-1", Some("0xother"));
+
+        let hl_key = crate::strategy::pool::effective_margin_key(&hl_live);
+        let entropy_key = crate::strategy::pool::effective_margin_key(&entropy_live);
+        let other_key = crate::strategy::pool::effective_margin_key(&other_live);
+        g.pause_margin(&hl_key, t0);
+
+        assert_eq!(g.margin_pause_remaining_ms(&entropy_key, t0 + 2_000), Some(8_000));
+        assert_eq!(g.margin_pause_remaining_ms(&other_key, t0 + 2_000), None);
+        assert_eq!(g.margin_pause_remaining_ms(&entropy_key, t0 + 10_000), None);
     }
 }
 
@@ -304,10 +284,9 @@ mod tests {
 mod prop_tests {
     use proptest::prelude::*;
 
-    use super::{
-        exchange_order_limit, is_margin_error, is_symbol_limit_error, SpreadGuard,
-        ORDER_BUDGET_WINDOW_MS,
-    };
+    use crate::core::error::{classify_order_error, OrderErrorKind};
+
+    use super::{exchange_order_limit, SpreadGuard, ORDER_BUDGET_WINDOW_MS};
 
     proptest! {
         #[test]
@@ -385,22 +364,32 @@ mod prop_tests {
                 Just("余额不足"),
             ],
         ) {
-            prop_assert!(!is_margin_error(config_err), "config error misclassified: {config_err}");
-            prop_assert!(is_margin_error(shortfall_err), "real shortfall missed: {shortfall_err}");
+            prop_assert_ne!(
+                classify_order_error(config_err),
+                OrderErrorKind::InsufficientMargin,
+                "config error misclassified: {}", config_err
+            );
+            prop_assert_eq!(
+                classify_order_error(shortfall_err),
+                OrderErrorKind::InsufficientMargin,
+                "real shortfall missed: {}", shortfall_err
+            );
         }
 
         #[test]
         fn prop_spread_guard_last_send_book_ts_isolated_across_pairs(
-            ts_a in 1_000i64..10_000_000,
-            ts_b in 1_000i64..10_000_000,
+            ts_a1 in 1_000i64..10_000_000,
+            ts_b1 in 1_000i64..10_000_000,
+            ts_a2 in 1_000i64..10_000_000,
+            ts_b2 in 1_000i64..10_000_000,
         ) {
             let mut g = SpreadGuard::default();
-            g.record_send_book_ts("auto-1", "hl|BTC|ent|io:BTC", ts_a);
-            prop_assert_eq!(g.last_send_book_ts("auto-1", "hl|BTC|ent|io:BTC"), Some(ts_a));
+            g.record_send_book_ts("auto-1", "hl|BTC|ent|io:BTC", ts_a1, ts_b1);
+            prop_assert_eq!(g.last_send_book_ts("auto-1", "hl|BTC|ent|io:BTC"), Some((ts_a1, ts_b1)));
             prop_assert_eq!(g.last_send_book_ts("auto-1", "hl|ETH|ent|io:ETH"), None);
-            g.record_send_book_ts("auto-1", "hl|ETH|ent|io:ETH", ts_b);
-            prop_assert_eq!(g.last_send_book_ts("auto-1", "hl|BTC|ent|io:BTC"), Some(ts_a));
-            prop_assert_eq!(g.last_send_book_ts("auto-1", "hl|ETH|ent|io:ETH"), Some(ts_b));
+            g.record_send_book_ts("auto-1", "hl|ETH|ent|io:ETH", ts_a2, ts_b2);
+            prop_assert_eq!(g.last_send_book_ts("auto-1", "hl|BTC|ent|io:BTC"), Some((ts_a1, ts_b1)));
+            prop_assert_eq!(g.last_send_book_ts("auto-1", "hl|ETH|ent|io:ETH"), Some((ts_a2, ts_b2)));
         }
 
         #[test]
@@ -420,8 +409,20 @@ mod prop_tests {
                 Just("AuthenticationError"),
             ],
         ) {
-            prop_assert!(is_symbol_limit_error(sym_err), "missed symbol limit: {sym_err}");
-            prop_assert!(!is_symbol_limit_error(hard_err), "misclassified hard err: {hard_err}");
+            prop_assert!(
+                matches!(
+                    classify_order_error(sym_err),
+                    OrderErrorKind::MinNotional | OrderErrorKind::SymbolRestricted
+                ),
+                "missed symbol limit: {sym_err}"
+            );
+            prop_assert!(
+                !matches!(
+                    classify_order_error(hard_err),
+                    OrderErrorKind::MinNotional | OrderErrorKind::SymbolRestricted
+                ),
+                "misclassified hard err: {hard_err}"
+            );
         }
     }
 }

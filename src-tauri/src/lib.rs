@@ -47,9 +47,18 @@ pub struct AppState {
     pub dust_exempt: Arc<std::sync::Mutex<std::collections::HashMap<String, (String, f64)>>>,
     /// Shared single-shot naked-dust bump guard cleared on manual close.
     pub dust_bump_tried: Arc<std::sync::Mutex<std::collections::HashMap<String, String>>>,
+    pub dust_bump_tried_qty: Arc<std::sync::Mutex<std::collections::HashMap<String, (String, f64)>>>,
     /// Shared active auto-mode recording candidate pools (`strategy_id -> base_symbols`)
     /// so `analyze_auto_pool` inspects the exact live recording pool.
     pub auto_pools: Arc<std::sync::Mutex<std::collections::HashMap<String, Vec<String>>>>,
+    /// Shared in-memory runtime cache for rotation strategies (`states` / `rings` / `last_persisted`).
+    pub rotation_cache: Arc<crate::strategy::rotation::exec::RotationRuntimeCache>,
+    /// Exclusive AB-leg position lease manager coordinated by the Pull-Based Pair Arbiter.
+    pub pair_leases: Arc<crate::strategy::arbiter::PairLeaseManager>,
+    /// Background task handles (bus forwarder, boot auto-connect and its child
+    /// connect tasks, catalog refresh loop) aborted on `RunEvent::Exit` before
+    /// draining `sync` and running final `checkpoint_wal()`.
+    pub background_tasks: Arc<std::sync::Mutex<Vec<tauri::async_runtime::JoinHandle<()>>>>,
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -59,15 +68,14 @@ pub fn run() {
     portable::install_panic_hook();
     // Install `ring` as the process-wide rustls CryptoProvider before any
     // HTTP (reqwest) or WS (tokio-rustls) client is built.
-    #[allow(deprecated)]
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    net::install_crypto_provider();
 
     let paths = PortablePaths::resolve();
     paths.ensure_dirs().expect("create ./data");
-    // File logging first (PR-0.3): ./data/logs/app.log, 5 MB x 2
+    // File logging first: ./data/logs/app.log, 5 MB x 2
     // rolling. Best-effort — a failure only drops log lines.
     logging::init(&paths.log_dir);
-    let db = Arc::new(data_engine::DataEngine::open(paths.clone()).expect("open desss.db"));
+    let db = Arc::new(data_engine::DataEngine::open(paths.clone()).expect("open deun.db"));
     // The vault never aborts startup: if vault.enc is corrupted or vault.key
     // is missing, the handle keeps the error and account commands surface it,
     // while the original files stay untouched.
@@ -93,7 +101,11 @@ pub fn run() {
     ));
     let dust_exempt = Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
     let dust_bump_tried = Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
+    let dust_bump_tried_qty = Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
     let auto_pools = Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
+    let rotation_cache = crate::strategy::rotation::RotationRuntimeCache::new();
+    let pair_leases = crate::strategy::arbiter::PairLeaseManager::new();
+    let background_tasks = Arc::new(std::sync::Mutex::new(Vec::new()));
     let state = Arc::new(AppState {
         paths,
         bus,
@@ -108,7 +120,11 @@ pub fn run() {
         open_rounds,
         dust_exempt,
         dust_bump_tried,
+        dust_bump_tried_qty,
         auto_pools,
+        rotation_cache,
+        pair_leases,
+        background_tasks,
     });
     let s2 = state.clone();
     let catalog_state = state.clone();
@@ -126,6 +142,7 @@ pub fn run() {
                         let _ = crate::strategy::spread::premium::prune_old(&prune_db);
                         prune_db.prune_order_history(90);
                         let _ = prune_db.prune_strategy_records(90);
+                        prune_db.prune_rotation_cycles(90);
                     })
                     .await;
                 });
@@ -142,13 +159,52 @@ pub fn run() {
                 "main",
                 tauri::WebviewUrl::App("index.html".into()),
             )
-            .title("DeSSS")
+            .title("DeUn")
             .inner_size(1280.0, 800.0)
-            .min_inner_size(960.0, 640.0)
+            .min_inner_size(1280.0, 800.0)
             .data_directory(portable::data_dir().join("webview"))
             .build()?;
             let handle = app.handle().clone();
-            commands::spawn_bus_forwarder(handle, s2.clone());
+            let bus_handle = commands::spawn_bus_forwarder(handle, s2.clone());
+            crate::core::util::lock_recover(&s2.background_tasks).push(bus_handle);
+            // P0 #1: Enforce startup account exclusivity and auto-connect all
+            // stored credentialed accounts in the background on cold boot,
+            // regardless of which UI page mounts first.
+            if let Err(e) = crate::strategy::pairs::migrate_legacy_pairs_on_startup(&s2.db) {
+                tracing::warn!("[boot] migrate_legacy_pairs_on_startup failed: {e}");
+            }
+            {
+                let boot_state = s2.clone();
+                let boot_handle = tauri::async_runtime::spawn(async move {
+                    if boot_state.vault.store().is_err() {
+                        return;
+                    }
+                    let stored = match accounts::list_accounts(&boot_state.db) {
+                        Ok(list) => list,
+                        Err(e) => {
+                            tracing::warn!("[boot] list_accounts failed: {e}");
+                            return;
+                        }
+                    };
+                    for acc in stored {
+                        if !acc.credential_configured {
+                            continue;
+                        }
+                        let st = boot_state.clone();
+                        let id = acc.id;
+                        let child_handle = tauri::async_runtime::spawn(async move {
+                            if let Err(e) =
+                                commands::accounts::connect_account_internal(&st, &id).await
+                            {
+                                tracing::warn!("[boot] auto-connect account {id} failed: {e}");
+                            }
+                        });
+                        crate::core::util::lock_recover(&boot_state.background_tasks)
+                            .push(child_handle);
+                    }
+                });
+                crate::core::util::lock_recover(&s2.background_tasks).push(boot_handle);
+            }
             // Market catalog & metadata refresh: one async REST pull at
             // startup (10s timeout + 1 automatic retry for any failed venue),
             // then every 6h (catalog / funding / 24h volume).
@@ -156,7 +212,7 @@ pub fn run() {
             // multiplexed public WS (`RealtimeEngine`), never 10s REST polling.
             {
                 let state = catalog_state.clone();
-                tauri::async_runtime::spawn(async move {
+                let catalog_handle = tauri::async_runtime::spawn(async move {
                     let ids: Vec<String> = crate::venues::all()
                         .iter()
                         .map(|v| v.id().to_string())
@@ -170,17 +226,38 @@ pub fn run() {
                     if !failed.is_empty() {
                         state.catalog.refresh_exchanges(&failed, true).await;
                     }
+                    let mut full_tick = tokio::time::interval(Duration::from_secs(6 * 3600));
+                    full_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                    full_tick.tick().await;
+                    let mut quote_tick = tokio::time::interval(Duration::from_secs(60));
+                    quote_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                    quote_tick.tick().await;
                     loop {
-                        tokio::time::sleep(Duration::from_secs(6 * 3600)).await;
-                        state.catalog.refresh_exchanges(&ids, false).await;
+                        tokio::select! {
+                            _ = full_tick.tick() => {
+                                state.catalog.refresh_exchanges(&ids, false).await;
+                            }
+                            _ = quote_tick.tick() => {
+                                let id_refs: Vec<&str> = ids.iter().map(String::as_str).collect();
+                                let missing = state.catalog.empty_exchanges(&id_refs);
+                                if !missing.is_empty() {
+                                    // P2: force=true bypasses 60s error backoff on empty venues so a 10s
+                                    // timeout does not degrade the 60s retry cadence to 120s.
+                                    state.catalog.refresh_exchanges(&missing, true).await;
+                                }
+                                let _ = state.catalog.refresh_quotes(&ids, false).await;
+                            }
+                        }
                     }
                 });
+                crate::core::util::lock_recover(&s2.background_tasks).push(catalog_handle);
             }
             // Strategy runtime supervisor: spawns one event-driven Actor
             // per enabled strategy instance with isolated spread execution.
             {
                 let state = strategy_state.clone();
-                tauri::async_runtime::spawn(async move {
+                let s2 = strategy_state.clone();
+                let strategy_handle = tauri::async_runtime::spawn(async move {
                     let mut deps = crate::strategy::runtime::RunnerDeps::new(
                         crate::execution::ExecDeps {
                             orders: state.orders.clone(),
@@ -196,9 +273,13 @@ pub fn run() {
                     deps.open_rounds = state.open_rounds.clone();
                     deps.dust_exempt = state.dust_exempt.clone();
                     deps.dust_bump_tried = state.dust_bump_tried.clone();
+                    deps.dust_bump_tried_qty = state.dust_bump_tried_qty.clone();
                     deps.auto_pools = state.auto_pools.clone();
+                    deps.rotation_cache = state.rotation_cache.clone();
+                    deps.pair_leases = state.pair_leases.clone();
                     crate::strategy::runtime::run(deps).await;
                 });
+                crate::core::util::lock_recover(&s2.background_tasks).push(strategy_handle);
             }
             Ok(())
         })
@@ -223,48 +304,105 @@ pub fn run() {
             commands::market::set_stream_symbols,
             commands::market::rank_common_symbols,
             commands::orders::place_order,
+            commands::orders::place_tpsl_pair,
             commands::orders::cancel_order,
             commands::orders::list_open_orders,
             commands::orders::list_order_records,
             commands::orders::list_order_fills,
             commands::strategy::list_strategies,
+            commands::strategy::list_strategy_pairs,
+            commands::strategy::create_strategy_pair,
+            commands::strategy::set_pair_enabled,
+            commands::strategy::delete_strategy_pair,
+            commands::strategy::analyze_pair_signals,
             commands::strategy::save_strategy,
             commands::strategy::set_strategy_enabled,
             commands::strategy::delete_strategy,
             commands::strategy::analyze_premium,
             commands::strategy::analyze_auto_pool,
+            commands::strategy::save_rotation_strategy,
+            commands::strategy::analyze_rotation_signals,
             commands::strategy::disable_all_strategies,
             commands::strategy::list_strategy_records,
             commands::strategy::close_strategy_positions
         ])
         .build(tauri::generate_context!())
-        .expect("error while building DeSSS")
+        .expect("error while building DeUn")
         .run(|app_handle, event| {
             if let tauri::RunEvent::Exit = event {
                 use tauri::Manager;
                 if let Some(state) = app_handle.try_state::<Arc<AppState>>() {
-                    // C17: stop strategy runner and drain in-flight rounds
-                    // before aborting/disconnecting venue sync adapters.
+                    // P1 #4 / #7 / #8: stop strategy runner and drain in-flight rounds
+                    // while orderbooks remain live, then shut down public WS streams
+                    // before disconnecting sync adapters.
                     state.runner_shutdown.request_stop();
+                    let drain_start = std::time::Instant::now();
                     tauri::async_runtime::block_on(
                         state.runner_shutdown.wait_drained(Duration::from_secs(7)),
                     );
-                    for (account_id, _) in state.sync.connected_accounts() {
-                        state.sync.abort_task(&account_id);
-                        if let Some(adapter) = state.sync.remove(&account_id) {
-                            tauri::async_runtime::block_on(async {
-                                let _ = tokio::time::timeout(
-                                    Duration::from_secs(2),
-                                    adapter.disconnect(),
-                                )
-                                .await;
-                            });
-                        }
-                        state.sync.remove_live(&account_id);
+                    if drain_start.elapsed() >= Duration::from_secs(7) {
+                        tracing::warn!("[shutdown] strategy runner did not drain within 7s");
+                    }
+                    if let Err(e) = state.db.flush_order_history() {
+                        tracing::error!(
+                            "[shutdown] pre-disconnect flush_order_history failed: {e}"
+                        );
+                    }
+                    // Abort background tasks (bus forwarder, boot auto-connect and
+                    // its child connect tasks, catalog refresh loop) before shutting
+                    // down streams, draining sync, and checkpointing WAL.
+                    let bg_handles: Vec<tauri::async_runtime::JoinHandle<()>> =
+                        crate::core::util::lock_recover(&state.background_tasks)
+                            .drain(..)
+                            .collect();
+                    for handle in &bg_handles {
+                        handle.abort();
+                    }
+                    if !bg_handles.is_empty() {
+                        let _ = tauri::async_runtime::block_on(tokio::time::timeout(
+                            Duration::from_millis(500),
+                            futures_util::future::join_all(bg_handles),
+                        ));
+                    }
+                    state.streams.shutdown();
+                    let account_ids: Vec<String> = state
+                        .sync
+                        .connected_accounts()
+                        .into_iter()
+                        .map(|(account_id, _)| account_id)
+                        .collect();
+                    if !account_ids.is_empty() {
+                        tauri::async_runtime::block_on(futures_util::future::join_all(
+                            account_ids.into_iter().map(|account_id| {
+                                let sync = state.sync.clone();
+                                async move {
+                                    if let Some(adapter) = sync.remove(&account_id) {
+                                        let _ = tokio::time::timeout(
+                                            Duration::from_secs(2),
+                                            adapter.disconnect(),
+                                        )
+                                        .await;
+                                    }
+                                    if let Some(mut handle) = sync.take_task(&account_id) {
+                                        if tokio::time::timeout(Duration::from_secs(2), &mut handle)
+                                            .await
+                                            .is_err()
+                                        {
+                                            handle.abort();
+                                            let _ = handle.await;
+                                        }
+                                    }
+                                    sync.remove_live(&account_id);
+                                }
+                            }),
+                        ));
                     }
                     // H3: flush queued terminal orders & trade fills to SQLite
-                    // before process exit so drained final-round orders are never lost.
-                    state.db.flush_order_history();
+                    // and checkpoint WAL before process exit.
+                    if let Err(e) = state.db.flush_order_history() {
+                        tracing::error!("[shutdown] flush_order_history failed: {e}");
+                    }
+                    state.db.checkpoint_wal();
                 }
             }
         });

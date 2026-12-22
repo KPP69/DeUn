@@ -39,7 +39,7 @@ pub(crate) fn parse_lighter_book_frame(v: &serde_json::Value) -> Option<LighterF
                         .and_then(|s| s.as_str())?
                         .parse::<f64>()
                         .ok()?;
-                    Some((px, sz))
+                    (px.is_finite() && sz.is_finite() && px > 0.0 && sz >= 0.0).then_some((px, sz))
                 })
                 .collect()
         })

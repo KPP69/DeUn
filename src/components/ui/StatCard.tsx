@@ -1,4 +1,3 @@
-import React from "react";
 
 type Tone = "default" | "profit" | "loss";
 
@@ -13,7 +12,6 @@ export default function StatCard({
   sub,
   tone = "default",
   compact = false,
-  change,
 }: {
   title: string;
   value: string;
@@ -21,8 +19,6 @@ export default function StatCard({
   tone?: Tone;
   /** Compact variant: tighter padding and smaller text (account overview). */
   compact?: boolean;
-  /** Optional change line, e.g. "+2.4% 今日" — colored up / down. */
-  change?: { text: string; tone: "up" | "down" };
 }) {
   const valueColor =
     tone === "profit" ? "text-ds-up" : tone === "loss" ? "text-ds-down" : "text-ds-text-1";
@@ -34,24 +30,20 @@ export default function StatCard({
         : "";
   return (
     <div
-      className={`bg-ds-panel border border-ds-line rounded-ds-md shadow-ds-card flex flex-col items-start text-left ${accentBorder} ${
+      className={`bg-ds-panel border border-ds-line rounded-ds-md shadow-ds-card flex flex-col items-start text-left min-w-0 ${accentBorder} ${
         compact ? "px-3 py-2" : "px-4 py-3"
       }`}
     >
-      <div className="text-xs text-ds-text-2">{title}</div>
+      <div className="text-xs text-ds-text-2 truncate max-w-full" title={title}>{title}</div>
       <div
-        className={`num font-semibold tracking-tight mt-1 ${
-          compact ? "text-[17px]" : "text-xl"
+        className={`num font-semibold tracking-tight mt-1 truncate max-w-full ${
+          compact ? "text-base" : "text-xl"
         } ${valueColor}`}
+        title={value}
       >
         {value}
       </div>
-      {change && (
-        <div className={`num text-xs mt-1 ${change.tone === "up" ? "text-ds-up" : "text-ds-down"}`}>
-          {change.text}
-        </div>
-      )}
-      {sub && <div className="text-xs text-ds-text-3 mt-1">{sub}</div>}
+      {sub && <div className="text-xs text-ds-text-3 mt-1 truncate max-w-full" title={sub}>{sub}</div>}
     </div>
   );
 }

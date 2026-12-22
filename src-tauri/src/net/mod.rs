@@ -25,15 +25,33 @@ pub mod ws;
 /// errors. `reqwest::Client` is cheap to clone: clones share the pool.
 /// 20s timeout covers the slowest endpoint (Lighter can be slow); the
 /// timeout only bounds the worst case, it does not slow fast requests.
+/// One global `ring` rustls `CryptoProvider`, initialized once for both
+/// HTTP (`reqwest`) and WebSocket (`tokio-rustls`) clients.
+static CRYPTO_PROVIDER: std::sync::OnceLock<std::sync::Arc<rustls::crypto::CryptoProvider>> =
+    std::sync::OnceLock::new();
+
+#[allow(deprecated)]
+pub fn crypto_provider() -> std::sync::Arc<rustls::crypto::CryptoProvider> {
+    CRYPTO_PROVIDER
+        .get_or_init(|| std::sync::Arc::new(rustls::crypto::ring::default_provider()))
+        .clone()
+}
+
+/// Install `ring` as the process-wide rustls `CryptoProvider` (idempotent).
+pub fn install_crypto_provider() {
+    let _ = (*crypto_provider()).clone().install_default();
+}
+
 static SHARED_CLIENT: std::sync::RwLock<Option<reqwest::Client>> = std::sync::RwLock::new(None);
 
 pub fn shared_http_client() -> reqwest::Client {
-    if let Ok(guard) = SHARED_CLIENT.read() {
+    {
+        let guard = crate::core::util::read_recover(&SHARED_CLIENT);
         if let Some(client) = guard.as_ref() {
             return client.clone();
         }
     }
-    let mut guard = SHARED_CLIENT.write().unwrap_or_else(|e| e.into_inner());
+    let mut guard = crate::core::util::write_recover(&SHARED_CLIENT);
     if let Some(client) = guard.as_ref() {
         return client.clone();
     }
@@ -45,39 +63,102 @@ pub fn shared_http_client() -> reqwest::Client {
 /// Drop the cached HTTP client so the next `shared_http_client()` call
 /// rebuilds it with the updated proxy configuration.
 pub fn reset_http_client() {
-    let mut guard = SHARED_CLIENT.write().unwrap_or_else(|e| e.into_inner());
+    let mut guard = crate::core::util::write_recover(&SHARED_CLIENT);
     *guard = None;
 }
 
-fn build_shared_client() -> reqwest::Client {
-    #[allow(deprecated)]
-    let _ = rustls::crypto::ring::default_provider().install_default();
-    let mut b = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(20))
-        .tcp_nodelay(true)
-        .tcp_keepalive(std::time::Duration::from_secs(60))
-        .http2_keep_alive_interval(std::time::Duration::from_secs(10))
-        .http2_keep_alive_while_idle(true)
-        .pool_idle_timeout(std::time::Duration::from_secs(75))
-        .user_agent("DeSSS/0.1.0");
-    if let Some(url) = proxy::resolve_proxy() {
-        match reqwest::Proxy::all(&url) {
-            Ok(p) => {
-                b = b.proxy(p);
-            }
+/// Apply the `http://`-only proxy policy to a `reqwest::ClientBuilder`.
+/// Returns `(builder, used_proxy)`. When `resolved` is `None` or invalid,
+/// `.no_proxy()` is called explicitly so `reqwest` never silently picks up
+/// rejected `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` environment variables.
+fn apply_proxy_policy(
+    b: reqwest::ClientBuilder,
+    resolved: Option<&str>,
+) -> (reqwest::ClientBuilder, bool) {
+    if let Some(url) = resolved {
+        if let Err(reason) = proxy::parse_proxy_url(url) {
+            let safe_url = redact_url_for_log(url);
+            tracing::warn!("[proxy] rejecting unsupported/invalid proxy url {safe_url}: {reason}");
+            return (b.no_proxy(), false);
+        }
+        match reqwest::Proxy::all(url) {
+            Ok(p) => return (b.proxy(p), true),
             Err(e) => {
-                tracing::warn!("[proxy] ignoring invalid proxy url {url}: {e}");
+                let safe_url = redact_url_for_log(url);
+                tracing::warn!("[proxy] ignoring invalid proxy url {safe_url}: {e}");
             }
         }
     }
-    b.build().unwrap_or_default()
+    (b.no_proxy(), false)
 }
 
-/// Cut the query string off every URL inside `text`: `https://h/p?a=b`
-/// becomes `https://h/p`. Only `?` that follows `://` is touched, so a
-/// plain `?` in prose is left alone. Applied to every console log line
-/// (see `EventBus::log`) and to HTTP error text, so a signed request's
-/// `signature` / `timestamp` parameters can never reach a log.
+fn build_shared_client() -> reqwest::Client {
+    install_crypto_provider();
+    let b = reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(8))
+        .timeout(std::time::Duration::from_secs(20))
+        .tcp_nodelay(true)
+        .tcp_keepalive(std::time::Duration::from_secs(20))
+        .http2_keep_alive_interval(std::time::Duration::from_secs(10))
+        .http2_keep_alive_while_idle(true)
+        .pool_idle_timeout(std::time::Duration::from_secs(25))
+        .user_agent("DeUn/0.1.0");
+    let (b, _) = apply_proxy_policy(b, proxy::resolve_proxy().as_deref());
+    b.build().unwrap_or_else(|e| {
+        tracing::error!(
+            "[http] failed to build shared client: {e}; retrying minimal no_proxy client"
+        );
+        reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .unwrap_or_else(|e2| {
+                tracing::error!(
+                    "[http] minimal no_proxy client failed: {e2}; retrying bare http1 no_proxy client"
+                );
+                reqwest::Client::builder()
+                    .no_proxy()
+                    .http1_only()
+                    .build()
+                    .unwrap_or_else(|e3| {
+                        tracing::error!("[http] all no_proxy client builds failed: {e3}");
+                        std::process::abort()
+                    })
+            })
+    })
+}
+
+/// Strip query/fragment (`?...`, `#...`) and `userinfo@` from the portion
+/// of a URL following `://`, returning `(clean_authority, path)`.
+fn redact_url_after_scheme(after_scheme: &str) -> (&str, &str) {
+    let without_qf = after_scheme.split(['?', '#']).next().unwrap_or(after_scheme);
+    let (authority, path) = match without_qf.find('/') {
+        Some(idx) => (&without_qf[..idx], &without_qf[idx..]),
+        None => (without_qf, ""),
+    };
+    let clean_authority = match authority.rfind('@') {
+        Some(at) => &authority[at + 1..],
+        None => authority,
+    };
+    (clean_authority, path)
+}
+
+/// Redact credentials (`userinfo@`) and query/fragment (`?...`, `#...`) from
+/// a single URL before writing it to logs or error messages.
+pub fn redact_url_for_log(url: &str) -> String {
+    let (prefix, rest) = match url.find("://") {
+        Some(idx) => (&url[..idx + 3], &url[idx + 3..]),
+        None => ("", url),
+    };
+    let (clean_authority, path) = redact_url_after_scheme(rest);
+    format!("{prefix}{clean_authority}{path}")
+}
+
+/// Redact credentials (`userinfo@`), query strings (`?...`), and fragments
+/// (`#...`) from every URL inside `text`: `https://u:p@h/p?a=b#f` becomes
+/// `https://h/p`. Only substrings following `://` are touched, so plain `?`,
+/// `#`, or `@` in prose are left alone. Applied to every console log line
+/// (see `EventBus::log`) and to HTTP error text, so signed request parameters
+/// or proxy credentials can never reach a log.
 pub fn redact_url_query(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
@@ -86,21 +167,33 @@ pub fn redact_url_query(text: &str) -> String {
             out.push_str(rest);
             break;
         };
-        // The URL starts at the scheme's host part; find where it ends
-        // (whitespace, quote or bracket) and cut the query there.
         let url_start = scheme + 3;
         let tail = &rest[url_start..];
-        let url_end = tail
-            .find(|c: char| {
-                c.is_whitespace() || c == '"' || c == '\'' || c == ')' || c == ']' || c == '>'
-            })
-            .unwrap_or(tail.len());
-        let url = &tail[..url_end];
-        out.push_str(&rest[..url_start]);
-        match url.find('?') {
-            Some(q) => out.push_str(&url[..q]),
-            None => out.push_str(url),
+        let mut in_brackets = false;
+        let mut url_end = tail.len();
+        for (idx, c) in tail.char_indices() {
+            match c {
+                '[' => in_brackets = true,
+                ']' => {
+                    if in_brackets {
+                        in_brackets = false;
+                    } else {
+                        url_end = idx;
+                        break;
+                    }
+                }
+                _ if c.is_whitespace() || c == '"' || c == '\'' || c == ')' || c == '>' => {
+                    url_end = idx;
+                    break;
+                }
+                _ => {}
+            }
         }
+        let url = &tail[..url_end];
+        let (clean_authority, path) = redact_url_after_scheme(url);
+        out.push_str(&rest[..url_start]);
+        out.push_str(clean_authority);
+        out.push_str(path);
         rest = &tail[url_end..];
     }
     out
@@ -119,6 +212,9 @@ pub fn http_error(e: &reqwest::Error) -> String {
 /// source chain (a proxy-killed idle connection mid-send). Anything
 /// else (timeout, status, DNS, TLS) is not retried.
 pub fn is_retryable_http_error(e: &reqwest::Error) -> bool {
+    if e.is_timeout() || e.is_connect() || e.is_status() || e.is_decode() || e.is_builder() {
+        return false;
+    }
     if e.is_request() {
         return true;
     }
@@ -213,5 +309,89 @@ mod tests {
             redact_url_query("没有 URL，只有问号？"),
             "没有 URL，只有问号？"
         );
+    }
+
+    #[test]
+    fn redact_url_for_log_strips_userinfo_and_query() {
+        let proxy = redact_url_for_log("http://alice:secret@127.0.0.1:7897");
+        assert_eq!(proxy, "http://127.0.0.1:7897");
+        assert!(!proxy.contains("secret"));
+        assert!(!proxy.contains("alice"));
+
+        let ws = redact_url_for_log("wss://host/ws?token=abc");
+        assert_eq!(ws, "wss://host/ws");
+        assert!(!ws.contains("abc"));
+        assert!(!ws.contains("token"));
+
+        let combined = redact_url_for_log("wss://alice:p@ss@host:443/ws/@chan?token=abc#frag");
+        assert_eq!(combined, "wss://host:443/ws/@chan");
+        assert!(!combined.contains("p@ss"));
+        assert!(!combined.contains("abc"));
+    }
+
+    #[test]
+    fn redact_url_query_strips_userinfo_and_fragment() {
+        let proxy_err =
+            "proxy error http://alice:secret@127.0.0.1:7897/path?token=1#frag done";
+        assert_eq!(
+            redact_url_query(proxy_err),
+            "proxy error http://127.0.0.1:7897/path done"
+        );
+
+        let combined =
+            "connect failed: wss://alice:p@ss@host:443/ws/@chan?token=abc#secret-frag";
+        assert_eq!(
+            redact_url_query(combined),
+            "connect failed: wss://host:443/ws/@chan"
+        );
+
+        let frag_only = "see https://example.com#secret-frag now";
+        assert_eq!(redact_url_query(frag_only), "see https://example.com now");
+
+        let prose = "contact @ops about item #42? no url here";
+        assert_eq!(redact_url_query(prose), prose);
+    }
+
+    #[test]
+    fn redact_url_query_handles_ipv6_and_outer_brackets() {
+        assert_eq!(
+            redact_url_query("http://alice:secret@[::1]:7897/path?token=abc#frag"),
+            "http://[::1]:7897/path"
+        );
+        assert_eq!(
+            redact_url_query("proxy=[http://alice:secret@example.com/p?k=1] done"),
+            "proxy=[http://example.com/p] done"
+        );
+        assert_eq!(
+            redact_url_query("[http://alice:secret@[::1]:7897/path?token=abc#frag]"),
+            "[http://[::1]:7897/path]"
+        );
+    }
+
+    #[test]
+    fn apply_proxy_policy_disables_env_proxy_when_none_or_invalid() {
+        install_crypto_provider();
+        let (b_none, used_none) = apply_proxy_policy(reqwest::Client::builder(), None);
+        assert!(!used_none, "None proxy must disable proxy (no_proxy)");
+        assert!(b_none.build().is_ok());
+
+        let (b_bad, used_bad) = apply_proxy_policy(reqwest::Client::builder(), Some("://not-a-url"));
+        assert!(!used_bad, "invalid proxy URL must fall back to no_proxy");
+        assert!(b_bad.build().is_ok());
+
+        let (b_ok, used_ok) =
+            apply_proxy_policy(reqwest::Client::builder(), Some("http://127.0.0.1:7897"));
+        assert!(used_ok, "valid http:// proxy URL must be applied");
+        assert!(b_ok.build().is_ok());
+    }
+
+    #[test]
+    fn apply_proxy_policy_rejects_non_http_schemes() {
+        install_crypto_provider();
+        for bad in ["https://127.0.0.1:7890", "socks5://127.0.0.1:1080"] {
+            let (b, used) = apply_proxy_policy(reqwest::Client::builder(), Some(bad));
+            assert!(!used, "non-http proxy scheme must be rejected: {bad}");
+            assert!(b.build().is_ok());
+        }
     }
 }

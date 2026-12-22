@@ -52,6 +52,12 @@ pub struct FakeStrategyAdapter {
     /// Optional override status returned after `cancel_order` (simulates non-terminal
     /// cancel responses such as `Open` / `PartiallyFilled` / `Unresolved`).
     pub cancel_status_override: Mutex<Option<OrderStatus>>,
+    /// Test-only counters for empirical I/O assertions.
+    pub open_order_calls: std::sync::atomic::AtomicUsize,
+    pub query_cloid_calls: std::sync::atomic::AtomicUsize,
+    /// When true, `query_order_by_cloid` returns `unknownOid` for 0-fill IOC orders
+    /// (reproducing Hyperliquid/Lighter behavior on canceled zero-fill IOCs).
+    pub unknown_oid_on_zero_fill_query: std::sync::atomic::AtomicBool,
 }
 
 impl FakeStrategyAdapter {
@@ -69,6 +75,9 @@ impl FakeStrategyAdapter {
             min_notional_usd: Mutex::new(None),
             rest_position_calls: std::sync::atomic::AtomicUsize::new(0),
             cancel_status_override: Mutex::new(None),
+            open_order_calls: std::sync::atomic::AtomicUsize::new(0),
+            query_cloid_calls: std::sync::atomic::AtomicUsize::new(0),
+            unknown_oid_on_zero_fill_query: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -106,6 +115,8 @@ impl ExchangeAdapter for FakeStrategyAdapter {
         Ok(())
     }
     async fn get_open_orders(&self, account_id: &str) -> VenueResult<Vec<Order>> {
+        self.open_order_calls
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let wrong = self
             .wrong_coin_accounts
             .lock()
@@ -116,7 +127,21 @@ impl ExchangeAdapter for FakeStrategyAdapter {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .iter()
-            .filter(|r| r.account_id == account_id)
+            .filter(|r| {
+                if r.account_id != account_id {
+                    return false;
+                }
+                // Canceled zero-fill IOC orders do not rest in open_orders on real venues.
+                if r.order_type.eq_ignore_ascii_case("ioc")
+                    && self
+                        .ioc_miss_canceled
+                        .load(std::sync::atomic::Ordering::Relaxed)
+                    && self.fraction(&r.account_id) == 0.0
+                {
+                    return false;
+                }
+                true
+            })
             .map(|r| Order {
                 order_id: "1001".to_string(),
                 client_order_id: r.client_order_id.clone().unwrap_or_default(),
@@ -137,6 +162,8 @@ impl ExchangeAdapter for FakeStrategyAdapter {
                 tpsl: r.tpsl.clone(),
                 filled_quantity: 0.0,
                 average_fill_price: None,
+                reduce_only: false,
+                is_position_tpsl: false,
             })
             .collect())
     }
@@ -232,6 +259,8 @@ impl ExchangeAdapter for FakeStrategyAdapter {
             } else {
                 None
             },
+            reduce_only: false,
+            is_position_tpsl: false,
         })
     }
     async fn cancel_order(
@@ -252,12 +281,56 @@ impl ExchangeAdapter for FakeStrategyAdapter {
         account_id: &str,
         cloid: &str,
     ) -> VenueResult<OrderInfo> {
+        self.query_cloid_calls
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let Some(req) = self.placed_req(cloid) else {
+            let was_canceled = self
+                .cancels
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .find(|(id, _)| id == cloid)
+                .cloned();
+            if let Some((_, sym)) = was_canceled {
+                return Ok(OrderInfo {
+                    order_id: cloid.to_string(),
+                    client_order_id: cloid.to_string(),
+                    exchange_id: self.id.to_string(),
+                    account_id: account_id.to_string(),
+                    symbol: sym,
+                    side: "buy".to_string(),
+                    order_type: "limit".to_string(),
+                    status: OrderStatus::Canceled,
+                    price: None,
+                    quantity: 0.0,
+                    filled_quantity: 0.0,
+                    remaining_quantity: 0.0,
+                    average_fill_price: None,
+                    error: None,
+                    origin: "manual".to_string(),
+                    created_at: 0,
+                    updated_at: crate::core::util::now_ms(),
+                    trigger_px: None,
+                    tpsl: None,
+                    reduce_only: false,
+                    is_position_tpsl: false,
+                });
+            }
             return Err(VenueError::rejected(
                 crate::core::error::UNKNOWN_OID.to_string(),
             ));
         };
         let fraction = self.fraction(account_id);
+        if fraction == 0.0
+            && req.order_type.eq_ignore_ascii_case("ioc")
+            && self
+                .unknown_oid_on_zero_fill_query
+                .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            return Err(VenueError::rejected(
+                crate::core::error::UNKNOWN_OID.to_string(),
+            ));
+        }
         let filled = if req.trigger_px.is_some() {
             0.0
         } else {
@@ -307,7 +380,9 @@ impl ExchangeAdapter for FakeStrategyAdapter {
             tpsl: req.tpsl.clone(),
             origin: "manual".to_string(),
             created_at: 0,
-            updated_at: 0,
+            updated_at: crate::core::util::now_ms(),
+            reduce_only: false,
+            is_position_tpsl: false,
         })
     }
     async fn query_order_by_oid(&self, _account_id: &str, _oid: u64) -> VenueResult<OrderInfo> {
@@ -353,12 +428,12 @@ impl Drop for TempDirGuard {
 /// A temp SQLite db for the strategy store tests; its temp directory is
 /// automatically cleaned up when the returned [`TempDirGuard`] drops.
 pub fn temp_db() -> (Arc<DataEngine>, TempDirGuard) {
-    let root = std::env::temp_dir().join(format!("desss-strategy-test-{}", uuid::Uuid::new_v4()));
+    let root = std::env::temp_dir().join(format!("deun-strategy-test-{}", uuid::Uuid::new_v4()));
     let data = root.join("data");
     let paths = crate::portable::PortablePaths {
         root: root.clone(),
         data_dir: data.clone(),
-        db_path: data.join("desss.db"),
+        db_path: data.join("deun.db"),
         log_dir: data.join("logs"),
         vault_key_path: data.join("vault.key"),
         vault_enc_path: data.join("vault.enc"),
@@ -389,14 +464,12 @@ pub fn params() -> SpreadParams {
         lower_bps: 10.0,
         persist_sec: 0.0,
         take_fraction: 1.0,
-        max_notional_usd: 5000.0,
         fee_bps_a: 0.0,
         fee_bps_b: 0.0,
 
         margin_per_leg_usd: 5000.0,
         leverage_a: 1.0,
         leverage_b: 1.0,
-        pairs: 1.0,
         order_slice_frac: 1.0,
 
         max_consecutive_failures: 3,
@@ -416,6 +489,7 @@ pub fn params() -> SpreadParams {
 pub fn input() -> SaveStrategyInput {
     SaveStrategyInput {
         id: None,
+            pair_id: None,
         kind: "spread".to_string(),
         mode: "manual".to_string(),
         leg_a: LegRef {
@@ -492,6 +566,7 @@ pub fn seed_instrument(db: &DataEngine, exchange: &str, symbol: &str, now: i64) 
             market_id: None,
             status: "trading".to_string(),
             updated_at: now,
+            maintenance_margin_fraction: None,
         }],
     )
     .expect("seed catalog");

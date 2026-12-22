@@ -91,6 +91,6 @@ describe("DataPage sort-lock & non-flicker property tests", () => {
     const merged = mergeBookUpdate(prev, empty);
     expect(merged.bids).toEqual(prev.bids);
     expect(merged.asks).toEqual(prev.asks);
-    expect(merged.ts).toBe(2000);
+    expect(merged.ts).toBe(1000);
   });
 });

@@ -959,7 +959,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "desss"
+name = "deun"
 version = "0.1.0"
 dependencies = [
  "aes-gcm",

@@ -23,29 +23,52 @@ pub struct AccountRow {
     pub taker_fee_pct: f64,
 }
 
+/// Fields written by [`DataEngine::update_account_meta`].
+pub struct AccountMetaUpdate<'a> {
+    pub id: &'a str,
+    pub label: &'a str,
+    pub masked_identifier: &'a str,
+    pub credential_configured: bool,
+    pub maker_fee_pct: f64,
+    pub taker_fee_pct: f64,
+    pub updated_at: i64,
+}
+
 impl DataEngine {
     pub(crate) fn invalidate_account_fees_cache(&self) {
-        if let Ok(mut guard) = self.account_fees_cache.lock() {
-            *guard = None;
-        }
+        let mut guard = crate::core::util::lock_recover(&self.account_fees_cache);
+        guard.0 = guard.0.wrapping_add(1);
+        guard.1 = None;
     }
 
     /// Cached `(maker_fee_pct, taker_fee_pct)` lookup for hot-path strategy
     /// evaluation (avoids hitting SQLite on every orderbook tick).
     pub fn cached_account_fees(&self, account_id: &str) -> Option<(f64, f64)> {
-        if let Ok(guard) = self.account_fees_cache.lock() {
-            if let Some(map) = guard.as_ref() {
+        self.cached_account_fees_with_hook(account_id, || {})
+    }
+
+    fn cached_account_fees_with_hook(
+        &self,
+        account_id: &str,
+        after_db_read: impl FnOnce(),
+    ) -> Option<(f64, f64)> {
+        let epoch = {
+            let guard = crate::core::util::lock_recover(&self.account_fees_cache);
+            if let Some(map) = guard.1.as_ref() {
                 return map.get(account_id).copied();
             }
-        }
+            guard.0
+        };
         let rows = self.list_accounts().ok()?;
+        after_db_read();
         let map: HashMap<String, (f64, f64)> = rows
             .into_iter()
             .map(|r| (r.id, (r.maker_fee_pct, r.taker_fee_pct)))
             .collect();
         let res = map.get(account_id).copied();
-        if let Ok(mut guard) = self.account_fees_cache.lock() {
-            *guard = Some(map);
+        let mut guard = crate::core::util::lock_recover(&self.account_fees_cache);
+        if guard.0 == epoch {
+            guard.1 = Some(map);
         }
         res
     }
@@ -109,29 +132,19 @@ impl DataEngine {
         Ok(out)
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub fn update_account_meta(
-        &self,
-        id: &str,
-        label: &str,
-        masked_identifier: &str,
-        credential_configured: bool,
-        maker_fee_pct: f64,
-        taker_fee_pct: f64,
-        updated_at: i64,
-    ) -> Result<(), String> {
+    pub fn update_account_meta(&self, u: AccountMetaUpdate<'_>) -> Result<(), String> {
         let conn = self.lock();
         let changed = conn
             .execute(
                 "UPDATE accounts SET label = ?2, masked_identifier = ?3, credential_configured = ?4, maker_fee_pct = ?5, taker_fee_pct = ?6, updated_at = ?7 WHERE id = ?1",
                 params![
-                    id,
-                    label,
-                    masked_identifier,
-                    credential_configured as i64,
-                    maker_fee_pct,
-                    taker_fee_pct,
-                    updated_at
+                    u.id,
+                    u.label,
+                    u.masked_identifier,
+                    u.credential_configured as i64,
+                    u.maker_fee_pct,
+                    u.taker_fee_pct,
+                    u.updated_at
                 ],
             )
             .map_err(|e| format!("更新账户失败：{e}"))?;
@@ -170,4 +183,79 @@ fn map_account_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<AccountRow> {
         maker_fee_pct: row.get(8)?,
         taker_fee_pct: row.get(9)?,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::portable::PortablePaths;
+
+    fn temp_engine() -> (DataEngine, std::path::PathBuf) {
+        let root = std::env::temp_dir().join(format!(
+            "deun-accounts-cache-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let data_dir = root.join("data");
+        let paths = PortablePaths {
+            db_path: data_dir.join("deun.db"),
+            log_dir: data_dir.join("logs"),
+            vault_key_path: data_dir.join("vault.key"),
+            vault_enc_path: data_dir.join("vault.enc"),
+            root: root.clone(),
+            data_dir,
+        };
+        let db = DataEngine::open(paths).expect("open db");
+        (db, root)
+    }
+
+    #[test]
+    fn concurrent_invalidation_cannot_be_overwritten_by_stale_read() {
+        let (db, root) = temp_engine();
+        db.insert_account(&AccountRow {
+            id: "acc-1".into(),
+            label: "Primary".into(),
+            exchange_id: "hyperliquid".into(),
+            masked_identifier: "0x1234".into(),
+            created_at: 1,
+            updated_at: 1,
+            status: "configured".into(),
+            credential_configured: true,
+            maker_fee_pct: 0.01,
+            taker_fee_pct: 0.05,
+        })
+        .expect("insert account");
+
+        // Simulate a stale read that fetched old fees before a concurrent update
+        // invalidated the cache and bumped the epoch.
+        let first = db.cached_account_fees_with_hook("acc-1", || {
+            db.update_account_meta(AccountMetaUpdate {
+                id: "acc-1",
+                label: "Primary",
+                masked_identifier: "0x1234",
+                credential_configured: true,
+                maker_fee_pct: 0.02,
+                taker_fee_pct: 0.08,
+                updated_at: 2,
+            })
+                .expect("update account meta");
+        });
+        assert_eq!(first, Some((0.01, 0.05)));
+
+        // Because epoch advanced while the stale read was in flight, the cache must
+        // remain empty rather than storing the stale snapshot.
+        {
+            let guard = crate::core::util::lock_recover(&db.account_fees_cache);
+            assert!(guard.1.is_none(), "stale read must not populate cache after invalidation");
+        }
+
+        // Next lookup re-reads SQLite and caches the fresh fees.
+        assert_eq!(db.cached_account_fees("acc-1"), Some((0.02, 0.08)));
+        {
+            let guard = crate::core::util::lock_recover(&db.account_fees_cache);
+            assert!(guard.1.is_some(), "fresh read populates cache");
+        }
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

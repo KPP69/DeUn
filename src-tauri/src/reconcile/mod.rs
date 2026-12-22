@@ -27,23 +27,116 @@ pub const RECONCILE_GRACE_MS: i64 = 5_000;
 
 /// Healthy private-WS periodic unified reconciliation cadence (20s):
 /// reconciles balance + positions + open orders + unresolved orders together.
-pub const HEALTHY_RECONCILE_INTERVAL: Duration = Duration::from_secs(20);
+/// Active healthy-WS reconcile cadence when holding positions or open/unresolved orders (30s).
+pub const HEALTHY_RECONCILE_ACTIVE_INTERVAL: Duration = Duration::from_secs(30);
+/// Idle healthy-WS reconcile cadence when completely flat with no open/unresolved orders (120s).
+pub const HEALTHY_RECONCILE_IDLE_INTERVAL: Duration = Duration::from_secs(120);
+/// Backward-compatible alias for the active healthy-WS reconcile cadence (30s).
+pub const HEALTHY_RECONCILE_INTERVAL: Duration = HEALTHY_RECONCILE_ACTIVE_INTERVAL;
 
 /// When private WS is degraded/disconnected (1s / Lighter 1.05s polling),
 /// also reconcile open orders + unresolved orders every N ticks (~5s).
 pub const DEGRADED_ORDERS_EVERY_N_TICKS: u32 = 5;
 
-/// Tracks per-account monotonic post-fill grace windows so stale REST snapshots
-/// landing right after a fill never overwrite a fresh local position estimate.
+/// Short coalesce window for `wake_sync` triggers so burst fills merge into a
+/// single authoritative REST poll without waiting out the 5s periodic grace.
+pub const WAKE_COALESCE: Duration = Duration::from_millis(350);
+
+/// Per-account monotonic `Instant` watermark for snapshot/fill ordering.
+///
+/// Tracks the highest monotonic timestamp observed from WS position snapshots,
+/// fills, or accepted REST snapshots so an in-flight REST poll started *before*
+/// a newer WS event (`started < high_water`) cannot overwrite fresher state.
+#[derive(Debug, Clone, Default)]
+pub struct SyncWatermark {
+    high_water: Option<Instant>,
+}
+
+impl SyncWatermark {
+    pub fn new() -> Self {
+        Self { high_water: None }
+    }
+
+    /// Advance the watermark when a fill is observed at `at`.
+    pub fn note_fill(&mut self, at: Instant) {
+        self.advance(at);
+    }
+
+    /// Advance the watermark when an authoritative WS position snapshot arrives at `recv`.
+    pub fn note_ws_position_snapshot(&mut self, recv: Instant) {
+        self.advance(recv);
+    }
+
+    /// Accept a snapshot started at `started` iff `started >= high_water`
+    /// (or no watermark has been recorded yet). Advances the watermark when accepted.
+    pub fn accept_snapshot(&mut self, started: Instant) -> bool {
+        if let Some(hw) = self.high_water {
+            if started < hw {
+                return false;
+            }
+        }
+        self.high_water = Some(started);
+        true
+    }
+
+    /// Return the highest recorded watermark instant, if any.
+    pub fn high_water(&self) -> Option<Instant> {
+        self.high_water
+    }
+
+    fn advance(&mut self, at: Instant) {
+        self.high_water = Some(match self.high_water {
+            Some(prev) if prev > at => prev,
+            _ => at,
+        });
+    }
+}
+
+/// Tracks per-account monotonic post-fill grace windows and snapshot watermarks
+/// so stale REST/WS snapshots never overwrite newer account state.
 pub struct ReconcileState {
     last_fill_at: Mutex<HashMap<String, Instant>>,
+    watermarks: Mutex<HashMap<String, SyncWatermark>>,
 }
 
 impl ReconcileState {
     pub fn new() -> Self {
         Self {
             last_fill_at: Mutex::new(HashMap::new()),
+            watermarks: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Record receipt of an authoritative WS position snapshot for `account_id`.
+    pub fn note_ws_position_snapshot(&self, account_id: &str, recv: Instant) {
+        crate::core::util::lock_recover(&self.watermarks)
+            .entry(account_id.to_string())
+            .or_default()
+            .note_ws_position_snapshot(recv);
+    }
+
+    /// Accept a snapshot started at `started` for `account_id` iff
+    /// `started >= high_water` (i.e. no newer fill or WS snapshot landed after
+    /// the request began).
+    pub fn accept_snapshot(&self, account_id: &str, started: Instant) -> bool {
+        crate::core::util::lock_recover(&self.watermarks)
+            .entry(account_id.to_string())
+            .or_default()
+            .accept_snapshot(started)
+    }
+
+    /// Return the current highest watermark instant for `account_id`, if any.
+    pub fn last_watermark(&self, account_id: &str) -> Option<Instant> {
+        crate::core::util::lock_recover(&self.watermarks)
+            .get(account_id)
+            .and_then(SyncWatermark::high_water)
+    }
+
+    /// Remove all reconciliation tracking (grace window + snapshot watermark)
+    /// for `account_id` so re-connecting starts from a clean slate.
+    pub fn remove_account(&self, account_id: &str) {
+        crate::core::util::lock_recover(&self.last_fill_at).remove(account_id);
+        crate::core::util::lock_recover(&self.watermarks).remove(account_id);
     }
 
     pub fn note_fill(&self, account_id: &str) {
@@ -51,9 +144,11 @@ impl ReconcileState {
     }
 
     pub fn note_fill_at(&self, account_id: &str, now: Instant) {
-        if let Ok(mut m) = self.last_fill_at.lock() {
-            m.insert(account_id.to_string(), now);
-        }
+        crate::core::util::lock_recover(&self.last_fill_at).insert(account_id.to_string(), now);
+        crate::core::util::lock_recover(&self.watermarks)
+            .entry(account_id.to_string())
+            .or_default()
+            .note_fill(now);
     }
 
     pub fn in_grace(&self, account_id: &str) -> bool {
@@ -69,11 +164,9 @@ impl ReconcileState {
     }
 
     pub fn grace_remaining_ms_at(&self, account_id: &str, now: Instant) -> i64 {
-        let last = self
-            .last_fill_at
-            .lock()
-            .map(|m| m.get(account_id).copied())
-            .unwrap_or(None);
+        let last = crate::core::util::lock_recover(&self.last_fill_at)
+            .get(account_id)
+            .copied();
         let grace = Duration::from_millis(RECONCILE_GRACE_MS as u64);
         match last {
             Some(t) => {
@@ -107,15 +200,18 @@ pub async fn query_order_latest(
     adapter: &dyn ExchangeAdapter,
     info: &OrderInfo,
 ) -> Result<OrderInfo, VenueError> {
-    if !info.client_order_id.is_empty() && info.client_order_id.starts_with("0x") {
+    let synthetic_cloid = format!("{}:oid:{}", info.account_id, info.order_id);
+    let has_real_cloid = !info.client_order_id.is_empty() && info.client_order_id != synthetic_cloid;
+    if has_real_cloid && info.client_order_id.starts_with("0x") {
         adapter
             .query_order_by_cloid(&info.account_id, &info.client_order_id)
             .await
     } else if let Ok(oid) = info.order_id.parse::<u64>() {
         adapter.query_order_by_oid(&info.account_id, oid).await
-    } else if let Ok(oid) = info.client_order_id.parse::<u64>() {
+    } else if has_real_cloid && info.client_order_id.parse::<u64>().is_ok() {
+        let oid = info.client_order_id.parse::<u64>().unwrap_or(0);
         adapter.query_order_by_oid(&info.account_id, oid).await
-    } else if !info.client_order_id.is_empty() {
+    } else if has_real_cloid {
         adapter
             .query_order_by_cloid(&info.account_id, &info.client_order_id)
             .await
@@ -130,33 +226,41 @@ pub async fn query_order_latest(
     }
 }
 
+/// Cumulative fill delta payload for [`apply_cum_fill_deduped`].
+pub struct CumFillApply<'a> {
+    pub account_id: &'a str,
+    pub order_key: &'a str,
+    pub symbol: &'a str,
+    pub side: &'a str,
+    pub cum_qty: f64,
+    pub fill_price: f64,
+    pub fill_ts: Instant,
+}
+
 /// Single deduped fill-accounting entry point: applies only positive fill deltas
 /// to `SyncManager` and publishes the updated `AccountLive`.
-#[allow(clippy::too_many_arguments)]
 pub fn apply_cum_fill_deduped(
     orders: &OrderStore,
     sync: Option<&SyncManager>,
     bus: &EventBus,
-    account_id: &str,
-    order_key: &str,
-    symbol: &str,
-    side: &str,
-    cum_qty: f64,
-    fill_price: f64,
-    fill_ts: Instant,
+    fill: &CumFillApply<'_>,
 ) {
-    let delta = orders.note_applied_cum_fill(account_id, order_key, cum_qty);
-    if delta > 0.0 {
-        if let Ok(oid_num) = order_key.parse::<u64>() {
-            orders.note_applied_fill(account_id, oid_num, delta, 0);
-        }
-        if orders.fill_fresh(account_id, fill_ts) {
-            if let Some(sync_mgr) = sync {
-                if let Some(live) =
-                    sync_mgr.apply_fill(account_id, symbol, side, delta, fill_price)
-                {
-                    bus.publish(AppEvent::AccountLive(live));
-                }
+    let side_lower = fill.side.to_ascii_lowercase();
+    if !fill.cum_qty.is_finite()
+        || fill.cum_qty <= 0.0
+        || !fill.fill_price.is_finite()
+        || fill.fill_price <= 0.0
+        || !matches!(side_lower.as_str(), "buy" | "sell")
+    {
+        return;
+    }
+    let delta = orders.note_applied_cum_fill(fill.account_id, fill.order_key, fill.cum_qty);
+    if delta > 0.0 && orders.fill_fresh(fill.account_id, fill.fill_ts) {
+        if let Some(sync_mgr) = sync {
+            if let Some(live) =
+                sync_mgr.apply_fill(fill.account_id, fill.symbol, &side_lower, delta, fill.fill_price)
+            {
+                bus.publish(AppEvent::AccountLive(live));
             }
         }
     }
@@ -173,7 +277,7 @@ pub(crate) fn record_synthetic_fill_for(
     fill_px: f64,
     ts: i64,
 ) {
-    if filled_qty <= 0.0 {
+    if !filled_qty.is_finite() || filled_qty <= 0.0 || !fill_px.is_finite() || fill_px <= 0.0 {
         return;
     }
     orders.record_synthetic_fill(
@@ -199,61 +303,90 @@ pub(crate) fn record_synthetic_fill_for(
 /// tries authoritative `query_fills`, falls back to a deterministic synthetic
 /// fill (`local:{order_key}`), applies deduped position delta, and wakes
 /// post-grace REST sync once.
-#[allow(clippy::too_many_arguments)]
+struct FillDeltaDeps<'a> {
+    adapter: &'a dyn ExchangeAdapter,
+    orders: &'a OrderStore,
+    sync: Option<&'a SyncManager>,
+    bus: &'a EventBus,
+}
+
 async fn record_fill_delta_and_wake(
-    adapter: &dyn ExchangeAdapter,
-    orders: &OrderStore,
-    sync: Option<&SyncManager>,
-    bus: &EventBus,
+    deps: &FillDeltaDeps<'_>,
     info: &OrderInfo,
     merged: &OrderInfo,
     query_at: Instant,
-) {
+) -> OrderInfo {
+    let FillDeltaDeps {
+        adapter,
+        orders,
+        sync,
+        bus,
+    } = *deps;
     let mut recorded_real = false;
-    if let Ok(fills) = adapter
-        .query_fills(&info.account_id, &info.client_order_id)
-        .await
-    {
+    let synthetic_cloid = format!("{}:oid:{}", info.account_id, info.order_id);
+    let query_key = if !info.order_id.is_empty() && info.client_order_id == synthetic_cloid {
+        info.order_id.as_str()
+    } else {
+        info.client_order_id.as_str()
+    };
+    if let Ok(fills) = adapter.query_fills(&info.account_id, query_key).await {
         if !fills.is_empty() {
             orders.record_fills(&info.client_order_id, fills);
             recorded_real = true;
         }
     }
-    let fill_side = if !merged.side.is_empty() {
-        merged.side.as_str()
+    // Re-read after `record_fills` so the real-fill VWAP backfilled onto the
+    // order record propagates to position accounting, logs, and callers.
+    let latest = if recorded_real {
+        orders
+            .get(&info.client_order_id)
+            .unwrap_or_else(|| merged.clone())
+    } else {
+        merged.clone()
+    };
+    let fill_side = if !latest.side.is_empty() {
+        latest.side.as_str()
     } else {
         info.side.as_str()
     };
-    let order_key = if !merged.order_id.is_empty() {
-        merged.order_id.as_str()
+    let order_key = if !latest.order_id.is_empty() {
+        latest.order_id.as_str()
     } else {
         info.client_order_id.as_str()
     };
-    let fill_px = merged.average_fill_price.or(merged.price).unwrap_or(0.0);
+    let fill_px = latest.average_fill_price.or(latest.price).unwrap_or(0.0);
     if !recorded_real {
-        record_synthetic_fill_for(
-            orders,
-            merged,
-            order_key,
-            fill_side,
-            merged.filled_quantity,
-            fill_px,
-            crate::core::util::now_ms(),
-        );
+        if let Some(avg_px) = latest
+            .average_fill_price
+            .filter(|p| p.is_finite() && *p > 0.0)
+        {
+            record_synthetic_fill_for(
+                orders,
+                &latest,
+                order_key,
+                fill_side,
+                latest.filled_quantity,
+                avg_px,
+                crate::core::util::now_ms(),
+            );
+        }
     }
     apply_cum_fill_deduped(
         orders,
         sync,
         bus,
-        &info.account_id,
-        order_key,
-        &info.symbol,
-        fill_side,
-        merged.filled_quantity,
-        fill_px,
-        query_at,
+        &CumFillApply {
+            account_id: &info.account_id,
+            order_key,
+            symbol: &info.symbol,
+            side: fill_side,
+            cum_qty: latest.filled_quantity,
+            fill_price: fill_px,
+            fill_ts: query_at,
+        },
     );
     adapter.wake_sync();
+    latest
 }
 
 /// Reconcile a single order against the exchange, recording real or synthetic
@@ -261,6 +394,37 @@ async fn record_fill_delta_and_wake(
 /// Unified closed-loop order outcome log for all 6 venues (sync, WS-confirmed,
 /// short-poll-confirmed, or background-reconciled). Uses `Decimal` normalization
 /// so fill quantities and prices never show IEEE 754 float tails.
+/// Format log tag and price segment for resting/trigger orders so TP/SL orders
+/// display `[止盈]` / `[止损]` / `[条件单]` and `触发 {trigger_px} / 限价 {price}`
+/// instead of only the ±5% slippage limit price.
+pub(crate) fn format_order_log_label_and_price(
+    info: &OrderInfo,
+    default_label: &'static str,
+) -> (&'static str, String) {
+    let fmt_dec = |v: f64| crate::core::precision::to_decimal(v).normalize();
+    if info.trigger_px.is_some() || info.tpsl.is_some() {
+        let label = match info.tpsl.as_deref() {
+            Some("tp") => "[止盈]",
+            Some("sl") => "[止损]",
+            _ => "[条件单]",
+        };
+        let trig = info
+            .trigger_px
+            .map(|p| fmt_dec(p).to_string())
+            .unwrap_or_else(|| "—".to_string());
+        let lim = info
+            .price
+            .map(|p| fmt_dec(p).to_string())
+            .unwrap_or_else(|| "—".to_string());
+        (label, format!("触发 {trig} / 限价 {lim}"))
+    } else {
+        (
+            default_label,
+            format!("@ {}", fmt_dec(info.price.unwrap_or(0.0))),
+        )
+    }
+}
+
 pub(crate) fn log_order_outcome(bus: &EventBus, transport: &str, info: &OrderInfo) {
     let tag = bus.account_tag_with_exchange(&info.account_id, &info.exchange_id);
     let side = if info.side == "buy" { "买入" } else { "卖出" };
@@ -271,7 +435,10 @@ pub(crate) fn log_order_outcome(bus: &EventBus, transport: &str, info: &OrderInf
     };
     let sid = crate::core::util::short_id(order_key);
     let fmt_dec = |v: f64| crate::core::precision::to_decimal(v).normalize();
-    let px = info.average_fill_price.or(info.price).unwrap_or(0.0);
+    let fill_px_str = match info.average_fill_price.filter(|p| p.is_finite() && *p > 0.0) {
+        Some(avg) => format!("@ {}", fmt_dec(avg)),
+        None => "均价 待回填".to_string(),
+    };
     match info.status {
         OrderStatus::Filled => {
             let filled = if info.filled_quantity > 0.0 {
@@ -283,10 +450,9 @@ pub(crate) fn log_order_outcome(bus: &EventBus, transport: &str, info: &OrderInf
                 bus,
                 "info",
                 format!(
-                    "{transport} {tag} {} [已成交] {side} {} @ {}（{sid}）",
+                    "{transport} {tag} {} [已成交] {side} {} {fill_px_str}（{sid}）",
                     info.symbol,
                     fmt_dec(filled),
-                    fmt_dec(px),
                 ),
             );
         }
@@ -295,11 +461,10 @@ pub(crate) fn log_order_outcome(bus: &EventBus, transport: &str, info: &OrderInf
                 bus,
                 "info",
                 format!(
-                    "{transport} {tag} {} [部分成交已撤余量] {side} {}/{} @ {}（{sid}）",
+                    "{transport} {tag} {} [部分成交已撤余量] {side} {}/{} {fill_px_str}（{sid}）",
                     info.symbol,
                     fmt_dec(info.filled_quantity),
                     fmt_dec(info.quantity),
-                    fmt_dec(px),
                 ),
             );
         }
@@ -319,23 +484,22 @@ pub(crate) fn log_order_outcome(bus: &EventBus, transport: &str, info: &OrderInf
                 bus,
                 "info",
                 format!(
-                    "{transport} {tag} {} [部分成交] {side} {}/{} @ {}（{sid}）",
+                    "{transport} {tag} {} [部分成交] {side} {}/{} {fill_px_str}（{sid}）",
                     info.symbol,
                     fmt_dec(info.filled_quantity),
                     fmt_dec(info.quantity),
-                    fmt_dec(px),
                 ),
             );
         }
         OrderStatus::Open => {
+            let (status_label, px_str) = format_order_log_label_and_price(info, "[已挂单]");
             log_reconcile(
                 bus,
                 "info",
                 format!(
-                    "{transport} {tag} {} [已挂单] {side} {} @ {}（{sid}）",
+                    "{transport} {tag} {} {status_label} {side} {} {px_str}（{sid}）",
                     info.symbol,
                     fmt_dec(info.quantity),
-                    fmt_dec(px),
                 ),
             );
         }
@@ -384,7 +548,19 @@ pub async fn reconcile_order(
     bus: &EventBus,
     info: &OrderInfo,
 ) -> OrderInfo {
-    reconcile_order_inner(adapter, orders, sync, bus, info, true).await
+    reconcile_order_with_unknown_oid(adapter, orders, sync, bus, info)
+        .await
+        .0
+}
+
+pub async fn reconcile_order_with_unknown_oid(
+    adapter: &dyn ExchangeAdapter,
+    orders: &OrderStore,
+    sync: Option<&SyncManager>,
+    bus: &EventBus,
+    info: &OrderInfo,
+) -> (OrderInfo, bool) {
+    reconcile_order_inner_with_unknown_oid(adapter, orders, sync, bus, info, true, None).await
 }
 
 async fn reconcile_order_inner(
@@ -394,26 +570,138 @@ async fn reconcile_order_inner(
     bus: &EventBus,
     info: &OrderInfo,
     emit_log: bool,
+    fill_ts_override: Option<Instant>,
 ) -> OrderInfo {
+    reconcile_order_inner_with_unknown_oid(adapter, orders, sync, bus, info, emit_log, fill_ts_override)
+        .await
+        .0
+}
+
+fn conservative_fill_ts(info: &OrderInfo, query_at: Instant, fill_ts_override: Option<Instant>) -> Instant {
+    if let Some(sent_at) = fill_ts_override {
+        return sent_at;
+    }
+    let age_ms = crate::core::util::now_ms().saturating_sub(info.created_at).max(0) as u64;
+    query_at
+        .checked_sub(Duration::from_millis(age_ms))
+        .unwrap_or(query_at)
+}
+
+async fn reconcile_order_inner_with_unknown_oid(
+    adapter: &dyn ExchangeAdapter,
+    orders: &OrderStore,
+    sync: Option<&SyncManager>,
+    bus: &EventBus,
+    info: &OrderInfo,
+    emit_log: bool,
+    fill_ts_override: Option<Instant>,
+) -> (OrderInfo, bool) {
     let prev_filled = orders
         .get(&info.client_order_id)
         .map(|o| o.filled_quantity)
         .unwrap_or(0.0);
     let query_at = Instant::now();
+    let fill_ts = conservative_fill_ts(info, query_at, fill_ts_override);
     match query_order_latest(adapter, info).await {
         Ok(queried) => {
             let merged = orders.apply_query(&queried);
             let delta = (merged.filled_quantity - prev_filled).max(0.0);
             if delta > 0.0 {
-                record_fill_delta_and_wake(adapter, orders, sync, bus, info, &merged, query_at)
-                    .await;
+                let refreshed = record_fill_delta_and_wake(
+                    &FillDeltaDeps {
+                        adapter,
+                        orders,
+                        sync,
+                        bus,
+                    },
+                    info,
+                    &merged,
+                    fill_ts,
+                )
+                .await;
                 if emit_log {
-                    log_order_outcome(bus, "[REST]", &merged);
+                    log_order_outcome(bus, "[REST]", &refreshed);
                 }
-            } else if emit_log && merged.status.is_terminal() && merged.status != info.status {
-                log_order_outcome(bus, "[REST]", &merged);
+                (refreshed, false)
+            } else {
+                let latest = if merged.filled_quantity > 0.0 && merged.average_fill_price.is_none() {
+                    const MAX_VWAP_BACKFILL_ATTEMPTS: u32 = 3;
+                    const MAX_VWAP_BACKFILL_KEYS: usize = 1024;
+                    static VWAP_BACKFILL_ATTEMPTS: std::sync::OnceLock<
+                        std::sync::Mutex<std::collections::HashMap<String, u32>>,
+                    > = std::sync::OnceLock::new();
+                    let attempts_map =
+                        VWAP_BACKFILL_ATTEMPTS.get_or_init(|| std::sync::Mutex::new(Default::default()));
+                    let present = {
+                        let need_prune = crate::core::util::lock_recover(attempts_map).len()
+                            >= MAX_VWAP_BACKFILL_KEYS;
+                        need_prune.then(|| orders.present_cloids())
+                    };
+                    let should_try = {
+                        let mut m = crate::core::util::lock_recover(attempts_map);
+                        if m.len() >= MAX_VWAP_BACKFILL_KEYS {
+                            if let Some(ref present_set) = present {
+                                m.retain(|k, _| present_set.contains(k));
+                            }
+                        }
+                        if m.len() >= MAX_VWAP_BACKFILL_KEYS {
+                            if let Some(evict_key) = m
+                                .iter()
+                                .find(|(_, count)| **count < MAX_VWAP_BACKFILL_ATTEMPTS)
+                                .map(|(k, _)| k.clone())
+                                .or_else(|| m.keys().next().cloned())
+                            {
+                                m.remove(&evict_key);
+                            }
+                        }
+                        let count = m.entry(info.client_order_id.clone()).or_insert(0);
+                        if *count < MAX_VWAP_BACKFILL_ATTEMPTS {
+                            *count += 1;
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    if should_try {
+                        let synthetic_cloid =
+                            format!("{}:oid:{}", info.account_id, info.order_id);
+                        let query_key = if !info.order_id.is_empty()
+                            && info.client_order_id == synthetic_cloid
+                        {
+                            info.order_id.as_str()
+                        } else {
+                            info.client_order_id.as_str()
+                        };
+                        if let Ok(fills) = adapter.query_fills(&info.account_id, query_key).await {
+                            if !fills.is_empty() {
+                                orders.record_fills(&info.client_order_id, fills);
+                                let refreshed = orders.get(&info.client_order_id);
+                                if refreshed
+                                    .as_ref()
+                                    .and_then(|o| o.average_fill_price)
+                                    .is_some()
+                                {
+                                    crate::core::util::lock_recover(attempts_map)
+                                        .remove(&info.client_order_id);
+                                }
+                                refreshed.unwrap_or_else(|| merged.clone())
+                            } else {
+                                merged
+                            }
+                        } else {
+                            merged
+                        }
+                    } else {
+                        merged
+                    }
+                } else {
+                    merged
+                };
+                if emit_log && latest.status.is_terminal() && latest.status != info.status {
+                    log_order_outcome(bus, "[REST]", &latest);
+                }
+                (latest, false)
             }
-            merged
         }
         Err(VenueError::Rejected { msg, .. }) if msg == UNKNOWN_OID => {
             log_reconcile(
@@ -427,9 +715,12 @@ async fn reconcile_order_inner(
                     info.status.label_zh()
                 ),
             );
-            orders
-                .get(&info.client_order_id)
-                .unwrap_or_else(|| info.clone())
+            (
+                orders
+                    .get(&info.client_order_id)
+                    .unwrap_or_else(|| info.clone()),
+                true,
+            )
         }
         Err(e) => {
             log_reconcile(
@@ -443,9 +734,12 @@ async fn reconcile_order_inner(
                     info.status.label_zh()
                 ),
             );
-            orders
-                .get(&info.client_order_id)
-                .unwrap_or_else(|| info.clone())
+            (
+                orders
+                    .get(&info.client_order_id)
+                    .unwrap_or_else(|| info.clone()),
+                false,
+            )
         }
     }
 }
@@ -459,6 +753,30 @@ pub async fn confirm_order_after_submit(
     bus: &EventBus,
     initial: OrderInfo,
     is_resting_order: bool,
+) -> OrderInfo {
+    confirm_order_after_submit_at(
+        adapter,
+        orders,
+        sync,
+        bus,
+        initial,
+        is_resting_order,
+        Instant::now(),
+    )
+    .await
+}
+
+/// Same as [`confirm_order_after_submit`], anchored to the caller's pre-send
+/// `sent_at` monotonic timestamp so any WS position snapshot that arrived while
+/// the order RPC was in flight prevents double-counting local fill estimates.
+pub async fn confirm_order_after_submit_at(
+    adapter: &dyn ExchangeAdapter,
+    orders: &OrderStore,
+    sync: Option<&SyncManager>,
+    bus: &EventBus,
+    initial: OrderInfo,
+    is_resting_order: bool,
+    sent_at: Instant,
 ) -> OrderInfo {
     let cloid = initial.client_order_id.clone();
     let is_settled = |st: &OrderStatus| order_is_settled(st, is_resting_order);
@@ -481,11 +799,37 @@ pub async fn confirm_order_after_submit(
             tokio::pin!(notified);
             notified.as_mut().enable();
 
+            let finish_ws_settled = |settled: &OrderInfo| {
+                if settled.filled_quantity > 0.0 {
+                    let order_key = if !settled.order_id.is_empty() {
+                        settled.order_id.as_str()
+                    } else {
+                        settled.client_order_id.as_str()
+                    };
+                    let fill_px = settled.average_fill_price.or(settled.price).unwrap_or(0.0);
+                    apply_cum_fill_deduped(
+                        orders,
+                        sync,
+                        bus,
+                        &CumFillApply {
+                            account_id: &settled.account_id,
+                            order_key,
+                            symbol: &settled.symbol,
+                            side: &settled.side,
+                            cum_qty: settled.filled_quantity,
+                            fill_price: fill_px,
+                            fill_ts: sent_at,
+                        },
+                    );
+                }
+                adapter.wake_sync();
+                log_order_outcome(bus, "[私有 WS]", settled);
+            };
+
             if let Some(cur) = orders.get(&cloid) {
                 latest = cur;
                 if is_settled(&latest.status) {
-                    adapter.wake_sync();
-                    log_order_outcome(bus, "[私有 WS]", &latest);
+                    finish_ws_settled(&latest);
                     return latest;
                 }
             }
@@ -498,8 +842,7 @@ pub async fn confirm_order_after_submit(
             if let Some(cur) = orders.get(&cloid) {
                 latest = cur;
                 if is_settled(&latest.status) {
-                    adapter.wake_sync();
-                    log_order_outcome(bus, "[私有 WS]", &latest);
+                    finish_ws_settled(&latest);
                     return latest;
                 }
             }
@@ -509,12 +852,24 @@ pub async fn confirm_order_after_submit(
             }
         }
 
-        latest = reconcile_order_inner(adapter, orders, sync, bus, &latest, false).await;
+        latest = reconcile_order_inner(adapter, orders, sync, bus, &latest, false, Some(sent_at)).await;
         if is_settled(&latest.status) {
             adapter.wake_sync();
             log_order_outcome(bus, "[REST]", &latest);
             return latest;
         }
+    }
+    // P1 #12: if the order is still `Submitted` after the confirm wait without
+    // settlement, transition it to `Unresolved` so `UNRESOLVED_GATE_MS` (60s)
+    // bounds strategy blocking while background reconciliation continues.
+    if latest.status == OrderStatus::Submitted {
+        let now = crate::core::util::now_ms();
+        let mut cur = orders.get(&cloid).unwrap_or_else(|| latest.clone());
+        if cur.status == OrderStatus::Submitted {
+            cur.transition(OrderStatus::Unresolved, now).ok();
+            orders.insert(cur.clone());
+        }
+        latest = cur;
     }
     adapter.wake_sync();
     log_order_outcome(bus, "[REST]", &latest);
@@ -561,6 +916,20 @@ pub async fn fetch_pair_positions_authoritative_opt(
     Err(last_err)
 }
 
+fn promote_stale_submitted_to_unresolved(orders: &OrderStore, record: &OrderInfo, now: i64) {
+    if record.status == OrderStatus::Submitted
+        && !orders.is_in_flight(&record.client_order_id)
+        && now.saturating_sub(record.updated_at) >= 15_000
+    {
+        if let Some(mut cur) = orders.get(&record.client_order_id) {
+            if cur.status == OrderStatus::Submitted {
+                cur.transition(OrderStatus::Unresolved, now).ok();
+                orders.insert(cur);
+            }
+        }
+    }
+}
+
 /// Re-query `Unresolved` / `Submitted` orders older than 3s for `account_id`.
 /// 5 consecutive `UNKNOWN_OID` responses mark the record `Failed` so the
 /// duplicate guard releases cleanly.
@@ -573,18 +942,11 @@ pub async fn reconcile_unresolved_for_adapter(
 ) {
     let now = crate::core::util::now_ms();
     orders.prune_unknown_oid_strikes(now);
-    let stale: Vec<OrderInfo> = orders
-        .list()
-        .into_iter()
-        .filter(|o| {
-            o.account_id == account_id
-                && matches!(o.status, OrderStatus::Unresolved | OrderStatus::Submitted)
-                && now - o.updated_at > 3_000
-        })
-        .collect();
+    let stale = orders.list_stale_unresolved_or_submitted(account_id, now, 3_000, 35_000);
     for record in stale {
         let prev_filled = record.filled_quantity;
         let query_at = Instant::now();
+        let fill_ts = conservative_fill_ts(&record, query_at, None);
         match query_order_latest(adapter, &record).await {
             Ok(queried)
                 if queried.status.is_terminal()
@@ -598,35 +960,56 @@ pub async fn reconcile_unresolved_for_adapter(
                     orders.clear_unknown_oid(&record.client_order_id);
                 }
                 let delta = (merged.filled_quantity - prev_filled).max(0.0);
-                if delta > 0.0 {
+                let merged = if delta > 0.0 {
                     record_fill_delta_and_wake(
-                        adapter, orders, sync, bus, &record, &merged, query_at,
+                        &FillDeltaDeps {
+                            adapter,
+                            orders,
+                            sync,
+                            bus,
+                        },
+                        &record,
+                        &merged,
+                        fill_ts,
                     )
-                    .await;
-                }
+                    .await
+                } else {
+                    merged
+                };
                 log_order_outcome(bus, "[REST]", &merged);
             }
-            Ok(_) => {}
+            Ok(_) => promote_stale_submitted_to_unresolved(orders, &record, now),
             Err(VenueError::Rejected { msg, .. }) if msg == UNKNOWN_OID => {
                 if orders.unknown_oid_strike(&record.client_order_id, now) >= 5 {
-                    let mut failed = record.clone();
-                    failed.transition(OrderStatus::Failed, now).ok();
-                    failed.error = Some("多次查询仍无此单，请人工核对".to_string());
-                    orders.insert(failed);
-                    orders.clear_unknown_oid(&record.client_order_id);
-                    log_reconcile(
-                        bus,
-                        "warn",
-                        format!(
-                            "[REST] {} {} [对账失败] 多次查询仍无记录，已标失败（{}）",
-                            bus.account_tag_with_exchange(&record.account_id, &record.exchange_id),
-                            record.symbol,
-                            crate::core::util::short_id(&record.client_order_id),
-                        ),
-                    );
+                    if orders
+                        .fail_if_still_in(
+                            &record.client_order_id,
+                            &[OrderStatus::Submitted, OrderStatus::Unresolved],
+                            0,
+                            "多次查询仍无此单，请人工核对".to_string(),
+                        )
+                        .is_some()
+                    {
+                        orders.clear_unknown_oid(&record.client_order_id);
+                        log_reconcile(
+                            bus,
+                            "warn",
+                            format!(
+                                "[REST] {} {} [对账失败] 多次查询仍无记录，已标失败（{}）",
+                                bus.account_tag_with_exchange(
+                                    &record.account_id,
+                                    &record.exchange_id
+                                ),
+                                record.symbol,
+                                crate::core::util::short_id(&record.client_order_id),
+                            ),
+                        );
+                    } else {
+                        orders.clear_unknown_oid(&record.client_order_id);
+                    }
                 }
             }
-            Err(_) => {}
+            Err(_) => promote_stale_submitted_to_unresolved(orders, &record, now),
         }
     }
 }
@@ -676,15 +1059,38 @@ pub async fn sync_open_orders_for_adapter(
 ///   `DEGRADED_ORDERS_EVERY_N_TICKS` (5 ticks ≈ 5s).
 /// - `wake_sync` during 5s post-fill grace: coalesces N fills into 1 post-grace
 ///   authoritative sync with `force = true` (bypasses short shared wallet caches).
-#[allow(clippy::too_many_arguments)]
+///
+/// Shared runtime handles for [`run_account_reconcile_loop`].
+pub struct AccountReconcileLoop<'a> {
+    pub account_id: &'a str,
+    pub poll_interval: Duration,
+    pub running: &'a AtomicBool,
+    pub wake: &'a tokio::sync::Notify,
+    pub stop: &'a tokio::sync::Notify,
+    pub last_poll: &'a Mutex<Option<Instant>>,
+    pub reconcile: &'a ReconcileState,
+    pub live: Option<&'a std::sync::RwLock<std::collections::HashMap<String, crate::core::types::AccountLive>>>,
+    pub orders: Option<&'a OrderStore>,
+}
+
+impl<'a> AccountReconcileLoop<'a> {
+    pub fn from_base(base: &'a crate::venues::common::VenueBase, poll_interval: Duration) -> Self {
+        Self {
+            account_id: &base.account_id,
+            poll_interval,
+            running: &base.running,
+            wake: &base.wake,
+            stop: &base.stop,
+            last_poll: &base.last_poll,
+            reconcile: &base.reconcile,
+            live: Some(&base.live),
+            orders: Some(&base.orders),
+        }
+    }
+}
+
 pub async fn run_account_reconcile_loop<FA, FutA, FO, FutO, H>(
-    account_id: &str,
-    poll_interval: Duration,
-    running: &AtomicBool,
-    wake: &tokio::sync::Notify,
-    stop: &tokio::sync::Notify,
-    last_poll: &Mutex<Option<Instant>>,
-    reconcile: &ReconcileState,
+    ctx: AccountReconcileLoop<'_>,
     ws_healthy: H,
     mut poll_account: FA,
     mut sync_orders: FO,
@@ -695,57 +1101,79 @@ pub async fn run_account_reconcile_loop<FA, FutA, FO, FutO, H>(
     FO: FnMut() -> FutO,
     FutO: std::future::Future<Output = ()>,
 {
+    let AccountReconcileLoop {
+        account_id,
+        poll_interval,
+        running,
+        wake,
+        stop,
+        last_poll,
+        reconcile,
+        live,
+        orders,
+    } = ctx;
     poll_account(false).await;
     sync_orders().await;
-    let mut last_orders_sync = Instant::now();
+    let mut last_orders_sync = tokio::time::Instant::now();
     let mut tick = tokio::time::interval(poll_interval);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     tick.tick().await;
     let mut degraded_ticks: u32 = 0;
+    let mut pending_post_grace_wake = false;
 
     while running.load(Ordering::SeqCst) {
-        let woken = tokio::select! {
-            _ = tick.tick() => false,
-            _ = wake.notified() => true,
-            _ = stop.notified() => break,
+        let grace_wait_ms = if pending_post_grace_wake {
+            reconcile.grace_remaining_ms(account_id).max(0) as u64
+        } else {
+            0
+        };
+        let (woken, grace_expired) = if pending_post_grace_wake && grace_wait_ms > 0 {
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_millis(grace_wait_ms)) => (false, true),
+                _ = tick.tick() => (false, false),
+                _ = wake.notified() => (true, false),
+                _ = stop.notified() => break,
+            }
+        } else if pending_post_grace_wake {
+            (false, true)
+        } else {
+            tokio::select! {
+                _ = tick.tick() => (false, false),
+                _ = wake.notified() => (true, false),
+                _ = stop.notified() => break,
+            }
         };
         if !running.load(Ordering::SeqCst) {
             break;
         }
         let healthy = ws_healthy();
-        let acct_due = last_poll
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .map(|t| t.elapsed() >= HEALTHY_RECONCILE_INTERVAL)
+        let in_grace = reconcile.in_grace(account_id);
+        let is_active = live.is_none_or(|m| {
+            crate::core::util::read_recover(m)
+                .get(account_id)
+                .is_some_and(|a| !a.positions.is_empty())
+        }) || orders.is_some_and(|o| o.has_active_for_account(account_id));
+        let healthy_interval = if is_active {
+            HEALTHY_RECONCILE_ACTIVE_INTERVAL
+        } else {
+            HEALTHY_RECONCILE_IDLE_INTERVAL
+        };
+        let before_poll = *crate::core::util::lock_recover(last_poll);
+        let acct_due = before_poll
+            .map(|t| t.elapsed() >= healthy_interval)
             .unwrap_or(true);
-        let orders_due = last_orders_sync.elapsed() >= HEALTHY_RECONCILE_INTERVAL;
-        if !woken && healthy && !acct_due && !orders_due {
+        let orders_due = last_orders_sync.elapsed() >= healthy_interval;
+        let run_deferred_wake = pending_post_grace_wake && (grace_expired || !in_grace) && !in_grace;
+        if !woken && !run_deferred_wake && healthy && !orders_due && (!acct_due || in_grace) {
             continue;
         }
         if woken {
-            loop {
-                let grace_ms = reconcile.grace_remaining_ms(account_id);
-                if grace_ms <= 0 {
-                    break;
-                }
-                let sleep_dur = Duration::from_millis(grace_ms as u64 + 5);
-                tokio::select! {
-                    _ = tokio::time::sleep(sleep_dur) => {}
-                    _ = stop.notified() => return,
-                }
-                if !running.load(Ordering::SeqCst) {
-                    return;
-                }
+            tokio::select! {
+                _ = tokio::time::sleep(WAKE_COALESCE) => {}
+                _ = stop.notified() => return,
             }
-            let wait = last_poll
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .and_then(|t| poll_interval.checked_sub(t.elapsed()));
-            if let Some(d) = wait {
-                tokio::select! {
-                    _ = tokio::time::sleep(d) => {}
-                    _ = stop.notified() => return,
-                }
+            if !running.load(Ordering::SeqCst) {
+                return;
             }
             tokio::select! {
                 biased;
@@ -756,21 +1184,42 @@ pub async fn run_account_reconcile_loop<FA, FutA, FO, FutO, H>(
         if !running.load(Ordering::SeqCst) {
             break;
         }
-        if woken || !healthy || acct_due {
-            poll_account(woken).await;
+        let mut polled_account = false;
+        let now_in_grace = reconcile.in_grace(account_id);
+        if woken {
+            if !healthy || !now_in_grace {
+                pending_post_grace_wake = false;
+                poll_account(true).await;
+                polled_account = true;
+            } else {
+                // Never drop a healthy-WS post-fill / margin wake that arrived inside
+                // the 5s grace window — re-arm so an authoritative poll fires as soon
+                // as grace expires.
+                pending_post_grace_wake = true;
+            }
+        } else if run_deferred_wake {
+            pending_post_grace_wake = false;
+            poll_account(true).await;
+            polled_account = true;
+        } else if (!healthy || acct_due) && !now_in_grace {
+            pending_post_grace_wake = false;
+            poll_account(false).await;
+            polled_account = true;
         }
+        let poll_succeeded = polled_account
+            && *crate::core::util::lock_recover(last_poll) != before_poll;
         if healthy {
             degraded_ticks = 0;
-            if orders_due || (!woken && acct_due) {
+            if orders_due || (!woken && poll_succeeded) {
                 sync_orders().await;
-                last_orders_sync = Instant::now();
+                last_orders_sync = tokio::time::Instant::now();
             }
         } else if !woken {
             degraded_ticks = degraded_ticks.wrapping_add(1);
             if degraded_ticks >= DEGRADED_ORDERS_EVERY_N_TICKS {
                 degraded_ticks = 0;
                 sync_orders().await;
-                last_orders_sync = Instant::now();
+                last_orders_sync = tokio::time::Instant::now();
             }
         }
     }
@@ -778,7 +1227,34 @@ pub async fn run_account_reconcile_loop<FA, FutA, FO, FutO, H>(
 
 #[cfg(test)]
 mod tests {
+
+    fn mk_order() -> OrderInfo {
+        OrderInfo {
+            order_id: String::new(),
+            client_order_id: String::new(),
+            exchange_id: "mock".into(),
+            account_id: "acc-1".into(),
+            symbol: "BTC".into(),
+            side: "buy".into(),
+            order_type: "ioc".into(),
+            status: OrderStatus::Submitted,
+            price: Some(100.0),
+            quantity: 1.0,
+            filled_quantity: 0.0,
+            remaining_quantity: 1.0,
+            average_fill_price: None,
+            error: None,
+            trigger_px: None,
+            tpsl: None,
+            origin: "test".into(),
+            created_at: 1000,
+            updated_at: 1000,
+            reduce_only: false,
+            is_position_tpsl: false,
+        }
+    }
     use super::*;
+    use crate::core::error::VenueResult;
     use std::sync::atomic::AtomicUsize;
 
     #[test]
@@ -799,7 +1275,7 @@ mod tests {
         assert!(!s.in_grace_at("b", at(8000)));
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn degraded_loop_polls_account_every_tick_and_orders_every_5_ticks() {
         let running = Arc::new(AtomicBool::new(true));
         let wake = Arc::new(tokio::sync::Notify::new());
@@ -818,13 +1294,17 @@ mod tests {
         let os2 = Arc::clone(&order_syncs);
         let handle = tokio::spawn(async move {
             run_account_reconcile_loop(
-                "acc-1",
-                Duration::from_millis(12),
-                &r2,
-                &w2,
-                &s2,
-                &lp2,
-                &rec2,
+                AccountReconcileLoop {
+                    account_id: "acc-1",
+                    poll_interval: Duration::from_millis(12),
+                    running: &r2,
+                    wake: &w2,
+                    stop: &s2,
+                    last_poll: &lp2,
+                    reconcile: &rec2,
+                    live: None,
+                    orders: None,
+                },
                 || false, // degraded WS
                 |force| {
                     let lp = Arc::clone(&lp2);
@@ -846,7 +1326,11 @@ mod tests {
         });
 
         // Allow ~6 ticks (initial + 5 degraded ticks) so orders sync runs twice (initial + 5th tick).
-        tokio::time::sleep(Duration::from_millis(85)).await;
+        tokio::task::yield_now().await;
+        for _ in 0..6 {
+            tokio::time::advance(Duration::from_millis(12)).await;
+            tokio::task::yield_now().await;
+        }
         running.store(false, Ordering::SeqCst);
         stop.notify_waiters();
         let _ = tokio::time::timeout(Duration::from_millis(200), handle).await;
@@ -859,7 +1343,7 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn wake_sync_passes_force_true_while_regular_ticks_pass_false() {
         let running = Arc::new(AtomicBool::new(true));
         let wake = Arc::new(tokio::sync::Notify::new());
@@ -876,13 +1360,17 @@ mod tests {
         let f2 = Arc::clone(&flags);
         let handle = tokio::spawn(async move {
             run_account_reconcile_loop(
-                "acc-force",
-                Duration::from_millis(15),
-                &r2,
-                &w2,
-                &s2,
-                &lp2,
-                &rec2,
+                AccountReconcileLoop {
+                    account_id: "acc-force",
+                    poll_interval: Duration::from_millis(15),
+                    running: &r2,
+                    wake: &w2,
+                    stop: &s2,
+                    last_poll: &lp2,
+                    reconcile: &rec2,
+                    live: None,
+                    orders: None,
+                },
                 || true, // healthy WS
                 |force| {
                     let lp = Arc::clone(&lp2);
@@ -897,9 +1385,11 @@ mod tests {
             .await;
         });
 
-        tokio::time::sleep(Duration::from_millis(25)).await;
+        tokio::task::yield_now().await;
         wake.notify_one();
-        tokio::time::sleep(Duration::from_millis(45)).await;
+        tokio::task::yield_now().await;
+        tokio::time::advance(WAKE_COALESCE + Duration::from_millis(10)).await;
+        tokio::task::yield_now().await;
         running.store(false, Ordering::SeqCst);
         stop.notify_waiters();
         let _ = tokio::time::timeout(Duration::from_millis(200), handle).await;
@@ -911,7 +1401,7 @@ mod tests {
     /// P1-B regression: 6 rapid non-terminal WS frames must NOT burn through
     /// `confirm_order_after_submit`'s 4 delay slots — the REST fallback poll
     /// must still run and observe the terminal `Filled` state.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn confirm_order_survives_rapid_non_terminal_ws_frames() {
         use crate::core::error::{VenueError, VenueResult};
         use crate::venues::ExchangeAdapter;
@@ -939,23 +1429,12 @@ mod tests {
                 let mut o = OrderInfo {
                     order_id: "oid-1".into(),
                     client_order_id: cloid.into(),
-                    exchange_id: "mock".into(),
-                    account_id: "acc-1".into(),
-                    symbol: "BTC".into(),
-                    side: "buy".into(),
-                    order_type: "ioc".into(),
                     status: OrderStatus::Filled,
-                    price: Some(100.0),
-                    quantity: 1.0,
                     filled_quantity: 1.0,
                     remaining_quantity: 0.0,
                     average_fill_price: Some(100.0),
-                    error: None,
-                    trigger_px: None,
-                    tpsl: None,
-                    origin: "test".into(),
-                    created_at: 1000,
                     updated_at: 1001,
+                    ..mk_order()
                 };
                 o.status = OrderStatus::Filled;
                 Ok(o)
@@ -969,23 +1448,7 @@ mod tests {
         let initial = OrderInfo {
             order_id: "".into(),
             client_order_id: "cloid-ws-burst".into(),
-            exchange_id: "mock".into(),
-            account_id: "acc-1".into(),
-            symbol: "BTC".into(),
-            side: "buy".into(),
-            order_type: "ioc".into(),
-            status: OrderStatus::Submitted,
-            price: Some(100.0),
-            quantity: 1.0,
-            filled_quantity: 0.0,
-            remaining_quantity: 1.0,
-            average_fill_price: None,
-            error: None,
-            trigger_px: None,
-            tpsl: None,
-            origin: "test".into(),
-            created_at: 1000,
-            updated_at: 1000,
+            ..mk_order()
         };
         orders.insert(initial.clone());
 
@@ -1014,5 +1477,914 @@ mod tests {
         let _ = bg.await;
         assert_eq!(final_order.status, OrderStatus::Filled);
         assert!(adapter.queries.load(Ordering::SeqCst) >= 1);
+    }
+
+    #[tokio::test]
+    async fn confirm_order_after_submit_skips_fill_when_ws_snapshot_arrives_during_wait() {
+        use crate::core::error::{VenueError, VenueResult};
+        use crate::core::types::AccountLive;
+        use crate::venues::ExchangeAdapter;
+        use async_trait::async_trait;
+
+        struct NoopAdapter;
+        #[async_trait]
+        impl ExchangeAdapter for NoopAdapter {
+            fn id(&self) -> &str { "mock" }
+            fn name(&self) -> &str { "Mock" }
+            async fn connect(&self) -> VenueResult<()> { Ok(()) }
+            async fn disconnect(&self) -> VenueResult<()> { Ok(()) }
+            async fn get_open_orders(&self, _account_id: &str) -> VenueResult<Vec<crate::core::types::Order>> { Ok(vec![]) }
+            async fn place_order(&self, _req: crate::core::types::OrderRequest) -> VenueResult<crate::core::types::Order> {
+                Err(VenueError::unsupported("place"))
+            }
+            async fn cancel_order(&self, _account_id: &str, _order_id: &str, _symbol: &str) -> VenueResult<()> {
+                Ok(())
+            }
+        }
+
+        let orders = Arc::new(OrderStore::new());
+        let sync = Arc::new(SyncManager::new());
+        // Seed live position with the 1.0 BTC already reflected by the WS snapshot.
+        {
+            let map = sync.live_map();
+            let mut m = map.write().expect("lock");
+            m.insert(
+                "acc-1".to_string(),
+                AccountLive {
+                    account_id: "acc-1".to_string(),
+                    adapter_id: "mock".to_string(),
+                    wallet_key: None,
+                    status: "connected".to_string(),
+                    latency_ms: Some(10),
+                    equity_usd: 10_000.0,
+                    available_usd: Some(9_000.0),
+                    pnl_usd: Some(0.0),
+                    currency: "USDC".to_string(),
+                    positions: vec![LivePosition {
+                        symbol: "BTC".to_string(),
+                        side: "long".to_string(),
+                        qty: 1.0,
+                        entry_price: 100.0,
+                        mark_price: 100.0,
+                        unrealized_pnl: 0.0,
+                        liquidation_price: None,
+                        margin_used: None,
+                        is_isolated: None,
+                        leverage: None,
+                        cum_funding_usd: None,
+                    }],
+                    source: "ws".to_string(),
+                    degraded: false,
+                    error: None,
+                    ts: 1_000,
+                },
+            );
+        }
+        let bus = EventBus::new(16);
+        let adapter = Arc::new(NoopAdapter);
+        let initial = OrderInfo {
+            order_id: String::new(),
+            client_order_id: "cloid-ws-snap-race".into(),
+            ..mk_order()
+        };
+        orders.insert(initial.clone());
+
+        let orders_bg = Arc::clone(&orders);
+        let init_bg = initial.clone();
+        let bg = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            // Fresher WS position snapshot lands after confirm_order_after_submit started waiting.
+            orders_bg.note_snapshot("acc-1", Instant::now());
+            let mut settled = init_bg;
+            settled.order_id = "oid-ws-snap-1".into();
+            settled.status = OrderStatus::Filled;
+            settled.filled_quantity = 1.0;
+            settled.remaining_quantity = 0.0;
+            settled.average_fill_price = Some(100.0);
+            settled.updated_at = 1005;
+            orders_bg.apply_query(&settled);
+        });
+
+        let final_order = confirm_order_after_submit(
+            adapter.as_ref(),
+            &orders,
+            Some(sync.as_ref()),
+            &bus,
+            initial,
+            false,
+        )
+        .await;
+        let _ = bg.await;
+
+        assert_eq!(final_order.status, OrderStatus::Filled);
+        let live = sync.get_live("acc-1").expect("live present");
+        assert_eq!(live.positions.len(), 1);
+        assert!(
+            (live.positions[0].qty - 1.0).abs() < 1e-12,
+            "fill must not double-count on top of WS snapshot; got qty={}",
+            live.positions[0].qty
+        );
+    }
+
+    #[test]
+    fn sync_watermark_integration_ws_fill_rest_and_reset() {
+        let state = ReconcileState::new();
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+
+        assert_eq!(state.last_watermark("acc-a"), None);
+
+        // First REST snapshot accepted
+        assert!(state.accept_snapshot("acc-a", at(1_000)));
+        assert_eq!(state.last_watermark("acc-a"), Some(at(1_000)));
+
+        // Equal timestamp accepted
+        assert!(state.accept_snapshot("acc-a", at(1_000)));
+
+        // WS position snapshot advances watermark -> older in-flight REST rejected
+        state.note_ws_position_snapshot("acc-a", at(1_500));
+        assert_eq!(state.last_watermark("acc-a"), Some(at(1_500)));
+        assert!(!state.accept_snapshot("acc-a", at(1_499)));
+        assert!(state.accept_snapshot("acc-a", at(1_600)));
+
+        // Fill advances watermark as well -> older in-flight REST rejected
+        state.note_fill_at("acc-a", at(2_000));
+        assert_eq!(state.last_watermark("acc-a"), Some(at(2_000)));
+        assert!(!state.accept_snapshot("acc-a", at(1_999)));
+        assert!(state.accept_snapshot("acc-a", at(2_000)));
+
+        // Account isolation: acc-b unaffected by acc-a
+        assert!(state.accept_snapshot("acc-b", at(500)));
+        assert_eq!(state.last_watermark("acc-b"), Some(at(500)));
+
+        // remove_account cleans watermarks cleanly without affecting acc-b
+        state.remove_account("acc-a");
+        assert_eq!(state.last_watermark("acc-a"), None);
+        assert!(state.accept_snapshot("acc-a", at(200)));
+        assert_eq!(state.last_watermark("acc-a"), Some(at(200)));
+        assert!(!state.accept_snapshot("acc-b", at(499)));
+    }
+
+    #[tokio::test]
+    async fn reconcile_unresolved_skips_in_flight_submitted_under_35s() {
+        use crate::core::error::{VenueError, VenueResult};
+        use crate::venues::ExchangeAdapter;
+        use async_trait::async_trait;
+
+        struct CountingAdapter {
+            queries: AtomicUsize,
+        }
+        #[async_trait]
+        impl ExchangeAdapter for CountingAdapter {
+            fn id(&self) -> &str { "mock" }
+            fn name(&self) -> &str { "Mock" }
+            async fn connect(&self) -> VenueResult<()> { Ok(()) }
+            async fn disconnect(&self) -> VenueResult<()> { Ok(()) }
+            async fn get_open_orders(&self, _account_id: &str) -> VenueResult<Vec<crate::core::types::Order>> { Ok(vec![]) }
+            async fn place_order(&self, _req: crate::core::types::OrderRequest) -> VenueResult<crate::core::types::Order> {
+                Err(VenueError::unsupported("place"))
+            }
+            async fn cancel_order(&self, _account_id: &str, _order_id: &str, _symbol: &str) -> VenueResult<()> {
+                Ok(())
+            }
+            async fn query_order_by_cloid(&self, _account_id: &str, _cloid: &str) -> VenueResult<OrderInfo> {
+                self.queries.fetch_add(1, Ordering::SeqCst);
+                Err(VenueError::rejected(UNKNOWN_OID.to_string()))
+            }
+        }
+
+        let now = crate::core::util::now_ms();
+        let orders = Arc::new(OrderStore::new());
+        let bus = EventBus::new(16);
+        let adapter = CountingAdapter { queries: AtomicUsize::new(0) };
+
+        let mk_sub = |cloid: &str, age_ms: i64| OrderInfo {
+            order_id: String::new(),
+            client_order_id: cloid.to_string(),
+            created_at: now - age_ms,
+            updated_at: now - age_ms,
+            ..mk_order()
+        };
+
+        // Submitted 10s ago while in-flight -> must be skipped.
+        orders.insert(mk_sub("cloid-in-flight", 10_000));
+        let guard = orders.mark_in_flight("cloid-in-flight".to_string());
+        reconcile_unresolved_for_adapter(&adapter, &orders, None, &bus, "acc-1").await;
+        assert_eq!(adapter.queries.load(Ordering::SeqCst), 0);
+
+        // Once guard drops, the same order is queried.
+        drop(guard);
+        reconcile_unresolved_for_adapter(&adapter, &orders, None, &bus, "acc-1").await;
+        assert_eq!(adapter.queries.load(Ordering::SeqCst), 1);
+
+        // Submitted 40s ago (>= 35s safety ceiling) even while in-flight -> queried.
+        orders.insert(mk_sub("cloid-hung", 40_000));
+        let _hung_guard = orders.mark_in_flight("cloid-hung".to_string());
+        let _guard2 = orders.mark_in_flight("cloid-in-flight".to_string());
+        reconcile_unresolved_for_adapter(&adapter, &orders, None, &bus, "acc-1").await;
+        assert_eq!(adapter.queries.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn wake_sync_coalesces_at_350ms_during_5s_grace_while_periodic_skips() {
+        let running = Arc::new(AtomicBool::new(true));
+        let wake = Arc::new(tokio::sync::Notify::new());
+        let stop = Arc::new(tokio::sync::Notify::new());
+        let last_poll = Arc::new(Mutex::new(None));
+        let reconcile = Arc::new(ReconcileState::new());
+        let polls = Arc::new(Mutex::new(Vec::<bool>::new()));
+
+        let r2 = Arc::clone(&running);
+        let w2 = Arc::clone(&wake);
+        let s2 = Arc::clone(&stop);
+        let lp2 = Arc::clone(&last_poll);
+        let rec2 = Arc::clone(&reconcile);
+        let p2 = Arc::clone(&polls);
+
+        let handle = tokio::spawn(async move {
+            run_account_reconcile_loop(
+                AccountReconcileLoop {
+                    account_id: "acc-coalesce",
+                    poll_interval: Duration::from_millis(100),
+                    running: &r2,
+                    wake: &w2,
+                    stop: &s2,
+                    last_poll: &lp2,
+                    reconcile: &rec2,
+                    live: None,
+                    orders: None,
+                },
+                || false, // degraded WS so periodic ticks would normally poll every 100ms
+                |force| {
+                    let lp = Arc::clone(&lp2);
+                    let pl = Arc::clone(&p2);
+                    async move {
+                        *lp.lock().unwrap() = Some(Instant::now());
+                        pl.lock().unwrap().push(force);
+                    }
+                },
+                || async {},
+            )
+            .await;
+        });
+
+        // Initial startup poll(false) runs immediately.
+        tokio::task::yield_now().await;
+        assert_eq!(polls.lock().unwrap().as_slice(), &[false]);
+
+        // Enter 5s post-fill grace window and fire burst wakes.
+        reconcile.note_fill("acc-coalesce");
+        wake.notify_one();
+        tokio::task::yield_now().await;
+        wake.notify_one();
+
+        // At 300ms (< 350ms WAKE_COALESCE): woken poll has NOT fired yet, and
+        // periodic ticks at 100ms / 200ms / 300ms are skipped due to 5s grace.
+        tokio::time::advance(Duration::from_millis(300)).await;
+        tokio::task::yield_now().await;
+        assert_eq!(polls.lock().unwrap().as_slice(), &[false]);
+
+        // Advance another 60ms (total 360ms > 350ms, still well inside 5s grace):
+        // woken poll(true) fires ONCE!
+        tokio::time::advance(Duration::from_millis(60)).await;
+        tokio::task::yield_now().await;
+        assert_eq!(polls.lock().unwrap().as_slice(), &[false, true]);
+
+        // Another 200ms of periodic ticks during grace -> still skipped (no force=false added).
+        tokio::time::advance(Duration::from_millis(200)).await;
+        tokio::task::yield_now().await;
+        assert_eq!(polls.lock().unwrap().as_slice(), &[false, true]);
+
+        running.store(false, Ordering::SeqCst);
+        stop.notify_waiters();
+        let _ = tokio::time::timeout(Duration::from_millis(200), handle).await;
+    }
+
+    #[tokio::test]
+    async fn unsettled_submitted_transitions_to_unresolved_and_releases_active_gate() {
+        use crate::core::error::{VenueError, VenueResult};
+        use crate::venues::ExchangeAdapter;
+        use async_trait::async_trait;
+
+        struct TransientErrorAdapter;
+        #[async_trait]
+        impl ExchangeAdapter for TransientErrorAdapter {
+            fn id(&self) -> &str { "mock" }
+            fn name(&self) -> &str { "Mock" }
+            async fn connect(&self) -> VenueResult<()> { Ok(()) }
+            async fn disconnect(&self) -> VenueResult<()> { Ok(()) }
+            async fn get_open_orders(&self, _account_id: &str) -> VenueResult<Vec<crate::core::types::Order>> {
+                Ok(vec![])
+            }
+            async fn place_order(&self, _req: crate::core::types::OrderRequest) -> VenueResult<crate::core::types::Order> {
+                Err(VenueError::unsupported("place"))
+            }
+            async fn cancel_order(&self, _account_id: &str, _order_id: &str, _symbol: &str) -> VenueResult<()> {
+                Ok(())
+            }
+            async fn query_order_by_cloid(&self, _account_id: &str, _cloid: &str) -> VenueResult<OrderInfo> {
+                Err(VenueError::transport("timeout".to_string()))
+            }
+        }
+
+        let orders = Arc::new(OrderStore::new());
+        let sync = Arc::new(SyncManager::new());
+        let bus = EventBus::new(16);
+        let adapter = TransientErrorAdapter;
+        let origin = "strategy:s1";
+
+        let initial = OrderInfo {
+            order_id: String::new(),
+            client_order_id: "0xstucksub1".into(),
+            origin: origin.into(),
+            created_at: crate::core::util::now_ms(),
+            updated_at: crate::core::util::now_ms(),
+            ..mk_order()
+        };
+        orders.insert(initial.clone());
+        assert!(orders.has_active_for_origin(origin));
+
+        // 1) confirm_order_after_submit finishes without settlement -> Submitted becomes Unresolved.
+        let confirmed = confirm_order_after_submit(
+            &adapter,
+            &orders,
+            Some(sync.as_ref()),
+            &bus,
+            initial,
+            false,
+        )
+        .await;
+        assert_eq!(confirmed.status, OrderStatus::Unresolved);
+        assert_eq!(
+            orders.get("0xstucksub1").expect("stored").status,
+            OrderStatus::Unresolved
+        );
+        assert!(
+            !orders.has_active_for_origin(origin),
+            "Unresolved order must not block has_active_for_origin indefinitely"
+        );
+
+        // 2) reconcile_unresolved_for_adapter also promotes >= 15s non-in-flight Submitted on transient error.
+        let old_ts = crate::core::util::now_ms() - 20_000;
+        let stale_sub = OrderInfo {
+            order_id: String::new(),
+            client_order_id: "0xstucksub2".into(),
+            origin: origin.into(),
+            created_at: old_ts,
+            updated_at: old_ts,
+            ..mk_order()
+        };
+        orders.insert(stale_sub);
+        assert!(orders.has_active_for_origin(origin));
+        reconcile_unresolved_for_adapter(&adapter, &orders, Some(sync.as_ref()), &bus, "acc-1").await;
+        assert_eq!(
+            orders.get("0xstucksub2").expect("stored").status,
+            OrderStatus::Unresolved
+        );
+        assert!(!orders.has_active_for_origin(origin));
+    }
+
+    #[tokio::test]
+    async fn fifth_unknown_oid_strike_does_not_overwrite_concurrent_partially_filled() {
+        use crate::core::error::{VenueError, VenueResult};
+        use crate::venues::ExchangeAdapter;
+        use async_trait::async_trait;
+
+        struct RacingUnknownOidAdapter {
+            orders: Arc<OrderStore>,
+        }
+        #[async_trait]
+        impl ExchangeAdapter for RacingUnknownOidAdapter {
+            fn id(&self) -> &str { "mock" }
+            fn name(&self) -> &str { "Mock" }
+            async fn connect(&self) -> VenueResult<()> { Ok(()) }
+            async fn disconnect(&self) -> VenueResult<()> { Ok(()) }
+            async fn get_open_orders(&self, _account_id: &str) -> VenueResult<Vec<crate::core::types::Order>> {
+                Ok(vec![])
+            }
+            async fn place_order(&self, _req: crate::core::types::OrderRequest) -> VenueResult<crate::core::types::Order> {
+                Err(VenueError::unsupported("place"))
+            }
+            async fn cancel_order(&self, _account_id: &str, _order_id: &str, _symbol: &str) -> VenueResult<()> {
+                Ok(())
+            }
+            async fn query_order_by_cloid(&self, _account_id: &str, cloid: &str) -> VenueResult<OrderInfo> {
+                // Simulate WS delivering PartiallyFilled while the 5th UNKNOWN_OID query is in flight.
+                if let Some(mut cur) = self.orders.get(cloid) {
+                    cur.status = OrderStatus::PartiallyFilled;
+                    cur.filled_quantity = 0.4;
+                    cur.remaining_quantity = 0.6;
+                    cur.average_fill_price = Some(90_500.0);
+                    self.orders.insert(cur);
+                }
+                Err(VenueError::rejected(UNKNOWN_OID.to_string()))
+            }
+        }
+
+        let now = crate::core::util::now_ms();
+        let orders = Arc::new(OrderStore::new());
+        let bus = EventBus::new(16);
+        let cloid = "0xrace-5th-strike";
+        let initial = OrderInfo {
+            order_id: String::new(),
+            client_order_id: cloid.into(),
+            status: OrderStatus::Unresolved,
+            price: Some(90_500.0),
+            created_at: now - 10_000,
+            updated_at: now - 10_000,
+            ..mk_order()
+        };
+        orders.insert(initial);
+        for _ in 0..4 {
+            orders.unknown_oid_strike(cloid, now);
+        }
+
+        let adapter = RacingUnknownOidAdapter {
+            orders: Arc::clone(&orders),
+        };
+        reconcile_unresolved_for_adapter(&adapter, &orders, None, &bus, "acc-1").await;
+
+        let cur = orders.get(cloid).expect("stored");
+        assert_eq!(cur.status, OrderStatus::PartiallyFilled);
+        assert!((cur.filled_quantity - 0.4).abs() < 1e-12);
+        assert_eq!(cur.average_fill_price, Some(90_500.0));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn healthy_loop_does_not_amplify_sync_orders_on_failed_poll_or_grace() {
+        let running = Arc::new(AtomicBool::new(true));
+        let wake = Arc::new(tokio::sync::Notify::new());
+        let stop = Arc::new(tokio::sync::Notify::new());
+        // Never updated by poll_account (simulating failed polls -> acct_due always true).
+        let last_poll = Arc::new(Mutex::new(None));
+        let reconcile = Arc::new(ReconcileState::new());
+        let order_syncs = Arc::new(AtomicUsize::new(0));
+
+        let r2 = Arc::clone(&running);
+        let w2 = Arc::clone(&wake);
+        let s2 = Arc::clone(&stop);
+        let lp2 = Arc::clone(&last_poll);
+        let rec2 = Arc::clone(&reconcile);
+        let os2 = Arc::clone(&order_syncs);
+        let handle = tokio::spawn(async move {
+            run_account_reconcile_loop(
+                AccountReconcileLoop {
+                    account_id: "acc-healthy-fail",
+                    poll_interval: Duration::from_secs(1),
+                    running: &r2,
+                    wake: &w2,
+                    stop: &s2,
+                    last_poll: &lp2,
+                    reconcile: &rec2,
+                    live: None,
+                    orders: None,
+                },
+                || true, // healthy WS
+                |_force| async {
+                    // Simulate failed poll_account: last_poll remains None.
+                },
+                || {
+                    let o = Arc::clone(&os2);
+                    async move {
+                        o.fetch_add(1, Ordering::SeqCst);
+                    }
+                },
+            )
+            .await;
+        });
+
+        // Initial startup sync_orders runs once.
+        tokio::task::yield_now().await;
+        assert_eq!(order_syncs.load(Ordering::SeqCst), 1);
+
+        // Advance 5 seconds (5 ticks) with failed poll_account and inside grace:
+        // sync_orders must NOT fire at 1 Hz!
+        reconcile.note_fill("acc-healthy-fail");
+        for _ in 0..5 {
+            tokio::time::advance(Duration::from_secs(1)).await;
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            order_syncs.load(Ordering::SeqCst),
+            1,
+            "stale acct_due must not trigger 1 Hz sync_orders"
+        );
+
+        // Advance past HEALTHY_RECONCILE_ACTIVE_INTERVAL (30s): orders_due fires sync_orders once.
+        tokio::time::advance(Duration::from_secs(26)).await;
+        tokio::task::yield_now().await;
+        assert_eq!(order_syncs.load(Ordering::SeqCst), 2);
+
+        running.store(false, Ordering::SeqCst);
+        stop.notify_waiters();
+        let _ = tokio::time::timeout(Duration::from_millis(200), handle).await;
+    }
+
+    #[tokio::test]
+    async fn record_fill_delta_uses_real_oid_for_synthetic_cloid_and_skips_limit_price_fill() {
+        use crate::core::error::{VenueError, VenueResult};
+        use crate::venues::ExchangeAdapter;
+        use async_trait::async_trait;
+
+        struct CaptureQueryFillsAdapter {
+            seen_keys: Mutex<Vec<String>>,
+        }
+        #[async_trait]
+        impl ExchangeAdapter for CaptureQueryFillsAdapter {
+            fn id(&self) -> &str { "mock" }
+            fn name(&self) -> &str { "Mock" }
+            async fn connect(&self) -> VenueResult<()> { Ok(()) }
+            async fn disconnect(&self) -> VenueResult<()> { Ok(()) }
+            async fn get_open_orders(&self, _account_id: &str) -> VenueResult<Vec<crate::core::types::Order>> {
+                Ok(vec![])
+            }
+            async fn place_order(&self, _req: crate::core::types::OrderRequest) -> VenueResult<crate::core::types::Order> {
+                Err(VenueError::unsupported("place"))
+            }
+            async fn cancel_order(&self, _account_id: &str, _order_id: &str, _symbol: &str) -> VenueResult<()> {
+                Ok(())
+            }
+            async fn query_fills(&self, _account_id: &str, order_id: &str) -> VenueResult<Vec<TradeInfo>> {
+                self.seen_keys
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(order_id.to_string());
+                Ok(vec![])
+            }
+        }
+
+        let orders = OrderStore::new();
+        let bus = EventBus::new(16);
+        let adapter = CaptureQueryFillsAdapter {
+            seen_keys: Mutex::new(Vec::new()),
+        };
+
+        // Synthetic cloid `<account_id>:oid:<order_id>` with average_fill_price = None
+        // and limit price = Some(95_000.0): must pass bare `order_id` to query_fills
+        // and must NOT persist the limit price into trade_fills.
+        let synth_info = OrderInfo {
+            order_id: "123456".to_string(),
+            client_order_id: "acc-1:oid:123456".to_string(),
+            order_type: "limit".to_string(),
+            status: OrderStatus::Filled,
+            price: Some(95_000.0),
+            quantity: 0.5,
+            filled_quantity: 0.5,
+            remaining_quantity: 0.0,
+            origin: "manual".to_string(),
+            created_at: 1_000,
+            updated_at: 1_000,
+            ..mk_order()
+        };
+        orders.insert(synth_info.clone());
+
+        record_fill_delta_and_wake(
+            &FillDeltaDeps {
+                adapter: &adapter,
+                orders: &orders,
+                sync: None,
+                bus: &bus,
+            },
+            &synth_info,
+            &synth_info,
+            Instant::now(),
+        )
+        .await;
+
+        assert_eq!(
+            adapter
+                .seen_keys
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_slice(),
+            &["123456"]
+        );
+        assert!(
+            orders.list_fills().is_empty(),
+            "limit price must never be persisted into trade_fills when average_fill_price is None"
+        );
+
+        // When average_fill_price is Some(positive finite), synthetic fill IS recorded.
+        let mut with_avg = synth_info;
+        with_avg.average_fill_price = Some(94_100.5);
+        record_fill_delta_and_wake(
+            &FillDeltaDeps {
+                adapter: &adapter,
+                orders: &orders,
+                sync: None,
+                bus: &bus,
+            },
+            &with_avg,
+            &with_avg,
+            Instant::now(),
+        )
+        .await;
+        let fills = orders.list_fills();
+        assert_eq!(fills.len(), 1);
+        assert!((fills[0].price - 94_100.5).abs() < 1e-12);
+    }
+
+    mod watermark_props {
+        use super::*;
+        use proptest::prelude::*;
+
+        proptest! {
+            #[test]
+            fn prop_watermark_monotonic_across_arbitrary_sequences(
+                ops in proptest::collection::vec((0u8..3, 0u64..100_000), 1..64),
+            ) {
+                let base = Instant::now();
+                let mut wm = SyncWatermark::new();
+                let mut high_water: Option<Instant> = None;
+
+                for (kind, offset_ms) in ops {
+                    let ts = base + Duration::from_millis(offset_ms);
+                    match kind {
+                        0 => {
+                            let expected = high_water.map(|hw| ts >= hw).unwrap_or(true);
+                            let accepted = wm.accept_snapshot(ts);
+                            prop_assert_eq!(accepted, expected);
+                            if expected {
+                                high_water = Some(ts);
+                            }
+                        }
+                        1 => {
+                            wm.note_ws_position_snapshot(ts);
+                            high_water = Some(high_water.map(|hw| hw.max(ts)).unwrap_or(ts));
+                        }
+                        _ => {
+                            wm.note_fill(ts);
+                            high_water = Some(high_water.map(|hw| hw.max(ts)).unwrap_or(ts));
+                        }
+                    }
+                    prop_assert_eq!(wm.high_water(), high_water);
+                }
+            }
+
+            #[test]
+            fn prop_watermark_multi_account_isolation_and_removal(
+                ops in proptest::collection::vec(
+                    (0u8..4, 0u8..4, 0u64..100_000),
+                    1..80
+                )
+            ) {
+                let base = Instant::now();
+                let state = ReconcileState::new();
+                let mut model: HashMap<String, Instant> = HashMap::new();
+
+                for (acct_idx, kind, offset_ms) in ops {
+                    let acct = format!("acct-{acct_idx}");
+                    let ts = base + Duration::from_millis(offset_ms);
+                    match kind {
+                        0 => {
+                            state.remove_account(&acct);
+                            model.remove(&acct);
+                            prop_assert_eq!(state.last_watermark(&acct), None);
+                        }
+                        1 => {
+                            let expected = model.get(&acct).map(|&hw| ts >= hw).unwrap_or(true);
+                            let actual = state.accept_snapshot(&acct, ts);
+                            prop_assert_eq!(actual, expected);
+                            if expected {
+                                model.insert(acct.clone(), ts);
+                            }
+                        }
+                        2 => {
+                            state.note_ws_position_snapshot(&acct, ts);
+                            let next = model.get(&acct).map(|&hw| hw.max(ts)).unwrap_or(ts);
+                            model.insert(acct.clone(), next);
+                        }
+                        _ => {
+                            state.note_fill_at(&acct, ts);
+                            let next = model.get(&acct).map(|&hw| hw.max(ts)).unwrap_or(ts);
+                            model.insert(acct.clone(), next);
+                        }
+                    }
+                    prop_assert_eq!(state.last_watermark(&acct), model.get(&acct).copied());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn format_order_log_label_and_price_formats_tpsl_and_trigger() {
+        let mut info = OrderInfo {
+            order_id: "1".into(),
+            client_order_id: "c1".into(),
+            exchange_id: "hyperliquid".into(),
+            side: "sell".into(),
+            order_type: "trigger".into(),
+            status: OrderStatus::Open,
+            price: Some(95000.0),
+            quantity: 0.1,
+            remaining_quantity: 0.1,
+            trigger_px: Some(100000.0),
+            tpsl: Some("tp".into()),
+            reduce_only: true,
+            origin: "protect:test".into(),
+            created_at: 0,
+            updated_at: 0,
+            ..mk_order()
+        };
+        let (lbl, px) = format_order_log_label_and_price(&info, "[已挂单]");
+        assert_eq!(lbl, "[止盈]");
+        assert!(px.contains("触发 100000") && px.contains("限价 95000"));
+
+        info.tpsl = Some("sl".into());
+        assert_eq!(format_order_log_label_and_price(&info, "[已挂单]").0, "[止损]");
+
+        info.tpsl = None;
+        assert_eq!(format_order_log_label_and_price(&info, "[已挂单]").0, "[条件单]");
+
+        info.trigger_px = None;
+        let (lbl2, px2) = format_order_log_label_and_price(&info, "[已受理]");
+        assert_eq!(lbl2, "[已受理]");
+        assert_eq!(px2, "@ 95000");
+    }
+
+    #[tokio::test]
+    async fn reconcile_order_stops_vwap_backfill_on_non_positive_fills() {
+        struct NonPositiveFillAdapter {
+            order: OrderInfo,
+            calls: std::sync::atomic::AtomicU32,
+        }
+
+        #[async_trait::async_trait]
+        impl ExchangeAdapter for NonPositiveFillAdapter {
+            fn id(&self) -> &str { "mock" }
+            fn name(&self) -> &str { "Mock" }
+            async fn connect(&self) -> VenueResult<()> { Ok(()) }
+            async fn disconnect(&self) -> VenueResult<()> { Ok(()) }
+            async fn get_open_orders(&self, _account_id: &str) -> VenueResult<Vec<crate::core::types::Order>> {
+                Ok(vec![])
+            }
+            async fn place_order(&self, _req: crate::core::types::OrderRequest) -> VenueResult<crate::core::types::Order> {
+                Err(VenueError::unsupported("place"))
+            }
+            async fn cancel_order(&self, _account_id: &str, _order_id: &str, _symbol: &str) -> VenueResult<()> {
+                Ok(())
+            }
+            async fn query_order_by_oid(&self, _account_id: &str, _oid: u64) -> VenueResult<OrderInfo> {
+                Ok(self.order.clone())
+            }
+            async fn query_fills(&self, _account_id: &str, _order_id: &str) -> VenueResult<Vec<TradeInfo>> {
+                self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(vec![TradeInfo {
+                    trade_id: "local:synth-non-pos".to_string(),
+                    exchange_id: "mock".to_string(),
+                    order_id: self.order.order_id.clone(),
+                    client_order_id: self.order.client_order_id.clone(),
+                    account_id: self.order.account_id.clone(),
+                    symbol: self.order.symbol.clone(),
+                    side: self.order.side.clone(),
+                    price: 0.0,
+                    quantity: 0.0,
+                    fee: None,
+                    fee_currency: None,
+                    timestamp: 1_000,
+                }])
+            }
+        }
+
+        let info = OrderInfo {
+            order_id: "998877".to_string(),
+            client_order_id: "acc-vwap:oid:998877".to_string(),
+            account_id: "acc-vwap".to_string(),
+            order_type: "limit".to_string(),
+            status: OrderStatus::Filled,
+            price: Some(95_000.0),
+            quantity: 0.5,
+            filled_quantity: 0.5,
+            remaining_quantity: 0.0,
+            origin: "manual".to_string(),
+            created_at: 1_000,
+            updated_at: 1_000,
+            ..mk_order()
+        };
+        let orders = OrderStore::new();
+        orders.insert(info.clone());
+        let bus = EventBus::new(16);
+        let adapter = NonPositiveFillAdapter {
+            order: info.clone(),
+            calls: std::sync::atomic::AtomicU32::new(0),
+        };
+
+        for _ in 0..5 {
+            let out = reconcile_order_inner(&adapter, &orders, None, &bus, &info, false, None).await;
+            assert!(out.average_fill_price.is_none());
+        }
+
+        assert_eq!(
+            adapter.calls.load(std::sync::atomic::Ordering::SeqCst),
+            3,
+            "query_fills must stop retrying after MAX_VWAP_BACKFILL_ATTEMPTS when fills do not populate average_fill_price"
+        );
+    }
+
+    #[test]
+    fn record_synthetic_fill_for_rejects_non_finite_and_non_positive() {
+        let orders = OrderStore::new();
+        let info = OrderInfo {
+            order_id: "oid-sf".to_string(),
+            client_order_id: "cloid-sf".to_string(),
+            account_id: "acc-sf".to_string(),
+            status: OrderStatus::Filled,
+            filled_quantity: 1.0,
+            remaining_quantity: 0.0,
+            average_fill_price: Some(100.0),
+            created_at: 1_000,
+            updated_at: 1_000,
+            ..mk_order()
+        };
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 0.0, -1.0] {
+            record_synthetic_fill_for(&orders, &info, "oid-sf", "buy", bad, 100.0, 1_000);
+            record_synthetic_fill_for(&orders, &info, "oid-sf", "buy", 1.0, bad, 1_000);
+        }
+        assert!(orders.list_fills().is_empty());
+        record_synthetic_fill_for(&orders, &info, "oid-sf", "buy", 0.5, 100.0, 1_000);
+        assert_eq!(orders.list_fills().len(), 1);
+    }
+
+    #[test]
+    fn apply_cum_fill_deduped_does_not_advance_watermark_on_zero_price_or_bad_side() {
+        let orders = OrderStore::new();
+        let bus = crate::bus::EventBus::new(16);
+        let sync = crate::market::sync::SyncManager::new();
+        let now = Instant::now();
+        // Seed live account entry so SyncManager::apply_fill can apply fills.
+        sync.live_map().write().unwrap().insert(
+            "acc-wm".to_string(),
+            crate::core::types::AccountLive {
+                account_id: "acc-wm".to_string(),
+                adapter_id: "hyperliquid".to_string(),
+                wallet_key: None,
+                status: "ok".to_string(),
+                latency_ms: Some(10),
+                equity_usd: 1_000.0,
+                available_usd: Some(1_000.0),
+                pnl_usd: Some(0.0),
+                currency: "USDC".to_string(),
+                positions: vec![],
+                source: "ws".to_string(),
+                degraded: false,
+                error: None,
+                ts: 1_000,
+            },
+        );
+        // First update arrives with cum_qty > 0 but missing/zero fill_price -> must NOT advance watermark.
+        apply_cum_fill_deduped(
+            &orders,
+            Some(&sync),
+            &bus,
+            &CumFillApply {
+                account_id: "acc-wm",
+                order_key: "oid-wm-1",
+                symbol: "BTC",
+                side: "buy",
+                cum_qty: 1.5,
+                fill_price: 0.0,
+                fill_ts: now,
+            },
+        );
+        assert!(
+            sync.get_live("acc-wm")
+                .map(|l| l.positions.is_empty())
+                .unwrap_or(true),
+            "zero-price fill must not mutate position"
+        );
+        // Invalid side must also NOT advance watermark.
+        apply_cum_fill_deduped(
+            &orders,
+            Some(&sync),
+            &bus,
+            &CumFillApply {
+                account_id: "acc-wm",
+                order_key: "oid-wm-1",
+                symbol: "BTC",
+                side: "unknown",
+                cum_qty: 1.5,
+                fill_price: 100.0,
+                fill_ts: now,
+            },
+        );
+        // Now the real fill price arrives for the same cum_qty -> must apply full 1.5 delta.
+        apply_cum_fill_deduped(
+            &orders,
+            Some(&sync),
+            &bus,
+            &CumFillApply {
+                account_id: "acc-wm",
+                order_key: "oid-wm-1",
+                symbol: "BTC",
+                side: "buy",
+                cum_qty: 1.5,
+                fill_price: 100.0,
+                fill_ts: now,
+            },
+        );
+        let live = sync.get_live("acc-wm").expect("live account");
+        assert_eq!(live.positions.len(), 1);
+        assert!((live.positions[0].qty - 1.5).abs() < 1e-9);
+        assert!((live.positions[0].entry_price - 100.0).abs() < 1e-9);
     }
 }

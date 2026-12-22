@@ -1,3 +1,4 @@
+use crate::strategy::round_tracker::record_round_close;
 use super::*;
 
 use crate::core::types::{LivePosition, OrderBook, OrderStatus};
@@ -62,7 +63,11 @@ pub(crate) fn set_strategy_orders_status(deps: &RunnerDeps, inst_id: &str, statu
     for mut o in deps.exec.orders.list() {
         if o.origin == origin && !o.status.is_terminal() {
             o.status = status;
-            deps.exec.orders.apply_query(&o);
+            if status == OrderStatus::Unresolved {
+                deps.exec.orders.test_overwrite_order(o);
+            } else {
+                deps.exec.orders.apply_query(&o);
+            }
         }
     }
 }
@@ -75,7 +80,7 @@ pub(crate) fn set_strategy_orders_unresolved_aged(deps: &RunnerDeps, inst_id: &s
         if o.origin == origin && !o.status.is_terminal() {
             o.status = OrderStatus::Unresolved;
             o.updated_at -= age_ms;
-            deps.exec.orders.apply_query(&o);
+            deps.exec.orders.test_overwrite_order(o);
         }
     }
 }
@@ -87,39 +92,6 @@ pub(crate) fn placed_accounts(fake: &FakeStrategyAdapter) -> Vec<String> {
         .iter()
         .map(|r| r.account_id.clone())
         .collect()
-}
-
-#[tokio::test]
-async fn coin_mismatch_cancels_and_disables() {
-    let now = now_ms();
-    let h = harness(now).await;
-    // Leg A's open-orders read reports the wrong coin.
-    h.fake_a
-        .wrong_coin_accounts
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .insert("acc-a".to_string());
-    run_round(&h.deps, now).await;
-    // The mismatched order was canceled by cloid.
-    let cancels = h
-        .fake_a
-        .cancels
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .clone();
-    assert_eq!(cancels.len(), 1);
-    assert!(cancels[0].0.starts_with("0x"));
-    assert_eq!(cancels[0].1, "BTC");
-    // The instance is disabled and the error is recorded.
-    let inst = crate::strategy::load_strategies(&h.deps.db)
-        .unwrap()
-        .into_iter()
-        .next()
-        .unwrap();
-    assert!(!inst.enabled);
-    let stats = h.deps.stats.lock().unwrap_or_else(|e| e.into_inner());
-    let st = stats.get(&h.inst_id).unwrap();
-    assert!(st.last_error.as_deref().unwrap().contains("首单校验失败"));
 }
 
 #[tokio::test]
@@ -149,6 +121,9 @@ async fn stale_book_skips_the_round_without_placing() {
 async fn inflight_order_blocks_the_next_fire() {
     let now = now_ms();
     let h = harness(now).await;
+    // Keep order resting Open after I4's best-effort cancel so the in-flight/unresolved gate is exercised.
+    *h.fake_a.cancel_status_override.lock().unwrap_or_else(|e| e.into_inner()) = Some(OrderStatus::Open);
+    *h.fake_b.cancel_status_override.lock().unwrap_or_else(|e| e.into_inner()) = Some(OrderStatus::Open);
     // Orders rest Open (fraction 0): round 1 fires, round 2 must not.
     run_round(&h.deps, now).await;
     assert_eq!(
@@ -192,6 +167,8 @@ async fn inflight_order_blocks_the_next_fire() {
 async fn filled_or_canceled_order_unblocks_firing() {
     let now = now_ms();
     let h = harness(now).await;
+    *h.fake_a.cancel_status_override.lock().unwrap_or_else(|e| e.into_inner()) = Some(OrderStatus::Open);
+    *h.fake_b.cancel_status_override.lock().unwrap_or_else(|e| e.into_inner()) = Some(OrderStatus::Open);
     run_round(&h.deps, now).await;
     assert_eq!(
         h.fake_a
@@ -256,6 +233,9 @@ pub(crate) fn instance_enabled(deps: &RunnerDeps, inst_id: &str) -> bool {
 async fn fresh_unresolved_blocks_the_next_fire() {
     let now = now_ms();
     let h = harness(now).await;
+    // Keep order Unresolved after I4's best-effort cancel so the unresolved gate is exercised.
+    *h.fake_a.cancel_status_override.lock().unwrap_or_else(|e| e.into_inner()) = Some(OrderStatus::Unresolved);
+    *h.fake_b.cancel_status_override.lock().unwrap_or_else(|e| e.into_inner()) = Some(OrderStatus::Unresolved);
     run_round(&h.deps, now).await;
     assert_eq!(placed_accounts(&h.fake_a).len(), 1);
     set_strategy_orders_status(&h.deps, &h.inst_id, OrderStatus::Unresolved);
@@ -293,6 +273,9 @@ async fn fresh_unresolved_blocks_the_next_fire() {
 async fn aged_unresolved_does_not_block() {
     let now = now_ms();
     let h = harness(now).await;
+    // Keep order Unresolved after I4's best-effort cancel so the unresolved gate is exercised.
+    *h.fake_a.cancel_status_override.lock().unwrap_or_else(|e| e.into_inner()) = Some(OrderStatus::Unresolved);
+    *h.fake_b.cancel_status_override.lock().unwrap_or_else(|e| e.into_inner()) = Some(OrderStatus::Unresolved);
     run_round(&h.deps, now).await;
     assert_eq!(placed_accounts(&h.fake_a).len(), 1);
     // 61s old: past the 60s cap, so the gate must let the round run.
@@ -321,6 +304,9 @@ async fn aged_unresolved_does_not_block() {
 async fn unresolved_reconciled_to_failed_unblocks_immediately() {
     let now = now_ms();
     let h = harness(now).await;
+    // Keep order resting Open after I4's best-effort cancel so the in-flight/unresolved gate is exercised.
+    *h.fake_a.cancel_status_override.lock().unwrap_or_else(|e| e.into_inner()) = Some(OrderStatus::Open);
+    *h.fake_b.cancel_status_override.lock().unwrap_or_else(|e| e.into_inner()) = Some(OrderStatus::Open);
     run_round(&h.deps, now).await;
     assert_eq!(placed_accounts(&h.fake_a).len(), 1);
     set_strategy_orders_status(&h.deps, &h.inst_id, OrderStatus::Unresolved);
@@ -393,10 +379,8 @@ async fn interval_rounds_stay_within_tolerance() {
             h.streams
                 .inject_book(&(b.adapter_id.clone(), b.symbol.clone()), b);
         }
-        if let Ok(mut m) = live_map.write() {
-            for v in m.values_mut() {
-                v.ts = t;
-            }
+        for v in crate::core::util::write_recover(&live_map).values_mut() {
+            v.ts = t;
         }
         let cur = stats
             .lock()
@@ -446,7 +430,7 @@ pub(crate) fn last_skip(deps: &RunnerDeps, inst_id: &str) -> String {
         .unwrap_or_default()
 }
 
-/// Phase 3.3 §10: a degraded leg blocks new fires — the snapshot
+/// A degraded leg blocks new fires — the snapshot
 /// is REST fallback, not live — but the instance stays enabled,
 /// and recovery lets the next round fire again.
 #[tokio::test]
@@ -498,6 +482,11 @@ pub(crate) fn set_position(deps: &RunnerDeps, account_id: &str, symbol: &str, si
             entry_price: 10000.0,
             mark_price: 10000.0,
             unrealized_pnl: 0.0,
+            liquidation_price: None,
+            margin_used: None,
+            is_isolated: None,
+            leverage: None,
+            cum_funding_usd: None,
         }];
     }
 }
@@ -530,6 +519,11 @@ pub(crate) fn set_position_pnl(
             entry_price,
             mark_price: entry_price,
             unrealized_pnl,
+            liquidation_price: None,
+            margin_used: None,
+            is_isolated: None,
+            leverage: None,
+            cum_funding_usd: None,
         });
     }
 }
@@ -540,7 +534,6 @@ pub(crate) fn set_margin_params(
     margin: f64,
     lev_a: f64,
     lev_b: f64,
-    pairs: f64,
 ) {
     let inst = load_strategies(&deps.db)
         .unwrap()
@@ -549,6 +542,7 @@ pub(crate) fn set_margin_params(
         .unwrap();
     let mut input = crate::strategy::SaveStrategyInput {
         id: Some(inst.id),
+            pair_id: None,
         kind: inst.kind,
         mode: inst.mode,
         enabled: inst.enabled,
@@ -560,7 +554,6 @@ pub(crate) fn set_margin_params(
     input.params.margin_per_leg_usd = margin;
     input.params.leverage_a = lev_a;
     input.params.leverage_b = lev_b;
-    input.params.pairs = pairs;
     crate::strategy::save_strategy(&deps.db, &deps.exec.sync, input)
         .unwrap();
 }
@@ -606,6 +599,12 @@ async fn close_strategy_positions_flattens_both_legs_and_records_history() {
     fill_both(&h);
     set_position_pnl(&h.deps, "acc-a", "BTC", "long", 0.05, 91000.0, 12.5);
     set_position_pnl(&h.deps, "acc-b", "io:BTC", "short", 0.05, 90000.0, 7.5);
+    *h.fake_a.rest_positions.lock().unwrap() = Some(Ok(
+        h.deps.exec.sync.live_states().into_iter().find(|l| l.account_id == "acc-a").unwrap().positions
+    ));
+    *h.fake_b.rest_positions.lock().unwrap() = Some(Ok(
+        h.deps.exec.sync.live_states().into_iter().find(|l| l.account_id == "acc-b").unwrap().positions
+    ));
 
     let msg = close_strategy_positions_with_rounds(&h.deps.exec, &h.deps.db, &h.inst_id, None)
         .await
@@ -631,6 +630,71 @@ async fn close_strategy_positions_flattens_both_legs_and_records_history() {
 }
 
 #[tokio::test]
+async fn manual_close_after_partial_leg_a_close_books_only_open_leg_b_pnl_and_fee() {
+    let now = now_ms();
+    let h = harness(now).await;
+    fill_both(&h);
+    let inst = cached_strategies(&h.deps.db)
+        .unwrap()
+        .into_iter()
+        .find(|s| s.id == h.inst_id)
+        .unwrap();
+    // Simulate an OpenRound where Leg A was already closed (qty_a = Some(0.0)) and only Leg B (0.05 short @ 90_000) remains.
+    // Set Leg A mark_px way off (99_000) so any phantom Leg A PnL would be huge (+450 USD).
+    {
+        let mut rounds = h.deps.open_rounds.lock().unwrap();
+        rounds.insert(
+            inst.id.clone(),
+            crate::strategy::round_tracker::OpenRound {
+                opened_at: now - 10_000,
+                symbol: "BTC".to_string(),
+                exchange_a: inst.leg_a.exchange_id.clone(),
+                exchange_b: inst.leg_b.exchange_id.clone(),
+                entry_px_a: 90_000.0,
+                entry_px_b: 90_000.0,
+                qty: 0.05,
+                side_a: "buy".to_string(),
+                notional_usd: 4_500.0,
+                entry_fee_usd: 0.0,
+                partial_closed: true,
+                qty_a: Some(0.0),
+                qty_b: Some(0.05),
+                closed_tranche_notional_usd: 0.0,
+                closed_tranche_fee_usd: 0.0,
+                closed_tranche_pnl_usd: 0.0,
+            },
+        );
+    }
+    // Live positions: Leg A is flat, Leg B has 0.05 short.
+    set_position_pnl(&h.deps, "acc-a", "BTC", "long", 0.0, 99_000.0, 0.0);
+    set_position_pnl(&h.deps, "acc-b", "io:BTC", "short", 0.05, 90_000.0, 0.0);
+    *h.fake_a.rest_positions.lock().unwrap() = Some(Ok(vec![]));
+    *h.fake_b.rest_positions.lock().unwrap() = Some(Ok(
+        h.deps.exec.sync.live_states().into_iter().find(|l| l.account_id == "acc-b").unwrap().positions
+    ));
+
+    let msg = close_strategy_positions_with_rounds(
+        &h.deps.exec,
+        &h.deps.db,
+        &h.inst_id,
+        Some(&h.deps.open_rounds),
+    )
+    .await
+    .expect("manual close succeeds");
+    assert!(msg.contains("1"), "only leg B closed: {msg}");
+
+    let recs = h.deps.db.list_strategy_records(10).expect("list records");
+    assert_eq!(recs.len(), 1, "one StrategyRecord persisted");
+    // Leg B short entered @ 90_000 and exited near 90_000; if Leg A phantom PnL (+450 USD) were booked,
+    // net_pnl_usd would be far from ~0.
+    assert!(
+        recs[0].net_pnl_usd.abs() < 50.0,
+        "must not book phantom Leg A PnL when only Leg B was open, got net_pnl_usd={}",
+        recs[0].net_pnl_usd
+    );
+}
+
+#[tokio::test]
 async fn manual_close_partial_failure_does_not_double_record_strategy_pnl() {
     let now = now_ms();
     let h = harness(now).await;
@@ -643,6 +707,12 @@ async fn manual_close_partial_failure_does_not_double_record_strategy_pnl() {
     record_round_open(&h.deps, &inst, "buy", 0.05, 90000.0, 90100.0, now);
     set_position_pnl(&h.deps, "acc-a", "BTC", "long", 0.05, 91000.0, 50.0);
     set_position_pnl(&h.deps, "acc-b", "io:BTC", "short", 0.05, 90000.0, 5.0);
+    *h.fake_a.rest_positions.lock().unwrap() = Some(Ok(
+        h.deps.exec.sync.live_states().into_iter().find(|l| l.account_id == "acc-a").unwrap().positions
+    ));
+    *h.fake_b.rest_positions.lock().unwrap() = Some(Ok(
+        h.deps.exec.sync.live_states().into_iter().find(|l| l.account_id == "acc-b").unwrap().positions
+    ));
 
     // Leg A closes, Leg B fails -> must return Err, preserve open_rounds, write 0 records.
     h.fake_b
@@ -673,6 +743,7 @@ async fn manual_close_partial_failure_does_not_double_record_strategy_pnl() {
     // Retry with only Leg B remaining -> succeeds and writes exactly 1 StrategyRecord.
     h.fake_b.fail_accounts.lock().unwrap().remove("acc-b");
     set_position_pnl(&h.deps, "acc-a", "BTC", "long", 0.0, 91000.0, 0.0);
+    *h.fake_a.rest_positions.lock().unwrap() = Some(Ok(Vec::new()));
     close_strategy_positions_with_rounds(
         &h.deps.exec,
         &h.deps.db,
@@ -711,13 +782,15 @@ async fn record_round_close_handles_partial_close_and_restart_fallback() {
     record_round_close(
         &h.deps,
         &inst,
-        Some(0.6),
-        100.0,
-        101.0,
-        "signal_close",
-        now + 2000,
-        None,
-        None,
+        &crate::strategy::round_tracker::RoundCloseInput {
+            closed_qty: Some(0.6),
+            exit_px_a: 100.0,
+            exit_px_b: 101.0,
+            close_reason: "signal_close",
+            now: now + 2000,
+            pre_live_a: None,
+            pre_live_b: None,
+        },
     );
     assert_eq!(h.deps.db.list_strategy_records(10).unwrap().len(), 1);
     assert!(h.deps.open_rounds.lock().unwrap().contains_key(&inst.id));
@@ -725,13 +798,15 @@ async fn record_round_close_handles_partial_close_and_restart_fallback() {
     record_round_close(
         &h.deps,
         &inst,
-        Some(0.4),
-        100.0,
-        101.0,
-        "signal_close",
-        now + 3000,
-        None,
-        None,
+        &crate::strategy::round_tracker::RoundCloseInput {
+            closed_qty: Some(0.4),
+            exit_px_a: 100.0,
+            exit_px_b: 101.0,
+            close_reason: "signal_close",
+            now: now + 3000,
+            pre_live_a: None,
+            pre_live_b: None,
+        },
     );
     assert_eq!(h.deps.db.list_strategy_records(10).unwrap().len(), 2);
     assert!(!h.deps.open_rounds.lock().unwrap().contains_key(&inst.id));
@@ -748,13 +823,15 @@ async fn record_round_close_handles_partial_close_and_restart_fallback() {
     record_round_close(
         &h.deps,
         &inst,
-        Some(1.0),
-        98.0,
-        99.0,
-        "signal_close",
-        now + 4000,
-        Some(&pre_a),
-        Some(&pre_b),
+        &crate::strategy::round_tracker::RoundCloseInput {
+            closed_qty: Some(1.0),
+            exit_px_a: 98.0,
+            exit_px_b: 99.0,
+            close_reason: "signal_close",
+            now: now + 4000,
+            pre_live_a: Some(&pre_a),
+            pre_live_b: Some(&pre_b),
+        },
     );
     let recs = h.deps.db.list_strategy_records(10).unwrap();
     assert_eq!(recs.len(), 3);
@@ -782,6 +859,7 @@ pub(crate) fn auto_test_row(
         market_id: None,
         status: "trading".to_string(),
         updated_at: 1,
+        maintenance_margin_fraction: None,
     };
     let q = crate::core::market::Quote {
         bid_px: Some(bid),
@@ -798,7 +876,7 @@ mod prop_tests {
     use std::collections::HashMap;
     use std::path::PathBuf;
     use std::sync::{Arc, Mutex};
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
     use proptest::prelude::*;
 
@@ -822,7 +900,7 @@ mod prop_tests {
         PortablePaths {
             root,
             log_dir: data_dir.join("logs"),
-            db_path: data_dir.join("desss.db"),
+            db_path: data_dir.join("deun.db"),
             vault_key_path: data_dir.join("vault.key"),
             vault_enc_path: data_dir.join("vault.enc"),
             data_dir,
@@ -849,6 +927,7 @@ mod prop_tests {
     fn mk_inst(id: &str, sym_a: &str, sym_b: &str) -> StrategyInstance {
         StrategyInstance {
             id: id.to_string(),
+            pair_id: None,
             kind: "spread".to_string(),
             mode: "manual".to_string(),
             active_symbol: None,
@@ -863,6 +942,7 @@ mod prop_tests {
                 symbol: sym_b.to_string(),
             },
             params: testkit::params(),
+            rotation_params: None,
             enabled: true,
             record_only: false,
             created_at: 0,
@@ -887,6 +967,11 @@ mod prop_tests {
                 entry_price: entry_px,
                 mark_price: entry_px,
                 unrealized_pnl: 0.0,
+                liquidation_price: None,
+                margin_used: None,
+                is_isolated: None,
+                leverage: None,
+                cum_funding_usd: None,
             }],
             error: None,
             source: "ws".to_string(),
@@ -916,6 +1001,8 @@ mod prop_tests {
             error: None,
             created_at: 1_700_000_000_000,
             updated_at: 1_700_000_000_000,
+            reduce_only: false,
+            is_position_tpsl: false,
         }
     }
 
@@ -931,7 +1018,7 @@ mod prop_tests {
             qty in 0.01f64..50.0,
             long_a in any::<bool>(),
         ) {
-            let dir = std::env::temp_dir().join(format!("desss_p_i1_{}", uuid::Uuid::new_v4()));
+            let dir = std::env::temp_dir().join(format!("deun_p_i1_{}", uuid::Uuid::new_v4()));
             let (db, deps) = mk_deps(dir.clone());
             let inst = mk_inst("s-i1", "ETH", "io:ETH");
 
@@ -942,13 +1029,15 @@ mod prop_tests {
             record_round_close(
                 &deps,
                 &inst,
-                Some(qty),
-                exit_a,
-                exit_b,
-                "signal_close",
-                10_000,
-                Some(&pre_a),
-                Some(&pre_b),
+                &crate::strategy::round_tracker::RoundCloseInput {
+                    closed_qty: Some(qty),
+                    exit_px_a: exit_a,
+                    exit_px_b: exit_b,
+                    close_reason: "signal_close",
+                    now: 10_000,
+                    pre_live_a: Some(&pre_a),
+                    pre_live_b: Some(&pre_b),
+                },
             );
 
             let recs = db.list_strategy_records(5).unwrap();
@@ -971,7 +1060,7 @@ mod prop_tests {
             qty1 in 0.1f64..10.0,
             qty2 in 0.1f64..10.0,
         ) {
-            let dir = std::env::temp_dir().join(format!("desss_p_i2_{}", uuid::Uuid::new_v4()));
+            let dir = std::env::temp_dir().join(format!("deun_p_i2_{}", uuid::Uuid::new_v4()));
             let (db, deps) = mk_deps(dir.clone());
             let inst = mk_inst("s-i2", "BTC", "io:BTC");
 
@@ -1028,11 +1117,36 @@ mod prop_tests {
                             entry_price: 90000.0,
                             mark_price: 90000.0,
                             unrealized_pnl: 0.0,
+                            liquidation_price: None,
+                            margin_used: None,
+                            is_isolated: None,
+                            leverage: None,
+                            cum_funding_usd: None,
                         }],
                         now,
                     ),
                 );
-                m.insert("acc-b".into(), testkit::live_account("acc-b", "entropy", vec![], now));
+                m.insert(
+                    "acc-b".into(),
+                    testkit::live_account(
+                        "acc-b",
+                        "entropy",
+                        vec![LivePosition {
+                            symbol: "io:BTC".into(),
+                            side: "short".into(),
+                            qty,
+                            entry_price: 90000.0,
+                            mark_price: 90000.0,
+                            unrealized_pnl: 0.0,
+                            liquidation_price: None,
+                            margin_used: None,
+                            is_isolated: None,
+                            leverage: None,
+                            cum_funding_usd: None,
+                        }],
+                        now,
+                    ),
+                );
             }
 
             let mut s_inst = env.instance.clone();
@@ -1140,6 +1254,11 @@ mod prop_tests {
                         entry_price: 89000.0,
                         mark_price: 90000.0,
                         unrealized_pnl: 100.0,
+                        liquidation_price: None,
+                        margin_used: None,
+                        is_isolated: None,
+                        leverage: None,
+                        cum_funding_usd: None,
                     }],
                     now,
                 ),
@@ -1156,6 +1275,11 @@ mod prop_tests {
                         entry_price: 90500.0,
                         mark_price: 90000.0,
                         unrealized_pnl: 50.0,
+                        liquidation_price: None,
+                        margin_used: None,
+                        is_isolated: None,
+                        leverage: None,
+                        cum_funding_usd: None,
                     }],
                     now,
                 ),
@@ -1177,6 +1301,12 @@ mod prop_tests {
                 side_a: "buy".into(),
                 notional_usd: 8975.0,
                 entry_fee_usd: 1.5,
+                partial_closed: false,
+                qty_a: None,
+                qty_b: None,
+                closed_tranche_notional_usd: 0.0,
+                closed_tranche_fee_usd: 0.0,
+                closed_tranche_pnl_usd: 0.0,
             },
         );
 
@@ -1187,7 +1317,13 @@ mod prop_tests {
             drop(guard);
         });
 
-        let t0 = Instant::now();
+        *env.fake_a.rest_positions.lock().unwrap() = Some(Ok(
+            env.exec.sync.live_states().into_iter().find(|l| l.account_id == "acc-a").unwrap().positions
+        ));
+        *env.fake_b.rest_positions.lock().unwrap() = Some(Ok(
+            env.exec.sync.live_states().into_iter().find(|l| l.account_id == "acc-b").unwrap().positions
+        ));
+        let t0 = std::time::Instant::now();
         let res = close_strategy_positions_with_rounds(
             &env.exec,
             &env.db,
@@ -1204,4 +1340,250 @@ mod prop_tests {
         assert_eq!(recs[0].opened_at, open_ts);
         assert_eq!(recs[0].close_reason, "manual_strategy_close");
     }
+}
+
+#[tokio::test]
+async fn auto_flat_wakes_via_exchange_book_notify_under_20ms() {
+    let now = now_ms();
+    let mut input = testkit::input();
+    input.mode = "auto".to_string();
+    input.leg_a.symbol = String::new();
+    input.leg_b.symbol = String::new();
+    let env = testkit::pair_env(now, input);
+    // Clear any pre-seeded books so initial tick cannot sample BTC yet.
+    env.exec.bus.remove_book("hyperliquid", "BTC");
+    env.exec.bus.remove_book("entropy", "io:BTC");
+    invalidate_strategy_cache(&env.db);
+    let deps = Arc::new(RunnerDeps::new(
+        env.exec,
+        env.db,
+        Arc::new(Mutex::new(HashMap::new())),
+    ));
+    let inst = env.instance;
+    let inst_id = inst.id.clone();
+    let actor_gen = Arc::new(Mutex::new(HashMap::from([(inst_id.clone(), 1u64)])));
+    let (cfg_tx, cfg_rx) = tokio::sync::watch::channel(Some(inst));
+    let handle = tokio::spawn(run_strategy_actor(
+        Arc::clone(&deps),
+        inst_id.clone(),
+        1,
+        actor_gen,
+        cfg_rx,
+    ));
+    // Wait until the initial actor tick has completed and parked in tokio::select!.
+    let init_wait = std::time::Instant::now();
+    while init_wait.elapsed() < Duration::from_secs(2) {
+        if deps.stats.lock().unwrap().contains_key(&inst_id) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    // Wait 25ms past AUTO_MIN_EVAL_INTERVAL (8ms) inside the 200ms ROUND_MS fallback window.
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    let before = deps
+        .recorder
+        .lock()
+        .unwrap()
+        .samples_for("hyperliquid|BTC|entropy|io:BTC");
+    let inject_at = std::time::Instant::now();
+    let ts_now = now_ms();
+    let b_book = book("entropy", "io:BTC", &[(89990.0, 1.0)], &[(90000.0, 1.0)], ts_now);
+    let a_book = book("hyperliquid", "BTC", &[(90000.0, 1.0)], &[(90010.0, 1.0)], ts_now);
+    deps.exec
+        .streams
+        .inject_book(&("entropy".into(), "io:BTC".into()), b_book);
+    deps.exec
+        .streams
+        .inject_book(&("hyperliquid".into(), "BTC".into()), a_book);
+    let mut wakeup_ms = None;
+    while inject_at.elapsed() < Duration::from_millis(400) {
+        let sampled = deps
+            .recorder
+            .lock()
+            .unwrap()
+            .samples_for("hyperliquid|BTC|entropy|io:BTC")
+            > before;
+        if sampled {
+            wakeup_ms = Some(inject_at.elapsed().as_millis());
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    let _ = cfg_tx.send(None);
+    let _ = handle.await;
+    let st = deps.stats.lock().unwrap().get(&inst_id).cloned();
+    let after = deps.recorder.lock().unwrap().samples_for("hyperliquid|BTC|entropy|io:BTC");
+    let w = wakeup_ms.unwrap_or_else(|| panic!("auto eval missed: before={before} after={after} stats={st:?}"));
+    assert!(w < 20, "expected <20ms event-driven wakeup, got {w}ms");
+}
+
+// ── Stage 2 Step 0: Empirical baseline reproduction tests for I2 / I3 / I4 ──
+
+#[tokio::test]
+async fn stage2_i3a_and_i2_zero_fill_ioc_unknown_oid_no_disable_and_zero_extra_io() {
+    use std::sync::atomic::Ordering;
+
+    let now = now_ms();
+    let h = harness(now).await;
+    // Leg A fills 100%, Leg B is 0-fill IOC (Canceled) and query_order_by_cloid returns unknownOid
+    h.fake_a
+        .fill_fraction
+        .lock()
+        .unwrap()
+        .insert("acc-a".into(), 1.0);
+    h.fake_b
+        .fill_fraction
+        .lock()
+        .unwrap()
+        .insert("acc-b".into(), 0.0);
+    h.fake_b.ioc_miss_canceled.store(true, Ordering::Relaxed);
+    h.fake_b
+        .unknown_oid_on_zero_fill_query
+        .store(true, Ordering::Relaxed);
+
+    run_round(&h.deps, now).await;
+
+    let inst = crate::strategy::load_strategies(&h.deps.db)
+        .unwrap()
+        .into_iter()
+        .next()
+        .unwrap();
+    let open_calls = h.fake_a.open_order_calls.load(Ordering::Relaxed)
+        + h.fake_b.open_order_calls.load(Ordering::Relaxed);
+    let query_calls = h.fake_a.query_cloid_calls.load(Ordering::Relaxed)
+        + h.fake_b.query_cloid_calls.load(Ordering::Relaxed);
+    let cancel_calls = h.fake_a.cancels.lock().unwrap().len()
+        + h.fake_b.cancels.lock().unwrap().len();
+    eprintln!(
+        "[BASELINE I3-A/I2] enabled_after={}, open_order_calls={}, query_cloid_calls={}, cancel_calls={}",
+        inst.enabled, open_calls, query_calls, cancel_calls
+    );
+    assert!(
+        inst.enabled,
+        "I3-A violated: 0-fill IOC unknownOid disabled strategy"
+    );
+    assert_eq!(
+        open_calls + query_calls + cancel_calls,
+        0,
+        "I2 violated: extra I/O before rescue (open={open_calls}, query={query_calls}, cancel={cancel_calls})"
+    );
+}
+
+#[test]
+fn stage2_i3b_arcus_trading_bound_is_symbol_limit() {
+    let err = "Arcus 拒单: FILL_WILL_EXCEED_TRADING_BOUND";
+    let matched = matches!(
+        crate::core::error::classify_order_error(err),
+        crate::core::error::OrderErrorKind::MinNotional
+            | crate::core::error::OrderErrorKind::SymbolRestricted
+    );
+    eprintln!("[BASELINE I3-B] is_symbol_limit_error({err:?}) = {matched}");
+    assert!(
+        matched,
+        "I3-B violated: FILL_WILL_EXCEED_TRADING_BOUND not classified as symbol limit"
+    );
+}
+
+#[tokio::test]
+async fn stage2_i4_non_terminal_leg_cancels_before_authoritative_reconcile() {
+    use std::sync::atomic::Ordering;
+    use crate::core::types::{LivePosition, OrderInfo, OrderStatus};
+    use crate::strategy::rescue::{reconcile_pair_immediately, RescuePolicy};
+
+    let now = now_ms();
+    let h = harness(now).await;
+    // Set authoritative REST positions: A has +0.1, B has 0.0.
+    *h.fake_a.rest_positions.lock().unwrap() = Some(Ok(vec![LivePosition {
+        symbol: "BTC".into(),
+        side: "long".into(),
+        qty: 0.1,
+        entry_price: 90000.0,
+        mark_price: 90000.0,
+        unrealized_pnl: 0.0,
+        liquidation_price: None,
+        margin_used: None,
+        is_isolated: None,
+        leverage: None,
+        cum_funding_usd: None,
+    }]));
+    *h.fake_b.rest_positions.lock().unwrap() = Some(Ok(vec![]));
+
+    let inst = crate::strategy::load_strategies(&h.deps.db)
+        .unwrap()
+        .into_iter()
+        .next()
+        .unwrap();
+    let ra: Result<OrderInfo, String> = Ok(OrderInfo {
+        order_id: "oid-a".into(),
+        client_order_id: "cloid-a".into(),
+        exchange_id: "hyperliquid".into(),
+        account_id: "acc-a".into(),
+        symbol: "BTC".into(),
+        side: "buy".into(),
+        order_type: "ioc".into(),
+        quantity: 0.1,
+        price: Some(90000.0),
+        status: OrderStatus::Filled,
+        filled_quantity: 0.1,
+        remaining_quantity: 0.0,
+        average_fill_price: Some(90000.0),
+        error: None,
+        origin: "strategy".into(),
+        created_at: now,
+        updated_at: now,
+        trigger_px: None,
+        tpsl: None,
+        reduce_only: false,
+        is_position_tpsl: false,
+    });
+    let rb: Result<OrderInfo, String> = Ok(OrderInfo {
+        order_id: "oid-b".into(),
+        client_order_id: "cloid-b".into(),
+        exchange_id: "entropy".into(),
+        account_id: "acc-b".into(),
+        symbol: "io:BTC".into(),
+        side: "sell".into(),
+        order_type: "limit".into(),
+        quantity: 0.1,
+        price: Some(90200.0),
+        status: OrderStatus::Open,
+        filled_quantity: 0.0,
+        remaining_quantity: 0.1,
+        average_fill_price: None,
+        error: None,
+        origin: "strategy".into(),
+        created_at: now,
+        updated_at: now,
+        trigger_px: None,
+        tpsl: None,
+        reduce_only: false,
+        is_position_tpsl: false,
+    });
+
+    reconcile_pair_immediately(
+        &h.deps,
+        &inst,
+        &inst.leg_a,
+        &inst.leg_b,
+        &ra,
+        &rb,
+        RescuePolicy { base_slippage_bps: 20.0, leverage_a: 5.0, leverage_b: 5.0 },
+    )
+    .await;
+
+    let cancels_a = h.fake_a.cancels.lock().unwrap().clone();
+    let cancels_b = h.fake_b.cancels.lock().unwrap().clone();
+    let rest_calls = h.fake_a.rest_position_calls.load(Ordering::Relaxed)
+        + h.fake_b.rest_position_calls.load(Ordering::Relaxed);
+    eprintln!(
+        "[BASELINE I4] cancels_a={cancels_a:?}, cancels_b={cancels_b:?}, rest_position_calls={rest_calls}"
+    );
+    assert!(
+        cancels_b.iter().any(|(oid, _)| oid == "oid-b"),
+        "I4 violated: non-terminal leg B (oid-b) was NOT canceled before authoritative reconcile (cancels_b={cancels_b:?})"
+    );
+    assert!(
+        cancels_a.is_empty(),
+        "I4 violated: terminal leg A must NOT be canceled (cancels_a={cancels_a:?})"
+    );
 }

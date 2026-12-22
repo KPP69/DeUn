@@ -1,4 +1,4 @@
-//! Phase 1 Property-Based Tests (`P14–P17`, `P21`) & Pure-Rust `OrderMatchingCore` L2 Simulator.
+//! Property-Based Tests (`P14–P17`, `P21`) & Pure-Rust `OrderMatchingCore` L2 Simulator.
 
 use std::collections::HashSet;
 
@@ -18,7 +18,7 @@ use crate::market::catalog::MarketCatalog;
 use crate::reconcile::{ReconcileState, RECONCILE_GRACE_MS};
 
 use super::spread::premium;
-use super::rescue::aggressive_rescue_price;
+use crate::execution::aggressive_flatten_price;
 use super::spread::{self, BookSnapshot, MarketSpec, SpreadState};
 use super::testkit;
 
@@ -106,6 +106,8 @@ fn make_market_row(
         change_24h: None,
         quote_at: Some(1),
         updated_at: 1,
+        maintenance_margin_fraction: None,
+        next_funding_rate: None,
     }
 }
 
@@ -396,7 +398,6 @@ proptest! {
         params.margin_per_leg_usd = 5000.0;
         params.leverage_a = 2.0;
         params.leverage_b = 2.0;
-        params.pairs = 2.0;
         params.upper_bps = 15.0;
         params.lower_bps = 15.0;
 
@@ -433,10 +434,8 @@ proptest! {
             }
 
             let Some(intents) = spread::evaluate(
-                &book_a,
-                &book_b,
-                &spec_a,
-                &spec_b,
+                spread::signal::LegMarket { book: &book_a, spec: &spec_a },
+                spread::signal::LegMarket { book: &book_b, spec: &spec_b },
                 &params,
                 &mut st,
                 net_a,
@@ -496,7 +495,7 @@ proptest! {
                     if is_flat(rem, max_step) {
                         break;
                     }
-                    let raw_px = aggressive_rescue_price(Some(&ob), rescue_side, px_a, slip_bps);
+                    let raw_px = aggressive_flatten_price(Some(&ob), rescue_side, px_a, slip_bps);
                     let r_px = align_price_for_order_type(
                         to_decimal(raw_px),
                         to_decimal(spec_a.tick_size),

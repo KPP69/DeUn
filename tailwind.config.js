@@ -45,7 +45,7 @@ export default {
         },
       },
       fontFamily: {
-        sans: ["-apple-system", "BlinkMacSystemFont", '"Segoe UI"', '"PingFang SC"', '"Microsoft YaHei UI"', '"Microsoft YaHei"', "system-ui", "sans-serif"],
+        sans: ["Inter", '"HarmonyOS Sans SC"', '"PingFang SC"', "-apple-system", "BlinkMacSystemFont", '"Segoe UI"', '"Microsoft YaHei UI"', "system-ui", "sans-serif"],
         mono: ['"Cascadia Mono"', "Consolas", '"SF Mono"', "Menlo", "monospace"],
       },
       borderRadius: {
@@ -55,7 +55,6 @@ export default {
         "ds-pill": "var(--ds-radius-pill)",
       },
       boxShadow: {
-        card: "var(--ds-shadow-card)",
         "ds-card": "var(--ds-shadow-card)",
         "ds-popover": "var(--ds-shadow-popover)",
         "ds-modal": "var(--ds-shadow-modal)",

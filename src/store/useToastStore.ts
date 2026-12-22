@@ -1,14 +1,14 @@
 import { create } from "zustand";
 
 /**
- * Toasts (F1): below the title bar (F4.5), auto-dismiss after 3s,
- * success / error. Messages show verbatim — write-op failures pass
- * the backend's own error text, never a rewrite. At most 3 visible
- * at once; further pushes queue and are promoted (fresh 3s timer) as
- * visible ones dismiss.
+ * Toasts: bottom-right (auto-offset above ConsoleDrawer when open),
+ * auto-dismiss after 3s, error / warn only (silent success rule).
+ * Messages show verbatim — write-op failures pass the backend's own
+ * error text, never a rewrite. At most 3 visible at once; further
+ * pushes queue and are promoted (fresh 3s timer) as visible ones dismiss.
  */
-export type ToastKind = "error";
-export type ToastItem = { id: number; kind: ToastKind; message: string };
+type ToastKind = "error" | "warn";
+type ToastItem = { id: number; kind: ToastKind; message: string };
 
 let nextId = 1;
 
@@ -52,7 +52,8 @@ export const useToastStore = create<S>((set, get) => ({
   },
 }));
 
-/** Call from anywhere (stores included): `toast.error(errText(e))`. */
+/** Call from anywhere (stores included): `toast.error(errText(e))` or `toast.warn(msg)`. */
 export const toast = {
   error: (message: string) => useToastStore.getState().push("error", message),
+  warn: (message: string) => useToastStore.getState().push("warn", message),
 };

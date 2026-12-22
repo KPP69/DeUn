@@ -1,8 +1,5 @@
-//! One venue, one directory: the registry every exchange plugs into
-//! (v3 §1.1). Adding an exchange is one new directory + one line in
-//! [`all()`]; Hyperliquid / Entropy registered in PR-1.2, Lighter in
-//! Hyperliquid / Entropy, Lighter / RH Lighter, Arcus, and Ondo Perps. Dispatch is
-//! registry-only since PR-1.3 commit 3 (no match arms remain).
+//! One venue, one directory: the registry every exchange plugs into.
+//! Adding an exchange is one new directory + one line in [`all()`].
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 
@@ -11,7 +8,9 @@ use async_trait::async_trait;
 use crate::bus::EventBus;
 use crate::core::error::{VenueError, VenueResult};
 use crate::core::market::MarketInfo;
-use crate::core::types::{AccountLive, Order, OrderInfo, OrderRequest, TradeInfo};
+use crate::core::types::{
+    AccountLive, FundingPayment, Order, OrderInfo, OrderRequest, TradeInfo,
+};
 use crate::reconcile::ReconcileState;
 
 pub mod arcus;
@@ -35,6 +34,18 @@ pub struct VenueCapabilities {
     pub ws_trading: bool,
     /// True when the venue only operates in isolated margin mode (e.g. Entropy HIP-3).
     pub isolated_margin_only: bool,
+    /// True when the venue supports ALO / Post-Only passive limit orders.
+    pub post_only_orders: bool,
+    /// True when position TP/SL must be submitted atomically as a 2-order pair (Arcus).
+    pub atomic_tpsl_pair: bool,
+    /// True when the venue reports native `liquidation_price` on positions.
+    pub native_liquidation_price: bool,
+    /// True when the venue exposes a dedicated server-time REST endpoint.
+    pub server_time_endpoint: bool,
+    /// Worst-price slippage buffer (bps) applied to market trigger (TP/SL) orders.
+    pub market_trigger_slippage_bps: i32,
+    /// Max concurrent positionTpsl groups per market (0 = unlimited / independent triggers).
+    pub max_position_tpsl_groups: i32,
 }
 
 /// One credential field, shared by the frontend form and the backend
@@ -142,10 +153,6 @@ pub trait Venue: Send + Sync {
         &self,
         creds: &serde_json::Map<String, serde_json::Value>,
     ) -> Result<String, String>;
-    /// Whether this venue can take orders today (derived from `capabilities().trading`).
-    fn supports_trading(&self) -> bool {
-        self.capabilities().trading
-    }
     /// Capabilities this venue exposes (trading, trigger orders,
     /// account WS, set_leverage). Defaults to all false.
     fn capabilities(&self) -> VenueCapabilities {
@@ -190,6 +197,11 @@ pub trait Venue: Send + Sync {
         let _ = (http, row);
         Ok(())
     }
+    /// Fetch exchange server epoch milliseconds (dedicated time endpoint or HTTP `Date` header).
+    async fn fetch_server_time_ms(&self, http: &reqwest::Client) -> Result<i64, String> {
+        let _ = http;
+        Err("fetch_server_time_ms unsupported".to_string())
+    }
 }
 
 /// Unified exchange contract, implemented by the real read-only adapters
@@ -203,6 +215,16 @@ pub trait ExchangeAdapter: Send + Sync {
     async fn disconnect(&self) -> VenueResult<()>;
     async fn get_open_orders(&self, account_id: &str) -> VenueResult<Vec<Order>>;
     async fn place_order(&self, req: OrderRequest) -> VenueResult<Order>;
+    /// Atomically place a paired `(SL, TP)` position protection group on venues
+    /// where `capabilities().atomic_tpsl_pair == true`.
+    async fn place_tpsl_pair(
+        &self,
+        sl: OrderRequest,
+        tp: OrderRequest,
+    ) -> VenueResult<(Order, Order)> {
+        let _ = (sl, tp);
+        Err(VenueError::Unsupported("place_tpsl_pair"))
+    }
     /// Cancel one order. `order_id` is the exchange oid, or a cloid
     /// (`0x…`); `symbol` is needed to resolve the asset index.
     /// `Ok(())` means the exchange confirmed the cancel. A definite
@@ -244,6 +266,16 @@ pub trait ExchangeAdapter: Send + Sync {
     async fn query_fills(&self, _account_id: &str, _cloid: &str) -> VenueResult<Vec<TradeInfo>> {
         Err(VenueError::unsupported("查询成交"))
     }
+    /// Realized funding payments for `symbol` with `ts_ms >= since_ms`.
+    /// Default: unsupported (callers fall back safely to local accrual).
+    async fn query_funding_payments(
+        &self,
+        _account_id: &str,
+        _symbol: &str,
+        _since_ms: i64,
+    ) -> VenueResult<Vec<FundingPayment>> {
+        Err(VenueError::Unsupported("query_funding_payments"))
+    }
     /// Set leverage for one symbol. Default: unsupported.
     async fn set_leverage(&self, _symbol: &str, _leverage: u32) -> VenueResult<()> {
         Err(VenueError::Unsupported("set_leverage"))
@@ -276,8 +308,8 @@ pub trait ExchangeAdapter: Send + Sync {
     /// True while this adapter's account WS is live (socket up and
     /// frames flowing): the execution layer must NOT apply local fill
     /// estimates to positions then — the WS full snapshot carries
-    /// every fill, and applying both would double-count (Phase 3.3
-    /// §6). Default false: venues without an account WS keep the
+    /// every fill, and applying both would double-count. Default
+    /// false: venues without an account WS keep the
     /// local estimate.
     fn ws_healthy(&self) -> bool {
         false
@@ -295,6 +327,11 @@ pub trait ExchangeAdapter: Send + Sync {
     /// override it to notify their loop.
     fn wake_sync(&self) {}
 
+    /// Signal the private account WebSocket loop to close its current socket
+    /// and reconnect immediately (e.g. after a proxy configuration change).
+    /// Default is a no-op; adapters with a private WS override it.
+    fn trigger_ws_reconnect(&self) {}
+
     /// Query authoritative positions directly from the exchange REST API
     /// (bypassing local WS cache). Returns `Ok(None)` only for unit-test
     /// stubs without a REST endpoint; real venue adapters MUST override this.
@@ -304,9 +341,7 @@ pub trait ExchangeAdapter: Send + Sync {
 }
 
 /// The registry: adding a venue is one directory + one line here.
-/// Hyperliquid / Entropy moved in PR-1.2, Lighter in PR-1.3
-/// Registered venues (Hyperliquid, Entropy, Lighter, RH Lighter, Arcus, Ondo Perps). All six venues are
-/// registered; the old match arms are deleted in commit 3.
+/// Registered venues: Hyperliquid, Entropy, Lighter, RH Lighter, Arcus, Ondo Perps.
 pub fn all() -> &'static [&'static dyn Venue] {
     static ALL: [&'static dyn Venue; 6] = [
         &hyperliquid::HYPERLIQUID,
@@ -324,7 +359,7 @@ pub fn by_id(id: &str) -> Option<&'static dyn Venue> {
     all().iter().copied().find(|v| v.id() == id)
 }
 
-/// One credential field as the frontend form sees it (Phase 2, I10):
+/// One credential field as the frontend form sees it:
 /// the wire shape of [`CredentialField`]. The form renders exactly
 /// this — field order, required flag, number bounds, forbidden
 /// values and hints all come from the registry, never from a
@@ -348,7 +383,7 @@ pub struct VenueSchemaField {
     pub hint: Option<&'static str>,
 }
 
-/// One venue as the account form sees it (Phase 2, I10).
+/// One venue as the account form sees it.
 #[derive(serde::Serialize, Debug)]
 #[serde(rename_all = "camelCase")]
 pub struct VenueSchema {
@@ -358,7 +393,6 @@ pub struct VenueSchema {
     pub note: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub symbol_prefix: Option<&'static str>,
-    pub supports_trading: bool,
     pub capabilities: VenueCapabilities,
     pub fields: Vec<VenueSchemaField>,
 }
@@ -375,7 +409,6 @@ pub fn venue_schemas() -> Vec<VenueSchema> {
             name: v.display_name(),
             note: v.note(),
             symbol_prefix: v.symbol_prefix(),
-            supports_trading: v.supports_trading(),
             capabilities: v.capabilities(),
             fields: v
                 .credentials()
@@ -407,10 +440,7 @@ mod tests {
 
     #[test]
     fn registry_lists_the_moved_venues() {
-        // PR-1.2/1.3: the moved venues are registered; the assembly
-        // path iterates all() and dispatches to the registered venue
-        // first (the real AppState assembly still needs ./data +
-        // SQLite + vault, so it stays a manual check).
+        // All six venues are registered in canonical display order.
         let ids: Vec<&str> = all().iter().map(|v| v.id()).collect();
         assert_eq!(
             ids,
@@ -433,7 +463,7 @@ mod tests {
 
     #[test]
     fn venue_schemas_mirror_the_registry() {
-        // Phase 2, I10: the schema is a 1:1 projection of the
+        // The schema is a 1:1 projection of the
         // registry — ids in registry order, every field key present
         // in the same order, nothing invented, nothing dropped. A
         // field added to (or removed from) a venue's credentials()
@@ -481,13 +511,11 @@ mod tests {
         assert_eq!(first["name"], "Hyperliquid");
         assert_eq!(first["fields"][1]["kind"], "password");
         assert!(first.get("note").is_none() || first["note"].is_null());
-        // All six venues take orders now (Arcus / Lighter / Ondo Perps
-        // enabled by user order 2026-11-28; none real-machine
-        // verified yet): the Strategy page filters its exchange
-        // dropdown on this flag.
-        assert!(schemas.iter().all(|s| s.supports_trading));
-        assert_eq!(v[1]["supportsTrading"], true);
-        assert_eq!(v[2]["supportsTrading"], true);
+        // All six venues support trading; the Strategy page filters its
+        // exchange dropdown on `capabilities.trading`.
+        assert!(schemas.iter().all(|s| s.capabilities.trading));
+        assert_eq!(v[1]["capabilities"]["trading"], true);
+        assert_eq!(v[2]["capabilities"]["trading"], true);
         assert_eq!(v[0]["capabilities"]["trading"], true);
         assert_eq!(v[0]["capabilities"]["triggerOrders"], true);
         assert_eq!(v[0]["capabilities"]["accountWs"], true);

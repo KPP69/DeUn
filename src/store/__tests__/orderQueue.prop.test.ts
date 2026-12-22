@@ -100,6 +100,78 @@ describe("useLiveStore order update queue & H16/H17/P11 reducer", () => {
     );
   });
 
+  it("P0-3b: pushOrderUpdate & applyOrderUpdates enforce terminal-status and updatedAt monotonicity", () => {
+    fc.assert(
+      fc.property(
+        fc.constantFrom<OrderStatus>("filled", "canceled", "rejected", "expired", "failed"),
+        fc.constantFrom<OrderStatus>("pending", "submitted", "open", "partially_filled"),
+        fc.integer({ min: 1000, max: 100_000 }),
+        fc.integer({ min: -500, max: 500 }),
+        (termStatus, activeStatus, termTs, delta) => {
+          const terminalOrder = mkOrder({
+            clientOrderId: "cid-mono",
+            orderId: "oid-mono",
+            status: termStatus,
+            updatedAt: termTs,
+          });
+          const lateActiveOrder = mkOrder({
+            clientOrderId: "cid-mono",
+            orderId: "oid-mono",
+            status: activeStatus,
+            updatedAt: Math.max(1, termTs + delta),
+          });
+
+          // 1) pushOrderUpdate must never overwrite terminal with non-terminal
+          useLiveStore.getState().drainOrderUpdates();
+          useLiveStore.getState().pushOrderUpdate(terminalOrder);
+          useLiveStore.getState().pushOrderUpdate(lateActiveOrder);
+          const drained = useLiveStore.getState().drainOrderUpdates();
+          expect(drained).toHaveLength(1);
+          expect(drained[0].status).toBe(termStatus);
+
+          // 2) applyOrderUpdates must never overwrite terminal record or resurrect into openOrders
+          const s1 = applyOrderUpdates([], [], [terminalOrder]);
+          expect(s1.records).toHaveLength(1);
+          expect(s1.openOrders).toHaveLength(0);
+
+          const s2 = applyOrderUpdates(s1.records, s1.openOrders, [lateActiveOrder]);
+          expect(s2.records).toHaveLength(1);
+          expect(s2.records[0].status).toBe(termStatus);
+          expect(s2.openOrders).toHaveLength(0);
+        },
+      ),
+      { numRuns: 50 },
+    );
+
+    // 3) Older updatedAt non-terminal must not overwrite newer non-terminal
+    const newerOpen = mkOrder({
+      clientOrderId: "cid-ts",
+      orderId: "oid-ts",
+      status: "partially_filled",
+      filledQuantity: 0.05,
+      updatedAt: 5000,
+    });
+    const olderSubmitted = mkOrder({
+      clientOrderId: "cid-ts",
+      orderId: "oid-ts",
+      status: "submitted",
+      filledQuantity: 0,
+      updatedAt: 4000,
+    });
+
+    useLiveStore.getState().drainOrderUpdates();
+    useLiveStore.getState().pushOrderUpdate(newerOpen);
+    useLiveStore.getState().pushOrderUpdate(olderSubmitted);
+    const drainedTs = useLiveStore.getState().drainOrderUpdates();
+    expect(drainedTs).toHaveLength(1);
+    expect(drainedTs[0].status).toBe("partially_filled");
+    expect(drainedTs[0].updatedAt).toBe(5000);
+
+    const applied = applyOrderUpdates([newerOpen], [newerOpen], [olderSubmitted]);
+    expect(applied.records[0].status).toBe("partially_filled");
+    expect(applied.openOrders[0].status).toBe("partially_filled");
+  });
+
   it("H17/P11: queue stays bounded at MAX_ORDER_QUEUE and preserves sawFill flag across overflow", () => {
     useLiveStore.getState().drainOrderUpdates();
     useLiveStore.getState().consumeOrderFillFlag();
@@ -118,7 +190,7 @@ describe("useLiveStore order update queue & H16/H17/P11 reducer", () => {
     expect(useLiveStore.getState().consumeOrderFillFlag()).toBe(false);
   });
 
-  it("P0-16: isolates identical numeric orderId across distinct accounts and sets sawFill on partial-fill canceled/expired IOC", () => {
+  it("P0-16: isolates identical numeric orderId across distinct accounts and sets sawFill only when partial-fill canceled/expired IOC is evicted", () => {
     fc.assert(
       fc.property(
         fc.integer({ min: 1, max: 1_000_000 }).map(String),
@@ -143,8 +215,23 @@ describe("useLiveStore order update queue & H16/H17/P11 reducer", () => {
           useLiveStore.getState().consumeOrderFillFlag();
           useLiveStore.getState().pushOrderUpdate(a);
           useLiveStore.getState().pushOrderUpdate(b);
+          expect(useLiveStore.getState().consumeOrderFillFlag()).toBe(false);
           expect(useLiveStore.getState().drainOrderUpdates()).toHaveLength(2);
+
+          // Evicting the partial-fill canceled/expired order sets sawFill.
+          useLiveStore.getState().pushOrderUpdate(b);
+          for (let i = 0; i < MAX_ORDER_QUEUE; i++) {
+            useLiveStore.getState().pushOrderUpdate(
+              mkOrder({
+                accountId: "acc-2",
+                clientOrderId: `evict-${i}`,
+                orderId: `evict-oid-${i}`,
+                status: "open",
+              }),
+            );
+          }
           expect(useLiveStore.getState().consumeOrderFillFlag()).toBe(true);
+          expect(useLiveStore.getState().drainOrderUpdates()).toHaveLength(MAX_ORDER_QUEUE);
         },
       ),
       { numRuns: 50 },
@@ -172,5 +259,201 @@ describe("useLiveStore order update queue & H16/H17/P11 reducer", () => {
     ]);
     expect(useLiveStore.getState().live["acc-sync-1"]?.status).toBe("connected");
     useLiveStore.getState().removeLive("acc-sync-1");
+  });
+
+  it("Wave 7E: deduplicates same order key in queue and moves latest update to tail", () => {
+    useLiveStore.getState().drainOrderUpdates();
+    useLiveStore.getState().consumeOrderFillFlag();
+
+    useLiveStore.getState().pushOrderUpdate(
+      mkOrder({ clientOrderId: "dup-a", orderId: "oa", status: "submitted", updatedAt: 1000 }),
+    );
+    useLiveStore.getState().pushOrderUpdate(
+      mkOrder({ clientOrderId: "mid-b", orderId: "ob", status: "open", updatedAt: 1100 }),
+    );
+    useLiveStore.getState().pushOrderUpdate(
+      mkOrder({ clientOrderId: "dup-a", orderId: "oa", status: "open", updatedAt: 1200 }),
+    );
+
+    const drained = useLiveStore.getState().drainOrderUpdates();
+    expect(drained).toHaveLength(2);
+    expect(drained.map((o) => o.clientOrderId)).toEqual(["mid-b", "dup-a"]);
+    expect(drained[1].status).toBe("open");
+    expect(drained[1].updatedAt).toBe(1200);
+  });
+
+  it("Wave 7E: evicts oldest terminal orders first on overflow so active orders are never crowded out", () => {
+    useLiveStore.getState().drainOrderUpdates();
+    useLiveStore.getState().consumeOrderFillFlag();
+
+    const activeCount = 15;
+    for (let i = 0; i < activeCount; i++) {
+      useLiveStore.getState().pushOrderUpdate(
+        mkOrder({
+          clientOrderId: `active-${i}`,
+          orderId: `oa-${i}`,
+          status: "open",
+          updatedAt: 1000 + i,
+        }),
+      );
+    }
+    for (let i = 0; i < MAX_ORDER_QUEUE + 20; i++) {
+      useLiveStore.getState().pushOrderUpdate(
+        mkOrder({
+          clientOrderId: `term-${i}`,
+          orderId: `ot-${i}`,
+          status: "filled",
+          filledQuantity: 0.1,
+          remainingQuantity: 0,
+          updatedAt: 2000 + i,
+        }),
+      );
+    }
+
+    const drained = useLiveStore.getState().drainOrderUpdates();
+    expect(drained).toHaveLength(MAX_ORDER_QUEUE);
+
+    const activeIds = drained.filter((o) => o.status === "open").map((o) => o.clientOrderId);
+    expect(activeIds).toHaveLength(activeCount);
+    for (let i = 0; i < activeCount; i++) {
+      expect(activeIds).toContain(`active-${i}`);
+    }
+
+    // Oldest terminal orders were evicted; newest terminal orders remain.
+    const termIds = drained.filter((o) => o.status === "filled").map((o) => o.clientOrderId);
+    expect(termIds).toHaveLength(MAX_ORDER_QUEUE - activeCount);
+    expect(termIds[0]).toBe(`term-${20 + activeCount}`);
+    expect(termIds[termIds.length - 1]).toBe(`term-${MAX_ORDER_QUEUE + 19}`);
+  });
+
+  it("Wave 8F: sets orderUpdateSawFill only when a fill-bearing order is evicted under MAX_ORDER_QUEUE", () => {
+    useLiveStore.getState().drainOrderUpdates();
+    useLiveStore.getState().consumeOrderFillFlag();
+
+    // Non-overflow fill push does not set sawFill.
+    useLiveStore.getState().pushOrderUpdate(
+      mkOrder({
+        clientOrderId: "fill-no-overflow",
+        orderId: "fno-1",
+        status: "filled",
+        filledQuantity: 0.1,
+        remainingQuantity: 0,
+      }),
+    );
+    expect(useLiveStore.getState().consumeOrderFillFlag()).toBe(false);
+    useLiveStore.getState().drainOrderUpdates();
+
+    // Evicting a non-fill terminal order (filledQuantity === 0) does not set sawFill.
+    useLiveStore.getState().pushOrderUpdate(
+      mkOrder({
+        clientOrderId: "cancel-empty",
+        orderId: "ce-1",
+        status: "canceled",
+        filledQuantity: 0,
+        remainingQuantity: 0,
+      }),
+    );
+    for (let i = 0; i < MAX_ORDER_QUEUE; i++) {
+      useLiveStore.getState().pushOrderUpdate(
+        mkOrder({ clientOrderId: `nf-${i}`, orderId: `nfo-${i}`, status: "open" }),
+      );
+    }
+    expect(useLiveStore.getState().consumeOrderFillFlag()).toBe(false);
+    useLiveStore.getState().drainOrderUpdates();
+
+    // Evicting a partially_filled order sets sawFill.
+    useLiveStore.getState().pushOrderUpdate(
+      mkOrder({
+        clientOrderId: "partial-evict",
+        orderId: "pe-1",
+        status: "partially_filled",
+        filledQuantity: 0.05,
+        remainingQuantity: 0.05,
+      }),
+    );
+    for (let i = 0; i < MAX_ORDER_QUEUE; i++) {
+      useLiveStore.getState().pushOrderUpdate(
+        mkOrder({ clientOrderId: `pf-${i}`, orderId: `pfo-${i}`, status: "open" }),
+      );
+    }
+    expect(useLiveStore.getState().consumeOrderFillFlag()).toBe(true);
+    expect(useLiveStore.getState().drainOrderUpdates()).toHaveLength(MAX_ORDER_QUEUE);
+  });
+
+  it("Wave 9D: sets orderUpdateSawFill when a queued partially_filled order is replaced by a canceled (filledQuantity: 0) update without overflow", () => {
+    useLiveStore.getState().drainOrderUpdates();
+    useLiveStore.getState().consumeOrderFillFlag();
+
+    useLiveStore.getState().pushOrderUpdate(
+      mkOrder({
+        clientOrderId: "partial-replaced",
+        orderId: "pr-1",
+        status: "partially_filled",
+        filledQuantity: 0.05,
+        remainingQuantity: 0.05,
+        updatedAt: 1000,
+      }),
+    );
+    expect(useLiveStore.getState().consumeOrderFillFlag()).toBe(false);
+
+    useLiveStore.getState().pushOrderUpdate(
+      mkOrder({
+        clientOrderId: "partial-replaced",
+        orderId: "pr-1",
+        status: "canceled",
+        filledQuantity: 0,
+        remainingQuantity: 0,
+        updatedAt: 1100,
+      }),
+    );
+
+    const drained = useLiveStore.getState().drainOrderUpdates();
+    expect(drained).toHaveLength(1);
+    expect(drained[0].status).toBe("canceled");
+    expect(useLiveStore.getState().consumeOrderFillFlag()).toBe(true);
+    expect(useLiveStore.getState().consumeOrderFillFlag()).toBe(false);
+  });
+
+  it("Slice 9: sets orderUpdateSawFill when failed/rejected orders with filledQuantity > 0 are evicted", () => {
+    for (const status of ["failed", "rejected"] as const) {
+      useLiveStore.getState().drainOrderUpdates();
+      useLiveStore.getState().consumeOrderFillFlag();
+
+      // Zero filledQuantity must NOT trigger sawFill on eviction.
+      useLiveStore.getState().pushOrderUpdate(
+        mkOrder({
+          clientOrderId: `${status}-empty`,
+          orderId: `${status}-e1`,
+          status,
+          filledQuantity: 0,
+          remainingQuantity: 0,
+        }),
+      );
+      for (let i = 0; i < MAX_ORDER_QUEUE; i++) {
+        useLiveStore.getState().pushOrderUpdate(
+          mkOrder({ clientOrderId: `${status}-nf-${i}`, orderId: `${status}-nfo-${i}`, status: "open" }),
+        );
+      }
+      expect(useLiveStore.getState().consumeOrderFillFlag()).toBe(false);
+      useLiveStore.getState().drainOrderUpdates();
+
+      // Positive filledQuantity MUST trigger sawFill on eviction.
+      useLiveStore.getState().pushOrderUpdate(
+        mkOrder({
+          clientOrderId: `${status}-partial`,
+          orderId: `${status}-p1`,
+          status,
+          filledQuantity: 0.02,
+          remainingQuantity: 0.08,
+        }),
+      );
+      for (let i = 0; i < MAX_ORDER_QUEUE; i++) {
+        useLiveStore.getState().pushOrderUpdate(
+          mkOrder({ clientOrderId: `${status}-pf-${i}`, orderId: `${status}-pfo-${i}`, status: "open" }),
+        );
+      }
+      expect(useLiveStore.getState().consumeOrderFillFlag()).toBe(true);
+      expect(useLiveStore.getState().drainOrderUpdates()).toHaveLength(MAX_ORDER_QUEUE);
+    }
   });
 });

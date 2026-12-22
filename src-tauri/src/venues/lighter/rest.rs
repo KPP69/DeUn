@@ -1,7 +1,7 @@
 //! Lighter / RH Lighter account REST sync, balance/position parsing, and
 //! fallback polling (private account WS and WS trading live in `account_ws.rs` / `order.rs`).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
@@ -11,17 +11,87 @@ use serde_json::Value;
 use super::{LighterAdapter, LighterNetwork, Snapshot};
 use crate::core::error::{VenueError, VenueResult};
 use crate::core::types::{LivePosition, Order, OrderInfo, OrderRequest, TradeInfo};
-use crate::core::util::f64_from;
+use crate::core::util::{f64_from, parse_finite_f64};
 use crate::venues::ExchangeAdapter;
 
 const POLL_INTERVAL: Duration = Duration::from_millis(1050);
 
-fn u64_from(v: &Value) -> Option<u64> {
+pub(super) fn u64_from(v: &Value) -> Option<u64> {
     match v {
         Value::Number(n) => n.as_u64(),
         Value::String(s) => s.parse().ok(),
         _ => None,
     }
+}
+
+/// Shared Lighter position-object parser used by REST `/api/v1/account` and
+/// private WS `account_all_positions` (both snapshot and incremental frames).
+///
+/// Returns `Err` when `position` is missing/non-finite, `Ok(None)` when flat (`0`),
+/// or `Ok(Some((pos, opt_upnl)))`. `cum_funding_usd` is always `None` because
+/// Lighter's `total_funding_paid_out` is a lifetime inverted-sign metric.
+pub(super) fn parse_lighter_position(
+    p: &Value,
+    symbol: String,
+) -> Result<Option<(LivePosition, Option<f64>)>, String> {
+    let Some(qty_raw) = parse_finite_f64(&p["position"]) else {
+        return Err(format!("Lighter 持仓数量格式异常：position={}", p["position"]));
+    };
+    if qty_raw == 0.0 {
+        return Ok(None);
+    }
+    let sign = p["sign"]
+        .as_i64()
+        .unwrap_or(if qty_raw >= 0.0 { 1 } else { -1 });
+    let qty = qty_raw.abs();
+    let entry = f64_from(&p["avg_entry_price"]);
+    let value = f64_from(&p["position_value"]);
+    let mark = if qty > 0.0 && value != 0.0 {
+        let m = value / qty;
+        if m.is_finite() { m } else { entry }
+    } else {
+        entry
+    };
+    let opt_upnl = parse_finite_f64(&p["unrealized_pnl"]);
+    let upnl = opt_upnl.unwrap_or(0.0);
+    let liq_px = crate::core::market::opt_f64(&p["liquidation_price"]).filter(|v| *v > 0.0);
+    let imf_bps =
+        crate::core::market::opt_f64(&p["initial_margin_fraction"]).filter(|v| *v > 0.0);
+    let margin_used = crate::core::market::opt_f64(&p["allocated_margin"])
+        .filter(|v| *v > 0.0)
+        .or_else(|| {
+            imf_bps
+                .map(|imf| (qty * mark) * imf / 10_000.0)
+                .filter(|v| v.is_finite() && *v > 0.0)
+        });
+    let is_isolated = p["margin_mode"].as_i64().map(|m| m == 1);
+    let leverage = crate::core::market::opt_f64(&p["leverage"])
+        .filter(|v| *v > 0.0)
+        .or_else(|| {
+            imf_bps
+                .map(|imf| 10_000.0 / imf)
+                .filter(|v| v.is_finite() && *v > 0.0)
+        });
+    Ok(Some((
+        LivePosition {
+            symbol,
+            side: if sign >= 0 {
+                "long".to_string()
+            } else {
+                "short".to_string()
+            },
+            qty,
+            entry_price: entry,
+            mark_price: mark,
+            unrealized_pnl: upnl,
+            liquidation_price: liq_px,
+            margin_used,
+            is_isolated,
+            leverage,
+            cum_funding_usd: None,
+        },
+        opt_upnl,
+    )))
 }
 
 /// Parse the market list from a `GET /api/v1/orderBooks` response, lenient
@@ -64,46 +134,34 @@ fn parse_order_books(v: &Value) -> Result<Vec<(String, u64)>, String> {
     Ok(out)
 }
 
-/// First `n` characters of a response body (char-boundary safe), for error
-/// messages that would otherwise hide the real payload.
-fn body_snippet(text: &str, n: usize) -> &str {
-    match text.char_indices().nth(n) {
-        Some((i, _)) => &text[..i],
-        None => text,
-    }
-}
+use crate::venues::common::{apply_flash0_stickiness, body_snippet};
 
 impl LighterAdapter {
-    pub(crate) fn account_tag(&self) -> String {
-        self.bus.account_tag_with_exchange(&self.account_id, &self.id)
-    }
-
-    pub(crate) fn log(&self, level: &str, message: String) {
-        self.bus.log(level, "账户", message);
-    }
-
     pub(crate) fn publish_live(&self, _source: &str) {
         let snap = self.snapshot.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        crate::venues::common::publish_ws_or_rest_live(
-            &self.live,
-            &self.bus,
-            &self.ws_state,
-            &self.rest_ok,
-            &self.last_error,
-            &self.last_rest_rtt,
-            &self.account_id,
-            &self.id,
-            snap.equity,
-            Some(snap.available),
-            snap.pnl,
-            self.network.currency().to_string(),
-            snap.positions,
-        );
+        self.base.publish_ws_or_rest_live(crate::venues::common::LiveSnapshotPayload {
+            equity_usd: snap.equity,
+            available_usd: Some(snap.available),
+            pnl_usd: snap.pnl,
+            currency: self.network.currency().to_string(),
+            positions: snap.positions,
+        });
     }
 
-    /// REST state changed: record it and republish.
+    pub(crate) fn patch_live_status(&self, source: Option<&'static str>) {
+        if !self.base.patch_live_status_in_place(source) {
+            self.publish_live(source.unwrap_or("rest"));
+        }
+    }
+
+    /// REST state changed: record it and republish (error path patches in-place
+    /// so fill-derived `live.positions` are never clobbered).
     fn set_rest(&self, ok: bool, rtt: Option<Duration>) {
         crate::venues::common::record_rest_state(&self.rest_ok, &self.last_rest_rtt, ok, rtt);
+        if !ok {
+            self.patch_live_status(None);
+            return;
+        }
         self.publish_live("rest");
     }
     pub(crate) fn symbol_for(&self, market_id: u64) -> String {
@@ -140,10 +198,11 @@ impl LighterAdapter {
             .await
             .map_err(|e| format!("Lighter 盘口请求失败：{e}"))?;
         if !resp.status().is_success() {
-            return Err(format!(
-                "lighter orderBooks returned HTTP {}",
-                resp.status()
-            ));
+            let status = resp.status();
+            if status.as_u16() == 429 || status.is_server_error() {
+                self.note_cool(status.as_u16() as i64);
+            }
+            return Err(format!("lighter orderBooks returned HTTP {status}"));
         }
         let text = resp
             .text()
@@ -175,7 +234,7 @@ impl LighterAdapter {
         Ok(())
     }
     /// One REST read of the public account endpoint.
-    async fn fetch_account(&self) -> Result<Snapshot, String> {
+    async fn fetch_account(&self) -> Result<(Snapshot, HashSet<String>), String> {
         let url = format!(
             "{}/api/v1/account?by=index&value={}",
             self.network.rest_base(),
@@ -185,7 +244,11 @@ impl LighterAdapter {
             .await
             .map_err(|e| format!("Lighter 账户请求失败：{e}"))?;
         if !resp.status().is_success() {
-            return Err(format!("lighter account returned HTTP {}", resp.status()));
+            let status = resp.status();
+            if status.as_u16() == 429 || status.is_server_error() {
+                self.note_cool(status.as_u16() as i64);
+            }
+            return Err(format!("lighter account returned HTTP {status}"));
         }
         let v: Value = resp
             .json()
@@ -194,13 +257,16 @@ impl LighterAdapter {
         let Some(acc) = v["accounts"].as_array().and_then(|a| a.first()) else {
             return Err(format!("Lighter 账户 {} 不存在", self.account_index));
         };
-        let (equity, available, pnl, positions) = self.parse_account(acc);
-        Ok(Snapshot {
-            equity,
-            available,
-            pnl,
-            positions,
-        })
+        let (equity, available, pnl, positions, unknown_upnl_symbols) = self.parse_account(acc)?;
+        Ok((
+            Snapshot {
+                equity,
+                available,
+                pnl,
+                positions,
+            },
+            unknown_upnl_symbols,
+        ))
     }
     /// Parse one `/api/v1/account` account object (pure except
     /// for the market-id -> symbol lookup): equity, available, PnL
@@ -211,63 +277,168 @@ impl LighterAdapter {
     /// untrustworthy and PnL is `None`; no positions at all is a
     /// real zero (`Some(0.0)`). A future account-level field, if
     /// one ever appears, is ignored on purpose.
-    fn parse_account(&self, acc: &Value) -> (f64, f64, Option<f64>, Vec<LivePosition>) {
-        let equity = f64_from(&acc["total_asset_value"]);
-        let available = f64_from(&acc["available_balance"]);
+    #[allow(clippy::type_complexity)]
+    fn parse_account(
+        &self,
+        acc: &Value,
+    ) -> Result<(f64, f64, Option<f64>, Vec<LivePosition>, HashSet<String>), String> {
+        let equity = parse_finite_f64(&acc["total_asset_value"]).ok_or_else(|| {
+            format!(
+                "Lighter 账户权益格式异常：total_asset_value={}",
+                acc["total_asset_value"]
+            )
+        })?;
+        let available = parse_finite_f64(&acc["available_balance"]).ok_or_else(|| {
+            format!(
+                "Lighter 账户可用余额格式异常：available_balance={}",
+                acc["available_balance"]
+            )
+        })?;
         let mut positions = Vec::new();
+        let mut unknown_upnl_symbols = HashSet::new();
         let mut pnl_sum = 0.0;
         let mut pnl_known = true;
-        if let Some(list) = acc["positions"].as_array() {
-            for p in list {
-                let qty_raw = f64_from(&p["position"]);
-                if qty_raw == 0.0 {
-                    continue;
-                }
-                let symbol = p["symbol"]
-                    .as_str()
-                    .map(|s| s.to_string())
-                    .or_else(|| u64_from(&p["market_id"]).map(|id| self.symbol_for(id)))
-                    .unwrap_or_default();
-                let sign = p["sign"]
-                    .as_i64()
-                    .unwrap_or(if qty_raw >= 0.0 { 1 } else { -1 });
-                let qty = qty_raw.abs();
-                let entry = f64_from(&p["avg_entry_price"]);
-                let value = f64_from(&p["position_value"]);
-                let mark = if qty > 0.0 && value != 0.0 {
-                    value / qty
-                } else {
-                    entry
-                };
-                let upnl = f64_from(&p["unrealized_pnl"]);
-                if p["unrealized_pnl"].is_number()
-                    || p["unrealized_pnl"]
-                        .as_str()
-                        .is_some_and(|s| s.trim().parse::<f64>().is_ok())
-                {
-                    pnl_sum += upnl;
-                } else {
+        let list = acc["positions"]
+            .as_array()
+            .ok_or_else(|| "Lighter 账户数据缺少 positions 数组".to_string())?;
+        for p in list {
+            let symbol = p["symbol"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_string())
+                .or_else(|| u64_from(&p["market_id"]).map(|id| self.symbol_for(id)))
+                .unwrap_or_default();
+            let Some((pos, opt_upnl)) = parse_lighter_position(p, symbol)? else {
+                continue;
+            };
+            match opt_upnl {
+                Some(v) => pnl_sum += v,
+                None => {
                     pnl_known = false;
+                    unknown_upnl_symbols.insert(pos.symbol.clone());
                 }
-                positions.push(LivePosition {
-                    symbol,
-                    side: if sign >= 0 {
-                        "long".to_string()
-                    } else {
-                        "short".to_string()
-                    },
-                    qty,
-                    entry_price: entry,
-                    mark_price: mark,
-                    unrealized_pnl: upnl,
-                });
             }
+            positions.push(pos);
         }
-        (equity, available, pnl_known.then_some(pnl_sum), positions)
+        Ok((
+            equity,
+            available,
+            pnl_known.then_some(pnl_sum),
+            positions,
+            unknown_upnl_symbols,
+        ))
     }
 
     pub(crate) async fn poll_account_force(&self) {
         self.poll_account_inner(true).await;
+    }
+
+    fn apply_polled_snapshot(
+        &self,
+        mut snap: Snapshot,
+        unknown_upnl_symbols: HashSet<String>,
+        force: bool,
+        started: Instant,
+    ) -> bool {
+        if !force && self.reconcile.in_grace(&self.account_id) {
+            return false;
+        }
+        let rtt = started.elapsed();
+        let (ws_healthy, degraded) = {
+            let st = self.ws_state.lock().unwrap_or_else(|e| e.into_inner());
+            (st.is_healthy(), st.degraded)
+        };
+        let (live, held_sticky) = {
+            let mut map = crate::core::util::write_recover(&self.live);
+            if !self.running.load(Ordering::Acquire) {
+                return false;
+            }
+            if !self.reconcile.accept_snapshot(&self.account_id, started) {
+                drop(map);
+                crate::venues::common::record_rest_state(
+                    &self.rest_ok,
+                    &self.last_rest_rtt,
+                    true,
+                    Some(rtt),
+                );
+                return false;
+            }
+            let (prev_positions, prev_pnl) = {
+                let prev = self.snapshot.lock().unwrap_or_else(|e| e.into_inner());
+                (prev.positions.clone(), prev.pnl)
+            };
+            // C5: if shared `self.live` is already flat (local `apply_fill` or private WS
+            // cleared positions on intentional close), skip flash-0 stickiness.
+            let live_is_empty = map
+                .get(&self.account_id)
+                .map(|l| l.positions.is_empty())
+                .unwrap_or(false);
+            let held_sticky = {
+                let mut streak = self
+                    .empty_pos_streak
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                apply_flash0_stickiness(
+                    &prev_positions,
+                    &mut snap.positions,
+                    &mut streak,
+                    live_is_empty,
+                    force,
+                )
+            };
+            if held_sticky {
+                snap.pnl = prev_pnl;
+            }
+            let live = crate::core::types::AccountLive {
+                account_id: self.account_id.clone(),
+                adapter_id: self.id.clone(),
+                wallet_key: None,
+                status: crate::core::util::live_status(true, false).to_string(),
+                latency_ms: Some(rtt.as_millis() as u64),
+                equity_usd: snap.equity,
+                available_usd: Some(snap.available),
+                pnl_usd: snap.pnl,
+                currency: self.network.currency().to_string(),
+                positions: snap.positions.clone(),
+                source: if ws_healthy { "ws" } else { "rest" }.to_string(),
+                degraded,
+                error: None,
+                ts: crate::core::util::now_ms(),
+            };
+            map.insert(self.account_id.clone(), live.clone());
+            // P2: update `snapshot` under `self.live.write()` (strict acyclic lock
+            // order `live -> {reconcile, empty_pos_streak, snapshot}`) so a newer WS
+            // snapshot can never be overwritten post-lock by stale REST state.
+            *self.snapshot.lock().unwrap_or_else(|e| e.into_inner()) = snap;
+            if !held_sticky {
+                super::account_ws::set_ws_unknown_upnl_symbols(
+                    &self.account_id,
+                    unknown_upnl_symbols,
+                );
+            }
+            // Acyclic lock order `live -> last_error` (matches `on_positions_frame` / `on_user_stats_frame`).
+            *self.last_error.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            (live, held_sticky)
+        };
+        crate::venues::common::record_rest_state(
+            &self.rest_ok,
+            &self.last_rest_rtt,
+            true,
+            Some(rtt),
+        );
+        self.orders.note_snapshot(&self.account_id, started);
+        self.bus.publish(crate::bus::AppEvent::AccountLive(live));
+        if held_sticky && tokio::runtime::Handle::try_current().is_ok() {
+            let wake = std::sync::Arc::clone(&self.wake);
+            let running = std::sync::Arc::clone(&self.running);
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                if running.load(Ordering::Acquire) {
+                    wake.notify_one();
+                }
+            });
+        }
+        true
     }
 
     async fn poll_account_inner(&self, force: bool) {
@@ -277,40 +448,31 @@ impl LighterAdapter {
         if self.check_cool().is_err() {
             return;
         }
+        let backoff_key = format!("{}:{}", self.id, self.account_id);
+        if !force && !crate::venues::common::rest_poll_backoff_allows(&backoff_key) {
+            return;
+        }
         *self.last_poll.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
         let started = Instant::now();
-        match self.fetch_account().await {
-            Ok(mut snap) => {
-                // C5: if shared `self.live` is already flat (local `apply_fill` or private WS
-                // cleared positions on intentional close), skip flash-0 stickiness.
-                let live_is_empty = self
-                    .live
-                    .read()
-                    .ok()
-                    .and_then(|m| m.get(&self.account_id).map(|l| l.positions.is_empty()))
-                    .unwrap_or(false);
-                {
-                    let mut cur = self.snapshot.lock().unwrap_or_else(|e| e.into_inner());
-                    let mut streak = self.empty_pos_streak.lock().unwrap_or_else(|e| e.into_inner());
-                    if !snap.positions.is_empty() || live_is_empty {
-                        *streak = 0;
-                    } else if !cur.positions.is_empty() {
-                        *streak = streak.saturating_add(1);
-                        if *streak < 2 {
-                            snap.positions = cur.positions.clone();
-                        }
-                    } else {
-                        *streak = 0;
-                    }
-                    *cur = snap;
-                }
-                *self.last_error.lock().unwrap_or_else(|e| e.into_inner()) = None;
-                self.orders.note_snapshot(&self.account_id, started);
-                self.set_rest(true, Some(started.elapsed()));
+        let res = self.fetch_account().await;
+        if !self.running.load(Ordering::Acquire) {
+            return;
+        }
+        match res {
+            Ok((snap, unknown_upnl_symbols)) => {
+                crate::venues::common::rest_poll_record_ok(&backoff_key);
+                self.apply_polled_snapshot(snap, unknown_upnl_symbols, force, started);
             }
             Err(e) => {
                 *self.last_error.lock().unwrap_or_else(|e| e.into_inner()) = Some(e.clone());
-                self.log("error", format!("[REST] {} 账户轮询失败：{e}", self.account_tag()));
+                if let Some(suffix) =
+                    crate::venues::common::rest_poll_record_err(&backoff_key, &e)
+                {
+                    self.log(
+                        "error",
+                        format!("[REST] {} 账户轮询失败：{e}{suffix}", self.account_tag()),
+                    );
+                }
                 self.set_rest(false, None);
             }
         }
@@ -328,13 +490,7 @@ impl LighterAdapter {
             }
         }
         crate::reconcile::run_account_reconcile_loop(
-            &self.account_id,
-            POLL_INTERVAL,
-            &self.running,
-            &self.wake,
-            &self.stop,
-            &self.last_poll,
-            &self.reconcile,
+            crate::reconcile::AccountReconcileLoop::from_base(&self.base, POLL_INTERVAL),
             || self.ws_healthy(),
             |force| async move {
                 if !self.has_market_mapping() {
@@ -371,18 +527,71 @@ impl LighterAdapter {
     fn note_cool(&self, code: i64) {
         self.cool_down.note(Some(code), super::order::COOL_DOWN_SECS);
     }
-    /// The `{code, message}` envelope: a non-200 code is a
-    /// rejection (e.g. 20001: auth missing).
+    /// Classify a Lighter `{code, message}` error envelope.
+    /// `418 | 429 | 23000` (or rate-limit message) maps to `RateLimited` + cool-down;
+    /// `500..=599` on write paths maps to `UnknownOutcome` + cool-down (never `Rejected`
+    /// with `pre_send() == true`).
+    fn classify_envelope_err(&self, code: Option<i64>, msg: String, is_write: bool) -> VenueError {
+        let lower = msg.to_ascii_lowercase();
+        let is_rate_limited = matches!(code, Some(418 | 429 | 23000))
+            || lower.contains("too many requests")
+            || lower.contains("rate limit");
+        if is_rate_limited {
+            self.note_cool(code.unwrap_or(429));
+            return VenueError::RateLimited { code, msg };
+        }
+        if let Some(c @ 500..=599) = code {
+            self.note_cool(c);
+            if is_write {
+                return VenueError::UnknownOutcome(format!(
+                    "Lighter 接口返回服务端错误（code {c}：{msg}），订单状态未知"
+                ));
+            }
+            return VenueError::transport(format!("Lighter 接口返回服务端错误（code {c}：{msg}）"));
+        }
+        VenueError::Rejected { code, msg }
+    }
+
+    /// The `{code, message}` envelope (pure static classifier for read/tests).
+    #[cfg(test)]
     fn ensure_code_ok(v: &Value) -> VenueResult<()> {
         match v.get("code").and_then(|c| c.as_i64()) {
             Some(200) | None => Ok(()),
-            Some(code) => Err(VenueError::Rejected {
-                code: Some(code),
-                msg: v["message"]
+            Some(code) => {
+                let msg = v["message"]
                     .as_str()
                     .unwrap_or("Lighter 接口返回错误")
-                    .to_string(),
-            }),
+                    .to_string();
+                let lower = msg.to_ascii_lowercase();
+                if matches!(code, 418 | 429 | 23000)
+                    || lower.contains("too many requests")
+                    || lower.contains("rate limit")
+                {
+                    Err(VenueError::RateLimited {
+                        code: Some(code),
+                        msg,
+                    })
+                } else {
+                    Err(VenueError::Rejected {
+                        code: Some(code),
+                        msg,
+                    })
+                }
+            }
+        }
+    }
+
+    /// The `{code, message}` envelope with cool-down & write-path 5xx `UnknownOutcome`.
+    fn check_code_ok(&self, v: &Value, is_write: bool) -> VenueResult<()> {
+        match v.get("code").and_then(|c| c.as_i64()) {
+            Some(200) | None => Ok(()),
+            Some(code) => {
+                let msg = v["message"]
+                    .as_str()
+                    .unwrap_or("Lighter 接口返回错误")
+                    .to_string();
+                Err(self.classify_envelope_err(Some(code), msg, is_write))
+            }
         }
     }
     /// Parse a response body as JSON, enforcing the
@@ -395,7 +604,7 @@ impl LighterAdapter {
             .await
             .map_err(|e| crate::net::http_error(&e))
             .map_err(VenueError::transport)?;
-        if status.as_u16() == 429 || status.is_server_error() {
+        if matches!(status.as_u16(), 418 | 429) || status.is_server_error() {
             self.note_cool(status.as_u16() as i64);
         }
         if !status.is_success() {
@@ -403,7 +612,7 @@ impl LighterAdapter {
         }
         let v: Value = serde_json::from_str(&text)
             .map_err(|e| VenueError::transport(format!("Lighter 响应不是有效 JSON（{e}）")))?;
-        Self::ensure_code_ok(&v)?;
+        self.check_code_ok(&v, false)?;
         Ok(v)
     }
     /// One authenticated GET (order reads): the Authorization header
@@ -462,9 +671,9 @@ impl LighterAdapter {
                             .as_str()
                             .unwrap_or(&err.to_string())
                             .to_string();
-                        return Err(VenueError::Rejected { code, msg });
+                        return Err(self.classify_envelope_err(code, msg, true));
                     }
-                    Self::ensure_code_ok(&v)?;
+                    self.check_code_ok(&v, true)?;
                     if let Some(hash) = v.get("tx_hash").and_then(|h| h.as_str()) {
                         return Ok(hash.to_string());
                     }
@@ -509,8 +718,8 @@ impl LighterAdapter {
                 crate::net::http_error(&e)
             ))
         })?;
-        if status.as_u16() == 429 {
-            self.note_cool(429);
+        if matches!(status.as_u16(), 418 | 429) {
+            self.note_cool(status.as_u16() as i64);
             return Err(super::order::map_order_error(status, &text));
         }
         if status.is_server_error() {
@@ -527,7 +736,7 @@ impl LighterAdapter {
                 "Lighter sendTx 响应不是有效 JSON（{e}），订单状态未知"
             ))
         })?;
-        Self::ensure_code_ok(&v)?;
+        self.check_code_ok(&v, true)?;
         v.get("tx_hash")
             .and_then(|h| h.as_str())
             .map(|h| h.to_string())
@@ -552,11 +761,44 @@ impl ExchangeAdapter for LighterAdapter {
 
     async fn connect(&self) -> VenueResult<()> {
         self.running.store(true, Ordering::SeqCst);
+        let rest_base = self.network.rest_base();
+        let precision_cache = std::sync::Arc::clone(&self.precision);
+        let http_prec = self.http();
+        tokio::spawn(async move {
+            let url = format!("{rest_base}/api/v1/orderBookDetails");
+            if let Ok(v) = crate::core::market::get_json(&http_prec, &url).await {
+                let rows = super::order::parse_all_precisions(&v);
+                if !rows.is_empty() {
+                    let mut cache = precision_cache.lock().unwrap_or_else(|e| e.into_inner());
+                    for (sym, row) in rows {
+                        cache.insert(sym, std::sync::Arc::new(row));
+                    }
+                }
+            }
+        });
+        let nonce_key = self.nonce_key();
+        if !super::order::has_cached_nonce(nonce_key) {
+            let account_index = self.account_index;
+            let api_key_index = self.api_key_index;
+            let http_nonce = self.http();
+            tokio::spawn(async move {
+                let url = format!(
+                    "{rest_base}/api/v1/nextNonce?account_index={account_index}&api_key_index={api_key_index}"
+                );
+                if let Ok(v) = crate::core::market::get_json(&http_nonce, &url).await {
+                    if let Some(fetched) = v.get("nonce").and_then(|n| n.as_i64()) {
+                        super::order::prewarm_nonce_if_absent(nonce_key, fetched);
+                    }
+                }
+            });
+        }
         Ok(())
     }
 
     async fn disconnect(&self) -> VenueResult<()> {
+        crate::venues::common::rest_poll_clear(&format!("{}:{}", self.id, self.account_id));
         self.running.store(false, Ordering::SeqCst);
+        super::account_ws::clear_ws_account_state(&self.account_id);
         self.wake.notify_waiters();
         self.stop.notify_waiters();
         Ok(())
@@ -591,6 +833,15 @@ impl ExchangeAdapter for LighterAdapter {
         self.query_fills_lighter(cloid).await
     }
 
+    async fn query_funding_payments(
+        &self,
+        _account_id: &str,
+        symbol: &str,
+        since_ms: i64,
+    ) -> VenueResult<Vec<crate::core::types::FundingPayment>> {
+        self.query_funding_payments_lighter(symbol, since_ms).await
+    }
+
     async fn set_leverage(&self, symbol: &str, leverage: u32) -> VenueResult<()> {
         self.set_leverage_lighter(symbol, leverage).await
     }
@@ -621,11 +872,20 @@ impl ExchangeAdapter for LighterAdapter {
         self.wake.notify_one();
     }
 
+    fn trigger_ws_reconnect(&self) {
+        let notify = self
+            .ws_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .reconnect_notify();
+        notify.notify_one();
+    }
+
     async fn fetch_positions_rest(&self) -> Result<Option<Vec<crate::core::types::LivePosition>>, String> {
         if !self.has_market_mapping() {
             let _ = self.fetch_markets().await;
         }
-        self.fetch_account().await.map(|s| Some(s.positions))
+        self.fetch_account().await.map(|(s, _)| Some(s.positions))
     }
 }
 
@@ -693,7 +953,7 @@ mod tests {
 
     fn test_adapter() -> LighterAdapter {
         LighterAdapter::new(
-            "lighter",
+            crate::venues::common::VenueBase::new("lighter", "acc-1".to_string(), EventBus::new(16), Arc::new(RwLock::new(HashMap::new())), Arc::new(crate::store::orders::OrderStore::new()), Arc::new(ReconcileState::new())),
             LighterNetwork::Mainnet,
             0,
             4,
@@ -706,11 +966,6 @@ mod tests {
                 )
                 .unwrap(),
             ),
-            "acc-1".to_string(),
-            EventBus::new(16),
-            Arc::new(RwLock::new(HashMap::new())),
-            Arc::new(crate::store::orders::OrderStore::new()),
-            Arc::new(ReconcileState::new()),
         )
     }
 
@@ -755,12 +1010,14 @@ mod tests {
                  "unrealized_pnl": -200.5}
             ]
         });
-        let (equity, available, pnl, positions) = test_adapter().parse_account(&acc);
+        let (equity, available, pnl, positions, unknown) =
+            test_adapter().parse_account(&acc).expect("parse");
         assert_eq!(equity, 1000.0);
         assert_eq!(available, 800.0);
         assert_eq!(pnl, Some(299.5));
         assert_eq!(positions.len(), 2);
         assert_eq!(positions[0].unrealized_pnl, 500.0);
+        assert!(unknown.is_empty());
     }
 
     #[test]
@@ -776,9 +1033,37 @@ mod tests {
                  "avg_entry_price": "3000", "position_value": "6000"}
             ]
         });
-        let (_, _, pnl, positions) = test_adapter().parse_account(&acc);
+        let (_, _, pnl, positions, unknown) = test_adapter().parse_account(&acc).expect("parse");
         assert_eq!(pnl, None);
         assert_eq!(positions.len(), 2);
+        assert!(unknown.contains("ETH"));
+        assert!(!unknown.contains("BTC"));
+    }
+
+    #[test]
+    fn parse_account_pnl_is_none_for_non_finite_unrealized_pnl() {
+        for bad_upnl in [
+            serde_json::json!("NaN"),
+            serde_json::json!("inf"),
+            serde_json::json!("-Infinity"),
+            serde_json::json!("Infinity"),
+        ] {
+            let acc = serde_json::json!({
+                "total_asset_value": 1000.0,
+                "available_balance": 800.0,
+                "positions": [
+                    {"symbol": "BTC", "position": "0.1", "sign": 1,
+                     "avg_entry_price": "90000", "position_value": "9500",
+                     "unrealized_pnl": bad_upnl}
+                ]
+            });
+            let (_, _, pnl, positions, unknown) =
+                test_adapter().parse_account(&acc).expect("parse");
+            assert_eq!(pnl, None, "non-finite unrealized_pnl must yield pnl=None");
+            assert_eq!(positions.len(), 1);
+            assert_eq!(positions[0].unrealized_pnl, 0.0);
+            assert!(unknown.contains("BTC"));
+        }
     }
 
     #[test]
@@ -788,8 +1073,469 @@ mod tests {
             "available_balance": 500.0,
             "positions": []
         });
-        let (_, _, pnl, positions) = test_adapter().parse_account(&acc);
+        let (_, _, pnl, positions, unknown) = test_adapter().parse_account(&acc).expect("parse");
         assert_eq!(pnl, Some(0.0));
         assert!(positions.is_empty());
+        assert!(unknown.is_empty());
+    }
+
+    #[test]
+    fn parse_account_rejects_non_finite_or_malformed_position_size() {
+        for bad_pos in [
+            serde_json::json!("NaN"),
+            serde_json::json!("Infinity"),
+            serde_json::json!("1,000"),
+            serde_json::Value::Null,
+        ] {
+            let acc = serde_json::json!({
+                "total_asset_value": 1000.0,
+                "available_balance": 800.0,
+                "positions": [
+                    {"symbol": "BTC", "position": bad_pos, "sign": 1}
+                ]
+            });
+            assert!(
+                test_adapter().parse_account(&acc).is_err(),
+                "bad position size must return Err instead of silently dropping position"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_account_rejects_null_or_non_finite_balances() {
+        for bad in [
+            serde_json::Value::Null,
+            serde_json::json!("NaN"),
+            serde_json::json!("Infinity"),
+            serde_json::json!("bad"),
+        ] {
+            let bad_eq = serde_json::json!({
+                "total_asset_value": bad.clone(),
+                "available_balance": 800.0,
+                "positions": []
+            });
+            assert!(
+                test_adapter().parse_account(&bad_eq).is_err(),
+                "bad total_asset_value must return Err: {bad}"
+            );
+            let bad_avail = serde_json::json!({
+                "total_asset_value": 1000.0,
+                "available_balance": bad.clone(),
+                "positions": []
+            });
+            assert!(
+                test_adapter().parse_account(&bad_avail).is_err(),
+                "bad available_balance must return Err: {bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn flash0_stickiness_preserves_prev_positions_and_prev_pnl() {
+        for prev_pnl in [Some(120.5), None] {
+            let adapter = test_adapter();
+            adapter.running.store(true, Ordering::SeqCst);
+            let prev_pos = vec![LivePosition {
+                symbol: "BTC".into(),
+                side: "long".into(),
+                qty: 0.25,
+                entry_price: 90000.0,
+                mark_price: 90482.0,
+                unrealized_pnl: prev_pnl.unwrap_or(0.0),
+                liquidation_price: None,
+                margin_used: Some(900.0),
+                is_isolated: Some(false),
+                leverage: Some(10.0),
+                cum_funding_usd: None,
+            }];
+            *adapter.snapshot.lock().unwrap() = Snapshot {
+                equity: 10120.5,
+                available: 9220.5,
+                pnl: prev_pnl,
+                positions: prev_pos.clone(),
+            };
+            adapter.live.write().unwrap().insert(
+                "acc-1".to_string(),
+                crate::core::types::AccountLive {
+                    account_id: "acc-1".to_string(),
+                    adapter_id: "lighter".to_string(),
+                    wallet_key: None,
+                    status: "connected".to_string(),
+                    latency_ms: None,
+                    equity_usd: 10120.5,
+                    available_usd: Some(9220.5),
+                    pnl_usd: prev_pnl,
+                    currency: "USDC".to_string(),
+                    positions: prev_pos.clone(),
+                    source: "rest".to_string(),
+                    degraded: false,
+                    error: None,
+                    ts: crate::core::util::now_ms(),
+                },
+            );
+            let flash0 = Snapshot {
+                equity: 10000.0,
+                available: 10000.0,
+                pnl: Some(0.0),
+                positions: vec![],
+            };
+            assert!(adapter.apply_polled_snapshot(
+                flash0,
+                HashSet::new(),
+                false,
+                Instant::now()
+            ));
+            let snap = adapter.snapshot.lock().unwrap().clone();
+            assert_eq!(snap.positions.len(), 1);
+            assert_eq!(snap.positions[0].symbol, "BTC");
+            assert_eq!(snap.pnl, prev_pnl);
+            let map = adapter.live.read().unwrap();
+            let entry = map.get("acc-1").unwrap();
+            assert_eq!(entry.positions.len(), 1);
+            assert_eq!(entry.pnl_usd, prev_pnl);
+        }
+    }
+
+    #[test]
+    fn flash0_stickiness_bypassed_on_force_and_requires_two_when_unforced() {
+        let cur = vec![LivePosition {
+            symbol: "BTC".into(),
+            side: "long".into(),
+            qty: 0.1,
+            entry_price: 90000.0,
+            mark_price: 90100.0,
+            unrealized_pnl: 10.0,
+            liquidation_price: None,
+            margin_used: Some(900.0),
+            is_isolated: Some(false),
+            leverage: Some(10.0),
+            cum_funding_usd: None,
+        }];
+        let mut streak = 0u8;
+        let mut s1 = Vec::new();
+        apply_flash0_stickiness(&cur, &mut s1, &mut streak, false, false);
+        assert_eq!(s1.len(), 1);
+        assert_eq!(streak, 1);
+
+        // Forced poll resets streak and accepts empty snapshot immediately.
+        let mut s_force = Vec::new();
+        apply_flash0_stickiness(&cur, &mut s_force, &mut streak, false, true);
+        assert!(s_force.is_empty());
+        assert_eq!(streak, 0);
+    }
+
+    #[test]
+    fn rejected_snapshot_preserves_fill_derived_live_positions() {
+        let adapter = test_adapter();
+        let fill_pos = LivePosition {
+            symbol: "BTC".into(),
+            side: "long".into(),
+            qty: 0.4,
+            entry_price: 90000.0,
+            mark_price: 90500.0,
+            unrealized_pnl: 200.0,
+            liquidation_price: None,
+            margin_used: None,
+            is_isolated: Some(false),
+            leverage: Some(10.0),
+            cum_funding_usd: None,
+        };
+        adapter.live.write().unwrap().insert(
+            "acc-1".to_string(),
+            crate::core::types::AccountLive {
+                account_id: "acc-1".to_string(),
+                adapter_id: "lighter".to_string(),
+                wallet_key: None,
+                status: "connected".to_string(),
+                latency_ms: None,
+                equity_usd: 10000.0,
+                available_usd: Some(8000.0),
+                pnl_usd: Some(200.0),
+                currency: "USDC".to_string(),
+                positions: vec![fill_pos],
+                source: "ws".to_string(),
+                degraded: false,
+                error: None,
+                ts: crate::core::util::now_ms(),
+            },
+        );
+        let older = Instant::now();
+        let newer = older + Duration::from_millis(50);
+        adapter.reconcile.note_ws_position_snapshot("acc-1", newer);
+
+        let stale_snap = Snapshot {
+            equity: 9800.0,
+            available: 9800.0,
+            pnl: Some(0.0),
+            positions: vec![],
+        };
+        adapter.running.store(true, Ordering::SeqCst);
+        assert!(!adapter.apply_polled_snapshot(stale_snap, HashSet::new(), false, older));
+        assert!(adapter.rest_ok.load(Ordering::SeqCst));
+        assert!(adapter.last_rest_rtt.lock().unwrap().is_some());
+        let map = adapter.live.read().unwrap();
+        let entry = map.get("acc-1").unwrap();
+        assert_eq!(entry.positions.len(), 1);
+        assert_eq!(entry.positions[0].symbol, "BTC");
+        assert!((entry.positions[0].qty - 0.4).abs() < 1e-12);
+    }
+
+    #[test]
+    fn rest_unknown_upnl_syncs_and_prevents_ws_incremental_pnl_forgery() {
+        let mut adapter = test_adapter();
+        adapter.base.account_id = "acc-rest-unknown-upnl".to_string();
+        adapter.running.store(true, Ordering::SeqCst);
+
+        // REST snapshot where BTC is missing unrealized_pnl and ETH has a valid one.
+        let acc = serde_json::json!({
+            "total_asset_value": 10000.0,
+            "available_balance": 8000.0,
+            "positions": [
+                {"symbol": "BTC", "position": "0.1", "sign": 1,
+                 "avg_entry_price": "90000", "position_value": "9500"},
+                {"symbol": "ETH", "position": "2", "sign": 1,
+                 "avg_entry_price": "3000", "position_value": "6020",
+                 "unrealized_pnl": "20"}
+            ]
+        });
+        let (equity, available, pnl, positions, unknown) =
+            adapter.parse_account(&acc).expect("parse");
+        assert_eq!(pnl, None);
+        assert!(unknown.contains("BTC"));
+        assert!(!unknown.contains("ETH"));
+
+        let t0 = Instant::now();
+        assert!(adapter.apply_polled_snapshot(
+            Snapshot {
+                equity,
+                available,
+                pnl,
+                positions,
+            },
+            unknown,
+            false,
+            t0,
+        ));
+        assert_eq!(
+            adapter.live.read().unwrap().get(&adapter.account_id).unwrap().pnl_usd,
+            None
+        );
+
+        // Subsequent incremental WS update touches only ETH with valid unrealized_pnl.
+        // Because BTC is still in UNKNOWN_UPNL_BY_ACCOUNT, total pnl_usd must remain None.
+        let t1 = t0 + Duration::from_millis(50);
+        adapter.on_positions_frame(
+            &serde_json::json!({
+                "positions": {
+                    "1": {
+                        "symbol": "ETH",
+                        "position": "2",
+                        "sign": 1,
+                        "avg_entry_price": "3000",
+                        "position_value": "6050",
+                        "unrealized_pnl": "50"
+                    }
+                }
+            }),
+            t1,
+            false,
+        );
+        let live_after_ws = adapter
+            .live
+            .read()
+            .unwrap()
+            .get(&adapter.account_id)
+            .unwrap()
+            .clone();
+        assert_eq!(
+            live_after_ws.pnl_usd, None,
+            "incremental WS update for ETH must not forge Some(pnl) while BTC upnl is unknown"
+        );
+        assert_eq!(adapter.snapshot.lock().unwrap().pnl, None);
+
+        // Flash-0 stickiness must preserve UNKNOWN_UPNL_BY_ACCOUNT instead of wiping it.
+        let t2 = t1 + Duration::from_millis(50);
+        assert!(adapter.apply_polled_snapshot(
+            Snapshot {
+                equity: 10000.0,
+                available: 10000.0,
+                pnl: Some(0.0),
+                positions: vec![],
+            },
+            HashSet::new(),
+            false,
+            t2,
+        ));
+        assert_eq!(adapter.snapshot.lock().unwrap().pnl, None);
+
+        let t3 = t2 + Duration::from_millis(50);
+        adapter.on_positions_frame(
+            &serde_json::json!({
+                "positions": {
+                    "1": {
+                        "symbol": "ETH",
+                        "position": "2",
+                        "sign": 1,
+                        "avg_entry_price": "3000",
+                        "position_value": "6060",
+                        "unrealized_pnl": "60"
+                    }
+                }
+            }),
+            t3,
+            false,
+        );
+        assert_eq!(
+            adapter.live.read().unwrap().get(&adapter.account_id).unwrap().pnl_usd,
+            None,
+            "flash-0 sticky hold must preserve unknown_upnl_symbols"
+        );
+
+        // A real REST snapshot with all finite unrealized_pnl clears UNKNOWN_UPNL_BY_ACCOUNT.
+        let t4 = t3 + Duration::from_millis(50);
+        assert!(adapter.apply_polled_snapshot(
+            Snapshot {
+                equity: 10100.0,
+                available: 8100.0,
+                pnl: Some(110.0),
+                positions: vec![
+                    LivePosition {
+                        symbol: "BTC".into(),
+                        side: "long".into(),
+                        qty: 0.1,
+                        entry_price: 90000.0,
+                        mark_price: 90500.0,
+                        unrealized_pnl: 50.0,
+                        liquidation_price: None,
+                        margin_used: None,
+                        is_isolated: Some(false),
+                        leverage: Some(10.0),
+                        cum_funding_usd: None,
+                    },
+                    LivePosition {
+                        symbol: "ETH".into(),
+                        side: "long".into(),
+                        qty: 2.0,
+                        entry_price: 3000.0,
+                        mark_price: 3030.0,
+                        unrealized_pnl: 60.0,
+                        liquidation_price: None,
+                        margin_used: None,
+                        is_isolated: Some(false),
+                        leverage: Some(10.0),
+                        cum_funding_usd: None,
+                    },
+                ],
+            },
+            HashSet::new(),
+            true,
+            t4,
+        ));
+        let t5 = t4 + Duration::from_millis(50);
+        adapter.on_positions_frame(
+            &serde_json::json!({
+                "positions": {
+                    "1": {
+                        "symbol": "ETH",
+                        "position": "2",
+                        "sign": 1,
+                        "avg_entry_price": "3000",
+                        "position_value": "6070",
+                        "unrealized_pnl": "70"
+                    }
+                }
+            }),
+            t5,
+            false,
+        );
+        assert_eq!(
+            adapter.live.read().unwrap().get(&adapter.account_id).unwrap().pnl_usd,
+            Some(120.0),
+            "after REST verifies all upnl values, incremental WS may compute Some(pnl)"
+        );
+
+        super::super::account_ws::clear_ws_account_state(&adapter.account_id);
+    }
+
+    #[test]
+    fn set_rest_error_and_ws_degraded_preserve_fill_derived_live_positions() {
+        use crate::venues::common::AccountWsLifecycle as _;
+        let adapter = test_adapter();
+        adapter.running.store(true, Ordering::SeqCst);
+        {
+            let mut st = adapter.ws_state.lock().unwrap();
+            st.on_connect(Instant::now());
+            st.degraded = false;
+        }
+        adapter.live.write().unwrap().insert(
+            "acc-1".to_string(),
+            crate::core::types::AccountLive {
+                latency_ms: Some(12),
+                available_usd: Some(8000.0),
+                pnl_usd: Some(50.0),
+                source: "ws".to_string(),
+                ts: crate::core::util::now_ms(),
+                ..crate::venues::common::test_support::test_live(
+                    "acc-1",
+                    "lighter",
+                    "USDC",
+                    10000.0,
+                    vec![LivePosition {
+                        is_isolated: Some(false),
+                        leverage: Some(10.0),
+                        ..crate::venues::common::test_support::test_pos(
+                            "BTC", "long", 0.4, 90000.0, 90125.0,
+                        )
+                    }],
+                )
+            },
+        );
+        *adapter.last_error.lock().unwrap() = Some("http 503".to_string());
+        adapter.set_rest(false, None);
+        {
+            let map = adapter.live.read().unwrap();
+            let entry = map.get("acc-1").unwrap();
+            assert_eq!(entry.positions.len(), 1);
+            assert!((entry.positions[0].qty - 0.4).abs() < 1e-12);
+            assert_eq!(entry.error.as_deref(), Some("http 503"));
+        }
+        adapter.set_ws_degraded("WS 已断开");
+        {
+            let map = adapter.live.read().unwrap();
+            let entry = map.get("acc-1").unwrap();
+            assert!(entry.degraded);
+            assert_eq!(entry.source, "rest");
+            assert_eq!(entry.positions.len(), 1);
+            assert!((entry.positions[0].qty - 0.4).abs() < 1e-12);
+        }
+    }
+
+    #[test]
+    fn parse_account_tracks_empty_symbol_unknown_upnl() {
+        let adapter = test_adapter();
+        let body = serde_json::json!({
+            "total_asset_value": "1000",
+            "available_balance": "800",
+            "positions": [
+                {
+                    "symbol": "",
+                    "position": "1",
+                    "sign": 1,
+                    "avg_entry_price": "100",
+                    "position_value": "100"
+                },
+                {
+                    "symbol": "ETH",
+                    "position": "1",
+                    "sign": 1,
+                    "avg_entry_price": "2000",
+                    "position_value": "2000",
+                    "unrealized_pnl": "20"
+                }
+            ]
+        });
+        let (_, _, pnl, _, unknown) = adapter.parse_account(&body).expect("parsed");
+        assert_eq!(pnl, None);
+        assert!(unknown.contains(""));
     }
 }

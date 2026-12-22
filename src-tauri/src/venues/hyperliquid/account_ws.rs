@@ -1,4 +1,4 @@
-//! Hyperliquid / Entropy account WebSocket (Phase 3.3): one socket
+//! Hyperliquid / Entropy account WebSocket: one socket
 //! per connected account, carrying positions + equity + available +
 //! open orders + order updates + fills in real time. REST polling
 //! runs unified 20s reconciliation while the socket is healthy and
@@ -41,26 +41,20 @@ use std::time::{Duration, Instant};
 use serde_json::Value;
 
 use super::order::{hl_side_to_side, parse_open_orders, parse_order_status_response};
-use super::rest::{merge_perp, merge_spot, parse_clearinghouse_state, SpotBalance};
+use super::rest::{
+    cached_is_unified_account, merge_perp, merge_spot_with_overlap, try_parse_clearinghouse_state,
+    SpotBalance,
+};
 use super::{HyperliquidAdapter, Snapshot};
-use crate::bus::AppEvent;
 use crate::core::types::{Order, OrderInfo, TradeInfo};
 use crate::core::util::f64_from;
-use crate::net::ws::{WS_DEGRADED_AFTER, WS_SILENCE_DISCONNECT};
 use crate::venues::common::{
-    run_private_ws_loop, PrivateWsHandler, PrivateWsPing, WsRpcHub,
+    run_private_ws_loop, sync_orders_on_reconnect, AccountWsLifecycle, PrivateWsHandler,
+    PrivateWsPing, WsRpcHub,
 };
 
 /// Account-WS endpoint (same as the public market WS).
 pub const WS_URL: &str = "wss://api.hyperliquid.xyz/ws";
-
-/// Silence after which an account counts as degraded (Phase 3.3 §8).
-/// Measured with the monotonic clock (`Instant`), never wall-clock.
-pub const DEGRADED_AFTER: Duration = WS_DEGRADED_AFTER;
-
-/// Silence after which a half-open / zombie socket is actively closed and
-/// reconnected (prevents staying stuck in `ws_once` with `degraded = true`).
-pub const SILENCE_DISCONNECT: Duration = WS_SILENCE_DISCONNECT;
 
 /// Application-level JSON ping every 20s (`{"method":"ping"}`).
 const PING_INTERVAL: Duration = Duration::from_secs(20);
@@ -75,13 +69,17 @@ const HEALTH_TICK: Duration = Duration::from_secs(1);
 #[derive(Default)]
 pub(crate) struct WsLegs {
     pub(crate) main: Option<Snapshot>,
+    pub(crate) main_at: Option<Instant>,
     pub(crate) io: Option<Snapshot>,
+    pub(crate) io_at: Option<Instant>,
+    pub(crate) last_main_fill_at: Option<Instant>,
+    pub(crate) last_io_fill_at: Option<Instant>,
     pub(crate) spot: Option<Vec<SpotBalance>>,
+    /// Perp `margin_used_usd` observed when `spot` was last refreshed from REST.
+    pub(crate) spot_perp_margin_at_fetch: Option<f64>,
     pub(crate) open_main: Vec<Order>,
     pub(crate) open_io: Vec<Order>,
 }
-
-pub(crate) type WsState = crate::venues::common::AccountWsState;
 
 /// - main dex (`""`): coins WITHOUT a `:` prefix (e.g. `"BTC"`).
 /// - HIP-3 builder dex (e.g. `"io"`): coins starting with `"{dex}:"` (e.g. `"io:NVDA"`).
@@ -94,6 +92,68 @@ pub(crate) fn coin_matches_dex(coin: &str, dex: &str) -> bool {
     }
 }
 
+/// Like `coin_matches_dex`, but excludes synthetic spot holdings (`"{COIN} (spot)"`).
+fn is_perp_for_dex(symbol: &str, dex: &str) -> bool {
+    !symbol.ends_with(" (spot)") && coin_matches_dex(symbol, dex)
+}
+
+/// Returns `true` when an order identified by `cloid` and/or `oid` is already
+/// tracked in `orders` under a different `account_id`.
+pub(super) fn is_owned_by_other_account(
+    orders: &crate::store::orders::OrderStore,
+    my_account_id: &str,
+    cloid: &str,
+    oid: &str,
+) -> bool {
+    if !cloid.is_empty()
+        && orders
+            .get(cloid)
+            .is_some_and(|o| o.account_id != my_account_id)
+    {
+        return true;
+    }
+    if !oid.is_empty() {
+        if orders
+            .get(oid)
+            .is_some_and(|o| o.account_id != my_account_id)
+        {
+            return true;
+        }
+        if orders
+            .list()
+            .iter()
+            .any(|o| o.order_id == oid && o.account_id != my_account_id)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Collect `(foreign_oids, foreign_cloids)` for orders currently tracked under
+/// any account other than `my_account_id`.
+pub(super) fn foreign_order_keys(
+    orders: &crate::store::orders::OrderStore,
+    my_account_id: &str,
+) -> (
+    std::collections::HashSet<String>,
+    std::collections::HashSet<String>,
+) {
+    let mut oids = std::collections::HashSet::new();
+    let mut cloids = std::collections::HashSet::new();
+    for o in orders.list() {
+        if o.account_id != my_account_id {
+            if !o.order_id.is_empty() {
+                oids.insert(o.order_id);
+            }
+            if !o.client_order_id.is_empty() {
+                cloids.insert(o.client_order_id);
+            }
+        }
+    }
+    (oids, cloids)
+}
+
 /// One `clearinghouseState` frame: `(dex, snapshot)`. The frame data
 /// is `{dex, user, clearinghouseState: {...}}` — the inner object is
 /// the REST shape, parsed by the same function.
@@ -101,9 +161,10 @@ pub(crate) fn parse_clearinghouse_frame(data: &Value) -> Option<(String, Snapsho
     if data["clearinghouseState"].is_null() {
         return None;
     }
+    let snap = try_parse_clearinghouse_state(&data["clearinghouseState"]).ok()?;
     Some((
         data["dex"].as_str().unwrap_or("").to_string(),
-        parse_clearinghouse_state(&data["clearinghouseState"]),
+        snap,
     ))
 }
 
@@ -236,6 +297,9 @@ impl HyperliquidAdapter {
     /// ignored; a server `error` frame is logged (a rejected
     /// subscription must never fail silently).
     fn on_ws_text(&self, text: &str) {
+        if !self.running.load(std::sync::atomic::Ordering::Acquire) {
+            return;
+        }
         let Ok(v) = serde_json::from_str::<Value>(text) else {
             return;
         };
@@ -253,7 +317,7 @@ impl HyperliquidAdapter {
                 }
             }
             "pong" => {
-                self.note_ws_frame();
+                self.note_ws_heartbeat();
             }
             "error" => {
                 self.log(
@@ -263,6 +327,32 @@ impl HyperliquidAdapter {
             }
             _ => {}
         }
+    }
+
+    /// Returns `true` when another live account shares the same master wallet
+    /// address and is a Hyperliquid main-dex adapter (`adapter_id` starts with
+    /// `"hyperliquid"`).
+    pub(super) fn has_sibling_main_hl_account(&self) -> bool {
+        let in_registry = {
+            let reg = crate::core::util::lock_recover(super::active_hl_adapters());
+            reg.iter().any(|(acct_id, (_instance_id, wallet, adapter_id))| {
+                acct_id != &self.account_id
+                    && wallet.eq_ignore_ascii_case(&self.address)
+                    && adapter_id.starts_with("hyperliquid")
+            })
+        };
+        if in_registry {
+            return true;
+        }
+        let map = crate::core::util::read_recover(&self.live);
+        map.values().any(|entry| {
+            entry.account_id != self.account_id
+                && entry
+                    .wallet_key
+                    .as_deref()
+                    .is_some_and(|w| w.eq_ignore_ascii_case(&self.address))
+                && entry.adapter_id.starts_with("hyperliquid")
+        })
     }
 
     /// A `clearinghouseState` frame replaces one dex leg wholesale
@@ -278,52 +368,173 @@ impl HyperliquidAdapter {
         if !dex.is_empty() && dex != "io" {
             return;
         }
-        let ready = {
-            let mut legs = self.ws_legs.lock().unwrap_or_else(|e| e.into_inner());
-            match dex.as_str() {
-                "" => legs.main = Some(snap),
-                _ => legs.io = Some(snap),
+        let status = crate::core::util::live_status(true, false).to_string();
+        let latency_ms = self.latency_ms();
+        let check_drift = !self.reconcile.in_grace(&self.account_id);
+
+        // Execute watermark gate, `ws_legs` update + merge, `snapshot` update,
+        // and `live.insert` atomically under a single `self.live.write()` guard
+        // preserving strict acyclic lock order:
+        // `live -> {reconcile, ws_legs, snapshot}`.
+        let outcome = {
+            let mut map = crate::core::util::write_recover(&self.live);
+            if !self.running.load(std::sync::atomic::Ordering::Acquire) {
+                return;
             }
-            legs.main.is_some()
+            let prev_live_positions = map.get(&self.account_id).map(|l| l.positions.clone());
+            let is_unified = cached_is_unified_account(&self.address.to_lowercase());
+            let merged = {
+                let mut legs = self.ws_legs.lock().unwrap_or_else(|e| e.into_inner());
+                if !dex.is_empty() && legs.main.is_none() {
+                    // Reject stale io frames arriving before the first main frame so they
+                    // cannot be cached and merged later.
+                    if let Some(hw) = self.reconcile.last_watermark(&self.account_id) {
+                        if recv < hw {
+                            return;
+                        }
+                    }
+                    // Cache io leg without advancing reconcile watermarks until main dex is present.
+                    legs.io = Some(snap);
+                    legs.io_at = Some(recv);
+                    return;
+                }
+                if !self.reconcile.accept_snapshot(&self.account_id, recv) {
+                    return;
+                }
+                self.reconcile
+                    .note_ws_position_snapshot(&self.account_id, recv);
+                match dex.as_str() {
+                    "" => {
+                        legs.main = Some(snap);
+                        legs.main_at = Some(recv);
+                    }
+                    _ => {
+                        legs.io = Some(snap);
+                        legs.io_at = Some(recv);
+                    }
+                }
+                if legs.main.is_none() {
+                    return;
+                }
+                let mut main_snap = legs.main.clone().unwrap_or_default();
+                let mut io_snap = legs.io.clone().unwrap_or_default();
+                if let Some(ref live_ps) = prev_live_positions {
+                    if dex.is_empty() {
+                        let io_stale = match (legs.io_at, legs.last_io_fill_at) {
+                            (Some(at), Some(fill_at)) => at < fill_at,
+                            (None, Some(_)) => true,
+                            _ => false,
+                        };
+                        if io_stale {
+                            io_snap.positions = live_ps
+                                .iter()
+                                .filter(|p| is_perp_for_dex(&p.symbol, "io"))
+                                .cloned()
+                                .collect();
+                        }
+                    } else {
+                        let main_stale = match (legs.main_at, legs.last_main_fill_at) {
+                            (Some(at), Some(fill_at)) => at < fill_at,
+                            (None, Some(_)) => true,
+                            _ => false,
+                        };
+                        if main_stale {
+                            main_snap.positions = live_ps
+                                .iter()
+                                .filter(|p| is_perp_for_dex(&p.symbol, ""))
+                                .cloned()
+                                .collect();
+                        }
+                    }
+                }
+                let mut m = merge_perp(main_snap, io_snap);
+                if let Some(spot) = &legs.spot {
+                    let overlap_cap = if is_unified {
+                        let margin_changed_vs_spot = legs
+                            .spot_perp_margin_at_fetch
+                            .is_some_and(|at_fetch| (m.margin_used_usd - at_fetch).abs() > 1e-6);
+                        if margin_changed_vs_spot {
+                            Some(
+                                legs.spot_perp_margin_at_fetch
+                                    .unwrap_or(m.margin_used_usd)
+                                    .max(0.0),
+                            )
+                        } else {
+                            Some(m.margin_used_usd.max(0.0))
+                        }
+                    } else {
+                        None
+                    };
+                    m = merge_spot_with_overlap(m, spot, overlap_cap, &|_| None);
+                }
+                m
+            };
+            let (margin_changed, positions_changed) = {
+                let mut snap_guard = self.snapshot.lock().unwrap_or_else(|e| e.into_inner());
+                let prev_margin_used = snap_guard.margin_used_usd;
+                let pos_changed = snap_guard.positions.len() != merged.positions.len()
+                    || snap_guard.positions.iter().any(|prev| {
+                        !merged.positions.iter().any(|cur| {
+                            cur.symbol == prev.symbol
+                                && cur.side == prev.side
+                                && (cur.qty - prev.qty).abs() <= 1e-9
+                        })
+                    });
+                *snap_guard = merged.clone();
+                (
+                    (merged.margin_used_usd - prev_margin_used).abs() > 1e-6,
+                    pos_changed,
+                )
+            };
+            let old_positions = if check_drift {
+                map.get(&self.account_id).map(|old| old.positions.clone())
+            } else {
+                None
+            };
+            let live = crate::core::types::AccountLive {
+                account_id: self.account_id.clone(),
+                adapter_id: self.id.clone(),
+                wallet_key: Some(self.address.to_lowercase()),
+                status,
+                latency_ms,
+                equity_usd: merged.equity_usd,
+                available_usd: Some(merged.available_usd),
+                pnl_usd: Some(merged.pnl_usd),
+                currency: "USDC".to_string(),
+                positions: merged.positions,
+                source: "ws".to_string(),
+                degraded: false,
+                error: None,
+                ts: crate::core::util::now_ms(),
+            };
+            map.insert(self.account_id.clone(), live.clone());
+            // Acyclic lock order `live -> last_error`.
+            *self.last_error.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            (live, old_positions, margin_changed, positions_changed)
         };
-        self.note_ws_frame();
-        if !ready {
-            return;
-        }
-        let merged = {
-            let legs = self.ws_legs.lock().unwrap_or_else(|e| e.into_inner());
-            let mut m = merge_perp(
-                legs.main.clone().unwrap_or_default(),
-                legs.io.clone().unwrap_or_default(),
-            );
-            if let Some(spot) = &legs.spot {
-                m = merge_spot(m, spot, &|_| None);
-            }
-            m
-        };
-        *self.snapshot.lock().unwrap_or_else(|e| e.into_inner()) = merged;
-        // D10 §5: this WS snapshot is the new base — forget fills
-        // applied since the last one (receipt time is `recv`).
+        let (live, old_positions, margin_changed, positions_changed) = outcome;
         self.orders.note_snapshot(&self.account_id, recv);
-        self.publish_live("ws");
-        // First-frame instrumentation (Phase 3.3 §17): dial → frame
-        // plus frame → published position, logged once per connection.
-        let mut st = self.ws_state.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(sess) = st.session.as_mut() {
-            if sess.first_frame_ms.is_none() {
-                let connect_ms = recv.saturating_duration_since(sess.connected_at).as_millis();
-                sess.first_frame_ms = Some(connect_ms);
-                let apply_ms = recv.elapsed().as_millis();
-                drop(st);
-                self.log(
-                    "info",
-                    format!(
-                        "[私有 WS] {} 首帧：连接后 {connect_ms}ms，帧到持仓 {apply_ms}ms",
-                        self.account_tag()
-                    ),
-                );
-            }
+        if let Some(old_ps) = old_positions {
+            self.log_position_drift(&old_ps, &live.positions);
         }
+        // Mark the socket alive and publish once only after `accept_snapshot` and merge.
+        self.publish_ws_recovered_live(live);
+        // P2: Unified Account `spotClearinghouseState.USDC.hold` can go stale
+        // when perp `margin_used_usd` shifts on WS; wake the 350ms coalesced
+        // `rest_loop` (`poll_account(true)` bypasses the 3s wallet cache).
+        let margin_wake_due = margin_changed
+            && self
+                .last_poll
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .map(|t| t.elapsed() >= std::time::Duration::from_secs(15))
+                .unwrap_or(true);
+        if positions_changed || margin_wake_due {
+            self.wake.notify_one();
+        }
+        // First-frame instrumentation: dial → frame
+        // plus frame → published position, logged once per connection.
+        self.maybe_log_first_frame(recv);
     }
 
     /// An `openOrders` frame replaces the store's open list for this
@@ -337,7 +548,9 @@ impl HyperliquidAdapter {
         if !dex.is_empty() && dex != "io" {
             return;
         }
-        self.note_ws_frame();
+        self.note_ws_heartbeat();
+        let my_dex = self.dex_name();
+        let has_sibling_hl = !my_dex.is_empty() && self.has_sibling_main_hl_account();
         let merged = {
             let mut legs = self.ws_legs.lock().unwrap_or_else(|e| e.into_inner());
             if dex.is_empty() {
@@ -345,16 +558,35 @@ impl HyperliquidAdapter {
             } else {
                 legs.open_io = orders;
             }
-            if self.dex_name().is_empty() {
+            if my_dex.is_empty() {
                 legs.open_main.clone()
+            } else if has_sibling_hl {
+                // Sibling Hyperliquid account shares this wallet and owns main-dex orders.
+                legs.open_io
+                    .iter()
+                    .filter(|o| coin_matches_dex(&o.symbol, my_dex))
+                    .cloned()
+                    .collect()
             } else {
                 // Entropy merges `io` + `main` open orders (dedup by order_id).
+                // Skip any main-dex open order already tracked under another account
+                // (e.g. a sibling Hyperliquid account sharing the same wallet).
                 let mut combined = legs.open_io.clone();
                 let mut seen: std::collections::HashSet<String> =
                     combined.iter().map(|o| o.order_id.clone()).collect();
-                for o in &legs.open_main {
+                let main_orders = legs.open_main.clone();
+                drop(legs);
+                let (foreign_oids, foreign_cloids) =
+                    foreign_order_keys(&self.orders, &self.account_id);
+                for o in main_orders {
+                    if foreign_oids.contains(&o.order_id)
+                        || (!o.client_order_id.is_empty()
+                            && foreign_cloids.contains(&o.client_order_id))
+                    {
+                        continue;
+                    }
                     if seen.insert(o.order_id.clone()) {
-                        combined.push(o.clone());
+                        combined.push(o);
                     }
                 }
                 combined
@@ -369,11 +601,14 @@ impl HyperliquidAdapter {
     /// immediately without waiting for the 20s REST sync.
     fn on_order_updates_frame(&self, data: &Value) {
         let dex = self.dex_name();
+        let has_sibling_hl = !dex.is_empty() && self.has_sibling_main_hl_account();
         let updates: Vec<OrderInfo> = parse_order_updates_frame(data, &self.id, &self.account_id)
             .into_iter()
             .filter(|info| {
                 if dex.is_empty() {
                     coin_matches_dex(&info.symbol, "")
+                } else if has_sibling_hl {
+                    coin_matches_dex(&info.symbol, dex)
                 } else {
                     coin_matches_dex(&info.symbol, dex) || coin_matches_dex(&info.symbol, "")
                 }
@@ -382,8 +617,16 @@ impl HyperliquidAdapter {
         if updates.is_empty() {
             return;
         }
-        self.note_ws_frame();
+        self.note_ws_heartbeat();
         for info in &updates {
+            if is_owned_by_other_account(
+                &self.orders,
+                &self.account_id,
+                &info.client_order_id,
+                &info.order_id,
+            ) {
+                continue;
+            }
             let mut update = info.clone();
             if update.origin.is_empty() {
                 update.origin = "external".to_string();
@@ -393,45 +636,87 @@ impl HyperliquidAdapter {
     }
 
     /// A `userFills` frame applies each NEW fill to the local position
-    /// at once (D10 — the Phase 3.3 §6 rule is reversed: the snapshot
+    /// at once (the snapshot
     /// corrects within 5s, it does not gate). Dedup is (oid, size,
     /// time); a snapshot replay (`isSnapshot`) only records fills,
     /// never moves positions — the fills it replays are already in the
     /// base. The fill record itself is always appended.
     fn on_user_fills_frame(&self, data: &Value) {
         let dex = self.dex_name();
+        let has_sibling_hl = !dex.is_empty() && self.has_sibling_main_hl_account();
         let fills: Vec<TradeInfo> = parse_user_fills_frame(data, &self.id, &self.account_id, &|oid| {
             self.orders
                 .get_by_account_oid(&self.account_id, oid)
                 .map(|o| o.client_order_id)
         })
         .into_iter()
-        .filter(|f| coin_matches_dex(&f.symbol, dex))
+        .filter(|f| {
+            coin_matches_dex(&f.symbol, dex)
+                || (!dex.is_empty() && coin_matches_dex(&f.symbol, ""))
+        })
         .collect();
         if fills.is_empty() {
             return;
         }
-        self.note_ws_frame();
         let now = Instant::now();
         let replay = data["isSnapshot"].as_bool().unwrap_or(false);
+        let mut latest_live = None;
         for f in &fills {
             let oid = f.order_id.parse::<u64>().unwrap_or(0);
-            let fresh =
-                self.orders
-                    .note_applied_fill(&self.account_id, oid, f.quantity, f.timestamp);
-            if !replay && fresh && self.orders.fill_fresh(&self.account_id, now) {
+            let tid = f.trade_id.parse::<u64>().unwrap_or(0);
+            let trade_key = if tid != 0 {
+                tid.to_string()
+            } else {
+                format!("{}:{}", f.timestamp, f.quantity.to_bits())
+            };
+            let delta = self.orders.note_applied_trade_fill(
+                &self.account_id,
+                &oid.to_string(),
+                &trade_key,
+                f.quantity,
+            );
+            if !replay && delta > 1e-12 && self.orders.fill_fresh(&self.account_id, now) {
                 if let Some(live) =
                     self.sync
-                        .apply_fill(&self.account_id, &f.symbol, &f.side, f.quantity, f.price)
+                        .apply_fill(&self.account_id, &f.symbol, &f.side, delta, f.price)
                 {
-                    self.bus.publish(AppEvent::AccountLive(live));
+                    {
+                        let mut legs = self.ws_legs.lock().unwrap_or_else(|e| e.into_inner());
+                        if coin_matches_dex(&f.symbol, "io") {
+                            legs.last_io_fill_at = Some(now);
+                        } else if is_perp_for_dex(&f.symbol, "") {
+                            legs.last_main_fill_at = Some(now);
+                        }
+                    }
+                    latest_live = Some(live);
                 }
             }
         }
+        if let Some(live) = latest_live {
+            self.publish_ws_recovered_live(live);
+        } else {
+            self.note_ws_heartbeat();
+        }
         // Group by cloid: one append per order keeps the store write
         // to one lock per order, not one per fill.
+        // P1 #10: for main-dex fills on Entropy, still apply `sync.apply_fill`
+        // above so Entropy's merged live positions stay fresh, but skip
+        // persisting fills to `OrderStore` when a sibling Hyperliquid account
+        // shares the wallet OR when the order is owned by another account
+        // (symmetrically enforced even when `dex.is_empty()`).
         let mut by_cloid: Vec<(String, Vec<TradeInfo>)> = Vec::new();
         for f in fills {
+            if is_owned_by_other_account(
+                &self.orders,
+                &self.account_id,
+                &f.client_order_id,
+                &f.order_id,
+            ) {
+                continue;
+            }
+            if !dex.is_empty() && !coin_matches_dex(&f.symbol, dex) && has_sibling_hl {
+                continue;
+            }
             match by_cloid.iter_mut().find(|(c, _)| *c == f.client_order_id) {
                 Some((_, v)) => v.push(f),
                 None => by_cloid.push((f.client_order_id.clone(), vec![f])),
@@ -439,25 +724,6 @@ impl HyperliquidAdapter {
         }
         for (cloid, v) in by_cloid {
             self.orders.append_fills(&cloid, v);
-        }
-    }
-
-    /// One account data frame arrived: mark the socket live, clear
-    /// degradation (logging the recovery once), and stamp the
-    /// monotonic last-frame time. Called by every frame handler.
-    fn note_ws_frame(&self) {
-        let mut st = self.ws_state.lock().unwrap_or_else(|e| e.into_inner());
-        let was_degraded = st.degraded;
-        st.on_frame(Instant::now());
-        if was_degraded {
-            st.degraded = false;
-            drop(st);
-            *self.last_error.lock().unwrap_or_else(|e| e.into_inner()) = None;
-            self.publish_live("ws");
-            self.log(
-                "info",
-                format!("[私有 WS] {} 数据已恢复", self.account_tag()),
-            );
         }
     }
 
@@ -471,6 +737,15 @@ impl crate::venues::common::AccountWsLifecycle for HyperliquidAdapter {
     fn live_map_ref(&self) -> &std::sync::RwLock<std::collections::HashMap<String, crate::core::types::AccountLive>> {
         &self.live
     }
+    fn last_error_lock(&self) -> &std::sync::Mutex<Option<String>> {
+        &self.last_error
+    }
+    fn ws_running_flag(&self) -> &AtomicBool {
+        &self.running
+    }
+    fn ws_bus_ref(&self) -> &crate::bus::EventBus {
+        &self.bus
+    }
     fn ws_account_id(&self) -> &str {
         &self.account_id
     }
@@ -482,6 +757,17 @@ impl crate::venues::common::AccountWsLifecycle for HyperliquidAdapter {
     }
     fn ws_publish_live(&self, source: &'static str) {
         self.publish_live(source);
+    }
+    fn ws_reconnect_notify(&self) -> Option<std::sync::Arc<tokio::sync::Notify>> {
+        Some(
+            self.ws_state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .reconnect_notify(),
+        )
+    }
+    fn ws_patch_live_status(&self, source: &'static str) {
+        self.patch_live_status(Some(source));
     }
 }
 
@@ -516,16 +802,16 @@ impl PrivateWsHandler for HyperliquidAdapter {
     }
     async fn baseline_sync(&self, attempt: u32) {
         self.poll_account_force().await;
-        if attempt > 0 {
-            let _ = crate::reconcile::sync_open_orders_for_adapter(
-                self,
-                &self.orders,
-                Some(self.sync.as_ref()),
-                &self.bus,
-                &self.account_id,
-            )
-            .await;
-        }
+        sync_orders_on_reconnect(
+            self,
+            &self.orders,
+            Some(self.sync.as_ref()),
+            &self.bus,
+            &self.account_id,
+            attempt,
+            true,
+        )
+        .await;
     }
     async fn build_subscriptions(&self) -> Vec<String> {
         self.subscriptions().into_iter().collect()
@@ -535,7 +821,7 @@ impl PrivateWsHandler for HyperliquidAdapter {
         Ok(None)
     }
     fn on_ws_control_frame(&self) {
-        self.note_ws_frame();
+        self.note_ws_heartbeat();
     }
 }
 
@@ -614,17 +900,13 @@ mod tests {
         let live = sync.live_map();
         let orders = Arc::new(OrderStore::new());
         let a = Arc::new(HyperliquidAdapter::new(
-            "hyperliquid",
+            crate::venues::common::VenueBase::new("hyperliquid", "acc-1".to_string(), EventBus::new(16), live.clone(), orders.clone(), sync.reconcile_state()),
             None,
             "0x19e7e376e7c213b7e7e7e46cc70a5dd086daff2a".to_string(),
-            "acc-1".to_string(),
-            EventBus::new(16),
-            live.clone(),
-            sync.reconcile_state(),
             None,
-            orders.clone(),
             sync,
         ));
+        a.running.store(true, std::sync::atomic::Ordering::SeqCst);
         (a, live, orders)
     }
 
@@ -647,32 +929,25 @@ mod tests {
         live.write().unwrap().insert(
             "acc-1".to_string(),
             crate::core::types::AccountLive {
-                account_id: "acc-1".to_string(),
-                adapter_id: "hyperliquid".to_string(),
-                wallet_key: None,
-                status: "connected".to_string(),
-                latency_ms: None,
-                equity_usd: 15000.0,
                 available_usd: Some(8000.0),
-                pnl_usd: Some(0.0),
-                currency: "USDC".to_string(),
-                positions,
                 source: "ws".to_string(),
-                degraded: false,
-                error: None,
                 ts: now_ms(),
+                ..crate::venues::common::test_support::test_live(
+                    "acc-1",
+                    "hyperliquid",
+                    "USDC",
+                    15000.0,
+                    positions,
+                )
             },
         );
     }
 
     fn pos(symbol: &str, side: &str, qty: f64) -> crate::core::types::LivePosition {
         crate::core::types::LivePosition {
-            symbol: symbol.to_string(),
-            side: side.to_string(),
-            qty,
-            entry_price: 90000.0,
-            mark_price: 91000.0,
             unrealized_pnl: 0.0,
+            is_isolated: Some(false),
+            ..crate::venues::common::test_support::test_pos(symbol, side, qty, 90000.0, 91000.0)
         }
     }
 
@@ -843,7 +1118,7 @@ mod tests {
         assert_eq!(info.symbol, "BTC");
         assert_eq!(info.side, "buy");
         assert!((info.filled_quantity - 0.01).abs() < 1e-12);
-        assert_eq!(info.average_fill_price, Some(90000.0));
+        assert_eq!(info.average_fill_price, None);
         assert_eq!(info.client_order_id, "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
     }
 
@@ -864,7 +1139,7 @@ mod tests {
 
     #[test]
     fn degraded_after_30s_of_silence_and_recovers_on_a_frame() {
-        let mut st = WsState::default();
+        let mut st = crate::venues::common::AccountWsState::default();
         // Starts degraded: REST-only until the first frame.
         assert!(st.degraded);
         assert!(st.is_degraded_at(Instant::now()));
@@ -934,15 +1209,10 @@ mod tests {
         let sync = Arc::new(crate::market::sync::SyncManager::new());
         let entropy_orders = Arc::new(OrderStore::new());
         let entropy = Arc::new(HyperliquidAdapter::new(
-            "entropy",
+            crate::venues::common::VenueBase::new("entropy", "acc-io".to_string(), EventBus::new(16), sync.live_map(), entropy_orders.clone(), sync.reconcile_state()),
             Some("io"),
             "0x19e7e376e7c213b7e7e7e46cc70a5dd086daff2a".to_string(),
-            "acc-io".to_string(),
-            EventBus::new(16),
-            sync.live_map(),
-            sync.reconcile_state(),
             None,
-            entropy_orders.clone(),
             sync,
         ));
 
@@ -977,12 +1247,609 @@ mod tests {
         assert_eq!(hl_orders.list_fills().len(), 1);
         assert_eq!(hl_orders.list_fills()[0].symbol, "BTC");
 
-        // Entropy merges io + main order updates (website orders can be on either dex),
-        // while fills remain scoped to io.
+        // Entropy merges io + main order updates and fills (so main-dex fills
+        // backfill VWAP and update positions on Entropy accounts too).
         assert!(entropy_orders.get("0x2222").is_some());
         assert!(entropy_orders.get("0x1111").is_some());
-        assert_eq!(entropy_orders.list_fills().len(), 1);
-        assert_eq!(entropy_orders.list_fills()[0].symbol, "io:BTC");
+        let entropy_fills = entropy_orders.list_fills();
+        assert_eq!(entropy_fills.len(), 2);
+        assert!(entropy_fills.iter().any(|f| f.symbol == "io:BTC"));
+        assert!(entropy_fills.iter().any(|f| f.symbol == "BTC"));
+        // Verify VWAP backfill on the main-dex order in Entropy's OrderStore.
+        assert_eq!(
+            entropy_orders.get("0x1111").and_then(|o| o.average_fill_price),
+            Some(90000.0)
+        );
+    }
+
+    #[test]
+    fn clearinghouse_frame_advances_reconcile_watermark() {
+        let (a, _, _) = adapter();
+        let before = Instant::now();
+        let recv = before + Duration::from_millis(50);
+        a.on_clearinghouse_frame(&main_clearinghouse_data(), recv);
+        assert!(!a.reconcile.accept_snapshot("acc-1", before));
+        assert!(a.reconcile.accept_snapshot("acc-1", recv + Duration::from_millis(1)));
+    }
+
+    #[test]
+    fn note_ws_frame_degraded_recovery_preserves_fill_derived_positions() {
+        let (a, live, _) = adapter();
+        // `self.snapshot` is empty (stale), while `self.live` has a fill-derived position.
+        seed_live(&live, vec![pos("BTC", "long", 0.25)]);
+        {
+            let mut map = live.write().unwrap();
+            let entry = map.get_mut("acc-1").unwrap();
+            entry.degraded = true;
+            entry.source = "rest".to_string();
+            entry.status = "degraded".to_string();
+        }
+        {
+            let mut st = a.ws_state.lock().unwrap();
+            st.on_connect(Instant::now());
+            st.degraded = true;
+        }
+
+        let recovered = live_of(&live);
+        a.publish_ws_recovered_live(recovered);
+
+        let l = live_of(&live);
+        assert!(!l.degraded);
+        assert_eq!(l.source, "ws");
+        assert_eq!(l.status, "connected");
+        assert_eq!(l.positions.len(), 1);
+        assert_eq!(l.positions[0].symbol, "BTC");
+        assert!((l.positions[0].qty - 0.25).abs() < 1e-12);
+    }
+
+    #[test]
+    fn shared_order_store_entropy_never_hijacks_hl_orders_or_duplicates_fills() {
+        let sync = Arc::new(crate::market::sync::SyncManager::new());
+        let live = sync.live_map();
+        let orders = Arc::new(OrderStore::new());
+        let addr = "0x19e7e376e7c213b7e7e7e46cc70a5dd086daff2a";
+        let hl = Arc::new(HyperliquidAdapter::new(
+            crate::venues::common::VenueBase::new("hyperliquid", "acc-hl".to_string(), EventBus::new(16), live.clone(), orders.clone(), sync.reconcile_state()),
+            None,
+            addr.to_string(),
+            None,
+            sync.clone(),
+        ));
+        let entropy = Arc::new(HyperliquidAdapter::new(
+            crate::venues::common::VenueBase::new("entropy", "acc-io".to_string(), EventBus::new(16), live.clone(), orders.clone(), sync.reconcile_state()),
+            Some("io"),
+            addr.to_string(),
+            None,
+            sync.clone(),
+        ));
+        hl.running.store(true, std::sync::atomic::Ordering::SeqCst);
+        entropy
+            .running
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        for (acc_id, ex_id) in [("acc-hl", "hyperliquid"), ("acc-io", "entropy")] {
+            live.write().unwrap().insert(
+                acc_id.to_string(),
+                crate::core::types::AccountLive {
+                    account_id: acc_id.to_string(),
+                    adapter_id: ex_id.to_string(),
+                    wallet_key: Some(addr.to_string()),
+                    status: "connected".to_string(),
+                    latency_ms: None,
+                    equity_usd: 10000.0,
+                    available_usd: Some(8000.0),
+                    pnl_usd: Some(0.0),
+                    currency: "USDC".to_string(),
+                    positions: vec![],
+                    source: "ws".to_string(),
+                    degraded: false,
+                    error: None,
+                    ts: now_ms(),
+                },
+            );
+        }
+
+        // Seed an existing Hyperliquid main-dex order in the shared OrderStore.
+        orders.insert(OrderInfo {
+            order_id: "2001".to_string(),
+            client_order_id: "0xaaaa1111".to_string(),
+            exchange_id: "hyperliquid".to_string(),
+            account_id: "acc-hl".to_string(),
+            symbol: "BTC".to_string(),
+            side: "buy".to_string(),
+            order_type: "limit".to_string(),
+            status: OrderStatus::Open,
+            price: Some(90000.0),
+            quantity: 0.05,
+            filled_quantity: 0.0,
+            remaining_quantity: 0.05,
+            average_fill_price: None,
+            error: None,
+            trigger_px: None,
+            tpsl: None,
+            origin: "strategy:s1".to_string(),
+            created_at: 1795766763000,
+            updated_at: 1795766763000,
+            reduce_only: false,
+            is_position_tpsl: false,
+        });
+
+        // 1) Main-dex `openOrders` on Entropy must skip oid 2001 owned by `acc-hl`.
+        let main_open_orders = serde_json::json!({
+            "dex": "",
+            "user": addr,
+            "orders": [{
+                "coin": "BTC",
+                "side": "B",
+                "limitPx": "90000.0",
+                "sz": "0.05",
+                "oid": 2001,
+                "timestamp": 1795766763000i64,
+                "origSz": "0.05",
+                "cloid": "0xaaaa1111",
+                "orderType": "Limit",
+                "isTrigger": false,
+                "reduceOnly": false
+            }]
+        });
+        entropy.on_open_orders_frame(&main_open_orders);
+        let hl_ord = orders.get("0xaaaa1111").expect("hl order retained");
+        assert_eq!(hl_ord.account_id, "acc-hl");
+        assert_eq!(hl_ord.exchange_id, "hyperliquid");
+        assert_eq!(hl_ord.origin, "strategy:s1");
+        assert_eq!(orders.list().len(), 1);
+
+        // 2) Mixed `orderUpdates` on Entropy must NOT hijack `acc-hl`'s BTC order,
+        //    while still applying Entropy's own `io:BTC` order.
+        let mixed_updates = serde_json::json!([
+            {
+                "order": {"coin":"BTC","side":"B","limitPx":"90000.0","sz":"0.0","oid":2001,"timestamp":1795766763000i64,"origSz":"0.05","cloid":"0xaaaa1111","orderType":"Limit","tif":"Gtc"},
+                "status": "filled",
+                "statusTimestamp": 1795766764000i64
+            },
+            {
+                "order": {"coin":"io:BTC","side":"B","limitPx":"90100.0","sz":"0.0","oid":2002,"timestamp":1795766763000i64,"origSz":"0.02","cloid":"0xbbbb2222","orderType":"Limit","tif":"Gtc"},
+                "status": "filled",
+                "statusTimestamp": 1795766764000i64
+            }
+        ]);
+        entropy.on_order_updates_frame(&mixed_updates);
+        let hl_ord = orders.get("0xaaaa1111").expect("hl order untouched");
+        assert_eq!(hl_ord.account_id, "acc-hl");
+        assert_eq!(hl_ord.exchange_id, "hyperliquid");
+        assert_eq!(hl_ord.status, OrderStatus::Open);
+        assert_eq!(hl_ord.origin, "strategy:s1");
+        let io_ord = orders.get("0xbbbb2222").expect("entropy order recorded");
+        assert_eq!(io_ord.account_id, "acc-io");
+        assert_eq!(io_ord.exchange_id, "entropy");
+        assert_eq!(io_ord.status, OrderStatus::Filled);
+
+        // 3) Mixed live `userFills` on Entropy must update `acc-io`'s merged live
+        //    positions for both BTC and io:BTC, while ONLY recording the `io:BTC` fill
+        //    in `OrderStore` (zero duplicate `trade_fills` for `acc-hl`'s BTC order).
+        let mixed_fills = serde_json::json!({
+            "isSnapshot": false,
+            "fills": [
+                {"coin":"BTC","px":"90000.0","sz":"0.05","side":"B","time":1795766764000i64,"oid":2001,"fee":"0.05","tid":3001,"feeToken":"USDC"},
+                {"coin":"io:BTC","px":"90100.0","sz":"0.02","side":"B","time":1795766764000i64,"oid":2002,"fee":"0.02","tid":3002,"feeToken":"USDC"}
+            ]
+        });
+        entropy.on_user_fills_frame(&mixed_fills);
+        {
+            let map = live.read().unwrap();
+            let io_live = map.get("acc-io").expect("acc-io live");
+            let btc = io_live
+                .positions
+                .iter()
+                .find(|p| p.symbol == "BTC")
+                .expect("acc-io merged BTC position updated");
+            assert!((btc.qty - 0.05).abs() < 1e-12);
+            let io_btc = io_live
+                .positions
+                .iter()
+                .find(|p| p.symbol == "io:BTC")
+                .expect("acc-io io:BTC position updated");
+            assert!((io_btc.qty - 0.02).abs() < 1e-12);
+        }
+        let fills_after_entropy = orders.list_fills();
+        assert_eq!(fills_after_entropy.len(), 1);
+        assert_eq!(fills_after_entropy[0].symbol, "io:BTC");
+        assert_eq!(fills_after_entropy[0].account_id, "acc-io");
+        assert_eq!(fills_after_entropy[0].trade_id, "3002");
+
+        // 4) When Hyperliquid receives the same updates & fills, `acc-hl` records
+        //    its BTC fill cleanly once with zero duplication.
+        hl.on_order_updates_frame(&mixed_updates);
+        hl.on_user_fills_frame(&mixed_fills);
+        let hl_ord = orders.get("0xaaaa1111").expect("hl order filled");
+        assert_eq!(hl_ord.account_id, "acc-hl");
+        assert_eq!(hl_ord.exchange_id, "hyperliquid");
+        assert_eq!(hl_ord.status, OrderStatus::Filled);
+        assert_eq!(hl_ord.origin, "strategy:s1");
+        let all_fills = orders.list_fills();
+        assert_eq!(all_fills.len(), 2);
+        assert_eq!(
+            all_fills.iter().filter(|f| f.trade_id == "3001").count(),
+            1
+        );
+        assert_eq!(
+            all_fills
+                .iter()
+                .find(|f| f.trade_id == "3001")
+                .map(|f| f.account_id.as_str()),
+            Some("acc-hl")
+        );
+    }
+
+    #[test]
+    fn clearinghouse_frame_rejects_stale_snapshot_after_newer_fill_watermark() {
+        let (a, live, _orders) = adapter();
+        seed_live(&live, vec![pos("BTC", "long", 0.5)]);
+        let fill_ts = Instant::now();
+        let stale_recv = fill_ts - Duration::from_secs(2);
+        a.reconcile.note_fill_at(&a.account_id, fill_ts);
+
+        let stale_frame = serde_json::json!({
+            "dex": "",
+            "user": "0x19e7e376e7c213b7e7e7e46cc70a5dd086daff2a",
+            "clearinghouseState": {
+                "marginSummary": {"accountValue": "10000.0", "totalMarginUsed": "1000.0"},
+                "withdrawable": "9000.0",
+                "assetPositions": [{
+                    "position": {
+                        "coin": "BTC",
+                        "szi": "0.1",
+                        "entryPx": "90000.0",
+                        "positionValue": "9000.0",
+                        "unrealizedPnl": "0.0"
+                    }
+                }]
+            }
+        });
+        a.on_clearinghouse_frame(&stale_frame, stale_recv);
+
+        let cur = live_of(&live);
+        assert_eq!(cur.positions.len(), 1);
+        assert!((cur.positions[0].qty - 0.5).abs() < 1e-12);
+        assert!(a.ws_legs.lock().unwrap().main.is_none());
+    }
+
+    #[test]
+    fn sibling_entropy_receiving_external_main_dex_before_hl_does_not_hijack_or_duplicate() {
+        let addr = "0x19e7e376e7c213b7e7e7e46cc70a5dd086daff2a";
+        let sync = Arc::new(crate::market::sync::SyncManager::new());
+        let live = sync.live_map();
+        let orders = Arc::new(OrderStore::new());
+        let hl = Arc::new(HyperliquidAdapter::new(
+            crate::venues::common::VenueBase::new("hyperliquid", "acc-hl".to_string(), EventBus::new(16), live.clone(), orders.clone(), sync.reconcile_state()),
+            None,
+            addr.to_string(),
+            None,
+            sync.clone(),
+        ));
+        let entropy = Arc::new(HyperliquidAdapter::new(
+            crate::venues::common::VenueBase::new("entropy", "acc-io".to_string(), EventBus::new(16), live.clone(), orders.clone(), sync.reconcile_state()),
+            Some("io"),
+            addr.to_string(),
+            None,
+            sync.clone(),
+        ));
+        hl.running.store(true, std::sync::atomic::Ordering::SeqCst);
+        entropy
+            .running
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        for (acc_id, ex_id) in [("acc-hl", "hyperliquid"), ("acc-io", "entropy")] {
+            live.write().unwrap().insert(
+                acc_id.to_string(),
+                crate::core::types::AccountLive {
+                    account_id: acc_id.to_string(),
+                    adapter_id: ex_id.to_string(),
+                    wallet_key: Some(addr.to_string()),
+                    status: "connected".to_string(),
+                    latency_ms: None,
+                    equity_usd: 10000.0,
+                    available_usd: Some(8000.0),
+                    pnl_usd: Some(0.0),
+                    currency: "USDC".to_string(),
+                    positions: vec![],
+                    source: "ws".to_string(),
+                    degraded: false,
+                    error: None,
+                    ts: now_ms(),
+                },
+            );
+        }
+        assert!(entropy.has_sibling_main_hl_account());
+        assert!(!hl.has_sibling_main_hl_account());
+
+        // External main-dex openOrders, orderUpdates, and userFills arrive on Entropy FIRST
+        // (order is NOT yet in OrderStore).
+        let main_open = serde_json::json!({
+            "dex": "",
+            "user": addr,
+            "orders": [{
+                "coin": "ETH",
+                "side": "B",
+                "limitPx": "3000.0",
+                "sz": "1.0",
+                "oid": 5001,
+                "timestamp": 1795766763000i64,
+                "origSz": "1.0",
+                "cloid": "0xext5001",
+                "orderType": "Limit",
+                "isTrigger": false,
+                "reduceOnly": false
+            }]
+        });
+        entropy.on_open_orders_frame(&main_open);
+        assert!(orders.get("0xext5001").is_none());
+        assert!(orders.list().is_empty());
+
+        let main_update = serde_json::json!([{
+            "order": {"coin":"ETH","side":"B","limitPx":"3000.0","sz":"0.0","oid":5001,"timestamp":1795766763000i64,"origSz":"1.0","cloid":"0xext5001","orderType":"Limit","tif":"Gtc"},
+            "status": "filled",
+            "statusTimestamp": 1795766764000i64
+        }]);
+        entropy.on_order_updates_frame(&main_update);
+        assert!(orders.get("0xext5001").is_none());
+        assert!(orders.list().is_empty());
+
+        let main_fill = serde_json::json!({
+            "isSnapshot": false,
+            "fills": [
+                {"coin":"ETH","px":"3000.0","sz":"1.0","side":"B","time":1795766764000i64,"oid":5001,"fee":"0.1","tid":6001,"feeToken":"USDC"}
+            ]
+        });
+        entropy.on_user_fills_frame(&main_fill);
+        // Merged live positions on Entropy still updated, while OrderStore fills stay empty.
+        {
+            let map = live.read().unwrap();
+            let io_live = map.get("acc-io").expect("acc-io live");
+            let eth = io_live
+                .positions
+                .iter()
+                .find(|p| p.symbol == "ETH")
+                .expect("acc-io merged ETH position updated");
+            assert!((eth.qty - 1.0).abs() < 1e-12);
+        }
+        assert!(orders.list_fills().is_empty());
+
+        // When Hyperliquid receives the same external order & fill afterwards,
+        // `acc-hl` owns the order and records the fill exactly once.
+        hl.on_order_updates_frame(&main_update);
+        hl.on_user_fills_frame(&main_fill);
+        let hl_ord = orders.get("0xext5001").expect("hl owns external order");
+        assert_eq!(hl_ord.account_id, "acc-hl");
+        assert_eq!(hl_ord.exchange_id, "hyperliquid");
+        assert_eq!(hl_ord.status, OrderStatus::Filled);
+        let all_fills = orders.list_fills();
+        assert_eq!(all_fills.len(), 1);
+        assert_eq!(all_fills[0].trade_id, "6001");
+        assert_eq!(all_fills[0].account_id, "acc-hl");
+    }
+
+    #[test]
+    fn main_dex_ws_frame_preserves_fill_updated_io_position() {
+        let addr = "0x19e7e376e7c213b7e7e7e46cc70a5dd086daff2a";
+        let sync = Arc::new(crate::market::sync::SyncManager::new());
+        let live = sync.live_map();
+        let orders = Arc::new(OrderStore::new());
+        let entropy = HyperliquidAdapter::new(
+            crate::venues::common::VenueBase::new("entropy", "acc-io-crossdex".to_string(), EventBus::new(16), live.clone(), orders.clone(), sync.reconcile_state()),
+            Some("io"),
+            addr.to_string(),
+            None,
+            sync.clone(),
+        );
+        entropy
+            .running
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+
+        let t0 = Instant::now() - Duration::from_millis(50);
+        // Seed initial main + io snapshots (io:NVDA long 1.0).
+        let main_t0 = serde_json::json!({
+            "dex": "",
+            "user": addr,
+            "clearinghouseState": {
+                "marginSummary": {"accountValue": "1000.0", "totalMarginUsed": "100.0"},
+                "withdrawable": "900.0",
+                "assetPositions": [{
+                    "position": {
+                        "coin": "BTC",
+                        "szi": "0.1",
+                        "entryPx": "90000.0",
+                        "positionValue": "9000.0",
+                        "unrealizedPnl": "0.0"
+                    }
+                }]
+            }
+        });
+        let io_t0 = serde_json::json!({
+            "dex": "io",
+            "user": addr,
+            "clearinghouseState": {
+                "marginSummary": {"accountValue": "500.0", "totalMarginUsed": "140.0"},
+                "withdrawable": "360.0",
+                "assetPositions": [{
+                    "position": {
+                        "coin": "io:NVDA",
+                        "szi": "1.0",
+                        "entryPx": "140.0",
+                        "positionValue": "140.0",
+                        "unrealizedPnl": "0.0"
+                    }
+                }]
+            }
+        });
+        entropy.on_clearinghouse_frame(&main_t0, t0);
+        entropy.on_clearinghouse_frame(&io_t0, t0 + Duration::from_millis(10));
+
+        // Now an io:NVDA fill increases position from 1.0 to 3.0.
+        let io_fill = serde_json::json!({
+            "isSnapshot": false,
+            "fills": [
+                {"coin":"io:NVDA","px":"142.0","sz":"2.0","side":"B","time":1795766764000i64,"oid":9001,"fee":"0.05","tid":9901,"feeToken":"USDC"}
+            ]
+        });
+        entropy.on_user_fills_frame(&io_fill);
+        {
+            let map = live.read().unwrap();
+            let entry = map.get("acc-io-crossdex").expect("live entry");
+            let nvda = entry
+                .positions
+                .iter()
+                .find(|p| p.symbol == "io:NVDA")
+                .expect("io:NVDA after fill");
+            assert!((nvda.qty - 3.0).abs() < 1e-12);
+        }
+
+        // Subsequent main-dex WS frame arrives AFTER the fill, while cached `legs.io`
+        // is still from pre-fill `t0 + 10ms`.
+        let later = Instant::now() + Duration::from_millis(50);
+        entropy.on_clearinghouse_frame(&main_t0, later);
+
+        let map = live.read().unwrap();
+        let entry = map.get("acc-io-crossdex").expect("live entry after main frame");
+        let nvda = entry
+            .positions
+            .iter()
+            .find(|p| p.symbol == "io:NVDA")
+            .expect("io:NVDA preserved");
+        assert!(
+            (nvda.qty - 3.0).abs() < 1e-12,
+            "main-dex frame must not revert fill-updated io:NVDA from 3.0 to 1.0, got {}",
+            nvda.qty
+        );
+    }
+
+    #[test]
+    fn ws_perp_margin_drop_with_stale_spot_hold_does_not_spike_unified_equity() {
+        let addr = "0x19e7e376e7c213b7e7e7e46cc70a5dd086daff2b";
+        let sync = Arc::new(crate::market::sync::SyncManager::new());
+        let live = sync.live_map();
+        let a = HyperliquidAdapter::new(
+            crate::venues::common::VenueBase::new("hyperliquid", "acc-hl-spot-spike".to_string(), EventBus::new(16), live.clone(), Arc::new(OrderStore::new()), sync.reconcile_state()),
+            None,
+            addr.to_string(),
+            None,
+            sync,
+        );
+        a.running.store(true, std::sync::atomic::Ordering::SeqCst);
+
+        let t0 = Instant::now();
+        // Seed REST-refreshed unified state: perp margin=500, equity=500; spot total=1000, hold=500.
+        {
+            let mut legs = a.ws_legs.lock().unwrap();
+            legs.spot = Some(vec![SpotBalance {
+                coin: "USDC".to_string(),
+                total: 1000.0,
+                hold: 500.0,
+                entry_ntl: 0.0,
+            }]);
+            legs.spot_perp_margin_at_fetch = Some(500.0);
+        }
+
+        // Baseline WS frame with margin_used=500, accountValue=500 -> equity = 500 + (1000 - 500) = 1000.
+        let frame_open = serde_json::json!({
+            "dex": "",
+            "user": addr,
+            "clearinghouseState": {
+                "marginSummary": {"accountValue": "500.0", "totalMarginUsed": "500.0"},
+                "withdrawable": "0.0",
+                "assetPositions": []
+            }
+        });
+        a.on_clearinghouse_frame(&frame_open, t0);
+        {
+            let map = live.read().unwrap();
+            let entry = map.get("acc-hl-spot-spike").expect("open entry");
+            assert!((entry.equity_usd - 1000.0).abs() < 1e-6);
+        }
+
+        // Perp margin drops from 500 -> 0 on WS while `legs.spot` still carries stale hold=500.
+        // Without capping overlap by `spot_perp_margin_at_fetch`, equity would spike to 1500.
+        let frame_closed = serde_json::json!({
+            "dex": "",
+            "user": addr,
+            "clearinghouseState": {
+                "marginSummary": {"accountValue": "500.0", "totalMarginUsed": "0.0"},
+                "withdrawable": "500.0",
+                "assetPositions": []
+            }
+        });
+        a.on_clearinghouse_frame(&frame_closed, t0 + Duration::from_millis(20));
+
+        let map = live.read().unwrap();
+        let entry = map.get("acc-hl-spot-spike").expect("closed entry");
+        assert!(
+            (entry.equity_usd - 1000.0).abs() < 1e-6,
+            "unified equity must not spike when perp margin drops before spot refresh, got {}",
+            entry.equity_usd
+        );
+    }
+
+    #[test]
+    fn corrupt_clearinghouse_frame_is_dropped_without_wiping_live_positions() {
+        let (a, live, _) = adapter();
+        seed_live(&live, vec![pos("BTC", "long", 0.5)]);
+        let corrupt = serde_json::json!({
+            "dex": "",
+            "user": "0x19e7e376e7c213b7e7e7e46cc70a5dd086daff2a",
+            "clearinghouseState": {
+                "marginSummary": {"accountValue": "1000.0", "totalMarginUsed": "0.0"},
+                "withdrawable": "1000.0",
+                "assetPositions": [{
+                    "position": {
+                        "coin": "BTC",
+                        "szi": "NaN",
+                        "entryPx": "90000.0",
+                        "positionValue": "9000.0",
+                        "unrealizedPnl": "0.0"
+                    }
+                }]
+            }
+        });
+        assert!(parse_clearinghouse_frame(&corrupt).is_none());
+        a.on_clearinghouse_frame(&corrupt, Instant::now());
+        let l = live_of(&live);
+        assert_eq!(l.positions.len(), 1);
+        assert_eq!(l.positions[0].symbol, "BTC");
+        assert!((l.positions[0].qty - 0.5).abs() < 1e-12);
+    }
+
+    #[test]
+    fn pong_frame_refreshes_last_frame_without_clearing_degraded_or_last_error() {
+        let (a, live, _) = adapter();
+        seed_live(&live, vec![pos("BTC", "long", 0.25)]);
+        {
+            let mut map = live.write().unwrap();
+            let entry = map.get_mut("acc-1").unwrap();
+            entry.degraded = true;
+            entry.source = "rest".to_string();
+            entry.status = "degraded".to_string();
+            entry.error = Some("rest timeout".to_string());
+        }
+        *a.last_error.lock().unwrap() = Some("rest timeout".to_string());
+        {
+            let mut st = a.ws_state.lock().unwrap();
+            st.on_connect(Instant::now());
+            st.degraded = true;
+        }
+
+        a.on_ws_text(r#"{"channel":"pong"}"#);
+
+        {
+            let st = a.ws_state.lock().unwrap();
+            assert!(st.degraded, "pong must not clear degraded flag");
+            assert!(st.session.as_ref().unwrap().last_frame.is_some());
+        }
+        assert_eq!(
+            a.last_error.lock().unwrap().as_deref(),
+            Some("rest timeout")
+        );
+        let l = live_of(&live);
+        assert!(l.degraded);
+        assert_eq!(l.source, "rest");
+        assert_eq!(l.error.as_deref(), Some("rest timeout"));
     }
 }
 
@@ -993,15 +1860,13 @@ mod prop_tests {
 
     use proptest::prelude::*;
 
-    use super::WsState;
-
     proptest! {
         #[test]
         fn p_n1_hl_ws_session_state_machine(
             old_silence_s in 50u64..600,
             new_age_s in 0u64..49,
         ) {
-            let mut st = WsState::default();
+            let mut st = crate::venues::common::AccountWsState::default();
             let t0 = Instant::now();
             st.on_connect(t0);
             st.on_frame(t0);

@@ -6,7 +6,7 @@ import type { PageKey } from "./useAppStore";
  * Page-to-toolbar channel: every page registers its 48px AppShell
  * toolbar left/right content in useLayoutEffect and unregisters on unmount.
  */
-export type ShellContent = {
+type ShellContent = {
   left?: ReactNode;
   right?: ReactNode;
 };

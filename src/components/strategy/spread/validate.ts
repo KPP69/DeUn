@@ -8,8 +8,6 @@ import type {
   VenueSchema,
 } from "../../../lib/types";
 
-const ALLOW_NEGATIVE_KEYS = new Set(["midlineBps"]);
-
 const parseNumbers = (
   values: Record<string, string>,
   keys: readonly string[],
@@ -28,7 +26,7 @@ const parseNumbers = (
       errors[k] = "必须是数字。";
       continue;
     }
-    if (n < 0 && !ALLOW_NEGATIVE_KEYS.has(k)) {
+    if (n < 0) {
       errors[k] = "不能为负数。";
       continue;
     }
@@ -93,18 +91,16 @@ export function validateSpreadForm(
     lowerBps: DEFAULT_PARAMS.lowerBps,
     persistSec: DEFAULT_PARAMS.persistSec,
     takeFraction: DEFAULT_PARAMS.takeFraction,
-    maxNotionalUsd: DEFAULT_PARAMS.maxNotionalUsd,
     marginPerLegUsd: DEFAULT_PARAMS.marginPerLegUsd,
-    leverageA: isAuto ? 0 : DEFAULT_PARAMS.leverageA,
-    leverageB: isAuto ? 0 : DEFAULT_PARAMS.leverageB,
-    pairs: DEFAULT_PARAMS.pairs,
+    leverageA: 0,
+    leverageB: 0,
     orderSliceFrac: DEFAULT_PARAMS.orderSliceFrac ?? 0.5,
     maxConsecutiveFailures: DEFAULT_PARAMS.maxConsecutiveFailures ?? 3,
     feeBpsA: DEFAULT_PARAMS.feeBpsA,
     feeBpsB: DEFAULT_PARAMS.feeBpsB,
     inventoryScaleBps: DEFAULT_PARAMS.inventoryScaleBps ?? 5,
     inventoryFloorFrac: DEFAULT_PARAMS.inventoryFloorFrac ?? 0,
-    legSlippageBps: DEFAULT_PARAMS.legSlippageBps ?? 20,
+    legSlippageBps: DEFAULT_PARAMS.legSlippageBps ?? 15,
     hedgeSlippageBps: DEFAULT_PARAMS.hedgeSlippageBps ?? 20,
     cooldownSec: DEFAULT_PARAMS.cooldownSec ?? 10,
     maxPriceDiffBps: DEFAULT_PARAMS.maxPriceDiffBps ?? 500,
@@ -113,10 +109,14 @@ export function validateSpreadForm(
     autoMinLowerBps: DEFAULT_PARAMS.autoMinLowerBps ?? 4,
   };
 
-  const parsed = parseNumbers(form.params, PARAM_KEYS, errors, optionalDefaults) as Record<
+  const activeKeys = isAuto ? PARAM_KEYS : PARAM_KEYS.filter((k) => k !== "autoPoolSize");
+  const parsed = parseNumbers(form.params, activeKeys, errors, optionalDefaults) as Record<
     keyof SpreadParams,
     number
   >;
+  if (!isAuto) {
+    parsed.autoPoolSize = optionalDefaults.autoPoolSize;
+  }
   // Strategy 1 (both manual & auto) calibrates midline and upper/lower bands
   // automatically from 24h history gated by `autoMinUpperBps`/`autoMinLowerBps`.
   parsed.midlineBps = 0;
@@ -131,47 +131,35 @@ export function validateSpreadForm(
     errors.marginPerLegUsd = "每腿保证金必须大于 0。";
   }
   if (!isAuto) {
-    if (parsed.leverageA !== undefined && parsed.leverageA < 1) {
-      errors.leverageA = "杠杆必须大于等于 1。";
-    }
-    if (parsed.leverageB !== undefined && parsed.leverageB < 1) {
-      errors.leverageB = "杠杆必须大于等于 1。";
+    const bothAutoMax = parsed.leverageA === 0 && parsed.leverageB === 0;
+    if (!bothAutoMax) {
+      if (parsed.leverageA !== undefined && parsed.leverageA < 1) {
+        errors.leverageA = "杠杆必须大于等于 1。";
+      }
+      if (parsed.leverageB !== undefined && parsed.leverageB < 1) {
+        errors.leverageB = "杠杆必须大于等于 1。";
+      }
     }
   }
-  // Strategy 1 locks total position cap to `marginPerLegUsd * effLev` (never multiplied by `pairs`).
-  parsed.pairs = 1;
   if (
     parsed.orderSliceFrac !== undefined &&
     (parsed.orderSliceFrac <= 0 || parsed.orderSliceFrac > 1)
   ) {
     errors.orderSliceFrac = "单笔比例必须大于 0 且不超过 1。";
   }
-  if (parsed.maxPriceDiffBps !== undefined && parsed.maxPriceDiffBps < 0) {
-    errors.maxPriceDiffBps = "最大价差保护不能为负数。";
-  }
   if (
+    isAuto &&
     parsed.autoPoolSize !== undefined &&
-    (!Number.isInteger(parsed.autoPoolSize) || parsed.autoPoolSize < 0 || parsed.autoPoolSize > 200)
+    (!Number.isInteger(parsed.autoPoolSize) || parsed.autoPoolSize > 200)
   ) {
     errors.autoPoolSize = "标的池上限必须为 0–200 的整数（0 表示上限 200）。";
   }
   if (
     parsed.maxConsecutiveFailures !== undefined &&
-    (!Number.isInteger(parsed.maxConsecutiveFailures) || parsed.maxConsecutiveFailures < 0)
+    (!Number.isInteger(parsed.maxConsecutiveFailures) ||
+      parsed.maxConsecutiveFailures > 0xffff_ffff)
   ) {
-    errors.maxConsecutiveFailures = "连续失败次数必须为非负整数。";
-  }
-  if (parsed.legSlippageBps !== undefined && parsed.legSlippageBps < 0) {
-    errors.legSlippageBps = "滑点保护不能为负数。";
-  }
-  if (parsed.hedgeSlippageBps !== undefined && parsed.hedgeSlippageBps < 0) {
-    errors.hedgeSlippageBps = "补平滑点不能为负数。";
-  }
-  if (parsed.autoMinUpperBps !== undefined && parsed.autoMinUpperBps < 0) {
-    errors.autoMinUpperBps = "上轨门槛不能为负数。";
-  }
-  if (parsed.autoMinLowerBps !== undefined && parsed.autoMinLowerBps < 0) {
-    errors.autoMinLowerBps = "下轨门槛不能为负数。";
+    errors.maxConsecutiveFailures = "连续失败次数必须为 0 ~ 4294967295 的整数。";
   }
   if (
     parsed.takeFraction !== undefined &&
@@ -181,7 +169,7 @@ export function validateSpreadForm(
   }
   if (
     parsed.inventoryFloorFrac !== undefined &&
-    (parsed.inventoryFloorFrac < 0 || parsed.inventoryFloorFrac > 1)
+    parsed.inventoryFloorFrac > 1
   ) {
     errors.inventoryFloorFrac = "偏移起点必须在 0 到 1 之间。";
   }
@@ -210,6 +198,7 @@ export function validateSpreadForm(
     ok: true,
     input: {
       id: form.id,
+      pairId: form.pairId ?? null,
       kind: form.kind,
       mode: form.mode,
       legA: { ...form.legA, symbol: symA },

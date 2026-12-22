@@ -9,3 +9,4 @@ data/
 src-tauri/icons/icon.png
 
 src-tauri/icons/icon.ico
+src-tauri/gen/
