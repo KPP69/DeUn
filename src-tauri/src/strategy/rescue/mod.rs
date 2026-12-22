@@ -833,6 +833,59 @@ struct AnomalyRescueOutcome {
     px_b: Option<f64>,
 }
 
+impl AnomalyRescueOutcome {
+    fn failed(triggered_rescue: bool, post_net_a: f64, post_net_b: f64) -> Self {
+        Self {
+            block_tick: true,
+            recovered: false,
+            triggered_rescue,
+            heavy_leg_reduced: false,
+            post_net_a,
+            post_net_b,
+            px_a: None,
+            px_b: None,
+        }
+    }
+
+    fn exempt(post_net_a: f64, post_net_b: f64) -> Self {
+        Self {
+            block_tick: false,
+            recovered: true,
+            triggered_rescue: false,
+            heavy_leg_reduced: false,
+            post_net_a,
+            post_net_b,
+            px_a: None,
+            px_b: None,
+        }
+    }
+
+    fn recovered(
+        heavy_leg_reduced: bool,
+        post_net_a: f64,
+        post_net_b: f64,
+        px_a: Option<f64>,
+        px_b: Option<f64>,
+    ) -> Self {
+        Self {
+            block_tick: true,
+            recovered: true,
+            triggered_rescue: true,
+            heavy_leg_reduced,
+            post_net_a,
+            post_net_b,
+            px_a,
+            px_b,
+        }
+    }
+}
+
+fn positive_fill_px(info: &crate::core::types::OrderInfo) -> Option<f64> {
+    info.average_fill_price
+        .or(info.price)
+        .filter(|p| p.is_finite() && *p > 0.0)
+}
+
 struct AnomalyRescueCtx<'a> {
     leg_a: &'a LegRef,
     leg_b: &'a LegRef,
@@ -921,16 +974,7 @@ async fn execute_anomaly_rescue(
                 .map(|s| s.step_size)
                 .unwrap_or(0.0);
             if is_bump_tried(deps, &inst.id, &naked_leg.symbol, naked_qty.abs(), naked_step) {
-                return AnomalyRescueOutcome {
-                    block_tick: true,
-                    recovered: false,
-                    triggered_rescue: false,
-                    heavy_leg_reduced: false,
-                    post_net_a: net_a,
-                    post_net_b: net_b,
-                    px_a: None,
-                    px_b: None,
-                };
+                return AnomalyRescueOutcome::failed(false, net_a, net_b);
             }
             match rescue_orphan_with_base(
                 &deps.exec,
@@ -947,10 +991,7 @@ async fn execute_anomaly_rescue(
                     clear_dust_state(deps, &inst.id);
                     record_naked(&info);
                     wake_both();
-                    let fill_px = info
-                        .average_fill_price
-                        .or(info.price)
-                        .filter(|p| p.is_finite() && *p > 0.0);
+                    let fill_px = positive_fill_px(&info);
                     let (post_net_a, post_net_b, px_a, px_b) =
                         if anomaly == ExposureAnomaly::AZeroBOpen {
                             (net_a, 0.0, None, fill_px)
@@ -958,16 +999,7 @@ async fn execute_anomaly_rescue(
                             (0.0, net_b, fill_px, None)
                         };
                     rlog("warn", format!("[敞口补平] 策略 {} {context_tag}单边裸仓（A={}, B={}），已平掉裸仓 {}，策略保持运行", inst.display_tag(), crate::core::util::fmt_num(net_a), crate::core::util::fmt_num(net_b), crate::core::util::fmt_num(naked_qty.abs())));
-                    AnomalyRescueOutcome {
-                        block_tick: true,
-                        recovered: true,
-                        triggered_rescue: true,
-                        heavy_leg_reduced: false,
-                        post_net_a,
-                        post_net_b,
-                        px_a,
-                        px_b,
-                    }
+                    AnomalyRescueOutcome::recovered(false, post_net_a, post_net_b, px_a, px_b)
                 }
                 Err(e) if execution::is_min_notional_rejection(&e) => {
                     if mark_bump_tried(
@@ -997,10 +1029,7 @@ async fn execute_anomaly_rescue(
                                 clear_dust_state(deps, &inst.id);
                                 record_naked(&info);
                                 wake_both();
-                                let fill_px = info
-                                    .average_fill_price
-                                    .or(info.price)
-                                    .filter(|p| p.is_finite() && *p > 0.0);
+                                let fill_px = positive_fill_px(&info);
                                 let (post_net_a, post_net_b, px_a, px_b) =
                                     if anomaly == ExposureAnomaly::AZeroBOpen {
                                         (net_a, 0.0, None, fill_px)
@@ -1008,48 +1037,20 @@ async fn execute_anomaly_rescue(
                                         (0.0, net_b, fill_px, None)
                                     };
                                 rlog("warn", format!("[敞口补平] 策略 {} 单边裸尾仓（A={}, B={}）全平遇最小名义拒单，已触发凑单全平归零，策略保持运行", inst.display_tag(), crate::core::util::fmt_num(net_a), crate::core::util::fmt_num(net_b)));
-                                return AnomalyRescueOutcome {
-                                    block_tick: true,
-                                    recovered: true,
-                                    triggered_rescue: true,
-                                    heavy_leg_reduced: false,
-                                    post_net_a,
-                                    post_net_b,
-                                    px_a,
-                                    px_b,
-                                };
+                                return AnomalyRescueOutcome::recovered(false, post_net_a, post_net_b, px_a, px_b);
                             }
                             Err(e2) => {
-                                adapter_a.wake_sync();
-                                adapter_b.wake_sync();
+                                wake_both();
                                 pause_on_bump_failure(deps, inst, net_a, net_b, &e2);
                             }
                         }
                     }
-                    AnomalyRescueOutcome {
-                        block_tick: true,
-                        recovered: false,
-                        triggered_rescue: true,
-                        heavy_leg_reduced: false,
-                        post_net_a: net_a,
-                        post_net_b: net_b,
-                        px_a: None,
-                        px_b: None,
-                    }
+                    AnomalyRescueOutcome::failed(true, net_a, net_b)
                 }
                 Err(e) => {
                     wake_both();
                     rlog("error", format!("[敞口补平] 策略 {} {context_tag}单边裸仓（A={}, B={}）本次平仓失败：{e}，下轮持续自动重试", inst.display_tag(), crate::core::util::fmt_num(net_a), crate::core::util::fmt_num(net_b)));
-                    AnomalyRescueOutcome {
-                        block_tick: true,
-                        recovered: false,
-                        triggered_rescue: true,
-                        heavy_leg_reduced: false,
-                        post_net_a: net_a,
-                        post_net_b: net_b,
-                        px_a: None,
-                        px_b: None,
-                    }
+                    AnomalyRescueOutcome::failed(true, net_a, net_b)
                 }
             }
         }
@@ -1067,16 +1068,7 @@ async fn execute_anomaly_rescue(
                 heavy_step
             };
             if is_dust_exempt(deps, &inst.id, &heavy_leg.symbol, excess, exempt_step) {
-                return AnomalyRescueOutcome {
-                    block_tick: false,
-                    recovered: true,
-                    triggered_rescue: false,
-                    heavy_leg_reduced: false,
-                    post_net_a: net_a,
-                    post_net_b: net_b,
-                    px_a: None,
-                    px_b: None,
-                };
+                return AnomalyRescueOutcome::exempt(net_a, net_b);
             }
             let orig_side = if heavy_net > 0.0 { "buy" } else { "sell" };
             let step1_res = if heavy_step > 0.0 && excess < heavy_step {
@@ -1097,10 +1089,7 @@ async fn execute_anomaly_rescue(
                 Ok(info) => {
                     clear_dust_exempt(deps, &inst.id);
                     wake_both();
-                    let fill_px = info
-                        .average_fill_price
-                        .or(info.price)
-                        .filter(|p| p.is_finite() && *p > 0.0);
+                    let fill_px = positive_fill_px(&info);
                     let filled = info.filled_quantity.max(0.0);
                     let signed_delta = if heavy_net > 0.0 { -filled } else { filled };
                     let (post_net_a, post_net_b, px_a, px_b) = if a_heavier {
@@ -1109,16 +1098,7 @@ async fn execute_anomaly_rescue(
                         (net_a, net_b + signed_delta, None, fill_px)
                     };
                     rlog("warn", format!("[敞口补平] 策略 {} {context_tag}双腿不等量（A={}, B={}），已按差额补平 {} 数量 {}，策略保持运行", inst.display_tag(), crate::core::util::fmt_num(net_a), crate::core::util::fmt_num(net_b), heavy_leg.symbol, crate::core::util::fmt_num(excess)));
-                    AnomalyRescueOutcome {
-                        block_tick: true,
-                        recovered: true,
-                        triggered_rescue: true,
-                        heavy_leg_reduced: true,
-                        post_net_a,
-                        post_net_b,
-                        px_a,
-                        px_b,
-                    }
+                    AnomalyRescueOutcome::recovered(true, post_net_a, post_net_b, px_a, px_b)
                 }
                 Err(e) if e == "sub_step_imbalance" || execution::is_min_notional_rejection(&e) => {
                     let lighter_side = if lighter_net > 0.0 { "buy" } else { "sell" };
@@ -1161,16 +1141,7 @@ async fn execute_anomaly_rescue(
                 Err(e) => {
                     wake_both();
                     rlog("error", format!("[敞口补平] 策略 {} {context_tag}双腿不等量（A={}, B={}）差额 {} 本次补平失败：{e}，下轮持续重试", inst.display_tag(), crate::core::util::fmt_num(net_a), crate::core::util::fmt_num(net_b), crate::core::util::fmt_num(excess)));
-                    AnomalyRescueOutcome {
-                        block_tick: true,
-                        recovered: false,
-                        triggered_rescue: true,
-                        heavy_leg_reduced: false,
-                        post_net_a: net_a,
-                        post_net_b: net_b,
-                        px_a: None,
-                        px_b: None,
-                    }
+                    AnomalyRescueOutcome::failed(true, net_a, net_b)
                 }
             }
         }
@@ -1202,40 +1173,16 @@ async fn execute_anomaly_rescue(
                             },
                         );
                     }
-                    let px_a = ia
-                        .average_fill_price
-                        .or(ia.price)
-                        .filter(|p| p.is_finite() && *p > 0.0);
-                    let px_b = ib
-                        .average_fill_price
-                        .or(ib.price)
-                        .filter(|p| p.is_finite() && *p > 0.0);
+                    let px_a = positive_fill_px(ia);
+                    let px_b = positive_fill_px(ib);
                     rlog("warn", format!("[敞口补平] 策略 {} {context_tag}同向双边敞口（A={}, B={}），已双腿平仓，策略保持运行", inst.display_tag(), crate::core::util::fmt_num(net_a), crate::core::util::fmt_num(net_b)));
-                    AnomalyRescueOutcome {
-                        block_tick: true,
-                        recovered: true,
-                        triggered_rescue: true,
-                        heavy_leg_reduced: false,
-                        post_net_a: 0.0,
-                        post_net_b: 0.0,
-                        px_a,
-                        px_b,
-                    }
+                    AnomalyRescueOutcome::recovered(false, 0.0, 0.0, px_a, px_b)
                 }
                 _ => {
                     let ea = ra.as_ref().err().map(|s| s.as_str()).unwrap_or("正常");
                     let eb = rb.as_ref().err().map(|s| s.as_str()).unwrap_or("正常");
                     rlog("error", format!("[敞口补平] 策略 {} {context_tag}同向双边敞口（A={}, B={}）本次平仓未完全成功（A={ea}, B={eb}），下轮持续自动重试", inst.display_tag(), crate::core::util::fmt_num(net_a), crate::core::util::fmt_num(net_b)));
-                    AnomalyRescueOutcome {
-                        block_tick: true,
-                        recovered: false,
-                        triggered_rescue: true,
-                        heavy_leg_reduced: false,
-                        post_net_a: net_a,
-                        post_net_b: net_b,
-                        px_a: None,
-                        px_b: None,
-                    }
+                    AnomalyRescueOutcome::failed(true, net_a, net_b)
                 }
             }
         }

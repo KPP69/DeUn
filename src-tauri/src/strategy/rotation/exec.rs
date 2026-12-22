@@ -833,11 +833,8 @@ pub async fn tick_rotation_strategy(
             let timing_candidates = match timing_candidates {
                 Ok(rows) => rows,
                 Err(spike_note) => {
-                    state.wait_started_ms = None;
-                    cache.with_slot_mut(&inst.id, |s| s.wait_started_by_candidate.clear());
                     let note = spike_note.as_deref().unwrap_or("暂无满足门槛的可交易标的");
-                    update_stats_note(deps, &inst.id, note, ts);
-                    persist_and_cache(deps, cache, inst, &state, ts).await;
+                    clear_wait_and_defer(deps, cache, inst, &mut state, note, ts).await;
                     return;
                 }
             };
@@ -849,27 +846,19 @@ pub async fn tick_rotation_strategy(
                 .pair_leases
                 .check_access(&inst.leg_a.account_id, &inst.leg_b.account_id, &inst.id)
             {
-                if state.wait_started_ms.is_some() {
-                    state.wait_started_ms = None;
-                }
-                cache.with_slot_mut(&inst.id, |s| s.wait_started_by_candidate.clear());
                 let note = format!(
                     "锁仓暂停：同组{}持仓 {} 中（只读预热）",
                     crate::strategy::arbiter::strategy_kind_label(&lease.owner_kind),
                     lease.symbol
                 );
-                update_stats_note(deps, &inst.id, &note, ts);
-                persist_and_cache(deps, cache, inst, &state, ts).await;
+                clear_wait_and_defer(deps, cache, inst, &mut state, &note, ts).await;
                 return;
             }
 
             // Non-openable states (!master_on, unhealthy live snapshots, insufficient margin)
             // must never accumulate wait timers or trigger TimeoutExecute on resume (INV-14).
             if !master_on {
-                state.wait_started_ms = None;
-                cache.with_slot_mut(&inst.id, |s| s.wait_started_by_candidate.clear());
-                update_stats_note(deps, &inst.id, "总闸关闭，暂停开仓计时", ts);
-                persist_and_cache(deps, cache, inst, &state, ts).await;
+                clear_wait_and_defer(deps, cache, inst, &mut state, "总闸关闭，暂停开仓计时", ts).await;
                 return;
             }
             if !inst.record_only {
@@ -877,20 +866,14 @@ pub async fn tick_rotation_strategy(
                 let pre_live_b = deps.exec.sync.get_live(&inst.leg_b.account_id);
                 if let Err(note) = check_pre_open_live_health(pre_live_a.as_ref(), pre_live_b.as_ref())
                 {
-                    state.wait_started_ms = None;
-                    cache.with_slot_mut(&inst.id, |s| s.wait_started_by_candidate.clear());
-                    update_stats_note(deps, &inst.id, &note, ts);
-                    persist_and_cache(deps, cache, inst, &state, ts).await;
+                    clear_wait_and_defer(deps, cache, inst, &mut state, &note, ts).await;
                     return;
                 }
                 let avail_a = pre_live_a.as_ref().and_then(|a| a.available_usd);
                 let avail_b = pre_live_b.as_ref().and_then(|a| a.available_usd);
                 if let Err(note) = check_pre_open_margin(avail_a, avail_b, params.margin_per_leg_usd)
                 {
-                    state.wait_started_ms = None;
-                    cache.with_slot_mut(&inst.id, |s| s.wait_started_by_candidate.clear());
-                    update_stats_note(deps, &inst.id, &note, ts);
-                    persist_and_cache(deps, cache, inst, &state, ts).await;
+                    clear_wait_and_defer(deps, cache, inst, &mut state, &note, ts).await;
                     return;
                 }
             }
@@ -998,22 +981,16 @@ pub async fn tick_rotation_strategy(
                 let note = lead_wait_note
                     .as_deref()
                     .unwrap_or("候选等待基差择时触发");
-                update_stats_note(deps, &inst.id, note, ts);
-                persist_and_cache(deps, cache, inst, &state, ts).await;
+                defer_with_note(deps, cache, inst, &state, note, ts).await;
                 return;
             };
 
             if inst.record_only {
-                update_stats_note(
-                    deps,
-                    &inst.id,
-                    &format!(
-                        "[演练] 最优 {} ({}) 净年化 {:.1}% / 走廊 {:.2}%",
-                        best.symbol, best.direction_label, best.net_apr_pct, best.corridor_pct
-                    ),
-                    ts,
+                let note = format!(
+                    "[演练] 最优 {} ({}) 净年化 {:.1}% / 走廊 {:.2}%",
+                    best.symbol, best.direction_label, best.net_apr_pct, best.corridor_pct
                 );
-                persist_and_cache(deps, cache, inst, &state, ts).await;
+                defer_with_note(deps, cache, inst, &state, &note, ts).await;
                 return;
             }
 
@@ -1026,8 +1003,7 @@ pub async fn tick_rotation_strategy(
                         (inst.leg_b.exchange_id.clone(), best.leg_b_symbol.clone()),
                     ],
                 );
-                update_stats_note(deps, &inst.id, &note, ts);
-                persist_and_cache(deps, cache, inst, &state, ts).await;
+                defer_with_note(deps, cache, inst, &state, &note, ts).await;
                 return;
             }
 
@@ -1036,15 +1012,13 @@ pub async fn tick_rotation_strategy(
             let live_a = live_a_owned.as_ref();
             let live_b = live_b_owned.as_ref();
             if let Err(note) = check_pre_open_live_health(live_a, live_b) {
-                update_stats_note(deps, &inst.id, &note, ts);
-                persist_and_cache(deps, cache, inst, &state, ts).await;
+                defer_with_note(deps, cache, inst, &state, &note, ts).await;
                 return;
             }
             let avail_a = live_a.and_then(|a| a.available_usd);
             let avail_b = live_b.and_then(|a| a.available_usd);
             if let Err(note) = check_pre_open_margin(avail_a, avail_b, params.margin_per_leg_usd) {
-                update_stats_note(deps, &inst.id, &note, ts);
-                persist_and_cache(deps, cache, inst, &state, ts).await;
+                defer_with_note(deps, cache, inst, &state, &note, ts).await;
                 return;
             }
             let mut lease_guard = match deps.pair_leases.try_acquire_pending(
@@ -1060,8 +1034,7 @@ pub async fn tick_rotation_strategy(
             ) {
                 Ok(g) => g,
                 Err(reason) => {
-                    update_stats_note(deps, &inst.id, &reason, ts);
-                    persist_and_cache(deps, cache, inst, &state, ts).await;
+                    defer_with_note(deps, cache, inst, &state, &reason, ts).await;
                     return;
                 }
             };
@@ -1078,8 +1051,7 @@ pub async fn tick_rotation_strategy(
             ) {
                 Ok(g) => g,
                 Err(note) => {
-                    update_stats_note(deps, &inst.id, &note, ts);
-                    persist_and_cache(deps, cache, inst, &state, ts).await;
+                    defer_with_note(deps, cache, inst, &state, &note, ts).await;
                     return;
                 }
             };
@@ -3889,6 +3861,31 @@ async fn persist_and_cache(
 ) {
     let _ = persist_state_if_dirty(&deps.db, cache, &inst.id, inst.record_only, state, ts).await;
     update_stats_phase(deps, &inst.id, state, ts);
+}
+
+async fn defer_with_note(
+    deps: &RunnerDeps,
+    cache: &RotationRuntimeCache,
+    inst: &StrategyInstance,
+    state: &RotationState,
+    note: &str,
+    ts: i64,
+) {
+    update_stats_note(deps, &inst.id, note, ts);
+    persist_and_cache(deps, cache, inst, state, ts).await;
+}
+
+async fn clear_wait_and_defer(
+    deps: &RunnerDeps,
+    cache: &RotationRuntimeCache,
+    inst: &StrategyInstance,
+    state: &mut RotationState,
+    note: &str,
+    ts: i64,
+) {
+    state.wait_started_ms = None;
+    cache.with_slot_mut(&inst.id, |s| s.wait_started_by_candidate.clear());
+    defer_with_note(deps, cache, inst, state, note, ts).await;
 }
 
 fn update_stats_phase(deps: &RunnerDeps, id: &str, state: &RotationState, ts: i64) {

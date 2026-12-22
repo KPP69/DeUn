@@ -466,7 +466,7 @@ impl Recorder {
         now: i64,
     ) -> Result<(), String> {
         if let Some((pk, done)) = self.sample_collect_finished(pair_key, book_a, book_b, now) {
-            insert_minute(db, &pk, &done)?;
+            insert_minutes_batch(db, &[(pk, done)])?;
         }
         Ok(())
     }
@@ -566,21 +566,22 @@ pub(crate) fn unhydrated_pair_keys(
         .collect()
 }
 
+fn chunked_in_params(since: i64, chunk: &[String]) -> (String, Vec<rusqlite::types::Value>) {
+    let placeholders: String = (0..chunk.len())
+        .map(|i| format!("?{}", i + 2))
+        .collect::<Vec<_>>()
+        .join(",");
+    let mut params: Vec<rusqlite::types::Value> = Vec::with_capacity(chunk.len() + 1);
+    params.push(rusqlite::types::Value::Integer(since));
+    for pk in chunk {
+        params.push(rusqlite::types::Value::Text(pk.clone()));
+    }
+    (placeholders, params)
+}
+
 pub(crate) fn hydrate_rings_batch(db: &DataEngine, pair_keys: &[String], hours: i64) {
     let window_ms = (hours.max(1) * 3_600_000).max(DEFAULT_CACHE_WINDOW_MS);
-    let missing: Vec<String> = {
-        let Ok(map) = midline_cache().read() else {
-            return;
-        };
-        pair_keys
-            .iter()
-            .filter(|pk| {
-                let key = (db.paths.db_path.clone(), (*pk).clone());
-                map.get(&key).is_none_or(|r| r.window_ms < window_ms)
-            })
-            .cloned()
-            .collect()
-    };
+    let missing = unhydrated_pair_keys(db, pair_keys, window_ms / 3_600_000);
     if missing.is_empty() {
         return;
     }
@@ -594,10 +595,7 @@ pub(crate) fn hydrate_rings_batch(db: &DataEngine, pair_keys: &[String], hours: 
         let conn = db.lock();
         // Chunk by 100 to stay well below SQLite's parameter limit.
         for chunk in missing.chunks(100) {
-            let placeholders: String = (0..chunk.len())
-                .map(|i| format!("?{}", i + 2))
-                .collect::<Vec<_>>()
-                .join(",");
+            let (placeholders, params) = chunked_in_params(since, chunk);
             let sql = format!(
                 "SELECT pair_key, minute_ts, premium_close, sell_edge_max_bps, buy_edge_max_bps
                  FROM premium_minutes
@@ -607,11 +605,6 @@ pub(crate) fn hydrate_rings_batch(db: &DataEngine, pair_keys: &[String], hours: 
             let Ok(mut stmt) = conn.prepare(&sql) else {
                 continue;
             };
-            let mut params: Vec<rusqlite::types::Value> = Vec::with_capacity(chunk.len() + 1);
-            params.push(rusqlite::types::Value::Integer(since));
-            for pk in chunk {
-                params.push(rusqlite::types::Value::Text(pk.clone()));
-            }
             if let Ok(rows) = stmt.query_map(rusqlite::params_from_iter(params), |r| {
                 Ok((
                     r.get::<_, String>(0)?,
@@ -645,67 +638,9 @@ pub(crate) fn hydrate_rings_batch(db: &DataEngine, pair_keys: &[String], hours: 
     }
 }
 
-fn insert_minute(db: &DataEngine, pair_key: &str, agg: &MinuteAgg) -> Result<(), String> {
-    if agg.samples == 0 {
-        return Ok(());
-    }
-    let mean = agg.premium_sum / agg.samples as f64;
-    let var = (agg.premium_sum_sq / agg.samples as f64 - mean * mean).max(0.0);
-    let conn = db.lock();
-    conn.execute(
-        "INSERT OR REPLACE INTO premium_minutes(pair_key, minute_ts, bid_a, ask_a, bid_b, ask_b,
-           premium_open, premium_high, premium_low, premium_close, premium_mean,
-           premium_std_bps, sell_edge_max_bps, buy_edge_max_bps, samples)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
-        rusqlite::params![
-            pair_key,
-            agg.minute_ts,
-            agg.bid_a,
-            agg.ask_a,
-            agg.bid_b,
-            agg.ask_b,
-            agg.premium_open,
-            agg.premium_high,
-            agg.premium_low,
-            agg.premium_close,
-            mean,
-            var.sqrt(),
-            agg.sell_edge_max,
-            agg.buy_edge_max,
-            agg.samples,
-        ],
-    )
-    .map_err(|e| format!("写入溢价分钟数据失败：{e}"))?;
-    drop(conn);
-    cache_push_minute(db, pair_key, agg.minute_ts, agg.premium_close, agg.sell_edge_max, agg.buy_edge_max, agg.samples);
-    Ok(())
-}
-
 fn query_minutes(db: &DataEngine, pair_key: &str, since: i64) -> Result<Vec<Minute>, String> {
-    let conn = db.lock();
-    let mut stmt = conn
-        .prepare(
-            "SELECT minute_ts, premium_close, sell_edge_max_bps,
-               buy_edge_max_bps, samples FROM premium_minutes
-             WHERE pair_key = ?1 AND minute_ts >= ?2 ORDER BY minute_ts",
-        )
-        .map_err(|e| format!("准备溢价查询失败：{e}"))?;
-    let rows = stmt
-        .query_map(rusqlite::params![pair_key, since], |r| {
-            Ok(Minute {
-                minute_ts: r.get(0)?,
-                premium_close: r.get(1)?,
-                sell_edge_max: r.get(2)?,
-                buy_edge_max: r.get(3)?,
-                samples: r.get(4)?,
-            })
-        })
-        .map_err(|e| format!("查询溢价分钟数据失败：{e}"))?;
-    let mut out = Vec::new();
-    for row in rows {
-        out.push(row.map_err(|e| format!("读取溢价分钟数据失败：{e}"))?);
-    }
-    Ok(out)
+    let mut map = query_minutes_batch(db, &[pair_key.to_string()], since)?;
+    Ok(map.remove(pair_key).unwrap_or_default())
 }
 
 /// Batch-fetch minute rows for many `pair_keys` under a single SQLite lock
@@ -721,10 +656,7 @@ fn query_minutes_batch(
     }
     let conn = db.lock();
     for chunk in pair_keys.chunks(100) {
-        let placeholders: String = (0..chunk.len())
-            .map(|i| format!("?{}", i + 2))
-            .collect::<Vec<_>>()
-            .join(",");
+        let (placeholders, params) = chunked_in_params(since, chunk);
         let sql = format!(
             "SELECT pair_key, minute_ts, premium_close, sell_edge_max_bps,
                     buy_edge_max_bps, samples
@@ -735,11 +667,6 @@ fn query_minutes_batch(
         let mut stmt = conn
             .prepare(&sql)
             .map_err(|e| format!("准备批量溢价查询失败：{e}"))?;
-        let mut params: Vec<rusqlite::types::Value> = Vec::with_capacity(chunk.len() + 1);
-        params.push(rusqlite::types::Value::Integer(since));
-        for pk in chunk {
-            params.push(rusqlite::types::Value::Text(pk.clone()));
-        }
         let rows = stmt
             .query_map(rusqlite::params_from_iter(params), |r| {
                 Ok((
