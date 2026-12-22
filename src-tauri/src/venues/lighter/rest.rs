@@ -341,92 +341,37 @@ impl LighterAdapter {
 
     fn apply_polled_snapshot(
         &self,
-        mut snap: Snapshot,
+        snap: Snapshot,
         unknown_upnl_symbols: HashSet<String>,
         force: bool,
         started: Instant,
     ) -> bool {
-        if !force && self.reconcile.in_grace(&self.account_id) {
-            return false;
-        }
-        let rtt = started.elapsed();
-        let (ws_healthy, degraded) = {
-            let st = self.ws_state.lock().unwrap_or_else(|e| e.into_inner());
-            (st.is_healthy(), st.degraded)
+        let payload = crate::venues::common::LiveSnapshotPayload {
+            equity_usd: snap.equity,
+            available_usd: Some(snap.available),
+            pnl_usd: snap.pnl,
+            currency: self.network.currency().to_string(),
+            positions: snap.positions,
         };
-        let live = {
-            let mut map = crate::core::util::write_recover(&self.live);
-            if !self.running.load(Ordering::Acquire) {
-                return false;
-            }
-            if !self.reconcile.accept_snapshot(&self.account_id, started) {
-                drop(map);
-                crate::venues::common::record_rest_state(
-                    &self.rest_ok,
-                    &self.last_rest_rtt,
-                    true,
-                    Some(rtt),
-                );
-                return false;
-            }
-            let (prev_positions, prev_pnl) = {
-                let prev = self.snapshot.lock().unwrap_or_else(|e| e.into_inner());
-                (prev.positions.clone(), prev.pnl)
-            };
-            // C5: if shared `self.live` is already flat (local `apply_fill` or private WS
-            // cleared positions on intentional close), skip flash-0 stickiness.
-            let live_is_empty = map
-                .get(&self.account_id)
-                .map(|l| l.positions.is_empty())
-                .unwrap_or(false);
-            let held_sticky = self.apply_flash0_and_schedule_repoll(
-                &prev_positions,
-                prev_pnl,
-                &mut snap.positions,
-                &mut snap.pnl,
-                live_is_empty,
-                force,
-            );
-            let live = crate::core::types::AccountLive {
-                account_id: self.account_id.clone(),
-                adapter_id: self.id.clone(),
-                wallet_key: None,
-                status: crate::core::util::live_status(true, false).to_string(),
-                latency_ms: Some(rtt.as_millis() as u64),
-                equity_usd: snap.equity,
-                available_usd: Some(snap.available),
-                pnl_usd: snap.pnl,
-                currency: self.network.currency().to_string(),
-                positions: snap.positions.clone(),
-                source: if ws_healthy { "ws" } else { "rest" }.to_string(),
-                degraded,
-                error: None,
-                ts: crate::core::util::now_ms(),
-            };
-            map.insert(self.account_id.clone(), live.clone());
-            // P2: update `snapshot` under `self.live.write()` (strict acyclic lock
-            // order `live -> {reconcile, empty_pos_streak, snapshot}`) so a newer WS
-            // snapshot can never be overwritten post-lock by stale REST state.
-            *self.snapshot.lock().unwrap_or_else(|e| e.into_inner()) = snap;
-            if !held_sticky {
-                super::account_ws::set_ws_unknown_upnl_symbols(
-                    &self.account_id,
-                    unknown_upnl_symbols,
-                );
-            }
-            // Acyclic lock order `live -> last_error` (matches `on_positions_frame` / `on_user_stats_frame`).
-            *self.last_error.lock().unwrap_or_else(|e| e.into_inner()) = None;
-            live
-        };
-        crate::venues::common::record_rest_state(
-            &self.rest_ok,
-            &self.last_rest_rtt,
-            true,
-            Some(rtt),
-        );
-        self.orders.note_snapshot(&self.account_id, started);
-        self.bus.publish(crate::bus::AppEvent::AccountLive(live));
-        true
+        self.base.apply_polled_snapshot(
+            &self.snapshot,
+            payload,
+            force,
+            started,
+            |prev| (prev.positions.clone(), prev.pnl),
+            |dst, positions, pnl_usd, held_sticky| {
+                dst.equity = snap.equity;
+                dst.available = snap.available;
+                dst.pnl = pnl_usd;
+                dst.positions = positions.to_vec();
+                if !held_sticky {
+                    super::account_ws::set_ws_unknown_upnl_symbols(
+                        &self.account_id,
+                        unknown_upnl_symbols,
+                    );
+                }
+            },
+        )
     }
 
     async fn poll_account_inner(&self, force: bool) {

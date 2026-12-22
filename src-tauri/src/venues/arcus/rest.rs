@@ -171,76 +171,27 @@ impl ArcusAdapter {
     pub(crate) async fn poll_account_force(&self) {
         self.poll_account_inner(true).await;
     }
-    fn apply_polled_snapshot(&self, mut snap: Snapshot, force: bool, started: Instant) -> bool {
-        if !force && self.reconcile.in_grace(&self.account_id) {
-            return false;
-        }
-        let rtt = started.elapsed();
-        let (ws_healthy, degraded) = {
-            let st = self.ws_state.lock().unwrap_or_else(|e| e.into_inner());
-            (st.is_healthy(), st.degraded)
+    fn apply_polled_snapshot(&self, snap: Snapshot, force: bool, started: Instant) -> bool {
+        let payload = crate::venues::common::LiveSnapshotPayload {
+            equity_usd: snap.equity_usd,
+            available_usd: snap.available_usd,
+            pnl_usd: Some(snap.pnl_usd),
+            currency: "USDG".to_string(),
+            positions: snap.positions,
         };
-        let live = {
-            let mut map = crate::core::util::write_recover(&self.live);
-            if !self.running.load(Ordering::Acquire) {
-                return false;
-            }
-            if !self.reconcile.accept_snapshot(&self.account_id, started) {
-                drop(map);
-                crate::venues::common::record_rest_state(
-                    &self.rest_ok,
-                    &self.last_rest_rtt,
-                    true,
-                    Some(rtt),
-                );
-                return false;
-            }
-            let (prev_positions, prev_pnl) = {
-                let prev = self.snapshot.lock().unwrap_or_else(|e| e.into_inner());
-                (prev.positions.clone(), prev.pnl_usd)
-            };
-            let live_is_empty = map
-                .get(&self.account_id)
-                .map(|l| l.positions.is_empty())
-                .unwrap_or(false);
-            self.apply_flash0_and_schedule_repoll(
-                &prev_positions,
-                prev_pnl,
-                &mut snap.positions,
-                &mut snap.pnl_usd,
-                live_is_empty,
-                force,
-            );
-            let live = crate::core::types::AccountLive {
-                account_id: self.account_id.clone(),
-                adapter_id: self.id.clone(),
-                wallet_key: None,
-                status: crate::core::util::live_status(true, false).to_string(),
-                latency_ms: Some(rtt.as_millis() as u64),
-                equity_usd: snap.equity_usd,
-                available_usd: snap.available_usd,
-                pnl_usd: Some(snap.pnl_usd),
-                currency: "USDG".to_string(),
-                positions: snap.positions.clone(),
-                source: if ws_healthy { "ws" } else { "rest" }.to_string(),
-                degraded,
-                error: None,
-                ts: now_ms(),
-            };
-            map.insert(self.account_id.clone(), live.clone());
-            *self.snapshot.lock().unwrap_or_else(|e| e.into_inner()) = snap;
-            *self.last_error.lock().unwrap_or_else(|e| e.into_inner()) = None;
-            live
-        };
-        crate::venues::common::record_rest_state(
-            &self.rest_ok,
-            &self.last_rest_rtt,
-            true,
-            Some(rtt),
-        );
-        self.orders.note_snapshot(&self.account_id, started);
-        self.bus.publish(crate::bus::AppEvent::AccountLive(live));
-        true
+        self.base.apply_polled_snapshot(
+            &self.snapshot,
+            payload,
+            force,
+            started,
+            |prev| (prev.positions.clone(), Some(prev.pnl_usd)),
+            |dst, positions, pnl_usd, _held_sticky| {
+                dst.equity_usd = snap.equity_usd;
+                dst.available_usd = snap.available_usd;
+                dst.pnl_usd = pnl_usd.unwrap_or(snap.pnl_usd);
+                dst.positions = positions.to_vec();
+            },
+        )
     }
 
     async fn poll_account_inner(&self, force: bool) {

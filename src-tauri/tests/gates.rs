@@ -1867,3 +1867,29 @@ fn wave0_wave1_regression_static_gates_hold() {
     }
 }
 
+/// Blueprint Wave 2A / §6.1 gate: every venue REST poller must route polled
+/// snapshots & Flash-0 stickiness through `VenueBase` (`apply_polled_snapshot`
+/// or `apply_flash0_and_schedule_repoll`), never hand-rolling raw `empty_pos_streak`.
+#[test]
+fn venues_rest_pollers_use_venue_base_snapshot_pipeline() {
+    use std::path::Path;
+    for rel in [
+        "src/venues/arcus/rest.rs",
+        "src/venues/ondoperps/rest.rs",
+        "src/venues/lighter/rest.rs",
+        "src/venues/hyperliquid/rest.rs",
+    ] {
+        let src = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join(rel))
+            .unwrap_or_else(|e| panic!("failed to read {rel}: {e}"));
+        let prod = src.split("#[cfg(test)]\nmod tests").next().unwrap_or(&src);
+        assert!(
+            prod.contains("apply_polled_snapshot(")
+                || prod.contains("apply_flash0_and_schedule_repoll("),
+            "{rel} must route REST snapshots through VenueBase::apply_polled_snapshot or apply_flash0_and_schedule_repoll"
+        );
+        assert!(
+            !prod.contains("apply_flash0_stickiness("),
+            "{rel} must not bypass VenueBase by calling raw apply_flash0_stickiness directly"
+        );
+    }
+}

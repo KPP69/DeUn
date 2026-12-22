@@ -215,6 +215,47 @@ pub struct OrderInfo {
 }
 
 impl OrderInfo {
+
+    /// Construct a baseline `OrderInfo` from an `OrderRequest` + client/account/exchange IDs
+    /// so venue adapters don't repeat 21-field struct literals.
+    pub fn skeleton_from_req(
+        account_id: impl Into<String>,
+        exchange_id: impl Into<String>,
+        client_order_id: impl Into<String>,
+        req: &OrderRequest,
+        status: OrderStatus,
+        ts_ms: i64,
+    ) -> Self {
+        let order_type = if req.is_market.unwrap_or(false) {
+            "market"
+        } else {
+            "limit"
+        };
+        Self {
+            client_order_id: client_order_id.into(),
+            order_id: String::new(),
+            account_id: account_id.into(),
+            exchange_id: exchange_id.into(),
+            symbol: req.symbol.clone(),
+            side: req.side.clone(),
+            order_type: order_type.to_string(),
+            quantity: req.quantity,
+            filled_quantity: 0.0,
+            remaining_quantity: req.quantity,
+            average_fill_price: None,
+            price: req.price,
+            status,
+            trigger_px: req.trigger_px,
+            tpsl: req.tpsl.clone(),
+            error: None,
+            origin: String::new(),
+            created_at: ts_ms,
+            updated_at: ts_ms,
+            reduce_only: req.reduce_only,
+            is_position_tpsl: false,
+        }
+    }
+
     /// Move to a new status, enforcing the legal transitions. Illegal
     /// moves (out of a terminal state, or backwards to Pending /
     /// Submitted) are rejected — a state machine that accepts anything

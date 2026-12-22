@@ -52,6 +52,97 @@ pub(crate) fn body_snippet(text: &str, max_chars: usize) -> &str {
     }
 }
 
+/// Directional price alignment shared across venue adapters:
+/// taker buy / passive sell round up; passive buy / taker sell round down.
+pub fn align_price_directional(
+    price: f64,
+    tick: f64,
+    is_buy: bool,
+    is_taker: bool,
+) -> rust_decimal::Decimal {
+    let p = crate::core::precision::to_decimal(price);
+    let t = crate::core::precision::to_decimal(tick);
+    if is_taker {
+        crate::core::precision::align_price_for_side(p, t, is_buy)
+    } else if is_buy {
+        crate::core::precision::align_down(p, t)
+    } else {
+        crate::core::precision::align_up(p, t)
+    }
+}
+
+/// Classify an HTTP error status from a venue REST endpoint, updating `CoolDown`
+/// on 418 / 429 / 5xx and returning the matching `VenueError`.
+#[allow(dead_code)]
+pub(crate) fn classify_http_status(
+    venue: &str,
+    cool: &CoolDown,
+    status: u16,
+    body: &str,
+) -> crate::core::error::VenueError {
+    if status == 418 {
+        cool.note(Some(418), 120);
+        return crate::core::error::VenueError::RateLimited {
+            code: Some(418),
+            msg: format!("{venue} HTTP 418: {body}"),
+        };
+    }
+    if status == 429 {
+        cool.note(Some(429), 30);
+        return crate::core::error::VenueError::RateLimited {
+            code: Some(429),
+            msg: format!("{venue} HTTP 429: {body}"),
+        };
+    }
+    if status >= 500 {
+        cool.note(Some(status as i64), 10);
+        return crate::core::error::VenueError::transport(format!("{venue} HTTP {status}: {body}"));
+    }
+    crate::core::error::VenueError::rejected(format!("{venue} HTTP {status}: {body}"))
+}
+
+/// Generic Stale-While-Revalidate cache with bounded size eviction.
+pub(crate) struct SwrCache<V: Clone> {
+    ttl: Duration,
+    max_entries: usize,
+    entries: Mutex<std::collections::HashMap<String, (V, Instant)>>,
+}
+
+#[allow(dead_code)]
+impl<V: Clone> SwrCache<V> {
+    pub(crate) fn new(ttl: Duration, max_entries: usize) -> Self {
+        Self {
+            ttl,
+            max_entries: max_entries.max(16),
+            entries: Mutex::new(std::collections::HashMap::new()),
+        }
+    }
+
+    pub(crate) fn get_fresh(&self, key: &str) -> Option<V> {
+        let map = crate::core::util::lock_recover(&self.entries);
+        map.get(key)
+            .filter(|(_, ts)| ts.elapsed() < self.ttl)
+            .map(|(v, _)| v.clone())
+    }
+
+    pub(crate) fn get_stale(&self, key: &str) -> Option<(V, bool)> {
+        let map = crate::core::util::lock_recover(&self.entries);
+        map.get(key)
+            .map(|(v, ts)| (v.clone(), ts.elapsed() < self.ttl))
+    }
+
+    pub(crate) fn put(&self, key: String, value: V) {
+        let mut map = crate::core::util::lock_recover(&self.entries);
+        if map.len() >= self.max_entries {
+            map.retain(|_, (_, ts)| ts.elapsed() < self.ttl);
+            if map.len() >= self.max_entries {
+                map.clear();
+            }
+        }
+        map.insert(key, (value, Instant::now()));
+    }
+}
+
 /// Flash-0 position stickiness: require 2 consecutive empty snapshots before
 /// clearing a previously non-zero position list — unless `live_is_empty` or `force`.
 /// Returns `true` when `prev` was held sticky for this poll.
@@ -1082,6 +1173,101 @@ impl VenueBase {
             }
         }
         held_sticky
+    }
+
+    /// Unified REST polled-snapshot pipeline shared by `arcus`, `ondoperps`, and `lighter`.
+    /// Preserves strict acyclic lock order `live -> {reconcile, empty_pos_streak, snapshot, last_error}`
+    /// and schedules any 1s Flash-0 re-poll outside the `live` write lock.
+    pub(crate) fn apply_polled_snapshot<S, FPrev, FCommit>(
+        &self,
+        snapshot_lock: &Mutex<S>,
+        mut payload: LiveSnapshotPayload,
+        force: bool,
+        started: Instant,
+        prev_extract: FPrev,
+        commit_snapshot: FCommit,
+    ) -> bool
+    where
+        FPrev: FnOnce(&S) -> (Vec<crate::core::types::LivePosition>, Option<f64>),
+        FCommit: FnOnce(&mut S, &[crate::core::types::LivePosition], Option<f64>, bool),
+    {
+        if !force && self.reconcile.in_grace(&self.account_id) {
+            return false;
+        }
+        let rtt = started.elapsed();
+        let (ws_healthy, degraded) = {
+            let st = crate::core::util::lock_recover(&self.ws_state);
+            (st.is_healthy(), st.degraded)
+        };
+        let (live, held_sticky) = {
+            let mut map = crate::core::util::write_recover(&self.live);
+            if !self.running.load(Ordering::Acquire) {
+                return false;
+            }
+            if !self.reconcile.accept_snapshot(&self.account_id, started) {
+                drop(map);
+                record_rest_state(&self.rest_ok, &self.last_rest_rtt, true, Some(rtt));
+                return false;
+            }
+            let (prev_positions, prev_pnl) = {
+                let prev = crate::core::util::lock_recover(snapshot_lock);
+                prev_extract(&prev)
+            };
+            let live_is_empty = map
+                .get(&self.account_id)
+                .map(|l| l.positions.is_empty())
+                .unwrap_or(false);
+            let held_sticky = {
+                let mut streak = crate::core::util::lock_recover(&self.empty_pos_streak);
+                apply_flash0_stickiness(
+                    &prev_positions,
+                    &mut payload.positions,
+                    &mut streak,
+                    live_is_empty,
+                    force,
+                )
+            };
+            if held_sticky {
+                payload.pnl_usd = prev_pnl;
+            }
+            let live = crate::core::types::AccountLive {
+                account_id: self.account_id.clone(),
+                adapter_id: self.id.clone(),
+                wallet_key: None,
+                status: crate::core::util::live_status(true, false).to_string(),
+                latency_ms: Some(rtt.as_millis() as u64),
+                equity_usd: payload.equity_usd,
+                available_usd: payload.available_usd,
+                pnl_usd: payload.pnl_usd,
+                currency: payload.currency,
+                positions: payload.positions.clone(),
+                source: if ws_healthy { "ws" } else { "rest" }.to_string(),
+                degraded,
+                error: None,
+                ts: crate::core::util::now_ms(),
+            };
+            map.insert(self.account_id.clone(), live.clone());
+            {
+                let mut snap_guard = crate::core::util::lock_recover(snapshot_lock);
+                commit_snapshot(&mut snap_guard, &payload.positions, payload.pnl_usd, held_sticky);
+            }
+            *crate::core::util::lock_recover(&self.last_error) = None;
+            (live, held_sticky)
+        };
+        if held_sticky {
+            let running = Arc::clone(&self.running);
+            let wake = Arc::clone(&self.wake);
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                if running.load(Ordering::Acquire) {
+                    wake.notify_one();
+                }
+            });
+        }
+        record_rest_state(&self.rest_ok, &self.last_rest_rtt, true, Some(rtt));
+        self.orders.note_snapshot(&self.account_id, started);
+        self.bus.publish(crate::bus::AppEvent::AccountLive(live));
+        true
     }
 }
 
