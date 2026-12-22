@@ -60,7 +60,7 @@
 
 ## 六、费率对冲轮换策略（`kind = "rotation"`）
 
-移植并泛化自 `Parallax-Hedge v1.12.0`，支持 DeUn 全量 6 家永续合约交易所，**纯自动模式**（无手动选标切换），前端统一通过「信号数据」入口查看按综合最优自动排序的共同标的池。
+移植并泛化自 `Parallax-Hedge v1.12.0`，支持 DeUn 全量 5 家永续合约交易所，**纯自动模式**（无手动选标切换），前端统一通过「信号数据」入口查看按综合最优自动排序的共同标的池。
 
 ### 1. 模块分层（`src-tauri/src/strategy/`）
 - `src-tauri/src/strategy/common.rs`：`spread/` 与 `rotation/` 共享的 fail-closed 原生标的解析（`lookup_venue_native_symbol` / `resolve_pair_leg_symbols`）、健康快照校验与平仓确认释放租约原语；两者严禁互相直接导入。
