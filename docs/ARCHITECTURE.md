@@ -6,7 +6,7 @@
 
 | 目录 | 职责 |
 | --- | --- |
-| `src/pages/` | 5 个固定业务页（`React.lazy` 按路由懒加载，主 JS gzip `~83.5 kB`） |
+| `src/pages/` | 5 个固定业务页（`React.lazy` 按路由懒加载，主 JS gzip `~75.6 kB`） |
 | `src/components/ui/` | 基础组件库（原生控件边界由 `src/__tests__/gates.test.ts` 守门） |
 | `src/components/` | 壳层、控制台与业务子组件（`strategy/shared/` 公共壳层 + `strategy/spread/`、`strategy/rotation/` 严格隔离） |
 | `src/hooks/` | `useLiveStream`（5 Hz BBO `market://books`）、`useTradingData`、`useStrategies`、`useKeyedAction` |
@@ -23,7 +23,7 @@
 | `src-tauri/src/bus/` | 内存事件总线（`BookSlot` 每币对独立槽位零全局锁）与 5 Hz BBO `market://books` 节流推送 |
 | `src-tauri/src/vault/` | `./data/vault.key` + `vault.enc`（`ring::aead::AES_256_GCM`，已移除冗余 `aes-gcm` 依赖） |
 | `src-tauri/src/accounts/` | 账户 CRUD 与凭证边界校验 |
-| `src-tauri/src/venues/` | 6 家 DEX 适配器（组合 `VenueBase`）+ `common.rs`（`apply_polled_snapshot` / `align_price_directional` / `SwrCache` / `PrivateWsHandler`）+ `hyperliquid/signing.rs`（带 64 槽有界 `SigningKey` 缓存） |
+| `src-tauri/src/venues/` | 5 家 DEX 适配器（组合 `VenueBase`）+ `common.rs`（`apply_polled_snapshot` / `align_price_directional` / `SwrCache` / `PrivateWsHandler`）+ `hyperliquid/signing.rs`（带 64 槽有界 `SigningKey` 缓存） |
 | `src-tauri/src/market/` | 双层索引目录（`catalog.rs`，含 `BackoffMap`）与账户唯一写者（`sync.rs`） |
 | `src-tauri/src/data_engine/` | SQLite WAL（`mod.rs`，含 `PRAGMA user_version` v1 迁移与 `ORDER_WRITER_CRITICAL_BACKLOG` 写者背压上限）与行情 WS |
 | `src-tauri/src/store/` | 内存订单/成交存储（`orders.rs`，`VecDeque` O(1) 终态淘汰） |

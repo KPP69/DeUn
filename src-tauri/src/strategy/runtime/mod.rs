@@ -1587,73 +1587,7 @@ pub async fn close_strategy_positions_with_context(
     let open_a = !crate::core::precision::is_order_flat(net_a, step_a);
     let open_b = !crate::core::precision::is_order_flat(net_b, step_b);
     if !open_a && !open_b {
-        if !leg_a.symbol.trim().is_empty() {
-            let _ = crate::execution::cancel_open_orders_for_leg_with_protect(
-                exec,
-                &leg_a.account_id,
-                &leg_a.symbol,
-                true,
-            )
-            .await;
-        }
-        if !leg_b.symbol.trim().is_empty() {
-            let _ = crate::execution::cancel_open_orders_for_leg_with_protect(
-                exec,
-                &leg_b.account_id,
-                &leg_b.symbol,
-                true,
-            )
-            .await;
-        }
-        if is_rotation {
-            let idle = super::rotation::state_machine::RotationState {
-                phase: super::rotation::state_machine::RotationPhase::Idle,
-                cycle_count: rot_state.as_ref().map(|s| s.cycle_count).unwrap_or(0),
-                symbol_cooldowns: rot_state
-                    .as_ref()
-                    .map(|s| s.symbol_cooldowns.clone())
-                    .unwrap_or_default(),
-                ..Default::default()
-            };
-            if let Err(e) = super::rotation::store::save_rotation_state(
-                db,
-                strategy_id,
-                &idle,
-                inst.record_only,
-                now_ms(),
-            ) {
-                tracing::warn!("[manual_close] reset rotation_state failed for {strategy_id}: {e}");
-                exec.bus.log(
-                    "warn",
-                    "策略",
-                    format!("[手动平仓] 重置轮换状态失败：{e}"),
-                );
-            }
-            if let Some(cache) = rotation_cache {
-                cache.evict(strategy_id);
-            }
-            if inst.active_symbol.is_some() {
-                if let Err(e) = update_active_symbol(db, strategy_id, None, None, None) {
-                    tracing::warn!("[manual_close] clear active_symbol failed for {strategy_id}: {e}");
-                    exec.bus.log(
-                        "warn",
-                        "策略",
-                        format!("[手动平仓] 清理活跃标的失败：{e}"),
-                    );
-                }
-            }
-            invalidate_strategy_cache(db);
-        } else if inst.mode == "auto" && inst.active_symbol.is_some() {
-            if let Err(e) = update_active_symbol(db, strategy_id, None, None, None) {
-                tracing::warn!("[manual_close] clear active_symbol failed for {strategy_id}: {e}");
-                exec.bus.log(
-                    "warn",
-                    "策略",
-                    format!("[手动平仓] 清理自动模式活跃标的失败：{e}"),
-                );
-            }
-            invalidate_strategy_cache(db);
-        }
+        reset_post_close_state(exec, db, &inst, leg_a, leg_b, rot_state.as_ref(), rotation_cache).await;
         if let Some(map) = open_rounds {
             if let Some(removed) =
                 crate::strategy::round_tracker::mutate_and_persist_open_rounds(
@@ -1675,52 +1609,8 @@ pub async fn close_strategy_positions_with_context(
         return Ok("当前无持仓需要平仓".to_string());
     }
 
-    let pnl_of = |auth: &[crate::core::types::LivePosition],
-                  live: &Option<crate::core::types::AccountLive>,
-                  sym: &str|
-     -> f64 {
-        auth.iter()
-            .find(|p| p.symbol.eq_ignore_ascii_case(sym))
-            .map(|p| p.unrealized_pnl)
-            .or_else(|| {
-                live.as_ref()
-                    .and_then(|l| l.positions.iter().find(|p| p.symbol.eq_ignore_ascii_case(sym)))
-                    .map(|p| p.unrealized_pnl)
-            })
-            .unwrap_or(0.0)
-    };
-    let entry_px_of = |auth: &[crate::core::types::LivePosition],
-                       live: &Option<crate::core::types::AccountLive>,
-                       sym: &str|
-     -> Option<f64> {
-        auth.iter()
-            .find(|p| p.symbol.eq_ignore_ascii_case(sym))
-            .map(|p| p.entry_price)
-            .filter(|px| px.is_finite() && *px > 0.0)
-            .or_else(|| {
-                live.as_ref()
-                    .and_then(|l| l.positions.iter().find(|p| p.symbol.eq_ignore_ascii_case(sym)))
-                    .map(|p| p.entry_price)
-                    .filter(|px| px.is_finite() && *px > 0.0)
-            })
-    };
-    let mark_of = |auth: &[crate::core::types::LivePosition],
-                   live: &Option<crate::core::types::AccountLive>,
-                   ex: &str,
-                   sym: &str|
-     -> f64 {
-        auth.iter()
-            .find(|p| p.symbol.eq_ignore_ascii_case(sym))
-            .map(|p| p.mark_price)
-            .filter(|px| px.is_finite() && *px > 0.0)
-            .unwrap_or_else(|| rescue::fallback_px_for(exec, live.as_ref(), ex, sym))
-    };
-    let mark_a = mark_of(&pa, &live_a, &leg_a.exchange_id, &leg_a.symbol);
-    let mark_b = mark_of(&pb, &live_b, &leg_b.exchange_id, &leg_b.symbol);
-    let upnl_a = pnl_of(&pa, &live_a, &leg_a.symbol);
-    let upnl_b = pnl_of(&pb, &live_b, &leg_b.symbol);
-    let entry_a = entry_px_of(&pa, &live_a, &leg_a.symbol);
-    let entry_b = entry_px_of(&pb, &live_b, &leg_b.symbol);
+    let (mark_a, upnl_a, entry_a) = leg_position_metrics(exec, &pa, &live_a, leg_a);
+    let (mark_b, upnl_b, entry_b) = leg_position_metrics(exec, &pb, &live_b, leg_b);
     let origin = format!("strategy:{strategy_id}");
 
     let fut_a = async {
@@ -1780,127 +1670,31 @@ pub async fn close_strategy_positions_with_context(
         .unwrap_or_else(|| inst.params.effective_fee_b() / 10_000.0);
 
     let mut succeeded_leg: Option<(crate::strategy::round_tracker::ClosedLeg, f64, f64)> = None;
-    if let Some(res) = ra {
+    for (res, which, label, sym, mark, net, fee_rate, entry, upnl, exit_px_slot) in [
+        (ra, crate::strategy::round_tracker::ClosedLeg::LegA, "A", &leg_a.symbol, mark_a, net_a, fee_rate_a, entry_a, upnl_a, &mut exit_px_a),
+        (rb, crate::strategy::round_tracker::ClosedLeg::LegB, "B", &leg_b.symbol, mark_b, net_b, fee_rate_b, entry_b, upnl_b, &mut exit_px_b),
+    ] {
+        let Some(res) = res else { continue };
         match res {
             Ok(info) => {
                 closed_legs += 1;
-                let px = info.average_fill_price.or(info.price).unwrap_or(mark_a);
-                exit_px_a = px;
-                let qty = if info.filled_quantity > 0.0 {
-                    info.filled_quantity
-                } else {
-                    net_a.abs()
-                };
-                succeeded_leg = Some((crate::strategy::round_tracker::ClosedLeg::LegA, px, qty));
+                let px = info.average_fill_price.or(info.price).unwrap_or(mark);
+                *exit_px_slot = px;
+                let qty = if info.filled_quantity > 0.0 { info.filled_quantity } else { net.abs() };
+                succeeded_leg = Some((which, px, qty));
                 notional_usd += qty * px;
-                exit_fee_usd += qty * px * fee_rate_a;
-                let leg_pnl_a = match (
-                    entry_a,
-                    info.average_fill_price.filter(|p| p.is_finite() && *p > 0.0),
-                ) {
-                    (Some(ep), Some(fp)) => net_a.signum() * qty * (fp - ep),
-                    _ => upnl_a,
+                exit_fee_usd += qty * px * fee_rate;
+                realized_pnl += match (entry, info.average_fill_price.filter(|p| p.is_finite() && *p > 0.0)) {
+                    (Some(ep), Some(fp)) => net.signum() * qty * (fp - ep),
+                    _ => upnl,
                 };
-                realized_pnl += leg_pnl_a;
             }
-            Err(e) => errors.push(format!("A 腿（{}）平仓失败：{e}", leg_a.symbol)),
-        }
-    }
-    if let Some(res) = rb {
-        match res {
-            Ok(info) => {
-                closed_legs += 1;
-                let px = info.average_fill_price.or(info.price).unwrap_or(mark_b);
-                exit_px_b = px;
-                let qty = if info.filled_quantity > 0.0 {
-                    info.filled_quantity
-                } else {
-                    net_b.abs()
-                };
-                succeeded_leg = Some((crate::strategy::round_tracker::ClosedLeg::LegB, px, qty));
-                notional_usd += qty * px;
-                exit_fee_usd += qty * px * fee_rate_b;
-                let leg_pnl_b = match (
-                    entry_b,
-                    info.average_fill_price.filter(|p| p.is_finite() && *p > 0.0),
-                ) {
-                    (Some(ep), Some(fp)) => net_b.signum() * qty * (fp - ep),
-                    _ => upnl_b,
-                };
-                realized_pnl += leg_pnl_b;
-            }
-            Err(e) => errors.push(format!("B 腿（{}）平仓失败：{e}", leg_b.symbol)),
+            Err(e) => errors.push(format!("{label} 腿（{sym}）平仓失败：{e}")),
         }
     }
 
     if errors.is_empty() {
-        if !leg_a.symbol.trim().is_empty() {
-            let _ = crate::execution::cancel_open_orders_for_leg_with_protect(
-                exec,
-                &leg_a.account_id,
-                &leg_a.symbol,
-                true,
-            )
-            .await;
-        }
-        if !leg_b.symbol.trim().is_empty() {
-            let _ = crate::execution::cancel_open_orders_for_leg_with_protect(
-                exec,
-                &leg_b.account_id,
-                &leg_b.symbol,
-                true,
-            )
-            .await;
-        }
-        if is_rotation {
-            let idle = super::rotation::state_machine::RotationState {
-                phase: super::rotation::state_machine::RotationPhase::Idle,
-                cycle_count: rot_state.as_ref().map(|s| s.cycle_count).unwrap_or(0),
-                symbol_cooldowns: rot_state
-                    .as_ref()
-                    .map(|s| s.symbol_cooldowns.clone())
-                    .unwrap_or_default(),
-                ..Default::default()
-            };
-            if let Err(e) = super::rotation::store::save_rotation_state(
-                db,
-                strategy_id,
-                &idle,
-                inst.record_only,
-                now_ms(),
-            ) {
-                tracing::warn!("[manual_close] reset rotation_state failed for {strategy_id}: {e}");
-                exec.bus.log(
-                    "warn",
-                    "策略",
-                    format!("[手动平仓] 重置轮换状态失败：{e}"),
-                );
-            }
-            if let Some(cache) = rotation_cache {
-                cache.evict(strategy_id);
-            }
-            if inst.active_symbol.is_some() {
-                if let Err(e) = update_active_symbol(db, strategy_id, None, None, None) {
-                    tracing::warn!("[manual_close] clear active_symbol failed for {strategy_id}: {e}");
-                    exec.bus.log(
-                        "warn",
-                        "策略",
-                        format!("[手动平仓] 清理活跃标的失败：{e}"),
-                    );
-                }
-            }
-            invalidate_strategy_cache(db);
-        } else if inst.mode == "auto" && inst.active_symbol.is_some() {
-            if let Err(e) = update_active_symbol(db, strategy_id, None, None, None) {
-                tracing::warn!("[manual_close] clear active_symbol failed for {strategy_id}: {e}");
-                exec.bus.log(
-                    "warn",
-                    "策略",
-                    format!("[手动平仓] 清理自动模式活跃标的失败：{e}"),
-                );
-            }
-            invalidate_strategy_cache(db);
-        }
+        reset_post_close_state(exec, db, &inst, leg_a, leg_b, rot_state.as_ref(), rotation_cache).await;
     }
 
     if !errors.is_empty() {
@@ -2130,6 +1924,78 @@ pub async fn close_strategy_positions_with_context(
     Ok(summary)
 }
 
+
+async fn reset_post_close_state(
+    exec: &ExecDeps,
+    db: &DataEngine,
+    inst: &StrategyInstance,
+    leg_a: &super::LegRef,
+    leg_b: &super::LegRef,
+    rot_state: Option<&super::rotation::state_machine::RotationState>,
+    rotation_cache: Option<&super::rotation::exec::RotationRuntimeCache>,
+) {
+    for leg in [leg_a, leg_b] {
+        if !leg.symbol.trim().is_empty() {
+            let _ = crate::execution::cancel_open_orders_for_leg_with_protect(
+                exec,
+                &leg.account_id,
+                &leg.symbol,
+                true,
+            )
+            .await;
+        }
+    }
+    if inst.kind == "rotation" {
+        let idle = super::rotation::state_machine::RotationState {
+            phase: super::rotation::state_machine::RotationPhase::Idle,
+            cycle_count: rot_state.map(|s| s.cycle_count).unwrap_or(0),
+            symbol_cooldowns: rot_state.map(|s| s.symbol_cooldowns.clone()).unwrap_or_default(),
+            ..Default::default()
+        };
+        if let Err(e) = super::rotation::store::save_rotation_state(db, &inst.id, &idle, inst.record_only, now_ms()) {
+            tracing::warn!("[manual_close] reset rotation_state failed for {}: {e}", inst.id);
+            exec.bus.log("warn", "策略", format!("[手动平仓] 重置轮换状态失败：{e}"));
+        }
+        if let Some(cache) = rotation_cache {
+            cache.evict(&inst.id);
+        }
+        if inst.active_symbol.is_some() {
+            if let Err(e) = update_active_symbol(db, &inst.id, None, None, None) {
+                tracing::warn!("[manual_close] clear active_symbol failed for {}: {e}", inst.id);
+                exec.bus.log("warn", "策略", format!("[手动平仓] 清理活跃标的失败：{e}"));
+            }
+        }
+        invalidate_strategy_cache(db);
+    } else if inst.mode == "auto" && inst.active_symbol.is_some() {
+        if let Err(e) = update_active_symbol(db, &inst.id, None, None, None) {
+            tracing::warn!("[manual_close] clear active_symbol failed for {}: {e}", inst.id);
+            exec.bus.log("warn", "策略", format!("[手动平仓] 清理自动模式活跃标的失败：{e}"));
+        }
+        invalidate_strategy_cache(db);
+    }
+}
+
+fn leg_position_metrics(
+    exec: &ExecDeps,
+    auth: &[crate::core::types::LivePosition],
+    live: &Option<crate::core::types::AccountLive>,
+    leg: &super::LegRef,
+) -> (f64, f64, Option<f64>) {
+    let find_auth = auth.iter().find(|p| p.symbol.eq_ignore_ascii_case(&leg.symbol));
+    let find_live = live
+        .as_ref()
+        .and_then(|l| l.positions.iter().find(|p| p.symbol.eq_ignore_ascii_case(&leg.symbol)));
+    let mark = find_auth
+        .map(|p| p.mark_price)
+        .filter(|px| px.is_finite() && *px > 0.0)
+        .unwrap_or_else(|| rescue::fallback_px_for(exec, live.as_ref(), &leg.exchange_id, &leg.symbol));
+    let upnl = find_auth.or(find_live).map(|p| p.unrealized_pnl).unwrap_or(0.0);
+    let entry = find_auth
+        .map(|p| p.entry_price)
+        .filter(|px| px.is_finite() && *px > 0.0)
+        .or_else(|| find_live.map(|p| p.entry_price).filter(|px| px.is_finite() && *px > 0.0));
+    (mark, upnl, entry)
+}
 
 /// P0-4: Resolve a venue-native symbol for manual close without ever falling back
 /// to a bare `base_symbol` (e.g. "BTC") that could falsely compare flat against

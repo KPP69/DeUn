@@ -1013,6 +1013,33 @@ impl RealtimeEngine {
                 self.subscribed.insert(sym.to_string());
                 Ok(true)
             }
+
+            async fn resubscribe<S>(
+                &mut self,
+                write: &mut S,
+                sym: &str,
+            ) -> Result<(), (String, bool)>
+            where
+                S: futures_util::Sink<Message, Error = tokio_tungstenite::tungstenite::Error>
+                    + Unpin,
+            {
+                let mid = self.lighter_sym_to_id.get(sym).copied();
+                let unsub_id = self.req_id;
+                self.req_id += 1;
+                if let Some(unsub) = build_unsubscribe_msg(self.kind, sym, mid, unsub_id) {
+                    crate::net::ws::ws_send_timeout(write, Message::Text(unsub.into()))
+                        .await
+                        .map_err(|e| (format!("重订阅退订发送失败：{e}"), false))?;
+                }
+                let sub_id = self.req_id;
+                self.req_id += 1;
+                if let Some(sub) = build_subscribe_msg(self.kind, sym, mid, sub_id) {
+                    crate::net::ws::ws_send_timeout(write, Message::Text(sub.into()))
+                        .await
+                        .map_err(|e| (format!("重订阅发送失败：{e}"), false))?;
+                }
+                Ok(())
+            }
         }
 
         let mut sub_ctx = MuxSubCtx {
@@ -1191,14 +1218,23 @@ impl RealtimeEngine {
                             // Hot-path zero-copy typed parser for high-frequency L2 frames
                             // (Hyperliquid l2Book / Lighter order_book): skips serde_json::Value
                             // tree allocation and reuses per-connection scratch Vecs.
-                            if kind == StreamKind::Hyperliquid {
-                                if let Some(coin) = crate::venues::hyperliquid::stream::try_parse_hl_l2book_str(
-                                    text.as_str(),
-                                    &mut scratch_bids,
-                                    &mut scratch_asks,
-                                ) {
-                                    if sub_ctx.subscribed.contains(coin) {
-                                        let key = (exchange_id.to_string(), coin.to_string());
+                            if kind == StreamKind::Hyperliquid || kind == StreamKind::Arcus {
+                                let fast_sym = if kind == StreamKind::Hyperliquid {
+                                    crate::venues::hyperliquid::stream::try_parse_hl_l2book_str(
+                                        text.as_str(),
+                                        &mut scratch_bids,
+                                        &mut scratch_asks,
+                                    )
+                                } else {
+                                    crate::venues::arcus::stream::try_parse_arcus_l2_str(
+                                        text.as_str(),
+                                        &mut scratch_bids,
+                                        &mut scratch_asks,
+                                    )
+                                };
+                                if let Some(sym) = fast_sym {
+                                    if sub_ctx.subscribed.contains(sym) {
+                                        let key = (exchange_id.to_string(), sym.to_string());
                                         let book = books.entry(key.1.clone()).or_default();
                                         if let Err(gap) = book.apply_snapshot(&scratch_bids, &scratch_asks) {
                                             book.clear();
@@ -1297,60 +1333,10 @@ impl RealtimeEngine {
                                                 FrameAction::Resubscribe => {
                                                     book.clear();
                                                     self.clear_stream_state(&key);
-                                                    let mid = sub_ctx.lighter_sym_to_id.get(&sym).copied();
-                                                    let unsub_id = sub_ctx.req_id;
-                                                    sub_ctx.req_id += 1;
-                                                    if let Some(unsub) = build_unsubscribe_msg(kind, &sym, mid, unsub_id) {
-                                                        if let Err(e) = crate::net::ws::ws_send_timeout(&mut write, Message::Text(unsub.into())).await {
-                                                            return Err((format!("重订阅退订发送失败：{e}"), false));
-                                                        }
-                                                    }
-                                                    let sub_id = sub_ctx.req_id;
-                                                    sub_ctx.req_id += 1;
-                                                    if let Some(sub) = build_subscribe_msg(kind, &sym, mid, sub_id) {
-                                                        if let Err(e) = crate::net::ws::ws_send_timeout(&mut write, Message::Text(sub.into())).await {
-                                                            return Err((format!("重订阅发送失败：{e}"), false));
-                                                        }
-                                                    }
+                                                    sub_ctx.resubscribe(&mut write, &sym).await?;
                                                 }
                                                 FrameAction::None => {}
                                             }
-                                        }
-                                    }
-                                    continue;
-                                }
-                            } else if kind == StreamKind::Arcus {
-                                if let Some(sym) = crate::venues::arcus::stream::try_parse_arcus_l2_str(
-                                    text.as_str(),
-                                    &mut scratch_bids,
-                                    &mut scratch_asks,
-                                ) {
-                                    if sub_ctx.subscribed.contains(sym) {
-                                        let key = (exchange_id.to_string(), sym.to_string());
-                                        let book = books.entry(key.1.clone()).or_default();
-                                        if let Err(gap) = book.apply_snapshot(&scratch_bids, &scratch_asks) {
-                                            book.clear();
-                                            self.clear_stream_state(&key);
-                                            self.bus.log(
-                                                "warn",
-                                                "行情",
-                                                format!(
-                                                    "[公共 WS] {} {} 快照异常（{gap}），已清空盘口等待重连/新快照",
-                                                    crate::core::util::exchange_label(&key.0),
-                                                    key.1
-                                                ),
-                                            );
-                                        } else {
-                                            let slot = Arc::clone(
-                                                slots
-                                                    .entry(key.1.clone())
-                                                    .or_insert_with(|| self.bus.get_or_register_slot(&key.0, &key.1)),
-                                            );
-                                            self.publish_slot_if_wanted(
-                                                &key,
-                                                &slot,
-                                                book.to_book(&key.0, &key.1, 10, now_ms()),
-                                            );
                                         }
                                     }
                                     continue;
@@ -1421,21 +1407,7 @@ impl RealtimeEngine {
                                     // C9: clear primed state + cached book on nonce gap / crossed book so
                                     // `exchange_alive` cannot keep a corrupted book "fresh".
                                     self.clear_stream_state(&key);
-                                    let mid = sub_ctx.lighter_sym_to_id.get(&sym).copied();
-                                    let unsub_id = sub_ctx.req_id;
-                                    sub_ctx.req_id += 1;
-                                    if let Some(unsub) = build_unsubscribe_msg(kind, &sym, mid, unsub_id) {
-                                        if let Err(e) = crate::net::ws::ws_send_timeout(&mut write, Message::Text(unsub.into())).await {
-                                            return Err((format!("重订阅退订发送失败：{e}"), false));
-                                        }
-                                    }
-                                    let sub_id = sub_ctx.req_id;
-                                    sub_ctx.req_id += 1;
-                                    if let Some(sub) = build_subscribe_msg(kind, &sym, mid, sub_id) {
-                                        if let Err(e) = crate::net::ws::ws_send_timeout(&mut write, Message::Text(sub.into())).await {
-                                            return Err((format!("重订阅发送失败：{e}"), false));
-                                        }
-                                    }
+                                    sub_ctx.resubscribe(&mut write, &sym).await?;
                                 }
                                 FrameAction::None => {}
                             }

@@ -649,62 +649,7 @@ impl OrderStore {
             if !was_terminal {
                 sanitize_order_fields(&mut info);
                 if let Some(prev) = existing {
-                    // P1 #6 / #11: enforce monotonic `filled_quantity` unconditionally
-                    // (even on terminal transitions such as `Canceled` after a partial fill),
-                    // while preserving the incoming terminal status and never regressing
-                    // `PartiallyFilled` back to `Open`/`Submitted`/`Unresolved`.
-                    if !info.filled_quantity.is_finite()
-                        || info.filled_quantity < prev.filled_quantity
-                    {
-                        info.filled_quantity = prev.filled_quantity;
-                        if info.quantity < prev.filled_quantity {
-                            info.quantity = prev.quantity;
-                        }
-                        info.remaining_quantity =
-                            (info.quantity - info.filled_quantity).max(0.0);
-                        sanitize_order_fields(&mut info);
-                        if !info.status.is_terminal() {
-                            info.status = prev.status;
-                        }
-                        if prev.average_fill_price.is_some() {
-                            info.average_fill_price = prev.average_fill_price;
-                        }
-                    } else if !info.status.is_terminal()
-                        && prev.status == OrderStatus::PartiallyFilled
-                        && matches!(
-                            info.status,
-                            OrderStatus::Pending
-                                | OrderStatus::Submitted
-                                | OrderStatus::Open
-                                | OrderStatus::Unresolved
-                        )
-                    {
-                        info.status = OrderStatus::PartiallyFilled;
-                    } else if !info.status.is_terminal()
-                        && prev.status == OrderStatus::Open
-                        && matches!(
-                            info.status,
-                            OrderStatus::Pending | OrderStatus::Submitted | OrderStatus::Unresolved
-                        )
-                    {
-                        info.status = OrderStatus::Open;
-                    }
-                    if info.order_id.is_empty() && !prev.order_id.is_empty() {
-                        info.order_id = prev.order_id.clone();
-                    }
-                    if info.average_fill_price.is_none() {
-                        if let Some(prev_avg) = prev.average_fill_price {
-                            info.average_fill_price = Some(prev_avg);
-                        }
-                    }
-                    info.reduce_only |= prev.reduce_only;
-                    info.is_position_tpsl |= prev.is_position_tpsl;
-                    if info.trigger_px.is_none() {
-                        info.trigger_px = prev.trigger_px;
-                    }
-                    if info.tpsl.is_none() {
-                        info.tpsl = prev.tpsl.clone();
-                    }
+                    merge_order_monotonic(&mut info, prev, false);
                 }
                 let is_term = info.status.is_terminal();
                 if is_term {
@@ -1968,11 +1913,7 @@ impl OrderStore {
                     // query can never overwrite another's ownership by client_order_id.
                     merged.account_id = stored.account_id.clone();
                     merged.exchange_id = stored.exchange_id.clone();
-                    merged.reduce_only |= stored.reduce_only;
-                    merged.is_position_tpsl |= stored.is_position_tpsl;
-                    if merged.order_id.is_empty() && !stored.order_id.is_empty() {
-                        merged.order_id = stored.order_id.clone();
-                    }
+                    merged.origin = stored.origin.clone();
                     if merged.price.is_none() {
                         merged.price = stored.price;
                     }
@@ -1982,61 +1923,9 @@ impl OrderStore {
                     let incoming_filled_invalid =
                         !merged.filled_quantity.is_finite() || merged.filled_quantity < 0.0;
                     sanitize_order_fields(&mut merged);
-                    // M3: enforce monotonic `filled_quantity` and never allow an
-                    // out-of-order REST `Open(0)` to regress a newer `PartiallyFilled`.
-                    if incoming_filled_invalid || merged.filled_quantity < stored.filled_quantity {
-                        merged.filled_quantity = stored.filled_quantity;
-                        if merged.quantity < stored.filled_quantity {
-                            merged.quantity = stored.quantity;
-                        }
-                        merged.remaining_quantity =
-                            (merged.quantity - merged.filled_quantity).max(0.0);
-                        sanitize_order_fields(&mut merged);
-                        if !merged.status.is_terminal() {
-                            merged.status = stored.status;
-                        }
-                        if stored.average_fill_price.is_some() {
-                            merged.average_fill_price = stored.average_fill_price;
-                        }
-                    }
-                    // Restore stored price if sanitize_order_fields cleared an invalid incoming price.
+                    merge_order_monotonic(&mut merged, stored, incoming_filled_invalid);
                     if merged.price.is_none() {
                         merged.price = stored.price;
-                    }
-                    // Unconditionally preserve known average_fill_price whenever the query omits it.
-                    if merged.average_fill_price.is_none() {
-                        merged.average_fill_price = stored.average_fill_price;
-                    }
-                    if stored.status == OrderStatus::PartiallyFilled
-                        && matches!(
-                            merged.status,
-                            OrderStatus::Pending
-                                | OrderStatus::Submitted
-                                | OrderStatus::Open
-                                | OrderStatus::Unresolved
-                        )
-                    {
-                        merged.status = OrderStatus::PartiallyFilled;
-                    } else if stored.status == OrderStatus::Open
-                        && matches!(
-                            merged.status,
-                            OrderStatus::Pending | OrderStatus::Submitted | OrderStatus::Unresolved
-                        )
-                    {
-                        merged.status = OrderStatus::Open;
-                    }
-                    // Origin is local bookkeeping, never exchange state:
-                    // a query result must not overwrite it (a strategy
-                    // order stays "strategy:<id>" after reconciliation).
-                    merged.origin = stored.origin.clone();
-                    // Same for the trigger fields: the exchange may not
-                    // report tp/sl (plain openOrders gives "Trigger
-                    // Market"), but the placement intent knew them.
-                    if merged.trigger_px.is_none() {
-                        merged.trigger_px = stored.trigger_px;
-                    }
-                    if merged.tpsl.is_none() {
-                        merged.tpsl = stored.tpsl.clone();
                     }
                     // F4: leaving Unresolved/Submitted for a terminal state clears
                     // the strike entry, whatever path applied the update.
@@ -2079,6 +1968,62 @@ impl OrderStore {
             self.after_order_change(&result);
         }
         result
+    }
+}
+
+/// Shared monotonic merge core for `OrderStore::insert` and `OrderStore::apply_query`.
+/// Enforces monotonic `filled_quantity`, prevents status regression (`PartiallyFilled`/`Open`),
+/// and preserves sticky metadata (`order_id`, `average_fill_price`, `reduce_only`, TP/SL fields).
+fn merge_order_monotonic(incoming: &mut OrderInfo, prev: &OrderInfo, incoming_filled_invalid: bool) {
+    if incoming_filled_invalid
+        || !incoming.filled_quantity.is_finite()
+        || incoming.filled_quantity < prev.filled_quantity
+    {
+        incoming.filled_quantity = prev.filled_quantity;
+        if incoming.quantity < prev.filled_quantity {
+            incoming.quantity = prev.quantity;
+        }
+        incoming.remaining_quantity = (incoming.quantity - incoming.filled_quantity).max(0.0);
+        sanitize_order_fields(incoming);
+        if !incoming.status.is_terminal() {
+            incoming.status = prev.status;
+        }
+        if prev.average_fill_price.is_some() {
+            incoming.average_fill_price = prev.average_fill_price;
+        }
+    } else if !incoming.status.is_terminal()
+        && prev.status == OrderStatus::PartiallyFilled
+        && matches!(
+            incoming.status,
+            OrderStatus::Pending
+                | OrderStatus::Submitted
+                | OrderStatus::Open
+                | OrderStatus::Unresolved
+        )
+    {
+        incoming.status = OrderStatus::PartiallyFilled;
+    } else if !incoming.status.is_terminal()
+        && prev.status == OrderStatus::Open
+        && matches!(
+            incoming.status,
+            OrderStatus::Pending | OrderStatus::Submitted | OrderStatus::Unresolved
+        )
+    {
+        incoming.status = OrderStatus::Open;
+    }
+    if incoming.order_id.is_empty() && !prev.order_id.is_empty() {
+        incoming.order_id = prev.order_id.clone();
+    }
+    if incoming.average_fill_price.is_none() {
+        incoming.average_fill_price = prev.average_fill_price;
+    }
+    incoming.reduce_only |= prev.reduce_only;
+    incoming.is_position_tpsl |= prev.is_position_tpsl;
+    if incoming.trigger_px.is_none() {
+        incoming.trigger_px = prev.trigger_px;
+    }
+    if incoming.tpsl.is_none() {
+        incoming.tpsl = prev.tpsl.clone();
     }
 }
 

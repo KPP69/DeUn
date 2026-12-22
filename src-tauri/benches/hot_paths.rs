@@ -338,7 +338,7 @@ fn bench_order_book_with_deletes(iters: usize) {
     );
 }
 
-fn bench_event_bus_publish_6_venues(iters: usize) {
+fn bench_event_bus_publish_5_venues(iters: usize) {
     use deun_lib::bus::EventBus;
     use deun_lib::core::types::{OrderBook, PriceLevel};
     use std::sync::{Arc, Barrier};
@@ -846,7 +846,7 @@ fn main() {
     bench_spread_signal(10_000);
     bench_catalog_hot_lookups(10_000);
     bench_catalog_market_id_lookup(10_000);
-    bench_event_bus_publish_6_venues(6_000);
+    bench_event_bus_publish_5_venues(6_000);
     bench_hl_sign_l1_action(500);
     bench_sqlite_trade_fills_at_50k_rows(500);
     bench_spread_auto_pool_200sym_eval_tick(5_000);
