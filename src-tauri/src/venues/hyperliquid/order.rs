@@ -799,7 +799,7 @@ impl ExchangeAdapter for HyperliquidAdapter {
     }
 
     fn trigger_ws_reconnect(&self) {
-        self.trigger_ws_reconnect_hl();
+        self.base.trigger_ws_reconnect();
     }
 
     async fn get_open_orders(&self, _account_id: &str) -> VenueResult<Vec<Order>> {

@@ -48,8 +48,7 @@ use super::{HyperliquidAdapter, Snapshot};
 use crate::core::types::{Order, OrderInfo, TradeInfo};
 use crate::core::util::f64_from;
 use crate::venues::common::{
-    run_private_ws_loop, sync_orders_on_reconnect, AccountWsLifecycle, PrivateWsHandler,
-    PrivateWsPing, WsRpcHub,
+    run_private_ws_loop, AccountWsLifecycle, PrivateWsHandler, PrivateWsPing, WsRpcHub,
 };
 
 /// Account-WS endpoint (same as the public market WS).
@@ -701,18 +700,11 @@ impl PrivateWsHandler for HyperliquidAdapter {
     fn health_tick_interval(&self) -> Duration {
         HEALTH_TICK
     }
-    async fn baseline_sync(&self, attempt: u32) {
+    fn ws_sync_manager(&self) -> Option<&crate::market::sync::SyncManager> {
+        Some(self.sync.as_ref())
+    }
+    async fn ws_poll_account_force(&self) {
         self.poll_account_force().await;
-        sync_orders_on_reconnect(
-            self,
-            &self.orders,
-            Some(self.sync.as_ref()),
-            &self.bus,
-            &self.account_id,
-            attempt,
-            true,
-        )
-        .await;
     }
     async fn build_subscriptions(&self) -> Vec<String> {
         self.subscriptions().into_iter().collect()

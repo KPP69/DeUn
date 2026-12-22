@@ -14,7 +14,7 @@ import type {
 import { useStrategyUiStore } from "../../../store/useStrategyUiStore";
 import {
   EditorField,
-  PARAM_ROW_CLS,
+  ParamFieldGrid,
   ReadonlyBadgeField,
   SECTION_CARD_CLS,
   StrategyEditorShell,
@@ -22,6 +22,7 @@ import {
   strategyTargetId,
   useLegPairState,
   useStrategyEditorGuards,
+  type ParamFieldSpec,
 } from "../shared/EditorPrimitives";
 
 const MAKER_LEG_OPTIONS: { value: MakerLegMode; label: string }[] = [
@@ -30,6 +31,29 @@ const MAKER_LEG_OPTIONS: { value: MakerLegMode; label: string }[] = [
   { value: "LegB", label: "固定 B 腿 Maker" },
   { value: "BothMaker", label: "双腿 Maker（条件）" },
   { value: "None", label: "双腿吃单 IOC" },
+];
+
+const ROTATION_ROWS: ParamFieldSpec<RotationNumericParamKey>[][] = [
+  [
+    { key: "autoPoolSize", label: "标的池上限", hint: "参与费率排序的共同标的数量上限", unit: "个", integerOnly: true },
+    { key: "minAprPct", label: "净年化门槛", hint: "扣减轮换手续费后的最低开仓年化", unit: "%" },
+  ],
+  [
+    { key: "entryEdgeBps", label: "开仓基差优势", hint: "开仓需相对基差中线占优的最低点数", unit: "bps" },
+    { key: "exitEdgeBps", label: "平仓基差优势", hint: "常规平仓需相对基差中线占优的点数", unit: "bps" },
+    { key: "timingTimeoutMin", label: "择时超时", hint: "等待基差优势超过此时长后直接执行", unit: "分钟" },
+    { key: "basisWindowHours", label: "基差均值窗口", hint: "计算开平仓基差中线的滚动窗口", unit: "小时" },
+  ],
+  [
+    { key: "orderSlippageBps", label: "吃单滑点上限", hint: "IOC 吃单允许的最大价格偏移上限", unit: "bps" },
+    { key: "tpBufferBps", label: "浮盈止盈缓冲", hint: "浮盈止盈额外覆盖的滑点与成本缓冲", unit: "bps" },
+    { key: "takeProfitMinUsd", label: "止盈最低净赚", hint: "净浮盈达到此金额触发提前止盈，0 关闭", unit: "USD" },
+  ],
+  [
+    { key: "minCorridorPct", label: "开仓走廊下限", hint: "双腿强平距离下限，用于反推安全杠杆", unit: "%" },
+    { key: "protectLiqBufferPct", label: "防强平缓冲", hint: "保护止损单距强平价向内预留的缓冲", unit: "%" },
+    { key: "cooldownSeconds", label: "轮换冷却", hint: "平仓或修复结束后进入下轮扫描间隔", unit: "秒" },
+  ],
 ];
 
 type RotationStrategyEditorProps = {
@@ -71,13 +95,21 @@ export default function RotationStrategyEditor({
   const [formWarning, setFormWarning] = useState<string | null>(null);
   const [confirmDiscard, setConfirmDiscard] = useState<"cancel" | "analyze" | null>(null);
 
-  const isDirty = useMemo(
-    () => JSON.stringify(rotDraft) !== initialSnap,
-    [rotDraft, initialSnap],
-  );
+  const isDirty = useMemo(() => JSON.stringify(rotDraft) !== initialSnap, [rotDraft, initialSnap]);
   const editTarget = resolveStrategyEditTarget(editingId);
   const isEdit = editTarget.kind === "edit";
   const isPairScoped = rotDraft.pairId != null;
+
+  const handleParamChange = (k: RotationNumericParamKey, v: string) => {
+    setRotParam(k, v);
+    if (errors[k]) {
+      setErrors((prev) => {
+        const next = { ...prev };
+        delete next[k];
+        return next;
+      });
+    }
+  };
 
   const handleSubmit = async () => {
     if (saving) return;
@@ -103,81 +135,58 @@ export default function RotationStrategyEditor({
     if (res.warning) {
       setFormWarning(res.warning);
       useStrategyUiStore.setState({ initialRotationSnap: JSON.stringify(rotDraft) });
-      if (editTarget.kind === "create" && res.savedId) {
-        useStrategyUiStore.setState({ editingId: res.savedId });
-      }
+      if (editTarget.kind === "create" && res.savedId) useStrategyUiStore.setState({ editingId: res.savedId });
       return;
     }
     onSaved();
   };
 
-  const { formBodyRef, usedAccountIds, scrollToFirstInvalid, requestCancel } =
-    useStrategyEditorGuards({
-      instances,
-      editingId: strategyTargetId(editTarget),
-      saving,
-      isDirty,
-      onCancel,
-      onDiscardPrompt: () => setConfirmDiscard("cancel"),
-      onSave: handleSubmit,
-      registerBack,
-    });
-
+  const { formBodyRef, usedAccountIds, scrollToFirstInvalid, requestCancel } = useStrategyEditorGuards({
+    instances,
+    editingId: strategyTargetId(editTarget),
+    saving,
+    isDirty,
+    onCancel,
+    onDiscardPrompt: () => setConfirmDiscard("cancel"),
+    onSave: handleSubmit,
+    registerBack,
+  });
   const legState = useLegPairState({
-    exA: rotDraft.exA,
-    exB: rotDraft.exB,
-    accA: rotDraft.accA,
-    accB: rotDraft.accB,
-    accounts,
-    usedAccountIds,
-    tradable,
-    names,
+    exA: rotDraft.exA, exB: rotDraft.exB, accA: rotDraft.accA, accB: rotDraft.accB,
+    accounts, usedAccountIds, tradable, names,
   });
 
-  const PRE_OPEN_MARGIN_BUFFER = 1.05;
   const parsedMargin = Number(rotDraft.params.marginPerLegUsd);
-  const marginUsd = Number.isFinite(parsedMargin) && parsedMargin > 0 ? parsedMargin : null;
-  const requiredMarginUsd = marginUsd != null ? marginUsd * PRE_OPEN_MARGIN_BUFFER : null;
+  const requiredMarginUsd = Number.isFinite(parsedMargin) && parsedMargin > 0 ? parsedMargin * 1.05 : null;
+  const lockedBadge = instance?.activeSymbol ? `自动选标的 — 当前锁定：${displaySymbol(instance.activeSymbol)}` : "自动选标的";
+  const defaultPh = (k: RotationNumericParamKey) => `默认 ${DEFAULT_ROTATION_PARAMS[k]}`;
 
-  const numField = (
-    k: RotationNumericParamKey,
-    label: string,
-    hint: string,
-    unit?: string,
-    integerOnly?: boolean,
-  ) => (
-    <EditorField
-      label={label}
-      unit={unit}
-      hint={hint}
-      value={rotDraft.params[k] ?? ""}
-      onChange={(v) => {
-        setRotParam(k, v);
-        if (errors[k]) {
-          setErrors((prev) => {
-            const next = { ...prev };
-            delete next[k];
-            return next;
-          });
-        }
-      }}
-      placeholder={`默认 ${DEFAULT_ROTATION_PARAMS[k]}`}
-      integerOnly={integerOnly}
-      error={errors[k]}
-    />
-  );
-
-  const lockedBadge = instance?.activeSymbol
-    ? `自动选标的 — 当前锁定：${displaySymbol(instance.activeSymbol)}`
-    : "自动选标的";
+  const row3WithMaker: ParamFieldSpec<RotationNumericParamKey>[] = [
+    {
+      kind: "custom",
+      id: "makerLegMode",
+      node: (
+        <div className="flex flex-col justify-between">
+          <div>
+            <label className="block text-xs font-medium text-ds-text-1">Maker 挂单腿</label>
+            <p className="text-xs leading-snug text-ds-text-3 mt-0.5 mb-1">优先以 Post-Only 挂单执行的一侧</p>
+          </div>
+          <SelectDropdown
+            options={MAKER_LEG_OPTIONS}
+            value={rotDraft.makerLegMode}
+            onChange={(v) => patchRot({ makerLegMode: v as MakerLegMode })}
+          />
+        </div>
+      ),
+    },
+    ...ROTATION_ROWS[2],
+  ];
+  const allRows = [ROTATION_ROWS[0], ROTATION_ROWS[1], row3WithMaker, ROTATION_ROWS[3]];
 
   return (
     <StrategyEditorShell
       title="费率对冲轮换"
-      exA={rotDraft.exA}
-      exB={rotDraft.exB}
-      accA={rotDraft.accA}
-      accB={rotDraft.accB}
+      exA={rotDraft.exA} exB={rotDraft.exB} accA={rotDraft.accA} accB={rotDraft.accB}
       legState={legState}
       isPairScoped={isPairScoped}
       isEdit={isEdit}
@@ -215,63 +224,32 @@ export default function RotationStrategyEditor({
       <div className={`${SECTION_CARD_CLS} space-y-3`}>
         <div className="text-[13px] font-semibold text-ds-text-1">仓位参数</div>
         <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
-          <ReadonlyBadgeField
-            label="选择标的"
-            hint="自动扫描两所共同标的并择优轮换"
-            badge={lockedBadge}
-            tone="info"
+          <ReadonlyBadgeField label="选择标的" hint="自动扫描两所共同标的并择优轮换" badge={lockedBadge} tone="info" />
+          <ReadonlyBadgeField label="两腿杠杆" unit="x" hint="按开仓走廊自动测算安全杠杆" badge="自动安全杠杆" tone="info" />
+          <EditorField
+            label="每腿保证金"
+            unit="USD"
+            hint="每条腿投入的最大保证金本金"
+            value={rotDraft.params.marginPerLegUsd ?? ""}
+            onChange={(v) => handleParamChange("marginPerLegUsd", v)}
+            placeholder={defaultPh("marginPerLegUsd")}
+            error={errors.marginPerLegUsd}
           />
-          <ReadonlyBadgeField
-            label="两腿杠杆"
-            unit="x"
-            hint="按开仓走廊自动测算安全杠杆"
-            badge="自动安全杠杆"
-            tone="info"
-          />
-          {numField("marginPerLegUsd", "每腿保证金", "每条腿投入的最大保证金本金", "USD")}
         </div>
       </div>
 
       <div className={`${SECTION_CARD_CLS} space-y-3`}>
         <div className="text-[13px] font-semibold text-ds-text-1">策略参数</div>
-
-        <div className={PARAM_ROW_CLS}>
-          {numField("autoPoolSize", "标的池上限", "参与费率排序的共同标的数量上限", "个", true)}
-          {numField("minAprPct", "净年化门槛", "扣减轮换手续费后的最低开仓年化", "%")}
-        </div>
-
-        <div className={PARAM_ROW_CLS}>
-          {numField("entryEdgeBps", "开仓基差优势", "开仓需相对基差中线占优的最低点数", "bps")}
-          {numField("exitEdgeBps", "平仓基差优势", "常规平仓需相对基差中线占优的点数", "bps")}
-          {numField("timingTimeoutMin", "择时超时", "等待基差优势超过此时长后直接执行", "分钟")}
-          {numField("basisWindowHours", "基差均值窗口", "计算开平仓基差中线的滚动窗口", "小时")}
-        </div>
-
-        <div className={PARAM_ROW_CLS}>
-          <div className="flex flex-col justify-between">
-            <div>
-              <label className="block text-xs font-medium text-ds-text-1">Maker 挂单腿</label>
-              <p className="text-xs leading-snug text-ds-text-3 mt-0.5 mb-1">
-                优先以 Post-Only 挂单执行的一侧
-              </p>
-            </div>
-            <SelectDropdown
-              options={MAKER_LEG_OPTIONS}
-              value={rotDraft.makerLegMode}
-              onChange={(v) => patchRot({ makerLegMode: v as MakerLegMode })}
-            />
-          </div>
-          {numField("orderSlippageBps", "吃单滑点上限", "IOC 吃单允许的最大价格偏移上限", "bps")}
-          {numField("tpBufferBps", "浮盈止盈缓冲", "浮盈止盈额外覆盖的滑点与成本缓冲", "bps")}
-          {numField("takeProfitMinUsd", "止盈最低净赚", "净浮盈达到此金额触发提前止盈，0 关闭", "USD")}
-        </div>
-
-        <div className={PARAM_ROW_CLS}>
-          {numField("minCorridorPct", "开仓走廊下限", "双腿强平距离下限，用于反推安全杠杆", "%")}
-          {numField("protectLiqBufferPct", "防强平缓冲", "保护止损单距强平价向内预留的缓冲", "%")}
-          {numField("cooldownSeconds", "轮换冷却", "平仓或修复结束后进入下轮扫描间隔", "秒")}
-        </div>
-
+        {allRows.map((row, idx) => (
+          <ParamFieldGrid
+            key={idx}
+            fields={row}
+            values={rotDraft.params}
+            errors={errors}
+            onChange={handleParamChange}
+            defaultPlaceholder={defaultPh}
+          />
+        ))}
         {formWarning && (
           <div className="rounded-ds-sm border border-ds-warn/50 bg-ds-panel-2 px-3 py-2 text-xs text-ds-warn">
             {formWarning}

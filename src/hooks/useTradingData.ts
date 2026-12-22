@@ -4,7 +4,16 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useInvoke } from "./useInvoke";
 import { useVenueSchemas } from "./useVenueSchemas";
 import { api } from "../lib/tauri";
-import type { AccountLive, AccountView, OrderBook, OrderInfo, StrategyRecord, StrategyPairView, StrategyView, TradeInfo } from "../lib/types";
+import type {
+  AccountLive,
+  AccountView,
+  OrderBook,
+  OrderInfo,
+  StrategyPairView,
+  StrategyRecord,
+  StrategyView,
+  TradeInfo,
+} from "../lib/types";
 import { useAccountStore } from "../store/useAccountStore";
 import { useStrategyStore } from "../store/useStrategyStore";
 import {
@@ -16,16 +25,10 @@ import {
 import { toast } from "../store/useToastStore";
 import { useVenueStore } from "../store/useVenueStore";
 
-export const isActiveOrderStatus = (st: string) =>
-  st === "pending" ||
-  st === "submitted" ||
-  st === "open" ||
-  st === "partially_filled" ||
-  st === "unresolved";
+const ACTIVE_STATUSES = new Set(["pending", "submitted", "open", "partially_filled", "unresolved"]);
+export const isActiveOrderStatus = (st: string) => ACTIVE_STATUSES.has(st);
 
-export function orderMapKey(accountId: string, id: string): string {
-  return `${accountId}:${id}`;
-}
+export const orderMapKey = (accountId: string, id: string): string => `${accountId}:${id}`;
 
 function lookupOrderMap<T>(
   map: ReadonlyMap<string, T>,
@@ -35,34 +38,16 @@ function lookupOrderMap<T>(
     const byClient = map.get(orderMapKey(o.accountId, o.clientOrderId));
     if (byClient !== undefined) return byClient;
   }
-  if (o.orderId) {
-    const byOrder = map.get(orderMapKey(o.accountId, o.orderId));
-    if (byOrder !== undefined) return byOrder;
-  }
-  return undefined;
+  return o.orderId ? map.get(orderMapKey(o.accountId, o.orderId)) : undefined;
 }
 
 const ORDER_EQ_KEYS = [
-  "orderId",
-  "clientOrderId",
-  "status",
-  "price",
-  "quantity",
-  "filledQuantity",
-  "remainingQuantity",
-  "averageFillPrice",
-  "triggerPx",
-  "tpsl",
-  "reduceOnly",
-  "isPositionTpsl",
-  "error",
-  "origin",
-  "updatedAt",
+  "orderId", "clientOrderId", "status", "price", "quantity", "filledQuantity",
+  "remainingQuantity", "averageFillPrice", "triggerPx", "tpsl", "reduceOnly",
+  "isPositionTpsl", "error", "origin", "updatedAt",
 ] as const;
 
-function orderFieldsEqual(a: OrderInfo, b: OrderInfo): boolean {
-  return ORDER_EQ_KEYS.every((k) => a[k] === b[k]);
-}
+const orderFieldsEqual = (a: OrderInfo, b: OrderInfo): boolean => ORDER_EQ_KEYS.every((k) => a[k] === b[k]);
 
 function withSetMember(prev: Set<string>, key: string, add: boolean): Set<string> {
   if (prev.has(key) === add) return prev;
@@ -70,6 +55,23 @@ function withSetMember(prev: Set<string>, key: string, add: boolean): Set<string
   if (add) next.add(key);
   else next.delete(key);
   return next;
+}
+
+function pruneWsCaches(
+  wsTerminalAt: Map<string, number>,
+  wsLatestByKey: Map<string, OrderInfo>,
+  wsSeenAt: Map<string, number>,
+  cutoff: number,
+) {
+  for (const map of [wsTerminalAt, wsSeenAt]) {
+    for (const [k, ts] of map) if (ts < cutoff) map.delete(k);
+  }
+  for (const [k, o] of wsLatestByKey) {
+    if (Math.max(wsSeenAt.get(k) ?? 0, o.updatedAt) < cutoff) {
+      wsLatestByKey.delete(k);
+      wsSeenAt.delete(k);
+    }
+  }
 }
 
 /**
@@ -82,15 +84,9 @@ export async function fetchOpenOrdersSafe(
 ): Promise<{ open: OrderInfo[]; failedAccountIds: Set<string> }> {
   const failedAccountIds = new Set<string>();
   const perAccount = await Promise.all(
-    ids.map((id) =>
-      fetcher(id).catch(() => {
-        failedAccountIds.add(id);
-        return null;
-      }),
-    ),
+    ids.map((id) => fetcher(id).catch(() => (failedAccountIds.add(id), null))),
   );
-  const open = perAccount.flatMap((list) => list ?? []);
-  return { open, failedAccountIds };
+  return { open: perAccount.flatMap((list) => list ?? []), failedAccountIds };
 }
 
 /**
@@ -108,62 +104,67 @@ export function mergeRestOpenOrders(
   wsSeenAt?: ReadonlyMap<string, number>,
 ): OrderInfo[] {
   const merged: OrderInfo[] = [];
+  const isWsTerminalNewer = (o: OrderInfo, ws?: OrderInfo) =>
+    Boolean(ws && isTerminalOrderStatus(ws.status) && ws.updatedAt >= o.updatedAt);
 
   for (const restOrder of restOpen) {
     const terminalTs = lookupOrderMap(wsTerminalAt, restOrder);
     const wsOrder = lookupOrderMap(wsLatestByKey, restOrder);
-
     if (
-      terminalTs !== undefined &&
-      (terminalTs >= pollStartedAt || (restOrder.updatedAt > 0 && terminalTs >= restOrder.updatedAt))
-    ) {
-      continue;
-    }
-    if (wsOrder && isTerminalOrderStatus(wsOrder.status) && wsOrder.updatedAt >= restOrder.updatedAt) {
-      continue;
-    }
+      (terminalTs !== undefined && (terminalTs >= pollStartedAt || (restOrder.updatedAt > 0 && terminalTs >= restOrder.updatedAt))) ||
+      isWsTerminalNewer(restOrder, wsOrder)
+    ) continue;
 
     let best = restOrder;
-    if (wsOrder && isActiveOrderStatus(wsOrder.status) && wsOrder.updatedAt > best.updatedAt) {
-      best = wsOrder;
-    }
+    if (wsOrder && isActiveOrderStatus(wsOrder.status) && wsOrder.updatedAt > best.updatedAt) best = wsOrder;
     const prevOrder = prev.find((p) => sameOrder(p, restOrder));
-    if (prevOrder && isActiveOrderStatus(prevOrder.status) && prevOrder.updatedAt > best.updatedAt) {
-      best = prevOrder;
-    }
+    if (prevOrder && isActiveOrderStatus(prevOrder.status) && prevOrder.updatedAt > best.updatedAt) best = prevOrder;
     merged.push(best);
   }
 
   for (const prevOrder of prev) {
-    if (!isActiveOrderStatus(prevOrder.status)) continue;
-    if (merged.some((m) => sameOrder(m, prevOrder))) continue;
+    if (!isActiveOrderStatus(prevOrder.status) || merged.some((m) => sameOrder(m, prevOrder))) continue;
     const terminalTs = lookupOrderMap(wsTerminalAt, prevOrder);
     if (terminalTs !== undefined && terminalTs >= pollStartedAt) continue;
     const wsOrder = lookupOrderMap(wsLatestByKey, prevOrder);
-    if (wsOrder && isTerminalOrderStatus(wsOrder.status) && wsOrder.updatedAt >= prevOrder.updatedAt) {
-      continue;
-    }
+    if (isWsTerminalNewer(prevOrder, wsOrder)) continue;
+    const newerWs = wsOrder && isActiveOrderStatus(wsOrder.status) && wsOrder.updatedAt > prevOrder.updatedAt ? wsOrder : prevOrder;
     if (failedAccountIds?.has(prevOrder.accountId)) {
-      merged.push(
-        wsOrder && isActiveOrderStatus(wsOrder.status) && wsOrder.updatedAt > prevOrder.updatedAt
-          ? wsOrder
-          : prevOrder,
-      );
+      merged.push(newerWs);
       continue;
     }
     const seenAt = wsSeenAt ? lookupOrderMap(wsSeenAt, prevOrder) : wsOrder?.updatedAt;
     if (wsOrder && isActiveOrderStatus(wsOrder.status) && seenAt !== undefined && seenAt >= pollStartedAt) {
-      merged.unshift(wsOrder.updatedAt > prevOrder.updatedAt ? wsOrder : prevOrder);
+      merged.unshift(newerWs);
     }
   }
+  return merged;
+}
 
+function mergeRestRecords(
+  prev: OrderInfo[],
+  restRecords: OrderInfo[],
+  wsLatestByKey: ReadonlyMap<string, OrderInfo>,
+  wsSeenAt: ReadonlyMap<string, number>,
+  pollStartedAt: number,
+): OrderInfo[] {
+  const merged = restRecords.map((r) => {
+    const ws = lookupOrderMap(wsLatestByKey, r);
+    return ws && !shouldAcceptOrderUpdate(ws, r) ? ws : r;
+  });
+  for (const p of prev) {
+    const ws = lookupOrderMap(wsLatestByKey, p);
+    const seenAt = ws ? lookupOrderMap(wsSeenAt, ws) : undefined;
+    if (ws && seenAt !== undefined && seenAt >= pollStartedAt && !merged.some((m) => sameOrder(m, ws))) {
+      merged.unshift(ws);
+    }
+  }
   return merged;
 }
 
 /**
- * H16: pure dual-key (`clientOrderId` OR `orderId`) order reducer with
+ * Pure dual-key (`clientOrderId` OR `orderId`) order reducer with
  * terminal-status and `updatedAt` monotonicity.
- * Prevents ghost duplicate records, stuck open orders, and terminal resurrection.
  */
 export function applyOrderUpdates(
   prevRecords: OrderInfo[],
@@ -175,11 +176,8 @@ export function applyOrderUpdates(
   for (const o of batch) {
     const recIdx = records.findIndex((x) => sameOrder(x, o));
     const openIdx = openOrders.findIndex((x) => sameOrder(x, o));
-    const existing =
-      recIdx >= 0 ? records[recIdx] : openIdx >= 0 ? openOrders[openIdx] : undefined;
-    if (!shouldAcceptOrderUpdate(existing, o)) {
-      continue;
-    }
+    const existing = recIdx >= 0 ? records[recIdx] : openIdx >= 0 ? openOrders[openIdx] : undefined;
+    if (!shouldAcceptOrderUpdate(existing, o)) continue;
     if (recIdx >= 0) {
       if (records === prevRecords) records = [...prevRecords];
       records[recIdx] = o;
@@ -191,23 +189,6 @@ export function applyOrderUpdates(
   }
   return { records, openOrders };
 }
-
-/**
- * Trading data (F4): everything the trading page's sections share —
- * live positions, the three lists (open orders / order records /
- * fills), the books the close price needs, the cancel mutation, and
- * the small pure helpers the sections render from. The hook lives at
- * page level, so switching segments never refetches and never loses
- * data; the lists refresh on a 10s interval regardless of segment.
- *
- * There is deliberately no manual order form here (phase 5A
- * follow-up, 2026-11-26): the `place_order` pipeline stays in the
- * backend for the Strategy module; this page only watches exchange
- * state, cancels, closes positions and hangs TP/SL protection.
- * PR-3.1.1's one exception: position protection (IOC reduceOnly
- * close, or reduceOnly positionTpsl trigger orders). Nothing here
- * opens a position.
- */
 
 export type PositionRow = {
   accountId: string;
@@ -244,67 +225,52 @@ export const STATUS_LABEL: Record<string, string> = {
   unresolved: "未确认",
 };
 
-/** Where an order came from (Phase 3.1, commit 2): manual orders
- * say 手动, strategy orders show the first 8 chars of the id. */
+const ORIGIN_PREFIX_LABELS: [string, string][] = [
+  ["strategy:", "策略"],
+  ["protect:", "保护"],
+  ["rescue:", "救援"],
+];
+
 export function originLabel(origin: string): string {
   if (origin === "manual") return "手动";
   if (origin === "external") return "外部";
-  if (origin.startsWith("strategy:")) return `策略 ${origin.slice(9, 17)}`;
-  if (origin.startsWith("protect:")) return `保护 ${origin.slice(8, 16)}`;
-  if (origin.startsWith("rescue:")) return `救援 ${origin.slice(7, 15)}`;
+  for (const [prefix, label] of ORIGIN_PREFIX_LABELS) {
+    if (origin.startsWith(prefix)) return `${label} ${origin.slice(prefix.length, prefix.length + 8)}`;
+  }
   return origin;
 }
 
-export function statusTone(status: string): "up" | "down" | "warn" | "info" | "neutral" {
-  switch (status) {
-    case "filled":
-      return "up";
-    case "partially_filled":
-      return "info";
-    case "open":
-    case "submitted":
-    case "pending":
-      return "info";
-    case "unresolved":
-      return "warn";
-    case "rejected":
-    case "canceled":
-    case "expired":
-    case "failed":
-      return "down";
-    default:
-      return "neutral";
-  }
-}
+const STATUS_TONE: Record<string, "up" | "down" | "warn" | "info"> = {
+  filled: "up",
+  partially_filled: "info",
+  open: "info",
+  submitted: "info",
+  pending: "info",
+  unresolved: "warn",
+  rejected: "down",
+  canceled: "down",
+  expired: "down",
+  failed: "down",
+};
+
+export const statusTone = (status: string): "up" | "down" | "warn" | "info" | "neutral" =>
+  STATUS_TONE[status] ?? "neutral";
 
 /** A protective trigger (TP/SL) order carries a trigger price and either
  * explicit `tpsl` tag or `reduceOnly === true` (excluding stop-entry orders). */
-export function isTriggerOrder(o: OrderInfo): boolean {
-  return (
-    o.triggerPx != null &&
-    (o.reduceOnly === true || o.isPositionTpsl === true || o.tpsl === "tp" || o.tpsl === "sl")
-  );
-}
+export const isTriggerOrder = (o: OrderInfo): boolean =>
+  o.triggerPx != null && (o.reduceOnly === true || o.isPositionTpsl === true || o.tpsl === "tp" || o.tpsl === "sl");
 
-/** TP/SL label for one trigger order. The exchange reports it when
- * it can ("Take Profit Market" / "Stop Loss Market"); otherwise
- * derive it from the position — for a long, a sell trigger above
- * the mark is a take-profit and below it a stop-loss (short: the
- * reverse). A trigger exactly at the mark is degenerate and reads
- * as a stop-loss. */
 export function tpslLabel(
   o: OrderInfo,
   position: { side: string; markPrice: number },
 ): "tp" | "sl" | null {
   if (o.tpsl === "tp" || o.tpsl === "sl") return o.tpsl;
-  if (o.triggerPx == null) return null;
-  if (!(position.markPrice > 0) || !Number.isFinite(position.markPrice)) return null;
+  if (o.triggerPx == null || !(position.markPrice > 0) || !Number.isFinite(position.markPrice)) return null;
   const above = o.triggerPx > position.markPrice;
-  if (position.side === "long") return above ? "tp" : "sl";
-  return above ? "sl" : "tp";
+  return position.side === "long" ? (above ? "tp" : "sl") : (above ? "sl" : "tp");
 }
 
-/** The position's current protection, from the live open orders. */
 export function protectionFor(
   accountId: string,
   symbol: string,
@@ -314,11 +280,7 @@ export function protectionFor(
   const symUpper = symbol.toUpperCase();
   const closeSide = position.side === "long" ? "sell" : "buy";
   const orders = open.filter(
-    (o) =>
-      o.accountId === accountId &&
-      o.symbol.toUpperCase() === symUpper &&
-      o.side === closeSide &&
-      isTriggerOrder(o),
+    (o) => o.accountId === accountId && o.symbol.toUpperCase() === symUpper && o.side === closeSide && isTriggerOrder(o),
   );
   let tp: number | null = null;
   let sl: number | null = null;
@@ -327,19 +289,13 @@ export function protectionFor(
   for (const o of orders) {
     if (o.status === "unresolved" || o.status === "pending") continue;
     const label = tpslLabel(o, position);
-    if (label === "tp") {
-      tp = o.triggerPx;
-      tpCount++;
-    } else if (label === "sl") {
-      sl = o.triggerPx;
-      slCount++;
-    }
+    if (label === "tp") { tp = o.triggerPx; tpCount++; }
+    else if (label === "sl") { sl = o.triggerPx; slCount++; }
   }
   return { tp, sl, tpCount, slCount, orders };
 }
 
-/** Close price: sell a long 20 bps under best bid, buy a short
- * 20 bps over best ask so IOC closes fill reliably on volatile books. */
+/** Close price: sell a long 20 bps under best bid, buy a short 20 bps over best ask. */
 export function closePrice(position: Pick<PositionRow, "side">, book: OrderBook | undefined): number | null {
   if (!book) return null;
   if (position.side === "long") {
@@ -351,14 +307,9 @@ export function closePrice(position: Pick<PositionRow, "side">, book: OrderBook 
 }
 
 /** The book counts as fresh for 10s — matching backend `BOOK_STALE_MS` (10_000 ms). */
-export function bookFresh(book: OrderBook | undefined, now = Date.now()): boolean {
-  return book != null && now - book.ts <= 10_000;
-}
+export const bookFresh = (book: OrderBook | undefined, now = Date.now()): boolean =>
+  book != null && now - book.ts <= 10_000;
 
-/** Validate the protect inputs against the position's mark price,
- * per field. Both empty is legal: it clears all protection (cancel
- * only). Returns an error per field, or an empty object when the
- * inputs are fine. */
 export function validateProtect(
   side: string,
   mark: number,
@@ -393,7 +344,7 @@ export function validateProtect(
   return out;
 }
 
-/** Derive visible positions strictly for accounts present in `accounts` (filters out deleted/unknown account IDs). */
+/** Derive visible positions strictly for accounts present in `accounts`. */
 export function deriveVisiblePositions(
   live: Record<string, AccountLive>,
   accounts: readonly Pick<AccountView, "id">[],
@@ -411,51 +362,21 @@ export function deriveVisiblePositions(
     );
 }
 
-/** Whether a REST poll snapshot is fresh enough to apply fills / strategyRecords
- * and advance the WS fill-refresh generation counter. */
-export function shouldApplyRestFills(
-  pollStartedAt: number,
-  lastWsFillTriggerAt: number,
-): boolean {
-  return pollStartedAt >= lastWsFillTriggerAt;
-}
+export const shouldApplyRestFills = (pollStartedAt: number, lastWsFillTriggerAt: number): boolean =>
+  pollStartedAt >= lastWsFillTriggerAt;
 
-const CRITICAL_OR_HOLDING_PHASES = new Set([
-  "holding",
-  "rescuing",
-  "reconciling",
-  "paused",
-  "trading",
-]);
+const CRITICAL_OR_HOLDING_PHASES = new Set(["holding", "rescuing", "reconciling", "paused", "trading"]);
+const normLegSymbol = (sym: string): string => displaySymbol(sym).trim().toLowerCase();
 
 function legOwnershipPriority(v: StrategyView, pair: StrategyPairView): number {
   if (pair.leaseOwnerStrategyId && pair.leaseOwnerStrategyId === v.id) return 4;
   if (v.statusPhase && CRITICAL_OR_HOLDING_PHASES.has(v.statusPhase)) return 3;
-  if (v.enabled) return 2;
-  return 1;
+  return v.enabled ? 2 : 1;
 }
 
-function normLegSymbol(sym: string): string {
-  return displaySymbol(sym).trim().toLowerCase();
-}
-
-/**
- * Build an O(1) `${accountId}:${normalizedBaseSymbol} -> StrategyView` map
- * from AB-leg pair views with 4-tier ownership priority:
- * 4: active lease owner > 3: holding/rescuing/reconciling/paused/trading > 2: enabled > 1: disabled.
- */
+/** Build O(1) `${accountId}:${normalizedBaseSymbol} -> StrategyView` map with 4-tier priority. */
 export function buildStrategyByLegMap(pairs: readonly StrategyPairView[]): Map<string, StrategyView> {
   const map = new Map<string, { v: StrategyView; prio: number; leaseMatch: boolean }>();
-  const put = (key: string, v: StrategyView, prio: number, leaseMatch: boolean) => {
-    const existing = map.get(key);
-    if (
-      !existing ||
-      prio > existing.prio ||
-      (prio === existing.prio && leaseMatch && !existing.leaseMatch)
-    ) {
-      map.set(key, { v, prio, leaseMatch });
-    }
-  };
   for (const pair of pairs) {
     const leaseSym = pair.leaseSymbol ? normLegSymbol(pair.leaseSymbol) : null;
     for (const v of pair.strategies) {
@@ -464,40 +385,27 @@ export function buildStrategyByLegMap(pairs: readonly StrategyPairView[]): Map<s
       const prio = legOwnershipPriority(v, pair);
       for (const leg of [v.legA, v.legB]) {
         const sym = leg.symbol || v.activeSymbol || (isLeaseOwner ? pair.leaseSymbol ?? "" : "");
-        if (!leg.accountId || !sym) continue;
-        const norm = normLegSymbol(sym);
-        if (norm) {
-          put(`${leg.accountId}:${norm}`, v, prio, Boolean(leaseSym && norm === leaseSym));
+        const norm = leg.accountId && sym ? normLegSymbol(sym) : "";
+        if (!norm) continue;
+        const key = `${leg.accountId}:${norm}`;
+        const leaseMatch = Boolean(leaseSym && norm === leaseSym);
+        const existing = map.get(key);
+        if (!existing || prio > existing.prio || (prio === existing.prio && leaseMatch && !existing.leaseMatch)) {
+          map.set(key, { v, prio, leaseMatch });
         }
       }
     }
   }
-  const out = new Map<string, StrategyView>();
-  for (const [k, entry] of map) out.set(k, entry.v);
-  return out;
+  return new Map([...map].map(([k, entry]) => [k, entry.v]));
 }
 
-function positionsEqual(a: PositionRow[], b: PositionRow[]): boolean {
-  if (a.length !== b.length) return false;
-  for (let i = 0; i < a.length; i++) {
-    const x = a[i];
-    const y = b[i];
-    if (
-      x.accountId !== y.accountId ||
-      x.adapterId !== y.adapterId ||
-      x.symbol !== y.symbol ||
-      x.side !== y.side ||
-      x.qty !== y.qty ||
-      x.entryPrice !== y.entryPrice ||
-      x.markPrice !== y.markPrice ||
-      x.unrealizedPnl !== y.unrealizedPnl ||
-      x.currency !== y.currency
-    ) {
-      return false;
-    }
-  }
-  return true;
-}
+const POS_EQ_KEYS = [
+  "accountId", "adapterId", "symbol", "side", "qty",
+  "entryPrice", "markPrice", "unrealizedPnl", "currency",
+] as const;
+
+const positionsEqual = (a: PositionRow[], b: PositionRow[]): boolean =>
+  a.length === b.length && a.every((x, i) => POS_EQ_KEYS.every((k) => x[k] === b[i][k]));
 
 export function useTradingData(segment: "positions" | "open" | "records" | "fills" = "positions") {
   const orderUpdateSeq = useLiveStore((s) => s.orderUpdateSeq);
@@ -506,51 +414,38 @@ export function useTradingData(segment: "positions" | "open" | "records" | "fill
   const selectPositions = useCallback(
     (s: { live: Record<string, AccountLive> }) => {
       const next = deriveVisiblePositions(s.live, accounts);
-      if (positionsEqual(lastPositionsRef.current, next)) {
-        return lastPositionsRef.current;
-      }
+      if (positionsEqual(lastPositionsRef.current, next)) return lastPositionsRef.current;
       lastPositionsRef.current = next;
       return next;
     },
     [accounts],
   );
   const positions = useLiveStore(selectPositions);
-  const labelOf = (accountId: string) =>
-    accounts.find((a) => a.id === accountId)?.label ?? accountId;
+  const labelOf = (accountId: string) => accounts.find((a) => a.id === accountId)?.label ?? accountId;
 
   const { schemas } = useVenueSchemas();
-  const tradable = new Set(
-    (schemas ?? [])
-      .filter((s) => s.capabilities.trading)
-      .map((s) => s.id),
-  );
+  const tradable = new Set((schemas ?? []).filter((s) => s.capabilities.trading).map((s) => s.id));
   const tradableKey = [...tradable].sort().join(",");
   const tradeAccounts = accounts.filter((a) => tradable.has(a.exchangeId));
-  const pollStartedAtRef = useRef<number>(0);
-  const lastWsFillTriggerAtRef = useRef<number>(0);
+
+  const pollStartedAtRef = useRef(0);
+  const lastWsFillTriggerAtRef = useRef(0);
   const wsTerminalAtRef = useRef<Map<string, number>>(new Map());
   const wsLatestByKeyRef = useRef<Map<string, OrderInfo>>(new Map());
   const wsSeenAtRef = useRef<Map<string, number>>(new Map());
-
   const loadFullHistory = segment === "fills" || segment === "records";
 
   const lists = useInvoke(async () => {
     const startedAt = Date.now();
     pollStartedAtRef.current = startedAt;
-    const ids = accounts
-      .filter((a) => tradable.has(a.exchangeId))
-      .map((a) => a.id);
+    const ids = accounts.filter((a) => tradable.has(a.exchangeId)).map((a) => a.id);
     const dayStart = new Date();
     dayStart.setHours(0, 0, 0, 0);
     const todaySinceTs = dayStart.getTime();
     const [{ open, failedAccountIds }, records, fills, strategyRecords] = await Promise.all([
       fetchOpenOrdersSafe(ids),
-      loadFullHistory
-        ? api.listOrderRecords()
-        : api.listOrderRecords({ sinceTs: todaySinceTs, limit: 200 }),
-      loadFullHistory
-        ? api.listOrderFills()
-        : api.listOrderFills({ sinceTs: todaySinceTs }),
+      loadFullHistory ? api.listOrderRecords() : api.listOrderRecords({ sinceTs: todaySinceTs, limit: 200 }),
+      loadFullHistory ? api.listOrderFills() : api.listOrderFills({ sinceTs: todaySinceTs }),
       api.listStrategyRecords(loadFullHistory ? 200 : 50).catch(() => null as StrategyRecord[] | null),
     ]);
     return { open, failedAccountIds, records, fills, strategyRecords, startedAt };
@@ -560,74 +455,34 @@ export function useTradingData(segment: "positions" | "open" | "records" | "fill
   const [records, setRecords] = useState<OrderInfo[]>([]);
   const [fills, setFills] = useState<TradeInfo[]>([]);
   const [strategyRecords, setStrategyRecords] = useState<StrategyRecord[]>([]);
-  const openOrdersRef = useRef<OrderInfo[]>(openOrders);
-  const recordsRef = useRef<OrderInfo[]>(records);
+  const openOrdersRef = useRef(openOrders);
+  const recordsRef = useRef(records);
   openOrdersRef.current = openOrders;
   recordsRef.current = records;
 
+  const fillTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const fillsGenRef = useRef(0);
+  const unmountedRef = useRef(false);
+
   useEffect(() => {
     if (!lists.data) return;
-    const pollStartedAt = lists.data.startedAt || pollStartedAtRef.current;
-    const restOpen = lists.data.open;
-    const failedAccountIds = lists.data.failedAccountIds;
-    const restRecords = lists.data.records;
+    const { open: restOpen, failedAccountIds, records: restRecords, fills: restFills, strategyRecords: restStratRecs, startedAt } = lists.data;
+    const pollStartedAt = startedAt || pollStartedAtRef.current;
     const wsTerminalAt = wsTerminalAtRef.current;
     const wsLatestByKey = wsLatestByKeyRef.current;
     const wsSeenAt = wsSeenAtRef.current;
 
-    setOpenOrders((prev) =>
-      mergeRestOpenOrders(
-        prev,
-        restOpen,
-        wsTerminalAt,
-        wsLatestByKey,
-        pollStartedAt,
-        failedAccountIds,
-        wsSeenAt,
-      ),
-    );
-    setRecords((prev) => {
-      const merged = restRecords.map((r) => {
-        const ws = lookupOrderMap(wsLatestByKey, r);
-        if (ws && !shouldAcceptOrderUpdate(ws, r)) return ws;
-        return r;
-      });
-      for (const p of prev) {
-        const ws = lookupOrderMap(wsLatestByKey, p);
-        const seenAt = ws ? lookupOrderMap(wsSeenAt, ws) : undefined;
-        if (ws && seenAt !== undefined && seenAt >= pollStartedAt && !merged.some((m) => sameOrder(m, ws))) {
-          merged.unshift(ws);
-        }
-      }
-      return merged;
-    });
+    setOpenOrders((prev) => mergeRestOpenOrders(prev, restOpen, wsTerminalAt, wsLatestByKey, pollStartedAt, failedAccountIds, wsSeenAt));
+    setRecords((prev) => mergeRestRecords(prev, restRecords, wsLatestByKey, wsSeenAt, pollStartedAt));
     if (shouldApplyRestFills(pollStartedAt, lastWsFillTriggerAtRef.current)) {
       fillsGenRef.current += 1;
-      setFills(lists.data.fills);
-      if (lists.data.strategyRecords !== null) {
-        setStrategyRecords(lists.data.strategyRecords);
-      }
+      setFills(restFills);
+      if (restStratRecs !== null) setStrategyRecords(restStratRecs);
     }
-
-    const cutoff = Date.now() - 5 * 60_000;
-    for (const map of [wsTerminalAt, wsSeenAt]) {
-      for (const [k, ts] of map) {
-        if (ts < cutoff) map.delete(k);
-      }
-    }
-    for (const [k, o] of wsLatestByKey) {
-      if (Math.max(wsSeenAt.get(k) ?? 0, o.updatedAt) < cutoff) {
-        wsLatestByKey.delete(k);
-        wsSeenAt.delete(k);
-      }
-    }
+    pruneWsCaches(wsTerminalAt, wsLatestByKey, wsSeenAt, Date.now() - 5 * 60_000);
   }, [lists.data]);
 
-  // Upsert pushed `order://update` directly in memory (zero IPC storm);
-  // debounce fills + strategyRecords refresh (500ms) only on fill transitions.
-  const fillTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const fillsGenRef = useRef<number>(0);
-  const unmountedRef = useRef<boolean>(false);
+  // Upsert pushed `order://update` directly in memory; debounce fills/records refresh (500ms).
   useEffect(() => {
     const state = useLiveStore.getState();
     const batch = state.drainOrderUpdates();
@@ -640,33 +495,21 @@ export function useTradingData(segment: "positions" | "open" | "records" | "fill
       const wsTerminalAt = wsTerminalAtRef.current;
       const wsLatestByKey = wsLatestByKeyRef.current;
       const wsSeenAt = wsSeenAtRef.current;
-      const localRecords = recordsRef.current;
-      const localOpenOrders = openOrdersRef.current;
       for (const o of batch) {
         const existing =
           lookupOrderMap(wsLatestByKey, o) ??
-          localRecords.find((x) => sameOrder(x, o)) ??
-          localOpenOrders.find((x) => sameOrder(x, o));
-        const terminalTs = lookupOrderMap(wsTerminalAt, o);
-        if (terminalTs !== undefined && !isTerminalOrderStatus(o.status)) {
-          continue;
-        }
-        if (existing && orderFieldsEqual(existing, o)) {
-          continue;
-        }
-        if (!shouldAcceptOrderUpdate(existing, o)) {
-          continue;
-        }
+          recordsRef.current.find((x) => sameOrder(x, o)) ??
+          openOrdersRef.current.find((x) => sameOrder(x, o));
+        if (lookupOrderMap(wsTerminalAt, o) !== undefined && !isTerminalOrderStatus(o.status)) continue;
+        if (existing && orderFieldsEqual(existing, o)) continue;
+        if (!shouldAcceptOrderUpdate(existing, o)) continue;
         acceptedBatch.push(o);
-        const keys = [o.clientOrderId, o.orderId]
-          .filter(Boolean)
-          .map((id) => orderMapKey(o.accountId, id));
-        for (const k of keys) {
+        for (const id of [o.clientOrderId, o.orderId]) {
+          if (!id) continue;
+          const k = orderMapKey(o.accountId, id);
           wsLatestByKey.set(k, o);
           wsSeenAt.set(k, now);
-          if (isTerminalOrderStatus(o.status)) {
-            wsTerminalAt.set(k, Math.max(now, o.updatedAt));
-          }
+          if (isTerminalOrderStatus(o.status)) wsTerminalAt.set(k, Math.max(now, o.updatedAt));
         }
       }
       if (acceptedBatch.length > 0) {
@@ -675,27 +518,15 @@ export function useTradingData(segment: "positions" | "open" | "records" | "fill
       }
     }
 
-    if (
-      sawFill ||
-      acceptedBatch.some(
-        (o) =>
-          o.status === "filled" ||
-          o.status === "partially_filled" ||
-          o.filledQuantity > 0,
-      )
-    ) {
+    if (sawFill || acceptedBatch.some((o) => o.status === "filled" || o.status === "partially_filled" || o.filledQuantity > 0)) {
       lastWsFillTriggerAtRef.current = Date.now();
       if (fillTimerRef.current) clearTimeout(fillTimerRef.current);
       fillTimerRef.current = setTimeout(() => {
         fillTimerRef.current = null;
         const gen = ++fillsGenRef.current;
         void Promise.all([
-          api.listOrderFills().then((next) => {
-            if (!unmountedRef.current && gen === fillsGenRef.current) setFills(next);
-          }),
-          api.listStrategyRecords(200).then((next) => {
-            if (!unmountedRef.current && gen === fillsGenRef.current) setStrategyRecords(next);
-          }),
+          api.listOrderFills().then((next) => { if (!unmountedRef.current && gen === fillsGenRef.current) setFills(next); }),
+          api.listStrategyRecords(200).then((next) => { if (!unmountedRef.current && gen === fillsGenRef.current) setStrategyRecords(next); }),
         ]).catch(() => {});
       }, 500);
     }
@@ -710,32 +541,19 @@ export function useTradingData(segment: "positions" | "open" | "records" | "fill
   }, []);
 
   const listsLoading = lists.loading && lists.data == null;
-  const listsError = lists.error;
-
-  // Manual refresh (F5.1a): the refresh button's loading reflects
-  // ONLY a manual click — the 10s interval never sets it, and the
-  // initial page load still goes through PageState (listsLoading),
-  // not the button. A click sets the flag; the flag clears when the
-  // fetch it started has actually run (loading true) and finished
-  // (loading false). The seenLoading guard stops the flag clearing
-  // in the same render as the click, before the fetch has started.
-  const [manualRefreshing, setManualRefreshing] = useState(false);
-  // Strategy instances (F4.1 + P12): O(1) lookup map prioritizing enabled
-  // strategies and preserving a stable `strategyFor` reference for memoized children.
   const strategyPairsData = useStrategyStore((s) => s.pairs);
   const strategyPairsLoading = useStrategyStore((s) => s.loading);
   const refreshStrategyStore = useStrategyStore((s) => s.refresh);
-  const refreshStrategies = useCallback(() => {
-    void refreshStrategyStore();
-  }, [refreshStrategyStore]);
-  useEffect(() => {
-    void refreshStrategyStore();
-  }, [refreshStrategyStore]);
-  const refreshAll = useCallback(() => {
-    lists.refresh();
-    refreshStrategies();
-  }, [lists.refresh, refreshStrategies]);
+  const refreshStrategies = useCallback(() => { void refreshStrategyStore(); }, [refreshStrategyStore]);
+  useEffect(() => { void refreshStrategyStore(); }, [refreshStrategyStore]);
 
+  const refreshLists = lists.refresh;
+  const refreshAll = useCallback(() => {
+    refreshLists();
+    refreshStrategies();
+  }, [refreshLists, refreshStrategies]);
+
+  const [manualRefreshing, setManualRefreshing] = useState(false);
   const manualSeenLoadingRef = useRef(false);
   const refreshManual = useCallback(() => {
     manualSeenLoadingRef.current = false;
@@ -754,41 +572,26 @@ export function useTradingData(segment: "positions" | "open" | "records" | "fill
     }
   }, [manualRefreshing, lists.loading, strategyPairsLoading]);
 
-  const strategyByLeg = useMemo(
-    () => buildStrategyByLegMap(strategyPairsData ?? []),
-    [strategyPairsData],
-  );
+  const strategyByLeg = useMemo(() => buildStrategyByLegMap(strategyPairsData ?? []), [strategyPairsData]);
   const strategyFor = useCallback(
     (accountId: string, symbol: string): StrategyView | null =>
       strategyByLeg.get(`${accountId}:${normLegSymbol(symbol)}`) ?? null,
     [strategyByLeg],
   );
 
-  const refreshLists = lists.refresh;
   useEffect(() => {
-    const t = setInterval(() => {
-      refreshLists();
-      refreshStrategies();
-    }, 10_000);
+    const t = setInterval(() => { refreshLists(); refreshStrategies(); }, 10_000);
     return () => clearInterval(t);
   }, [refreshLists, refreshStrategies]);
 
   const names = useVenueStore((s) => s.names);
   const venueName = (id: string) => names[id] ?? id;
-
-  // Position protection (PR-3.1.1): only exchanges whose backend
-  // supports trading get the buttons.
-  // Read books on demand via getState() so TradingPage never re-renders at 4Hz.
   const positionKeys = positions
     .filter((p) => tradable.has(p.adapterId))
     .map((p) => `${p.adapterId}:${p.symbol}`)
     .sort()
     .join(",");
 
-  // Stream the books the close price needs (same page-owns-the-set
-  // pattern as the Data page: leaving the page unsubscribes). The
-  // backend diffs the set, so repeat calls are no-ops; the
-  // strategy's own books are re-ensured by its runner each round.
   useEffect(() => {
     const keys = positionKeys
       ? positionKeys.split(",").map((pair) => {
@@ -799,16 +602,8 @@ export function useTradingData(segment: "positions" | "open" | "records" | "fill
     void api.setStreamSymbols(keys, "page:trading").catch(() => {});
   }, [positionKeys, tradableKey]);
 
-  useEffect(() => {
-    refreshStrategies();
-  }, [positionKeys, refreshStrategies]);
-
-  useEffect(
-    () => () => {
-      void api.setStreamSymbols([], "page:trading").catch(() => {});
-    },
-    [],
-  );
+  useEffect(() => { refreshStrategies(); }, [positionKeys, refreshStrategies]);
+  useEffect(() => () => { void api.setStreamSymbols([], "page:trading").catch(() => {}); }, []);
 
   const [cancelingIds, setCancelingIds] = useState<Set<string>>(() => new Set());
   const cancelingRef = useRef<Set<string>>(new Set());
@@ -831,43 +626,28 @@ export function useTradingData(segment: "positions" | "open" | "records" | "fill
   };
 
   const cancel = async (order: OrderInfo) => {
-    const key = orderMapKey(order.accountId, order.orderId || order.clientOrderId);
+    const oid = order.orderId || order.clientOrderId;
+    const key = orderMapKey(order.accountId, oid);
     if (cancelingRef.current.has(key)) return;
     cancelingRef.current.add(key);
     setCancelingIds((prev) => withSetMember(prev, key, true));
     try {
-      const info = await api.cancelOrder(
-        order.accountId,
-        order.orderId || order.clientOrderId,
-        order.symbol,
-      );
-      const sym = displaySymbol(info.symbol || order.symbol);
-      const sideLabel = (info.side || order.side) === "buy" ? "买入" : "卖出";
-      const qtyStr = fmtQty(info.quantity || order.quantity);
+      const info = await api.cancelOrder(order.accountId, oid, order.symbol);
       const px = info.price ?? order.price;
-      const pxStr = px != null ? ` @ ${fmtPrice(px)}` : "";
-      const summary = `${sym} ${sideLabel} ${qtyStr}${pxStr}`;
-      if (info.error) {
-        toast.error(`${summary}：${info.error}`);
-      } else if (
-        info.status !== "canceled" &&
-        info.status !== "filled" &&
-        info.status !== "expired"
-      ) {
-        const st = STATUS_LABEL[info.status] ?? info.status;
-        toast.error(`撤单未完成（当前${st}）：${summary}`);
+      const summary = `${displaySymbol(info.symbol || order.symbol)} ${(info.side || order.side) === "buy" ? "买入" : "卖出"} ${fmtQty(info.quantity || order.quantity)}${px != null ? ` @ ${fmtPrice(px)}` : ""}`;
+      if (info.error) toast.error(`${summary}：${info.error}`);
+      else if (info.status !== "canceled" && info.status !== "filled" && info.status !== "expired") {
+        toast.error(`撤单未完成（当前${STATUS_LABEL[info.status] ?? info.status}）：${summary}`);
       }
     } catch (e) {
       toast.error(`撤单失败：${e instanceof Error ? e.message : String(e)}`);
     } finally {
       cancelingRef.current.delete(key);
       setCancelingIds((prev) => withSetMember(prev, key, false));
-      lists.refresh();
+      refreshLists();
     }
   };
 
-  /** Build the close target from a position, or null (with a toast)
-   * when the book isn't fresh enough to price the close. */
   const askClose = (p: PositionRow): CloseTarget | null => {
     const book = useLiveStore.getState().books[`${p.adapterId}:${p.symbol}`];
     const price = bookFresh(book) ? closePrice(p, book) : null;
@@ -875,14 +655,7 @@ export function useTradingData(segment: "positions" | "open" | "records" | "fill
       toast.error("盘口未就绪，无法平仓");
       return null;
     }
-    return {
-      accountId: p.accountId,
-      adapterId: p.adapterId,
-      symbol: p.symbol,
-      side: p.side,
-      qty: Math.abs(p.qty),
-      price,
-    };
+    return { accountId: p.accountId, adapterId: p.adapterId, symbol: p.symbol, side: p.side, qty: Math.abs(p.qty), price };
   };
 
   return {
@@ -897,7 +670,7 @@ export function useTradingData(segment: "positions" | "open" | "records" | "fill
     strategyFor,
     tradeAccounts,
     listsLoading,
-    listsError,
+    listsError: lists.error,
     manualRefreshing,
     refreshManual,
     refresh: refreshAll,

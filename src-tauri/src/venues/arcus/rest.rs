@@ -118,18 +118,11 @@ impl ArcusAdapter {
     }
 
     pub(crate) fn patch_live_status(&self, source: Option<&'static str>) {
-        if !self.base.patch_live_status_in_place(source) {
-            self.publish_live(source.unwrap_or("rest"));
-        }
+        self.base.patch_live_status_with(source, |s| self.publish_live(s));
     }
 
     fn set_rest(&self, ok: bool, rtt: Option<Duration>) {
-        crate::venues::common::record_rest_state(&self.rest_ok, &self.last_rest_rtt, ok, rtt);
-        if !ok {
-            self.patch_live_status(None);
-            return;
-        }
-        self.publish_live("rest");
+        self.base.set_rest_with(ok, rtt, |s| self.publish_live(s));
     }
     /// One REST read of the account (no auth — address only).
     async fn fetch_account_state(&self) -> Result<Snapshot, String> {
@@ -149,9 +142,7 @@ impl ArcusAdapter {
         }
         if !resp.status().is_success() {
             let status = resp.status();
-            if status.as_u16() == 429 || status.is_server_error() {
-                self.cool_down.note(Some(status.as_u16() as i64), 120);
-            }
+            self.cool_down.note_http_status(status, true);
             let body = resp.text().await.unwrap_or_default();
             let snippet = crate::venues::common::body_snippet(&body, 200);
             return Err(format!("Arcus 账户接口返回 HTTP {status}：{snippet}"));
@@ -271,8 +262,7 @@ impl ArcusAdapter {
         let text = resp.text().await.map_err(|e| {
             format!("Arcus {path} 读取响应体失败：{}", crate::net::http_error(&e))
         })?;
-        if status.as_u16() == 429 || status.is_server_error() {
-            self.cool_down.note(Some(status.as_u16() as i64), 120);
+        if self.cool_down.note_http_status(status, true) {
             let msg = if status.as_u16() == 429 {
                 "Arcus 触发限流（429），已冷却 2 分钟".to_string()
             } else {
@@ -439,6 +429,44 @@ impl ArcusAdapter {
         }
     }
 
+    fn parse_signed_post_response(
+        &self,
+        path: &str,
+        status: reqwest::StatusCode,
+        body: &str,
+        is_cancel: bool,
+        allow_empty: bool,
+    ) -> VenueResult<Value> {
+        let map_err = |st, raw: &str| {
+            if is_timestamp_error(raw) {
+                self.spawn_authoritative_clock_sync();
+            }
+            if is_cancel {
+                map_order_error(st, raw)
+            } else {
+                map_place_order_error(st, raw)
+            }
+        };
+        if !status.is_success() {
+            return Err(match map_err(status, body) {
+                VenueError::Transport(m) => VenueError::UnknownOutcome(m),
+                other => other,
+            });
+        }
+        if allow_empty && body.trim().is_empty() {
+            return Ok(Value::Null);
+        }
+        let v: Value = serde_json::from_str(body)
+            .map_err(|e| VenueError::UnknownOutcome(format!("Arcus {path} 响应解析失败：{e}")))?;
+        if matches!(
+            v.get("order").unwrap_or(&v)["status"].as_str(),
+            Some("REJECTED" | "ERROR" | "MARGIN_CANCELED")
+        ) {
+            return Err(map_err(status, body));
+        }
+        Ok(v)
+    }
+
     pub(crate) async fn signed_post(
         &self,
         path: &str,
@@ -450,37 +478,7 @@ impl ArcusAdapter {
             .signed_request(reqwest::Method::POST, path, canonical_msg, http_body, ts_ns)
             .await
             .map_err(VenueError::UnknownOutcome)?;
-        let is_cancel = path == "/v1/cancelOrder";
-        if !status.is_success() {
-            if is_timestamp_error(&body) {
-                self.spawn_authoritative_clock_sync();
-            }
-            let err = if is_cancel {
-                map_order_error(status, &body)
-            } else {
-                map_place_order_error(status, &body)
-            };
-            return Err(match err {
-                VenueError::Transport(m) => VenueError::UnknownOutcome(m),
-                other => other,
-            });
-        }
-        let v: Value = serde_json::from_str(&body)
-            .map_err(|e| VenueError::UnknownOutcome(format!("Arcus {path} 响应解析失败：{e}")))?;
-        if matches!(
-            v.get("order").unwrap_or(&v)["status"].as_str(),
-            Some("REJECTED" | "ERROR" | "MARGIN_CANCELED")
-        ) {
-            if is_timestamp_error(&body) {
-                self.spawn_authoritative_clock_sync();
-            }
-            return Err(if is_cancel {
-                map_order_error(status, &body)
-            } else {
-                map_place_order_error(status, &body)
-            });
-        }
-        Ok(v)
+        self.parse_signed_post_response(path, status, &body, path == "/v1/cancelOrder", false)
     }
 
     /// One Scheme 2 legacy signed POST (e.g. `/v1/setLeverage`): signs
@@ -508,30 +506,7 @@ impl ArcusAdapter {
             )
             .await
             .map_err(VenueError::UnknownOutcome)?;
-        if !status.is_success() {
-            if is_timestamp_error(&body) {
-                self.spawn_authoritative_clock_sync();
-            }
-            return Err(match map_place_order_error(status, &body) {
-                VenueError::Transport(m) => VenueError::UnknownOutcome(m),
-                other => other,
-            });
-        }
-        if body.trim().is_empty() {
-            return Ok(Value::Null);
-        }
-        let v: Value = serde_json::from_str(&body)
-            .map_err(|e| VenueError::UnknownOutcome(format!("Arcus {path} 响应解析失败：{e}")))?;
-        if matches!(
-            v.get("order").unwrap_or(&v)["status"].as_str(),
-            Some("REJECTED" | "ERROR" | "MARGIN_CANCELED")
-        ) {
-            if is_timestamp_error(&body) {
-                self.spawn_authoritative_clock_sync();
-            }
-            return Err(map_place_order_error(status, &body));
-        }
-        Ok(v)
+        self.parse_signed_post_response(path, status, &body, false, true)
     }
 
     /// One unsigned read (openOrders / order / fills): `?address=`
@@ -543,9 +518,7 @@ impl ArcusAdapter {
             .map_err(|e| VenueError::transport(format!("Arcus {path} 请求失败：{e}")))?;
         let status = resp.status();
         let body = resp.text().await.unwrap_or_default();
-        if status.as_u16() == 429 || status.is_server_error() {
-            self.cool_down.note(Some(status.as_u16() as i64), 120);
-        }
+        self.cool_down.note_http_status(status, true);
         if !status.is_success() {
             return Err(map_order_error(status, &body));
         }

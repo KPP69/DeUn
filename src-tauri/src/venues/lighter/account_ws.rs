@@ -23,8 +23,7 @@ use super::LighterAdapter;
 use crate::core::types::{LivePosition, Order, TradeInfo};
 use crate::core::util::{f64_from, now_ms, parse_finite_f64};
 use crate::venues::common::{
-    id_str, run_private_ws_loop, sync_orders_on_reconnect, to_ms, AccountWsLifecycle,
-    PrivateWsHandler, WsRpcHub,
+    id_str, run_private_ws_loop, to_ms, AccountWsLifecycle, PrivateWsHandler, WsRpcHub,
 };
 
 const HEALTH_TICK: Duration = Duration::from_secs(1);
@@ -658,18 +657,14 @@ impl PrivateWsHandler for LighterAdapter {
     fn auth_refresh_interval(&self) -> Option<Duration> {
         Some(AUTH_REFRESH_LIFETIME)
     }
-    async fn baseline_sync(&self, attempt: u32) {
+    fn ws_sync_manager(&self) -> Option<&crate::market::sync::SyncManager> {
+        self.sync.as_deref()
+    }
+    fn ws_can_sync_orders(&self) -> bool {
+        self.check_cool().is_ok()
+    }
+    async fn ws_poll_account_force(&self) {
         self.poll_account_force().await;
-        sync_orders_on_reconnect(
-            self,
-            &self.orders,
-            self.sync.as_deref(),
-            &self.bus,
-            &self.account_id,
-            attempt,
-            self.check_cool().is_ok(),
-        )
-        .await;
     }
     async fn on_ws_connected(
         &self,

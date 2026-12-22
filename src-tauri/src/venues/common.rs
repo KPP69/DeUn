@@ -166,6 +166,15 @@ impl CoolDown {
         Ok(())
     }
 
+    pub(crate) fn note_http_status(&self, status: reqwest::StatusCode, include_5xx: bool) -> bool {
+        let code = status.as_u16();
+        let should_cool = code == 418 || code == 429 || (include_5xx && status.is_server_error());
+        if should_cool {
+            self.note(Some(code as i64), 120);
+        }
+        should_cool
+    }
+
     #[cfg(test)]
     pub(crate) fn set_for_test(&self, until: Option<Instant>, code: Option<i64>) {
         *self.state.lock().unwrap_or_else(|e| e.into_inner()) = until.map(|u| (u, code));
@@ -1086,6 +1095,32 @@ impl VenueBase {
             false
         }
     }
+
+    pub(crate) fn patch_live_status_with<F: FnOnce(&'static str)>(
+        &self,
+        source: Option<&'static str>,
+        fallback_publish: F,
+    ) {
+        if !self.patch_live_status_in_place(source) {
+            fallback_publish(source.unwrap_or("rest"));
+        }
+    }
+
+    pub(crate) fn set_rest_with<F: FnOnce(&'static str)>(
+        &self,
+        ok: bool,
+        rtt: Option<Duration>,
+        publish: F,
+    ) {
+        record_rest_state(&self.rest_ok, &self.last_rest_rtt, ok, rtt);
+        if !ok {
+            if !self.patch_live_status_in_place(None) {
+                publish("rest");
+            }
+            return;
+        }
+        publish("rest");
+    }
     /// Apply flash-0 stickiness to `next_positions`, preserve `next_pnl` from `prev_pnl`
     /// when held sticky, and schedule a 1s delayed re-poll wake on `self.wake`.
     /// Must be called under `self.live.write()` (`live -> empty_pos_streak`).
@@ -1351,7 +1386,9 @@ pub(crate) enum PrivateWsPing {
 /// venue `account_ws` modules (eliminates 4x identical reconnect / select /
 /// heartbeat / zombie / RPC-hub loops).
 #[async_trait::async_trait]
-pub(crate) trait PrivateWsHandler: AccountWsLifecycle + std::ops::Deref<Target = VenueBase> + Sync {
+pub(crate) trait PrivateWsHandler:
+    AccountWsLifecycle + crate::venues::ExchangeAdapter + std::ops::Deref<Target = VenueBase> + Sync
+{
     fn ws_url(&self) -> &str;
     fn running_flag(&self) -> &AtomicBool {
         &self.running
@@ -1377,6 +1414,13 @@ pub(crate) trait PrivateWsHandler: AccountWsLifecycle + std::ops::Deref<Target =
     fn auth_refresh_interval(&self) -> Option<Duration> {
         None
     }
+    fn ws_sync_manager(&self) -> Option<&crate::market::sync::SyncManager> {
+        None
+    }
+    fn ws_can_sync_orders(&self) -> bool {
+        true
+    }
+    async fn ws_poll_account_force(&self);
     /// Optional post-connect handshake (e.g. signed WS login).
     /// Returns `Ok(true)` to continue, `Ok(false)` on clean stop, or `Err((reason, fast))`.
     async fn on_ws_connected(
@@ -1385,7 +1429,22 @@ pub(crate) trait PrivateWsHandler: AccountWsLifecycle + std::ops::Deref<Target =
     ) -> Result<bool, (String, bool)> {
         Ok(true)
     }
-    async fn baseline_sync(&self, attempt: u32);
+    async fn baseline_sync(&self, attempt: u32)
+    where
+        Self: Sized,
+    {
+        self.ws_poll_account_force().await;
+        sync_orders_on_reconnect(
+            self,
+            &self.orders,
+            self.ws_sync_manager(),
+            &self.bus,
+            &self.account_id,
+            attempt,
+            self.ws_can_sync_orders(),
+        )
+        .await;
+    }
     async fn build_subscriptions(&self) -> Vec<String>;
     fn on_ws_text_frame(&self, text: &str) -> Result<Option<String>, (String, bool)>;
     fn on_ws_control_frame(&self) {

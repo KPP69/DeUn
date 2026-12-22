@@ -459,6 +459,37 @@ impl LighterAdapter {
         }
     }
 
+    async fn send_signed_with_nonce_retry<F, Fut>(&self, mut sign_fn: F) -> VenueResult<(String, i64)>
+    where
+        F: FnMut(i64) -> Fut,
+        Fut: std::future::Future<Output = Result<super::sign::SignedTx, String>>,
+    {
+        let _write_guard = self.write_lock.lock().await;
+        let mut attempt = 0u8;
+        loop {
+            let nonce = self.allocate_nonce().await?;
+            let signed = sign_fn(nonce).await.map_err(VenueError::rejected)?;
+            match self.post_send_tx(signed.tx_type, &signed.tx_info).await {
+                Ok(h) => {
+                    self.record_nonce(nonce);
+                    return Ok((h, nonce));
+                }
+                Err(e) => {
+                    if is_invalid_nonce_err(&e) {
+                        self.reset_nonce();
+                        if attempt == 0 {
+                            attempt = 1;
+                            continue;
+                        }
+                    } else if !e.pre_send() {
+                        self.record_nonce(nonce);
+                    }
+                    return Err(e);
+                }
+            }
+        }
+    }
+
     /// One order object → the canonical record. `cloid` is the
     /// store key to use (the place/query path's cloid); when empty
     /// the response's own client order id is used (open-orders
@@ -695,50 +726,29 @@ impl LighterAdapter {
 
         // Serialize nonce fetch + sign + sendTx per adapter so concurrent
         // place/cancel calls never collide on the same nonce.
-        let (tx_hash, used_nonce) = {
-            let _write_guard = self.write_lock.lock().await;
-            let mut attempt = 0u8;
-            loop {
-                let nonce = self.allocate_nonce().await?;
-                let signed = self
-                    .signer
-                    .sign_create_order_async(super::sign::CreateOrderSignParams {
-                        market_index: precision.market_id as i64,
-                        client_order_index,
-                        base_amount,
-                        price: price_int,
-                        is_ask,
-                        order_type,
-                        time_in_force,
-                        reduce_only,
-                        trigger_price: trigger_price_int,
-                        order_expiry,
-                        nonce,
-                    })
-                    .await
-                    .map_err(VenueError::rejected)?;
-                // sendTx returns only a tx_hash (queued, not executed). Save it so
-                // we can poll `/api/v1/tx` for execution/rejection status.
-                match self.post_send_tx(signed.tx_type, &signed.tx_info).await {
-                    Ok(h) => {
-                        self.record_nonce(nonce);
-                        break (h, nonce);
-                    }
-                    Err(e) => {
-                        if is_invalid_nonce_err(&e) {
-                            self.reset_nonce();
-                            if attempt == 0 {
-                                attempt = 1;
-                                continue;
-                            }
-                        } else if !e.pre_send() {
-                            self.record_nonce(nonce);
-                        }
-                        return Err(e);
-                    }
+        let (tx_hash, used_nonce) = self
+            .send_signed_with_nonce_retry(|nonce| {
+                let signer = &self.signer;
+                let market_index = precision.market_id as i64;
+                async move {
+                    signer
+                        .sign_create_order_async(super::sign::CreateOrderSignParams {
+                            market_index,
+                            client_order_index,
+                            base_amount,
+                            price: price_int,
+                            is_ask,
+                            order_type,
+                            time_in_force,
+                            reduce_only,
+                            trigger_price: trigger_price_int,
+                            order_expiry,
+                            nonce,
+                        })
+                        .await
                 }
-            }
-        };
+            })
+            .await?;
         self.remember_tx_hash(&cloid, &tx_hash);
 
         let is_taker =
@@ -985,36 +995,12 @@ impl LighterAdapter {
         });
 
         let precision = self.market_precision(symbol).await?;
-        let (cancel_tx_hash, cancel_nonce) = {
-            let _write_guard = self.write_lock.lock().await;
-            let mut attempt = 0u8;
-            loop {
-                let nonce = self.allocate_nonce().await?;
-                let signed = self
-                    .signer
+        let (cancel_tx_hash, cancel_nonce) = self
+            .send_signed_with_nonce_retry(|nonce| {
+                self.signer
                     .sign_cancel_order_async(precision.market_id as i64, cancel_index, nonce)
-                    .await
-                    .map_err(VenueError::rejected)?;
-                match self.post_send_tx(signed.tx_type, &signed.tx_info).await {
-                    Ok(h) => {
-                        self.record_nonce(nonce);
-                        break (h, nonce);
-                    }
-                    Err(e) => {
-                        if is_invalid_nonce_err(&e) {
-                            self.reset_nonce();
-                            if attempt == 0 {
-                                attempt = 1;
-                                continue;
-                            }
-                        } else if !e.pre_send() {
-                            self.record_nonce(nonce);
-                        }
-                        return Err(e);
-                    }
-                }
-            }
-        };
+            })
+            .await?;
         // Fast path: if private WS already pushed a terminal state (Canceled/Expired/Filled),
         // return at 0ms without hitting `fetch_tx_status` or sleeping 150ms.
         let is_terminal_stored = |orders: &crate::store::orders::OrderStore, cloid: &Option<String>| {
@@ -1082,36 +1068,16 @@ impl LighterAdapter {
         }
         let fraction = sign::leverage_to_imf(leverage as f64).map_err(VenueError::rejected)?;
         let precision = self.market_precision(symbol).await?;
-        {
-            let _write_guard = self.write_lock.lock().await;
-            let mut attempt = 0u8;
-            loop {
-                let nonce = self.allocate_nonce().await?;
-                let signed = self
-                    .signer
-                    .sign_update_leverage_async(precision.market_id as i64, fraction, 0, nonce)
-                    .await
-                    .map_err(VenueError::rejected)?;
-                match self.post_send_tx(signed.tx_type, &signed.tx_info).await {
-                    Ok(_) => {
-                        self.record_nonce(nonce);
-                        break;
-                    }
-                    Err(e) => {
-                        if is_invalid_nonce_err(&e) {
-                            self.reset_nonce();
-                            if attempt == 0 {
-                                attempt = 1;
-                                continue;
-                            }
-                        } else if !e.pre_send() {
-                            self.record_nonce(nonce);
-                        }
-                        return Err(e);
-                    }
-                }
-            }
-        }
+        let _ = self
+            .send_signed_with_nonce_retry(|nonce| {
+                self.signer.sign_update_leverage_async(
+                    precision.market_id as i64,
+                    fraction,
+                    0,
+                    nonce,
+                )
+            })
+            .await?;
         Ok(())
     }
 
@@ -1239,34 +1205,22 @@ impl LighterAdapter {
             .get_by_account_oid(&self.account_id, &oid.to_string())
             .map(|o| o.client_order_id)
             .unwrap_or_default();
-        let active = self
-            .authed_get(&format!(
-                "/api/v1/accountActiveOrders?account_index={}",
-                self.account_index
-            ))
-            .await?;
-        for row in Self::orders_of(&active) {
-            if row
-                .get("order_index")
-                .and_then(super::rest::u64_from)
-                .is_some_and(|n| n == oid)
-            {
-                return Ok(self.parse_order_object(&row, &cloid));
-            }
-        }
-        let inactive = self
-            .authed_get(&format!(
+        for path in [
+            format!("/api/v1/accountActiveOrders?account_index={}", self.account_index),
+            format!(
                 "/api/v1/accountInactiveOrders?account_index={}&limit=100",
                 self.account_index
-            ))
-            .await?;
-        for row in Self::orders_of(&inactive) {
-            if row
-                .get("order_index")
-                .and_then(super::rest::u64_from)
-                .is_some_and(|n| n == oid)
-            {
-                return Ok(self.parse_order_object(&row, &cloid));
+            ),
+        ] {
+            let v = self.authed_get(&path).await?;
+            for row in Self::orders_of(&v) {
+                if row
+                    .get("order_index")
+                    .and_then(super::rest::u64_from)
+                    .is_some_and(|n| n == oid)
+                {
+                    return Ok(self.parse_order_object(&row, &cloid));
+                }
             }
         }
         Err(VenueError::rejected(UNKNOWN_OID.to_string()))

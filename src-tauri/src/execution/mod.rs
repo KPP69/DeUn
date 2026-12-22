@@ -453,15 +453,87 @@ fn fresh_aggressive_price(
     aggressive_flatten_price(latest_book.as_deref(), side, fallback_px, slip_bps)
 }
 
-pub async fn place_order(deps: &ExecDeps, intent: PlaceIntent) -> Result<OrderInfo, String> {
-    // F6: the side is exactly "buy" or "sell" — anything else is an
-    // error, never silently converted to one of them.
+#[inline]
+fn resolve_cloid(client_order_id: Option<&str>) -> String {
+    client_order_id
+        .filter(|c| !c.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(signing::generate_cloid)
+}
+
+async fn resolve_tick_step(
+    deps: &ExecDeps,
+    exchange_id: &str,
+    query: &str,
+    require_listed: bool,
+) -> Result<(String, Decimal, Decimal, Option<Decimal>), String> {
+    ensure_catalog_ready(deps, exchange_id).await;
+    let (symbol, tick_opt, step_opt, min_notional_opt) =
+        if let Some(ins) = deps.catalog.get_exact(exchange_id, query) {
+            (ins.symbol, ins.tick_size, ins.step_size, ins.min_notional)
+        } else if let Some(row) = deps
+            .catalog
+            .search(query, std::slice::from_ref(&exchange_id.to_string()))
+            .into_iter()
+            .find(|r| r.symbol.eq_ignore_ascii_case(query))
+        {
+            (row.symbol, row.tick_size, row.step_size, row.min_notional)
+        } else if require_listed {
+            return Err(format!(
+                "{query} 不在 {} 的标的目录中",
+                crate::core::util::exchange_label(exchange_id)
+            ));
+        } else {
+            (query.to_string(), None, None, None)
+        };
+    let tick = tick_opt
+        .map(to_decimal)
+        .filter(|t| *t > Decimal::ZERO)
+        .ok_or_else(|| format!("{symbol} 没有可用的 tick 数据，无法对齐价格"))?;
+    let step = step_opt
+        .map(to_decimal)
+        .filter(|s| *s > Decimal::ZERO)
+        .ok_or_else(|| format!("{symbol} 没有可用的 step 数据，无法对齐数量"))?;
+    Ok((symbol, tick, step, min_notional_opt.map(to_decimal)))
+}
+
+fn new_order_skeleton(
+    intent: &PlaceIntent,
+    exchange_id: &str,
+    cloid: &str,
+    status: OrderStatus,
+    is_position_tpsl: bool,
+    now: i64,
+) -> OrderInfo {
+    OrderInfo {
+        order_id: String::new(),
+        client_order_id: cloid.to_string(),
+        exchange_id: exchange_id.to_string(),
+        account_id: intent.account_id.clone(),
+        symbol: intent.symbol.clone(),
+        side: intent.side.clone(),
+        order_type: intent.order_type.clone(),
+        status,
+        price: Some(intent.price),
+        quantity: intent.quantity,
+        filled_quantity: 0.0,
+        remaining_quantity: intent.quantity,
+        average_fill_price: None,
+        error: None,
+        trigger_px: intent.trigger_px,
+        tpsl: intent.tpsl.clone(),
+        reduce_only: intent.reduce_only,
+        is_position_tpsl,
+        origin: intent.origin.clone(),
+        created_at: now,
+        updated_at: now,
+    }
+}
+
+pub async fn place_order(deps: &ExecDeps, mut intent: PlaceIntent) -> Result<OrderInfo, String> {
     if intent.side != "buy" && intent.side != "sell" {
         return Err("下单方向只能是 buy 或 sell".to_string());
     }
-    // Trigger (TP/SL) validation, before any record or adapter call:
-    // a trigger needs a positive trigger price and a purpose; a
-    // purpose without a trigger price is a caller bug, not an order.
     if let Some(tp) = intent.trigger_px {
         if !tp.is_finite() || tp <= 0.0 {
             return Err("触发价必须大于 0".to_string());
@@ -479,53 +551,9 @@ pub async fn place_order(deps: &ExecDeps, intent: PlaceIntent) -> Result<OrderIn
         .adapter(&intent.account_id)
         .ok_or_else(|| "账户未连接，请先在账户中心连接".to_string())?;
     let exchange_id = adapter.id().to_string();
+    let (symbol, tick, step, min_notional) =
+        resolve_tick_step(deps, &exchange_id, intent.symbol.trim(), true).await?;
 
-    // The catalog stores the canonical symbol ("BTC", "io:NVDA");
-    // the lookup below is case-insensitive, but everything
-    // downstream uses the catalog row's symbol verbatim (rule 2.2)
-    // — never the caller's spelling of it.
-    let query = intent.symbol.trim();
-
-    // Cold start: the user may order without ever visiting the Data
-    // page, so this exchange's catalog can be empty. Load just this
-    // one exchange (never the others) before looking the symbol up.
-    // If the load fails, the lookup below reports the symbol as
-    // missing, with the fetch failure already in the console log.
-    ensure_catalog_ready(deps, &exchange_id).await;
-
-    // Tick / step from the catalog: O(1) exact lookup first, falling
-    // back to case-insensitive search for manual inputs like "btc".
-    let (symbol, tick_opt, step_opt, min_notional_opt) =
-        if let Some(ins) = deps.catalog.get_exact(&exchange_id, query) {
-            (ins.symbol, ins.tick_size, ins.step_size, ins.min_notional)
-        } else {
-            let row = deps
-                .catalog
-                .search(query, std::slice::from_ref(&exchange_id))
-                .into_iter()
-                .find(|r| r.symbol.eq_ignore_ascii_case(query))
-                .ok_or_else(|| {
-                    format!(
-                        "{query} 不在 {} 的标的目录中",
-                        crate::core::util::exchange_label(&exchange_id)
-                    )
-                })?;
-            (row.symbol, row.tick_size, row.step_size, row.min_notional)
-        };
-    let tick = tick_opt
-        .map(to_decimal)
-        .filter(|t| *t > Decimal::ZERO)
-        .ok_or_else(|| format!("{symbol} 没有可用的 tick 数据，无法对齐价格"))?;
-    let step = step_opt
-        .map(to_decimal)
-        .filter(|s| *s > Decimal::ZERO)
-        .ok_or_else(|| format!("{symbol} 没有可用的 step 数据，无法对齐数量"))?;
-    let min_notional = min_notional_opt.map(to_decimal);
-
-    // `to_decimal` maps NaN / infinity to zero, so the > 0 check
-    // inside `compute_aligned_order_prices` is also the validity check.
-    // D8: stop-loss / protect trigger market orders buffer worst-acceptable price
-    // using Decimal math before tick alignment.
     let (aligned_price, aligned_qty, aligned_trigger_px) =
         compute_aligned_order_prices(AlignOrderInput {
             price: intent.price,
@@ -541,16 +569,15 @@ pub async fn place_order(deps: &ExecDeps, intent: PlaceIntent) -> Result<OrderIn
             tick,
             step,
         })?;
-    // 2.2 / H4: only open/add orders are gated by local `min_notional`;
-    // `reduce_only` closes (manual close, rescue ladder, full dust clear, SL/TP)
-    // always pass through to the exchange.
     if !intent.reduce_only {
         if let Some(min) = min_notional {
             if aligned_price * aligned_qty < min {
-                return Err(format!("订单名义价值低于该标的最小值 ${min}", min = min));
+                return Err(format!("订单名义价值低于该标的最小值 ${min}"));
             }
         }
     }
+    let aligned_price_f64 = aligned_price.to_f64().unwrap_or(0.0);
+    let aligned_qty_f64 = aligned_qty.to_f64().unwrap_or(0.0);
     validate_pre_trade_notional(
         aligned_qty.to_f64().unwrap_or(intent.quantity),
         Some(aligned_price.to_f64().unwrap_or(intent.price)),
@@ -579,43 +606,26 @@ pub async fn place_order(deps: &ExecDeps, intent: PlaceIntent) -> Result<OrderIn
                 symbol,
                 if intent.side == "buy" { "买" } else { "卖" },
                 crate::core::util::fmt_num(price_dec.to_f64().unwrap_or(intent.price)),
-                crate::core::util::fmt_num(aligned_price.to_f64().unwrap_or(0.0)),
+                crate::core::util::fmt_num(aligned_price_f64),
                 crate::core::util::fmt_num(qty_dec.to_f64().unwrap_or(intent.quantity)),
-                crate::core::util::fmt_num(aligned_qty.to_f64().unwrap_or(0.0)),
+                crate::core::util::fmt_num(aligned_qty_f64),
             ),
         );
     }
 
-    let cloid = intent
-        .client_order_id
-        .clone()
-        .filter(|c| !c.is_empty())
-        .unwrap_or_else(signing::generate_cloid);
-    let aligned_price_f64 = aligned_price.to_f64().unwrap_or(0.0);
-    let aligned_qty_f64 = aligned_qty.to_f64().unwrap_or(0.0);
-    let mut info = OrderInfo {
-        order_id: String::new(),
-        client_order_id: cloid.clone(),
-        exchange_id: exchange_id.clone(),
-        account_id: intent.account_id.clone(),
-        symbol: symbol.clone(),
-        side: intent.side.clone(),
-        order_type: intent.order_type.clone(),
-        status: OrderStatus::Pending,
-        price: Some(aligned_price_f64),
-        quantity: aligned_qty_f64,
-        filled_quantity: 0.0,
-        remaining_quantity: aligned_qty_f64,
-        average_fill_price: None,
-        error: None,
-        trigger_px: aligned_trigger_px.and_then(|d| d.to_f64()),
-        tpsl: intent.tpsl.clone(),
-        reduce_only: intent.reduce_only,
-        is_position_tpsl: aligned_trigger_px.is_some() && intent.origin.starts_with("protect:"),
-        origin: intent.origin.clone(),
-        created_at: now,
-        updated_at: now,
-    };
+    let cloid = resolve_cloid(intent.client_order_id.as_deref());
+    intent.symbol = symbol.clone();
+    intent.price = aligned_price_f64;
+    intent.quantity = aligned_qty_f64;
+    intent.trigger_px = aligned_trigger_px.and_then(|d| d.to_f64());
+    let mut info = new_order_skeleton(
+        &intent,
+        &exchange_id,
+        &cloid,
+        OrderStatus::Pending,
+        aligned_trigger_px.is_some() && intent.origin.starts_with("protect:"),
+        now,
+    );
     if let Err(dup) = deps
         .orders
         .try_insert_if_no_unresolved_duplicate(info.clone(), aligned_price_f64)
@@ -1143,15 +1153,83 @@ pub struct TopUpLegParams<'a> {
 /// ladder `[base, base+10, base+20, 80.0]` (capped at 80 bps). Relies on
 /// `execution::place_order`'s built-in WS+REST short confirmation instead of
 /// duplicating order polling in upper layers.
+#[inline]
+fn clamp_slippage_bps(bps: f64) -> f64 {
+    if bps > 0.0 && bps.is_finite() {
+        bps.min(80.0)
+    } else {
+        10.0
+    }
+}
+
+fn build_ioc_intent(
+    account_id: &str,
+    symbol: &str,
+    side: &str,
+    quantity: f64,
+    price: f64,
+    reduce_only: bool,
+    origin: &str,
+) -> PlaceIntent {
+    PlaceIntent {
+        account_id: account_id.to_string(),
+        symbol: symbol.to_string(),
+        side: side.to_string(),
+        order_type: "ioc".to_string(),
+        quantity,
+        price,
+        reduce_only,
+        trigger_px: None,
+        tpsl: None,
+        is_market: None,
+        trigger_is_market: None,
+        origin: origin.to_string(),
+        client_order_id: None,
+        trigger_slippage_bps: None,
+    }
+}
+
+fn check_available_margin(
+    exec: &ExecDeps,
+    account_id: &str,
+    qty: f64,
+    px: f64,
+    leverage: f64,
+    label: &str,
+) -> Result<(), String> {
+    let eff_lev = if leverage.is_finite() && leverage > 0.0 {
+        leverage
+    } else {
+        1.0
+    };
+    let req_margin = qty * px / eff_lev * 1.05;
+    match exec.sync.get_live(account_id).and_then(|l| l.available_usd) {
+        Some(a) if a >= req_margin => Ok(()),
+        Some(a) => Err(format!(
+            "{label}可用保证金不足（需 ${req_margin:.2}，可用 ${a:.2}）"
+        )),
+        None => Err(format!("无法获取{label}可用保证金")),
+    }
+}
+
+fn finalize_flatten_summary(
+    mut summary: OrderInfo,
+    total_filled: f64,
+    priced_filled: f64,
+    total_notional: f64,
+) -> OrderInfo {
+    if total_filled > 0.0 {
+        summary.filled_quantity = total_filled;
+        summary.average_fill_price = (priced_filled > 0.0).then_some(total_notional / priced_filled);
+    }
+    summary
+}
+
 pub async fn flatten_leg_ladder(
     exec: &ExecDeps,
     params: &FlattenLegParams<'_>,
 ) -> Result<OrderInfo, String> {
-    let base = if params.base_slippage_bps > 0.0 && params.base_slippage_bps.is_finite() {
-        params.base_slippage_bps.min(80.0)
-    } else {
-        10.0
-    };
+    let base = clamp_slippage_bps(params.base_slippage_bps);
     let ladder = [
         base,
         (base + 10.0).min(80.0),
@@ -1182,28 +1260,11 @@ pub async fn flatten_leg_with_steps(
         ..
     } = *params;
     let close_side = if original_side == "sell" { "buy" } else { "sell" };
-    let lookup_step = |ex: &str, sym: &str| -> f64 {
-        exec.catalog
-            .get_exact(ex, sym)
-            .and_then(|i| i.step_size)
-            .or_else(|| {
-                exec.catalog
-                    .search(sym, std::slice::from_ref(&ex.to_string()))
-                    .into_iter()
-                    .find(|r| r.symbol.eq_ignore_ascii_case(sym))
-                    .and_then(|r| r.step_size)
-            })
-            .filter(|s| *s > 0.0)
-            .unwrap_or(0.0)
-    };
-    if !exec.catalog.has_rows_for(exchange_id) {
-        exec.catalog.ensure_exchange_loaded(exchange_id).await;
-    }
-    let mut step_size = lookup_step(exchange_id, symbol);
+    ensure_catalog_ready(exec, exchange_id).await;
+    let (_, _, step_opt) = resolve_catalog_instrument(&exec.catalog, exchange_id, symbol);
+    let mut step_size = step_opt.filter(|s| *s > 0.0).unwrap_or(0.0);
     let mut remaining = excess;
-    let mut total_filled = 0.0f64;
-    let mut priced_filled = 0.0f64;
-    let mut total_notional = 0.0f64;
+    let (mut total_filled, mut priced_filled, mut total_notional) = (0.0f64, 0.0f64, 0.0f64);
     let mut last_order: Option<OrderInfo> = None;
     let mut last_err: Option<String> = None;
 
@@ -1212,27 +1273,8 @@ pub async fn flatten_leg_with_steps(
             break;
         }
         let price = fresh_aggressive_price(exec, exchange_id, symbol, close_side, fallback_px, slip_bps);
-        match place_order(
-            exec,
-            PlaceIntent {
-                account_id: account_id.to_string(),
-                symbol: symbol.to_string(),
-                side: close_side.to_string(),
-                order_type: "ioc".to_string(),
-                quantity: remaining,
-                price,
-                reduce_only: true,
-                trigger_px: None,
-                tpsl: None,
-                is_market: None,
-                trigger_is_market: None,
-                origin: origin.to_string(),
-                client_order_id: None,
-                trigger_slippage_bps: None,
-            },
-        )
-        .await
-        {
+        let intent = build_ioc_intent(account_id, symbol, close_side, remaining, price, true, origin);
+        match place_order(exec, intent).await {
             Ok(info) => {
                 if step_size <= 0.0 {
                     step_size = exec
@@ -1263,18 +1305,8 @@ pub async fn flatten_leg_with_steps(
                 }
                 last_order = Some(info);
                 if crate::core::precision::is_order_flat(remaining, step_size) {
-                    let Some(mut summary) = last_order else {
-                        return Err("敞口补平缺少订单回报".to_string());
-                    };
-                    if total_filled > 0.0 {
-                        summary.filled_quantity = total_filled;
-                        summary.average_fill_price = if priced_filled > 0.0 {
-                            Some(total_notional / priced_filled)
-                        } else {
-                            None
-                        };
-                    }
-                    return Ok(summary);
+                    let summary = last_order.ok_or_else(|| "敞口补平缺少订单回报".to_string())?;
+                    return Ok(finalize_flatten_summary(summary, total_filled, priced_filled, total_notional));
                 }
             }
             Err(e) => {
@@ -1287,16 +1319,8 @@ pub async fn flatten_leg_with_steps(
     }
 
     if crate::core::precision::is_order_flat(remaining, step_size) {
-        if let Some(mut summary) = last_order {
-            if total_filled > 0.0 {
-                summary.filled_quantity = total_filled;
-                summary.average_fill_price = if priced_filled > 0.0 {
-                    Some(total_notional / priced_filled)
-                } else {
-                    None
-                };
-            }
-            return Ok(summary);
+        if let Some(summary) = last_order {
+            return Ok(finalize_flatten_summary(summary, total_filled, priced_filled, total_notional));
         }
     }
     Err(format!(
@@ -1337,52 +1361,21 @@ pub async fn top_up_lighter_leg(
     if aligned_qty <= 0.0 {
         return Err("较轻腿差额补仓数量小于最小步长".to_string());
     }
-    let slip = if slippage_bps > 0.0 && slippage_bps.is_finite() {
-        slippage_bps.min(80.0)
-    } else {
-        10.0
-    };
-    let price = fresh_aggressive_price(exec, exchange_id, symbol, lighter_side, fallback_px, slip);
+    let price = fresh_aggressive_price(
+        exec,
+        exchange_id,
+        symbol,
+        lighter_side,
+        fallback_px,
+        clamp_slippage_bps(slippage_bps),
+    );
     if !(price > 0.0 && price.is_finite()) {
         return Err("较轻腿补仓缺少有效参考价".to_string());
     }
-    let eff_lev = if leverage.is_finite() && leverage > 0.0 {
-        leverage
-    } else {
-        1.0
-    };
-    let req_margin = aligned_qty * price / eff_lev * 1.05;
-    let avail = exec
-        .sync
-        .get_live(account_id)
-        .and_then(|l| l.available_usd);
-    match avail {
-        Some(a) if a >= req_margin => {}
-        Some(a) => {
-            return Err(format!(
-                "较轻腿可用保证金不足（需 ${req_margin:.2}，可用 ${a:.2}）"
-            ));
-        }
-        None => return Err("无法获取较轻腿可用保证金".to_string()),
-    }
+    check_available_margin(exec, account_id, aligned_qty, price, leverage, "较轻腿")?;
     let info = place_order(
         exec,
-        PlaceIntent {
-            account_id: account_id.to_string(),
-            symbol: symbol.to_string(),
-            side: lighter_side.to_string(),
-            order_type: "ioc".to_string(),
-            quantity: aligned_qty,
-            price,
-            reduce_only: false,
-            trigger_px: None,
-            tpsl: None,
-            is_market: None,
-            trigger_is_market: None,
-            origin: origin.to_string(),
-            client_order_id: None,
-            trigger_slippage_bps: None,
-        },
+        build_ioc_intent(account_id, symbol, lighter_side, aligned_qty, price, false, origin),
     )
     .await?;
     Ok((info, aligned_qty))
@@ -1418,61 +1411,23 @@ pub async fn bump_and_flatten_leg(
         .step_size
         .filter(|s| *s > 0.0)
         .ok_or_else(|| "凑单清仓缺少有效步长".to_string())?;
-    let slip = if base_slippage_bps > 0.0 && base_slippage_bps.is_finite() {
-        base_slippage_bps.min(80.0)
-    } else {
-        10.0
-    };
+    let slip = clamp_slippage_bps(base_slippage_bps);
     let bump_px = fresh_aggressive_price(exec, exchange_id, symbol, original_side, fallback_px, slip);
     if !(bump_px > 0.0 && bump_px.is_finite()) {
         return Err("凑单清仓缺少有效参考价".to_string());
     }
     let target_notional = ins.min_notional.unwrap_or(10.0).max(10.0) * 1.15;
-    let raw_bump_qty = target_notional / bump_px;
-    let bump_qty = align_up(to_decimal(raw_bump_qty), to_decimal(step_size))
+    let bump_qty = align_up(to_decimal(target_notional / bump_px), to_decimal(step_size))
         .to_f64()
         .unwrap_or(0.0);
     if bump_qty <= 0.0 {
         return Err("凑单数量对齐后为 0".to_string());
     }
-    let eff_lev = if leverage.is_finite() && leverage > 0.0 {
-        leverage
-    } else {
-        1.0
-    };
-    let req_margin = bump_qty * bump_px / eff_lev * 1.05;
-    let avail = exec
-        .sync
-        .get_live(account_id)
-        .and_then(|l| l.available_usd);
-    match avail {
-        Some(a) if a >= req_margin => {}
-        Some(a) => {
-            return Err(format!(
-                "凑单清仓可用保证金不足（需 ${req_margin:.2}，可用 ${a:.2}）"
-            ));
-        }
-        None => return Err("无法获取凑单清仓可用保证金".to_string()),
-    }
+    check_available_margin(exec, account_id, bump_qty, bump_px, leverage, "凑单清仓")?;
 
     let bump_info = place_order(
         exec,
-        PlaceIntent {
-            account_id: account_id.to_string(),
-            symbol: symbol.to_string(),
-            side: original_side.to_string(),
-            order_type: "ioc".to_string(),
-            quantity: bump_qty,
-            price: bump_px,
-            reduce_only: false,
-            trigger_px: None,
-            tpsl: None,
-            is_market: None,
-            trigger_is_market: None,
-            origin: origin.to_string(),
-            client_order_id: None,
-            trigger_slippage_bps: None,
-        },
+        build_ioc_intent(account_id, symbol, original_side, bump_qty, bump_px, false, origin),
     )
     .await?;
 
@@ -1490,7 +1445,6 @@ pub async fn bump_and_flatten_leg(
         ));
     }
 
-    let total_qty = naked_qty + bump_info.filled_quantity;
     flatten_leg_ladder(
         exec,
         &FlattenLegParams {
@@ -1498,7 +1452,7 @@ pub async fn bump_and_flatten_leg(
             exchange_id,
             symbol,
             original_side,
-            excess: total_qty,
+            excess: naked_qty + bump_info.filled_quantity,
             fallback_px,
             origin,
             base_slippage_bps: slip,
@@ -1676,20 +1630,10 @@ pub async fn place_position_tpsl_pair(
         return Err("账户未连接，无法下单".to_string());
     }
 
-    ensure_catalog_ready(deps, &exchange_id).await;
-
-    let (canonical_symbol, tick_opt, step_opt) =
-        resolve_catalog_instrument(&deps.catalog, &exchange_id, &sl_intent.symbol);
+    let (canonical_symbol, tick, step, _) =
+        resolve_tick_step(deps, &exchange_id, &sl_intent.symbol, false).await?;
     sl_intent.symbol = canonical_symbol.clone();
     tp_intent.symbol = canonical_symbol;
-    let tick = tick_opt
-        .map(to_decimal)
-        .filter(|t| *t > Decimal::ZERO)
-        .ok_or_else(|| format!("{} 没有可用的 tick 数据，无法对齐价格", sl_intent.symbol))?;
-    let step = step_opt
-        .map(to_decimal)
-        .filter(|s| *s > Decimal::ZERO)
-        .ok_or_else(|| format!("{} 没有可用的 step 数据，无法对齐数量", sl_intent.symbol))?;
 
     let align_atomic_leg = |intent: &mut PlaceIntent, default_tpsl: &str| -> Result<(), String> {
         let tpsl_kind = intent.tpsl.as_deref().unwrap_or(default_tpsl);
@@ -1718,11 +1662,7 @@ pub async fn place_position_tpsl_pair(
     hedge::validate_tpsl_pair_guardrails(&sl_intent, &tp_intent, reference_px)?;
 
     let build_req = |intent: &PlaceIntent, default_tpsl: &str| -> OrderRequest {
-        let cloid = intent
-            .client_order_id
-            .clone()
-            .filter(|c| !c.is_empty())
-            .unwrap_or_else(signing::generate_cloid);
+        let cloid = resolve_cloid(intent.client_order_id.as_deref());
         OrderRequest {
             exchange_id: exchange_id.clone(),
             account_id: intent.account_id.clone(),
@@ -1745,31 +1685,10 @@ pub async fn place_position_tpsl_pair(
     let sl_cloid = sl_req.client_order_id.clone().unwrap_or_default();
     let tp_cloid = tp_req.client_order_id.clone().unwrap_or_default();
     let submit_ts = crate::core::util::now_ms();
-    let make_submitted = |intent: &PlaceIntent, cloid: &str, default_tpsl: &str| OrderInfo {
-        order_id: String::new(),
-        client_order_id: cloid.to_string(),
-        exchange_id: exchange_id.clone(),
-        account_id: intent.account_id.clone(),
-        symbol: intent.symbol.clone(),
-        side: intent.side.clone(),
-        order_type: intent.order_type.clone(),
-        status: OrderStatus::Submitted,
-        price: Some(intent.price),
-        quantity: intent.quantity,
-        filled_quantity: 0.0,
-        remaining_quantity: intent.quantity,
-        average_fill_price: None,
-        trigger_px: intent.trigger_px,
-        tpsl: intent.tpsl.clone().or_else(|| Some(default_tpsl.to_string())),
-        reduce_only: true,
-        is_position_tpsl: true,
-        error: None,
-        origin: intent.origin.clone(),
-        created_at: submit_ts,
-        updated_at: submit_ts,
-    };
-    let mut sl_submitted = make_submitted(&sl_intent, &sl_cloid, "sl");
-    let mut tp_submitted = make_submitted(&tp_intent, &tp_cloid, "tp");
+    let mut sl_submitted =
+        new_order_skeleton(&sl_intent, &exchange_id, &sl_cloid, OrderStatus::Submitted, true, submit_ts);
+    let mut tp_submitted =
+        new_order_skeleton(&tp_intent, &exchange_id, &tp_cloid, OrderStatus::Submitted, true, submit_ts);
     if let Err((leg, dup)) = deps.orders.try_insert_pair_if_no_unresolved_duplicate(
         sl_submitted.clone(),
         sl_intent.price,
@@ -2000,6 +1919,66 @@ async fn try_cleanup_zombie_submitted(
     None
 }
 
+fn log_cancel_outcome(
+    deps: &ExecDeps,
+    transport: &str,
+    account_id: &str,
+    exchange_id: &str,
+    symbol: &str,
+    updated: &OrderInfo,
+    suffix: &str,
+) {
+    let level = if matches!(updated.status, OrderStatus::Canceled | OrderStatus::Filled) {
+        "info"
+    } else {
+        "warn"
+    };
+    let id = order_key_for(&updated.order_id, &updated.client_order_id);
+    log(
+        deps,
+        level,
+        format!(
+            "{transport} {} {} 撤单结果（{}）→ {}{suffix}",
+            deps.bus.account_tag_with_exchange(account_id, exchange_id),
+            symbol,
+            crate::core::util::short_id(id),
+            updated.status.label_zh()
+        ),
+    );
+}
+
+async fn await_ws_cancel_terminal(
+    orders: &OrderStore,
+    cloid: &str,
+    notify: &tokio::sync::Notify,
+    mut wake: std::pin::Pin<Box<tokio::sync::futures::Notified<'_>>>,
+) -> Option<OrderInfo> {
+    let is_cancel_terminal = |s: OrderStatus| {
+        matches!(
+            s,
+            OrderStatus::Canceled | OrderStatus::Filled | OrderStatus::Rejected
+        )
+    };
+    if let Some(o) = orders.get(cloid).filter(|o| is_cancel_terminal(o.status)) {
+        return Some(o);
+    }
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(250);
+    while let Some(remaining) = deadline.checked_duration_since(tokio::time::Instant::now()) {
+        if remaining.is_zero() {
+            break;
+        }
+        if tokio::time::timeout(remaining, wake.as_mut()).await.is_err() {
+            break;
+        }
+        wake.set(notify.notified());
+        wake.as_mut().enable();
+        if let Some(o) = orders.get(cloid).filter(|o| is_cancel_terminal(o.status)) {
+            return Some(o);
+        }
+    }
+    None
+}
+
 pub async fn cancel_order(
     deps: &ExecDeps,
     account_id: &str,
@@ -2010,18 +1989,13 @@ pub async fn cancel_order(
         .sync
         .adapter(account_id)
         .ok_or_else(|| "账户未连接，请先在账户中心连接".to_string())?;
-    let live = live_of(deps, account_id);
-    let connected = live
+    let connected = live_of(deps, account_id)
         .as_ref()
-        .map(|s| s.status == "connected")
-        .unwrap_or(false);
+        .is_some_and(|s| s.status == "connected");
     if !connected {
         return Err("账户未连接，无法撤单".to_string());
     }
-
-    // Prefer the cloid when we know the order: cancelByCloid is the
-    // stable path for an order we track; fall back to `get(order_id)`
-    // when callers pass a `cloid` directly (C2).
+    let now = crate::core::util::now_ms();
     let (found_in_store, cancel_id, info) = match deps
         .orders
         .get_by_account_oid(account_id, order_id)
@@ -2029,12 +2003,12 @@ pub async fn cancel_order(
     {
         Some(stored) => {
             let synthetic = format!("{account_id}:oid:{}", stored.order_id);
-            let cancel_id = if !stored.order_id.is_empty() && stored.client_order_id == synthetic {
+            let cid = if !stored.order_id.is_empty() && stored.client_order_id == synthetic {
                 stored.order_id.clone()
             } else {
                 stored.client_order_id.clone()
             };
-            (true, cancel_id, stored)
+            (true, cid, stored)
         }
         None => (
             false,
@@ -2054,119 +2028,45 @@ pub async fn cancel_order(
                 remaining_quantity: 0.0,
                 average_fill_price: None,
                 error: None,
-                // Synthetic record for an order the store never saw:
-                // no trigger info exists for it.
                 trigger_px: None,
                 tpsl: None,
                 origin: "manual".to_string(),
-                created_at: crate::core::util::now_ms(),
-                updated_at: crate::core::util::now_ms(),
+                created_at: now,
+                updated_at: now,
                 reduce_only: false,
                 is_position_tpsl: false,
             },
         ),
     };
 
-    let ws_cancel_notify = if found_in_store && adapter.ws_healthy() {
-        Some(deps.orders.notifier_for(&info.client_order_id))
-    } else {
-        None
-    };
+    let ws_cancel_notify = (found_in_store && adapter.ws_healthy())
+        .then(|| deps.orders.notifier_for(&info.client_order_id));
     let mut ws_cancel_wake = ws_cancel_notify.as_ref().map(|n| Box::pin(n.notified()));
     if let Some(ref mut w) = ws_cancel_wake {
         w.as_mut().enable();
     }
 
     let transport = write_transport_tag(&adapter);
-    let submit = adapter.cancel_order(account_id, &cancel_id, symbol).await;
-    match submit {
+    let acct_tag = deps.bus.account_tag_with_exchange(account_id, adapter.id());
+    match adapter.cancel_order(account_id, &cancel_id, symbol).await {
         Ok(()) | Err(VenueError::UnknownOutcome(_)) | Err(VenueError::Transport(_)) => {
-            // Fast path: when WS is healthy and the order is tracked in store,
-            // wait up to 250ms for a terminal WS status before falling back to REST.
-            let ws_terminal = if let (Some(notify), Some(mut wake)) =
-                (ws_cancel_notify.as_ref(), ws_cancel_wake)
-            {
-                let is_cancel_terminal = |s: OrderStatus| {
-                    matches!(
-                        s,
-                        OrderStatus::Canceled | OrderStatus::Filled | OrderStatus::Rejected
-                    )
-                };
-                if let Some(o) = deps
-                    .orders
-                    .get(&info.client_order_id)
-                    .filter(|o| is_cancel_terminal(o.status))
+            if let (Some(notify), Some(wake)) = (ws_cancel_notify.as_ref(), ws_cancel_wake) {
+                if let Some(updated) =
+                    await_ws_cancel_terminal(&deps.orders, &info.client_order_id, notify, wake)
+                        .await
                 {
-                    Some(o)
-                } else {
-                    let deadline =
-                        tokio::time::Instant::now() + std::time::Duration::from_millis(250);
-                    let mut found = None;
-                    while tokio::time::Instant::now() < deadline {
-                        let remaining =
-                            deadline.saturating_duration_since(tokio::time::Instant::now());
-                        if remaining.is_zero() {
-                            break;
-                        }
-                        match tokio::time::timeout(remaining, wake.as_mut()).await {
-                            Ok(()) => {
-                                wake.set(notify.notified());
-                                wake.as_mut().enable();
-                                if let Some(o) = deps
-                                    .orders
-                                    .get(&info.client_order_id)
-                                    .filter(|o| is_cancel_terminal(o.status))
-                                {
-                                    found = Some(o);
-                                    break;
-                                }
-                            }
-                            Err(_) => break,
-                        }
-                    }
-                    found
+                    log_cancel_outcome(deps, transport, account_id, adapter.id(), symbol, &updated, " [WS]");
+                    return Ok(updated);
                 }
-            } else {
-                None
-            };
-            if let Some(updated) = ws_terminal {
-                let level = if updated.status == OrderStatus::Canceled
-                    || updated.status == OrderStatus::Filled
-                {
-                    "info"
-                } else {
-                    "warn"
-                };
-                log(
-                    deps,
-                    level,
-                    format!(
-                        "{transport} {} {} 撤单结果（{}）→ {} [WS]",
-                        deps.bus.account_tag_with_exchange(account_id, adapter.id()),
-                        symbol,
-                        crate::core::util::short_id(if !updated.order_id.is_empty() {
-                            updated.order_id.as_str()
-                        } else {
-                            updated.client_order_id.as_str()
-                        }),
-                        updated.status.label_zh()
-                    ),
-                );
-                return Ok(updated);
             }
-            // The cancel was accepted, or its outcome is unknown:
-            // either way the order's fate is decided by the query.
-            let (mut updated, is_unknown_oid) =
-                crate::reconcile::reconcile_order_with_unknown_oid(
-                    adapter.as_ref(),
-                    &deps.orders,
-                    Some(deps.sync.as_ref()),
-                    &deps.bus,
-                    &info,
-                )
-                .await;
-            // Zombie Submitted cleanup: only on explicit `UNKNOWN_OID`, absent from
-            // live open orders, and atomic CAS (> 15s old, not in-flight).
+            let (mut updated, is_unknown_oid) = crate::reconcile::reconcile_order_with_unknown_oid(
+                adapter.as_ref(),
+                &deps.orders,
+                Some(deps.sync.as_ref()),
+                &deps.bus,
+                &info,
+            )
+            .await;
             if let Some(failed) = try_cleanup_zombie_submitted(
                 ZombieCleanupCtx {
                     deps,
@@ -2183,34 +2083,11 @@ pub async fn cancel_order(
             {
                 return Ok(failed);
             }
-            let level = if updated.status == OrderStatus::Canceled
-                || updated.status == OrderStatus::Filled
-            {
-                "info"
-            } else {
-                "warn"
-            };
-            log(
-                deps,
-                level,
-                format!(
-                    "{transport} {} {} 撤单结果（{}）→ {}",
-                    deps.bus.account_tag_with_exchange(account_id, adapter.id()),
-                    symbol,
-                    crate::core::util::short_id(if !updated.order_id.is_empty() {
-                        updated.order_id.as_str()
-                    } else {
-                        updated.client_order_id.as_str()
-                    }),
-                    updated.status.label_zh()
-                ),
-            );
+            log_cancel_outcome(deps, transport, account_id, adapter.id(), symbol, &updated, "");
             Ok(updated)
         }
         Err(VenueError::Rejected { msg, .. }) => {
-            // C7: a rejected cancel ("already filled / unknown order") does NOT
-            // mean the order stayed unfilled. Query REST to resolve cancel-vs-fill
-            // races before surfacing an error.
+            // C7: query REST to resolve cancel-vs-fill races before surfacing an error.
             if found_in_store {
                 let (mut updated, is_unknown_oid) =
                     crate::reconcile::reconcile_order_with_unknown_oid(
@@ -2226,9 +2103,7 @@ pub async fn cancel_order(
                         deps,
                         "info",
                         format!(
-                            "{transport} {} {} 撤单被拒后对账确认（{}）：{}",
-                            deps.bus.account_tag_with_exchange(account_id, adapter.id()),
-                            symbol,
+                            "{transport} {acct_tag} {symbol} 撤单被拒后对账确认（{}）：{}",
                             crate::core::util::short_id(&cancel_id),
                             updated.status.label_zh()
                         ),
@@ -2258,7 +2133,7 @@ pub async fn cancel_order(
             log(
                 deps,
                 "warn",
-                format!("{transport} {} {} 撤单被拒（{}）：{msg}", deps.bus.account_tag_with_exchange(account_id, adapter.id()), symbol, crate::core::util::short_id(&cancel_id)),
+                format!("{transport} {acct_tag} {symbol} 撤单被拒（{}）：{msg}", crate::core::util::short_id(&cancel_id)),
             );
             Err(msg)
         }
@@ -2267,18 +2142,18 @@ pub async fn cancel_order(
             log(
                 deps,
                 "warn",
-                format!("{transport} {} {} 撤单触发限频（{}）：{msg}", deps.bus.account_tag_with_exchange(account_id, adapter.id()), symbol, crate::core::util::short_id(&cancel_id)),
+                format!("{transport} {acct_tag} {symbol} 撤单触发限频（{}）：{msg}", crate::core::util::short_id(&cancel_id)),
             );
             Err(msg)
         }
-        Err(VenueError::Unsupported(_)) => {
-            let msg = "该交易所撤单将在下一阶段接入".to_string();
-            log(deps, "warn", format!("{transport} {} {} 撤单失败：{msg}", deps.bus.account_tag_with_exchange(account_id, adapter.id()), symbol));
-            Err(msg)
-        }
-        Err(VenueError::NotConnected) => {
-            let msg = "账户未连接，无法撤单".to_string();
-            log(deps, "warn", format!("{transport} {} {} 撤单失败：{msg}", deps.bus.account_tag_with_exchange(account_id, adapter.id()), symbol));
+        Err(err @ (VenueError::Unsupported(_) | VenueError::NotConnected)) => {
+            let msg = if matches!(err, VenueError::NotConnected) {
+                "账户未连接，无法撤单"
+            } else {
+                "该交易所撤单将在下一阶段接入"
+            }
+            .to_string();
+            log(deps, "warn", format!("{transport} {acct_tag} {symbol} 撤单失败：{msg}"));
             Err(msg)
         }
     }

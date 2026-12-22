@@ -619,6 +619,65 @@ fn fail_closed_reconciling_without_symbol(state: &mut RotationState) {
         Some("轮转状态损坏且无法恢复持仓标的，已暂停保护，请人工核对持仓后恢复".into());
 }
 
+async fn resolve_leg_symbols_or_pause(
+    deps: &RunnerDeps,
+    cache: &RotationRuntimeCache,
+    inst: &StrategyInstance,
+    state: &mut RotationState,
+    base_sym: &str,
+    ts: i64,
+) -> Option<(String, String)> {
+    match resolve_and_backfill_leg_symbols(&deps.exec.catalog, state, inst, base_sym) {
+        Ok(pair) => Some(pair),
+        Err(reason) => {
+            tracing::error!("[rotation] 策略 {} {reason}", inst.id);
+            state.phase = RotationPhase::Paused;
+            state.resume_at_ms = None;
+            state.last_reason = Some(reason);
+            persist_and_cache(deps, cache, inst, state, ts).await;
+            None
+        }
+    }
+}
+
+async fn reset_to_idle_and_persist(
+    deps: &RunnerDeps,
+    cache: &RotationRuntimeCache,
+    inst: &StrategyInstance,
+    state: &mut RotationState,
+    ts: i64,
+) {
+    state.phase = RotationPhase::Idle;
+    release_rotation_lease_if_confirmed_flat(deps, inst);
+    persist_and_cache(deps, cache, inst, state, ts).await;
+}
+
+fn replace_pair_streams(deps: &RunnerDeps, inst: &StrategyInstance, sym_a: &str, sym_b: &str) {
+    let owner = format!("strategy:{}", inst.id);
+    deps.exec.streams.replace_wanted_for(
+        &owner,
+        vec![
+            (inst.leg_a.exchange_id.clone(), sym_a.to_string()),
+            (inst.leg_b.exchange_id.clone(), sym_b.to_string()),
+        ],
+    );
+}
+
+async fn step_and_persist(
+    deps: &RunnerDeps,
+    cache: &RotationRuntimeCache,
+    inst: &StrategyInstance,
+    state: &mut RotationState,
+    event: RotationEvent,
+    params: &RotationParams,
+    ts: i64,
+) -> Vec<RotationCommand> {
+    let (s_next, cmds) = step(state, event, params);
+    *state = s_next;
+    persist_and_cache(deps, cache, inst, state, ts).await;
+    cmds
+}
+
 /// Evaluate one tick of a `费率对冲轮换` strategy instance.
 pub async fn tick_rotation_strategy(
     deps: &RunnerDeps,
@@ -1196,26 +1255,13 @@ pub async fn tick_rotation_strategy(
 
         RotationPhase::Holding => {
             let Some(base_sym) = state.active_symbol.clone() else {
-                state.phase = RotationPhase::Idle;
-                release_rotation_lease_if_confirmed_flat(deps, inst);
-                persist_and_cache(deps, cache, inst, &state, ts).await;
+                reset_to_idle_and_persist(deps, cache, inst, &mut state, ts).await;
                 return;
             };
-            let (sym_a, sym_b) = match resolve_and_backfill_leg_symbols(
-                &deps.exec.catalog,
-                &mut state,
-                inst,
-                &base_sym,
-            ) {
-                Ok(pair) => pair,
-                Err(reason) => {
-                    tracing::error!("[rotation] 策略 {} {reason}", inst.id);
-                    state.phase = RotationPhase::Paused;
-                    state.resume_at_ms = None;
-                    state.last_reason = Some(reason);
-                    persist_and_cache(deps, cache, inst, &state, ts).await;
-                    return;
-                }
+            let Some((sym_a, sym_b)) =
+                resolve_leg_symbols_or_pause(deps, cache, inst, &mut state, &base_sym, ts).await
+            else {
+                return;
             };
             // Live signal refresh for current APR, migration payback detection, and basis ring feed.
             // Pin the active held symbol so pool_limit truncation never drops it.
@@ -1606,30 +1652,12 @@ pub async fn tick_rotation_strategy(
 
         RotationPhase::Closing => {
             if let Some(base_sym) = state.active_symbol.clone() {
-                let (sym_a, sym_b) = match resolve_and_backfill_leg_symbols(
-                    &deps.exec.catalog,
-                    &mut state,
-                    inst,
-                    &base_sym,
-                ) {
-                    Ok(pair) => pair,
-                    Err(reason) => {
-                        tracing::error!("[rotation] 策略 {} {reason}", inst.id);
-                        state.phase = RotationPhase::Paused;
-                        state.resume_at_ms = None;
-                        state.last_reason = Some(reason);
-                        persist_and_cache(deps, cache, inst, &state, ts).await;
-                        return;
-                    }
+                let Some((sym_a, sym_b)) =
+                    resolve_leg_symbols_or_pause(deps, cache, inst, &mut state, &base_sym, ts).await
+                else {
+                    return;
                 };
-                let owner = format!("strategy:{}", inst.id);
-                deps.exec.streams.replace_wanted_for(
-                    &owner,
-                    vec![
-                        (inst.leg_a.exchange_id.clone(), sym_a.clone()),
-                        (inst.leg_b.exchange_id.clone(), sym_b.clone()),
-                    ],
-                );
+                replace_pair_streams(deps, inst, &sym_a, &sym_b);
                 let mut reason = state
                     .close_reason
                     .clone()
@@ -1689,16 +1717,19 @@ pub async fn tick_rotation_strategy(
                                     },
                                 )
                                 .await;
-                                let (s_next, _) = step(
-                                    &state,
+                                step_and_persist(
+                                    deps,
+                                    cache,
+                                    inst,
+                                    &mut state,
                                     RotationEvent::CloseCompleted {
                                         now_ms: now,
                                         reason: reason.clone(),
                                     },
                                     &params,
-                                );
-                                state = s_next;
-                                persist_and_cache(deps, cache, inst, &state, now).await;
+                                    now,
+                                )
+                                .await;
                                 return;
                             }
                             PreCloseLegsDecision::ImbalanceDetected => {
@@ -1707,16 +1738,19 @@ pub async fn tick_rotation_strategy(
                                     "平仓等待期检测到双腿不对称/单腿残留持仓 (A={:.6}, B={:.6})，进入单腿修复",
                                     auth_legs.qty_a, auth_legs.qty_b
                                 );
-                                let (s_next, _) = step(
-                                    &state,
+                                step_and_persist(
+                                    deps,
+                                    cache,
+                                    inst,
+                                    &mut state,
                                     RotationEvent::ImbalanceDetected {
                                         now_ms: now,
                                         reason: imb_reason,
                                     },
                                     &params,
-                                );
-                                state = s_next;
-                                persist_and_cache(deps, cache, inst, &state, now).await;
+                                    now,
+                                )
+                                .await;
                                 return;
                             }
                         }
@@ -1898,38 +1932,18 @@ pub async fn tick_rotation_strategy(
                 )
                 .await;
             } else {
-                state.phase = RotationPhase::Idle;
-                release_rotation_lease_if_confirmed_flat(deps, inst);
-                persist_and_cache(deps, cache, inst, &state, ts).await;
+                reset_to_idle_and_persist(deps, cache, inst, &mut state, ts).await;
             }
         }
 
         RotationPhase::Reconciling => {
             if let Some(base_sym) = state.active_symbol.clone() {
-                let (sym_a, sym_b) = match resolve_and_backfill_leg_symbols(
-                    &deps.exec.catalog,
-                    &mut state,
-                    inst,
-                    &base_sym,
-                ) {
-                    Ok(pair) => pair,
-                    Err(reason) => {
-                        tracing::error!("[rotation] 策略 {} {reason}", inst.id);
-                        state.phase = RotationPhase::Paused;
-                        state.resume_at_ms = None;
-                        state.last_reason = Some(reason);
-                        persist_and_cache(deps, cache, inst, &state, ts).await;
-                        return;
-                    }
+                let Some((sym_a, sym_b)) =
+                    resolve_leg_symbols_or_pause(deps, cache, inst, &mut state, &base_sym, ts).await
+                else {
+                    return;
                 };
-                let owner = format!("strategy:{}", inst.id);
-                deps.exec.streams.replace_wanted_for(
-                    &owner,
-                    vec![
-                        (inst.leg_a.exchange_id.clone(), sym_a.clone()),
-                        (inst.leg_b.exchange_id.clone(), sym_b.clone()),
-                    ],
-                );
+                replace_pair_streams(deps, inst, &sym_a, &sym_b);
                 let reason = state
                     .last_reason
                     .clone()
@@ -1962,21 +1976,10 @@ pub async fn tick_rotation_strategy(
                 if any_leg_in_grace(deps, inst) {
                     return;
                 }
-                let (sym_a, sym_b) = match resolve_and_backfill_leg_symbols(
-                    &deps.exec.catalog,
-                    &mut state,
-                    inst,
-                    &base_sym,
-                ) {
-                    Ok(pair) => pair,
-                    Err(reason) => {
-                        tracing::warn!("[rotation] 策略 {} {reason}", inst.id);
-                        state.phase = RotationPhase::Paused;
-                        state.resume_at_ms = None;
-                        state.last_reason = Some(reason);
-                        persist_and_cache(deps, cache, inst, &state, ts).await;
-                        return;
-                    }
+                let Some((sym_a, sym_b)) =
+                    resolve_leg_symbols_or_pause(deps, cache, inst, &mut state, &base_sym, ts).await
+                else {
+                    return;
                 };
                 let (step_a, step_b) = leg_step_sizes(deps, inst, &sym_a, &sym_b);
                 let base_legs = observe_legs(deps, inst, &sym_a, &sym_b, 0.0, None, 0.0);
@@ -2009,9 +2012,7 @@ pub async fn tick_rotation_strategy(
                         }
                     }
                 };
-                let (s_next, cmds) = step(&state, ev, &params);
-                state = s_next;
-                persist_and_cache(deps, cache, inst, &state, ts).await;
+                let cmds = step_and_persist(deps, cache, inst, &mut state, ev, &params, ts).await;
                 if cmds
                     .iter()
                     .any(|c| matches!(c, RotationCommand::SyncProtect))
@@ -2019,11 +2020,8 @@ pub async fn tick_rotation_strategy(
                     sync_protect_orders(deps, cache, inst, &mut state, &params).await;
                 }
                 return;
-            } else {
-                state.phase = RotationPhase::Idle;
-                release_rotation_lease_if_confirmed_flat(deps, inst);
             }
-            persist_and_cache(deps, cache, inst, &state, ts).await;
+            reset_to_idle_and_persist(deps, cache, inst, &mut state, ts).await;
         }
     }
 }
@@ -2712,35 +2710,40 @@ async fn run_close(
                     },
                 )
                 .await;
-                let (s_next, _) = step(
+                step_and_persist(
+                    deps,
+                    cache,
+                    inst,
                     state,
                     RotationEvent::CloseCompleted {
                         now_ms: now,
                         reason: reason.to_string(),
                     },
                     params,
-                );
-                *state = s_next;
-                persist_and_cache(deps, cache, inst, state, now).await;
+                    now,
+                )
+                .await;
                 return;
             }
             PreCloseLegsDecision::ImbalanceDetected => {
                 cancel_both_legs_open_orders(deps, inst, sym_a, sym_b, false).await;
                 let now = now_ms();
-                let imb_reason = format!(
-                    "平仓前检测到双腿不对称/单腿残留持仓 (A={:.6}, B={:.6})，进入单腿修复",
-                    legs.qty_a, legs.qty_b
-                );
-                let (s_next, _) = step(
+                step_and_persist(
+                    deps,
+                    cache,
+                    inst,
                     state,
                     RotationEvent::ImbalanceDetected {
                         now_ms: now,
-                        reason: imb_reason,
+                        reason: format!(
+                            "平仓前检测到双腿不对称/单腿残留持仓 (A={:.6}, B={:.6})，进入单腿修复",
+                            legs.qty_a, legs.qty_b
+                        ),
                     },
                     params,
-                );
-                *state = s_next;
-                persist_and_cache(deps, cache, inst, state, now).await;
+                    now,
+                )
+                .await;
                 return;
             }
         }

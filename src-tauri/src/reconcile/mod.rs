@@ -674,39 +674,39 @@ pub async fn confirm_order_after_submit_at(
     let notifier = orders.notifier_for(&cloid);
     let mut latest = initial;
 
+    let finish_ws_settled = |settled: &OrderInfo| {
+        if settled.filled_quantity > 0.0 {
+            let order_key = if !settled.order_id.is_empty() {
+                settled.order_id.as_str()
+            } else {
+                settled.client_order_id.as_str()
+            };
+            let fill_px = settled.average_fill_price.or(settled.price).unwrap_or(0.0);
+            apply_cum_fill_deduped(
+                orders,
+                sync,
+                bus,
+                &CumFillApply {
+                    account_id: &settled.account_id,
+                    order_key,
+                    symbol: &settled.symbol,
+                    side: &settled.side,
+                    cum_qty: settled.filled_quantity,
+                    fill_price: fill_px,
+                    fill_ts: sent_at,
+                },
+            );
+        }
+        adapter.wake_sync();
+        log_order_outcome(bus, "[私有 WS]", settled);
+    };
+
     for delay_ms in DELAYS_MS {
         let deadline = tokio::time::Instant::now() + Duration::from_millis(delay_ms);
         loop {
             let notified = notifier.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
-
-            let finish_ws_settled = |settled: &OrderInfo| {
-                if settled.filled_quantity > 0.0 {
-                    let order_key = if !settled.order_id.is_empty() {
-                        settled.order_id.as_str()
-                    } else {
-                        settled.client_order_id.as_str()
-                    };
-                    let fill_px = settled.average_fill_price.or(settled.price).unwrap_or(0.0);
-                    apply_cum_fill_deduped(
-                        orders,
-                        sync,
-                        bus,
-                        &CumFillApply {
-                            account_id: &settled.account_id,
-                            order_key,
-                            symbol: &settled.symbol,
-                            side: &settled.side,
-                            cum_qty: settled.filled_quantity,
-                            fill_price: fill_px,
-                            fill_ts: sent_at,
-                        },
-                    );
-                }
-                adapter.wake_sync();
-                log_order_outcome(bus, "[私有 WS]", settled);
-            };
 
             if let Some(cur) = orders.get(&cloid) {
                 latest = cur;
@@ -720,7 +720,6 @@ pub async fn confirm_order_after_submit_at(
                 _ = notified => true,
                 _ = tokio::time::sleep_until(deadline) => false,
             };
-
             if let Some(cur) = orders.get(&cloid) {
                 latest = cur;
                 if is_settled(&latest.status) {
@@ -728,7 +727,6 @@ pub async fn confirm_order_after_submit_at(
                     return latest;
                 }
             }
-
             if !woke_by_ws {
                 break;
             }
@@ -751,9 +749,6 @@ pub async fn confirm_order_after_submit_at(
             return latest;
         }
     }
-    // P1 #12: if the order is still `Submitted` after the confirm wait without
-    // settlement, transition it to `Unresolved` so `UNRESOLVED_GATE_MS` (60s)
-    // bounds strategy blocking while background reconciliation continues.
     if latest.status == OrderStatus::Submitted {
         let now = crate::core::util::now_ms();
         let mut cur = orders.get(&cloid).unwrap_or_else(|| latest.clone());
@@ -1064,43 +1059,48 @@ pub async fn run_account_reconcile_loop<FA, FutA, FO, FutO, H>(
         if !running.load(Ordering::SeqCst) {
             break;
         }
-        let mut polled_account = false;
         let now_in_grace = reconcile.in_grace(account_id);
-        if woken {
+        let force_poll = if woken {
             if !healthy || !now_in_grace {
-                pending_post_grace_wake = false;
-                poll_account(true).await;
-                polled_account = true;
+                Some(true)
             } else {
-                // Never drop a healthy-WS post-fill / margin wake that arrived inside
-                // the 5s grace window — re-arm so an authoritative poll fires as soon
-                // as grace expires.
+                // Re-arm so an authoritative poll fires as soon as grace expires.
                 pending_post_grace_wake = true;
+                None
             }
         } else if run_deferred_wake {
-            pending_post_grace_wake = false;
-            poll_account(true).await;
-            polled_account = true;
+            Some(true)
         } else if (!healthy || acct_due) && !now_in_grace {
+            Some(false)
+        } else {
+            None
+        };
+        let polled_account = if let Some(force) = force_poll {
             pending_post_grace_wake = false;
-            poll_account(false).await;
-            polled_account = true;
-        }
-        let poll_succeeded = polled_account
-            && *crate::core::util::lock_recover(last_poll) != before_poll;
-        if healthy {
+            poll_account(force).await;
+            true
+        } else {
+            false
+        };
+        let poll_succeeded =
+            polled_account && *crate::core::util::lock_recover(last_poll) != before_poll;
+        let should_sync_orders = if healthy {
             degraded_ticks = 0;
-            if orders_due || (!woken && poll_succeeded) {
-                sync_orders().await;
-                last_orders_sync = tokio::time::Instant::now();
-            }
+            orders_due || (!woken && poll_succeeded)
         } else if !woken {
             degraded_ticks = degraded_ticks.wrapping_add(1);
             if degraded_ticks >= DEGRADED_ORDERS_EVERY_N_TICKS {
                 degraded_ticks = 0;
-                sync_orders().await;
-                last_orders_sync = tokio::time::Instant::now();
+                true
+            } else {
+                false
             }
+        } else {
+            false
+        };
+        if should_sync_orders {
+            sync_orders().await;
+            last_orders_sync = tokio::time::Instant::now();
         }
     }
 }

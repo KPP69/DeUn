@@ -149,20 +149,13 @@ impl LighterAdapter {
     }
 
     pub(crate) fn patch_live_status(&self, source: Option<&'static str>) {
-        if !self.base.patch_live_status_in_place(source) {
-            self.publish_live(source.unwrap_or("rest"));
-        }
+        self.base.patch_live_status_with(source, |s| self.publish_live(s));
     }
 
     /// REST state changed: record it and republish (error path patches in-place
     /// so fill-derived `live.positions` are never clobbered).
     fn set_rest(&self, ok: bool, rtt: Option<Duration>) {
-        crate::venues::common::record_rest_state(&self.rest_ok, &self.last_rest_rtt, ok, rtt);
-        if !ok {
-            self.patch_live_status(None);
-            return;
-        }
-        self.publish_live("rest");
+        self.base.set_rest_with(ok, rtt, |s| self.publish_live(s));
     }
     pub(crate) fn symbol_for(&self, market_id: u64) -> String {
         if let Some(sym) = self
@@ -199,9 +192,7 @@ impl LighterAdapter {
             .map_err(|e| format!("Lighter 盘口请求失败：{e}"))?;
         if !resp.status().is_success() {
             let status = resp.status();
-            if status.as_u16() == 429 || status.is_server_error() {
-                self.note_cool(status.as_u16() as i64);
-            }
+            self.cool_down.note_http_status(status, true);
             return Err(format!("lighter orderBooks returned HTTP {status}"));
         }
         let text = resp
@@ -245,9 +236,7 @@ impl LighterAdapter {
             .map_err(|e| format!("Lighter 账户请求失败：{e}"))?;
         if !resp.status().is_success() {
             let status = resp.status();
-            if status.as_u16() == 429 || status.is_server_error() {
-                self.note_cool(status.as_u16() as i64);
-            }
+            self.cool_down.note_http_status(status, true);
             return Err(format!("lighter account returned HTTP {status}"));
         }
         let v: Value = resp

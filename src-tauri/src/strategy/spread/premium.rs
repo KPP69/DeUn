@@ -586,55 +586,25 @@ pub(crate) fn hydrate_rings_batch(db: &DataEngine, pair_keys: &[String], hours: 
         return;
     }
     let since = now_ms() - window_ms;
-    let mut grouped: HashMap<String, VecDeque<(i64, f64, f64, f64)>> =
-        HashMap::with_capacity(missing.len());
-    for pk in &missing {
-        grouped.insert(pk.clone(), VecDeque::new());
-    }
-    {
-        let conn = db.lock();
-        // Chunk by 100 to stay well below SQLite's parameter limit.
-        for chunk in missing.chunks(100) {
-            let (placeholders, params) = chunked_in_params(since, chunk);
-            let sql = format!(
-                "SELECT pair_key, minute_ts, premium_close, sell_edge_max_bps, buy_edge_max_bps
-                 FROM premium_minutes
-                 WHERE minute_ts >= ?1 AND samples >= {MIN_SAMPLES} AND pair_key IN ({placeholders})
-                 ORDER BY pair_key, minute_ts"
-            );
-            let Ok(mut stmt) = conn.prepare(&sql) else {
-                continue;
-            };
-            if let Ok(rows) = stmt.query_map(rusqlite::params_from_iter(params), |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, i64>(1)?,
-                    r.get::<_, f64>(2)?,
-                    r.get::<_, f64>(3)?,
-                    r.get::<_, f64>(4)?,
-                ))
-            }) {
-                for row in rows.flatten() {
-                    if let Some(q) = grouped.get_mut(&row.0) {
-                        q.push_back((row.1, row.2, row.3, row.4));
-                    }
-                }
-            };
-        }
-    }
-    {
-        let mut map = crate::core::util::write_recover(midline_cache());
-        for (pk, points) in grouped {
-            map.insert(
-                (db.paths.db_path.clone(), pk),
-                MidlineRing {
-                    points,
-                    window_ms,
-                    cached_summary: None,
-                    cached_profile: None,
-                },
-            );
-        }
+    let fetched = query_minutes_batch(db, &missing, since).unwrap_or_default();
+    let mut map = crate::core::util::write_recover(midline_cache());
+    for pk in missing {
+        let points = fetched
+            .get(&pk)
+            .into_iter()
+            .flatten()
+            .filter(|m| m.samples >= MIN_SAMPLES)
+            .map(|m| (m.minute_ts, m.premium_close, m.sell_edge_max, m.buy_edge_max))
+            .collect();
+        map.insert(
+            (db.paths.db_path.clone(), pk),
+            MidlineRing {
+                points,
+                window_ms,
+                cached_summary: None,
+                cached_profile: None,
+            },
+        );
     }
 }
 

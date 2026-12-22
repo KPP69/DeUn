@@ -246,6 +246,136 @@ fn directional_fill_delta(side: &str, pre_net: f64, post_net: f64) -> f64 {
     }
 }
 
+fn try_release_confirmed_flat(
+    deps: &RunnerDeps,
+    inst: &StrategyInstance,
+    live_a: Option<&crate::core::types::AccountLive>,
+    live_b: Option<&crate::core::types::AccountLive>,
+    step_a: f64,
+    step_b: f64,
+    now: i64,
+) {
+    let origin = format!("strategy:{}", inst.id);
+    if let Some(proof) = crate::strategy::arbiter::verify_confirmed_flat(
+        crate::strategy::arbiter::FlatCheckInput {
+            acc_a: &inst.leg_a.account_id,
+            acc_b: &inst.leg_b.account_id,
+            strategy_id: &inst.id,
+            sym_a: &inst.leg_a.symbol,
+            sym_b: &inst.leg_b.symbol,
+            live_a,
+            live_b,
+            step_a,
+            step_b,
+            has_inflight_order: has_inflight_order(&deps.exec, &inst.id),
+            has_unresolved_for_origin: fresh_unresolved(&deps.exec, &inst.id, now).is_some()
+                || deps.exec.orders.has_any_unresolved_for_origin(&origin),
+        },
+    ) {
+        deps.pair_leases.release_if_confirmed_flat(proof);
+    }
+}
+
+fn persist_auto_active_symbol(deps: &RunnerDeps, inst: &StrategyInstance) {
+    if inst.mode == "auto" {
+        let _ = update_active_symbol(
+            &deps.db,
+            &inst.id,
+            inst.active_symbol.clone(),
+            Some(inst.leg_a.symbol.clone()),
+            Some(inst.leg_b.symbol.clone()),
+        );
+        invalidate_strategy_cache(&deps.db);
+    }
+}
+
+struct PartialCloseArgs<'a> {
+    matched: f64,
+    rem_a: f64,
+    rem_b: f64,
+    px_a: f64,
+    px_b: f64,
+    now: i64,
+    live_a: &'a crate::core::types::AccountLive,
+    live_b: &'a crate::core::types::AccountLive,
+}
+
+fn record_partial_round_close(
+    deps: &RunnerDeps,
+    inst: &StrategyInstance,
+    args: PartialCloseArgs<'_>,
+) {
+    let make_input = |qty: f64, exit_px_a: f64, exit_px_b: f64, reason: &'static str| {
+        crate::strategy::round_tracker::RoundCloseInput {
+            closed_qty: Some(qty),
+            exit_px_a,
+            exit_px_b,
+            close_reason: reason,
+            now: args.now,
+            pre_live_a: Some(args.live_a),
+            pre_live_b: Some(args.live_b),
+        }
+    };
+    if args.matched > 0.0 {
+        record_round_close(deps, inst, &make_input(args.matched, args.px_a, args.px_b, "signal_close"));
+    }
+    if args.rem_a > 1e-9 {
+        record_round_close_leg(
+            deps,
+            inst,
+            &make_input(args.rem_a, args.px_a, 0.0, "signal_close_partial"),
+            ClosedLeg::LegA,
+        );
+    }
+    if args.rem_b > 1e-9 {
+        record_round_close_leg(
+            deps,
+            inst,
+            &make_input(args.rem_b, 0.0, args.px_b, "signal_close_partial"),
+            ClosedLeg::LegB,
+        );
+    }
+}
+
+fn apply_marginal_limit_px(intent: &mut signal::PlaceIntent, levels: &[(f64, f64)], qty: f64, prot: f64) {
+    if let Some(lim) = signal::marginal_px_for_qty(levels, qty).filter(|p| p.is_finite() && *p > 0.0) {
+        intent.price = if intent.side == "sell" {
+            lim * (1.0 - prot)
+        } else {
+            lim * (1.0 + prot)
+        };
+    }
+    intent.quantity = qty;
+}
+
+pub(crate) fn check_opening_rate_gates(
+    deps: &RunnerDeps,
+    inst: &StrategyInstance,
+    live_a: Option<&crate::core::types::AccountLive>,
+    live_b: Option<&crate::core::types::AccountLive>,
+    now: i64,
+) -> Option<String> {
+    let ceil_s = |ms: i64| (ms as f64 / 1000.0).ceil() as i64;
+    let mut guard = deps.spread_guard.lock().unwrap_or_else(|e| e.into_inner());
+    for (leg, live_opt) in [(&inst.leg_a, live_a), (&inst.leg_b, live_b)] {
+        let ex_label = crate::core::util::exchange_label(&leg.exchange_id);
+        if let Some(rem_ms) = guard.rate_limit_remaining_ms(&leg.exchange_id, now) {
+            return Some(format!("{ex_label} 触发 429 限流，暂停中（剩余 {} 秒）", ceil_s(rem_ms)));
+        }
+        let margin_key = live_opt
+            .map(crate::strategy::pool::effective_margin_key)
+            .unwrap_or_else(|| leg.account_id.clone());
+        if let Some(rem_ms) = guard.margin_pause_remaining_ms(&margin_key, now) {
+            return Some(format!("{ex_label} 保证金不足暂停开仓（剩余 {} 秒）", ceil_s(rem_ms)));
+        }
+        let (used, limit) = guard.budget_usage(&leg.exchange_id, now);
+        if used >= limit {
+            return Some(format!("{ex_label} 60 秒下单预算已满（{used}/{limit}），暂缓开仓"));
+        }
+    }
+    None
+}
+
 pub(crate) async fn execute(
     deps: &RunnerDeps,
     inst: &StrategyInstance,
@@ -294,23 +424,7 @@ pub(crate) async fn execute(
         let no_unresolved = fresh_unresolved(&deps.exec, &inst.id, now).is_none()
             && !deps.exec.orders.has_any_unresolved_for_origin(&origin);
         if no_inflight && no_unresolved {
-            if let Some(proof) = crate::strategy::arbiter::verify_confirmed_flat(
-                crate::strategy::arbiter::FlatCheckInput {
-                    acc_a: &inst.leg_a.account_id,
-                    acc_b: &inst.leg_b.account_id,
-                    strategy_id: &inst.id,
-                    sym_a: &inst.leg_a.symbol,
-                    sym_b: &inst.leg_b.symbol,
-                    live_a: Some(&live_a),
-                    live_b: Some(&live_b),
-                    step_a: spec_a.step_size,
-                    step_b: spec_b.step_size,
-                    has_inflight_order: false,
-                    has_unresolved_for_origin: false,
-                },
-            ) {
-                deps.pair_leases.release_if_confirmed_flat(proof);
-            }
+            try_release_confirmed_flat(deps, inst, Some(&live_a), Some(&live_b), spec_a.step_size, spec_b.step_size, now);
             if inst.mode != "auto" {
                 crate::strategy::round_tracker::close_open_round_if_external_flat(
                     deps,
@@ -428,48 +542,23 @@ pub(crate) async fn execute(
             } else {
                 (&snap_a.asks, &snap_b.bids)
             };
-            if let Some(lim_a) = signal::marginal_px_for_qty(levels_a, adj_a) {
-                if lim_a.is_finite() && lim_a > 0.0 {
-                    ia.price = if ia.side == "sell" {
-                        lim_a * (1.0 - prot)
-                    } else {
-                        lim_a * (1.0 + prot)
-                    };
-                }
-            }
-            if let Some(lim_b) = signal::marginal_px_for_qty(levels_b, adj_b) {
-                if lim_b.is_finite() && lim_b > 0.0 {
-                    ib.price = if ib.side == "sell" {
-                        lim_b * (1.0 - prot)
-                    } else {
-                        lim_b * (1.0 + prot)
-                    };
-                }
-            }
-            ia.quantity = adj_a;
-            ib.quantity = adj_b;
+            apply_marginal_limit_px(&mut ia, levels_a, adj_a, prot);
+            apply_marginal_limit_px(&mut ib, levels_b, adj_b, prot);
         }
     }
     let (ia, ib) = (&ia, &ib);
     if !is_closing {
-        let mut guard = deps.spread_guard.lock().unwrap_or_else(|e| e.into_inner());
-        let ceil_s = |ms: i64| (ms as f64 / 1000.0).ceil() as i64;
-        if let Some(rem_ms) = guard.symbol_cooldown_remaining_ms(&inst.id, &symbol_key, now) {
-            return skip(deps, inst, &format!("连续 {} 次未成交/敞口补平，策略冷却中（剩余 {} 秒）", rate_guard::COOLDOWN_STRIKE_THRESHOLD, ceil_s(rem_ms)));
+        if let Some(rem_ms) = deps
+            .spread_guard
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .symbol_cooldown_remaining_ms(&inst.id, &symbol_key, now)
+        {
+            let rem_s = (rem_ms as f64 / 1000.0).ceil() as i64;
+            return skip(deps, inst, &format!("连续 {} 次未成交/敞口补平，策略冷却中（剩余 {rem_s} 秒）", rate_guard::COOLDOWN_STRIKE_THRESHOLD));
         }
-        for (leg, live) in [(&inst.leg_a, &live_a), (&inst.leg_b, &live_b)] {
-            let ex_label = crate::core::util::exchange_label(&leg.exchange_id);
-            let margin_key = crate::strategy::pool::effective_margin_key(live);
-            if let Some(rem_ms) = guard.rate_limit_remaining_ms(&leg.exchange_id, now) {
-                return skip(deps, inst, &format!("{ex_label} 触发 429 限流，暂停中（剩余 {} 秒）", ceil_s(rem_ms)));
-            }
-            if let Some(rem_ms) = guard.margin_pause_remaining_ms(&margin_key, now) {
-                return skip(deps, inst, &format!("{ex_label} 保证金不足暂停开仓（剩余 {} 秒）", ceil_s(rem_ms)));
-            }
-            let (used, limit) = guard.budget_usage(&leg.exchange_id, now);
-            if used >= limit {
-                return skip(deps, inst, &format!("{ex_label} 60 秒下单预算已满（{used}/{limit}），暂缓开仓"));
-            }
+        if let Some(reason) = check_opening_rate_gates(deps, inst, Some(&live_a), Some(&live_b), now) {
+            return skip(deps, inst, &reason);
         }
     }
     let (mut lease_guard, _margin_guard) = if !is_closing {
@@ -679,15 +768,8 @@ pub(crate) async fn execute(
             lg.commit();
         }
     }
-    if inst.mode == "auto" && (fill_a > 0.0 || fill_b > 0.0) {
-        let _ = update_active_symbol(
-            &deps.db,
-            &inst.id,
-            inst.active_symbol.clone(),
-            Some(inst.leg_a.symbol.clone()),
-            Some(inst.leg_b.symbol.clone()),
-        );
-        invalidate_strategy_cache(&deps.db);
+    if fill_a > 0.0 || fill_b > 0.0 {
+        persist_auto_active_symbol(deps, inst);
     }
     let (prem_sell, prem_buy) = signal::premiums(&snap_a, &snap_b);
     let prem = if ia.side == "sell" {
@@ -777,15 +859,8 @@ pub(crate) async fn execute(
                 reconcile_px_a = outcome.px_a;
                 reconcile_px_b = outcome.px_b;
                 reconcile_post_net = Some((outcome.post_net_a, outcome.post_net_b));
-                if inst.mode == "auto" && (delta_a > 0.0 || delta_b > 0.0) {
-                    let _ = update_active_symbol(
-                        &deps.db,
-                        &inst.id,
-                        inst.active_symbol.clone(),
-                        Some(inst.leg_a.symbol.clone()),
-                        Some(inst.leg_b.symbol.clone()),
-                    );
-                    invalidate_strategy_cache(&deps.db);
+                if delta_a > 0.0 || delta_b > 0.0 {
+                    persist_auto_active_symbol(deps, inst);
                 }
             }
         }
@@ -825,64 +900,19 @@ pub(crate) async fn execute(
                 if !had_transient_pause && !is_closing {
                     record_miss_strike(deps, inst, &symbol_key, now);
                 }
-                if matched > 0.0 {
+                if is_closing {
                     let px_a = blend_px(&ra, None, triggered_rescue, false, ia.price, fill_a, rescue_fill_a);
                     let px_b = blend_px(&rb, None, triggered_rescue, false, ib.price, fill_b, rescue_fill_b);
-                    if is_closing {
-                        record_round_close(
-                            deps,
-                            inst,
-                            &crate::strategy::round_tracker::RoundCloseInput {
-                                closed_qty: Some(matched),
-                                exit_px_a: px_a,
-                                exit_px_b: px_b,
-                                close_reason: "signal_close",
-                                now,
-                                pre_live_a: Some(&live_a),
-                                pre_live_b: Some(&live_b),
-                            },
-                        );
-                    } else {
-                        record_round_open(deps, inst, &ia.side, matched, px_a, px_b, now);
-                    }
-                }
-                if is_closing {
-                    let rem_a = (total_fill_a - matched).max(0.0);
-                    let rem_b = (total_fill_b - matched).max(0.0);
-                    if rem_a > 1e-9 {
-                        let px_a = blend_px(&ra, None, triggered_rescue, false, ia.price, fill_a, rescue_fill_a);
-                        record_round_close_leg(
-                            deps,
-                            inst,
-                            &crate::strategy::round_tracker::RoundCloseInput {
-                                closed_qty: Some(rem_a),
-                                exit_px_a: px_a,
-                                exit_px_b: 0.0,
-                                close_reason: "signal_close_partial",
-                                now,
-                                pre_live_a: Some(&live_a),
-                                pre_live_b: Some(&live_b),
-                            },
-                            ClosedLeg::LegA,
-                        );
-                    }
-                    if rem_b > 1e-9 {
-                        let px_b = blend_px(&rb, None, triggered_rescue, false, ib.price, fill_b, rescue_fill_b);
-                        record_round_close_leg(
-                            deps,
-                            inst,
-                            &crate::strategy::round_tracker::RoundCloseInput {
-                                closed_qty: Some(rem_b),
-                                exit_px_a: 0.0,
-                                exit_px_b: px_b,
-                                close_reason: "signal_close_partial",
-                                now,
-                                pre_live_a: Some(&live_a),
-                                pre_live_b: Some(&live_b),
-                            },
-                            ClosedLeg::LegB,
-                        );
-                    }
+                    record_partial_round_close(deps, inst, PartialCloseArgs {
+                        matched,
+                        rem_a: (total_fill_a - matched).max(0.0),
+                        rem_b: (total_fill_b - matched).max(0.0),
+                        px_a, px_b, now, live_a: &live_a, live_b: &live_b,
+                    });
+                } else if matched > 0.0 {
+                    let px_a = blend_px(&ra, None, triggered_rescue, false, ia.price, fill_a, rescue_fill_a);
+                    let px_b = blend_px(&rb, None, triggered_rescue, false, ib.price, fill_b, rescue_fill_b);
+                    record_round_open(deps, inst, &ia.side, matched, px_a, px_b, now);
                 }
                 return;
             }
@@ -893,62 +923,15 @@ pub(crate) async fn execute(
         if let Some(ref mut lg) = lease_guard {
             lg.commit();
         }
-        // Preserve Step 5 manual-close `last_error` and failure counters when immediate
-        // reconciliation did not fully recover or snapshot was incomplete.
         if is_closing && reconcile_snapshot_ok && !reconcile_recovered {
-            if matched > 0.0 {
-                let px_a = blend_px(&ra, reconcile_px_a, triggered_rescue, false, ia.price, fill_a, rescue_fill_a);
-                let px_b = blend_px(&rb, reconcile_px_b, triggered_rescue, false, ib.price, fill_b, rescue_fill_b);
-                record_round_close(
-                    deps,
-                    inst,
-                    &crate::strategy::round_tracker::RoundCloseInput {
-                        closed_qty: Some(matched),
-                        exit_px_a: px_a,
-                        exit_px_b: px_b,
-                        close_reason: "signal_close",
-                        now,
-                        pre_live_a: Some(&live_a),
-                        pre_live_b: Some(&live_b),
-                    },
-                );
-            }
-            let rem_a = (eff_fill_a - matched).max(0.0);
-            let rem_b = (eff_fill_b - matched).max(0.0);
-            if rem_a > 1e-9 {
-                let px_a = blend_px(&ra, reconcile_px_a, triggered_rescue, false, ia.price, fill_a, rescue_fill_a);
-                record_round_close_leg(
-                    deps,
-                    inst,
-                    &crate::strategy::round_tracker::RoundCloseInput {
-                        closed_qty: Some(rem_a),
-                        exit_px_a: px_a,
-                        exit_px_b: 0.0,
-                        close_reason: "signal_close_partial",
-                        now,
-                        pre_live_a: Some(&live_a),
-                        pre_live_b: Some(&live_b),
-                    },
-                    ClosedLeg::LegA,
-                );
-            }
-            if rem_b > 1e-9 {
-                let px_b = blend_px(&rb, reconcile_px_b, triggered_rescue, false, ib.price, fill_b, rescue_fill_b);
-                record_round_close_leg(
-                    deps,
-                    inst,
-                    &crate::strategy::round_tracker::RoundCloseInput {
-                        closed_qty: Some(rem_b),
-                        exit_px_a: 0.0,
-                        exit_px_b: px_b,
-                        close_reason: "signal_close_partial",
-                        now,
-                        pre_live_a: Some(&live_a),
-                        pre_live_b: Some(&live_b),
-                    },
-                    ClosedLeg::LegB,
-                );
-            }
+            let px_a = blend_px(&ra, reconcile_px_a, triggered_rescue, false, ia.price, fill_a, rescue_fill_a);
+            let px_b = blend_px(&rb, reconcile_px_b, triggered_rescue, false, ib.price, fill_b, rescue_fill_b);
+            record_partial_round_close(deps, inst, PartialCloseArgs {
+                matched,
+                rem_a: (eff_fill_a - matched).max(0.0),
+                rem_b: (eff_fill_b - matched).max(0.0),
+                px_a, px_b, now, live_a: &live_a, live_b: &live_b,
+            });
         }
         return;
     }
@@ -1041,25 +1024,15 @@ pub(crate) async fn execute(
             {
                 let post_live_a = live_of(&deps.exec, &inst.leg_a.account_id);
                 let post_live_b = live_of(&deps.exec, &inst.leg_b.account_id);
-                let origin = format!("strategy:{}", inst.id);
-                if let Some(proof) = crate::strategy::arbiter::verify_confirmed_flat(
-                    crate::strategy::arbiter::FlatCheckInput {
-                        acc_a: &inst.leg_a.account_id,
-                        acc_b: &inst.leg_b.account_id,
-                        strategy_id: &inst.id,
-                        sym_a: &inst.leg_a.symbol,
-                        sym_b: &inst.leg_b.symbol,
-                        live_a: post_live_a.as_ref(),
-                        live_b: post_live_b.as_ref(),
-                        step_a: spec_a.step_size,
-                        step_b: spec_b.step_size,
-                        has_inflight_order: has_inflight_order(&deps.exec, &inst.id),
-                        has_unresolved_for_origin: fresh_unresolved(&deps.exec, &inst.id, now).is_some()
-                            || deps.exec.orders.has_any_unresolved_for_origin(&origin),
-                    },
-                ) {
-                    deps.pair_leases.release_if_confirmed_flat(proof);
-                }
+                try_release_confirmed_flat(
+                    deps,
+                    inst,
+                    post_live_a.as_ref(),
+                    post_live_b.as_ref(),
+                    spec_a.step_size,
+                    spec_b.step_size,
+                    now,
+                );
                 "平仓完成：双腿归零，恢复监控".to_string()
             } else {
                 format!("减仓完成：剩余持仓 {}", fmt_num(rem_a.max(rem_b)))

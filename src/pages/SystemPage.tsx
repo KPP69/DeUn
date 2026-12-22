@@ -14,15 +14,7 @@ import type { ReactNode } from "react";
 
 const CARD = "bg-ds-panel border border-ds-line rounded-ds-md shadow-ds-card p-4";
 
-function SectionCard({
-  title,
-  desc,
-  children,
-}: {
-  title: string;
-  desc: string;
-  children: ReactNode;
-}) {
+function SectionCard({ title, desc, children }: { title: string; desc: string; children: ReactNode }) {
   return (
     <div className={CARD}>
       <div className="text-base font-semibold text-ds-text-1 mb-1">{title}</div>
@@ -32,15 +24,7 @@ function SectionCard({
   );
 }
 
-function LoadError({
-  message,
-  onRetry,
-  className = "",
-}: {
-  message: string;
-  onRetry: () => void;
-  className?: string;
-}) {
+function LoadError({ message, onRetry, className = "" }: { message: string; onRetry: () => void; className?: string }) {
   return (
     <div className={`flex items-center gap-2 text-xs text-ds-down ${className}`}>
       <span>{message}</span>
@@ -48,6 +32,29 @@ function LoadError({
         重试
       </Button>
     </div>
+  );
+}
+
+function DirActionFooter({
+  label,
+  path,
+  buttonLabel,
+  onOpen,
+}: {
+  label: string;
+  path: string;
+  buttonLabel: string;
+  onOpen: (path: string) => void;
+}) {
+  return (
+    <>
+      <div className="text-xs text-ds-text-3 mt-3 break-all">
+        {label}：<span className="font-mono num">{path}</span>
+      </div>
+      <Button variant="secondary" size="sm" className="mt-3" onClick={() => onOpen(path)}>
+        {buttonLabel}
+      </Button>
+    </>
   );
 }
 
@@ -71,10 +78,9 @@ export default function SystemPage() {
   }, [loadAppInfo]);
 
   useEffect(() => {
-    if (proxy.data) {
-      setInput(proxy.data.custom ?? "");
-      setSavedProxy(proxy.data.custom ?? null);
-    }
+    if (!proxy.data) return;
+    setInput(proxy.data.custom ?? "");
+    setSavedProxy(proxy.data.custom ?? null);
   }, [proxy.data]);
 
   const { run: save, busy: saving } = useAsyncAction(
@@ -95,26 +101,20 @@ export default function SystemPage() {
     }
   };
 
+  const catalogError = catalog.error && !catalog.data ? (
+    <LoadError message={`目录状态加载失败：${catalog.error}`} onRetry={() => catalog.refresh()} />
+  ) : null;
+
   return (
     <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
-      <SectionCard
-        title="外观主题"
-        desc="深色（默认）/ 石纸，切换后立即生效并保存在本机。"
-      >
+      <SectionCard title="外观主题" desc="深色（默认）/ 石纸，切换后立即生效并保存在本机。">
         <ThemeSwitcher />
       </SectionCard>
 
-      <SectionCard
-        title="本地代理（Clash Verge 等）"
-        desc="留空则自动读取环境变量与系统代理。填写后 REST 与 WS 都会走该代理。"
-      >
+      <SectionCard title="本地代理（Clash Verge 等）" desc="留空则自动读取环境变量与系统代理。填写后 REST 与 WS 都会走该代理。">
         <div className="flex items-center gap-2">
           <div className="flex-1 min-w-0">
-            <Input
-              value={input}
-              onChange={(e) => setInput(e.target.value)}
-              placeholder="http://127.0.0.1:7897"
-            />
+            <Input value={input} onChange={(e) => setInput(e.target.value)} placeholder="http://127.0.0.1:7897" />
           </div>
           <Button
             onClick={() => void save()}
@@ -130,66 +130,38 @@ export default function SystemPage() {
           </Button>
         </div>
         {proxy.loading && !proxy.data ? (
-          <div className="mt-2">
-            <Skeleton className="h-4 w-48" />
-          </div>
+          <div className="mt-2"><Skeleton className="h-4 w-48" /></div>
         ) : proxy.error && !proxy.data ? (
-          <LoadError
-            className="mt-2"
-            message={`代理设置加载失败：${proxy.error}`}
-            onRetry={() => proxy.refresh()}
-          />
+          <LoadError className="mt-2" message={`代理设置加载失败：${proxy.error}`} onRetry={() => proxy.refresh()} />
         ) : proxy.data ? (
           <div className="text-xs text-ds-text-3 mt-2 flex items-center gap-1.5">
-            <span
-              className={`inline-block h-1.5 w-1.5 rounded-full shrink-0 ${
-                proxy.data.effective ? "bg-ds-up" : "bg-ds-text-3"
-              }`}
-              aria-hidden="true"
-            />
+            <span className={`inline-block h-1.5 w-1.5 rounded-full shrink-0 ${proxy.data.effective ? "bg-ds-up" : "bg-ds-text-3"}`} aria-hidden="true" />
             <span>
               当前生效：
-              {proxy.data.effective ? (
-                <span className="font-mono num text-ds-text-2">{proxy.data.effective}</span>
-              ) : (
-                "未使用代理（直连）"
-              )}
+              {proxy.data.effective ? <span className="font-mono num text-ds-text-2">{proxy.data.effective}</span> : "未使用代理（直连）"}
             </span>
           </div>
         ) : null}
       </SectionCard>
 
-      <SectionCard
-        title="数据目录"
-        desc="标的目录落库保存，搜索不走网络；后台每 6 小时刷新一次。"
-      >
+      <SectionCard title="数据目录" desc="标的目录落库保存，搜索不走网络；后台每 6 小时刷新一次。">
         {catalog.loading && !catalog.data ? (
           <div className="space-y-2 py-1">
             <Skeleton className="h-4 w-full" />
             <Skeleton className="h-4 w-5/6" />
             <Skeleton className="h-4 w-2/3" />
           </div>
-        ) : catalog.error && !catalog.data ? (
-          <LoadError
-            message={`目录状态加载失败：${catalog.error}`}
-            onRetry={() => catalog.refresh()}
-          />
+        ) : catalogError ? (
+          catalogError
         ) : catalog.data ? (
           <>
             <div className="text-[13px] text-ds-text-2 leading-relaxed space-y-1.5">
               {catalog.data.venues.map((v) => {
-                const dotCls = v.error
-                  ? "bg-ds-down"
-                  : v.updatedAt == null
-                    ? "bg-ds-warn"
-                    : "bg-ds-up";
+                const dotCls = v.error ? "bg-ds-down" : v.updatedAt == null ? "bg-ds-warn" : "bg-ds-up";
                 return (
                   <div key={v.exchangeId} className="flex items-center justify-between gap-2">
                     <span className="inline-flex items-center gap-2 min-w-0">
-                      <span
-                        className={`inline-block h-1.5 w-1.5 rounded-full shrink-0 ${dotCls}`}
-                        aria-hidden="true"
-                      />
+                      <span className={`inline-block h-1.5 w-1.5 rounded-full shrink-0 ${dotCls}`} aria-hidden="true" />
                       <span className="truncate">{venueName(v.exchangeId)}</span>
                     </span>
                     <span className="num whitespace-nowrap text-xs text-ds-text-3">
@@ -206,25 +178,12 @@ export default function SystemPage() {
                 );
               })}
             </div>
-            <div className="text-xs text-ds-text-3 mt-3 break-all">
-              数据目录：<span className="font-mono num">{catalog.data.dataDir}</span>
-            </div>
-            <Button
-              variant="secondary"
-              size="sm"
-              className="mt-3"
-              onClick={() => void openDir(catalog.data!.dataDir)}
-            >
-              打开目录
-            </Button>
+            <DirActionFooter label="数据目录" path={catalog.data.dataDir} buttonLabel="打开目录" onOpen={(p) => void openDir(p)} />
           </>
         ) : null}
       </SectionCard>
 
-      <SectionCard
-        title="日志与关于"
-        desc="运行日志按大小轮转保存，遇到问题时把日志发给开发者。"
-      >
+      <SectionCard title="日志与关于" desc="运行日志按大小轮转保存，遇到问题时把日志发给开发者。">
         {appInfo && (
           <div className="text-[13px] text-ds-text-2 space-y-1 mb-3">
             <div>
@@ -239,25 +198,10 @@ export default function SystemPage() {
         )}
         {catalog.loading && !catalog.data ? (
           <Skeleton className="h-4 w-56" />
-        ) : catalog.error && !catalog.data ? (
-          <LoadError
-            message={`目录状态加载失败：${catalog.error}`}
-            onRetry={() => catalog.refresh()}
-          />
+        ) : catalogError ? (
+          catalogError
         ) : catalog.data ? (
-          <>
-            <div className="text-xs text-ds-text-3 break-all">
-              日志目录：<span className="font-mono num">{catalog.data.logDir}</span>
-            </div>
-            <Button
-              variant="secondary"
-              size="sm"
-              className="mt-3"
-              onClick={() => void openDir(catalog.data!.logDir)}
-            >
-              打开日志目录
-            </Button>
-          </>
+          <DirActionFooter label="日志目录" path={catalog.data.logDir} buttonLabel="打开日志目录" onOpen={(p) => void openDir(p)} />
         ) : null}
       </SectionCard>
     </div>

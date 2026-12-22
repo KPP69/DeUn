@@ -52,8 +52,7 @@ export function useDropdownMenu({
     const onScroll = closeOnScroll
       ? (e: Event) => {
           const t = e.target as Node | null;
-          if (t && menuRef.current?.contains(t)) return;
-          close();
+          if (!t || !menuRef.current?.contains(t)) close();
         }
       : null;
     const popEscape = pushEscape(close);
@@ -67,6 +66,38 @@ export function useDropdownMenu({
   }, [open, close, closeOnScroll]);
 
   return { errId, btnRef, menuRef, open, highlight, setHighlight, openMenu, close, style };
+}
+
+export function DropdownPortal({
+  open,
+  disabled,
+  menuRef,
+  style,
+  multi = false,
+  className = "",
+  children,
+}: {
+  open: boolean;
+  disabled: boolean;
+  menuRef: React.RefObject<HTMLDivElement>;
+  style: React.CSSProperties;
+  multi?: boolean;
+  className?: string;
+  children: React.ReactNode;
+}) {
+  if (!open || disabled || typeof document === "undefined") return null;
+  return createPortal(
+    <div
+      ref={menuRef}
+      role="listbox"
+      aria-multiselectable={multi || undefined}
+      style={style}
+      className={`fixed z-ds-popover bg-ds-panel-2 border border-ds-line-strong rounded-ds-md shadow-ds-popover ${className}`}
+    >
+      {children}
+    </div>,
+    document.body,
+  );
 }
 
 export function DropdownTrigger({
@@ -90,6 +121,11 @@ export function DropdownTrigger({
   onToggle: () => void;
   onKeyDown: (e: React.KeyboardEvent) => void;
 }) {
+  const toneCls = disabled
+    ? "bg-ds-bg-disabled border-ds-line text-ds-text-disabled cursor-not-allowed"
+    : error
+      ? "bg-ds-panel-2 border-ds-down text-ds-text-1 active:bg-ds-active"
+      : "bg-ds-panel-2 border-ds-control-line text-ds-text-1 hover:border-ds-text-3 active:bg-ds-active";
   return (
     <>
       <button
@@ -102,32 +138,18 @@ export function DropdownTrigger({
         aria-expanded={open}
         aria-invalid={error ? true : undefined}
         aria-describedby={error ? errId : undefined}
-        className={`w-full h-8 px-3 rounded-ds-sm border flex items-center justify-between gap-2 text-[13px] transition-colors duration-ds-fast ease-ds-out ds-focus-ring ${
-          disabled
-            ? "bg-ds-bg-disabled border-ds-line text-ds-text-disabled cursor-not-allowed"
-            : error
-              ? "bg-ds-panel-2 border-ds-down text-ds-text-1 active:bg-ds-active"
-              : "bg-ds-panel-2 border-ds-control-line text-ds-text-1 hover:border-ds-text-3 active:bg-ds-active"
-        }`}
+        className={`w-full h-8 px-3 rounded-ds-sm border flex items-center justify-between gap-2 text-[13px] transition-colors duration-ds-fast ease-ds-out ds-focus-ring ${toneCls}`}
       >
-        <span className={`truncate whitespace-nowrap ${muted ? "text-ds-text-3" : ""}`}>
-          {label}
-        </span>
+        <span className={`truncate whitespace-nowrap ${muted ? "text-ds-text-3" : ""}`}>{label}</span>
         {!disabled && (
           <Icon
             name="chevron-down"
             size={14}
-            className={`text-ds-text-3 transition-transform duration-ds-fast ease-ds-out ${
-              open ? "rotate-180" : ""
-            }`}
+            className={`text-ds-text-3 transition-transform duration-ds-fast ease-ds-out ${open ? "rotate-180" : ""}`}
           />
         )}
       </button>
-      {error && (
-        <span id={errId} className="mt-1 block text-xs text-ds-down">
-          {error}
-        </span>
-      )}
+      {error && <span id={errId} className="mt-1 block text-xs text-ds-down">{error}</span>}
     </>
   );
 }
@@ -165,10 +187,9 @@ export function handleDropdownListKey(
 }
 
 /**
- * Portal-mounted SelectDropdown with automatic viewport collision flip,
- * `z-ds-popover`, rotating `chevron-down` Icon, optional search filter
- * (auto-enabled for >= 12 options), keyboard scroll-into-view, and external
- * scroll auto-close.
+ * Portal-mounted SelectDropdown with viewport collision flip, `z-ds-popover`,
+ * rotating `chevron-down` Icon, optional search filter (auto-enabled >= 12),
+ * keyboard scroll-into-view, and external scroll auto-close.
  */
 export default function SelectDropdown({
   options,
@@ -190,16 +211,14 @@ export default function SelectDropdown({
   const searchRef = useRef<HTMLInputElement>(null);
   const optionRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const [query, setQuery] = useState("");
-
   const showSearch = searchable ?? options.length >= 12;
   const selected = options.find((o) => o.value === value);
 
   const visibleOptions = useMemo(() => {
     const q = query.trim().toLowerCase();
-    if (!showSearch || !q) return options;
-    return options.filter(
-      (o) => o.label.toLowerCase().includes(q) || o.value.toLowerCase().includes(q),
-    );
+    return !showSearch || !q
+      ? options
+      : options.filter((o) => o.label.toLowerCase().includes(q) || o.value.toLowerCase().includes(q));
   }, [options, query, showSearch]);
 
   const { errId, btnRef, menuRef, open, highlight, setHighlight, openMenu, close, style } =
@@ -221,8 +240,7 @@ export default function SelectDropdown({
   }, [open, showSearch]);
 
   useEffect(() => {
-    if (!open) return;
-    optionRefs.current[highlight]?.scrollIntoView?.({ block: "nearest" });
+    if (open) optionRefs.current[highlight]?.scrollIntoView?.({ block: "nearest" });
   }, [open, highlight, visibleOptions.length]);
 
   const confirmHighlighted = () => {
@@ -232,26 +250,7 @@ export default function SelectDropdown({
       close();
     }
   };
-
-  const handleNavKey = (e: React.KeyboardEvent) =>
-    handleDropdownListKey(e, {
-      open: true,
-      disabled,
-      count: visibleOptions.length,
-      setHighlight,
-      openMenu,
-      onConfirm: confirmHighlighted,
-    });
-
-  const onTriggerKey = (e: React.KeyboardEvent) =>
-    handleDropdownListKey(e, {
-      open,
-      disabled,
-      count: visibleOptions.length,
-      setHighlight,
-      openMenu,
-      onConfirm: confirmHighlighted,
-    });
+  const keyOpts = { disabled, count: visibleOptions.length, setHighlight, openMenu, onConfirm: confirmHighlighted };
 
   return (
     <span className="block">
@@ -264,70 +263,58 @@ export default function SelectDropdown({
         label={selected?.label ?? placeholder}
         muted={!selected}
         onToggle={() => (open ? close() : openMenu())}
-        onKeyDown={onTriggerKey}
+        onKeyDown={(e) => handleDropdownListKey(e, { ...keyOpts, open })}
       />
-      {open &&
-        !disabled &&
-        typeof document !== "undefined" &&
-        createPortal(
-          <div
-            ref={menuRef}
-            role="listbox"
-            style={style}
-            className="fixed z-ds-popover bg-ds-panel-2 border border-ds-line-strong rounded-ds-md shadow-ds-popover overflow-hidden flex flex-col"
-          >
-            {showSearch && (
-              <div className="shrink-0 p-1.5 border-b border-ds-line">
-                <input
-                  ref={searchRef}
-                  type="text"
-                  value={query}
-                  onChange={(e) => {
-                    setQuery(e.target.value);
-                    setHighlight(0);
-                  }}
-                  onKeyDown={handleNavKey}
-                  placeholder="搜索…"
-                  aria-label="筛选选项"
-                  className="w-full h-7 px-2 rounded-ds-xs border border-ds-control-line bg-ds-panel text-xs text-ds-text-1 placeholder:text-ds-text-3 outline-none focus:border-ds-accent"
-                />
-              </div>
-            )}
-            <div className="max-h-56 overflow-y-auto py-1">
-              {visibleOptions.length === 0 ? (
-                <div className="px-3 py-2 text-xs text-ds-text-3">无匹配项</div>
-              ) : (
-                visibleOptions.map((o, i) => (
-                  <button
-                    key={o.value}
-                    ref={(el) => {
-                      optionRefs.current[i] = el;
-                    }}
-                    type="button"
-                    role="option"
-                    tabIndex={-1}
-                    aria-selected={o.value === value}
-                    onMouseEnter={() => setHighlight(i)}
-                    onClick={() => {
-                      onChange(o.value);
-                      close();
-                    }}
-                    className={`block w-full text-left px-3 py-1.5 text-[13px] text-ds-text-1 transition-colors duration-ds-fast ${
-                      i === highlight
-                        ? "bg-ds-hover"
-                        : o.value === value
-                          ? "bg-ds-accent-soft/10"
-                          : ""
-                    } ${o.value === value ? "font-medium" : ""}`}
-                  >
-                    {o.label}
-                  </button>
-                ))
-              )}
-            </div>
-          </div>,
-          document.body,
+      <DropdownPortal open={open} disabled={disabled} menuRef={menuRef} style={style} className="overflow-hidden flex flex-col">
+        {showSearch && (
+          <div className="shrink-0 p-1.5 border-b border-ds-line">
+            <input
+              ref={searchRef}
+              type="text"
+              value={query}
+              onChange={(e) => {
+                setQuery(e.target.value);
+                setHighlight(0);
+              }}
+              onKeyDown={(e) => handleDropdownListKey(e, { ...keyOpts, open: true })}
+              placeholder="搜索…"
+              aria-label="筛选选项"
+              className="w-full h-7 px-2 rounded-ds-xs border border-ds-control-line bg-ds-panel text-xs text-ds-text-1 placeholder:text-ds-text-3 outline-none focus:border-ds-accent"
+            />
+          </div>
         )}
+        <div className="max-h-56 overflow-y-auto py-1">
+          {visibleOptions.length === 0 ? (
+            <div className="px-3 py-2 text-xs text-ds-text-3">无匹配项</div>
+          ) : (
+            visibleOptions.map((o, i) => {
+              const active = o.value === value;
+              return (
+                <button
+                  key={o.value}
+                  ref={(el) => {
+                    optionRefs.current[i] = el;
+                  }}
+                  type="button"
+                  role="option"
+                  tabIndex={-1}
+                  aria-selected={active}
+                  onMouseEnter={() => setHighlight(i)}
+                  onClick={() => {
+                    onChange(o.value);
+                    close();
+                  }}
+                  className={`block w-full text-left px-3 py-1.5 text-[13px] text-ds-text-1 transition-colors duration-ds-fast ${
+                    i === highlight ? "bg-ds-hover" : active ? "bg-ds-accent-soft/10" : ""
+                  } ${active ? "font-medium" : ""}`}
+                >
+                  {o.label}
+                </button>
+              );
+            })
+          )}
+        </div>
+      </DropdownPortal>
     </span>
   );
 }

@@ -454,25 +454,13 @@ impl HyperliquidAdapter {
     /// Patch ONLY connectivity/status/degraded/error/source/latency_ms/ts in-place
     /// on `self.live` without overwriting fill-derived `entry.positions`.
     pub(crate) fn patch_live_status(&self, source: Option<&'static str>) {
-        if !self.base.patch_live_status_in_place(source) {
-            self.publish_live(source.unwrap_or("rest"));
-        }
-    }
-
-    /// Signal the private WS loop to close its current socket and reconnect immediately.
-    pub(crate) fn trigger_ws_reconnect_hl(&self) {
-        self.base.trigger_ws_reconnect();
+        self.base.patch_live_status_with(source, |s| self.publish_live(s));
     }
 
     /// REST state changed: record it and republish (error path patches in-place
     /// so fill-derived `live.positions` are never clobbered).
     fn set_rest(&self, ok: bool, rtt: Option<Duration>) {
-        crate::venues::common::record_rest_state(&self.rest_ok, &self.last_rest_rtt, ok, rtt);
-        if !ok {
-            self.patch_live_status(None);
-            return;
-        }
-        self.publish_live("rest");
+        self.base.set_rest_with(ok, rtt, |s| self.publish_live(s));
     }
 
     fn check_cool(&self) -> crate::core::error::VenueResult<()> {
@@ -480,10 +468,7 @@ impl HyperliquidAdapter {
     }
 
     fn record_info_status(&self, status: reqwest::StatusCode) {
-        let code = status.as_u16();
-        if code == 418 || code == 429 {
-            self.cool_down.note(Some(code as i64), 120);
-        }
+        self.cool_down.note_http_status(status, false);
     }
 
     /// One REST read of clearinghouseState for one dex (`None` = mainnet

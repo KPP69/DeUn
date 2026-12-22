@@ -41,77 +41,37 @@ export function computeLockedOrder(
   priceSort: "desc" | "asc",
 ): { keys: string[]; allMissing: boolean } {
   const dir = priceSort === "desc" ? -1 : 1;
-  let allMissing = results.length > 0;
+  const allMissing = results.length > 0 && results.every((r) => sortPriceOf(r, books) < 0);
   const sorted = [...results].sort((a, b) => {
     const pa = sortPriceOf(a, books);
     const pb = sortPriceOf(b, books);
-    if (pa >= 0 || pb >= 0) allMissing = false;
-    if (pa === pb) return a.exchangeId.localeCompare(b.exchangeId);
-    return (pa - pb) * dir;
+    return pa === pb ? a.exchangeId.localeCompare(b.exchangeId) : (pa - pb) * dir;
   });
-  if (results.length === 1 && sortPriceOf(results[0], books) >= 0) {
-    allMissing = false;
-  }
-  return {
-    keys: sorted.map((r) => `${r.exchangeId}:${r.symbol}`),
-    allMissing,
-  };
+  return { keys: sorted.map((r) => `${r.exchangeId}:${r.symbol}`), allMissing };
 }
 
-export function applyLockedOrder(
-  results: MarketInfo[],
-  orderedKeys: string[],
-): MarketInfo[] {
-  const byKey = new Map<string, MarketInfo>();
-  for (const r of results) byKey.set(`${r.exchangeId}:${r.symbol}`, r);
+export function applyLockedOrder(results: MarketInfo[], orderedKeys: string[]): MarketInfo[] {
+  const byKey = new Map<string, MarketInfo>(results.map((r) => [`${r.exchangeId}:${r.symbol}`, r]));
   const out: MarketInfo[] = [];
   const seen = new Set<string>();
   for (const k of orderedKeys) {
     const item = byKey.get(k);
-    if (item) {
-      out.push(item);
-      seen.add(k);
-    }
+    if (item) { out.push(item); seen.add(k); }
   }
   for (const r of results) {
-    const k = `${r.exchangeId}:${r.symbol}`;
-    if (!seen.has(k)) out.push(r);
+    if (!seen.has(`${r.exchangeId}:${r.symbol}`)) out.push(r);
   }
   return out;
 }
 
-const EMPTY_PAIR = (
-  <SplitPair
-    left="—"
-    right="—"
-    leftClassName="text-ds-text-3"
-    rightClassName="text-ds-text-3"
-  />
-);
+const EMPTY_PAIR = <SplitPair left="—" right="—" leftClassName="text-ds-text-3" rightClassName="text-ds-text-3" />;
+const fundingToneCls = (v: number | null) => (v == null ? "text-ds-text-3" : v > 0 ? "text-ds-up" : v < 0 ? "text-ds-down" : "");
 
-function fundingToneCls(v: number | null): string {
-  if (v == null) return "text-ds-text-3";
-  if (v > 0) return "text-ds-up";
-  if (v < 0) return "text-ds-down";
-  return "";
-}
-
-/**
- * Granular `React.memo` cells subscribing strictly to `s.books[bookKey]` so
- * high-frequency WS ticks only re-render the 1–3 rows whose book changed.
- */
+/** Granular `React.memo` cells subscribing strictly to `s.books[bookKey]` to isolate WS ticks. */
 const MarketBookCells = React.memo(function MarketBookCells({
-  bookKey,
-  markPx,
-  fallbackBid,
-  fallbackAsk,
-  tickSize,
+  bookKey, markPx, fallbackBid, fallbackAsk, tickSize,
 }: {
-  bookKey: string;
-  markPx: number | null;
-  fallbackBid: number | null;
-  fallbackAsk: number | null;
-  tickSize: number | null;
+  bookKey: string; markPx: number | null; fallbackBid: number | null; fallbackAsk: number | null; tickSize: number | null;
 }) {
   const book = useLiveStore((s) => s.books[bookKey]);
   const bidPx = book?.bids[0]?.[0] ?? fallbackBid ?? null;
@@ -125,39 +85,22 @@ const MarketBookCells = React.memo(function MarketBookCells({
       </td>
       <td className="text-left px-2.5 py-2 text-[13px] whitespace-nowrap">
         {bidPx != null || askPx != null ? (
-          <SplitPair
-            left={fmtPrice(bidPx, tickSize)}
-            right={fmtPrice(askPx, tickSize)}
-            leftClassName="text-ds-up font-medium"
-            rightClassName="text-ds-down font-medium"
-          />
-        ) : (
-          EMPTY_PAIR
-        )}
+          <SplitPair left={fmtPrice(bidPx, tickSize)} right={fmtPrice(askPx, tickSize)} leftClassName="text-ds-up font-medium" rightClassName="text-ds-down font-medium" />
+        ) : EMPTY_PAIR}
       </td>
     </>
   );
 });
 
-const MarketDetailRow = React.memo(function MarketDetailRow({
-  m,
-  bookKey,
-}: {
-  m: MarketInfo;
-  bookKey: string;
-}) {
+const MarketDetailRow = React.memo(function MarketDetailRow({ m, bookKey }: { m: MarketInfo; bookKey: string }) {
   const book = useLiveStore((s) => s.books[bookKey]);
   const bidPx = book?.bids[0]?.[0] ?? m.bidPx ?? null;
   const askPx = book?.asks[0]?.[0] ?? m.askPx ?? null;
   const midPx = bidPx != null && askPx != null ? (bidPx + askPx) / 2 : m.midPx ?? null;
-
   const detail: [string, React.ReactNode][] = [
     ["指数价", fmtPrice(m.indexPx, m.tickSize)],
     ["中间价", fmtPrice(midPx, m.tickSize)],
-    [
-      "资金费率",
-      m.fundingRateRaw != null ? fmtPct(m.fundingRateRaw * 100, 4, true) : "—",
-    ],
+    ["资金费率", m.fundingRateRaw != null ? fmtPct(m.fundingRateRaw * 100, 4, true) : "—"],
     ["价格步长", fmtQty(m.tickSize)],
     ["数量步长", fmtQty(m.stepSize)],
     ["结算币种", m.settlementCurrency],
@@ -177,18 +120,9 @@ const MarketDetailRow = React.memo(function MarketDetailRow({
         <div className="space-y-3 text-xs">
           {[detail.slice(0, 7), detail.slice(7)].map((block, b) => (
             <div key={b} className="grid grid-cols-4 lg:grid-cols-7 gap-x-2 gap-y-1">
-              {block.map(([label]) => (
-                <div key={label} className="text-ds-text-3">
-                  {label}
-                </div>
-              ))}
+              {block.map(([label]) => <div key={label} className="text-ds-text-3">{label}</div>)}
               {block.map(([label, value]) => (
-                <div
-                  key={label}
-                  className={`min-w-0 break-words num ${b === 0 ? "text-ds-text-1" : "text-ds-text-2"}`}
-                >
-                  {value}
-                </div>
+                <div key={label} className={`min-w-0 break-words num ${b === 0 ? "text-ds-text-1" : "text-ds-text-2"}`}>{value}</div>
               ))}
             </div>
           ))}
@@ -198,168 +132,58 @@ const MarketDetailRow = React.memo(function MarketDetailRow({
   );
 });
 
-function marketRowNodes({
-  rows,
-  expandedKey,
-  onToggle,
-  venueName,
-}: {
-  rows: MarketInfo[];
-  expandedKey: string | null;
-  onToggle: (key: string) => void;
-  venueName: (id: string) => string;
-}): React.ReactNode[] {
-  return rows.map((m) => {
-    const key = `${m.exchangeId}:${m.symbol}`;
-    const rateCls = fundingToneCls(m.funding1h);
-    const aprCls = fundingToneCls(m.fundingApr);
-
-    return (
-      <React.Fragment key={key}>
-        <tr
-          className={`${trCls} cursor-pointer`}
-          tabIndex={0}
-          onClick={() => onToggle(key)}
-          onKeyDown={(e) => {
-            if (e.key === "Enter") {
-              e.preventDefault();
-              onToggle(key);
-            }
-          }}
-        >
-          <td className={tdClsCompact}>{venueName(m.exchangeId)}</td>
-          <td className={tdClsCompact}>
-            <Tooltip content={m.symbol}>
-              <SymbolLabel
-                symbol={m.symbol}
-                exchangeId={m.exchangeId}
-                settlementCurrency={m.settlementCurrency}
-              />
-            </Tooltip>
-          </td>
-          <MarketBookCells
-            bookKey={key}
-            markPx={m.markPx}
-            fallbackBid={m.bidPx}
-            fallbackAsk={m.askPx}
-            tickSize={m.tickSize}
-          />
-          <td className="text-left px-2.5 py-2 text-[13px] whitespace-nowrap">
-            {m.funding1h != null || m.fundingApr != null ? (
-              <SplitPair
-                left={m.funding1h == null ? "—" : fmtPct(m.funding1h * 100, 4, true)}
-                right={m.fundingApr == null ? "—" : fmtPct(m.fundingApr, 2, true)}
-                leftClassName={rateCls}
-                rightClassName={aprCls}
-              />
-            ) : (
-              EMPTY_PAIR
-            )}
-          </td>
-          <td className={`${tdClsCompact} num whitespace-nowrap`}>
-            {m.maxLeverage == null ? "—" : `${Math.floor(m.maxLeverage)}x`}
-          </td>
-        </tr>
-        {expandedKey === key && <MarketDetailRow m={m} bookKey={key} />}
-      </React.Fragment>
-    );
-  });
-}
-
 /** Pure visibility predicate for the top-bar Reset button on DataPage. */
-export function shouldShowDataReset(
-  query: string,
-  submittedQuery: string,
-  searched: boolean,
-): boolean {
+export function shouldShowDataReset(query: string, submittedQuery: string, searched: boolean): boolean {
   return Boolean(query.trim() || submittedQuery || searched);
 }
 
 export default function DataPage() {
-  const search = useMarketSearch();
+  const {
+    query, setQuery, submittedQuery, checked, setChecked, results, searchGen, searched, searching,
+    notReady, searchError, retrySearch, refreshing, venueStatus, expandedKey, setExpandedKey,
+    searchNow, clearSearch, onRefresh,
+  } = useMarketSearch();
   const { schemas } = useVenueSchemas();
   const names = useVenueStore((s) => s.names);
   const venueName = useCallback((id: string) => names[id] ?? id, [names]);
-
   const [priceSort, setPriceSort] = useState<"desc" | "asc">("desc");
   const [orderedKeys, setOrderedKeys] = useState<string[]>([]);
   const lockedWithoutPricesRef = useRef(false);
-
-  const {
-    query,
-    setQuery,
-    submittedQuery,
-    checked,
-    setChecked,
-    results,
-    searchGen,
-    searched,
-    searching,
-    notReady,
-    searchError,
-    retrySearch,
-    refreshing,
-    venueStatus,
-    expandedKey,
-    setExpandedKey,
-    searchNow,
-    clearSearch,
-    onRefresh,
-  } = search;
-
   const resultsRef = useRef(results);
   resultsRef.current = results;
 
   // Lock row order ONLY on fresh search (`searchGen`) or explicit header sort toggle (`priceSort`).
   useEffect(() => {
-    const { keys, allMissing } = computeLockedOrder(
-      resultsRef.current,
-      useLiveStore.getState().books,
-      priceSort,
-    );
+    const { keys, allMissing } = computeLockedOrder(resultsRef.current, useLiveStore.getState().books, priceSort);
     lockedWithoutPricesRef.current = allMissing;
     setOrderedKeys(keys);
   }, [searchGen, priceSort]);
 
-  // C31 + N25: If initial lock ran on cold start while all rows had missing prices (-1),
-  // automatically re-lock once as soon as real prices arrive via REST or first WS book frame.
+  // C31 + N25: Re-lock once as soon as real prices arrive after a cold start with all missing prices.
   useEffect(() => {
     if (!lockedWithoutPricesRef.current || results.length === 0) return;
-    const tryRelock = (snapBooks: Record<string, import("../lib/types").OrderBook>) => {
-      if (!lockedWithoutPricesRef.current) return false;
-      if (results.some((r) => sortPriceOf(r, snapBooks) >= 0)) {
-        const { keys } = computeLockedOrder(results, snapBooks, priceSort);
-        lockedWithoutPricesRef.current = false;
-        setOrderedKeys(keys);
-        return true;
-      }
-      return false;
+    const tryRelock = (snapBooks: Record<string, OrderBook>) => {
+      if (!lockedWithoutPricesRef.current || !results.some((r) => sortPriceOf(r, snapBooks) >= 0)) return false;
+      lockedWithoutPricesRef.current = false;
+      setOrderedKeys(computeLockedOrder(results, snapBooks, priceSort).keys);
+      return true;
     };
     if (tryRelock(useLiveStore.getState().books)) return;
-    const unsub = useLiveStore.subscribe((s) => {
-      if (tryRelock(s.books)) unsub();
-    });
+    const unsub = useLiveStore.subscribe((s) => { if (tryRelock(s.books)) unsub(); });
     return unsub;
   }, [results, priceSort]);
 
-  const orderedResults = useMemo(
-    () => applyLockedOrder(results, orderedKeys),
-    [results, orderedKeys],
-  );
+  const orderedResults = useMemo(() => applyLockedOrder(results, orderedKeys), [results, orderedKeys]);
 
   const prevVenueErrors = useRef<Map<string, string | null> | null>(null);
   useEffect(() => {
     if (!venueStatus) return;
-    const cur = new Map(
-      venueStatus.venues.map((v) => [v.exchangeId, v.error ?? null] as const),
-    );
+    const cur = new Map(venueStatus.venues.map((v) => [v.exchangeId, v.error ?? null] as const));
     const prev = prevVenueErrors.current;
     prevVenueErrors.current = cur;
     if (prev == null) return;
     for (const [id, err] of cur) {
-      if (err != null && prev.get(id) !== err) {
-        toast.error(`${venueName(id)} 拉取失败：${err}`);
-      }
+      if (err != null && prev.get(id) !== err) toast.error(`${venueName(id)} 拉取失败：${err}`);
     }
   }, [venueStatus, venueName]);
 
@@ -371,25 +195,16 @@ export default function DataPage() {
       left: (
         <>
           <RefreshButton onClick={onRefresh} loading={refreshing} />
-          {showReset && (
-            <Button variant="secondary" size="md" onClick={clearSearch}>
-              重置
-            </Button>
-          )}
+          {showReset && <Button variant="secondary" size="md" onClick={clearSearch}>重置</Button>}
         </>
       ),
     });
     return () => unregister("data");
   }, [register, unregister, refreshing, onRefresh, clearSearch, showReset]);
 
-  const submitSearch = useCallback(
-    (override?: string) => {
-      const target = (override ?? query).trim();
-      if (!target) return;
-      searchNow(override);
-    },
-    [query, searchNow],
-  );
+  const submitSearch = useCallback((override?: string) => {
+    if ((override ?? query).trim()) searchNow(override);
+  }, [query, searchNow]);
 
   const headers: React.ReactNode[] = [
     "交易所",
@@ -415,25 +230,17 @@ export default function DataPage() {
             value={query}
             onChange={(e) => setQuery(e.target.value)}
             onKeyDown={(e) => {
-              if (e.key === "Enter") {
-                e.preventDefault();
-                if (query.trim()) submitSearch();
-                else clearSearch();
-              }
+              if (e.key !== "Enter") return;
+              e.preventDefault();
+              if (query.trim()) submitSearch();
+              else clearSearch();
             }}
             placeholder="输入 BTC、ETH、SOL、NVDA 等标的名称"
           />
         </div>
-        <Button onClick={() => submitSearch()} disabled={!query.trim()} className="shrink-0">
-          搜索
-        </Button>
+        <Button onClick={() => submitSearch()} disabled={!query.trim()} className="shrink-0">搜索</Button>
         <div className="w-48 shrink-0">
-          <MultiSelectDropdown
-            options={(schemas ?? []).map((e) => ({ value: e.id, label: e.name }))}
-            values={checked}
-            onChange={setChecked}
-            label="交易所"
-          />
+          <MultiSelectDropdown options={(schemas ?? []).map((e) => ({ value: e.id, label: e.name }))} values={checked} onChange={setChecked} label="交易所" />
         </div>
       </div>
 
@@ -450,11 +257,41 @@ export default function DataPage() {
       ) : (
         <div className="mb-6">
           <DataTable headers={headers} minWidth={680} colWidths={COL_WIDTHS}>
-            {marketRowNodes({
-              rows: orderedResults,
-              expandedKey,
-              onToggle: (key) => setExpandedKey((cur) => (cur === key ? null : key)),
-              venueName,
+            {orderedResults.map((m) => {
+              const key = `${m.exchangeId}:${m.symbol}`;
+              const toggle = () => setExpandedKey((cur) => (cur === key ? null : key));
+              return (
+                <React.Fragment key={key}>
+                  <tr
+                    className={`${trCls} cursor-pointer`}
+                    tabIndex={0}
+                    onClick={toggle}
+                    onKeyDown={(e) => { if (e.key === "Enter") { e.preventDefault(); toggle(); } }}
+                  >
+                    <td className={tdClsCompact}>{venueName(m.exchangeId)}</td>
+                    <td className={tdClsCompact}>
+                      <Tooltip content={m.symbol}>
+                        <SymbolLabel symbol={m.symbol} exchangeId={m.exchangeId} settlementCurrency={m.settlementCurrency} />
+                      </Tooltip>
+                    </td>
+                    <MarketBookCells bookKey={key} markPx={m.markPx} fallbackBid={m.bidPx} fallbackAsk={m.askPx} tickSize={m.tickSize} />
+                    <td className="text-left px-2.5 py-2 text-[13px] whitespace-nowrap">
+                      {m.funding1h != null || m.fundingApr != null ? (
+                        <SplitPair
+                          left={m.funding1h == null ? "—" : fmtPct(m.funding1h * 100, 4, true)}
+                          right={m.fundingApr == null ? "—" : fmtPct(m.fundingApr, 2, true)}
+                          leftClassName={fundingToneCls(m.funding1h)}
+                          rightClassName={fundingToneCls(m.fundingApr)}
+                        />
+                      ) : EMPTY_PAIR}
+                    </td>
+                    <td className={`${tdClsCompact} num whitespace-nowrap`}>
+                      {m.maxLeverage == null ? "—" : `${Math.floor(m.maxLeverage)}x`}
+                    </td>
+                  </tr>
+                  {expandedKey === key && <MarketDetailRow m={m} bookKey={key} />}
+                </React.Fragment>
+              );
             })}
           </DataTable>
         </div>

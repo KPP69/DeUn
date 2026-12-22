@@ -340,11 +340,62 @@ export function ReadonlyBadgeField({
           <div className="mb-1" />
         )}
       </div>
-      <div
-        className={`h-8 px-3 rounded-ds-sm border flex items-center text-[13px] font-medium select-none truncate ${READONLY_TONE_CLS[tone]}`}
-      >
+      <div className={`h-8 px-3 rounded-ds-sm border flex items-center text-[13px] font-medium select-none truncate ${READONLY_TONE_CLS[tone]}`}>
         {badge}
       </div>
+    </div>
+  );
+}
+
+export type ParamFieldSpec<K extends string> =
+  | {
+      kind?: "num";
+      key: K;
+      label: string;
+      hint: string;
+      placeholder?: string;
+      unit?: string;
+      integerOnly?: boolean;
+    }
+  | { kind: "badge"; id: string; label: string; hint?: string; unit?: string; badge: string; tone: "info" | "warn" }
+  | { kind: "custom"; id: string; node: ReactNode };
+
+export function ParamFieldGrid<K extends string>({
+  fields,
+  values,
+  errors,
+  onChange,
+  defaultPlaceholder,
+  className = PARAM_ROW_CLS,
+}: {
+  fields: readonly ParamFieldSpec<K>[];
+  values: Partial<Record<K, string>>;
+  errors: Record<string, string>;
+  onChange: (key: K, value: string) => void;
+  defaultPlaceholder?: (key: K) => string;
+  className?: string;
+}) {
+  return (
+    <div className={className}>
+      {fields.map((f) => {
+        if (f.kind === "custom") return <div key={f.id}>{f.node}</div>;
+        if (f.kind === "badge") {
+          return <ReadonlyBadgeField key={f.id} label={f.label} unit={f.unit} hint={f.hint} badge={f.badge} tone={f.tone} />;
+        }
+        return (
+          <EditorField
+            key={f.key}
+            label={f.label}
+            unit={f.unit}
+            hint={f.hint}
+            value={values[f.key] ?? ""}
+            onChange={(v) => onChange(f.key, v)}
+            placeholder={f.placeholder ?? defaultPlaceholder?.(f.key)}
+            error={errors[f.key]}
+            integerOnly={f.integerOnly}
+          />
+        );
+      })}
     </div>
   );
 }

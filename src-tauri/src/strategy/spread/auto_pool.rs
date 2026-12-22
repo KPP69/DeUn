@@ -582,6 +582,62 @@ pub(super) fn sample_readonly_while_blocked(
     }
 }
 
+#[inline]
+fn is_live_healthy(a: &crate::core::types::AccountLive, b: &crate::core::types::AccountLive) -> bool {
+    a.status == "connected" && b.status == "connected" && !a.degraded && !b.degraded && a.ts > 0 && b.ts > 0
+}
+
+#[inline]
+fn has_active_or_unresolved(deps: &RunnerDeps, inst_id: &str, now: i64) -> bool {
+    let origin = format!("strategy:{inst_id}");
+    guard::has_inflight_order(&deps.exec, inst_id)
+        || guard::fresh_unresolved(&deps.exec, inst_id, now).is_some()
+        || deps.exec.orders.has_any_unresolved_for_origin(&origin)
+}
+
+#[inline]
+fn ensure_auto_leverage(deps: &RunnerDeps, out: &mut StrategyInstance) {
+    if out.params.leverage_a <= 0.0 || out.params.leverage_b <= 0.0 {
+        let auto_lev = runtime::auto_leverage_for_pair(deps, out);
+        out.params.leverage_a = auto_lev;
+        out.params.leverage_b = auto_lev;
+    }
+}
+
+fn apply_holding_profile(
+    db: &crate::data_engine::DataEngine,
+    pk: &str,
+    out: &mut StrategyInstance,
+    prof_opt: Option<premium::RollingProfile>,
+    min_upper: f64,
+    min_lower: f64,
+) {
+    if let Some(prof) = prof_opt {
+        out.params.midline_bps = prof.midline_bps;
+        out.params.upper_bps = prof.upper_bps.max(min_upper);
+        out.params.lower_bps = prof.lower_bps.max(min_lower);
+        out.params.close_only |= prof.drifting || !prof.qualified;
+    } else {
+        if let Some((mid, _)) = premium::rolling_midline(db, pk, 24, 30) {
+            out.params.midline_bps = mid;
+        }
+        out.params.upper_bps = out.params.upper_bps.max(min_upper);
+        out.params.lower_bps = out.params.lower_bps.max(min_lower);
+        out.params.close_only = true;
+    }
+}
+
+fn persist_active_symbol(
+    deps: &RunnerDeps,
+    inst_id: &str,
+    active: Option<String>,
+    sym_a: String,
+    sym_b: String,
+) {
+    let _ = update_active_symbol(&deps.db, inst_id, active, Some(sym_a), Some(sym_b));
+    invalidate_strategy_cache(&deps.db);
+}
+
 pub(crate) fn resolve_auto(
     deps: &RunnerDeps,
     inst: &StrategyInstance,
@@ -663,26 +719,8 @@ pub(crate) fn resolve_auto(
                     );
                 }
                 let mut out = inst.clone();
-                if out.params.leverage_a <= 0.0 || out.params.leverage_b <= 0.0 {
-                    let auto_lev = runtime::auto_leverage_for_pair(deps, &out);
-                    out.params.leverage_a = auto_lev;
-                    out.params.leverage_b = auto_lev;
-                }
-                if let Some(prof) = prof_opt {
-                    out.params.midline_bps = prof.midline_bps;
-                    out.params.upper_bps = prof.upper_bps.max(min_upper_bps);
-                    out.params.lower_bps = prof.lower_bps.max(min_lower_bps);
-                    out.params.close_only |= prof.drifting || !prof.qualified;
-                } else if let Some((mid, _)) = premium::rolling_midline(&deps.db, &pk, 24, 30) {
-                    out.params.midline_bps = mid;
-                    out.params.upper_bps = out.params.upper_bps.max(min_upper_bps);
-                    out.params.lower_bps = out.params.lower_bps.max(min_lower_bps);
-                    out.params.close_only = true;
-                } else {
-                    out.params.upper_bps = out.params.upper_bps.max(min_upper_bps);
-                    out.params.lower_bps = out.params.lower_bps.max(min_lower_bps);
-                    out.params.close_only = true;
-                }
+                ensure_auto_leverage(deps, &mut out);
+                apply_holding_profile(&deps.db, &pk, &mut out, prof_opt, min_upper_bps, min_lower_bps);
                 set_status_phase(deps, &inst.id, "holding");
                 let hold_note = if prof_opt.is_some_and(|p| p.drifting) {
                     format!("持仓止加（漂移）：中 {:.1} bps", out.params.midline_bps)
@@ -698,25 +736,9 @@ pub(crate) fn resolve_auto(
             }
             if prof_opt.as_ref().is_none_or(|p| !p.qualified) {
                 if let Some((live_a, live_b)) = &live_pair {
-                    let origin = format!("strategy:{}", inst.id);
-                    if live_a.status == "connected"
-                        && live_b.status == "connected"
-                        && !live_a.degraded
-                        && !live_b.degraded
-                        && live_a.ts > 0
-                        && live_b.ts > 0
-                        && !guard::has_inflight_order(&deps.exec, &inst.id)
-                        && guard::fresh_unresolved(&deps.exec, &inst.id, now).is_none()
-                        && !deps.exec.orders.has_any_unresolved_for_origin(&origin)
-                    {
+                    if is_live_healthy(live_a, live_b) && !has_active_or_unresolved(deps, &inst.id, now) {
                         crate::strategy::round_tracker::close_open_round_if_external_flat(
-                            deps,
-                            inst,
-                            live_a,
-                            live_b,
-                            "external_flat",
-                            now,
-                            "auto_pool",
+                            deps, inst, live_a, live_b, "external_flat", now, "auto_pool",
                         );
                     }
                 }
@@ -761,12 +783,10 @@ pub(crate) fn resolve_auto(
                 }
                 return None;
             }
-            let origin = format!("strategy:{}", inst.id);
             let step_a = spec_for(&deps.exec, &inst.leg_a).map(|s| s.step_size).unwrap_or(0.0);
             let step_b = spec_for(&deps.exec, &inst.leg_b).map(|s| s.step_size).unwrap_or(0.0);
+            let has_unresolved = has_active_or_unresolved(deps, &inst.id, now);
             let has_inflight = guard::has_inflight_order(&deps.exec, &inst.id);
-            let has_unresolved = guard::fresh_unresolved(&deps.exec, &inst.id, now).is_some()
-                || deps.exec.orders.has_any_unresolved_for_origin(&origin);
             if let Some(proof) = crate::strategy::arbiter::verify_confirmed_flat(
                 crate::strategy::arbiter::FlatCheckInput {
                     acc_a: &inst.leg_a.account_id,
@@ -785,11 +805,7 @@ pub(crate) fn resolve_auto(
                 deps.pair_leases.release_if_confirmed_flat(proof);
             }
             let mut out = inst.clone();
-            if out.params.leverage_a <= 0.0 || out.params.leverage_b <= 0.0 {
-                let auto_lev = runtime::auto_leverage_for_pair(deps, &out);
-                out.params.leverage_a = auto_lev;
-                out.params.leverage_b = auto_lev;
-            }
+            ensure_auto_leverage(deps, &mut out);
             out.params.midline_bps = prof.midline_bps;
             out.params.upper_bps = prof.upper_bps;
             out.params.lower_bps = prof.lower_bps;
@@ -809,11 +825,7 @@ pub(crate) fn resolve_auto(
             });
         }
         let mut out = inst.clone();
-        if out.params.leverage_a <= 0.0 || out.params.leverage_b <= 0.0 {
-            let auto_lev = runtime::auto_leverage_for_pair(deps, &out);
-            out.params.leverage_a = auto_lev;
-            out.params.leverage_b = auto_lev;
-        }
+        ensure_auto_leverage(deps, &mut out);
         return Some(ResolvedSpreadAuto {
             inst: out,
             precomputed: None,
@@ -834,13 +846,7 @@ pub(crate) fn resolve_auto(
             skip(deps, inst, "自动模式：账户快照不可读，保持标的锁定");
             return None;
         };
-        if live_a.status != "connected"
-            || live_b.status != "connected"
-            || live_a.degraded
-            || live_b.degraded
-            || live_a.ts <= 0
-            || live_b.ts <= 0
-        {
+        if !is_live_healthy(&live_a, &live_b) {
             skip(deps, inst, "自动模式：账户未就绪或持仓陈旧，保持标的锁定");
             return None;
         }
@@ -890,21 +896,7 @@ pub(crate) fn resolve_auto(
                 min_upper_bps,
                 min_lower_bps,
             );
-            if let Some(prof) = prof_opt {
-                locked.params.midline_bps = prof.midline_bps;
-                locked.params.upper_bps = prof.upper_bps.max(min_upper_bps);
-                locked.params.lower_bps = prof.lower_bps.max(min_lower_bps);
-                locked.params.close_only |= prof.drifting || !prof.qualified;
-            } else if let Some((mid, _)) = premium::rolling_midline(&deps.db, &pk, 24, 30) {
-                locked.params.midline_bps = mid;
-                locked.params.upper_bps = locked.params.upper_bps.max(min_upper_bps);
-                locked.params.lower_bps = locked.params.lower_bps.max(min_lower_bps);
-                locked.params.close_only = true;
-            } else {
-                locked.params.upper_bps = locked.params.upper_bps.max(min_upper_bps);
-                locked.params.lower_bps = locked.params.lower_bps.max(min_lower_bps);
-                locked.params.close_only = true;
-            }
+            apply_holding_profile(&deps.db, &pk, &mut locked, prof_opt, min_upper_bps, min_lower_bps);
             set_status_note(
                 deps,
                 &inst.id,
@@ -949,11 +941,7 @@ pub(crate) fn resolve_auto(
         }
         // Do NOT clear dust state, open_rounds, or active_symbol while an order is
         // still in-flight or unresolved (age-unbounded) — keep the current symbol locked.
-        let origin = format!("strategy:{}", inst.id);
-        if guard::has_inflight_order(&deps.exec, &inst.id)
-            || guard::fresh_unresolved(&deps.exec, &inst.id, now).is_some()
-            || deps.exec.orders.has_any_unresolved_for_origin(&origin)
-        {
+        if has_active_or_unresolved(deps, &inst.id, now) {
             skip(deps, inst, "存在在途或未决订单，保持当前标的等待对账");
             return None;
         }
@@ -988,14 +976,7 @@ pub(crate) fn resolve_auto(
             now,
             "auto_pool",
         );
-        let _ = update_active_symbol(
-            &deps.db,
-            &inst.id,
-            None,
-            Some(String::new()),
-            Some(String::new()),
-        );
-        invalidate_strategy_cache(&deps.db);
+        persist_active_symbol(deps, &inst.id, None, String::new(), String::new());
         return None;
     }
 
@@ -1120,14 +1101,13 @@ pub(crate) fn resolve_auto(
                         &existing.base_symbol,
                     );
                 }
-                let _ = update_active_symbol(
-                    &deps.db,
+                persist_active_symbol(
+                    deps,
                     &inst.id,
                     locked.active_symbol.clone(),
-                    Some(locked.leg_a.symbol.clone()),
-                    Some(locked.leg_b.symbol.clone()),
+                    locked.leg_a.symbol.clone(),
+                    locked.leg_b.symbol.clone(),
                 );
-                invalidate_strategy_cache(&deps.db);
                 set_status_note(
                     deps,
                     &inst.id,
@@ -1158,47 +1138,15 @@ pub(crate) fn resolve_auto(
         return None;
     }
 
-    // Flat-mode opening gate: check 429 pause, margin pause, and 60s order
-    // budget before probing candidates so paused venues don't wipe `persist_sec`
-    // arming timers or waste CPU scanning the pool.
-    {
-        let mut guard = deps.spread_guard.lock().unwrap_or_else(|e| e.into_inner());
-        for (leg, live_opt) in [(&inst.leg_a, &live_a_opt), (&inst.leg_b, &live_b_opt)] {
-            if let Some(rem_ms) = guard.rate_limit_remaining_ms(&leg.exchange_id, now) {
-                let rem_s = (rem_ms as f64 / 1000.0).ceil() as i64;
-                skip(
-                    deps,
-                    inst,
-                    &format!("{} 触发 429 限流，暂停中（剩余 {rem_s} 秒）", crate::core::util::exchange_label(&leg.exchange_id)),
-                );
-                return None;
-            }
-            let margin_key = live_opt
-                .as_ref()
-                .map(crate::strategy::pool::effective_margin_key)
-                .unwrap_or_else(|| leg.account_id.clone());
-            if let Some(rem_ms) = guard.margin_pause_remaining_ms(&margin_key, now) {
-                let rem_s = (rem_ms as f64 / 1000.0).ceil() as i64;
-                skip(
-                    deps,
-                    inst,
-                    &format!("{} 保证金不足暂停开仓（剩余 {rem_s} 秒）", crate::core::util::exchange_label(&leg.exchange_id)),
-                );
-                return None;
-            }
-            let (used, limit) = guard.budget_usage(&leg.exchange_id, now);
-            if used >= limit {
-                skip(
-                    deps,
-                    inst,
-                    &format!(
-                        "{} 60 秒下单预算已满（{used}/{limit}），暂缓开仓",
-                        crate::core::util::exchange_label(&leg.exchange_id)
-                    ),
-                );
-                return None;
-            }
-        }
+    if let Some(reason) = super::engine::check_opening_rate_gates(
+        deps,
+        inst,
+        live_a_opt.as_ref(),
+        live_b_opt.as_ref(),
+        now,
+    ) {
+        skip(deps, inst, &reason);
+        return None;
     }
 
     let max_diff = inst.params.effective_max_price_diff_bps();
