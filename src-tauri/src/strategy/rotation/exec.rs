@@ -7210,7 +7210,7 @@ mod tests {
             ts: 10 * hour + 45 * 60_000,
         });
         assert_eq!(pre, Some(0.0));
-        // After crossing 11:00:30 with no REST ledger (e.g. Lighter/Arcus/Ondo): returns None so HoldingTick falls back to accrued_funding_usd.
+        // After crossing 11:00:30 with no REST ledger (e.g. Lighter/Arcus): returns None so HoldingTick falls back to accrued_funding_usd.
         let post = compute_effective_settled_funding_usd(&SettledFundingCtx {
             state: &state,
             inst: &inst,

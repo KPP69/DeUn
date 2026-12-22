@@ -47,7 +47,7 @@
   4. 单边裸尾仓直接 `reduce_only` 全平；
   5. 单边裸尾仓仍被最小名义拒单时，最多触发 1 次 `bump_and_flatten_leg`（同向凑单后按最新总仓全平），失败则置 `status_phase = "paused"` 并写入 `last_error`。
 - **统一错误分类与冷却（`src-tauri/src/core/error.rs` & `src-tauri/src/strategy/spread/rate_guard.rs`，绝不拦截平仓与补平）**：
-  - 60s 滑动下单预算由各所 `Venue::order_rate_limit_per_min` 声明（HL / Entropy `120`、Lighter / RH Lighter `30`、Arcus / Ondo Perps `60`）；
+  - 60s 滑动下单预算由各所 `Venue::order_rate_limit_per_min` 声明（HL / Entropy `120`、Lighter / RH Lighter `30`、Arcus `60`）；
   - 下单错误按 `OrderErrorKind` 触发冷却：`RateLimited`（429/418）按交易所暂停开仓 10s，`InsufficientMargin` 按账户暂停开仓 10s，`SymbolRestricted`（含 Arcus 盘后价格带拒单）按标的冷却 `cooldownSec` 且不计硬错；
   - 开仓/加仓连续未成交或触发单腿补平各计 1 次 strike，累计 3 次后冷却 `cooldownSec`（默认 10s，自动模式切其他健康标的）；同标的一次发单后刷新 `last_send_book_ts` 等待新盘口帧。
 - **实盘滑点归因与手动平仓**：成交后复用 `signal::vwap_for_qty` 对比预期与实盘净边际，日志输出 `预期净 / 实盘净 bps（滑点 bps）`。手动点击「策略平仓」调用 `close_strategy_positions`：持轮次排他锁并做双边权威查仓，并发阶梯 `reduce_only` IOC 平清双腿、解除自动锁标，并将净收益/手续费/时长写入 `strategy_records`（未平仓回合 `open_rounds` 持久化于 `settings`，重启不丢）；停用策略时 `residual_position_warn` 按双腿独立检查残仓并提醒。

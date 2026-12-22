@@ -217,11 +217,10 @@ fn static_architecture_gates_hold() {
 
     const VENUE_IDS: &[&str] = &[
         "\"hyperliquid\"",
-        "\"entropy\"",
         "\"lighter\"",
         "\"lighter_robinhood\"",
+        "\"entropy\"",
         "\"arcus\"",
-        "\"ondoperps\"",
     ];
     const ORDER_ERROR_TOKENS: &[&str] = &[
         "FILL_WILL_EXCEED_TRADING_BOUND",
@@ -1157,8 +1156,8 @@ fn p0_regression_static_gates_hold() {
     }
     venue_rest_files.sort();
     assert!(
-        venue_rest_files.len() >= 4,
-        "expected >= 4 `venues/*/rest.rs` files, found {}",
+        venue_rest_files.len() >= 3,
+        "expected >= 3 `venues/*/rest.rs` files, found {}",
         venue_rest_files.len()
     );
     for path in &venue_rest_files {
@@ -1298,7 +1297,7 @@ fn static_structural_root_cause_invariants_gate() {
 
     // 1) All 4 account_ws adapters must route position/snapshot recovery through
     //    `publish_ws_recovered_live` (eliminating double-publish races).
-    for venue in ["arcus", "hyperliquid", "lighter", "ondoperps"] {
+    for venue in ["arcus", "hyperliquid", "lighter"] {
         let rel = format!("venues/{venue}/account_ws.rs");
         let raw = fs::read_to_string(src_dir.join(&rel)).expect(&rel);
         let prod = strip_comments(&strip_test_code(&raw));
@@ -1312,7 +1311,7 @@ fn static_structural_root_cause_invariants_gate() {
         );
     }
     // Balance-only WS venues must route through `patch_ws_balance_live`.
-    for venue in ["arcus", "lighter", "ondoperps"] {
+    for venue in ["arcus", "lighter"] {
         let rel = format!("venues/{venue}/account_ws.rs");
         let raw = fs::read_to_string(src_dir.join(&rel)).expect(&rel);
         let prod = strip_comments(&strip_test_code(&raw));
@@ -1424,7 +1423,6 @@ fn static_phase3_converged_invariants_and_zero_too_many_arguments() {
         "venues/arcus/mod.rs",
         "venues/hyperliquid/mod.rs",
         "venues/lighter/mod.rs",
-        "venues/ondoperps/mod.rs",
     ] {
         let raw = fs::read_to_string(src_dir.join(rel)).expect(rel);
         assert!(
@@ -1491,14 +1489,6 @@ fn static_phase3_converged_invariants_and_zero_too_many_arguments() {
         "production Rust must not call unwatermarked .replace_positions( — found: {bad_replace_pos:?}"
     );
 
-    let ondo_rest = fs::read_to_string(src_dir.join("venues/ondoperps/rest.rs")).expect("ondo rest");
-    let sw_start = ondo_rest.find("pub(crate) async fn signed_write_raw(").expect("signed_write_raw");
-    let sw_end = ondo_rest[sw_start..].find("pub(crate) async fn fetch_account_state(").unwrap_or(ondo_rest.len() - sw_start);
-    let sw_body = &ondo_rest[sw_start..sw_start + sw_end];
-    assert!(
-        !sw_body.contains("for attempt") && !sw_body.contains("continue;"),
-        "ondoperps signed_write_raw must remain strictly one-shot without retry loops"
-    );
 }
 
 
@@ -1875,7 +1865,6 @@ fn venues_rest_pollers_use_venue_base_snapshot_pipeline() {
     use std::path::Path;
     for rel in [
         "src/venues/arcus/rest.rs",
-        "src/venues/ondoperps/rest.rs",
         "src/venues/lighter/rest.rs",
         "src/venues/hyperliquid/rest.rs",
     ] {

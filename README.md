@@ -16,7 +16,7 @@
 - **数据**：本地标的目录搜索、六所实时盘口（5 Hz BBO 批量 `market://books`）与资金费率对比、锁定排序防跳行。
 - **系统**：主题切换、全局本地代理（REST + WS 热生效）、目录状态与数据/日志目录快捷入口。
 
-内置 6 家永续 DEX（Hyperliquid、Entropy `io`、Lighter、RH Lighter、Arcus、Ondo Perps），详见 [`docs/VENUES.md`](./docs/VENUES.md)；策略算法与风控详见 [`docs/STRATEGIES.md`](./docs/STRATEGIES.md)。
+内置 5 家永续 DEX（Hyperliquid、Lighter、RH Lighter、Entropy `io`、Arcus），详见 [`docs/VENUES.md`](./docs/VENUES.md)；策略算法与风控详见 [`docs/STRATEGIES.md`](./docs/STRATEGIES.md)。
 
 ## 架构与存储
 

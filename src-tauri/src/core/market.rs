@@ -42,7 +42,7 @@ pub struct MarketInfo {
     pub funding_rate_raw: Option<f64>,
     #[serde(default)]
     pub next_funding_rate: Option<f64>,
-    /// Funding settlement period in hours: 1 on HL/Entropy/Lighter/Arcus/Ondo Perps.
+    /// Funding settlement period in hours: 1 on HL/Lighter/RH Lighter/Entropy/Arcus.
     /// `None` means the period could not be confirmed — then `funding_1h` and
     /// `funding_apr` are `None` too. `funding_rate_raw` is always per
     /// `funding_interval_hours`.
@@ -303,7 +303,7 @@ mod tests {
     }
 
     /// Each venue's raw funding rate -> 1h rate, with the venue's real
-    /// quote period (HL/Entropy/Arcus/Ondo 1h, Lighter 8h-equivalent, plus
+    /// quote period (HL/Entropy/Arcus 1h, Lighter/RH Lighter 8h-equivalent, plus
     /// generic 2h/4h/8h normalization math). A venue converted with the wrong
     /// period is off by 2x-8x, so this pins the mapping, not just the math.
     #[test]

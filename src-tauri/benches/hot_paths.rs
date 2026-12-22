@@ -245,7 +245,7 @@ fn bench_catalog_hot_lookups(iters: usize) {
     let db = std::sync::Arc::new(deun_lib::data_engine::DataEngine::open(paths).expect("bench db"));
     let bus = deun_lib::bus::EventBus::new(16);
     let catalog = deun_lib::market::catalog::MarketCatalog::with_db(bus, db);
-    let venues = ["hyperliquid", "entropy", "lighter", "lighter_robinhood", "arcus", "ondoperps"];
+    let venues = ["hyperliquid", "lighter", "lighter_robinhood", "entropy", "arcus"];
     let mut rows = Vec::with_capacity(venues.len() * 200);
     for (vi, ex) in venues.iter().enumerate() {
         for si in 0..200usize {
@@ -343,13 +343,12 @@ fn bench_event_bus_publish_6_venues(iters: usize) {
     use deun_lib::core::types::{OrderBook, PriceLevel};
     use std::sync::{Arc, Barrier};
 
-    const VENUES: [&str; 6] = [
+    const VENUES: [&str; 5] = [
         "hyperliquid",
-        "entropy",
         "lighter",
         "lighter_robinhood",
+        "entropy",
         "arcus",
-        "ondoperps",
     ];
     let per_venue = (iters / VENUES.len()).max(1);
     let bus = Arc::new(EventBus::new(256));

@@ -21,7 +21,7 @@ function mkForm(overrides: Partial<StrategyFormValues> = {}): StrategyFormValues
     kind: "spread",
     mode: "auto",
     legA: { exchangeId: "arcus", accountId: "acc-a", symbol: "" },
-    legB: { exchangeId: "ondoperps", accountId: "acc-b", symbol: "" },
+    legB: { exchangeId: "lighter", accountId: "acc-b", symbol: "" },
     params: baseParams as StrategyFormValues["params"],
     enabled: false,
     recordOnly: false,
@@ -63,7 +63,7 @@ describe("Strategy form real validation property tests", () => {
           const form = mkForm({
             mode: "auto",
             legA: { exchangeId: "arcus", accountId: "acc-a", symbol: staleSym },
-            legB: { exchangeId: "ondoperps", accountId: "acc-b", symbol: staleSym },
+            legB: { exchangeId: "lighter", accountId: "acc-b", symbol: staleSym },
           });
           form.params.leverageA = String(levA);
           form.params.leverageB = String(levB);
@@ -204,7 +204,7 @@ describe("Strategy form real validation property tests", () => {
           const base = mkForm({
             mode: "manual",
             legA: { exchangeId: "arcus", accountId: "acc-a", symbol: "NVDA" },
-            legB: { exchangeId: "ondoperps", accountId: "acc-b", symbol: "NVDA" },
+            legB: { exchangeId: "lighter", accountId: "acc-b", symbol: "NVDA" },
           });
           base.params.autoPoolSize = badPoolSize;
           const res = validateSpreadForm(base, ranked, null, null);
@@ -243,7 +243,7 @@ describe("Strategy form real validation property tests", () => {
       kind: "spread",
       mode: "manual",
       legA: { exchangeId: "arcus", accountId: "acc-a", symbol: "NVDA" },
-      legB: { exchangeId: "ondoperps", accountId: "acc-b", symbol: "NVDA" },
+      legB: { exchangeId: "lighter", accountId: "acc-b", symbol: "NVDA" },
       params: baseParams as StrategyFormValues["params"],
       enabled: false,
       recordOnly: false,
@@ -255,7 +255,7 @@ describe("Strategy form real validation property tests", () => {
     // With matching existingInstance and ranked === null, preserves exact wire suffixes.
     const preserved = validateSpreadForm(form, null, null, {
       legA: { exchangeId: "arcus", symbol: "NVDA-USD" },
-      legB: { exchangeId: "ondoperps", symbol: "NVDA-USD.P" },
+      legB: { exchangeId: "lighter", symbol: "NVDA-USD.P" },
     });
     expect(preserved.ok).toBe(true);
     if (preserved.ok) {

@@ -122,22 +122,6 @@ pub(crate) fn classify_http_status(
     crate::core::error::VenueError::rejected(format!("{venue} HTTP {status}: {body}"))
 }
 
-/// Parse a JSON timestamp field (RFC3339 string, numeric string, or integer Unix s/ms/us/ns) to ms.
-pub(crate) fn parse_ts_ms(v: &serde_json::Value) -> Option<i64> {
-    if let Some(n) = v.as_i64() {
-        return Some(to_ms(n));
-    }
-    if let Some(s) = v.as_str() {
-        if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(s) {
-            return Some(dt.timestamp_millis());
-        }
-        if let Ok(n) = s.parse::<i64>() {
-            return Some(to_ms(n));
-        }
-    }
-    None
-}
-
 /// Flash-0 position stickiness: require 2 consecutive empty snapshots before
 /// clearing a previously non-zero position list — unless `live_is_empty` or `force`.
 /// Returns `true` when `prev` was held sticky for this poll.
@@ -1057,7 +1041,7 @@ impl VenueBase {
     }
 
     /// Shared `AccountLive` assembly & publication for venues whose connectivity is
-    /// `rest_ok || ws_healthy` (Arcus, Lighter, Ondo Perps).
+    /// `rest_ok || ws_healthy` (Arcus, Lighter).
     pub(crate) fn publish_ws_or_rest_live(&self, payload: LiveSnapshotPayload) {
         let (ws_healthy, degraded) = {
             let st = self.ws_state.lock().unwrap_or_else(|e| e.into_inner());
@@ -1170,7 +1154,7 @@ impl VenueBase {
         held_sticky
     }
 
-    /// Unified REST polled-snapshot pipeline shared by `arcus`, `ondoperps`, and `lighter`.
+    /// Unified REST polled-snapshot pipeline shared by `arcus` and `lighter`.
     /// Preserves strict acyclic lock order `live -> {reconcile, empty_pos_streak, snapshot, last_error}`
     /// and schedules any 1s Flash-0 re-poll outside the `live` write lock.
     pub(crate) fn apply_polled_snapshot<S, FPrev, FCommit>(
@@ -1305,7 +1289,7 @@ pub(crate) trait PrivateWsHandler: AccountWsLifecycle + std::ops::Deref<Target =
     fn auth_refresh_interval(&self) -> Option<Duration> {
         None
     }
-    /// Optional post-connect handshake (e.g. Ondo Perps signed login).
+    /// Optional post-connect handshake (e.g. signed WS login).
     /// Returns `Ok(true)` to continue, `Ok(false)` on clean stop, or `Err((reason, fast))`.
     async fn on_ws_connected(
         &self,

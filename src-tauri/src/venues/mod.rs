@@ -17,7 +17,6 @@ pub mod arcus;
 pub mod common;
 pub mod hyperliquid;
 pub mod lighter;
-pub mod ondoperps;
 
 /// Capabilities a venue supports, exposed to both backend routing and
 /// the frontend schema.
@@ -131,8 +130,7 @@ pub struct VenueCtx {
 /// One exchange, behind one interface (v3 §1.1).
 #[async_trait]
 pub trait Venue: Send + Sync {
-    /// Stable id: hyperliquid / entropy / lighter / lighter_robinhood
-    /// / arcus / ondoperps.
+    /// Stable id: hyperliquid / lighter / lighter_robinhood / entropy / arcus.
     fn id(&self) -> &'static str;
     /// Display name for the account form and the tables; defaults
     /// to the id, a venue overrides it when the two differ.
@@ -343,15 +341,14 @@ pub trait ExchangeAdapter: Send + Sync {
 }
 
 /// The registry: adding a venue is one directory + one line here.
-/// Registered venues: Hyperliquid, Entropy, Lighter, RH Lighter, Arcus, Ondo Perps.
+/// Registered venues: Hyperliquid, Lighter, RH Lighter, Entropy, Arcus.
 pub fn all() -> &'static [&'static dyn Venue] {
-    static ALL: [&'static dyn Venue; 6] = [
+    static ALL: [&'static dyn Venue; 5] = [
         &hyperliquid::HYPERLIQUID,
-        &hyperliquid::ENTROPY,
         &lighter::LIGHTER,
         &lighter::LIGHTER_ROBINHOOD,
+        &hyperliquid::ENTROPY,
         &arcus::ARCUS,
-        &ondoperps::ONDOPERPS,
     ];
     &ALL
 }
@@ -449,17 +446,16 @@ mod tests {
 
     #[test]
     fn registry_lists_the_moved_venues() {
-        // All six venues are registered in canonical display order.
+        // All five venues are registered in canonical display order.
         let ids: Vec<&str> = all().iter().map(|v| v.id()).collect();
         assert_eq!(
             ids,
             [
                 "hyperliquid",
-                "entropy",
                 "lighter",
                 "lighter_robinhood",
-                "arcus",
-                "ondoperps"
+                "entropy",
+                "arcus"
             ]
         );
         let mut visited = 0;
@@ -467,7 +463,7 @@ mod tests {
             let _ = venue.credentials();
             visited += 1;
         }
-        assert_eq!(visited, 6);
+        assert_eq!(visited, 5);
     }
 
     #[test]
@@ -478,7 +474,7 @@ mod tests {
         // field added to (or removed from) a venue's credentials()
         // flows to the frontend with no other change.
         let schemas = venue_schemas();
-        assert_eq!(schemas.len(), 6);
+        assert_eq!(schemas.len(), 5);
         for (schema, venue) in schemas.iter().zip(all().iter()) {
             assert_eq!(schema.id, venue.id());
             assert_eq!(schema.name, venue.display_name());
@@ -492,7 +488,7 @@ mod tests {
             );
         }
         // Spot checks on the values the form depends on.
-        let rh = &schemas[3];
+        let rh = &schemas[2];
         assert_eq!(rh.id, "lighter_robinhood");
         assert_eq!(rh.name, "RH Lighter");
         let idx = rh.fields.iter().find(|f| f.key == "api_key_index").unwrap();
@@ -501,17 +497,8 @@ mod tests {
         assert_eq!(idx.max, Some(254));
         assert_eq!(idx.forbidden, vec![157]);
         assert!(idx.hint.unwrap().contains("157"));
-        let ondo = &schemas[5];
-        assert_eq!(ondo.id, "ondoperps");
-        assert_eq!(ondo.name, "Ondo Perps");
-        let key_id = ondo
-            .fields
-            .iter()
-            .find(|f| f.key == "api_key_id")
-            .unwrap();
-        assert_eq!(key_id.kind, "text");
-        assert!(key_id.hint.is_some());
-        let entropy = &schemas[1];
+        let entropy = &schemas[3];
+        assert_eq!(entropy.id, "entropy");
         assert_eq!(entropy.note, Some("复用 Hyperliquid HIP-3 接入模式"));
         // The wire shape is exactly what the frontend types expect.
         let v = serde_json::to_value(&schemas).unwrap();
@@ -520,7 +507,7 @@ mod tests {
         assert_eq!(first["name"], "Hyperliquid");
         assert_eq!(first["fields"][1]["kind"], "password");
         assert!(first.get("note").is_none() || first["note"].is_null());
-        // All six venues support trading; the Strategy page filters its
+        // All five venues support trading; the Strategy page filters its
         // exchange dropdown on `capabilities.trading`.
         assert!(schemas.iter().all(|s| s.capabilities.trading));
         assert_eq!(v[1]["capabilities"]["trading"], true);

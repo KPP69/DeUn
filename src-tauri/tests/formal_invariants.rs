@@ -2355,13 +2355,12 @@ fn inv20_book_slot_concurrent_publish_and_read_no_deadlock() {
     use deun_lib::bus::EventBus;
     use deun_lib::core::types::OrderBook;
 
-    const VENUES: [&str; 6] = [
+    const VENUES: [&str; 5] = [
         "hyperliquid",
-        "entropy",
         "lighter",
         "lighter_robinhood",
+        "entropy",
         "arcus",
-        "ondoperps",
     ];
     const ITERS: i64 = 300;
 
@@ -2767,7 +2766,6 @@ fn inv25_is_flat_and_is_order_flat_fail_closed_on_non_finite() {
 #[test]
 fn inv26_try_parse_position_rejects_nonzero_empty_symbol() {
     use deun_lib::venues::arcus::rest::try_parse_position as arcus_parse;
-    use deun_lib::venues::ondoperps::rest::try_parse_position as ondo_parse;
     use serde_json::json;
 
     // Arcus: non-zero quantity with empty symbol -> Err
@@ -2780,18 +2778,6 @@ fn inv26_try_parse_position_rejects_nonzero_empty_symbol() {
     assert!(
         matches!(arcus_parse(&arcus_zero), Ok(None)),
         "Arcus zero-size row with empty symbol is safely ignored"
-    );
-
-    // OndoPerps: non-zero quantity with empty symbol -> Err
-    let ondo_bad = json!({ "market": "  ", "netQuantity": "2.0", "direction": "long" });
-    assert!(
-        ondo_parse(&ondo_bad).is_err(),
-        "OndoPerps must fail closed on non-zero position with empty symbol"
-    );
-    let ondo_zero = json!({ "market": "", "netQuantity": "0", "direction": "long" });
-    assert!(
-        matches!(ondo_parse(&ondo_zero), Ok(None)),
-        "OndoPerps zero-size row with empty symbol is safely ignored"
     );
 }
 

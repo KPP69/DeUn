@@ -8,11 +8,10 @@
 
 const DEFAULT_QUOTE_BY_VENUE: Record<string, string> = {
   hyperliquid: "USDC",
-  entropy: "USDC",
   lighter: "USDC",
   lighter_robinhood: "USDG",
+  entropy: "USDC",
   arcus: "USDG",
-  ondoperps: "USD",
 };
 
 const KNOWN_SUFFIXES = [

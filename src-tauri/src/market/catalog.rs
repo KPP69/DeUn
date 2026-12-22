@@ -29,12 +29,10 @@
 //!   Funding is already the **hourly** rate. No bid/ask in bulk REST —
 //!   the BBO is filled per search hit via `GET /v1/bbo/{market}`
 //!   (e.g. `BTC-USD`).
-//! - Ondo Perps: `GET /v1/markets` + `GET /v1/perps/contracts` for specs,
 //!   funding, and open interest; BBO from `depthBooksPerps` WS or REST fallback.
 //! - Liquidity: Hyperliquid `dayNtlVlm` + `openInterest * markPx`,
 //!   Lighter `daily_quote_token_volume` + `open_interest_usd` (direct),
 //!   Arcus `volume24hNotional` + `openInterest * markPrice`,
-//!   Ondo Perps `volume24h` + `openInterest`.
 //! - Search matches `base_symbol` exactly or by prefix, or the native
 //!   `symbol` by substring (case insensitive) — e.g. "BT" finds BTC but a
 //!   mid-string fragment of a base name alone does not.

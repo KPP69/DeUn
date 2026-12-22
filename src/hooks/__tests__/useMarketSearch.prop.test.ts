@@ -8,7 +8,7 @@ describe("useMarketSearch streamSignature property tests", () => {
       fc.property(
         fc.array(
           fc.record({
-            exchangeId: fc.constantFrom("hyperliquid", "entropy", "lighter", "ondoperps", "arcus"),
+            exchangeId: fc.constantFrom("hyperliquid", "lighter", "lighter_robinhood", "entropy", "arcus"),
             symbol: fc.constantFrom("BTC", "ETH", "SOL", "io:NVDA", "ARB"),
           }),
           { minLength: 0, maxLength: 30 },

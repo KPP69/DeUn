@@ -26,11 +26,10 @@ const SUFFIX_ARB = fc.constantFrom(
 
 const VENUE_DEFAULTS: Record<string, string> = {
   hyperliquid: "USDC",
-  entropy: "USDC",
   lighter: "USDC",
   lighter_robinhood: "USDG",
+  entropy: "USDC",
   arcus: "USDG",
-  ondoperps: "USD",
 };
 
 describe("symbol.ts property invariants", () => {

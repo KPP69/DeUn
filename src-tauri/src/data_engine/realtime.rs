@@ -164,7 +164,6 @@ pub(crate) fn exchange_mux_endpoint(exchange_id: &str) -> Option<(StreamKind, &'
 pub(crate) fn public_heartbeat_frame(kind: StreamKind) -> Message {
     match kind {
         StreamKind::Hyperliquid => Message::Text(r#"{"method":"ping"}"#.to_string().into()),
-        StreamKind::OndoPerps => Message::Text(r#"{"op":"ping"}"#.to_string().into()),
         StreamKind::Lighter | StreamKind::Arcus => {
             Message::Ping(Default::default())
         }
@@ -202,15 +201,6 @@ pub(crate) fn build_subscribe_msg(
             })
             .to_string(),
         ),
-        StreamKind::OndoPerps => Some(
-            serde_json::json!({
-                "op": "subscribe",
-                "channel": "depthBooksPerps",
-                "markets": [symbol],
-                "limit": 20
-            })
-            .to_string(),
-        ),
     }
 }
 
@@ -244,14 +234,6 @@ pub(crate) fn build_unsubscribe_msg(
             })
             .to_string(),
         ),
-        StreamKind::OndoPerps => Some(
-            serde_json::json!({
-                "op": "unsubscribe",
-                "channel": "depthBooksPerps",
-                "markets": [symbol]
-            })
-            .to_string(),
-        ),
     }
 }
 
@@ -271,12 +253,6 @@ fn classify_control_frame(kind: StreamKind, v: &serde_json::Value) -> ControlAct
         StreamKind::Arcus => match v.get("type").and_then(|t| t.as_str()) {
             Some("ping") => ControlAction::ReplyText(r#"{"type":"pong"}"#),
             Some("pong") | Some("subscribed") | Some("unsubscribed") => ControlAction::Ignore,
-            _ => ControlAction::Data,
-        },
-        StreamKind::OndoPerps => match v.get("type").and_then(|t| t.as_str()) {
-            Some("pong") | Some("subscribed") | Some("unsubscribed") | Some("loggedIn") => {
-                ControlAction::Ignore
-            }
             _ => ControlAction::Data,
         },
     }
@@ -417,13 +393,6 @@ fn route_mux_symbol(
             lighter_id_to_sym.get(&id).cloned()
         }
         StreamKind::Arcus => v.get("id").and_then(|s| s.as_str()).map(|s| s.to_string()),
-        StreamKind::OndoPerps => v
-            .get("data")
-            .and_then(|d| d.as_array())
-            .and_then(|a| a.first())
-            .and_then(|item| item.get("market"))
-            .and_then(|m| m.as_str())
-            .map(|s| s.to_string()),
     }
 }
 
@@ -1386,46 +1355,6 @@ impl RealtimeEngine {
                                     }
                                     continue;
                                 }
-                            } else if kind == StreamKind::OndoPerps {
-                                let handled = crate::venues::ondoperps::stream::try_parse_ondoperps_depth_str(
-                                    text.as_str(),
-                                    &mut scratch_bids,
-                                    &mut scratch_asks,
-                                    |mkt, bids, asks| {
-                                        if !sub_ctx.subscribed.contains(mkt) {
-                                            return;
-                                        }
-                                        let key = (exchange_id.to_string(), mkt.to_string());
-                                        let book = books.entry(key.1.clone()).or_default();
-                                        if let Err(gap) = book.apply_snapshot(bids, asks) {
-                                            book.clear();
-                                            self.clear_stream_state(&key);
-                                            self.bus.log(
-                                                "warn",
-                                                "行情",
-                                                format!(
-                                                    "[公共 WS] {} {} 快照异常（{gap}），跳过发布",
-                                                    crate::core::util::exchange_label(&key.0),
-                                                    key.1
-                                                ),
-                                            );
-                                            return;
-                                        }
-                                        let slot = Arc::clone(
-                                            slots
-                                                .entry(key.1.clone())
-                                                .or_insert_with(|| self.bus.get_or_register_slot(&key.0, &key.1)),
-                                        );
-                                        self.publish_slot_if_wanted(
-                                            &key,
-                                            &slot,
-                                            book.to_book(&key.0, &key.1, 10, now_ms()),
-                                        );
-                                    },
-                                );
-                                if handled {
-                                    continue;
-                                }
                             }
                             let v: serde_json::Value = match serde_json::from_str(text.as_str()) {
                                 Ok(v) => v,
@@ -1443,43 +1372,6 @@ impl RealtimeEngine {
                                 }
                                 ControlAction::Ignore => continue,
                                 ControlAction::Data => {}
-                            }
-                            if kind == StreamKind::OndoPerps {
-                                let updates = crate::venues::ondoperps::stream::parse_ondoperps_depth_all(&v);
-                                if !updates.is_empty() {
-                                    for (mkt, (bids, asks)) in updates {
-                                        if !sub_ctx.subscribed.contains(&mkt) {
-                                            continue;
-                                        }
-                                        let key = (exchange_id.to_string(), mkt.clone());
-                                        let book = books.entry(mkt.clone()).or_default();
-                                        if let Err(gap) = book.apply_snapshot(&bids, &asks) {
-                                            book.clear();
-                                            self.clear_stream_state(&key);
-                                            self.bus.log(
-                                                "warn",
-                                                "行情",
-                                                format!(
-                                                    "[公共 WS] {} {} 快照异常（{gap}），跳过发布",
-                                                    crate::core::util::exchange_label(&key.0),
-                                                    key.1
-                                                ),
-                                            );
-                                            continue;
-                                        }
-                                        let slot = Arc::clone(
-                                            slots
-                                                .entry(mkt)
-                                                .or_insert_with(|| self.bus.get_or_register_slot(&key.0, &key.1)),
-                                        );
-                                        self.publish_slot_if_wanted(
-                                            &key,
-                                            &slot,
-                                            book.to_book(&key.0, &key.1, 10, now_ms()),
-                                        );
-                                    }
-                                    continue;
-                                }
                             }
                             if let Some(err) = extract_ws_error(&v) {
                                 if apply_sub_error_sync(&v, &err, &mut sub_ctx.subscribed) {
@@ -1843,28 +1735,6 @@ impl RealtimeEngine {
                 }
                 FrameAction::Publish(book.to_book(&key.0, &key.1, 10, now_ms()))
             }
-            StreamKind::OndoPerps => {
-                let Some((bids, asks)) =
-                    crate::venues::ondoperps::stream::parse_ondoperps_depth_for(v, &key.1)
-                else {
-                    return FrameAction::None;
-                };
-                if let Err(gap) = book.apply_snapshot(&bids, &asks) {
-                    book.clear();
-                    self.clear_stream_state(key);
-                    self.bus.log(
-                        "warn",
-                        "行情",
-                        format!(
-                            "[公共 WS] {} {} 快照异常（{gap}），已清空盘口等待重连/新快照",
-                            crate::core::util::exchange_label(&key.0),
-                            key.1
-                        ),
-                    );
-                    return FrameAction::None;
-                }
-                FrameAction::Publish(book.to_book(&key.0, &key.1, 10, now_ms()))
-            }
         }
     }
 }
@@ -1951,7 +1821,7 @@ mod tests {
     }
 
     #[test]
-    fn mux_routes_all_four_exchange_kinds() {
+    fn mux_routes_all_three_exchange_kinds() {
         let mut lighter_map = HashMap::new();
         lighter_map.insert(42u64, "SOXL".to_string());
 

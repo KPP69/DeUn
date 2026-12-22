@@ -296,7 +296,6 @@ mod prop_tests {
                 Just("entropy"),
                 Just("lighter"),
                 Just("lighter_robinhood"),
-                Just("ondoperps"),
                 Just("arcus"),
             ],
             offsets in proptest::collection::vec(0i64..59_999, 1..40),

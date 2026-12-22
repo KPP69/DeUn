@@ -81,7 +81,7 @@ pub(crate) fn parse_position(p: &Value) -> Option<LivePosition> {
 
 /// Parse a `/v1/account` payload into
 /// (equity, available, pnl, positions). PnL is the sum of position
-/// `unrealizedPnl` (`0.0` when flat), matching OndoPerps & Lighter.
+/// `unrealizedPnl` (`0.0` when flat), matching Lighter.
 fn parse_account(v: &Value) -> Result<(f64, f64, f64, Vec<LivePosition>), String> {
     let equity = parse_finite_f64(&v["equity"])
         .ok_or_else(|| format!("账户数据格式异常（equity={}）", v["equity"]))?;

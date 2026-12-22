@@ -135,7 +135,7 @@ fn contains_code_token(haystack: &str, code: &str) -> bool {
 }
 
 /// Classify an order error string from any supported venue (Hyperliquid,
-/// Entropy, Lighter, RH Lighter, Arcus, Ondo Perps) or local execution checks.
+/// Lighter, RH Lighter, Entropy, Arcus) or local execution checks.
 pub fn classify_order_error(err: &str) -> OrderErrorKind {
     let lower = err.to_ascii_lowercase();
     if contains_code_token(&lower, "429")
@@ -241,15 +241,14 @@ mod tests {
     }
 
     #[test]
-    fn classify_order_error_covers_all_6_venues_and_local_checks() {
-        // RateLimited (Hyperliquid/Entropy/Lighter/RH Lighter/Arcus/Ondo)
+    fn classify_order_error_covers_all_5_venues_and_local_checks() {
+        // RateLimited (Hyperliquid/Lighter/RH Lighter/Entropy/Arcus)
         for s in [
             "HTTP 429 Too Many Requests",
             "HTTP 418 IP banned",
             "RATE_LIMIT_EXCEEDED",
             "Arcus 请求过于频繁",
             "Lighter 触发限流",
-            "Ondo 下单频率超限",
         ] {
             assert_eq!(classify_order_error(s), OrderErrorKind::RateLimited, "case: {s}");
         }
@@ -259,7 +258,6 @@ mod tests {
             "code -2019: Margin is insufficient",
             "Lighter: not enough margin",
             "Arcus: insufficient collateral",
-            "Ondo: exceeds available margin",
             "账户保证金不足",
             "可用保证金不足",
         ] {
@@ -270,7 +268,6 @@ mod tests {
             "Order must have minimum value of $10.",
             "code -4164: Notional must be no smaller than 5.0",
             "Lighter: min_quote_amount violated",
-            "Ondo: minOrderNotional",
             "订单名义价值低于交易所最小值",
         ] {
             assert_eq!(classify_order_error(s), OrderErrorKind::MinNotional, "case: {s}");
