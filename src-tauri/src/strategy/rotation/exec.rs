@@ -102,112 +102,23 @@ pub(crate) fn account_fees_fraction(
         .map(|(maker_pct, taker_pct)| (taker_pct / 100.0, maker_pct / 100.0))
 }
 
-/// Resolve a single leg's venue-native symbol from `catalog` by matching `base_symbol`
-/// (case-insensitive) for `exchange_id`. Returns `None` if missing or ambiguous.
-fn lookup_venue_native_symbol(
-    catalog: &crate::market::catalog::MarketCatalog,
-    exchange_id: &str,
-    base_symbol: &str,
-) -> Option<String> {
-    let base = base_symbol.trim();
-    if base.is_empty() {
-        return None;
-    }
-    let matches: Vec<String> = catalog
-        .list_exchange(exchange_id)
-        .into_iter()
-        .filter(|m| m.base_symbol.eq_ignore_ascii_case(base))
-        .map(|m| m.symbol)
-        .collect();
-    if matches.len() == 1 {
-        matches.into_iter().next()
-    } else {
-        None
-    }
-}
-
-/// Resolve `(leg_a_symbol, leg_b_symbol)` and backfill `state.leg_*_symbol` from
-/// `inst.leg_*.symbol` or `catalog` when missing (e.g., after corrupt-JSON fallback).
-/// Fails closed with `Err(reason)` if a leg has no persisted/instance symbol and
-/// cannot be uniquely resolved from `catalog` for its exchange.
 fn resolve_and_backfill_leg_symbols(
     catalog: &crate::market::catalog::MarketCatalog,
     state: &mut RotationState,
     inst: &StrategyInstance,
     base_symbol: &str,
 ) -> Result<(String, String), String> {
-    let resolve_one = |current: &mut Option<String>,
-                       inst_sym: &str,
-                       exchange_id: &str,
-                       label: &str|
-     -> Result<String, String> {
-        if let Some(s) = current.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            return Ok(s.to_string());
-        }
-        let inst_trimmed = inst_sym.trim();
-        if !inst_trimmed.is_empty()
-            && catalog.list_exchange(exchange_id).into_iter().any(|m| {
-                m.symbol.eq_ignore_ascii_case(inst_trimmed)
-                    && m.base_symbol.eq_ignore_ascii_case(base_symbol)
-            })
-        {
-            *current = Some(inst_trimmed.to_string());
-            return Ok(inst_trimmed.to_string());
-        }
-        if let Some(native) = lookup_venue_native_symbol(catalog, exchange_id, base_symbol) {
-            *current = Some(native.clone());
-            return Ok(native);
-        }
-        Err(format!(
-            "{label} ({exchange_id}) 缺失原生交易对且无法从目录唯一解析 {base_symbol}，已暂停保护"
-        ))
-    };
-
-    let sym_a = resolve_one(
+    crate::strategy::common::resolve_pair_leg_symbols(
+        catalog,
         &mut state.leg_a_symbol,
-        &inst.leg_a.symbol,
-        &inst.leg_a.exchange_id,
-        "A 腿",
-    )?;
-    let sym_b = resolve_one(
         &mut state.leg_b_symbol,
-        &inst.leg_b.symbol,
-        &inst.leg_b.exchange_id,
-        "B 腿",
-    )?;
-    Ok((sym_a, sym_b))
+        inst,
+        base_symbol,
+    )
 }
 
 fn release_rotation_lease_if_confirmed_flat(deps: &RunnerDeps, inst: &StrategyInstance) {
-    let live_a = deps.exec.sync.get_live(&inst.leg_a.account_id);
-    let live_b = deps.exec.sync.get_live(&inst.leg_b.account_id);
-    let origin = format!("strategy:{}", inst.id);
-    let has_inflight = deps.exec.orders.has_active_for_origin(&origin);
-    let has_unresolved = deps.exec.orders.has_any_unresolved_for_origin(&origin);
-    let fallback = inst.active_symbol.as_deref().unwrap_or("");
-    let (sym_a, sym_b, step_a, step_b) = crate::strategy::resolve_flat_check_symbols_and_steps(
-        &deps.db,
-        &deps.exec.catalog,
-        inst,
-        fallback,
-    );
-    if let Some(proof) = crate::strategy::arbiter::verify_confirmed_flat(
-        crate::strategy::arbiter::FlatCheckInput {
-            acc_a: &inst.leg_a.account_id,
-            acc_b: &inst.leg_b.account_id,
-            strategy_id: &inst.id,
-            sym_a: &sym_a,
-            sym_b: &sym_b,
-            live_a: live_a.as_ref(),
-            live_b: live_b.as_ref(),
-            step_a,
-            step_b,
-            has_inflight_order: has_inflight,
-            has_unresolved_for_origin: has_unresolved,
-        },
-    ) {
-        deps.pair_leases.release_if_confirmed_flat(proof);
-    }
+    crate::strategy::common::try_release_lease_if_confirmed_flat(deps, inst);
 }
 
 fn clear_active_symbol_and_invalidate(deps: &RunnerDeps, strategy_id: &str) {

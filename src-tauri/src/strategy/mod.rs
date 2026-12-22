@@ -17,6 +17,7 @@ use crate::store::orders::OrderStore;
 
 
 pub mod arbiter;
+pub mod common;
 pub mod guard;
 pub mod pairs;
 pub mod pool;

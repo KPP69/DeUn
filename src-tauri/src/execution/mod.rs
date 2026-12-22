@@ -175,6 +175,58 @@ pub struct PlaceIntent {
     pub trigger_slippage_bps: Option<i64>,
 }
 
+impl PlaceIntent {
+    /// Standard IOC (marketable limit) order intent.
+    pub fn ioc(
+        account_id: impl Into<String>,
+        symbol: impl Into<String>,
+        side: impl Into<String>,
+        quantity: f64,
+        price: f64,
+        reduce_only: bool,
+        origin: impl Into<String>,
+    ) -> Self {
+        Self {
+            account_id: account_id.into(),
+            symbol: symbol.into(),
+            side: side.into(),
+            order_type: "ioc".to_string(),
+            quantity,
+            price,
+            reduce_only,
+            trigger_px: None,
+            tpsl: None,
+            is_market: None,
+            trigger_is_market: None,
+            origin: origin.into(),
+            client_order_id: None,
+            trigger_slippage_bps: None,
+        }
+    }
+
+    /// Resting post-only limit order intent (Maker leg).
+    pub fn post_only(
+        account_id: impl Into<String>,
+        symbol: impl Into<String>,
+        side: impl Into<String>,
+        quantity: f64,
+        price: f64,
+        reduce_only: bool,
+        origin: impl Into<String>,
+    ) -> Self {
+        Self {
+            order_type: "post_only".to_string(),
+            ..Self::ioc(account_id, symbol, side, quantity, price, reduce_only, origin)
+        }
+    }
+
+    pub fn with_cloid(mut self, cloid: Option<String>) -> Self {
+        self.client_order_id = cloid;
+        self
+    }
+}
+
+
 fn log(deps: &ExecDeps, level: &str, message: String) {
     deps.bus.log(level, "委托", message);
 }
