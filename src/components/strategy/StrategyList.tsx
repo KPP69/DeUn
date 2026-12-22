@@ -164,7 +164,7 @@ function SubStrategyRow({
         <div className={`num text-[13px] leading-tight ${v.ordersPlaced > 0 ? `font-semibold ${dim ? "text-ds-text-2" : "text-ds-text-1"}` : "text-ds-text-3"}`}>{v.ordersPlaced}</div>
         <div className="num text-xs text-ds-text-3 mt-0.5 whitespace-nowrap">{fmtClock(v.lastEvalMs)}</div>
       </div>
-      <div className="flex items-center justify-end gap-1 whitespace-nowrap">
+      <div className="flex items-center justify-start gap-1 whitespace-nowrap">
         <Button size="sm" variant="ghost" onClick={() => onEdit(v)} disabled={isDeleting}>编辑</Button>
         <Button size="sm" variant="ghost-danger" loading={deletingId === v.id} disabled={isDeleting} onClick={() => onPending({ kind: "deleteSub", pairId: pair.id, subId: v.id })}>删除</Button>
       </div>
@@ -308,7 +308,7 @@ export default function StrategyList({
                       {pair.leaseSymbol ? `持仓 ${displaySymbol(pair.leaseSymbol)}` : pair.persistedActiveSymbol ? `残留 ${displaySymbol(pair.persistedActiveSymbol)}` : "空仓"}
                     </div>
                   </div>
-                  <div className="flex items-center justify-end gap-1.5 whitespace-nowrap">
+                  <div className="flex items-center justify-start gap-1.5 whitespace-nowrap">
                     <Button size="sm" variant="secondary" disabled={isDeletingPair || !onAddStrategy} onClick={() => onAddStrategy?.(pair)}>添加策略</Button>
                     <Button size="sm" variant="secondary" loading={analyzingId === pair.id} disabled={pair.strategies.length === 0 || isDeletingPair || !onAnalyzePair} onClick={() => onAnalyzePair?.(pair)}>信号数据</Button>
                     <Button size="sm" variant="ghost-danger" loading={isDeletingPair} disabled={isDeletingPair || !onDeletePair} onClick={() => setPendingAction({ kind: "deletePair", pairId: pair.id })}>删除</Button>

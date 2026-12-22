@@ -549,6 +549,62 @@ mod tests {
     }
 
     #[test]
+    fn apply_ws_trade_fills_skips_invalid_before_watermark_and_distinguishes_anon_fills() {
+        let orders = Arc::new(crate::store::orders::OrderStore::new());
+        let reconcile = Arc::new(crate::reconcile::ReconcileState::new());
+        let bus = crate::bus::EventBus::new(16);
+        let live = Arc::new(std::sync::RwLock::new(HashMap::new()));
+        let base = VenueBase::new(
+            "lighter",
+            "acc-1".to_string(),
+            bus,
+            live,
+            orders.clone(),
+            reconcile,
+        );
+        let recv = Instant::now();
+
+        let mk = |trade_id: &str, order_id: &str, side: &str, price: f64, qty: f64, ts: i64| {
+            crate::core::types::TradeInfo {
+                trade_id: trade_id.into(),
+                exchange_id: "lighter".into(),
+                order_id: order_id.into(),
+                client_order_id: String::new(),
+                account_id: "acc-1".into(),
+                symbol: "BTC".into(),
+                side: side.into(),
+                price,
+                quantity: qty,
+                fee: None,
+                fee_currency: None,
+                timestamp: ts,
+            }
+        };
+
+        // Invalid price (0.0) and invalid side must NOT advance watermark
+        let bad_fills = vec![
+            mk("t-bad-px", "o1", "buy", 0.0, 1.0, 1000),
+            mk("t-bad-side", "o1", "unknown", 50_000.0, 1.0, 1000),
+        ];
+        base.apply_ws_trade_fills(&bad_fills, None, false, false, recv, |_, _| {});
+        assert!(
+            (orders.note_applied_cum_fill("acc-1", "o1", 1.0) - 1.0).abs() < 1e-12,
+            "invalid WS fills must not advance watermark"
+        );
+
+        // Two equal-size same-ms fills with empty/"0" trade_id must both apply (no key collision)
+        let anon_fills = vec![
+            mk("", "o2", "buy", 50_000.0, 0.25, 2000),
+            mk("0", "o2", "buy", 50_000.0, 0.25, 2000),
+        ];
+        base.apply_ws_trade_fills(&anon_fills, None, false, false, recv, |_, _| {});
+        assert!(
+            orders.note_applied_cum_fill("acc-1", "o2", 0.50).abs() < 1e-12,
+            "both anonymous equal-size same-ms fills must be counted (total 0.50)"
+        );
+    }
+
+    #[test]
     fn cooldown_never_shortens_or_downgrades_active_429() {
         let cd = CoolDown::new();
         cd.note(Some(429), 120);
@@ -1345,11 +1401,19 @@ impl VenueBase {
     {
         let mut any_applied = false;
         let mut latest_live = None;
-        for f in fills {
+        for (idx, f) in fills.iter().enumerate() {
+            if !f.quantity.is_finite()
+                || f.quantity <= 0.0
+                || !f.price.is_finite()
+                || f.price <= 0.0
+                || (!f.side.eq_ignore_ascii_case("buy") && !f.side.eq_ignore_ascii_case("sell"))
+            {
+                continue;
+            }
             let trade_key = if !f.trade_id.is_empty() && f.trade_id != "0" {
                 f.trade_id.clone()
             } else {
-                format!("{}:{}", f.timestamp, f.quantity.to_bits())
+                format!("anon:{}:{}:{}:{idx}", f.timestamp, f.quantity.to_bits(), f.price.to_bits())
             };
             let (order_key, alias_key) = if !f.order_id.is_empty() {
                 let alias = (!f.client_order_id.is_empty() && f.client_order_id != f.order_id)

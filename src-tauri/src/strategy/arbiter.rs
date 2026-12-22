@@ -2484,6 +2484,39 @@ mod tests {
         );
         assert!(rot_cands[0].trigger_summary.chars().count() <= TRIGGER_SUMMARY_MAX_CHARS);
         assert!(rot_cands[0].trigger_summary.contains("1800"));
+
+        // Verify paired two-leg margin_used_usd matches the default 2.0 * margin_per_leg
+        // denominator without 2x efficiency inflation.
+        let paired_holding = HoldingSnapshot {
+            symbol: "SOL".into(),
+            direction_label: "多Hyperliquid/空Entropy".into(),
+            qty_base: 12.0,
+            notional_per_leg_usd: 1_800.0,
+            margin_used_usd: 2.0 * rot_inst.rotation_params.as_ref().map(|p| p.margin_per_leg_usd).unwrap_or(1000.0),
+            unrealized_pnl_usd: 0.0,
+            held_since_ms: Some(1_000),
+            phase: "Holding".into(),
+        };
+        let with_hold = adapt_rotation_candidates_with_holding(
+            &rot_inst,
+            &rep,
+            true,
+            None,
+            Some(&paired_holding),
+        );
+        assert_eq!(with_hold.len(), 1);
+        assert!(
+            (with_hold[0].r_vol - rot_cands[0].r_vol).abs() < 1e-6,
+            "Tier P r_vol with paired margin ({}) must match baseline ({})",
+            with_hold[0].r_vol,
+            rot_cands[0].r_vol
+        );
+        assert!(
+            (with_hold[0].r_profit - rot_cands[0].r_profit).abs() < 1e-6,
+            "Tier P r_profit with paired margin ({}) must match baseline ({})",
+            with_hold[0].r_profit,
+            rot_cands[0].r_profit
+        );
     }
 }
 

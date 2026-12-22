@@ -158,7 +158,7 @@ function AutoPoolView({ legs, pool, focusSymbol, embedded = false }: { legs: str
         columns={AUTO_POOL_COLUMNS}
         useColGroup
         tableClassName="w-full min-w-[960px] text-left border-collapse text-xs"
-        theadClassName="sticky top-0 z-ds-sticky bg-ds-panel-2"
+        theadClassName="bg-ds-panel-2"
         headerRowClassName="text-ds-text-3 border-b border-ds-line"
       >
         <tbody>

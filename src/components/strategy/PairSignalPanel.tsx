@@ -258,7 +258,7 @@ export function PairSignalPanel({ bundle, activeTab, focusSymbol, onTabChange, n
             useColGroup
             wrapperClassName="flex-1 min-h-0 flex flex-col rounded-ds-md border border-ds-line bg-ds-panel shadow-ds-card overflow-hidden"
             scrollClassName="flex-1 min-h-0 overflow-auto [overflow-anchor:none]"
-            theadClassName="sticky top-0 z-ds-sticky bg-ds-panel-2"
+            theadClassName="bg-ds-panel-2"
             tableClassName="w-full min-w-[980px] table-fixed border-collapse text-left"
           >
             <tbody>

@@ -33,7 +33,9 @@ const FILL_WATERMARK_EPS: f64 = 1e-12;
 struct OrderFillWatermark {
     applied_cum_qty: f64,
     ws_fill_sum: f64,
-    seen_trade_ids: HashSet<String>,
+    /// Per-trade applied quantity keyed by trade_id so partial-overlap alias
+    /// merges compute the exact union sum without losing disjoint volume.
+    seen_trade_ids: HashMap<String, f64>,
     last_seq: u64,
 }
 
@@ -547,25 +549,18 @@ impl OrderStore {
                     let dst = m
                         .entry((account_id.to_string(), canonical_key.to_string()))
                         .or_default();
-                    let disjoint_ws = !dst.seen_trade_ids.is_empty()
-                        && !old.seen_trade_ids.is_empty()
-                        && dst.seen_trade_ids.is_disjoint(&old.seen_trade_ids);
-                    if disjoint_ws {
-                        dst.ws_fill_sum += old.ws_fill_sum;
-                        dst.applied_cum_qty = dst
-                            .applied_cum_qty
-                            .max(old.applied_cum_qty)
-                            .max(dst.ws_fill_sum);
-                    } else {
-                        dst.ws_fill_sum = dst.ws_fill_sum.max(old.ws_fill_sum);
-                        dst.applied_cum_qty = dst
-                            .applied_cum_qty
-                            .max(old.applied_cum_qty)
-                            .max(dst.ws_fill_sum);
+                    for (tid, qty) in old.seen_trade_ids {
+                        dst.seen_trade_ids
+                            .entry(tid)
+                            .and_modify(|v| *v = v.max(qty))
+                            .or_insert(qty);
                     }
-                    for tid in old.seen_trade_ids {
-                        dst.seen_trade_ids.insert(tid);
-                    }
+                    let union_ws_sum: f64 = dst.seen_trade_ids.values().copied().sum();
+                    dst.ws_fill_sum = dst.ws_fill_sum.max(old.ws_fill_sum).max(union_ws_sum);
+                    dst.applied_cum_qty = dst
+                        .applied_cum_qty
+                        .max(old.applied_cum_qty)
+                        .max(dst.ws_fill_sum);
                     dst.last_seq = dst.last_seq.max(old.last_seq);
                 }
             }
@@ -677,9 +672,12 @@ impl OrderStore {
         let delta = {
             let entry = ledger.watermarks.entry(key.clone()).or_default();
             entry.last_seq = seq;
-            if !trade_key.is_empty() && !entry.seen_trade_ids.insert(trade_key.to_string()) {
+            if !trade_key.is_empty() && entry.seen_trade_ids.contains_key(trade_key) {
                 0.0
             } else {
+                if !trade_key.is_empty() {
+                    entry.seen_trade_ids.insert(trade_key.to_string(), fill_qty);
+                }
                 entry.ws_fill_sum += fill_qty;
                 let d = entry.ws_fill_sum - entry.applied_cum_qty;
                 if d > FILL_WATERMARK_EPS {
@@ -3406,6 +3404,23 @@ mod prop_tests {
         o2.status = OrderStatus::Open;
         store.insert(o2);
         assert!((store.note_applied_trade_fill("acc-1", "oid-100", "tid-2", 2.0)).abs() < 1e-9);
+    }
+
+    #[test]
+    fn partial_overlap_alias_merge_preserves_disjoint_trade_volume() {
+        let store = OrderStore::new();
+        // cloid receives t1=0.3 and t2=0.4 before oid binding
+        assert!((store.note_applied_trade_fill_with_alias("acc", "c1", None, "t1", 0.3) - 0.3).abs() < 1e-12);
+        assert!((store.note_applied_trade_fill_with_alias("acc", "c1", None, "t2", 0.4) - 0.4).abs() < 1e-12);
+        // oid receives overlapping t2=0.4 and new t3=0.5 before binding
+        assert!((store.note_applied_trade_fill_with_alias("acc", "o1", None, "t2", 0.4) - 0.4).abs() < 1e-12);
+        assert!((store.note_applied_trade_fill_with_alias("acc", "o1", None, "t3", 0.5) - 0.5).abs() < 1e-12);
+        // Migrate c1 -> o1: union is {t1=0.3, t2=0.4, t3=0.5} = 1.2
+        store.migrate_fill_watermark("acc", "c1", "o1");
+        assert!(
+            store.note_applied_cum_fill("acc", "o1", 1.2).abs() < 1e-12,
+            "REST cum_qty=1.2 must yield 0 delta after partial-overlap alias merge"
+        );
     }
 
     #[test]

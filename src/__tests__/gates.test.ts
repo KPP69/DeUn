@@ -219,6 +219,7 @@ describe("Frontend repo-wide static & design gates", () => {
       const text: string = readFileSync(file, "utf8");
       const isTarget =
         rel === "components/ui/DataTable.tsx" ||
+        rel === "components/strategy/StrategyList.tsx" ||
         rel === "components/strategy/spread/SpreadStrategyEditor.tsx" ||
         rel.startsWith("pages/") ||
         text.includes("<DataTable");
@@ -227,7 +228,28 @@ describe("Frontend repo-wide static & design gates", () => {
       expect(text, `text-right forbidden in ${rel}`).not.toMatch(/\btext-right\b/);
       expect(text, `justify-end forbidden in ${rel}`).not.toMatch(/\bjustify-end\b/);
     }
-    expect(checked).toBeGreaterThanOrEqual(8);
+    expect(checked).toBeGreaterThanOrEqual(9);
+  });
+
+  it("static_canonical_5_venue_count_gate: UI and docs never mention stale '6 所'", () => {
+    const repoRoot: string = fileURLToPath(new URL("../../", import.meta.url));
+    const checkDirs = [join(repoRoot, "src"), join(repoRoot, "docs")];
+    const walkFiles = (dir: string, out: string[] = []): string[] => {
+      for (const entry of readdirSync(dir, { withFileTypes: true })) {
+        const full: string = join(dir, entry.name);
+        if (entry.isDirectory()) walkFiles(full, out);
+        else if (/\.(ts|tsx|md)$/.test(entry.name)) out.push(full);
+      }
+      return out;
+    };
+    for (const dir of checkDirs) {
+      for (const file of walkFiles(dir)) {
+        const rel = relative(repoRoot, file).replace(/\\/g, "/");
+        if (rel.includes("__tests__/")) continue;
+        const text = readFileSync(file, "utf8");
+        expect(text, `stale venue count '6 所' in ${rel}`).not.toMatch(/6\s*所/);
+      }
+    }
   });
 
   it("static_topbar_button_size_gate: AppShell topbar and page-registered topbar Buttons/RefreshButtons never use size=\"sm\"", () => {

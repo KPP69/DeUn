@@ -151,7 +151,7 @@ export default function RotationSignalView({ legs, report, focusSymbol, embedded
         onScroll={virtual.onScroll}
         columns={ROTATION_COLUMNS}
         tableClassName="w-full min-w-[960px] text-left border-collapse text-xs"
-        theadClassName="sticky top-0 z-ds-sticky bg-ds-panel-2"
+        theadClassName="bg-ds-panel-2"
         headerRowClassName="text-[11px] text-ds-text-3 bg-ds-bg-2/55 border-b border-ds-line"
       >
         <tbody>

@@ -1134,7 +1134,7 @@ pub(crate) fn resolve_auto(
     let live_b_opt = live_of(&deps.exec, &inst.leg_b.account_id);
     let mut ranked_for_pool: Option<Vec<crate::market::catalog::CommonSymbolRank>> = None;
     let sibling_blocked = matches!(
-        deps.pair_leases.check_access(&inst.leg_a.account_id, &inst.leg_b.account_id, &inst.id),
+        deps.pair_leases.check_access_at(&inst.leg_a.account_id, &inst.leg_b.account_id, &inst.id, now),
         crate::strategy::arbiter::PairAccess::BlockedBySibling(_)
     );
     let has_sibling_in_pair = runtime::pair_has_sibling_strategy(deps, inst);

@@ -807,6 +807,10 @@ impl HyperliquidAdapter {
             }
             *self.snapshot.lock().unwrap_or_else(|e| e.into_inner()) = snap.clone();
             *self.last_error.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            // D10 §5: stamp snapshot receipt under the live write lock so fills
+            // cannot interleave between position commit and watermark update.
+            self.orders
+                .note_snapshot(&self.account_id, fetched.effective_ts);
             (live, old_positions, check_drift)
         };
         crate::venues::common::record_rest_state(
@@ -815,10 +819,6 @@ impl HyperliquidAdapter {
             true,
             Some(rtt),
         );
-        // D10 §5: stamp snapshot receipt with effective snapshot time so fills
-        // executed while the REST poll was in flight are never dropped.
-        self.orders
-            .note_snapshot(&self.account_id, fetched.effective_ts);
         if check_drift {
             if let Some(old_ps) = old_positions {
                 self.log_position_drift(&old_ps, &snap.positions);

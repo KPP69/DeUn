@@ -1030,57 +1030,70 @@ fn build_live_holding_snapshot(
                 None
             }
         })?;
-    let live_a = state.sync.get_live(&inst.leg_a.account_id);
-    let live_b = state.sync.get_live(&inst.leg_b.account_id);
-    let norm = |s: &str| {
-        s.split(':')
-            .next_back()
-            .unwrap_or(s)
-            .split('-')
-            .next()
-            .unwrap_or(s)
-            .to_ascii_uppercase()
+    let is_healthy_live = |l: &crate::core::types::AccountLive| {
+        l.status == "connected" && !l.degraded && l.ts > 0
     };
-    let target = norm(&sym_base);
-    let pos_a = live_a.as_ref().and_then(|l| {
-        l.positions
-            .iter()
-            .find(|p| p.qty.abs() > 0.0 && norm(&p.symbol) == target)
-    });
-    let pos_b = live_b.as_ref().and_then(|l| {
-        l.positions
-            .iter()
-            .find(|p| p.qty.abs() > 0.0 && norm(&p.symbol) == target)
-    });
-    if pos_a.is_none() && pos_b.is_none() && owned_lease.is_none() {
+    let live_a = state.sync.get_live(&inst.leg_a.account_id).filter(is_healthy_live);
+    let live_b = state.sync.get_live(&inst.leg_b.account_id).filter(is_healthy_live);
+    let target = crate::core::symbol::normalize_base_symbol(&sym_base);
+    let agg_leg = |live: Option<&crate::core::types::AccountLive>| -> (bool, f64, f64, f64) {
+        let Some(l) = live else {
+            return (false, 0.0, 0.0, 0.0);
+        };
+        let mut found = false;
+        let mut signed_qty = 0.0;
+        let mut mark_px = 0.0;
+        let mut upnl = 0.0;
+        for p in &l.positions {
+            if !p.qty.is_finite() || p.qty.abs() <= 0.0 {
+                continue;
+            }
+            if crate::core::symbol::normalize_base_symbol(&p.symbol) != target {
+                continue;
+            }
+            found = true;
+            let q = if p.side.eq_ignore_ascii_case("short") {
+                -p.qty.abs()
+            } else {
+                p.qty.abs()
+            };
+            signed_qty += q;
+            if mark_px <= 0.0 && p.mark_price.is_finite() && p.mark_price > 0.0 {
+                mark_px = p.mark_price;
+            }
+            if p.unrealized_pnl.is_finite() {
+                upnl += p.unrealized_pnl;
+            }
+        }
+        (found, signed_qty, mark_px, upnl)
+    };
+    let (has_a, qty_a, mark_a, upnl_a) = agg_leg(live_a.as_ref());
+    let (has_b, qty_b, mark_b, upnl_b) = agg_leg(live_b.as_ref());
+    if !has_a && !has_b && owned_lease.is_none() {
         return None;
     }
-    let qty_a = pos_a.map(|p| if p.side.eq_ignore_ascii_case("short") { -p.qty.abs() } else { p.qty.abs() }).unwrap_or(0.0);
-    let qty_b = pos_b.map(|p| if p.side.eq_ignore_ascii_case("short") { -p.qty.abs() } else { p.qty.abs() }).unwrap_or(0.0);
     let qty_base = qty_a.abs().max(qty_b.abs());
-    let mark_px = pos_a
-        .map(|p| p.mark_price)
-        .filter(|v| v.is_finite() && *v > 0.0)
-        .or_else(|| {
-            pos_b
-                .map(|p| p.mark_price)
-                .filter(|v| v.is_finite() && *v > 0.0)
-        })
-        .unwrap_or(0.0);
+    let mark_px = if mark_a > 0.0 { mark_a } else { mark_b };
     let notional_per_leg_usd = if qty_base > 0.0 && mark_px > 0.0 {
         qty_base * mark_px
     } else {
         0.0
     };
-    let upnl = pos_a.map(|p| p.unrealized_pnl).unwrap_or(0.0)
-        + pos_b.map(|p| p.unrealized_pnl).unwrap_or(0.0);
-    let margin_used_usd = if inst.kind == "rotation" {
+    let upnl = upnl_a + upnl_b;
+    // Paired two-leg margin total so `arbiter.rs` efficiency rates match the
+    // `2.0 * margin_per_leg` denominator used for fresh-entry candidates.
+    let margin_per_leg_usd = if inst.kind == "rotation" {
         inst.rotation_params
             .as_ref()
             .map(|rp| rp.margin_per_leg_usd)
             .unwrap_or(0.0)
     } else {
         inst.params.margin_per_leg_usd
+    };
+    let margin_used_usd = if margin_per_leg_usd.is_finite() && margin_per_leg_usd > 0.0 {
+        2.0 * margin_per_leg_usd
+    } else {
+        0.0
     };
     let ex_a = crate::core::util::exchange_label(&inst.leg_a.exchange_id);
     let ex_b = crate::core::util::exchange_label(&inst.leg_b.exchange_id);
@@ -1120,8 +1133,9 @@ fn overlay_rotation_holding_report(
     }
     report.active_symbol = Some(holding.symbol.clone());
     report.active_phase = Some(holding.phase.clone());
-    let eff_lev = if holding.margin_used_usd > 0.0 && holding.notional_per_leg_usd > 0.0 {
-        holding.notional_per_leg_usd / holding.margin_used_usd
+    let per_leg_margin = 0.5 * holding.margin_used_usd;
+    let eff_lev = if per_leg_margin > 0.0 && holding.notional_per_leg_usd > 0.0 {
+        holding.notional_per_leg_usd / per_leg_margin
     } else {
         0.0
     };

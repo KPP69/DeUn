@@ -240,7 +240,7 @@ export default function DataTable({
               <th
                 key={i}
                 className={`text-left font-medium text-ds-text-3 whitespace-nowrap px-2.5 py-2 text-xs ${
-                  virtualized ? "sticky top-0 bg-ds-panel-2 z-ds-sticky" : ""
+                  virtualized ? "bg-ds-panel-2" : ""
                 }`}
               >
                 {h}

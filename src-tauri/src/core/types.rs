@@ -531,7 +531,7 @@ pub struct AccountLive {
     pub positions: Vec<LivePosition>,
     pub error: Option<String>,
     /// Where the numbers in this snapshot came from: "ws" (a private
-    /// account-WS frame) or "rest" (a REST poll). All 6 venues support
+    /// account-WS frame) or "rest" (a REST poll). All 5 venues support
     /// private account WS and fall back to REST when degraded.
     #[serde(default = "default_source_rest")]
     pub source: String,

@@ -169,7 +169,7 @@ export function useFocusSymbolScroll<T extends { symbol: string }>(
     appliedFocusRef.current = key;
     setExpandedSymbol(match.symbol);
     scrollToIndex(idx);
-    requestAnimationFrame(() => {
+    const rafId = requestAnimationFrame(() => {
       const container = containerRef?.current;
       const row = rowRefs.current.get(match.symbol);
       if (!container || !row) return;
@@ -181,6 +181,7 @@ export function useFocusSymbolScroll<T extends { symbol: string }>(
         Math.max(0, (container.clientHeight - rowRect.height) / 2);
       container.scrollTop = Math.max(0, targetTop);
     });
+    return () => cancelAnimationFrame(rafId);
   }, [focusSymbol, rows, scrollToIndex, setExpandedSymbol, predicate, containerRef]);
 
   return rowRefs;
