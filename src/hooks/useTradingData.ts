@@ -483,7 +483,7 @@ export function buildStrategyByLegMap(pairs: readonly StrategyPairView[]): Map<s
   return out;
 }
 
-export function useTradingData() {
+export function useTradingData(segment: "positions" | "open" | "records" | "fills" = "positions") {
   const live = useLiveStore((s) => s.live);
   const orderUpdateSeq = useLiveStore((s) => s.orderUpdateSeq);
   const accounts = useAccountStore((s) => s.accounts);
@@ -505,20 +505,29 @@ export function useTradingData() {
   const wsLatestByKeyRef = useRef<Map<string, OrderInfo>>(new Map());
   const wsSeenAtRef = useRef<Map<string, number>>(new Map());
 
+  const loadFullHistory = segment === "fills" || segment === "records";
+
   const lists = useInvoke(async () => {
     const startedAt = Date.now();
     pollStartedAtRef.current = startedAt;
     const ids = accounts
       .filter((a) => tradable.has(a.exchangeId))
       .map((a) => a.id);
+    const dayStart = new Date();
+    dayStart.setHours(0, 0, 0, 0);
+    const todaySinceTs = dayStart.getTime();
     const [{ open, failedAccountIds }, records, fills, strategyRecords] = await Promise.all([
       fetchOpenOrdersSafe(ids),
-      api.listOrderRecords(),
-      api.listOrderFills(),
-      api.listStrategyRecords(200).catch(() => null as StrategyRecord[] | null),
+      loadFullHistory
+        ? api.listOrderRecords()
+        : api.listOrderRecords({ sinceTs: todaySinceTs, limit: 200 }),
+      loadFullHistory
+        ? api.listOrderFills()
+        : api.listOrderFills({ sinceTs: todaySinceTs }),
+      api.listStrategyRecords(loadFullHistory ? 200 : 50).catch(() => null as StrategyRecord[] | null),
     ]);
     return { open, failedAccountIds, records, fills, strategyRecords, startedAt };
-  }, [accounts, tradableKey]);
+  }, [accounts, tradableKey, loadFullHistory]);
 
   const [openOrders, setOpenOrders] = useState<OrderInfo[]>([]);
   const [records, setRecords] = useState<OrderInfo[]>([]);

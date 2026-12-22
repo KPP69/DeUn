@@ -119,8 +119,10 @@ export const api = {
     invoke<OrderInfo>("cancel_order", { accountId, orderId, symbol }),
   listOpenOrders: (accountId: string) =>
     invoke<OrderInfo[]>("list_open_orders", { accountId }),
-  listOrderRecords: () => invoke<OrderInfo[]>("list_order_records"),
-  listOrderFills: () => invoke<TradeInfo[]>("list_order_fills"),
+  listOrderRecords: (opts?: { limit?: number; sinceTs?: number }) =>
+    invoke<OrderInfo[]>("list_order_records", opts ?? {}),
+  listOrderFills: (opts?: { limit?: number; sinceTs?: number }) =>
+    invoke<TradeInfo[]>("list_order_fills", opts ?? {}),
 
   // Strategies & AB-leg Pair Containers
   listStrategies: () => invoke<StrategyView[]>("list_strategies"),

@@ -1,3 +1,4 @@
+import { useFixedVirtualList } from "../../hooks/useFixedVirtualList";
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { Icon } from "../ui";
 import { fmtNum1 } from "../../lib/format";
@@ -176,6 +177,9 @@ function AutoPoolView({
   const topHit = useMemo(() => pool.entries.find((e) => e.isTopHit) ?? null, [pool.entries]);
   const highestReady = useMemo(() => pool.entries.find((e) => !e.isWarmup) ?? null, [pool.entries]);
 
+  const virtual = useFixedVirtualList(pool.entries.length, 40, { threshold: 40, overscan: 12 });
+  const scrollToIndex = virtual.scrollToIndex;
+
   useEffect(() => {
     if (!focusSymbol) {
       appliedFocusRef.current = null;
@@ -183,16 +187,18 @@ function AutoPoolView({
     }
     const key = focusSymbol.toUpperCase();
     if (appliedFocusRef.current === key) return;
-    const match = pool.entries.find(
+    const idx = pool.entries.findIndex(
       (e) => !e.isWarmup && e.symbol.toUpperCase() === key,
     );
-    if (!match) return;
+    if (idx < 0) return;
+    const match = pool.entries[idx];
     appliedFocusRef.current = key;
     setExpandedSymbol(match.symbol);
+    scrollToIndex(idx);
     requestAnimationFrame(() => {
       rowRefs.current.get(match.symbol)?.scrollIntoView?.({ block: "center" });
     });
-  }, [focusSymbol, pool.entries]);
+  }, [focusSymbol, pool.entries, scrollToIndex]);
 
   return (
     <div className="h-full flex flex-col min-h-0 gap-2.5">
@@ -258,7 +264,7 @@ function AutoPoolView({
       </div>
 
       <div className="flex-1 min-h-0 flex flex-col rounded-ds-md border border-ds-line bg-ds-panel overflow-hidden">
-        <div className="flex-1 min-h-0 overflow-auto">
+        <div ref={virtual.containerRef} onScroll={virtual.onScroll} className="flex-1 min-h-0 overflow-auto">
           <table className="w-full text-left border-collapse text-xs">
             <thead className="sticky top-0 z-ds-sticky bg-ds-panel-2">
               <tr className="text-ds-text-3 border-b border-ds-line">
@@ -282,7 +288,13 @@ function AutoPoolView({
                   </td>
                 </tr>
               ) : (
-                pool.entries.map((r) => {
+                <>
+                {virtual.window.offsetBefore > 0 && (
+                  <tr aria-hidden="true">
+                    <td colSpan={10} style={{ height: virtual.window.offsetBefore, padding: 0, border: 0 }} />
+                  </tr>
+                )}
+                {pool.entries.slice(virtual.window.start, virtual.window.end).map((r) => {
                   if (r.isWarmup) {
                     return (
                       <tr key={r.pairKey} className="border-t border-ds-line">
@@ -427,7 +439,13 @@ function AutoPoolView({
                       )}
                     </React.Fragment>
                   );
-                })
+                })}
+                {virtual.window.offsetAfter > 0 && (
+                  <tr aria-hidden="true">
+                    <td colSpan={10} style={{ height: virtual.window.offsetAfter, padding: 0, border: 0 }} />
+                  </tr>
+                )}
+                </>
               )}
             </tbody>
           </table>

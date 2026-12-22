@@ -1,3 +1,4 @@
+import { useFixedVirtualList } from "../../hooks/useFixedVirtualList";
 import { Fragment, useEffect, useState } from "react";
 import { Badge, Button, Icon, SegmentedControl, StatCard, UnstyledButton } from "../ui";
 import { fmtFixed, fmtSignedUsdEv } from "../../lib/format";
@@ -161,6 +162,7 @@ export function PairSignalPanel({
 
   const activeRows = arbiter.rows.filter((r) => r.tier !== "C");
   const blockedRows = arbiter.rows.filter((r) => r.tier === "C");
+  const blockedVirtual = useFixedVirtualList(blockedRows.length, 46, { threshold: 40, overscan: 12 });
   const tierACount = arbiter.rows.filter((r) => r.tier === "A").length;
   const totalMain = arbiter.rows.length;
   const topCandidate =
@@ -441,7 +443,7 @@ export function PairSignalPanel({
 
           {/* 10-Column Unified Arbiter Table */}
           <div className="rounded-ds-md border border-ds-line bg-ds-panel shadow-ds-card overflow-hidden">
-            <div className="overflow-x-auto">
+            <div ref={blockedVirtual.containerRef} onScroll={blockedVirtual.onScroll} className={blockedVirtual.active ? "overflow-auto max-h-[70vh]" : "overflow-x-auto"}>
               <table className="w-full min-w-[960px] table-fixed border-collapse text-left">
                 <colgroup>
                   <col className="w-[54px]" />
@@ -486,7 +488,17 @@ export function PairSignalPanel({
                           </td>
                         </tr>
                       )}
-                      {blockedRows.map(renderArbiterRow)}
+                      {blockedVirtual.window.offsetBefore > 0 && (
+                        <tr aria-hidden="true">
+                          <td colSpan={10} style={{ height: blockedVirtual.window.offsetBefore, padding: 0, border: 0 }} />
+                        </tr>
+                      )}
+                      {blockedRows.slice(blockedVirtual.window.start, blockedVirtual.window.end).map(renderArbiterRow)}
+                      {blockedVirtual.window.offsetAfter > 0 && (
+                        <tr aria-hidden="true">
+                          <td colSpan={10} style={{ height: blockedVirtual.window.offsetAfter, padding: 0, border: 0 }} />
+                        </tr>
+                      )}
                     </>
                   )}
                 </tbody>

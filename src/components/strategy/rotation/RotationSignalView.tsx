@@ -1,4 +1,5 @@
-import React, { useEffect, useRef, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
+import { useFixedVirtualList } from "../../../hooks/useFixedVirtualList";
 import { Badge, Icon } from "../../ui";
 import {
   fmtFixed,
@@ -119,6 +120,14 @@ export default function RotationSignalView({
     ? (report.rows.find((r) => r.symbol === report.bestSymbol) ?? null)
     : null;
 
+  const virtual = useFixedVirtualList(report.rows.length, 40, { threshold: 40, overscan: 12 });
+  const scrollToIndex = virtual.scrollToIndex;
+
+  const tradableRanks = useMemo(() => {
+    let rank = 0;
+    return report.rows.map((r) => (r.tradable ? ++rank : 0));
+  }, [report.rows]);
+
   useEffect(() => {
     if (!focusSymbol) {
       appliedFocusRef.current = null;
@@ -126,16 +135,16 @@ export default function RotationSignalView({
     }
     const key = focusSymbol.toUpperCase();
     if (appliedFocusRef.current === key) return;
-    const match = report.rows.find((r) => r.symbol.toUpperCase() === key);
-    if (!match) return;
+    const idx = report.rows.findIndex((r) => r.symbol.toUpperCase() === key);
+    if (idx < 0) return;
+    const match = report.rows[idx];
     appliedFocusRef.current = key;
     setExpandedSymbol(match.symbol);
+    scrollToIndex(idx);
     requestAnimationFrame(() => {
       rowRefs.current.get(match.symbol)?.scrollIntoView?.({ block: "center" });
     });
-  }, [focusSymbol, report.rows]);
-
-  let nextTradableRank = 0;
+  }, [focusSymbol, report.rows, scrollToIndex]);
 
   return (
     <div className="h-full flex flex-col min-h-0 gap-2.5">
@@ -197,7 +206,7 @@ export default function RotationSignalView({
 
       {/* Full Symbol Table */}
       <div className="flex-1 min-h-0 flex flex-col rounded-ds-md border border-ds-line bg-ds-panel overflow-hidden">
-        <div className="flex-1 min-h-0 overflow-auto">
+        <div ref={virtual.containerRef} onScroll={virtual.onScroll} className="flex-1 min-h-0 overflow-auto">
           <table className="w-full text-left border-collapse text-xs">
             <thead>
               <tr className="text-[11px] text-ds-text-3 bg-ds-bg-2/55 border-b border-ds-line">
@@ -221,11 +230,18 @@ export default function RotationSignalView({
                   </td>
                 </tr>
               ) : (
-                report.rows.map((row) => {
+                <>
+                {virtual.window.offsetBefore > 0 && (
+                  <tr aria-hidden="true">
+                    <td colSpan={10} style={{ height: virtual.window.offsetBefore, padding: 0, border: 0 }} />
+                  </tr>
+                )}
+                {report.rows.slice(virtual.window.start, virtual.window.end).map((row, sliceIdx) => {
+                  const idx = virtual.window.start + sliceIdx;
                   const expanded = expandedSymbol === row.symbol;
                   const unfeasible = isRowUnfeasible(row);
-                  if (row.tradable) nextTradableRank += 1;
-                  const rankLabel = row.tradable ? `#${nextTradableRank}` : "—";
+                  const rankNum = tradableRanks[idx];
+                  const rankLabel = rankNum > 0 ? `#${rankNum}` : "—";
                   const netAprDisplay = unfeasible
                     ? "—"
                     : fmtFixed(row.netAprPct, 1, "%", true);
@@ -400,7 +416,13 @@ export default function RotationSignalView({
                       )}
                     </React.Fragment>
                   );
-                })
+                })}
+                {virtual.window.offsetAfter > 0 && (
+                  <tr aria-hidden="true">
+                    <td colSpan={10} style={{ height: virtual.window.offsetAfter, padding: 0, border: 0 }} />
+                  </tr>
+                )}
+                </>
               )}
             </tbody>
           </table>

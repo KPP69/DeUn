@@ -18,8 +18,8 @@ import { useShellActions } from "../store/useShellActions";
 type Segment = "positions" | "open" | "records" | "fills";
 
 export default function TradingPage() {
-  const data = useTradingData();
   const [segment, setSegment] = useState<Segment>("positions");
+  const data = useTradingData(segment);
   const [closeTarget, setCloseTarget] = useState<CloseTarget | null>(null);
   const [protectTarget, setProtectTarget] = useState<PositionRow | null>(null);
   const [expandedKey, setExpandedKey] = useState<string | null>(null);
