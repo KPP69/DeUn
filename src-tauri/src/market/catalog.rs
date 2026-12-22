@@ -144,6 +144,9 @@ pub struct MarketCatalog {
     /// 2-level index `exchange_id -> symbol -> MarketInfo` for O(1) per-exchange
     /// checks and zero-allocation lookups without scanning the entire catalog.
     data: RwLock<HashMap<String, HashMap<String, MarketInfo>>>,
+    /// O(1) reverse index `exchange_id -> market_id -> symbol` kept in sync
+    /// whenever catalog instruments are loaded or replaced.
+    market_id_index: RwLock<HashMap<String, HashMap<u64, String>>>,
     /// Timestamps of on-demand REST BBO enrichments (`(exchange_id, symbol) -> Instant`)
     /// so `rank_common_symbols` expires stale enriched BBO after 60s.
     enriched_at: RwLock<HashMap<(String, String), Instant>>,
@@ -188,6 +191,7 @@ impl MarketCatalog {
             bus,
             db: None,
             data: RwLock::new(HashMap::new()),
+            market_id_index: RwLock::new(HashMap::new()),
             enriched_at: RwLock::new(HashMap::new()),
             last_errors: Mutex::new(HashMap::new()),
             error_at: Mutex::new(HashMap::new()),
@@ -219,9 +223,16 @@ impl MarketCatalog {
         };
         match db.load_instruments() {
             Ok(instruments) => {
-                let mut data = catalog.data.write().unwrap_or_else(|e| e.into_inner());
+                let mut data = crate::core::util::write_recover(&catalog.data);
+                let mut id_idx = crate::core::util::write_recover(&catalog.market_id_index);
                 for ins in &instruments {
                     let row = MarketInfo::assemble(ins, &Quote::default());
+                    if let Some(mid) = row.market_id {
+                        id_idx
+                            .entry(row.exchange_id.clone())
+                            .or_default()
+                            .insert(mid, row.symbol.clone());
+                    }
                     data.entry(row.exchange_id.clone())
                         .or_default()
                         .insert(row.symbol.clone(), row);
@@ -356,9 +367,11 @@ impl MarketCatalog {
             }
         }
         {
-            let mut data = self.data.write().unwrap_or_else(|e| e.into_inner());
+            let mut data = crate::core::util::write_recover(&self.data);
+            let mut id_idx = crate::core::util::write_recover(&self.market_id_index);
             let prev_bucket = data.remove(exchange_id).unwrap_or_default();
             let mut next_bucket = HashMap::with_capacity(rows.len());
+            let mut next_ids = HashMap::with_capacity(rows.len());
             let mut clear_enriched_syms: Vec<String> = Vec::new();
             for mut row in rows {
                 let has_fresh_bulk_bbo = row.bid_px.is_some_and(|p| p.is_finite() && p > 0.0)
@@ -397,11 +410,20 @@ impl MarketCatalog {
                         row.volume_24h_usd = prev.volume_24h_usd;
                     }
                 }
+                if let Some(mid) = row.market_id {
+                    next_ids.insert(mid, row.symbol.clone());
+                }
                 next_bucket.insert(row.symbol.clone(), row);
             }
             if !next_bucket.is_empty() {
                 data.insert(exchange_id.to_string(), next_bucket);
             }
+            if next_ids.is_empty() {
+                id_idx.remove(exchange_id);
+            } else {
+                id_idx.insert(exchange_id.to_string(), next_ids);
+            }
+            drop(id_idx);
             drop(data);
             if !removed.is_empty() || !clear_enriched_syms.is_empty() {
                 let mut ts_map = self.enriched_at.write().unwrap_or_else(|e| e.into_inner());
@@ -1134,13 +1156,11 @@ impl MarketCatalog {
     }
 
     /// Resolve a numeric `market_id` back to its canonical symbol for `exchange_id`
-    /// (used by Lighter account adapters to avoid redundant `/api/v1/orderBooks` calls).
+    /// in O(1) via `market_id_index` (used by Lighter account adapters to avoid
+    /// redundant `/api/v1/orderBooks` calls).
     pub fn symbol_for_market_id(&self, exchange_id: &str, market_id: u64) -> Option<String> {
-        let data = self.data.read().unwrap_or_else(|e| e.into_inner());
-        data.get(exchange_id)?
-            .values()
-            .find(|row| row.market_id == Some(market_id))
-            .map(|row| row.symbol.clone())
+        let idx = crate::core::util::read_recover(&self.market_id_index);
+        idx.get(exchange_id)?.get(&market_id).cloned()
     }
 
     /// Match active instruments available on both `exchange_a` and `exchange_b`
@@ -1176,28 +1196,38 @@ impl MarketCatalog {
         )
     }
 
-    pub fn rank_common_symbols_with_max_diff(
+    pub fn rank_common_symbols_arc(
         &self,
         exchange_a: &str,
         exchange_b: &str,
         _kind: &str,
         max_price_diff_bps: f64,
-    ) -> Vec<CommonSymbolRank> {
-        // P3: version-keyed O(1) cache (invalidated on every catalog/quote write).
+    ) -> Arc<Vec<CommonSymbolRank>> {
+        // Check version-keyed O(1) cache BEFORE acquiring `self.data.read()`.
         let cache_key = (
             exchange_a.to_string(),
             exchange_b.to_string(),
             max_price_diff_bps.to_bits(),
         );
-        let data = self.data.read().unwrap_or_else(|e| e.into_inner());
-        let ver = self.catalog_version();
+        let ver_pre = self.catalog_version();
         let now_rank = Instant::now();
         {
             let c = crate::core::util::lock_recover(&self.rank_cache);
             if let Some((cached_ver, earliest_exp, rows)) = c.get(&cache_key) {
                 let not_expired = earliest_exp.is_none_or(|exp| now_rank < exp);
+                if *cached_ver == ver_pre && not_expired {
+                    return Arc::clone(rows);
+                }
+            }
+        }
+        let data = crate::core::util::read_recover(&self.data);
+        let ver = self.catalog_version();
+        {
+            let c = crate::core::util::lock_recover(&self.rank_cache);
+            if let Some((cached_ver, earliest_exp, rows)) = c.get(&cache_key) {
+                let not_expired = earliest_exp.is_none_or(|exp| now_rank < exp);
                 if *cached_ver == ver && not_expired {
-                    return (**rows).clone();
+                    return Arc::clone(rows);
                 }
             }
         }
@@ -1343,8 +1373,19 @@ impl MarketCatalog {
                 *cached_ver == ver && exp.is_none_or(|e| now_rank < e)
             });
         }
-        rc.insert(cache_key, (ver, earliest_expiry.get(), Arc::new(out.clone())));
-        out
+        let arc_out = Arc::new(out);
+        rc.insert(cache_key, (ver, earliest_expiry.get(), Arc::clone(&arc_out)));
+        arc_out
+    }
+
+    pub fn rank_common_symbols_with_max_diff(
+        &self,
+        exchange_a: &str,
+        exchange_b: &str,
+        kind: &str,
+        max_price_diff_bps: f64,
+    ) -> Vec<CommonSymbolRank> {
+        (*self.rank_common_symbols_arc(exchange_a, exchange_b, kind, max_price_diff_bps)).clone()
     }
 }
 
@@ -2346,5 +2387,69 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn symbol_for_market_id_o1_index_tracks_store_updates() {
+        let catalog = MarketCatalog::new(EventBus::new(16));
+        assert_eq!(catalog.symbol_for_market_id("lighter", 7), None);
+
+        let r1 = MarketInfo {
+            exchange_id: "lighter".to_string(),
+            symbol: "BTC-USDC".to_string(),
+            base_symbol: "BTC".to_string(),
+            market_id: Some(7),
+            mark_px: Some(60_000.0),
+            bid_px: None,
+            ask_px: None,
+            mid_px: None,
+            index_px: None,
+            funding_rate_raw: None,
+            funding_1h: None,
+            funding_apr: None,
+            next_funding_rate: None,
+            next_funding_time: None,
+            funding_interval_hours: Some(1.0),
+            tick_size: Some(0.1),
+            step_size: Some(0.001),
+            min_notional: Some(10.0),
+            max_leverage: Some(20.0),
+            maintenance_margin_fraction: None,
+            settlement_currency: "USDC".to_string(),
+            open_interest_usd: None,
+            volume_24h_usd: Some(1_000_000.0),
+            change_24h: None,
+            updated_at: 1,
+            quote_at: Some(1),
+        };
+        let mut r2 = r1.clone();
+        r2.symbol = "ETH-USDC".to_string();
+        r2.base_symbol = "ETH".to_string();
+        r2.market_id = Some(42);
+        r2.mark_px = Some(3_000.0);
+
+        catalog.store("lighter", vec![r1.clone(), r2]);
+        assert_eq!(
+            catalog.symbol_for_market_id("lighter", 7).as_deref(),
+            Some("BTC-USDC")
+        );
+        assert_eq!(
+            catalog.symbol_for_market_id("lighter", 42).as_deref(),
+            Some("ETH-USDC")
+        );
+        assert_eq!(catalog.symbol_for_market_id("lighter", 99), None);
+
+        // Replacing the venue's catalog removes stale market_ids from the index.
+        catalog.store("lighter", vec![r1]);
+        assert_eq!(
+            catalog.symbol_for_market_id("lighter", 7).as_deref(),
+            Some("BTC-USDC")
+        );
+        assert_eq!(catalog.symbol_for_market_id("lighter", 42), None);
+
+        // rank_common_symbols_arc returns identical Arc allocation on cache hit.
+        let a1 = catalog.rank_common_symbols_arc("lighter", "lighter", "perp", 500.0);
+        let a2 = catalog.rank_common_symbols_arc("lighter", "lighter", "perp", 500.0);
+        assert!(Arc::ptr_eq(&a1, &a2));
     }
 }

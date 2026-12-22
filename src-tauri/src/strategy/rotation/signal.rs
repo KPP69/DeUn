@@ -271,13 +271,640 @@ pub fn analyze_rotation_signals(ctx: &RotationSignalCtx<'_>) -> RotationSignalRe
     })
 }
 
+#[derive(Default)]
+struct BookScratch {
+    asks_a: Vec<(f64, f64)>,
+    bids_a: Vec<(f64, f64)>,
+    asks_b: Vec<(f64, f64)>,
+    bids_b: Vec<(f64, f64)>,
+}
+
+#[derive(Clone, Copy)]
+struct EvalVenueMeta {
+    fee_a: (f64, f64),
+    fee_b: (f64, f64),
+    a_post_only: bool,
+    b_post_only: bool,
+}
+
+/// Evaluate a single `(base, inst_a, inst_b)` symbol pair without scanning the full catalog.
+pub fn evaluate_single_rotation_symbol(
+    ctx: &RotationSignalCtx<'_>,
+    base: &str,
+    inst_a: &MarketInfo,
+    inst_b: &MarketInfo,
+) -> Option<RotationSignalRow> {
+    let meta = EvalVenueMeta {
+        fee_a: ctx
+            .fees_a
+            .unwrap_or_else(|| default_fees_for_exchange(ctx.exchange_a)),
+        fee_b: ctx
+            .fees_b
+            .unwrap_or_else(|| default_fees_for_exchange(ctx.exchange_b)),
+        a_post_only: crate::venues::by_id(ctx.exchange_a)
+            .map(|v| v.capabilities().post_only_orders)
+            .unwrap_or(true),
+        b_post_only: crate::venues::by_id(ctx.exchange_b)
+            .map(|v| v.capabilities().post_only_orders)
+            .unwrap_or(true),
+    };
+    let mut scratch = BookScratch::default();
+    evaluate_rotation_symbol_inner(ctx, base.to_string(), inst_a, inst_b, meta, &mut scratch)
+}
+
+fn evaluate_rotation_symbol_inner(
+    ctx: &RotationSignalCtx<'_>,
+    base: String,
+    inst_a: &MarketInfo,
+    inst_b: &MarketInfo,
+    meta: EvalVenueMeta,
+    scratch: &mut BookScratch,
+) -> Option<RotationSignalRow> {
+    let ((taker_a, maker_a), (taker_b, maker_b)) = (meta.fee_a, meta.fee_b);
+    let (a_post_only, b_post_only) = (meta.a_post_only, meta.b_post_only);
+    let RotationSignalCtx {
+        bus,
+        streams,
+        exchange_a,
+        exchange_b,
+        params,
+        now_ms,
+        ..
+    } = *ctx;
+    // 60.0m (1h unit) is passed solely to extract direction, 1h rates, fee bps, and maker role;
+    // net APR, breakeven, and hold cadence are computed exclusively by `evaluate_survival_ev`.
+    const UNIT_HOUR_MINUTES: f64 = 60.0;
+
+    let leg_a_in = leg_funding_input(inst_a, taker_a, maker_a);
+    let leg_b_in = leg_funding_input(inst_b, taker_b, maker_b);
+
+    let Some(fev) = evaluate_funding_with_caps(
+        &leg_a_in,
+        &leg_b_in,
+        params.maker_leg_mode.into(),
+        UNIT_HOUR_MINUTES,
+        a_post_only,
+        b_post_only,
+    ) else {
+        return None;
+    };
+
+    let mark_a = inst_a.mark_px.or(inst_a.mid_px).unwrap_or(0.0);
+    let mark_b = inst_b.mark_px.or(inst_b.mid_px).unwrap_or(0.0);
+    let mark_px = if mark_a > 0.0 && mark_b > 0.0 {
+        (mark_a + mark_b) * 0.5
+    } else {
+        mark_a.max(mark_b)
+    };
+    if !mark_px.is_finite() || mark_px <= 0.0 {
+        return None;
+    }
+
+    let long_a = fev.direction == DirectionChoice::LongAShortB;
+    let spec_a = LegMarginSpec {
+        max_leverage: inst_a.max_leverage.unwrap_or(10.0),
+        maintenance_margin_fraction: inst_a.maintenance_margin_fraction,
+        is_long: long_a,
+    };
+    let spec_b = LegMarginSpec {
+        max_leverage: inst_b.max_leverage.unwrap_or(10.0),
+        maintenance_margin_fraction: inst_b.maintenance_margin_fraction,
+        is_long: !long_a,
+    };
+
+    let Some(prelim_corr) = compute_corridor_plan_with_config(
+        mark_px,
+        spec_a,
+        spec_b,
+        CorridorConfig::auto_for(params.min_corridor_pct, OPEN_FEE_SLIPPAGE_BUFFER),
+    ) else {
+        return None;
+    };
+
+    let raw_max_notional_usd = params.margin_per_leg_usd * prelim_corr.safe_leverage;
+    let raw_max_qty = raw_max_notional_usd / mark_px;
+    let step_a = inst_a.step_size.filter(|s| s.is_finite() && *s > 0.0);
+    let step_b = inst_b.step_size.filter(|s| s.is_finite() && *s > 0.0);
+    let q_max = align_qty_for_pair(raw_max_qty, step_a, step_b);
+
+    let min_notional = match (inst_a.min_notional, inst_b.min_notional) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    };
+
+    let book_a = bus
+        .get_book(exchange_a, &inst_a.symbol)
+        .filter(|b| book_is_fresh(b, streams, exchange_a, &inst_a.symbol, now_ms));
+    let book_b = bus
+        .get_book(exchange_b, &inst_b.symbol)
+        .filter(|b| book_is_fresh(b, streams, exchange_b, &inst_b.symbol, now_ms));
+    let has_fresh_book = book_a.is_some() && book_b.is_some();
+
+    let (long_is_maker, short_is_maker) = match fev.resolved_maker_role {
+        MakerFeeRole::None => (false, false),
+        MakerFeeRole::LegA => (long_a, !long_a),
+        MakerFeeRole::LegB => (!long_a, long_a),
+        MakerFeeRole::BothMaker => (true, true),
+        MakerFeeRole::AutoLowFee => {
+            if maker_a + taker_b <= taker_a + maker_b {
+                (long_a, !long_a)
+            } else {
+                (!long_a, long_a)
+            }
+        }
+    };
+
+    let gross_apr = dec_to_f64(fev.gross_apr_pct);
+    let gross_spread_1h_bps = dec_to_f64(fev.gross_spread_1h) * 10_000.0;
+    let next_spread_1h_bps = fev.next_spread_1h.map(|d| dec_to_f64(d) * 10_000.0);
+    let s_1h_conservative = match next_spread_1h_bps {
+        Some(ns) => gross_spread_1h_bps.min(ns),
+        None => gross_spread_1h_bps,
+    };
+    let rt_fee_bps = dec_to_f64(fev.round_trip_fee_bps);
+
+    // Logarithmic online funding decay hazard rate (h^-1) using the faster per-leg
+    // settlement interval, with conservative online floor when next preview is absent.
+    let interval_h = [inst_a.funding_interval_hours, inst_b.funding_interval_hours]
+        .into_iter()
+        .flatten()
+        .filter(|h| h.is_finite() && *h > 0.0)
+        .reduce(f64::min)
+        .unwrap_or(1.0);
+    let lambda_f =
+        estimate_funding_decay_lambda(gross_spread_1h_bps, next_spread_1h_bps, interval_h);
+
+    // Fixed leg-order mark basis `(mark_b - mark_a)/mid` for BasisMidlineRing & SQLite,
+    // kept strictly separate from directional executable BBO basis to prevent double-inversion.
+    let raw_mark_basis = if mark_a > 0.0 && mark_b > 0.0 {
+        basis_bps(mark_a, mark_b)
+    } else {
+        None
+    };
+    let dir_mark_basis = raw_mark_basis.map(|b| if long_a { b } else { -b });
+
+    let mut exec_basis = None;
+    let mut selected: Option<QtyCandidateEval> = None;
+    let mut insufficient_depth = false;
+
+    if let (Some(ba), Some(bb)) = (book_a.as_deref(), book_b.as_deref()) {
+        scratch.asks_a.clear();
+        scratch.asks_a.extend(ba.asks.iter().map(|l| (l.0, l.1)));
+        scratch.bids_a.clear();
+        scratch.bids_a.extend(ba.bids.iter().map(|l| (l.0, l.1)));
+        scratch.asks_b.clear();
+        scratch.asks_b.extend(bb.asks.iter().map(|l| (l.0, l.1)));
+        scratch.bids_b.clear();
+        scratch.bids_b.extend(bb.bids.iter().map(|l| (l.0, l.1)));
+        let (l_asks, l_bids, s_asks, s_bids) = if long_a {
+            (
+                scratch.asks_a.as_slice(),
+                scratch.bids_a.as_slice(),
+                scratch.asks_b.as_slice(),
+                scratch.bids_b.as_slice(),
+            )
+        } else {
+            (
+                scratch.asks_b.as_slice(),
+                scratch.bids_b.as_slice(),
+                scratch.asks_a.as_slice(),
+                scratch.bids_a.as_slice(),
+            )
+        };
+        exec_basis = executable_bbo_basis_bps(l_asks, s_bids);
+
+        if q_max.is_finite() && q_max > 0.0 {
+            let mut candidates: Vec<QtyCandidateEval> = Vec::with_capacity(L2_QTY_MULTIPLIERS.len());
+            let mut seen_qty = Vec::with_capacity(L2_QTY_MULTIPLIERS.len());
+
+            for &mult in &L2_QTY_MULTIPLIERS {
+                let q_cand = align_qty_for_pair(q_max * mult, step_a, step_b);
+                if !q_cand.is_finite() || q_cand <= 0.0 {
+                    continue;
+                }
+                if seen_qty.iter().any(|&prev: &f64| (prev - q_cand).abs() <= 1e-12) {
+                    continue;
+                }
+                seen_qty.push(q_cand);
+
+                let notional = q_cand * mark_px;
+                // For downsized candidates (mult < 1.0), skip if below min_notional so we
+                // never downsize into an un-placeable order.
+                if mult < 1.0 {
+                    if let Some(min_n) = min_notional {
+                        if notional < min_n {
+                            continue;
+                        }
+                    }
+                }
+
+                let Some((eff_depth, stress_4x)) = role_aware_depth_cost_bps(
+                    l_asks,
+                    l_bids,
+                    s_asks,
+                    s_bids,
+                    q_cand,
+                    long_is_maker,
+                    short_is_maker,
+                ) else {
+                    continue;
+                };
+
+                let dyn_buffer = dynamic_corridor_buffer_fraction(Some(stress_4x), rt_fee_bps);
+                let corr = if dyn_buffer > OPEN_FEE_SLIPPAGE_BUFFER {
+                    compute_corridor_plan_with_config(
+                        mark_px,
+                        spec_a,
+                        spec_b,
+                        CorridorConfig::auto_for(params.min_corridor_pct, dyn_buffer),
+                    )
+                    .unwrap_or(prelim_corr)
+                } else {
+                    prelim_corr
+                };
+                // Clamp candidate qty if dynamic corridor reduced safe_leverage on full-size.
+                let max_allowed_notional = params.margin_per_leg_usd * corr.safe_leverage;
+                let adj_qty = if notional > max_allowed_notional + 1e-6 {
+                    align_qty_for_pair(max_allowed_notional / mark_px, step_a, step_b)
+                } else {
+                    q_cand
+                };
+                if !adj_qty.is_finite() || adj_qty <= 0.0 {
+                    continue;
+                }
+                let (eff_depth, stress_4x) = if adj_qty + 1e-12 < q_cand {
+                    role_aware_depth_cost_bps(
+                        l_asks,
+                        l_bids,
+                        s_asks,
+                        s_bids,
+                        adj_qty,
+                        long_is_maker,
+                        short_is_maker,
+                    )
+                    .unwrap_or((eff_depth, stress_4x))
+                } else {
+                    (eff_depth, stress_4x)
+                };
+                let adj_notional = adj_qty * mark_px;
+                let c_eff = rt_fee_bps + eff_depth;
+                let c_stress = rt_fee_bps + stress_4x;
+                let corridor_bps = corr.corridor_pct * 100.0;
+                let corr_solvent = corr.meets_min_corridor && corridor_bps >= 2.0 * c_stress;
+
+                // Only penalize adverse (negative) executable basis + excess tail depth
+                // beyond `eff_depth` (avoiding double-counting `eff_depth` already in `c_eff`).
+                let adverse_basis = exec_basis
+                    .or(dir_mark_basis)
+                    .map(|b| (-b).max(0.0))
+                    .unwrap_or(0.0);
+                let tail_depth = (stress_4x - eff_depth).max(0.0);
+                let (sigma_basis, sigma_mark_1h_pct) =
+                    crate::strategy::funding::estimate_ev_risk_inputs(
+                        adverse_basis,
+                        tail_depth,
+                        stress_4x,
+                    );
+
+                let ev = evaluate_survival_ev(&SurvivalEvInput {
+                    s_1h_bps: s_1h_conservative,
+                    c_eff_bps: c_eff,
+                    lambda_f,
+                    sigma_basis_bps: sigma_basis,
+                    kappa_b: 1.0,
+                    close_corridor_pct: corr.close_trigger_fraction * 100.0,
+                    sigma_mark_1h_pct,
+                });
+
+                let meets_min_notional = min_notional.map(|m| adj_notional >= m).unwrap_or(true);
+                let feasible = ev.feasible
+                    && ev.expected_net_bps >= 0.0
+                    && corr_solvent
+                    && meets_min_notional
+                    && ev.net_apr_pct >= params.min_apr_pct;
+
+                let h_opt = ev.optimal_hold_hours.max(MIN_SURVIVAL_HOLD_HOURS);
+                let t_be = ev.breakeven_hours.unwrap_or(h_opt).max(0.0);
+                let p_be_fill = (1.0 - (t_be / ev.h_diff_hours.max(1e-6)).clamp(0.0, 0.95)).max(0.05);
+                let v_rate = (2.0 * adj_notional * p_be_fill) / h_opt;
+                let f_rate = (ev.expected_net_bps.max(0.0) / 10_000.0) * adj_notional / h_opt;
+
+                candidates.push(QtyCandidateEval {
+                    qty: adj_qty,
+                    notional_usd: adj_notional,
+                    eff_depth_bps: eff_depth,
+                    c_eff_bps: c_eff,
+                    c_stress_bps: c_stress,
+                    corr,
+                    corr_solvent,
+                    ev,
+                    feasible,
+                    v_rate,
+                    f_rate,
+                });
+            }
+
+            if candidates.is_empty() {
+                insufficient_depth = true;
+            } else {
+                let feasible_cands: Vec<&QtyCandidateEval> =
+                    candidates.iter().filter(|c| c.feasible).collect();
+                if !feasible_cands.is_empty() {
+                    let max_v = feasible_cands
+                        .iter()
+                        .map(|c| c.v_rate)
+                        .fold(0.0_f64, f64::max);
+                    let max_f = feasible_cands
+                        .iter()
+                        .map(|c| c.f_rate)
+                        .fold(0.0_f64, f64::max);
+                    let best = feasible_cands
+                        .into_iter()
+                        .max_by(|a, b| {
+                            let score = |c: &QtyCandidateEval| {
+                                let vn = if max_v > 0.0 { c.v_rate / max_v } else { 0.0 };
+                                let fn_ = if max_f > 0.0 { c.f_rate / max_f } else { 0.0 };
+                                OMEGA_WEIGHT_VOLUME * vn + OMEGA_WEIGHT_FUNDING * fn_
+                            };
+                            score(a)
+                                .total_cmp(&score(b))
+                                .then_with(|| a.qty.total_cmp(&b.qty))
+                        })
+                        .cloned();
+                    selected = best;
+                } else {
+                    // No feasible breakpoint: prefer the largest corridor-solvent sizing so
+                    // liquid symbols (e.g. $13M+ daily volume) report their true full target
+                    // notional instead of shrinking to a misleading 15% ratio just because EV < 0.
+                    // Only fall back to least-lossy bps when no candidate is corridor-solvent.
+                    let best_solvent = candidates
+                        .iter()
+                        .filter(|c| c.corr_solvent)
+                        .max_by(|a, b| {
+                            a.qty
+                                .total_cmp(&b.qty)
+                                .then_with(|| a.ev.expected_net_bps.total_cmp(&b.ev.expected_net_bps))
+                        })
+                        .cloned();
+                    selected = best_solvent.or_else(|| {
+                        candidates.into_iter().max_by(|a, b| {
+                            a.ev.expected_net_bps
+                                .total_cmp(&b.ev.expected_net_bps)
+                                .then_with(|| a.qty.total_cmp(&b.qty))
+                        })
+                    });
+                }
+            }
+        }
+    } else if q_max.is_finite() && q_max > 0.0 {
+        // Single-sided fresh book check for diagnostic clarity.
+        if let Some(ba) = book_a.as_deref() {
+            scratch.asks_a.clear();
+            scratch.asks_a.extend(ba.asks.iter().map(|l| (l.0, l.1)));
+            scratch.bids_a.clear();
+            scratch.bids_a.extend(ba.bids.iter().map(|l| (l.0, l.1)));
+            insufficient_depth = strict_vwap_for_qty(&scratch.asks_a, q_max).is_none()
+                || strict_vwap_for_qty(&scratch.bids_a, q_max).is_none();
+        } else if let Some(bb) = book_b.as_deref() {
+            scratch.asks_b.clear();
+            scratch.asks_b.extend(bb.asks.iter().map(|l| (l.0, l.1)));
+            scratch.bids_b.clear();
+            scratch.bids_b.extend(bb.bids.iter().map(|l| (l.0, l.1)));
+            insufficient_depth = strict_vwap_for_qty(&scratch.asks_b, q_max).is_none()
+                || strict_vwap_for_qty(&scratch.bids_b, q_max).is_none();
+        }
+    }
+
+    let cur_basis = exec_basis.or(dir_mark_basis);
+
+    let (
+        corr,
+        target_qty,
+        target_notional_usd,
+        depth_cost,
+        c_eff_bps,
+        c_stress_bps,
+        corr_solvent,
+        ev,
+    ) = if let Some(sel) = selected {
+        (
+            sel.corr,
+            sel.qty,
+            sel.notional_usd,
+            Some(sel.eff_depth_bps),
+            sel.c_eff_bps,
+            sel.c_stress_bps,
+            sel.corr_solvent,
+            sel.ev,
+        )
+    } else {
+        let fallback_ev = evaluate_survival_ev(&SurvivalEvInput {
+            s_1h_bps: s_1h_conservative,
+            c_eff_bps: rt_fee_bps,
+            lambda_f,
+            sigma_basis_bps: cur_basis.map(|b| (-b).max(0.0)).unwrap_or(2.0).clamp(1.0, 150.0),
+            kappa_b: 1.0,
+            close_corridor_pct: prelim_corr.close_trigger_fraction * 100.0,
+            sigma_mark_1h_pct: 0.60,
+        });
+        let corr_bps = prelim_corr.corridor_pct * 100.0;
+        (
+            prelim_corr,
+            q_max,
+            q_max * mark_px,
+            None,
+            rt_fee_bps,
+            rt_fee_bps,
+            prelim_corr.meets_min_corridor && corr_bps >= 2.0 * rt_fee_bps,
+            fallback_ev,
+        )
+    };
+
+    let optimal_qty_ratio = if q_max > 0.0 && target_qty.is_finite() {
+        (target_qty / q_max).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let solvency_depth_cap_bps = (0.5 * corr.corridor_pct * 100.0 - rt_fee_bps).max(0.0);
+
+    // Split settlement clocks: separate legs where we RECEIVE funding vs PAY funding.
+    let rate_a_1h_bps = dec_to_f64(fev.rate_a_1h) * 10_000.0;
+    let rate_b_1h_bps = dec_to_f64(fev.rate_b_1h) * 10_000.0;
+    let a_receives = if long_a {
+        rate_a_1h_bps < 0.0
+    } else {
+        rate_a_1h_bps > 0.0
+    };
+    let b_receives = if long_a {
+        rate_b_1h_bps > 0.0
+    } else {
+        rate_b_1h_bps < 0.0
+    };
+    let nft_a = inst_a.next_funding_time.filter(|&t| t > now_ms);
+    let nft_b = inst_b.next_funding_time.filter(|&t| t > now_ms);
+    let recv_next_funding_ms = [
+        if a_receives { nft_a } else { None },
+        if b_receives { nft_b } else { None },
+    ]
+    .into_iter()
+    .flatten()
+    .min();
+    let pay_next_funding_ms = [
+        if !a_receives { nft_a } else { None },
+        if !b_receives { nft_b } else { None },
+    ]
+    .into_iter()
+    .flatten()
+    .min();
+    let next_funding_time_ms =
+        recv_next_funding_ms.or_else(|| [nft_a, nft_b].into_iter().flatten().min());
+
+    let mut block_reasons = Vec::new();
+    if !has_fresh_book {
+        block_reasons.push("实时盘口缺失或过期".to_string());
+    }
+    if gross_apr <= 0.0 {
+        block_reasons.push("毛年化 ≤ 0%，无正向费率差".to_string());
+    }
+    if !target_qty.is_finite() || target_qty <= 0.0 {
+        block_reasons.push("跨所步长 LCM 对齐后目标数量为 0，单腿保证金不足一手".to_string());
+    } else if let Some(min_n) = min_notional {
+        if target_notional_usd < min_n {
+            block_reasons.push(format!(
+                "名义价值 {:.0} USD < 最小下单 {:.0} USD",
+                target_notional_usd, min_n
+            ));
+        }
+    }
+    if insufficient_depth {
+        block_reasons.push(format!("实时盘口深度不足以覆盖目标数量 {:.6}", target_qty));
+    }
+    if !corr.meets_min_corridor {
+        block_reasons.push(format!(
+            "安全走廊 {:.2}% < 下限 {:.2}%",
+            corr.corridor_pct, params.min_corridor_pct
+        ));
+    } else if has_fresh_book && !corr_solvent {
+        block_reasons.push(format!(
+            "极端滑点 {:.1} bps 超走廊偿付上限 {:.1} bps",
+            c_stress_bps,
+            0.5 * corr.corridor_pct * 100.0
+        ));
+    }
+    if has_fresh_book && (!ev.feasible || ev.expected_net_bps < 0.0) {
+        if let Some(t_be) = ev.breakeven_hours.filter(|&t| t > ev.h_diff_hours) {
+            block_reasons.push(format!(
+                "回本 {:.1}h > 生存期 {:.1}h (EV {:.1} bps)",
+                t_be, ev.h_diff_hours, ev.expected_net_bps
+            ));
+        } else {
+            block_reasons.push(format!(
+                "扣基差波动风险后预期净值 {:.1} bps < 0",
+                ev.expected_net_bps
+            ));
+        }
+    }
+    if ev.net_apr_pct < params.min_apr_pct {
+        block_reasons.push(format!(
+            "净年化 {:.1}% < 门槛 {:.1}%",
+            ev.net_apr_pct, params.min_apr_pct
+        ));
+    }
+    if let Some(b) = cur_basis {
+        if b.abs() > MAX_OPEN_BASIS_BPS {
+            block_reasons.push(format!("当前基差 {:.1} bps 超过 300 bps 上限", b));
+        }
+    }
+
+    let tradable = block_reasons.is_empty();
+    let c_pos = c_eff_bps.max(0.0);
+    let elastic_tp_bps = c_eff_bps + (0.80 + 0.14 * c_pos);
+    let auto_hold_max = (ev.optimal_hold_hours * 60.0).clamp(12.0, 1440.0);
+    let auto_hold_min = (ev.breakeven_hours.unwrap_or(ev.optimal_hold_hours) * 60.0)
+        .clamp(2.0, 720.0)
+        .min(auto_hold_max);
+    let auto_maker_timeout_sec = crate::strategy::funding::compute_maker_timeout_sec(
+        fev.resolved_maker_role,
+        (taker_a, maker_a),
+        (taker_b, maker_b),
+    );
+
+    let maker_leg_label = match fev.resolved_maker_role {
+        MakerFeeRole::LegA => "A 腿 Maker".to_string(),
+        MakerFeeRole::LegB => "B 腿 Maker".to_string(),
+        MakerFeeRole::BothMaker => "双腿 Maker".to_string(),
+        MakerFeeRole::None => "双腿吃单".to_string(),
+        MakerFeeRole::AutoLowFee => "自动低费腿".to_string(),
+    };
+
+    let vol = match (inst_a.volume_24h_usd, inst_b.volume_24h_usd) {
+        (Some(va), Some(vb)) => Some(va.min(vb)),
+        (Some(v), None) | (None, Some(v)) => Some(v),
+        (None, None) => None,
+    };
+
+    Some(RotationSignalRow {
+        symbol: base,
+        leg_a_symbol: inst_a.symbol.clone(),
+        leg_b_symbol: inst_b.symbol.clone(),
+        direction: match fev.direction {
+            DirectionChoice::LongAShortB => "longAShortB".into(),
+            DirectionChoice::ShortALongB => "shortALongB".into(),
+        },
+        direction_label: fev.direction.label_cn().into(),
+        tradable,
+        block_reasons,
+        rank_score: 0.0,
+        rate_a_1h_bps,
+        rate_b_1h_bps,
+        gross_spread_1h_bps,
+        gross_apr_pct: gross_apr,
+        net_apr_pct: ev.net_apr_pct,
+        next_apr_pct: fev.next_apr_pct.map(dec_to_f64),
+        next_funding_time_ms,
+        round_trip_fee_bps: rt_fee_bps,
+        breakeven_hours: ev.breakeven_hours,
+        floor_rate_warning: fev.floor_rate_warning,
+        mark_px,
+        safe_leverage: corr.safe_leverage,
+        corridor_pct: corr.corridor_pct,
+        close_corridor_pct: corr.close_trigger_fraction * 100.0,
+        upper_liq_px: corr.upper_liq_px,
+        lower_liq_px: corr.lower_liq_px,
+        target_notional_usd,
+        target_qty,
+        basis_bps: cur_basis,
+        raw_basis_bps: raw_mark_basis,
+        depth_cost_bps: depth_cost,
+        volume_24h_usd: vol,
+        maker_leg_label,
+        recv_next_funding_ms,
+        pay_next_funding_ms,
+        elastic_tp_bps,
+        auto_hold_min,
+        auto_hold_max,
+        auto_maker_timeout_sec,
+        volume_score: 0.0,
+        funding_score: 0.0,
+        auto_depth_cap_bps: solvency_depth_cap_bps,
+        expected_net_usd: (ev.expected_net_bps / 10_000.0) * target_notional_usd.max(0.0),
+        effective_cost_bps: c_eff_bps,
+        stress_cost_bps: c_stress_bps,
+        optimal_qty_ratio,
+        optimal_hold_hours: ev.optimal_hold_hours,
+        diffusion_horizon_hours: ev.h_diff_hours,
+        expected_net_bps: ev.expected_net_bps,
+        has_fresh_book,
+    })
+}
+
 /// Scan all common symbols with optional two-tier stream freshness (`streams`) and
 /// optional `pin_symbol` so `rows.truncate(pool_limit)` never drops a currently held symbol.
 pub fn analyze_rotation_signals_with_pin(ctx: &RotationSignalCtx<'_>) -> RotationSignalReport {
     let RotationSignalCtx {
         catalog,
-        bus,
-        streams,
         exchange_a,
         exchange_b,
         params,
@@ -285,12 +912,13 @@ pub fn analyze_rotation_signals_with_pin(ctx: &RotationSignalCtx<'_>) -> Rotatio
         fees_b,
         now_ms,
         pin_symbol,
+        ..
     } = *ctx;
     let map_a = catalog.dedup_exchange_by_highest_volume(exchange_a);
     let map_b = catalog.dedup_exchange_by_highest_volume(exchange_b);
 
-    let (taker_a, maker_a) = fees_a.unwrap_or_else(|| default_fees_for_exchange(exchange_a));
-    let (taker_b, maker_b) = fees_b.unwrap_or_else(|| default_fees_for_exchange(exchange_b));
+    let fee_a = fees_a.unwrap_or_else(|| default_fees_for_exchange(exchange_a));
+    let fee_b = fees_b.unwrap_or_else(|| default_fees_for_exchange(exchange_b));
     let a_post_only = crate::venues::by_id(exchange_a)
         .map(|v| v.capabilities().post_only_orders)
         .unwrap_or(true);
@@ -300,560 +928,23 @@ pub fn analyze_rotation_signals_with_pin(ctx: &RotationSignalCtx<'_>) -> Rotatio
 
     let mut rows = Vec::new();
     let pool_limit = params.effective_auto_pool_size();
-    // 60.0m (1h unit) is passed solely to extract direction, 1h rates, fee bps, and maker role;
-    // net APR, breakeven, and hold cadence are computed exclusively by `evaluate_survival_ev`.
-    const UNIT_HOUR_MINUTES: f64 = 60.0;
+    let mut scratch = BookScratch::default();
 
     for (base, inst_a) in map_a {
         let Some(inst_b) = map_b.get(&base) else {
             continue;
         };
-
-        let leg_a_in = leg_funding_input(&inst_a, taker_a, maker_a);
-        let leg_b_in = leg_funding_input(inst_b, taker_b, maker_b);
-
-        let Some(fev) = evaluate_funding_with_caps(
-            &leg_a_in,
-            &leg_b_in,
-            params.maker_leg_mode.into(),
-            UNIT_HOUR_MINUTES,
-            a_post_only,
-            b_post_only,
-        ) else {
-            continue;
-        };
-
-        let mark_a = inst_a.mark_px.or(inst_a.mid_px).unwrap_or(0.0);
-        let mark_b = inst_b.mark_px.or(inst_b.mid_px).unwrap_or(0.0);
-        let mark_px = if mark_a > 0.0 && mark_b > 0.0 {
-            (mark_a + mark_b) * 0.5
-        } else {
-            mark_a.max(mark_b)
-        };
-        if !mark_px.is_finite() || mark_px <= 0.0 {
-            continue;
+        let meta = EvalVenueMeta { fee_a, fee_b, a_post_only, b_post_only };
+        if let Some(row) = evaluate_rotation_symbol_inner(
+            ctx,
+            base,
+            &inst_a,
+            inst_b,
+            meta,
+            &mut scratch,
+        ) {
+            rows.push(row);
         }
-
-        let long_a = fev.direction == DirectionChoice::LongAShortB;
-        let spec_a = LegMarginSpec {
-            max_leverage: inst_a.max_leverage.unwrap_or(10.0),
-            maintenance_margin_fraction: inst_a.maintenance_margin_fraction,
-            is_long: long_a,
-        };
-        let spec_b = LegMarginSpec {
-            max_leverage: inst_b.max_leverage.unwrap_or(10.0),
-            maintenance_margin_fraction: inst_b.maintenance_margin_fraction,
-            is_long: !long_a,
-        };
-
-        let Some(prelim_corr) = compute_corridor_plan_with_config(
-            mark_px,
-            spec_a,
-            spec_b,
-            CorridorConfig::auto_for(params.min_corridor_pct, OPEN_FEE_SLIPPAGE_BUFFER),
-        ) else {
-            continue;
-        };
-
-        let raw_max_notional_usd = params.margin_per_leg_usd * prelim_corr.safe_leverage;
-        let raw_max_qty = raw_max_notional_usd / mark_px;
-        let step_a = inst_a.step_size.filter(|s| s.is_finite() && *s > 0.0);
-        let step_b = inst_b.step_size.filter(|s| s.is_finite() && *s > 0.0);
-        let q_max = align_qty_for_pair(raw_max_qty, step_a, step_b);
-
-        let min_notional = match (inst_a.min_notional, inst_b.min_notional) {
-            (Some(a), Some(b)) => Some(a.max(b)),
-            (Some(a), None) => Some(a),
-            (None, Some(b)) => Some(b),
-            (None, None) => None,
-        };
-
-        let book_a = bus
-            .get_book(exchange_a, &inst_a.symbol)
-            .filter(|b| book_is_fresh(b, streams, exchange_a, &inst_a.symbol, now_ms));
-        let book_b = bus
-            .get_book(exchange_b, &inst_b.symbol)
-            .filter(|b| book_is_fresh(b, streams, exchange_b, &inst_b.symbol, now_ms));
-        let has_fresh_book = book_a.is_some() && book_b.is_some();
-
-        let (long_is_maker, short_is_maker) = match fev.resolved_maker_role {
-            MakerFeeRole::None => (false, false),
-            MakerFeeRole::LegA => (long_a, !long_a),
-            MakerFeeRole::LegB => (!long_a, long_a),
-            MakerFeeRole::BothMaker => (true, true),
-            MakerFeeRole::AutoLowFee => {
-                if maker_a + taker_b <= taker_a + maker_b {
-                    (long_a, !long_a)
-                } else {
-                    (!long_a, long_a)
-                }
-            }
-        };
-
-        let gross_apr = dec_to_f64(fev.gross_apr_pct);
-        let gross_spread_1h_bps = dec_to_f64(fev.gross_spread_1h) * 10_000.0;
-        let next_spread_1h_bps = fev.next_spread_1h.map(|d| dec_to_f64(d) * 10_000.0);
-        let s_1h_conservative = match next_spread_1h_bps {
-            Some(ns) => gross_spread_1h_bps.min(ns),
-            None => gross_spread_1h_bps,
-        };
-        let rt_fee_bps = dec_to_f64(fev.round_trip_fee_bps);
-
-        // Logarithmic online funding decay hazard rate (h^-1) using the faster per-leg
-        // settlement interval, with conservative online floor when next preview is absent.
-        let interval_h = [inst_a.funding_interval_hours, inst_b.funding_interval_hours]
-            .into_iter()
-            .flatten()
-            .filter(|h| h.is_finite() && *h > 0.0)
-            .reduce(f64::min)
-            .unwrap_or(1.0);
-        let lambda_f =
-            estimate_funding_decay_lambda(gross_spread_1h_bps, next_spread_1h_bps, interval_h);
-
-        // Fixed leg-order mark basis `(mark_b - mark_a)/mid` for BasisMidlineRing & SQLite,
-        // kept strictly separate from directional executable BBO basis to prevent double-inversion.
-        let raw_mark_basis = if mark_a > 0.0 && mark_b > 0.0 {
-            basis_bps(mark_a, mark_b)
-        } else {
-            None
-        };
-        let dir_mark_basis = raw_mark_basis.map(|b| if long_a { b } else { -b });
-
-        let mut exec_basis = None;
-        let mut selected: Option<QtyCandidateEval> = None;
-        let mut insufficient_depth = false;
-
-        if let (Some(ba), Some(bb)) = (book_a.as_deref(), book_b.as_deref()) {
-            let asks_a: Vec<(f64, f64)> = ba.asks.iter().map(|l| (l.0, l.1)).collect();
-            let bids_a: Vec<(f64, f64)> = ba.bids.iter().map(|l| (l.0, l.1)).collect();
-            let asks_b: Vec<(f64, f64)> = bb.asks.iter().map(|l| (l.0, l.1)).collect();
-            let bids_b: Vec<(f64, f64)> = bb.bids.iter().map(|l| (l.0, l.1)).collect();
-            let (l_asks, l_bids, s_asks, s_bids) = if long_a {
-                (&asks_a, &bids_a, &asks_b, &bids_b)
-            } else {
-                (&asks_b, &bids_b, &asks_a, &bids_a)
-            };
-            exec_basis = executable_bbo_basis_bps(l_asks, s_bids);
-
-            if q_max.is_finite() && q_max > 0.0 {
-                let mut candidates: Vec<QtyCandidateEval> = Vec::with_capacity(L2_QTY_MULTIPLIERS.len());
-                let mut seen_qty = Vec::with_capacity(L2_QTY_MULTIPLIERS.len());
-
-                for &mult in &L2_QTY_MULTIPLIERS {
-                    let q_cand = align_qty_for_pair(q_max * mult, step_a, step_b);
-                    if !q_cand.is_finite() || q_cand <= 0.0 {
-                        continue;
-                    }
-                    if seen_qty.iter().any(|&prev: &f64| (prev - q_cand).abs() <= 1e-12) {
-                        continue;
-                    }
-                    seen_qty.push(q_cand);
-
-                    let notional = q_cand * mark_px;
-                    // For downsized candidates (mult < 1.0), skip if below min_notional so we
-                    // never downsize into an un-placeable order.
-                    if mult < 1.0 {
-                        if let Some(min_n) = min_notional {
-                            if notional < min_n {
-                                continue;
-                            }
-                        }
-                    }
-
-                    let Some((eff_depth, stress_4x)) = role_aware_depth_cost_bps(
-                        l_asks,
-                        l_bids,
-                        s_asks,
-                        s_bids,
-                        q_cand,
-                        long_is_maker,
-                        short_is_maker,
-                    ) else {
-                        continue;
-                    };
-
-                    let dyn_buffer = dynamic_corridor_buffer_fraction(Some(stress_4x), rt_fee_bps);
-                    let corr = if dyn_buffer > OPEN_FEE_SLIPPAGE_BUFFER {
-                        compute_corridor_plan_with_config(
-                            mark_px,
-                            spec_a,
-                            spec_b,
-                            CorridorConfig::auto_for(params.min_corridor_pct, dyn_buffer),
-                        )
-                        .unwrap_or(prelim_corr)
-                    } else {
-                        prelim_corr
-                    };
-                    // Clamp candidate qty if dynamic corridor reduced safe_leverage on full-size.
-                    let max_allowed_notional = params.margin_per_leg_usd * corr.safe_leverage;
-                    let adj_qty = if notional > max_allowed_notional + 1e-6 {
-                        align_qty_for_pair(max_allowed_notional / mark_px, step_a, step_b)
-                    } else {
-                        q_cand
-                    };
-                    if !adj_qty.is_finite() || adj_qty <= 0.0 {
-                        continue;
-                    }
-                    let (eff_depth, stress_4x) = if adj_qty + 1e-12 < q_cand {
-                        role_aware_depth_cost_bps(
-                            l_asks,
-                            l_bids,
-                            s_asks,
-                            s_bids,
-                            adj_qty,
-                            long_is_maker,
-                            short_is_maker,
-                        )
-                        .unwrap_or((eff_depth, stress_4x))
-                    } else {
-                        (eff_depth, stress_4x)
-                    };
-                    let adj_notional = adj_qty * mark_px;
-                    let c_eff = rt_fee_bps + eff_depth;
-                    let c_stress = rt_fee_bps + stress_4x;
-                    let corridor_bps = corr.corridor_pct * 100.0;
-                    let corr_solvent = corr.meets_min_corridor && corridor_bps >= 2.0 * c_stress;
-
-                    // Only penalize adverse (negative) executable basis + excess tail depth
-                    // beyond `eff_depth` (avoiding double-counting `eff_depth` already in `c_eff`).
-                    let adverse_basis = exec_basis
-                        .or(dir_mark_basis)
-                        .map(|b| (-b).max(0.0))
-                        .unwrap_or(0.0);
-                    let tail_depth = (stress_4x - eff_depth).max(0.0);
-                    let (sigma_basis, sigma_mark_1h_pct) =
-                        crate::strategy::funding::estimate_ev_risk_inputs(
-                            adverse_basis,
-                            tail_depth,
-                            stress_4x,
-                        );
-
-                    let ev = evaluate_survival_ev(&SurvivalEvInput {
-                        s_1h_bps: s_1h_conservative,
-                        c_eff_bps: c_eff,
-                        lambda_f,
-                        sigma_basis_bps: sigma_basis,
-                        kappa_b: 1.0,
-                        close_corridor_pct: corr.close_trigger_fraction * 100.0,
-                        sigma_mark_1h_pct,
-                    });
-
-                    let meets_min_notional = min_notional.map(|m| adj_notional >= m).unwrap_or(true);
-                    let feasible = ev.feasible
-                        && ev.expected_net_bps >= 0.0
-                        && corr_solvent
-                        && meets_min_notional
-                        && ev.net_apr_pct >= params.min_apr_pct;
-
-                    let h_opt = ev.optimal_hold_hours.max(MIN_SURVIVAL_HOLD_HOURS);
-                    let t_be = ev.breakeven_hours.unwrap_or(h_opt).max(0.0);
-                    let p_be_fill = (1.0 - (t_be / ev.h_diff_hours.max(1e-6)).clamp(0.0, 0.95)).max(0.05);
-                    let v_rate = (2.0 * adj_notional * p_be_fill) / h_opt;
-                    let f_rate = (ev.expected_net_bps.max(0.0) / 10_000.0) * adj_notional / h_opt;
-
-                    candidates.push(QtyCandidateEval {
-                        qty: adj_qty,
-                        notional_usd: adj_notional,
-                        eff_depth_bps: eff_depth,
-                        c_eff_bps: c_eff,
-                        c_stress_bps: c_stress,
-                        corr,
-                        corr_solvent,
-                        ev,
-                        feasible,
-                        v_rate,
-                        f_rate,
-                    });
-                }
-
-                if candidates.is_empty() {
-                    insufficient_depth = true;
-                } else {
-                    let feasible_cands: Vec<&QtyCandidateEval> =
-                        candidates.iter().filter(|c| c.feasible).collect();
-                    if !feasible_cands.is_empty() {
-                        let max_v = feasible_cands
-                            .iter()
-                            .map(|c| c.v_rate)
-                            .fold(0.0_f64, f64::max);
-                        let max_f = feasible_cands
-                            .iter()
-                            .map(|c| c.f_rate)
-                            .fold(0.0_f64, f64::max);
-                        let best = feasible_cands
-                            .into_iter()
-                            .max_by(|a, b| {
-                                let score = |c: &QtyCandidateEval| {
-                                    let vn = if max_v > 0.0 { c.v_rate / max_v } else { 0.0 };
-                                    let fn_ = if max_f > 0.0 { c.f_rate / max_f } else { 0.0 };
-                                    OMEGA_WEIGHT_VOLUME * vn + OMEGA_WEIGHT_FUNDING * fn_
-                                };
-                                score(a)
-                                    .total_cmp(&score(b))
-                                    .then_with(|| a.qty.total_cmp(&b.qty))
-                            })
-                            .cloned();
-                        selected = best;
-                    } else {
-                        // No feasible breakpoint: prefer the largest corridor-solvent sizing so
-                        // liquid symbols (e.g. $13M+ daily volume) report their true full target
-                        // notional instead of shrinking to a misleading 15% ratio just because EV < 0.
-                        // Only fall back to least-lossy bps when no candidate is corridor-solvent.
-                        let best_solvent = candidates
-                            .iter()
-                            .filter(|c| c.corr_solvent)
-                            .max_by(|a, b| {
-                                a.qty
-                                    .total_cmp(&b.qty)
-                                    .then_with(|| a.ev.expected_net_bps.total_cmp(&b.ev.expected_net_bps))
-                            })
-                            .cloned();
-                        selected = best_solvent.or_else(|| {
-                            candidates.into_iter().max_by(|a, b| {
-                                a.ev.expected_net_bps
-                                    .total_cmp(&b.ev.expected_net_bps)
-                                    .then_with(|| a.qty.total_cmp(&b.qty))
-                            })
-                        });
-                    }
-                }
-            }
-        } else if q_max.is_finite() && q_max > 0.0 {
-            // Single-sided fresh book check for diagnostic clarity.
-            if let Some(ba) = book_a.as_deref() {
-                let asks: Vec<(f64, f64)> = ba.asks.iter().map(|l| (l.0, l.1)).collect();
-                let bids: Vec<(f64, f64)> = ba.bids.iter().map(|l| (l.0, l.1)).collect();
-                insufficient_depth = strict_vwap_for_qty(&asks, q_max).is_none()
-                    || strict_vwap_for_qty(&bids, q_max).is_none();
-            } else if let Some(bb) = book_b.as_deref() {
-                let asks: Vec<(f64, f64)> = bb.asks.iter().map(|l| (l.0, l.1)).collect();
-                let bids: Vec<(f64, f64)> = bb.bids.iter().map(|l| (l.0, l.1)).collect();
-                insufficient_depth = strict_vwap_for_qty(&asks, q_max).is_none()
-                    || strict_vwap_for_qty(&bids, q_max).is_none();
-            }
-        }
-
-        let cur_basis = exec_basis.or(dir_mark_basis);
-
-        let (
-            corr,
-            target_qty,
-            target_notional_usd,
-            depth_cost,
-            c_eff_bps,
-            c_stress_bps,
-            corr_solvent,
-            ev,
-        ) = if let Some(sel) = selected {
-            (
-                sel.corr,
-                sel.qty,
-                sel.notional_usd,
-                Some(sel.eff_depth_bps),
-                sel.c_eff_bps,
-                sel.c_stress_bps,
-                sel.corr_solvent,
-                sel.ev,
-            )
-        } else {
-            let fallback_ev = evaluate_survival_ev(&SurvivalEvInput {
-                s_1h_bps: s_1h_conservative,
-                c_eff_bps: rt_fee_bps,
-                lambda_f,
-                sigma_basis_bps: cur_basis.map(|b| (-b).max(0.0)).unwrap_or(2.0).clamp(1.0, 150.0),
-                kappa_b: 1.0,
-                close_corridor_pct: prelim_corr.close_trigger_fraction * 100.0,
-                sigma_mark_1h_pct: 0.60,
-            });
-            let corr_bps = prelim_corr.corridor_pct * 100.0;
-            (
-                prelim_corr,
-                q_max,
-                q_max * mark_px,
-                None,
-                rt_fee_bps,
-                rt_fee_bps,
-                prelim_corr.meets_min_corridor && corr_bps >= 2.0 * rt_fee_bps,
-                fallback_ev,
-            )
-        };
-
-        let optimal_qty_ratio = if q_max > 0.0 && target_qty.is_finite() {
-            (target_qty / q_max).clamp(0.0, 1.0)
-        } else {
-            0.0
-        };
-        let solvency_depth_cap_bps = (0.5 * corr.corridor_pct * 100.0 - rt_fee_bps).max(0.0);
-
-        // Split settlement clocks: separate legs where we RECEIVE funding vs PAY funding.
-        let rate_a_1h_bps = dec_to_f64(fev.rate_a_1h) * 10_000.0;
-        let rate_b_1h_bps = dec_to_f64(fev.rate_b_1h) * 10_000.0;
-        let a_receives = if long_a {
-            rate_a_1h_bps < 0.0
-        } else {
-            rate_a_1h_bps > 0.0
-        };
-        let b_receives = if long_a {
-            rate_b_1h_bps > 0.0
-        } else {
-            rate_b_1h_bps < 0.0
-        };
-        let nft_a = inst_a.next_funding_time.filter(|&t| t > now_ms);
-        let nft_b = inst_b.next_funding_time.filter(|&t| t > now_ms);
-        let recv_next_funding_ms = [
-            if a_receives { nft_a } else { None },
-            if b_receives { nft_b } else { None },
-        ]
-        .into_iter()
-        .flatten()
-        .min();
-        let pay_next_funding_ms = [
-            if !a_receives { nft_a } else { None },
-            if !b_receives { nft_b } else { None },
-        ]
-        .into_iter()
-        .flatten()
-        .min();
-        let next_funding_time_ms =
-            recv_next_funding_ms.or_else(|| [nft_a, nft_b].into_iter().flatten().min());
-
-        let mut block_reasons = Vec::new();
-        if !has_fresh_book {
-            block_reasons.push("实时盘口缺失或过期".to_string());
-        }
-        if gross_apr <= 0.0 {
-            block_reasons.push("毛年化 ≤ 0%，无正向费率差".to_string());
-        }
-        if !target_qty.is_finite() || target_qty <= 0.0 {
-            block_reasons.push("跨所步长 LCM 对齐后目标数量为 0，单腿保证金不足一手".to_string());
-        } else if let Some(min_n) = min_notional {
-            if target_notional_usd < min_n {
-                block_reasons.push(format!(
-                    "名义价值 {:.0} USD < 最小下单 {:.0} USD",
-                    target_notional_usd, min_n
-                ));
-            }
-        }
-        if insufficient_depth {
-            block_reasons.push(format!("实时盘口深度不足以覆盖目标数量 {:.6}", target_qty));
-        }
-        if !corr.meets_min_corridor {
-            block_reasons.push(format!(
-                "安全走廊 {:.2}% < 下限 {:.2}%",
-                corr.corridor_pct, params.min_corridor_pct
-            ));
-        } else if has_fresh_book && !corr_solvent {
-            block_reasons.push(format!(
-                "极端滑点 {:.1} bps 超走廊偿付上限 {:.1} bps",
-                c_stress_bps,
-                0.5 * corr.corridor_pct * 100.0
-            ));
-        }
-        if has_fresh_book && (!ev.feasible || ev.expected_net_bps < 0.0) {
-            if let Some(t_be) = ev.breakeven_hours.filter(|&t| t > ev.h_diff_hours) {
-                block_reasons.push(format!(
-                    "回本 {:.1}h > 生存期 {:.1}h (EV {:.1} bps)",
-                    t_be, ev.h_diff_hours, ev.expected_net_bps
-                ));
-            } else {
-                block_reasons.push(format!(
-                    "扣基差波动风险后预期净值 {:.1} bps < 0",
-                    ev.expected_net_bps
-                ));
-            }
-        }
-        if ev.net_apr_pct < params.min_apr_pct {
-            block_reasons.push(format!(
-                "净年化 {:.1}% < 门槛 {:.1}%",
-                ev.net_apr_pct, params.min_apr_pct
-            ));
-        }
-        if let Some(b) = cur_basis {
-            if b.abs() > MAX_OPEN_BASIS_BPS {
-                block_reasons.push(format!("当前基差 {:.1} bps 超过 300 bps 上限", b));
-            }
-        }
-
-        let tradable = block_reasons.is_empty();
-        let c_pos = c_eff_bps.max(0.0);
-        let elastic_tp_bps = c_eff_bps + (0.80 + 0.14 * c_pos);
-        let auto_hold_max = (ev.optimal_hold_hours * 60.0).clamp(12.0, 1440.0);
-        let auto_hold_min = (ev.breakeven_hours.unwrap_or(ev.optimal_hold_hours) * 60.0)
-            .clamp(2.0, 720.0)
-            .min(auto_hold_max);
-        let auto_maker_timeout_sec = crate::strategy::funding::compute_maker_timeout_sec(
-            fev.resolved_maker_role,
-            (taker_a, maker_a),
-            (taker_b, maker_b),
-        );
-
-        let maker_leg_label = match fev.resolved_maker_role {
-            MakerFeeRole::LegA => "A 腿 Maker".to_string(),
-            MakerFeeRole::LegB => "B 腿 Maker".to_string(),
-            MakerFeeRole::BothMaker => "双腿 Maker".to_string(),
-            MakerFeeRole::None => "双腿吃单".to_string(),
-            MakerFeeRole::AutoLowFee => "自动低费腿".to_string(),
-        };
-
-        let vol = match (inst_a.volume_24h_usd, inst_b.volume_24h_usd) {
-            (Some(va), Some(vb)) => Some(va.min(vb)),
-            (Some(v), None) | (None, Some(v)) => Some(v),
-            (None, None) => None,
-        };
-
-        rows.push(RotationSignalRow {
-            symbol: base,
-            leg_a_symbol: inst_a.symbol.clone(),
-            leg_b_symbol: inst_b.symbol.clone(),
-            direction: match fev.direction {
-                DirectionChoice::LongAShortB => "longAShortB".into(),
-                DirectionChoice::ShortALongB => "shortALongB".into(),
-            },
-            direction_label: fev.direction.label_cn().into(),
-            tradable,
-            block_reasons,
-            rank_score: 0.0,
-            rate_a_1h_bps,
-            rate_b_1h_bps,
-            gross_spread_1h_bps,
-            gross_apr_pct: gross_apr,
-            net_apr_pct: ev.net_apr_pct,
-            next_apr_pct: fev.next_apr_pct.map(dec_to_f64),
-            next_funding_time_ms,
-            round_trip_fee_bps: rt_fee_bps,
-            breakeven_hours: ev.breakeven_hours,
-            floor_rate_warning: fev.floor_rate_warning,
-            mark_px,
-            safe_leverage: corr.safe_leverage,
-            corridor_pct: corr.corridor_pct,
-            close_corridor_pct: corr.close_trigger_fraction * 100.0,
-            upper_liq_px: corr.upper_liq_px,
-            lower_liq_px: corr.lower_liq_px,
-            target_notional_usd,
-            target_qty,
-            basis_bps: cur_basis,
-            raw_basis_bps: raw_mark_basis,
-            depth_cost_bps: depth_cost,
-            volume_24h_usd: vol,
-            maker_leg_label,
-            recv_next_funding_ms,
-            pay_next_funding_ms,
-            elastic_tp_bps,
-            auto_hold_min,
-            auto_hold_max,
-            auto_maker_timeout_sec,
-            volume_score: 0.0,
-            funding_score: 0.0,
-            auto_depth_cap_bps: solvency_depth_cap_bps,
-            expected_net_usd: (ev.expected_net_bps / 10_000.0) * target_notional_usd.max(0.0),
-            effective_cost_bps: c_eff_bps,
-            stress_cost_bps: c_stress_bps,
-            optimal_qty_ratio,
-            optimal_hold_hours: ev.optimal_hold_hours,
-            diffusion_horizon_hours: ev.h_diff_hours,
-            expected_net_bps: ev.expected_net_bps,
-            has_fresh_book,
-        });
     }
 
     // Stage-2 median-saturated 60/40 ranking on a single unified clock (`optimal_hold_hours`)

@@ -73,14 +73,15 @@ pub fn spawn_bus_forwarder(
                 format_proxy_for_log(crate::net::proxy::resolve_proxy())
             ),
         );
-        // B8 + P4: Coalesce high-frequency orderbook frames into a single
-        // batched `market://books` emit every 33ms (30fps) to the WebView,
-        // while keeping AccountLive / OrderUpdate / Log / CatalogUpdated immediate.
+        // B8 + P4 + W1-A: Coalesce high-frequency orderbook frames into a single
+        // batched `market://books` emit every 200ms (5 Hz) to the WebView with
+        // 1-level BBO only, while keeping AccountLive / OrderUpdate / Log /
+        // CatalogUpdated immediate.
         let mut dirty_books: std::collections::HashMap<
             (String, String),
             Arc<crate::core::types::OrderBook>,
         > = std::collections::HashMap::new();
-        let mut flush_tick = tokio::time::interval(std::time::Duration::from_millis(33));
+        let mut flush_tick = tokio::time::interval(std::time::Duration::from_millis(200));
         flush_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             tokio::select! {
@@ -88,8 +89,16 @@ pub fn spawn_bus_forwarder(
                     let drained: Vec<Arc<crate::core::types::OrderBook>> =
                         dirty_books.drain().map(|(_, book)| book).collect();
                     if !drained.is_empty() {
-                        let batch: Vec<&crate::core::types::OrderBook> =
-                            drained.iter().map(|b| &**b).collect();
+                        let batch: Vec<crate::core::types::OrderBook> = drained
+                            .into_iter()
+                            .map(|b| crate::core::types::OrderBook {
+                                adapter_id: b.adapter_id.clone(),
+                                symbol: b.symbol.clone(),
+                                bids: b.bids.iter().take(1).cloned().collect(),
+                                asks: b.asks.iter().take(1).cloned().collect(),
+                                ts: b.ts,
+                            })
+                            .collect();
                         if let Err(e) = handle.emit("market://books", &batch) {
                             tracing::debug!("[bus] emit market://books failed: {e}");
                         }

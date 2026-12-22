@@ -31,8 +31,7 @@
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 
-use k256::ecdsa::signature::hazmat::PrehashSigner;
-use k256::ecdsa::{RecoveryId, Signature, SigningKey, VerifyingKey};
+use k256::ecdsa::SigningKey;
 use rand::Rng;
 use sha3::{Digest, Keccak256};
 
@@ -186,34 +185,48 @@ pub fn action_hash(action: &Mp, nonce: u64) -> [u8; 32] {
     keccak256(&data)
 }
 
+static DOMAIN_SEP: OnceLock<[u8; 32]> = OnceLock::new();
+static AGENT_TYPE_HASH: OnceLock<[u8; 32]> = OnceLock::new();
+static SOURCE_HASH: OnceLock<[u8; 32]> = OnceLock::new();
+
+fn domain_sep() -> &'static [u8; 32] {
+    DOMAIN_SEP.get_or_init(|| {
+        let domain_type = keccak256(
+            b"EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)",
+        );
+        let mut enc = [0u8; 32 * 5];
+        enc[0..32].copy_from_slice(&domain_type);
+        enc[32..64].copy_from_slice(&keccak256(b"Exchange"));
+        enc[64..96].copy_from_slice(&keccak256(b"1"));
+        // chainId is a uint256: 32 bytes, big-endian, left-padded.
+        enc[120..128].copy_from_slice(&L1_CHAIN_ID.to_be_bytes());
+        // bytes 128..160 remain 0x00 (verifyingContract = 0x0).
+        keccak256(&enc)
+    })
+}
+
+fn agent_type_hash() -> &'static [u8; 32] {
+    AGENT_TYPE_HASH.get_or_init(|| keccak256(b"Agent(string source,bytes32 connectionId)"))
+}
+
+fn source_hash() -> &'static [u8; 32] {
+    SOURCE_HASH.get_or_init(|| keccak256(b"a"))
+}
+
 /// EIP-712 digest of the phantom agent `{ source: "a", connectionId:
 /// hash }` under domain Exchange/1/1337/0x0.
 fn l1_digest(hash: [u8; 32]) -> [u8; 32] {
-    let domain_type = keccak256(
-        b"EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)",
-    );
-    let mut enc = Vec::with_capacity(32 * 5);
-    enc.extend_from_slice(&domain_type);
-    enc.extend_from_slice(&keccak256(b"Exchange"));
-    enc.extend_from_slice(&keccak256(b"1"));
-    // chainId is a uint256: 32 bytes, big-endian, left-padded.
-    let mut chain = [0u8; 32];
-    chain[24..32].copy_from_slice(&L1_CHAIN_ID.to_be_bytes());
-    enc.extend_from_slice(&chain);
-    enc.extend_from_slice(&[0u8; 32]); // verifyingContract = 0x0
-    let domain_sep = keccak256(&enc);
-
-    let agent_type = keccak256(b"Agent(string source,bytes32 connectionId)");
-    let mut s = Vec::with_capacity(32 * 3);
-    s.extend_from_slice(&agent_type);
-    s.extend_from_slice(&keccak256(b"a")); // source = "a" (mainnet)
-    s.extend_from_slice(&hash);
+    let mut s = [0u8; 32 * 3];
+    s[0..32].copy_from_slice(agent_type_hash());
+    s[32..64].copy_from_slice(source_hash());
+    s[64..96].copy_from_slice(&hash);
     let struct_hash = keccak256(&s);
 
-    let mut d = Vec::with_capacity(66);
-    d.extend_from_slice(&[0x19, 0x01]);
-    d.extend_from_slice(&domain_sep);
-    d.extend_from_slice(&struct_hash);
+    let mut d = [0u8; 66];
+    d[0] = 0x19;
+    d[1] = 0x01;
+    d[2..34].copy_from_slice(domain_sep());
+    d[34..66].copy_from_slice(&struct_hash);
     keccak256(&d)
 }
 
@@ -233,24 +246,15 @@ pub fn sign_l1_action(secret: &[u8; 32], action: &Mp, nonce: u64) -> Result<HlSi
     let sk = SigningKey::from_bytes((&secret[..]).into())
         .map_err(|_| "Agent 钱包私钥格式不正确".to_string())?;
     let digest = l1_digest(action_hash(action, nonce));
-    let sig: Signature = sk
-        .sign_prehash(&digest)
+    let (sig, recid) = sk
+        .sign_prehash_recoverable(&digest)
         .map_err(|e| format!("EIP-712 签名失败：{e}"))?;
-    // Trial recovery: the id whose recovered key matches the signer.
-    for id in [0u8, 1] {
-        let recid = RecoveryId::from_byte(id).ok_or_else(|| "EIP-712 签名失败".to_string())?;
-        if let Ok(vk) = VerifyingKey::recover_from_prehash(&digest, &sig, recid) {
-            if vk == *sk.verifying_key() {
-                let b = sig.to_bytes();
-                return Ok(HlSignature {
-                    r: format!("0x{}", hex::encode(&b[..32])),
-                    s: format!("0x{}", hex::encode(&b[32..])),
-                    v: id + 27,
-                });
-            }
-        }
-    }
-    Err("EIP-712 签名失败：无法确定 recovery id".to_string())
+    let b = sig.to_bytes();
+    Ok(HlSignature {
+        r: format!("0x{}", hex::encode(&b[..32])),
+        s: format!("0x{}", hex::encode(&b[32..])),
+        v: recid.to_byte() + 27,
+    })
 }
 
 /// One globally shared, strictly increasing nonce per signing

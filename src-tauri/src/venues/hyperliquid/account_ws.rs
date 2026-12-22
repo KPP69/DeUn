@@ -105,29 +105,7 @@ pub(super) fn is_owned_by_other_account(
     cloid: &str,
     oid: &str,
 ) -> bool {
-    if !cloid.is_empty()
-        && orders
-            .get(cloid)
-            .is_some_and(|o| o.account_id != my_account_id)
-    {
-        return true;
-    }
-    if !oid.is_empty() {
-        if orders
-            .get(oid)
-            .is_some_and(|o| o.account_id != my_account_id)
-        {
-            return true;
-        }
-        if orders
-            .list()
-            .iter()
-            .any(|o| o.order_id == oid && o.account_id != my_account_id)
-        {
-            return true;
-        }
-    }
-    false
+    orders.is_owned_by_other_account(my_account_id, cloid, oid)
 }
 
 /// Collect `(foreign_oids, foreign_cloids)` for orders currently tracked under

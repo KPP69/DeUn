@@ -116,44 +116,42 @@ fn execute_order_write_batch_once(
     {
         let mut save_stmt = tx
             .prepare_cached(
-                "INSERT INTO order_history(id, account_id, exchange_id, symbol, updated_at, payload_json)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                "INSERT INTO order_history(id, account_id, exchange_id, symbol, updated_at, payload_json, status, filled_qty, avg_fill_px)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
                  ON CONFLICT(id) DO UPDATE SET
                    account_id = excluded.account_id,
                    exchange_id = excluded.exchange_id,
                    symbol = excluded.symbol,
                    updated_at = MAX(order_history.updated_at, excluded.updated_at),
-                   payload_json = excluded.payload_json
+                   payload_json = excluded.payload_json,
+                   status = excluded.status,
+                   filled_qty = excluded.filled_qty,
+                   avg_fill_px = excluded.avg_fill_px
                  WHERE NOT (
-                       json_extract(order_history.payload_json, '$.status') IN ('filled', 'canceled', 'rejected', 'failed', 'expired')
-                       AND COALESCE(json_extract(excluded.payload_json, '$.status'), '')
-                           != json_extract(order_history.payload_json, '$.status')
+                       order_history.status IN ('filled', 'canceled', 'rejected', 'failed', 'expired')
+                       AND COALESCE(excluded.status, '') != order_history.status
                      )
                    AND NOT (
                        excluded.updated_at >= order_history.updated_at
-                       AND COALESCE(json_extract(excluded.payload_json, '$.filledQuantity'), 0.0)
-                           < COALESCE(json_extract(order_history.payload_json, '$.filledQuantity'), 0.0)
+                       AND COALESCE(excluded.filled_qty, 0.0) < COALESCE(order_history.filled_qty, 0.0)
                      )
                    AND (
                        excluded.updated_at > order_history.updated_at
                        OR (
                          excluded.updated_at = order_history.updated_at
-                         AND COALESCE(json_extract(excluded.payload_json, '$.filledQuantity'), 0.0)
-                             >= COALESCE(json_extract(order_history.payload_json, '$.filledQuantity'), 0.0)
+                         AND COALESCE(excluded.filled_qty, 0.0) >= COALESCE(order_history.filled_qty, 0.0)
                        )
                        OR (
-                         json_extract(order_history.payload_json, '$.averageFillPrice') IS NULL
-                         AND json_extract(excluded.payload_json, '$.averageFillPrice') IS NOT NULL
-                         AND COALESCE(json_extract(excluded.payload_json, '$.filledQuantity'), 0.0)
-                             >= COALESCE(json_extract(order_history.payload_json, '$.filledQuantity'), 0.0)
+                         order_history.avg_fill_px IS NULL
+                         AND excluded.avg_fill_px IS NOT NULL
+                         AND COALESCE(excluded.filled_qty, 0.0) >= COALESCE(order_history.filled_qty, 0.0)
                        )
                      )
                    AND NOT (
                        excluded.updated_at >= order_history.updated_at
-                       AND COALESCE(json_extract(excluded.payload_json, '$.filledQuantity'), 0.0)
-                           = COALESCE(json_extract(order_history.payload_json, '$.filledQuantity'), 0.0)
-                       AND json_extract(excluded.payload_json, '$.averageFillPrice') IS NULL
-                       AND json_extract(order_history.payload_json, '$.averageFillPrice') IS NOT NULL
+                       AND COALESCE(excluded.filled_qty, 0.0) = COALESCE(order_history.filled_qty, 0.0)
+                       AND excluded.avg_fill_px IS NULL
+                       AND order_history.avg_fill_px IS NOT NULL
                      )",
             )
             .map_err(|e| {
@@ -248,6 +246,18 @@ fn execute_order_write_batch_once(
                 OrderWriteCmd::Save(o) => {
                     let payload = serde_json::to_string(o.as_ref())
                         .map_err(|e| (format!("序列化订单 {} 失败：{e}", o.client_order_id), false))?;
+                    let status_str = match o.status {
+                        crate::core::types::OrderStatus::Pending => "pending",
+                        crate::core::types::OrderStatus::Submitted => "submitted",
+                        crate::core::types::OrderStatus::Open => "open",
+                        crate::core::types::OrderStatus::PartiallyFilled => "partially_filled",
+                        crate::core::types::OrderStatus::Filled => "filled",
+                        crate::core::types::OrderStatus::Rejected => "rejected",
+                        crate::core::types::OrderStatus::Canceled => "canceled",
+                        crate::core::types::OrderStatus::Expired => "expired",
+                        crate::core::types::OrderStatus::Failed => "failed",
+                        crate::core::types::OrderStatus::Unresolved => "unresolved",
+                    };
                     save_stmt
                         .execute(params![
                             o.client_order_id,
@@ -255,7 +265,10 @@ fn execute_order_write_batch_once(
                             o.exchange_id,
                             o.symbol,
                             o.updated_at,
-                            payload
+                            payload,
+                            status_str,
+                            o.filled_quantity,
+                            o.average_fill_price
                         ])
                         .map_err(|e| {
                             (
@@ -556,6 +569,34 @@ fn migrate_schema(conn: &mut Connection) -> Result<(), Box<dyn std::error::Error
         )?;
         tx.commit()?;
     }
+    migrate_order_history_scalar_columns(conn)?;
+    Ok(())
+}
+
+fn migrate_order_history_scalar_columns(conn: &mut Connection) -> Result<(), Box<dyn std::error::Error>> {
+    let mut added_any = false;
+    for stmt in [
+        "ALTER TABLE order_history ADD COLUMN status TEXT;",
+        "ALTER TABLE order_history ADD COLUMN filled_qty REAL;",
+        "ALTER TABLE order_history ADD COLUMN avg_fill_px REAL;",
+    ] {
+        match conn.execute_batch(stmt) {
+            Ok(()) => {
+                added_any = true;
+            }
+            Err(e) if e.to_string().to_ascii_lowercase().contains("duplicate column") => {}
+            Err(e) => return Err(Box::new(e)),
+        }
+    }
+    if added_any {
+        conn.execute_batch(
+            "UPDATE order_history
+             SET status = json_extract(payload_json, '$.status'),
+                 filled_qty = json_extract(payload_json, '$.filledQuantity'),
+                 avg_fill_px = json_extract(payload_json, '$.averageFillPrice')
+             WHERE status IS NULL;",
+        )?;
+    }
     Ok(())
 }
 
@@ -577,7 +618,10 @@ impl DataEngine {
                exchange_id TEXT NOT NULL,
                symbol TEXT NOT NULL,
                updated_at INTEGER NOT NULL,
-               payload_json TEXT NOT NULL
+               payload_json TEXT NOT NULL,
+               status TEXT,
+               filled_qty REAL,
+               avg_fill_px REAL
              );
              CREATE INDEX IF NOT EXISTS idx_order_history_updated ON order_history(updated_at DESC);
              CREATE TABLE IF NOT EXISTS instruments(
@@ -2034,6 +2078,73 @@ mod writer_tx_tests {
             .expect("c-term row");
         assert_eq!(saved2.status, crate::core::types::OrderStatus::Filled);
         assert_eq!(saved2.average_fill_price, Some(60050.0));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn order_history_scalar_columns_populated_and_migration_idempotent() {
+        let dir = std::env::temp_dir().join(format!(
+            "deun-scalar-oh-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        let data_dir = dir.join("data");
+        let paths = PortablePaths {
+            db_path: data_dir.join("deun.db"),
+            log_dir: data_dir.join("logs"),
+            vault_key_path: data_dir.join("vault.key"),
+            vault_enc_path: data_dir.join("vault.enc"),
+            root: dir.clone(),
+            data_dir,
+        };
+        let db = DataEngine::open(paths).expect("open db");
+
+        // Re-running migration must succeed idempotently.
+        {
+            let mut conn = db.lock();
+            migrate_order_history_scalar_columns(&mut conn).expect("idempotent migrate");
+        }
+
+        let order = crate::core::types::OrderInfo {
+            order_id: "oid-sc-1".to_string(),
+            client_order_id: "cloid-sc-1".to_string(),
+            exchange_id: "test_ex".to_string(),
+            account_id: "acc-1".to_string(),
+            symbol: "BTC".to_string(),
+            side: "buy".to_string(),
+            order_type: "limit".to_string(),
+            status: crate::core::types::OrderStatus::PartiallyFilled,
+            price: Some(60_000.0),
+            quantity: 1.0,
+            filled_quantity: 0.4,
+            remaining_quantity: 0.6,
+            average_fill_price: Some(59_950.5),
+            trigger_px: None,
+            tpsl: None,
+            reduce_only: false,
+            is_position_tpsl: false,
+            error: None,
+            origin: "manual".to_string(),
+            created_at: 1000,
+            updated_at: 1500,
+        };
+        db.save_order_history(&order);
+        db.flush_order_history().expect("flush");
+
+        let (st, fq, px): (String, f64, Option<f64>) = db
+            .lock()
+            .query_row(
+                "SELECT status, filled_qty, avg_fill_px FROM order_history WHERE id = ?1",
+                params!["cloid-sc-1"],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .expect("read scalar cols");
+        assert_eq!(st, "partially_filled");
+        assert!((fq - 0.4).abs() < 1e-12);
+        assert_eq!(px, Some(59_950.5));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

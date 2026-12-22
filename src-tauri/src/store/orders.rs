@@ -79,6 +79,12 @@ pub struct OrderStore {
     /// B6: secondary index `(account_id, order_id) -> client_order_id` for O(1)
     /// account-isolated lookups (prevents cross-venue/cross-account oid collisions).
     oid_to_cloid: RwLock<HashMap<(String, String), String>>,
+    /// O(1) secondary index `order_id -> Vec<account_id>` for foreign-owner checks
+    /// without cloning/sorting the full `orders` map.
+    oid_owners: RwLock<HashMap<String, Vec<String>>>,
+    /// Total trade fill row count across all buckets in `self.fills` (updated
+    /// while holding `self.fills` write lock) for O(1) eviction checks.
+    total_fill_rows: std::sync::atomic::AtomicUsize,
     /// P4: FIFO queue of terminal order `client_order_id`s for O(1) amortized
     /// eviction when RAM cap (`MAX_TERMINAL_ORDERS`) is exceeded.
     /// Lock ordering: only acquired inside `self.orders` write lock.
@@ -126,6 +132,8 @@ impl OrderStore {
             last_snapshot_at: std::sync::Mutex::new(HashMap::new()),
             order_notifiers: std::sync::Mutex::new(HashMap::new()),
             oid_to_cloid: RwLock::new(HashMap::new()),
+            oid_owners: RwLock::new(HashMap::new()),
+            total_fill_rows: std::sync::atomic::AtomicUsize::new(0),
             terminal_queue: std::sync::Mutex::new(VecDeque::new()),
             terminal_count: std::sync::atomic::AtomicUsize::new(0),
             has_fills: std::sync::atomic::AtomicBool::new(false),
@@ -142,6 +150,7 @@ impl OrderStore {
     pub fn with_runtime(db: Arc<DataEngine>, bus: EventBus) -> Self {
         let mut initial = HashMap::new();
         let mut oid_idx = HashMap::new();
+        let mut oid_owners: HashMap<String, Vec<String>> = HashMap::new();
         let mut hydrated_terminal: Vec<(i64, String)> = Vec::new();
         for o in db.load_order_history(MAX_TERMINAL_ORDERS) {
             if o.status.is_terminal() {
@@ -152,6 +161,10 @@ impl OrderStore {
                     (o.account_id.clone(), o.order_id.clone()),
                     o.client_order_id.clone(),
                 );
+                let owners = oid_owners.entry(o.order_id.clone()).or_default();
+                if !owners.iter().any(|a| a == &o.account_id) {
+                    owners.push(o.account_id.clone());
+                }
             }
             initial.insert(o.client_order_id.clone(), o);
         }
@@ -162,6 +175,7 @@ impl OrderStore {
             .map(|(_, cloid)| cloid)
             .collect();
         let mut initial_fills: HashMap<String, Vec<TradeInfo>> = HashMap::new();
+        let mut initial_fill_rows = 0usize;
         for f in db.load_trade_fills(1000) {
             let key = if f.client_order_id.is_empty() {
                 f.order_id.clone()
@@ -171,6 +185,7 @@ impl OrderStore {
             let entry = initial_fills.entry(key).or_default();
             if !entry.iter().any(|e| e.trade_id == f.trade_id) {
                 entry.push(f);
+                initial_fill_rows += 1;
             }
         }
         let has_fills = !initial_fills.is_empty();
@@ -184,6 +199,8 @@ impl OrderStore {
             last_snapshot_at: std::sync::Mutex::new(HashMap::new()),
             order_notifiers: std::sync::Mutex::new(HashMap::new()),
             oid_to_cloid: RwLock::new(oid_idx),
+            oid_owners: RwLock::new(oid_owners),
+            total_fill_rows: std::sync::atomic::AtomicUsize::new(initial_fill_rows),
             terminal_queue: std::sync::Mutex::new(terminal_queue),
             terminal_count: std::sync::atomic::AtomicUsize::new(term_count),
             has_fills: std::sync::atomic::AtomicBool::new(has_fills),
@@ -229,6 +246,13 @@ impl OrderStore {
                 (order.account_id.clone(), order.order_id.clone()),
                 order.client_order_id.clone(),
             );
+            {
+                let mut owners_map = crate::core::util::write_recover(&self.oid_owners);
+                let owners = owners_map.entry(order.order_id.clone()).or_default();
+                if !owners.iter().any(|a| a == &order.account_id) {
+                    owners.push(order.account_id.clone());
+                }
+            }
             self.migrate_fill_watermark(
                 &order.account_id,
                 &order.client_order_id,
@@ -301,11 +325,16 @@ impl OrderStore {
         if !evicted.is_empty() {
             if self.has_fills.load(std::sync::atomic::Ordering::Acquire) {
                 let mut f = crate::core::util::write_recover(&self.fills);
+                let mut removed_rows = 0usize;
                 for (cloid, oid, acc) in &evicted {
-                    f.remove(cloid);
+                    if let Some(v) = f.remove(cloid) {
+                        removed_rows = removed_rows.saturating_add(v.len());
+                    }
                     if !oid.is_empty() {
                         if let Some(trades) = f.get_mut(oid) {
+                            let before = trades.len();
                             trades.retain(|t| t.account_id != *acc);
+                            removed_rows = removed_rows.saturating_add(before - trades.len());
                             if trades.is_empty() {
                                 f.remove(oid);
                             }
@@ -313,8 +342,16 @@ impl OrderStore {
                     }
                 }
                 if f.is_empty() {
+                    self.total_fill_rows
+                        .store(0, std::sync::atomic::Ordering::Release);
                     self.has_fills
                         .store(false, std::sync::atomic::Ordering::Release);
+                } else if removed_rows > 0 {
+                    let cur = self
+                        .total_fill_rows
+                        .load(std::sync::atomic::Ordering::Relaxed);
+                    self.total_fill_rows
+                        .store(cur.saturating_sub(removed_rows), std::sync::atomic::Ordering::Release);
                 }
             }
             {
@@ -322,6 +359,19 @@ impl OrderStore {
                 for (_, oid, acc) in &evicted {
                     if !oid.is_empty() {
                         idx.remove(&(acc.clone(), oid.clone()));
+                    }
+                }
+            }
+            {
+                let mut owners_map = crate::core::util::write_recover(&self.oid_owners);
+                for (_, oid, acc) in &evicted {
+                    if !oid.is_empty() {
+                        if let Some(owners) = owners_map.get_mut(oid) {
+                            owners.retain(|a| a != acc);
+                            if owners.is_empty() {
+                                owners_map.remove(oid);
+                            }
+                        }
                     }
                 }
             }
@@ -652,8 +702,14 @@ impl OrderStore {
                 false
             }
         };
-        if let Some((idx_key, cloid_val)) = plain_oid_idx {
-            crate::core::util::write_recover(&self.oid_to_cloid).insert(idx_key, cloid_val);
+        if let Some(((acc, oid), cloid_val)) = plain_oid_idx {
+            crate::core::util::write_recover(&self.oid_to_cloid)
+                .insert((acc.clone(), oid.clone()), cloid_val);
+            let mut owners_map = crate::core::util::write_recover(&self.oid_owners);
+            let owners = owners_map.entry(oid).or_default();
+            if !owners.iter().any(|a| a == &acc) {
+                owners.push(acc);
+            }
         }
         if let Some(updated_info) = post_insert_info {
             self.after_order_change(&updated_info);
@@ -785,6 +841,34 @@ impl OrderStore {
             .cloned()
     }
 
+    /// O(1) foreign-owner check without cloning or sorting all orders.
+    /// Returns `true` when an order identified by `cloid` and/or `oid` is already
+    /// tracked in this store under any `account_id` other than `my_account_id`.
+    pub fn is_owned_by_other_account(&self, my_account_id: &str, cloid: &str, oid: &str) -> bool {
+        if !cloid.is_empty()
+            && crate::core::util::read_recover(&self.orders)
+                .get(cloid)
+                .is_some_and(|o| o.account_id != my_account_id)
+        {
+            return true;
+        }
+        if !oid.is_empty() {
+            if crate::core::util::read_recover(&self.orders)
+                .get(oid)
+                .is_some_and(|o| o.account_id != my_account_id)
+            {
+                return true;
+            }
+            if crate::core::util::read_recover(&self.oid_owners)
+                .get(oid)
+                .is_some_and(|owners| owners.iter().any(|acc| acc != my_account_id))
+            {
+                return true;
+            }
+        }
+        false
+    }
+
     /// B6: O(N) read-only check without cloning or sorting all orders.
     /// Matches non-trigger in-flight orders (`Pending | Submitted | Open |
     /// PartiallyFilled`) for `origin` (including `:close`, `:reconcile`, `:orphan`
@@ -902,12 +986,24 @@ impl OrderStore {
             idx.retain(|(acc, _), _| acc != account_id);
         }
         {
+            let mut owners_map = crate::core::util::write_recover(&self.oid_owners);
+            owners_map.retain(|_, owners| {
+                owners.retain(|acc| acc != account_id);
+                !owners.is_empty()
+            });
+        }
+        {
             let mut f = crate::core::util::write_recover(&self.fills);
+            let mut removed_rows = 0usize;
             for (cloid, oid) in &removed_keys {
-                f.remove(cloid);
+                if let Some(v) = f.remove(cloid) {
+                    removed_rows = removed_rows.saturating_add(v.len());
+                }
                 if !oid.is_empty() {
                     if let Some(trades) = f.get_mut(oid) {
+                        let before = trades.len();
                         trades.retain(|t| t.account_id != account_id);
+                        removed_rows = removed_rows.saturating_add(before - trades.len());
                         if trades.is_empty() {
                             f.remove(oid);
                         }
@@ -915,9 +1011,23 @@ impl OrderStore {
                 }
             }
             f.retain(|_, trades| {
+                let before = trades.len();
                 trades.retain(|t| t.account_id != account_id);
+                removed_rows = removed_rows.saturating_add(before - trades.len());
                 !trades.is_empty()
             });
+            if f.is_empty() {
+                self.total_fill_rows
+                    .store(0, std::sync::atomic::Ordering::Release);
+                self.has_fills
+                    .store(false, std::sync::atomic::Ordering::Release);
+            } else if removed_rows > 0 {
+                let cur = self
+                    .total_fill_rows
+                    .load(std::sync::atomic::Ordering::Relaxed);
+                self.total_fill_rows
+                    .store(cur.saturating_sub(removed_rows), std::sync::atomic::Ordering::Release);
+            }
         }
         {
             crate::core::util::lock_recover(&self.last_snapshot_at).remove(account_id);
@@ -1181,10 +1291,10 @@ impl OrderStore {
         map: &mut HashMap<String, Vec<TradeInfo>>,
         active_cloids: &HashSet<String>,
         keep_key: &str,
-    ) {
-        let total_rows: usize = map.values().map(Vec::len).sum();
+        total_rows: usize,
+    ) -> usize {
         if map.len() <= MAX_FILL_BUCKETS && total_rows <= MAX_FILL_ROWS {
-            return;
+            return total_rows;
         }
         let mut buckets: Vec<(i64, usize, String)> = map
             .iter()
@@ -1206,6 +1316,7 @@ impl OrderStore {
                 cur_rows = cur_rows.saturating_sub(rows);
             }
         }
+        cur_rows
     }
 
     fn upsert_fills_inner(&self, cloid: &str, fills: Vec<TradeInfo>, always_compute_vwap: bool) {
@@ -1230,11 +1341,18 @@ impl OrderStore {
             let mut m = crate::core::util::write_recover(&self.fills);
             self.has_fills
                 .store(true, std::sync::atomic::Ordering::Release);
+            let mut total_rows = self
+                .total_fill_rows
+                .load(std::sync::atomic::Ordering::Relaxed);
             let entry = m.entry(cloid.to_string()).or_default();
             if replace_local {
                 let before = entry.len();
                 entry.retain(|e| !e.trade_id.starts_with("local:"));
-                removed_local = entry.len() < before;
+                let dropped = before - entry.len();
+                if dropped > 0 {
+                    removed_local = true;
+                    total_rows = total_rows.saturating_sub(dropped);
+                }
             }
             for f in fills {
                 if replace_local && f.trade_id.starts_with("local:") {
@@ -1243,18 +1361,19 @@ impl OrderStore {
                 if !entry.iter().any(|e| e.trade_id == f.trade_id && e.side == f.side) {
                     added.push(f.clone());
                     entry.push(f);
+                    total_rows = total_rows.saturating_add(1);
                 }
             }
             if always_compute_vwap || replace_local {
                 real_vwap = vwap_of_real_fills(entry);
             }
-            if m.len() > MAX_FILL_BUCKETS
-                || m.values().map(Vec::len).sum::<usize>() > MAX_FILL_ROWS
-            {
+            if m.len() > MAX_FILL_BUCKETS || total_rows > MAX_FILL_ROWS {
                 let empty = HashSet::new();
                 let active_ref = active_cloids.as_ref().unwrap_or(&empty);
-                Self::prune_fills_locked(&mut m, active_ref, cloid);
+                total_rows = Self::prune_fills_locked(&mut m, active_ref, cloid, total_rows);
             }
+            self.total_fill_rows
+                .store(total_rows, std::sync::atomic::Ordering::Release);
         }
         if !added.is_empty() || (replace_local && removed_local) {
             if let Some(db) = &self.db {
@@ -1294,18 +1413,28 @@ impl OrderStore {
             let mut m = crate::core::util::write_recover(&self.fills);
             self.has_fills
                 .store(true, std::sync::atomic::Ordering::Release);
+            let mut total_rows = self
+                .total_fill_rows
+                .load(std::sync::atomic::Ordering::Relaxed);
             let entry = m.entry(cloid.to_string()).or_default();
             if entry.iter().any(|e| !e.trade_id.starts_with("local:")) {
                 return;
             }
+            let old_len = entry.len();
             entry.clear();
             entry.push(fill.clone());
-            if m.len() > MAX_FILL_BUCKETS
-                || m.values().map(Vec::len).sum::<usize>() > MAX_FILL_ROWS
-            {
+            total_rows = total_rows.saturating_sub(old_len).saturating_add(1);
+            if m.len() > MAX_FILL_BUCKETS || total_rows > MAX_FILL_ROWS {
                 let empty = HashSet::new();
-                Self::prune_fills_locked(&mut m, active_cloids.as_ref().unwrap_or(&empty), cloid);
+                total_rows = Self::prune_fills_locked(
+                    &mut m,
+                    active_cloids.as_ref().unwrap_or(&empty),
+                    cloid,
+                    total_rows,
+                );
             }
+            self.total_fill_rows
+                .store(total_rows, std::sync::atomic::Ordering::Release);
             true
         };
         if stored {
@@ -4156,5 +4285,60 @@ mod prop_tests {
         assert_eq!(tp.quantity, 0.0);
         assert_eq!(tp.price, None);
         assert_eq!(tp.trigger_px, None);
+    }
+
+    #[test]
+    fn is_owned_by_other_account_o1_lookup() {
+        let store = OrderStore::new();
+        let make = |acc: &str, cloid: &str, oid: &str| OrderInfo {
+            account_id: acc.into(),
+            exchange_id: "hyperliquid".into(),
+            symbol: "BTC".into(),
+            side: "buy".into(),
+            order_type: "limit".into(),
+            quantity: 1.0,
+            filled_quantity: 0.0,
+            remaining_quantity: 1.0,
+            price: Some(50_000.0),
+            average_fill_price: None,
+            status: OrderStatus::Open,
+            order_id: oid.into(),
+            client_order_id: cloid.into(),
+            reduce_only: false,
+            tpsl: None,
+            trigger_px: None,
+            origin: "manual".into(),
+            created_at: 100,
+            updated_at: 100,
+            is_position_tpsl: false,
+            error: None,
+        };
+
+        // Empty store returns false.
+        assert!(!store.is_owned_by_other_account("acc-a", "c-1", "oid-1"));
+
+        // Order owned by acc-a.
+        store.insert(make("acc-a", "c-1", "oid-1"));
+        assert!(!store.is_owned_by_other_account("acc-a", "c-1", "oid-1"));
+        assert!(!store.is_owned_by_other_account("acc-a", "c-1", ""));
+        assert!(!store.is_owned_by_other_account("acc-a", "", "oid-1"));
+
+        // Foreign account sees ownership via cloid, oid, or both.
+        assert!(store.is_owned_by_other_account("acc-b", "c-1", ""));
+        assert!(store.is_owned_by_other_account("acc-b", "", "oid-1"));
+        assert!(store.is_owned_by_other_account("acc-b", "other-cloid", "oid-1"));
+
+        // Unrelated order keys return false for both accounts.
+        assert!(!store.is_owned_by_other_account("acc-b", "c-unknown", "oid-unknown"));
+
+        // Colliding oid owned by BOTH acc-a and acc-b: each sees the other as foreign.
+        store.insert(make("acc-b", "c-2", "oid-1"));
+        assert!(store.is_owned_by_other_account("acc-a", "", "oid-1"));
+        assert!(store.is_owned_by_other_account("acc-b", "", "oid-1"));
+
+        // Removing acc-b leaves acc-a as sole owner of oid-1.
+        store.remove_account("acc-b");
+        assert!(!store.is_owned_by_other_account("acc-a", "", "oid-1"));
+        assert!(store.is_owned_by_other_account("acc-b", "", "oid-1"));
     }
 }

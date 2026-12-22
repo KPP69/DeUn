@@ -504,6 +504,9 @@ async fn execute_maker_then_taker(
     let mut canceled_by_adverse_drift = false;
     let mut canceled_by_toxic_obi = false;
     let deadline_ms = now_ms() + (maker_timeout_sec.clamp(1.0, 600.0) * 1000.0) as i64;
+    let order_notify = exec.orders.notifier_for(&maker_order.client_order_id);
+    let taker_book_notify = exec.bus.book_notify(&taker_leg.exchange_id, &taker_leg.symbol);
+    let maker_book_notify = exec.bus.book_notify(&maker_leg.exchange_id, &maker_leg.symbol);
     while !maker_order.status.is_terminal() && now_ms() < deadline_ms {
         if maker_order.filled_quantity >= quantity * 0.98 {
             break;
@@ -543,7 +546,14 @@ async fn execute_maker_then_taker(
                 break;
             }
         }
-        tokio::time::sleep(Duration::from_millis(MAKER_POLL_MS)).await;
+        let remaining_ms = deadline_ms.saturating_sub(now_ms()).max(0) as u64;
+        let sleep_ms = MAKER_POLL_MS.min(remaining_ms.max(1));
+        tokio::select! {
+            _ = order_notify.notified() => {}
+            _ = taker_book_notify.notified() => {}
+            _ = maker_book_notify.notified() => {}
+            _ = tokio::time::sleep(Duration::from_millis(sleep_ms)) => {}
+        }
         if let Some(latest) = exec.orders.get(&maker_order.client_order_id) {
             maker_order = latest;
         }
@@ -906,6 +916,10 @@ async fn execute_both_maker_then_hedge(
     };
 
     let deadline_ms = now_ms() + (maker_timeout_sec.clamp(1.0, 600.0) * 1000.0) as i64;
+    let notify_a = exec.orders.notifier_for(&ord_a.client_order_id);
+    let notify_b = exec.orders.notifier_for(&ord_b.client_order_id);
+    let book_notify_a = exec.bus.book_notify(&leg_a.exchange_id, &leg_a.symbol);
+    let book_notify_b = exec.bus.book_notify(&leg_b.exchange_id, &leg_b.symbol);
     while (!ord_a.status.is_terminal() || !ord_b.status.is_terminal()) && now_ms() < deadline_ms {
         if ord_a.filled_quantity > 0.0 || ord_b.filled_quantity > 0.0 {
             // Give the opposite resting Maker a brief 200ms grace window to also fill passively.
@@ -958,7 +972,15 @@ async fn execute_both_maker_then_hedge(
         if toxic_obi {
             break;
         }
-        tokio::time::sleep(Duration::from_millis(MAKER_POLL_MS)).await;
+        let remaining_ms = deadline_ms.saturating_sub(now_ms()).max(0) as u64;
+        let sleep_ms = MAKER_POLL_MS.min(remaining_ms.max(1));
+        tokio::select! {
+            _ = notify_a.notified() => {}
+            _ = notify_b.notified() => {}
+            _ = book_notify_a.notified() => {}
+            _ = book_notify_b.notified() => {}
+            _ = tokio::time::sleep(Duration::from_millis(sleep_ms)) => {}
+        }
         if let Some(la) = exec.orders.get(&ord_a.client_order_id) {
             ord_a = la;
         }

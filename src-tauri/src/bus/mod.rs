@@ -1,6 +1,7 @@
 use crate::core::types::{AccountLive, OrderBook, OrderInfo};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use tokio::sync::{broadcast, Notify};
 
@@ -26,21 +27,64 @@ pub struct LogEntry {
     pub ts: i64,
 }
 
-type BookMap = HashMap<String, HashMap<String, Arc<OrderBook>>>;
+/// Pre-registered per-`(adapter_id, symbol)` orderbook slot enabling
+/// zero-global-lock hot-path publishing and O(1) reads.
+pub struct BookSlot {
+    pub adapter_id: Arc<str>,
+    pub symbol: Arc<str>,
+    book: RwLock<Option<Arc<OrderBook>>>,
+    pub last_update_ms: AtomicI64,
+    pub wanted: AtomicBool,
+    pub notify: Notify,
+}
+
+impl BookSlot {
+    pub fn new(adapter_id: &str, symbol: &str) -> Self {
+        Self {
+            adapter_id: Arc::from(adapter_id),
+            symbol: Arc::from(symbol),
+            book: RwLock::new(None),
+            last_update_ms: AtomicI64::new(0),
+            wanted: AtomicBool::new(false),
+            notify: Notify::new(),
+        }
+    }
+
+    /// Return the latest cached orderbook snapshot in this slot.
+    pub fn get(&self) -> Option<Arc<OrderBook>> {
+        crate::core::util::read_recover(&self.book).clone()
+    }
+
+    /// Store a new orderbook snapshot, update `last_update_ms`, and wake waiters.
+    pub fn store(&self, book: Arc<OrderBook>) {
+        let ts = book.ts;
+        *crate::core::util::write_recover(&self.book) = Some(book);
+        self.last_update_ms.store(ts, Ordering::Release);
+        self.notify.notify_waiters();
+    }
+
+    /// Clear the cached orderbook snapshot and reset `last_update_ms` to 0.
+    pub fn clear(&self) {
+        *crate::core::util::write_recover(&self.book) = None;
+        self.last_update_ms.store(0, Ordering::Release);
+    }
+}
+
 type NotifyMap = HashMap<String, HashMap<String, Arc<Notify>>>;
 
 /// Dual-channel EventBus (v4.0):
 /// - Control events (`OrderUpdate`, `AccountLive`, `Log`, `CatalogUpdated`) flow
 ///   on `control_tx` so high-frequency orderbook traffic can never lag or drop
 ///   critical order/account updates.
-/// - OrderBook snapshots are stored in a two-level `HashMap` for zero-allocation
-///   `get_book(exchange, symbol)` reads, broadcast on `book_tx` for UI forwarding,
-///   and wake per-key `Notify` handles in `<1ms` for event-driven strategy actors.
+/// - OrderBook snapshots are stored in pre-registered per-`(adapter_id, symbol)`
+///   `BookSlot` handles for zero-global-lock hot-path publishing, broadcast on
+///   `book_tx` for UI forwarding, and wake per-key `Notify` handles in `<1ms`
+///   for event-driven strategy actors.
 #[derive(Clone)]
 pub struct EventBus {
     control_tx: broadcast::Sender<AppEvent>,
     book_tx: broadcast::Sender<Arc<OrderBook>>,
-    latest_books: Arc<RwLock<BookMap>>,
+    slots: Arc<RwLock<HashMap<(String, String), Arc<BookSlot>>>>,
     book_notifiers: Arc<RwLock<NotifyMap>>,
     exchange_notifiers: Arc<RwLock<HashMap<String, Arc<Notify>>>>,
     recent_logs: Arc<Mutex<VecDeque<LogEntry>>>,
@@ -56,7 +100,7 @@ impl EventBus {
         Self {
             control_tx,
             book_tx,
-            latest_books: Default::default(),
+            slots: Default::default(),
             book_notifiers: Default::default(),
             exchange_notifiers: Default::default(),
             recent_logs: Default::default(),
@@ -64,40 +108,48 @@ impl EventBus {
         }
     }
 
+    /// Look up or register the `Arc<BookSlot>` for `(adapter_id, symbol)`.
+    pub fn get_or_register_slot(&self, adapter_id: &str, symbol: &str) -> Arc<BookSlot> {
+        {
+            let r = crate::core::util::read_recover(&self.slots);
+            if let Some(slot) = r.get(&(adapter_id.to_string(), symbol.to_string())) {
+                return Arc::clone(slot);
+            }
+        }
+        let mut w = crate::core::util::write_recover(&self.slots);
+        let key = (adapter_id.to_string(), symbol.to_string());
+        Arc::clone(
+            w.entry(key)
+                .or_insert_with(|| Arc::new(BookSlot::new(adapter_id, symbol))),
+        )
+    }
+
+    /// Hot-path orderbook publish directly into a pre-registered `BookSlot`
+    /// without acquiring the global `slots` map lock.
+    pub fn publish_slot(&self, slot: &BookSlot, arc_book: Arc<OrderBook>) {
+        slot.store(Arc::clone(&arc_book));
+        {
+            let n = crate::core::util::read_recover(&self.book_notifiers);
+            if let Some(notify) = n
+                .get(slot.adapter_id.as_ref())
+                .and_then(|s| s.get(slot.symbol.as_ref()))
+            {
+                notify.notify_waiters();
+            }
+        }
+        {
+            let en = crate::core::util::read_recover(&self.exchange_notifiers);
+            if let Some(notify) = en.get(slot.adapter_id.as_ref()) {
+                notify.notify_waiters();
+            }
+        }
+        let _ = self.book_tx.send(arc_book);
+    }
+
     pub fn publish(&self, e: AppEvent) {
         if let AppEvent::Book(b) = e {
-            // P8: wrap once in Arc and avoid String allocations on cache hits.
-            let arc_book = Arc::new(b);
-            {
-                let mut m = crate::core::util::write_recover(&self.latest_books);
-                if let Some(by_sym) = m.get_mut(&arc_book.adapter_id) {
-                    if let Some(slot) = by_sym.get_mut(&arc_book.symbol) {
-                        *slot = Arc::clone(&arc_book);
-                    } else {
-                        by_sym.insert(arc_book.symbol.clone(), Arc::clone(&arc_book));
-                    }
-                } else {
-                    let mut by_sym = HashMap::new();
-                    by_sym.insert(arc_book.symbol.clone(), Arc::clone(&arc_book));
-                    m.insert(arc_book.adapter_id.clone(), by_sym);
-                }
-            }
-            {
-                let n = crate::core::util::read_recover(&self.book_notifiers);
-                if let Some(notify) = n
-                    .get(&arc_book.adapter_id)
-                    .and_then(|s| s.get(&arc_book.symbol))
-                {
-                    notify.notify_waiters();
-                }
-            }
-            {
-                let en = crate::core::util::read_recover(&self.exchange_notifiers);
-                if let Some(notify) = en.get(&arc_book.adapter_id) {
-                    notify.notify_waiters();
-                }
-            }
-            let _ = self.book_tx.send(arc_book);
+            let slot = self.get_or_register_slot(&b.adapter_id, &b.symbol);
+            self.publish_slot(&slot, Arc::new(b));
             return;
         }
         let _ = self.control_tx.send(e);
@@ -147,17 +199,28 @@ impl EventBus {
 
     /// Zero-allocation O(1) lookup of the latest cached book for `(adapter_id, symbol)`.
     pub fn get_book(&self, adapter_id: &str, symbol: &str) -> Option<Arc<OrderBook>> {
-        let m = crate::core::util::read_recover(&self.latest_books);
-        m.get(adapter_id)?.get(symbol).cloned()
+        let s = crate::core::util::read_recover(&self.slots);
+        s.get(&(adapter_id.to_string(), symbol.to_string()))?.get()
+    }
+
+    /// Return the latest `last_update_ms` recorded on a registered `BookSlot`
+    /// if non-zero.
+    pub fn slot_last_update_ms(&self, adapter_id: &str, symbol: &str) -> Option<i64> {
+        let s = crate::core::util::read_recover(&self.slots);
+        let ts = s
+            .get(&(adapter_id.to_string(), symbol.to_string()))?
+            .last_update_ms
+            .load(Ordering::Acquire);
+        (ts > 0).then_some(ts)
     }
 
     /// C9: Remove one cached orderbook (used on unsubscribe or nonce-gap
     /// resubscribe so stale/corrupted books are never served to execution).
     pub fn remove_book(&self, adapter_id: &str, symbol: &str) {
         {
-            let mut m = crate::core::util::write_recover(&self.latest_books);
-            if let Some(by_sym) = m.get_mut(adapter_id) {
-                by_sym.remove(symbol);
+            let s = crate::core::util::read_recover(&self.slots);
+            if let Some(slot) = s.get(&(adapter_id.to_string(), symbol.to_string())) {
+                slot.clear();
             }
         }
         {
@@ -180,8 +243,12 @@ impl EventBus {
     /// disconnect so strategies and `place_order` cannot trade on a dead book).
     pub fn clear_exchange_books(&self, adapter_id: &str) {
         {
-            let mut m = crate::core::util::write_recover(&self.latest_books);
-            m.remove(adapter_id);
+            let s = crate::core::util::read_recover(&self.slots);
+            for ((ex, _), slot) in s.iter() {
+                if ex == adapter_id {
+                    slot.clear();
+                }
+            }
         }
         {
             let mut n_map = crate::core::util::write_recover(&self.book_notifiers);
@@ -254,17 +321,17 @@ impl EventBus {
 
     /// Latest book per market, for the runtime snapshot after a refresh.
     pub fn snapshot_books(&self) -> Vec<OrderBook> {
-        crate::core::util::read_recover(&self.latest_books)
+        crate::core::util::read_recover(&self.slots)
             .values()
-            .flat_map(|by_sym| by_sym.values().map(|b| (**b).clone()))
+            .filter_map(|slot| slot.get().map(|b| (*b).clone()))
             .collect()
     }
 
     /// Latest book per market as cloned `Arc<OrderBook>` handles without deep-copying levels.
     pub fn snapshot_books_arc(&self) -> Vec<Arc<OrderBook>> {
-        crate::core::util::read_recover(&self.latest_books)
+        crate::core::util::read_recover(&self.slots)
             .values()
-            .flat_map(|by_sym| by_sym.values().cloned())
+            .filter_map(|slot| slot.get())
             .collect()
     }
 
@@ -287,6 +354,7 @@ impl Default for EventBus {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::types::PriceLevel;
 
     #[test]
     fn recent_logs_evicts_debug_before_business_logs() {
@@ -315,5 +383,40 @@ mod tests {
         assert_eq!(snap.len(), 500);
         assert!(snap.iter().any(|l| l.message == "err-549"));
         assert!(!snap.iter().any(|l| l.message == "err-0"));
+    }
+
+    #[test]
+    fn book_slot_store_get_clear_and_publish_slot() {
+        let bus = EventBus::new(64);
+        let slot1 = bus.get_or_register_slot("test_ex", "BTC");
+        let slot2 = bus.get_or_register_slot("test_ex", "BTC");
+        assert!(Arc::ptr_eq(&slot1, &slot2));
+        assert!(slot1.get().is_none());
+        assert_eq!(slot1.last_update_ms.load(Ordering::Acquire), 0);
+        assert!(!slot1.wanted.load(Ordering::Acquire));
+
+        let book = Arc::new(OrderBook {
+            adapter_id: "test_ex".to_string(),
+            symbol: "BTC".to_string(),
+            bids: vec![PriceLevel(100.0, 1.0)],
+            asks: vec![PriceLevel(101.0, 2.0)],
+            ts: 12345,
+        });
+        slot1.wanted.store(true, Ordering::Release);
+        bus.publish_slot(&slot1, Arc::clone(&book));
+        assert!(slot1.wanted.load(Ordering::Acquire));
+        assert_eq!(slot1.last_update_ms.load(Ordering::Acquire), 12345);
+        assert_eq!(bus.get_book("test_ex", "BTC").map(|b| b.ts), Some(12345));
+        assert_eq!(bus.snapshot_books_arc().len(), 1);
+
+        slot1.clear();
+        assert!(slot1.get().is_none());
+        assert_eq!(slot1.last_update_ms.load(Ordering::Acquire), 0);
+        assert!(bus.get_book("test_ex", "BTC").is_none());
+        assert!(bus.snapshot_books_arc().is_empty());
+
+        bus.publish(AppEvent::Book((*book).clone()));
+        assert_eq!(slot2.last_update_ms.load(Ordering::Acquire), 12345);
+        assert_eq!(bus.get_book("test_ex", "BTC").map(|b| b.ts), Some(12345));
     }
 }

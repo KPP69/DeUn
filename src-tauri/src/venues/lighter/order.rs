@@ -836,9 +836,55 @@ impl LighterAdapter {
             return Ok(Order::from(&info));
         }
 
-        // Passive order (limit / post_only): check fast tx rejection + best-effort oid.
+        // Passive order (limit / post_only): race already-armed WS notifier against a
+        // 250ms timeout so we skip the blind sleep and redundant REST calls when private
+        // WS delivers an order_id or terminal update first.
+        let mut ws_info = self
+            .orders
+            .get(&cloid)
+            .filter(|o| !o.order_id.is_empty() || o.status.is_terminal());
+        if ws_info.is_none() {
+            let deadline = Instant::now() + Duration::from_millis(250);
+            while Instant::now() < deadline {
+                let wait_dur = deadline.saturating_duration_since(Instant::now());
+                if wait_dur.is_zero() {
+                    break;
+                }
+                let ws_woke = tokio::select! {
+                    biased;
+                    _ = ws_wake.as_mut() => {
+                        ws_wake.set(ws_notify.notified());
+                        ws_wake.as_mut().enable();
+                        true
+                    }
+                    _ = tokio::time::sleep(wait_dur) => false,
+                };
+                if let Some(o) = self
+                    .orders
+                    .get(&cloid)
+                    .filter(|o| !o.order_id.is_empty() || o.status.is_terminal())
+                {
+                    ws_info = Some(o);
+                    break;
+                }
+                if !ws_woke {
+                    break;
+                }
+            }
+        }
+        if let Some(o) = ws_info {
+            if o.status == OrderStatus::Rejected || o.status == OrderStatus::Failed {
+                self.clear_nonce_if(used_nonce);
+                let reason = o
+                    .error
+                    .unwrap_or_else(|| "Lighter 排序器拒绝了该交易".to_string());
+                return Err(VenueError::rejected(reason));
+            }
+            if o.status.is_terminal() || !o.order_id.is_empty() {
+                return Ok(Order::from(&o));
+            }
+        }
         if !tx_hash.is_empty() {
-            tokio::time::sleep(Duration::from_millis(250)).await;
             if let Some(tx) = self.fetch_tx_status(&tx_hash).await {
                 if tx.status == 0 {
                     self.clear_nonce_if(used_nonce);

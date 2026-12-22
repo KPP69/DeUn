@@ -108,6 +108,58 @@ impl Side {
         }
 
         // Slow path (O(L + U)): record the final valid quantity for each updated price.
+        // Zero-allocation stack linear scan for typical small deltas (<= 16 entries).
+        if updates.len() <= 16 {
+            let mut entries: [(u64, f64, f64); 16] = [(0, 0.0, 0.0); 16];
+            let mut len = 0usize;
+            for &(upx, uqty) in updates {
+                if !upx.is_finite() || upx <= 0.0 || !uqty.is_finite() || uqty < 0.0 {
+                    continue;
+                }
+                let bits = upx.to_bits();
+                let mut found = false;
+                for e in &mut entries[..len] {
+                    if e.0 == bits {
+                        e.1 = upx;
+                        e.2 = uqty;
+                        found = true;
+                        break;
+                    }
+                }
+                if !found {
+                    entries[len] = (bits, upx, uqty);
+                    len += 1;
+                }
+            }
+            let slice = &entries[..len];
+            let best_existing = if mutated_existing {
+                self.levels
+                    .iter()
+                    .find(|&&(px, _)| {
+                        let bits = px.to_bits();
+                        slice
+                            .iter()
+                            .find(|e| e.0 == bits)
+                            .is_none_or(|e| e.2 > 0.0)
+                    })
+                    .map(|&(px, _)| px)
+            } else {
+                self.levels.first().map(|&(px, _)| px)
+            };
+            let mut best_pos_update: Option<f64> = None;
+            for &(_, upx, uqty) in slice {
+                if uqty > 0.0 && best_pos_update.is_none_or(|b| is_better(upx, b)) {
+                    best_pos_update = Some(upx);
+                }
+            }
+            return match (best_existing, best_pos_update) {
+                (Some(e), Some(u)) => Some(if is_better(u, e) { u } else { e }),
+                (Some(e), None) => Some(e),
+                (None, Some(u)) => Some(u),
+                (None, None) => None,
+            };
+        }
+
         let mut final_qty: std::collections::HashMap<u64, (f64, f64)> =
             std::collections::HashMap::with_capacity(updates.len());
         for &(upx, uqty) in updates {
@@ -751,6 +803,49 @@ mod tests {
         assert_eq!((snap.asks[0].0, snap.asks[0].1), (101.0, 3.0));
         assert!(b.apply_delta(&[], &[], Some(99), Some(100)).is_err());
         assert!(b.apply_delta(&[], &[], Some(42), Some(43)).is_ok());
+    }
+
+    #[test]
+    fn candidate_best_after_delta_stack_scan_matches_hashmap_and_handles_last_write_wins() {
+        let mut bids = Side::new(true);
+        bids.replace(&[(100.0, 1.0), (99.0, 2.0), (98.0, 3.0)]);
+        let mut asks = Side::new(false);
+        asks.replace(&[(101.0, 1.0), (102.0, 2.0), (103.0, 3.0)]);
+
+        // Small batch (<= 16): intra-batch add-then-delete + delete top + re-add.
+        let small_bids = [
+            (100.0, 0.0),      // delete top
+            (105.0, 1.0),      // add better
+            (105.0, 0.0),      // delete it again (last-write-wins)
+            (f64::NAN, 1.0),   // invalid
+            (99.5, -1.0),      // invalid
+            (99.0, 0.0),       // delete second
+            (99.0, 4.0),       // re-add second (last-write-wins)
+        ];
+        assert_eq!(bids.candidate_best_after_delta(&small_bids), Some(99.0));
+
+        // Same logic padded past 16 entries with no-op invalid tuples -> HashMap fallback.
+        let mut large_bids = small_bids.to_vec();
+        while large_bids.len() <= 16 {
+            large_bids.push((f64::NAN, 0.0));
+        }
+        assert_eq!(
+            bids.candidate_best_after_delta(&small_bids),
+            bids.candidate_best_after_delta(&large_bids)
+        );
+
+        // Delete all existing asks (<= 16 vs > 16).
+        let del_all_asks = [(101.0, 0.0), (102.0, 0.0), (103.0, 0.0)];
+        let mut large_del_asks = del_all_asks.to_vec();
+        while large_del_asks.len() <= 16 {
+            large_del_asks.push((-5.0, 0.0));
+        }
+        assert_eq!(asks.candidate_best_after_delta(&del_all_asks), None);
+        assert_eq!(asks.candidate_best_after_delta(&large_del_asks), None);
+
+        // Delete top ask and expose next existing level (102.0).
+        let del_top_ask = [(101.0, 0.0), (100.5, 2.0), (100.5, 0.0)];
+        assert_eq!(asks.candidate_best_after_delta(&del_top_ask), Some(102.0));
     }
 }
 

@@ -552,8 +552,12 @@ impl RealtimeEngine {
                 handle.task.abort();
                 exchanges.insert(ex);
             }
-            for (ex, _) in reg.pinned.drain() {
-                exchanges.insert(ex.0);
+            for ((ex, sym), _) in reg.pinned.drain() {
+                self.bus
+                    .get_or_register_slot(&ex, &sym)
+                    .wanted
+                    .store(false, Ordering::Release);
+                exchanges.insert(ex);
             }
             let mut lu = crate::core::util::write_recover(&self.last_update);
             for (ex, _) in lu.drain() {
@@ -578,7 +582,7 @@ impl RealtimeEngine {
         if self.shutting_down.load(Ordering::Acquire) {
             return;
         }
-        let mut reg = self.registry.lock().unwrap_or_else(|e| e.into_inner());
+        let mut reg = crate::core::util::lock_recover(&self.registry);
         if self.shutting_down.load(Ordering::Acquire) {
             return;
         }
@@ -589,6 +593,10 @@ impl RealtimeEngine {
                 .entry(key.clone())
                 .or_default()
                 .insert(owner.to_string());
+            self.bus
+                .get_or_register_slot(&key.0, &key.1)
+                .wanted
+                .store(true, Ordering::Release);
             if !was_wanted || !reg.has_live_mux(&key.0) {
                 by_ex_added.entry(key.0).or_default().push(key.1);
             }
@@ -604,7 +612,7 @@ impl RealtimeEngine {
             return;
         }
         let new_set: HashSet<StreamKey> = keys.into_iter().collect();
-        let mut reg = self.registry.lock().unwrap_or_else(|e| e.into_inner());
+        let mut reg = crate::core::util::lock_recover(&self.registry);
         if self.shutting_down.load(Ordering::Acquire) {
             return;
         }
@@ -636,6 +644,10 @@ impl RealtimeEngine {
             };
             if empty {
                 reg.pinned.remove(&key);
+                self.bus
+                    .get_or_register_slot(&key.0, &key.1)
+                    .wanted
+                    .store(false, Ordering::Release);
                 self.clear_stream_state(&key);
                 by_ex_removed.entry(key.0).or_default().push(key.1);
             }
@@ -646,6 +658,10 @@ impl RealtimeEngine {
                 .entry(key.clone())
                 .or_default()
                 .insert(owner.to_string());
+            self.bus
+                .get_or_register_slot(&key.0, &key.1)
+                .wanted
+                .store(true, Ordering::Release);
             if !was_wanted || !reg.has_live_mux(&key.0) {
                 by_ex_added.entry(key.0).or_default().push(key.1);
             }
@@ -666,7 +682,7 @@ impl RealtimeEngine {
     /// unsubscribe it (and abort the exchange mux if empty).
     /// Truly unsubscribed keys are aggregated into at most one `"debug"` log line.
     pub fn release_pinned_for(&self, owner: &str, keys: &[StreamKey], reason: &str) {
-        let mut reg = self.registry.lock().unwrap_or_else(|e| e.into_inner());
+        let mut reg = crate::core::util::lock_recover(&self.registry);
         let mut by_ex_removed: HashMap<String, Vec<String>> = HashMap::new();
         for key in keys {
             let Some(owners) = reg.pinned.get_mut(key) else {
@@ -679,6 +695,10 @@ impl RealtimeEngine {
                 continue;
             }
             reg.pinned.remove(key);
+            self.bus
+                .get_or_register_slot(&key.0, &key.1)
+                .wanted
+                .store(false, Ordering::Release);
             self.clear_stream_state(key);
             by_ex_removed.entry(key.0.clone()).or_default().push(key.1.clone());
         }
@@ -750,14 +770,14 @@ impl RealtimeEngine {
 
     /// Last accepted per-symbol frame timestamp (ms), without socket heartbeat extension.
     pub fn symbol_last_update_at(&self, key: &StreamKey) -> Option<i64> {
-        self.last_update
-            .read()
-            .unwrap_or_else(|e| {
-                tracing::warn!("StreamManager last_update RwLock poisoned; recovering");
-                e.into_inner()
-            })
+        let primed_ts = crate::core::util::read_recover(&self.last_update)
             .get(key)
-            .copied()
+            .copied()?;
+        Some(
+            self.bus
+                .slot_last_update_ms(&key.0, &key.1)
+                .map_or(primed_ts, |slot_ts| slot_ts.max(primed_ts)),
+        )
     }
 
     /// Last inbound frame timestamp (ms) on the exchange's shared WS socket,
@@ -1038,6 +1058,7 @@ impl RealtimeEngine {
             lighter_sym_to_id: HashMap::new(),
         };
         let mut books: HashMap<String, BookState> = HashMap::new();
+        let mut slots: HashMap<String, Arc<crate::bus::BookSlot>> = HashMap::new();
 
         // Drain stale Subscribe/Unsubscribe commands queued before reconnect so
         // the fresh connection strictly reflects the current registry wanted set.
@@ -1065,6 +1086,9 @@ impl RealtimeEngine {
                 sent_in_chunk = 0;
             }
             if sub_ctx.try_subscribe(&mut write, sym, "订阅发送失败").await? {
+                slots
+                    .entry(sym.clone())
+                    .or_insert_with(|| self.bus.get_or_register_slot(exchange_id, sym));
                 sent_in_chunk += 1;
             }
         }
@@ -1120,7 +1144,11 @@ impl RealtimeEngine {
                         if !self.is_wanted(&key) {
                             continue;
                         }
-                        sub_ctx.try_subscribe(&mut write, &sym, "补订阅发送失败").await?;
+                        if sub_ctx.try_subscribe(&mut write, &sym, "补订阅发送失败").await? {
+                            slots
+                                .entry(sym.clone())
+                                .or_insert_with(|| self.bus.get_or_register_slot(exchange_id, &sym));
+                        }
                     }
                 }
                 cmd = cmd_rx.recv() => {
@@ -1140,12 +1168,16 @@ impl RealtimeEngine {
                                 }
                             }
                             if sub_ctx.try_subscribe(&mut write, &sym, "动态订阅发送失败").await? {
+                                slots
+                                    .entry(sym.clone())
+                                    .or_insert_with(|| self.bus.get_or_register_slot(exchange_id, &sym));
                                 last_dynamic_sub_at = Some(std::time::Instant::now());
                             }
                         }
                         MuxCmd::Unsubscribe(sym) => {
                             sub_ctx.remove_pending_lighter(&sym);
                             books.remove(&sym);
+                            slots.remove(&sym);
                             if sub_ctx.subscribed.remove(&sym) {
                                 let mid = sub_ctx.lighter_sym_to_id.remove(&sym);
                                 if let Some(id) = mid {
@@ -1195,7 +1227,7 @@ impl RealtimeEngine {
                                             continue;
                                         }
                                         let key = (exchange_id.to_string(), mkt.clone());
-                                        let book = books.entry(mkt).or_default();
+                                        let book = books.entry(mkt.clone()).or_default();
                                         if let Err(gap) = book.apply_snapshot(&bids, &asks) {
                                             book.clear();
                                             self.clear_stream_state(&key);
@@ -1210,7 +1242,16 @@ impl RealtimeEngine {
                                             );
                                             continue;
                                         }
-                                        self.publish_if_wanted(&key, book.to_book(&key.0, &key.1, 10, now_ms()));
+                                        let slot = Arc::clone(
+                                            slots
+                                                .entry(mkt)
+                                                .or_insert_with(|| self.bus.get_or_register_slot(&key.0, &key.1)),
+                                        );
+                                        self.publish_slot_if_wanted(
+                                            &key,
+                                            &slot,
+                                            book.to_book(&key.0, &key.1, 10, now_ms()),
+                                        );
                                     }
                                     continue;
                                 }
@@ -1251,7 +1292,12 @@ impl RealtimeEngine {
                             let book = books.entry(sym.clone()).or_default();
                             match self.handle_frame_value(&key, kind, book, &v) {
                                 FrameAction::Publish(b) => {
-                                    self.publish_if_wanted(&key, b);
+                                    let slot = Arc::clone(
+                                        slots
+                                            .entry(sym.clone())
+                                            .or_insert_with(|| self.bus.get_or_register_slot(&key.0, &key.1)),
+                                    );
+                                    self.publish_slot_if_wanted(&key, &slot, b);
                                 }
                                 FrameAction::Resubscribe => {
                                     book.clear();
@@ -1340,6 +1386,7 @@ impl RealtimeEngine {
         );
     }
 
+    #[allow(dead_code)]
     fn publish_raw(&self, key: &StreamKey, book: OrderBook) {
         let has_both_sides = !book.bids.is_empty() && !book.asks.is_empty();
         if has_both_sides {
@@ -1369,12 +1416,42 @@ impl RealtimeEngine {
     /// Publish a live WS book only while `key` is still wanted under `registry`.
     /// Acquires `registry` -> `last_update` -> `bus` (same lock order as
     /// `release_pinned_for`) so an in-flight frame cannot resurrect a zombie book.
+    #[allow(dead_code)]
     pub(crate) fn publish_if_wanted(&self, key: &StreamKey, book: OrderBook) -> bool {
-        let reg = self.registry.lock().unwrap_or_else(|e| e.into_inner());
+        let reg = crate::core::util::lock_recover(&self.registry);
         if !reg.is_wanted(key) {
             return false;
         }
         self.publish_raw(key, book);
+        true
+    }
+
+    /// Hot-path WS book publish using a cached `BookSlot`: checks
+    /// `slot.wanted` atomically and publishes via `EventBus::publish_slot`
+    /// without locking `registry`, the global slot map, or `last_update` on
+    /// steady-state two-sided ticks.
+    pub(crate) fn publish_slot_if_wanted(
+        &self,
+        key: &StreamKey,
+        slot: &crate::bus::BookSlot,
+        book: OrderBook,
+    ) -> bool {
+        if !slot.wanted.load(Ordering::Acquire) {
+            return false;
+        }
+        let has_both_sides = !book.bids.is_empty() && !book.asks.is_empty();
+        let book_ts = book.ts;
+        let was_unprimed = slot.last_update_ms.load(Ordering::Acquire) == 0;
+        self.bus.publish_slot(slot, Arc::new(book));
+        if has_both_sides {
+            if was_unprimed {
+                crate::core::util::write_recover(&self.last_update).insert(key.clone(), book_ts);
+                self.first_frame_notify.notify_waiters();
+            }
+        } else {
+            slot.last_update_ms.store(0, Ordering::Release);
+            crate::core::util::write_recover(&self.last_update).remove(key);
+        }
         true
     }
 

@@ -638,28 +638,82 @@ pub fn evaluate_survival_ev(input: &SurvivalEvInput) -> SurvivalEvEval {
         t.is_finite().then_some(t)
     };
 
-    // Find earliest risk-adjusted breakeven T_risk_be in [MIN_SURVIVAL_HOLD_HOURS, h_diff_hours]
-    // where EV(T) >= 0. Because EV(T) is concave-then-decreasing under exponential decay, also
-    // track best EV on grid.
+    // Fast early exit: when raw breakeven is unrecoverable or exceeds the Brownian
+    // diffusion survival horizon, EV(t) < 0 everywhere on [MIN_SURVIVAL_HOLD_HOURS, h_diff_hours]
+    // because carry G(t) < c_eff and OU basis risk >= 0.
+    let Some(t_be) = breakeven_hours else {
+        let ev_lo = ev_at(MIN_SURVIVAL_HOLD_HOURS);
+        let ev_hi = ev_at(h_diff_hours);
+        let (best_t, best_ev) = if ev_lo > ev_hi {
+            (MIN_SURVIVAL_HOLD_HOURS, ev_lo)
+        } else {
+            (h_diff_hours, ev_hi)
+        };
+        let net_apr_pct = if best_ev.is_finite() {
+            (best_ev / h_diff_hours.max(1.0)) * 87.60
+        } else {
+            -10_000.0
+        };
+        return SurvivalEvEval {
+            h_diff_hours,
+            breakeven_hours: None,
+            optimal_hold_hours: best_t,
+            expected_net_bps: best_ev,
+            net_apr_pct,
+            feasible: false,
+        };
+    };
+    if t_be > h_diff_hours {
+        let ev_lo = ev_at(MIN_SURVIVAL_HOLD_HOURS);
+        let ev_hi = ev_at(h_diff_hours);
+        let (best_t, best_ev) = if ev_lo > ev_hi {
+            (MIN_SURVIVAL_HOLD_HOURS, ev_lo)
+        } else {
+            (h_diff_hours, ev_hi)
+        };
+        let net_apr_pct = if best_ev.is_finite() {
+            (best_ev / h_diff_hours.max(1.0)) * 87.60
+        } else {
+            -10_000.0
+        };
+        return SurvivalEvEval {
+            h_diff_hours,
+            breakeven_hours: Some(t_be),
+            optimal_hold_hours: best_t,
+            expected_net_bps: best_ev,
+            net_apr_pct,
+            feasible: false,
+        };
+    }
+
+    // Find earliest risk-adjusted breakeven T_risk_be in [t_be.max(MIN_SURVIVAL_HOLD_HOURS), h_diff_hours]
+    // where EV(T) >= 0 (for t < t_be, G(t) < c_eff and ou_risk >= 0 so EV(t) < 0 strictly).
+    let search_lo = t_be.max(MIN_SURVIVAL_HOLD_HOURS).min(h_diff_hours);
     let mut best_t = h_diff_hours;
     let mut best_ev = ev_at(h_diff_hours);
     let mut first_nonneg_t: Option<f64> = None;
 
-    let steps = 56usize;
-    let log_lo = MIN_SURVIVAL_HOLD_HOURS.ln();
-    let log_hi = h_diff_hours.ln();
-    for i in 0..=steps {
-        let frac = i as f64 / steps as f64;
-        let t = (log_lo + frac * (log_hi - log_lo))
-            .exp()
-            .clamp(MIN_SURVIVAL_HOLD_HOURS, h_diff_hours);
-        let ev = ev_at(t);
-        if ev >= 0.0 && first_nonneg_t.is_none() {
-            first_nonneg_t = Some(t);
+    if (h_diff_hours - search_lo).abs() <= 1e-12 {
+        if best_ev >= 0.0 {
+            first_nonneg_t = Some(h_diff_hours);
         }
-        if ev > best_ev {
-            best_ev = ev;
-            best_t = t;
+    } else {
+        let steps = 16usize;
+        let log_lo = search_lo.ln();
+        let log_hi = h_diff_hours.ln();
+        for i in 0..=steps {
+            let frac = i as f64 / steps as f64;
+            let t = (log_lo + frac * (log_hi - log_lo))
+                .exp()
+                .clamp(search_lo, h_diff_hours);
+            let ev = ev_at(t);
+            if ev >= 0.0 && first_nonneg_t.is_none() {
+                first_nonneg_t = Some(t);
+            }
+            if ev > best_ev {
+                best_ev = ev;
+                best_t = t;
+            }
         }
     }
 

@@ -1135,18 +1135,6 @@ async fn run_private_ws_once<H: PrivateWsHandler>(
             .await
             .map_err(|e| (format!("账户 WS 订阅失败：{e}"), false))?;
     }
-    let synced_ok = tokio::time::timeout(Duration::from_secs(5), h.baseline_sync(attempt))
-        .await
-        .is_ok();
-    if !synced_ok {
-        h.ws_log(
-            "warn",
-            format!(
-                "[私有 WS] {} 基线 REST 同步超过 5s，继续进入 WS 读取循环",
-                h.ws_account_tag()
-            ),
-        );
-    }
     let mut rpc_rx = if let Some(rpc) = h.ws_rpc_hub() {
         let (tx, rx) = mpsc::unbounded_channel::<String>();
         rpc.attach(tx);
@@ -1157,19 +1145,18 @@ async fn run_private_ws_once<H: PrivateWsHandler>(
     if attempt == 0 {
         h.ws_log("info", format!("[私有 WS] {} 已连接", h.ws_account_tag()));
     } else {
-        let sync_note = if synced_ok {
-            "已同步持仓与挂单"
-        } else {
-            "基线 REST 同步超时，先进入 WS 接收"
-        };
         h.ws_log(
             "info",
             format!(
-                "[私有 WS] {} [已恢复] 重连成功（第 {attempt} 次），{sync_note}",
+                "[私有 WS] {} [已恢复] 重连成功（第 {attempt} 次），后台同步持仓与挂单",
                 h.ws_account_tag()
             ),
         );
     }
+    let mut baseline_fut = Some(Box::pin(tokio::time::timeout(
+        Duration::from_secs(5),
+        h.baseline_sync(attempt),
+    )));
 
     let mut health_tick = tokio::time::interval(h.health_tick_interval());
     health_tick.tick().await;
@@ -1189,6 +1176,23 @@ async fn run_private_ws_once<H: PrivateWsHandler>(
 
     loop {
         tokio::select! {
+            sync_res = async {
+                match baseline_fut.as_mut() {
+                    Some(fut) => fut.await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                baseline_fut = None;
+                if sync_res.is_err() {
+                    h.ws_log(
+                        "warn",
+                        format!(
+                            "[私有 WS] {} 基线 REST 同步超过 5s，继续运行 WS 读取循环",
+                            h.ws_account_tag()
+                        ),
+                    );
+                }
+            }
             msg = ws.next() => {
                 match msg {
                     Some(Ok(Message::Text(text))) => {

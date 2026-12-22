@@ -13,10 +13,13 @@
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::mpsc::{sync_channel, SyncSender};
 
 /// One log file holds at most this many bytes before rotation.
 const MAX_BYTES: u64 = 5 * 1024 * 1024;
+/// Bounded queue depth for async log writes; excess lines are dropped on
+/// `TrySendError::Full` so Tokio workers never stall on disk I/O or rotation.
+const LOG_CHANNEL_CAPACITY: usize = 4096;
 
 /// Append-only writer that rotates `app.log` to `app.log.1` (keeping
 /// only the previous file) once it passes [`MAX_BYTES`].
@@ -85,13 +88,58 @@ impl Write for RollingWriter {
     }
 }
 
-/// Install the global tracing subscriber writing to
-/// `./data/logs/app.log`. Safe to call once at startup; a second call
-/// is a no-op. Never panics.
+#[derive(Clone)]
+struct AsyncLogMaker {
+    tx: SyncSender<Vec<u8>>,
+}
+
+struct AsyncLogWriter {
+    tx: SyncSender<Vec<u8>>,
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for AsyncLogMaker {
+    type Writer = AsyncLogWriter;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        AsyncLogWriter {
+            tx: self.tx.clone(),
+        }
+    }
+}
+
+impl Write for AsyncLogWriter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if !buf.is_empty() {
+            let _ = self.tx.try_send(buf.to_vec());
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Install the global tracing subscriber writing to `./data/logs/app.log` via
+/// a dedicated non-blocking background thread (`deun-logger`). Safe to call
+/// once at startup; a second call is a no-op. Never panics.
 pub fn init(log_dir: &Path) {
-    let writer = Mutex::new(RollingWriter::new(log_dir));
+    let (tx, rx) = sync_channel::<Vec<u8>>(LOG_CHANNEL_CAPACITY);
+    let dir = log_dir.to_path_buf();
+    let _ = std::thread::Builder::new()
+        .name("deun-logger".into())
+        .spawn(move || {
+            let mut writer = RollingWriter::new(&dir);
+            while let Ok(chunk) = rx.recv() {
+                let _ = writer.write_all(&chunk);
+                while let Ok(next) = rx.try_recv() {
+                    let _ = writer.write_all(&next);
+                }
+                let _ = writer.flush();
+            }
+        });
     let _ = tracing_subscriber::fmt()
-        .with_writer(writer)
+        .with_writer(AsyncLogMaker { tx })
         .with_ansi(false)
         .with_env_filter("warn,deun_lib=info")
         .try_init();

@@ -2193,10 +2193,93 @@ pub async fn cancel_order(
         ),
     };
 
+    let ws_cancel_notify = if found_in_store && adapter.ws_healthy() {
+        Some(deps.orders.notifier_for(&info.client_order_id))
+    } else {
+        None
+    };
+    let mut ws_cancel_wake = ws_cancel_notify.as_ref().map(|n| Box::pin(n.notified()));
+    if let Some(ref mut w) = ws_cancel_wake {
+        w.as_mut().enable();
+    }
+
     let transport = write_transport_tag(&adapter);
     let submit = adapter.cancel_order(account_id, &cancel_id, symbol).await;
     match submit {
         Ok(()) | Err(VenueError::UnknownOutcome(_)) | Err(VenueError::Transport(_)) => {
+            // Fast path: when WS is healthy and the order is tracked in store,
+            // wait up to 250ms for a terminal WS status before falling back to REST.
+            let ws_terminal = if let (Some(notify), Some(mut wake)) =
+                (ws_cancel_notify.as_ref(), ws_cancel_wake)
+            {
+                let is_cancel_terminal = |s: OrderStatus| {
+                    matches!(
+                        s,
+                        OrderStatus::Canceled | OrderStatus::Filled | OrderStatus::Rejected
+                    )
+                };
+                if let Some(o) = deps
+                    .orders
+                    .get(&info.client_order_id)
+                    .filter(|o| is_cancel_terminal(o.status))
+                {
+                    Some(o)
+                } else {
+                    let deadline =
+                        tokio::time::Instant::now() + std::time::Duration::from_millis(250);
+                    let mut found = None;
+                    while tokio::time::Instant::now() < deadline {
+                        let remaining =
+                            deadline.saturating_duration_since(tokio::time::Instant::now());
+                        if remaining.is_zero() {
+                            break;
+                        }
+                        match tokio::time::timeout(remaining, wake.as_mut()).await {
+                            Ok(()) => {
+                                if let Some(o) = deps
+                                    .orders
+                                    .get(&info.client_order_id)
+                                    .filter(|o| is_cancel_terminal(o.status))
+                                {
+                                    found = Some(o);
+                                    break;
+                                }
+                                wake.set(notify.notified());
+                                wake.as_mut().enable();
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                    found
+                }
+            } else {
+                None
+            };
+            if let Some(updated) = ws_terminal {
+                let level = if updated.status == OrderStatus::Canceled
+                    || updated.status == OrderStatus::Filled
+                {
+                    "info"
+                } else {
+                    "warn"
+                };
+                log(
+                    deps,
+                    level,
+                    format!(
+                        "{transport} {} {} 撤单结果（{}）→ {} [WS]",
+                        deps.bus.account_tag_with_exchange(account_id, adapter.id()),
+                        symbol,
+                        crate::core::util::short_id(if !updated.order_id.is_empty() {
+                            updated.order_id.as_str()
+                        } else {
+                            updated.client_order_id.as_str()
+                        }),
+                        updated.status.label_zh()
+                    ),
+                );
+                return Ok(updated);
+            }
             // The cancel was accepted, or its outcome is unknown:
             // either way the order's fate is decided by the query.
             let (mut updated, is_unknown_oid) =
@@ -2362,9 +2445,8 @@ pub async fn cancel_open_orders_for_leg_with_protect(
             (id, o.symbol)
         })
         .collect();
-    let mut attempted = 0usize;
-    for (order_id, sym) in targets {
-        attempted += 1;
+    let attempted = targets.len();
+    let futs = targets.into_iter().map(|(order_id, sym)| async move {
         if let Err(e) = cancel_order(deps, account_id, &order_id, &sym).await {
             tracing::warn!(
                 account_id = %account_id,
@@ -2374,7 +2456,8 @@ pub async fn cancel_open_orders_for_leg_with_protect(
                 "cancel_open_orders_for_leg failed: {e}"
             );
         }
-    }
+    });
+    futures_util::future::join_all(futs).await;
     attempted
 }
 
