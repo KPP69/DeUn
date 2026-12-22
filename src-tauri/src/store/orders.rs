@@ -47,8 +47,83 @@ pub struct InFlightGuard<'a> {
 
 impl Drop for InFlightGuard<'_> {
     fn drop(&mut self) {
-        crate::core::util::lock_recover(&self.store.in_flight_writes).remove(&self.cloid);
+        crate::core::util::lock_recover(&self.store.ephemeral)
+            .in_flight_writes
+            .remove(&self.cloid);
     }
+}
+
+/// Cohesive primary order map + O(1) secondary indexes + terminal FIFO eviction queue.
+/// All four structures mutate atomically under one `RwLock` (lock order #1).
+#[derive(Default)]
+struct OrderCore {
+    orders: HashMap<String, OrderInfo>,
+    /// B6: secondary index `(account_id, order_id) -> client_order_id` for O(1)
+    /// account-isolated lookups (prevents cross-venue/cross-account oid collisions).
+    oid_to_cloid: HashMap<(String, String), String>,
+    /// O(1) secondary index `order_id -> Vec<account_id>` for foreign-owner checks
+    /// without cloning/sorting the full `orders` map.
+    oid_owners: HashMap<String, Vec<String>>,
+    /// P4: FIFO queue of terminal order `client_order_id`s for O(1) amortized
+    /// eviction when RAM cap (`MAX_TERMINAL_ORDERS`) is exceeded.
+    terminal_queue: VecDeque<String>,
+}
+
+impl OrderCore {
+    #[inline]
+    fn index_oid(&mut self, account_id: &str, order_id: &str, cloid: &str) {
+        if order_id.is_empty() {
+            return;
+        }
+        self.oid_to_cloid
+            .insert((account_id.to_string(), order_id.to_string()), cloid.to_string());
+        let owners = self.oid_owners.entry(order_id.to_string()).or_default();
+        if !owners.iter().any(|a| a == account_id) {
+            owners.push(account_id.to_string());
+        }
+    }
+
+    #[inline]
+    fn unindex_oid(&mut self, account_id: &str, order_id: &str) {
+        if order_id.is_empty() {
+            return;
+        }
+        self.oid_to_cloid
+            .remove(&(account_id.to_string(), order_id.to_string()));
+        if let Some(owners) = self.oid_owners.get_mut(order_id) {
+            owners.retain(|a| a != account_id);
+            if owners.is_empty() {
+                self.oid_owners.remove(order_id);
+            }
+        }
+    }
+}
+
+/// Cohesive trade fills + per-order cumulative fill deduplication watermarks (lock order #2).
+#[derive(Default)]
+struct FillLedger {
+    fills: HashMap<String, Vec<TradeInfo>>,
+    /// Unified per-`(account_id, order_key)` fill-dedup ledger. Preserved across
+    /// `note_snapshot` so partial fills spanning a snapshot never double-count
+    /// pre-snapshot volume; pruned boundedly (`MAX_FILL_WATERMARKS`) and on
+    /// terminal order eviction.
+    watermarks: HashMap<(String, String), OrderFillWatermark>,
+}
+
+/// Ephemeral runtime bookkeeping: retry counters, in-flight markers, snapshot timestamps,
+/// and per-cloid wakeups (lock order #3).
+#[derive(Default)]
+struct EphemeralState {
+    /// `unknownOid` strikes per cloid (F4): (count, last strike ms).
+    unresolved_attempts: HashMap<String, (u32, i64)>,
+    /// Per-cloid VWAP fill-backfill retry counter (scoped to this store, no global static).
+    vwap_backfill_attempts: HashMap<String, u32>,
+    /// Client order IDs currently inside an in-flight `adapter.place_order` call.
+    in_flight_writes: HashSet<String>,
+    /// D10 §4/§5: local receipt time of the latest snapshot, per account.
+    last_snapshot_at: HashMap<String, Instant>,
+    /// B1: per-cloid wakeups for maker-then-hedge / fill waiters.
+    order_notifiers: HashMap<String, Arc<tokio::sync::Notify>>,
 }
 
 /// Order store: the execution engine owns it. Orders are keyed by client
@@ -56,42 +131,18 @@ impl Drop for InFlightGuard<'_> {
 /// [`OrderStore::with_runtime`], terminal orders are persisted to SQLite
 /// `order_history` (hydrated up to 500 on startup) and every order mutation
 /// emits `AppEvent::OrderUpdate` on the bus.
+///
+/// Strict acyclic lock order across the 3 cohesive locks: `core` -> `fills` -> `ephemeral`.
 pub struct OrderStore {
-    orders: RwLock<HashMap<String, OrderInfo>>,
-    fills: RwLock<HashMap<String, Vec<TradeInfo>>>,
-    /// `unknownOid` strikes per cloid (F4): (count, last strike ms).
-    /// In-memory, cumulative, reset on restart.
-    unresolved_attempts: std::sync::Mutex<HashMap<String, (u32, i64)>>,
-    /// Per-cloid VWAP fill-backfill retry counter (scoped to this store, no global static).
-    vwap_backfill_attempts: std::sync::Mutex<HashMap<String, u32>>,
-    /// Unified per-`(account_id, order_key)` fill-dedup ledger. Preserved across
-    /// `note_snapshot` so partial fills spanning a snapshot never double-count
-    /// pre-snapshot volume; pruned boundedly (`MAX_FILL_WATERMARKS`) and on
-    /// terminal order eviction.
-    fill_watermarks: std::sync::Mutex<HashMap<(String, String), OrderFillWatermark>>,
+    core: RwLock<OrderCore>,
+    fills: RwLock<FillLedger>,
+    ephemeral: std::sync::Mutex<EphemeralState>,
     /// Monotonic touch counter for bounded LRU/FIFO pruning of `fill_watermarks`.
     fill_watermark_seq: std::sync::atomic::AtomicU64,
-    /// Client order IDs currently inside an in-flight `adapter.place_order` call.
-    in_flight_writes: std::sync::Mutex<HashSet<String>>,
-    /// D10 §4/§5: local receipt time of the latest snapshot, per
-    /// account (monotonic clock — exchange timestamps drift).
-    last_snapshot_at: std::sync::Mutex<HashMap<String, Instant>>,
-    /// B1: per-cloid wakeups for maker-then-hedge / fill waiters.
-    order_notifiers: std::sync::Mutex<HashMap<String, Arc<tokio::sync::Notify>>>,
-    /// B6: secondary index `(account_id, order_id) -> client_order_id` for O(1)
-    /// account-isolated lookups (prevents cross-venue/cross-account oid collisions).
-    oid_to_cloid: RwLock<HashMap<(String, String), String>>,
-    /// O(1) secondary index `order_id -> Vec<account_id>` for foreign-owner checks
-    /// without cloning/sorting the full `orders` map.
-    oid_owners: RwLock<HashMap<String, Vec<String>>>,
     /// Total trade fill row count across all buckets in `self.fills` (updated
     /// while holding `self.fills` write lock) for O(1) eviction checks.
     total_fill_rows: std::sync::atomic::AtomicUsize,
-    /// P4: FIFO queue of terminal order `client_order_id`s for O(1) amortized
-    /// eviction when RAM cap (`MAX_TERMINAL_ORDERS`) is exceeded.
-    /// Lock ordering: only acquired inside `self.orders` write lock.
-    terminal_queue: std::sync::Mutex<VecDeque<String>>,
-    /// B6: count of terminal orders in `self.orders` so eviction only runs
+    /// B6: count of terminal orders in `self.core` so eviction only runs
     /// when `> MAX_TERMINAL_ORDERS`.
     terminal_count: std::sync::atomic::AtomicUsize,
     /// Lock-free emptiness hints to skip side-map locks on hot insert/eviction paths.
@@ -125,19 +176,11 @@ pub struct DuplicateOrderQuery<'a> {
 impl OrderStore {
     pub fn new() -> Self {
         Self {
-            orders: RwLock::new(HashMap::new()),
-            fills: RwLock::new(HashMap::new()),
-            unresolved_attempts: std::sync::Mutex::new(HashMap::new()),
-            vwap_backfill_attempts: std::sync::Mutex::new(HashMap::new()),
-            fill_watermarks: std::sync::Mutex::new(HashMap::new()),
+            core: RwLock::new(OrderCore::default()),
+            fills: RwLock::new(FillLedger::default()),
+            ephemeral: std::sync::Mutex::new(EphemeralState::default()),
             fill_watermark_seq: std::sync::atomic::AtomicU64::new(0),
-            in_flight_writes: std::sync::Mutex::new(HashSet::new()),
-            last_snapshot_at: std::sync::Mutex::new(HashMap::new()),
-            order_notifiers: std::sync::Mutex::new(HashMap::new()),
-            oid_to_cloid: RwLock::new(HashMap::new()),
-            oid_owners: RwLock::new(HashMap::new()),
             total_fill_rows: std::sync::atomic::AtomicUsize::new(0),
-            terminal_queue: std::sync::Mutex::new(VecDeque::new()),
             terminal_count: std::sync::atomic::AtomicUsize::new(0),
             has_fills: std::sync::atomic::AtomicBool::new(false),
             has_notifiers: std::sync::atomic::AtomicBool::new(false),
@@ -193,19 +236,19 @@ impl OrderStore {
         }
         let has_fills = !initial_fills.is_empty();
         Self {
-            orders: RwLock::new(initial),
-            fills: RwLock::new(initial_fills),
-            unresolved_attempts: std::sync::Mutex::new(HashMap::new()),
-            vwap_backfill_attempts: std::sync::Mutex::new(HashMap::new()),
-            fill_watermarks: std::sync::Mutex::new(HashMap::new()),
+            core: RwLock::new(OrderCore {
+                orders: initial,
+                oid_to_cloid: oid_idx,
+                oid_owners,
+                terminal_queue,
+            }),
+            fills: RwLock::new(FillLedger {
+                fills: initial_fills,
+                watermarks: HashMap::new(),
+            }),
+            ephemeral: std::sync::Mutex::new(EphemeralState::default()),
             fill_watermark_seq: std::sync::atomic::AtomicU64::new(0),
-            in_flight_writes: std::sync::Mutex::new(HashSet::new()),
-            last_snapshot_at: std::sync::Mutex::new(HashMap::new()),
-            order_notifiers: std::sync::Mutex::new(HashMap::new()),
-            oid_to_cloid: RwLock::new(oid_idx),
-            oid_owners: RwLock::new(oid_owners),
             total_fill_rows: std::sync::atomic::AtomicUsize::new(initial_fill_rows),
-            terminal_queue: std::sync::Mutex::new(terminal_queue),
             terminal_count: std::sync::atomic::AtomicUsize::new(term_count),
             has_fills: std::sync::atomic::AtomicBool::new(has_fills),
             has_notifiers: std::sync::atomic::AtomicBool::new(false),
@@ -220,20 +263,25 @@ impl OrderStore {
     /// `get(cloid)` so no update between check and `.notified().await` is lost.
     pub fn notifier_for(&self, cloid: &str) -> Arc<tokio::sync::Notify> {
         let notify = {
-            let mut m = crate::core::util::lock_recover(&self.order_notifiers);
+            let mut e = crate::core::util::lock_recover(&self.ephemeral);
             self.has_notifiers
                 .store(true, std::sync::atomic::Ordering::Release);
-            m.entry(cloid.to_string())
+            e.order_notifiers
+                .entry(cloid.to_string())
                 .or_insert_with(|| Arc::new(tokio::sync::Notify::new()))
                 .clone()
         };
-        // Drop `order_notifiers` before reading `self.orders` (never nest locks).
-        let already_terminal = crate::core::util::read_recover(&self.orders)
+        // Drop `ephemeral` before reading `self.core` (preserves strict lock order).
+        let already_terminal = crate::core::util::read_recover(&self.core)
+            .orders
             .get(cloid)
             .map(|o| o.status.is_terminal())
             .unwrap_or(false);
         if already_terminal {
-            if let Some(n) = crate::core::util::lock_recover(&self.order_notifiers).remove(cloid) {
+            if let Some(n) = crate::core::util::lock_recover(&self.ephemeral)
+                .order_notifiers
+                .remove(cloid)
+            {
                 n.notify_waiters();
             }
             notify.notify_waiters();
@@ -243,20 +291,9 @@ impl OrderStore {
 
     /// Emit `OrderUpdate` on the bus, wake any `notifier_for(cloid)` waiters,
     /// persist terminal orders to SQLite, and cap terminal orders in RAM.
-    /// Must be called without holding `self.orders` lock.
+    /// Must be called without holding `self.core` lock.
     fn after_order_change(&self, order: &OrderInfo) {
         if !order.order_id.is_empty() {
-            crate::core::util::write_recover(&self.oid_to_cloid).insert(
-                (order.account_id.clone(), order.order_id.clone()),
-                order.client_order_id.clone(),
-            );
-            {
-                let mut owners_map = crate::core::util::write_recover(&self.oid_owners);
-                let owners = owners_map.entry(order.order_id.clone()).or_default();
-                if !owners.iter().any(|a| a == &order.account_id) {
-                    owners.push(order.account_id.clone());
-                }
-            }
             self.migrate_fill_watermark(
                 &order.account_id,
                 &order.client_order_id,
@@ -264,16 +301,16 @@ impl OrderStore {
             );
         }
         if self.has_notifiers.load(std::sync::atomic::Ordering::Acquire) {
-            let mut m = crate::core::util::lock_recover(&self.order_notifiers);
+            let mut e = crate::core::util::lock_recover(&self.ephemeral);
             if order.status.is_terminal() {
-                if let Some(n) = m.remove(&order.client_order_id) {
+                if let Some(n) = e.order_notifiers.remove(&order.client_order_id) {
                     n.notify_waiters();
                 }
-                if m.is_empty() {
+                if e.order_notifiers.is_empty() {
                     self.has_notifiers
                         .store(false, std::sync::atomic::Ordering::Release);
                 }
-            } else if let Some(n) = m.get(&order.client_order_id) {
+            } else if let Some(n) = e.order_notifiers.get(&order.client_order_id) {
                 n.notify_waiters();
             }
         }
@@ -292,21 +329,18 @@ impl OrderStore {
     }
 
     /// Push a newly terminal order's `client_order_id` onto the bounded FIFO
-    /// queue and update `terminal_count`. Caller must already hold `self.orders`
-    /// write lock (preserves exact lock ordering: `orders` -> `terminal_queue`).
+    /// queue and update `terminal_count` under the caller's `OrderCore` write guard.
     #[inline]
-    fn push_terminal_order(&self, cloid: &str) {
-        let mut q = crate::core::util::lock_recover(&self.terminal_queue);
-        q.push_back(cloid.to_string());
+    fn push_terminal_order_locked(&self, core: &mut OrderCore, cloid: &str) {
+        core.terminal_queue.push_back(cloid.to_string());
         self.terminal_count
-            .store(q.len(), std::sync::atomic::Ordering::Release);
+            .store(core.terminal_queue.len(), std::sync::atomic::Ordering::Release);
     }
 
     fn evict_old_terminal_orders(&self) {
-        let evicted: Vec<(String, String, String, bool)> = {
-            let mut m = crate::core::util::write_recover(&self.orders);
-            let mut q = crate::core::util::lock_recover(&self.terminal_queue);
-            let total_terminal = q.len();
+        let evicted: Vec<(String, String, String)> = {
+            let mut core = crate::core::util::write_recover(&self.core);
+            let total_terminal = core.terminal_queue.len();
             if total_terminal <= MAX_TERMINAL_ORDERS {
                 self.terminal_count
                     .store(total_terminal, std::sync::atomic::Ordering::Release);
@@ -314,96 +348,83 @@ impl OrderStore {
             }
             let to_drop = total_terminal - MAX_TERMINAL_ORDERS;
             let mut dropped = Vec::with_capacity(to_drop);
-            while q.len() > MAX_TERMINAL_ORDERS {
-                let Some(key) = q.pop_front() else {
+            while core.terminal_queue.len() > MAX_TERMINAL_ORDERS {
+                let Some(key) = core.terminal_queue.pop_front() else {
                     break;
                 };
-                if let Some(removed) = m.remove(&key) {
+                if let Some(removed) = core.orders.remove(&key) {
                     let still_owned = !removed.order_id.is_empty()
-                        && m.values().any(|o| {
+                        && core.orders.values().any(|o| {
                             o.account_id == removed.account_id && o.order_id == removed.order_id
                         });
-                    dropped.push((key, removed.order_id, removed.account_id, still_owned));
+                    if !removed.order_id.is_empty() && !still_owned {
+                        core.unindex_oid(&removed.account_id, &removed.order_id);
+                    }
+                    dropped.push((key, removed.order_id, removed.account_id));
                 }
             }
             self.terminal_count
-                .store(q.len(), std::sync::atomic::Ordering::Release);
+                .store(core.terminal_queue.len(), std::sync::atomic::Ordering::Release);
             dropped
         };
         if !evicted.is_empty() {
-            if self.has_fills.load(std::sync::atomic::Ordering::Acquire) {
-                let mut f = crate::core::util::write_recover(&self.fills);
-                let mut removed_rows = 0usize;
-                for (cloid, oid, acc, _) in &evicted {
-                    if let Some(v) = f.remove(cloid) {
-                        removed_rows = removed_rows.saturating_add(v.len());
-                    }
-                    if !oid.is_empty() {
-                        if let Some(trades) = f.get_mut(oid) {
-                            let before = trades.len();
-                            trades.retain(|t| t.account_id != *acc);
-                            removed_rows = removed_rows.saturating_add(before - trades.len());
-                            if trades.is_empty() {
-                                f.remove(oid);
+            let clean_fills = self.has_fills.load(std::sync::atomic::Ordering::Acquire);
+            let clean_wm = self.has_watermarks.load(std::sync::atomic::Ordering::Acquire);
+            if clean_fills || clean_wm {
+                let mut ledger = crate::core::util::write_recover(&self.fills);
+                if clean_fills {
+                    let mut removed_rows = 0usize;
+                    for (cloid, oid, acc) in &evicted {
+                        if let Some(v) = ledger.fills.remove(cloid) {
+                            removed_rows = removed_rows.saturating_add(v.len());
+                        }
+                        if !oid.is_empty() {
+                            if let Some(trades) = ledger.fills.get_mut(oid) {
+                                let before = trades.len();
+                                trades.retain(|t| t.account_id != *acc);
+                                removed_rows = removed_rows.saturating_add(before - trades.len());
+                                if trades.is_empty() {
+                                    ledger.fills.remove(oid);
+                                }
                             }
                         }
                     }
-                }
-                if f.is_empty() {
-                    self.total_fill_rows
-                        .store(0, std::sync::atomic::Ordering::Release);
-                    self.has_fills
-                        .store(false, std::sync::atomic::Ordering::Release);
-                } else if removed_rows > 0 {
-                    let cur = self
-                        .total_fill_rows
-                        .load(std::sync::atomic::Ordering::Relaxed);
-                    self.total_fill_rows
-                        .store(cur.saturating_sub(removed_rows), std::sync::atomic::Ordering::Release);
-                }
-            }
-            {
-                let mut idx = crate::core::util::write_recover(&self.oid_to_cloid);
-                for (_, oid, acc, still_owned) in &evicted {
-                    if !oid.is_empty() && !still_owned {
-                        idx.remove(&(acc.clone(), oid.clone()));
+                    if ledger.fills.is_empty() {
+                        self.total_fill_rows
+                            .store(0, std::sync::atomic::Ordering::Release);
+                        self.has_fills
+                            .store(false, std::sync::atomic::Ordering::Release);
+                    } else if removed_rows > 0 {
+                        let cur = self
+                            .total_fill_rows
+                            .load(std::sync::atomic::Ordering::Relaxed);
+                        self.total_fill_rows.store(
+                            cur.saturating_sub(removed_rows),
+                            std::sync::atomic::Ordering::Release,
+                        );
                     }
                 }
-            }
-            {
-                let mut owners_map = crate::core::util::write_recover(&self.oid_owners);
-                for (_, oid, acc, still_owned) in &evicted {
-                    if !oid.is_empty() && !still_owned {
-                        if let Some(owners) = owners_map.get_mut(oid) {
-                            owners.retain(|a| a != acc);
-                            if owners.is_empty() {
-                                owners_map.remove(oid);
-                            }
+                if clean_wm {
+                    for (cloid, oid, acc) in &evicted {
+                        ledger.watermarks.remove(&(acc.clone(), cloid.clone()));
+                        if !oid.is_empty() {
+                            ledger.watermarks.remove(&(acc.clone(), oid.clone()));
                         }
+                    }
+                    Self::prune_fill_watermarks_locked(&mut ledger.watermarks, None);
+                    if ledger.watermarks.is_empty() {
+                        self.has_watermarks
+                            .store(false, std::sync::atomic::Ordering::Release);
                     }
                 }
             }
             if self.has_notifiers.load(std::sync::atomic::Ordering::Acquire) {
-                let mut notifiers = crate::core::util::lock_recover(&self.order_notifiers);
-                for (cloid, _, _, _) in &evicted {
-                    notifiers.remove(cloid);
+                let mut e = crate::core::util::lock_recover(&self.ephemeral);
+                for (cloid, _, _) in &evicted {
+                    e.order_notifiers.remove(cloid);
                 }
-                if notifiers.is_empty() {
+                if e.order_notifiers.is_empty() {
                     self.has_notifiers
-                        .store(false, std::sync::atomic::Ordering::Release);
-                }
-            }
-            if self.has_watermarks.load(std::sync::atomic::Ordering::Acquire) {
-                let mut wm = crate::core::util::lock_recover(&self.fill_watermarks);
-                for (cloid, oid, acc, _) in &evicted {
-                    wm.remove(&(acc.clone(), cloid.clone()));
-                    if !oid.is_empty() {
-                        wm.remove(&(acc.clone(), oid.clone()));
-                    }
-                }
-                Self::prune_fill_watermarks_locked(&mut wm, None);
-                if wm.is_empty() {
-                    self.has_watermarks
                         .store(false, std::sync::atomic::Ordering::Release);
                 }
             }
@@ -434,32 +455,36 @@ impl OrderStore {
     /// Mark `cloid` as having an in-flight `place_order` network call.
     /// Automatically cleared when the returned [`InFlightGuard`] drops.
     pub fn mark_in_flight(&self, cloid: String) -> InFlightGuard<'_> {
-        crate::core::util::lock_recover(&self.in_flight_writes).insert(cloid.clone());
+        crate::core::util::lock_recover(&self.ephemeral)
+            .in_flight_writes
+            .insert(cloid.clone());
         InFlightGuard { store: self, cloid }
     }
 
     /// True while `cloid` currently has an in-flight `place_order` network call.
     pub fn is_in_flight(&self, cloid: &str) -> bool {
-        crate::core::util::lock_recover(&self.in_flight_writes).contains(cloid)
+        crate::core::util::lock_recover(&self.ephemeral)
+            .in_flight_writes
+            .contains(cloid)
     }
 
     /// Resolve a watermark lookup key `(account_id, order_key)` to its canonical
     /// key (`order_id` when bound, otherwise `order_key`) plus an optional alias
     /// (`cloid`) whose pre-binding watermark should be merged before computing delta.
-    /// Acquires `orders` / `oid_to_cloid` read locks and drops them BEFORE callers
-    /// lock `fill_watermarks`, preserving strict acyclic lock order.
+    /// Acquires `core` read lock and drops it BEFORE callers lock `fills`.
     fn resolve_watermark_keys(&self, account_id: &str, order_key: &str) -> (String, Option<String>) {
-        if let Some(o) = crate::core::util::read_recover(&self.orders).get(order_key) {
+        let core = crate::core::util::read_recover(&self.core);
+        if let Some(o) = core.orders.get(order_key) {
             if o.account_id == account_id && !o.order_id.is_empty() && o.order_id != order_key {
                 return (o.order_id.clone(), Some(order_key.to_string()));
             }
         }
-        if let Some(cloid) = crate::core::util::read_recover(&self.oid_to_cloid)
+        if let Some(cloid) = core
+            .oid_to_cloid
             .get(&(account_id.to_string(), order_key.to_string()))
-            .cloned()
         {
             if !cloid.is_empty() && cloid != order_key {
-                return (order_key.to_string(), Some(cloid));
+                return (order_key.to_string(), Some(cloid.clone()));
             }
         }
         (order_key.to_string(), None)
@@ -502,12 +527,17 @@ impl OrderStore {
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
             + 1;
         let key = (account_id.to_string(), canonical.clone());
-        let mut m = crate::core::util::lock_recover(&self.fill_watermarks);
+        let mut ledger = crate::core::util::write_recover(&self.fills);
         self.has_watermarks
             .store(true, std::sync::atomic::Ordering::Release);
-        Self::merge_watermark_alias_locked(&mut m, account_id, &canonical, alias.as_deref());
+        Self::merge_watermark_alias_locked(
+            &mut ledger.watermarks,
+            account_id,
+            &canonical,
+            alias.as_deref(),
+        );
         let delta = {
-            let entry = m.entry(key.clone()).or_default();
+            let entry = ledger.watermarks.entry(key.clone()).or_default();
             entry.last_seq = seq;
             let d = cum_qty - entry.applied_cum_qty;
             if d > FILL_WATERMARK_EPS {
@@ -517,8 +547,8 @@ impl OrderStore {
                 0.0
             }
         };
-        if m.len() > MAX_FILL_WATERMARKS {
-            Self::prune_fill_watermarks_locked(&mut m, Some(&key));
+        if ledger.watermarks.len() > MAX_FILL_WATERMARKS {
+            Self::prune_fill_watermarks_locked(&mut ledger.watermarks, Some(&key));
         }
         delta
     }
@@ -543,12 +573,17 @@ impl OrderStore {
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
             + 1;
         let key = (account_id.to_string(), canonical.clone());
-        let mut m = crate::core::util::lock_recover(&self.fill_watermarks);
+        let mut ledger = crate::core::util::write_recover(&self.fills);
         self.has_watermarks
             .store(true, std::sync::atomic::Ordering::Release);
-        Self::merge_watermark_alias_locked(&mut m, account_id, &canonical, alias.as_deref());
+        Self::merge_watermark_alias_locked(
+            &mut ledger.watermarks,
+            account_id,
+            &canonical,
+            alias.as_deref(),
+        );
         let delta = {
-            let entry = m.entry(key.clone()).or_default();
+            let entry = ledger.watermarks.entry(key.clone()).or_default();
             entry.last_seq = seq;
             if !trade_key.is_empty() && !entry.seen_trade_ids.insert(trade_key.to_string()) {
                 0.0
@@ -563,8 +598,8 @@ impl OrderStore {
                 }
             }
         };
-        if m.len() > MAX_FILL_WATERMARKS {
-            Self::prune_fill_watermarks_locked(&mut m, Some(&key));
+        if ledger.watermarks.len() > MAX_FILL_WATERMARKS {
+            Self::prune_fill_watermarks_locked(&mut ledger.watermarks, Some(&key));
         }
         delta
     }
@@ -578,48 +613,36 @@ impl OrderStore {
         if !self.has_watermarks.load(std::sync::atomic::Ordering::Acquire) {
             return;
         }
-        let mut m = crate::core::util::lock_recover(&self.fill_watermarks);
-        if let Some(old) = m.remove(&(account_id.to_string(), cloid.to_string())) {
-            let dst = m
-                .entry((account_id.to_string(), order_id.to_string()))
-                .or_default();
-            dst.applied_cum_qty = dst.applied_cum_qty.max(old.applied_cum_qty);
-            dst.ws_fill_sum = dst.ws_fill_sum.max(old.ws_fill_sum);
-            for tid in old.seen_trade_ids {
-                dst.seen_trade_ids.insert(tid);
-            }
-            dst.last_seq = dst.last_seq.max(old.last_seq);
-        }
+        let mut ledger = crate::core::util::write_recover(&self.fills);
+        Self::merge_watermark_alias_locked(&mut ledger.watermarks, account_id, order_id, Some(cloid));
     }
 
     /// D10 §4: only apply fills received after the latest snapshot.
     /// A fill received before it is already inside it.
     pub fn fill_fresh(&self, account_id: &str, now: Instant) -> bool {
-        let m = crate::core::util::lock_recover(&self.last_snapshot_at);
-        m.get(account_id).is_none_or(|&t| now > t)
+        let e = crate::core::util::lock_recover(&self.ephemeral);
+        e.last_snapshot_at.get(account_id).is_none_or(|&t| now > t)
     }
 
     /// D10 §5: stamp the local receipt time of the latest snapshot while
     /// PRESERVING `fill_watermarks` so partial fills spanning a snapshot never
     /// double-count pre-snapshot volume.
     pub fn note_snapshot(&self, account_id: &str, now: Instant) {
-        let mut m = crate::core::util::lock_recover(&self.last_snapshot_at);
-        match m.get_mut(account_id) {
+        let mut e = crate::core::util::lock_recover(&self.ephemeral);
+        match e.last_snapshot_at.get_mut(account_id) {
             Some(prev) if now > *prev => *prev = now,
             Some(_) => {}
             None => {
-                m.insert(account_id.to_string(), now);
+                e.last_snapshot_at.insert(account_id.to_string(), now);
             }
         }
     }
 
     pub fn insert(&self, mut info: OrderInfo) {
         let mut post_insert_info: Option<OrderInfo> = None;
-        let mut plain_oid_idx: Option<((String, String), String)> = None;
-        let mut stale_oid_owner: Option<(String, String)> = None;
         let need_evict = {
-            let mut m = crate::core::util::write_recover(&self.orders);
-            let existing = m.get(&info.client_order_id);
+            let mut core = crate::core::util::write_recover(&self.core);
+            let existing = core.orders.get(&info.client_order_id);
             let was_terminal = existing
                 .map(|e| e.status.is_terminal())
                 .unwrap_or(false);
@@ -686,14 +709,15 @@ impl OrderStore {
                 let is_term = info.status.is_terminal();
                 if is_term {
                     self.clear_unknown_oid(&info.client_order_id);
-                    self.push_terminal_order(&info.client_order_id);
+                    self.push_terminal_order_locked(&mut core, &info.client_order_id);
                 }
                 let need_clone = self.bus.is_some()
                     || (is_term && self.db.is_some())
                     || self.has_notifiers.load(std::sync::atomic::Ordering::Acquire)
                     || (!info.order_id.is_empty()
                         && self.has_watermarks.load(std::sync::atomic::Ordering::Acquire));
-                let prev_owner = m
+                let prev_owner = core
+                    .orders
                     .get(&info.client_order_id)
                     .filter(|p| {
                         !p.order_id.is_empty()
@@ -701,24 +725,20 @@ impl OrderStore {
                     })
                     .map(|p| (p.account_id.clone(), p.order_id.clone()));
                 let cloid_key = info.client_order_id.clone();
+                if !info.order_id.is_empty() {
+                    core.index_oid(&info.account_id, &info.order_id, &cloid_key);
+                }
                 if need_clone {
                     post_insert_info = Some(info.clone());
-                    m.insert(cloid_key, info);
-                } else {
-                    if !info.order_id.is_empty() {
-                        plain_oid_idx = Some((
-                            (info.account_id.clone(), info.order_id.clone()),
-                            cloid_key.clone(),
-                        ));
-                    }
-                    m.insert(cloid_key, info);
                 }
+                core.orders.insert(cloid_key, info);
                 if let Some((old_acc, old_oid)) = prev_owner {
-                    let still_owned = m
+                    let still_owned = core
+                        .orders
                         .values()
                         .any(|o| o.account_id == old_acc && o.order_id == old_oid);
                     if !still_owned {
-                        stale_oid_owner = Some((old_acc, old_oid));
+                        core.unindex_oid(&old_acc, &old_oid);
                     }
                 }
                 is_term && self.terminal_count.load(std::sync::atomic::Ordering::Acquire) > MAX_TERMINAL_ORDERS
@@ -726,26 +746,6 @@ impl OrderStore {
                 false
             }
         };
-        if let Some((old_acc, old_oid)) = stale_oid_owner {
-            crate::core::util::write_recover(&self.oid_to_cloid)
-                .remove(&(old_acc.clone(), old_oid.clone()));
-            let mut owners_map = crate::core::util::write_recover(&self.oid_owners);
-            if let Some(owners) = owners_map.get_mut(&old_oid) {
-                owners.retain(|a| a != &old_acc);
-                if owners.is_empty() {
-                    owners_map.remove(&old_oid);
-                }
-            }
-        }
-        if let Some(((acc, oid), cloid_val)) = plain_oid_idx {
-            crate::core::util::write_recover(&self.oid_to_cloid)
-                .insert((acc.clone(), oid.clone()), cloid_val);
-            let mut owners_map = crate::core::util::write_recover(&self.oid_owners);
-            let owners = owners_map.entry(oid).or_default();
-            if !owners.iter().any(|a| a == &acc) {
-                owners.push(acc);
-            }
-        }
         if let Some(updated_info) = post_insert_info {
             self.after_order_change(&updated_info);
         } else if need_evict {
@@ -786,8 +786,8 @@ impl OrderStore {
             return None;
         }
         let transitioned = {
-            let mut m = crate::core::util::write_recover(&self.orders);
-            let cur = m.get_mut(client_order_id)?;
+            let mut core = crate::core::util::write_recover(&self.core);
+            let cur = core.orders.get_mut(client_order_id)?;
             if !allowed.contains(&cur.status) {
                 return None;
             }
@@ -798,8 +798,10 @@ impl OrderStore {
                 return None;
             }
             let has_real_fill = {
-                let f = crate::core::util::read_recover(&self.fills);
-                f.get(client_order_id)
+                let ledger = crate::core::util::read_recover(&self.fills);
+                ledger
+                    .fills
+                    .get(client_order_id)
                     .is_some_and(|trades| trades.iter().any(|t| !t.trade_id.starts_with("local:")))
             };
             if has_real_fill {
@@ -807,8 +809,9 @@ impl OrderStore {
             }
             cur.transition(OrderStatus::Failed, now_ts).ok()?;
             cur.error = Some(error_message);
-            self.push_terminal_order(&cur.client_order_id);
-            cur.clone()
+            let out = cur.clone();
+            self.push_terminal_order_locked(&mut core, &out.client_order_id);
+            out
         };
         self.after_order_change(&transitioned);
         Some(transitioned)
@@ -836,41 +839,49 @@ impl OrderStore {
 
     #[cfg(test)]
     pub(crate) fn test_overwrite_order(&self, info: OrderInfo) {
-        crate::core::util::write_recover(&self.orders)
+        crate::core::util::write_recover(&self.core)
+            .orders
             .insert(info.client_order_id.clone(), info);
     }
 
     /// Remove `cloid` ONLY if it is still in `OrderStatus::Pending` (used by
     /// cancel-safety RAII guards before a request is submitted to the exchange).
     pub fn remove_if_pending(&self, cloid: &str) {
-        let mut m = crate::core::util::write_recover(&self.orders);
-        if m.get(cloid).is_some_and(|o| o.status == OrderStatus::Pending) {
-            m.remove(cloid);
+        let mut core = crate::core::util::write_recover(&self.core);
+        if core
+            .orders
+            .get(cloid)
+            .is_some_and(|o| o.status == OrderStatus::Pending)
+        {
+            core.orders.remove(cloid);
         }
     }
 
     pub fn get(&self, cloid: &str) -> Option<OrderInfo> {
-        crate::core::util::read_recover(&self.orders).get(cloid).cloned()
+        crate::core::util::read_recover(&self.core)
+            .orders
+            .get(cloid)
+            .cloned()
     }
 
     /// Account-isolated O(1) lookup by `(account_id, order_id)` via
     /// `oid_to_cloid` index, preventing cross-venue/cross-account oid collisions.
-    /// Drops `oid_to_cloid` read lock before reading `orders` to preserve acyclic lock order.
     pub fn get_by_account_oid(&self, account_id: &str, oid: &str) -> Option<OrderInfo> {
         if oid.is_empty() {
             return None;
         }
-        let cloid = crate::core::util::read_recover(&self.oid_to_cloid)
+        let core = crate::core::util::read_recover(&self.core);
+        if let Some(cloid) = core
+            .oid_to_cloid
             .get(&(account_id.to_string(), oid.to_string()))
-            .cloned();
-        if let Some(cloid) = cloid {
-            if let Some(order) = self.get(&cloid) {
+        {
+            if let Some(order) = core.orders.get(cloid) {
                 if order.account_id == account_id {
-                    return Some(order);
+                    return Some(order.clone());
                 }
             }
         }
-        crate::core::util::read_recover(&self.orders)
+        core.orders
             .values()
             .find(|o| o.account_id == account_id && !o.order_id.is_empty() && o.order_id == oid)
             .cloned()
@@ -880,25 +891,29 @@ impl OrderStore {
     /// Returns `true` when an order identified by `cloid` and/or `oid` is already
     /// tracked in this store under any `account_id` other than `my_account_id`.
     pub fn is_owned_by_other_account(&self, my_account_id: &str, cloid: &str, oid: &str) -> bool {
-        if !cloid.is_empty() || !oid.is_empty() {
-            let orders = crate::core::util::read_recover(&self.orders);
-            if !cloid.is_empty()
-                && orders
-                    .get(cloid)
-                    .is_some_and(|o| o.account_id != my_account_id)
-            {
-                return true;
-            }
-            if !oid.is_empty()
-                && orders
-                    .get(oid)
-                    .is_some_and(|o| o.account_id != my_account_id)
-            {
-                return true;
-            }
+        if cloid.is_empty() && oid.is_empty() {
+            return false;
+        }
+        let core = crate::core::util::read_recover(&self.core);
+        if !cloid.is_empty()
+            && core
+                .orders
+                .get(cloid)
+                .is_some_and(|o| o.account_id != my_account_id)
+        {
+            return true;
+        }
+        if !oid.is_empty()
+            && core
+                .orders
+                .get(oid)
+                .is_some_and(|o| o.account_id != my_account_id)
+        {
+            return true;
         }
         !oid.is_empty()
-            && crate::core::util::read_recover(&self.oid_owners)
+            && core
+                .oid_owners
                 .get(oid)
                 .is_some_and(|owners| owners.iter().any(|acc| acc != my_account_id))
     }
@@ -909,7 +924,8 @@ impl OrderStore {
     /// child orders), excluding resting TP/SL protection orders (`trigger_px.is_some()`)
     /// and `Unresolved` (checked separately).
     pub fn has_active_for_origin(&self, origin: &str) -> bool {
-        crate::core::util::read_recover(&self.orders)
+        crate::core::util::read_recover(&self.core)
+            .orders
             .values()
             .any(|o| {
                 origin_matches_prefix(&o.origin, origin)
@@ -926,7 +942,8 @@ impl OrderStore {
 
     /// True when `account_id` has any non-terminal order in the store.
     pub fn has_active_for_account(&self, account_id: &str) -> bool {
-        crate::core::util::read_recover(&self.orders)
+        crate::core::util::read_recover(&self.core)
+            .orders
             .values()
             .any(|o| o.account_id == account_id && !o.status.is_terminal())
     }
@@ -939,7 +956,8 @@ impl OrderStore {
         account_id: &str,
         symbol: &str,
     ) -> bool {
-        crate::core::util::read_recover(&self.orders)
+        crate::core::util::read_recover(&self.core)
+            .orders
             .values()
             .any(|o| {
                 o.account_id == account_id
@@ -950,7 +968,8 @@ impl OrderStore {
 
     /// Non-terminal orders for a single `account_id` (filters under read lock, zero full-store sort).
     pub fn list_open_for_account(&self, account_id: &str) -> Vec<OrderInfo> {
-        crate::core::util::read_recover(&self.orders)
+        crate::core::util::read_recover(&self.core)
+            .orders
             .values()
             .filter(|o| o.account_id == account_id && !o.status.is_terminal())
             .cloned()
@@ -965,7 +984,8 @@ impl OrderStore {
         min_age_ms: i64,
         in_flight_grace_ms: i64,
     ) -> Vec<OrderInfo> {
-        let candidates: Vec<OrderInfo> = crate::core::util::read_recover(&self.orders)
+        let candidates: Vec<OrderInfo> = crate::core::util::read_recover(&self.core)
+            .orders
             .values()
             .filter(|o| {
                 o.account_id == account_id
@@ -984,73 +1004,67 @@ impl OrderStore {
             .collect()
     }
 
-    /// Snapshot of keys currently present in `self.orders` (single read lock).
+    /// Snapshot of keys currently present in `self.core.orders` (single read lock).
     pub fn present_cloids(&self) -> HashSet<String> {
-        crate::core::util::read_recover(&self.orders)
+        crate::core::util::read_recover(&self.core)
+            .orders
             .keys()
             .cloned()
             .collect()
     }
 
-    /// Purge all in-memory state associated with `account_id` (orders,
-    /// `oid_to_cloid`, fills, `last_snapshot_at`, `fill_watermarks`,
-    /// `unresolved_attempts`, `terminal_queue`, and `order_notifiers`).
+    /// Purge all in-memory state associated with `account_id` across `core`, `fills`,
+    /// and `ephemeral` in strict acyclic lock order.
     pub fn remove_account(&self, account_id: &str) {
         let removed_keys: Vec<(String, String)> = {
-            let mut m = crate::core::util::write_recover(&self.orders);
+            let mut core = crate::core::util::write_recover(&self.core);
             let mut keys = Vec::new();
             let mut cloid_set = HashSet::new();
-            for (cloid, o) in m.iter() {
+            for (cloid, o) in core.orders.iter() {
                 if o.account_id == account_id {
                     keys.push((cloid.clone(), o.order_id.clone()));
                     cloid_set.insert(cloid.clone());
                 }
             }
             if !cloid_set.is_empty() {
-                m.retain(|_, o| o.account_id != account_id);
-                let mut q = crate::core::util::lock_recover(&self.terminal_queue);
-                q.retain(|cloid| !cloid_set.contains(cloid));
+                core.orders.retain(|_, o| o.account_id != account_id);
+                core.terminal_queue
+                    .retain(|cloid| !cloid_set.contains(cloid));
                 self.terminal_count
-                    .store(q.len(), std::sync::atomic::Ordering::Release);
+                    .store(core.terminal_queue.len(), std::sync::atomic::Ordering::Release);
             }
-            keys
-        };
-        {
-            let mut idx = crate::core::util::write_recover(&self.oid_to_cloid);
-            idx.retain(|(acc, _), _| acc != account_id);
-        }
-        {
-            let mut owners_map = crate::core::util::write_recover(&self.oid_owners);
-            owners_map.retain(|_, owners| {
+            core.oid_to_cloid.retain(|(acc, _), _| acc != account_id);
+            core.oid_owners.retain(|_, owners| {
                 owners.retain(|acc| acc != account_id);
                 !owners.is_empty()
             });
-        }
+            keys
+        };
         {
-            let mut f = crate::core::util::write_recover(&self.fills);
+            let mut ledger = crate::core::util::write_recover(&self.fills);
             let mut removed_rows = 0usize;
             for (cloid, oid) in &removed_keys {
-                if let Some(v) = f.remove(cloid) {
+                if let Some(v) = ledger.fills.remove(cloid) {
                     removed_rows = removed_rows.saturating_add(v.len());
                 }
                 if !oid.is_empty() {
-                    if let Some(trades) = f.get_mut(oid) {
+                    if let Some(trades) = ledger.fills.get_mut(oid) {
                         let before = trades.len();
                         trades.retain(|t| t.account_id != account_id);
                         removed_rows = removed_rows.saturating_add(before - trades.len());
                         if trades.is_empty() {
-                            f.remove(oid);
+                            ledger.fills.remove(oid);
                         }
                     }
                 }
             }
-            f.retain(|_, trades| {
+            ledger.fills.retain(|_, trades| {
                 let before = trades.len();
                 trades.retain(|t| t.account_id != account_id);
                 removed_rows = removed_rows.saturating_add(before - trades.len());
                 !trades.is_empty()
             });
-            if f.is_empty() {
+            if ledger.fills.is_empty() {
                 self.total_fill_rows
                     .store(0, std::sync::atomic::Ordering::Release);
                 self.has_fills
@@ -1059,36 +1073,40 @@ impl OrderStore {
                 let cur = self
                     .total_fill_rows
                     .load(std::sync::atomic::Ordering::Relaxed);
-                self.total_fill_rows
-                    .store(cur.saturating_sub(removed_rows), std::sync::atomic::Ordering::Release);
+                self.total_fill_rows.store(
+                    cur.saturating_sub(removed_rows),
+                    std::sync::atomic::Ordering::Release,
+                );
+            }
+            ledger.watermarks.retain(|(acc, _), _| acc != account_id);
+            if ledger.watermarks.is_empty() {
+                self.has_watermarks
+                    .store(false, std::sync::atomic::Ordering::Release);
             }
         }
-        {
-            crate::core::util::lock_recover(&self.last_snapshot_at).remove(account_id);
-        }
-        {
-            crate::core::util::lock_recover(&self.fill_watermarks)
-                .retain(|(acc, _), _| acc != account_id);
-        }
-        {
-            {
-                let mut vb = crate::core::util::lock_recover(&self.vwap_backfill_attempts);
-                for (cloid, _) in &removed_keys {
-                    vb.remove(cloid);
+        let woken: Vec<Arc<tokio::sync::Notify>> = {
+            let mut e = crate::core::util::lock_recover(&self.ephemeral);
+            e.last_snapshot_at.remove(account_id);
+            let mut to_wake = Vec::new();
+            for (cloid, _) in &removed_keys {
+                e.vwap_backfill_attempts.remove(cloid);
+                e.unresolved_attempts.remove(cloid);
+                if let Some(n) = e.order_notifiers.remove(cloid) {
+                    to_wake.push(n);
                 }
             }
-            let mut ua = crate::core::util::lock_recover(&self.unresolved_attempts);
-            for (cloid, _) in &removed_keys {
-                ua.remove(cloid);
+            if e.order_notifiers.is_empty() {
+                self.has_notifiers
+                    .store(false, std::sync::atomic::Ordering::Release);
             }
-        }
-        {
-            let mut notifiers = crate::core::util::lock_recover(&self.order_notifiers);
-            for (cloid, _) in &removed_keys {
-                if let Some(n) = notifiers.remove(cloid) {
-                    n.notify_waiters();
-                }
+            if e.unresolved_attempts.is_empty() {
+                self.has_unresolved_attempts
+                    .store(false, std::sync::atomic::Ordering::Release);
             }
+            to_wake
+        };
+        for n in woken {
+            n.notify_waiters();
         }
     }
 
@@ -1101,8 +1119,8 @@ impl OrderStore {
         now: i64,
         gate_ms: i64,
     ) -> Option<(String, u64)> {
-        let guard = crate::core::util::read_recover(&self.orders);
-        guard.values().find_map(|o| {
+        let guard = crate::core::util::read_recover(&self.core);
+        guard.orders.values().find_map(|o| {
             let age = now - o.updated_at;
             (origin_matches_prefix(&o.origin, origin)
                 && o.status == OrderStatus::Unresolved
@@ -1111,10 +1129,10 @@ impl OrderStore {
         })
     }
 
-
     /// All records, newest first.
     pub fn list(&self) -> Vec<OrderInfo> {
-        let mut out: Vec<OrderInfo> = crate::core::util::read_recover(&self.orders)
+        let mut out: Vec<OrderInfo> = crate::core::util::read_recover(&self.core)
+            .orders
             .values()
             .cloned()
             .collect();
@@ -1125,7 +1143,8 @@ impl OrderStore {
     /// Non-terminal records (Open / PartiallyFilled / Submitted /
     /// Unresolved), newest first (P7: filter under read lock before cloning).
     pub fn list_open(&self) -> Vec<OrderInfo> {
-        let mut out: Vec<OrderInfo> = crate::core::util::read_recover(&self.orders)
+        let mut out: Vec<OrderInfo> = crate::core::util::read_recover(&self.core)
+            .orders
             .values()
             .filter(|o| !o.status.is_terminal())
             .cloned()
@@ -1139,8 +1158,8 @@ impl OrderStore {
     /// `:orphan`) are folded into their parent `strategy:<id>` key.
     pub fn counts_by_origin(&self) -> HashMap<String, usize> {
         let mut counts = HashMap::new();
-        let m = crate::core::util::read_recover(&self.orders);
-        for o in m.values() {
+        let core = crate::core::util::read_recover(&self.core);
+        for o in core.orders.values() {
             let key = if let Some(rest) = o.origin.strip_prefix("strategy:") {
                 if let Some(colon) = rest.find(':') {
                     &o.origin[.."strategy:".len() + colon]
@@ -1159,7 +1178,8 @@ impl OrderStore {
     /// child orders) is currently in `OrderStatus::Unresolved` (age-unbounded:
     /// never expires at 60s).
     pub fn has_any_unresolved_for_origin(&self, origin: &str) -> bool {
-        crate::core::util::read_recover(&self.orders)
+        crate::core::util::read_recover(&self.core)
+            .orders
             .values()
             .any(|o| origin_matches_prefix(&o.origin, origin) && o.status == OrderStatus::Unresolved)
     }
@@ -1167,6 +1187,7 @@ impl OrderStore {
     /// All recorded fills, newest first.
     pub fn list_fills(&self) -> Vec<TradeInfo> {
         let mut out: Vec<TradeInfo> = crate::core::util::read_recover(&self.fills)
+            .fills
             .values()
             .flatten()
             .cloned()
@@ -1195,8 +1216,8 @@ impl OrderStore {
         let mut order_expected_qty: HashMap<String, f64> = HashMap::new();
         let mut oid_to_cloid: HashMap<(String, String), String> = HashMap::new();
         {
-            let orders_guard = crate::core::util::read_recover(&self.orders);
-            for (cloid, o) in orders_guard.iter() {
+            let core_guard = crate::core::util::read_recover(&self.core);
+            for (cloid, o) in core_guard.orders.iter() {
                 if !origin_matches_prefix(&o.origin, expected_origin) {
                     continue;
                 }
@@ -1226,7 +1247,7 @@ impl OrderStore {
         let mut seen_trade_keys: HashSet<(String, String, String)> = HashSet::new();
         {
             let fills_guard = crate::core::util::read_recover(&self.fills);
-            for (bucket_key, list) in fills_guard.iter() {
+            for (bucket_key, list) in fills_guard.fills.iter() {
                 let bucket_is_known = order_expected_qty.contains_key(bucket_key);
                 for f in list {
                     let resolved_cloid = if bucket_is_known {
@@ -1295,8 +1316,8 @@ impl OrderStore {
             return;
         }
         let updated = {
-            let mut m = crate::core::util::write_recover(&self.orders);
-            m.get_mut(cloid).and_then(|o| {
+            let mut core = crate::core::util::write_recover(&self.core);
+            core.orders.get_mut(cloid).and_then(|o| {
                 let changed = o
                     .average_fill_price
                     .map(|prev| (prev - vwap).abs() > 1e-12)
@@ -1316,7 +1337,8 @@ impl OrderStore {
     }
 
     fn active_order_cloids(&self) -> HashSet<String> {
-        crate::core::util::read_recover(&self.orders)
+        crate::core::util::read_recover(&self.core)
+            .orders
             .iter()
             .filter(|(_, o)| !o.status.is_terminal())
             .map(|(k, _)| k.clone())
@@ -1361,7 +1383,8 @@ impl OrderStore {
         }
         let replace_local = fills.iter().any(|f| !f.trade_id.starts_with("local:"));
         let active_cloids = if self.has_fills.load(std::sync::atomic::Ordering::Acquire) {
-            let need_active = crate::core::util::read_recover(&self.fills).len() >= MAX_FILL_BUCKETS;
+            let need_active =
+                crate::core::util::read_recover(&self.fills).fills.len() >= MAX_FILL_BUCKETS;
             if need_active {
                 Some(self.active_order_cloids())
             } else {
@@ -1374,13 +1397,13 @@ impl OrderStore {
         let mut removed_local = false;
         let mut real_vwap: Option<f64> = None;
         {
-            let mut m = crate::core::util::write_recover(&self.fills);
+            let mut ledger = crate::core::util::write_recover(&self.fills);
             self.has_fills
                 .store(true, std::sync::atomic::Ordering::Release);
             let mut total_rows = self
                 .total_fill_rows
                 .load(std::sync::atomic::Ordering::Relaxed);
-            let entry = m.entry(cloid.to_string()).or_default();
+            let entry = ledger.fills.entry(cloid.to_string()).or_default();
             if replace_local {
                 let before = entry.len();
                 entry.retain(|e| !e.trade_id.starts_with("local:"));
@@ -1403,10 +1426,11 @@ impl OrderStore {
             if always_compute_vwap || replace_local {
                 real_vwap = vwap_of_real_fills(entry);
             }
-            if m.len() > MAX_FILL_BUCKETS || total_rows > MAX_FILL_ROWS {
+            if ledger.fills.len() > MAX_FILL_BUCKETS || total_rows > MAX_FILL_ROWS {
                 let empty = HashSet::new();
                 let active_ref = active_cloids.as_ref().unwrap_or(&empty);
-                total_rows = Self::prune_fills_locked(&mut m, active_ref, cloid, total_rows);
+                total_rows =
+                    Self::prune_fills_locked(&mut ledger.fills, active_ref, cloid, total_rows);
             }
             self.total_fill_rows
                 .store(total_rows, std::sync::atomic::Ordering::Release);
@@ -1438,7 +1462,8 @@ impl OrderStore {
             return;
         }
         let active_cloids = {
-            let need_active = crate::core::util::read_recover(&self.fills).len() >= MAX_FILL_BUCKETS;
+            let need_active =
+                crate::core::util::read_recover(&self.fills).fills.len() >= MAX_FILL_BUCKETS;
             if need_active {
                 Some(self.active_order_cloids())
             } else {
@@ -1446,13 +1471,13 @@ impl OrderStore {
             }
         };
         let stored = {
-            let mut m = crate::core::util::write_recover(&self.fills);
+            let mut ledger = crate::core::util::write_recover(&self.fills);
             self.has_fills
                 .store(true, std::sync::atomic::Ordering::Release);
             let mut total_rows = self
                 .total_fill_rows
                 .load(std::sync::atomic::Ordering::Relaxed);
-            let entry = m.entry(cloid.to_string()).or_default();
+            let entry = ledger.fills.entry(cloid.to_string()).or_default();
             if entry.iter().any(|e| !e.trade_id.starts_with("local:")) {
                 return;
             }
@@ -1460,10 +1485,10 @@ impl OrderStore {
             entry.clear();
             entry.push(fill.clone());
             total_rows = total_rows.saturating_sub(old_len).saturating_add(1);
-            if m.len() > MAX_FILL_BUCKETS || total_rows > MAX_FILL_ROWS {
+            if ledger.fills.len() > MAX_FILL_BUCKETS || total_rows > MAX_FILL_ROWS {
                 let empty = HashSet::new();
                 total_rows = Self::prune_fills_locked(
-                    &mut m,
+                    &mut ledger.fills,
                     active_cloids.as_ref().unwrap_or(&empty),
                     cloid,
                     total_rows,
@@ -1482,8 +1507,8 @@ impl OrderStore {
 
     /// Volume-weighted average price of real (non-synthetic) fills for `cloid`.
     pub fn real_fill_vwap(&self, cloid: &str) -> Option<f64> {
-        let m = crate::core::util::read_recover(&self.fills);
-        let entry = m.get(cloid)?;
+        let ledger = crate::core::util::read_recover(&self.fills);
+        let entry = ledger.fills.get(cloid)?;
         vwap_of_real_fills(entry)
     }
 
@@ -1608,7 +1633,8 @@ impl OrderStore {
             }
             live.push(row);
         }
-        let missing: Vec<OrderInfo> = crate::core::util::read_recover(&self.orders)
+        let missing: Vec<OrderInfo> = crate::core::util::read_recover(&self.core)
+            .orders
             .values()
             .filter(|r| {
                 r.account_id == account_id
@@ -1665,21 +1691,23 @@ impl OrderStore {
             .map(|o| o.client_order_id.clone())
     }
 
+    fn snapshot_in_flight(&self) -> Option<HashSet<String>> {
+        let e = crate::core::util::lock_recover(&self.ephemeral);
+        if e.in_flight_writes.is_empty() {
+            None
+        } else {
+            Some(e.in_flight_writes.clone())
+        }
+    }
+
     pub fn has_unresolved_duplicate(&self, q: &DuplicateOrderQuery<'_>) -> Option<String> {
-        let in_flight = {
-            let g = crate::core::util::lock_recover(&self.in_flight_writes);
-            if g.is_empty() {
-                None
-            } else {
-                Some(g.clone())
-            }
-        };
-        let orders = crate::core::util::read_recover(&self.orders);
-        Self::find_unresolved_duplicate_locked(&orders, in_flight.as_ref(), q)
+        let in_flight = self.snapshot_in_flight();
+        let core = crate::core::util::read_recover(&self.core);
+        Self::find_unresolved_duplicate_locked(&core.orders, in_flight.as_ref(), q)
     }
 
     /// Atomically check for an unresolved duplicate and insert `info` under the
-    /// same `orders` write lock, eliminating the check-then-insert TOCTOU race.
+    /// same `core` write lock, eliminating the check-then-insert TOCTOU race.
     /// Returns `Err(dup_cloid)` if an unresolved duplicate already exists.
     pub fn try_insert_if_no_unresolved_duplicate(
         &self,
@@ -1687,18 +1715,11 @@ impl OrderStore {
         dup_price: f64,
     ) -> Result<(), String> {
         sanitize_order_fields(&mut info);
-        let in_flight = {
-            let g = crate::core::util::lock_recover(&self.in_flight_writes);
-            if g.is_empty() {
-                None
-            } else {
-                Some(g.clone())
-            }
-        };
+        let in_flight = self.snapshot_in_flight();
         let inserted = {
-            let mut m = crate::core::util::write_recover(&self.orders);
+            let mut core = crate::core::util::write_recover(&self.core);
             if let Some(dup) = Self::find_unresolved_duplicate_locked(
-                &m,
+                &core.orders,
                 in_flight.as_ref(),
                 &DuplicateOrderQuery {
                     account_id: &info.account_id,
@@ -1714,15 +1735,19 @@ impl OrderStore {
             ) {
                 return Err(dup);
             }
-            let was_terminal = m
+            let was_terminal = core
+                .orders
                 .get(&info.client_order_id)
                 .map(|e| e.status.is_terminal())
                 .unwrap_or(false);
             if !was_terminal {
                 if info.status.is_terminal() {
-                    self.push_terminal_order(&info.client_order_id);
+                    self.push_terminal_order_locked(&mut core, &info.client_order_id);
                 }
-                m.insert(info.client_order_id.clone(), info.clone());
+                if !info.order_id.is_empty() {
+                    core.index_oid(&info.account_id, &info.order_id, &info.client_order_id);
+                }
+                core.orders.insert(info.client_order_id.clone(), info.clone());
                 true
             } else {
                 false
@@ -1735,7 +1760,7 @@ impl OrderStore {
     }
 
     /// Atomically check both legs of an atomic TP/SL pair for unresolved
-    /// duplicates and insert both under the same `orders` write lock so a
+    /// duplicates and insert both under the same `core` write lock so a
     /// collision on the second leg never leaves an orphaned `Submitted` first leg.
     pub fn try_insert_pair_if_no_unresolved_duplicate(
         &self,
@@ -1746,18 +1771,11 @@ impl OrderStore {
     ) -> Result<(), (&'static str, String)> {
         sanitize_order_fields(&mut sl);
         sanitize_order_fields(&mut tp);
-        let in_flight = {
-            let g = crate::core::util::lock_recover(&self.in_flight_writes);
-            if g.is_empty() {
-                None
-            } else {
-                Some(g.clone())
-            }
-        };
+        let in_flight = self.snapshot_in_flight();
         let (sl_inserted, tp_inserted) = {
-            let mut m = crate::core::util::write_recover(&self.orders);
+            let mut core = crate::core::util::write_recover(&self.core);
             if let Some(dup) = Self::find_unresolved_duplicate_locked(
-                &m,
+                &core.orders,
                 in_flight.as_ref(),
                 &DuplicateOrderQuery {
                     account_id: &sl.account_id,
@@ -1774,7 +1792,7 @@ impl OrderStore {
                 return Err(("sl", dup));
             }
             if let Some(dup) = Self::find_unresolved_duplicate_locked(
-                &m,
+                &core.orders,
                 in_flight.as_ref(),
                 &DuplicateOrderQuery {
                     account_id: &tp.account_id,
@@ -1790,28 +1808,36 @@ impl OrderStore {
             ) {
                 return Err(("tp", dup));
             }
-            let sl_was_terminal = m
+            let sl_was_terminal = core
+                .orders
                 .get(&sl.client_order_id)
                 .map(|e| e.status.is_terminal())
                 .unwrap_or(false);
-            let tp_was_terminal = m
+            let tp_was_terminal = core
+                .orders
                 .get(&tp.client_order_id)
                 .map(|e| e.status.is_terminal())
                 .unwrap_or(false);
             let mut inserted_sl = false;
             if !sl_was_terminal {
                 if sl.status.is_terminal() {
-                    self.push_terminal_order(&sl.client_order_id);
+                    self.push_terminal_order_locked(&mut core, &sl.client_order_id);
                 }
-                m.insert(sl.client_order_id.clone(), sl.clone());
+                if !sl.order_id.is_empty() {
+                    core.index_oid(&sl.account_id, &sl.order_id, &sl.client_order_id);
+                }
+                core.orders.insert(sl.client_order_id.clone(), sl.clone());
                 inserted_sl = true;
             }
             let mut inserted_tp = false;
             if !tp_was_terminal {
                 if tp.status.is_terminal() {
-                    self.push_terminal_order(&tp.client_order_id);
+                    self.push_terminal_order_locked(&mut core, &tp.client_order_id);
                 }
-                m.insert(tp.client_order_id.clone(), tp.clone());
+                if !tp.order_id.is_empty() {
+                    core.index_oid(&tp.account_id, &tp.order_id, &tp.client_order_id);
+                }
+                core.orders.insert(tp.client_order_id.clone(), tp.clone());
                 inserted_tp = true;
             }
             (inserted_sl, inserted_tp)
@@ -1829,19 +1855,24 @@ impl OrderStore {
     /// the running total. Only an explicit `unknownOid` reaches
     /// here — transport / HTTP / parse failures never call it.
     pub fn unknown_oid_strike(&self, cloid: &str, now_ms: i64) -> u32 {
-        let mut m = crate::core::util::lock_recover(&self.unresolved_attempts);
+        let mut e = crate::core::util::lock_recover(&self.ephemeral);
         self.has_unresolved_attempts
             .store(true, std::sync::atomic::Ordering::Release);
-        let e = m.entry(cloid.to_string()).or_insert((0, 0));
-        e.0 += 1;
-        e.1 = now_ms;
-        e.0
+        let entry = e
+            .unresolved_attempts
+            .entry(cloid.to_string())
+            .or_insert((0, 0));
+        entry.0 += 1;
+        entry.1 = now_ms;
+        entry.0
     }
 
     /// Record a VWAP fill-backfill attempt for `client_order_id`, returning `true`
     /// while under `max_attempts` and bounding the map to `max_keys` entries.
     pub fn clear_vwap_backfill_attempt(&self, client_order_id: &str) {
-        crate::core::util::lock_recover(&self.vwap_backfill_attempts).remove(client_order_id);
+        crate::core::util::lock_recover(&self.ephemeral)
+            .vwap_backfill_attempts
+            .remove(client_order_id);
     }
 
     pub fn try_claim_vwap_backfill(
@@ -1851,11 +1882,14 @@ impl OrderStore {
         max_keys: usize,
     ) -> bool {
         let present = {
-            let need_prune = crate::core::util::lock_recover(&self.vwap_backfill_attempts).len()
+            let need_prune = crate::core::util::lock_recover(&self.ephemeral)
+                .vwap_backfill_attempts
+                .len()
                 >= max_keys;
             need_prune.then(|| self.present_cloids())
         };
-        let mut m = crate::core::util::lock_recover(&self.vwap_backfill_attempts);
+        let mut e = crate::core::util::lock_recover(&self.ephemeral);
+        let m = &mut e.vwap_backfill_attempts;
         if m.len() >= max_keys {
             if let Some(ref present_set) = present {
                 m.retain(|k, _| present_set.contains(k));
@@ -1888,9 +1922,9 @@ impl OrderStore {
         {
             return;
         }
-        let mut m = crate::core::util::lock_recover(&self.unresolved_attempts);
-        m.remove(cloid);
-        if m.is_empty() {
+        let mut e = crate::core::util::lock_recover(&self.ephemeral);
+        e.unresolved_attempts.remove(cloid);
+        if e.unresolved_attempts.is_empty() {
             self.has_unresolved_attempts
                 .store(false, std::sync::atomic::Ordering::Release);
         }
@@ -1899,7 +1933,8 @@ impl OrderStore {
     /// Drop strike entries not updated for over 10 minutes (F4):
     /// the table must not grow with runtime.
     pub fn prune_unknown_oid_strikes(&self, now_ms: i64) {
-        crate::core::util::lock_recover(&self.unresolved_attempts)
+        crate::core::util::lock_recover(&self.ephemeral)
+            .unresolved_attempts
             .retain(|_, (_, ts)| now_ms - *ts <= 600_000);
     }
 
@@ -1909,8 +1944,8 @@ impl OrderStore {
     /// inserted as-is. Returns the merged record.
     pub fn apply_query(&self, queried: &OrderInfo) -> OrderInfo {
         let (result, changed) = {
-            let mut m = crate::core::util::write_recover(&self.orders);
-            if let Some(stored) = m.get_mut(&queried.client_order_id) {
+            let mut core = crate::core::util::write_recover(&self.core);
+            if let Some(stored) = core.orders.get_mut(&queried.client_order_id) {
                 // C5: terminal state is immutable — never overwrite a terminal record.
                 // Exception: backfill a previously missing average_fill_price when the
                 // authoritative query reports a valid positive finite price.
@@ -2010,19 +2045,33 @@ impl OrderStore {
                     {
                         self.clear_unknown_oid(&queried.client_order_id);
                     }
-                    if merged.status.is_terminal() {
-                        self.push_terminal_order(&queried.client_order_id);
-                    }
+                    let newly_terminal = merged.status.is_terminal();
+                    let oid_to_index = (!merged.order_id.is_empty())
+                        .then(|| (merged.account_id.clone(), merged.order_id.clone()));
                     *stored = merged.clone();
+                    if newly_terminal {
+                        self.push_terminal_order_locked(&mut core, &queried.client_order_id);
+                    }
+                    if let Some((acc, oid)) = oid_to_index {
+                        core.index_oid(&acc, &oid, &queried.client_order_id);
+                    }
                     (merged, true)
                 }
             } else {
                 let mut inserted = queried.clone();
                 sanitize_order_fields(&mut inserted);
                 if inserted.status.is_terminal() {
-                    self.push_terminal_order(&inserted.client_order_id);
+                    self.push_terminal_order_locked(&mut core, &inserted.client_order_id);
                 }
-                m.insert(inserted.client_order_id.clone(), inserted.clone());
+                if !inserted.order_id.is_empty() {
+                    core.index_oid(
+                        &inserted.account_id,
+                        &inserted.order_id,
+                        &inserted.client_order_id,
+                    );
+                }
+                core.orders
+                    .insert(inserted.client_order_id.clone(), inserted.clone());
                 (inserted, true)
             }
         };
@@ -2225,11 +2274,11 @@ mod tests {
         }
         assert_eq!(capped.list_fills().len(), MAX_TERMINAL_ORDERS);
         assert!(
-            capped.order_notifiers.lock().unwrap().len() <= MAX_TERMINAL_ORDERS,
+            capped.ephemeral.lock().unwrap().order_notifiers.len() <= MAX_TERMINAL_ORDERS,
             "order_notifiers must be bounded by MAX_TERMINAL_ORDERS"
         );
         assert!(
-            capped.fill_watermarks.lock().unwrap().len() <= MAX_TERMINAL_ORDERS,
+            capped.fills.read().unwrap().watermarks.len() <= MAX_TERMINAL_ORDERS,
             "fill_watermarks must be bounded by MAX_TERMINAL_ORDERS"
         );
     }
@@ -2296,7 +2345,7 @@ mod tests {
             OrderStatus::Filled
         );
         assert_eq!(
-            crate::core::util::lock_recover(&store.terminal_queue).len(),
+            crate::core::util::read_recover(&store.core).terminal_queue.len(),
             1
         );
 
@@ -2333,7 +2382,7 @@ mod tests {
             );
         }
         assert_eq!(
-            crate::core::util::lock_recover(&store.terminal_queue).len(),
+            crate::core::util::read_recover(&store.core).terminal_queue.len(),
             MAX_TERMINAL_ORDERS
         );
         assert_eq!(
@@ -2629,17 +2678,17 @@ mod tests {
         assert!(store.get("cloid-a1-term").is_none());
         assert!(store.get_by_account_oid("acc-1", "oid-cloid-a1-open").is_none());
         assert!(store.list_fills().iter().all(|f| f.account_id != "acc-1"));
-        assert!(crate::core::util::lock_recover(&store.last_snapshot_at)
-            .get("acc-1")
-            .is_none());
-        assert!(crate::core::util::lock_recover(&store.fill_watermarks)
+        assert!(!crate::core::util::lock_recover(&store.ephemeral)
+            .last_snapshot_at
+            .contains_key("acc-1"));
+        assert!(crate::core::util::read_recover(&store.fills).watermarks
             .keys()
             .all(|(acc, _)| acc != "acc-1"));
-        assert!(crate::core::util::lock_recover(&store.unresolved_attempts)
-            .get("cloid-a1-open")
-            .is_none());
+        assert!(!crate::core::util::lock_recover(&store.ephemeral)
+            .unresolved_attempts
+            .contains_key("cloid-a1-open"));
         assert_eq!(
-            crate::core::util::lock_recover(&store.terminal_queue).len(),
+            crate::core::util::read_recover(&store.core).terminal_queue.len(),
             1
         );
         assert_eq!(
@@ -3178,7 +3227,7 @@ mod prop_tests {
                 let order_key = format!("0x{oid:016x}");
                 let trade_key = format!("t-{tid}");
                 let _ = store.note_applied_trade_fill("acc-1", &order_key, &trade_key, sz);
-                let len = crate::core::util::lock_recover(&store.fill_watermarks).len();
+                let len = crate::core::util::read_recover(&store.fills).watermarks.len();
                 prop_assert!(
                     len <= MAX_FILL_WATERMARKS,
                     "fill_watermarks len {len} exceeded cap {MAX_FILL_WATERMARKS}"
@@ -3284,7 +3333,7 @@ mod prop_tests {
 
             let all = store.list();
             let actual_terminal = all.iter().filter(|o| o.status.is_terminal()).count();
-            let queue_len = crate::core::util::lock_recover(&store.terminal_queue).len();
+            let queue_len = crate::core::util::read_recover(&store.core).terminal_queue.len();
             let atomic_count = store
                 .terminal_count
                 .load(std::sync::atomic::Ordering::Acquire);
@@ -3865,8 +3914,8 @@ mod prop_tests {
         with_real.created_at = now - 60_000;
         store.insert(with_real);
         {
-            let mut fills = crate::core::util::write_recover(&store.fills);
-            fills.insert(
+            let mut ledger = crate::core::util::write_recover(&store.fills);
+            ledger.fills.insert(
                 "cloid-fisi-real-fill".to_string(),
                 vec![crate::core::types::TradeInfo {
                     trade_id: "ex-trade-1".to_string(),
@@ -4151,7 +4200,8 @@ mod prop_tests {
                 }],
             );
         }
-        let map = crate::core::util::read_recover(&store.fills);
+        let ledger = crate::core::util::read_recover(&store.fills);
+        let map = &ledger.fills;
         assert!(map.len() <= 2_048, "fills buckets must stay bounded <= 2048, got {}", map.len());
         let total_rows: usize = map.values().map(|v| v.len()).sum();
         assert!(total_rows <= 4_096, "fills rows must stay bounded <= 4096, got {total_rows}");

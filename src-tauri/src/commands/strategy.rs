@@ -751,17 +751,34 @@ fn build_spread_auto_analysis(
     )
 }
 
-#[tauri::command]
-pub async fn analyze_auto_pool(
+async fn run_strategy_analysis<T, F>(
     state: State<'_, Arc<AppState>>,
     strategy_id: String,
-) -> Result<crate::strategy::spread::premium::AutoPoolAnalysis, String> {
+    task_label: &'static str,
+    f: F,
+) -> Result<T, String>
+where
+    T: Send + 'static,
+    F: FnOnce(&AppState, StrategyInstance) -> Result<T, String> + Send + 'static,
+{
     let state = Arc::clone(state.inner());
     tokio::task::spawn_blocking(move || {
         let inst = crate::strategy::load_strategies(&state.db)?
             .into_iter()
             .find(|s| s.id == strategy_id)
             .ok_or_else(|| format!("未找到策略：{strategy_id}"))?;
+        f(&state, inst)
+    })
+    .await
+    .map_err(|e| format!("{task_label}任务异常：{e}"))?
+}
+
+#[tauri::command]
+pub async fn analyze_auto_pool(
+    state: State<'_, Arc<AppState>>,
+    strategy_id: String,
+) -> Result<crate::strategy::spread::premium::AutoPoolAnalysis, String> {
+    run_strategy_analysis(state, strategy_id, "自动池分析", |state, inst| {
         let ranked = state.catalog.rank_common_symbols_with_max_diff(
             &inst.leg_a.exchange_id,
             &inst.leg_b.exchange_id,
@@ -770,10 +787,9 @@ pub async fn analyze_auto_pool(
         );
         let accounts = state.db.list_accounts().unwrap_or_default();
         let fees_bps = compute_spread_fees_bps(&inst, &accounts);
-        build_spread_auto_analysis(&state, &inst, &ranked, fees_bps)
+        build_spread_auto_analysis(state, &inst, &ranked, fees_bps)
     })
     .await
-    .map_err(|e| format!("自动池分析任务异常：{e}"))?
 }
 
 fn origin_matches(order_origin: &str, filter: Option<&str>) -> bool {
@@ -954,12 +970,7 @@ pub async fn analyze_rotation_signals(
     state: State<'_, Arc<AppState>>,
     strategy_id: String,
 ) -> Result<crate::strategy::rotation::RotationSignalReport, String> {
-    let state = Arc::clone(state.inner());
-    tokio::task::spawn_blocking(move || {
-        let inst = crate::strategy::load_strategies(&state.db)?
-            .into_iter()
-            .find(|s| s.id == strategy_id)
-            .ok_or_else(|| format!("未找到策略：{strategy_id}"))?;
+    run_strategy_analysis(state, strategy_id, "信号分析", |state, inst| {
         let params = inst.rotation_params.unwrap_or_default();
         let fees_a = crate::strategy::rotation::exec::account_fees_fraction(
             &state.db,
@@ -985,7 +996,6 @@ pub async fn analyze_rotation_signals(
         ))
     })
     .await
-    .map_err(|e| format!("信号分析任务异常：{e}"))?
 }
 
 
