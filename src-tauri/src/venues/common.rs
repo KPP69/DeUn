@@ -122,46 +122,20 @@ pub(crate) fn classify_http_status(
     crate::core::error::VenueError::rejected(format!("{venue} HTTP {status}: {body}"))
 }
 
-/// Generic Stale-While-Revalidate cache with bounded size eviction.
-pub(crate) struct SwrCache<V: Clone> {
-    ttl: Duration,
-    max_entries: usize,
-    entries: Mutex<std::collections::HashMap<String, (V, Instant)>>,
-}
-
-#[allow(dead_code)]
-impl<V: Clone> SwrCache<V> {
-    pub(crate) fn new(ttl: Duration, max_entries: usize) -> Self {
-        Self {
-            ttl,
-            max_entries: max_entries.max(16),
-            entries: Mutex::new(std::collections::HashMap::new()),
+/// Parse a JSON timestamp field (RFC3339 string, numeric string, or integer Unix s/ms/us/ns) to ms.
+pub(crate) fn parse_ts_ms(v: &serde_json::Value) -> Option<i64> {
+    if let Some(n) = v.as_i64() {
+        return Some(to_ms(n));
+    }
+    if let Some(s) = v.as_str() {
+        if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(s) {
+            return Some(dt.timestamp_millis());
+        }
+        if let Ok(n) = s.parse::<i64>() {
+            return Some(to_ms(n));
         }
     }
-
-    pub(crate) fn get_fresh(&self, key: &str) -> Option<V> {
-        let map = crate::core::util::lock_recover(&self.entries);
-        map.get(key)
-            .filter(|(_, ts)| ts.elapsed() < self.ttl)
-            .map(|(v, _)| v.clone())
-    }
-
-    pub(crate) fn get_stale(&self, key: &str) -> Option<(V, bool)> {
-        let map = crate::core::util::lock_recover(&self.entries);
-        map.get(key)
-            .map(|(v, ts)| (v.clone(), ts.elapsed() < self.ttl))
-    }
-
-    pub(crate) fn put(&self, key: String, value: V) {
-        let mut map = crate::core::util::lock_recover(&self.entries);
-        if map.len() >= self.max_entries {
-            map.retain(|_, (_, ts)| ts.elapsed() < self.ttl);
-            if map.len() >= self.max_entries {
-                map.clear();
-            }
-        }
-        map.insert(key, (value, Instant::now()));
-    }
+    None
 }
 
 /// Flash-0 position stickiness: require 2 consecutive empty snapshots before
@@ -1305,11 +1279,17 @@ pub(crate) enum PrivateWsPing {
 /// venue `account_ws` modules (eliminates 4x identical reconnect / select /
 /// heartbeat / zombie / RPC-hub loops).
 #[async_trait::async_trait]
-pub(crate) trait PrivateWsHandler: AccountWsLifecycle + Sync {
+pub(crate) trait PrivateWsHandler: AccountWsLifecycle + std::ops::Deref<Target = VenueBase> + Sync {
     fn ws_url(&self) -> &str;
-    fn running_flag(&self) -> &AtomicBool;
-    fn stop_notify(&self) -> &tokio::sync::Notify;
-    fn ws_bus(&self) -> &crate::bus::EventBus;
+    fn running_flag(&self) -> &AtomicBool {
+        &self.running
+    }
+    fn stop_notify(&self) -> &tokio::sync::Notify {
+        &self.stop
+    }
+    fn ws_bus(&self) -> &crate::bus::EventBus {
+        &self.bus
+    }
     fn ws_venue_label(&self) -> &'static str;
     fn ws_rpc_hub(&self) -> Option<&WsRpcHub> {
         None
@@ -1336,7 +1316,9 @@ pub(crate) trait PrivateWsHandler: AccountWsLifecycle + Sync {
     async fn baseline_sync(&self, attempt: u32);
     async fn build_subscriptions(&self) -> Vec<String>;
     fn on_ws_text_frame(&self, text: &str) -> Result<Option<String>, (String, bool)>;
-    fn on_ws_control_frame(&self);
+    fn on_ws_control_frame(&self) {
+        self.note_ws_heartbeat();
+    }
 }
 
 /// Shared outer reconnect loop + inner session select loop for private account WS.

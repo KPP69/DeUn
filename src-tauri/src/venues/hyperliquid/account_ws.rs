@@ -35,7 +35,6 @@
 //! real-machine number on every (re)connect; see
 //! `on_clearinghouse_frame`.
 
-use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
@@ -715,15 +714,6 @@ impl PrivateWsHandler for HyperliquidAdapter {
     fn ws_url(&self) -> &str {
         WS_URL
     }
-    fn running_flag(&self) -> &AtomicBool {
-        &self.running
-    }
-    fn stop_notify(&self) -> &tokio::sync::Notify {
-        &self.stop
-    }
-    fn ws_bus(&self) -> &crate::bus::EventBus {
-        &self.bus
-    }
     fn ws_venue_label(&self) -> &'static str {
         "Hyperliquid"
     }
@@ -758,9 +748,6 @@ impl PrivateWsHandler for HyperliquidAdapter {
     fn on_ws_text_frame(&self, text: &str) -> Result<Option<String>, (String, bool)> {
         self.on_ws_text(text);
         Ok(None)
-    }
-    fn on_ws_control_frame(&self) {
-        self.note_ws_heartbeat();
     }
 }
 

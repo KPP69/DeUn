@@ -6,7 +6,6 @@
 //! - Keepalive: 20s WS protocol Ping + passive `{"type":"pong"}` reply;
 //!   30s degraded / 50s silence disconnect; 20s healthy REST / 1s degraded takeover.
 
-use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
@@ -466,15 +465,6 @@ impl PrivateWsHandler for ArcusAdapter {
     fn ws_url(&self) -> &str {
         ARCUS_WS_URL
     }
-    fn running_flag(&self) -> &AtomicBool {
-        &self.running
-    }
-    fn stop_notify(&self) -> &tokio::sync::Notify {
-        &self.stop
-    }
-    fn ws_bus(&self) -> &crate::bus::EventBus {
-        &self.bus
-    }
     fn ws_venue_label(&self) -> &'static str {
         "Arcus"
     }
@@ -505,9 +495,6 @@ impl PrivateWsHandler for ArcusAdapter {
     }
     fn on_ws_text_frame(&self, text: &str) -> Result<Option<String>, (String, bool)> {
         Ok(self.on_ws_text(text))
-    }
-    fn on_ws_control_frame(&self) {
-        self.note_ws_heartbeat();
     }
 }
 

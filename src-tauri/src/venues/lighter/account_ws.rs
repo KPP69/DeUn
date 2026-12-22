@@ -13,7 +13,6 @@
 //!   1.05s takeover when degraded/disconnected (30s degraded / 50s disconnect).
 
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::AtomicBool;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -671,15 +670,6 @@ impl PrivateWsHandler for LighterAdapter {
     fn ws_url(&self) -> &str {
         self.network.ws_url()
     }
-    fn running_flag(&self) -> &AtomicBool {
-        &self.running
-    }
-    fn stop_notify(&self) -> &tokio::sync::Notify {
-        &self.stop
-    }
-    fn ws_bus(&self) -> &crate::bus::EventBus {
-        &self.bus
-    }
     fn ws_venue_label(&self) -> &'static str {
         "Lighter"
     }
@@ -736,9 +726,6 @@ impl PrivateWsHandler for LighterAdapter {
     }
     fn on_ws_text_frame(&self, text: &str) -> Result<Option<String>, (String, bool)> {
         self.on_ws_text(text)
-    }
-    fn on_ws_control_frame(&self) {
-        self.note_ws_heartbeat();
     }
 }
 

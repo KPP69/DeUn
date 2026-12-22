@@ -4,7 +4,6 @@
 //! - Sends `{"op":"ping"}` every 20s (beats 30s WS_DEGRADED_AFTER; server idle timeout is 180s).
 //! - Shares `AccountWsLifecycle` for degraded/zombie detection and REST fallback.
 
-use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
 use futures_util::StreamExt;
@@ -17,7 +16,7 @@ use super::OndoPerpsAdapter;
 use crate::core::types::{LivePosition, TradeInfo};
 use crate::core::util::{f64_from, now_ms, parse_finite_f64};
 use crate::venues::common::{
-    id_str, run_private_ws_loop, sync_orders_on_reconnect, to_ms, AccountWsLifecycle,
+    id_str, run_private_ws_loop, sync_orders_on_reconnect, AccountWsLifecycle,
     PrivateWsHandler, PrivateWsPing,
 };
 
@@ -26,15 +25,7 @@ const PING_INTERVAL: Duration = Duration::from_secs(20);
 const LOGIN_TIMEOUT: Duration = Duration::from_secs(10);
 
 fn parse_fill_ts(f: &Value) -> i64 {
-    if let Some(s) = f["time"].as_str() {
-        if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(s) {
-            return dt.timestamp_millis();
-        }
-    }
-    if let Some(n) = f["time"].as_i64() {
-        return to_ms(n);
-    }
-    now_ms()
+    crate::venues::common::parse_ts_ms(&f["time"]).unwrap_or_else(now_ms)
 }
 
 /// Parse one Ondo Perps fill object (shared by `fillsPerps` WS and `GET /v1/perps/orders/{id}/fills`).
@@ -420,15 +411,6 @@ impl PrivateWsHandler for OndoPerpsAdapter {
     fn ws_url(&self) -> &str {
         ONDOPERPS_WS_URL
     }
-    fn running_flag(&self) -> &AtomicBool {
-        &self.running
-    }
-    fn stop_notify(&self) -> &tokio::sync::Notify {
-        &self.stop
-    }
-    fn ws_bus(&self) -> &crate::bus::EventBus {
-        &self.bus
-    }
     fn ws_venue_label(&self) -> &'static str {
         "Ondo Perps"
     }
@@ -466,9 +448,6 @@ impl PrivateWsHandler for OndoPerpsAdapter {
     fn on_ws_text_frame(&self, text: &str) -> Result<Option<String>, (String, bool)> {
         self.on_ws_text(text);
         Ok(None)
-    }
-    fn on_ws_control_frame(&self) {
-        self.note_ws_heartbeat();
     }
 }
 

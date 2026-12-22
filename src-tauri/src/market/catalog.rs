@@ -686,20 +686,17 @@ impl MarketCatalog {
             };
             let mut moved = false;
             let mut changed = false;
-            if let Some(v) = u.mark_px.filter(|v| v.is_finite()) {
-                if row.mark_px != Some(v) {
-                    row.mark_px = Some(v);
-                    changed = true;
+            fn apply_f64(dst: &mut Option<f64>, val: Option<f64>, changed: &mut bool, moved: &mut bool) {
+                if let Some(v) = val.filter(|v| v.is_finite()) {
+                    if *dst != Some(v) {
+                        *dst = Some(v);
+                        *changed = true;
+                    }
+                    *moved = true;
                 }
-                moved = true;
             }
-            if let Some(v) = u.index_px.filter(|v| v.is_finite()) {
-                if row.index_px != Some(v) {
-                    row.index_px = Some(v);
-                    changed = true;
-                }
-                moved = true;
-            }
+            apply_f64(&mut row.mark_px, u.mark_px, &mut changed, &mut moved);
+            apply_f64(&mut row.index_px, u.index_px, &mut changed, &mut moved);
             let next_funding_finite = u.next_funding_rate.filter(|v| v.is_finite());
             if let Some(v) = u.funding_rate_raw.filter(|v| v.is_finite()) {
                 if row.funding_rate_raw != Some(v) {
@@ -711,27 +708,11 @@ impl MarketCatalog {
                     changed = true;
                 }
                 moved = true;
-            } else if let Some(v) = next_funding_finite {
-                if row.next_funding_rate != Some(v) {
-                    row.next_funding_rate = Some(v);
-                    changed = true;
-                }
-                moved = true;
+            } else {
+                apply_f64(&mut row.next_funding_rate, next_funding_finite, &mut changed, &mut moved);
             }
-            if let Some(v) = u.funding_1h.filter(|v| v.is_finite()) {
-                if row.funding_1h != Some(v) {
-                    row.funding_1h = Some(v);
-                    changed = true;
-                }
-                moved = true;
-            }
-            if let Some(v) = u.funding_apr.filter(|v| v.is_finite()) {
-                if row.funding_apr != Some(v) {
-                    row.funding_apr = Some(v);
-                    changed = true;
-                }
-                moved = true;
-            }
+            apply_f64(&mut row.funding_1h, u.funding_1h, &mut changed, &mut moved);
+            apply_f64(&mut row.funding_apr, u.funding_apr, &mut changed, &mut moved);
             if let Some(v) = u.next_funding_time {
                 if row.next_funding_time != Some(v) {
                     row.next_funding_time = Some(v);
@@ -739,27 +720,9 @@ impl MarketCatalog {
                 }
                 moved = true;
             }
-            if let Some(v) = u.volume_24h_usd.filter(|v| v.is_finite()) {
-                if row.volume_24h_usd != Some(v) {
-                    row.volume_24h_usd = Some(v);
-                    changed = true;
-                }
-                moved = true;
-            }
-            if let Some(v) = u.open_interest_usd.filter(|v| v.is_finite()) {
-                if row.open_interest_usd != Some(v) {
-                    row.open_interest_usd = Some(v);
-                    changed = true;
-                }
-                moved = true;
-            }
-            if let Some(v) = u.change_24h.filter(|v| v.is_finite()) {
-                if row.change_24h != Some(v) {
-                    row.change_24h = Some(v);
-                    changed = true;
-                }
-                moved = true;
-            }
+            apply_f64(&mut row.volume_24h_usd, u.volume_24h_usd, &mut changed, &mut moved);
+            apply_f64(&mut row.open_interest_usd, u.open_interest_usd, &mut changed, &mut moved);
+            apply_f64(&mut row.change_24h, u.change_24h, &mut changed, &mut moved);
             if moved {
                 row.quote_at = Some(now_ms);
             }

@@ -439,106 +439,39 @@ pub(crate) fn log_order_outcome(bus: &EventBus, transport: &str, info: &OrderInf
         Some(avg) => format!("@ {}", fmt_dec(avg)),
         None => "均价 待回填".to_string(),
     };
-    match info.status {
+    let qty = fmt_dec(info.quantity);
+    let (level, body) = match info.status {
         OrderStatus::Filled => {
-            let filled = if info.filled_quantity > 0.0 {
-                info.filled_quantity
-            } else {
-                info.quantity
-            };
-            log_reconcile(
-                bus,
-                "info",
-                format!(
-                    "{transport} {tag} {} [已成交] {side} {} {fill_px_str}（{sid}）",
-                    info.symbol,
-                    fmt_dec(filled),
-                ),
-            );
+            let filled = if info.filled_quantity > 0.0 { info.filled_quantity } else { info.quantity };
+            ("info", format!("[已成交] {side} {} {fill_px_str}（{sid}）", fmt_dec(filled)))
         }
-        OrderStatus::Canceled | OrderStatus::Expired if info.filled_quantity > 0.0 => {
-            log_reconcile(
-                bus,
-                "info",
-                format!(
-                    "{transport} {tag} {} [部分成交已撤余量] {side} {}/{} {fill_px_str}（{sid}）",
-                    info.symbol,
-                    fmt_dec(info.filled_quantity),
-                    fmt_dec(info.quantity),
-                ),
-            );
-        }
-        OrderStatus::Canceled | OrderStatus::Expired => {
-            log_reconcile(
-                bus,
-                "info",
-                format!(
-                    "{transport} {tag} {} [未成交已撤] {side} {}（{sid}）",
-                    info.symbol,
-                    fmt_dec(info.quantity),
-                ),
-            );
-        }
-        OrderStatus::PartiallyFilled => {
-            log_reconcile(
-                bus,
-                "info",
-                format!(
-                    "{transport} {tag} {} [部分成交] {side} {}/{} {fill_px_str}（{sid}）",
-                    info.symbol,
-                    fmt_dec(info.filled_quantity),
-                    fmt_dec(info.quantity),
-                ),
-            );
-        }
+        OrderStatus::Canceled | OrderStatus::Expired if info.filled_quantity > 0.0 => (
+            "info",
+            format!("[部分成交已撤余量] {side} {}/{qty} {fill_px_str}（{sid}）", fmt_dec(info.filled_quantity)),
+        ),
+        OrderStatus::Canceled | OrderStatus::Expired => ("info", format!("[未成交已撤] {side} {qty}（{sid}）")),
+        OrderStatus::PartiallyFilled => (
+            "info",
+            format!("[部分成交] {side} {}/{qty} {fill_px_str}（{sid}）", fmt_dec(info.filled_quantity)),
+        ),
         OrderStatus::Open => {
             let (status_label, px_str) = format_order_log_label_and_price(info, "[已挂单]");
-            log_reconcile(
-                bus,
-                "info",
-                format!(
-                    "{transport} {tag} {} {status_label} {side} {} {px_str}（{sid}）",
-                    info.symbol,
-                    fmt_dec(info.quantity),
-                ),
-            );
+            ("info", format!("{status_label} {side} {qty} {px_str}（{sid}）"))
         }
-        OrderStatus::Rejected => {
-            let reason = info.error.as_deref().unwrap_or("交易所拒单");
-            log_reconcile(
-                bus,
-                "warn",
-                format!(
-                    "{transport} {tag} {} [被拒] {side} {}：{reason}（{sid}）",
-                    info.symbol,
-                    fmt_dec(info.quantity),
-                ),
-            );
-        }
-        OrderStatus::Failed => {
-            let reason = info.error.as_deref().unwrap_or("委托失败");
-            log_reconcile(
-                bus,
-                "warn",
-                format!(
-                    "{transport} {tag} {} [失败] {side} {}：{reason}（{sid}）",
-                    info.symbol,
-                    fmt_dec(info.quantity),
-                ),
-            );
-        }
-        OrderStatus::Submitted | OrderStatus::Unresolved | OrderStatus::Pending => {
-            log_reconcile(
-                bus,
-                "warn",
-                format!(
-                    "{transport} {tag} {} [待对账] {side} {}（{sid}，已交后台持续核对）",
-                    info.symbol,
-                    fmt_dec(info.quantity),
-                ),
-            );
-        }
-    }
+        OrderStatus::Rejected => (
+            "warn",
+            format!("[被拒] {side} {qty}：{}（{sid}）", info.error.as_deref().unwrap_or("交易所拒单")),
+        ),
+        OrderStatus::Failed => (
+            "warn",
+            format!("[失败] {side} {qty}：{}（{sid}）", info.error.as_deref().unwrap_or("委托失败")),
+        ),
+        OrderStatus::Submitted | OrderStatus::Unresolved | OrderStatus::Pending => (
+            "warn",
+            format!("[待对账] {side} {qty}（{sid}，已交后台持续核对）"),
+        ),
+    };
+    log_reconcile(bus, level, format!("{transport} {tag} {} {body}", info.symbol));
 }
 
 pub async fn reconcile_order(
