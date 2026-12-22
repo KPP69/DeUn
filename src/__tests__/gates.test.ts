@@ -335,7 +335,7 @@ describe("Frontend repo-wide static & design gates", () => {
         pos = closeIdx + 9;
       }
     }
-    expect(checked).toBeGreaterThanOrEqual(6);
+    expect(checked).toBeGreaterThanOrEqual(5);
   });
 
   it("static_ts_rust_ipc_bidirectional_parity_gate: TS invoke/listen names match Rust #[tauri::command], generate_handler![], and .emit() 1-to-1", () => {

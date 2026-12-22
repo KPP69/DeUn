@@ -132,6 +132,38 @@ export function DropdownTrigger({
   );
 }
 
+export function handleDropdownListKey(
+  e: React.KeyboardEvent,
+  opts: {
+    open: boolean;
+    disabled: boolean;
+    count: number;
+    setHighlight: React.Dispatch<React.SetStateAction<number>>;
+    openMenu: () => void;
+    onConfirm: () => void;
+    confirmSpace?: boolean;
+  },
+) {
+  if (opts.disabled) return;
+  if (!opts.open) {
+    if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+      e.preventDefault();
+      opts.openMenu();
+    }
+    return;
+  }
+  if (e.key === "ArrowDown" && opts.count > 0) {
+    e.preventDefault();
+    opts.setHighlight((h) => Math.min(h + 1, opts.count - 1));
+  } else if (e.key === "ArrowUp" && opts.count > 0) {
+    e.preventDefault();
+    opts.setHighlight((h) => Math.max(h - 1, 0));
+  } else if (e.key === "Enter" || (opts.confirmSpace && e.key === " ")) {
+    e.preventDefault();
+    opts.onConfirm();
+  }
+}
+
 /**
  * Portal-mounted SelectDropdown with automatic viewport collision flip,
  * `z-ds-popover`, rotating `chevron-down` Icon, optional search filter
@@ -193,32 +225,33 @@ export default function SelectDropdown({
     optionRefs.current[highlight]?.scrollIntoView?.({ block: "nearest" });
   }, [open, highlight, visibleOptions.length]);
 
-  const handleNavKey = (e: React.KeyboardEvent) => {
-    if (e.key === "ArrowDown" && visibleOptions.length > 0) {
-      e.preventDefault();
-      setHighlight((h) => Math.min(h + 1, visibleOptions.length - 1));
-    } else if (e.key === "ArrowUp" && visibleOptions.length > 0) {
-      e.preventDefault();
-      setHighlight((h) => Math.max(h - 1, 0));
-    } else if (e.key === "Enter") {
-      e.preventDefault();
-      const opt = visibleOptions[highlight];
-      if (opt) {
-        onChange(opt.value);
-        close();
-      }
+  const confirmHighlighted = () => {
+    const opt = visibleOptions[highlight];
+    if (opt) {
+      onChange(opt.value);
+      close();
     }
   };
 
-  const onTriggerKey = (e: React.KeyboardEvent) => {
-    if (disabled) return;
-    if (!open && (e.key === "ArrowDown" || e.key === "ArrowUp")) {
-      e.preventDefault();
-      openMenu();
-      return;
-    }
-    if (open) handleNavKey(e);
-  };
+  const handleNavKey = (e: React.KeyboardEvent) =>
+    handleDropdownListKey(e, {
+      open: true,
+      disabled,
+      count: visibleOptions.length,
+      setHighlight,
+      openMenu,
+      onConfirm: confirmHighlighted,
+    });
+
+  const onTriggerKey = (e: React.KeyboardEvent) =>
+    handleDropdownListKey(e, {
+      open,
+      disabled,
+      count: visibleOptions.length,
+      setHighlight,
+      openMenu,
+      onConfirm: confirmHighlighted,
+    });
 
   return (
     <span className="block">

@@ -1,8 +1,14 @@
 import { useFixedVirtualList } from "../../hooks/useFixedVirtualList";
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useMemo, useState } from "react";
 import { Icon } from "../ui";
 import { fmtNum1 } from "../../lib/format";
 import type { AutoPoolAnalysis, AutoPoolEntry, PremiumAnalysis, TriggerTier } from "../../lib/types";
+import {
+  EmptyTableRow,
+  VirtualSpacerRow,
+  expandRowKeyDown,
+  useFocusSymbolScroll,
+} from "./shared/SignalTablePrimitives";
 
 export type SpreadAnalyzeTarget =
   | { mode: "auto"; id?: string; legs: string; pool: AutoPoolAnalysis }
@@ -172,33 +178,18 @@ function AutoPoolView({
   embedded?: boolean;
 }) {
   const [expandedSymbol, setExpandedSymbol] = useState<string | null>(focusSymbol ?? null);
-  const appliedFocusRef = useRef<string | null>(null);
-  const rowRefs = useRef<Map<string, HTMLTableRowElement>>(new Map());
   const topHit = useMemo(() => pool.entries.find((e) => e.isTopHit) ?? null, [pool.entries]);
   const highestReady = useMemo(() => pool.entries.find((e) => !e.isWarmup) ?? null, [pool.entries]);
 
   const virtual = useFixedVirtualList(pool.entries.length, 40, { threshold: 40, overscan: 12 });
-  const scrollToIndex = virtual.scrollToIndex;
-
-  useEffect(() => {
-    if (!focusSymbol) {
-      appliedFocusRef.current = null;
-      return;
-    }
-    const key = focusSymbol.toUpperCase();
-    if (appliedFocusRef.current === key) return;
-    const idx = pool.entries.findIndex(
-      (e) => !e.isWarmup && e.symbol.toUpperCase() === key,
-    );
-    if (idx < 0) return;
-    const match = pool.entries[idx];
-    appliedFocusRef.current = key;
-    setExpandedSymbol(match.symbol);
-    scrollToIndex(idx);
-    requestAnimationFrame(() => {
-      rowRefs.current.get(match.symbol)?.scrollIntoView?.({ block: "center" });
-    });
-  }, [focusSymbol, pool.entries, scrollToIndex]);
+  const isReady = (e: AutoPoolEntry) => !e.isWarmup;
+  const rowRefs = useFocusSymbolScroll(
+    pool.entries,
+    focusSymbol,
+    virtual.scrollToIndex,
+    setExpandedSymbol,
+    isReady,
+  );
 
   return (
     <div className="h-full flex flex-col min-h-0 gap-2.5">
@@ -282,18 +273,10 @@ function AutoPoolView({
             </thead>
             <tbody>
               {pool.entries.length === 0 ? (
-                <tr>
-                  <td colSpan={10} className="py-10 text-center text-xs text-ds-text-3">
-                    暂无录制标的
-                  </td>
-                </tr>
+                <EmptyTableRow colSpan={10} message="暂无录制标的" />
               ) : (
                 <>
-                {virtual.window.offsetBefore > 0 && (
-                  <tr aria-hidden="true">
-                    <td colSpan={10} style={{ height: virtual.window.offsetBefore, padding: 0, border: 0 }} />
-                  </tr>
-                )}
+                <VirtualSpacerRow colSpan={10} height={virtual.window.offsetBefore} />
                 {pool.entries.slice(virtual.window.start, virtual.window.end).map((r) => {
                   if (r.isWarmup) {
                     return (
@@ -301,11 +284,9 @@ function AutoPoolView({
                         <td className="py-2.5 px-3 num text-ds-text-3">—</td>
                         <td className="py-2.5 px-3 font-medium text-ds-text-2">{r.symbol}</td>
                         <td className="py-2.5 px-3 num text-ds-text-3">{r.minutes}/30m</td>
-                        <td className="py-2.5 px-3 num text-ds-text-3">—</td>
-                        <td className="py-2.5 px-3 num text-ds-text-3">—</td>
-                        <td className="py-2.5 px-3 num text-ds-text-3">—</td>
-                        <td className="py-2.5 px-3 num text-ds-text-3">—</td>
-                        <td className="py-2.5 px-3 num text-ds-text-3">—</td>
+                        {Array.from({ length: 5 }, (_, i) => (
+                          <td key={i} className="py-2.5 px-3 num text-ds-text-3">—</td>
+                        ))}
                         <td className="py-2.5 px-3 text-ds-text-3">等待录满 30m</td>
                         <td className="py-2.5 px-3">
                           <StatusTag row={r} />
@@ -335,12 +316,7 @@ function AutoPoolView({
                         tabIndex={0}
                         aria-expanded={expanded}
                         onClick={() => setExpandedSymbol(expanded ? null : r.symbol)}
-                        onKeyDown={(ev) => {
-                          if (ev.key === "Enter" || ev.key === " ") {
-                            ev.preventDefault();
-                            setExpandedSymbol(expanded ? null : r.symbol);
-                          }
-                        }}
+                        onKeyDown={(ev) => expandRowKeyDown(ev, () => setExpandedSymbol(expanded ? null : r.symbol))}
                         className={`border-t border-ds-line cursor-pointer transition-colors hover:bg-ds-hover ds-focus-ring ${
                           expanded ? "bg-ds-hover" : ""
                         } ${r.isTopHit ? "shadow-[inset_2px_0_0_rgb(var(--ds-accent))]" : ""}`}
@@ -440,11 +416,7 @@ function AutoPoolView({
                     </React.Fragment>
                   );
                 })}
-                {virtual.window.offsetAfter > 0 && (
-                  <tr aria-hidden="true">
-                    <td colSpan={10} style={{ height: virtual.window.offsetAfter, padding: 0, border: 0 }} />
-                  </tr>
-                )}
+                <VirtualSpacerRow colSpan={10} height={virtual.window.offsetAfter} />
                 </>
               )}
             </tbody>

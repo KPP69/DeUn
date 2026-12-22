@@ -461,12 +461,7 @@ impl HyperliquidAdapter {
 
     /// Signal the private WS loop to close its current socket and reconnect immediately.
     pub(crate) fn trigger_ws_reconnect_hl(&self) {
-        let notify = self
-            .ws_state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .reconnect_notify();
-        notify.notify_one();
+        self.base.trigger_ws_reconnect();
     }
 
     /// REST state changed: record it and republish (error path patches in-place
@@ -849,43 +844,17 @@ impl HyperliquidAdapter {
     }
 
     async fn poll_account_inner(&self, force: bool) {
-        // Post-fill grace (spec §3): a regular poll landing inside the window
-        // would return a pre-fill snapshot and overwrite the fresh local
-        // estimate — skip unless `force == true` (WS reconnect baseline, C6).
-        if !force && self.reconcile.in_grace(&self.account_id) {
-            return;
-        }
-        if self.check_cool().is_err() {
-            return;
-        }
-        let backoff_key = format!("{}:{}", self.id, self.account_id);
-        if !force && !crate::venues::common::rest_poll_backoff_allows(&backoff_key) {
-            return;
-        }
-        *self.last_poll.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
-        let started = Instant::now();
-        let res = self.fetch_account_state_raw(force, started).await;
-        if !self.running.load(Ordering::Acquire) {
-            return;
-        }
-        match res {
-            Ok(fetched) => {
-                crate::venues::common::rest_poll_record_ok(&backoff_key);
-                self.apply_fetched_account_state(fetched, force, started);
-            }
-            Err(e) => {
-                if let Some(suffix) =
-                    crate::venues::common::rest_poll_record_err(&backoff_key, &e)
-                {
-                    self.log(
-                        "error",
-                        format!("[REST] {} 账户轮询失败：{e}{suffix}", self.account_tag()),
-                    );
-                }
-                *self.last_error.lock().unwrap_or_else(|e| e.into_inner()) = Some(e);
-                self.set_rest(false, None);
-            }
-        }
+        self.base
+            .poll_account_with(
+                "Hyperliquid",
+                force,
+                || self.fetch_account_state_raw(force, Instant::now()),
+                |fetched, started| {
+                    self.apply_fetched_account_state(fetched, force, started);
+                },
+                || self.set_rest(false, None),
+            )
+            .await;
     }
 
     /// Unified REST reconciliation loop (`reconcile/`):

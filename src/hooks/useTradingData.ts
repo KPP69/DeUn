@@ -462,18 +462,12 @@ export function buildStrategyByLegMap(pairs: readonly StrategyPairView[]): Map<s
       const isLeaseOwner = Boolean(pair.leaseOwnerStrategyId && pair.leaseOwnerStrategyId === v.id);
       if (v.mode === "auto" && !v.activeSymbol && !isLeaseOwner) continue;
       const prio = legOwnershipPriority(v, pair);
-      const symA = v.legA.symbol || v.activeSymbol || (isLeaseOwner ? pair.leaseSymbol ?? "" : "");
-      const symB = v.legB.symbol || v.activeSymbol || (isLeaseOwner ? pair.leaseSymbol ?? "" : "");
-      if (v.legA.accountId && symA) {
-        const normA = normLegSymbol(symA);
-        if (normA) {
-          put(`${v.legA.accountId}:${normA}`, v, prio, Boolean(leaseSym && normA === leaseSym));
-        }
-      }
-      if (v.legB.accountId && symB) {
-        const normB = normLegSymbol(symB);
-        if (normB) {
-          put(`${v.legB.accountId}:${normB}`, v, prio, Boolean(leaseSym && normB === leaseSym));
+      for (const leg of [v.legA, v.legB]) {
+        const sym = leg.symbol || v.activeSymbol || (isLeaseOwner ? pair.leaseSymbol ?? "" : "");
+        if (!leg.accountId || !sym) continue;
+        const norm = normLegSymbol(sym);
+        if (norm) {
+          put(`${leg.accountId}:${norm}`, v, prio, Boolean(leaseSym && norm === leaseSym));
         }
       }
     }
@@ -616,18 +610,16 @@ export function useTradingData(segment: "positions" | "open" | "records" | "fill
     }
 
     const cutoff = Date.now() - 5 * 60_000;
-    for (const [k, ts] of wsTerminalAt) {
-      if (ts < cutoff) wsTerminalAt.delete(k);
+    for (const map of [wsTerminalAt, wsSeenAt]) {
+      for (const [k, ts] of map) {
+        if (ts < cutoff) map.delete(k);
+      }
     }
     for (const [k, o] of wsLatestByKey) {
-      const seen = wsSeenAt.get(k) ?? 0;
-      if (Math.max(seen, o.updatedAt) < cutoff) {
+      if (Math.max(wsSeenAt.get(k) ?? 0, o.updatedAt) < cutoff) {
         wsLatestByKey.delete(k);
         wsSeenAt.delete(k);
       }
-    }
-    for (const [k, ts] of wsSeenAt) {
-      if (ts < cutoff) wsSeenAt.delete(k);
     }
   }, [lists.data]);
 

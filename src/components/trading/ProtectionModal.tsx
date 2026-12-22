@@ -210,6 +210,21 @@ export default function ProtectionModal({
     const { accountId, symbol, side } = target;
     const closeSide = side === "long" ? "sell" : "buy";
     const isMarket = !supportsLimitTrigger || mode === "market";
+    const buildTriggerOrder = (px: number, quantity: number, tpsl: "tp" | "sl") => ({
+      accountId,
+      symbol,
+      side: closeSide,
+      orderType: "trigger" as const,
+      quantity,
+      price: px,
+      reduceOnly: true,
+      triggerPx: px,
+      tpsl,
+      isMarket,
+      triggerIsMarket: isMarket,
+    });
+    const orderStatusError = (placed: OrderInfo) =>
+      placed.error ?? `保护单状态异常（${placed.status}），请确认持仓保护`;
     let cancelled = 0;
 
     try {
@@ -252,59 +267,18 @@ export default function ProtectionModal({
         }
         if (tpNum != null && slNum != null) {
           const placedList = await api.placeTpslPair(
-            {
-              accountId,
-              symbol,
-              side: closeSide,
-              orderType: "trigger",
-              quantity: maxQty,
-              price: slNum,
-              reduceOnly: true,
-              triggerPx: slNum,
-              tpsl: "sl",
-              isMarket,
-              triggerIsMarket: isMarket,
-            },
-            {
-              accountId,
-              symbol,
-              side: closeSide,
-              orderType: "trigger",
-              quantity: maxQty,
-              price: tpNum,
-              reduceOnly: true,
-              triggerPx: tpNum,
-              tpsl: "tp",
-              isMarket,
-              triggerIsMarket: isMarket,
-            },
+            buildTriggerOrder(slNum, maxQty, "sl"),
+            buildTriggerOrder(tpNum, maxQty, "tp"),
           );
           for (const placed of placedList) {
-            if (!isProtectOrderAccepted(placed)) {
-              if (!firstErr) {
-                firstErr = placed.error ?? `保护单状态异常（${placed.status}），请确认持仓保护`;
-              }
+            if (!isProtectOrderAccepted(placed) && !firstErr) {
+              firstErr = orderStatusError(placed);
             }
           }
         } else if (tpNum != null || slNum != null) {
           const tpsl = slNum != null ? "sl" : "tp";
-          const px = slNum != null ? slNum : tpNum!;
-          const placed = await api.placeOrder({
-            accountId,
-            symbol,
-            side: closeSide,
-            orderType: "trigger",
-            quantity: maxQty,
-            price: px,
-            reduceOnly: true,
-            triggerPx: px,
-            tpsl,
-            isMarket,
-            triggerIsMarket: isMarket,
-          });
-          if (!isProtectOrderAccepted(placed)) {
-            firstErr = placed.error ?? `保护单状态异常（${placed.status}），请确认持仓保护`;
-          }
+          const placed = await api.placeOrder(buildTriggerOrder(slNum ?? tpNum!, maxQty, tpsl));
+          if (!isProtectOrderAccepted(placed)) firstErr = orderStatusError(placed);
         }
       } else {
         // Non-atomic venues: place replacement SL/TP FIRST inside per-order try/catch
@@ -317,32 +291,16 @@ export default function ProtectionModal({
         for (const [px, qty, tpsl] of nonAtomicTpslEntries(slNum, slQ.val, tpNum, tpQ.val)) {
           if (px == null) continue;
           try {
-            const placed = await api.placeOrder({
-              accountId,
-              symbol,
-              side: closeSide,
-              orderType: "trigger",
-              quantity: qty,
-              price: px,
-              reduceOnly: true,
-              triggerPx: px,
-              tpsl,
-              isMarket,
-              triggerIsMarket: isMarket,
-            });
+            const placed = await api.placeOrder(buildTriggerOrder(px, qty, tpsl));
             // H19: backend returns Ok(OrderInfo) with `error` set for `unresolved`
             // trigger orders — surface it and keep the modal open instead of silently closing.
             if (!isProtectOrderAccepted(placed)) {
-              if (!firstErr) {
-                firstErr = placed.error ?? `保护单状态异常（${placed.status}），请确认持仓保护`;
-              }
+              if (!firstErr) firstErr = orderStatusError(placed);
             } else {
               legOk[tpsl] = true;
             }
           } catch (e) {
-            if (!firstErr) {
-              firstErr = e instanceof Error ? e.message : String(e);
-            }
+            if (!firstErr) firstErr = e instanceof Error ? e.message : String(e);
           }
         }
         for (const o of replaceable) {
@@ -353,15 +311,12 @@ export default function ProtectionModal({
           try {
             const res = await api.cancelOrder(accountId, o.orderId || o.clientOrderId, symbol);
             if (!isCancelConfirmed(res)) {
-              const reason = res.error ?? `旧保护单撤单未确认（状态：${res.status}）`;
-              if (!firstErr) firstErr = reason;
+              if (!firstErr) firstErr = res.error ?? `旧保护单撤单未确认（状态：${res.status}）`;
             } else {
               cancelled++;
             }
           } catch (e) {
-            if (!firstErr) {
-              firstErr = e instanceof Error ? e.message : String(e);
-            }
+            if (!firstErr) firstErr = e instanceof Error ? e.message : String(e);
           }
         }
       }
@@ -460,63 +415,59 @@ export default function ProtectionModal({
             </span>
           </div>
 
-          <div className="grid grid-cols-2 gap-3">
-            <div>
-              <label className="block text-xs text-ds-text-2 mb-1">止盈价</label>
-              <Input
-                type="number"
-                inputMode="decimal"
-                placeholder="止盈价格"
-                value={tpInput}
-                disabled={busy}
-                error={tpError}
-                onChange={(e) => setTpInput(e.target.value)}
-              />
+          {[
+            {
+              key: "tp",
+              label: "止盈价",
+              placeholder: "止盈价格",
+              value: tpInput,
+              error: tpError,
+              onChange: setTpInput,
+              qtyValue: tpQtyInput,
+              qtyError: tpQtyError,
+              onQtyChange: setTpQtyInput,
+            },
+            {
+              key: "sl",
+              label: "止损价",
+              placeholder: "止损价格",
+              value: slInput,
+              error: slError,
+              onChange: setSlInput,
+              qtyValue: slQtyInput,
+              qtyError: slQtyError,
+              onQtyChange: setSlQtyInput,
+            },
+          ].map((row) => (
+            <div key={row.key} className="grid grid-cols-2 gap-3">
+              <div>
+                <label className="block text-xs text-ds-text-2 mb-1">{row.label}</label>
+                <Input
+                  type="number"
+                  inputMode="decimal"
+                  placeholder={row.placeholder}
+                  value={row.value}
+                  disabled={busy}
+                  error={row.error}
+                  onChange={(e) => row.onChange(e.target.value)}
+                />
+              </div>
+              <div>
+                <label className="block text-xs text-ds-text-2 mb-1">
+                  {atomicTpslPair ? "数量（整仓）" : "数量"}
+                </label>
+                <Input
+                  type="number"
+                  inputMode="decimal"
+                  placeholder={atomicTpslPair ? "仅支持整仓" : "默认全部"}
+                  value={atomicTpslPair ? "" : row.qtyValue}
+                  disabled={busy || atomicTpslPair}
+                  error={row.qtyError}
+                  onChange={(e) => row.onQtyChange(e.target.value)}
+                />
+              </div>
             </div>
-            <div>
-              <label className="block text-xs text-ds-text-2 mb-1">
-                {atomicTpslPair ? "数量（整仓）" : "数量"}
-              </label>
-              <Input
-                type="number"
-                inputMode="decimal"
-                placeholder={atomicTpslPair ? "仅支持整仓" : "默认全部"}
-                value={atomicTpslPair ? "" : tpQtyInput}
-                disabled={busy || atomicTpslPair}
-                error={tpQtyError}
-                onChange={(e) => setTpQtyInput(e.target.value)}
-              />
-            </div>
-          </div>
-
-          <div className="grid grid-cols-2 gap-3">
-            <div>
-              <label className="block text-xs text-ds-text-2 mb-1">止损价</label>
-              <Input
-                type="number"
-                inputMode="decimal"
-                placeholder="止损价格"
-                value={slInput}
-                disabled={busy}
-                error={slError}
-                onChange={(e) => setSlInput(e.target.value)}
-              />
-            </div>
-            <div>
-              <label className="block text-xs text-ds-text-2 mb-1">
-                {atomicTpslPair ? "数量（整仓）" : "数量"}
-              </label>
-              <Input
-                type="number"
-                inputMode="decimal"
-                placeholder={atomicTpslPair ? "仅支持整仓" : "默认全部"}
-                value={atomicTpslPair ? "" : slQtyInput}
-                disabled={busy || atomicTpslPair}
-                error={slQtyError}
-                onChange={(e) => setSlQtyInput(e.target.value)}
-              />
-            </div>
-          </div>
+          ))}
 
           {skippedProtected.length > 0 && (
             <div className="text-xs text-ds-warn">

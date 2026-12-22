@@ -353,18 +353,23 @@ impl MarketCatalog {
     /// message changed since the last failure for this `key` — a
     /// persistently failing exchange must not spam the console on every
     /// search. `key` is usually the exchange id (or a sub-endpoint key).
-    fn log_refresh_error(&self, key: &str, message: String) {
-        let mut last = self.last_errors.lock().unwrap_or_else(|e| e.into_inner());
-        let changed = last.get(key).map(|m| m.as_str()) != Some(message.as_str());
-        if changed {
+    fn log_dedup_error(&self, map: &Mutex<HashMap<String, String>>, key: &str, message: String) {
+        let mut last = map.lock().unwrap_or_else(|e| e.into_inner());
+        if last.get(key).map(String::as_str) != Some(message.as_str()) {
             last.insert(key.to_string(), message.clone());
             self.bus.log("warn", "行情", message);
         }
     }
 
+    fn log_refresh_error(&self, key: &str, message: String) {
+        self.log_dedup_error(&self.last_errors, key, message);
+    }
+
     fn log_refresh_ok(&self, exchange_id: &str) {
-        let mut last = self.last_errors.lock().unwrap_or_else(|e| e.into_inner());
-        last.remove(exchange_id);
+        self.last_errors
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(exchange_id);
     }
 
     /// Replace one exchange's rows in memory, persist their static
@@ -748,23 +753,14 @@ impl MarketCatalog {
     /// every 5s tick. Separate from the bulk `last_errors`: a quote
     /// failure must not surface as a catalog error.
     fn log_quote_error(&self, exchange_id: &str, message: String) {
-        let mut last = self
-            .last_quote_errors
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let changed = last.get(exchange_id).map(|m| m.as_str()) != Some(message.as_str());
-        if changed {
-            last.insert(exchange_id.to_string(), message.clone());
-            self.bus.log("warn", "行情", message);
-        }
+        self.log_dedup_error(&self.last_quote_errors, exchange_id, message);
     }
 
     fn log_quote_ok(&self, exchange_id: &str) {
-        let mut last = self
-            .last_quote_errors
+        self.last_quote_errors
             .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        last.remove(exchange_id);
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(exchange_id);
         self.quote_error_at.clear_key(exchange_id);
     }
 
@@ -1039,14 +1035,14 @@ impl MarketCatalog {
                 .get_mut(&row.exchange_id)
                 .and_then(|bucket| bucket.get_mut(&row.symbol))
             {
-                if row.bid_px != old_bid && cur.bid_px != row.bid_px {
-                    cur.bid_px = row.bid_px;
-                    changed = true;
-                }
-                if row.ask_px != old_ask && cur.ask_px != row.ask_px {
-                    cur.ask_px = row.ask_px;
-                    changed = true;
-                }
+                let mut copy_if_changed = |dst: &mut Option<f64>, old: Option<f64>, new_val: Option<f64>| {
+                    if new_val != old && *dst != new_val {
+                        *dst = new_val;
+                        changed = true;
+                    }
+                };
+                copy_if_changed(&mut cur.bid_px, old_bid, row.bid_px);
+                copy_if_changed(&mut cur.ask_px, old_ask, row.ask_px);
                 // Refresh `enriched_at` whenever live enrichment returns a valid BBO,
                 // even if values are unchanged, so re-enriched rows never falsely expire.
                 if row.bid_px.is_some_and(|p| p.is_finite() && p > 0.0)
@@ -1054,15 +1050,8 @@ impl MarketCatalog {
                 {
                     enriched_bbo_keys.push(key);
                 }
-                if row.mid_px != old_mid && cur.mid_px != row.mid_px {
-                    cur.mid_px = row.mid_px;
-                    changed = true;
-                }
-                if row.open_interest_usd != old_oi && cur.open_interest_usd != row.open_interest_usd
-                {
-                    cur.open_interest_usd = row.open_interest_usd;
-                    changed = true;
-                }
+                copy_if_changed(&mut cur.mid_px, old_mid, row.mid_px);
+                copy_if_changed(&mut cur.open_interest_usd, old_oi, row.open_interest_usd);
             }
         }
         drop(data);

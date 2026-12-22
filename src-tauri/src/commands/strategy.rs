@@ -245,6 +245,11 @@ struct SaveStrategyDeps<'a> {
     pair_leases: &'a crate::strategy::arbiter::PairLeaseManager,
 }
 
+#[inline]
+fn trim_edit_id(id: Option<&str>) -> Option<String> {
+    id.map(str::trim).filter(|s| !s.is_empty()).map(str::to_string)
+}
+
 async fn save_strategy_inner(
     deps: SaveStrategyDeps<'_>,
     input: SaveStrategyInput,
@@ -261,12 +266,7 @@ async fn save_strategy_inner(
         pair_leases,
     } = deps;
 
-    let edit_id = input
-        .id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string);
+    let edit_id = trim_edit_id(input.id.as_deref());
     let (res, prev, _round_guard) = save_strategy_with_round_lock(
         db,
         exec,
@@ -885,12 +885,7 @@ async fn save_rotation_strategy_inner(
     input: crate::strategy::rotation::SaveRotationStrategyInput,
     lock_timeout: std::time::Duration,
 ) -> Result<crate::strategy::SaveStrategyResult, String> {
-    let edit_id = input
-        .id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string);
+    let edit_id = trim_edit_id(input.id.as_deref());
     // Hold the per-strategy round lock across config save, order cancellation,
     // stream release, rotation state deletion, and cache eviction so no
     // in-flight tick can resurrect pre-edit RotationState or starve on torn-down streams.
@@ -1155,6 +1150,19 @@ async fn lock_and_cancel_children(
     Ok((guards, canceled_counts))
 }
 
+#[inline]
+fn strategy_belongs_to_pair(
+    s: &StrategyInstance,
+    pair_id: &str,
+    pair_key: Option<&str>,
+) -> bool {
+    s.pair_id.as_deref() == Some(pair_id)
+        || pair_key.is_some_and(|pk| {
+            crate::strategy::pairs::canonical_pair_key(&s.leg_a.account_id, &s.leg_b.account_id)
+                == pk
+        })
+}
+
 /// Delete an AB-leg pair container and all of its child strategies cleanly.
 #[tauri::command]
 pub async fn delete_strategy_pair(
@@ -1168,15 +1176,7 @@ pub async fn delete_strategy_pair(
     let pair_key = pair_opt.as_ref().map(|p| p.pair_key());
     let mut child_ids: Vec<String> = all
         .into_iter()
-        .filter(|s| {
-            s.pair_id.as_deref() == Some(pair_id.as_str())
-                || pair_key.as_deref().is_some_and(|pk| {
-                    crate::strategy::pairs::canonical_pair_key(
-                        &s.leg_a.account_id,
-                        &s.leg_b.account_id,
-                    ) == pk
-                })
-        })
+        .filter(|s| strategy_belongs_to_pair(s, &pair_id, pair_key.as_deref()))
         .map(|s| s.id)
         .collect();
     // Deterministic lock ordering across children prevents deadlock and ensures
@@ -1201,14 +1201,8 @@ pub async fn delete_strategy_pair(
         let locked_set: std::collections::HashSet<&str> =
             child_ids.iter().map(String::as_str).collect();
         let has_concurrent_new_child = current_strategies.iter().any(|s| {
-            let belongs = s.pair_id.as_deref() == Some(pair_id.as_str())
-                || current_pair_key.as_deref().is_some_and(|pk| {
-                    crate::strategy::pairs::canonical_pair_key(
-                        &s.leg_a.account_id,
-                        &s.leg_b.account_id,
-                    ) == pk
-                });
-            belongs && !locked_set.contains(s.id.as_str())
+            strategy_belongs_to_pair(s, &pair_id, current_pair_key.as_deref())
+                && !locked_set.contains(s.id.as_str())
         });
         if has_concurrent_new_child {
             return Err("删除期间策略组内有新策略加入，请重试删除".to_string());

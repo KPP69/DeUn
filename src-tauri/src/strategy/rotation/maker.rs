@@ -147,6 +147,91 @@ async fn best_effort_cancel_non_terminal(
     let _ = execution::cancel_order(exec, &leg.account_id, cancel_id, &leg.symbol).await;
 }
 
+fn refresh_order(exec: &ExecDeps, ord: &mut OrderInfo) {
+    if let Some(latest) = exec.orders.get(&ord.client_order_id) {
+        *ord = latest;
+    }
+}
+
+fn positive_avg_px(order: &OrderInfo) -> Option<f64> {
+    order
+        .average_fill_price
+        .filter(|p| p.is_finite() && *p > 0.0)
+}
+
+fn blend_fill_px(avg_a: Option<f64>, avg_b: Option<f64>, mark_a: f64, mark_b: f64) -> f64 {
+    match (avg_a, avg_b) {
+        (Some(a), Some(b)) => (a + b) * 0.5,
+        (Some(a), None) => a,
+        (None, Some(b)) => b,
+        (None, None) => (mark_a + mark_b) * 0.5,
+    }
+}
+
+fn resolve_hedge_slippage_bps(order_slippage_bps: f64) -> f64 {
+    if order_slippage_bps.is_finite() && order_slippage_bps > 0.0 {
+        order_slippage_bps
+    } else {
+        HEDGE_SLIPPAGE_BPS
+    }
+}
+
+fn is_adverse_drift(exec: &ExecDeps, leg: &LegExecSpec, init_ref: f64, now_t: i64) -> bool {
+    if init_ref <= 0.0 {
+        return false;
+    }
+    let live_ref = fresh_taker_ref_price(exec, leg, now_t);
+    if !live_ref.is_finite() || live_ref <= 0.0 {
+        return false;
+    }
+    let adverse_bps = if leg.side == "buy" {
+        (live_ref - init_ref) / init_ref * 10_000.0
+    } else {
+        (init_ref - live_ref) / init_ref * 10_000.0
+    };
+    adverse_bps > ADVERSE_TAKER_DRIFT_BPS
+}
+
+fn is_maker_obi_toxic(exec: &ExecDeps, leg: &LegExecSpec, now_t: i64) -> bool {
+    let key = (leg.exchange_id.clone(), leg.symbol.clone());
+    exec.bus
+        .get_book(&leg.exchange_id, &leg.symbol)
+        .filter(|b| exec.streams.is_fresh_at(&key, Some(b.ts), now_t))
+        .and_then(|b| orderbook_top_imbalance(&b, OBI_DEPTH_LEVELS))
+        .is_some_and(|obi| is_toxic_obi(&leg.side, obi, OBI_CANCEL_THRESHOLD))
+}
+
+async fn rollback_orphan_leg(
+    exec: &ExecDeps,
+    leg: &LegExecSpec,
+    qty: f64,
+    origin: &str,
+) -> Result<f64, String> {
+    let rollback_side = if leg.side == "buy" { "sell" } else { "buy" };
+    let rollback_spec = LegExecSpec {
+        side: rollback_side.to_string(),
+        reduce_only: true,
+        ..leg.clone()
+    };
+    let fresh_ref_px = fresh_taker_ref_price(exec, &rollback_spec, now_ms());
+    execution::flatten_leg_with_steps(
+        exec,
+        &execution::FlattenLegParams {
+            account_id: &leg.account_id,
+            exchange_id: &leg.exchange_id,
+            symbol: &leg.symbol,
+            original_side: &leg.side,
+            excess: qty,
+            fallback_px: fresh_ref_px,
+            origin: &format!("{origin}:orphan"),
+            base_slippage_bps: 0.0,
+        },
+        ORPHAN_SLIPPAGE_STEPS,
+    )
+    .await
+    .map(|o| o.filled_quantity)
+}
+
 /// Resolve a fresh live reference price for a Taker IOC hedge after a Maker wait:
 /// 1. Live `EventBus` top-of-book (best ask for buy, best bid for sell), only if
 ///    fresh via `exec.streams.is_fresh_at` and non-empty/uncrossed (`bid < ask`).
@@ -439,11 +524,7 @@ async fn execute_maker_then_taker(
         origin,
         cancel_flag,
     } = *ctx;
-    let hedge_slippage_bps = if order_slippage_bps.is_finite() && order_slippage_bps > 0.0 {
-        order_slippage_bps
-    } else {
-        HEDGE_SLIPPAGE_BPS
-    };
+    let hedge_slippage_bps = resolve_hedge_slippage_bps(order_slippage_bps);
     // Snapshot initial Taker opposite BBO so we can anchor Maker quotes and guard against
     // adverse selection if Taker runs away while our Maker order is still resting.
     let initial_taker_ref = fresh_taker_ref_price(exec, taker_leg, now_ms());
@@ -506,9 +587,7 @@ async fn execute_maker_then_taker(
     taker_book_wake.as_mut().enable();
     let mut maker_book_wake = Box::pin(maker_book_notify.notified());
     maker_book_wake.as_mut().enable();
-    if let Some(latest) = exec.orders.get(&maker_order.client_order_id) {
-        maker_order = latest;
-    }
+    refresh_order(exec, &mut maker_order);
     while !maker_order.status.is_terminal() && now_ms() < deadline_ms {
         if maker_order.filled_quantity >= quantity * 0.98 {
             break;
@@ -517,33 +596,13 @@ async fn execute_maker_then_taker(
             canceled_by_flag = true;
             break;
         }
-        // Adverse-selection guard: if Maker has zero fill and Taker opposite BBO drifted adversely
-        // by > ADVERSE_TAKER_DRIFT_BPS, pull our stale resting Maker quote immediately.
-        if (quantity - maker_order.filled_quantity) > quantity * 0.02 && initial_taker_ref > 0.0 {
-            let live_taker = fresh_taker_ref_price(exec, taker_leg, now_ms());
-            if live_taker.is_finite() && live_taker > 0.0 {
-                let adverse_bps = if taker_leg.side == "buy" {
-                    (live_taker - initial_taker_ref) / initial_taker_ref * 10_000.0
-                } else {
-                    (initial_taker_ref - live_taker) / initial_taker_ref * 10_000.0
-                };
-                if adverse_bps > ADVERSE_TAKER_DRIFT_BPS {
-                    canceled_by_adverse_drift = true;
-                    break;
-                }
-            }
-        }
-        // Toxic-fill OBI guard: cancel resting 0-filled Maker quote when top-3 opposing
-        // order-book imbalance exceeds OBI_CANCEL_THRESHOLD.
         if (quantity - maker_order.filled_quantity) > quantity * 0.02 {
-            let mkey = (maker_leg.exchange_id.clone(), maker_leg.symbol.clone());
-            let toxic = exec
-                .bus
-                .get_book(&maker_leg.exchange_id, &maker_leg.symbol)
-                .filter(|b| exec.streams.is_fresh_at(&mkey, Some(b.ts), now_ms()))
-                .and_then(|b| orderbook_top_imbalance(&b, OBI_DEPTH_LEVELS))
-                .is_some_and(|obi| is_toxic_obi(&maker_leg.side, obi, OBI_CANCEL_THRESHOLD));
-            if toxic {
+            let now_t = now_ms();
+            if is_adverse_drift(exec, taker_leg, initial_taker_ref, now_t) {
+                canceled_by_adverse_drift = true;
+                break;
+            }
+            if is_maker_obi_toxic(exec, maker_leg, now_t) {
                 canceled_by_toxic_obi = true;
                 break;
             }
@@ -566,9 +625,7 @@ async fn execute_maker_then_taker(
             }
             _ = tokio::time::sleep(Duration::from_millis(sleep_ms)) => {}
         }
-        if let Some(latest) = exec.orders.get(&maker_order.client_order_id) {
-            maker_order = latest;
-        }
+        refresh_order(exec, &mut maker_order);
     }
 
     // Cancel any resting remainder before hedging and verify terminal state.
@@ -658,16 +715,9 @@ async fn execute_maker_then_taker(
 
     let filled_taker = hedge_res.as_ref().map(|o| o.filled_quantity).unwrap_or(0.0);
     if filled_taker > 0.0 && (filled_maker - filled_taker).abs() / filled_maker <= 0.02 {
-        let avg_m_opt = maker_order
-            .average_fill_price
-            .filter(|p| p.is_finite() && *p > 0.0);
-        let avg_t_opt = hedge_res
-            .as_ref()
-            .ok()
-            .and_then(|o| o.average_fill_price)
-            .filter(|p| p.is_finite() && *p > 0.0);
-        let avg_m = avg_m_opt.unwrap_or(maker_leg.mark_px);
-        let avg_t = avg_t_opt.unwrap_or(taker_leg.mark_px);
+        let avg_m_opt = positive_avg_px(&maker_order);
+        let avg_t_opt = hedge_res.as_ref().ok().and_then(positive_avg_px);
+        let avg_px = blend_fill_px(avg_m_opt, avg_t_opt, maker_leg.mark_px, taker_leg.mark_px);
         let (avg_px_a, avg_px_b) = if maker_is_a {
             (avg_m_opt, avg_t_opt)
         } else {
@@ -675,7 +725,7 @@ async fn execute_maker_then_taker(
         };
         return TwoLegOutcome::Hedged {
             filled_qty: filled_maker.min(filled_taker),
-            avg_px: (avg_m + avg_t) * 0.5,
+            avg_px,
             avg_px_a,
             avg_px_b,
         };
@@ -711,40 +761,7 @@ async fn execute_maker_then_taker(
             rollback_partial_reason: format!("Maker 孤儿腿部分回滚未清零 ({:.6})", excess),
             rollback_err_prefix: "Maker 孤儿腿回滚失败",
         },
-        |qty| async move {
-            let rollback_side = if maker_leg.side == "buy" {
-                "sell"
-            } else {
-                "buy"
-            };
-            let rollback_spec = LegExecSpec {
-                account_id: maker_leg.account_id.clone(),
-                exchange_id: maker_leg.exchange_id.clone(),
-                symbol: maker_leg.symbol.clone(),
-                side: rollback_side.to_string(),
-                mark_px: maker_leg.mark_px,
-                reduce_only: true,
-                taker_fee: maker_leg.taker_fee,
-                maker_fee: maker_leg.maker_fee,
-            };
-            let fresh_ref_px = fresh_taker_ref_price(exec, &rollback_spec, now_ms());
-            execution::flatten_leg_with_steps(
-                exec,
-                &execution::FlattenLegParams {
-                    account_id: &maker_leg.account_id,
-                    exchange_id: &maker_leg.exchange_id,
-                    symbol: &maker_leg.symbol,
-                    original_side: &maker_leg.side,
-                    excess: qty,
-                    fallback_px: fresh_ref_px,
-                    origin: &format!("{origin}:orphan"),
-                    base_slippage_bps: 0.0,
-                },
-                ORPHAN_SLIPPAGE_STEPS,
-            )
-            .await
-            .map(|o| o.filled_quantity)
-        },
+        |qty| rollback_orphan_leg(exec, maker_leg, qty, origin),
     )
     .await
 }
@@ -872,11 +889,7 @@ async fn execute_both_maker_then_hedge(
         origin,
         cancel_flag,
     } = *ctx;
-    let hedge_slippage_bps = if order_slippage_bps.is_finite() && order_slippage_bps > 0.0 {
-        order_slippage_bps
-    } else {
-        HEDGE_SLIPPAGE_BPS
-    };
+    let hedge_slippage_bps = resolve_hedge_slippage_bps(order_slippage_bps);
     let initial_ref_a = fresh_taker_ref_price(exec, leg_a, now_ms());
     let initial_ref_b = fresh_taker_ref_price(exec, leg_b, now_ms());
 
@@ -888,16 +901,12 @@ async fn execute_both_maker_then_hedge(
         (Ok(a), Ok(b)) => (a, b),
         (Ok(mut a), Err(e)) => {
             best_effort_cancel_non_terminal(exec, leg_a, &a).await;
-            if let Some(latest) = exec.orders.get(&a.client_order_id) {
-                a = latest;
-            }
+            refresh_order(exec, &mut a);
             return classify_both_maker_single_leg_error(a.status, a.filled_quantity, e, "B");
         }
         (Err(e), Ok(mut b)) => {
             best_effort_cancel_non_terminal(exec, leg_b, &b).await;
-            if let Some(latest) = exec.orders.get(&b.client_order_id) {
-                b = latest;
-            }
+            refresh_order(exec, &mut b);
             return classify_both_maker_single_leg_error(b.status, b.filled_quantity, e, "A");
         }
         (Err(ea), Err(eb)) => {
@@ -926,62 +935,29 @@ async fn execute_both_maker_then_hedge(
     book_wake_a.as_mut().enable();
     let mut book_wake_b = Box::pin(book_notify_b.notified());
     book_wake_b.as_mut().enable();
-    if let Some(la) = exec.orders.get(&ord_a.client_order_id) {
-        ord_a = la;
-    }
-    if let Some(lb) = exec.orders.get(&ord_b.client_order_id) {
-        ord_b = lb;
-    }
+    refresh_order(exec, &mut ord_a);
+    refresh_order(exec, &mut ord_b);
     while (!ord_a.status.is_terminal() || !ord_b.status.is_terminal()) && now_ms() < deadline_ms {
         if ord_a.filled_quantity > 0.0 || ord_b.filled_quantity > 0.0 {
-            // Give the opposite resting Maker a brief 200ms grace window to also fill passively.
             if ord_a.filled_quantity >= quantity * 0.98 && ord_b.filled_quantity >= quantity * 0.98 {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(200)).await;
-            if let Some(la) = exec.orders.get(&ord_a.client_order_id) {
-                ord_a = la;
-            }
-            if let Some(lb) = exec.orders.get(&ord_b.client_order_id) {
-                ord_b = lb;
-            }
+            refresh_order(exec, &mut ord_a);
+            refresh_order(exec, &mut ord_b);
             break;
         }
         if cancel_flag.is_some_and(|f| f.load(Ordering::Relaxed)) {
             break;
         }
-        // Adverse-selection drift guard while both legs have zero fills.
         let now_t = now_ms();
-        let drifted = [(leg_a, initial_ref_a), (leg_b, initial_ref_b)]
+        if [(leg_a, initial_ref_a), (leg_b, initial_ref_b)]
             .iter()
-            .any(|(leg, init_ref)| {
-                if *init_ref <= 0.0 {
-                    return false;
-                }
-                let live_ref = fresh_taker_ref_price(exec, leg, now_t);
-                if !live_ref.is_finite() || live_ref <= 0.0 {
-                    return false;
-                }
-                let adverse_bps = if leg.side == "buy" {
-                    (live_ref - *init_ref) / *init_ref * 10_000.0
-                } else {
-                    (*init_ref - live_ref) / *init_ref * 10_000.0
-                };
-                adverse_bps > ADVERSE_TAKER_DRIFT_BPS
-            });
-        if drifted {
-            break;
-        }
-        // Toxic-fill OBI guard while both legs have zero fills.
-        let toxic_obi = [leg_a, leg_b].iter().any(|leg| {
-            let key = (leg.exchange_id.clone(), leg.symbol.clone());
-            exec.bus
-                .get_book(&leg.exchange_id, &leg.symbol)
-                .filter(|b| exec.streams.is_fresh_at(&key, Some(b.ts), now_t))
-                .and_then(|b| orderbook_top_imbalance(&b, OBI_DEPTH_LEVELS))
-                .is_some_and(|obi| is_toxic_obi(&leg.side, obi, OBI_CANCEL_THRESHOLD))
-        });
-        if toxic_obi {
+            .any(|(leg, init_ref)| is_adverse_drift(exec, leg, *init_ref, now_t))
+            || [leg_a, leg_b]
+                .iter()
+                .any(|leg| is_maker_obi_toxic(exec, leg, now_t))
+        {
             break;
         }
         let remaining_ms = deadline_ms.saturating_sub(now_ms()).max(0) as u64;
@@ -1006,26 +982,18 @@ async fn execute_both_maker_then_hedge(
             }
             _ = tokio::time::sleep(Duration::from_millis(sleep_ms)) => {}
         }
-        if let Some(la) = exec.orders.get(&ord_a.client_order_id) {
-            ord_a = la;
-        }
-        if let Some(lb) = exec.orders.get(&ord_b.client_order_id) {
-            ord_b = lb;
-        }
+        refresh_order(exec, &mut ord_a);
+        refresh_order(exec, &mut ord_b);
     }
 
     // Cancel any resting remainders on both legs and refresh terminal state.
     if !ord_a.status.is_terminal() {
         best_effort_cancel_non_terminal(exec, leg_a, &ord_a).await;
-        if let Some(la) = exec.orders.get(&ord_a.client_order_id) {
-            ord_a = la;
-        }
+        refresh_order(exec, &mut ord_a);
     }
     if !ord_b.status.is_terminal() {
         best_effort_cancel_non_terminal(exec, leg_b, &ord_b).await;
-        if let Some(lb) = exec.orders.get(&ord_b.client_order_id) {
-            ord_b = lb;
-        }
+        refresh_order(exec, &mut ord_b);
     }
 
     if !ord_a.status.is_terminal() || !ord_b.status.is_terminal() {
@@ -1051,17 +1019,11 @@ async fn execute_both_maker_then_hedge(
 
     let max_f = fa.max(fb);
     if (fa - fb).abs() / max_f <= 0.02 {
-        let avg_a = ord_a.average_fill_price.filter(|p| p.is_finite() && *p > 0.0);
-        let avg_b = ord_b.average_fill_price.filter(|p| p.is_finite() && *p > 0.0);
-        let avg_px = match (avg_a, avg_b) {
-            (Some(a), Some(b)) => (a + b) * 0.5,
-            (Some(a), None) => a,
-            (None, Some(b)) => b,
-            (None, None) => (leg_a.mark_px + leg_b.mark_px) * 0.5,
-        };
+        let avg_a = positive_avg_px(&ord_a);
+        let avg_b = positive_avg_px(&ord_b);
         return TwoLegOutcome::Hedged {
             filled_qty: fa.min(fb),
-            avg_px,
+            avg_px: blend_fill_px(avg_a, avg_b, leg_a.mark_px, leg_b.mark_px),
             avg_px_a: avg_a,
             avg_px_b: avg_b,
         };
@@ -1108,9 +1070,9 @@ async fn execute_both_maker_then_hedge(
         let total_lag = lag_maker_qty + h.filled_quantity;
         let lead = fa.max(fb);
         if total_lag > 0.0 && (lead - total_lag).abs() / lead <= 0.02 {
-            let h_px = h.average_fill_price.filter(|p| p.is_finite() && *p > 0.0);
-            let raw_a = ord_a.average_fill_price.filter(|p| p.is_finite() && *p > 0.0);
-            let raw_b = ord_b.average_fill_price.filter(|p| p.is_finite() && *p > 0.0);
+            let h_px = positive_avg_px(h);
+            let raw_a = positive_avg_px(&ord_a);
+            let raw_b = positive_avg_px(&ord_b);
             let avg_a = if lag_is_a {
                 weighted_fill_vwap(fa, raw_a, h.filled_quantity, h_px)
             } else {
@@ -1121,15 +1083,9 @@ async fn execute_both_maker_then_hedge(
             } else {
                 raw_b
             };
-            let avg_px = match (avg_a, avg_b) {
-                (Some(a), Some(b)) => (a + b) * 0.5,
-                (Some(a), None) => a,
-                (None, Some(b)) => b,
-                (None, None) => (leg_a.mark_px + leg_b.mark_px) * 0.5,
-            };
             return TwoLegOutcome::Hedged {
                 filled_qty: lead.min(total_lag),
-                avg_px,
+                avg_px: blend_fill_px(avg_a, avg_b, leg_a.mark_px, leg_b.mark_px),
                 avg_px_a: avg_a,
                 avg_px_b: avg_b,
             };
@@ -1224,21 +1180,11 @@ async fn execute_dual_ioc(
     let max_fill = filled_a.max(filled_b);
     let diff = (filled_a - filled_b).abs();
     if filled_a > 0.0 && filled_b > 0.0 && diff / max_fill <= 0.02 {
-        let avg_a_opt = res_a
-            .as_ref()
-            .ok()
-            .and_then(|o| o.average_fill_price)
-            .filter(|p| p.is_finite() && *p > 0.0);
-        let avg_b_opt = res_b
-            .as_ref()
-            .ok()
-            .and_then(|o| o.average_fill_price)
-            .filter(|p| p.is_finite() && *p > 0.0);
-        let avg_a = avg_a_opt.unwrap_or(leg_a.mark_px);
-        let avg_b = avg_b_opt.unwrap_or(leg_b.mark_px);
+        let avg_a_opt = res_a.as_ref().ok().and_then(positive_avg_px);
+        let avg_b_opt = res_b.as_ref().ok().and_then(positive_avg_px);
         return TwoLegOutcome::Hedged {
             filled_qty: filled_a.min(filled_b),
-            avg_px: (avg_a + avg_b) * 0.5,
+            avg_px: blend_fill_px(avg_a_opt, avg_b_opt, leg_a.mark_px, leg_b.mark_px),
             avg_px_a: avg_a_opt,
             avg_px_b: avg_b_opt,
         };
@@ -1274,40 +1220,7 @@ async fn execute_dual_ioc(
             rollback_partial_reason: format!("孤儿腿部分回滚未清零，需进入单腿修复 ({:.6})", excess_qty),
             rollback_err_prefix: "孤儿腿回滚失败",
         },
-        |qty| async move {
-            let rollback_side = if excess_leg.side == "buy" {
-                "sell"
-            } else {
-                "buy"
-            };
-            let rollback_spec = LegExecSpec {
-                account_id: excess_leg.account_id.clone(),
-                exchange_id: excess_leg.exchange_id.clone(),
-                symbol: excess_leg.symbol.clone(),
-                side: rollback_side.to_string(),
-                mark_px: excess_leg.mark_px,
-                reduce_only: true,
-                taker_fee: excess_leg.taker_fee,
-                maker_fee: excess_leg.maker_fee,
-            };
-            let fresh_ref_px = fresh_taker_ref_price(exec, &rollback_spec, now_ms());
-            execution::flatten_leg_with_steps(
-                exec,
-                &execution::FlattenLegParams {
-                    account_id: &excess_leg.account_id,
-                    exchange_id: &excess_leg.exchange_id,
-                    symbol: &excess_leg.symbol,
-                    original_side: &excess_leg.side,
-                    excess: qty,
-                    fallback_px: fresh_ref_px,
-                    origin: &format!("{origin}:orphan"),
-                    base_slippage_bps: 0.0,
-                },
-                ORPHAN_SLIPPAGE_STEPS,
-            )
-            .await
-            .map(|o| o.filled_quantity)
-        },
+        |qty| rollback_orphan_leg(exec, excess_leg, qty, origin),
     )
     .await
 }

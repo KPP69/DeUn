@@ -92,36 +92,6 @@ pub fn align_price_directional(
     }
 }
 
-/// Classify an HTTP error status from a venue REST endpoint, updating `CoolDown`
-/// on 418 / 429 / 5xx and returning the matching `VenueError`.
-#[allow(dead_code)]
-pub(crate) fn classify_http_status(
-    venue: &str,
-    cool: &CoolDown,
-    status: u16,
-    body: &str,
-) -> crate::core::error::VenueError {
-    if status == 418 {
-        cool.note(Some(418), 120);
-        return crate::core::error::VenueError::RateLimited {
-            code: Some(418),
-            msg: format!("{venue} HTTP 418: {body}"),
-        };
-    }
-    if status == 429 {
-        cool.note(Some(429), 30);
-        return crate::core::error::VenueError::RateLimited {
-            code: Some(429),
-            msg: format!("{venue} HTTP 429: {body}"),
-        };
-    }
-    if status >= 500 {
-        cool.note(Some(status as i64), 10);
-        return crate::core::error::VenueError::transport(format!("{venue} HTTP {status}: {body}"));
-    }
-    crate::core::error::VenueError::rejected(format!("{venue} HTTP {status}: {body}"))
-}
-
 /// Flash-0 position stickiness: require 2 consecutive empty snapshots before
 /// clearing a previously non-zero position list — unless `live_is_empty` or `force`.
 /// Returns `true` when `prev` was held sticky for this poll.
@@ -1249,6 +1219,124 @@ impl VenueBase {
         self.orders.note_snapshot(&self.account_id, started);
         self.bus.publish(crate::bus::AppEvent::AccountLive(live));
         true
+    }
+
+    pub(crate) fn ws_healthy(&self) -> bool {
+        let ws = crate::core::util::lock_recover(&self.ws_state);
+        !ws.degraded && ws.session.is_some()
+    }
+
+    pub(crate) fn ws_degraded(&self) -> bool {
+        crate::core::util::lock_recover(&self.ws_state).degraded
+    }
+
+    pub(crate) fn trigger_ws_reconnect(&self) {
+        let notify = crate::core::util::lock_recover(&self.ws_state).reconnect_notify();
+        notify.notify_one();
+    }
+
+    pub(crate) async fn poll_account_with<T, FFetch, FFut, FOk, FErr>(
+        &self,
+        venue_name: &str,
+        force: bool,
+        fetch: FFetch,
+        on_ok: FOk,
+        on_err: FErr,
+    ) where
+        FFetch: FnOnce() -> FFut,
+        FFut: std::future::Future<Output = Result<T, String>>,
+        FOk: FnOnce(T, Instant),
+        FErr: FnOnce(),
+    {
+        if !force && self.reconcile.in_grace(&self.account_id) {
+            return;
+        }
+        if self.cool_down.check(venue_name).is_err() {
+            return;
+        }
+        let backoff_key = format!("{}:{}", self.id, self.account_id);
+        if !force && !rest_poll_backoff_allows(&backoff_key) {
+            return;
+        }
+        *crate::core::util::lock_recover(&self.last_poll) = Some(Instant::now());
+        let started = Instant::now();
+        let res = fetch().await;
+        if !self.running.load(Ordering::Acquire) {
+            return;
+        }
+        match res {
+            Ok(val) => {
+                rest_poll_record_ok(&backoff_key);
+                on_ok(val, started);
+            }
+            Err(e) => {
+                if let Some(suffix) = rest_poll_record_err(&backoff_key, &e) {
+                    self.log(
+                        "error",
+                        format!("[REST] {} 账户轮询失败：{e}{suffix}", self.account_tag()),
+                    );
+                }
+                *crate::core::util::lock_recover(&self.last_error) = Some(e);
+                on_err();
+            }
+        }
+    }
+
+    pub(crate) fn group_and_append_fills(&self, fills: Vec<crate::core::types::TradeInfo>) {
+        let mut by_cloid: Vec<(String, Vec<crate::core::types::TradeInfo>)> = Vec::new();
+        for f in fills {
+            match by_cloid.iter_mut().find(|(c, _)| *c == f.client_order_id) {
+                Some((_, v)) => v.push(f),
+                None => by_cloid.push((f.client_order_id.clone(), vec![f])),
+            }
+        }
+        for (cloid, v) in by_cloid {
+            self.orders.append_fills(&cloid, v);
+        }
+    }
+
+    pub(crate) fn apply_ws_trade_fills<F>(
+        &self,
+        fills: &[crate::core::types::TradeInfo],
+        sync: Option<&crate::market::sync::SyncManager>,
+        is_snapshot: bool,
+        note_reconcile: bool,
+        mut on_applied: F,
+    ) -> Option<crate::core::types::AccountLive>
+    where
+        F: FnMut(&crate::core::types::TradeInfo, Instant),
+    {
+        let now = Instant::now();
+        let mut any_applied = false;
+        let mut latest_live = None;
+        for f in fills {
+            let trade_key = if !f.trade_id.is_empty() && f.trade_id != "0" {
+                f.trade_id.clone()
+            } else {
+                format!("{}:{}", f.timestamp, f.quantity.to_bits())
+            };
+            let delta = self.orders.note_applied_trade_fill(
+                &self.account_id,
+                &f.order_id,
+                &trade_key,
+                f.quantity,
+            );
+            if !is_snapshot && delta > 1e-12 && self.orders.fill_fresh(&self.account_id, now) {
+                any_applied = true;
+                if let Some(sync) = sync {
+                    if let Some(live) =
+                        sync.apply_fill(&self.account_id, &f.symbol, &f.side, delta, f.price)
+                    {
+                        on_applied(f, now);
+                        latest_live = Some(live);
+                    }
+                }
+            }
+        }
+        if note_reconcile && !is_snapshot && any_applied {
+            self.reconcile.note_fill(&self.account_id);
+        }
+        latest_live
     }
 }
 

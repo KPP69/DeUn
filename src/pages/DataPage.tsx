@@ -80,6 +80,22 @@ export function applyLockedOrder(
   return out;
 }
 
+const EMPTY_PAIR = (
+  <SplitPair
+    left="—"
+    right="—"
+    leftClassName="text-ds-text-3"
+    rightClassName="text-ds-text-3"
+  />
+);
+
+function fundingToneCls(v: number | null): string {
+  if (v == null) return "text-ds-text-3";
+  if (v > 0) return "text-ds-up";
+  if (v < 0) return "text-ds-down";
+  return "";
+}
+
 /**
  * Granular `React.memo` cells subscribing strictly to `s.books[bookKey]` so
  * high-frequency WS ticks only re-render the 1–3 rows whose book changed.
@@ -116,12 +132,7 @@ const MarketBookCells = React.memo(function MarketBookCells({
             rightClassName="text-ds-down font-medium"
           />
         ) : (
-          <SplitPair
-            left="—"
-            right="—"
-            leftClassName="text-ds-text-3"
-            rightClassName="text-ds-text-3"
-          />
+          EMPTY_PAIR
         )}
       </td>
     </>
@@ -200,22 +211,8 @@ function marketRowNodes({
 }): React.ReactNode[] {
   return rows.map((m) => {
     const key = `${m.exchangeId}:${m.symbol}`;
-    const rateCls =
-      m.funding1h == null
-        ? "text-ds-text-3"
-        : m.funding1h > 0
-          ? "text-ds-up"
-          : m.funding1h < 0
-            ? "text-ds-down"
-            : "";
-    const aprCls =
-      m.fundingApr == null
-        ? "text-ds-text-3"
-        : m.fundingApr > 0
-          ? "text-ds-up"
-          : m.fundingApr < 0
-            ? "text-ds-down"
-            : "";
+    const rateCls = fundingToneCls(m.funding1h);
+    const aprCls = fundingToneCls(m.fundingApr);
 
     return (
       <React.Fragment key={key}>
@@ -256,12 +253,7 @@ function marketRowNodes({
                 rightClassName={aprCls}
               />
             ) : (
-              <SplitPair
-                left="—"
-                right="—"
-                leftClassName="text-ds-text-3"
-                rightClassName="text-ds-text-3"
-              />
+              EMPTY_PAIR
             )}
           </td>
           <td className={`${tdClsCompact} num whitespace-nowrap`}>

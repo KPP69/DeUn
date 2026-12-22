@@ -195,40 +195,17 @@ impl ArcusAdapter {
     }
 
     async fn poll_account_inner(&self, force: bool) {
-        if !force && self.reconcile.in_grace(&self.account_id) {
-            return;
-        }
-        if self.check_cool().is_err() {
-            return;
-        }
-        let backoff_key = format!("{}:{}", self.id, self.account_id);
-        if !force && !crate::venues::common::rest_poll_backoff_allows(&backoff_key) {
-            return;
-        }
-        *self.last_poll.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
-        let started = Instant::now();
-        let res = self.fetch_account_state().await;
-        if !self.running.load(Ordering::Acquire) {
-            return;
-        }
-        match res {
-            Ok(snap) => {
-                crate::venues::common::rest_poll_record_ok(&backoff_key);
-                self.apply_polled_snapshot(snap, force, started);
-            }
-            Err(e) => {
-                *self.last_error.lock().unwrap_or_else(|e| e.into_inner()) = Some(e.clone());
-                if let Some(suffix) =
-                    crate::venues::common::rest_poll_record_err(&backoff_key, &e)
-                {
-                    self.log(
-                        "error",
-                        format!("[REST] {} 账户轮询失败：{e}{suffix}", self.account_tag()),
-                    );
-                }
-                self.set_rest(false, None);
-            }
-        }
+        self.base
+            .poll_account_with(
+                "Arcus",
+                force,
+                || self.fetch_account_state(),
+                |snap, started| {
+                    self.apply_polled_snapshot(snap, force, started);
+                },
+                || self.set_rest(false, None),
+            )
+            .await;
     }
     /// Unified REST reconciliation loop (`reconcile/`): healthy WS → 20s full reconcile,
     /// degraded WS → 1s takeover + open orders every 5 ticks (~5s).
@@ -262,26 +239,24 @@ impl ArcusAdapter {
     /// canonical message and the `X-Timestamp` header. A 429 or 5xx
     /// records the 2-minute cool-down but is still returned, so the
     /// caller maps it. Transport failures are `Err(String)`.
-    async fn signed_request(
+    async fn send_signed_http(
         &self,
         method: reqwest::Method,
         path: &str,
-        canonical_msg: &str,
-        http_body: &str,
+        url: String,
+        signature: String,
+        body: String,
         ts_ns: i64,
     ) -> Result<(reqwest::StatusCode, String), String> {
-        let signature = self.signer.sign_hex(canonical_msg.as_bytes());
-        let url = format!("{ARCUS_REST_URL}{path}?address={}", self.address);
-        let req = if method == reqwest::Method::POST {
-            self.http().post(&url)
-        } else {
-            self.http().delete(&url)
+        let req = match method {
+            reqwest::Method::POST => self.http().post(&url),
+            _ => self.http().delete(&url),
         }
         .header("X-API-Key", self.signer.public_key_hex())
         .header("X-Timestamp", ts_ns.to_string())
         .header("X-Signature", signature)
         .header("Content-Type", "application/json")
-        .body(http_body.to_string());
+        .body(body);
         let resp = crate::net::send_write(req)
             .await
             .map_err(|e| format!("Arcus {path} 请求失败：{}", crate::net::http_error(&e)))?;
@@ -293,7 +268,7 @@ impl ArcusAdapter {
             super::sign::sync_clock_from_http_date(d);
         }
         let status = resp.status();
-        let body = resp.text().await.map_err(|e| {
+        let text = resp.text().await.map_err(|e| {
             format!("Arcus {path} 读取响应体失败：{}", crate::net::http_error(&e))
         })?;
         if status.as_u16() == 429 || status.is_server_error() {
@@ -305,7 +280,21 @@ impl ArcusAdapter {
             };
             self.log("error", msg);
         }
-        Ok((status, body))
+        Ok((status, text))
+    }
+
+    async fn signed_request(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        canonical_msg: &str,
+        http_body: &str,
+        ts_ns: i64,
+    ) -> Result<(reqwest::StatusCode, String), String> {
+        let signature = self.signer.sign_hex(canonical_msg.as_bytes());
+        let url = format!("{ARCUS_REST_URL}{path}?address={}", self.address);
+        self.send_signed_http(method, path, url, signature, http_body.to_string(), ts_ns)
+            .await
     }
 
     /// One signed POST order request: errors map to `VenueError`;
@@ -504,50 +493,21 @@ impl ArcusAdapter {
         ts_ns: i64,
     ) -> VenueResult<Value> {
         let signature = self.signer.sign_legacy_action(ts_ns, action, body_json);
-
         let url = format!(
             "{ARCUS_REST_URL}{path}?address={}",
             self.address.to_lowercase()
         );
-        let req = self
-            .http()
-            .post(&url)
-            .header("X-API-Key", self.signer.public_key_hex())
-            .header("X-Timestamp", ts_ns.to_string())
-            .header("X-Signature", signature)
-            .header("Content-Type", "application/json")
-            .body(body_json.to_string());
-        let resp = crate::net::send_write(req)
+        let (status, body) = self
+            .send_signed_http(
+                reqwest::Method::POST,
+                path,
+                url,
+                signature,
+                body_json.to_string(),
+                ts_ns,
+            )
             .await
-            .map_err(|e| {
-                VenueError::UnknownOutcome(format!(
-                    "Arcus {path} 请求失败：{}",
-                    crate::net::http_error(&e)
-                ))
-            })?;
-        if let Some(d) = resp
-            .headers()
-            .get(reqwest::header::DATE)
-            .and_then(|v| v.to_str().ok())
-        {
-            super::sign::sync_clock_from_http_date(d);
-        }
-        let status = resp.status();
-        let body = resp.text().await.map_err(|e| {
-            VenueError::UnknownOutcome(format!(
-                "Arcus {path} 读取响应体失败：{}",
-                crate::net::http_error(&e)
-            ))
-        })?;
-        if status.as_u16() == 429 || status.is_server_error() {
-            self.cool_down.note(Some(status.as_u16() as i64), 120);
-            let msg = if status.as_u16() == 429 {
-                "Arcus 触发限流（429），已冷却 2 分钟".to_string()
-            } else {
-                format!("Arcus 服务异常（HTTP {}），已冷却 2 分钟", status.as_u16())
-            };
-            self.log("error", msg);
-        }
+            .map_err(VenueError::UnknownOutcome)?;
         if !status.is_success() {
             if is_timestamp_error(&body) {
                 self.spawn_authoritative_clock_sync();
@@ -745,17 +705,11 @@ impl ExchangeAdapter for ArcusAdapter {
     }
 
     fn ws_healthy(&self) -> bool {
-        self.ws_state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .is_healthy()
+        self.base.ws_healthy()
     }
 
     fn ws_degraded(&self) -> bool {
-        self.ws_state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .degraded
+        self.base.ws_degraded()
     }
 
     fn wake_sync(&self) {
@@ -763,12 +717,7 @@ impl ExchangeAdapter for ArcusAdapter {
     }
 
     fn trigger_ws_reconnect(&self) {
-        let notify = self
-            .ws_state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .reconnect_notify();
-        notify.notify_one();
+        self.base.trigger_ws_reconnect();
     }
 
     async fn fetch_positions_rest(&self) -> Result<Option<Vec<crate::core::types::LivePosition>>, String> {

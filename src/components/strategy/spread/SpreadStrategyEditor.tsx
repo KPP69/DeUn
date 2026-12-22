@@ -1,20 +1,18 @@
 import { useEffect, useMemo, useState } from "react";
-import { Badge, Button, SegmentedControl, SelectDropdown } from "../../ui";
+import { SegmentedControl, SelectDropdown } from "../../ui";
 import { fmtBps } from "../../../lib/format";
 import { displaySymbol } from "../../../lib/symbol";
 import type { SpreadParams } from "../../../lib/types";
-import { useLiveStore } from "../../../store/useLiveStore";
 import { useStrategyUiStore } from "../../../store/useStrategyUiStore";
-import { PairLegSummaryStrip } from "../PairLegSummaryStrip";
 import {
-  EditorActionBar,
   EditorField,
-  LegPairCard,
   PARAM_ROW_CLS,
   ReadonlyBadgeField,
   SECTION_CARD_CLS,
+  StrategyEditorShell,
   resolveStrategyEditTarget,
   strategyTargetId,
+  useLegPairState,
   useStrategyEditorGuards,
   type StrategyEditorProps,
 } from "../shared/EditorPrimitives";
@@ -63,8 +61,7 @@ export default function SpreadStrategyEditor({
   const isPairScoped = draft.pairId != null;
 
   useEffect(() => {
-    if (draft.mode !== "manual") return;
-    if (!draft.exA || !draft.exB) return;
+    if (draft.mode !== "manual" || !draft.exA || !draft.exB) return;
     void loadRankedSymbols(draft.exA, draft.exB, "spread");
   }, [draft.mode, draft.exA, draft.exB, loadRankedSymbols]);
 
@@ -83,11 +80,6 @@ export default function SpreadStrategyEditor({
         };
       }),
     [rankedSymbols],
-  );
-
-  const exchangeOptions = useMemo(
-    () => tradable.map((s) => ({ value: s.id, label: s.name })),
-    [tradable],
   );
 
   const handleSave = async () => {
@@ -147,23 +139,39 @@ export default function SpreadStrategyEditor({
       registerBack,
     });
 
-  const allAccountsA = accounts.filter((a) => a.exchangeId === draft.exA);
-  const allAccountsB = accounts.filter((a) => a.exchangeId === draft.exB);
-  const accountsA = allAccountsA.filter(
-    (a) => (!usedAccountIds.has(a.id) && a.id !== draft.accB) || a.id === draft.accA,
-  );
-  const accountsB = allAccountsB.filter(
-    (a) => (!usedAccountIds.has(a.id) && a.id !== draft.accA) || a.id === draft.accB,
-  );
-  const accountAObj = accounts.find((a) => a.id === draft.accA) ?? null;
-  const accountBObj = accounts.find((a) => a.id === draft.accB) ?? null;
-  const availA = useLiveStore((s) => (draft.accA ? s.live[draft.accA]?.availableUsd ?? null : null));
-  const availB = useLiveStore((s) => (draft.accB ? s.live[draft.accB]?.availableUsd ?? null : null));
+  const legState = useLegPairState({
+    exA: draft.exA,
+    exB: draft.exB,
+    accA: draft.accA,
+    accB: draft.accB,
+    accounts,
+    usedAccountIds,
+    tradable,
+    names,
+  });
+
   const parsedMargin = Number(draft.params.marginPerLegUsd);
   const marginUsd = Number.isFinite(parsedMargin) && parsedMargin > 0 ? parsedMargin : null;
 
-  const exAName = names[draft.exA] ?? draft.exA;
-  const exBName = names[draft.exB] ?? draft.exB;
+  const numField = (
+    k: keyof SpreadParams,
+    label: string,
+    hint: string,
+    placeholder: string,
+    unit?: string,
+    integerOnly?: boolean,
+  ) => (
+    <EditorField
+      label={label}
+      unit={unit}
+      hint={hint}
+      value={draft.params[k] ?? ""}
+      onChange={(v) => setParam(k, v)}
+      placeholder={placeholder}
+      error={fieldErrors[k]}
+      integerOnly={integerOnly}
+    />
+  );
 
   const manualLeverageBadge =
     selectedRank?.maxLeverage != null
@@ -173,348 +181,170 @@ export default function SpreadStrategyEditor({
         : "选择标的后自动匹配";
 
   return (
-    <div className="max-h-full flex flex-col overflow-hidden rounded-ds-md border border-ds-line bg-ds-panel shadow-ds-card">
-      <div className="shrink-0 min-h-[55px] flex flex-wrap items-center justify-between gap-2 px-4 py-3 border-b border-ds-line">
-        <div className="flex items-center gap-2.5">
-          <div className="text-base font-semibold text-ds-text-1">价差均值回归</div>
-          {draft.exA && draft.exB && (
-            <Badge tone="neutral">
-              {exAName} ↔ {exBName}
-            </Badge>
-          )}
-        </div>
-        {isEdit && instance && onAnalyze && (
-          <Button
-            variant="secondary"
-            size="sm"
-            loading={analyzing}
-            disabled={
-              instance.mode === "auto"
-                ? !instance.legA.exchangeId || !instance.legB.exchangeId
-                : !instance.legA.symbol || !instance.legB.symbol
-            }
-            onClick={() => (isDirty ? setPendingDiscard("analyze") : onAnalyze(instance))}
-          >
-            信号数据
-          </Button>
-        )}
-      </div>
-
-      <div ref={formBodyRef} className="flex-1 min-h-0 overflow-y-auto p-4 space-y-3">
-        {isPairScoped ? (
-          <PairLegSummaryStrip
-            exAName={exAName}
-            exBName={exBName}
-            accAId={draft.accA}
-            accBId={draft.accB}
-            accountA={accountAObj}
-            accountB={accountBObj}
-            availA={availA}
-            availB={availB}
-            requiredMarginUsd={marginUsd}
-            maxLeverageA={selectedRank?.maxLeverageA}
-            maxLeverageB={selectedRank?.maxLeverageB}
-          />
-        ) : (
-          <div className="grid grid-cols-1 gap-3 lg:grid-cols-2">
-            <LegPairCard
-              title="A 腿"
-              exchangeOptions={exchangeOptions}
-              exchangeValue={draft.exA}
-              onExchangeChange={(v) => patchDraft({ exA: v, accA: "", symbol: "" })}
-              availableAccounts={accountsA}
-              allAccountsCount={allAccountsA.length}
-              accountValue={draft.accA}
-              onAccountChange={(v) => patchDraft({ accA: v })}
-              accountError={fieldErrors.legA}
-              availableUsd={availA}
-              lowMargin={availA != null && marginUsd != null && availA < marginUsd}
-              takerFeePct={accountAObj?.takerFeePct ?? 0}
-              maxLeverage={selectedRank?.maxLeverageA}
-            />
-            <LegPairCard
-              title="B 腿"
-              exchangeOptions={exchangeOptions}
-              exchangeValue={draft.exB}
-              onExchangeChange={(v) => patchDraft({ exB: v, accB: "", symbol: "" })}
-              availableAccounts={accountsB}
-              allAccountsCount={allAccountsB.length}
-              accountValue={draft.accB}
-              onAccountChange={(v) => patchDraft({ accB: v })}
-              accountError={fieldErrors.legB}
-              availableUsd={availB}
-              lowMargin={availB != null && marginUsd != null && availB < marginUsd}
-              takerFeePct={accountBObj?.takerFeePct ?? 0}
-              maxLeverage={selectedRank?.maxLeverageB}
-            />
-          </div>
-        )}
-
-        {/* Position Params Card: `手动 | 自动` directly above `选择标的` */}
-        <div className={`${SECTION_CARD_CLS} space-y-3`}>
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="text-[13px] font-semibold text-ds-text-1">仓位参数</div>
-          </div>
-
-          <div className="grid grid-cols-1 gap-3 sm:grid-cols-3 items-end">
-            <div className="space-y-1.5">
-              <div className="flex items-center justify-between gap-2">
-                <label className="block text-xs font-medium text-ds-text-1">选择标的</label>
-                <SegmentedControl
-                  ariaLabel="选标的模式"
-                  options={[
-                    { value: "manual", label: "手动" },
-                    { value: "auto", label: "自动" },
-                  ]}
-                  value={draft.mode}
-                  onChange={(v) => {
-                    const nextMode = v as "manual" | "auto";
-                    patchDraft({
-                      mode: nextMode,
-                      leverage: "0",
-                      ...(nextMode === "manual"
-                        ? { params: { ...draft.params, autoPoolSize: "" } }
-                        : {}),
-                    });
-                  }}
-                />
-              </div>
-              {isAuto ? (
-                <div className="h-8 px-3 rounded-ds-sm border border-ds-info/30 bg-ds-info-soft/10 text-ds-info flex items-center text-[13px] font-medium select-none truncate">
-                  {instance?.activeSymbol
-                    ? `自动选标的 — 当前锁定：${displaySymbol(instance.activeSymbol)}`
-                    : "自动选标的"}
-                </div>
-              ) : (
-                <SelectDropdown
-                  options={symbolSelectOptions}
-                  value={draft.symbol}
-                  onChange={(v) => patchDraft({ symbol: v })}
-                  searchable
-                  disabled={symbolsLoading || symbolSelectOptions.length === 0}
-                  placeholder={
-                    symbolsLoading
-                      ? "正在加载共同标的…"
-                      : symbolSelectOptions.length === 0
-                        ? "两所无共同标的"
-                        : "请选择共同标的（按价差排序）"
-                  }
-                  error={fieldErrors.symbol}
-                />
-              )}
-            </div>
-
-            <ReadonlyBadgeField
-              label="两腿杠杆"
-              unit="x"
-              hint={
-                isAuto
-                  ? "按两所该标的较小最大杠杆自动执行"
-                  : "选择标的后自动按双边最大杠杆执行"
-              }
-              badge={isAuto ? "自动双边最大" : manualLeverageBadge}
-              tone="info"
-            />
-
-            <EditorField
-              label="每腿保证金"
-              unit="USD"
-              hint="每条腿投入的最大保证金本金"
-              value={draft.params.marginPerLegUsd}
-              onChange={(v) => setParam("marginPerLegUsd", v)}
-              placeholder="默认 10"
-              error={fieldErrors.marginPerLegUsd}
-            />
-          </div>
-        </div>
-
-        <div className={`${SECTION_CARD_CLS} space-y-3`}>
-          <div className="text-[13px] font-semibold text-ds-text-1">策略参数</div>
-
-          <div className={PARAM_ROW_CLS}>
-            <EditorField
-              label="最大价差保护"
-              unit="bps"
-              hint="两所实时价差超过此值拒绝开仓，0 按默认 500"
-              value={draft.params.maxPriceDiffBps ?? ""}
-              onChange={(v) => setParam("maxPriceDiffBps", v)}
-              placeholder="默认 500"
-              error={fieldErrors.maxPriceDiffBps}
-            />
-            {isAuto ? (
-              <EditorField
-                label="标的池上限"
-                unit="个"
-                hint="最多同时监控录制的共同标的数，0 为 200"
-                value={draft.params.autoPoolSize ?? ""}
-                onChange={(v) => setParam("autoPoolSize", v)}
-                placeholder="默认 200"
-                error={fieldErrors.autoPoolSize}
-                integerOnly
+    <StrategyEditorShell
+      title="价差均值回归"
+      exA={draft.exA}
+      exB={draft.exB}
+      accA={draft.accA}
+      accB={draft.accB}
+      legState={legState}
+      isPairScoped={isPairScoped}
+      isEdit={isEdit}
+      instance={instance}
+      onAnalyze={onAnalyze}
+      analyzing={analyzing}
+      analyzeDisabled={
+        instance?.mode === "auto"
+          ? !instance.legA.exchangeId || !instance.legB.exchangeId
+          : !instance?.legA.symbol || !instance?.legB.symbol
+      }
+      isDirty={isDirty}
+      onPromptAnalyze={() => setPendingDiscard("analyze")}
+      formBodyRef={formBodyRef}
+      requiredMarginUsd={marginUsd}
+      maxLeverageA={selectedRank?.maxLeverageA}
+      maxLeverageB={selectedRank?.maxLeverageB}
+      onExchangeAChange={(v) => patchDraft({ exA: v, accA: "", symbol: "" })}
+      onAccountAChange={(v) => patchDraft({ accA: v })}
+      onExchangeBChange={(v) => patchDraft({ exB: v, accB: "", symbol: "" })}
+      onAccountBChange={(v) => patchDraft({ accB: v })}
+      accountAError={fieldErrors.legA}
+      accountBError={fieldErrors.legB}
+      switches={[
+        { checked: draft.recordOnly, onChange: (v) => patchDraft({ recordOnly: v }), label: "演练（只录不下单）" },
+        { checked: draft.enabled, onChange: (v) => patchDraft({ enabled: v }), label: "保存后启用" },
+      ]}
+      saving={saving}
+      onCancel={requestCancel}
+      onSave={() => void handleSave()}
+      discardAction={pendingDiscard}
+      onDismissDiscard={() => setPendingDiscard(null)}
+      onConfirmDiscard={() => {
+        const action = pendingDiscard;
+        setPendingDiscard(null);
+        if (action === "analyze" && instance && onAnalyze) onAnalyze(instance);
+        else onCancel();
+      }}
+    >
+      <div className={`${SECTION_CARD_CLS} space-y-3`}>
+        <div className="text-[13px] font-semibold text-ds-text-1">仓位参数</div>
+        <div className="grid grid-cols-1 gap-3 sm:grid-cols-3 items-end">
+          <div className="space-y-1.5">
+            <div className="flex items-center justify-between gap-2">
+              <label className="block text-xs font-medium text-ds-text-1">选择标的</label>
+              <SegmentedControl
+                ariaLabel="选标的模式"
+                options={[
+                  { value: "manual", label: "手动" },
+                  { value: "auto", label: "自动" },
+                ]}
+                value={draft.mode}
+                onChange={(v) => {
+                  const nextMode = v as "manual" | "auto";
+                  patchDraft({
+                    mode: nextMode,
+                    leverage: "0",
+                    ...(nextMode === "manual"
+                      ? { params: { ...draft.params, autoPoolSize: "" } }
+                      : {}),
+                  });
+                }}
               />
+            </div>
+            {isAuto ? (
+              <div className="h-8 px-3 rounded-ds-sm border border-ds-info/30 bg-ds-info-soft/10 text-ds-info flex items-center text-[13px] font-medium select-none truncate">
+                {instance?.activeSymbol
+                  ? `自动选标的 — 当前锁定：${displaySymbol(instance.activeSymbol)}`
+                  : "自动选标的"}
+              </div>
             ) : (
-              <ReadonlyBadgeField
-                label="标的池上限"
-                unit="个"
-                hint="仅自动模式生效，手动模式固定单一标的"
-                badge="不可用"
-                tone="warn"
+              <SelectDropdown
+                options={symbolSelectOptions}
+                value={draft.symbol}
+                onChange={(v) => patchDraft({ symbol: v })}
+                searchable
+                disabled={symbolsLoading || symbolSelectOptions.length === 0}
+                placeholder={
+                  symbolsLoading
+                    ? "正在加载共同标的…"
+                    : symbolSelectOptions.length === 0
+                      ? "两所无共同标的"
+                      : "请选择共同标的（按价差排序）"
+                }
+                error={fieldErrors.symbol}
               />
             )}
           </div>
-
-          <div className={PARAM_ROW_CLS}>
-            <EditorField
-              label="上轨门槛"
-              unit="bps"
-              hint="筛选标的的 90 分位上轨净空间下限，0 按默认 4"
-              value={draft.params.autoMinUpperBps ?? ""}
-              onChange={(v) => setParam("autoMinUpperBps", v)}
-              placeholder="默认 4"
-              error={fieldErrors.autoMinUpperBps}
-            />
-            <EditorField
-              label="下轨门槛"
-              unit="bps"
-              hint="筛选标的的 90 分位下轨净空间下限，0 按默认 4"
-              value={draft.params.autoMinLowerBps ?? ""}
-              onChange={(v) => setParam("autoMinLowerBps", v)}
-              placeholder="默认 4"
-              error={fieldErrors.autoMinLowerBps}
-            />
-            <ReadonlyBadgeField
-              label="轨线与中线"
-              hint="按近 24h 录制数据自动标定中线与上下轨"
-              badge="24h 自动标定"
-              tone="info"
-            />
-            <EditorField
-              label="持续秒数"
-              unit="秒"
-              hint="信号连续满足该时长才下单防毛刺，0 为不等待"
-              value={draft.params.persistSec}
-              onChange={(v) => setParam("persistSec", v)}
-              placeholder="默认 1"
-              error={fieldErrors.persistSec}
-            />
-          </div>
-
-          <div className={PARAM_ROW_CLS}>
-            <EditorField
-              label="滑点保护"
-              unit="bps"
-              hint="双腿 IOC 限价下单允许的最大滑点，0 按默认 15"
-              value={draft.params.legSlippageBps ?? ""}
-              onChange={(v) => setParam("legSlippageBps", v)}
-              placeholder="默认 15"
-              error={fieldErrors.legSlippageBps}
-            />
-            <EditorField
-              label="补平滑点"
-              unit="bps"
-              hint="单腿成交后敞口补平的起始滑点，0 按默认 20"
-              value={draft.params.hedgeSlippageBps ?? ""}
-              onChange={(v) => setParam("hedgeSlippageBps", v)}
-              placeholder="默认 20"
-              error={fieldErrors.hedgeSlippageBps}
-            />
-          </div>
-
-          <div className={PARAM_ROW_CLS}>
-            <EditorField
-              label="吃深度比例"
-              hint="按盘口可用深度比例拆单，大于 0 不超过 1"
-              value={draft.params.takeFraction}
-              onChange={(v) => setParam("takeFraction", v)}
-              placeholder="默认 0.5"
-              error={fieldErrors.takeFraction}
-            />
-            <EditorField
-              label="单笔比例"
-              hint="单笔开仓占总仓上限比例，大于 0 不超 1"
-              value={draft.params.orderSliceFrac ?? ""}
-              onChange={(v) => setParam("orderSliceFrac", v)}
-              placeholder="默认 0.5"
-              error={fieldErrors.orderSliceFrac}
-            />
-            <EditorField
-              label="加仓步进"
-              unit="bps"
-              hint="每加仓一份多抬的门槛，0 为不抬高"
-              value={draft.params.inventoryScaleBps ?? ""}
-              onChange={(v) => setParam("inventoryScaleBps", v)}
-              placeholder="默认 5"
-              error={fieldErrors.inventoryScaleBps}
-            />
-            <EditorField
-              label="偏移起点"
-              hint="持仓超该比例起抬门槛，0 全程 1 关"
-              value={draft.params.inventoryFloorFrac ?? ""}
-              onChange={(v) => setParam("inventoryFloorFrac", v)}
-              placeholder="默认 0"
-              error={fieldErrors.inventoryFloorFrac}
-            />
-          </div>
-
-          <div className={PARAM_ROW_CLS}>
-            <EditorField
-              label="冷却时间"
-              unit="秒"
-              hint={
-                isAuto
-                  ? "标的连 3 次未成交或补平后冷却，0 关闭"
-                  : "连 3 次未成交或补平后冷却，0 关闭"
-              }
-              value={draft.params.cooldownSec ?? ""}
-              onChange={(v) => setParam("cooldownSec", v)}
-              placeholder="默认 10"
-              error={fieldErrors.cooldownSec}
-            />
-            <EditorField
-              label="连续失败停用"
-              unit="次"
-              hint="连续下单失败达此次数自动停用，0 为关闭"
-              value={draft.params.maxConsecutiveFailures ?? ""}
-              onChange={(v) => setParam("maxConsecutiveFailures", v)}
-              placeholder="默认 3"
-              error={fieldErrors.maxConsecutiveFailures}
-              integerOnly
-            />
-          </div>
-
-          {formWarning && (
-            <div className="rounded-ds-sm border border-ds-warn/50 bg-ds-panel-2 px-3 py-2 text-xs text-ds-warn">
-              {formWarning}
-            </div>
-          )}
+          <ReadonlyBadgeField
+            label="两腿杠杆"
+            unit="x"
+            hint={isAuto ? "按两所该标的较小最大杠杆自动执行" : "选择标的后自动按双边最大杠杆执行"}
+            badge={isAuto ? "自动双边最大" : manualLeverageBadge}
+            tone="info"
+          />
+          {numField("marginPerLegUsd", "每腿保证金", "每条腿投入的最大保证金本金", "默认 10", "USD")}
         </div>
       </div>
 
-      <EditorActionBar
-        switches={[
-          {
-            checked: draft.recordOnly,
-            onChange: (v) => patchDraft({ recordOnly: v }),
-            label: "演练（只录不下单）",
-          },
-          {
-            checked: draft.enabled,
-            onChange: (v) => patchDraft({ enabled: v }),
-            label: "保存后启用",
-          },
-        ]}
-        saving={saving}
-        onCancel={requestCancel}
-        onSave={() => void handleSave()}
-        discardAction={pendingDiscard}
-        onDismissDiscard={() => setPendingDiscard(null)}
-        onConfirmDiscard={() => {
-          const action = pendingDiscard;
-          setPendingDiscard(null);
-          if (action === "analyze" && instance && onAnalyze) onAnalyze(instance);
-          else onCancel();
-        }}
-      />
-    </div>
+      <div className={`${SECTION_CARD_CLS} space-y-3`}>
+        <div className="text-[13px] font-semibold text-ds-text-1">策略参数</div>
+
+        <div className={PARAM_ROW_CLS}>
+          {numField("maxPriceDiffBps", "最大价差保护", "两所实时价差超过此值拒绝开仓，0 按默认 500", "默认 500", "bps")}
+          {isAuto ? (
+            numField("autoPoolSize", "标的池上限", "最多同时监控录制的共同标的数，0 为 200", "默认 200", "个", true)
+          ) : (
+            <ReadonlyBadgeField
+              label="标的池上限"
+              unit="个"
+              hint="仅自动模式生效，手动模式固定单一标的"
+              badge="不可用"
+              tone="warn"
+            />
+          )}
+        </div>
+
+        <div className={PARAM_ROW_CLS}>
+          {numField("autoMinUpperBps", "上轨门槛", "筛选标的的 90 分位上轨净空间下限，0 按默认 4", "默认 4", "bps")}
+          {numField("autoMinLowerBps", "下轨门槛", "筛选标的的 90 分位下轨净空间下限，0 按默认 4", "默认 4", "bps")}
+          <ReadonlyBadgeField
+            label="轨线与中线"
+            hint="按近 24h 录制数据自动标定中线与上下轨"
+            badge="24h 自动标定"
+            tone="info"
+          />
+          {numField("persistSec", "持续秒数", "信号连续满足该时长才下单防毛刺，0 为不等待", "默认 1", "秒")}
+        </div>
+
+        <div className={PARAM_ROW_CLS}>
+          {numField("legSlippageBps", "滑点保护", "双腿 IOC 限价下单允许的最大滑点，0 按默认 15", "默认 15", "bps")}
+          {numField("hedgeSlippageBps", "补平滑点", "单腿成交后敞口补平的起始滑点，0 按默认 20", "默认 20", "bps")}
+        </div>
+
+        <div className={PARAM_ROW_CLS}>
+          {numField("takeFraction", "吃深度比例", "按盘口可用深度比例拆单，大于 0 不超过 1", "默认 0.5")}
+          {numField("orderSliceFrac", "单笔比例", "单笔开仓占总仓上限比例，大于 0 不超 1", "默认 0.5")}
+          {numField("inventoryScaleBps", "加仓步进", "每加仓一份多抬的门槛，0 为不抬高", "默认 5", "bps")}
+          {numField("inventoryFloorFrac", "偏移起点", "持仓超该比例起抬门槛，0 全程 1 关", "默认 0")}
+        </div>
+
+        <div className={PARAM_ROW_CLS}>
+          {numField(
+            "cooldownSec",
+            "冷却时间",
+            isAuto ? "标的连 3 次未成交或补平后冷却，0 关闭" : "连 3 次未成交或补平后冷却，0 关闭",
+            "默认 10",
+            "秒",
+          )}
+          {numField("maxConsecutiveFailures", "连续失败停用", "连续下单失败达此次数自动停用，0 为关闭", "默认 3", "次", true)}
+        </div>
+
+        {formWarning && (
+          <div className="rounded-ds-sm border border-ds-warn/50 bg-ds-panel-2 px-3 py-2 text-xs text-ds-warn">
+            {formWarning}
+          </div>
+        )}
+      </div>
+    </StrategyEditorShell>
   );
 }

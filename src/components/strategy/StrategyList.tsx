@@ -569,15 +569,15 @@ export default function StrategyList({
           resolvedPending && (
             <>
               <div>
-                {resolvedPending.kind === "disablePair" &&
-                  "关闭总闸后，该 AB 腿策略组将停止新开仓，并保留各子策略原本的开关记忆。"}
-                {resolvedPending.kind === "deletePair" &&
-                  `删除 AB 腿策略组「${names[resolvedPending.pair.legA.exchangeId] ?? resolvedPending.pair.legA.exchangeId} ↔ ${names[resolvedPending.pair.legB.exchangeId] ?? resolvedPending.pair.legB.exchangeId}」及其下的 ${resolvedPending.pair.strategies.length} 个子策略？该操作不可撤销。`}
-                {resolvedPending.kind === "disableSub" &&
-                  "停用后该子策略不再参与开仓竞标，并撤销该策略挂出的非保护活动委托。"}
-                {resolvedPending.kind === "deleteSub" &&
-                  resolvedPending.sub &&
-                  `删除子策略「${strategyKindShort(resolvedPending.sub.kind)}」？该操作不可撤销。`}
+                {resolvedPending.kind === "disablePair"
+                  ? "关闭总闸后，该 AB 腿策略组将停止新开仓，并保留各子策略原本的开关记忆。"
+                  : resolvedPending.kind === "deletePair"
+                    ? `删除 AB 腿策略组「${names[resolvedPending.pair.legA.exchangeId] ?? resolvedPending.pair.legA.exchangeId} ↔ ${names[resolvedPending.pair.legB.exchangeId] ?? resolvedPending.pair.legB.exchangeId}」及其下的 ${resolvedPending.pair.strategies.length} 个子策略？该操作不可撤销。`
+                    : resolvedPending.kind === "disableSub"
+                      ? "停用后该子策略不再参与开仓竞标，并撤销该策略挂出的非保护活动委托。"
+                      : resolvedPending.sub
+                        ? `删除子策略「${strategyKindShort(resolvedPending.sub.kind)}」？该操作不可撤销。`
+                        : null}
               </div>
               {pendingWarn && (
                 <div className="mt-2 rounded-ds-sm border border-ds-down/40 bg-ds-panel-2 px-2.5 py-2 text-xs text-ds-down">
@@ -589,15 +589,11 @@ export default function StrategyList({
         }
         onConfirm={async () => {
           if (resolvedPending) {
-            if (resolvedPending.kind === "disablePair" && onTogglePair) {
-              await onTogglePair(resolvedPending.pair.id, false);
-            } else if (resolvedPending.kind === "deletePair" && onDeletePair) {
-              await onDeletePair(resolvedPending.pair.id);
-            } else if (resolvedPending.kind === "disableSub" && resolvedPending.sub) {
-              await onToggle(resolvedPending.sub, false);
-            } else if (resolvedPending.kind === "deleteSub" && resolvedPending.sub) {
-              await onDelete(resolvedPending.sub);
-            }
+            const { kind, pair, sub } = resolvedPending;
+            if (kind === "disablePair") await onTogglePair?.(pair.id, false);
+            else if (kind === "deletePair") await onDeletePair?.(pair.id);
+            else if (kind === "disableSub" && sub) await onToggle(sub, false);
+            else if (kind === "deleteSub" && sub) await onDelete(sub);
           }
           setPendingAction(null);
         }}

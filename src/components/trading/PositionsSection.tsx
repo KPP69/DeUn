@@ -414,6 +414,69 @@ function ProtTriggerText({
   );
 }
 
+function ManualProtectionTable({
+  position,
+  orders,
+  cancelingIds,
+  onCancel,
+}: {
+  position: PositionRow;
+  orders: OrderInfo[];
+  cancelingIds: ReadonlySet<string>;
+  onCancel: (o: OrderInfo) => void;
+}) {
+  return (
+    <div className="overflow-x-auto">
+      <table className="w-full border-collapse text-left">
+        <thead>
+          <tr className="border-b border-ds-line text-xs text-ds-text-3">
+            {["订单号", "类型", "触发价", "数量", "状态", "操作"].map((h, i) => (
+              <th key={h} className={`py-1.5 font-medium ${i === 4 ? "px-3" : i < 4 ? "pr-3" : "text-left"}`}>
+                {h}
+              </th>
+            ))}
+          </tr>
+        </thead>
+        <tbody>
+          {orders.map((o) => {
+            const oid = o.orderId || o.clientOrderId;
+            const isCanceling = cancelingIds.has(orderMapKey(o.accountId, oid));
+            const isTp = tpslLabel(o, position) === "tp";
+            return (
+              <tr
+                key={oid}
+                className="border-b border-ds-line/60 last:border-b-0 text-[13px] text-ds-text-1"
+              >
+                <td className="py-1.5 pr-3 font-mono num whitespace-nowrap">{oid}</td>
+                <td className="py-1.5 pr-3 whitespace-nowrap">
+                  <Badge variant="tag" tone={isTp ? "up" : "down"}>
+                    {isTp ? "止盈" : "止损"}
+                  </Badge>
+                </td>
+                <td className="py-1.5 pr-3 num whitespace-nowrap">{fmtPrice(o.triggerPx)}</td>
+                <td className="py-1.5 pr-3 num whitespace-nowrap">{fmtQty(o.quantity)}</td>
+                <td className="py-1.5 px-3 whitespace-nowrap">
+                  <Badge tone={statusTone(o.status)}>{STATUS_LABEL[o.status] ?? o.status}</Badge>
+                </td>
+                <td className="py-1.5 text-left whitespace-nowrap">
+                  <Button
+                    variant="ghost-danger"
+                    size="sm"
+                    disabled={isCanceling}
+                    onClick={() => onCancel(o)}
+                  >
+                    {isCanceling ? "撤单中…" : "撤单"}
+                  </Button>
+                </td>
+              </tr>
+            );
+          })}
+        </tbody>
+      </table>
+    </div>
+  );
+}
+
 export default function PositionsSection({
   positions,
   openOrders,
@@ -868,67 +931,12 @@ export default function PositionsSection({
                               </Button>
                             </div>
                           ) : (
-                            <div className="overflow-x-auto">
-                              <table className="w-full border-collapse text-left">
-                                <thead>
-                                  <tr className="border-b border-ds-line text-xs text-ds-text-3">
-                                    <th className="py-1.5 pr-3 font-medium">订单号</th>
-                                    <th className="py-1.5 pr-3 font-medium">类型</th>
-                                    <th className="py-1.5 pr-3 font-medium">触发价</th>
-                                    <th className="py-1.5 pr-3 font-medium">数量</th>
-                                    <th className="py-1.5 px-3 font-medium">状态</th>
-                                    <th className="py-1.5 font-medium text-left">操作</th>
-                                  </tr>
-                                </thead>
-                                <tbody>
-                                  {prot.orders.map((o) => {
-                                    const oid = o.orderId || o.clientOrderId;
-                                    const isCanceling = cancelingIds.has(
-                                      orderMapKey(o.accountId, oid),
-                                    );
-                                    return (
-                                      <tr
-                                        key={oid}
-                                        className="border-b border-ds-line/60 last:border-b-0 text-[13px] text-ds-text-1"
-                                      >
-                                        <td className="py-1.5 pr-3 font-mono num whitespace-nowrap">
-                                          {oid}
-                                        </td>
-                                        <td className="py-1.5 pr-3 whitespace-nowrap">
-                                          <Badge
-                                            variant="tag"
-                                            tone={tpslLabel(o, p) === "tp" ? "up" : "down"}
-                                          >
-                                            {tpslLabel(o, p) === "tp" ? "止盈" : "止损"}
-                                          </Badge>
-                                        </td>
-                                        <td className="py-1.5 pr-3 num whitespace-nowrap">
-                                          {fmtPrice(o.triggerPx)}
-                                        </td>
-                                        <td className="py-1.5 pr-3 num whitespace-nowrap">
-                                          {fmtQty(o.quantity)}
-                                        </td>
-                                        <td className="py-1.5 px-3 whitespace-nowrap">
-                                          <Badge tone={statusTone(o.status)}>
-                                            {STATUS_LABEL[o.status] ?? o.status}
-                                          </Badge>
-                                        </td>
-                                        <td className="py-1.5 text-left whitespace-nowrap">
-                                          <Button
-                                            variant="ghost-danger"
-                                            size="sm"
-                                            disabled={isCanceling}
-                                            onClick={() => setPendingCancel(o)}
-                                          >
-                                            {isCanceling ? "撤单中…" : "撤单"}
-                                          </Button>
-                                        </td>
-                                      </tr>
-                                    );
-                                  })}
-                                </tbody>
-                              </table>
-                            </div>
+                            <ManualProtectionTable
+                              position={p}
+                              orders={prot.orders}
+                              cancelingIds={cancelingIds}
+                              onCancel={setPendingCancel}
+                            />
                           )}
                         </div>
                       )}

@@ -506,6 +506,23 @@ fn conservative_fill_ts(info: &OrderInfo, query_at: Instant, fill_ts_override: O
         .unwrap_or(query_at)
 }
 
+async fn apply_queried_and_record_delta(
+    deps: &FillDeltaDeps<'_>,
+    info: &OrderInfo,
+    queried: &OrderInfo,
+    prev_filled: f64,
+    fill_ts: Instant,
+) -> (OrderInfo, bool) {
+    let merged = deps.orders.apply_query(queried);
+    let delta = (merged.filled_quantity - prev_filled).max(0.0);
+    if delta > 0.0 {
+        let refreshed = record_fill_delta_and_wake(deps, info, &merged, fill_ts).await;
+        (refreshed, true)
+    } else {
+        (merged, false)
+    }
+}
+
 async fn reconcile_order_inner_with_unknown_oid(
     adapter: &dyn ExchangeAdapter,
     orders: &OrderStore,
@@ -519,63 +536,51 @@ async fn reconcile_order_inner_with_unknown_oid(
         .get(&info.client_order_id)
         .map(|o| o.filled_quantity)
         .unwrap_or(0.0);
-    let query_at = Instant::now();
-    let fill_ts = conservative_fill_ts(info, query_at, fill_ts_override);
+    let fill_ts = conservative_fill_ts(info, Instant::now(), fill_ts_override);
+    let deps = FillDeltaDeps {
+        adapter,
+        orders,
+        sync,
+        bus,
+    };
     match query_order_latest(adapter, info).await {
         Ok(queried) => {
-            let merged = orders.apply_query(&queried);
-            let delta = (merged.filled_quantity - prev_filled).max(0.0);
-            if delta > 0.0 {
-                let refreshed = record_fill_delta_and_wake(
-                    &FillDeltaDeps {
-                        adapter,
-                        orders,
-                        sync,
-                        bus,
-                    },
-                    info,
-                    &merged,
-                    fill_ts,
-                )
-                .await;
+            let (merged, had_delta) =
+                apply_queried_and_record_delta(&deps, info, &queried, prev_filled, fill_ts).await;
+            if had_delta {
                 if emit_log {
-                    log_order_outcome(bus, "[REST]", &refreshed);
+                    log_order_outcome(bus, "[REST]", &merged);
                 }
-                (refreshed, false)
-            } else {
-                let latest = if merged.filled_quantity > 0.0 && merged.average_fill_price.is_none() {
-                    const MAX_VWAP_BACKFILL_ATTEMPTS: u32 = 3;
-                    const MAX_VWAP_BACKFILL_KEYS: usize = 1024;
-                    let should_try = orders.try_claim_vwap_backfill(
-                        &info.client_order_id,
-                        MAX_VWAP_BACKFILL_ATTEMPTS,
-                        MAX_VWAP_BACKFILL_KEYS,
-                    );
-                    if should_try {
-                        let synthetic_cloid =
-                            format!("{}:oid:{}", info.account_id, info.order_id);
-                        let query_key = if !info.order_id.is_empty()
-                            && info.client_order_id == synthetic_cloid
-                        {
-                            info.order_id.as_str()
-                        } else {
-                            info.client_order_id.as_str()
-                        };
-                        if let Ok(fills) = adapter.query_fills(&info.account_id, query_key).await {
-                            if !fills.is_empty() {
-                                orders.record_fills(&info.client_order_id, fills);
-                                let refreshed = orders.get(&info.client_order_id);
-                                if refreshed
-                                    .as_ref()
-                                    .and_then(|o| o.average_fill_price)
-                                    .is_some()
-                                {
-                                    orders.clear_vwap_backfill_attempt(&info.client_order_id);
-                                }
-                                refreshed.unwrap_or_else(|| merged.clone())
-                            } else {
-                                merged
+                return (merged, false);
+            }
+            let latest = if merged.filled_quantity > 0.0 && merged.average_fill_price.is_none() {
+                const MAX_VWAP_BACKFILL_ATTEMPTS: u32 = 3;
+                const MAX_VWAP_BACKFILL_KEYS: usize = 1024;
+                if orders.try_claim_vwap_backfill(
+                    &info.client_order_id,
+                    MAX_VWAP_BACKFILL_ATTEMPTS,
+                    MAX_VWAP_BACKFILL_KEYS,
+                ) {
+                    let synthetic_cloid = format!("{}:oid:{}", info.account_id, info.order_id);
+                    let query_key = if !info.order_id.is_empty()
+                        && info.client_order_id == synthetic_cloid
+                    {
+                        info.order_id.as_str()
+                    } else {
+                        info.client_order_id.as_str()
+                    };
+                    if let Ok(fills) = adapter.query_fills(&info.account_id, query_key).await {
+                        if !fills.is_empty() {
+                            orders.record_fills(&info.client_order_id, fills);
+                            let refreshed = orders.get(&info.client_order_id);
+                            if refreshed
+                                .as_ref()
+                                .and_then(|o| o.average_fill_price)
+                                .is_some()
+                            {
+                                orders.clear_vwap_backfill_attempt(&info.client_order_id);
                             }
+                            refreshed.unwrap_or_else(|| merged.clone())
                         } else {
                             merged
                         }
@@ -584,19 +589,27 @@ async fn reconcile_order_inner_with_unknown_oid(
                     }
                 } else {
                     merged
-                };
-                if emit_log && latest.status.is_terminal() && latest.status != info.status {
-                    log_order_outcome(bus, "[REST]", &latest);
                 }
-                (latest, false)
+            } else {
+                merged
+            };
+            if emit_log && latest.status.is_terminal() && latest.status != info.status {
+                log_order_outcome(bus, "[REST]", &latest);
             }
+            (latest, false)
         }
-        Err(VenueError::Rejected { msg, .. }) if msg == UNKNOWN_OID => {
+        Err(err) => {
+            let (unknown_oid, detail) = match err {
+                VenueError::Rejected { msg, .. } if msg == UNKNOWN_OID => {
+                    (true, "在交易所暂无记录".to_string())
+                }
+                e => (false, format!("对账查询失败（{e}）")),
+            };
             log_reconcile(
                 bus,
                 "warn",
                 format!(
-                    "[REST] {} {} 订单 {} 在交易所暂无记录，保持{}",
+                    "[REST] {} {} 订单 {} {detail}，保持{}",
                     bus.account_tag_with_exchange(&info.account_id, &info.exchange_id),
                     info.symbol,
                     crate::core::util::short_id(&info.client_order_id),
@@ -607,26 +620,7 @@ async fn reconcile_order_inner_with_unknown_oid(
                 orders
                     .get(&info.client_order_id)
                     .unwrap_or_else(|| info.clone()),
-                true,
-            )
-        }
-        Err(e) => {
-            log_reconcile(
-                bus,
-                "warn",
-                format!(
-                    "[REST] {} {} 订单 {} 对账查询失败（{e}），保持{}",
-                    bus.account_tag_with_exchange(&info.account_id, &info.exchange_id),
-                    info.symbol,
-                    crate::core::util::short_id(&info.client_order_id),
-                    info.status.label_zh()
-                ),
-            );
-            (
-                orders
-                    .get(&info.client_order_id)
-                    .unwrap_or_else(|| info.clone()),
-                false,
+                unknown_oid,
             )
         }
     }
@@ -840,11 +834,16 @@ pub async fn reconcile_unresolved_for_adapter(
 ) {
     let now = crate::core::util::now_ms();
     orders.prune_unknown_oid_strikes(now);
+    let deps = FillDeltaDeps {
+        adapter,
+        orders,
+        sync,
+        bus,
+    };
     let stale = orders.list_stale_unresolved_or_submitted(account_id, now, 3_000, 35_000);
     for record in stale {
         let prev_filled = record.filled_quantity;
-        let query_at = Instant::now();
-        let fill_ts = conservative_fill_ts(&record, query_at, None);
+        let fill_ts = conservative_fill_ts(&record, Instant::now(), None);
         match query_order_latest(adapter, &record).await {
             Ok(queried)
                 if queried.status.is_terminal()
@@ -853,42 +852,27 @@ pub async fn reconcile_unresolved_for_adapter(
                         OrderStatus::Open | OrderStatus::PartiallyFilled
                     ) =>
             {
-                let merged = orders.apply_query(&queried);
                 if queried.status.is_terminal() || queried.status == OrderStatus::Open {
                     orders.clear_unknown_oid(&record.client_order_id);
                 }
-                let delta = (merged.filled_quantity - prev_filled).max(0.0);
-                let merged = if delta > 0.0 {
-                    record_fill_delta_and_wake(
-                        &FillDeltaDeps {
-                            adapter,
-                            orders,
-                            sync,
-                            bus,
-                        },
-                        &record,
-                        &merged,
-                        fill_ts,
-                    )
-                    .await
-                } else {
-                    merged
-                };
+                let (merged, _) =
+                    apply_queried_and_record_delta(&deps, &record, &queried, prev_filled, fill_ts)
+                        .await;
                 log_order_outcome(bus, "[REST]", &merged);
             }
             Ok(_) => promote_stale_submitted_to_unresolved(orders, &record, now),
             Err(VenueError::Rejected { msg, .. }) if msg == UNKNOWN_OID => {
                 if orders.unknown_oid_strike(&record.client_order_id, now) >= 5 {
-                    if orders
+                    let transitioned = orders
                         .fail_if_still_in(
                             &record.client_order_id,
                             &[OrderStatus::Submitted, OrderStatus::Unresolved],
                             0,
                             "多次查询仍无此单，请人工核对".to_string(),
                         )
-                        .is_some()
-                    {
-                        orders.clear_unknown_oid(&record.client_order_id);
+                        .is_some();
+                    orders.clear_unknown_oid(&record.client_order_id);
+                    if transitioned {
                         log_reconcile(
                             bus,
                             "warn",
@@ -902,8 +886,6 @@ pub async fn reconcile_unresolved_for_adapter(
                                 crate::core::util::short_id(&record.client_order_id),
                             ),
                         );
-                    } else {
-                        orders.clear_unknown_oid(&record.client_order_id);
                     }
                 }
             }

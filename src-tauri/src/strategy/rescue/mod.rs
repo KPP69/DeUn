@@ -142,6 +142,36 @@ fn mark_bump_tried(
     true
 }
 
+fn effective_step(primary_step: f64, secondary_step: f64) -> f64 {
+    if primary_step > 0.0 && secondary_step > 0.0 {
+        primary_step.min(secondary_step)
+    } else {
+        primary_step
+    }
+}
+
+fn fallback_px_from_positions(
+    exec: &ExecDeps,
+    positions: &[crate::core::types::LivePosition],
+    exchange_id: &str,
+    sym: &str,
+) -> f64 {
+    positions
+        .iter()
+        .filter(|p| p.symbol.eq_ignore_ascii_case(sym))
+        .find_map(|p| (p.mark_price.is_finite() && p.mark_price > 0.0).then_some(p.mark_price))
+        .or_else(|| exec.catalog.get_quote_px(exchange_id, sym))
+        .or_else(|| {
+            positions
+                .iter()
+                .filter(|p| p.symbol.eq_ignore_ascii_case(sym))
+                .find_map(|p| {
+                    (p.entry_price.is_finite() && p.entry_price > 0.0).then_some(p.entry_price)
+                })
+        })
+        .unwrap_or(0.0)
+}
+
 /// C9: Resolve the best non-book fallback reference price for a leg when its
 /// WS orderbook is absent/cleared:
 /// 1) `AccountLive` position `mark_price` (> 0)
@@ -153,20 +183,10 @@ pub(crate) fn fallback_px_for(
     exchange_id: &str,
     sym: &str,
 ) -> f64 {
-    if let Some(px) = live
-        .and_then(|l| l.positions.iter().find(|p| p.symbol.eq_ignore_ascii_case(sym)))
-        .map(|p| p.mark_price)
-        .filter(|px| px.is_finite() && *px > 0.0)
-    {
-        return px;
+    match live {
+        Some(l) => fallback_px_from_positions(exec, &l.positions, exchange_id, sym),
+        None => exec.catalog.get_quote_px(exchange_id, sym).unwrap_or(0.0),
     }
-    if let Some(px) = exec.catalog.get_quote_px(exchange_id, sym) {
-        return px;
-    }
-    live.and_then(|l| l.positions.iter().find(|p| p.symbol.eq_ignore_ascii_case(sym)))
-        .map(|p| p.entry_price)
-        .filter(|px| px.is_finite() && *px > 0.0)
-        .unwrap_or(0.0)
 }
 
 /// Flatten `excess` on `leg` via Layer 2's 4-step escalating `reduce_only` IOC ladder.
@@ -222,12 +242,10 @@ pub(crate) fn detect_anomaly(
     } else if !flat_a && !flat_b {
         let a_heavier = net_a.abs() > net_b.abs();
         let diff = exact_excess(net_a, net_b);
-        let eff_step = if step_a > 0.0 && step_b > 0.0 {
-            step_a.min(step_b)
-        } else if a_heavier {
-            step_a
+        let eff_step = if a_heavier {
+            effective_step(step_a, step_b)
         } else {
-            step_b
+            effective_step(step_b, step_a)
         };
         let tol = eff_step.max(1e-9);
         if diff >= tol {
@@ -456,27 +474,13 @@ pub async fn reconcile_pair_immediately(
     commit_authoritative_positions(&deps.exec, &leg_a.account_id, &pos_a, fetched_at);
     commit_authoritative_positions(&deps.exec, &leg_b.account_id, &pos_b, fetched_at);
 
-    let px_from_slice = |positions: &[crate::core::types::LivePosition], ex: &str, sym: &str| -> f64 {
-        positions
-            .iter()
-            .filter(|p| p.symbol.eq_ignore_ascii_case(sym))
-            .find_map(|p| (p.mark_price.is_finite() && p.mark_price > 0.0).then_some(p.mark_price))
-            .or_else(|| deps.exec.catalog.get_quote_px(ex, sym))
-            .or_else(|| {
-                positions
-                    .iter()
-                    .filter(|p| p.symbol.eq_ignore_ascii_case(sym))
-                    .find_map(|p| (p.entry_price.is_finite() && p.entry_price > 0.0).then_some(p.entry_price))
-            })
-            .unwrap_or(0.0)
-    };
     let (net_a, mark_a) = (
         signed_net_from_slice(&pos_a, &leg_a.symbol),
-        px_from_slice(&pos_a, &leg_a.exchange_id, &leg_a.symbol),
+        fallback_px_from_positions(&deps.exec, &pos_a, &leg_a.exchange_id, &leg_a.symbol),
     );
     let (net_b, mark_b) = (
         signed_net_from_slice(&pos_b, &leg_b.symbol),
-        px_from_slice(&pos_b, &leg_b.exchange_id, &leg_b.symbol),
+        fallback_px_from_positions(&deps.exec, &pos_b, &leg_b.exchange_id, &leg_b.symbol),
     );
     let snap_px_for = |r: &Result<OrderInfo, String>, mark: f64| -> Option<f64> {
         let info = r.as_ref().ok();
@@ -672,10 +676,7 @@ async fn try_top_up_or_exempt(
             if info.status.is_terminal() && info.filled_quantity >= aligned_qty - 0.5 * step.max(1e-9) =>
         {
             clear_dust_exempt(deps, &inst.id);
-            let fill_px = info
-                .average_fill_price
-                .or(info.price)
-                .filter(|p| p.is_finite() && *p > 0.0);
+            let fill_px = positive_fill_px(&info);
             deps.exec.bus.log("warn", "策略", format!(
                 "[敞口补平] 策略 {} 较重腿差额 {} 低于最小名义，已通过较轻腿 {} 补仓对齐 {}",
                 inst.display_tag(), crate::core::util::fmt_num(excess), lighter_leg.symbol, crate::core::util::fmt_num(info.filled_quantity)
@@ -684,10 +685,7 @@ async fn try_top_up_or_exempt(
         }
         Ok((info, _)) if info.filled_quantity > 0.0 => {
             clear_dust_exempt(deps, &inst.id);
-            let fill_px = info
-                .average_fill_price
-                .or(info.price)
-                .filter(|p| p.is_finite() && *p > 0.0);
+            let fill_px = positive_fill_px(&info);
             deps.exec.bus.log("warn", "策略", format!(
                 "[敞口补平] 策略 {} 较轻腿 {} 部分补仓 {}，下轮按剩余差额继续处理",
                 inst.display_tag(), lighter_leg.symbol, crate::core::util::fmt_num(info.filled_quantity)
@@ -970,6 +968,20 @@ async fn execute_anomaly_rescue(
                     );
                 }
             };
+            let finish_naked = |info: &crate::core::types::OrderInfo, msg: String| {
+                clear_dust_state(deps, &inst.id);
+                record_naked(info);
+                wake_both();
+                let fill_px = positive_fill_px(info);
+                let (post_net_a, post_net_b, px_a, px_b) =
+                    if anomaly == ExposureAnomaly::AZeroBOpen {
+                        (net_a, 0.0, None, fill_px)
+                    } else {
+                        (0.0, net_b, fill_px, None)
+                    };
+                rlog("warn", msg);
+                AnomalyRescueOutcome::recovered(false, post_net_a, post_net_b, px_a, px_b)
+            };
             let naked_step = spec_for(&deps.exec, naked_leg)
                 .map(|s| s.step_size)
                 .unwrap_or(0.0);
@@ -987,20 +999,10 @@ async fn execute_anomaly_rescue(
             )
             .await
             {
-                Ok(info) => {
-                    clear_dust_state(deps, &inst.id);
-                    record_naked(&info);
-                    wake_both();
-                    let fill_px = positive_fill_px(&info);
-                    let (post_net_a, post_net_b, px_a, px_b) =
-                        if anomaly == ExposureAnomaly::AZeroBOpen {
-                            (net_a, 0.0, None, fill_px)
-                        } else {
-                            (0.0, net_b, fill_px, None)
-                        };
-                    rlog("warn", format!("[敞口补平] 策略 {} {context_tag}单边裸仓（A={}, B={}），已平掉裸仓 {}，策略保持运行", inst.display_tag(), crate::core::util::fmt_num(net_a), crate::core::util::fmt_num(net_b), crate::core::util::fmt_num(naked_qty.abs())));
-                    AnomalyRescueOutcome::recovered(false, post_net_a, post_net_b, px_a, px_b)
-                }
+                Ok(info) => finish_naked(
+                    &info,
+                    format!("[敞口补平] 策略 {} {context_tag}单边裸仓（A={}, B={}），已平掉裸仓 {}，策略保持运行", inst.display_tag(), crate::core::util::fmt_num(net_a), crate::core::util::fmt_num(net_b), crate::core::util::fmt_num(naked_qty.abs())),
+                ),
                 Err(e) if execution::is_min_notional_rejection(&e) => {
                     if mark_bump_tried(
                         deps,
@@ -1026,18 +1028,10 @@ async fn execute_anomaly_rescue(
                         .await
                         {
                             Ok(info) => {
-                                clear_dust_state(deps, &inst.id);
-                                record_naked(&info);
-                                wake_both();
-                                let fill_px = positive_fill_px(&info);
-                                let (post_net_a, post_net_b, px_a, px_b) =
-                                    if anomaly == ExposureAnomaly::AZeroBOpen {
-                                        (net_a, 0.0, None, fill_px)
-                                    } else {
-                                        (0.0, net_b, fill_px, None)
-                                    };
-                                rlog("warn", format!("[敞口补平] 策略 {} 单边裸尾仓（A={}, B={}）全平遇最小名义拒单，已触发凑单全平归零，策略保持运行", inst.display_tag(), crate::core::util::fmt_num(net_a), crate::core::util::fmt_num(net_b)));
-                                return AnomalyRescueOutcome::recovered(false, post_net_a, post_net_b, px_a, px_b);
+                                return finish_naked(
+                                    &info,
+                                    format!("[敞口补平] 策略 {} 单边裸尾仓（A={}, B={}）全平遇最小名义拒单，已触发凑单全平归零，策略保持运行", inst.display_tag(), crate::core::util::fmt_num(net_a), crate::core::util::fmt_num(net_b)),
+                                );
                             }
                             Err(e2) => {
                                 wake_both();
@@ -1062,11 +1056,7 @@ async fn execute_anomaly_rescue(
                 } else {
                     (leg_b, net_b, mark_b, step_b, leg_a, net_a, mark_a, step_a, policy.leverage_a)
                 };
-            let exempt_step = if heavy_step > 0.0 && lighter_step > 0.0 {
-                heavy_step.min(lighter_step)
-            } else {
-                heavy_step
-            };
+            let exempt_step = effective_step(heavy_step, lighter_step);
             if is_dust_exempt(deps, &inst.id, &heavy_leg.symbol, excess, exempt_step) {
                 return AnomalyRescueOutcome::exempt(net_a, net_b);
             }
@@ -1288,12 +1278,10 @@ pub(crate) async fn check_holding_orphan_with_policy(
             } else {
                 &leg_b.symbol
             };
-            let exempt_step = if step_a > 0.0 && step_b > 0.0 {
-                step_a.min(step_b)
-            } else if a_heavier {
-                step_a
+            let exempt_step = if a_heavier {
+                effective_step(step_a, step_b)
             } else {
-                step_b
+                effective_step(step_b, step_a)
             };
             if is_dust_exempt(deps, &inst.id, heavy_sym, excess1, exempt_step) {
                 return false;

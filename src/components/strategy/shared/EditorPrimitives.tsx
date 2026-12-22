@@ -1,8 +1,10 @@
 import { useCallback, useEffect, useMemo, useRef, type ReactNode } from "react";
-import { Button, ConfirmDialog, Input, SelectDropdown, Switch } from "../../ui";
+import { Badge, Button, ConfirmDialog, Input, SelectDropdown, Switch } from "../../ui";
 import type { SelectOption } from "../../ui";
 import { pushEscape } from "../../../lib/escapeStack";
 import { fmtUsd } from "../../../lib/format";
+import { useLiveStore } from "../../../store/useLiveStore";
+import { PairLegSummaryStrip } from "../PairLegSummaryStrip";
 import type {
   AccountView,
   CommonSymbolRank,
@@ -343,6 +345,231 @@ export function ReadonlyBadgeField({
       >
         {badge}
       </div>
+    </div>
+  );
+}
+
+export function useLegPairState({
+  exA,
+  exB,
+  accA,
+  accB,
+  accounts,
+  usedAccountIds,
+  tradable,
+  names,
+}: {
+  exA: string;
+  exB: string;
+  accA: string;
+  accB: string;
+  accounts: AccountView[];
+  usedAccountIds: ReadonlySet<string>;
+  tradable: VenueSchema[];
+  names: Record<string, string>;
+}) {
+  const exchangeOptions = useMemo(
+    () => tradable.map((v) => ({ value: v.id, label: names[v.id] ?? v.name })),
+    [tradable, names],
+  );
+  const allAccountsA = accounts.filter((a) => a.exchangeId === exA);
+  const allAccountsB = accounts.filter((a) => a.exchangeId === exB);
+  const accountsA = allAccountsA.filter(
+    (a) => (!usedAccountIds.has(a.id) && a.id !== accB) || a.id === accA,
+  );
+  const accountsB = allAccountsB.filter(
+    (a) => (!usedAccountIds.has(a.id) && a.id !== accA) || a.id === accB,
+  );
+  const accountAObj = accounts.find((a) => a.id === accA) ?? null;
+  const accountBObj = accounts.find((a) => a.id === accB) ?? null;
+  const availA = useLiveStore((s) => (accA ? s.live[accA]?.availableUsd ?? null : null));
+  const availB = useLiveStore((s) => (accB ? s.live[accB]?.availableUsd ?? null : null));
+  const exAName = names[exA] ?? exA;
+  const exBName = names[exB] ?? exB;
+
+  return {
+    exchangeOptions,
+    allAccountsA,
+    allAccountsB,
+    accountsA,
+    accountsB,
+    accountAObj,
+    accountBObj,
+    availA,
+    availB,
+    exAName,
+    exBName,
+  };
+}
+
+export type EditorLegState = ReturnType<typeof useLegPairState>;
+
+export function StrategyEditorShell({
+  title,
+  exA,
+  exB,
+  accA,
+  accB,
+  legState,
+  isPairScoped,
+  isEdit,
+  instance,
+  onAnalyze,
+  analyzing,
+  analyzeDisabled,
+  isDirty,
+  onPromptAnalyze,
+  formBodyRef,
+  requiredMarginUsd,
+  maxLeverageA,
+  maxLeverageB,
+  onExchangeAChange,
+  onAccountAChange,
+  onExchangeBChange,
+  onAccountBChange,
+  accountAError,
+  accountBError,
+  switches,
+  saving,
+  onCancel,
+  onSave,
+  discardAction,
+  onDismissDiscard,
+  onConfirmDiscard,
+  children,
+}: {
+  title: string;
+  exA: string;
+  exB: string;
+  accA: string;
+  accB: string;
+  legState: EditorLegState;
+  isPairScoped: boolean;
+  isEdit: boolean;
+  instance: StrategyView | null;
+  onAnalyze?: (v: StrategyView) => void;
+  analyzing: boolean;
+  analyzeDisabled: boolean;
+  isDirty: boolean;
+  onPromptAnalyze: () => void;
+  formBodyRef: React.RefObject<HTMLDivElement>;
+  requiredMarginUsd: number | null;
+  maxLeverageA?: number | null;
+  maxLeverageB?: number | null;
+  onExchangeAChange: (v: string) => void;
+  onAccountAChange: (v: string) => void;
+  onExchangeBChange: (v: string) => void;
+  onAccountBChange: (v: string) => void;
+  accountAError?: string;
+  accountBError?: string;
+  switches: { checked: boolean; onChange: (v: boolean) => void; label: string }[];
+  saving: boolean;
+  onCancel: () => void;
+  onSave: () => void;
+  discardAction: "cancel" | "analyze" | null;
+  onDismissDiscard: () => void;
+  onConfirmDiscard: () => void;
+  children: ReactNode;
+}) {
+  const {
+    exchangeOptions,
+    allAccountsA,
+    allAccountsB,
+    accountsA,
+    accountsB,
+    accountAObj,
+    accountBObj,
+    availA,
+    availB,
+    exAName,
+    exBName,
+  } = legState;
+
+  return (
+    <div className="max-h-full flex flex-col overflow-hidden rounded-ds-md border border-ds-line bg-ds-panel shadow-ds-card">
+      <div className="shrink-0 min-h-[55px] flex flex-wrap items-center justify-between gap-2 px-4 py-3 border-b border-ds-line">
+        <div className="flex items-center gap-2.5">
+          <div className="text-base font-semibold text-ds-text-1">{title}</div>
+          {exA && exB && (
+            <Badge tone="neutral">
+              {exAName} ↔ {exBName}
+            </Badge>
+          )}
+        </div>
+        {isEdit && instance && onAnalyze && (
+          <Button
+            variant="secondary"
+            size="sm"
+            loading={analyzing}
+            disabled={analyzeDisabled}
+            onClick={() => (isDirty ? onPromptAnalyze() : onAnalyze(instance))}
+          >
+            信号数据
+          </Button>
+        )}
+      </div>
+
+      <div ref={formBodyRef} className="flex-1 min-h-0 overflow-y-auto p-4 space-y-3">
+        {isPairScoped ? (
+          <PairLegSummaryStrip
+            exAName={exAName}
+            exBName={exBName}
+            accAId={accA}
+            accBId={accB}
+            accountA={accountAObj}
+            accountB={accountBObj}
+            availA={availA}
+            availB={availB}
+            requiredMarginUsd={requiredMarginUsd}
+            maxLeverageA={maxLeverageA}
+            maxLeverageB={maxLeverageB}
+          />
+        ) : (
+          <div className="grid grid-cols-1 gap-3 lg:grid-cols-2">
+            <LegPairCard
+              title="A 腿"
+              exchangeOptions={exchangeOptions}
+              exchangeValue={exA}
+              onExchangeChange={onExchangeAChange}
+              availableAccounts={accountsA}
+              allAccountsCount={allAccountsA.length}
+              accountValue={accA}
+              onAccountChange={onAccountAChange}
+              accountError={accountAError}
+              availableUsd={availA}
+              lowMargin={availA != null && requiredMarginUsd != null && availA < requiredMarginUsd}
+              takerFeePct={accountAObj?.takerFeePct ?? 0}
+              maxLeverage={maxLeverageA}
+            />
+            <LegPairCard
+              title="B 腿"
+              exchangeOptions={exchangeOptions}
+              exchangeValue={exB}
+              onExchangeChange={onExchangeBChange}
+              availableAccounts={accountsB}
+              allAccountsCount={allAccountsB.length}
+              accountValue={accB}
+              onAccountChange={onAccountBChange}
+              accountError={accountBError}
+              availableUsd={availB}
+              lowMargin={availB != null && requiredMarginUsd != null && availB < requiredMarginUsd}
+              takerFeePct={accountBObj?.takerFeePct ?? 0}
+              maxLeverage={maxLeverageB}
+            />
+          </div>
+        )}
+        {children}
+      </div>
+
+      <EditorActionBar
+        switches={switches}
+        saving={saving}
+        onCancel={onCancel}
+        onSave={onSave}
+        discardAction={discardAction}
+        onDismissDiscard={onDismissDiscard}
+        onConfirmDiscard={onConfirmDiscard}
+      />
     </div>
   );
 }

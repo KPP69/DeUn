@@ -10,7 +10,46 @@ import { useAppStore } from "../store/useAppStore";
 import { toast } from "../store/useToastStore";
 import { useVenueStore } from "../store/useVenueStore";
 
+import type { ReactNode } from "react";
+
 const CARD = "bg-ds-panel border border-ds-line rounded-ds-md shadow-ds-card p-4";
+
+function SectionCard({
+  title,
+  desc,
+  children,
+}: {
+  title: string;
+  desc: string;
+  children: ReactNode;
+}) {
+  return (
+    <div className={CARD}>
+      <div className="text-base font-semibold text-ds-text-1 mb-1">{title}</div>
+      <div className="text-[13px] text-ds-text-2 mb-3 leading-relaxed">{desc}</div>
+      {children}
+    </div>
+  );
+}
+
+function LoadError({
+  message,
+  onRetry,
+  className = "",
+}: {
+  message: string;
+  onRetry: () => void;
+  className?: string;
+}) {
+  return (
+    <div className={`flex items-center gap-2 text-xs text-ds-down ${className}`}>
+      <span>{message}</span>
+      <Button variant="secondary" size="sm" onClick={onRetry}>
+        重试
+      </Button>
+    </div>
+  );
+}
 
 /** Pure dirty predicate for the local proxy input vs. persisted config. */
 export function isProxyDirty(input: string, configured: string | null | undefined): boolean {
@@ -58,19 +97,17 @@ export default function SystemPage() {
 
   return (
     <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
-      <div className={CARD}>
-        <div className="text-base font-semibold text-ds-text-1 mb-1">外观主题</div>
-        <div className="text-[13px] text-ds-text-2 mb-3 leading-relaxed">
-          深色（默认）/ 石纸，切换后立即生效并保存在本机。
-        </div>
+      <SectionCard
+        title="外观主题"
+        desc="深色（默认）/ 石纸，切换后立即生效并保存在本机。"
+      >
         <ThemeSwitcher />
-      </div>
+      </SectionCard>
 
-      <div className={CARD}>
-        <div className="text-base font-semibold text-ds-text-1 mb-1">本地代理（Clash Verge 等）</div>
-        <div className="text-[13px] text-ds-text-2 mb-3 leading-relaxed">
-          留空则自动读取环境变量与系统代理。填写后 REST 与 WS 都会走该代理。
-        </div>
+      <SectionCard
+        title="本地代理（Clash Verge 等）"
+        desc="留空则自动读取环境变量与系统代理。填写后 REST 与 WS 都会走该代理。"
+      >
         <div className="flex items-center gap-2">
           <div className="flex-1 min-w-0">
             <Input
@@ -97,12 +134,11 @@ export default function SystemPage() {
             <Skeleton className="h-4 w-48" />
           </div>
         ) : proxy.error && !proxy.data ? (
-          <div className="mt-2 flex items-center gap-2 text-xs text-ds-down">
-            <span>代理设置加载失败：{proxy.error}</span>
-            <Button variant="secondary" size="sm" onClick={() => proxy.refresh()}>
-              重试
-            </Button>
-          </div>
+          <LoadError
+            className="mt-2"
+            message={`代理设置加载失败：${proxy.error}`}
+            onRetry={() => proxy.refresh()}
+          />
         ) : proxy.data ? (
           <div className="text-xs text-ds-text-3 mt-2 flex items-center gap-1.5">
             <span
@@ -121,13 +157,12 @@ export default function SystemPage() {
             </span>
           </div>
         ) : null}
-      </div>
+      </SectionCard>
 
-      <div className={CARD}>
-        <div className="text-base font-semibold text-ds-text-1 mb-1">数据目录</div>
-        <div className="text-[13px] text-ds-text-2 mb-3 leading-relaxed">
-          标的目录落库保存，搜索不走网络；后台每 6 小时刷新一次。
-        </div>
+      <SectionCard
+        title="数据目录"
+        desc="标的目录落库保存，搜索不走网络；后台每 6 小时刷新一次。"
+      >
         {catalog.loading && !catalog.data ? (
           <div className="space-y-2 py-1">
             <Skeleton className="h-4 w-full" />
@@ -135,12 +170,10 @@ export default function SystemPage() {
             <Skeleton className="h-4 w-2/3" />
           </div>
         ) : catalog.error && !catalog.data ? (
-          <div className="flex items-center gap-2 text-xs text-ds-down">
-            <span>目录状态加载失败：{catalog.error}</span>
-            <Button variant="secondary" size="sm" onClick={() => catalog.refresh()}>
-              重试
-            </Button>
-          </div>
+          <LoadError
+            message={`目录状态加载失败：${catalog.error}`}
+            onRetry={() => catalog.refresh()}
+          />
         ) : catalog.data ? (
           <>
             <div className="text-[13px] text-ds-text-2 leading-relaxed space-y-1.5">
@@ -186,13 +219,12 @@ export default function SystemPage() {
             </Button>
           </>
         ) : null}
-      </div>
+      </SectionCard>
 
-      <div className={CARD}>
-        <div className="text-base font-semibold text-ds-text-1 mb-1">日志与关于</div>
-        <div className="text-[13px] text-ds-text-2 mb-3 leading-relaxed">
-          运行日志按大小轮转保存，遇到问题时把日志发给开发者。
-        </div>
+      <SectionCard
+        title="日志与关于"
+        desc="运行日志按大小轮转保存，遇到问题时把日志发给开发者。"
+      >
         {appInfo && (
           <div className="text-[13px] text-ds-text-2 space-y-1 mb-3">
             <div>
@@ -208,12 +240,10 @@ export default function SystemPage() {
         {catalog.loading && !catalog.data ? (
           <Skeleton className="h-4 w-56" />
         ) : catalog.error && !catalog.data ? (
-          <div className="flex items-center gap-2 text-xs text-ds-down">
-            <span>目录状态加载失败：{catalog.error}</span>
-            <Button variant="secondary" size="sm" onClick={() => catalog.refresh()}>
-              重试
-            </Button>
-          </div>
+          <LoadError
+            message={`目录状态加载失败：${catalog.error}`}
+            onRetry={() => catalog.refresh()}
+          />
         ) : catalog.data ? (
           <>
             <div className="text-xs text-ds-text-3 break-all">
@@ -229,7 +259,7 @@ export default function SystemPage() {
             </Button>
           </>
         ) : null}
-      </div>
+      </SectionCard>
     </div>
   );
 }

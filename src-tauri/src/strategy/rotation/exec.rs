@@ -365,60 +365,27 @@ fn compute_reconcile_fill_tranche(input: &ReconcileFillTrancheInput) -> (f64, f6
         fees_b,
         caps,
     } = *input;
-    let fa = if filled_a.is_finite() && filled_a > 0.0 {
-        filled_a
-    } else {
-        0.0
-    };
-    let fb = if filled_b.is_finite() && filled_b > 0.0 {
-        filled_b
-    } else {
-        0.0
-    };
-    let pa = if px_a.is_finite() && px_a > 0.0 {
-        px_a
-    } else {
-        0.0
-    };
-    let pb = if px_b.is_finite() && px_b > 0.0 {
-        px_b
-    } else {
-        0.0
-    };
+    let pos_or_zero = |v: f64| if v.is_finite() && v > 0.0 { v } else { 0.0 };
+    let fin_or_zero = |v: f64| if v.is_finite() { v } else { 0.0 };
+    let (fa, fb, pa, pb) = (
+        pos_or_zero(filled_a),
+        pos_or_zero(filled_b),
+        pos_or_zero(px_a),
+        pos_or_zero(px_b),
+    );
     let notional = (0.5 * (fa * pa + fb * pb)).max(0.0);
     let (entry_fee_a, entry_fee_b) = entry_leg_fee_rates_with_caps(mode, fees_a, fees_b, caps);
-    let rt_rate_a = (if entry_fee_a.is_finite() {
-        entry_fee_a
-    } else {
-        0.0
-    }) + (if fees_a.0.is_finite() { fees_a.0 } else { 0.0 });
-    let rt_rate_b = (if entry_fee_b.is_finite() {
-        entry_fee_b
-    } else {
-        0.0
-    }) + (if fees_b.0.is_finite() { fees_b.0 } else { 0.0 });
-    let fee_a = fa * pa * rt_rate_a;
-    let fee_b = fb * pb * rt_rate_b;
-    let share_a = if pre_qa.is_finite() && pre_qa.abs() > 1e-12 {
-        (fa / pre_qa.abs()).clamp(0.0, 1.0)
-    } else {
-        0.0
+    let fee_a = fa * pa * (fin_or_zero(entry_fee_a) + fin_or_zero(fees_a.0));
+    let fee_b = fb * pb * (fin_or_zero(entry_fee_b) + fin_or_zero(fees_b.0));
+    let share = |f: f64, pre: f64| {
+        if pre.is_finite() && pre.abs() > 1e-12 {
+            (f / pre.abs()).clamp(0.0, 1.0)
+        } else {
+            0.0
+        }
     };
-    let share_b = if pre_qb.is_finite() && pre_qb.abs() > 1e-12 {
-        (fb / pre_qb.abs()).clamp(0.0, 1.0)
-    } else {
-        0.0
-    };
-    let ua = if upnl_a.is_finite() {
-        upnl_a * share_a
-    } else {
-        0.0
-    };
-    let ub = if upnl_b.is_finite() {
-        upnl_b * share_b
-    } else {
-        0.0
-    };
+    let ua = fin_or_zero(upnl_a) * share(fa, pre_qa);
+    let ub = fin_or_zero(upnl_b) * share(fb, pre_qb);
     (notional, fee_a + fee_b, ua + ub)
 }
 
@@ -862,16 +829,7 @@ pub async fn tick_rotation_strategy(
                 return;
             }
             if !inst.record_only {
-                let pre_live_a = deps.exec.sync.get_live(&inst.leg_a.account_id);
-                let pre_live_b = deps.exec.sync.get_live(&inst.leg_b.account_id);
-                if let Err(note) = check_pre_open_live_health(pre_live_a.as_ref(), pre_live_b.as_ref())
-                {
-                    clear_wait_and_defer(deps, cache, inst, &mut state, &note, ts).await;
-                    return;
-                }
-                let avail_a = pre_live_a.as_ref().and_then(|a| a.available_usd);
-                let avail_b = pre_live_b.as_ref().and_then(|a| a.available_usd);
-                if let Err(note) = check_pre_open_margin(avail_a, avail_b, params.margin_per_leg_usd)
+                if let Err(note) = check_pre_open_live_and_margin(deps, inst, params.margin_per_leg_usd)
                 {
                     clear_wait_and_defer(deps, cache, inst, &mut state, &note, ts).await;
                     return;
@@ -1007,20 +965,16 @@ pub async fn tick_rotation_strategy(
                 return;
             }
 
-            let live_a_owned = deps.exec.sync.get_live(&inst.leg_a.account_id);
-            let live_b_owned = deps.exec.sync.get_live(&inst.leg_b.account_id);
-            let live_a = live_a_owned.as_ref();
-            let live_b = live_b_owned.as_ref();
-            if let Err(note) = check_pre_open_live_health(live_a, live_b) {
-                defer_with_note(deps, cache, inst, &state, &note, ts).await;
-                return;
-            }
-            let avail_a = live_a.and_then(|a| a.available_usd);
-            let avail_b = live_b.and_then(|a| a.available_usd);
-            if let Err(note) = check_pre_open_margin(avail_a, avail_b, params.margin_per_leg_usd) {
-                defer_with_note(deps, cache, inst, &state, &note, ts).await;
-                return;
-            }
+            let (la, lb) =
+                match check_pre_open_live_and_margin(deps, inst, params.margin_per_leg_usd) {
+                    Ok(pair) => pair,
+                    Err(note) => {
+                        defer_with_note(deps, cache, inst, &state, &note, ts).await;
+                        return;
+                    }
+                };
+            let avail_a = la.available_usd;
+            let avail_b = lb.available_usd;
             let mut lease_guard = match deps.pair_leases.try_acquire_pending(
                 crate::strategy::arbiter::LeaseAcquireRequest {
                     acc_a: &inst.leg_a.account_id,
@@ -1038,14 +992,11 @@ pub async fn tick_rotation_strategy(
                     return;
                 }
             };
-            let (Some(la), Some(lb)) = (live_a, live_b) else {
-                return;
-            };
             let _margin_guard = match deps.margin_res.try_reserve_pair(
-                &effective_margin_key(la),
+                &effective_margin_key(&la),
                 params.margin_per_leg_usd,
                 avail_a.unwrap_or(0.0),
-                &effective_margin_key(lb),
+                &effective_margin_key(&lb),
                 params.margin_per_leg_usd,
                 avail_b.unwrap_or(0.0),
             ) {
@@ -2308,16 +2259,14 @@ fn is_switch_migration_justified(
     } else {
         -cur.gross_spread_1h_bps
     };
-    let cur_eff_cost = if cur.effective_cost_bps.is_finite() && cur.effective_cost_bps > 0.0 {
-        cur.effective_cost_bps
-    } else {
-        cur.round_trip_fee_bps + cur.depth_cost_bps.unwrap_or(0.0).max(0.0)
+    let eff_cost = |r: &RotationSignalRow| {
+        if r.effective_cost_bps.is_finite() && r.effective_cost_bps > 0.0 {
+            r.effective_cost_bps
+        } else {
+            r.round_trip_fee_bps + r.depth_cost_bps.unwrap_or(0.0).max(0.0)
+        }
     };
-    let best_eff_cost = if best.effective_cost_bps.is_finite() && best.effective_cost_bps > 0.0 {
-        best.effective_cost_bps
-    } else {
-        best.round_trip_fee_bps + best.depth_cost_bps.unwrap_or(0.0).max(0.0)
-    };
+    let (cur_eff_cost, best_eff_cost) = (eff_cost(cur), eff_cost(best));
     let h_next = if best.optimal_hold_hours.is_finite() && best.optimal_hold_hours > 0.0 {
         best.optimal_hold_hours.clamp(0.5, 8.0)
     } else {
@@ -4569,6 +4518,23 @@ fn check_pre_open_margin(
     check_leg("A 腿", avail_a)?;
     check_leg("B 腿", avail_b)?;
     Ok(())
+}
+
+fn check_pre_open_live_and_margin(
+    deps: &RunnerDeps,
+    inst: &StrategyInstance,
+    margin_per_leg_usd: f64,
+) -> Result<(crate::core::types::AccountLive, crate::core::types::AccountLive), String> {
+    let live_a = deps.exec.sync.get_live(&inst.leg_a.account_id);
+    let live_b = deps.exec.sync.get_live(&inst.leg_b.account_id);
+    check_pre_open_live_health(live_a.as_ref(), live_b.as_ref())?;
+    let avail_a = live_a.as_ref().and_then(|a| a.available_usd);
+    let avail_b = live_b.as_ref().and_then(|a| a.available_usd);
+    check_pre_open_margin(avail_a, avail_b, margin_per_leg_usd)?;
+    let (Some(la), Some(lb)) = (live_a, live_b) else {
+        return Err("账户实时快照缺失".to_string());
+    };
+    Ok((la, lb))
 }
 
 /// True when a non-urgent `Closing` wait must immediately escalate to urgent close

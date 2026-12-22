@@ -543,7 +543,7 @@ impl LighterAdapter {
             return;
         };
         self.note_ws_heartbeat();
-        let mut by_cloid: Vec<(String, Vec<TradeInfo>)> = Vec::new();
+        let mut fills: Vec<TradeInfo> = Vec::new();
         for (mid_str, list) in trades_map {
             let sym_fallback = mid_str
                 .parse::<u64>()
@@ -599,11 +599,11 @@ impl LighterAdapter {
                                     format!("{}:oid:{}", self.account_id, order_id)
                                 }
                             });
-                        let fill = TradeInfo {
+                        fills.push(TradeInfo {
                             trade_id: trade_id.clone(),
                             exchange_id: self.id.clone(),
                             order_id,
-                            client_order_id: cloid.clone(),
+                            client_order_id: cloid,
                             account_id: self.account_id.clone(),
                             symbol: symbol.clone(),
                             side: side.to_string(),
@@ -612,49 +612,19 @@ impl LighterAdapter {
                             fee: None,
                             fee_currency: Some(self.network.currency().to_string()),
                             timestamp: ts,
-                        };
-                        match by_cloid.iter_mut().find(|(c, _)| *c == cloid) {
-                            Some((_, vec)) => vec.push(fill),
-                            None => by_cloid.push((cloid, vec![fill])),
-                        }
+                        });
                     }
                 }
             }
         }
-        let mut applied_candidates: Vec<TradeInfo> = Vec::new();
-        for (cloid, vec) in by_cloid {
-            applied_candidates.extend(vec.iter().cloned());
-            self.orders.append_fills(&cloid, vec);
-        }
-        let now = std::time::Instant::now();
-        let mut any_applied = false;
-        let mut latest_live = None;
-        for f in &applied_candidates {
-            let trade_key = if !f.trade_id.is_empty() {
-                f.trade_id.clone()
-            } else {
-                format!("{}:{}", f.timestamp, f.quantity.to_bits())
-            };
-            let delta = self.orders.note_applied_trade_fill(
-                &self.account_id,
-                &f.order_id,
-                &trade_key,
-                f.quantity,
-            );
-            if delta > 1e-12 && self.orders.fill_fresh(&self.account_id, now) {
-                any_applied = true;
-                if let Some(sync) = self.sync.as_deref() {
-                    if let Some(live) =
-                        sync.apply_fill(&self.account_id, &f.symbol, &f.side, delta, f.price)
-                    {
-                        latest_live = Some(live);
-                    }
-                }
-            }
-        }
-        if any_applied {
-            self.reconcile.note_fill(&self.account_id);
-        }
+        let latest_live = self.base.apply_ws_trade_fills(
+            &fills,
+            self.sync.as_deref(),
+            false,
+            true,
+            |_, _| {},
+        );
+        self.base.group_and_append_fills(fills);
         if let Some(live) = latest_live {
             self.publish_ws_recovered_live(live);
         }

@@ -887,23 +887,40 @@ impl DataEngine {
         );
     }
 
-    /// Hydrate recent trade fills from SQLite (newest first).
-    pub fn load_trade_fills(&self, limit: usize) -> Vec<crate::core::types::TradeInfo> {
+    fn query_rows<T, P, F>(&self, sql: &str, params: P, mapper: F) -> Result<Vec<T>, rusqlite::Error>
+    where
+        P: rusqlite::Params,
+        F: FnMut(&rusqlite::Row<'_>) -> Result<T, rusqlite::Error>,
+    {
+        let conn = self.lock();
+        let mut stmt = conn.prepare(sql)?;
+        let rows = stmt.query_map(params, mapper)?;
+        rows.collect()
+    }
+
+    fn load_json_history<T: serde::de::DeserializeOwned>(&self, sql: &str, limit: usize) -> Vec<T> {
         if let Err(e) = self.flush_order_history() {
             tracing::error!("[order_history] pre-load flush failed: {e}");
         }
-        let conn = self.lock();
-        let Ok(mut stmt) = conn.prepare(
-            "SELECT payload_json FROM trade_fills ORDER BY timestamp DESC LIMIT ?1",
-        ) else {
+        let Ok(rows) = self.query_rows(sql, params![limit as i64], |r| r.get::<_, String>(0)) else {
             return Vec::new();
         };
-        let Ok(rows) = stmt.query_map(params![limit as i64], |r| r.get::<_, String>(0)) else {
-            return Vec::new();
-        };
-        rows.filter_map(|r| r.ok())
-            .filter_map(|s| serde_json::from_str(&s).ok())
+        rows.into_iter()
+            .filter_map(|s| serde_json::from_str::<T>(&s).ok())
             .collect()
+    }
+
+    #[inline]
+    fn prune_cutoff_ms(keep_days: i64) -> i64 {
+        chrono::Utc::now().timestamp_millis() - keep_days.max(0) * 86_400_000
+    }
+
+    /// Hydrate recent trade fills from SQLite (newest first).
+    pub fn load_trade_fills(&self, limit: usize) -> Vec<crate::core::types::TradeInfo> {
+        self.load_json_history(
+            "SELECT payload_json FROM trade_fills ORDER BY timestamp DESC LIMIT ?1",
+            limit,
+        )
     }
 
     /// Wait until all queued `save_order_history` / `save_trade_fills` writes
@@ -943,48 +960,29 @@ impl DataEngine {
     /// Load up to `limit` most recently updated order records from SQLite.
     /// Flushes any pending async writes first so reads are deterministic.
     pub fn load_order_history(&self, limit: usize) -> Vec<crate::core::types::OrderInfo> {
-        if let Err(e) = self.flush_order_history() {
-            tracing::error!("[order_history] pre-load flush failed: {e}");
-        }
-        let conn = self.lock();
-        let Ok(mut stmt) = conn.prepare(
+        self.load_json_history(
             "SELECT payload_json FROM order_history ORDER BY updated_at DESC LIMIT ?1",
-        ) else {
-            return Vec::new();
-        };
-        let Ok(rows) = stmt.query_map(params![limit as i64], |r| r.get::<_, String>(0)) else {
-            return Vec::new();
-        };
-        let mut out = Vec::new();
-        for row in rows.flatten() {
-            if let Ok(info) = serde_json::from_str::<crate::core::types::OrderInfo>(&row) {
-                out.push(info);
-            }
-        }
-        out
+            limit,
+        )
     }
 
     /// Delete `order_history` rows older than `keep_days`.
     pub fn prune_order_history(&self, keep_days: i64) {
-        let cutoff = chrono::Utc::now().timestamp_millis() - keep_days.max(0) * 86_400_000;
+        let cutoff = Self::prune_cutoff_ms(keep_days);
         let conn = self.lock();
-        if let Err(e) = conn.execute(
-            "DELETE FROM trade_fills WHERE timestamp < ?1",
-            params![cutoff],
-        ) {
-            tracing::warn!("[trade_fills] prune failed: {e}");
-        }
-        if let Err(e) = conn.execute(
-            "DELETE FROM order_history WHERE updated_at < ?1",
-            params![cutoff],
-        ) {
-            tracing::warn!("[order_history] prune failed: {e}");
+        for (tag, sql) in [
+            ("trade_fills", "DELETE FROM trade_fills WHERE timestamp < ?1"),
+            ("order_history", "DELETE FROM order_history WHERE updated_at < ?1"),
+        ] {
+            if let Err(e) = conn.execute(sql, params![cutoff]) {
+                tracing::warn!("[{tag}] prune failed: {e}");
+            }
         }
     }
 
     /// Delete `rotation_cycles` rows older than `keep_days`.
     pub fn prune_rotation_cycles(&self, keep_days: i64) {
-        let cutoff = chrono::Utc::now().timestamp_millis() - keep_days.max(0) * 86_400_000;
+        let cutoff = Self::prune_cutoff_ms(keep_days);
         let conn = self.lock();
         if let Err(e) = conn.execute(
             "DELETE FROM rotation_cycles WHERE created_at_ms < ?1",
@@ -1025,19 +1023,15 @@ impl DataEngine {
 
     /// Load up to `limit` most recently closed strategy records (newest first).
     pub fn list_strategy_records(&self, limit: usize) -> Result<Vec<StrategyRecord>, String> {
-        let conn = self.lock();
-        let mut stmt = conn
-            .prepare(
-                "SELECT id, strategy_id, strategy_kind, symbol, exchange_a, exchange_b,
-                        opened_at, closed_at, notional_usd, fee_usd, net_pnl_usd,
-                        return_pct, close_reason
-                 FROM strategy_records
-                 ORDER BY closed_at DESC
-                 LIMIT ?1",
-            )
-            .map_err(|e| format!("查询策略盈亏记录失败：{e}"))?;
-        let rows = stmt
-            .query_map(params![limit as i64], |r| {
+        self.query_rows(
+            "SELECT id, strategy_id, strategy_kind, symbol, exchange_a, exchange_b,
+                    opened_at, closed_at, notional_usd, fee_usd, net_pnl_usd,
+                    return_pct, close_reason
+             FROM strategy_records
+             ORDER BY closed_at DESC
+             LIMIT ?1",
+            params![limit as i64],
+            |r| {
                 Ok(StrategyRecord {
                     id: r.get(0)?,
                     strategy_id: r.get(1)?,
@@ -1053,18 +1047,14 @@ impl DataEngine {
                     return_pct: r.get(11)?,
                     close_reason: r.get(12)?,
                 })
-            })
-            .map_err(|e| format!("读取策略盈亏记录失败：{e}"))?;
-        let mut out = Vec::new();
-        for row in rows {
-            out.push(row.map_err(|e| format!("解析策略盈亏记录失败：{e}"))?);
-        }
-        Ok(out)
+            },
+        )
+        .map_err(|e| format!("查询策略盈亏记录失败：{e}"))
     }
 
     /// Delete `strategy_records` rows older than `keep_days`; returns rows removed.
     pub fn prune_strategy_records(&self, keep_days: i64) -> Result<usize, String> {
-        let cutoff = chrono::Utc::now().timestamp_millis() - keep_days.max(0) * 86_400_000;
+        let cutoff = Self::prune_cutoff_ms(keep_days);
         let conn = self.lock();
         conn.execute(
             "DELETE FROM strategy_records WHERE closed_at < ?1",

@@ -362,7 +362,7 @@ export default function AccountPage() {
               key={a.id}
               account={a}
               isSyncable={syncable.has(a.exchangeId)}
-              venueName={names[a.exchangeId] ?? a.exchangeId}
+              venueName={venueName(a.exchangeId)}
               rowBusy={busyById[a.id]}
               onConnect={onConnect}
               onDisconnect={onDisconnect}

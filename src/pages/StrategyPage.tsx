@@ -137,6 +137,11 @@ export default function StrategyPage() {
     s.instances.some((i) => i.enabled);
 
   useLayoutEffect(() => {
+    const backBtn = (onClick: () => void) => (
+      <Button variant="secondary" size="md" onClick={onClick}>
+        返回列表
+      </Button>
+    );
     if (view === "list") {
       register("strategy", {
         left: (
@@ -158,32 +163,16 @@ export default function StrategyPage() {
           ) : undefined,
       });
     } else if (view === "pick") {
-      register("strategy", {
-        left: (
-          <Button variant="secondary" size="md" onClick={backToList}>
-            返回列表
-          </Button>
-        ),
-      });
+      register("strategy", { left: backBtn(backToList) });
     } else if (view === "edit") {
       register("strategy", {
-        left: (
-          <Button
-            variant="secondary"
-            size="md"
-            onClick={() => (editBackRef.current ? editBackRef.current() : backToList())}
-          >
-            返回列表
-          </Button>
-        ),
+        left: backBtn(() => (editBackRef.current ? editBackRef.current() : backToList())),
       });
     } else if (view === "analyze") {
       register("strategy", {
         left: (
           <>
-            <Button variant="secondary" size="md" onClick={backToList}>
-              返回列表
-            </Button>
+            {backBtn(backToList)}
             {pairSignalBundle && (
               <Button
                 variant="secondary"
@@ -356,54 +345,39 @@ export default function StrategyPage() {
         </div>
       )}
 
-      {view === "edit" && editingKind === "rotation" && (
-        <Suspense fallback={<PageState loading loadingText="加载策略编辑器…" />}>
-          <RotationStrategyEditor
-            instance={editingInstance}
-            instances={s.instances}
-            onSaved={backToList}
-            onCancel={backToList}
-            registerBack={registerEditBack}
-            onAnalyze={(v) => void handleAnalyzeStrategy(v)}
-            analyzing={
-              editingInstance != null &&
-              (s.analyzingId === editingInstance.id ||
-                (editingInstance.pairId != null && s.analyzingId === editingInstance.pairId))
-            }
-            tradable={s.tradable}
-            names={s.names}
-            accounts={s.accounts}
-            saveRotation={s.saveRotation}
-            saving={s.saving}
-          />
-        </Suspense>
-      )}
-
-      {view === "edit" && editingKind === "spread" && (
-        <Suspense fallback={<PageState loading loadingText="加载策略编辑器…" />}>
-          <SpreadStrategyEditor
-            instance={editingInstance}
-            instances={s.instances}
-            onSaved={backToList}
-            onCancel={backToList}
-            registerBack={registerEditBack}
-            onAnalyze={(v) => void handleAnalyzeStrategy(v)}
-            analyzing={
-              editingInstance != null &&
-              (s.analyzingId === editingInstance.id ||
-                (editingInstance.pairId != null && s.analyzingId === editingInstance.pairId))
-            }
-            tradable={s.tradable}
-            names={s.names}
-            accounts={s.accounts}
-            rankedSymbols={s.rankedSymbols}
-            symbolsLoading={s.symbolsLoading}
-            loadRankedSymbols={s.loadRankedSymbols}
-            save={s.save}
-            saving={s.saving}
-          />
-        </Suspense>
-      )}
+      {view === "edit" && (() => {
+        const sharedEditorProps = {
+          instance: editingInstance,
+          instances: s.instances,
+          onSaved: backToList,
+          onCancel: backToList,
+          registerBack: registerEditBack,
+          onAnalyze: (v: StrategyView) => void handleAnalyzeStrategy(v),
+          analyzing:
+            editingInstance != null &&
+            (s.analyzingId === editingInstance.id ||
+              (editingInstance.pairId != null && s.analyzingId === editingInstance.pairId)),
+          tradable: s.tradable,
+          names: s.names,
+          accounts: s.accounts,
+          saving: s.saving,
+        };
+        return (
+          <Suspense fallback={<PageState loading loadingText="加载策略编辑器…" />}>
+            {editingKind === "rotation" ? (
+              <RotationStrategyEditor {...sharedEditorProps} saveRotation={s.saveRotation} />
+            ) : editingKind === "spread" ? (
+              <SpreadStrategyEditor
+                {...sharedEditorProps}
+                rankedSymbols={s.rankedSymbols}
+                symbolsLoading={s.symbolsLoading}
+                loadRankedSymbols={s.loadRankedSymbols}
+                save={s.save}
+              />
+            ) : null}
+          </Suspense>
+        );
+      })()}
 
       {view === "analyze" && pairSignalBundle && (
         <Suspense fallback={<PageState loading loadingText="加载信号数据…" />}>

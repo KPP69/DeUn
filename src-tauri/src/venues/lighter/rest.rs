@@ -375,40 +375,17 @@ impl LighterAdapter {
     }
 
     async fn poll_account_inner(&self, force: bool) {
-        if !force && self.reconcile.in_grace(&self.account_id) {
-            return;
-        }
-        if self.check_cool().is_err() {
-            return;
-        }
-        let backoff_key = format!("{}:{}", self.id, self.account_id);
-        if !force && !crate::venues::common::rest_poll_backoff_allows(&backoff_key) {
-            return;
-        }
-        *self.last_poll.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
-        let started = Instant::now();
-        let res = self.fetch_account().await;
-        if !self.running.load(Ordering::Acquire) {
-            return;
-        }
-        match res {
-            Ok((snap, unknown_upnl_symbols)) => {
-                crate::venues::common::rest_poll_record_ok(&backoff_key);
-                self.apply_polled_snapshot(snap, unknown_upnl_symbols, force, started);
-            }
-            Err(e) => {
-                *self.last_error.lock().unwrap_or_else(|e| e.into_inner()) = Some(e.clone());
-                if let Some(suffix) =
-                    crate::venues::common::rest_poll_record_err(&backoff_key, &e)
-                {
-                    self.log(
-                        "error",
-                        format!("[REST] {} 账户轮询失败：{e}{suffix}", self.account_tag()),
-                    );
-                }
-                self.set_rest(false, None);
-            }
-        }
+        self.base
+            .poll_account_with(
+                "Lighter",
+                force,
+                || self.fetch_account(),
+                |(snap, unknown_upnl_symbols), started| {
+                    self.apply_polled_snapshot(snap, unknown_upnl_symbols, force, started);
+                },
+                || self.set_rest(false, None),
+            )
+            .await;
     }
 
     /// Unified REST reconciliation loop (`reconcile/`): healthy WS → 20s reconciliation,
@@ -788,17 +765,11 @@ impl ExchangeAdapter for LighterAdapter {
     }
 
     fn ws_healthy(&self) -> bool {
-        self.ws_state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .is_healthy()
+        self.base.ws_healthy()
     }
 
     fn ws_degraded(&self) -> bool {
-        self.ws_state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .degraded
+        self.base.ws_degraded()
     }
 
     fn wake_sync(&self) {
@@ -806,12 +777,7 @@ impl ExchangeAdapter for LighterAdapter {
     }
 
     fn trigger_ws_reconnect(&self) {
-        let notify = self
-            .ws_state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .reconnect_notify();
-        notify.notify_one();
+        self.base.trigger_ws_reconnect();
     }
 
     async fn fetch_positions_rest(&self) -> Result<Option<Vec<crate::core::types::LivePosition>>, String> {

@@ -12,6 +12,7 @@ import type { SignalTabKey } from "../../store/useStrategyUiStore";
 import AnalyzePanel from "./AnalyzePanel";
 import RotationSignalView from "./rotation/RotationSignalView";
 import { KvCard, KvRow } from "./SignalKv";
+import { EmptyTableRow, VirtualSpacerRow, expandRowKeyDown } from "./shared/SignalTablePrimitives";
 
 function fmtHold(hours: number, isUnfeasible: boolean): string {
   if (isUnfeasible) return "无法回本";
@@ -296,12 +297,7 @@ export function PairSignalPanel({
           tabIndex={0}
           aria-expanded={expanded}
           onClick={() => setExpandedKey(expanded ? null : k)}
-          onKeyDown={(e) => {
-            if (e.key === "Enter" || e.key === " ") {
-              e.preventDefault();
-              setExpandedKey(expanded ? null : k);
-            }
-          }}
+          onKeyDown={(e) => expandRowKeyDown(e, () => setExpandedKey(expanded ? null : k))}
           className={`cursor-pointer border-b border-ds-line/55 transition-colors hover:bg-ds-hover/50 ds-focus-ring ${
             expanded ? "bg-ds-hover/40" : ""
           } ${dim ? "opacity-85" : ""}`}
@@ -473,11 +469,7 @@ export function PairSignalPanel({
                 </thead>
                 <tbody>
                   {arbiter.rows.length === 0 ? (
-                    <tr>
-                      <td colSpan={10} className="py-8 text-center text-xs text-ds-text-3">
-                        当前无实盘竞标或拦截信号。
-                      </td>
-                    </tr>
+                    <EmptyTableRow colSpan={10} message="当前无实盘竞标或拦截信号。" className="py-8 text-center text-xs text-ds-text-3" />
                   ) : (
                     <>
                       {activeRows.map(renderArbiterRow)}
@@ -488,17 +480,9 @@ export function PairSignalPanel({
                           </td>
                         </tr>
                       )}
-                      {blockedVirtual.window.offsetBefore > 0 && (
-                        <tr aria-hidden="true">
-                          <td colSpan={10} style={{ height: blockedVirtual.window.offsetBefore, padding: 0, border: 0 }} />
-                        </tr>
-                      )}
+                      <VirtualSpacerRow colSpan={10} height={blockedVirtual.window.offsetBefore} />
                       {blockedRows.slice(blockedVirtual.window.start, blockedVirtual.window.end).map(renderArbiterRow)}
-                      {blockedVirtual.window.offsetAfter > 0 && (
-                        <tr aria-hidden="true">
-                          <td colSpan={10} style={{ height: blockedVirtual.window.offsetAfter, padding: 0, border: 0 }} />
-                        </tr>
-                      )}
+                      <VirtualSpacerRow colSpan={10} height={blockedVirtual.window.offsetAfter} />
                     </>
                   )}
                 </tbody>

@@ -1,7 +1,13 @@
 import React, { useCallback } from "react";
 import { createPortal } from "react-dom";
 import Badge from "./Badge";
-import { DropdownTrigger, useDropdownMenu, type SelectOption } from "./SelectDropdown";
+import Icon from "./Icon";
+import {
+  DropdownTrigger,
+  handleDropdownListKey,
+  useDropdownMenu,
+  type SelectOption,
+} from "./SelectDropdown";
 
 /**
  * Portal-mounted MultiSelectDropdown with viewport collision flip,
@@ -37,26 +43,19 @@ export default function MultiSelectDropdown({
     );
   };
 
-  const onTriggerKey = (e: React.KeyboardEvent) => {
-    if (disabled) return;
-    if (!open && (e.key === "ArrowDown" || e.key === "ArrowUp")) {
-      e.preventDefault();
-      openMenu();
-      return;
-    }
-    if (!open) return;
-    if (e.key === "ArrowDown") {
-      e.preventDefault();
-      setHighlight((h) => Math.min(h + 1, options.length - 1));
-    } else if (e.key === "ArrowUp") {
-      e.preventDefault();
-      setHighlight((h) => Math.max(h - 1, 0));
-    } else if (e.key === "Enter" || e.key === " ") {
-      e.preventDefault();
-      const opt = options[highlight];
-      if (opt) toggle(opt.value);
-    }
-  };
+  const onTriggerKey = (e: React.KeyboardEvent) =>
+    handleDropdownListKey(e, {
+      open,
+      disabled,
+      count: options.length,
+      setHighlight,
+      openMenu,
+      confirmSpace: true,
+      onConfirm: () => {
+        const opt = options[highlight];
+        if (opt) toggle(opt.value);
+      },
+    });
 
   return (
     <span className="block">
@@ -125,17 +124,7 @@ export default function MultiSelectDropdown({
                         : "bg-ds-bg-1 border-ds-line-strong"
                     }`}
                   >
-                    {isChecked && (
-                      <svg width="10" height="10" viewBox="0 0 12 12" fill="none">
-                        <path
-                          d="M2.5 6.5L5 9L9.5 3.5"
-                          stroke="currentColor"
-                          strokeWidth="1.75"
-                          strokeLinecap="round"
-                          strokeLinejoin="round"
-                        />
-                      </svg>
-                    )}
+                    {isChecked && <Icon name="check" size={12} />}
                   </span>
                   <span className={`min-w-0 flex-1 truncate ${isChecked ? "font-medium" : ""}`}>
                     {o.label}

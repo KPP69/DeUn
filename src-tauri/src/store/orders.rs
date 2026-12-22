@@ -337,6 +337,55 @@ impl OrderStore {
             .store(core.terminal_queue.len(), std::sync::atomic::Ordering::Release);
     }
 
+    #[inline]
+    fn unindex_oid_if_unused(core: &mut OrderCore, account_id: &str, oid: &str) {
+        if !oid.is_empty()
+            && !core
+                .orders
+                .values()
+                .any(|o| o.account_id == account_id && o.order_id == oid)
+        {
+            core.unindex_oid(account_id, oid);
+        }
+    }
+
+    fn remove_order_fills_locked(
+        ledger: &mut FillLedger,
+        cloid: &str,
+        oid: &str,
+        account_id: &str,
+    ) -> usize {
+        let mut removed = ledger.fills.remove(cloid).map(|v| v.len()).unwrap_or(0);
+        if !oid.is_empty() {
+            if let Some(trades) = ledger.fills.get_mut(oid) {
+                let before = trades.len();
+                trades.retain(|t| t.account_id != account_id);
+                removed = removed.saturating_add(before - trades.len());
+                if trades.is_empty() {
+                    ledger.fills.remove(oid);
+                }
+            }
+        }
+        removed
+    }
+
+    fn sync_fill_counters_locked(&self, ledger: &FillLedger, removed_rows: usize) {
+        if ledger.fills.is_empty() {
+            self.total_fill_rows
+                .store(0, std::sync::atomic::Ordering::Release);
+            self.has_fills
+                .store(false, std::sync::atomic::Ordering::Release);
+        } else if removed_rows > 0 {
+            let cur = self
+                .total_fill_rows
+                .load(std::sync::atomic::Ordering::Relaxed);
+            self.total_fill_rows.store(
+                cur.saturating_sub(removed_rows),
+                std::sync::atomic::Ordering::Release,
+            );
+        }
+    }
+
     fn evict_old_terminal_orders(&self) {
         let evicted: Vec<(String, String, String)> = {
             let mut core = crate::core::util::write_recover(&self.core);
@@ -353,13 +402,7 @@ impl OrderStore {
                     break;
                 };
                 if let Some(removed) = core.orders.remove(&key) {
-                    let still_owned = !removed.order_id.is_empty()
-                        && core.orders.values().any(|o| {
-                            o.account_id == removed.account_id && o.order_id == removed.order_id
-                        });
-                    if !removed.order_id.is_empty() && !still_owned {
-                        core.unindex_oid(&removed.account_id, &removed.order_id);
-                    }
+                    Self::unindex_oid_if_unused(&mut core, &removed.account_id, &removed.order_id);
                     dropped.push((key, removed.order_id, removed.account_id));
                 }
             }
@@ -373,36 +416,10 @@ impl OrderStore {
             if clean_fills || clean_wm {
                 let mut ledger = crate::core::util::write_recover(&self.fills);
                 if clean_fills {
-                    let mut removed_rows = 0usize;
-                    for (cloid, oid, acc) in &evicted {
-                        if let Some(v) = ledger.fills.remove(cloid) {
-                            removed_rows = removed_rows.saturating_add(v.len());
-                        }
-                        if !oid.is_empty() {
-                            if let Some(trades) = ledger.fills.get_mut(oid) {
-                                let before = trades.len();
-                                trades.retain(|t| t.account_id != *acc);
-                                removed_rows = removed_rows.saturating_add(before - trades.len());
-                                if trades.is_empty() {
-                                    ledger.fills.remove(oid);
-                                }
-                            }
-                        }
-                    }
-                    if ledger.fills.is_empty() {
-                        self.total_fill_rows
-                            .store(0, std::sync::atomic::Ordering::Release);
-                        self.has_fills
-                            .store(false, std::sync::atomic::Ordering::Release);
-                    } else if removed_rows > 0 {
-                        let cur = self
-                            .total_fill_rows
-                            .load(std::sync::atomic::Ordering::Relaxed);
-                        self.total_fill_rows.store(
-                            cur.saturating_sub(removed_rows),
-                            std::sync::atomic::Ordering::Release,
-                        );
-                    }
+                    let removed_rows = evicted.iter().fold(0usize, |acc, (cloid, oid, a)| {
+                        acc.saturating_add(Self::remove_order_fills_locked(&mut ledger, cloid, oid, a))
+                    });
+                    self.sync_fill_counters_locked(&ledger, removed_rows);
                 }
                 if clean_wm {
                     for (cloid, oid, acc) in &evicted {
@@ -678,13 +695,7 @@ impl OrderStore {
                 }
                 core.orders.insert(cloid_key, info);
                 if let Some((old_acc, old_oid)) = prev_owner {
-                    let still_owned = core
-                        .orders
-                        .values()
-                        .any(|o| o.account_id == old_acc && o.order_id == old_oid);
-                    if !still_owned {
-                        core.unindex_oid(&old_acc, &old_oid);
-                    }
+                    Self::unindex_oid_if_unused(&mut core, &old_acc, &old_oid);
                 }
                 is_term && self.terminal_count.load(std::sync::atomic::Ordering::Acquire) > MAX_TERMINAL_ORDERS
             } else {
@@ -987,42 +998,16 @@ impl OrderStore {
         };
         {
             let mut ledger = crate::core::util::write_recover(&self.fills);
-            let mut removed_rows = 0usize;
-            for (cloid, oid) in &removed_keys {
-                if let Some(v) = ledger.fills.remove(cloid) {
-                    removed_rows = removed_rows.saturating_add(v.len());
-                }
-                if !oid.is_empty() {
-                    if let Some(trades) = ledger.fills.get_mut(oid) {
-                        let before = trades.len();
-                        trades.retain(|t| t.account_id != account_id);
-                        removed_rows = removed_rows.saturating_add(before - trades.len());
-                        if trades.is_empty() {
-                            ledger.fills.remove(oid);
-                        }
-                    }
-                }
-            }
+            let mut removed_rows = removed_keys.iter().fold(0usize, |acc, (cloid, oid)| {
+                acc.saturating_add(Self::remove_order_fills_locked(&mut ledger, cloid, oid, account_id))
+            });
             ledger.fills.retain(|_, trades| {
                 let before = trades.len();
                 trades.retain(|t| t.account_id != account_id);
                 removed_rows = removed_rows.saturating_add(before - trades.len());
                 !trades.is_empty()
             });
-            if ledger.fills.is_empty() {
-                self.total_fill_rows
-                    .store(0, std::sync::atomic::Ordering::Release);
-                self.has_fills
-                    .store(false, std::sync::atomic::Ordering::Release);
-            } else if removed_rows > 0 {
-                let cur = self
-                    .total_fill_rows
-                    .load(std::sync::atomic::Ordering::Relaxed);
-                self.total_fill_rows.store(
-                    cur.saturating_sub(removed_rows),
-                    std::sync::atomic::Ordering::Release,
-                );
-            }
+            self.sync_fill_counters_locked(&ledger, removed_rows);
             ledger.watermarks.retain(|(acc, _), _| acc != account_id);
             if ledger.watermarks.is_empty() {
                 self.has_watermarks
@@ -1651,6 +1636,41 @@ impl OrderStore {
         Self::find_unresolved_duplicate_locked(&core.orders, in_flight.as_ref(), q)
     }
 
+    #[inline]
+    fn duplicate_query_for(info: &OrderInfo, price: f64) -> DuplicateOrderQuery<'_> {
+        DuplicateOrderQuery {
+            account_id: &info.account_id,
+            symbol: &info.symbol,
+            side: &info.side,
+            reduce_only: info.reduce_only,
+            order_type: &info.order_type,
+            qty: info.quantity,
+            price,
+            tpsl: info.tpsl.as_deref(),
+            trigger_px: info.trigger_px,
+        }
+    }
+
+    #[inline]
+    fn insert_if_not_terminal_locked(&self, core: &mut OrderCore, info: &OrderInfo) -> bool {
+        if core
+            .orders
+            .get(&info.client_order_id)
+            .is_some_and(|e| e.status.is_terminal())
+        {
+            return false;
+        }
+        if info.status.is_terminal() {
+            self.push_terminal_order_locked(core, &info.client_order_id);
+        }
+        if !info.order_id.is_empty() {
+            core.index_oid(&info.account_id, &info.order_id, &info.client_order_id);
+        }
+        core.orders
+            .insert(info.client_order_id.clone(), info.clone());
+        true
+    }
+
     /// Atomically check for an unresolved duplicate and insert `info` under the
     /// same `core` write lock, eliminating the check-then-insert TOCTOU race.
     /// Returns `Err(dup_cloid)` if an unresolved duplicate already exists.
@@ -1666,37 +1686,11 @@ impl OrderStore {
             if let Some(dup) = Self::find_unresolved_duplicate_locked(
                 &core.orders,
                 in_flight.as_ref(),
-                &DuplicateOrderQuery {
-                    account_id: &info.account_id,
-                    symbol: &info.symbol,
-                    side: &info.side,
-                    reduce_only: info.reduce_only,
-                    order_type: &info.order_type,
-                    qty: info.quantity,
-                    price: dup_price,
-                    tpsl: info.tpsl.as_deref(),
-                    trigger_px: info.trigger_px,
-                },
+                &Self::duplicate_query_for(&info, dup_price),
             ) {
                 return Err(dup);
             }
-            let was_terminal = core
-                .orders
-                .get(&info.client_order_id)
-                .map(|e| e.status.is_terminal())
-                .unwrap_or(false);
-            if !was_terminal {
-                if info.status.is_terminal() {
-                    self.push_terminal_order_locked(&mut core, &info.client_order_id);
-                }
-                if !info.order_id.is_empty() {
-                    core.index_oid(&info.account_id, &info.order_id, &info.client_order_id);
-                }
-                core.orders.insert(info.client_order_id.clone(), info.clone());
-                true
-            } else {
-                false
-            }
+            self.insert_if_not_terminal_locked(&mut core, &info)
         };
         if inserted {
             self.after_order_change(&info);
@@ -1719,73 +1713,19 @@ impl OrderStore {
         let in_flight = self.snapshot_in_flight();
         let (sl_inserted, tp_inserted) = {
             let mut core = crate::core::util::write_recover(&self.core);
-            if let Some(dup) = Self::find_unresolved_duplicate_locked(
-                &core.orders,
-                in_flight.as_ref(),
-                &DuplicateOrderQuery {
-                    account_id: &sl.account_id,
-                    symbol: &sl.symbol,
-                    side: &sl.side,
-                    reduce_only: sl.reduce_only,
-                    order_type: &sl.order_type,
-                    qty: sl.quantity,
-                    price: sl_price,
-                    tpsl: sl.tpsl.as_deref(),
-                    trigger_px: sl.trigger_px,
-                },
-            ) {
-                return Err(("sl", dup));
-            }
-            if let Some(dup) = Self::find_unresolved_duplicate_locked(
-                &core.orders,
-                in_flight.as_ref(),
-                &DuplicateOrderQuery {
-                    account_id: &tp.account_id,
-                    symbol: &tp.symbol,
-                    side: &tp.side,
-                    reduce_only: tp.reduce_only,
-                    order_type: &tp.order_type,
-                    qty: tp.quantity,
-                    price: tp_price,
-                    tpsl: tp.tpsl.as_deref(),
-                    trigger_px: tp.trigger_px,
-                },
-            ) {
-                return Err(("tp", dup));
-            }
-            let sl_was_terminal = core
-                .orders
-                .get(&sl.client_order_id)
-                .map(|e| e.status.is_terminal())
-                .unwrap_or(false);
-            let tp_was_terminal = core
-                .orders
-                .get(&tp.client_order_id)
-                .map(|e| e.status.is_terminal())
-                .unwrap_or(false);
-            let mut inserted_sl = false;
-            if !sl_was_terminal {
-                if sl.status.is_terminal() {
-                    self.push_terminal_order_locked(&mut core, &sl.client_order_id);
+            for (tag, info, price) in [("sl", &sl, sl_price), ("tp", &tp, tp_price)] {
+                if let Some(dup) = Self::find_unresolved_duplicate_locked(
+                    &core.orders,
+                    in_flight.as_ref(),
+                    &Self::duplicate_query_for(info, price),
+                ) {
+                    return Err((tag, dup));
                 }
-                if !sl.order_id.is_empty() {
-                    core.index_oid(&sl.account_id, &sl.order_id, &sl.client_order_id);
-                }
-                core.orders.insert(sl.client_order_id.clone(), sl.clone());
-                inserted_sl = true;
             }
-            let mut inserted_tp = false;
-            if !tp_was_terminal {
-                if tp.status.is_terminal() {
-                    self.push_terminal_order_locked(&mut core, &tp.client_order_id);
-                }
-                if !tp.order_id.is_empty() {
-                    core.index_oid(&tp.account_id, &tp.order_id, &tp.client_order_id);
-                }
-                core.orders.insert(tp.client_order_id.clone(), tp.clone());
-                inserted_tp = true;
-            }
-            (inserted_sl, inserted_tp)
+            (
+                self.insert_if_not_terminal_locked(&mut core, &sl),
+                self.insert_if_not_terminal_locked(&mut core, &tp),
+            )
         };
         if sl_inserted {
             self.after_order_change(&sl);

@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useMemo, useState } from "react";
 import { useFixedVirtualList } from "../../../hooks/useFixedVirtualList";
 import { Badge, Icon } from "../../ui";
 import {
@@ -12,6 +12,12 @@ import {
 } from "../../../lib/format";
 import type { RotationSignalReport, RotationSignalRow } from "../../../lib/types";
 import { KvCard, KvRow } from "../SignalKv";
+import {
+  EmptyTableRow,
+  VirtualSpacerRow,
+  expandRowKeyDown,
+  useFocusSymbolScroll,
+} from "../shared/SignalTablePrimitives";
 
 type RotationSignalViewProps = {
   legs: string;
@@ -114,37 +120,17 @@ export default function RotationSignalView({
   embedded = false,
 }: RotationSignalViewProps) {
   const [expandedSymbol, setExpandedSymbol] = useState<string | null>(focusSymbol ?? null);
-  const appliedFocusRef = useRef<string | null>(null);
-  const rowRefs = useRef<Map<string, HTMLTableRowElement>>(new Map());
   const bestRow = report.bestSymbol
     ? (report.rows.find((r) => r.symbol === report.bestSymbol) ?? null)
     : null;
 
   const virtual = useFixedVirtualList(report.rows.length, 40, { threshold: 40, overscan: 12 });
-  const scrollToIndex = virtual.scrollToIndex;
+  const rowRefs = useFocusSymbolScroll(report.rows, focusSymbol, virtual.scrollToIndex, setExpandedSymbol);
 
   const tradableRanks = useMemo(() => {
     let rank = 0;
     return report.rows.map((r) => (r.tradable ? ++rank : 0));
   }, [report.rows]);
-
-  useEffect(() => {
-    if (!focusSymbol) {
-      appliedFocusRef.current = null;
-      return;
-    }
-    const key = focusSymbol.toUpperCase();
-    if (appliedFocusRef.current === key) return;
-    const idx = report.rows.findIndex((r) => r.symbol.toUpperCase() === key);
-    if (idx < 0) return;
-    const match = report.rows[idx];
-    appliedFocusRef.current = key;
-    setExpandedSymbol(match.symbol);
-    scrollToIndex(idx);
-    requestAnimationFrame(() => {
-      rowRefs.current.get(match.symbol)?.scrollIntoView?.({ block: "center" });
-    });
-  }, [focusSymbol, report.rows, scrollToIndex]);
 
   return (
     <div className="h-full flex flex-col min-h-0 gap-2.5">
@@ -224,18 +210,10 @@ export default function RotationSignalView({
             </thead>
             <tbody>
               {report.rows.length === 0 ? (
-                <tr>
-                  <td colSpan={10} className="py-10 text-center text-xs text-ds-text-3">
-                    暂无共同标的信号数据
-                  </td>
-                </tr>
+                <EmptyTableRow colSpan={10} message="暂无共同标的信号数据" />
               ) : (
                 <>
-                {virtual.window.offsetBefore > 0 && (
-                  <tr aria-hidden="true">
-                    <td colSpan={10} style={{ height: virtual.window.offsetBefore, padding: 0, border: 0 }} />
-                  </tr>
-                )}
+                <VirtualSpacerRow colSpan={10} height={virtual.window.offsetBefore} />
                 {report.rows.slice(virtual.window.start, virtual.window.end).map((row, sliceIdx) => {
                   const idx = virtual.window.start + sliceIdx;
                   const expanded = expandedSymbol === row.symbol;
@@ -266,12 +244,7 @@ export default function RotationSignalView({
                         tabIndex={0}
                         aria-expanded={expanded}
                         onClick={() => setExpandedSymbol(expanded ? null : row.symbol)}
-                        onKeyDown={(e) => {
-                          if (e.key === "Enter" || e.key === " ") {
-                            e.preventDefault();
-                            setExpandedSymbol(expanded ? null : row.symbol);
-                          }
-                        }}
+                        onKeyDown={(e) => expandRowKeyDown(e, () => setExpandedSymbol(expanded ? null : row.symbol))}
                         className={`border-b border-ds-line/55 hover:bg-ds-hover/50 cursor-pointer transition-colors ds-focus-ring ${
                           expanded ? "bg-ds-hover/40" : ""
                         } ${!row.tradable ? "opacity-85" : ""}`}
@@ -417,11 +390,7 @@ export default function RotationSignalView({
                     </React.Fragment>
                   );
                 })}
-                {virtual.window.offsetAfter > 0 && (
-                  <tr aria-hidden="true">
-                    <td colSpan={10} style={{ height: virtual.window.offsetAfter, padding: 0, border: 0 }} />
-                  </tr>
-                )}
+                <VirtualSpacerRow colSpan={10} height={virtual.window.offsetAfter} />
                 </>
               )}
             </tbody>

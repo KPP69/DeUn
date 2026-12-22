@@ -635,40 +635,21 @@ impl HyperliquidAdapter {
         if fills.is_empty() {
             return;
         }
-        let now = Instant::now();
         let replay = data["isSnapshot"].as_bool().unwrap_or(false);
-        let mut latest_live = None;
-        for f in &fills {
-            let oid = f.order_id.parse::<u64>().unwrap_or(0);
-            let tid = f.trade_id.parse::<u64>().unwrap_or(0);
-            let trade_key = if tid != 0 {
-                tid.to_string()
-            } else {
-                format!("{}:{}", f.timestamp, f.quantity.to_bits())
-            };
-            let delta = self.orders.note_applied_trade_fill(
-                &self.account_id,
-                &oid.to_string(),
-                &trade_key,
-                f.quantity,
-            );
-            if !replay && delta > 1e-12 && self.orders.fill_fresh(&self.account_id, now) {
-                if let Some(live) =
-                    self.sync
-                        .apply_fill(&self.account_id, &f.symbol, &f.side, delta, f.price)
-                {
-                    {
-                        let mut legs = self.ws_legs.lock().unwrap_or_else(|e| e.into_inner());
-                        if coin_matches_dex(&f.symbol, "io") {
-                            legs.last_io_fill_at = Some(now);
-                        } else if is_perp_for_dex(&f.symbol, "") {
-                            legs.last_main_fill_at = Some(now);
-                        }
-                    }
-                    latest_live = Some(live);
+        let latest_live = self.base.apply_ws_trade_fills(
+            &fills,
+            Some(self.sync.as_ref()),
+            replay,
+            false,
+            |f, now| {
+                let mut legs = self.ws_legs.lock().unwrap_or_else(|e| e.into_inner());
+                if coin_matches_dex(&f.symbol, "io") {
+                    legs.last_io_fill_at = Some(now);
+                } else if is_perp_for_dex(&f.symbol, "") {
+                    legs.last_main_fill_at = Some(now);
                 }
-            }
-        }
+            },
+        );
         if let Some(live) = latest_live {
             self.publish_ws_recovered_live(live);
         } else {
@@ -681,27 +662,18 @@ impl HyperliquidAdapter {
         // persisting fills to `OrderStore` when a sibling Hyperliquid account
         // shares the wallet OR when the order is owned by another account
         // (symmetrically enforced even when `dex.is_empty()`).
-        let mut by_cloid: Vec<(String, Vec<TradeInfo>)> = Vec::new();
-        for f in fills {
-            if is_owned_by_other_account(
-                &self.orders,
-                &self.account_id,
-                &f.client_order_id,
-                &f.order_id,
-            ) {
-                continue;
-            }
-            if !dex.is_empty() && !coin_matches_dex(&f.symbol, dex) && has_sibling_hl {
-                continue;
-            }
-            match by_cloid.iter_mut().find(|(c, _)| *c == f.client_order_id) {
-                Some((_, v)) => v.push(f),
-                None => by_cloid.push((f.client_order_id.clone(), vec![f])),
-            }
-        }
-        for (cloid, v) in by_cloid {
-            self.orders.append_fills(&cloid, v);
-        }
+        let owned_fills: Vec<TradeInfo> = fills
+            .into_iter()
+            .filter(|f| {
+                !is_owned_by_other_account(
+                    &self.orders,
+                    &self.account_id,
+                    &f.client_order_id,
+                    &f.order_id,
+                ) && !(!dex.is_empty() && !coin_matches_dex(&f.symbol, dex) && has_sibling_hl)
+            })
+            .collect();
+        self.base.group_and_append_fills(owned_fills);
     }
 
 }
