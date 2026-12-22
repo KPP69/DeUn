@@ -5,8 +5,8 @@
 | 维度 | 目标 / 预算 | 验证来源 |
 | --- | --- | --- |
 | 前端单测 | 0 失败、单次 ≤ 30s（当前 `149` tests） | `npm test` |
-| 前端体积 | 主 JS gzip ≤ 120 kB（当前 `83.47 kB`）· CSS ≤ 12 kB（`7.36 kB`） | `scripts/check-bundle-budget.mjs` |
-| 后端检查 | 0 失败、0 跳过（`1,112` tests：`1,028` lib + `21` gates + `28` formal_invariants + `2` perf_stress + `33` integration）、Clippy 0 warning | `cargo test` / `cargo clippy` |
+| 前端体积 | 主 JS gzip ≤ 120 kB（当前 `83.47 kB`）· CSS ≤ 12 kB（`7.43 kB`） | `scripts/check-bundle-budget.mjs` |
+| 后端检查 | 0 失败、0 跳过（`1,135` tests：`1,048` lib 含 20 `ts-rs` 契约导出 + `22` gates + `30` formal_invariants + `2` perf_stress + `33` integration）、Clippy 0 warning | `cargo test` / `cargo clippy` |
 | SQLite 并发写 | 0 丢写、0 原子回滚失败 | `writer_tx_tests` |
 
 ## 二、可复现验证命令
@@ -50,17 +50,25 @@ cargo bench --locked --manifest-path src-tauri/Cargo.toml --bench hot_paths
 | `spread_auto_pool_blocked_by_sibling_shortcircuit` | `6.370 us` | `0.130 us` | `48.99x`（0 目录重排） |
 | `rotation_exec_get_live_and_open_orders` | `184.703 us` | `3.847 us` | `48.01x` |
 
-## 六、Wave 4 新增热路径微基准（`src-tauri/benches/hot_paths.rs`）
+## 六、Wave 1–4 全部 12 项热路径微基准 Release 实测（`src-tauri/benches/hot_paths.rs`）
 
-以下 5 项基准已合入 `src-tauri/benches/hot_paths.rs`（复用既有 `report()`，零新增依赖；不覆盖上方第三节 Release 基线）：
+`cargo bench --locked --manifest-path src-tauri/Cargo.toml --bench hot_paths`（`--release`，`mimalloc`）实测结果：
 
-| 基准项 | 覆盖路径 | 验证状态 |
-| --- | --- | --- |
-| `order_book_delta_with_deletes` | 盘口 ≤16 档栈上删改 vs 扩容路径 | 待 Release 实测采集 |
-| `event_bus_publish_6_venues` | 6 线程并发 `BookSlot` 发布与读取 | 待 Release 实测采集 |
-| `order_store_foreign_owner_500x10` | `OrderStore` O(1) 跨账户归属检查 | 待 Release 实测采集 |
-| `catalog_market_id_o1_lookup` | `market_id` 索引 O(1) 查找 | 待 Release 实测采集 |
-| `hl_sign_l1_action_cached` | `OnceLock` 缓存 EIP-712 哈希 L1 签名 | 待 Release 实测采集 |
+| 基准项 | 覆盖路径 | 吞吐（ops/s） | 延迟（p50 / p99） |
+| --- | --- | --- | --- |
+| `order_book_delta_and_bbo` (10k) | L2 增量盘口更新 + BBO 读取 | `1,561,704` | `131ns` / `213ns` |
+| `order_book_delta_with_deletes` (10k) | 盘口 ≤16 档栈上零堆分配删改 | `5,156,689` | `148ns` / `204ns` |
+| `order_store_churn_and_eviction` (5k) | 委托写入与终态淘汰 | `187,901` | `3,475ns` / `3,999ns` |
+| `order_store_foreign_owner_500x10` (5k) | `OrderStore` O(1) 跨账户归属检查 | `1,624,106` | `653ns` / `846ns` |
+| `spread_signal_evaluate_detailed` (10k) | 价差信号详细评估 | `1,514,766` | `612ns` / `691ns` |
+| `catalog_legacy_list_exchange_scan` (2k) | 旧全表扫描对照基线 | `21,868` | `43,837ns` / `50,934ns` |
+| `catalog_2level_hot_lookups` (10k) | 两级热表查找（较旧扫描 **218×**） | `3,490,667` | `201ns` / `437ns` |
+| `catalog_market_id_o1_lookup` (10k) | `market_id` O(1) 索引查找 | `7,654,336` | `96ns` / `125ns` |
+| `event_bus_publish_6_venues` (6k) | 6 线程并发 `BookSlot` 发布与读取 | `537,149` | `189ns` / `451ns` |
+| `hl_sign_l1_action_cached` (500) | `OnceLock` EIP-712 + `SigningKey` 缓存 L1 签名 | `21,814` | `45,502ns` / `54,529ns` |
+| `sqlite_trade_fills_write_at_50k_rows` (500) | 50k 历史成交下 `idx_trade_fills_cloid` 写入与读取 | `12,357` | `70,866ns` / `372,608ns` |
+| `spread_auto_pool_200sym_eval_tick` (5k) | 200 标的 `Arc` 公共排序缓存评估 | `5,713,835` | `127ns` / `176ns` |
+| `ipc_market_books_bytes_per_sec` (1k) | 50 标的 1 档 BBO 序列化（`33,501 B → 5,351 B`，单帧 **6.3×** 缩减） | `87,486` | `10,691ns` / `16,965ns` |
 
 ```bash
 # 复现运行（启用 mimalloc 对齐生产分配器）

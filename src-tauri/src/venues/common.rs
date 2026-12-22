@@ -1255,14 +1255,16 @@ impl VenueBase {
             (live, held_sticky)
         };
         if held_sticky {
-            let running = Arc::clone(&self.running);
-            let wake = Arc::clone(&self.wake);
-            tokio::spawn(async move {
-                tokio::time::sleep(Duration::from_secs(1)).await;
-                if running.load(Ordering::Acquire) {
-                    wake.notify_one();
-                }
-            });
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                let running = Arc::clone(&self.running);
+                let wake = Arc::clone(&self.wake);
+                handle.spawn(async move {
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    if running.load(Ordering::Acquire) {
+                        wake.notify_one();
+                    }
+                });
+            }
         }
         record_rest_state(&self.rest_ok, &self.last_rest_rtt, true, Some(rtt));
         self.orders.note_snapshot(&self.account_id, started);

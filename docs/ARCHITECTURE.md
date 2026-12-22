@@ -6,32 +6,32 @@
 
 | 目录 | 职责 |
 | --- | --- |
-| `src/pages/` | 5 个固定业务页（`React.lazy` 按路由懒加载，主 JS gzip `~81 kB`） |
+| `src/pages/` | 5 个固定业务页（`React.lazy` 按路由懒加载，主 JS gzip `~83.5 kB`） |
 | `src/components/ui/` | 基础组件库（原生控件边界由 `src/__tests__/gates.test.ts` 守门） |
-| `src/components/` | 壳层、控制台与业务子组件（`strategy/`、`trading/`） |
-| `src/hooks/` | `useLiveStream`（5 Hz BBO `market://books`）、`useTradingData`、`useStrategies` |
-| `src/store/` | Zustand 全局状态与切页表单草稿持久化 |
-| `src/lib/` | Tauri IPC（`tauri.ts`）、类型定义（`types.ts`）、格式化（`format.ts`） |
+| `src/components/` | 壳层、控制台与业务子组件（`strategy/shared/` 公共壳层 + `strategy/spread/`、`strategy/rotation/` 严格隔离） |
+| `src/hooks/` | `useLiveStream`（5 Hz BBO `market://books`）、`useTradingData`、`useStrategies`、`useKeyedAction` |
+| `src/store/` | Zustand 全局状态（含 `useStrategyStore`）与切页表单草稿持久化 |
+| `src/lib/` | Tauri IPC（`tauri.ts`）、类型定义（`types.ts` + `generated/` 由 `ts-rs` 导出 20 个 Rust→TS DTO 绑定）、格式化（`format.ts`） |
 | `src/__tests__/` | 全仓前端静态门禁（`gates.test.ts`） |
 
 ### 后端（`src-tauri/`，Rust + Tauri v2 + SQLite WAL）
 
 | 目录 | 职责 |
 | --- | --- |
-| `src-tauri/src/core/` | 类型、Decimal 精度、盘口状态机、`error.rs` 统一错误分类 |
+| `src-tauri/src/core/` | 类型（含 `OrderInfo::skeleton_from_req`）、Decimal 精度、盘口状态机、`error.rs` 统一错误分类 |
 | `src-tauri/src/net/` | HTTP 读写分离（`send_read`/`send_write`）、热代理与 `ws.rs` |
 | `src-tauri/src/bus/` | 内存事件总线（`BookSlot` 每币对独立槽位零全局锁）与 5 Hz BBO `market://books` 节流推送 |
-| `src-tauri/src/vault/` | `./data/vault.key` + `vault.enc`（AES-256-GCM） |
+| `src-tauri/src/vault/` | `./data/vault.key` + `vault.enc`（`ring::aead::AES_256_GCM`，已移除冗余 `aes-gcm` 依赖） |
 | `src-tauri/src/accounts/` | 账户 CRUD 与凭证边界校验 |
-| `src-tauri/src/venues/` | 6 家 DEX 适配器（组合 `VenueBase`）+ `common.rs` 公共 WS 循环 |
-| `src-tauri/src/market/` | 双层索引目录（`catalog.rs`）与账户唯一写者（`sync.rs`） |
-| `src-tauri/src/data_engine/` | SQLite WAL（`mod.rs`，含 `PRAGMA user_version` v1 迁移）与行情 WS |
+| `src-tauri/src/venues/` | 6 家 DEX 适配器（组合 `VenueBase`）+ `common.rs`（`apply_polled_snapshot` / `align_price_directional` / `SwrCache` / `PrivateWsHandler`）+ `hyperliquid/signing.rs`（带 64 槽有界 `SigningKey` 缓存） |
+| `src-tauri/src/market/` | 双层索引目录（`catalog.rs`，含 `BackoffMap`）与账户唯一写者（`sync.rs`） |
+| `src-tauri/src/data_engine/` | SQLite WAL（`mod.rs`，含 `PRAGMA user_version` v1 迁移与 `ORDER_WRITER_CRITICAL_BACKLOG` 写者背压上限）与行情 WS |
 | `src-tauri/src/store/` | 内存订单/成交存储（`orders.rs`，`VecDeque` O(1) 终态淘汰） |
 | `src-tauri/src/reconcile/` | 统一对账中心（30s/120s 校对 + `SyncWatermark` 单调守卫） |
-| `src-tauri/src/execution/` | 唯一写路径、保证金硬熔断（`validate_pre_trade_margin_cap`）与 `hedge.rs` |
-| `src-tauri/src/strategy/` | `runtime/`（含 `RoundLockOutcome`）、`rescue/`、`spread/` 与 `rotation/` |
+| `src-tauri/src/execution/` | 唯一写路径、`PlaceIntent::{ioc, post_only}` 构造器、保证金硬熔断（`validate_pre_trade_margin_cap`）与 `hedge.rs` |
+| `src-tauri/src/strategy/` | `common.rs`（零隔离违反共享内核：`LegLiveSnapshot` / 合约符号解析 / 租约释放）、`runtime/`（`RoundLockOutcome`）、`rescue/`、`spread/` 与 `rotation/`（严格零交叉导入） |
 | `src-tauri/src/commands/` | Tauri IPC 薄封装（41 命令，统一 `camelCase` DTO） |
-| `src-tauri/tests/` | `gates.rs`、`integration.rs`、`formal_invariants.rs`（含 Kani 钩子） |
+| `src-tauri/tests/` | `gates.rs`（22 项静态架构门禁）、`integration.rs`、`formal_invariants.rs`（`INV-1..27` + Kani 钩子） |
 
 ## 二、核心数据流
 
@@ -53,7 +53,7 @@
 
 - **新增交易所**：实现 `src-tauri/src/venues/<dex>/` 并在 `src-tauri/src/venues/mod.rs` 注册（详见 `docs/VENUES.md`）。
 - **新增策略**：在 `src-tauri/src/strategy/<name>/` 与 `src/components/strategy/` 独立实现，并在 `src-tauri/src/strategy/runtime/mod.rs` 与 `src/pages/StrategyPage.tsx` 注册。
-- **新增 IPC**：同步修改 `src-tauri/src/commands/`、`src-tauri/src/lib.rs` 与 `src/lib/tauri.ts`。
+- **新增 IPC**：同步修改 `src-tauri/src/commands/`、`src-tauri/src/lib.rs`、`src/lib/tauri.ts` 并运行 `ts-rs` 导出测试刷新 `src/lib/generated/`。
 - **门禁**：`src-tauri/tests/gates.rs` 与 `src/__tests__/gates.test.ts` 自动守门。
 
 ## 五、AB 腿策略组并发与锁序约束

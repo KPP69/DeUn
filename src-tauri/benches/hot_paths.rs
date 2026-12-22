@@ -516,6 +516,185 @@ fn bench_hl_sign_l1_action(iters: usize) {
     );
 }
 
+
+fn bench_sqlite_trade_fills_at_50k_rows(iters: usize) {
+    use deun_lib::core::types::TradeInfo;
+    use deun_lib::data_engine::DataEngine;
+    use deun_lib::portable::PortablePaths;
+
+    let root = std::env::temp_dir().join(format!("deun-bench-sql50k-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let data_dir = root.join("data");
+    let paths = PortablePaths {
+        db_path: data_dir.join("deun.db"),
+        log_dir: data_dir.join("logs"),
+        vault_key_path: data_dir.join("vault.key"),
+        vault_enc_path: data_dir.join("vault.enc"),
+        root: root.clone(),
+        data_dir,
+    };
+    let db = DataEngine::open(paths).expect("open DataEngine");
+    // Seed 50,000 trade_fills rows so idx_trade_fills_cloid is exercised at scale.
+    {
+        let mut conn = db.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let tx = conn.transaction().expect("begin tx");
+        {
+            let mut stmt = tx
+                .prepare_cached(
+                    "INSERT INTO trade_fills (trade_id, client_order_id, exchange_id, timestamp, payload_json) VALUES (?1, ?2, ?3, ?4, ?5)",
+                )
+                .expect("prepare");
+            for i in 0..50_000usize {
+                let tid = format!("tid-{i:06}");
+                let cloid = format!("cloid-{i:06}");
+                let _ = stmt.execute(rusqlite::params![
+                    tid,
+                    cloid,
+                    "hyperliquid",
+                    1_700_000_000_000i64 + i as i64,
+                    "{}"
+                ]);
+            }
+        }
+        tx.commit().expect("commit 50k");
+    }
+
+    let mut samples = Vec::with_capacity(iters);
+    let suite_start = Instant::now();
+    for i in 0..iters {
+        let cloid = format!("cloid-{:06}", i % 50_000);
+        let fill = TradeInfo {
+            trade_id: format!("t-bench-{i}"),
+            order_id: format!("oid-bench-{i}"),
+            client_order_id: cloid.clone(),
+            account_id: "acc-1".to_string(),
+            exchange_id: "hyperliquid".to_string(),
+            symbol: "BTC".to_string(),
+            side: "buy".to_string(),
+            price: 90000.0,
+            quantity: 0.01,
+            fee: Some(0.05),
+            fee_currency: Some("USD".to_string()),
+            timestamp: 1_700_000_100_000 + i as i64,
+        };
+        let t0 = Instant::now();
+        db.save_trade_fills(&cloid, true, &[fill]);
+        black_box(db.load_trade_fills(20));
+        samples.push(t0.elapsed().as_nanos());
+    }
+    let _ = db.flush_order_history();
+    report(
+        "sqlite_trade_fills_write_at_50k_rows",
+        &mut samples,
+        suite_start.elapsed().as_nanos(),
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+fn bench_spread_auto_pool_200sym_eval_tick(iters: usize) {
+    let root = std::env::temp_dir().join(format!("deun-bench-pool200-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let data_dir = root.join("data");
+    let paths = deun_lib::portable::PortablePaths {
+        db_path: data_dir.join("deun.db"),
+        log_dir: data_dir.join("logs"),
+        vault_key_path: data_dir.join("vault.key"),
+        vault_enc_path: data_dir.join("vault.enc"),
+        root: root.clone(),
+        data_dir,
+    };
+    let db = std::sync::Arc::new(deun_lib::data_engine::DataEngine::open(paths).expect("bench db"));
+    let bus = deun_lib::bus::EventBus::new(16);
+    let catalog = deun_lib::market::catalog::MarketCatalog::with_db(bus, db);
+    let mk_rows = |ex: &str| -> Vec<deun_lib::core::market::Instrument> {
+        (0..200usize)
+            .map(|si| deun_lib::core::market::Instrument {
+                exchange_id: ex.to_string(),
+                symbol: format!("SYM{si:03}"),
+                market_id: Some(si as u64),
+                tick_size: Some(0.01),
+                step_size: Some(0.01),
+                min_notional: Some(10.0),
+                max_leverage: Some(20.0),
+                funding_interval_h: Some(1.0),
+                settlement_currency: "USDC".to_string(),
+                status: "trading".to_string(),
+                updated_at: 1_700_000_000_000,
+                maintenance_margin_fraction: Some(0.025),
+            })
+            .collect()
+    };
+    catalog.replace_rows_for_bench("hyperliquid", &mk_rows("hyperliquid"));
+    catalog.replace_rows_for_bench("lighter", &mk_rows("lighter"));
+    black_box(catalog.rank_common_symbols_arc("hyperliquid", "lighter", "volume", 1.0));
+
+    let mut samples = Vec::with_capacity(iters);
+    let suite_start = Instant::now();
+    for _ in 0..iters {
+        let t0 = Instant::now();
+        let ranked = catalog.rank_common_symbols_arc("hyperliquid", "lighter", "volume", 1.0);
+        black_box(ranked.len());
+        samples.push(t0.elapsed().as_nanos());
+    }
+    report(
+        "spread_auto_pool_200sym_eval_tick",
+        &mut samples,
+        suite_start.elapsed().as_nanos(),
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+fn bench_ipc_market_books_bbo_serialize(iters: usize) {
+    use deun_lib::core::types::{OrderBook, PriceLevel};
+
+    let full_books: Vec<OrderBook> = (0..50usize)
+        .map(|i| OrderBook {
+            adapter_id: "hyperliquid".to_string(),
+            symbol: format!("SYM{i:03}"),
+            bids: (0..20)
+                .map(|l| PriceLevel(100.0 - l as f64 * 0.1, 1.5 + l as f64))
+                .collect(),
+            asks: (0..20)
+                .map(|l| PriceLevel(100.1 + l as f64 * 0.1, 1.5 + l as f64))
+                .collect(),
+            ts: 1_700_000_000_000,
+        })
+        .collect();
+    let full_bytes = serde_json::to_vec(&full_books).expect("serialize full").len();
+
+    let mut samples = Vec::with_capacity(iters);
+    let mut bbo_bytes = 0usize;
+    let suite_start = Instant::now();
+    for _ in 0..iters {
+        let t0 = Instant::now();
+        let bbo: Vec<OrderBook> = full_books
+            .iter()
+            .map(|b| OrderBook {
+                adapter_id: b.adapter_id.clone(),
+                symbol: b.symbol.clone(),
+                bids: b.bids.iter().take(1).cloned().collect(),
+                asks: b.asks.iter().take(1).cloned().collect(),
+                ts: b.ts,
+            })
+            .collect();
+        let encoded = serde_json::to_vec(&bbo).expect("serialize bbo");
+        bbo_bytes = encoded.len();
+        black_box(encoded);
+        samples.push(t0.elapsed().as_nanos());
+    }
+    println!(
+        "  [ipc_market_books_payload] 50-sym 20-lvl={} B vs 1-lvl BBO={} B ({:.1}x smaller per flush)",
+        full_bytes,
+        bbo_bytes,
+        full_bytes as f64 / bbo_bytes.max(1) as f64
+    );
+    report(
+        "ipc_market_books_bytes_per_sec",
+        &mut samples,
+        suite_start.elapsed().as_nanos(),
+    );
+}
+
 fn main() {
     bench_order_book(10_000);
     bench_order_book_with_deletes(10_000);
@@ -526,5 +705,8 @@ fn main() {
     bench_catalog_market_id_lookup(10_000);
     bench_event_bus_publish_6_venues(6_000);
     bench_hl_sign_l1_action(500);
+    bench_sqlite_trade_fills_at_50k_rows(500);
+    bench_spread_auto_pool_200sym_eval_tick(5_000);
+    bench_ipc_market_books_bbo_serialize(1_000);
 }
 
