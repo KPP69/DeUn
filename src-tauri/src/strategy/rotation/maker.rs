@@ -457,22 +457,15 @@ async fn execute_maker_then_taker(
             };
         }
         let px = anchored_maker_price(exec, maker_leg, taker_leg, attempt, initial_taker_ref);
-        let intent = PlaceIntent {
-            account_id: maker_leg.account_id.clone(),
-            symbol: maker_leg.symbol.clone(),
-            side: maker_leg.side.clone(),
-            order_type: "post_only".to_string(),
+        let intent = PlaceIntent::post_only(
+            maker_leg.account_id.clone(),
+            maker_leg.symbol.clone(),
+            maker_leg.side.clone(),
             quantity,
-            price: px,
-            reduce_only: maker_leg.reduce_only,
-            trigger_px: None,
-            tpsl: None,
-            is_market: None,
-            trigger_is_market: None,
-            origin: origin.to_string(),
-            client_order_id: None,
-            trigger_slippage_bps: None,
-        };
+            px,
+            maker_leg.reduce_only,
+            origin,
+        );
         match execution::place_order(exec, intent).await {
             Ok(order) => {
                 placed = Some(order);
@@ -637,22 +630,15 @@ async fn execute_maker_then_taker(
     let hedge_px = ioc_price(taker_ref_px, &taker_leg.side, hedge_slippage_bps);
     let hedge_res = execution::place_order(
         exec,
-        PlaceIntent {
-            account_id: taker_leg.account_id.clone(),
-            symbol: taker_leg.symbol.clone(),
-            side: taker_leg.side.clone(),
-            order_type: "ioc".to_string(),
-            quantity: filled_maker,
-            price: hedge_px,
-            reduce_only: taker_leg.reduce_only,
-            trigger_px: None,
-            tpsl: None,
-            is_market: None,
-            trigger_is_market: None,
-            origin: origin.to_string(),
-            client_order_id: None,
-            trigger_slippage_bps: None,
-        },
+        PlaceIntent::ioc(
+            taker_leg.account_id.clone(),
+            taker_leg.symbol.clone(),
+            taker_leg.side.clone(),
+            filled_maker,
+            hedge_px,
+            taker_leg.reduce_only,
+            origin,
+        ),
     )
     .await;
 
@@ -847,22 +833,15 @@ async fn place_post_only_with_backoff(
             return Err("策略已停用或删除，取消 Maker 挂单".to_string());
         }
         let px = passive_maker_price(exec, leg, attempt);
-        let intent = PlaceIntent {
-            account_id: leg.account_id.clone(),
-            symbol: leg.symbol.clone(),
-            side: leg.side.clone(),
-            order_type: "post_only".to_string(),
+        let intent = PlaceIntent::post_only(
+            leg.account_id.clone(),
+            leg.symbol.clone(),
+            leg.side.clone(),
             quantity,
-            price: px,
-            reduce_only: leg.reduce_only,
-            trigger_px: None,
-            tpsl: None,
-            is_market: None,
-            trigger_is_market: None,
-            origin: origin.to_string(),
-            client_order_id: None,
-            trigger_slippage_bps: None,
-        };
+            px,
+            leg.reduce_only,
+            origin,
+        );
         match execution::place_order(exec, intent).await {
             Ok(order) => return Ok(order),
             Err(e) => {
@@ -1098,22 +1077,15 @@ async fn execute_both_maker_then_hedge(
     let hedge_px = ioc_price(ref_px, &lag_leg.side, hedge_slippage_bps);
     let hedge_res = execution::place_order(
         exec,
-        PlaceIntent {
-            account_id: lag_leg.account_id.clone(),
-            symbol: lag_leg.symbol.clone(),
-            side: lag_leg.side.clone(),
-            order_type: "ioc".to_string(),
-            quantity: delta,
-            price: hedge_px,
-            reduce_only: lag_leg.reduce_only,
-            trigger_px: None,
-            tpsl: None,
-            is_market: None,
-            trigger_is_market: None,
-            origin: origin.to_string(),
-            client_order_id: None,
-            trigger_slippage_bps: None,
-        },
+        PlaceIntent::ioc(
+            lag_leg.account_id.clone(),
+            lag_leg.symbol.clone(),
+            lag_leg.side.clone(),
+            delta,
+            hedge_px,
+            lag_leg.reduce_only,
+            origin,
+        ),
     )
     .await;
 
@@ -1183,38 +1155,24 @@ async fn execute_dual_ioc(
     let px_a = ioc_price(ref_px_a, &leg_a.side, order_slippage_bps);
     let px_b = ioc_price(ref_px_b, &leg_b.side, order_slippage_bps);
 
-    let intent_a = PlaceIntent {
-        account_id: leg_a.account_id.clone(),
-        symbol: leg_a.symbol.clone(),
-        side: leg_a.side.clone(),
-        order_type: "ioc".to_string(),
+    let intent_a = PlaceIntent::ioc(
+        leg_a.account_id.clone(),
+        leg_a.symbol.clone(),
+        leg_a.side.clone(),
         quantity,
-        price: px_a,
-        reduce_only: leg_a.reduce_only,
-        trigger_px: None,
-        tpsl: None,
-        is_market: None,
-        trigger_is_market: None,
-        origin: origin.to_string(),
-        client_order_id: None,
-        trigger_slippage_bps: None,
-    };
-    let intent_b = PlaceIntent {
-        account_id: leg_b.account_id.clone(),
-        symbol: leg_b.symbol.clone(),
-        side: leg_b.side.clone(),
-        order_type: "ioc".to_string(),
+        px_a,
+        leg_a.reduce_only,
+        origin,
+    );
+    let intent_b = PlaceIntent::ioc(
+        leg_b.account_id.clone(),
+        leg_b.symbol.clone(),
+        leg_b.side.clone(),
         quantity,
-        price: px_b,
-        reduce_only: leg_b.reduce_only,
-        trigger_px: None,
-        tpsl: None,
-        is_market: None,
-        trigger_is_market: None,
-        origin: origin.to_string(),
-        client_order_id: None,
-        trigger_slippage_bps: None,
-    };
+        px_b,
+        leg_b.reduce_only,
+        origin,
+    );
 
     let (res_a, res_b) = tokio::join!(
         execution::place_order(exec, intent_a),

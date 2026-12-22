@@ -78,12 +78,17 @@ pub fn align_price_directional(
 ) -> rust_decimal::Decimal {
     let p = crate::core::precision::to_decimal(price);
     let t = crate::core::precision::to_decimal(tick);
+    if t <= rust_decimal::Decimal::ZERO {
+        return p;
+    }
     if is_taker {
-        crate::core::precision::align_price_for_side(p, t, is_buy)
-    } else if is_buy {
-        crate::core::precision::align_down(p, t)
+        if is_buy {
+            crate::core::precision::align_up(p, t)
+        } else {
+            crate::core::precision::align_down(p, t)
+        }
     } else {
-        crate::core::precision::align_up(p, t)
+        crate::core::precision::align_price_for_side(p, t, is_buy)
     }
 }
 

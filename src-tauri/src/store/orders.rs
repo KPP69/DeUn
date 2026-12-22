@@ -62,6 +62,8 @@ pub struct OrderStore {
     /// `unknownOid` strikes per cloid (F4): (count, last strike ms).
     /// In-memory, cumulative, reset on restart.
     unresolved_attempts: std::sync::Mutex<HashMap<String, (u32, i64)>>,
+    /// Per-cloid VWAP fill-backfill retry counter (scoped to this store, no global static).
+    vwap_backfill_attempts: std::sync::Mutex<HashMap<String, u32>>,
     /// Unified per-`(account_id, order_key)` fill-dedup ledger. Preserved across
     /// `note_snapshot` so partial fills spanning a snapshot never double-count
     /// pre-snapshot volume; pruned boundedly (`MAX_FILL_WATERMARKS`) and on
@@ -126,6 +128,7 @@ impl OrderStore {
             orders: RwLock::new(HashMap::new()),
             fills: RwLock::new(HashMap::new()),
             unresolved_attempts: std::sync::Mutex::new(HashMap::new()),
+            vwap_backfill_attempts: std::sync::Mutex::new(HashMap::new()),
             fill_watermarks: std::sync::Mutex::new(HashMap::new()),
             fill_watermark_seq: std::sync::atomic::AtomicU64::new(0),
             in_flight_writes: std::sync::Mutex::new(HashSet::new()),
@@ -193,6 +196,7 @@ impl OrderStore {
             orders: RwLock::new(initial),
             fills: RwLock::new(initial_fills),
             unresolved_attempts: std::sync::Mutex::new(HashMap::new()),
+            vwap_backfill_attempts: std::sync::Mutex::new(HashMap::new()),
             fill_watermarks: std::sync::Mutex::new(HashMap::new()),
             fill_watermark_seq: std::sync::atomic::AtomicU64::new(0),
             in_flight_writes: std::sync::Mutex::new(HashSet::new()),
@@ -1067,6 +1071,12 @@ impl OrderStore {
                 .retain(|(acc, _), _| acc != account_id);
         }
         {
+            {
+                let mut vb = crate::core::util::lock_recover(&self.vwap_backfill_attempts);
+                for (cloid, _) in &removed_keys {
+                    vb.remove(cloid);
+                }
+            }
             let mut ua = crate::core::util::lock_recover(&self.unresolved_attempts);
             for (cloid, _) in &removed_keys {
                 ua.remove(cloid);
@@ -1826,6 +1836,48 @@ impl OrderStore {
         e.0 += 1;
         e.1 = now_ms;
         e.0
+    }
+
+    /// Record a VWAP fill-backfill attempt for `client_order_id`, returning `true`
+    /// while under `max_attempts` and bounding the map to `max_keys` entries.
+    pub fn clear_vwap_backfill_attempt(&self, client_order_id: &str) {
+        crate::core::util::lock_recover(&self.vwap_backfill_attempts).remove(client_order_id);
+    }
+
+    pub fn try_claim_vwap_backfill(
+        &self,
+        client_order_id: &str,
+        max_attempts: u32,
+        max_keys: usize,
+    ) -> bool {
+        let present = {
+            let need_prune = crate::core::util::lock_recover(&self.vwap_backfill_attempts).len()
+                >= max_keys;
+            need_prune.then(|| self.present_cloids())
+        };
+        let mut m = crate::core::util::lock_recover(&self.vwap_backfill_attempts);
+        if m.len() >= max_keys {
+            if let Some(ref present_set) = present {
+                m.retain(|k, _| present_set.contains(k));
+            }
+        }
+        if m.len() >= max_keys {
+            if let Some(evict_key) = m
+                .iter()
+                .find(|(_, count)| **count < max_attempts)
+                .map(|(k, _)| k.clone())
+                .or_else(|| m.keys().next().cloned())
+            {
+                m.remove(&evict_key);
+            }
+        }
+        let count = m.entry(client_order_id.to_string()).or_insert(0);
+        if *count < max_attempts {
+            *count += 1;
+            true
+        } else {
+            false
+        }
     }
 
     /// Forget the strike entry when an order leaves Unresolved (F4).

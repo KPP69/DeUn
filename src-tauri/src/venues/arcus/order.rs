@@ -18,7 +18,7 @@ use serde_json::{json, Value};
 use super::sign;
 use super::{ArcusAdapter, ARCUS_REST_URL};
 use crate::core::error::{VenueError, VenueResult, UNKNOWN_OID};
-use crate::core::precision::{align_down, align_price_for_side, align_up, to_decimal};
+use crate::core::precision::to_decimal;
 use crate::core::types::{Order, OrderInfo, OrderRequest, OrderStatus, TradeInfo};
 use crate::core::util::f64_from;
 use crate::venues::common::{format_decimal, id_str, to_ms};
@@ -82,20 +82,7 @@ pub fn tick_for_price(tiers: &[TickTier], price: f64) -> Option<f64> {
 /// - taker (`ioc` / `market`): buys round UP (`ceil`), sells round DOWN (`floor`) to cross.
 /// - maker (`limit` / `post_only`): buys round DOWN (`floor`), sells round UP (`ceil`) to stay passive.
 pub fn align_price_decimal(price: f64, tick: f64, is_buy: bool, is_taker: bool) -> Decimal {
-    let p = to_decimal(price);
-    let t = to_decimal(tick);
-    if t <= Decimal::ZERO {
-        return p;
-    }
-    if is_taker {
-        if is_buy {
-            align_up(p, t)
-        } else {
-            align_down(p, t)
-        }
-    } else {
-        align_price_for_side(p, t, is_buy)
-    }
+    crate::venues::common::align_price_directional(price, tick, is_buy, is_taker)
 }
 
 /// Exact conversion `Decimal` price → integer ticks (order §5: the signed

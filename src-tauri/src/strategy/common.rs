@@ -19,7 +19,7 @@ pub struct LegLiveSnapshot {
 
 /// Fail-closed check for whether a leg's live account snapshot is connected and non-degraded.
 pub fn is_live_snapshot_healthy(live: Option<&AccountLive>) -> bool {
-    live.is_some_and(|l| l.status == "connected" && !l.degraded)
+    live.is_some_and(|l| l.status == "connected" && !l.degraded && l.ts > 0)
 }
 
 /// Resolve a single leg's venue-native symbol from `catalog` by matching `base_symbol`

@@ -50,28 +50,23 @@ use crate::strategy::{self, StrategyInstance};
 /// Per-candidate `(symbol, direction) -> (wait_started_ms, last_seen_ms)` timing map.
 pub(crate) type CandidateWaitMap = HashMap<(String, String), (i64, i64)>;
 
+/// Consolidated per-strategy runtime state for rotation (collapses 9 Mutex maps into 1 slot).
+#[derive(Default)]
+pub(crate) struct RotationSlot {
+    pub(crate) state: Option<RotationState>,
+    pub(crate) rings: HashMap<String, BasisMidlineRing>,
+    pub(crate) spread_rings: HashMap<String, FundingSpreadRing>,
+    pub(crate) last_basis_persist_min: HashMap<String, i64>,
+    pub(crate) last_funding_reconcile_bucket: Option<i64>,
+    pub(crate) last_funding_reconcile_attempt_ms: Option<i64>,
+    pub(crate) last_persisted: Option<(RotationState, bool)>,
+    pub(crate) wait_started_by_candidate: CandidateWaitMap,
+    pub(crate) last_non_flat_pnl: Option<(f64, f64)>,
+}
+
 #[derive(Default)]
 pub struct RotationRuntimeCache {
-    pub states: Mutex<HashMap<String, RotationState>>,
-    pub rings: Mutex<HashMap<String, BasisMidlineRing>>,
-    /// Rolling 5-minute funding spread rings keyed by `"{strategy_id}:{symbol}:{direction}"`.
-    pub(crate) spread_rings: Mutex<HashMap<String, FundingSpreadRing>>,
-    /// Last UTC minute bucket persisted to SQLite `premium_minutes` per `"{strategy_id}:{pair_key}"`.
-    pub(crate) last_basis_persist_min: Mutex<HashMap<String, i64>>,
-    /// Last UTC hour bucket successfully reconciled against `ExchangeAdapter::query_funding_payments`.
-    pub(crate) last_funding_reconcile_bucket: Mutex<HashMap<String, i64>>,
-    /// Timestamp (ms) of the last hourly funding reconcile attempt for retry throttling.
-    pub(crate) last_funding_reconcile_attempt_ms: Mutex<HashMap<String, i64>>,
-    /// Last `(RotationState, record_only)` successfully persisted to SQLite, used to skip
-    /// redundant disk writes on unchanged ticks.
-    pub(crate) last_persisted: Mutex<HashMap<String, (RotationState, bool)>>,
-    /// Per-strategy map of `(symbol, direction) -> (wait_started_ms, last_seen_ms)` in `Idle`.
-    /// Prevents rank #1/#2 oscillation from resetting timing timeout, isolates direction flips,
-    /// and is cleared on non-actionable states (`BlockedBySibling`, `Paused`, `Cooldown`, inflight).
-    pub(crate) wait_started_by_candidate: Mutex<HashMap<String, CandidateWaitMap>>,
-    /// Last observed non-flat `(unrealized_pnl_usd, est_round_trip_cost_usd)` per strategy ID,
-    /// used as fallback when an external or exchange-side TP/SL close flattens both legs.
-    pub(crate) last_non_flat_pnl: Mutex<HashMap<String, (f64, f64)>>,
+    pub(crate) slots: Mutex<HashMap<String, RotationSlot>>,
 }
 
 impl RotationRuntimeCache {
@@ -79,18 +74,47 @@ impl RotationRuntimeCache {
         Arc::new(Self::default())
     }
 
-    /// Evict all cached state, persistence tracking, wait candidate, PnL fallback, and basis rings for `strategy_id`.
+    pub fn get_state(&self, strategy_id: &str) -> Option<RotationState> {
+        lock_recover(&self.slots)
+            .get(strategy_id)
+            .and_then(|s| s.state.clone())
+    }
+
+    pub fn set_state(&self, strategy_id: &str, state: RotationState) {
+        lock_recover(&self.slots)
+            .entry(strategy_id.to_string())
+            .or_default()
+            .state = Some(state);
+    }
+
+    pub fn has_state(&self, strategy_id: &str) -> bool {
+        lock_recover(&self.slots)
+            .get(strategy_id)
+            .is_some_and(|s| s.state.is_some())
+    }
+
+    /// O(1) single-lock eviction of all cached runtime state for `strategy_id`.
     pub fn evict(&self, strategy_id: &str) {
-        lock_recover(&self.states).remove(strategy_id);
-        lock_recover(&self.last_persisted).remove(strategy_id);
-        lock_recover(&self.wait_started_by_candidate).remove(strategy_id);
-        lock_recover(&self.last_non_flat_pnl).remove(strategy_id);
-        let prefix = format!("{strategy_id}:");
-        lock_recover(&self.rings).retain(|k, _| !k.starts_with(&prefix));
-        lock_recover(&self.spread_rings).retain(|k, _| !k.starts_with(&prefix));
-        lock_recover(&self.last_basis_persist_min).retain(|k, _| !k.starts_with(&prefix));
-        lock_recover(&self.last_funding_reconcile_bucket).remove(strategy_id);
-        lock_recover(&self.last_funding_reconcile_attempt_ms).remove(strategy_id);
+        lock_recover(&self.slots).remove(strategy_id);
+    }
+
+    pub(crate) fn with_slot_mut<R>(
+        &self,
+        strategy_id: &str,
+        f: impl FnOnce(&mut RotationSlot) -> R,
+    ) -> R {
+        let mut slots = lock_recover(&self.slots);
+        let slot = slots.entry(strategy_id.to_string()).or_default();
+        f(slot)
+    }
+
+    pub(crate) fn with_slot<R>(
+        &self,
+        strategy_id: &str,
+        f: impl FnOnce(Option<&RotationSlot>) -> R,
+    ) -> R {
+        let slots = lock_recover(&self.slots);
+        f(slots.get(strategy_id))
     }
 }
 
@@ -421,7 +445,7 @@ async fn complete_rotation_close(
         now,
         cancel_open_orders,
     } = *ctx;
-    let cached = lock_recover(&cache.last_non_flat_pnl).remove(&inst.id);
+    let cached = cache.with_slot_mut(&inst.id, |s| s.last_non_flat_pnl.take());
     let cached_pnl = resolve_cached_close_pnl(cached, fallback_cached_pnl);
     let caps = venue_post_only_caps(&inst.leg_a.exchange_id, &inst.leg_b.exchange_id);
     let fallback_fee_bps =
@@ -500,8 +524,10 @@ async fn finalize_rotation_cycle_accounting(
     ctx: FinalizeCycleAccountingCtx<'_>,
 ) {
     let _ = reconcile_real_funding_payments(deps, inst, state, ctx.sym_a, ctx.sym_b).await;
-    lock_recover(&cache.last_funding_reconcile_bucket).remove(&inst.id);
-    lock_recover(&cache.last_funding_reconcile_attempt_ms).remove(&inst.id);
+    cache.with_slot_mut(&inst.id, |s| {
+        s.last_funding_reconcile_bucket = None;
+        s.last_funding_reconcile_attempt_ms = None;
+    });
     let final_funding = state.accrued_funding_usd;
     if ctx.cancel_open_orders {
         cancel_both_legs_open_orders(deps, inst, ctx.sym_a, ctx.sym_b, true).await;
@@ -641,7 +667,7 @@ pub async fn tick_rotation_strategy(
     let (taker_b, maker_b) = fees_b.unwrap_or((0.0, 0.0));
 
     // Load cached or SQLite-persisted state (offloaded to blocking pool on cold start).
-    let cached = lock_recover(&cache.states).get(&inst.id).cloned();
+    let cached = cache.get_state(&inst.id);
     let mut state = match cached {
         Some(s) => s,
         None => {
@@ -664,7 +690,7 @@ pub async fn tick_rotation_strategy(
                         }
                     }
                 };
-            lock_recover(&cache.states).insert(inst.id.clone(), loaded.clone());
+            cache.set_state(&inst.id, loaded.clone());
             loaded
         }
     };
@@ -677,7 +703,7 @@ pub async fn tick_rotation_strategy(
     // Never block `Reconciling`, `Closing`, `Holding` (corridor breach), or `Opening` recovery.
     if should_defer_for_inflight_order(state.phase) {
         if let Some((oid, age_sec)) = fresh_unresolved(&deps.exec, &inst.id, ts) {
-            lock_recover(&cache.wait_started_by_candidate).remove(&inst.id);
+            cache.with_slot_mut(&inst.id, |s| s.wait_started_by_candidate.clear());
             update_stats_note(
                 deps,
                 &inst.id,
@@ -687,7 +713,7 @@ pub async fn tick_rotation_strategy(
             return;
         }
         if has_inflight_order(&deps.exec, &inst.id) {
-            lock_recover(&cache.wait_started_by_candidate).remove(&inst.id);
+            cache.with_slot_mut(&inst.id, |s| s.wait_started_by_candidate.clear());
             update_stats_note(deps, &inst.id, "存在在途订单，等待成交或撤单完成", ts);
             return;
         }
@@ -697,7 +723,7 @@ pub async fn tick_rotation_strategy(
 
     match state.phase {
         RotationPhase::Paused => {
-            lock_recover(&cache.wait_started_by_candidate).remove(&inst.id);
+            cache.with_slot_mut(&inst.id, |s| s.wait_started_by_candidate.clear());
             deps.exec
                 .streams
                 .release_all_for(&format!("strategy:{}", inst.id), "轮换暂停保护");
@@ -705,7 +731,7 @@ pub async fn tick_rotation_strategy(
         }
 
         RotationPhase::Cooldown => {
-            lock_recover(&cache.wait_started_by_candidate).remove(&inst.id);
+            cache.with_slot_mut(&inst.id, |s| s.wait_started_by_candidate.clear());
             // Warm Cooldown: keep active Top-K WS orderbooks subscribed so post-cooldown
             // entry never hits a cold/stale basis window or depth gate.
             persist_and_cache(deps, cache, inst, &state, ts).await;
@@ -753,27 +779,25 @@ pub async fn tick_rotation_strategy(
                         .await;
                     }
                 }
-                let mut spread_rings = lock_recover(&cache.spread_rings);
                 let skey = format!("{}:{}:{}", inst.id, row.symbol, row.direction);
-                spread_rings
-                    .entry(skey)
-                    .or_default()
-                    .push(ts, row.gross_spread_1h_bps);
-            }
-            {
-                let prefix = format!("{}:", inst.id);
-                lock_recover(&cache.spread_rings).retain(|k, r| {
-                    !k.starts_with(&prefix)
-                        || r.last_ts_ms().is_some_and(|t| {
-                            ts.saturating_sub(t) <= super::timing::DEFAULT_FUNDING_SPREAD_WINDOW_MS
-                        })
-                });
-                lock_recover(&cache.rings).retain(|k, r| {
-                    !k.starts_with(&prefix)
-                        || r.last_ts_ms()
-                            .is_some_and(|t| ts.saturating_sub(t) <= r.window_ms())
+                cache.with_slot_mut(&inst.id, |s| {
+                    s.spread_rings
+                        .entry(skey)
+                        .or_default()
+                        .push(ts, row.gross_spread_1h_bps);
                 });
             }
+            cache.with_slot_mut(&inst.id, |s| {
+                s.spread_rings.retain(|_, r| {
+                    r.last_ts_ms().is_some_and(|t| {
+                        ts.saturating_sub(t) <= super::timing::DEFAULT_FUNDING_SPREAD_WINDOW_MS
+                    })
+                });
+                s.rings.retain(|_, r| {
+                    r.last_ts_ms()
+                        .is_some_and(|t| ts.saturating_sub(t) <= r.window_ms())
+                });
+            });
 
             // Subscribe all common symbols in the auto_pool_size-capped signal pool
             // (matching spread/auto_pool.rs) so every candidate has live WS L2 depth.
@@ -787,12 +811,11 @@ pub async fn tick_rotation_strategy(
                 deps.exec.streams.replace_wanted_for(&owner, wanted_keys);
             }
 
-            let timing_candidates = {
-                let mut spread_rings = lock_recover(&cache.spread_rings);
+            let timing_candidates = cache.with_slot_mut(&inst.id, |slot| {
                 select_idle_candidates_for_timing(
                     &report.rows,
                     &state,
-                    &mut spread_rings,
+                    &mut slot.spread_rings,
                     &inst.id,
                     &params,
                     ts,
@@ -806,12 +829,12 @@ pub async fn tick_rotation_strategy(
                         )
                     },
                 )
-            };
+            });
             let timing_candidates = match timing_candidates {
                 Ok(rows) => rows,
                 Err(spike_note) => {
                     state.wait_started_ms = None;
-                    lock_recover(&cache.wait_started_by_candidate).remove(&inst.id);
+                    cache.with_slot_mut(&inst.id, |s| s.wait_started_by_candidate.clear());
                     let note = spike_note.as_deref().unwrap_or("暂无满足门槛的可交易标的");
                     update_stats_note(deps, &inst.id, note, ts);
                     persist_and_cache(deps, cache, inst, &state, ts).await;
@@ -829,7 +852,7 @@ pub async fn tick_rotation_strategy(
                 if state.wait_started_ms.is_some() {
                     state.wait_started_ms = None;
                 }
-                lock_recover(&cache.wait_started_by_candidate).remove(&inst.id);
+                cache.with_slot_mut(&inst.id, |s| s.wait_started_by_candidate.clear());
                 let note = format!(
                     "锁仓暂停：同组{}持仓 {} 中（只读预热）",
                     crate::strategy::arbiter::strategy_kind_label(&lease.owner_kind),
@@ -844,7 +867,7 @@ pub async fn tick_rotation_strategy(
             // must never accumulate wait timers or trigger TimeoutExecute on resume (INV-14).
             if !master_on {
                 state.wait_started_ms = None;
-                lock_recover(&cache.wait_started_by_candidate).remove(&inst.id);
+                cache.with_slot_mut(&inst.id, |s| s.wait_started_by_candidate.clear());
                 update_stats_note(deps, &inst.id, "总闸关闭，暂停开仓计时", ts);
                 persist_and_cache(deps, cache, inst, &state, ts).await;
                 return;
@@ -855,7 +878,7 @@ pub async fn tick_rotation_strategy(
                 if let Err(note) = check_pre_open_live_health(pre_live_a.as_ref(), pre_live_b.as_ref())
                 {
                     state.wait_started_ms = None;
-                    lock_recover(&cache.wait_started_by_candidate).remove(&inst.id);
+                    cache.with_slot_mut(&inst.id, |s| s.wait_started_by_candidate.clear());
                     update_stats_note(deps, &inst.id, &note, ts);
                     persist_and_cache(deps, cache, inst, &state, ts).await;
                     return;
@@ -865,7 +888,7 @@ pub async fn tick_rotation_strategy(
                 if let Err(note) = check_pre_open_margin(avail_a, avail_b, params.margin_per_leg_usd)
                 {
                     state.wait_started_ms = None;
-                    lock_recover(&cache.wait_started_by_candidate).remove(&inst.id);
+                    cache.with_slot_mut(&inst.id, |s| s.wait_started_by_candidate.clear());
                     update_stats_note(deps, &inst.id, &note, ts);
                     persist_and_cache(deps, cache, inst, &state, ts).await;
                     return;
@@ -874,9 +897,8 @@ pub async fn tick_rotation_strategy(
 
             // Maintain per-(symbol, direction) wait timers so #1/#2 rank swaps never reset
             // timeout countdown, while direction flips start fresh and stale entries prune after 60s.
-            let candidate_wait_starts: Vec<i64> = {
-                let mut by_strat = lock_recover(&cache.wait_started_by_candidate);
-                let map = by_strat.entry(inst.id.clone()).or_default();
+            let candidate_wait_starts: Vec<i64> = cache.with_slot_mut(&inst.id, |slot| {
+                let map = &mut slot.wait_started_by_candidate;
                 let mut starts = Vec::with_capacity(timing_candidates.len());
                 for row in &timing_candidates {
                     let key = (row.symbol.clone(), row.direction.clone());
@@ -886,7 +908,7 @@ pub async fn tick_rotation_strategy(
                 }
                 map.retain(|_, (_, last_seen)| ts.saturating_sub(*last_seen) <= 60_000);
                 starts
-            };
+            });
 
             // Evaluate Top-5 high-scoring passing candidates in rank order: open the first
             // candidate whose basis timing triggers Execute or TimeoutExecute.
@@ -919,9 +941,9 @@ pub async fn tick_rotation_strategy(
                         .await;
                     }
                 }
-                let decision = {
-                    let mut rings = lock_recover(&cache.rings);
-                    let ring = rings
+                let decision = cache.with_slot_mut(&inst.id, |slot| {
+                    let ring = slot
+                        .rings
                         .entry(ring_key)
                         .or_insert_with(|| BasisMidlineRing::new(params.basis_window_hours));
                     let dir_long_a = cand.direction == "longAShortB";
@@ -940,7 +962,7 @@ pub async fn tick_rotation_strategy(
                             reason: "缺少实时原始基差，跳过基差择时",
                         }
                     }
-                };
+                });
                 match decision {
                     TimingDecision::Execute { .. } | TimingDecision::TimeoutExecute { .. } => {
                         state.wait_started_ms = Some(wait_since);
@@ -1082,7 +1104,7 @@ pub async fn tick_rotation_strategy(
                 &params,
             );
             state = next_state;
-            lock_recover(&cache.wait_started_by_candidate).remove(&inst.id);
+            cache.with_slot_mut(&inst.id, |s| s.wait_started_by_candidate.clear());
             let _ = strategy::update_active_symbol(
                 &deps.db,
                 &inst.id,
@@ -1446,27 +1468,23 @@ pub async fn tick_rotation_strategy(
                 accrue_hourly_funding(&mut state, ts, notional_usd, legs.mark_px, cur_row);
                 // Reconcile accrued funding against exchange funding ledger after each crossed UTC hour
                 // (waiting 30s post-hour for settlement posting, retrying every 60s until confirmed).
-                let reconcile_bucket = {
-                    let last_ok = lock_recover(&cache.last_funding_reconcile_bucket)
-                        .get(&inst.id)
-                        .copied();
-                    let last_attempt = lock_recover(&cache.last_funding_reconcile_attempt_ms)
-                        .get(&inst.id)
-                        .copied();
+                let reconcile_bucket = cache.with_slot(&inst.id, |slot| {
                     should_attempt_hourly_funding_reconcile(
                         state.opened_at_ms,
                         ts,
-                        last_ok,
-                        last_attempt,
+                        slot.and_then(|s| s.last_funding_reconcile_bucket),
+                        slot.and_then(|s| s.last_funding_reconcile_attempt_ms),
                     )
-                };
+                });
                 if let Some(cur_bucket) = reconcile_bucket {
-                    lock_recover(&cache.last_funding_reconcile_attempt_ms)
-                        .insert(inst.id.clone(), ts);
+                    cache.with_slot_mut(&inst.id, |slot| {
+                        slot.last_funding_reconcile_attempt_ms = Some(ts);
+                    });
                     if reconcile_real_funding_payments(deps, inst, &mut state, &sym_a, &sym_b).await
                     {
-                        lock_recover(&cache.last_funding_reconcile_bucket)
-                            .insert(inst.id.clone(), cur_bucket);
+                        cache.with_slot_mut(&inst.id, |slot| {
+                            slot.last_funding_reconcile_bucket = Some(cur_bucket);
+                        });
                     }
                 }
                 legs.accrued_funding_usd = state.accrued_funding_usd;
@@ -1507,10 +1525,10 @@ pub async fn tick_rotation_strategy(
                         r,
                     )
                 });
-                lock_recover(&cache.last_non_flat_pnl).insert(
-                    inst.id.clone(),
-                    (legs.unrealized_pnl_usd, legs.est_round_trip_cost_usd),
-                );
+                cache.with_slot_mut(&inst.id, |slot| {
+                    slot.last_non_flat_pnl =
+                        Some((legs.unrealized_pnl_usd, legs.est_round_trip_cost_usd));
+                });
                 update_stats_rotation_live(
                     deps,
                     &inst.id,
@@ -1569,9 +1587,8 @@ pub async fn tick_rotation_strategy(
                         if !urgent {
                             let long_a = state.direction == Some(DirectionChoice::LongAShortB);
                             let ring_key = format!("{}:{}", inst.id, base_sym);
-                            let exit_dec = {
-                                let rings = lock_recover(&cache.rings);
-                                rings.get(&ring_key).map(|ring| {
+                            let exit_dec = cache.with_slot(&inst.id, |slot| {
+                                slot.and_then(|s| s.rings.get(&ring_key)).map(|ring| {
                                     ring.evaluate_exit(
                                         ts,
                                         state.wait_started_ms.unwrap_or(ts),
@@ -1580,7 +1597,7 @@ pub async fn tick_rotation_strategy(
                                         params.timing_timeout_min,
                                     )
                                 })
-                            };
+                            });
                             if let Some(TimingDecision::Wait {
                                 edge_bps,
                                 needed_bps,
@@ -1803,10 +1820,10 @@ pub async fn tick_rotation_strategy(
                     let notional_usd = position_notional_usd(legs.qty_a, legs.qty_b, legs.mark_px);
                     if !legs.both_flat(step_a, step_b) {
                         accrue_hourly_funding(&mut state, ts, notional_usd, legs.mark_px, cur_row);
-                        lock_recover(&cache.last_non_flat_pnl).insert(
-                            inst.id.clone(),
-                            (legs.unrealized_pnl_usd, legs.est_round_trip_cost_usd),
-                        );
+                        cache.with_slot_mut(&inst.id, |slot| {
+                            slot.last_non_flat_pnl =
+                                Some((legs.unrealized_pnl_usd, legs.est_round_trip_cost_usd));
+                        });
                     }
                     let current_gross_apr_pct = cur_row.map(|r| {
                         if direction_matches(state.direction, &r.direction) {
@@ -1886,7 +1903,11 @@ pub async fn tick_rotation_strategy(
                             },
                         )
                         .await;
-                    } else if !lock_recover(&cache.rings).contains_key(&ring_key) {
+                    } else if !cache
+                        .with_slot(&inst.id, |slot| {
+                            slot.is_some_and(|s| s.rings.contains_key(&ring_key))
+                        })
+                    {
                         let db = Arc::clone(&deps.db);
                         let pk = pair_key.clone();
                         let lookback_ms =
@@ -1897,17 +1918,17 @@ pub async fn tick_rotation_strategy(
                         })
                         .await
                         .unwrap_or_default();
-                        let mut rings = lock_recover(&cache.rings);
-                        rings.entry(ring_key.clone()).or_insert_with(|| {
-                            let mut r = BasisMidlineRing::new(params.basis_window_hours);
-                            r.hydrate(&hist);
-                            r
+                        cache.with_slot_mut(&inst.id, |slot| {
+                            slot.rings.entry(ring_key.clone()).or_insert_with(|| {
+                                let mut r = BasisMidlineRing::new(params.basis_window_hours);
+                                r.hydrate(&hist);
+                                r
+                            });
                         });
                     }
                     let wait_started = ensure_closing_wait_started(&mut state, ts);
-                    let exit_dec = {
-                        let rings = lock_recover(&cache.rings);
-                        rings.get(&ring_key).map(|ring| {
+                    let exit_dec = cache.with_slot(&inst.id, |slot| {
+                        slot.and_then(|s| s.rings.get(&ring_key)).map(|ring| {
                             ring.evaluate_exit(
                                 ts,
                                 wait_started,
@@ -1916,7 +1937,7 @@ pub async fn tick_rotation_strategy(
                                 params.timing_timeout_min,
                             )
                         })
-                    };
+                    });
                     if let Some(TimingDecision::Wait {
                         edge_bps,
                         needed_bps,
@@ -2435,9 +2456,7 @@ fn accrue_final_funding_on_close_live(
     accrue_final_funding_on_close(state, now, notional_usd, mark_px, cur_row);
 }
 
-fn is_live_snapshot_healthy(snap: Option<&crate::core::types::AccountLive>) -> bool {
-    matches!(snap, Some(s) if s.status == "connected" && !s.degraded && s.ts > 0)
-}
+use crate::strategy::common::is_live_snapshot_healthy;
 
 fn observe_legs_with_health(
     deps: &RunnerDeps,
@@ -2919,7 +2938,7 @@ async fn run_close(
             );
             match decision {
                 CloseHedgedDecision::CompleteClose => {
-                    lock_recover(&cache.last_non_flat_pnl).remove(&inst.id);
+                    cache.with_slot_mut(&inst.id, |s| { s.last_non_flat_pnl = None; });
                     let prev_direction = state.direction;
                     let prev_opened_at = state.opened_at_ms;
                     let close_notional =
@@ -3219,7 +3238,7 @@ async fn run_reconcile(
     if legs.both_flat(step_a, step_b) && state.opened_at_ms.is_none() {
         let now = now_ms();
         cancel_both_legs_open_orders(deps, inst, sym_a, sym_b, true).await;
-        lock_recover(&cache.last_non_flat_pnl).remove(&inst.id);
+        cache.with_slot_mut(&inst.id, |s| { s.last_non_flat_pnl = None; });
         clear_active_symbol_and_invalidate(deps, &inst.id);
         complete_unopened_flat_reconcile(state, params, now, reason);
         deps.exec.bus.log(
@@ -3825,15 +3844,14 @@ async fn persist_state_if_dirty(
     state: &RotationState,
     ts: i64,
 ) -> bool {
-    lock_recover(&cache.states).insert(strategy_id.to_string(), state.clone());
-    let unchanged = {
-        let persisted = lock_recover(&cache.last_persisted);
-        persisted
-            .get(strategy_id)
+    let unchanged = cache.with_slot_mut(strategy_id, |slot| {
+        slot.state = Some(state.clone());
+        slot.last_persisted
+            .as_ref()
             .is_some_and(|(prev_state, prev_dry_run)| {
                 prev_state == state && *prev_dry_run == record_only
             })
-    };
+    });
     if unchanged {
         return false;
     }
@@ -3846,8 +3864,9 @@ async fn persist_state_if_dirty(
     .await;
     match res {
         Ok(Ok(())) => {
-            lock_recover(&cache.last_persisted)
-                .insert(strategy_id.to_string(), (state.clone(), record_only));
+            cache.with_slot_mut(strategy_id, |slot| {
+                slot.last_persisted = Some((state.clone(), record_only));
+            });
             true
         }
         Ok(Err(err)) => {
@@ -3940,8 +3959,12 @@ async fn hydrate_and_record_basis(
     cache: &RotationRuntimeCache,
     ctx: &BasisPersistCtx<'_>,
 ) {
-    let missing = !lock_recover(&cache.rings).contains_key(ctx.ring_key);
-    if missing {
+    let missing = !cache.with_slot(ctx.strategy_id, |slot| {
+        slot.is_some_and(|s| s.rings.contains_key(ctx.ring_key))
+    });
+    let minute_bucket = ctx.ts_ms.div_euclid(60_000);
+    let persist_key = format!("{}:{}", ctx.strategy_id, ctx.pair_key);
+    let should_persist = if missing {
         let db = Arc::clone(&deps.db);
         let pair_key = ctx.pair_key.to_string();
         let lookback_ms = (ctx.window_hours.clamp(0.5, 48.0) * 3_600_000.0) as i64;
@@ -3951,29 +3974,35 @@ async fn hydrate_and_record_basis(
         })
         .await
         .unwrap_or_default();
-        let mut rings = lock_recover(&cache.rings);
-        let ring = rings.entry(ctx.ring_key.to_string()).or_insert_with(|| {
-            let mut r = BasisMidlineRing::new(ctx.window_hours);
-            r.hydrate(&hist);
-            r
-        });
-        ring.push(ctx.ts_ms, ctx.basis_bps);
-    } else {
-        let mut rings = lock_recover(&cache.rings);
-        if let Some(ring) = rings.get_mut(ctx.ring_key) {
+        cache.with_slot_mut(ctx.strategy_id, |slot| {
+            let ring = slot
+                .rings
+                .entry(ctx.ring_key.to_string())
+                .or_insert_with(|| {
+                    let mut r = BasisMidlineRing::new(ctx.window_hours);
+                    r.hydrate(&hist);
+                    r
+                });
             ring.push(ctx.ts_ms, ctx.basis_bps);
-        }
-    }
-    let minute_bucket = ctx.ts_ms.div_euclid(60_000);
-    let persist_key = format!("{}:{}", ctx.strategy_id, ctx.pair_key);
-    let should_persist = {
-        let mut last = lock_recover(&cache.last_basis_persist_min);
-        if last.get(&persist_key).copied() != Some(minute_bucket) {
-            last.insert(persist_key, minute_bucket);
-            true
-        } else {
-            false
-        }
+            if slot.last_basis_persist_min.get(&persist_key).copied() != Some(minute_bucket) {
+                slot.last_basis_persist_min.insert(persist_key, minute_bucket);
+                true
+            } else {
+                false
+            }
+        })
+    } else {
+        cache.with_slot_mut(ctx.strategy_id, |slot| {
+            if let Some(ring) = slot.rings.get_mut(ctx.ring_key) {
+                ring.push(ctx.ts_ms, ctx.basis_bps);
+            }
+            if slot.last_basis_persist_min.get(&persist_key).copied() != Some(minute_bucket) {
+                slot.last_basis_persist_min.insert(persist_key, minute_bucket);
+                true
+            } else {
+                false
+            }
+        })
     };
     if should_persist && ctx.basis_bps.is_finite() {
         let db = Arc::clone(&deps.db);

@@ -613,41 +613,11 @@ async fn reconcile_order_inner_with_unknown_oid(
                 let latest = if merged.filled_quantity > 0.0 && merged.average_fill_price.is_none() {
                     const MAX_VWAP_BACKFILL_ATTEMPTS: u32 = 3;
                     const MAX_VWAP_BACKFILL_KEYS: usize = 1024;
-                    static VWAP_BACKFILL_ATTEMPTS: std::sync::OnceLock<
-                        std::sync::Mutex<std::collections::HashMap<String, u32>>,
-                    > = std::sync::OnceLock::new();
-                    let attempts_map =
-                        VWAP_BACKFILL_ATTEMPTS.get_or_init(|| std::sync::Mutex::new(Default::default()));
-                    let present = {
-                        let need_prune = crate::core::util::lock_recover(attempts_map).len()
-                            >= MAX_VWAP_BACKFILL_KEYS;
-                        need_prune.then(|| orders.present_cloids())
-                    };
-                    let should_try = {
-                        let mut m = crate::core::util::lock_recover(attempts_map);
-                        if m.len() >= MAX_VWAP_BACKFILL_KEYS {
-                            if let Some(ref present_set) = present {
-                                m.retain(|k, _| present_set.contains(k));
-                            }
-                        }
-                        if m.len() >= MAX_VWAP_BACKFILL_KEYS {
-                            if let Some(evict_key) = m
-                                .iter()
-                                .find(|(_, count)| **count < MAX_VWAP_BACKFILL_ATTEMPTS)
-                                .map(|(k, _)| k.clone())
-                                .or_else(|| m.keys().next().cloned())
-                            {
-                                m.remove(&evict_key);
-                            }
-                        }
-                        let count = m.entry(info.client_order_id.clone()).or_insert(0);
-                        if *count < MAX_VWAP_BACKFILL_ATTEMPTS {
-                            *count += 1;
-                            true
-                        } else {
-                            false
-                        }
-                    };
+                    let should_try = orders.try_claim_vwap_backfill(
+                        &info.client_order_id,
+                        MAX_VWAP_BACKFILL_ATTEMPTS,
+                        MAX_VWAP_BACKFILL_KEYS,
+                    );
                     if should_try {
                         let synthetic_cloid =
                             format!("{}:oid:{}", info.account_id, info.order_id);
@@ -667,8 +637,7 @@ async fn reconcile_order_inner_with_unknown_oid(
                                     .and_then(|o| o.average_fill_price)
                                     .is_some()
                                 {
-                                    crate::core::util::lock_recover(attempts_map)
-                                        .remove(&info.client_order_id);
+                                    orders.clear_vwap_backfill_attempt(&info.client_order_id);
                                 }
                                 refreshed.unwrap_or_else(|| merged.clone())
                             } else {

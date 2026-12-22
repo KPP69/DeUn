@@ -626,10 +626,7 @@ pub(crate) fn claimed_account_symbols(
             }
         }
         if s.kind == "rotation" {
-            let rot = {
-                let states = crate::core::util::lock_recover(&deps.rotation_cache.states);
-                states.get(&s.id).cloned()
-            }
+            let rot = deps.rotation_cache.get_state(&s.id)
             .unwrap_or_else(|| super::rotation::store::load_rotation_state(&deps.db, &s.id));
             if let Some(sym) = rot.active_symbol.as_deref().filter(|x| !x.trim().is_empty()) {
                 insert_pair(&s.leg_a.account_id, sym);

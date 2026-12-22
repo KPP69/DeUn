@@ -1713,7 +1713,7 @@ mod lock_concurrency_tests {
         };
         crate::strategy::rotation::store::save_rotation_state(&db, &id, &holding, false, now)
             .expect("seed holding state");
-        crate::core::util::lock_recover(&cache.states).insert(id.clone(), holding);
+        cache.set_state(&id, holding);
 
         let edit_input = crate::strategy::rotation::SaveRotationStrategyInput {
             id: Some(id.clone()),
@@ -1754,7 +1754,7 @@ mod lock_concurrency_tests {
             crate::strategy::rotation::store::load_rotation_state(&db, &id).phase,
             crate::strategy::rotation::state_machine::RotationPhase::Holding
         );
-        assert!(crate::core::util::lock_recover(&cache.states).contains_key(&id));
+        assert!(cache.has_state(&id));
         let unchanged = crate::strategy::load_strategies(&db)
             .expect("load strategies")
             .into_iter()
@@ -1787,7 +1787,7 @@ mod lock_concurrency_tests {
             crate::strategy::rotation::store::load_rotation_state(&db, &id).phase,
             crate::strategy::rotation::state_machine::RotationPhase::Idle
         );
-        assert!(!crate::core::util::lock_recover(&cache.states).contains_key(&id));
+        assert!(!cache.has_state(&id));
 
         releaser.await.expect("releaser task");
         assert!(remove_strategy_round_lock(&id));
