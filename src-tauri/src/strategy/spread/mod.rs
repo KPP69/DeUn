@@ -41,13 +41,17 @@ pub async fn run_tick(
     acquire_lease: bool,
     master_on: bool,
 ) {
+    // Plane 1: 24x7 read-only ring hydration runs regardless of sibling lease state.
+    auto_pool::prewarm_auto_rings_async(deps, base).await;
+
     // Hard multi-strategy entry gate: when a sibling strategy in the same AB pair
     // holds the exclusive position lease, this strategy MUST stay strictly read-only
-    // (no prewarm_leverage, no orphan rescue, no auto recovery hijack, no orders).
-    if let PairAccess::BlockedBySibling(lease) = deps.pair_leases.check_access(
+    // (no leverage writes, no orphan rescue, no auto recovery hijack, no orders).
+    if let PairAccess::BlockedBySibling(lease) = deps.pair_leases.check_access_at(
         &base.leg_a.account_id,
         &base.leg_b.account_id,
         &base.id,
+        now,
     ) {
         auto_pool::sample_readonly_while_blocked(deps, base, now);
         let note = format!(
@@ -60,7 +64,6 @@ pub async fn run_tick(
         return;
     }
 
-    auto_pool::prewarm_auto_rings_async(deps, base).await;
     let Some(resolved) = auto_pool::resolve_auto(deps, base, now) else {
         return;
     };
@@ -78,9 +81,6 @@ pub async fn run_tick(
     } else {
         None
     };
-    if acquire_lease && master_on && !effective.params.close_only && !effective.record_only {
-        runtime::prewarm_leverage(deps, &effective, now);
-    }
     if rescue::check_holding_orphan(
         deps,
         &effective,

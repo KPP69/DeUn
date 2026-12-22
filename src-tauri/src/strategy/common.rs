@@ -112,6 +112,6 @@ pub fn try_release_lease_if_confirmed_flat(deps: &RunnerDeps, inst: &StrategyIns
         has_inflight_order: has_inflight,
         has_unresolved_for_origin: has_unresolved,
     }) {
-        deps.pair_leases.release_if_confirmed_flat(proof);
+        deps.pair_leases.release_to_settling_if_confirmed_flat(proof, crate::core::util::now_ms());
     }
 }

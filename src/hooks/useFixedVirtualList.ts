@@ -12,12 +12,24 @@ export function useFixedVirtualList(
   rowHeight: number,
   opts?: { threshold?: number; overscan?: number },
 ) {
-  const threshold = opts?.threshold ?? 40;
+  const threshold = opts?.threshold ?? 120;
   const overscan = opts?.overscan ?? 10;
   const active = count > threshold;
   const containerRef = useRef<HTMLDivElement | null>(null);
+  const rafRef = useRef<number | null>(null);
+  const pendingScrollTopRef = useRef(0);
   const [scrollTop, setScrollTop] = useState(0);
   const [viewportHeight, setViewportHeight] = useState(FALLBACK_VIEWPORT_HEIGHT);
+
+  useEffect(
+    () => () => {
+      if (rafRef.current !== null) {
+        cancelAnimationFrame(rafRef.current);
+        rafRef.current = null;
+      }
+    },
+    [],
+  );
 
   useEffect(() => {
     if (!active) return;
@@ -34,7 +46,12 @@ export function useFixedVirtualList(
   }, [active]);
 
   const onScroll = useCallback((e: React.UIEvent<HTMLDivElement>) => {
-    setScrollTop(e.currentTarget.scrollTop);
+    pendingScrollTopRef.current = e.currentTarget.scrollTop;
+    if (rafRef.current !== null) return;
+    rafRef.current = requestAnimationFrame(() => {
+      rafRef.current = null;
+      setScrollTop(pendingScrollTopRef.current);
+    });
   }, []);
 
   const scrollToIndex = useCallback(
@@ -43,6 +60,7 @@ export function useFixedVirtualList(
       if (!el || !active || index < 0) return;
       const targetTop = Math.max(0, index * rowHeight - Math.floor(viewportHeight / 3));
       el.scrollTop = targetTop;
+      pendingScrollTopRef.current = targetTop;
       setScrollTop(targetTop);
     },
     [active, rowHeight, viewportHeight],

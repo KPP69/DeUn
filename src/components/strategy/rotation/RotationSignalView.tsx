@@ -24,7 +24,7 @@ type RotationSignalViewProps = {
 };
 
 const ROTATION_COLUMNS: readonly SignalColumnSpec[] = [
-  { label: "排名", className: "py-2 pl-3 pr-2 font-medium w-[58px]" },
+  { label: "排名", className: "py-2 pl-3 pr-2 font-medium w-[68px]" },
   { label: "标的", className: "py-2 px-2 font-medium w-[100px]" },
   { label: "方向", className: "py-2 px-2 font-medium w-[84px]" },
   { label: "净年化", className: "py-2 px-2 font-medium w-[92px]" },
@@ -72,8 +72,11 @@ const makerWayLabel = (raw: string) =>
 export function buildRotationVerdict(row: RotationSignalRow, unfeasible: boolean): string {
   const spreadStr = fmtRate1h(row.grossSpread1hBps);
   const costStr = fmtFixed(row.effectiveCostBps, 1, " bps");
+  if (row.isActiveHolding) {
+    return `持仓中：当前实盘持仓 ${fmtQty(row.activeHoldingQty)} ${row.symbol}（约 $${fmtFixed(row.activeHoldingNotionalUsd, 0)}，实际杠杆 ${fmtFixed(row.activeEffectiveLeverage, 1, "x")}），按指数衰减模型持续评估平仓与换仓时机`;
+  }
   if (row.tradable) {
-    return `可开仓：每小时净赚 ${spreadStr} bps 费率差，预计 ${fmtFixed(row.breakevenHours, 1, " 小时")}覆盖 ${costStr} 开平成本，建议持仓 ${fmtFixed(row.optimalHoldHours, 1, " 小时")}`;
+    return `可开仓：每小时净赚 ${spreadStr} bps 费率差，按指数衰减估算约 ${fmtFixed(row.breakevenHours, 1, " 小时")}覆盖 ${costStr} 开平成本，建议持仓 ${fmtFixed(row.optimalHoldHours, 1, " 小时")}`;
   }
   if (row.hasFreshBook === false) return `无法开仓：${row.blockReasons.join("；") || "盘口缺失或过期，无法评估深度成本"}`;
   if (row.grossAprPct != null && Number.isFinite(row.grossAprPct) && row.grossAprPct <= 0) {
@@ -85,12 +88,13 @@ export function buildRotationVerdict(row: RotationSignalRow, unfeasible: boolean
       ev != null && Number.isFinite(ev) && ev < -1e-6
         ? `预计亏损 ${ev > -0.005 ? "<$0.01" : fmtUsd(Math.abs(ev))}`
         : `预计净赚 ${fmtSignedUsdEv(ev)}`;
-    return `无法开仓：每小时净费率差 ${spreadStr} bps，覆盖不了 ${costStr} 开平总成本，${evDesc}${row.blockReasons.length > 0 ? `（${row.blockReasons.join("；")}）` : ""}`;
+    return `无法开仓：每小时净费率差 ${spreadStr} bps，按指数衰减估算覆盖不了 ${costStr} 开平总成本，${evDesc}${row.blockReasons.length > 0 ? `（${row.blockReasons.join("；")}）` : ""}`;
   }
   return `无法开仓：${row.blockReasons.join("；") || "未通过风控门槛"}`;
 }
 
 function StatusBadge({ row }: { row: RotationSignalRow }) {
+  if (row.isActiveHolding) return <Badge tone="up">持仓中</Badge>;
   if (row.tradable) return <Badge tone="up">可开仓</Badge>;
   return <span title={row.blockReasons.join("；")}><Badge tone="warn">{shortBlockLabel(row)}</Badge></span>;
 }
@@ -100,8 +104,8 @@ const ROT_TILE_CLS = "rounded-ds-md border border-ds-line bg-ds-panel px-3.5 py-
 export default function RotationSignalView({ legs, report, focusSymbol, embedded = false }: RotationSignalViewProps) {
   const [expandedSymbol, setExpandedSymbol] = useState<string | null>(focusSymbol ?? null);
   const bestRow = report.bestSymbol ? (report.rows.find((r) => r.symbol === report.bestSymbol) ?? null) : null;
-  const virtual = useFixedVirtualList(report.rows.length, 40, { threshold: 40, overscan: 12 });
-  const rowRefs = useFocusSymbolScroll(report.rows, focusSymbol, virtual.scrollToIndex, setExpandedSymbol);
+  const virtual = useFixedVirtualList(report.rows.length, 40, { threshold: 120, overscan: 12 });
+  const rowRefs = useFocusSymbolScroll(report.rows, focusSymbol, virtual.scrollToIndex, setExpandedSymbol, undefined, virtual.containerRef);
   const tradableRanks = useMemo(() => {
     let rank = 0;
     return report.rows.map((r) => (r.tradable ? ++rank : 0));
@@ -146,6 +150,8 @@ export default function RotationSignalView({ legs, report, focusSymbol, embedded
         containerRef={virtual.containerRef}
         onScroll={virtual.onScroll}
         columns={ROTATION_COLUMNS}
+        tableClassName="w-full min-w-[960px] text-left border-collapse text-xs"
+        theadClassName="sticky top-0 z-ds-sticky bg-ds-panel-2"
         headerRowClassName="text-[11px] text-ds-text-3 bg-ds-bg-2/55 border-b border-ds-line"
       >
         <tbody>
@@ -169,9 +175,11 @@ export default function RotationSignalView({ legs, report, focusSymbol, embedded
                       aria-expanded={expanded}
                       onClick={() => setExpandedSymbol(expanded ? null : row.symbol)}
                       onKeyDown={(e) => expandRowKeyDown(e, () => setExpandedSymbol(expanded ? null : row.symbol))}
-                      className={`border-b border-ds-line/55 hover:bg-ds-hover/50 cursor-pointer transition-colors ds-focus-ring ${expanded ? "bg-ds-hover/40" : ""} ${!row.tradable ? "opacity-85" : ""}`}
+                      className={`border-b border-ds-line/55 hover:bg-ds-hover/50 cursor-pointer transition-colors ds-focus-ring ${expanded ? "bg-ds-hover/40" : ""} ${!row.tradable && !row.isActiveHolding ? "opacity-85" : ""}`}
                     >
-                      <td className={`py-2.5 pl-3 pr-2 num whitespace-nowrap ${row.tradable ? "font-semibold text-ds-text-1" : "text-ds-text-3"}`}>{rankNum > 0 ? `#${rankNum}` : "—"}</td>
+                      <td className={`py-2.5 pl-3 pr-2 num whitespace-nowrap ${row.tradable || row.isActiveHolding ? "font-semibold text-ds-text-1" : "text-ds-text-3"}`}>
+                        {row.isActiveHolding ? <Badge tone="up">持仓</Badge> : rankNum > 0 ? `#${rankNum}` : "—"}
+                      </td>
                       <td className="py-2.5 px-2 font-semibold text-ds-text-1 whitespace-nowrap">
                         <ExpandableChevronCell expanded={expanded} label={row.symbol} textClassName="num" />
                       </td>
@@ -188,7 +196,7 @@ export default function RotationSignalView({ legs, report, focusSymbol, embedded
                       <tr className="bg-ds-bg-2/75 border-b border-ds-line">
                         <td colSpan={10} className="px-4 py-3">
                           <div className="space-y-2.5">
-                            <VerdictBanner tone={row.tradable ? "up" : "warn"} className="leading-relaxed">
+                            <VerdictBanner tone={row.isActiveHolding || row.tradable ? "up" : "warn"} className="leading-relaxed">
                               {buildRotationVerdict(row, unfeasible)}
                             </VerdictBanner>
                             <div className="grid grid-cols-1 md:grid-cols-3 gap-3 text-xs">
@@ -200,7 +208,17 @@ export default function RotationSignalView({ legs, report, focusSymbol, embedded
                               </KvCard>
                               <KvCard title="仓位与防爆" sub="安不安全">
                                 <KvRow label="当前标记价" value={fmtPx(row.markPx)} />
-                                <KvRow label="单腿仓位" value={`${row.targetNotionalUsd != null && Number.isFinite(row.targetNotionalUsd) ? `$${fmtFixed(row.targetNotionalUsd, 0)}` : "—"}（${fmtQty(row.targetQty)} ${row.symbol} · ${fmtFixed(row.safeLeverage, 0, "x")}）`} />
+                                {row.isActiveHolding && (
+                                  <KvRow
+                                    label="当前实盘持仓"
+                                    value={`${row.activeHoldingNotionalUsd != null && Number.isFinite(row.activeHoldingNotionalUsd) ? `$${fmtFixed(row.activeHoldingNotionalUsd, 0)}` : "—"}（${fmtQty(row.activeHoldingQty)} ${row.symbol} · ${fmtFixed(row.activeEffectiveLeverage, 1, "x")}）`}
+                                    tone="up"
+                                  />
+                                )}
+                                <KvRow
+                                  label={row.isActiveHolding ? "新开目标仓位（L2）" : "单腿仓位"}
+                                  value={`${row.targetNotionalUsd != null && Number.isFinite(row.targetNotionalUsd) ? `$${fmtFixed(row.targetNotionalUsd, 0)}` : "—"}（${fmtQty(row.targetQty)} ${row.symbol} · ${fmtFixed(row.safeLeverage, 0, "x")}）`}
+                                />
                                 <KvRow label="安全波动区间" value={`${fmtPx(row.lowerLiqPx)} ~ ${fmtPx(row.upperLiqPx)}（宽 ${fmtFixed(row.corridorPct, 2, "%")}）`} />
                                 <KvRow label="触发保护平仓" value={row.closeCorridorPct != null && Number.isFinite(row.closeCorridorPct) ? `涨跌超 ±${fmtFixed(row.closeCorridorPct, 2, "%")} 自动平仓` : "—"} />
                               </KvCard>

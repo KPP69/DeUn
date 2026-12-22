@@ -521,12 +521,14 @@ fn sync_auto_spread_pool_and_sample(
 }
 
 /// Offload cold-start SQLite ring hydration off Tokio worker threads before
-/// entering synchronous `resolve_auto`. Hot path is 100% RAM-only.
+/// entering synchronous `resolve_auto`. Runs 24x7 via Plane 1 `PairDataPlane`
+/// regardless of sibling lease state. Hot path is 100% RAM-only.
 pub(crate) async fn prewarm_auto_rings_async(deps: &RunnerDeps, inst: &StrategyInstance) {
     if inst.mode != "auto" || inst.active_symbol.is_some() {
         return;
     }
-    if cached_auto_pool_hit(deps, inst, &None, crate::core::util::now_ms()).is_some() {
+    let now = crate::core::util::now_ms();
+    if cached_auto_pool_hit(deps, inst, &None, now).is_some() {
         return;
     }
     let ranked = deps.exec.catalog.rank_common_symbols_with_max_diff(
@@ -547,37 +549,158 @@ pub(crate) async fn prewarm_auto_rings_async(deps: &RunnerDeps, inst: &StrategyI
             )
         })
         .collect();
-    let missing = premium::unhydrated_pair_keys(&deps.db, &pair_keys, 24);
-    if missing.is_empty() {
-        return;
-    }
-    let db = deps.db.clone();
-    let _ = tokio::task::spawn_blocking(move || {
-        premium::hydrate_rings_batch(&db, &missing, 24);
-    })
-    .await;
+    let pkey = runtime::data_plane::PairDataPlane::pair_key(
+        &inst.leg_a.account_id,
+        &inst.leg_b.account_id,
+    );
+    deps.data_plane
+        .hydrate_pair_rings_async(deps.db.clone(), &pkey, pair_keys, 24, now)
+        .await;
 }
 
 /// Strictly read-only 1m premium sampling executed when a sibling strategy in
-/// the same AB pair holds the position lease. Never ranks the full catalog,
-/// never claims symbols, and never performs any exchange write.
+/// the same AB pair holds the position lease.
+///
+/// Works for BOTH pinned manual legs AND flat auto mode (where `leg_a.symbol`
+/// and `leg_b.symbol` are empty) by reading the active auto-pool cache (15s TTL).
+/// Never claims symbols, never places orders, and never performs leverage writes.
 pub(super) fn sample_readonly_while_blocked(
     deps: &RunnerDeps,
     inst: &StrategyInstance,
     now: i64,
 ) {
-    if inst.leg_a.symbol.is_empty() || inst.leg_b.symbol.is_empty() {
+    let sample_key = format!(
+        "ro:{}:{}",
+        std::sync::Arc::as_ptr(&deps.db) as usize,
+        inst.id
+    );
+    if !deps.data_plane.peek_needs_sample(&sample_key, now) {
         return;
     }
-    if let (Some(ba), Some(bb)) = (
-        find_book(&deps.exec, &inst.leg_a),
-        find_book(&deps.exec, &inst.leg_b),
-    ) {
-        if guard::book_is_fresh(&deps.exec, &inst.leg_a, &ba, now)
-            && guard::book_is_fresh(&deps.exec, &inst.leg_b, &bb, now)
-        {
-            let pk = premium::pair_key(&inst.leg_a, &inst.leg_b);
-            premium::sample_nonblocking(&deps.recorder, &deps.db, &pk, &ba, &bb, now);
+
+    let cached_pool_pairs: Vec<(String, String)> = if inst.mode == "auto" {
+        if let Some(hit) = cached_auto_pool_hit(deps, inst, &None, now) {
+            hit.into_iter().map(|c| (c.symbol_a, c.symbol_b)).collect()
+        } else {
+            // Cold/expired cache: refresh the read-only pool snapshot (15s TTL)
+            // without claiming symbols, placing orders, or touching leverage.
+            let ranked = deps.exec.catalog.rank_common_symbols_with_max_diff(
+                &inst.leg_a.exchange_id,
+                &inst.leg_b.exchange_id,
+                &inst.kind,
+                inst.params.effective_max_price_diff_bps(),
+            );
+            if ranked.is_empty() {
+                Vec::new()
+            } else {
+                let ranked_by_base: HashMap<&str, _> = ranked
+                    .iter()
+                    .map(|c| (c.base_symbol.as_str(), c))
+                    .collect();
+                let ranked_bases: Vec<String> =
+                    ranked.iter().map(|c| c.base_symbol.clone()).collect();
+                let pool_bases = {
+                    let mut pools = deps.auto_pools.lock().unwrap_or_else(|e| e.into_inner());
+                    let pool = pools.entry(inst.id.clone()).or_default();
+                    crate::strategy::pool::update_auto_recording_pool_simple(
+                        pool,
+                        &ranked_bases,
+                        inst.params.effective_auto_pool_size(),
+                    );
+                    pool.clone()
+                };
+                let fresh: Vec<crate::market::catalog::CommonSymbolRank> = pool_bases
+                    .iter()
+                    .filter_map(|b| ranked_by_base.get(b.as_str()).map(|c| (*c).clone()))
+                    .collect();
+                let owner = format!("strategy:{}", inst.id);
+                let mut wanted_keys = Vec::with_capacity(fresh.len() * 2);
+                for cand in &fresh {
+                    wanted_keys.push((inst.leg_a.exchange_id.clone(), cand.symbol_a.clone()));
+                    wanted_keys.push((inst.leg_b.exchange_id.clone(), cand.symbol_b.clone()));
+                }
+                if !inst.leg_a.symbol.is_empty() && !inst.leg_b.symbol.is_empty() {
+                    wanted_keys.push((inst.leg_a.exchange_id.clone(), inst.leg_a.symbol.clone()));
+                    wanted_keys.push((inst.leg_b.exchange_id.clone(), inst.leg_b.symbol.clone()));
+                }
+                if !wanted_keys.is_empty() {
+                    deps.exec.streams.replace_wanted_for(&owner, wanted_keys);
+                }
+                let pairs: Vec<(String, String)> = fresh
+                    .iter()
+                    .map(|c| (c.symbol_a.clone(), c.symbol_b.clone()))
+                    .collect();
+                let mut cache = deps
+                    .auto_pool_cache
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                cache.insert(
+                    inst.id.clone(),
+                    AutoPoolCacheEntry {
+                        ts_ms: now,
+                        exchange_a: inst.leg_a.exchange_id.clone(),
+                        exchange_b: inst.leg_b.exchange_id.clone(),
+                        extra_pair: None,
+                        auto_pool_size: inst.params.effective_auto_pool_size(),
+                        max_price_diff_bps_bits: inst
+                            .params
+                            .effective_max_price_diff_bps()
+                            .to_bits(),
+                        top5: fresh,
+                    },
+                );
+                pairs
+            }
+        }
+    } else {
+        Vec::new()
+    };
+
+    let pairs_to_sample =
+        runtime::data_plane::PairDataPlane::resolve_readonly_pairs(inst, &cached_pool_pairs);
+    if pairs_to_sample.is_empty() {
+        return;
+    }
+
+    let mut finished_batch = Vec::new();
+    let mut sampled_any = false;
+    {
+        let mut rec = crate::core::util::lock_recover(&deps.recorder);
+        for (sym_a, sym_b) in &pairs_to_sample {
+            let la = LegRef {
+                account_id: inst.leg_a.account_id.clone(),
+                exchange_id: inst.leg_a.exchange_id.clone(),
+                symbol: sym_a.clone(),
+            };
+            let lb = LegRef {
+                account_id: inst.leg_b.account_id.clone(),
+                exchange_id: inst.leg_b.exchange_id.clone(),
+                symbol: sym_b.clone(),
+            };
+            if let (Some(ba), Some(bb)) = (find_book(&deps.exec, &la), find_book(&deps.exec, &lb)) {
+                if guard::book_is_fresh(&deps.exec, &la, &ba, now)
+                    && guard::book_is_fresh(&deps.exec, &lb, &bb, now)
+                {
+                    sampled_any = true;
+                    let pk = premium::pair_key(&la, &lb);
+                    if let Some(done) = rec.sample_collect_finished(&pk, &ba, &bb, now) {
+                        finished_batch.push(done);
+                    }
+                }
+            }
+        }
+    }
+    if sampled_any {
+        let _ = deps.data_plane.should_sample_sec(&sample_key, now);
+    }
+    if !finished_batch.is_empty() {
+        let db = deps.db.clone();
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn_blocking(move || {
+                let _ = premium::insert_minutes_batch(&db, &finished_batch);
+            });
+        } else {
+            let _ = premium::insert_minutes_batch(&db, &finished_batch);
         }
     }
 }
@@ -802,7 +925,7 @@ pub(crate) fn resolve_auto(
                     has_unresolved_for_origin: has_unresolved,
                 },
             ) {
-                deps.pair_leases.release_if_confirmed_flat(proof);
+                deps.pair_leases.release_to_settling_if_confirmed_flat(proof, crate::core::util::now_ms());
             }
             let mut out = inst.clone();
             ensure_auto_leverage(deps, &mut out);
@@ -966,7 +1089,7 @@ pub(crate) fn resolve_auto(
             return None;
         };
         crate::strategy::runtime::clear_dust_state(deps, &inst.id);
-        deps.pair_leases.release_if_confirmed_flat(proof);
+        deps.pair_leases.release_to_settling_if_confirmed_flat(proof, crate::core::util::now_ms());
         crate::strategy::round_tracker::close_open_round_if_external_flat(
             deps,
             inst,

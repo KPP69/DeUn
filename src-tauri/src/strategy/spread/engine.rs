@@ -272,7 +272,7 @@ fn try_release_confirmed_flat(
                 || deps.exec.orders.has_any_unresolved_for_origin(&origin),
         },
     ) {
-        deps.pair_leases.release_if_confirmed_flat(proof);
+        deps.pair_leases.release_to_settling_if_confirmed_flat(proof, now);
     }
 }
 
@@ -384,7 +384,7 @@ pub(crate) async fn execute(
     precomputed_intents: Option<Vec<signal::PlaceIntent>>,
 ) {
     if matches!(
-        deps.pair_leases.check_access(&inst.leg_a.account_id, &inst.leg_b.account_id, &inst.id),
+        deps.pair_leases.check_access_at(&inst.leg_a.account_id, &inst.leg_b.account_id, &inst.id, now),
         crate::strategy::arbiter::PairAccess::BlockedBySibling(_)
     ) {
         return;
@@ -567,7 +567,7 @@ pub(crate) async fn execute(
             .as_deref()
             .filter(|s| !s.is_empty())
             .unwrap_or(&inst.leg_a.symbol);
-        let lg = match deps.pair_leases.try_acquire_pending(
+        let lg = match deps.pair_leases.try_acquire_pending_at(
             crate::strategy::arbiter::LeaseAcquireRequest {
                 acc_a: &inst.leg_a.account_id,
                 acc_b: &inst.leg_b.account_id,
@@ -577,6 +577,7 @@ pub(crate) async fn execute(
                 master_enabled: master_on,
                 record_only: inst.record_only,
             },
+            now,
         ) {
             Ok(g) => g,
             Err(reason) => return skip(deps, inst, &reason),

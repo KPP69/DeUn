@@ -16,7 +16,7 @@ export function Skeleton({ className = "h-4 w-full" }: SkeletonProps) {
 export type TableSkeletonProps = {
   rows?: number;
   cols?: number;
-  colWidths?: (number | string)[];
+  colWidths?: (number | string | undefined)[];
 };
 
 /** Table-shaped skeleton loader for initial page/table data loading (CLS < 0.1). */
@@ -31,7 +31,7 @@ export function TableSkeleton({ rows = 5, cols = 6, colWidths }: TableSkeletonPr
         {colWidths && (
           <colgroup>
             {colWidths.map((w, i) => (
-              <col key={i} style={{ width: w }} />
+              <col key={i} style={w != null ? { width: w } : undefined} />
             ))}
           </colgroup>
         )}

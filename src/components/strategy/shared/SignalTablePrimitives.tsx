@@ -122,7 +122,7 @@ export function SignalTableShell({
 }) {
   return (
     <div className={wrapperClassName}>
-      <div ref={containerRef} onScroll={onScroll} className={scrollClassName}>
+      <div ref={containerRef} onScroll={onScroll} className={`${scrollClassName} [overflow-anchor:none]`}>
         <table className={tableClassName}>
           {useColGroup && (
             <colgroup>
@@ -151,6 +151,7 @@ export function useFocusSymbolScroll<T extends { symbol: string }>(
   scrollToIndex: (idx: number) => void,
   setExpandedSymbol: (sym: string) => void,
   predicate?: (row: T) => boolean,
+  containerRef?: React.RefObject<HTMLDivElement | null>,
 ): MutableRefObject<Map<string, HTMLTableRowElement>> {
   const appliedFocusRef = useRef<string | null>(null);
   const rowRefs = useRef<Map<string, HTMLTableRowElement>>(new Map());
@@ -169,9 +170,18 @@ export function useFocusSymbolScroll<T extends { symbol: string }>(
     setExpandedSymbol(match.symbol);
     scrollToIndex(idx);
     requestAnimationFrame(() => {
-      rowRefs.current.get(match.symbol)?.scrollIntoView?.({ block: "center" });
+      const container = containerRef?.current;
+      const row = rowRefs.current.get(match.symbol);
+      if (!container || !row) return;
+      const containerRect = container.getBoundingClientRect();
+      const rowRect = row.getBoundingClientRect();
+      const targetTop =
+        container.scrollTop +
+        (rowRect.top - containerRect.top) -
+        Math.max(0, (container.clientHeight - rowRect.height) / 2);
+      container.scrollTop = Math.max(0, targetTop);
     });
-  }, [focusSymbol, rows, scrollToIndex, setExpandedSymbol, predicate]);
+  }, [focusSymbol, rows, scrollToIndex, setExpandedSymbol, predicate, containerRef]);
 
   return rowRefs;
 }

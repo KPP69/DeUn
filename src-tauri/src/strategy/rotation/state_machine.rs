@@ -296,6 +296,17 @@ impl RotationState {
     }
 }
 
+/// Source of close PnL valuation used to gate voluntary profit/breakeven exits.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum ClosePnlSource {
+    /// Computed from live L2 orderbook VWAP (long -> bids, short -> asks) minus taker exit fees.
+    ExecutableL2,
+    /// Fallback using exchange mark-price unrealized PnL (cannot trigger voluntary exits).
+    #[default]
+    MarkPriceFallback,
+}
+
 /// Live position summary observed from both legs.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ObservedLegs {
@@ -315,8 +326,8 @@ pub struct ObservedLegs {
     /// settled funding rather than linear accrued preview so phantom funding cannot trigger exits.
     pub settled_funding_usd: Option<f64>,
     /// Optional Ω fee-elastic early profit-taking threshold in bps (`G_target(C_rt)`).
-    /// When `Some`, triggers non-urgent `omega_elastic_tp` once `held_sec >= 120` and
-    /// `(unrealized_pnl_usd + accrued_funding_usd) / notional * 10_000 >= elastic_tp_bps`.
+    /// When `Some`, triggers urgent immediate `omega_elastic_tp` once `held_sec >= 120` and
+    /// executable L2 close valuation is available and meets threshold.
     pub elastic_tp_bps: Option<f64>,
     /// Next funding settlement timestamp (epoch ms) of the paying leg, if known.
     pub pay_next_funding_ms: Option<i64>,
@@ -326,6 +337,14 @@ pub struct ObservedLegs {
     pub auto_hold_min: Option<f64>,
     /// Auto-derived maximum hold duration (minutes); defaults to 120m when `None`.
     pub auto_hold_max: Option<f64>,
+    /// True when close PnL is backed by fresh executable L2 orderbook depth (VWAP bids/asks).
+    /// All voluntary profit/breakeven exits MUST fail-closed when `false`.
+    pub has_executable_close_pnl: bool,
+    /// Provenance of close PnL valuation (`ExecutableL2` vs `MarkPriceFallback`).
+    pub close_pnl_source: ClosePnlSource,
+    /// Executable net close PnL (USD) excluding funding:
+    /// sum of per-leg `(close_vwap - entry_px) * signed_qty` minus taker exit fees and `entry_fee_usd`.
+    pub executable_close_pnl_usd: Option<f64>,
 }
 
 impl ObservedLegs {
@@ -353,6 +372,7 @@ impl ObservedLegs {
 
 /// Events fed into the pure rotation state machine.
 #[derive(Clone, Debug)]
+#[allow(clippy::large_enum_variant)]
 pub enum RotationEvent {
     /// A best candidate symbol was selected while `Idle`.
     CandidateSelected {
@@ -385,6 +405,9 @@ pub enum RotationEvent {
         next_funding_time_ms: Option<i64>,
         switch_migration_justified: bool,
     },
+    /// Abort a non-urgent voluntary close and return to `Holding` when executable L2
+    /// close valuation no longer satisfies voluntary exit criteria.
+    RevertClosingToHolding { now_ms: i64, reason: String },
     /// Close execution finished and both legs are flat.
     CloseCompleted { now_ms: i64, reason: String },
     /// Single-leg imbalance or orphan detected in any active phase.
@@ -704,21 +727,21 @@ pub fn step(
             }
 
             // 4. Real net PnL using REST-settled funding when available (preventing phantom linear
-            //    accrual from firing premature voluntary exits) and remaining exit execution cost.
+            //    accrual from firing premature voluntary exits) and executable L2 close PnL when
+            //    backed by live orderbook depth (falling back to mark-price uPnL minus est cost).
             let exit_funding_usd = legs
                 .settled_funding_usd
                 .filter(|v| v.is_finite())
                 .unwrap_or(legs.accrued_funding_usd);
             let notional = legs.qty_a.abs() * legs.mark_px;
             let buffer_usd = notional * (params.tp_buffer_bps / 10_000.0);
-            let real_net_pnl = legs.unrealized_pnl_usd + exit_funding_usd
-                - legs.est_round_trip_cost_usd
-                - buffer_usd;
+            let net_after_costs_usd = match (legs.has_executable_close_pnl, legs.executable_close_pnl_usd) {
+                (true, Some(exec_pnl)) if exec_pnl.is_finite() => exec_pnl + exit_funding_usd,
+                _ => legs.unrealized_pnl_usd + exit_funding_usd - legs.est_round_trip_cost_usd,
+            };
+            let real_net_pnl = net_after_costs_usd - buffer_usd;
             let net_gain_bps = if notional > 0.0 {
-                ((legs.unrealized_pnl_usd + exit_funding_usd
-                    - legs.est_round_trip_cost_usd)
-                    / notional)
-                    * 10_000.0
+                (net_after_costs_usd / notional) * 10_000.0
             } else {
                 0.0
             };
@@ -741,8 +764,9 @@ pub fn step(
                 return (next, cmds);
             }
 
-            // 6. Fast take-profit (only after TAKE_PROFIT_MIN_HOLD_SEC = 120s).
-            if params.take_profit_min_usd > 0.0
+            // 6. Fast take-profit (only after TAKE_PROFIT_MIN_HOLD_SEC = 120s and L2 verified).
+            if legs.has_executable_close_pnl
+                && params.take_profit_min_usd > 0.0
                 && held_sec >= TAKE_PROFIT_MIN_HOLD_SEC
                 && real_net_pnl >= params.take_profit_min_usd
             {
@@ -763,32 +787,38 @@ pub fn step(
             }
 
             // 6b. Ω fee-elastic early profit-taking (`G_target(C_rt) = C_rt + 0.80 + 0.14 * C_rt`).
-            if let Some(target_bps) = legs.elastic_tp_bps {
-                if target_bps.is_finite() && held_sec >= TAKE_PROFIT_MIN_HOLD_SEC && notional > 0.0
-                {
-                    let gross_gain_bps = ((legs.unrealized_pnl_usd + exit_funding_usd)
-                        / notional)
-                        * 10_000.0;
-                    if gross_gain_bps >= target_bps && real_net_pnl >= 0.0 {
-                        next.phase = RotationPhase::Closing;
-                        next.close_urgent = false;
-                        next.wait_started_ms = Some(now_ms);
-                        next.last_reason = Some(format!(
-                            "触发 Ω 弹性止盈 (综合收益 {:.2} bps >= {:.2} bps)",
-                            gross_gain_bps, target_bps
-                        ));
-                        next.close_reason = Some("omega_elastic_tp".into());
-                        cmds.push(RotationCommand::StartClose {
-                            reason: "omega_elastic_tp".into(),
-                            urgent: false,
-                        });
-                        return (next, cmds);
+            //     Fails closed without executable L2 close PnL; fires with `urgent = true` so
+            //     it executes immediately without entering basis timing wait.
+            if legs.has_executable_close_pnl {
+                if let Some(target_bps) = legs.elastic_tp_bps {
+                    if target_bps.is_finite()
+                        && held_sec >= TAKE_PROFIT_MIN_HOLD_SEC
+                        && notional > 0.0
+                    {
+                        let gross_gain_bps = ((legs.unrealized_pnl_usd + exit_funding_usd)
+                            / notional)
+                            * 10_000.0;
+                        if gross_gain_bps >= target_bps && real_net_pnl >= 0.0 {
+                            next.phase = RotationPhase::Closing;
+                            next.close_urgent = true;
+                            next.wait_started_ms = Some(now_ms);
+                            next.last_reason = Some(format!(
+                                "触发 Ω 弹性止盈 (综合收益 {:.2} bps >= {:.2} bps)",
+                                gross_gain_bps, target_bps
+                            ));
+                            next.close_reason = Some("omega_elastic_tp".into());
+                            cmds.push(RotationCommand::StartClose {
+                                reason: "omega_elastic_tp".into(),
+                                urgent: true,
+                            });
+                            return (next, cmds);
+                        }
                     }
                 }
             }
 
-            // 7. Min hold elapsed + funding degraded or migration-justified candidate (breakeven gated).
-            if held_sec >= min_hold_sec {
+            // 7. Min hold elapsed + funding degraded or migration-justified candidate (breakeven gated, L2 verified).
+            if legs.has_executable_close_pnl && held_sec >= min_hold_sec {
                 let apr_dropped = current_net_apr_pct
                     .map(|apr| apr < params.min_apr_pct)
                     .unwrap_or(false);
@@ -822,8 +852,7 @@ pub fn step(
             // 8. Max hold exit with bounded soft-extension (up to 60m) when carry is still
             //    positive and breakeven_net_pnl < 0 (protecting the `至少不亏` floor inside safe corridor).
             if held_sec >= max_hold_sec {
-                let breakeven_net_pnl = legs.unrealized_pnl_usd + exit_funding_usd
-                    - legs.est_round_trip_cost_usd;
+                let breakeven_net_pnl = net_after_costs_usd;
                 let can_soft_extend = held_sec < max_hold_sec + MAX_HOLD_SOFT_EXTEND_SEC
                     && current_gross_apr_pct.is_some_and(|g| g > 0.0)
                     && breakeven_net_pnl < 0.0;
@@ -849,6 +878,22 @@ pub fn step(
             // 9. Otherwise stay Holding and keep protective orders synced.
             if params.protect_orders {
                 cmds.push(RotationCommand::SyncProtect);
+            }
+        }
+
+        RotationEvent::RevertClosingToHolding { now_ms: _, reason } => {
+            if next.phase == RotationPhase::Closing && !next.close_urgent {
+                next.phase = RotationPhase::Holding;
+                next.wait_started_ms = None;
+                next.close_urgent = false;
+                next.close_reason = None;
+                next.last_reason = Some(reason.clone());
+                cmds.push(RotationCommand::Log(format!(
+                    "平仓前 L2 复核未达退出条件，撤回平仓恢复持仓监控: {reason}"
+                )));
+                if params.protect_orders {
+                    cmds.push(RotationCommand::SyncProtect);
+                }
             }
         }
 
@@ -961,6 +1006,9 @@ mod tests {
             next_settlement_carry_bps: None,
             auto_hold_min: None,
             auto_hold_max: None,
+            has_executable_close_pnl: true,
+            close_pnl_source: ClosePnlSource::ExecutableL2,
+            executable_close_pnl_usd: None,
         }
     }
 
@@ -1031,6 +1079,9 @@ mod tests {
                     next_settlement_carry_bps: None,
                     auto_hold_min: None,
                     auto_hold_max: None,
+                    has_executable_close_pnl: true,
+                    close_pnl_source: ClosePnlSource::ExecutableL2,
+                    executable_close_pnl_usd: None,
                 },
                 step_a: 0.001,
                 step_b: 0.001,
@@ -1096,6 +1147,9 @@ mod tests {
                     next_settlement_carry_bps: None,
                     auto_hold_min: None,
                     auto_hold_max: None,
+                    has_executable_close_pnl: true,
+                    close_pnl_source: ClosePnlSource::ExecutableL2,
+                    executable_close_pnl_usd: None,
                 },
                 step_a: 0.001,
                 step_b: 0.001,
@@ -1685,6 +1739,9 @@ mod tests {
                     next_settlement_carry_bps: None,
                     auto_hold_min: None,
                     auto_hold_max: None,
+                    has_executable_close_pnl: true,
+                    close_pnl_source: ClosePnlSource::ExecutableL2,
+                    executable_close_pnl_usd: None,
                 },
                 step_a: 0.001,
                 step_b: 0.001,
@@ -1724,6 +1781,9 @@ mod tests {
                     next_settlement_carry_bps: None,
                     auto_hold_min: None,
                     auto_hold_max: None,
+                    has_executable_close_pnl: true,
+                    close_pnl_source: ClosePnlSource::ExecutableL2,
+                    executable_close_pnl_usd: None,
                 },
                 step_a: 0.001,
                 step_b: 0.001,
@@ -1932,6 +1992,9 @@ mod tests {
             next_settlement_carry_bps: None,
             auto_hold_min: None,
             auto_hold_max: None,
+            has_executable_close_pnl: true,
+            close_pnl_source: ClosePnlSource::ExecutableL2,
+            executable_close_pnl_usd: None,
         };
 
         // held_sec == 119 (< TAKE_PROFIT_MIN_HOLD_SEC = 120) -> does NOT trigger.
@@ -2207,6 +2270,9 @@ mod tests {
                     next_settlement_carry_bps: None,
                     auto_hold_min: None,
                     auto_hold_max: None,
+                    has_executable_close_pnl: true,
+                    close_pnl_source: ClosePnlSource::ExecutableL2,
+                    executable_close_pnl_usd: None,
                 },
                 step_a: 0.001,
                 step_b: 0.001,
@@ -2238,6 +2304,9 @@ mod tests {
                     next_settlement_carry_bps: None,
                     auto_hold_min: None,
                     auto_hold_max: None,
+                    has_executable_close_pnl: true,
+                    close_pnl_source: ClosePnlSource::ExecutableL2,
+                    executable_close_pnl_usd: None,
                 },
                 step_a: 0.001,
                 step_b: 0.001,
@@ -2623,6 +2692,9 @@ mod tests {
                                 next_settlement_carry_bps: None,
             auto_hold_min: None,
             auto_hold_max: None,
+            has_executable_close_pnl: true,
+            close_pnl_source: ClosePnlSource::ExecutableL2,
+            executable_close_pnl_usd: None,
                             },
                             step_a: 0.001,
                 step_b: 0.001,
@@ -2650,6 +2722,9 @@ mod tests {
                                 next_settlement_carry_bps: None,
             auto_hold_min: None,
             auto_hold_max: None,
+            has_executable_close_pnl: true,
+            close_pnl_source: ClosePnlSource::ExecutableL2,
+            executable_close_pnl_usd: None,
                             },
                             step_a: 0.001,
                 step_b: 0.001,
@@ -2839,9 +2914,10 @@ mod tests {
             &params,
         );
         assert_eq!(s_tp.phase, RotationPhase::Closing);
+        assert!(s_tp.close_urgent);
         assert!(matches!(
             &c_tp[0],
-            RotationCommand::StartClose { reason, urgent: false } if reason == "omega_elastic_tp"
+            RotationCommand::StartClose { reason, urgent: true } if reason == "omega_elastic_tp"
         ));
 
         // 2. Bounded soft-extension past max_hold when carry > 0 and real_net_pnl < 0
@@ -3113,6 +3189,9 @@ mod tests {
                     elastic_tp_bps: None,
                     auto_hold_min: None,
                     auto_hold_max: None,
+                    has_executable_close_pnl: true,
+                    close_pnl_source: ClosePnlSource::ExecutableL2,
+                    executable_close_pnl_usd: None,
                     pay_next_funding_ms: None,
                     next_settlement_carry_bps: None,
                 },
@@ -3129,5 +3208,228 @@ mod tests {
         assert_eq!(after_flat.phase, RotationPhase::Cooldown);
         assert_eq!(after_flat.close_reason, None);
         assert_eq!(after_flat.wait_started_ms, None);
+    }
+
+    #[test]
+    fn voluntary_exits_fail_closed_on_mark_price_fallback_while_safety_exits_still_fire() {
+        let params = RotationParams {
+            take_profit_min_usd: 5.0,
+            min_apr_pct: 10.0,
+            tp_buffer_bps: 0.0,
+            ..Default::default()
+        };
+        let mut holding = populated_state(RotationPhase::Holding);
+        holding.opened_at_ms = Some(10_000);
+
+        let mut fallback_legs = hedged_legs(3_000.0);
+        fallback_legs.unrealized_pnl_usd = 50.0;
+        fallback_legs.est_round_trip_cost_usd = 1.0;
+        fallback_legs.elastic_tp_bps = Some(5.0);
+        fallback_legs.has_executable_close_pnl = false;
+        fallback_legs.close_pnl_source = ClosePnlSource::MarkPriceFallback;
+        fallback_legs.executable_close_pnl_usd = None;
+
+        // take_profit, omega_elastic_tp, breakeven_decay, migration_switch must ALL stay Holding.
+        let (s_vol, c_vol) = step(
+            &holding,
+            RotationEvent::HoldingTick {
+                now_ms: 10_000 + 65 * 60_000,
+                legs: fallback_legs,
+                step_a: 0.001,
+                step_b: 0.001,
+                corridor: None,
+                current_gross_apr_pct: Some(5.0),
+                current_net_apr_pct: Some(2.0),
+                next_funding_time_ms: None,
+                switch_migration_justified: true,
+            },
+            &params,
+        );
+        assert_eq!(s_vol.phase, RotationPhase::Holding);
+        assert!(!c_vol
+            .iter()
+            .any(|c| matches!(c, RotationCommand::StartClose { .. })));
+
+        // Safety exit 1: corridor_breach fires even on MarkPriceFallback.
+        let (s_corr, c_corr) = step(
+            &holding,
+            RotationEvent::HoldingTick {
+                now_ms: 10_000 + 180_000,
+                legs: fallback_legs,
+                step_a: 0.001,
+                step_b: 0.001,
+                corridor: Some(sample_corridor(2_500.0)), // mark 3000 > upper_close 2550
+                current_gross_apr_pct: Some(5.0),
+                current_net_apr_pct: Some(2.0),
+                next_funding_time_ms: None,
+                switch_migration_justified: false,
+            },
+            &params,
+        );
+        assert_eq!(s_corr.phase, RotationPhase::Closing);
+        assert!(matches!(
+            &c_corr[0],
+            RotationCommand::StartClose { reason, urgent: true } if reason == "corridor_breach"
+        ));
+
+        // Safety exit 2: severe negative_funding fires even on MarkPriceFallback.
+        let (s_neg, c_neg) = step(
+            &holding,
+            RotationEvent::HoldingTick {
+                now_ms: 10_000 + 180_000,
+                legs: fallback_legs,
+                step_a: 0.001,
+                step_b: 0.001,
+                corridor: None,
+                current_gross_apr_pct: Some(-25.0),
+                current_net_apr_pct: Some(-30.0),
+                next_funding_time_ms: None,
+                switch_migration_justified: false,
+            },
+            &params,
+        );
+        assert_eq!(s_neg.phase, RotationPhase::Closing);
+        assert!(matches!(
+            &c_neg[0],
+            RotationCommand::StartClose { reason, urgent: true } if reason == "negative_funding"
+        ));
+
+        // Safety exit 3: hard max_hold (past soft-extend window) fires even on MarkPriceFallback.
+        let (s_max, c_max) = step(
+            &holding,
+            RotationEvent::HoldingTick {
+                now_ms: 10_000 + (120 * 60 + MAX_HOLD_SOFT_EXTEND_SEC + 1) * 1_000,
+                legs: fallback_legs,
+                step_a: 0.001,
+                step_b: 0.001,
+                corridor: None,
+                current_gross_apr_pct: Some(5.0),
+                current_net_apr_pct: Some(2.0),
+                next_funding_time_ms: None,
+                switch_migration_justified: false,
+            },
+            &params,
+        );
+        assert_eq!(s_max.phase, RotationPhase::Closing);
+        assert!(matches!(
+            &c_max[0],
+            RotationCommand::StartClose { reason, urgent: false } if reason == "max_hold"
+        ));
+    }
+
+    #[test]
+    fn executable_close_pnl_usd_overrides_mark_price_in_voluntary_tp() {
+        let params = RotationParams {
+            take_profit_min_usd: 5.0,
+            tp_buffer_bps: 0.0,
+            ..Default::default()
+        };
+        let mut holding = populated_state(RotationPhase::Holding);
+        holding.opened_at_ms = Some(10_000);
+
+        // Mark price says +20 USD profit, but executable L2 close PnL is only +2 USD (< 5.0).
+        let mut legs = hedged_legs(3_000.0);
+        legs.unrealized_pnl_usd = 20.0;
+        legs.est_round_trip_cost_usd = 1.0;
+        legs.has_executable_close_pnl = true;
+        legs.close_pnl_source = ClosePnlSource::ExecutableL2;
+        legs.executable_close_pnl_usd = Some(2.0);
+        let (s_no, _) = step(
+            &holding,
+            RotationEvent::HoldingTick {
+                now_ms: 10_000 + TAKE_PROFIT_MIN_HOLD_SEC * 1_000,
+                legs,
+                step_a: 0.001,
+                step_b: 0.001,
+                corridor: None,
+                current_gross_apr_pct: Some(30.0),
+                current_net_apr_pct: Some(25.0),
+                next_funding_time_ms: None,
+                switch_migration_justified: false,
+            },
+            &params,
+        );
+        assert_eq!(s_no.phase, RotationPhase::Holding);
+
+        // Executable L2 close PnL >= 5.0 triggers take_profit cleanly.
+        legs.executable_close_pnl_usd = Some(6.0);
+        let (s_yes, c_yes) = step(
+            &holding,
+            RotationEvent::HoldingTick {
+                now_ms: 10_000 + TAKE_PROFIT_MIN_HOLD_SEC * 1_000,
+                legs,
+                step_a: 0.001,
+                step_b: 0.001,
+                corridor: None,
+                current_gross_apr_pct: Some(30.0),
+                current_net_apr_pct: Some(25.0),
+                next_funding_time_ms: None,
+                switch_migration_justified: false,
+            },
+            &params,
+        );
+        assert_eq!(s_yes.phase, RotationPhase::Closing);
+        assert!(matches!(
+            &c_yes[0],
+            RotationCommand::StartClose { reason, urgent: false } if reason == "take_profit"
+        ));
+    }
+
+    #[test]
+    fn revert_closing_to_holding_preserves_cycle_fields_and_refuses_when_urgent() {
+        let params = RotationParams {
+            protect_orders: true,
+            ..Default::default()
+        };
+        let mut closing = populated_state(RotationPhase::Closing);
+        closing.opened_at_ms = Some(123_456);
+        closing.wait_started_ms = Some(999_000);
+        closing.close_urgent = false;
+        closing.close_reason = Some("take_profit".into());
+        closing.accrued_funding_usd = 4.5;
+        closing.entry_fee_usd = Some(1.2);
+        closing.closed_tranche_notional_usd = 500.0;
+        closing.closed_tranche_fee_usd = 0.5;
+        closing.closed_tranche_pnl_usd = 2.5;
+        closing.cycle_count = 7;
+
+        let (reverted, cmds) = step(
+            &closing,
+            RotationEvent::RevertClosingToHolding {
+                now_ms: 1_000_000,
+                reason: "L2 profit dropped below threshold".into(),
+            },
+            &params,
+        );
+        assert_eq!(reverted.phase, RotationPhase::Holding);
+        assert!(!reverted.close_urgent);
+        assert_eq!(reverted.wait_started_ms, None);
+        assert_eq!(reverted.close_reason, None);
+        assert_eq!(reverted.opened_at_ms, Some(123_456));
+        assert!((reverted.accrued_funding_usd - 4.5).abs() < 1e-12);
+        assert_eq!(reverted.entry_fee_usd, Some(1.2));
+        assert!((reverted.closed_tranche_notional_usd - 500.0).abs() < 1e-12);
+        assert!((reverted.closed_tranche_fee_usd - 0.5).abs() < 1e-12);
+        assert!((reverted.closed_tranche_pnl_usd - 2.5).abs() < 1e-12);
+        assert_eq!(reverted.cycle_count, 7);
+        assert!(cmds.contains(&RotationCommand::SyncProtect));
+
+        // Urgent close MUST NEVER revert.
+        let mut urgent_closing = closing;
+        urgent_closing.close_urgent = true;
+        urgent_closing.close_reason = Some("omega_elastic_tp".into());
+        let (stayed, stayed_cmds) = step(
+            &urgent_closing,
+            RotationEvent::RevertClosingToHolding {
+                now_ms: 1_000_000,
+                reason: "should be ignored".into(),
+            },
+            &params,
+        );
+        assert_eq!(stayed.phase, RotationPhase::Closing);
+        assert!(stayed.close_urgent);
+        assert_eq!(stayed.close_reason.as_deref(), Some("omega_elastic_tp"));
+        assert_eq!(stayed.wait_started_ms, Some(999_000));
+        assert!(stayed_cmds.is_empty());
     }
 }

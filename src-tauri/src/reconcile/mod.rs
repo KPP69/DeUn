@@ -245,6 +245,18 @@ pub fn apply_cum_fill_deduped(
     bus: &EventBus,
     fill: &CumFillApply<'_>,
 ) {
+    apply_cum_fill_deduped_with_alias(orders, sync, bus, fill, None);
+}
+
+/// Alias-aware variant of [`apply_cum_fill_deduped`] that unifies watermarks across
+/// `order_key` and an optional `alias_key` (e.g. `order_id` ↔ `client_order_id`).
+pub fn apply_cum_fill_deduped_with_alias(
+    orders: &OrderStore,
+    sync: Option<&SyncManager>,
+    bus: &EventBus,
+    fill: &CumFillApply<'_>,
+    alias_key: Option<&str>,
+) {
     let side_lower = fill.side.to_ascii_lowercase();
     if !fill.cum_qty.is_finite()
         || fill.cum_qty <= 0.0
@@ -254,7 +266,12 @@ pub fn apply_cum_fill_deduped(
     {
         return;
     }
-    let delta = orders.note_applied_cum_fill(fill.account_id, fill.order_key, fill.cum_qty);
+    let delta = orders.note_applied_cum_fill_with_alias(
+        fill.account_id,
+        fill.order_key,
+        alias_key,
+        fill.cum_qty,
+    );
     if delta > 0.0 && orders.fill_fresh(fill.account_id, fill.fill_ts) {
         if let Some(sync_mgr) = sync {
             if let Some(live) =
@@ -2276,5 +2293,91 @@ mod tests {
         assert_eq!(live.positions.len(), 1);
         assert!((live.positions[0].qty - 1.5).abs() < 1e-9);
         assert!((live.positions[0].entry_price - 100.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn lit_46_12_ws_trade_then_binding_then_cum_fill_applies_23_06_once() {
+        let bus = EventBus::new(16);
+        let sync = crate::market::sync::SyncManager::new();
+        let orders = OrderStore::new();
+        sync.live_map().write().unwrap().insert(
+            "acc-lit".to_string(),
+            crate::core::types::AccountLive {
+                account_id: "acc-lit".to_string(),
+                adapter_id: "lighter".to_string(),
+                wallet_key: None,
+                status: "connected".to_string(),
+                latency_ms: None,
+                equity_usd: 1000.0,
+                available_usd: Some(1000.0),
+                pnl_usd: Some(0.0),
+                currency: "USDC".to_string(),
+                positions: vec![],
+                source: "ws".to_string(),
+                degraded: false,
+                error: None,
+                ts: 0,
+            },
+        );
+        let now = Instant::now();
+
+        // 1. Out-of-order WS trade fill arrives keyed by order_id BEFORE place_order binds order_id <-> cloid.
+        let ws_delta = orders.note_applied_trade_fill_with_alias(
+            "acc-lit",
+            "lit-oid-42",
+            Some("0xcloid-lit-42"),
+            "tid-lit-1",
+            23.06,
+        );
+        assert!((ws_delta - 23.06).abs() < 1e-12);
+        sync.apply_fill("acc-lit", "LIT", "buy", ws_delta, 1.5);
+
+        // 2. place_order binds cloid <-> order_id in OrderStore.
+        orders.insert(OrderInfo {
+            order_id: "lit-oid-42".to_string(),
+            client_order_id: "0xcloid-lit-42".to_string(),
+            exchange_id: "lighter".to_string(),
+            account_id: "acc-lit".to_string(),
+            symbol: "LIT".to_string(),
+            side: "buy".to_string(),
+            order_type: "limit".to_string(),
+            status: OrderStatus::Filled,
+            price: Some(1.5),
+            quantity: 23.06,
+            filled_quantity: 23.06,
+            remaining_quantity: 0.0,
+            average_fill_price: Some(1.5),
+            trigger_px: None,
+            tpsl: None,
+            reduce_only: false,
+            is_position_tpsl: false,
+            error: None,
+            origin: String::new(),
+            created_at: 0,
+            updated_at: 0,
+        });
+
+        // 3. REST/WS cum_fill keyed by cloid must NOT double-count (position stays 23.06, never 46.12).
+        apply_cum_fill_deduped(
+            &orders,
+            Some(&sync),
+            &bus,
+            &CumFillApply {
+                account_id: "acc-lit",
+                order_key: "0xcloid-lit-42",
+                symbol: "LIT",
+                side: "buy",
+                cum_qty: 23.06,
+                fill_price: 1.5,
+                fill_ts: now,
+            },
+        );
+        let live = sync.get_live("acc-lit").expect("live account");
+        assert_eq!(live.positions.len(), 1);
+        assert!(
+            (live.positions[0].qty - 23.06).abs() < 1e-9,
+            "LIT position must be 23.06 (never 46.12), got {}",
+            live.positions[0].qty
+        );
     }
 }

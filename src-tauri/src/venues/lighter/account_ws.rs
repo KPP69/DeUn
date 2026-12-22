@@ -290,6 +290,7 @@ impl LighterAdapter {
         let Ok(v) = serde_json::from_str::<Value>(text) else {
             return Ok(None);
         };
+        let recv = Instant::now();
         // Correlate `jsonapi/sendtx` responses by `id`.
         if let Some(id_val) = v.get("id") {
             let rid = id_str(id_val);
@@ -316,14 +317,14 @@ impl LighterAdapter {
             }
             "subscribed/account_all_positions" | "update/account_all_positions" => {
                 let is_snap = msg_type.starts_with("subscribed/");
-                self.on_positions_frame(&v, Instant::now(), is_snap);
+                self.on_positions_frame(&v, recv, is_snap);
             }
             "subscribed/account_all_orders" | "update/account_all_orders" => {
                 let is_snap = msg_type.starts_with("subscribed/");
                 self.on_orders_frame(&v, is_snap);
             }
             "subscribed/account_all_trades" | "update/account_all_trades" => {
-                self.on_trades_frame(&v);
+                self.on_trades_frame_at(&v, recv);
             }
             _ => {
                 if v.get("error").is_some() {
@@ -400,7 +401,7 @@ impl LighterAdapter {
                 if snap.pnl.is_some() {
                     unknown_upnl.clear();
                 }
-                let pnl = if let Some((parsed_positions, parsed_pnl)) = pre_parsed_snapshot {
+                let (pnl, live_positions) = if let Some((parsed_positions, parsed_pnl)) = pre_parsed_snapshot {
                     unknown_upnl.clear();
                     if parsed_pnl.is_none() {
                         let entries: Vec<(Option<&str>, &Value)> =
@@ -424,13 +425,15 @@ impl LighterAdapter {
                             }
                         }
                     }
-                    snap.positions = parsed_positions;
-                    parsed_pnl
+                    snap.positions = parsed_positions.clone();
+                    snap.pnl = parsed_pnl;
+                    (parsed_pnl, parsed_positions)
                 } else {
-                    if let Some(seed) = live_seed {
-                        snap.positions = seed;
-                    }
-                    let Some(pnl) = merge_ws_positions(
+                    // Apply incremental updates to `snap.positions` ONLY (confirmed exchange
+                    // baseline) so trade-estimated deltas in `self.live` are never persisted
+                    // into `self.snapshot.positions`.
+                    let mut live_unknown_upnl = unknown_upnl.clone();
+                    let Some(confirmed_pnl) = merge_ws_positions(
                         &mut snap.positions,
                         unknown_upnl,
                         pos_val,
@@ -439,10 +442,23 @@ impl LighterAdapter {
                     ) else {
                         return;
                     };
-                    pnl
+                    snap.pnl = confirmed_pnl;
+                    let (live_positions, live_pnl) = if let Some(mut seed) = live_seed {
+                        let p = merge_ws_positions(
+                            &mut seed,
+                            &mut live_unknown_upnl,
+                            pos_val,
+                            &|id| self.symbol_for(id),
+                            false,
+                        )
+                        .unwrap_or(confirmed_pnl);
+                        (seed, p)
+                    } else {
+                        (snap.positions.clone(), confirmed_pnl)
+                    };
+                    (live_pnl, live_positions)
                 };
-                snap.pnl = pnl;
-                (snap.equity, snap.available, snap.pnl, snap.positions.clone())
+                (snap.equity, snap.available, pnl, live_positions)
             };
             self.reconcile.note_ws_position_snapshot(&self.account_id, recv);
             if is_snapshot || !positions.is_empty() {
@@ -465,12 +481,13 @@ impl LighterAdapter {
                 ts: now_ms(),
             };
             map.insert(self.account_id.clone(), live.clone());
-            // Acyclic lock order `live -> last_error` (last_error is never held while locking live).
+            // Acyclic lock order: `SyncManager.live -> ReconcileState -> OrderStore (ephemeral leaf)`
+            // and `live -> last_error`.
+            self.orders.note_snapshot(&self.account_id, recv);
             *self.last_error.lock().unwrap_or_else(|e| e.into_inner()) = None;
             live
         };
         // Mark the socket alive and publish once only after `accept_snapshot` and merge.
-        self.orders.note_snapshot(&self.account_id, recv);
         self.publish_ws_recovered_live(published);
         self.maybe_log_first_frame(recv);
     }
@@ -534,7 +551,12 @@ impl LighterAdapter {
         }
     }
 
+    #[cfg(test)]
     fn on_trades_frame(&self, v: &Value) {
+        self.on_trades_frame_at(v, Instant::now());
+    }
+
+    fn on_trades_frame_at(&self, v: &Value, recv: Instant) {
         if !self.running.load(std::sync::atomic::Ordering::Acquire) {
             return;
         }
@@ -621,6 +643,7 @@ impl LighterAdapter {
             self.sync.as_deref(),
             false,
             true,
+            recv,
             |_, _| {},
         );
         self.base.group_and_append_fills(fills);

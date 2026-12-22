@@ -36,7 +36,8 @@ use crate::strategy::rotation::signal::{
     RotationSignalRow, DEFAULT_AUTO_HOLD_MAX,
 };
 use crate::strategy::rotation::state_machine::{
-    step, ObservedLegs, RotationCommand, RotationEvent, RotationPhase, RotationState,
+    step, ClosePnlSource, ObservedLegs, RotationCommand, RotationEvent, RotationPhase,
+    RotationState,
 };
 use crate::strategy::rotation::store::{
     load_rotation_basis_history, load_rotation_state, record_rotation_basis_minute,
@@ -62,6 +63,8 @@ pub(crate) struct RotationSlot {
     pub(crate) last_persisted: Option<(RotationState, bool)>,
     pub(crate) wait_started_by_candidate: CandidateWaitMap,
     pub(crate) last_non_flat_pnl: Option<(f64, f64)>,
+    pub(crate) last_revert_ms: Option<i64>,
+    pub(crate) last_cur_row: Option<super::signal::RotationSignalRow>,
 }
 
 #[derive(Default)]
@@ -575,6 +578,9 @@ async fn fetch_authoritative_observed_legs_detailed(
             next_settlement_carry_bps: base.next_settlement_carry_bps,
             auto_hold_min: base.auto_hold_min,
             auto_hold_max: base.auto_hold_max,
+            has_executable_close_pnl: base.has_executable_close_pnl,
+            close_pnl_source: base.close_pnl_source,
+            executable_close_pnl_usd: base.executable_close_pnl_usd,
         },
         upnl_a,
         upnl_b,
@@ -1299,6 +1305,11 @@ pub async fn tick_rotation_strategy(
                 .rows
                 .iter()
                 .find(|r| r.symbol.eq_ignore_ascii_case(&base_sym));
+            if let Some(cr) = cur_row {
+                cache.with_slot_mut(&inst.id, |slot| {
+                    slot.last_cur_row = Some(cr.clone());
+                });
+            }
             let caps = venue_post_only_caps(&inst.leg_a.exchange_id, &inst.leg_b.exchange_id);
             let rt_fee_bps = cur_row.map(|r| r.round_trip_fee_bps).unwrap_or_else(|| {
                 fallback_round_trip_fee_bps_with_caps(
@@ -1329,6 +1340,50 @@ pub async fn tick_rotation_strategy(
                         * (0.5 * rt_fee_bps / 10_000.0)
                 });
             legs.est_round_trip_cost_usd += entry_fee_usd;
+            attach_executable_close_pnl(
+                &AttachClosePnlCtx {
+                    deps,
+                    inst,
+                    sym_a: &sym_a,
+                    sym_b: &sym_b,
+                    taker_fee_a: taker_a,
+                    taker_fee_b: taker_b,
+                    entry_fee_usd,
+                    now_ms: ts,
+                },
+                &mut legs,
+            );
+            let in_revert_cooldown = cache.with_slot(&inst.id, |slot| {
+                slot.and_then(|sl| sl.last_revert_ms)
+                    .is_some_and(|t| ts.saturating_sub(t) < 15_000)
+            });
+            if in_revert_cooldown {
+                legs.has_executable_close_pnl = false;
+            }
+            let mut report = report;
+            report.active_symbol = Some(base_sym.clone());
+            report.active_phase = Some(canonical_status_phase(state.phase).to_string());
+            let held_notional = position_notional_usd(legs.qty_a, legs.qty_b, legs.mark_px);
+            let held_qty = legs.qty_a.abs().max(legs.qty_b.abs());
+            let eff_lev = if params.margin_per_leg_usd > 0.0 {
+                held_notional / params.margin_per_leg_usd
+            } else {
+                0.0
+            };
+            if let Some(row) = report
+                .rows
+                .iter_mut()
+                .find(|r| r.symbol.eq_ignore_ascii_case(&base_sym))
+            {
+                row.is_active_holding = true;
+                row.active_holding_notional_usd = Some(held_notional);
+                row.active_holding_qty = Some(held_qty);
+                row.active_effective_leverage = Some(eff_lev);
+            }
+            let cur_row = report
+                .rows
+                .iter()
+                .find(|r| r.symbol.eq_ignore_ascii_case(&base_sym));
 
             let current_gross_apr_pct = cur_row.map(|r| {
                 if direction_matches(state.direction, &r.direction) {
@@ -1833,16 +1888,41 @@ pub async fn tick_rotation_strategy(
                         &inst.leg_b.exchange_id,
                         &sym_b,
                     );
-                    let live_basis = match (
-                        deps.exec
-                            .catalog
-                            .get_quote_px(&inst.leg_a.exchange_id, &sym_a),
-                        deps.exec
-                            .catalog
-                            .get_quote_px(&inst.leg_b.exchange_id, &sym_b),
-                    ) {
-                        (Some(pa), Some(pb)) if pa > 0.0 && pb > 0.0 => basis_bps(pa, pb),
-                        _ => None,
+                    let live_basis = {
+                        let book_a = deps.exec.bus.get_book(&inst.leg_a.exchange_id, &sym_a);
+                        let book_b = deps.exec.bus.get_book(&inst.leg_b.exchange_id, &sym_b);
+                        let close_bbo = match (book_a.as_deref(), book_b.as_deref()) {
+                            (Some(ba), Some(bb)) => {
+                                let pa = if long_a {
+                                    ba.bids.first().map(|l| l.0)
+                                } else {
+                                    ba.asks.first().map(|l| l.0)
+                                };
+                                let pb = if long_a {
+                                    bb.asks.first().map(|l| l.0)
+                                } else {
+                                    bb.bids.first().map(|l| l.0)
+                                };
+                                match (pa, pb) {
+                                    (Some(a), Some(b)) if a > 0.0 && b > 0.0 => basis_bps(a, b),
+                                    _ => None,
+                                }
+                            }
+                            _ => None,
+                        };
+                        close_bbo.or_else(|| {
+                            match (
+                                deps.exec
+                                    .catalog
+                                    .get_quote_px(&inst.leg_a.exchange_id, &sym_a),
+                                deps.exec
+                                    .catalog
+                                    .get_quote_px(&inst.leg_b.exchange_id, &sym_b),
+                            ) {
+                                (Some(pa), Some(pb)) if pa > 0.0 && pb > 0.0 => basis_bps(pa, pb),
+                                _ => None,
+                            }
+                        })
                     };
                     // P1-2(b): Hydrate empty BasisMidlineRing from SQLite after restart before
                     // evaluating the exit basis timing gate.
@@ -1912,6 +1992,135 @@ pub async fn tick_rotation_strategy(
                         );
                         persist_and_cache(deps, cache, inst, &state, ts).await;
                         return;
+                    }
+                    // Before executing a non-urgent voluntary close (including after TimeoutExecute),
+                    // re-evaluate live executable L2 close PnL; revert to Holding if criteria no longer hold.
+                    let is_voluntary_close = matches!(
+                        reason.as_str(),
+                        "take_profit" | "omega_elastic_tp" | "breakeven_decay" | "migration_switch"
+                    );
+                    if is_voluntary_close {
+                        let mut recheck_legs = observe_legs(
+                            deps,
+                            inst,
+                            &sym_a,
+                            &sym_b,
+                            0.0,
+                            None,
+                            state.accrued_funding_usd,
+                        );
+                        let caps =
+                            venue_post_only_caps(&inst.leg_a.exchange_id, &inst.leg_b.exchange_id);
+                        let cached_row = cache.with_slot(&inst.id, |slot| {
+                            slot.and_then(|s| s.last_cur_row.clone()).filter(|r| {
+                                r.symbol.eq_ignore_ascii_case(&sym_a)
+                                    || r.symbol.eq_ignore_ascii_case(state.active_symbol.as_deref().unwrap_or(""))
+                            })
+                        });
+                        let cur_row: Option<&super::signal::RotationSignalRow> = cached_row.as_ref();
+                        let rt_fee_bps = cur_row.map(|r| r.round_trip_fee_bps).unwrap_or_else(|| {
+                            fallback_round_trip_fee_bps_with_caps(
+                                params.maker_leg_mode,
+                                (taker_a, maker_a),
+                                (taker_b, maker_b),
+                                caps,
+                            )
+                        });
+                        let entry_fee_usd = state
+                            .entry_fee_usd
+                            .filter(|v| v.is_finite())
+                            .unwrap_or_else(|| {
+                                position_notional_usd(
+                                    recheck_legs.qty_a,
+                                    recheck_legs.qty_b,
+                                    recheck_legs.mark_px,
+                                ) * (0.5 * rt_fee_bps / 10_000.0)
+                            });
+                        attach_executable_close_pnl(
+                            &AttachClosePnlCtx {
+                                deps,
+                                inst,
+                                sym_a: &sym_a,
+                                sym_b: &sym_b,
+                                taker_fee_a: taker_a,
+                                taker_fee_b: taker_b,
+                                entry_fee_usd,
+                                now_ms: ts,
+                            },
+                            &mut recheck_legs,
+                        );
+                        let recheck_notional = if recheck_legs.qty_a.abs() > 0.0
+                            && recheck_legs.mark_px.is_finite()
+                            && recheck_legs.mark_px > 0.0
+                        {
+                            recheck_legs.qty_a.abs() * recheck_legs.mark_px
+                        } else {
+                            position_notional_usd(
+                                recheck_legs.qty_a,
+                                recheck_legs.qty_b,
+                                recheck_legs.mark_px,
+                            )
+                        };
+                        let exit_funding_usd = compute_effective_settled_funding_usd(
+                            &SettledFundingCtx {
+                                state: &state,
+                                inst,
+                                catalog: &deps.exec.catalog,
+                                sym_a: &sym_a,
+                                sym_b: &sym_b,
+                                cur_row,
+                                notional_usd: recheck_notional,
+                                ts,
+                            },
+                        )
+                        .filter(|v| v.is_finite())
+                        .unwrap_or(state.accrued_funding_usd);
+                        let buffer_usd = recheck_notional * (params.tp_buffer_bps / 10_000.0);
+                        let still_valid = match (
+                            recheck_legs.has_executable_close_pnl,
+                            recheck_legs.executable_close_pnl_usd,
+                        ) {
+                            (true, Some(exec_pnl)) if exec_pnl.is_finite() => {
+                                let real_net = exec_pnl + exit_funding_usd - buffer_usd;
+                                if reason == "take_profit" {
+                                    real_net >= params.take_profit_min_usd
+                                } else {
+                                    real_net >= 0.0
+                                }
+                            }
+                            _ => false,
+                        };
+                        if !still_valid {
+                            let revert_reason = format!(
+                                "平仓前 L2 复核 ({reason}) 未再满足盈利/保本门槛，撤回平仓恢复持仓"
+                            );
+                            cache.with_slot_mut(&inst.id, |slot| {
+                                slot.last_revert_ms = Some(ts);
+                            });
+                            let (s_rev, rev_cmds) = step(
+                                &state,
+                                RotationEvent::RevertClosingToHolding {
+                                    now_ms: ts,
+                                    reason: revert_reason.clone(),
+                                },
+                                &params,
+                            );
+                            state = s_rev;
+                            persist_and_cache(deps, cache, inst, &state, ts).await;
+                            for rc in rev_cmds {
+                                match rc {
+                                    RotationCommand::Log(msg) => {
+                                        deps.exec.bus.log("info", "策略", msg);
+                                    }
+                                    RotationCommand::SyncProtect => {
+                                        sync_protect_orders(deps, cache, inst, &mut state, &params)
+                                            .await;
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            return;
+                        }
                     }
                 }
                 run_close(
@@ -2424,9 +2633,137 @@ fn observe_legs_with_health(
             next_settlement_carry_bps: None,
             auto_hold_min: None,
             auto_hold_max: None,
+            has_executable_close_pnl: false,
+            close_pnl_source: ClosePnlSource::MarkPriceFallback,
+            executable_close_pnl_usd: None,
         },
         both_healthy,
     )
+}
+
+/// Compute real executable close PnL (USD) across both legs using live L2 orderbook VWAP:
+/// - Long leg (`qty > 0.0`) closes into `bids`.
+/// - Short leg (`qty < 0.0`) closes into `asks`.
+///   Deducts exact taker exit fees on both legs plus realized `entry_fee_usd`
+///   (does NOT double-count entry-side `depth_cost_bps`).
+///
+/// Returns `None` if any non-flat leg lacks a valid entry price or sufficient L2 depth.
+struct LegCloseValuation<'a> {
+    qty: f64,
+    entry_px: Option<f64>,
+    bids: &'a [(f64, f64)],
+    asks: &'a [(f64, f64)],
+    taker_fee: f64,
+}
+
+struct AttachClosePnlCtx<'a> {
+    deps: &'a RunnerDeps,
+    inst: &'a StrategyInstance,
+    sym_a: &'a str,
+    sym_b: &'a str,
+    taker_fee_a: f64,
+    taker_fee_b: f64,
+    entry_fee_usd: f64,
+    now_ms: i64,
+}
+
+fn compute_executable_close_pnl_usd(
+    leg_a: &LegCloseValuation<'_>,
+    leg_b: &LegCloseValuation<'_>,
+    entry_fee_usd: f64,
+) -> Option<f64> {
+    let leg_close_net = |leg: &LegCloseValuation<'_>| -> Option<(f64, f64)> {
+        let abs_q = leg.qty.abs();
+        if !abs_q.is_finite() || abs_q <= 1e-12 {
+            return Some((0.0, 0.0));
+        }
+        let entry_px = leg.entry_px.filter(|p| p.is_finite() && *p > 0.0)?;
+        let (vwap, price_pnl) = if leg.qty > 0.0 {
+            let vwap = crate::core::book::strict_vwap_for_qty(leg.bids, abs_q)?;
+            (vwap, (vwap - entry_px) * abs_q)
+        } else {
+            let vwap = crate::core::book::strict_vwap_for_qty(leg.asks, abs_q)?;
+            (vwap, (entry_px - vwap) * abs_q)
+        };
+        let exit_fee = vwap * abs_q * leg.taker_fee.max(0.0);
+        if price_pnl.is_finite() && exit_fee.is_finite() {
+            Some((price_pnl, exit_fee))
+        } else {
+            None
+        }
+    };
+
+    let (pnl_a, exit_fee_a) = leg_close_net(leg_a)?;
+    let (pnl_b, exit_fee_b) = leg_close_net(leg_b)?;
+    let entry_fee = if entry_fee_usd.is_finite() {
+        entry_fee_usd
+    } else {
+        0.0
+    };
+    let net = (pnl_a + pnl_b) - (exit_fee_a + exit_fee_b) - entry_fee;
+    net.is_finite().then_some(net)
+}
+
+/// Evaluate fresh executable L2 close PnL from `bus` orderbooks and attach it to `legs`.
+/// Fails closed to `ClosePnlSource::MarkPriceFallback` when either leg's book is stale,
+/// crossed, missing depth for the held quantity, or lacks a valid entry price.
+fn attach_executable_close_pnl(ctx: &AttachClosePnlCtx<'_>, legs: &mut ObservedLegs) {
+    let book_fresh = |ex: &str, sym: &str| {
+        ctx.deps.exec.bus.get_book(ex, sym).filter(|b| {
+            let (Some(bid), Some(ask)) = (b.bids.first(), b.asks.first()) else {
+                return false;
+            };
+            bid.0.is_finite()
+                && ask.0.is_finite()
+                && bid.0 > 0.0
+                && bid.0 < ask.0
+                && ctx
+                    .deps
+                    .exec
+                    .streams
+                    .is_fresh_at(&(ex.to_string(), sym.to_string()), Some(b.ts), ctx.now_ms)
+        })
+    };
+    let (Some(book_a), Some(book_b)) = (
+        book_fresh(&ctx.inst.leg_a.exchange_id, ctx.sym_a),
+        book_fresh(&ctx.inst.leg_b.exchange_id, ctx.sym_b),
+    ) else {
+        legs.has_executable_close_pnl = false;
+        legs.close_pnl_source = ClosePnlSource::MarkPriceFallback;
+        legs.executable_close_pnl_usd = None;
+        return;
+    };
+    let (entry_a, entry_b) = observe_leg_entry_prices(ctx.deps, ctx.inst, ctx.sym_a, ctx.sym_b);
+    let bids_a: Vec<(f64, f64)> = book_a.bids.iter().map(|l| (l.0, l.1)).collect();
+    let asks_a: Vec<(f64, f64)> = book_a.asks.iter().map(|l| (l.0, l.1)).collect();
+    let bids_b: Vec<(f64, f64)> = book_b.bids.iter().map(|l| (l.0, l.1)).collect();
+    let asks_b: Vec<(f64, f64)> = book_b.asks.iter().map(|l| (l.0, l.1)).collect();
+
+    if let Some(exec_pnl) = compute_executable_close_pnl_usd(
+        &LegCloseValuation {
+            qty: legs.qty_a,
+            entry_px: entry_a,
+            bids: &bids_a,
+            asks: &asks_a,
+            taker_fee: ctx.taker_fee_a,
+        },
+        &LegCloseValuation {
+            qty: legs.qty_b,
+            entry_px: entry_b,
+            bids: &bids_b,
+            asks: &asks_b,
+            taker_fee: ctx.taker_fee_b,
+        },
+        ctx.entry_fee_usd,
+    ) {
+        legs.has_executable_close_pnl = true;
+        legs.close_pnl_source = ClosePnlSource::ExecutableL2;
+        legs.executable_close_pnl_usd = Some(exec_pnl);
+    } else {
+        legs.has_executable_close_pnl = false;
+        legs.close_pnl_source = ClosePnlSource::MarkPriceFallback;
+        legs.executable_close_pnl_usd = None;
+    }
 }
 
 fn observe_legs(
@@ -3458,6 +3795,30 @@ async fn sync_protect_orders(
         return;
     };
     let legs = observe_legs(deps, inst, &sym_a, &sym_b, 0.0, None, 0.0);
+    let expected_qty = state
+        .target_qty
+        .filter(|q| q.is_finite() && *q > 0.0)
+        .unwrap_or(0.0);
+    let abs_a = legs.qty_a.abs();
+    let abs_b = legs.qty_b.abs();
+    let over_expected =
+        expected_qty > 0.0 && (abs_a > 1.05 * expected_qty || abs_b > 1.05 * expected_qty);
+    let cross_leg_imbalanced =
+        abs_a > 0.0 && abs_b > 0.0 && (abs_a > 1.05 * abs_b || abs_b > 1.05 * abs_a);
+    if over_expected || cross_leg_imbalanced {
+        tracing::warn!(
+            "[rotation] sync_protect_orders 策略 {} 检测到仓位异常放大 (A={:.6}, B={:.6}, expected={:.6})，暂缓挂双倍保护单并触发权威 REST 核查",
+            inst.id, legs.qty_a, legs.qty_b, expected_qty
+        );
+        if let (Some(adapter_a), Some(adapter_b)) = (
+            deps.exec.sync.adapter(&inst.leg_a.account_id),
+            deps.exec.sync.adapter(&inst.leg_b.account_id),
+        ) {
+            let _ =
+                crate::reconcile::fetch_pair_positions_authoritative(&adapter_a, &adapter_b).await;
+        }
+        return;
+    }
     let (mark_a, mark_b) = resolve_leg_mark_prices(deps, inst, &sym_a, &sym_b, legs.mark_px);
 
     for (leg_ref, sym, qty, leg_mark_px) in [
@@ -5204,6 +5565,10 @@ mod tests {
             diffusion_horizon_hours: 24.0,
             expected_net_bps: 1.0,
             has_fresh_book: true,
+            is_active_holding: false,
+            active_holding_notional_usd: None,
+            active_holding_qty: None,
+            active_effective_leverage: None,
         }
     }
 
@@ -5748,6 +6113,10 @@ mod tests {
                 diffusion_horizon_hours: 24.0,
                 expected_net_bps: 1.0,
                 has_fresh_book: true,
+                is_active_holding: false,
+                active_holding_notional_usd: None,
+                active_holding_qty: None,
+                active_effective_leverage: None,
             };
         let rows = vec![
             make_row("S0", false),
@@ -5891,6 +6260,10 @@ mod tests {
             diffusion_horizon_hours: 24.0,
             expected_net_bps: 1.0,
             has_fresh_book: true,
+            is_active_holding: false,
+            active_holding_notional_usd: None,
+            active_holding_qty: None,
+            active_effective_leverage: None,
         };
         let params = RotationParams {
             min_apr_pct: 20.0,
@@ -5994,6 +6367,9 @@ mod tests {
             next_settlement_carry_bps: None,
             auto_hold_min: None,
             auto_hold_max: None,
+            has_executable_close_pnl: false,
+            close_pnl_source: ClosePnlSource::MarkPriceFallback,
+            executable_close_pnl_usd: None,
         };
         promote_reconciled_to_holding(&mut st, &legs, 5_000);
         assert_eq!(st.phase, RotationPhase::Holding);
@@ -6024,6 +6400,9 @@ mod tests {
             next_settlement_carry_bps: None,
             auto_hold_min: None,
             auto_hold_max: None,
+            has_executable_close_pnl: false,
+            close_pnl_source: ClosePnlSource::MarkPriceFallback,
+            executable_close_pnl_usd: None,
         };
 
         // 1. Some(0.0) anchor_px/target_qty and stale flipped direction must be overwritten.
@@ -6243,6 +6622,9 @@ mod tests {
             next_settlement_carry_bps: None,
             auto_hold_min: None,
             auto_hold_max: None,
+            has_executable_close_pnl: false,
+            close_pnl_source: ClosePnlSource::MarkPriceFallback,
+            executable_close_pnl_usd: None,
         };
         assert!(flat_legs.both_flat(0.001, 0.001) && st.opened_at_ms.is_none());
 
@@ -6501,6 +6883,10 @@ mod tests {
             diffusion_horizon_hours: 24.0,
             expected_net_bps: 1.0,
             has_fresh_book: true,
+            is_active_holding: false,
+            active_holding_notional_usd: None,
+            active_holding_qty: None,
+            active_effective_leverage: None,
         };
 
         accrue_final_funding_on_close(&mut st, close_ms, 10_000.0, 100_000.0, Some(&row));
@@ -6658,6 +7044,9 @@ mod tests {
                     next_settlement_carry_bps: None,
                     auto_hold_min: None,
                     auto_hold_max: None,
+                    has_executable_close_pnl: false,
+                    close_pnl_source: ClosePnlSource::MarkPriceFallback,
+                    executable_close_pnl_usd: None,
                 },
                 step_a: 0.001,
                 step_b: 0.001,
@@ -7233,6 +7622,9 @@ mod tests {
             next_settlement_carry_bps: None,
             auto_hold_min: None,
             auto_hold_max: None,
+            has_executable_close_pnl: false,
+            close_pnl_source: ClosePnlSource::MarkPriceFallback,
+            executable_close_pnl_usd: None,
         };
         // Unconfirmed flat -> ContinueClosing (never prematurely complete close).
         assert!(matches!(
@@ -7254,5 +7646,79 @@ mod tests {
             decide_close_hedged_after_fill(mk(0.0, 0.0), 0.01, 0.01, true, true),
             CloseHedgedDecision::CompleteClose
         ));
+    }
+
+    #[test]
+    fn compute_executable_close_pnl_usd_uses_opposite_sides_and_exact_fees() {
+        // Long 1.0 A entered @ 100.0 -> closes into bids_a: 0.4 @ 102.0, 0.6 @ 101.0 => VWAP = 101.4
+        // Short 1.0 B entered @ 100.0 -> closes into asks_b: 0.5 @ 99.0, 0.5 @ 99.6 => VWAP = 99.3
+        let bids_a = vec![(102.0, 0.4), (101.0, 1.0)];
+        let asks_a = vec![(105.0, 5.0)];
+        let bids_b = vec![(95.0, 5.0)];
+        let asks_b = vec![(99.0, 0.5), (99.6, 1.0)];
+
+        let pnl = compute_executable_close_pnl_usd(
+            &LegCloseValuation {
+                qty: 1.0,
+                entry_px: Some(100.0),
+                bids: &bids_a,
+                asks: &asks_a,
+                taker_fee: 0.0005,
+            },
+            &LegCloseValuation {
+                qty: -1.0,
+                entry_px: Some(100.0),
+                bids: &bids_b,
+                asks: &asks_b,
+                taker_fee: 0.0004,
+            },
+            0.10,
+        )
+        .expect("sufficient L2 depth should produce Some(net)");
+
+        let expected_price_pnl = (101.4 - 100.0) * 1.0 + (100.0 - 99.3) * 1.0; // 1.4 + 0.7 = 2.1
+        let expected_exit_fees = 101.4 * 1.0 * 0.0005 + 99.3 * 1.0 * 0.0004;
+        let expected_net = expected_price_pnl - expected_exit_fees - 0.10;
+        assert!((pnl - expected_net).abs() < 1e-9);
+
+        // Insufficient depth on long leg bids -> None (fail closed).
+        assert!(compute_executable_close_pnl_usd(
+            &LegCloseValuation {
+                qty: 1.0,
+                entry_px: Some(100.0),
+                bids: &[(102.0, 0.5)],
+                asks: &asks_a,
+                taker_fee: 0.0005,
+            },
+            &LegCloseValuation {
+                qty: -1.0,
+                entry_px: Some(100.0),
+                bids: &bids_b,
+                asks: &asks_b,
+                taker_fee: 0.0004,
+            },
+            0.10,
+        )
+        .is_none());
+
+        // Missing entry price -> None (fail closed).
+        assert!(compute_executable_close_pnl_usd(
+            &LegCloseValuation {
+                qty: 1.0,
+                entry_px: None,
+                bids: &bids_a,
+                asks: &asks_a,
+                taker_fee: 0.0005,
+            },
+            &LegCloseValuation {
+                qty: -1.0,
+                entry_px: Some(100.0),
+                bids: &bids_b,
+                asks: &asks_b,
+                taker_fee: 0.0004,
+            },
+            0.10,
+        )
+        .is_none());
     }
 }

@@ -55,8 +55,9 @@ use deun_lib::strategy::rotation::corridor::{
 };
 use deun_lib::strategy::rotation::params::RotationParams;
 use deun_lib::strategy::rotation::state_machine::{
-    should_defer_for_settlement, step, ObservedLegs, RotationCommand, RotationEvent, RotationPhase,
-    RotationState, SettlementDeferInput, TAKE_PROFIT_MIN_HOLD_SEC, TRADING_BOUND_PAUSE_MINUTES,
+    should_defer_for_settlement, step, ClosePnlSource, ObservedLegs, RotationCommand,
+    RotationEvent, RotationPhase, RotationState, SettlementDeferInput, TAKE_PROFIT_MIN_HOLD_SEC,
+    TRADING_BOUND_PAUSE_MINUTES,
 };
 use deun_lib::strategy::rotation::timing::{
     BasisMidlineRing, TimingDecision, COLD_START_MAX_ADVERSE_BASIS_BPS,
@@ -311,6 +312,7 @@ struct AbstractRotationKey {
     has_active_symbol: bool,
     has_resume_at: bool,
     has_opened_at: bool,
+    close_urgent: bool,
 }
 
 fn abstract_key(s: &RotationState) -> AbstractRotationKey {
@@ -319,6 +321,7 @@ fn abstract_key(s: &RotationState) -> AbstractRotationKey {
         has_active_symbol: s.active_symbol.is_some(),
         has_resume_at: s.resume_at_ms.is_some(),
         has_opened_at: s.opened_at_ms.is_some(),
+        close_urgent: s.close_urgent,
     }
 }
 
@@ -356,6 +359,9 @@ fn build_event_alphabet(
         next_settlement_carry_bps: None,
         auto_hold_min: None,
         auto_hold_max: None,
+        has_executable_close_pnl: true,
+        close_pnl_source: ClosePnlSource::ExecutableL2,
+        executable_close_pnl_usd: Some(0.0),
     };
     let breached_legs = ObservedLegs {
         qty_a: 0.1,
@@ -370,6 +376,9 @@ fn build_event_alphabet(
         next_settlement_carry_bps: None,
         auto_hold_min: None,
         auto_hold_max: None,
+        has_executable_close_pnl: false,
+        close_pnl_source: ClosePnlSource::MarkPriceFallback,
+        executable_close_pnl_usd: None,
     };
     let tp_legs = ObservedLegs {
         qty_a: 0.1,
@@ -384,6 +393,9 @@ fn build_event_alphabet(
         next_settlement_carry_bps: None,
         auto_hold_min: None,
         auto_hold_max: None,
+        has_executable_close_pnl: true,
+        close_pnl_source: ClosePnlSource::ExecutableL2,
+        executable_close_pnl_usd: Some(50.0),
     };
     let imbalanced_legs = ObservedLegs {
         qty_a: 0.1,
@@ -398,6 +410,9 @@ fn build_event_alphabet(
         next_settlement_carry_bps: None,
         auto_hold_min: None,
         auto_hold_max: None,
+        has_executable_close_pnl: false,
+        close_pnl_source: ClosePnlSource::MarkPriceFallback,
+        executable_close_pnl_usd: None,
     };
 
     vec![
@@ -525,6 +540,13 @@ fn build_event_alphabet(
                 current_net_apr_pct: Some(50.0),
                 next_funding_time_ms: None,
                 switch_migration_justified: false,
+            },
+        ),
+        (
+            "RevertClosingToHolding",
+            RotationEvent::RevertClosingToHolding {
+                now_ms: base_now_ms + 2_500,
+                reason: "l2_recheck_miss".into(),
             },
         ),
         (
@@ -672,6 +694,30 @@ fn rotation_state_machine_exhaustive_bfs_invariants() {
                     "unexpected transition into Idle with stale active_symbol from {:?} + {ev_name}",
                     state.phase
                 );
+            }
+
+            // Invariant 6: RevertClosingToHolding reverts non-urgent Closing -> Holding preserving
+            // cycle accounting fields, while urgent Closing (close_urgent == true) NEVER reverts.
+            if ev_name == "RevertClosingToHolding" && state.phase == RotationPhase::Closing {
+                if state.close_urgent {
+                    assert_eq!(
+                        next.phase,
+                        RotationPhase::Closing,
+                        "urgent Closing must NEVER revert on RevertClosingToHolding"
+                    );
+                } else {
+                    assert_eq!(
+                        next.phase,
+                        RotationPhase::Holding,
+                        "non-urgent Closing must revert to Holding on RevertClosingToHolding"
+                    );
+                    assert_eq!(next.opened_at_ms, state.opened_at_ms);
+                    assert_eq!(next.accrued_funding_usd, state.accrued_funding_usd);
+                    assert_eq!(next.entry_fee_usd, state.entry_fee_usd);
+                    assert_eq!(next.cycle_count, state.cycle_count);
+                    assert!(next.close_reason.is_none());
+                    assert!(next.wait_started_ms.is_none());
+                }
             }
 
             let key = abstract_key(&next);
@@ -2802,4 +2848,158 @@ fn inv27_arcus_reduce_only_exempt_from_mark_deviation_guard() {
             Ok(())
         })
         .expect("INV-27 proptest failed");
+}
+
+/// INV-28: `RotationEvent::RevertClosingToHolding` cleanly reverts non-urgent `Closing`
+/// back to `Holding` while preserving `opened_at_ms`, `accrued_funding_usd`, `entry_fee_usd`,
+/// and `cycle_count`; urgent `Closing` (`close_urgent == true`) NEVER reverts.
+#[test]
+fn inv28_revert_closing_to_holding_and_urgent_guard() {
+    let params = RotationParams::default();
+    let non_urgent = RotationState {
+        phase: RotationPhase::Closing,
+        active_symbol: Some("BTC".into()),
+        leg_a_symbol: Some("BTC".into()),
+        leg_b_symbol: Some("BTC".into()),
+        close_urgent: false,
+        opened_at_ms: Some(1_000_000),
+        wait_started_ms: Some(1_100_000),
+        accrued_funding_usd: 12.34,
+        entry_fee_usd: Some(1.56),
+        cycle_count: 7,
+        close_reason: Some("take_profit".into()),
+        ..RotationState::default()
+    };
+    let (reverted, _) = step(
+        &non_urgent,
+        RotationEvent::RevertClosingToHolding {
+            now_ms: 1_200_000,
+            reason: "l2_recheck_failed".into(),
+        },
+        &params,
+    );
+    assert_eq!(reverted.phase, RotationPhase::Holding);
+    assert_eq!(reverted.opened_at_ms, Some(1_000_000));
+    assert!((reverted.accrued_funding_usd - 12.34).abs() < 1e-12);
+    assert_eq!(reverted.entry_fee_usd, Some(1.56));
+    assert_eq!(reverted.cycle_count, 7);
+    assert!(reverted.close_reason.is_none());
+    assert!(reverted.wait_started_ms.is_none());
+    assert!(!reverted.close_urgent);
+
+    let urgent = RotationState {
+        close_urgent: true,
+        close_reason: Some("omega_elastic_tp".into()),
+        ..non_urgent
+    };
+    let (kept, cmds) = step(
+        &urgent,
+        RotationEvent::RevertClosingToHolding {
+            now_ms: 1_200_000,
+            reason: "l2_recheck_failed".into(),
+        },
+        &params,
+    );
+    assert_eq!(kept.phase, RotationPhase::Closing);
+    assert!(kept.close_urgent);
+    assert_eq!(kept.close_reason.as_deref(), Some("omega_elastic_tp"));
+    assert_eq!(kept.opened_at_ms, Some(1_000_000));
+    assert!((kept.accrued_funding_usd - 12.34).abs() < 1e-12);
+    assert_eq!(kept.entry_fee_usd, Some(1.56));
+    assert_eq!(kept.cycle_count, 7);
+    assert!(cmds.is_empty());
+}
+
+/// INV-29: `PairLeaseManager` `LeasePhase` lifecycle (`Pending -> Holding -> Closing -> Rescuing
+/// -> Settling`) and 3-second `POST_CLOSE_SETTLE_DEBOUNCE_MS` settling cooldown invariant.
+#[test]
+fn inv29_pair_lease_phase_and_settling_cooldown() {
+    use deun_lib::strategy::arbiter::{
+        LeaseAcquireRequest, LeasePhase, PairAccess, PairLeaseManager,
+        POST_CLOSE_SETTLE_DEBOUNCE_MS,
+    };
+
+    assert_eq!(POST_CLOSE_SETTLE_DEBOUNCE_MS, 3_000);
+    let mgr = PairLeaseManager::new();
+    let t0 = 1_700_000_000_000i64;
+
+    let req_a = LeaseAcquireRequest {
+        acc_a: "acc-a",
+        acc_b: "acc-b",
+        strategy_id: "strat-a",
+        kind: "spread",
+        symbol: "BTC",
+        master_enabled: true,
+        record_only: false,
+    };
+    let req_b = LeaseAcquireRequest {
+        acc_a: "acc-a",
+        acc_b: "acc-b",
+        strategy_id: "strat-b",
+        kind: "rotation",
+        symbol: "BTC",
+        master_enabled: true,
+        record_only: false,
+    };
+
+    // Pending -> Holding
+    {
+        let mut guard = mgr.try_acquire_pending_at(req_a, t0).expect("acquire Pending");
+        assert_eq!(
+            mgr.get("acc-a", "acc-b").map(|l| l.phase),
+            Some(LeasePhase::Pending)
+        );
+        guard.commit();
+    }
+    assert_eq!(
+        mgr.get("acc-a", "acc-b").map(|l| l.phase),
+        Some(LeasePhase::Holding)
+    );
+
+    // Holding -> Closing -> Rescuing
+    assert!(mgr.set_phase("acc-a", "acc-b", "strat-a", LeasePhase::Closing));
+    assert_eq!(
+        mgr.get("acc-a", "acc-b").map(|l| l.phase),
+        Some(LeasePhase::Closing)
+    );
+    assert!(mgr.set_phase("acc-a", "acc-b", "strat-a", LeasePhase::Rescuing));
+    assert_eq!(
+        mgr.get("acc-a", "acc-b").map(|l| l.phase),
+        Some(LeasePhase::Rescuing)
+    );
+
+    // Enter 3s Settling cooldown
+    assert!(mgr.begin_settling("acc-a", "acc-b", "strat-a", t0));
+    assert_eq!(
+        mgr.get("acc-a", "acc-b").map(|l| l.phase),
+        Some(LeasePhase::Settling)
+    );
+    assert_eq!(
+        mgr.get("acc-a", "acc-b").and_then(|l| l.settling_until_ms),
+        Some(t0 + POST_CLOSE_SETTLE_DEBOUNCE_MS as i64)
+    );
+
+    // During [t0, t0 + 2_999], NO sibling (or self) may acquire a lease.
+    for dt in [0i64, 1_500, 2_999] {
+        assert!(matches!(
+            mgr.check_access_at("acc-a", "acc-b", "strat-b", t0 + dt),
+            PairAccess::BlockedBySibling(_)
+        ));
+        assert!(mgr.try_acquire_pending_at(req_b, t0 + dt).is_err());
+        assert!(mgr.try_acquire_pending_at(req_a, t0 + dt).is_err());
+    }
+
+    // At t0 + 3_000ms, pair becomes Vacant and sibling can acquire Pending.
+    let t_after = t0 + POST_CLOSE_SETTLE_DEBOUNCE_MS as i64;
+    assert_eq!(
+        mgr.check_access_at("acc-a", "acc-b", "strat-b", t_after),
+        PairAccess::Vacant
+    );
+    let _guard_b = mgr
+        .try_acquire_pending_at(req_b, t_after)
+        .expect("sibling acquires after 3s settling");
+    assert_eq!(
+        mgr.get("acc-a", "acc-b").map(|l| (l.owner_strategy_id, l.phase)),
+        Some(("strat-b".to_string(), LeasePhase::Pending))
+    );
 }

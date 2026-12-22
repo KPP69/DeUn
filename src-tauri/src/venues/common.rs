@@ -1236,6 +1236,8 @@ impl VenueBase {
                 commit_snapshot(&mut snap_guard, &payload.positions, payload.pnl_usd, held_sticky);
             }
             *crate::core::util::lock_recover(&self.last_error) = None;
+            // Lock order: `SyncManager.live -> ReconcileState -> OrderStore (ephemeral leaf)`.
+            self.orders.note_snapshot(&self.account_id, started);
             (live, held_sticky)
         };
         if held_sticky {
@@ -1251,7 +1253,6 @@ impl VenueBase {
             }
         }
         record_rest_state(&self.rest_ok, &self.last_rest_rtt, true, Some(rtt));
-        self.orders.note_snapshot(&self.account_id, started);
         self.bus.publish(crate::bus::AppEvent::AccountLive(live));
         true
     }
@@ -1336,12 +1337,12 @@ impl VenueBase {
         sync: Option<&crate::market::sync::SyncManager>,
         is_snapshot: bool,
         note_reconcile: bool,
+        recv: Instant,
         mut on_applied: F,
     ) -> Option<crate::core::types::AccountLive>
     where
         F: FnMut(&crate::core::types::TradeInfo, Instant),
     {
-        let now = Instant::now();
         let mut any_applied = false;
         let mut latest_live = None;
         for f in fills {
@@ -1350,26 +1351,34 @@ impl VenueBase {
             } else {
                 format!("{}:{}", f.timestamp, f.quantity.to_bits())
             };
-            let delta = self.orders.note_applied_trade_fill(
+            let (order_key, alias_key) = if !f.order_id.is_empty() {
+                let alias = (!f.client_order_id.is_empty() && f.client_order_id != f.order_id)
+                    .then_some(f.client_order_id.as_str());
+                (f.order_id.as_str(), alias)
+            } else {
+                (f.client_order_id.as_str(), None)
+            };
+            let delta = self.orders.note_applied_trade_fill_with_alias(
                 &self.account_id,
-                &f.order_id,
+                order_key,
+                alias_key,
                 &trade_key,
                 f.quantity,
             );
-            if !is_snapshot && delta > 1e-12 && self.orders.fill_fresh(&self.account_id, now) {
+            if !is_snapshot && delta > 1e-12 && self.orders.fill_fresh(&self.account_id, recv) {
                 any_applied = true;
                 if let Some(sync) = sync {
                     if let Some(live) =
                         sync.apply_fill(&self.account_id, &f.symbol, &f.side, delta, f.price)
                     {
-                        on_applied(f, now);
+                        on_applied(f, recv);
                         latest_live = Some(live);
                     }
                 }
             }
         }
         if note_reconcile && !is_snapshot && any_applied {
-            self.reconcile.note_fill(&self.account_id);
+            self.reconcile.note_fill_at(&self.account_id, recv);
         }
         latest_live
     }

@@ -361,6 +361,12 @@ impl EventBus {
                 }
             }
         }
+        match line.level.as_str() {
+            "error" => tracing::error!(target: "deun_lib::bus", "[{}] {}", line.source, line.message),
+            "warn" => tracing::warn!(target: "deun_lib::bus", "[{}] {}", line.source, line.message),
+            "info" => tracing::info!(target: "deun_lib::bus", "[{}] {}", line.source, line.message),
+            _ => {}
+        }
         self.publish(AppEvent::Log(line));
     }
 

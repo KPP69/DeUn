@@ -485,26 +485,54 @@ impl OrderStore {
             .contains(cloid)
     }
 
-    /// Resolve a watermark lookup key `(account_id, order_key)` to its canonical
-    /// key (`order_id` when bound, otherwise `order_key`) plus an optional alias
-    /// (`cloid`) whose pre-binding watermark should be merged before computing delta.
+    /// Resolve a watermark lookup key `(account_id, order_key)` (plus an optional
+    /// caller-supplied alias such as `client_order_id` or `order_id` when known
+    /// before `OrderStore` binding finishes) to its canonical key (`order_id`
+    /// when bound, otherwise `order_key`) plus all alias keys whose pre-binding
+    /// watermarks should be merged before computing delta.
     /// Acquires `core` read lock and drops it BEFORE callers lock `fills`.
-    fn resolve_watermark_keys(&self, account_id: &str, order_key: &str) -> (String, Option<String>) {
+    fn resolve_watermark_keys_with_alias(
+        &self,
+        account_id: &str,
+        order_key: &str,
+        extra_alias: Option<&str>,
+    ) -> (String, Vec<String>) {
         let core = crate::core::util::read_recover(&self.core);
-        if let Some(o) = core.orders.get(order_key) {
-            if o.account_id == account_id && !o.order_id.is_empty() && o.order_id != order_key {
-                return (o.order_id.clone(), Some(order_key.to_string()));
+        let mut canonical = order_key.to_string();
+        let mut aliases: Vec<String> = Vec::new();
+        let mut push_alias = |k: &str, canon: &str| {
+            if !k.is_empty() && k != canon && !aliases.iter().any(|a| a == k) {
+                aliases.push(k.to_string());
+            }
+        };
+
+        let candidates = [Some(order_key), extra_alias.filter(|a| !a.is_empty())];
+        for cand in candidates.into_iter().flatten() {
+            if let Some(o) = core.orders.get(cand) {
+                if o.account_id == account_id && !o.order_id.is_empty() {
+                    if o.order_id != canonical {
+                        let prev = std::mem::replace(&mut canonical, o.order_id.clone());
+                        push_alias(&prev, &canonical);
+                    }
+                    push_alias(cand, &canonical);
+                }
+            }
+            if let Some(cloid) = core
+                .oid_to_cloid
+                .get(&(account_id.to_string(), cand.to_string()))
+            {
+                if cand != canonical {
+                    let prev = std::mem::replace(&mut canonical, cand.to_string());
+                    push_alias(&prev, &canonical);
+                }
+                push_alias(cloid, &canonical);
             }
         }
-        if let Some(cloid) = core
-            .oid_to_cloid
-            .get(&(account_id.to_string(), order_key.to_string()))
-        {
-            if !cloid.is_empty() && cloid != order_key {
-                return (order_key.to_string(), Some(cloid.clone()));
-            }
+        for cand in candidates.into_iter().flatten() {
+            push_alias(cand, &canonical);
         }
-        (order_key.to_string(), None)
+        aliases.retain(|a| a != &canonical);
+        (canonical, aliases)
     }
 
     fn merge_watermark_alias_locked(
@@ -519,8 +547,22 @@ impl OrderStore {
                     let dst = m
                         .entry((account_id.to_string(), canonical_key.to_string()))
                         .or_default();
-                    dst.applied_cum_qty = dst.applied_cum_qty.max(old.applied_cum_qty);
-                    dst.ws_fill_sum = dst.ws_fill_sum.max(old.ws_fill_sum);
+                    let disjoint_ws = !dst.seen_trade_ids.is_empty()
+                        && !old.seen_trade_ids.is_empty()
+                        && dst.seen_trade_ids.is_disjoint(&old.seen_trade_ids);
+                    if disjoint_ws {
+                        dst.ws_fill_sum += old.ws_fill_sum;
+                        dst.applied_cum_qty = dst
+                            .applied_cum_qty
+                            .max(old.applied_cum_qty)
+                            .max(dst.ws_fill_sum);
+                    } else {
+                        dst.ws_fill_sum = dst.ws_fill_sum.max(old.ws_fill_sum);
+                        dst.applied_cum_qty = dst
+                            .applied_cum_qty
+                            .max(old.applied_cum_qty)
+                            .max(dst.ws_fill_sum);
+                    }
                     for tid in old.seen_trade_ids {
                         dst.seen_trade_ids.insert(tid);
                     }
@@ -535,10 +577,24 @@ impl OrderStore {
     /// Preserved across `note_snapshot`; pruned boundedly (`MAX_FILL_WATERMARKS`)
     /// and when terminal orders are evicted.
     pub fn note_applied_cum_fill(&self, account_id: &str, order_key: &str, cum_qty: f64) -> f64 {
+        self.note_applied_cum_fill_with_alias(account_id, order_key, None, cum_qty)
+    }
+
+    /// Same as [`note_applied_cum_fill`], also merging any watermark recorded
+    /// under `alias_key` (e.g. `cloid` when reconciling by `order_id` or vice versa)
+    /// even before the binding is persisted in `OrderStore`.
+    pub fn note_applied_cum_fill_with_alias(
+        &self,
+        account_id: &str,
+        order_key: &str,
+        alias_key: Option<&str>,
+        cum_qty: f64,
+    ) -> f64 {
         if !cum_qty.is_finite() || cum_qty <= 0.0 || order_key.is_empty() {
             return 0.0;
         }
-        let (canonical, alias) = self.resolve_watermark_keys(account_id, order_key);
+        let (canonical, aliases) =
+            self.resolve_watermark_keys_with_alias(account_id, order_key, alias_key);
         let seq = self
             .fill_watermark_seq
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
@@ -547,12 +603,14 @@ impl OrderStore {
         let mut ledger = crate::core::util::write_recover(&self.fills);
         self.has_watermarks
             .store(true, std::sync::atomic::Ordering::Release);
-        Self::merge_watermark_alias_locked(
-            &mut ledger.watermarks,
-            account_id,
-            &canonical,
-            alias.as_deref(),
-        );
+        for alias in &aliases {
+            Self::merge_watermark_alias_locked(
+                &mut ledger.watermarks,
+                account_id,
+                &canonical,
+                Some(alias.as_str()),
+            );
+        }
         let delta = {
             let entry = ledger.watermarks.entry(key.clone()).or_default();
             entry.last_seq = seq;
@@ -581,10 +639,25 @@ impl OrderStore {
         trade_key: &str,
         fill_qty: f64,
     ) -> f64 {
+        self.note_applied_trade_fill_with_alias(account_id, order_key, None, trade_key, fill_qty)
+    }
+
+    /// Same as [`note_applied_trade_fill`], also merging any watermark recorded
+    /// under `alias_key` (e.g. `client_order_id` when `order_id` is passed) even
+    /// before `OrderStore` binds `order_id <-> client_order_id`.
+    pub fn note_applied_trade_fill_with_alias(
+        &self,
+        account_id: &str,
+        order_key: &str,
+        alias_key: Option<&str>,
+        trade_key: &str,
+        fill_qty: f64,
+    ) -> f64 {
         if !fill_qty.is_finite() || fill_qty <= 0.0 || order_key.is_empty() {
             return 0.0;
         }
-        let (canonical, alias) = self.resolve_watermark_keys(account_id, order_key);
+        let (canonical, aliases) =
+            self.resolve_watermark_keys_with_alias(account_id, order_key, alias_key);
         let seq = self
             .fill_watermark_seq
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
@@ -593,12 +666,14 @@ impl OrderStore {
         let mut ledger = crate::core::util::write_recover(&self.fills);
         self.has_watermarks
             .store(true, std::sync::atomic::Ordering::Release);
-        Self::merge_watermark_alias_locked(
-            &mut ledger.watermarks,
-            account_id,
-            &canonical,
-            alias.as_deref(),
-        );
+        for alias in &aliases {
+            Self::merge_watermark_alias_locked(
+                &mut ledger.watermarks,
+                account_id,
+                &canonical,
+                Some(alias.as_str()),
+            );
+        }
         let delta = {
             let entry = ledger.watermarks.entry(key.clone()).or_default();
             entry.last_seq = seq;
@@ -3331,6 +3406,71 @@ mod prop_tests {
         o2.status = OrderStatus::Open;
         store.insert(o2);
         assert!((store.note_applied_trade_fill("acc-1", "oid-100", "tid-2", 2.0)).abs() < 1e-9);
+    }
+
+    #[test]
+    fn disjoint_partial_fills_across_unbound_alias_do_not_overcount() {
+        let store = OrderStore::new();
+        let acc = "lighter-acc";
+        let d1 = store.note_applied_trade_fill(acc, "100", "tid-1", 10.0);
+        assert!((d1 - 10.0).abs() < 1e-9);
+        // Pre-binding cum_fill under cloid with alias moves tid-1 to "c1"
+        let d2 = store.note_applied_cum_fill_with_alias(acc, "c1", Some("100"), 10.0);
+        assert!(d2.abs() < 1e-9);
+        // Second partial WS fill arrives under "100" before place_order binds "c1"<->"100"
+        let d3 = store.note_applied_trade_fill(acc, "100", "tid-2", 13.06);
+        assert!((d3 - 13.06).abs() < 1e-9);
+        // Binding merges disjoint partial fills: 10.0 + 13.06 = 23.06
+        store.migrate_fill_watermark(acc, "c1", "100");
+        // Subsequent REST cum_fill = 23.06 must apply 0.0 (never re-applying 10.0 -> 33.06)
+        let d4 = store.note_applied_cum_fill_with_alias(acc, "c1", Some("100"), 23.06);
+        assert!(d4.abs() < 1e-9, "expected 0.0 delta, got {d4}");
+    }
+
+    #[test]
+    fn lit_46_12_out_of_order_ws_trade_and_cloid_cum_fill_apply_once() {
+        let store = OrderStore::new();
+        // 1. Out-of-order WS trade fill arrives keyed by order_id BEFORE place_order binds order_id <-> cloid.
+        let mut total_applied = store.note_applied_trade_fill_with_alias(
+            "acc-lit",
+            "lit-oid-42",
+            Some("0xcloid-lit-42"),
+            "tid-lit-1",
+            23.06,
+        );
+        assert!((total_applied - 23.06).abs() < 1e-12);
+
+        // 2. Duplicate WS trade fill before binding (even if keyed by cloid with oid as alias) must not double-count.
+        total_applied += store.note_applied_trade_fill_with_alias(
+            "acc-lit",
+            "0xcloid-lit-42",
+            Some("lit-oid-42"),
+            "tid-lit-1",
+            23.06,
+        );
+        assert!((total_applied - 23.06).abs() < 1e-12);
+
+        // 3. REST/WS cum_fill keyed by cloid BEFORE binding, carrying oid alias, must not double-count.
+        total_applied += store.note_applied_cum_fill_with_alias(
+            "acc-lit",
+            "0xcloid-lit-42",
+            Some("lit-oid-42"),
+            23.06,
+        );
+        assert!((total_applied - 23.06).abs() < 1e-12);
+
+        // 4. place_order binds cloid <-> order_id in OrderStore.
+        let mut o = super::tests::sample_order("0xcloid-lit-42", OrderStatus::Open, 1_000);
+        o.account_id = "acc-lit".into();
+        o.order_id = "lit-oid-42".into();
+        store.insert(o);
+
+        // 5. Post-binding REST/WS cum_fill keyed by cloid (no explicit alias) still yields 0.0 delta.
+        total_applied += store.note_applied_cum_fill("acc-lit", "0xcloid-lit-42", 23.06);
+        assert!(
+            (total_applied - 23.06).abs() < 1e-12,
+            "must apply 23.06 exactly once (never 46.12), got {total_applied}"
+        );
     }
 
     #[test]

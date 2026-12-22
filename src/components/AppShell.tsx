@@ -71,7 +71,7 @@ export default function AppShell({
             </Button>
           </div>
         </header>
-        <main className="flex-1 min-w-0 overflow-y-auto px-5 py-4">{children}</main>
+        <main className="flex-1 min-w-0 overflow-y-auto [overflow-anchor:none] px-5 py-4">{children}</main>
         {consoleOpen && (
           <Suspense fallback={null}>
             <ConsoleDrawer open={consoleOpen} onClose={() => setConsoleOpen(false)} />

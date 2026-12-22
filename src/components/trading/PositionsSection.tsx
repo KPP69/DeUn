@@ -192,7 +192,7 @@ function StrategyGroupCard({
         className="relative pos-grid px-4 py-3 cursor-pointer hover:bg-ds-hover/70 transition-colors"
       >
         <span className={`absolute left-0 top-0 bottom-0 w-0.5 ${accentCls}`} />
-        <div className="min-w-0">
+        <div className="min-w-0 overflow-hidden">
           <div className="flex items-center gap-1.5">
             <Chevron rotated={isCollapsed} className="text-ds-accent" />
             <span className="font-semibold text-sm text-ds-text-1 tracking-tight truncate">{baseSym}</span>
@@ -200,7 +200,7 @@ function StrategyGroupCard({
           </div>
           <div className="pl-4 text-xs text-ds-text-3 mt-0.5">{KIND_LABEL[strat.kind] ?? strat.kind} · {rows.length}腿</div>
         </div>
-        <div>
+        <div className="min-w-0 overflow-hidden">
           {isHedged ? (
             <span className="inline-flex items-center gap-1.5 text-[11px] text-ds-up whitespace-nowrap">
               <span className="w-1.5 h-1.5 rounded-full bg-ds-up shrink-0" />
@@ -210,19 +210,19 @@ function StrategyGroupCard({
             <Badge tone="warn">敞口 {netExposure > 0 ? "+" : ""}{fmtQty(netExposure)}</Badge>
           )}
         </div>
-        <div className="num">
+        <div className="num min-w-0 overflow-hidden">
           <div className="text-sm font-medium text-ds-text-1 whitespace-nowrap">
             {qtySummary}{" "}
             {avgNotional > 0 && <span className="text-xs font-normal text-ds-text-3">{fmtNotional(1, avgNotional)}</span>}
           </div>
           {qtySub}
         </div>
-        <div className="num min-w-0">{metricCol}</div>
-        <div className="num">
+        <div className="num min-w-0 overflow-hidden">{metricCol}</div>
+        <div className="num min-w-0 overflow-hidden">
           <div className={`text-sm font-semibold ${pnlMain.cls}`}>{pnlMain.text}</div>
           {pnlSub}
         </div>
-        <div onClick={(e) => e.stopPropagation()}>
+        <div className="min-w-0 overflow-hidden" onClick={(e) => e.stopPropagation()}>
           <Button
             variant="danger"
             size="sm"
@@ -271,26 +271,26 @@ function PositionLegRow({
       className={`pos-grid px-4 py-2 border-t border-ds-line/55 bg-ds-bg-2 hover:bg-ds-hover/60 transition-colors text-xs${onClick ? " cursor-pointer" : ""}`}
     >
       {showQuote ? (
-        <div className="relative pl-3 min-w-0 truncate">
+        <div className="relative pl-3 min-w-0 overflow-hidden truncate">
           <span className="absolute left-0 top-0.5 bottom-0.5 w-0.5 rounded-full bg-ds-line-strong" />
           <span className="text-ds-text-1 font-medium">{venueLabel}</span>
           {parsed?.quote && <span className="text-ds-text-3 ml-1.5 text-[11px]">{parsed.quote}</span>}
         </div>
       ) : (
-        <div className="min-w-0 flex items-center gap-2 truncate">
+        <div className="min-w-0 overflow-hidden flex items-center gap-2 truncate">
           <span className="text-ds-text-1 font-medium truncate">{venueLabel}</span>
           <SymbolLabel symbol={p.symbol} exchangeId={p.adapterId} />
         </div>
       )}
-      <div>
+      <div className="min-w-0 overflow-hidden">
         <Badge variant="tag" tone={p.side === "long" ? "up" : "down"}>{p.side === "long" ? "多" : "空"}</Badge>
       </div>
-      <div className="num text-ds-text-1 font-medium whitespace-nowrap">
+      <div className="num text-ds-text-1 font-medium whitespace-nowrap min-w-0 overflow-hidden">
         {fmtQty(Math.abs(p.qty))}{" "}
         {legNotional && <span className="text-[11px] font-normal text-ds-text-3">{legNotional}</span>}
       </div>
-      <div className="num leg-detail-grid">
-        <span className="whitespace-nowrap">
+      <div className="num leg-detail-grid min-w-0 overflow-hidden">
+        <span className="whitespace-nowrap min-w-0 overflow-hidden">
           <SplitPair
             left={fmtPrice(p.entryPrice)}
             right={fmtPrice(p.markPrice)}
@@ -302,8 +302,8 @@ function PositionLegRow({
         {middleCol}
         {rightDetailCol}
       </div>
-      <div className={`num font-medium ${lf.cls}`}>{lf.text}</div>
-      {actionCol}
+      <div className={`num font-medium min-w-0 overflow-hidden ${lf.cls}`}>{lf.text}</div>
+      <div className="min-w-0 overflow-hidden">{actionCol}</div>
     </div>
   );
 }
@@ -477,7 +477,7 @@ function RotationGroupCard({
             p={p}
             venueLabel={venueName(p.adapterId)}
             middleCol={
-              <span className="flex items-center gap-1 whitespace-nowrap">
+              <span className="flex items-center gap-1 whitespace-nowrap min-w-0 overflow-hidden">
                 {ratePct == null ? (
                   <span className="text-ds-text-3">—</span>
                 ) : receives == null ? (
@@ -493,7 +493,10 @@ function RotationGroupCard({
               </span>
             }
             rightDetailCol={
-              <span className="text-[11px] text-ds-text-3 whitespace-nowrap">
+              <span
+                className="block min-w-0 overflow-hidden truncate text-[11px] text-ds-text-3"
+                title={`SL ${prot.sl != null ? fmtPrice(prot.sl) : protectExpected ? "待补挂" : "—"} · TP ${prot.tp != null ? fmtPrice(prot.tp) : protectExpected ? "待补挂" : "—"}`}
+              >
                 <ProtTriggerText label="SL" value={prot.sl} protectExpected={protectExpected} /> ·{" "}
                 <ProtTriggerText label="TP" value={prot.tp} protectExpected={protectExpected} />
               </span>
@@ -611,14 +614,14 @@ function ManualGroupCard({
         onKeyDown={(e) => toggleKeyDown(e, onToggle)}
         className="pos-grid px-4 py-2.5 cursor-pointer hover:bg-ds-hover/70 transition-colors"
       >
-        <div className="flex items-center gap-1.5">
+        <div className="flex items-center gap-1.5 min-w-0 overflow-hidden">
           <Chevron rotated={isCollapsed} className="text-ds-text-2" />
-          <span className="font-semibold text-sm text-ds-text-1">手动持仓</span>
+          <span className="font-semibold text-sm text-ds-text-1 truncate">手动持仓</span>
         </div>
-        <div className="text-xs text-ds-text-3">{rows.length} 笔</div>
+        <div className="text-xs text-ds-text-3 min-w-0 overflow-hidden">{rows.length} 笔</div>
         <div />
         <div />
-        <div className={`num text-sm font-semibold ${totalFmt.cls}`}>{totalFmt.text}</div>
+        <div className={`num text-sm font-semibold min-w-0 overflow-hidden ${totalFmt.cls}`}>{totalFmt.text}</div>
         <div />
       </div>
 
@@ -642,14 +645,18 @@ function ManualGroupCard({
                       onKeyDown={(e) => toggleKeyDown(e, () => onToggleExpand(key), true)}
                       rightDetailCol={
                         <span
-                          className="text-[11px] text-ds-text-3 whitespace-nowrap"
+                          className="block min-w-0 overflow-hidden truncate text-[11px] text-ds-text-3"
                           onClick={(e) => {
                             if (hasProt && act) {
                               e.stopPropagation();
                               onProtect(p);
                             }
                           }}
-                          title={hasProt ? "点击编辑止盈止损" : undefined}
+                          title={
+                            hasProt
+                              ? `SL ${prot.sl != null ? fmtPrice(prot.sl) : "—"} · TP ${prot.tp != null ? fmtPrice(prot.tp) : "—"}（点击编辑止盈止损）`
+                              : undefined
+                          }
                         >
                           {hasProt ? (
                             <>
@@ -662,7 +669,7 @@ function ManualGroupCard({
                         </span>
                       }
                       actionCol={
-                        <div className="flex items-center justify-end gap-1 whitespace-nowrap" onClick={(e) => e.stopPropagation()}>
+                        <div className="flex items-center gap-1 whitespace-nowrap min-w-0 overflow-hidden" onClick={(e) => e.stopPropagation()}>
                           <Button variant="danger" size="sm" disabled={!act} onClick={() => onClose(p)}>平仓</Button>
                           <Button
                             variant="ghost"

@@ -49,8 +49,8 @@ export default function TradesSection({
     >
       <DataTable
         headers={["时间", "账户 · 交易所", "标的", "方向", "数量", "价格", "手续费", "来源"]}
-        minWidth={860}
-        colWidths={["12%", "18%", "10%", "10%", "10%", "10%", "15%", "15%"]}
+        minWidth={900}
+        colWidths={[116, "auto", 112, 56, 96, 104, 128, 112]}
         rows={sorted.map((f) => {
           const origin =
             originByOrder.get(`${f.accountId}:${f.orderId}`) ??

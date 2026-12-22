@@ -284,7 +284,7 @@ impl HyperliquidAdapter {
             "clearinghouseState" => self.on_clearinghouse_frame(&v["data"], recv),
             "openOrders" => self.on_open_orders_frame(&v["data"]),
             "orderUpdates" => self.on_order_updates_frame(&v["data"]),
-            "userFills" => self.on_user_fills_frame(&v["data"]),
+            "userFills" => self.on_user_fills_frame_at(&v["data"], recv),
             "post" => {
                 let data = &v["data"];
                 let rid = crate::venues::common::id_str(&data["id"]);
@@ -484,12 +484,13 @@ impl HyperliquidAdapter {
                 ts: crate::core::util::now_ms(),
             };
             map.insert(self.account_id.clone(), live.clone());
-            // Acyclic lock order `live -> last_error`.
+            // Acyclic lock order: `SyncManager.live -> ReconcileState -> OrderStore (ephemeral leaf)`
+            // and `live -> last_error`.
+            self.orders.note_snapshot(&self.account_id, recv);
             *self.last_error.lock().unwrap_or_else(|e| e.into_inner()) = None;
             (live, old_positions, margin_changed, positions_changed)
         };
         let (live, old_positions, margin_changed, positions_changed) = outcome;
-        self.orders.note_snapshot(&self.account_id, recv);
         if let Some(old_ps) = old_positions {
             self.log_position_drift(&old_ps, &live.positions);
         }
@@ -617,7 +618,12 @@ impl HyperliquidAdapter {
     /// time); a snapshot replay (`isSnapshot`) only records fills,
     /// never moves positions — the fills it replays are already in the
     /// base. The fill record itself is always appended.
+    #[cfg(test)]
     fn on_user_fills_frame(&self, data: &Value) {
+        self.on_user_fills_frame_at(data, Instant::now());
+    }
+
+    fn on_user_fills_frame_at(&self, data: &Value, recv: Instant) {
         let dex = self.dex_name();
         let has_sibling_hl = !dex.is_empty() && self.has_sibling_main_hl_account();
         let fills: Vec<TradeInfo> = parse_user_fills_frame(data, &self.id, &self.account_id, &|oid| {
@@ -640,6 +646,7 @@ impl HyperliquidAdapter {
             Some(self.sync.as_ref()),
             replay,
             false,
+            recv,
             |f, now| {
                 let mut legs = self.ws_legs.lock().unwrap_or_else(|e| e.into_inner());
                 if coin_matches_dex(&f.symbol, "io") {

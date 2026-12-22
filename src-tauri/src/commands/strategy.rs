@@ -966,7 +966,7 @@ pub async fn analyze_rotation_signals(
     strategy_id: String,
 ) -> Result<crate::strategy::rotation::RotationSignalReport, String> {
     run_strategy_analysis(state, strategy_id, "信号分析", |state, inst| {
-        let params = inst.rotation_params.unwrap_or_default();
+        let params = inst.rotation_params.clone().unwrap_or_default();
         let fees_a = crate::strategy::rotation::exec::account_fees_fraction(
             &state.db,
             &inst.leg_a.account_id,
@@ -975,7 +975,15 @@ pub async fn analyze_rotation_signals(
             &state.db,
             &inst.leg_b.account_id,
         );
-        Ok(crate::strategy::rotation::signal::analyze_rotation_signals_with_pin(
+        let lease = state
+            .pair_leases
+            .get(&inst.leg_a.account_id, &inst.leg_b.account_id);
+        let pin_sym = lease
+            .as_ref()
+            .filter(|l| l.owner_strategy_id == inst.id)
+            .map(|l| l.symbol.as_str())
+            .or(inst.active_symbol.as_deref());
+        let mut report = crate::strategy::rotation::signal::analyze_rotation_signals_with_pin(
             &crate::strategy::rotation::signal::RotationSignalCtx {
                 catalog: &state.catalog,
                 bus: &state.bus,
@@ -986,13 +994,149 @@ pub async fn analyze_rotation_signals(
                 fees_a,
                 fees_b,
                 now_ms: crate::core::util::now_ms(),
-                pin_symbol: inst.active_symbol.as_deref(),
+                pin_symbol: pin_sym,
             },
-        ))
+        );
+        overlay_rotation_holding_report(state, &inst, lease.as_ref(), &mut report);
+        Ok(report)
     })
     .await
 }
 
+
+
+/// Build an authoritative live `HoldingSnapshot` for a strategy that currently
+/// owns the pair's position lease (or holds a live position on the pair).
+fn build_live_holding_snapshot(
+    state: &AppState,
+    inst: &StrategyInstance,
+    lease: Option<&crate::strategy::arbiter::PositionLease>,
+) -> Option<crate::strategy::arbiter::HoldingSnapshot> {
+    let owned_lease = lease.filter(|l| l.owner_strategy_id == inst.id);
+    let sym_base = owned_lease
+        .map(|l| l.symbol.clone())
+        .or_else(|| inst.active_symbol.clone())
+        .or_else(|| {
+            if !inst.leg_a.symbol.is_empty() {
+                Some(
+                    inst.leg_a
+                        .symbol
+                        .split(':')
+                        .next_back()
+                        .unwrap_or(&inst.leg_a.symbol)
+                        .to_string(),
+                )
+            } else {
+                None
+            }
+        })?;
+    let live_a = state.sync.get_live(&inst.leg_a.account_id);
+    let live_b = state.sync.get_live(&inst.leg_b.account_id);
+    let norm = |s: &str| {
+        s.split(':')
+            .next_back()
+            .unwrap_or(s)
+            .split('-')
+            .next()
+            .unwrap_or(s)
+            .to_ascii_uppercase()
+    };
+    let target = norm(&sym_base);
+    let pos_a = live_a.as_ref().and_then(|l| {
+        l.positions
+            .iter()
+            .find(|p| p.qty.abs() > 0.0 && norm(&p.symbol) == target)
+    });
+    let pos_b = live_b.as_ref().and_then(|l| {
+        l.positions
+            .iter()
+            .find(|p| p.qty.abs() > 0.0 && norm(&p.symbol) == target)
+    });
+    if pos_a.is_none() && pos_b.is_none() && owned_lease.is_none() {
+        return None;
+    }
+    let qty_a = pos_a.map(|p| if p.side.eq_ignore_ascii_case("short") { -p.qty.abs() } else { p.qty.abs() }).unwrap_or(0.0);
+    let qty_b = pos_b.map(|p| if p.side.eq_ignore_ascii_case("short") { -p.qty.abs() } else { p.qty.abs() }).unwrap_or(0.0);
+    let qty_base = qty_a.abs().max(qty_b.abs());
+    let mark_px = pos_a
+        .map(|p| p.mark_price)
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .or_else(|| {
+            pos_b
+                .map(|p| p.mark_price)
+                .filter(|v| v.is_finite() && *v > 0.0)
+        })
+        .unwrap_or(0.0);
+    let notional_per_leg_usd = if qty_base > 0.0 && mark_px > 0.0 {
+        qty_base * mark_px
+    } else {
+        0.0
+    };
+    let upnl = pos_a.map(|p| p.unrealized_pnl).unwrap_or(0.0)
+        + pos_b.map(|p| p.unrealized_pnl).unwrap_or(0.0);
+    let margin_used_usd = if inst.kind == "rotation" {
+        inst.rotation_params
+            .as_ref()
+            .map(|rp| rp.margin_per_leg_usd)
+            .unwrap_or(0.0)
+    } else {
+        inst.params.margin_per_leg_usd
+    };
+    let ex_a = crate::core::util::exchange_label(&inst.leg_a.exchange_id);
+    let ex_b = crate::core::util::exchange_label(&inst.leg_b.exchange_id);
+    let direction_label = if qty_a > 0.0 || qty_b < 0.0 {
+        format!("多{ex_a}/空{ex_b}")
+    } else if qty_a < 0.0 || qty_b > 0.0 {
+        format!("空{ex_a}/多{ex_b}")
+    } else {
+        format!("{ex_a}↔{ex_b}")
+    };
+    let phase = owned_lease
+        .map(|l| format!("{:?}", l.phase))
+        .unwrap_or_else(|| "Holding".to_string());
+    Some(crate::strategy::arbiter::HoldingSnapshot {
+        symbol: sym_base,
+        direction_label,
+        qty_base,
+        notional_per_leg_usd,
+        margin_used_usd,
+        unrealized_pnl_usd: upnl,
+        held_since_ms: owned_lease.map(|l| l.acquired_at_ms),
+        phase,
+    })
+}
+
+/// Overlay live holding metadata onto a `RotationSignalReport` so UI command
+/// endpoints reflect real held qty / notional / effective leverage.
+fn overlay_rotation_holding_report(
+    state: &AppState,
+    inst: &StrategyInstance,
+    lease: Option<&crate::strategy::arbiter::PositionLease>,
+    report: &mut crate::strategy::rotation::RotationSignalReport,
+) -> Option<crate::strategy::arbiter::HoldingSnapshot> {
+    let holding = build_live_holding_snapshot(state, inst, lease)?;
+    if holding.qty_base <= 0.0 && lease.filter(|l| l.owner_strategy_id == inst.id).is_none() {
+        return None;
+    }
+    report.active_symbol = Some(holding.symbol.clone());
+    report.active_phase = Some(holding.phase.clone());
+    let eff_lev = if holding.margin_used_usd > 0.0 && holding.notional_per_leg_usd > 0.0 {
+        holding.notional_per_leg_usd / holding.margin_used_usd
+    } else {
+        0.0
+    };
+    if let Some(row) = report
+        .rows
+        .iter_mut()
+        .find(|r| r.symbol.eq_ignore_ascii_case(&holding.symbol))
+    {
+        row.is_active_holding = true;
+        row.active_holding_notional_usd = Some(holding.notional_per_leg_usd);
+        row.active_holding_qty = Some(holding.qty_base);
+        row.active_effective_leverage = Some(eff_lev);
+    }
+    Some(holding)
+}
 
 /// Build the full `Vec<StrategyPairView>` with automatic backward-compatible
 /// migration for legacy standalone strategies and live Position Lease metadata.
@@ -1299,7 +1443,8 @@ pub async fn analyze_pair_signals(
 
                 if inst.mode == "auto" {
                     let analysis = build_spread_auto_analysis(&state, inst, &ranked, fees_bps)?;
-                    let cands = crate::strategy::arbiter::adapt_spread_auto_candidates(
+                    let holding = build_live_holding_snapshot(&state, inst, lease.as_ref());
+                    let cands = crate::strategy::arbiter::adapt_spread_auto_candidates_with_holding(
                         inst,
                         &analysis,
                         pair.master_enabled,
@@ -1310,6 +1455,7 @@ pub async fn analyze_pair_signals(
                                 .copied()
                                 .unwrap_or(1.0)
                         },
+                        holding.as_ref(),
                     );
                     all_candidates.extend(cands);
                     spread_legs_label = Some(format!(
@@ -1345,13 +1491,15 @@ pub async fn analyze_pair_signals(
                             .copied()
                             .unwrap_or(1.0)
                     };
-                    let cand = crate::strategy::arbiter::adapt_spread_manual_candidate(
+                    let holding = build_live_holding_snapshot(&state, inst, lease.as_ref());
+                    let cand = crate::strategy::arbiter::adapt_spread_manual_candidate_with_holding(
                         inst,
                         &base_sym,
                         &analysis,
                         pair.master_enabled,
                         lease.as_ref(),
                         eff_lev,
+                        holding.as_ref(),
                     );
                     all_candidates.push(cand);
                     spread_legs_label =
@@ -1374,7 +1522,7 @@ pub async fn analyze_pair_signals(
                     .filter(|l| l.owner_strategy_id == inst.id)
                     .map(|l| l.symbol.as_str())
                     .or(inst.active_symbol.as_deref());
-                let report = crate::strategy::rotation::signal::analyze_rotation_signals_with_pin(
+                let mut report = crate::strategy::rotation::signal::analyze_rotation_signals_with_pin(
                     &crate::strategy::rotation::signal::RotationSignalCtx {
                         catalog: &state.catalog,
                         bus: &state.bus,
@@ -1388,11 +1536,14 @@ pub async fn analyze_pair_signals(
                         pin_symbol: pin_sym,
                     },
                 );
-                let cands = crate::strategy::arbiter::adapt_rotation_candidates(
+                let holding =
+                    overlay_rotation_holding_report(&state, inst, lease.as_ref(), &mut report);
+                let cands = crate::strategy::arbiter::adapt_rotation_candidates_with_holding(
                     inst,
                     &report,
                     pair.master_enabled,
                     lease.as_ref(),
+                    holding.as_ref(),
                 );
                 all_candidates.extend(cands);
                 rotation_report = Some(report);

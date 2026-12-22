@@ -32,6 +32,52 @@ pub const ARBITER_WEIGHT_PROFIT: f64 = 0.40;
 /// preventing every single-strategy leader from flattening to a constant `50.0` score.
 pub const ARBITER_SINGLE_STRATEGY_REF_VOL: f64 = 10.0;
 pub const ARBITER_SINGLE_STRATEGY_REF_PROFIT: f64 = 10.0;
+/// Post-close settling cooldown before a released AB-pair lease becomes `Vacant` for a new entry.
+pub const POST_CLOSE_SETTLE_DEBOUNCE_MS: u64 = 3_000;
+/// Hard display-character cap for `ArbiterCandidate::trigger_summary` so table cells never overflow.
+pub const TRIGGER_SUMMARY_MAX_CHARS: usize = 28;
+
+/// Live holding-ledger snapshot for Tier `"P"` (`持仓中`) rows so the arbiter
+/// renders actual held size / notional / margin / PnL instead of fresh-entry L2 estimates.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct HoldingSnapshot {
+    pub symbol: String,
+    pub direction_label: String,
+    pub qty_base: f64,
+    pub notional_per_leg_usd: f64,
+    pub margin_used_usd: f64,
+    pub unrealized_pnl_usd: f64,
+    pub held_since_ms: Option<i64>,
+    pub phase: String,
+}
+
+/// Lifecycle phase of an exclusive AB-leg position lease (Plane 3 state machine).
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum LeasePhase {
+    Pending,
+    #[default]
+    Holding,
+    Closing,
+    Rescuing,
+    Settling,
+}
+
+/// UTF-8 safe truncation guaranteeing `chars().count() <= max_chars`.
+#[inline]
+pub fn truncate_trigger_summary(s: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    let count = s.chars().count();
+    if count <= max_chars {
+        return s.to_string();
+    }
+    let mut out: String = s.chars().take(max_chars.saturating_sub(1)).collect();
+    out.push('…');
+    out
+}
 
 /// Single key-value proof/diagnostic item displayed in the unified 3-column inline card.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -142,6 +188,8 @@ pub struct PositionLease {
     pub owner_kind: String,
     pub symbol: String,
     pub acquired_at_ms: i64,
+    pub phase: LeasePhase,
+    pub settling_until_ms: Option<i64>,
 }
 
 /// Human-readable label for a strategy kind.
@@ -312,6 +360,7 @@ pub struct PendingLeaseGuard<'a> {
 impl PendingLeaseGuard<'_> {
     pub fn commit(&mut self) {
         self.committed = true;
+        self.mgr.promote_to_holding_by_key(&self.key, &self.strategy_id);
     }
 
     pub fn is_committed(&self) -> bool {
@@ -351,6 +400,12 @@ impl PairLeaseManager {
         Arc::new(Self::default())
     }
 
+    #[inline]
+    fn is_settling_expired(lease: &PositionLease, now: i64) -> bool {
+        lease.phase == LeasePhase::Settling
+            && lease.settling_until_ms.is_some_and(|until| now >= until)
+    }
+
     pub fn get(&self, acc_a: &str, acc_b: &str) -> Option<PositionLease> {
         let key = canonical_pair_key(acc_a, acc_b);
         lock_recover(&self.leases).get(&key).cloned()
@@ -369,7 +424,7 @@ impl PairLeaseManager {
         let map = lock_recover(&self.leases);
         let mut out: HashMap<String, Vec<String>> = HashMap::new();
         for (key, lease) in map.iter() {
-            if lease.symbol.trim().is_empty() {
+            if lease.symbol.trim().is_empty() || lease.phase == LeasePhase::Settling {
                 continue;
             }
             let sym = lease.symbol.to_uppercase();
@@ -385,12 +440,23 @@ impl PairLeaseManager {
         out
     }
 
-    /// Single-source access check for a strategy on `(acc_a, acc_b)`.
-    pub fn check_access(&self, acc_a: &str, acc_b: &str, strategy_id: &str) -> PairAccess {
+    /// Single-source access check for a strategy on `(acc_a, acc_b)` at a given timestamp.
+    /// Expired `Settling` leases are treated as `PairAccess::Vacant`.
+    pub fn check_access_at(
+        &self,
+        acc_a: &str,
+        acc_b: &str,
+        strategy_id: &str,
+        now: i64,
+    ) -> PairAccess {
         let key = canonical_pair_key(acc_a, acc_b);
         let map = lock_recover(&self.leases);
         match map.get(&key) {
             None => PairAccess::Vacant,
+            Some(lease) if Self::is_settling_expired(lease, now) => PairAccess::Vacant,
+            Some(lease) if lease.phase == LeasePhase::Settling => {
+                PairAccess::BlockedBySibling(lease.clone())
+            }
             Some(lease) if lease.owner_strategy_id == strategy_id => {
                 PairAccess::OwnedBySelf(lease.clone())
             }
@@ -398,7 +464,12 @@ impl PairLeaseManager {
         }
     }
 
-    /// True iff `(acc_a, acc_b)` has no lease or is already owned by `strategy_id`.
+    /// Single-source access check for a strategy on `(acc_a, acc_b)`.
+    pub fn check_access(&self, acc_a: &str, acc_b: &str, strategy_id: &str) -> PairAccess {
+        self.check_access_at(acc_a, acc_b, strategy_id, now_ms())
+    }
+
+    /// True iff `(acc_a, acc_b)` has no active lease or is already owned by `strategy_id`.
     pub fn is_vacant_or_owned_by(&self, acc_a: &str, acc_b: &str, strategy_id: &str) -> bool {
         !matches!(
             self.check_access(acc_a, acc_b, strategy_id),
@@ -407,7 +478,7 @@ impl PairLeaseManager {
     }
 
     /// Hydrate a lease on cold start or when an existing persisted holding is detected.
-    /// Does not overwrite an existing lease held by a different strategy.
+    /// Does not overwrite an existing non-expired lease held by a different strategy.
     pub fn hydrate_if_vacant(
         &self,
         acc_a: &str,
@@ -416,26 +487,106 @@ impl PairLeaseManager {
         kind: &str,
         symbol: &str,
     ) {
+        let now = now_ms();
         let key = canonical_pair_key(acc_a, acc_b);
         let mut map = lock_recover(&self.leases);
+        if map
+            .get(&key)
+            .is_some_and(|l| Self::is_settling_expired(l, now))
+        {
+            map.remove(&key);
+        }
         map.entry(key).or_insert_with(|| PositionLease {
             owner_strategy_id: strategy_id.to_string(),
             owner_kind: kind.to_string(),
             symbol: symbol.to_string(),
-            acquired_at_ms: now_ms(),
+            acquired_at_ms: now,
+            phase: LeasePhase::Holding,
+            settling_until_ms: None,
         });
     }
 
-    /// Acquire (or re-enter) an exclusive AB-leg position lease with automatic RAII rollback.
-    ///
-    /// Rules:
-    /// - Rejects when `master_enabled == false` or `record_only == true`.
-    /// - Re-entering an already-owned lease preserves it on `Drop` (`was_existing_owner = true`).
-    /// - Rejects if a sibling strategy in the same AB pair holds the lease.
-    /// - Newly acquired leases auto-release on `Drop` unless `.commit()` is called.
-    pub fn try_acquire_pending<'a>(
+    fn promote_to_holding_by_key(&self, key: &str, strategy_id: &str) -> bool {
+        let mut map = lock_recover(&self.leases);
+        if let Some(lease) = map.get_mut(key) {
+            if lease.owner_strategy_id == strategy_id && lease.phase == LeasePhase::Pending {
+                lease.phase = LeasePhase::Holding;
+                lease.settling_until_ms = None;
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Transition an owned `Pending` lease into `Holding`.
+    pub fn promote_to_holding(&self, acc_a: &str, acc_b: &str, strategy_id: &str) -> bool {
+        let key = canonical_pair_key(acc_a, acc_b);
+        self.promote_to_holding_by_key(&key, strategy_id)
+    }
+
+    /// Transition an owned lease's lifecycle phase (e.g. `Holding -> Closing` or `Rescuing`).
+    /// For `Settling`, use `begin_settling` or `release_to_settling_if_confirmed_flat`.
+    pub fn set_phase(
+        &self,
+        acc_a: &str,
+        acc_b: &str,
+        strategy_id: &str,
+        phase: LeasePhase,
+    ) -> bool {
+        if phase == LeasePhase::Settling {
+            return self.begin_settling(acc_a, acc_b, strategy_id, now_ms());
+        }
+        let key = canonical_pair_key(acc_a, acc_b);
+        let mut map = lock_recover(&self.leases);
+        if let Some(lease) = map.get_mut(&key) {
+            if lease.owner_strategy_id == strategy_id {
+                lease.phase = phase;
+                lease.settling_until_ms = None;
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Transition an owned lease into `LeasePhase::Settling` with a `POST_CLOSE_SETTLE_DEBOUNCE_MS`
+    /// (3-second) cooldown before the pair becomes `Vacant` for a new lease.
+    pub fn begin_settling(
+        &self,
+        acc_a: &str,
+        acc_b: &str,
+        strategy_id: &str,
+        now: i64,
+    ) -> bool {
+        let key = canonical_pair_key(acc_a, acc_b);
+        let mut map = lock_recover(&self.leases);
+        if let Some(lease) = map.get(&key) {
+            if lease.owner_strategy_id != strategy_id {
+                return false;
+            }
+            if lease.phase == LeasePhase::Settling {
+                if Self::is_settling_expired(lease, now) {
+                    map.remove(&key);
+                }
+                return false;
+            }
+        } else {
+            return false;
+        }
+        if let Some(lease) = map.get_mut(&key) {
+            lease.phase = LeasePhase::Settling;
+            lease.settling_until_ms =
+                Some(now.saturating_add(POST_CLOSE_SETTLE_DEBOUNCE_MS as i64));
+            return true;
+        }
+        false
+    }
+
+    /// Acquire (or re-enter) an exclusive AB-leg position lease with automatic RAII rollback,
+    /// evaluated at an explicit timestamp (so tests can verify the 3s `Settling` cooldown deterministically).
+    pub fn try_acquire_pending_at<'a>(
         &'a self,
         req: LeaseAcquireRequest<'_>,
+        now: i64,
     ) -> Result<PendingLeaseGuard<'a>, String> {
         if req.record_only {
             return Err("演练模式不申请持仓租约".to_string());
@@ -445,7 +596,23 @@ impl PairLeaseManager {
         }
         let key = canonical_pair_key(req.acc_a, req.acc_b);
         let mut map = lock_recover(&self.leases);
+        if map
+            .get(&key)
+            .is_some_and(|l| Self::is_settling_expired(l, now))
+        {
+            map.remove(&key);
+        }
         if let Some(existing) = map.get_mut(&key) {
+            if existing.phase == LeasePhase::Settling {
+                let rem_ms = existing
+                    .settling_until_ms
+                    .unwrap_or(now)
+                    .saturating_sub(now);
+                return Err(format!(
+                    "平仓结算冷却中（剩余 {:.1}s）",
+                    (rem_ms.max(0) as f64) / 1000.0
+                ));
+            }
             if existing.owner_strategy_id == req.strategy_id {
                 if !req.symbol.is_empty() {
                     existing.symbol = req.symbol.to_string();
@@ -468,7 +635,9 @@ impl PairLeaseManager {
             owner_strategy_id: req.strategy_id.to_string(),
             owner_kind: req.kind.to_string(),
             symbol: req.symbol.to_string(),
-            acquired_at_ms: now_ms(),
+            acquired_at_ms: now,
+            phase: LeasePhase::Pending,
+            settling_until_ms: None,
         };
         map.insert(key.clone(), lease);
         Ok(PendingLeaseGuard {
@@ -478,6 +647,21 @@ impl PairLeaseManager {
             committed: false,
             was_existing_owner: false,
         })
+    }
+
+    /// Acquire (or re-enter) an exclusive AB-leg position lease with automatic RAII rollback.
+    ///
+    /// Rules:
+    /// - Rejects when `master_enabled == false` or `record_only == true`.
+    /// - Rejects during active 3s `Settling` post-close cooldown.
+    /// - Re-entering an already-owned lease preserves it on `Drop` (`was_existing_owner = true`).
+    /// - Rejects if a sibling strategy in the same AB pair holds the lease.
+    /// - Newly acquired leases auto-release on `Drop` unless `.commit()` is called.
+    pub fn try_acquire_pending<'a>(
+        &'a self,
+        req: LeaseAcquireRequest<'_>,
+    ) -> Result<PendingLeaseGuard<'a>, String> {
+        self.try_acquire_pending_at(req, now_ms())
     }
 
     fn release_by_key_and_owner(&self, key: &str, strategy_id: &str) -> bool {
@@ -497,6 +681,16 @@ impl PairLeaseManager {
     pub fn release_if_confirmed_flat(&self, proof: ConfirmedFlatProof) -> bool {
         let key = canonical_pair_key(&proof.acc_a, &proof.acc_b);
         self.release_by_key_and_owner(&key, &proof.strategy_id)
+    }
+
+    /// Transition the lease into `LeasePhase::Settling` (3s post-close cooldown)
+    /// iff the caller supplies a verified `ConfirmedFlatProof`.
+    pub fn release_to_settling_if_confirmed_flat(
+        &self,
+        proof: ConfirmedFlatProof,
+        now: i64,
+    ) -> bool {
+        self.begin_settling(&proof.acc_a, &proof.acc_b, &proof.strategy_id, now)
     }
 
     /// Release any lease held by `strategy_id` across all pairs (used on delete / leg-change / confirmed manual close).
@@ -548,8 +742,28 @@ pub fn adapt_spread_auto_candidates(
     lease: Option<&PositionLease>,
     leverage_lookup: impl Fn(&str) -> f64,
 ) -> Vec<ArbiterCandidate> {
+    adapt_spread_auto_candidates_with_holding(
+        inst,
+        pool,
+        master_enabled,
+        lease,
+        leverage_lookup,
+        None,
+    )
+}
+
+/// Same as `adapt_spread_auto_candidates`, additionally binding a live `HoldingSnapshot`
+/// for Tier `"P"` (`持仓中`) rows so actual held metrics replace fresh-entry estimates.
+pub fn adapt_spread_auto_candidates_with_holding(
+    inst: &StrategyInstance,
+    pool: &AutoPoolAnalysis,
+    master_enabled: bool,
+    lease: Option<&PositionLease>,
+    leverage_lookup: impl Fn(&str) -> f64,
+    holding: Option<&HoldingSnapshot>,
+) -> Vec<ArbiterCandidate> {
     let margin_per_leg = inst.params.margin_per_leg_usd.max(1.0);
-    let required_margin_usd = 2.0 * margin_per_leg;
+    let default_required_margin_usd = 2.0 * margin_per_leg;
     let slice_frac = inst.params.effective_order_slice_frac();
     let active_for_self = lease
         .filter(|l| l.owner_strategy_id == inst.id)
@@ -565,8 +779,23 @@ pub fn adapt_spread_auto_candidates(
                 leverage_lookup(&e.symbol).max(1.0)
             };
             let eff_lev = fin_or_zero(eff_lev).max(1.0);
-            let leg_notional = fin_or_zero(margin_per_leg * eff_lev * slice_frac).max(0.0);
-            let expected_volume_usd = if e.is_warmup {
+
+            let sym_base = crate::core::symbol::normalize_base_symbol(&e.symbol);
+            let is_holding_this = !inst.record_only
+                && active_for_self.is_some_and(|sym| {
+                    sym.eq_ignore_ascii_case(&e.symbol)
+                        || crate::core::symbol::normalize_base_symbol(sym) == sym_base
+                });
+            let live_hold = if is_holding_this { holding } else { None };
+            let leg_notional = live_hold
+                .map(|h| fin_or_zero(h.notional_per_leg_usd).max(0.0))
+                .filter(|&v| v > 0.0)
+                .unwrap_or_else(|| fin_or_zero(margin_per_leg * eff_lev * slice_frac).max(0.0));
+            let required_margin_usd = live_hold
+                .map(|h| fin_or_zero(h.margin_used_usd).max(0.0))
+                .filter(|&v| v > 0.0)
+                .unwrap_or(default_required_margin_usd);
+            let expected_volume_usd = if e.is_warmup && !is_holding_this {
                 0.0
             } else {
                 fin_or_zero(4.0 * leg_notional).max(0.0)
@@ -575,7 +804,7 @@ pub fn adapt_spread_auto_candidates(
             let lower_clean = fin_or_zero(e.lower_bps.unwrap_or(0.0));
             // Conservative 50%-reversion single-trip net bps (midline / opposite-band half capture).
             let single_trip_bps = 0.5 * (upper_clean.max(0.0) + lower_clean.max(0.0));
-            let expected_net_usd = if e.is_warmup {
+            let expected_net_usd = if e.is_warmup && !is_holding_this {
                 0.0
             } else {
                 fin_or_zero(leg_notional * single_trip_bps / 10_000.0)
@@ -585,12 +814,12 @@ pub fn adapt_spread_auto_candidates(
             } else {
                 24.0
             };
-            let expected_hold_hours = if e.is_warmup {
+            let expected_hold_hours = if e.is_warmup && !is_holding_this {
                 0.0
             } else {
                 sanitize_hold_hours(raw_hold_h, 0.08, 24.0, 24.0)
             };
-            let (r_vol, r_profit) = if e.is_warmup {
+            let (r_vol, r_profit) = if e.is_warmup && !is_holding_this {
                 (0.0, 0.0)
             } else {
                 compute_efficiency_rates(
@@ -601,12 +830,6 @@ pub fn adapt_spread_auto_candidates(
                 )
             };
 
-            let sym_base = crate::core::symbol::normalize_base_symbol(&e.symbol);
-            let is_holding_this = !inst.record_only
-                && active_for_self.is_some_and(|sym| {
-                    sym.eq_ignore_ascii_case(&e.symbol)
-                        || crate::core::symbol::normalize_base_symbol(sym) == sym_base
-                });
             let drifting = e.drifting;
 
             let upper_str = e.upper_bps.map(fmt_num1).unwrap_or_else(|| "—".into());
@@ -661,15 +884,23 @@ pub fn adapt_spread_auto_candidates(
             };
             let actionable_now = tier == "A" && e.is_top_hit;
 
-            let trigger_summary = if e.is_warmup {
-                format!("样本预热中（{}/30 分钟）", e.minutes)
+            let raw_trigger_summary = if let Some(h) = live_hold {
+                format!(
+                    "持仓 ${:.0}/腿 · {:.4}",
+                    h.notional_per_leg_usd.max(0.0),
+                    h.qty_base.abs()
+                )
+            } else if e.is_warmup {
+                format!("预热 {}/30m", e.minutes)
             } else if e.qualified && e.is_top_hit {
-                format!("上 {upper_str} / 下 {lower_str} bps · 池内首选可开")
+                format!("上{upper_str}/下{lower_str} · 首选")
             } else if e.qualified {
-                format!("上 {upper_str} / 下 {lower_str} bps · 已达标待触发")
+                format!("上{upper_str}/下{lower_str} · 待触发")
             } else {
-                format!("上 {upper_str} / 下 {lower_str} bps · 距门槛差 {}", fmt_num1(gap_bps))
+                format!("上{upper_str}/下{lower_str} · 差{}", fmt_num1(gap_bps))
             };
+            let trigger_summary =
+                truncate_trigger_summary(&raw_trigger_summary, TRIGGER_SUMMARY_MAX_CHARS);
 
             let (gate_label, gate_val, gate_tone) = if e.qualified && e.is_top_hit {
                 ("触发状态", format!("已达 {thresh_label} 门槛 · 池内首选"), "up")
@@ -679,35 +910,56 @@ pub fn adapt_spread_auto_candidates(
                 ("设定门槛", format!("上/下轨 ≥ {thresh_label}（差 {} bps）", fmt_num1(gap_bps)), "warn")
             };
 
-            let proof_items = vec![
-                ProofItem {
-                    label: "24h 轨线（上 / 中 / 下）".to_string(),
-                    value: format!("{upper_str} / {mid_str} / {lower_str} bps"),
-                    tone: if e.qualified { "up" } else { "neutral" }.to_string(),
-                },
-                ProofItem {
-                    label: gate_label.to_string(),
-                    value: gate_val,
-                    tone: gate_tone.to_string(),
-                },
-                ProofItem {
-                    label: "已录样本与杠杆".to_string(),
+            let mut proof_items = Vec::with_capacity(4);
+            if let Some(h) = live_hold {
+                proof_items.push(ProofItem {
+                    label: "实时持仓账本".to_string(),
                     value: format!(
-                        "{} 分钟 · {} 条（{:.0}x · 切片 {:.0}%）",
-                        e.minutes,
-                        e.samples,
-                        eff_lev,
-                        slice_frac * 100.0
+                        "{:.4} · ${:.0}/腿 · 浮盈 ${:+.2}",
+                        h.qty_base.abs(),
+                        h.notional_per_leg_usd.max(0.0),
+                        h.unrealized_pnl_usd
                     ),
-                    tone: "neutral".to_string(),
-                },
-            ];
+                    tone: if h.unrealized_pnl_usd >= 0.0 {
+                        "up"
+                    } else {
+                        "down"
+                    }
+                    .to_string(),
+                });
+            }
+            proof_items.push(ProofItem {
+                label: "24h 轨线（上 / 中 / 下）".to_string(),
+                value: format!("{upper_str} / {mid_str} / {lower_str} bps"),
+                tone: if e.qualified { "up" } else { "neutral" }.to_string(),
+            });
+            proof_items.push(ProofItem {
+                label: gate_label.to_string(),
+                value: gate_val,
+                tone: gate_tone.to_string(),
+            });
+            proof_items.push(ProofItem {
+                label: "已录样本与杠杆".to_string(),
+                value: format!(
+                    "{} 分钟 · {} 条（{:.0}x · 切片 {:.0}%）",
+                    e.minutes,
+                    e.samples,
+                    eff_lev,
+                    slice_frac * 100.0
+                ),
+                tone: "neutral".to_string(),
+            });
+
+            let direction_label = live_hold
+                .map(|h| h.direction_label.clone())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "双向均值回归".to_string());
 
             ArbiterCandidate {
                 strategy_id: inst.id.clone(),
                 strategy_kind: "spread".to_string(),
                 symbol: e.symbol.clone(),
-                direction_label: "双向均值回归".to_string(),
+                direction_label,
                 tier,
                 rank: None,
                 actionable_now,
@@ -739,13 +991,55 @@ pub fn adapt_spread_manual_candidate(
     lease: Option<&PositionLease>,
     eff_lev: f64,
 ) -> ArbiterCandidate {
+    adapt_spread_manual_candidate_with_holding(
+        inst,
+        symbol,
+        analysis,
+        master_enabled,
+        lease,
+        eff_lev,
+        None,
+    )
+}
+
+/// Same as `adapt_spread_manual_candidate`, additionally binding a live `HoldingSnapshot`
+/// for Tier `"P"` (`持仓中`) rows so actual held metrics replace fresh-entry estimates.
+pub fn adapt_spread_manual_candidate_with_holding(
+    inst: &StrategyInstance,
+    symbol: &str,
+    analysis: &PremiumAnalysis,
+    master_enabled: bool,
+    lease: Option<&PositionLease>,
+    eff_lev: f64,
+    holding: Option<&HoldingSnapshot>,
+) -> ArbiterCandidate {
     let margin_per_leg = inst.params.margin_per_leg_usd.max(1.0);
-    let required_margin_usd = 2.0 * margin_per_leg;
+    let default_required_margin_usd = 2.0 * margin_per_leg;
     let slice_frac = inst.params.effective_order_slice_frac();
     let eff_lev = fin_or_zero(eff_lev).max(1.0);
-    let leg_notional = fin_or_zero(margin_per_leg * eff_lev * slice_frac).max(0.0);
+
+    let sym_base = crate::core::symbol::normalize_base_symbol(symbol);
+    let active_for_self = lease
+        .filter(|l| l.owner_strategy_id == inst.id)
+        .map(|l| l.symbol.as_str())
+        .or(inst.active_symbol.as_deref());
+    let is_holding_this = !inst.record_only
+        && active_for_self.is_some_and(|sym| {
+            sym.eq_ignore_ascii_case(symbol)
+                || crate::core::symbol::normalize_base_symbol(sym) == sym_base
+        });
+    let live_hold = if is_holding_this { holding } else { None };
+    let leg_notional = live_hold
+        .map(|h| fin_or_zero(h.notional_per_leg_usd).max(0.0))
+        .filter(|&v| v > 0.0)
+        .unwrap_or_else(|| fin_or_zero(margin_per_leg * eff_lev * slice_frac).max(0.0));
+    let required_margin_usd = live_hold
+        .map(|h| fin_or_zero(h.margin_used_usd).max(0.0))
+        .filter(|&v| v > 0.0)
+        .unwrap_or(default_required_margin_usd);
+
     let is_warmup = analysis.minutes < 30;
-    let expected_volume_usd = if is_warmup {
+    let expected_volume_usd = if is_warmup && !is_holding_this {
         0.0
     } else {
         fin_or_zero(4.0 * leg_notional).max(0.0)
@@ -755,7 +1049,7 @@ pub fn adapt_spread_manual_candidate(
     let upper_clean = fin_or_zero(analysis.upper);
     let lower_clean = fin_or_zero(analysis.lower);
     let single_trip_bps = 0.5 * (upper_clean.max(0.0) + lower_clean.max(0.0));
-    let expected_net_usd = if is_warmup {
+    let expected_net_usd = if is_warmup && !is_holding_this {
         0.0
     } else {
         fin_or_zero(leg_notional * single_trip_bps / 10_000.0)
@@ -776,12 +1070,12 @@ pub fn adapt_spread_manual_candidate(
     } else {
         24.0
     };
-    let expected_hold_hours = if is_warmup {
+    let expected_hold_hours = if is_warmup && !is_holding_this {
         0.0
     } else {
         sanitize_hold_hours(raw_hold_h, 0.08, 24.0, 24.0)
     };
-    let (r_vol, r_profit) = if is_warmup {
+    let (r_vol, r_profit) = if is_warmup && !is_holding_this {
         (0.0, 0.0)
     } else {
         compute_efficiency_rates(
@@ -792,16 +1086,6 @@ pub fn adapt_spread_manual_candidate(
         )
     };
 
-    let sym_base = crate::core::symbol::normalize_base_symbol(symbol);
-    let active_for_self = lease
-        .filter(|l| l.owner_strategy_id == inst.id)
-        .map(|l| l.symbol.as_str())
-        .or(inst.active_symbol.as_deref());
-    let is_holding_this = !inst.record_only
-        && active_for_self.is_some_and(|sym| {
-            sym.eq_ignore_ascii_case(symbol)
-                || crate::core::symbol::normalize_base_symbol(sym) == sym_base
-        });
     let qualified = !is_warmup && upper_clean >= min_upper && lower_clean >= min_lower;
     let upper_str = fmt_num1(upper_clean);
     let lower_str = fmt_num1(lower_clean);
@@ -839,37 +1123,65 @@ pub fn adapt_spread_manual_candidate(
     };
     let actionable_now = tier == "A";
 
-    let trigger_summary = if is_warmup {
-        format!("样本预热中（{}/30 分钟）", analysis.minutes)
+    let raw_trigger_summary = if let Some(h) = live_hold {
+        format!(
+            "持仓 ${:.0}/腿 · {:.4}",
+            h.notional_per_leg_usd.max(0.0),
+            h.qty_base.abs()
+        )
+    } else if is_warmup {
+        format!("预热 {}/30m", analysis.minutes)
     } else if qualified {
-        format!("上 {upper_str} / 下 {lower_str} bps · 手动标的")
+        format!("上{upper_str}/下{lower_str} · 手动")
     } else {
-        format!("上 {upper_str} / 下 {lower_str} bps · 距门槛差 {}", fmt_num1(gap_bps))
+        format!("上{upper_str}/下{lower_str} · 差{}", fmt_num1(gap_bps))
     };
+    let trigger_summary = truncate_trigger_summary(&raw_trigger_summary, TRIGGER_SUMMARY_MAX_CHARS);
 
-    let proof_items = vec![
-        ProofItem {
-            label: "24h 轨线（上 / 中 / 下）".to_string(),
-            value: format!("{upper_str} / {mid_str} / {lower_str} bps"),
-            tone: if qualified { "up" } else { "neutral" }.to_string(),
-        },
-        ProofItem {
-            label: "生效杠杆与切片".to_string(),
-            value: format!("{:.0}x · 切片 {:.0}%（手动标的）", eff_lev.max(1.0), slice_frac * 100.0),
-            tone: "info".to_string(),
-        },
-        ProofItem {
-            label: "已录样本".to_string(),
-            value: format!("{} 分钟 · {} 条", analysis.minutes, analysis.samples),
-            tone: "neutral".to_string(),
-        },
-    ];
+    let mut proof_items = Vec::with_capacity(4);
+    if let Some(h) = live_hold {
+        proof_items.push(ProofItem {
+            label: "实时持仓账本".to_string(),
+            value: format!(
+                "{:.4} · ${:.0}/腿 · 浮盈 ${:+.2}",
+                h.qty_base.abs(),
+                h.notional_per_leg_usd.max(0.0),
+                h.unrealized_pnl_usd
+            ),
+            tone: if h.unrealized_pnl_usd >= 0.0 {
+                "up"
+            } else {
+                "down"
+            }
+            .to_string(),
+        });
+    }
+    proof_items.push(ProofItem {
+        label: "24h 轨线（上 / 中 / 下）".to_string(),
+        value: format!("{upper_str} / {mid_str} / {lower_str} bps"),
+        tone: if qualified { "up" } else { "neutral" }.to_string(),
+    });
+    proof_items.push(ProofItem {
+        label: "生效杠杆与切片".to_string(),
+        value: format!("{:.0}x · 切片 {:.0}%（手动标的）", eff_lev.max(1.0), slice_frac * 100.0),
+        tone: "info".to_string(),
+    });
+    proof_items.push(ProofItem {
+        label: "已录样本".to_string(),
+        value: format!("{} 分钟 · {} 条", analysis.minutes, analysis.samples),
+        tone: "neutral".to_string(),
+    });
+
+    let direction_label = live_hold
+        .map(|h| h.direction_label.clone())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "双向均值回归".to_string());
 
     ArbiterCandidate {
         strategy_id: inst.id.clone(),
         strategy_kind: "spread".to_string(),
         symbol: symbol.to_string(),
-        direction_label: "双向均值回归".to_string(),
+        direction_label,
         tier,
         rank: None,
         actionable_now,
@@ -897,36 +1209,79 @@ pub fn adapt_rotation_candidates(
     master_enabled: bool,
     lease: Option<&PositionLease>,
 ) -> Vec<ArbiterCandidate> {
+    adapt_rotation_candidates_with_holding(inst, report, master_enabled, lease, None)
+}
+
+/// Same as `adapt_rotation_candidates`, additionally binding a live `HoldingSnapshot`
+/// for Tier `"P"` (`持仓中`) rows so actual held metrics replace fresh-entry L2 estimates.
+pub fn adapt_rotation_candidates_with_holding(
+    inst: &StrategyInstance,
+    report: &RotationSignalReport,
+    master_enabled: bool,
+    lease: Option<&PositionLease>,
+    holding: Option<&HoldingSnapshot>,
+) -> Vec<ArbiterCandidate> {
     let margin_per_leg = inst
         .rotation_params
         .as_ref()
         .map(|p| p.margin_per_leg_usd)
         .unwrap_or(1000.0)
         .max(1.0);
-    let required_margin_usd = 2.0 * margin_per_leg;
+    let default_required_margin_usd = 2.0 * margin_per_leg;
     let active_for_self = lease
         .filter(|l| l.owner_strategy_id == inst.id)
         .map(|l| l.symbol.as_str())
+        .or(report.active_symbol.as_deref())
         .or(inst.active_symbol.as_deref());
 
     report
         .rows
         .iter()
         .map(|r| {
-            let expected_volume_usd = fin_or_zero(4.0 * fin_or_zero(r.target_notional_usd).max(0.0));
+            let sym_base = crate::core::symbol::normalize_base_symbol(&r.symbol);
+            let is_holding_this = !inst.record_only
+                && (r.is_active_holding
+                    || active_for_self.is_some_and(|sym| {
+                        sym.eq_ignore_ascii_case(&r.symbol)
+                            || crate::core::symbol::normalize_base_symbol(sym) == sym_base
+                    }));
+            let live_hold = if is_holding_this { holding } else { None };
+            // For Tier "P" rows, strictly prefer live holding ledger notional over
+            // fresh-entry L2-scaled `r.target_notional_usd`.
+            let holding_notional_opt = live_hold
+                .map(|h| fin_or_zero(h.notional_per_leg_usd))
+                .filter(|&v| v > 0.0)
+                .or_else(|| r.active_holding_notional_usd.filter(|v| v.is_finite() && *v > 0.0));
+            let holding_qty_opt = live_hold
+                .map(|h| fin_or_zero(h.qty_base).abs())
+                .filter(|&v| v > 0.0)
+                .or_else(|| r.active_holding_qty.map(|v| fin_or_zero(v).abs()).filter(|&v| v > 0.0));
+            let eff_notional_per_leg = if is_holding_this {
+                holding_notional_opt
+                    .unwrap_or_else(|| fin_or_zero(r.target_notional_usd).max(0.0))
+            } else {
+                fin_or_zero(r.target_notional_usd).max(0.0)
+            };
+            let required_margin_usd = live_hold
+                .map(|h| fin_or_zero(h.margin_used_usd).max(0.0))
+                .filter(|&v| v > 0.0)
+                .unwrap_or(default_required_margin_usd);
+
+            let expected_volume_usd = fin_or_zero(4.0 * eff_notional_per_leg);
             let expected_net_usd = if r.expected_net_usd.is_finite() {
                 r.expected_net_usd
             } else {
                 f64::NAN
             };
-            let unfeasible = !r.has_fresh_book
-                || !r.expected_net_bps.is_finite()
-                || (!r.tradable
-                    && (r.expected_net_bps < 0.0
-                        || r.breakeven_hours.is_none()
-                        || (r.diffusion_horizon_hours > 0.0
-                            && r.breakeven_hours
-                                .is_some_and(|t| t > r.diffusion_horizon_hours))));
+            let unfeasible = !is_holding_this
+                && (!r.has_fresh_book
+                    || !r.expected_net_bps.is_finite()
+                    || (!r.tradable
+                        && (r.expected_net_bps < 0.0
+                            || r.breakeven_hours.is_none()
+                            || (r.diffusion_horizon_hours > 0.0
+                                && r.breakeven_hours
+                                    .is_some_and(|t| t > r.diffusion_horizon_hours)))));
             let expected_hold_hours = if unfeasible {
                 0.0
             } else {
@@ -947,13 +1302,6 @@ pub fn adapt_rotation_candidates(
                     expected_volume_usd,
                 )
             };
-
-            let sym_base = crate::core::symbol::normalize_base_symbol(&r.symbol);
-            let is_holding_this = !inst.record_only
-                && active_for_self.is_some_and(|sym| {
-                    sym.eq_ignore_ascii_case(&r.symbol)
-                        || crate::core::symbol::normalize_base_symbol(sym) == sym_base
-                });
 
             let spread_str = fmt_rate_1h(r.gross_spread_1h_bps);
             let cost_str = fmt_num1(r.effective_cost_bps);
@@ -996,50 +1344,89 @@ pub fn adapt_rotation_candidates(
             };
             let actionable_now = tier == "A";
 
-            let trigger_summary = if unfeasible {
-                format!(
-                    "{} · 费差 +{spread_str} bps/h（差 {} bps 回本）",
-                    r.direction_label,
-                    fmt_num1(deficit_bps)
-                )
+            let raw_trigger_summary = if is_holding_this {
+                match (holding_notional_opt, holding_qty_opt) {
+                    (Some(notional), Some(qty)) => {
+                        format!("持仓 ${notional:.0}/腿 · {qty:.4}")
+                    }
+                    (Some(notional), None) => format!("持仓 ${notional:.0}/腿"),
+                    _ => format!("{} · 持仓中", r.direction_label),
+                }
+            } else if unfeasible {
+                format!("{} · 费差+{spread_str}/差{}", r.direction_label, fmt_num1(deficit_bps))
             } else {
-                format!(
-                    "{} · 净年化 {}%",
-                    r.direction_label,
-                    fmt_signed_num1(r.net_apr_pct)
-                )
+                format!("{} · 净年化{}%", r.direction_label, fmt_signed_num1(r.net_apr_pct))
             };
+            let trigger_summary =
+                truncate_trigger_summary(&raw_trigger_summary, TRIGGER_SUMMARY_MAX_CHARS);
 
             let depth_str = r.depth_cost_bps.map(fmt_num1).unwrap_or_else(|| "—".into());
-            let proof_items = vec![
-                ProofItem {
-                    label: "方向与小时费差".to_string(),
-                    value: format!("{} · 净收 +{spread_str} bps/h", r.direction_label),
-                    tone: if r.tradable { "up" } else { "neutral" }.to_string(),
-                },
-                ProofItem {
-                    label: "开平总成本".to_string(),
-                    value: format!(
-                        "{cost_str} bps（手续费 {} + 滑点 {depth_str}）",
-                        fmt_num1(r.round_trip_fee_bps)
-                    ),
-                    tone: "neutral".to_string(),
-                },
-                ProofItem {
-                    label: "安全走廊 / 保护线".to_string(),
-                    value: format!(
-                        "宽度 {:.2}% · 涨跌 ±{:.2}% 平仓",
-                        r.corridor_pct, r.close_corridor_pct
-                    ),
-                    tone: "info".to_string(),
-                },
-            ];
+            let mut proof_items = Vec::with_capacity(4);
+            if is_holding_this {
+                if let Some(h) = live_hold {
+                    proof_items.push(ProofItem {
+                        label: "实时持仓账本".to_string(),
+                        value: format!(
+                            "{:.4} · ${:.0}/腿 · 浮盈 ${:+.2}",
+                            h.qty_base.abs(),
+                            h.notional_per_leg_usd.max(0.0),
+                            h.unrealized_pnl_usd
+                        ),
+                        tone: if h.unrealized_pnl_usd >= 0.0 {
+                            "up"
+                        } else {
+                            "down"
+                        }
+                        .to_string(),
+                    });
+                } else if let Some(notional) = holding_notional_opt {
+                    let qty_part = holding_qty_opt
+                        .map(|q| format!("{q:.4} · "))
+                        .unwrap_or_default();
+                    let lev_part = r
+                        .active_effective_leverage
+                        .filter(|v| v.is_finite() && *v > 0.0)
+                        .map(|v| format!(" · {v:.1}x"))
+                        .unwrap_or_default();
+                    proof_items.push(ProofItem {
+                        label: "实时持仓账本".to_string(),
+                        value: format!("{qty_part}${notional:.0}/腿{lev_part}"),
+                        tone: "info".to_string(),
+                    });
+                }
+            }
+            proof_items.push(ProofItem {
+                label: "方向与小时费差".to_string(),
+                value: format!("{} · 净收 +{spread_str} bps/h", r.direction_label),
+                tone: if r.tradable { "up" } else { "neutral" }.to_string(),
+            });
+            proof_items.push(ProofItem {
+                label: "开平总成本".to_string(),
+                value: format!(
+                    "{cost_str} bps（手续费 {} + 滑点 {depth_str}）",
+                    fmt_num1(r.round_trip_fee_bps)
+                ),
+                tone: "neutral".to_string(),
+            });
+            proof_items.push(ProofItem {
+                label: "安全走廊 / 保护线".to_string(),
+                value: format!(
+                    "宽度 {:.2}% · 涨跌 ±{:.2}% 平仓",
+                    r.corridor_pct, r.close_corridor_pct
+                ),
+                tone: "info".to_string(),
+            });
+
+            let direction_label = live_hold
+                .map(|h| h.direction_label.clone())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| r.direction_label.clone());
 
             ArbiterCandidate {
                 strategy_id: inst.id.clone(),
                 strategy_kind: "rotation".to_string(),
                 symbol: r.symbol.clone(),
-                direction_label: r.direction_label.clone(),
+                direction_label,
                 tier,
                 rank: None,
                 actionable_now,
@@ -1674,6 +2061,8 @@ mod tests {
             owner_kind: "spread".into(),
             symbol: "io:NVDA".into(),
             acquired_at_ms: 1_000,
+            phase: LeasePhase::Holding,
+            settling_until_ms: None,
         };
         let analysis = crate::strategy::spread::premium::PremiumAnalysis {
             minutes: 60,
@@ -1764,6 +2153,10 @@ mod tests {
             diffusion_horizon_hours: 24.0,
             expected_net_bps: 50.0,
             has_fresh_book: false,
+            is_active_holding: false,
+            active_holding_notional_usd: None,
+            active_holding_qty: None,
+            active_effective_leverage: None,
         };
         let mut real_c_row = no_book_row.clone();
         real_c_row.symbol = "REAL".into();
@@ -1779,6 +2172,8 @@ mod tests {
             tradable_count: 0,
             rows: vec![no_book_row, real_c_row],
             best_symbol: None,
+            active_symbol: None,
+            active_phase: None,
             generated_at_ms: 1_000,
         };
         let cands = adapt_rotation_candidates(&rot_inst, &rep, true, None);
@@ -1849,4 +2244,246 @@ mod tests {
             has_unresolved_for_origin: false,
         }).is_none());
     }
+
+    #[test]
+    fn lease_phase_transitions_and_settling_debounce_enforces_3s_cooldown() {
+        let mgr = PairLeaseManager::new();
+        let t0: i64 = 1_700_000_000_000;
+        let req = |strategy_id, kind, symbol| LeaseAcquireRequest {
+            acc_a: "acc-a",
+            acc_b: "acc-b",
+            strategy_id,
+            kind,
+            symbol,
+            master_enabled: true,
+            record_only: false,
+        };
+
+        // Acquire starts in Pending, commit promotes to Holding.
+        {
+            let mut g = mgr.try_acquire_pending_at(req("s1", "spread", "BTC"), t0).unwrap();
+            assert_eq!(mgr.get("acc-a", "acc-b").unwrap().phase, LeasePhase::Pending);
+            g.commit();
+            assert_eq!(mgr.get("acc-a", "acc-b").unwrap().phase, LeasePhase::Holding);
+        }
+
+        // Transition Holding -> Closing -> Rescuing.
+        assert!(mgr.set_phase("acc-a", "acc-b", "s1", LeasePhase::Closing));
+        assert_eq!(mgr.get("acc-a", "acc-b").unwrap().phase, LeasePhase::Closing);
+        assert!(mgr.set_phase("acc-a", "acc-b", "s1", LeasePhase::Rescuing));
+        assert_eq!(mgr.get("acc-a", "acc-b").unwrap().phase, LeasePhase::Rescuing);
+
+        // Wrong owner cannot mutate phase or enter Settling.
+        assert!(!mgr.set_phase("acc-a", "acc-b", "s2", LeasePhase::Closing));
+        assert!(!mgr.begin_settling("acc-a", "acc-b", "s2", t0));
+
+        // ConfirmedFlatProof transitions into Settling with 3s cooldown.
+        let la = healthy_flat_live("acc-a");
+        let lb = healthy_flat_live("acc-b");
+        let proof = verify_confirmed_flat(FlatCheckInput {
+            acc_a: "acc-a",
+            acc_b: "acc-b",
+            strategy_id: "s1",
+            sym_a: "BTC",
+            sym_b: "BTC",
+            live_a: Some(&la),
+            live_b: Some(&lb),
+            step_a: 0.001,
+            step_b: 0.001,
+            has_inflight_order: false,
+            has_unresolved_for_origin: false,
+        })
+        .unwrap();
+        assert!(mgr.release_to_settling_if_confirmed_flat(proof, t0));
+        let settling = mgr.get("acc-a", "acc-b").unwrap();
+        assert_eq!(settling.phase, LeasePhase::Settling);
+        assert_eq!(
+            settling.settling_until_ms,
+            Some(t0 + POST_CLOSE_SETTLE_DEBOUNCE_MS as i64)
+        );
+
+        // Within 3s debounce window, BOTH self and sibling are blocked.
+        let t_mid = t0 + (POST_CLOSE_SETTLE_DEBOUNCE_MS as i64) - 1;
+        assert!(matches!(
+            mgr.check_access_at("acc-a", "acc-b", "s1", t_mid),
+            PairAccess::BlockedBySibling(_)
+        ));
+        assert!(mgr
+            .try_acquire_pending_at(req("s2", "rotation", "ETH"), t_mid)
+            .is_err());
+        assert!(mgr
+            .try_acquire_pending_at(req("s1", "spread", "BTC"), t_mid)
+            .is_err());
+
+        // Settling lease does not reserve active_symbols_by_account.
+        assert!(mgr.active_symbols_by_account().is_empty());
+
+        // Once 3s elapses, pair becomes Vacant and rival can acquire.
+        let t_after = t0 + POST_CLOSE_SETTLE_DEBOUNCE_MS as i64;
+        assert!(matches!(
+            mgr.check_access_at("acc-a", "acc-b", "s2", t_after),
+            PairAccess::Vacant
+        ));
+        let mut g2 = mgr
+            .try_acquire_pending_at(req("s2", "rotation", "ETH"), t_after)
+            .unwrap();
+        g2.commit();
+        let held = mgr.get("acc-a", "acc-b").unwrap();
+        assert_eq!(held.owner_strategy_id, "s2");
+        assert_eq!(held.phase, LeasePhase::Holding);
+    }
+
+    #[test]
+    fn tier_p_uses_holding_snapshot_and_trigger_summary_respects_28_char_cap() {
+        // 1) UTF-8 safe truncation check.
+        let long_cn = "多A空B · 费差+12.3 bps/h（距离回本还差 99.9 bps 超长文本测试）";
+        let truncated = truncate_trigger_summary(long_cn, TRIGGER_SUMMARY_MAX_CHARS);
+        assert!(truncated.chars().count() <= TRIGGER_SUMMARY_MAX_CHARS);
+        assert!(truncated.ends_with('…'));
+
+        // 2) Spread manual Tier "P" uses HoldingSnapshot instead of fresh-entry L2 notional.
+        let inst = crate::strategy::StrategyInstance {
+            id: "spr-h".into(),
+            pair_id: Some("pair-1".into()),
+            kind: "spread".into(),
+            mode: "manual".into(),
+            active_symbol: Some("BTC".into()),
+            leg_a: crate::strategy::LegRef {
+                exchange_id: "hyperliquid".into(),
+                account_id: "acc-a".into(),
+                symbol: "BTC".into(),
+            },
+            leg_b: crate::strategy::LegRef {
+                exchange_id: "entropy".into(),
+                account_id: "acc-b".into(),
+                symbol: "BTC-USD".into(),
+            },
+            params: crate::strategy::SpreadParams {
+                margin_per_leg_usd: 15.0,
+                order_slice_frac: 1.0,
+                leverage_a: 2.0,
+                leverage_b: 2.0,
+                ..Default::default()
+            },
+            rotation_params: None,
+            enabled: true,
+            record_only: false,
+            created_at: 0,
+        };
+        let analysis = crate::strategy::spread::premium::PremiumAnalysis {
+            minutes: 10, // still <30m warmup, but Tier P MUST still render live holding metrics
+            samples: 20,
+            midline: 0.0,
+            upper: 12.0,
+            lower: 12.0,
+            trigger_per_day: vec![],
+            warnings: vec![],
+        };
+        let holding = HoldingSnapshot {
+            symbol: "BTC".into(),
+            direction_label: "卖A买B".into(),
+            qty_base: 0.025,
+            notional_per_leg_usd: 2_500.0,
+            margin_used_usd: 1_000.0,
+            unrealized_pnl_usd: 12.34,
+            held_since_ms: Some(1_000),
+            phase: "holding".into(),
+        };
+        let spr_cand = adapt_spread_manual_candidate_with_holding(
+            &inst,
+            "BTC",
+            &analysis,
+            true,
+            None,
+            2.0,
+            Some(&holding),
+        );
+        assert_eq!(spr_cand.tier, "P");
+        assert_eq!(spr_cand.direction_label, "卖A买B");
+        assert!((spr_cand.expected_volume_usd - 10_000.0).abs() < 1e-6);
+        assert!((spr_cand.required_margin_usd - 1_000.0).abs() < 1e-6);
+        assert!(spr_cand.trigger_summary.chars().count() <= TRIGGER_SUMMARY_MAX_CHARS);
+        assert!(spr_cand.trigger_summary.contains("2500"));
+
+        // 3) Rotation Tier "P" uses Track 2 row.active_holding_* when HoldingSnapshot is None.
+        let mut rot_inst = inst.clone();
+        rot_inst.id = "rot-h".into();
+        rot_inst.kind = "rotation".into();
+        rot_inst.active_symbol = None;
+        let row = crate::strategy::rotation::signal::RotationSignalRow {
+            symbol: "SOL".into(),
+            leg_a_symbol: "SOL".into(),
+            leg_b_symbol: "SOL-USD".into(),
+            direction: "longAShortB".into(),
+            direction_label: "多A空B".into(),
+            tradable: false,
+            block_reasons: vec![],
+            rank_score: 0.0,
+            rate_a_1h_bps: 0.0,
+            rate_b_1h_bps: 5.0,
+            gross_spread_1h_bps: 5.0,
+            gross_apr_pct: 438.0,
+            net_apr_pct: 400.0,
+            next_apr_pct: None,
+            next_funding_time_ms: None,
+            round_trip_fee_bps: 4.0,
+            breakeven_hours: Some(0.8),
+            floor_rate_warning: false,
+            mark_px: 150.0,
+            safe_leverage: 5.0,
+            corridor_pct: 5.0,
+            close_corridor_pct: 2.0,
+            upper_liq_px: 157.5,
+            lower_liq_px: 142.5,
+            target_notional_usd: 30.0, // fresh-entry L2 estimate that MUST NOT override holding notional
+            target_qty: 0.2,
+            basis_bps: None,
+            raw_basis_bps: None,
+            depth_cost_bps: None,
+            volume_24h_usd: None,
+            maker_leg_label: "双腿吃单".into(),
+            recv_next_funding_ms: None,
+            pay_next_funding_ms: None,
+            elastic_tp_bps: 1.0,
+            auto_hold_min: 5.0,
+            auto_hold_max: 60.0,
+            auto_maker_timeout_sec: 15.0,
+            volume_score: 0.5,
+            funding_score: 0.5,
+            auto_depth_cap_bps: 5.0,
+            expected_net_usd: 15.0,
+            effective_cost_bps: 4.0,
+            stress_cost_bps: 6.0,
+            optimal_qty_ratio: 1.0,
+            optimal_hold_hours: 2.0,
+            diffusion_horizon_hours: 24.0,
+            expected_net_bps: 50.0,
+            has_fresh_book: true,
+            is_active_holding: true,
+            active_holding_notional_usd: Some(1_800.0),
+            active_holding_qty: Some(12.0),
+            active_effective_leverage: Some(3.0),
+        };
+        let rep = crate::strategy::rotation::signal::RotationSignalReport {
+            exchange_a: "hyperliquid".into(),
+            exchange_b: "entropy".into(),
+            total_common: 1,
+            tradable_count: 0,
+            rows: vec![row],
+            best_symbol: None,
+            active_symbol: Some("SOL".into()),
+            active_phase: Some("holding".into()),
+            generated_at_ms: 1_000,
+        };
+        let rot_cands = adapt_rotation_candidates(&rot_inst, &rep, true, None);
+        assert_eq!(rot_cands.len(), 1);
+        assert_eq!(rot_cands[0].tier, "P");
+        assert!(
+            (rot_cands[0].expected_volume_usd - 7_200.0).abs() < 1e-6,
+            "Tier P must use active_holding_notional_usd (1800*4=7200), not fresh-entry L2 $30"
+        );
+        assert!(rot_cands[0].trigger_summary.chars().count() <= TRIGGER_SUMMARY_MAX_CHARS);
+        assert!(rot_cands[0].trigger_summary.contains("1800"));
+    }
 }
+

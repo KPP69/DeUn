@@ -120,12 +120,18 @@ function ConsoleDrawerBody({ onClose }: { onClose: () => void }) {
   const dragCleanupRef = useRef<(() => void) | null>(null);
   const copyAllTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const scrollRef = useRef<HTMLDivElement | null>(null);
+  const scrollRafRef = useRef<number | null>(null);
+  const pendingScrollTopRef = useRef(0);
 
   useEffect(
     () => () => {
       dragCleanupRef.current?.();
       if (copyAllTimerRef.current !== null) {
         clearTimeout(copyAllTimerRef.current);
+      }
+      if (scrollRafRef.current !== null) {
+        cancelAnimationFrame(scrollRafRef.current);
+        scrollRafRef.current = null;
       }
     },
     [],
@@ -159,6 +165,11 @@ function ConsoleDrawerBody({ onClose }: { onClose: () => void }) {
   );
 
   useEffect(() => {
+    if (scrollRafRef.current !== null) {
+      cancelAnimationFrame(scrollRafRef.current);
+      scrollRafRef.current = null;
+    }
+    pendingScrollTopRef.current = 0;
     setScrollTop(0);
     if (scrollRef.current) scrollRef.current.scrollTop = 0;
   }, [filter, showDebug]);
@@ -249,8 +260,15 @@ function ConsoleDrawerBody({ onClose }: { onClose: () => void }) {
       </div>
       <div
         ref={scrollRef}
-        onScroll={(e) => setScrollTop(e.currentTarget.scrollTop)}
-        className="flex-1 overflow-y-auto bg-ds-bg-2/40"
+        onScroll={(e) => {
+          pendingScrollTopRef.current = e.currentTarget.scrollTop;
+          if (scrollRafRef.current !== null) return;
+          scrollRafRef.current = requestAnimationFrame(() => {
+            scrollRafRef.current = null;
+            setScrollTop(pendingScrollTopRef.current);
+          });
+        }}
+        className="flex-1 overflow-y-auto [overflow-anchor:none] bg-ds-bg-2/40"
       >
         {shown.length === 0 ? (
           <div className="px-4 py-4 text-xs text-ds-text-3">{emptyText}</div>

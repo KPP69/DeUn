@@ -1,6 +1,6 @@
 import { useFixedVirtualList } from "../../hooks/useFixedVirtualList";
-import { Fragment, useEffect, useState } from "react";
-import { Badge, Button, Icon, SegmentedControl, StatCard, UnstyledButton } from "../ui";
+import { Fragment, useEffect, useMemo, useState } from "react";
+import { Badge, Button, SegmentedControl, StatCard } from "../ui";
 import { fmtFixed, fmtSignedUsdEv } from "../../lib/format";
 import { displaySymbol } from "../../lib/symbol";
 import { strategyKindShort, type ArbiterCandidate, type PairSignalBundle } from "../../lib/types";
@@ -19,10 +19,10 @@ import {
 } from "./shared/SignalTablePrimitives";
 
 const ARBITER_COLUMNS: readonly SignalColumnSpec[] = [
-  { label: "排名", colClassName: "w-[54px]", className: "py-2 pl-3 pr-2" },
+  { label: "排名", colClassName: "w-[68px]", className: "py-2 pl-3 pr-2" },
   { label: "标的", colClassName: "w-[96px]", className: "py-2 px-2" },
   { label: "策略", colClassName: "w-[86px]", className: "py-2 px-2" },
-  { label: "触发与现状", className: "py-2 px-2" },
+  { label: "触发与现状", className: "py-2 pl-2 pr-4" },
   { label: "预计净赚", colClassName: "w-[82px]", className: "py-2 px-2" },
   { label: "保证金·持仓", colClassName: "w-[116px]", className: "py-2 px-2" },
   { label: "刷量效率", colClassName: "w-[80px]", className: "py-2 px-2" },
@@ -37,10 +37,12 @@ const fmtHold = (hours: number, unfeasible: boolean) =>
 const fmtHoldVerbose = (hours: number, unfeasible: boolean) =>
   unfeasible ? "无法回本" : !Number.isFinite(hours) || hours <= 0 ? "—" : hours < 1 ? `约 ${Math.round(hours * 60)} 分钟` : `约 ${fmtFixed(hours, 1, " 小时")}`;
 
-const isUnfeasibleCandidate = (c: ArbiterCandidate) =>
-  c.statusLabel === "无法回本" || ((c.tier === "C" || c.tier === "D") && (!Number.isFinite(c.expectedHoldHours) || c.expectedHoldHours <= 0));
-
 const isWarmupCandidate = (c: ArbiterCandidate) => c.statusLabel === "预热中";
+
+const isUnfeasibleCandidate = (c: ArbiterCandidate) => {
+  if (isWarmupCandidate(c) || c.tier === "D") return false;
+  return c.statusLabel === "无法回本" || (c.tier === "C" && (!Number.isFinite(c.expectedHoldHours) || c.expectedHoldHours <= 0));
+};
 
 function tierBadge(c: ArbiterCandidate): { label: string; tone: "up" | "info" | "warn" | "down" | "neutral" } {
   if (c.tier === "P") return { label: "持仓中", tone: "up" };
@@ -92,7 +94,6 @@ type PairSignalPanelProps = {
 export function PairSignalPanel({ bundle, activeTab, focusSymbol, onTabChange, names }: PairSignalPanelProps) {
   const { pair, arbiter } = bundle;
   const [expandedKey, setExpandedKey] = useState<string | null>(null);
-  const [showTierD, setShowTierD] = useState(false);
 
   const hasSpread = Boolean(bundle.spreadStrategyId);
   const hasRotation = Boolean(bundle.rotationStrategyId);
@@ -104,13 +105,14 @@ export function PairSignalPanel({ bundle, activeTab, focusSymbol, onTabChange, n
   const effectiveTab: SignalTabKey = tabOptions.some((o) => o.value === activeTab) ? activeTab : "arbiter";
 
   useEffect(() => setExpandedKey(null), [pair.id, effectiveTab]);
-  useEffect(() => setShowTierD(false), [pair.id]);
 
   const exA = names[pair.legA.exchangeId] ?? pair.legA.exchangeId;
   const exB = names[pair.legB.exchangeId] ?? pair.legB.exchangeId;
-  const activeRows = arbiter.rows.filter((r) => r.tier !== "C");
-  const blockedRows = arbiter.rows.filter((r) => r.tier === "C");
-  const blockedVirtual = useFixedVirtualList(blockedRows.length, 46, { threshold: 40, overscan: 12 });
+  const allRows = useMemo(
+    () => [...arbiter.rows, ...arbiter.tierDRows],
+    [arbiter.rows, arbiter.tierDRows],
+  );
+  const tableVirtual = useFixedVirtualList(allRows.length, 44, { threshold: 120, overscan: 12 });
   const tierACount = arbiter.rows.filter((r) => r.tier === "A").length;
   const topCandidate = arbiter.rows.find((r) => r.tier === "P") ?? arbiter.rows.find((r) => r.tier === "A") ?? null;
   const activeStratCount = arbiter.anchor.activeStrategyCount;
@@ -201,7 +203,7 @@ export function PairSignalPanel({ bundle, activeTab, focusSymbol, onTabChange, n
           <td className="py-2.5 px-2 whitespace-nowrap overflow-hidden">
             <Badge variant="tag" tone={c.strategyKind === "spread" ? "info" : "neutral"}>{strategyKindShort(c.strategyKind)}</Badge>
           </td>
-          <td className="py-2.5 px-2 text-xs text-ds-text-2 truncate max-w-0 overflow-hidden" title={c.triggerSummary}>{c.triggerSummary}</td>
+          <td className="py-2.5 pl-2 pr-4 text-xs text-ds-text-2 truncate max-w-0 overflow-hidden" title={c.triggerSummary}>{c.triggerSummary}</td>
           <td className={`py-2.5 px-2 num text-xs font-semibold whitespace-nowrap overflow-hidden ${EV_TEXT_CLS[evTone(c.expectedNetUsd, warmup)]}`}>
             {warmup ? "—" : fmtSignedUsdEv(c.expectedNetUsd)}
           </td>
@@ -233,8 +235,8 @@ export function PairSignalPanel({ bundle, activeTab, focusSymbol, onTabChange, n
       </div>
 
       {effectiveTab === "arbiter" && (
-        <div className="flex-1 min-h-0 overflow-y-auto space-y-3">
-          <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
+        <div className="flex-1 min-h-0 flex flex-col gap-3">
+          <div className="shrink-0 grid grid-cols-2 gap-3 lg:grid-cols-4">
             <StatCard title="可开仓竞标" value={`${tierACount} / ${arbiter.rows.length}`} sub={tierACount > 0 ? "仅达标标的参与 #1/#2 排名" : "当前均未达各策略门槛"} />
             <StatCard
               title="当前榜首 / 持仓"
@@ -250,52 +252,26 @@ export function PairSignalPanel({ bundle, activeTab, focusSymbol, onTabChange, n
           </div>
 
           <SignalTableShell
-            containerRef={blockedVirtual.containerRef}
-            onScroll={blockedVirtual.onScroll}
+            containerRef={tableVirtual.containerRef}
+            onScroll={tableVirtual.onScroll}
             columns={ARBITER_COLUMNS}
             useColGroup
-            wrapperClassName="rounded-ds-md border border-ds-line bg-ds-panel shadow-ds-card overflow-hidden"
-            scrollClassName={blockedVirtual.active ? "overflow-auto max-h-[70vh]" : "overflow-x-auto"}
-            tableClassName="w-full min-w-[960px] table-fixed border-collapse text-left"
+            wrapperClassName="flex-1 min-h-0 flex flex-col rounded-ds-md border border-ds-line bg-ds-panel shadow-ds-card overflow-hidden"
+            scrollClassName="flex-1 min-h-0 overflow-auto [overflow-anchor:none]"
+            theadClassName="sticky top-0 z-ds-sticky bg-ds-panel-2"
+            tableClassName="w-full min-w-[980px] table-fixed border-collapse text-left"
           >
             <tbody>
-              {arbiter.rows.length === 0 ? (
+              {allRows.length === 0 ? (
                 <EmptyTableRow colSpan={10} message="当前无实盘竞标或拦截信号。" className="py-8 text-center text-xs text-ds-text-3" />
               ) : (
                 <>
-                  {activeRows.map(renderArbiterRow)}
-                  {blockedRows.length > 0 && (
-                    <tr className="border-b border-ds-line/70 bg-ds-bg-2/50">
-                      <td colSpan={10} className="px-3 py-1.5 text-[11px] font-medium text-ds-text-3">
-                        未达门槛 / 无法回本（不参与实盘竞标：先按净赚效率排，再按距回本 bps 排）
-                      </td>
-                    </tr>
-                  )}
-                  <VirtualSpacerRow colSpan={10} height={blockedVirtual.window.offsetBefore} />
-                  {blockedRows.slice(blockedVirtual.window.start, blockedVirtual.window.end).map(renderArbiterRow)}
-                  <VirtualSpacerRow colSpan={10} height={blockedVirtual.window.offsetAfter} />
+                  <VirtualSpacerRow colSpan={10} height={tableVirtual.window.offsetBefore} />
+                  {allRows.slice(tableVirtual.window.start, tableVirtual.window.end).map(renderArbiterRow)}
+                  <VirtualSpacerRow colSpan={10} height={tableVirtual.window.offsetAfter} />
                 </>
               )}
             </tbody>
-            {arbiter.tierDRows.length > 0 && (
-              <tbody className="border-t border-ds-line bg-ds-bg-2/30">
-                <tr>
-                  <td colSpan={10} className="p-0">
-                    <UnstyledButton
-                      onClick={() => setShowTierD((s) => !s)}
-                      className="w-full flex items-center justify-between px-3 py-2 text-xs text-ds-text-2 hover:bg-ds-hover/45 cursor-pointer"
-                    >
-                      <span className="inline-flex items-center gap-1.5">
-                        <Icon name={showTierD ? "chevron-down" : "chevron-right"} size={12} className="text-ds-text-3" />
-                        <span>预热中 / 演练 / 已停用（{arbiter.tierDRows.length} 条，默认折叠不刷屏）</span>
-                      </span>
-                      <span className="text-ds-text-3">{showTierD ? "收起" : "展开查看"}</span>
-                    </UnstyledButton>
-                  </td>
-                </tr>
-                {showTierD && arbiter.tierDRows.map(renderArbiterRow)}
-              </tbody>
-            )}
           </SignalTableShell>
         </div>
       )}

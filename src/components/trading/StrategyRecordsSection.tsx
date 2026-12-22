@@ -45,6 +45,49 @@ export function formatCloseReason(raw: string): string {
   return raw;
 }
 
+export function closeReasonTone(raw: string): "up" | "info" | "warn" | "down" | "neutral" {
+  if (
+    raw === "take_profit" ||
+    raw === "omega_elastic_tp" ||
+    raw.startsWith("reversion") ||
+    raw === "mean_reversion" ||
+    raw === "mean_revert" ||
+    raw.includes("浮盈止盈")
+  ) {
+    return "up";
+  }
+  if (
+    raw === "migration_switch" ||
+    raw.startsWith("signal_close") ||
+    raw === "auto_flat_reconcile" ||
+    raw.includes("迁移回本") ||
+    raw.includes("更优标的")
+  ) {
+    return "info";
+  }
+  if (
+    raw === "orphan_flatten" ||
+    raw === "imbalance_reconcile" ||
+    raw === "breakeven_decay" ||
+    raw === "max_hold" ||
+    raw === "negative_funding" ||
+    raw.includes("费率差反转") ||
+    raw.includes("净年化低于门槛") ||
+    raw.includes("轮换周期上限")
+  ) {
+    return "warn";
+  }
+  if (
+    raw === "corridor_breach" ||
+    raw === "emergency_stop" ||
+    raw === "risk_stop" ||
+    raw.includes("平仓走廊")
+  ) {
+    return "down";
+  }
+  return "neutral";
+}
+
 function fmtDuration(openedAt: number, closedAt: number): string {
   if (!Number.isFinite(openedAt) || !Number.isFinite(closedAt)) return "—";
   const sec = Math.max(0, Math.round((closedAt - openedAt) / 1000));
@@ -81,8 +124,8 @@ export default function StrategyRecordsSection({
     >
       <DataTable
         headers={["完成时间", "策略", "标的 · 双所", "持仓时长", "成交额", "手续费", "净收益", "结束方式"]}
-        minWidth={860}
-        colWidths={["12%", "10%", "20%", "9%", "11%", "9%", "14%", "15%"]}
+        minWidth={920}
+        colWidths={[116, 88, "auto", 84, 104, 88, 120, 124]}
         rows={records.map((r) => {
           const pnlCls =
             !Number.isFinite(r.netPnlUsd) || Math.abs(r.netPnlUsd) < 0.005
@@ -111,8 +154,8 @@ export default function StrategyRecordsSection({
             <span key="res" className="block max-w-full" title={r.closeReason}>
               <Badge
                 variant="tag"
-                tone={r.closeReason === "orphan_flatten" ? "warn" : "neutral"}
-                className="max-w-full truncate"
+                tone={closeReasonTone(r.closeReason)}
+                className="max-w-full"
               >
                 {formatCloseReason(r.closeReason)}
               </Badge>

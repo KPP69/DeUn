@@ -20,16 +20,16 @@ export type SpreadAnalyzeTarget =
 type AnalyzePanelProps = { analysis: SpreadAnalyzeTarget; focusSymbol?: string | null; embedded?: boolean };
 
 const AUTO_POOL_COLUMNS: readonly SignalColumnSpec[] = [
-  { label: "排名", className: "py-2.5 px-3 font-medium w-12" },
-  { label: "标的", className: "py-2.5 px-3 font-medium" },
-  { label: "已录", className: "py-2.5 px-3 font-medium" },
-  { label: "中线", className: "py-2.5 px-3 font-medium" },
-  { label: "上轨 (p90)", className: "py-2.5 px-3 font-medium" },
-  { label: "下轨 (p90)", className: "py-2.5 px-3 font-medium" },
-  { label: "来回空间", className: "py-2.5 px-3 font-medium" },
-  { label: "日触发 (卖/买)", className: "py-2.5 px-3 font-medium" },
-  { label: "综合分", className: "py-2.5 px-3 font-medium w-32" },
-  { label: "状态", className: "py-2.5 px-3 font-medium" },
+  { label: "排名", colClassName: "w-[56px]", className: "py-2.5 px-3 font-medium whitespace-nowrap" },
+  { label: "标的", colClassName: "w-[100px]", className: "py-2.5 px-3 font-medium whitespace-nowrap" },
+  { label: "已录", colClassName: "w-[72px]", className: "py-2.5 px-3 font-medium whitespace-nowrap" },
+  { label: "中线", colClassName: "w-[72px]", className: "py-2.5 px-3 font-medium whitespace-nowrap" },
+  { label: "上轨 (p90)", colClassName: "w-[88px]", className: "py-2.5 px-3 font-medium whitespace-nowrap" },
+  { label: "下轨 (p90)", colClassName: "w-[88px]", className: "py-2.5 px-3 font-medium whitespace-nowrap" },
+  { label: "来回空间", colClassName: "w-[80px]", className: "py-2.5 px-3 font-medium whitespace-nowrap" },
+  { label: "日触发 (卖/买)", colClassName: "w-[108px]", className: "py-2.5 px-3 font-medium whitespace-nowrap" },
+  { label: "综合分", className: "py-2.5 px-3 font-medium whitespace-nowrap" },
+  { label: "状态", colClassName: "w-[104px]", className: "py-2.5 px-3 font-medium whitespace-nowrap" },
 ];
 
 const isReadyEntry = (e: AutoPoolEntry) => !e.isWarmup;
@@ -102,8 +102,8 @@ function AutoPoolView({ legs, pool, focusSymbol, embedded = false }: { legs: str
   const [expandedSymbol, setExpandedSymbol] = useState<string | null>(focusSymbol ?? null);
   const topHit = useMemo(() => pool.entries.find((e) => e.isTopHit) ?? null, [pool.entries]);
   const highestReady = useMemo(() => pool.entries.find((e) => !e.isWarmup) ?? null, [pool.entries]);
-  const virtual = useFixedVirtualList(pool.entries.length, 40, { threshold: 40, overscan: 12 });
-  const rowRefs = useFocusSymbolScroll(pool.entries, focusSymbol, virtual.scrollToIndex, setExpandedSymbol, isReadyEntry);
+  const virtual = useFixedVirtualList(pool.entries.length, 40, { threshold: 120, overscan: 12 });
+  const rowRefs = useFocusSymbolScroll(pool.entries, focusSymbol, virtual.scrollToIndex, setExpandedSymbol, isReadyEntry, virtual.containerRef);
   const hasTopHitVals = topHit && topHit.midlineBps != null && topHit.upperBps != null && topHit.lowerBps != null;
 
   return (
@@ -156,6 +156,8 @@ function AutoPoolView({ legs, pool, focusSymbol, embedded = false }: { legs: str
         containerRef={virtual.containerRef}
         onScroll={virtual.onScroll}
         columns={AUTO_POOL_COLUMNS}
+        useColGroup
+        tableClassName="w-full min-w-[960px] text-left border-collapse text-xs"
         theadClassName="sticky top-0 z-ds-sticky bg-ds-panel-2"
         headerRowClassName="text-ds-text-3 border-b border-ds-line"
       >
@@ -247,11 +249,6 @@ function AutoPoolView({ legs, pool, focusSymbol, embedded = false }: { legs: str
           )}
         </tbody>
       </SignalTableShell>
-
-      <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-ds-text-3">
-        <span>点击任意已录行展开 1.0 ~ 20.0 bps 双向日触发档位矩阵（卖红买绿）。</span>
-        <span>上/下轨门槛读取自策略参数配置</span>
-      </div>
     </div>
   );
 }

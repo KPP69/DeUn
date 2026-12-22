@@ -1557,8 +1557,9 @@ fn multi_strategy_entry_must_check_pair_leases() {
         let raw = fs::read_to_string(src_dir.join(rel)).expect(rel);
         let prod = strip_test_code(&raw);
         assert!(
-            prod.contains(".check_access(") && prod.contains("pair_leases"),
-            "{rel} must enforce pair_leases.check_access(...) gate"
+            (prod.contains(".check_access(") || prod.contains(".check_access_at("))
+                && prod.contains("pair_leases"),
+            "{rel} must enforce pair_leases.check_access(...) / check_access_at(...) gate"
         );
     }
     let rt = fs::read_to_string(src_dir.join("strategy/runtime/mod.rs")).expect("runtime");
@@ -1882,3 +1883,138 @@ fn venues_rest_pollers_use_venue_base_snapshot_pipeline() {
         );
     }
 }
+
+/// Gate 18 (Wave 3): Zero cross-imports between `strategy/spread/` and `strategy/rotation/`.
+#[test]
+fn no_strategy_cross_imports() {
+    use std::fs;
+    use std::path::{Path, PathBuf};
+
+    fn walk_rs(dir: &Path, out: &mut Vec<PathBuf>) {
+        if let Ok(entries) = fs::read_dir(dir) {
+            for e in entries.flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    walk_rs(&p, out);
+                } else if p.extension().and_then(|s| s.to_str()) == Some("rs") {
+                    out.push(p);
+                }
+            }
+        }
+    }
+
+    let src_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let checks: &[(&str, &[&str])] = &[
+        (
+            "strategy/spread",
+            &[
+                "strategy::rotation",
+                "super::rotation",
+                "crate::strategy::rotation",
+            ],
+        ),
+        (
+            "strategy/rotation",
+            &[
+                "strategy::spread",
+                "super::spread",
+                "crate::strategy::spread",
+            ],
+        ),
+    ];
+
+    let mut violations = Vec::new();
+    for &(subdir, banned_patterns) in checks {
+        let mut files = Vec::new();
+        walk_rs(&src_dir.join(subdir), &mut files);
+        files.sort();
+        for path in files {
+            let rel = path
+                .strip_prefix(&src_dir)
+                .unwrap_or(&path)
+                .to_string_lossy()
+                .replace('\\', "/");
+            let raw = fs::read_to_string(&path).expect("read rs");
+            let prod = strip_test_code(&raw);
+            for (idx, line) in prod.lines().enumerate() {
+                let t = line.trim_start();
+                if t.starts_with("//") {
+                    continue;
+                }
+                for pat in banned_patterns {
+                    if t.contains(pat) {
+                        violations.push(format!("{rel}:{}: `{pat}` in `{t}`", idx + 1));
+                    }
+                }
+            }
+        }
+    }
+
+    assert!(
+        violations.is_empty(),
+        "forbidden cross-imports between strategy/spread and strategy/rotation: {violations:?}"
+    );
+}
+
+/// Gate 19 (Wave 3): `prewarm_leverage` must not exist anywhere in `src-tauri/src/`,
+/// and `ensure_leverage` must never be called from `strategy/spread/mod.rs` or
+/// `strategy/runtime/data_plane.rs`.
+#[test]
+fn no_prewarm_leverage_outside_lease() {
+    use std::fs;
+    use std::path::{Path, PathBuf};
+
+    fn walk_rs(dir: &Path, out: &mut Vec<PathBuf>) {
+        if let Ok(entries) = fs::read_dir(dir) {
+            for e in entries.flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    walk_rs(&p, out);
+                } else if p.extension().and_then(|s| s.to_str()) == Some("rs") {
+                    out.push(p);
+                }
+            }
+        }
+    }
+
+    let src_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut files = Vec::new();
+    walk_rs(&src_dir, &mut files);
+    files.sort();
+
+    let mut prewarm_hits = Vec::new();
+    for path in &files {
+        let rel = path
+            .strip_prefix(&src_dir)
+            .unwrap_or(path)
+            .to_string_lossy()
+            .replace('\\', "/");
+        let raw = fs::read_to_string(path).expect("read rs");
+        for (idx, line) in raw.lines().enumerate() {
+            if line.contains("prewarm_leverage") {
+                prewarm_hits.push(format!("{rel}:{}: {}", idx + 1, line.trim()));
+            }
+        }
+    }
+    assert!(
+        prewarm_hits.is_empty(),
+        "`prewarm_leverage` must not exist anywhere in src-tauri/src/: {prewarm_hits:?}"
+    );
+
+    for rel in ["strategy/spread/mod.rs", "strategy/runtime/data_plane.rs"] {
+        let raw = fs::read_to_string(src_dir.join(rel)).expect(rel);
+        let prod = strip_test_code(&raw);
+        for (idx, line) in prod.lines().enumerate() {
+            let t = line.trim_start();
+            if t.starts_with("//") {
+                continue;
+            }
+            assert!(
+                !t.contains("ensure_leverage"),
+                "`ensure_leverage` must not be called in {rel}:{}: {t}",
+                idx + 1
+            );
+        }
+    }
+}
+

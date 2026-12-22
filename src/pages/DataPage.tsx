@@ -24,7 +24,7 @@ import { useShellActions } from "../store/useShellActions";
 import { toast } from "../store/useToastStore";
 import { useVenueStore } from "../store/useVenueStore";
 
-const COL_WIDTHS = ["14%", "14%", "16%", "22%", "22%", "12%"];
+const COL_WIDTHS: (number | string)[] = [120, "auto", 124, 184, 184, 76];
 
 function sortPriceOf(m: MarketInfo, books: Record<string, OrderBook>): number {
   if (m.markPx != null && m.markPx > 0) return m.markPx;
@@ -256,7 +256,7 @@ export default function DataPage() {
         <PageState empty>未找到包含「{submittedQuery.trim()}」的标的。</PageState>
       ) : (
         <div className="mb-6">
-          <DataTable headers={headers} minWidth={680} colWidths={COL_WIDTHS}>
+          <DataTable headers={headers} minWidth={840} colWidths={COL_WIDTHS}>
             {orderedResults.map((m) => {
               const key = `${m.exchangeId}:${m.symbol}`;
               const toggle = () => setExpandedKey((cur) => (cur === key ? null : key));

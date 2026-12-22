@@ -31,7 +31,7 @@ const STATUS_META: Record<string, [string, "up" | "info" | "down" | "neutral"]> 
   disconnected: ["已断开", "neutral"],
 };
 const HEADERS = ["名称", "交易所", "状态", "权益", "可用", "操作"];
-const COL_WIDTHS = ["16%", "18%", "18%", "14%", "14%", "20%"];
+const COL_WIDTHS: (number | string)[] = ["auto", 176, 132, 128, 128, 168];
 
 /**
  * Permutation-invariant portfolio equity summary with `walletKey` deduplication.
@@ -218,7 +218,7 @@ export default function AccountPage() {
     ) : (
       <div>
         <AccountSummaryStrip accounts={accounts} />
-        <DataTable headers={HEADERS} minWidth={720} colWidths={COL_WIDTHS}>
+        <DataTable headers={HEADERS} minWidth={900} colWidths={COL_WIDTHS}>
           {accounts.map((a) => (
             <AccountRow
               key={a.id}

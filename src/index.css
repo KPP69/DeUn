@@ -107,22 +107,16 @@ input[type="number"] {
 /* Shared 6-track vertical grid for Trading -> Positions cards so parent & child rows align pixel-for-pixel. */
 .pos-grid {
   display: grid;
-  grid-template-columns:
-    minmax(140px, 1.35fr)
-    66px
-    116px
-    minmax(340px, 2.5fr)
-    136px
-    82px;
+  grid-template-columns: 152px 64px 112px minmax(412px, 1fr) 116px 84px;
   align-items: center;
-  gap: 10px;
+  column-gap: 16px;
   min-width: 0;
 }
 
 .leg-detail-grid {
   display: grid;
-  grid-template-columns: 128px 112px 1fr;
+  grid-template-columns: minmax(112px, 0.9fr) minmax(118px, 0.9fr) minmax(150px, 1.2fr);
   align-items: center;
-  gap: 10px;
+  column-gap: 16px;
   min-width: 0;
 }

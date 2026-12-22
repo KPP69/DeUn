@@ -16,7 +16,9 @@ use std::time::Duration;
 use crate::core::types::ShutdownBarrier;
 use crate::core::util::now_ms;
 use crate::data_engine::{DataEngine, StrategyRecord};
-use crate::execution::{self, ExecDeps};
+use crate::execution::ExecDeps;
+
+pub mod data_plane;
 
 use super::guard::{live_of, spec_for};
 use super::rescue;
@@ -485,6 +487,8 @@ pub struct RunnerDeps {
     pub rotation_cache: Arc<super::rotation::exec::RotationRuntimeCache>,
     /// Exclusive AB-leg position lease manager coordinated by the Pull-Based Pair Arbiter.
     pub pair_leases: Arc<super::arbiter::PairLeaseManager>,
+    /// Plane 1: 24x7 read-only pair data plane coordinator (ring hydration & sampling).
+    pub data_plane: Arc<data_plane::PairDataPlane>,
 }
 
 impl RunnerDeps {
@@ -507,6 +511,7 @@ impl RunnerDeps {
             spread_guard: Default::default(),
             rotation_cache: super::rotation::RotationRuntimeCache::new(),
             pair_leases: super::arbiter::PairLeaseManager::new(),
+            data_plane: data_plane::PairDataPlane::new(),
         }
     }
 
@@ -665,63 +670,6 @@ fn apply_account_fees(db: &DataEngine, inst: &mut StrategyInstance) {
     }
     if let Some((_, taker_pct)) = fees_b {
         inst.params.fee_bps_b = taker_pct * 100.0;
-    }
-}
-
-/// Non-blocking leverage pre-warming so the very first trade on a strategy or
-/// Auto-selected symbol hits `SyncManager`'s 0ms leverage cache.
-pub(crate) fn prewarm_leverage(deps: &RunnerDeps, inst: &StrategyInstance, now_ms: i64) {
-    if inst.record_only || inst.params.close_only {
-        return;
-    }
-    if !deps.pair_leases.is_vacant_or_owned_by(
-        &inst.leg_a.account_id,
-        &inst.leg_b.account_id,
-        &inst.id,
-    ) {
-        return;
-    }
-    type AttemptMap = HashMap<(String, String), (u32, i64)>;
-    static LAST_ATTEMPT: std::sync::OnceLock<Mutex<AttemptMap>> = std::sync::OnceLock::new();
-    let table = LAST_ATTEMPT.get_or_init(|| Mutex::new(HashMap::new()));
-    let legs = [
-        (
-            &inst.leg_a.account_id,
-            &inst.leg_a.symbol,
-            inst.params.leverage_a.round().max(1.0) as u32,
-        ),
-        (
-            &inst.leg_b.account_id,
-            &inst.leg_b.symbol,
-            inst.params.leverage_b.round().max(1.0) as u32,
-        ),
-    ];
-    for (account_id, symbol, lev) in legs {
-        if account_id.is_empty() || symbol.is_empty() || lev == 0 {
-            continue;
-        }
-        if deps.exec.sync.cached_leverage(account_id, symbol) == Some(lev) {
-            continue;
-        }
-        if deps.exec.sync.adapter(account_id).is_none() {
-            continue;
-        }
-        let key = (account_id.clone(), symbol.clone());
-        {
-            let mut guard = table.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(&(prev_lev, prev_ms)) = guard.get(&key) {
-                if prev_lev == lev && now_ms.saturating_sub(prev_ms) < 30_000 {
-                    continue;
-                }
-            }
-            guard.insert(key, (lev, now_ms));
-        }
-        let exec = deps.exec.clone();
-        let acc = account_id.clone();
-        let sym = symbol.clone();
-        tokio::spawn(async move {
-            let _ = execution::ensure_leverage(&exec, &acc, &sym, lev).await;
-        });
     }
 }
 
@@ -955,9 +903,35 @@ pub fn reconcile_disabled_lease_holders(deps: &RunnerDeps, instances: &[Strategy
     if active_leases.is_empty() {
         return;
     }
-    for (_key, lease) in active_leases {
+    for (key, lease) in active_leases {
         let Some(inst) = instances.iter().find(|s| s.id == lease.owner_strategy_id) else {
-            deps.pair_leases.release_by_strategy(&lease.owner_strategy_id);
+            // Deleted/removed config MUST still fail closed and pass verify_confirmed_flat
+            // before releasing a held lease so an orphan position can never deadlock or double-open.
+            let Some((acc_a, acc_b)) = key.split_once('|') else {
+                continue;
+            };
+            let live_a = deps.exec.sync.get_live(acc_a);
+            let live_b = deps.exec.sync.get_live(acc_b);
+            let origin = format!("strategy:{}", lease.owner_strategy_id);
+            let has_inflight = deps.exec.orders.has_active_for_origin(&origin);
+            let has_unresolved = deps.exec.orders.has_any_unresolved_for_origin(&origin);
+            if let Some(proof) = super::arbiter::verify_confirmed_flat(
+                super::arbiter::FlatCheckInput {
+                    acc_a,
+                    acc_b,
+                    strategy_id: &lease.owner_strategy_id,
+                    sym_a: &lease.symbol,
+                    sym_b: &lease.symbol,
+                    live_a: live_a.as_ref(),
+                    live_b: live_b.as_ref(),
+                    step_a: 0.0,
+                    step_b: 0.0,
+                    has_inflight_order: has_inflight,
+                    has_unresolved_for_origin: has_unresolved,
+                },
+            ) {
+                deps.pair_leases.release_if_confirmed_flat(proof);
+            }
             continue;
         };
         if inst.enabled {

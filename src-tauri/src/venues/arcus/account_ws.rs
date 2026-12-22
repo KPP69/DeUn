@@ -203,7 +203,7 @@ impl ArcusAdapter {
                         .get("isSnapshot")
                         .and_then(|b| b.as_bool())
                         .unwrap_or(false);
-                self.on_fills_frame(contents, is_snapshot);
+                self.on_fills_frame(contents, is_snapshot, recv);
             }
             _ => {}
         }
@@ -237,48 +237,55 @@ impl ArcusAdapter {
                     return;
                 }
                 let mut cur = self.snapshot.lock().unwrap_or_else(|e| e.into_inner());
-                let positions = if !is_snapshot {
-                    let mut merged = map
+                let (confirmed_positions, live_positions) = if !is_snapshot {
+                    let apply_inc = |target: &mut Vec<crate::core::types::LivePosition>| {
+                        let mut prune_zero = |p: &Value| {
+                            let sym = p["marketDisplayName"]
+                                .as_str()
+                                .or_else(|| p["market"].as_str())
+                                .unwrap_or("");
+                            if !sym.is_empty()
+                                && parse_finite_f64(&p["size"]).is_some_and(|sz| sz.abs() == 0.0)
+                            {
+                                target.retain(|x| x.symbol != sym);
+                            }
+                        };
+                        if let Some(pos_map) = contents["positions"].as_object() {
+                            for p in pos_map.values() {
+                                prune_zero(p);
+                            }
+                        } else if let Some(arr) = contents["positions"].as_array() {
+                            for p in arr {
+                                prune_zero(p);
+                            }
+                        }
+                        for next in &snap.positions {
+                            if let Some(slot) = target.iter_mut().find(|x| x.symbol == next.symbol) {
+                                *slot = next.clone();
+                            } else {
+                                target.push(next.clone());
+                            }
+                        }
+                    };
+                    // Keep `cur.positions` strictly confirmed (never seeded from trade-estimated `self.live`).
+                    let mut confirmed = cur.positions.clone();
+                    apply_inc(&mut confirmed);
+                    let mut live_merged = map
                         .get(&self.account_id)
                         .map(|e| e.positions.clone())
                         .unwrap_or_else(|| cur.positions.clone());
-                    let mut prune_zero = |p: &Value| {
-                        let sym = p["marketDisplayName"]
-                            .as_str()
-                            .or_else(|| p["market"].as_str())
-                            .unwrap_or("");
-                        if !sym.is_empty()
-                            && parse_finite_f64(&p["size"]).is_some_and(|sz| sz.abs() == 0.0)
-                        {
-                            merged.retain(|x| x.symbol != sym);
-                        }
-                    };
-                    if let Some(pos_map) = contents["positions"].as_object() {
-                        for p in pos_map.values() {
-                            prune_zero(p);
-                        }
-                    } else if let Some(arr) = contents["positions"].as_array() {
-                        for p in arr {
-                            prune_zero(p);
-                        }
-                    }
-                    for next in snap.positions {
-                        if let Some(slot) = merged.iter_mut().find(|x| x.symbol == next.symbol) {
-                            *slot = next;
-                        } else {
-                            merged.push(next);
-                        }
-                    }
-                    merged
+                    apply_inc(&mut live_merged);
+                    (confirmed, live_merged)
                 } else {
-                    snap.positions
+                    (snap.positions.clone(), snap.positions)
                 };
-                let pnl: f64 = positions.iter().map(|p| p.unrealized_pnl).sum();
+                let confirmed_pnl: f64 = confirmed_positions.iter().map(|p| p.unrealized_pnl).sum();
+                let pnl: f64 = live_positions.iter().map(|p| p.unrealized_pnl).sum();
                 let available = available_opt.or(cur.available_usd);
                 cur.equity_usd = equity;
                 cur.available_usd = available;
-                cur.pnl_usd = pnl;
-                cur.positions = positions.clone();
+                cur.pnl_usd = confirmed_pnl;
+                cur.positions = confirmed_positions;
                 drop(cur);
 
                 let status = crate::core::util::live_status(ok, false).to_string();
@@ -292,17 +299,18 @@ impl ArcusAdapter {
                     available_usd: available,
                     pnl_usd: Some(pnl),
                     currency: "USDG".to_string(),
-                    positions,
+                    positions: live_positions,
                     source,
                     degraded,
                     error: None,
                     ts: now_ms(),
                 };
                 map.insert(self.account_id.clone(), live.clone());
+                // Acyclic lock order: `SyncManager.live -> ReconcileState -> OrderStore (ephemeral leaf)`.
+                self.orders.note_snapshot(&self.account_id, recv);
                 *self.last_error.lock().unwrap_or_else(|e| e.into_inner()) = None;
                 live
             };
-            self.orders.note_snapshot(&self.account_id, recv);
             self.publish_ws_recovered_live(live);
         } else {
             // Balance-only account frame: patch balance/status fields in place so
@@ -390,7 +398,7 @@ impl ArcusAdapter {
         }
     }
 
-    fn on_fills_frame(&self, contents: &Value, is_snapshot: bool) {
+    fn on_fills_frame(&self, contents: &Value, is_snapshot: bool, recv: Instant) {
         if !self.running.load(std::sync::atomic::Ordering::Acquire) {
             return;
         }
@@ -415,6 +423,7 @@ impl ArcusAdapter {
             self.sync.as_deref(),
             is_snapshot,
             true,
+            recv,
             |_, _| {},
         );
         self.base.group_and_append_fills(parsed_fills);
@@ -797,7 +806,9 @@ mod tests {
             assert!(pos.iter().any(|p| p.symbol == "BTC-USD" && (p.qty - 0.2).abs() < 1e-12));
             assert!(pos.iter().any(|p| p.symbol == "ETH-USD" && (p.qty - 1.5).abs() < 1e-12));
             let snap_pos = &adapter.snapshot.lock().unwrap().positions;
-            assert_eq!(snap_pos.len(), 2, "snapshot must mirror merged live positions");
+            assert_eq!(snap_pos.len(), 1, "snapshot must hold only confirmed exchange positions");
+            assert!(snap_pos.iter().any(|p| p.symbol == "ETH-USD" && (p.qty - 1.5).abs() < 1e-12));
+            assert!(!snap_pos.iter().any(|p| p.symbol == "BTC-USD"));
         }
 
         // Corrupt full snapshot with NaN size must be rejected without wiping live positions.

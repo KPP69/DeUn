@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useRef, useState } from "react";
 import { computeFixedWindow, computeWindow } from "../../lib/virtualWindow";
 
 const VIRTUAL_THRESHOLD = 60;
+const VIRTUAL_EXIT_THRESHOLD = 48;
 const OVERSCAN = 5;
 const VIEWPORT_MAX_H = 560;
 const ROW_ESTIMATE = 36;
@@ -42,7 +43,7 @@ export default function DataTable({
   emptyText?: string;
   minWidth?: number;
   children?: React.ReactNode;
-  colWidths?: (number | string)[];
+  colWidths?: (number | string | undefined)[];
   onRowClick?: (index: number) => void;
   onRowKeyDown?: (index: number, e: React.KeyboardEvent<HTMLTableRowElement>) => void;
 }) {
@@ -50,7 +51,7 @@ export default function DataTable({
   const childArray = isRowsPath ? null : React.Children.toArray(children);
   const count = isRowsPath ? rows.length : childArray!.length;
   const isEmpty = count === 0;
-  const virtualized = count > VIRTUAL_THRESHOLD;
+  const [virtualized, setVirtualized] = useState(() => count > VIRTUAL_THRESHOLD);
   const interactive = Boolean(onRowClick || onRowKeyDown);
 
   const scrollRef = useRef<HTMLDivElement | null>(null);
@@ -63,11 +64,19 @@ export default function DataTable({
   const heightAt = (i: number) => heightsRef.current.get(i) ?? ROW_ESTIMATE;
 
   useEffect(() => {
-    if (!virtualized) {
+    setVirtualized((prev) => {
+      if (!prev && count > VIRTUAL_THRESHOLD) return true;
+      if (prev && count < VIRTUAL_EXIT_THRESHOLD) return false;
+      return prev;
+    });
+  }, [count]);
+
+  useEffect(() => {
+    if (count === 0) {
       setScrollTop(0);
       if (scrollRef.current) scrollRef.current.scrollTop = 0;
     }
-  }, [virtualized]);
+  }, [count]);
 
   useEffect(() => {
     if (isRowsPath) return;
@@ -213,7 +222,7 @@ export default function DataTable({
     <div
       ref={virtualized ? scrollRef : undefined}
       onScroll={virtualized ? onScroll : undefined}
-      className={`bg-ds-panel border border-ds-line rounded-ds-md shadow-ds-card overflow-x-auto ${
+      className={`bg-ds-panel border border-ds-line rounded-ds-md shadow-ds-card overflow-x-auto [overflow-anchor:none] ${
         virtualized ? "max-h-[560px] overflow-y-auto" : ""
       }`}
     >
@@ -221,7 +230,7 @@ export default function DataTable({
         {colWidths && (
           <colgroup>
             {colWidths.map((w, i) => (
-              <col key={i} style={{ width: w }} />
+              <col key={i} style={w != null ? { width: w } : undefined} />
             ))}
           </colgroup>
         )}

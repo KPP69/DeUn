@@ -296,6 +296,10 @@ export type RotationSignalRow = {
   diffusionHorizonHours?: number;
   expectedNetBps?: number;
   hasFreshBook?: boolean;
+  isActiveHolding?: boolean;
+  activeHoldingNotionalUsd?: number | null;
+  activeHoldingQty?: number | null;
+  activeEffectiveLeverage?: number | null;
 };
 
 export type RotationSignalReport = {
@@ -304,6 +308,8 @@ export type RotationSignalReport = {
   totalCommon: number;
   tradableCount: number;
   bestSymbol: string | null;
+  activeSymbol?: string | null;
+  activePhase?: string | null;
   generatedAtMs: number;
   rows: RotationSignalRow[];
 };

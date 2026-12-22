@@ -114,6 +114,14 @@ pub struct RotationSignalRow {
     pub expected_net_bps: f64,
     #[serde(default)]
     pub has_fresh_book: bool,
+    #[serde(default)]
+    pub is_active_holding: bool,
+    #[serde(default)]
+    pub active_holding_notional_usd: Option<f64>,
+    #[serde(default)]
+    pub active_holding_qty: Option<f64>,
+    #[serde(default)]
+    pub active_effective_leverage: Option<f64>,
 }
 
 /// Default automatic hold window floor (minutes) used when per-symbol rhythm is unavailable.
@@ -136,6 +144,10 @@ pub struct RotationSignalReport {
     pub best_symbol: Option<String>,
     pub generated_at_ms: i64,
     pub rows: Vec<RotationSignalRow>,
+    #[serde(default)]
+    pub active_symbol: Option<String>,
+    #[serde(default)]
+    pub active_phase: Option<String>,
 }
 
 /// Default taker/maker fee estimates when account fee tiers are left blank: strictly `0.0`.
@@ -893,6 +905,10 @@ fn evaluate_rotation_symbol_inner(
         diffusion_horizon_hours: ev.h_diff_hours,
         expected_net_bps: ev.expected_net_bps,
         has_fresh_book,
+        is_active_holding: false,
+        active_holding_notional_usd: None,
+        active_holding_qty: None,
+        active_effective_leverage: None,
     })
 }
 
@@ -1049,6 +1065,8 @@ pub fn analyze_rotation_signals_with_pin(ctx: &RotationSignalCtx<'_>) -> Rotatio
         best_symbol,
         generated_at_ms: now_ms,
         rows,
+        active_symbol: pin_symbol.map(|s| s.to_uppercase()),
+        active_phase: None,
     }
 }
 

@@ -85,6 +85,21 @@ pub(crate) fn set_strategy_orders_unresolved_aged(deps: &RunnerDeps, inst_id: &s
     }
 }
 
+pub(crate) fn refresh_live_timestamps(deps: &RunnerDeps, ts: i64) {
+    let live_map = deps.exec.sync.live_map();
+    let mut map = live_map.write().unwrap_or_else(|e| e.into_inner());
+    for v in map.values_mut() {
+        v.ts = ts;
+    }
+    drop(map);
+    for mut b in deps.exec.bus.snapshot_books() {
+        b.ts = ts;
+        deps.exec
+            .streams
+            .inject_book(&(b.adapter_id.clone(), b.symbol.clone()), b);
+    }
+}
+
 pub(crate) fn placed_accounts(fake: &FakeStrategyAdapter) -> Vec<String> {
     fake.placed
         .lock()
@@ -178,9 +193,12 @@ async fn filled_or_canceled_order_unblocks_firing() {
             .len(),
         1
     );
-    // Filled is terminal: the gate must clear.
+    // Filled is terminal: after post-close settling cooldown, the gate must clear.
     set_strategy_orders_status(&h.deps, &h.inst_id, OrderStatus::Filled);
+    let t2 = now + crate::strategy::arbiter::POST_CLOSE_SETTLE_DEBOUNCE_MS as i64 + 1;
     run_round(&h.deps, now).await;
+    refresh_live_timestamps(&h.deps, t2);
+    run_round(&h.deps, t2).await;
     assert_eq!(
         h.fake_a
             .placed
@@ -192,7 +210,10 @@ async fn filled_or_canceled_order_unblocks_firing() {
     );
     // ... and Canceled too.
     set_strategy_orders_status(&h.deps, &h.inst_id, OrderStatus::Canceled);
-    run_round(&h.deps, now).await;
+    let t3 = t2 + crate::strategy::arbiter::POST_CLOSE_SETTLE_DEBOUNCE_MS as i64 + 1;
+    run_round(&h.deps, t2).await;
+    refresh_live_timestamps(&h.deps, t3);
+    run_round(&h.deps, t3).await;
     assert_eq!(
         h.fake_a
             .placed
@@ -316,10 +337,13 @@ async fn unresolved_reconciled_to_failed_unblocks_immediately() {
         1,
         "fresh Unresolved must block"
     );
-    // Reconciliation flips it to Failed (terminal): the very next
-    // round must fire again.
+    // Reconciliation flips it to Failed (terminal): after post-close settling cooldown,
+    // the next round must fire again.
     set_strategy_orders_status(&h.deps, &h.inst_id, OrderStatus::Failed);
+    let t_after = now + crate::strategy::arbiter::POST_CLOSE_SETTLE_DEBOUNCE_MS as i64 + 1;
     run_round(&h.deps, now).await;
+    refresh_live_timestamps(&h.deps, t_after);
+    run_round(&h.deps, t_after).await;
     assert_eq!(
         placed_accounts(&h.fake_a).len(),
         2,
@@ -1587,3 +1611,131 @@ async fn stage2_i4_non_terminal_leg_cancels_before_authoritative_reconcile() {
         "I4 violated: terminal leg A must NOT be canceled (cancels_a={cancels_a:?})"
     );
 }
+
+#[tokio::test]
+async fn reconcile_disabled_lease_holders_fails_closed_for_deleted_config() {
+    let now = now_ms();
+    let h = harness(now).await;
+    // Hydrate a lease belonging to a strategy id absent from `instances` (deleted config).
+    let deleted_id = "deleted-strat-1";
+    h.deps
+        .pair_leases
+        .hydrate_if_vacant("acc-a", "acc-b", deleted_id, "spread", "BTC");
+    assert!(h.deps.pair_leases.get("acc-a", "acc-b").is_some());
+
+    // Simulate an open position on leg A -> verify_confirmed_flat must FAIL and keep lease held.
+    {
+        let live_map = h.deps.exec.sync.live_map();
+        let mut map = live_map.write().unwrap_or_else(|e| e.into_inner());
+        if let Some(live_a) = map.get_mut("acc-a") {
+            live_a.status = "connected".into();
+            live_a.degraded = false;
+            live_a.ts = now;
+            live_a.positions = vec![LivePosition {
+                symbol: "BTC".into(),
+                side: "long".into(),
+                qty: 0.5,
+                entry_price: 90_000.0,
+                mark_price: 90_000.0,
+                unrealized_pnl: 0.0,
+                liquidation_price: None,
+                margin_used: Some(100.0),
+                is_isolated: Some(true),
+                leverage: Some(5.0),
+                cum_funding_usd: None,
+            }];
+        }
+        if let Some(live_b) = map.get_mut("acc-b") {
+            live_b.status = "connected".into();
+            live_b.degraded = false;
+            live_b.ts = now;
+            live_b.positions.clear();
+        }
+    }
+
+    reconcile_disabled_lease_holders(&h.deps, &[]);
+    assert!(
+        h.deps.pair_leases.get("acc-a", "acc-b").is_some(),
+        "deleted config with open position MUST retain lease until confirmed flat"
+    );
+
+    // Now flatten leg A cleanly -> reconcile releases the lease.
+    {
+        let live_map = h.deps.exec.sync.live_map();
+        let mut map = live_map.write().unwrap_or_else(|e| e.into_inner());
+        if let Some(live_a) = map.get_mut("acc-a") {
+            live_a.positions.clear();
+            live_a.ts = now + 100;
+        }
+    }
+    reconcile_disabled_lease_holders(&h.deps, &[]);
+    assert!(
+        h.deps.pair_leases.get("acc-a", "acc-b").is_none(),
+        "deleted config must release lease once both healthy legs are confirmed flat"
+    );
+}
+
+#[tokio::test]
+async fn blocked_flat_auto_spread_still_samples_readonly_without_orders_or_leverage() {
+    let now = now_ms();
+    let h = harness(now).await;
+    // Sibling holds the lease on (acc-a, acc-b).
+    h.deps
+        .pair_leases
+        .hydrate_if_vacant("acc-a", "acc-b", "sibling-rot", "rotation", "SOL");
+
+    // Seed an auto-pool cache entry for a flat auto spread instance (empty leg symbols).
+    let mut flat_auto = crate::strategy::load_strategies(&h.deps.db)
+        .unwrap()
+        .into_iter()
+        .find(|i| i.id == h.inst_id)
+        .unwrap();
+    flat_auto.mode = "auto".into();
+    flat_auto.active_symbol = None;
+    flat_auto.leg_a.symbol = String::new();
+    flat_auto.leg_b.symbol = String::new();
+    {
+        let mut cache = h.deps.auto_pool_cache.lock().unwrap();
+        cache.insert(
+            flat_auto.id.clone(),
+            crate::strategy::pool::AutoPoolCacheEntry {
+                ts_ms: now,
+                exchange_a: flat_auto.leg_a.exchange_id.clone(),
+                exchange_b: flat_auto.leg_b.exchange_id.clone(),
+                extra_pair: None,
+                auto_pool_size: flat_auto.params.effective_auto_pool_size(),
+                max_price_diff_bps_bits: flat_auto
+                    .params
+                    .effective_max_price_diff_bps()
+                    .to_bits(),
+                top5: vec![crate::market::catalog::CommonSymbolRank {
+                    base_symbol: "BTC".into(),
+                    symbol_a: "BTC".into(),
+                    symbol_b: "io:BTC".into(),
+                    spread_bps: 0.0,
+                    max_leverage_a: Some(20),
+                    max_leverage_b: Some(20),
+                    max_leverage: Some(20),
+                    price_a: Some(90_000.0),
+                    price_b: Some(90_000.0),
+                    volume_24h_usd: 1_000_000.0,
+                }],
+            },
+        );
+    }
+
+    // Run one tick while blocked by sibling: must sample BTC|io:BTC read-only, zero orders.
+    spread::run_tick(&h.deps, &flat_auto, now, true, true).await;
+    assert!(placed_accounts(&h.fake_a).is_empty());
+    assert!(placed_accounts(&h.fake_b).is_empty());
+    let rec = h.deps.recorder.lock().unwrap();
+    let pk = format!(
+        "{}|{}|{}|{}",
+        flat_auto.leg_a.exchange_id, "BTC", flat_auto.leg_b.exchange_id, "io:BTC"
+    );
+    assert!(
+        rec.samples_for(&pk) > 0,
+        "flat auto spread blocked by sibling must still record active auto-pool pair {pk}"
+    );
+}
+
