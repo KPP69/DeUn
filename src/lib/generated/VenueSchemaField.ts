@@ -12,4 +12,4 @@ export type VenueSchemaField = { key: string, label: string,
  * "text" | "password" | "number": secret fields are passwords,
  * numeric fields are numbers, everything else is text.
  */
-kind: string, required: boolean, min: bigint | null, max: bigint | null, forbidden: Array<bigint>, hint: string | null, };
+kind: string, required: boolean, min: number | null, max: number | null, forbidden: Array<number>, hint: string | null, };

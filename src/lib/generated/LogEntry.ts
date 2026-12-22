@@ -4,4 +4,4 @@
  * One runtime log line (console drawer). Kept in the bus so a refresh
  * can restore the recent console via the runtime snapshot.
  */
-export type LogEntry = { level: string, source: string, message: string, ts: bigint, };
+export type LogEntry = { level: string, source: string, message: string, ts: number, };

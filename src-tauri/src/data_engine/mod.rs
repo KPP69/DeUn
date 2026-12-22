@@ -18,7 +18,9 @@ pub struct StrategyRecord {
     pub symbol: String,
     pub exchange_a: String,
     pub exchange_b: String,
+    #[cfg_attr(test, ts(type = "number"))]
     pub opened_at: i64,
+    #[cfg_attr(test, ts(type = "number"))]
     pub closed_at: i64,
     pub notional_usd: f64,
     pub fee_usd: f64,

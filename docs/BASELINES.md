@@ -27,7 +27,7 @@ cargo test --locked --manifest-path src-tauri/Cargo.toml writer_tx_tests
 cargo bench --locked --manifest-path src-tauri/Cargo.toml --bench hot_paths
 ```
 
-## 三、热路径基准基线（3 轮中位数，`mimalloc`）
+## 三、历史热路径基准基线（历史主机 3 轮中位数，`mimalloc`）
 
 | 基准项 | 吞吐（ops/s） | 延迟（p50 / p99） |
 | --- | --- | --- |

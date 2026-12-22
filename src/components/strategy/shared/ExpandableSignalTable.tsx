@@ -29,21 +29,21 @@ export function ExpandableSignalTable<T>({
 
   if (rows.length === 0) {
     return (
-      <div className="rounded-ds-md border border-ds-border bg-ds-panel-2 px-4 py-6 text-left text-xs text-ds-text-2">
+      <div className="rounded-ds-md border border-ds-line bg-ds-panel-2 px-4 py-6 text-left text-xs text-ds-text-2">
         {emptyText}
       </div>
     );
   }
 
   return (
-    <div className="overflow-x-auto rounded-ds-md border border-ds-border">
+    <div className="overflow-x-auto rounded-ds-md border border-ds-line">
       <table className="w-full table-fixed border-collapse text-left text-xs">
         <thead className="bg-ds-panel-2 text-ds-text-2">
           <tr>
             {columns.map((col) => (
               <th
                 key={col.key}
-                className={`border-b border-ds-border px-3 py-2 text-left font-medium ${col.widthClass ?? ""}`}
+                className={`border-b border-ds-line px-3 py-2 text-left font-medium ${col.widthClass ?? ""}`}
               >
                 {col.header}
               </th>
@@ -58,7 +58,7 @@ export function ExpandableSignalTable<T>({
               <Fragment key={key}>
                 <tr
                   onClick={() => setExpandedKey(open ? null : key)}
-                  className="cursor-pointer border-b border-ds-border/60 transition-colors hover:bg-ds-panel-2/70"
+                  className="cursor-pointer border-b border-ds-line/60 transition-colors hover:bg-ds-panel-2/70"
                 >
                   {columns.map((col) => (
                     <td key={col.key} className="truncate px-3 py-2 text-left tabular-nums">
@@ -67,7 +67,7 @@ export function ExpandableSignalTable<T>({
                   ))}
                 </tr>
                 {open && (
-                  <tr className="border-b border-ds-border bg-ds-panel-2/40">
+                  <tr className="border-b border-ds-line bg-ds-panel-2/40">
                     <td colSpan={columns.length} className="px-3 py-2.5 text-left">
                       {renderExpanded(row)}
                     </td>

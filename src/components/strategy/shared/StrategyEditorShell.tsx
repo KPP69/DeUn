@@ -51,7 +51,7 @@ export function StrategyEditorShell({
         </div>
       )}
       <div className="space-y-3">{children}</div>
-      <div className="flex items-center justify-end gap-2 border-t border-ds-border pt-3">
+      <div className="flex items-center justify-end gap-2 border-t border-ds-line pt-3">
         <Button variant="secondary" size="sm" onClick={onCancel} disabled={saving}>
           取消
         </Button>

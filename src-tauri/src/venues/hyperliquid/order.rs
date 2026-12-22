@@ -320,7 +320,7 @@ pub(crate) enum OrderTypeWire<'a> {
 /// a, b, p, s, r, t, c inside each order; type, orders, grouping
 /// outside. Grouping follows the variant: a trigger order is a
 /// position TP/SL ("positionTpsl"), a plain order is ungrouped ("na").
-/// The golden-vector test in `core::signing` covers this builder
+/// The golden-vector test in `super::signing` covers this builder
 /// against the SDK's own bytes, so a key-order slip here fails loudly.
 pub(crate) fn build_order_action<'a>(
     asset: u32,

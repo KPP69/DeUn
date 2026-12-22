@@ -26,6 +26,7 @@ pub struct LogEntry {
     pub level: String,
     pub source: String,
     pub message: String,
+    #[cfg_attr(test, ts(type = "number"))]
     pub ts: i64,
 }
 

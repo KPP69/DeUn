@@ -85,6 +85,7 @@ pub async fn search_market_info(
 #[cfg_attr(test, ts(export, export_to = "../../src/lib/generated/"))]
 pub struct CatalogRefresh {
     pub count: usize,
+    #[cfg_attr(test, ts(type = "number"))]
     pub updated_at: i64,
 }
 
@@ -134,6 +135,7 @@ pub async fn refresh_quotes(
 #[cfg_attr(test, ts(export, export_to = "../../src/lib/generated/"))]
 pub struct VenueCatalogStatus {
     pub exchange_id: String,
+    #[cfg_attr(test, ts(type = "number | null"))]
     pub updated_at: Option<i64>,
     pub rows: usize,
     pub error: Option<String>,

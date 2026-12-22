@@ -6,4 +6,4 @@
  * the last refresh error, plus the log directory path. Sync
  * command — reads memory only.
  */
-export type VenueCatalogStatus = { exchangeId: string, updatedAt: bigint | null, rows: number, error: string | null, };
+export type VenueCatalogStatus = { exchangeId: string, updatedAt: number | null, rows: number, error: string | null, };

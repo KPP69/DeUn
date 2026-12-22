@@ -27,6 +27,7 @@ export function useKeyedAction() {
   }, []);
 
   const isBusy = useCallback((key: string) => Boolean(busyKeys[key]), [busyKeys]);
+  const clearError = useCallback(() => setError(null), []);
 
-  return { run, isBusy, busyKeys, error, clearError: () => setError(null) };
+  return { run, isBusy, busyKeys, error, clearError };
 }

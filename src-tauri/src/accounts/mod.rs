@@ -25,7 +25,9 @@ pub struct AccountView {
     pub label: String,
     pub exchange_id: String,
     pub masked_identifier: String,
+    #[cfg_attr(test, ts(type = "number"))]
     pub created_at: i64,
+    #[cfg_attr(test, ts(type = "number"))]
     pub updated_at: i64,
     pub status: String,
     pub credential_configured: bool,

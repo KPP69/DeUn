@@ -3,4 +3,4 @@
 /**
  * Persisted closed-round PnL & execution summary for a strategy instance.
  */
-export type StrategyRecord = { id: string, strategyId: string, strategyKind: string, symbol: string, exchangeA: string, exchangeB: string, openedAt: bigint, closedAt: bigint, notionalUsd: number, feeUsd: number, netPnlUsd: number, returnPct: number, closeReason: string, };
+export type StrategyRecord = { id: string, strategyId: string, strategyKind: string, symbol: string, exchangeA: string, exchangeB: string, openedAt: number, closedAt: number, notionalUsd: number, feeUsd: number, netPnlUsd: number, returnPct: number, closeReason: string, };

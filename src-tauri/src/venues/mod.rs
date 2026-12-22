@@ -378,10 +378,13 @@ pub struct VenueSchemaField {
     pub kind: &'static str,
     pub required: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(type = "number | null"))]
     pub min: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(type = "number | null"))]
     pub max: Option<i64>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[cfg_attr(test, ts(type = "Array<number>"))]
     pub forbidden: Vec<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub hint: Option<&'static str>,
