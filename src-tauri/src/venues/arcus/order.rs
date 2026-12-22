@@ -284,6 +284,13 @@ pub fn map_order_error(status: reqwest::StatusCode, body: &str) -> VenueError {
 
 /// Error mapper for order placement / leverage paths where HTTP 404 must NOT be
 /// collapsed into `UNKNOWN_OID`.
+/// Pure predicate for Arcus's 10% mark-price deviation guard:
+/// non-`reduce_only` orders deviating >10% from `mark_price` are rejected;
+/// `reduce_only` orders are ALWAYS exempt so emergency closes cannot be blocked.
+pub fn exceeds_arcus_mark_deviation(rounded: f64, mark_price: f64, reduce_only: bool) -> bool {
+    !reduce_only && mark_price > 0.0 && (rounded - mark_price).abs() / mark_price > 0.10
+}
+
 pub(crate) fn map_place_order_error(status: reqwest::StatusCode, body: &str) -> VenueError {
     map_order_error_inner(status, body, false)
 }

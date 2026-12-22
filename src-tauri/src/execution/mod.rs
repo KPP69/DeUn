@@ -37,7 +37,7 @@ use crate::core::error::VenueError;
 use crate::core::precision::{
     align_down, align_price_for_order_type, align_up, is_aligned, to_decimal,
 };
-use crate::core::signing;
+use crate::venues::hyperliquid::signing;
 use crate::core::types::{Order, OrderInfo, OrderRequest, OrderStatus};
 use crate::data_engine::realtime::RealtimeEngine;
 use crate::market::catalog::MarketCatalog;

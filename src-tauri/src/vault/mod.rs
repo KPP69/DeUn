@@ -23,8 +23,7 @@ use std::io::Write;
 use std::path::Path;
 use std::sync::Mutex;
 
-use aes_gcm::aead::Aead;
-use aes_gcm::{Aes256Gcm, Key, KeyInit, Nonce};
+use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_256_GCM};
 use rand::rngs::OsRng;
 use rand::RngCore;
 use serde_json::Value;
@@ -56,19 +55,25 @@ pub enum VaultError {
 
 pub type VaultResult<T> = Result<T, VaultError>;
 
-fn cipher(key: &[u8; KEY_LEN]) -> Aes256Gcm {
-    Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(key))
+fn cipher(key: &[u8; KEY_LEN]) -> VaultResult<LessSafeKey> {
+    let unbound = UnboundKey::new(&AES_256_GCM, key).map_err(|_| VaultError::EncryptFailed)?;
+    Ok(LessSafeKey::new(unbound))
 }
 
 fn encrypt_bytes(key: &[u8; KEY_LEN], plaintext: &[u8]) -> VaultResult<Vec<u8>> {
     let mut nonce = [0u8; NONCE_LEN];
     OsRng.fill_bytes(&mut nonce);
-    let ciphertext = cipher(key)
-        .encrypt(Nonce::from_slice(&nonce), plaintext)
+    let mut in_out = plaintext.to_vec();
+    cipher(key)?
+        .seal_in_place_append_tag(
+            Nonce::assume_unique_for_key(nonce),
+            Aad::empty(),
+            &mut in_out,
+        )
         .map_err(|_| VaultError::EncryptFailed)?;
-    let mut out = Vec::with_capacity(NONCE_LEN + ciphertext.len());
+    let mut out = Vec::with_capacity(NONCE_LEN + in_out.len());
     out.extend_from_slice(&nonce);
-    out.extend_from_slice(&ciphertext);
+    out.extend_from_slice(&in_out);
     Ok(out)
 }
 
@@ -76,10 +81,17 @@ fn decrypt_bytes(key: &[u8; KEY_LEN], data: &[u8]) -> VaultResult<Vec<u8>> {
     if data.len() < MIN_ENC_LEN {
         return Err(VaultError::MalformedVault);
     }
-    let (nonce, ciphertext) = data.split_at(NONCE_LEN);
-    cipher(key)
-        .decrypt(Nonce::from_slice(nonce), ciphertext)
-        .map_err(|_| VaultError::DecryptFailed)
+    let (nonce_bytes, ciphertext) = data.split_at(NONCE_LEN);
+    let nonce = Nonce::try_assume_unique_for_key(nonce_bytes)
+        .map_err(|_| VaultError::DecryptFailed)?;
+    let mut in_out = ciphertext.to_vec();
+    let plain_len = cipher(key)
+        .map_err(|_| VaultError::DecryptFailed)?
+        .open_in_place(nonce, Aad::empty(), &mut in_out)
+        .map_err(|_| VaultError::DecryptFailed)?
+        .len();
+    in_out.truncate(plain_len);
+    Ok(in_out)
 }
 
 /// Create the temp file for an atomic write. On Unix the file is created

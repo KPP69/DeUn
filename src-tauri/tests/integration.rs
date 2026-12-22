@@ -1163,7 +1163,7 @@ proptest! {
         hex_body in "[0-9a-f]{40}",
         steps in prop::collection::vec((0u8..3u8, 1_700_000_000_000u64..1_700_000_005_000u64), 2..40),
     ) {
-        use deun_lib::core::signing::NonceAllocator;
+        use deun_lib::venues::hyperliquid::signing::NonceAllocator;
 
         // Unique per-case address prefix avoids cross-case interference in static NONCE_LAST.
         let uid = uuid::Uuid::new_v4().simple().to_string();

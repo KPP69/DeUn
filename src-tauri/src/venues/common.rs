@@ -55,7 +55,7 @@ pub(crate) fn body_snippet(text: &str, max_chars: usize) -> &str {
 /// Flash-0 position stickiness: require 2 consecutive empty snapshots before
 /// clearing a previously non-zero position list — unless `live_is_empty` or `force`.
 /// Returns `true` when `prev` was held sticky for this poll.
-pub(crate) fn apply_flash0_stickiness<T: Clone>(
+pub fn apply_flash0_stickiness<T: Clone>(
     prev: &[T],
     next: &mut Vec<T>,
     empty_streak: &mut u8,

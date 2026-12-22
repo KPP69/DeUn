@@ -15,7 +15,7 @@ use super::sign::{
 };
 use super::{AssetMeta, HyperliquidAdapter, ASSET_META_TTL};
 use crate::core::error::{VenueError, VenueResult};
-use crate::core::signing::{self, Mp, NonceAllocator};
+use crate::venues::hyperliquid::signing::{self, Mp, NonceAllocator};
 use crate::core::types::{Order, OrderInfo, OrderRequest, OrderStatus, TradeInfo};
 use crate::core::util::{f64_from, now_ms};
 use crate::venues::ExchangeAdapter;

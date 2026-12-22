@@ -21,7 +21,6 @@ chrono = { version = "0.4", features = ["serde"] }
 uuid = { version = "1", features = ["v4","serde"] }
 rand = "0.8"
 thiserror = "2"
-aes-gcm = "0.10"
 # Phase 3: read-only exchange adapters (pure Rust TLS, unified on ring + webpki-roots).
 reqwest = { version = "0.12", default-features = false, features = ["json", "http2", "rustls-tls-webpki-roots-no-provider"] }
 mimalloc = "0.1"

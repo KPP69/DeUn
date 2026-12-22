@@ -1690,6 +1690,12 @@ mod kani_proofs {
 
         assert_eq!(is_flat(qty, step), is_flat(-qty, step));
         assert!(is_flat(0.0, step));
+        // INV-21: Non-finite quantity or step must fail closed (`false`).
+        assert!(!is_flat(f64::NAN, step));
+        assert!(!is_flat(f64::INFINITY, step));
+        assert!(!is_flat(f64::NEG_INFINITY, step));
+        assert!(!is_flat(qty, f64::NAN));
+        assert!(!is_flat(qty, f64::INFINITY));
 
         let threshold = (step * 0.5).max(1e-12);
         if qty.abs() < threshold {
@@ -2504,7 +2510,7 @@ fn inv21_order_book_stack_delete_matches_hashmap_reference() {
 
 #[test]
 fn inv22_hl_sign_l1_action_cached_eip712_deterministic() {
-    use deun_lib::core::signing::{sign_l1_action, Mp};
+    use deun_lib::venues::hyperliquid::signing::{sign_l1_action, Mp};
 
     let secret = [0x11u8; 32];
     let action = Mp::Map(vec![
@@ -2653,35 +2659,11 @@ fn inv23_pending_lease_guard_commits_only_when_committed() {
 /// INV-24: Flash-0 stickiness holds the first transient empty REST poll when prior positions are
 /// non-empty (`streak` 0 -> 1), clears on the second consecutive empty poll (`streak` 1 -> 2),
 /// and resets `streak` to 0 on any non-empty poll, `live_is_empty`, or `force`.
-/// Note: `venues::common::apply_flash0_stickiness` is `pub(crate)`, so this mirrors its exact
-/// logic (same pattern as `kani_proofs` above).
 #[test]
 fn inv24_flash0_stickiness_holds_first_empty_and_clears_on_second() {
+    use deun_lib::venues::common::apply_flash0_stickiness;
     use proptest::prelude::*;
     use proptest::test_runner::TestRunner;
-    fn mirror_apply_flash0_stickiness<T: Clone>(
-        prev: &[T],
-        next: &mut Vec<T>,
-        empty_streak: &mut u8,
-        live_is_empty: bool,
-        force: bool,
-    ) -> bool {
-        if force || !next.is_empty() || live_is_empty {
-            *empty_streak = 0;
-            false
-        } else if !prev.is_empty() {
-            *empty_streak = empty_streak.saturating_add(1);
-            if *empty_streak < 2 {
-                next.extend_from_slice(prev);
-                true
-            } else {
-                false
-            }
-        } else {
-            *empty_streak = 0;
-            false
-        }
-    }
 
     let mut runner = TestRunner::default();
     runner
@@ -2697,7 +2679,7 @@ fn inv24_flash0_stickiness_holds_first_empty_and_clears_on_second() {
                 // First transient empty poll with non-empty prior holds sticky.
                 let mut next1 = Vec::new();
                 let held1 =
-                    mirror_apply_flash0_stickiness(&prev, &mut next1, &mut streak, false, false);
+                    apply_flash0_stickiness(&prev, &mut next1, &mut streak, false, false);
                 prop_assert!(held1);
                 prop_assert_eq!(streak, 1);
                 prop_assert_eq!(next1, prev.clone());
@@ -2705,14 +2687,14 @@ fn inv24_flash0_stickiness_holds_first_empty_and_clears_on_second() {
                 // Second consecutive empty poll clears.
                 let mut next2 = Vec::new();
                 let held2 =
-                    mirror_apply_flash0_stickiness(&prev, &mut next2, &mut streak, false, false);
+                    apply_flash0_stickiness(&prev, &mut next2, &mut streak, false, false);
                 prop_assert!(!held2);
                 prop_assert_eq!(streak, 2);
                 prop_assert!(next2.is_empty());
 
                 // Any non-empty poll resets streak to 0.
                 let mut next3 = non_empty_next.clone();
-                let held3 = mirror_apply_flash0_stickiness(
+                let held3 = apply_flash0_stickiness(
                     &prev,
                     &mut next3,
                     &mut streak,
@@ -2727,7 +2709,7 @@ fn inv24_flash0_stickiness_holds_first_empty_and_clears_on_second() {
                 streak = 1;
                 let mut next4 = Vec::new();
                 let held4 =
-                    mirror_apply_flash0_stickiness(&prev, &mut next4, &mut streak, false, true);
+                    apply_flash0_stickiness(&prev, &mut next4, &mut streak, false, true);
                 prop_assert!(!held4);
                 prop_assert_eq!(streak, 0);
                 prop_assert!(next4.is_empty());
@@ -2780,3 +2762,58 @@ fn inv25_is_flat_and_is_order_flat_fail_closed_on_non_finite() {
     assert!(!is_order_flat(0.02, 0.01));
 }
 
+/// INV-26 (Blueprint INV-19): Non-zero position rows with missing/empty symbol must fail closed
+/// (`Err(...)`) rather than silently dropping the position (which could cause false-flat).
+#[test]
+fn inv26_try_parse_position_rejects_nonzero_empty_symbol() {
+    use deun_lib::venues::arcus::rest::try_parse_position as arcus_parse;
+    use deun_lib::venues::ondoperps::rest::try_parse_position as ondo_parse;
+    use serde_json::json;
+
+    // Arcus: non-zero quantity with empty symbol -> Err
+    let arcus_bad = json!({ "marketDisplayName": "", "size": "1.5", "side": "LONG" });
+    assert!(
+        arcus_parse(&arcus_bad).is_err(),
+        "Arcus must fail closed on non-zero position with empty symbol"
+    );
+    let arcus_zero = json!({ "marketDisplayName": "", "size": "0", "side": "LONG" });
+    assert!(
+        matches!(arcus_parse(&arcus_zero), Ok(None)),
+        "Arcus zero-size row with empty symbol is safely ignored"
+    );
+
+    // OndoPerps: non-zero quantity with empty symbol -> Err
+    let ondo_bad = json!({ "market": "  ", "netQuantity": "2.0", "direction": "long" });
+    assert!(
+        ondo_parse(&ondo_bad).is_err(),
+        "OndoPerps must fail closed on non-zero position with empty symbol"
+    );
+    let ondo_zero = json!({ "market": "", "netQuantity": "0", "direction": "long" });
+    assert!(
+        matches!(ondo_parse(&ondo_zero), Ok(None)),
+        "OndoPerps zero-size row with empty symbol is safely ignored"
+    );
+}
+
+/// INV-27 (Blueprint INV-20): Arcus `reduce_only` orders are NEVER blocked by the 10% mark-price
+/// deviation guard, even under extreme (>50%) price deviation, while non-`reduce_only` orders >10%
+/// deviation are rejected.
+#[test]
+fn inv27_arcus_reduce_only_exempt_from_mark_deviation_guard() {
+    use deun_lib::venues::arcus::order::exceeds_arcus_mark_deviation;
+    use proptest::prelude::*;
+    use proptest::test_runner::TestRunner;
+
+    let mut runner = TestRunner::default();
+    runner
+        .run(&(1.0f64..100_000.0, 0.01f64..5.0), |(mark, mult)| {
+            let px = mark * mult;
+            // reduce_only is ALWAYS exempt regardless of deviation
+            prop_assert!(!exceeds_arcus_mark_deviation(px, mark, true));
+            // non-reduce_only blocks iff |px - mark| / mark > 0.10
+            let expected = (px - mark).abs() / mark > 0.10;
+            prop_assert_eq!(exceeds_arcus_mark_deviation(px, mark, false), expected);
+            Ok(())
+        })
+        .expect("INV-27 proptest failed");
+}

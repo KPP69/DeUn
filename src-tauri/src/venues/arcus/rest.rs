@@ -35,7 +35,7 @@ fn parse_side(side: &Value, size: f64) -> &'static str {
 
 /// Strictly parse one `Position` object: returns `Err` when `size` is
 /// non-finite or unparseable so a corrupt payload never silently drops a live position.
-pub(crate) fn try_parse_position(p: &Value) -> Result<Option<LivePosition>, String> {
+pub fn try_parse_position(p: &Value) -> Result<Option<LivePosition>, String> {
     let Some(size) = parse_finite_f64(&p["size"]) else {
         return Err(format!("Arcus 持仓数量格式异常：size={}", p["size"]));
     };

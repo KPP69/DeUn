@@ -26,6 +26,8 @@ pub struct StrategyRecord {
 }
 
 const ORDER_WRITER_BACKLOG_WARN_THRESHOLD: usize = 4096;
+const ORDER_WRITER_CRITICAL_BACKLOG: usize = 65_536;
+static NEXT_DATA_ENGINE_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 enum OrderWriteCmd {
     Save(Box<crate::core::types::OrderInfo>),
@@ -72,6 +74,7 @@ impl OrderWriteCmd {
 pub(crate) type AccountFeesCache = (u64, Option<std::collections::HashMap<String, (f64, f64)>>);
 
 pub struct DataEngine {
+    instance_id: u64,
     pub conn: Mutex<Connection>,
     pub paths: PortablePaths,
     /// Dedicated background writer for `order_history` so terminal-order
@@ -721,6 +724,7 @@ impl DataEngine {
             std::sync::Arc::clone(&writer_batches),
         )?);
         Ok(Self {
+            instance_id: NEXT_DATA_ENGINE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             conn: Mutex::new(conn),
             paths,
             order_writer,
@@ -731,6 +735,11 @@ impl DataEngine {
             #[cfg(test)]
             writer_batches,
         })
+    }
+
+    /// Monotonic per-instance identifier (avoids `Arc::as_ptr` ABA reuse in caches).
+    pub fn instance_id(&self) -> u64 {
+        self.instance_id
     }
 
     pub(crate) fn lock(&self) -> std::sync::MutexGuard<'_, Connection> {
@@ -804,6 +813,21 @@ impl DataEngine {
             .order_writer_pending
             .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
             .saturating_add(1);
+        if depth >= ORDER_WRITER_CRITICAL_BACKLOG {
+            let _ = self.order_writer_pending.try_update(
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Acquire,
+                |cur| Some(cur.saturating_sub(1)),
+            );
+            tracing::error!(
+                "[order_history] writer backlog exceeded critical cap ({depth}) for {label}; writing synchronously to bound RAM"
+            );
+            let mut conn = self.lock();
+            if let Err(e) = execute_order_write_batch(&mut conn, &[cmd]) {
+                tracing::error!("[order_history] critical-cap sync fallback failed for {label}: {e}");
+            }
+            return;
+        }
         if depth >= ORDER_WRITER_BACKLOG_WARN_THRESHOLD
             && (depth == ORDER_WRITER_BACKLOG_WARN_THRESHOLD || depth.is_multiple_of(1024))
         {

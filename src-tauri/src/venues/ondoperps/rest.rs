@@ -47,7 +47,7 @@ pub(crate) fn parse_balance(v: &Value) -> Result<(f64, f64, f64), String> {
 
 /// Strictly parse one Ondo Perps position object: returns `Err` when `netQuantity`
 /// is non-finite or unparseable so a corrupt payload never silently drops a live position.
-pub(crate) fn try_parse_position(p: &Value) -> Result<Option<LivePosition>, String> {
+pub fn try_parse_position(p: &Value) -> Result<Option<LivePosition>, String> {
     let Some(raw_qty) = parse_finite_f64(&p["netQuantity"]) else {
         return Err(format!(
             "Ondo Perps 持仓数量格式异常：netQuantity={}",

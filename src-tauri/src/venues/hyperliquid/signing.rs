@@ -242,9 +242,28 @@ pub struct HlSignature {
 /// Sign an L1 action with an agent private key. Deterministic
 /// (RFC 6979) ECDSA, so the same key + action + nonce always yields
 /// the same signature — the golden-vector tests rely on that.
-pub fn sign_l1_action(secret: &[u8; 32], action: &Mp, nonce: u64) -> Result<HlSignature, String> {
+static SIGNING_KEY_CACHE: OnceLock<Mutex<HashMap<[u8; 32], SigningKey>>> = OnceLock::new();
+
+fn cached_signing_key(secret: &[u8; 32]) -> Result<SigningKey, String> {
+    let cache = SIGNING_KEY_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    {
+        let map = crate::core::util::lock_recover(cache);
+        if let Some(sk) = map.get(secret) {
+            return Ok(sk.clone());
+        }
+    }
     let sk = SigningKey::from_bytes((&secret[..]).into())
         .map_err(|_| "Agent 钱包私钥格式不正确".to_string())?;
+    let mut map = crate::core::util::lock_recover(cache);
+    if map.len() >= 64 {
+        map.clear();
+    }
+    map.insert(*secret, sk.clone());
+    Ok(sk)
+}
+
+pub fn sign_l1_action(secret: &[u8; 32], action: &Mp, nonce: u64) -> Result<HlSignature, String> {
+    let sk = cached_signing_key(secret)?;
     let digest = l1_digest(action_hash(action, nonce));
     let (sig, recid) = sk
         .sign_prehash_recoverable(&digest)

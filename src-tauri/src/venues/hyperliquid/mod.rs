@@ -26,6 +26,7 @@ pub mod catalog;
 pub mod order;
 pub mod rest;
 pub mod sign;
+pub mod signing;
 pub mod stream;
 
 use std::collections::HashMap;
@@ -137,7 +138,7 @@ impl HyperliquidAdapter {
     ) -> Self {
         let agent_address = agent_secret
             .as_ref()
-            .and_then(|s| crate::core::signing::try_address_from_secret(s).ok());
+            .and_then(|s| crate::venues::hyperliquid::signing::try_address_from_secret(s).ok());
         Self {
             base,
             instance_id: NEXT_HL_INSTANCE_ID.fetch_add(1, Ordering::Relaxed),
@@ -314,7 +315,7 @@ impl Venue for HyperliquidVenue {
         // malformed key fails fast here.
         let agent_secret = match creds.get("agent_private_key").and_then(|v| v.as_str()) {
             Some(k) if !k.trim().is_empty() => Some(
-                crate::core::signing::decode_agent_secret(k)
+                crate::venues::hyperliquid::signing::decode_agent_secret(k)
                     .map_err(|e| format!("Agent 钱包私钥不正确：{e}"))?,
             ),
             _ => None,

@@ -6,7 +6,7 @@ use serde_json::Value;
 
 use super::{HyperliquidAdapter, HL_EXCHANGE_URL};
 use crate::core::error::VenueError;
-use crate::core::signing::{self, Mp};
+use crate::venues::hyperliquid::signing::{self, Mp};
 
 /// Boundary-aware numeric token match (matching `crate::core::error::contains_code_token`),
 /// so `"418"` / `"429"` do not falsely match longer numeric literals.

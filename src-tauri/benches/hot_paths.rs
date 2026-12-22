@@ -475,7 +475,7 @@ fn bench_catalog_market_id_lookup(iters: usize) {
 }
 
 fn bench_hl_sign_l1_action(iters: usize) {
-    use deun_lib::core::signing::{sign_l1_action, Mp};
+    use deun_lib::venues::hyperliquid::signing::{sign_l1_action, Mp};
 
     let secret = [0x11u8; 32];
     let action = Mp::Map(vec![

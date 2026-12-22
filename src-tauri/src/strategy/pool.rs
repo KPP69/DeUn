@@ -902,7 +902,7 @@ mod prop_tests {
                 prop_assert!(ntli >= 0);
                 let mp = update_isolated_margin_action_mp(0, true, ntli);
                 let mut buf = Vec::new();
-                crate::core::signing::encode_msgpack(&mp, &mut buf);
+                crate::venues::hyperliquid::signing::encode_msgpack(&mp, &mut buf);
                 prop_assert!(!buf.is_empty());
                 let j = update_isolated_margin_action_json(0, true, ntli);
                 prop_assert_eq!(j["type"].as_str(), Some("updateIsolatedMargin"));

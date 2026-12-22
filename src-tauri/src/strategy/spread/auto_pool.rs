@@ -127,10 +127,10 @@ fn get_or_build_ready_list(
     min_upper: f64,
     min_lower: f64,
 ) -> Vec<CachedReadyEntry> {
-    type ReadyCacheMap = HashMap<(usize, String), (ReadyRankCacheKey, Vec<CachedReadyEntry>)>;
+    type ReadyCacheMap = HashMap<(u64, String), (ReadyRankCacheKey, Vec<CachedReadyEntry>)>;
     static READY_CACHE: std::sync::OnceLock<std::sync::Mutex<ReadyCacheMap>> =
         std::sync::OnceLock::new();
-    let cache_key = (std::sync::Arc::as_ptr(&deps.db) as usize, inst.id.clone());
+    let cache_key = (deps.db.instance_id(), inst.id.clone());
     let lock = READY_CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
     if let Some((cached_key, cached_items)) = crate::core::util::lock_recover(lock).get(&cache_key)
     {
