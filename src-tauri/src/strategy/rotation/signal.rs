@@ -896,6 +896,22 @@ fn evaluate_rotation_symbol_inner(
     })
 }
 
+/// Fast single-symbol evaluation for `Holding` / `Closing` paths: looks up only the
+/// active `base_symbol` from the catalog (O(N) zero-map scan) instead of scanning all
+/// 200+ symbols.
+pub fn evaluate_single_rotation_symbol_from_catalog(
+    ctx: &RotationSignalCtx<'_>,
+    base_symbol: &str,
+) -> Option<RotationSignalRow> {
+    let inst_a = ctx
+        .catalog
+        .best_instrument_for_base(ctx.exchange_a, base_symbol)?;
+    let inst_b = ctx
+        .catalog
+        .best_instrument_for_base(ctx.exchange_b, base_symbol)?;
+    evaluate_single_rotation_symbol(ctx, &base_symbol.to_uppercase(), &inst_a, &inst_b)
+}
+
 /// Scan all common symbols with optional two-tier stream freshness (`streams`) and
 /// optional `pin_symbol` so `rows.truncate(pool_limit)` never drops a currently held symbol.
 pub fn analyze_rotation_signals_with_pin(ctx: &RotationSignalCtx<'_>) -> RotationSignalReport {

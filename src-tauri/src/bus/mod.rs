@@ -1,3 +1,4 @@
+use arc_swap::ArcSwapOption;
 use crate::core::types::{AccountLive, OrderBook, OrderInfo};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
@@ -35,7 +36,8 @@ pub struct LogEntry {
 pub struct BookSlot {
     pub adapter_id: Arc<str>,
     pub symbol: Arc<str>,
-    book: RwLock<Option<Arc<OrderBook>>>,
+    book: ArcSwapOption<OrderBook>,
+    write_gate: Mutex<()>,
     pub last_update_ms: AtomicI64,
     pub wanted: AtomicBool,
     pub notify: Notify,
@@ -46,47 +48,51 @@ impl BookSlot {
         Self {
             adapter_id: Arc::from(adapter_id),
             symbol: Arc::from(symbol),
-            book: RwLock::new(None),
+            book: ArcSwapOption::empty(),
+            write_gate: Mutex::new(()),
             last_update_ms: AtomicI64::new(0),
             wanted: AtomicBool::new(false),
             notify: Notify::new(),
         }
     }
 
-    /// Return the latest cached orderbook snapshot in this slot.
+    /// Wait-free read of the latest cached orderbook snapshot in this slot.
     pub fn get(&self) -> Option<Arc<OrderBook>> {
-        crate::core::util::read_recover(&self.book).clone()
+        self.book.load_full()
     }
 
     /// Store a new orderbook snapshot, update `last_update_ms`, and wake waiters.
     pub fn store(&self, book: Arc<OrderBook>) {
         let ts = book.ts;
-        *crate::core::util::write_recover(&self.book) = Some(book);
+        let _w = crate::core::util::lock_recover(&self.write_gate);
+        self.book.store(Some(book));
         self.last_update_ms.store(ts, Ordering::Release);
+        drop(_w);
         self.notify.notify_waiters();
     }
 
     /// Atomically store an orderbook snapshot only while `self.wanted` is true.
-    /// Acquires `self.book` write lock before re-checking `wanted` so a concurrent
-    /// `clear()` after `wanted.store(false)` cannot be resurrected. Sets
-    /// `last_update_ms` to `0` on one-sided books before notifying waiters.
+    /// Serializes writers via `write_gate` before re-checking `wanted` so a concurrent
+    /// `clear()` after `wanted.store(false)` cannot be resurrected, while readers
+    /// remain completely wait-free via `ArcSwapOption`.
     pub fn store_if_wanted(&self, book: Arc<OrderBook>, has_both_sides: bool) -> Option<bool> {
-        let mut w = crate::core::util::write_recover(&self.book);
+        let _w = crate::core::util::lock_recover(&self.write_gate);
         if !self.wanted.load(Ordering::Acquire) {
             return None;
         }
         let was_unprimed = self.last_update_ms.load(Ordering::Acquire) == 0;
         let ts = if has_both_sides { book.ts } else { 0 };
-        *w = Some(book);
+        self.book.store(Some(book));
         self.last_update_ms.store(ts, Ordering::Release);
-        drop(w);
+        drop(_w);
         self.notify.notify_waiters();
         Some(was_unprimed)
     }
 
     /// Clear the cached orderbook snapshot and reset `last_update_ms` to 0.
     pub fn clear(&self) {
-        *crate::core::util::write_recover(&self.book) = None;
+        let _w = crate::core::util::lock_recover(&self.write_gate);
+        self.book.store(None);
         self.last_update_ms.store(0, Ordering::Release);
     }
 }

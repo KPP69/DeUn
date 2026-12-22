@@ -124,16 +124,38 @@ pub async fn list_open_orders(
 }
 
 /// Order records kept by the execution engine (newest first).
-/// Sync command: the store is in-memory.
+/// Supports optional `limit` and `since_ts` for bounded incremental queries.
 #[tauri::command]
-pub fn list_order_records(state: State<'_, Arc<AppState>>) -> Vec<crate::core::types::OrderInfo> {
-    state.orders.list()
+pub fn list_order_records(
+    state: State<'_, Arc<AppState>>,
+    limit: Option<usize>,
+    since_ts: Option<i64>,
+) -> Vec<crate::core::types::OrderInfo> {
+    let mut rows = state.orders.list();
+    if let Some(ts) = since_ts {
+        rows.retain(|o| o.updated_at >= ts);
+    }
+    if let Some(max) = limit {
+        rows.truncate(max);
+    }
+    rows
 }
 
-/// Recorded fills (newest first). Sync command.
+/// Recorded fills (newest first). Supports optional `limit` and `since_ts`.
 #[tauri::command]
-pub fn list_order_fills(state: State<'_, Arc<AppState>>) -> Vec<crate::core::types::TradeInfo> {
-    state.orders.list_fills()
+pub fn list_order_fills(
+    state: State<'_, Arc<AppState>>,
+    limit: Option<usize>,
+    since_ts: Option<i64>,
+) -> Vec<crate::core::types::TradeInfo> {
+    let mut rows = state.orders.list_fills();
+    if let Some(ts) = since_ts {
+        rows.retain(|f| f.timestamp >= ts);
+    }
+    if let Some(max) = limit {
+        rows.truncate(max);
+    }
+    rows
 }
 
 #[cfg(test)]

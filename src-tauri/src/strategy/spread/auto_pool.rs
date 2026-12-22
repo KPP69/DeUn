@@ -61,10 +61,10 @@ fn cached_claimed_account_symbols(
     self_id: &str,
     now_ms: i64,
 ) -> HashSet<(String, String)> {
-    type ClaimedCacheMap = HashMap<(usize, String), ClaimedCacheEntry>;
+    type ClaimedCacheMap = HashMap<(u64, String), ClaimedCacheEntry>;
     static CLAIMED_CACHE: std::sync::OnceLock<std::sync::Mutex<ClaimedCacheMap>> =
         std::sync::OnceLock::new();
-    let cache_key = (std::sync::Arc::as_ptr(&deps.db) as usize, self_id.to_string());
+    let cache_key = (deps.db.instance_id(), self_id.to_string());
     let lease_keys = live_lease_snapshot(deps, self_id);
     let lock = CLAIMED_CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
     if let Some(entry) = crate::core::util::lock_recover(lock).get(&cache_key) {

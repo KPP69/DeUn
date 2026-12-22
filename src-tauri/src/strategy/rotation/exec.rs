@@ -32,7 +32,8 @@ use crate::strategy::rotation::protect::{
     PROTECT_TRIGGER_SLIPPAGE_BPS,
 };
 use crate::strategy::rotation::signal::{
-    analyze_rotation_signals_with_pin, RotationSignalCtx, RotationSignalRow, DEFAULT_AUTO_HOLD_MAX,
+    analyze_rotation_signals_with_pin, evaluate_single_rotation_symbol_from_catalog, RotationSignalCtx,
+    RotationSignalRow, DEFAULT_AUTO_HOLD_MAX,
 };
 use crate::strategy::rotation::state_machine::{
     step, ObservedLegs, RotationCommand, RotationEvent, RotationPhase, RotationState,
@@ -1783,22 +1784,22 @@ pub async fn tick_rotation_strategy(
 
                     // P1-2(c): Keep funding accrued and last_non_flat_pnl fresh during the wait window
                     // so external/TP-SL closes never settle against stale 30m-old values.
-                    let closing_report = analyze_rotation_signals_with_pin(&RotationSignalCtx {
-                        catalog: &deps.exec.catalog,
-                        bus: &deps.exec.bus,
-                        streams: Some(&deps.exec.streams),
-                        exchange_a: &inst.leg_a.exchange_id,
-                        exchange_b: &inst.leg_b.exchange_id,
-                        params: &params,
-                        fees_a: Some((taker_a, maker_a)),
-                        fees_b: Some((taker_b, maker_b)),
-                        now_ms: ts,
-                        pin_symbol: Some(&base_sym),
-                    });
-                    let cur_row = closing_report
-                        .rows
-                        .iter()
-                        .find(|r| r.symbol.eq_ignore_ascii_case(&base_sym));
+                    let cur_row_owned = evaluate_single_rotation_symbol_from_catalog(
+                        &RotationSignalCtx {
+                            catalog: &deps.exec.catalog,
+                            bus: &deps.exec.bus,
+                            streams: Some(&deps.exec.streams),
+                            exchange_a: &inst.leg_a.exchange_id,
+                            exchange_b: &inst.leg_b.exchange_id,
+                            params: &params,
+                            fees_a: Some((taker_a, maker_a)),
+                            fees_b: Some((taker_b, maker_b)),
+                            now_ms: ts,
+                            pin_symbol: Some(&base_sym),
+                        },
+                        &base_sym,
+                    );
+                    let cur_row = cur_row_owned.as_ref();
                     let notional_usd = position_notional_usd(legs.qty_a, legs.qty_b, legs.mark_px);
                     if !legs.both_flat(step_a, step_b) {
                         accrue_hourly_funding(&mut state, ts, notional_usd, legs.mark_px, cur_row);
@@ -2415,22 +2416,22 @@ fn accrue_final_funding_on_close_live(
     if state.last_funding_ts_ms.is_none_or(|ts| now <= ts) {
         return;
     }
-    let close_report = analyze_rotation_signals_with_pin(&RotationSignalCtx {
-        catalog: &deps.exec.catalog,
-        bus: &deps.exec.bus,
-        streams: Some(&deps.exec.streams),
-        exchange_a: &inst.leg_a.exchange_id,
-        exchange_b: &inst.leg_b.exchange_id,
-        params,
-        fees_a: Some(fees_a),
-        fees_b: Some(fees_b),
-        now_ms: now,
-        pin_symbol: Some(base_sym),
-    });
-    let cur_row = close_report
-        .rows
-        .iter()
-        .find(|r| r.symbol.eq_ignore_ascii_case(base_sym));
+    let cur_row_owned = evaluate_single_rotation_symbol_from_catalog(
+        &RotationSignalCtx {
+            catalog: &deps.exec.catalog,
+            bus: &deps.exec.bus,
+            streams: Some(&deps.exec.streams),
+            exchange_a: &inst.leg_a.exchange_id,
+            exchange_b: &inst.leg_b.exchange_id,
+            params,
+            fees_a: Some(fees_a),
+            fees_b: Some(fees_b),
+            now_ms: now,
+            pin_symbol: Some(base_sym),
+        },
+        base_sym,
+    );
+    let cur_row = cur_row_owned.as_ref();
     accrue_final_funding_on_close(state, now, notional_usd, mark_px, cur_row);
 }
 
@@ -2935,22 +2936,22 @@ async fn run_close(
                         ),
                         None,
                     );
-                    let close_report = analyze_rotation_signals_with_pin(&RotationSignalCtx {
-                        catalog: &deps.exec.catalog,
-                        bus: &deps.exec.bus,
-                        streams: Some(&deps.exec.streams),
-                        exchange_a: &inst.leg_a.exchange_id,
-                        exchange_b: &inst.leg_b.exchange_id,
-                        params,
-                        fees_a: Some(fees_a),
-                        fees_b: Some(fees_b),
-                        now_ms: now,
-                        pin_symbol: Some(base_sym),
-                    });
-                    let cur_row = close_report
-                        .rows
-                        .iter()
-                        .find(|r| r.symbol.eq_ignore_ascii_case(base_sym));
+                    let cur_row_owned = evaluate_single_rotation_symbol_from_catalog(
+                        &RotationSignalCtx {
+                            catalog: &deps.exec.catalog,
+                            bus: &deps.exec.bus,
+                            streams: Some(&deps.exec.streams),
+                            exchange_a: &inst.leg_a.exchange_id,
+                            exchange_b: &inst.leg_b.exchange_id,
+                            params,
+                            fees_a: Some(fees_a),
+                            fees_b: Some(fees_b),
+                            now_ms: now,
+                            pin_symbol: Some(base_sym),
+                        },
+                        base_sym,
+                    );
+                    let cur_row = cur_row_owned.as_ref();
                     accrue_final_funding_on_close(
                         state,
                         now,

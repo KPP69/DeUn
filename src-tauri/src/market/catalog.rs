@@ -387,8 +387,15 @@ impl MarketCatalog {
         added.sort_unstable();
         removed.sort_unstable();
         let instruments: Vec<Instrument> = rows.iter().map(|r| r.split().0).collect();
-        if let Some(db) = &self.db {
-            if let Err(e) = db.replace_instruments(exchange_id, &instruments) {
+        if let Some(db) = self.db.clone() {
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                let ex_owned = exchange_id.to_string();
+                handle.spawn_blocking(move || {
+                    if let Err(e) = db.replace_instruments(&ex_owned, &instruments) {
+                        tracing::warn!("catalog sqlite persist failed ({ex_owned}): {e}");
+                    }
+                });
+            } else if let Err(e) = db.replace_instruments(exchange_id, &instruments) {
                 tracing::warn!("catalog sqlite persist failed ({exchange_id}): {e}");
             }
         }
@@ -942,6 +949,33 @@ impl MarketCatalog {
 
     /// Deduplicate one exchange's rows directly under the read lock by uppercase
     /// `base_symbol`, keeping the entry with the highest `volume_24h_usd`.
+    /// O(N) zero-map-allocation lookup of the highest-volume instrument matching `base_symbol`
+    /// on `exchange_id` (used by single-symbol rotation Holding/Closing evaluation).
+    pub fn best_instrument_for_base(
+        &self,
+        exchange_id: &str,
+        base_symbol: &str,
+    ) -> Option<MarketInfo> {
+        let data = self.data.read().unwrap_or_else(|e| e.into_inner());
+        let bucket = data.get(exchange_id)?;
+        let mut best: Option<&MarketInfo> = None;
+        for inst in bucket.values() {
+            if !inst.base_symbol.eq_ignore_ascii_case(base_symbol) {
+                continue;
+            }
+            let replace = match best {
+                None => true,
+                Some(existing) => {
+                    inst.volume_24h_usd.unwrap_or(-1.0) > existing.volume_24h_usd.unwrap_or(-1.0)
+                }
+            };
+            if replace {
+                best = Some(inst);
+            }
+        }
+        best.cloned()
+    }
+
     pub fn dedup_exchange_by_highest_volume(&self, exchange_id: &str) -> HashMap<String, MarketInfo> {
         let data = self.data.read().unwrap_or_else(|e| e.into_inner());
         let Some(bucket) = data.get(exchange_id) else {

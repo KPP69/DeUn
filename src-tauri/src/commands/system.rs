@@ -80,7 +80,7 @@ pub fn spawn_bus_forwarder(
         // 1-level BBO only, while keeping AccountLive / OrderUpdate / Log /
         // CatalogUpdated immediate.
         let mut dirty_books: std::collections::HashMap<
-            (String, String),
+            (Arc<str>, Arc<str>),
             Arc<crate::core::types::OrderBook>,
         > = std::collections::HashMap::new();
         let mut flush_tick = tokio::time::interval(std::time::Duration::from_millis(200));
@@ -109,14 +109,16 @@ pub fn spawn_bus_forwarder(
                 book = book_rx.recv() => {
                     match book {
                         Ok(b) => {
-                            dirty_books.insert((b.adapter_id.clone(), b.symbol.clone()), b);
+                            let slot = state.bus.get_or_register_slot(&b.adapter_id, &b.symbol);
+                            dirty_books.insert((Arc::clone(&slot.adapter_id), Arc::clone(&slot.symbol)), b);
                         }
                         Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
                             tracing::warn!(
                                 "[bus] book forwarder lagged, skipped {n} book updates; re-hydrating snapshot"
                             );
                             for b in state.bus.snapshot_books_arc() {
-                                dirty_books.insert((b.adapter_id.clone(), b.symbol.clone()), b);
+                                let slot = state.bus.get_or_register_slot(&b.adapter_id, &b.symbol);
+                                dirty_books.insert((Arc::clone(&slot.adapter_id), Arc::clone(&slot.symbol)), b);
                             }
                             continue;
                         }
@@ -126,7 +128,8 @@ pub fn spawn_bus_forwarder(
                 recv = rx.recv() => match recv {
                     Ok(ev) => match ev {
                         crate::bus::AppEvent::Book(b) => {
-                            dirty_books.insert((b.adapter_id.clone(), b.symbol.clone()), Arc::new(b));
+                            let slot = state.bus.get_or_register_slot(&b.adapter_id, &b.symbol);
+                            dirty_books.insert((Arc::clone(&slot.adapter_id), Arc::clone(&slot.symbol)), Arc::new(b));
                         }
                         crate::bus::AppEvent::AccountLive(a) => {
                             if let Err(e) = handle.emit("account://live", a) {

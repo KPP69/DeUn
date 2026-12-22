@@ -345,6 +345,7 @@ pub struct FundingSpreadRing {
     window_ms: i64,
     min_span_ms: i64,
     samples: VecDeque<(i64, f64)>,
+    cached_p25: Option<f64>,
 }
 
 impl Default for FundingSpreadRing {
@@ -360,6 +361,7 @@ impl FundingSpreadRing {
             window_ms: win,
             min_span_ms: DEFAULT_FUNDING_SPREAD_MIN_SPAN_MS.min(win),
             samples: VecDeque::with_capacity(128),
+            cached_p25: None,
         }
     }
 
@@ -417,10 +419,18 @@ impl FundingSpreadRing {
                 break;
             }
         }
+        if self.samples.len() >= 10 {
+            let mut vals: Vec<f64> = self.samples.iter().map(|&(_, v)| v).collect();
+            let p25_idx = vals.len().saturating_sub(1) / 4;
+            let (_, nth, _) = vals.select_nth_unstable_by(p25_idx, |a, b| a.total_cmp(b));
+            self.cached_p25 = Some(*nth);
+        } else {
+            self.cached_p25 = None;
+        }
     }
 
     /// Anti-spike conservative 1h funding spread (bps/h):
-    /// combines live spread, optional next-interval preview, and rolling lower-quartile (p25)
+    /// combines live spread, optional next-interval preview, and cached rolling lower-quartile (p25)
     /// once >= 10 continuous samples exist, preventing short funding spikes from triggering entries.
     pub fn conservative_spread_1h_bps(
         &self,
@@ -436,14 +446,10 @@ impl FundingSpreadRing {
                 base = base.min(next_s);
             }
         }
-        if self.samples.len() < 10 {
-            return base;
+        match self.cached_p25 {
+            Some(p25) => base.min(p25),
+            None => base,
         }
-        let mut vals: Vec<f64> = self.samples.iter().map(|&(_, v)| v).collect();
-        vals.sort_by(|a, b| a.total_cmp(b));
-        let p25_idx = vals.len().saturating_sub(1) / 4;
-        let p25 = vals[p25_idx];
-        base.min(p25)
     }
 }
 
