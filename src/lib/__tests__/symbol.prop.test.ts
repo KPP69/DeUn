@@ -30,6 +30,8 @@ const VENUE_DEFAULTS: Record<string, string> = {
   lighter_robinhood: "USDG",
   entropy: "USDC",
   arcus: "USDG",
+  arch: "aUSD",
+  popdex: "USDT",
 };
 
 describe("symbol.ts property invariants", () => {
@@ -109,6 +111,19 @@ describe("symbol.ts property invariants", () => {
     expect(splitSymbol("btc-perp", { exchangeId: "hyperliquid" })).toEqual({
       base: "BTC",
       quote: "USDC",
+    });
+  });
+
+  it("resolves Arch -PERP symbols to aUSD quote currency", () => {
+    expect(splitSymbol("BTC-PERP", { exchangeId: "arch" })).toEqual({
+      base: "BTC",
+      quote: "aUSD",
+    });
+    expect(
+      splitSymbol("ETH-PERP", { exchangeId: "arch", settlementCurrency: "aUSD" }),
+    ).toEqual({
+      base: "ETH",
+      quote: "aUSD",
     });
   });
 });

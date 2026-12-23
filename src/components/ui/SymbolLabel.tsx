@@ -1,7 +1,7 @@
 import { splitSymbol } from "../../lib/symbol";
 
 /**
- * Uniform symbol display across all 6 venues:
+ * Uniform symbol display across all 7 venues:
  * primary base symbol + muted settlement/quote tag (e.g. `NVDA` `USDT`).
  */
 export default function SymbolLabel({

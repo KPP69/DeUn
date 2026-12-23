@@ -245,7 +245,7 @@ export default function DataPage() {
       </div>
 
       {!searched && !searching ? (
-        <PageState empty>输入 BTC、ETH、SOL、NVDA 等标的名称，查询 5 所实时对比数据。</PageState>
+        <PageState empty>输入 BTC、ETH、SOL、NVDA 等标的名称，查询 7 所实时对比数据。</PageState>
       ) : searching && results.length === 0 ? (
         <TableSkeleton rows={6} cols={6} colWidths={COL_WIDTHS} />
       ) : notReady ? (

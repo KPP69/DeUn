@@ -1,18 +1,30 @@
 import type { AccountView } from "./generated/AccountView";
 import type { AppInfo } from "./generated/AppInfo";
+import type { ArbiterCandidate as GeneratedArbiterCandidate } from "./generated/ArbiterCandidate";
+import type { AutoPoolAnalysis } from "./generated/AutoPoolAnalysis";
+import type { AutoPoolEntry } from "./generated/AutoPoolEntry";
 import type { CatalogRefresh } from "./generated/CatalogRefresh";
 import type { CatalogStatus } from "./generated/CatalogStatus";
 import type { CommonSymbolRank } from "./generated/CommonSymbolRank";
 import type { LegRef } from "./generated/LegRef";
 import type { LogEntry } from "./generated/LogEntry";
 import type { MakerLegMode } from "./generated/MakerLegMode";
+import type { PairArbiterAnchor } from "./generated/PairArbiterAnchor";
+import type { PairArbiterReport as GeneratedPairArbiterReport } from "./generated/PairArbiterReport";
+import type { PairSignalBundle as GeneratedPairSignalBundle } from "./generated/PairSignalBundle";
+import type { PremiumAnalysis } from "./generated/PremiumAnalysis";
 import type { ProofItem } from "./generated/ProofItem";
 import type { ProxyState } from "./generated/ProxyState";
 import type { QuoteVenueResult } from "./generated/QuoteVenueResult";
+import type { RotationLiveSummary } from "./generated/RotationLiveSummary";
 import type { RotationParams } from "./generated/RotationParams";
+import type { RotationSignalReport } from "./generated/RotationSignalReport";
+import type { RotationSignalRow } from "./generated/RotationSignalRow";
+import type { SpreadLiveSummary } from "./generated/SpreadLiveSummary";
 import type { SpreadParams } from "./generated/SpreadParams";
 import type { StrategyLeaderSummary } from "./generated/StrategyLeaderSummary";
 import type { StrategyRecord } from "./generated/StrategyRecord";
+import type { StrategyView as GeneratedStrategyView } from "./generated/StrategyView";
 import type { TriggerTier } from "./generated/TriggerTier";
 import type { VenueCapabilities } from "./generated/VenueCapabilities";
 import type { VenueCatalogStatus } from "./generated/VenueCatalogStatus";
@@ -22,16 +34,24 @@ import type { VenueSchemaField } from "./generated/VenueSchemaField";
 export type {
   AccountView,
   AppInfo,
+  AutoPoolAnalysis,
+  AutoPoolEntry,
   CatalogRefresh,
   CatalogStatus,
   CommonSymbolRank,
   LegRef,
   LogEntry,
   MakerLegMode,
+  PairArbiterAnchor,
+  PremiumAnalysis,
   ProofItem,
   ProxyState,
   QuoteVenueResult,
+  RotationLiveSummary,
   RotationParams,
+  RotationSignalReport,
+  RotationSignalRow,
+  SpreadLiveSummary,
   SpreadParams,
   StrategyLeaderSummary,
   StrategyRecord,
@@ -51,7 +71,19 @@ type PriceLevel = [number, number];
 
 export type OrderBook = { adapterId: string; symbol: string; bids: PriceLevel[]; asks: PriceLevel[]; ts: number };
 
-type LivePosition = { symbol: string; side: string; qty: number; entryPrice: number; markPrice: number; unrealizedPnl: number };
+type LivePosition = {
+  symbol: string;
+  side: string;
+  qty: number;
+  entryPrice: number;
+  markPrice: number;
+  unrealizedPnl: number;
+  liquidationPrice?: number | null;
+  marginUsed?: number | null;
+  isIsolated?: boolean | null;
+  leverage?: number | null;
+  cumFundingUsd?: number | null;
+};
 
 /** Latest in-memory books + account states + recent logs, fetched once
  * on load so a refresh shows numbers instantly. */
@@ -90,6 +122,7 @@ export type MarketInfo = {
   baseSymbol: string;
   settlementCurrency: string;
   maxLeverage: number | null;
+  maintenanceMarginFraction?: number | null;
   tickSize: number | null;
   stepSize: number | null;
   minNotional: number | null;
@@ -99,6 +132,7 @@ export type MarketInfo = {
   markPx: number | null;
   indexPx: number | null;
   fundingRateRaw: number | null;
+  nextFundingRate?: number | null;
   fundingIntervalHours: number | null;
   funding1h: number | null;
   fundingApr: number | null;
@@ -247,73 +281,6 @@ export type RotationFormValues = {
   recordOnly: boolean;
 };
 
-export type RotationSignalRow = {
-  symbol: string;
-  legASymbol: string;
-  legBSymbol: string;
-  direction: string;
-  directionLabel: string;
-  tradable: boolean;
-  blockReasons: string[];
-  rankScore: number;
-  rateA1hBps: number;
-  rateB1hBps: number;
-  grossSpread1hBps: number;
-  grossAprPct: number;
-  netAprPct: number;
-  nextAprPct: number | null;
-  nextFundingTimeMs: number | null;
-  roundTripFeeBps: number;
-  breakevenHours: number | null;
-  floorRateWarning: boolean;
-  markPx: number;
-  safeLeverage: number;
-  corridorPct: number;
-  closeCorridorPct: number;
-  upperLiqPx: number;
-  lowerLiqPx: number;
-  targetNotionalUsd: number;
-  targetQty: number;
-  basisBps: number | null;
-  rawBasisBps?: number | null;
-  depthCostBps: number | null;
-  volume24hUsd: number | null;
-  makerLegLabel: string;
-  recvNextFundingMs?: number | null;
-  payNextFundingMs?: number | null;
-  elasticTpBps?: number;
-  autoHoldMin?: number;
-  autoHoldMax?: number;
-  autoMakerTimeoutSec?: number;
-  volumeScore?: number;
-  fundingScore?: number;
-  autoDepthCapBps?: number;
-  expectedNetUsd?: number;
-  effectiveCostBps?: number;
-  stressCostBps?: number;
-  optimalQtyRatio?: number;
-  optimalHoldHours?: number;
-  diffusionHorizonHours?: number;
-  expectedNetBps?: number;
-  hasFreshBook?: boolean;
-  isActiveHolding?: boolean;
-  activeHoldingNotionalUsd?: number | null;
-  activeHoldingQty?: number | null;
-  activeEffectiveLeverage?: number | null;
-};
-
-export type RotationSignalReport = {
-  exchangeA: string;
-  exchangeB: string;
-  totalCommon: number;
-  tradableCount: number;
-  bestSymbol: string | null;
-  activeSymbol?: string | null;
-  activePhase?: string | null;
-  generatedAtMs: number;
-  rows: RotationSignalRow[];
-};
-
 
 /** Native wire symbol for a display name, driven by backend `VenueSchema.symbolPrefix`. */
 export const toNativeSymbol = (
@@ -344,35 +311,9 @@ export type StrategyInstance = {
   createdAt: number;
 };
 
-/** One instance plus its live view state (Phase 3.1, commit 2). */
-export type RotationLiveSummary = {
-  phase: string;
-  accruedFundingUsd: number;
-  openedAtMs?: number | null;
-  netAprPct?: number | null;
-  nextFundingTimeMs?: number | null;
-  rateA1hBps?: number | null;
-  rateB1hBps?: number | null;
-  corridorLowerPx?: number | null;
-  corridorUpperPx?: number | null;
-};
-
-export type SpreadLiveSummary = {
-  phase: string;
-  midlineBps: number | null;
-  upperBps: number | null;
-  lowerBps: number | null;
-  closeOnly: boolean;
-};
-
-export type StrategyView = StrategyInstance & {
-  lastEvalMs: number | null;
-  lastError: string | null;
-  statusPhase?: string;
-  statusNote?: string | null;
-  ordersPlaced: number;
-  rotationLive?: RotationLiveSummary | null;
-  spreadLive?: SpreadLiveSummary | null;
+/** One instance plus its live view state (backed by `ts-rs` `generated/StrategyView`). */
+export type StrategyView = Omit<GeneratedStrategyView, "mode"> & {
+  mode?: "manual" | "auto";
 };
 
 export type SaveStrategyInput = {
@@ -385,59 +326,6 @@ export type SaveStrategyInput = {
   params: SpreadParams;
   enabled: boolean;
   recordOnly: boolean;
-};
-
-/** One ranked row in the Auto-pool 24h calibration table. */
-export type AutoPoolEntry = {
-  rank: number | null;
-  symbol: string;
-  pairKey: string;
-  minutes: number;
-  samples: number;
-  isWarmup: boolean;
-  midlineBps: number | null;
-  upperBps: number | null;
-  lowerBps: number | null;
-  rtRoomBps: number | null;
-  sellMinPerDay: number;
-  buyMinPerDay: number;
-  minFreqPerDay: number;
-  spaceScore: number;
-  freqScore: number;
-  totalScore: number;
-  upperOk: boolean;
-  lowerOk: boolean;
-  drifting?: boolean;
-  driftBps?: number;
-  qualified: boolean;
-  isTopHit: boolean;
-  minTripBps?: number | null;
-  tiers: TriggerTier[];
-};
-
-/** Auto-pool 24h calibration ranking (`analyze_auto_pool`). */
-export type AutoPoolAnalysis = {
-  feesBps: number;
-  minUpperBps: number;
-  minLowerBps: number;
-  windowHours: number;
-  totalPool: number;
-  readyCount: number;
-  warmupCount: number;
-  qualifiedCount: number;
-  entries: AutoPoolEntry[];
-};
-
-/** Mean-reversion calibration result (analyze_premium). */
-export type PremiumAnalysis = {
-  minutes: number;
-  samples: number;
-  midline: number;
-  upper: number;
-  lower: number;
-  minTripBps?: number;
-  triggerPerDay: TriggerTier[];
-  warnings: string[];
 };
 
 export type SaveStrategyResult = { instance: StrategyInstance; warning: string | null };
@@ -499,60 +387,17 @@ export type StrategyPairView = StrategyPair & {
   strategies: StrategyView[];
 };
 
-export type ArbiterCandidate = {
-  strategyId: string;
-  strategyKind: string;
-  symbol: string;
-  directionLabel: string;
+export type ArbiterCandidate = Omit<GeneratedArbiterCandidate, "tier" | "nativeTab"> & {
   tier: "P" | "A" | "B" | "C" | "D" | string;
-  rank: number | null;
-  actionableNow: boolean;
-  expectedNetUsd: number;
-  requiredMarginUsd: number;
-  expectedHoldHours: number;
-  expectedVolumeUsd: number;
-  rVol: number;
-  rProfit: number;
-  sVol: number;
-  sProfit: number;
-  compositeScore: number;
-  triggerSummary: string;
-  statusLabel: string;
-  blockReason: string | null;
-  proofItems: ProofItem[];
   nativeTab: "spread" | "rotation" | string;
 };
 
-export type PairArbiterAnchor = {
-  activeStrategyCount: number;
-  mVol: number;
-  mProfit: number;
-  strategyLeaders: StrategyLeaderSummary[];
-};
-
-export type PairArbiterReport = {
-  pairId: string;
-  exchangeA: string;
-  exchangeB: string;
-  masterEnabled: boolean;
-  leaseOwnerStrategyId: string | null;
-  leaseOwnerKind: string | null;
-  leaseSymbol: string | null;
-  dispatchStatus: string;
-  anchor: PairArbiterAnchor;
+export type PairArbiterReport = Omit<GeneratedPairArbiterReport, "rows" | "tierDRows"> & {
   rows: ArbiterCandidate[];
   tierDRows: ArbiterCandidate[];
-  generatedAtMs: number;
 };
 
-export type PairSignalBundle = {
+export type PairSignalBundle = Omit<GeneratedPairSignalBundle, "pair" | "arbiter"> & {
   pair: StrategyPairView;
   arbiter: PairArbiterReport;
-  spreadAuto: AutoPoolAnalysis | null;
-  spreadManual: PremiumAnalysis | null;
-  spreadStrategyId: string | null;
-  spreadMode: string | null;
-  spreadLegsLabel: string | null;
-  rotationReport: RotationSignalReport | null;
-  rotationStrategyId: string | null;
 };

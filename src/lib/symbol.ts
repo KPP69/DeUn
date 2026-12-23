@@ -12,6 +12,8 @@ const DEFAULT_QUOTE_BY_VENUE: Record<string, string> = {
   lighter_robinhood: "USDG",
   entropy: "USDC",
   arcus: "USDG",
+  arch: "aUSD",
+  popdex: "USDT",
 };
 
 const KNOWN_SUFFIXES = [
@@ -20,12 +22,14 @@ const KNOWN_SUFFIXES = [
   "-USDC",
   "-USDG",
   "-USD1",
+  "-AUSD",
   "-PERP",
   "-USD",
   "USDT",
   "USDC",
   "USDG",
   "USD1",
+  "AUSD",
 ];
 
 import { useVenueStore } from "../store/useVenueStore";

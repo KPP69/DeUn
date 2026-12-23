@@ -17,6 +17,58 @@ import { useShellActions } from "../store/useShellActions";
 
 type Segment = "positions" | "open" | "records" | "fills";
 
+/** Canonical close reasons for automated rescue/flatten records (synced with StrategyRecordsSection REASON_LABEL). */
+export const RESCUE_CLOSE_REASONS = new Set(["orphan_flatten", "imbalance_reconcile"]);
+
+export function isRescueCloseReason(closeReason: string): boolean {
+  return RESCUE_CLOSE_REASONS.has(closeReason);
+}
+
+export function summarizeTodayStrategyRecords(
+  records: ReadonlyArray<{ closedAt: number; netPnlUsd: number; closeReason: string }>,
+  startMs: number,
+) {
+  let realized = 0;
+  let roundCount = 0;
+  let rescueCount = 0;
+  for (const r of records) {
+    if (r.closedAt < startMs) continue;
+    if (Number.isFinite(r.netPnlUsd)) realized += r.netPnlUsd;
+    if (isRescueCloseReason(r.closeReason)) {
+      rescueCount++;
+    } else {
+      roundCount++;
+    }
+  }
+  return {
+    realized,
+    roundCount,
+    rescueCount,
+    hasRecords: roundCount + rescueCount > 0,
+  };
+}
+
+export function formatTodayRealizedCard(stats: {
+  realized: number;
+  roundCount: number;
+  rescueCount: number;
+  hasRecords: boolean;
+  unrealized: number;
+  rotationFunding: number;
+  hasRotation: boolean;
+}): { value: string; tone: "default" | "profit" | "loss"; sub: string } {
+  return {
+    value: stats.hasRecords ? fmtUsd(stats.realized, true) : fmtUsd(0),
+    tone:
+      stats.hasRecords && Math.abs(stats.realized) >= 0.005
+        ? stats.realized > 0
+          ? "profit"
+          : "loss"
+        : "default",
+    sub: `今日 ${stats.roundCount} 轮 · ${stats.rescueCount} 次补平 · 未实现 ${fmtUsd(stats.unrealized, true)}${stats.hasRotation ? ` (费率 ${fmtUsd(stats.rotationFunding, true)})` : ""}`,
+  };
+}
+
 export default function TradingPage() {
   const [segment, setSegment] = useState<Segment>("positions");
   const data = useTradingData();
@@ -50,17 +102,18 @@ export default function TradingPage() {
 
   const stats = useMemo(() => {
     const startMs = new Date().setHours(0, 0, 0, 0);
-    let volume = 0, fees = 0, fillCount = 0, realized = 0, roundCount = 0, rotationFunding = 0;
+    let volume = 0, fees = 0, fillCount = 0, rotationFunding = 0;
     for (const f of data.fills) {
       if (f.timestamp < startMs) continue;
       volume += Math.abs(f.price * f.quantity);
       const cur = (f.feeCurrency ?? "").trim().toUpperCase();
-      if (f.fee != null && Number.isFinite(f.fee) && (cur === "" || ["USD", "USDC", "USDT", "USDG"].includes(cur))) fees += f.fee;
+      if (f.fee != null && Number.isFinite(f.fee) && (cur === "" || ["USD", "USDC", "USDT", "USDG", "AUSD"].includes(cur))) fees += f.fee;
       fillCount++;
     }
-    for (const r of data.strategyRecords) {
-      if (r.closedAt >= startMs) { realized += r.netPnlUsd; roundCount++; }
-    }
+    const { realized, roundCount, rescueCount, hasRecords } = summarizeTodayStrategyRecords(
+      data.strategyRecords,
+      startMs,
+    );
     const seenRotationIds = new Set<string>();
     const priceUnrealized = data.positions.reduce((s, p) => {
       const strat = data.strategyFor(p.accountId, p.symbol);
@@ -72,13 +125,14 @@ export default function TradingPage() {
       return s + p.unrealizedPnl;
     }, 0);
     return {
-      volume, fees, fillCount, realized, roundCount,
+      volume, fees, fillCount, realized, roundCount, rescueCount, hasRecords,
       unrealized: priceUnrealized + rotationFunding,
       rotationFunding,
       hasRotation: seenRotationIds.size > 0,
     };
   }, [data.fills, data.strategyRecords, data.positions, data.strategyFor]);
 
+  const realizedCard = formatTodayRealizedCard(stats);
   const sharedListProps = { loading: data.listsLoading, error: data.listsError, onRetry: data.refresh, venueName: data.venueName };
 
   return (
@@ -87,9 +141,9 @@ export default function TradingPage() {
         <StatCard title="今日成交额" value={fmtUsd(stats.volume)} sub={`今日成交 ${stats.fillCount} 笔`} compact />
         <StatCard
           title="今日已实现盈亏"
-          value={stats.roundCount > 0 ? fmtUsd(stats.realized, true) : fmtUsd(0)}
-          sub={`${stats.roundCount} 轮 · 未实现 ${fmtUsd(stats.unrealized, true)}${stats.hasRotation ? ` (费率 ${fmtUsd(stats.rotationFunding, true)})` : ""}`}
-          tone={stats.roundCount > 0 && Math.abs(stats.realized) >= 0.005 ? (stats.realized > 0 ? "profit" : "loss") : "default"}
+          value={realizedCard.value}
+          sub={realizedCard.sub}
+          tone={realizedCard.tone}
           compact
         />
         <StatCard title="今日手续费" value={fmtUsd(stats.fees)} sub="按今日成交累计" compact />

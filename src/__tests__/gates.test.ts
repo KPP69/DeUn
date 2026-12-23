@@ -231,9 +231,10 @@ describe("Frontend repo-wide static & design gates", () => {
     expect(checked).toBeGreaterThanOrEqual(9);
   });
 
-  it("static_canonical_5_venue_count_gate: UI and docs never mention stale '6 所'", () => {
+  it("static_canonical_7_venue_count_gate: UI and docs never mention stale 5/6 venue counts", () => {
     const repoRoot: string = fileURLToPath(new URL("../../", import.meta.url));
     const checkDirs = [join(repoRoot, "src"), join(repoRoot, "docs")];
+    const checkFiles = [join(repoRoot, "README.md")];
     const walkFiles = (dir: string, out: string[] = []): string[] => {
       for (const entry of readdirSync(dir, { withFileTypes: true })) {
         const full: string = join(dir, entry.name);
@@ -242,13 +243,17 @@ describe("Frontend repo-wide static & design gates", () => {
       }
       return out;
     };
+    const banned = /(?:5|6)\s*(?:所|家)|五所|六所/;
     for (const dir of checkDirs) {
       for (const file of walkFiles(dir)) {
-        const rel = relative(repoRoot, file).replace(/\\/g, "/");
-        if (rel.includes("__tests__/")) continue;
-        const text = readFileSync(file, "utf8");
-        expect(text, `stale venue count '6 所' in ${rel}`).not.toMatch(/6\s*所/);
+        checkFiles.push(file);
       }
+    }
+    for (const file of checkFiles) {
+      const rel = relative(repoRoot, file).replace(/\\/g, "/");
+      if (rel.includes("__tests__/")) continue;
+      const text = readFileSync(file, "utf8");
+      expect(text, `stale venue count in ${rel}`).not.toMatch(banned);
     }
   });
 
@@ -676,5 +681,43 @@ describe("Frontend repo-wide static & design gates", () => {
     const text: string = readFileSync(join(srcRoot, "components/strategy/PairSignalPanel.tsx"), "utf8");
     expect(text).toContain("table-fixed");
     expect(text).toContain("max-w-0");
+  });
+
+  it("static_ts_rs_generated_parity_gate: every generated ts-rs DTO is imported by src/lib/types.ts with zero unlinked hand-duplicates", () => {
+    const srcRoot: string = fileURLToPath(new URL("../", import.meta.url));
+    const generatedDir: string = join(srcRoot, "lib/generated");
+    const typesSrc: string = readFileSync(join(srcRoot, "lib/types.ts"), "utf8");
+    const generatedNames = readdirSync(generatedDir, { withFileTypes: true })
+      .filter((e: { isFile: () => boolean; name: string }) => e.isFile() && e.name.endsWith(".ts"))
+      .map((e: { name: string }) => e.name.replace(/\.ts$/, ""))
+      .sort();
+
+    expect(generatedNames.length).toBeGreaterThanOrEqual(32);
+
+    const missingImports: string[] = [];
+    const handDuplicates: string[] = [];
+    for (const name of generatedNames) {
+      const importRe = new RegExp(
+        `import\\s+type\\s*\\{[^}]*\\b${name}\\b[^}]*\\}\\s*from\\s*["']\\./generated/${name}["']`,
+      );
+      if (!importRe.test(typesSrc)) {
+        missingImports.push(name);
+      }
+      // Hand-duplicated definitions use `export type <Name> = { ... }` directly instead of
+      // re-exporting or wrapping `Generated<Name>` via `Omit<Generated<Name>, ...>`.
+      const dupRe = new RegExp(`^export\\s+type\\s+${name}\\s*=\\s*\\{`, "m");
+      if (dupRe.test(typesSrc)) {
+        handDuplicates.push(name);
+      }
+    }
+
+    expect(
+      missingImports,
+      `generated ts-rs types missing import in src/lib/types.ts: ${missingImports.join(", ")}`,
+    ).toEqual([]);
+    expect(
+      handDuplicates,
+      `hand-duplicated export type definitions for ts-rs DTOs in src/lib/types.ts: ${handDuplicates.join(", ")}`,
+    ).toEqual([]);
   });
 });
