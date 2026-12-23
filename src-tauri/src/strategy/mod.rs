@@ -365,16 +365,33 @@ pub struct SaveStrategyResult {
 /// funding/corridor metrics without extra network calls.
 #[derive(Clone, Debug, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, ts(export, export_to = "../../src/lib/generated/"))]
 pub struct RotationLiveSummary {
     pub phase: String,
     pub accrued_funding_usd: f64,
+    #[cfg_attr(test, ts(type = "number | null"))]
     pub opened_at_ms: Option<i64>,
     pub net_apr_pct: Option<f64>,
+    #[cfg_attr(test, ts(type = "number | null"))]
     pub next_funding_time_ms: Option<i64>,
     pub rate_a_1h_bps: Option<f64>,
     pub rate_b_1h_bps: Option<f64>,
     pub corridor_lower_px: Option<f64>,
     pub corridor_upper_px: Option<f64>,
+}
+
+/// Live telemetry snapshot for `spread` strategies (strictly parallel to `RotationLiveSummary`).
+#[derive(Clone, Debug, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, ts(export, export_to = "../../src/lib/generated/"))]
+pub struct SpreadLiveSummary {
+    pub phase: String,
+    pub midline_bps: Option<f64>,
+    pub upper_bps: Option<f64>,
+    pub lower_bps: Option<f64>,
+    pub close_only: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -389,6 +406,8 @@ pub struct StrategyStats {
     pub last_ready_log_ms: Option<i64>,
     /// Live telemetry snapshot for `rotation` strategies while a position is open.
     pub rotation_live: Option<RotationLiveSummary>,
+    /// Live telemetry snapshot for `spread` strategies with calibrated bands.
+    pub spread_live: Option<SpreadLiveSummary>,
 }
 
 pub type StrategyStatsMap = Arc<Mutex<HashMap<String, StrategyStats>>>;
@@ -398,6 +417,8 @@ pub type StrategyStatsMap = Arc<Mutex<HashMap<String, StrategyStats>>>;
 /// `strategy:<id>`).
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, ts(export, export_to = "../../src/lib/generated/"))]
 pub struct StrategyView {
     pub id: String,
     #[serde(default)]
@@ -412,7 +433,9 @@ pub struct StrategyView {
     pub rotation_params: Option<rotation::RotationParams>,
     pub enabled: bool,
     pub record_only: bool,
+    #[cfg_attr(test, ts(type = "number"))]
     pub created_at: i64,
+    #[cfg_attr(test, ts(type = "number | null"))]
     pub last_eval_ms: Option<i64>,
     pub last_error: Option<String>,
     pub status_phase: String,
@@ -420,6 +443,8 @@ pub struct StrategyView {
     pub orders_placed: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rotation_live: Option<RotationLiveSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spread_live: Option<SpreadLiveSummary>,
 }
 
 const SETTINGS_KEY: &str = "strategies";
@@ -1344,6 +1369,11 @@ pub fn list_strategy_views(
             } else {
                 None
             };
+            let spread_live = if s.kind == "spread" {
+                st.and_then(|x| x.spread_live.clone())
+            } else {
+                None
+            };
             StrategyView {
                 id: s.id.clone(),
                 pair_id: s.pair_id.clone(),
@@ -1380,6 +1410,7 @@ pub fn list_strategy_views(
                 status_note: st.and_then(|x| x.status_note.clone()),
                 orders_placed,
                 rotation_live,
+                spread_live,
             }
         })
         .collect())

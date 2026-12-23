@@ -70,8 +70,6 @@ pub(crate) struct WsLegs {
     pub(crate) main_at: Option<Instant>,
     pub(crate) io: Option<Snapshot>,
     pub(crate) io_at: Option<Instant>,
-    pub(crate) last_main_fill_at: Option<Instant>,
-    pub(crate) last_io_fill_at: Option<Instant>,
     pub(crate) spot: Option<Vec<SpotBalance>>,
     /// Perp `margin_used_usd` observed when `spot` was last refreshed from REST.
     pub(crate) spot_perp_margin_at_fetch: Option<f64>,
@@ -88,11 +86,6 @@ pub(crate) fn coin_matches_dex(coin: &str, dex: &str) -> bool {
         coin.strip_prefix(dex)
             .is_some_and(|rest| rest.starts_with(':'))
     }
-}
-
-/// Like `coin_matches_dex`, but excludes synthetic spot holdings (`"{COIN} (spot)"`).
-fn is_perp_for_dex(symbol: &str, dex: &str) -> bool {
-    !symbol.ends_with(" (spot)") && coin_matches_dex(symbol, dex)
 }
 
 /// Returns `true` when an order identified by `cloid` and/or `oid` is already
@@ -357,7 +350,6 @@ impl HyperliquidAdapter {
             if !self.running.load(std::sync::atomic::Ordering::Acquire) {
                 return;
             }
-            let prev_live_positions = map.get(&self.account_id).map(|l| l.positions.clone());
             let is_unified = cached_is_unified_account(&self.address.to_lowercase());
             let merged = {
                 let mut legs = self.ws_legs.lock().unwrap_or_else(|e| e.into_inner());
@@ -392,37 +384,8 @@ impl HyperliquidAdapter {
                 if legs.main.is_none() {
                     return;
                 }
-                let mut main_snap = legs.main.clone().unwrap_or_default();
-                let mut io_snap = legs.io.clone().unwrap_or_default();
-                if let Some(ref live_ps) = prev_live_positions {
-                    if dex.is_empty() {
-                        let io_stale = match (legs.io_at, legs.last_io_fill_at) {
-                            (Some(at), Some(fill_at)) => at < fill_at,
-                            (None, Some(_)) => true,
-                            _ => false,
-                        };
-                        if io_stale {
-                            io_snap.positions = live_ps
-                                .iter()
-                                .filter(|p| is_perp_for_dex(&p.symbol, "io"))
-                                .cloned()
-                                .collect();
-                        }
-                    } else {
-                        let main_stale = match (legs.main_at, legs.last_main_fill_at) {
-                            (Some(at), Some(fill_at)) => at < fill_at,
-                            (None, Some(_)) => true,
-                            _ => false,
-                        };
-                        if main_stale {
-                            main_snap.positions = live_ps
-                                .iter()
-                                .filter(|p| is_perp_for_dex(&p.symbol, ""))
-                                .cloned()
-                                .collect();
-                        }
-                    }
-                }
+                let main_snap = legs.main.clone().unwrap_or_default();
+                let io_snap = legs.io.clone().unwrap_or_default();
                 let mut m = merge_perp(main_snap, io_snap);
                 if let Some(spot) = &legs.spot {
                     let overlap_cap = if is_unified {
@@ -643,18 +606,11 @@ impl HyperliquidAdapter {
         let replay = data["isSnapshot"].as_bool().unwrap_or(false);
         let latest_live = self.base.apply_ws_trade_fills(
             &fills,
-            Some(self.sync.as_ref()),
+            None,
             replay,
             false,
             recv,
-            |f, now| {
-                let mut legs = self.ws_legs.lock().unwrap_or_else(|e| e.into_inner());
-                if coin_matches_dex(&f.symbol, "io") {
-                    legs.last_io_fill_at = Some(now);
-                } else if is_perp_for_dex(&f.symbol, "") {
-                    legs.last_main_fill_at = Some(now);
-                }
-            },
+            |_, _| {},
         );
         if let Some(live) = latest_live {
             self.publish_ws_recovered_live(live);
@@ -663,8 +619,7 @@ impl HyperliquidAdapter {
         }
         // Group by cloid: one append per order keeps the store write
         // to one lock per order, not one per fill.
-        // P1 #10: for main-dex fills on Entropy, still apply `sync.apply_fill`
-        // above so Entropy's merged live positions stay fresh, but skip
+        // P1 #10: authoritative `clearinghouseState` owns live positions; skip
         // persisting fills to `OrderStore` when a sibling Hyperliquid account
         // shares the wallet OR when the order is owned by another account
         // (symmetrically enforced even when `dex.is_empty()`).
@@ -911,8 +866,9 @@ mod tests {
         assert_eq!(live_of(&live).positions.len(), 2);
     }
 
-    /// D10 (b): the same live fill pushed twice moves the position
-    /// once — the second copy is recognised by (oid, size, time).
+    /// D10 (b): the same live fill pushed twice is recorded once in
+    /// `OrderStore` (deduplicated by tid / order-independent key) and never
+    /// speculatively mutates `live.positions` (authoritative snapshots own positions).
     #[test]
     fn live_user_fill_applies_once_even_when_pushed_twice() {
         let (a, live, orders) = adapter();
@@ -920,22 +876,20 @@ mod tests {
         let frame = live_fill_frame(1001, "0.01", "B", 1000);
         a.on_user_fills_frame(&frame);
         a.on_user_fills_frame(&frame);
-        let l = live_of(&live);
-        assert_eq!(l.positions.len(), 1);
-        assert_eq!(l.positions[0].side, "long");
-        assert!((l.positions[0].qty - 0.01).abs() < 1e-12);
-        assert!((l.positions[0].entry_price - 90000.0).abs() < 1e-12);
+        assert!(live_of(&live).positions.is_empty());
         assert_eq!(orders.list_fills().len(), 1);
     }
 
-    /// D10 (d, fill first): a fill applied locally is wiped by the
-    /// next snapshot, which replaces wholesale — not added on top.
+    /// D10 (d, fill first): a fill before the first snapshot is recorded
+    /// in `OrderStore` without mutating `live.positions`; the subsequent
+    /// clearinghouse snapshots populate the authoritative positions.
     #[test]
     fn fill_before_snapshot_is_replaced_not_added() {
-        let (a, live, _) = adapter();
+        let (a, live, orders) = adapter();
         seed_live(&live, vec![]);
         a.on_user_fills_frame(&live_fill_frame(1001, "0.01", "B", 1000));
-        assert_eq!(live_of(&live).positions.len(), 1);
+        assert!(live_of(&live).positions.is_empty());
+        assert_eq!(orders.list_fills().len(), 1);
         a.on_clearinghouse_frame(&main_clearinghouse_data(), Instant::now());
         a.on_clearinghouse_frame(&io_clearinghouse_data(), Instant::now());
         let l = live_of(&live);
@@ -944,18 +898,20 @@ mod tests {
         assert!((btc.qty - 0.1).abs() < 1e-12);
     }
 
-    /// D10 (d, snapshot first): a fill received after the snapshot
-    /// applies on top of it.
+    /// D10 (d, snapshot first): a fill received after the snapshot is
+    /// recorded in `OrderStore` only and does NOT speculatively mutate
+    /// `live.positions` (preventing double-count against clearinghouseState).
     #[test]
     fn fill_after_snapshot_applies_on_top() {
-        let (a, live, _) = adapter();
+        let (a, live, orders) = adapter();
         a.on_clearinghouse_frame(&main_clearinghouse_data(), Instant::now());
         a.on_clearinghouse_frame(&io_clearinghouse_data(), Instant::now());
         assert_eq!(live_of(&live).positions.len(), 2);
         a.on_user_fills_frame(&live_fill_frame(1002, "0.02", "B", 2000));
         let l = live_of(&live);
         let btc = l.positions.iter().find(|p| p.symbol == "BTC").unwrap();
-        assert!((btc.qty - 0.12).abs() < 1e-12);
+        assert!((btc.qty - 0.1).abs() < 1e-12);
+        assert_eq!(orders.list_fills().len(), 1);
     }
 
     /// D10 (c): the snapshot replaces the local estimate whole,
@@ -1320,9 +1276,10 @@ mod tests {
         assert_eq!(io_ord.exchange_id, "entropy");
         assert_eq!(io_ord.status, OrderStatus::Filled);
 
-        // 3) Mixed live `userFills` on Entropy must update `acc-io`'s merged live
-        //    positions for both BTC and io:BTC, while ONLY recording the `io:BTC` fill
-        //    in `OrderStore` (zero duplicate `trade_fills` for `acc-hl`'s BTC order).
+        // 3) Mixed live `userFills` on Entropy must NOT speculatively mutate
+        //    `acc-io`'s `live.positions` (authoritative clearinghouseState owns positions),
+        //    and must ONLY record the `io:BTC` fill in `OrderStore` (zero duplicate
+        //    `trade_fills` for `acc-hl`'s BTC order).
         let mixed_fills = serde_json::json!({
             "isSnapshot": false,
             "fills": [
@@ -1334,18 +1291,7 @@ mod tests {
         {
             let map = live.read().unwrap();
             let io_live = map.get("acc-io").expect("acc-io live");
-            let btc = io_live
-                .positions
-                .iter()
-                .find(|p| p.symbol == "BTC")
-                .expect("acc-io merged BTC position updated");
-            assert!((btc.qty - 0.05).abs() < 1e-12);
-            let io_btc = io_live
-                .positions
-                .iter()
-                .find(|p| p.symbol == "io:BTC")
-                .expect("acc-io io:BTC position updated");
-            assert!((io_btc.qty - 0.02).abs() < 1e-12);
+            assert!(io_live.positions.is_empty(), "WS fills must not speculatively mutate live.positions");
         }
         let fills_after_entropy = orders.list_fills();
         assert_eq!(fills_after_entropy.len(), 1);
@@ -1497,16 +1443,11 @@ mod tests {
             ]
         });
         entropy.on_user_fills_frame(&main_fill);
-        // Merged live positions on Entropy still updated, while OrderStore fills stay empty.
+        // Neither live.positions nor OrderStore fills are mutated by an unowned main-DEX fill on Entropy.
         {
             let map = live.read().unwrap();
             let io_live = map.get("acc-io").expect("acc-io live");
-            let eth = io_live
-                .positions
-                .iter()
-                .find(|p| p.symbol == "ETH")
-                .expect("acc-io merged ETH position updated");
-            assert!((eth.qty - 1.0).abs() < 1e-12);
+            assert!(io_live.positions.is_empty());
         }
         assert!(orders.list_fills().is_empty());
 
@@ -1580,7 +1521,7 @@ mod tests {
         entropy.on_clearinghouse_frame(&main_t0, t0);
         entropy.on_clearinghouse_frame(&io_t0, t0 + Duration::from_millis(10));
 
-        // Now an io:NVDA fill increases position from 1.0 to 3.0.
+        // Now an io:NVDA fill arrives over WS: must NOT speculatively mutate live positions.
         let io_fill = serde_json::json!({
             "isSnapshot": false,
             "fills": [
@@ -1596,11 +1537,24 @@ mod tests {
                 .iter()
                 .find(|p| p.symbol == "io:NVDA")
                 .expect("io:NVDA after fill");
-            assert!((nvda.qty - 3.0).abs() < 1e-12);
+            assert!(
+                (nvda.qty - 1.0).abs() < 1e-12,
+                "WS trade fill must not double-count or mutate snapshot-backed position, got {}",
+                nvda.qty
+            );
         }
 
-        // Subsequent main-dex WS frame arrives AFTER the fill, while cached `legs.io`
-        // is still from pre-fill `t0 + 10ms`.
+        // Inject a stale bogus live position on "io" (e.g. 99.0).
+        {
+            let mut map = live.write().unwrap();
+            let entry = map.get_mut("acc-io-crossdex").expect("live entry");
+            if let Some(p) = entry.positions.iter_mut().find(|p| p.symbol == "io:NVDA") {
+                p.qty = 99.0;
+            }
+        }
+
+        // Subsequent main-dex WS frame merges legs.main + legs.io directly,
+        // overwriting the bogus live io position back to legs.io (1.0).
         let later = Instant::now() + Duration::from_millis(50);
         entropy.on_clearinghouse_frame(&main_t0, later);
 
@@ -1610,10 +1564,10 @@ mod tests {
             .positions
             .iter()
             .find(|p| p.symbol == "io:NVDA")
-            .expect("io:NVDA preserved");
+            .expect("io:NVDA present");
         assert!(
-            (nvda.qty - 3.0).abs() < 1e-12,
-            "main-dex frame must not revert fill-updated io:NVDA from 3.0 to 1.0, got {}",
+            (nvda.qty - 1.0).abs() < 1e-12,
+            "main-dex frame must overwrite stale bogus live io:NVDA with legs.io (1.0), got {}",
             nvda.qty
         );
     }
@@ -1747,6 +1701,32 @@ mod tests {
         assert!(l.degraded);
         assert_eq!(l.source, "rest");
         assert_eq!(l.error.as_deref(), Some("rest timeout"));
+    }
+
+    #[test]
+    fn snapshot_followed_by_ws_fill_does_not_double_count() {
+        let (a, live, _) = adapter();
+        let t0 = Instant::now();
+        a.on_clearinghouse_frame(&main_clearinghouse_data(), t0);
+        let fill = serde_json::json!({
+            "isSnapshot": false,
+            "user": "0x19e7e376e7c213b7e7e7e46cc70a5dd086daff2a",
+            "fills": [
+                {"coin":"BTC","px":"90000.0","sz":"0.1","side":"B","time":1795766764000i64,"oid":7001,"fee":"0.1","tid":7701,"feeToken":"USDC"}
+            ]
+        });
+        a.on_user_fills_frame_at(&fill, t0 + Duration::from_millis(50));
+        let l = live_of(&live);
+        let btc = l
+            .positions
+            .iter()
+            .find(|p| p.symbol == "BTC")
+            .expect("BTC present");
+        assert!(
+            (btc.qty - 0.1).abs() < 1e-12,
+            "expected BTC 0.1 without double-count, got {}",
+            btc.qty
+        );
     }
 }
 

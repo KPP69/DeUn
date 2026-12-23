@@ -94,6 +94,8 @@ pub struct ProofItem {
 /// Strategy-agnostic candidate pulled by the Pair Arbiter.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, ts(export, export_to = "../../src/lib/generated/"))]
 pub struct ArbiterCandidate {
     pub strategy_id: String,
     pub strategy_kind: String,
@@ -141,6 +143,8 @@ pub struct StrategyLeaderSummary {
 /// Neutral cross-strategy geometric mean anchor computed across active Tier A strategies.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, ts(export, export_to = "../../src/lib/generated/"))]
 pub struct PairArbiterAnchor {
     pub active_strategy_count: usize,
     pub m_vol: f64,
@@ -151,6 +155,8 @@ pub struct PairArbiterAnchor {
 /// Complete Pair Arbiter report rendered in the `[综合排行]` tab.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, ts(export, export_to = "../../src/lib/generated/"))]
 pub struct PairArbiterReport {
     pub pair_id: String,
     pub exchange_a: String,
@@ -163,13 +169,17 @@ pub struct PairArbiterReport {
     pub anchor: PairArbiterAnchor,
     pub rows: Vec<ArbiterCandidate>,
     pub tier_d_rows: Vec<ArbiterCandidate>,
+    #[cfg_attr(test, ts(type = "number"))]
     pub generated_at_ms: i64,
 }
 
 /// Unified payload returned by `analyze_pair_signals` powering all tabs of the Signal Data page.
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, ts(export, export_to = "../../src/lib/generated/"))]
 pub struct PairSignalBundle {
+    #[cfg_attr(test, ts(type = "Record<string, unknown>"))]
     pub pair: StrategyPairView,
     pub arbiter: PairArbiterReport,
     pub spread_auto: Option<AutoPoolAnalysis>,
@@ -734,6 +744,13 @@ pub fn compute_efficiency_rates(
     (r_vol, r_profit)
 }
 
+/// Optional live execution context passed to spread arbiter adapters (keeps parameter count <= 7).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SpreadAdaptOpts<'a> {
+    pub holding: Option<&'a HoldingSnapshot>,
+    pub live_band_touch: Option<bool>,
+}
+
 /// Layer 2 Read-Only Adapter: convert native `spread` auto-pool analysis into `ArbiterCandidate`s.
 pub fn adapt_spread_auto_candidates(
     inst: &StrategyInstance,
@@ -742,13 +759,13 @@ pub fn adapt_spread_auto_candidates(
     lease: Option<&PositionLease>,
     leverage_lookup: impl Fn(&str) -> f64,
 ) -> Vec<ArbiterCandidate> {
-    adapt_spread_auto_candidates_with_holding(
+    adapt_spread_auto_candidates_with_opts(
         inst,
         pool,
         master_enabled,
         lease,
         leverage_lookup,
-        None,
+        SpreadAdaptOpts::default(),
     )
 }
 
@@ -762,6 +779,30 @@ pub fn adapt_spread_auto_candidates_with_holding(
     leverage_lookup: impl Fn(&str) -> f64,
     holding: Option<&HoldingSnapshot>,
 ) -> Vec<ArbiterCandidate> {
+    adapt_spread_auto_candidates_with_opts(
+        inst,
+        pool,
+        master_enabled,
+        lease,
+        leverage_lookup,
+        SpreadAdaptOpts {
+            holding,
+            live_band_touch: None,
+        },
+    )
+}
+
+/// Same as `adapt_spread_auto_candidates_with_holding`, also accepting `live_band_touch`
+/// from the live order book check so Tier `"A"` rows distinguish `触轨可开` vs `池内首选·待触轨`.
+pub fn adapt_spread_auto_candidates_with_opts(
+    inst: &StrategyInstance,
+    pool: &AutoPoolAnalysis,
+    master_enabled: bool,
+    lease: Option<&PositionLease>,
+    leverage_lookup: impl Fn(&str) -> f64,
+    opts: SpreadAdaptOpts<'_>,
+) -> Vec<ArbiterCandidate> {
+    let holding = opts.holding;
     let margin_per_leg = inst.params.margin_per_leg_usd.max(1.0);
     let default_required_margin_usd = 2.0 * margin_per_leg;
     let slice_frac = inst.params.effective_order_slice_frac();
@@ -802,8 +843,11 @@ pub fn adapt_spread_auto_candidates_with_holding(
             };
             let upper_clean = fin_or_zero(e.upper_bps.unwrap_or(0.0));
             let lower_clean = fin_or_zero(e.lower_bps.unwrap_or(0.0));
-            // Conservative 50%-reversion single-trip net bps (midline / opposite-band half capture).
-            let single_trip_bps = 0.5 * (upper_clean.max(0.0) + lower_clean.max(0.0));
+            // Conservative 50%-reversion single-trip net bps (no max(0.0) clamping).
+            let single_trip_bps = crate::strategy::spread::premium::conservative_single_trip_bps(
+                upper_clean,
+                lower_clean,
+            );
             let expected_net_usd = if e.is_warmup && !is_holding_this {
                 0.0
             } else {
@@ -877,12 +921,14 @@ pub fn adapt_spread_auto_candidates_with_holding(
                         "上轨 {upper_str} / 下轨 {lower_str} bps，未达到设定的 {thresh_label} 门槛"
                     )),
                 )
+            } else if e.is_top_hit && opts.live_band_touch == Some(true) {
+                ("A".to_string(), "触轨可开".to_string(), None)
             } else if e.is_top_hit {
-                ("A".to_string(), "首选可开".to_string(), None)
+                ("A".to_string(), "池内首选·待触轨".to_string(), None)
             } else {
                 ("A".to_string(), "达标待触发".to_string(), None)
             };
-            let actionable_now = tier == "A" && e.is_top_hit;
+            let actionable_now = tier == "A" && e.is_top_hit && opts.live_band_touch == Some(true);
 
             let raw_trigger_summary = if let Some(h) = live_hold {
                 format!(
@@ -991,14 +1037,14 @@ pub fn adapt_spread_manual_candidate(
     lease: Option<&PositionLease>,
     eff_lev: f64,
 ) -> ArbiterCandidate {
-    adapt_spread_manual_candidate_with_holding(
+    adapt_spread_manual_candidate_with_opts(
         inst,
         symbol,
         analysis,
         master_enabled,
         lease,
         eff_lev,
-        None,
+        SpreadAdaptOpts::default(),
     )
 }
 
@@ -1013,6 +1059,32 @@ pub fn adapt_spread_manual_candidate_with_holding(
     eff_lev: f64,
     holding: Option<&HoldingSnapshot>,
 ) -> ArbiterCandidate {
+    adapt_spread_manual_candidate_with_opts(
+        inst,
+        symbol,
+        analysis,
+        master_enabled,
+        lease,
+        eff_lev,
+        SpreadAdaptOpts {
+            holding,
+            live_band_touch: None,
+        },
+    )
+}
+
+/// Same as `adapt_spread_manual_candidate_with_holding`, also accepting `live_band_touch`
+/// from the live order book check so Tier `"A"` rows distinguish `触轨可开` vs `达标待触发`.
+pub fn adapt_spread_manual_candidate_with_opts(
+    inst: &StrategyInstance,
+    symbol: &str,
+    analysis: &PremiumAnalysis,
+    master_enabled: bool,
+    lease: Option<&PositionLease>,
+    eff_lev: f64,
+    opts: SpreadAdaptOpts<'_>,
+) -> ArbiterCandidate {
+    let holding = opts.holding;
     let margin_per_leg = inst.params.margin_per_leg_usd.max(1.0);
     let default_required_margin_usd = 2.0 * margin_per_leg;
     let slice_frac = inst.params.effective_order_slice_frac();
@@ -1048,7 +1120,10 @@ pub fn adapt_spread_manual_candidate_with_holding(
     let min_lower = inst.params.effective_auto_min_lower_bps();
     let upper_clean = fin_or_zero(analysis.upper);
     let lower_clean = fin_or_zero(analysis.lower);
-    let single_trip_bps = 0.5 * (upper_clean.max(0.0) + lower_clean.max(0.0));
+    let single_trip_bps = crate::strategy::spread::premium::conservative_single_trip_bps(
+        upper_clean,
+        lower_clean,
+    );
     let expected_net_usd = if is_warmup && !is_holding_this {
         0.0
     } else {
@@ -1118,10 +1193,12 @@ pub fn adapt_spread_manual_candidate_with_holding(
                 fmt_num1(min_lower)
             )),
         )
+    } else if opts.live_band_touch == Some(true) {
+        ("A".to_string(), "触轨可开".to_string(), None)
     } else {
-        ("A".to_string(), "可开仓".to_string(), None)
+        ("A".to_string(), "达标待触发".to_string(), None)
     };
-    let actionable_now = tier == "A";
+    let actionable_now = tier == "A" && opts.live_band_touch == Some(true);
 
     let raw_trigger_summary = if let Some(h) = live_hold {
         format!(
@@ -1268,7 +1345,13 @@ pub fn adapt_rotation_candidates_with_holding(
                 .unwrap_or(default_required_margin_usd);
 
             let expected_volume_usd = fin_or_zero(4.0 * eff_notional_per_leg);
-            let expected_net_usd = if r.expected_net_usd.is_finite() {
+            let expected_net_usd = if is_holding_this {
+                if r.expected_net_bps.is_finite() {
+                    fin_or_zero(eff_notional_per_leg * r.expected_net_bps / 10_000.0)
+                } else {
+                    fin_or_zero(r.expected_net_usd)
+                }
+            } else if r.expected_net_usd.is_finite() {
                 r.expected_net_usd
             } else {
                 f64::NAN
@@ -1481,7 +1564,7 @@ pub fn rank_arbiter_candidates(
         if c.tier != "A" {
             continue;
         }
-        let better = match best_per_strategy.get(&c.strategy_kind) {
+        let better = match best_per_strategy.get(&c.strategy_id) {
             None => true,
             Some(&prev_idx) => {
                 let prev = &all[prev_idx];
@@ -1498,7 +1581,7 @@ pub fn rank_arbiter_candidates(
             }
         };
         if better {
-            best_per_strategy.insert(c.strategy_kind.clone(), idx);
+            best_per_strategy.insert(c.strategy_id.clone(), idx);
         }
     }
 
@@ -1653,6 +1736,7 @@ pub fn rank_arbiter_candidates(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::strategy::spread::premium::AutoPoolEntry;
 
     fn make_cand(kind: &str, sym: &str, tier: &str, r_vol: f64, r_profit: f64) -> ArbiterCandidate {
         ArbiterCandidate {
@@ -2070,6 +2154,7 @@ mod tests {
             midline: 0.0,
             upper: 15.0,
             lower: 15.0,
+            min_trip_bps: crate::strategy::spread::premium::conservative_single_trip_bps(15.0, 15.0),
             trigger_per_day: vec![
                 crate::strategy::spread::premium::TriggerTier {
                     bandwidth: 1.0,
@@ -2376,6 +2461,7 @@ mod tests {
             midline: 0.0,
             upper: 12.0,
             lower: 12.0,
+            min_trip_bps: crate::strategy::spread::premium::conservative_single_trip_bps(12.0, 12.0),
             trigger_per_day: vec![],
             warnings: vec![],
         };
@@ -2517,6 +2603,295 @@ mod tests {
             with_hold[0].r_profit,
             rot_cands[0].r_profit
         );
+    }
+
+    fn make_test_spread_inst(id: &str, mode: &str) -> StrategyInstance {
+        StrategyInstance {
+            id: id.to_string(),
+            pair_id: Some("pair-1".to_string()),
+            kind: "spread".to_string(),
+            mode: mode.to_string(),
+            active_symbol: None,
+            leg_a: crate::strategy::LegRef {
+                account_id: "a1".to_string(),
+                exchange_id: "hyperliquid".to_string(),
+                symbol: "BTC".to_string(),
+            },
+            leg_b: crate::strategy::LegRef {
+                account_id: "b1".to_string(),
+                exchange_id: "entropy".to_string(),
+                symbol: "BTC".to_string(),
+            },
+            params: crate::strategy::SpreadParams {
+                margin_per_leg_usd: 100.0,
+                leverage_a: 5.0,
+                leverage_b: 5.0,
+                order_slice_frac: 0.5,
+                auto_min_upper_bps: 4.0,
+                auto_min_lower_bps: 4.0,
+                ..Default::default()
+            },
+            rotation_params: None,
+            enabled: true,
+            record_only: false,
+            created_at: 0,
+        }
+    }
+
+    fn make_test_pool_entry(sym: &str, upper: f64, lower: f64, is_top: bool) -> AutoPoolEntry {
+        AutoPoolEntry {
+            rank: Some(1),
+            symbol: sym.to_string(),
+            pair_key: format!("hyperliquid|{sym}|entropy|{sym}"),
+            minutes: 60,
+            samples: 120,
+            is_warmup: false,
+            midline_bps: Some(0.0),
+            upper_bps: Some(upper),
+            lower_bps: Some(lower),
+            rt_room_bps: Some(upper + lower),
+            min_trip_bps: Some(crate::strategy::spread::premium::conservative_single_trip_bps(
+                upper, lower,
+            )),
+            sell_min_per_day: 24.0,
+            buy_min_per_day: 24.0,
+            min_freq_per_day: 24.0,
+            space_score: 50.0,
+            freq_score: 50.0,
+            total_score: 50.0,
+            upper_ok: upper >= 4.0,
+            lower_ok: lower >= 4.0,
+            drifting: false,
+            drift_bps: 0.0,
+            qualified: upper >= 4.0 && lower >= 4.0,
+            is_top_hit: is_top,
+            tiers: vec![],
+        }
+    }
+
+    #[test]
+    fn spread_live_band_touch_separates_actionable_and_waiting() {
+        let auto_inst = make_test_spread_inst("spr-auto", "auto");
+        let pool = AutoPoolAnalysis {
+            fees_bps: 0.0,
+            min_upper_bps: 4.0,
+            min_lower_bps: 4.0,
+            window_hours: 24,
+            total_pool: 2,
+            ready_count: 2,
+            warmup_count: 0,
+            qualified_count: 2,
+            entries: vec![
+                make_test_pool_entry("BTC", 8.0, 8.0, true),
+                make_test_pool_entry("ETH", 7.0, 7.0, false),
+            ],
+        };
+        let untouched = adapt_spread_auto_candidates_with_opts(
+            &auto_inst,
+            &pool,
+            true,
+            None,
+            |_| 5.0,
+            SpreadAdaptOpts {
+                holding: None,
+                live_band_touch: Some(false),
+            },
+        );
+        assert!(!untouched[0].actionable_now);
+        assert_eq!(untouched[0].status_label, "池内首选·待触轨");
+        assert!(!untouched[1].actionable_now);
+        assert_eq!(untouched[1].status_label, "达标待触发");
+
+        let touched = adapt_spread_auto_candidates_with_opts(
+            &auto_inst,
+            &pool,
+            true,
+            None,
+            |_| 5.0,
+            SpreadAdaptOpts {
+                holding: None,
+                live_band_touch: Some(true),
+            },
+        );
+        assert!(touched[0].actionable_now);
+        assert_eq!(touched[0].status_label, "触轨可开");
+        assert!(!touched[1].actionable_now);
+        assert_eq!(touched[1].status_label, "达标待触发");
+
+        let man_inst = make_test_spread_inst("spr-man", "manual");
+        let analysis = PremiumAnalysis {
+            minutes: 60,
+            samples: 120,
+            midline: 0.0,
+            upper: 8.0,
+            lower: 8.0,
+            min_trip_bps: crate::strategy::spread::premium::conservative_single_trip_bps(8.0, 8.0),
+            trigger_per_day: vec![],
+            warnings: vec![],
+        };
+        let man_wait = adapt_spread_manual_candidate_with_opts(
+            &man_inst,
+            "BTC",
+            &analysis,
+            true,
+            None,
+            5.0,
+            SpreadAdaptOpts {
+                holding: None,
+                live_band_touch: None,
+            },
+        );
+        assert!(!man_wait.actionable_now);
+        assert_eq!(man_wait.status_label, "达标待触发");
+
+        let man_live = adapt_spread_manual_candidate_with_opts(
+            &man_inst,
+            "BTC",
+            &analysis,
+            true,
+            None,
+            5.0,
+            SpreadAdaptOpts {
+                holding: None,
+                live_band_touch: Some(true),
+            },
+        );
+        assert!(man_live.actionable_now);
+        assert_eq!(man_live.status_label, "触轨可开");
+    }
+
+    #[test]
+    fn spread_negative_band_orders_msft_above_nvda() {
+        let inst = make_test_spread_inst("spr-neg", "auto");
+        let pool = AutoPoolAnalysis {
+            fees_bps: 0.0,
+            min_upper_bps: 4.0,
+            min_lower_bps: 4.0,
+            window_hours: 24,
+            total_pool: 2,
+            ready_count: 2,
+            warmup_count: 0,
+            qualified_count: 0,
+            entries: vec![
+                make_test_pool_entry("MSFT", 4.0, -2.0, false),
+                make_test_pool_entry("NVDA", 4.0, -10.0, false),
+            ],
+        };
+        let cands = adapt_spread_auto_candidates(&inst, &pool, true, None, |_| 5.0);
+        let msft = cands.iter().find(|c| c.symbol == "MSFT").unwrap();
+        let nvda = cands.iter().find(|c| c.symbol == "NVDA").unwrap();
+        assert!(
+            msft.expected_net_usd > nvda.expected_net_usd,
+            "MSFT ({}) must exceed NVDA ({})",
+            msft.expected_net_usd,
+            nvda.expected_net_usd
+        );
+        assert!(nvda.expected_net_usd < 0.0);
+    }
+
+    #[test]
+    fn rotation_tier_p_scales_expected_net_usd_by_holding_notional() {
+        let mut rot_inst = make_test_spread_inst("rot-1", "auto");
+        rot_inst.kind = "rotation".to_string();
+        rot_inst.active_symbol = Some("ETH".to_string());
+        let mut report: RotationSignalReport = serde_json::from_str(r#"{
+            "exchangeA": "hyperliquid",
+            "exchangeB": "entropy",
+            "totalCommon": 1,
+            "tradableCount": 1,
+            "bestSymbol": "ETH",
+            "generatedAtMs": 1000,
+            "rows": [{
+                "symbol": "ETH",
+                "legASymbol": "ETH",
+                "legBSymbol": "ETH",
+                "direction": "longAShortB",
+                "directionLabel": "多A空B",
+                "tradable": true,
+                "blockReasons": [],
+                "rankScore": 10.0,
+                "rateA1hBps": 0.0,
+                "rateB1hBps": 1.0,
+                "grossSpread1hBps": 1.0,
+                "grossAprPct": 87.6,
+                "netAprPct": 43.8,
+                "nextAprPct": null,
+                "nextFundingTimeMs": null,
+                "roundTripFeeBps": 10.0,
+                "breakevenHours": 2.0,
+                "floorRateWarning": false,
+                "markPx": 2000.0,
+                "safeLeverage": 5.0,
+                "corridorPct": 10.0,
+                "closeCorridorPct": 5.0,
+                "upperLiqPx": 2200.0,
+                "lowerLiqPx": 1800.0,
+                "targetNotionalUsd": 1000.0,
+                "targetQty": 0.5,
+                "basisBps": 0.0,
+                "depthCostBps": 0.0,
+                "volume24hUsd": 1000000.0,
+                "makerLegLabel": "Taker",
+                "expectedNetUsd": 2.0,
+                "expectedNetBps": 20.0,
+                "optimalHoldHours": 4.0,
+                "diffusionHorizonHours": 24.0,
+                "hasFreshBook": true,
+                "isActiveHolding": true
+            }]
+        }"#)
+        .unwrap();
+        report.active_symbol = Some("ETH".to_string());
+        let holding = HoldingSnapshot {
+            symbol: "ETH".to_string(),
+            direction_label: "多A空B".to_string(),
+            qty_base: 1.5,
+            notional_per_leg_usd: 3000.0,
+            margin_used_usd: 600.0,
+            unrealized_pnl_usd: 5.0,
+            held_since_ms: Some(1_000),
+            phase: "holding".to_string(),
+        };
+        let cands = adapt_rotation_candidates_with_holding(&rot_inst, &report, true, None, Some(&holding));
+        assert_eq!(cands[0].tier, "P");
+        // 3000 * 20 / 10000 = 6.0 (not the stale targetNotional-based 2.0)
+        assert!((cands[0].expected_net_usd - 6.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn best_per_strategy_keys_by_strategy_id() {
+        let mk_cand = |sid: &str, sym: &str, rv: f64, rp: f64| ArbiterCandidate {
+            strategy_id: sid.to_string(),
+            strategy_kind: "spread".to_string(),
+            symbol: sym.to_string(),
+            direction_label: "卖A买B".to_string(),
+            tier: "A".to_string(),
+            rank: None,
+            actionable_now: true,
+            expected_net_usd: 1.0,
+            required_margin_usd: 100.0,
+            expected_hold_hours: 1.0,
+            expected_volume_usd: 400.0,
+            r_vol: rv,
+            r_profit: rp,
+            s_vol: 0.0,
+            s_profit: 0.0,
+            composite_score: 0.0,
+            trigger_summary: "test".to_string(),
+            status_label: "触轨可开".to_string(),
+            block_reason: None,
+            proof_items: vec![],
+            native_tab: "spread".to_string(),
+        };
+        let (anchor, _ranked, _unranked) = rank_arbiter_candidates(vec![
+            mk_cand("spread-a", "BTC", 2.0, 10.0),
+            mk_cand("spread-b", "ETH", 8.0, 40.0),
+        ]);
+        assert_eq!(anchor.active_strategy_count, 2);
+        assert_eq!(anchor.strategy_leaders.len(), 2);
+        // Geometric mean of 2 and 8 is 4.0; of 10 and 40 is 20.0
+        assert!((anchor.m_vol - 4.0).abs() < 1e-6);
+        assert!((anchor.m_profit - 20.0).abs() < 1e-6);
     }
 }
 

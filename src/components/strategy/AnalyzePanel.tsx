@@ -20,16 +20,16 @@ export type SpreadAnalyzeTarget =
 type AnalyzePanelProps = { analysis: SpreadAnalyzeTarget; focusSymbol?: string | null; embedded?: boolean };
 
 const AUTO_POOL_COLUMNS: readonly SignalColumnSpec[] = [
-  { label: "排名", colClassName: "w-[56px]", className: "py-2.5 px-3 font-medium whitespace-nowrap" },
-  { label: "标的", colClassName: "w-[100px]", className: "py-2.5 px-3 font-medium whitespace-nowrap" },
-  { label: "已录", colClassName: "w-[72px]", className: "py-2.5 px-3 font-medium whitespace-nowrap" },
-  { label: "中线", colClassName: "w-[72px]", className: "py-2.5 px-3 font-medium whitespace-nowrap" },
-  { label: "上轨 (p90)", colClassName: "w-[88px]", className: "py-2.5 px-3 font-medium whitespace-nowrap" },
-  { label: "下轨 (p90)", colClassName: "w-[88px]", className: "py-2.5 px-3 font-medium whitespace-nowrap" },
-  { label: "来回空间", colClassName: "w-[80px]", className: "py-2.5 px-3 font-medium whitespace-nowrap" },
-  { label: "日触发 (卖/买)", colClassName: "w-[108px]", className: "py-2.5 px-3 font-medium whitespace-nowrap" },
-  { label: "综合分", className: "py-2.5 px-3 font-medium whitespace-nowrap" },
-  { label: "状态", colClassName: "w-[104px]", className: "py-2.5 px-3 font-medium whitespace-nowrap" },
+  { label: "排名", colClassName: "w-[6%]", className: "py-2.5 px-3 font-medium whitespace-nowrap" },
+  { label: "标的", colClassName: "w-[10%]", className: "py-2.5 px-3 font-medium whitespace-nowrap" },
+  { label: "已录", colClassName: "w-[7%]", className: "py-2.5 px-3 font-medium whitespace-nowrap" },
+  { label: "中线", colClassName: "w-[7%]", className: "py-2.5 px-3 font-medium whitespace-nowrap" },
+  { label: "上轨 (p90)", colClassName: "w-[9%]", className: "py-2.5 px-3 font-medium whitespace-nowrap" },
+  { label: "下轨 (p90)", colClassName: "w-[9%]", className: "py-2.5 px-3 font-medium whitespace-nowrap" },
+  { label: "来回空间", colClassName: "w-[8%]", className: "py-2.5 px-3 font-medium whitespace-nowrap" },
+  { label: "日触发 (卖/买)", colClassName: "w-[11%]", className: "py-2.5 px-3 font-medium whitespace-nowrap" },
+  { label: "池内分", title: "24h 自动池内相对分（空间分 50% + 频次分 50%），仅用于价差自动池内部初筛排序", colClassName: "w-[22%]", className: "py-2.5 px-3 font-medium whitespace-nowrap" },
+  { label: "状态", colClassName: "w-[11%]", className: "py-2.5 px-3 font-medium whitespace-nowrap" },
 ];
 
 const isReadyEntry = (e: AutoPoolEntry) => !e.isWarmup;
@@ -122,11 +122,20 @@ function AutoPoolView({ legs, pool, focusSymbol, embedded = false }: { legs: str
       <div className="shrink-0 grid grid-cols-2 lg:grid-cols-4 gap-2.5">
         <KpiTile label="录制池状态">
           <span className="num text-base font-semibold text-ds-text-1 shrink-0">{pool.readyCount}</span>
-          <span className="text-xs text-ds-text-3 truncate">已录 / 共 {pool.totalPool}（{pool.warmupCount} 预热）</span>
+          <span className="text-xs text-ds-text-3 truncate" title={`已录 / 共 ${pool.totalPool}（${pool.warmupCount} 预热）`}>已录 / 共 {pool.totalPool}（{pool.warmupCount} 预热）</span>
         </KpiTile>
         <KpiTile label="当前合格标的">
           <span className="num text-base font-semibold text-ds-text-1 shrink-0">{pool.qualifiedCount}</span>
-          <span className="text-xs num text-ds-text-3 truncate">
+          <span
+            className="text-xs num text-ds-text-3 truncate"
+            title={
+              pool.qualifiedCount > 0
+                ? `上轨 ≥ ${fmtNum1(pool.minUpperBps)} · 下轨 ≥ ${fmtNum1(pool.minLowerBps)}`
+                : highestReady && highestReady.upperBps != null && highestReady.lowerBps != null
+                  ? `榜首 #1：${fmtNum1(highestReady.upperBps)} / ${fmtNum1(highestReady.lowerBps)} bps`
+                  : "等待录满 30 分钟"
+            }
+          >
             {pool.qualifiedCount > 0
               ? `上轨 ≥ ${fmtNum1(pool.minUpperBps)} · 下轨 ≥ ${fmtNum1(pool.minLowerBps)}`
               : highestReady && highestReady.upperBps != null && highestReady.lowerBps != null
@@ -141,7 +150,7 @@ function AutoPoolView({ legs, pool, focusSymbol, embedded = false }: { legs: str
           {hasTopHitVals ? (
             <>
               <span className="text-base font-semibold text-ds-accent shrink-0">#{topHit.rank} {topHit.symbol}</span>
-              <span className="text-xs num text-ds-text-3 truncate">{fmtNum1(topHit.midlineBps, true)} / {fmtNum1(topHit.upperBps)} / {fmtNum1(topHit.lowerBps)}</span>
+              <span className="text-xs num text-ds-text-3 truncate" title={`${fmtNum1(topHit.midlineBps, true)} / ${fmtNum1(topHit.upperBps)} / ${fmtNum1(topHit.lowerBps)}`}>{fmtNum1(topHit.midlineBps, true)} / {fmtNum1(topHit.upperBps)} / {fmtNum1(topHit.lowerBps)}</span>
             </>
           ) : (
             <span className="text-base font-semibold text-ds-text-2 truncate">暂无命中标的</span>
@@ -183,7 +192,10 @@ function AutoPoolView({ legs, pool, focusSymbol, embedded = false }: { legs: str
                 const expanded = expandedSymbol === r.symbol;
                 const primaryCls = r.qualified ? "text-ds-text-1" : "text-ds-text-2";
                 const barCls = r.isTopHit ? "bg-ds-accent" : r.qualified ? "bg-ds-text-2" : "bg-ds-line-strong";
-                const minTrip = Math.min((r.upperBps ?? 0) + 0.5 * (r.lowerBps ?? 0), (r.lowerBps ?? 0) + 0.5 * (r.upperBps ?? 0));
+                const minTrip =
+                  r.minTripBps != null && Number.isFinite(r.minTripBps)
+                    ? r.minTripBps
+                    : Math.min((r.upperBps ?? 0) + 0.5 * (r.lowerBps ?? 0), (r.lowerBps ?? 0) + 0.5 * (r.upperBps ?? 0));
                 return (
                   <React.Fragment key={r.pairKey}>
                     <tr
@@ -210,7 +222,7 @@ function AutoPoolView({ legs, pool, focusSymbol, embedded = false }: { legs: str
                       </td>
                       <td className="py-2.5 px-3">
                         <div className="flex items-center gap-2">
-                          <div className="flex-1 h-1.5 rounded-full overflow-hidden bg-ds-bg-2">
+                          <div className="flex-1 min-w-[48px] max-w-[120px] h-1.5 rounded-full overflow-hidden bg-ds-bg-2">
                             <div className={`h-full rounded-full ${barCls}`} style={{ width: `${Number.isFinite(r.totalScore) ? Math.min(100, Math.max(0, r.totalScore)) : 0}%` }} />
                           </div>
                           <span className={`num w-8 font-medium ${primaryCls}`}>{fmtNum1(r.totalScore)}</span>
@@ -254,7 +266,10 @@ function AutoPoolView({ legs, pool, focusSymbol, embedded = false }: { legs: str
 }
 
 function ManualSingleView({ legs, result, embedded = false }: { legs: string; result: PremiumAnalysis; embedded?: boolean }) {
-  const minTrip = Math.min(result.upper + 0.5 * result.lower, result.lower + 0.5 * result.upper);
+  const minTrip =
+    result.minTripBps != null && Number.isFinite(result.minTripBps)
+      ? result.minTripBps
+      : Math.min(result.upper + 0.5 * result.lower, result.lower + 0.5 * result.upper);
   return (
     <div className="max-h-full overflow-y-auto space-y-3">
       {!embedded && <AnalyzeHeader legs={legs} />}

@@ -504,7 +504,7 @@ describe("Frontend repo-wide static & design gates", () => {
       Number(m[1]),
     );
     expect(trackMins.length).toBe(6);
-    const gapMatch = posBlock.match(/gap\s*:\s*(\d+)px/);
+    const gapMatch = posBlock.match(/(?:column-)?gap\s*:\s*(\d+)px/);
     const gapPx = gapMatch ? Number(gapMatch[1]) : 0;
     const minWMatch = posBlock.match(/min-width\s*:\s*(\d+)px/);
     const explicitMinW = minWMatch ? Number(minWMatch[1]) : 0;

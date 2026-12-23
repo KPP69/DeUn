@@ -274,17 +274,32 @@ pub struct TriggerTier {
     pub buy_per_day: f64,
 }
 
+/// Conservative single-trip net spread (bps) assuming entering at one band and
+/// closing at 50% reversion toward the opposite band (no `.max(0.0)` clamping).
+/// Returns `0.0` if either input is non-finite.
+pub fn conservative_single_trip_bps(upper_bps: f64, lower_bps: f64) -> f64 {
+    if !upper_bps.is_finite() || !lower_bps.is_finite() {
+        return 0.0;
+    }
+    (upper_bps + 0.5 * lower_bps).min(lower_bps + 0.5 * upper_bps)
+}
+
 /// What `analyze_premium` returns (manual single-symbol 24h calibration).
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, ts(export, export_to = "../../src/lib/generated/"))]
 pub struct PremiumAnalysis {
     /// Valid minutes used (samples >= 10).
+    #[cfg_attr(test, ts(type = "number"))]
     pub minutes: i64,
     /// Total valid seconds across those minutes.
+    #[cfg_attr(test, ts(type = "number"))]
     pub samples: i64,
     pub midline: f64,
     pub upper: f64,
     pub lower: f64,
+    pub min_trip_bps: f64,
     pub trigger_per_day: Vec<TriggerTier>,
     pub warnings: Vec<String>,
 }
@@ -292,17 +307,21 @@ pub struct PremiumAnalysis {
 /// One symbol row in the Auto-pool 24h calibration ranking table.
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, ts(export, export_to = "../../src/lib/generated/"))]
 pub struct AutoPoolEntry {
     pub rank: Option<usize>,
     pub symbol: String,
     pub pair_key: String,
     pub minutes: usize,
+    #[cfg_attr(test, ts(type = "number"))]
     pub samples: i64,
     pub is_warmup: bool,
     pub midline_bps: Option<f64>,
     pub upper_bps: Option<f64>,
     pub lower_bps: Option<f64>,
     pub rt_room_bps: Option<f64>,
+    pub min_trip_bps: Option<f64>,
     pub sell_min_per_day: f64,
     pub buy_min_per_day: f64,
     pub min_freq_per_day: f64,
@@ -321,10 +340,13 @@ pub struct AutoPoolEntry {
 /// Full Auto-pool 24h calibration ranking returned to the frontend `AnalyzePanel`.
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, ts(export, export_to = "../../src/lib/generated/"))]
 pub struct AutoPoolAnalysis {
     pub fees_bps: f64,
     pub min_upper_bps: f64,
     pub min_lower_bps: f64,
+    #[cfg_attr(test, ts(type = "number"))]
     pub window_hours: i64,
     pub total_pool: usize,
     pub ready_count: usize,
@@ -878,6 +900,7 @@ pub fn analyze_premium(
         midline: stats.midline,
         upper: stats.upper,
         lower: stats.lower,
+        min_trip_bps: conservative_single_trip_bps(stats.upper, stats.lower),
         trigger_per_day,
         warnings,
     })
@@ -1030,7 +1053,7 @@ pub fn rolling_profile_with_thresholds(
 /// Input items are `(rt_room_bps, min_freq_per_day, symbol)`.
 /// Returns `(orig_idx, space_score, freq_score, total_score)` sorted best-first.
 pub(crate) fn rank_pool_scores(items: &[(f64, f64, &str)]) -> Vec<(usize, f64, f64, f64)> {
-    let space_vals: Vec<f64> = items.iter().map(|&(rt, _, _)| rt.max(0.0)).collect();
+    let space_vals: Vec<f64> = items.iter().map(|&(rt, _, _)| rt).collect();
     let freq_vals: Vec<f64> = items.iter().map(|&(_, freq, _)| freq).collect();
     let space_pcts = percentile_scores(&space_vals);
     let freq_pcts = percentile_scores(&freq_vals);
@@ -1146,6 +1169,7 @@ pub fn analyze_auto_pool(
                 upper_bps: None,
                 lower_bps: None,
                 rt_room_bps: None,
+                min_trip_bps: None,
                 sell_min_per_day: 0.0,
                 buy_min_per_day: 0.0,
                 min_freq_per_day: 0.0,
@@ -1183,6 +1207,7 @@ pub fn analyze_auto_pool(
             upper_bps: Some(stats.upper),
             lower_bps: Some(stats.lower),
             rt_room_bps: Some(stats.upper + stats.lower),
+            min_trip_bps: Some(conservative_single_trip_bps(stats.upper, stats.lower)),
             sell_min_per_day: stats.sell_min_per_day,
             buy_min_per_day: stats.buy_min_per_day,
             min_freq_per_day: stats.min_freq_per_day,
@@ -2028,6 +2053,7 @@ mod tests {
 
 #[cfg(test)]
 mod prop_tests {
+    use super::{conservative_single_trip_bps, rank_pool_scores};
     use proptest::prelude::*;
 
     use super::{
@@ -2134,5 +2160,38 @@ mod prop_tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn conservative_single_trip_bps_handles_negative_and_symmetry() {
+        assert!((conservative_single_trip_bps(10.0, 6.0) - (6.0 + 0.5 * 10.0)).abs() < 1e-9);
+        assert!(
+            (conservative_single_trip_bps(6.0, 10.0) - conservative_single_trip_bps(10.0, 6.0))
+                .abs()
+                < 1e-9
+        );
+        // Asymmetric negative band: MSFT (4.0, -2.0) vs NVDA (4.0, -10.0)
+        let msft = conservative_single_trip_bps(4.0, -2.0);
+        let nvda = conservative_single_trip_bps(4.0, -10.0);
+        assert!((msft - 0.0).abs() < 1e-9);
+        assert!((nvda - (-8.0)).abs() < 1e-9);
+        assert!(msft > nvda);
+        // Both negative: stays negative (no max(0.0) clamp)
+        assert!((conservative_single_trip_bps(-4.0, -6.0) - (-8.0)).abs() < 1e-9);
+        // Non-finite falls back to 0.0
+        assert_eq!(conservative_single_trip_bps(f64::NAN, 5.0), 0.0);
+        assert_eq!(conservative_single_trip_bps(5.0, f64::INFINITY), 0.0);
+    }
+
+    #[test]
+    fn rank_pool_scores_preserves_negative_rt_room_ordering() {
+        let items = [(-12.0, 0.0, "NVDA"), (-4.0, 0.0, "MSFT"), (2.0, 0.0, "BTC")];
+        let ranked = rank_pool_scores(&items);
+        assert_eq!(ranked.len(), 3);
+        assert_eq!(items[ranked[0].0].2, "BTC");
+        assert_eq!(items[ranked[1].0].2, "MSFT");
+        assert_eq!(items[ranked[2].0].2, "NVDA");
+        // Strictly distinct space scores even for negative rt_room_bps
+        assert!(ranked[1].1 > ranked[2].1);
     }
 }

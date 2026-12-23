@@ -274,10 +274,15 @@ pub fn apply_cum_fill_deduped_with_alias(
     );
     if delta > 0.0 && orders.fill_fresh(fill.account_id, fill.fill_ts) {
         if let Some(sync_mgr) = sync {
-            if let Some(live) =
-                sync_mgr.apply_fill(fill.account_id, fill.symbol, &side_lower, delta, fill.fill_price)
-            {
-                bus.publish(AppEvent::AccountLive(live));
+            let ws_healthy = sync_mgr
+                .adapter(fill.account_id)
+                .is_some_and(|a| a.ws_healthy());
+            if !ws_healthy {
+                if let Some(live) =
+                    sync_mgr.apply_fill(fill.account_id, fill.symbol, &side_lower, delta, fill.fill_price)
+                {
+                    bus.publish(AppEvent::AccountLive(live));
+                }
             }
         }
     }

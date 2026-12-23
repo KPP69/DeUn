@@ -24,16 +24,16 @@ type RotationSignalViewProps = {
 };
 
 const ROTATION_COLUMNS: readonly SignalColumnSpec[] = [
-  { label: "排名", className: "py-2 pl-3 pr-2 font-medium w-[68px]" },
-  { label: "标的", className: "py-2 px-2 font-medium w-[100px]" },
-  { label: "方向", className: "py-2 px-2 font-medium w-[84px]" },
-  { label: "净年化", className: "py-2 px-2 font-medium w-[92px]" },
-  { label: "毛年化", className: "py-2 px-2 font-medium w-[86px]" },
-  { label: "安全杠杆", className: "py-2 px-2 font-medium w-[80px]" },
-  { label: "安全走廊", className: "py-2 px-2 font-medium w-[88px]" },
-  { label: "深度成本", className: "py-2 px-2 font-medium w-[90px]" },
-  { label: "回本时长", className: "py-2 px-2 font-medium w-[92px]" },
-  { label: "状态", className: "py-2 pl-2 pr-3 font-medium w-[94px]" },
+  { label: "排名", colClassName: "w-[7%]", className: "py-2 pl-3 pr-2 font-medium whitespace-nowrap" },
+  { label: "标的", colClassName: "w-[11%]", className: "py-2 px-2 font-medium whitespace-nowrap" },
+  { label: "方向", colClassName: "w-[10%]", className: "py-2 px-2 font-medium whitespace-nowrap" },
+  { label: "净年化", colClassName: "w-[10%]", className: "py-2 px-2 font-medium whitespace-nowrap" },
+  { label: "毛年化", colClassName: "w-[9%]", className: "py-2 px-2 font-medium whitespace-nowrap" },
+  { label: "安全杠杆", colClassName: "w-[9%]", className: "py-2 px-2 font-medium whitespace-nowrap" },
+  { label: "安全走廊", colClassName: "w-[10%]", className: "py-2 px-2 font-medium whitespace-nowrap" },
+  { label: "深度成本", colClassName: "w-[11%]", className: "py-2 px-2 font-medium whitespace-nowrap" },
+  { label: "回本时长", colClassName: "w-[11%]", className: "py-2 px-2 font-medium whitespace-nowrap" },
+  { label: "状态", colClassName: "w-[12%]", className: "py-2 pl-2 pr-3 font-medium whitespace-nowrap" },
 ];
 
 const fmtPx = (v: number | null | undefined) => (v == null || !Number.isFinite(v) || v <= 0 ? "—" : `$${fmtPrice(v)}`);
@@ -133,10 +133,16 @@ export default function RotationSignalView({ legs, report, focusSymbol, embedded
           <div className="mt-0.5 text-xs text-ds-text-3 truncate">拦截 {Math.max(0, report.totalCommon - report.tradableCount)} 个</div>
         </SignalKpiTile>
         <SignalKpiTile label="首选最优标的" className={ROT_TILE_CLS}>
-          <div className="mt-1 text-base font-semibold text-ds-text-1 truncate">
+          <div
+            className="mt-1 text-base font-semibold text-ds-text-1 truncate"
+            title={report.bestSymbol && bestRow ? `${report.bestSymbol} · ${bestRow.directionLabel}` : "暂无可交易"}
+          >
             {report.bestSymbol && bestRow ? `${report.bestSymbol} · ${bestRow.directionLabel}` : "暂无可交易"}
           </div>
-          <div className="mt-0.5 text-xs num text-ds-text-3 truncate">
+          <div
+            className="mt-0.5 text-xs num text-ds-text-3 truncate"
+            title={report.bestSymbol && bestRow ? `净年化 ${fmtFixed(bestRow.netAprPct, 1, "%", true)} · ${fmtFixed(bestRow.breakevenHours, 1, "h")} 回本` : "等待费率差扩大"}
+          >
             {report.bestSymbol && bestRow ? `净年化 ${fmtFixed(bestRow.netAprPct, 1, "%", true)} · ${fmtFixed(bestRow.breakevenHours, 1, "h")} 回本` : "等待费率差扩大"}
           </div>
         </SignalKpiTile>
@@ -150,7 +156,8 @@ export default function RotationSignalView({ legs, report, focusSymbol, embedded
         containerRef={virtual.containerRef}
         onScroll={virtual.onScroll}
         columns={ROTATION_COLUMNS}
-        tableClassName="w-full min-w-[960px] text-left border-collapse text-xs"
+        useColGroup
+        tableClassName="w-full table-fixed min-w-[960px] text-left border-collapse text-xs"
         theadClassName="bg-ds-panel-2"
         headerRowClassName="text-[11px] text-ds-text-3 bg-ds-bg-2/55 border-b border-ds-line"
       >
@@ -185,7 +192,7 @@ export default function RotationSignalView({ legs, report, focusSymbol, embedded
                       </td>
                       <td className="py-2.5 px-2 text-ds-text-2 whitespace-nowrap">{row.directionLabel}</td>
                       <td className={`py-2.5 px-2 num font-semibold whitespace-nowrap ${netAprCls}`}>{unfeasible ? "—" : fmtFixed(row.netAprPct, 1, "%", true)}</td>
-                      <td className="py-2.5 px-2 num text-ds-text-2 whitespace-nowrap">{row.grossAprPct != null && Number.isFinite(row.grossAprPct) ? `${fmtNum1(row.grossAprPct)}%` : "—"}</td>
+                      <td className="py-2.5 px-2 num text-ds-text-2 whitespace-nowrap">{row.grossAprPct != null && Number.isFinite(row.grossAprPct) ? `${fmtNum1(row.grossAprPct, true)}%` : "—"}</td>
                       <td className="py-2.5 px-2 num text-ds-text-2 whitespace-nowrap">{fmtFixed(row.safeLeverage, 0, "x")}</td>
                       <td className="py-2.5 px-2 num text-ds-text-2 whitespace-nowrap">{fmtFixed(row.corridorPct, 2, "%")}</td>
                       <td className="py-2.5 px-2 num text-ds-text-2 whitespace-nowrap">{row.hasFreshBook === false ? "—" : fmtFixed(row.depthCostBps, 1, " bps")}</td>

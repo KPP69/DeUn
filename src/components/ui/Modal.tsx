@@ -118,7 +118,7 @@ export default function Modal({
             <Icon name="close" size={14} />
           </Button>
         </div>
-        <div className="px-6 py-4 overflow-y-auto min-h-0">{children}</div>
+        <div className="px-6 py-4 overflow-y-auto [scrollbar-gutter:stable] min-h-0">{children}</div>
         {footer && (
           <div className="px-6 py-3.5 border-t border-ds-line/70 shrink-0 flex justify-end gap-2.5">
             {footer}

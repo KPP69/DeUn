@@ -9,13 +9,23 @@ use crate::strategy::runtime::{
     self, invalidate_strategy_cache, log, log_auto_pool_ready, set_status_note, set_status_phase,
     skip, RunnerDeps,
 };
-use crate::strategy::{update_active_symbol, LegRef, StrategyInstance};
+use crate::strategy::{update_active_symbol, LegRef, SpreadLiveSummary, StrategyInstance};
 
 use super::{premium, signal};
 
 const AUTO_POOL_CACHE_TTL_MS: i64 = 15_000;
 const AUTO_POOL_SAMPLE_INTERVAL_MS: i64 = 1_000;
 const CLAIMED_SYMBOLS_CACHE_TTL_MS: i64 = 1_000;
+
+pub(crate) fn set_stats_spread_live(
+    deps: &RunnerDeps,
+    strategy_id: &str,
+    live: Option<SpreadLiveSummary>,
+) {
+    let mut stats = deps.stats.lock().unwrap_or_else(|e| e.into_inner());
+    let entry = stats.entry(strategy_id.to_string()).or_default();
+    entry.spread_live = live;
+}
 
 fn should_sample_sec(map: &mut HashMap<String, i64>, key: String, now_ms: i64) -> bool {
     let sample_sec = now_ms.div_euclid(AUTO_POOL_SAMPLE_INTERVAL_MS);
@@ -845,6 +855,17 @@ pub(crate) fn resolve_auto(
                 ensure_auto_leverage(deps, &mut out);
                 apply_holding_profile(&deps.db, &pk, &mut out, prof_opt, min_upper_bps, min_lower_bps);
                 set_status_phase(deps, &inst.id, "holding");
+                set_stats_spread_live(
+                    deps,
+                    &inst.id,
+                    Some(SpreadLiveSummary {
+                        phase: "holding".to_string(),
+                        midline_bps: Some(out.params.midline_bps),
+                        upper_bps: Some(out.params.upper_bps),
+                        lower_bps: Some(out.params.lower_bps),
+                        close_only: out.params.close_only,
+                    }),
+                );
                 let hold_note = if prof_opt.is_some_and(|p| p.drifting) {
                     format!("持仓止加（漂移）：中 {:.1} bps", out.params.midline_bps)
                 } else {
@@ -869,12 +890,24 @@ pub(crate) fn resolve_auto(
             let Some(prof) = prof_opt else {
                 let mins = premium::recent_minute_count(&deps.db, &pk, 24);
                 set_status_phase(deps, &inst.id, "recording");
+                set_stats_spread_live(deps, &inst.id, None);
                 set_status_note(deps, &inst.id, Some(format!("预热 {mins}/30m")));
                 skip(deps, inst, &format!("预热 {mins}/30m"));
                 return None;
             };
             if !prof.qualified {
                 set_status_phase(deps, &inst.id, "monitoring");
+                set_stats_spread_live(
+                    deps,
+                    &inst.id,
+                    Some(SpreadLiveSummary {
+                        phase: "monitoring".to_string(),
+                        midline_bps: Some(prof.midline_bps),
+                        upper_bps: Some(prof.upper_bps),
+                        lower_bps: Some(prof.lower_bps),
+                        close_only: false,
+                    }),
+                );
                 if prof.drifting {
                     set_status_note(
                         deps,
@@ -933,6 +966,17 @@ pub(crate) fn resolve_auto(
             out.params.upper_bps = prof.upper_bps;
             out.params.lower_bps = prof.lower_bps;
             set_status_phase(deps, &inst.id, "monitoring");
+            set_stats_spread_live(
+                deps,
+                &inst.id,
+                Some(SpreadLiveSummary {
+                    phase: "monitoring".to_string(),
+                    midline_bps: Some(prof.midline_bps),
+                    upper_bps: Some(prof.upper_bps),
+                    lower_bps: Some(prof.lower_bps),
+                    close_only: out.params.close_only,
+                }),
+            );
             set_status_note(
                 deps,
                 &inst.id,
@@ -1029,6 +1073,17 @@ pub(crate) fn resolve_auto(
                     .map(|s| format!("持仓锁定：{s}")),
             );
             set_status_phase(deps, &inst.id, "holding");
+            set_stats_spread_live(
+                deps,
+                &inst.id,
+                Some(SpreadLiveSummary {
+                    phase: "holding".to_string(),
+                    midline_bps: Some(locked.params.midline_bps),
+                    upper_bps: Some(locked.params.upper_bps),
+                    lower_bps: Some(locked.params.lower_bps),
+                    close_only: locked.params.close_only,
+                }),
+            );
             let should_log_hold = {
                 let mut stats = deps.stats.lock().unwrap_or_else(|e| e.into_inner());
                 let entry = stats.entry(inst.id.clone()).or_default();
@@ -1237,6 +1292,17 @@ pub(crate) fn resolve_auto(
                     Some(format!("持仓锁定：{}", existing.base_symbol)),
                 );
                 set_status_phase(deps, &inst.id, "holding");
+                set_stats_spread_live(
+                    deps,
+                    &inst.id,
+                    Some(SpreadLiveSummary {
+                        phase: "holding".to_string(),
+                        midline_bps: Some(locked.params.midline_bps),
+                        upper_bps: Some(locked.params.upper_bps),
+                        lower_bps: Some(locked.params.lower_bps),
+                        close_only: locked.params.close_only,
+                    }),
+                );
                 return Some(ResolvedSpreadAuto {
                     inst: locked,
                     precomputed: None,
@@ -1415,6 +1481,17 @@ pub(crate) fn resolve_auto(
             states.insert(skey, st_probe);
         }
         log_auto_pool_ready(deps, inst, &candidate_inst, pool.len(), now);
+        set_stats_spread_live(
+            deps,
+            &inst.id,
+            Some(SpreadLiveSummary {
+                phase: "monitoring".to_string(),
+                midline_bps: Some(item.prof.midline_bps),
+                upper_bps: Some(item.prof.upper_bps),
+                lower_bps: Some(item.prof.lower_bps),
+                close_only: candidate_inst.params.close_only,
+            }),
+        );
         set_status_note(
             deps,
             &inst.id,
@@ -1438,6 +1515,17 @@ pub(crate) fn resolve_auto(
 
     if let Some(sel) = best_idle {
         log_auto_pool_ready(deps, inst, &sel, pool.len(), now);
+        set_stats_spread_live(
+            deps,
+            &inst.id,
+            Some(SpreadLiveSummary {
+                phase: "monitoring".to_string(),
+                midline_bps: Some(sel.params.midline_bps),
+                upper_bps: Some(sel.params.upper_bps),
+                lower_bps: Some(sel.params.lower_bps),
+                close_only: sel.params.close_only,
+            }),
+        );
         return Some(ResolvedSpreadAuto {
             inst: sel,
             precomputed: None,
@@ -1502,6 +1590,7 @@ pub(crate) fn resolve_auto(
         let entry = stats.entry(inst.id.clone()).or_default();
         entry.status_phase = Some("recording".to_string());
         entry.status_note = Some(note.clone());
+        entry.spread_live = None;
     }
     skip(deps, inst, &note);
     None

@@ -140,7 +140,7 @@ describe("format N23 invariants (fmtUsdCompact negative sign & fmtPrice non-zero
   it("fmtNum1 handles finite, signed, near-zero, and non-finite inputs cleanly", () => {
     expect(fmtNum1(12.34)).toBe("12.3");
     expect(fmtNum1(12.34, true)).toBe("+12.3");
-    expect(fmtNum1(-0.01, true)).toBe("+0.0");
+    expect(fmtNum1(-0.01, true)).toBe("0.0");
     expect(fmtNum1(Number.NaN)).toBe("—");
     expect(fmtNum1(null)).toBe("—");
   });

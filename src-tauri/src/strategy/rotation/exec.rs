@@ -1396,13 +1396,7 @@ pub async fn tick_rotation_strategy(
                 if direction_matches(state.direction, &r.direction) {
                     r.net_apr_pct
                 } else {
-                    let eff_cost = if r.effective_cost_bps.is_finite() && r.effective_cost_bps > 0.0 {
-                        r.effective_cost_bps
-                    } else {
-                        r.round_trip_fee_bps
-                    };
-                    let hold_h = r.optimal_hold_hours.max(1.0);
-                    -r.gross_apr_pct - (eff_cost / hold_h) * 87.60
+                    opposite_direction_net_apr_pct(r)
                 }
             });
             let next_funding_time_ms = cur_row.and_then(|r| r.next_funding_time_ms);
@@ -2289,6 +2283,20 @@ fn direction_matches(state_dir: Option<DirectionChoice>, row_dir: &str) -> bool 
         Some(DirectionChoice::ShortALongB) => row_dir == "shortALongB",
         None => true,
     }
+}
+
+/// Annualized net APR (%) for holding the opposite direction of `r`.
+/// Uses `r.diffusion_horizon_hours.max(1.0)` via `funding::annualized_net_apr_pct`
+/// so a tiny `optimal_hold_hours` cannot blow up the cost amortization term.
+pub(crate) fn opposite_direction_net_apr_pct(r: &RotationSignalRow) -> f64 {
+    let eff_cost = if r.effective_cost_bps.is_finite() && r.effective_cost_bps > 0.0 {
+        r.effective_cost_bps
+    } else {
+        r.round_trip_fee_bps
+    };
+    let horizon_h = r.diffusion_horizon_hours.max(1.0);
+    let opp_expected_net_bps = -r.gross_apr_pct / 87.60 * horizon_h - eff_cost;
+    crate::strategy::funding::annualized_net_apr_pct(opp_expected_net_bps, horizon_h)
 }
 
 fn accrue_hourly_funding(
@@ -7720,5 +7728,61 @@ mod tests {
             0.10,
         )
         .is_none());
+    }
+
+    #[test]
+    fn opposite_direction_net_apr_uses_diffusion_horizon_when_hold_is_tiny() {
+        let mut row: RotationSignalRow = serde_json::from_value(serde_json::json!({
+            "symbol": "ETH",
+            "legASymbol": "ETH",
+            "legBSymbol": "ETH",
+            "direction": "longAShortB",
+            "directionLabel": "多A空B",
+            "tradable": false,
+            "blockReasons": [],
+            "rankScore": 0.0,
+            "rateA1hBps": 0.0,
+            "rateB1hBps": 0.0,
+            "grossSpread1hBps": 0.5,
+            "grossAprPct": 43.8,
+            "netAprPct": 0.0,
+            "nextAprPct": null,
+            "nextFundingTimeMs": null,
+            "roundTripFeeBps": 12.0,
+            "breakevenHours": null,
+            "floorRateWarning": false,
+            "markPx": 2000.0,
+            "safeLeverage": 5.0,
+            "corridorPct": 10.0,
+            "closeCorridorPct": 5.0,
+            "upperLiqPx": 2200.0,
+            "lowerLiqPx": 1800.0,
+            "targetNotionalUsd": 100.0,
+            "targetQty": 0.05,
+            "basisBps": 0.0,
+            "depthCostBps": 0.0,
+            "volume24hUsd": 1000000.0,
+            "makerLegLabel": "Taker",
+            "effectiveCostBps": 12.0,
+            "optimalHoldHours": 0.1,
+            "diffusionHorizonHours": 24.0,
+            "expectedNetBps": -10.0
+        }))
+        .expect("deserialize RotationSignalRow");
+
+        let opp_apr = opposite_direction_net_apr_pct(&row);
+        // Over 24h diffusion horizon: -43.8 - (12.0 / 24.0) * 87.60 = -87.6%
+        let expected = -43.8 - (12.0 / 24.0) * 87.60;
+        assert!(
+            (opp_apr - expected).abs() < 1e-6,
+            "expected {expected}, got {opp_apr}"
+        );
+        assert!(opp_apr > -200.0, "must not explode when optimal_hold_hours is tiny");
+
+        // Even when diffusion_horizon_hours is < 1.0, floor at 1.0 prevents explosion.
+        row.diffusion_horizon_hours = 0.05;
+        let bounded = opposite_direction_net_apr_pct(&row);
+        let expected_floor = -43.8 - 12.0 * 87.60;
+        assert!((bounded - expected_floor).abs() < 1e-6);
     }
 }

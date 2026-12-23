@@ -223,7 +223,7 @@ export default function DataTable({
       ref={virtualized ? scrollRef : undefined}
       onScroll={virtualized ? onScroll : undefined}
       className={`bg-ds-panel border border-ds-line rounded-ds-md shadow-ds-card overflow-x-auto [overflow-anchor:none] ${
-        virtualized ? "max-h-[560px] overflow-y-auto" : ""
+        virtualized ? "max-h-[560px] overflow-y-auto [scrollbar-gutter:stable]" : ""
       }`}
     >
       <table className={`w-full ${colWidths ? "table-fixed" : ""}`} style={{ minWidth }}>

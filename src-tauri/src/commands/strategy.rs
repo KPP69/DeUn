@@ -668,6 +668,7 @@ pub async fn close_strategy_positions(
                 .get_mut(&strategy_id_for_cleanup)
             {
                 st.rotation_live = None;
+                st.spread_live = None;
             }
         })),
         Some(&state.pair_leases),
@@ -1388,6 +1389,52 @@ pub async fn delete_strategy_pair(
     Ok(removed)
 }
 
+/// Evaluate whether live order books for a calibrated spread pair currently touch
+/// either entry band (`prem_sell > mid + upper + fees` or `prem_buy > reciprocal_mid + lower + fees`).
+/// Returns `None` when either book is missing or older than `STALE_MS`.
+fn compute_spread_live_band_touch(
+    state: &AppState,
+    leg_a: (&str, &str),
+    leg_b: (&str, &str),
+    bands: (f64, f64, f64),
+    fees_bps: f64,
+) -> Option<bool> {
+    let (midline, upper, lower) = bands;
+    if !midline.is_finite() || !upper.is_finite() || !lower.is_finite() {
+        return None;
+    }
+    let now = crate::core::util::now_ms();
+    let ba = state.bus.get_book(leg_a.0, leg_a.1)?;
+    let bb = state.bus.get_book(leg_b.0, leg_b.1)?;
+    let ts_a = state
+        .streams
+        .last_update_at(&(leg_a.0.to_string(), leg_a.1.to_string()))
+        .map(|alive| ba.ts.max(alive))
+        .unwrap_or(ba.ts);
+    let ts_b = state
+        .streams
+        .last_update_at(&(leg_b.0.to_string(), leg_b.1.to_string()))
+        .map(|alive| bb.ts.max(alive))
+        .unwrap_or(bb.ts);
+    if now.saturating_sub(ts_a) > crate::strategy::spread::signal::STALE_MS
+        || now.saturating_sub(ts_b) > crate::strategy::spread::signal::STALE_MS
+    {
+        return None;
+    }
+    let snap_a = crate::strategy::guard::BookSnapshot::from_order_book_with_ts(&ba, ts_a);
+    let snap_b = crate::strategy::guard::BookSnapshot::from_order_book_with_ts(&bb, ts_b);
+    let (prem_sell, prem_buy) = crate::strategy::spread::signal::premiums(&snap_a, &snap_b);
+    let fees = if fees_bps.is_finite() {
+        fees_bps.max(0.0)
+    } else {
+        0.0
+    };
+    let buy_mid = crate::strategy::spread::signal::reciprocal_midline_bps(midline);
+    let sell_ok = prem_sell.is_some_and(|prem| prem > midline + upper.max(0.0) + fees);
+    let buy_ok = prem_buy.is_some_and(|prem| prem > buy_mid + lower.max(0.0) + fees);
+    Some(sell_ok || buy_ok)
+}
+
 /// Pull-Based Pair Arbiter analysis for one AB-leg pair container:
 /// pulls native read-only snapshots from every child strategy in the pair,
 /// adapts them into unified `ArbiterCandidate`s, computes Strategy-Equal
@@ -1458,7 +1505,29 @@ pub async fn analyze_pair_signals(
                 if inst.mode == "auto" {
                     let analysis = build_spread_auto_analysis(&state, inst, &ranked, fees_bps)?;
                     let holding = build_live_holding_snapshot(&state, inst, lease.as_ref());
-                    let cands = crate::strategy::arbiter::adapt_spread_auto_candidates_with_holding(
+                    let live_band_touch = analysis
+                        .entries
+                        .iter()
+                        .find(|e| e.is_top_hit)
+                        .and_then(|top| {
+                            let (mid, upper, lower) =
+                                (top.midline_bps?, top.upper_bps?, top.lower_bps?);
+                            let sym_base =
+                                crate::core::symbol::normalize_base_symbol(&top.symbol);
+                            let matched = ranked.iter().find(|r| {
+                                r.base_symbol.eq_ignore_ascii_case(&top.symbol)
+                                    || crate::core::symbol::normalize_base_symbol(&r.base_symbol)
+                                        == sym_base
+                            })?;
+                            compute_spread_live_band_touch(
+                                &state,
+                                (&inst.leg_a.exchange_id, &matched.symbol_a),
+                                (&inst.leg_b.exchange_id, &matched.symbol_b),
+                                (mid, upper, lower),
+                                fees_bps,
+                            )
+                        });
+                    let cands = crate::strategy::arbiter::adapt_spread_auto_candidates_with_opts(
                         inst,
                         &analysis,
                         pair.master_enabled,
@@ -1469,7 +1538,10 @@ pub async fn analyze_pair_signals(
                                 .copied()
                                 .unwrap_or(1.0)
                         },
-                        holding.as_ref(),
+                        crate::strategy::arbiter::SpreadAdaptOpts {
+                            holding: holding.as_ref(),
+                            live_band_touch,
+                        },
                     );
                     all_candidates.extend(cands);
                     spread_legs_label = Some(format!(
@@ -1506,14 +1578,24 @@ pub async fn analyze_pair_signals(
                             .unwrap_or(1.0)
                     };
                     let holding = build_live_holding_snapshot(&state, inst, lease.as_ref());
-                    let cand = crate::strategy::arbiter::adapt_spread_manual_candidate_with_holding(
+                    let live_band_touch = compute_spread_live_band_touch(
+                        &state,
+                        (&inst.leg_a.exchange_id, &inst.leg_a.symbol),
+                        (&inst.leg_b.exchange_id, &inst.leg_b.symbol),
+                        (analysis.midline, analysis.upper, analysis.lower),
+                        fees_bps,
+                    );
+                    let cand = crate::strategy::arbiter::adapt_spread_manual_candidate_with_opts(
                         inst,
                         &base_sym,
                         &analysis,
                         pair.master_enabled,
                         lease.as_ref(),
                         eff_lev,
-                        holding.as_ref(),
+                        crate::strategy::arbiter::SpreadAdaptOpts {
+                            holding: holding.as_ref(),
+                            live_band_touch,
+                        },
                     );
                     all_candidates.push(cand);
                     spread_legs_label =

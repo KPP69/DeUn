@@ -268,7 +268,7 @@ function ConsoleDrawerBody({ onClose }: { onClose: () => void }) {
             setScrollTop(pendingScrollTopRef.current);
           });
         }}
-        className="flex-1 overflow-y-auto [overflow-anchor:none] bg-ds-bg-2/40"
+        className="flex-1 overflow-y-auto [scrollbar-gutter:stable] [overflow-anchor:none] bg-ds-bg-2/40"
       >
         {shown.length === 0 ? (
           <div className="px-4 py-4 text-xs text-ds-text-3">{emptyText}</div>

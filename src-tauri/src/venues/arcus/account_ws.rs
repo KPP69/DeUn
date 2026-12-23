@@ -237,55 +237,43 @@ impl ArcusAdapter {
                     return;
                 }
                 let mut cur = self.snapshot.lock().unwrap_or_else(|e| e.into_inner());
-                let (confirmed_positions, live_positions) = if !is_snapshot {
-                    let apply_inc = |target: &mut Vec<crate::core::types::LivePosition>| {
-                        let mut prune_zero = |p: &Value| {
-                            let sym = p["marketDisplayName"]
-                                .as_str()
-                                .or_else(|| p["market"].as_str())
-                                .unwrap_or("");
-                            if !sym.is_empty()
-                                && parse_finite_f64(&p["size"]).is_some_and(|sz| sz.abs() == 0.0)
-                            {
-                                target.retain(|x| x.symbol != sym);
-                            }
-                        };
-                        if let Some(pos_map) = contents["positions"].as_object() {
-                            for p in pos_map.values() {
-                                prune_zero(p);
-                            }
-                        } else if let Some(arr) = contents["positions"].as_array() {
-                            for p in arr {
-                                prune_zero(p);
-                            }
-                        }
-                        for next in &snap.positions {
-                            if let Some(slot) = target.iter_mut().find(|x| x.symbol == next.symbol) {
-                                *slot = next.clone();
-                            } else {
-                                target.push(next.clone());
-                            }
+                if !is_snapshot {
+                    let mut prune_zero = |p: &Value| {
+                        let sym = p["marketDisplayName"]
+                            .as_str()
+                            .or_else(|| p["market"].as_str())
+                            .unwrap_or("");
+                        if !sym.is_empty()
+                            && parse_finite_f64(&p["size"]).is_some_and(|sz| sz.abs() == 0.0)
+                        {
+                            cur.positions.retain(|x| x.symbol != sym);
                         }
                     };
-                    // Keep `cur.positions` strictly confirmed (never seeded from trade-estimated `self.live`).
-                    let mut confirmed = cur.positions.clone();
-                    apply_inc(&mut confirmed);
-                    let mut live_merged = map
-                        .get(&self.account_id)
-                        .map(|e| e.positions.clone())
-                        .unwrap_or_else(|| cur.positions.clone());
-                    apply_inc(&mut live_merged);
-                    (confirmed, live_merged)
+                    if let Some(pos_map) = contents["positions"].as_object() {
+                        for p in pos_map.values() {
+                            prune_zero(p);
+                        }
+                    } else if let Some(arr) = contents["positions"].as_array() {
+                        for p in arr {
+                            prune_zero(p);
+                        }
+                    }
+                    for next in &snap.positions {
+                        if let Some(slot) = cur.positions.iter_mut().find(|x| x.symbol == next.symbol) {
+                            *slot = next.clone();
+                        } else {
+                            cur.positions.push(next.clone());
+                        }
+                    }
                 } else {
-                    (snap.positions.clone(), snap.positions)
-                };
-                let confirmed_pnl: f64 = confirmed_positions.iter().map(|p| p.unrealized_pnl).sum();
-                let pnl: f64 = live_positions.iter().map(|p| p.unrealized_pnl).sum();
+                    cur.positions = snap.positions;
+                }
+                let pnl: f64 = cur.positions.iter().map(|p| p.unrealized_pnl).sum();
+                let live_positions = cur.positions.clone();
                 let available = available_opt.or(cur.available_usd);
                 cur.equity_usd = equity;
                 cur.available_usd = available;
-                cur.pnl_usd = confirmed_pnl;
-                cur.positions = confirmed_positions;
+                cur.pnl_usd = pnl;
                 drop(cur);
 
                 let status = crate::core::util::live_status(ok, false).to_string();
@@ -420,9 +408,9 @@ impl ArcusAdapter {
             .collect();
         let latest_live = self.base.apply_ws_trade_fills(
             &parsed_fills,
-            self.sync.as_deref(),
+            None,
             is_snapshot,
-            true,
+            false,
             recv,
             |_, _| {},
         );
@@ -802,8 +790,7 @@ mod tests {
         {
             let map = live.read().unwrap();
             let pos = &map.get("acc-arcus-inc").unwrap().positions;
-            assert_eq!(pos.len(), 2, "fill-derived BTC-USD must survive incremental update");
-            assert!(pos.iter().any(|p| p.symbol == "BTC-USD" && (p.qty - 0.2).abs() < 1e-12));
+            assert_eq!(pos.len(), 1, "incremental update must publish confirmed cur.positions without seeding stale live");
             assert!(pos.iter().any(|p| p.symbol == "ETH-USD" && (p.qty - 1.5).abs() < 1e-12));
             let snap_pos = &adapter.snapshot.lock().unwrap().positions;
             assert_eq!(snap_pos.len(), 1, "snapshot must hold only confirmed exchange positions");
@@ -825,7 +812,7 @@ mod tests {
             }),
             t2,
         );
-        assert_eq!(live.read().unwrap().get("acc-arcus-inc").unwrap().positions.len(), 2);
+        assert_eq!(live.read().unwrap().get("acc-arcus-inc").unwrap().positions.len(), 1);
 
         // Stale full snapshot older than watermark `t1` must be rejected by accept_snapshot.
         adapter.on_account_frame(
@@ -838,7 +825,7 @@ mod tests {
             }),
             t1 - Duration::from_millis(5),
         );
-        assert_eq!(live.read().unwrap().get("acc-arcus-inc").unwrap().positions.len(), 2);
+        assert_eq!(live.read().unwrap().get("acc-arcus-inc").unwrap().positions.len(), 1);
     }
 
     #[test]
@@ -987,5 +974,83 @@ mod tests {
             adapter.last_error.lock().unwrap().as_deref(),
             Some("ws disconnected")
         );
+    }
+
+    #[test]
+    fn snapshot_followed_by_ws_fill_does_not_double_count() {
+        use std::sync::Arc;
+        use crate::bus::EventBus;
+        use crate::store::orders::OrderStore;
+        use crate::venues::arcus::sign::ArcusSigner;
+
+        let sync = Arc::new(crate::market::sync::SyncManager::new());
+        let live = sync.live_map();
+        let reconcile = sync.reconcile_state();
+        let mut adapter = ArcusAdapter::new(
+            crate::venues::common::VenueBase::new(
+                "arcus",
+                "acc-arcus-no-dbl".to_string(),
+                EventBus::new(16),
+                live.clone(),
+                Arc::new(OrderStore::new()),
+                reconcile.clone(),
+            ),
+            "0x1111111111111111111111111111111111111111".to_string(),
+            Arc::new(ArcusSigner::from_seed(&[0x33; 32]).expect("keypair")),
+        );
+        adapter.sync = Some(sync.clone());
+        adapter
+            .running
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+
+        let t0 = Instant::now();
+        adapter.on_account_frame(
+            &serde_json::json!({
+                "isSnapshot": true,
+                "accountEquity": "10000.0",
+                "freeCollateral": "9000.0",
+                "positions": [{
+                    "marketDisplayName": "BTC-USD",
+                    "side": "LONG",
+                    "size": "0.1",
+                    "averageEntryPrice": "90000.0",
+                    "markPx": "90000.0",
+                    "unrealizedPnl": "0.0"
+                }]
+            }),
+            t0,
+        );
+        adapter.on_fills_frame(
+            &serde_json::json!({
+                "fills": [{
+                    "tradeId": "18001653",
+                    "orderId": "ord-1",
+                    "marketDisplayName": "BTC-USD",
+                    "clientId": "c1",
+                    "side": "BUY",
+                    "size": "0.1",
+                    "price": "90000.0",
+                    "fee": "0.1",
+                    "createdAt": 1700000000000i64
+                }]
+            }),
+            false,
+            t0 + Duration::from_millis(50),
+        );
+
+        let map = live.read().unwrap();
+        let btc = map
+            .get("acc-arcus-no-dbl")
+            .unwrap()
+            .positions
+            .iter()
+            .find(|p| p.symbol == "BTC-USD")
+            .expect("BTC-USD present");
+        assert!(
+            (btc.qty - 0.1).abs() < 1e-12,
+            "expected BTC-USD 0.1 without double-count, got {}",
+            btc.qty
+        );
+        assert!(!reconcile.in_grace("acc-arcus-no-dbl"));
     }
 }

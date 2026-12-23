@@ -324,7 +324,8 @@ impl LighterAdapter {
                 self.on_orders_frame(&v, is_snap);
             }
             "subscribed/account_all_trades" | "update/account_all_trades" => {
-                self.on_trades_frame_at(&v, recv);
+                let is_snap = msg_type.starts_with("subscribed/");
+                self.on_trades_frame_at(&v, recv, is_snap);
             }
             _ => {
                 if v.get("error").is_some() {
@@ -383,14 +384,6 @@ impl LighterAdapter {
             if !self.reconcile.accept_snapshot(&self.account_id, recv) {
                 return;
             }
-            // For incremental updates, seed from `self.live` (which carries fresh
-            // fill-applied positions from `SyncManager::apply_fill`) rather than
-            // stale `self.snapshot.positions` so live fills are never erased.
-            let live_seed = if !is_snapshot {
-                map.get(&self.account_id).map(|e| e.positions.clone())
-            } else {
-                None
-            };
             let (equity, available, pnl, positions) = {
                 let mut snap = self.snapshot.lock().unwrap_or_else(|e| e.into_inner());
                 let mut unknown_map = UNKNOWN_UPNL_BY_ACCOUNT
@@ -429,10 +422,6 @@ impl LighterAdapter {
                     snap.pnl = parsed_pnl;
                     (parsed_pnl, parsed_positions)
                 } else {
-                    // Apply incremental updates to `snap.positions` ONLY (confirmed exchange
-                    // baseline) so trade-estimated deltas in `self.live` are never persisted
-                    // into `self.snapshot.positions`.
-                    let mut live_unknown_upnl = unknown_upnl.clone();
                     let Some(confirmed_pnl) = merge_ws_positions(
                         &mut snap.positions,
                         unknown_upnl,
@@ -443,20 +432,7 @@ impl LighterAdapter {
                         return;
                     };
                     snap.pnl = confirmed_pnl;
-                    let (live_positions, live_pnl) = if let Some(mut seed) = live_seed {
-                        let p = merge_ws_positions(
-                            &mut seed,
-                            &mut live_unknown_upnl,
-                            pos_val,
-                            &|id| self.symbol_for(id),
-                            false,
-                        )
-                        .unwrap_or(confirmed_pnl);
-                        (seed, p)
-                    } else {
-                        (snap.positions.clone(), confirmed_pnl)
-                    };
-                    (live_pnl, live_positions)
+                    (confirmed_pnl, snap.positions.clone())
                 };
                 (snap.equity, snap.available, pnl, live_positions)
             };
@@ -553,10 +529,10 @@ impl LighterAdapter {
 
     #[cfg(test)]
     fn on_trades_frame(&self, v: &Value) {
-        self.on_trades_frame_at(v, Instant::now());
+        self.on_trades_frame_at(v, Instant::now(), false);
     }
 
-    fn on_trades_frame_at(&self, v: &Value, recv: Instant) {
+    fn on_trades_frame_at(&self, v: &Value, recv: Instant, is_snapshot: bool) {
         if !self.running.load(std::sync::atomic::Ordering::Acquire) {
             return;
         }
@@ -586,12 +562,7 @@ impl LighterAdapter {
                         legs.push(("buy", id_str(&t["bid_id"]), t.get("bid_client_id")));
                     }
                     if legs.is_empty() {
-                        let is_ask = t["is_maker_ask"].as_bool().unwrap_or(false);
-                        legs.push((
-                            if is_ask { "sell" } else { "buy" },
-                            id_str(&t["trade_id"]),
-                            None,
-                        ));
+                        continue;
                     }
                     let symbol = t["symbol"]
                         .as_str()
@@ -640,9 +611,9 @@ impl LighterAdapter {
         }
         let latest_live = self.base.apply_ws_trade_fills(
             &fills,
-            self.sync.as_deref(),
+            None,
+            is_snapshot,
             false,
-            true,
             recv,
             |_, _| {},
         );
@@ -1785,8 +1756,186 @@ mod tests {
         adapter.on_positions_frame(&inc, Instant::now(), false);
         let map = live.read().unwrap();
         let pos = &map.get("acc-lighter-inc-merge").unwrap().positions;
-        assert!(pos.iter().any(|p| p.symbol == "ETH" && (p.qty - 1.5).abs() < 1e-9));
+        assert!(
+            !pos.iter().any(|p| p.symbol == "ETH"),
+            "incremental update must publish snap.positions without seeding stale live positions"
+        );
         let btc = pos.iter().find(|p| p.symbol == "BTC").expect("btc merged");
         assert!(btc.cum_funding_usd.is_none());
+    }
+
+    #[test]
+    fn snapshot_followed_by_ws_trade_fill_does_not_double_count_or_enter_grace() {
+        let sync = Arc::new(crate::market::sync::SyncManager::new());
+        let live = sync.live_map();
+        let orders = Arc::new(OrderStore::new());
+        let reconcile = sync.reconcile_state();
+        let sk = "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728";
+        let signer = Arc::new(LighterSigner::new(304, 4, 42, sk.to_string()).expect("signer"));
+        let mut adapter = LighterAdapter::new(
+            crate::venues::common::VenueBase::new(
+                "lighter",
+                "acc-lighter-no-dbl".into(),
+                EventBus::new(16),
+                live.clone(),
+                orders.clone(),
+                reconcile.clone(),
+            ),
+            LighterNetwork::Mainnet,
+            42,
+            4,
+            signer,
+        );
+        adapter.sync = Some(sync.clone());
+        adapter.running.store(true, std::sync::atomic::Ordering::SeqCst);
+
+        let t0 = Instant::now();
+        let snap = serde_json::json!({
+            "type": "subscribed/account_all_positions",
+            "positions": {
+                "1": {
+                    "market_id": 1,
+                    "symbol": "ETH",
+                    "position": "0.826",
+                    "sign": -1,
+                    "avg_entry_price": "2500",
+                    "position_value": "2065",
+                    "unrealized_pnl": "0"
+                }
+            }
+        });
+        adapter.on_positions_frame(&snap, t0, true);
+
+        let t1 = t0 + Duration::from_millis(50);
+        let trade = serde_json::json!({
+            "type": "update/account_all_trades",
+            "trades": {
+                "1": [{
+                    "trade_id": 3001,
+                    "ask_account_id": 42,
+                    "bid_account_id": 99,
+                    "ask_id": 8001,
+                    "bid_id": 8002,
+                    "symbol": "ETH",
+                    "price": "2500.0",
+                    "size": "0.826",
+                    "timestamp": 1700000200
+                }]
+            }
+        });
+        adapter.on_trades_frame_at(&trade, t1, false);
+
+        let map = live.read().unwrap();
+        let eth = map
+            .get("acc-lighter-no-dbl")
+            .unwrap()
+            .positions
+            .iter()
+            .find(|p| p.symbol == "ETH")
+            .expect("ETH position present");
+        assert_eq!(eth.side, "short");
+        assert!(
+            (eth.qty - 0.826).abs() < 1e-12,
+            "expected -0.826 without double count, got {}",
+            eth.qty
+        );
+        assert!(!reconcile.in_grace("acc-lighter-no-dbl"));
+    }
+
+    #[test]
+    fn subscribed_trades_replay_does_not_mutate_positions() {
+        let sync = Arc::new(crate::market::sync::SyncManager::new());
+        let live = sync.live_map();
+        let orders = Arc::new(OrderStore::new());
+        let reconcile = sync.reconcile_state();
+        let sk = "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728";
+        let signer = Arc::new(LighterSigner::new(304, 4, 42, sk.to_string()).expect("signer"));
+        let mut adapter = LighterAdapter::new(
+            crate::venues::common::VenueBase::new(
+                "lighter",
+                "acc-lighter-replay".into(),
+                EventBus::new(16),
+                live.clone(),
+                orders.clone(),
+                reconcile.clone(),
+            ),
+            LighterNetwork::Mainnet,
+            42,
+            4,
+            signer,
+        );
+        adapter.sync = Some(sync.clone());
+        adapter.running.store(true, std::sync::atomic::Ordering::SeqCst);
+
+        let snap = serde_json::json!({
+            "type": "subscribed/account_all_positions",
+            "positions": {}
+        });
+        adapter.on_positions_frame(&snap, Instant::now(), true);
+
+        let replay = serde_json::json!({
+            "type": "subscribed/account_all_trades",
+            "trades": {
+                "1": [{
+                    "trade_id": 4001,
+                    "ask_account_id": 42,
+                    "bid_account_id": 99,
+                    "ask_id": 7001,
+                    "bid_id": 7002,
+                    "symbol": "ETH",
+                    "price": "2500.0",
+                    "size": "1.0",
+                    "timestamp": 1700000300
+                }]
+            }
+        })
+        .to_string();
+        let _ = adapter.on_ws_text(&replay);
+
+        let map = live.read().unwrap();
+        assert!(map.get("acc-lighter-replay").unwrap().positions.is_empty());
+        assert!(!reconcile.in_grace("acc-lighter-replay"));
+    }
+
+    #[test]
+    fn unmatched_account_id_trade_is_dropped() {
+        let orders = Arc::new(OrderStore::new());
+        let sk = "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728";
+        let signer = Arc::new(LighterSigner::new(304, 4, 42, sk.to_string()).expect("signer"));
+        let adapter = LighterAdapter::new(
+            crate::venues::common::VenueBase::new(
+                "lighter",
+                "acc-lighter-unmatched".into(),
+                EventBus::new(16),
+                Arc::new(RwLock::new(HashMap::new())),
+                orders.clone(),
+                Arc::new(ReconcileState::new()),
+            ),
+            LighterNetwork::Mainnet,
+            42,
+            4,
+            signer,
+        );
+        adapter.running.store(true, std::sync::atomic::Ordering::SeqCst);
+
+        let foreign_trade = serde_json::json!({
+            "type": "update/account_all_trades",
+            "trades": {
+                "0": [{
+                    "trade_id": 5001,
+                    "ask_account_id": 11,
+                    "bid_account_id": 22,
+                    "ask_id": 6001,
+                    "bid_id": 6002,
+                    "is_maker_ask": true,
+                    "symbol": "ETH",
+                    "price": "2500.0",
+                    "size": "0.5",
+                    "timestamp": 1700000400
+                }]
+            }
+        });
+        adapter.on_trades_frame(&foreign_trade);
+        assert!(orders.list_fills().is_empty());
     }
 }

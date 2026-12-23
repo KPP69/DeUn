@@ -71,7 +71,7 @@ export default function OrdersSection({
         <DataTable
           headers={["时间", "账户 · 交易所", "标的", "方向", "数量", "价格", "状态", "来源", "操作"]}
           minWidth={940}
-          colWidths={[116, "auto", 112, 56, 92, 100, 96, 104, 72]}
+          colWidths={["12%", "20%", "12%", "6%", "9%", "10%", "11%", "11%", "9%"]}
           rows={openOrders.map((o) => [
             <span key="t" className="num whitespace-nowrap">{fmtTimeSmart(o.createdAt)}</span>,
             <AccountCell

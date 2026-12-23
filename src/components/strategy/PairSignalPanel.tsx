@@ -19,16 +19,16 @@ import {
 } from "./shared/SignalTablePrimitives";
 
 const ARBITER_COLUMNS: readonly SignalColumnSpec[] = [
-  { label: "排名", colClassName: "w-[68px]", className: "py-2 pl-3 pr-2" },
-  { label: "标的", colClassName: "w-[96px]", className: "py-2 px-2" },
-  { label: "策略", colClassName: "w-[86px]", className: "py-2 px-2" },
-  { label: "触发与现状", className: "py-2 pl-2 pr-4" },
-  { label: "预计净赚", colClassName: "w-[82px]", className: "py-2 px-2" },
-  { label: "保证金·持仓", colClassName: "w-[116px]", className: "py-2 px-2" },
-  { label: "刷量效率", colClassName: "w-[80px]", className: "py-2 px-2" },
-  { label: "净赚效率", colClassName: "w-[84px]", className: "py-2 px-2" },
-  { label: "综合分", colClassName: "w-[62px]", className: "py-2 px-2" },
-  { label: "状态", colClassName: "w-[104px]", className: "py-2 pl-2 pr-3" },
+  { label: "排名", colClassName: "w-[7%]", className: "py-2 pl-3 pr-2" },
+  { label: "标的", colClassName: "w-[10%]", className: "py-2 px-2" },
+  { label: "策略", colClassName: "w-[8%]", className: "py-2 px-2" },
+  { label: "触发与现状", colClassName: "w-[22%]", className: "py-2 pl-2 pr-4" },
+  { label: "预计净赚", colClassName: "w-[8%]", className: "py-2 px-2" },
+  { label: "保证金·持仓", colClassName: "w-[12%]", className: "py-2 px-2" },
+  { label: "刷量效率", colClassName: "w-[8%]", className: "py-2 px-2" },
+  { label: "净赚效率", colClassName: "w-[8%]", className: "py-2 px-2" },
+  { label: "仲裁分", title: "跨策略实时仲裁分（0~100）：综合刷量效率与净赚效率，用于 AB 组租约分配", colClassName: "w-[6%]", className: "py-2 px-2" },
+  { label: "状态", colClassName: "w-[11%]", className: "py-2 pl-2 pr-3" },
 ];
 
 const fmtHold = (hours: number, unfeasible: boolean) =>
@@ -46,7 +46,11 @@ const isUnfeasibleCandidate = (c: ArbiterCandidate) => {
 
 function tierBadge(c: ArbiterCandidate): { label: string; tone: "up" | "info" | "warn" | "down" | "neutral" } {
   if (c.tier === "P") return { label: "持仓中", tone: "up" };
-  if (c.tier === "A") return { label: c.statusLabel || (c.actionableNow ? "可开仓" : "达标待触发"), tone: c.actionableNow ? "up" : "info" };
+  if (c.tier === "A") {
+    const rawLabel = c.statusLabel || (c.actionableNow ? "可开仓" : "达标待触发");
+    const label = !c.actionableNow && rawLabel.includes("此刻可开仓") ? "达标待触发" : rawLabel;
+    return { label, tone: c.actionableNow ? "up" : "info" };
+  }
   if (c.tier === "B") return { label: c.statusLabel || "观察中", tone: "neutral" };
   if (c.tier === "D") return { label: c.statusLabel || "未参竞", tone: "neutral" };
   return { label: c.statusLabel || "未达门槛", tone: "warn" };
@@ -118,10 +122,10 @@ export function PairSignalPanel({ bundle, activeTab, focusSymbol, onTabChange, n
   const activeStratCount = arbiter.anchor.activeStrategyCount;
   const ruleSub =
     activeStratCount >= 2
-      ? `${activeStratCount} 个策略各派第 1 名等权定基准`
+      ? `${activeStratCount} 策略各派第 1 名定基准`
       : activeStratCount === 1
-        ? "单策略合格 · 绝对基准 (10x/h · 10 bp/h)"
-        : "当前暂无合格标的，等待触发";
+        ? "绝对基准 10x/h · 10 bp/h"
+        : "暂无合格标的";
 
   const renderExpandedDetail = (c: ArbiterCandidate) => {
     const targetTab: SignalTabKey =
@@ -237,18 +241,18 @@ export function PairSignalPanel({ bundle, activeTab, focusSymbol, onTabChange, n
       {effectiveTab === "arbiter" && (
         <div className="flex-1 min-h-0 flex flex-col gap-3">
           <div className="shrink-0 grid grid-cols-2 gap-3 lg:grid-cols-4">
-            <StatCard title="可开仓竞标" value={`${tierACount} / ${arbiter.rows.length}`} sub={tierACount > 0 ? "仅达标标的参与 #1/#2 排名" : "当前均未达各策略门槛"} />
+            <StatCard title="可开仓竞标" value={`${tierACount} / ${arbiter.rows.length}`} sub={tierACount > 0 ? "达标参与 #1/#2 排名" : "暂无达标标的"} />
             <StatCard
               title="当前榜首 / 持仓"
               value={topCandidate ? `${displaySymbol(topCandidate.symbol)} · ${strategyKindShort(topCandidate.strategyKind)}` : "暂无合格标的"}
               sub={
                 topCandidate
-                  ? `${topCandidate.compositeScore > 0 ? `综合 ${fmtFixed(topCandidate.compositeScore, 1)} 分` : topCandidate.tier === "P" ? "当前独占租约持仓" : "综合 —"} · ${isWarmupCandidate(topCandidate) ? "—" : fmtSignedUsdEv(topCandidate.expectedNetUsd)}`
-                  : "等待策略产生合格信号"
+                  ? `${topCandidate.compositeScore > 0 ? `仲裁 ${fmtFixed(topCandidate.compositeScore, 1)}` : topCandidate.tier === "P" ? "独占持仓" : "等待合格信号"} · ${isWarmupCandidate(topCandidate) ? "—" : fmtSignedUsdEv(topCandidate.expectedNetUsd)}`
+                  : "等待合格信号"
               }
             />
-            <StatCard title="跨策略排序规则" value="60% 刷量 + 40% 收益" sub={ruleSub} />
-            <StatCard title="容器调度状态" value={arbiter.dispatchStatus} sub={pair.masterEnabled ? "总闸开启 · 仅此刻可开标的抢租约" : "总闸关闭 · 已有持仓仅护仓"} />
+            <StatCard title="跨策略排序规则" value="60/40 刷量·收益" sub={ruleSub} />
+            <StatCard title="容器调度状态" value={arbiter.dispatchStatus} sub={pair.masterEnabled ? "总闸开 · 合格抢租约" : "总闸关 · 仅护仓"} />
           </div>
 
           <SignalTableShell

@@ -407,7 +407,7 @@ const POS_EQ_KEYS = [
 const positionsEqual = (a: PositionRow[], b: PositionRow[]): boolean =>
   a.length === b.length && a.every((x, i) => POS_EQ_KEYS.every((k) => x[k] === b[i][k]));
 
-export function useTradingData(segment: "positions" | "open" | "records" | "fills" = "positions") {
+export function useTradingData() {
   const orderUpdateSeq = useLiveStore((s) => s.orderUpdateSeq);
   const accounts = useAccountStore((s) => s.accounts);
   const lastPositionsRef = useRef<PositionRow[]>([]);
@@ -433,23 +433,19 @@ export function useTradingData(segment: "positions" | "open" | "records" | "fill
   const wsTerminalAtRef = useRef<Map<string, number>>(new Map());
   const wsLatestByKeyRef = useRef<Map<string, OrderInfo>>(new Map());
   const wsSeenAtRef = useRef<Map<string, number>>(new Map());
-  const loadFullHistory = segment === "fills" || segment === "records";
 
   const lists = useInvoke(async () => {
     const startedAt = Date.now();
     pollStartedAtRef.current = startedAt;
     const ids = accounts.filter((a) => tradable.has(a.exchangeId)).map((a) => a.id);
-    const dayStart = new Date();
-    dayStart.setHours(0, 0, 0, 0);
-    const todaySinceTs = dayStart.getTime();
     const [{ open, failedAccountIds }, records, fills, strategyRecords] = await Promise.all([
       fetchOpenOrdersSafe(ids),
-      loadFullHistory ? api.listOrderRecords() : api.listOrderRecords({ sinceTs: todaySinceTs, limit: 200 }),
-      loadFullHistory ? api.listOrderFills() : api.listOrderFills({ sinceTs: todaySinceTs }),
-      api.listStrategyRecords(loadFullHistory ? 200 : 50).catch(() => null as StrategyRecord[] | null),
+      api.listOrderRecords({ limit: 200 }),
+      api.listOrderFills({ limit: 200 }),
+      api.listStrategyRecords(200).catch(() => null as StrategyRecord[] | null),
     ]);
     return { open, failedAccountIds, records, fills, strategyRecords, startedAt };
-  }, [accounts, tradableKey, loadFullHistory]);
+  }, [accounts, tradableKey]);
 
   const [openOrders, setOpenOrders] = useState<OrderInfo[]>([]);
   const [records, setRecords] = useState<OrderInfo[]>([]);
@@ -524,8 +520,14 @@ export function useTradingData(segment: "positions" | "open" | "records" | "fill
       fillTimerRef.current = setTimeout(() => {
         fillTimerRef.current = null;
         const gen = ++fillsGenRef.current;
+        const debounceStartedAt = Date.now();
         void Promise.all([
-          api.listOrderFills().then((next) => { if (!unmountedRef.current && gen === fillsGenRef.current) setFills(next); }),
+          api.listOrderRecords({ limit: 200 }).then((next) => {
+            if (!unmountedRef.current && gen === fillsGenRef.current) {
+              setRecords((prev) => mergeRestRecords(prev, next, wsLatestByKeyRef.current, wsSeenAtRef.current, debounceStartedAt));
+            }
+          }),
+          api.listOrderFills({ limit: 200 }).then((next) => { if (!unmountedRef.current && gen === fillsGenRef.current) setFills(next); }),
           api.listStrategyRecords(200).then((next) => { if (!unmountedRef.current && gen === fillsGenRef.current) setStrategyRecords(next); }),
         ]).catch(() => {});
       }, 500);

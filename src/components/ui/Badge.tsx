@@ -30,7 +30,7 @@ export default function Badge({
   const shape = variant === "tag" ? "rounded-ds-xs" : "rounded-full";
   return (
     <span
-      className={`inline-flex items-center gap-1 ${shape} border leading-normal ${
+      className={`inline-flex items-center gap-1 whitespace-nowrap ${shape} border leading-normal ${
         size === "md" ? "min-h-6 py-0.5 px-2 text-xs" : "min-h-5 py-0.5 px-1.5 text-[11px]"
       } ${t.cls} ${className}`}
     >

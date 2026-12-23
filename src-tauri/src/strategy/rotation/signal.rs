@@ -37,6 +37,8 @@ use crate::strategy::rotation::timing::MAX_OPEN_BASIS_BPS;
 /// One evaluated symbol row in `信号数据` (`RotationSignalView.tsx`).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, ts(export, export_to = "../../src/lib/generated/"))]
 pub struct RotationSignalRow {
     pub symbol: String,
     pub leg_a_symbol: String,
@@ -54,6 +56,7 @@ pub struct RotationSignalRow {
     pub gross_apr_pct: f64,
     pub net_apr_pct: f64,
     pub next_apr_pct: Option<f64>,
+    #[cfg_attr(test, ts(type = "number | null"))]
     pub next_funding_time_ms: Option<i64>,
     pub round_trip_fee_bps: f64,
     pub breakeven_hours: Option<f64>,
@@ -81,8 +84,10 @@ pub struct RotationSignalRow {
 
     // Ω & Σ-EV diagnostics (split settlement clocks, survival-EV rhythm, 60/40 sub-scores)
     #[serde(default)]
+    #[cfg_attr(test, ts(type = "number | null"))]
     pub recv_next_funding_ms: Option<i64>,
     #[serde(default)]
+    #[cfg_attr(test, ts(type = "number | null"))]
     pub pay_next_funding_ms: Option<i64>,
     #[serde(default)]
     pub elastic_tp_bps: f64,
@@ -136,12 +141,15 @@ const L2_QTY_MULTIPLIERS: [f64; 8] = [1.0, 0.88, 0.75, 0.60, 0.45, 0.30, 0.15, 0
 /// Complete `信号数据` report returned by `analyze_rotation_signals`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, ts(export, export_to = "../../src/lib/generated/"))]
 pub struct RotationSignalReport {
     pub exchange_a: String,
     pub exchange_b: String,
     pub total_common: usize,
     pub tradable_count: usize,
     pub best_symbol: Option<String>,
+    #[cfg_attr(test, ts(type = "number"))]
     pub generated_at_ms: i64,
     pub rows: Vec<RotationSignalRow>,
     #[serde(default)]

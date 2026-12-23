@@ -95,7 +95,7 @@ export function SignalKpiTile({
   );
 }
 
-export type SignalColumnSpec = { label: string; className?: string; colClassName?: string };
+export type SignalColumnSpec = { label: string; title?: string; className?: string; colClassName?: string };
 
 export function SignalTableShell({
   containerRef,
@@ -134,7 +134,7 @@ export function SignalTableShell({
           <thead className={theadClassName}>
             <tr className={headerRowClassName}>
               {columns.map((c) => (
-                <th key={c.label} className={c.className}>{c.label}</th>
+                <th key={c.label} title={c.title} className={c.className}>{c.label}</th>
               ))}
             </tr>
           </thead>

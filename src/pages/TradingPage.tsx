@@ -19,7 +19,7 @@ type Segment = "positions" | "open" | "records" | "fills";
 
 export default function TradingPage() {
   const [segment, setSegment] = useState<Segment>("positions");
-  const data = useTradingData(segment);
+  const data = useTradingData();
   const [closeTarget, setCloseTarget] = useState<CloseTarget | null>(null);
   const [protectTarget, setProtectTarget] = useState<PositionRow | null>(null);
   const [expandedKey, setExpandedKey] = useState<string | null>(null);
@@ -88,7 +88,7 @@ export default function TradingPage() {
         <StatCard
           title="今日已实现盈亏"
           value={stats.roundCount > 0 ? fmtUsd(stats.realized, true) : fmtUsd(0)}
-          sub={`今日 ${stats.roundCount} 轮 · 未实现 ${fmtUsd(stats.unrealized, true)}${stats.hasRotation ? `（含费率 ${fmtUsd(stats.rotationFunding, true)}）` : ""}`}
+          sub={`${stats.roundCount} 轮 · 未实现 ${fmtUsd(stats.unrealized, true)}${stats.hasRotation ? ` (费率 ${fmtUsd(stats.rotationFunding, true)})` : ""}`}
           tone={stats.roundCount > 0 && Math.abs(stats.realized) >= 0.005 ? (stats.realized > 0 ? "profit" : "loss") : "default"}
           compact
         />

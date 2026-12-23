@@ -440,6 +440,7 @@ proptest! {
                 corridor_lower_px: Some(137.5),
                 corridor_upper_px: Some(146.5),
             }),
+            spread_live: None,
         };
         let vv = serde_json::to_value(&view).unwrap();
         assert_no_snake_case_keys(&vv)?;
@@ -484,6 +485,7 @@ proptest! {
             midline: 1.5,
             upper: 10.0,
             lower: 9.5,
+            min_trip_bps: 14.5,
             trigger_per_day: vec![TriggerTier {
                 bandwidth: 6.0,
                 per_day: 24.0,

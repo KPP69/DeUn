@@ -24,7 +24,7 @@ import { useShellActions } from "../store/useShellActions";
 import { toast } from "../store/useToastStore";
 import { useVenueStore } from "../store/useVenueStore";
 
-const COL_WIDTHS: (number | string)[] = [120, "auto", 124, 184, 184, 76];
+const COL_WIDTHS: (number | string)[] = ["13%", "25%", "13%", "20%", "20%", "9%"];
 
 function sortPriceOf(m: MarketInfo, books: Record<string, OrderBook>): number {
   if (m.markPx != null && m.markPx > 0) return m.markPx;

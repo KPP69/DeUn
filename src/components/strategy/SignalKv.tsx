@@ -24,10 +24,12 @@ export function KvRow({
   label,
   value,
   tone = "default",
+  title,
 }: {
   label: string;
   value: ReactNode;
   tone?: "default" | "muted" | "accent" | "up" | "down" | "warn" | "info";
+  title?: string;
 }) {
   const valueCls =
     tone === "accent"
@@ -46,7 +48,7 @@ export function KvRow({
   return (
     <div className="flex items-baseline justify-between gap-2 text-xs">
       <span className="text-ds-text-3 shrink-0">{label}</span>
-      <span className={`num truncate ${valueCls}`} title={typeof value === "string" ? value : undefined}>{value}</span>
+      <span className={`num truncate ${valueCls}`} title={title ?? (typeof value === "string" ? value : undefined)}>{value}</span>
     </div>
   );
 }

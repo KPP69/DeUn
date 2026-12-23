@@ -1,7 +1,7 @@
 import React, { useEffect, useMemo, useState } from "react";
 import { Badge, Button, ConfirmDialog, Icon, SplitPair, SymbolLabel } from "../ui";
 import { displaySymbol, splitSymbol } from "../../lib/symbol";
-import { fmtPrice, fmtQty } from "../../lib/format";
+import { fmtNum1, fmtPrice, fmtQty } from "../../lib/format";
 import type { OrderInfo, StrategyView } from "../../lib/types";
 import { useLiveStore } from "../../store/useLiveStore";
 import {
@@ -93,10 +93,10 @@ function computeSpreadMetrics(rows: PositionRow[], targetBps: number | null, str
   const isLongA = strat != null && longLeg.accountId === strat.legA.accountId && longLeg.adapterId === strat.legA.exchangeId;
   const effectiveTargetBps = targetBps != null && Number.isFinite(targetBps) ? (isLongA ? -targetBps : targetBps) : null;
   let revertPct: number | null = null;
-  if (effectiveTargetBps != null) {
-    const span = Math.abs(entryBps - effectiveTargetBps);
+  if (effectiveTargetBps != null && entryBps > effectiveTargetBps) {
+    const span = entryBps - effectiveTargetBps;
     if (span > 0.1) {
-      const moved = entryBps >= effectiveTargetBps ? entryBps - markBps : markBps - entryBps;
+      const moved = entryBps - markBps;
       revertPct = Math.max(0, Math.min(100, (moved / span) * 100));
     }
   }
@@ -394,9 +394,12 @@ function RotationGroupCard({
 }) {
   const live = strat.rotationLive ?? null;
   const pricePnl = rows.reduce((s, r) => s + r.unrealizedPnl, 0);
-  const accruedFunding = Number.isFinite(live?.accruedFundingUsd) ? (live?.accruedFundingUsd ?? 0) : 0;
+  const rawFunding = live?.accruedFundingUsd;
+  const hasFunding = rawFunding != null && Number.isFinite(rawFunding);
+  const accruedFunding = hasFunding ? rawFunding : 0;
   const priceFmt = fmtSignedUsd(pricePnl, false);
   const fundFmt = fmtSignedUsd(accruedFunding, false);
+  const fundCls = !hasFunding || rawFunding === 0 ? "text-ds-text-2" : rawFunding > 0 ? "text-ds-up" : "text-ds-down";
   const { isHedged } = summarizeGroupMetrics(rows);
   const holdText = fmtHoldDuration(live?.openedAtMs, nowMs);
   const settleText = fmtNextSettlement(live?.nextFundingTimeMs, nowMs);
@@ -432,10 +435,10 @@ function RotationGroupCard({
           <div className="flex items-center gap-2 text-xs whitespace-nowrap">
             {netApr != null ? (
               <span className={`font-semibold ${aprNeg ? "text-ds-down" : "text-ds-up"}`}>
-                年化 {netApr > 0 ? "+" : ""}{netApr.toFixed(1)}%
+                净年化 {netApr > 0 ? "+" : ""}{netApr.toFixed(1)}%
               </span>
             ) : (
-              <span className="text-ds-text-3">年化 —</span>
+              <span className="text-ds-text-3">净年化 —</span>
             )}
             {settleText && <span className="text-ds-text-3">· {settleText}</span>}
           </div>
@@ -459,7 +462,7 @@ function RotationGroupCard({
       pnlMain={fmtSignedUsd(pricePnl + accruedFunding, true)}
       pnlSub={
         <div className="text-[11px] text-ds-text-3 mt-0.5 whitespace-nowrap">
-          价差 <span className={priceFmt.cls}>{priceFmt.text}</span> · 费率 <span className={fundFmt.cls}>{fundFmt.text}</span>
+          价差 <span className={priceFmt.cls}>{priceFmt.text}</span> · 费率 <span className={fundCls}>{fundFmt.text}</span>
         </div>
       }
       closingStrategyId={closingStrategyId}
@@ -527,11 +530,11 @@ function SpreadGroupCard({
 }) {
   const netPnl = rows.reduce((s, r) => s + r.unrealizedPnl, 0);
   const { avgNotional } = summarizeGroupMetrics(rows);
-  const targetBps = typeof strat.params?.midlineBps === "number" ? strat.params.midlineBps : null;
+  const targetBps = strat.spreadLive?.midlineBps ?? null;
   const spread = computeSpreadMetrics(rows, targetBps, strat);
   const rawRoi = avgNotional > 0 ? (netPnl / avgNotional) * 100 : null;
   const roiPct = rawRoi != null && Number.isFinite(rawRoi) ? (Math.abs(rawRoi) < 0.005 ? 0 : rawRoi) : null;
-  const signed = (v: number) => `${v >= 0 ? "+" : ""}${v.toFixed(1)}`;
+  const signed = (v: number) => (Math.abs(v) < 0.05 ? fmtNum1(0, false) : fmtNum1(v, true));
 
   return (
     <StrategyGroupCard

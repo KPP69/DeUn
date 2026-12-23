@@ -1062,6 +1062,7 @@ pub(crate) async fn execute(
                     filled_qty: matched,
                     px_a,
                     px_b,
+                    avail_reflects_fill: reconcile_post_net.is_some(),
                 },
             )
             .await;

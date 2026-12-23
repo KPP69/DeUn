@@ -24,8 +24,8 @@
 4. **2h vs 24h 防中枢漂移闸门（`evaluate_midline_drift`）**：
    - 取最近 `DRIFT_WINDOW_MS = 2h` 内有效分钟的 `premium_close`；不足 `DRIFT_MIN_MINUTES = 15` 分钟时不判漂移；
    - 否则计算 `mid_2h = round1(median)`、`drift = |mid_2h - midline_24h|`、`limit = min(upper_bps, lower_bps).max(6.0)`（`DRIFT_FLOOR_BPS = 6.0`）；当 `drift > limit` 时置 `drifting = true`；
-   - `qualified = upper_ok && lower_ok && !drifting`，实盘 `rolling_profile_with_thresholds` 与 24h 分析面板 `analyze_auto_pool` 共用同一函数（由 `prop_analyze_and_resolve_auto_ranking_identical` 守门）；分析面板透传 `drifting` / `driftBps` 优先展示漂移标签，并按 50% 平仓口径展示 `单趟保底净赚 ≥ min(upper + 0.5*lower, lower + 0.5*upper) bps（50%平仓）`。
-5. **全池 50/50 综合排序（`rank_pool_scores`）**：对池内全部就绪标的独立计算池内百分位（并列取平均秩），`50%` 权重给全通道宽度 `(upper_bps + lower_bps).max(0)` + `50%` 权重给双向对称日频 `min(sell_min_per_day, buy_min_per_day)`，从高到低匹配首个 `qualified == true` 标的。
+   - `qualified = upper_ok && lower_ok && !drifting`，实盘 `rolling_profile_with_thresholds` 与 24h 分析面板 `analyze_auto_pool` 共用同一函数（由 `prop_analyze_and_resolve_auto_ranking_identical` 守门）；分析面板透传 `drifting` / `driftBps` 优先展示漂移标签，并通过 `conservative_single_trip_bps(upper, lower)`（不做 `.max(0.0)` 截断）输出 `minTripBps`，按 50% 平仓口径展示 `单趟保底净赚 = min(upper + 0.5*lower, lower + 0.5*upper) bps（50%平仓）`。
+5. **全池 50/50 综合排序（`rank_pool_scores`，池内分）**：对池内全部就绪标的独立计算池内百分位（并列取平均秩），`50%` 权重给未截断的全通道宽度 `rt_room_bps = upper_bps + lower_bps`（移除 `.max(0)` 截断以保留负值标的的相对排序）+ `50%` 权重给双向对称日频 `min(sell_min_per_day, buy_min_per_day)`，从高到低匹配首个 `qualified == true` 标的。
 
 ## 三、信号评估与深度核算（`src-tauri/src/strategy/spread/signal.rs`）
 
@@ -110,6 +110,8 @@
 ## 七、三平面架构与 AB 腿多策略互斥（`src-tauri/src/strategy/arbiter.rs`）
 
 - **Plane 1 — 24×7 只读数据平面（`src-tauri/src/strategy/runtime/data_plane.rs::PairDataPlane`）**：独立协调冷启动 `spawn_blocking` 环形缓存预热、1 秒采样节流与只读标的池解析；无论是否被兄弟策略阻塞，盘口订阅与预热持续运行，**严禁发单、改杠杆或修改租约**（已彻底移除后台 `prewarm_leverage`）。
-- **Plane 2 — 信号与仲裁平面（`HoldingSnapshot`）**：仲裁器通过 `HoldingSnapshot` 读取 Tier `"P"` 真实持仓规模/名义/保证金/浮盈，与新鲜开仓 L2 估算严格解耦；`spread/` 与 `rotation/` 严禁交叉导入（由门禁守门）。
+- **Plane 2 — 信号与仲裁平面（`HoldingSnapshot`、`spreadLive` 与口径区分）**：仲裁器通过 `HoldingSnapshot` 读取 Tier `"P"` 真实持仓规模/名义/保证金/浮盈（轮换 `expected_net_usd` 按持仓名义重算），与新鲜开仓 L2 估算严格解耦；`spread` 与 `rotation` 各自维护平行的实时快照 `spreadLive`（`SpreadLiveSummary`，含标定中枢/上下轨/`closeOnly`）与 `rotationLive`（`RotationLiveSummary`），严禁合并；`spread/` 与 `rotation/` 严禁交叉导入（由门禁守门）。
+  - **仲裁分 vs 池内分**：`池内分` 为单策略池内 50/50 百分位排序分（`rank_pool_scores`）；`仲裁分` 为跨策略等权几何均值锚点（`best_per_strategy` 按 `strategy_id` 而非 `strategy_kind` 独立聚合）下的 60/40 饱和评分，均值回归单趟净空间统一复用 `conservative_single_trip_bps(upper, lower)`（允许负值，不截断）。
+  - **触轨状态区分（`live_band_touch`）**：`analyze_pair_signals` 实时读取双腿新鲜盘口（≤ `STALE_MS`）并按 `premiums` + `reciprocal_midline_bps` + 费率 + 标定轨道判定是否触轨。Tier `"A"` 仅在 `live_band_touch == Some(true)` 时置 `actionableNow = true` 并标注 **`触轨可开`**；否则 `actionableNow = false`，池内首选标注 **`池内首选·待触轨`**，其余达标标的标注 **`达标待触发`**。
 - **Plane 3 — 独占租约平面（`PairLeaseManager` & `LeasePhase`）**：租约状态机细分为 `Pending` → `Holding` → `Closing` / `Rescuing` → `Settling`；平仓确认空仓后进入 **`POST_CLOSE_SETTLE_DEBOUNCE_MS = 3_000`（3s）** `Settling` 冷却期，期间拒绝兄弟策略与自身重新申请租约，满 3s 后才恢复 `Vacant`。
 - **入口硬门禁与停用护仓**：`src-tauri/src/strategy/spread/mod.rs`、`src-tauri/src/strategy/spread/auto_pool.rs` 与 `src-tauri/src/strategy/rotation/exec.rs` 在执行孤儿复核或开平仓前均通过 `pair_leases.check_access` 校验；遇 `BlockedBySibling` 时仅允许只读盘口/溢价采样，严禁发单、改杠杆或撤同组兄弟策略保护单。`rotation` 在 `Idle` 阻塞期清空 `wait_started_ms` 防误触发 `TimeoutExecute`。`src-tauri/src/strategy/runtime/mod.rs` 在冷启动回填持仓租约，并在主循环每 5s 确认双腿健康空仓后核销已停用策略租约；`close_strategy_positions_with_context` 严禁平仓或撤单同组兄弟策略持有的租约仓位。

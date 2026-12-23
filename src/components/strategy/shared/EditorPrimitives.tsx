@@ -195,11 +195,11 @@ export function LegPairCard({
           <div className="text-ds-text-3" title="Taker 手续费自动取自账户设置">
             手续费
           </div>
-          <div className="num mt-0.5 truncate text-ds-text-2">{takerFeePct}%</div>
+          <div className="num mt-0.5 truncate text-ds-text-2" title={`${takerFeePct}%`}>{takerFeePct}%</div>
         </div>
         <div className="text-left min-w-0">
           <div className="text-ds-text-3">最大杠杆</div>
-          <div className="num mt-0.5 truncate text-ds-text-1">
+          <div className="num mt-0.5 truncate text-ds-text-1" title={maxLeverage != null ? `${maxLeverage}x` : undefined}>
             {maxLeverage != null ? `${maxLeverage}x` : "—"}
           </div>
         </div>
@@ -560,7 +560,7 @@ export function StrategyEditorShell({
         )}
       </div>
 
-      <div ref={formBodyRef} className="flex-1 min-h-0 overflow-y-auto p-4 space-y-3">
+      <div ref={formBodyRef} className="flex-1 min-h-0 overflow-y-auto [scrollbar-gutter:stable] p-4 space-y-3">
         {isPairScoped ? (
           <PairLegSummaryStrip
             exAName={exAName}

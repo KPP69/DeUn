@@ -125,7 +125,7 @@ export default function StrategyRecordsSection({
       <DataTable
         headers={["完成时间", "策略", "标的 · 双所", "持仓时长", "成交额", "手续费", "净收益", "结束方式"]}
         minWidth={920}
-        colWidths={[116, 88, "auto", 84, 104, 88, 120, 124]}
+        colWidths={["13%", "9%", "20%", "9%", "11%", "9%", "14%", "15%"]}
         rows={records.map((r) => {
           const pnlCls =
             !Number.isFinite(r.netPnlUsd) || Math.abs(r.netPnlUsd) < 0.005

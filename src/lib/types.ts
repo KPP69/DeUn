@@ -357,6 +357,14 @@ export type RotationLiveSummary = {
   corridorUpperPx?: number | null;
 };
 
+export type SpreadLiveSummary = {
+  phase: string;
+  midlineBps: number | null;
+  upperBps: number | null;
+  lowerBps: number | null;
+  closeOnly: boolean;
+};
+
 export type StrategyView = StrategyInstance & {
   lastEvalMs: number | null;
   lastError: string | null;
@@ -364,6 +372,7 @@ export type StrategyView = StrategyInstance & {
   statusNote?: string | null;
   ordersPlaced: number;
   rotationLive?: RotationLiveSummary | null;
+  spreadLive?: SpreadLiveSummary | null;
 };
 
 export type SaveStrategyInput = {
@@ -402,6 +411,7 @@ export type AutoPoolEntry = {
   driftBps?: number;
   qualified: boolean;
   isTopHit: boolean;
+  minTripBps?: number | null;
   tiers: TriggerTier[];
 };
 
@@ -425,6 +435,7 @@ export type PremiumAnalysis = {
   midline: number;
   upper: number;
   lower: number;
+  minTripBps?: number;
   triggerPerDay: TriggerTier[];
   warnings: string[];
 };

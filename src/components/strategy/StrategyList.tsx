@@ -19,7 +19,7 @@ const PENDING_ACTION_META = {
   deleteSub: { title: "确认删除子策略", confirmText: "确认删除", danger: true },
 } as const;
 
-const PAIR_GRID = "grid grid-cols-[48px_148px_184px_minmax(0,1fr)_112px_204px] items-center gap-x-4 px-4";
+const PAIR_GRID = "grid grid-cols-[48px_minmax(120px,1.1fr)_minmax(170px,1.6fr)_minmax(220px,2.2fr)_minmax(108px,1fr)_204px] items-center gap-x-3 px-4";
 
 function legLine(tag: "A 腿" | "B 腿", leg: LegRef, names: Record<string, string>, accountMap: Map<string, AccountView>, dim: boolean) {
   const acc = accountMap.get(leg.accountId);
@@ -283,7 +283,7 @@ export default function StrategyList({
         return (
           <div key={pair.id} className="rounded-ds-md border border-ds-line bg-ds-panel shadow-ds-card overflow-hidden">
             <div className="overflow-x-auto">
-              <div className="min-w-[992px]">
+              <div className="min-w-[962px]">
                 <div className={`${PAIR_GRID} py-3 border-b border-ds-line bg-ds-bg-2/40`}>
                   <div>
                     <Switch

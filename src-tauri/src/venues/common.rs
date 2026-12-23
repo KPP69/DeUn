@@ -602,6 +602,25 @@ mod tests {
             orders.note_applied_cum_fill("acc-1", "o2", 0.50).abs() < 1e-12,
             "both anonymous equal-size same-ms fills must be counted (total 0.50)"
         );
+
+        // Re-delivering the same anonymous fills in reversed order or shifted indices
+        // must produce 0.0 extra delta.
+        let mut applied_count = 0usize;
+        let shifted_reversed = vec![
+            mk("t-other", "o-other", "buy", 50_000.0, 0.1, 2001),
+            mk("0", "o2", "buy", 50_000.0, 0.25, 2000),
+            mk("", "o2", "buy", 50_000.0, 0.25, 2000),
+        ];
+        base.apply_ws_trade_fills(&shifted_reversed, None, false, false, recv, |f, _| {
+            if f.order_id == "o2" {
+                applied_count += 1;
+            }
+        });
+        assert_eq!(applied_count, 0, "reversed/shifted anon fills must not re-apply");
+        assert!(
+            orders.note_applied_cum_fill("acc-1", "o2", 0.50).abs() < 1e-12,
+            "re-delivering anonymous fills in reversed/shifted order must produce 0.0 extra delta"
+        );
     }
 
     #[test]
@@ -1399,9 +1418,11 @@ impl VenueBase {
     where
         F: FnMut(&crate::core::types::TradeInfo, Instant),
     {
+        let ws_healthy = self.ws_healthy();
+        let mut anon_occ: std::collections::HashMap<String, u32> = std::collections::HashMap::new();
         let mut any_applied = false;
         let mut latest_live = None;
-        for (idx, f) in fills.iter().enumerate() {
+        for f in fills.iter() {
             if !f.quantity.is_finite()
                 || f.quantity <= 0.0
                 || !f.price.is_finite()
@@ -1410,17 +1431,28 @@ impl VenueBase {
             {
                 continue;
             }
-            let trade_key = if !f.trade_id.is_empty() && f.trade_id != "0" {
-                f.trade_id.clone()
-            } else {
-                format!("anon:{}:{}:{}:{idx}", f.timestamp, f.quantity.to_bits(), f.price.to_bits())
-            };
             let (order_key, alias_key) = if !f.order_id.is_empty() {
                 let alias = (!f.client_order_id.is_empty() && f.client_order_id != f.order_id)
                     .then_some(f.client_order_id.as_str());
                 (f.order_id.as_str(), alias)
             } else {
                 (f.client_order_id.as_str(), None)
+            };
+            let trade_key = if !f.trade_id.is_empty() && f.trade_id != "0" {
+                f.trade_id.clone()
+            } else {
+                let base = format!(
+                    "anon:{}:{}:{}:{}:{}:{}",
+                    order_key,
+                    f.symbol,
+                    f.side.to_ascii_lowercase(),
+                    f.timestamp,
+                    f.quantity.to_bits(),
+                    f.price.to_bits()
+                );
+                let occ = anon_occ.entry(base.clone()).or_insert(0);
+                *occ += 1;
+                format!("{base}#{occ}")
             };
             let delta = self.orders.note_applied_trade_fill_with_alias(
                 &self.account_id,
@@ -1431,17 +1463,19 @@ impl VenueBase {
             );
             if !is_snapshot && delta > 1e-12 && self.orders.fill_fresh(&self.account_id, recv) {
                 any_applied = true;
-                if let Some(sync) = sync {
-                    if let Some(live) =
-                        sync.apply_fill(&self.account_id, &f.symbol, &f.side, delta, f.price)
-                    {
-                        on_applied(f, recv);
-                        latest_live = Some(live);
+                on_applied(f, recv);
+                if !ws_healthy {
+                    if let Some(sync) = sync {
+                        if let Some(live) =
+                            sync.apply_fill(&self.account_id, &f.symbol, &f.side, delta, f.price)
+                        {
+                            latest_live = Some(live);
+                        }
                     }
                 }
             }
         }
-        if note_reconcile && !is_snapshot && any_applied {
+        if note_reconcile && !is_snapshot && any_applied && !ws_healthy {
             self.reconcile.note_fill_at(&self.account_id, recv);
         }
         latest_live

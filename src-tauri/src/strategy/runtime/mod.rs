@@ -1186,6 +1186,32 @@ pub(crate) struct IsolatedTopUpCtx<'a> {
     pub(crate) filled_qty: f64,
     pub(crate) px_a: f64,
     pub(crate) px_b: f64,
+    pub(crate) avail_reflects_fill: bool,
+}
+
+fn isolated_leg_remaining_pairs_and_consumed(
+    max_pos_usd: f64,
+    new_abs_qty: f64,
+    filled_qty: f64,
+    px: f64,
+    lev: f64,
+    fallback_slice_usd: f64,
+    avail_reflects_fill: bool,
+) -> (f64, f64) {
+    let used_frac = if max_pos_usd > 0.0 && px > 0.0 {
+        (new_abs_qty * px / max_pos_usd).min(1.0)
+    } else {
+        1.0
+    };
+    let remaining_pairs = (1.0 - used_frac).max(0.0);
+    let consumed_this_fill_usd = if avail_reflects_fill {
+        0.0
+    } else if filled_qty > 0.0 && px > 0.0 {
+        filled_qty * px / lev.max(1.0)
+    } else {
+        fallback_slice_usd
+    };
+    (remaining_pairs, consumed_this_fill_usd)
 }
 
 pub(crate) async fn top_up_isolated_legs_after_open(
@@ -1200,14 +1226,9 @@ pub(crate) async fn top_up_isolated_legs_after_open(
         filled_qty,
         px_a,
         px_b,
+        avail_reflects_fill,
     } = *ctx;
     let max_pos_usd = inst.params.spread_max_pos_usd();
-    let used_frac = if max_pos_usd > 0.0 && px_a > 0.0 {
-        (new_abs_qty * px_a / max_pos_usd).min(1.0)
-    } else {
-        1.0
-    };
-    let remaining_pairs = (1.0 - used_frac).max(0.0);
     let auto_lev = if inst.mode == "auto" {
         auto_leverage_for_pair(deps, inst)
     } else {
@@ -1240,11 +1261,15 @@ pub(crate) async fn top_up_isolated_legs_after_open(
             continue;
         };
         let avail_usd = (raw_avail_usd - deps.margin_res.reserved_for(&margin_key)).max(0.0);
-        let consumed_this_fill_usd = if filled_qty > 0.0 && px > 0.0 {
-            filled_qty * px / lev.max(1.0)
-        } else {
-            inst.params.margin_per_leg_usd * inst.params.effective_order_slice_frac()
-        };
+        let (remaining_pairs, consumed_this_fill_usd) = isolated_leg_remaining_pairs_and_consumed(
+            max_pos_usd,
+            new_abs_qty,
+            filled_qty,
+            px,
+            lev,
+            inst.params.margin_per_leg_usd * inst.params.effective_order_slice_frac(),
+            avail_reflects_fill,
+        );
         let top_up = isolated_margin_top_up_usd(
             avail_usd,
             remaining_pairs,
@@ -2667,6 +2692,53 @@ mod cache_tests {
         let step1_saved = 1_000.0 * 0.5;
         let step2_fallback = manual_close_leg_notional(1, 1_000.0, true);
         assert!((step1_saved + step2_fallback - 1_000.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn isolated_leg_top_up_calc_uses_per_leg_px_and_skips_double_deduct_when_avail_reflects_fill() {
+        let max_pos_usd = 10_000.0;
+        let new_abs_qty = 0.05;
+        let filled_qty = 0.05;
+        let px_a = 80_000.0; // notional 4,000 => used 0.4, remaining 0.6
+        let px_b = 120_000.0; // notional 6,000 => used 0.6, remaining 0.4
+        let lev = 10.0;
+        let margin_per_leg = 1_000.0;
+        let slice_frac = 0.5;
+
+        let (rem_a_reflected, cons_a_reflected) = isolated_leg_remaining_pairs_and_consumed(
+            max_pos_usd,
+            new_abs_qty,
+            filled_qty,
+            px_a,
+            lev,
+            (margin_per_leg) * (slice_frac),
+            true,
+        );
+        let (rem_b_reflected, cons_b_reflected) = isolated_leg_remaining_pairs_and_consumed(
+            max_pos_usd,
+            new_abs_qty,
+            filled_qty,
+            px_b,
+            lev,
+            (margin_per_leg) * (slice_frac),
+            true,
+        );
+        assert!((rem_a_reflected - 0.6).abs() < 1e-12);
+        assert!((rem_b_reflected - 0.4).abs() < 1e-12);
+        assert_eq!(cons_a_reflected, 0.0);
+        assert_eq!(cons_b_reflected, 0.0);
+
+        let (rem_b_stale, cons_b_stale) = isolated_leg_remaining_pairs_and_consumed(
+            max_pos_usd,
+            new_abs_qty,
+            filled_qty,
+            px_b,
+            lev,
+            (margin_per_leg) * (slice_frac),
+            false,
+        );
+        assert!((rem_b_stale - 0.4).abs() < 1e-12);
+        assert!((cons_b_stale - 600.0).abs() < 1e-12);
     }
 }
 
