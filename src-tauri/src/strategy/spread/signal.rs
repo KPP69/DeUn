@@ -106,11 +106,17 @@ pub fn premiums(a: &BookSnapshot, b: &BookSnapshot) -> (Option<f64>, Option<f64>
     (sell_a, buy_a)
 }
 
+/// Venues that only expose BBO quotes with a placeholder top-level quantity (`1.0`).
+pub(crate) fn is_bbo_only_venue(exchange_id: &str) -> bool {
+    crate::venues::is_bbo_only_book(exchange_id)
+}
+
 /// Walk both books level by level, accumulating `min(remaining)` while
 /// the post-fee prices still clear the required band. Returns
 /// `(total_qty, Some((worst_px_a, worst_px_b)))` where `worst_px_*` are
 /// the marginal prices of the deepest consumed level pair (used to price
 /// multi-level IOC orders so deeper levels remain reachable).
+#[cfg(test)]
 fn walk_depth(
     a: &BookSnapshot,
     b: &BookSnapshot,
@@ -119,11 +125,76 @@ fn walk_depth(
     theta: f64,
     sell_a: bool,
 ) -> (f64, Option<(f64, f64)>) {
+    walk_depth_with_bbo(a, b, fee_a, fee_b, theta, sell_a, (false, false))
+}
+
+/// Walk both books level by level; if exactly one leg is BBO-only (`arch`),
+/// match against its top-of-book price without truncating quantity at the
+/// placeholder size `1.0`.
+fn walk_depth_with_bbo(
+    a: &BookSnapshot,
+    b: &BookSnapshot,
+    fee_a: f64,
+    fee_b: f64,
+    theta: f64,
+    sell_a: bool,
+    bbo_only: (bool, bool),
+) -> (f64, Option<(f64, f64)>) {
+    let (bbo_only_a, bbo_only_b) = bbo_only;
     let (levels_a, levels_b) = if sell_a {
         (&a.bids, &b.asks)
     } else {
         (&a.asks, &b.bids)
     };
+    let clears_band = |px_a: f64, px_b: f64| -> bool {
+        if !(px_a > 0.0 && px_b > 0.0 && px_a.is_finite() && px_b.is_finite()) {
+            return false;
+        }
+        let (net_a, gross_b) = if sell_a {
+            (px_a * (1.0 - fee_a), px_b * (1.0 + fee_b) * (1.0 + theta))
+        } else {
+            (px_b * (1.0 - fee_b), px_a * (1.0 + fee_a) * (1.0 + theta))
+        };
+        net_a.is_finite() && gross_b.is_finite() && net_a >= gross_b
+    };
+
+    if bbo_only_a && !bbo_only_b {
+        let Some(&(px_a, _)) = levels_a.first() else {
+            return (0.0, None);
+        };
+        if !(px_a > 0.0 && px_a.is_finite()) {
+            return (0.0, None);
+        }
+        let mut accum = 0.0f64;
+        let mut worst: Option<(f64, f64)> = None;
+        for &(px_b, sz_b) in levels_b {
+            if !sz_b.is_finite() || sz_b <= 0.0 || !clears_band(px_a, px_b) {
+                break;
+            }
+            accum += sz_b;
+            worst = Some((px_a, px_b));
+        }
+        return (accum, worst);
+    }
+    if !bbo_only_a && bbo_only_b {
+        let Some(&(px_b, _)) = levels_b.first() else {
+            return (0.0, None);
+        };
+        if !(px_b > 0.0 && px_b.is_finite()) {
+            return (0.0, None);
+        }
+        let mut accum = 0.0f64;
+        let mut worst: Option<(f64, f64)> = None;
+        for &(px_a, sz_a) in levels_a {
+            if !sz_a.is_finite() || sz_a <= 0.0 || !clears_band(px_a, px_b) {
+                break;
+            }
+            accum += sz_a;
+            worst = Some((px_a, px_b));
+        }
+        return (accum, worst);
+    }
+
     let mut i = 0usize;
     let mut j = 0usize;
     let mut rem_a = 0.0f64;
@@ -151,15 +222,7 @@ fn walk_depth(
             break;
         }
         let (px_a, px_b) = (levels_a[i - 1].0, levels_b[j - 1].0);
-        if !(px_a > 0.0 && px_b > 0.0 && px_a.is_finite() && px_b.is_finite()) {
-            break;
-        }
-        let (net_a, gross_b) = if sell_a {
-            (px_a * (1.0 - fee_a), px_b * (1.0 + fee_b) * (1.0 + theta))
-        } else {
-            (px_b * (1.0 - fee_b), px_a * (1.0 + fee_a) * (1.0 + theta))
-        };
-        if !(net_a.is_finite() && gross_b.is_finite()) || net_a < gross_b {
+        if !clears_band(px_a, px_b) {
             break;
         }
         let take = rem_a.min(rem_b);
@@ -284,7 +347,20 @@ pub fn evaluate(
     net_qty: f64,
     now_ms: i64,
 ) -> Option<Vec<PlaceIntent>> {
-    evaluate_detailed(leg_a, leg_b, p, st, net_qty, now_ms).map(|d| d.intents)
+    evaluate_detailed_with_bbo(leg_a, leg_b, p, st, net_qty, now_ms, (false, false)).map(|d| d.intents)
+}
+
+pub fn evaluate_with_bbo(
+    leg_a: LegMarket<'_>,
+    leg_b: LegMarket<'_>,
+    p: &SpreadParams,
+    st: &mut SpreadState,
+    net_qty: f64,
+    now_ms: i64,
+    bbo_only: (bool, bool),
+) -> Option<Vec<PlaceIntent>> {
+    evaluate_detailed_with_bbo(leg_a, leg_b, p, st, net_qty, now_ms, bbo_only)
+        .map(|d| d.intents)
 }
 
 /// Pure-`Decimal` minimum retained remainder quantity aligned up to `lcm` so
@@ -310,6 +386,18 @@ pub fn evaluate_detailed(
     st: &mut SpreadState,
     net_qty: f64,
     now_ms: i64,
+) -> Option<EvaluateDetail> {
+    evaluate_detailed_with_bbo(leg_a, leg_b, p, st, net_qty, now_ms, (false, false))
+}
+
+pub fn evaluate_detailed_with_bbo(
+    leg_a: LegMarket<'_>,
+    leg_b: LegMarket<'_>,
+    p: &SpreadParams,
+    st: &mut SpreadState,
+    net_qty: f64,
+    now_ms: i64,
+    bbo_only: (bool, bool),
 ) -> Option<EvaluateDetail> {
     let LegMarket { book: a, spec: spec_a } = leg_a;
     let LegMarket { book: b, spec: spec_b } = leg_b;
@@ -430,7 +518,15 @@ pub fn evaluate_detailed(
     };
     let fee_a = p.effective_fee_a() / 10_000.0;
     let fee_b = p.effective_fee_b() / 10_000.0;
-    let (accum, worst) = walk_depth(a, b, fee_a, fee_b, required_band, dir == Dir::SellA);
+    let (accum, worst) = walk_depth_with_bbo(
+        a,
+        b,
+        fee_a,
+        fee_b,
+        required_band,
+        dir == Dir::SellA,
+        bbo_only,
+    );
     let (worst_px_a, worst_px_b) = worst?;
     if accum <= 0.0 {
         return None;
@@ -1517,5 +1613,26 @@ mod tests {
         assert!(evaluate_detailed(LegMarket { book: &a, spec: &sp }, LegMarket { book: &b, spec: &sp }, &p, &mut st, 0.0, 1000).is_none());
         p.take_fraction = f64::INFINITY;
         assert!(evaluate_detailed(LegMarket { book: &a, spec: &sp }, LegMarket { book: &b, spec: &sp }, &p, &mut st, 0.0, 1000).is_none());
+    }
+
+    #[test]
+    fn walk_depth_arch_bbo_only_does_not_truncate_at_placeholder_one() {
+        // Low-priced coin on arch (placeholder qty=1.0) vs real L2 counterparty with 5000 qty.
+        let arch_a = book(&[(0.0510, 1.0)], &[(0.0511, 1.0)], 1000);
+        let hedge_b = book(&[(0.0499, 5_000.0)], &[(0.0500, 3_000.0), (0.0502, 2_000.0)], 1000);
+
+        let (qty_std, _) = walk_depth_with_bbo(&arch_a, &hedge_b, 0.0, 0.0, 0.0, true, (false, false));
+        assert!((qty_std - 1.0).abs() < 1e-12, "standard L2 path truncates at 1.0, got {qty_std}");
+
+        let (qty_bbo_a, worst_a) = walk_depth_with_bbo(&arch_a, &hedge_b, 0.0, 0.0, 0.0, true, (true, false));
+        assert!((qty_bbo_a - 5_000.0).abs() < 1e-9, "arch leg A must not truncate at 1.0, got {qty_bbo_a}");
+        assert_eq!(worst_a, Some((0.0510, 0.0502)));
+
+        // Symmetric: arch on leg B (buy-A: sell B into arch bid placeholder 1.0).
+        let hedge_a = book(&[(0.0490, 5_000.0)], &[(0.0500, 2_000.0), (0.0501, 2_500.0)], 1000);
+        let arch_b = book(&[(0.0510, 1.0)], &[(0.0512, 1.0)], 1000);
+        let (qty_bbo_b, worst_b) = walk_depth_with_bbo(&hedge_a, &arch_b, 0.0, 0.0, 0.0, false, (false, true));
+        assert!((qty_bbo_b - 4_500.0).abs() < 1e-9, "arch leg B must not truncate at 1.0, got {qty_bbo_b}");
+        assert_eq!(worst_b, Some((0.0501, 0.0510)));
     }
 }

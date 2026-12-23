@@ -58,8 +58,16 @@ function tierBadge(c: ArbiterCandidate): { label: string; tone: "up" | "info" | 
 
 const rowKey = (c: ArbiterCandidate) => `${c.strategyId}:${c.symbol}`;
 
-const evTone = (v: number, warmup: boolean): "up" | "down" | "muted" =>
-  warmup || !Number.isFinite(v) ? "muted" : v < -1e-6 ? "down" : v >= 0.005 ? "up" : "muted";
+const isMissingDepthOrBook = (c: ArbiterCandidate) => {
+  const s = `${c.statusLabel ?? ""} ${c.blockReason ?? ""}`;
+  return s.includes("缺盘口") || s.includes("盘口缺失") || s.includes("盘口过期") || s.includes("深度不足") || s.includes("深度缺");
+};
+
+const shouldHideEv = (c: ArbiterCandidate) =>
+  isWarmupCandidate(c) || isMissingDepthOrBook(c) || isUnfeasibleCandidate(c);
+
+const evTone = (v: number, hide: boolean): "up" | "down" | "muted" =>
+  hide || !Number.isFinite(v) ? "muted" : v < -1e-6 ? "down" : v > 1e-6 ? "up" : "muted";
 
 const EV_TEXT_CLS = { up: "text-ds-up", down: "text-ds-down", muted: "text-ds-text-3" } as const;
 
@@ -132,6 +140,7 @@ export function PairSignalPanel({ bundle, activeTab, focusSymbol, onTabChange, n
       c.nativeTab === "spread" && hasSpread ? "spread" : c.nativeTab === "rotation" && hasRotation ? "rotation" : "arbiter";
     const unfeasible = isUnfeasibleCandidate(c);
     const warmup = isWarmupCandidate(c);
+    const hideEv = shouldHideEv(c);
     const verdict = buildVerdict(c, activeStratCount);
     const halfMargin = fmtFixed(c.requiredMarginUsd / 2, 0);
     const fullMargin = fmtFixed(c.requiredMarginUsd, 0);
@@ -161,7 +170,7 @@ export function PairSignalPanel({ bundle, activeTab, focusSymbol, onTabChange, n
               }
             />
             <KvRow label="预计持仓" value={fmtHoldVerbose(c.expectedHoldHours, unfeasible)} tone={unfeasible ? "warn" : "default"} />
-            <KvRow label="预计单次净赚" value={warmup ? "—" : fmtSignedUsdEv(c.expectedNetUsd)} tone={evTone(c.expectedNetUsd, warmup)} />
+            <KvRow label="预计单次净赚" value={hideEv ? "—" : fmtSignedUsdEv(c.expectedNetUsd)} tone={evTone(c.expectedNetUsd, hideEv)} />
           </KvCard>
 
           <KvCard title="策略核心依据" sub={strategyKindShort(c.strategyKind)}>
@@ -185,6 +194,7 @@ export function PairSignalPanel({ bundle, activeTab, focusSymbol, onTabChange, n
     const tb = tierBadge(c);
     const unfeasible = isUnfeasibleCandidate(c);
     const warmup = isWarmupCandidate(c);
+    const hideEv = shouldHideEv(c);
     const noEff = unfeasible || warmup || !Number.isFinite(c.expectedHoldHours) || c.expectedHoldHours <= 0;
     const effCls = `py-2.5 px-2 num text-xs whitespace-nowrap overflow-hidden ${noEff ? "text-ds-text-3" : "text-ds-text-1"}`;
     const sym = displaySymbol(c.symbol);
@@ -208,8 +218,8 @@ export function PairSignalPanel({ bundle, activeTab, focusSymbol, onTabChange, n
             <Badge variant="tag" tone={c.strategyKind === "spread" ? "info" : "neutral"}>{strategyKindShort(c.strategyKind)}</Badge>
           </td>
           <td className="py-2.5 pl-2 pr-4 text-xs text-ds-text-2 truncate max-w-0 overflow-hidden" title={c.triggerSummary}>{c.triggerSummary}</td>
-          <td className={`py-2.5 px-2 num text-xs font-semibold whitespace-nowrap overflow-hidden ${EV_TEXT_CLS[evTone(c.expectedNetUsd, warmup)]}`}>
-            {warmup ? "—" : fmtSignedUsdEv(c.expectedNetUsd)}
+          <td className={`py-2.5 px-2 num text-xs font-semibold whitespace-nowrap overflow-hidden ${EV_TEXT_CLS[evTone(c.expectedNetUsd, hideEv)]}`}>
+            {hideEv ? "—" : fmtSignedUsdEv(c.expectedNetUsd)}
           </td>
           <td className="py-2.5 px-2 num text-xs text-ds-text-2 whitespace-nowrap overflow-hidden">
             {fmtMarginHold(c.requiredMarginUsd, c.expectedHoldHours, unfeasible)}
@@ -247,7 +257,7 @@ export function PairSignalPanel({ bundle, activeTab, focusSymbol, onTabChange, n
               value={topCandidate ? `${displaySymbol(topCandidate.symbol)} · ${strategyKindShort(topCandidate.strategyKind)}` : "暂无合格标的"}
               sub={
                 topCandidate
-                  ? `${topCandidate.compositeScore > 0 ? `仲裁 ${fmtFixed(topCandidate.compositeScore, 1)}` : topCandidate.tier === "P" ? "独占持仓" : "等待合格信号"} · ${isWarmupCandidate(topCandidate) ? "—" : fmtSignedUsdEv(topCandidate.expectedNetUsd)}`
+                  ? `${topCandidate.compositeScore > 0 ? `仲裁 ${fmtFixed(topCandidate.compositeScore, 1)}` : topCandidate.tier === "P" ? "独占持仓" : "等待合格信号"} · ${shouldHideEv(topCandidate) ? "—" : fmtSignedUsdEv(topCandidate.expectedNetUsd)}`
                   : "等待合格信号"
               }
             />

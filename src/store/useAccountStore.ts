@@ -27,6 +27,8 @@ type AccountState = {
   /** Last list-load failure (F3): the page shows it as its error
    * state with a retry. Null on every successful load. */
   listError: string | null;
+  /** Per-account in-flight connect/disconnect state shared across pages. */
+  busyById: Record<string, "connect" | "disconnect">;
   fetchAll: () => Promise<void>;
   create: (
     label: string,
@@ -70,15 +72,46 @@ const connectTried = new Set<string>();
  * disconnect() or remove() cannot resurrect the account in useLiveStore. */
 const connectGenById = new Map<string, number>();
 
+/** Per-account in-flight promises for same-action single-flight deduplication. */
+const inFlightConnect = new Map<string, Promise<boolean>>();
+const inFlightDisconnect = new Map<string, Promise<boolean>>();
+
 function bumpConnectGen(id: string): number {
   const next = (connectGenById.get(id) ?? 0) + 1;
   connectGenById.set(id, next);
   return next;
 }
 
+/** Returns true only for permanent missing-credential errors where autoConnect
+ * should not retry until credentials are updated or the user manually connects. */
+export function isPermanentCredentialError(errMsg: string): boolean {
+  const s = errMsg.toLowerCase();
+  return (
+    s.includes("未配置凭证") ||
+    s.includes("凭证缺失") ||
+    s.includes("missing credential") ||
+    s.includes("credential not found") ||
+    s.includes("no credential") ||
+    s.includes("vault")
+  );
+}
+
 export const useAccountStore = create<AccountState>((set, get) => {
   /** Monotonic generation counter to drop stale in-flight fetchAll() responses. */
   let fetchGen = 0;
+
+  const setBusy = (id: string, kind: "connect" | "disconnect" | null) => {
+    set((s) => {
+      if (kind === null) {
+        if (!(id in s.busyById)) return s;
+        const next = { ...s.busyById };
+        delete next[id];
+        return { busyById: next };
+      }
+      if (s.busyById[id] === kind) return s;
+      return { busyById: { ...s.busyById, [id]: kind } };
+    });
+  };
 
   /** Hydrate live snapshots while honoring an optional `fetchAll` generation guard. */
   const runHydrateLive = async (expectedGen?: number) => {
@@ -98,12 +131,15 @@ export const useAccountStore = create<AccountState>((set, get) => {
   const autoConnect = () => {
     const live = useLiveStore.getState().live;
     for (const a of get().accounts) {
-      if (!a.credentialConfigured) continue;
+      if (!a.credentialConfigured) {
+        connectTried.add(a.id);
+        continue;
+      }
       if (live[a.id]) {
         connectTried.add(a.id);
         continue;
       }
-      if (connectTried.has(a.id)) continue;
+      if (connectTried.has(a.id) || inFlightConnect.has(a.id) || get().busyById[a.id]) continue;
       connectTried.add(a.id);
       void get().connect(a.id, true);
     }
@@ -114,6 +150,7 @@ export const useAccountStore = create<AccountState>((set, get) => {
     loading: false,
     error: null,
     listError: null,
+    busyById: {},
     fetchAll: async () => {
       const gen = ++fetchGen;
       set({ loading: true });
@@ -160,6 +197,8 @@ export const useAccountStore = create<AccountState>((set, get) => {
           Object.values(credentials).some((v) => String(v ?? "").trim() !== "");
         if (hasCredentialValues) {
           bumpConnectGen(id);
+          inFlightConnect.delete(id);
+          setBusy(id, null);
           useLiveStore.getState().removeLive(id);
         }
         await get().fetchAll();
@@ -171,11 +210,16 @@ export const useAccountStore = create<AccountState>((set, get) => {
     },
     remove: async (id) => {
       bumpConnectGen(id);
+      inFlightConnect.delete(id);
+      setBusy(id, null);
       try {
         await api.deleteAccount(id);
         ++fetchGen;
         connectGenById.delete(id);
         connectTried.delete(id);
+        inFlightConnect.delete(id);
+        inFlightDisconnect.delete(id);
+        setBusy(id, null);
         useLiveStore.getState().removeLive(id);
         set((s) => ({ accounts: s.accounts.filter((a) => a.id !== id) }));
         await get().fetchAll();
@@ -188,37 +232,69 @@ export const useAccountStore = create<AccountState>((set, get) => {
         return false;
       }
     },
-    connect: async (id, silent = false) => {
+    connect: (id, silent = false) => {
+      const existing = inFlightConnect.get(id);
+      if (existing) return existing;
       const gen = bumpConnectGen(id);
-      try {
-        const a = await api.connectAccount(id);
-        if (
-          connectGenById.get(id) !== gen ||
-          !get().accounts.some((acc) => acc.id === id)
-        ) {
+      setBusy(id, "connect");
+      const task = (async () => {
+        try {
+          const a = await api.connectAccount(id);
+          if (
+            connectGenById.get(id) !== gen ||
+            !get().accounts.some((acc) => acc.id === id)
+          ) {
+            return false;
+          }
+          connectTried.add(id);
+          useLiveStore.getState().setLive(a, true);
+          return true;
+        } catch (e) {
+          const msg = errText(e);
+          // Only keep permanent missing-credential errors in connectTried;
+          // transient network/timeout failures are removed so autoConnect can retry.
+          if (silent && connectGenById.get(id) === gen && !isPermanentCredentialError(msg)) {
+            connectTried.delete(id);
+          }
+          // Backend logs the failure too; the manual button toasts it
+          // (auto-connect passes silent so a bad credential does not
+          // pop a toast on every list load).
+          if (!silent) toast.error(msg);
           return false;
+        } finally {
+          if (connectGenById.get(id) === gen) {
+            inFlightConnect.delete(id);
+            setBusy(id, null);
+          }
         }
-        useLiveStore.getState().setLive(a, true);
-        return true;
-      } catch (e) {
-        // Backend logs the failure too; the manual button toasts it
-        // (auto-connect passes silent so a bad credential does not
-        // pop a toast on every list load).
-        if (!silent) toast.error(errText(e));
-        return false;
-      }
+      })();
+      inFlightConnect.set(id, task);
+      return task;
     },
-    disconnect: async (id) => {
+    disconnect: (id) => {
+      const existing = inFlightDisconnect.get(id);
+      if (existing) return existing;
       connectTried.add(id);
-      bumpConnectGen(id);
-      try {
-        await api.disconnectAccount(id);
-      } catch (e) {
-        toast.error(errText(e));
-        return false;
-      }
-      useLiveStore.getState().removeLive(id);
-      return true;
+      const gen = bumpConnectGen(id);
+      inFlightConnect.delete(id);
+      setBusy(id, "disconnect");
+      const task = (async () => {
+        try {
+          await api.disconnectAccount(id);
+        } catch (e) {
+          toast.error(errText(e));
+          return false;
+        } finally {
+          inFlightDisconnect.delete(id);
+          if (connectGenById.get(id) === gen) {
+            setBusy(id, null);
+          }
+        }
+        useLiveStore.getState().removeLive(id);
+        return true;
+      })();
+      inFlightDisconnect.set(id, task);
+      return task;
     },
     hydrateLive: async () => {
       await runHydrateLive();

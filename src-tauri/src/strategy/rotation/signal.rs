@@ -223,6 +223,102 @@ fn book_is_fresh(
     }
 }
 
+/// Venues that only expose BBO quotes with a placeholder top-level quantity (`1.0`).
+fn is_bbo_only_venue(exchange_id: &str) -> bool {
+    crate::venues::is_bbo_only_book(exchange_id)
+}
+
+/// Leg-aware VWAP: for BBO-only venues (`arch`), use top-of-book price directly
+/// instead of rejecting orders with `qty > 1.0`.
+fn vwap_for_leg(levels: &[(f64, f64)], qty: f64, bbo_only: bool) -> Option<f64> {
+    if bbo_only {
+        if !qty.is_finite() || qty <= 0.0 {
+            return None;
+        }
+        levels
+            .first()
+            .map(|&(px, _)| px)
+            .filter(|px| px.is_finite() && *px > 0.0)
+    } else {
+        strict_vwap_for_qty(levels, qty)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct LegBookInput<'a> {
+    asks: &'a [(f64, f64)],
+    bids: &'a [(f64, f64)],
+    is_maker: bool,
+    bbo_only: bool,
+}
+
+/// Role-aware round-trip depth cost that treats BBO-only legs via their
+/// top-of-book spread while keeping strict L2 VWAP checking on real-depth legs.
+fn role_aware_depth_cost_bps_with_bbo(
+    long: LegBookInput<'_>,
+    short: LegBookInput<'_>,
+    qty: f64,
+) -> Option<(f64, f64)> {
+    let (long_asks, long_bids, long_is_maker, long_bbo_only) =
+        (long.asks, long.bids, long.is_maker, long.bbo_only);
+    let (short_asks, short_bids, short_is_maker, short_bbo_only) =
+        (short.asks, short.bids, short.is_maker, short.bbo_only);
+    if !long_bbo_only && !short_bbo_only {
+        return role_aware_depth_cost_bps(
+            long_asks,
+            long_bids,
+            short_asks,
+            short_bids,
+            qty,
+            long_is_maker,
+            short_is_maker,
+        );
+    }
+    let long_buy = vwap_for_leg(long_asks, qty, long_bbo_only)?;
+    let long_sell = vwap_for_leg(long_bids, qty, long_bbo_only)?;
+    let short_buy = vwap_for_leg(short_asks, qty, short_bbo_only)?;
+    let short_sell = vwap_for_leg(short_bids, qty, short_bbo_only)?;
+    let mid4 = 0.25 * (long_buy + long_sell + short_buy + short_sell);
+    if !mid4.is_finite() || mid4 <= 0.0 {
+        return None;
+    }
+    let long_taker_bps = ((long_buy - long_sell).max(0.0) / mid4) * 10_000.0;
+    let short_taker_bps = ((short_buy - short_sell).max(0.0) / mid4) * 10_000.0;
+    let stress_4x = long_taker_bps + short_taker_bps;
+    if !stress_4x.is_finite() {
+        return None;
+    }
+
+    let top_spread_bps = |asks: &[(f64, f64)], bids: &[(f64, f64)]| -> f64 {
+        match (asks.first(), bids.first()) {
+            (Some(&(a, _)), Some(&(b, _))) if a > b && b > 0.0 => {
+                ((a - b) / (0.5 * (a + b))) * 10_000.0
+            }
+            _ => 0.0,
+        }
+    };
+    let maker_leg_cost = |taker_bps: f64, top_sp: f64| -> f64 {
+        let p_fb = 0.25_f64;
+        let adv_reserve = (0.25 * top_sp).clamp(0.30, 1.50);
+        (p_fb * taker_bps + (1.0 - p_fb) * adv_reserve).min(taker_bps)
+    };
+
+    let long_top = top_spread_bps(long_asks, long_bids);
+    let short_top = top_spread_bps(short_asks, short_bids);
+
+    let effective = match (long_is_maker, short_is_maker) {
+        (false, false) => stress_4x,
+        (true, false) => maker_leg_cost(long_taker_bps, long_top) + short_taker_bps,
+        (false, true) => long_taker_bps + maker_leg_cost(short_taker_bps, short_top),
+        (true, true) => {
+            let c1 = maker_leg_cost(long_taker_bps, long_top) + short_taker_bps;
+            let c2 = long_taker_bps + maker_leg_cost(short_taker_bps, short_top);
+            0.5 * (c1 + c2)
+        }
+    };
+    effective.is_finite().then_some((effective, stress_4x))
+}
+
 fn align_qty_for_pair(raw_qty: f64, step_a: Option<f64>, step_b: Option<f64>) -> f64 {
     if !raw_qty.is_finite() || raw_qty <= 0.0 {
         return 0.0;
@@ -461,6 +557,16 @@ fn evaluate_rotation_symbol_inner(
     };
     let dir_mark_basis = raw_mark_basis.map(|b| if long_a { b } else { -b });
 
+    let (a_is_bbo_only, b_is_bbo_only) = (
+        is_bbo_only_venue(exchange_a),
+        is_bbo_only_venue(exchange_b),
+    );
+    let (long_is_bbo_only, short_is_bbo_only) = if long_a {
+        (a_is_bbo_only, b_is_bbo_only)
+    } else {
+        (b_is_bbo_only, a_is_bbo_only)
+    };
+
     let mut exec_basis = None;
     let mut selected: Option<QtyCandidateEval> = None;
     let mut insufficient_depth = false;
@@ -516,15 +622,21 @@ fn evaluate_rotation_symbol_inner(
                     }
                 }
 
-                let Some((eff_depth, stress_4x)) = role_aware_depth_cost_bps(
-                    l_asks,
-                    l_bids,
-                    s_asks,
-                    s_bids,
-                    q_cand,
-                    long_is_maker,
-                    short_is_maker,
-                ) else {
+                let long_leg = LegBookInput {
+                    asks: l_asks,
+                    bids: l_bids,
+                    is_maker: long_is_maker,
+                    bbo_only: long_is_bbo_only,
+                };
+                let short_leg = LegBookInput {
+                    asks: s_asks,
+                    bids: s_bids,
+                    is_maker: short_is_maker,
+                    bbo_only: short_is_bbo_only,
+                };
+                let Some((eff_depth, stress_4x)) =
+                    role_aware_depth_cost_bps_with_bbo(long_leg, short_leg, q_cand)
+                else {
                     continue;
                 };
 
@@ -551,16 +663,8 @@ fn evaluate_rotation_symbol_inner(
                     continue;
                 }
                 let (eff_depth, stress_4x) = if adj_qty + 1e-12 < q_cand {
-                    role_aware_depth_cost_bps(
-                        l_asks,
-                        l_bids,
-                        s_asks,
-                        s_bids,
-                        adj_qty,
-                        long_is_maker,
-                        short_is_maker,
-                    )
-                    .unwrap_or((eff_depth, stress_4x))
+                    role_aware_depth_cost_bps_with_bbo(long_leg, short_leg, adj_qty)
+                        .unwrap_or((eff_depth, stress_4x))
                 } else {
                     (eff_depth, stress_4x)
                 };
@@ -681,15 +785,15 @@ fn evaluate_rotation_symbol_inner(
             scratch.asks_a.extend(ba.asks.iter().map(|l| (l.0, l.1)));
             scratch.bids_a.clear();
             scratch.bids_a.extend(ba.bids.iter().map(|l| (l.0, l.1)));
-            insufficient_depth = strict_vwap_for_qty(&scratch.asks_a, q_max).is_none()
-                || strict_vwap_for_qty(&scratch.bids_a, q_max).is_none();
+            insufficient_depth = vwap_for_leg(&scratch.asks_a, q_max, a_is_bbo_only).is_none()
+                || vwap_for_leg(&scratch.bids_a, q_max, a_is_bbo_only).is_none();
         } else if let Some(bb) = book_b.as_deref() {
             scratch.asks_b.clear();
             scratch.asks_b.extend(bb.asks.iter().map(|l| (l.0, l.1)));
             scratch.bids_b.clear();
             scratch.bids_b.extend(bb.bids.iter().map(|l| (l.0, l.1)));
-            insufficient_depth = strict_vwap_for_qty(&scratch.asks_b, q_max).is_none()
-                || strict_vwap_for_qty(&scratch.bids_b, q_max).is_none();
+            insufficient_depth = vwap_for_leg(&scratch.asks_b, q_max, b_is_bbo_only).is_none()
+                || vwap_for_leg(&scratch.bids_b, q_max, b_is_bbo_only).is_none();
         }
     }
 
@@ -716,15 +820,25 @@ fn evaluate_rotation_symbol_inner(
             sel.ev,
         )
     } else {
-        let fallback_ev = evaluate_survival_ev(&SurvivalEvInput {
-            s_1h_bps: s_1h_conservative,
-            c_eff_bps: rt_fee_bps,
-            lambda_f,
-            sigma_basis_bps: cur_basis.map(|b| (-b).max(0.0)).unwrap_or(2.0).clamp(1.0, 150.0),
-            kappa_b: 1.0,
-            close_corridor_pct: prelim_corr.close_trigger_fraction * 100.0,
-            sigma_mark_1h_pct: 0.60,
-        });
+        let sig_m = 0.60_f64;
+        let d_close = prelim_corr.close_trigger_fraction * 100.0;
+        let ratio = if d_close.is_finite() && d_close > 0.0 {
+            d_close / sig_m
+        } else {
+            0.5 / sig_m
+        };
+        let h_diff_hours = (0.75 * ratio * ratio).clamp(
+            MIN_SURVIVAL_HOLD_HOURS,
+            crate::strategy::funding::MAX_SURVIVAL_HOLD_HOURS,
+        );
+        let fallback_ev = SurvivalEvEval {
+            h_diff_hours,
+            breakeven_hours: None,
+            optimal_hold_hours: h_diff_hours.clamp(MIN_SURVIVAL_HOLD_HOURS, 1.0),
+            expected_net_bps: 0.0,
+            net_apr_pct: 0.0,
+            feasible: false,
+        };
         let corr_bps = prelim_corr.corridor_pct * 100.0;
         (
             prelim_corr,
@@ -809,7 +923,7 @@ fn evaluate_rotation_symbol_inner(
             0.5 * corr.corridor_pct * 100.0
         ));
     }
-    if has_fresh_book && (!ev.feasible || ev.expected_net_bps < 0.0) {
+    if has_fresh_book && depth_cost.is_some() && (!ev.feasible || ev.expected_net_bps < 0.0) {
         if let Some(t_be) = ev.breakeven_hours.filter(|&t| t > ev.h_diff_hours) {
             block_reasons.push(format!(
                 "回本 {:.1}h > 生存期 {:.1}h (EV {:.1} bps)",
@@ -822,7 +936,7 @@ fn evaluate_rotation_symbol_inner(
             ));
         }
     }
-    if ev.net_apr_pct < params.min_apr_pct {
+    if depth_cost.is_some() && ev.net_apr_pct < params.min_apr_pct {
         block_reasons.push(format!(
             "净年化 {:.1}% < 门槛 {:.1}%",
             ev.net_apr_pct, params.min_apr_pct
@@ -835,6 +949,11 @@ fn evaluate_rotation_symbol_inner(
     }
 
     let tradable = block_reasons.is_empty();
+    let expected_net_usd = if depth_cost.is_some() && ev.expected_net_bps.is_finite() {
+        (ev.expected_net_bps / 10_000.0) * target_notional_usd.max(0.0)
+    } else {
+        0.0
+    };
     let c_pos = c_eff_bps.max(0.0);
     let elastic_tp_bps = c_eff_bps + (0.80 + 0.14 * c_pos);
     let auto_hold_max = (ev.optimal_hold_hours * 60.0).clamp(12.0, 1440.0);
@@ -857,8 +976,7 @@ fn evaluate_rotation_symbol_inner(
 
     let vol = match (inst_a.volume_24h_usd, inst_b.volume_24h_usd) {
         (Some(va), Some(vb)) => Some(va.min(vb)),
-        (Some(v), None) | (None, Some(v)) => Some(v),
-        (None, None) => None,
+        _ => None,
     };
 
     Some(RotationSignalRow {
@@ -905,7 +1023,7 @@ fn evaluate_rotation_symbol_inner(
         volume_score: 0.0,
         funding_score: 0.0,
         auto_depth_cap_bps: solvency_depth_cap_bps,
-        expected_net_usd: (ev.expected_net_bps / 10_000.0) * target_notional_usd.max(0.0),
+        expected_net_usd,
         effective_cost_bps: c_eff_bps,
         stress_cost_bps: c_stress_bps,
         optimal_qty_ratio,
@@ -1866,6 +1984,97 @@ mod tests {
         assert!(
             matches!(dec, crate::strategy::rotation::timing::TimingDecision::Execute { .. }),
             "favorable ShortALongB raw basis must execute immediately, got {dec:?}"
+        );
+    }
+
+    #[test]
+    fn missing_depth_never_emits_infinity_sentinel_or_fake_negative_ev() {
+        let bus = EventBus::new(16);
+        let catalog = MarketCatalog::new(bus.clone());
+        let now = 1_700_000_000_000i64;
+
+        catalog.store(
+            "hyperliquid",
+            vec![sample_market("hyperliquid", "BTC", "BTC", 100.0, 0.0010)],
+        );
+        catalog.store(
+            "arcus",
+            vec![sample_market("arcus", "BTC-USD", "BTC", 100.0, 0.0)],
+        );
+        // Tiny book depth (0.001) insufficient for any target qty candidate.
+        publish_book(&bus, "hyperliquid", "BTC", 100.0, 1.0, 0.001, now - 100);
+        publish_book(&bus, "arcus", "BTC-USD", 100.0, 1.0, 0.001, now - 100);
+
+        let params = RotationParams::default();
+        let report = analyze_rotation_signals(&RotationSignalCtx {
+            catalog: &catalog,
+            bus: &bus,
+            streams: None,
+            exchange_a: "hyperliquid",
+            exchange_b: "arcus",
+            params: &params,
+            fees_a: Some((0.0, 0.0)),
+            fees_b: Some((0.0, 0.0)),
+            now_ms: now,
+            pin_symbol: None,
+        });
+        let row = report.rows.iter().find(|r| r.symbol == "BTC").expect("BTC");
+        assert!(!row.tradable);
+        assert!(row.depth_cost_bps.is_none());
+        assert_eq!(row.expected_net_bps, 0.0);
+        assert_eq!(row.net_apr_pct, 0.0);
+        assert_eq!(row.expected_net_usd, 0.0);
+        assert!(row.breakeven_hours.is_none());
+        assert!(
+            row.block_reasons
+                .iter()
+                .all(|r| !r.contains("净年化") && !r.contains("预期净值")),
+            "missing depth must not emit fake EV/APR block reasons: {:?}",
+            row.block_reasons
+        );
+    }
+
+    #[test]
+    fn arch_bbo_only_low_price_coin_not_rejected_for_qty_gt_one() {
+        let bus = EventBus::new(16);
+        let catalog = MarketCatalog::new(bus.clone());
+        let now = 1_700_000_000_000i64;
+
+        // Low-priced coin ($0.05): target qty >> 1.0, arch only has placeholder qty 1.0.
+        catalog.store(
+            "arch",
+            vec![sample_market("arch", "DOGE-USD", "DOGE", 0.05, 0.0)],
+        );
+        catalog.store(
+            "hyperliquid",
+            vec![sample_market("hyperliquid", "DOGE", "DOGE", 0.05, 0.0020)],
+        );
+        publish_book(&bus, "arch", "DOGE-USD", 0.05, 2.0, 1.0, now - 100);
+        publish_book(&bus, "hyperliquid", "DOGE", 0.05, 2.0, 1_000_000.0, now - 100);
+
+        let params = RotationParams::default();
+        let report = analyze_rotation_signals(&RotationSignalCtx {
+            catalog: &catalog,
+            bus: &bus,
+            streams: None,
+            exchange_a: "arch",
+            exchange_b: "hyperliquid",
+            params: &params,
+            fees_a: Some((0.0, 0.0)),
+            fees_b: Some((0.0, 0.0)),
+            now_ms: now,
+            pin_symbol: None,
+        });
+        let row = report.rows.iter().find(|r| r.symbol == "DOGE").expect("DOGE");
+        assert!(row.target_qty > 1.0, "expected low-price coin qty > 1.0, got {}", row.target_qty);
+        assert!(
+            row.depth_cost_bps.is_some(),
+            "arch BBO-only leg must compute BBO spread cost instead of failing on qty 1.0"
+        );
+        assert!(
+            row.block_reasons.iter().all(|r| !r.contains("深度不足")),
+            "arch BBO-only leg must not report insufficient depth: {:?}",
+            row.block_reasons
         );
     }
 }

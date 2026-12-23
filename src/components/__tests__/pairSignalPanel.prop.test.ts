@@ -126,5 +126,24 @@ describe("fmtSignedUsdEv micro-loss clarity & RotationSignalView verdict (P1-9)"
     expect(verdict).toContain("预计亏损 $12.34");
     expect(verdict).not.toContain("预计亏 -$");
     expect(verdict).toContain("回本 30h > 生存期 10h");
+
+    expect(
+      shortBlockLabel({
+        ...unfeasRow,
+        blockReasons: ["基差过大 30 bps"],
+      }),
+    ).toBe("基差大");
+    expect(
+      shortBlockLabel({
+        ...unfeasRow,
+        blockReasons: ["低于最小下单量"],
+      }),
+    ).toBe("仓位小");
+    expect(
+      shortBlockLabel({
+        ...unfeasRow,
+        blockReasons: ["深度不足"],
+      }),
+    ).toBe("深度缺");
   });
 });

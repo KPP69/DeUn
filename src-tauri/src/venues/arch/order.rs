@@ -306,7 +306,9 @@ impl ExchangeAdapter for ArchAdapter {
 
     async fn disconnect(&self) -> VenueResult<()> {
         self.running.store(false, Ordering::SeqCst);
+        crate::venues::common::rest_poll_clear(&format!("{}:{}", self.id, self.account_id));
         self.stop.notify_waiters();
+        self.wake.notify_waiters();
         Ok(())
     }
 
@@ -402,7 +404,7 @@ impl ExchangeAdapter for ArchAdapter {
         };
         let (tag, borsh) = encode_order_v1(&payload);
         let digest = digest_tagged(&info.exchange_bytes, tag, &borsh);
-        let sig = self.signer.sign_digest(&digest);
+        let sig = self.signer.try_sign_digest(&digest).map_err(VenueError::rejected)?;
 
         let body = build_order_request_body(
             &self.account_hex,
@@ -464,7 +466,7 @@ impl ExchangeAdapter for ArchAdapter {
         let _guard = self.write_lock.lock().await;
         let (tag, borsh) = encode_cancel_v1(&self.account_bytes, oid_u64);
         let digest = digest_tagged(&info.exchange_bytes, tag, &borsh);
-        let sig = self.signer.sign_digest(&digest);
+        let sig = self.signer.try_sign_digest(&digest).map_err(VenueError::rejected)?;
 
         let body = build_cancel_request_body(
             &self.account_hex,
@@ -533,7 +535,7 @@ impl ExchangeAdapter for ArchAdapter {
         let (tag, borsh) =
             encode_leverage_v1(&self.account_bytes, spec.market_id, leverage_x100, nonce);
         let digest = digest_tagged(&info.exchange_bytes, tag, &borsh);
-        let sig = self.signer.sign_digest(&digest);
+        let sig = self.signer.try_sign_digest(&digest).map_err(VenueError::rejected)?;
         let body = serde_json::json!({
             "account": self.account_hex,
             "signer": self.signer.public_key_hex(),
@@ -564,7 +566,7 @@ impl ExchangeAdapter for ArchAdapter {
         let nonce = self.next_mgmt_nonce();
         let (tag, borsh) = encode_margin_v1(&self.account_bytes, spec.market_id, delta, nonce);
         let digest = digest_tagged(&info.exchange_bytes, tag, &borsh);
-        let sig = self.signer.sign_digest(&digest);
+        let sig = self.signer.try_sign_digest(&digest).map_err(VenueError::rejected)?;
         let body = serde_json::json!({
             "account": self.account_hex,
             "signer": self.signer.public_key_hex(),

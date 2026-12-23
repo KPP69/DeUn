@@ -62,10 +62,18 @@ impl ArchSigner {
 
     /// Sign a 32-byte tagged digest with fresh OS randomness (`aux_rand`).
     /// Returns 128 lowercase hex characters (64-byte BIP-340 signature).
-    pub(crate) fn sign_digest(&self, digest_bytes: &[u8; 32]) -> String {
+    pub(crate) fn try_sign_digest(&self, digest_bytes: &[u8; 32]) -> Result<String, String> {
         let mut aux_rand = [0u8; 32];
         rand::rngs::OsRng.fill_bytes(&mut aux_rand);
         self.sign_digest_with_aux(digest_bytes, &aux_rand)
+    }
+
+    /// Legacy infallible wrapper kept for callers outside this patch scope (e.g. `account_ws.rs`).
+    pub(crate) fn sign_digest(&self, digest_bytes: &[u8; 32]) -> String {
+        self.try_sign_digest(digest_bytes).unwrap_or_else(|e| {
+            tracing::error!("[arch/sign] {e}");
+            String::new()
+        })
     }
 
     /// Sign a 32-byte tagged digest with caller-supplied `aux_rand`.
@@ -74,11 +82,11 @@ impl ArchSigner {
         &self,
         digest_bytes: &[u8; 32],
         aux_rand: &[u8; 32],
-    ) -> String {
-        match self.signing_key.sign_raw(digest_bytes, aux_rand) {
-            Ok(sig) => hex::encode(sig.to_bytes()),
-            Err(_) => String::new(),
-        }
+    ) -> Result<String, String> {
+        self.signing_key
+            .sign_raw(digest_bytes, aux_rand)
+            .map(|sig| hex::encode(sig.to_bytes()))
+            .map_err(|e| format!("Arch BIP-340 签名失败：{e}"))
     }
 }
 
@@ -253,7 +261,7 @@ mod tests {
             "f01e897251702269eff2d13d89219f3a392db1c5d42f8e894b7ec52088d9570c"
         );
 
-        let sig_hex = signer.sign_digest_with_aux(&d, &[0u8; 32]);
+        let sig_hex = signer.sign_digest_with_aux(&d, &[0u8; 32]).expect("sign");
         assert_eq!(
             sig_hex,
             "1ab6fe747d749ab80f9b93cefc3b4286e4a32d3d44ac8ac51446486ef095c483bc6ee20407a6180f2e7dd667532df31ba3cd5731661c910b09c6800748e7d9db"

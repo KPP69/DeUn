@@ -48,8 +48,8 @@ export const useAccountUiStore = create<S>((set) => ({
       editing: a,
       label: a.label,
       exchangeId: a.exchangeId,
-      makerFeePct: a.makerFeePct ? String(a.makerFeePct) : "",
-      takerFeePct: a.takerFeePct ? String(a.takerFeePct) : "",
+      makerFeePct: a.makerFeePct != null ? String(a.makerFeePct) : "",
+      takerFeePct: a.takerFeePct != null ? String(a.takerFeePct) : "",
       values: {},
     }),
   close: () =>

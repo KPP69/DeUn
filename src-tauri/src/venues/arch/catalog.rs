@@ -233,10 +233,14 @@ fn parse_arch_markets(
         let volume_24h_usd =
             parse_i64_field(m, "volume_24h").map(|atoms| atoms_to_usd(atoms, collateral_decimals));
 
-        let long_lots = parse_u64_field(m, "long_lots").unwrap_or(0);
-        let short_lots = parse_u64_field(m, "short_lots").unwrap_or(0);
-        let open_interest_usd = (mark_price_atoms > 0)
-            .then(|| (long_lots.max(short_lots) as f64) * (mark_price_atoms as f64) / scale);
+        let long_lots = parse_u64_field(m, "long_lots");
+        let short_lots = parse_u64_field(m, "short_lots");
+        let open_interest_usd = match (long_lots, short_lots) {
+            (None, None) => None,
+            (l, s) => (mark_price_atoms > 0).then(|| {
+                (l.unwrap_or(0).max(s.unwrap_or(0)) as f64) * (mark_price_atoms as f64) / scale
+            }),
+        };
 
         let open_24h = parse_u64_field(m, "open_24h").unwrap_or(0);
         let change_24h = if open_24h > 0 && mark_price_atoms > 0 {

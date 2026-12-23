@@ -207,6 +207,54 @@ mod tests {
     }
 
     #[test]
+    fn degraded_connected_account_allows_check_ready_when_holding_position() {
+        use crate::core::types::LivePosition;
+
+        let now = now_ms();
+        let (exec, inst) = setup(now);
+
+        {
+            let map = exec.sync.live_map();
+            let mut m = map.write().unwrap();
+            let l = m.get_mut(&inst.leg_a.account_id).unwrap();
+            l.ts = now;
+            l.status = "connected".to_string();
+            l.degraded = true;
+            l.positions.push(LivePosition {
+                symbol: inst.leg_a.symbol.clone(),
+                side: "long".to_string(),
+                qty: 1.0,
+                entry_price: 100.0,
+                mark_price: 100.0,
+                unrealized_pnl: 0.0,
+                liquidation_price: None,
+                margin_used: None,
+                is_isolated: None,
+                leverage: Some(1.0),
+                cum_funding_usd: None,
+            });
+        }
+
+        // Connected + ts > 0 + degraded WITH an open position must pass check_ready
+        // so the engine can still execute closing/reducing orders.
+        assert!(matches!(
+            spread::engine::check_ready(&exec, &inst, now, None),
+            ReadyResult::Ready(_)
+        ));
+
+        // Disconnected with open position must still skip the round.
+        {
+            let map = exec.sync.live_map();
+            let mut m = map.write().unwrap();
+            m.get_mut(&inst.leg_a.account_id).unwrap().status = "disconnected".to_string();
+        }
+        assert!(matches!(
+            spread::engine::check_ready(&exec, &inst, now, None),
+            ReadyResult::Skip(_)
+        ));
+    }
+
+    #[test]
     fn book_is_fresh_fails_closed_on_empty_crossed_invalid_and_stalled_books() {
         use crate::core::types::PriceLevel;
 

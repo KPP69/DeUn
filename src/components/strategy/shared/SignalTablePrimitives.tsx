@@ -2,10 +2,9 @@ import { useEffect, useRef, type KeyboardEvent, type MutableRefObject, type Reac
 import { Icon } from "../../ui";
 
 export function VirtualSpacerRow({ colSpan, height }: { colSpan: number; height: number }) {
-  if (height <= 0) return null;
   return (
     <tr aria-hidden="true">
-      <td colSpan={colSpan} style={{ height, padding: 0, border: 0 }} />
+      <td colSpan={colSpan} style={{ height: Math.max(0, height), padding: 0, border: 0 }} />
     </tr>
   );
 }

@@ -191,23 +191,23 @@ pub(crate) async fn get_json_with_cooldown(
     include_5xx: bool,
 ) -> VenueResult<serde_json::Value> {
     cool_down.check(venue_name)?;
-    let resp = crate::net::send_read(|| http.get(url))
+    let (status, text) = crate::net::send_read_text(|| http.get(url))
         .await
         .map_err(|e| VenueError::transport(format!("{venue_name} GET failed: {e}")))?;
-    let status = resp.status();
     if !status.is_success() {
         cool_down.note_http_status(status, include_5xx);
         let code = status.as_u16();
-        let body = resp.text().await.unwrap_or_default();
-        let msg = format!("{venue_name} HTTP {code}: {body}");
+        let snippet = crate::net::redact_url_query(body_snippet(&text, 200));
+        let msg = format!("{venue_name} HTTP {code}: {snippet}");
         if code == 418 || code == 429 {
             return Err(VenueError::rate_limited(Some(code as i64), msg));
         }
         return Err(VenueError::transport(msg));
     }
-    resp.json::<serde_json::Value>()
-        .await
-        .map_err(|e| VenueError::transport(format!("{venue_name} JSON decode failed: {e}")))
+    serde_json::from_str::<serde_json::Value>(&text).map_err(|e| {
+        let snippet = crate::net::redact_url_query(body_snippet(&text, 200));
+        VenueError::transport(format!("{venue_name} JSON decode failed: {e} ({snippet})"))
+    })
 }
 
 pub(crate) async fn post_json_with_cooldown(
@@ -219,23 +219,23 @@ pub(crate) async fn post_json_with_cooldown(
     include_5xx: bool,
 ) -> VenueResult<serde_json::Value> {
     cool_down.check(venue_name)?;
-    let resp = crate::net::send_read(|| http.post(url).json(body))
+    let (status, text) = crate::net::send_read_text(|| http.post(url).json(body))
         .await
         .map_err(|e| VenueError::transport(format!("{venue_name} POST failed: {e}")))?;
-    let status = resp.status();
     if !status.is_success() {
         cool_down.note_http_status(status, include_5xx);
         let code = status.as_u16();
-        let body = resp.text().await.unwrap_or_default();
-        let msg = format!("{venue_name} HTTP {code}: {body}");
+        let snippet = crate::net::redact_url_query(body_snippet(&text, 200));
+        let msg = format!("{venue_name} HTTP {code}: {snippet}");
         if code == 418 || code == 429 {
             return Err(VenueError::rate_limited(Some(code as i64), msg));
         }
         return Err(VenueError::transport(msg));
     }
-    resp.json::<serde_json::Value>()
-        .await
-        .map_err(|e| VenueError::transport(format!("{venue_name} JSON decode failed: {e}")))
+    serde_json::from_str::<serde_json::Value>(&text).map_err(|e| {
+        let snippet = crate::net::redact_url_query(body_snippet(&text, 200));
+        VenueError::transport(format!("{venue_name} JSON decode failed: {e} ({snippet})"))
+    })
 }
 
 
@@ -254,6 +254,9 @@ pub(crate) struct AccountWsSession {
 pub(crate) struct AccountWsState {
     pub(crate) session: Option<AccountWsSession>,
     pub(crate) degraded: bool,
+    /// True only after an event-driven private WS receives its subscribe ack.
+    /// Snapshot-on-subscribe venues leave this `false` and recover on position frames.
+    pub(crate) subscribed: bool,
     pub(crate) degraded_after: Duration,
     pub(crate) silence_disconnect: Duration,
     pub(crate) reconnect_notify: Arc<tokio::sync::Notify>,
@@ -273,6 +276,7 @@ impl AccountWsState {
         Self {
             session: None,
             degraded: true,
+            subscribed: false,
             degraded_after,
             silence_disconnect,
             reconnect_notify: Arc::new(tokio::sync::Notify::new()),
@@ -284,6 +288,7 @@ impl AccountWsState {
     }
 
     pub(crate) fn on_connect(&mut self, now: Instant) {
+        self.subscribed = false;
         self.session = Some(AccountWsSession {
             connected_at: now,
             last_frame: None,
@@ -306,6 +311,7 @@ impl AccountWsState {
 
     pub(crate) fn on_disconnect(&mut self) {
         self.session = None;
+        self.subscribed = false;
     }
 
     pub(crate) fn is_degraded_at(&self, now: Instant) -> bool {
@@ -581,6 +587,7 @@ mod tests {
                     reconcile: &rec2,
                     live: None,
                     orders: None,
+                    rest_ok: None,
                 },
                 || true, // healthy WS: 30s cadence won't fire on its own
                 |_force| {
@@ -836,6 +843,66 @@ pub(crate) trait AccountWsLifecycle {
         }
         let mut st = self.ws_state_lock().lock().unwrap_or_else(|e| e.into_inner());
         st.on_frame(Instant::now());
+    }
+
+    /// For event-driven private WS venues (Arch, PopDEX) that do not push an initial
+    /// position snapshot while flat/idle: record subscribe confirmation, and once REST
+    /// baseline sync has succeeded (`rest_ok == true`), clear `degraded`, mark `source = "ws"`,
+    /// and publish the recovered `AccountLive` entry exactly once.
+    fn mark_ws_subscribed_if_rest_ok(&self, rest_ok: bool) {
+        if !self.ws_running_flag().load(Ordering::Acquire) {
+            return;
+        }
+        let now = Instant::now();
+        if !rest_ok {
+            let mut st = self.ws_state_lock().lock().unwrap_or_else(|e| e.into_inner());
+            st.on_frame(now);
+            st.subscribed = true;
+            return;
+        }
+        let status = crate::core::util::live_status(true, false).to_string();
+        let (was_degraded, published) = {
+            let mut map = crate::core::util::write_recover(self.live_map_ref());
+            if !self.ws_running_flag().load(Ordering::Acquire) {
+                return;
+            }
+            let Some(entry) = map.get_mut(self.ws_account_id()) else {
+                let mut st = self.ws_state_lock().lock().unwrap_or_else(|e| e.into_inner());
+                st.on_frame(now);
+                st.subscribed = true;
+                return;
+            };
+            let was_degraded = {
+                let mut st = self.ws_state_lock().lock().unwrap_or_else(|e| e.into_inner());
+                let was = st.degraded;
+                st.on_frame(now);
+                st.subscribed = true;
+                st.degraded = false;
+                was
+            };
+            let changed = was_degraded
+                || entry.degraded
+                || entry.error.is_some()
+                || entry.status != status
+                || entry.source != "ws";
+            if !changed {
+                return;
+            }
+            *self.last_error_lock().lock().unwrap_or_else(|e| e.into_inner()) = None;
+            entry.status = status;
+            entry.source = "ws".to_string();
+            entry.degraded = false;
+            entry.error = None;
+            (was_degraded, entry.clone())
+        };
+        if was_degraded {
+            self.ws_bus_ref().log(
+                "info",
+                "账户",
+                format!("[私有 WS] {} 数据已恢复", self.ws_account_tag()),
+            );
+        }
+        self.ws_bus_ref().publish(crate::bus::AppEvent::AccountLive(published));
     }
 
     /// Complete a full account/positions WS frame: mark the socket healthy, clear
@@ -1326,11 +1393,7 @@ impl VenueBase {
             return false;
         }
         let rtt = started.elapsed();
-        let (ws_healthy, degraded) = {
-            let st = crate::core::util::lock_recover(&self.ws_state);
-            (st.is_healthy(), st.degraded)
-        };
-        let (live, held_sticky) = {
+        let (live, held_sticky, recovered_by_rest) = {
             let mut map = crate::core::util::write_recover(&self.live);
             if !self.running.load(Ordering::Acquire) {
                 return false;
@@ -1340,6 +1403,17 @@ impl VenueBase {
                 record_rest_state(&self.rest_ok, &self.last_rest_rtt, true, Some(rtt));
                 return false;
             }
+            let (ws_healthy, degraded, recovered_by_rest) = {
+                let mut st = crate::core::util::lock_recover(&self.ws_state);
+                let recovered = if st.subscribed && st.degraded && !st.is_degraded_at(Instant::now())
+                {
+                    st.degraded = false;
+                    true
+                } else {
+                    false
+                };
+                (st.is_healthy(), st.degraded, recovered)
+            };
             let (prev_positions, prev_pnl) = {
                 let prev = crate::core::util::lock_recover(snapshot_lock);
                 prev_extract(&prev)
@@ -1385,8 +1459,15 @@ impl VenueBase {
             *crate::core::util::lock_recover(&self.last_error) = None;
             // Lock order: `SyncManager.live -> ReconcileState -> OrderStore (ephemeral leaf)`.
             self.orders.note_snapshot(&self.account_id, started);
-            (live, held_sticky)
+            (live, held_sticky, recovered_by_rest)
         };
+        if recovered_by_rest {
+            self.bus.log(
+                "info",
+                "账户",
+                format!("[私有 WS] {} 数据已恢复", self.account_tag()),
+            );
+        }
         if held_sticky {
             if let Ok(handle) = tokio::runtime::Handle::try_current() {
                 let running = Arc::clone(&self.running);

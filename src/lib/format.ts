@@ -156,11 +156,12 @@ export function fmtFixed(
   return `${prefix}${normalized.toFixed(digits)}${suffix}`;
 }
 
-/** Signed EV USD amount: shows `<-$0.01` for small negative losses (`-0.005 < v < -1e-6`)
- * so red text never says `$0.00` without a minus sign, and `$0.00` for true zero. */
+/** Signed EV USD amount: shows `<-$0.01` / `<+$0.01` for tiny non-zero values
+ * so colored EV text never displays `$0.00` without a sign, and `$0.00` for true zero. */
 export function fmtSignedUsdEv(v: number | null | undefined): string {
   if (v == null || !Number.isFinite(v)) return "—";
   if (v < -1e-6 && v > -0.005) return "<-$0.01";
+  if (v > 1e-6 && v < 0.005) return "<+$0.01";
   return fmtUsd(v, true);
 }
 

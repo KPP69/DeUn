@@ -78,4 +78,20 @@ describe("AccountPage walletKey deduplication property tests", () => {
     expect(r1.availableKnown).toBe(true);
     expect(r1.available).toBe(420);
   });
+
+  it("tracks degradedCount per deduplicated group regardless of account order", () => {
+    const a1 = makeAccount("acc-1", "hyperliquid");
+    const a2 = makeAccount("acc-2", "entropy");
+    const a3 = makeAccount("acc-3", "lighter");
+    const live = {
+      "acc-1": { status: "connected", degraded: false, equityUsd: 1000, availableUsd: 500, pnlUsd: 0, walletKey: "0xabc" },
+      "acc-2": { status: "connected", degraded: true, equityUsd: 1000, availableUsd: 500, pnlUsd: 0, walletKey: "0xabc" },
+      "acc-3": { status: "connected", degraded: false, equityUsd: 500, availableUsd: 200, pnlUsd: 0, walletKey: null },
+    };
+    const r1 = summarizeAccounts([a1, a2, a3], live);
+    const r2 = summarizeAccounts([a3, a2, a1], live);
+    expect(r1).toEqual(r2);
+    expect(r1.count).toBe(2);
+    expect(r1.degradedCount).toBe(1);
+  });
 });

@@ -260,6 +260,10 @@ impl Venue for ArchVenue {
         "Arch"
     }
 
+    fn bbo_only_book(&self) -> bool {
+        true
+    }
+
     fn note(&self) -> Option<&'static str> {
         Some("使用钱包公钥（account）与在 Arch App 中授权的 API 签名私钥")
     }

@@ -240,7 +240,9 @@ impl ExchangeAdapter for PopdexAdapter {
 
     async fn disconnect(&self) -> VenueResult<()> {
         self.running.store(false, Ordering::SeqCst);
+        crate::venues::common::rest_poll_clear(&format!("{}:{}", self.id, self.account_id));
         self.stop.notify_waiters();
+        self.wake.notify_waiters();
         Ok(())
     }
 
@@ -356,26 +358,31 @@ impl ExchangeAdapter for PopdexAdapter {
         let mined = self.wait_receipt(&tx_hash).await?;
 
         if mined {
-            if let Ok(info) = self.query_order_by_cloid_rest(&clean_cloid).await {
-                return Ok(Order {
-                    order_id: info.order_id,
-                    client_order_id: clean_cloid,
-                    account_id: self.account_id.clone(),
-                    exchange_id: "popdex".to_string(),
-                    symbol: spec.symbol,
-                    side: req.side,
-                    order_type: req.order_type,
-                    price: info.price.or(req.price),
-                    quantity: req.quantity,
-                    filled_quantity: info.filled_quantity,
-                    average_fill_price: info.average_fill_price,
-                    status: info.status,
-                    reduce_only: req.reduce_only,
-                    ts: info.updated_at,
-                    trigger_px: req.trigger_px,
-                    tpsl: req.tpsl,
-                    is_position_tpsl: false,
-                });
+            match self.query_order_by_cloid_rest(&clean_cloid).await {
+                Ok(info) => {
+                    return Ok(Order {
+                        order_id: info.order_id,
+                        client_order_id: clean_cloid,
+                        account_id: self.account_id.clone(),
+                        exchange_id: "popdex".to_string(),
+                        symbol: spec.symbol,
+                        side: req.side,
+                        order_type: req.order_type,
+                        price: info.price.or(req.price),
+                        quantity: req.quantity,
+                        filled_quantity: info.filled_quantity,
+                        average_fill_price: info.average_fill_price,
+                        status: info.status,
+                        reduce_only: req.reduce_only,
+                        ts: info.updated_at,
+                        trigger_px: req.trigger_px,
+                        tpsl: req.tpsl,
+                        is_position_tpsl: false,
+                    });
+                }
+                Err(_) => {
+                    self.wake_sync();
+                }
             }
         }
 

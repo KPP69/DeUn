@@ -257,6 +257,60 @@ pub async fn send_read(
     }
 }
 
+fn has_unexpected_eof(e: &reqwest::Error) -> bool {
+    let mut src: Option<&(dyn std::error::Error + 'static)> = e.source();
+    while let Some(s) = src {
+        if let Some(io) = s.downcast_ref::<std::io::Error>() {
+            if io.kind() == std::io::ErrorKind::UnexpectedEof {
+                return true;
+            }
+        }
+        src = s.source();
+    }
+    false
+}
+
+/// True when a read-only request or response-body read failed due to a
+/// transient connection/body/decode drop (`is_retryable_http_error`,
+/// `is_body`, `is_decode`, or `UnexpectedEof`). NEVER use for writes.
+pub fn is_retryable_read_error(e: &reqwest::Error) -> bool {
+    is_retryable_http_error(e) || e.is_body() || e.is_decode() || has_unexpected_eof(e)
+}
+
+/// Send a READ-ONLY request (`build` constructs it fresh on every
+/// attempt), read the response body as text, and retry ONCE if either
+/// `send()` or `resp.text()` hits a transient connection/body/decode drop.
+///
+/// NEVER use this for orders, cancels or any other write: a retried
+/// write can execute twice.
+pub async fn send_read_text(
+    build: impl Fn() -> reqwest::RequestBuilder,
+) -> Result<(reqwest::StatusCode, String), String> {
+    let mut attempt = 0;
+    loop {
+        attempt += 1;
+        let resp = match build().send().await {
+            Ok(resp) => resp,
+            Err(e) => {
+                if attempt == 1 && is_retryable_read_error(&e) {
+                    continue;
+                }
+                return Err(http_error(&e));
+            }
+        };
+        let status = resp.status();
+        match resp.text().await {
+            Ok(text) => return Ok((status, text)),
+            Err(e) => {
+                if attempt == 1 && is_retryable_read_error(&e) {
+                    continue;
+                }
+                return Err(http_error(&e));
+            }
+        }
+    }
+}
+
 /// Send a WRITE request (orders, cancels, leverage) strictly ONE-SHOT:
 /// never retries, bounded by a 30s timeout.
 pub async fn send_write(
@@ -266,14 +320,12 @@ pub async fn send_write(
 }
 
 /// Send a READ-ONLY JSON request and parse the response as JSON, with
-/// the same single-retry rule as `send_read`. Non-success statuses and
+/// the same single-retry rule as `send_read_text`. Non-success statuses and
 /// parse failures are errors, never retried.
 pub async fn read_json(
     build: impl Fn() -> reqwest::RequestBuilder,
 ) -> Result<serde_json::Value, String> {
-    let resp = send_read(build).await?;
-    let status = resp.status();
-    let text = resp.text().await.map_err(|e| http_error(&e))?;
+    let (status, text) = send_read_text(build).await?;
     if !status.is_success() {
         let snippet: String = text.chars().take(200).collect();
         return Err(redact_url_query(&format!("HTTP {status}：{snippet}")));

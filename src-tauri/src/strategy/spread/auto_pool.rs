@@ -1458,13 +1458,17 @@ pub(crate) fn resolve_auto(
             let states = deps.states.lock().unwrap_or_else(|e| e.into_inner());
             states.get(&skey).cloned().unwrap_or_default()
         };
-        let Some(detail) = signal::evaluate_detailed(
+        let Some(detail) = signal::evaluate_detailed_with_bbo(
             signal::LegMarket { book: &sa, spec: &spec_a },
             signal::LegMarket { book: &sb, spec: &spec_b },
             &candidate_inst.params,
             &mut st_probe,
             0.0,
             now,
+            (
+                signal::is_bbo_only_venue(&candidate_inst.leg_a.exchange_id),
+                signal::is_bbo_only_venue(&candidate_inst.leg_b.exchange_id),
+            ),
         ) else {
             let mut states = deps.states.lock().unwrap_or_else(|e| e.into_inner());
             states.insert(skey, st_probe);

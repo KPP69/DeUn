@@ -427,6 +427,7 @@ export function useTradingData() {
   const tradable = new Set((schemas ?? []).filter((s) => s.capabilities.trading).map((s) => s.id));
   const tradableKey = [...tradable].sort().join(",");
   const tradeAccounts = accounts.filter((a) => tradable.has(a.exchangeId));
+  const accountIdsKey = tradeAccounts.map((a) => a.id).sort().join(",");
 
   const pollStartedAtRef = useRef(0);
   const lastWsFillTriggerAtRef = useRef(0);
@@ -437,7 +438,7 @@ export function useTradingData() {
   const lists = useInvoke(async () => {
     const startedAt = Date.now();
     pollStartedAtRef.current = startedAt;
-    const ids = accounts.filter((a) => tradable.has(a.exchangeId)).map((a) => a.id);
+    const ids = accountIdsKey ? accountIdsKey.split(",") : [];
     const [{ open, failedAccountIds }, records, fills, strategyRecords] = await Promise.all([
       fetchOpenOrdersSafe(ids),
       api.listOrderRecords({ limit: 200 }),
@@ -445,7 +446,7 @@ export function useTradingData() {
       api.listStrategyRecords(200).catch(() => null as StrategyRecord[] | null),
     ]);
     return { open, failedAccountIds, records, fills, strategyRecords, startedAt };
-  }, [accounts, tradableKey]);
+  }, [accountIdsKey, tradableKey]);
 
   const [openOrders, setOpenOrders] = useState<OrderInfo[]>([]);
   const [records, setRecords] = useState<OrderInfo[]>([]);

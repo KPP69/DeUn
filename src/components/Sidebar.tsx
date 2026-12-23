@@ -123,11 +123,14 @@ export default function Sidebar() {
   const loadAppInfo = useAppStore((s) => s.loadAppInfo);
   const theme = useThemeStore((s) => s.theme);
   const setTheme = useThemeStore((s) => s.setTheme);
-  const accountAlert = useLiveStore((s) =>
-    Object.values(s.live).some(
-      (lv) => lv.status === "error" || lv.status === "disconnected" || lv.degraded,
-    ),
-  );
+  const accountAlertSeverity = useLiveStore((s): "error" | "degraded" | null => {
+    let hasDegraded = false;
+    for (const lv of Object.values(s.live)) {
+      if (lv.status === "error") return "error";
+      if (lv.status === "connected" && lv.degraded) hasDegraded = true;
+    }
+    return hasDegraded ? "degraded" : null;
+  });
   const tradingCount = useLiveStore((s) => {
     let count = 0;
     for (const lv of Object.values(s.live)) {
@@ -218,8 +221,12 @@ export default function Sidebar() {
                 className={active ? "text-ds-accent shrink-0" : "text-ds-text-3 shrink-0"}
               />
               {!collapsed && <span className="truncate">{i.label}</span>}
-              {i.key === "account" && accountAlert && (
-                <NavAlertDot collapsed={collapsed} label="存在异常或断开的账户" colorClass="bg-ds-down" />
+              {i.key === "account" && accountAlertSeverity && (
+                <NavAlertDot
+                  collapsed={collapsed}
+                  label={accountAlertSeverity === "error" ? "存在异常的账户" : "存在降级的账户"}
+                  colorClass={accountAlertSeverity === "error" ? "bg-ds-down" : "bg-ds-warn"}
+                />
               )}
               {i.key === "strategy" && strategyAlert && (
                 <NavAlertDot collapsed={collapsed} label="存在暂停或异常的策略" colorClass="bg-ds-warn" />

@@ -69,11 +69,20 @@ pub fn check_ready(
     let Some(live_b) = live_of(exec, &inst.leg_b.account_id) else { return ReadyResult::Skip("无法获取 B 腿可用保证金，请确认账户已连接".to_string()); };
     for (tag, live) in [("A", &live_a), ("B", &live_b)] {
         if live.status != "connected" { return ReadyResult::Skip(format!("{tag} 腿账户状态 {}", live.status)); }
-        if live.degraded { return ReadyResult::Skip(format!("{tag} 腿账户数据降级，不开新仓")); }
         if live.ts <= 0 { return ReadyResult::Skip(format!("{tag} 腿等待首次权威持仓同步")); }
     }
     let Some(spec_a) = spec_for(exec, &inst.leg_a) else { return ReadyResult::Skip("A 腿标的不在目录中".to_string()); };
     let Some(spec_b) = spec_for(exec, &inst.leg_b) else { return ReadyResult::Skip("B 腿标的不在目录中".to_string()); };
+
+    let has_open_pos = !signal::is_flat_pos(net_qty(&live_a, &inst.leg_a.symbol), spec_a.step_size)
+        || !signal::is_flat_pos(net_qty(&live_b, &inst.leg_b.symbol), spec_b.step_size);
+    if !has_open_pos {
+        for (tag, live) in [("A", &live_a), ("B", &live_b)] {
+            if live.degraded {
+                return ReadyResult::Skip(format!("{tag} 腿账户数据降级，不开新仓"));
+            }
+        }
+    }
 
     if has_inflight_order(exec, &inst.id) {
         return ReadyResult::Skip("有在途策略单，等待成交或撤销".to_string());
@@ -490,13 +499,17 @@ pub(crate) async fn execute(
             let mut states = deps.states.lock().unwrap_or_else(|e| e.into_inner());
             states.remove(&skey).unwrap_or_default()
         };
-        let out = signal::evaluate(
+        let out = signal::evaluate_with_bbo(
             signal::LegMarket { book: &snap_a, spec: &spec_a },
             signal::LegMarket { book: &snap_b, spec: &spec_b },
             &inst.params,
             &mut state,
             net,
             now,
+            (
+                signal::is_bbo_only_venue(&inst.leg_a.exchange_id),
+                signal::is_bbo_only_venue(&inst.leg_b.exchange_id),
+            ),
         );
         {
             let mut states = deps.states.lock().unwrap_or_else(|e| e.into_inner());
@@ -548,6 +561,12 @@ pub(crate) async fn execute(
     }
     let (ia, ib) = (&ia, &ib);
     if !is_closing {
+        if live_a.degraded {
+            return skip(deps, inst, "A 腿账户数据降级，不开新仓");
+        }
+        if live_b.degraded {
+            return skip(deps, inst, "B 腿账户数据降级，不开新仓");
+        }
         if let Some(rem_ms) = deps
             .spread_guard
             .lock()

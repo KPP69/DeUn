@@ -160,6 +160,11 @@ pub trait Venue: Send + Sync {
     fn capabilities(&self) -> VenueCapabilities {
         VenueCapabilities::default()
     }
+    /// True when the venue only publishes top-of-book BBO quotes with a
+    /// placeholder size (no real L2 depth ladder).
+    fn bbo_only_book(&self) -> bool {
+        false
+    }
     /// Per-exchange sliding 60-second active order budget (opening/adding only).
     fn order_rate_limit_per_min(&self) -> usize {
         60
@@ -411,6 +416,11 @@ pub struct VenueSchema {
 /// field to a venue's `credentials()` (or removing one) changes
 /// what the frontend renders with zero frontend edits — the mapping
 /// below is 1:1, there is no other source.
+/// Returns true when `exchange_id` only publishes top-of-book BBO quotes (no L2 depth).
+pub fn is_bbo_only_book(exchange_id: &str) -> bool {
+    all().iter().any(|v| v.id().eq_ignore_ascii_case(exchange_id) && v.bbo_only_book())
+}
+
 pub fn venue_schemas() -> Vec<VenueSchema> {
     all()
         .iter()

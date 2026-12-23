@@ -2368,7 +2368,10 @@ fn compute_est_round_trip_cost_usd(
     depth_cost_bps: Option<f64>,
 ) -> f64 {
     let notional = position_notional_usd(qty_a, qty_b, mark_px);
-    let total_bps = round_trip_fee_bps + depth_cost_bps.unwrap_or(0.0).max(0.0);
+    let safe_depth_bps = depth_cost_bps
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .unwrap_or(0.0);
+    let total_bps = round_trip_fee_bps + safe_depth_bps;
     notional * (total_bps / 10_000.0)
 }
 
@@ -2763,12 +2766,17 @@ fn observe_legs_with_health(
 ///   (does NOT double-count entry-side `depth_cost_bps`).
 ///
 /// Returns `None` if any non-flat leg lacks a valid entry price or sufficient L2 depth.
+fn is_bbo_only_venue(exchange_id: &str) -> bool {
+    crate::venues::is_bbo_only_book(exchange_id)
+}
+
 struct LegCloseValuation<'a> {
     qty: f64,
     entry_px: Option<f64>,
     bids: &'a [(f64, f64)],
     asks: &'a [(f64, f64)],
     taker_fee: f64,
+    bbo_only: bool,
 }
 
 struct AttachClosePnlCtx<'a> {
@@ -2787,6 +2795,16 @@ fn compute_executable_close_pnl_usd(
     leg_b: &LegCloseValuation<'_>,
     entry_fee_usd: f64,
 ) -> Option<f64> {
+    let vwap_for_close = |levels: &[(f64, f64)], qty: f64, bbo_only: bool| -> Option<f64> {
+        if bbo_only {
+            levels
+                .first()
+                .map(|&(px, _)| px)
+                .filter(|px| px.is_finite() && *px > 0.0)
+        } else {
+            crate::core::book::strict_vwap_for_qty(levels, qty)
+        }
+    };
     let leg_close_net = |leg: &LegCloseValuation<'_>| -> Option<(f64, f64)> {
         let abs_q = leg.qty.abs();
         if !abs_q.is_finite() || abs_q <= 1e-12 {
@@ -2794,10 +2812,10 @@ fn compute_executable_close_pnl_usd(
         }
         let entry_px = leg.entry_px.filter(|p| p.is_finite() && *p > 0.0)?;
         let (vwap, price_pnl) = if leg.qty > 0.0 {
-            let vwap = crate::core::book::strict_vwap_for_qty(leg.bids, abs_q)?;
+            let vwap = vwap_for_close(leg.bids, abs_q, leg.bbo_only)?;
             (vwap, (vwap - entry_px) * abs_q)
         } else {
-            let vwap = crate::core::book::strict_vwap_for_qty(leg.asks, abs_q)?;
+            let vwap = vwap_for_close(leg.asks, abs_q, leg.bbo_only)?;
             (vwap, (entry_px - vwap) * abs_q)
         };
         let exit_fee = vwap * abs_q * leg.taker_fee.max(0.0);
@@ -2861,6 +2879,7 @@ fn attach_executable_close_pnl(ctx: &AttachClosePnlCtx<'_>, legs: &mut ObservedL
             bids: &bids_a,
             asks: &asks_a,
             taker_fee: ctx.taker_fee_a,
+            bbo_only: is_bbo_only_venue(&ctx.inst.leg_a.exchange_id),
         },
         &LegCloseValuation {
             qty: legs.qty_b,
@@ -2868,6 +2887,7 @@ fn attach_executable_close_pnl(ctx: &AttachClosePnlCtx<'_>, legs: &mut ObservedL
             bids: &bids_b,
             asks: &asks_b,
             taker_fee: ctx.taker_fee_b,
+            bbo_only: is_bbo_only_venue(&ctx.inst.leg_b.exchange_id),
         },
         ctx.entry_fee_usd,
     ) {
@@ -5061,7 +5081,11 @@ fn check_conservative_spread_gate(
     let c_eff = if best.effective_cost_bps.is_finite() && best.effective_cost_bps > 0.0 {
         best.effective_cost_bps
     } else {
-        best.round_trip_fee_bps + best.depth_cost_bps.unwrap_or(0.0).max(0.0)
+        best.round_trip_fee_bps
+            + best
+                .depth_cost_bps
+                .filter(|v| v.is_finite() && *v >= 0.0)
+                .unwrap_or(0.0)
     };
     let lambda_f = crate::strategy::funding::estimate_funding_decay_lambda(
         best.gross_spread_1h_bps,
@@ -7997,6 +8021,7 @@ mod tests {
                 bids: &bids_a,
                 asks: &asks_a,
                 taker_fee: 0.0005,
+                bbo_only: false,
             },
             &LegCloseValuation {
                 qty: -1.0,
@@ -8004,6 +8029,7 @@ mod tests {
                 bids: &bids_b,
                 asks: &asks_b,
                 taker_fee: 0.0004,
+                bbo_only: false,
             },
             0.10,
         )
@@ -8022,6 +8048,7 @@ mod tests {
                 bids: &[(102.0, 0.5)],
                 asks: &asks_a,
                 taker_fee: 0.0005,
+                bbo_only: false,
             },
             &LegCloseValuation {
                 qty: -1.0,
@@ -8029,6 +8056,7 @@ mod tests {
                 bids: &bids_b,
                 asks: &asks_b,
                 taker_fee: 0.0004,
+                bbo_only: false,
             },
             0.10,
         )
@@ -8042,6 +8070,7 @@ mod tests {
                 bids: &bids_a,
                 asks: &asks_a,
                 taker_fee: 0.0005,
+                bbo_only: false,
             },
             &LegCloseValuation {
                 qty: -1.0,
@@ -8049,10 +8078,55 @@ mod tests {
                 bids: &bids_b,
                 asks: &asks_b,
                 taker_fee: 0.0004,
+                bbo_only: false,
             },
             0.10,
         )
         .is_none());
+    }
+
+    #[test]
+    fn compute_est_round_trip_cost_usd_filters_nan_and_negative_depth() {
+        let base = compute_est_round_trip_cost_usd(10.0, 10.0, 100.0, 10.0, None);
+        let nan_cost = compute_est_round_trip_cost_usd(10.0, 10.0, 100.0, 10.0, Some(f64::NAN));
+        let inf_cost = compute_est_round_trip_cost_usd(10.0, 10.0, 100.0, 10.0, Some(f64::INFINITY));
+        let neg_cost = compute_est_round_trip_cost_usd(10.0, 10.0, 100.0, 10.0, Some(-5.0));
+        assert!((base - 1.0).abs() < 1e-9);
+        assert!((nan_cost - base).abs() < 1e-9);
+        assert!((inf_cost - base).abs() < 1e-9);
+        assert!((neg_cost - base).abs() < 1e-9);
+    }
+
+    #[test]
+    fn compute_executable_close_pnl_usd_handles_arch_bbo_only_qty_gt_one() {
+        // Low-priced coin qty=5000 on arch (placeholder qty=1.0) vs real L2 counterparty.
+        let arch_bids = vec![(0.0205, 1.0)];
+        let arch_asks = vec![(0.0206, 1.0)];
+        let hedge_bids = vec![(0.0190, 10_000.0)];
+        let hedge_asks = vec![(0.0198, 10_000.0)];
+
+        let pnl = compute_executable_close_pnl_usd(
+            &LegCloseValuation {
+                qty: 5_000.0,
+                entry_px: Some(0.0200),
+                bids: &arch_bids,
+                asks: &arch_asks,
+                taker_fee: 0.0,
+                bbo_only: true,
+            },
+            &LegCloseValuation {
+                qty: -5_000.0,
+                entry_px: Some(0.0200),
+                bids: &hedge_bids,
+                asks: &hedge_asks,
+                taker_fee: 0.0,
+                bbo_only: false,
+            },
+            0.0,
+        )
+        .expect("arch BBO-only leg must not fail due to placeholder qty 1.0");
+        let expected = (0.0205 - 0.0200) * 5_000.0 + (0.0200 - 0.0198) * 5_000.0;
+        assert!((pnl - expected).abs() < 1e-9);
     }
 
     #[test]

@@ -430,6 +430,15 @@ impl MarketCatalog {
                     if row.mid_px.is_none() {
                         row.mid_px = prev.mid_px;
                     }
+                    if row.index_px.is_none() {
+                        row.index_px = prev.index_px;
+                    }
+                    if row.funding_rate_raw.is_none() {
+                        row.funding_rate_raw = prev.funding_rate_raw;
+                    }
+                    if row.funding_1h.is_none() {
+                        row.funding_1h = prev.funding_1h;
+                    }
                     if row.funding_apr.is_none() {
                         row.funding_apr = prev.funding_apr;
                     }
@@ -444,6 +453,9 @@ impl MarketCatalog {
                     }
                     if row.volume_24h_usd.is_none() {
                         row.volume_24h_usd = prev.volume_24h_usd;
+                    }
+                    if row.change_24h.is_none() {
+                        row.change_24h = prev.change_24h;
                     }
                 }
                 if let Some(mid) = row.market_id {
@@ -805,6 +817,12 @@ impl MarketCatalog {
         let http = shared_http_client();
         match tokio::time::timeout(REFRESH_TIMEOUT, v.fetch_quotes(&http)).await {
             Ok(Ok(updates)) => {
+                if updates.is_empty() && self.venue_status(exchange_id).0 > 0 {
+                    return self.record_quote_failure(
+                        exchange_id,
+                        "报价刷新返回空列表".to_string(),
+                    );
+                }
                 self.log_quote_ok(exchange_id);
                 let rows = self.apply_quotes(exchange_id, updates, now);
                 QuoteVenueResult {
@@ -2474,5 +2492,79 @@ mod tests {
         let a1 = catalog.rank_common_symbols_arc("lighter", "lighter", "perp", 500.0);
         let a2 = catalog.rank_common_symbols_arc("lighter", "lighter", "perp", 500.0);
         assert!(Arc::ptr_eq(&a1, &a2));
+    }
+
+    #[test]
+    fn store_preserves_funding_and_dynamic_fields_when_new_row_is_none() {
+        let catalog = MarketCatalog::new(EventBus::new(16));
+        let prev = MarketInfo {
+            exchange_id: "popdex".to_string(),
+            symbol: "BTCUSDT".to_string(),
+            base_symbol: "BTC".to_string(),
+            market_id: Some(1),
+            mark_px: Some(60_000.0),
+            bid_px: Some(59_990.0),
+            ask_px: Some(60_010.0),
+            mid_px: Some(60_000.0),
+            index_px: Some(59_995.0),
+            funding_rate_raw: Some(0.0008),
+            funding_1h: Some(0.0001),
+            funding_apr: Some(87.6),
+            next_funding_rate: Some(0.0009),
+            next_funding_time: Some(1_700_003_600_000),
+            funding_interval_hours: Some(8.0),
+            tick_size: Some(0.1),
+            step_size: Some(0.001),
+            min_notional: Some(5.0),
+            max_leverage: Some(20.0),
+            maintenance_margin_fraction: None,
+            settlement_currency: "USDT".to_string(),
+            open_interest_usd: Some(1_000_000.0),
+            volume_24h_usd: Some(5_000_000.0),
+            change_24h: Some(0.025),
+            updated_at: 1,
+            quote_at: Some(1),
+        };
+        catalog.store("popdex", vec![prev]);
+
+        let refreshed = MarketInfo {
+            exchange_id: "popdex".to_string(),
+            symbol: "BTCUSDT".to_string(),
+            base_symbol: "BTC".to_string(),
+            market_id: Some(1),
+            mark_px: None,
+            bid_px: None,
+            ask_px: None,
+            mid_px: None,
+            index_px: None,
+            funding_rate_raw: None,
+            funding_1h: None,
+            funding_apr: None,
+            next_funding_rate: None,
+            next_funding_time: None,
+            funding_interval_hours: Some(8.0),
+            tick_size: Some(0.1),
+            step_size: Some(0.001),
+            min_notional: Some(5.0),
+            max_leverage: Some(20.0),
+            maintenance_margin_fraction: None,
+            settlement_currency: "USDT".to_string(),
+            open_interest_usd: None,
+            volume_24h_usd: None,
+            change_24h: None,
+            updated_at: 2,
+            quote_at: None,
+        };
+        catalog.store("popdex", vec![refreshed]);
+
+        let stored = catalog.list_exchange("popdex");
+        assert_eq!(stored.len(), 1);
+        let row = &stored[0];
+        assert_eq!(row.funding_rate_raw, Some(0.0008));
+        assert_eq!(row.funding_1h, Some(0.0001));
+        assert_eq!(row.index_px, Some(59_995.0));
+        assert_eq!(row.change_24h, Some(0.025));
+        assert_eq!(row.funding_apr, Some(87.6));
+        assert_eq!(row.mark_px, Some(60_000.0));
     }
 }

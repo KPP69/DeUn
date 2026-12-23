@@ -503,14 +503,9 @@ impl PopdexAdapter {
 
     pub(crate) async fn get_rest_json_venue(&self, url: &str) -> VenueResult<Value> {
         self.check_cool()?;
-        let resp = crate::net::send_read(|| self.http().get(url))
+        let (status, text) = crate::net::send_read_text(|| self.http().get(url))
             .await
             .map_err(|e| VenueError::transport(format!("PopDEX REST 请求失败：{e}")))?;
-        let status = resp.status();
-        let text = resp
-            .text()
-            .await
-            .map_err(|e| VenueError::transport(format!("读取 PopDEX REST 响应失败：{e}")))?;
         self.cool_down.note_http_status(status, true);
         if matches!(status.as_u16(), 418 | 429) {
             return Err(VenueError::rate_limited(
@@ -651,15 +646,20 @@ impl PopdexAdapter {
             self.wallet_hex
         );
         match self.get_rest_json_venue(&active_url).await {
-            Ok(v) => {
-                if let Ok(data) = unwrap_rest_data(&v, "order") {
+            Ok(v) => match unwrap_rest_data(&v, "order") {
+                Ok(data) => {
                     if data.is_object() {
                         if let Some(o) = parse_order_item(data, &self.account_id, "popdex") {
                             return Ok(order_to_info(&o));
                         }
                     }
                 }
-            }
+                Err(msg) => {
+                    if first_err.is_none() {
+                        first_err = Some(VenueError::transport(msg));
+                    }
+                }
+            },
             Err(e @ VenueError::RateLimited { .. }) => return Err(e),
             Err(e) => {
                 if first_err.is_none() {
@@ -673,8 +673,8 @@ impl PopdexAdapter {
             self.wallet_hex
         );
         match self.get_rest_json_venue(&hist_url).await {
-            Ok(v) => {
-                if let Ok(data) = unwrap_rest_data(&v, "history/orders") {
+            Ok(v) => match unwrap_rest_data(&v, "history/orders") {
+                Ok(data) => {
                     if let Some(arr) = data.as_array() {
                         if let Some(first) = arr.first() {
                             if let Some(o) = parse_order_item(first, &self.account_id, "popdex") {
@@ -683,7 +683,12 @@ impl PopdexAdapter {
                         }
                     }
                 }
-            }
+                Err(msg) => {
+                    if first_err.is_none() {
+                        first_err = Some(VenueError::transport(msg));
+                    }
+                }
+            },
             Err(e @ VenueError::RateLimited { .. }) => return Err(e),
             Err(e) => {
                 if first_err.is_none() {
@@ -697,8 +702,8 @@ impl PopdexAdapter {
             self.wallet_hex
         );
         match self.get_rest_json_venue(&plan_url).await {
-            Ok(v) => {
-                if let Ok(data) = unwrap_rest_data(&v, "plan-orders") {
+            Ok(v) => match unwrap_rest_data(&v, "plan-orders") {
+                Ok(data) => {
                     if let Some(arr) = data.as_array() {
                         for item in arr {
                             let cid = item["clientOid"].as_str().unwrap_or("");
@@ -712,7 +717,12 @@ impl PopdexAdapter {
                         }
                     }
                 }
-            }
+                Err(msg) => {
+                    if first_err.is_none() {
+                        first_err = Some(VenueError::transport(msg));
+                    }
+                }
+            },
             Err(e @ VenueError::RateLimited { .. }) => return Err(e),
             Err(e) => {
                 if first_err.is_none() {
@@ -843,6 +853,7 @@ impl PopdexAdapter {
                 if next_end < 0 || end_time.is_some_and(|prev| next_end >= prev) {
                     break;
                 }
+                cursor = None;
                 end_time = Some(next_end);
             } else {
                 break;
@@ -918,6 +929,7 @@ impl PopdexAdapter {
                     if next_end < floor || end_time.is_some_and(|prev| next_end >= prev) {
                         break;
                     }
+                    cursor = None;
                     end_time = Some(next_end);
                 }
             } else {

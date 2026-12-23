@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Button, Icon, SegmentedControl, UnstyledButton } from "./ui";
 import { fmtClock } from "../lib/format";
 import { computeFixedWindow } from "../lib/virtualWindow";
@@ -164,15 +164,62 @@ function ConsoleDrawerBody({ onClose }: { onClose: () => void }) {
     [logs, filter, showDebug],
   );
 
-  useEffect(() => {
+  const shownRef = useRef(shown);
+  shownRef.current = shown;
+  const anchorSeqRef = useRef<number | null>(null);
+  const anchorOffsetRef = useRef(0);
+
+  useLayoutEffect(() => {
     if (scrollRafRef.current !== null) {
       cancelAnimationFrame(scrollRafRef.current);
       scrollRafRef.current = null;
     }
     pendingScrollTopRef.current = 0;
+    anchorSeqRef.current = null;
+    anchorOffsetRef.current = 0;
     setScrollTop(0);
     if (scrollRef.current) scrollRef.current.scrollTop = 0;
   }, [filter, showDebug]);
+
+  useLayoutEffect(() => {
+    const el = scrollRef.current;
+    if (!el || el.scrollTop <= 0) {
+      anchorSeqRef.current = null;
+      anchorOffsetRef.current = 0;
+      return;
+    }
+    const anchorSeq = anchorSeqRef.current;
+    if (anchorSeq === null) return;
+    const nextTop = computeAnchoredScrollTop(
+      shown,
+      anchorSeq,
+      anchorOffsetRef.current,
+      LOG_ROW_HEIGHT,
+    );
+    if (nextTop !== null) {
+      if (nextTop !== el.scrollTop) {
+        el.scrollTop = nextTop;
+        pendingScrollTopRef.current = nextTop;
+        setScrollTop(nextTop);
+      }
+      return;
+    }
+    const maxTop = Math.max(0, shown.length * LOG_ROW_HEIGHT - el.clientHeight);
+    const clampedTop = Math.min(el.scrollTop, maxTop);
+    if (clampedTop !== el.scrollTop) {
+      el.scrollTop = clampedTop;
+      pendingScrollTopRef.current = clampedTop;
+      setScrollTop(clampedTop);
+    }
+    const fallbackIdx = Math.floor(clampedTop / LOG_ROW_HEIGHT);
+    if (clampedTop > 0 && fallbackIdx >= 0 && fallbackIdx < shown.length) {
+      anchorSeqRef.current = shown[fallbackIdx].seq;
+      anchorOffsetRef.current = clampedTop % LOG_ROW_HEIGHT;
+    } else {
+      anchorSeqRef.current = null;
+      anchorOffsetRef.current = 0;
+    }
+  }, [shown]);
 
   const viewportH = Math.max(120, height - 44);
   const win = computeFixedWindow(
@@ -261,7 +308,17 @@ function ConsoleDrawerBody({ onClose }: { onClose: () => void }) {
       <div
         ref={scrollRef}
         onScroll={(e) => {
-          pendingScrollTopRef.current = e.currentTarget.scrollTop;
+          const top = e.currentTarget.scrollTop;
+          pendingScrollTopRef.current = top;
+          const curShown = shownRef.current;
+          const idx = Math.floor(top / LOG_ROW_HEIGHT);
+          if (top > 0 && idx >= 0 && idx < curShown.length) {
+            anchorSeqRef.current = curShown[idx].seq;
+            anchorOffsetRef.current = top % LOG_ROW_HEIGHT;
+          } else {
+            anchorSeqRef.current = null;
+            anchorOffsetRef.current = 0;
+          }
           if (scrollRafRef.current !== null) return;
           scrollRafRef.current = requestAnimationFrame(() => {
             scrollRafRef.current = null;
@@ -274,16 +331,33 @@ function ConsoleDrawerBody({ onClose }: { onClose: () => void }) {
           <div className="px-4 py-4 text-xs text-ds-text-3">{emptyText}</div>
         ) : (
           <div>
-            {win.offsetBefore > 0 && <div style={{ height: win.offsetBefore }} aria-hidden="true" />}
+            <div style={{ height: Math.max(0, win.offsetBefore) }} aria-hidden="true" />
             {visibleRows.map((l) => (
               <Row key={l.seq} log={l} />
             ))}
-            {win.offsetAfter > 0 && <div style={{ height: win.offsetAfter }} aria-hidden="true" />}
+            <div style={{ height: Math.max(0, win.offsetAfter) }} aria-hidden="true" />
           </div>
         )}
       </div>
     </div>
   );
+}
+
+/**
+ * Computes the scrollTop needed to keep `anchorSeq` pinned at `anchorOffset`
+ * pixels from the top of the viewport after log insertions/evictions.
+ * Returns `null` if no anchor is set or the anchored row is no longer present.
+ */
+export function computeAnchoredScrollTop(
+  shown: readonly { seq: number }[],
+  anchorSeq: number | null,
+  anchorOffset: number,
+  rowHeight: number,
+): number | null {
+  if (anchorSeq === null) return null;
+  const newIdx = shown.findIndex((l) => l.seq === anchorSeq);
+  if (newIdx < 0) return null;
+  return newIdx * rowHeight + anchorOffset;
 }
 
 export function attachConsoleDragListeners(

@@ -2,7 +2,7 @@
 //!
 //! PopDEX serves account channels (`account`, `order`, `position`, `fill`) over the
 //! single public endpoint without a login handshake — simply subscribe with `walletId`.
-//! Heartbeat uses plain-text `"ping"` / `"pong"` every 28s (2-minute idle timeout).
+//! Heartbeat uses plain-text `"ping"` / `"pong"` every 18s (2-minute idle timeout).
 
 use std::time::Duration;
 
@@ -17,7 +17,7 @@ use crate::venues::common::{
 use crate::venues::ExchangeAdapter;
 
 const HEALTH_TICK: Duration = Duration::from_secs(1);
-const PING_INTERVAL: Duration = Duration::from_secs(28);
+const PING_INTERVAL: Duration = Duration::from_secs(18);
 
 /// Build the PopDEX private account subscription frame for `walletId`.
 pub(crate) fn build_account_subscribe_frame(wallet_hex: &str) -> String {
@@ -50,6 +50,12 @@ impl PopdexAdapter {
         if v.get("event").and_then(|e| e.as_str()) == Some("error") {
             let msg = v["msg"].as_str().unwrap_or("PopDEX WS error").to_string();
             return Err((msg, false));
+        }
+        if v.get("event").and_then(|e| e.as_str()) == Some("subscribe") {
+            let rest_ok = self.rest_ok.load(std::sync::atomic::Ordering::SeqCst);
+            self.mark_ws_subscribed_if_rest_ok(rest_ok);
+            self.wake_sync();
+            return Ok(None);
         }
 
         let topic = v
@@ -150,12 +156,7 @@ impl PopdexAdapter {
                 self.note_ws_heartbeat();
                 self.wake_sync();
             }
-            _ => {
-                if v.get("event").and_then(|e| e.as_str()) == Some("subscribe") {
-                    self.note_ws_heartbeat();
-                    self.wake_sync();
-                }
-            }
+            _ => {}
         }
         Ok(None)
     }
@@ -332,5 +333,68 @@ mod tests {
         assert_eq!(after.status, OrderStatus::Filled);
         assert_eq!(after.filled_quantity, 0.5);
         assert_eq!(after.origin, "strategy-alpha");
+    }
+
+    #[test]
+    fn subscribe_ack_with_account_topic_clears_degraded_and_restores_ws_source() {
+        let adapter = test_adapter();
+        adapter
+            .running
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        adapter
+            .rest_ok
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        {
+            let mut st = adapter.ws_state.lock().expect("ws_state lock");
+            st.degraded = true;
+            st.subscribed = false;
+        }
+        {
+            let mut map = adapter.live.write().expect("live write lock");
+            map.insert(
+                adapter.account_id.clone(),
+                crate::core::types::AccountLive {
+                    account_id: adapter.account_id.clone(),
+                    adapter_id: "popdex".to_string(),
+                    wallet_key: None,
+                    status: "connected".to_string(),
+                    latency_ms: Some(25),
+                    equity_usd: 1000.0,
+                    available_usd: Some(800.0),
+                    pnl_usd: Some(0.0),
+                    currency: "USDT".to_string(),
+                    positions: vec![],
+                    source: "rest".to_string(),
+                    degraded: true,
+                    error: Some("WS 已断开".to_string()),
+                    ts: 1000,
+                },
+            );
+        }
+
+        let ack = serde_json::json!({
+            "event": "subscribe",
+            "arg": { "walletId": adapter.wallet_hex, "topic": "account" }
+        })
+        .to_string();
+
+        let reply = adapter.on_ws_text(&ack).expect("subscribe ack ok");
+        assert!(reply.is_none());
+
+        let st = adapter.ws_state.lock().expect("ws_state lock");
+        assert!(st.subscribed, "subscribe ack must mark subscribed=true");
+        assert!(!st.degraded, "subscribe ack must clear ws_state.degraded");
+        drop(st);
+
+        let entry = adapter
+            .live
+            .read()
+            .expect("live read lock")
+            .get(&adapter.account_id)
+            .cloned()
+            .expect("live entry exists");
+        assert!(!entry.degraded, "subscribe ack must clear live.degraded");
+        assert_eq!(entry.source, "ws", "subscribe ack must restore source=ws");
+        assert!(entry.error.is_none());
     }
 }

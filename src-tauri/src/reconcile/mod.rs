@@ -986,6 +986,7 @@ pub struct AccountReconcileLoop<'a> {
     pub reconcile: &'a ReconcileState,
     pub live: Option<&'a std::sync::RwLock<std::collections::HashMap<String, crate::core::types::AccountLive>>>,
     pub orders: Option<&'a OrderStore>,
+    pub rest_ok: Option<&'a AtomicBool>,
 }
 
 impl<'a> AccountReconcileLoop<'a> {
@@ -1000,6 +1001,7 @@ impl<'a> AccountReconcileLoop<'a> {
             reconcile: &base.reconcile,
             live: Some(&base.live),
             orders: Some(&base.orders),
+            rest_ok: Some(&base.rest_ok),
         }
     }
 }
@@ -1026,6 +1028,7 @@ pub async fn run_account_reconcile_loop<FA, FutA, FO, FutO, H>(
         reconcile,
         live,
         orders,
+        rest_ok,
     } = ctx;
     poll_account(false).await;
     sync_orders().await;
@@ -1122,8 +1125,10 @@ pub async fn run_account_reconcile_loop<FA, FutA, FO, FutO, H>(
         } else {
             false
         };
-        let poll_succeeded =
-            polled_account && *crate::core::util::lock_recover(last_poll) != before_poll;
+        let rest_is_ok = rest_ok.is_none_or(|f| f.load(Ordering::Acquire));
+        let poll_succeeded = polled_account
+            && rest_is_ok
+            && *crate::core::util::lock_recover(last_poll) != before_poll;
         let should_sync_orders = if healthy {
             degraded_ticks = 0;
             orders_due || (!woken && poll_succeeded)
@@ -1224,6 +1229,7 @@ mod tests {
                     reconcile: &rec2,
                     live: None,
                     orders: None,
+                    rest_ok: None,
                 },
                 || false, // degraded WS
                 |force| {
@@ -1290,6 +1296,7 @@ mod tests {
                     reconcile: &rec2,
                     live: None,
                     orders: None,
+                    rest_ok: None,
                 },
                 || true, // healthy WS
                 |force| {
@@ -1633,6 +1640,7 @@ mod tests {
                     reconcile: &rec2,
                     live: None,
                     orders: None,
+                    rest_ok: None,
                 },
                 || false, // degraded WS so periodic ticks would normally poll every 100ms
                 |force| {
@@ -1858,6 +1866,7 @@ mod tests {
                     reconcile: &rec2,
                     live: None,
                     orders: None,
+                    rest_ok: None,
                 },
                 || true, // healthy WS
                 |_force| async {

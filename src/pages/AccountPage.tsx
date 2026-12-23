@@ -40,38 +40,44 @@ const COL_WIDTHS: (number | string)[] = ["24%", "18%", "14%", "14%", "14%", "16%
  */
 export function summarizeAccounts(
   accounts: AccountView[],
-  live: Record<string, { equityUsd: number; availableUsd: number | null; pnlUsd: number | null; walletKey?: string | null }>,
+  live: Record<string, { status?: string; degraded?: boolean; equityUsd: number; availableUsd: number | null; pnlUsd: number | null; walletKey?: string | null }>,
 ) {
-  const groups = new Map<string, { equity: number; available: number | null; pnl: number | null }>();
+  const groups = new Map<string, { equity: number; available: number | null; pnl: number | null; degraded: boolean }>();
   for (const a of [...accounts].sort((x, y) => x.id.localeCompare(y.id))) {
     const lv = live[a.id];
-    if (!lv) continue;
+    if (!lv || (lv.status != null && lv.status !== "connected")) continue;
     const key = lv.walletKey ? `wallet:${lv.walletKey}` : `account:${a.id}`;
     const prev = groups.get(key);
     if (!prev) {
-      groups.set(key, { equity: lv.equityUsd, available: lv.availableUsd, pnl: lv.pnlUsd });
+      groups.set(key, { equity: lv.equityUsd, available: lv.availableUsd, pnl: lv.pnlUsd, degraded: Boolean(lv.degraded) });
     } else {
       if (prev.equity === 0 && lv.equityUsd > 0) prev.equity = lv.equityUsd;
       if (prev.available == null && lv.availableUsd != null) prev.available = lv.availableUsd;
       if (prev.pnl == null && lv.pnlUsd != null) prev.pnl = lv.pnlUsd;
+      if (lv.degraded) prev.degraded = true;
     }
   }
-  let equity = 0, available = 0, pnl = 0, availableKnown = false;
+  let equity = 0, available = 0, pnl = 0, availableKnown = false, degradedCount = 0;
   for (const g of groups.values()) {
     equity += g.equity;
     if (g.available != null) { available += g.available; availableKnown = true; }
     if (g.pnl != null) pnl += g.pnl;
+    if (g.degraded) degradedCount += 1;
   }
-  return { equity, available, availableKnown, pnl, count: groups.size };
+  return { equity, available, availableKnown, pnl, count: groups.size, degradedCount };
 }
 
 const AccountSummaryStrip = memo(function AccountSummaryStrip({ accounts }: { accounts: AccountView[] }) {
   const s = useLiveStore(useShallow((st) => summarizeAccounts(accounts, st.live)));
+  const subText =
+    s.degradedCount > 0
+      ? `已连接 ${s.count} 个账户（含 ${s.degradedCount} 个降级，按主钱包去重）`
+      : `已连接 ${s.count} 个账户（按主钱包去重）`;
   return (
     <div className="grid grid-cols-3 gap-3 mb-4">
-      <StatCard title="总权益" value={fmtUsd(s.equity)} sub={`已连接 ${s.count} 个账户（按主钱包去重）`} compact />
+      <StatCard title="总权益" value={s.count === 0 ? "—" : fmtUsd(s.equity)} sub={subText} compact />
       <StatCard title="可用权益" value={s.availableKnown ? fmtUsd(s.available) : "—"} sub="各所可用保证金合计" compact />
-      <StatCard title="总盈亏" value={fmtUsd(s.pnl, true)} tone={s.pnl > 0 ? "profit" : s.pnl < 0 ? "loss" : "default"} sub="未实现盈亏合计" compact />
+      <StatCard title="总盈亏" value={s.count === 0 ? "—" : fmtUsd(s.pnl, true)} tone={s.count === 0 ? "default" : s.pnl > 0 ? "profit" : s.pnl < 0 ? "loss" : "default"} sub="未实现盈亏合计" compact />
     </div>
   );
 });
@@ -97,7 +103,11 @@ const AccountRow = memo(function AccountRow({
 }) {
   const lv = useLiveStore((s) => s.live[a.id]);
   const connecting = lv?.status === "connecting" || rowBusy === "connect";
-  const [statusLabel, statusTone] = lv ? (STATUS_META[lv.status] ?? [lv.status, "neutral" as const]) : [isSyncable ? "未连接" : "暂不支持", "neutral" as const];
+  const [statusLabel, statusTone] = lv
+    ? lv.status === "connected" && lv.degraded
+      ? ["降级", "warn" as const]
+      : (STATUS_META[lv.status] ?? [lv.status, "neutral" as const])
+    : [isSyncable ? "未连接" : "暂不支持", "neutral" as const];
   const latencyCls = lv?.latencyMs == null ? "" : lv.latencyMs > 400 ? "text-ds-down" : lv.latencyMs >= 150 ? "text-ds-warn" : "text-ds-text-3";
 
   return (
@@ -127,8 +137,8 @@ const AccountRow = memo(function AccountRow({
           )}
         </div>
       </td>
-      <td className={`${tdClsCompact} num`}>{lv ? fmtUsd(lv.equityUsd) : <span className="text-ds-text-3">—</span>}</td>
-      <td className={`${tdClsCompact} num`}>{lv?.availableUsd != null ? fmtUsd(lv.availableUsd) : <span className="text-ds-text-3">—</span>}</td>
+      <td className={`${tdClsCompact} num`}>{lv && lv.status !== "connecting" ? fmtUsd(lv.equityUsd) : <span className="text-ds-text-3">—</span>}</td>
+      <td className={`${tdClsCompact} num`}>{lv && lv.status !== "connecting" && lv.availableUsd != null ? fmtUsd(lv.availableUsd) : <span className="text-ds-text-3">—</span>}</td>
       <td className="text-left px-2.5 py-2 text-[13px] text-ds-text-1 whitespace-nowrap">
         <div className="flex items-center justify-start gap-1">
           {connecting ? (
@@ -147,9 +157,9 @@ const AccountRow = memo(function AccountRow({
 });
 
 export default function AccountPage() {
-  const { accounts, loading, listError, fetchAll, remove, connect, disconnect } = useAccountStore(
+  const { accounts, loading, listError, busyById, fetchAll, remove, connect, disconnect } = useAccountStore(
     useShallow((s) => ({
-      accounts: s.accounts, loading: s.loading, listError: s.listError,
+      accounts: s.accounts, loading: s.loading, listError: s.listError, busyById: s.busyById,
       fetchAll: s.fetchAll, remove: s.remove, connect: s.connect, disconnect: s.disconnect,
     })),
   );
@@ -162,9 +172,6 @@ export default function AccountPage() {
     useShallow((s) => ({ modalOpen: s.modalOpen, editing: s.editing, openAdd: s.openAdd, openEdit: s.openEdit, close: s.close })),
   );
   const [pendingDelete, setPendingDelete] = useState<AccountView | null>(null);
-  const [busyById, setBusyById] = useState<Record<string, "connect" | "disconnect">>({});
-  const busyByIdRef = useRef(busyById);
-  busyByIdRef.current = busyById;
   const [refreshing, setRefreshing] = useState(false);
 
   const onRefreshRef = useRef(async () => {
@@ -193,15 +200,8 @@ export default function AccountPage() {
   useEffect(() => { void fetchAll(); }, [fetchAll]);
   useEffect(() => { if (listError) toast.error(listError); }, [listError]);
 
-  const runAccountAction = useCallback(async (a: AccountView, kind: "connect" | "disconnect", fn: (id: string) => Promise<unknown>) => {
-    if (busyByIdRef.current[a.id]) return;
-    setBusyById((m) => ({ ...m, [a.id]: kind }));
-    try { await fn(a.id); } finally {
-      setBusyById((m) => { const next = { ...m }; delete next[a.id]; return next; });
-    }
-  }, []);
-  const onConnect = useCallback((a: AccountView) => runAccountAction(a, "connect", connect), [runAccountAction, connect]);
-  const onDisconnect = useCallback((a: AccountView) => runAccountAction(a, "disconnect", disconnect), [runAccountAction, disconnect]);
+  const onConnect = useCallback((a: AccountView) => { void connect(a.id); }, [connect]);
+  const onDisconnect = useCallback((a: AccountView) => { void disconnect(a.id); }, [disconnect]);
 
   const body =
     loading && accounts.length === 0 ? (

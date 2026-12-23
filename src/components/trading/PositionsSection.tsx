@@ -1,7 +1,7 @@
 import React, { useEffect, useMemo, useState } from "react";
 import { Badge, Button, ConfirmDialog, Icon, SplitPair, SymbolLabel } from "../ui";
 import { displaySymbol, splitSymbol } from "../../lib/symbol";
-import { fmtNum1, fmtPrice, fmtQty } from "../../lib/format";
+import { fmtNum1, fmtPrice, fmtQty, fmtUsd } from "../../lib/format";
 import type { OrderInfo, StrategyView } from "../../lib/types";
 import { useLiveStore } from "../../store/useLiveStore";
 import {
@@ -53,9 +53,9 @@ const FreshnessBadge = React.memo(function FreshnessBadge({
 function fmtSignedUsd(v: number, withDollar = true): { text: string; cls: string } {
   if (!Number.isFinite(v)) return { text: "—", cls: "text-ds-text-3" };
   const norm = Math.abs(v) < 0.005 ? 0 : v;
-  const sign = norm > 0 ? "+" : norm < 0 ? "-" : "";
   const cls = norm > 0 ? "text-ds-up" : norm < 0 ? "text-ds-down" : "text-ds-text-2";
-  return { text: `${sign}${withDollar ? "$" : ""}${Math.abs(norm).toFixed(2)}`, cls };
+  const formatted = fmtUsd(norm, true);
+  return { text: withDollar ? formatted : formatted.replace("$", ""), cls };
 }
 
 function fmtNotional(qty: number, markPrice: number): string {

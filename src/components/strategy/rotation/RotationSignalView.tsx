@@ -1,7 +1,7 @@
 import React, { useMemo, useState } from "react";
 import { useFixedVirtualList } from "../../../hooks/useFixedVirtualList";
 import { Badge } from "../../ui";
-import { fmtFixed, fmtNum1, fmtPrice, fmtQty, fmtSignedUsdEv, fmtUsd, fmtUsdCompact } from "../../../lib/format";
+import { fmtFixed, fmtPrice, fmtQty, fmtSignedUsdEv, fmtUsd, fmtUsdCompact } from "../../../lib/format";
 import type { RotationSignalReport, RotationSignalRow } from "../../../lib/types";
 import { KvCard, KvRow } from "../SignalKv";
 import {
@@ -171,9 +171,11 @@ export default function RotationSignalView({ legs, report, focusSymbol, embedded
                 const idx = virtual.window.start + sliceIdx;
                 const expanded = expandedSymbol === row.symbol;
                 const unfeasible = isRowUnfeasible(row);
+                const missingDepth = row.hasFreshBook === false || row.depthCostBps == null || !Number.isFinite(row.depthCostBps);
                 const rankNum = tradableRanks[idx];
                 const netAprCls = unfeasible ? "text-ds-text-3" : Number.isFinite(row.netAprPct) && row.netAprPct > 0 ? "text-ds-up" : Number.isFinite(row.netAprPct) && row.netAprPct < 0 ? "text-ds-down" : "text-ds-text-3";
-                const netTone = row.expectedNetUsd != null && Number.isFinite(row.expectedNetUsd) && row.expectedNetUsd < -1e-6 ? "down" : row.expectedNetUsd != null && Number.isFinite(row.expectedNetUsd) && row.expectedNetUsd >= 0.005 ? "up" : "muted";
+                const netTone = missingDepth ? "muted" : row.expectedNetUsd != null && Number.isFinite(row.expectedNetUsd) && row.expectedNetUsd < -1e-6 ? "down" : row.expectedNetUsd != null && Number.isFinite(row.expectedNetUsd) && row.expectedNetUsd > 1e-6 ? "up" : "muted";
+                const corridorText = fmtFixed(row.corridorPct, 2, "%");
                 return (
                   <React.Fragment key={row.symbol}>
                     <tr
@@ -192,9 +194,9 @@ export default function RotationSignalView({ legs, report, focusSymbol, embedded
                       </td>
                       <td className="py-2.5 px-2 text-ds-text-2 whitespace-nowrap">{row.directionLabel}</td>
                       <td className={`py-2.5 px-2 num font-semibold whitespace-nowrap ${netAprCls}`}>{unfeasible ? "—" : fmtFixed(row.netAprPct, 1, "%", true)}</td>
-                      <td className="py-2.5 px-2 num text-ds-text-2 whitespace-nowrap">{row.grossAprPct != null && Number.isFinite(row.grossAprPct) ? `${fmtNum1(row.grossAprPct, true)}%` : "—"}</td>
+                      <td className="py-2.5 px-2 num text-ds-text-2 whitespace-nowrap">{fmtFixed(row.grossAprPct, 1, "%", true)}</td>
                       <td className="py-2.5 px-2 num text-ds-text-2 whitespace-nowrap">{fmtFixed(row.safeLeverage, 0, "x")}</td>
-                      <td className="py-2.5 px-2 num text-ds-text-2 whitespace-nowrap">{fmtFixed(row.corridorPct, 2, "%")}</td>
+                      <td className="py-2.5 px-2 num text-ds-text-2 whitespace-nowrap">{corridorText === "—" ? "—" : `±${corridorText}`}</td>
                       <td className="py-2.5 px-2 num text-ds-text-2 whitespace-nowrap">{row.hasFreshBook === false ? "—" : fmtFixed(row.depthCostBps, 1, " bps")}</td>
                       <td className={`py-2.5 px-2 num whitespace-nowrap ${unfeasible ? "text-ds-text-3" : "text-ds-text-1"}`}>{unfeasible ? "无法回本" : fmtFixed(row.breakevenHours, 1, "h")}</td>
                       <td className="py-2.5 pl-2 pr-3 whitespace-nowrap"><StatusBadge row={row} /></td>
@@ -211,7 +213,7 @@ export default function RotationSignalView({ legs, report, focusSymbol, embedded
                                 <KvRow label="A / B 腿 1h 费率" value={`${fmtRate1h(row.rateA1hBps)} / ${fmtRate1h(row.rateB1hBps)} bps/h（净 ${fmtRate1h(row.grossSpread1hBps)}）`} tone={row.tradable ? "up" : "default"} />
                                 <KvRow label="开平总成本" value={`${fmtFixed(row.effectiveCostBps, 1, " bps")}（手续费 ${fmtFixed(row.roundTripFeeBps, 1)} + 滑点 ${row.hasFreshBook === false ? "—" : fmtFixed(row.depthCostBps, 1)}）`} />
                                 <KvRow label="回本 / 建议持仓" value={unfeasible ? "无法回本" : `${fmtFixed(row.breakevenHours, 1, "h")} 回本 · 建议拿 ${fmtFixed(row.optimalHoldHours, 1, "h")}`} tone={unfeasible ? "warn" : "default"} />
-                                <KvRow label="预计单次净赚" value={`${fmtSignedUsdEv(row.expectedNetUsd)}（${fmtFixed(row.expectedNetBps, 1, " bps", true)}）`} tone={netTone} />
+                                <KvRow label="预计单次净赚" value={missingDepth ? "—" : `${fmtSignedUsdEv(row.expectedNetUsd)}（${fmtFixed(row.expectedNetBps, 1, " bps", true)}）`} tone={netTone} />
                               </KvCard>
                               <KvCard title="仓位与防爆" sub="安不安全">
                                 <KvRow label="当前标记价" value={fmtPx(row.markPx)} />
@@ -226,7 +228,7 @@ export default function RotationSignalView({ legs, report, focusSymbol, embedded
                                   label={row.isActiveHolding ? "新开目标仓位（L2）" : "单腿仓位"}
                                   value={`${row.targetNotionalUsd != null && Number.isFinite(row.targetNotionalUsd) ? `$${fmtFixed(row.targetNotionalUsd, 0)}` : "—"}（${fmtQty(row.targetQty)} ${row.symbol} · ${fmtFixed(row.safeLeverage, 0, "x")}）`}
                                 />
-                                <KvRow label="安全波动区间" value={`${fmtPx(row.lowerLiqPx)} ~ ${fmtPx(row.upperLiqPx)}（宽 ${fmtFixed(row.corridorPct, 2, "%")}）`} />
+                                <KvRow label="安全波动区间" value={`${fmtPx(row.lowerLiqPx)} ~ ${fmtPx(row.upperLiqPx)}（单边 ±${fmtFixed(row.corridorPct, 2, "%")}）`} />
                                 <KvRow label="触发保护平仓" value={row.closeCorridorPct != null && Number.isFinite(row.closeCorridorPct) ? `涨跌超 ±${fmtFixed(row.closeCorridorPct, 2, "%")} 自动平仓` : "—"} />
                               </KvCard>
                               <KvCard title="盘口与成交" sub="好不好进出">

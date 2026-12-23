@@ -314,8 +314,8 @@ pub(crate) async fn fetch_popdex_markets(
     );
 
     let symbols_v = symbols_res?;
-    let ticker_rows = tickers_res.unwrap_or_default();
-    let funding_rows = funding_res.unwrap_or_default();
+    let ticker_rows = tickers_res?;
+    let funding_rows = funding_res?;
     assemble_popdex_markets(&symbols_v, &ticker_rows, &funding_rows, now_ms())
 }
 

@@ -1345,27 +1345,31 @@ pub fn adapt_rotation_candidates_with_holding(
                 .unwrap_or(default_required_margin_usd);
 
             let expected_volume_usd = fin_or_zero(4.0 * eff_notional_per_leg);
+            let missing_depth =
+                !is_holding_this && (!r.has_fresh_book || r.depth_cost_bps.is_none());
             let expected_net_usd = if is_holding_this {
                 if r.expected_net_bps.is_finite() {
                     fin_or_zero(eff_notional_per_leg * r.expected_net_bps / 10_000.0)
                 } else {
                     fin_or_zero(r.expected_net_usd)
                 }
+            } else if missing_depth {
+                0.0
             } else if r.expected_net_usd.is_finite() {
                 r.expected_net_usd
             } else {
-                f64::NAN
+                0.0
             };
             let unfeasible = !is_holding_this
-                && (!r.has_fresh_book
-                    || !r.expected_net_bps.is_finite()
+                && !missing_depth
+                && (!r.expected_net_bps.is_finite()
                     || (!r.tradable
                         && (r.expected_net_bps < 0.0
                             || r.breakeven_hours.is_none()
                             || (r.diffusion_horizon_hours > 0.0
                                 && r.breakeven_hours
                                     .is_some_and(|t| t > r.diffusion_horizon_hours)))));
-            let expected_hold_hours = if unfeasible {
+            let expected_hold_hours = if unfeasible || missing_depth {
                 0.0
             } else {
                 sanitize_hold_hours(
@@ -1375,7 +1379,7 @@ pub fn adapt_rotation_candidates_with_holding(
                     4.0,
                 )
             };
-            let (r_vol, r_profit) = if unfeasible {
+            let (r_vol, r_profit) = if unfeasible || missing_depth {
                 (0.0, 0.0)
             } else {
                 compute_efficiency_rates(
@@ -1400,6 +1404,20 @@ pub fn adapt_rotation_candidates_with_holding(
                     if !master_enabled { "总闸关闭" } else { "策略已停" }.to_string(),
                     Some("开关未启用，不参与实盘竞标".to_string()),
                 )
+            } else if missing_depth {
+                let status = if !r.has_fresh_book {
+                    "盘口缺失"
+                } else {
+                    "深度不足"
+                };
+                let reason = if !r.block_reasons.is_empty() {
+                    r.block_reasons.join("；")
+                } else if !r.has_fresh_book {
+                    "实时盘口缺失或过期".to_string()
+                } else {
+                    "实时盘口深度不足，无法估算成本".to_string()
+                };
+                ("C".to_string(), status.to_string(), Some(reason))
             } else if unfeasible {
                 (
                     "C".to_string(),
@@ -1494,7 +1512,7 @@ pub fn adapt_rotation_candidates_with_holding(
             proof_items.push(ProofItem {
                 label: "安全走廊 / 保护线".to_string(),
                 value: format!(
-                    "宽度 {:.2}% · 涨跌 ±{:.2}% 平仓",
+                    "单边 ±{:.2}% · 涨跌 ±{:.2}% 平仓",
                     r.corridor_pct, r.close_corridor_pct
                 ),
                 tone: "info".to_string(),
@@ -2246,6 +2264,7 @@ mod tests {
         let mut real_c_row = no_book_row.clone();
         real_c_row.symbol = "REAL".into();
         real_c_row.has_fresh_book = true;
+        real_c_row.depth_cost_bps = Some(1.0);
         real_c_row.expected_net_usd = 2.0;
         real_c_row.expected_net_bps = 2.0;
         real_c_row.block_reasons = vec!["净年化不足".into()];

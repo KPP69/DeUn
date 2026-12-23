@@ -483,4 +483,22 @@ describe("Wave 16: modal position-side matching & SL-first ordering", () => {
       isProtectOrderAccepted({ error: null, status: "unknown" as unknown as OrderInfo["status"] }),
     ).toBe(false);
   });
+
+  it("useAccountUiStore.openEdit preserves explicit 0% maker/taker fees", () => {
+    useAccountUiStore.getState().openEdit({
+      id: "acc-0",
+      label: "ZeroFee",
+      exchangeId: "hyperliquid",
+      maskedIdentifier: "0x0",
+      status: "active",
+      credentialConfigured: true,
+      makerFeePct: 0,
+      takerFeePct: 0,
+      createdAt: 1,
+      updatedAt: 1,
+    });
+    expect(useAccountUiStore.getState().makerFeePct).toBe("0");
+    expect(useAccountUiStore.getState().takerFeePct).toBe("0");
+    useAccountUiStore.getState().close();
+  });
 });

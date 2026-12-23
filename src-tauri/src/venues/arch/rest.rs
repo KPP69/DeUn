@@ -560,7 +560,9 @@ impl ArchAdapter {
         if !resp.status().is_success() {
             let status = resp.status();
             self.cool_down.note_http_status(status, true);
-            let body = resp.text().await.unwrap_or_default();
+            let body = resp.text().await.map_err(|e| {
+                format!("Arch 账户接口返回 HTTP {status}（读取响应体失败：{e}）")
+            })?;
             return Err(format!(
                 "Arch 账户接口返回 HTTP {status}：{}",
                 body_snippet(&body, 200)
@@ -663,7 +665,10 @@ impl ArchAdapter {
             .await
             .map_err(|e| VenueError::transport(format!("Arch by-nonce 请求失败：{e}")))?;
         let status = resp.status();
-        let text = resp.text().await.unwrap_or_default();
+        let text = resp
+            .text()
+            .await
+            .map_err(|e| VenueError::transport(format!("Arch by-nonce 响应体读取失败：{e}")))?;
         if status.as_u16() == 404 || text.contains("not_found") {
             return Err(VenueError::rejected(UNKNOWN_OID));
         }
@@ -725,7 +730,11 @@ impl ArchAdapter {
             let status = resp.status();
             if !status.is_success() {
                 self.cool_down.note_http_status(status, true);
-                let text = resp.text().await.unwrap_or_default();
+                let text = resp.text().await.map_err(|e| {
+                    VenueError::transport(format!(
+                        "Arch {label}返回 HTTP {status}（读取响应体失败：{e}）"
+                    ))
+                })?;
                 return Err(VenueError::transport(format!(
                     "Arch {label}返回 HTTP {status}：{}",
                     body_snippet(&text, 200)

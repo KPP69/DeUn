@@ -1,5 +1,5 @@
 use crate::AppState;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 use tauri::State;
@@ -15,31 +15,6 @@ fn account_lifecycle_lock(id: &str) -> Arc<tokio::sync::Mutex<()>> {
     map.entry(id.to_string())
         .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
         .clone()
-}
-
-/// In-flight `connect_account` guard: prevents two concurrent calls for the
-/// same account id from racing past `is_running(&id)` before `connect().await`
-/// completes and leaking a duplicate adapter/task.
-static CONNECTING: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
-
-struct ConnectGuard(String);
-
-impl Drop for ConnectGuard {
-    fn drop(&mut self) {
-        if let Some(set) = CONNECTING.get() {
-            crate::core::util::lock_recover(set).remove(&self.0);
-        }
-    }
-}
-
-fn try_begin_connect(id: &str) -> Option<ConnectGuard> {
-    let set = CONNECTING.get_or_init(|| Mutex::new(HashSet::new()));
-    let mut guard = set.lock().unwrap_or_else(|e| e.into_inner());
-    if guard.insert(id.to_string()) {
-        Some(ConnectGuard(id.to_string()))
-    } else {
-        None
-    }
 }
 
 // ---- Real read-only exchange sync (phase 3) ----
@@ -87,12 +62,40 @@ async fn connect_account_inner(
     state: Arc<AppState>,
     id: String,
 ) -> Result<crate::core::types::AccountLive, String> {
-    let _connect_guard =
-        try_begin_connect(&id).ok_or_else(|| "该账户正在连接中".to_string())?;
     let lc_lock = account_lifecycle_lock(&id);
     let _lc_guard = lc_lock.lock().await;
     if state.sync.is_running(&id) {
-        return Err("该账户已连接".to_string());
+        if let Some(live) = state
+            .sync
+            .live_states()
+            .into_iter()
+            .find(|l| l.account_id == id)
+        {
+            return Ok(live);
+        }
+        let adapter_id = state
+            .db
+            .get_account(&id)
+            .ok()
+            .flatten()
+            .map(|r| r.exchange_id)
+            .unwrap_or_default();
+        return Ok(crate::core::types::AccountLive {
+            account_id: id,
+            adapter_id,
+            wallet_key: None,
+            status: "connecting".to_string(),
+            latency_ms: None,
+            equity_usd: 0.0,
+            available_usd: None,
+            pnl_usd: None,
+            currency: String::new(),
+            positions: vec![],
+            source: "rest".to_string(),
+            degraded: false,
+            error: None,
+            ts: chrono::Utc::now().timestamp_millis(),
+        });
     }
     let row = state
         .db
@@ -126,10 +129,17 @@ async fn connect_account_inner(
     state
         .bus
         .log("info", "账户", format!("[账户连接中] {acct_tag}"));
-    tokio::time::timeout(Duration::from_secs(15), adapter.connect())
-        .await
-        .map_err(|_| "账户连接超时（15 秒）".to_string())?
-        .map_err(|e| e.to_string())?;
+    match tokio::time::timeout(Duration::from_secs(15), adapter.connect()).await {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => {
+            let _ = adapter.disconnect().await;
+            return Err(e.to_string());
+        }
+        Err(_) => {
+            let _ = adapter.disconnect().await;
+            return Err("账户连接超时（15 秒）".to_string());
+        }
+    }
     state.sync.insert(id.clone(), adapter.clone());
     // The account may have been deleted while the connect was in flight:
     // re-check the row before spawning the run loop, or a deleted account

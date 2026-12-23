@@ -278,7 +278,20 @@ fn classify_control_frame(kind: StreamKind, v: &serde_json::Value) -> ControlAct
             _ => ControlAction::Data,
         },
         StreamKind::Popdex => match v.get("event").and_then(|t| t.as_str()) {
-            Some("subscribe") | Some("unsubscribe") => ControlAction::Ignore,
+            Some("subscribe") | Some("unsubscribe") => {
+                let has_failed = v.get("success").and_then(|b| b.as_bool()) == Some(false);
+                let has_error = v
+                    .get("error")
+                    .is_some_and(|e| !e.is_null() && *e != serde_json::Value::Bool(false));
+                let has_ret_msg = v
+                    .get("ret_msg")
+                    .is_some_and(|m| !m.is_null() && m.as_str() != Some(""));
+                if !has_failed && !has_error && !has_ret_msg {
+                    ControlAction::Ignore
+                } else {
+                    ControlAction::Data
+                }
+            }
             _ => ControlAction::Data,
         },
     }
@@ -290,10 +303,15 @@ fn extract_ws_error(v: &serde_json::Value) -> Option<String> {
         .filter(|e| !e.is_null() && **e != serde_json::Value::Bool(false))
         .map(|e| e.to_string())
         .or_else(|| {
-            (v.get("type").and_then(|t| t.as_str()) == Some("error")).then(|| {
-                v.get("msg")
+            let is_error = v.get("type").and_then(|t| t.as_str()) == Some("error")
+                || v.get("event").and_then(|e| e.as_str()) == Some("error")
+                || v.get("success").and_then(|b| b.as_bool()) == Some(false);
+            is_error.then(|| {
+                v.get("ret_msg")
+                    .or_else(|| v.get("msg"))
                     .or_else(|| v.get("message"))
                     .and_then(|m| m.as_str())
+                    .filter(|s| !s.is_empty())
                     .map(|s| s.to_string())
                     .unwrap_or_else(|| v.to_string())
             })
@@ -1492,6 +1510,23 @@ impl RealtimeEngine {
                                                 }
                                             }
                                         }
+                                    }
+                                    continue;
+                                }
+                            }
+                            if kind == StreamKind::Popdex {
+                                let trimmed = text.trim();
+                                if trimmed.eq_ignore_ascii_case("pong") {
+                                    continue;
+                                }
+                                if trimmed.eq_ignore_ascii_case("ping") {
+                                    if let Err(e) = crate::net::ws::ws_send_timeout(
+                                        &mut write,
+                                        Message::Text("pong".into()),
+                                    )
+                                    .await
+                                    {
+                                        return Err((format!("心跳回复发送失败：{e}"), false));
                                     }
                                     continue;
                                 }
@@ -3061,6 +3096,77 @@ mod prop_tests {
 
         assert_eq!(subscribed.len(), 1);
         assert!(subscribed.contains("BTC-USD"));
+    }
+
+    #[test]
+    fn popdex_control_frame_and_error_extraction() {
+        use super::{classify_control_frame, ControlAction, StreamKind};
+        let val = |s: &str| serde_json::from_str::<serde_json::Value>(s).unwrap();
+        assert_eq!(
+            classify_control_frame(StreamKind::Popdex, &val(r#"{"event":"subscribe","success":true}"#)),
+            ControlAction::Ignore
+        );
+        assert_eq!(
+            classify_control_frame(StreamKind::Popdex, &val(r#"{"event":"unsubscribe"}"#)),
+            ControlAction::Ignore
+        );
+        assert_eq!(
+            classify_control_frame(
+                StreamKind::Popdex,
+                &val(r#"{"event":"subscribe","success":true,"error":null,"ret_msg":""}"#)
+            ),
+            ControlAction::Ignore
+        );
+
+        let failed_sub = val(r#"{"event":"subscribe","success":false,"ret_msg":"invalid symbol"}"#);
+        assert_eq!(
+            classify_control_frame(StreamKind::Popdex, &failed_sub),
+            ControlAction::Data
+        );
+        assert_eq!(
+            super::extract_ws_error(&failed_sub).as_deref(),
+            Some("invalid symbol")
+        );
+
+        let with_error = val(r#"{"event":"subscribe","error":"bad arg"}"#);
+        assert_eq!(
+            classify_control_frame(StreamKind::Popdex, &with_error),
+            ControlAction::Data
+        );
+        assert_eq!(
+            super::extract_ws_error(&with_error).as_deref(),
+            Some("\"bad arg\"")
+        );
+
+        let with_ret_msg = val(r#"{"event":"subscribe","ret_msg":"rate limited"}"#);
+        assert_eq!(
+            classify_control_frame(StreamKind::Popdex, &with_ret_msg),
+            ControlAction::Data
+        );
+
+        let event_err = val(r#"{"event":"error","msg":"bad channel"}"#);
+        assert_eq!(
+            super::extract_ws_error(&event_err).as_deref(),
+            Some("bad channel")
+        );
+
+        let msg_fallback = val(r#"{"success":false,"message":"denied"}"#);
+        assert_eq!(
+            super::extract_ws_error(&msg_fallback).as_deref(),
+            Some("denied")
+        );
+
+        let raw_fallback = val(r#"{"success":false,"code":1001}"#);
+        assert_eq!(
+            super::extract_ws_error(&raw_fallback),
+            Some(raw_fallback.to_string())
+        );
+
+        let priority = val(r#"{"event":"error","ret_msg":"primary","msg":"secondary","message":"tertiary"}"#);
+        assert_eq!(
+            super::extract_ws_error(&priority).as_deref(),
+            Some("primary")
+        );
     }
 
 }

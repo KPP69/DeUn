@@ -60,6 +60,14 @@ export function mergeLiveUpdate(
   if (prev != null && prev.ts > 0 && (next.ts <= 0 || next.ts < prev.ts)) {
     return prev;
   }
+  if (
+    prev != null &&
+    prev.status === "connected" &&
+    next.status === "connecting" &&
+    next.equityUsd === 0
+  ) {
+    return prev;
+  }
   return next;
 }
 

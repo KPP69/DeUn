@@ -109,7 +109,8 @@ impl ArchAdapter {
         let recv = Instant::now();
         match classify_ws_event(&v) {
             ArchWsEvent::Subscribed => {
-                self.note_ws_heartbeat();
+                let rest_ok = self.rest_ok.load(std::sync::atomic::Ordering::SeqCst);
+                self.mark_ws_subscribed_if_rest_ok(rest_ok);
                 self.wake_sync();
                 Ok(None)
             }

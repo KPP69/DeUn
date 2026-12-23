@@ -77,6 +77,7 @@ describe("useAccountStore connect generation guard", () => {
       loading: false,
       error: null,
       listError: null,
+      busyById: {},
     });
   });
 
@@ -155,5 +156,50 @@ describe("useAccountStore connect generation guard", () => {
     expect(connected).toBe(false);
     expect(setLiveSpy).not.toHaveBeenCalled();
     expect(useLiveStore.getState().live["acc-1"]).toBeUndefined();
+  });
+
+  it("deduplicates concurrent connect calls via single-flight and tracks global busyById", async () => {
+    const pending = deferred<AccountLive>();
+    mockApi.connectAccount.mockReturnValue(pending.promise);
+
+    const p1 = useAccountStore.getState().connect("acc-1", true);
+    const p2 = useAccountStore.getState().connect("acc-1", true);
+    expect(p1).toBe(p2);
+    expect(mockApi.connectAccount).toHaveBeenCalledTimes(1);
+    expect(useAccountStore.getState().busyById["acc-1"]).toBe("connect");
+
+    pending.resolve(makeLive("acc-1"));
+    const [r1, r2] = await Promise.all([p1, p2]);
+    expect(r1).toBe(true);
+    expect(r2).toBe(true);
+    expect(useAccountStore.getState().busyById["acc-1"]).toBeUndefined();
+  });
+
+  it("retries autoConnect after transient network failure but not after permanent missing credential error", async () => {
+    mockApi.listAccounts.mockResolvedValue([makeAccount("acc-transient")]);
+    mockApi.connectAccount
+      .mockRejectedValueOnce(new Error("request timeout"))
+      .mockResolvedValueOnce(makeLive("acc-transient"));
+
+    await useAccountStore.getState().fetchAll();
+    await Promise.resolve();
+    expect(mockApi.connectAccount).toHaveBeenCalledTimes(1);
+
+    await useAccountStore.getState().fetchAll();
+    await vi.runAllTimersAsync();
+    expect(mockApi.connectAccount).toHaveBeenCalledTimes(2);
+    expect(useLiveStore.getState().live["acc-transient"]).toBeDefined();
+
+    mockApi.listAccounts.mockResolvedValue([makeAccount("acc-missing")]);
+    mockApi.connectAccount.mockClear();
+    mockApi.connectAccount.mockRejectedValue(new Error("missing credential"));
+
+    await useAccountStore.getState().fetchAll();
+    await Promise.resolve();
+    expect(mockApi.connectAccount).toHaveBeenCalledTimes(1);
+
+    await useAccountStore.getState().fetchAll();
+    await Promise.resolve();
+    expect(mockApi.connectAccount).toHaveBeenCalledTimes(1);
   });
 });
