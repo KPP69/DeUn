@@ -89,6 +89,27 @@ pub fn fmt_num(v: f64) -> String {
     }
 }
 
+/// Format a price or quantity for logs/errors without truncating sub-`1e-4`
+/// values (e.g. meme-coin prices or tiny step sizes) to `"0"`.
+pub fn fmt_price_or_qty(v: f64) -> String {
+    if !v.is_finite() {
+        return v.to_string();
+    }
+    if v == 0.0 {
+        return "0".to_string();
+    }
+    if v.abs() >= 1e-4 {
+        return fmt_num(v);
+    }
+    let s = format!("{v:.12}");
+    let trimmed = s.trim_end_matches('0').trim_end_matches('.');
+    if trimmed == "-0" || trimmed.is_empty() {
+        "0".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
 /// Short readable identifier for console logs: keeps <=16-char IDs (such as
 /// numeric oids or 16-char hex orderIds) intact, and trims 32–36 char UUIDs /
 /// 0x cloids to `#0x12345678` or `#732e6442`.
@@ -441,6 +462,19 @@ mod tests {
         assert_eq!(fmt_num(-1.2345678), "-1.234568");
         assert_eq!(fmt_num(1.500000), "1.5");
         assert_eq!(fmt_num(-0.050000), "-0.05");
+    }
+
+    #[test]
+    fn fmt_price_or_qty_preserves_sub_1e4_values() {
+        assert_eq!(fmt_price_or_qty(36.19000000000001), "36.19");
+        assert_eq!(fmt_price_or_qty(0.00000012), "0.00000012");
+        assert_eq!(fmt_price_or_qty(0.0000001), "0.0000001");
+        assert_eq!(fmt_price_or_qty(0.00000010000000001), "0.0000001");
+        assert_eq!(fmt_price_or_qty(0.0), "0");
+        assert_eq!(fmt_price_or_qty(-0.0), "0");
+        assert_eq!(fmt_price_or_qty(f64::NAN), "NaN");
+        assert_eq!(fmt_price_or_qty(f64::INFINITY), "inf");
+        assert_eq!(fmt_price_or_qty(f64::NEG_INFINITY), "-inf");
     }
 
     #[test]

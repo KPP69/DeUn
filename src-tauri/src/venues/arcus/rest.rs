@@ -55,7 +55,8 @@ pub fn try_parse_position(p: &Value) -> Result<Option<LivePosition>, String> {
         .to_string();
     if symbol.trim().is_empty() {
         return Err(format!(
-            "Arcus 非零持仓缺少有效 symbol 字段：size={size}"
+            "Arcus 非零持仓缺少有效 symbol 字段：size={}",
+            crate::core::util::fmt_price_or_qty(size)
         ));
     }
     Ok(Some(LivePosition {
@@ -536,10 +537,19 @@ impl ArcusAdapter {
     /// authoritatively (allowing bounded `LAST_NS` rewind recovery).
     pub(crate) fn spawn_authoritative_clock_sync(&self) {
         let http = self.http();
+        let cool_down = self.cool_down.clone();
         let bus = self.bus.clone();
         tokio::spawn(async move {
             let url = format!("{ARCUS_REST_URL}/v1/time");
-            if let Ok(v) = crate::core::market::get_json(&http, &url).await {
+            if let Ok(v) = crate::venues::common::get_json_with_cooldown(
+                &http,
+                &url,
+                &cool_down,
+                "Arcus",
+                false,
+            )
+            .await
+            {
                 let raw_ts = v
                     .get("timestampMs")
                     .or_else(|| v.get("serverTime"))
@@ -592,11 +602,20 @@ impl ExchangeAdapter for ArcusAdapter {
     async fn connect(&self) -> VenueResult<()> {
         self.running.store(true, Ordering::SeqCst);
         let http = self.http();
+        let cool_down = self.cool_down.clone();
         let markets_cache = Arc::clone(&self.markets);
         let prewarm_http = http.clone();
         tokio::spawn(async move {
             let url = format!("{ARCUS_REST_URL}/v1/markets");
-            if let Ok(v) = crate::core::market::get_json(&prewarm_http, &url).await {
+            if let Ok(v) = crate::venues::common::get_json_with_cooldown(
+                &prewarm_http,
+                &url,
+                &cool_down,
+                "Arcus",
+                false,
+            )
+            .await
+            {
                 let rows = super::order::parse_all_market_rows(&v);
                 if !rows.is_empty() {
                     let now = Instant::now();

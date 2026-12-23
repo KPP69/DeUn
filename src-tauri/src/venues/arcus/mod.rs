@@ -168,6 +168,10 @@ impl Venue for ArcusVenue {
         }
     }
 
+    fn order_rate_limit_per_min(&self) -> usize {
+        60
+    }
+
     fn mux_endpoint(&self) -> Option<(crate::core::stream_kind::StreamKind, &'static str)> {
         Some((
             crate::core::stream_kind::StreamKind::Arcus,

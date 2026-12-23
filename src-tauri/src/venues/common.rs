@@ -119,10 +119,12 @@ pub fn apply_flash0_stickiness<T: Clone>(
     }
 }
 
+type CoolDownState = Option<(Instant, Option<i64>)>;
+
 /// Shared 418/429/5xx cool-down gate across REST-polled venues.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct CoolDown {
-    state: Mutex<Option<(Instant, Option<i64>)>>,
+    state: Arc<Mutex<CoolDownState>>,
 }
 
 impl CoolDown {
@@ -179,6 +181,61 @@ impl CoolDown {
     pub(crate) fn set_for_test(&self, until: Option<Instant>, code: Option<i64>) {
         *self.state.lock().unwrap_or_else(|e| e.into_inner()) = until.map(|u| (u, code));
     }
+}
+
+pub(crate) async fn get_json_with_cooldown(
+    http: &reqwest::Client,
+    url: &str,
+    cool_down: &CoolDown,
+    venue_name: &str,
+    include_5xx: bool,
+) -> VenueResult<serde_json::Value> {
+    cool_down.check(venue_name)?;
+    let resp = crate::net::send_read(|| http.get(url))
+        .await
+        .map_err(|e| VenueError::transport(format!("{venue_name} GET failed: {e}")))?;
+    let status = resp.status();
+    if !status.is_success() {
+        cool_down.note_http_status(status, include_5xx);
+        let code = status.as_u16();
+        let body = resp.text().await.unwrap_or_default();
+        let msg = format!("{venue_name} HTTP {code}: {body}");
+        if code == 418 || code == 429 {
+            return Err(VenueError::rate_limited(Some(code as i64), msg));
+        }
+        return Err(VenueError::transport(msg));
+    }
+    resp.json::<serde_json::Value>()
+        .await
+        .map_err(|e| VenueError::transport(format!("{venue_name} JSON decode failed: {e}")))
+}
+
+pub(crate) async fn post_json_with_cooldown(
+    http: &reqwest::Client,
+    url: &str,
+    body: &serde_json::Value,
+    cool_down: &CoolDown,
+    venue_name: &str,
+    include_5xx: bool,
+) -> VenueResult<serde_json::Value> {
+    cool_down.check(venue_name)?;
+    let resp = crate::net::send_read(|| http.post(url).json(body))
+        .await
+        .map_err(|e| VenueError::transport(format!("{venue_name} POST failed: {e}")))?;
+    let status = resp.status();
+    if !status.is_success() {
+        cool_down.note_http_status(status, include_5xx);
+        let code = status.as_u16();
+        let body = resp.text().await.unwrap_or_default();
+        let msg = format!("{venue_name} HTTP {code}: {body}");
+        if code == 418 || code == 429 {
+            return Err(VenueError::rate_limited(Some(code as i64), msg));
+        }
+        return Err(VenueError::transport(msg));
+    }
+    resp.json::<serde_json::Value>()
+        .await
+        .map_err(|e| VenueError::transport(format!("{venue_name} JSON decode failed: {e}")))
 }
 
 
@@ -424,6 +481,21 @@ mod tests {
         assert_eq!(format_decimal(dec!(-0.000)), "0");
         assert_eq!(format_decimal(dec!(0.00000001)), "0.00000001");
         assert_eq!(format_decimal(dec!(-12.3400)), "-12.34");
+    }
+
+    #[tokio::test]
+    async fn get_json_with_cooldown_fails_fast_when_active() {
+        let cool_down = CoolDown::new();
+        cool_down.set_for_test(Some(Instant::now() + Duration::from_secs(60)), Some(429));
+        let http = reqwest::Client::new();
+        // Unreachable local URL: must fail fast with RateLimited from CoolDown without sending HTTP.
+        let err = get_json_with_cooldown(&http, "http://127.0.0.1:1/never", &cool_down, "MockVenue", false)
+            .await
+            .expect_err("expected cooldown error");
+        assert!(
+            matches!(err, VenueError::RateLimited { code: Some(429), .. }),
+            "expected RateLimited(429), got {err:?}"
+        );
     }
 
     #[test]
@@ -1419,6 +1491,10 @@ impl VenueBase {
         F: FnMut(&crate::core::types::TradeInfo, Instant),
     {
         let ws_healthy = self.ws_healthy();
+        // Intentionally scoped per call / per WS frame (not persistent on self):
+        // reconnecting replays the same anonymous fills in the same frame order,
+        // so resetting occurrences per frame preserves reconnect replay idempotency
+        // while still disambiguating identical fills inside a single frame.
         let mut anon_occ: std::collections::HashMap<String, u32> = std::collections::HashMap::new();
         let mut any_applied = false;
         let mut latest_live = None;

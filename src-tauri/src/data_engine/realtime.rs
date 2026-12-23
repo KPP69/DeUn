@@ -164,9 +164,10 @@ pub(crate) fn exchange_mux_endpoint(exchange_id: &str) -> Option<(StreamKind, &'
 pub(crate) fn public_heartbeat_frame(kind: StreamKind) -> Message {
     match kind {
         StreamKind::Hyperliquid => Message::Text(r#"{"method":"ping"}"#.to_string().into()),
-        StreamKind::Lighter | StreamKind::Arcus => {
+        StreamKind::Lighter | StreamKind::Arcus | StreamKind::Arch => {
             Message::Ping(Default::default())
         }
+        StreamKind::Popdex => Message::Text("ping".to_string().into()),
     }
 }
 
@@ -198,6 +199,14 @@ pub(crate) fn build_subscribe_msg(
                 "channel": "l2Orderbook",
                 "id": symbol,
                 "nLevels": 20
+            })
+            .to_string(),
+        ),
+        StreamKind::Arch => None,
+        StreamKind::Popdex => Some(
+            serde_json::json!({
+                "op": "subscribe",
+                "args": [{ "category": "Futures", "topic": "books50", "symbol": symbol }]
             })
             .to_string(),
         ),
@@ -234,6 +243,14 @@ pub(crate) fn build_unsubscribe_msg(
             })
             .to_string(),
         ),
+        StreamKind::Arch => None,
+        StreamKind::Popdex => Some(
+            serde_json::json!({
+                "op": "unsubscribe",
+                "args": [{ "category": "Futures", "topic": "books50", "symbol": symbol }]
+            })
+            .to_string(),
+        ),
     }
 }
 
@@ -253,6 +270,15 @@ fn classify_control_frame(kind: StreamKind, v: &serde_json::Value) -> ControlAct
         StreamKind::Arcus => match v.get("type").and_then(|t| t.as_str()) {
             Some("ping") => ControlAction::ReplyText(r#"{"type":"pong"}"#),
             Some("pong") | Some("subscribed") | Some("unsubscribed") => ControlAction::Ignore,
+            _ => ControlAction::Data,
+        },
+        StreamKind::Arch => match v.get("type").and_then(|t| t.as_str()) {
+            Some("subscribed") | Some("settled") | Some("trade") => ControlAction::Ignore,
+            Some("halted") | Some("lagged") => ControlAction::ReconnectNow,
+            _ => ControlAction::Data,
+        },
+        StreamKind::Popdex => match v.get("event").and_then(|t| t.as_str()) {
+            Some("subscribe") | Some("unsubscribe") => ControlAction::Ignore,
             _ => ControlAction::Data,
         },
     }
@@ -377,6 +403,7 @@ fn route_mux_symbol(
     kind: StreamKind,
     v: &serde_json::Value,
     lighter_id_to_sym: &HashMap<u64, String>,
+    arch_id_to_sym: &HashMap<u16, (String, f64)>,
 ) -> Option<String> {
     match kind {
         StreamKind::Hyperliquid => v
@@ -393,6 +420,13 @@ fn route_mux_symbol(
             lighter_id_to_sym.get(&id).cloned()
         }
         StreamKind::Arcus => v.get("id").and_then(|s| s.as_str()).map(|s| s.to_string()),
+        StreamKind::Arch => crate::venues::arch::stream::parse_arch_quote(v)
+            .and_then(|q| arch_id_to_sym.get(&q.market).map(|(sym, _)| sym.clone())),
+        StreamKind::Popdex => v
+            .get("arg")
+            .and_then(|a| a.get("symbol"))
+            .and_then(|s| s.as_str())
+            .map(|s| s.to_string()),
     }
 }
 
@@ -947,6 +981,20 @@ impl RealtimeEngine {
 
         let (mut write, mut read) = stream.split();
         let alive_handle = self.exchange_alive_handle(exchange_id);
+        fn arch_collateral_scale_from_instrument(ins: &crate::core::market::Instrument) -> Option<f64> {
+            let tick = ins.tick_size.filter(|t| t.is_finite() && *t > 0.0)?;
+            let step = ins.step_size.filter(|s| s.is_finite() && *s > 0.0)?;
+            let raw = 1.0 / (tick * step);
+            let decimals = raw.log10().round();
+            if decimals.is_finite() && (0.0..=18.0).contains(&decimals) {
+                let scale = 10f64.powi(decimals as i32);
+                if (raw / scale - 1.0).abs() < 1e-3 {
+                    return Some(scale);
+                }
+            }
+            None
+        }
+
         struct MuxSubCtx<'a> {
             kind: StreamKind,
             exchange_id: &'a str,
@@ -957,6 +1005,10 @@ impl RealtimeEngine {
             pending_lighter_set: HashSet<String>,
             lighter_id_to_sym: HashMap<u64, String>,
             lighter_sym_to_id: HashMap<String, u64>,
+            arch_id_to_sym: HashMap<u16, (String, f64)>,
+            arch_sym_to_id: HashMap<String, u16>,
+            arch_pending_lot_updates: HashMap<u16, u64>,
+            arch_collateral_scale: f64,
         }
         impl<'a> MuxSubCtx<'a> {
             fn enqueue_pending_lighter(&mut self, sym: &str) {
@@ -1004,6 +1056,41 @@ impl RealtimeEngine {
                 S: futures_util::Sink<Message, Error = tokio_tungstenite::tungstenite::Error>
                     + Unpin,
             {
+                if self.kind == StreamKind::Arch {
+                    let info = self.catalog.get_exact(self.exchange_id, sym);
+                    if let Some(scale) = info.as_ref().and_then(arch_collateral_scale_from_instrument)
+                    {
+                        self.arch_collateral_scale = scale;
+                    }
+                    let mid = info
+                        .as_ref()
+                        .and_then(|r| r.market_id)
+                        .and_then(|id| u16::try_from(id).ok());
+                    let tick = info
+                        .as_ref()
+                        .and_then(|r| r.tick_size)
+                        .filter(|t| t.is_finite() && *t > 0.0);
+                    if let (Some(id), Some(mut tick_size)) = (mid, tick) {
+                        if let Some(pending_lots) = self.arch_pending_lot_updates.remove(&id) {
+                            let pending_tick = pending_lots as f64 / self.arch_collateral_scale;
+                            if pending_tick.is_finite() && pending_tick > 0.0 {
+                                tick_size = pending_tick;
+                                self.catalog.update_tick_size_by_market_id(
+                                    self.exchange_id,
+                                    id as u64,
+                                    pending_tick,
+                                );
+                            }
+                        }
+                        self.arch_id_to_sym.insert(id, (sym.to_string(), tick_size));
+                        self.arch_sym_to_id.insert(sym.to_string(), id);
+                        self.remove_pending_lighter(sym);
+                        self.subscribed.insert(sym.to_string());
+                        return Ok(true);
+                    }
+                    self.enqueue_pending_lighter(sym);
+                    return Ok(false);
+                }
                 let Some(msg) = self.build_sub(sym) else {
                     return Ok(false);
                 };
@@ -1052,6 +1139,10 @@ impl RealtimeEngine {
             pending_lighter_set: HashSet::new(),
             lighter_id_to_sym: HashMap::new(),
             lighter_sym_to_id: HashMap::new(),
+            arch_id_to_sym: HashMap::new(),
+            arch_sym_to_id: HashMap::new(),
+            arch_pending_lot_updates: HashMap::new(),
+            arch_collateral_scale: 1_000_000.0,
         };
         let mut books: HashMap<String, BookState> = HashMap::new();
         let mut slots: HashMap<String, Arc<crate::bus::BookSlot>> = HashMap::new();
@@ -1072,6 +1163,16 @@ impl RealtimeEngine {
             .collect();
         if initial_syms.is_empty() {
             return Ok(());
+        }
+
+        // Arch's WS accepts ONLY ONE subscribe message per connection, streaming quotes for ALL markets.
+        if kind == StreamKind::Arch {
+            crate::net::ws::ws_send_timeout(
+                &mut write,
+                Message::Text(r#"{"subscribe":"public"}"#.to_string().into()),
+            )
+            .await
+            .map_err(|e| (format!("订阅发送失败：{e}"), false))?;
         }
 
         // Smooth initial subscription in chunks of 5 with 50ms pacing to avoid burst disconnects.
@@ -1112,7 +1213,8 @@ impl RealtimeEngine {
         heartbeat_tick.tick().await;
         let mut pending_tick = tokio::time::interval(Duration::from_secs(2));
         pending_tick.tick().await;
-        let mut last_rx = std::time::Instant::now();
+        let silence_sleep = tokio::time::sleep(READ_SILENCE_TIMEOUT);
+        tokio::pin!(silence_sleep);
         let mut pending_dynamic_subs: std::collections::VecDeque<String> =
             std::collections::VecDeque::new();
         let mut pending_dynamic_set: HashSet<String> = HashSet::new();
@@ -1124,10 +1226,10 @@ impl RealtimeEngine {
 
         loop {
             tokio::select! {
+                _ = &mut silence_sleep => {
+                    return Err(("公共行情流 45 秒无收包（半开连接），主动重连".to_string(), false));
+                }
                 _ = heartbeat_tick.tick() => {
-                    if last_rx.elapsed() >= READ_SILENCE_TIMEOUT {
-                        return Err(("公共行情流 45 秒无收包（半开连接），主动重连".to_string(), false));
-                    }
                     if let Err(e) = crate::net::ws::ws_send_timeout(&mut write, public_heartbeat_frame(kind)).await {
                         return Err((format!("心跳发送失败：{e}"), false));
                     }
@@ -1196,6 +1298,9 @@ impl RealtimeEngine {
                                 if let Some(id) = mid {
                                     sub_ctx.lighter_id_to_sym.remove(&id);
                                 }
+                                if let Some(arch_id) = sub_ctx.arch_sym_to_id.remove(&sym) {
+                                    sub_ctx.arch_id_to_sym.remove(&arch_id);
+                                }
                                 let id = sub_ctx.req_id;
                                 sub_ctx.req_id += 1;
                                 if let Some(unsub) = build_unsubscribe_msg(kind, &sym, mid, id) {
@@ -1211,7 +1316,9 @@ impl RealtimeEngine {
                     }
                 }
                 msg = read.next() => {
-                    last_rx = std::time::Instant::now();
+                    silence_sleep
+                        .as_mut()
+                        .reset(tokio::time::Instant::now() + READ_SILENCE_TIMEOUT);
                     match msg {
                         Some(Ok(Message::Text(text))) => {
                             alive_handle.store(now_ms(), Ordering::Relaxed);
@@ -1341,6 +1448,53 @@ impl RealtimeEngine {
                                     }
                                     continue;
                                 }
+                            } else if kind == StreamKind::Arch {
+                                if let Some(q) = crate::venues::arch::stream::try_parse_arch_quote_str(text.as_str()) {
+                                    if let Some((sym, tick_size)) = sub_ctx.arch_id_to_sym.get(&q.market) {
+                                        if sub_ctx.subscribed.contains(sym) {
+                                            let bid_usd = q.bid_atoms as f64 * *tick_size;
+                                            let ask_usd = q.ask_atoms as f64 * *tick_size;
+                                            if bid_usd.is_finite()
+                                                && ask_usd.is_finite()
+                                                && bid_usd > 0.0
+                                                && ask_usd > 0.0
+                                                && bid_usd < ask_usd
+                                            {
+                                                scratch_bids.clear();
+                                                scratch_bids.push((bid_usd, 1.0));
+                                                scratch_asks.clear();
+                                                scratch_asks.push((ask_usd, 1.0));
+                                                let key = (exchange_id.to_string(), sym.clone());
+                                                let book = books.entry(sym.clone()).or_default();
+                                                if let Err(gap) = book.apply_snapshot(&scratch_bids, &scratch_asks) {
+                                                    book.clear();
+                                                    self.clear_stream_state(&key);
+                                                    self.bus.log(
+                                                        "warn",
+                                                        "行情",
+                                                        format!(
+                                                            "[公共 WS] {} {} 快照异常（{gap}），已清空盘口等待重连/新快照",
+                                                            crate::core::util::exchange_label(&key.0),
+                                                            key.1
+                                                        ),
+                                                    );
+                                                } else {
+                                                    let slot = Arc::clone(
+                                                        slots
+                                                            .entry(sym.clone())
+                                                            .or_insert_with(|| self.bus.get_or_register_slot(&key.0, &key.1)),
+                                                    );
+                                                    self.publish_slot_if_wanted(
+                                                        &key,
+                                                        &slot,
+                                                        book.to_book(&key.0, &key.1, 10, now_ms()),
+                                                    );
+                                                }
+                                            }
+                                        }
+                                    }
+                                    continue;
+                                }
                             }
                             let v: serde_json::Value = match serde_json::from_str(text.as_str()) {
                                 Ok(v) => v,
@@ -1354,7 +1508,12 @@ impl RealtimeEngine {
                                     continue;
                                 }
                                 ControlAction::ReconnectNow => {
-                                    return Err(("服务端通知切流（shutdown）".to_string(), true));
+                                    let reason = if kind == StreamKind::Arch {
+                                        "服务端通知暂停或滞后（halted/lagged）"
+                                    } else {
+                                        "服务端通知切流（shutdown）"
+                                    };
+                                    return Err((reason.to_string(), true));
                                 }
                                 ControlAction::Ignore => continue,
                                 ControlAction::Data => {}
@@ -1381,10 +1540,42 @@ impl RealtimeEngine {
                                 }
                                 continue;
                             }
+                            if kind == StreamKind::Arch {
+                                if let Some((market_id, lots_per_unit)) =
+                                    crate::venues::arch::stream::parse_arch_lot_update(&v)
+                                {
+                                    let scale = self
+                                        .catalog
+                                        .symbol_for_market_id("arch", market_id as u64)
+                                        .and_then(|sym| self.catalog.get_exact("arch", &sym))
+                                        .and_then(|ins| arch_collateral_scale_from_instrument(&ins))
+                                        .unwrap_or(sub_ctx.arch_collateral_scale);
+                                    sub_ctx.arch_collateral_scale = scale;
+                                    let new_tick = lots_per_unit as f64 / scale;
+                                    if new_tick.is_finite() && new_tick > 0.0 {
+                                        if let Some((_, tick_size)) =
+                                            sub_ctx.arch_id_to_sym.get_mut(&market_id)
+                                        {
+                                            *tick_size = new_tick;
+                                        } else {
+                                            sub_ctx
+                                                .arch_pending_lot_updates
+                                                .insert(market_id, lots_per_unit);
+                                        }
+                                        self.catalog.update_tick_size_by_market_id(
+                                            "arch",
+                                            market_id as u64,
+                                            new_tick,
+                                        );
+                                    }
+                                    continue;
+                                }
+                            }
                             let Some(sym) = route_mux_symbol(
                                 kind,
                                 &v,
                                 &sub_ctx.lighter_id_to_sym,
+                                &sub_ctx.arch_id_to_sym,
                             ) else {
                                 continue;
                             };
@@ -1707,6 +1898,66 @@ impl RealtimeEngine {
                 }
                 FrameAction::Publish(book.to_book(&key.0, &key.1, 10, now_ms()))
             }
+            StreamKind::Arch => {
+                let Some(q) = crate::venues::arch::stream::parse_arch_quote(v) else {
+                    return FrameAction::None;
+                };
+                let Some(tick_size) = self
+                    .catalog
+                    .get_exact(&key.0, &key.1)
+                    .and_then(|r| r.tick_size)
+                    .filter(|t| t.is_finite() && *t > 0.0)
+                else {
+                    return FrameAction::None;
+                };
+                let bid_usd = q.bid_atoms as f64 * tick_size;
+                let ask_usd = q.ask_atoms as f64 * tick_size;
+                if !bid_usd.is_finite()
+                    || !ask_usd.is_finite()
+                    || bid_usd <= 0.0
+                    || ask_usd <= 0.0
+                    || bid_usd >= ask_usd
+                {
+                    return FrameAction::None;
+                }
+                let bids = [(bid_usd, 1.0)];
+                let asks = [(ask_usd, 1.0)];
+                if let Err(gap) = book.apply_snapshot(&bids, &asks) {
+                    book.clear();
+                    self.clear_stream_state(key);
+                    self.bus.log(
+                        "warn",
+                        "行情",
+                        format!(
+                            "[公共 WS] {} {} 快照异常（{gap}），已清空盘口等待重连/新快照",
+                            crate::core::util::exchange_label(&key.0),
+                            key.1
+                        ),
+                    );
+                    return FrameAction::None;
+                }
+                FrameAction::Publish(book.to_book(&key.0, &key.1, 10, now_ms()))
+            }
+            StreamKind::Popdex => {
+                let Some((_, bids, asks)) = crate::venues::popdex::stream::parse_popdex_book(v) else {
+                    return FrameAction::None;
+                };
+                if let Err(gap) = book.apply_snapshot(&bids, &asks) {
+                    book.clear();
+                    self.clear_stream_state(key);
+                    self.bus.log(
+                        "warn",
+                        "行情",
+                        format!(
+                            "[公共 WS] {} {} 快照异常（{gap}），已清空盘口等待重连/新快照",
+                            crate::core::util::exchange_label(&key.0),
+                            key.1
+                        ),
+                    );
+                    return FrameAction::None;
+                }
+                FrameAction::Publish(book.to_book(&key.0, &key.1, 10, now_ms()))
+            }
         }
     }
 }
@@ -1793,15 +2044,18 @@ mod tests {
     }
 
     #[test]
-    fn mux_routes_all_three_exchange_kinds() {
+    fn mux_routes_all_exchange_kinds() {
         let mut lighter_map = HashMap::new();
         lighter_map.insert(42u64, "SOXL".to_string());
+        let mut arch_map = HashMap::new();
+        arch_map.insert(7u16, ("AAPL".to_string(), 0.01));
 
         assert_eq!(
             route_mux_symbol(
                 StreamKind::Hyperliquid,
                 &val(r#"{"channel":"l2Book","data":{"coin":"io:NVDA"}}"#),
-                &lighter_map
+                &lighter_map,
+                &arch_map,
             )
             .as_deref(),
             Some("io:NVDA")
@@ -1810,7 +2064,8 @@ mod tests {
             route_mux_symbol(
                 StreamKind::Lighter,
                 &val(r#"{"type":"update/order_book","channel":"order_book:42"}"#),
-                &lighter_map
+                &lighter_map,
+                &arch_map,
             )
             .as_deref(),
             Some("SOXL")
@@ -1819,10 +2074,60 @@ mod tests {
             route_mux_symbol(
                 StreamKind::Arcus,
                 &val(r#"{"type":"channel_data","channel":"l2Orderbook","id":"BTC-USD"}"#),
-                &lighter_map
+                &lighter_map,
+                &arch_map,
             )
             .as_deref(),
             Some("BTC-USD")
+        );
+        assert_eq!(
+            route_mux_symbol(
+                StreamKind::Arch,
+                &val(r#"{"type":"quote","market":7,"bid":10000,"ask":10005}"#),
+                &lighter_map,
+                &arch_map,
+            )
+            .as_deref(),
+            Some("AAPL")
+        );
+    }
+
+    #[test]
+    fn arch_control_frames_and_subscribe_helpers() {
+        assert_eq!(
+            build_subscribe_msg(StreamKind::Arch, "AAPL", Some(7), 1),
+            None
+        );
+        assert_eq!(
+            build_unsubscribe_msg(StreamKind::Arch, "AAPL", Some(7), 1),
+            None
+        );
+        assert_eq!(
+            classify_control_frame(StreamKind::Arch, &val(r#"{"type":"subscribed"}"#)),
+            ControlAction::Ignore
+        );
+        assert_eq!(
+            classify_control_frame(StreamKind::Arch, &val(r#"{"type":"settled"}"#)),
+            ControlAction::Ignore
+        );
+        assert_eq!(
+            classify_control_frame(StreamKind::Arch, &val(r#"{"type":"trade"}"#)),
+            ControlAction::Ignore
+        );
+        assert_eq!(
+            classify_control_frame(StreamKind::Arch, &val(r#"{"type":"halted"}"#)),
+            ControlAction::ReconnectNow
+        );
+        assert_eq!(
+            classify_control_frame(StreamKind::Arch, &val(r#"{"type":"lagged"}"#)),
+            ControlAction::ReconnectNow
+        );
+        assert_eq!(
+            classify_control_frame(
+                StreamKind::Arch,
+                &val(r#"{"type":"quote","market":7,"bid":100,"ask":101}"#)
+            ),
+            ControlAction::Data
         );
     }
 
@@ -2029,7 +2334,7 @@ mod tests {
             Message::Text(txt) => assert_eq!(txt.as_str(), r#"{"method":"ping"}"#),
             other => panic!("Hyperliquid must send JSON ping, got {other:?}"),
         }
-        for kind in [StreamKind::Lighter, StreamKind::Arcus] {
+        for kind in [StreamKind::Lighter, StreamKind::Arcus, StreamKind::Arch] {
             assert!(
                 matches!(public_heartbeat_frame(kind), Message::Ping(_)),
                 "{kind:?} must use WS protocol Ping, never JSON ping"

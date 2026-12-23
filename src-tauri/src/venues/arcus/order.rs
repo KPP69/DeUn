@@ -143,10 +143,19 @@ pub fn to_quantums(size: f64, step_size: f64) -> Result<i64, String> {
     }
     let q = s / t;
     if q.fract() != Decimal::ZERO {
-        return Err(format!("数量 {size} 不是 step {step_size} 的倍数"));
+        return Err(format!(
+            "数量 {} 不是 step {} 的倍数",
+            crate::core::util::fmt_price_or_qty(size),
+            crate::core::util::fmt_price_or_qty(step_size)
+        ));
     }
-    q.to_i64()
-        .ok_or_else(|| format!("quantum 数超出范围：{size} / {step_size}"))
+    q.to_i64().ok_or_else(|| {
+        format!(
+            "quantum 数超出范围：{} / {}",
+            crate::core::util::fmt_price_or_qty(size),
+            crate::core::util::fmt_price_or_qty(step_size)
+        )
+    })
 }
 
 /// Arcus order status → our `OrderStatus`. `filled` is the
@@ -708,6 +717,24 @@ async fn await_arcus_cancel_settle<'a>(
     }
 }
 
+fn align_order_price_for_market(
+    market: &MarketRow,
+    price: f64,
+    is_buy: bool,
+    is_taker: bool,
+) -> VenueResult<(f64, Decimal, f64)> {
+    let tick = tick_for_price(&market.tick_tiers, price)
+        .ok_or_else(|| VenueError::rejected("无法下单：该标的无可用 tick 档位".to_string()))?;
+    let rounded_dec = align_price_decimal(price, tick, is_buy, is_taker);
+    let rounded = rounded_dec.to_f64().unwrap_or(0.0);
+    if rounded <= 0.0 {
+        return Err(VenueError::rejected(
+            "归整后价格不大于 0，无法下单".to_string(),
+        ));
+    }
+    Ok((tick, rounded_dec, rounded))
+}
+
 impl ArcusAdapter {
     /// The market row for `symbol` (Stale-While-Revalidate, 60s TTL):
     /// returns cached specs immediately with 0 blocking REST even past TTL,
@@ -716,13 +743,19 @@ impl ArcusAdapter {
         Ok(self.market_row_with_freshness(symbol).await?.0)
     }
 
-    async fn fetch_market_row(http: &reqwest::Client, sym: &str) -> VenueResult<MarketRow> {
-        let v = crate::core::market::get_json(
+    async fn fetch_market_row(
+        http: &reqwest::Client,
+        cool_down: &crate::venues::common::CoolDown,
+        sym: &str,
+    ) -> VenueResult<MarketRow> {
+        let v = crate::venues::common::get_json_with_cooldown(
             http,
             &format!("{ARCUS_REST_URL}/v1/markets?market={sym}"),
+            cool_down,
+            "Arcus",
+            false,
         )
-        .await
-        .map_err(VenueError::transport)?;
+        .await?;
         parse_market_row(&v, sym).ok_or_else(|| {
             VenueError::rejected(format!("无法下单：标的 {sym} 未在 Arcus 上线"))
         })
@@ -730,16 +763,18 @@ impl ArcusAdapter {
 
     async fn market_row_with_freshness(&self, symbol: &str) -> VenueResult<(Arc<MarketRow>, bool)> {
         let http = self.http();
+        let cool_down = self.cool_down.clone();
         market_row_swr_with_freshness(&self.markets, &self.markets_refreshing, symbol, move |sym| {
             let http = http.clone();
-            async move { Self::fetch_market_row(&http, &sym).await }
+            let cool_down = cool_down.clone();
+            async move { Self::fetch_market_row(&http, &cool_down, &sym).await }
         })
         .await
     }
 
     async fn refresh_market_row_sync(&self, symbol: &str) -> VenueResult<Arc<MarketRow>> {
         let http = self.http();
-        let row = Arc::new(Self::fetch_market_row(&http, symbol).await?);
+        let row = Arc::new(Self::fetch_market_row(&http, &self.cool_down, symbol).await?);
         self.markets
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -911,8 +946,13 @@ impl ArcusAdapter {
         leg: &PreparedTpslLeg,
         ts: i64,
     ) -> Order {
-        let mut info =
-            self.parse_place_response(resp, req, leg.rounded_dec.to_f64().unwrap_or(0.0), ts);
+        let mut info = self.parse_place_response(
+            resp,
+            req,
+            leg.rounded_dec.to_f64().unwrap_or(0.0),
+            ts,
+            &leg.cloid,
+        );
         info.trigger_px = Some(leg.trigger_dec.to_f64().unwrap_or(0.0));
         info.tpsl = Some(leg.tpsl.to_string());
         info.reduce_only = true;
@@ -1039,16 +1079,9 @@ impl ArcusAdapter {
             .filter(|p| p.is_finite() && *p > 0.0)
             .ok_or_else(|| VenueError::rejected("下单必须有大于 0 的价格".to_string()))?;
         let (mut market, mut mark_fresh) = self.market_row_with_freshness(&req.symbol).await?;
-        let tick = tick_for_price(&market.tick_tiers, price)
-            .ok_or_else(|| VenueError::rejected("无法下单：该标的无可用 tick 档位".to_string()))?;
         let is_taker = matches!(req.order_type.as_str(), "ioc" | "market");
-        let rounded_dec = align_price_decimal(price, tick, side == 0, is_taker);
-        let rounded = rounded_dec.to_f64().unwrap_or(0.0);
-        if rounded <= 0.0 {
-            return Err(VenueError::rejected(
-                "归整后价格不大于 0，无法下单".to_string(),
-            ));
-        }
+        let (mut tick, mut rounded_dec, mut rounded) =
+            align_order_price_for_market(&market, price, side == 0, is_taker)?;
         if !req.reduce_only
             && market.mark_price > 0.0
             && (rounded - market.mark_price).abs() / market.mark_price > 0.10
@@ -1057,6 +1090,8 @@ impl ArcusAdapter {
                 if let Ok(fresh) = self.refresh_market_row_sync(&req.symbol).await {
                     market = fresh;
                     mark_fresh = true;
+                    (tick, rounded_dec, rounded) =
+                        align_order_price_for_market(&market, price, side == 0, is_taker)?;
                 }
             }
             if !mark_fresh {
@@ -1125,9 +1160,13 @@ impl ArcusAdapter {
                 (ts, v)
             }
         };
-        Ok(Order::from(
-            &self.parse_place_response(&v, &req, rounded, ts),
-        ))
+        Ok(Order::from(&self.parse_place_response(
+            &v,
+            &req,
+            rounded,
+            ts,
+            validated_cloid.as_deref().unwrap_or(""),
+        )))
     }
 
     /// A place response → the canonical record. A 202 ACK carries no
@@ -1138,6 +1177,7 @@ impl ArcusAdapter {
         req: &OrderRequest,
         price: f64,
         ts_ns: i64,
+        cloid: &str,
     ) -> OrderInfo {
         let v = v.get("order").unwrap_or(v);
         let status_raw = v["status"].as_str().unwrap_or("");
@@ -1152,7 +1192,7 @@ impl ArcusAdapter {
             .unwrap_or_else(|| f64_from(&v["avgPrice"]));
         OrderInfo {
             order_id: id_str(&v["orderId"]),
-            client_order_id: req.client_order_id.clone().unwrap_or_default(),
+            client_order_id: cloid.to_string(),
             exchange_id: self.id.clone(),
             account_id: self.account_id.clone(),
             symbol: req.symbol.clone(),
@@ -2563,7 +2603,7 @@ mod tests {
             trigger_slippage_bps: None,
         };
         let ack = json!({"orderId": "ord-1", "status": "FILLED", "filledSize": "0.1"});
-        let info = a.parse_place_response(&ack, &req, 90000.0, 1_000_000_000);
+        let info = a.parse_place_response(&ack, &req, 90000.0, 1_000_000_000, "0x01");
         assert_eq!(info.average_fill_price, None);
     }
 
@@ -2708,7 +2748,7 @@ mod tests {
                 "averageFillPrice": "91234.5"
             }
         });
-        let info = a.parse_place_response(&nested_ack, &req, 92000.0, 2_000_000_000);
+        let info = a.parse_place_response(&nested_ack, &req, 92000.0, 2_000_000_000, "0x02");
         assert_eq!(info.order_id, "ord-nested-1");
         assert_eq!(info.status, OrderStatus::Filled);
         assert!((info.filled_quantity - 0.25).abs() < 1e-9);
@@ -2747,5 +2787,68 @@ mod tests {
             {"market": "SOL-USD", "amount": "-0.10", "time": 1_700_003_600_000i64}
         ]);
         assert_eq!(super::parse_arcus_funding_payments(&bare, "SOL-USD", 0).len(), 1);
+    }
+
+    #[test]
+    fn parse_place_response_uses_passed_lowercased_cloid() {
+        let a = adapter();
+        let req = OrderRequest {
+            exchange_id: "arcus".into(),
+            account_id: "acc-1".into(),
+            symbol: "BTC-USD".into(),
+            side: "buy".into(),
+            order_type: "limit".into(),
+            quantity: 0.1,
+            price: Some(90000.0),
+            client_order_id: Some("0xABCDEF".into()),
+            reduce_only: false,
+            trigger_px: None,
+            tpsl: None,
+            is_market: None,
+            trigger_is_market: None,
+            trigger_slippage_bps: None,
+        };
+        let validated = super::validate_arcus_cloid("0xABCDEF").unwrap();
+        let cloid = validated.as_deref().unwrap_or("");
+        let ack = json!({"orderId": "ord-cloid-1", "status": "OPEN"});
+        let info = a.parse_place_response(&ack, &req, 90000.0, 3_000_000_000, cloid);
+        assert_eq!(info.client_order_id, "0xabcdef");
+    }
+
+    #[test]
+    fn align_order_price_for_market_recomputes_tick_after_refresh() {
+        let stale = super::MarketRow {
+            market_id: 1,
+            tick_size: 0.1,
+            step_size: 0.001,
+            tick_tiers: vec![super::TickTier {
+                up_to_price: None,
+                tick: 0.1,
+            }],
+            mark_price: 100.0,
+        };
+        let fresh = super::MarketRow {
+            market_id: 1,
+            tick_size: 0.1,
+            step_size: 0.001,
+            tick_tiers: vec![super::TickTier {
+                up_to_price: None,
+                tick: 0.5,
+            }],
+            mark_price: 120.0,
+        };
+        let (stale_tick, stale_dec, stale_rounded) =
+            super::align_order_price_for_market(&stale, 120.34, true, false).unwrap();
+        assert!((stale_tick - 0.1).abs() < 1e-12);
+        assert_eq!(super::format_decimal(stale_dec), "120.3");
+        assert!((stale_rounded - 120.3).abs() < 1e-12);
+
+        let (fresh_tick, fresh_dec, fresh_rounded) =
+            super::align_order_price_for_market(&fresh, 120.34, true, false).unwrap();
+        assert!((fresh_tick - 0.5).abs() < 1e-12);
+        assert_eq!(super::format_decimal(fresh_dec), "120");
+        assert!((fresh_rounded - 120.0).abs() < 1e-12);
+        let p = super::to_ticks_for_tier(fresh_dec, fresh_tick, fresh.tick_size).unwrap();
+        assert_eq!(p, 1200);
     }
 }

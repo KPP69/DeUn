@@ -58,6 +58,13 @@ impl VenueError {
         Self::Transport(msg.into())
     }
 
+    pub fn rate_limited(code: Option<i64>, msg: impl Into<String>) -> Self {
+        Self::RateLimited {
+            code,
+            msg: msg.into(),
+        }
+    }
+
     pub fn unsupported(op: &'static str) -> Self {
         Self::Unsupported(op)
     }
@@ -97,8 +104,8 @@ pub enum OrderErrorKind {
 }
 
 /// True when `code` appears in `haystack` without being embedded inside a
-/// longer numeric literal (e.g., `"429"` must not match `"429.50"` or `"184290123"`).
-fn contains_code_token(haystack: &str, code: &str) -> bool {
+/// longer numeric literal (e.g., `"429"` must not match `"429.50"`, `"$418"`, or `"184290123"`).
+pub(crate) fn contains_code_token(haystack: &str, code: &str) -> bool {
     let bytes = haystack.as_bytes();
     let code_bytes = code.as_bytes();
     if code_bytes.is_empty() || code_bytes.len() > bytes.len() {
@@ -114,7 +121,7 @@ fn contains_code_token(haystack: &str, code: &str) -> bool {
         } else {
             let prev = bytes[start - 1];
             if starts_with_digit {
-                !prev.is_ascii_alphanumeric() && prev != b'.' && prev != b'-'
+                !prev.is_ascii_alphanumeric() && prev != b'.' && prev != b'-' && prev != b'$'
             } else {
                 !prev.is_ascii_alphanumeric()
             }
@@ -135,15 +142,27 @@ fn contains_code_token(haystack: &str, code: &str) -> bool {
 }
 
 /// Classify an order error string from any supported venue (Hyperliquid,
-/// Lighter, RH Lighter, Entropy, Arcus) or local execution checks.
+/// Lighter, RH Lighter, Entropy, Arcus, Arch, PopDEX) or local execution checks.
 pub fn classify_order_error(err: &str) -> OrderErrorKind {
     let lower = err.to_ascii_lowercase();
     if contains_code_token(&lower, "429")
+        || contains_code_token(&lower, "418")
+        || contains_code_token(&lower, "23000")
+        || contains_code_token(&lower, "-32001")
+        || contains_code_token(&lower, "-32002")
+        || contains_code_token(&lower, "50009")
+        || contains_code_token(&lower, "50011")
+        || contains_code_token(&lower, "10800")
+        || contains_code_token(&lower, "10801")
+        || contains_code_token(&lower, "10802")
         || lower.contains("http 418")
         || lower.contains("rate limit")
         || lower.contains("rate_limit")
         || lower.contains("ratelimit")
         || lower.contains("too many requests")
+        || lower.contains("quota exhausted")
+        || lower.contains("too_many_nonces")
+        || lower.contains("too_many_orders")
         || err.contains("请求过于频繁")
         || err.contains("限流")
         || err.contains("频率超限")
@@ -151,7 +170,13 @@ pub fn classify_order_error(err: &str) -> OrderErrorKind {
         return OrderErrorKind::RateLimited;
     }
     if contains_code_token(&lower, "-2019")
+        || contains_code_token(&lower, "11305")
+        || contains_code_token(&lower, "12300")
+        || contains_code_token(&lower, "12301")
+        || contains_code_token(&lower, "13211")
         || lower.contains("insufficient margin")
+        || lower.contains("insufficient_margin")
+        || lower.contains("margin_canceled")
         || lower.contains("insufficient balance")
         || lower.contains("insufficient available")
         || lower.contains("not enough margin")
@@ -203,6 +228,13 @@ pub fn classify_order_error(err: &str) -> OrderErrorKind {
         || lower.contains("too far from the index price")
         || lower.contains("min_base_amount")
         || lower.contains("fill_will_exceed_trading_bound")
+        || lower.contains("position_limit")
+        || lower.contains("price_limit")
+        || lower.contains("no_quote")
+        || lower.contains("maker_capacity")
+        || lower.contains("halted")
+        || lower.contains("market_closed")
+        || lower.contains("bad_size")
         || err.contains("盘后交易价格限制")
     {
         return OrderErrorKind::SymbolRestricted;
@@ -391,6 +423,60 @@ mod tests {
             classify_order_error("0x429a"),
             OrderErrorKind::Hard
         );
+    }
+
+    #[test]
+    fn classify_order_error_all_7_venues_and_negative_boundaries() {
+        let cases: &[(&str, OrderErrorKind)] = &[
+            // RateLimited across Hyperliquid, Lighter, RH Lighter, Entropy, Arcus, Arch, PopDEX
+            ("code 418 teapot rate limit", OrderErrorKind::RateLimited),
+            ("Lighter error 23000: too many requests", OrderErrorKind::RateLimited),
+            ("RH Lighter RPC -32001 rate limited", OrderErrorKind::RateLimited),
+            ("Entropy RPC -32002 throttled", OrderErrorKind::RateLimited),
+            ("Arch error 50009", OrderErrorKind::RateLimited),
+            ("Arch error 50011", OrderErrorKind::RateLimited),
+            ("PopDEX code 10800", OrderErrorKind::RateLimited),
+            ("PopDEX code 10801", OrderErrorKind::RateLimited),
+            ("PopDEX code 10802", OrderErrorKind::RateLimited),
+            ("Arcus: quota exhausted", OrderErrorKind::RateLimited),
+            ("Arch: TOO_MANY_NONCES", OrderErrorKind::RateLimited),
+            ("PopDEX: TOO_MANY_ORDERS", OrderErrorKind::RateLimited),
+            // InsufficientMargin across venues
+            ("Hyperliquid: INSUFFICIENT_MARGIN", OrderErrorKind::InsufficientMargin),
+            ("Arcus: MARGIN_CANCELED", OrderErrorKind::InsufficientMargin),
+            ("PopDEX code 11305", OrderErrorKind::InsufficientMargin),
+            ("PopDEX code 12300", OrderErrorKind::InsufficientMargin),
+            ("PopDEX code 12301", OrderErrorKind::InsufficientMargin),
+            ("PopDEX code 13211", OrderErrorKind::InsufficientMargin),
+            // SymbolRestricted across venues
+            ("Arch: POSITION_LIMIT exceeded", OrderErrorKind::SymbolRestricted),
+            ("Arch: PRICE_LIMIT breached", OrderErrorKind::SymbolRestricted),
+            ("Arcus: NO_QUOTE available", OrderErrorKind::SymbolRestricted),
+            ("Arcus: MAKER_CAPACITY reached", OrderErrorKind::SymbolRestricted),
+            ("PopDEX: market HALTED", OrderErrorKind::SymbolRestricted),
+            ("PopDEX: MARKET_CLOSED", OrderErrorKind::SymbolRestricted),
+            ("PopDEX: BAD_SIZE", OrderErrorKind::SymbolRestricted),
+            // Negative false-positive boundary tests (must classify as Hard)
+            ("minimum order is $418", OrderErrorKind::Hard),
+            ("price 418.25 rejected", OrderErrorKind::Hard),
+            ("order 1130500 not found", OrderErrorKind::Hard),
+            ("request id 108001 failed", OrderErrorKind::Hard),
+            ("invalid_limit parameter", OrderErrorKind::Hard),
+            ("size mismatch on cancel", OrderErrorKind::Hard),
+        ];
+
+        for (msg, expected) in cases {
+            assert_eq!(
+                classify_order_error(msg),
+                *expected,
+                "unexpected classification for: {msg}"
+            );
+        }
+
+        // Direct contains_code_token boundary check
+        assert!(!contains_code_token("$418", "418"));
+        assert!(!contains_code_token("418.25", "418"));
+        assert!(contains_code_token("status 418", "418"));
     }
 
 }

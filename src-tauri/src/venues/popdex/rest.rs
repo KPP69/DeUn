@@ -1,0 +1,1067 @@
+//! PopDEX REST sync, account/position/order/fill/funding parsers, and polling loop.
+
+use std::collections::HashMap;
+use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
+
+use serde_json::Value;
+
+use super::catalog::PopdexMarketSpec;
+use super::{PopdexAdapter, Snapshot, POPDEX_REST_URL};
+use crate::core::error::{VenueError, VenueResult, UNKNOWN_OID};
+use crate::core::types::{FundingPayment, LivePosition, Order, OrderInfo, OrderStatus, TradeInfo};
+use crate::core::util::{now_ms, parse_finite_f64};
+use crate::venues::common::{body_snippet, id_str, to_ms, LiveSnapshotPayload};
+use crate::venues::ExchangeAdapter;
+
+pub(crate) const POLL_INTERVAL: Duration = Duration::from_secs(2);
+pub(crate) const MARKETS_TTL: Duration = Duration::from_secs(60);
+
+fn parse_i64_any(v: &Value) -> Option<i64> {
+    v.as_i64()
+        .or_else(|| v.as_u64().and_then(|u| i64::try_from(u).ok()))
+        .or_else(|| v.as_str().and_then(|s| s.trim().parse::<i64>().ok()))
+}
+
+pub(crate) fn unwrap_rest_data<'a>(v: &'a Value, ctx: &str) -> Result<&'a Value, String> {
+    if let Some(code) = v["code"].as_str() {
+        if code != "200" && code != "0" {
+            let msg = v["msg"].as_str().unwrap_or("unknown error");
+            return Err(format!("PopDEX {ctx} 错误 code={code}: {msg}"));
+        }
+    }
+    Ok(&v["data"])
+}
+
+pub(crate) fn map_popdex_order_status(status: &str) -> OrderStatus {
+    match status.to_ascii_lowercase().as_str() {
+        "waittosend" | "pendingnew" | "newaccept" | "waittotrigger" | "open" | "new" => {
+            OrderStatus::Open
+        }
+        "partiallyfilled" | "partially_filled" => OrderStatus::PartiallyFilled,
+        "fullyfilled" | "filled" | "alreadytrigger" => OrderStatus::Filled,
+        "cancelled" | "canceled" | "pendingcancel" | "partiallyfilledcancelled" => {
+            OrderStatus::Canceled
+        }
+        "expired" => OrderStatus::Expired,
+        "rejected" | "failed" => OrderStatus::Rejected,
+        _ => OrderStatus::Unresolved,
+    }
+}
+
+pub(crate) fn parse_side(v: &Value) -> String {
+    match v.as_str().unwrap_or("").to_ascii_lowercase().as_str() {
+        "buy" | "long" | "bid" => "buy".to_string(),
+        "sell" | "short" | "ask" => "sell".to_string(),
+        _ => String::new(),
+    }
+}
+
+pub(crate) fn parse_position_side(v: &Value) -> Option<String> {
+    match v.as_str().unwrap_or("").to_ascii_lowercase().as_str() {
+        "long" | "buy" => Some("long".to_string()),
+        "short" | "sell" => Some("short".to_string()),
+        _ => None,
+    }
+}
+
+fn sum_fee_detail_usd(v: &Value) -> Option<(f64, Option<String>)> {
+    let arr = v.as_array()?;
+    if arr.is_empty() {
+        return None;
+    }
+    let mut sum = 0.0;
+    let mut ccy: Option<String> = None;
+    let mut found = false;
+    for row in arr {
+        if let Some(fee) = parse_finite_f64(&row["fee"]) {
+            sum += fee;
+            found = true;
+            if ccy.is_none() {
+                ccy = row["feeToken"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.to_string());
+            }
+        }
+    }
+    if found {
+        Some((sum, ccy))
+    } else {
+        None
+    }
+}
+
+/// Parse `/api/v1/account/{wallet}/overview` + `/api/v1/account/{wallet}/positions`.
+pub(crate) fn parse_account_snapshot(
+    overview_v: &Value,
+    positions_v: &Value,
+) -> Result<Snapshot, String> {
+    let ov = unwrap_rest_data(overview_v, "overview")?;
+    let equity_usd = parse_finite_f64(&ov["accountEquity"]).ok_or_else(|| {
+        format!(
+            "PopDEX overview 缺少合法 accountEquity: {}",
+            ov["accountEquity"]
+        )
+    })?;
+    let available_usd = parse_finite_f64(&ov["availableMargin"]);
+
+    let pos_data = unwrap_rest_data(positions_v, "positions")?;
+    let mut positions = Vec::new();
+    let mut pnl_sum = 0.0;
+    if let Some(arr) = pos_data.as_array() {
+        for p in arr {
+            let cat = p["category"].as_str().unwrap_or("Futures");
+            if !cat.eq_ignore_ascii_case("Futures") {
+                continue;
+            }
+            let symbol = p["symbol"].as_str().unwrap_or("").trim().to_string();
+            if symbol.is_empty() {
+                continue;
+            }
+            let qty = parse_finite_f64(&p["holdQty"]).unwrap_or(0.0).abs();
+            if qty <= 0.0 {
+                continue;
+            }
+            let Some(side) = parse_position_side(&p["positionSide"]) else {
+                continue;
+            };
+            let entry_price = parse_finite_f64(&p["avgOpenPrice"]).unwrap_or(0.0);
+            let mark_price = parse_finite_f64(&p["markPrice"]).unwrap_or(entry_price);
+            let unrealized_pnl = parse_finite_f64(&p["unPnl"]).unwrap_or(0.0);
+            pnl_sum += unrealized_pnl;
+            let liquidation_price = parse_finite_f64(&p["liquidationPrice"]).filter(|p| *p > 0.0);
+            let margin_used = parse_finite_f64(&p["initialMargin"]).filter(|m| *m >= 0.0);
+            let leverage = parse_finite_f64(&p["symbolLeverage"]).filter(|l| *l > 0.0);
+            let is_isolated = p["marginMode"]
+                .as_str()
+                .map(|m| m.eq_ignore_ascii_case("Isolated"));
+            let cum_funding_usd = parse_finite_f64(&p["fundingFee"]);
+
+            positions.push(LivePosition {
+                symbol,
+                side,
+                qty,
+                entry_price,
+                mark_price,
+                unrealized_pnl,
+                liquidation_price,
+                margin_used,
+                is_isolated,
+                leverage,
+                cum_funding_usd,
+            });
+        }
+    }
+
+    Ok(Snapshot {
+        equity_usd,
+        available_usd,
+        pnl_usd: pnl_sum,
+        positions,
+    })
+}
+
+/// Parse one regular order object from `/orders`, `/order`, `/history/orders`, or WS `order`.
+pub(crate) fn parse_order_item(item: &Value, account_id: &str, exchange_id: &str) -> Option<Order> {
+    let order_id = id_str(&item["orderId"]);
+    let client_order_id = item["clientOid"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| order_id.clone());
+    if order_id.is_empty() && client_order_id.is_empty() {
+        return None;
+    }
+    let symbol = item["symbol"].as_str().unwrap_or("").trim().to_string();
+    if symbol.is_empty() {
+        return None;
+    }
+    let side = parse_side(&item["side"]);
+    let order_type = item["type"]
+        .as_str()
+        .or_else(|| item["orderType"].as_str())
+        .unwrap_or("limit")
+        .to_ascii_lowercase();
+    let quantity = parse_finite_f64(&item["qty"]).unwrap_or(0.0);
+    let filled_quantity = parse_finite_f64(&item["filledQty"]).unwrap_or(0.0);
+    let price = parse_finite_f64(&item["price"]).filter(|p| *p > 0.0);
+    let average_fill_price = parse_finite_f64(&item["avgDealPrice"]).filter(|p| *p > 0.0);
+    let reduce_only = item["reduceOnly"].as_bool().unwrap_or(false);
+    let status = map_popdex_order_status(item["status"].as_str().unwrap_or(""));
+    let ts = parse_i64_any(&item["updatedAt"])
+        .or_else(|| parse_i64_any(&item["createdAt"]))
+        .map(to_ms)
+        .unwrap_or_else(now_ms);
+
+    Some(Order {
+        order_id,
+        client_order_id,
+        account_id: account_id.to_string(),
+        exchange_id: exchange_id.to_string(),
+        symbol,
+        side,
+        order_type,
+        price,
+        quantity,
+        filled_quantity,
+        average_fill_price,
+        status,
+        reduce_only,
+        ts,
+        trigger_px: None,
+        tpsl: None,
+        is_position_tpsl: false,
+    })
+}
+
+/// Parse one strategy / plan trigger order from `/plan-orders`.
+pub(crate) fn parse_plan_order_item(
+    item: &Value,
+    account_id: &str,
+    exchange_id: &str,
+) -> Option<Order> {
+    let order_id = id_str(&item["orderId"]);
+    let client_order_id = item["clientOid"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| order_id.clone());
+    if order_id.is_empty() && client_order_id.is_empty() {
+        return None;
+    }
+    let symbol = item["symbol"].as_str().unwrap_or("").trim().to_string();
+    if symbol.is_empty() {
+        return None;
+    }
+    let side = parse_side(&item["side"]);
+    let quantity = parse_finite_f64(&item["qty"]).unwrap_or(0.0);
+    let reduce_only = item["isReduceOnly"]
+        .as_bool()
+        .or_else(|| item["reduceOnly"].as_bool())
+        .unwrap_or(true);
+    let status = map_popdex_order_status(item["status"].as_str().unwrap_or("WaitToTrigger"));
+
+    let plan = &item["plan"];
+    let tpsl_obj = &item["tpsl"];
+    let trigger_px = parse_finite_f64(&plan["triggerPrice"])
+        .filter(|p| *p > 0.0)
+        .or_else(|| parse_finite_f64(&tpsl_obj["takeProfitPrice"]).filter(|p| *p > 0.0))
+        .or_else(|| parse_finite_f64(&tpsl_obj["stopLossPrice"]).filter(|p| *p > 0.0));
+    let price = parse_finite_f64(&plan["executePrice"])
+        .filter(|p| *p > 0.0)
+        .or_else(|| parse_finite_f64(&tpsl_obj["takeProfitExecutePrice"]).filter(|p| *p > 0.0))
+        .or_else(|| parse_finite_f64(&tpsl_obj["stopLossExecutePrice"]).filter(|p| *p > 0.0));
+
+    let tpsl = if parse_finite_f64(&tpsl_obj["stopLossPrice"]).is_some_and(|p| p > 0.0) {
+        Some("sl".to_string())
+    } else if parse_finite_f64(&tpsl_obj["takeProfitPrice"]).is_some_and(|p| p > 0.0) {
+        Some("tp".to_string())
+    } else {
+        None
+    };
+
+    let ts = parse_i64_any(&item["updatedAt"])
+        .or_else(|| parse_i64_any(&item["createdAt"]))
+        .map(to_ms)
+        .unwrap_or_else(now_ms);
+
+    Some(Order {
+        order_id,
+        client_order_id,
+        account_id: account_id.to_string(),
+        exchange_id: exchange_id.to_string(),
+        symbol,
+        side,
+        order_type: "trigger".to_string(),
+        price,
+        quantity,
+        filled_quantity: 0.0,
+        average_fill_price: None,
+        status,
+        reduce_only,
+        ts,
+        trigger_px,
+        tpsl,
+        is_position_tpsl: false,
+    })
+}
+
+pub(crate) fn order_to_info(o: &Order) -> OrderInfo {
+    OrderInfo {
+        order_id: o.order_id.clone(),
+        client_order_id: o.client_order_id.clone(),
+        exchange_id: o.exchange_id.clone(),
+        account_id: o.account_id.clone(),
+        symbol: o.symbol.clone(),
+        side: o.side.clone(),
+        order_type: o.order_type.clone(),
+        status: o.status,
+        price: o.price,
+        quantity: o.quantity,
+        filled_quantity: o.filled_quantity,
+        remaining_quantity: (o.quantity - o.filled_quantity).max(0.0),
+        average_fill_price: o.average_fill_price,
+        trigger_px: o.trigger_px,
+        tpsl: o.tpsl.clone(),
+        reduce_only: o.reduce_only,
+        is_position_tpsl: o.is_position_tpsl,
+        error: None,
+        origin: String::new(),
+        created_at: o.ts,
+        updated_at: o.ts,
+    }
+}
+
+/// Parse one fill row from `/trade/fills` or WS `fill`.
+pub(crate) fn parse_fill_item(
+    item: &Value,
+    account_id: &str,
+    exchange_id: &str,
+) -> Option<TradeInfo> {
+    let trade_id = id_str(&item["execId"]);
+    let order_id = id_str(&item["orderId"]);
+    let symbol = item["symbol"].as_str().unwrap_or("").trim().to_string();
+    if symbol.is_empty() || (trade_id.is_empty() && order_id.is_empty()) {
+        return None;
+    }
+    let side = parse_side(&item["side"]);
+    let price = parse_finite_f64(&item["execPrice"]).filter(|p| *p > 0.0)?;
+    let quantity = parse_finite_f64(&item["execQty"]).filter(|q| *q > 0.0)?;
+    let (fee, fee_currency) = match sum_fee_detail_usd(&item["feeDetail"]) {
+        Some((f, c)) => (Some(f), c),
+        None => (None, None),
+    };
+    let timestamp = parse_i64_any(&item["updatedAt"])
+        .or_else(|| parse_i64_any(&item["createdAt"]))
+        .map(to_ms)
+        .unwrap_or_else(now_ms);
+    let client_order_id = item["clientOid"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| order_id.clone());
+
+    Some(TradeInfo {
+        trade_id: if trade_id.is_empty() {
+            format!("popdex-{order_id}-{timestamp}")
+        } else {
+            trade_id
+        },
+        order_id,
+        client_order_id,
+        account_id: account_id.to_string(),
+        exchange_id: exchange_id.to_string(),
+        symbol,
+        side,
+        price,
+        quantity,
+        fee,
+        fee_currency: fee_currency.or_else(|| Some("USDT".to_string())),
+        timestamp,
+    })
+}
+
+/// Parse `/history/funding-rate` into `Vec<FundingPayment>`.
+pub(crate) fn parse_funding_payments(
+    v: &Value,
+    symbol_filter: &str,
+    since_ms: i64,
+) -> Result<Vec<FundingPayment>, String> {
+    let data = unwrap_rest_data(v, "funding-rate history")?;
+    let Some(arr) = data.as_array() else {
+        return Ok(Vec::new());
+    };
+    let filter_upper = symbol_filter.trim().to_ascii_uppercase();
+    let mut out = Vec::new();
+    for item in arr {
+        let sym = item["symbol"].as_str().unwrap_or("").trim();
+        if sym.is_empty() {
+            continue;
+        }
+        if !filter_upper.is_empty() && sym.to_ascii_uppercase() != filter_upper {
+            continue;
+        }
+        let Some(ts_ms) = parse_i64_any(&item["createdAt"]).map(to_ms) else {
+            continue;
+        };
+        if ts_ms < since_ms {
+            continue;
+        }
+        let Some(amount_usd) = parse_finite_f64(&item["fundingFee"]) else {
+            continue;
+        };
+        out.push(FundingPayment {
+            symbol: sym.to_string(),
+            amount_usd,
+            ts_ms,
+        });
+    }
+    Ok(out)
+}
+
+impl PopdexAdapter {
+    pub(crate) fn check_cool(&self) -> VenueResult<()> {
+        self.cool_down.check("PopDEX")
+    }
+
+    pub(crate) fn publish_live(&self, _source: &str) {
+        let snap = self
+            .snapshot
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        self.base.publish_ws_or_rest_live(LiveSnapshotPayload {
+            equity_usd: snap.equity_usd,
+            available_usd: snap.available_usd,
+            pnl_usd: Some(snap.pnl_usd),
+            currency: "USDT".to_string(),
+            positions: snap.positions,
+        });
+    }
+
+    pub(crate) fn patch_live_status(&self, source: Option<&'static str>) {
+        self.base
+            .patch_live_status_with(source, |s| self.publish_live(s));
+    }
+
+    pub(crate) fn set_rest(&self, ok: bool, rtt: Option<Duration>) {
+        self.base.set_rest_with(ok, rtt, |s| self.publish_live(s));
+    }
+
+    pub(crate) async fn refresh_markets(&self) -> Result<(), String> {
+        let specs = super::catalog::fetch_popdex_symbol_specs(&self.http()).await?;
+        let mut by_sym = HashMap::with_capacity(specs.len());
+        let mut by_id = HashMap::with_capacity(specs.len());
+        for s in specs {
+            by_id.insert(s.symbol_id, s.clone());
+            by_sym.insert(s.symbol.clone(), s);
+        }
+        *self.markets.lock().unwrap_or_else(|e| e.into_inner()) = by_sym;
+        *self.markets_by_id.lock().unwrap_or_else(|e| e.into_inner()) = by_id;
+        *self
+            .markets_fetched_at
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+        Ok(())
+    }
+
+    pub(crate) async fn ensure_markets(&self) -> Result<(), String> {
+        let stale = {
+            let fetched = self
+                .markets_fetched_at
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            fetched.is_none_or(|t| t.elapsed() >= MARKETS_TTL)
+        };
+        if stale {
+            self.refresh_markets().await?;
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn resolve_market(&self, symbol: &str) -> Result<PopdexMarketSpec, String> {
+        let _ = self.ensure_markets().await;
+        let upper = symbol.trim().to_ascii_uppercase();
+        let found = {
+            let map = self.markets.lock().unwrap_or_else(|e| e.into_inner());
+            map.get(symbol).or_else(|| map.get(&upper)).cloned()
+        };
+        if let Some(spec) = found {
+            return Ok(spec);
+        }
+        self.refresh_markets().await?;
+        let map = self.markets.lock().unwrap_or_else(|e| e.into_inner());
+        map.get(symbol)
+            .or_else(|| map.get(&upper))
+            .cloned()
+            .ok_or_else(|| format!("PopDEX 未找到交易对 {symbol}"))
+    }
+
+    pub(crate) async fn ensure_account_settings(&self) {
+        if self.settings_loaded.load(Ordering::Relaxed) {
+            return;
+        }
+        let url = format!(
+            "{POPDEX_REST_URL}/api/v1/account/{}/settings",
+            self.wallet_hex
+        );
+        if let Ok(v) = self.get_rest_json(&url).await {
+            if let Ok(data) = unwrap_rest_data(&v, "settings") {
+                let is_hedge = data["positionMode"]
+                    .as_str()
+                    .map(|m| m.eq_ignore_ascii_case("Hedge"))
+                    .unwrap_or(false);
+                self.is_hedge_mode.store(is_hedge, Ordering::Relaxed);
+                self.settings_loaded.store(true, Ordering::Relaxed);
+            }
+        }
+    }
+
+    pub(crate) async fn get_rest_json_venue(&self, url: &str) -> VenueResult<Value> {
+        self.check_cool()?;
+        let resp = crate::net::send_read(|| self.http().get(url))
+            .await
+            .map_err(|e| VenueError::transport(format!("PopDEX REST 请求失败：{e}")))?;
+        let status = resp.status();
+        let text = resp
+            .text()
+            .await
+            .map_err(|e| VenueError::transport(format!("读取 PopDEX REST 响应失败：{e}")))?;
+        self.cool_down.note_http_status(status, true);
+        if matches!(status.as_u16(), 418 | 429) {
+            return Err(VenueError::rate_limited(
+                Some(status.as_u16() as i64),
+                format!(
+                    "PopDEX {} 限流：{}",
+                    status.as_u16(),
+                    body_snippet(&text, 200)
+                ),
+            ));
+        }
+        if !status.is_success() {
+            return Err(VenueError::transport(format!(
+                "PopDEX HTTP {}: {}",
+                status.as_u16(),
+                body_snippet(&text, 200)
+            )));
+        }
+        serde_json::from_str(&text).map_err(|e| {
+            VenueError::transport(format!(
+                "PopDEX JSON 解析失败：{e} ({})",
+                body_snippet(&text, 200)
+            ))
+        })
+    }
+
+    pub(crate) async fn get_rest_json(&self, url: &str) -> Result<Value, String> {
+        self.get_rest_json_venue(url)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    pub(crate) async fn fetch_account_state(&self) -> Result<Snapshot, String> {
+        let ov_url = format!(
+            "{POPDEX_REST_URL}/api/v1/account/{}/overview",
+            self.wallet_hex
+        );
+        let pos_url = format!(
+            "{POPDEX_REST_URL}/api/v1/account/{}/positions",
+            self.wallet_hex
+        );
+        let (ov_res, pos_res) =
+            tokio::join!(self.get_rest_json(&ov_url), self.get_rest_json(&pos_url));
+        match (ov_res, pos_res) {
+            (Ok(ov), Ok(pos)) => parse_account_snapshot(&ov, &pos),
+            (Err(e), _) | (_, Err(e)) => Err(e),
+        }
+    }
+
+    pub(crate) async fn fetch_and_publish_account(&self, force: bool) {
+        self.base
+            .poll_account_with(
+                "PopDEX",
+                force,
+                || self.fetch_account_state(),
+                |snap, started| {
+                    let payload = LiveSnapshotPayload {
+                        equity_usd: snap.equity_usd,
+                        available_usd: snap.available_usd,
+                        pnl_usd: Some(snap.pnl_usd),
+                        currency: "USDT".to_string(),
+                        positions: snap.positions.clone(),
+                    };
+                    self.base.apply_polled_snapshot(
+                        &self.snapshot,
+                        payload,
+                        force,
+                        started,
+                        |prev| (prev.positions.clone(), Some(prev.pnl_usd)),
+                        |dst, positions, pnl_usd, _held_sticky| {
+                            dst.equity_usd = snap.equity_usd;
+                            dst.available_usd = snap.available_usd;
+                            dst.pnl_usd = pnl_usd.unwrap_or(snap.pnl_usd);
+                            dst.positions = positions.to_vec();
+                        },
+                    );
+                },
+                || self.set_rest(false, None),
+            )
+            .await;
+    }
+
+    pub(crate) async fn poll_account_force(&self) {
+        self.fetch_and_publish_account(true).await;
+    }
+
+    pub(crate) async fn rest_loop(&self) {
+        crate::reconcile::run_account_reconcile_loop(
+            crate::reconcile::AccountReconcileLoop::from_base(&self.base, POLL_INTERVAL),
+            || self.ws_healthy(),
+            |force| self.fetch_and_publish_account(force),
+            || async {
+                if self.check_cool().is_err() {
+                    return;
+                }
+                let _ = crate::reconcile::sync_open_orders_for_adapter(
+                    self,
+                    &self.orders,
+                    self.sync.as_deref(),
+                    &self.bus,
+                    &self.account_id,
+                )
+                .await;
+            },
+        )
+        .await;
+    }
+
+    pub(crate) async fn get_open_orders_rest(&self) -> VenueResult<Vec<Order>> {
+        self.check_cool()?;
+        let reg_url = format!(
+            "{POPDEX_REST_URL}/api/v1/account/{}/orders?category=Futures",
+            self.wallet_hex
+        );
+        let plan_url = format!(
+            "{POPDEX_REST_URL}/api/v1/account/{}/plan-orders?category=Futures",
+            self.wallet_hex
+        );
+        let (reg_res, plan_res) =
+            tokio::join!(self.get_rest_json(&reg_url), self.get_rest_json(&plan_url));
+
+        parse_open_orders_responses(
+            reg_res.as_ref().map_err(|s| s.as_str()),
+            plan_res.as_ref().map_err(|s| s.as_str()),
+            &self.account_id,
+            "popdex",
+        )
+    }
+
+    pub(crate) async fn query_order_by_cloid_rest(&self, cloid: &str) -> VenueResult<OrderInfo> {
+        self.check_cool()?;
+        let clean = super::sign::sanitize_client_order_id(cloid);
+
+        let mut first_err: Option<VenueError> = None;
+
+        let active_url = format!(
+            "{POPDEX_REST_URL}/api/v1/account/{}/order?clientOid={clean}",
+            self.wallet_hex
+        );
+        match self.get_rest_json_venue(&active_url).await {
+            Ok(v) => {
+                if let Ok(data) = unwrap_rest_data(&v, "order") {
+                    if data.is_object() {
+                        if let Some(o) = parse_order_item(data, &self.account_id, "popdex") {
+                            return Ok(order_to_info(&o));
+                        }
+                    }
+                }
+            }
+            Err(e @ VenueError::RateLimited { .. }) => return Err(e),
+            Err(e) => {
+                if first_err.is_none() {
+                    first_err = Some(e);
+                }
+            }
+        }
+
+        let hist_url = format!(
+            "{POPDEX_REST_URL}/api/v1/account/{}/history/orders?clientOid={clean}&limit=20",
+            self.wallet_hex
+        );
+        match self.get_rest_json_venue(&hist_url).await {
+            Ok(v) => {
+                if let Ok(data) = unwrap_rest_data(&v, "history/orders") {
+                    if let Some(arr) = data.as_array() {
+                        if let Some(first) = arr.first() {
+                            if let Some(o) = parse_order_item(first, &self.account_id, "popdex") {
+                                return Ok(order_to_info(&o));
+                            }
+                        }
+                    }
+                }
+            }
+            Err(e @ VenueError::RateLimited { .. }) => return Err(e),
+            Err(e) => {
+                if first_err.is_none() {
+                    first_err = Some(e);
+                }
+            }
+        }
+
+        let plan_url = format!(
+            "{POPDEX_REST_URL}/api/v1/account/{}/plan-orders?category=Futures",
+            self.wallet_hex
+        );
+        match self.get_rest_json_venue(&plan_url).await {
+            Ok(v) => {
+                if let Ok(data) = unwrap_rest_data(&v, "plan-orders") {
+                    if let Some(arr) = data.as_array() {
+                        for item in arr {
+                            let cid = item["clientOid"].as_str().unwrap_or("");
+                            if cid == clean || cid == cloid {
+                                if let Some(o) =
+                                    parse_plan_order_item(item, &self.account_id, "popdex")
+                                {
+                                    return Ok(order_to_info(&o));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Err(e @ VenueError::RateLimited { .. }) => return Err(e),
+            Err(e) => {
+                if first_err.is_none() {
+                    first_err = Some(e);
+                }
+            }
+        }
+
+        if let Some(err) = first_err {
+            return Err(err);
+        }
+        Err(VenueError::rejected(UNKNOWN_OID))
+    }
+
+    pub(crate) async fn query_order_by_oid_rest(&self, oid: u64) -> VenueResult<OrderInfo> {
+        let oid_str = oid.to_string();
+        let synthetic_prefix = format!("{}:oid:", self.account_id);
+        if let Some(local) = self.orders.get_by_account_oid(&self.account_id, &oid_str) {
+            if !local.client_order_id.is_empty()
+                && !local.client_order_id.starts_with(&synthetic_prefix)
+            {
+                return self.query_order_by_cloid_rest(&local.client_order_id).await;
+            }
+        }
+
+        const OID_SCAN_CACHE_TTL: Duration = Duration::from_millis(1500);
+        let cached = {
+            let guard = self
+                .oid_scan_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            guard
+                .as_ref()
+                .filter(|(ts, _)| ts.elapsed() < OID_SCAN_CACHE_TTL)
+                .map(|(_, list)| list.clone())
+        };
+
+        let snapshot = if let Some(list) = cached {
+            list
+        } else {
+            self.check_cool()?;
+            let hist_url = format!(
+                "{POPDEX_REST_URL}/api/v1/account/{}/history/orders?limit=100",
+                self.wallet_hex
+            );
+            let (open_res, hist_res) =
+                tokio::join!(self.get_open_orders_rest(), self.get_rest_json(&hist_url));
+            let open_orders = open_res?;
+            let hist_v = hist_res.map_err(VenueError::transport)?;
+            let hist_data =
+                unwrap_rest_data(&hist_v, "history/orders").map_err(VenueError::transport)?;
+
+            let mut combined: Vec<OrderInfo> = open_orders.iter().map(order_to_info).collect();
+            if let Some(arr) = hist_data.as_array() {
+                for item in arr {
+                    if let Some(o) = parse_order_item(item, &self.account_id, "popdex") {
+                        combined.push(order_to_info(&o));
+                    }
+                }
+            }
+            *self
+                .oid_scan_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = Some((Instant::now(), combined.clone()));
+            combined
+        };
+
+        if let Some(found) = snapshot.into_iter().find(|o| o.order_id == oid_str) {
+            return Ok(found);
+        }
+
+        Err(VenueError::rejected(UNKNOWN_OID))
+    }
+
+    pub(crate) async fn fetch_fills_for_cloid(&self, cloid: &str) -> VenueResult<Vec<TradeInfo>> {
+        self.check_cool()?;
+        const MAX_PAGES: usize = 10;
+        const PAGE_LIMIT: usize = 100;
+        let clean = super::sign::sanitize_client_order_id(cloid);
+        let mut seen_ids = std::collections::HashSet::new();
+        let mut out = Vec::new();
+        let mut end_time: Option<i64> = None;
+        let mut cursor: Option<String> = None;
+
+        for _ in 0..MAX_PAGES {
+            let mut url = format!(
+                "{POPDEX_REST_URL}/api/v1/account/{}/trade/fills?category=Futures&limit={PAGE_LIMIT}",
+                self.wallet_hex
+            );
+            if let Some(ref c) = cursor {
+                url.push_str(&format!("&nextCursor={c}"));
+            } else if let Some(et) = end_time {
+                url.push_str(&format!("&endTime={et}"));
+            }
+            let v = self
+                .get_rest_json(&url)
+                .await
+                .map_err(VenueError::transport)?;
+            let data = unwrap_rest_data(&v, "trade/fills").map_err(VenueError::transport)?;
+            let Some(arr) = data.as_array() else {
+                break;
+            };
+            let page_len = arr.len();
+            let mut oldest_ts: Option<i64> = None;
+            for item in arr {
+                if let Some(t) = parse_fill_item(item, &self.account_id, "popdex") {
+                    oldest_ts = Some(oldest_ts.map_or(t.timestamp, |cur| cur.min(t.timestamp)));
+                    if (t.client_order_id == cloid
+                        || t.client_order_id == clean
+                        || t.order_id == cloid)
+                        && seen_ids.insert(t.trade_id.clone())
+                    {
+                        out.push(t);
+                    }
+                }
+            }
+            if page_len < PAGE_LIMIT {
+                break;
+            }
+            let next_cur = extract_next_cursor(&v);
+            if let Some(c) = next_cur {
+                if cursor.as_deref() == Some(c.as_str()) {
+                    break;
+                }
+                cursor = Some(c);
+            } else if let Some(oldest) = oldest_ts {
+                let next_end = oldest.saturating_sub(1);
+                if next_end < 0 || end_time.is_some_and(|prev| next_end >= prev) {
+                    break;
+                }
+                end_time = Some(next_end);
+            } else {
+                break;
+            }
+        }
+        Ok(out)
+    }
+
+    pub(crate) async fn get_funding_payments_rest(
+        &self,
+        symbol: &str,
+        since_ms: i64,
+    ) -> VenueResult<Vec<FundingPayment>> {
+        self.check_cool()?;
+        const MAX_PAGES: usize = 10;
+        const PAGE_LIMIT: usize = 100;
+        let floor = since_ms.max(0);
+        let sym = symbol.trim();
+        let mut seen = std::collections::HashSet::new();
+        let mut out = Vec::new();
+        let mut end_time: Option<i64> = None;
+        let mut cursor: Option<String> = None;
+
+        for _ in 0..MAX_PAGES {
+            let mut url = format!(
+                "{POPDEX_REST_URL}/api/v1/account/{}/history/funding-rate?startTime={floor}&limit={PAGE_LIMIT}&symbol={sym}",
+                self.wallet_hex
+            );
+            if let Some(ref c) = cursor {
+                url.push_str(&format!("&nextCursor={c}"));
+            } else if let Some(et) = end_time {
+                url.push_str(&format!("&endTime={et}"));
+            }
+            let v = self
+                .get_rest_json(&url)
+                .await
+                .map_err(VenueError::transport)?;
+            let data =
+                unwrap_rest_data(&v, "funding-rate history").map_err(VenueError::transport)?;
+            let Some(arr) = data.as_array() else {
+                break;
+            };
+            let page_len = arr.len();
+            let mut oldest_ts: Option<i64> = None;
+            for item in arr {
+                if let Some(ts_ms) = parse_i64_any(&item["createdAt"]).map(to_ms) {
+                    oldest_ts = Some(oldest_ts.map_or(ts_ms, |cur| cur.min(ts_ms)));
+                }
+            }
+            let parsed =
+                parse_funding_payments(&v, symbol, since_ms).map_err(VenueError::transport)?;
+            for fp in parsed {
+                let key = (fp.symbol.clone(), fp.ts_ms, fp.amount_usd.to_bits());
+                if seen.insert(key) {
+                    out.push(fp);
+                }
+            }
+            if page_len < PAGE_LIMIT {
+                break;
+            }
+            if let Some(oldest) = oldest_ts {
+                if oldest <= floor {
+                    break;
+                }
+                let next_cur = extract_next_cursor(&v);
+                if let Some(c) = next_cur {
+                    if cursor.as_deref() == Some(c.as_str()) {
+                        break;
+                    }
+                    cursor = Some(c);
+                } else {
+                    let next_end = oldest.saturating_sub(1);
+                    if next_end < floor || end_time.is_some_and(|prev| next_end >= prev) {
+                        break;
+                    }
+                    end_time = Some(next_end);
+                }
+            } else {
+                break;
+            }
+        }
+        Ok(out)
+    }
+}
+
+fn extract_next_cursor(v: &Value) -> Option<String> {
+    v.get("nextCursor")
+        .or_else(|| v.get("data").and_then(|d| d.get("nextCursor")))
+        .and_then(|c| c.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+pub(crate) fn parse_open_orders_responses(
+    reg_res: Result<&Value, &str>,
+    plan_res: Result<&Value, &str>,
+    account_id: &str,
+    exchange_id: &str,
+) -> VenueResult<Vec<Order>> {
+    let reg_v = reg_res.map_err(VenueError::transport)?;
+    let reg_data = unwrap_rest_data(reg_v, "orders").map_err(VenueError::transport)?;
+    let plan_v = plan_res.map_err(VenueError::transport)?;
+    let plan_data = unwrap_rest_data(plan_v, "plan-orders").map_err(VenueError::transport)?;
+
+    let mut out = Vec::new();
+    if let Some(arr) = reg_data.as_array() {
+        for item in arr {
+            if let Some(o) = parse_order_item(item, account_id, exchange_id) {
+                out.push(o);
+            }
+        }
+    }
+    if let Some(arr) = plan_data.as_array() {
+        for item in arr {
+            if let Some(o) = parse_plan_order_item(item, account_id, exchange_id) {
+                out.push(o);
+            }
+        }
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_account_snapshot_extracts_balances_and_positions() {
+        let ov = serde_json::json!({
+            "code": "200",
+            "msg": "success",
+            "data": {
+                "accountEquity": "12500.5",
+                "availableMargin": "9800.25"
+            }
+        });
+        let pos = serde_json::json!({
+            "code": "200",
+            "msg": "success",
+            "data": [
+                {
+                    "category": "Futures",
+                    "symbol": "BTCUSDT",
+                    "positionSide": "Long",
+                    "holdQty": "0.25",
+                    "avgOpenPrice": "95000",
+                    "markPrice": "96000",
+                    "unPnl": "250.0",
+                    "liquidationPrice": "72000.5",
+                    "initialMargin": "1187.5",
+                    "symbolLeverage": "20",
+                    "marginMode": "Cross",
+                    "fundingFee": "-1.25"
+                }
+            ]
+        });
+        let snap = parse_account_snapshot(&ov, &pos).expect("snapshot");
+        assert_eq!(snap.equity_usd, 12500.5);
+        assert_eq!(snap.available_usd, Some(9800.25));
+        assert_eq!(snap.pnl_usd, 250.0);
+        assert_eq!(snap.positions.len(), 1);
+        let p = &snap.positions[0];
+        assert_eq!(p.symbol, "BTCUSDT");
+        assert_eq!(p.side, "long");
+        assert_eq!(p.qty, 0.25);
+        assert_eq!(p.liquidation_price, Some(72000.5));
+        assert_eq!(p.leverage, Some(20.0));
+        assert_eq!(p.is_isolated, Some(false));
+        assert_eq!(p.cum_funding_usd, Some(-1.25));
+    }
+
+    #[test]
+    fn parse_order_fill_and_funding_fixtures() {
+        let order_v = serde_json::json!({
+            "orderId": "1001",
+            "clientOid": "deun-abc",
+            "symbol": "ETHUSDT",
+            "side": "Buy",
+            "type": "Limit",
+            "price": "3000",
+            "qty": "1.5",
+            "filledQty": "1.5",
+            "remainingQty": "0",
+            "avgDealPrice": "2999.5",
+            "status": "FullyFilled",
+            "reduceOnly": false,
+            "createdAt": "1773228715000",
+            "updatedAt": "1773228715200"
+        });
+        let o = parse_order_item(&order_v, "acc-1", "popdex").expect("order");
+        assert_eq!(o.status, OrderStatus::Filled);
+        assert_eq!(o.average_fill_price, Some(2999.5));
+
+        let fill_v = serde_json::json!({
+            "execId": "f-99",
+            "orderId": "1001",
+            "clientOid": "deun-abc",
+            "symbol": "ETHUSDT",
+            "side": "Buy",
+            "execPrice": "2999.5",
+            "execQty": "1.5",
+            "tradeScope": "Maker",
+            "feeDetail": [{ "feeToken": "USDT", "fee": "0.45" }],
+            "updatedAt": "1773228715200"
+        });
+        let f = parse_fill_item(&fill_v, "acc-1", "popdex").expect("fill");
+        assert_eq!(f.fee, Some(0.45));
+        assert_eq!(f.fee_currency.as_deref(), Some("USDT"));
+
+        let fund_v = serde_json::json!({
+            "code": "200",
+            "data": [
+                { "symbol": "ETHUSDT", "createdAt": "1773228715000", "fundingFee": "2.15" },
+                { "symbol": "BTCUSDT", "createdAt": "1773228715000", "fundingFee": "-1.0" }
+            ]
+        });
+        let fps = parse_funding_payments(&fund_v, "ETHUSDT", 1773228700000).expect("funding");
+        assert_eq!(fps.len(), 1);
+        assert_eq!(fps[0].amount_usd, 2.15);
+    }
+}

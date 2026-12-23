@@ -13,10 +13,12 @@ use crate::core::types::{
 };
 use crate::reconcile::ReconcileState;
 
+pub mod arch;
 pub mod arcus;
 pub mod common;
 pub mod hyperliquid;
 pub mod lighter;
+pub mod popdex;
 
 /// Capabilities a venue supports, exposed to both backend routing and
 /// the frontend schema.
@@ -130,7 +132,7 @@ pub struct VenueCtx {
 /// One exchange, behind one interface (v3 §1.1).
 #[async_trait]
 pub trait Venue: Send + Sync {
-    /// Stable id: hyperliquid / lighter / lighter_robinhood / entropy / arcus.
+    /// Stable id: hyperliquid / lighter / lighter_robinhood / entropy / arcus / arch / popdex.
     fn id(&self) -> &'static str;
     /// Display name for the account form and the tables; defaults
     /// to the id, a venue overrides it when the two differ.
@@ -341,14 +343,16 @@ pub trait ExchangeAdapter: Send + Sync {
 }
 
 /// The registry: adding a venue is one directory + one line here.
-/// Registered venues: Hyperliquid, Lighter, RH Lighter, Entropy, Arcus.
+/// Registered venues: Hyperliquid, Lighter, RH Lighter, Entropy, Arcus, Arch.
 pub fn all() -> &'static [&'static dyn Venue] {
-    static ALL: [&'static dyn Venue; 5] = [
+    static ALL: [&'static dyn Venue; 7] = [
         &hyperliquid::HYPERLIQUID,
         &lighter::LIGHTER,
         &lighter::LIGHTER_ROBINHOOD,
         &hyperliquid::ENTROPY,
         &arcus::ARCUS,
+        &arch::ARCH,
+        &popdex::POPDEX,
     ];
     &ALL
 }
@@ -446,7 +450,7 @@ mod tests {
 
     #[test]
     fn registry_lists_the_moved_venues() {
-        // All five venues are registered in canonical display order.
+        // All seven venues are registered in canonical display order.
         let ids: Vec<&str> = all().iter().map(|v| v.id()).collect();
         assert_eq!(
             ids,
@@ -455,7 +459,9 @@ mod tests {
                 "lighter",
                 "lighter_robinhood",
                 "entropy",
-                "arcus"
+                "arcus",
+                "arch",
+                "popdex",
             ]
         );
         let mut visited = 0;
@@ -463,7 +469,7 @@ mod tests {
             let _ = venue.credentials();
             visited += 1;
         }
-        assert_eq!(visited, 5);
+        assert_eq!(visited, 7);
     }
 
     #[test]
@@ -474,7 +480,7 @@ mod tests {
         // field added to (or removed from) a venue's credentials()
         // flows to the frontend with no other change.
         let schemas = venue_schemas();
-        assert_eq!(schemas.len(), 5);
+        assert_eq!(schemas.len(), 7);
         for (schema, venue) in schemas.iter().zip(all().iter()) {
             assert_eq!(schema.id, venue.id());
             assert_eq!(schema.name, venue.display_name());
@@ -507,7 +513,7 @@ mod tests {
         assert_eq!(first["name"], "Hyperliquid");
         assert_eq!(first["fields"][1]["kind"], "password");
         assert!(first.get("note").is_none() || first["note"].is_null());
-        // All five venues support trading; the Strategy page filters its
+        // All seven venues support trading; the Strategy page filters its
         // exchange dropdown on `capabilities.trading`.
         assert!(schemas.iter().all(|s| s.capabilities.trading));
         assert_eq!(v[1]["capabilities"]["trading"], true);

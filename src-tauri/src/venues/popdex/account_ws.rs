@@ -1,0 +1,336 @@
+//! PopDEX private account WebSocket (`wss://ws.popdex.xyz/v1/ws/public`).
+//!
+//! PopDEX serves account channels (`account`, `order`, `position`, `fill`) over the
+//! single public endpoint without a login handshake — simply subscribe with `walletId`.
+//! Heartbeat uses plain-text `"ping"` / `"pong"` every 28s (2-minute idle timeout).
+
+use std::time::Duration;
+
+use serde_json::Value;
+
+use super::rest::{order_to_info, parse_fill_item, parse_order_item};
+use super::{PopdexAdapter, POPDEX_WS_URL};
+use crate::core::util::parse_finite_f64;
+use crate::venues::common::{
+    run_private_ws_loop, AccountWsLifecycle, PrivateWsHandler, PrivateWsPing,
+};
+use crate::venues::ExchangeAdapter;
+
+const HEALTH_TICK: Duration = Duration::from_secs(1);
+const PING_INTERVAL: Duration = Duration::from_secs(28);
+
+/// Build the PopDEX private account subscription frame for `walletId`.
+pub(crate) fn build_account_subscribe_frame(wallet_hex: &str) -> String {
+    serde_json::json!({
+        "op": "subscribe",
+        "args": [
+            { "walletId": wallet_hex, "topic": "account" },
+            { "walletId": wallet_hex, "topic": "order" },
+            { "walletId": wallet_hex, "topic": "position" },
+            { "walletId": wallet_hex, "topic": "fill" }
+        ]
+    })
+    .to_string()
+}
+
+impl PopdexAdapter {
+    pub(crate) async fn ws_loop(&self) {
+        run_private_ws_loop(self).await;
+    }
+
+    fn on_ws_text(&self, text: &str) -> Result<Option<String>, (String, bool)> {
+        let trimmed = text.trim();
+        if trimmed.eq_ignore_ascii_case("pong") {
+            self.note_ws_heartbeat();
+            return Ok(None);
+        }
+        let Ok(v) = serde_json::from_str::<Value>(trimmed) else {
+            return Ok(None);
+        };
+        if v.get("event").and_then(|e| e.as_str()) == Some("error") {
+            let msg = v["msg"].as_str().unwrap_or("PopDEX WS error").to_string();
+            return Err((msg, false));
+        }
+
+        let topic = v
+            .get("arg")
+            .and_then(|a| a.get("topic"))
+            .and_then(|t| t.as_str())
+            .unwrap_or("");
+        match topic {
+            "account" => {
+                let data = &v["data"];
+                if let Some(eq) = parse_finite_f64(&data["accountEquity"]) {
+                    let avail = parse_finite_f64(&data["availableMargin"]);
+                    let rest_ok = self.rest_ok.load(std::sync::atomic::Ordering::SeqCst);
+                    let latency_ms = crate::venues::common::latency_ms_from(&self.last_rest_rtt);
+                    self.patch_ws_balance_live(rest_ok, |map, meta| {
+                        let (fallback_pnl, fallback_positions, fallback_avail) = {
+                            let mut snap = self.snapshot.lock().unwrap_or_else(|e| e.into_inner());
+                            snap.equity_usd = eq;
+                            if avail.is_some() {
+                                snap.available_usd = avail;
+                            }
+                            (snap.pnl_usd, snap.positions.clone(), snap.available_usd)
+                        };
+                        if let Some(entry) = map.get_mut(&self.account_id) {
+                            entry.equity_usd = eq;
+                            if avail.is_some() {
+                                entry.available_usd = avail;
+                            }
+                            meta.apply_to(entry, latency_ms);
+                            Some(entry.clone())
+                        } else {
+                            let live = crate::core::types::AccountLive {
+                                account_id: self.account_id.clone(),
+                                adapter_id: self.id.clone(),
+                                wallet_key: None,
+                                status: meta.status,
+                                latency_ms,
+                                equity_usd: eq,
+                                available_usd: fallback_avail,
+                                pnl_usd: Some(fallback_pnl),
+                                currency: "USDT".to_string(),
+                                positions: fallback_positions,
+                                source: meta.source,
+                                degraded: meta.degraded,
+                                error: meta.error,
+                                ts: meta.ts,
+                            };
+                            map.insert(self.account_id.clone(), live.clone());
+                            Some(live)
+                        }
+                    });
+                } else {
+                    self.note_ws_heartbeat();
+                }
+            }
+            "order" => {
+                self.note_ws_heartbeat();
+                if let Some(arr) = v["data"].as_array() {
+                    for item in arr {
+                        if let Some(o) = parse_order_item(item, &self.account_id, "popdex") {
+                            self.orders.apply_query(&order_to_info(&o));
+                        }
+                    }
+                }
+            }
+            "fill" => {
+                self.note_ws_heartbeat();
+                if let Some(arr) = v["data"].as_array() {
+                    let fills: Vec<crate::core::types::TradeInfo> = arr
+                        .iter()
+                        .filter_map(|item| parse_fill_item(item, &self.account_id, "popdex"))
+                        .collect();
+                    if !fills.is_empty() {
+                        let recv = std::time::Instant::now();
+                        let latest_live = self.base.apply_ws_trade_fills(
+                            &fills,
+                            self.sync.as_deref(),
+                            false,
+                            true,
+                            recv,
+                            |f, _| {
+                                let key = if !f.client_order_id.is_empty() {
+                                    f.client_order_id.clone()
+                                } else {
+                                    f.order_id.clone()
+                                };
+                                self.orders.append_fills(&key, vec![f.clone()]);
+                            },
+                        );
+                        if let Some(live) = latest_live {
+                            self.publish_ws_recovered_live(live);
+                        }
+                    }
+                }
+                self.wake_sync();
+            }
+            "position" => {
+                self.note_ws_heartbeat();
+                self.wake_sync();
+            }
+            _ => {
+                if v.get("event").and_then(|e| e.as_str()) == Some("subscribe") {
+                    self.note_ws_heartbeat();
+                    self.wake_sync();
+                }
+            }
+        }
+        Ok(None)
+    }
+}
+
+crate::venues::common::impl_account_ws_lifecycle!(PopdexAdapter);
+
+#[async_trait::async_trait]
+impl PrivateWsHandler for PopdexAdapter {
+    fn ws_url(&self) -> &str {
+        POPDEX_WS_URL
+    }
+
+    fn ws_venue_label(&self) -> &'static str {
+        "PopDEX"
+    }
+
+    fn ping_mode(&self) -> PrivateWsPing {
+        PrivateWsPing::Text("ping")
+    }
+
+    fn ping_interval(&self) -> Duration {
+        PING_INTERVAL
+    }
+
+    fn health_tick_interval(&self) -> Duration {
+        HEALTH_TICK
+    }
+
+    fn ws_sync_manager(&self) -> Option<&crate::market::sync::SyncManager> {
+        self.sync.as_deref()
+    }
+
+    fn ws_can_sync_orders(&self) -> bool {
+        self.check_cool().is_ok()
+    }
+
+    async fn ws_poll_account_force(&self) {
+        self.poll_account_force().await;
+    }
+
+    async fn build_subscriptions(&self) -> Vec<String> {
+        vec![build_account_subscribe_frame(&self.wallet_hex)]
+    }
+
+    fn on_ws_text_frame(&self, text: &str) -> Result<Option<String>, (String, bool)> {
+        self.on_ws_text(text)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bus::EventBus;
+    use crate::core::types::{OrderInfo, OrderStatus};
+    use crate::reconcile::ReconcileState;
+    use crate::store::orders::OrderStore;
+    use crate::venues::common::VenueBase;
+    use crate::venues::popdex::sign::{parse_evm_address, PopdexSigner};
+    use std::collections::HashMap;
+    use std::sync::{Arc, RwLock};
+
+    fn test_adapter() -> PopdexAdapter {
+        let (wallet_bytes, wallet_hex) =
+            parse_evm_address("0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266").expect("addr");
+        let signer = Arc::new(
+            PopdexSigner::from_secret_hex(
+                "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80",
+            )
+            .expect("signer"),
+        );
+        let live = Arc::new(RwLock::new(HashMap::new()));
+        let base = VenueBase::new(
+            "popdex",
+            "acc-1".to_string(),
+            EventBus::new(16),
+            live,
+            Arc::new(OrderStore::new()),
+            Arc::new(ReconcileState::new()),
+        );
+        PopdexAdapter::new(base, wallet_hex, wallet_bytes, signer)
+    }
+
+    #[test]
+    fn subscribe_frame_lists_all_four_account_topics() {
+        let raw = build_account_subscribe_frame("0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266");
+        let v: Value = serde_json::from_str(&raw).expect("valid json");
+        assert_eq!(v["op"], "subscribe");
+        let args = v["args"].as_array().expect("args array");
+        assert_eq!(args.len(), 4);
+        let topics: Vec<&str> = args.iter().filter_map(|a| a["topic"].as_str()).collect();
+        assert_eq!(topics, vec!["account", "order", "position", "fill"]);
+    }
+
+    #[test]
+    fn duplicate_fill_frame_does_not_double_count() {
+        let adapter = test_adapter();
+        let fill_frame = serde_json::json!({
+            "arg": { "walletId": adapter.wallet_hex, "topic": "fill" },
+            "data": [{
+                "execId": "exec-42",
+                "orderId": "1001",
+                "clientOid": "deun-42",
+                "symbol": "ETHUSDT",
+                "side": "Buy",
+                "execPrice": "3000",
+                "execQty": "1.25",
+                "updatedAt": "1773228715200"
+            }]
+        })
+        .to_string();
+
+        let _ = adapter.on_ws_text(&fill_frame).expect("first fill");
+        let _ = adapter.on_ws_text(&fill_frame).expect("duplicate fill");
+
+        let fills: Vec<_> = adapter
+            .orders
+            .list_fills()
+            .into_iter()
+            .filter(|f| f.client_order_id == "deun-42")
+            .collect();
+        assert_eq!(fills.len(), 1, "duplicate fill must not be appended twice");
+        assert_eq!(fills[0].trade_id, "exec-42");
+        assert!((fills[0].quantity - 1.25).abs() < 1e-12);
+    }
+
+    #[test]
+    fn stale_order_frame_does_not_regress_filled_or_overwrite_origin() {
+        let adapter = test_adapter();
+        adapter.orders.insert(OrderInfo {
+            order_id: "2002".to_string(),
+            client_order_id: "deun-2002".to_string(),
+            exchange_id: "popdex".to_string(),
+            account_id: "acc-1".to_string(),
+            symbol: "BTCUSDT".to_string(),
+            side: "buy".to_string(),
+            order_type: "limit".to_string(),
+            status: OrderStatus::Filled,
+            price: Some(95000.0),
+            quantity: 0.5,
+            filled_quantity: 0.5,
+            remaining_quantity: 0.0,
+            average_fill_price: Some(94990.0),
+            trigger_px: None,
+            tpsl: None,
+            reduce_only: false,
+            is_position_tpsl: false,
+            error: None,
+            origin: "strategy-alpha".to_string(),
+            created_at: 1773228715000,
+            updated_at: 1773228715200,
+        });
+
+        let stale_frame = serde_json::json!({
+            "arg": { "walletId": adapter.wallet_hex, "topic": "order" },
+            "data": [{
+                "orderId": "2002",
+                "clientOid": "deun-2002",
+                "symbol": "BTCUSDT",
+                "side": "Buy",
+                "type": "Limit",
+                "price": "95000",
+                "qty": "0.5",
+                "filledQty": "0.1",
+                "status": "Open",
+                "reduceOnly": false,
+                "updatedAt": "1773228715100"
+            }]
+        })
+        .to_string();
+
+        let _ = adapter.on_ws_text(&stale_frame).expect("stale order");
+        let after = adapter.orders.get("deun-2002").expect("order exists");
+        assert_eq!(after.status, OrderStatus::Filled);
+        assert_eq!(after.filled_quantity, 0.5);
+        assert_eq!(after.origin, "strategy-alpha");
+    }
+}

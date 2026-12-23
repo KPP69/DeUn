@@ -518,6 +518,7 @@ impl LighterAdapter {
     /// carries a fresh auth token from the DLL. A token failure is
     /// pre-send (the read was never sent).
     pub(crate) async fn authed_get(&self, path: &str) -> VenueResult<Value> {
+        self.check_cool()?;
         let token = self
             .signer
             .auth_token_async()
@@ -532,6 +533,7 @@ impl LighterAdapter {
     }
     /// One public GET (nextNonce, orderBookDetails, trades).
     pub(crate) async fn get_json_read(&self, path: &str) -> VenueResult<Value> {
+        self.check_cool()?;
         let url = format!("{}{}", self.network.rest_base(), path);
         let resp = crate::net::send_read(|| self.http().get(&url))
             .await
@@ -661,11 +663,22 @@ impl ExchangeAdapter for LighterAdapter {
     async fn connect(&self) -> VenueResult<()> {
         self.running.store(true, Ordering::SeqCst);
         let rest_base = self.network.rest_base();
+        let venue_name = self.name().to_string();
         let precision_cache = std::sync::Arc::clone(&self.precision);
         let http_prec = self.http();
+        let cool_down_prec = self.cool_down.clone();
+        let venue_name_prec = venue_name.clone();
         tokio::spawn(async move {
             let url = format!("{rest_base}/api/v1/orderBookDetails");
-            if let Ok(v) = crate::core::market::get_json(&http_prec, &url).await {
+            if let Ok(v) = crate::venues::common::get_json_with_cooldown(
+                &http_prec,
+                &url,
+                &cool_down_prec,
+                &venue_name_prec,
+                false,
+            )
+            .await
+            {
                 let rows = super::order::parse_all_precisions(&v);
                 if !rows.is_empty() {
                     let mut cache = precision_cache.lock().unwrap_or_else(|e| e.into_inner());
@@ -680,11 +693,20 @@ impl ExchangeAdapter for LighterAdapter {
             let account_index = self.account_index;
             let api_key_index = self.api_key_index;
             let http_nonce = self.http();
+            let cool_down_nonce = self.cool_down.clone();
             tokio::spawn(async move {
                 let url = format!(
                     "{rest_base}/api/v1/nextNonce?account_index={account_index}&api_key_index={api_key_index}"
                 );
-                if let Ok(v) = crate::core::market::get_json(&http_nonce, &url).await {
+                if let Ok(v) = crate::venues::common::get_json_with_cooldown(
+                    &http_nonce,
+                    &url,
+                    &cool_down_nonce,
+                    &venue_name,
+                    false,
+                )
+                .await
+                {
                     if let Some(fetched) = v.get("nonce").and_then(|n| n.as_i64()) {
                         super::order::prewarm_nonce_if_absent(nonce_key, fetched);
                     }

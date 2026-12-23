@@ -532,6 +532,9 @@ impl HyperliquidAdapter {
                 return unified;
             }
         }
+        if self.check_cool().is_err() {
+            return cached_is_unified_account(&addr_key);
+        }
         let body = serde_json::json!({ "type": "userAbstraction", "user": self.address });
         let unified = match crate::net::send_read(|| self.http().post(HL_INFO_URL).json(&body)).await
         {
@@ -539,7 +542,11 @@ impl HyperliquidAdapter {
                 Ok(v) => parse_is_unified_account(&v),
                 Err(_) => return cached_is_unified_account(&addr_key),
             },
-            _ => return cached_is_unified_account(&addr_key),
+            Ok(resp) => {
+                self.record_info_status(resp.status());
+                return cached_is_unified_account(&addr_key);
+            }
+            Err(_) => return cached_is_unified_account(&addr_key),
         };
         {
             let mut cache = crate::core::util::lock_recover(user_abstraction_cache());
@@ -870,10 +877,14 @@ impl HyperliquidAdapter {
             return;
         };
         let http = self.http();
+        let cool_down = self.cool_down.clone();
         let bus = self.bus.clone();
         let address = self.address.clone();
         let adapter_name = self.name().to_string();
         tokio::spawn(async move {
+            if cool_down.check(&adapter_name).is_err() {
+                return;
+            }
             let body = serde_json::json!({
                 "type": "extraAgents",
                 "user": address,
@@ -887,6 +898,8 @@ impl HyperliquidAdapter {
                             bus.log("warn", "账户", format!("[REST] {adapter_name} {warn_msg}"));
                         }
                     }
+                } else {
+                    cool_down.note_http_status(resp.status(), false);
                 }
             }
         });

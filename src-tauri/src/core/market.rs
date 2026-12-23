@@ -5,7 +5,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::core::symbol::normalize_base_symbol;
 
-/// One standardized market row, shared by all six exchanges. `None` means
+/// One standardized market row, shared by all seven exchanges (Hyperliquid,
+/// Lighter, RH Lighter, Entropy, Arcus, Arch, and PopDEX). `None` means
 /// the exchange has no public source for that field, or the value could not
 /// be confirmed; the frontend renders it as "—". Bid/ask come only from a
 /// real order book (per-hit fill); a bulk proxy is never written here.
@@ -42,7 +43,9 @@ pub struct MarketInfo {
     pub funding_rate_raw: Option<f64>,
     #[serde(default)]
     pub next_funding_rate: Option<f64>,
-    /// Funding settlement period in hours: 1 on HL/Lighter/RH Lighter/Entropy/Arcus.
+    /// Funding settlement period in hours across all 7 exchanges (Hyperliquid,
+    /// Lighter, RH Lighter, Entropy, Arcus, Arch, and PopDEX; 1h on HL/Lighter/
+    /// RH Lighter/Entropy/Arcus and venue-specified on Arch/PopDEX).
     /// `None` means the period could not be confirmed — then `funding_1h` and
     /// `funding_apr` are `None` too. `funding_rate_raw` is always per
     /// `funding_interval_hours`.
@@ -237,7 +240,11 @@ impl MarketInfo {
 
 /// Hourly funding rate from a raw periodic rate.
 pub fn funding_1h_from(raw: f64, interval_hours: f64) -> f64 {
-    raw / interval_hours
+    if !raw.is_finite() || !interval_hours.is_finite() || interval_hours <= 0.0 {
+        0.0
+    } else {
+        raw / interval_hours
+    }
 }
 
 /// Annualized funding rate in percent (simple multiple, no compounding).
@@ -431,5 +438,18 @@ mod tests {
         assert_eq!(opt_f64(&serde_json::json!("  123.45  ")), Some(123.45));
         assert_eq!(opt_f64(&serde_json::json!(42.5)), Some(42.5));
         assert_eq!(opt_f64(&serde_json::json!("-0.0001")), Some(-0.0001));
+    }
+
+    #[test]
+    fn funding_1h_from_guards_invalid_inputs() {
+        assert!((funding_1h_from(0.0008, 8.0) - 0.0001).abs() < 1e-12);
+        assert_eq!(funding_1h_from(0.0008, 0.0), 0.0);
+        assert_eq!(funding_1h_from(0.0008, -1.0), 0.0);
+        assert_eq!(funding_1h_from(0.0008, f64::NAN), 0.0);
+        assert_eq!(funding_1h_from(0.0008, f64::INFINITY), 0.0);
+        assert_eq!(funding_1h_from(0.0008, f64::NEG_INFINITY), 0.0);
+        assert_eq!(funding_1h_from(f64::NAN, 1.0), 0.0);
+        assert_eq!(funding_1h_from(f64::INFINITY, 1.0), 0.0);
+        assert_eq!(funding_1h_from(f64::NEG_INFINITY, 1.0), 0.0);
     }
 }

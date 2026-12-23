@@ -1159,6 +1159,33 @@ impl MarketCatalog {
         idx.get(exchange_id)?.get(&market_id).cloned()
     }
 
+    /// Update the cached `MarketInfo.tick_size` in place for `(exchange_id, market_id)`
+    /// without replacing the full venue catalog snapshot (used by Arch `lot_update`).
+    pub fn update_tick_size_by_market_id(
+        &self,
+        exchange_id: &str,
+        market_id: u64,
+        tick_size: f64,
+    ) -> bool {
+        if !tick_size.is_finite() || tick_size <= 0.0 {
+            return false;
+        }
+        let Some(sym) = self.symbol_for_market_id(exchange_id, market_id) else {
+            return false;
+        };
+        let mut data = self.data.write().unwrap_or_else(|e| e.into_inner());
+        let Some(row) = data.get_mut(exchange_id).and_then(|bucket| bucket.get_mut(&sym)) else {
+            return false;
+        };
+        if row.tick_size == Some(tick_size) {
+            return false;
+        }
+        row.tick_size = Some(tick_size);
+        self.version
+            .fetch_add(1, std::sync::atomic::Ordering::Release);
+        true
+    }
+
     /// Match active instruments available on both `exchange_a` and `exchange_b`
     /// by normalized base symbol, compute cross-venue spread in bps, effective
     /// max leverage (`min(lev_a, lev_b)`), and min 24h volume, sorted

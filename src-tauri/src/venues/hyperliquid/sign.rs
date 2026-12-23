@@ -174,18 +174,16 @@ impl HyperliquidAdapter {
                 ))
             })?;
             let snippet: String = text.chars().take(200).collect();
+            self.cool_down.note_http_status(status, true);
             return Err(match status.as_u16() {
-                code @ (418 | 429) => {
-                    self.cool_down.note(Some(code as i64), 30);
-                    VenueError::RateLimited {
-                        code: Some(code as i64),
-                        msg: if snippet.is_empty() {
-                            "Hyperliquid 请求过于频繁".to_string()
-                        } else {
-                            snippet
-                        },
-                    }
-                }
+                code @ (418 | 429) => VenueError::RateLimited {
+                    code: Some(code as i64),
+                    msg: if snippet.is_empty() {
+                        "Hyperliquid 请求过于频繁".to_string()
+                    } else {
+                        snippet
+                    },
+                },
                 400 => VenueError::Rejected {
                     code: Some(400),
                     msg: if snippet.is_empty() {

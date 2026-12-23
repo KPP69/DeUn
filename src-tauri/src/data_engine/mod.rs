@@ -196,7 +196,8 @@ fn execute_order_write_batch_once(
                    client_order_id = excluded.client_order_id,
                    exchange_id = excluded.exchange_id,
                    timestamp = excluded.timestamp,
-                   payload_json = excluded.payload_json",
+                   payload_json = excluded.payload_json
+                 WHERE excluded.timestamp >= trade_fills.timestamp",
             )
             .map_err(|e| {
                 (
@@ -444,6 +445,50 @@ fn spawn_order_history_writer(
                     std::sync::atomic::Ordering::Acquire,
                     |cur| Some(cur.saturating_sub(drained)),
                 );
+                // Coalesce stale non-terminal `Save` updates for the same
+                // `client_order_id` within a drained batch while never dropping
+                // terminal `Save`, `SaveFills`, `Flush`, or `Batch` commands.
+                if batch.len() > 1 {
+                    let mut latest_save: std::collections::HashMap<String, (i64, f64, bool)> =
+                        std::collections::HashMap::new();
+                    let mut keep = vec![true; batch.len()];
+                    for (idx, cmd) in batch.iter().enumerate().rev() {
+                        if let OrderWriteCmd::Save(o) = cmd {
+                            if let Some(&(later_ts, later_fq, later_has_px)) =
+                                latest_save.get(&o.client_order_id)
+                            {
+                                if !o.status.is_terminal()
+                                    && later_ts >= o.updated_at
+                                    && later_fq >= o.filled_quantity
+                                    && (o.average_fill_price.is_none() || later_has_px)
+                                {
+                                    keep[idx] = false;
+                                    continue;
+                                }
+                            }
+                            let entry = latest_save
+                                .entry(o.client_order_id.clone())
+                                .or_insert((o.updated_at, o.filled_quantity, o.average_fill_price.is_some()));
+                            if o.updated_at > entry.0
+                                || (o.updated_at == entry.0 && o.filled_quantity >= entry.1)
+                            {
+                                *entry = (
+                                    o.updated_at,
+                                    o.filled_quantity,
+                                    entry.2 || o.average_fill_price.is_some(),
+                                );
+                            }
+                        }
+                    }
+                    if keep.iter().any(|&k| !k) {
+                        let mut i = 0;
+                        batch.retain(|_| {
+                            let k = keep[i];
+                            i += 1;
+                            k
+                        });
+                    }
+                }
                 #[cfg(test)]
                 {
                     let (lock, cvar) = &*writer_started;
@@ -818,21 +863,12 @@ impl DataEngine {
             .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
             .saturating_add(1);
         if depth >= ORDER_WRITER_CRITICAL_BACKLOG {
-            let _ = self.order_writer_pending.try_update(
-                std::sync::atomic::Ordering::AcqRel,
-                std::sync::atomic::Ordering::Acquire,
-                |cur| Some(cur.saturating_sub(1)),
-            );
-            tracing::error!(
-                "[order_history] writer backlog exceeded critical cap ({depth}) for {label}; writing synchronously to bound RAM"
-            );
-            let mut conn = self.lock();
-            if let Err(e) = execute_order_write_batch(&mut conn, &[cmd]) {
-                tracing::error!("[order_history] critical-cap sync fallback failed for {label}: {e}");
+            if depth == ORDER_WRITER_CRITICAL_BACKLOG || depth.is_multiple_of(1024) {
+                tracing::error!(
+                    "[order_history] writer backlog exceeded critical cap ({depth}) for {label}; keeping single-writer queue so writer drains & coalesces"
+                );
             }
-            return;
-        }
-        if depth >= ORDER_WRITER_BACKLOG_WARN_THRESHOLD
+        } else if depth >= ORDER_WRITER_BACKLOG_WARN_THRESHOLD
             && (depth == ORDER_WRITER_BACKLOG_WARN_THRESHOLD || depth.is_multiple_of(1024))
         {
             tracing::warn!(
@@ -2135,6 +2171,92 @@ mod writer_tx_tests {
         assert_eq!(st, "partially_filled");
         assert!((fq - 0.4).abs() < 1e-12);
         assert_eq!(px, Some(59_950.5));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn trade_fills_upsert_rejects_older_timestamp_accepts_equal_or_newer() {
+        let dir = std::env::temp_dir().join(format!(
+            "deun-fill-ts-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        let data_dir = dir.join("data");
+        let paths = PortablePaths {
+            db_path: data_dir.join("deun.db"),
+            log_dir: data_dir.join("logs"),
+            vault_key_path: data_dir.join("vault.key"),
+            vault_enc_path: data_dir.join("vault.enc"),
+            root: dir.clone(),
+            data_dir,
+        };
+        let db = DataEngine::open(paths).expect("open db");
+
+        let make_fill = |ts: i64, price: f64| crate::core::types::TradeInfo {
+            trade_id: "fill-1".to_string(),
+            order_id: "oid-1".to_string(),
+            client_order_id: "cloid-fill-1".to_string(),
+            exchange_id: "test_ex".to_string(),
+            account_id: "acc-1".to_string(),
+            symbol: "BTC".to_string(),
+            side: "buy".to_string(),
+            price,
+            quantity: 0.5,
+            fee: Some(0.1),
+            fee_currency: Some("USD".to_string()),
+            timestamp: ts,
+        };
+
+        db.save_trade_fills("cloid-fill-1", false, &[make_fill(2000, 60_000.0)]);
+        db.flush_order_history().expect("flush initial fill");
+
+        // Older timestamp must be ignored.
+        db.save_trade_fills("cloid-fill-1", false, &[make_fill(1000, 50_000.0)]);
+        db.flush_order_history().expect("flush older fill");
+        let (ts1, payload1): (i64, String) = db
+            .lock()
+            .query_row(
+                "SELECT timestamp, payload_json FROM trade_fills WHERE trade_id = ?1",
+                params!["test_ex:fill-1"],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .expect("read fill after older");
+        let f1: crate::core::types::TradeInfo = serde_json::from_str(&payload1).expect("parse fill1");
+        assert_eq!(ts1, 2000);
+        assert!((f1.price - 60_000.0).abs() < 1e-9);
+
+        // Equal timestamp must be accepted.
+        db.save_trade_fills("cloid-fill-1", false, &[make_fill(2000, 60_100.0)]);
+        db.flush_order_history().expect("flush equal fill");
+        let (ts2, payload2): (i64, String) = db
+            .lock()
+            .query_row(
+                "SELECT timestamp, payload_json FROM trade_fills WHERE trade_id = ?1",
+                params!["test_ex:fill-1"],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .expect("read fill after equal");
+        let f2: crate::core::types::TradeInfo = serde_json::from_str(&payload2).expect("parse fill2");
+        assert_eq!(ts2, 2000);
+        assert!((f2.price - 60_100.0).abs() < 1e-9);
+
+        // Newer timestamp must be accepted.
+        db.save_trade_fills("cloid-fill-1", false, &[make_fill(3000, 61_000.0)]);
+        db.flush_order_history().expect("flush newer fill");
+        let (ts3, payload3): (i64, String) = db
+            .lock()
+            .query_row(
+                "SELECT timestamp, payload_json FROM trade_fills WHERE trade_id = ?1",
+                params!["test_ex:fill-1"],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .expect("read fill after newer");
+        let f3: crate::core::types::TradeInfo = serde_json::from_str(&payload3).expect("parse fill3");
+        assert_eq!(ts3, 3000);
+        assert!((f3.price - 61_000.0).abs() < 1e-9);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

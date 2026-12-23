@@ -465,6 +465,7 @@ impl HyperliquidAdapter {
             (&self.asset_meta, &self.asset_meta_refreshing)
         };
         let http = self.http();
+        let cool_down = self.cool_down.clone();
         let dex_owned = dex.to_string();
         resolve_asset_info_swr(
             meta_slot,
@@ -474,7 +475,8 @@ impl HyperliquidAdapter {
             dex_is_isolated,
             move |body| {
                 let http = http.clone();
-                async move { post_info_http(&http, body).await }
+                let cool_down = cool_down.clone();
+                async move { post_info_http(&http, &cool_down, body).await }
             },
         )
         .await
@@ -561,19 +563,20 @@ impl HyperliquidAdapter {
 }
 
 
-async fn post_info_http(http: &reqwest::Client, body: Value) -> Result<Value, VenueError> {
-    let resp = crate::net::send_read(|| http.post(super::HL_INFO_URL).json(&body))
-        .await
-        .map_err(|e| VenueError::transport(format!("Hyperliquid 查询失败：{e}")))?;
-    if !resp.status().is_success() {
-        return Err(VenueError::transport(format!(
-            "Hyperliquid 查询返回 HTTP {}",
-            resp.status()
-        )));
-    }
-    resp.json()
-        .await
-        .map_err(|e| VenueError::transport(format!("Hyperliquid 响应解析失败：{e}")))
+async fn post_info_http(
+    http: &reqwest::Client,
+    cool_down: &crate::venues::common::CoolDown,
+    body: Value,
+) -> Result<Value, VenueError> {
+    crate::venues::common::post_json_with_cooldown(
+        http,
+        super::HL_INFO_URL,
+        &body,
+        cool_down,
+        "Hyperliquid",
+        false,
+    )
+    .await
 }
 
 fn lookup_asset_in_meta(m: &AssetMeta, symbol: &str, dex_is_isolated: bool) -> Option<(u32, u8, bool)> {
@@ -737,6 +740,7 @@ where
 impl HyperliquidAdapter {
     fn spawn_asset_meta_prewarm(&self) {
         let http = self.http();
+        let cool_down = self.cool_down.clone();
         let dex = self.dex_name().to_string();
         let dex_is_isolated = !dex.is_empty();
         spawn_swr_meta_refresh(
@@ -746,11 +750,13 @@ impl HyperliquidAdapter {
             dex_is_isolated,
             move |body| {
                 let http = http.clone();
-                async move { post_info_http(&http, body).await }
+                let cool_down = cool_down.clone();
+                async move { post_info_http(&http, &cool_down, body).await }
             },
         );
         if self.dex.is_some() {
             let http = self.http();
+            let cool_down = self.cool_down.clone();
             spawn_swr_meta_refresh(
                 &self.main_asset_meta,
                 &self.main_asset_meta_refreshing,
@@ -758,7 +764,8 @@ impl HyperliquidAdapter {
                 false,
                 move |body| {
                     let http = http.clone();
-                    async move { post_info_http(&http, body).await }
+                    let cool_down = cool_down.clone();
+                    async move { post_info_http(&http, &cool_down, body).await }
                 },
             );
         }

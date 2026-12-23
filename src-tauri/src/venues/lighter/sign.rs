@@ -356,14 +356,15 @@ pub fn to_base_amount(quantity: f64, size_decimals: u32) -> Result<i64, String> 
     let scale = scale_10(size_decimals)?;
     let v = q
         .checked_mul(scale)
-        .ok_or_else(|| format!("数量 {quantity} 超出范围"))?;
+        .ok_or_else(|| format!("数量 {} 超出范围", crate::core::util::fmt_price_or_qty(quantity)))?;
     if v.fract() != rust_decimal::Decimal::ZERO {
         return Err(format!(
-            "数量 {quantity} 不是最小步长 10^-{size_decimals} 的倍数"
+            "数量 {} 不是最小步长 10^-{size_decimals} 的倍数",
+            crate::core::util::fmt_price_or_qty(quantity)
         ));
     }
     v.to_i64()
-        .ok_or_else(|| format!("数量 {quantity} 超出范围"))
+        .ok_or_else(|| format!("数量 {} 超出范围", crate::core::util::fmt_price_or_qty(quantity)))
 }
 
 /// Exact conversion price → integer price
@@ -378,13 +379,15 @@ pub fn to_price_int(price: f64, price_decimals: u32) -> Result<u32, String> {
     let scale = scale_10(price_decimals)?;
     let v = p
         .checked_mul(scale)
-        .ok_or_else(|| format!("价格 {price} 超出范围"))?;
+        .ok_or_else(|| format!("价格 {} 超出范围", crate::core::util::fmt_price_or_qty(price)))?;
     if v.fract() != rust_decimal::Decimal::ZERO {
         return Err(format!(
-            "价格 {price} 不是最小 tick 10^-{price_decimals} 的倍数"
+            "价格 {} 不是最小 tick 10^-{price_decimals} 的倍数",
+            crate::core::util::fmt_price_or_qty(price)
         ));
     }
-    v.to_u32().ok_or_else(|| format!("价格 {price} 超出范围"))
+    v.to_u32()
+        .ok_or_else(|| format!("价格 {} 超出范围", crate::core::util::fmt_price_or_qty(price)))
 }
 
 /// Convert leverage (e.g. `10.0` for 10x) to Lighter's initial margin fraction
