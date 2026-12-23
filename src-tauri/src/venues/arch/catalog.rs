@@ -60,17 +60,30 @@ pub(crate) fn lots_to_qty(lots: i64, lots_per_unit: u64) -> f64 {
 }
 
 pub(crate) fn qty_to_lots(qty: f64, lots_per_unit: u64) -> Result<u64, String> {
+    use rust_decimal::prelude::{FromPrimitive, ToPrimitive};
+    use rust_decimal::Decimal;
+
     if lots_per_unit == 0 {
         return Err("lots_per_unit must be positive".into());
     }
     if !qty.is_finite() || qty < 0.0 {
         return Err("quantity must be finite and non-negative".into());
     }
-    let scaled = (qty * lots_per_unit as f64).round();
-    if !scaled.is_finite() || scaled < 0.0 || scaled > u64::MAX as f64 {
+    let text = qty.to_string();
+    let qty_dec = Decimal::from_str_exact(&text)
+        .or_else(|_| Decimal::from_scientific(&text))
+        .or_else(|_| Decimal::from_f64(qty).ok_or(()))
+        .map_err(|_| "quantity cannot be converted to decimal".to_string())?;
+    let scaled = qty_dec
+        .checked_mul(Decimal::from(lots_per_unit))
+        .ok_or_else(|| "quantity out of range for u64 lots".to_string())?
+        .round();
+    if scaled < Decimal::ZERO {
         return Err("quantity out of range for u64 lots".into());
     }
-    Ok(scaled as u64)
+    scaled
+        .to_u64()
+        .ok_or_else(|| "quantity out of range for u64 lots".to_string())
 }
 
 pub(crate) fn atoms_per_lot_to_usd(
@@ -86,17 +99,35 @@ pub(crate) fn usd_to_atoms_per_lot(
     lots_per_unit: u64,
     collateral_decimals: u32,
 ) -> Result<u64, String> {
+    use rust_decimal::prelude::{FromPrimitive, ToPrimitive};
+    use rust_decimal::Decimal;
+
     if lots_per_unit == 0 {
         return Err("lots_per_unit must be positive".into());
     }
     if !usd.is_finite() || usd < 0.0 {
         return Err("USD price must be finite and non-negative".into());
     }
-    let scaled = (usd * collateral_scale(collateral_decimals) / lots_per_unit as f64).round();
-    if !scaled.is_finite() || scaled < 0.0 || scaled > u64::MAX as f64 {
+    let scale_u128 = 10u128
+        .checked_pow(collateral_decimals)
+        .ok_or_else(|| "collateral_decimals overflow".to_string())?;
+    let text = usd.to_string();
+    let usd_dec = Decimal::from_str_exact(&text)
+        .or_else(|_| Decimal::from_scientific(&text))
+        .or_else(|_| Decimal::from_f64(usd).ok_or(()))
+        .map_err(|_| "USD price cannot be converted to decimal".to_string())?;
+    let scaled = usd_dec
+        .checked_mul(Decimal::from(scale_u128))
+        .ok_or_else(|| "USD price out of range for u64 atoms/lot".to_string())?
+        .checked_div(Decimal::from(lots_per_unit))
+        .ok_or_else(|| "USD price out of range for u64 atoms/lot".to_string())?
+        .round();
+    if scaled < Decimal::ZERO {
         return Err("USD price out of range for u64 atoms/lot".into());
     }
-    Ok(scaled as u64)
+    scaled
+        .to_u64()
+        .ok_or_else(|| "USD price out of range for u64 atoms/lot".to_string())
 }
 
 fn parse_u64_field(v: &serde_json::Value, key: &str) -> Option<u64> {
@@ -456,5 +487,23 @@ mod tests {
         assert!((sol.ask_px.unwrap() - 150.02).abs() < 1e-9);
         assert!((sol.open_interest_usd.unwrap() - 180.0).abs() < 1e-6);
         assert_eq!(sol.change_24h, None);
+    }
+
+    #[test]
+    fn decimal_qty_to_lots_and_usd_to_atoms_per_lot_avoid_float_drift() {
+        assert_eq!(qty_to_lots(0.29, 1000).unwrap(), 290);
+        assert_eq!(qty_to_lots(0.1 + 0.2, 1000).unwrap(), 300);
+        assert_eq!(qty_to_lots(1.005, 1000).unwrap(), 1005);
+        assert!(qty_to_lots(-1.0, 1000).is_err());
+        assert!(qty_to_lots(1.0, 0).is_err());
+
+        // 60_000.0 * 1e6 / 1000 = 60_000_000
+        assert_eq!(usd_to_atoms_per_lot(60_000.0, 1000, 6).unwrap(), 60_000_000);
+        // 150.02 * 1e6 / 10_000 = 15_002
+        assert_eq!(usd_to_atoms_per_lot(150.02, 10_000, 6).unwrap(), 15_002);
+        // 0.0001 * 1e6 / 1 = 100
+        assert_eq!(usd_to_atoms_per_lot(0.0001, 1, 6).unwrap(), 100);
+        assert!(usd_to_atoms_per_lot(-5.0, 1000, 6).is_err());
+        assert!(usd_to_atoms_per_lot(5.0, 0, 6).is_err());
     }
 }

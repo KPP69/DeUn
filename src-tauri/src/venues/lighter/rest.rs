@@ -483,7 +483,18 @@ impl LighterAdapter {
     /// The `{code, message}` envelope with cool-down & write-path 5xx `UnknownOutcome`.
     fn check_code_ok(&self, v: &Value, is_write: bool) -> VenueResult<()> {
         match v.get("code").and_then(|c| c.as_i64()) {
-            Some(200) | None => Ok(()),
+            Some(200) => Ok(()),
+            None => {
+                if let Some(err_val) = v.get("error").filter(|e| !e.is_null()) {
+                    let msg = match err_val.as_str() {
+                        Some(s) if s.trim().is_empty() => return Ok(()),
+                        Some(s) => s.to_string(),
+                        None => err_val.to_string(),
+                    };
+                    return Err(self.classify_envelope_err(None, msg, is_write));
+                }
+                Ok(())
+            }
             Some(code) => {
                 let msg = v["message"]
                     .as_str()
@@ -1446,5 +1457,16 @@ mod tests {
         });
         // P0-5 fail-closed: non-zero position with empty symbol must return Err.
         assert!(adapter.parse_account(&body).is_err());
+    }
+
+    #[test]
+    fn check_code_ok_rejects_missing_code_with_error_field() {
+        let adapter = test_adapter();
+        assert!(adapter.check_code_ok(&serde_json::json!({"code": 200}), false).is_ok());
+        assert!(adapter.check_code_ok(&serde_json::json!({"result": []}), false).is_ok());
+        assert!(adapter.check_code_ok(&serde_json::json!({"error": ""}), false).is_ok());
+        assert!(adapter.check_code_ok(&serde_json::json!({"error": serde_json::Value::Null}), false).is_ok());
+        assert!(adapter.check_code_ok(&serde_json::json!({"error": "invalid request"}), false).is_err());
+        assert!(adapter.check_code_ok(&serde_json::json!({"error": {"msg": "boom"}}), false).is_err());
     }
 }

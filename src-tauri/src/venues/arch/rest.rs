@@ -23,7 +23,7 @@ fn parse_i64_value(v: &Value) -> Option<i64> {
         .or_else(|| v.as_str().and_then(|s| s.trim().parse::<i64>().ok()))
 }
 
-fn parse_u64_value(v: &Value) -> Option<u64> {
+pub(crate) fn parse_u64_value(v: &Value) -> Option<u64> {
     v.as_u64()
         .or_else(|| v.as_i64().and_then(|i| u64::try_from(i).ok()))
         .or_else(|| v.as_str().and_then(|s| s.trim().parse::<u64>().ok()))

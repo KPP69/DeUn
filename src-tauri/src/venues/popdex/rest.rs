@@ -481,23 +481,55 @@ impl PopdexAdapter {
             .ok_or_else(|| format!("PopDEX 未找到交易对 {symbol}"))
     }
 
-    pub(crate) async fn ensure_account_settings(&self) {
-        if self.settings_loaded.load(Ordering::Relaxed) {
-            return;
+    pub(crate) fn invalidate_account_settings(&self) {
+        *self
+            .settings_loaded_at
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    pub(crate) async fn ensure_account_settings(&self) -> VenueResult<()> {
+        const SETTINGS_TTL: Duration = Duration::from_secs(60);
+        let (fresh, had_cached) = {
+            let loaded_at = self
+                .settings_loaded_at
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            (
+                loaded_at.is_some_and(|t| t.elapsed() < SETTINGS_TTL),
+                loaded_at.is_some(),
+            )
+        };
+        if fresh {
+            return Ok(());
         }
         let url = format!(
             "{POPDEX_REST_URL}/api/v1/account/{}/settings",
             self.wallet_hex
         );
-        if let Ok(v) = self.get_rest_json(&url).await {
-            if let Ok(data) = unwrap_rest_data(&v, "settings") {
-                let is_hedge = data["positionMode"]
-                    .as_str()
-                    .map(|m| m.eq_ignore_ascii_case("Hedge"))
-                    .unwrap_or(false);
-                self.is_hedge_mode.store(is_hedge, Ordering::Relaxed);
-                self.settings_loaded.store(true, Ordering::Relaxed);
-            }
+        match self.get_rest_json(&url).await {
+            Ok(v) => match unwrap_rest_data(&v, "settings") {
+                Ok(data) => {
+                    let is_hedge = data["positionMode"]
+                        .as_str()
+                        .map(|m| m.eq_ignore_ascii_case("Hedge"))
+                        .unwrap_or(false);
+                    self.is_hedge_mode.store(is_hedge, Ordering::Relaxed);
+                    *self
+                        .settings_loaded_at
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+                    Ok(())
+                }
+                Err(e) if !had_cached => Err(VenueError::rejected(format!(
+                    "PopDEX 无法解析账户持仓模式设置：{e}"
+                ))),
+                Err(_) => Ok(()),
+            },
+            Err(e) if !had_cached => Err(VenueError::rejected(format!(
+                "PopDEX 无法获取账户持仓模式设置：{e}"
+            ))),
+            Err(_) => Ok(()),
         }
     }
 

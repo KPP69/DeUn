@@ -19,7 +19,6 @@ use crate::venues::common::to_ms;
 
 /// Lightweight cached market spec for order execution & symbol_id lookup.
 #[derive(Clone, Debug)]
-#[allow(dead_code)]
 pub(crate) struct PopdexMarketSpec {
     pub(crate) symbol_id: u16,
     pub(crate) symbol: String,

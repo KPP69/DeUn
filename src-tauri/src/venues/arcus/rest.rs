@@ -352,6 +352,42 @@ impl ArcusAdapter {
         }
     }
 
+    fn is_http_200_error(v: &Value) -> bool {
+        let inner = v.get("order").unwrap_or(v);
+        if v.get("success").and_then(|b| b.as_bool()) == Some(false)
+            || inner.get("success").and_then(|b| b.as_bool()) == Some(false)
+        {
+            return true;
+        }
+        if v.get("error")
+            .or_else(|| inner.get("error"))
+            .and_then(|e| e.as_str())
+            .is_some_and(|e| !e.is_empty())
+        {
+            return true;
+        }
+        if inner
+            .get("rejectReason")
+            .or_else(|| inner.get("rejectionReason"))
+            .or_else(|| v.get("rejectReason"))
+            .or_else(|| v.get("rejectionReason"))
+            .and_then(|e| e.as_str())
+            .is_some_and(|e| !e.is_empty())
+        {
+            return true;
+        }
+        inner
+            .get("status")
+            .or_else(|| v.get("status"))
+            .and_then(|s| s.as_str())
+            .is_some_and(|st| {
+                matches!(
+                    st.to_ascii_uppercase().as_str(),
+                    "REJECTED" | "ERROR" | "FAILED" | "MARGIN_CANCELED"
+                )
+            })
+    }
+
     /// Await an already-enqueued WS RPC waiter outside `write_lock`.
     pub(crate) async fn await_ws_post(
         &self,
@@ -398,11 +434,7 @@ impl ArcusAdapter {
                     });
                 }
                 let result = v.get("result").cloned().unwrap_or(v);
-                let inner_status = result.get("order").unwrap_or(&result)["status"].as_str();
-                if matches!(
-                    inner_status,
-                    Some("REJECTED" | "ERROR" | "MARGIN_CANCELED")
-                ) {
+                if Self::is_http_200_error(&result) {
                     let raw = result.to_string();
                     if is_timestamp_error(&raw) {
                         self.spawn_authoritative_clock_sync();
@@ -459,10 +491,7 @@ impl ArcusAdapter {
         }
         let v: Value = serde_json::from_str(body)
             .map_err(|e| VenueError::UnknownOutcome(format!("Arcus {path} 响应解析失败：{e}")))?;
-        if matches!(
-            v.get("order").unwrap_or(&v)["status"].as_str(),
-            Some("REJECTED" | "ERROR" | "MARGIN_CANCELED")
-        ) {
+        if Self::is_http_200_error(&v) {
             return Err(map_err(status, body));
         }
         Ok(v)
@@ -1041,5 +1070,27 @@ mod tests {
         assert!(is_timestamp_error(r#"{"error":"clock skew too large"}"#));
         assert!(!is_timestamp_error(r#"{"error":"insufficient margin"}"#));
         assert!(!is_timestamp_error(r#"{"error":"ORDER_NOT_FOUND"}"#));
+    }
+
+    #[test]
+    fn is_http_200_error_matches_all_failure_shapes() {
+        assert!(!ArcusAdapter::is_http_200_error(&serde_json::json!({"status": "OPEN"})));
+        assert!(!ArcusAdapter::is_http_200_error(&serde_json::json!({"success": true, "order": {"status": "FILLED"}})));
+        for bad in [
+            serde_json::json!({"status": "FAILED"}),
+            serde_json::json!({"status": "failed"}),
+            serde_json::json!({"status": "REJECTED"}),
+            serde_json::json!({"status": "ERROR"}),
+            serde_json::json!({"status": "MARGIN_CANCELED"}),
+            serde_json::json!({"order": {"status": "FAILED"}}),
+            serde_json::json!({"success": false}),
+            serde_json::json!({"order": {"success": false}}),
+            serde_json::json!({"error": "bad order"}),
+            serde_json::json!({"order": {"error": "insufficient margin"}}),
+            serde_json::json!({"rejectReason": "POST_ONLY"}),
+            serde_json::json!({"order": {"rejectionReason": "PRICE_BAND"}}),
+        ] {
+            assert!(ArcusAdapter::is_http_200_error(&bad), "expected error for {bad}");
+        }
     }
 }

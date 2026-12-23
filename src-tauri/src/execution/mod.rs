@@ -406,7 +406,9 @@ fn compute_aligned_order_prices(
         } else {
             10_000 + slip_bps
         };
-        price_dec * Decimal::new(bps, 4)
+        price_dec
+            .checked_mul(Decimal::new(bps, 4))
+            .ok_or_else(|| "触发缓冲价格计算溢出".to_string())?
     } else {
         price_dec
     };
@@ -534,7 +536,14 @@ pub async fn place_order(deps: &ExecDeps, mut intent: PlaceIntent) -> Result<Ord
     if intent.side != "buy" && intent.side != "sell" {
         return Err("下单方向只能是 buy 或 sell".to_string());
     }
+    match intent.order_type.as_str() {
+        "limit" | "market" | "post_only" | "ioc" | "fok" | "trigger" => {}
+        other => return Err(format!("不支持的订单类型：{other}")),
+    }
     if let Some(tp) = intent.trigger_px {
+        if intent.order_type == "post_only" {
+            return Err("post_only 不能与 triggerPx 同时使用".to_string());
+        }
         if !tp.is_finite() || tp <= 0.0 {
             return Err("触发价必须大于 0".to_string());
         }
@@ -554,6 +563,24 @@ pub async fn place_order(deps: &ExecDeps, mut intent: PlaceIntent) -> Result<Ord
     let (symbol, tick, step, min_notional) =
         resolve_tick_step(deps, &exchange_id, intent.symbol.trim(), true).await?;
 
+    if let Some(tp) = intent.trigger_px {
+        let reference_px = deps.sync.get_live(&intent.account_id).and_then(|live| {
+            live.positions
+                .iter()
+                .find(|p| p.symbol.eq_ignore_ascii_case(&symbol))
+                .map(|p| p.mark_price)
+                .filter(|px| px.is_finite() && *px > 0.0)
+        });
+        if reference_px.is_some() {
+            let is_long = intent.side == "sell";
+            match intent.tpsl.as_deref() {
+                Some("sl") => hedge::validate_tpsl_ordering(is_long, Some(tp), None, reference_px)?,
+                Some("tp") => hedge::validate_tpsl_ordering(is_long, None, Some(tp), reference_px)?,
+                _ => {}
+            }
+        }
+    }
+
     let (aligned_price, aligned_qty, aligned_trigger_px) =
         compute_aligned_order_prices(AlignOrderInput {
             price: intent.price,
@@ -571,7 +598,10 @@ pub async fn place_order(deps: &ExecDeps, mut intent: PlaceIntent) -> Result<Ord
         })?;
     if !intent.reduce_only {
         if let Some(min) = min_notional {
-            if aligned_price * aligned_qty < min {
+            let notional = aligned_price
+                .checked_mul(aligned_qty)
+                .ok_or_else(|| "订单名义价值计算溢出".to_string())?;
+            if notional < min {
                 return Err(format!("订单名义价值低于该标的最小值 ${min}"));
             }
         }
@@ -739,6 +769,16 @@ pub async fn place_order(deps: &ExecDeps, mut intent: PlaceIntent) -> Result<Ord
                 .to_f64()
                 .map(crate::core::util::fmt_price_or_qty)
                 .unwrap_or_else(|| aligned_price.normalize().to_string()),
+            tick.to_f64()
+                .map(crate::core::util::fmt_price_or_qty)
+                .unwrap_or_else(|| tick.normalize().to_string()),
+        ))
+    } else if let Some(tp) = aligned_trigger_px.filter(|tp| *tp <= Decimal::ZERO || !is_aligned(*tp, tick)) {
+        Some(format!(
+            "触发价 {} 未按步长 {} 对齐",
+            tp.to_f64()
+                .map(crate::core::util::fmt_price_or_qty)
+                .unwrap_or_else(|| tp.normalize().to_string()),
             tick.to_f64()
                 .map(crate::core::util::fmt_price_or_qty)
                 .unwrap_or_else(|| tick.normalize().to_string()),
@@ -2652,15 +2692,15 @@ mod tests {
             assert_eq!(placed[1].trigger_px, None);
             assert_eq!(placed[1].tpsl, None);
         }
-        // A take-profit hugs the trigger: its `p` IS the trigger.
+        // A take-profit hugs the trigger: its `p` IS the trigger (strictly above mark 91000).
         let info = place_order(
             &deps,
             PlaceIntent {
                 side: "sell".to_string(),
                 order_type: "trigger".to_string(),
-                price: 91000.0,
+                price: 92000.0,
                 reduce_only: true,
-                trigger_px: Some(91000.0),
+                trigger_px: Some(92000.0),
                 tpsl: Some("tp".to_string()),
                 is_market: Some(true),
                 trigger_is_market: Some(true),
@@ -2670,13 +2710,13 @@ mod tests {
         .await
         .expect("take-profit places");
         assert_eq!(info.status, OrderStatus::Open);
-        assert_eq!(info.trigger_px, Some(91000.0));
+        assert_eq!(info.trigger_px, Some(92000.0));
         assert_eq!(info.tpsl.as_deref(), Some("tp"));
         {
             let placed = fake.placed.lock().unwrap_or_else(|e| e.into_inner());
             assert_eq!(placed.len(), 3);
-            assert_eq!(placed[2].price, Some(91000.0));
-            assert_eq!(placed[2].trigger_px, Some(91000.0));
+            assert_eq!(placed[2].price, Some(92000.0));
+            assert_eq!(placed[2].trigger_px, Some(92000.0));
             assert_eq!(placed[2].tpsl.as_deref(), Some("tp"));
         }
         // Invalid trigger inputs fail before any adapter call.
@@ -5454,5 +5494,24 @@ mod prop_tests {
         let with_oid = super::order_key_for("987654321", cloid);
         assert_eq!(with_oid, "987654321");
         assert_eq!(crate::core::util::short_id(with_oid), "#987654321");
+    }
+
+    #[test]
+    fn compute_aligned_order_prices_rejects_buffer_overflow() {
+        let res = super::compute_aligned_order_prices(super::AlignOrderInput {
+            price: f64::MAX,
+            quantity: 1.0,
+            side: "buy",
+            order_type: "trigger",
+            trigger_px: Some(100.0),
+            tpsl: Some("sl"),
+            is_market: Some(true),
+            trigger_is_market: Some(true),
+            trigger_slippage_bps: Some(500),
+            origin: "protect:test",
+            tick: rust_decimal::Decimal::new(1, 1),
+            step: rust_decimal::Decimal::new(1, 3),
+        });
+        assert!(res.is_err());
     }
 }

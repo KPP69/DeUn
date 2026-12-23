@@ -4,8 +4,10 @@ use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
+use rust_decimal::prelude::ToPrimitive;
 use serde_json::Value;
 
+use super::catalog::PopdexMarketSpec;
 use super::sign::{
     encode_cancel_order_calldata, encode_cancel_trigger_order_calldata, encode_client_order_id,
     encode_order_params, encode_place_order_calldata, encode_place_trigger_order_calldata,
@@ -17,11 +19,12 @@ use super::sign::{
 };
 use super::{PopdexAdapter, POPDEX_RPC_URL};
 use crate::core::error::{VenueError, VenueResult, UNKNOWN_OID};
+use crate::core::precision::{align_down, to_decimal};
 use crate::core::types::{
     FundingPayment, LivePosition, Order, OrderInfo, OrderRequest, OrderStatus, TradeInfo,
 };
 use crate::core::util::now_ms;
-use crate::venues::common::body_snippet;
+use crate::venues::common::{align_price_directional, body_snippet};
 use crate::venues::ExchangeAdapter;
 
 /// Default market-order slippage tolerance (1% = 0.01 * 1e18).
@@ -55,13 +58,25 @@ pub(crate) fn map_popdex_rpc_error(code: i64, message: &str) -> VenueError {
     VenueError::rejected(format!("PopDEX RPC 错误（{code}）：{message}"))
 }
 
-/// Extract the PopDEX precompile (`0x...1000`) numeric revert code from the trailing
+/// Extract the PopDEX precompile (`0x...1000` / `0x...1009`) numeric revert code from the trailing
 /// 32-byte word of `receipt.logs[*].data` when a transaction reverts (`status == "0x0"`).
 pub(crate) fn extract_popdex_revert_code(receipt: &serde_json::Value) -> Option<u64> {
     let logs = receipt.get("logs")?.as_array()?;
+    let order_precompile_hex = format!("0x{}", hex::encode(ORDER_PRECOMPILE));
+    let user_config_precompile_hex = format!("0x{}", hex::encode(USER_CONFIG_PRECOMPILE));
     for log in logs {
+        if let Some(addr) = log.get("address").and_then(|v| v.as_str()) {
+            if !addr.eq_ignore_ascii_case(&order_precompile_hex)
+                && !addr.eq_ignore_ascii_case(&user_config_precompile_hex)
+            {
+                continue;
+            }
+        }
         let data = log.get("data").and_then(|v| v.as_str()).unwrap_or("");
-        let hex = data.strip_prefix("0x").or_else(|| data.strip_prefix("0X")).unwrap_or(data);
+        let hex = data
+            .strip_prefix("0x")
+            .or_else(|| data.strip_prefix("0X"))
+            .unwrap_or(data);
         if hex.len() < 64 * 8 || hex.len() % 64 != 0 {
             continue;
         }
@@ -85,15 +100,104 @@ fn resolve_position_side(is_hedge: bool, is_buy: bool, reduce_only: bool) -> u8 
     }
 }
 
-fn resolve_tif(req: &OrderRequest) -> u8 {
-    let ot = req.order_type.to_ascii_lowercase();
-    if ot.contains("post") || ot == "alo" || ot == "gtx" || ot == "post_only" {
-        return TIF_POST_ONLY;
+/// Strict whitelist of supported PopDEX `order_type` values.
+fn validate_popdex_order_type(order_type: &str) -> Result<String, String> {
+    let ot = order_type.trim().to_ascii_lowercase();
+    match ot.as_str() {
+        "limit" | "post_only" | "ioc" | "market" | "trigger" => Ok(ot),
+        other => Err(format!("PopDEX 不支持的订单类型：{other}")),
     }
-    if ot == "ioc" || ot == "market" {
-        return TIF_IOC;
+}
+
+fn resolve_tif_strict(order_type_lower: &str) -> Result<u8, String> {
+    match order_type_lower {
+        "limit" => Ok(TIF_GTC),
+        "post_only" => Ok(TIF_POST_ONLY),
+        "ioc" | "market" => Ok(TIF_IOC),
+        other => Err(format!("PopDEX 不支持的非触发订单类型：{other}")),
     }
-    TIF_GTC
+}
+
+fn align_popdex_qty(raw_qty: f64, step_size: f64) -> Result<f64, String> {
+    if !raw_qty.is_finite() || raw_qty <= 0.0 {
+        return Err(format!("非法下单数量：{raw_qty}"));
+    }
+    let aligned = align_down(to_decimal(raw_qty), to_decimal(step_size));
+    let qty = aligned
+        .to_f64()
+        .ok_or_else(|| format!("无法转换对齐后数量：{aligned}"))?;
+    if !qty.is_finite() || qty <= 0.0 {
+        return Err(format!("数量按步长 {step_size} 对齐后为 0（原始 {raw_qty}）"));
+    }
+    Ok(qty)
+}
+
+fn align_popdex_price(
+    raw_px: f64,
+    tick_size: f64,
+    is_buy: bool,
+    is_taker: bool,
+) -> Result<f64, String> {
+    if !raw_px.is_finite() || raw_px <= 0.0 {
+        return Err(format!("非法价格：{raw_px}"));
+    }
+    let aligned = align_price_directional(raw_px, tick_size, is_buy, is_taker);
+    let px = aligned
+        .to_f64()
+        .ok_or_else(|| format!("无法转换对齐后价格：{aligned}"))?;
+    if !px.is_finite() || px <= 0.0 {
+        return Err(format!(
+            "价格按最小变动 {tick_size} 对齐后无效（原始 {raw_px}）"
+        ));
+    }
+    Ok(px)
+}
+
+fn validate_popdex_order_constraints(
+    aligned_qty: f64,
+    ref_px: f64,
+    reduce_only: bool,
+    spec: &PopdexMarketSpec,
+) -> Result<(), String> {
+    if !aligned_qty.is_finite() || aligned_qty <= 0.0 {
+        return Err("对齐后下单数量必须大于 0".to_string());
+    }
+    if !reduce_only {
+        if spec.min_qty > 0.0 && aligned_qty < spec.min_qty {
+            return Err(format!(
+                "下单数量 {aligned_qty} 小于最小数量 {}",
+                spec.min_qty
+            ));
+        }
+        if spec.min_notional > 0.0 && aligned_qty * ref_px < spec.min_notional {
+            return Err(format!(
+                "下单名义价值 {:.6} 小于最小名义价值 {}",
+                aligned_qty * ref_px,
+                spec.min_notional
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn sanitize_and_validate_cloid(
+    user_cloid: Option<&str>,
+    fallback_cloid: &str,
+) -> Result<String, String> {
+    let trimmed = user_cloid.map(str::trim).filter(|s| !s.is_empty());
+    let raw = trimmed.unwrap_or(fallback_cloid);
+    let clean = sanitize_client_order_id(raw);
+    if trimmed.is_some() && clean.is_empty() {
+        return Err("client_order_id 清洗后为空，请仅使用 ASCII 字母、数字或连字符".to_string());
+    }
+    Ok(clean)
+}
+
+fn validate_popdex_leverage(leverage: u32) -> Result<u8, String> {
+    if leverage == 0 {
+        return Err("杠杆倍数必须大于 0".to_string());
+    }
+    Ok(u8::try_from(leverage.min(200)).unwrap_or(200))
 }
 
 impl PopdexAdapter {
@@ -173,7 +277,7 @@ impl PopdexAdapter {
     async fn wait_receipt(&self, tx_hash: &str) -> VenueResult<bool> {
         let deadline = Instant::now() + RECEIPT_POLL_TIMEOUT;
         while Instant::now() < deadline {
-            if let Ok(res) = self
+            match self
                 .send_rpc_single(
                     "eth_getTransactionReceipt",
                     serde_json::json!([tx_hash]),
@@ -181,33 +285,37 @@ impl PopdexAdapter {
                 )
                 .await
             {
-                if res.is_object() {
-                    let status = res["status"].as_str().unwrap_or("");
-                    if status.eq_ignore_ascii_case("0x1") {
-                        return Ok(true);
-                    }
-                    if status.eq_ignore_ascii_case("0x0") {
-                        if let Some(code) = extract_popdex_revert_code(&res) {
-                            let code_i64 = code as i64;
-                            if matches!(
-                                code_i64,
-                                -32001 | -32002 | 50009 | 50011 | 10800 | 10801 | 10802
-                                    | 13100 | 11305 | 12300 | 12301 | 13211
-                            ) {
-                                return Err(map_popdex_rpc_error(
+                Ok(res) => {
+                    if res.is_object() {
+                        let status = res["status"].as_str().unwrap_or("");
+                        if status.eq_ignore_ascii_case("0x1") {
+                            return Ok(true);
+                        }
+                        if status.eq_ignore_ascii_case("0x0") {
+                            if let Some(code) = extract_popdex_revert_code(&res) {
+                                let code_i64 = code as i64;
+                                if matches!(
                                     code_i64,
-                                    &format!("链上交易回滚（tx={tx_hash}）"),
-                                ));
+                                    -32001 | -32002 | 50009 | 50011 | 10800 | 10801 | 10802
+                                        | 13100 | 11305 | 12300 | 12301 | 13211
+                                ) {
+                                    return Err(map_popdex_rpc_error(
+                                        code_i64,
+                                        &format!("链上交易回滚（tx={tx_hash}）"),
+                                    ));
+                                }
+                                return Err(VenueError::rejected(format!(
+                                    "PopDEX 链上交易回滚（code={code}，tx={tx_hash}）"
+                                )));
                             }
                             return Err(VenueError::rejected(format!(
-                                "PopDEX 链上交易回滚（code={code}，tx={tx_hash}）"
+                                "PopDEX 链上交易回滚（tx={tx_hash}）"
                             )));
                         }
-                        return Err(VenueError::rejected(format!(
-                            "PopDEX 链上交易回滚（tx={tx_hash}）"
-                        )));
                     }
                 }
+                Err(err @ VenueError::RateLimited { .. }) => return Err(err),
+                Err(_) => {}
             }
             tokio::time::sleep(RECEIPT_POLL_INTERVAL).await;
         }
@@ -268,7 +376,7 @@ impl ExchangeAdapter for PopdexAdapter {
         self.refresh_markets()
             .await
             .map_err(|e| VenueError::transport(format!("PopDEX 市场列表加载失败：{e}")))?;
-        self.ensure_account_settings().await;
+        let _ = self.ensure_account_settings().await;
         self.running.store(true, Ordering::SeqCst);
         self.fetch_and_publish_account(true).await;
         Ok(())
@@ -288,7 +396,7 @@ impl ExchangeAdapter for PopdexAdapter {
 
     async fn place_order(&self, req: OrderRequest) -> VenueResult<Order> {
         self.check_cool()?;
-        self.ensure_account_settings().await;
+        self.ensure_account_settings().await?;
         let spec = self
             .resolve_market(&req.symbol)
             .await
@@ -299,28 +407,46 @@ impl ExchangeAdapter for PopdexAdapter {
             "sell" | "short" | "ask" => false,
             other => return Err(VenueError::rejected(format!("不支持的下单方向：{other}"))),
         };
+        let order_type_lower =
+            validate_popdex_order_type(&req.order_type).map_err(VenueError::rejected)?;
         let side_byte = if is_buy { SIDE_BUY } else { SIDE_SELL };
         let is_hedge = self.is_hedge_mode.load(Ordering::Relaxed);
         let pos_side = resolve_position_side(is_hedge, is_buy, req.reduce_only);
 
-        let raw_cloid = req
-            .client_order_id
-            .clone()
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| format!("deun-{}", now_ms()));
-        let clean_cloid = sanitize_client_order_id(&raw_cloid);
+        let fallback_cloid = format!("deun-{}", now_ms());
+        let clean_cloid =
+            sanitize_and_validate_cloid(req.client_order_id.as_deref(), &fallback_cloid)
+                .map_err(VenueError::rejected)?;
         let cloid_bytes = encode_client_order_id(&clean_cloid);
 
-        let qty_u256 = f64_to_u256_18(req.quantity).map_err(VenueError::rejected)?;
+        let aligned_qty =
+            align_popdex_qty(req.quantity, spec.step_size).map_err(VenueError::rejected)?;
+        let qty_u256 = f64_to_u256_18(aligned_qty).map_err(VenueError::rejected)?;
 
-        let calldata = if let Some(trigger_px) = req.trigger_px.filter(|p| *p > 0.0) {
+        let (calldata, aligned_px_opt) = if let Some(raw_trigger_px) =
+            req.trigger_px.filter(|p| p.is_finite() && *p > 0.0)
+        {
             let is_market_exec = req.trigger_is_market.or(req.is_market).unwrap_or(true);
-            let exec_px = if is_market_exec {
-                0.0
+            let aligned_trigger_px =
+                align_popdex_price(raw_trigger_px, spec.tick_size, is_buy, is_market_exec)
+                    .map_err(VenueError::rejected)?;
+            let (exec_px, ref_px) = if is_market_exec {
+                (0.0, aligned_trigger_px)
             } else {
-                req.price.unwrap_or(trigger_px)
+                let raw_exec_px = req.price.unwrap_or(raw_trigger_px);
+                if !raw_exec_px.is_finite() || raw_exec_px <= 0.0 {
+                    return Err(VenueError::rejected(
+                        "限价触发单执行价格必须为大于 0 的有限数".to_string(),
+                    ));
+                }
+                let aligned_exec =
+                    align_popdex_price(raw_exec_px, spec.tick_size, is_buy, false)
+                        .map_err(VenueError::rejected)?;
+                (aligned_exec, aligned_exec)
             };
-            let trig_u256 = f64_to_u256_18(trigger_px).map_err(VenueError::rejected)?;
+            validate_popdex_order_constraints(aligned_qty, ref_px, req.reduce_only, &spec)
+                .map_err(VenueError::rejected)?;
+            let trig_u256 = f64_to_u256_18(aligned_trigger_px).map_err(VenueError::rejected)?;
             let exec_u256 = f64_to_u256_18(exec_px).map_err(VenueError::rejected)?;
             let params = encode_order_params(OrderParamsInput {
                 order_type: ORDER_TYPE_PLAN,
@@ -336,24 +462,37 @@ impl ExchangeAdapter for PopdexAdapter {
                     EXEC_ORDER_LIMIT
                 },
             });
-            encode_place_trigger_order_calldata(
-                self.wallet_bytes,
-                cloid_bytes,
-                spec.symbol_id,
-                params,
-                qty_u256,
-                trig_u256,
-                exec_u256,
+            (
+                encode_place_trigger_order_calldata(
+                    self.wallet_bytes,
+                    cloid_bytes,
+                    spec.symbol_id,
+                    params,
+                    qty_u256,
+                    trig_u256,
+                    exec_u256,
+                ),
+                if is_market_exec {
+                    None
+                } else {
+                    Some(exec_px)
+                },
             )
         } else {
-            let is_market = req.order_type.eq_ignore_ascii_case("market");
+            if order_type_lower == "trigger" {
+                return Err(VenueError::rejected(
+                    "PopDEX 触发单缺少合法 trigger_px".to_string(),
+                ));
+            }
+            let is_market = order_type_lower == "market";
+            let is_taker = matches!(order_type_lower.as_str(), "market" | "ioc");
             let order_type_byte = if is_market {
                 ORDER_TYPE_MARKET
             } else {
                 ORDER_TYPE_LIMIT
             };
-            let tif_byte = resolve_tif(&req);
-            let px_val = if is_market {
+            let tif_byte = resolve_tif_strict(&order_type_lower).map_err(VenueError::rejected)?;
+            let raw_px = if is_market {
                 req.price
                     .filter(|p| p.is_finite() && *p > 0.0)
                     .ok_or_else(|| VenueError::rejected("市价单缺少合法参考价格"))?
@@ -362,6 +501,10 @@ impl ExchangeAdapter for PopdexAdapter {
                     .filter(|p| p.is_finite() && *p > 0.0)
                     .ok_or_else(|| VenueError::rejected("限价单缺少合法价格"))?
             };
+            let px_val = align_popdex_price(raw_px, spec.tick_size, is_buy, is_taker)
+                .map_err(VenueError::rejected)?;
+            validate_popdex_order_constraints(aligned_qty, px_val, req.reduce_only, &spec)
+                .map_err(VenueError::rejected)?;
             let slippage_val = if is_market {
                 resolve_market_slippage(req.trigger_slippage_bps)
             } else {
@@ -379,68 +522,79 @@ impl ExchangeAdapter for PopdexAdapter {
                 plan_trigger_price_type: 0,
                 plan_execute_order_type: 0,
             });
-            encode_place_order_calldata(
-                self.wallet_bytes,
-                cloid_bytes,
-                spec.symbol_id,
-                params,
-                px_u256,
-                qty_u256,
-                slip_u256,
+            (
+                encode_place_order_calldata(
+                    self.wallet_bytes,
+                    cloid_bytes,
+                    spec.symbol_id,
+                    params,
+                    px_u256,
+                    qty_u256,
+                    slip_u256,
+                ),
+                Some(px_val),
             )
         };
 
         let tx_hash = self.sign_and_broadcast(ORDER_PRECOMPILE, &calldata).await?;
-        let mined = self.wait_receipt(&tx_hash).await?;
-
-        if mined {
-            match self.query_order_by_cloid_rest(&clean_cloid).await {
-                Ok(info) => {
-                    return Ok(Order {
-                        order_id: info.order_id,
-                        client_order_id: clean_cloid,
-                        account_id: self.account_id.clone(),
-                        exchange_id: "popdex".to_string(),
-                        symbol: spec.symbol,
-                        side: req.side,
-                        order_type: req.order_type,
-                        price: info.price.or(req.price),
-                        quantity: req.quantity,
-                        filled_quantity: info.filled_quantity,
-                        average_fill_price: info.average_fill_price,
-                        status: info.status,
-                        reduce_only: req.reduce_only,
-                        ts: info.updated_at,
-                        trigger_px: req.trigger_px,
-                        tpsl: req.tpsl,
-                        is_position_tpsl: false,
-                    });
-                }
-                Err(_) => {
-                    self.wake_sync();
-                }
+        let mined = match self.wait_receipt(&tx_hash).await {
+            Ok(v) => v,
+            Err(err @ VenueError::Rejected { .. }) => {
+                // Invalidate cached position mode so the next order re-checks hedge/oneway.
+                self.invalidate_account_settings();
+                return Err(err);
             }
+            Err(err) => return Err(err),
+        };
+        if !mined {
+            return Err(VenueError::UnknownOutcome(format!(
+                "PopDEX 链上回执超时（tx={tx_hash}）"
+            )));
         }
 
-        Ok(Order {
-            order_id: String::new(),
-            client_order_id: clean_cloid,
-            account_id: self.account_id.clone(),
-            exchange_id: "popdex".to_string(),
-            symbol: spec.symbol,
-            side: req.side,
-            order_type: req.order_type,
-            price: req.price,
-            quantity: req.quantity,
-            filled_quantity: 0.0,
-            average_fill_price: None,
-            status: OrderStatus::Submitted,
-            reduce_only: req.reduce_only,
-            ts: now_ms(),
-            trigger_px: req.trigger_px,
-            tpsl: req.tpsl,
-            is_position_tpsl: false,
-        })
+        match self.query_order_by_cloid_rest(&clean_cloid).await {
+            Ok(info) => Ok(Order {
+                order_id: info.order_id,
+                client_order_id: clean_cloid,
+                account_id: self.account_id.clone(),
+                exchange_id: "popdex".to_string(),
+                symbol: spec.symbol,
+                side: req.side,
+                order_type: order_type_lower,
+                price: info.price.or(aligned_px_opt).or(req.price),
+                quantity: aligned_qty,
+                filled_quantity: info.filled_quantity,
+                average_fill_price: info.average_fill_price,
+                status: info.status,
+                reduce_only: req.reduce_only,
+                ts: info.updated_at,
+                trigger_px: req.trigger_px,
+                tpsl: req.tpsl,
+                is_position_tpsl: false,
+            }),
+            Err(_) => {
+                self.wake_sync();
+                Ok(Order {
+                    order_id: String::new(),
+                    client_order_id: clean_cloid,
+                    account_id: self.account_id.clone(),
+                    exchange_id: "popdex".to_string(),
+                    symbol: spec.symbol,
+                    side: req.side,
+                    order_type: order_type_lower,
+                    price: aligned_px_opt.or(req.price),
+                    quantity: aligned_qty,
+                    filled_quantity: 0.0,
+                    average_fill_price: None,
+                    status: OrderStatus::Submitted,
+                    reduce_only: req.reduce_only,
+                    ts: now_ms(),
+                    trigger_px: req.trigger_px,
+                    tpsl: req.tpsl,
+                    is_position_tpsl: false,
+                })
+            }
+        }
     }
 
     async fn cancel_order(
@@ -492,11 +646,11 @@ impl ExchangeAdapter for PopdexAdapter {
 
     async fn set_leverage(&self, symbol: &str, leverage: u32) -> VenueResult<()> {
         self.check_cool()?;
+        let lev_u8 = validate_popdex_leverage(leverage).map_err(VenueError::rejected)?;
         let spec = self
             .resolve_market(symbol)
             .await
             .map_err(VenueError::rejected)?;
-        let lev_u8 = u8::try_from(leverage.clamp(1, 200)).unwrap_or(1);
         let calldata = encode_update_leverage_calldata(self.wallet_bytes, lev_u8, spec.symbol_id);
         let tx_hash = self
             .sign_and_broadcast(USER_CONFIG_PRECOMPILE, &calldata)
@@ -697,6 +851,90 @@ mod tests {
             }]
         });
         assert_eq!(extract_popdex_revert_code(&receipt), Some(10012));
-        assert_eq!(extract_popdex_revert_code(&serde_json::json!({"status": "0x0", "logs": []})), None);
+        assert_eq!(
+            extract_popdex_revert_code(&serde_json::json!({"status": "0x0", "logs": []})),
+            None
+        );
+        // Log from an unrelated contract address must be ignored.
+        let other_addr_receipt = serde_json::json!({
+            "status": "0x0",
+            "logs": [{
+                "address": "0x000000000000000000000000000000000000dead",
+                "data": receipt["logs"][0]["data"],
+            }]
+        });
+        assert_eq!(extract_popdex_revert_code(&other_addr_receipt), None);
+        // Log from USER_CONFIG_PRECOMPILE (0x...1009) must be decoded.
+        let user_cfg_receipt = serde_json::json!({
+            "status": "0x0",
+            "logs": [{
+                "address": "0x0000000000000000000000000000000000001009",
+                "data": receipt["logs"][0]["data"],
+            }]
+        });
+        assert_eq!(extract_popdex_revert_code(&user_cfg_receipt), Some(10012));
+    }
+
+    #[test]
+    fn popdex_tick_step_min_qty_and_min_notional_validation() {
+        let spec = PopdexMarketSpec {
+            symbol_id: 2,
+            symbol: "ETHUSDT".to_string(),
+            tick_size: 0.1,
+            step_size: 0.01,
+            min_qty: 0.02,
+            min_notional: 50.0,
+        };
+        assert_eq!(align_popdex_qty(0.029, spec.step_size).unwrap(), 0.02);
+        assert!(align_popdex_qty(0.005, spec.step_size).is_err());
+
+        assert_eq!(align_popdex_price(3000.19, spec.tick_size, true, false).unwrap(), 3000.1);
+        assert_eq!(align_popdex_price(3000.11, spec.tick_size, false, false).unwrap(), 3000.2);
+        assert_eq!(align_popdex_price(3000.11, spec.tick_size, true, true).unwrap(), 3000.2);
+        assert_eq!(align_popdex_price(3000.19, spec.tick_size, false, true).unwrap(), 3000.1);
+
+        // Below min_qty rejected when !reduce_only, allowed when reduce_only.
+        assert!(validate_popdex_order_constraints(0.01, 6000.0, false, &spec).is_err());
+        assert!(validate_popdex_order_constraints(0.01, 6000.0, true, &spec).is_ok());
+
+        // Below min_notional rejected when !reduce_only, allowed when reduce_only.
+        assert!(validate_popdex_order_constraints(0.02, 2000.0, false, &spec).is_err());
+        assert!(validate_popdex_order_constraints(0.02, 2000.0, true, &spec).is_ok());
+
+        assert!(validate_popdex_order_constraints(0.02, 3000.0, false, &spec).is_ok());
+    }
+
+    #[test]
+    fn popdex_order_type_whitelist_rejects_unsupported() {
+        for ok_ty in ["limit", "LIMIT", "post_only", "ioc", "market", "trigger"] {
+            assert!(validate_popdex_order_type(ok_ty).is_ok(), "{ok_ty}");
+        }
+        for bad_ty in ["fok", "alo", "gtx", "stop_limit", ""] {
+            assert!(validate_popdex_order_type(bad_ty).is_err(), "{bad_ty}");
+        }
+        assert_eq!(resolve_tif_strict("limit").unwrap(), TIF_GTC);
+        assert_eq!(resolve_tif_strict("post_only").unwrap(), TIF_POST_ONLY);
+        assert_eq!(resolve_tif_strict("ioc").unwrap(), TIF_IOC);
+        assert_eq!(resolve_tif_strict("market").unwrap(), TIF_IOC);
+        assert!(resolve_tif_strict("trigger").is_err());
+    }
+
+    #[test]
+    fn popdex_leverage_and_cloid_guards() {
+        assert!(validate_popdex_leverage(0).is_err());
+        assert_eq!(validate_popdex_leverage(10).unwrap(), 10);
+        assert_eq!(validate_popdex_leverage(250).unwrap(), 200);
+
+        // User-supplied cloid that sanitizes to empty must be rejected.
+        assert!(sanitize_and_validate_cloid(Some("!!!@@@###"), "deun-1").is_err());
+        assert_eq!(
+            sanitize_and_validate_cloid(Some("abc_1.2"), "deun-1").unwrap(),
+            "abc-1-2"
+        );
+        // None / whitespace uses fallback.
+        assert_eq!(
+            sanitize_and_validate_cloid(None, "deun-1").unwrap(),
+            "deun-1"
+        );
     }
 }

@@ -320,6 +320,9 @@ pub fn normalize_api_key(key: &str) -> Result<String, String> {
 /// hex chars (48 bits) are the client order index.
 pub fn cloid_to_client_order_index(cloid: &str) -> Option<i64> {
     let hex = cloid.strip_prefix("0x")?;
+    if hex.len() < 12 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
     let first12 = hex.get(..12)?;
     let v = u64::from_str_radix(first12, 16).ok()?;
     if v >= (1 << 48) {
@@ -1271,5 +1274,16 @@ mod tests {
         assert!(to_price_int(1.0, 29).is_err());
         assert!(to_base_amount(1e20, 12).is_err());
         assert!(to_price_int(1e20, 12).is_err());
+    }
+
+    #[test]
+    fn cloid_to_client_order_index_validates_full_hex_portion() {
+        assert_eq!(
+            cloid_to_client_order_index("0x000000000001abcdef00112233445566"),
+            Some(1)
+        );
+        assert_eq!(cloid_to_client_order_index("0x000000000001zzzz"), None);
+        assert_eq!(cloid_to_client_order_index("0x00000000001"), None);
+        assert_eq!(cloid_to_client_order_index("000000000001"), None);
     }
 }

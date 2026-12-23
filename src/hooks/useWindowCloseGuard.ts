@@ -1,0 +1,58 @@
+import { useEffect, useRef, useState } from "react";
+import { getCurrentWindow } from "@tauri-apps/api/window";
+
+export const EXIT_CONFIRM_DIALOG = {
+  title: "确认退出程序吗？",
+  confirmText: "确认",
+  cancelText: "取消",
+  tone: "danger" as const,
+};
+
+function isTauriRuntime(): boolean {
+  return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+}
+
+export function attachWindowCloseGuard(
+  allowCloseRef: { current: boolean },
+  onRequestConfirm: () => void,
+): () => void {
+  if (!isTauriRuntime()) return () => {};
+  let disposed = false;
+  let unlisten: (() => void) | undefined;
+  void getCurrentWindow()
+    .onCloseRequested((event) => {
+      if (allowCloseRef.current) return;
+      event.preventDefault();
+      onRequestConfirm();
+    })
+    .then((fn) => {
+      if (disposed) {
+        fn();
+      } else {
+        unlisten = fn;
+      }
+    });
+  return () => {
+    disposed = true;
+    unlisten?.();
+  };
+}
+
+export function useWindowCloseGuard() {
+  const [closeConfirmOpen, setCloseConfirmOpen] = useState(false);
+  const allowCloseRef = useRef(false);
+
+  useEffect(() => {
+    return attachWindowCloseGuard(allowCloseRef, () => {
+      setCloseConfirmOpen(true);
+    });
+  }, []);
+
+  const cancelClose = () => setCloseConfirmOpen(false);
+  const confirmClose = async () => {
+    allowCloseRef.current = true;
+    await getCurrentWindow().destroy();
+  };
+
+  return { closeConfirmOpen, cancelClose, confirmClose };
+}

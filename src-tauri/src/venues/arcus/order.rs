@@ -298,6 +298,7 @@ pub(crate) struct MarketRow {
     pub market_id: u64,
     pub tick_size: f64,
     pub step_size: f64,
+    pub min_notional: f64,
     pub tick_tiers: Vec<TickTier>,
     pub mark_price: f64,
 }
@@ -321,6 +322,7 @@ fn parse_market_row(v: &Value, symbol: &str) -> Option<MarketRow> {
         market_id,
         tick_size,
         step_size,
+        min_notional: f64_from(&m["minOrderNotional"]),
         tick_tiers: parse_tick_tiers(m),
         mark_price: f64_from(&m["markPrice"]),
     })
@@ -347,6 +349,7 @@ pub(crate) fn parse_all_market_rows(v: &Value) -> Vec<(String, MarketRow)> {
                     market_id,
                     tick_size,
                     step_size,
+                    min_notional: f64_from(&m["minOrderNotional"]),
                     tick_tiers: parse_tick_tiers(m),
                     mark_price: f64_from(&m["markPrice"]),
                 },
@@ -845,9 +848,14 @@ impl ArcusAdapter {
             .ok_or_else(|| VenueError::rejected("触发价必须大于 0"))?;
         let is_market = req.trigger_is_market.or(req.is_market).unwrap_or(true);
         let tpsl = match req.tpsl.as_deref() {
-            Some("tp") => "tp",
-            Some("sl") => "sl",
-            _ => default_tpsl,
+            Some(s) if s.eq_ignore_ascii_case("tp") => "tp",
+            Some(s) if s.eq_ignore_ascii_case("sl") => "sl",
+            None => default_tpsl,
+            Some(other) => {
+                return Err(VenueError::rejected(format!(
+                    "不支持的 tpsl 类型：{other}（仅支持 tp 或 sl）"
+                )));
+            }
         };
         let exec_px = if is_market {
             crate::venues::common::market_trigger_exec_price(
@@ -1105,6 +1113,17 @@ impl ArcusAdapter {
                 return Err(VenueError::rejected(
                     "归整后价格偏离标记价超过 10%，无法下单".to_string(),
                 ));
+            }
+        }
+        if !req.reduce_only && market.min_notional > 0.0 {
+            let notional = rounded_dec
+                .checked_mul(to_decimal(req.quantity))
+                .ok_or_else(|| VenueError::rejected("订单名义价值计算溢出".to_string()))?;
+            if notional < to_decimal(market.min_notional) {
+                return Err(VenueError::rejected(format!(
+                    "订单名义价值低于该标的最小值 ${}",
+                    market.min_notional
+                )));
             }
         }
         let p = to_ticks_for_tier(rounded_dec, tick, market.tick_size)
@@ -2186,6 +2205,7 @@ mod tests {
                     market_id: 1,
                     tick_size: 0.1,
                     step_size: 0.001,
+                    min_notional: 0.0,
                     tick_tiers: tiers(),
                     mark_price: 60000.0,
                 }),
@@ -2262,6 +2282,7 @@ mod tests {
                     market_id: 1,
                     tick_size: 0.1,
                     step_size: 0.001,
+                    min_notional: 0.0,
                     tick_tiers: tiers(),
                     mark_price: 60000.0,
                 }),
@@ -2282,6 +2303,7 @@ mod tests {
                     market_id: 1,
                     tick_size: 0.1,
                     step_size: 0.001,
+                    min_notional: 0.0,
                     tick_tiers: tiers(),
                     mark_price: 61000.0,
                 })
@@ -2821,6 +2843,7 @@ mod tests {
             market_id: 1,
             tick_size: 0.1,
             step_size: 0.001,
+            min_notional: 0.0,
             tick_tiers: vec![super::TickTier {
                 up_to_price: None,
                 tick: 0.1,
@@ -2831,6 +2854,7 @@ mod tests {
             market_id: 1,
             tick_size: 0.1,
             step_size: 0.001,
+            min_notional: 0.0,
             tick_tiers: vec![super::TickTier {
                 up_to_price: None,
                 tick: 0.5,
@@ -2850,5 +2874,75 @@ mod tests {
         assert!((fresh_rounded - 120.0).abs() < 1e-12);
         let p = super::to_ticks_for_tier(fresh_dec, fresh_tick, fresh.tick_size).unwrap();
         assert_eq!(p, 1200);
+    }
+
+    #[test]
+    fn parse_market_row_extracts_min_notional() {
+        let v = serde_json::json!({
+            "markets": [{
+                "marketDisplayName": "BTC-USD",
+                "marketId": 1,
+                "tickSize": "0.1",
+                "stepSize": "0.001",
+                "minOrderNotional": "5.5",
+                "markPrice": "60000"
+            }]
+        });
+        let row = super::parse_market_row(&v, "BTC-USD").expect("row");
+        assert!((row.min_notional - 5.5).abs() < 1e-12);
+    }
+
+    #[test]
+    fn prepare_tpsl_leg_rejects_unknown_tpsl_and_accepts_case_insensitive() {
+        let market = super::MarketRow {
+            market_id: 1,
+            tick_size: 0.1,
+            step_size: 0.001,
+            min_notional: 5.0,
+            tick_tiers: vec![super::TickTier {
+                up_to_price: None,
+                tick: 0.1,
+            }],
+            mark_price: 100.0,
+        };
+        let mut req = OrderRequest {
+            exchange_id: "arcus".into(),
+            account_id: "acc".into(),
+            symbol: "BTC-USD".into(),
+            is_market: Some(true),
+            trigger_is_market: Some(true),
+            side: "sell".into(),
+            order_type: "trigger".into(),
+            quantity: 1.0,
+            price: Some(90.0),
+            reduce_only: true,
+            client_order_id: None,
+            trigger_px: Some(90.0),
+            tpsl: Some("invalid".into()),
+            trigger_slippage_bps: None,
+        };
+        assert!(super::ArcusAdapter::prepare_tpsl_leg(&market, &req, "sl").is_err());
+
+        req.tpsl = Some("TP".into());
+        assert_eq!(
+            super::ArcusAdapter::prepare_tpsl_leg(&market, &req, "sl")
+                .unwrap()
+                .tpsl,
+            "tp"
+        );
+        req.tpsl = Some("SL".into());
+        assert_eq!(
+            super::ArcusAdapter::prepare_tpsl_leg(&market, &req, "tp")
+                .unwrap()
+                .tpsl,
+            "sl"
+        );
+        req.tpsl = None;
+        assert_eq!(
+            super::ArcusAdapter::prepare_tpsl_leg(&market, &req, "tp")
+                .unwrap()
+                .tpsl,
+            "tp"
+        );
     }
 }

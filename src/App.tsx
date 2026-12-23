@@ -2,8 +2,10 @@ import { Suspense, lazy, useEffect } from "react";
 import AppShell from "./components/AppShell";
 import ErrorBoundary from "./components/ErrorBoundary";
 import PageState from "./components/PageState";
+import ConfirmDialog from "./components/ui/ConfirmDialog";
 import { useLiveStream } from "./hooks/useLiveStream";
 import { useVenueSchemas } from "./hooks/useVenueSchemas";
+import { EXIT_CONFIRM_DIALOG, useWindowCloseGuard } from "./hooks/useWindowCloseGuard";
 import { useAccountStore } from "./store/useAccountStore";
 import { useAppStore, type PageKey } from "./store/useAppStore";
 import { useConsoleStore } from "./store/useConsoleStore";
@@ -45,6 +47,7 @@ export function matchGlobalShortcut(
 export default function App() {
   const page = useAppStore((s) => s.page);
   const setPage = useAppStore((s) => s.setPage);
+  const { closeConfirmOpen, cancelClose, confirmClose } = useWindowCloseGuard();
 
   useLiveStream();
   useVenueSchemas();
@@ -95,6 +98,16 @@ export default function App() {
           {page === "system" && <SystemPage />}
         </Suspense>
       </AppShell>
+      <ConfirmDialog
+        open={closeConfirmOpen}
+        title={EXIT_CONFIRM_DIALOG.title}
+        message={null}
+        confirmText={EXIT_CONFIRM_DIALOG.confirmText}
+        cancelText={EXIT_CONFIRM_DIALOG.cancelText}
+        tone={EXIT_CONFIRM_DIALOG.tone}
+        onCancel={cancelClose}
+        onConfirm={confirmClose}
+      />
     </ErrorBoundary>
   );
 }

@@ -20,6 +20,20 @@ use crate::core::types::{Order, OrderInfo, OrderRequest, OrderStatus, TradeInfo}
 use crate::core::util::{f64_from, now_ms};
 use crate::venues::ExchangeAdapter;
 
+/// Validate a caller-supplied Hyperliquid/Entropy client order ID:
+/// must be `0x` followed by exactly 32 ASCII hex characters.
+pub(crate) fn validate_hl_cloid(cloid: &str) -> Result<String, String> {
+    let hex = cloid
+        .strip_prefix("0x")
+        .ok_or_else(|| format!("无效的 client_order_id：{cloid}（须为 0x + 32 位十六进制）"))?;
+    if hex.len() != 32 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(format!(
+            "无效的 client_order_id：{cloid}（须为 0x + 32 位十六进制）"
+        ));
+    }
+    Ok(cloid.to_string())
+}
+
 /// Align a Hyperliquid order price to the venue's 5-sigfig & `6 - szDecimals`
 /// tick rule (`hyperliquid_tick_size`) with directional rounding:
 /// - taker (`ioc` / trigger): buys round UP (`ceil`), sells round DOWN (`floor`).
@@ -57,6 +71,7 @@ pub(crate) fn align_hl_price(
 
 /// A wire price/size string: Decimal, at most 8 decimals (the SDK's
 /// `float_to_wire` rule), trailing zeros stripped.
+#[cfg(test)]
 fn decimal_to_wire(v: f64) -> Result<String, String> {
     // `to_decimal` maps NaN / infinity to zero; the caller checks
     // > 0, so an invalid number can never reach the wire.
@@ -913,16 +928,15 @@ impl ExchangeAdapter for HyperliquidAdapter {
                 "归整后数量不大于 0，无法下单".to_string(),
             ));
         }
+        let qty_wire = crate::venues::common::format_decimal(qty_dec);
         let qty_f64 = rust_decimal::prelude::ToPrimitive::to_f64(&qty_dec).unwrap_or(0.0);
-        let qty_wire = decimal_to_wire(qty_f64).map_err(VenueError::rejected)?;
         let aligned_qty = qty_wire.parse::<f64>().unwrap_or(qty_f64);
         let is_ioc =
             req.trigger_px.is_none() && matches!(req.order_type.as_str(), "ioc" | "market");
-        let cloid = req
-            .client_order_id
-            .clone()
-            .filter(|c| !c.is_empty())
-            .unwrap_or_else(signing::generate_cloid);
+        let cloid = match req.client_order_id.as_deref().filter(|c| !c.is_empty()) {
+            Some(c) => validate_hl_cloid(c).map_err(VenueError::rejected)?,
+            None => signing::generate_cloid(),
+        };
         let trigger_px_wire: String;
         let mut aligned_trigger_px: Option<f64> = None;
         let order_type = if let Some(tp) = req.trigger_px {
@@ -1917,5 +1931,15 @@ mod prop_tests {
         let hip3 = super::parse_hl_user_funding(&payload, "io:BTC", 1_700_000_000_000);
         assert_eq!(hip3.len(), 1);
         assert!((hip3[0].amount_usd - 9.99).abs() < 1e-12);
+    }
+
+    #[test]
+    fn validate_hl_cloid_requires_0x_and_32_hex_chars() {
+        let good = "0x0123456789abcdefABCDEF0123456789";
+        assert_eq!(super::validate_hl_cloid(good).as_deref(), Ok(good));
+        assert!(super::validate_hl_cloid("0123456789abcdefABCDEF0123456789").is_err());
+        assert!(super::validate_hl_cloid("0x1234").is_err());
+        assert!(super::validate_hl_cloid("0x0123456789abcdefABCDEF012345678z").is_err());
+        assert!(super::validate_hl_cloid("0x0123456789abcdefABCDEF01234567890").is_err());
     }
 }

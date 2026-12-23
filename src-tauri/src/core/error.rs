@@ -197,7 +197,15 @@ pub fn classify_order_error(err: &str) -> OrderErrorKind {
         || lower.contains("notional must be no smaller than")
         || lower.contains("min_quote_amount")
         || lower.contains("min quote amount")
-        || lower.contains("order value")
+        || lower.contains("min_base_amount")
+        || (lower.contains("order value")
+            && (lower.contains("min")
+                || lower.contains("small")
+                || lower.contains("below")
+                || lower.contains("less")
+                || lower.contains("insufficient")
+                || lower.contains("at least")
+                || lower.contains("too low")))
         || lower.contains("minordernotional")
         || lower.contains("below minimum")
         || err.contains("订单名义价值低于")
@@ -208,12 +216,20 @@ pub fn classify_order_error(err: &str) -> OrderErrorKind {
         || lower.contains("post only order would have immediately matched")
         || lower.contains("post_only_has_match")
         || lower.contains("canceled-post-only")
-        || lower.contains("post-only")
-        || lower.contains("post_only")
         || lower.contains("would_match")
         || lower.contains("would match")
         || lower.contains("would immediately match")
         || err.contains("挂单穿盘被拒")
+        || ((lower.contains("post-only")
+            || lower.contains("post_only")
+            || lower.contains("post only"))
+            && (lower.contains("cross")
+                || lower.contains("match")
+                || lower.contains("take")
+                || lower.contains("cancel")
+                || lower.contains("reject")
+                || lower.contains("book")
+                || lower.contains("immediately")))
         || (lower.contains("alo")
             && (lower.contains("reject") || lower.contains("cross") || lower.contains("match")))
     {
@@ -226,7 +242,6 @@ pub fn classify_order_error(err: &str) -> OrderErrorKind {
         || contains_code_token(&lower, "21753")
         || contains_code_token(&lower, "21638")
         || lower.contains("too far from the index price")
-        || lower.contains("min_base_amount")
         || lower.contains("fill_will_exceed_trading_bound")
         || lower.contains("position_limit")
         || lower.contains("price_limit")
@@ -300,9 +315,21 @@ mod tests {
             "Order must have minimum value of $10.",
             "code -4164: Notional must be no smaller than 5.0",
             "Lighter: min_quote_amount violated",
+            "Lighter: min_base_amount",
+            "order value too small",
+            "order value below minimum",
             "订单名义价值低于交易所最小值",
         ] {
             assert_eq!(classify_order_error(s), OrderErrorKind::MinNotional, "case: {s}");
+        }
+        // PostOnlyCrossed
+        for s in [
+            "Post only order would have immediately matched",
+            "post_only order rejected: would cross book",
+            "post-only canceled",
+            "badAloPxRejected",
+        ] {
+            assert_eq!(classify_order_error(s), OrderErrorKind::PostOnlyCrossed, "case: {s}");
         }
         // SymbolRestricted (including Arcus FILL_WILL_EXCEED_TRADING_BOUND & after-hours bound)
         for s in [
@@ -312,7 +339,6 @@ mod tests {
             "Open interest cap reached",
             "Lighter error 21753: price too far from the index price",
             "Lighter error 21638",
-            "Lighter: min_base_amount",
             "No liquidity available for market order",
         ] {
             assert_eq!(classify_order_error(s), OrderErrorKind::SymbolRestricted, "case: {s}");
@@ -324,6 +350,9 @@ mod tests {
             "Unknown API key",
             "Internal server error",
             "nonce too low",
+            "post_only not supported",
+            "invalid order_type: post_only",
+            "failed to compute order value signature",
         ] {
             assert_eq!(classify_order_error(s), OrderErrorKind::Hard, "case: {s}");
         }

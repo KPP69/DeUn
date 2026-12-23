@@ -1048,8 +1048,34 @@ impl LighterAdapter {
                     }
                     if tx.status == 0 {
                         self.clear_nonce_if(cancel_nonce);
-                        // Cancel tx rejected on sequencer (e.g. order already gone); let reconcile decide.
-                        break;
+                        if is_terminal_stored(&self.orders, &tracked_cloid) {
+                            return Ok(());
+                        }
+                        let confirmed_gone = if let Some(cloid) = tracked_cloid.as_deref() {
+                            match self.query_order_by_cloid_lighter(cloid).await {
+                                Ok(o) => o.status.is_terminal(),
+                                Err(VenueError::Rejected { msg, .. }) => {
+                                    msg.contains(crate::core::error::UNKNOWN_OID)
+                                }
+                                Err(_) => false,
+                            }
+                        } else if let Ok(oid) = order_id.parse::<u64>() {
+                            match self.query_order_by_oid_lighter(oid).await {
+                                Ok(o) => o.status.is_terminal(),
+                                Err(VenueError::Rejected { msg, .. }) => {
+                                    msg.contains(crate::core::error::UNKNOWN_OID)
+                                }
+                                Err(_) => false,
+                            }
+                        } else {
+                            false
+                        };
+                        if confirmed_gone {
+                            return Ok(());
+                        }
+                        return Err(VenueError::rejected(format!(
+                            "Lighter 撤单交易被拒（tx_status=0，order_id={order_id}），请对账确认订单状态"
+                        )));
                     }
                 }
             }
@@ -1057,7 +1083,25 @@ impl LighterAdapter {
         Ok(())
     }
 
-    /// Set cross leverage (`margin_mode = 0`) for `symbol` via `SignUpdateLeverage` + `sendTx`.
+    /// Returns `1` (isolated) when an existing cached position for `symbol`
+    /// is marked isolated; otherwise defaults to `0` (cross).
+    pub(crate) fn resolve_margin_mode_for_symbol(
+        positions: &[crate::core::types::LivePosition],
+        symbol: &str,
+    ) -> i32 {
+        if positions
+            .iter()
+            .any(|p| p.symbol.eq_ignore_ascii_case(symbol) && p.is_isolated == Some(true))
+        {
+            1
+        } else {
+            0
+        }
+    }
+
+    /// Set leverage for `symbol` via `SignUpdateLeverage` + `sendTx`,
+    /// preserving isolated margin mode (`margin_mode = 1`) when an existing
+    /// cached position for `symbol` is isolated; otherwise defaults to cross (`0`).
     pub(crate) async fn set_leverage_lighter(&self, symbol: &str, leverage: u32) -> VenueResult<()> {
         self.check_cool()?;
         if symbol.is_empty() {
@@ -1067,13 +1111,17 @@ impl LighterAdapter {
             return Err(VenueError::rejected("杠杆倍数必须大于 0".to_string()));
         }
         let fraction = sign::leverage_to_imf(leverage as f64).map_err(VenueError::rejected)?;
+        let margin_mode = {
+            let snap = self.snapshot.lock().unwrap_or_else(|e| e.into_inner());
+            Self::resolve_margin_mode_for_symbol(&snap.positions, symbol)
+        };
         let precision = self.market_precision(symbol).await?;
         let _ = self
             .send_signed_with_nonce_retry(|nonce| {
                 self.signer.sign_update_leverage_async(
                     precision.market_id as i64,
                     fraction,
-                    0,
+                    margin_mode,
                     nonce,
                 )
             })
@@ -2054,5 +2102,20 @@ mod tests {
         assert_eq!(rows[1].1.ts_ms, 1_700_007_200_000);
         let sum: f64 = rows.iter().map(|(_, p)| p.amount_usd).sum();
         assert!((sum - 0.75).abs() < 1e-12);
+    }
+
+    #[test]
+    fn resolve_margin_mode_preserves_isolated_and_defaults_cross() {
+        let iso = crate::venues::common::test_support::test_pos("BTC", "long", 1.0, 100.0, 100.0);
+        let mut iso_pos = iso.clone();
+        iso_pos.is_isolated = Some(true);
+        let mut cross_pos = iso.clone();
+        cross_pos.symbol = "ETH".to_string();
+        cross_pos.is_isolated = Some(false);
+        let positions = vec![iso_pos, cross_pos];
+        assert_eq!(LighterAdapter::resolve_margin_mode_for_symbol(&positions, "BTC"), 1);
+        assert_eq!(LighterAdapter::resolve_margin_mode_for_symbol(&positions, "btc"), 1);
+        assert_eq!(LighterAdapter::resolve_margin_mode_for_symbol(&positions, "ETH"), 0);
+        assert_eq!(LighterAdapter::resolve_margin_mode_for_symbol(&positions, "SOL"), 0);
     }
 }

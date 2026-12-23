@@ -64,7 +64,8 @@ pub struct PopdexAdapter {
     pub(crate) markets_fetched_at: Mutex<Option<Instant>>,
     /// Cached account position mode (`true` = Hedge, `false` = Oneway).
     pub(crate) is_hedge_mode: AtomicBool,
-    pub(crate) settings_loaded: AtomicBool,
+    /// Timestamp when account position mode settings were last fetched.
+    pub(crate) settings_loaded_at: Mutex<Option<Instant>>,
     /// Monotonic millisecond timestamp nonce for Agent Key transactions.
     pub(crate) tx_nonce: AtomicU64,
     /// Serializes nonce allocation + signing + RPC submission.
@@ -100,7 +101,7 @@ impl PopdexAdapter {
             markets_by_id: Arc::new(Mutex::new(HashMap::new())),
             markets_fetched_at: Mutex::new(None),
             is_hedge_mode: AtomicBool::new(false),
-            settings_loaded: AtomicBool::new(false),
+            settings_loaded_at: Mutex::new(None),
             tx_nonce: AtomicU64::new(initial_nonce),
             write_lock: tokio::sync::Mutex::new(()),
             oid_scan_cache: Mutex::new(None),
