@@ -299,7 +299,11 @@ fn strategy_owns_leg_order(
     static NEG_OWN_CACHE: std::sync::OnceLock<std::sync::Mutex<NegOwnCacheMap>> =
         std::sync::OnceLock::new();
     const CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(15);
-    let key = (inst_id.to_string(), account_id.to_string(), symbol.to_string());
+    let key = (
+        inst_id.to_string(),
+        account_id.to_string(),
+        symbol.to_ascii_uppercase(),
+    );
     let cache = NEG_OWN_CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
     if let Some(&(owned, at)) = crate::core::util::lock_recover(cache).get(&key) {
         if at.elapsed() < CACHE_TTL {
@@ -308,14 +312,16 @@ fn strategy_owns_leg_order(
     }
     let db_owned = deps.db.load_order_history(200).iter().any(|o| {
         o.account_id == account_id
-            && o.symbol == symbol
+            && o.symbol.eq_ignore_ascii_case(symbol)
             && origin_matches_strategy(&o.origin, inst_id)
     }) || deps
         .db
         .list_strategy_records(50)
         .map(|recs| {
             recs.iter().any(|r| {
-                r.strategy_id == inst_id && (r.symbol == symbol || r.symbol == base_symbol)
+                r.strategy_id == inst_id
+                    && (r.symbol.eq_ignore_ascii_case(symbol)
+                        || r.symbol.eq_ignore_ascii_case(base_symbol))
             })
         })
         .unwrap_or(false);

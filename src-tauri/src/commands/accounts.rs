@@ -247,6 +247,20 @@ async fn stop_account_sync(state: &Arc<AppState>, id: &str) {
 
 #[tauri::command]
 pub async fn disconnect_account(state: State<'_, Arc<AppState>>, id: String) -> Result<(), String> {
+    if let Ok(strategies) = crate::strategy::load_strategies(&state.db) {
+        if let Some(active) = strategies
+            .iter()
+            .find(|s| s.enabled && (s.leg_a.account_id == id || s.leg_b.account_id == id))
+        {
+            return Err(format!(
+                "账户正被运行中的策略「{}」引用，请先暂停策略后再断开连接",
+                active.display_tag()
+            ));
+        }
+    }
+    if state.orders.has_active_for_account(&id) {
+        return Err("账户仍有未结案/在途委托，请先撤单或等待结案后再断开连接".to_string());
+    }
     stop_account_sync(state.inner(), &id).await;
     let tag = state.bus.account_tag(&id);
     state.bus.log("info", "账户", format!("[账户已断开] {tag}"));
@@ -370,6 +384,11 @@ pub async fn delete_account(state: State<'_, Arc<AppState>>, id: String) -> Resu
     if let Some(used_by) = crate::strategy::strategy_referencing_account(&state.db, &id)? {
         return Err(format!(
             "该账户正被策略 {used_by} 使用，请先修改或删除该策略后再移除账户"
+        ));
+    }
+    if let Some(used_by) = crate::strategy::pairs::pair_referencing_account(&state.db, &id)? {
+        return Err(format!(
+            "该账户正被策略组 {used_by} 使用，请先删除该策略组后再移除账户"
         ));
     }
     if state.orders.has_active_for_account(&id) {

@@ -57,7 +57,7 @@ fn is_dust_exempt(
         .get(inst_id)
         .cloned()
         .is_some_and(|(ex_sym, ex_amt)| {
-            ex_sym == symbol && excess <= ex_amt + 0.5 * heavy_step.max(1e-9)
+            ex_sym.eq_ignore_ascii_case(symbol) && excess <= ex_amt + 0.5 * heavy_step.max(1e-9)
         })
 }
 
@@ -80,7 +80,7 @@ fn is_bump_tried(
     let tol = 0.5 * step.max(1e-9);
     crate::core::util::lock_recover(&deps.dust_bump_tried_qty)
         .get(inst_id)
-        .is_some_and(|(s, tried_qty)| s == symbol && naked_qty_abs <= *tried_qty + tol)
+        .is_some_and(|(s, tried_qty)| s.eq_ignore_ascii_case(symbol) && naked_qty_abs <= *tried_qty + tol)
 }
 
 fn pause_on_bump_failure(
@@ -170,6 +170,13 @@ fn fallback_px_from_positions(
                 })
         })
         .unwrap_or(0.0)
+}
+
+fn entry_px_from_positions(positions: &[crate::core::types::LivePosition], sym: &str) -> Option<f64> {
+    positions
+        .iter()
+        .filter(|p| p.symbol.eq_ignore_ascii_case(sym))
+        .find_map(|p| (p.entry_price.is_finite() && p.entry_price > 0.0).then_some(p.entry_price))
 }
 
 /// C9: Resolve the best non-book fallback reference price for a leg when its
@@ -570,6 +577,39 @@ pub async fn reconcile_pair_immediately(
         return make_outcome(net_a, net_b, snap_px_a, snap_px_b, false, false, false, false);
     }
 
+    let is_closing = ra.as_ref().is_ok_and(|i| i.reduce_only)
+        || rb.as_ref().is_ok_and(|i| i.reduce_only);
+    let entry_a = entry_px_from_positions(&pos_a, &leg_a.symbol).or(snap_px_a);
+    let entry_b = entry_px_from_positions(&pos_b, &leg_b.symbol).or(snap_px_b);
+    let opened_at_override = match anomaly {
+        ExposureAnomaly::AZeroBOpen => rb
+            .as_ref()
+            .ok()
+            .map(|i| i.created_at)
+            .filter(|&t| t > 0)
+            .or_else(|| ra.as_ref().ok().map(|i| i.created_at).filter(|&t| t > 0)),
+        ExposureAnomaly::BZeroAOpen => ra
+            .as_ref()
+            .ok()
+            .map(|i| i.created_at)
+            .filter(|&t| t > 0)
+            .or_else(|| rb.as_ref().ok().map(|i| i.created_at).filter(|&t| t > 0)),
+        ExposureAnomaly::Imbalanced { a_heavier } => {
+            let (primary, fallback) = if a_heavier { (ra, rb) } else { (rb, ra) };
+            primary
+                .as_ref()
+                .ok()
+                .map(|i| i.created_at)
+                .filter(|&t| t > 0)
+                .or_else(|| fallback.as_ref().ok().map(|i| i.created_at).filter(|&t| t > 0))
+        }
+        ExposureAnomaly::SameDirection => ra
+            .as_ref()
+            .ok()
+            .map(|i| i.created_at)
+            .filter(|&t| t > 0)
+            .or_else(|| rb.as_ref().ok().map(|i| i.created_at).filter(|&t| t > 0)),
+    };
     let outcome = execute_anomaly_rescue(
         deps,
         inst,
@@ -583,10 +623,14 @@ pub async fn reconcile_pair_immediately(
             net_b,
             mark_a,
             mark_b,
+            entry_a,
+            entry_b,
             step_a,
             step_b,
             policy,
             record_close_now: None,
+            allow_orphan_roundtrip: !is_closing,
+            opened_at_override,
             context_tag: "立即对账发现",
         },
     )
@@ -599,8 +643,6 @@ pub async fn reconcile_pair_immediately(
             "immediate reconcile anomaly rescue did not fully recover"
         );
     }
-    let is_closing = ra.as_ref().is_ok_and(|i| i.reduce_only)
-        || rb.as_ref().is_ok_and(|i| i.reduce_only);
     let (px_a, px_b) = if !is_closing && outcome.heavy_leg_reduced {
         (snap_px_a.or(outcome.px_a), snap_px_b.or(outcome.px_b))
     } else {
@@ -726,6 +768,8 @@ pub(crate) struct TerminalImbalanceCtx<'a> {
     pub(crate) side_b: &'a str,
     pub(crate) px_a: f64,
     pub(crate) px_b: f64,
+    pub(crate) opened_at_a: i64,
+    pub(crate) opened_at_b: i64,
     pub(crate) step_a: f64,
     pub(crate) step_b: f64,
     pub(crate) policy: RescuePolicy,
@@ -746,6 +790,8 @@ pub(crate) async fn settle_terminal_imbalance(
         side_b,
         px_a,
         px_b,
+        opened_at_a,
+        opened_at_b,
         step_a,
         step_b,
         policy,
@@ -753,12 +799,18 @@ pub(crate) async fn settle_terminal_imbalance(
     let origin = format!("strategy:{}", inst.id);
     let flip = |s: &str| if s == "sell" { "buy" } else { "sell" };
     let plan = if is_closing {
-        [(false, &inst.leg_b, flip(side_b), excess_b, px_b, step_b), (true, &inst.leg_a, flip(side_a), excess_a, px_a, step_a)]
+        [
+            (false, &inst.leg_b, flip(side_b), excess_b, px_b, step_b, opened_at_b),
+            (true, &inst.leg_a, flip(side_a), excess_a, px_a, step_a, opened_at_a),
+        ]
     } else {
-        [(true, &inst.leg_a, side_a, excess_a, px_a, step_a), (false, &inst.leg_b, side_b, excess_b, px_b, step_b)]
+        [
+            (true, &inst.leg_a, side_a, excess_a, px_a, step_a, opened_at_a),
+            (false, &inst.leg_b, side_b, excess_b, px_b, step_b, opened_at_b),
+        ]
     };
     let mut out = TerminalRescueOutcome::default();
-    for (is_leg_a, leg, orig_side, excess, fallback_px, step) in plan {
+    for (is_leg_a, leg, orig_side, excess, fallback_px, step, leg_opened_at) in plan {
         if excess <= 0.0 {
             continue;
         }
@@ -777,6 +829,43 @@ pub(crate) async fn settle_terminal_imbalance(
                     } else {
                         out.fill_b = Some((info.filled_quantity, r_px));
                     }
+                } else if !is_closing && info.filled_quantity > 0.0 && r_px > 0.0 {
+                    let symbol = inst
+                        .active_symbol
+                        .as_deref()
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or(&leg.symbol);
+                    let closed_at = if info.updated_at > 0 {
+                        info.updated_at
+                    } else {
+                        now_ms()
+                    };
+                    let opened_at = if leg_opened_at > 0 {
+                        leg_opened_at.min(closed_at)
+                    } else {
+                        closed_at
+                    };
+                    let allow_real_fee_lookup = matched_base <= 0.0 && leg_opened_at > 0;
+                    crate::strategy::round_tracker::record_orphan_roundtrip(
+                        deps,
+                        inst,
+                        &crate::strategy::round_tracker::OrphanRoundtripInput {
+                            symbol,
+                            exchange_a: &inst.leg_a.exchange_id,
+                            exchange_b: &inst.leg_b.exchange_id,
+                            leg_exchange: &leg.exchange_id,
+                            opened_long: orig_side == "buy",
+                            qty: info.filled_quantity,
+                            entry_px: fallback_px,
+                            exit_px: r_px,
+                            opened_at,
+                            closed_at,
+                            allow_real_fee_lookup,
+                            entry_fee_rate_override: None,
+                            exit_fee_rate_override: None,
+                            close_reason: "orphan_flatten",
+                        },
+                    );
                 }
                 deps.exec.bus.log("info", "策略", format!(
                     "[敞口补平] 策略 {} 补平：{} {} x {} @ {}",
@@ -892,10 +981,14 @@ struct AnomalyRescueCtx<'a> {
     net_b: f64,
     mark_a: f64,
     mark_b: f64,
+    entry_a: Option<f64>,
+    entry_b: Option<f64>,
     step_a: f64,
     step_b: f64,
     policy: RescuePolicy,
     record_close_now: Option<i64>,
+    allow_orphan_roundtrip: bool,
+    opened_at_override: Option<i64>,
     context_tag: &'a str,
 }
 
@@ -914,10 +1007,14 @@ async fn execute_anomaly_rescue(
         net_b,
         mark_a,
         mark_b,
+        entry_a,
+        entry_b,
         step_a,
         step_b,
         policy,
         record_close_now,
+        allow_orphan_roundtrip,
+        opened_at_override,
         context_tag,
     } = *ctx;
     let origin = format!("strategy:{}", inst.id);
@@ -930,16 +1027,16 @@ async fn execute_anomaly_rescue(
     match anomaly {
         ExposureAnomaly::AZeroBOpen | ExposureAnomaly::BZeroAOpen => {
             let b_open = anomaly == ExposureAnomaly::AZeroBOpen;
-            let (naked_leg, naked_qty, fallback_px, naked_lev) = if b_open {
-                (leg_b, net_b, mark_b, policy.leverage_b)
+            let (naked_leg, naked_qty, fallback_px, naked_entry, naked_lev) = if b_open {
+                (leg_b, net_b, mark_b, entry_b, policy.leverage_b)
             } else {
-                (leg_a, net_a, mark_a, policy.leverage_a)
+                (leg_a, net_a, mark_a, entry_a, policy.leverage_a)
             };
             let orig_side = side_for_qty(naked_qty);
-            let finish_naked = |info: &crate::core::types::OrderInfo, msg: String| {
+            let finish_naked = |info: &crate::core::types::OrderInfo, msg: String, was_bumped: bool| {
                 clear_dust_state(deps, &inst.id);
+                let px = info.average_fill_price.or(info.price).unwrap_or(fallback_px);
                 if let Some(ts) = record_close_now {
-                    let px = info.average_fill_price.or(info.price).unwrap_or(fallback_px);
                     let (ea, eb, closed_leg) = if b_open {
                         (0.0, px, crate::strategy::round_tracker::ClosedLeg::LegB)
                     } else {
@@ -947,6 +1044,48 @@ async fn execute_anomaly_rescue(
                     };
                     crate::strategy::round_tracker::record_round_close_leg(
                         deps, inst, &round_close_input(ea, eb, ts), closed_leg,
+                    );
+                } else if allow_orphan_roundtrip && px > 0.0 {
+                    let qty = if was_bumped {
+                        naked_qty.abs()
+                    } else if info.filled_quantity > 0.0 {
+                        info.filled_quantity
+                    } else {
+                        naked_qty.abs()
+                    };
+                    let symbol = inst
+                        .active_symbol
+                        .as_deref()
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or(&naked_leg.symbol);
+                    let closed_at = if info.updated_at > 0 {
+                        info.updated_at
+                    } else {
+                        now_ms()
+                    };
+                    let opened_at = opened_at_override
+                        .or_else(|| (info.created_at > 0).then_some(info.created_at))
+                        .unwrap_or(closed_at);
+                    let allow_real_fee_lookup = opened_at_override.is_some() && !was_bumped;
+                    crate::strategy::round_tracker::record_orphan_roundtrip(
+                        deps,
+                        inst,
+                        &crate::strategy::round_tracker::OrphanRoundtripInput {
+                            symbol,
+                            exchange_a: &inst.leg_a.exchange_id,
+                            exchange_b: &inst.leg_b.exchange_id,
+                            leg_exchange: &naked_leg.exchange_id,
+                            opened_long: naked_qty > 0.0,
+                            qty,
+                            entry_px: naked_entry.unwrap_or(fallback_px),
+                            exit_px: px,
+                            opened_at,
+                            closed_at,
+                            allow_real_fee_lookup,
+                            entry_fee_rate_override: None,
+                            exit_fee_rate_override: None,
+                            close_reason: "orphan_flatten",
+                        },
                     );
                 }
                 wake_both();
@@ -967,6 +1106,7 @@ async fn execute_anomaly_rescue(
                 Ok(info) => finish_naked(
                     &info,
                     format!("[敞口补平] 策略 {} {context_tag}单边裸仓（A={}, B={}），已平掉裸仓 {}，策略保持运行", inst.display_tag(), fmt(net_a), fmt(net_b), fmt(naked_qty.abs())),
+                    false,
                 ),
                 Err(e) if execution::is_min_notional_rejection(&e) => {
                     if mark_bump_tried(deps, &inst.id, &naked_leg.symbol, naked_qty.abs(), naked_step) {
@@ -990,6 +1130,7 @@ async fn execute_anomaly_rescue(
                                 return finish_naked(
                                     &info,
                                     format!("[敞口补平] 策略 {} 单边裸尾仓（A={}, B={}）全平遇最小名义拒单，已触发凑单全平归零，策略保持运行", inst.display_tag(), fmt(net_a), fmt(net_b)),
+                                    true,
                                 );
                             }
                             Err(e2) => {
@@ -1009,11 +1150,11 @@ async fn execute_anomaly_rescue(
         }
         ExposureAnomaly::Imbalanced { a_heavier } => {
             let excess = exact_excess(net_a, net_b);
-            let (heavy_leg, heavy_net, heavy_px, heavy_step, lighter_leg, lighter_net, lighter_px, lighter_step, lighter_lev) =
+            let (heavy_leg, heavy_net, heavy_px, heavy_entry, heavy_step, lighter_leg, lighter_net, lighter_px, lighter_step, lighter_lev) =
                 if a_heavier {
-                    (leg_a, net_a, mark_a, step_a, leg_b, net_b, mark_b, step_b, policy.leverage_b)
+                    (leg_a, net_a, mark_a, entry_a, step_a, leg_b, net_b, mark_b, step_b, policy.leverage_b)
                 } else {
-                    (leg_b, net_b, mark_b, step_b, leg_a, net_a, mark_a, step_a, policy.leverage_a)
+                    (leg_b, net_b, mark_b, entry_b, step_b, leg_a, net_a, mark_a, step_a, policy.leverage_a)
                 };
             if is_dust_exempt(deps, &inst.id, &heavy_leg.symbol, excess, effective_step(heavy_step, lighter_step)) {
                 return AnomalyRescueOutcome::exempt(net_a, net_b);
@@ -1029,6 +1170,104 @@ async fn execute_anomaly_rescue(
                     wake_both();
                     let fill_px = positive_fill_px(&info);
                     let filled = info.filled_quantity.max(0.0);
+                    if filled > 0.0 {
+                        let exit_px = fill_px.unwrap_or(heavy_px);
+                        let closed_at = if info.updated_at > 0 {
+                            info.updated_at
+                        } else {
+                            record_close_now.unwrap_or_else(now_ms)
+                        };
+                        let tracked_qty_opt = if record_close_now.is_some() {
+                            deps.open_rounds
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .get(&inst.id)
+                                .map(|r| {
+                                    if a_heavier {
+                                        r.rem_qty_a()
+                                    } else {
+                                        r.rem_qty_b()
+                                    }
+                                })
+                        } else {
+                            None
+                        };
+                        let symbol = inst
+                            .active_symbol
+                            .as_deref()
+                            .filter(|s| !s.trim().is_empty())
+                            .unwrap_or(&heavy_leg.symbol);
+                        let opened_at = opened_at_override.unwrap_or(closed_at);
+                        if let (Some(ts), Some(tracked_qty)) = (record_close_now, tracked_qty_opt) {
+                            let excess_beyond_open = (heavy_net.abs() - tracked_qty).max(0.0);
+                            let untracked_filled = filled.min(excess_beyond_open);
+                            let tracked_filled = (filled - untracked_filled).max(0.0);
+                            if allow_orphan_roundtrip && untracked_filled > 1e-12 && exit_px > 0.0 {
+                                crate::strategy::round_tracker::record_orphan_roundtrip(
+                                    deps,
+                                    inst,
+                                    &crate::strategy::round_tracker::OrphanRoundtripInput {
+                                        symbol,
+                                        exchange_a: &inst.leg_a.exchange_id,
+                                        exchange_b: &inst.leg_b.exchange_id,
+                                        leg_exchange: &heavy_leg.exchange_id,
+                                        opened_long: heavy_net > 0.0,
+                                        qty: untracked_filled,
+                                        entry_px: heavy_entry.unwrap_or(heavy_px),
+                                        exit_px,
+                                        opened_at,
+                                        closed_at,
+                                        allow_real_fee_lookup: false,
+                                        entry_fee_rate_override: None,
+                                        exit_fee_rate_override: None,
+                                        close_reason: "imbalance_reconcile",
+                                    },
+                                );
+                            }
+                            if tracked_filled > 1e-12 {
+                                let (ea, eb, closed_leg) = if a_heavier {
+                                    (exit_px, 0.0, crate::strategy::round_tracker::ClosedLeg::LegA)
+                                } else {
+                                    (0.0, exit_px, crate::strategy::round_tracker::ClosedLeg::LegB)
+                                };
+                                crate::strategy::round_tracker::record_round_close_leg(
+                                    deps,
+                                    inst,
+                                    &crate::strategy::round_tracker::RoundCloseInput {
+                                        closed_qty: Some(tracked_filled),
+                                        exit_px_a: ea,
+                                        exit_px_b: eb,
+                                        close_reason: "imbalance_reconcile",
+                                        now: ts,
+                                        pre_live_a: None,
+                                        pre_live_b: None,
+                                    },
+                                    closed_leg,
+                                );
+                            }
+                        } else if allow_orphan_roundtrip && exit_px > 0.0 {
+                            crate::strategy::round_tracker::record_orphan_roundtrip(
+                                deps,
+                                inst,
+                                &crate::strategy::round_tracker::OrphanRoundtripInput {
+                                    symbol,
+                                    exchange_a: &inst.leg_a.exchange_id,
+                                    exchange_b: &inst.leg_b.exchange_id,
+                                    leg_exchange: &heavy_leg.exchange_id,
+                                    opened_long: heavy_net > 0.0,
+                                    qty: filled,
+                                    entry_px: heavy_entry.unwrap_or(heavy_px),
+                                    exit_px,
+                                    opened_at,
+                                    closed_at,
+                                    allow_real_fee_lookup: false,
+                                    entry_fee_rate_override: None,
+                                    exit_fee_rate_override: None,
+                                    close_reason: "imbalance_reconcile",
+                                },
+                            );
+                        }
+                    }
                     let signed_delta = if heavy_net > 0.0 { -filled } else { filled };
                     let (pa, pb, pxa, pxb) = if a_heavier {
                         (net_a + signed_delta, net_b, fill_px, None)
@@ -1332,6 +1571,20 @@ pub(crate) async fn check_holding_orphan_with_policy(
 
     let mark_a = fallback_px_for(&deps.exec, Some(&live_a2), &leg_a.exchange_id, &leg_a.symbol);
     let mark_b = fallback_px_for(&deps.exec, Some(&live_b2), &leg_b.exchange_id, &leg_b.symbol);
+    let entry_a = rest_pos_a
+        .as_deref()
+        .and_then(|p| entry_px_from_positions(p, &leg_a.symbol))
+        .or_else(|| entry_px_from_positions(&live_a2.positions, &leg_a.symbol));
+    let entry_b = rest_pos_b
+        .as_deref()
+        .and_then(|p| entry_px_from_positions(p, &leg_b.symbol))
+        .or_else(|| entry_px_from_positions(&live_b2.positions, &leg_b.symbol));
+    let opened_at_override = deps
+        .open_rounds
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&inst.id)
+        .map(|r| r.opened_at);
     execute_anomaly_rescue(
         deps,
         inst,
@@ -1345,10 +1598,14 @@ pub(crate) async fn check_holding_orphan_with_policy(
             net_b: net_b2,
             mark_a,
             mark_b,
+            entry_a,
+            entry_b,
             step_a,
             step_b,
             policy,
             record_close_now: Some(now2),
+            allow_orphan_roundtrip: true,
+            opened_at_override,
             context_tag: "经交易所 REST 权威复核确认",
         },
     )
@@ -1425,5 +1682,47 @@ mod dust_tests {
         // Materially larger qty (> tried_qty + 0.5 * step) is NOT suppressed.
         assert!(!is_bump_tried(&deps, "s1", "BTC", 0.02, step));
         assert!(!is_bump_tried(&deps, "s1", "ETH", 0.01, step));
+    }
+
+    #[test]
+    fn dust_exempt_and_bump_tried_match_case_insensitively() {
+        let root = std::env::temp_dir()
+            .join(format!("deun_dust_case_test_{}", uuid::Uuid::new_v4()));
+        let data_dir = root.join("data");
+        let paths = crate::portable::PortablePaths {
+            db_path: data_dir.join("deun.db"),
+            log_dir: data_dir.join("logs"),
+            vault_key_path: data_dir.join("vault.key"),
+            vault_enc_path: data_dir.join("vault.enc"),
+            root,
+            data_dir,
+        };
+        let db = std::sync::Arc::new(crate::data_engine::DataEngine::open(paths).unwrap());
+        let bus = crate::bus::EventBus::new(64);
+        let sync = std::sync::Arc::new(crate::market::sync::SyncManager::new());
+        let catalog = std::sync::Arc::new(crate::market::catalog::MarketCatalog::new(bus.clone()));
+        let streams = std::sync::Arc::new(crate::data_engine::realtime::RealtimeEngine::new(
+            bus.clone(),
+            catalog.clone(),
+            Some(sync.clone()),
+        ));
+        let exec = crate::execution::ExecDeps {
+            orders: std::sync::Arc::new(crate::store::orders::OrderStore::new()),
+            sync,
+            streams,
+            catalog,
+            bus,
+        };
+        let deps = RunnerDeps::new(exec, db, std::sync::Arc::new(std::sync::Mutex::new(Default::default())));
+        let step = 0.001;
+        record_dust_exempt(&deps, "s-case", "BTC-USD", 0.005);
+        assert!(is_dust_exempt(&deps, "s-case", "btc-usd", 0.005, step));
+        assert!(is_dust_exempt(&deps, "s-case", "Btc-Usd", 0.005, step));
+        assert!(!is_dust_exempt(&deps, "s-case", "eth-usd", 0.005, step));
+
+        assert!(mark_bump_tried(&deps, "s-case", "SOL-PERP", 0.01, step));
+        assert!(is_bump_tried(&deps, "s-case", "sol-perp", 0.01, step));
+        assert!(is_bump_tried(&deps, "s-case", "Sol-Perp", 0.0104, step));
+        assert!(!is_bump_tried(&deps, "s-case", "eth-perp", 0.01, step));
     }
 }

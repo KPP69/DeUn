@@ -423,7 +423,7 @@ pub(crate) fn format_order_log_label_and_price(
     info: &OrderInfo,
     default_label: &'static str,
 ) -> (&'static str, String) {
-    let fmt_dec = |v: f64| crate::core::precision::to_decimal(v).normalize();
+    let fmt_num = crate::core::util::fmt_price_or_qty;
     if info.trigger_px.is_some() || info.tpsl.is_some() {
         let label = match info.tpsl.as_deref() {
             Some("tp") => "[止盈]",
@@ -432,17 +432,14 @@ pub(crate) fn format_order_log_label_and_price(
         };
         let trig = info
             .trigger_px
-            .map(|p| fmt_dec(p).to_string())
+            .map(fmt_num)
             .unwrap_or_else(|| "—".to_string());
-        let lim = info
-            .price
-            .map(|p| fmt_dec(p).to_string())
-            .unwrap_or_else(|| "—".to_string());
+        let lim = info.price.map(fmt_num).unwrap_or_else(|| "—".to_string());
         (label, format!("触发 {trig} / 限价 {lim}"))
     } else {
         (
             default_label,
-            format!("@ {}", fmt_dec(info.price.unwrap_or(0.0))),
+            format!("@ {}", fmt_num(info.price.unwrap_or(0.0))),
         )
     }
 }
@@ -456,25 +453,40 @@ pub(crate) fn log_order_outcome(bus: &EventBus, transport: &str, info: &OrderInf
         info.client_order_id.as_str()
     };
     let sid = crate::core::util::short_id(order_key);
-    let fmt_dec = |v: f64| crate::core::precision::to_decimal(v).normalize();
+    let fmt_num = crate::core::util::fmt_price_or_qty;
     let fill_px_str = match info.average_fill_price.filter(|p| p.is_finite() && *p > 0.0) {
-        Some(avg) => format!("@ {}", fmt_dec(avg)),
+        Some(avg) => format!("@ {}", fmt_num(avg)),
         None => "均价 待回填".to_string(),
     };
-    let qty = fmt_dec(info.quantity);
+    let qty = fmt_num(info.quantity);
     let (level, body) = match info.status {
         OrderStatus::Filled => {
-            let filled = if info.filled_quantity > 0.0 { info.filled_quantity } else { info.quantity };
-            ("info", format!("[已成交] {side} {} {fill_px_str}（{sid}）", fmt_dec(filled)))
+            let filled = if info.filled_quantity > 0.0 {
+                info.filled_quantity
+            } else {
+                info.quantity
+            };
+            (
+                "info",
+                format!("[已成交] {side} {} {fill_px_str}（{sid}）", fmt_num(filled)),
+            )
         }
         OrderStatus::Canceled | OrderStatus::Expired if info.filled_quantity > 0.0 => (
             "info",
-            format!("[部分成交已撤余量] {side} {}/{qty} {fill_px_str}（{sid}）", fmt_dec(info.filled_quantity)),
+            format!(
+                "[部分成交已撤余量] {side} {}/{qty} {fill_px_str}（{sid}）",
+                fmt_num(info.filled_quantity)
+            ),
         ),
-        OrderStatus::Canceled | OrderStatus::Expired => ("info", format!("[未成交已撤] {side} {qty}（{sid}）")),
+        OrderStatus::Canceled | OrderStatus::Expired => {
+            ("info", format!("[未成交已撤] {side} {qty}（{sid}）"))
+        }
         OrderStatus::PartiallyFilled => (
             "info",
-            format!("[部分成交] {side} {}/{qty} {fill_px_str}（{sid}）", fmt_dec(info.filled_quantity)),
+            format!(
+                "[部分成交] {side} {}/{qty} {fill_px_str}（{sid}）",
+                fmt_num(info.filled_quantity)
+            ),
         ),
         OrderStatus::Open => {
             let (status_label, px_str) = format_order_log_label_and_price(info, "[已挂单]");
@@ -528,20 +540,38 @@ fn conservative_fill_ts(info: &OrderInfo, query_at: Instant, fill_ts_override: O
         .unwrap_or(query_at)
 }
 
+const FILL_DELTA_EPS: f64 = 1e-12;
+
+struct ApplyQueryOutcome {
+    order: OrderInfo,
+    did_advance_fill: bool,
+    did_transition_terminal: bool,
+    did_transition_status: bool,
+}
+
 async fn apply_queried_and_record_delta(
     deps: &FillDeltaDeps<'_>,
     info: &OrderInfo,
     queried: &OrderInfo,
-    prev_filled: f64,
     fill_ts: Instant,
-) -> (OrderInfo, bool) {
-    let merged = deps.orders.apply_query(queried);
+) -> ApplyQueryOutcome {
+    let (merged, pre) = deps.orders.apply_query_with_prev(queried);
+    let prev_filled = pre.as_ref().map(|o| o.filled_quantity).unwrap_or(0.0);
+    let prev_status = pre.as_ref().map(|o| o.status).unwrap_or(info.status);
     let delta = (merged.filled_quantity - prev_filled).max(0.0);
-    if delta > 0.0 {
-        let refreshed = record_fill_delta_and_wake(deps, info, &merged, fill_ts).await;
-        (refreshed, true)
+    let did_advance_fill = delta > FILL_DELTA_EPS;
+    let did_transition_status = merged.status != prev_status;
+    let did_transition_terminal = merged.status.is_terminal() && did_transition_status;
+    let order = if did_advance_fill {
+        record_fill_delta_and_wake(deps, info, &merged, fill_ts).await
     } else {
-        (merged, false)
+        merged
+    };
+    ApplyQueryOutcome {
+        order,
+        did_advance_fill,
+        did_transition_terminal,
+        did_transition_status,
     }
 }
 
@@ -554,10 +584,6 @@ async fn reconcile_order_inner_with_unknown_oid(
     emit_log: bool,
     fill_ts_override: Option<Instant>,
 ) -> (OrderInfo, bool) {
-    let prev_filled = orders
-        .get(&info.client_order_id)
-        .map(|o| o.filled_quantity)
-        .unwrap_or(0.0);
     let fill_ts = conservative_fill_ts(info, Instant::now(), fill_ts_override);
     let deps = FillDeltaDeps {
         adapter,
@@ -567,9 +593,9 @@ async fn reconcile_order_inner_with_unknown_oid(
     };
     match query_order_latest(adapter, info).await {
         Ok(queried) => {
-            let (merged, had_delta) =
-                apply_queried_and_record_delta(&deps, info, &queried, prev_filled, fill_ts).await;
-            if had_delta {
+            let outcome = apply_queried_and_record_delta(&deps, info, &queried, fill_ts).await;
+            let merged = outcome.order;
+            if outcome.did_advance_fill {
                 if emit_log {
                     log_order_outcome(bus, "[REST]", &merged);
                 }
@@ -615,7 +641,7 @@ async fn reconcile_order_inner_with_unknown_oid(
             } else {
                 merged
             };
-            if emit_log && latest.status.is_terminal() && latest.status != info.status {
+            if emit_log && outcome.did_transition_terminal {
                 log_order_outcome(bus, "[REST]", &latest);
             }
             (latest, false)
@@ -859,7 +885,6 @@ pub async fn reconcile_unresolved_for_adapter(
     };
     let stale = orders.list_stale_unresolved_or_submitted(account_id, now, 3_000, 35_000);
     for record in stale {
-        let prev_filled = record.filled_quantity;
         let fill_ts = conservative_fill_ts(&record, Instant::now(), None);
         match query_order_latest(adapter, &record).await {
             Ok(queried)
@@ -869,13 +894,12 @@ pub async fn reconcile_unresolved_for_adapter(
                         OrderStatus::Open | OrderStatus::PartiallyFilled
                     ) =>
             {
-                if queried.status.is_terminal() || queried.status == OrderStatus::Open {
-                    orders.clear_unknown_oid(&record.client_order_id);
+                orders.clear_unknown_oid(&record.client_order_id);
+                let outcome =
+                    apply_queried_and_record_delta(&deps, &record, &queried, fill_ts).await;
+                if outcome.did_advance_fill || outcome.did_transition_status {
+                    log_order_outcome(bus, "[REST]", &outcome.order);
                 }
-                let (merged, _) =
-                    apply_queried_and_record_delta(&deps, &record, &queried, prev_filled, fill_ts)
-                        .await;
-                log_order_outcome(bus, "[REST]", &merged);
             }
             Ok(_) => promote_stale_submitted_to_unresolved(orders, &record, now),
             Err(VenueError::Rejected { msg, .. }) if msg == UNKNOWN_OID => {
@@ -888,7 +912,14 @@ pub async fn reconcile_unresolved_for_adapter(
                             "多次查询仍无此单，请人工核对".to_string(),
                         )
                         .is_some();
-                    orders.clear_unknown_oid(&record.client_order_id);
+                    let still_unresolved = orders
+                        .get(&record.client_order_id)
+                        .is_some_and(|cur| {
+                            matches!(cur.status, OrderStatus::Submitted | OrderStatus::Unresolved)
+                        });
+                    if transitioned || !still_unresolved {
+                        orders.clear_unknown_oid(&record.client_order_id);
+                    }
                     if transitioned {
                         log_reconcile(
                             bus,
@@ -925,20 +956,7 @@ pub async fn sync_open_orders_for_adapter(
         .map_err(|e| e.to_string())?;
     let (live, missing) = orders.merge_open_orders(account_id, &exchange);
     for record in missing {
-        let updated = reconcile_order(adapter, orders, sync, bus, &record).await;
-        if updated.status != record.status {
-            log_reconcile(
-                bus,
-                "info",
-                format!(
-                    "[REST] {} {} 订单 {} 已不在挂单中，状态更新为 {}",
-                    bus.account_tag_with_exchange(&record.account_id, &record.exchange_id),
-                    record.symbol,
-                    crate::core::util::short_id(&record.client_order_id),
-                    updated.status.label_zh()
-                ),
-            );
-        }
+        let _ = reconcile_order(adapter, orders, sync, bus, &record).await;
     }
     reconcile_unresolved_for_adapter(adapter, orders, sync, bus, account_id).await;
     Ok(live)
@@ -2384,5 +2402,251 @@ mod tests {
             "LIT position must be 23.06 (never 46.12), got {}",
             live.positions[0].qty
         );
+    }
+
+    #[test]
+    fn format_order_log_and_outcome_trim_float_tail_noise() {
+        let bus = EventBus::new(16);
+        let mut rx = bus.subscribe();
+        let noisy = 36.19000000000001_f64;
+
+        let open_order = OrderInfo {
+            order_id: "oid-noise-1".to_string(),
+            client_order_id: "cloid-noise-1".to_string(),
+            status: OrderStatus::Open,
+            price: Some(noisy),
+            quantity: noisy,
+            filled_quantity: 0.0,
+            remaining_quantity: noisy,
+            average_fill_price: None,
+            trigger_px: None,
+            tpsl: None,
+            ..mk_order()
+        };
+        let (_, px_str) = format_order_log_label_and_price(&open_order, "[已挂单]");
+        assert_eq!(px_str, "@ 36.19");
+
+        let tp_order = OrderInfo {
+            trigger_px: Some(noisy),
+            tpsl: Some("tp".to_string()),
+            ..open_order.clone()
+        };
+        let (label, tp_px_str) = format_order_log_label_and_price(&tp_order, "[已挂单]");
+        assert_eq!(label, "[止盈]");
+        assert_eq!(tp_px_str, "触发 36.19 / 限价 36.19");
+
+        let filled_order = OrderInfo {
+            status: OrderStatus::Filled,
+            filled_quantity: noisy,
+            remaining_quantity: 0.0,
+            average_fill_price: Some(noisy),
+            ..open_order
+        };
+        log_order_outcome(&bus, "[REST]", &filled_order);
+        let mut saw_clean = false;
+        while let Ok(ev) = rx.try_recv() {
+            if let crate::bus::AppEvent::Log(entry) = ev {
+                assert!(
+                    !entry.message.contains("36.190000"),
+                    "log should not contain IEEE 754 float tail: {}",
+                    entry.message
+                );
+                if entry.message.contains("36.19") && entry.message.contains("[已成交]") {
+                    saw_clean = true;
+                }
+            }
+        }
+        assert!(saw_clean, "expected clean [已成交] log containing 36.19");
+    }
+
+    #[tokio::test]
+    async fn reconcile_order_does_not_duplicate_fill_log_when_already_filled() {
+        struct StaticOrderAdapter {
+            order: OrderInfo,
+        }
+
+        #[async_trait::async_trait]
+        impl ExchangeAdapter for StaticOrderAdapter {
+            fn id(&self) -> &str { "mock" }
+            fn name(&self) -> &str { "Mock" }
+            async fn connect(&self) -> VenueResult<()> { Ok(()) }
+            async fn disconnect(&self) -> VenueResult<()> { Ok(()) }
+            async fn get_open_orders(&self, _account_id: &str) -> VenueResult<Vec<crate::core::types::Order>> {
+                Ok(vec![])
+            }
+            async fn place_order(&self, _req: crate::core::types::OrderRequest) -> VenueResult<crate::core::types::Order> {
+                Err(VenueError::unsupported("place"))
+            }
+            async fn cancel_order(&self, _account_id: &str, _order_id: &str, _symbol: &str) -> VenueResult<()> {
+                Ok(())
+            }
+            async fn query_order_by_oid(&self, _account_id: &str, _oid: u64) -> VenueResult<OrderInfo> {
+                Ok(self.order.clone())
+            }
+            async fn query_order_by_cloid(&self, _account_id: &str, _cloid: &str) -> VenueResult<OrderInfo> {
+                Ok(self.order.clone())
+            }
+        }
+
+        let open_snapshot = OrderInfo {
+            order_id: "445566".to_string(),
+            client_order_id: "cloid-dedup-445566".to_string(),
+            account_id: "acc-dedup".to_string(),
+            exchange_id: "mock".to_string(),
+            status: OrderStatus::Open,
+            price: Some(10.0),
+            quantity: 2.0,
+            filled_quantity: 0.0,
+            remaining_quantity: 2.0,
+            average_fill_price: None,
+            ..mk_order()
+        };
+        let filled_remote = OrderInfo {
+            status: OrderStatus::Filled,
+            filled_quantity: 2.0,
+            remaining_quantity: 0.0,
+            average_fill_price: Some(10.0),
+            ..open_snapshot.clone()
+        };
+        let orders = OrderStore::new();
+        orders.insert(open_snapshot.clone());
+        let bus = EventBus::new(32);
+        let mut rx = bus.subscribe();
+        let adapter = StaticOrderAdapter { order: filled_remote };
+
+        // First reconcile transitions Open -> Filled and emits [REST] [已成交] once.
+        let (first, _) =
+            reconcile_order_with_unknown_oid(&adapter, &orders, None, &bus, &open_snapshot).await;
+        assert_eq!(first.status, OrderStatus::Filled);
+
+        // Second reconcile with STALE open_snapshot must NOT emit a duplicate [REST] [已成交].
+        let (second, _) =
+            reconcile_order_with_unknown_oid(&adapter, &orders, None, &bus, &open_snapshot).await;
+        assert_eq!(second.status, OrderStatus::Filled);
+
+        let mut rest_fill_logs = 0usize;
+        while let Ok(ev) = rx.try_recv() {
+            if let crate::bus::AppEvent::Log(entry) = ev {
+                if entry.message.contains("[REST]") && entry.message.contains("[已成交]") {
+                    rest_fill_logs += 1;
+                }
+            }
+        }
+        assert_eq!(rest_fill_logs, 1, "expected exactly 1 [REST] [已成交] log");
+    }
+
+    #[tokio::test]
+    async fn reconcile_unresolved_clears_unknown_oid_on_partially_filled() {
+        struct PartialOrderAdapter {
+            order: OrderInfo,
+        }
+
+        #[async_trait::async_trait]
+        impl ExchangeAdapter for PartialOrderAdapter {
+            fn id(&self) -> &str { "mock" }
+            fn name(&self) -> &str { "Mock" }
+            async fn connect(&self) -> VenueResult<()> { Ok(()) }
+            async fn disconnect(&self) -> VenueResult<()> { Ok(()) }
+            async fn get_open_orders(&self, _account_id: &str) -> VenueResult<Vec<crate::core::types::Order>> {
+                Ok(vec![])
+            }
+            async fn place_order(&self, _req: crate::core::types::OrderRequest) -> VenueResult<crate::core::types::Order> {
+                Err(VenueError::unsupported("place"))
+            }
+            async fn cancel_order(&self, _account_id: &str, _order_id: &str, _symbol: &str) -> VenueResult<()> {
+                Ok(())
+            }
+            async fn query_order_by_cloid(&self, _account_id: &str, _cloid: &str) -> VenueResult<OrderInfo> {
+                Ok(self.order.clone())
+            }
+        }
+
+        let now = crate::core::util::now_ms();
+        let cloid = "0xclear-on-partial";
+        let initial = OrderInfo {
+            order_id: String::new(),
+            client_order_id: cloid.into(),
+            status: OrderStatus::Unresolved,
+            price: Some(100.0),
+            created_at: now - 10_000,
+            updated_at: now - 10_000,
+            ..mk_order()
+        };
+        let partial = OrderInfo {
+            order_id: "998877".into(),
+            status: OrderStatus::PartiallyFilled,
+            filled_quantity: 0.5,
+            remaining_quantity: 0.5,
+            average_fill_price: Some(100.0),
+            ..initial.clone()
+        };
+        let orders = OrderStore::new();
+        orders.insert(initial);
+        for _ in 0..4 {
+            orders.unknown_oid_strike(cloid, now);
+        }
+        let bus = EventBus::new(16);
+        let adapter = PartialOrderAdapter { order: partial };
+
+        reconcile_unresolved_for_adapter(&adapter, &orders, None, &bus, "acc-1").await;
+
+        // If PartiallyFilled cleared the 4 prior strikes, a subsequent strike must start at 1 (not 5).
+        assert_eq!(orders.unknown_oid_strike(cloid, now), 1);
+    }
+
+    #[tokio::test]
+    async fn fifth_unknown_oid_strike_preserves_strikes_when_fail_declined_while_still_unresolved() {
+        struct InFlightUnknownOidAdapter {
+            orders: Arc<OrderStore>,
+        }
+
+        #[async_trait::async_trait]
+        impl ExchangeAdapter for InFlightUnknownOidAdapter {
+            fn id(&self) -> &str { "mock" }
+            fn name(&self) -> &str { "Mock" }
+            async fn connect(&self) -> VenueResult<()> { Ok(()) }
+            async fn disconnect(&self) -> VenueResult<()> { Ok(()) }
+            async fn get_open_orders(&self, _account_id: &str) -> VenueResult<Vec<crate::core::types::Order>> {
+                Ok(vec![])
+            }
+            async fn place_order(&self, _req: crate::core::types::OrderRequest) -> VenueResult<crate::core::types::Order> {
+                Err(VenueError::unsupported("place"))
+            }
+            async fn cancel_order(&self, _account_id: &str, _order_id: &str, _symbol: &str) -> VenueResult<()> {
+                Ok(())
+            }
+            async fn query_order_by_cloid(&self, _account_id: &str, cloid: &str) -> VenueResult<OrderInfo> {
+                // Keep status Unresolved while marking the order in_flight so fail_if_still_in declines.
+                std::mem::forget(self.orders.mark_in_flight(cloid.to_string()));
+                Err(VenueError::rejected(UNKNOWN_OID.to_string()))
+            }
+        }
+
+        let now = crate::core::util::now_ms();
+        let cloid = "0xpreserve-on-inflight-decline";
+        let initial = OrderInfo {
+            order_id: String::new(),
+            client_order_id: cloid.into(),
+            status: OrderStatus::Unresolved,
+            price: Some(100.0),
+            created_at: now - 10_000,
+            updated_at: now - 10_000,
+            ..mk_order()
+        };
+        let orders = Arc::new(OrderStore::new());
+        orders.insert(initial);
+        for _ in 0..4 {
+            orders.unknown_oid_strike(cloid, now);
+        }
+        let bus = EventBus::new(16);
+        let adapter = InFlightUnknownOidAdapter {
+            orders: Arc::clone(&orders),
+        };
+
+        reconcile_unresolved_for_adapter(&adapter, &orders, None, &bus, "acc-1").await;
+
+        assert_eq!(orders.get(cloid).expect("stored").status, OrderStatus::Unresolved);
+        // Strikes must NOT have been cleared while status remained Unresolved.
+        assert!(orders.unknown_oid_strike(cloid, now) >= 6);
     }
 }

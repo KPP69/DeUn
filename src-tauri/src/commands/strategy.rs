@@ -556,11 +556,17 @@ pub async fn delete_strategy(
     state: State<'_, Arc<AppState>>,
     id: String,
 ) -> Result<StrategyInstance, String> {
-    let (mut guards, canceled_counts) =
-        lock_and_cancel_children(state.inner(), std::slice::from_ref(&id)).await?;
+    let (mut guards, mut rollbacks) =
+        lock_children_armed(state.inner(), std::slice::from_ref(&id)).await?;
+    let res = crate::strategy::delete_strategy_with_canceled(&state.db, &state.streams, &id, 0)?;
+    for rb in &mut rollbacks {
+        rb.armed = false;
+    }
+    drop(rollbacks);
     let guard = guards.pop().and_then(|(_, g)| g);
-    let canceled = canceled_counts.first().map(|(_, c)| *c).unwrap_or(0);
-    let res = crate::strategy::delete_strategy_with_canceled(&state.db, &state.streams, &id, canceled)?;
+    if guard.is_some() {
+        let _ = cancel_strategy_open_orders(state.inner(), Some(&format!("strategy:{id}"))).await;
+    }
     cleanup_deleted_strategy_state(state.inner(), &id, guard);
     Ok(res)
 }
@@ -1268,19 +1274,19 @@ pub async fn set_pair_enabled(
     Ok(pair)
 }
 
-/// Deterministically lock and disable every strategy in `child_ids`, disarming
-/// all rollback guards together only after every round lock succeeds, then cancel
-/// open non-TPSL orders for each locked strategy.
-async fn lock_and_cancel_children(
-    state: &Arc<AppState>,
+/// Deterministically lock and disable every strategy in `child_ids`, keeping
+/// all `DeleteGuardRollback` guards armed so the caller can re-verify pair
+/// membership before disarming rollbacks, deleting DB rows, or canceling orders.
+async fn lock_children_armed<'a>(
+    state: &'a Arc<AppState>,
     child_ids: &[String],
-) -> Result<(Vec<(String, Option<tokio::sync::OwnedMutexGuard<()>>)>, Vec<(String, usize)>), String> {
+) -> Result<(Vec<(String, Option<tokio::sync::OwnedMutexGuard<()>>)>, Vec<DeleteGuardRollback<'a>>), String> {
     let mut ids = child_ids.to_vec();
     ids.sort();
     ids.dedup();
     let mut guards: Vec<(String, Option<tokio::sync::OwnedMutexGuard<()>>)> =
         Vec::with_capacity(ids.len());
-    let mut rollbacks: Vec<DeleteGuardRollback<'_>> = Vec::with_capacity(ids.len());
+    let mut rollbacks: Vec<DeleteGuardRollback<'a>> = Vec::with_capacity(ids.len());
     for cid in &ids {
         let (g, rb) = acquire_delete_round_guard_armed(
             &state.db,
@@ -1294,19 +1300,7 @@ async fn lock_and_cancel_children(
             rollbacks.push(rb);
         }
     }
-    for rb in &mut rollbacks {
-        rb.armed = false;
-    }
-    let mut canceled_counts: Vec<(String, usize)> = Vec::with_capacity(guards.len());
-    for (cid, g) in &guards {
-        let canceled = if g.is_some() {
-            cancel_strategy_open_orders(state, Some(&format!("strategy:{cid}"))).await
-        } else {
-            0
-        };
-        canceled_counts.push((cid.clone(), canceled));
-    }
-    Ok((guards, canceled_counts))
+    Ok((guards, rollbacks))
 }
 
 #[inline]
@@ -1343,11 +1337,13 @@ pub async fn delete_strategy_pair(
     child_ids.sort();
     child_ids.dedup();
 
-    let (guards, canceled_counts) = lock_and_cancel_children(state.inner(), &child_ids).await?;
+    let (guards, mut rollbacks) = lock_children_armed(state.inner(), &child_ids).await?;
 
     // Atomically re-verify under STRATEGY_CFG_LOCK -> PAIRS_CFG_LOCK (zero `.await`)
     // that no concurrent `save_strategy` added a new child to this pair while we were
-    // acquiring round locks and canceling orders, then delete all children and the pair.
+    // acquiring round locks, BEFORE disarming rollbacks or canceling open orders.
+    // If a concurrent child appeared (or DB deletion fails), `rollbacks` stay armed
+    // and automatically restore `enabled = true` on drop with zero orders canceled.
     let removed = {
         let _cfg_guard = crate::strategy::strategy_cfg_lock();
         let _pairs_guard = crate::strategy::pairs::pairs_cfg_lock();
@@ -1366,10 +1362,39 @@ pub async fn delete_strategy_pair(
         if has_concurrent_new_child {
             return Err("删除期间策略组内有新策略加入，请重试删除".to_string());
         }
+        let prev_strategies = current_strategies.clone();
         current_strategies.retain(|s| !locked_set.contains(s.id.as_str()));
         crate::strategy::store_strategies(&state.db, &current_strategies)?;
-        crate::strategy::pairs::delete_pair_record_unlocked(&state.db, &pair_id)?
+        let removed = match crate::strategy::pairs::delete_pair_record_unlocked(&state.db, &pair_id)
+        {
+            Ok(removed) => removed,
+            Err(e) => {
+                if let Err(restore_err) =
+                    crate::strategy::store_strategies(&state.db, &prev_strategies)
+                {
+                    tracing::error!(
+                        "[delete_strategy_pair] rollback restore_strategies failed for {pair_id}: {restore_err}"
+                    );
+                }
+                return Err(e);
+            }
+        };
+        for rb in &mut rollbacks {
+            rb.armed = false;
+        }
+        removed
     };
+    drop(rollbacks);
+
+    let mut canceled_counts: Vec<(String, usize)> = Vec::with_capacity(guards.len());
+    for (cid, g) in &guards {
+        let canceled = if g.is_some() {
+            cancel_strategy_open_orders(state.inner(), Some(&format!("strategy:{cid}"))).await
+        } else {
+            0
+        };
+        canceled_counts.push((cid.clone(), canceled));
+    }
     for (cid, _canceled) in &canceled_counts {
         state
             .streams

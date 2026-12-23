@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use crate::core::error::{classify_order_error, is_trading_bound_error, OrderErrorKind};
 use crate::core::types::{OrderInfo, OrderStatus};
-use crate::core::util::now_ms;
+use crate::core::util::{fmt_num, now_ms};
 use crate::execution::{self, ExecDeps, PlaceIntent};
 use crate::strategy::funding::{resolve_maker_role_with_caps, FundingLegInput, MakerFeeRole};
 use crate::strategy::rotation::params::MakerLegMode;
@@ -84,6 +84,49 @@ pub const TOPUP_MIN_LEFT_SEC: i64 = 300;
 /// Minimum missing fraction (`2%`) before attempting a top-up.
 pub const TOPUP_MIN_FRACTION: f64 = 0.02;
 
+/// Structured reason why a resting Maker wait exited without filling.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MakerStopReason {
+    AdverseDrift,
+    ToxicObi,
+    Timeout,
+    CanceledByFlag,
+}
+
+/// Fill metadata captured when an orphan leg is flattened via `ORPHAN_SLIPPAGE_STEPS`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RollbackFill {
+    pub qty: f64,
+    pub avg_px: f64,
+    pub closed_at: i64,
+}
+
+/// Orphan roundtrip details propagated to `exec.rs` for PnL recording via `round_tracker`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct OrphanRollbackInfo {
+    pub leg_exchange: String,
+    pub opened_long: bool,
+    pub qty: f64,
+    pub entry_px: f64,
+    pub exit_px: f64,
+    pub opened_at: i64,
+    pub closed_at: i64,
+    /// `true` for pure single-leg rollback (no matched hedged leg); `false` for partial-open excess.
+    pub allow_real_fee_lookup: bool,
+}
+
+/// Returns `true` when `desired_px` is within `0.5 * tick_size` of `resting_px`,
+/// meaning the resting Maker order should be kept in place to preserve FIFO queue priority.
+pub fn should_keep_resting_price(resting_px: f64, desired_px: f64, tick_size: f64) -> bool {
+    if !resting_px.is_finite() || !desired_px.is_finite() || !tick_size.is_finite() {
+        return false;
+    }
+    if resting_px <= 0.0 || desired_px <= 0.0 || tick_size <= 0.0 {
+        return false;
+    }
+    (desired_px - resting_px).abs() < 0.5 * tick_size
+}
+
 /// Outcome of executing a two-leg open or close batch.
 #[derive(Debug, Clone)]
 pub enum TwoLegOutcome {
@@ -95,11 +138,19 @@ pub enum TwoLegOutcome {
         avg_px_a: Option<f64>,
         /// Actual average fill price for `leg_b` when reported by the exchange.
         avg_px_b: Option<f64>,
+        /// Excess leg rollback metadata when a partial-open hedge rolled back the unmatched qty.
+        orphan_rollback: Option<OrphanRollbackInfo>,
     },
     /// Neither leg filled (or clean zero-fill timeout).
-    NoFill { reason: String },
+    NoFill {
+        reason: String,
+        stop_reason: Option<MakerStopReason>,
+    },
     /// One leg filled and was rolled back flat via `ORPHAN_SLIPPAGE_STEPS`.
-    RolledBack { reason: String },
+    RolledBack {
+        reason: String,
+        orphan_rollback: Option<OrphanRollbackInfo>,
+    },
     /// Venue returned a trading price-bound error -> pause 30 min.
     TradingBound { reason: String },
     /// Non-flat residual exposure remains -> transition to `Reconciling`.
@@ -206,7 +257,7 @@ async fn rollback_orphan_leg(
     leg: &LegExecSpec,
     qty: f64,
     origin: &str,
-) -> Result<f64, String> {
+) -> Result<RollbackFill, String> {
     let rollback_side = if leg.side == "buy" { "sell" } else { "buy" };
     let rollback_spec = LegExecSpec {
         side: rollback_side.to_string(),
@@ -229,7 +280,22 @@ async fn rollback_orphan_leg(
         ORPHAN_SLIPPAGE_STEPS,
     )
     .await
-    .map(|o| o.filled_quantity)
+    .map(|o| {
+        let exit_px = positive_avg_px(&o).unwrap_or(fresh_ref_px);
+        RollbackFill {
+            qty: o.filled_quantity,
+            avg_px: exit_px,
+            closed_at: now_ms(),
+        }
+    })
+}
+
+fn leg_tick_size(exec: &ExecDeps, leg: &LegExecSpec) -> f64 {
+    exec.catalog
+        .get_exact(&leg.exchange_id, &leg.symbol)
+        .and_then(|i| i.tick_size)
+        .filter(|t| t.is_finite() && *t > 0.0)
+        .unwrap_or_else(|| (leg.mark_px * 1e-4).max(1e-8))
 }
 
 /// Resolve a fresh live reference price for a Taker IOC hedge after a Maker wait:
@@ -261,12 +327,7 @@ pub fn passive_maker_price(
     leg: &LegExecSpec,
     extra_ticks: u32,
 ) -> f64 {
-    let tick = exec
-        .catalog
-        .get_exact(&leg.exchange_id, &leg.symbol)
-        .and_then(|i| i.tick_size)
-        .filter(|t| t.is_finite() && *t > 0.0)
-        .unwrap_or_else(|| (leg.mark_px * 1e-4).max(1e-8));
+    let tick = leg_tick_size(exec, leg);
     let key = (leg.exchange_id.clone(), leg.symbol.clone());
     let fresh_book = exec
         .bus
@@ -391,11 +452,21 @@ struct BothMakerCtx<'a> {
     cancel_flag: Option<&'a AtomicBool>,
 }
 
+struct OrphanEntryCtx {
+    leg_exchange: String,
+    opened_long: bool,
+    entry_px: f64,
+    opened_at: i64,
+}
+
 struct AsymmetricFillCtx<'a> {
     reduce_only: bool,
     excess_qty: f64,
     hedged_qty: f64,
     avg_px: f64,
+    avg_px_a: Option<f64>,
+    avg_px_b: Option<f64>,
+    orphan_ctx: Option<OrphanEntryCtx>,
     close_imbalance_reason: String,
     rollback_ok_reason: String,
     rollback_partial_reason: String,
@@ -419,11 +490,13 @@ pub async fn execute_two_leg_with_cancel(
     if cancel_flag.is_some_and(|f| f.load(Ordering::Relaxed)) {
         return TwoLegOutcome::NoFill {
             reason: "策略已停用或删除，跳过下单".into(),
+            stop_reason: Some(MakerStopReason::CanceledByFlag),
         };
     }
     if !quantity.is_finite() || quantity <= 0.0 {
         return TwoLegOutcome::NoFill {
             reason: "下单数量无效".into(),
+            stop_reason: None,
         };
     }
 
@@ -510,11 +583,25 @@ pub async fn execute_two_leg_with_cancel(
     execute_dual_ioc(exec, leg_a, leg_b, quantity, order_slippage_bps, origin).await
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum MakerWaitStop {
     Done,
+    Timeout,
     CanceledByFlag,
     AdverseDrift,
     ToxicObi,
+}
+
+impl MakerWaitStop {
+    fn to_stop_reason(self) -> Option<MakerStopReason> {
+        match self {
+            Self::Done => None,
+            Self::Timeout => Some(MakerStopReason::Timeout),
+            Self::CanceledByFlag => Some(MakerStopReason::CanceledByFlag),
+            Self::AdverseDrift => Some(MakerStopReason::AdverseDrift),
+            Self::ToxicObi => Some(MakerStopReason::ToxicObi),
+        }
+    }
 }
 
 async fn wait_resting_notifiers(
@@ -548,7 +635,7 @@ async fn monitor_resting_makers(
     maker_timeout_sec: f64,
     mut on_tick: impl FnMut() -> Option<MakerWaitStop>,
 ) -> MakerWaitStop {
-    let deadline_ms = now_ms() + (maker_timeout_sec.clamp(1.0, 600.0) * 1000.0) as i64;
+    let deadline_ms = now_ms() + (maker_timeout_sec.clamp(0.0, 600.0) * 1000.0) as i64;
     while now_ms() < deadline_ms {
         if let Some(stop) = on_tick() {
             return stop;
@@ -557,7 +644,7 @@ async fn monitor_resting_makers(
         let sleep_ms = MAKER_POLL_MS.min(remaining_ms.max(1));
         wait_resting_notifiers(notifiers, sleep_ms).await;
     }
-    MakerWaitStop::Done
+    MakerWaitStop::Timeout
 }
 
 async fn place_post_only_with_price(
@@ -639,6 +726,7 @@ fn hedged_outcome(
         avg_px: blend_fill_px(avg_px_a, avg_px_b, mark_a, mark_b),
         avg_px_a,
         avg_px_b,
+        orphan_rollback: None,
     }
 }
 
@@ -658,6 +746,7 @@ async fn execute_maker_then_taker(
     } = *ctx;
     let hedge_slippage_bps = resolve_hedge_slippage_bps(order_slippage_bps);
     let initial_taker_ref = fresh_taker_ref_price(exec, taker_leg, now_ms());
+    let maker_opened_at = now_ms();
 
     // 1. Place Post-Only Maker order, backing off 1 tick on PostOnlyCrossed (up to 3 tries).
     let mut maker_order = match place_post_only_with_price(
@@ -675,36 +764,79 @@ async fn execute_maker_then_taker(
         Err(e) => {
             return TwoLegOutcome::NoFill {
                 reason: format!("Maker 挂单失败: {e}"),
+                stop_reason: None,
             };
         }
     };
 
     // 2. Event-driven wait until filled, adverse Taker drift / toxic OBI cancel, flag, or timeout.
+    //    On timeout, keep the resting order in place (renewing the window) if price moved < 0.5 tick.
     let notifiers = [
         exec.orders.notifier_for(&maker_order.client_order_id),
         exec.bus.book_notify(&taker_leg.exchange_id, &taker_leg.symbol),
         exec.bus.book_notify(&maker_leg.exchange_id, &maker_leg.symbol),
     ];
-    let stop_reason = monitor_resting_makers(&notifiers, maker_timeout_sec, || {
+    let maker_tick = leg_tick_size(exec, maker_leg);
+    let hard_deadline_ms =
+        now_ms() + ((maker_timeout_sec * 3.0).max(120.0).clamp(1.0, 600.0) * 1000.0) as i64;
+    let stop_reason = loop {
+        let rem_hard_sec = (hard_deadline_ms.saturating_sub(now_ms()).max(0) as f64) / 1000.0;
+        if rem_hard_sec <= 0.0 {
+            break MakerWaitStop::Timeout;
+        }
+        let window_sec = maker_timeout_sec.min(rem_hard_sec);
+        let stop = monitor_resting_makers(&notifiers, window_sec, || {
+            refresh_order(exec, &mut maker_order);
+            if maker_order.status.is_terminal() || maker_order.filled_quantity >= quantity * 0.98 {
+                return Some(MakerWaitStop::Done);
+            }
+            if cancel_flag.is_some_and(|f| f.load(Ordering::Relaxed)) {
+                return Some(MakerWaitStop::CanceledByFlag);
+            }
+            if (quantity - maker_order.filled_quantity) > quantity * 0.02 {
+                let now_t = now_ms();
+                if is_adverse_drift(exec, taker_leg, initial_taker_ref, now_t) {
+                    return Some(MakerWaitStop::AdverseDrift);
+                }
+                if is_maker_obi_toxic(exec, maker_leg, now_t) {
+                    return Some(MakerWaitStop::ToxicObi);
+                }
+            }
+            None
+        })
+        .await;
+        if stop != MakerWaitStop::Timeout {
+            break stop;
+        }
         refresh_order(exec, &mut maker_order);
         if maker_order.status.is_terminal() || maker_order.filled_quantity >= quantity * 0.98 {
-            return Some(MakerWaitStop::Done);
+            break MakerWaitStop::Done;
         }
         if cancel_flag.is_some_and(|f| f.load(Ordering::Relaxed)) {
-            return Some(MakerWaitStop::CanceledByFlag);
+            break MakerWaitStop::CanceledByFlag;
         }
+        let now_t = now_ms();
         if (quantity - maker_order.filled_quantity) > quantity * 0.02 {
-            let now_t = now_ms();
             if is_adverse_drift(exec, taker_leg, initial_taker_ref, now_t) {
-                return Some(MakerWaitStop::AdverseDrift);
+                break MakerWaitStop::AdverseDrift;
             }
             if is_maker_obi_toxic(exec, maker_leg, now_t) {
-                return Some(MakerWaitStop::ToxicObi);
+                break MakerWaitStop::ToxicObi;
             }
         }
-        None
-    })
-    .await;
+        let desired_px = anchored_maker_price(exec, maker_leg, taker_leg, 0, initial_taker_ref);
+        let resting_px = maker_order.price.unwrap_or(0.0);
+        if now_t < hard_deadline_ms
+            && matches!(
+                maker_order.status,
+                OrderStatus::Open | OrderStatus::PartiallyFilled
+            )
+            && should_keep_resting_price(resting_px, desired_px, maker_tick)
+        {
+            continue;
+        }
+        break MakerWaitStop::Timeout;
+    };
     refresh_order(exec, &mut maker_order);
 
     // Cancel any resting remainder before hedging and verify terminal state.
@@ -749,9 +881,10 @@ async fn execute_maker_then_taker(
                 MakerWaitStop::CanceledByFlag => "策略已停用/删除，Maker 挂单已撤单",
                 MakerWaitStop::AdverseDrift => "对冲腿盘口反向漂移超阈值，主动撤离防逆向选择",
                 MakerWaitStop::ToxicObi => "盘口失衡度超阈值，主动撤离防逆向毒单",
-                MakerWaitStop::Done => "Maker 挂单超时未成交，已撤单",
+                MakerWaitStop::Timeout | MakerWaitStop::Done => "Maker 挂单超时未成交，已撤单",
             }
             .into(),
+            stop_reason: stop_reason.to_stop_reason(),
         };
     }
 
@@ -765,8 +898,9 @@ async fn execute_maker_then_taker(
             best_effort_cancel_non_terminal(exec, taker_leg, hedge_order).await;
             return TwoLegOutcome::Imbalanced {
                 reason: format!(
-                    "Taker 对冲单未达终态 (status={:?}, filled={:.6})，跳过盲目回滚并交由单腿修复核实",
-                    hedge_order.status, hedge_order.filled_quantity
+                    "Taker 对冲单未达终态 (status={:?}, filled={})，跳过盲目回滚并交由单腿修复核实",
+                    hedge_order.status,
+                    fmt_num(hedge_order.filled_quantity)
                 ),
             };
         }
@@ -797,18 +931,35 @@ async fn execute_maker_then_taker(
         .ok()
         .and_then(|o| o.average_fill_price)
         .unwrap_or(taker_leg.mark_px);
+    let avg_m_opt = positive_avg_px(&maker_order);
+    let avg_t_opt = hedge_res.as_ref().ok().and_then(positive_avg_px);
+    let (avg_px_a, avg_px_b) = if maker_is_a {
+        (avg_m_opt, avg_t_opt)
+    } else {
+        (avg_t_opt, avg_m_opt)
+    };
+    let orphan_ctx = Some(OrphanEntryCtx {
+        leg_exchange: maker_leg.exchange_id.clone(),
+        opened_long: maker_leg.side == "buy",
+        entry_px: avg_m_opt.unwrap_or(maker_leg.mark_px),
+        opened_at: maker_opened_at,
+    });
     resolve_asymmetric_fill(
         AsymmetricFillCtx {
             reduce_only: maker_leg.reduce_only,
             excess_qty: excess,
             hedged_qty: filled_taker,
             avg_px: (avg_m_partial + avg_t_partial) * 0.5,
+            avg_px_a,
+            avg_px_b,
+            orphan_ctx,
             close_imbalance_reason: format!(
-                "平仓双腿成交不对称 (Maker={:.6}, Taker={:.6})，交由单腿修复平掉剩余持仓",
-                filled_maker, filled_taker
+                "平仓双腿成交不对称 (Maker={}, Taker={})，交由单腿修复平掉剩余持仓",
+                fmt_num(filled_maker),
+                fmt_num(filled_taker)
             ),
-            rollback_ok_reason: format!("Taker 对冲未成交，Maker 腿已自动回滚 ({:.6})", excess),
-            rollback_partial_reason: format!("Maker 孤儿腿部分回滚未清零 ({:.6})", excess),
+            rollback_ok_reason: format!("Taker 对冲未成交，Maker 腿已自动回滚 ({})", fmt_num(excess)),
+            rollback_partial_reason: format!("Maker 孤儿腿部分回滚未清零 ({})", fmt_num(excess)),
             rollback_err_prefix: "Maker 孤儿腿回滚失败",
         },
         |qty| rollback_orphan_leg(exec, maker_leg, qty, origin),
@@ -881,6 +1032,7 @@ pub fn classify_both_maker_single_leg_error(
     }
     TwoLegOutcome::NoFill {
         reason: format!("双腿 Maker {failed_leg_label} 腿挂单失败，对端已确认零成交撤单: {err}"),
+        stop_reason: None,
     }
 }
 
@@ -930,6 +1082,7 @@ async fn execute_both_maker_then_hedge(
             }
             return TwoLegOutcome::NoFill {
                 reason: format!("双腿 Maker 挂单均失败: A={ea}; B={eb}"),
+                stop_reason: None,
             };
         }
     };
@@ -940,35 +1093,91 @@ async fn execute_both_maker_then_hedge(
         exec.bus.book_notify(&leg_a.exchange_id, &leg_a.symbol),
         exec.bus.book_notify(&leg_b.exchange_id, &leg_b.symbol),
     ];
+    let tick_a = leg_tick_size(exec, leg_a);
+    let tick_b = leg_tick_size(exec, leg_b);
+    let hard_deadline_ms =
+        now_ms() + ((maker_timeout_sec * 3.0).max(120.0).clamp(1.0, 600.0) * 1000.0) as i64;
     let mut needs_grace_sleep = false;
-    monitor_resting_makers(&notifiers, maker_timeout_sec, || {
+    let stop_reason = loop {
+        let rem_hard_sec = (hard_deadline_ms.saturating_sub(now_ms()).max(0) as f64) / 1000.0;
+        if rem_hard_sec <= 0.0 {
+            break MakerWaitStop::Timeout;
+        }
+        let window_sec = maker_timeout_sec.min(rem_hard_sec);
+        let stop = monitor_resting_makers(&notifiers, window_sec, || {
+            refresh_order(exec, &mut ord_a);
+            refresh_order(exec, &mut ord_b);
+            if ord_a.status.is_terminal() && ord_b.status.is_terminal() {
+                return Some(MakerWaitStop::Done);
+            }
+            if ord_a.filled_quantity > 0.0 || ord_b.filled_quantity > 0.0 {
+                if ord_a.filled_quantity < quantity * 0.98
+                    || ord_b.filled_quantity < quantity * 0.98
+                {
+                    needs_grace_sleep = true;
+                }
+                return Some(MakerWaitStop::Done);
+            }
+            if cancel_flag.is_some_and(|f| f.load(Ordering::Relaxed)) {
+                return Some(MakerWaitStop::CanceledByFlag);
+            }
+            let now_t = now_ms();
+            if [(leg_a, initial_ref_a), (leg_b, initial_ref_b)]
+                .iter()
+                .any(|(leg, init_ref)| is_adverse_drift(exec, leg, *init_ref, now_t))
+            {
+                return Some(MakerWaitStop::AdverseDrift);
+            }
+            if [leg_a, leg_b]
+                .iter()
+                .any(|leg| is_maker_obi_toxic(exec, leg, now_t))
+            {
+                return Some(MakerWaitStop::ToxicObi);
+            }
+            None
+        })
+        .await;
+        if stop != MakerWaitStop::Timeout {
+            break stop;
+        }
         refresh_order(exec, &mut ord_a);
         refresh_order(exec, &mut ord_b);
         if ord_a.status.is_terminal() && ord_b.status.is_terminal() {
-            return Some(MakerWaitStop::Done);
+            break MakerWaitStop::Done;
         }
         if ord_a.filled_quantity > 0.0 || ord_b.filled_quantity > 0.0 {
             if ord_a.filled_quantity < quantity * 0.98 || ord_b.filled_quantity < quantity * 0.98 {
                 needs_grace_sleep = true;
             }
-            return Some(MakerWaitStop::Done);
+            break MakerWaitStop::Done;
         }
         if cancel_flag.is_some_and(|f| f.load(Ordering::Relaxed)) {
-            return Some(MakerWaitStop::CanceledByFlag);
+            break MakerWaitStop::CanceledByFlag;
         }
         let now_t = now_ms();
         if [(leg_a, initial_ref_a), (leg_b, initial_ref_b)]
             .iter()
             .any(|(leg, init_ref)| is_adverse_drift(exec, leg, *init_ref, now_t))
-            || [leg_a, leg_b]
-                .iter()
-                .any(|leg| is_maker_obi_toxic(exec, leg, now_t))
         {
-            return Some(MakerWaitStop::AdverseDrift);
+            break MakerWaitStop::AdverseDrift;
         }
-        None
-    })
-    .await;
+        if [leg_a, leg_b]
+            .iter()
+            .any(|leg| is_maker_obi_toxic(exec, leg, now_t))
+        {
+            break MakerWaitStop::ToxicObi;
+        }
+        let desired_a = passive_maker_price(exec, leg_a, 0);
+        let desired_b = passive_maker_price(exec, leg_b, 0);
+        let keep_a = matches!(ord_a.status, OrderStatus::Open | OrderStatus::PartiallyFilled)
+            && should_keep_resting_price(ord_a.price.unwrap_or(0.0), desired_a, tick_a);
+        let keep_b = matches!(ord_b.status, OrderStatus::Open | OrderStatus::PartiallyFilled)
+            && should_keep_resting_price(ord_b.price.unwrap_or(0.0), desired_b, tick_b);
+        if now_t < hard_deadline_ms && keep_a && keep_b {
+            continue;
+        }
+        break MakerWaitStop::Timeout;
+    };
     if needs_grace_sleep {
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
@@ -1002,7 +1211,14 @@ async fn execute_both_maker_then_hedge(
     let fb = ord_b.filled_quantity;
     if fa <= 0.0 && fb <= 0.0 {
         return TwoLegOutcome::NoFill {
-            reason: "双腿 Maker 挂单未成交，已撤单".into(),
+            reason: match stop_reason {
+                MakerWaitStop::CanceledByFlag => "策略已停用/删除，双腿 Maker 挂单已撤单",
+                MakerWaitStop::AdverseDrift => "双腿盘口反向漂移超阈值，主动撤离防逆向选择",
+                MakerWaitStop::ToxicObi => "双腿盘口失衡度超阈值，主动撤离防逆向毒单",
+                MakerWaitStop::Timeout | MakerWaitStop::Done => "双腿 Maker 挂单未成交，已撤单",
+            }
+            .into(),
+            stop_reason: stop_reason.to_stop_reason(),
         };
     }
 
@@ -1035,7 +1251,7 @@ async fn execute_both_maker_then_hedge(
             return TwoLegOutcome::Imbalanced {
                 reason: format!(
                     "双腿 Maker 差额对冲返回非法成交量 ({})，交由单腿修复",
-                    h.filled_quantity
+                    fmt_num(h.filled_quantity)
                 ),
             };
         }
@@ -1060,7 +1276,11 @@ async fn execute_both_maker_then_hedge(
     }
 
     TwoLegOutcome::Imbalanced {
-        reason: format!("双腿 Maker 差额补齐未完全对冲 (fa={fa:.6}, fb={fb:.6})，交由单腿修复"),
+        reason: format!(
+            "双腿 Maker 差额补齐未完全对冲 (fa={}, fb={})，交由单腿修复",
+            fmt_num(fa),
+            fmt_num(fb)
+        ),
     }
 }
 
@@ -1072,6 +1292,7 @@ async fn execute_dual_ioc(
     order_slippage_bps: f64,
     origin: &str,
 ) -> TwoLegOutcome {
+    let ioc_opened_at = now_ms();
     let (res_a, res_b) = tokio::join!(
         place_ioc_order(exec, leg_a, quantity, order_slippage_bps, origin),
         place_ioc_order(exec, leg_b, quantity, order_slippage_bps, origin),
@@ -1110,6 +1331,7 @@ async fn execute_dual_ioc(
         }
         return TwoLegOutcome::NoFill {
             reason: "双腿均未成交".into(),
+            stop_reason: None,
         };
     }
 
@@ -1124,33 +1346,43 @@ async fn execute_dual_ioc(
         );
     }
 
-    let (excess_leg, excess_qty) = if filled_a > filled_b {
-        (leg_a, filled_a - filled_b)
+    let (excess_leg, excess_qty, excess_res) = if filled_a > filled_b {
+        (leg_a, filled_a - filled_b, res_a.as_ref().ok())
     } else {
-        (leg_b, filled_b - filled_a)
+        (leg_b, filled_b - filled_a, res_b.as_ref().ok())
     };
-    let avg_a_partial = res_a
-        .as_ref()
-        .ok()
-        .and_then(|o| o.average_fill_price)
-        .unwrap_or(leg_a.mark_px);
-    let avg_b_partial = res_b
-        .as_ref()
-        .ok()
-        .and_then(|o| o.average_fill_price)
-        .unwrap_or(leg_b.mark_px);
+    let avg_a_opt = res_a.as_ref().ok().and_then(positive_avg_px);
+    let avg_b_opt = res_b.as_ref().ok().and_then(positive_avg_px);
+    let avg_a_partial = avg_a_opt.unwrap_or(leg_a.mark_px);
+    let avg_b_partial = avg_b_opt.unwrap_or(leg_b.mark_px);
+    let orphan_ctx = Some(OrphanEntryCtx {
+        leg_exchange: excess_leg.exchange_id.clone(),
+        opened_long: excess_leg.side == "buy",
+        entry_px: excess_res
+            .and_then(positive_avg_px)
+            .unwrap_or(excess_leg.mark_px),
+        opened_at: ioc_opened_at,
+    });
     resolve_asymmetric_fill(
         AsymmetricFillCtx {
             reduce_only: excess_leg.reduce_only,
             excess_qty,
             hedged_qty: filled_a.min(filled_b),
             avg_px: (avg_a_partial + avg_b_partial) * 0.5,
+            avg_px_a: avg_a_opt,
+            avg_px_b: avg_b_opt,
+            orphan_ctx,
             close_imbalance_reason: format!(
-                "双腿平仓成交不对称 (A={:.6}, B={:.6}, 差额={:.6})，交由单腿修复平掉剩余持仓",
-                filled_a, filled_b, excess_qty
+                "双腿平仓成交不对称 (A={}, B={}, 差额={})，交由单腿修复平掉剩余持仓",
+                fmt_num(filled_a),
+                fmt_num(filled_b),
+                fmt_num(excess_qty)
             ),
-            rollback_ok_reason: format!("单腿成交已自动回滚 ({:.6})", excess_qty),
-            rollback_partial_reason: format!("孤儿腿部分回滚未清零，需进入单腿修复 ({:.6})", excess_qty),
+            rollback_ok_reason: format!("单腿成交已自动回滚 ({})", fmt_num(excess_qty)),
+            rollback_partial_reason: format!(
+                "孤儿腿部分回滚未清零，需进入单腿修复 ({})",
+                fmt_num(excess_qty)
+            ),
             rollback_err_prefix: "孤儿腿回滚失败",
         },
         |qty| rollback_orphan_leg(exec, excess_leg, qty, origin),
@@ -1171,8 +1403,9 @@ fn check_taker_overfill(filled_maker: f64, filled_taker: f64) -> Option<TwoLegOu
     } else if filled_taker > filled_maker * 1.02 {
         Some(TwoLegOutcome::Imbalanced {
             reason: format!(
-                "Taker 对冲单超额成交 (Maker={:.6}, Taker={:.6})，交由单腿修复核实",
-                filled_maker, filled_taker
+                "Taker 对冲单超额成交 (Maker={}, Taker={})，交由单腿修复核实",
+                fmt_num(filled_maker),
+                fmt_num(filled_taker)
             ),
         })
     } else {
@@ -1195,13 +1428,16 @@ async fn resolve_asymmetric_fill<F, Fut>(
 ) -> TwoLegOutcome
 where
     F: FnOnce(f64) -> Fut,
-    Fut: std::future::Future<Output = Result<f64, String>>,
+    Fut: std::future::Future<Output = Result<RollbackFill, String>>,
 {
     let AsymmetricFillCtx {
         reduce_only,
         excess_qty,
         hedged_qty,
         avg_px,
+        avg_px_a,
+        avg_px_b,
+        orphan_ctx,
         close_imbalance_reason,
         rollback_ok_reason,
         rollback_partial_reason,
@@ -1214,17 +1450,30 @@ where
     }
 
     match rollback_fn(excess_qty).await {
-        Ok(rolled_qty) if rolled_qty >= excess_qty * 0.98 => {
+        Ok(rolled) if rolled.qty >= excess_qty * 0.98 => {
+            let allow_real_fee_lookup = hedged_qty <= 0.0;
+            let orphan_rollback = orphan_ctx.map(|entry| OrphanRollbackInfo {
+                leg_exchange: entry.leg_exchange,
+                opened_long: entry.opened_long,
+                qty: rolled.qty,
+                entry_px: entry.entry_px,
+                exit_px: rolled.avg_px,
+                opened_at: entry.opened_at,
+                closed_at: rolled.closed_at,
+                allow_real_fee_lookup,
+            });
             if hedged_qty <= 0.0 {
                 TwoLegOutcome::RolledBack {
                     reason: rollback_ok_reason,
+                    orphan_rollback,
                 }
             } else {
                 TwoLegOutcome::Hedged {
                     filled_qty: hedged_qty,
                     avg_px,
-                    avg_px_a: None,
-                    avg_px_b: None,
+                    avg_px_a,
+                    avg_px_b,
+                    orphan_rollback,
                 }
             }
         }
@@ -1272,14 +1521,21 @@ mod tests {
                 excess_qty: 1.0,
                 hedged_qty: 0.0,
                 avg_px: 100.0,
+                avg_px_a: None,
+                avg_px_b: None,
+                orphan_ctx: None,
                 close_imbalance_reason: "close asymmetry".to_string(),
                 rollback_ok_reason: "rolled back".to_string(),
                 rollback_partial_reason: "partial".to_string(),
                 rollback_err_prefix: "err",
             },
-            move |_qty| async move {
+            move |qty| async move {
                 calls_ref.fetch_add(1, Ordering::SeqCst);
-                Ok(1.0)
+                Ok(RollbackFill {
+                    qty,
+                    avg_px: 99.5,
+                    closed_at: 2_000,
+                })
             },
         )
         .await;
@@ -1302,6 +1558,14 @@ mod tests {
                 excess_qty: 1.0,
                 hedged_qty: 0.0,
                 avg_px: 100.0,
+                avg_px_a: None,
+                avg_px_b: None,
+                orphan_ctx: Some(OrphanEntryCtx {
+                    leg_exchange: "hyperliquid".to_string(),
+                    opened_long: true,
+                    entry_px: 100.2,
+                    opened_at: 1_000,
+                }),
                 close_imbalance_reason: "close asymmetry".to_string(),
                 rollback_ok_reason: "rolled back".to_string(),
                 rollback_partial_reason: "partial".to_string(),
@@ -1309,13 +1573,32 @@ mod tests {
             },
             move |qty| async move {
                 calls_ref.fetch_add(1, Ordering::SeqCst);
-                Ok(qty)
+                Ok(RollbackFill {
+                    qty,
+                    avg_px: 99.8,
+                    closed_at: 2_500,
+                })
             },
         )
         .await;
 
         assert_eq!(rollback_calls.load(Ordering::SeqCst), 1);
-        assert!(matches!(outcome, TwoLegOutcome::RolledBack { .. }));
+        match outcome {
+            TwoLegOutcome::RolledBack {
+                orphan_rollback: Some(rb),
+                ..
+            } => {
+                assert_eq!(rb.leg_exchange, "hyperliquid");
+                assert!(rb.opened_long);
+                assert!((rb.qty - 1.0).abs() < 1e-9);
+                assert!((rb.entry_px - 100.2).abs() < 1e-9);
+                assert!((rb.exit_px - 99.8).abs() < 1e-9);
+                assert_eq!(rb.opened_at, 1_000);
+                assert_eq!(rb.closed_at, 2_500);
+                assert!(rb.allow_real_fee_lookup);
+            }
+            other => panic!("expected RolledBack with orphan_rollback, got {other:?}"),
+        }
     }
 
     #[tokio::test]
@@ -1326,22 +1609,89 @@ mod tests {
                 excess_qty: 0.4,
                 hedged_qty: 0.6,
                 avg_px: 100.0,
+                avg_px_a: Some(99.5),
+                avg_px_b: Some(100.5),
+                orphan_ctx: Some(OrphanEntryCtx {
+                    leg_exchange: "lighter".to_string(),
+                    opened_long: false,
+                    entry_px: 100.5,
+                    opened_at: 3_000,
+                }),
                 close_imbalance_reason: "close asymmetry".to_string(),
                 rollback_ok_reason: "rolled back".to_string(),
                 rollback_partial_reason: "partial".to_string(),
                 rollback_err_prefix: "err",
             },
-            |qty| async move { Ok(qty) },
+            |qty| async move {
+                Ok(RollbackFill {
+                    qty,
+                    avg_px: 100.9,
+                    closed_at: 4_000,
+                })
+            },
         )
         .await;
 
         match outcome {
-            TwoLegOutcome::Hedged { filled_qty, avg_px, .. } => {
+            TwoLegOutcome::Hedged {
+                filled_qty,
+                avg_px,
+                avg_px_a,
+                avg_px_b,
+                orphan_rollback: Some(rb),
+            } => {
                 assert!((filled_qty - 0.6).abs() < 1e-9);
                 assert!((avg_px - 100.0).abs() < 1e-9);
+                assert_eq!(avg_px_a, Some(99.5));
+                assert_eq!(avg_px_b, Some(100.5));
+                assert_eq!(rb.leg_exchange, "lighter");
+                assert!(!rb.opened_long);
+                assert!((rb.qty - 0.4).abs() < 1e-9);
+                assert!((rb.entry_px - 100.5).abs() < 1e-9);
+                assert!((rb.exit_px - 100.9).abs() < 1e-9);
+                assert_eq!(rb.opened_at, 3_000);
+                assert_eq!(rb.closed_at, 4_000);
+                assert!(!rb.allow_real_fee_lookup);
             }
-            other => panic!("expected Hedged, got {other:?}"),
+            other => panic!("expected Hedged with orphan_rollback, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn keep_resting_price_respects_half_tick_tolerance() {
+        assert!(should_keep_resting_price(100.0, 100.0, 0.5));
+        assert!(should_keep_resting_price(100.0, 100.24, 0.5));
+        assert!(!should_keep_resting_price(100.0, 100.25, 0.5));
+        assert!(!should_keep_resting_price(100.0, 100.5, 0.5));
+        assert!(!should_keep_resting_price(100.0, 99.5, 0.5));
+        assert!(!should_keep_resting_price(0.0, 100.0, 0.5));
+        assert!(!should_keep_resting_price(100.0, f64::NAN, 0.5));
+        assert!(!should_keep_resting_price(100.0, 100.0, 0.0));
+    }
+
+    #[test]
+    fn maker_wait_stop_distinguishes_toxic_obi_from_adverse_drift() {
+        assert_eq!(
+            MakerWaitStop::ToxicObi.to_stop_reason(),
+            Some(MakerStopReason::ToxicObi)
+        );
+        assert_eq!(
+            MakerWaitStop::AdverseDrift.to_stop_reason(),
+            Some(MakerStopReason::AdverseDrift)
+        );
+        assert_eq!(
+            MakerWaitStop::Timeout.to_stop_reason(),
+            Some(MakerStopReason::Timeout)
+        );
+        assert_eq!(
+            MakerWaitStop::CanceledByFlag.to_stop_reason(),
+            Some(MakerStopReason::CanceledByFlag)
+        );
+        assert_eq!(MakerWaitStop::Done.to_stop_reason(), None);
+        assert_ne!(
+            MakerWaitStop::ToxicObi.to_stop_reason(),
+            MakerWaitStop::AdverseDrift.to_stop_reason()
+        );
     }
 
     #[test]

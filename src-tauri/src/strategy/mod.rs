@@ -488,7 +488,8 @@ pub fn reconcile_saved_leg_symbols(
             && !p.leg_b.symbol.is_empty()
         {
             let both_empty = leg_a.symbol.is_empty() && leg_b.symbol.is_empty();
-            let both_match = leg_a.symbol == p.leg_a.symbol && leg_b.symbol == p.leg_b.symbol;
+            let both_match = leg_a.symbol.eq_ignore_ascii_case(&p.leg_a.symbol)
+                && leg_b.symbol.eq_ignore_ascii_case(&p.leg_b.symbol);
             if both_empty || both_match {
                 leg_a.symbol = p.leg_a.symbol.clone();
                 leg_b.symbol = p.leg_b.symbol.clone();

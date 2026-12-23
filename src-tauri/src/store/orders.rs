@@ -1215,17 +1215,62 @@ impl OrderStore {
         until_ms: i64,
         min_fills: usize,
     ) -> Option<f64> {
-        let hi_ord = until_ms.saturating_add(5_000);
+        self.sum_real_fill_fees_usd_for_orders(
+            expected_origin,
+            &[],
+            &[],
+            since_ms,
+            until_ms,
+            min_fills,
+        )
+    }
+
+    /// Variant of [`Self::sum_real_fill_fees_usd`] with explicit order-cloid allowlist
+    /// and origin-suffix exclusions (e.g. `":orphan"`, `":reconcile"`).
+    ///
+    /// - When `include_cloids` is non-empty, matches strictly orders whose `client_order_id`
+    ///   is in `include_cloids` (no `+5_000ms` slack on `o.created_at`); `hi = until_ms + 5_000`
+    ///   is kept only for late-arriving fill timestamps belonging to those matched orders.
+    /// - When `include_cloids` is empty, matches via `origin_matches_prefix(&o.origin, expected_origin)`,
+    ///   excludes any order whose `origin` ends with any suffix in `exclude_origin_suffixes`,
+    ///   and tightens `hi_ord = until_ms` (removing the `+5_000ms` order-creation bleed).
+    pub fn sum_real_fill_fees_usd_for_orders(
+        &self,
+        expected_origin: &str,
+        include_cloids: &[String],
+        exclude_origin_suffixes: &[&str],
+        since_ms: i64,
+        until_ms: i64,
+        min_fills: usize,
+    ) -> Option<f64> {
+        let hi_ord = until_ms;
+        let cloid_filter: Option<HashSet<&str>> = if include_cloids.is_empty() {
+            None
+        } else {
+            Some(include_cloids.iter().map(String::as_str).collect())
+        };
         let mut order_expected_qty: HashMap<String, f64> = HashMap::new();
         let mut oid_to_cloid: HashMap<(String, String), String> = HashMap::new();
         {
             let core_guard = crate::core::util::read_recover(&self.core);
             for (cloid, o) in core_guard.orders.iter() {
-                if !origin_matches_prefix(&o.origin, expected_origin) {
-                    continue;
-                }
-                if o.created_at < since_ms || o.created_at > hi_ord {
-                    continue;
+                if let Some(allowed) = &cloid_filter {
+                    if !allowed.contains(cloid.as_str()) {
+                        continue;
+                    }
+                } else {
+                    if !origin_matches_prefix(&o.origin, expected_origin) {
+                        continue;
+                    }
+                    if exclude_origin_suffixes
+                        .iter()
+                        .any(|suffix| o.origin.ends_with(suffix))
+                    {
+                        continue;
+                    }
+                    if o.created_at < since_ms || o.created_at > hi_ord {
+                        continue;
+                    }
                 }
                 if o.filled_quantity > 0.0
                     || !o.status.is_terminal()
@@ -1284,7 +1329,7 @@ impl OrderStore {
                         .trim()
                         .to_ascii_uppercase();
                     let is_usd = cur.is_empty()
-                        || matches!(cur.as_str(), "USD" | "USDC" | "USDT" | "USDG");
+                        || matches!(cur.as_str(), "USD" | "USDC" | "USDT" | "USDG" | "AUSD");
                     let fee = f.fee.filter(|v| v.is_finite())?;
                     if !is_usd {
                         return None;
@@ -1901,9 +1946,17 @@ impl OrderStore {
     /// the store has no such order (placed outside this app) it is
     /// inserted as-is. Returns the merged record.
     pub fn apply_query(&self, queried: &OrderInfo) -> OrderInfo {
-        let (result, changed) = {
+        self.apply_query_with_prev(queried).0
+    }
+
+    /// Atomic variant of [`Self::apply_query`] that captures the pre-mutation
+    /// snapshot under the same write lock so callers can compute fill/status
+    /// deltas without a TOCTOU race.
+    pub fn apply_query_with_prev(&self, queried: &OrderInfo) -> (OrderInfo, Option<OrderInfo>) {
+        let (result, prev, changed) = {
             let mut core = crate::core::util::write_recover(&self.core);
             if let Some(stored) = core.orders.get_mut(&queried.client_order_id) {
+                let prev = stored.clone();
                 // C5: terminal state is immutable — never overwrite a terminal record.
                 // Exception: backfill a previously missing average_fill_price when the
                 // authoritative query reports a valid positive finite price.
@@ -1914,9 +1967,9 @@ impl OrderStore {
                             .is_some_and(|p| p.is_finite() && p > 0.0)
                     {
                         stored.average_fill_price = queried.average_fill_price;
-                        (stored.clone(), true)
+                        (stored.clone(), Some(prev), true)
                     } else {
-                        (stored.clone(), false)
+                        (stored.clone(), Some(prev), false)
                     }
                 } else {
                     // Keep the original intent's ownership and order_id/price/qty when
@@ -1957,7 +2010,7 @@ impl OrderStore {
                     if let Some((acc, oid)) = oid_to_index {
                         core.index_oid(&acc, &oid, &queried.client_order_id);
                     }
-                    (merged, true)
+                    (merged, Some(prev), true)
                 }
             } else {
                 let mut inserted = queried.clone();
@@ -1974,13 +2027,13 @@ impl OrderStore {
                 }
                 core.orders
                     .insert(inserted.client_order_id.clone(), inserted.clone());
-                (inserted, true)
+                (inserted, None, true)
             }
         };
         if changed {
             self.after_order_change(&result);
         }
-        result
+        (result, prev)
     }
 }
 

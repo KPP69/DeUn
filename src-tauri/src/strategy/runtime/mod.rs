@@ -1818,7 +1818,14 @@ pub async fn close_strategy_positions_with_context(
                 );
                 let final_fee = exec
                     .orders
-                    .sum_real_fill_fees_usd(&origin, settled.opened_at, now, 2)
+                    .sum_real_fill_fees_usd_for_orders(
+                        &origin,
+                        &[],
+                        &[":orphan", ":reconcile"],
+                        settled.opened_at,
+                        now,
+                        2,
+                    )
                     .unwrap_or(settled.fee_usd);
                 let final_net_pnl =
                     settled.price_pnl_usd + settled.accrued_funding_usd - final_fee;
@@ -1835,12 +1842,22 @@ pub async fn close_strategy_positions_with_context(
                     .active_symbol
                     .clone()
                     .unwrap_or_else(|| leg_a.symbol.clone());
+                let entry_fee_est = (if open_a {
+                    entry_a.unwrap_or(exit_px_a) * net_a.abs() * fee_rate_a
+                } else {
+                    0.0
+                }) + (if open_b {
+                    entry_b.unwrap_or(exit_px_b) * net_b.abs() * fee_rate_b
+                } else {
+                    0.0
+                });
+                let total_fee_est = entry_fee_est + exit_fee_usd;
                 (
                     inst.created_at.min(now),
                     symbol,
                     fallback_notional,
-                    exit_fee_usd,
-                    realized_pnl - exit_fee_usd,
+                    total_fee_est,
+                    realized_pnl - total_fee_est,
                 )
             };
         let return_pct = if rec_notional > 0.0 {

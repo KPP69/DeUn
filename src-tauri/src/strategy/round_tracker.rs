@@ -58,11 +58,11 @@ pub(crate) struct SettledManualClose {
 }
 
 impl OpenRound {
-    fn rem_qty_a(&self) -> f64 {
+    pub(crate) fn rem_qty_a(&self) -> f64 {
         self.qty_a.unwrap_or(self.qty).max(0.0)
     }
 
-    fn rem_qty_b(&self) -> f64 {
+    pub(crate) fn rem_qty_b(&self) -> f64 {
         self.qty_b.unwrap_or(self.qty).max(0.0)
     }
 
@@ -250,7 +250,7 @@ pub(crate) fn record_round_open(
         .unwrap_or_else(|| crate::core::symbol::normalize_base_symbol(&inst.leg_a.symbol));
     mutate_and_persist_open_rounds(&deps.db, &deps.open_rounds, |rounds| {
         if let Some(existing) = rounds.get_mut(&inst.id) {
-            if existing.side_a == side_a && existing.symbol == symbol && existing.qty > 0.0 {
+            if existing.side_a == side_a && existing.symbol.eq_ignore_ascii_case(&symbol) && existing.qty > 0.0 {
                 let qa = existing.rem_qty_a();
                 let qb = existing.rem_qty_b();
                 let new_qa = qa + qty;
@@ -596,7 +596,7 @@ fn record_close_slice_in_open_rounds(
                 side_a: open.side_a.clone(),
                 notional_usd: slice_notional,
                 entry_fee_usd: slice_fee,
-                partial_closed: false,
+                partial_closed: open.partial_closed || !both_exhausted,
                 qty_a: Some(if matches!(closed_leg, ClosedLeg::LegB) { 0.0 } else { close_q }),
                 qty_b: Some(if matches!(closed_leg, ClosedLeg::LegA) { 0.0 } else { close_q }),
                 closed_tranche_notional_usd: if both_exhausted {
@@ -731,7 +731,14 @@ fn save_closed_round_record(input: ClosedRoundRecordInput<'_>) {
     let est_fee_usd = tranche_fee + entry_fee_share + exit_fee_usd;
     let fee_usd = if close_a && close_b && !open.partial_closed && tranche_notional == 0.0 {
         exec.orders
-            .sum_real_fill_fees_usd(&format!("strategy:{}", inst.id), open.opened_at, now, 2)
+            .sum_real_fill_fees_usd_for_orders(
+                &format!("strategy:{}", inst.id),
+                &[],
+                &[":orphan", ":reconcile"],
+                open.opened_at,
+                now,
+                2,
+            )
             .unwrap_or(est_fee_usd)
     } else {
         est_fee_usd
@@ -950,6 +957,174 @@ pub(crate) fn close_open_round_if_external_flat(
     );
 }
 
+pub(crate) struct OrphanRoundtripInput<'a> {
+    pub(crate) symbol: &'a str,
+    pub(crate) exchange_a: &'a str,
+    pub(crate) exchange_b: &'a str,
+    /// Exchange where the orphan leg was opened and flattened.
+    pub(crate) leg_exchange: &'a str,
+    /// True if the orphan leg was opened as a BUY (long) and flattened by SELL.
+    pub(crate) opened_long: bool,
+    pub(crate) qty: f64,
+    pub(crate) entry_px: f64,
+    pub(crate) exit_px: f64,
+    pub(crate) opened_at: i64,
+    pub(crate) closed_at: i64,
+    /// True when safe to look up real fill fees in OrderStore over `[opened_at, closed_at]`
+    /// without double-counting concurrent matched-leg fills.
+    pub(crate) allow_real_fee_lookup: bool,
+    pub(crate) entry_fee_rate_override: Option<f64>,
+    pub(crate) exit_fee_rate_override: Option<f64>,
+    /// `"orphan_flatten"` or `"imbalance_reconcile"`.
+    pub(crate) close_reason: &'a str,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct OrphanRoundtripMetrics {
+    pub(crate) notional_usd: f64,
+    pub(crate) gross_pnl_usd: f64,
+    pub(crate) est_fee_usd: f64,
+    pub(crate) fee_usd: f64,
+    pub(crate) net_pnl_usd: f64,
+    pub(crate) return_pct: f64,
+}
+
+pub(crate) fn compute_orphan_roundtrip_metrics(
+    opened_long: bool,
+    qty: f64,
+    entry_px: f64,
+    exit_px: f64,
+    entry_fee_rate: f64,
+    exit_fee_rate: f64,
+    real_fee_usd: Option<f64>,
+) -> Option<OrphanRoundtripMetrics> {
+    if !qty.is_finite()
+        || qty <= 1e-12
+        || !entry_px.is_finite()
+        || entry_px <= 0.0
+        || !exit_px.is_finite()
+        || exit_px <= 0.0
+    {
+        return None;
+    }
+    let notional_usd = qty * entry_px;
+    let gross_pnl_usd = if opened_long {
+        (exit_px - entry_px) * qty
+    } else {
+        (entry_px - exit_px) * qty
+    };
+    let e_rate = if entry_fee_rate.is_finite() && entry_fee_rate > 0.0 {
+        entry_fee_rate
+    } else {
+        0.0
+    };
+    let x_rate = if exit_fee_rate.is_finite() && exit_fee_rate > 0.0 {
+        exit_fee_rate
+    } else {
+        0.0
+    };
+    let est_fee_usd = qty * entry_px * e_rate + qty * exit_px * x_rate;
+    let fee_usd = real_fee_usd
+        .filter(|f| f.is_finite() && *f >= 0.0)
+        .unwrap_or(est_fee_usd);
+    let net_pnl_usd = gross_pnl_usd - fee_usd;
+    let return_pct = if notional_usd > 0.0 {
+        net_pnl_usd / notional_usd * 100.0
+    } else {
+        0.0
+    };
+    Some(OrphanRoundtripMetrics {
+        notional_usd,
+        gross_pnl_usd,
+        est_fee_usd,
+        fee_usd,
+        net_pnl_usd,
+        return_pct,
+    })
+}
+
+fn lookup_leg_taker_fee_rate(
+    db: &DataEngine,
+    inst: &StrategyInstance,
+    leg_exchange: &str,
+) -> f64 {
+    if leg_exchange.eq_ignore_ascii_case(&inst.leg_a.exchange_id) {
+        db.cached_account_fees(&inst.leg_a.account_id)
+            .map(|(_, t)| t)
+            .filter(|t| t.is_finite() && *t > 0.0)
+            .map(|t| t / 100.0)
+            .unwrap_or_else(|| inst.params.effective_fee_a() / 10_000.0)
+    } else if leg_exchange.eq_ignore_ascii_case(&inst.leg_b.exchange_id) {
+        db.cached_account_fees(&inst.leg_b.account_id)
+            .map(|(_, t)| t)
+            .filter(|t| t.is_finite() && *t > 0.0)
+            .map(|t| t / 100.0)
+            .unwrap_or_else(|| inst.params.effective_fee_b() / 10_000.0)
+    } else {
+        0.0
+    }
+}
+
+pub(crate) fn record_orphan_roundtrip(
+    deps: &RunnerDeps,
+    inst: &StrategyInstance,
+    input: &OrphanRoundtripInput<'_>,
+) {
+    let entry_fee_rate = input
+        .entry_fee_rate_override
+        .unwrap_or_else(|| lookup_leg_taker_fee_rate(&deps.db, inst, input.leg_exchange));
+    let exit_fee_rate = input
+        .exit_fee_rate_override
+        .unwrap_or_else(|| lookup_leg_taker_fee_rate(&deps.db, inst, input.leg_exchange));
+    let real_fee_usd = if input.allow_real_fee_lookup {
+        deps.exec.orders.sum_real_fill_fees_usd(
+            &format!("strategy:{}", inst.id),
+            input.opened_at,
+            input.closed_at,
+            2,
+        )
+    } else {
+        None
+    };
+    let Some(metrics) = compute_orphan_roundtrip_metrics(
+        input.opened_long,
+        input.qty,
+        input.entry_px,
+        input.exit_px,
+        entry_fee_rate,
+        exit_fee_rate,
+        real_fee_usd,
+    ) else {
+        return;
+    };
+    let rec = StrategyRecord {
+        id: uuid::Uuid::new_v4().to_string(),
+        strategy_id: inst.id.clone(),
+        strategy_kind: inst.kind.clone(),
+        symbol: input.symbol.to_string(),
+        exchange_a: input.exchange_a.to_string(),
+        exchange_b: input.exchange_b.to_string(),
+        opened_at: input.opened_at,
+        closed_at: input.closed_at,
+        notional_usd: metrics.notional_usd,
+        fee_usd: metrics.fee_usd,
+        net_pnl_usd: metrics.net_pnl_usd,
+        return_pct: metrics.return_pct,
+        close_reason: input.close_reason.to_string(),
+    };
+    if let Err(e) = deps.db.save_strategy_record(&rec) {
+        tracing::error!(
+            "[round_tracker] record_orphan_roundtrip save failed for {}: {e}",
+            inst.id
+        );
+        deps.exec.bus.log(
+            "error",
+            "策略",
+            format!("[记录落库失败] 策略 {}：{e}", inst.display_tag()),
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1003,6 +1178,123 @@ mod tests {
         for i in 0..6 {
             assert!(reloaded.contains_key(&format!("s-{i}")));
         }
+    }
+
+    #[test]
+    fn compute_orphan_roundtrip_metrics_handles_long_short_fees_and_guards() {
+        // Long orphan: qty 2.0, entry 100.0, exit 105.0, fee 0.1% each side.
+        // notional = 200.0, gross = +10.0, est_fee = 2*100*0.001 + 2*105*0.001 = 0.2 + 0.21 = 0.41
+        // net = 9.59, return_pct = 9.59 / 200 * 100 = 4.795
+        let long_m = compute_orphan_roundtrip_metrics(true, 2.0, 100.0, 105.0, 0.001, 0.001, None)
+            .expect("valid long metrics");
+        assert!((long_m.notional_usd - 200.0).abs() < 1e-9);
+        assert!((long_m.gross_pnl_usd - 10.0).abs() < 1e-9);
+        assert!((long_m.est_fee_usd - 0.41).abs() < 1e-9);
+        assert!((long_m.fee_usd - 0.41).abs() < 1e-9);
+        assert!((long_m.net_pnl_usd - 9.59).abs() < 1e-9);
+        assert!((long_m.return_pct - 4.795).abs() < 1e-9);
+
+        // Short orphan with real fee override: qty 1.0, entry 200.0, exit 210.0 -> gross = -10.0.
+        let short_m =
+            compute_orphan_roundtrip_metrics(false, 1.0, 200.0, 210.0, 0.001, 0.001, Some(0.5))
+                .expect("valid short metrics");
+        assert!((short_m.notional_usd - 200.0).abs() < 1e-9);
+        assert!((short_m.gross_pnl_usd - (-10.0)).abs() < 1e-9);
+        assert!((short_m.fee_usd - 0.5).abs() < 1e-9);
+        assert!((short_m.net_pnl_usd - (-10.5)).abs() < 1e-9);
+        assert!((short_m.return_pct - (-5.25)).abs() < 1e-9);
+
+        // Invalid guards: zero, dust, negative, NaN, Inf.
+        assert!(compute_orphan_roundtrip_metrics(true, 0.0, 100.0, 101.0, 0.001, 0.001, None).is_none());
+        assert!(compute_orphan_roundtrip_metrics(true, 1e-13, 100.0, 101.0, 0.001, 0.001, None).is_none());
+        assert!(compute_orphan_roundtrip_metrics(true, f64::NAN, 100.0, 101.0, 0.001, 0.001, None).is_none());
+        assert!(compute_orphan_roundtrip_metrics(true, 1.0, 0.0, 101.0, 0.001, 0.001, None).is_none());
+        assert!(compute_orphan_roundtrip_metrics(true, 1.0, f64::INFINITY, 101.0, 0.001, 0.001, None).is_none());
+        assert!(compute_orphan_roundtrip_metrics(true, 1.0, 100.0, -5.0, 0.001, 0.001, None).is_none());
+        assert!(compute_orphan_roundtrip_metrics(true, 1.0, 100.0, f64::NAN, 0.001, 0.001, None).is_none());
+    }
+
+    #[test]
+    fn record_orphan_roundtrip_persists_without_modifying_open_rounds() {
+        let now = crate::core::util::now_ms();
+        let env = crate::strategy::testkit::pair_env(now, crate::strategy::testkit::input());
+        let mut inst = env.instance.clone();
+        inst.params.fee_bps_a = 10.0; // 0.1%
+        inst.params.fee_bps_b = 5.0; // 0.05%
+        let deps = RunnerDeps::new(env.exec.clone(), env.db.clone(), Default::default());
+        record_round_open(&deps, &inst, "buy", 1.0, 100.0, 100.0, now - 10_000);
+        assert!(deps.open_rounds.lock().unwrap().contains_key(&inst.id));
+
+        // Record orphan_flatten on leg_a (long opened @ 100, exited @ 98).
+        record_orphan_roundtrip(
+            &deps,
+            &inst,
+            &OrphanRoundtripInput {
+                symbol: "BTC",
+                exchange_a: &inst.leg_a.exchange_id,
+                exchange_b: &inst.leg_b.exchange_id,
+                leg_exchange: &inst.leg_a.exchange_id,
+                opened_long: true,
+                qty: 0.5,
+                entry_px: 100.0,
+                exit_px: 98.0,
+                opened_at: now - 5_000,
+                closed_at: now - 4_000,
+                allow_real_fee_lookup: false,
+                entry_fee_rate_override: None,
+                exit_fee_rate_override: None,
+                close_reason: "orphan_flatten",
+            },
+        );
+        // Record imbalance_reconcile on leg_b with explicit overrides.
+        record_orphan_roundtrip(
+            &deps,
+            &inst,
+            &OrphanRoundtripInput {
+                symbol: "BTC",
+                exchange_a: &inst.leg_a.exchange_id,
+                exchange_b: &inst.leg_b.exchange_id,
+                leg_exchange: &inst.leg_b.exchange_id,
+                opened_long: false,
+                qty: 1.0,
+                entry_px: 100.0,
+                exit_px: 99.0,
+                opened_at: now - 3_000,
+                closed_at: now - 2_000,
+                allow_real_fee_lookup: false,
+                entry_fee_rate_override: Some(0.002),
+                exit_fee_rate_override: Some(0.001),
+                close_reason: "imbalance_reconcile",
+            },
+        );
+
+        // open_rounds must remain untouched.
+        let open = deps
+            .open_rounds
+            .lock()
+            .unwrap()
+            .get(&inst.id)
+            .cloned()
+            .expect("open_round must remain untouched");
+        assert!((open.qty - 1.0).abs() < 1e-9);
+
+        let recs = env.db.list_strategy_records(10).unwrap();
+        assert_eq!(recs.len(), 2);
+        let imb = recs
+            .iter()
+            .find(|r| r.close_reason == "imbalance_reconcile")
+            .expect("imbalance_reconcile record");
+        // gross = (100 - 99) * 1.0 = 1.0; fee = 100*0.002 + 99*0.001 = 0.299; net = 0.701
+        assert!((imb.fee_usd - 0.299).abs() < 1e-9, "got {}", imb.fee_usd);
+        assert!((imb.net_pnl_usd - 0.701).abs() < 1e-9, "got {}", imb.net_pnl_usd);
+
+        let orph = recs
+            .iter()
+            .find(|r| r.close_reason == "orphan_flatten")
+            .expect("orphan_flatten record");
+        // gross = (98 - 100) * 0.5 = -1.0; fee = 50*0.001 + 49*0.001 = 0.099; net = -1.099
+        assert!((orph.fee_usd - 0.099).abs() < 1e-9, "got {}", orph.fee_usd);
+        assert!((orph.net_pnl_usd - (-1.099)).abs() < 1e-9, "got {}", orph.net_pnl_usd);
     }
 }
 
@@ -1572,4 +1864,238 @@ mod prop_tests {
         // Combined net PnL: (+10 A + +5 B) - 0.405 = 14.595
         assert!((settled_b.net_pnl_usd - 14.595).abs() < 1e-9, "got total_pnl={}", settled_b.net_pnl_usd);
     }
+    fn mk_order(cloid: &str, status: crate::core::types::OrderStatus, ts: i64) -> crate::core::types::OrderInfo {
+        crate::core::types::OrderInfo {
+            order_id: String::new(),
+            client_order_id: cloid.to_string(),
+            exchange_id: "hyperliquid".to_string(),
+            account_id: "acc-a".to_string(),
+            symbol: "BTC".to_string(),
+            side: "buy".to_string(),
+            order_type: "limit".to_string(),
+            status,
+            price: Some(100.0),
+            quantity: 1.0,
+            filled_quantity: 0.0,
+            remaining_quantity: 1.0,
+            average_fill_price: None,
+            reduce_only: false,
+            trigger_px: None,
+            tpsl: None,
+            is_position_tpsl: false,
+            origin: String::new(),
+            error: None,
+            created_at: ts,
+            updated_at: ts,
+        }
+    }
+
+    #[test]
+    fn multi_tranche_closed_leg_both_conserves_fees_without_full_window_lookup() {
+
+        let mk_fill = |cloid: &str, oid: &str, tid: &str, qty: f64, fee: f64, ts: i64| {
+            crate::core::types::TradeInfo {
+                trade_id: tid.to_string(),
+                exchange_id: "hyperliquid".to_string(),
+                order_id: oid.to_string(),
+                client_order_id: cloid.to_string(),
+                account_id: "acc-1".to_string(),
+                symbol: "BTC".to_string(),
+                side: "buy".to_string(),
+                price: 100.0,
+                quantity: qty,
+                fee: Some(fee),
+                fee_currency: Some("USDC".to_string()),
+                timestamp: ts,
+            }
+        };
+
+        // 2-tranche close (0.4 + 0.6 = 1.0)
+        {
+            let env = testkit::pair_env(now_ms(), testkit::input());
+            let mut inst = env.instance.clone();
+            inst.params.fee_bps_a = 10.0; // 0.1%
+            inst.params.fee_bps_b = 10.0; // 0.1%
+            let deps = crate::strategy::runtime::RunnerDeps::new(
+                env.exec.clone(),
+                env.db.clone(),
+                Default::default(),
+            );
+            super::record_round_open(&deps, &inst, "buy", 1.0, 100.0, 100.0, 1_000);
+            // Seed full-window real fills with deliberately huge fees (99.0 each);
+            // multi-tranche ClosedLeg::Both must NEVER invoke full-window sum_real_fill_fees_usd_for_orders.
+            let mut o1 = mk_order("mt2-c1", crate::core::types::OrderStatus::Filled, 1_000);
+            o1.origin = format!("strategy:{}", inst.id);
+            o1.order_id = "mt2-o1".to_string();
+            o1.filled_quantity = 1.0;
+            let mut o2 = mk_order("mt2-c2", crate::core::types::OrderStatus::Filled, 1_500);
+            o2.origin = format!("strategy:{}", inst.id);
+            o2.order_id = "mt2-o2".to_string();
+            o2.filled_quantity = 1.0;
+            env.exec.orders.insert(o1);
+            env.exec.orders.insert(o2);
+            env.exec.orders.record_fills("mt2-c1", vec![mk_fill("mt2-c1", "mt2-o1", "mt2-t1", 1.0, 99.0, 1_010)]);
+            env.exec.orders.record_fills("mt2-c2", vec![mk_fill("mt2-c2", "mt2-o2", "mt2-t2", 1.0, 99.0, 1_510)]);
+
+            super::record_round_close(
+                &deps,
+                &inst,
+                &super::RoundCloseInput {
+                    closed_qty: Some(0.4),
+                    exit_px_a: 100.0,
+                    exit_px_b: 100.0,
+                    close_reason: "signal_close",
+                    now: 2_000,
+                    pre_live_a: None,
+                    pre_live_b: None,
+                },
+            );
+            super::record_round_close(
+                &deps,
+                &inst,
+                &super::RoundCloseInput {
+                    closed_qty: Some(0.6),
+                    exit_px_a: 100.0,
+                    exit_px_b: 100.0,
+                    close_reason: "signal_close",
+                    now: 3_000,
+                    pre_live_a: None,
+                    pre_live_b: None,
+                },
+            );
+            let recs = env.db.list_strategy_records(10).unwrap();
+            assert_eq!(recs.len(), 2);
+            let total_fee: f64 = recs.iter().map(|r| r.fee_usd).sum();
+            // entry = 0.20 (0.10 A + 0.10 B), exit = 0.20 (0.10 A + 0.10 B), total = 0.40
+            assert!((total_fee - 0.40).abs() < 1e-9, "2-tranche fee={total_fee}, expected 0.40");
+        }
+
+        // 3-tranche close (0.2 + 0.3 + 0.5 = 1.0)
+        {
+            let env = testkit::pair_env(now_ms(), testkit::input());
+            let mut inst = env.instance.clone();
+            inst.params.fee_bps_a = 10.0;
+            inst.params.fee_bps_b = 5.0;
+            let deps = crate::strategy::runtime::RunnerDeps::new(
+                env.exec.clone(),
+                env.db.clone(),
+                Default::default(),
+            );
+            super::record_round_open(&deps, &inst, "buy", 1.0, 100.0, 100.0, 1_000);
+            let mut o1 = mk_order("mt3-c1", crate::core::types::OrderStatus::Filled, 1_000);
+            o1.origin = format!("strategy:{}", inst.id);
+            o1.order_id = "mt3-o1".to_string();
+            o1.filled_quantity = 1.0;
+            let mut o2 = mk_order("mt3-c2", crate::core::types::OrderStatus::Filled, 1_500);
+            o2.origin = format!("strategy:{}", inst.id);
+            o2.order_id = "mt3-o2".to_string();
+            o2.filled_quantity = 1.0;
+            env.exec.orders.insert(o1);
+            env.exec.orders.insert(o2);
+            env.exec.orders.record_fills("mt3-c1", vec![mk_fill("mt3-c1", "mt3-o1", "mt3-t1", 1.0, 77.0, 1_010)]);
+            env.exec.orders.record_fills("mt3-c2", vec![mk_fill("mt3-c2", "mt3-o2", "mt3-t2", 1.0, 77.0, 1_510)]);
+
+            for (qty, ts) in [(0.2, 2_000), (0.3, 2_500), (0.5, 3_000)] {
+                super::record_round_close(
+                    &deps,
+                    &inst,
+                    &super::RoundCloseInput {
+                        closed_qty: Some(qty),
+                        exit_px_a: 110.0,
+                        exit_px_b: 90.0,
+                        close_reason: "signal_close",
+                        now: ts,
+                        pre_live_a: None,
+                        pre_live_b: None,
+                    },
+                );
+            }
+            let recs = env.db.list_strategy_records(10).unwrap();
+            assert_eq!(recs.len(), 3);
+            let total_fee: f64 = recs.iter().map(|r| r.fee_usd).sum();
+            let expected_entry = 1.0 * 100.0 * 0.001 + 1.0 * 100.0 * 0.0005; // 0.15
+            let expected_exit = 1.0 * 110.0 * 0.001 + 1.0 * 90.0 * 0.0005;   // 0.155
+            assert!(
+                (total_fee - (expected_entry + expected_exit)).abs() < 1e-9,
+                "3-tranche fee={total_fee}, expected {}",
+                expected_entry + expected_exit
+            );
+        }
+    }
+
+    #[test]
+    fn rapid_close_and_reopen_within_5s_does_not_bleed_fees() {
+        let env = testkit::pair_env(now_ms(), testkit::input());
+        let mut inst = env.instance.clone();
+        inst.params.fee_bps_a = 10.0;
+        inst.params.fee_bps_b = 10.0;
+        let deps = crate::strategy::runtime::RunnerDeps::new(
+            env.exec.clone(),
+            env.db.clone(),
+            Default::default(),
+        );
+        // Round 1: opened at 10_000, closed at 12_000.
+        super::record_round_open(&deps, &inst, "buy", 1.0, 100.0, 100.0, 10_000);
+        let mk_ord = |cloid: &str, oid: &str, origin: String, created_at: i64| {
+            let mut o = mk_order(
+                cloid,
+                crate::core::types::OrderStatus::Filled,
+                created_at,
+            );
+            o.origin = origin;
+            o.order_id = oid.to_string();
+            o.filled_quantity = 1.0;
+            o
+        };
+        let mk_fill = |cloid: &str, oid: &str, tid: &str, fee: f64, ts: i64| {
+            crate::core::types::TradeInfo {
+                trade_id: tid.to_string(),
+                exchange_id: "hyperliquid".to_string(),
+                order_id: oid.to_string(),
+                client_order_id: cloid.to_string(),
+                account_id: "acc-1".to_string(),
+                symbol: "BTC".to_string(),
+                side: "buy".to_string(),
+                price: 100.0,
+                quantity: 1.0,
+                fee: Some(fee),
+                fee_currency: Some("USDC".to_string()),
+                timestamp: ts,
+            }
+        };
+        let base_origin = format!("strategy:{}", inst.id);
+        env.exec.orders.insert(mk_ord("r1-open", "o-r1-open", base_origin.clone(), 10_000));
+        env.exec.orders.insert(mk_ord("r1-close", "o-r1-close", format!("{base_origin}:close"), 12_000));
+        // Excluded suffix order within round 1 window must NOT be summed.
+        env.exec.orders.insert(mk_ord("r1-orphan", "o-r1-orphan", format!("{base_origin}:orphan"), 11_000));
+        // Round 2 reopened 2s after Round 1 closed (within old +5_000ms bleed window).
+        env.exec.orders.insert(mk_ord("r2-open", "o-r2-open", base_origin.clone(), 14_000));
+
+        env.exec.orders.record_fills("r1-open", vec![mk_fill("r1-open", "o-r1-open", "t-r1-o", 0.11, 10_010)]);
+        env.exec.orders.record_fills("r1-close", vec![mk_fill("r1-close", "o-r1-close", "t-r1-c", 0.12, 12_010)]);
+        env.exec.orders.record_fills("r1-orphan", vec![mk_fill("r1-orphan", "o-r1-orphan", "t-r1-orp", 50.0, 11_010)]);
+        env.exec.orders.record_fills("r2-open", vec![mk_fill("r2-open", "o-r2-open", "t-r2-o", 25.0, 14_010)]);
+
+        super::record_round_close(
+            &deps,
+            &inst,
+            &super::RoundCloseInput {
+                closed_qty: None,
+                exit_px_a: 100.0,
+                exit_px_b: 100.0,
+                close_reason: "signal_close",
+                now: 12_000,
+                pre_live_a: None,
+                pre_live_b: None,
+            },
+        );
+        let recs = env.db.list_strategy_records(10).unwrap();
+        assert_eq!(recs.len(), 1);
+        assert!(
+            (recs[0].fee_usd - 0.23).abs() < 1e-9,
+            "expected exact round-1 real fee 0.23 (excluding :orphan and round-2 reopen), got {}",
+            recs[0].fee_usd
+        );
+    }
 }
+

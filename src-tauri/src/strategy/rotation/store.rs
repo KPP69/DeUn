@@ -157,7 +157,8 @@ pub fn save_rotation_state(
                     cooldown_until_ms = excluded.cooldown_until_ms,
                     entry_wait_since_ms = excluded.entry_wait_since_ms,
                     midline_snapshot_json = excluded.midline_snapshot_json,
-                    updated_at_ms = excluded.updated_at_ms",
+                    updated_at_ms = excluded.updated_at_ms
+                 WHERE excluded.updated_at_ms >= rotation_state.updated_at_ms",
                 params![
                     strategy_id,
                     phase,

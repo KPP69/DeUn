@@ -19,12 +19,13 @@ use crate::strategy::funding::{
 use crate::strategy::guard::{fresh_unresolved, has_inflight_order};
 use crate::strategy::pool::effective_margin_key;
 use crate::strategy::rotation::corridor::{
-    can_safely_rebase, compute_corridor_plan_with_config, cross_corridor_fraction,
+    can_safely_rebase, compute_corridor_plan_with_config, cross_corridor_fraction_with_buffer,
     is_close_corridor_breached, tighten_corridor_with_native_liq, CorridorConfig, CorridorPlan,
     LegMarginSpec, AUTO_MONITOR_CLOSE_FRACTION,
 };
 use crate::strategy::rotation::maker::{
-    execute_two_leg_with_cancel, LegExecSpec, TwoLegExecCtx, TwoLegOutcome, ORPHAN_SLIPPAGE_STEPS,
+    execute_two_leg_with_cancel, LegExecSpec, MakerStopReason, OrphanRollbackInfo, TwoLegExecCtx,
+    TwoLegOutcome, ORPHAN_SLIPPAGE_STEPS,
 };
 use crate::strategy::rotation::params::{MakerLegMode, RotationParams};
 use crate::strategy::rotation::protect::{
@@ -44,6 +45,7 @@ use crate::strategy::rotation::store::{
     record_rotation_cycle, rotation_basis_pair_key, save_rotation_state, RotationCycleInput,
 };
 use crate::strategy::rotation::timing::{BasisMidlineRing, FundingSpreadRing, TimingDecision};
+use crate::strategy::round_tracker::{record_orphan_roundtrip, OrphanRoundtripInput};
 use crate::strategy::runtime::RunnerDeps;
 use crate::strategy::{self, StrategyInstance};
 
@@ -65,6 +67,73 @@ pub(crate) struct RotationSlot {
     pub(crate) last_non_flat_pnl: Option<(f64, f64)>,
     pub(crate) last_revert_ms: Option<i64>,
     pub(crate) last_cur_row: Option<super::signal::RotationSignalRow>,
+    pub(crate) close_maker_backoff_until_ms: Option<i64>,
+    pub(crate) close_maker_adverse_count: u32,
+    pub(crate) close_maker_started_ms: Option<i64>,
+    pub(crate) protect_fail_streak: u8,
+    pub(crate) protect_fail_symbol: Option<String>,
+}
+
+/// Exponential backoff (ms) before retrying a Maker close after `AdverseDrift` or `ToxicObi`:
+/// `3_000 -> 6_000 -> 12_000 -> 24_000 -> 30_000` (cap).
+pub(crate) fn close_maker_backoff_ms(adverse_count: u32) -> i64 {
+    let exp = adverse_count.saturating_sub(1).min(4);
+    (3_000_i64.saturating_mul(1_i64 << exp)).min(30_000_i64)
+}
+
+/// Escalate a `Closing` cycle to dual-Taker IOC when total Maker wait exceeds
+/// `max(3.0 * maker_timeout_sec, 120.0)` seconds OR `adverse_count >= 4`.
+pub(crate) fn should_escalate_close_to_ioc(
+    started_ms: i64,
+    now_ms: i64,
+    maker_timeout_sec: f64,
+    adverse_count: u32,
+) -> bool {
+    if adverse_count >= 4 {
+        return true;
+    }
+    let hard_deadline_ms = ((maker_timeout_sec * 3.0).max(120.0) * 1000.0) as i64;
+    now_ms.saturating_sub(started_ms) >= hard_deadline_ms
+}
+
+pub(crate) fn reset_close_maker_state(slot: &mut RotationSlot) {
+    slot.close_maker_backoff_until_ms = None;
+    slot.close_maker_adverse_count = 0;
+    slot.close_maker_started_ms = None;
+}
+
+fn maybe_record_orphan_rollback(
+    deps: &RunnerDeps,
+    inst: &StrategyInstance,
+    symbol: &str,
+    rollback: Option<&OrphanRollbackInfo>,
+) {
+    let Some(rb) = rollback else {
+        return;
+    };
+    if !rb.qty.is_finite() || rb.qty <= 1e-12 {
+        return;
+    }
+    record_orphan_roundtrip(
+        deps,
+        inst,
+        &OrphanRoundtripInput {
+            symbol,
+            exchange_a: &inst.leg_a.exchange_id,
+            exchange_b: &inst.leg_b.exchange_id,
+            leg_exchange: &rb.leg_exchange,
+            opened_long: rb.opened_long,
+            qty: rb.qty,
+            entry_px: rb.entry_px,
+            exit_px: rb.exit_px,
+            opened_at: rb.opened_at,
+            closed_at: rb.closed_at,
+            allow_real_fee_lookup: rb.allow_real_fee_lookup,
+            entry_fee_rate_override: None,
+            exit_fee_rate_override: None,
+            close_reason: "orphan_flatten",
+        },
+    );
 }
 
 #[derive(Default)]
@@ -1202,17 +1271,36 @@ pub async fn tick_rotation_strategy(
                     let mut opened_entry_fee_usd: Option<f64> = None;
                     let ev = match outcome {
                         TwoLegOutcome::Hedged {
-                            filled_qty, avg_px, ..
+                            filled_qty,
+                            avg_px,
+                            ref orphan_rollback,
+                            ..
                         } => {
                             lease_guard.commit();
+                            maybe_record_orphan_rollback(
+                                deps,
+                                inst,
+                                &symbol,
+                                orphan_rollback.as_ref(),
+                            );
                             let fill_end_ms = now_ms();
                             let fallback_entry_fee =
                                 (filled_qty * avg_px) * (0.5 * best.round_trip_fee_bps / 10_000.0);
-                            let real_or_est = deps
-                                .exec
-                                .orders
-                                .sum_real_fill_fees_usd(&origin, open_started_ms, fill_end_ms, 2)
-                                .unwrap_or(fallback_entry_fee);
+                            let real_or_est = if orphan_rollback.is_some() {
+                                fallback_entry_fee
+                            } else {
+                                deps.exec
+                                    .orders
+                                    .sum_real_fill_fees_usd_for_orders(
+                                        &origin,
+                                        &[],
+                                        &[":orphan", ":reconcile"],
+                                        open_started_ms,
+                                        fill_end_ms,
+                                        2,
+                                    )
+                                    .unwrap_or(fallback_entry_fee)
+                            };
                             if real_or_est.is_finite() {
                                 opened_entry_fee_usd = Some(real_or_est);
                             }
@@ -1222,7 +1310,23 @@ pub async fn tick_rotation_strategy(
                                 filled_qty,
                             }
                         }
-                        TwoLegOutcome::NoFill { reason } | TwoLegOutcome::RolledBack { reason } => {
+                        TwoLegOutcome::NoFill { reason, .. } => {
+                            clear_active_symbol_and_invalidate(deps, &inst.id);
+                            RotationEvent::OpenAborted {
+                                now_ms: now_ms(),
+                                reason: format!("{symbol}: {reason}"),
+                            }
+                        }
+                        TwoLegOutcome::RolledBack {
+                            reason,
+                            ref orphan_rollback,
+                        } => {
+                            maybe_record_orphan_rollback(
+                                deps,
+                                inst,
+                                &symbol,
+                                orphan_rollback.as_ref(),
+                            );
                             clear_active_symbol_and_invalidate(deps, &inst.id);
                             RotationEvent::OpenAborted {
                                 now_ms: now_ms(),
@@ -1740,6 +1844,7 @@ pub async fn tick_rotation_strategy(
                         match decide_pre_close_legs(auth_legs, step_a, step_b) {
                             PreCloseLegsDecision::ProceedTwoLegClose => {}
                             PreCloseLegsDecision::CompleteClose => {
+                                cache.with_slot_mut(&inst.id, reset_close_maker_state);
                                 let prev_direction = state.direction;
                                 let prev_opened_at = state.opened_at_ms;
                                 let now = now_ms();
@@ -1782,6 +1887,7 @@ pub async fn tick_rotation_strategy(
                                 return;
                             }
                             PreCloseLegsDecision::ImbalanceDetected => {
+                                cache.with_slot_mut(&inst.id, reset_close_maker_state);
                                 let now = now_ms();
                                 let imb_reason = format!(
                                     "平仓等待期检测到双腿不对称/单腿残留持仓 (A={:.6}, B={:.6})，进入单腿修复",
@@ -2090,6 +2196,7 @@ pub async fn tick_rotation_strategy(
                             );
                             cache.with_slot_mut(&inst.id, |slot| {
                                 slot.last_revert_ms = Some(ts);
+                                reset_close_maker_state(slot);
                             });
                             let (s_rev, rev_cmds) = step(
                                 &state,
@@ -2960,7 +3067,8 @@ fn build_corridor_with_locked_leverage_and_buffer(
         return None;
     }
     if let Some(locked_lev) = locked_safe_leverage.filter(|l| l.is_finite() && *l >= 1.0) {
-        let corridor_fraction = cross_corridor_fraction(locked_lev, spec_a, spec_b);
+        let corridor_fraction =
+            cross_corridor_fraction_with_buffer(locked_lev, spec_a, spec_b, buffer_fraction);
         let corridor_pct = corridor_fraction * 100.0;
         let close_trigger_fraction = (corridor_fraction * AUTO_MONITOR_CLOSE_FRACTION)
             .max(0.001)
@@ -3028,6 +3136,7 @@ async fn run_close(
         match decide_pre_close_legs(legs, step_a, step_b) {
             PreCloseLegsDecision::ProceedTwoLegClose => {}
             PreCloseLegsDecision::CompleteClose => {
+                cache.with_slot_mut(&inst.id, reset_close_maker_state);
                 cancel_both_legs_open_orders(deps, inst, sym_a, sym_b, true).await;
                 let prev_direction = state.direction;
                 let prev_opened_at = state.opened_at_ms;
@@ -3071,6 +3180,7 @@ async fn run_close(
                 return;
             }
             PreCloseLegsDecision::ImbalanceDetected => {
+                cache.with_slot_mut(&inst.id, reset_close_maker_state);
                 cancel_both_legs_open_orders(deps, inst, sym_a, sym_b, false).await;
                 let now = now_ms();
                 step_and_persist(
@@ -3094,11 +3204,62 @@ async fn run_close(
         }
     }
 
+    let side_a = if legs.qty_a > 0.0 { "sell" } else { "buy" };
+    let side_b = if legs.qty_b > 0.0 { "sell" } else { "buy" };
+    let close_caps = venue_post_only_caps(&inst.leg_a.exchange_id, &inst.leg_b.exchange_id);
+    let close_maker_timeout_sec = {
+        let leg_a_in = FundingLegInput {
+            rate_raw: None,
+            next_rate_raw: None,
+            interval_hours: None,
+            taker_fee: fees_a.0,
+            maker_fee: fees_a.1,
+        };
+        let leg_b_in = FundingLegInput {
+            rate_raw: None,
+            next_rate_raw: None,
+            interval_hours: None,
+            taker_fee: fees_b.0,
+            maker_fee: fees_b.1,
+        };
+        let resolved_role = resolve_maker_role_with_caps(
+            params.maker_leg_mode.into(),
+            &leg_a_in,
+            &leg_b_in,
+            close_caps.0,
+            close_caps.1,
+        );
+        crate::strategy::funding::compute_maker_timeout_sec(resolved_role, fees_a, fees_b)
+    };
+    let now_close = now_ms();
+    let (escalate_ioc, backoff_until_ms) = if urgent {
+        (true, None)
+    } else {
+        cache.with_slot_mut(&inst.id, |slot| {
+            let started = *slot.close_maker_started_ms.get_or_insert(now_close);
+            let escalate = should_escalate_close_to_ioc(
+                started,
+                now_close,
+                close_maker_timeout_sec,
+                slot.close_maker_adverse_count,
+            );
+            (escalate, slot.close_maker_backoff_until_ms)
+        })
+    };
+    let urgent = urgent || escalate_ioc;
+    if !urgent {
+        if let Some(until) = backoff_until_ms {
+            if now_close < until {
+                return;
+            }
+        }
+    }
+
+    let origin = format!("strategy:{}:close", inst.id);
+
     // Both legs confirmed hedged; cancel resting non-protect orders before submitting close.
     cancel_both_legs_open_orders(deps, inst, sym_a, sym_b, false).await;
 
-    let side_a = if legs.qty_a > 0.0 { "sell" } else { "buy" };
-    let side_b = if legs.qty_b > 0.0 { "sell" } else { "buy" };
     let (mark_px_a, mark_px_b) = resolve_leg_mark_prices(deps, inst, sym_a, sym_b, legs.mark_px);
     let leg_a = LegExecSpec {
         account_id: inst.leg_a.account_id.clone(),
@@ -3132,8 +3293,6 @@ async fn run_close(
         params.maker_leg_mode
     };
     let (entry_px_a, entry_px_b) = observe_leg_entry_prices(deps, inst, sym_a, sym_b);
-    let origin = format!("strategy:{}:close", inst.id);
-    let strat_origin_prefix = format!("strategy:{}", inst.id);
     let cancel_flag = deps.get_or_create_cancel_flag(&inst.id);
     let outcome = execute_two_leg_with_cancel(
         &deps.exec,
@@ -3145,29 +3304,7 @@ async fn run_close(
             maker_timeout_sec: if urgent {
                 0.0
             } else {
-                let close_caps = venue_post_only_caps(&inst.leg_a.exchange_id, &inst.leg_b.exchange_id);
-                let leg_a_in = FundingLegInput {
-                    rate_raw: None,
-                    next_rate_raw: None,
-                    interval_hours: None,
-                    taker_fee: fees_a.0,
-                    maker_fee: fees_a.1,
-                };
-                let leg_b_in = FundingLegInput {
-                    rate_raw: None,
-                    next_rate_raw: None,
-                    interval_hours: None,
-                    taker_fee: fees_b.0,
-                    maker_fee: fees_b.1,
-                };
-                let resolved_role = resolve_maker_role_with_caps(
-                    mode.into(),
-                    &leg_a_in,
-                    &leg_b_in,
-                    close_caps.0,
-                    close_caps.1,
-                );
-                crate::strategy::funding::compute_maker_timeout_sec(resolved_role, fees_a, fees_b)
+                close_maker_timeout_sec
             },
             order_slippage_bps: slip,
             origin: &origin,
@@ -3181,8 +3318,11 @@ async fn run_close(
             filled_qty,
             avg_px_a,
             avg_px_b,
+            ref orphan_rollback,
             ..
         } => {
+            maybe_record_orphan_rollback(deps, inst, base_sym, orphan_rollback.as_ref());
+            cache.with_slot_mut(&inst.id, reset_close_maker_state);
             let (mut post_legs, both_live_healthy) =
                 observe_legs_with_health(deps, inst, sym_a, sym_b, 0.0, None, 0.0);
             let mut post_flat = legs_both_flat(post_legs, step_a, step_b);
@@ -3251,8 +3391,10 @@ async fn run_close(
                     let est_total_fee = state.closed_tranche_fee_usd + est_fee;
                     let total_fee = prev_opened_at
                         .and_then(|opened| {
-                            deps.exec.orders.sum_real_fill_fees_usd(
-                                &strat_origin_prefix,
+                            deps.exec.orders.sum_real_fill_fees_usd_for_orders(
+                                &format!("strategy:{}", inst.id),
+                                &[],
+                                &[":orphan", ":reconcile"],
                                 opened,
                                 now,
                                 2,
@@ -3376,6 +3518,7 @@ async fn run_close(
             }
         }
         TwoLegOutcome::TradingBound { reason } => {
+            cache.with_slot_mut(&inst.id, reset_close_maker_state);
             sync_protect_orders(deps, cache, inst, state, params).await;
             let (s_next, _) = step(
                 state,
@@ -3388,6 +3531,7 @@ async fn run_close(
             *state = s_next;
         }
         TwoLegOutcome::Imbalanced { reason } => {
+            cache.with_slot_mut(&inst.id, reset_close_maker_state);
             let (s_next, _) = step(
                 state,
                 RotationEvent::ImbalanceDetected {
@@ -3398,7 +3542,26 @@ async fn run_close(
             );
             *state = s_next;
         }
-        TwoLegOutcome::NoFill { .. } | TwoLegOutcome::RolledBack { .. } => {
+        TwoLegOutcome::NoFill { stop_reason, .. } => {
+            if matches!(
+                stop_reason,
+                Some(MakerStopReason::AdverseDrift | MakerStopReason::ToxicObi)
+            ) {
+                let now_b = now_ms();
+                cache.with_slot_mut(&inst.id, |slot| {
+                    slot.close_maker_adverse_count =
+                        slot.close_maker_adverse_count.saturating_add(1);
+                    let delay_ms = close_maker_backoff_ms(slot.close_maker_adverse_count);
+                    slot.close_maker_backoff_until_ms = Some(now_b + delay_ms);
+                });
+            }
+            sync_protect_orders(deps, cache, inst, state, params).await;
+        }
+        TwoLegOutcome::RolledBack {
+            ref orphan_rollback,
+            ..
+        } => {
+            maybe_record_orphan_rollback(deps, inst, base_sym, orphan_rollback.as_ref());
             sync_protect_orders(deps, cache, inst, state, params).await;
         }
     }
@@ -3771,6 +3934,78 @@ fn is_confirmed_live_protect_order(status: crate::core::types::OrderStatus) -> b
     )
 }
 
+const PROTECT_FAIL_ESCALATE_THRESHOLD: u8 = 3;
+
+fn is_deterministic_protect_rejection(err: &str) -> bool {
+    matches!(
+        crate::core::error::classify_order_error(err),
+        crate::core::error::OrderErrorKind::InsufficientMargin
+            | crate::core::error::OrderErrorKind::MinNotional
+            | crate::core::error::OrderErrorKind::SymbolRestricted
+            | crate::core::error::OrderErrorKind::PostOnlyCrossed
+    )
+}
+
+fn has_live_tpsl_pair_on_exchange(orders: &[crate::core::types::Order], sym: &str) -> bool {
+    let mut has_sl = false;
+    let mut has_tp = false;
+    let mut unlabeled_triggers = 0usize;
+    for o in orders {
+        if !o.symbol.eq_ignore_ascii_case(sym)
+            || o.status.is_terminal()
+            || o.status == crate::core::types::OrderStatus::Unresolved
+        {
+            continue;
+        }
+        match o.tpsl.as_deref() {
+            Some("sl") => has_sl = true,
+            Some("tp") => has_tp = true,
+            None if o.trigger_px.is_some() => unlabeled_triggers += 1,
+            _ => {}
+        }
+    }
+    (has_sl && has_tp) || (usize::from(has_sl) + usize::from(has_tp) + unlabeled_triggers >= 2)
+}
+
+fn reset_protect_fail_streak(cache: &RotationRuntimeCache, strategy_id: &str) {
+    cache.with_slot_mut(strategy_id, |slot| {
+        slot.protect_fail_streak = 0;
+        slot.protect_fail_symbol = None;
+    });
+}
+
+async fn record_protect_failure_and_maybe_escalate(
+    deps: &RunnerDeps,
+    cache: &RotationRuntimeCache,
+    inst: &StrategyInstance,
+    state: &mut RotationState,
+    msg: &str,
+) {
+    let now = now_ms();
+    let streak = cache.with_slot_mut(&inst.id, |slot| {
+        slot.protect_fail_streak = slot.protect_fail_streak.saturating_add(1);
+        slot.protect_fail_streak
+    });
+    state.last_reason = Some(msg.to_string());
+    if streak >= PROTECT_FAIL_ESCALATE_THRESHOLD && state.phase != RotationPhase::Closing {
+        let esc_msg = format!(
+            "[保护单熔断] 策略 {} 连续 {streak} 次挂单保护失败，强制进入紧急平仓: {msg}",
+            inst.display_tag()
+        );
+        tracing::error!("[rotation] {esc_msg}");
+        deps.exec.bus.log("error", "策略", esc_msg.clone());
+        state.phase = RotationPhase::Closing;
+        state.close_urgent = true;
+        state.close_reason = Some("protect_failed".to_string());
+        state.last_reason = Some(esc_msg);
+    }
+    persist_and_cache(deps, cache, inst, state, now).await;
+    update_stats_note(deps, &inst.id, msg, now);
+    let mut stats = lock_recover(&deps.stats);
+    let entry = stats.entry(inst.id.clone()).or_default();
+    entry.last_error = Some(msg.to_string());
+}
+
 async fn sync_protect_orders(
     deps: &RunnerDeps,
     cache: &RotationRuntimeCache,
@@ -3782,8 +4017,15 @@ async fn sync_protect_orders(
         return;
     }
     let Some(base_sym) = state.active_symbol.as_deref() else {
+        reset_protect_fail_streak(cache, &inst.id);
         return;
     };
+    cache.with_slot_mut(&inst.id, |slot| {
+        if slot.protect_fail_symbol.as_deref() != Some(base_sym) {
+            slot.protect_fail_streak = 0;
+            slot.protect_fail_symbol = Some(base_sym.to_string());
+        }
+    });
     let mut resolved_state = state.clone();
     let (sym_a, sym_b) = match resolve_and_backfill_leg_symbols(
         &deps.exec.catalog,
@@ -3809,6 +4051,10 @@ async fn sync_protect_orders(
         .unwrap_or(0.0);
     let abs_a = legs.qty_a.abs();
     let abs_b = legs.qty_b.abs();
+    if abs_a <= 0.0 && abs_b <= 0.0 {
+        reset_protect_fail_streak(cache, &inst.id);
+        return;
+    }
     let over_expected =
         expected_qty > 0.0 && (abs_a > 1.05 * expected_qty || abs_b > 1.05 * expected_qty);
     let cross_leg_imbalanced =
@@ -3828,6 +4074,8 @@ async fn sync_protect_orders(
         return;
     }
     let (mark_a, mark_b) = resolve_leg_mark_prices(deps, inst, &sym_a, &sym_b, legs.mark_px);
+    let mut any_leg_failed = false;
+    let mut tick_escalate_msg: Option<String> = None;
 
     for (leg_ref, sym, qty, leg_mark_px) in [
         (&inst.leg_a, sym_a.as_str(), legs.qty_a, mark_a),
@@ -3944,6 +4192,13 @@ async fn sync_protect_orders(
                     }
                 }
                 if !all_cancels_settled {
+                    any_leg_failed = true;
+                    if tick_escalate_msg.is_none() {
+                        tick_escalate_msg = Some(format!(
+                            "{} 撤销旧保护单未完成，无法重建保护单",
+                            leg_ref.exchange_id
+                        ));
+                    }
                     continue;
                 }
                 let sl_intent = PlaceIntent {
@@ -3978,28 +4233,67 @@ async fn sync_protect_orders(
                     client_order_id: None,
                     trigger_slippage_bps: Some(PROTECT_TRIGGER_SLIPPAGE_BPS as i64),
                 };
-                if let Err(err) =
-                    execution::place_position_tpsl_pair(&deps.exec, sl_intent, tp_intent).await
+                if let Err(err) = execution::place_position_tpsl_pair(
+                    &deps.exec,
+                    sl_intent.clone(),
+                    tp_intent.clone(),
+                )
+                .await
                 {
-                    let msg = format!(
-                        "[保护单缺失] 策略 {} 撤销旧保护单后下达原子止盈止损失败 ({}/{}): {err}，当前持仓暂未受保护",
-                        inst.display_tag(),
-                        leg_ref.exchange_id,
-                        sym
-                    );
-                    tracing::error!(
-                        "[rotation] sync_protect_orders atomic tpsl pair failed (UNPROTECTED) for {} ({}/{}): {err}",
-                        inst.id,
-                        leg_ref.exchange_id,
-                        sym
-                    );
-                    deps.exec.bus.log("error", "策略", msg.clone());
-                    state.last_reason = Some(msg.clone());
-                    persist_and_cache(deps, cache, inst, state, now_ms()).await;
-                    update_stats_note(deps, &inst.id, &msg, now_ms());
-                    let mut stats = lock_recover(&deps.stats);
-                    let entry = stats.entry(inst.id.clone()).or_default();
-                    entry.last_error = Some(msg);
+                    let mut final_err = err;
+                    let mut recovered = false;
+                    if !is_deterministic_protect_rejection(&final_err) {
+                        if let Some(adapter) = deps.exec.sync.adapter(&leg_ref.account_id) {
+                            if let Ok(open_orders) =
+                                adapter.get_open_orders(&leg_ref.account_id).await
+                            {
+                                if has_live_tpsl_pair_on_exchange(&open_orders, sym) {
+                                    tracing::info!(
+                                        "[rotation] sync_protect_orders REST check confirmed live TP/SL for {} ({}/{}); skipping retry",
+                                        inst.id,
+                                        leg_ref.exchange_id,
+                                        sym
+                                    );
+                                    recovered = true;
+                                }
+                            }
+                        }
+                        if !recovered {
+                            match execution::place_position_tpsl_pair(
+                                &deps.exec,
+                                sl_intent,
+                                tp_intent,
+                            )
+                            .await
+                            {
+                                Ok(_) => {
+                                    recovered = true;
+                                }
+                                Err(retry_err) => {
+                                    final_err = retry_err;
+                                }
+                            }
+                        }
+                    }
+                    if !recovered {
+                        any_leg_failed = true;
+                        let msg = format!(
+                            "[保护单缺失] 策略 {} 撤销旧保护单后下达原子止盈止损失败 ({}/{}): {final_err}，当前持仓暂未受保护",
+                            inst.display_tag(),
+                            leg_ref.exchange_id,
+                            sym
+                        );
+                        tracing::error!(
+                            "[rotation] sync_protect_orders atomic tpsl pair failed (UNPROTECTED) for {} ({}/{}): {final_err}",
+                            inst.id,
+                            leg_ref.exchange_id,
+                            sym
+                        );
+                        deps.exec.bus.log("error", "策略", msg.clone());
+                        if tick_escalate_msg.is_none() {
+                            tick_escalate_msg = Some(msg);
+                        }
+                    }
                 }
             }
             ProtectAction::SyncIndividual {
@@ -4011,6 +4305,8 @@ async fn sync_protect_orders(
             } => {
                 // Place replacement triggers BEFORE canceling stale triggers so the position
                 // is never left naked if replacement placement fails.
+                let had_existing = !existing.is_empty();
+                let mut placement_err: Option<String> = None;
                 let mut sl_ok = place_sl.is_none();
                 let mut tp_ok = place_tp.is_none();
                 for (tpsl, maybe_px) in [("sl", place_sl), ("tp", place_tp)] {
@@ -4044,6 +4340,12 @@ async fn sync_protect_orders(
                                         tp_ok = true;
                                     }
                                 } else {
+                                    if placement_err.is_none() {
+                                        placement_err = Some(format!(
+                                            "{tpsl} 未确认存活 (status={:?})",
+                                            info.status
+                                        ));
+                                    }
                                     tracing::warn!(
                                         "[rotation] sync_protect_orders place {tpsl} not confirmed live for {} ({}/{}): status={:?}",
                                         inst.id,
@@ -4065,6 +4367,9 @@ async fn sync_protect_orders(
                                 }
                             }
                             Err(err) => {
+                                if placement_err.is_none() {
+                                    placement_err = Some(format!("{tpsl}: {err}"));
+                                }
                                 tracing::warn!(
                                     "[rotation] sync_protect_orders place {tpsl} failed for {} ({}/{}): {err}",
                                     inst.id,
@@ -4082,6 +4387,21 @@ async fn sync_protect_orders(
                                     ),
                                 );
                             }
+                        }
+                    }
+                }
+                if !(sl_ok && tp_ok) {
+                    any_leg_failed = true;
+                    if !had_existing {
+                        let detail = placement_err.unwrap_or_else(|| "未知错误".to_string());
+                        let msg = format!(
+                            "[保护单缺失] 策略 {} 初始挂单保护失败 ({}/{}): {detail}，当前持仓暂未受保护",
+                            inst.display_tag(),
+                            leg_ref.exchange_id,
+                            sym
+                        );
+                        if tick_escalate_msg.is_none() {
+                            tick_escalate_msg = Some(msg);
                         }
                     }
                 }
@@ -4126,6 +4446,11 @@ async fn sync_protect_orders(
                 }
             }
         }
+    }
+    if let Some(msg) = tick_escalate_msg {
+        record_protect_failure_and_maybe_escalate(deps, cache, inst, state, &msg).await;
+    } else if !any_leg_failed {
+        reset_protect_fail_streak(cache, &inst.id);
     }
 }
 
@@ -6165,7 +6490,7 @@ mod tests {
         // Lock a lower leverage (3x) than what compute_corridor_plan would derive for 10% min corridor.
         let locked = build_corridor_with_locked_leverage(100.0, Some(3.0), spec_a, spec_b, &params)
             .expect("locked corridor plan");
-        let expected_frac = cross_corridor_fraction(3.0, spec_a, spec_b);
+        let expected_frac = cross_corridor_fraction_with_buffer(3.0, spec_a, spec_b, crate::strategy::rotation::corridor::OPEN_FEE_SLIPPAGE_BUFFER);
         assert_eq!(locked.safe_leverage, 3.0);
         assert!((locked.corridor_fraction - expected_frac).abs() < 1e-12);
         assert!((locked.upper_liq_px - 100.0 * (1.0 + expected_frac)).abs() < 1e-9);
@@ -7784,5 +8109,85 @@ mod tests {
         let bounded = opposite_direction_net_apr_pct(&row);
         let expected_floor = -43.8 - 12.0 * 87.60;
         assert!((bounded - expected_floor).abs() < 1e-6);
+    }
+
+    #[test]
+    fn close_maker_backoff_progresses_exponentially_and_caps_at_30s() {
+        assert_eq!(close_maker_backoff_ms(0), 3_000);
+        assert_eq!(close_maker_backoff_ms(1), 3_000);
+        assert_eq!(close_maker_backoff_ms(2), 6_000);
+        assert_eq!(close_maker_backoff_ms(3), 12_000);
+        assert_eq!(close_maker_backoff_ms(4), 24_000);
+        assert_eq!(close_maker_backoff_ms(5), 30_000);
+        assert_eq!(close_maker_backoff_ms(100), 30_000);
+    }
+
+    #[test]
+    fn close_maker_ioc_escalation_honors_hard_deadline_and_adverse_count() {
+        // Short maker_timeout_sec (20s) -> floor hard deadline of 120s (max(60, 120)).
+        assert!(!should_escalate_close_to_ioc(1_000, 120_999, 20.0, 0));
+        assert!(should_escalate_close_to_ioc(1_000, 121_000, 20.0, 0));
+        // Long maker_timeout_sec (60s) -> 3.0 * 60s = 180s hard deadline.
+        assert!(!should_escalate_close_to_ioc(1_000, 180_999, 60.0, 2));
+        assert!(should_escalate_close_to_ioc(1_000, 181_000, 60.0, 2));
+        // Adverse count >= 4 escalates immediately regardless of elapsed time.
+        assert!(!should_escalate_close_to_ioc(1_000, 1_500, 60.0, 3));
+        assert!(should_escalate_close_to_ioc(1_000, 1_500, 60.0, 4));
+
+        // Reset clears all close-maker fields.
+        let mut slot = RotationSlot {
+            close_maker_backoff_until_ms: Some(99_999),
+            close_maker_adverse_count: 3,
+            close_maker_started_ms: Some(1_000),
+            ..RotationSlot::default()
+        };
+        reset_close_maker_state(&mut slot);
+        assert_eq!(slot.close_maker_backoff_until_ms, None);
+        assert_eq!(slot.close_maker_adverse_count, 0);
+        assert_eq!(slot.close_maker_started_ms, None);
+    }
+
+    #[test]
+    fn locked_leverage_corridor_honors_custom_buffer_fraction() {
+        let spec_a = LegMarginSpec {
+            max_leverage: 20.0,
+            maintenance_margin_fraction: Some(0.025),
+            is_long: true,
+        };
+        let spec_b = LegMarginSpec {
+            max_leverage: 20.0,
+            maintenance_margin_fraction: Some(0.025),
+            is_long: false,
+        };
+        let params = RotationParams::default();
+        let default_buf = crate::strategy::rotation::corridor::OPEN_FEE_SLIPPAGE_BUFFER;
+        let custom_buf = 0.005;
+
+        let plan_default = build_corridor_with_locked_leverage_and_buffer(
+            100.0,
+            Some(3.0),
+            spec_a,
+            spec_b,
+            &params,
+            default_buf,
+        )
+        .expect("default plan");
+        let plan_custom = build_corridor_with_locked_leverage_and_buffer(
+            100.0,
+            Some(3.0),
+            spec_a,
+            spec_b,
+            &params,
+            custom_buf,
+        )
+        .expect("custom plan");
+
+        let expected_custom =
+            cross_corridor_fraction_with_buffer(3.0, spec_a, spec_b, custom_buf);
+        assert!((plan_custom.corridor_fraction - expected_custom).abs() < 1e-12);
+        assert!(
+            plan_custom.corridor_fraction < plan_default.corridor_fraction,
+            "larger buffer_fraction ({custom_buf}) must tighten corridor vs default ({default_buf})"
+        );
     }
 }

@@ -722,9 +722,27 @@ pub async fn place_order(deps: &ExecDeps, mut intent: PlaceIntent) -> Result<Ord
     {
         Some("行情已过期（超过 10 秒未更新），禁止下单".to_string())
     } else if aligned_qty <= Decimal::ZERO || !is_aligned(aligned_qty, step) {
-        Some(format!("数量 {aligned_qty} 未按步长 {step} 对齐"))
+        Some(format!(
+            "数量 {} 未按步长 {} 对齐",
+            aligned_qty
+                .to_f64()
+                .map(crate::core::util::fmt_price_or_qty)
+                .unwrap_or_else(|| aligned_qty.normalize().to_string()),
+            step.to_f64()
+                .map(crate::core::util::fmt_price_or_qty)
+                .unwrap_or_else(|| step.normalize().to_string()),
+        ))
     } else if aligned_price <= Decimal::ZERO || !is_aligned(aligned_price, tick) {
-        Some(format!("价格 {aligned_price} 未按步长 {tick} 对齐"))
+        Some(format!(
+            "价格 {} 未按步长 {} 对齐",
+            aligned_price
+                .to_f64()
+                .map(crate::core::util::fmt_price_or_qty)
+                .unwrap_or_else(|| aligned_price.normalize().to_string()),
+            tick.to_f64()
+                .map(crate::core::util::fmt_price_or_qty)
+                .unwrap_or_else(|| tick.normalize().to_string()),
+        ))
     } else {
         None
     };
@@ -793,8 +811,11 @@ pub async fn place_order(deps: &ExecDeps, mut intent: PlaceIntent) -> Result<Ord
                             } else {
                                 "卖出"
                             },
-                            info.quantity,
-                            crate::core::util::short_id(&info.order_id)
+                            crate::core::util::fmt_price_or_qty(info.quantity),
+                            crate::core::util::short_id(order_key_for(
+                                &info.order_id,
+                                &info.client_order_id
+                            ))
                         ),
                     );
                     Ok(deps.orders.get(&cloid).unwrap_or(info))
@@ -834,15 +855,32 @@ pub async fn place_order(deps: &ExecDeps, mut intent: PlaceIntent) -> Result<Ord
                     } else {
                         0.0
                     };
-                    if filled > 0.0 {
-                        let resolved_avg = order.average_fill_price.or_else(|| deps.orders.real_fill_vwap(&cloid));
+                    let resolved_avg = if filled > 0.0 {
+                        let avg = order.average_fill_price.or_else(|| deps.orders.real_fill_vwap(&cloid));
                         info.filled_quantity = filled;
-                        info.average_fill_price = resolved_avg;
+                        info.average_fill_price = avg;
                         info.remaining_quantity = if other.is_terminal() { 0.0 } else { (info.quantity - filled).max(0.0) };
+                        avg
+                    } else {
+                        None
+                    };
+                    if let Err(err) = info.transition(other, now_ts) {
+                        log(
+                            deps,
+                            "debug",
+                            format!(
+                                "{transport} {} {} 忽略过期状态回推（{}）：{err}",
+                                deps.bus.account_tag_with_exchange(&info.account_id, &info.exchange_id),
+                                info.symbol,
+                                crate::core::util::short_id(&info.client_order_id)
+                            ),
+                        );
+                    }
+                    deps.orders.insert(info.clone());
+                    if filled > 0.0 {
                         record_sync_fill(deps, adapter.as_ref(), SyncFillInput { info: &info, fill_qty: filled, resolved_avg, fallback_px: order.price, sent_at, now_ts });
                     }
-                    if filled > 0.0 || matches!(other, OrderStatus::Canceled | OrderStatus::Expired) {
-                        info.transition(other, now_ts).ok();
+                    if filled > 0.0 || matches!(other, OrderStatus::Canceled | OrderStatus::Expired | OrderStatus::Unresolved) {
                         crate::reconcile::log_order_outcome(&deps.bus, transport, &info);
                     } else if other == OrderStatus::Submitted {
                         let order_key = if !order.order_id.is_empty() {
@@ -861,27 +899,11 @@ pub async fn place_order(deps: &ExecDeps, mut intent: PlaceIntent) -> Result<Ord
                                 deps.bus.account_tag_with_exchange(&info.account_id, &info.exchange_id),
                                 info.symbol,
                                 if info.side == "buy" { "买入" } else { "卖出" },
-                                info.quantity,
+                                crate::core::util::fmt_price_or_qty(info.quantity),
                                 crate::core::util::short_id(order_key)
                             ),
                         );
-                    } else if other == OrderStatus::Unresolved {
-                        info.transition(OrderStatus::Unresolved, now_ts).ok();
-                        crate::reconcile::log_order_outcome(&deps.bus, transport, &info);
                     }
-                    if let Err(err) = info.transition(other, now_ts) {
-                        log(
-                            deps,
-                            "debug",
-                            format!(
-                                "{transport} {} {} 忽略过期状态回推（{}）：{err}",
-                                deps.bus.account_tag_with_exchange(&info.account_id, &info.exchange_id),
-                                info.symbol,
-                                crate::core::util::short_id(&info.client_order_id)
-                            ),
-                        );
-                    }
-                    deps.orders.insert(info.clone());
                     if matches!(other, OrderStatus::Submitted | OrderStatus::Unresolved) {
                         let is_resting = matches!(
                             intent.order_type.as_str(),
@@ -953,7 +975,7 @@ pub async fn place_order(deps: &ExecDeps, mut intent: PlaceIntent) -> Result<Ord
                     deps.bus.account_tag_with_exchange(&info.account_id, &info.exchange_id),
                     info.symbol,
                     if info.side == "buy" { "买入" } else { "卖出" },
-                    info.quantity
+                    crate::core::util::fmt_price_or_qty(info.quantity)
                 ),
             );
             Err(msg)
@@ -2083,7 +2105,9 @@ pub async fn cancel_order(
             {
                 return Ok(failed);
             }
-            log_cancel_outcome(deps, transport, account_id, adapter.id(), symbol, &updated, "");
+            if !updated.status.is_terminal() || updated.status == info.status {
+                log_cancel_outcome(deps, transport, account_id, adapter.id(), symbol, &updated, "");
+            }
             Ok(updated)
         }
         Err(VenueError::Rejected { msg, .. }) => {
@@ -2099,15 +2123,17 @@ pub async fn cancel_order(
                     )
                     .await;
                 if updated.status.is_terminal() || updated.filled_quantity > 0.0 {
-                    log(
-                        deps,
-                        "info",
-                        format!(
-                            "{transport} {acct_tag} {symbol} 撤单被拒后对账确认（{}）：{}",
-                            crate::core::util::short_id(&cancel_id),
-                            updated.status.label_zh()
-                        ),
-                    );
+                    if !updated.status.is_terminal() || updated.status == info.status {
+                        log(
+                            deps,
+                            "info",
+                            format!(
+                                "{transport} {acct_tag} {symbol} 撤单被拒后对账确认（{}）：{}",
+                                crate::core::util::short_id(&cancel_id),
+                                updated.status.label_zh()
+                            ),
+                        );
+                    }
                     return Ok(updated);
                 }
                 if let Some(failed) = try_cleanup_zombie_submitted(
@@ -5415,5 +5441,18 @@ mod prop_tests {
             }
             proptest::prop_assert!(crate::execution::validate_pre_trade_margin_cap(Some(&live), notional / 100.0, 100.0, Some(lev), true).is_ok());
         }
+    }
+
+    #[test]
+    fn order_key_for_and_short_id_fallback_when_order_id_empty() {
+        let cloid = "0x1234567890abcdef1234567890abcdef";
+        let fallback_key = super::order_key_for("", cloid);
+        assert_eq!(fallback_key, cloid);
+        assert_eq!(crate::core::util::short_id(fallback_key), "#0x12345678");
+        assert_ne!(crate::core::util::short_id(fallback_key), "-");
+
+        let with_oid = super::order_key_for("987654321", cloid);
+        assert_eq!(with_oid, "987654321");
+        assert_eq!(crate::core::util::short_id(with_oid), "#987654321");
     }
 }

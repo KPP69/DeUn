@@ -866,6 +866,32 @@ pub(crate) async fn execute(
             }
         }
         PairSettlementPlan::RescueTerminal { excess_a, excess_b } => {
+            let entry_px_a = ra
+                .as_ref()
+                .ok()
+                .filter(|i| i.filled_quantity > 0.0)
+                .and_then(|i| i.average_fill_price)
+                .filter(|p| p.is_finite() && *p > 0.0)
+                .unwrap_or(ia.price);
+            let entry_px_b = rb
+                .as_ref()
+                .ok()
+                .filter(|i| i.filled_quantity > 0.0)
+                .and_then(|i| i.average_fill_price)
+                .filter(|p| p.is_finite() && *p > 0.0)
+                .unwrap_or(ib.price);
+            let opened_at_a = ra
+                .as_ref()
+                .ok()
+                .map(|i| i.created_at)
+                .filter(|&t| t > 0)
+                .unwrap_or(now);
+            let opened_at_b = rb
+                .as_ref()
+                .ok()
+                .map(|i| i.created_at)
+                .filter(|&t| t > 0)
+                .unwrap_or(now);
             let outcome = rescue::settle_terminal_imbalance(
                 deps,
                 inst,
@@ -876,8 +902,10 @@ pub(crate) async fn execute(
                     excess_b,
                     side_a: &ia.side,
                     side_b: &ib.side,
-                    px_a: ia.price,
-                    px_b: ib.price,
+                    px_a: entry_px_a,
+                    px_b: entry_px_b,
+                    opened_at_a,
+                    opened_at_b,
                     step_a: spec_a.step_size,
                     step_b: spec_b.step_size,
                     policy,
