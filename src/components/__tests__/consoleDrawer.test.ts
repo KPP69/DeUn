@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { computeAnchoredScrollTop } from "../ConsoleDrawer";
+import { computeAnchoredScrollTop, computeScrollDeltaPx } from "../ConsoleDrawer";
 
 describe("ConsoleDrawer viewport first-row anchoring", () => {
   it("keeps the anchored row pinned after head insertion", () => {
@@ -28,5 +28,21 @@ describe("ConsoleDrawer viewport first-row anchoring", () => {
     const shown = [{ seq: 10 }, { seq: 9 }];
     expect(computeAnchoredScrollTop(shown, null, 12, 36)).toBeNull();
     expect(computeAnchoredScrollTop(shown, 1, 12, 36)).toBeNull();
+  });
+
+  it("computeScrollDeltaPx returns 0 delta when anchor index is unchanged (no scrollTop snap-back)", () => {
+    const shown = [{ seq: 10 }, { seq: 9 }, { seq: 8 }, { seq: 7 }];
+    expect(computeScrollDeltaPx(shown, 8, 2, 36)).toEqual({ deltaPx: 0, nextIdx: 2 });
+  });
+
+  it("computeScrollDeltaPx returns signed relative delta on head insert and eviction", () => {
+    const afterInsert = [{ seq: 12 }, { seq: 11 }, { seq: 10 }, { seq: 9 }, { seq: 8 }];
+    expect(computeScrollDeltaPx(afterInsert, 9, 1, 36)).toEqual({ deltaPx: 72, nextIdx: 3 });
+
+    const afterEvict = [{ seq: 12 }, { seq: 9 }, { seq: 8 }];
+    expect(computeScrollDeltaPx(afterEvict, 9, 3, 36)).toEqual({ deltaPx: -72, nextIdx: 1 });
+
+    expect(computeScrollDeltaPx(afterEvict, 999, 1, 36)).toBeNull();
+    expect(computeScrollDeltaPx(afterEvict, null, 1, 36)).toBeNull();
   });
 });

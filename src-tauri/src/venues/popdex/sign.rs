@@ -209,6 +209,9 @@ pub fn encode_client_order_id(cloid: &str) -> [u8; 32] {
 }
 
 /// Convert a non-negative finite `f64` into an 18-decimal big-endian `uint256`.
+/// Uses shortest round-trip decimal formatting (`val.to_string()`) rather than
+/// `Decimal::from_f64_retain`, avoiding IEEE-754 binary64 noise (e.g. `0.09`
+/// becoming `0.089999999999999996` and reverting PopDEX step-size validation).
 pub fn f64_to_u256_18(val: f64) -> Result<[u8; 32], String> {
     if !val.is_finite() || val < 0.0 {
         return Err(format!("非法数值（必须为非负有限数）：{val}"));
@@ -216,8 +219,11 @@ pub fn f64_to_u256_18(val: f64) -> Result<[u8; 32], String> {
     if val == 0.0 {
         return Ok([0u8; 32]);
     }
-    let dec =
-        Decimal::from_f64_retain(val).ok_or_else(|| format!("无法将数值转为十进制：{val}"))?;
+    let text = val.to_string();
+    let dec = Decimal::from_str_exact(&text)
+        .or_else(|_| Decimal::from_scientific(&text))
+        .or_else(|_| Decimal::try_from(val))
+        .map_err(|_| format!("无法将数值转为十进制：{val}"))?;
     let scale = Decimal::from(1_000_000_000_000_000_000u64);
     let scaled = dec
         .checked_mul(scale)
@@ -529,10 +535,23 @@ mod tests {
 
     #[test]
     fn f64_to_u256_18_scales_precisely_and_rejects_invalid() {
-        let one = f64_to_u256_18(1.0).expect("1.0");
-        assert_eq!(one, abi_u128(1_000_000_000_000_000_000u128));
-        let frac = f64_to_u256_18(0.01).expect("0.01");
-        assert_eq!(frac, abi_u128(10_000_000_000_000_000u128));
+        assert_eq!(f64_to_u256_18(0.0).expect("0.0"), abi_u128(0));
+        assert_eq!(f64_to_u256_18(1.0).expect("1.0"), abi_u128(1_000_000_000_000_000_000u128));
+        assert_eq!(f64_to_u256_18(0.01).expect("0.01"), abi_u128(10_000_000_000_000_000u128));
+        // Regression: IEEE-754 binary64 values that previously truncated to ...99996 / ...22737
+        assert_eq!(f64_to_u256_18(0.09).expect("0.09"), abi_u128(90_000_000_000_000_000u128));
+        assert_eq!(f64_to_u256_18(886.6).expect("886.6"), abi_u128(886_600_000_000_000_000_000u128));
+        assert_eq!(f64_to_u256_18(886.8).expect("886.8"), abi_u128(886_800_000_000_000_000_000u128));
+        assert_eq!(f64_to_u256_18(886.9).expect("886.9"), abi_u128(886_900_000_000_000_000_000u128));
+        assert_eq!(f64_to_u256_18(1e-9).expect("1e-9"), abi_u128(1_000_000_000u128));
+        for i in 1u128..=1000u128 {
+            let v = (i as f64) / 100.0;
+            assert_eq!(
+                f64_to_u256_18(v).expect("cent"),
+                abi_u128(i * 10_000_000_000_000_000u128),
+                "drift at {v}"
+            );
+        }
         assert!(f64_to_u256_18(-1.0).is_err());
         assert!(f64_to_u256_18(f64::NAN).is_err());
     }

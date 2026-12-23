@@ -100,6 +100,7 @@ const Row = React.memo(function Row({ log }: { log: ConsoleLogItem }) {
 
 const LOG_ROW_HEIGHT = 36;
 const LOG_OVERSCAN = 6;
+const LOG_VIRTUAL_THRESHOLD = 120;
 
 /** Mounted only when open so hidden drawer never subscribes to `logs`. */
 function ConsoleDrawerBody({ onClose }: { onClose: () => void }) {
@@ -159,15 +160,42 @@ function ConsoleDrawerBody({ onClose }: { onClose: () => void }) {
     );
   };
 
-  const shown = useMemo(
-    () => filterConsoleLogs(logs, { filter, showDebug }),
-    [logs, filter, showDebug],
-  );
+  const prevShownRef = useRef<ConsoleLogItem[]>([]);
+  const shown = useMemo(() => {
+    const next = filterConsoleLogs(logs, { filter, showDebug });
+    const prev = prevShownRef.current;
+    // Stabilize reference when hidden debug logs arrive and visible rows are identical,
+    // avoiding spurious layout-effect runs that interrupt smooth wheel scrolling.
+    if (
+      prev.length === next.length &&
+      (next.length === 0 ||
+        (prev[0]?.seq === next[0]?.seq &&
+          prev[prev.length - 1]?.seq === next[next.length - 1]?.seq))
+    ) {
+      return prev;
+    }
+    prevShownRef.current = next;
+    return next;
+  }, [logs, filter, showDebug]);
 
   const shownRef = useRef(shown);
   shownRef.current = shown;
   const anchorSeqRef = useRef<number | null>(null);
-  const anchorOffsetRef = useRef(0);
+  const anchorIdxRef = useRef(-1);
+  const [measuredViewportH, setMeasuredViewportH] = useState(() => Math.max(120, height - 48));
+
+  useEffect(() => {
+    const el = scrollRef.current;
+    if (!el) return;
+    const measure = () => {
+      if (el.clientHeight > 0) setMeasuredViewportH(el.clientHeight);
+    };
+    measure();
+    if (typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver(measure);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [height]);
 
   useLayoutEffect(() => {
     if (scrollRafRef.current !== null) {
@@ -176,7 +204,7 @@ function ConsoleDrawerBody({ onClose }: { onClose: () => void }) {
     }
     pendingScrollTopRef.current = 0;
     anchorSeqRef.current = null;
-    anchorOffsetRef.current = 0;
+    anchorIdxRef.current = -1;
     setScrollTop(0);
     if (scrollRef.current) scrollRef.current.scrollTop = 0;
   }, [filter, showDebug]);
@@ -185,28 +213,34 @@ function ConsoleDrawerBody({ onClose }: { onClose: () => void }) {
     const el = scrollRef.current;
     if (!el || el.scrollTop <= 0) {
       anchorSeqRef.current = null;
-      anchorOffsetRef.current = 0;
+      anchorIdxRef.current = -1;
       return;
     }
     const anchorSeq = anchorSeqRef.current;
-    if (anchorSeq === null) return;
-    const nextTop = computeAnchoredScrollTop(
-      shown,
-      anchorSeq,
-      anchorOffsetRef.current,
-      LOG_ROW_HEIGHT,
-    );
-    if (nextTop !== null) {
-      if (nextTop !== el.scrollTop) {
-        el.scrollTop = nextTop;
-        pendingScrollTopRef.current = nextTop;
-        setScrollTop(nextTop);
+    const prevIdx = anchorIdxRef.current;
+    if (anchorSeq === null || prevIdx < 0) return;
+
+    const shift = computeScrollDeltaPx(shown, anchorSeq, prevIdx, LOG_ROW_HEIGHT);
+    if (shift !== null) {
+      anchorIdxRef.current = shift.nextIdx;
+      // Only adjust scrollTop by relative delta when rows above the anchor actually
+      // shifted; zero delta must NEVER touch el.scrollTop (preserves wheel momentum
+      // and avoids WebView2 fractional-DPI snap-back).
+      if (Math.abs(shift.deltaPx) >= 0.5) {
+        const maxTop = Math.max(0, shown.length * LOG_ROW_HEIGHT - el.clientHeight);
+        const nextTop = Math.min(maxTop, Math.max(0, el.scrollTop + shift.deltaPx));
+        if (Math.abs(nextTop - el.scrollTop) >= 0.5) {
+          el.scrollTop = nextTop;
+          pendingScrollTopRef.current = nextTop;
+          setScrollTop(nextTop);
+        }
       }
       return;
     }
+
     const maxTop = Math.max(0, shown.length * LOG_ROW_HEIGHT - el.clientHeight);
     const clampedTop = Math.min(el.scrollTop, maxTop);
-    if (clampedTop !== el.scrollTop) {
+    if (el.scrollTop - clampedTop >= 0.5) {
       el.scrollTop = clampedTop;
       pendingScrollTopRef.current = clampedTop;
       setScrollTop(clampedTop);
@@ -214,22 +248,18 @@ function ConsoleDrawerBody({ onClose }: { onClose: () => void }) {
     const fallbackIdx = Math.floor(clampedTop / LOG_ROW_HEIGHT);
     if (clampedTop > 0 && fallbackIdx >= 0 && fallbackIdx < shown.length) {
       anchorSeqRef.current = shown[fallbackIdx].seq;
-      anchorOffsetRef.current = clampedTop % LOG_ROW_HEIGHT;
+      anchorIdxRef.current = fallbackIdx;
     } else {
       anchorSeqRef.current = null;
-      anchorOffsetRef.current = 0;
+      anchorIdxRef.current = -1;
     }
   }, [shown]);
 
-  const viewportH = Math.max(120, height - 44);
-  const win = computeFixedWindow(
-    shown.length,
-    LOG_ROW_HEIGHT,
-    scrollTop,
-    viewportH,
-    LOG_OVERSCAN,
-  );
-  const visibleRows = shown.slice(win.start, win.end);
+  const useVirtual = shown.length > LOG_VIRTUAL_THRESHOLD;
+  const win = useVirtual
+    ? computeFixedWindow(shown.length, LOG_ROW_HEIGHT, scrollTop, measuredViewportH, LOG_OVERSCAN)
+    : { start: 0, end: shown.length, offsetBefore: 0, offsetAfter: 0, totalHeight: shown.length * LOG_ROW_HEIGHT };
+  const visibleRows = useVirtual ? shown.slice(win.start, win.end) : shown;
 
   const copyAll = async () => {
     if (shown.length === 0) return;
@@ -314,11 +344,12 @@ function ConsoleDrawerBody({ onClose }: { onClose: () => void }) {
           const idx = Math.floor(top / LOG_ROW_HEIGHT);
           if (top > 0 && idx >= 0 && idx < curShown.length) {
             anchorSeqRef.current = curShown[idx].seq;
-            anchorOffsetRef.current = top % LOG_ROW_HEIGHT;
+            anchorIdxRef.current = idx;
           } else {
             anchorSeqRef.current = null;
-            anchorOffsetRef.current = 0;
+            anchorIdxRef.current = -1;
           }
+          if (!useVirtual) return;
           if (scrollRafRef.current !== null) return;
           scrollRafRef.current = requestAnimationFrame(() => {
             scrollRafRef.current = null;
@@ -358,6 +389,23 @@ export function computeAnchoredScrollTop(
   const newIdx = shown.findIndex((l) => l.seq === anchorSeq);
   if (newIdx < 0) return null;
   return newIdx * rowHeight + anchorOffset;
+}
+
+/**
+ * Computes relative pixel delta needed when `anchorSeq` shifts from `prevAnchorIdx`
+ * after visible log insertions/evictions. Returns `deltaPx === 0` when the anchor
+ * did not move (so callers skip touching `el.scrollTop` entirely), or `null` if evicted.
+ */
+export function computeScrollDeltaPx(
+  shown: readonly { seq: number }[],
+  anchorSeq: number | null,
+  prevAnchorIdx: number,
+  rowHeight: number,
+): { deltaPx: number; nextIdx: number } | null {
+  if (anchorSeq === null || prevAnchorIdx < 0) return null;
+  const nextIdx = shown.findIndex((l) => l.seq === anchorSeq);
+  if (nextIdx < 0) return null;
+  return { deltaPx: (nextIdx - prevAnchorIdx) * rowHeight, nextIdx };
 }
 
 export function attachConsoleDragListeners(

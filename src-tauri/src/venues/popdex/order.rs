@@ -55,6 +55,26 @@ pub(crate) fn map_popdex_rpc_error(code: i64, message: &str) -> VenueError {
     VenueError::rejected(format!("PopDEX RPC 错误（{code}）：{message}"))
 }
 
+/// Extract the PopDEX precompile (`0x...1000`) numeric revert code from the trailing
+/// 32-byte word of `receipt.logs[*].data` when a transaction reverts (`status == "0x0"`).
+pub(crate) fn extract_popdex_revert_code(receipt: &serde_json::Value) -> Option<u64> {
+    let logs = receipt.get("logs")?.as_array()?;
+    for log in logs {
+        let data = log.get("data").and_then(|v| v.as_str()).unwrap_or("");
+        let hex = data.strip_prefix("0x").or_else(|| data.strip_prefix("0X")).unwrap_or(data);
+        if hex.len() < 64 * 8 || hex.len() % 64 != 0 {
+            continue;
+        }
+        let tail = &hex[hex.len() - 64..];
+        if let Ok(code) = u128::from_str_radix(tail, 16) {
+            if code > 0 && code <= 999_999 {
+                return Some(code as u64);
+            }
+        }
+    }
+    None
+}
+
 fn resolve_position_side(is_hedge: bool, is_buy: bool, reduce_only: bool) -> u8 {
     if !is_hedge {
         return POSITION_SIDE_NONE;
@@ -167,6 +187,22 @@ impl PopdexAdapter {
                         return Ok(true);
                     }
                     if status.eq_ignore_ascii_case("0x0") {
+                        if let Some(code) = extract_popdex_revert_code(&res) {
+                            let code_i64 = code as i64;
+                            if matches!(
+                                code_i64,
+                                -32001 | -32002 | 50009 | 50011 | 10800 | 10801 | 10802
+                                    | 13100 | 11305 | 12300 | 12301 | 13211
+                            ) {
+                                return Err(map_popdex_rpc_error(
+                                    code_i64,
+                                    &format!("链上交易回滚（tx={tx_hash}）"),
+                                ));
+                            }
+                            return Err(VenueError::rejected(format!(
+                                "PopDEX 链上交易回滚（code={code}，tx={tx_hash}）"
+                            )));
+                        }
                         return Err(VenueError::rejected(format!(
                             "PopDEX 链上交易回滚（tx={tx_hash}）"
                         )));
@@ -649,5 +685,18 @@ mod tests {
         assert_eq!(resolve_market_slippage(Some(0)), DEFAULT_MARKET_SLIPPAGE);
         assert_eq!(resolve_market_slippage(Some(-10)), DEFAULT_MARKET_SLIPPAGE);
         assert!((resolve_market_slippage(Some(50)) - 0.005).abs() < 1e-12);
+    }
+
+    #[test]
+    fn extract_popdex_revert_code_decodes_precompile_log_tail() {
+        let receipt = serde_json::json!({
+            "status": "0x0",
+            "logs": [{
+                "address": "0x0000000000000000000000000000000000001000",
+                "data": "0x0000000000000000000000000000000000000000000000000ef2cb0db1c00005307836636234653035653162343032666136336566633435333634623365323100000000000000000000000000000000000000000000003015990878fb7c0000000000000000000000000000000000000000000000000000013fbe85edc8fffc000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000271c"
+            }]
+        });
+        assert_eq!(extract_popdex_revert_code(&receipt), Some(10012));
+        assert_eq!(extract_popdex_revert_code(&serde_json::json!({"status": "0x0", "logs": []})), None);
     }
 }
