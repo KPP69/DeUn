@@ -36,7 +36,7 @@ describe("useWindowCloseGuard", () => {
 
   it("uses the requested simple Chinese confirmation dialog copy", () => {
     expect(EXIT_CONFIRM_DIALOG).toEqual({
-      title: "确认退出程序吗？",
+      title: "确认退出DeUn吗？",
       confirmText: "确认",
       cancelText: "取消",
       tone: "danger",

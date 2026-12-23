@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 
 export const EXIT_CONFIRM_DIALOG = {
-  title: "确认退出程序吗？",
+  title: "确认退出DeUn吗？",
   confirmText: "确认",
   cancelText: "取消",
   tone: "danger" as const,

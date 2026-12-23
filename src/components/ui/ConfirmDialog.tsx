@@ -56,7 +56,9 @@ export default function ConfirmDialog({
         </>
       }
     >
-      <div className="text-[13px] text-ds-text-2 pb-2">{message}</div>
+      {message != null && message !== "" ? (
+        <div className="text-[13px] text-ds-text-2 pb-2">{message}</div>
+      ) : null}
     </Modal>
   );
 }

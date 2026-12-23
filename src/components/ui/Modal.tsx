@@ -112,18 +112,37 @@ export default function Modal({
         aria-label={title}
         onClick={(e) => e.stopPropagation()}
       >
-        <div className="flex items-center justify-between px-6 py-3.5 border-b border-ds-line/70 shrink-0">
-          <h2 className="text-base font-semibold text-ds-text-1">{title}</h2>
-          <Button variant="ghost" size="sm" onClick={onClose} aria-label="关闭">
-            <Icon name="close" size={14} />
-          </Button>
-        </div>
-        <div className="px-6 py-4 overflow-y-auto [scrollbar-gutter:stable] min-h-0">{children}</div>
-        {footer && (
-          <div className="px-6 py-3.5 border-t border-ds-line/70 shrink-0 flex justify-end gap-2.5">
-            {footer}
-          </div>
-        )}
+        {(() => {
+          const hasBody = children != null && children !== false;
+          return (
+            <>
+              <div
+                className={`flex items-center justify-between px-6 ${
+                  hasBody ? "py-3.5 border-b border-ds-line/70" : "pt-5 pb-3"
+                } shrink-0`}
+              >
+                <h2 className="text-base font-semibold text-ds-text-1">{title}</h2>
+                <Button variant="ghost" size="sm" onClick={onClose} aria-label="关闭">
+                  <Icon name="close" size={14} />
+                </Button>
+              </div>
+              {hasBody && (
+                <div className="px-6 py-4 overflow-y-auto [scrollbar-gutter:stable] min-h-0">
+                  {children}
+                </div>
+              )}
+              {footer && (
+                <div
+                  className={`px-6 ${
+                    hasBody ? "py-3.5 border-t border-ds-line/70" : "pt-2 pb-5"
+                  } shrink-0 flex justify-end gap-2.5`}
+                >
+                  {footer}
+                </div>
+              )}
+            </>
+          );
+        })()}
       </div>
     </div>,
     document.body,
