@@ -23,6 +23,7 @@ vi.mock("@tauri-apps/api/window", () => ({
 import {
   EXIT_CONFIRM_DIALOG,
   attachWindowCloseGuard,
+  confirmWindowClose,
 } from "../useWindowCloseGuard";
 
 describe("useWindowCloseGuard", () => {
@@ -80,8 +81,7 @@ describe("useWindowCloseGuard", () => {
     expect(closeConfirmOpen).toBe(true);
 
     // 4. Confirm sets guard and destroys window
-    allowCloseRef.current = true;
-    await destroyMock();
+    await confirmWindowClose(allowCloseRef);
     expect(destroyMock).toHaveBeenCalledTimes(1);
 
     // 5. After confirm, a subsequent close event is not prevented
@@ -92,6 +92,41 @@ describe("useWindowCloseGuard", () => {
     // 6. Cleanup unlistens
     cleanup();
     expect(unlistenMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("resets allowCloseRef when destroy() rejects so the next close still prompts", async () => {
+    const allowCloseRef = { current: false };
+    const onRequestConfirm = vi.fn();
+
+    const cleanup = attachWindowCloseGuard(allowCloseRef, onRequestConfirm);
+    await Promise.resolve();
+
+    const boom = new Error("destroy failed");
+    destroyMock.mockRejectedValueOnce(boom);
+
+    await expect(confirmWindowClose(allowCloseRef)).rejects.toBe(boom);
+    expect(allowCloseRef.current).toBe(false);
+
+    const nextEvent = { preventDefault: vi.fn() };
+    await capturedHandler!(nextEvent);
+    expect(nextEvent.preventDefault).toHaveBeenCalledTimes(1);
+    expect(onRequestConfirm).toHaveBeenCalledTimes(1);
+
+    cleanup();
+  });
+
+  it("handles onCloseRequested rejection without unhandled promise rejection", async () => {
+    const boom = new Error("listen failed");
+    const errSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    onCloseRequestedMock.mockRejectedValueOnce(boom);
+
+    const cleanup = attachWindowCloseGuard({ current: false }, vi.fn());
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(errSpy).toHaveBeenCalledWith(boom);
+    errSpy.mockRestore();
+    cleanup();
   });
 
   it("unlistens immediately if cleaned up before onCloseRequested resolves", async () => {

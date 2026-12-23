@@ -1052,21 +1052,13 @@ impl LighterAdapter {
                             return Ok(());
                         }
                         let confirmed_gone = if let Some(cloid) = tracked_cloid.as_deref() {
-                            match self.query_order_by_cloid_lighter(cloid).await {
-                                Ok(o) => o.status.is_terminal(),
-                                Err(VenueError::Rejected { msg, .. }) => {
-                                    msg.contains(crate::core::error::UNKNOWN_OID)
-                                }
-                                Err(_) => false,
-                            }
+                            Self::is_cancel_tx_rejected_confirmed_gone(
+                                &self.query_order_by_cloid_lighter(cloid).await,
+                            )
                         } else if let Ok(oid) = order_id.parse::<u64>() {
-                            match self.query_order_by_oid_lighter(oid).await {
-                                Ok(o) => o.status.is_terminal(),
-                                Err(VenueError::Rejected { msg, .. }) => {
-                                    msg.contains(crate::core::error::UNKNOWN_OID)
-                                }
-                                Err(_) => false,
-                            }
+                            Self::is_cancel_tx_rejected_confirmed_gone(
+                                &self.query_order_by_oid_lighter(oid).await,
+                            )
                         } else {
                             false
                         };
@@ -1081,6 +1073,15 @@ impl LighterAdapter {
             }
         }
         Ok(())
+    }
+
+    /// Only treat a `tx_status == 0` cancel as confirmed-gone when REST returns
+    /// an explicit terminal order status. `UNKNOWN_OID` rejections may reflect
+    /// lookup/indexing lag while the order is still live.
+    fn is_cancel_tx_rejected_confirmed_gone(
+        query_res: &VenueResult<crate::core::types::OrderInfo>,
+    ) -> bool {
+        matches!(query_res, Ok(o) if o.status.is_terminal())
     }
 
     /// Returns `1` (isolated) when an existing cached position for `symbol`
@@ -2117,5 +2118,51 @@ mod tests {
         assert_eq!(LighterAdapter::resolve_margin_mode_for_symbol(&positions, "btc"), 1);
         assert_eq!(LighterAdapter::resolve_margin_mode_for_symbol(&positions, "ETH"), 0);
         assert_eq!(LighterAdapter::resolve_margin_mode_for_symbol(&positions, "SOL"), 0);
+    }
+
+    #[test]
+    fn cancel_tx_rejected_confirmed_gone_requires_explicit_terminal_status() {
+        let make_info = |status: OrderStatus| crate::core::types::OrderInfo {
+            order_id: "123".to_string(),
+            client_order_id: "cloid-1".to_string(),
+            exchange_id: "lighter".to_string(),
+            account_id: "acc-1".to_string(),
+            symbol: "BTC".to_string(),
+            side: "buy".to_string(),
+            order_type: "limit".to_string(),
+            status,
+            price: Some(100.0),
+            quantity: 1.0,
+            filled_quantity: 0.0,
+            remaining_quantity: 1.0,
+            average_fill_price: None,
+            trigger_px: None,
+            tpsl: None,
+            reduce_only: false,
+            is_position_tpsl: false,
+            error: None,
+            origin: "manual".to_string(),
+            created_at: 0,
+            updated_at: 0,
+        };
+
+        assert!(LighterAdapter::is_cancel_tx_rejected_confirmed_gone(&Ok(
+            make_info(OrderStatus::Canceled)
+        )));
+        assert!(LighterAdapter::is_cancel_tx_rejected_confirmed_gone(&Ok(
+            make_info(OrderStatus::Filled)
+        )));
+        assert!(!LighterAdapter::is_cancel_tx_rejected_confirmed_gone(&Ok(
+            make_info(OrderStatus::Open)
+        )));
+        assert!(!LighterAdapter::is_cancel_tx_rejected_confirmed_gone(&Err(
+            VenueError::rejected(format!(
+                "order lookup failed: {}",
+                crate::core::error::UNKNOWN_OID
+            ))
+        )));
+        assert!(!LighterAdapter::is_cancel_tx_rejected_confirmed_gone(&Err(
+            VenueError::transport("timeout")
+        )));
     }
 }

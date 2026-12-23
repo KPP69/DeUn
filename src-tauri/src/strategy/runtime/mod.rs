@@ -1816,6 +1816,10 @@ pub async fn close_strategy_positions_with_context(
                     fallback_sym,
                     now,
                 );
+                let recorded_entry_fee = rot_state
+                    .as_ref()
+                    .and_then(|s| s.entry_fee_usd)
+                    .filter(|v| v.is_finite());
                 let final_fee = exec
                     .orders
                     .sum_real_fill_fees_usd_for_orders(
@@ -1826,6 +1830,10 @@ pub async fn close_strategy_positions_with_context(
                         now,
                         2,
                     )
+                    .map(|real_exit_fee| match recorded_entry_fee {
+                        Some(ef) => ef + real_exit_fee,
+                        None => real_exit_fee * 2.0,
+                    })
                     .unwrap_or(settled.fee_usd);
                 let final_net_pnl =
                     settled.price_pnl_usd + settled.accrued_funding_usd - final_fee;

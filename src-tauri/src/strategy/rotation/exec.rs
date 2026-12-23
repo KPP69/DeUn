@@ -1286,6 +1286,10 @@ pub async fn tick_rotation_strategy(
                             let fill_end_ms = now_ms();
                             let fallback_entry_fee =
                                 (filled_qty * avg_px) * (0.5 * best.round_trip_fee_bps / 10_000.0);
+                            // When an asymmetric fill triggered an orphan rollback, the original
+                            // entry order under `origin` includes the rolled-back excess qty (which
+                            // is already accounted for in `maybe_record_orphan_rollback`), so
+                            // summing all real entry fees without proration would double-count.
                             let real_or_est = if orphan_rollback.is_some() {
                                 fallback_entry_fee
                             } else {
@@ -1334,7 +1338,13 @@ pub async fn tick_rotation_strategy(
                             }
                         }
                         TwoLegOutcome::TradingBound { reason } => {
-                            lease_guard.commit();
+                            clear_active_symbol_and_invalidate(deps, &inst.id);
+                            // Opening TradingBound only fires on guaranteed zero-fill rejections;
+                            // clear in-memory active_symbol before step/persist so pause expiry
+                            // resumes cleanly to Idle instead of Reconciling.
+                            state.active_symbol = None;
+                            state.leg_a_symbol = None;
+                            state.leg_b_symbol = None;
                             RotationEvent::TradingBoundHit {
                                 now_ms: now_ms(),
                                 reason,
@@ -3409,6 +3419,7 @@ async fn run_close(
                     );
                     let total_notional = state.closed_tranche_notional_usd + close_notional;
                     let est_total_fee = state.closed_tranche_fee_usd + est_fee;
+                    let recorded_entry_fee = state.entry_fee_usd.filter(|v| v.is_finite());
                     let total_fee = prev_opened_at
                         .and_then(|opened| {
                             deps.exec.orders.sum_real_fill_fees_usd_for_orders(
@@ -3419,6 +3430,10 @@ async fn run_close(
                                 now,
                                 2,
                             )
+                        })
+                        .map(|real_exit_fee| match recorded_entry_fee {
+                            Some(ef) => ef + real_exit_fee,
+                            None => 0.5 * est_total_fee + real_exit_fee,
                         })
                         .unwrap_or(est_total_fee);
                     let close_price_pnl = compute_leg_realized_price_pnl(
@@ -3962,7 +3977,6 @@ fn is_deterministic_protect_rejection(err: &str) -> bool {
         crate::core::error::OrderErrorKind::InsufficientMargin
             | crate::core::error::OrderErrorKind::MinNotional
             | crate::core::error::OrderErrorKind::SymbolRestricted
-            | crate::core::error::OrderErrorKind::PostOnlyCrossed
     )
 }
 
@@ -8263,5 +8277,19 @@ mod tests {
             plan_custom.corridor_fraction < plan_default.corridor_fraction,
             "larger buffer_fraction ({custom_buf}) must tighten corridor vs default ({default_buf})"
         );
+    }
+
+    #[test]
+    fn is_deterministic_protect_rejection_excludes_post_only_crossed() {
+        assert!(!is_deterministic_protect_rejection(
+            "Post only order would have immediately matched"
+        ));
+        assert!(!is_deterministic_protect_rejection("ALO rejected"));
+        assert!(is_deterministic_protect_rejection(
+            "insufficient margin for order"
+        ));
+        assert!(is_deterministic_protect_rejection(
+            "order value below minimum notional"
+        ));
     }
 }

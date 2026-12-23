@@ -29,6 +29,8 @@ export default function ConfirmDialog({
     setBusy(true);
     try {
       await onConfirm();
+    } catch (err) {
+      console.error(err);
     } finally {
       setBusy(false);
     }

@@ -352,6 +352,19 @@ impl ArcusAdapter {
         }
     }
 
+    fn has_non_empty_json_field(obj: &Value, key: &str) -> bool {
+        match obj.get(key) {
+            None | Some(Value::Null) | Some(Value::Bool(false)) => false,
+            Some(Value::Number(n)) => {
+                !(n.as_i64() == Some(0) || n.as_u64() == Some(0) || n.as_f64() == Some(0.0))
+            }
+            Some(Value::String(s)) => !s.trim().is_empty(),
+            Some(Value::Array(a)) => !a.is_empty(),
+            Some(Value::Object(m)) => !m.is_empty(),
+            Some(Value::Bool(true)) => true,
+        }
+    }
+
     fn is_http_200_error(v: &Value) -> bool {
         let inner = v.get("order").unwrap_or(v);
         if v.get("success").and_then(|b| b.as_bool()) == Some(false)
@@ -359,22 +372,12 @@ impl ArcusAdapter {
         {
             return true;
         }
-        if v.get("error")
-            .or_else(|| inner.get("error"))
-            .and_then(|e| e.as_str())
-            .is_some_and(|e| !e.is_empty())
-        {
-            return true;
-        }
-        if inner
-            .get("rejectReason")
-            .or_else(|| inner.get("rejectionReason"))
-            .or_else(|| v.get("rejectReason"))
-            .or_else(|| v.get("rejectionReason"))
-            .and_then(|e| e.as_str())
-            .is_some_and(|e| !e.is_empty())
-        {
-            return true;
+        for key in ["error", "rejectReason", "rejectionReason"] {
+            if Self::has_non_empty_json_field(v, key)
+                || Self::has_non_empty_json_field(inner, key)
+            {
+                return true;
+            }
         }
         inner
             .get("status")
@@ -542,6 +545,7 @@ impl ArcusAdapter {
     /// One unsigned read (openOrders / order / fills): `?address=`
     /// only, no signature. Errors map to `VenueError`.
     pub(crate) async fn unsigned_get(&self, path: &str) -> VenueResult<Value> {
+        self.check_cool()?;
         let url = format!("{ARCUS_REST_URL}{path}");
         let resp = crate::net::send_read(|| self.http().get(&url))
             .await
@@ -1089,8 +1093,46 @@ mod tests {
             serde_json::json!({"order": {"error": "insufficient margin"}}),
             serde_json::json!({"rejectReason": "POST_ONLY"}),
             serde_json::json!({"order": {"rejectionReason": "PRICE_BAND"}}),
+            serde_json::json!({"error": "", "order": {"error": "inner error"}}),
+            serde_json::json!({"rejectReason": "   ", "order": {"rejectReason": "POST_ONLY"}}),
+            serde_json::json!({"error": 1001}),
+            serde_json::json!({"order": {"rejectionReason": {"code": "BAND"}}}),
+            serde_json::json!({"error": ["bad"]}),
         ] {
             assert!(ArcusAdapter::is_http_200_error(&bad), "expected error for {bad}");
         }
+        for ok in [
+            serde_json::json!({"error": ""}),
+            serde_json::json!({"error": "   "}),
+            serde_json::json!({"error": []}),
+            serde_json::json!({"error": {}}),
+            serde_json::json!({"error": null, "order": {"rejectReason": "  "}}),
+            serde_json::json!({"error": false}),
+            serde_json::json!({"error": 0}),
+            serde_json::json!({"error": 0.0, "order": {"rejectReason": false}}),
+        ] {
+            assert!(!ArcusAdapter::is_http_200_error(&ok), "expected ok for {ok}");
+        }
+    }
+
+    #[tokio::test]
+    async fn unsigned_get_fails_fast_during_cooldown() {
+        let a = ArcusAdapter::new(
+            crate::venues::common::VenueBase::new(
+                "arcus",
+                "acc-arcus-cool".to_string(),
+                EventBus::new(16),
+                Arc::new(RwLock::new(HashMap::new())),
+                Arc::new(OrderStore::new()),
+                Arc::new(ReconcileState::new()),
+            ),
+            "0x1111111111111111111111111111111111111111".to_string(),
+            Arc::new(ArcusSigner::from_seed(&[0x11; 32]).expect("keypair")),
+        );
+        a.cool_down.note(Some(429), 120);
+        assert!(matches!(
+            a.unsigned_get("/v1/openOrders?address=0x0").await,
+            Err(VenueError::RateLimited { .. })
+        ));
     }
 }

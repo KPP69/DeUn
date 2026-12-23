@@ -209,16 +209,29 @@ function ConsoleDrawerBody({ onClose }: { onClose: () => void }) {
     if (scrollRef.current) scrollRef.current.scrollTop = 0;
   }, [filter, showDebug]);
 
+  const useVirtual = shown.length > LOG_VIRTUAL_THRESHOLD;
+  const prevUseVirtualRef = useRef(useVirtual);
+
   useLayoutEffect(() => {
     const el = scrollRef.current;
+    const justEnteredVirtual = useVirtual && !prevUseVirtualRef.current;
+    prevUseVirtualRef.current = useVirtual;
     if (!el || el.scrollTop <= 0) {
       anchorSeqRef.current = null;
       anchorIdxRef.current = -1;
+      pendingScrollTopRef.current = 0;
+      setScrollTop(0);
       return;
     }
     const anchorSeq = anchorSeqRef.current;
     const prevIdx = anchorIdxRef.current;
-    if (anchorSeq === null || prevIdx < 0) return;
+    if (anchorSeq === null || prevIdx < 0) {
+      if (justEnteredVirtual) {
+        pendingScrollTopRef.current = el.scrollTop;
+        setScrollTop(el.scrollTop);
+      }
+      return;
+    }
 
     const shift = computeScrollDeltaPx(shown, anchorSeq, prevIdx, LOG_ROW_HEIGHT);
     if (shift !== null) {
@@ -233,7 +246,13 @@ function ConsoleDrawerBody({ onClose }: { onClose: () => void }) {
           el.scrollTop = nextTop;
           pendingScrollTopRef.current = nextTop;
           setScrollTop(nextTop);
+        } else if (justEnteredVirtual) {
+          pendingScrollTopRef.current = el.scrollTop;
+          setScrollTop(el.scrollTop);
         }
+      } else if (justEnteredVirtual) {
+        pendingScrollTopRef.current = el.scrollTop;
+        setScrollTop(el.scrollTop);
       }
       return;
     }
@@ -242,6 +261,9 @@ function ConsoleDrawerBody({ onClose }: { onClose: () => void }) {
     const clampedTop = Math.min(el.scrollTop, maxTop);
     if (el.scrollTop - clampedTop >= 0.5) {
       el.scrollTop = clampedTop;
+      pendingScrollTopRef.current = clampedTop;
+      setScrollTop(clampedTop);
+    } else if (justEnteredVirtual) {
       pendingScrollTopRef.current = clampedTop;
       setScrollTop(clampedTop);
     }
@@ -253,9 +275,8 @@ function ConsoleDrawerBody({ onClose }: { onClose: () => void }) {
       anchorSeqRef.current = null;
       anchorIdxRef.current = -1;
     }
-  }, [shown]);
+  }, [shown, useVirtual]);
 
-  const useVirtual = shown.length > LOG_VIRTUAL_THRESHOLD;
   const win = useVirtual
     ? computeFixedWindow(shown.length, LOG_ROW_HEIGHT, scrollTop, measuredViewportH, LOG_OVERSCAN)
     : { start: 0, end: shown.length, offsetBefore: 0, offsetAfter: 0, totalHeight: shown.length * LOG_ROW_HEIGHT };

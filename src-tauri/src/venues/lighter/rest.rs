@@ -380,7 +380,7 @@ impl LighterAdapter {
     /// Unified REST reconciliation loop (`reconcile/`): healthy WS → 20s reconciliation,
     /// degraded WS → 1.05s takeover (rate-limit safe), `wake_sync` coalesced across 5s grace.
     async fn rest_loop(&self) {
-        if !self.has_market_mapping() {
+        if self.should_fetch_markets() {
             if let Err(e) = self.fetch_markets().await {
                 self.log(
                     "warn",
@@ -392,7 +392,7 @@ impl LighterAdapter {
             crate::reconcile::AccountReconcileLoop::from_base(&self.base, POLL_INTERVAL),
             || self.ws_healthy(),
             |force| async move {
-                if !self.has_market_mapping() {
+                if self.should_fetch_markets() {
                     if let Err(e) = self.fetch_markets().await {
                         self.log(
                             "warn",
@@ -417,6 +417,10 @@ impl LighterAdapter {
             },
         )
         .await;
+    }
+    /// Return `true` only when market mappings are missing and not in cool-down.
+    fn should_fetch_markets(&self) -> bool {
+        !self.has_market_mapping() && self.check_cool().is_ok()
     }
     /// 429/5xx cool-down: order calls and account polling pause until it lapses.
     pub(crate) fn check_cool(&self) -> VenueResult<()> {
@@ -483,8 +487,7 @@ impl LighterAdapter {
     /// The `{code, message}` envelope with cool-down & write-path 5xx `UnknownOutcome`.
     fn check_code_ok(&self, v: &Value, is_write: bool) -> VenueResult<()> {
         match v.get("code").and_then(|c| c.as_i64()) {
-            Some(200) => Ok(()),
-            None => {
+            Some(200) | None => {
                 if let Some(err_val) = v.get("error").filter(|e| !e.is_null()) {
                     let msg = match err_val.as_str() {
                         Some(s) if s.trim().is_empty() => return Ok(()),
@@ -1468,5 +1471,20 @@ mod tests {
         assert!(adapter.check_code_ok(&serde_json::json!({"error": serde_json::Value::Null}), false).is_ok());
         assert!(adapter.check_code_ok(&serde_json::json!({"error": "invalid request"}), false).is_err());
         assert!(adapter.check_code_ok(&serde_json::json!({"error": {"msg": "boom"}}), false).is_err());
+        assert!(adapter.check_code_ok(&serde_json::json!({"code": 200, "error": ""}), false).is_ok());
+        assert!(adapter.check_code_ok(&serde_json::json!({"code": 200, "error": serde_json::Value::Null}), false).is_ok());
+        assert!(adapter.check_code_ok(&serde_json::json!({"code": 200, "error": "invalid request"}), false).is_err());
+        assert!(matches!(
+            adapter.check_code_ok(&serde_json::json!({"code": 200, "error": "rate limit exceeded"}), false),
+            Err(VenueError::RateLimited { .. })
+        ));
+    }
+
+    #[test]
+    fn should_fetch_markets_respects_cooldown() {
+        let adapter = test_adapter();
+        assert!(adapter.should_fetch_markets());
+        adapter.note_cool(429);
+        assert!(!adapter.should_fetch_markets());
     }
 }

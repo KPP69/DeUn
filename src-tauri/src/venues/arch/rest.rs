@@ -54,9 +54,16 @@ fn lookup_spec<'a>(
 
 fn fallback_lots_per_unit(item: &Value, spec: Option<&ArchMarketSpec>) -> i64 {
     parse_i64_value(&item["lots_per_unit"])
-        .or_else(|| spec.map(|s| s.lots_per_unit as i64))
+        .or_else(|| spec.map(|s| i64::try_from(s.lots_per_unit).unwrap_or(i64::MAX)))
         .unwrap_or(1)
         .max(1)
+}
+
+fn u64_lots_to_qty(lots: u64, lots_per_unit: u64) -> f64 {
+    if lots_per_unit == 0 {
+        return 0.0;
+    }
+    (lots as f64) / (lots_per_unit as f64)
 }
 
 fn map_arch_order_state(state: &str) -> OrderStatus {
@@ -243,13 +250,13 @@ pub(crate) fn parse_account_response(
                 symbol,
                 side,
                 order_type,
-                quantity: lots_to_qty(total_lots as i64, lpu as u64),
+                quantity: u64_lots_to_qty(total_lots, lpu as u64),
                 price,
                 status,
                 ts,
                 trigger_px,
                 tpsl: None,
-                filled_quantity: lots_to_qty(filled_lots as i64, lpu as u64),
+                filled_quantity: u64_lots_to_qty(filled_lots, lpu as u64),
                 average_fill_price: None,
                 reduce_only,
                 is_position_tpsl: false,
@@ -359,9 +366,9 @@ pub(crate) fn parse_order_history_item(
         order_type,
         status,
         price,
-        quantity: lots_to_qty(total_lots as i64, lpu as u64),
-        filled_quantity: lots_to_qty(filled_lots as i64, lpu as u64),
-        remaining_quantity: lots_to_qty(remaining_lots as i64, lpu as u64),
+        quantity: u64_lots_to_qty(total_lots, lpu as u64),
+        filled_quantity: u64_lots_to_qty(filled_lots, lpu as u64),
+        remaining_quantity: u64_lots_to_qty(remaining_lots, lpu as u64),
         average_fill_price: avg_px,
         trigger_px,
         tpsl: None,
@@ -431,7 +438,7 @@ pub(crate) fn parse_fill_item(
         symbol,
         side,
         price,
-        quantity: lots_to_qty(size_lots as i64, lpu as u64),
+        quantity: u64_lots_to_qty(size_lots, lpu as u64),
         fee,
         fee_currency: Some("aUSD".to_string()),
         timestamp: ts,
@@ -546,6 +553,7 @@ impl ArchAdapter {
     }
 
     pub(crate) async fn fetch_account_state(&self) -> Result<(Snapshot, Vec<Order>), String> {
+        self.check_cool().map_err(|e| e.to_string())?;
         let decimals = self
             .info
             .read()
@@ -744,6 +752,8 @@ impl ArchAdapter {
                 .json()
                 .await
                 .map_err(|e| VenueError::transport(format!("Arch {label}解析失败：{e}")))?;
+            super::order::check_arch_http_200_error(&v, label)
+                .map_err(|e| VenueError::transport(e.to_string()))?;
             out.extend(extract_items(&v));
 
             let next = v

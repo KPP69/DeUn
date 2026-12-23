@@ -33,6 +33,27 @@ pub(crate) fn unwrap_rest_data<'a>(v: &'a Value, ctx: &str) -> Result<&'a Value,
     Ok(&v["data"])
 }
 
+pub(crate) fn parse_position_mode(data: &Value) -> Result<bool, String> {
+    let mode = data
+        .get("positionMode")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "PopDEX settings 缺少有效的 positionMode 字段".to_string())?;
+    match mode.to_ascii_lowercase().as_str() {
+        "hedge" => Ok(true),
+        "oneway" | "one_way" | "one-way" => Ok(false),
+        other => Err(format!("PopDEX settings 未知 positionMode={other}")),
+    }
+}
+
+pub(crate) fn should_use_stale_settings(
+    cached_elapsed: Option<Duration>,
+    max_stale: Duration,
+) -> bool {
+    cached_elapsed.is_some_and(|e| e < max_stale)
+}
+
 pub(crate) fn map_popdex_order_status(status: &str) -> OrderStatus {
     match status.to_ascii_lowercase().as_str() {
         "waittosend" | "pendingnew" | "newaccept" | "waittotrigger" | "open" | "new" => {
@@ -490,30 +511,36 @@ impl PopdexAdapter {
 
     pub(crate) async fn ensure_account_settings(&self) -> VenueResult<()> {
         const SETTINGS_TTL: Duration = Duration::from_secs(60);
-        let (fresh, had_cached) = {
+        const SETTINGS_MAX_STALE: Duration = Duration::from_secs(60 * 5);
+        let (fresh, cached_elapsed) = {
             let loaded_at = self
                 .settings_loaded_at
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            (
-                loaded_at.is_some_and(|t| t.elapsed() < SETTINGS_TTL),
-                loaded_at.is_some(),
-            )
+            let elapsed = loaded_at.map(|t| t.elapsed());
+            (elapsed.is_some_and(|e| e < SETTINGS_TTL), elapsed)
         };
         if fresh {
             return Ok(());
         }
+        let allow_stale = |err: String| -> VenueResult<()> {
+            if should_use_stale_settings(cached_elapsed, SETTINGS_MAX_STALE) {
+                let age_s = cached_elapsed.map(|e| e.as_secs()).unwrap_or(0);
+                tracing::warn!(
+                    "PopDEX 刷新账户持仓模式失败，暂用 {age_s}s 前缓存：{err}"
+                );
+                Ok(())
+            } else {
+                Err(VenueError::rejected(err))
+            }
+        };
         let url = format!(
             "{POPDEX_REST_URL}/api/v1/account/{}/settings",
             self.wallet_hex
         );
         match self.get_rest_json(&url).await {
-            Ok(v) => match unwrap_rest_data(&v, "settings") {
-                Ok(data) => {
-                    let is_hedge = data["positionMode"]
-                        .as_str()
-                        .map(|m| m.eq_ignore_ascii_case("Hedge"))
-                        .unwrap_or(false);
+            Ok(v) => match unwrap_rest_data(&v, "settings").and_then(parse_position_mode) {
+                Ok(is_hedge) => {
                     self.is_hedge_mode.store(is_hedge, Ordering::Relaxed);
                     *self
                         .settings_loaded_at
@@ -521,15 +548,9 @@ impl PopdexAdapter {
                         .unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
                     Ok(())
                 }
-                Err(e) if !had_cached => Err(VenueError::rejected(format!(
-                    "PopDEX 无法解析账户持仓模式设置：{e}"
-                ))),
-                Err(_) => Ok(()),
+                Err(e) => allow_stale(format!("PopDEX 无法解析账户持仓模式设置：{e}")),
             },
-            Err(e) if !had_cached => Err(VenueError::rejected(format!(
-                "PopDEX 无法获取账户持仓模式设置：{e}"
-            ))),
-            Err(_) => Ok(()),
+            Err(e) => allow_stale(format!("PopDEX 无法获取账户持仓模式设置：{e}")),
         }
     }
 
@@ -1107,5 +1128,27 @@ mod tests {
         let fps = parse_funding_payments(&fund_v, "ETHUSDT", 1773228700000).expect("funding");
         assert_eq!(fps.len(), 1);
         assert_eq!(fps[0].amount_usd, 2.15);
+    }
+
+    #[test]
+    fn position_mode_requires_valid_string_and_stale_cache_is_bounded() {
+        assert!(
+            parse_position_mode(&serde_json::json!({ "positionMode": "Hedge" })).unwrap()
+        );
+        assert!(
+            !parse_position_mode(&serde_json::json!({ "positionMode": "OneWay" })).unwrap()
+        );
+        assert!(parse_position_mode(&serde_json::json!({})).is_err());
+        assert!(parse_position_mode(&serde_json::json!({ "positionMode": null })).is_err());
+        assert!(parse_position_mode(&serde_json::json!({ "positionMode": 1 })).is_err());
+        assert!(parse_position_mode(&serde_json::json!({ "positionMode": "  " })).is_err());
+        assert!(parse_position_mode(&serde_json::json!({ "positionMode": "CrossMode" })).is_err());
+        assert!(!parse_position_mode(&serde_json::json!({ "positionMode": "one_way" })).unwrap());
+
+        let max_stale = Duration::from_secs(300);
+        assert!(!should_use_stale_settings(None, max_stale));
+        assert!(should_use_stale_settings(Some(Duration::from_secs(120)), max_stale));
+        assert!(!should_use_stale_settings(Some(Duration::from_secs(300)), max_stale));
+        assert!(!should_use_stale_settings(Some(Duration::from_secs(600)), max_stale));
     }
 }

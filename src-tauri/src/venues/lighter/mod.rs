@@ -300,6 +300,34 @@ const RH_FIELDS: &[CredentialField] = &[
     },
 ];
 
+impl LighterVenue {
+    fn check_index_bounds(&self, account_index: i64, api_key_index: i64) -> Result<(), String> {
+        use crate::venues::NumberViolation;
+        let fields = self.credentials();
+        if let Some(v) = crate::venues::check_number_bounds(account_index, &fields[0]) {
+            return Err(match v {
+                NumberViolation::BelowMin => "Account Index 须大于等于 1".to_string(),
+                _ => "Account Index 无效".to_string(),
+            });
+        }
+        if let Some(v) = crate::venues::check_number_bounds(api_key_index, &fields[1]) {
+            return Err(match v {
+                NumberViolation::BelowMin | NumberViolation::AboveMax => {
+                    if self.network == LighterNetwork::Robinhood {
+                        "RH Lighter API Key Index 须为 4–156 或 158–254".to_string()
+                    } else {
+                        "Lighter API Key Index 须在 4–254 之间".to_string()
+                    }
+                }
+                NumberViolation::Forbidden => {
+                    "RH Lighter 的 API Key Index 157 已保留，不可用".to_string()
+                }
+            });
+        }
+        Ok(())
+    }
+}
+
 #[async_trait]
 impl Venue for LighterVenue {
     fn id(&self) -> &'static str {
@@ -354,32 +382,11 @@ impl Venue for LighterVenue {
         &self,
         creds: &serde_json::Map<String, serde_json::Value>,
     ) -> Result<String, String> {
-        use crate::venues::NumberViolation;
-        let fields = self.credentials();
         let account_index =
             crate::accounts::require_index(creds, "account_index", "Account Index")?;
-        if let Some(v) = crate::venues::check_number_bounds(account_index, &fields[0]) {
-            return Err(match v {
-                NumberViolation::BelowMin => "Account Index 须大于等于 1".to_string(),
-                _ => "Account Index 无效".to_string(),
-            });
-        }
         let api_key_index =
             crate::accounts::require_index(creds, "api_key_index", "API Key Index")?;
-        if let Some(v) = crate::venues::check_number_bounds(api_key_index, &fields[1]) {
-            return Err(match v {
-                NumberViolation::BelowMin | NumberViolation::AboveMax => {
-                    if self.network == LighterNetwork::Robinhood {
-                        "RH Lighter API Key Index 须为 4–156 或 158–254".to_string()
-                    } else {
-                        "Lighter API Key Index 须在 4–254 之间".to_string()
-                    }
-                }
-                NumberViolation::Forbidden => {
-                    "RH Lighter 的 API Key Index 157 已保留，不可用".to_string()
-                }
-            });
-        }
+        self.check_index_bounds(account_index, api_key_index)?;
         crate::accounts::require_str(creds, "api_key_private_key", "API Key 私钥")?;
         Ok(format!(
             "Account #{account_index} · API key #{api_key_index}"
@@ -395,11 +402,14 @@ impl Venue for LighterVenue {
             .get("account_index")
             .and_then(|v| v.as_u64())
             .ok_or_else(|| "保存的凭证缺少 Account Index".to_string())?;
-        let api_key_index = creds
+        let account_index_i64 =
+            i64::try_from(index).map_err(|_| "Account Index 超出有效范围".to_string())?;
+        let api_key_index_i64 = creds
             .get("api_key_index")
             .and_then(|v| v.as_i64())
-            .ok_or_else(|| "保存的凭证缺少 API Key Index".to_string())?
-            as i32;
+            .ok_or_else(|| "保存的凭证缺少 API Key Index".to_string())?;
+        self.check_index_bounds(account_index_i64, api_key_index_i64)?;
+        let api_key_index = api_key_index_i64 as i32;
         let api_key = creds
             .get("api_key_private_key")
             .and_then(|v| v.as_str())
@@ -409,7 +419,7 @@ impl Venue for LighterVenue {
         let signer = Arc::new(LighterSigner::new(
             self.network.chain_id() as i32,
             api_key_index,
-            index as i64,
+            account_index_i64,
             api_key,
         )?);
         Ok(Arc::new(
@@ -507,5 +517,24 @@ mod tests {
             "api_key_private_key": "0xkey"
         }));
         assert!(LIGHTER.validate_credentials(&neg).is_err());
+    }
+
+    #[test]
+    fn check_index_bounds_enforces_mainnet_and_robinhood_rules() {
+        // Account index bounds
+        assert!(LIGHTER.check_index_bounds(0, 4).is_err());
+        assert!(LIGHTER.check_index_bounds(-1, 4).is_err());
+        assert!(LIGHTER.check_index_bounds(1, 4).is_ok());
+        // Mainnet api_key_index bounds (4-254)
+        assert!(LIGHTER.check_index_bounds(1, 3).is_err());
+        assert!(LIGHTER.check_index_bounds(1, 255).is_err());
+        assert!(LIGHTER.check_index_bounds(1, 157).is_ok());
+        // Robinhood api_key_index forbids 157
+        let err = LIGHTER_ROBINHOOD
+            .check_index_bounds(1, 157)
+            .expect_err("157 reserved on Robinhood");
+        assert!(err.contains("157"), "{err}");
+        assert!(LIGHTER_ROBINHOOD.check_index_bounds(1, 156).is_ok());
+        assert!(LIGHTER_ROBINHOOD.check_index_bounds(1, 158).is_ok());
     }
 }

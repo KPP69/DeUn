@@ -121,11 +121,16 @@ export const useLiveStore = create<S>((set, get) => {
     const batch = pending;
     pending = new Map();
     set((s) => {
-      const nextBooks = { ...s.books };
+      let nextBooks: Record<string, OrderBook> | null = null;
       batch.forEach((book, key) => {
-        nextBooks[key] = mergeBookUpdate(nextBooks[key], book);
+        const prev = (nextBooks ?? s.books)[key];
+        const merged = mergeBookUpdate(prev, book);
+        if (merged !== prev) {
+          if (nextBooks === null) nextBooks = { ...s.books };
+          nextBooks[key] = merged;
+        }
       });
-      return { books: nextBooks };
+      return nextBooks !== null ? { books: nextBooks } : s;
     });
   };
   const flushLive = () => {
@@ -134,16 +139,25 @@ export const useLiveStore = create<S>((set, get) => {
     const batch = pendingLive;
     pendingLive = new Map();
     set((s) => {
-      const nextLive = { ...s.live };
+      let nextLive: Record<string, AccountLive> | null = null;
       let nextRemovedAt: Record<string, number> | null = null;
       batch.forEach((acc, id) => {
-        nextLive[id] = mergeLiveUpdate(nextLive[id], acc);
+        const prev = (nextLive ?? s.live)[id];
+        const merged = mergeLiveUpdate(prev, acc);
+        if (merged !== prev) {
+          if (nextLive === null) nextLive = { ...s.live };
+          nextLive[id] = merged;
+        }
         if (id in s.removedAt) {
           if (nextRemovedAt === null) nextRemovedAt = { ...s.removedAt };
           delete nextRemovedAt[id];
         }
       });
-      return nextRemovedAt ? { live: nextLive, removedAt: nextRemovedAt } : { live: nextLive };
+      if (nextLive === null && nextRemovedAt === null) return s;
+      if (nextLive !== null && nextRemovedAt !== null) {
+        return { live: nextLive, removedAt: nextRemovedAt };
+      }
+      return nextLive !== null ? { live: nextLive } : { removedAt: nextRemovedAt! };
     });
   };
   return {

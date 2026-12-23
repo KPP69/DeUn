@@ -139,21 +139,23 @@ pub(crate) fn parse_symbol_specs(v: &Value) -> Result<Vec<PopdexMarketSpec>, Str
         if symbol.is_empty() {
             continue;
         }
+        let Some(tick_size) = opt_f64(&item["tickSize"]).filter(|x| *x > 0.0) else {
+            continue;
+        };
+        let Some(step_size) = opt_f64(&item["lotSize"]).filter(|x| *x > 0.0) else {
+            continue;
+        };
         out.push(PopdexMarketSpec {
             symbol_id,
             symbol: symbol.to_string(),
-            tick_size: opt_f64(&item["tickSize"])
-                .filter(|x| *x > 0.0)
-                .unwrap_or(0.01),
-            step_size: opt_f64(&item["lotSize"])
-                .filter(|x| *x > 0.0)
-                .unwrap_or(0.001),
+            tick_size,
+            step_size,
             min_qty: opt_f64(&item["minQty"])
                 .filter(|x| *x > 0.0)
-                .unwrap_or(0.001),
+                .unwrap_or(step_size),
             min_notional: opt_f64(&item["minNotional"])
                 .filter(|x| *x > 0.0)
-                .unwrap_or(5.0),
+                .unwrap_or(0.0),
         });
     }
     Ok(out)

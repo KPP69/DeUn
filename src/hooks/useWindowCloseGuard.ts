@@ -31,11 +31,26 @@ export function attachWindowCloseGuard(
       } else {
         unlisten = fn;
       }
+    })
+    .catch((err) => {
+      console.error(err);
     });
   return () => {
     disposed = true;
     unlisten?.();
   };
+}
+
+export async function confirmWindowClose(
+  allowCloseRef: { current: boolean },
+): Promise<void> {
+  allowCloseRef.current = true;
+  try {
+    await getCurrentWindow().destroy();
+  } catch (err) {
+    allowCloseRef.current = false;
+    throw err;
+  }
 }
 
 export function useWindowCloseGuard() {
@@ -50,8 +65,7 @@ export function useWindowCloseGuard() {
 
   const cancelClose = () => setCloseConfirmOpen(false);
   const confirmClose = async () => {
-    allowCloseRef.current = true;
-    await getCurrentWindow().destroy();
+    await confirmWindowClose(allowCloseRef);
   };
 
   return { closeConfirmOpen, cancelClose, confirmClose };

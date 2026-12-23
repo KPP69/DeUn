@@ -532,6 +532,29 @@ fn new_order_skeleton(
     }
 }
 
+fn find_closing_position_mark_price(
+    positions: &[crate::core::types::LivePosition],
+    symbol: &str,
+    side: &str,
+) -> Option<f64> {
+    positions
+        .iter()
+        .find(|p| {
+            if !p.symbol.eq_ignore_ascii_case(symbol) || !p.qty.is_finite() || p.qty.abs() <= 1e-12
+            {
+                return false;
+            }
+            let signed_qty = if p.side == "short" { -p.qty } else { p.qty };
+            if side == "sell" {
+                signed_qty > 0.0
+            } else {
+                signed_qty < 0.0
+            }
+        })
+        .map(|p| p.mark_price)
+        .filter(|px| px.is_finite() && *px > 0.0)
+}
+
 pub async fn place_order(deps: &ExecDeps, mut intent: PlaceIntent) -> Result<OrderInfo, String> {
     if intent.side != "buy" && intent.side != "sell" {
         return Err("下单方向只能是 buy 或 sell".to_string());
@@ -541,8 +564,8 @@ pub async fn place_order(deps: &ExecDeps, mut intent: PlaceIntent) -> Result<Ord
         other => return Err(format!("不支持的订单类型：{other}")),
     }
     if let Some(tp) = intent.trigger_px {
-        if intent.order_type == "post_only" {
-            return Err("post_only 不能与 triggerPx 同时使用".to_string());
+        if matches!(intent.order_type.as_str(), "post_only" | "ioc" | "fok") {
+            return Err(format!("{} 不能与 triggerPx 同时使用", intent.order_type));
         }
         if !tp.is_finite() || tp <= 0.0 {
             return Err("触发价必须大于 0".to_string());
@@ -563,24 +586,6 @@ pub async fn place_order(deps: &ExecDeps, mut intent: PlaceIntent) -> Result<Ord
     let (symbol, tick, step, min_notional) =
         resolve_tick_step(deps, &exchange_id, intent.symbol.trim(), true).await?;
 
-    if let Some(tp) = intent.trigger_px {
-        let reference_px = deps.sync.get_live(&intent.account_id).and_then(|live| {
-            live.positions
-                .iter()
-                .find(|p| p.symbol.eq_ignore_ascii_case(&symbol))
-                .map(|p| p.mark_price)
-                .filter(|px| px.is_finite() && *px > 0.0)
-        });
-        if reference_px.is_some() {
-            let is_long = intent.side == "sell";
-            match intent.tpsl.as_deref() {
-                Some("sl") => hedge::validate_tpsl_ordering(is_long, Some(tp), None, reference_px)?,
-                Some("tp") => hedge::validate_tpsl_ordering(is_long, None, Some(tp), reference_px)?,
-                _ => {}
-            }
-        }
-    }
-
     let (aligned_price, aligned_qty, aligned_trigger_px) =
         compute_aligned_order_prices(AlignOrderInput {
             price: intent.price,
@@ -596,6 +601,25 @@ pub async fn place_order(deps: &ExecDeps, mut intent: PlaceIntent) -> Result<Ord
             tick,
             step,
         })?;
+    if intent.reduce_only {
+        if let Some(tp) = aligned_trigger_px.and_then(|d| d.to_f64()) {
+            let reference_px = deps.sync.get_live(&intent.account_id).and_then(|live| {
+                find_closing_position_mark_price(&live.positions, &symbol, &intent.side)
+            });
+            if reference_px.is_some() {
+                let is_long = intent.side == "sell";
+                match intent.tpsl.as_deref() {
+                    Some("sl") => {
+                        hedge::validate_tpsl_ordering(is_long, Some(tp), None, reference_px)?
+                    }
+                    Some("tp") => {
+                        hedge::validate_tpsl_ordering(is_long, None, Some(tp), reference_px)?
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
     if !intent.reduce_only {
         if let Some(min) = min_notional {
             let notional = aligned_price
@@ -5515,5 +5539,45 @@ mod prop_tests {
             step: rust_decimal::Decimal::new(1, 3),
         });
         assert!(res.is_err());
+    }
+
+    #[test]
+    fn find_closing_position_mark_price_filters_flat_and_matches_closing_side() {
+        let mk_pos = |symbol: &str, side: &str, qty: f64, mark_price: f64| {
+            crate::core::types::LivePosition {
+                symbol: symbol.to_string(),
+                side: side.to_string(),
+                qty,
+                entry_price: mark_price,
+                mark_price,
+                unrealized_pnl: 0.0,
+                liquidation_price: None,
+                margin_used: None,
+                is_isolated: None,
+                leverage: None,
+                cum_funding_usd: None,
+            }
+        };
+        let positions = vec![
+            mk_pos("BTC", "long", 0.0, 90_000.0),
+            mk_pos("BTC", "short", 0.5, 91_000.0),
+            mk_pos("BTC", "long", 0.25, 92_000.0),
+            mk_pos("ETH", "long", 1.0, 3_000.0),
+        ];
+        // Closing a long with "sell" ignores flat long (90k) and short (91k), selects active long (92k).
+        assert_eq!(
+            super::find_closing_position_mark_price(&positions, "btc", "sell"),
+            Some(92_000.0)
+        );
+        // Closing a short with "buy" ignores flat long and active long, selects short (91k).
+        assert_eq!(
+            super::find_closing_position_mark_price(&positions, "BTC", "buy"),
+            Some(91_000.0)
+        );
+        // No short ETH position to close with "buy".
+        assert_eq!(
+            super::find_closing_position_mark_price(&positions, "ETH", "buy"),
+            None
+        );
     }
 }

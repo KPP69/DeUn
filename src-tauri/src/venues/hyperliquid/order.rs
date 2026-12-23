@@ -31,7 +31,7 @@ pub(crate) fn validate_hl_cloid(cloid: &str) -> Result<String, String> {
             "无效的 client_order_id：{cloid}（须为 0x + 32 位十六进制）"
         ));
     }
-    Ok(cloid.to_string())
+    Ok(cloid.to_ascii_lowercase())
 }
 
 /// Align a Hyperliquid order price to the venue's 5-sigfig & `6 - szDecimals`
@@ -1041,10 +1041,12 @@ impl ExchangeAdapter for HyperliquidAdapter {
     ) -> VenueResult<()> {
         let (_secret, agent_addr) = self.signing_key()?;
         let asset = self.resolve_asset(symbol).await?;
-        let (action_mp, action_json) = if order_id.starts_with("0x") {
+        let normalized_cloid: String;
+        let (action_mp, action_json) = if order_id.starts_with("0x") || order_id.starts_with("0X") {
+            normalized_cloid = validate_hl_cloid(order_id).map_err(VenueError::rejected)?;
             (
-                cancel_by_cloid_action_mp(asset, order_id),
-                cancel_by_cloid_action_json(asset, order_id),
+                cancel_by_cloid_action_mp(asset, &normalized_cloid),
+                cancel_by_cloid_action_json(asset, &normalized_cloid),
             )
         } else {
             let oid: u64 = order_id
@@ -1936,7 +1938,9 @@ mod prop_tests {
     #[test]
     fn validate_hl_cloid_requires_0x_and_32_hex_chars() {
         let good = "0x0123456789abcdefABCDEF0123456789";
-        assert_eq!(super::validate_hl_cloid(good).as_deref(), Ok(good));
+        let lower = "0x0123456789abcdefabcdef0123456789";
+        assert_eq!(super::validate_hl_cloid(good).as_deref(), Ok(lower));
+        assert!(super::validate_hl_cloid("0X0123456789abcdefABCDEF0123456789").is_err());
         assert!(super::validate_hl_cloid("0123456789abcdefABCDEF0123456789").is_err());
         assert!(super::validate_hl_cloid("0x1234").is_err());
         assert!(super::validate_hl_cloid("0x0123456789abcdefABCDEF012345678z").is_err());

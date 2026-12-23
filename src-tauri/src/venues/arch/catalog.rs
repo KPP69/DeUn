@@ -76,8 +76,9 @@ pub(crate) fn qty_to_lots(qty: f64, lots_per_unit: u64) -> Result<u64, String> {
         .map_err(|_| "quantity cannot be converted to decimal".to_string())?;
     let scaled = qty_dec
         .checked_mul(Decimal::from(lots_per_unit))
+        .and_then(|v| v.checked_add(Decimal::new(1, 12)))
         .ok_or_else(|| "quantity out of range for u64 lots".to_string())?
-        .round();
+        .trunc();
     if scaled < Decimal::ZERO {
         return Err("quantity out of range for u64 lots".into());
     }
@@ -494,6 +495,9 @@ mod tests {
         assert_eq!(qty_to_lots(0.29, 1000).unwrap(), 290);
         assert_eq!(qty_to_lots(0.1 + 0.2, 1000).unwrap(), 300);
         assert_eq!(qty_to_lots(1.005, 1000).unwrap(), 1005);
+        assert_eq!(qty_to_lots(0.1239, 1000).unwrap(), 123);
+        assert_eq!(qty_to_lots(0.3 - 0.1 - 0.1, 1000).unwrap(), 100);
+        assert_eq!(qty_to_lots(0.15 - 0.05, 1000).unwrap(), 100);
         assert!(qty_to_lots(-1.0, 1000).is_err());
         assert!(qty_to_lots(1.0, 0).is_err());
 

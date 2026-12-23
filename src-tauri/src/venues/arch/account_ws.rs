@@ -134,7 +134,7 @@ impl ArchAdapter {
                         &[fill],
                         self.sync.as_deref(),
                         false,
-                        false,
+                        true,
                         recv,
                         |_, _| {},
                     );

@@ -154,7 +154,7 @@ pub(crate) fn map_arch_http_error(status: reqwest::StatusCode, body: &str) -> Ve
     VenueError::UnknownOutcome(format!("Arch 请求异常（HTTP {code}）：{label}"))
 }
 
-fn check_arch_http_200_error(v: &Value, path: &str) -> VenueResult<()> {
+pub(crate) fn check_arch_http_200_error(v: &Value, path: &str) -> VenueResult<()> {
     for key in ["error", "reason", "code"] {
         if let Some(val) = v.get(key).filter(|x| !x.is_null()) {
             let msg = match val {
@@ -168,11 +168,32 @@ fn check_arch_http_200_error(v: &Value, path: &str) -> VenueResult<()> {
                 Value::Bool(false) => continue,
                 other => other.to_string(),
             };
-            if !msg.is_empty() {
-                return Err(VenueError::rejected(format!(
-                    "Arch {path} 拒单（{key}）：{msg}"
-                )));
+            if msg.is_empty() {
+                continue;
             }
+            if key == "code" && msg == "0" {
+                continue;
+            }
+            if key == "reason" {
+                let lower = msg.to_ascii_lowercase();
+                if matches!(
+                    lower.as_str(),
+                    "filled"
+                        | "ok"
+                        | "accepted"
+                        | "success"
+                        | "open"
+                        | "resting"
+                        | "placed"
+                        | "triggered"
+                        | "partially_filled"
+                ) {
+                    continue;
+                }
+            }
+            return Err(VenueError::rejected(format!(
+                "Arch {path} 拒单（{key}）：{msg}"
+            )));
         }
     }
     Ok(())
@@ -208,6 +229,16 @@ fn validate_arch_leverage(leverage: u32) -> Result<u32, String> {
     Ok(leverage.saturating_mul(100))
 }
 
+fn resolve_arch_trigger_limit_price(trig_is_mkt: bool, limit_px_atoms: u64) -> Result<u64, String> {
+    if trig_is_mkt {
+        return Ok(0);
+    }
+    if limit_px_atoms == 0 {
+        return Err("Arch 限价触发单必须指定大于 0 的执行价格".to_string());
+    }
+    Ok(limit_px_atoms)
+}
+
 /// Parse Arch `POST /v2/orders` JSON response into `Order`.
 pub(crate) fn parse_place_order_response(
     v: &Value,
@@ -236,7 +267,10 @@ pub(crate) fn parse_place_order_response(
                 .unwrap_or(0);
             let px_atoms = parse_u64_value(&f["price"]).unwrap_or(0);
             if lots > 0 && px_atoms > 0 {
-                let qty = lots_to_qty(lots as i64, spec.lots_per_unit);
+                let lots_i64 = i64::try_from(lots).map_err(|_| {
+                    VenueError::UnknownOutcome(format!("Arch 成交 lots 超出 i64 范围：{lots}"))
+                })?;
+                let qty = lots_to_qty(lots_i64, spec.lots_per_unit);
                 let px = atoms_per_lot_to_usd(px_atoms, spec.lots_per_unit, collateral_decimals);
                 filled_lots = filled_lots.saturating_add(lots);
                 notional_sum += qty * px;
@@ -244,7 +278,10 @@ pub(crate) fn parse_place_order_response(
         }
     }
 
-    let filled_quantity = lots_to_qty(filled_lots as i64, spec.lots_per_unit);
+    let filled_lots_i64 = i64::try_from(filled_lots).map_err(|_| {
+        VenueError::UnknownOutcome(format!("Arch 累计成交 lots 超出 i64 范围：{filled_lots}"))
+    })?;
+    let filled_quantity = lots_to_qty(filled_lots_i64, spec.lots_per_unit);
     let average_fill_price = (filled_quantity > 0.0).then(|| notional_sum / filled_quantity);
     let status = match status_str.as_str() {
         "filled" => OrderStatus::Filled,
@@ -271,7 +308,7 @@ pub(crate) fn parse_place_order_response(
             } else if filled_quantity > 0.0 {
                 OrderStatus::PartiallyFilled
             } else {
-                return Err(VenueError::rejected(
+                return Err(VenueError::UnknownOutcome(
                     "Arch 下单响应缺少 status 字段且无成交".to_string(),
                 ));
             }
@@ -282,14 +319,14 @@ pub(crate) fn parse_place_order_response(
             } else if filled_quantity > 0.0 {
                 OrderStatus::PartiallyFilled
             } else {
-                return Err(VenueError::rejected(format!(
+                return Err(VenueError::UnknownOutcome(format!(
                     "Arch 下单返回未知状态：{other}"
                 )));
             }
         }
     };
     if oid.is_empty() && status != OrderStatus::Filled {
-        return Err(VenueError::rejected(format!(
+        return Err(VenueError::UnknownOutcome(format!(
             "Arch 下单响应缺少 order_id（status={status_str}）"
         )));
     }
@@ -440,12 +477,14 @@ impl ExchangeAdapter for ArchAdapter {
             let above = trigger_above_direction(req.tpsl.as_deref(), is_buy)
                 .map_err(VenueError::rejected)?;
             let trig_is_mkt = req.trigger_is_market.or(req.is_market).unwrap_or(true);
+            let trig_limit_px = resolve_arch_trigger_limit_price(trig_is_mkt, limit_px_atoms)
+                .map_err(VenueError::rejected)?;
             (
                 ArchOrderKind::Trigger {
                     trigger_price,
                     above,
                 },
-                if trig_is_mkt { 0 } else { limit_px_atoms },
+                trig_limit_px,
                 now + TRIGGER_EXPIRY_MS,
             )
         } else {
@@ -900,6 +939,26 @@ mod tests {
         assert!(check_arch_http_200_error(&serde_json::json!({"reason": "halted"}), "/v2/orders").is_err());
         assert!(check_arch_http_200_error(&serde_json::json!({"code": 422}), "/v2/orders").is_err());
         assert!(check_arch_http_200_error(&serde_json::json!({"code": 0}), "/v2/orders").is_ok());
+        assert!(check_arch_http_200_error(&serde_json::json!({"code": "0"}), "/v2/orders").is_ok());
+        assert!(check_arch_http_200_error(&serde_json::json!({"code": " 0 "}), "/v2/orders").is_ok());
+        assert!(check_arch_http_200_error(&serde_json::json!({"code": "422"}), "/v2/orders").is_err());
+        for benign in [
+            "filled",
+            "ok",
+            "accepted",
+            "success",
+            "open",
+            "resting",
+            "placed",
+            "triggered",
+            "FILLED",
+        ] {
+            assert!(
+                check_arch_http_200_error(&serde_json::json!({"reason": benign}), "/v2/orders")
+                    .is_ok(),
+                "expected Ok for benign reason={benign}"
+            );
+        }
 
         let spec = ArchMarketSpec {
             market_id: 1,
@@ -924,21 +983,45 @@ mod tests {
             trigger_slippage_bps: None,
         };
 
-        for bad_status in ["rejected", "cancelled", "expired", "mystery", ""] {
-            let resp = serde_json::json!({ "status": bad_status, "order_id": 123 });
+        for rej_status in ["rejected", "cancelled", "expired"] {
+            let resp = serde_json::json!({ "status": rej_status, "order_id": 123 });
             assert!(
-                parse_place_order_response(&resp, &req, "cl-100".to_string(), "acc-1", "arch", &spec, 6)
-                    .is_err(),
-                "expected Err for status={bad_status}"
+                matches!(
+                    parse_place_order_response(&resp, &req, "cl-100".to_string(), "acc-1", "arch", &spec, 6),
+                    Err(VenueError::Rejected { .. })
+                ),
+                "expected Rejected for status={rej_status}"
             );
         }
 
-        // Missing order_id on non-filled status must fail.
+        for unknown_status in ["mystery", ""] {
+            let resp = serde_json::json!({ "status": unknown_status, "order_id": 123 });
+            assert!(
+                matches!(
+                    parse_place_order_response(&resp, &req, "cl-100".to_string(), "acc-1", "arch", &spec, 6),
+                    Err(VenueError::UnknownOutcome(_))
+                ),
+                "expected UnknownOutcome for status={unknown_status}"
+            );
+        }
+
+        // Missing order_id on non-filled status must return UnknownOutcome.
         let no_oid = serde_json::json!({ "status": "resting" });
-        assert!(
-            parse_place_order_response(&no_oid, &req, "cl-100".to_string(), "acc-1", "arch", &spec, 6)
-                .is_err()
-        );
+        assert!(matches!(
+            parse_place_order_response(&no_oid, &req, "cl-100".to_string(), "acc-1", "arch", &spec, 6),
+            Err(VenueError::UnknownOutcome(_))
+        ));
+
+        // Lots overflowing i64 must return UnknownOutcome instead of wrapping negative.
+        let overflow_lots = serde_json::json!({
+            "status": "filled",
+            "order_id": "1000",
+            "fills": [{ "size": (i64::MAX as u64) + 1, "price": 60_000_000u64 }]
+        });
+        assert!(matches!(
+            parse_place_order_response(&overflow_lots, &req, "cl-100".to_string(), "acc-1", "arch", &spec, 6),
+            Err(VenueError::UnknownOutcome(_))
+        ));
 
         // String-encoded fills must parse properly.
         let str_fills = serde_json::json!({
@@ -974,5 +1057,9 @@ mod tests {
 
         assert!(validate_arch_leverage(0).is_err());
         assert_eq!(validate_arch_leverage(10).unwrap(), 1000);
+
+        assert_eq!(resolve_arch_trigger_limit_price(true, 0).unwrap(), 0);
+        assert!(resolve_arch_trigger_limit_price(false, 0).is_err());
+        assert_eq!(resolve_arch_trigger_limit_price(false, 60_000_000).unwrap(), 60_000_000);
     }
 }

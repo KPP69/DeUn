@@ -65,12 +65,13 @@ pub(crate) fn extract_popdex_revert_code(receipt: &serde_json::Value) -> Option<
     let order_precompile_hex = format!("0x{}", hex::encode(ORDER_PRECOMPILE));
     let user_config_precompile_hex = format!("0x{}", hex::encode(USER_CONFIG_PRECOMPILE));
     for log in logs {
-        if let Some(addr) = log.get("address").and_then(|v| v.as_str()) {
-            if !addr.eq_ignore_ascii_case(&order_precompile_hex)
-                && !addr.eq_ignore_ascii_case(&user_config_precompile_hex)
-            {
-                continue;
-            }
+        let Some(addr) = log.get("address").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        if !addr.eq_ignore_ascii_case(&order_precompile_hex)
+            && !addr.eq_ignore_ascii_case(&user_config_precompile_hex)
+        {
+            continue;
         }
         let data = log.get("data").and_then(|v| v.as_str()).unwrap_or("");
         let hex = data
@@ -116,6 +117,24 @@ fn resolve_tif_strict(order_type_lower: &str) -> Result<u8, String> {
         "ioc" | "market" => Ok(TIF_IOC),
         other => Err(format!("PopDEX 不支持的非触发订单类型：{other}")),
     }
+}
+
+fn validate_popdex_trigger_inputs(
+    trigger_px: Option<f64>,
+    order_type_lower: &str,
+) -> Result<Option<f64>, String> {
+    let Some(p) = trigger_px else {
+        return Ok(None);
+    };
+    if !p.is_finite() || p <= 0.0 {
+        return Err(format!("触发价必须为大于 0 的有限数：{p}"));
+    }
+    if matches!(order_type_lower, "post_only" | "ioc" | "fok") {
+        return Err(format!(
+            "PopDEX 触发单不支持订单类型：{order_type_lower}"
+        ));
+    }
+    Ok(Some(p))
 }
 
 fn align_popdex_qty(raw_qty: f64, step_size: f64) -> Result<f64, String> {
@@ -424,7 +443,8 @@ impl ExchangeAdapter for PopdexAdapter {
         let qty_u256 = f64_to_u256_18(aligned_qty).map_err(VenueError::rejected)?;
 
         let (calldata, aligned_px_opt) = if let Some(raw_trigger_px) =
-            req.trigger_px.filter(|p| p.is_finite() && *p > 0.0)
+            validate_popdex_trigger_inputs(req.trigger_px, &order_type_lower)
+                .map_err(VenueError::rejected)?
         {
             let is_market_exec = req.trigger_is_market.or(req.is_market).unwrap_or(true);
             let aligned_trigger_px =
@@ -864,6 +884,22 @@ mod tests {
             }]
         });
         assert_eq!(extract_popdex_revert_code(&other_addr_receipt), None);
+        // Log missing address or non-string address must be ignored.
+        let missing_addr_receipt = serde_json::json!({
+            "status": "0x0",
+            "logs": [{
+                "data": receipt["logs"][0]["data"],
+            }]
+        });
+        assert_eq!(extract_popdex_revert_code(&missing_addr_receipt), None);
+        let non_str_addr_receipt = serde_json::json!({
+            "status": "0x0",
+            "logs": [{
+                "address": 12345,
+                "data": receipt["logs"][0]["data"],
+            }]
+        });
+        assert_eq!(extract_popdex_revert_code(&non_str_addr_receipt), None);
         // Log from USER_CONFIG_PRECOMPILE (0x...1009) must be decoded.
         let user_cfg_receipt = serde_json::json!({
             "status": "0x0",
@@ -873,6 +909,30 @@ mod tests {
             }]
         });
         assert_eq!(extract_popdex_revert_code(&user_cfg_receipt), Some(10012));
+    }
+
+    #[test]
+    fn popdex_trigger_inputs_reject_invalid_price_and_unsupported_order_type() {
+        assert_eq!(validate_popdex_trigger_inputs(None, "post_only").unwrap(), None);
+        assert!(validate_popdex_trigger_inputs(Some(0.0), "trigger").is_err());
+        assert!(validate_popdex_trigger_inputs(Some(-1.0), "trigger").is_err());
+        assert!(validate_popdex_trigger_inputs(Some(f64::NAN), "trigger").is_err());
+        assert!(validate_popdex_trigger_inputs(Some(f64::INFINITY), "trigger").is_err());
+        assert!(validate_popdex_trigger_inputs(Some(3000.0), "post_only").is_err());
+        assert!(validate_popdex_trigger_inputs(Some(3000.0), "ioc").is_err());
+        assert!(validate_popdex_trigger_inputs(Some(3000.0), "fok").is_err());
+        assert_eq!(
+            validate_popdex_trigger_inputs(Some(3000.0), "trigger").unwrap(),
+            Some(3000.0)
+        );
+        assert_eq!(
+            validate_popdex_trigger_inputs(Some(3000.0), "limit").unwrap(),
+            Some(3000.0)
+        );
+        assert_eq!(
+            validate_popdex_trigger_inputs(Some(3000.0), "market").unwrap(),
+            Some(3000.0)
+        );
     }
 
     #[test]
