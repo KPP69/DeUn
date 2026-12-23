@@ -65,7 +65,7 @@ export function applyLockedOrder(results: MarketInfo[], orderedKeys: string[]): 
 }
 
 const EMPTY_PAIR = <SplitPair left="—" right="—" leftClassName="text-ds-text-3" rightClassName="text-ds-text-3" />;
-const fundingToneCls = (v: number | null) => (v == null ? "text-ds-text-3" : v > 0 ? "text-ds-up" : v < 0 ? "text-ds-down" : "");
+const fundingToneCls = (v: number | null, threshold = 0) => (v == null || !Number.isFinite(v) ? "text-ds-text-3" : Math.abs(v) < threshold ? "" : v > 0 ? "text-ds-up" : v < 0 ? "text-ds-down" : "");
 
 /** Granular `React.memo` cells subscribing strictly to `s.books[bookKey]` to isolate WS ticks. */
 const MarketBookCells = React.memo(function MarketBookCells({
@@ -280,8 +280,8 @@ export default function DataPage() {
                         <SplitPair
                           left={m.funding1h == null ? "—" : fmtPct(m.funding1h * 100, 4, true)}
                           right={m.fundingApr == null ? "—" : fmtPct(m.fundingApr, 2, true)}
-                          leftClassName={fundingToneCls(m.funding1h)}
-                          rightClassName={fundingToneCls(m.fundingApr)}
+                          leftClassName={fundingToneCls(m.funding1h, 0.5e-6)}
+                          rightClassName={fundingToneCls(m.fundingApr, 0.005)}
                         />
                       ) : EMPTY_PAIR}
                     </td>

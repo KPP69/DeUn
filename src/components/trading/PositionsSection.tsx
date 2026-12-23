@@ -434,7 +434,7 @@ function RotationGroupCard({
         <>
           <div className="flex items-center gap-2 text-xs whitespace-nowrap">
             {netApr != null ? (
-              <span className={`font-semibold ${aprNeg ? "text-ds-down" : "text-ds-up"}`}>
+              <span className={`font-semibold ${aprNeg ? "text-ds-down" : netApr > 0 ? "text-ds-up" : "text-ds-text-2"}`}>
                 净年化 {netApr > 0 ? "+" : ""}{netApr.toFixed(1)}%
               </span>
             ) : (

@@ -107,7 +107,7 @@ input[type="number"] {
 /* Shared 6-track vertical grid for Trading -> Positions cards so parent & child rows align pixel-for-pixel. */
 .pos-grid {
   display: grid;
-  grid-template-columns: 144px 82px 104px minmax(360px, 1fr) 108px 84px;
+  grid-template-columns: 144px 82px 104px minmax(348px, 1fr) 108px 96px;
   align-items: center;
   column-gap: 12px;
   min-width: 0;

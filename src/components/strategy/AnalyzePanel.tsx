@@ -55,15 +55,26 @@ function KpiTile({ label, title, children }: { label: string; title?: string; ch
 }
 
 function StatusTag({ row }: { row: AutoPoolEntry }) {
-  const base = "inline-flex items-center px-2 py-0.5 rounded-ds-xs text-xs";
+  const base = "inline-flex items-center px-2 py-0.5 rounded-ds-xs text-xs whitespace-nowrap";
   if (row.isWarmup) return <span className={`${base} text-ds-text-3 border border-ds-line`}>预热 {row.minutes}/30m</span>;
   if (row.isTopHit) return <span className={`${base} font-semibold bg-ds-accent/12 text-ds-accent border border-ds-accent`}>首选命中</span>;
   if (row.qualified) return <span className={`${base} font-medium bg-ds-panel-2 text-ds-text-1 border border-ds-line-strong`}>合格</span>;
   if (row.drifting) {
-    const drift = fmtNum1(row.driftBps ?? 0);
-    return <span title={`近 2h 中枢相对 24h 偏离 ${drift} bps`} className={`${base} text-ds-text-3`}>漂移 {drift}</span>;
+    const drift = fmtNum1(row.driftBps);
+    return (
+      <span
+        title={drift === "—" ? "近 2h 中枢相对 24h 出现漂移" : `近 2h 中枢相对 24h 偏离 ${drift} bps`}
+        className={`${base} bg-ds-warn/10 text-ds-warn border border-ds-warn/30`}
+      >
+        {drift === "—" ? "价差漂移" : `价差漂移 ${drift}`}
+      </span>
+    );
   }
-  return <span className={`${base} text-ds-text-3`}>{!row.upperOk && !row.lowerOk ? "双轨不足" : !row.upperOk ? "上轨不足" : "下轨不足"}</span>;
+  return (
+    <span className={`${base} bg-ds-warn/10 text-ds-warn border border-ds-warn/30`}>
+      {!row.upperOk && !row.lowerOk ? "双轨不足" : !row.upperOk ? "上轨不足" : "下轨不足"}
+    </span>
+  );
 }
 
 function TierMatrix({ tiers, minUpper, minLower }: { tiers: TriggerTier[]; minUpper?: number; minLower?: number }) {

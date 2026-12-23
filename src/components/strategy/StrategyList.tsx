@@ -20,6 +20,7 @@ const PENDING_ACTION_META = {
 } as const;
 
 const PAIR_GRID = "grid grid-cols-[48px_minmax(120px,1.1fr)_minmax(170px,1.6fr)_minmax(220px,2.2fr)_minmax(108px,1fr)_204px] items-center gap-x-3 px-4";
+const ACTION_GRID = "grid grid-cols-[70px_70px_48px] items-center gap-x-2 whitespace-nowrap";
 
 function legLine(tag: "A 腿" | "B 腿", leg: LegRef, names: Record<string, string>, accountMap: Map<string, AccountView>, dim: boolean) {
   const acc = accountMap.get(leg.accountId);
@@ -52,8 +53,14 @@ export function phaseMeta(
   }
   if (!v.enabled) return { label: "已停用", tone: "neutral", sub: null };
   if (!masterEnabled) return { label: "整组暂停", tone: "neutral", sub: null };
+  if (v.statusPhase === "waiting") {
+    return { label: "锁仓待命", tone: "info", sub: v.statusNote || "同组其他策略持仓中" };
+  }
   if (v.statusPhase === "recording") {
-    return { label: v.statusNote?.startsWith("预热 ") ? "预热中" : "录制中", tone: "info", sub: v.statusNote || null };
+    if (v.statusNote?.startsWith("预热 ")) {
+      return { label: v.statusNote, tone: "info", sub: null };
+    }
+    return { label: "录制中", tone: "info", sub: v.statusNote || null };
   }
   return { label: "监控中", tone: "info", sub: null };
 }
@@ -62,7 +69,7 @@ const DANGER_PHASES = new Set(["holding", "trading", "rescuing", "reconciling", 
 
 export const PHASE_LABELS: Record<string, string> = {
   holding: "持仓中", trading: "下单中", rescuing: "补平中", reconciling: "对账中",
-  paused: "暂停保护", recording: "录制中", monitoring: "监控中", disabled: "已停用", idle: "空闲",
+  paused: "暂停保护", waiting: "锁仓待命", recording: "录制中", monitoring: "监控中", disabled: "已停用", idle: "空闲",
 };
 
 export function dangerExposureSummary(targets: readonly StrategyView[], pair?: StrategyPairView | null): string | null {
@@ -135,12 +142,13 @@ function SubStrategyRow({
           onChange={(next) => (next ? void onToggle(v, true) : onPending({ kind: "disableSub", pairId: pair.id, subId: v.id }))}
         />
       </div>
-      <div className="flex items-center gap-1.5 min-w-0">
-        <span className="shrink-0"><Badge tone={pm.tone}>{pm.label}</Badge></span>
-        {pm.sub && (
+      <div className="flex items-center min-w-0">
+        {pm.sub ? (
           <Tooltip content={pm.sub}>
-            <span className={`truncate text-xs num ${pm.tone === "down" ? "text-ds-down" : pm.tone === "warn" ? "text-ds-warn" : "text-ds-text-3"}`}>{pm.sub}</span>
+            <span className="inline-flex shrink-0 cursor-help"><Badge tone={pm.tone}>{pm.label}</Badge></span>
           </Tooltip>
+        ) : (
+          <span className="inline-flex shrink-0"><Badge tone={pm.tone}>{pm.label}</Badge></span>
         )}
       </div>
       <div className="flex items-center gap-1.5 min-w-0 overflow-hidden whitespace-nowrap">
@@ -164,9 +172,14 @@ function SubStrategyRow({
         <div className={`num text-[13px] leading-tight ${v.ordersPlaced > 0 ? `font-semibold ${dim ? "text-ds-text-2" : "text-ds-text-1"}` : "text-ds-text-3"}`}>{v.ordersPlaced}</div>
         <div className="num text-xs text-ds-text-3 mt-0.5 whitespace-nowrap">{fmtClock(v.lastEvalMs)}</div>
       </div>
-      <div className="flex items-center justify-start gap-1 whitespace-nowrap">
-        <Button size="sm" variant="ghost" onClick={() => onEdit(v)} disabled={isDeleting}>编辑</Button>
-        <Button size="sm" variant="ghost-danger" loading={deletingId === v.id} disabled={isDeleting} onClick={() => onPending({ kind: "deleteSub", pairId: pair.id, subId: v.id })}>删除</Button>
+      <div className={ACTION_GRID}>
+        <span />
+        <div className="flex items-center">
+          <Button size="sm" variant="ghost" onClick={() => onEdit(v)} disabled={isDeleting}>编辑</Button>
+        </div>
+        <div className="flex items-center justify-center">
+          <Button size="sm" variant="ghost-danger" loading={deletingId === v.id} disabled={isDeleting} onClick={() => onPending({ kind: "deleteSub", pairId: pair.id, subId: v.id })}>删除</Button>
+        </div>
       </div>
     </div>
   );
@@ -308,10 +321,16 @@ export default function StrategyList({
                       {pair.leaseSymbol ? `持仓 ${displaySymbol(pair.leaseSymbol)}` : pair.persistedActiveSymbol ? `残留 ${displaySymbol(pair.persistedActiveSymbol)}` : "空仓"}
                     </div>
                   </div>
-                  <div className="flex items-center justify-start gap-1.5 whitespace-nowrap">
-                    <Button size="sm" variant="secondary" disabled={isDeletingPair || !onAddStrategy} onClick={() => onAddStrategy?.(pair)}>添加策略</Button>
-                    <Button size="sm" variant="secondary" loading={analyzingId === pair.id} disabled={pair.strategies.length === 0 || isDeletingPair || !onAnalyzePair} onClick={() => onAnalyzePair?.(pair)}>信号数据</Button>
-                    <Button size="sm" variant="ghost-danger" loading={isDeletingPair} disabled={isDeletingPair || !onDeletePair} onClick={() => setPendingAction({ kind: "deletePair", pairId: pair.id })}>删除</Button>
+                  <div className={ACTION_GRID}>
+                    <div className="flex items-center">
+                      <Button size="sm" variant="secondary" disabled={isDeletingPair || !onAddStrategy} onClick={() => onAddStrategy?.(pair)}>添加策略</Button>
+                    </div>
+                    <div className="flex items-center">
+                      <Button size="sm" variant="secondary" loading={analyzingId === pair.id} disabled={pair.strategies.length === 0 || isDeletingPair || !onAnalyzePair} onClick={() => onAnalyzePair?.(pair)}>信号数据</Button>
+                    </div>
+                    <div className="flex items-center justify-center">
+                      <Button size="sm" variant="ghost-danger" loading={isDeletingPair} disabled={isDeletingPair || !onDeletePair} onClick={() => setPendingAction({ kind: "deletePair", pairId: pair.id })}>删除</Button>
+                    </div>
                   </div>
                 </div>
 
@@ -320,7 +339,7 @@ export default function StrategyList({
                 ) : (
                   <div>
                     <div className={`${PAIR_GRID} py-2 border-b border-ds-line/70 bg-ds-bg-2/20 text-[11px] font-medium text-ds-text-3`}>
-                      <div>启用</div><div>状态</div><div>策略与标的</div><div>核心参数</div><div className="text-left">执行</div><div>操作</div>
+                      <div>启用</div><div>状态</div><div>策略与标的</div><div>核心参数</div><div className="text-left">执行</div><div className={ACTION_GRID}><span /><span /><span className="text-center">操作</span></div>
                     </div>
                     <div className="divide-y divide-ds-line/50">
                       {pair.strategies.map((v) => (

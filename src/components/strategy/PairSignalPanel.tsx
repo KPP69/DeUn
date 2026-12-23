@@ -44,11 +44,10 @@ const isUnfeasibleCandidate = (c: ArbiterCandidate) => {
   return c.statusLabel === "无法回本" || (c.tier === "C" && (!Number.isFinite(c.expectedHoldHours) || c.expectedHoldHours <= 0));
 };
 
-function tierBadge(c: ArbiterCandidate): { label: string; tone: "up" | "info" | "warn" | "down" | "neutral" } {
+export function tierBadge(c: ArbiterCandidate): { label: string; tone: "up" | "info" | "warn" | "down" | "neutral" } {
   if (c.tier === "P") return { label: "持仓中", tone: "up" };
   if (c.tier === "A") {
-    const rawLabel = c.statusLabel || (c.actionableNow ? "可开仓" : "达标待触发");
-    const label = !c.actionableNow && rawLabel.includes("此刻可开仓") ? "达标待触发" : rawLabel;
+    const label = c.statusLabel || (c.actionableNow ? "可开仓" : "达标待触发");
     return { label, tone: c.actionableNow ? "up" : "info" };
   }
   if (c.tier === "B") return { label: c.statusLabel || "观察中", tone: "neutral" };
@@ -63,8 +62,8 @@ const isMissingDepthOrBook = (c: ArbiterCandidate) => {
   return s.includes("缺盘口") || s.includes("盘口缺失") || s.includes("盘口过期") || s.includes("深度不足") || s.includes("深度缺");
 };
 
-const shouldHideEv = (c: ArbiterCandidate) =>
-  isWarmupCandidate(c) || isMissingDepthOrBook(c) || isUnfeasibleCandidate(c);
+export const shouldHideEv = (c: ArbiterCandidate) =>
+  isWarmupCandidate(c) || isMissingDepthOrBook(c);
 
 const evTone = (v: number, hide: boolean): "up" | "down" | "muted" =>
   hide || !Number.isFinite(v) ? "muted" : v < -1e-6 ? "down" : v > 1e-6 ? "up" : "muted";

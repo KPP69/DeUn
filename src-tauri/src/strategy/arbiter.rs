@@ -961,17 +961,12 @@ pub fn adapt_spread_auto_candidates_with_opts(
                 proof_items.push(ProofItem {
                     label: "实时持仓账本".to_string(),
                     value: format!(
-                        "{:.4} · ${:.0}/腿 · 浮盈 ${:+.2}",
+                        "{:.4} · ${:.0}/腿 · 浮盈 {}",
                         h.qty_base.abs(),
                         h.notional_per_leg_usd.max(0.0),
-                        h.unrealized_pnl_usd
+                        fmt_signed_usd_pnl(h.unrealized_pnl_usd)
                     ),
-                    tone: if h.unrealized_pnl_usd >= 0.0 {
-                        "up"
-                    } else {
-                        "down"
-                    }
-                    .to_string(),
+                    tone: pnl_tone(h.unrealized_pnl_usd).to_string(),
                 });
             }
             proof_items.push(ProofItem {
@@ -1220,17 +1215,12 @@ pub fn adapt_spread_manual_candidate_with_opts(
         proof_items.push(ProofItem {
             label: "实时持仓账本".to_string(),
             value: format!(
-                "{:.4} · ${:.0}/腿 · 浮盈 ${:+.2}",
+                "{:.4} · ${:.0}/腿 · 浮盈 {}",
                 h.qty_base.abs(),
                 h.notional_per_leg_usd.max(0.0),
-                h.unrealized_pnl_usd
+                fmt_signed_usd_pnl(h.unrealized_pnl_usd)
             ),
-            tone: if h.unrealized_pnl_usd >= 0.0 {
-                "up"
-            } else {
-                "down"
-            }
-            .to_string(),
+            tone: pnl_tone(h.unrealized_pnl_usd).to_string(),
         });
     }
     proof_items.push(ProofItem {
@@ -1277,6 +1267,71 @@ pub fn adapt_spread_manual_candidate_with_opts(
         proof_items,
         native_tab: "spread".to_string(),
     }
+}
+
+/// Format signed USD PnL as `+$1.23`, `-$1.23`, `$0.00`, or `—` (never `$+1.23` or `$-1.23`).
+fn fmt_signed_usd_pnl(v: f64) -> String {
+    if !v.is_finite() {
+        return "—".to_string();
+    }
+    if v.abs() < 0.005 {
+        return "$0.00".to_string();
+    }
+    if v > 0.0 {
+        format!("+${:.2}", v)
+    } else {
+        format!("-${:.2}", v.abs())
+    }
+}
+
+/// Color tone for signed USD PnL: neutral when rounded value displays as `$0.00`.
+fn pnl_tone(v: f64) -> &'static str {
+    if !v.is_finite() || v.abs() < 0.005 {
+        "neutral"
+    } else if v > 0.0 {
+        "up"
+    } else {
+        "down"
+    }
+}
+
+/// Unified 5-tier status badge classifier for rotation signals (shared taxonomy with `RotationSignalView.tsx`):
+/// Tier 2 (Data completeness): `缺盘口` > `深度缺`
+/// Tier 3 (Economic feasibility): `无正差` > `无法回本`
+/// Tier 4 (Risk & parameter gates, scanning all `block_reasons`): `超走廊` > `走廊不足` > `基差大` > `仓位小` > `年化低` > `风控拦截`
+pub(crate) fn classify_rotation_block_label(
+    r: &crate::strategy::rotation::signal::RotationSignalRow,
+    unfeasible: bool,
+) -> &'static str {
+    let has_reason = |needle: &str| r.block_reasons.iter().any(|s| s.contains(needle));
+    if !r.has_fresh_book || has_reason("盘口缺失") || has_reason("过期") {
+        return "缺盘口";
+    }
+    if r.depth_cost_bps.is_none() || has_reason("深度不足") {
+        return "深度缺";
+    }
+    if (r.gross_apr_pct.is_finite() && r.gross_apr_pct <= 0.0) || has_reason("毛年化") {
+        return "无正差";
+    }
+    if unfeasible || has_reason("回本") || has_reason("预期净值") {
+        return "无法回本";
+    }
+    if has_reason("极端滑点") || has_reason("偿付") {
+        return "超走廊";
+    }
+    if has_reason("安全走廊") || has_reason("走廊") {
+        return "走廊不足";
+    }
+    if has_reason("基差") {
+        return "基差大";
+    }
+    if has_reason("最小下单") || has_reason("步长") {
+        return "仓位小";
+    }
+    if has_reason("净年化") {
+        return "年化低";
+    }
+    "风控拦截"
 }
 
 /// Layer 2 Read-Only Adapter: convert native `rotation` signal report into `ArbiterCandidate`s.
@@ -1405,11 +1460,7 @@ pub fn adapt_rotation_candidates_with_holding(
                     Some("开关未启用，不参与实盘竞标".to_string()),
                 )
             } else if missing_depth {
-                let status = if !r.has_fresh_book {
-                    "盘口缺失"
-                } else {
-                    "深度不足"
-                };
+                let status = classify_rotation_block_label(r, false);
                 let reason = if !r.block_reasons.is_empty() {
                     r.block_reasons.join("；")
                 } else if !r.has_fresh_book {
@@ -1418,24 +1469,37 @@ pub fn adapt_rotation_candidates_with_holding(
                     "实时盘口深度不足，无法估算成本".to_string()
                 };
                 ("C".to_string(), status.to_string(), Some(reason))
+            } else if r.gross_apr_pct.is_finite() && r.gross_apr_pct <= 0.0 {
+                let reason = if !r.block_reasons.is_empty() {
+                    r.block_reasons.join("；")
+                } else {
+                    "双腿费率差无正向收益".to_string()
+                };
+                ("C".to_string(), "无正差".to_string(), Some(reason))
             } else if unfeasible {
+                let extra = if r.block_reasons.is_empty() {
+                    String::new()
+                } else {
+                    format!("（{}）", r.block_reasons.join("；"))
+                };
                 (
                     "C".to_string(),
                     "无法回本".to_string(),
                     Some(format!(
-                        "每小时净费率差 +{spread_str} bps，覆盖不了 {cost_str} bps 开平总成本，无法回本"
+                        "每小时净费率差 +{spread_str} bps，覆盖不了 {cost_str} bps 开平总成本，无法回本{extra}"
                     )),
                 )
             } else if !r.tradable {
+                let status = classify_rotation_block_label(r, false);
                 let reason = if r.block_reasons.is_empty() {
                     "未通过轮换准入门槛".to_string()
                 } else {
                     r.block_reasons.join("；")
                 };
-                ("C".to_string(), "风控拦截".to_string(), Some(reason))
+                ("C".to_string(), status.to_string(), Some(reason))
             } else if !(expected_net_usd.is_finite() && expected_net_usd >= 0.0) {
                 let reason = if expected_net_usd.is_finite() {
-                    format!("预计单次净赚为负 (${:.2})", expected_net_usd)
+                    format!("预计单次净赚为负 ({})", fmt_signed_usd_pnl(expected_net_usd))
                 } else {
                     "预计单次净赚异常".to_string()
                 };
@@ -1468,17 +1532,12 @@ pub fn adapt_rotation_candidates_with_holding(
                     proof_items.push(ProofItem {
                         label: "实时持仓账本".to_string(),
                         value: format!(
-                            "{:.4} · ${:.0}/腿 · 浮盈 ${:+.2}",
+                            "{:.4} · ${:.0}/腿 · 浮盈 {}",
                             h.qty_base.abs(),
                             h.notional_per_leg_usd.max(0.0),
-                            h.unrealized_pnl_usd
+                            fmt_signed_usd_pnl(h.unrealized_pnl_usd)
                         ),
-                        tone: if h.unrealized_pnl_usd >= 0.0 {
-                            "up"
-                        } else {
-                            "down"
-                        }
-                        .to_string(),
+                        tone: pnl_tone(h.unrealized_pnl_usd).to_string(),
                     });
                 } else if let Some(notional) = holding_notional_opt {
                     let qty_part = holding_qty_opt
@@ -2912,5 +2971,114 @@ mod tests {
         assert!((anchor.m_vol - 4.0).abs() < 1e-6);
         assert!((anchor.m_profit - 20.0).abs() < 1e-6);
     }
-}
 
+    #[test]
+    fn rotation_block_label_follows_unified_5_tier_priority_and_pnl_format() {
+        assert_eq!(fmt_signed_usd_pnl(1.234), "+$1.23");
+        assert_eq!(fmt_signed_usd_pnl(-1.234), "-$1.23");
+        assert_eq!(fmt_signed_usd_pnl(0.002), "$0.00");
+        assert_eq!(fmt_signed_usd_pnl(-0.002), "$0.00");
+        assert_eq!(fmt_signed_usd_pnl(f64::NAN), "—");
+        assert_eq!(pnl_tone(0.002), "neutral");
+        assert_eq!(pnl_tone(-0.002), "neutral");
+        assert_eq!(pnl_tone(0.01), "up");
+        assert_eq!(pnl_tone(-0.01), "down");
+
+        let mut row = crate::strategy::rotation::signal::RotationSignalRow {
+            symbol: "ETH".into(),
+            leg_a_symbol: "ETH".into(),
+            leg_b_symbol: "ETH-USD".into(),
+            direction: "longAShortB".into(),
+            direction_label: "多A空B".into(),
+            tradable: false,
+            block_reasons: vec![],
+            rank_score: 0.0,
+            rate_a_1h_bps: 0.0,
+            rate_b_1h_bps: 2.0,
+            gross_spread_1h_bps: 2.0,
+            gross_apr_pct: 20.0,
+            net_apr_pct: 5.0,
+            next_apr_pct: None,
+            next_funding_time_ms: None,
+            round_trip_fee_bps: 5.0,
+            breakeven_hours: Some(3.0),
+            floor_rate_warning: false,
+            mark_px: 2000.0,
+            safe_leverage: 3.0,
+            corridor_pct: 2.0,
+            close_corridor_pct: 1.0,
+            upper_liq_px: 2040.0,
+            lower_liq_px: 1960.0,
+            target_notional_usd: 1000.0,
+            target_qty: 0.5,
+            basis_bps: Some(10.0),
+            raw_basis_bps: Some(10.0),
+            depth_cost_bps: Some(1.0),
+            volume_24h_usd: Some(1e7),
+            maker_leg_label: "A 腿 Maker".into(),
+            recv_next_funding_ms: None,
+            pay_next_funding_ms: None,
+            elastic_tp_bps: 1.0,
+            auto_hold_min: 5.0,
+            auto_hold_max: 60.0,
+            auto_maker_timeout_sec: 15.0,
+            volume_score: 0.5,
+            funding_score: 0.5,
+            auto_depth_cap_bps: 5.0,
+            expected_net_usd: 2.0,
+            effective_cost_bps: 6.0,
+            stress_cost_bps: 8.0,
+            optimal_qty_ratio: 1.0,
+            optimal_hold_hours: 6.0,
+            diffusion_horizon_hours: 24.0,
+            expected_net_bps: 20.0,
+            has_fresh_book: true,
+            is_active_holding: false,
+            active_holding_notional_usd: None,
+            active_holding_qty: None,
+            active_effective_leverage: None,
+        };
+
+        // Tier 2: missing book > missing depth > economic > risk
+        row.has_fresh_book = false;
+        row.block_reasons = vec!["当前基差 350.0 bps 超过 300 bps 上限".into()];
+        assert_eq!(classify_rotation_block_label(&row, true), "缺盘口");
+
+        row.has_fresh_book = true;
+        row.depth_cost_bps = None;
+        assert_eq!(classify_rotation_block_label(&row, true), "深度缺");
+
+        // Tier 3: zero gross APR > unfeasible > risk (even when risk reason is first!)
+        row.depth_cost_bps = Some(1.0);
+        row.gross_apr_pct = 0.0;
+        assert_eq!(classify_rotation_block_label(&row, true), "无正差");
+
+        row.gross_apr_pct = 20.0;
+        assert_eq!(classify_rotation_block_label(&row, true), "无法回本");
+
+        // Tier 4: scans ALL block_reasons (not just [0]) and maps corridor < min to 走廊不足
+        row.block_reasons = vec![
+            "净年化 2.0% < 门槛 5.0%".into(),
+            "安全走廊 2.00% < 下限 3.00%".into(),
+        ];
+        assert_eq!(classify_rotation_block_label(&row, false), "走廊不足");
+
+        row.block_reasons = vec![
+            "净年化 2.0% < 门槛 5.0%".into(),
+            "当前基差 350.0 bps 超过 300 bps 上限".into(),
+        ];
+        assert_eq!(classify_rotation_block_label(&row, false), "基差大");
+
+        row.block_reasons = vec!["极端滑点 300.0 bps 超走廊偿付上限 150.0 bps".into()];
+        assert_eq!(classify_rotation_block_label(&row, false), "超走廊");
+
+        row.block_reasons = vec!["名义价值 5 USD < 最小下单 10 USD".into()];
+        assert_eq!(classify_rotation_block_label(&row, false), "仓位小");
+
+        row.block_reasons = vec!["净年化 2.0% < 门槛 5.0%".into()];
+        assert_eq!(classify_rotation_block_label(&row, false), "年化低");
+
+        row.block_reasons = vec!["其他未知风控规则".into()];
+        assert_eq!(classify_rotation_block_label(&row, false), "风控拦截");
+    }
+}

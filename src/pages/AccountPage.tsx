@@ -15,7 +15,7 @@ import {
   trCls,
 } from "../components/ui";
 import { useVenueSchemas } from "../hooks/useVenueSchemas";
-import { fmtUsd } from "../lib/format";
+import { fmtFeePair, fmtUsd } from "../lib/format";
 import type { AccountView } from "../lib/types";
 import { useAccountStore } from "../store/useAccountStore";
 import { useAccountUiStore } from "../store/useAccountUiStore";
@@ -31,7 +31,7 @@ const STATUS_META: Record<string, [string, "up" | "info" | "down" | "neutral"]> 
   disconnected: ["已断开", "neutral"],
 };
 const HEADERS = ["名称", "交易所", "状态", "权益", "可用", "操作"];
-const COL_WIDTHS: (number | string)[] = ["24%", "18%", "14%", "14%", "14%", "16%"];
+const COL_WIDTHS: (number | string)[] = ["22%", "18%", "14%", "14%", "14%", "18%"];
 
 /**
  * Permutation-invariant portfolio equity summary with `walletKey` deduplication.
@@ -127,7 +127,7 @@ const AccountRow = memo(function AccountRow({
       </td>
       <td className={`${tdClsCompact} leading-tight`}>
         <span className="block">{venueName}</span>
-        <span className="block text-xs text-ds-text-3 num mt-0.5">M {a.makerFeePct ?? 0}% / T {a.takerFeePct ?? 0}%</span>
+        <span className="block text-xs text-ds-text-3 num mt-0.5">{fmtFeePair(a.makerFeePct, a.takerFeePct)}</span>
       </td>
       <td className={tdClsCompact}>
         <div className="inline-flex items-center justify-start gap-1.5 whitespace-nowrap">

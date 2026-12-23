@@ -83,9 +83,19 @@ describe("StrategyList phaseMeta status stratification", () => {
       sub: null,
     });
     expect(phaseMeta({ ...base, statusPhase: "recording", statusNote: "预热 12/20" })).toEqual({
-      label: "预热中",
+      label: "预热 12/20",
       tone: "info",
-      sub: "预热 12/20",
+      sub: null,
+    });
+    expect(phaseMeta({ ...base, statusPhase: "waiting", statusNote: "锁仓暂停：同组费率轮换持仓 BTC 中" })).toEqual({
+      label: "锁仓待命",
+      tone: "info",
+      sub: "锁仓暂停：同组费率轮换持仓 BTC 中",
+    });
+    expect(phaseMeta({ ...base, statusPhase: "waiting" })).toEqual({
+      label: "锁仓待命",
+      tone: "info",
+      sub: "同组其他策略持仓中",
     });
     expect(phaseMeta({ ...base, statusPhase: "recording", statusNote: "已录 11 个" })).toEqual({
       label: "录制中",
@@ -105,7 +115,7 @@ describe("StrategyList phaseMeta status stratification", () => {
         fc.boolean(),
         fc.boolean(),
         fc.boolean(),
-        fc.constantFrom("idle", "monitoring", "recording", "holding", "trading", "rescuing", "reconciling", "paused"),
+        fc.constantFrom("idle", "monitoring", "waiting", "recording", "holding", "trading", "rescuing", "reconciling", "paused"),
         fc.option(fc.string({ minLength: 1, maxLength: 20 }), { nil: null }),
         fc.option(fc.constantFrom("BTC", "ETH", "SOL"), { nil: null }),
         (enabled, masterEnabled, hasLease, statusPhase, lastError, activeSymbol) => {

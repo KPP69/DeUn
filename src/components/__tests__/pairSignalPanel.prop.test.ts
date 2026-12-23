@@ -10,7 +10,9 @@ import {
   fmtSignedUsdEv,
   fmtUsd,
 } from "../../lib/format";
-import { buildRotationVerdict, shortBlockLabel } from "../strategy/rotation/RotationSignalView";
+import { shouldHideEv } from "../strategy/PairSignalPanel";
+import { buildRotationVerdict, isRowUnfeasible, shortBlockLabel } from "../strategy/rotation/RotationSignalView";
+import type { ArbiterCandidate } from "../../lib/types";
 import type { RotationSignalRow } from "../../lib/types";
 
 const BANNED_SUBSTRINGS = ["NaN", "Infinity", "-$0.00", "-0 bps", "null", "undefined"];
@@ -127,23 +129,71 @@ describe("fmtSignedUsdEv micro-loss clarity & RotationSignalView verdict (P1-9)"
     expect(verdict).not.toContain("预计亏 -$");
     expect(verdict).toContain("回本 30h > 生存期 10h");
 
+    // Unified 5-tier priority: unfeasible (Tier 3) outranks risk gates (Tier 4)
     expect(
       shortBlockLabel({
         ...unfeasRow,
         blockReasons: ["基差过大 30 bps"],
       }),
+    ).toBe("无法回本");
+
+    // Feasible row blocked only by Tier 4 risk gates (scans ALL blockReasons, not just [0])
+    const feasibleBlocked = {
+      ...unfeasRow,
+      expectedNetBps: 5,
+      breakevenHours: 2,
+      diffusionHorizonHours: 24,
+    };
+    expect(
+      shortBlockLabel({
+        ...feasibleBlocked,
+        blockReasons: ["净年化 2.0% < 门槛 5.0%", "安全走廊 2.00% < 下限 3.00%"],
+      }),
+    ).toBe("走廊不足");
+    expect(
+      shortBlockLabel({
+        ...feasibleBlocked,
+        blockReasons: ["净年化 2.0% < 门槛 5.0%", "基差过大 30 bps"],
+      }),
     ).toBe("基差大");
     expect(
       shortBlockLabel({
-        ...unfeasRow,
+        ...feasibleBlocked,
         blockReasons: ["低于最小下单量"],
       }),
     ).toBe("仓位小");
     expect(
       shortBlockLabel({
-        ...unfeasRow,
-        blockReasons: ["深度不足"],
+        ...feasibleBlocked,
+        blockReasons: ["未知原因"],
       }),
-    ).toBe("深度缺");
+    ).toBe("风控拦截");
+
+    // Tier 2 missing depth (hasFreshBook === true && depthCostBps == null) is NOT unfeasible
+    const missingDepthRow = {
+      ...unfeasRow,
+      hasFreshBook: true,
+      depthCostBps: null,
+      blockReasons: ["深度不足"],
+    };
+    expect(isRowUnfeasible(missingDepthRow)).toBe(false);
+    expect(shortBlockLabel(missingDepthRow)).toBe("深度缺");
+    expect(buildRotationVerdict(missingDepthRow, isRowUnfeasible(missingDepthRow))).toContain("深度不足");
+
+    // PairSignalPanel shouldHideEv: show real EV for 无法回本, hide only for 预热中 / 缺盘口 / 深度缺
+    const candBase = {
+      strategyId: "rot-1",
+      strategyKind: "rotation",
+      symbol: "NVDA",
+      tier: "C",
+      statusLabel: "无法回本",
+      blockReason: "每小时净费率差 +0.003 bps，覆盖不了 7.8 bps 开平总成本，无法回本",
+      expectedHoldHours: 0,
+      expectedNetUsd: -0.08,
+    } as unknown as ArbiterCandidate;
+    expect(shouldHideEv(candBase)).toBe(false);
+    expect(shouldHideEv({ ...candBase, statusLabel: "预热中", tier: "D" })).toBe(true);
+    expect(shouldHideEv({ ...candBase, statusLabel: "缺盘口", blockReason: "实时盘口缺失或过期" })).toBe(true);
+    expect(shouldHideEv({ ...candBase, statusLabel: "深度缺", blockReason: "实时盘口深度不足" })).toBe(true);
   });
 });

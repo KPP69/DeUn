@@ -43,8 +43,12 @@ function fmtRate1h(v: number | null | undefined): string {
   return fmtFixed(v, Math.abs(v) > 0 && Math.abs(v) < 0.1 ? 3 : 2, "", true);
 }
 
-function isRowUnfeasible(row: RotationSignalRow): boolean {
-  if (row.tradable) return false;
+function isMissingDepthOrBook(row: RotationSignalRow): boolean {
+  return row.hasFreshBook === false || row.depthCostBps == null || !Number.isFinite(row.depthCostBps);
+}
+
+export function isRowUnfeasible(row: RotationSignalRow): boolean {
+  if (row.tradable || isMissingDepthOrBook(row)) return false;
   const netBps = row.expectedNetBps;
   const diffH = row.diffusionHorizonHours;
   return (
@@ -54,16 +58,20 @@ function isRowUnfeasible(row: RotationSignalRow): boolean {
 }
 
 export function shortBlockLabel(row: RotationSignalRow): string {
-  const first = row.blockReasons[0] ?? "";
-  if (row.hasFreshBook === false || first.includes("盘口缺失") || first.includes("过期")) return "缺盘口";
-  if ((row.grossAprPct != null && Number.isFinite(row.grossAprPct) && row.grossAprPct <= 0) || first.includes("毛年化")) return "无正差";
-  if (first.includes("极端滑点") || first.includes("偿付")) return "超走廊";
-  if (first.includes("深度不足")) return "深度缺";
-  if (first.includes("基差")) return "基差大";
-  if (first.includes("最小下单") || first.includes("步长")) return "仓位小";
-  if (isRowUnfeasible(row) || first.includes("回本") || first.includes("预期净值")) return "无法回本";
-  if (first.includes("净年化")) return "年化低";
-  return "已拦截";
+  const hasReason = (needle: string) => row.blockReasons.some((s) => s.includes(needle));
+  // Tier 2 (Data completeness): 缺盘口 > 深度缺
+  if (row.hasFreshBook === false || hasReason("盘口缺失") || hasReason("过期")) return "缺盘口";
+  if (row.depthCostBps == null || !Number.isFinite(row.depthCostBps) || hasReason("深度不足")) return "深度缺";
+  // Tier 3 (Economic feasibility): 无正差 > 无法回本
+  if ((row.grossAprPct != null && Number.isFinite(row.grossAprPct) && row.grossAprPct <= 0) || hasReason("毛年化")) return "无正差";
+  if (isRowUnfeasible(row) || hasReason("回本") || hasReason("预期净值")) return "无法回本";
+  // Tier 4 (Risk & parameter gates, scanning all blockReasons): 超走廊 > 走廊不足 > 基差大 > 仓位小 > 年化低 > 风控拦截
+  if (hasReason("极端滑点") || hasReason("偿付")) return "超走廊";
+  if (hasReason("安全走廊") || hasReason("走廊")) return "走廊不足";
+  if (hasReason("基差")) return "基差大";
+  if (hasReason("最小下单") || hasReason("步长")) return "仓位小";
+  if (hasReason("净年化")) return "年化低";
+  return "风控拦截";
 }
 
 const makerWayLabel = (raw: string) =>
@@ -79,6 +87,9 @@ export function buildRotationVerdict(row: RotationSignalRow, unfeasible: boolean
     return `可开仓：每小时净赚 ${spreadStr} bps 费率差，按指数衰减估算约 ${fmtFixed(row.breakevenHours, 1, " 小时")}覆盖 ${costStr} 开平成本，建议持仓 ${fmtFixed(row.optimalHoldHours, 1, " 小时")}`;
   }
   if (row.hasFreshBook === false) return `无法开仓：${row.blockReasons.join("；") || "盘口缺失或过期，无法评估深度成本"}`;
+  if (row.depthCostBps == null || !Number.isFinite(row.depthCostBps)) {
+    return `无法开仓：${row.blockReasons.join("；") || "实时盘口深度不足，无法评估深度成本"}`;
+  }
   if (row.grossAprPct != null && Number.isFinite(row.grossAprPct) && row.grossAprPct <= 0) {
     return `无法开仓：${row.blockReasons.join("；") || "双腿费率差无正向收益"}`;
   }
@@ -171,9 +182,9 @@ export default function RotationSignalView({ legs, report, focusSymbol, embedded
                 const idx = virtual.window.start + sliceIdx;
                 const expanded = expandedSymbol === row.symbol;
                 const unfeasible = isRowUnfeasible(row);
-                const missingDepth = row.hasFreshBook === false || row.depthCostBps == null || !Number.isFinite(row.depthCostBps);
+                const missingDepth = isMissingDepthOrBook(row);
                 const rankNum = tradableRanks[idx];
-                const netAprCls = unfeasible ? "text-ds-text-3" : Number.isFinite(row.netAprPct) && row.netAprPct > 0 ? "text-ds-up" : Number.isFinite(row.netAprPct) && row.netAprPct < 0 ? "text-ds-down" : "text-ds-text-3";
+                const netAprCls = unfeasible || missingDepth ? "text-ds-text-3" : Number.isFinite(row.netAprPct) && row.netAprPct > 0 ? "text-ds-up" : Number.isFinite(row.netAprPct) && row.netAprPct < 0 ? "text-ds-down" : "text-ds-text-3";
                 const netTone = missingDepth ? "muted" : row.expectedNetUsd != null && Number.isFinite(row.expectedNetUsd) && row.expectedNetUsd < -1e-6 ? "down" : row.expectedNetUsd != null && Number.isFinite(row.expectedNetUsd) && row.expectedNetUsd > 1e-6 ? "up" : "muted";
                 const corridorText = fmtFixed(row.corridorPct, 2, "%");
                 return (
@@ -193,12 +204,12 @@ export default function RotationSignalView({ legs, report, focusSymbol, embedded
                         <ExpandableChevronCell expanded={expanded} label={row.symbol} textClassName="num" />
                       </td>
                       <td className="py-2.5 px-2 text-ds-text-2 whitespace-nowrap">{row.directionLabel}</td>
-                      <td className={`py-2.5 px-2 num font-semibold whitespace-nowrap ${netAprCls}`}>{unfeasible ? "—" : fmtFixed(row.netAprPct, 1, "%", true)}</td>
+                      <td className={`py-2.5 px-2 num font-semibold whitespace-nowrap ${netAprCls}`}>{unfeasible || missingDepth ? "—" : fmtFixed(row.netAprPct, 1, "%", true)}</td>
                       <td className="py-2.5 px-2 num text-ds-text-2 whitespace-nowrap">{fmtFixed(row.grossAprPct, 1, "%", true)}</td>
                       <td className="py-2.5 px-2 num text-ds-text-2 whitespace-nowrap">{fmtFixed(row.safeLeverage, 0, "x")}</td>
                       <td className="py-2.5 px-2 num text-ds-text-2 whitespace-nowrap">{corridorText === "—" ? "—" : `±${corridorText}`}</td>
                       <td className="py-2.5 px-2 num text-ds-text-2 whitespace-nowrap">{row.hasFreshBook === false ? "—" : fmtFixed(row.depthCostBps, 1, " bps")}</td>
-                      <td className={`py-2.5 px-2 num whitespace-nowrap ${unfeasible ? "text-ds-text-3" : "text-ds-text-1"}`}>{unfeasible ? "无法回本" : fmtFixed(row.breakevenHours, 1, "h")}</td>
+                      <td className={`py-2.5 px-2 num whitespace-nowrap ${unfeasible || missingDepth ? "text-ds-text-3" : "text-ds-text-1"}`}>{missingDepth ? "—" : unfeasible ? "无法回本" : fmtFixed(row.breakevenHours, 1, "h")}</td>
                       <td className="py-2.5 pl-2 pr-3 whitespace-nowrap"><StatusBadge row={row} /></td>
                     </tr>
                     {expanded && (
@@ -212,7 +223,7 @@ export default function RotationSignalView({ legs, report, focusSymbol, embedded
                               <KvCard title="收支账本" sub="能不能赚">
                                 <KvRow label="A / B 腿 1h 费率" value={`${fmtRate1h(row.rateA1hBps)} / ${fmtRate1h(row.rateB1hBps)} bps/h（净 ${fmtRate1h(row.grossSpread1hBps)}）`} tone={row.tradable ? "up" : "default"} />
                                 <KvRow label="开平总成本" value={`${fmtFixed(row.effectiveCostBps, 1, " bps")}（手续费 ${fmtFixed(row.roundTripFeeBps, 1)} + 滑点 ${row.hasFreshBook === false ? "—" : fmtFixed(row.depthCostBps, 1)}）`} />
-                                <KvRow label="回本 / 建议持仓" value={unfeasible ? "无法回本" : `${fmtFixed(row.breakevenHours, 1, "h")} 回本 · 建议拿 ${fmtFixed(row.optimalHoldHours, 1, "h")}`} tone={unfeasible ? "warn" : "default"} />
+                                <KvRow label="回本 / 建议持仓" value={missingDepth ? "—" : unfeasible ? "无法回本" : `${fmtFixed(row.breakevenHours, 1, "h")} 回本 · 建议拿 ${fmtFixed(row.optimalHoldHours, 1, "h")}`} tone={unfeasible ? "warn" : "default"} />
                                 <KvRow label="预计单次净赚" value={missingDepth ? "—" : `${fmtSignedUsdEv(row.expectedNetUsd)}（${fmtFixed(row.expectedNetBps, 1, " bps", true)}）`} tone={netTone} />
                               </KvCard>
                               <KvCard title="仓位与防爆" sub="安不安全">
