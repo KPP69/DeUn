@@ -773,18 +773,20 @@ pub async fn place_order(deps: &ExecDeps, mut intent: PlaceIntent) -> Result<Ord
                 .map(crate::core::util::fmt_price_or_qty)
                 .unwrap_or_else(|| tick.normalize().to_string()),
         ))
-    } else if let Some(tp) = aligned_trigger_px.filter(|tp| *tp <= Decimal::ZERO || !is_aligned(*tp, tick)) {
-        Some(format!(
-            "触发价 {} 未按步长 {} 对齐",
-            tp.to_f64()
-                .map(crate::core::util::fmt_price_or_qty)
-                .unwrap_or_else(|| tp.normalize().to_string()),
-            tick.to_f64()
-                .map(crate::core::util::fmt_price_or_qty)
-                .unwrap_or_else(|| tick.normalize().to_string()),
-        ))
     } else {
-        None
+        aligned_trigger_px
+            .filter(|tp| *tp <= Decimal::ZERO || !is_aligned(*tp, tick))
+            .map(|tp| {
+                format!(
+                    "触发价 {} 未按步长 {} 对齐",
+                    tp.to_f64()
+                        .map(crate::core::util::fmt_price_or_qty)
+                        .unwrap_or_else(|| tp.normalize().to_string()),
+                    tick.to_f64()
+                        .map(crate::core::util::fmt_price_or_qty)
+                        .unwrap_or_else(|| tick.normalize().to_string()),
+                )
+            })
     };
     if let Some(e) = safety_err {
         info.transition(OrderStatus::Rejected, crate::core::util::now_ms())
