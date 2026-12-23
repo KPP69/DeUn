@@ -4,11 +4,11 @@
 use proptest::prelude::*;
 
 proptest! {
-    /// CE5 invariant: All 6 canonical exchange IDs map to capitalized display labels
+    /// CE5 invariant: All 7 canonical exchange IDs map to capitalized display labels
     /// (never raw lowercase), and backend/frontend log sources stay inside the closed
     /// Chinese set `["账户", "策略", "行情", "委托", "系统"]` (aligned with ConsoleDrawer SOURCE_OPTIONS).
     #[test]
-    fn prop_log_source_closed_set_and_venue_labels(ex_idx in 0usize..6) {
+    fn prop_log_source_closed_set_and_venue_labels(ex_idx in 0usize..7) {
         let venues = deun_lib::venues::all();
         let ex_id = venues[ex_idx % venues.len()].id();
         let label = deun_lib::core::util::exchange_label(ex_id);
@@ -221,6 +221,8 @@ fn static_architecture_gates_hold() {
         "\"lighter_robinhood\"",
         "\"entropy\"",
         "\"arcus\"",
+        "\"arch\"",
+        "\"popdex\"",
     ];
     const ORDER_ERROR_TOKENS: &[&str] = &[
         "FILL_WILL_EXCEED_TRADING_BOUND",
@@ -1295,9 +1297,24 @@ fn static_structural_root_cause_invariants_gate() {
     };
     let src_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
 
-    // 1) All 4 account_ws adapters must route position/snapshot recovery through
-    //    `publish_ws_recovered_live` (eliminating double-publish races).
-    for venue in ["arcus", "hyperliquid", "lighter"] {
+    // 1) All venue account_ws adapters (discovered via filesystem scan) must route
+    //    position/snapshot recovery through `publish_ws_recovered_live`, never bypass
+    //    `AccountWsLifecycle`, and never bypass `OrderStore` fill/order pipelines.
+    let mut account_ws_venues = Vec::new();
+    for entry in fs::read_dir(src_dir.join("venues")).expect("read src/venues").flatten() {
+        let p = entry.path();
+        if p.is_dir() && p.join("account_ws.rs").is_file() {
+            if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
+                account_ws_venues.push(name.to_string());
+            }
+        }
+    }
+    account_ws_venues.sort();
+    assert!(
+        account_ws_venues.len() >= 5,
+        "expected >= 5 venue account_ws.rs modules, found {account_ws_venues:?}"
+    );
+    for venue in &account_ws_venues {
         let rel = format!("venues/{venue}/account_ws.rs");
         let raw = fs::read_to_string(src_dir.join(&rel)).expect(&rel);
         let prod = strip_comments(&strip_test_code(&raw));
@@ -1309,9 +1326,17 @@ fn static_structural_root_cause_invariants_gate() {
             !prod.contains("AppEvent::AccountLive("),
             "{rel} must never bypass AccountWsLifecycle to call bus.publish(AppEvent::AccountLive(...)) directly"
         );
+        assert!(
+            !prod.contains("sync.apply_fill("),
+            "{rel} must not call raw sync.apply_fill( (route fills through apply_ws_trade_fills / OrderStore)"
+        );
+        assert!(
+            !prod.contains("orders.insert("),
+            "{rel} must not call raw orders.insert( in production WS handlers (use apply_query to preserve origin & terminal state)"
+        );
     }
     // Balance-only WS venues must route through `patch_ws_balance_live`.
-    for venue in ["arcus", "lighter"] {
+    for venue in ["arcus", "lighter", "popdex"] {
         let rel = format!("venues/{venue}/account_ws.rs");
         let raw = fs::read_to_string(src_dir.join(&rel)).expect(&rel);
         let prod = strip_comments(&strip_test_code(&raw));
@@ -1419,11 +1444,21 @@ fn static_phase3_converged_invariants_and_zero_too_many_arguments() {
         "execution/mod.rs must enforce validate_pre_trade_margin_cap"
     );
 
-    for rel in [
-        "venues/arcus/mod.rs",
-        "venues/hyperliquid/mod.rs",
-        "venues/lighter/mod.rs",
-    ] {
+    let mut venue_mod_files = Vec::new();
+    for entry in fs::read_dir(src_dir.join("venues")).expect("read src/venues").flatten() {
+        let p = entry.path();
+        if p.is_dir() && p.join("mod.rs").is_file() {
+            if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
+                venue_mod_files.push(format!("venues/{name}/mod.rs"));
+            }
+        }
+    }
+    venue_mod_files.sort();
+    assert!(
+        venue_mod_files.len() >= 5,
+        "expected >= 5 venue mod.rs files, found {venue_mod_files:?}"
+    );
+    for rel in &venue_mod_files {
         let raw = fs::read_to_string(src_dir.join(rel)).expect(rel);
         assert!(
             raw.contains("VenueBase") && raw.contains("impl Deref for "),
@@ -1864,12 +1899,32 @@ fn wave0_wave1_regression_static_gates_hold() {
 #[test]
 fn venues_rest_pollers_use_venue_base_snapshot_pipeline() {
     use std::path::Path;
-    for rel in [
-        "src/venues/arcus/rest.rs",
-        "src/venues/lighter/rest.rs",
-        "src/venues/hyperliquid/rest.rs",
-    ] {
-        let src = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join(rel))
+    let venues_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/venues");
+    let mut rest_files = Vec::new();
+    let mut venue_dirs = Vec::new();
+    for entry in std::fs::read_dir(&venues_dir).expect("read src/venues").flatten() {
+        let p = entry.path();
+        if p.is_dir() {
+            if p.join("rest.rs").is_file() {
+                rest_files.push(p.join("rest.rs"));
+            }
+            venue_dirs.push(p);
+        }
+    }
+    rest_files.sort();
+    venue_dirs.sort();
+    assert!(
+        rest_files.len() >= 5,
+        "expected >= 5 venue rest.rs files, found {}",
+        rest_files.len()
+    );
+    for path in &rest_files {
+        let rel = path
+            .strip_prefix(Path::new(env!("CARGO_MANIFEST_DIR")))
+            .unwrap_or(path)
+            .to_string_lossy()
+            .replace('\\', "/");
+        let src = std::fs::read_to_string(path)
             .unwrap_or_else(|e| panic!("failed to read {rel}: {e}"));
         let prod = src.split("#[cfg(test)]\nmod tests").next().unwrap_or(&src);
         assert!(
@@ -1880,6 +1935,29 @@ fn venues_rest_pollers_use_venue_base_snapshot_pipeline() {
         assert!(
             !prod.contains("apply_flash0_stickiness("),
             "{rel} must not bypass VenueBase by calling raw apply_flash0_stickiness directly"
+        );
+    }
+
+    // Every trading venue module directory must implement `query_order_by_oid` and
+    // must never discard `wait_receipt` outcomes via `let _ = self.wait_receipt(`.
+    for dir in &venue_dirs {
+        let vname = dir.file_name().and_then(|n| n.to_str()).unwrap_or("unknown");
+        let mut combined_prod = String::new();
+        for fname in ["order.rs", "rest.rs"] {
+            let fp = dir.join(fname);
+            if fp.is_file() {
+                let raw = std::fs::read_to_string(&fp).expect("read venue file");
+                let prod = strip_test_code(&raw);
+                assert!(
+                    !prod.contains("let _ = self.wait_receipt("),
+                    "venues/{vname}/{fname} must not silently discard wait_receipt outcome via `let _ = self.wait_receipt(`"
+                );
+                combined_prod.push_str(&prod);
+            }
+        }
+        assert!(
+            combined_prod.contains("async fn query_order_by_oid("),
+            "venues/{vname} must override `async fn query_order_by_oid` for C7 reconciliation"
         );
     }
 }
@@ -2018,3 +2096,56 @@ fn no_prewarm_leverage_outside_lease() {
     }
 }
 
+
+
+/// Gate 22 (pstack-encode-and-prune): Every `READ_SILENCE_TIMEOUT` sleep in `data_engine/realtime.rs`
+/// MUST be paired with `.reset(` in the WS read loop so live streams never falsely disconnect at 45s.
+#[test]
+fn realtime_silence_sleep_must_reset_on_read() {
+    use std::fs;
+    use std::path::Path;
+
+    let src = fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("src/data_engine/realtime.rs"),
+    )
+    .expect("read data_engine/realtime.rs");
+    let prod = strip_test_code(&src);
+    assert!(
+        prod.contains("tokio::time::sleep(READ_SILENCE_TIMEOUT)"),
+        "data_engine/realtime.rs must arm READ_SILENCE_TIMEOUT silence watchdog"
+    );
+    assert!(
+        prod.contains("silence_sleep") && prod.contains(".reset("),
+        "data_engine/realtime.rs must reset `silence_sleep` on incoming WS frames"
+    );
+}
+
+/// Gate 23 (pstack-encode-and-prune): Every venue `rest.rs` poller must enforce `CoolDown`
+/// (via `check_cool`, `cool_down.check`, `get_json_with_cooldown`, or `post_json_with_cooldown`).
+#[test]
+fn venues_rest_pollers_enforce_cooldown() {
+    use std::fs;
+    use std::path::Path;
+
+    let venues_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/venues");
+    let mut checked = 0usize;
+    for entry in fs::read_dir(&venues_dir).expect("read src/venues").flatten() {
+        let rest_path = entry.path().join("rest.rs");
+        if !rest_path.is_file() {
+            continue;
+        }
+        checked += 1;
+        let raw = fs::read_to_string(&rest_path).expect("read venue rest.rs");
+        let prod = strip_test_code(&raw);
+        let has_cd = prod.contains("check_cool(")
+            || prod.contains("cool_down.check(")
+            || prod.contains("get_json_with_cooldown(")
+            || prod.contains("post_json_with_cooldown(");
+        assert!(
+            has_cd,
+            "{} must enforce CoolDown on REST requests",
+            rest_path.display()
+        );
+    }
+    assert!(checked >= 5, "expected >= 5 venue rest.rs files checked, got {checked}");
+}

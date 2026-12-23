@@ -2401,12 +2401,14 @@ fn inv20_book_slot_concurrent_publish_and_read_no_deadlock() {
     use deun_lib::bus::EventBus;
     use deun_lib::core::types::OrderBook;
 
-    const VENUES: [&str; 5] = [
+    const VENUES: [&str; 7] = [
         "hyperliquid",
         "lighter",
         "lighter_robinhood",
         "entropy",
         "arcus",
+        "arch",
+        "popdex",
     ];
     const ITERS: i64 = 300;
 
@@ -3002,4 +3004,291 @@ fn inv29_pair_lease_phase_and_settling_cooldown() {
         mgr.get("acc-a", "acc-b").map(|l| (l.owner_strategy_id, l.phase)),
         Some(("strat-b".to_string(), LeasePhase::Pending))
     );
+}
+
+
+/// INV-30 (Exhaustive Boundary Matrix): `classify_order_error` across all 7 venues'
+/// numeric error tokens matches strictly on token boundaries into the exact expected
+/// `OrderErrorKind` bucket and NEVER false-positives on currency (`$<code>`), decimal
+/// fractions (`<code>.25`), or super-numbers (`<code>0`/`0<code>`).
+/// Scope: `core::error::classify_order_error` | Bounds: 18 canonical tokens x 6 delimiters x negative embeddings.
+#[test]
+fn inv30_classify_order_error_exhaustive_7_venue_boundary_matrix() {
+    use deun_lib::core::error::{classify_order_error, OrderErrorKind};
+
+    let token_cases: &[(&str, OrderErrorKind)] = &[
+        ("418", OrderErrorKind::RateLimited),
+        ("429", OrderErrorKind::RateLimited),
+        ("23000", OrderErrorKind::RateLimited),
+        ("-32001", OrderErrorKind::RateLimited),
+        ("-32002", OrderErrorKind::RateLimited),
+        ("50009", OrderErrorKind::RateLimited),
+        ("50011", OrderErrorKind::RateLimited),
+        ("10800", OrderErrorKind::RateLimited),
+        ("10801", OrderErrorKind::RateLimited),
+        ("10802", OrderErrorKind::RateLimited),
+        ("-2019", OrderErrorKind::InsufficientMargin),
+        ("11305", OrderErrorKind::InsufficientMargin),
+        ("12300", OrderErrorKind::InsufficientMargin),
+        ("12301", OrderErrorKind::InsufficientMargin),
+        ("13211", OrderErrorKind::InsufficientMargin),
+        ("-4164", OrderErrorKind::MinNotional),
+        ("21753", OrderErrorKind::SymbolRestricted),
+        ("21638", OrderErrorKind::SymbolRestricted),
+    ];
+    let delimiters = [" ", ":", "=", "(", "[", ","];
+    for &(tok, expected) in token_cases {
+        for delim in delimiters {
+            let msg = format!("venue error{delim}{tok} failed");
+            assert_eq!(
+                classify_order_error(&msg),
+                expected,
+                "token `{tok}` with delimiter `{delim}` must classify as {expected:?} in `{msg}`"
+            );
+            let upper = msg.to_ascii_uppercase();
+            assert_eq!(
+                classify_order_error(&upper),
+                expected,
+                "ASCII case-insensitivity failed for `{upper}`"
+            );
+        }
+        // Negative boundary embeddings: must NEVER false-positive (must stay Hard).
+        let is_neg = tok.starts_with('-');
+        let bad_cases = if is_neg {
+            vec![
+                format!("order {tok}0 rejected"),
+                format!("order {tok}.5 rejected"),
+                format!("order {tok}a rejected"),
+            ]
+        } else {
+            vec![
+                format!("price ${tok} rejected"),
+                format!("price {tok}.25 rejected"),
+                format!("id {tok}0 rejected"),
+                format!("id 0{tok} rejected"),
+                format!("code a{tok} rejected"),
+                format!("code {tok}a rejected"),
+            ]
+        };
+        for bad in bad_cases {
+            assert_eq!(
+                classify_order_error(&bad),
+                OrderErrorKind::Hard,
+                "embedded token `{tok}` must NOT false-positive in `{bad}`"
+            );
+        }
+    }
+}
+
+/// INV-31 (Strong Oracle — Fee Conservation & Orphan/Bleed Exclusion):
+/// `OrderStore::sum_real_fill_fees_usd_for_orders` conserves signed fees (including negative
+/// maker rebates), deduplicates duplicate `trade_id` fills, excludes `:orphan`/`:reconcile`
+/// sub-origins, excludes orders created after `until_ms` (no +5s creation bleed), and
+/// accepts `aUSD` / `USDC` / `USDT` / `USDG` / `USD` quote fees.
+/// Scope: `store::orders::OrderStore::sum_real_fill_fees_usd_for_orders` | Bounds: exact arithmetic (tol 1e-12).
+#[test]
+fn inv31_sum_real_fill_fees_usd_for_orders_conservation_and_orphan_exclusion() {
+    use deun_lib::core::types::{OrderInfo, OrderStatus, TradeInfo};
+    use deun_lib::store::orders::OrderStore;
+
+    let store = OrderStore::new();
+    let mk_ord = |cloid: &str, oid: &str, origin: &str, ts: i64| OrderInfo {
+        order_id: oid.to_string(),
+        client_order_id: cloid.to_string(),
+        exchange_id: "arch".to_string(),
+        account_id: "acc-1".to_string(),
+        symbol: "BTC".to_string(),
+        side: "buy".to_string(),
+        order_type: "limit".to_string(),
+        status: OrderStatus::Filled,
+        price: Some(100.0),
+        quantity: 1.0,
+        filled_quantity: 1.0,
+        remaining_quantity: 0.0,
+        average_fill_price: Some(100.0),
+        reduce_only: false,
+        trigger_px: None,
+        tpsl: None,
+        is_position_tpsl: false,
+        origin: origin.to_string(),
+        error: None,
+        created_at: ts,
+        updated_at: ts,
+    };
+    let mk_fill = |cloid: &str, oid: &str, tid: &str, fee: f64, ccy: &str, ts: i64| TradeInfo {
+        trade_id: tid.to_string(),
+        exchange_id: "arch".to_string(),
+        order_id: oid.to_string(),
+        client_order_id: cloid.to_string(),
+        account_id: "acc-1".to_string(),
+        symbol: "BTC".to_string(),
+        side: "buy".to_string(),
+        price: 100.0,
+        quantity: 1.0,
+        fee: Some(fee),
+        fee_currency: Some(ccy.to_string()),
+        timestamp: ts,
+    };
+
+    // Valid open (maker rebate -0.15 aUSD) + valid close (+0.45 USDC), with duplicate trade_id replay.
+    store.insert(mk_ord("c-open", "o-open", "strategy:s1", 10_000));
+    store.insert(mk_ord("c-close", "o-close", "strategy:s1", 20_000));
+    // Must be excluded: orphan, reconcile, and next-round order created at until_ms + 1_000.
+    store.insert(mk_ord("c-orphan", "o-orphan", "strategy:s1:orphan", 15_000));
+    store.insert(mk_ord("c-recon", "o-recon", "strategy:s1:reconcile", 16_000));
+    store.insert(mk_ord("c-next", "o-next", "strategy:s1", 21_000));
+
+    store.record_fills(
+        "c-open",
+        vec![
+            mk_fill("c-open", "o-open", "t-open", -0.15, "aUSD", 10_050),
+            mk_fill("c-open", "o-open", "t-open", -0.15, "aUSD", 10_050),
+        ],
+    );
+    store.record_fills(
+        "c-close",
+        vec![mk_fill("c-close", "o-close", "t-close", 0.45, "USDC", 20_050)],
+    );
+    store.record_fills(
+        "c-orphan",
+        vec![mk_fill("c-orphan", "o-orphan", "t-orphan", 9.99, "USDC", 15_050)],
+    );
+    store.record_fills(
+        "c-recon",
+        vec![mk_fill("c-recon", "o-recon", "t-recon", 8.88, "USDC", 16_050)],
+    );
+    store.record_fills(
+        "c-next",
+        vec![mk_fill("c-next", "o-next", "t-next", 7.77, "USDC", 21_050)],
+    );
+
+    let sum = store
+        .sum_real_fill_fees_usd_for_orders(
+            "strategy:s1",
+            &[],
+            &[":orphan", ":reconcile"],
+            10_000,
+            20_000,
+            2,
+        )
+        .expect("exact 2 fills must yield Some");
+    assert!(
+        (sum - 0.30).abs() < 1e-12,
+        "expected signed conserved fee 0.30 (-0.15 + 0.45), got {sum}"
+    );
+}
+
+/// INV-32 (Exhaustive Grid): `cross_corridor_fraction_with_buffer` is finite, non-negative,
+/// monotonically non-increasing in both `buffer_fraction` and `leverage`, and strictly
+/// tighter for `buffer > 0` whenever the zero-buffer corridor is positive.
+/// Scope: `strategy::rotation::corridor::cross_corridor_fraction_with_buffer`.
+/// Bounds: leverage in {1,2,3,5,10,20,50}, mmf in {0.005,0.01,0.025,0.05}, buffer in {0.0,0.002,0.01,0.05}.
+#[test]
+fn inv32_cross_corridor_fraction_with_buffer_monotonicity_and_tightening() {
+    use deun_lib::strategy::rotation::corridor::{
+        cross_corridor_fraction_with_buffer, LegMarginSpec,
+    };
+
+    let leverages = [1.0, 2.0, 3.0, 5.0, 10.0, 20.0, 50.0];
+    let mmfs = [0.005, 0.01, 0.025, 0.05];
+    let buffers = [0.0, 0.002, 0.01, 0.05];
+
+    for mmf in mmfs {
+        let spec_a = LegMarginSpec {
+            max_leverage: 50.0,
+            maintenance_margin_fraction: Some(mmf),
+            is_long: true,
+        };
+        let spec_b = LegMarginSpec {
+            max_leverage: 50.0,
+            maintenance_margin_fraction: Some(mmf),
+            is_long: false,
+        };
+        for &lv in &leverages {
+            let f0 = cross_corridor_fraction_with_buffer(lv, spec_a, spec_b, 0.0);
+            assert!(f0.is_finite() && f0 >= 0.0);
+            let mut prev = f0;
+            for &buf in &buffers[1..] {
+                let fb = cross_corridor_fraction_with_buffer(lv, spec_a, spec_b, buf);
+                assert!(fb.is_finite() && fb >= 0.0);
+                assert!(
+                    fb <= prev + 1e-15,
+                    "buffer monotonicity violated: lv={lv} mmf={mmf} buf={buf} fb={fb} > prev={prev}"
+                );
+                if f0 > 0.0 {
+                    assert!(
+                        fb < f0,
+                        "positive buffer must strictly tighten positive corridor: lv={lv} mmf={mmf} buf={buf} fb={fb} f0={f0}"
+                    );
+                }
+                prev = fb;
+            }
+        }
+        // Monotonically non-increasing in leverage for fixed buffer.
+        for &buf in &buffers {
+            let mut prev = f64::INFINITY;
+            for &lv in &leverages {
+                let f = cross_corridor_fraction_with_buffer(lv, spec_a, spec_b, buf);
+                assert!(
+                    f <= prev + 1e-15,
+                    "leverage monotonicity violated: lv={lv} mmf={mmf} buf={buf} f={f} > prev={prev}"
+                );
+                prev = f;
+            }
+        }
+    }
+}
+
+/// INV-33 (Exhaustive Boundary & Identity Oracle): `funding_1h_from` always returns a finite
+/// `f64`: exact `0.0` for any non-finite rate or non-finite/non-positive interval, and exact
+/// `raw / interval_hours` otherwise.
+/// Scope: `core::market::funding_1h_from`.
+#[test]
+fn inv33_funding_1h_from_finite_and_invalid_interval_guard() {
+    use deun_lib::core::market::funding_1h_from;
+
+    let bad_rates = [f64::NAN, f64::INFINITY, f64::NEG_INFINITY];
+    let bad_intervals = [0.0, -0.0, -1.0, -8.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY];
+    for r in bad_rates {
+        assert_eq!(funding_1h_from(r, 1.0), 0.0);
+        assert_eq!(funding_1h_from(r, 8.0), 0.0);
+    }
+    for h in bad_intervals {
+        assert_eq!(funding_1h_from(0.0001, h), 0.0);
+        assert_eq!(funding_1h_from(0.0, h), 0.0);
+    }
+    for r in [-0.01, -0.0001, 0.0, 0.0001, 0.01] {
+        for h in [1.0, 4.0, 8.0] {
+            let got = funding_1h_from(r, h);
+            assert!(got.is_finite());
+            assert!((got - r / h).abs() < 1e-15);
+        }
+    }
+}
+
+/// INV-34 (Exhaustive Venue Registry Contract): all registered venues have unique non-empty IDs,
+/// capitalized display labels distinct from raw lowercase IDs, positive order rate limits,
+/// and non-empty credential schemas.
+/// Scope: `venues::all()` & `core::util::exchange_label`.
+#[test]
+fn inv34_registry_7_venues_capabilities_and_rate_limits_invariants() {
+    use std::collections::HashSet;
+
+    let venues = deun_lib::venues::all();
+    assert_eq!(venues.len(), 7, "canonical registry must contain 7 venues");
+    let mut seen_ids = HashSet::new();
+    for v in venues {
+        let id = v.id();
+        assert!(!id.is_empty() && seen_ids.insert(id), "duplicate/empty venue id: {id}");
+        let label = deun_lib::core::util::exchange_label(id);
+        assert!(!label.is_empty() && label != id, "exchange_label({id}) = {label}");
+        assert!(
+            v.order_rate_limit_per_min() > 0,
+            "venue {id} must declare positive order_rate_limit_per_min"
+        );
+        assert!(
+            !v.credentials().is_empty(),
+            "venue {id} must declare non-empty credential fields"
+        );
+    }
 }

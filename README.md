@@ -13,10 +13,10 @@
 - **账户**：多所凭证本地 AES-256-GCM 加密（Vault）、单行独立连接/断开与同主钱包去重权益统计。
 - **策略**：跨所价差均值回归（`spread`）与费率对冲轮换（`rotation`）双引擎、24h 标定 / 信号数据面板与一键「全部停止」。
 - **交易**：实时持仓分组与一键平仓、部分减仓 IOC、原生止盈止损保护单、活动委托、策略回合与成交明细。
-- **数据**：本地标的目录搜索、六所实时盘口（5 Hz BBO 批量 `market://books`）与资金费率对比、锁定排序防跳行。
+- **数据**：本地标的目录搜索、七所实时盘口（5 Hz BBO 批量 `market://books`）与资金费率对比、锁定排序防跳行。
 - **系统**：主题切换、全局本地代理（REST + WS 热生效）、目录状态与数据/日志目录快捷入口。
 
-内置 5 家永续 DEX（Hyperliquid、Lighter、RH Lighter、Entropy `io`、Arcus），详见 [`docs/VENUES.md`](./docs/VENUES.md)；策略算法与风控详见 [`docs/STRATEGIES.md`](./docs/STRATEGIES.md)。
+内置 7 家永续 DEX（Hyperliquid、Lighter、RH Lighter、Entropy `io`、Arcus、Arch、PopDEX），详见 [`docs/VENUES.md`](./docs/VENUES.md)；策略算法与风控详见 [`docs/STRATEGIES.md`](./docs/STRATEGIES.md)。
 
 ## 架构与存储
 
@@ -57,7 +57,7 @@ cargo test --locked --manifest-path src-tauri/Cargo.toml
 | 文档 | 说明 |
 | --- | --- |
 | [`docs/ARCHITECTURE.md`](./docs/ARCHITECTURE.md) | 目录边界、核心数据流、存储约定与自动化门禁 |
-| [`docs/VENUES.md`](./docs/VENUES.md) | 6 家永续 DEX 能力、签名协议、统一对账与接入清单 |
+| [`docs/VENUES.md`](./docs/VENUES.md) | 7 家永续 DEX 能力、签名协议、统一对账与接入清单 |
 | [`docs/STRATEGIES.md`](./docs/STRATEGIES.md) | `spread` 与 `rotation` 策略引擎、风控守卫与参数表 |
 | [`docs/TECH_DEBT.md`](./docs/TECH_DEBT.md) | 已知技术债台账（定位、根因与退出标准） |
 | [`docs/BASELINES.md`](./docs/BASELINES.md) | 预算阈值、可复现验证命令与指令消融协议 |

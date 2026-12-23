@@ -47,7 +47,7 @@
   4. 单边裸尾仓直接 `reduce_only` 全平；
   5. 单边裸尾仓仍被最小名义拒单时，最多触发 1 次 `bump_and_flatten_leg`（同向凑单后按最新总仓全平），失败则置 `status_phase = "paused"` 并写入 `last_error`。
 - **统一错误分类与冷却（`src-tauri/src/core/error.rs` & `src-tauri/src/strategy/spread/rate_guard.rs`，绝不拦截平仓与补平）**：
-  - 60s 滑动下单预算由各所 `Venue::order_rate_limit_per_min` 声明（HL / Entropy `120`、Lighter / RH Lighter `30`、Arcus `60`）；
+  - 60s 滑动下单预算由各所 `Venue::order_rate_limit_per_min` 声明（HL / Entropy `120`、Lighter / RH Lighter `30`、Arcus `60`、Arch / PopDEX `60/分`）；
   - 下单错误按 `OrderErrorKind` 触发冷却：`RateLimited`（429/418）按交易所暂停开仓 10s，`InsufficientMargin` 按账户暂停开仓 10s，`SymbolRestricted`（含 Arcus 盘后价格带拒单）按标的冷却 `cooldownSec` 且不计硬错；
   - 开仓/加仓连续未成交或触发单腿补平各计 1 次 strike，累计 3 次后冷却 `cooldownSec`（默认 10s，自动模式切其他健康标的）；同标的一次发单后刷新 `last_send_book_ts` 等待新盘口帧。
 - **实盘滑点归因与手动平仓**：成交后复用 `signal::vwap_for_qty` 对比预期与实盘净边际，日志输出 `预期净 / 实盘净 bps（滑点 bps）`。手动点击「策略平仓」调用 `close_strategy_positions`：持轮次排他锁并做双边权威查仓，并发阶梯 `reduce_only` IOC 平清双腿、解除自动锁标，并将净收益/手续费/时长写入 `strategy_records`（未平仓回合 `open_rounds` 持久化于 `settings`，重启不丢）；停用策略时 `residual_position_warn` 按双腿独立检查残仓并提醒。
@@ -60,7 +60,7 @@
 
 ## 六、费率对冲轮换策略（`kind = "rotation"`）
 
-移植并泛化自 `Parallax-Hedge v1.12.0`，支持 DeUn 全量 5 家永续合约交易所，**纯自动模式**（无手动选标切换），前端统一通过「信号数据」入口查看按综合最优自动排序的共同标的池。
+移植并泛化自 `Parallax-Hedge v1.12.0`，支持 DeUn 全量 7 家永续合约交易所，**纯自动模式**（无手动选标切换），前端统一通过「信号数据」入口查看按综合最优自动排序的共同标的池。
 
 ### 1. 模块分层（`src-tauri/src/strategy/`）
 - `src-tauri/src/strategy/common.rs`：`spread/` 与 `rotation/` 共享的 fail-closed 原生标的解析（`lookup_venue_native_symbol` / `resolve_pair_leg_symbols`）、健康快照校验与平仓确认释放租约原语；两者严禁互相直接导入。
@@ -69,7 +69,7 @@
 - `src-tauri/src/strategy/rotation/timing.rs`：滚动基差中线环形缓冲 `BasisMidlineRing`（`O(1)` 增量均值、`60s` 平滑、`30m` 预热、`45s` 新鲜度、`300 bps` 开仓基差熔断、冷启动 `10 bps` 逆向基差守卫 `COLD_START_MAX_ADVERSE_BASIS_BPS` 与 SQLite `hydrate`）与 `FundingSpreadRing`（5m 滑窗、连续 ≥10 样本且跨度 ≥60s、`>30s` 断流重置、`p25` 反尖峰门控）。
 - `src-tauri/src/strategy/rotation/protect.rs`：纯能力驱动保护单规划器（按 `VenueCapabilities` 自动分支原子配对 `positionTpsl` vs 独立 SL/TP，`0.5%` 价差 / `1%` 数量漂移才撤重挂，宁早勿晚触发价对齐），结合 `src-tauri/src/execution/hedge.rs` 护栏校验方向序。
 - `src-tauri/src/strategy/rotation/maker.rs`：双腿执行与孤儿腿渐进回滚阶梯（`[3, 6, 10, 15, 30, 60, 100, 150] bps`），叠加前 3 档订单簿失衡度（`orderbook_top_imbalance`）毒单防护（`|OBI| > 0.70` 退 1 tick、`> 0.80` 主动撤单）；全量经由 `src-tauri/src/execution/mod.rs` 单一写路径下单；**平仓路径不对称时绝不走 `reduce_only` 反向回滚**。
-- `src-tauri/src/strategy/rotation/exec.rs`：轮换运行态驱动（单策略运行时状态收拢于 `RotationSlot` 单锁）；**`CloseCompleted` 严格门控于双腿成交率 ≥ 98%**（未达标不提前结清）；`Idle` 期间对 Top-K 候选持续预热 `BasisMidlineRing` 与 `FundingSpreadRing`（5m 连续 10 样本 `p25` 反尖峰门控，按纯 60/40 效用 15% 容差选出 Top-5 择时顺延，关总闸/不健康/缺保证金时清空等待计时）；`run_close` 仅在双腿实时快照健康时才免 REST 复核，并与 `complete_rotation_close` 共用实账资金费结算归档；`Holding` 期间结合 `is_suspected_adl_or_external_reduction`（开仓满 15s 且无在途/未决单时绕过宽限期快速复核）与 `reconcile_real_funding_payments`（全量 5 所均经 `ExchangeAdapter::query_funding_payments` 按小时/平仓前实账对账，遇网络或接口错误透明回退本地累计）。
+- `src-tauri/src/strategy/rotation/exec.rs`：轮换运行态驱动（单策略运行时状态收拢于 `RotationSlot` 单锁）；**`CloseCompleted` 严格门控于双腿成交率 ≥ 98%**（未达标不提前结清）；`Idle` 期间对 Top-K 候选持续预热 `BasisMidlineRing` 与 `FundingSpreadRing`（5m 连续 10 样本 `p25` 反尖峰门控，按纯 60/40 效用 15% 容差选出 Top-5 择时顺延，关总闸/不健康/缺保证金时清空等待计时）；`run_close` 仅在双腿实时快照健康时才免 REST 复核，并与 `complete_rotation_close` 共用实账资金费结算归档；`Holding` 期间结合 `is_suspected_adl_or_external_reduction`（开仓满 15s 且无在途/未决单时绕过宽限期快速复核）与 `reconcile_real_funding_payments`（全量 7 所均经 `ExchangeAdapter::query_funding_payments` 按小时/平仓前实账对账，遇网络或接口错误透明回退本地累计）。
 - `src-tauri/src/strategy/rotation/state_machine.rs`：纯 7 状态有限状态机（`Idle` / `Opening` / `Holding` / `Closing` / `Reconciling` / `Paused` / `Cooldown`），已纳入 `src-tauri/tests/formal_invariants.rs` 有界 BFS 穷举验证；结算延迟经 `should_defer_for_settlement` 同时约束付息腿先结算（split-clock）与 `1.2x` 结算收益提前落袋（Funding-Cliff）绕过。
 - `src-tauri/src/strategy/rotation/store.rs`：SQLite WAL 持久化 `rotation_state`、`rotation_cycles`，并复用 `premium_minutes`（以 `rot|` 前缀严格隔离 `spread` 记录，零迁移）按分钟持久化/回放 `BasisMidlineRing`。
 - `src-tauri/src/strategy/rotation/signal.rs`：实时「信号数据」扫描与三栏诊断输出（IPC `analyze_rotation_signals`），使用 `list_exchange` 获取全所标的目录（替代空串 `search("")`）。
