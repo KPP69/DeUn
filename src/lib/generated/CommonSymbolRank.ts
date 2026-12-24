@@ -3,4 +3,4 @@
 /**
  * Cross-exchange common symbol ranking row (Auto-mode strategy selection).
  */
-export type CommonSymbolRank = { baseSymbol: string, symbolA: string, symbolB: string, spreadBps: number, maxLeverageA: number | null, maxLeverageB: number | null, maxLeverage: number | null, priceA: number | null, priceB: number | null, volume24hUsd: number, };
+export type CommonSymbolRank = { baseSymbol: string, symbolA: string, symbolB: string, spreadBps: number, maxLeverageA: number | null, maxLeverageB: number | null, maxLeverage: number | null, priceA: number | null, priceB: number | null, volume24hUsd: number | null, };

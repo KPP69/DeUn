@@ -12,7 +12,7 @@ use super::{ArchAdapter, Snapshot, ARCH_REST_URL};
 use crate::core::error::{VenueError, VenueResult, UNKNOWN_OID};
 use crate::core::types::{FundingPayment, LivePosition, Order, OrderInfo, OrderStatus, TradeInfo};
 use crate::core::util::{now_ms, parse_finite_f64};
-use crate::venues::common::{body_snippet, id_str, to_ms, LiveSnapshotPayload};
+use crate::venues::common::{id_str, to_ms, LiveSnapshotPayload};
 
 pub(crate) const POLL_INTERVAL: Duration = Duration::from_secs(2);
 pub(crate) const MARKETS_TTL: Duration = Duration::from_secs(60);
@@ -573,7 +573,7 @@ impl ArchAdapter {
             })?;
             return Err(format!(
                 "Arch 账户接口返回 HTTP {status}：{}",
-                body_snippet(&body, 200)
+                crate::venues::common::sanitize_http_error_body(&body, 200)
             ));
         }
         let v: Value = resp
@@ -684,7 +684,7 @@ impl ArchAdapter {
             self.cool_down.note_http_status(status, true);
             return Err(VenueError::transport(format!(
                 "Arch by-nonce 返回 HTTP {status}：{}",
-                body_snippet(&text, 200)
+                crate::venues::common::sanitize_http_error_body(&text, 200)
             )));
         }
         let v: Value = serde_json::from_str(&text)
@@ -745,7 +745,7 @@ impl ArchAdapter {
                 })?;
                 return Err(VenueError::transport(format!(
                     "Arch {label}返回 HTTP {status}：{}",
-                    body_snippet(&text, 200)
+                    crate::venues::common::sanitize_http_error_body(&text, 200)
                 )));
             }
             let v: Value = resp

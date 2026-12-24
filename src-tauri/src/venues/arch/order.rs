@@ -19,7 +19,6 @@ use crate::core::types::{
     FundingPayment, LivePosition, Order, OrderInfo, OrderRequest, OrderStatus, TradeInfo,
 };
 use crate::core::util::now_ms;
-use crate::venues::common::body_snippet;
 use crate::venues::ExchangeAdapter;
 
 const MARKET_EXPIRY_MS: i64 = 60_000;
@@ -104,7 +103,7 @@ pub(crate) fn map_arch_http_error(status: reqwest::StatusCode, body: &str) -> Ve
                 .and_then(|x| x.as_str())
                 .map(|s| s.to_string())
         })
-        .unwrap_or_else(|| body_snippet(body, 200).to_string());
+        .unwrap_or_else(|| crate::venues::common::sanitize_http_error_body(body, 200));
 
     if code == 429 {
         return VenueError::RateLimited {

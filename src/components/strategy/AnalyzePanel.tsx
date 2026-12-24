@@ -111,9 +111,10 @@ function TierMatrix({ tiers, minUpper, minLower }: { tiers: TriggerTier[]; minUp
 
 function AutoPoolView({ legs, pool, focusSymbol, embedded = false }: { legs: string; pool: AutoPoolAnalysis; focusSymbol?: string | null; embedded?: boolean }) {
   const [expandedSymbol, setExpandedSymbol] = useState<string | null>(focusSymbol ?? null);
+  const hasExpandedRow = expandedSymbol != null;
   const topHit = useMemo(() => pool.entries.find((e) => e.isTopHit) ?? null, [pool.entries]);
   const highestReady = useMemo(() => pool.entries.find((e) => !e.isWarmup) ?? null, [pool.entries]);
-  const virtual = useFixedVirtualList(pool.entries.length, 40, { threshold: 120, overscan: 12 });
+  const virtual = useFixedVirtualList(pool.entries.length, 40, { threshold: hasExpandedRow ? Number.POSITIVE_INFINITY : 120, overscan: 12 });
   const rowRefs = useFocusSymbolScroll(pool.entries, focusSymbol, virtual.scrollToIndex, setExpandedSymbol, isReadyEntry, virtual.containerRef);
   const hasTopHitVals = topHit && topHit.midlineBps != null && topHit.upperBps != null && topHit.lowerBps != null;
 
@@ -177,6 +178,7 @@ function AutoPoolView({ legs, pool, focusSymbol, embedded = false }: { legs: str
         onScroll={virtual.onScroll}
         columns={AUTO_POOL_COLUMNS}
         useColGroup
+        disableVirtualization={hasExpandedRow}
         tableClassName="w-full min-w-[960px] text-left border-collapse text-xs"
         theadClassName="bg-ds-panel-2"
         headerRowClassName="text-ds-text-3 border-b border-ds-line"

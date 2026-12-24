@@ -343,7 +343,9 @@ pub fn run() {
                     if drain_start.elapsed() >= Duration::from_secs(7) {
                         tracing::warn!("[shutdown] strategy runner did not drain within 7s");
                     }
-                    if let Err(e) = state.db.flush_order_history() {
+                    if let Err(e) = tauri::async_runtime::block_on(
+                        state.db.flush_order_history_async(),
+                    ) {
                         tracing::error!(
                             "[shutdown] pre-disconnect flush_order_history failed: {e}"
                         );
@@ -399,7 +401,9 @@ pub fn run() {
                     }
                     // H3: flush queued terminal orders & trade fills to SQLite
                     // and checkpoint WAL before process exit.
-                    if let Err(e) = state.db.flush_order_history() {
+                    if let Err(e) = tauri::async_runtime::block_on(
+                        state.db.flush_order_history_async(),
+                    ) {
                         tracing::error!("[shutdown] flush_order_history failed: {e}");
                     }
                     state.db.checkpoint_wal();

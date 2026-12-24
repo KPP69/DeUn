@@ -993,6 +993,18 @@ impl DataEngine {
         }
     }
 
+    /// Async wrapper around [`Self::flush_order_history`] that offloads the
+    /// blocking `mpsc::Receiver::recv_timeout` wait to Tokio's blocking pool so
+    /// async worker threads are never stalled. No `DataEngine`/`OrderStore`
+    /// mutex is held across `.await` (`order_writer_tx` drops its lock after
+    /// cloning the sender).
+    pub async fn flush_order_history_async(self: &std::sync::Arc<Self>) -> Result<(), String> {
+        let db = std::sync::Arc::clone(self);
+        tokio::task::spawn_blocking(move || db.flush_order_history())
+            .await
+            .map_err(|e| format!("订单落库 Flush 后台任务异常：{e}"))?
+    }
+
     /// Load up to `limit` most recently updated order records from SQLite.
     /// Flushes any pending async writes first so reads are deterministic.
     pub fn load_order_history(&self, limit: usize) -> Vec<crate::core::types::OrderInfo> {
@@ -2258,6 +2270,31 @@ mod writer_tx_tests {
         assert_eq!(ts3, 3000);
         assert!((f3.price - 61_000.0).abs() < 1e-9);
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn flush_order_history_async_completes_via_spawn_blocking() {
+        let dir = std::env::temp_dir().join(format!(
+            "deun_async_flush_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let paths = PortablePaths {
+            db_path: dir.join("async_flush.db"),
+            log_dir: dir.join("logs"),
+            vault_key_path: dir.join("vault.key"),
+            vault_enc_path: dir.join("vault.enc"),
+            data_dir: dir.clone(),
+            root: dir.clone(),
+        };
+        let db = std::sync::Arc::new(DataEngine::open(paths).unwrap());
+        db.flush_order_history_async()
+            .await
+            .expect("flush_order_history_async ok");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

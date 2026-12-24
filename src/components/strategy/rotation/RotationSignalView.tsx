@@ -114,8 +114,9 @@ const ROT_TILE_CLS = "rounded-ds-md border border-ds-line bg-ds-panel px-3.5 py-
 
 export default function RotationSignalView({ legs, report, focusSymbol, embedded = false }: RotationSignalViewProps) {
   const [expandedSymbol, setExpandedSymbol] = useState<string | null>(focusSymbol ?? null);
+  const hasExpandedRow = expandedSymbol != null;
   const bestRow = report.bestSymbol ? (report.rows.find((r) => r.symbol === report.bestSymbol) ?? null) : null;
-  const virtual = useFixedVirtualList(report.rows.length, 40, { threshold: 120, overscan: 12 });
+  const virtual = useFixedVirtualList(report.rows.length, 40, { threshold: hasExpandedRow ? Number.POSITIVE_INFINITY : 120, overscan: 12 });
   const rowRefs = useFocusSymbolScroll(report.rows, focusSymbol, virtual.scrollToIndex, setExpandedSymbol, undefined, virtual.containerRef);
   const tradableRanks = useMemo(() => {
     let rank = 0;
@@ -159,7 +160,7 @@ export default function RotationSignalView({ legs, report, focusSymbol, embedded
         </SignalKpiTile>
         <SignalKpiTile label="排序规则" className={ROT_TILE_CLS}>
           <div className="mt-1 text-base font-semibold text-ds-text-1 truncate">先保本，再 60/40</div>
-          <div className="mt-0.5 text-xs text-ds-text-3 truncate">无法回本不显示假年化</div>
+          <div className="mt-0.5 text-xs text-ds-text-3 truncate">仅缺盘口/深度时隐藏数值，无法回本如实显示负净年化</div>
         </SignalKpiTile>
       </div>
 
@@ -168,6 +169,7 @@ export default function RotationSignalView({ legs, report, focusSymbol, embedded
         onScroll={virtual.onScroll}
         columns={ROTATION_COLUMNS}
         useColGroup
+        disableVirtualization={hasExpandedRow}
         tableClassName="w-full table-fixed min-w-[960px] text-left border-collapse text-xs"
         theadClassName="bg-ds-panel-2"
         headerRowClassName="text-[11px] text-ds-text-3 bg-ds-bg-2/55 border-b border-ds-line"
@@ -184,7 +186,7 @@ export default function RotationSignalView({ legs, report, focusSymbol, embedded
                 const unfeasible = isRowUnfeasible(row);
                 const missingDepth = isMissingDepthOrBook(row);
                 const rankNum = tradableRanks[idx];
-                const netAprCls = unfeasible || missingDepth ? "text-ds-text-3" : Number.isFinite(row.netAprPct) && row.netAprPct > 0 ? "text-ds-up" : Number.isFinite(row.netAprPct) && row.netAprPct < 0 ? "text-ds-down" : "text-ds-text-3";
+                const netAprCls = missingDepth ? "text-ds-text-3" : Number.isFinite(row.netAprPct) && row.netAprPct > 0 ? "text-ds-up" : Number.isFinite(row.netAprPct) && row.netAprPct < 0 ? "text-ds-down" : "text-ds-text-3";
                 const netTone = missingDepth ? "muted" : row.expectedNetUsd != null && Number.isFinite(row.expectedNetUsd) && row.expectedNetUsd < -1e-6 ? "down" : row.expectedNetUsd != null && Number.isFinite(row.expectedNetUsd) && row.expectedNetUsd > 1e-6 ? "up" : "muted";
                 const corridorText = fmtFixed(row.corridorPct, 2, "%");
                 return (
@@ -204,7 +206,7 @@ export default function RotationSignalView({ legs, report, focusSymbol, embedded
                         <ExpandableChevronCell expanded={expanded} label={row.symbol} textClassName="num" />
                       </td>
                       <td className="py-2.5 px-2 text-ds-text-2 whitespace-nowrap">{row.directionLabel}</td>
-                      <td className={`py-2.5 px-2 num font-semibold whitespace-nowrap ${netAprCls}`}>{unfeasible || missingDepth ? "—" : fmtFixed(row.netAprPct, 1, "%", true)}</td>
+                      <td className={`py-2.5 px-2 num font-semibold whitespace-nowrap ${netAprCls}`}>{missingDepth ? "—" : fmtFixed(row.netAprPct, 1, "%", true)}</td>
                       <td className="py-2.5 px-2 num text-ds-text-2 whitespace-nowrap">{fmtFixed(row.grossAprPct, 1, "%", true)}</td>
                       <td className="py-2.5 px-2 num text-ds-text-2 whitespace-nowrap">{fmtFixed(row.safeLeverage, 0, "x")}</td>
                       <td className="py-2.5 px-2 num text-ds-text-2 whitespace-nowrap">{corridorText === "—" ? "—" : `±${corridorText}`}</td>

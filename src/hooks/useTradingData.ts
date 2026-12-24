@@ -468,6 +468,11 @@ export function useTradingData() {
     const wsTerminalAt = wsTerminalAtRef.current;
     const wsLatestByKey = wsLatestByKeyRef.current;
     const wsSeenAt = wsSeenAtRef.current;
+    const storeTombstones = useLiveStore.getState().terminalTombstones;
+    for (const [k, ts] of Object.entries(storeTombstones)) {
+      const prevTs = wsTerminalAt.get(k);
+      if (prevTs === undefined || ts > prevTs) wsTerminalAt.set(k, ts);
+    }
 
     setOpenOrders((prev) => mergeRestOpenOrders(prev, restOpen, wsTerminalAt, wsLatestByKey, pollStartedAt, failedAccountIds, wsSeenAt));
     setRecords((prev) => mergeRestRecords(prev, restRecords, wsLatestByKey, wsSeenAt, pollStartedAt));
@@ -492,6 +497,11 @@ export function useTradingData() {
       const wsTerminalAt = wsTerminalAtRef.current;
       const wsLatestByKey = wsLatestByKeyRef.current;
       const wsSeenAt = wsSeenAtRef.current;
+      const storeTombstones = state.terminalTombstones;
+      for (const [k, ts] of Object.entries(storeTombstones)) {
+        const prevTs = wsTerminalAt.get(k);
+        if (prevTs === undefined || ts > prevTs) wsTerminalAt.set(k, ts);
+      }
       for (const o of batch) {
         const existing =
           lookupOrderMap(wsLatestByKey, o) ??
@@ -506,7 +516,10 @@ export function useTradingData() {
           const k = orderMapKey(o.accountId, id);
           wsLatestByKey.set(k, o);
           wsSeenAt.set(k, now);
-          if (isTerminalOrderStatus(o.status)) wsTerminalAt.set(k, Math.max(now, o.updatedAt));
+          if (isTerminalOrderStatus(o.status)) {
+            const tombTs = Math.max(now, o.updatedAt, state.getTerminalTombstoneAt(k) ?? 0);
+            wsTerminalAt.set(k, tombTs);
+          }
         }
       }
       if (acceptedBatch.length > 0) {

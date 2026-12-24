@@ -52,6 +52,105 @@ pub(crate) fn body_snippet(text: &str, max_chars: usize) -> &str {
     }
 }
 
+/// Sanitize an HTTP error response body for logs and error messages:
+/// - If trimmed body starts with `<` (HTML error page), strip HTML tags and collapse whitespace.
+/// - Always redact URL query strings/credentials via `crate::net::redact_url_query`.
+/// - Truncate cleanly to `max_chars` Unicode scalar values.
+pub(crate) fn sanitize_http_error_body(body: &str, max_chars: usize) -> String {
+    let trimmed = body.trim();
+    if trimmed.is_empty() || max_chars == 0 {
+        return String::new();
+    }
+    let cleaned = if trimmed.starts_with('<') {
+        let mut stripped = String::with_capacity(trimmed.len());
+        let mut in_tag = false;
+        let mut pending_space = false;
+        for ch in trimmed.chars() {
+            match ch {
+                '<' => {
+                    in_tag = true;
+                    if !stripped.is_empty() {
+                        pending_space = true;
+                    }
+                }
+                '>' => {
+                    in_tag = false;
+                }
+                _ if in_tag => {}
+                c if c.is_whitespace() => {
+                    if !stripped.is_empty() {
+                        pending_space = true;
+                    }
+                }
+                c => {
+                    if pending_space {
+                        stripped.push(' ');
+                        pending_space = false;
+                    }
+                    stripped.push(c);
+                }
+            }
+        }
+        stripped
+    } else {
+        trimmed.to_string()
+    };
+    let redacted = crate::net::redact_url_query(&cleaned);
+    body_snippet(&redacted, max_chars).to_string()
+}
+
+/// Tracks WebSocket disconnects within a 30s window to prevent warn-log spam
+/// while keeping the first drop immediately visible and emitting one summary
+/// warn at the 30s boundary or on reconnect recovery when `drop_count > 1`.
+#[derive(Debug, Default)]
+pub(crate) struct WsDropTracker {
+    window_start: Option<Instant>,
+    drop_count: u32,
+    last_warn_at: Option<Instant>,
+}
+
+impl WsDropTracker {
+    pub(crate) const WINDOW: Duration = Duration::from_secs(30);
+
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    /// Record a disconnect at `now`.
+    /// - Returns `Some(1)` on drop #1 (log immediately).
+    /// - Returns `None` while `now - last_warn_at < 30s` (suppress duplicate warn).
+    /// - Returns `Some(count)` when `now - last_warn_at >= 30s` (emit summary and reset window).
+    pub(crate) fn on_drop(&mut self, now: Instant) -> Option<u32> {
+        self.drop_count = self.drop_count.saturating_add(1);
+        match self.last_warn_at {
+            None => {
+                self.window_start = Some(now);
+                self.last_warn_at = Some(now);
+                Some(self.drop_count)
+            }
+            Some(last) if now.saturating_duration_since(last) >= Self::WINDOW => {
+                let count = self.drop_count;
+                let _ = self.window_start;
+                self.window_start = Some(now);
+                self.last_warn_at = Some(now);
+                self.drop_count = 0;
+                Some(count)
+            }
+            Some(_) => None,
+        }
+    }
+
+    /// Record reconnect recovery. Returns `Some(count)` when `drop_count > 1` so the
+    /// caller can emit a single summary warn, and always resets the window.
+    pub(crate) fn on_recover(&mut self) -> Option<u32> {
+        let count = self.drop_count;
+        self.window_start = None;
+        self.last_warn_at = None;
+        self.drop_count = 0;
+        (count > 1).then_some(count)
+    }
+}
+
 /// Compute market-trigger protection execution price from `trigger_px` and
 /// optional `slippage_bps` (default 500 bps = ±5%, clamped to `0..=9_999`).
 pub(crate) fn market_trigger_exec_price(
@@ -487,6 +586,57 @@ mod tests {
         assert_eq!(format_decimal(dec!(-0.000)), "0");
         assert_eq!(format_decimal(dec!(0.00000001)), "0.00000001");
         assert_eq!(format_decimal(dec!(-12.3400)), "-12.34");
+    }
+
+    #[test]
+    fn sanitize_http_error_body_strips_html_redacts_query_and_truncates_utf8() {
+        let html = "  <html><head><title>502 Bad Gateway</title></head>\n<body><h1>502 Bad Gateway</h1>\t<p>nginx</p></body></html>  ";
+        assert_eq!(
+            sanitize_http_error_body(html, 200),
+            "502 Bad Gateway 502 Bad Gateway nginx"
+        );
+
+        let with_secret = "request failed for https://api.example.com/v1/orders?api_key=SECRET123&sig=DEAD";
+        let redacted = sanitize_http_error_body(with_secret, 200);
+        assert!(
+            !redacted.contains("SECRET123") && !redacted.contains("DEAD"),
+            "query credentials must be redacted: {redacted}"
+        );
+
+        let utf8 = "错误消息你好世界";
+        assert_eq!(sanitize_http_error_body(utf8, 4), "错误消息");
+        assert_eq!(sanitize_http_error_body("   ", 20), "");
+        assert_eq!(sanitize_http_error_body("abc", 0), "");
+    }
+
+    #[test]
+    fn ws_drop_tracker_immediate_first_suppresses_30s_and_summarizes() {
+        let t0 = Instant::now();
+        let mut tracker = WsDropTracker::new();
+
+        // Drop #1 logs immediately.
+        assert_eq!(tracker.on_drop(t0), Some(1));
+        // Drops #2 and #3 within 30s are suppressed.
+        assert_eq!(tracker.on_drop(t0 + Duration::from_secs(5)), None);
+        assert_eq!(tracker.on_drop(t0 + Duration::from_secs(29)), None);
+        // Drop #4 at >= 30s emits summary count and resets window.
+        assert_eq!(tracker.on_drop(t0 + Duration::from_secs(30)), Some(4));
+
+        // Drops in the new window suppress until recovery or next 30s mark.
+        assert_eq!(tracker.on_drop(t0 + Duration::from_secs(35)), None);
+        assert_eq!(tracker.on_drop(t0 + Duration::from_secs(40)), None);
+        assert_eq!(tracker.on_recover(), Some(2));
+
+        // Single drop followed by recovery does not emit an extra summary.
+        let t1 = t0 + Duration::from_secs(100);
+        assert_eq!(tracker.on_drop(t1), Some(1));
+        assert_eq!(tracker.on_recover(), None);
+
+        // After recovery following long uptime, a subsequent single drop starts fresh at Some(1)
+        // and the next drop within 30s is suppressed rather than misreporting count 2.
+        let t2 = t1 + Duration::from_secs(3600);
+        assert_eq!(tracker.on_drop(t2), Some(1));
+        assert_eq!(tracker.on_drop(t2 + Duration::from_secs(5)), None);
     }
 
     #[tokio::test]
@@ -1721,6 +1871,7 @@ pub(crate) async fn run_private_ws_loop<H: PrivateWsHandler>(h: &H) {
     let mut backoff = crate::net::ws::WsBackoff::new();
     let mut attempt = 0u32;
     let mut consecutive_fast = 0u32;
+    let mut drop_tracker = WsDropTracker::new();
     let venue = h.ws_venue_label();
     while h.running_flag().load(Ordering::SeqCst) {
         let started = Instant::now();
@@ -1733,8 +1884,9 @@ pub(crate) async fn run_private_ws_loop<H: PrivateWsHandler>(h: &H) {
         }
         let elapsed = started.elapsed();
         backoff.maybe_reset(elapsed);
-        if elapsed >= Duration::from_secs(30) {
+        if elapsed >= WsDropTracker::WINDOW {
             consecutive_fast = 0;
+            let _ = drop_tracker.on_recover();
         }
         let (reason, fast_reconnect) = match outcome {
             Ok(()) => ("连接结束".to_string(), false),
@@ -1751,16 +1903,24 @@ pub(crate) async fn run_private_ws_loop<H: PrivateWsHandler>(h: &H) {
             consecutive_fast = 0;
             backoff.next_delay()
         };
-        h.ws_log(
-            "warn",
-            format!(
-                "[私有 WS] {} [断线] {}，切换 {} REST 接管，{} 后重连",
-                h.ws_account_tag(),
-                crate::core::util::sanitize_error(&reason),
-                h.rest_takeover_label(),
-                crate::net::ws::format_delay(wait)
-            ),
-        );
+        if let Some(count) = drop_tracker.on_drop(Instant::now()) {
+            let summary_suffix = if count > 1 {
+                format!("（近 30s 内共断线 {count} 次）")
+            } else {
+                String::new()
+            };
+            h.ws_log(
+                "warn",
+                format!(
+                    "[私有 WS] {} [断线] {}{}，切换 {} REST 接管，{} 后重连",
+                    h.ws_account_tag(),
+                    crate::core::util::sanitize_error(&reason),
+                    summary_suffix,
+                    h.rest_takeover_label(),
+                    crate::net::ws::format_delay(wait)
+                ),
+            );
+        }
         h.mark_ws_disconnected();
         attempt += 1;
         let reconnect = h.ws_reconnect_notify();

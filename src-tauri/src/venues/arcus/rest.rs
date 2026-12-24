@@ -145,7 +145,7 @@ impl ArcusAdapter {
             let status = resp.status();
             self.cool_down.note_http_status(status, true);
             let body = resp.text().await.unwrap_or_default();
-            let snippet = crate::venues::common::body_snippet(&body, 200);
+            let snippet = crate::venues::common::sanitize_http_error_body(&body, 200);
             return Err(format!("Arcus 账户接口返回 HTTP {status}：{snippet}"));
         }
         let v: Value = resp

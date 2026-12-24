@@ -232,17 +232,37 @@ fn clear_active_symbol_and_invalidate(deps: &RunnerDeps, strategy_id: &str) {
 
 /// Merge cached WS `(uPnL, fee)` with authoritative REST fallback `(uPnL, fee)`.
 /// When `fallback_cached_pnl` is present, its uPnL wins over the potentially stale
-/// WS snapshot while keeping the cached fee estimate if `fb_fee <= 0.0`.
+/// WS snapshot while keeping the cached fee estimate when fallback fee is `None`.
+/// Genuine `Some(0.0)` (zero-fee venues) and negative rebates (`Some(-0.05)`) are preserved.
 fn resolve_cached_close_pnl(
     cached: Option<(f64, f64)>,
-    fallback_cached_pnl: Option<(f64, f64)>,
-) -> Option<(f64, f64)> {
+    fallback_cached_pnl: Option<(f64, Option<f64>)>,
+) -> Option<(f64, Option<f64>)> {
     match (cached, fallback_cached_pnl) {
         (Some((_, c_fee)), Some((fb_u, fb_f))) => {
-            Some((fb_u, if fb_f > 0.0 { fb_f } else { c_fee }))
+            let fee = fb_f
+                .filter(|f| f.is_finite())
+                .or_else(|| c_fee.is_finite().then_some(c_fee));
+            Some((fb_u, fee))
         }
-        (None, fb) => fb,
-        (c, None) => c,
+        (None, Some((fb_u, fb_f))) => Some((fb_u, fb_f.filter(|f| f.is_finite()))),
+        (Some((c_u, c_f)), None) => Some((c_u, c_f.is_finite().then_some(c_f))),
+        (None, None) => None,
+    }
+}
+
+/// Append newly submitted `client_order_id`s matching exact `origin` (deduped)
+/// into `dst` by comparing against a pre-submission snapshot.
+fn collect_new_cloids_for_origin(
+    orders: &crate::store::orders::OrderStore,
+    pre_cloids: &std::collections::HashSet<String>,
+    origin: &str,
+    dst: &mut Vec<String>,
+) {
+    for cloid in orders.cloids_for_origin(origin, pre_cloids) {
+        if !dst.iter().any(|existing| existing == &cloid) {
+            dst.push(cloid);
+        }
     }
 }
 
@@ -361,7 +381,7 @@ struct RotationCloseCtx<'a> {
     prev_direction: Option<DirectionChoice>,
     prev_opened_at: Option<i64>,
     mark_px: f64,
-    fallback_cached_pnl: Option<(f64, f64)>,
+    fallback_cached_pnl: Option<(f64, Option<f64>)>,
     reason: &'a str,
     urgent: bool,
     now: i64,
@@ -1254,6 +1274,7 @@ pub async fn tick_rotation_strategy(
                     } else {
                         60.0
                     };
+                    let pre_open_cloids = deps.exec.orders.present_cloids();
                     let outcome = execute_two_leg_with_cancel(
                         &deps.exec,
                         &TwoLegExecCtx {
@@ -1268,6 +1289,13 @@ pub async fn tick_rotation_strategy(
                         },
                     )
                     .await;
+                    let mut opened_entry_cloids: Vec<String> = Vec::new();
+                    collect_new_cloids_for_origin(
+                        &deps.exec.orders,
+                        &pre_open_cloids,
+                        &origin,
+                        &mut opened_entry_cloids,
+                    );
                     let mut opened_entry_fee_usd: Option<f64> = None;
                     let ev = match outcome {
                         TwoLegOutcome::Hedged {
@@ -1362,6 +1390,7 @@ pub async fn tick_rotation_strategy(
                     state = s_after;
                     if state.phase == RotationPhase::Holding {
                         state.entry_fee_usd = opened_entry_fee_usd;
+                        state.entry_cloids = opened_entry_cloids;
                     }
                     persist_and_cache(deps, cache, inst, &state, now_ms()).await;
                     for ac in after_cmds {
@@ -1598,14 +1627,25 @@ pub async fn tick_rotation_strategy(
             if !legs.both_flat(step_a, step_b) {
                 let notional_usd = position_notional_usd(legs.qty_a, legs.qty_b, legs.mark_px);
                 accrue_hourly_funding(&mut state, ts, notional_usd, legs.mark_px, cur_row);
-                // Reconcile accrued funding against exchange funding ledger after each crossed UTC hour
-                // (waiting 30s post-hour for settlement posting, retrying every 60s until confirmed).
+                // Reconcile accrued funding against exchange funding ledger after each crossed
+                // settlement boundary (1h/4h/8h real interval; waiting 30s post-boundary for
+                // settlement posting, retrying every 60s until confirmed).
+                let reconcile_interval_ms = funding_interval_ms(Some(
+                    resolve_pair_funding_interval_hours(
+                        &deps.exec.catalog,
+                        &inst.leg_a.exchange_id,
+                        &sym_a,
+                        &inst.leg_b.exchange_id,
+                        &sym_b,
+                    ),
+                ));
                 let reconcile_bucket = cache.with_slot(&inst.id, |slot| {
-                    should_attempt_hourly_funding_reconcile(
+                    should_attempt_funding_reconcile_for_interval(
                         state.opened_at_ms,
                         ts,
                         slot.and_then(|s| s.last_funding_reconcile_bucket),
                         slot.and_then(|s| s.last_funding_reconcile_attempt_ms),
+                        reconcile_interval_ms,
                     )
                 });
                 if let Some(cur_bucket) = reconcile_bucket {
@@ -2649,9 +2689,61 @@ fn sum_leg_positions(
 /// Resolve `(notional_usd, fee_usd, pnl_usd)` for a flat-position cycle close without
 /// double-counting `cached_pnl` when partial closes are already accumulated in
 /// `state.closed_tranche_*`.
+struct RotationCloseFeeInput<'a> {
+    orders: &'a crate::store::orders::OrderStore,
+    origin: &'a str,
+    close_cloids: &'a [String],
+    recorded_entry_fee: Option<f64>,
+    prev_opened_at: Option<i64>,
+    now: i64,
+    est_total_fee: f64,
+    has_orphan_rollback: bool,
+}
+
+fn resolve_rotation_close_total_fee(input: RotationCloseFeeInput<'_>) -> f64 {
+    // Mirror the entry-path guard: when an asymmetric close triggered an orphan
+    // rollback, the original close order under `origin` includes the rolled-back
+    // excess qty (already accounted for in `maybe_record_orphan_rollback`), so
+    // summing all real close fees without proration would double-count.
+    if input.has_orphan_rollback {
+        return input.est_total_fee;
+    }
+    let has_close_cloids = !input.close_cloids.is_empty();
+    input
+        .prev_opened_at
+        .and_then(|opened| {
+            if has_close_cloids {
+                input
+                    .orders
+                    .sum_real_fill_fees_usd_for_orders(
+                        input.origin,
+                        input.close_cloids,
+                        &[":orphan", ":reconcile"],
+                        opened,
+                        input.now,
+                        2,
+                    )
+                    .map(|real_exit_fee| match input.recorded_entry_fee {
+                        Some(ef) => ef + real_exit_fee,
+                        None => 0.5 * input.est_total_fee + real_exit_fee,
+                    })
+            } else {
+                input.orders.sum_real_fill_fees_usd_for_orders(
+                    input.origin,
+                    &[],
+                    &[":orphan", ":reconcile"],
+                    opened,
+                    input.now,
+                    2,
+                )
+            }
+        })
+        .unwrap_or(input.est_total_fee)
+}
+
 fn compute_flat_close_totals(
     state: &RotationState,
-    cached_pnl: Option<(f64, f64)>,
+    cached_pnl: Option<(f64, Option<f64>)>,
     mark_px: f64,
     fallback_fee_bps: f64,
 ) -> (f64, f64, f64) {
@@ -2669,7 +2761,7 @@ fn compute_flat_close_totals(
     );
     let prev_upnl = cached_pnl.map(|(u, _)| u).unwrap_or(0.0);
     let prev_fee = cached_pnl
-        .map(|(_, f)| f)
+        .and_then(|(_, f)| f)
         .filter(|f| f.is_finite())
         .unwrap_or_else(|| prev_notional * (fallback_fee_bps / 10_000.0));
     (prev_notional, prev_fee, prev_upnl)
@@ -3324,6 +3416,7 @@ async fn run_close(
     };
     let (entry_px_a, entry_px_b) = observe_leg_entry_prices(deps, inst, sym_a, sym_b);
     let cancel_flag = deps.get_or_create_cancel_flag(&inst.id);
+    let pre_close_cloids = deps.exec.orders.present_cloids();
     let outcome = execute_two_leg_with_cancel(
         &deps.exec,
         &TwoLegExecCtx {
@@ -3342,6 +3435,12 @@ async fn run_close(
         },
     )
     .await;
+    collect_new_cloids_for_origin(
+        &deps.exec.orders,
+        &pre_close_cloids,
+        &origin,
+        &mut state.close_cloids,
+    );
 
     match outcome {
         TwoLegOutcome::Hedged {
@@ -3420,22 +3519,17 @@ async fn run_close(
                     let total_notional = state.closed_tranche_notional_usd + close_notional;
                     let est_total_fee = state.closed_tranche_fee_usd + est_fee;
                     let recorded_entry_fee = state.entry_fee_usd.filter(|v| v.is_finite());
-                    let total_fee = prev_opened_at
-                        .and_then(|opened| {
-                            deps.exec.orders.sum_real_fill_fees_usd_for_orders(
-                                &format!("strategy:{}", inst.id),
-                                &[],
-                                &[":orphan", ":reconcile"],
-                                opened,
-                                now,
-                                2,
-                            )
-                        })
-                        .map(|real_exit_fee| match recorded_entry_fee {
-                            Some(ef) => ef + real_exit_fee,
-                            None => 0.5 * est_total_fee + real_exit_fee,
-                        })
-                        .unwrap_or(est_total_fee);
+                    let origin = format!("strategy:{}", inst.id);
+                    let total_fee = resolve_rotation_close_total_fee(RotationCloseFeeInput {
+                        orders: &deps.exec.orders,
+                        origin: &origin,
+                        close_cloids: &state.close_cloids,
+                        recorded_entry_fee,
+                        prev_opened_at,
+                        now,
+                        est_total_fee,
+                        has_orphan_rollback: orphan_rollback.is_some(),
+                    });
                     let close_price_pnl = compute_leg_realized_price_pnl(
                         legs.qty_a, entry_px_a, avg_px_a, legs.qty_b, entry_px_b, avg_px_b,
                     )
@@ -3942,7 +4036,7 @@ async fn run_reconcile(
             prev_direction,
             prev_opened_at,
             mark_px: legs.mark_px,
-            fallback_cached_pnl: Some((legs.unrealized_pnl_usd, 0.0)),
+            fallback_cached_pnl: Some((legs.unrealized_pnl_usd, None)),
             reason,
             urgent: true,
             now,
@@ -4108,19 +4202,81 @@ async fn sync_protect_orders(
         return;
     }
     let (mark_a, mark_b) = resolve_leg_mark_prices(deps, inst, &sym_a, &sym_b, legs.mark_px);
-    let mut any_leg_failed = false;
-    let mut tick_escalate_msg: Option<String> = None;
+    let leg_a_in = SyncProtectLegArgs {
+        leg_ref: &inst.leg_a,
+        sym: sym_a.as_str(),
+        qty: legs.qty_a,
+        leg_mark_px: mark_a,
+    };
+    let leg_b_in = SyncProtectLegArgs {
+        leg_ref: &inst.leg_b,
+        sym: sym_b.as_str(),
+        qty: legs.qty_b,
+        leg_mark_px: mark_b,
+    };
+    let (res_a, res_b) = if can_parallelize_protect_legs(&inst.leg_a, &inst.leg_b) {
+        tokio::join!(
+            sync_single_protect_leg(deps, inst, leg_a_in, &corridor, params),
+            sync_single_protect_leg(deps, inst, leg_b_in, &corridor, params),
+        )
+    } else {
+        let a = sync_single_protect_leg(deps, inst, leg_a_in, &corridor, params).await;
+        let b = sync_single_protect_leg(deps, inst, leg_b_in, &corridor, params).await;
+        (a, b)
+    };
+    let any_leg_failed = res_a.0 || res_b.0;
+    let tick_escalate_msg = res_a.1.or(res_b.1);
+    if let Some(msg) = tick_escalate_msg {
+        record_protect_failure_and_maybe_escalate(deps, cache, inst, state, &msg).await;
+    } else if !any_leg_failed {
+        reset_protect_fail_streak(cache, &inst.id);
+    }
+}
 
-    for (leg_ref, sym, qty, leg_mark_px) in [
-        (&inst.leg_a, sym_a.as_str(), legs.qty_a, mark_a),
-        (&inst.leg_b, sym_b.as_str(), legs.qty_b, mark_b),
-    ] {
-        if qty.abs() <= 0.0 {
-            continue;
-        }
-        let Some(venue) = crate::venues::by_id(&leg_ref.exchange_id) else {
-            continue;
-        };
+/// Safe cross-venue parallelism predicate for `sync_protect_orders`.
+/// Parallelizes `leg_a` and `leg_b` via `tokio::join!` ONLY when both the
+/// account and exchange differ, preventing same-account nonce interleaving
+/// and same-venue REST rate-limit bursts.
+#[inline]
+fn can_parallelize_protect_legs(
+    leg_a: &crate::strategy::LegRef,
+    leg_b: &crate::strategy::LegRef,
+) -> bool {
+    leg_a.account_id != leg_b.account_id && leg_a.exchange_id != leg_b.exchange_id
+}
+
+/// Synchronize TP/SL protection orders for a single leg within the strategy turn.
+/// Strictly preserves per-leg ordering: for `ReplaceAtomicPair`, all old cancels
+/// must reach a terminal state before replacement TP/SL orders are placed.
+struct SyncProtectLegArgs<'a> {
+    leg_ref: &'a crate::strategy::LegRef,
+    sym: &'a str,
+    qty: f64,
+    leg_mark_px: f64,
+}
+
+async fn sync_single_protect_leg(
+    deps: &RunnerDeps,
+    inst: &StrategyInstance,
+    input: SyncProtectLegArgs<'_>,
+    corridor: &CorridorPlan,
+    params: &RotationParams,
+) -> (bool, Option<String>) {
+    let SyncProtectLegArgs {
+        leg_ref,
+        sym,
+        qty,
+        leg_mark_px,
+    } = input;
+    let mut leg_failed = false;
+    let mut escalate_msg: Option<String> = None;
+
+    if qty.abs() <= 0.0 {
+        return (false, None);
+    }
+    let Some(venue) = crate::venues::by_id(&leg_ref.exchange_id) else {
+        return (false, None);
+    };
         let caps = venue.capabilities();
         let tick_size = deps
             .exec
@@ -4161,7 +4317,7 @@ async fn sync_protect_orders(
             caps,
         };
         let Some(action) = plan_protect_sync(&input, &existing) else {
-            continue;
+            return (false, None);
         };
 
         let origin = format!("protect:{}", inst.id);
@@ -4226,14 +4382,14 @@ async fn sync_protect_orders(
                     }
                 }
                 if !all_cancels_settled {
-                    any_leg_failed = true;
-                    if tick_escalate_msg.is_none() {
-                        tick_escalate_msg = Some(format!(
+                    leg_failed = true;
+                    if escalate_msg.is_none() {
+                        escalate_msg = Some(format!(
                             "{} 撤销旧保护单未完成，无法重建保护单",
                             leg_ref.exchange_id
                         ));
                     }
-                    continue;
+                    return (leg_failed, escalate_msg);
                 }
                 let sl_intent = PlaceIntent {
                     account_id: leg_ref.account_id.clone(),
@@ -4310,7 +4466,7 @@ async fn sync_protect_orders(
                         }
                     }
                     if !recovered {
-                        any_leg_failed = true;
+                        leg_failed = true;
                         let msg = format!(
                             "[保护单缺失] 策略 {} 撤销旧保护单后下达原子止盈止损失败 ({}/{}): {final_err}，当前持仓暂未受保护",
                             inst.display_tag(),
@@ -4324,8 +4480,8 @@ async fn sync_protect_orders(
                             sym
                         );
                         deps.exec.bus.log("error", "策略", msg.clone());
-                        if tick_escalate_msg.is_none() {
-                            tick_escalate_msg = Some(msg);
+                        if escalate_msg.is_none() {
+                            escalate_msg = Some(msg);
                         }
                     }
                 }
@@ -4425,7 +4581,7 @@ async fn sync_protect_orders(
                     }
                 }
                 if !(sl_ok && tp_ok) {
-                    any_leg_failed = true;
+                    leg_failed = true;
                     if !had_existing {
                         let detail = placement_err.unwrap_or_else(|| "未知错误".to_string());
                         let msg = format!(
@@ -4434,8 +4590,8 @@ async fn sync_protect_orders(
                             leg_ref.exchange_id,
                             sym
                         );
-                        if tick_escalate_msg.is_none() {
-                            tick_escalate_msg = Some(msg);
+                        if escalate_msg.is_none() {
+                            escalate_msg = Some(msg);
                         }
                     }
                 }
@@ -4480,12 +4636,7 @@ async fn sync_protect_orders(
                 }
             }
         }
-    }
-    if let Some(msg) = tick_escalate_msg {
-        record_protect_failure_and_maybe_escalate(deps, cache, inst, state, &msg).await;
-    } else if !any_leg_failed {
-        reset_protect_fail_streak(cache, &inst.id);
-    }
+    (leg_failed, escalate_msg)
 }
 
 async fn persist_state_if_dirty(
@@ -4815,13 +4966,20 @@ fn compute_effective_settled_funding_usd(ctx: &SettledFundingCtx<'_>) -> Option<
     if let Some(ledger) = state.ledger_funding_usd.filter(|v| v.is_finite()) {
         return Some(ledger + unpaid_pay_liability);
     }
-    // Once a UTC hour boundary + post-hour delay has elapsed while REST ledger
-    // reconciliation is still absent/unsupported, fall back gracefully to `accrued_funding_usd`
-    // (still subtracting any unsettled >1h paying-leg liability) rather than blinding exits forever.
-    let crossed_settlement = state.opened_at_ms.is_some_and(|opened| {
-        ts.div_euclid(3_600_000) > opened.div_euclid(3_600_000)
-            && ts.rem_euclid(3_600_000) >= FUNDING_RECONCILE_POST_HOUR_DELAY_MS
-    });
+    // Once a real funding settlement boundary (1h/4h/8h) + post-boundary delay has elapsed while
+    // REST ledger reconciliation is still absent/unsupported, fall back gracefully to
+    // `accrued_funding_usd` (still subtracting any unsettled >1h paying-leg liability) rather than
+    // blinding exits forever.
+    let settle_interval_ms = funding_interval_ms(Some(resolve_pair_funding_interval_hours(
+        catalog,
+        &inst.leg_a.exchange_id,
+        sym_a,
+        &inst.leg_b.exchange_id,
+        sym_b,
+    )));
+    let crossed_settlement = state
+        .opened_at_ms
+        .is_some_and(|opened| crossed_settlement_boundary(opened, ts, settle_interval_ms));
     if crossed_settlement {
         return if unpaid_pay_liability < 0.0 && state.accrued_funding_usd.is_finite() {
             Some(state.accrued_funding_usd + unpaid_pay_liability)
@@ -4928,29 +5086,60 @@ async fn reconcile_real_funding_payments(
     reconcile_real_funding_payments_with_sync(&deps.exec.sync, inst, state, sym_a, sym_b).await
 }
 
-/// Delay after each UTC hour boundary before polling exchange funding ledgers (30s).
+/// Default UTC funding settlement interval (1 hour in milliseconds).
+const DEFAULT_FUNDING_INTERVAL_MS: i64 = 3_600_000;
+
+/// Delay after each UTC settlement boundary before polling exchange funding ledgers (30s).
 const FUNDING_RECONCILE_POST_HOUR_DELAY_MS: i64 = 30_000;
 
-/// Minimum interval between failed/empty hourly funding reconcile retries (60s).
+/// Minimum interval between failed/empty funding reconcile retries (60s).
 const FUNDING_RECONCILE_RETRY_COOLDOWN_MS: i64 = 60_000;
 
-/// Returns `Some(cur_bucket)` when an opened position crossed a UTC hour boundary,
-/// at least 30s elapsed past the boundary, `cur_bucket` has not yet been reconciled,
-/// and at least 60s elapsed since the previous attempt.
-fn should_attempt_hourly_funding_reconcile(
+/// Convert an optional funding settlement interval in hours to milliseconds.
+/// Falls back to 1h (`3_600_000` ms) ONLY when `None`, non-finite, or non-positive.
+#[inline]
+fn funding_interval_ms(funding_interval_hours: Option<f64>) -> i64 {
+    match funding_interval_hours {
+        Some(h) if h.is_finite() && h > 0.0 => {
+            ((h * DEFAULT_FUNDING_INTERVAL_MS as f64).round() as i64).max(1)
+        }
+        _ => DEFAULT_FUNDING_INTERVAL_MS,
+    }
+}
+
+/// Returns true when `[opened_at_ms, now_ms]` crossed at least one UTC boundary
+/// of `interval_ms` and at least `FUNDING_RECONCILE_POST_HOUR_DELAY_MS` elapsed past it.
+#[inline]
+fn crossed_settlement_boundary(opened_at_ms: i64, now_ms: i64, interval_ms: i64) -> bool {
+    let iv = if interval_ms > 0 {
+        interval_ms
+    } else {
+        DEFAULT_FUNDING_INTERVAL_MS
+    };
+    now_ms.div_euclid(iv) > opened_at_ms.div_euclid(iv)
+        && now_ms.rem_euclid(iv) >= FUNDING_RECONCILE_POST_HOUR_DELAY_MS
+}
+
+/// Returns `Some(cur_bucket)` when an opened position crossed a UTC settlement boundary
+/// for `interval_ms` (e.g. 1h/4h/8h), at least 30s elapsed past the boundary,
+/// `cur_bucket` has not yet been reconciled, and at least 60s elapsed since the previous attempt.
+fn should_attempt_funding_reconcile_for_interval(
     opened_at_ms: Option<i64>,
     now_ms: i64,
     last_ok_bucket: Option<i64>,
     last_attempt_ms: Option<i64>,
+    interval_ms: i64,
 ) -> Option<i64> {
     let opened = opened_at_ms?;
-    let cur_bucket = now_ms.div_euclid(3_600_000);
-    if cur_bucket <= opened.div_euclid(3_600_000) {
+    let iv = if interval_ms > 0 {
+        interval_ms
+    } else {
+        DEFAULT_FUNDING_INTERVAL_MS
+    };
+    if !crossed_settlement_boundary(opened, now_ms, iv) {
         return None;
     }
-    if now_ms.rem_euclid(3_600_000) < FUNDING_RECONCILE_POST_HOUR_DELAY_MS {
-        return None;
-    }
+    let cur_bucket = now_ms.div_euclid(iv);
     if last_ok_bucket == Some(cur_bucket) {
         return None;
     }
@@ -4960,6 +5149,25 @@ fn should_attempt_hourly_funding_reconcile(
         return None;
     }
     Some(cur_bucket)
+}
+
+/// Returns `Some(cur_bucket)` when an opened position crossed a UTC hour boundary,
+/// at least 30s elapsed past the boundary, `cur_bucket` has not yet been reconciled,
+/// and at least 60s elapsed since the previous attempt.
+#[cfg_attr(not(test), allow(dead_code))]
+fn should_attempt_hourly_funding_reconcile(
+    opened_at_ms: Option<i64>,
+    now_ms: i64,
+    last_ok_bucket: Option<i64>,
+    last_attempt_ms: Option<i64>,
+) -> Option<i64> {
+    should_attempt_funding_reconcile_for_interval(
+        opened_at_ms,
+        now_ms,
+        last_ok_bucket,
+        last_attempt_ms,
+        DEFAULT_FUNDING_INTERVAL_MS,
+    )
 }
 
 /// Resolve the pair's faster funding settlement interval (in hours, clamped to `[1.0, 8.0]`)
@@ -5613,6 +5821,8 @@ mod tests {
             last_settled_ms_b: None,
             mild_neg_since_ms: None,
             entry_fee_usd: None,
+            entry_cloids: Vec::new(),
+            close_cloids: Vec::new(),
             last_funding_bucket: None,
             last_funding_ts_ms: None,
             closed_tranche_notional_usd: 0.0,
@@ -7276,7 +7486,7 @@ mod tests {
         st.closed_tranche_pnl_usd = 120.0;
 
         let (notional, fee, pnl) =
-            compute_flat_close_totals(&st, Some((999.0, 42.0)), 100_000.0, 10.0);
+            compute_flat_close_totals(&st, Some((999.0, Some(42.0))), 100_000.0, 10.0);
         assert!((notional - 60_000.0).abs() < 1e-9);
         assert!((fee - 18.0).abs() < 1e-9);
         assert!((pnl - 120.0).abs() < 1e-9);
@@ -7286,7 +7496,7 @@ mod tests {
         empty.target_qty = Some(0.5);
         empty.anchor_px = Some(100_000.0);
         let (notional2, fee2, pnl2) =
-            compute_flat_close_totals(&empty, Some((-25.0, 15.0)), 100_000.0, 10.0);
+            compute_flat_close_totals(&empty, Some((-25.0, Some(15.0))), 100_000.0, 10.0);
         let expected_notional = position_notional_usd(0.5, 0.5, 100_000.0);
         assert!((notional2 - expected_notional).abs() < 1e-9);
         assert!((fee2 - 15.0).abs() < 1e-9);
@@ -7348,26 +7558,83 @@ mod tests {
     #[test]
     fn resolve_cached_close_pnl_prefers_fallback_upnl_over_stale_cache() {
         // Stale WS uPnL (-12.0) must not shadow authoritative REST fallback uPnL (+34.5);
-        // when fallback fee <= 0.0, keep the cached WS fee estimate (1.25).
+        // when fallback fee is None (unknown), keep the cached WS fee estimate (1.25).
         assert_eq!(
-            resolve_cached_close_pnl(Some((-12.0, 1.25)), Some((34.5, 0.0))),
-            Some((34.5, 1.25))
+            resolve_cached_close_pnl(Some((-12.0, 1.25)), Some((34.5, None))),
+            Some((34.5, Some(1.25)))
+        );
+        // Genuine 0.0 (zero-fee venue) and negative rebates (-0.05) MUST be preserved.
+        assert_eq!(
+            resolve_cached_close_pnl(Some((-12.0, 1.25)), Some((34.5, Some(0.0)))),
+            Some((34.5, Some(0.0)))
+        );
+        assert_eq!(
+            resolve_cached_close_pnl(Some((-12.0, 1.25)), Some((34.5, Some(-0.05)))),
+            Some((34.5, Some(-0.05)))
         );
         // When fallback provides a positive fee, prefer both fallback values.
         assert_eq!(
-            resolve_cached_close_pnl(Some((-12.0, 1.25)), Some((34.5, 2.5))),
-            Some((34.5, 2.5))
+            resolve_cached_close_pnl(Some((-12.0, 1.25)), Some((34.5, Some(2.5)))),
+            Some((34.5, Some(2.5)))
         );
         // Fall back cleanly when only one side is present.
         assert_eq!(
-            resolve_cached_close_pnl(None, Some((10.0, 0.5))),
-            Some((10.0, 0.5))
+            resolve_cached_close_pnl(None, Some((10.0, Some(0.5)))),
+            Some((10.0, Some(0.5)))
+        );
+        assert_eq!(
+            resolve_cached_close_pnl(None, Some((10.0, None))),
+            Some((10.0, None))
         );
         assert_eq!(
             resolve_cached_close_pnl(Some((-5.0, 0.75)), None),
-            Some((-5.0, 0.75))
+            Some((-5.0, Some(0.75)))
         );
         assert_eq!(resolve_cached_close_pnl(None, None), None);
+    }
+
+    #[test]
+    fn compute_flat_close_totals_handles_none_zero_and_negative_fee_option() {
+        let st = RotationState {
+            target_qty: Some(1.0),
+            anchor_px: Some(100.0),
+            ..Default::default()
+        };
+        // None fee => fall back to fallback_fee_bps (10 bps of 100.0 = 0.10).
+        let (_, fee_none, _) = compute_flat_close_totals(&st, Some((2.0, None)), 100.0, 10.0);
+        assert!((fee_none - 0.10).abs() < 1e-12);
+        // Genuine Some(0.0) (e.g. Lighter zero-fee) stays 0.0.
+        let (_, fee_zero, _) = compute_flat_close_totals(&st, Some((2.0, Some(0.0))), 100.0, 10.0);
+        assert!((fee_zero - 0.0).abs() < 1e-12);
+        // Negative rebate Some(-0.05) stays -0.05.
+        let (_, fee_rebate, _) =
+            compute_flat_close_totals(&st, Some((2.0, Some(-0.05))), 100.0, 10.0);
+        assert!((fee_rebate - (-0.05)).abs() < 1e-12);
+    }
+
+    #[test]
+    fn rotation_state_deserializes_legacy_json_without_cloids() {
+        let legacy = serde_json::json!({
+            "phase": "holding",
+            "activeSymbol": "BTC",
+            "direction": null,
+            "anchorPx": 100000.0,
+            "safeLeverage": 5.0,
+            "targetQty": 0.1,
+            "openedAtMs": 1000,
+            "waitStartedMs": null,
+            "resumeAtMs": null,
+            "lastReason": null,
+            "cycleCount": 2
+        })
+        .to_string();
+        let parsed: RotationState = match serde_json::from_str(&legacy) {
+            Ok(s) => s,
+            Err(e) => panic!("legacy RotationState JSON failed to deserialize: {e}"),
+        };
+        assert_eq!(parsed.phase, RotationPhase::Holding);
+        assert!(parsed.entry_cloids.is_empty());
+        assert!(parsed.close_cloids.is_empty());
     }
 
     #[test]
@@ -7562,7 +7829,7 @@ mod tests {
 
         // Flat close totals preserve negative cached rebate and negative fallback_fee_bps.
         let st = RotationState::default();
-        let (_, flat_fee, _) = compute_flat_close_totals(&st, Some((1.0, -0.5)), 100.0, -18.0);
+        let (_, flat_fee, _) = compute_flat_close_totals(&st, Some((1.0, Some(-0.5))), 100.0, -18.0);
         assert!((flat_fee - (-0.5)).abs() < 1e-12);
         let st2 = RotationState {
             target_qty: Some(1.0),
@@ -7590,7 +7857,7 @@ mod tests {
                 now_ms: 2_000,
             },
         );
-        let recs = env.db.list_strategy_records(5).expect("list records");
+        let recs = env.db.list_strategy_records(5).unwrap_or_default();
         assert_eq!(recs.len(), 1);
         assert!((recs[0].fee_usd - (-0.5)).abs() < 1e-12);
         assert!((recs[0].net_pnl_usd - 2.8).abs() < 1e-12);
@@ -7883,6 +8150,121 @@ mod tests {
             ),
             Some(12)
         );
+    }
+
+    #[test]
+    fn funding_interval_ms_uses_real_hours_and_falls_back_only_when_missing_or_non_positive() {
+        assert_eq!(funding_interval_ms(Some(1.0)), 3_600_000);
+        assert_eq!(funding_interval_ms(Some(4.0)), 14_400_000);
+        assert_eq!(funding_interval_ms(Some(8.0)), 28_800_000);
+        assert_eq!(funding_interval_ms(None), 3_600_000);
+        assert_eq!(funding_interval_ms(Some(0.0)), 3_600_000);
+        assert_eq!(funding_interval_ms(Some(-4.0)), 3_600_000);
+        assert_eq!(funding_interval_ms(Some(f64::NAN)), 3_600_000);
+        assert_eq!(funding_interval_ms(Some(f64::INFINITY)), 3_600_000);
+    }
+
+    #[test]
+    fn crossed_settlement_and_reconcile_respect_4h_and_8h_utc_boundaries() {
+        let hour = 3_600_000i64;
+        let iv_4h = funding_interval_ms(Some(4.0));
+        let iv_8h = funding_interval_ms(Some(8.0));
+
+        // Opened at 01:00 UTC -> crossing 02:00 and 03:00 does NOT settle a 4h contract.
+        let opened_4h = 1 * hour;
+        assert!(!crossed_settlement_boundary(opened_4h, 2 * hour + 30_000, iv_4h));
+        assert!(!crossed_settlement_boundary(opened_4h, 3 * hour + 30_000, iv_4h));
+        assert_eq!(
+            should_attempt_funding_reconcile_for_interval(
+                Some(opened_4h),
+                3 * hour + 30_000,
+                None,
+                None,
+                iv_4h
+            ),
+            None
+        );
+        // At 04:00:05 (< 30s post-boundary delay) -> false / None.
+        assert!(!crossed_settlement_boundary(opened_4h, 4 * hour + 5_000, iv_4h));
+        // At 04:00:30 -> true / Some(bucket 1).
+        assert!(crossed_settlement_boundary(opened_4h, 4 * hour + 30_000, iv_4h));
+        assert_eq!(
+            should_attempt_funding_reconcile_for_interval(
+                Some(opened_4h),
+                4 * hour + 30_000,
+                None,
+                None,
+                iv_4h
+            ),
+            Some(1)
+        );
+        // Locked after bucket 1 until 08:00:30.
+        assert_eq!(
+            should_attempt_funding_reconcile_for_interval(
+                Some(opened_4h),
+                5 * hour + 30_000,
+                Some(1),
+                Some(4 * hour + 30_000),
+                iv_4h
+            ),
+            None
+        );
+        assert_eq!(
+            should_attempt_funding_reconcile_for_interval(
+                Some(opened_4h),
+                8 * hour + 30_000,
+                Some(1),
+                Some(4 * hour + 30_000),
+                iv_4h
+            ),
+            Some(2)
+        );
+
+        // Opened at 01:00 UTC -> 8h contract does NOT settle at 04:00:30, settles at 08:00:30.
+        assert!(!crossed_settlement_boundary(opened_4h, 4 * hour + 30_000, iv_8h));
+        assert!(!crossed_settlement_boundary(opened_4h, 7 * hour + 59 * 60_000, iv_8h));
+        assert!(!crossed_settlement_boundary(opened_4h, 8 * hour + 10_000, iv_8h));
+        assert!(crossed_settlement_boundary(opened_4h, 8 * hour + 30_000, iv_8h));
+        assert_eq!(
+            should_attempt_funding_reconcile_for_interval(
+                Some(opened_4h),
+                8 * hour + 30_000,
+                None,
+                None,
+                iv_8h
+            ),
+            Some(1)
+        );
+    }
+
+    #[test]
+    fn can_parallelize_protect_legs_requires_distinct_account_and_exchange() {
+        use crate::strategy::LegRef;
+        let leg = |acc: &str, ex: &str| LegRef {
+            account_id: acc.to_string(),
+            exchange_id: ex.to_string(),
+            symbol: "BTC".to_string(),
+        };
+        // Cross-account AND cross-venue -> parallel allowed.
+        assert!(can_parallelize_protect_legs(
+            &leg("acc-1", "hyperliquid"),
+            &leg("acc-2", "lighter")
+        ));
+        // Same account (even if exchange differs) -> sequential only.
+        assert!(!can_parallelize_protect_legs(
+            &leg("acc-1", "hyperliquid"),
+            &leg("acc-1", "lighter")
+        ));
+        // Same exchange (even if account differs) -> sequential only.
+        assert!(!can_parallelize_protect_legs(
+            &leg("acc-1", "hyperliquid"),
+            &leg("acc-2", "hyperliquid")
+        ));
+        // Same account AND same exchange -> sequential only.
+        assert!(!can_parallelize_protect_legs(
+            &leg("acc-1", "hyperliquid"),
+            &leg("acc-1", "hyperliquid")
+        ));
     }
 
     #[test]
@@ -8291,5 +8673,97 @@ mod tests {
         assert!(is_deterministic_protect_rejection(
             "order value below minimum notional"
         ));
+    }
+
+    #[test]
+    fn resolve_rotation_close_total_fee_falls_back_when_orphan_rollback_present() {
+        use crate::core::types::{OrderInfo, OrderStatus, TradeInfo};
+        use crate::store::orders::OrderStore;
+
+        let orders = OrderStore::new();
+        let origin = "strategy:rot-orphan";
+        orders.apply_query(&OrderInfo {
+            account_id: "acc-1".to_string(),
+            exchange_id: "hyperliquid".to_string(),
+            client_order_id: "close-1".to_string(),
+            order_id: "oid-close-1".to_string(),
+            symbol: "ETH".to_string(),
+            side: "sell".to_string(),
+            order_type: "market".to_string(),
+            price: Some(2000.0),
+            quantity: 2.0,
+            filled_quantity: 2.0,
+            remaining_quantity: 0.0,
+            average_fill_price: Some(2000.0),
+            status: OrderStatus::Filled,
+            reduce_only: true,
+            created_at: 1_000,
+            updated_at: 2_000,
+            origin: origin.to_string(),
+            error: None,
+            trigger_px: None,
+            tpsl: None,
+            is_position_tpsl: false,
+        });
+        orders.append_fills(
+            "close-1",
+            vec![
+                TradeInfo {
+                    trade_id: "f1".to_string(),
+                    order_id: "oid-close-1".to_string(),
+                    client_order_id: "close-1".to_string(),
+                    account_id: "acc-1".to_string(),
+                    exchange_id: "hyperliquid".to_string(),
+                    symbol: "ETH".to_string(),
+                    side: "sell".to_string(),
+                    price: 2000.0,
+                    quantity: 1.0,
+                    fee: Some(3.0),
+                    fee_currency: Some("USDC".to_string()),
+                    timestamp: 1_500,
+                },
+                TradeInfo {
+                    trade_id: "f2".to_string(),
+                    order_id: "oid-close-1".to_string(),
+                    client_order_id: "close-1".to_string(),
+                    account_id: "acc-1".to_string(),
+                    exchange_id: "hyperliquid".to_string(),
+                    symbol: "ETH".to_string(),
+                    side: "sell".to_string(),
+                    price: 2000.0,
+                    quantity: 1.0,
+                    fee: Some(3.0),
+                    fee_currency: Some("USDC".to_string()),
+                    timestamp: 1_600,
+                },
+            ],
+        );
+
+        let close_cloids = vec!["close-1".to_string()];
+        // Without orphan rollback: entry (2.0) + real exit (6.0) = 8.0.
+        let normal = resolve_rotation_close_total_fee(RotationCloseFeeInput {
+            orders: &orders,
+            origin,
+            close_cloids: &close_cloids,
+            recorded_entry_fee: Some(2.0),
+            prev_opened_at: Some(1_000),
+            now: 2_000,
+            est_total_fee: 4.0,
+            has_orphan_rollback: false,
+        });
+        assert!((normal - 8.0).abs() < 1e-9, "expected 8.0, got {normal}");
+
+        // With orphan rollback: must fall back to est_total_fee (4.0) to avoid double-counting.
+        let rolled = resolve_rotation_close_total_fee(RotationCloseFeeInput {
+            orders: &orders,
+            origin,
+            close_cloids: &close_cloids,
+            recorded_entry_fee: Some(2.0),
+            prev_opened_at: Some(1_000),
+            now: 2_000,
+            est_total_fee: 4.0,
+            has_orphan_rollback: true,
+        });
+        assert!((rolled - 4.0).abs() < 1e-9, "expected 4.0, got {rolled}");
     }
 }

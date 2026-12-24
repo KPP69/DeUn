@@ -31,17 +31,22 @@ const ARBITER_COLUMNS: readonly SignalColumnSpec[] = [
   { label: "状态", colClassName: "w-[11%]", className: "py-2 pl-2 pr-3" },
 ];
 
-const fmtHold = (hours: number, unfeasible: boolean) =>
-  unfeasible ? "无法回本" : !Number.isFinite(hours) || hours <= 0 ? "—" : hours < 1 ? `${Math.round(hours * 60)}m` : fmtFixed(hours, 1, "h");
+const fmtHold = (hours: number | null | undefined, unfeasible: boolean) =>
+  unfeasible ? "无法回本" : hours == null || !Number.isFinite(hours) || hours <= 0 ? "—" : hours < 1 ? `${Math.round(hours * 60)}m` : fmtFixed(hours, 1, "h");
 
-const fmtHoldVerbose = (hours: number, unfeasible: boolean) =>
-  unfeasible ? "无法回本" : !Number.isFinite(hours) || hours <= 0 ? "—" : hours < 1 ? `约 ${Math.round(hours * 60)} 分钟` : `约 ${fmtFixed(hours, 1, " 小时")}`;
+const fmtHoldVerbose = (hours: number | null | undefined, unfeasible: boolean) =>
+  unfeasible ? "无法回本" : hours == null || !Number.isFinite(hours) || hours <= 0 ? "—" : hours < 1 ? `约 ${Math.round(hours * 60)} 分钟` : `约 ${fmtFixed(hours, 1, " 小时")}`;
 
 const isWarmupCandidate = (c: ArbiterCandidate) => c.statusLabel === "预热中";
 
+const isNoTriggerCandidate = (c: ArbiterCandidate) => c.statusLabel === "无触发";
+
 const isUnfeasibleCandidate = (c: ArbiterCandidate) => {
-  if (isWarmupCandidate(c) || c.tier === "D") return false;
-  return c.statusLabel === "无法回本" || (c.tier === "C" && (!Number.isFinite(c.expectedHoldHours) || c.expectedHoldHours <= 0));
+  if (isWarmupCandidate(c) || isNoTriggerCandidate(c) || c.tier === "D") return false;
+  return (
+    c.statusLabel === "无法回本" ||
+    (c.tier === "C" && c.expectedHoldHours != null && (!Number.isFinite(c.expectedHoldHours) || c.expectedHoldHours <= 0))
+  );
 };
 
 export function tierBadge(c: ArbiterCandidate): { label: string; tone: "up" | "info" | "warn" | "down" | "neutral" } {
@@ -52,6 +57,7 @@ export function tierBadge(c: ArbiterCandidate): { label: string; tone: "up" | "i
   }
   if (c.tier === "B") return { label: c.statusLabel || "观察中", tone: "neutral" };
   if (c.tier === "D") return { label: c.statusLabel || "未参竞", tone: "neutral" };
+  if (isNoTriggerCandidate(c)) return { label: "无触发", tone: "neutral" };
   return { label: c.statusLabel || "未达门槛", tone: "warn" };
 }
 
@@ -70,7 +76,7 @@ const evTone = (v: number, hide: boolean): "up" | "down" | "muted" =>
 
 const EV_TEXT_CLS = { up: "text-ds-up", down: "text-ds-down", muted: "text-ds-text-3" } as const;
 
-function fmtMarginHold(marginUsd: number, holdHours: number, unfeasible: boolean): string {
+function fmtMarginHold(marginUsd: number, holdHours: number | null | undefined, unfeasible: boolean): string {
   const m = fmtFixed(marginUsd, 0);
   return `${m === "—" ? "—" : `$${m}`} · ${fmtHold(holdHours, unfeasible)}`;
 }
@@ -123,7 +129,8 @@ export function PairSignalPanel({ bundle, activeTab, focusSymbol, onTabChange, n
     () => [...arbiter.rows, ...arbiter.tierDRows],
     [arbiter.rows, arbiter.tierDRows],
   );
-  const tableVirtual = useFixedVirtualList(allRows.length, 44, { threshold: 120, overscan: 12 });
+  const hasExpandedRow = expandedKey != null;
+  const tableVirtual = useFixedVirtualList(allRows.length, 44, { threshold: hasExpandedRow ? Number.POSITIVE_INFINITY : 120, overscan: 12 });
   const tierACount = arbiter.rows.filter((r) => r.tier === "A").length;
   const topCandidate = arbiter.rows.find((r) => r.tier === "P") ?? arbiter.rows.find((r) => r.tier === "A") ?? null;
   const activeStratCount = arbiter.anchor.activeStrategyCount;
@@ -194,7 +201,12 @@ export function PairSignalPanel({ bundle, activeTab, focusSymbol, onTabChange, n
     const unfeasible = isUnfeasibleCandidate(c);
     const warmup = isWarmupCandidate(c);
     const hideEv = shouldHideEv(c);
-    const noEff = unfeasible || warmup || !Number.isFinite(c.expectedHoldHours) || c.expectedHoldHours <= 0;
+    const noEff =
+      unfeasible ||
+      warmup ||
+      c.expectedHoldHours == null ||
+      !Number.isFinite(c.expectedHoldHours) ||
+      c.expectedHoldHours <= 0;
     const effCls = `py-2.5 px-2 num text-xs whitespace-nowrap overflow-hidden ${noEff ? "text-ds-text-3" : "text-ds-text-1"}`;
     const sym = displaySymbol(c.symbol);
 
@@ -223,8 +235,8 @@ export function PairSignalPanel({ bundle, activeTab, focusSymbol, onTabChange, n
           <td className="py-2.5 px-2 num text-xs text-ds-text-2 whitespace-nowrap overflow-hidden">
             {fmtMarginHold(c.requiredMarginUsd, c.expectedHoldHours, unfeasible)}
           </td>
-          <td className={effCls}>{noEff ? "—" : fmtFixed(c.rVol, 1, "x/h")}</td>
-          <td className={effCls}>{noEff ? "—" : fmtFixed(c.rProfit, 1, " bp/h")}</td>
+          <td className={effCls}>{noEff || c.rVol == null ? "—" : fmtFixed(c.rVol, 1, "x/h")}</td>
+          <td className={effCls}>{noEff || c.rProfit == null ? "—" : fmtFixed(c.rProfit, 1, " bp/h")}</td>
           <td className={`py-2.5 px-2 num text-xs font-semibold whitespace-nowrap overflow-hidden ${c.compositeScore > 0 ? "text-ds-accent" : "text-ds-text-3"}`}>
             {c.compositeScore > 0 ? fmtFixed(c.compositeScore, 1) : "—"}
           </td>
@@ -269,6 +281,7 @@ export function PairSignalPanel({ bundle, activeTab, focusSymbol, onTabChange, n
             onScroll={tableVirtual.onScroll}
             columns={ARBITER_COLUMNS}
             useColGroup
+            disableVirtualization={hasExpandedRow}
             wrapperClassName="flex-1 min-h-0 flex flex-col rounded-ds-md border border-ds-line bg-ds-panel shadow-ds-card overflow-hidden"
             scrollClassName="flex-1 min-h-0 overflow-auto [overflow-anchor:none]"
             theadClassName="bg-ds-panel-2"

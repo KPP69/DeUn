@@ -208,6 +208,15 @@ pub fn encode_client_order_id(cloid: &str) -> [u8; 32] {
     out
 }
 
+/// Generate a PopDEX-compatible `clientOrderId`: `"0x"` + 30 lowercase hex chars (32 chars exact).
+/// Fits PopDEX's `bytes32` with zero truncation and satisfies `starts_with("0x")`.
+pub fn generate_popdex_cloid() -> String {
+    use rand::Rng;
+    let mut bytes = [0u8; 15];
+    rand::thread_rng().fill(&mut bytes);
+    format!("0x{}", hex::encode(bytes))
+}
+
 /// Convert a non-negative finite `f64` into an 18-decimal big-endian `uint256`.
 /// Uses shortest round-trip decimal formatting (`val.to_string()`) rather than
 /// `Decimal::from_f64_retain`, avoiding IEEE-754 binary64 noise (e.g. `0.09`
@@ -531,6 +540,19 @@ mod tests {
         let encoded = encode_client_order_id("deun_123.45");
         assert_eq!(&encoded[..11], b"deun-123-45");
         assert!(encoded[11..].iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn generate_popdex_cloid_is_32_chars_and_roundtrips_without_truncation() {
+        let cloid = generate_popdex_cloid();
+        assert_eq!(cloid.len(), 32);
+        assert!(cloid.starts_with("0x"));
+        assert!(cloid[2..]
+            .chars()
+            .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
+        assert_eq!(sanitize_client_order_id(&cloid), cloid);
+        let encoded = encode_client_order_id(&cloid);
+        assert_eq!(&encoded[..32], cloid.as_bytes());
     }
 
     #[test]

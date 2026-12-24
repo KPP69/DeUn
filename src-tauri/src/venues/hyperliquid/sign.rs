@@ -173,7 +173,7 @@ impl HyperliquidAdapter {
                     crate::net::http_error(&e)
                 ))
             })?;
-            let snippet: String = text.chars().take(200).collect();
+            let snippet = crate::venues::common::sanitize_http_error_body(&text, 200);
             self.cool_down.note_http_status(status, true);
             return Err(match status.as_u16() {
                 code @ (418 | 429) => VenueError::RateLimited {

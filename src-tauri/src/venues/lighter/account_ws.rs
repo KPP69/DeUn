@@ -609,15 +609,21 @@ impl LighterAdapter {
                 }
             }
         }
+        let mut any_new_fill = false;
         let latest_live = self.base.apply_ws_trade_fills(
             &fills,
             None,
             is_snapshot,
             false,
             recv,
-            |_, _| {},
+            |_, _| {
+                any_new_fill = true;
+            },
         );
         self.base.group_and_append_fills(fills);
+        if any_new_fill {
+            crate::venues::ExchangeAdapter::wake_sync(self);
+        }
         if let Some(live) = latest_live {
             self.publish_ws_recovered_live(live);
         }

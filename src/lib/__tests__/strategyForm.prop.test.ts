@@ -216,6 +216,17 @@ describe("Strategy form real validation property tests", () => {
       ),
       { numRuns: 100 },
     );
+    const resNullVol = validateSpreadForm(
+      mkForm({
+        mode: "manual",
+        legA: { exchangeId: "arcus", accountId: "acc-a", symbol: "NVDA" },
+        legB: { exchangeId: "lighter", accountId: "acc-b", symbol: "NVDA" },
+      }),
+      [{ ...ranked[0], volume24hUsd: null }],
+      null,
+      null,
+    );
+    expect(resNullVol.ok).toBe(true);
   });
 
   it("DEFAULT_PARAMS reflects updated Stage 1 defaults", () => {

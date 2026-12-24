@@ -53,7 +53,9 @@ fn parse_hyperliquid(
         let Some(ctx) = ctx_list.get(i) else {
             continue;
         };
-        let sz_decimals = u.get("szDecimals").and_then(|n| n.as_i64()).unwrap_or(0);
+        let Some(sz_decimals) = u.get("szDecimals").and_then(|n| n.as_i64()) else {
+            continue;
+        };
         let mark_px = num_field(ctx, "markPx");
         let funding = num_field(ctx, "funding");
         // 24h change from the previous day's close (fraction); absent

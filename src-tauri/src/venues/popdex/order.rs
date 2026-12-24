@@ -11,7 +11,8 @@ use super::catalog::PopdexMarketSpec;
 use super::sign::{
     encode_cancel_order_calldata, encode_cancel_trigger_order_calldata, encode_client_order_id,
     encode_order_params, encode_place_order_calldata, encode_place_trigger_order_calldata,
-    encode_update_leverage_calldata, f64_to_u256_18, sanitize_client_order_id, OrderParamsInput,
+    encode_update_leverage_calldata, f64_to_u256_18, generate_popdex_cloid,
+    sanitize_client_order_id, OrderParamsInput,
     DEFAULT_GAS_LIMIT, EXEC_ORDER_LIMIT, EXEC_ORDER_MARKET, MARGIN_MODE_NONE, ORDER_PRECOMPILE,
     ORDER_TYPE_LIMIT, ORDER_TYPE_MARKET, ORDER_TYPE_PLAN, POPDEX_CHAIN_ID, POSITION_SIDE_LONG,
     POSITION_SIDE_NONE, POSITION_SIDE_SHORT, SIDE_BUY, SIDE_SELL, TIF_GTC, TIF_IOC, TIF_POST_ONLY,
@@ -24,7 +25,7 @@ use crate::core::types::{
     FundingPayment, LivePosition, Order, OrderInfo, OrderRequest, OrderStatus, TradeInfo,
 };
 use crate::core::util::now_ms;
-use crate::venues::common::{align_price_directional, body_snippet};
+use crate::venues::common::align_price_directional;
 use crate::venues::ExchangeAdapter;
 
 /// Default market-order slippage tolerance (1% = 0.01 * 1e18).
@@ -254,7 +255,7 @@ impl PopdexAdapter {
                 msg: format!(
                     "PopDEX RPC {}：{}",
                     status.as_u16(),
-                    body_snippet(&text, 200)
+                    crate::venues::common::sanitize_http_error_body(&text, 200)
                 ),
             });
         }
@@ -262,7 +263,7 @@ impl PopdexAdapter {
             return Err(VenueError::UnknownOutcome(format!(
                 "PopDEX RPC HTTP {}: {}",
                 status.as_u16(),
-                body_snippet(&text, 200)
+                crate::venues::common::sanitize_http_error_body(&text, 200)
             )));
         }
         let v: Value = serde_json::from_str(&text)
@@ -432,7 +433,7 @@ impl ExchangeAdapter for PopdexAdapter {
         let is_hedge = self.is_hedge_mode.load(Ordering::Relaxed);
         let pos_side = resolve_position_side(is_hedge, is_buy, req.reduce_only);
 
-        let fallback_cloid = format!("deun-{}", now_ms());
+        let fallback_cloid = generate_popdex_cloid();
         let clean_cloid =
             sanitize_and_validate_cloid(req.client_order_id.as_deref(), &fallback_cloid)
                 .map_err(VenueError::rejected)?;

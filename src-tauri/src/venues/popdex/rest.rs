@@ -11,7 +11,7 @@ use super::{PopdexAdapter, Snapshot, POPDEX_REST_URL};
 use crate::core::error::{VenueError, VenueResult, UNKNOWN_OID};
 use crate::core::types::{FundingPayment, LivePosition, Order, OrderInfo, OrderStatus, TradeInfo};
 use crate::core::util::{now_ms, parse_finite_f64};
-use crate::venues::common::{body_snippet, id_str, to_ms, LiveSnapshotPayload};
+use crate::venues::common::{id_str, to_ms, LiveSnapshotPayload};
 use crate::venues::ExchangeAdapter;
 
 pub(crate) const POLL_INTERVAL: Duration = Duration::from_secs(2);
@@ -566,7 +566,7 @@ impl PopdexAdapter {
                 format!(
                     "PopDEX {} 限流：{}",
                     status.as_u16(),
-                    body_snippet(&text, 200)
+                    crate::venues::common::sanitize_http_error_body(&text, 200)
                 ),
             ));
         }
@@ -574,13 +574,13 @@ impl PopdexAdapter {
             return Err(VenueError::transport(format!(
                 "PopDEX HTTP {}: {}",
                 status.as_u16(),
-                body_snippet(&text, 200)
+                crate::venues::common::sanitize_http_error_body(&text, 200)
             )));
         }
         serde_json::from_str(&text).map_err(|e| {
             VenueError::transport(format!(
                 "PopDEX JSON 解析失败：{e} ({})",
-                body_snippet(&text, 200)
+                crate::venues::common::sanitize_http_error_body(&text, 200)
             ))
         })
     }
@@ -802,51 +802,50 @@ impl PopdexAdapter {
         }
 
         const OID_SCAN_CACHE_TTL: Duration = Duration::from_millis(1500);
-        let cached = {
-            let guard = self
-                .oid_scan_cache
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+        let cached_hit = {
+            let guard = crate::core::util::lock_recover(&self.oid_scan_cache);
             guard
                 .as_ref()
                 .filter(|(ts, _)| ts.elapsed() < OID_SCAN_CACHE_TTL)
-                .map(|(_, list)| list.clone())
+                .and_then(|(_, list)| list.iter().find(|o| o.order_id == oid_str).cloned())
         };
-
-        let snapshot = if let Some(list) = cached {
-            list
-        } else {
-            self.check_cool()?;
-            let hist_url = format!(
-                "{POPDEX_REST_URL}/api/v1/account/{}/history/orders?limit=100",
-                self.wallet_hex
-            );
-            let (open_res, hist_res) =
-                tokio::join!(self.get_open_orders_rest(), self.get_rest_json(&hist_url));
-            let open_orders = open_res?;
-            let hist_v = hist_res.map_err(VenueError::transport)?;
-            let hist_data =
-                unwrap_rest_data(&hist_v, "history/orders").map_err(VenueError::transport)?;
-
-            let mut combined: Vec<OrderInfo> = open_orders.iter().map(order_to_info).collect();
-            if let Some(arr) = hist_data.as_array() {
-                for item in arr {
-                    if let Some(o) = parse_order_item(item, &self.account_id, "popdex") {
-                        combined.push(order_to_info(&o));
-                    }
-                }
-            }
-            *self
-                .oid_scan_cache
-                .lock()
-                .unwrap_or_else(|e| e.into_inner()) = Some((Instant::now(), combined.clone()));
-            combined
-        };
-
-        if let Some(found) = snapshot.into_iter().find(|o| o.order_id == oid_str) {
+        if let Some(found) = cached_hit {
             return Ok(found);
         }
 
+        // Cache expired, empty, or negative miss: bypass cache and perform a fresh scan
+        // covering open regular orders + active plan-orders (via get_open_orders_rest)
+        // and recent history/orders. (PopDEX has no separate history/plan-orders endpoint.)
+        self.check_cool()?;
+        let hist_url = format!(
+            "{POPDEX_REST_URL}/api/v1/account/{}/history/orders?limit=100",
+            self.wallet_hex
+        );
+        let (open_res, hist_res) =
+            tokio::join!(self.get_open_orders_rest(), self.get_rest_json(&hist_url));
+        let open_orders = open_res?;
+        let hist_v = hist_res.map_err(VenueError::transport)?;
+        let hist_data =
+            unwrap_rest_data(&hist_v, "history/orders").map_err(VenueError::transport)?;
+
+        let mut combined: Vec<OrderInfo> = open_orders.iter().map(order_to_info).collect();
+        if let Some(arr) = hist_data.as_array() {
+            for item in arr {
+                if let Some(o) = parse_order_item(item, &self.account_id, "popdex") {
+                    combined.push(order_to_info(&o));
+                }
+            }
+        }
+
+        if let Some(found) = combined.iter().find(|o| o.order_id == oid_str).cloned() {
+            *crate::core::util::lock_recover(&self.oid_scan_cache) =
+                Some((Instant::now(), combined));
+            return Ok(found);
+        }
+
+        // Invalidate cache on negative miss so a newly placed order isn't falsely
+        // rejected as UNKNOWN_OID during the TTL window.
+        *crate::core::util::lock_recover(&self.oid_scan_cache) = None;
         Err(VenueError::rejected(UNKNOWN_OID))
     }
 

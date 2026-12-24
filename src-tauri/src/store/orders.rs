@@ -1034,6 +1034,27 @@ impl OrderStore {
     }
 
     /// Snapshot of keys currently present in `self.core.orders` (single read lock).
+    /// Return `client_order_id`s matching exact `origin` not present in `exclude`,
+    /// without cloning full `OrderRecord` structs.
+    pub fn cloids_for_origin(
+        &self,
+        origin: &str,
+        exclude: &std::collections::HashSet<String>,
+    ) -> Vec<String> {
+        let core = crate::core::util::read_recover(&self.core);
+        let mut out = Vec::new();
+        for o in core.orders.values() {
+            let cloid = o.client_order_id.trim();
+            if cloid.is_empty() || exclude.contains(cloid) || o.origin != origin {
+                continue;
+            }
+            if !out.iter().any(|existing| existing == cloid) {
+                out.push(cloid.to_string());
+            }
+        }
+        out
+    }
+
     pub fn present_cloids(&self) -> HashSet<String> {
         crate::core::util::read_recover(&self.core)
             .orders
@@ -1955,62 +1976,95 @@ impl OrderStore {
     pub fn apply_query_with_prev(&self, queried: &OrderInfo) -> (OrderInfo, Option<OrderInfo>) {
         let (result, prev, changed) = {
             let mut core = crate::core::util::write_recover(&self.core);
-            if let Some(stored) = core.orders.get_mut(&queried.client_order_id) {
-                let prev = stored.clone();
-                // C5: terminal state is immutable — never overwrite a terminal record.
-                // Exception: backfill a previously missing average_fill_price when the
-                // authoritative query reports a valid positive finite price.
-                if stored.status.is_terminal() {
-                    if stored.average_fill_price.is_none()
-                        && queried
-                            .average_fill_price
-                            .is_some_and(|p| p.is_finite() && p > 0.0)
-                    {
-                        stored.average_fill_price = queried.average_fill_price;
-                        (stored.clone(), Some(prev), true)
+            let target_key = if core.orders.contains_key(&queried.client_order_id) {
+                Some(queried.client_order_id.clone())
+            } else if !queried.order_id.is_empty() && queried.order_id != "0" {
+                core.oid_to_cloid
+                    .get(&(queried.account_id.clone(), queried.order_id.clone()))
+                    .filter(|cloid| {
+                        core.orders
+                            .get(*cloid)
+                            .is_some_and(|s| s.account_id == queried.account_id)
+                    })
+                    .cloned()
+            } else {
+                None
+            };
+            if let Some(canonical_key) = target_key {
+                if let Some(stored) = core.orders.get_mut(&canonical_key) {
+                    let prev = stored.clone();
+                    // C5: terminal state is immutable — never overwrite a terminal record.
+                    // Exception: backfill a previously missing average_fill_price when the
+                    // authoritative query reports a valid positive finite price.
+                    if stored.status.is_terminal() {
+                        if stored.average_fill_price.is_none()
+                            && queried
+                                .average_fill_price
+                                .is_some_and(|p| p.is_finite() && p > 0.0)
+                        {
+                            stored.average_fill_price = queried.average_fill_price;
+                            (stored.clone(), Some(prev), true)
+                        } else {
+                            (stored.clone(), Some(prev), false)
+                        }
                     } else {
-                        (stored.clone(), Some(prev), false)
+                        // Keep the original intent's ownership and canonical key when
+                        // matched via cloid or guarded oid_to_cloid fallback.
+                        let mut merged = queried.clone();
+                        merged.client_order_id = stored.client_order_id.clone();
+                        // P1 #10: ownership is immutable once stored — one adapter/account
+                        // query can never overwrite another's ownership by client_order_id.
+                        merged.account_id = stored.account_id.clone();
+                        merged.exchange_id = stored.exchange_id.clone();
+                        merged.origin = stored.origin.clone();
+                        if merged.price.is_none() {
+                            merged.price = stored.price;
+                        }
+                        if !merged.quantity.is_finite() || merged.quantity <= 0.0 {
+                            merged.quantity = stored.quantity;
+                        }
+                        let incoming_filled_invalid =
+                            !merged.filled_quantity.is_finite() || merged.filled_quantity < 0.0;
+                        sanitize_order_fields(&mut merged);
+                        merge_order_monotonic(&mut merged, stored, incoming_filled_invalid);
+                        if merged.price.is_none() {
+                            merged.price = stored.price;
+                        }
+                        // F4: leaving Unresolved/Submitted for a terminal state clears
+                        // the strike entry, whatever path applied the update.
+                        if matches!(stored.status, OrderStatus::Unresolved | OrderStatus::Submitted)
+                            && merged.status.is_terminal()
+                        {
+                            self.clear_unknown_oid(&canonical_key);
+                        }
+                        let newly_terminal = merged.status.is_terminal();
+                        let oid_to_index = (!merged.order_id.is_empty())
+                            .then(|| (merged.account_id.clone(), merged.order_id.clone()));
+                        *stored = merged.clone();
+                        if newly_terminal {
+                            self.push_terminal_order_locked(&mut core, &canonical_key);
+                        }
+                        if let Some((acc, oid)) = oid_to_index {
+                            core.index_oid(&acc, &oid, &canonical_key);
+                        }
+                        (merged, Some(prev), true)
                     }
                 } else {
-                    // Keep the original intent's ownership and order_id/price/qty when
-                    // the query cannot see them (unknownOid never reaches here).
-                    let mut merged = queried.clone();
-                    // P1 #10: ownership is immutable once stored — one adapter/account
-                    // query can never overwrite another's ownership by client_order_id.
-                    merged.account_id = stored.account_id.clone();
-                    merged.exchange_id = stored.exchange_id.clone();
-                    merged.origin = stored.origin.clone();
-                    if merged.price.is_none() {
-                        merged.price = stored.price;
+                    let mut inserted = queried.clone();
+                    sanitize_order_fields(&mut inserted);
+                    if inserted.status.is_terminal() {
+                        self.push_terminal_order_locked(&mut core, &inserted.client_order_id);
                     }
-                    if !merged.quantity.is_finite() || merged.quantity <= 0.0 {
-                        merged.quantity = stored.quantity;
+                    if !inserted.order_id.is_empty() {
+                        core.index_oid(
+                            &inserted.account_id,
+                            &inserted.order_id,
+                            &inserted.client_order_id,
+                        );
                     }
-                    let incoming_filled_invalid =
-                        !merged.filled_quantity.is_finite() || merged.filled_quantity < 0.0;
-                    sanitize_order_fields(&mut merged);
-                    merge_order_monotonic(&mut merged, stored, incoming_filled_invalid);
-                    if merged.price.is_none() {
-                        merged.price = stored.price;
-                    }
-                    // F4: leaving Unresolved/Submitted for a terminal state clears
-                    // the strike entry, whatever path applied the update.
-                    if matches!(stored.status, OrderStatus::Unresolved | OrderStatus::Submitted)
-                        && merged.status.is_terminal()
-                    {
-                        self.clear_unknown_oid(&queried.client_order_id);
-                    }
-                    let newly_terminal = merged.status.is_terminal();
-                    let oid_to_index = (!merged.order_id.is_empty())
-                        .then(|| (merged.account_id.clone(), merged.order_id.clone()));
-                    *stored = merged.clone();
-                    if newly_terminal {
-                        self.push_terminal_order_locked(&mut core, &queried.client_order_id);
-                    }
-                    if let Some((acc, oid)) = oid_to_index {
-                        core.index_oid(&acc, &oid, &queried.client_order_id);
-                    }
-                    (merged, Some(prev), true)
+                    core.orders
+                        .insert(inserted.client_order_id.clone(), inserted.clone());
+                    (inserted, None, true)
                 }
             } else {
                 let mut inserted = queried.clone();
@@ -4561,5 +4615,88 @@ mod prop_tests {
         store.remove_account("acc-b");
         assert!(!store.is_owned_by_other_account("acc-a", "", "oid-1"));
         assert!(store.is_owned_by_other_account("acc-b", "", "oid-1"));
+    }
+
+    #[test]
+    fn apply_query_oid_fallback_guards_and_preserves_canonical_key() {
+        let store = OrderStore::new();
+        let make = |acc: &str, cloid: &str, oid: &str, status: OrderStatus, filled: f64| {
+            OrderInfo {
+                account_id: acc.into(),
+                exchange_id: "popdex".into(),
+                symbol: "BTCUSDT".into(),
+                side: "buy".into(),
+                order_type: "limit".into(),
+                price: Some(90000.0),
+                quantity: 1.0,
+                filled_quantity: filled,
+                remaining_quantity: 1.0 - filled,
+                average_fill_price: None,
+                status,
+                order_id: oid.into(),
+                client_order_id: cloid.into(),
+                reduce_only: false,
+                tpsl: None,
+                trigger_px: None,
+                origin: "manual".into(),
+                created_at: 100,
+                updated_at: 100,
+                is_position_tpsl: false,
+                error: None,
+            }
+        };
+
+        let canonical = "0x111111111111111111111111111111";
+        store.insert(make("acc-a", canonical, "12345", OrderStatus::Open, 0.0));
+
+        // 1) Same account + valid oid with different echoed client_order_id:
+        //    must update canonical record and NOT re-key under queried cloid.
+        let echoed_cloid = "0x111111111111111111111111111111-trunc";
+        let (merged, prev) = store.apply_query_with_prev(&make(
+            "acc-a",
+            echoed_cloid,
+            "12345",
+            OrderStatus::Filled,
+            1.0,
+        ));
+        assert!(prev.is_some());
+        assert_eq!(merged.client_order_id, canonical);
+        assert_eq!(merged.status, OrderStatus::Filled);
+        assert_eq!(merged.filled_quantity, 1.0);
+        assert!(store.get(canonical).is_some());
+        assert!(store.get(echoed_cloid).is_none());
+
+        // 2) Cross-account rejection: acc-b with same oid must NOT merge into acc-a's order.
+        let cross_cloid = "0x222222222222222222222222222222";
+        let (cross_res, cross_prev) = store.apply_query_with_prev(&make(
+            "acc-b",
+            cross_cloid,
+            "12345",
+            OrderStatus::Open,
+            0.0,
+        ));
+        assert!(cross_prev.is_none());
+        assert_eq!(cross_res.client_order_id, cross_cloid);
+        assert_eq!(cross_res.account_id, "acc-b");
+        assert_eq!(store.get(canonical).unwrap().account_id, "acc-a");
+
+        // 3) Empty or "0" oid must NOT trigger oid_to_cloid fallback.
+        store.insert(make("acc-c", "0x333333333333333333333333333333", "0", OrderStatus::Open, 0.0));
+        let (_, zero_prev) = store.apply_query_with_prev(&make(
+            "acc-c",
+            "0x444444444444444444444444444444",
+            "0",
+            OrderStatus::Filled,
+            1.0,
+        ));
+        assert!(zero_prev.is_none());
+        let (_, empty_prev) = store.apply_query_with_prev(&make(
+            "acc-c",
+            "0x555555555555555555555555555555",
+            "",
+            OrderStatus::Filled,
+            1.0,
+        ));
+        assert!(empty_prev.is_none());
     }
 }

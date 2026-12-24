@@ -1718,7 +1718,7 @@ async fn blocked_flat_auto_spread_still_samples_readonly_without_orders_or_lever
                     max_leverage: Some(20),
                     price_a: Some(90_000.0),
                     price_b: Some(90_000.0),
-                    volume_24h_usd: 1_000_000.0,
+                    volume_24h_usd: Some(1_000_000.0),
                 }],
             },
         );

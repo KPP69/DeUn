@@ -11,6 +11,9 @@ const BOOK_FLUSH_MS = 250;
 const LIVE_FLUSH_MS = 100;
 /** H17/P11: cap queued order updates when off TradingPage so memory stays bounded. */
 export const MAX_ORDER_QUEUE = 200;
+/** TTL for terminal order tombstones so delayed REST openOrders snapshots cannot resurrect canceled/rejected orders. */
+export const TERMINAL_TOMBSTONE_TTL_MS = 60_000;
+const MAX_TERMINAL_TOMBSTONES = 2000;
 
 export function isTerminalOrderStatus(st: string): boolean {
   return (
@@ -97,6 +100,8 @@ type S = {
   books: Record<string, OrderBook>;
   /** Bounded, coalesced FIFO queue of `order://update` events (N10 + H17/P11). */
   orderUpdateQueue: OrderInfo[];
+  /** Bounded TTL map of terminal order tombstones recorded BEFORE eviction so REST snapshots cannot resurrect them. */
+  terminalTombstones: Record<string, number>;
   /** Preserves fill-refresh signal even if queue coalesces/trims while off TradingPage. */
   orderUpdateSawFill: boolean;
   orderUpdateSeq: number;
@@ -106,6 +111,7 @@ type S = {
   setBook: (b: OrderBook) => void;
   pushBookBatch: (books: OrderBook[]) => void;
   pushOrderUpdate: (o: OrderInfo) => void;
+  getTerminalTombstoneAt: (key: string) => number | undefined;
   drainOrderUpdates: () => OrderInfo[];
   consumeOrderFillFlag: () => boolean;
 };
@@ -166,6 +172,7 @@ export const useLiveStore = create<S>((set, get) => {
     books: {},
 
     orderUpdateQueue: [],
+    terminalTombstones: {},
     orderUpdateSawFill: false,
     orderUpdateSeq: 0,
     setLive: (a, force = false) => {
@@ -258,6 +265,27 @@ export const useLiveStore = create<S>((set, get) => {
         if (existingMatches.some((prev) => !shouldAcceptOrderUpdate(prev, o))) {
           return s;
         }
+        let nextTombstones = s.terminalTombstones;
+        if (isTerminalOrderStatus(o.status)) {
+          const now = Date.now();
+          const cutoff = now - TERMINAL_TOMBSTONE_TTL_MS;
+          const tombTs = Math.max(now, o.updatedAt);
+          nextTombstones = {};
+          for (const [k, ts] of Object.entries(s.terminalTombstones)) {
+            if (ts >= cutoff) nextTombstones[k] = ts;
+          }
+          for (const id of [o.clientOrderId, o.orderId]) {
+            if (!id) continue;
+            const key = `${o.accountId}:${id}`;
+            delete nextTombstones[key];
+            nextTombstones[key] = tombTs;
+          }
+          const keys = Object.keys(nextTombstones);
+          if (keys.length > MAX_TERMINAL_TOMBSTONES) {
+            const excess = keys.length - MAX_TERMINAL_TOMBSTONES;
+            for (let i = 0; i < excess; i++) delete nextTombstones[keys[i]];
+          }
+        }
         const isFillOrder = (x: OrderInfo) =>
           x.status === "filled" ||
           x.status === "partially_filled" ||
@@ -271,7 +299,7 @@ export const useLiveStore = create<S>((set, get) => {
         ];
         let evictedFill = false;
         while (next.length > MAX_ORDER_QUEUE) {
-          const dropIdx = next.findIndex((x) => isTerminalOrderStatus(x.status));
+          const dropIdx = next.findIndex((x) => !isTerminalOrderStatus(x.status));
           const [evicted] = dropIdx >= 0 ? next.splice(dropIdx, 1) : [next.shift()];
           if (evicted && isFillOrder(evicted)) {
             evictedFill = true;
@@ -279,10 +307,17 @@ export const useLiveStore = create<S>((set, get) => {
         }
         return {
           orderUpdateQueue: next,
+          terminalTombstones: nextTombstones,
           orderUpdateSawFill: s.orderUpdateSawFill || evictedFill || replacedFill,
           orderUpdateSeq: s.orderUpdateSeq + 1,
         };
       }),
+    getTerminalTombstoneAt: (key) => {
+      const ts = get().terminalTombstones[key];
+      if (ts === undefined) return undefined;
+      if (Date.now() - ts > TERMINAL_TOMBSTONE_TTL_MS) return undefined;
+      return ts;
+    },
     drainOrderUpdates: () => {
       let drained: OrderInfo[] = [];
       set((s) => {

@@ -1711,7 +1711,7 @@ mod tests {
             max_leverage: Some(20),
             price_a: Some(90_000.0),
             price_b: Some(90_000.0),
-            volume_24h_usd: 1_000_000.0,
+            volume_24h_usd: Some(1_000_000.0),
         };
         deps.auto_pool_cache
             .lock()

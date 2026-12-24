@@ -399,7 +399,7 @@ function RotationGroupCard({
   const accruedFunding = hasFunding ? rawFunding : 0;
   const priceFmt = fmtSignedUsd(pricePnl, false);
   const fundFmt = fmtSignedUsd(accruedFunding, false);
-  const fundCls = !hasFunding || rawFunding === 0 ? "text-ds-text-2" : rawFunding > 0 ? "text-ds-up" : "text-ds-down";
+  const fundCls = !hasFunding ? "text-ds-text-3" : rawFunding === 0 ? "text-ds-text-2" : rawFunding > 0 ? "text-ds-up" : "text-ds-down";
   const { isHedged } = summarizeGroupMetrics(rows);
   const holdText = fmtHoldDuration(live?.openedAtMs, nowMs);
   const settleText = fmtNextSettlement(live?.nextFundingTimeMs, nowMs);
@@ -462,7 +462,7 @@ function RotationGroupCard({
       pnlMain={fmtSignedUsd(pricePnl + accruedFunding, true)}
       pnlSub={
         <div className="text-[11px] text-ds-text-3 mt-0.5 whitespace-nowrap">
-          价差 <span className={priceFmt.cls}>{priceFmt.text}</span> · 费率 <span className={fundCls}>{fundFmt.text}</span>
+          价差 <span className={priceFmt.cls}>{priceFmt.text}</span> · 费率 <span className={fundCls}>{hasFunding ? fundFmt.text : "—"}</span>
         </div>
       }
       closingStrategyId={closingStrategyId}

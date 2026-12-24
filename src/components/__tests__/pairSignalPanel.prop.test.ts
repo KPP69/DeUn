@@ -10,7 +10,7 @@ import {
   fmtSignedUsdEv,
   fmtUsd,
 } from "../../lib/format";
-import { shouldHideEv } from "../strategy/PairSignalPanel";
+import { shouldHideEv, tierBadge } from "../strategy/PairSignalPanel";
 import { buildRotationVerdict, isRowUnfeasible, shortBlockLabel } from "../strategy/rotation/RotationSignalView";
 import type { ArbiterCandidate } from "../../lib/types";
 import type { RotationSignalRow } from "../../lib/types";
@@ -195,5 +195,20 @@ describe("fmtSignedUsdEv micro-loss clarity & RotationSignalView verdict (P1-9)"
     expect(shouldHideEv({ ...candBase, statusLabel: "预热中", tier: "D" })).toBe(true);
     expect(shouldHideEv({ ...candBase, statusLabel: "缺盘口", blockReason: "实时盘口缺失或过期" })).toBe(true);
     expect(shouldHideEv({ ...candBase, statusLabel: "深度缺", blockReason: "实时盘口深度不足" })).toBe(true);
+
+    // Tier C 无触发 with null hold / efficiency metrics
+    const noTriggerCand = {
+      ...candBase,
+      strategyKind: "spread",
+      tier: "C",
+      statusLabel: "无触发",
+      blockReason: "当前价差在通道内，无触发",
+      expectedHoldHours: null,
+      rVol: null,
+      rProfit: null,
+      expectedNetUsd: 0,
+    } as unknown as ArbiterCandidate;
+    expect(tierBadge(noTriggerCand)).toEqual({ label: "无触发", tone: "neutral" });
+    expect(shouldHideEv(noTriggerCand)).toBe(false);
   });
 });

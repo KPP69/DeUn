@@ -160,6 +160,10 @@ pub trait Venue: Send + Sync {
     fn capabilities(&self) -> VenueCapabilities {
         VenueCapabilities::default()
     }
+    /// Generate a fresh client order ID compatible with this venue's length/charset rules.
+    fn generate_cloid(&self) -> String {
+        crate::venues::hyperliquid::signing::generate_cloid()
+    }
     /// True when the venue only publishes top-of-book BBO quotes with a
     /// placeholder size (no real L2 depth ladder).
     fn bbo_only_book(&self) -> bool {

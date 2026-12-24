@@ -456,11 +456,15 @@ fn fresh_aggressive_price(
 }
 
 #[inline]
-fn resolve_cloid(client_order_id: Option<&str>) -> String {
+fn resolve_cloid_for_exchange(exchange_id: &str, client_order_id: Option<&str>) -> String {
     client_order_id
         .filter(|c| !c.is_empty())
         .map(str::to_string)
-        .unwrap_or_else(signing::generate_cloid)
+        .unwrap_or_else(|| {
+            crate::venues::by_id(exchange_id)
+                .map(|v| v.generate_cloid())
+                .unwrap_or_else(signing::generate_cloid)
+        })
 }
 
 async fn resolve_tick_step(
@@ -667,7 +671,7 @@ pub async fn place_order(deps: &ExecDeps, mut intent: PlaceIntent) -> Result<Ord
         );
     }
 
-    let cloid = resolve_cloid(intent.client_order_id.as_deref());
+    let cloid = resolve_cloid_for_exchange(&exchange_id, intent.client_order_id.as_deref());
     intent.symbol = symbol.clone();
     intent.price = aligned_price_f64;
     intent.quantity = aligned_qty_f64;
@@ -1750,7 +1754,7 @@ pub async fn place_position_tpsl_pair(
     hedge::validate_tpsl_pair_guardrails(&sl_intent, &tp_intent, reference_px)?;
 
     let build_req = |intent: &PlaceIntent, default_tpsl: &str| -> OrderRequest {
-        let cloid = resolve_cloid(intent.client_order_id.as_deref());
+        let cloid = resolve_cloid_for_exchange(&exchange_id, intent.client_order_id.as_deref());
         OrderRequest {
             exchange_id: exchange_id.clone(),
             account_id: intent.account_id.clone(),

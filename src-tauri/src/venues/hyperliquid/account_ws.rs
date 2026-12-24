@@ -70,6 +70,8 @@ pub(crate) struct WsLegs {
     pub(crate) main_at: Option<Instant>,
     pub(crate) io: Option<Snapshot>,
     pub(crate) io_at: Option<Instant>,
+    pub(crate) main_exchange_snapshot_ms: Option<i64>,
+    pub(crate) io_exchange_snapshot_ms: Option<i64>,
     pub(crate) spot: Option<Vec<SpotBalance>>,
     /// Perp `margin_used_usd` observed when `spot` was last refreshed from REST.
     pub(crate) spot_perp_margin_at_fetch: Option<f64>,
@@ -337,6 +339,7 @@ impl HyperliquidAdapter {
         if !dex.is_empty() && dex != "io" {
             return;
         }
+        let exchange_ts_ms = super::rest::extract_clearinghouse_time_ms(&data["clearinghouseState"]);
         let status = crate::core::util::live_status(true, false).to_string();
         let latency_ms = self.latency_ms();
         let check_drift = !self.reconcile.in_grace(&self.account_id);
@@ -361,7 +364,7 @@ impl HyperliquidAdapter {
                             return;
                         }
                     }
-                    // Cache io leg without advancing reconcile watermarks until main dex is present.
+                    // Cache io leg without advancing reconcile or exchange watermarks until main dex is present.
                     legs.io = Some(snap);
                     legs.io_at = Some(recv);
                     return;
@@ -375,10 +378,22 @@ impl HyperliquidAdapter {
                     "" => {
                         legs.main = Some(snap);
                         legs.main_at = Some(recv);
+                        if let Some(ts) = exchange_ts_ms {
+                            legs.main_exchange_snapshot_ms = Some(
+                                legs.main_exchange_snapshot_ms
+                                    .map_or(ts, |prev| prev.max(ts)),
+                            );
+                        }
                     }
                     _ => {
                         legs.io = Some(snap);
                         legs.io_at = Some(recv);
+                        if let Some(ts) = exchange_ts_ms {
+                            legs.io_exchange_snapshot_ms = Some(
+                                legs.io_exchange_snapshot_ms
+                                    .map_or(ts, |prev| prev.max(ts)),
+                            );
+                        }
                     }
                 }
                 if legs.main.is_none() {
@@ -604,14 +619,34 @@ impl HyperliquidAdapter {
             return;
         }
         let replay = data["isSnapshot"].as_bool().unwrap_or(false);
-        let latest_live = self.base.apply_ws_trade_fills(
-            &fills,
-            None,
-            replay,
-            false,
-            recv,
-            |_, _| {},
-        );
+        let (main_wm_ms, io_wm_ms) = {
+            let legs = self.ws_legs.lock().unwrap_or_else(|e| e.into_inner());
+            (legs.main_exchange_snapshot_ms, legs.io_exchange_snapshot_ms)
+        };
+        let delta_fills: Vec<TradeInfo> = fills
+            .iter()
+            .filter(|f| {
+                let wm = if coin_matches_dex(&f.symbol, "io") {
+                    io_wm_ms
+                } else {
+                    main_wm_ms
+                };
+                wm.is_none_or(|w| f.timestamp > w)
+            })
+            .cloned()
+            .collect();
+        let latest_live = if delta_fills.is_empty() {
+            None
+        } else {
+            self.base.apply_ws_trade_fills(
+                &delta_fills,
+                None,
+                replay,
+                false,
+                recv,
+                |_, _| {},
+            )
+        };
         if let Some(live) = latest_live {
             self.publish_ws_recovered_live(live);
         } else {
@@ -912,6 +947,34 @@ mod tests {
         let btc = l.positions.iter().find(|p| p.symbol == "BTC").unwrap();
         assert!((btc.qty - 0.1).abs() < 1e-12);
         assert_eq!(orders.list_fills().len(), 1);
+    }
+
+    #[test]
+    fn fill_at_or_before_exchange_snapshot_watermark_does_not_double_count() {
+        let (a, live, orders) = adapter();
+        let t_snap = Instant::now();
+        // main_clearinghouse_data() has "time": 1795766763068 and BTC szi=0.1.
+        a.on_clearinghouse_frame(&main_clearinghouse_data(), t_snap);
+        a.on_clearinghouse_frame(&io_clearinghouse_data(), t_snap);
+        let wm = a.ws_legs.lock().unwrap().main_exchange_snapshot_ms;
+        assert_eq!(wm, Some(1_795_766_763_068));
+
+        // Even though these fills arrive AFTER clearinghouseState in client wall-clock time,
+        // their exchange timestamps are <= the snapshot watermark and must NOT double-count.
+        a.on_user_fills_frame_at(
+            &live_fill_frame(2001, "0.05", "B", 1_795_766_763_068),
+            t_snap + Duration::from_secs(5),
+        );
+        a.on_user_fills_frame_at(
+            &live_fill_frame(2002, "0.03", "B", 1_795_766_762_000),
+            t_snap + Duration::from_secs(6),
+        );
+
+        let l = live_of(&live);
+        let btc = l.positions.iter().find(|p| p.symbol == "BTC").unwrap();
+        assert!((btc.qty - 0.1).abs() < 1e-12);
+        // Fills are still persisted to OrderStore (deduped) without double-counting positions.
+        assert_eq!(orders.list_fills().len(), 2);
     }
 
     /// D10 (c): the snapshot replaces the local estimate whole,
@@ -1727,6 +1790,38 @@ mod tests {
             "expected BTC 0.1 without double-count, got {}",
             btc.qty
         );
+    }
+
+    #[test]
+    fn io_snapshot_watermark_does_not_advance_main_dex_watermark() {
+        let (a, _live, _) = adapter();
+        let t0 = Instant::now();
+        // io frame arriving before main must not advance either exchange watermark.
+        let io_before_main = serde_json::json!({
+            "dex": "io",
+            "user": "0x19e7e376e7c213b7e7e7e46cc70a5dd086daff2a",
+            "clearinghouseState": {
+                "marginSummary": {"accountValue": "100.0", "totalMarginUsed": "0.0"},
+                "withdrawable": "100.0",
+                "assetPositions": [],
+                "time": 2_000_000_000_000i64
+            }
+        });
+        a.on_clearinghouse_frame(&io_before_main, t0);
+        {
+            let legs = a.ws_legs.lock().unwrap();
+            assert_eq!(legs.main_exchange_snapshot_ms, None);
+            assert_eq!(legs.io_exchange_snapshot_ms, None);
+        }
+
+        // Main frame at T1, then io frame at T2 > T1: watermarks stay isolated per dex.
+        a.on_clearinghouse_frame(&main_clearinghouse_data(), t0 + Duration::from_millis(10));
+        a.on_clearinghouse_frame(&io_before_main, t0 + Duration::from_millis(20));
+        {
+            let legs = a.ws_legs.lock().unwrap();
+            assert_eq!(legs.main_exchange_snapshot_ms, Some(1795766763068));
+            assert_eq!(legs.io_exchange_snapshot_ms, Some(2_000_000_000_000));
+        }
     }
 }
 

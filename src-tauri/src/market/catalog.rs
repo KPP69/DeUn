@@ -131,7 +131,7 @@ pub struct CommonSymbolRank {
     pub max_leverage: Option<u32>,
     pub price_a: Option<f64>,
     pub price_b: Option<f64>,
-    pub volume_24h_usd: f64,
+    pub volume_24h_usd: Option<f64>,
 }
 
 type RankCacheKey = (String, String, u64);
@@ -1379,10 +1379,10 @@ impl MarketCatalog {
                 (None, Some(b)) => Some(b),
                 (None, None) => None,
             };
-            let volume_24h_usd = row_a
-                .volume_24h_usd
-                .unwrap_or(0.0)
-                .min(row_b.volume_24h_usd.unwrap_or(0.0));
+            let volume_24h_usd = match (row_a.volume_24h_usd, row_b.volume_24h_usd) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                _ => None,
+            };
             out.push(CommonSymbolRank {
                 base_symbol: base,
                 symbol_a: row_a.symbol.clone(),
@@ -1401,10 +1401,13 @@ impl MarketCatalog {
                 .abs()
                 .partial_cmp(&a.spread_bps.abs())
                 .unwrap_or(std::cmp::Ordering::Equal)
-                .then_with(|| {
-                    b.volume_24h_usd
-                        .partial_cmp(&a.volume_24h_usd)
-                        .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| match (a.volume_24h_usd, b.volume_24h_usd) {
+                    (Some(va), Some(vb)) => vb
+                        .partial_cmp(&va)
+                        .unwrap_or(std::cmp::Ordering::Equal),
+                    (Some(_), None) => std::cmp::Ordering::Less,
+                    (None, Some(_)) => std::cmp::Ordering::Greater,
+                    (None, None) => std::cmp::Ordering::Equal,
                 })
                 .then_with(|| a.base_symbol.cmp(&b.base_symbol))
         });
@@ -1949,7 +1952,7 @@ mod tests {
         assert_eq!(ranked[0].max_leverage, Some(25));
         assert_eq!(ranked[1].base_symbol, "BTC");
         assert_eq!(ranked[1].max_leverage, Some(20));
-        assert_eq!(ranked[1].volume_24h_usd, 3_000_000.0);
+        assert_eq!(ranked[1].volume_24h_usd, Some(3_000_000.0));
     }
 
     #[test]

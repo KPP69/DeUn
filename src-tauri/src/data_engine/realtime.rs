@@ -908,6 +908,7 @@ impl RealtimeEngine {
         };
 
         let mut backoff = WsBackoff::new();
+        let mut drop_tracker = crate::venues::common::WsDropTracker::new();
         loop {
             let has_demand = crate::core::util::lock_recover(&self.registry)
                 .has_any_wanted_for(&exchange_id);
@@ -915,7 +916,10 @@ impl RealtimeEngine {
                 return;
             }
             let started = std::time::Instant::now();
-            match self.mux_once(&exchange_id, kind, url, &mut cmd_rx).await {
+            match self
+                .mux_once(&exchange_id, kind, url, &mut cmd_rx, &mut drop_tracker)
+                .await
+            {
                 Ok(()) => return,
                 Err((err, fast_reconnect)) => {
                     backoff.maybe_reset(started.elapsed());
@@ -934,16 +938,24 @@ impl RealtimeEngine {
                     } else {
                         backoff.next_delay()
                     };
-                    self.bus.log(
-                        "warn",
-                        "行情",
-                        format!(
-                            "[公共 WS] {} [断线] {}，{} 后重连",
-                            crate::core::util::exchange_label(&exchange_id),
-                            crate::core::util::sanitize_error(&err),
-                            crate::net::ws::format_delay(wait)
-                        ),
-                    );
+                    if let Some(count) = drop_tracker.on_drop(std::time::Instant::now()) {
+                        let summary_suffix = if count > 1 {
+                            format!("（近 30s 内共断线 {count} 次）")
+                        } else {
+                            String::new()
+                        };
+                        self.bus.log(
+                            "warn",
+                            "行情",
+                            format!(
+                                "[公共 WS] {} [断线] {}{}，{} 后重连",
+                                crate::core::util::exchange_label(&exchange_id),
+                                crate::core::util::sanitize_error(&err),
+                                summary_suffix,
+                                crate::net::ws::format_delay(wait)
+                            ),
+                        );
+                    }
                     // Drain queued commands while sleeping so channel doesn't grow unbounded
                     // (fresh wanted set is re-read from `registry` right after reconnect).
                     let sleep = tokio::time::sleep(wait);
@@ -976,6 +988,7 @@ impl RealtimeEngine {
         kind: StreamKind,
         url: &str,
         cmd_rx: &mut mpsc::UnboundedReceiver<MuxCmd>,
+        drop_tracker: &mut crate::venues::common::WsDropTracker,
     ) -> Result<(), (String, bool)> {
         let (stream, _resp) = match connect_ws_tagged(url, WS_CONNECT_TIMEOUT, &self.bus, "行情", "公共 WS").await {
             Ok(v) => v,
@@ -992,6 +1005,16 @@ impl RealtimeEngine {
             .map(|mut d| d.remove(exchange_id))
             .unwrap_or(false);
         if was_dropped {
+            if let Some(count) = drop_tracker.on_recover() {
+                self.bus.log(
+                    "warn",
+                    "行情",
+                    format!(
+                        "[公共 WS] {} [断线] 已重连恢复（近 30s 内共断线 {count} 次）",
+                        crate::core::util::exchange_label(exchange_id)
+                    ),
+                );
+            }
             if let Some(sync) = &self.sync {
                 sync.reconcile_exchange(exchange_id);
             }
@@ -2238,11 +2261,11 @@ mod tests {
         let engine = Arc::new(RealtimeEngine::new(bus.clone(), catalog, None));
         let (_tx, mut rx) = mpsc::unbounded_channel();
         assert!(engine
-            .mux_once("hyperliquid", StreamKind::Hyperliquid, "wss://127.0.0.1:1", &mut rx)
+            .mux_once("hyperliquid", StreamKind::Hyperliquid, "wss://127.0.0.1:1", &mut rx, &mut crate::venues::common::WsDropTracker::default())
             .await
             .is_err());
         assert!(engine
-            .mux_once("hyperliquid", StreamKind::Hyperliquid, "wss://127.0.0.1:1", &mut rx)
+            .mux_once("hyperliquid", StreamKind::Hyperliquid, "wss://127.0.0.1:1", &mut rx, &mut crate::venues::common::WsDropTracker::default())
             .await
             .is_err());
         let failed: Vec<String> = bus

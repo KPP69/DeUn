@@ -341,7 +341,7 @@ pub fn map_order_error(status: reqwest::StatusCode, body: &str) -> VenueError {
         _ if status.is_client_error() => VenueError::Rejected {
             code,
             msg: if msg.is_empty() {
-                body.chars().take(200).collect()
+                crate::venues::common::sanitize_http_error_body(body, 200)
             } else {
                 msg
             },

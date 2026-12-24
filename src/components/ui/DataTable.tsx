@@ -37,6 +37,7 @@ export default function DataTable({
   colWidths,
   onRowClick,
   onRowKeyDown,
+  stickyHeader = false,
 }: {
   headers: React.ReactNode[];
   rows?: React.ReactNode[][];
@@ -46,12 +47,14 @@ export default function DataTable({
   colWidths?: (number | string | undefined)[];
   onRowClick?: (index: number) => void;
   onRowKeyDown?: (index: number, e: React.KeyboardEvent<HTMLTableRowElement>) => void;
+  stickyHeader?: boolean;
 }) {
   const isRowsPath = rows !== undefined;
   const childArray = isRowsPath ? null : React.Children.toArray(children);
   const count = isRowsPath ? rows.length : childArray!.length;
   const isEmpty = count === 0;
   const [virtualized, setVirtualized] = useState(() => count > VIRTUAL_THRESHOLD);
+  const useScrollContainer = virtualized || stickyHeader;
   const interactive = Boolean(onRowClick || onRowKeyDown);
 
   const scrollRef = useRef<HTMLDivElement | null>(null);
@@ -223,7 +226,7 @@ export default function DataTable({
       ref={virtualized ? scrollRef : undefined}
       onScroll={virtualized ? onScroll : undefined}
       className={`bg-ds-panel border border-ds-line rounded-ds-md shadow-ds-card overflow-x-auto [overflow-anchor:none] ${
-        virtualized ? "max-h-[560px] overflow-y-auto [scrollbar-gutter:stable]" : ""
+        useScrollContainer ? "max-h-[560px] overflow-y-auto [scrollbar-gutter:stable]" : ""
       }`}
     >
       <table className={`w-full ${colWidths ? "table-fixed" : ""}`} style={{ minWidth }}>
@@ -239,8 +242,8 @@ export default function DataTable({
             {headers.map((h, i) => (
               <th
                 key={i}
-                className={`text-left font-medium text-ds-text-3 whitespace-nowrap px-2.5 py-2 text-xs ${
-                  virtualized ? "bg-ds-panel-2" : ""
+                className={`text-left font-medium text-ds-text-3 whitespace-nowrap px-2.5 py-2 text-xs bg-ds-panel-2 ${
+                  useScrollContainer ? "sticky top-0 z-10" : ""
                 }`}
               >
                 {h}

@@ -107,12 +107,12 @@ pub struct ArbiterCandidate {
     pub actionable_now: bool,
     pub expected_net_usd: f64,
     pub required_margin_usd: f64,
-    pub expected_hold_hours: f64,
+    pub expected_hold_hours: Option<f64>,
     pub expected_volume_usd: f64,
     /// Capital turnover rate `expected_volume_usd / (required_margin_usd * T_eff)` in `x/h`.
-    pub r_vol: f64,
+    pub r_vol: Option<f64>,
     /// Capital return rate `expected_net_usd / (required_margin_usd * T_eff) * 10000` in `bp/h`.
-    pub r_profit: f64,
+    pub r_profit: Option<f64>,
     /// Saturated turnover score in `[0, 1]`.
     pub s_vol: f64,
     /// Saturated profit score in `[0, 1]`.
@@ -853,26 +853,25 @@ pub fn adapt_spread_auto_candidates_with_opts(
             } else {
                 fin_or_zero(leg_notional * single_trip_bps / 10_000.0)
             };
-            let raw_hold_h = if e.min_freq_per_day.is_finite() && e.min_freq_per_day > 0.0 {
-                24.0 / e.min_freq_per_day.max(0.5)
-            } else {
-                24.0
-            };
-            let expected_hold_hours = if e.is_warmup && !is_holding_this {
-                0.0
-            } else {
-                sanitize_hold_hours(raw_hold_h, 0.08, 24.0, 24.0)
-            };
-            let (r_vol, r_profit) = if e.is_warmup && !is_holding_this {
-                (0.0, 0.0)
-            } else {
-                compute_efficiency_rates(
-                    expected_net_usd,
-                    required_margin_usd,
-                    expected_hold_hours,
-                    expected_volume_usd,
-                )
-            };
+            let has_triggers = e.min_freq_per_day.is_finite() && e.min_freq_per_day > 0.0;
+            let (expected_hold_hours, r_vol, r_profit) =
+                if (e.is_warmup && !is_holding_this) || !has_triggers {
+                    (None, None, None)
+                } else {
+                    let hold_h = sanitize_hold_hours(
+                        24.0 / e.min_freq_per_day.max(0.5),
+                        0.08,
+                        24.0,
+                        24.0,
+                    );
+                    let (rv, rp) = compute_efficiency_rates(
+                        expected_net_usd,
+                        required_margin_usd,
+                        hold_h,
+                        expected_volume_usd,
+                    );
+                    (Some(hold_h), Some(rv), Some(rp))
+                };
 
             let drifting = e.drifting;
 
@@ -920,6 +919,12 @@ pub fn adapt_spread_auto_candidates_with_opts(
                     Some(format!(
                         "上轨 {upper_str} / 下轨 {lower_str} bps，未达到设定的 {thresh_label} 门槛"
                     )),
+                )
+            } else if !has_triggers {
+                (
+                    "C".to_string(),
+                    "无触发".to_string(),
+                    Some("近 24 小时观测触发频率为 0，暂不参与竞标".to_string()),
                 )
             } else if e.is_top_hit && opts.live_band_touch == Some(true) {
                 ("A".to_string(), "触轨可开".to_string(), None)
@@ -1134,27 +1139,21 @@ pub fn adapt_spread_manual_candidate_with_opts(
                 .total_cmp(&(b.bandwidth - target_bw).abs())
         })
         .map(|t| fin_or_zero(t.sell_per_day).min(fin_or_zero(t.buy_per_day)))
-        .unwrap_or(1.0);
-    let raw_hold_h = if min_freq.is_finite() && min_freq > 0.0 {
-        24.0 / min_freq.max(0.5)
-    } else {
-        24.0
-    };
-    let expected_hold_hours = if is_warmup && !is_holding_this {
-        0.0
-    } else {
-        sanitize_hold_hours(raw_hold_h, 0.08, 24.0, 24.0)
-    };
-    let (r_vol, r_profit) = if is_warmup && !is_holding_this {
-        (0.0, 0.0)
-    } else {
-        compute_efficiency_rates(
-            expected_net_usd,
-            required_margin_usd,
-            expected_hold_hours,
-            expected_volume_usd,
-        )
-    };
+        .unwrap_or(0.0);
+    let has_triggers = min_freq.is_finite() && min_freq > 0.0;
+    let (expected_hold_hours, r_vol, r_profit) =
+        if (is_warmup && !is_holding_this) || !has_triggers {
+            (None, None, None)
+        } else {
+            let hold_h = sanitize_hold_hours(24.0 / min_freq.max(0.5), 0.08, 24.0, 24.0);
+            let (rv, rp) = compute_efficiency_rates(
+                expected_net_usd,
+                required_margin_usd,
+                hold_h,
+                expected_volume_usd,
+            );
+            (Some(hold_h), Some(rv), Some(rp))
+        };
 
     let qualified = !is_warmup && upper_clean >= min_upper && lower_clean >= min_lower;
     let upper_str = fmt_num1(upper_clean);
@@ -1187,6 +1186,12 @@ pub fn adapt_spread_manual_candidate_with_opts(
                 fmt_num1(min_upper),
                 fmt_num1(min_lower)
             )),
+        )
+    } else if !has_triggers {
+        (
+            "C".to_string(),
+            "无触发".to_string(),
+            Some("近 24 小时观测触发频率为 0，暂不参与竞标".to_string()),
         )
     } else if opts.live_band_touch == Some(true) {
         ("A".to_string(), "触轨可开".to_string(), None)
@@ -1424,25 +1429,22 @@ pub fn adapt_rotation_candidates_with_holding(
                             || (r.diffusion_horizon_hours > 0.0
                                 && r.breakeven_hours
                                     .is_some_and(|t| t > r.diffusion_horizon_hours)))));
-            let expected_hold_hours = if unfeasible || missing_depth {
-                0.0
+            let (expected_hold_hours, r_vol, r_profit) = if unfeasible || missing_depth {
+                (None, None, None)
             } else {
-                sanitize_hold_hours(
+                let hold_h = sanitize_hold_hours(
                     r.optimal_hold_hours,
                     crate::strategy::funding::MIN_SURVIVAL_HOLD_HOURS,
                     72.0,
                     4.0,
-                )
-            };
-            let (r_vol, r_profit) = if unfeasible || missing_depth {
-                (0.0, 0.0)
-            } else {
-                compute_efficiency_rates(
+                );
+                let (rv, rp) = compute_efficiency_rates(
                     expected_net_usd,
                     required_margin_usd,
-                    expected_hold_hours,
+                    hold_h,
                     expected_volume_usd,
-                )
+                );
+                (Some(hold_h), Some(rv), Some(rp))
             };
 
             let spread_str = fmt_rate_1h(r.gross_spread_1h_bps);
@@ -1624,14 +1626,13 @@ pub fn rank_arbiter_candidates(
     for c in &mut all {
         c.expected_net_usd = fin_or_zero(c.expected_net_usd);
         c.required_margin_usd = fin_or_zero(c.required_margin_usd).max(0.0);
-        c.expected_hold_hours = if c.expected_hold_hours.is_finite() && c.expected_hold_hours > 0.0 {
-            c.expected_hold_hours.clamp(0.08, 72.0)
-        } else {
-            0.0
-        };
+        c.expected_hold_hours = c
+            .expected_hold_hours
+            .filter(|h| h.is_finite() && *h > 0.0)
+            .map(|h| h.clamp(0.08, 72.0));
         c.expected_volume_usd = fin_or_zero(c.expected_volume_usd).max(0.0);
-        c.r_vol = fin_or_zero(c.r_vol).max(0.0);
-        c.r_profit = fin_or_zero(c.r_profit);
+        c.r_vol = c.r_vol.map(|v| fin_or_zero(v).max(0.0));
+        c.r_profit = c.r_profit.map(fin_or_zero);
     }
 
     // 1. Identify each active Tier A strategy's representative top candidate.
@@ -1641,19 +1642,22 @@ pub fn rank_arbiter_candidates(
         if c.tier != "A" {
             continue;
         }
+        let c_rv = c.r_vol.unwrap_or(0.0);
+        let c_rp = c.r_profit.unwrap_or(0.0);
         let better = match best_per_strategy.get(&c.strategy_id) {
             None => true,
             Some(&prev_idx) => {
                 let prev = &all[prev_idx];
-                let prod_cur =
-                    (c.r_vol.max(0.0) + 1e-6).powf(0.6) * (c.r_profit.max(0.0) + 1e-6).powf(0.4);
-                let prod_prev = (prev.r_vol.max(0.0) + 1e-6).powf(0.6)
-                    * (prev.r_profit.max(0.0) + 1e-6).powf(0.4);
+                let p_rv = prev.r_vol.unwrap_or(0.0);
+                let p_rp = prev.r_profit.unwrap_or(0.0);
+                let prod_cur = (c_rv.max(0.0) + 1e-6).powf(0.6) * (c_rp.max(0.0) + 1e-6).powf(0.4);
+                let prod_prev =
+                    (p_rv.max(0.0) + 1e-6).powf(0.6) * (p_rp.max(0.0) + 1e-6).powf(0.4);
                 c.actionable_now
                     .cmp(&prev.actionable_now)
                     .then_with(|| prod_cur.total_cmp(&prod_prev))
-                    .then_with(|| c.r_vol.total_cmp(&prev.r_vol))
-                    .then_with(|| c.r_profit.total_cmp(&prev.r_profit))
+                    .then_with(|| c_rv.total_cmp(&p_rv))
+                    .then_with(|| c_rp.total_cmp(&p_rp))
                     .is_gt()
             }
         };
@@ -1673,7 +1677,7 @@ pub fn rank_arbiter_candidates(
     } else {
         let pos_vols: Vec<f64> = best_per_strategy
             .values()
-            .map(|&i| all[i].r_vol)
+            .filter_map(|&i| all[i].r_vol)
             .filter(|&v| v.is_finite() && v > 0.0)
             .collect();
         let mv = if !pos_vols.is_empty() {
@@ -1684,7 +1688,7 @@ pub fn rank_arbiter_candidates(
         };
         let pos_profits: Vec<f64> = best_per_strategy
             .values()
-            .map(|&i| all[i].r_profit)
+            .filter_map(|&i| all[i].r_profit)
             .filter(|&v| v.is_finite() && v > 0.0)
             .collect();
         let mp = if !pos_profits.is_empty() {
@@ -1698,8 +1702,8 @@ pub fn rank_arbiter_candidates(
 
     // 2. Score all candidates against the neutral cross-strategy anchor.
     for c in &mut all {
-        let sv = saturation_score(c.r_vol, m_vol);
-        let sp = saturation_score(c.r_profit, m_profit);
+        let sv = saturation_score(c.r_vol.unwrap_or(0.0), m_vol);
+        let sp = saturation_score(c.r_profit.unwrap_or(0.0), m_profit);
         c.s_vol = sv;
         c.s_profit = sp;
         c.composite_score = if c.tier == "A" || c.tier == "P" || c.tier == "B" {
@@ -1718,8 +1722,8 @@ pub fn rank_arbiter_candidates(
                 strategy_kind: c.strategy_kind.clone(),
                 strategy_id: c.strategy_id.clone(),
                 symbol: c.symbol.clone(),
-                r_vol: c.r_vol,
-                r_profit: c.r_profit,
+                r_vol: c.r_vol.unwrap_or(0.0),
+                r_profit: c.r_profit.unwrap_or(0.0),
                 composite_score: c.composite_score,
             }
         })
@@ -1762,19 +1766,20 @@ pub fn rank_arbiter_candidates(
             b.actionable_now
                 .cmp(&a.actionable_now)
                 .then_with(|| b.composite_score.total_cmp(&a.composite_score))
-                .then_with(|| b.r_profit.total_cmp(&a.r_profit))
-                .then_with(|| b.r_vol.total_cmp(&a.r_vol))
+                .then_with(|| b.r_profit.unwrap_or(0.0).total_cmp(&a.r_profit.unwrap_or(0.0)))
+                .then_with(|| b.r_vol.unwrap_or(0.0).total_cmp(&a.r_vol.unwrap_or(0.0)))
                 .then_with(|| a.symbol.cmp(&b.symbol))
         } else if a.tier == "C" {
-            let a_pos = a.expected_net_usd > 0.0 && a.expected_hold_hours > 0.0;
-            let b_pos = b.expected_net_usd > 0.0 && b.expected_hold_hours > 0.0;
+            let a_pos = a.expected_net_usd > 0.0 && a.expected_hold_hours.is_some_and(|h| h > 0.0);
+            let b_pos = b.expected_net_usd > 0.0 && b.expected_hold_hours.is_some_and(|h| h > 0.0);
             b_pos
                 .cmp(&a_pos)
                 .then_with(|| {
                     if a_pos && b_pos {
                         b.r_profit
-                            .total_cmp(&a.r_profit)
-                            .then_with(|| b.r_vol.total_cmp(&a.r_vol))
+                            .unwrap_or(0.0)
+                            .total_cmp(&a.r_profit.unwrap_or(0.0))
+                            .then_with(|| b.r_vol.unwrap_or(0.0).total_cmp(&a.r_vol.unwrap_or(0.0)))
                             .then_with(|| b.expected_net_usd.total_cmp(&a.expected_net_usd))
                     } else {
                         net_bps_proxy(b)
@@ -1792,7 +1797,8 @@ pub fn rank_arbiter_candidates(
     });
     tier_d.sort_by(|a, b| {
         b.r_vol
-            .total_cmp(&a.r_vol)
+            .unwrap_or(0.0)
+            .total_cmp(&a.r_vol.unwrap_or(0.0))
             .then_with(|| a.symbol.cmp(&b.symbol))
     });
 
@@ -1826,10 +1832,10 @@ mod tests {
             actionable_now: tier == "A",
             expected_net_usd: if r_profit >= 0.0 { 1.0 } else { -1.0 },
             required_margin_usd: 1000.0,
-            expected_hold_hours: 1.0,
+            expected_hold_hours: Some(1.0),
             expected_volume_usd: r_vol * 1000.0,
-            r_vol,
-            r_profit,
+            r_vol: Some(r_vol),
+            r_profit: Some(r_profit),
             s_vol: 0.0,
             s_profit: 0.0,
             composite_score: 0.0,
@@ -1899,19 +1905,19 @@ mod tests {
 
         let mut soxl = make_cand("spread", "SOXL", "C", 90.0, 45.0);
         soxl.expected_net_usd = 0.012;
-        soxl.expected_hold_hours = 0.16;
+        soxl.expected_hold_hours = Some(0.16);
         let mut nvda_spr = make_cand("spread", "NVDA", "C", 60.0, 22.5);
         nvda_spr.expected_net_usd = 0.012;
-        nvda_spr.expected_hold_hours = 0.33;
+        nvda_spr.expected_hold_hours = Some(0.33);
 
         let mut aapl_rot = make_cand("rotation", "AAPL", "C", 0.0, 0.0);
         aapl_rot.expected_net_usd = -0.0144; // -1.2 bps on $120 leg notional ($480 vol)
         aapl_rot.expected_volume_usd = 480.0;
-        aapl_rot.expected_hold_hours = 0.0;
+        aapl_rot.expected_hold_hours = None;
         let mut nvda_rot = make_cand("rotation", "NVDA_R", "C", 0.0, 0.0);
         nvda_rot.expected_net_usd = -0.0288; // -2.4 bps on $120 leg notional ($480 vol)
         nvda_rot.expected_volume_usd = 480.0;
-        nvda_rot.expected_hold_hours = 0.0;
+        nvda_rot.expected_hold_hours = None;
 
         let (_, ranked, _) = rank_arbiter_candidates(vec![
             nvda_rot, nvda_spr, standby, aapl_rot, soxl, ready,
@@ -2175,8 +2181,8 @@ mod tests {
             proptest::prop_assert!(anchor.m_vol.is_finite() && anchor.m_vol >= 0.0);
             proptest::prop_assert!(anchor.m_profit.is_finite() && anchor.m_profit >= 0.0);
             for c in ranked.iter().chain(tier_d.iter()) {
-                proptest::prop_assert!(c.r_vol.is_finite());
-                proptest::prop_assert!(c.r_profit.is_finite());
+                proptest::prop_assert!(c.r_vol.is_none_or(f64::is_finite));
+                proptest::prop_assert!(c.r_profit.is_none_or(f64::is_finite));
                 proptest::prop_assert!(c.s_vol.is_finite());
                 proptest::prop_assert!(c.s_profit.is_finite());
                 proptest::prop_assert!(c.composite_score.is_finite());
@@ -2252,7 +2258,11 @@ mod tests {
         assert_eq!(c.tier, "P", "native io:NVDA lease must match NVDA in Tier P");
         assert!(!c.actionable_now);
         // Closest trigger bucket to 10 bps is sell/buy=4/day (6.0h hold), not 1 bps bucket (200/day -> 0.12h).
-        assert!(c.expected_hold_hours >= 5.0, "got {}", c.expected_hold_hours);
+        assert!(
+            c.expected_hold_hours.is_some_and(|h| h >= 5.0),
+            "got {:?}",
+            c.expected_hold_hours
+        );
 
         // When switched to record_only, must drop to Tier D and never be actionable_now.
         inst.record_only = true;
@@ -2343,8 +2353,8 @@ mod tests {
         let (_, ranked, _) = rank_arbiter_candidates(cands);
         assert_eq!(ranked[0].symbol, "REAL", "fresh-book Tier C must outrank missing-book fallback");
         assert_eq!(ranked[1].symbol, "NOBOOK");
-        assert_eq!(ranked[1].r_profit, 0.0);
-        assert_eq!(ranked[1].expected_hold_hours, 0.0);
+        assert_eq!(ranked[1].r_profit, None);
+        assert_eq!(ranked[1].expected_hold_hours, None);
     }
 
     #[test]
@@ -2670,14 +2680,14 @@ mod tests {
         );
         assert_eq!(with_hold.len(), 1);
         assert!(
-            (with_hold[0].r_vol - rot_cands[0].r_vol).abs() < 1e-6,
-            "Tier P r_vol with paired margin ({}) must match baseline ({})",
+            (with_hold[0].r_vol.unwrap() - rot_cands[0].r_vol.unwrap()).abs() < 1e-6,
+            "Tier P r_vol with paired margin ({:?}) must match baseline ({:?})",
             with_hold[0].r_vol,
             rot_cands[0].r_vol
         );
         assert!(
-            (with_hold[0].r_profit - rot_cands[0].r_profit).abs() < 1e-6,
-            "Tier P r_profit with paired margin ({}) must match baseline ({})",
+            (with_hold[0].r_profit.unwrap() - rot_cands[0].r_profit.unwrap()).abs() < 1e-6,
+            "Tier P r_profit with paired margin ({:?}) must match baseline ({:?})",
             with_hold[0].r_profit,
             rot_cands[0].r_profit
         );
@@ -2804,7 +2814,12 @@ mod tests {
             upper: 8.0,
             lower: 8.0,
             min_trip_bps: crate::strategy::spread::premium::conservative_single_trip_bps(8.0, 8.0),
-            trigger_per_day: vec![],
+            trigger_per_day: vec![crate::strategy::spread::premium::TriggerTier {
+                bandwidth: 4.0,
+                per_day: 4.0,
+                sell_per_day: 2.0,
+                buy_per_day: 2.0,
+            }],
             warnings: vec![],
         };
         let man_wait = adapt_spread_manual_candidate_with_opts(
@@ -2948,10 +2963,10 @@ mod tests {
             actionable_now: true,
             expected_net_usd: 1.0,
             required_margin_usd: 100.0,
-            expected_hold_hours: 1.0,
+            expected_hold_hours: Some(1.0),
             expected_volume_usd: 400.0,
-            r_vol: rv,
-            r_profit: rp,
+            r_vol: Some(rv),
+            r_profit: Some(rp),
             s_vol: 0.0,
             s_profit: 0.0,
             composite_score: 0.0,
@@ -3080,5 +3095,58 @@ mod tests {
 
         row.block_reasons = vec!["其他未知风控规则".into()];
         assert_eq!(classify_rotation_block_label(&row, false), "风控拦截");
+    }
+
+    #[test]
+    fn zero_trigger_spread_drops_to_tier_c_with_none_rates() {
+        let auto_inst = make_test_spread_inst("spr-auto-zero", "auto");
+        let mut entry = make_test_pool_entry("ZERO", 8.0, 8.0, true);
+        entry.min_freq_per_day = 0.0;
+        entry.sell_min_per_day = 0.0;
+        entry.buy_min_per_day = 0.0;
+        let pool = AutoPoolAnalysis {
+            fees_bps: 0.0,
+            min_upper_bps: 4.0,
+            min_lower_bps: 4.0,
+            window_hours: 24,
+            total_pool: 1,
+            ready_count: 1,
+            warmup_count: 0,
+            qualified_count: 1,
+            entries: vec![entry],
+        };
+        let auto_cands = adapt_spread_auto_candidates_with_opts(
+            &auto_inst,
+            &pool,
+            true,
+            None,
+            |_| 5.0,
+            SpreadAdaptOpts::default(),
+        );
+        assert_eq!(auto_cands.len(), 1);
+        assert_eq!(auto_cands[0].tier, "C");
+        assert_eq!(auto_cands[0].status_label, "无触发");
+        assert_eq!(auto_cands[0].expected_hold_hours, None);
+        assert_eq!(auto_cands[0].r_vol, None);
+        assert_eq!(auto_cands[0].r_profit, None);
+
+        let manual_inst = make_test_spread_inst("spr-manual-zero", "manual");
+        let analysis = crate::strategy::spread::premium::PremiumAnalysis {
+            minutes: 60,
+            samples: 120,
+            midline: 0.0,
+            upper: 8.0,
+            lower: 8.0,
+            min_trip_bps: crate::strategy::spread::premium::conservative_single_trip_bps(8.0, 8.0),
+            trigger_per_day: vec![],
+            warnings: vec![],
+        };
+        let manual_cand =
+            adapt_spread_manual_candidate(&manual_inst, "ZERO", &analysis, true, None, 5.0);
+        assert_eq!(manual_cand.tier, "C");
+        assert_eq!(manual_cand.status_label, "无触发");
+        assert_eq!(manual_cand.expected_hold_hours, None);
+        assert_eq!(manual_cand.r_vol, None);
+        assert_eq!(manual_cand.r_profit, None);
     }
 }

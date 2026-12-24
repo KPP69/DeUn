@@ -175,14 +175,14 @@ describe("useLiveStore order update queue & H16/H17/P11 reducer", () => {
   it("H17/P11: queue stays bounded at MAX_ORDER_QUEUE and preserves sawFill flag across overflow", () => {
     useLiveStore.getState().drainOrderUpdates();
     useLiveStore.getState().consumeOrderFillFlag();
-    // First event is a fill; then push MAX_ORDER_QUEUE + 50 non-fill orders.
+    // First event is a fill; then push MAX_ORDER_QUEUE + 50 terminal orders so eviction falls back to oldest terminal.
     useLiveStore
       .getState()
       .pushOrderUpdate(mkOrder({ clientOrderId: "fill-0", orderId: "f-0", status: "filled" }));
     for (let i = 0; i < MAX_ORDER_QUEUE + 50; i++) {
       useLiveStore
         .getState()
-        .pushOrderUpdate(mkOrder({ clientOrderId: `c-${i}`, orderId: `o-${i}`, status: "open" }));
+        .pushOrderUpdate(mkOrder({ clientOrderId: `c-${i}`, orderId: `o-${i}`, status: "canceled" }));
     }
     const drained = useLiveStore.getState().drainOrderUpdates();
     expect(drained.length).toBe(MAX_ORDER_QUEUE);
@@ -218,7 +218,7 @@ describe("useLiveStore order update queue & H16/H17/P11 reducer", () => {
           expect(useLiveStore.getState().consumeOrderFillFlag()).toBe(false);
           expect(useLiveStore.getState().drainOrderUpdates()).toHaveLength(2);
 
-          // Evicting the partial-fill canceled/expired order sets sawFill.
+          // Evicting the partial-fill canceled/expired order (all-terminal queue fallback) sets sawFill.
           useLiveStore.getState().pushOrderUpdate(b);
           for (let i = 0; i < MAX_ORDER_QUEUE; i++) {
             useLiveStore.getState().pushOrderUpdate(
@@ -226,7 +226,7 @@ describe("useLiveStore order update queue & H16/H17/P11 reducer", () => {
                 accountId: "acc-2",
                 clientOrderId: `evict-${i}`,
                 orderId: `evict-oid-${i}`,
-                status: "open",
+                status: "canceled",
               }),
             );
           }
@@ -282,7 +282,7 @@ describe("useLiveStore order update queue & H16/H17/P11 reducer", () => {
     expect(drained[1].updatedAt).toBe(1200);
   });
 
-  it("Wave 7E: evicts oldest terminal orders first on overflow so active orders are never crowded out", () => {
+  it("Wave 7E / Wave 3B: evicts oldest non-terminal orders first on overflow so fresh terminal updates are preserved", () => {
     useLiveStore.getState().drainOrderUpdates();
     useLiveStore.getState().consumeOrderFillFlag();
 
@@ -313,16 +313,11 @@ describe("useLiveStore order update queue & H16/H17/P11 reducer", () => {
     const drained = useLiveStore.getState().drainOrderUpdates();
     expect(drained).toHaveLength(MAX_ORDER_QUEUE);
 
-    const activeIds = drained.filter((o) => o.status === "open").map((o) => o.clientOrderId);
-    expect(activeIds).toHaveLength(activeCount);
-    for (let i = 0; i < activeCount; i++) {
-      expect(activeIds).toContain(`active-${i}`);
-    }
-
-    // Oldest terminal orders were evicted; newest terminal orders remain.
+    // All non-terminal orders were evicted first; only the newest MAX_ORDER_QUEUE terminal orders remain.
+    expect(drained.filter((o) => o.status === "open")).toHaveLength(0);
     const termIds = drained.filter((o) => o.status === "filled").map((o) => o.clientOrderId);
-    expect(termIds).toHaveLength(MAX_ORDER_QUEUE - activeCount);
-    expect(termIds[0]).toBe(`term-${20 + activeCount}`);
+    expect(termIds).toHaveLength(MAX_ORDER_QUEUE);
+    expect(termIds[0]).toBe("term-20");
     expect(termIds[termIds.length - 1]).toBe(`term-${MAX_ORDER_QUEUE + 19}`);
   });
 
@@ -437,7 +432,7 @@ describe("useLiveStore order update queue & H16/H17/P11 reducer", () => {
       expect(useLiveStore.getState().consumeOrderFillFlag()).toBe(false);
       useLiveStore.getState().drainOrderUpdates();
 
-      // Positive filledQuantity MUST trigger sawFill on eviction.
+      // Positive filledQuantity MUST trigger sawFill on eviction (all-terminal queue fallback).
       useLiveStore.getState().pushOrderUpdate(
         mkOrder({
           clientOrderId: `${status}-partial`,
@@ -449,11 +444,68 @@ describe("useLiveStore order update queue & H16/H17/P11 reducer", () => {
       );
       for (let i = 0; i < MAX_ORDER_QUEUE; i++) {
         useLiveStore.getState().pushOrderUpdate(
-          mkOrder({ clientOrderId: `${status}-pf-${i}`, orderId: `${status}-pfo-${i}`, status: "open" }),
+          mkOrder({ clientOrderId: `${status}-pf-${i}`, orderId: `${status}-pfo-${i}`, status: "canceled" }),
         );
       }
       expect(useLiveStore.getState().consumeOrderFillFlag()).toBe(true);
       expect(useLiveStore.getState().drainOrderUpdates()).toHaveLength(MAX_ORDER_QUEUE);
     }
+  });
+
+  it("Wave 3B: >200-event burst preserves terminal tombstone and does not preferentially evict terminal orders", () => {
+    useLiveStore.getState().drainOrderUpdates();
+    useLiveStore.getState().consumeOrderFillFlag();
+
+    const accountId = "acc-w3b";
+    const canceledOrder = mkOrder({
+      accountId,
+      clientOrderId: "cid-w3b-cancel",
+      orderId: "oid-w3b-cancel",
+      status: "canceled",
+      filledQuantity: 0,
+      remainingQuantity: 0,
+      updatedAt: 5000,
+    });
+    useLiveStore.getState().pushOrderUpdate(canceledOrder);
+
+    // Phase 1: >200 non-terminal open orders must NOT evict the canceled terminal order.
+    for (let i = 0; i < MAX_ORDER_QUEUE + 50; i++) {
+      useLiveStore.getState().pushOrderUpdate(
+        mkOrder({
+          accountId,
+          clientOrderId: `open-burst-${i}`,
+          orderId: `oid-open-${i}`,
+          status: "open",
+          updatedAt: 6000 + i,
+        }),
+      );
+    }
+    const afterOpenBurst = useLiveStore.getState().drainOrderUpdates();
+    expect(afterOpenBurst).toHaveLength(MAX_ORDER_QUEUE);
+    expect(afterOpenBurst.some((o) => o.clientOrderId === "cid-w3b-cancel")).toBe(true);
+    expect(useLiveStore.getState().getTerminalTombstoneAt(`${accountId}:cid-w3b-cancel`)).toBeGreaterThan(0);
+    expect(useLiveStore.getState().getTerminalTombstoneAt(`${accountId}:oid-w3b-cancel`)).toBeGreaterThan(0);
+
+    // Phase 2: >200 terminal orders evict the canceled order from the queue,
+    // but its tombstone MUST still be preserved so REST openOrders cannot resurrect it.
+    useLiveStore.getState().pushOrderUpdate(canceledOrder);
+    for (let i = 0; i < MAX_ORDER_QUEUE + 50; i++) {
+      useLiveStore.getState().pushOrderUpdate(
+        mkOrder({
+          accountId,
+          clientOrderId: `term-burst-${i}`,
+          orderId: `oid-term-${i}`,
+          status: "rejected",
+          filledQuantity: 0,
+          remainingQuantity: 0,
+          updatedAt: 7000 + i,
+        }),
+      );
+    }
+    const afterTermBurst = useLiveStore.getState().drainOrderUpdates();
+    expect(afterTermBurst).toHaveLength(MAX_ORDER_QUEUE);
+    expect(afterTermBurst.some((o) => o.clientOrderId === "cid-w3b-cancel")).toBe(false);
+    expect(useLiveStore.getState().getTerminalTombstoneAt(`${accountId}:cid-w3b-cancel`)).toBeGreaterThan(0);
+    expect(useLiveStore.getState().getTerminalTombstoneAt(`${accountId}:oid-w3b-cancel`)).toBeGreaterThan(0);
   });
 });

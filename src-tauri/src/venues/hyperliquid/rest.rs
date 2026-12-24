@@ -258,6 +258,12 @@ pub(crate) fn check_extra_agents_expiry(
     }
 }
 
+/// Extract the exchange-authoritative millisecond timestamp (`"time"`) from a
+/// Hyperliquid `clearinghouseState` payload, if present.
+pub(crate) fn extract_clearinghouse_time_ms(v: &Value) -> Option<i64> {
+    v.get("time").and_then(|t| t.as_i64())
+}
+
 /// Strictly parse one `clearinghouseState` object for REST polling:
 /// returns `Err` when any position's `szi` is non-finite or unparseable so
 /// corrupt payloads never silently drop live positions.

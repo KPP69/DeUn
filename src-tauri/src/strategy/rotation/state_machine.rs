@@ -182,6 +182,12 @@ pub struct RotationState {
     /// recorded when opening fills complete so manual/close settlement uses exact `entry + exit`.
     #[serde(default)]
     pub entry_fee_usd: Option<f64>,
+    /// Submitted entry order `client_order_id`s for the active cycle (exact fee attribution).
+    #[serde(default)]
+    pub entry_cloids: Vec<String>,
+    /// Submitted close order `client_order_id`s for the active cycle (exact fee attribution).
+    #[serde(default)]
+    pub close_cloids: Vec<String>,
     #[serde(default)]
     pub last_funding_bucket: Option<i64>,
     #[serde(default)]
@@ -225,6 +231,8 @@ impl RotationState {
         self.last_settled_ms_b = None;
         self.mild_neg_since_ms = None;
         self.entry_fee_usd = None;
+        self.entry_cloids.clear();
+        self.close_cloids.clear();
         self.last_funding_bucket = None;
         self.last_funding_ts_ms = None;
         self.closed_tranche_notional_usd = 0.0;
@@ -519,6 +527,7 @@ pub fn step(
                         next.last_reason = Some("暂停保护结束，恢复单腿修复检查".into());
                     } else {
                         next.phase = RotationPhase::Idle;
+                        next.reset_cycle_fields();
                         next.last_reason = Some(format!("{}结束，恢复扫描", prev.label_cn()));
                     }
                 }
@@ -982,6 +991,8 @@ mod tests {
             last_settled_ms_b: None,
             mild_neg_since_ms: None,
             entry_fee_usd: None,
+            entry_cloids: Vec::new(),
+            close_cloids: Vec::new(),
             last_funding_bucket: Some(472_222),
             last_funding_ts_ms: Some(1_700_000_000_000),
             closed_tranche_notional_usd: 0.0,

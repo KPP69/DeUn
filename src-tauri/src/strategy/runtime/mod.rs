@@ -1669,6 +1669,7 @@ pub async fn close_strategy_positions_with_context(
         .unwrap_or_else(|| inst.params.effective_fee_b() / 10_000.0);
 
     let mut succeeded_leg: Option<(crate::strategy::round_tracker::ClosedLeg, f64, f64)> = None;
+    let mut manual_close_cloids: Vec<String> = Vec::new();
     for (res, which, label, sym, mark, net, fee_rate, entry, upnl, exit_px_slot) in [
         (ra, crate::strategy::round_tracker::ClosedLeg::LegA, "A", &leg_a.symbol, mark_a, net_a, fee_rate_a, entry_a, upnl_a, &mut exit_px_a),
         (rb, crate::strategy::round_tracker::ClosedLeg::LegB, "B", &leg_b.symbol, mark_b, net_b, fee_rate_b, entry_b, upnl_b, &mut exit_px_b),
@@ -1677,6 +1678,11 @@ pub async fn close_strategy_positions_with_context(
         match res {
             Ok(info) => {
                 closed_legs += 1;
+                if !info.client_order_id.is_empty()
+                    && !manual_close_cloids.contains(&info.client_order_id)
+                {
+                    manual_close_cloids.push(info.client_order_id.clone());
+                }
                 let px = info.average_fill_price.or(info.price).unwrap_or(mark);
                 *exit_px_slot = px;
                 let qty = if info.filled_quantity > 0.0 { info.filled_quantity } else { net.abs() };
@@ -1712,6 +1718,11 @@ pub async fn close_strategy_positions_with_context(
                     }
                     if realized_pnl.is_finite() {
                         rs.closed_tranche_pnl_usd += realized_pnl;
+                    }
+                    for cid in &manual_close_cloids {
+                        if !rs.close_cloids.contains(cid) {
+                            rs.close_cloids.push(cid.clone());
+                        }
                     }
                     if let Err(e) = super::rotation::store::save_rotation_state(
                         db,
@@ -1816,25 +1827,25 @@ pub async fn close_strategy_positions_with_context(
                     fallback_sym,
                     now,
                 );
+                let existing_close_cloids: &[String] = rot_state
+                    .as_ref()
+                    .map(|s| s.close_cloids.as_slice())
+                    .unwrap_or(&[]);
                 let recorded_entry_fee = rot_state
                     .as_ref()
                     .and_then(|s| s.entry_fee_usd)
                     .filter(|v| v.is_finite());
-                let final_fee = exec
-                    .orders
-                    .sum_real_fill_fees_usd_for_orders(
-                        &origin,
-                        &[],
-                        &[":orphan", ":reconcile"],
-                        settled.opened_at,
-                        now,
-                        2,
-                    )
-                    .map(|real_exit_fee| match recorded_entry_fee {
-                        Some(ef) => ef + real_exit_fee,
-                        None => real_exit_fee * 2.0,
-                    })
-                    .unwrap_or(settled.fee_usd);
+                let final_fee = resolve_rotation_manual_close_fee(ManualCloseFeeInput {
+                    orders: &exec.orders,
+                    origin: &origin,
+                    existing_close_cloids,
+                    manual_close_cloids: &manual_close_cloids,
+                    closed_legs,
+                    recorded_entry_fee,
+                    opened_at: settled.opened_at,
+                    now,
+                    fallback_fee_usd: settled.fee_usd,
+                });
                 let final_net_pnl =
                     settled.price_pnl_usd + settled.accrued_funding_usd - final_fee;
                 rot_settled_detail = Some((settled.price_pnl_usd, settled.accrued_funding_usd));
@@ -2073,6 +2084,67 @@ fn resolve_native_leg_symbol_fail_closed(
 /// P1-4: Compute the per-close fallback notional so two-step manual close retries
 /// never double-count the paired position notional (step 1 saves `0.5x`, step 2
 /// contributes `0.5x`, summing to `1.0x`).
+struct ManualCloseFeeInput<'a> {
+    orders: &'a crate::store::orders::OrderStore,
+    origin: &'a str,
+    existing_close_cloids: &'a [String],
+    manual_close_cloids: &'a [String],
+    closed_legs: usize,
+    recorded_entry_fee: Option<f64>,
+    opened_at: i64,
+    now: i64,
+    fallback_fee_usd: f64,
+}
+
+fn resolve_rotation_manual_close_fee(input: ManualCloseFeeInput<'_>) -> f64 {
+    // Only restrict fee aggregation to explicit close cloids when every newly
+    // closed manual leg yielded a cloid; otherwise a stale partial-close list
+    // would silently drop the manual-close exit fees.
+    let combined_cloids: Option<Vec<String>> = if input.manual_close_cloids.len() >= input.closed_legs
+        && (!input.existing_close_cloids.is_empty() || !input.manual_close_cloids.is_empty())
+    {
+        let mut merged: Vec<String> = input.existing_close_cloids.to_vec();
+        for cid in input.manual_close_cloids {
+            if !cid.is_empty() && !merged.contains(cid) {
+                merged.push(cid.clone());
+            }
+        }
+        (!merged.is_empty()).then_some(merged)
+    } else {
+        None
+    };
+
+    if let Some(cloids) = combined_cloids {
+        input
+            .orders
+            .sum_real_fill_fees_usd_for_orders(
+                input.origin,
+                &cloids,
+                &[":orphan", ":reconcile"],
+                input.opened_at,
+                input.now,
+                2,
+            )
+            .map(|real_exit_fee| match input.recorded_entry_fee {
+                Some(ef) => ef + real_exit_fee,
+                None => real_exit_fee * 2.0,
+            })
+            .unwrap_or(input.fallback_fee_usd)
+    } else {
+        input
+            .orders
+            .sum_real_fill_fees_usd_for_orders(
+                input.origin,
+                &[],
+                &[":orphan", ":reconcile"],
+                input.opened_at,
+                input.now,
+                2,
+            )
+            .unwrap_or(input.fallback_fee_usd)
+    }
+}
+
 fn manual_close_leg_notional(
     closed_legs: usize,
     notional_usd: f64,
@@ -2764,6 +2836,98 @@ mod cache_tests {
         );
         assert!((rem_b_stale - 0.4).abs() < 1e-12);
         assert!((cons_b_stale - 600.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn manual_close_fee_includes_manual_cloids_alongside_prior_partial_close_cloids() {
+        use crate::core::types::{OrderInfo, OrderStatus, TradeInfo};
+        use crate::store::orders::OrderStore;
+
+        let orders = OrderStore::new();
+        let origin = "strategy:rot-1";
+        let mk_order = |cid: &str, qty: f64| OrderInfo {
+            account_id: "acc-1".to_string(),
+            exchange_id: "hyperliquid".to_string(),
+            client_order_id: cid.to_string(),
+            order_id: format!("oid-{cid}"),
+            symbol: "BTC".to_string(),
+            side: "sell".to_string(),
+            order_type: "market".to_string(),
+            price: Some(100.0),
+            quantity: qty,
+            filled_quantity: qty,
+            remaining_quantity: 0.0,
+            average_fill_price: Some(100.0),
+            status: OrderStatus::Filled,
+            reduce_only: true,
+            created_at: 1_000,
+            updated_at: 2_000,
+            origin: origin.to_string(),
+            error: None,
+            trigger_px: None,
+            tpsl: None,
+            is_position_tpsl: false,
+        };
+        let mk_fill = |tid: &str, cid: &str, qty: f64, fee: f64, ts: i64| TradeInfo {
+            trade_id: tid.to_string(),
+            order_id: format!("oid-{cid}"),
+            client_order_id: cid.to_string(),
+            account_id: "acc-1".to_string(),
+            exchange_id: "hyperliquid".to_string(),
+            symbol: "BTC".to_string(),
+            side: "sell".to_string(),
+            price: 100.0,
+            quantity: qty,
+            fee: Some(fee),
+            fee_currency: Some("USDC".to_string()),
+            timestamp: ts,
+        };
+
+        // Prior partial close (10%) had 2 fills totaling $0.50 fee.
+        orders.apply_query(&mk_order("partial-1", 1.0));
+        orders.append_fills(
+            "partial-1",
+            vec![
+                mk_fill("t1", "partial-1", 0.5, 0.25, 1_500),
+                mk_fill("t2", "partial-1", 0.5, 0.25, 1_600),
+            ],
+        );
+        // Manual close (90%) submitted two legs totaling $4.50 fee.
+        orders.apply_query(&mk_order("manual-a", 4.5));
+        orders.apply_query(&mk_order("manual-b", 4.5));
+        orders.append_fills("manual-a", vec![mk_fill("t3", "manual-a", 4.5, 2.25, 1_800)]);
+        orders.append_fills("manual-b", vec![mk_fill("t4", "manual-b", 4.5, 2.25, 1_900)]);
+
+        let fee = resolve_rotation_manual_close_fee(ManualCloseFeeInput {
+            orders: &orders,
+            origin,
+            existing_close_cloids: &["partial-1".to_string()],
+            manual_close_cloids: &["manual-a".to_string(), "manual-b".to_string()],
+            closed_legs: 2,
+            recorded_entry_fee: Some(5.0),
+            opened_at: 1_000,
+            now: 2_500,
+            fallback_fee_usd: 99.0,
+        });
+        // entry (5.0) + partial (0.50) + manual (4.50) = 10.00 (not 5.50!)
+        assert!((fee - 10.0).abs() < 1e-9, "expected 10.0, got {fee}");
+
+        // If manual close returned fewer cloids than closed_legs, do NOT restrict to stale partial list.
+        let fee_missing_cid = resolve_rotation_manual_close_fee(ManualCloseFeeInput {
+            orders: &orders,
+            origin,
+            existing_close_cloids: &["partial-1".to_string()],
+            manual_close_cloids: &[],
+            closed_legs: 2,
+            recorded_entry_fee: Some(5.0),
+            opened_at: 1_000,
+            now: 2_500,
+            fallback_fee_usd: 99.0,
+        });
+        assert!(
+            (fee_missing_cid - 5.0).abs() < 1e-9,
+            "expected full-window sum 5.0 rather than stale partial subset 5.5, got {fee_missing_cid}"
+        );
     }
 }
 

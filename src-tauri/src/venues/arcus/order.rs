@@ -242,7 +242,7 @@ fn map_order_error_inner(
         } else if let Some(st) = v.get("order").unwrap_or(&v)["status"].as_str() {
             st.to_string()
         } else {
-            body.chars().take(200).collect()
+            crate::venues::common::sanitize_http_error_body(body, 200)
         };
         return VenueError::Rejected {
             code: None,
@@ -263,7 +263,7 @@ fn map_order_error_inner(
             msg: if !reason.is_empty() && msg.is_empty() {
                 reason.to_string()
             } else if msg.is_empty() {
-                body.chars().take(200).collect()
+                crate::venues::common::sanitize_http_error_body(body, 200)
             } else {
                 msg
             },

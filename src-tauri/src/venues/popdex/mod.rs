@@ -176,6 +176,10 @@ impl Venue for PopdexVenue {
         Some("基于 Morph Tachyon 链上预编译合约（0 Gas），需使用已授权的 Agent Key 私钥")
     }
 
+    fn generate_cloid(&self) -> String {
+        sign::generate_popdex_cloid()
+    }
+
     fn capabilities(&self) -> VenueCapabilities {
         VenueCapabilities {
             trading: true,

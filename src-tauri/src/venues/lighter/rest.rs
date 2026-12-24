@@ -202,13 +202,13 @@ impl LighterAdapter {
         let v: Value = serde_json::from_str(&text).map_err(|e| {
             format!(
                 "Lighter 盘口响应不是有效 JSON（{e}）；内容：{}",
-                body_snippet(&text, 500)
+                crate::venues::common::sanitize_http_error_body(&text, 500)
             )
         })?;
         let parsed = parse_order_books(&v).map_err(|e| {
             format!(
                 "lighter orderBooks: {e}; body: {}",
-                body_snippet(&text, 500)
+                crate::venues::common::sanitize_http_error_body(&text, 500)
             )
         })?;
         let mut names = HashMap::new();

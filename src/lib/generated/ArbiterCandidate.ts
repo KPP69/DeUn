@@ -8,15 +8,15 @@ export type ArbiterCandidate = { strategyId: string, strategyKind: string, symbo
 /**
  * `"P"` (lease holder) | `"A"` (live bidding) | `"B"` (watchlist) | `"C"` (blocked/warmup/EV<0) | `"D"` (dry-run/off)
  */
-tier: string, rank: number | null, actionableNow: boolean, expectedNetUsd: number, requiredMarginUsd: number, expectedHoldHours: number, expectedVolumeUsd: number, 
+tier: string, rank: number | null, actionableNow: boolean, expectedNetUsd: number, requiredMarginUsd: number, expectedHoldHours: number | null, expectedVolumeUsd: number, 
 /**
  * Capital turnover rate `expected_volume_usd / (required_margin_usd * T_eff)` in `x/h`.
  */
-rVol: number, 
+rVol: number | null, 
 /**
  * Capital return rate `expected_net_usd / (required_margin_usd * T_eff) * 10000` in `bp/h`.
  */
-rProfit: number, 
+rProfit: number | null, 
 /**
  * Saturated turnover score in `[0, 1]`.
  */

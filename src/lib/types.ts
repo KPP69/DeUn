@@ -5,7 +5,7 @@ import type { AutoPoolAnalysis } from "./generated/AutoPoolAnalysis";
 import type { AutoPoolEntry } from "./generated/AutoPoolEntry";
 import type { CatalogRefresh } from "./generated/CatalogRefresh";
 import type { CatalogStatus } from "./generated/CatalogStatus";
-import type { CommonSymbolRank } from "./generated/CommonSymbolRank";
+import type { CommonSymbolRank as GeneratedCommonSymbolRank } from "./generated/CommonSymbolRank";
 import type { LegRef } from "./generated/LegRef";
 import type { LogEntry } from "./generated/LogEntry";
 import type { MakerLegMode } from "./generated/MakerLegMode";
@@ -38,7 +38,6 @@ export type {
   AutoPoolEntry,
   CatalogRefresh,
   CatalogStatus,
-  CommonSymbolRank,
   LegRef,
   LogEntry,
   MakerLegMode,
@@ -387,9 +386,19 @@ export type StrategyPairView = StrategyPair & {
   strategies: StrategyView[];
 };
 
-export type ArbiterCandidate = Omit<GeneratedArbiterCandidate, "tier" | "nativeTab"> & {
+export type CommonSymbolRank = Omit<GeneratedCommonSymbolRank, "volume24hUsd"> & {
+  volume24hUsd: number | null;
+};
+
+export type ArbiterCandidate = Omit<
+  GeneratedArbiterCandidate,
+  "tier" | "nativeTab" | "expectedHoldHours" | "rVol" | "rProfit"
+> & {
   tier: "P" | "A" | "B" | "C" | "D" | string;
   nativeTab: "spread" | "rotation" | string;
+  expectedHoldHours: number | null;
+  rVol: number | null;
+  rProfit: number | null;
 };
 
 export type PairArbiterReport = Omit<GeneratedPairArbiterReport, "rows" | "tierDRows"> & {

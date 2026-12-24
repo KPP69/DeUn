@@ -186,7 +186,11 @@ proptest! {
                 s1
             );
             if (s0 - s1).abs() < 1e-12 {
-                prop_assert!(w[0].volume_24h_usd + 1e-9 >= w[1].volume_24h_usd);
+                match (w[0].volume_24h_usd, w[1].volume_24h_usd) {
+                    (Some(v0), Some(v1)) => prop_assert!(v0 + 1e-9 >= v1),
+                    (None, Some(_)) => prop_assert!(false, "None volume sorted before Some"),
+                    _ => {}
+                }
             }
         }
     }

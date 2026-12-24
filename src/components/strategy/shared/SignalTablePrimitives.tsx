@@ -106,6 +106,7 @@ export function SignalTableShell({
   wrapperClassName = "flex-1 min-h-0 flex flex-col rounded-ds-md border border-ds-line bg-ds-panel overflow-hidden",
   scrollClassName = "flex-1 min-h-0 overflow-auto",
   useColGroup = false,
+  disableVirtualization = false,
   children,
 }: {
   containerRef: React.RefObject<HTMLDivElement>;
@@ -117,11 +118,17 @@ export function SignalTableShell({
   wrapperClassName?: string;
   scrollClassName?: string;
   useColGroup?: boolean;
+  disableVirtualization?: boolean;
   children: ReactNode;
 }) {
   return (
     <div className={wrapperClassName}>
-      <div ref={containerRef} onScroll={onScroll} className={`${scrollClassName} [overflow-anchor:none]`}>
+      <div
+        ref={containerRef}
+        onScroll={onScroll}
+        data-virtualized={disableVirtualization ? "false" : undefined}
+        className={`${scrollClassName} [overflow-anchor:none]`}
+      >
         <table className={tableClassName}>
           {useColGroup && (
             <colgroup>
