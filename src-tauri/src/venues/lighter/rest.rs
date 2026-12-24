@@ -134,7 +134,6 @@ fn parse_order_books(v: &Value) -> Result<Vec<(String, u64)>, String> {
     Ok(out)
 }
 
-use crate::venues::common::body_snippet;
 
 impl LighterAdapter {
     pub(crate) fn publish_live(&self, _source: &str) {
@@ -218,7 +217,7 @@ impl LighterAdapter {
         if names.is_empty() {
             return Err(format!(
                 "lighter market list has no active perps; body: {}",
-                body_snippet(&text, 500)
+                crate::venues::common::sanitize_http_error_body(&text, 500)
             ));
         }
         *self.symbols.lock().unwrap_or_else(|e| e.into_inner()) = names;

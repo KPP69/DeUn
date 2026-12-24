@@ -1380,18 +1380,44 @@ pub(crate) fn disable_instance(deps: &RunnerDeps, inst: &StrategyInstance, reaso
     let origin_cancel = format!("strategy:{}", inst.id);
     if let Ok(handle) = tokio::runtime::Handle::try_current() {
         handle.spawn(async move {
-            if !crate::commands::strategy::is_strategy_still_disabled(
-                &db_cancel,
-                &id_cancel,
-                disable_epoch,
-            ) {
-                return;
+            let backoffs = [
+                std::time::Duration::from_millis(500),
+                std::time::Duration::from_millis(1500),
+            ];
+            let mut remaining = 0usize;
+            for attempt in 0..3usize {
+                if !crate::commands::strategy::is_strategy_still_disabled(
+                    &db_cancel,
+                    &id_cancel,
+                    disable_epoch,
+                ) {
+                    return;
+                }
+                let _ = crate::commands::strategy::cancel_open_orders_for_origin(
+                    &exec_cancel,
+                    Some(&origin_cancel),
+                )
+                .await;
+                remaining = crate::commands::strategy::count_open_orders_for_origin(
+                    &exec_cancel,
+                    Some(&origin_cancel),
+                );
+                if remaining == 0 {
+                    return;
+                }
+                if let Some(delay) = backoffs.get(attempt) {
+                    tokio::time::sleep(*delay).await;
+                }
             }
-            let _ = crate::commands::strategy::cancel_open_orders_for_origin(
-                &exec_cancel,
-                Some(&origin_cancel),
-            )
-            .await;
+            if remaining > 0 {
+                exec_cancel.bus.log(
+                    "warn",
+                    "策略",
+                    format!(
+                        "[策略停用撤单未完成] 策略 {id_cancel} 自动撤单重试 3 次后仍有 {remaining} 笔活跃委托未撤完"
+                    ),
+                );
+            }
         });
     }
     {

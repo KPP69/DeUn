@@ -48,6 +48,7 @@ function makeLive(accountId: string): AccountLive {
     error: null,
     source: "ws",
     degraded: false,
+    walletKey: null,
     ts: 2_000,
   };
 }

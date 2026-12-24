@@ -209,6 +209,32 @@ impl ArchAdapter {
             .and_then(|g| g.as_ref().map(|i| i.collateral_decimals))
             .unwrap_or(catalog::DEFAULT_COLLATERAL_DECIMALS)
     }
+
+    /// Resolve an Arch order nonce from the in-memory `cloid_to_nonce` FIFO cache,
+    /// falling back to the persisted `OrderStore` (`order.order_id` parsed as `u64`)
+    /// when the cache misses (e.g. after restart or >4096 eviction), and
+    /// repopulating `cloid_to_nonce` on hit.
+    pub(crate) fn resolve_nonce(&self, cloid: &str) -> Option<u64> {
+        if let Some(nonce) = self
+            .cloid_to_nonce
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(cloid)
+            .copied()
+        {
+            return Some(nonce);
+        }
+        let stored = self
+            .orders
+            .get(cloid)
+            .filter(|o| o.account_id == self.account_id)?;
+        let nonce = stored.order_id.trim().parse::<u64>().ok()?;
+        self.cloid_to_nonce
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(cloid.to_string(), nonce);
+        Some(nonce)
+    }
 }
 
 pub struct ArchVenue;

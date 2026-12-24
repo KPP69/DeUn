@@ -285,7 +285,7 @@ export function PairSignalPanel({ bundle, activeTab, focusSymbol, onTabChange, n
             wrapperClassName="flex-1 min-h-0 flex flex-col rounded-ds-md border border-ds-line bg-ds-panel shadow-ds-card overflow-hidden"
             scrollClassName="flex-1 min-h-0 overflow-auto [overflow-anchor:none]"
             theadClassName="bg-ds-panel-2"
-            tableClassName="w-full min-w-[980px] table-fixed border-collapse text-left"
+            tableClassName="w-full min-w-[980px] table-fixed border-separate border-spacing-0 text-left [&_tbody>tr>td]:border-b [&_tbody>tr>td]:border-ds-line/55"
           >
             <tbody>
               {allRows.length === 0 ? (

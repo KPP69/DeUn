@@ -7,7 +7,7 @@ use serde_json::Value;
 
 use super::catalog::{
     atoms_per_lot_to_usd, lots_to_qty, qty_to_lots, usd_to_atoms, usd_to_atoms_per_lot,
-    ArchMarketSpec,
+    usd_to_atoms_per_lot_directional, ArchMarketSpec,
 };
 use super::sign::{
     digest_tagged, encode_cancel_v1, encode_leverage_v1, encode_margin_v1, encode_order_v1,
@@ -459,7 +459,7 @@ impl ExchangeAdapter for ArchAdapter {
         validate_arch_lots(lots, spec.max_order_lots).map_err(VenueError::rejected)?;
         let decimals = info.collateral_decimals;
         let limit_px_atoms = match req.price.filter(|p| *p > 0.0) {
-            Some(p) => usd_to_atoms_per_lot(p, spec.lots_per_unit, decimals)
+            Some(p) => usd_to_atoms_per_lot_directional(p, spec.lots_per_unit, decimals, !is_buy)
                 .map_err(VenueError::rejected)?,
             None => 0,
         };
@@ -579,12 +579,7 @@ impl ExchangeAdapter for ArchAdapter {
             .await
             .map_err(|e| VenueError::rejected(format!("Arch 获取 info 失败：{e}")))?;
         let trimmed = order_id.trim();
-        let cached_nonce = self
-            .cloid_to_nonce
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(trimmed)
-            .copied();
+        let cached_nonce = self.resolve_nonce(trimmed);
         let oid_u64 = if let Some(nonce) = cached_nonce {
             let ord_info = self.fetch_order_by_nonce(nonce, Some(trimmed)).await?;
             ord_info.order_id.parse::<u64>().map_err(|_| {
@@ -613,14 +608,18 @@ impl ExchangeAdapter for ArchAdapter {
     }
 
     async fn query_order_by_cloid(&self, _account_id: &str, cloid: &str) -> VenueResult<OrderInfo> {
-        let nonce_opt = self
+        let in_cache = self
             .cloid_to_nonce
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .get(cloid)
             .copied();
-        if let Some(nonce) = nonce_opt {
-            return self.fetch_order_by_nonce(nonce, Some(cloid)).await;
+        if let Some(nonce) = in_cache.or_else(|| self.resolve_nonce(cloid)) {
+            match self.fetch_order_by_nonce(nonce, Some(cloid)).await {
+                Ok(info) => return Ok(info),
+                Err(_) if in_cache.is_none() => {}
+                Err(err) => return Err(err),
+            }
         }
         let history = self.fetch_order_history().await?;
         history
@@ -1060,5 +1059,69 @@ mod tests {
         assert_eq!(resolve_arch_trigger_limit_price(true, 0).unwrap(), 0);
         assert!(resolve_arch_trigger_limit_price(false, 0).is_err());
         assert_eq!(resolve_arch_trigger_limit_price(false, 60_000_000).unwrap(), 60_000_000);
+    }
+
+    #[test]
+    fn resolve_nonce_falls_back_to_order_store_and_repopulates_cache() {
+        use std::collections::HashMap;
+        use std::sync::{Arc, RwLock};
+
+        let orders = Arc::new(crate::store::orders::OrderStore::new());
+        orders.apply_query(&OrderInfo {
+            order_id: "778899".to_string(),
+            client_order_id: "arch-cloid-1".to_string(),
+            account_id: "acc-1".to_string(),
+            exchange_id: "arch".to_string(),
+            symbol: "BTC-PERP".to_string(),
+            side: "buy".to_string(),
+            order_type: "limit".to_string(),
+            status: OrderStatus::Open,
+            price: Some(95_000.0),
+            quantity: 0.1,
+            filled_quantity: 0.0,
+            remaining_quantity: 0.1,
+            average_fill_price: None,
+            trigger_px: None,
+            tpsl: None,
+            reduce_only: false,
+            is_position_tpsl: false,
+            error: None,
+            origin: "manual".to_string(),
+            created_at: 1000,
+            updated_at: 1000,
+        });
+
+        let base = crate::venues::common::VenueBase::new(
+            "arch",
+            "acc-1".to_string(),
+            crate::bus::EventBus::new(16),
+            Arc::new(RwLock::new(HashMap::new())),
+            orders,
+            Arc::new(crate::reconcile::ReconcileState::new()),
+        );
+        let signer =
+            Arc::new(super::super::sign::ArchSigner::from_secret_hex(&"01".repeat(32)).unwrap());
+        let adapter = ArchAdapter::new(base, "aa".repeat(32), [0xaa; 32], signer);
+
+        // Cache starts empty (simulating app restart or FIFO eviction).
+        assert!(adapter
+            .cloid_to_nonce
+            .lock()
+            .unwrap()
+            .get("arch-cloid-1")
+            .is_none());
+
+        // Fallback reads OrderStore and repopulates cloid_to_nonce.
+        assert_eq!(adapter.resolve_nonce("arch-cloid-1"), Some(778_899));
+        assert_eq!(
+            adapter
+                .cloid_to_nonce
+                .lock()
+                .unwrap()
+                .get("arch-cloid-1")
+                .copied(),
+            Some(778_899)
+        );
+        assert_eq!(adapter.resolve_nonce("missing-cloid"), None);
     }
 }

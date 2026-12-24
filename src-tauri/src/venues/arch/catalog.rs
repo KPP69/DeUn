@@ -95,6 +95,43 @@ pub(crate) fn atoms_per_lot_to_usd(
     (price_atoms_per_lot as f64) * (lots_per_unit as f64) / collateral_scale(collateral_decimals)
 }
 
+pub(crate) fn usd_to_atoms_per_lot_directional(
+    usd: f64,
+    lots_per_unit: u64,
+    collateral_decimals: u32,
+    round_up: bool,
+) -> Result<u64, String> {
+    use rust_decimal::prelude::{FromPrimitive, ToPrimitive};
+    use rust_decimal::Decimal;
+
+    if lots_per_unit == 0 {
+        return Err("lots_per_unit must be positive".into());
+    }
+    if !usd.is_finite() || usd < 0.0 {
+        return Err("USD price must be finite and non-negative".into());
+    }
+    let scale_u128 = 10u128
+        .checked_pow(collateral_decimals)
+        .ok_or_else(|| "collateral_decimals overflow".to_string())?;
+    let text = usd.to_string();
+    let usd_dec = Decimal::from_str_exact(&text)
+        .or_else(|_| Decimal::from_scientific(&text))
+        .or_else(|_| Decimal::from_f64(usd).ok_or(()))
+        .map_err(|_| "USD price cannot be converted to decimal".to_string())?;
+    let raw = usd_dec
+        .checked_mul(Decimal::from(scale_u128))
+        .ok_or_else(|| "USD price out of range for u64 atoms/lot".to_string())?
+        .checked_div(Decimal::from(lots_per_unit))
+        .ok_or_else(|| "USD price out of range for u64 atoms/lot".to_string())?;
+    let scaled = if round_up { raw.ceil() } else { raw.floor() };
+    if scaled < Decimal::ZERO {
+        return Err("USD price out of range for u64 atoms/lot".into());
+    }
+    scaled
+        .to_u64()
+        .ok_or_else(|| "USD price out of range for u64 atoms/lot".to_string())
+}
+
 pub(crate) fn usd_to_atoms_per_lot(
     usd: f64,
     lots_per_unit: u64,
@@ -509,5 +546,29 @@ mod tests {
         assert_eq!(usd_to_atoms_per_lot(0.0001, 1, 6).unwrap(), 100);
         assert!(usd_to_atoms_per_lot(-5.0, 1000, 6).is_err());
         assert!(usd_to_atoms_per_lot(5.0, 0, 6).is_err());
+    }
+
+    #[test]
+    fn directional_usd_to_atoms_per_lot_floors_and_ceils() {
+        // 1.0005 * 1e6 / 1_000_000 = 1.0005 atoms/lot
+        assert_eq!(
+            usd_to_atoms_per_lot_directional(1.0005, 1_000_000, 6, false).unwrap(),
+            1
+        );
+        assert_eq!(
+            usd_to_atoms_per_lot_directional(1.0005, 1_000_000, 6, true).unwrap(),
+            2
+        );
+        // Exact integer value is unaffected by rounding direction.
+        assert_eq!(
+            usd_to_atoms_per_lot_directional(95_000.0, 1_000_000, 6, false).unwrap(),
+            95_000
+        );
+        assert_eq!(
+            usd_to_atoms_per_lot_directional(95_000.0, 1_000_000, 6, true).unwrap(),
+            95_000
+        );
+        assert!(usd_to_atoms_per_lot_directional(-1.0, 1_000, 6, false).is_err());
+        assert!(usd_to_atoms_per_lot_directional(1.0, 0, 6, true).is_err());
     }
 }

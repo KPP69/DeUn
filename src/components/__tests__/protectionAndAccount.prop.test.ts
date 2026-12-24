@@ -35,6 +35,8 @@ function mkOrder(overrides: Partial<OrderInfo> = {}): OrderInfo {
     error: null,
     triggerPx: 110,
     tpsl: null,
+    reduceOnly: false,
+    isPositionTpsl: false,
     origin: "manual",
     createdAt: 1,
     updatedAt: 1,

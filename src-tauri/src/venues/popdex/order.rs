@@ -350,11 +350,11 @@ fn resolve_market_slippage(trigger_slippage_bps: Option<i64>) -> f64 {
         .unwrap_or(DEFAULT_MARKET_SLIPPAGE)
 }
 
-fn resolve_cancel_target(
+fn resolve_cancel_target_with_known(
     orders: &crate::store::orders::OrderStore,
     account_id: &str,
     order_id: &str,
-) -> (u128, [u8; 32], bool) {
+) -> (u128, [u8; 32], bool, bool) {
     let trimmed = order_id.trim();
     let clean = sanitize_client_order_id(trimmed);
     let matched = orders
@@ -365,21 +365,52 @@ fn resolve_cancel_target(
     if let Some(o) = matched {
         let is_trigger = o.trigger_px.is_some() || o.order_type == "trigger";
         if let Ok(n) = o.order_id.trim().parse::<u128>() {
-            return (n, [0u8; 32], is_trigger);
+            return (n, [0u8; 32], is_trigger, true);
         }
         let cloid = if !clean.is_empty() {
             clean
         } else {
             sanitize_client_order_id(&o.client_order_id)
         };
-        return (0u128, encode_client_order_id(&cloid), is_trigger);
+        return (0u128, encode_client_order_id(&cloid), is_trigger, true);
     }
 
     if let Ok(n) = trimmed.parse::<u128>() {
-        (n, [0u8; 32], false)
+        (n, [0u8; 32], false, false)
     } else {
-        (0u128, encode_client_order_id(&clean), false)
+        (0u128, encode_client_order_id(&clean), false, false)
     }
+}
+
+#[cfg(test)]
+fn resolve_cancel_target(
+    orders: &crate::store::orders::OrderStore,
+    account_id: &str,
+    order_id: &str,
+) -> (u128, [u8; 32], bool) {
+    let (oid, cloid, is_trigger, _) = resolve_cancel_target_with_known(orders, account_id, order_id);
+    (oid, cloid, is_trigger)
+}
+
+fn is_popdex_unknown_order_err(err: &VenueError) -> bool {
+    match err {
+        VenueError::Rejected { msg, .. } => {
+            let lower = msg.to_ascii_lowercase();
+            msg.contains(UNKNOWN_OID)
+                || lower.contains("order not found")
+                || lower.contains("unknown_oid")
+                || lower.contains("code=13100")
+        }
+        _ => false,
+    }
+}
+
+fn should_retry_cancel_as_trigger(
+    found_in_store: bool,
+    attempted_is_trigger: bool,
+    err: &VenueError,
+) -> bool {
+    !found_in_store && !attempted_is_trigger && is_popdex_unknown_order_err(err)
 }
 
 #[async_trait]
@@ -625,8 +656,8 @@ impl ExchangeAdapter for PopdexAdapter {
         _symbol: &str,
     ) -> VenueResult<()> {
         self.check_cool()?;
-        let (oid_u128, cloid_bytes, is_trigger) =
-            resolve_cancel_target(&self.orders, &self.account_id, order_id);
+        let (oid_u128, cloid_bytes, is_trigger, found_in_store) =
+            resolve_cancel_target_with_known(&self.orders, &self.account_id, order_id);
 
         let calldata = if is_trigger {
             encode_cancel_trigger_order_calldata(self.wallet_bytes, oid_u128, cloid_bytes)
@@ -634,14 +665,36 @@ impl ExchangeAdapter for PopdexAdapter {
             encode_cancel_order_calldata(self.wallet_bytes, oid_u128, cloid_bytes)
         };
 
-        let tx_hash = self.sign_and_broadcast(ORDER_PRECOMPILE, &calldata).await?;
-        let confirmed = self.wait_receipt(&tx_hash).await?;
-        if !confirmed {
-            return Err(VenueError::UnknownOutcome(format!(
-                "PopDEX 链上回执超时（tx={tx_hash}）"
-            )));
+        let first_res = async {
+            let tx_hash = self.sign_and_broadcast(ORDER_PRECOMPILE, &calldata).await?;
+            let confirmed = self.wait_receipt(&tx_hash).await?;
+            if !confirmed {
+                return Err(VenueError::UnknownOutcome(format!(
+                    "PopDEX 链上回执超时（tx={tx_hash}）"
+                )));
+            }
+            Ok(())
         }
-        Ok(())
+        .await;
+
+        match first_res {
+            Ok(()) => Ok(()),
+            Err(ref err) if should_retry_cancel_as_trigger(found_in_store, is_trigger, err) => {
+                let trigger_calldata =
+                    encode_cancel_trigger_order_calldata(self.wallet_bytes, oid_u128, cloid_bytes);
+                let tx_hash = self
+                    .sign_and_broadcast(ORDER_PRECOMPILE, &trigger_calldata)
+                    .await?;
+                let confirmed = self.wait_receipt(&tx_hash).await?;
+                if !confirmed {
+                    return Err(VenueError::UnknownOutcome(format!(
+                        "PopDEX 链上回执超时（tx={tx_hash}）"
+                    )));
+                }
+                Ok(())
+            }
+            Err(err) => Err(err),
+        }
     }
 
     async fn query_order_by_cloid(&self, _account_id: &str, cloid: &str) -> VenueResult<OrderInfo> {
@@ -997,5 +1050,29 @@ mod tests {
             sanitize_and_validate_cloid(None, "deun-1").unwrap(),
             "deun-1"
         );
+    }
+
+    #[test]
+    fn popdex_unknown_order_cancel_retries_as_trigger_only_when_absent_from_store() {
+        let store = crate::store::orders::OrderStore::new();
+
+        // Unknown order absent from OrderStore defaults to non-trigger with found_in_store=false.
+        let (oid, cloid_bytes, is_trigger, found) =
+            resolve_cancel_target_with_known(&store, "acc-1", "987654");
+        assert_eq!(oid, 987654u128);
+        assert_eq!(cloid_bytes, [0u8; 32]);
+        assert!(!is_trigger);
+        assert!(!found);
+
+        let unknown_err = VenueError::rejected(UNKNOWN_OID);
+        let code_13100_err = VenueError::rejected("PopDEX 链上交易回滚（code=13100）");
+        let other_err = VenueError::rejected("PopDEX 保证金不足");
+
+        assert!(should_retry_cancel_as_trigger(found, is_trigger, &unknown_err));
+        assert!(should_retry_cancel_as_trigger(found, is_trigger, &code_13100_err));
+        assert!(!should_retry_cancel_as_trigger(found, is_trigger, &other_err));
+        // Must not retry if order was found in OrderStore or already attempted as trigger.
+        assert!(!should_retry_cancel_as_trigger(true, false, &unknown_err));
+        assert!(!should_retry_cancel_as_trigger(false, true, &unknown_err));
     }
 }

@@ -37,7 +37,8 @@ export default function DataTable({
   colWidths,
   onRowClick,
   onRowKeyDown,
-  stickyHeader = false,
+  stickyHeader = true,
+  disableVirtualization = false,
 }: {
   headers: React.ReactNode[];
   rows?: React.ReactNode[][];
@@ -48,12 +49,14 @@ export default function DataTable({
   onRowClick?: (index: number) => void;
   onRowKeyDown?: (index: number, e: React.KeyboardEvent<HTMLTableRowElement>) => void;
   stickyHeader?: boolean;
+  disableVirtualization?: boolean;
 }) {
   const isRowsPath = rows !== undefined;
   const childArray = isRowsPath ? null : React.Children.toArray(children);
   const count = isRowsPath ? rows.length : childArray!.length;
   const isEmpty = count === 0;
-  const [virtualized, setVirtualized] = useState(() => count > VIRTUAL_THRESHOLD);
+  const [virtualizedState, setVirtualized] = useState(() => count > VIRTUAL_THRESHOLD);
+  const virtualized = !disableVirtualization && virtualizedState;
   const useScrollContainer = virtualized || stickyHeader;
   const interactive = Boolean(onRowClick || onRowKeyDown);
 
@@ -229,7 +232,10 @@ export default function DataTable({
         useScrollContainer ? "max-h-[560px] overflow-y-auto [scrollbar-gutter:stable]" : ""
       }`}
     >
-      <table className={`w-full ${colWidths ? "table-fixed" : ""}`} style={{ minWidth }}>
+      <table
+        className={`w-full border-separate border-spacing-0 [&_tbody>tr>td]:border-t [&_tbody>tr>td]:border-ds-line ${colWidths ? "table-fixed" : ""}`}
+        style={{ minWidth }}
+      >
         {colWidths && (
           <colgroup>
             {colWidths.map((w, i) => (
@@ -238,11 +244,11 @@ export default function DataTable({
           </colgroup>
         )}
         <thead>
-          <tr className="border-b border-ds-line bg-ds-panel-2/60">
+          <tr>
             {headers.map((h, i) => (
               <th
                 key={i}
-                className={`text-left font-medium text-ds-text-3 whitespace-nowrap px-2.5 py-2 text-xs bg-ds-panel-2 ${
+                className={`text-left font-medium text-ds-text-3 whitespace-nowrap px-2.5 py-2 text-xs bg-ds-panel-2 border-b border-ds-line ${
                   useScrollContainer ? "sticky top-0 z-10" : ""
                 }`}
               >

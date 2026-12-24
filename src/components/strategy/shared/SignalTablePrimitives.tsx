@@ -101,8 +101,8 @@ export function SignalTableShell({
   onScroll,
   columns,
   theadClassName = "",
-  headerRowClassName = "border-b border-ds-line bg-ds-bg-2/55 text-[11px] font-medium text-ds-text-3",
-  tableClassName = "w-full text-left border-collapse text-xs",
+  headerRowClassName = "bg-ds-panel-2 text-[11px] font-medium text-ds-text-3",
+  tableClassName = "w-full text-left border-separate border-spacing-0 text-xs [&_tbody>tr>td]:border-b [&_tbody>tr>td]:border-ds-line/60",
   wrapperClassName = "flex-1 min-h-0 flex flex-col rounded-ds-md border border-ds-line bg-ds-panel overflow-hidden",
   scrollClassName = "flex-1 min-h-0 overflow-auto",
   useColGroup = false,
@@ -140,7 +140,13 @@ export function SignalTableShell({
           <thead className={theadClassName}>
             <tr className={headerRowClassName}>
               {columns.map((c) => (
-                <th key={c.label} title={c.title} className={c.className}>{c.label}</th>
+                <th
+                  key={c.label}
+                  title={c.title}
+                  className={`sticky top-0 z-10 bg-ds-panel-2 border-b border-ds-line ${c.className ?? ""}`}
+                >
+                  {c.label}
+                </th>
               ))}
             </tr>
           </thead>

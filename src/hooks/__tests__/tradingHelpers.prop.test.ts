@@ -48,6 +48,8 @@ function makeOrder(
     error: null,
     triggerPx: null,
     tpsl: null,
+    reduceOnly: false,
+    isPositionTpsl: false,
     origin: "manual",
     createdAt: 1_000,
     ...overrides,
@@ -390,6 +392,7 @@ describe("useTradingData pure helper property tests", () => {
       error: null,
       source: "ws",
       degraded: false,
+      walletKey: null,
       ts: 1000,
     });
     const live = {

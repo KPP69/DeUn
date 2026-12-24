@@ -181,6 +181,124 @@ fn flush_dirty_orders(
     }
 }
 
+const LOG_FLUSH_INTERVAL_MS: u64 = 50;
+const LOG_MAX_EMIT_PER_TICK: usize = 20;
+const LOG_QUEUE_CAPACITY: usize = 200;
+
+struct LogPacer {
+    queue: std::collections::VecDeque<crate::bus::LogEntry>,
+    capacity: usize,
+    dropped_debug: usize,
+    dropped_info: usize,
+}
+
+impl Default for LogPacer {
+    fn default() -> Self {
+        Self::new(LOG_QUEUE_CAPACITY)
+    }
+}
+
+impl LogPacer {
+    fn new(capacity: usize) -> Self {
+        Self {
+            queue: std::collections::VecDeque::new(),
+            capacity: capacity.max(1),
+            dropped_debug: 0,
+            dropped_info: 0,
+        }
+    }
+
+    fn is_priority_level(level: &str) -> bool {
+        level.eq_ignore_ascii_case("error") || level.eq_ignore_ascii_case("warn")
+    }
+
+    fn is_debug_level(level: &str) -> bool {
+        level.eq_ignore_ascii_case("debug")
+    }
+
+    /// Push a log entry. Priority levels (`error` / `warn`) bypass the buffer and
+    /// are returned immediately so they are never delayed or dropped.
+    /// Lower-priority entries (`info` / `debug`) are bounded in a FIFO queue;
+    /// when full, the oldest `debug` entry is evicted first, then the oldest entry.
+    fn push(&mut self, entry: crate::bus::LogEntry) -> Option<crate::bus::LogEntry> {
+        if Self::is_priority_level(&entry.level) {
+            return Some(entry);
+        }
+        if self.queue.len() >= self.capacity {
+            if let Some(pos) = self.queue.iter().position(|e| Self::is_debug_level(&e.level)) {
+                self.queue.remove(pos);
+                self.dropped_debug += 1;
+            } else if let Some(evicted) = self.queue.pop_front() {
+                if Self::is_debug_level(&evicted.level) {
+                    self.dropped_debug += 1;
+                } else {
+                    self.dropped_info += 1;
+                }
+            }
+        }
+        self.queue.push_back(entry);
+        None
+    }
+
+    fn has_pending(&self) -> bool {
+        !self.queue.is_empty() || self.dropped_debug > 0 || self.dropped_info > 0
+    }
+
+    fn take_drop_summary(&mut self) -> Option<crate::bus::LogEntry> {
+        if self.dropped_debug == 0 && self.dropped_info == 0 {
+            return None;
+        }
+        let msg = match (self.dropped_debug, self.dropped_info) {
+            (d, 0) => format!("日志节流：已丢弃 {d} 条 debug 日志"),
+            (0, i) => format!("日志节流：已丢弃 {i} 条 info 日志"),
+            (d, i) => format!("日志节流：已丢弃 {d} 条 debug / {i} 条 info 日志"),
+        };
+        self.dropped_debug = 0;
+        self.dropped_info = 0;
+        Some(crate::bus::LogEntry {
+            level: "info".to_string(),
+            source: "系统".to_string(),
+            message: msg,
+            ts: crate::core::util::now_ms(),
+        })
+    }
+
+    fn drain_tick(&mut self, max_items: usize) -> Vec<crate::bus::LogEntry> {
+        let mut out = Vec::new();
+        if max_items == 0 {
+            return out;
+        }
+        if let Some(summary) = self.take_drop_summary() {
+            out.push(summary);
+        }
+        let remaining = max_items.saturating_sub(out.len());
+        for _ in 0..remaining {
+            let Some(entry) = self.queue.pop_front() else {
+                break;
+            };
+            out.push(entry);
+        }
+        out
+    }
+
+    fn flush_all(&mut self) -> Vec<crate::bus::LogEntry> {
+        let mut out = Vec::new();
+        if let Some(summary) = self.take_drop_summary() {
+            out.push(summary);
+        }
+        out.extend(self.queue.drain(..));
+        out
+    }
+}
+
+fn emit_log_batch(handle: &AppHandle, batch: Vec<crate::bus::LogEntry>) {
+    for line in batch {
+        if let Err(e) = handle.emit("app://log", line) {
+            tracing::debug!("[bus] emit app://log failed: {e}");
+        }
+    }
+}
+
 pub fn spawn_bus_forwarder(
     handle: AppHandle,
     state: Arc<AppState>,
@@ -199,11 +317,12 @@ pub fn spawn_bus_forwarder(
                 format_proxy_for_log(crate::net::proxy::resolve_proxy())
             ),
         );
-        // B8 + P4 + W1-A: Coalesce high-frequency orderbook frames into a single
+        // B8 + P4 + W1-A + W3-A: Coalesce high-frequency orderbook frames into a single
         // batched `market://books` emit every 200ms (5 Hz) to the WebView with
-        // 1-level BBO only, and coalesce burst `order://update` events every
-        // 30ms monotonically by `(account_id, client_order_id)` while keeping
-        // AccountLive / Log / CatalogUpdated immediate.
+        // 1-level BBO only, coalesce burst `order://update` events every
+        // 30ms monotonically by `(account_id, client_order_id)`, and pace
+        // burst `info`/`debug` `app://log` events every 50ms while keeping
+        // `error`/`warn`, AccountLive, and CatalogUpdated immediate.
         let mut dirty_books: std::collections::HashMap<
             (Arc<str>, Arc<str>),
             Arc<crate::core::types::OrderBook>,
@@ -212,10 +331,14 @@ pub fn spawn_bus_forwarder(
             (String, String),
             crate::core::types::OrderInfo,
         > = std::collections::HashMap::new();
+        let mut log_pacer = LogPacer::default();
         let mut flush_tick = tokio::time::interval(std::time::Duration::from_millis(200));
         flush_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut order_flush_tick = tokio::time::interval(std::time::Duration::from_millis(30));
         order_flush_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut log_flush_tick =
+            tokio::time::interval(std::time::Duration::from_millis(LOG_FLUSH_INTERVAL_MS));
+        log_flush_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             tokio::select! {
                 _ = flush_tick.tick(), if !dirty_books.is_empty() => {
@@ -240,6 +363,9 @@ pub fn spawn_bus_forwarder(
                 _ = order_flush_tick.tick(), if !dirty_orders.is_empty() => {
                     flush_dirty_orders(&handle, &mut dirty_orders);
                 }
+                _ = log_flush_tick.tick(), if log_pacer.has_pending() => {
+                    emit_log_batch(&handle, log_pacer.drain_tick(LOG_MAX_EMIT_PER_TICK));
+                }
                 book = book_rx.recv() => {
                     match book {
                         Ok(b) => {
@@ -258,6 +384,7 @@ pub fn spawn_bus_forwarder(
                         }
                         Err(tokio::sync::broadcast::error::RecvError::Closed) => {
                             flush_dirty_orders(&handle, &mut dirty_orders);
+                            emit_log_batch(&handle, log_pacer.flush_all());
                             break;
                         }
                     }
@@ -277,8 +404,10 @@ pub fn spawn_bus_forwarder(
                             enqueue_or_emit_order(&handle, &mut dirty_orders, o);
                         }
                         crate::bus::AppEvent::Log(line) => {
-                            if let Err(e) = handle.emit("app://log", line) {
-                                tracing::debug!("[bus] emit app://log failed: {e}");
+                            if let Some(urgent) = log_pacer.push(line) {
+                                if let Err(e) = handle.emit("app://log", urgent) {
+                                    tracing::debug!("[bus] emit app://log failed: {e}");
+                                }
                             }
                         }
                         crate::bus::AppEvent::CatalogUpdated => {
@@ -311,6 +440,7 @@ pub fn spawn_bus_forwarder(
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => {
                         flush_dirty_orders(&handle, &mut dirty_orders);
+                        emit_log_batch(&handle, log_pacer.flush_all());
                         break;
                     }
                 }
@@ -684,6 +814,77 @@ mod tests {
         let mut empty_both = make_test_order("", OrderStatus::Open, 10, 10);
         empty_both.order_id = String::new();
         assert!(should_bypass_order_coalesce(&empty_both));
+    }
+
+    fn make_test_log(level: &str, message: &str, ts: i64) -> crate::bus::LogEntry {
+        crate::bus::LogEntry {
+            level: level.to_string(),
+            source: "系统".to_string(),
+            message: message.to_string(),
+            ts,
+        }
+    }
+
+    #[test]
+    fn log_pacer_never_drops_error_or_warn_even_when_queue_is_full() {
+        let mut pacer = LogPacer::new(2);
+        assert!(pacer.push(make_test_log("info", "i1", 1)).is_none());
+        assert!(pacer.push(make_test_log("debug", "d1", 2)).is_none());
+
+        let warn = pacer.push(make_test_log("warn", "w1", 3));
+        assert!(warn.is_some());
+        assert_eq!(warn.as_ref().map(|e| e.message.as_str()), Some("w1"));
+
+        let err = pacer.push(make_test_log("error", "e1", 4));
+        assert!(err.is_some());
+        assert_eq!(err.as_ref().map(|e| e.message.as_str()), Some("e1"));
+
+        assert_eq!(pacer.queue.len(), 2);
+        assert_eq!(pacer.dropped_debug, 0);
+        assert_eq!(pacer.dropped_info, 0);
+    }
+
+    #[test]
+    fn log_pacer_evicts_oldest_debug_before_info_and_emits_drop_summary() {
+        let mut pacer = LogPacer::new(3);
+        assert!(pacer.push(make_test_log("info", "info-1", 1)).is_none());
+        assert!(pacer.push(make_test_log("debug", "dbg-1", 2)).is_none());
+        assert!(pacer.push(make_test_log("info", "info-2", 3)).is_none());
+
+        // Queue is full: inserting info-3 must evict dbg-1 first (not info-1).
+        assert!(pacer.push(make_test_log("info", "info-3", 4)).is_none());
+        assert_eq!(pacer.dropped_debug, 1);
+        assert_eq!(pacer.dropped_info, 0);
+
+        // No debug entries left: inserting info-4 must evict oldest info (info-1).
+        assert!(pacer.push(make_test_log("info", "info-4", 5)).is_none());
+        assert_eq!(pacer.dropped_debug, 1);
+        assert_eq!(pacer.dropped_info, 1);
+
+        let tick = pacer.drain_tick(10);
+        assert_eq!(tick.len(), 4);
+        assert!(tick[0].message.contains("1 条 debug"));
+        assert!(tick[0].message.contains("1 条 info"));
+        assert_eq!(
+            tick.iter().skip(1).map(|e| e.message.as_str()).collect::<Vec<_>>(),
+            vec!["info-2", "info-3", "info-4"]
+        );
+        assert!(!pacer.has_pending());
+    }
+
+    #[test]
+    fn log_pacer_flush_all_drains_buffered_logs_on_close() {
+        let mut pacer = LogPacer::new(2);
+        assert!(pacer.push(make_test_log("debug", "d1", 1)).is_none());
+        assert!(pacer.push(make_test_log("info", "i1", 2)).is_none());
+        assert!(pacer.push(make_test_log("info", "i2", 3)).is_none());
+
+        let flushed = pacer.flush_all();
+        assert_eq!(flushed.len(), 3);
+        assert!(flushed[0].message.contains("1 条 debug"));
+        assert_eq!(flushed[1].message, "i1");
+        assert_eq!(flushed[2].message, "i2");
+        assert!(!pacer.has_pending());
     }
 }
 

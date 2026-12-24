@@ -330,12 +330,17 @@ function ManualProtectionTable({
   onCancel: (o: OrderInfo) => void;
 }) {
   return (
-    <div className="overflow-x-auto">
-      <table className="w-full border-collapse text-left">
+    <div className="max-h-[360px] overflow-auto">
+      <table className="w-full border-separate border-spacing-0 text-left">
         <thead>
-          <tr className="border-b border-ds-line text-xs text-ds-text-3">
+          <tr className="bg-ds-panel-2 text-xs text-ds-text-3">
             {["订单号", "类型", "触发价", "数量", "状态", "操作"].map((h, i) => (
-              <th key={h} className={`py-1.5 font-medium ${i === 4 ? "px-3" : i < 4 ? "pr-3" : "text-left"}`}>{h}</th>
+              <th
+                key={h}
+                className={`sticky top-0 z-10 bg-ds-panel-2 border-b border-ds-line py-1.5 font-medium ${i === 4 ? "px-3" : i < 4 ? "pr-3" : "text-left"}`}
+              >
+                {h}
+              </th>
             ))}
           </tr>
         </thead>
@@ -345,7 +350,7 @@ function ManualProtectionTable({
             const isCanceling = cancelingIds.has(orderMapKey(o.accountId, oid));
             const isTp = tpslLabel(o, position) === "tp";
             return (
-              <tr key={oid} className="border-b border-ds-line/60 last:border-b-0 text-[13px] text-ds-text-1">
+              <tr key={oid} className="[&>td]:border-b [&>td]:border-ds-line/60 last:[&>td]:border-b-0 text-[13px] text-ds-text-1">
                 <td className="py-1.5 pr-3 font-mono num whitespace-nowrap">{oid}</td>
                 <td className="py-1.5 pr-3 whitespace-nowrap">
                   <Badge variant="tag" tone={isTp ? "up" : "down"}>{isTp ? "止盈" : "止损"}</Badge>

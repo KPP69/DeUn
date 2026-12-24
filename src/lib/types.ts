@@ -106,7 +106,7 @@ export type AccountLive = {
   /** true while the account WS is down or silent: REST fallback (Phase 3.3) */
   degraded: boolean;
   /** Shared wallet identifier for cross-venue equity deduplication (e.g. HL + Entropy). */
-  walletKey?: string | null;
+  walletKey: string | null;
   ts: number;
 };
 
@@ -179,9 +179,9 @@ export type OrderInfo = {
   /** Trigger purpose: "tp" | "sl", null for non-trigger orders. */
   tpsl: string | null;
   /** Whether the order can only reduce an existing position. */
-  reduceOnly?: boolean;
+  reduceOnly: boolean;
   /** Whether the order is a position-scoped TP/SL trigger. */
-  isPositionTpsl?: boolean;
+  isPositionTpsl: boolean;
   /** Where the order came from: "manual", or "strategy:<id>". */
   origin: string;
   createdAt: number;
@@ -312,7 +312,7 @@ export type StrategyInstance = {
 
 /** One instance plus its live view state (backed by `ts-rs` `generated/StrategyView`). */
 export type StrategyView = Omit<GeneratedStrategyView, "mode"> & {
-  mode?: "manual" | "auto";
+  mode: "manual" | "auto";
 };
 
 export type SaveStrategyInput = {

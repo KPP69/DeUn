@@ -720,4 +720,49 @@ describe("Frontend repo-wide static & design gates", () => {
       `hand-duplicated export type definitions for ts-rs DTOs in src/lib/types.ts: ${handDuplicates.join(", ")}`,
     ).toEqual([]);
   });
+
+  it("static_global_sticky_table_headers_gate: DataTable, SignalTableShell + callers, and ManualProtectionTable use opaque sticky headers with border-separate", () => {
+    const srcRoot: string = fileURLToPath(new URL("../", import.meta.url));
+    const read = (rel: string): string => readFileSync(join(srcRoot, rel), "utf8");
+
+    const dataTable = read("components/ui/DataTable.tsx");
+    expect(dataTable).toContain("stickyHeader = true");
+    expect(dataTable).toContain("disableVirtualization = false");
+    expect(dataTable).toContain("border-separate border-spacing-0");
+    expect(dataTable).toContain("sticky top-0 z-10");
+    expect(dataTable).toContain("bg-ds-panel-2");
+    expect(dataTable).not.toContain("bg-ds-panel-2/60");
+
+    const dataPage = read("pages/DataPage.tsx");
+    expect(dataPage).toContain("disableVirtualization={expandedKey !== null}");
+
+    const signalPrimitives = read("components/strategy/shared/SignalTablePrimitives.tsx");
+    expect(signalPrimitives).toContain("border-separate border-spacing-0");
+    expect(signalPrimitives).toContain("sticky top-0 z-10");
+    expect(signalPrimitives).toContain("bg-ds-panel-2");
+    expect(signalPrimitives).not.toContain("bg-ds-bg-2/55");
+
+    for (const rel of [
+      "components/strategy/AnalyzePanel.tsx",
+      "components/strategy/PairSignalPanel.tsx",
+      "components/strategy/rotation/RotationSignalView.tsx",
+    ]) {
+      const src = read(rel);
+      expect(src, `${rel} must not use border-collapse`).not.toContain("border-collapse");
+      expect(src, `${rel} must not use semi-transparent bg-ds-bg-2/55 header bg`).not.toContain("bg-ds-bg-2/55");
+      expect(src, `${rel} must use border-separate border-spacing-0`).toContain("border-separate border-spacing-0");
+    }
+
+    const positionsSrc = read("components/trading/PositionsSection.tsx");
+    const mptStart = positionsSrc.indexOf("function ManualProtectionTable");
+    const mptEnd = positionsSrc.indexOf("function RotationGroupCard", mptStart);
+    expect(mptStart).toBeGreaterThan(-1);
+    expect(mptEnd).toBeGreaterThan(mptStart);
+    const mptBody = positionsSrc.slice(mptStart, mptEnd);
+    expect(mptBody).toContain("max-h-[360px] overflow-auto");
+    expect(mptBody).toContain("border-separate border-spacing-0");
+    expect(mptBody).toContain("sticky top-0 z-10");
+    expect(mptBody).toContain("bg-ds-panel-2");
+    expect(mptBody).not.toContain("border-collapse");
+  });
 });

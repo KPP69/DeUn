@@ -296,7 +296,7 @@ pub(crate) async fn get_json_with_cooldown(
     if !status.is_success() {
         cool_down.note_http_status(status, include_5xx);
         let code = status.as_u16();
-        let snippet = crate::net::redact_url_query(body_snippet(&text, 200));
+        let snippet = sanitize_http_error_body(&text, 200);
         let msg = format!("{venue_name} HTTP {code}: {snippet}");
         if code == 418 || code == 429 {
             return Err(VenueError::rate_limited(Some(code as i64), msg));
@@ -304,7 +304,7 @@ pub(crate) async fn get_json_with_cooldown(
         return Err(VenueError::transport(msg));
     }
     serde_json::from_str::<serde_json::Value>(&text).map_err(|e| {
-        let snippet = crate::net::redact_url_query(body_snippet(&text, 200));
+        let snippet = sanitize_http_error_body(&text, 200);
         VenueError::transport(format!("{venue_name} JSON decode failed: {e} ({snippet})"))
     })
 }
@@ -324,7 +324,7 @@ pub(crate) async fn post_json_with_cooldown(
     if !status.is_success() {
         cool_down.note_http_status(status, include_5xx);
         let code = status.as_u16();
-        let snippet = crate::net::redact_url_query(body_snippet(&text, 200));
+        let snippet = sanitize_http_error_body(&text, 200);
         let msg = format!("{venue_name} HTTP {code}: {snippet}");
         if code == 418 || code == 429 {
             return Err(VenueError::rate_limited(Some(code as i64), msg));
@@ -332,7 +332,7 @@ pub(crate) async fn post_json_with_cooldown(
         return Err(VenueError::transport(msg));
     }
     serde_json::from_str::<serde_json::Value>(&text).map_err(|e| {
-        let snippet = crate::net::redact_url_query(body_snippet(&text, 200));
+        let snippet = sanitize_http_error_body(&text, 200);
         VenueError::transport(format!("{venue_name} JSON decode failed: {e} ({snippet})"))
     })
 }
@@ -1886,7 +1886,15 @@ pub(crate) async fn run_private_ws_loop<H: PrivateWsHandler>(h: &H) {
         backoff.maybe_reset(elapsed);
         if elapsed >= WsDropTracker::WINDOW {
             consecutive_fast = 0;
-            let _ = drop_tracker.on_recover();
+            if let Some(suppressed) = drop_tracker.on_recover() {
+                h.ws_log(
+                    "info",
+                    format!(
+                        "[私有 WS] {} [断线] 已重连恢复（近 30s 内共断线 {suppressed} 次）",
+                        h.ws_account_tag()
+                    ),
+                );
+            }
         }
         let (reason, fast_reconnect) = match outcome {
             Ok(()) => ("连接结束".to_string(), false),

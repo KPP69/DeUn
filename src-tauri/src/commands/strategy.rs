@@ -815,6 +815,17 @@ fn origin_matches(order_origin: &str, filter: Option<&str>) -> bool {
     }
 }
 
+pub(crate) fn count_open_orders_for_origin(
+    deps: &crate::execution::ExecDeps,
+    exact_origin: Option<&str>,
+) -> usize {
+    deps.orders
+        .list_open()
+        .into_iter()
+        .filter(|o| o.tpsl.is_none() && origin_matches(&o.origin, exact_origin))
+        .count()
+}
+
 pub(crate) async fn cancel_open_orders_for_origin(
     deps: &crate::execution::ExecDeps,
     exact_origin: Option<&str>,

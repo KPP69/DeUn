@@ -1274,7 +1274,6 @@ pub async fn tick_rotation_strategy(
                     } else {
                         60.0
                     };
-                    let pre_open_cloids = deps.exec.orders.present_cloids();
                     let outcome = execute_two_leg_with_cancel(
                         &deps.exec,
                         &TwoLegExecCtx {
@@ -1289,13 +1288,6 @@ pub async fn tick_rotation_strategy(
                         },
                     )
                     .await;
-                    let mut opened_entry_cloids: Vec<String> = Vec::new();
-                    collect_new_cloids_for_origin(
-                        &deps.exec.orders,
-                        &pre_open_cloids,
-                        &origin,
-                        &mut opened_entry_cloids,
-                    );
                     let mut opened_entry_fee_usd: Option<f64> = None;
                     let ev = match outcome {
                         TwoLegOutcome::Hedged {
@@ -1390,7 +1382,6 @@ pub async fn tick_rotation_strategy(
                     state = s_after;
                     if state.phase == RotationPhase::Holding {
                         state.entry_fee_usd = opened_entry_fee_usd;
-                        state.entry_cloids = opened_entry_cloids;
                     }
                     persist_and_cache(deps, cache, inst, &state, now_ms()).await;
                     for ac in after_cmds {
@@ -1625,11 +1616,6 @@ pub async fn tick_rotation_strategy(
 
             // Accrue funding ONLY after confirming the position is still open (authoritative when flat).
             if !legs.both_flat(step_a, step_b) {
-                let notional_usd = position_notional_usd(legs.qty_a, legs.qty_b, legs.mark_px);
-                accrue_hourly_funding(&mut state, ts, notional_usd, legs.mark_px, cur_row);
-                // Reconcile accrued funding against exchange funding ledger after each crossed
-                // settlement boundary (1h/4h/8h real interval; waiting 30s post-boundary for
-                // settlement posting, retrying every 60s until confirmed).
                 let reconcile_interval_ms = funding_interval_ms(Some(
                     resolve_pair_funding_interval_hours(
                         &deps.exec.catalog,
@@ -1639,6 +1625,18 @@ pub async fn tick_rotation_strategy(
                         &sym_b,
                     ),
                 ));
+                let notional_usd = position_notional_usd(legs.qty_a, legs.qty_b, legs.mark_px);
+                accrue_hourly_funding_with_interval(
+                    &mut state,
+                    ts,
+                    notional_usd,
+                    legs.mark_px,
+                    cur_row,
+                    reconcile_interval_ms,
+                );
+                // Reconcile accrued funding against exchange funding ledger after each crossed
+                // settlement boundary (1h/4h/8h real interval; waiting 30s post-boundary for
+                // settlement posting, retrying every 60s until confirmed).
                 let reconcile_bucket = cache.with_slot(&inst.id, |slot| {
                     should_attempt_funding_reconcile_for_interval(
                         state.opened_at_ms,
@@ -1981,7 +1979,21 @@ pub async fn tick_rotation_strategy(
                     let cur_row = cur_row_owned.as_ref();
                     let notional_usd = position_notional_usd(legs.qty_a, legs.qty_b, legs.mark_px);
                     if !legs.both_flat(step_a, step_b) {
-                        accrue_hourly_funding(&mut state, ts, notional_usd, legs.mark_px, cur_row);
+                        let interval_ms = resolve_state_funding_interval_ms(
+                            &deps.exec.catalog,
+                            inst,
+                            &state,
+                            Some(&sym_a),
+                            Some(&sym_b),
+                        );
+                        accrue_hourly_funding_with_interval(
+                            &mut state,
+                            ts,
+                            notional_usd,
+                            legs.mark_px,
+                            cur_row,
+                            interval_ms,
+                        );
                         cache.with_slot_mut(&inst.id, |slot| {
                             slot.last_non_flat_pnl =
                                 Some((legs.unrealized_pnl_usd, legs.est_round_trip_cost_usd));
@@ -2459,6 +2471,39 @@ pub(crate) fn opposite_direction_net_apr_pct(r: &RotationSignalRow) -> f64 {
     crate::strategy::funding::annualized_net_apr_pct(opp_expected_net_bps, horizon_h)
 }
 
+#[inline]
+fn funding_bucket_for_interval(ts_ms: i64, interval_ms: i64) -> i64 {
+    let iv = if interval_ms > 0 {
+        interval_ms
+    } else {
+        DEFAULT_FUNDING_INTERVAL_MS
+    };
+    ts_ms.div_euclid(iv)
+}
+
+fn resolve_state_funding_interval_ms(
+    catalog: &crate::market::catalog::MarketCatalog,
+    inst: &StrategyInstance,
+    state: &RotationState,
+    sym_a: Option<&str>,
+    sym_b: Option<&str>,
+) -> i64 {
+    match (
+        sym_a.or(state.leg_a_symbol.as_deref()),
+        sym_b.or(state.leg_b_symbol.as_deref()),
+    ) {
+        (Some(a), Some(b)) => funding_interval_ms(Some(resolve_pair_funding_interval_hours(
+            catalog,
+            &inst.leg_a.exchange_id,
+            a,
+            &inst.leg_b.exchange_id,
+            b,
+        ))),
+        _ => DEFAULT_FUNDING_INTERVAL_MS,
+    }
+}
+
+#[cfg(test)]
 fn accrue_hourly_funding(
     state: &mut RotationState,
     ts: i64,
@@ -2466,7 +2511,25 @@ fn accrue_hourly_funding(
     mark_px: f64,
     cur_row: Option<&RotationSignalRow>,
 ) {
-    let cur_bucket = ts / 3_600_000;
+    accrue_hourly_funding_with_interval(
+        state,
+        ts,
+        notional_usd,
+        mark_px,
+        cur_row,
+        DEFAULT_FUNDING_INTERVAL_MS,
+    );
+}
+
+fn accrue_hourly_funding_with_interval(
+    state: &mut RotationState,
+    ts: i64,
+    notional_usd: f64,
+    mark_px: f64,
+    cur_row: Option<&RotationSignalRow>,
+    interval_ms: i64,
+) {
+    let cur_bucket = funding_bucket_for_interval(ts, interval_ms);
     let Some(last_ts) = state.last_funding_ts_ms else {
         state.last_funding_bucket = Some(cur_bucket);
         state.last_funding_ts_ms = Some(ts);
@@ -2582,12 +2645,31 @@ fn record_closed_tranche_with_funding(
     }
 }
 
+#[cfg(test)]
 fn accrue_final_funding_on_close(
     state: &mut RotationState,
     now_ms: i64,
     notional_usd: f64,
     mark_px: f64,
     cur_row: Option<&RotationSignalRow>,
+) {
+    accrue_final_funding_on_close_with_interval(
+        state,
+        now_ms,
+        notional_usd,
+        mark_px,
+        cur_row,
+        DEFAULT_FUNDING_INTERVAL_MS,
+    );
+}
+
+fn accrue_final_funding_on_close_with_interval(
+    state: &mut RotationState,
+    now_ms: i64,
+    notional_usd: f64,
+    mark_px: f64,
+    cur_row: Option<&RotationSignalRow>,
+    interval_ms: i64,
 ) {
     let Some(last_ts) = state.last_funding_ts_ms else {
         return;
@@ -2608,7 +2690,7 @@ fn accrue_final_funding_on_close(
                 state.accrued_funding_usd += delta;
             }
             state.last_funding_ts_ms = Some(now_ms);
-            state.last_funding_bucket = Some(now_ms / 3_600_000);
+            state.last_funding_bucket = Some(funding_bucket_for_interval(now_ms, interval_ms));
         }
     }
 }
@@ -2801,7 +2883,21 @@ fn accrue_final_funding_on_close_live(
         base_sym,
     );
     let cur_row = cur_row_owned.as_ref();
-    accrue_final_funding_on_close(state, now, notional_usd, mark_px, cur_row);
+    let interval_ms = resolve_state_funding_interval_ms(
+        &deps.exec.catalog,
+        inst,
+        state,
+        cur_row.map(|r| r.leg_a_symbol.as_str()),
+        cur_row.map(|r| r.leg_b_symbol.as_str()),
+    );
+    accrue_final_funding_on_close_with_interval(
+        state,
+        now,
+        notional_usd,
+        mark_px,
+        cur_row,
+        interval_ms,
+    );
 }
 
 use crate::strategy::common::is_live_snapshot_healthy;
@@ -3509,12 +3605,20 @@ async fn run_close(
                         base_sym,
                     );
                     let cur_row = cur_row_owned.as_ref();
-                    accrue_final_funding_on_close(
+                    let interval_ms = resolve_state_funding_interval_ms(
+                        &deps.exec.catalog,
+                        inst,
+                        state,
+                        cur_row.map(|r| r.leg_a_symbol.as_str()),
+                        cur_row.map(|r| r.leg_b_symbol.as_str()),
+                    );
+                    accrue_final_funding_on_close_with_interval(
                         state,
                         now,
                         close_notional,
                         legs.mark_px,
                         cur_row,
+                        interval_ms,
                     );
                     let total_notional = state.closed_tranche_notional_usd + close_notional;
                     let est_total_fee = state.closed_tranche_fee_usd + est_fee;
@@ -5821,7 +5925,6 @@ mod tests {
             last_settled_ms_b: None,
             mild_neg_since_ms: None,
             entry_fee_usd: None,
-            entry_cloids: Vec::new(),
             close_cloids: Vec::new(),
             last_funding_bucket: None,
             last_funding_ts_ms: None,
@@ -6251,6 +6354,82 @@ mod tests {
         accrue_hourly_funding(&mut st, hour1 + 10_000, 10_000.0, 100.0, Some(&row));
         let expected = 10_000.0 * (360.0 / 10_000.0) * (20_000.0 / 3_600_000.0);
         assert!((st.accrued_funding_usd - expected).abs() < 1e-9);
+    }
+
+    #[test]
+    fn accrue_funding_with_interval_uses_real_4h_and_8h_buckets() {
+        let row = sample_signal_row("BTC", "longAShortB", true, 2.0, 12.0);
+        let h4_ms = 4 * 3_600_000_i64;
+        let h8_ms = 8 * 3_600_000_i64;
+
+        // 4h venue: starting at UTC 08:00 (bucket 2), advancing +1h/+2h/+3h must stay in bucket 2.
+        let mut st_4h = RotationState {
+            phase: RotationPhase::Holding,
+            direction: Some(DirectionChoice::LongAShortB),
+            ..Default::default()
+        };
+        let t0_4h = 2 * h4_ms;
+        accrue_hourly_funding_with_interval(&mut st_4h, t0_4h, 10_000.0, 100.0, Some(&row), h4_ms);
+        assert_eq!(st_4h.last_funding_bucket, Some(2));
+        accrue_hourly_funding_with_interval(
+            &mut st_4h,
+            t0_4h + 3_600_000,
+            10_000.0,
+            100.0,
+            Some(&row),
+            h4_ms,
+        );
+        assert_eq!(st_4h.last_funding_bucket, Some(2));
+        accrue_hourly_funding_with_interval(
+            &mut st_4h,
+            t0_4h + 3 * 3_600_000,
+            10_000.0,
+            100.0,
+            Some(&row),
+            h4_ms,
+        );
+        assert_eq!(st_4h.last_funding_bucket, Some(2));
+        // Crossing UTC 12:00 advances to bucket 3 and keeps exact hourly accrual math.
+        accrue_hourly_funding_with_interval(
+            &mut st_4h,
+            t0_4h + h4_ms,
+            10_000.0,
+            100.0,
+            Some(&row),
+            h4_ms,
+        );
+        assert_eq!(st_4h.last_funding_bucket, Some(3));
+        assert!((st_4h.accrued_funding_usd - 8.0).abs() < 1e-9);
+
+        // 8h venue: close +2h after start stays in bucket 1; close +8h crosses to bucket 2.
+        let mut st_8h = RotationState {
+            phase: RotationPhase::Closing,
+            direction: Some(DirectionChoice::LongAShortB),
+            ..Default::default()
+        };
+        let t0_8h = h8_ms;
+        st_8h.last_funding_bucket = Some(funding_bucket_for_interval(t0_8h, h8_ms));
+        st_8h.last_funding_ts_ms = Some(t0_8h);
+        accrue_final_funding_on_close_with_interval(
+            &mut st_8h,
+            t0_8h + 2 * 3_600_000,
+            10_000.0,
+            100.0,
+            Some(&row),
+            h8_ms,
+        );
+        assert_eq!(st_8h.last_funding_bucket, Some(1));
+        assert!((st_8h.accrued_funding_usd - 4.0).abs() < 1e-9);
+        accrue_final_funding_on_close_with_interval(
+            &mut st_8h,
+            t0_8h + h8_ms,
+            10_000.0,
+            100.0,
+            Some(&row),
+            h8_ms,
+        );
+        assert_eq!(st_8h.last_funding_bucket, Some(2));
+        assert!((st_8h.accrued_funding_usd - 16.0).abs() < 1e-9);
     }
 
     #[test]
@@ -7633,7 +7812,6 @@ mod tests {
             Err(e) => panic!("legacy RotationState JSON failed to deserialize: {e}"),
         };
         assert_eq!(parsed.phase, RotationPhase::Holding);
-        assert!(parsed.entry_cloids.is_empty());
         assert!(parsed.close_cloids.is_empty());
     }
 

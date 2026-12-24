@@ -21,6 +21,8 @@ function mkOrder(overrides: Partial<OrderInfo> = {}): OrderInfo {
     averageFillPrice: null,
     triggerPx: null,
     tpsl: null,
+    reduceOnly: false,
+    isPositionTpsl: false,
     error: null,
     origin: "strategy:s1",
     createdAt: 1000,
@@ -254,6 +256,7 @@ describe("useLiveStore order update queue & H16/H17/P11 reducer", () => {
         source: "rest",
         degraded: false,
         error: null,
+        walletKey: null,
         ts: Date.now(),
       },
     ]);

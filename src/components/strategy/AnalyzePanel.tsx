@@ -179,9 +179,9 @@ function AutoPoolView({ legs, pool, focusSymbol, embedded = false }: { legs: str
         columns={AUTO_POOL_COLUMNS}
         useColGroup
         disableVirtualization={hasExpandedRow}
-        tableClassName="w-full min-w-[960px] text-left border-collapse text-xs"
+        tableClassName="w-full min-w-[960px] text-left border-separate border-spacing-0 text-xs [&_tbody>tr>td]:border-t [&_tbody>tr>td]:border-ds-line"
         theadClassName="bg-ds-panel-2"
-        headerRowClassName="text-ds-text-3 border-b border-ds-line"
+        headerRowClassName="text-ds-text-3 bg-ds-panel-2"
       >
         <tbody>
           {pool.entries.length === 0 ? (

@@ -71,7 +71,7 @@ fn parse_arcus(v: &serde_json::Value, now_ms: i64) -> Result<Vec<MarketInfo>, St
             mid_px: None,
             mark_px: num_field(m, "markPrice"),
             index_px: num_field(m, "oraclePrice"),
-            funding_rate_raw: funding_raw,
+            funding_rate_raw: effective_funding,
             next_funding_rate,
             funding_interval_hours: Some(1.0),
             funding_1h: effective_funding,
@@ -167,5 +167,25 @@ mod tests {
         // Off-hours RWA uses offHoursInitialMarginFraction: 1/0.15.
         let amd = &rows[1];
         assert!((amd.max_leverage.unwrap() - 1.0 / 0.15).abs() < 1e-9);
+    }
+
+    #[test]
+    fn parse_arcus_funding_rate_raw_matches_effective_funding() {
+        let v = json(
+            r#"{"markets":[
+                {"marketDisplayName":"ETH-USD","status":"ONLINE","type":"PERPETUAL","baseAsset":"ETH",
+                 "tickSize":"0.01","stepSize":"0.001","minOrderNotional":"5",
+                 "oraclePrice":"3000.0","markPrice":"3000.0",
+                 "fundingRate":"0.00001","nextFundingRate":"0.000025",
+                 "nextFundingAt":1795622400,"initialMarginFraction":"0.05","isOutsideRth":false}
+            ]}"#,
+        );
+        let rows = parse_arcus(&v, 1_795_622_400_000).unwrap();
+        assert_eq!(rows.len(), 1);
+        let eth = &rows[0];
+        assert_eq!(eth.next_funding_rate, Some(0.000025));
+        assert_eq!(eth.funding_1h, Some(0.000025));
+        assert_eq!(eth.funding_rate_raw, Some(0.000025));
+        assert_eq!(eth.funding_rate_raw, eth.funding_1h);
     }
 }

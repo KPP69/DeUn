@@ -170,9 +170,9 @@ export default function RotationSignalView({ legs, report, focusSymbol, embedded
         columns={ROTATION_COLUMNS}
         useColGroup
         disableVirtualization={hasExpandedRow}
-        tableClassName="w-full table-fixed min-w-[960px] text-left border-collapse text-xs"
+        tableClassName="w-full table-fixed min-w-[960px] text-left border-separate border-spacing-0 text-xs [&_tbody>tr>td]:border-b [&_tbody>tr>td]:border-ds-line/55"
         theadClassName="bg-ds-panel-2"
-        headerRowClassName="text-[11px] text-ds-text-3 bg-ds-bg-2/55 border-b border-ds-line"
+        headerRowClassName="text-[11px] text-ds-text-3 bg-ds-panel-2"
       >
         <tbody>
           {report.rows.length === 0 ? (

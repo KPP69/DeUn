@@ -43,6 +43,7 @@ describe("useLiveStore & useAccountStore property invariants", () => {
               error: null,
               source: "ws",
               degraded: false,
+              walletKey: null,
               ts,
             };
             state = mergeLiveUpdate(state, snap);
@@ -71,6 +72,7 @@ describe("useLiveStore & useAccountStore property invariants", () => {
       error: null,
       source: "ws",
       degraded: false,
+      walletKey: null,
       ts: 1_700_000_000_000,
     };
     const delayedZero: AccountLive = {
@@ -172,6 +174,7 @@ describe("useLiveStore & useAccountStore property invariants", () => {
       error: null,
       source: "ws",
       degraded: false,
+      walletKey: null,
       ts: 1000,
     };
     const delSpy = vi.spyOn(api, "deleteAccount").mockResolvedValue(undefined);
@@ -193,6 +196,7 @@ describe("useLiveStore & useAccountStore property invariants", () => {
             error: null,
             source: "ws",
             degraded: false,
+            walletKey: null,
             ts: 1000,
           },
           "acc-keep": keepLive,
@@ -267,6 +271,7 @@ describe("useLiveStore & useAccountStore property invariants", () => {
       error: null,
       source: "ws",
       degraded: false,
+      walletKey: null,
       ts: 2000,
     };
     useLiveStore.setState({ live: { "acc-stale": stale } });
@@ -289,6 +294,7 @@ describe("useLiveStore & useAccountStore property invariants", () => {
       error: null,
       source: "ws",
       degraded: false,
+      walletKey: null,
       ts,
     });
     useLiveStore.setState({
@@ -322,6 +328,7 @@ describe("useLiveStore & useAccountStore property invariants", () => {
       error: null,
       source: "ws",
       degraded: false,
+      walletKey: null,
       ts: 1000,
     };
     const updSpy = vi.spyOn(api, "updateAccount").mockResolvedValue(makeAccount("acc-u"));
@@ -366,6 +373,7 @@ describe("useLiveStore & useAccountStore property invariants", () => {
       error: null,
       source: "ws",
       degraded: false,
+      walletKey: null,
       ts: 1000,
     };
     const listSpy = vi.spyOn(api, "listAccounts").mockResolvedValue([makeAccount(accId)]);
@@ -414,6 +422,7 @@ describe("useLiveStore & useAccountStore property invariants", () => {
       error: null,
       source: "ws",
       degraded: false,
+      walletKey: null,
       ts,
     });
     try {
