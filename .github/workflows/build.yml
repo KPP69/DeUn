@@ -18,7 +18,6 @@ jobs:
       - uses: actions/setup-node@v4
         with: { node-version-file: .nvmrc, cache: npm }
       - uses: dtolnay/rust-toolchain@master
-        with: { toolchain: "1.101.0", components: clippy }
         with: { toolchain: "1.101.0" }
       - uses: swatinem/rust-cache@v2
         with: { workspaces: src-tauri }
@@ -49,6 +48,7 @@ jobs:
       - uses: actions/setup-node@v4
         with: { node-version-file: .nvmrc, cache: npm }
       - uses: dtolnay/rust-toolchain@master
+        with: { toolchain: "1.101.0", components: clippy }
       - uses: swatinem/rust-cache@v2
         with: { workspaces: src-tauri }
       - name: Install Tauri system deps
