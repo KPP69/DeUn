@@ -9,6 +9,91 @@ import { fileURLToPath } from "node:url";
 import { originLabel } from "../hooks/useTradingData";
 import { KIND_LABEL, REASON_LABEL } from "../components/trading/StrategyRecordsSection";
 
+function stripRustTestCode(src: string): string {
+  // Strip #[cfg(test)] items (both single-statement items like `#[cfg(test)] use ...;`
+  // and `#[cfg(test)] mod tests { ... }` blocks) without truncating production code
+  // that follows an inline `#[cfg(test)]` import or helper.
+  let out = "";
+  let i = 0;
+  const n = src.length;
+  while (i < n) {
+    if (src.startsWith("#[cfg(test)]", i)) {
+      let j = i + "#[cfg(test)]".length;
+      while (j < n && /\s/.test(src[j])) j++;
+      // Skip stacked attributes like #[allow(...)]
+      while (j < n && src.startsWith("#[", j)) {
+        let b = 0;
+        while (j < n) {
+          if (src[j] === "[") b++;
+          else if (src[j] === "]") {
+            b--;
+            if (b === 0) {
+              j++;
+              break;
+            }
+          }
+          j++;
+        }
+        while (j < n && /\s/.test(src[j])) j++;
+      }
+      // Advance until matching `{ ... }` block or `;` statement terminator
+      let braceDepth = 0;
+      let sawBrace = false;
+      while (j < n) {
+        const ch = src[j];
+        if (ch === "/" && src[j + 1] === "/") {
+          while (j < n && src[j] !== "\n") j++;
+          continue;
+        }
+        if (ch === "/" && src[j + 1] === "*") {
+          j += 2;
+          let depth = 1;
+          while (j < n && depth > 0) {
+            if (src[j] === "/" && src[j + 1] === "*") {
+              depth++;
+              j += 2;
+            } else if (src[j] === "*" && src[j + 1] === "/") {
+              depth--;
+              j += 2;
+            } else {
+              j++;
+            }
+          }
+          continue;
+        }
+        if (ch === '"') {
+          j++;
+          while (j < n && src[j] !== '"') {
+            if (src[j] === "\\") j++;
+            j++;
+          }
+          j++;
+          continue;
+        }
+        if (ch === "{") {
+          braceDepth++;
+          sawBrace = true;
+        } else if (ch === "}") {
+          braceDepth--;
+          if (sawBrace && braceDepth === 0) {
+            j++;
+            break;
+          }
+        } else if (ch === ";" && !sawBrace) {
+          j++;
+          break;
+        }
+        j++;
+      }
+      i = j;
+      continue;
+    }
+    out += src[i];
+    i++;
+  }
+  return out;
+}
+
 describe("Frontend repo-wide static & design gates", () => {
   it("prop_ui_enum_labels_total_chinese: all known origins, strategy kinds, and close reasons map to Chinese", () => {
     const hasCjk = (s: string) => /[一-鿿]/.test(s);
@@ -397,7 +482,7 @@ describe("Frontend repo-wide static & design gates", () => {
     for (const entry of readdirSync(commandsDir, { withFileTypes: true })) {
       if (!entry.isFile() || !entry.name.endsWith(".rs")) continue;
       const src: string = readFileSync(join(commandsDir, entry.name), "utf8");
-      const prod = src.split("#[cfg(test)]")[0];
+      const prod = stripRustTestCode(src);
       for (const m of prod.matchAll(
         /#\[tauri::command\](?:\s*#\[[^\]]*\])*\s*(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?fn\s+([a-z0-9_]+)/g,
       )) {
@@ -421,7 +506,7 @@ describe("Frontend repo-wide static & design gates", () => {
     const rustEvents = new Set<string>();
     for (const file of walkRs(rustSrcDir)) {
       const src: string = readFileSync(file, "utf8");
-      const prod = src.split("#[cfg(test)]")[0];
+      const prod = stripRustTestCode(src);
       for (const m of prod.matchAll(/\.emit\(\s*"([^"]+)"/g)) {
         rustEvents.add(m[1]);
       }
@@ -561,7 +646,7 @@ describe("Frontend repo-wide static & design gates", () => {
       join(repoRoot, "src-tauri/src/strategy/rotation/state_machine.rs"),
       "utf-8",
     );
-    const prodSm = smRs.split("#[cfg(test)]")[0];
+    const prodSm = stripRustTestCode(smRs);
     const emitted = new Set<string>();
     for (const m of prodSm.matchAll(
       /(?:StartClose|RecordCycle)\s*\{[\s\S]*?reason\s*:\s*"([^"]+)"\.into\(\)/g,
@@ -585,14 +670,22 @@ describe("Frontend repo-wide static & design gates", () => {
       "src-tauri/src/strategy/rescue/mod.rs",
       "src-tauri/src/strategy/runtime/mod.rs",
     ];
+    let spreadHits = 0;
     for (const rel of spreadFiles) {
-      const src: string = readFileSync(join(repoRoot, rel), "utf-8").split("#[cfg(test)]")[0];
+      const src: string = stripRustTestCode(readFileSync(join(repoRoot, rel), "utf-8"));
+      let fileHits = 0;
       for (const m of src.matchAll(
         /"(signal_close|signal_close_partial|auto_flat_reconcile|external_flat|orphan_flatten|manual_strategy_close)"/g,
       )) {
+        fileHits++;
+        spreadHits++;
         expect(REASON_LABEL[m[1]], `REASON_LABEL missing key ${m[1]} from ${rel}`).toBeTruthy();
       }
+      if (rel.endsWith("spread/engine.rs")) {
+        expect(fileHits, "spread/engine.rs must not be truncated by inline #[cfg(test)]").toBeGreaterThan(0);
+      }
     }
+    expect(spreadHits).toBeGreaterThan(0);
   });
 
   it("static_no_eslint_disable_gate: zero eslint-disable or exhaustive-deps suppressions in src/", () => {

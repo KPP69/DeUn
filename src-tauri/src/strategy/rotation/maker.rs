@@ -1000,17 +1000,36 @@ async fn execute_maker_then_taker(
 
     // If Taker IOC is Unresolved or non-terminal, best-effort cancel it and transition
     // to Reconciling WITHOUT blind rollback of the Maker leg.
-    if let Ok(ref hedge_order) = hedge_res {
-        if is_non_terminal_order(hedge_order) {
-            best_effort_cancel_non_terminal(exec, taker_leg, hedge_order).await;
+    match hedge_res {
+        Ok(ref hedge_order) if is_non_terminal_order(hedge_order) => {
+            let latest = best_effort_cancel_non_terminal(exec, taker_leg, hedge_order)
+                .await
+                .unwrap_or_else(|| hedge_order.clone());
             return TwoLegOutcome::Imbalanced {
                 reason: format!(
                     "Taker 对冲单未达终态 (status={:?}, filled={})，跳过盲目回滚并交由单腿修复核实",
-                    hedge_order.status,
-                    fmt_num(hedge_order.filled_quantity)
+                    latest.status,
+                    fmt_num(latest.filled_quantity)
                 ),
             };
         }
+        Err(ref e) => {
+            tracing::warn!(
+                "[maker] maker-then-taker hedge IOC failed on {} {}: {e}",
+                taker_leg.exchange_id,
+                taker_leg.symbol
+            );
+            exec.bus.log(
+                "warn",
+                "委托",
+                format!(
+                    "[Taker 对冲失败] {} {}：{e}",
+                    crate::core::util::exchange_label(&taker_leg.exchange_id),
+                    taker_leg.symbol
+                ),
+            );
+        }
+        Ok(_) => {}
     }
 
     let filled_taker = hedge_res.as_ref().map(|o| o.filled_quantity).unwrap_or(0.0);
@@ -1402,9 +1421,9 @@ async fn execute_both_maker_then_hedge(
                     lag_leg.symbol
                 ),
             );
-            if is_trading_bound_error(&e) {
-                return TwoLegOutcome::TradingBound { reason: e };
-            }
+            // Never return TradingBound here: at least one leg is already filled
+            // (fa > 0 || fb > 0), so returning TradingBound on open would clear
+            // active_symbol without reconciling the exposed leg.
             Some(e)
         }
     };

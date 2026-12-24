@@ -1740,7 +1740,7 @@ impl RealtimeEngine {
                             }
                             let key = (exchange_id.to_string(), sym.clone());
                             let book = books.entry(sym.clone()).or_default();
-                            match self.handle_frame_value(&key, kind, book, &v) {
+                            match self.handle_frame_value(&key, kind, book, &v, Some(&mut arcus_last_seq)) {
                                 FrameAction::Publish(b) => {
                                     let slot = Arc::clone(
                                         slots
@@ -1935,7 +1935,7 @@ impl RealtimeEngine {
             Ok(v) => v,
             Err(_) => return FrameAction::None,
         };
-        self.handle_frame_value(key, kind, book, &v)
+        self.handle_frame_value(key, kind, book, &v, None)
     }
 
     fn handle_frame_value(
@@ -1944,6 +1944,7 @@ impl RealtimeEngine {
         kind: StreamKind,
         book: &mut BookState,
         v: &serde_json::Value,
+        arcus_last_seq: Option<&mut HashMap<String, u64>>,
     ) -> FrameAction {
         match kind {
             StreamKind::Hyperliquid => {
@@ -2042,6 +2043,9 @@ impl RealtimeEngine {
                     crate::venues::arcus::stream::ArcusL2Event::Degraded { .. } => {
                         book.clear();
                         self.clear_stream_state(key);
+                        if let Some(seq_map) = arcus_last_seq {
+                            seq_map.remove(&key.1);
+                        }
                         self.bus.log(
                             "warn",
                             "行情",
@@ -2053,10 +2057,18 @@ impl RealtimeEngine {
                         );
                         FrameAction::None
                     }
-                    crate::venues::arcus::stream::ArcusL2Event::Snapshot { bids, asks, .. } => {
+                    crate::venues::arcus::stream::ArcusL2Event::Snapshot { bids, asks, seq, .. } => {
+                        if let Some(seq_map) = arcus_last_seq.as_deref() {
+                            if !should_accept_arcus_seq(seq_map, &key.1, seq) {
+                                return FrameAction::None;
+                            }
+                        }
                         if let Err(gap) = book.apply_snapshot(&bids, &asks) {
                             book.clear();
                             self.clear_stream_state(key);
+                            if let Some(seq_map) = arcus_last_seq {
+                                seq_map.remove(&key.1);
+                            }
                             self.bus.log(
                                 "warn",
                                 "行情",
@@ -2067,6 +2079,9 @@ impl RealtimeEngine {
                                 ),
                             );
                             return FrameAction::None;
+                        }
+                        if let (Some(seq_map), Some(s)) = (arcus_last_seq, seq) {
+                            seq_map.insert(key.1.clone(), s);
                         }
                         FrameAction::Publish(book.to_book(&key.0, &key.1, 10, now_ms()))
                     }
@@ -2378,6 +2393,60 @@ mod tests {
         // Clearing on degraded allows a fresh lower sequence ID.
         last_seq.remove("BTC-USD");
         assert!(should_accept_arcus_seq(&last_seq, "BTC-USD", Some(1)));
+    }
+
+    #[test]
+    fn arcus_slow_path_enforces_seq_and_clears_on_degraded() {
+        let bus = EventBus::new(16);
+        let catalog = Arc::new(MarketCatalog::new(bus.clone()));
+        let engine = RealtimeEngine::new(bus, catalog, None);
+        let mut book = BookState::new();
+        let mut seq_map: HashMap<String, u64> = HashMap::new();
+        let key: StreamKey = ("arcus".to_string(), "BTC-USD".to_string());
+
+        let snap10: serde_json::Value = serde_json::from_str(
+            r#"{"type":"channel_data","channel":"l2Orderbook","id":"BTC-USD","contents":{"bids":[["64822.9","0.85"]],"asks":[["64826.9","0.85"]],"lastSequenceId":10}}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            engine.handle_frame_value(&key, StreamKind::Arcus, &mut book, &snap10, Some(&mut seq_map)),
+            FrameAction::Publish(_)
+        ));
+        assert_eq!(seq_map.get("BTC-USD"), Some(&10));
+
+        // Regressed sequence on slow path must be dropped.
+        let snap9: serde_json::Value = serde_json::from_str(
+            r#"{"type":"channel_data","channel":"l2Orderbook","id":"BTC-USD","contents":{"bids":[["64820.0","0.5"]],"asks":[["64825.0","0.5"]],"lastSequenceId":9}}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            engine.handle_frame_value(&key, StreamKind::Arcus, &mut book, &snap9, Some(&mut seq_map)),
+            FrameAction::None
+        ));
+        assert_eq!(seq_map.get("BTC-USD"), Some(&10));
+
+        // Degraded frame on slow path must clear both book and seq_map entry.
+        let degraded: serde_json::Value = serde_json::from_str(
+            r#"{"type":"channel_data","channel":"l2Orderbook","id":"BTC-USD","status":"degraded"}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            engine.handle_frame_value(&key, StreamKind::Arcus, &mut book, &degraded, Some(&mut seq_map)),
+            FrameAction::None
+        ));
+        assert!(!book.is_synced());
+        assert_eq!(seq_map.get("BTC-USD"), None);
+
+        // Post-degraded snapshot with lower sequence ID must be accepted again.
+        let snap1: serde_json::Value = serde_json::from_str(
+            r#"{"type":"channel_data","channel":"l2Orderbook","id":"BTC-USD","contents":{"bids":[["64822.9","0.85"]],"asks":[["64826.9","0.85"]],"lastSequenceId":1}}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            engine.handle_frame_value(&key, StreamKind::Arcus, &mut book, &snap1, Some(&mut seq_map)),
+            FrameAction::Publish(_)
+        ));
+        assert_eq!(seq_map.get("BTC-USD"), Some(&1));
     }
 
     #[test]

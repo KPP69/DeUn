@@ -1807,7 +1807,7 @@ fn rotation_exec_no_full_clone_hot_queries() {
         Path::new(env!("CARGO_MANIFEST_DIR")).join("src/strategy/rotation/exec.rs"),
     )
     .expect("read strategy/rotation/exec.rs");
-    let prod = raw.split("\n#[cfg(test)]\nmod tests").next().unwrap_or(&raw);
+    let prod = strip_test_code(&raw);
     for (idx, line) in prod.lines().enumerate() {
         let t = line.trim_start();
         if t.starts_with("//") {
@@ -1871,7 +1871,7 @@ fn run_close_checks_live_health_and_reconciles_funding() {
         Path::new(env!("CARGO_MANIFEST_DIR")).join("src/strategy/rotation/exec.rs"),
     )
     .expect("read strategy/rotation/exec.rs");
-    let prod = raw.split("\n#[cfg(test)]\nmod tests").next().unwrap_or(&raw);
+    let prod = strip_test_code(&raw);
     assert!(
         prod.contains("fn observe_legs_with_health("),
         "exec.rs must define observe_legs_with_health"
@@ -1931,7 +1931,7 @@ fn idle_timing_pool_never_scales_tiered_rank_score() {
         Path::new(env!("CARGO_MANIFEST_DIR")).join("src/strategy/rotation/exec.rs"),
     )
     .expect("read strategy/rotation/exec.rs");
-    let prod = raw.split("\n#[cfg(test)]\nmod tests").next().unwrap_or(&raw);
+    let prod = strip_test_code(&raw);
     let start = prod
         .find("fn select_idle_candidates_for_timing")
         .expect("select_idle_candidates_for_timing");
@@ -1972,7 +1972,7 @@ fn wave0_wave1_regression_static_gates_hold() {
 
     // 2) origin_matches_prefix in all 3 OrderStore gate methods.
     let orders_raw = fs::read_to_string(src.join("store/orders.rs")).expect("read store/orders.rs");
-    let orders_prod = orders_raw.split("\n#[cfg(test)]\nmod tests").next().unwrap_or(&orders_raw);
+    let orders_prod = strip_test_code(&orders_raw);
     for fn_sig in [
         "pub fn has_active_for_origin(",
         "pub fn fresh_unresolved_for_origin(",
@@ -1995,7 +1995,7 @@ fn wave0_wave1_regression_static_gates_hold() {
 
     // 3) SQLite trade_fills(client_order_id) index.
     let db_raw = fs::read_to_string(src.join("data_engine/mod.rs")).expect("read data_engine/mod.rs");
-    let db_prod = db_raw.split("\n#[cfg(test)]\nmod tests").next().unwrap_or(&db_raw);
+    let db_prod = strip_test_code(&db_raw);
     assert!(
         db_prod.contains("CREATE INDEX IF NOT EXISTS idx_trade_fills_cloid ON trade_fills(client_order_id)"),
         "data_engine/mod.rs must define exact CREATE INDEX IF NOT EXISTS idx_trade_fills_cloid ON trade_fills(client_order_id)"
@@ -2004,7 +2004,7 @@ fn wave0_wave1_regression_static_gates_hold() {
     // 4) Arcus reduce_only exemption scoped to place_order_arcus function body.
     let arcus_raw =
         fs::read_to_string(src.join("venues/arcus/order.rs")).expect("read venues/arcus/order.rs");
-    let arcus_prod = arcus_raw.split("\n#[cfg(test)]\nmod tests").next().unwrap_or(&arcus_raw);
+    let arcus_prod = strip_test_code(&arcus_raw);
     let place_start = arcus_prod
         .find("fn place_order_arcus(")
         .expect("missing place_order_arcus in venues/arcus/order.rs");
@@ -2089,7 +2089,7 @@ fn venues_rest_pollers_use_venue_base_snapshot_pipeline() {
             .replace('\\', "/");
         let src = std::fs::read_to_string(path)
             .unwrap_or_else(|e| panic!("failed to read {rel}: {e}"));
-        let prod = src.split("#[cfg(test)]\nmod tests").next().unwrap_or(&src);
+        let prod = strip_test_code(&src);
         assert!(
             prod.contains("apply_polled_snapshot(")
                 || prod.contains("apply_flash0_and_schedule_repoll("),
