@@ -362,6 +362,12 @@ impl Venue for LighterVenue {
     fn order_rate_limit_per_min(&self) -> usize {
         30
     }
+    fn transport_profile(&self) -> crate::venues::common::WsTransportProfile {
+        crate::venues::common::WsTransportProfile {
+            degraded_poll_interval: std::time::Duration::from_millis(1050),
+            ..crate::venues::common::WsTransportProfile::STANDARD
+        }
+    }
 
     fn mux_endpoint(&self) -> Option<(crate::core::stream_kind::StreamKind, &'static str)> {
         let url = match self.network {

@@ -35,7 +35,7 @@
 //! real-machine number on every (re)connect; see
 //! `on_clearinghouse_frame`.
 
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use serde_json::Value;
 
@@ -53,12 +53,6 @@ use crate::venues::common::{
 
 /// Account-WS endpoint (same as the public market WS).
 pub const WS_URL: &str = "wss://api.hyperliquid.xyz/ws";
-
-/// Application-level JSON ping every 20s (`{"method":"ping"}`).
-const PING_INTERVAL: Duration = Duration::from_secs(20);
-
-/// Health tick: degradation check + `live.ts` touch while healthy.
-const HEALTH_TICK: Duration = Duration::from_secs(1);
 
 /// Per-dex account snapshots for the WS merge: the
 /// `clearinghouseState` channel pushes one dex at a time, and the
@@ -691,12 +685,6 @@ impl PrivateWsHandler for HyperliquidAdapter {
     fn ping_mode(&self) -> PrivateWsPing {
         PrivateWsPing::Text("{\"method\":\"ping\"}")
     }
-    fn ping_interval(&self) -> Duration {
-        PING_INTERVAL
-    }
-    fn health_tick_interval(&self) -> Duration {
-        HEALTH_TICK
-    }
     fn ws_sync_manager(&self) -> Option<&crate::market::sync::SyncManager> {
         Some(self.sync.as_ref())
     }
@@ -715,6 +703,7 @@ impl PrivateWsHandler for HyperliquidAdapter {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
     use crate::bus::EventBus;
     use crate::core::types::OrderStatus;
     use crate::core::util::now_ms;

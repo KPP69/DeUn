@@ -72,6 +72,24 @@ pub(crate) struct RotationSlot {
     pub(crate) close_maker_started_ms: Option<i64>,
     pub(crate) protect_fail_streak: u8,
     pub(crate) protect_fail_symbol: Option<String>,
+    pub(crate) last_monitor_log_ms: Option<i64>,
+}
+
+/// Low-noise periodic monitor heartbeat interval for rotation `Idle` scans (`5 min`).
+const ROTATION_MONITOR_LOG_INTERVAL_MS: i64 = 300_000;
+
+/// Human-readable Chinese label explaining why a zero-fill Maker wait aborted.
+pub(crate) fn maker_stop_reason_label(
+    stop_reason: Option<crate::strategy::rotation::maker::MakerStopReason>,
+) -> &'static str {
+    use crate::strategy::rotation::maker::MakerStopReason;
+    match stop_reason {
+        Some(MakerStopReason::Timeout) => "挂单超时",
+        Some(MakerStopReason::AdverseDrift) => "对端不利漂移 >6bps",
+        Some(MakerStopReason::ToxicObi) => "盘口毒流失衡 >0.80",
+        Some(MakerStopReason::CanceledByFlag) => "策略停用取消",
+        None => "执行中止",
+    }
 }
 
 /// Exponential backoff (ms) before retrying a Maker close after `AdverseDrift` or `ToxicObi`:
@@ -951,6 +969,28 @@ pub async fn tick_rotation_strategy(
                     },
                 )
             });
+            let qualified_count = timing_candidates.as_ref().map(|rows| rows.len()).unwrap_or(0);
+            let should_log_monitor = cache.with_slot_mut(&inst.id, |slot| {
+                let due = slot
+                    .last_monitor_log_ms
+                    .is_none_or(|last| ts.saturating_sub(last) >= ROTATION_MONITOR_LOG_INTERVAL_MS);
+                if due {
+                    slot.last_monitor_log_ms = Some(ts);
+                }
+                due
+            });
+            if should_log_monitor {
+                deps.exec.bus.log(
+                    "info",
+                    "策略",
+                    format!(
+                        "[监控中] 策略 {} 轮换扫描中（{} 个共同标的，{} 个达标）",
+                        inst.display_tag(),
+                        report.rows.len(),
+                        qualified_count
+                    ),
+                );
+            }
             let timing_candidates = match timing_candidates {
                 Ok(rows) => rows,
                 Err(spike_note) => {
@@ -1274,6 +1314,19 @@ pub async fn tick_rotation_strategy(
                     } else {
                         60.0
                     };
+                    deps.exec.bus.log(
+                        "info",
+                        "策略",
+                        format!(
+                            "[轮换开仓] {} {}（{}），数量 {}，{}，超时 {:.0}s",
+                            inst.display_tag(),
+                            symbol,
+                            best.direction_label,
+                            crate::core::util::fmt_num(target_qty),
+                            best.maker_leg_label,
+                            open_maker_timeout_sec
+                        ),
+                    );
                     let outcome = execute_two_leg_with_cancel(
                         &deps.exec,
                         &TwoLegExecCtx {
@@ -1334,7 +1387,24 @@ pub async fn tick_rotation_strategy(
                                 filled_qty,
                             }
                         }
-                        TwoLegOutcome::NoFill { reason, .. } => {
+                        TwoLegOutcome::NoFill {
+                            reason,
+                            stop_reason,
+                        } => {
+                            let elapsed_sec =
+                                (now_ms().saturating_sub(open_started_ms) as f64) / 1000.0;
+                            deps.exec.bus.log(
+                                "info",
+                                "策略",
+                                format!(
+                                    "[轮换放弃] {} {} 零成交撤单（依据：{}，耗时 {:.1}s；详情：{}）",
+                                    inst.display_tag(),
+                                    symbol,
+                                    maker_stop_reason_label(stop_reason),
+                                    elapsed_sec,
+                                    reason
+                                ),
+                            );
                             clear_active_symbol_and_invalidate(deps, &inst.id);
                             RotationEvent::OpenAborted {
                                 now_ms: now_ms(),
@@ -1345,6 +1415,19 @@ pub async fn tick_rotation_strategy(
                             reason,
                             ref orphan_rollback,
                         } => {
+                            let elapsed_sec =
+                                (now_ms().saturating_sub(open_started_ms) as f64) / 1000.0;
+                            deps.exec.bus.log(
+                                "warn",
+                                "策略",
+                                format!(
+                                    "[轮换回滚] {} {} 单腿成交已回滚平仓（耗时 {:.1}s；原因：{}）",
+                                    inst.display_tag(),
+                                    symbol,
+                                    elapsed_sec,
+                                    reason
+                                ),
+                            );
                             maybe_record_orphan_rollback(
                                 deps,
                                 inst,
@@ -1358,6 +1441,16 @@ pub async fn tick_rotation_strategy(
                             }
                         }
                         TwoLegOutcome::TradingBound { reason } => {
+                            deps.exec.bus.log(
+                                "warn",
+                                "策略",
+                                format!(
+                                    "[轮换暂停] {} {} 触发交易所价格带限制：{}",
+                                    inst.display_tag(),
+                                    symbol,
+                                    reason
+                                ),
+                            );
                             clear_active_symbol_and_invalidate(deps, &inst.id);
                             // Opening TradingBound only fires on guaranteed zero-fill rejections;
                             // clear in-memory active_symbol before step/persist so pause expiry
@@ -1371,6 +1464,16 @@ pub async fn tick_rotation_strategy(
                             }
                         }
                         TwoLegOutcome::Imbalanced { reason } => {
+                            deps.exec.bus.log(
+                                "warn",
+                                "策略",
+                                format!(
+                                    "[轮换敞口] {} {} 开仓后检测到双腿失衡，转入对账补平：{}",
+                                    inst.display_tag(),
+                                    symbol,
+                                    reason
+                                ),
+                            );
                             lease_guard.commit();
                             RotationEvent::ImbalanceDetected {
                                 now_ms: now_ms(),
@@ -8793,6 +8896,25 @@ mod tests {
             ts: 11 * hour + 30_000,
         });
         assert_eq!(ledger, Some(1.75));
+    }
+
+    #[test]
+    fn maker_stop_reason_label_covers_all_abort_causes() {
+        use crate::strategy::rotation::maker::MakerStopReason;
+        assert_eq!(maker_stop_reason_label(Some(MakerStopReason::Timeout)), "挂单超时");
+        assert_eq!(
+            maker_stop_reason_label(Some(MakerStopReason::AdverseDrift)),
+            "对端不利漂移 >6bps"
+        );
+        assert_eq!(
+            maker_stop_reason_label(Some(MakerStopReason::ToxicObi)),
+            "盘口毒流失衡 >0.80"
+        );
+        assert_eq!(
+            maker_stop_reason_label(Some(MakerStopReason::CanceledByFlag)),
+            "策略停用取消"
+        );
+        assert_eq!(maker_stop_reason_label(None), "执行中止");
     }
 
     #[test]

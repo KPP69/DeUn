@@ -201,6 +201,13 @@ impl Venue for PopdexVenue {
     fn order_rate_limit_per_min(&self) -> usize {
         60
     }
+    fn transport_profile(&self) -> crate::venues::common::WsTransportProfile {
+        crate::venues::common::WsTransportProfile {
+            ping_interval: std::time::Duration::from_secs(18),
+            degraded_poll_interval: std::time::Duration::from_secs(2),
+            ..crate::venues::common::WsTransportProfile::STANDARD
+        }
+    }
 
     fn mux_endpoint(&self) -> Option<(crate::core::stream_kind::StreamKind, &'static str)> {
         Some((crate::core::stream_kind::StreamKind::Popdex, POPDEX_WS_URL))

@@ -173,6 +173,10 @@ pub trait Venue: Send + Sync {
     fn order_rate_limit_per_min(&self) -> usize {
         60
     }
+    /// Declared private WS + REST takeover transport profile; defaults to [`common::WsTransportProfile::STANDARD`].
+    fn transport_profile(&self) -> common::WsTransportProfile {
+        common::WsTransportProfile::STANDARD
+    }
     /// Shared multiplexed public order-book WS `(StreamKind, url)` for this venue.
     fn mux_endpoint(&self) -> Option<(crate::core::stream_kind::StreamKind, &'static str)> {
         None
@@ -544,5 +548,18 @@ mod tests {
             && s.capabilities.trigger_orders
             && s.capabilities.account_ws
             && s.capabilities.set_leverage));
+    }
+
+    #[test]
+    fn all_venues_satisfy_ws_transport_invariants() {
+        for venue in all() {
+            let profile = venue.transport_profile();
+            assert!(
+                profile.validate().is_ok(),
+                "venue `{}` violates WsTransportProfile invariants: {:?}",
+                venue.id(),
+                profile.validate()
+            );
+        }
     }
 }

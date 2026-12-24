@@ -347,12 +347,102 @@ pub(crate) struct AccountWsSession {
 }
 
 /// Shared private account WebSocket health state machine.
+/// Unified private WS + REST takeover transport profile.
+///
+/// Venues meeting the platform baseline inherit [`WsTransportProfile::STANDARD`]
+/// with zero boilerplate. Venues with tighter protocol ping requirements (e.g. PopDEX 18s)
+/// or slower rate-limited REST takeover (e.g. Lighter 1.05s, Arch/PopDEX 2s) declare
+/// an explicit profile validated by [`WsTransportProfile::validate`], enforcing coupled
+/// safety invariants so a single loose constant can never cause false degradation or 429s.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WsTransportProfile {
+    pub ping_interval: Duration,
+    pub health_tick: Duration,
+    pub degraded_after: Duration,
+    pub silence_disconnect: Duration,
+    pub degraded_poll_interval: Duration,
+    pub healthy_active_poll: Duration,
+    pub healthy_idle_poll: Duration,
+}
+
+impl WsTransportProfile {
+    /// Platform standard transport profile: 20s ping, 30s degraded (>=10s headroom),
+    /// 50s zombie disconnect (>=2 pings + 10s), 1s degraded REST takeover, 30s/120s healthy reconcile.
+    pub const STANDARD: Self = Self {
+        ping_interval: Duration::from_secs(20),
+        health_tick: Duration::from_secs(1),
+        degraded_after: crate::net::ws::WS_DEGRADED_AFTER,
+        silence_disconnect: crate::net::ws::WS_SILENCE_DISCONNECT,
+        degraded_poll_interval: Duration::from_secs(1),
+        healthy_active_poll: Duration::from_secs(30),
+        healthy_idle_poll: Duration::from_secs(120),
+    };
+
+    /// Minimum headroom between `ping_interval` and `degraded_after` to avoid false-degraded jitter.
+    pub const MIN_PING_HEADROOM: Duration = Duration::from_secs(10);
+
+    /// Minimum gap between `degraded_after` and `silence_disconnect`.
+    pub const MIN_ZOMBIE_EXTRA: Duration = Duration::from_secs(15);
+
+    /// Verify all coupled timing invariants. Returns `Err(reason)` if any threshold is unsafe.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.ping_interval < Duration::from_secs(5) {
+            return Err(format!(
+                "ping_interval ({:?}) must be >= 5s",
+                self.ping_interval
+            ));
+        }
+        if self.health_tick.is_zero() || self.health_tick > Duration::from_secs(5) {
+            return Err(format!(
+                "health_tick ({:?}) must be in (0s, 5s]",
+                self.health_tick
+            ));
+        }
+        let min_degraded = self.ping_interval + Self::MIN_PING_HEADROOM;
+        if self.degraded_after < min_degraded {
+            return Err(format!(
+                "degraded_after ({:?}) must be >= ping_interval + 10s ({:?})",
+                self.degraded_after, min_degraded
+            ));
+        }
+        let min_zombie_from_degraded = self.degraded_after + Self::MIN_ZOMBIE_EXTRA;
+        let min_zombie_from_ping = self.ping_interval * 2 + Self::MIN_PING_HEADROOM;
+        let min_zombie = min_zombie_from_degraded.max(min_zombie_from_ping);
+        if self.silence_disconnect < min_zombie {
+            return Err(format!(
+                "silence_disconnect ({:?}) must be >= max(degraded_after+15s, 2*ping+10s) ({:?})",
+                self.silence_disconnect, min_zombie
+            ));
+        }
+        if self.degraded_poll_interval < Duration::from_secs(1)
+            || self.degraded_poll_interval > Duration::from_secs(10)
+        {
+            return Err(format!(
+                "degraded_poll_interval ({:?}) must be in [1s, 10s]",
+                self.degraded_poll_interval
+            ));
+        }
+        if self.healthy_active_poll < Duration::from_secs(10)
+            || self.healthy_idle_poll < self.healthy_active_poll
+        {
+            return Err(format!(
+                "healthy polls ({:?} / {:?}) must satisfy 10s <= active <= idle",
+                self.healthy_active_poll, self.healthy_idle_poll
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// Starts degraded until the first live frame arrives; degrades when
 /// disconnected or silent past `degraded_after`; flags zombie sockets
 /// silent past `silence_disconnect`.
 pub(crate) struct AccountWsState {
     pub(crate) session: Option<AccountWsSession>,
     pub(crate) degraded: bool,
+    /// True once this account WS has achieved healthy state at least once.
+    /// Prevents noisy `"数据已恢复"` logs on initial connect while keeping startup fail-closed.
+    pub(crate) ever_healthy: bool,
     /// True only after an event-driven private WS receives its subscribe ack.
     /// Snapshot-on-subscribe venues leave this `false` and recover on position frames.
     pub(crate) subscribed: bool,
@@ -375,11 +465,23 @@ impl AccountWsState {
         Self {
             session: None,
             degraded: true,
+            ever_healthy: false,
             subscribed: false,
             degraded_after,
             silence_disconnect,
             reconnect_notify: Arc::new(tokio::sync::Notify::new()),
         }
+    }
+
+    /// Clear `degraded` and mark the socket as having been healthy at least once.
+    /// Returns `(was_degraded, should_log_recovery)`, where `should_log_recovery` is
+    /// `true` only when recovering from a real post-healthy degradation (not initial connect).
+    pub(crate) fn clear_degraded_and_check_recovery(&mut self) -> (bool, bool) {
+        let was_degraded = self.degraded;
+        let should_log = was_degraded && self.ever_healthy;
+        self.degraded = false;
+        self.ever_healthy = true;
+        (was_degraded, should_log)
     }
 
     pub(crate) fn reconnect_notify(&self) -> Arc<tokio::sync::Notify> {
@@ -672,6 +774,56 @@ mod tests {
         st.on_disconnect();
         assert!(!st.is_healthy());
         assert!(st.is_degraded_at(t0 + Duration::from_secs(2)));
+    }
+
+    #[test]
+    fn account_ws_state_suppresses_initial_connect_recovery_log_only() {
+        let mut st = AccountWsState::default();
+        assert!(st.degraded);
+        assert!(!st.ever_healthy);
+        // Initial connect transitions degraded -> healthy without claiming recovery.
+        let (was_degraded, should_log) = st.clear_degraded_and_check_recovery();
+        assert!(was_degraded);
+        assert!(!should_log);
+        assert!(!st.degraded);
+        assert!(st.ever_healthy);
+        // Subsequent real degradation followed by recovery must log recovery.
+        st.degraded = true;
+        let (was_degraded_2, should_log_2) = st.clear_degraded_and_check_recovery();
+        assert!(was_degraded_2);
+        assert!(should_log_2);
+        // Already healthy -> no duplicate recovery log.
+        let (was_degraded_3, should_log_3) = st.clear_degraded_and_check_recovery();
+        assert!(!was_degraded_3);
+        assert!(!should_log_3);
+    }
+
+    #[test]
+    fn ws_transport_profile_validate_enforces_coupled_invariants() {
+        assert!(WsTransportProfile::STANDARD.validate().is_ok());
+
+        // Regression guard for Arch 25s ping vs 30s degraded_after (<10s headroom).
+        let tight_ping = WsTransportProfile {
+            ping_interval: Duration::from_secs(25),
+            ..WsTransportProfile::STANDARD
+        };
+        assert!(tight_ping.validate().is_err());
+
+        // Slower venue (e.g. 25s ping) is legal when degraded_after & silence_disconnect scale together.
+        let relaxed_venue = WsTransportProfile {
+            ping_interval: Duration::from_secs(25),
+            degraded_after: Duration::from_secs(35),
+            silence_disconnect: Duration::from_secs(60),
+            ..WsTransportProfile::STANDARD
+        };
+        assert!(relaxed_venue.validate().is_ok());
+
+        // Tight zombie threshold (< 2*ping + 10s) rejected.
+        let tight_zombie = WsTransportProfile {
+            silence_disconnect: Duration::from_secs(45),
+            ..WsTransportProfile::STANDARD
+        };
+        assert!(tight_zombie.validate().is_err());
     }
 
     #[tokio::test(start_paused = true)]
@@ -1011,7 +1163,7 @@ pub(crate) trait AccountWsLifecycle {
             return;
         }
         let status = crate::core::util::live_status(true, false).to_string();
-        let (was_degraded, published) = {
+        let (should_log_recovery, published) = {
             let mut map = crate::core::util::write_recover(self.live_map_ref());
             if !self.ws_running_flag().load(Ordering::Acquire) {
                 return;
@@ -1022,13 +1174,11 @@ pub(crate) trait AccountWsLifecycle {
                 st.subscribed = true;
                 return;
             };
-            let was_degraded = {
+            let (was_degraded, should_log_recovery) = {
                 let mut st = self.ws_state_lock().lock().unwrap_or_else(|e| e.into_inner());
-                let was = st.degraded;
                 st.on_frame(now);
                 st.subscribed = true;
-                st.degraded = false;
-                was
+                st.clear_degraded_and_check_recovery()
             };
             let changed = was_degraded
                 || entry.degraded
@@ -1043,9 +1193,9 @@ pub(crate) trait AccountWsLifecycle {
             entry.source = "ws".to_string();
             entry.degraded = false;
             entry.error = None;
-            (was_degraded, entry.clone())
+            (should_log_recovery, entry.clone())
         };
-        if was_degraded {
+        if should_log_recovery {
             self.ws_bus_ref().log(
                 "info",
                 "账户",
@@ -1063,12 +1213,10 @@ pub(crate) trait AccountWsLifecycle {
         if !self.ws_running_flag().load(Ordering::Acquire) {
             return;
         }
-        let was_degraded = {
+        let (was_degraded, should_log_recovery) = {
             let mut st = self.ws_state_lock().lock().unwrap_or_else(|e| e.into_inner());
-            let was = st.degraded;
             st.on_frame(Instant::now());
-            st.degraded = false;
-            was
+            st.clear_degraded_and_check_recovery()
         };
         let status = crate::core::util::live_status(true, false).to_string();
         let had_stale_live = live.degraded
@@ -1098,7 +1246,7 @@ pub(crate) trait AccountWsLifecycle {
             }
         }
         self.ws_bus_ref().publish(crate::bus::AppEvent::AccountLive(live));
-        if was_degraded {
+        if should_log_recovery {
             self.ws_log("info", format!("[私有 WS] {} 数据已恢复", self.ws_account_tag()));
         }
     }
@@ -1557,8 +1705,7 @@ impl VenueBase {
                 let mut st = crate::core::util::lock_recover(&self.ws_state);
                 let recovered = if st.subscribed && st.degraded && !st.is_degraded_at(Instant::now())
                 {
-                    st.degraded = false;
-                    true
+                    st.clear_degraded_and_check_recovery().1
                 } else {
                     false
                 };
@@ -1823,8 +1970,12 @@ pub(crate) trait PrivateWsHandler:
     fn ping_mode(&self) -> PrivateWsPing {
         PrivateWsPing::Protocol
     }
-    fn ping_interval(&self) -> Duration;
-    fn health_tick_interval(&self) -> Duration;
+    fn ping_interval(&self) -> Duration {
+        WsTransportProfile::STANDARD.ping_interval
+    }
+    fn health_tick_interval(&self) -> Duration {
+        WsTransportProfile::STANDARD.health_tick
+    }
     fn auth_refresh_interval(&self) -> Option<Duration> {
         None
     }
@@ -2388,7 +2539,11 @@ mod rest_poll_backoff_tests {
     #[test]
     fn account_ws_lifecycle_publish_recovered_emits_single_event_and_clears_degraded() {
         let ws = DummyWsLifecycle::new();
-        ws.ws_state.lock().unwrap().degraded = true;
+        {
+            let mut st = ws.ws_state.lock().unwrap();
+            st.ever_healthy = true;
+            st.degraded = true;
+        }
         *ws.last_error.lock().unwrap() = Some("stale ws error".to_string());
         let mut seed = test_support::test_live("acc-contract", "dummy", "USDC", 1200.0, vec![]);
         seed.degraded = true;

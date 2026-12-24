@@ -26,9 +26,6 @@ use crate::venues::common::{
     id_str, run_private_ws_loop, to_ms, AccountWsLifecycle, PrivateWsHandler, WsRpcHub,
 };
 
-const HEALTH_TICK: Duration = Duration::from_secs(1);
-/// WS protocol Ping every 20s (does not consume Lighter app rate limit).
-const PING_INTERVAL: Duration = Duration::from_secs(20);
 /// Proactively reconnect every 6h to renew the 7h auth token seamlessly.
 const AUTH_REFRESH_LIFETIME: Duration = Duration::from_secs(6 * 3600);
 pub(crate) const LIGHTER_DEGRADED_AFTER: Duration = Duration::from_secs(30);
@@ -647,12 +644,6 @@ impl PrivateWsHandler for LighterAdapter {
     }
     fn rest_takeover_label(&self) -> &'static str {
         "1.05s"
-    }
-    fn ping_interval(&self) -> Duration {
-        PING_INTERVAL
-    }
-    fn health_tick_interval(&self) -> Duration {
-        HEALTH_TICK
     }
     fn auth_refresh_interval(&self) -> Option<Duration> {
         Some(AUTH_REFRESH_LIFETIME)

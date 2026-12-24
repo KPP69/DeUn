@@ -313,6 +313,12 @@ impl Venue for ArchVenue {
     fn order_rate_limit_per_min(&self) -> usize {
         60
     }
+    fn transport_profile(&self) -> crate::venues::common::WsTransportProfile {
+        crate::venues::common::WsTransportProfile {
+            degraded_poll_interval: std::time::Duration::from_secs(2),
+            ..crate::venues::common::WsTransportProfile::STANDARD
+        }
+    }
 
     fn credentials(&self) -> &'static [CredentialField] {
         ARCH_FIELDS

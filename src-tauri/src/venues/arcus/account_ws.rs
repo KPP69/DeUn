@@ -6,7 +6,7 @@
 //! - Keepalive: 20s WS protocol Ping + passive `{"type":"pong"}` reply;
 //!   30s degraded / 50s silence disconnect; 20s healthy REST / 1s degraded takeover.
 
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use serde_json::Value;
 
@@ -19,8 +19,6 @@ use crate::venues::common::{
 };
 
 pub const ARCUS_WS_URL: &str = "wss://api.arcus.xyz/v1/ws";
-const HEALTH_TICK: Duration = Duration::from_secs(1);
-const PING_INTERVAL: Duration = Duration::from_secs(20);
 
 /// Parse an Arcus WS `account` `contents` object into a `Snapshot`.
 /// Accepts both `accountEquity` (WS docs) and `equity` (REST shape).
@@ -444,12 +442,6 @@ impl PrivateWsHandler for ArcusAdapter {
     fn ws_rpc_hub(&self) -> Option<&WsRpcHub> {
         Some(&self.ws_rpc)
     }
-    fn ping_interval(&self) -> Duration {
-        PING_INTERVAL
-    }
-    fn health_tick_interval(&self) -> Duration {
-        HEALTH_TICK
-    }
     fn ws_sync_manager(&self) -> Option<&crate::market::sync::SyncManager> {
         self.sync.as_deref()
     }
@@ -470,6 +462,7 @@ impl PrivateWsHandler for ArcusAdapter {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
 
     #[test]
     fn parse_ws_account_contents_handles_ws_equity_and_positions() {

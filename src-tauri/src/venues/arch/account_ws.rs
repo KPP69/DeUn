@@ -3,9 +3,9 @@
 //! Authenticates with a signed `arch-perps/auth/v1` payload (5 min expiry),
 //! listens for `fill`, `order_placed`, `order_reduced`, `order_grown`,
 //! `order_closed`, `margin_adjusted`, `leverage_set`, `lagged`, `halted`,
-//! and sends WS protocol Ping every 25s (Arch idle close is 120s).
+//! and inherits the platform standard 20s WS protocol Ping (Arch idle close is 120s).
 
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use serde_json::Value;
 
@@ -19,8 +19,6 @@ use crate::venues::common::{
 };
 use crate::venues::ExchangeAdapter;
 
-const HEALTH_TICK: Duration = Duration::from_secs(1);
-const PING_INTERVAL: Duration = Duration::from_secs(25);
 const AUTH_EXPIRY_MS: i64 = 300_000;
 
 /// Build the signed `subscribe: "account"` frame for Arch WS v2.
@@ -209,14 +207,6 @@ impl PrivateWsHandler for ArchAdapter {
 
     fn ping_mode(&self) -> PrivateWsPing {
         PrivateWsPing::Protocol
-    }
-
-    fn ping_interval(&self) -> Duration {
-        PING_INTERVAL
-    }
-
-    fn health_tick_interval(&self) -> Duration {
-        HEALTH_TICK
     }
 
     fn ws_sync_manager(&self) -> Option<&crate::market::sync::SyncManager> {

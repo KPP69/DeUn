@@ -16,7 +16,7 @@ use crate::venues::common::{
 };
 use crate::venues::ExchangeAdapter;
 
-const HEALTH_TICK: Duration = Duration::from_secs(1);
+/// PopDEX requires a tighter 18s text `"ping"` keepalive (still satisfies >=10s headroom vs 30s degraded).
 const PING_INTERVAL: Duration = Duration::from_secs(18);
 
 /// Build the PopDEX private account subscription frame for `walletId`.
@@ -180,10 +180,6 @@ impl PrivateWsHandler for PopdexAdapter {
 
     fn ping_interval(&self) -> Duration {
         PING_INTERVAL
-    }
-
-    fn health_tick_interval(&self) -> Duration {
-        HEALTH_TICK
     }
 
     fn ws_sync_manager(&self) -> Option<&crate::market::sync::SyncManager> {
