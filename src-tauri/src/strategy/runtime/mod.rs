@@ -1957,52 +1957,44 @@ pub async fn close_strategy_positions_with_context(
                     .unwrap_or(0.0);
                 (realized_pnl, f)
             });
-            let detail_json = serde_json::json!({
-                "notionalUsd": rec_notional,
-                "feeUsd": rec_fee,
-                "pricePnlUsd": rot_price_pnl,
-                "accruedFundingUsd": rot_funding,
-                "netPnlUsd": net_pnl_usd,
-                "returnPct": return_pct,
-                "openedAtMs": opened_at,
-                "closedAtMs": now,
-            })
-            .to_string();
-            if let Err(e) = super::rotation::store::record_rotation_cycle(
+            super::rotation::accounting::finalize_and_record_rotation_close(
                 db,
-                &super::rotation::store::RotationCycleInput {
-                    strategy_id: &inst.id,
+                &exec.bus,
+                &inst,
+                super::rotation::accounting::RotationCloseRecordInput {
                     symbol: &rec_symbol,
                     plan: rot_plan,
-                    reason: "manual_strategy_close",
+                    close_reason: "manual_strategy_close",
                     urgent: true,
-                    dry_run: inst.record_only,
-                    detail_json: Some(&detail_json),
-                    now_ms: now,
+                    opened_at_ms: Some(opened_at),
+                    closed_at_ms: now,
+                    notional_usd: rec_notional,
+                    fee_cost: rec_fee,
+                    realized_pnl: rot_price_pnl,
+                    funding_pnl: rot_funding,
+                    close_source: super::rotation::accounting::CloseSource::Manual,
                 },
-            ) {
-                tracing::warn!("[manual_close] record_rotation_cycle failed for {}: {e}", inst.id);
-                exec.bus.log("warn", "策略", format!("[记录轮换周期失败] 策略 {}：{e}", inst.display_tag()));
+            );
+        } else {
+            let rec = StrategyRecord {
+                id: uuid::Uuid::new_v4().to_string(),
+                strategy_id: inst.id.clone(),
+                strategy_kind: inst.kind.clone(),
+                symbol: rec_symbol,
+                exchange_a: leg_a.exchange_id.clone(),
+                exchange_b: leg_b.exchange_id.clone(),
+                opened_at,
+                closed_at: now,
+                notional_usd: rec_notional,
+                fee_usd: rec_fee,
+                net_pnl_usd,
+                return_pct,
+                close_reason: "manual_strategy_close".to_string(),
+            };
+            if let Err(e) = db.save_strategy_record(&rec) {
+                tracing::error!("[strategy_record] failed to save manual close record for {}: {e}", inst.id);
+                exec.bus.log("error", "策略", format!("[记录落库失败] 策略 {}：{e}", inst.display_tag()));
             }
-        }
-        let rec = StrategyRecord {
-            id: uuid::Uuid::new_v4().to_string(),
-            strategy_id: inst.id.clone(),
-            strategy_kind: inst.kind.clone(),
-            symbol: rec_symbol,
-            exchange_a: leg_a.exchange_id.clone(),
-            exchange_b: leg_b.exchange_id.clone(),
-            opened_at,
-            closed_at: now,
-            notional_usd: rec_notional,
-            fee_usd: rec_fee,
-            net_pnl_usd,
-            return_pct,
-            close_reason: "manual_strategy_close".to_string(),
-        };
-        if let Err(e) = db.save_strategy_record(&rec) {
-            tracing::error!("[strategy_record] failed to save manual close record for {}: {e}", inst.id);
-            exec.bus.log("error", "策略", format!("[记录落库失败] 策略 {}：{e}", inst.display_tag()));
         }
     }
 

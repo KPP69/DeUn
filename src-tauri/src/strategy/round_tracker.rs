@@ -193,9 +193,14 @@ pub fn load_open_rounds(db: &DataEngine) -> HashMap<String, OpenRound> {
 
 /// Persist the current `open_rounds` map into SQLite `settings(key="open_rounds")`.
 pub fn persist_open_rounds(db: &DataEngine, rounds: &HashMap<String, OpenRound>) {
-    if let Ok(raw) = serde_json::to_string(rounds) {
-        if let Err(e) = db.set_setting(OPEN_ROUNDS_KEY, &raw) {
-            tracing::error!("[round_tracker] persist_open_rounds failed: {e}");
+    match serde_json::to_string(rounds) {
+        Ok(raw) => {
+            if let Err(e) = db.set_setting(OPEN_ROUNDS_KEY, &raw) {
+                tracing::error!("[round_tracker] persist_open_rounds failed: {e}");
+            }
+        }
+        Err(e) => {
+            tracing::warn!("[round_tracker] persist_open_rounds serialize failed: {e}");
         }
     }
 }

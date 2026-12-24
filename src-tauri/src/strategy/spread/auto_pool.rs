@@ -310,7 +310,7 @@ fn strategy_owns_leg_order(
             return owned;
         }
     }
-    let db_owned = deps.db.load_order_history(200).iter().any(|o| {
+    let db_owned = deps.db.load_order_history_no_flush(200).iter().any(|o| {
         o.account_id == account_id
             && o.symbol.eq_ignore_ascii_case(symbol)
             && origin_matches_strategy(&o.origin, inst_id)
@@ -773,7 +773,9 @@ fn persist_active_symbol(
     sym_a: String,
     sym_b: String,
 ) {
-    let _ = update_active_symbol(&deps.db, inst_id, active, Some(sym_a), Some(sym_b));
+    if let Err(e) = update_active_symbol(&deps.db, inst_id, active, Some(sym_a), Some(sym_b)) {
+        tracing::warn!("[spread/auto_pool] update_active_symbol failed for {inst_id}: {e}");
+    }
     invalidate_strategy_cache(&deps.db);
 }
 

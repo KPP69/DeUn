@@ -287,13 +287,18 @@ fn try_release_confirmed_flat(
 
 fn persist_auto_active_symbol(deps: &RunnerDeps, inst: &StrategyInstance) {
     if inst.mode == "auto" {
-        let _ = update_active_symbol(
+        if let Err(e) = update_active_symbol(
             &deps.db,
             &inst.id,
             inst.active_symbol.clone(),
             Some(inst.leg_a.symbol.clone()),
             Some(inst.leg_b.symbol.clone()),
-        );
+        ) {
+            tracing::warn!(
+                "[spread] update_active_symbol failed for {}: {e}",
+                inst.id
+            );
+        }
         invalidate_strategy_cache(&deps.db);
     }
 }

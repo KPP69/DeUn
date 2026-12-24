@@ -934,16 +934,24 @@ impl DataEngine {
         rows.collect()
     }
 
-    fn load_json_history<T: serde::de::DeserializeOwned>(&self, sql: &str, limit: usize) -> Vec<T> {
-        if let Err(e) = self.flush_order_history() {
-            tracing::error!("[order_history] pre-load flush failed: {e}");
-        }
+    fn load_json_history_no_flush<T: serde::de::DeserializeOwned>(
+        &self,
+        sql: &str,
+        limit: usize,
+    ) -> Vec<T> {
         let Ok(rows) = self.query_rows(sql, params![limit as i64], |r| r.get::<_, String>(0)) else {
             return Vec::new();
         };
         rows.into_iter()
             .filter_map(|s| serde_json::from_str::<T>(&s).ok())
             .collect()
+    }
+
+    fn load_json_history<T: serde::de::DeserializeOwned>(&self, sql: &str, limit: usize) -> Vec<T> {
+        if let Err(e) = self.flush_order_history() {
+            tracing::error!("[order_history] pre-load flush failed: {e}");
+        }
+        self.load_json_history_no_flush(sql, limit)
     }
 
     #[inline]
@@ -1012,6 +1020,36 @@ impl DataEngine {
             "SELECT payload_json FROM order_history ORDER BY updated_at DESC LIMIT ?1",
             limit,
         )
+    }
+
+    /// Load up to `limit` most recently updated order records from SQLite
+    /// without running a blocking pre-load flush. Callers that need pending
+    /// async writes visible first should await [`Self::load_order_history_async`].
+    pub fn load_order_history_no_flush(&self, limit: usize) -> Vec<crate::core::types::OrderInfo> {
+        self.load_json_history_no_flush(
+            "SELECT payload_json FROM order_history ORDER BY updated_at DESC LIMIT ?1",
+            limit,
+        )
+    }
+
+    /// Async wrapper around [`Self::load_order_history`] that flushes pending
+    /// writes asynchronously and runs the SQLite query on Tokio's blocking pool
+    /// so async worker threads are never stalled.
+    pub async fn load_order_history_async(
+        self: &std::sync::Arc<Self>,
+        limit: usize,
+    ) -> Vec<crate::core::types::OrderInfo> {
+        if let Err(e) = self.flush_order_history_async().await {
+            tracing::error!("[order_history] pre-load async flush failed: {e}");
+        }
+        let db = std::sync::Arc::clone(self);
+        match tokio::task::spawn_blocking(move || db.load_order_history_no_flush(limit)).await {
+            Ok(rows) => rows,
+            Err(e) => {
+                tracing::error!("[order_history] load_order_history_async join error: {e}");
+                Vec::new()
+            }
+        }
     }
 
     /// Delete `order_history` rows older than `keep_days`.
@@ -1098,6 +1136,18 @@ impl DataEngine {
             },
         )
         .map_err(|e| format!("查询策略盈亏记录失败：{e}"))
+    }
+
+    /// Async wrapper around [`Self::list_strategy_records`] that runs the SQLite
+    /// query on Tokio's blocking pool so async worker threads are never stalled.
+    pub async fn list_strategy_records_async(
+        self: &std::sync::Arc<Self>,
+        limit: usize,
+    ) -> Result<Vec<StrategyRecord>, String> {
+        let db = std::sync::Arc::clone(self);
+        tokio::task::spawn_blocking(move || db.list_strategy_records(limit))
+            .await
+            .map_err(|e| format!("读取策略盈亏记录后台任务异常：{e}"))?
     }
 
     /// Delete `strategy_records` rows older than `keep_days`; returns rows removed.

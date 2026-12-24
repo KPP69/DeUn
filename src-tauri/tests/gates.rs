@@ -2378,3 +2378,67 @@ mod tests {
         "strip_test_code must preserve line count"
     );
 }
+
+/// Gate 24: Direct `record_rotation_cycle(` calls in production Rust code are
+/// forbidden outside the SSOT (`src-tauri/src/strategy/rotation/accounting.rs`)
+/// and the store definition (`src-tauri/src/strategy/rotation/store.rs` /
+/// `src-tauri/src/store/`).
+#[test]
+fn gate_24_rotation_cycle_writes_go_through_accounting_ssot() {
+    use std::fs;
+    use std::path::{Path, PathBuf};
+
+    fn walk_rs(dir: &Path, out: &mut Vec<PathBuf>) {
+        if let Ok(entries) = fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    walk_rs(&path, out);
+                } else if path.extension().and_then(|e| e.to_str()) == Some("rs") {
+                    out.push(path);
+                }
+            }
+        }
+    }
+
+    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let src_dir = manifest_dir.join("src");
+    let mut files = Vec::new();
+    walk_rs(&src_dir, &mut files);
+    files.sort();
+
+    let mut violations = Vec::new();
+    for path in files {
+        let rel = path
+            .strip_prefix(manifest_dir)
+            .unwrap_or(&path)
+            .display()
+            .to_string()
+            .replace('\\', "/");
+        if rel == "src/strategy/rotation/accounting.rs"
+            || rel == "src/strategy/rotation/store.rs"
+            || rel.starts_with("src/store/")
+        {
+            continue;
+        }
+        let raw = fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()));
+        let prod = strip_test_code(&raw);
+        for (idx, line) in prod.lines().enumerate() {
+            let trimmed = line.trim();
+            if trimmed.starts_with("//") {
+                continue;
+            }
+            if line.contains("record_rotation_cycle(") {
+                violations.push(format!("src-tauri/{rel}:{}: {trimmed}", idx + 1));
+            }
+        }
+    }
+
+    assert!(
+        violations.is_empty(),
+        "Direct record_rotation_cycle( calls must go through strategy/rotation/accounting.rs:\n{}",
+        violations.join("\n")
+    );
+}
+

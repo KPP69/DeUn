@@ -3,6 +3,7 @@
 //! Ported and generalized from `Parallax-Hedge v1.12.0` (`ae_v112`/`al_v112`) for DeUn's
 //! 6-venue architecture. All venue differences are driven by [`crate::venues::VenueCapabilities`].
 
+pub mod accounting;
 pub mod corridor;
 pub mod exec;
 pub mod maker;

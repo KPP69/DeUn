@@ -17,12 +17,32 @@ fn account_lifecycle_lock(id: &str) -> Arc<tokio::sync::Mutex<()>> {
         .clone()
 }
 
-fn prune_account_lifecycle_lock(id: &str, lc_lock: Arc<tokio::sync::Mutex<()>>) {
-    drop(lc_lock);
-    if let Some(locks) = ACCOUNT_LIFECYCLE_LOCKS.get() {
-        let mut m = crate::core::util::lock_recover(locks);
-        if m.get(id).is_some_and(|l| Arc::strong_count(l) == 1) {
-            m.remove(id);
+struct LifecycleGuard {
+    id: String,
+    guard: Option<tokio::sync::OwnedMutexGuard<()>>,
+}
+
+impl LifecycleGuard {
+    async fn acquire(id: &str) -> Self {
+        let lc_lock = account_lifecycle_lock(id);
+        let guard = lc_lock.lock_owned().await;
+        Self {
+            id: id.to_string(),
+            guard: Some(guard),
+        }
+    }
+}
+
+impl Drop for LifecycleGuard {
+    fn drop(&mut self) {
+        // Drop OwnedMutexGuard FIRST so the mutex is released and its Arc
+        // strong count decrements before checking Arc::strong_count.
+        drop(self.guard.take());
+        if let Some(locks) = ACCOUNT_LIFECYCLE_LOCKS.get() {
+            let mut m = crate::core::util::lock_recover(locks);
+            if m.get(&self.id).is_some_and(|l| Arc::strong_count(l) == 1) {
+                m.remove(&self.id);
+            }
         }
     }
 }
@@ -72,8 +92,7 @@ async fn connect_account_inner(
     state: Arc<AppState>,
     id: String,
 ) -> Result<crate::core::types::AccountLive, String> {
-    let lc_lock = account_lifecycle_lock(&id);
-    let lc_guard = lc_lock.lock().await;
+    let _lc_guard = LifecycleGuard::acquire(&id).await;
     let res = async {
         if state.sync.is_running(&id) {
             if let Some(live) = state
@@ -214,8 +233,6 @@ async fn connect_account_inner(
             }))
     }
     .await;
-    drop(lc_guard);
-    prune_account_lifecycle_lock(&id, lc_lock);
     res
 }
 
@@ -262,11 +279,8 @@ async fn stop_account_sync_parts(
     bus: &crate::bus::EventBus,
     id: &str,
 ) {
-    let lc_lock = account_lifecycle_lock(id);
-    let lc_guard = lc_lock.lock().await;
+    let _lc_guard = LifecycleGuard::acquire(id).await;
     stop_account_sync_parts_locked(sync, bus, id).await;
-    drop(lc_guard);
-    prune_account_lifecycle_lock(id, lc_lock);
 }
 
 async fn stop_account_sync(state: &Arc<AppState>, id: &str) {
@@ -351,8 +365,7 @@ pub(crate) async fn update_account_inner(
         .credentials
         .as_ref()
         .is_some_and(crate::accounts::has_new_credentials);
-    let lc_lock = account_lifecycle_lock(&id);
-    let lc_guard = lc_lock.lock().await;
+    let _lc_guard = LifecycleGuard::acquire(&id).await;
     let res = async {
         // Validate and persist FIRST so validation errors never disconnect a healthy live account.
         let view = crate::accounts::update_account(db, vault, input)?;
@@ -369,8 +382,6 @@ pub(crate) async fn update_account_inner(
         Ok(view)
     }
     .await;
-    drop(lc_guard);
-    prune_account_lifecycle_lock(&id, lc_lock);
     res
 }
 
@@ -413,8 +424,7 @@ pub async fn update_account(
 
 #[tauri::command]
 pub async fn delete_account(state: State<'_, Arc<AppState>>, id: String) -> Result<(), String> {
-    let lc_lock = account_lifecycle_lock(&id);
-    let lc_guard = lc_lock.lock().await;
+    let _lc_guard = LifecycleGuard::acquire(&id).await;
     if let Some(used_by) = crate::strategy::strategy_referencing_account(&state.db, &id)? {
         return Err(format!(
             "该账户正被策略 {used_by} 使用，请先修改或删除该策略后再移除账户"
@@ -501,8 +511,6 @@ pub async fn delete_account(state: State<'_, Arc<AppState>>, id: String) -> Resu
     }
     state.orders.remove_account(&id);
     state.bus.remove_account_label(&id);
-    drop(lc_guard);
-    prune_account_lifecycle_lock(&id, lc_lock);
     state.bus.log("info", "账户", format!("[账户已移除] {tag}"));
     Ok(())
 }
@@ -672,5 +680,53 @@ mod prop_tests {
                 }
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod lifecycle_guard_tests {
+    use super::{ACCOUNT_LIFECYCLE_LOCKS, LifecycleGuard};
+
+    fn has_entry(id: &str) -> bool {
+        ACCOUNT_LIFECYCLE_LOCKS
+            .get()
+            .is_some_and(|locks| crate::core::util::lock_recover(locks).contains_key(id))
+    }
+
+    #[tokio::test]
+    async fn lifecycle_guard_prunes_on_early_return_and_waits_for_contended_holder() {
+        let id = "test-lifecycle-guard-raii-early-return";
+        // Early return drops guard and prunes map entry.
+        let res: Result<(), &'static str> = async {
+            let _g = LifecycleGuard::acquire(id).await;
+            assert!(has_entry(id), "entry must exist while guard is held");
+            Err("simulated early return")
+        }
+        .await;
+        assert!(res.is_err());
+        assert!(
+            !has_entry(id),
+            "entry must be pruned after LifecycleGuard drops on early return"
+        );
+
+        // Contended second waiter keeps the map entry alive until the last holder drops.
+        let id2 = "test-lifecycle-guard-raii-contended";
+        let g1 = LifecycleGuard::acquire(id2).await;
+        assert!(has_entry(id2));
+        let waiter = tokio::spawn(async move {
+            let _g2 = LifecycleGuard::acquire(id2).await;
+            assert!(
+                has_entry(id2),
+                "entry must remain while second holder holds LifecycleGuard"
+            );
+        });
+        // Give the spawned task a moment to clone the Arc and await the mutex.
+        tokio::task::yield_now().await;
+        drop(g1);
+        let _ = waiter.await;
+        assert!(
+            !has_entry(id2),
+            "entry must be pruned once the last LifecycleGuard drops"
+        );
     }
 }

@@ -18,6 +18,9 @@ use crate::strategy::funding::{
 };
 use crate::strategy::guard::{fresh_unresolved, has_inflight_order};
 use crate::strategy::pool::effective_margin_key;
+use crate::strategy::rotation::accounting::{
+    finalize_and_record_rotation_close, CloseSource, RotationCloseRecordInput,
+};
 use crate::strategy::rotation::corridor::{
     can_safely_rebase, compute_corridor_plan_with_config, cross_corridor_fraction_with_buffer,
     is_close_corridor_breached, tighten_corridor_with_native_liq, CorridorConfig, CorridorPlan,
@@ -42,7 +45,7 @@ use crate::strategy::rotation::state_machine::{
 };
 use crate::strategy::rotation::store::{
     load_rotation_basis_history, load_rotation_state, record_rotation_basis_minute,
-    record_rotation_cycle, rotation_basis_pair_key, save_rotation_state, RotationCycleInput,
+    rotation_basis_pair_key, save_rotation_state,
 };
 use crate::strategy::rotation::timing::{BasisMidlineRing, FundingSpreadRing, TimingDecision};
 use crate::strategy::round_tracker::{record_orphan_roundtrip, OrphanRoundtripInput};
@@ -447,19 +450,6 @@ struct RunReconcileCtx<'a> {
     reason: &'a str,
 }
 
-struct CompletedCycleInput<'a> {
-    symbol: &'a str,
-    direction: Option<DirectionChoice>,
-    reason: &'a str,
-    urgent: bool,
-    opened_at_ms: Option<i64>,
-    notional_usd: f64,
-    fee_usd: f64,
-    realized_price_pnl_usd: f64,
-    accrued_funding_usd: f64,
-    now_ms: i64,
-}
-
 fn compute_reconcile_fill_tranche(input: &ReconcileFillTrancheInput) -> (f64, f64, f64) {
     let ReconcileFillTrancheInput {
         filled_a,
@@ -600,7 +590,14 @@ async fn finalize_rotation_cycle_accounting(
     state: &mut RotationState,
     ctx: FinalizeCycleAccountingCtx<'_>,
 ) {
-    let _ = reconcile_real_funding_payments(deps, inst, state, ctx.sym_a, ctx.sym_b).await;
+    if !reconcile_real_funding_payments(deps, inst, state, ctx.sym_a, ctx.sym_b).await {
+        tracing::warn!(
+            "[rotation] reconcile_real_funding_payments returned false during close accounting for {} ({} / {})",
+            inst.id,
+            ctx.sym_a,
+            ctx.sym_b
+        );
+    }
     cache.with_slot_mut(&inst.id, |s| {
         s.last_funding_reconcile_bucket = None;
         s.last_funding_reconcile_attempt_ms = None;
@@ -610,20 +607,23 @@ async fn finalize_rotation_cycle_accounting(
         cancel_both_legs_open_orders(deps, inst, ctx.sym_a, ctx.sym_b, true).await;
     }
     clear_active_symbol_and_invalidate(deps, &inst.id);
-    record_completed_rotation_cycle(
+    let plan = ctx.prev_direction.map(|d| d.label_cn()).unwrap_or("-");
+    finalize_and_record_rotation_close(
         &deps.db,
+        &deps.exec.bus,
         inst,
-        &CompletedCycleInput {
+        RotationCloseRecordInput {
             symbol: ctx.base_sym,
-            direction: ctx.prev_direction,
-            reason: ctx.reason,
+            plan,
+            close_reason: ctx.reason,
             urgent: ctx.urgent,
             opened_at_ms: ctx.prev_opened_at,
+            closed_at_ms: ctx.now_ms,
             notional_usd: ctx.notional_usd,
-            fee_usd: ctx.fee_usd,
-            realized_price_pnl_usd: ctx.realized_price_pnl_usd,
-            accrued_funding_usd: final_funding,
-            now_ms: ctx.now_ms,
+            fee_cost: ctx.fee_usd,
+            realized_pnl: ctx.realized_price_pnl_usd,
+            funding_pnl: final_funding,
+            close_source: CloseSource::Auto,
         },
     );
 }
@@ -1314,19 +1314,6 @@ pub async fn tick_rotation_strategy(
                     } else {
                         60.0
                     };
-                    deps.exec.bus.log(
-                        "info",
-                        "策略",
-                        format!(
-                            "[轮换开仓] {} {}（{}），数量 {}，{}，超时 {:.0}s",
-                            inst.display_tag(),
-                            symbol,
-                            best.direction_label,
-                            crate::core::util::fmt_num(target_qty),
-                            best.maker_leg_label,
-                            open_maker_timeout_sec
-                        ),
-                    );
                     let outcome = execute_two_leg_with_cancel(
                         &deps.exec,
                         &TwoLegExecCtx {
@@ -1338,6 +1325,7 @@ pub async fn tick_rotation_strategy(
                             order_slippage_bps: params.order_slippage_bps,
                             origin: &origin,
                             cancel_flag: Some(&cancel_flag),
+                            action_label: "轮换开仓",
                         },
                     )
                     .await;
@@ -1389,22 +1377,8 @@ pub async fn tick_rotation_strategy(
                         }
                         TwoLegOutcome::NoFill {
                             reason,
-                            stop_reason,
+                            stop_reason: _,
                         } => {
-                            let elapsed_sec =
-                                (now_ms().saturating_sub(open_started_ms) as f64) / 1000.0;
-                            deps.exec.bus.log(
-                                "info",
-                                "策略",
-                                format!(
-                                    "[轮换放弃] {} {} 零成交撤单（依据：{}，耗时 {:.1}s；详情：{}）",
-                                    inst.display_tag(),
-                                    symbol,
-                                    maker_stop_reason_label(stop_reason),
-                                    elapsed_sec,
-                                    reason
-                                ),
-                            );
                             clear_active_symbol_and_invalidate(deps, &inst.id);
                             RotationEvent::OpenAborted {
                                 now_ms: now_ms(),
@@ -1415,19 +1389,6 @@ pub async fn tick_rotation_strategy(
                             reason,
                             ref orphan_rollback,
                         } => {
-                            let elapsed_sec =
-                                (now_ms().saturating_sub(open_started_ms) as f64) / 1000.0;
-                            deps.exec.bus.log(
-                                "warn",
-                                "策略",
-                                format!(
-                                    "[轮换回滚] {} {} 单腿成交已回滚平仓（耗时 {:.1}s；原因：{}）",
-                                    inst.display_tag(),
-                                    symbol,
-                                    elapsed_sec,
-                                    reason
-                                ),
-                            );
                             maybe_record_orphan_rollback(
                                 deps,
                                 inst,
@@ -3644,6 +3605,7 @@ async fn run_close(
             order_slippage_bps: slip,
             origin: &origin,
             cancel_flag: Some(&cancel_flag),
+            action_label: "轮换平仓",
         },
     )
     .await;
@@ -3897,12 +3859,27 @@ async fn run_close(
                 Some(MakerStopReason::AdverseDrift | MakerStopReason::ToxicObi)
             ) {
                 let now_b = now_ms();
+                let mut adverse_count = 0u32;
+                let mut delay_ms = 0i64;
                 cache.with_slot_mut(&inst.id, |slot| {
                     slot.close_maker_adverse_count =
                         slot.close_maker_adverse_count.saturating_add(1);
-                    let delay_ms = close_maker_backoff_ms(slot.close_maker_adverse_count);
+                    adverse_count = slot.close_maker_adverse_count;
+                    delay_ms = close_maker_backoff_ms(adverse_count);
                     slot.close_maker_backoff_until_ms = Some(now_b + delay_ms);
                 });
+                deps.exec.bus.log(
+                    "warn",
+                    "策略",
+                    format!(
+                        "[轮换平仓退避] {} {} 触发{}，第 {} 次退避 {:.1}s",
+                        inst.display_tag(),
+                        base_sym,
+                        maker_stop_reason_label(stop_reason),
+                        adverse_count,
+                        (delay_ms as f64) / 1000.0
+                    ),
+                );
             }
             sync_protect_orders(deps, cache, inst, state, params).await;
         }
@@ -5301,20 +5278,23 @@ async fn reconcile_real_funding_payments_inner(
             sync.get_live(&inst.leg_a.account_id),
             sync.get_live(&inst.leg_b.account_id),
         ) {
-            let fa = la
-                .positions
-                .iter()
-                .find(|p| p.symbol.eq_ignore_ascii_case(sym_a))
-                .and_then(|p| p.cum_funding_usd)
-                .filter(|v| v.is_finite());
-            let fb = lb
-                .positions
-                .iter()
-                .find(|p| p.symbol.eq_ignore_ascii_case(sym_b))
-                .and_then(|p| p.cum_funding_usd)
-                .filter(|v| v.is_finite());
+            let sum_matching = |positions: &[crate::core::types::LivePosition], sym: &str| -> Option<f64> {
+                let mut found = false;
+                let mut sum = 0.0;
+                for p in positions.iter().filter(|p| p.symbol.eq_ignore_ascii_case(sym)) {
+                    if let Some(v) = p.cum_funding_usd.filter(|v| v.is_finite()) {
+                        found = true;
+                        sum += v;
+                    }
+                }
+                found.then_some(sum)
+            };
+            let fa = sum_matching(&la.positions, sym_a);
+            let fb = sum_matching(&lb.positions, sym_b);
             if let (Some(a), Some(b)) = (fa, fb) {
                 state.accrued_funding_usd = a + b;
+                let ts_now = mixed_ctx.map(|c| c.ts_ms).unwrap_or_else(now_ms);
+                state.last_funding_ts_ms = Some(state.last_funding_ts_ms.unwrap_or(ts_now).max(ts_now));
             }
         }
         return false;
@@ -5359,6 +5339,7 @@ async fn reconcile_real_funding_payments_inner(
         }
         if !pa.is_empty() && !pb.is_empty() {
             state.accrued_funding_usd = total;
+            state.last_funding_ts_ms = Some(state.last_funding_ts_ms.unwrap_or(now).max(now));
         } else {
             // Mixed-interval partial settlement: one leg posted while the other leg has not yet
             // settled. Never overwrite `accrued_funding_usd` with single-leg `total`.
@@ -5865,98 +5846,6 @@ async fn cancel_both_legs_open_orders(
             include_protect,
         ),
     );
-}
-
-/// Persist a completed rotation cycle to BOTH `rotation_cycles` and `strategy_records`
-/// (with `strategy_kind = "rotation"` and net PnL including `accrued_funding_usd`) so
-/// completed automatic cycles appear in UI 「策略记录」.
-fn record_completed_rotation_cycle(
-    db: &crate::data_engine::DataEngine,
-    inst: &StrategyInstance,
-    input: &CompletedCycleInput<'_>,
-) {
-    let CompletedCycleInput {
-        symbol,
-        direction,
-        reason,
-        urgent,
-        opened_at_ms,
-        notional_usd,
-        fee_usd,
-        realized_price_pnl_usd,
-        accrued_funding_usd,
-        now_ms,
-    } = *input;
-    let plan = direction.map(|d| d.label_cn()).unwrap_or("-");
-    let safe_notional = if notional_usd.is_finite() && notional_usd > 0.0 {
-        notional_usd
-    } else {
-        0.0
-    };
-    let safe_fee = if fee_usd.is_finite() { fee_usd } else { 0.0 };
-    let safe_price_pnl = if realized_price_pnl_usd.is_finite() {
-        realized_price_pnl_usd
-    } else {
-        0.0
-    };
-    let safe_funding = if accrued_funding_usd.is_finite() {
-        accrued_funding_usd
-    } else {
-        0.0
-    };
-    let net_pnl_usd = safe_price_pnl + safe_funding - safe_fee;
-    let return_pct = if safe_notional > 0.0 {
-        net_pnl_usd / safe_notional * 100.0
-    } else {
-        0.0
-    };
-    let detail_json = serde_json::json!({
-        "notionalUsd": safe_notional,
-        "feeUsd": safe_fee,
-        "pricePnlUsd": safe_price_pnl,
-        "accruedFundingUsd": safe_funding,
-        "netPnlUsd": net_pnl_usd,
-        "returnPct": return_pct,
-    })
-    .to_string();
-
-    let _ = record_rotation_cycle(
-        db,
-        &RotationCycleInput {
-            strategy_id: &inst.id,
-            symbol,
-            plan,
-            reason,
-            urgent,
-            dry_run: inst.record_only,
-            detail_json: Some(&detail_json),
-            now_ms,
-        },
-    );
-
-    if !inst.record_only {
-        let rec = crate::data_engine::StrategyRecord {
-            id: uuid::Uuid::new_v4().to_string(),
-            strategy_id: inst.id.clone(),
-            strategy_kind: "rotation".to_string(),
-            symbol: symbol.to_string(),
-            exchange_a: inst.leg_a.exchange_id.clone(),
-            exchange_b: inst.leg_b.exchange_id.clone(),
-            opened_at: opened_at_ms.unwrap_or(inst.created_at).min(now_ms),
-            closed_at: now_ms,
-            notional_usd: safe_notional,
-            fee_usd: safe_fee,
-            net_pnl_usd,
-            return_pct,
-            close_reason: reason.to_string(),
-        };
-        if let Err(e) = db.save_strategy_record(&rec) {
-            tracing::warn!(
-                "[rotation] failed to save strategy_record for {}: {e}",
-                inst.id
-            );
-        }
-    }
 }
 
 /// Minimum filled fraction of `close_qty` required to consider a close complete
@@ -6803,20 +6692,23 @@ mod tests {
             created_at: 1_700_000_000_000,
         };
 
-        record_completed_rotation_cycle(
+        let bus = crate::EventBus::new(16);
+        finalize_and_record_rotation_close(
             &db,
+            &bus,
             &inst,
-            &CompletedCycleInput {
+            RotationCloseRecordInput {
                 symbol: "SOL",
-                direction: Some(DirectionChoice::ShortALongB),
-                reason: "max_hold",
+                plan: DirectionChoice::ShortALongB.label_cn(),
+                close_reason: "max_hold",
                 urgent: false,
                 opened_at_ms: Some(1_700_000_000_000),
+                closed_at_ms: 1_700_003_600_000,
                 notional_usd: 10_000.0,
-                fee_usd: 2.0,
-                realized_price_pnl_usd: 5.0,
-                accrued_funding_usd: 3.5,
-                now_ms: 1_700_003_600_000,
+                realized_pnl: 5.0,
+                funding_pnl: 3.5,
+                fee_cost: 2.0,
+                close_source: CloseSource::Auto,
             },
         );
 
@@ -8227,20 +8119,22 @@ mod tests {
 
         // Persisted rotation cycle preserves negative fee so net_pnl increases by rebate.
         let env = crate::strategy::testkit::pair_env(1_000, crate::strategy::testkit::input());
-        record_completed_rotation_cycle(
+        finalize_and_record_rotation_close(
             &env.db,
+            &env.exec.bus,
             &env.instance,
-            &CompletedCycleInput {
+            RotationCloseRecordInput {
                 symbol: "BTC",
-                direction: Some(DirectionChoice::LongAShortB),
-                reason: "take_profit",
+                plan: DirectionChoice::LongAShortB.label_cn(),
+                close_reason: "take_profit",
                 urgent: false,
                 opened_at_ms: Some(1_000),
+                closed_at_ms: 2_000,
                 notional_usd: 1_000.0,
-                fee_usd: -0.5,
-                realized_price_pnl_usd: 2.0,
-                accrued_funding_usd: 0.3,
-                now_ms: 2_000,
+                realized_pnl: 2.0,
+                funding_pnl: 0.3,
+                fee_cost: -0.5,
+                close_source: CloseSource::Auto,
             },
         );
         let recs = env.db.list_strategy_records(5).unwrap_or_default();
