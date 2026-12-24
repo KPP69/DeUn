@@ -808,9 +808,13 @@ pub fn step(
                         && held_sec >= TAKE_PROFIT_MIN_HOLD_SEC
                         && notional > 0.0
                     {
-                        let gross_gain_bps = ((legs.unrealized_pnl_usd + exit_funding_usd)
-                            / notional)
-                            * 10_000.0;
+                        let exec_gross_usd = legs
+                            .executable_close_pnl_usd
+                            .filter(|v| v.is_finite())
+                            .map(|exec_pnl| exec_pnl + legs.est_round_trip_cost_usd)
+                            .unwrap_or(legs.unrealized_pnl_usd);
+                        let gross_gain_bps =
+                            ((exec_gross_usd + exit_funding_usd) / notional) * 10_000.0;
                         if gross_gain_bps >= target_bps && real_net_pnl >= 0.0 {
                             next.phase = RotationPhase::Closing;
                             next.close_urgent = true;
@@ -3331,6 +3335,65 @@ mod tests {
             &c_max[0],
             RotationCommand::StartClose { reason, urgent: false } if reason == "max_hold"
         ));
+    }
+
+    #[test]
+    fn omega_elastic_tp_uses_executable_l2_pnl_not_mark_price_spike() {
+        let params = RotationParams {
+            take_profit_min_usd: 0.0,
+            tp_buffer_bps: 0.0,
+            ..Default::default()
+        };
+        let mut holding = populated_state(RotationPhase::Holding);
+        holding.opened_at_ms = Some(10_000);
+
+        // Mark price spikes +50 USD (+166 bps), but executable L2 close PnL is only +0.5 USD
+        // (with 1.0 USD RT cost -> gross = +1.5 USD = +5 bps < target 10 bps).
+        let mut legs = hedged_legs(3_000.0);
+        legs.unrealized_pnl_usd = 50.0;
+        legs.est_round_trip_cost_usd = 1.0;
+        legs.has_executable_close_pnl = true;
+        legs.close_pnl_source = ClosePnlSource::ExecutableL2;
+        legs.executable_close_pnl_usd = Some(0.5);
+        legs.elastic_tp_bps = Some(10.0);
+
+        let (s_hold, cmds_hold) = step(
+            &holding,
+            RotationEvent::HoldingTick {
+                now_ms: 10_000 + TAKE_PROFIT_MIN_HOLD_SEC * 1_000,
+                legs,
+                step_a: 0.001,
+                step_b: 0.001,
+                corridor: None,
+                current_gross_apr_pct: Some(30.0),
+                current_net_apr_pct: Some(25.0),
+                next_funding_time_ms: None,
+                switch_migration_justified: false,
+            },
+            &params,
+        );
+        assert_eq!(s_hold.phase, RotationPhase::Holding, "mark spike must not fire omega_elastic_tp");
+        assert!(!cmds_hold.iter().any(|c| matches!(c, RotationCommand::StartClose { .. })));
+
+        // Once executable L2 close PnL reaches +3.0 USD (gross +4.0 USD = 13.3 bps >= 10 bps), it fires.
+        legs.executable_close_pnl_usd = Some(3.0);
+        let (s_close, cmds_close) = step(
+            &holding,
+            RotationEvent::HoldingTick {
+                now_ms: 10_000 + TAKE_PROFIT_MIN_HOLD_SEC * 1_000,
+                legs,
+                step_a: 0.001,
+                step_b: 0.001,
+                corridor: None,
+                current_gross_apr_pct: Some(30.0),
+                current_net_apr_pct: Some(25.0),
+                next_funding_time_ms: None,
+                switch_migration_justified: false,
+            },
+            &params,
+        );
+        assert_eq!(s_close.phase, RotationPhase::Closing);
+        assert!(cmds_close.iter().any(|c| matches!(c, RotationCommand::StartClose { reason, urgent: true } if reason == "omega_elastic_tp")));
     }
 
     #[test]

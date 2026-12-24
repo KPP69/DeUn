@@ -158,10 +158,12 @@ pub struct RotationSignalReport {
     pub active_phase: Option<String>,
 }
 
-/// Default taker/maker fee estimates when account fee tiers are left blank: strictly `0.0`.
+/// Conservative built-in `(taker, maker)` fee fractions when account fee tiers are left blank,
+/// preventing silent zero-fee distortion of EV and `AutoLowFee` role selection.
 fn default_fees_for_exchange(exchange_id: &str) -> (f64, f64) {
-    let _ = exchange_id;
-    (0.0, 0.0)
+    crate::venues::by_id(exchange_id.trim())
+        .map(|v| v.default_fees())
+        .unwrap_or((0.00050, 0.00020))
 }
 
 /// Defense-in-depth funding input builder:
@@ -282,8 +284,11 @@ fn role_aware_depth_cost_bps_with_bbo(
     if !mid4.is_finite() || mid4 <= 0.0 {
         return None;
     }
-    let long_taker_bps = ((long_buy - long_sell).max(0.0) / mid4) * 10_000.0;
-    let short_taker_bps = ((short_buy - short_sell).max(0.0) / mid4) * 10_000.0;
+    const BBO_ONLY_SLIPPAGE_BUFFER_BPS: f64 = 2.0;
+    let long_taker_bps = ((long_buy - long_sell).max(0.0) / mid4) * 10_000.0
+        + if long_bbo_only { BBO_ONLY_SLIPPAGE_BUFFER_BPS } else { 0.0 };
+    let short_taker_bps = ((short_buy - short_sell).max(0.0) / mid4) * 10_000.0
+        + if short_bbo_only { BBO_ONLY_SLIPPAGE_BUFFER_BPS } else { 0.0 };
     let stress_4x = long_taker_bps + short_taker_bps;
     if !stress_4x.is_finite() {
         return None;
@@ -612,13 +617,11 @@ fn evaluate_rotation_symbol_inner(
                 seen_qty.push(q_cand);
 
                 let notional = q_cand * mark_px;
-                // For downsized candidates (mult < 1.0), skip if below min_notional so we
-                // never downsize into an un-placeable order.
-                if mult < 1.0 {
-                    if let Some(min_n) = min_notional {
-                        if notional < min_n {
-                            continue;
-                        }
+                // Skip any tier (including mult == 1.0) below min_notional so we
+                // never select an un-placeable order size.
+                if let Some(min_n) = min_notional {
+                    if notional < min_n {
+                        continue;
                     }
                 }
 
@@ -1111,10 +1114,12 @@ pub fn analyze_rotation_signals_with_pin(ctx: &RotationSignalCtx<'_>) -> Rotatio
 
     for r in &rows {
         let hold_h = r.optimal_hold_hours.max(MIN_SURVIVAL_HOLD_HOURS);
-        let t_be = r.breakeven_hours.unwrap_or(hold_h).max(0.0);
-        let p_be_fill =
-            (1.0 - (t_be / r.diffusion_horizon_hours.max(1e-6)).clamp(0.0, 0.95)).max(0.05);
-        let v_rate = (r.target_notional_usd.max(0.0) * 2.0 * p_be_fill) / (hold_h * margin_usd);
+        let p_be_fill = crate::strategy::funding::breakeven_fill_prob(
+            r.breakeven_hours,
+            hold_h,
+            r.diffusion_horizon_hours,
+        );
+        let v_rate = (r.target_notional_usd.max(0.0) * 4.0 * p_be_fill) / (hold_h * margin_usd);
         let f_rate = (r.expected_net_bps.max(0.0) / 10_000.0) * r.target_notional_usd.max(0.0)
             / (hold_h * margin_usd);
         if r.tradable {
@@ -1140,10 +1145,12 @@ pub fn analyze_rotation_signals_with_pin(ctx: &RotationSignalCtx<'_>) -> Rotatio
 
     for r in &mut rows {
         let hold_h = r.optimal_hold_hours.max(MIN_SURVIVAL_HOLD_HOURS);
-        let t_be = r.breakeven_hours.unwrap_or(hold_h).max(0.0);
-        let p_be_fill =
-            (1.0 - (t_be / r.diffusion_horizon_hours.max(1e-6)).clamp(0.0, 0.95)).max(0.05);
-        let v_rate = (r.target_notional_usd.max(0.0) * 2.0 * p_be_fill) / (hold_h * margin_usd);
+        let p_be_fill = crate::strategy::funding::breakeven_fill_prob(
+            r.breakeven_hours,
+            hold_h,
+            r.diffusion_horizon_hours,
+        );
+        let v_rate = (r.target_notional_usd.max(0.0) * 4.0 * p_be_fill) / (hold_h * margin_usd);
         let f_rate = (r.expected_net_bps.max(0.0) / 10_000.0) * r.target_notional_usd.max(0.0)
             / (hold_h * margin_usd);
         let v_norm = median_saturate(v_rate, med_v);
@@ -1536,8 +1543,8 @@ mod tests {
             exchange_a: "lighter",
             exchange_b: "variational",
             params: &params,
-            fees_a: None, // blank -> 0.0
-            fees_b: None, // blank -> 0.0
+            fees_a: Some((0.0, 0.0)), // explicit 0/0 fee pair
+            fees_b: Some((0.0, 0.0)), // explicit 0/0 fee pair
             now_ms: now,
             pin_symbol: None,
         });

@@ -170,7 +170,7 @@ export function PairSignalPanel({ bundle, activeTab, focusSymbol, onTabChange, n
             <KvRow
               label={unfeasible ? "单腿满仓计划" : "单次往返成交量"}
               value={
-                warmup ? "—"
+                warmup || hideEv ? "—"
                   : unfeasible ? (legNotional === "—" ? "—" : `$${legNotional}（双向往返 $${volUsd}）`)
                   : volUsd === "—" ? "—" : `$${volUsd}（单腿 $${legNotional}）`
               }
@@ -268,7 +268,9 @@ export function PairSignalPanel({ bundle, activeTab, focusSymbol, onTabChange, n
               value={topCandidate ? `${displaySymbol(topCandidate.symbol)} · ${strategyKindShort(topCandidate.strategyKind)}` : "暂无合格标的"}
               sub={
                 topCandidate
-                  ? `${topCandidate.compositeScore > 0 ? `仲裁 ${fmtFixed(topCandidate.compositeScore, 1)}` : topCandidate.tier === "P" ? "独占持仓" : "等待合格信号"} · ${shouldHideEv(topCandidate) ? "—" : fmtSignedUsdEv(topCandidate.expectedNetUsd)}`
+                  ? topCandidate.tier === "P"
+                    ? `独占持仓 · ${topCandidate.triggerSummary}`
+                    : `${topCandidate.compositeScore > 0 ? `仲裁 ${fmtFixed(topCandidate.compositeScore, 1)}` : "等待合格信号"} · ${shouldHideEv(topCandidate) ? "—" : fmtSignedUsdEv(topCandidate.expectedNetUsd)}`
                   : "等待合格信号"
               }
             />

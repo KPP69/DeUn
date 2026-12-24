@@ -160,7 +160,10 @@ pub fn align_qty_pair(qty: f64, step_a: f64, step_b: f64) -> f64 {
     } else {
         match lcm_decimal(sa, sb) {
             Some(l) => l,
-            None => return 0.0,
+            None => {
+                tracing::warn!("align_qty_pair: lcm_decimal 溢出或无效 (step_a={step_a}, step_b={step_b})");
+                return 0.0;
+            }
         }
     };
     align_down(q, lcm).to_f64().unwrap_or(0.0)

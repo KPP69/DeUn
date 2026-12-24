@@ -994,11 +994,30 @@ pub async fn tick_rotation_strategy(
             let timing_candidates = match timing_candidates {
                 Ok(rows) => rows,
                 Err(spike_note) => {
+                    deps.pair_leases.clear_bid(
+                        &inst.leg_a.account_id,
+                        &inst.leg_b.account_id,
+                        &inst.id,
+                    );
                     let note = spike_note.as_deref().unwrap_or("暂无满足门槛的可交易标的");
                     clear_wait_and_defer(deps, cache, inst, &mut state, note, ts).await;
                     return;
                 }
             };
+            if let Some(top) = timing_candidates.first() {
+                deps.pair_leases.update_top_bid_at(
+                    &inst.leg_a.account_id,
+                    &inst.leg_b.account_id,
+                    crate::strategy::arbiter::LeaseBidInput {
+                        strategy_id: &inst.id,
+                        kind: &inst.kind,
+                        symbol: &top.symbol,
+                        score: top.rank_score,
+                        actionable_now: master_on && !inst.record_only,
+                    },
+                    ts,
+                );
+            }
 
             // When a sibling strategy in the same AB pair holds the exclusive position lease,
             // stay strictly read-only (keep basis rings warm) and clear all wait timers so

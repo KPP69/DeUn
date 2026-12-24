@@ -212,6 +212,11 @@ pub trait Venue: Send + Sync {
         let _ = (http, row);
         Ok(())
     }
+    /// Conservative default `(taker, maker)` fee fractions used when an account has no custom
+    /// fee tier configured, preventing silent zero-fee distortion in strategy EV calculations.
+    fn default_fees(&self) -> (f64, f64) {
+        (0.00050, 0.00020)
+    }
     /// Fetch exchange server epoch milliseconds (dedicated time endpoint or HTTP `Date` header).
     async fn fetch_server_time_ms(&self, http: &reqwest::Client) -> Result<i64, String> {
         let _ = http;

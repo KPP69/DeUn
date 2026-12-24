@@ -327,6 +327,9 @@ impl LighterVenue {
 
 #[async_trait]
 impl Venue for LighterVenue {
+    fn default_fees(&self) -> (f64, f64) {
+        (0.00020, 0.00000)
+    }
     fn id(&self) -> &'static str {
         self.id
     }

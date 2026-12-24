@@ -210,6 +210,9 @@ pub static ENTROPY: HyperliquidVenue = HyperliquidVenue {
 
 #[async_trait]
 impl Venue for HyperliquidVenue {
+    fn default_fees(&self) -> (f64, f64) {
+        (0.00045, 0.00015)
+    }
     fn id(&self) -> &'static str {
         self.id
     }

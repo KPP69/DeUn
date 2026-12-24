@@ -387,10 +387,29 @@ impl Drop for PendingLeaseGuard<'_> {
     }
 }
 
+/// Freshness TTL (ms) for a strategy's published top Tier-A bid on an AB pair.
+pub const LEASE_BID_TTL_MS: i64 = 3_000;
+/// Maximum priority yield window (ms) during which a lower-scoring strategy yields
+/// a vacant AB-pair lease to a higher-scoring sibling before acquiring normally (deadlock-free).
+pub const LEASE_BID_YIELD_WINDOW_MS: i64 = 1_500;
+
+/// Lightweight cross-strategy intent bid published to `PairLeaseManager` (zero strategy coupling).
+#[derive(Clone, Debug, PartialEq)]
+pub struct LeaseBid {
+    pub strategy_id: String,
+    pub kind: String,
+    pub symbol: String,
+    pub score: f64,
+    pub actionable_now: bool,
+    pub first_seen_at_ms: i64,
+    pub updated_at_ms: i64,
+}
+
 /// Thread-safe in-memory Position Lease manager keyed by `canonical_pair_key(acc_a, acc_b)`.
 #[derive(Debug, Default)]
 pub struct PairLeaseManager {
     leases: Mutex<HashMap<String, PositionLease>>,
+    bids: Mutex<HashMap<String, HashMap<String, LeaseBid>>>,
 }
 
 /// Request payload for acquiring an exclusive AB-leg position lease.
@@ -405,9 +424,70 @@ pub struct LeaseAcquireRequest<'a> {
     pub record_only: bool,
 }
 
+/// Borrowed input payload for publishing a strategy's top Tier-A lease bid.
+#[derive(Clone, Copy, Debug)]
+pub struct LeaseBidInput<'a> {
+    pub strategy_id: &'a str,
+    pub kind: &'a str,
+    pub symbol: &'a str,
+    pub score: f64,
+    pub actionable_now: bool,
+}
+
 impl PairLeaseManager {
     pub fn new() -> Arc<Self> {
         Arc::new(Self::default())
+    }
+
+    /// Publish or refresh a strategy's top Tier-A bid for an AB pair at `now`.
+    pub fn update_top_bid_at(
+        &self,
+        acc_a: &str,
+        acc_b: &str,
+        bid: LeaseBidInput<'_>,
+        now: i64,
+    ) {
+        let key = canonical_pair_key(acc_a, acc_b);
+        let mut all = lock_recover(&self.bids);
+        let pair_bids = all.entry(key).or_default();
+        if !bid.actionable_now || !bid.score.is_finite() || bid.score <= 0.0 {
+            pair_bids.remove(bid.strategy_id);
+            return;
+        }
+        let first_seen_at_ms = pair_bids
+            .get(bid.strategy_id)
+            .filter(|prev| now.saturating_sub(prev.updated_at_ms) <= LEASE_BID_TTL_MS)
+            .map(|prev| prev.first_seen_at_ms)
+            .unwrap_or(now);
+        pair_bids.insert(
+            bid.strategy_id.to_string(),
+            LeaseBid {
+                strategy_id: bid.strategy_id.to_string(),
+                kind: bid.kind.to_string(),
+                symbol: bid.symbol.to_string(),
+                score: bid.score,
+                actionable_now: bid.actionable_now,
+                first_seen_at_ms,
+                updated_at_ms: now,
+            },
+        );
+    }
+
+    /// Publish or refresh a strategy's top Tier-A bid using the current wall clock.
+    pub fn update_top_bid(&self, acc_a: &str, acc_b: &str, bid: LeaseBidInput<'_>) {
+        self.update_top_bid_at(acc_a, acc_b, bid, now_ms());
+    }
+
+    /// Remove a strategy's active bid for an AB pair.
+    pub fn clear_bid(&self, acc_a: &str, acc_b: &str, strategy_id: &str) {
+        let key = canonical_pair_key(acc_a, acc_b);
+        let mut all = lock_recover(&self.bids);
+        if let Some(pair_bids) = all.get_mut(&key) {
+            pair_bids.remove(strategy_id);
+            if pair_bids.is_empty() {
+                all.remove(&key);
+            }
+        }
     }
 
     #[inline]
@@ -640,6 +720,40 @@ impl PairLeaseManager {
                 "锁仓暂停：{owner_label} 持仓 {} 中",
                 existing.symbol
             ));
+        }
+        // Arbiter-aware priority yield: when vacant, yield briefly (up to LEASE_BID_YIELD_WINDOW_MS)
+        // if a sibling strategy in the same AB pair holds a fresh, strictly higher-scoring Tier-A bid.
+        {
+            let mut all_bids = lock_recover(&self.bids);
+            if let Some(pair_bids) = all_bids.get_mut(&key) {
+                pair_bids.retain(|_, b| now.saturating_sub(b.updated_at_ms) <= LEASE_BID_TTL_MS);
+                let my_score = pair_bids
+                    .get(req.strategy_id)
+                    .filter(|b| b.actionable_now && b.score.is_finite())
+                    .map(|b| b.score)
+                    .unwrap_or(0.0);
+                if let Some(rival) = pair_bids
+                    .values()
+                    .filter(|b| {
+                        b.strategy_id != req.strategy_id
+                            && b.actionable_now
+                            && b.score.is_finite()
+                            && b.score > my_score + 1e-6
+                            && now.saturating_sub(b.first_seen_at_ms) < LEASE_BID_YIELD_WINDOW_MS
+                    })
+                    .max_by(|a, b| {
+                        a.score
+                            .partial_cmp(&b.score)
+                            .unwrap_or(std::cmp::Ordering::Equal)
+                    })
+                {
+                    let rival_label = strategy_kind_label(&rival.kind);
+                    return Err(format!(
+                        "仲裁礼让：{rival_label} {} 更高分 ({:.1} > {:.1}) 优先抢占中",
+                        rival.symbol, rival.score, my_score
+                    ));
+                }
+            }
         }
         let lease = PositionLease {
             owner_strategy_id: req.strategy_id.to_string(),
@@ -1438,11 +1552,16 @@ pub fn adapt_rotation_candidates_with_holding(
                     72.0,
                     4.0,
                 );
+                let p_be_fill = crate::strategy::funding::breakeven_fill_prob(
+                    r.breakeven_hours,
+                    hold_h,
+                    r.diffusion_horizon_hours,
+                );
                 let (rv, rp) = compute_efficiency_rates(
                     expected_net_usd,
                     required_margin_usd,
                     hold_h,
-                    expected_volume_usd,
+                    expected_volume_usd * p_be_fill,
                 );
                 (Some(hold_h), Some(rv), Some(rp))
             };
@@ -1519,6 +1638,8 @@ pub fn adapt_rotation_candidates_with_holding(
                     (Some(notional), None) => format!("持仓 ${notional:.0}/腿"),
                     _ => format!("{} · 持仓中", r.direction_label),
                 }
+            } else if missing_depth {
+                format!("{} · 实时盘口缺失", r.direction_label)
             } else if unfeasible {
                 format!("{} · 费差+{spread_str}/差{}", r.direction_label, fmt_num1(deficit_bps))
             } else {
@@ -1689,10 +1810,11 @@ pub fn rank_arbiter_candidates(
         let pos_profits: Vec<f64> = best_per_strategy
             .values()
             .filter_map(|&i| all[i].r_profit)
-            .filter(|&v| v.is_finite() && v > 0.0)
+            .filter(|&v| v.is_finite())
+            .map(|v| v.max(0.1))
             .collect();
         let mp = if !pos_profits.is_empty() {
-            let log_sum: f64 = pos_profits.iter().map(|v| v.max(1e-9).ln()).sum();
+            let log_sum: f64 = pos_profits.iter().map(|v| v.ln()).sum();
             fin_or_zero((log_sum / pos_profits.len() as f64).exp())
         } else {
             0.0
@@ -1706,7 +1828,7 @@ pub fn rank_arbiter_candidates(
         let sp = saturation_score(c.r_profit.unwrap_or(0.0), m_profit);
         c.s_vol = sv;
         c.s_profit = sp;
-        c.composite_score = if c.tier == "A" || c.tier == "P" || c.tier == "B" {
+        c.composite_score = if c.tier == "A" {
             100.0 * (ARBITER_WEIGHT_VOL * sv + ARBITER_WEIGHT_PROFIT * sp)
         } else {
             0.0
@@ -1770,10 +1892,16 @@ pub fn rank_arbiter_candidates(
                 .then_with(|| b.r_vol.unwrap_or(0.0).total_cmp(&a.r_vol.unwrap_or(0.0)))
                 .then_with(|| a.symbol.cmp(&b.symbol))
         } else if a.tier == "C" {
-            let a_pos = a.expected_net_usd > 0.0 && a.expected_hold_hours.is_some_and(|h| h > 0.0);
-            let b_pos = b.expected_net_usd > 0.0 && b.expected_hold_hours.is_some_and(|h| h > 0.0);
-            b_pos
-                .cmp(&a_pos)
+            let is_missing = |c: &ArbiterCandidate| {
+                c.status_label == "缺盘口" || c.status_label == "深度缺"
+            };
+            let a_miss = is_missing(a);
+            let b_miss = is_missing(b);
+            let a_pos = !a_miss && a.expected_net_usd > 0.0 && a.expected_hold_hours.is_some_and(|h| h > 0.0);
+            let b_pos = !b_miss && b.expected_net_usd > 0.0 && b.expected_hold_hours.is_some_and(|h| h > 0.0);
+            a_miss
+                .cmp(&b_miss)
+                .then_with(|| b_pos.cmp(&a_pos))
                 .then_with(|| {
                     if a_pos && b_pos {
                         b.r_profit
@@ -1894,6 +2022,65 @@ mod tests {
         assert_eq!(k1_ranked[1].symbol, "SOL");
         assert!(k1_ranked[0].composite_score > 55.0);
         assert!(k1_ranked[1].composite_score < 35.0);
+    }
+
+    #[test]
+    fn pair_lease_manager_yields_to_higher_scoring_sibling_then_expires_deadlock_free() {
+        let mgr = PairLeaseManager::new();
+        let t0 = 100_000;
+        // Rotation publishes a higher-scoring Tier-A bid (score 42.0) on the pair.
+        mgr.update_top_bid_at("acc_a", "acc_b", LeaseBidInput { strategy_id: "rot_1", kind: "rotation", symbol: "MU", score: 42.0, actionable_now: true }, t0);
+        // Spread publishes a lower-scoring bid (score 12.0) and attempts to acquire within yield window.
+        mgr.update_top_bid_at("acc_a", "acc_b", LeaseBidInput { strategy_id: "spr_1", kind: "spread", symbol: "INJ", score: 12.0, actionable_now: true }, t0 + 100);
+        let req_spread = LeaseAcquireRequest {
+            acc_a: "acc_a",
+            acc_b: "acc_b",
+            strategy_id: "spr_1",
+            kind: "spread",
+            symbol: "INJ",
+            master_enabled: true,
+            record_only: false,
+        };
+        let err = mgr.try_acquire_pending_at(req_spread, t0 + 500).unwrap_err();
+        assert!(err.contains("仲裁礼让"), "expected priority yield, got {err}");
+
+        // Higher-scoring rotation can acquire immediately without yielding.
+        let req_rot = LeaseAcquireRequest {
+            acc_a: "acc_a",
+            acc_b: "acc_b",
+            strategy_id: "rot_1",
+            kind: "rotation",
+            symbol: "MU",
+            master_enabled: true,
+            record_only: false,
+        };
+        {
+            let guard = mgr.try_acquire_pending_at(req_rot, t0 + 600).expect("higher bidder acquires");
+            drop(guard); // auto-releases uncommitted
+        }
+
+        // After LEASE_BID_YIELD_WINDOW_MS (1500ms) elapses without rotation taking the lease,
+        // spread acquires cleanly without deadlock even if rotation refreshes its bid.
+        mgr.update_top_bid_at("acc_a", "acc_b", LeaseBidInput { strategy_id: "rot_1", kind: "rotation", symbol: "MU", score: 42.0, actionable_now: true }, t0 + 1_600);
+        let guard = mgr
+            .try_acquire_pending_at(req_spread, t0 + LEASE_BID_YIELD_WINDOW_MS + 100)
+            .expect("yield window expiry must prevent deadlock");
+        drop(guard);
+    }
+
+    #[test]
+    fn missing_depth_ranks_below_negative_ev_fresh_book_and_never_leaks_zero_apr() {
+        let mut fresh_neg = make_cand("rotation", "SOXS", "C", 0.0, 0.0);
+        fresh_neg.expected_net_usd = -0.06;
+        fresh_neg.expected_hold_hours = None;
+        fresh_neg.status_label = "无法回本".to_string();
+        let mut missing = make_cand("rotation", "AAPL", "C", 0.0, 0.0);
+        missing.expected_net_usd = 0.0;
+        missing.expected_hold_hours = None;
+        missing.status_label = "缺盘口".to_string();
+        let (_, active, _) = rank_arbiter_candidates(vec![missing, fresh_neg]);
+        assert_eq!(active[0].symbol, "SOXS", "fresh-book negative EV must rank above missing_depth");
+        assert_eq!(active[1].symbol, "AAPL");
     }
 
     #[test]

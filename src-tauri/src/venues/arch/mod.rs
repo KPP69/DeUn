@@ -272,6 +272,9 @@ fn normalize_hex_32_lower(bytes: &[u8; 32]) -> String {
 
 #[async_trait]
 impl Venue for ArchVenue {
+    fn default_fees(&self) -> (f64, f64) {
+        (0.00050, 0.00050)
+    }
     fn id(&self) -> &'static str {
         "arch"
     }

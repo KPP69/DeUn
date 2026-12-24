@@ -429,6 +429,19 @@ pub fn compute_maker_timeout_sec(
 /// Outlier-resistant median saturation mapping `[0, +inf) -> [0, 1)`.
 /// Maps `val == median` to `0.5`, preventing a single extreme squeeze from
 /// compressing all other candidates' normalized scores toward `0.0`.
+/// Probability of surviving to breakeven before corridor diffusion (`[0.05, 1.0]`).
+/// Shared SSOT between `rotation/signal.rs` and `arbiter.rs` so turnover efficiency never diverges.
+#[inline]
+pub fn breakeven_fill_prob(
+    breakeven_hours: Option<f64>,
+    optimal_hold_hours: f64,
+    diffusion_horizon_hours: f64,
+) -> f64 {
+    let hold_h = optimal_hold_hours.max(MIN_SURVIVAL_HOLD_HOURS);
+    let t_be = breakeven_hours.unwrap_or(hold_h).max(0.0);
+    (1.0 - (t_be / diffusion_horizon_hours.max(1e-6)).clamp(0.0, 0.95)).max(0.05)
+}
+
 pub fn median_saturate(val: f64, median: f64) -> f64 {
     if !val.is_finite() || val <= 0.0 {
         return 0.0;
@@ -443,13 +456,14 @@ pub fn median_saturate(val: f64, median: f64) -> f64 {
 /// pairs can achieve lossless high-velocity turnover without artificial 15-minute throttling.
 pub const MIN_SURVIVAL_HOLD_HOURS: f64 = 1.0 / 12.0;
 
-/// Maximum survival evaluation & automatic holding horizon cap in hours (`24h`), aligned with
-/// `auto_hold_max = 1440m` so execution never force-closes a feasible trade before breakeven.
-pub const MAX_SURVIVAL_HOLD_HOURS: f64 = 24.0;
+/// Maximum survival evaluation & automatic holding horizon cap in hours (`48h`).
+/// Delta-neutral corridor rebalances are turnover events rather than total loss,
+/// so allowing up to 48h prevents artificial deadlocks on normal 25%-55% APR spreads.
+pub const MAX_SURVIVAL_HOLD_HOURS: f64 = 48.0;
 
-/// Conservative online funding-spread decay hazard rate (`h^-1`) when no next-interval preview
-/// is published (`0.06/h` ≈ 11.5h half-life).
-pub const DEFAULT_DECAY_LAMBDA_NO_NEXT: f64 = 0.06;
+/// Balanced online funding-spread decay hazard rate (`h^-1`) when no next-interval preview
+/// is published (`0.03/h` ≈ 23.1h half-life).
+pub const DEFAULT_DECAY_LAMBDA_NO_NEXT: f64 = 0.03;
 
 /// Unified online basis-volatility & 1h mark-volatility risk inputs shared by
 /// `rotation/signal.rs` and `rotation/exec.rs` so entry gating and signal scoring never diverge.
@@ -494,9 +508,9 @@ pub fn estimate_funding_decay_lambda(
         Some(ns) if ns.is_finite() && gross_spread_1h_bps.is_finite() && gross_spread_1h_bps > 0.0 => {
             if ns < gross_spread_1h_bps {
                 let ratio = (ns / gross_spread_1h_bps).clamp(0.05, 1.0);
-                (-ratio.ln() / dt_h).clamp(0.04, 2.0)
+                (-ratio.ln() / dt_h).clamp(0.02, 2.0)
             } else {
-                0.04
+                0.02
             }
         }
         _ => DEFAULT_DECAY_LAMBDA_NO_NEXT,
@@ -588,11 +602,11 @@ pub fn evaluate_survival_ev(input: &SurvivalEvInput) -> SurvivalEvEval {
         0.05
     };
 
-    // Brownian median first-passage survival horizon (~0.75 * d^2 / sigma^2, q50 ≈ 0.7575),
-    // capped at MAX_SURVIVAL_HOLD_HOURS (24h) to stay strictly aligned with `auto_hold_max`.
+    // Delta-neutral corridor survival horizon (1.5 * d^2 / sigma^2, capped at 48h):
+    // single-leg corridor touches trigger hedged rebalances rather than principal wipeout.
     let ratio = d_close / sig_m;
     let h_diff_hours =
-        (0.75 * ratio * ratio).clamp(MIN_SURVIVAL_HOLD_HOURS, MAX_SURVIVAL_HOLD_HOURS);
+        (1.5 * ratio * ratio).clamp(MIN_SURVIVAL_HOLD_HOURS, MAX_SURVIVAL_HOLD_HOURS);
 
     let carry_at = |t_h: f64| -> f64 {
         let raw = if lam > 1e-9 {
@@ -703,19 +717,40 @@ pub fn evaluate_survival_ev(input: &SurvivalEvInput) -> SurvivalEvEval {
         let steps = 16usize;
         let log_lo = search_lo.ln();
         let log_hi = h_diff_hours.ln();
-        for i in 0..=steps {
+        let mut prev_t = search_lo;
+        let ev0 = ev_at(search_lo);
+        if ev0 >= 0.0 {
+            first_nonneg_t = Some(search_lo);
+        }
+        if ev0 > best_ev {
+            best_ev = ev0;
+            best_t = search_lo;
+        }
+        for i in 1..=steps {
             let frac = i as f64 / steps as f64;
             let t = (log_lo + frac * (log_hi - log_lo))
                 .exp()
                 .clamp(search_lo, h_diff_hours);
             let ev = ev_at(t);
             if ev >= 0.0 && first_nonneg_t.is_none() {
-                first_nonneg_t = Some(t);
+                // Refine crossing on [prev_t, t] via 20-step bisection (<1e-5 h precision).
+                let mut lo = prev_t;
+                let mut hi = t;
+                for _ in 0..20 {
+                    let mid = 0.5 * (lo + hi);
+                    if ev_at(mid) >= 0.0 {
+                        hi = mid;
+                    } else {
+                        lo = mid;
+                    }
+                }
+                first_nonneg_t = Some(hi);
             }
             if ev > best_ev {
                 best_ev = ev;
                 best_t = t;
             }
+            prev_t = t;
         }
     }
 
@@ -886,6 +921,23 @@ mod tests {
             resolve_maker_role_with_caps(MakerFeeRole::AutoLowFee, &z, &z, true, true),
             MakerFeeRole::None
         );
+    }
+
+    #[test]
+    fn calibrated_survival_ev_clears_normal_35pct_apr_and_bisects_precisely() {
+        // 35% APR ≈ 0.40 bps/h; 4.6 bps fee + 1.0 bps depth = 5.6 bps c_eff.
+        let ev = evaluate_survival_ev(&SurvivalEvInput {
+            s_1h_bps: 0.40,
+            c_eff_bps: 5.6,
+            lambda_f: DEFAULT_DECAY_LAMBDA_NO_NEXT,
+            sigma_basis_bps: 2.0,
+            kappa_b: 1.0,
+            close_corridor_pct: 1.8,
+            sigma_mark_1h_pct: 0.45,
+        });
+        assert!(ev.feasible, "35% APR at 5.6 bps cost must be feasible, got {ev:?}");
+        assert!(ev.expected_net_bps >= 0.0);
+        assert!(ev.optimal_hold_hours <= MAX_SURVIVAL_HOLD_HOURS);
     }
 
     #[test]

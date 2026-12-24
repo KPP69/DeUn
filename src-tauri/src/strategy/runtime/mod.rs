@@ -731,7 +731,14 @@ async fn run_strategy_actor(
             break;
         }
         if inst.kind == "rotation" {
+            const ROTATION_BOOK_MIN_INTERVAL: Duration = Duration::from_millis(200);
+            let tick_started = std::time::Instant::now();
             run_one_instance(&deps, &inst, now_ms()).await;
+            let notify_a = (!inst.leg_a.exchange_id.is_empty())
+                .then(|| deps.exec.bus.exchange_book_notify(&inst.leg_a.exchange_id));
+            let notify_b = (!inst.leg_b.exchange_id.is_empty())
+                .then(|| deps.exec.bus.exchange_book_notify(&inst.leg_b.exchange_id));
+            let mut book_woke = false;
             tokio::select! {
                 changed = cfg_rx.changed() => {
                     if changed.is_err() || cfg_rx.borrow().is_none() {
@@ -739,6 +746,35 @@ async fn run_strategy_actor(
                     }
                 }
                 _ = rotation_tick.tick() => {}
+                _ = async {
+                    match (&notify_a, &notify_b) {
+                        (Some(na), Some(nb)) => {
+                            tokio::select! {
+                                _ = na.notified() => {}
+                                _ = nb.notified() => {}
+                            }
+                        }
+                        (Some(na), None) => na.notified().await,
+                        (None, Some(nb)) => nb.notified().await,
+                        (None, None) => std::future::pending::<()>().await,
+                    }
+                } => {
+                    book_woke = true;
+                }
+            }
+            if book_woke {
+                let elapsed = tick_started.elapsed();
+                if elapsed < ROTATION_BOOK_MIN_INTERVAL {
+                    let wait = ROTATION_BOOK_MIN_INTERVAL - elapsed;
+                    tokio::select! {
+                        changed = cfg_rx.changed() => {
+                            if changed.is_err() || cfg_rx.borrow().is_none() {
+                                break;
+                            }
+                        }
+                        _ = tokio::time::sleep(wait) => {}
+                    }
+                }
             }
             continue;
         }

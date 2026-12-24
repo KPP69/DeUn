@@ -246,6 +246,10 @@ pub fn is_master_enabled_for_instance(db: &DataEngine, inst: &StrategyInstance) 
         if let Some(p) = pairs.iter().find(|p| p.id == pid) {
             return p.master_enabled;
         }
+        // Fail-closed: a strategy explicitly bound to a pair_id whose record is missing
+        // must never silently bypass the master breaker.
+        tracing::warn!("策略 {} 绑定的策略组 {} 不存在，fail-closed 暂停新开仓", inst.id, pid);
+        return false;
     }
     let key = canonical_pair_key(&inst.leg_a.account_id, &inst.leg_b.account_id);
     pairs

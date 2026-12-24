@@ -781,6 +781,8 @@ fn compute_pair_stats(
     points: &[(i64, f64, f64, f64)],
     now: i64,
     fees_bps: f64,
+    min_upper_bps: Option<f64>,
+    min_lower_bps: Option<f64>,
 ) -> PairWindowStats {
     let mut closes: Vec<f64> = points.iter().map(|p| p.1).collect();
     let midline = round1(median_in_place(&mut closes));
@@ -800,11 +802,13 @@ fn compute_pair_stats(
     let days = (n as f64 / 1440.0).max(1.0 / 1440.0);
     let mut sell_hits = 0usize;
     let mut buy_hits = 0usize;
+    let sell_thresh = min_upper_bps.filter(|v| v.is_finite() && *v > 0.0).unwrap_or(upper);
+    let buy_thresh = min_lower_bps.filter(|v| v.is_finite() && *v > 0.0).unwrap_or(lower);
     for i in 0..n {
-        if upper > 0.0 && sell_rooms[i] >= upper {
+        if sell_thresh > 0.0 && sell_rooms[i] >= sell_thresh {
             sell_hits += 1;
         }
-        if lower > 0.0 && buy_rooms[i] >= lower {
+        if buy_thresh > 0.0 && buy_rooms[i] >= buy_thresh {
             buy_hits += 1;
         }
     }
@@ -882,7 +886,7 @@ pub fn analyze_premium(
         .iter()
         .map(|r| (r.minute_ts, r.premium_close, r.sell_edge_max, r.buy_edge_max))
         .collect();
-    let stats = compute_pair_stats(&pts, now, fees_bps);
+    let stats = compute_pair_stats(&pts, now, fees_bps, None, None);
     if stats.drifting {
         warnings.push(format!(
             "中枢漂移 {:.1} bps（超阈值），当前暂停开新仓",
@@ -1009,7 +1013,7 @@ pub fn rolling_profile_with_thresholds(
                 ));
                 return None;
             }
-            let stats = compute_pair_stats(&pts, now, fees);
+            let stats = compute_pair_stats(&pts, now, fees, Some(min_upper), Some(min_lower));
             let qualified = stats.upper >= min_upper && stats.lower >= min_lower && !stats.drifting;
             let prof = RollingProfile {
                 midline_bps: stats.midline,
@@ -1055,8 +1059,8 @@ pub(crate) fn rank_pool_scores(items: &[(f64, f64, &str)]) -> Vec<(usize, f64, f
     let freq_pcts = percentile_scores(&freq_vals);
     let mut out: Vec<(usize, f64, f64, f64)> = (0..items.len())
         .map(|i| {
-            let sp = space_pcts[i];
-            let fq = freq_pcts[i];
+            let sp = if items[i].0 > 0.0 { space_pcts[i] } else { space_pcts[i] * 0.20 };
+            let fq = if items[i].1 > 0.0 { freq_pcts[i] } else { 0.0 };
             (i, sp, fq, 0.5 * sp + 0.5 * fq)
         })
         .collect();
@@ -1186,7 +1190,7 @@ pub fn analyze_auto_pool(
             .iter()
             .map(|r| (r.minute_ts, r.premium_close, r.sell_edge_max, r.buy_edge_max))
             .collect();
-        let stats = compute_pair_stats(&pts, now, fees);
+        let stats = compute_pair_stats(&pts, now, fees, Some(min_upper), Some(min_lower));
         let tiers = compute_trigger_tiers(&stats.sell_rooms, &stats.buy_rooms, stats.days);
         let upper_ok = stats.upper >= min_upper;
         let lower_ok = stats.lower >= min_lower;
