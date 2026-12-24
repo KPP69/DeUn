@@ -275,7 +275,7 @@ fn parse_arch_markets(
 
         let initial_margin_ppm = parse_u64_field(m, "initial_margin_ppm").unwrap_or(0);
         let max_leverage =
-            (initial_margin_ppm > 0).then(|| 1_000_000.0 / initial_margin_ppm as f64);
+            (initial_margin_ppm > 0).then_some(1_000_000.0 / initial_margin_ppm as f64);
         let maintenance_margin_fraction = parse_u64_field(m, "maintenance_margin_ppm")
             .filter(|&ppm| ppm > 0)
             .map(|ppm| ppm as f64 / 1_000_000.0);

@@ -2961,7 +2961,7 @@ fn compute_flat_close_totals(
     let prev_fee = cached_pnl
         .and_then(|(_, f)| f)
         .filter(|f| f.is_finite())
-        .unwrap_or_else(|| prev_notional * (fallback_fee_bps / 10_000.0));
+        .unwrap_or(prev_notional * (fallback_fee_bps / 10_000.0));
     (prev_notional, prev_fee, prev_upnl)
 }
 

@@ -496,8 +496,8 @@ pub async fn delete_account(state: State<'_, Arc<AppState>>, id: String) -> Resu
                 "该账户仍有在途/未平挂单，请先撤单后再删除".to_string(),
             ));
         }
-        let vault = state.vault.store().map_err(&abort_after_disconnect)?;
-        crate::accounts::delete_account(&state.db, vault, &id).map_err(&abort_after_disconnect)?;
+        let vault = state.vault.store().map_err(abort_after_disconnect)?;
+        crate::accounts::delete_account(&state.db, vault, &id).map_err(abort_after_disconnect)?;
     }
     state.orders.remove_account(&id);
     state.bus.remove_account_label(&id);

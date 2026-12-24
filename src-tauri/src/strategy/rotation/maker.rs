@@ -1001,7 +1001,7 @@ pub fn weighted_fill_vwap(
     match (valid_1, valid_2) {
         (Some((q1, p1)), Some((q2, p2))) => {
             let denom = q1 + q2;
-            (denom.is_finite() && denom > 0.0).then(|| (q1 * p1 + q2 * p2) / denom)
+            (denom.is_finite() && denom > 0.0).then_some((q1 * p1 + q2 * p2) / denom)
         }
         (Some((_, p1)), None) => Some(p1),
         (None, Some((_, p2))) => Some(p2),

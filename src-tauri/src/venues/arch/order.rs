@@ -292,7 +292,7 @@ pub(crate) fn parse_place_order_response(
         VenueError::UnknownOutcome(format!("Arch 累计成交 lots 超出 i64 范围：{filled_lots}"))
     })?;
     let filled_quantity = lots_to_qty(filled_lots_i64, spec.lots_per_unit);
-    let average_fill_price = (filled_quantity > 0.0).then(|| notional_sum / filled_quantity);
+    let average_fill_price = (filled_quantity > 0.0).then_some(notional_sum / filled_quantity);
     let status = match status_str.as_str() {
         "filled" => OrderStatus::Filled,
         "resting" | "open" => {
