@@ -361,6 +361,7 @@ pub struct WsTransportProfile {
     pub degraded_after: Duration,
     pub silence_disconnect: Duration,
     pub degraded_poll_interval: Duration,
+    pub degraded_poll_label: &'static str,
     pub healthy_active_poll: Duration,
     pub healthy_idle_poll: Duration,
 }
@@ -374,6 +375,7 @@ impl WsTransportProfile {
         degraded_after: crate::net::ws::WS_DEGRADED_AFTER,
         silence_disconnect: crate::net::ws::WS_SILENCE_DISCONNECT,
         degraded_poll_interval: Duration::from_secs(1),
+        degraded_poll_label: "1s",
         healthy_active_poll: Duration::from_secs(30),
         healthy_idle_poll: Duration::from_secs(120),
     };
@@ -882,6 +884,8 @@ mod tests {
                 crate::reconcile::AccountReconcileLoop {
                     account_id: "acc-1",
                     poll_interval: Duration::from_millis(20),
+                    healthy_active_poll: Duration::from_secs(30),
+                    healthy_idle_poll: Duration::from_secs(120),
                     running: &r2,
                     wake: &w2,
                     stop: &s2,
@@ -1451,6 +1455,8 @@ pub(crate) use impl_account_ws_lifecycle;
 /// all fields remain crate-private.
 pub struct VenueBase {
     pub(crate) id: String,
+    pub(crate) venue_label: &'static str,
+    pub(crate) transport: WsTransportProfile,
     pub(crate) account_id: String,
     pub(crate) bus: crate::bus::EventBus,
     pub(crate) live: Arc<std::sync::RwLock<HashMap<String, crate::core::types::AccountLive>>>,
@@ -1481,6 +1487,8 @@ impl VenueBase {
     ) -> Self {
         Self {
             id: id.to_string(),
+            venue_label: "",
+            transport: WsTransportProfile::STANDARD,
             account_id,
             bus,
             live,
@@ -1499,6 +1507,26 @@ impl VenueBase {
         }
     }
 
+    pub fn from_venue(venue: &dyn crate::venues::Venue, ctx: &crate::venues::VenueCtx) -> Self {
+        let profile = venue.transport_profile();
+        let mut base = Self::new(
+            venue.id(),
+            ctx.account_id.clone(),
+            ctx.bus.clone(),
+            ctx.live.clone(),
+            ctx.orders.clone(),
+            ctx.reconcile.clone(),
+        );
+        base.venue_label = venue.display_name();
+        base.transport = profile;
+        base.ws_state = Mutex::new(AccountWsState::new(
+            profile.degraded_after,
+            profile.silence_disconnect,
+        ));
+        base
+    }
+
+    #[cfg(test)]
     pub fn from_ctx(id: &str, ctx: &crate::venues::VenueCtx) -> Self {
         Self::new(
             id,
@@ -1510,6 +1538,7 @@ impl VenueBase {
         )
     }
 
+    #[cfg(test)]
     pub fn with_ws_thresholds(
         mut self,
         degraded_after: Duration,
@@ -1517,6 +1546,19 @@ impl VenueBase {
     ) -> Self {
         self.ws_state = Mutex::new(AccountWsState::new(degraded_after, silence_disconnect));
         self
+    }
+
+    pub(crate) fn check_cool(&self) -> VenueResult<()> {
+        let label = if self.venue_label.is_empty() {
+            self.id.as_str()
+        } else {
+            self.venue_label
+        };
+        self.cool_down.check(label)
+    }
+
+    pub(crate) fn note_cool(&self, code: i64) {
+        self.cool_down.note(Some(code), 120);
     }
 
     pub(crate) fn http(&self) -> reqwest::Client {
@@ -1965,16 +2007,16 @@ pub(crate) trait PrivateWsHandler:
         None
     }
     fn rest_takeover_label(&self) -> &'static str {
-        "1s"
+        self.transport.degraded_poll_label
     }
     fn ping_mode(&self) -> PrivateWsPing {
         PrivateWsPing::Protocol
     }
     fn ping_interval(&self) -> Duration {
-        WsTransportProfile::STANDARD.ping_interval
+        self.transport.ping_interval
     }
     fn health_tick_interval(&self) -> Duration {
-        WsTransportProfile::STANDARD.health_tick
+        self.transport.health_tick
     }
     fn auth_refresh_interval(&self) -> Option<Duration> {
         None
@@ -1983,7 +2025,7 @@ pub(crate) trait PrivateWsHandler:
         None
     }
     fn ws_can_sync_orders(&self) -> bool {
-        true
+        self.check_cool().is_ok()
     }
     async fn ws_poll_account_force(&self);
     /// Optional post-connect handshake (e.g. signed WS login).

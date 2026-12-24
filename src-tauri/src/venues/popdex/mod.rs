@@ -205,6 +205,7 @@ impl Venue for PopdexVenue {
         crate::venues::common::WsTransportProfile {
             ping_interval: std::time::Duration::from_secs(18),
             degraded_poll_interval: std::time::Duration::from_secs(2),
+            degraded_poll_label: "2s",
             ..crate::venues::common::WsTransportProfile::STANDARD
         }
     }
@@ -264,14 +265,7 @@ impl Venue for PopdexVenue {
             .ok_or_else(|| "缺少 Agent 私钥（agent_private_key）".to_string())?;
         let signer = Arc::new(PopdexSigner::from_secret_hex(key_raw)?);
 
-        let base = VenueBase::new(
-            "popdex",
-            ctx.account_id.clone(),
-            ctx.bus.clone(),
-            ctx.live.clone(),
-            ctx.orders.clone(),
-            ctx.reconcile.clone(),
-        );
+        let base = VenueBase::from_venue(self, ctx);
         let adapter =
             PopdexAdapter::new(base, wallet_hex, wallet_bytes, signer).with_sync(ctx.sync.clone());
         Ok(Arc::new(adapter))

@@ -15,8 +15,6 @@ use crate::core::types::{LivePosition, Order, OrderInfo, OrderRequest, TradeInfo
 use crate::core::util::{f64_from, now_ms, parse_finite_f64};
 use crate::venues::ExchangeAdapter;
 
-const POLL_INTERVAL: Duration = Duration::from_secs(1);
-
 /// Side of one position: the `side` literal when it parses
 /// (case-insensitive `LONG` / `SHORT`), else the sign of `size`.
 fn parse_side(side: &Value, size: f64) -> &'static str {
@@ -203,7 +201,7 @@ impl ArcusAdapter {
     /// degraded WS → 1s takeover + open orders every 5 ticks (~5s).
     async fn rest_loop(&self) {
         crate::reconcile::run_account_reconcile_loop(
-            crate::reconcile::AccountReconcileLoop::from_base(&self.base, POLL_INTERVAL),
+            crate::reconcile::AccountReconcileLoop::from_base(&self.base),
             || self.ws_healthy(),
             |force| self.poll_account_inner(force),
             || async {
@@ -558,12 +556,6 @@ impl ArcusAdapter {
         }
         serde_json::from_str(&body)
             .map_err(|e| VenueError::transport(format!("Arcus {path} 响应解析失败：{e}")))
-    }
-
-    /// 429/5xx cool-down: the venue is unavailable for 2 minutes;
-    /// order calls fail fast until it lapses.
-    pub(crate) fn check_cool(&self) -> VenueResult<()> {
-        self.cool_down.check("Arcus")
     }
 
     /// Spawn a background `GET /v1/time` call to recalibrate `CLOCK_OFFSET_NS`

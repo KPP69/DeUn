@@ -36,6 +36,9 @@ fn parse_levels(arr: Option<&Vec<Value>>) -> Vec<(f64, f64)> {
 pub(crate) type ParsedPopdexBook = (String, Vec<(f64, f64)>, Vec<(f64, f64)>);
 
 pub(crate) fn parse_popdex_book(v: &Value) -> Option<ParsedPopdexBook> {
+    if v.get("action").and_then(|a| a.as_str()) != Some("snapshot") {
+        return None;
+    }
     let arg = v.get("arg")?;
     let topic = arg.get("topic")?.as_str()?;
     if !topic.starts_with("books") {
@@ -51,11 +54,13 @@ pub(crate) fn parse_popdex_book(v: &Value) -> Option<ParsedPopdexBook> {
     } else {
         data.as_array().and_then(|a| a.first())?
     };
-    let bids = parse_levels(book_obj.get("b").and_then(|x| x.as_array()));
-    let asks = parse_levels(book_obj.get("a").and_then(|x| x.as_array()));
-    if bids.is_empty() && asks.is_empty() {
+    let bids_arr = book_obj.get("b").and_then(|x| x.as_array());
+    let asks_arr = book_obj.get("a").and_then(|x| x.as_array());
+    if bids_arr.is_none() && asks_arr.is_none() {
         return None;
     }
+    let bids = parse_levels(bids_arr);
+    let asks = parse_levels(asks_arr);
     Some((symbol.to_string(), bids, asks))
 }
 
@@ -82,6 +87,57 @@ mod tests {
         assert_eq!(sym, "BTCUSDT");
         assert_eq!(bids, vec![(95000.5, 1.2)]);
         assert_eq!(asks, vec![(95001.0, 0.8), (95002.0, 2.5)]);
+    }
+
+    #[test]
+    fn empty_snapshot_returns_empty_sides() {
+        let frame: Value = serde_json::json!({
+            "arg": {
+                "category": "Futures",
+                "topic": "books50",
+                "symbol": "BTCUSDT"
+            },
+            "action": "snapshot",
+            "data": {
+                "b": [],
+                "a": [],
+                "ts": "1773228715000"
+            }
+        });
+        let (sym, bids, asks) = parse_popdex_book(&frame).expect("empty snapshot should parse");
+        assert_eq!(sym, "BTCUSDT");
+        assert!(bids.is_empty());
+        assert!(asks.is_empty());
+    }
+
+    #[test]
+    fn rejects_delta_and_missing_action() {
+        let delta: Value = serde_json::json!({
+            "arg": {
+                "category": "Futures",
+                "topic": "books50",
+                "symbol": "BTCUSDT"
+            },
+            "action": "delta",
+            "data": {
+                "b": [["95000.5", "1.2"]],
+                "a": [["95001.0", "0.8"]]
+            }
+        });
+        assert!(parse_popdex_book(&delta).is_none());
+
+        let no_action: Value = serde_json::json!({
+            "arg": {
+                "category": "Futures",
+                "topic": "books50",
+                "symbol": "BTCUSDT"
+            },
+            "data": {
+                "b": [["95000.5", "1.2"]],
+                "a": [["95001.0", "0.8"]]
+            }
+        });
+        assert!(parse_popdex_book(&no_action).is_none());
     }
 
     #[test]

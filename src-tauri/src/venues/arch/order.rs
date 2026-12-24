@@ -105,9 +105,9 @@ pub(crate) fn map_arch_http_error(status: reqwest::StatusCode, body: &str) -> Ve
         })
         .unwrap_or_else(|| crate::venues::common::sanitize_http_error_body(body, 200));
 
-    if code == 429 {
+    if matches!(code, 418 | 429) {
         return VenueError::RateLimited {
-            code: Some(429),
+            code: Some(code as i64),
             msg: format!("Arch 触发限流：{label}"),
         };
     }
@@ -1167,5 +1167,20 @@ mod tests {
         .expect_err("expected rejected")
         .to_string();
         assert!(!ok_err.contains("TOK123"), "leaked secret: {ok_err}");
+    }
+
+    #[test]
+    fn map_arch_http_error_treats_http_418_as_rate_limited() {
+        let err = map_arch_http_error(
+            reqwest::StatusCode::IM_A_TEAPOT,
+            r#"{"error":"rate_limited"}"#,
+        );
+        assert!(matches!(
+            err,
+            VenueError::RateLimited {
+                code: Some(418),
+                msg
+            } if msg.contains("rate_limited")
+        ));
     }
 }

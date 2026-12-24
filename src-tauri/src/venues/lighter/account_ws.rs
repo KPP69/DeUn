@@ -28,8 +28,6 @@ use crate::venues::common::{
 
 /// Proactively reconnect every 6h to renew the 7h auth token seamlessly.
 const AUTH_REFRESH_LIFETIME: Duration = Duration::from_secs(6 * 3600);
-pub(crate) const LIGHTER_DEGRADED_AFTER: Duration = Duration::from_secs(30);
-pub(crate) const LIGHTER_SILENCE_DISCONNECT: Duration = Duration::from_secs(50);
 
 /// Per-account set of symbols whose latest WS `unrealized_pnl` was missing or
 /// non-finite. Cleared on full snapshot replacement (or when a prior snapshot
@@ -642,17 +640,11 @@ impl PrivateWsHandler for LighterAdapter {
     fn ws_rpc_hub(&self) -> Option<&WsRpcHub> {
         Some(&self.ws_rpc)
     }
-    fn rest_takeover_label(&self) -> &'static str {
-        "1.05s"
-    }
     fn auth_refresh_interval(&self) -> Option<Duration> {
         Some(AUTH_REFRESH_LIFETIME)
     }
     fn ws_sync_manager(&self) -> Option<&crate::market::sync::SyncManager> {
         self.sync.as_deref()
-    }
-    fn ws_can_sync_orders(&self) -> bool {
-        self.check_cool().is_ok()
     }
     async fn ws_poll_account_force(&self) {
         self.poll_account_force().await;

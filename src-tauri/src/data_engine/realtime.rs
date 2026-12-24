@@ -1257,6 +1257,7 @@ impl RealtimeEngine {
         dynamic_sub_tick.tick().await;
         let mut scratch_bids: Vec<(f64, f64)> = Vec::with_capacity(32);
         let mut scratch_asks: Vec<(f64, f64)> = Vec::with_capacity(32);
+        let mut arcus_last_seq: HashMap<String, u64> = HashMap::new();
 
         loop {
             tokio::select! {
@@ -1372,25 +1373,20 @@ impl RealtimeEngine {
                             // Hot-path zero-copy typed parser for high-frequency L2 frames
                             // (Hyperliquid l2Book / Lighter order_book): skips serde_json::Value
                             // tree allocation and reuses per-connection scratch Vecs.
-                            if kind == StreamKind::Hyperliquid || kind == StreamKind::Arcus {
-                                let fast_sym = if kind == StreamKind::Hyperliquid {
+                            if kind == StreamKind::Hyperliquid {
+                                if let Some(sym) =
                                     crate::venues::hyperliquid::stream::try_parse_hl_l2book_str(
                                         text.as_str(),
                                         &mut scratch_bids,
                                         &mut scratch_asks,
                                     )
-                                } else {
-                                    crate::venues::arcus::stream::try_parse_arcus_l2_str(
-                                        text.as_str(),
-                                        &mut scratch_bids,
-                                        &mut scratch_asks,
-                                    )
-                                };
-                                if let Some(sym) = fast_sym {
+                                {
                                     if sub_ctx.subscribed.contains(sym) {
                                         let key = (exchange_id.to_string(), sym.to_string());
                                         let book = books.entry(key.1.clone()).or_default();
-                                        if let Err(gap) = book.apply_snapshot(&scratch_bids, &scratch_asks) {
+                                        if let Err(gap) =
+                                            book.apply_snapshot(&scratch_bids, &scratch_asks)
+                                        {
                                             book.clear();
                                             self.clear_stream_state(&key);
                                             self.bus.log(
@@ -1404,15 +1400,99 @@ impl RealtimeEngine {
                                             );
                                         } else {
                                             let slot = Arc::clone(
-                                                slots
-                                                    .entry(key.1.clone())
-                                                    .or_insert_with(|| self.bus.get_or_register_slot(&key.0, &key.1)),
+                                                slots.entry(key.1.clone()).or_insert_with(|| {
+                                                    self.bus.get_or_register_slot(&key.0, &key.1)
+                                                }),
                                             );
                                             self.publish_slot_if_wanted(
                                                 &key,
                                                 &slot,
                                                 book.to_book(&key.0, &key.1, 10, now_ms()),
                                             );
+                                        }
+                                    }
+                                    continue;
+                                }
+                            } else if kind == StreamKind::Arcus {
+                                if let Some(ev) =
+                                    crate::venues::arcus::stream::try_parse_arcus_l2_str(
+                                        text.as_str(),
+                                        &mut scratch_bids,
+                                        &mut scratch_asks,
+                                    )
+                                {
+                                    match ev {
+                                        crate::venues::arcus::stream::ArcusL2FastEvent::Degraded {
+                                            symbol: sym,
+                                        } => {
+                                            if sub_ctx.subscribed.contains(sym) {
+                                                let key =
+                                                    (exchange_id.to_string(), sym.to_string());
+                                                let book = books.entry(key.1.clone()).or_default();
+                                                book.clear();
+                                                self.clear_stream_state(&key);
+                                                arcus_last_seq.remove(sym);
+                                                self.bus.log(
+                                                    "warn",
+                                                    "行情",
+                                                    format!(
+                                                        "[公共 WS] {} {} 盘口降级，已清空盘口等待新快照",
+                                                        crate::core::util::exchange_label(&key.0),
+                                                        key.1
+                                                    ),
+                                                );
+                                            }
+                                        }
+                                        crate::venues::arcus::stream::ArcusL2FastEvent::Snapshot {
+                                            symbol: sym,
+                                            seq,
+                                        } => {
+                                            if sub_ctx.subscribed.contains(sym) {
+                                                if !should_accept_arcus_seq(
+                                                    &arcus_last_seq,
+                                                    sym,
+                                                    seq,
+                                                ) {
+                                                    continue;
+                                                }
+                                                let key =
+                                                    (exchange_id.to_string(), sym.to_string());
+                                                let book = books.entry(key.1.clone()).or_default();
+                                                if let Err(gap) =
+                                                    book.apply_snapshot(&scratch_bids, &scratch_asks)
+                                                {
+                                                    book.clear();
+                                                    self.clear_stream_state(&key);
+                                                    arcus_last_seq.remove(sym);
+                                                    self.bus.log(
+                                                        "warn",
+                                                        "行情",
+                                                        format!(
+                                                            "[公共 WS] {} {} 快照异常（{gap}），已清空盘口等待重连/新快照",
+                                                            crate::core::util::exchange_label(&key.0),
+                                                            key.1
+                                                        ),
+                                                    );
+                                                } else {
+                                                    if let Some(s) = seq {
+                                                        arcus_last_seq.insert(sym.to_string(), s);
+                                                    }
+                                                    let slot = Arc::clone(
+                                                        slots.entry(key.1.clone()).or_insert_with(
+                                                            || {
+                                                                self.bus.get_or_register_slot(
+                                                                    &key.0, &key.1,
+                                                                )
+                                                            },
+                                                        ),
+                                                    );
+                                                    self.publish_slot_if_wanted(
+                                                        &key,
+                                                        &slot,
+                                                        book.to_book(&key.0, &key.1, 10, now_ms()),
+                                                    );
+                                                }
+                                            }
                                         }
                                     }
                                     continue;
@@ -1501,18 +1581,30 @@ impl RealtimeEngine {
                                         if sub_ctx.subscribed.contains(sym) {
                                             let bid_usd = q.bid_atoms as f64 * *tick_size;
                                             let ask_usd = q.ask_atoms as f64 * *tick_size;
-                                            if bid_usd.is_finite()
-                                                && ask_usd.is_finite()
-                                                && bid_usd > 0.0
-                                                && ask_usd > 0.0
-                                                && bid_usd < ask_usd
+                                            let key = (exchange_id.to_string(), sym.clone());
+                                            let book = books.entry(sym.clone()).or_default();
+                                            if !bid_usd.is_finite()
+                                                || !ask_usd.is_finite()
+                                                || bid_usd <= 0.0
+                                                || ask_usd <= 0.0
+                                                || bid_usd >= ask_usd
                                             {
+                                                book.clear();
+                                                self.clear_stream_state(&key);
+                                                self.bus.log(
+                                                    "warn",
+                                                    "行情",
+                                                    format!(
+                                                        "[公共 WS] {} {} 报价异常（bid={bid_usd} ask={ask_usd}），已清空盘口等待新报价",
+                                                        crate::core::util::exchange_label(&key.0),
+                                                        key.1
+                                                    ),
+                                                );
+                                            } else {
                                                 scratch_bids.clear();
                                                 scratch_bids.push((bid_usd, 1.0));
                                                 scratch_asks.clear();
                                                 scratch_asks.push((ask_usd, 1.0));
-                                                let key = (exchange_id.to_string(), sym.clone());
-                                                let book = books.entry(sym.clone()).or_default();
                                                 if let Err(gap) = book.apply_snapshot(&scratch_bids, &scratch_asks) {
                                                     book.clear();
                                                     self.clear_stream_state(&key);
@@ -1943,24 +2035,42 @@ impl RealtimeEngine {
                 }
             }
             StreamKind::Arcus => {
-                let Some((bids, asks)) = crate::venues::arcus::stream::parse_arcus_l2(v) else {
+                let Some(ev) = crate::venues::arcus::stream::parse_arcus_l2(v) else {
                     return FrameAction::None;
                 };
-                if let Err(gap) = book.apply_snapshot(&bids, &asks) {
-                    book.clear();
-                    self.clear_stream_state(key);
-                    self.bus.log(
-                        "warn",
-                        "行情",
-                        format!(
-                            "[公共 WS] {} {} 快照异常（{gap}），已清空盘口等待重连/新快照",
-                            crate::core::util::exchange_label(&key.0),
-                            key.1
-                        ),
-                    );
-                    return FrameAction::None;
+                match ev {
+                    crate::venues::arcus::stream::ArcusL2Event::Degraded { .. } => {
+                        book.clear();
+                        self.clear_stream_state(key);
+                        self.bus.log(
+                            "warn",
+                            "行情",
+                            format!(
+                                "[公共 WS] {} {} 盘口降级，已清空盘口等待新快照",
+                                crate::core::util::exchange_label(&key.0),
+                                key.1
+                            ),
+                        );
+                        return FrameAction::None;
+                    }
+                    crate::venues::arcus::stream::ArcusL2Event::Snapshot { bids, asks, .. } => {
+                        if let Err(gap) = book.apply_snapshot(&bids, &asks) {
+                            book.clear();
+                            self.clear_stream_state(key);
+                            self.bus.log(
+                                "warn",
+                                "行情",
+                                format!(
+                                    "[公共 WS] {} {} 快照异常（{gap}），已清空盘口等待重连/新快照",
+                                    crate::core::util::exchange_label(&key.0),
+                                    key.1
+                                ),
+                            );
+                            return FrameAction::None;
+                        }
+                        FrameAction::Publish(book.to_book(&key.0, &key.1, 10, now_ms()))
+                    }
                 }
-                FrameAction::Publish(book.to_book(&key.0, &key.1, 10, now_ms()))
             }
             StreamKind::Arch => {
                 let Some(q) = crate::venues::arch::stream::parse_arch_quote(v) else {
@@ -1982,6 +2092,17 @@ impl RealtimeEngine {
                     || ask_usd <= 0.0
                     || bid_usd >= ask_usd
                 {
+                    book.clear();
+                    self.clear_stream_state(key);
+                    self.bus.log(
+                        "warn",
+                        "行情",
+                        format!(
+                            "[公共 WS] {} {} 报价异常（bid={bid_usd} ask={ask_usd}），已清空盘口等待新报价",
+                            crate::core::util::exchange_label(&key.0),
+                            key.1
+                        ),
+                    );
                     return FrameAction::None;
                 }
                 let bids = [(bid_usd, 1.0)];
@@ -2023,6 +2144,15 @@ impl RealtimeEngine {
                 FrameAction::Publish(book.to_book(&key.0, &key.1, 10, now_ms()))
             }
         }
+    }
+}
+
+/// Returns `false` when an Arcus snapshot's sequence ID regresses below the
+/// last accepted sequence ID for `sym` on the current connection.
+fn should_accept_arcus_seq(last_seq: &HashMap<String, u64>, sym: &str, seq: Option<u64>) -> bool {
+    match (seq, last_seq.get(sym)) {
+        (Some(s), Some(&prev)) if s < prev => false,
+        _ => true,
     }
 }
 
@@ -2202,11 +2332,141 @@ mod tests {
         let engine = RealtimeEngine::new(bus, catalog, None);
         let mut book = BookState::new();
         let key: StreamKey = ("arcus".to_string(), "BTC-USD".to_string());
+        // First prime the book with a valid snapshot and primed timestamp.
+        let snap = r#"{"type":"channel_data","channel":"l2Orderbook","id":"BTC-USD","contents":{"bids":[["64822.9","0.85"]],"asks":[["64826.9","0.85"]],"lastSequenceId":10}}"#;
+        assert!(matches!(
+            engine.handle_frame(&key, StreamKind::Arcus, &mut book, snap),
+            FrameAction::Publish(_)
+        ));
+        assert!(book.is_synced());
+        engine.seed_primed_for_test(&key, now_ms());
+        assert!(!engine.is_stale(&key));
+
+        // Degraded frame (without contents) clears book and stream state.
         let raw = r#"{"type":"channel_data","channel":"l2Orderbook","id":"BTC-USD","status":"degraded"}"#;
         assert!(matches!(
             engine.handle_frame(&key, StreamKind::Arcus, &mut book, raw),
             FrameAction::None
         ));
+        assert!(!book.is_synced());
+        assert!(engine.is_stale(&key));
+
+        // Also clears when degraded frame carries contents.
+        assert!(matches!(
+            engine.handle_frame(&key, StreamKind::Arcus, &mut book, snap),
+            FrameAction::Publish(_)
+        ));
+        engine.seed_primed_for_test(&key, now_ms());
+        let raw_with_contents = r#"{"type":"channel_data","channel":"l2Orderbook","id":"BTC-USD","status":"degraded","contents":{"bids":[["64822.9","0.85"]],"asks":[["64826.9","0.85"]],"lastSequenceId":11}}"#;
+        assert!(matches!(
+            engine.handle_frame(&key, StreamKind::Arcus, &mut book, raw_with_contents),
+            FrameAction::None
+        ));
+        assert!(!book.is_synced());
+        assert!(engine.is_stale(&key));
+    }
+
+    #[test]
+    fn arcus_seq_regression_dropped() {
+        let mut last_seq = HashMap::new();
+        assert!(should_accept_arcus_seq(&last_seq, "BTC-USD", Some(10)));
+        last_seq.insert("BTC-USD".to_string(), 10);
+        // Regressed sequence is dropped.
+        assert!(!should_accept_arcus_seq(&last_seq, "BTC-USD", Some(9)));
+        // Equal or advancing sequence is accepted.
+        assert!(should_accept_arcus_seq(&last_seq, "BTC-USD", Some(10)));
+        assert!(should_accept_arcus_seq(&last_seq, "BTC-USD", Some(11)));
+        // Frames without sequence ID are accepted.
+        assert!(should_accept_arcus_seq(&last_seq, "BTC-USD", None));
+        // Clearing on degraded allows a fresh lower sequence ID.
+        last_seq.remove("BTC-USD");
+        assert!(should_accept_arcus_seq(&last_seq, "BTC-USD", Some(1)));
+    }
+
+    #[test]
+    fn arch_crossed_quote_clears_book() {
+        let bus = EventBus::new(16);
+        let catalog = Arc::new(MarketCatalog::new(bus.clone()));
+        let info = crate::core::market::MarketInfo {
+            exchange_id: "arch".to_string(),
+            symbol: "BTC-USD".to_string(),
+            base_symbol: "BTC".to_string(),
+            market_id: Some(7),
+            mark_px: None,
+            bid_px: None,
+            ask_px: None,
+            mid_px: None,
+            index_px: None,
+            funding_rate_raw: None,
+            funding_1h: None,
+            funding_apr: None,
+            next_funding_rate: None,
+            next_funding_time: None,
+            funding_interval_hours: Some(1.0),
+            tick_size: Some(0.1),
+            step_size: Some(0.001),
+            min_notional: None,
+            max_leverage: None,
+            maintenance_margin_fraction: None,
+            settlement_currency: "USDC".to_string(),
+            open_interest_usd: None,
+            volume_24h_usd: None,
+            change_24h: None,
+            updated_at: 1,
+            quote_at: None,
+        };
+        catalog.store("arch", vec![info]);
+        let engine = RealtimeEngine::new(bus, catalog, None);
+        let mut book = BookState::new();
+        let key: StreamKey = ("arch".to_string(), "BTC-USD".to_string());
+
+        // Valid quote primes the book.
+        let ok = r#"{"type":"quote","market":7,"bid":1000,"ask":1010}"#;
+        assert!(matches!(
+            engine.handle_frame(&key, StreamKind::Arch, &mut book, ok),
+            FrameAction::Publish(_)
+        ));
+        assert!(book.is_synced());
+        engine.seed_primed_for_test(&key, now_ms());
+        assert!(!engine.is_stale(&key));
+
+        // Crossed quote clears book and stream state.
+        let crossed = r#"{"type":"quote","market":7,"bid":1020,"ask":1010}"#;
+        assert!(matches!(
+            engine.handle_frame(&key, StreamKind::Arch, &mut book, crossed),
+            FrameAction::None
+        ));
+        assert!(!book.is_synced());
+        assert!(engine.is_stale(&key));
+    }
+
+    #[test]
+    fn popdex_empty_snapshot_clears_book() {
+        let bus = EventBus::new(16);
+        let catalog = Arc::new(MarketCatalog::new(bus.clone()));
+        let engine = RealtimeEngine::new(bus, catalog, None);
+        let mut book = BookState::new();
+        let key: StreamKey = ("popdex".to_string(), "BTCUSDT".to_string());
+
+        // Valid snapshot primes the book.
+        let full = r#"{"arg":{"category":"Futures","topic":"books50","symbol":"BTCUSDT"},"action":"snapshot","data":{"b":[["95000.5","1.2"]],"a":[["95001.0","0.8"]],"ts":"1"}}"#;
+        assert!(matches!(
+            engine.handle_frame(&key, StreamKind::Popdex, &mut book, full),
+            FrameAction::Publish(_)
+        ));
+        assert!(book.is_synced());
+        engine.seed_primed_for_test(&key, now_ms());
+        assert!(!engine.is_stale(&key));
+
+        // Empty snapshot must clear the stale book.
+        let empty = r#"{"arg":{"category":"Futures","topic":"books50","symbol":"BTCUSDT"},"action":"snapshot","data":{"b":[],"a":[],"ts":"2"}}"#;
+        match engine.handle_frame(&key, StreamKind::Popdex, &mut book, empty) {
+            FrameAction::Publish(b) => {
+                assert!(b.bids.is_empty());
+                assert!(b.asks.is_empty());
+            }
+            _ => panic!("expected empty snapshot publish"),
+        }
     }
 
     #[test]

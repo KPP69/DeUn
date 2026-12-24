@@ -418,6 +418,16 @@ impl MarketCatalog {
                 if let Some(prev) = prev_bucket.get(&row.symbol) {
                     // Preserve fresher live Quote fields when a periodic 6h catalog
                     // refresh returns None for dynamic pricing/funding columns.
+                    let has_incoming_core_quote = row.mark_px.is_some()
+                        || row.bid_px.is_some()
+                        || row.ask_px.is_some()
+                        || row.mid_px.is_some()
+                        || row.index_px.is_some()
+                        || row.funding_rate_raw.is_some()
+                        || row.funding_1h.is_some()
+                        || row.funding_apr.is_some()
+                        || row.next_funding_rate.is_some()
+                        || row.next_funding_time.is_some();
                     if row.mark_px.is_none() {
                         row.mark_px = prev.mark_px;
                     }
@@ -456,6 +466,9 @@ impl MarketCatalog {
                     }
                     if row.change_24h.is_none() {
                         row.change_24h = prev.change_24h;
+                    }
+                    if !has_incoming_core_quote {
+                        row.quote_at = prev.quote_at;
                     }
                 }
                 if let Some(mid) = row.market_id {
@@ -699,7 +712,8 @@ impl MarketCatalog {
             let Some(row) = bucket.get_mut(&u.symbol) else {
                 continue;
             };
-            let mut moved = false;
+            let mut core_moved = false;
+            let mut stats_moved = false;
             let mut changed = false;
             fn apply_f64(dst: &mut Option<f64>, val: Option<f64>, changed: &mut bool, moved: &mut bool) {
                 if let Some(v) = val.filter(|v| v.is_finite()) {
@@ -710,8 +724,8 @@ impl MarketCatalog {
                     *moved = true;
                 }
             }
-            apply_f64(&mut row.mark_px, u.mark_px, &mut changed, &mut moved);
-            apply_f64(&mut row.index_px, u.index_px, &mut changed, &mut moved);
+            apply_f64(&mut row.mark_px, u.mark_px, &mut changed, &mut core_moved);
+            apply_f64(&mut row.index_px, u.index_px, &mut changed, &mut core_moved);
             let next_funding_finite = u.next_funding_rate.filter(|v| v.is_finite());
             if let Some(v) = u.funding_rate_raw.filter(|v| v.is_finite()) {
                 if row.funding_rate_raw != Some(v) {
@@ -722,25 +736,26 @@ impl MarketCatalog {
                     row.next_funding_rate = next_funding_finite;
                     changed = true;
                 }
-                moved = true;
+                core_moved = true;
             } else {
-                apply_f64(&mut row.next_funding_rate, next_funding_finite, &mut changed, &mut moved);
+                apply_f64(&mut row.next_funding_rate, next_funding_finite, &mut changed, &mut core_moved);
             }
-            apply_f64(&mut row.funding_1h, u.funding_1h, &mut changed, &mut moved);
-            apply_f64(&mut row.funding_apr, u.funding_apr, &mut changed, &mut moved);
+            apply_f64(&mut row.funding_1h, u.funding_1h, &mut changed, &mut core_moved);
+            apply_f64(&mut row.funding_apr, u.funding_apr, &mut changed, &mut core_moved);
             if let Some(v) = u.next_funding_time {
                 if row.next_funding_time != Some(v) {
                     row.next_funding_time = Some(v);
                     changed = true;
                 }
-                moved = true;
+                core_moved = true;
             }
-            apply_f64(&mut row.volume_24h_usd, u.volume_24h_usd, &mut changed, &mut moved);
-            apply_f64(&mut row.open_interest_usd, u.open_interest_usd, &mut changed, &mut moved);
-            apply_f64(&mut row.change_24h, u.change_24h, &mut changed, &mut moved);
-            if moved {
+            apply_f64(&mut row.volume_24h_usd, u.volume_24h_usd, &mut changed, &mut stats_moved);
+            apply_f64(&mut row.open_interest_usd, u.open_interest_usd, &mut changed, &mut stats_moved);
+            apply_f64(&mut row.change_24h, u.change_24h, &mut changed, &mut stats_moved);
+            if core_moved {
                 row.quote_at = Some(now_ms);
             }
+            let _ = stats_moved;
             if changed {
                 updated += 1;
             }
@@ -750,6 +765,26 @@ impl MarketCatalog {
                 .fetch_add(1, std::sync::atomic::Ordering::Release);
         }
         updated
+    }
+
+    /// Returns `true` when the exchange has a recorded refresh error or no
+    /// row with a `quote_at` timestamp within `max_age_ms` of now.
+    pub fn is_exchange_stale(&self, exchange_id: &str, max_age_ms: i64) -> bool {
+        if self.last_refresh_error(exchange_id).is_some() {
+            return true;
+        }
+        let now = crate::core::util::now_ms();
+        let data = crate::core::util::read_recover(&self.data);
+        let Some(bucket) = data.get(exchange_id) else {
+            return true;
+        };
+        if bucket.is_empty() {
+            return true;
+        }
+        match bucket.values().filter_map(|r| r.quote_at).max() {
+            Some(ts) => now.saturating_sub(ts) > max_age_ms,
+            None => true,
+        }
     }
 
     /// True when the exchange failed a quote refresh inside
@@ -2569,5 +2604,227 @@ mod tests {
         assert_eq!(row.change_24h, Some(0.025));
         assert_eq!(row.funding_apr, Some(87.6));
         assert_eq!(row.mark_px, Some(60_000.0));
+        assert_eq!(row.quote_at, Some(1));
+    }
+
+    #[test]
+    fn store_updates_quote_at_when_incoming_core_field_present() {
+        let bus = EventBus::new(16);
+        let catalog = MarketCatalog::new(bus);
+
+        let prev = MarketInfo {
+            exchange_id: "popdex".to_string(),
+            symbol: "ETHUSDT".to_string(),
+            base_symbol: "ETH".to_string(),
+            market_id: Some(2),
+            mark_px: Some(3_000.0),
+            bid_px: None,
+            ask_px: None,
+            mid_px: None,
+            index_px: None,
+            funding_rate_raw: Some(0.0001),
+            funding_1h: None,
+            funding_apr: None,
+            next_funding_rate: None,
+            next_funding_time: None,
+            funding_interval_hours: Some(8.0),
+            tick_size: Some(0.01),
+            step_size: Some(0.001),
+            min_notional: Some(5.0),
+            max_leverage: Some(20.0),
+            maintenance_margin_fraction: None,
+            settlement_currency: "USDT".to_string(),
+            open_interest_usd: None,
+            volume_24h_usd: None,
+            change_24h: None,
+            updated_at: 1,
+            quote_at: Some(1_000),
+        };
+        catalog.store("popdex", vec![prev]);
+
+        let refreshed = MarketInfo {
+            exchange_id: "popdex".to_string(),
+            symbol: "ETHUSDT".to_string(),
+            base_symbol: "ETH".to_string(),
+            market_id: Some(2),
+            mark_px: Some(3_050.0),
+            bid_px: None,
+            ask_px: None,
+            mid_px: None,
+            index_px: None,
+            funding_rate_raw: None,
+            funding_1h: None,
+            funding_apr: None,
+            next_funding_rate: None,
+            next_funding_time: None,
+            funding_interval_hours: Some(8.0),
+            tick_size: Some(0.01),
+            step_size: Some(0.001),
+            min_notional: Some(5.0),
+            max_leverage: Some(20.0),
+            maintenance_margin_fraction: None,
+            settlement_currency: "USDT".to_string(),
+            open_interest_usd: None,
+            volume_24h_usd: None,
+            change_24h: None,
+            updated_at: 2,
+            quote_at: Some(9_000),
+        };
+        catalog.store("popdex", vec![refreshed]);
+
+        let rows = catalog.list_exchange("popdex");
+        let row = &rows[0];
+        assert_eq!(row.mark_px, Some(3_050.0));
+        assert_eq!(row.funding_rate_raw, Some(0.0001));
+        assert_eq!(row.quote_at, Some(9_000));
+    }
+
+    #[test]
+    fn apply_quotes_only_advances_quote_at_on_core_fields() {
+        let bus = EventBus::new(16);
+        let catalog = MarketCatalog::new(bus);
+
+        let initial = MarketInfo {
+            exchange_id: "hyperliquid".to_string(),
+            symbol: "BTC".to_string(),
+            base_symbol: "BTC".to_string(),
+            market_id: Some(1),
+            mark_px: Some(90_000.0),
+            bid_px: None,
+            ask_px: None,
+            mid_px: None,
+            index_px: None,
+            funding_rate_raw: None,
+            funding_1h: None,
+            funding_apr: None,
+            next_funding_rate: None,
+            next_funding_time: None,
+            funding_interval_hours: Some(1.0),
+            tick_size: Some(1.0),
+            step_size: Some(0.001),
+            min_notional: Some(10.0),
+            max_leverage: Some(50.0),
+            maintenance_margin_fraction: None,
+            settlement_currency: "USDC".to_string(),
+            open_interest_usd: Some(1_000_000.0),
+            volume_24h_usd: Some(2_000_000.0),
+            change_24h: Some(0.01),
+            updated_at: 100,
+            quote_at: Some(1_000),
+        };
+        catalog.store("hyperliquid", vec![initial]);
+
+        // Only 24h stats update -> must NOT bump quote_at
+        let stats_only = QuoteUpdate {
+            symbol: "BTC".to_string(),
+            mark_px: None,
+            index_px: None,
+            funding_rate_raw: None,
+            funding_1h: None,
+            funding_apr: None,
+            next_funding_rate: None,
+            next_funding_time: None,
+            volume_24h_usd: Some(3_000_000.0),
+            open_interest_usd: Some(1_500_000.0),
+            change_24h: Some(0.02),
+        };
+        assert_eq!(catalog.apply_quotes("hyperliquid", vec![stats_only], 5_000), 1);
+        let rows = catalog.list_exchange("hyperliquid");
+        let row = &rows[0];
+        assert_eq!(row.volume_24h_usd, Some(3_000_000.0));
+        assert_eq!(row.quote_at, Some(1_000));
+
+        // All None -> must NOT bump quote_at
+        let empty = QuoteUpdate {
+            symbol: "BTC".to_string(),
+            mark_px: None,
+            index_px: None,
+            funding_rate_raw: None,
+            funding_1h: None,
+            funding_apr: None,
+            next_funding_rate: None,
+            next_funding_time: None,
+            volume_24h_usd: None,
+            open_interest_usd: None,
+            change_24h: None,
+        };
+        assert_eq!(catalog.apply_quotes("hyperliquid", vec![empty], 6_000), 0);
+        let rows = catalog.list_exchange("hyperliquid");
+        let row = &rows[0];
+        assert_eq!(row.quote_at, Some(1_000));
+
+        // Core price field -> MUST bump quote_at
+        let core = QuoteUpdate {
+            symbol: "BTC".to_string(),
+            mark_px: Some(90_500.0),
+            index_px: None,
+            funding_rate_raw: None,
+            funding_1h: None,
+            funding_apr: None,
+            next_funding_rate: None,
+            next_funding_time: None,
+            volume_24h_usd: None,
+            open_interest_usd: None,
+            change_24h: None,
+        };
+        assert_eq!(catalog.apply_quotes("hyperliquid", vec![core], 7_000), 1);
+        let rows = catalog.list_exchange("hyperliquid");
+        let row = &rows[0];
+        assert_eq!(row.mark_px, Some(90_500.0));
+        assert_eq!(row.quote_at, Some(7_000));
+    }
+
+    #[test]
+    fn is_exchange_stale_checks_errors_and_quote_at() {
+        let bus = EventBus::new(16);
+        let catalog = MarketCatalog::new(bus);
+        let now = crate::core::util::now_ms();
+
+        // Unknown exchange is stale.
+        assert!(catalog.is_exchange_stale("unknown", 60_000));
+
+        let fresh = MarketInfo {
+            exchange_id: "hyperliquid".to_string(),
+            symbol: "BTC".to_string(),
+            base_symbol: "BTC".to_string(),
+            market_id: Some(1),
+            mark_px: Some(90_000.0),
+            bid_px: None,
+            ask_px: None,
+            mid_px: None,
+            index_px: None,
+            funding_rate_raw: None,
+            funding_1h: None,
+            funding_apr: None,
+            next_funding_rate: None,
+            next_funding_time: None,
+            funding_interval_hours: Some(1.0),
+            tick_size: Some(1.0),
+            step_size: Some(0.001),
+            min_notional: Some(10.0),
+            max_leverage: Some(50.0),
+            maintenance_margin_fraction: None,
+            settlement_currency: "USDC".to_string(),
+            open_interest_usd: None,
+            volume_24h_usd: None,
+            change_24h: None,
+            updated_at: now,
+            quote_at: Some(now),
+        };
+        catalog.store("hyperliquid", vec![fresh]);
+        assert!(!catalog.is_exchange_stale("hyperliquid", 60_000));
+
+        // Old quote_at is stale.
+        let mut old = catalog.list_exchange("hyperliquid").into_iter().next().unwrap();
+        old.quote_at = Some(now - 120_000);
+        catalog.store("hyperliquid", vec![old]);
+        assert!(catalog.is_exchange_stale("hyperliquid", 60_000));
+
+        // Recorded refresh error makes even a fresh exchange stale.
+        let mut fresh_again = catalog.list_exchange("hyperliquid").into_iter().next().unwrap();
+        fresh_again.quote_at = Some(now);
+        catalog.store("hyperliquid", vec![fresh_again]);
+        catalog.log_refresh_error("hyperliquid", "boom".to_string());
+        assert!(catalog.is_exchange_stale("hyperliquid", 60_000));
     }
 }

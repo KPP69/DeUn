@@ -206,7 +206,7 @@ impl Venue for ArcusVenue {
         let seed = sign::decode_seed(key_hex)?;
         let signer = Arc::new(ArcusSigner::from_seed(&seed)?);
         Ok(Arc::new(
-            ArcusAdapter::new(VenueBase::from_ctx(self.id(), ctx), address, signer)
+            ArcusAdapter::new(VenueBase::from_venue(self, ctx), address, signer)
                 .with_sync(ctx.sync.clone()),
         ))
     }

@@ -4,7 +4,6 @@
 //! single public endpoint without a login handshake — simply subscribe with `walletId`.
 //! Heartbeat uses plain-text `"ping"` / `"pong"` every 18s (2-minute idle timeout).
 
-use std::time::Duration;
 
 use serde_json::Value;
 
@@ -15,9 +14,6 @@ use crate::venues::common::{
     run_private_ws_loop, AccountWsLifecycle, PrivateWsHandler, PrivateWsPing,
 };
 use crate::venues::ExchangeAdapter;
-
-/// PopDEX requires a tighter 18s text `"ping"` keepalive (still satisfies >=10s headroom vs 30s degraded).
-const PING_INTERVAL: Duration = Duration::from_secs(18);
 
 /// Build the PopDEX private account subscription frame for `walletId`.
 pub(crate) fn build_account_subscribe_frame(wallet_hex: &str) -> String {
@@ -178,16 +174,8 @@ impl PrivateWsHandler for PopdexAdapter {
         PrivateWsPing::Text("ping")
     }
 
-    fn ping_interval(&self) -> Duration {
-        PING_INTERVAL
-    }
-
     fn ws_sync_manager(&self) -> Option<&crate::market::sync::SyncManager> {
         self.sync.as_deref()
-    }
-
-    fn ws_can_sync_orders(&self) -> bool {
-        self.check_cool().is_ok()
     }
 
     async fn ws_poll_account_force(&self) {

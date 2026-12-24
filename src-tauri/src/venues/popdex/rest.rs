@@ -14,7 +14,6 @@ use crate::core::util::{now_ms, parse_finite_f64};
 use crate::venues::common::{id_str, to_ms, LiveSnapshotPayload};
 use crate::venues::ExchangeAdapter;
 
-pub(crate) const POLL_INTERVAL: Duration = Duration::from_secs(2);
 pub(crate) const MARKETS_TTL: Duration = Duration::from_secs(60);
 
 fn parse_i64_any(v: &Value) -> Option<i64> {
@@ -425,10 +424,6 @@ pub(crate) fn parse_funding_payments(
 }
 
 impl PopdexAdapter {
-    pub(crate) fn check_cool(&self) -> VenueResult<()> {
-        self.cool_down.check("PopDEX")
-    }
-
     pub(crate) fn publish_live(&self, _source: &str) {
         let snap = self
             .snapshot
@@ -647,7 +642,7 @@ impl PopdexAdapter {
 
     pub(crate) async fn rest_loop(&self) {
         crate::reconcile::run_account_reconcile_loop(
-            crate::reconcile::AccountReconcileLoop::from_base(&self.base, POLL_INTERVAL),
+            crate::reconcile::AccountReconcileLoop::from_base(&self.base),
             || self.ws_healthy(),
             |force| self.fetch_and_publish_account(force),
             || async {

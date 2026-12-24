@@ -316,6 +316,7 @@ impl Venue for ArchVenue {
     fn transport_profile(&self) -> crate::venues::common::WsTransportProfile {
         crate::venues::common::WsTransportProfile {
             degraded_poll_interval: std::time::Duration::from_secs(2),
+            degraded_poll_label: "2s",
             ..crate::venues::common::WsTransportProfile::STANDARD
         }
     }
@@ -354,7 +355,7 @@ impl Venue for ArchVenue {
         let signer = Arc::new(ArchSigner::from_secret_hex(key_raw)?);
         Ok(Arc::new(
             ArchAdapter::new(
-                VenueBase::from_ctx(self.id(), ctx),
+                VenueBase::from_venue(self, ctx),
                 account_hex,
                 account_bytes,
                 signer,

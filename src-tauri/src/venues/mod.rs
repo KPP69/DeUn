@@ -552,6 +552,16 @@ mod tests {
 
     #[test]
     fn all_venues_satisfy_ws_transport_invariants() {
+        let bus = EventBus::new(16);
+        let ctx = VenueCtx {
+            account_id: "test-acct".to_string(),
+            bus: bus.clone(),
+            live: Arc::new(RwLock::new(HashMap::new())),
+            reconcile: Arc::new(ReconcileState::new()),
+            orders: Arc::new(crate::store::orders::OrderStore::new()),
+            sync: Arc::new(crate::market::sync::SyncManager::new()),
+            catalog: Arc::new(crate::market::catalog::MarketCatalog::new(bus)),
+        };
         for venue in all() {
             let profile = venue.transport_profile();
             assert!(
@@ -559,6 +569,37 @@ mod tests {
                 "venue `{}` violates WsTransportProfile invariants: {:?}",
                 venue.id(),
                 profile.validate()
+            );
+            let base = common::VenueBase::from_venue(*venue, &ctx);
+            assert_eq!(base.transport, profile, "venue `{}` transport mismatch", venue.id());
+            {
+                let ws_state = base.ws_state.lock().unwrap();
+                assert_eq!(
+                    ws_state.degraded_after, profile.degraded_after,
+                    "venue `{}` ws_state.degraded_after mismatch",
+                    venue.id()
+                );
+                assert_eq!(
+                    ws_state.silence_disconnect, profile.silence_disconnect,
+                    "venue `{}` ws_state.silence_disconnect mismatch",
+                    venue.id()
+                );
+            }
+            let loop_ctx = crate::reconcile::AccountReconcileLoop::from_base(&base);
+            assert_eq!(
+                loop_ctx.poll_interval, profile.degraded_poll_interval,
+                "venue `{}` poll_interval mismatch",
+                venue.id()
+            );
+            assert_eq!(
+                loop_ctx.healthy_active_poll, profile.healthy_active_poll,
+                "venue `{}` healthy_active_poll mismatch",
+                venue.id()
+            );
+            assert_eq!(
+                loop_ctx.healthy_idle_poll, profile.healthy_idle_poll,
+                "venue `{}` healthy_idle_poll mismatch",
+                venue.id()
             );
         }
     }

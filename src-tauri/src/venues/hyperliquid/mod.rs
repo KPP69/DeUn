@@ -54,8 +54,6 @@ pub const HL_EXCHANGE_URL: &str = "https://api.hyperliquid.xyz/exchange";
 /// exchange lists/delists a market.
 const ASSET_META_TTL: Duration = Duration::from_secs(300);
 
-const POLL_INTERVAL: Duration = Duration::from_secs(1);
-
 /// Last REST snapshot, published as `AccountLive`.
 #[derive(Clone, Default)]
 pub(crate) struct Snapshot {
@@ -321,7 +319,7 @@ impl Venue for HyperliquidVenue {
             _ => None,
         };
         Ok(Arc::new(HyperliquidAdapter::new(
-            VenueBase::from_ctx(self.id, ctx),
+            VenueBase::from_venue(self, ctx),
             self.dex,
             address,
             agent_secret,

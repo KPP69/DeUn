@@ -14,8 +14,6 @@ use crate::core::types::{LivePosition, Order, OrderInfo, OrderRequest, TradeInfo
 use crate::core::util::{f64_from, parse_finite_f64};
 use crate::venues::ExchangeAdapter;
 
-const POLL_INTERVAL: Duration = Duration::from_millis(1050);
-
 pub(super) fn u64_from(v: &Value) -> Option<u64> {
     match v {
         Value::Number(n) => n.as_u64(),
@@ -388,7 +386,7 @@ impl LighterAdapter {
             }
         }
         crate::reconcile::run_account_reconcile_loop(
-            crate::reconcile::AccountReconcileLoop::from_base(&self.base, POLL_INTERVAL),
+            crate::reconcile::AccountReconcileLoop::from_base(&self.base),
             || self.ws_healthy(),
             |force| async move {
                 if self.should_fetch_markets() {
@@ -420,14 +418,6 @@ impl LighterAdapter {
     /// Return `true` only when market mappings are missing and not in cool-down.
     fn should_fetch_markets(&self) -> bool {
         !self.has_market_mapping() && self.check_cool().is_ok()
-    }
-    /// 429/5xx cool-down: order calls and account polling pause until it lapses.
-    pub(crate) fn check_cool(&self) -> VenueResult<()> {
-        self.cool_down.check("Lighter")
-    }
-    /// Record a 2-minute cool-down after a 429/5xx.
-    fn note_cool(&self, code: i64) {
-        self.cool_down.note(Some(code), super::order::COOL_DOWN_SECS);
     }
     /// Classify a Lighter `{code, message}` error envelope.
     /// `418 | 429 | 23000` (or rate-limit message) maps to `RateLimited` + cool-down;

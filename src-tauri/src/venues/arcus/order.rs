@@ -250,7 +250,7 @@ fn map_order_error_inner(
         };
     }
     match status.as_u16() {
-        429 => VenueError::RateLimited {
+        418 | 429 => VenueError::RateLimited {
             code: None,
             msg: if msg.is_empty() {
                 "请求过于频繁".to_string()
@@ -2944,5 +2944,18 @@ mod tests {
                 .tpsl,
             "tp"
         );
+    }
+
+    #[test]
+    fn map_order_error_treats_http_418_as_rate_limited() {
+        let err = super::map_order_error(
+            reqwest::StatusCode::IM_A_TEAPOT,
+            r#"{"message":"ip banned temporarily"}"#,
+        );
+        assert!(matches!(
+            err,
+            crate::core::error::VenueError::RateLimited { code: None, msg }
+                if msg == "ip banned temporarily"
+        ));
     }
 }

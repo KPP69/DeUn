@@ -445,9 +445,6 @@ impl PrivateWsHandler for ArcusAdapter {
     fn ws_sync_manager(&self) -> Option<&crate::market::sync::SyncManager> {
         self.sync.as_deref()
     }
-    fn ws_can_sync_orders(&self) -> bool {
-        self.check_cool().is_ok()
-    }
     async fn ws_poll_account_force(&self) {
         self.poll_account_force().await;
     }

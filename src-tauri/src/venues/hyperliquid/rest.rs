@@ -103,7 +103,7 @@ fn wallet_fetch_lock(addr_lower: &str) -> Arc<tokio::sync::Mutex<()>> {
     )
 }
 
-use super::{HyperliquidAdapter, Snapshot, HL_INFO_URL, POLL_INTERVAL};
+use super::{HyperliquidAdapter, Snapshot, HL_INFO_URL};
 use crate::bus::AppEvent;
 use crate::core::error::VenueError;
 use crate::core::types::{AccountLive, LivePosition};
@@ -347,15 +347,6 @@ impl HyperliquidAdapter {
         crate::venues::common::latency_ms_from(&self.last_rest_rtt)
     }
 
-    /// One console log line for the in-app drawer.
-    pub(crate) fn account_tag(&self) -> String {
-        self.bus.account_tag_with_exchange(&self.account_id, &self.id)
-    }
-
-    pub(crate) fn log(&self, level: &str, message: String) {
-        self.bus.log(level, "账户", message);
-    }
-
     /// D10 §6: one quantity step for a symbol, from the cached `meta`
     /// universe (`szDecimals`); None before the first order resolved
     /// an asset — no local fill can exist yet then, so nothing to
@@ -467,10 +458,6 @@ impl HyperliquidAdapter {
     /// so fill-derived `live.positions` are never clobbered).
     fn set_rest(&self, ok: bool, rtt: Option<Duration>) {
         self.base.set_rest_with(ok, rtt, |s| self.publish_live(s));
-    }
-
-    fn check_cool(&self) -> crate::core::error::VenueResult<()> {
-        self.cool_down.check("Hyperliquid")
     }
 
     fn record_info_status(&self, status: reqwest::StatusCode) {
@@ -860,7 +847,7 @@ impl HyperliquidAdapter {
     /// - Degraded WS → 1s takeover for balances/positions + open orders every 5 ticks (~5s).
     pub(crate) async fn rest_loop(&self) {
         crate::reconcile::run_account_reconcile_loop(
-            crate::reconcile::AccountReconcileLoop::from_base(&self.base, POLL_INTERVAL),
+            crate::reconcile::AccountReconcileLoop::from_base(&self.base),
             || self.ws_healthy(),
             |force| self.poll_account_inner(force),
             || async {

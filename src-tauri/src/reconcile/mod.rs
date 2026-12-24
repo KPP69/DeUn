@@ -979,6 +979,8 @@ pub async fn sync_open_orders_for_adapter(
 pub struct AccountReconcileLoop<'a> {
     pub account_id: &'a str,
     pub poll_interval: Duration,
+    pub healthy_active_poll: Duration,
+    pub healthy_idle_poll: Duration,
     pub running: &'a AtomicBool,
     pub wake: &'a tokio::sync::Notify,
     pub stop: &'a tokio::sync::Notify,
@@ -990,10 +992,12 @@ pub struct AccountReconcileLoop<'a> {
 }
 
 impl<'a> AccountReconcileLoop<'a> {
-    pub fn from_base(base: &'a crate::venues::common::VenueBase, poll_interval: Duration) -> Self {
+    pub fn from_base(base: &'a crate::venues::common::VenueBase) -> Self {
         Self {
             account_id: &base.account_id,
-            poll_interval,
+            poll_interval: base.transport.degraded_poll_interval,
+            healthy_active_poll: base.transport.healthy_active_poll,
+            healthy_idle_poll: base.transport.healthy_idle_poll,
             running: &base.running,
             wake: &base.wake,
             stop: &base.stop,
@@ -1021,6 +1025,8 @@ pub async fn run_account_reconcile_loop<FA, FutA, FO, FutO, H>(
     let AccountReconcileLoop {
         account_id,
         poll_interval,
+        healthy_active_poll,
+        healthy_idle_poll,
         running,
         wake,
         stop,
@@ -1072,9 +1078,9 @@ pub async fn run_account_reconcile_loop<FA, FutA, FO, FutO, H>(
                 .is_some_and(|a| !a.positions.is_empty())
         }) || orders.is_some_and(|o| o.has_active_for_account(account_id));
         let healthy_interval = if is_active {
-            HEALTHY_RECONCILE_ACTIVE_INTERVAL
+            healthy_active_poll
         } else {
-            HEALTHY_RECONCILE_IDLE_INTERVAL
+            healthy_idle_poll
         };
         let before_poll = *crate::core::util::lock_recover(last_poll);
         let acct_due = before_poll
@@ -1222,6 +1228,8 @@ mod tests {
                 AccountReconcileLoop {
                     account_id: "acc-1",
                     poll_interval: Duration::from_millis(12),
+                    healthy_active_poll: HEALTHY_RECONCILE_ACTIVE_INTERVAL,
+                    healthy_idle_poll: HEALTHY_RECONCILE_IDLE_INTERVAL,
                     running: &r2,
                     wake: &w2,
                     stop: &s2,
@@ -1289,6 +1297,8 @@ mod tests {
                 AccountReconcileLoop {
                     account_id: "acc-force",
                     poll_interval: Duration::from_millis(15),
+                    healthy_active_poll: HEALTHY_RECONCILE_ACTIVE_INTERVAL,
+                    healthy_idle_poll: HEALTHY_RECONCILE_IDLE_INTERVAL,
                     running: &r2,
                     wake: &w2,
                     stop: &s2,
@@ -1633,6 +1643,8 @@ mod tests {
                 AccountReconcileLoop {
                     account_id: "acc-coalesce",
                     poll_interval: Duration::from_millis(100),
+                    healthy_active_poll: HEALTHY_RECONCILE_ACTIVE_INTERVAL,
+                    healthy_idle_poll: HEALTHY_RECONCILE_IDLE_INTERVAL,
                     running: &r2,
                     wake: &w2,
                     stop: &s2,
@@ -1859,6 +1871,8 @@ mod tests {
                 AccountReconcileLoop {
                     account_id: "acc-healthy-fail",
                     poll_interval: Duration::from_secs(1),
+                    healthy_active_poll: HEALTHY_RECONCILE_ACTIVE_INTERVAL,
+                    healthy_idle_poll: HEALTHY_RECONCILE_IDLE_INTERVAL,
                     running: &r2,
                     wake: &w2,
                     stop: &s2,

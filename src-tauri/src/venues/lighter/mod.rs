@@ -179,10 +179,7 @@ impl LighterAdapter {
         signer: Arc<LighterSigner>,
     ) -> Self {
         Self {
-            base: base.with_ws_thresholds(
-                account_ws::LIGHTER_DEGRADED_AFTER,
-                account_ws::LIGHTER_SILENCE_DISCONNECT,
-            ),
+            base,
             network,
             account_index,
             api_key_index,
@@ -365,6 +362,7 @@ impl Venue for LighterVenue {
     fn transport_profile(&self) -> crate::venues::common::WsTransportProfile {
         crate::venues::common::WsTransportProfile {
             degraded_poll_interval: std::time::Duration::from_millis(1050),
+            degraded_poll_label: "1.05s",
             ..crate::venues::common::WsTransportProfile::STANDARD
         }
     }
@@ -430,7 +428,7 @@ impl Venue for LighterVenue {
         )?);
         Ok(Arc::new(
             LighterAdapter::new(
-                VenueBase::from_ctx(self.id, ctx),
+                VenueBase::from_venue(self, ctx),
                 self.network,
                 index,
                 api_key_index,
