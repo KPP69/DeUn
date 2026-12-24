@@ -246,7 +246,7 @@ fn static_architecture_gates_hold() {
             continue;
         }
         let raw = fs::read_to_string(path).expect("read rust source");
-        let prod = raw.split("#[cfg(test)]").next().unwrap_or(&raw);
+        let prod = strip_test_code(&raw);
 
         assert!(
             !prod.contains("已释放（策略停止）"),
@@ -848,7 +848,7 @@ fn commands_serde_structs_enforce_camel_case() {
             .and_then(|n| n.to_str())
             .unwrap_or("unknown");
         let raw = fs::read_to_string(&path).expect("read command source");
-        let prod = raw.split("#[cfg(test)]").next().unwrap_or(&raw);
+        let prod = strip_test_code(&raw);
 
         let mut attrs = String::new();
         for (idx, line) in prod.lines().enumerate() {
@@ -893,36 +893,142 @@ fn commands_serde_structs_enforce_camel_case() {
 /// Strip `#[cfg(test)]` items (modules, functions, impl blocks, declarations)
 /// from Rust source while preserving 1-based line numbers for accurate diagnostics.
 fn strip_test_code(raw: &str) -> String {
+    fn match_raw_string_start(chars: &[char], j: usize) -> Option<(usize, usize)> {
+        if j > 0 && (chars[j - 1].is_ascii_alphanumeric() || chars[j - 1] == '_') {
+            return None;
+        }
+        let r_idx = if chars[j] == 'r' {
+            j
+        } else if (chars[j] == 'b' || chars[j] == 'c')
+            && j + 1 < chars.len()
+            && chars[j + 1] == 'r'
+        {
+            j + 1
+        } else {
+            return None;
+        };
+        let mut k = r_idx + 1;
+        while k < chars.len() && chars[k] == '#' {
+            k += 1;
+        }
+        if k < chars.len() && chars[k] == '"' {
+            let hashes = k - (r_idx + 1);
+            Some((k + 1, hashes))
+        } else {
+            None
+        }
+    }
+
+    fn match_char_literal_end(chars: &[char], j: usize) -> Option<usize> {
+        if chars[j] != '\'' || j + 2 >= chars.len() {
+            return None;
+        }
+        if chars[j + 1] == '\\' {
+            if j + 3 < chars.len() && chars[j + 3] == '\'' {
+                return Some(j + 4);
+            }
+            if j + 2 < chars.len() && chars[j + 2] == 'x' {
+                if j + 5 < chars.len() && chars[j + 5] == '\'' {
+                    return Some(j + 6);
+                }
+            } else if j + 2 < chars.len() && chars[j + 2] == 'u' {
+                let max_end = chars.len().min(j + 13);
+                for end in (j + 4)..max_end {
+                    if chars[end] == '\'' {
+                        return Some(end + 1);
+                    }
+                }
+            }
+            None
+        } else if chars[j + 2] == '\'' {
+            Some(j + 3)
+        } else {
+            None
+        }
+    }
+
     let lines: Vec<&str> = raw.lines().collect();
-    let mut out: Vec<&str> = Vec::with_capacity(lines.len());
+    let mut out: Vec<String> = Vec::with_capacity(lines.len());
     let mut i = 0usize;
     while i < lines.len() {
         let t = lines[i].trim();
-        if t.starts_with("#[cfg(test)]") {
-            out.push("");
-            i += 1;
-            while i < lines.len() {
-                let s = lines[i].trim();
-                if s.starts_with("#[") || s.is_empty() || s.starts_with("//") {
-                    out.push("");
-                    i += 1;
-                } else {
-                    break;
+        if let Some(after_attr) = t.strip_prefix("#[cfg(test)]") {
+            let after_trimmed = after_attr.trim();
+            let same_line_item = !after_trimmed.is_empty()
+                && !after_trimmed.starts_with("//")
+                && !after_trimmed.starts_with("#[");
+
+            let mut start_col = 0usize;
+            if same_line_item {
+                if let Some(pos) = lines[i].find("#[cfg(test)]") {
+                    let byte_end = pos + "#[cfg(test)]".len();
+                    start_col = lines[i][..byte_end].chars().count();
+                }
+            } else {
+                out.push(String::new());
+                i += 1;
+                while i < lines.len() {
+                    let s = lines[i].trim();
+                    if s.starts_with("#[") || s.is_empty() || s.starts_with("//") {
+                        out.push(String::new());
+                        i += 1;
+                    } else {
+                        break;
+                    }
                 }
             }
+
             let mut depth = 0i32;
+            let mut paren_depth = 0i32;
+            let mut bracket_depth = 0i32;
+            let mut angle_depth = 0i32;
             let mut saw_brace = false;
+            let mut in_str = false;
+            let mut escaped = false;
+            let mut raw_str_hashes: Option<usize> = None;
+            let mut block_comment_depth = 0usize;
+            let mut first_item_line = true;
+
             while i < lines.len() {
                 let line = lines[i];
-                out.push("");
                 let chars: Vec<char> = line.chars().collect();
-                let mut j = 0usize;
-                let mut in_str = false;
-                let mut escaped = false;
-                let mut done_semi = false;
+                let mut j = if first_item_line {
+                    first_item_line = false;
+                    start_col
+                } else {
+                    0usize
+                };
+                let mut done_item = false;
+                let mut keep_from_char: Option<usize> = None;
+
                 while j < chars.len() {
                     let ch = chars[j];
-                    if in_str {
+                    if block_comment_depth > 0 {
+                        if ch == '/' && j + 1 < chars.len() && chars[j + 1] == '*' {
+                            block_comment_depth += 1;
+                            j += 2;
+                            continue;
+                        } else if ch == '*' && j + 1 < chars.len() && chars[j + 1] == '/' {
+                            block_comment_depth -= 1;
+                            j += 2;
+                            continue;
+                        }
+                        j += 1;
+                        continue;
+                    } else if let Some(hashes) = raw_str_hashes {
+                        if ch == '"' {
+                            let end = j + 1 + hashes;
+                            if end <= chars.len()
+                                && chars[j + 1..end].iter().all(|&c| c == '#')
+                            {
+                                raw_str_hashes = None;
+                                j = end;
+                                continue;
+                            }
+                        }
+                        j += 1;
+                        continue;
+                    } else if in_str {
                         if escaped {
                             escaped = false;
                         } else if ch == '\\' {
@@ -930,30 +1036,87 @@ fn strip_test_code(raw: &str) -> String {
                         } else if ch == '"' {
                             in_str = false;
                         }
-                    } else if ch == '/' && j + 1 < chars.len() && chars[j + 1] == '/' {
+                        j += 1;
+                        continue;
+                    }
+
+                    if ch == '/' && j + 1 < chars.len() && chars[j + 1] == '/' {
                         break;
+                    } else if ch == '/' && j + 1 < chars.len() && chars[j + 1] == '*' {
+                        block_comment_depth = 1;
+                        j += 2;
+                        continue;
+                    } else if let Some((next_j, hashes)) = match_raw_string_start(&chars, j) {
+                        raw_str_hashes = Some(hashes);
+                        j = next_j;
+                        continue;
                     } else if ch == '"' {
                         in_str = true;
-                    } else if ch == '\'' && j + 2 < chars.len() && chars[j + 2] == '\'' {
-                        j += 2;
+                    } else if let Some(next_j) = match_char_literal_end(&chars, j) {
+                        j = next_j;
+                        continue;
                     } else if ch == '{' {
                         depth += 1;
                         saw_brace = true;
                     } else if ch == '}' {
                         depth -= 1;
-                    } else if ch == ';' && !saw_brace {
-                        done_semi = true;
+                    } else if ch == '(' {
+                        paren_depth += 1;
+                    } else if ch == ')' {
+                        if paren_depth > 0 {
+                            paren_depth -= 1;
+                        } else if !saw_brace
+                            && depth == 0
+                            && bracket_depth == 0
+                            && angle_depth == 0
+                        {
+                            // Last #[cfg(test)] function parameter without trailing comma.
+                            keep_from_char = Some(j);
+                            done_item = true;
+                            break;
+                        }
+                    } else if ch == '[' {
+                        bracket_depth += 1;
+                    } else if ch == ']' {
+                        if bracket_depth > 0 {
+                            bracket_depth -= 1;
+                        }
+                    } else if ch == '<' && !saw_brace && depth == 0 {
+                        if j + 1 < chars.len() && (chars[j + 1] == '<' || chars[j + 1] == '=') {
+                            j += 2;
+                            continue;
+                        }
+                        angle_depth += 1;
+                    } else if ch == '>' && !saw_brace && depth == 0 && angle_depth > 0 {
+                        if !(j > 0 && chars[j - 1] == '-') {
+                            angle_depth -= 1;
+                        }
+                    } else if (ch == ';' || ch == ',')
+                        && !saw_brace
+                        && depth == 0
+                        && paren_depth == 0
+                        && bracket_depth == 0
+                        && angle_depth == 0
+                    {
+                        done_item = true;
                         break;
                     }
                     j += 1;
                 }
+
+                if let Some(col) = keep_from_char {
+                    let rest: String = chars[col..].iter().collect();
+                    out.push(rest);
+                } else {
+                    out.push(String::new());
+                }
                 i += 1;
-                if done_semi || (saw_brace && depth <= 0) {
+                if done_item || (saw_brace && depth <= 0) {
                     break;
                 }
             }
         } else {
-            out.push(lines[i]);
+            out.push(lines[i].to_string());
             i += 1;
         }
     }
@@ -1560,7 +1723,7 @@ fn no_raw_pair_lease_release_outside_arbiter() {
             continue;
         }
         let raw = fs::read_to_string(&path).expect("read rs");
-        let prod = raw.split("#[cfg(test)]").next().unwrap_or(&raw);
+        let prod = strip_test_code(&raw);
         for (idx, line) in prod.lines().enumerate() {
             let t = line.trim_start();
             if t.starts_with("//") {
@@ -1673,7 +1836,7 @@ fn delete_strategy_pair_uses_shared_cleanup_and_propagates_errors() {
         Path::new(env!("CARGO_MANIFEST_DIR")).join("src/commands/strategy.rs"),
     )
     .expect("read commands/strategy.rs");
-    let prod = raw.split("#[cfg(test)]").next().unwrap_or(&raw);
+    let prod = strip_test_code(&raw);
     assert!(
         prod.contains("fn cleanup_deleted_strategy_state("),
         "commands/strategy.rs must define shared cleanup_deleted_strategy_state"
@@ -1742,7 +1905,7 @@ fn commands_rotation_analysis_passes_streams_and_pin() {
         Path::new(env!("CARGO_MANIFEST_DIR")).join("src/commands/strategy.rs"),
     )
     .expect("read commands/strategy.rs");
-    let prod = raw.split("#[cfg(test)]").next().unwrap_or(&raw);
+    let prod = strip_test_code(&raw);
     assert!(
         !prod.contains("crate::strategy::rotation::analyze_rotation_signals("),
         "commands/strategy.rs must call analyze_rotation_signals_with_pin instead of stripping pin_symbol"
@@ -1800,7 +1963,7 @@ fn wave0_wave1_regression_static_gates_hold() {
 
     // 1) TCP_NODELAY on direct + proxy WebSocket connections.
     let ws_raw = fs::read_to_string(src.join("net/ws.rs")).expect("read net/ws.rs");
-    let ws_prod = ws_raw.split("#[cfg(test)]").next().unwrap_or(&ws_raw);
+    let ws_prod = strip_test_code(&ws_raw);
     let nodelay_count = ws_prod.matches("set_nodelay(true)").count();
     assert!(
         nodelay_count >= 2,
@@ -2148,4 +2311,70 @@ fn venues_rest_pollers_enforce_cooldown() {
         );
     }
     assert!(checked >= 5, "expected >= 5 venue rest.rs files checked, got {checked}");
+}
+
+#[test]
+fn strip_test_code_handles_raw_strings_and_cfg_test_fields() {
+    let raw = r###"
+struct Engine {
+    id: u64,
+    #[cfg(test)]
+    field: bool,
+    #[cfg(test)]
+    nested: std::sync::Arc<(usize, bool)>,
+}
+
+fn prod(
+    a: i32,
+    #[cfg(test)] param: bool,
+) {
+    let _x = a;
+}
+
+fn prod_last_param(
+    a: i32,
+    #[cfg(test)] param: bool) {
+    let _y = a;
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn t() {
+        let _j = r#"{"k": "v"}"#;
+        let _j2 = r##"{"nested": "#}"##;
+        let _b = br#"{"b": "}"}"#;
+        let _c = '\'';
+        let _d = '\"';
+        /* nested /* } comment */ still comment */
+        let _v = Some(1).unwrap();
+    }
+}"###;
+
+    let prod = strip_test_code(raw);
+    assert!(
+        !prod.contains(".unwrap()"),
+        "raw string / comment / char literal in mod tests leaked test code:\n{prod}"
+    );
+    assert!(
+        prod.contains("struct Engine {") && prod.contains("id: u64,") && prod.contains("fn prod("),
+        "cfg(test) struct field swallowed struct closing brace or subsequent fn prod():\n{prod}"
+    );
+    assert!(
+        prod.contains("let _x = a;"),
+        "cfg(test) fn parameter with comma swallowed function body:\n{prod}"
+    );
+    assert!(
+        prod.contains("let _y = a;"),
+        "cfg(test) last fn parameter without trailing comma swallowed function body:\n{prod}"
+    );
+    assert!(
+        !prod.contains("field: bool") && !prod.contains("nested:") && !prod.contains("param: bool"),
+        "cfg(test) field/param should be stripped:\n{prod}"
+    );
+    assert_eq!(
+        prod.split('\n').count(),
+        raw.lines().count(),
+        "strip_test_code must preserve line count"
+    );
 }

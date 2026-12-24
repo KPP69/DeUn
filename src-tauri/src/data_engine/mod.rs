@@ -235,7 +235,7 @@ fn execute_order_write_batch_once(
             };
             // Lighter self-trades share the same `trade_id` across the sell (ask) and buy (bid) legs.
             // Suffix with `:side` so SQLite `PRIMARY KEY (trade_id)` retains both legs cleanly.
-            if f.exchange_id.starts_with("lighter") && !f.side.is_empty() {
+            if crate::core::util::self_trade_shares_trade_id(&f.exchange_id) && !f.side.is_empty() {
                 let side_suffix = format!(":{}", f.side);
                 if !base.ends_with(&side_suffix) {
                     return format!("{base}{side_suffix}");

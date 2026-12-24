@@ -1610,8 +1610,8 @@ impl RealtimeEngine {
                                 {
                                     let scale = self
                                         .catalog
-                                        .symbol_for_market_id("arch", market_id as u64)
-                                        .and_then(|sym| self.catalog.get_exact("arch", &sym))
+                                        .symbol_for_market_id(exchange_id, market_id as u64)
+                                        .and_then(|sym| self.catalog.get_exact(exchange_id, &sym))
                                         .and_then(|ins| arch_collateral_scale_from_instrument(&ins))
                                         .unwrap_or(sub_ctx.arch_collateral_scale);
                                     sub_ctx.arch_collateral_scale = scale;
@@ -1627,7 +1627,7 @@ impl RealtimeEngine {
                                                 .insert(market_id, lots_per_unit);
                                         }
                                         self.catalog.update_tick_size_by_market_id(
-                                            "arch",
+                                            exchange_id,
                                             market_id as u64,
                                             new_tick,
                                         );

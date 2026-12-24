@@ -128,9 +128,7 @@ fn cache_push_minute(
     samples: i64,
 ) {
     let key = (db.paths.db_path.clone(), pair_key.to_string());
-    let Ok(mut map) = midline_cache().write() else {
-        return;
-    };
+    let mut map = crate::core::util::write_recover(midline_cache());
     let Some(ring) = map.get_mut(&key) else {
         // Not hydrated yet; first `rolling_midline` / `rolling_profile` will hydrate from SQLite.
         return;
@@ -575,9 +573,7 @@ pub(crate) fn unhydrated_pair_keys(
     hours: i64,
 ) -> Vec<String> {
     let window_ms = hours.max(1) * 3_600_000;
-    let Ok(map) = midline_cache().read() else {
-        return pair_keys.to_vec();
-    };
+    let map = crate::core::util::read_recover(midline_cache());
     pair_keys
         .iter()
         .filter(|pk| {
@@ -1290,13 +1286,9 @@ pub fn recent_minute_count(db: &DataEngine, pair_key: &str, window_hours: i64) -
         return 0;
     }
     let key = (db.paths.db_path.clone(), pair_key.to_string());
-    midline_cache()
-        .read()
-        .ok()
-        .and_then(|map| {
-            map.get(&key)
-                .map(|ring| ring.points.iter().filter(|&&(ts, _, _, _)| ts >= cutoff).count())
-        })
+    crate::core::util::read_recover(midline_cache())
+        .get(&key)
+        .map(|ring| ring.points.iter().filter(|&&(ts, _, _, _)| ts >= cutoff).count())
         .unwrap_or(0)
 }
 

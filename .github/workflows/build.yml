@@ -16,14 +16,18 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
-        with: { node-version: 20, cache: npm }
-      - uses: dtolnay/rust-toolchain@stable
+        with: { node-version-file: .nvmrc, cache: npm }
+      - uses: dtolnay/rust-toolchain@master
       - uses: swatinem/rust-cache@v2
         with: { workspaces: src-tauri }
       - run: npm ci --no-audit --no-fund
       - run: python scripts/gen_icon.py
       - name: Build portable exe (no installer)
         run: npx tauri build --no-bundle -- --locked
+      - name: Windows platform & core smoke tests
+        run: |
+          cargo test --locked --manifest-path src-tauri/Cargo.toml --lib net::proxy::tests vault::tests
+          cargo test --locked --manifest-path src-tauri/Cargo.toml --test integration e2e_run_close_degraded_ws_forces_rest_and_reconciles_funding_ledger e2e_disabled_native_symbol_protection_and_external_flat_cleanup e2e_ab_pair_multi_strategy_mutual_exclusion_and_zero_hijack
       - name: Stage portable folder
         shell: pwsh
         run: |
@@ -41,8 +45,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
-        with: { node-version: 20, cache: npm }
-      - uses: dtolnay/rust-toolchain@stable
+        with: { node-version-file: .nvmrc, cache: npm }
+      - uses: dtolnay/rust-toolchain@master
       - uses: swatinem/rust-cache@v2
         with: { workspaces: src-tauri }
       - name: Install Tauri system deps
@@ -60,5 +64,11 @@ jobs:
         run: cargo clippy --locked --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
       - name: Rust tests
         run: cargo test --locked --manifest-path src-tauri/Cargo.toml
+      - name: Verify ts-rs generated DTOs are in sync
+        run: |
+          rm -rf src/lib/generated
+          cargo test --locked --manifest-path src-tauri/Cargo.toml export_bindings
+          git diff --exit-code -- src/lib/generated/
+          test -z "$(git ls-files --others --exclude-standard -- src/lib/generated/)"
       - name: Hot-path benchmarks
         run: cargo bench --locked --manifest-path src-tauri/Cargo.toml --bench hot_paths

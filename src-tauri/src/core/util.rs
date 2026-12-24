@@ -74,6 +74,12 @@ pub fn exchange_label(exchange_id: &str) -> &str {
         .unwrap_or(exchange_id)
 }
 
+/// Whether self-trades on this venue share the same `trade_id` across both legs
+/// (requiring a `:side` suffix to keep both rows under `PRIMARY KEY (trade_id)`).
+pub(crate) fn self_trade_shares_trade_id(exchange_id: &str) -> bool {
+    exchange_id.starts_with("lighter")
+}
+
 /// Format a floating-point price or quantity cleanly for logs without IEEE-754
 /// tail noise like `91.36089999999999`.
 pub fn fmt_num(v: f64) -> String {
