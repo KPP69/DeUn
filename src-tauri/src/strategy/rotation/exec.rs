@@ -8171,7 +8171,7 @@ mod tests {
         let iv_8h = funding_interval_ms(Some(8.0));
 
         // Opened at 01:00 UTC -> crossing 02:00 and 03:00 does NOT settle a 4h contract.
-        let opened_4h = 1 * hour;
+        let opened_4h = hour;
         assert!(!crossed_settlement_boundary(opened_4h, 2 * hour + 30_000, iv_4h));
         assert!(!crossed_settlement_boundary(opened_4h, 3 * hour + 30_000, iv_4h));
         assert_eq!(

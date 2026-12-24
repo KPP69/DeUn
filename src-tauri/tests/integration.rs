@@ -342,7 +342,7 @@ proptest! {
             max_leverage: Some(20),
             price_a: Some(price),
             price_b: Some(price),
-            volume_24h_usd: 1_000_000.0,
+            volume_24h_usd: Some(1_000_000.0),
         };
         let rv = serde_json::to_value(&rank).unwrap();
         assert_no_snake_case_keys(&rv)?;

@@ -2182,10 +2182,10 @@ fn arbiter_rank_geometric_anchor_finite_invariants() {
         actionable_now: tier == "A",
         expected_net_usd: rp,
         required_margin_usd: 200.0,
-        expected_hold_hours: 1.0,
+        expected_hold_hours: Some(1.0),
         expected_volume_usd: rv * 200.0,
-        r_vol: rv,
-        r_profit: rp,
+        r_vol: Some(rv),
+        r_profit: Some(rp),
         s_vol: 0.0,
         s_profit: 0.0,
         composite_score: 0.0,
@@ -2219,7 +2219,7 @@ fn arbiter_rank_geometric_anchor_finite_invariants() {
                 assert!(anchor.m_profit.is_finite() && anchor.m_profit >= 0.0);
                 // All output f64 fields finite
                 for c in ranked.iter().chain(tier_d.iter()) {
-                    assert!(c.r_vol.is_finite() && c.r_profit.is_finite());
+                    assert!(c.r_vol.is_none_or(f64::is_finite) && c.r_profit.is_none_or(f64::is_finite));
                     assert!(c.s_vol.is_finite() && c.s_profit.is_finite());
                     assert!(c.composite_score.is_finite());
                 }
