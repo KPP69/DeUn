@@ -213,6 +213,7 @@ describe("useLiveStore order update queue & H16/H17/P11 reducer", () => {
             filledQuantity: partialQty,
           });
           expect(sameOrder(a, b)).toBe(false);
+          useLiveStore.setState({ terminalTombstones: {} });
           useLiveStore.getState().drainOrderUpdates();
           useLiveStore.getState().consumeOrderFillFlag();
           useLiveStore.getState().pushOrderUpdate(a);
@@ -510,5 +511,44 @@ describe("useLiveStore order update queue & H16/H17/P11 reducer", () => {
     expect(afterTermBurst.some((o) => o.clientOrderId === "cid-w3b-cancel")).toBe(false);
     expect(useLiveStore.getState().getTerminalTombstoneAt(`${accountId}:cid-w3b-cancel`)).toBeGreaterThan(0);
     expect(useLiveStore.getState().getTerminalTombstoneAt(`${accountId}:oid-w3b-cancel`)).toBeGreaterThan(0);
+  });
+
+  it("A4-2: pushOrderUpdate immediately rejects delayed non-terminal frame matching an unexpired terminal tombstone after drainOrderUpdates()", () => {
+    useLiveStore.getState().drainOrderUpdates();
+    useLiveStore.getState().consumeOrderFillFlag();
+
+    const accountId = "acc-a4-2";
+    const termOrder = mkOrder({
+      accountId,
+      clientOrderId: "cid-a4-2",
+      orderId: "oid-a4-2",
+      status: "canceled",
+      filledQuantity: 0,
+      remainingQuantity: 0,
+      updatedAt: Date.now(),
+    });
+    useLiveStore.getState().pushOrderUpdate(termOrder);
+    expect(useLiveStore.getState().drainOrderUpdates()).toHaveLength(1);
+
+    const seqBefore = useLiveStore.getState().orderUpdateSeq;
+    const delayedByClientId = mkOrder({
+      accountId,
+      clientOrderId: "cid-a4-2",
+      orderId: "",
+      status: "open",
+      updatedAt: termOrder.updatedAt + 10,
+    });
+    const delayedByOrderId = mkOrder({
+      accountId,
+      clientOrderId: "cid-different",
+      orderId: "oid-a4-2",
+      status: "submitted",
+      updatedAt: termOrder.updatedAt + 10,
+    });
+    useLiveStore.getState().pushOrderUpdate(delayedByClientId);
+    useLiveStore.getState().pushOrderUpdate(delayedByOrderId);
+
+    expect(useLiveStore.getState().orderUpdateSeq).toBe(seqBefore);
+    expect(useLiveStore.getState().drainOrderUpdates()).toHaveLength(0);
   });
 });

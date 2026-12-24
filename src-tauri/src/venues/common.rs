@@ -1875,7 +1875,32 @@ pub(crate) async fn run_private_ws_loop<H: PrivateWsHandler>(h: &H) {
     let venue = h.ws_venue_label();
     while h.running_flag().load(Ordering::SeqCst) {
         let started = Instant::now();
-        let outcome = run_private_ws_once(h, attempt).await;
+        let outcome = {
+            let session = run_private_ws_once(h, attempt);
+            tokio::pin!(session);
+            let recover_sleep = tokio::time::sleep(WsDropTracker::WINDOW);
+            tokio::pin!(recover_sleep);
+            let mut recover_armed = true;
+            loop {
+                tokio::select! {
+                    res = &mut session => break res,
+                    _ = &mut recover_sleep, if recover_armed => {
+                        recover_armed = false;
+                        consecutive_fast = 0;
+                        backoff.reset();
+                        if let Some(suppressed) = drop_tracker.on_recover() {
+                            h.ws_log(
+                                "info",
+                                format!(
+                                    "[私有 WS] {} [断线] 已重连恢复（近 30s 内共断线 {suppressed} 次）",
+                                    h.ws_account_tag()
+                                ),
+                            );
+                        }
+                    }
+                }
+            }
+        };
         if let Some(rpc) = h.ws_rpc_hub() {
             rpc.detach(&format!("{venue} 私有 WS 已断开"));
         }
@@ -1884,18 +1909,6 @@ pub(crate) async fn run_private_ws_loop<H: PrivateWsHandler>(h: &H) {
         }
         let elapsed = started.elapsed();
         backoff.maybe_reset(elapsed);
-        if elapsed >= WsDropTracker::WINDOW {
-            consecutive_fast = 0;
-            if let Some(suppressed) = drop_tracker.on_recover() {
-                h.ws_log(
-                    "info",
-                    format!(
-                        "[私有 WS] {} [断线] 已重连恢复（近 30s 内共断线 {suppressed} 次）",
-                        h.ws_account_tag()
-                    ),
-                );
-            }
-        }
         let (reason, fast_reconnect) = match outcome {
             Ok(()) => ("连接结束".to_string(), false),
             Err((e, fast)) => (e, fast),

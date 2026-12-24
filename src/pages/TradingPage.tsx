@@ -1,4 +1,4 @@
-import { Suspense, lazy, useLayoutEffect, useMemo, useState } from "react";
+import { Suspense, lazy, useEffect, useLayoutEffect, useMemo, useState } from "react";
 import { RefreshButton, SegmentedControl, StatCard } from "../components/ui";
 import {
   useTradingData,
@@ -100,6 +100,15 @@ export default function TradingPage() {
     return () => unregister("trading");
   }, [register, unregister, segment, segmentOptions, data.manualRefreshing, data.refreshManual]);
 
+  const [dayKey, setDayKey] = useState(() => new Date().toDateString());
+  useEffect(() => {
+    const t = setInterval(() => {
+      const next = new Date().toDateString();
+      setDayKey((prev) => (prev === next ? prev : next));
+    }, 60_000);
+    return () => clearInterval(t);
+  }, []);
+
   const stats = useMemo(() => {
     const startMs = new Date().setHours(0, 0, 0, 0);
     let volume = 0, fees = 0, fillCount = 0, rotationFunding = 0;
@@ -130,7 +139,7 @@ export default function TradingPage() {
       rotationFunding,
       hasRotation: seenRotationIds.size > 0,
     };
-  }, [data.fills, data.strategyRecords, data.positions, data.strategyFor]);
+  }, [data.fills, data.strategyRecords, data.positions, data.strategyFor, dayKey]);
 
   const realizedCard = formatTodayRealizedCard(stats);
   const sharedListProps = { loading: data.listsLoading, error: data.listsError, onRetry: data.refresh, venueName: data.venueName };

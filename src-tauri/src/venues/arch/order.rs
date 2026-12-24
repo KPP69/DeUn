@@ -101,7 +101,7 @@ pub(crate) fn map_arch_http_error(status: reqwest::StatusCode, body: &str) -> Ve
                 .or_else(|| v.get("code"))
                 .or_else(|| v.get("reason"))
                 .and_then(|x| x.as_str())
-                .map(|s| s.to_string())
+                .map(|s| crate::venues::common::sanitize_http_error_body(s, 200))
         })
         .unwrap_or_else(|| crate::venues::common::sanitize_http_error_body(body, 200));
 
@@ -190,8 +190,9 @@ pub(crate) fn check_arch_http_200_error(v: &Value, path: &str) -> VenueResult<()
                     continue;
                 }
             }
+            let safe_msg = crate::venues::common::sanitize_http_error_body(&msg, 200);
             return Err(VenueError::rejected(format!(
-                "Arch {path} 拒单（{key}）：{msg}"
+                "Arch {path} 拒单（{key}）：{safe_msg}"
             )));
         }
     }
@@ -236,6 +237,16 @@ fn resolve_arch_trigger_limit_price(trig_is_mkt: bool, limit_px_atoms: u64) -> R
         return Err("Arch 限价触发单必须指定大于 0 的执行价格".to_string());
     }
     Ok(limit_px_atoms)
+}
+
+fn validate_arch_limit_price(price: Option<f64>) -> Result<Option<f64>, String> {
+    let Some(p) = price else {
+        return Ok(None);
+    };
+    if !p.is_finite() || p <= 0.0 {
+        return Err(format!("下单价格必须为大于 0 的有限数：{p}"));
+    }
+    Ok(Some(p))
 }
 
 /// Parse Arch `POST /v2/orders` JSON response into `Order`.
@@ -458,7 +469,7 @@ impl ExchangeAdapter for ArchAdapter {
         let lots = qty_to_lots(req.quantity, spec.lots_per_unit).map_err(VenueError::rejected)?;
         validate_arch_lots(lots, spec.max_order_lots).map_err(VenueError::rejected)?;
         let decimals = info.collateral_decimals;
-        let limit_px_atoms = match req.price.filter(|p| *p > 0.0) {
+        let limit_px_atoms = match validate_arch_limit_price(req.price).map_err(VenueError::rejected)? {
             Some(p) => usd_to_atoms_per_lot_directional(p, spec.lots_per_unit, decimals, !is_buy)
                 .map_err(VenueError::rejected)?,
             None => 0,
@@ -579,12 +590,13 @@ impl ExchangeAdapter for ArchAdapter {
             .await
             .map_err(|e| VenueError::rejected(format!("Arch 获取 info 失败：{e}")))?;
         let trimmed = order_id.trim();
-        let cached_nonce = self.resolve_nonce(trimmed);
-        let oid_u64 = if let Some(nonce) = cached_nonce {
+        let oid_u64 = if let Some(nonce) = self.resolve_nonce(trimmed) {
             let ord_info = self.fetch_order_by_nonce(nonce, Some(trimmed)).await?;
             ord_info.order_id.parse::<u64>().map_err(|_| {
                 VenueError::rejected(format!("无法解析订单号：{}", ord_info.order_id))
             })?
+        } else if let Some(oid) = self.resolve_stored_oid(trimmed) {
+            oid
         } else if let Ok(n) = trimmed.parse::<u64>() {
             n
         } else {
@@ -608,23 +620,18 @@ impl ExchangeAdapter for ArchAdapter {
     }
 
     async fn query_order_by_cloid(&self, _account_id: &str, cloid: &str) -> VenueResult<OrderInfo> {
-        let in_cache = self
-            .cloid_to_nonce
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(cloid)
-            .copied();
-        if let Some(nonce) = in_cache.or_else(|| self.resolve_nonce(cloid)) {
-            match self.fetch_order_by_nonce(nonce, Some(cloid)).await {
-                Ok(info) => return Ok(info),
-                Err(_) if in_cache.is_none() => {}
-                Err(err) => return Err(err),
-            }
+        if let Some(nonce) = self.resolve_nonce(cloid) {
+            return self.fetch_order_by_nonce(nonce, Some(cloid)).await;
         }
+        let stored_oid_str = self.resolve_stored_oid(cloid).map(|oid| oid.to_string());
         let history = self.fetch_order_history().await?;
         history
             .into_iter()
-            .find(|o| o.client_order_id == cloid || o.order_id == cloid)
+            .find(|o| {
+                o.client_order_id == cloid
+                    || o.order_id == cloid
+                    || stored_oid_str.as_deref() == Some(o.order_id.as_str())
+            })
             .ok_or_else(|| VenueError::rejected(UNKNOWN_OID))
     }
 
@@ -1062,7 +1069,7 @@ mod tests {
     }
 
     #[test]
-    fn resolve_nonce_falls_back_to_order_store_and_repopulates_cache() {
+    fn resolve_nonce_does_not_confuse_order_id_with_nonce() {
         use std::collections::HashMap;
         use std::sync::{Arc, RwLock};
 
@@ -1111,17 +1118,54 @@ mod tests {
             .get("arch-cloid-1")
             .is_none());
 
-        // Fallback reads OrderStore and repopulates cloid_to_nonce.
-        assert_eq!(adapter.resolve_nonce("arch-cloid-1"), Some(778_899));
-        assert_eq!(
-            adapter
-                .cloid_to_nonce
-                .lock()
-                .unwrap()
-                .get("arch-cloid-1")
-                .copied(),
-            Some(778_899)
-        );
-        assert_eq!(adapter.resolve_nonce("missing-cloid"), None);
+        // resolve_nonce must return None and must NOT poison cloid_to_nonce with order_id.
+        assert_eq!(adapter.resolve_nonce("arch-cloid-1"), None);
+        assert!(adapter
+            .cloid_to_nonce
+            .lock()
+            .unwrap()
+            .get("arch-cloid-1")
+            .is_none());
+
+        // resolve_stored_oid reads the persisted exchange order_id without mutating cache.
+        assert_eq!(adapter.resolve_stored_oid("arch-cloid-1"), Some(778_899));
+        assert!(adapter
+            .cloid_to_nonce
+            .lock()
+            .unwrap()
+            .get("arch-cloid-1")
+            .is_none());
+        assert_eq!(adapter.resolve_stored_oid("missing-cloid"), None);
+    }
+
+    #[test]
+    fn validate_arch_limit_price_rejects_non_positive_and_non_finite() {
+        assert_eq!(validate_arch_limit_price(None), Ok(None));
+        assert_eq!(validate_arch_limit_price(Some(123.45)), Ok(Some(123.45)));
+        assert!(validate_arch_limit_price(Some(0.0)).is_err());
+        assert!(validate_arch_limit_price(Some(-1.0)).is_err());
+        assert!(validate_arch_limit_price(Some(f64::NAN)).is_err());
+        assert!(validate_arch_limit_price(Some(f64::INFINITY)).is_err());
+        assert!(validate_arch_limit_price(Some(f64::NEG_INFINITY)).is_err());
+    }
+
+    #[test]
+    fn arch_error_helpers_redact_query_secrets() {
+        let http_err = map_arch_http_error(
+            reqwest::StatusCode::UNPROCESSABLE_ENTITY,
+            r#"{"error":"bad_order https://perps.arch.network/v2/orders?signature=SECRET999"}"#,
+        )
+        .to_string();
+        assert!(!http_err.contains("SECRET999"), "leaked secret: {http_err}");
+
+        let ok_err = check_arch_http_200_error(
+            &serde_json::json!({
+                "error": "failed https://perps.arch.network/v2/orders?token=TOK123"
+            }),
+            "/v2/orders",
+        )
+        .expect_err("expected rejected")
+        .to_string();
+        assert!(!ok_err.contains("TOK123"), "leaked secret: {ok_err}");
     }
 }

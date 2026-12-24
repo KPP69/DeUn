@@ -8,7 +8,7 @@
 | `react-hooks/exhaustive-deps` 豁免 | `src/` | 已清零（15 → 0），门禁锁定 |
 | 全 7 所 `VenueBase` 底座与 REST 快照管线收敛 | `src-tauri/src/venues/common.rs` | 已抽出组合式 `VenueBase`（`Deref`）与 `apply_polled_snapshot`，门禁锁定 |
 | `vault` 加密依赖去重与 HL 签名下沉 | `src-tauri/src/vault/`、`venues/hyperliquid/signing.rs` | 已切至 `ring::aead` 并移除 `aes-gcm` 与 `aws-lc-rs`（纯 `ring` TLS）；HL 签名缓存改用 `keccak256` 哈希键并配 `Zeroizing` 缓冲 |
-| `mimalloc` 与 14 项热路径 Release 基准实证 | `src-tauri/benches/hot_paths.rs`、`docs/BASELINES.md` | 已全量 `--release` 实测入账（含 `rotation_maker_fill_to_hedge_wakeup` 与 `rotation_close_single_sym_lookup`） |
+| `mimalloc` 与 16 项热路径 Release 基准实证 | `src-tauri/benches/hot_paths.rs`、`docs/BASELINES.md` | 已全量 `--release` 实测入账（含 `rotation_maker_fill_to_hedge_wakeup` 与 `rotation_close_single_sym_lookup`） |
 | 非删除路径轮次锁超时语义 | `src-tauri/src/strategy/runtime/mod.rs` | 已收口 `RoundLockOutcome` + `ShutdownBarrier` |
 | `place_order` 全局保证金上限 | `src-tauri/src/execution/mod.rs` | 已接入 `validate_pre_trade_margin_cap` |
 | Rust→TS IPC 契约自动导出与接线 | `src/lib/generated/`、`src/lib/types.ts` | 已接入 `ts-rs`（32 个核心 DTO 零手写重复）并统一 `useStrategyStore` |

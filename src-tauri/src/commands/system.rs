@@ -420,11 +420,17 @@ pub fn spawn_bus_forwarder(
                         tracing::warn!(
                             "[bus] forwarder lagged, skipped {n} events; re-hydrating snapshots"
                         );
-                        state.bus.log(
-                            "warn",
-                            "系统",
-                            format!("事件流积压，已跳过 {n} 条实时事件并重新同步快照"),
-                        );
+                        let lag_log = crate::bus::LogEntry {
+                            level: "warn".to_string(),
+                            source: "系统".to_string(),
+                            message: format!(
+                                "事件流积压，已跳过 {n} 条实时事件并重新同步快照"
+                            ),
+                            ts: chrono::Utc::now().timestamp_millis(),
+                        };
+                        if let Err(e) = handle.emit("app://log", &lag_log) {
+                            tracing::debug!("[bus] emit app://log (lag warning) failed: {e}");
+                        }
                         for a in state.sync.live_states() {
                             if let Err(e) = handle.emit("account://live", a) {
                                 tracing::debug!("[bus] emit account://live (lag replay) failed: {e}");

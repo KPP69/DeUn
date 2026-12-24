@@ -99,7 +99,7 @@ export default function StrategyPage() {
         left: (
           <>
             <Button onClick={() => setNewPairOpen(true)}>新建策略</Button>
-            <RefreshButton onClick={s.refreshList} loading={s.listLoading} />
+            <RefreshButton onClick={s.refreshList} loading={s.listLoading || s.listRefreshing} />
           </>
         ),
         right: hasEnabled || s.disablingAll ? (

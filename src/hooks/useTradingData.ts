@@ -22,6 +22,7 @@ import {
   shouldAcceptOrderUpdate,
   useLiveStore,
 } from "../store/useLiveStore";
+import { useConsoleStore } from "../store/useConsoleStore";
 import { toast } from "../store/useToastStore";
 import { useVenueStore } from "../store/useVenueStore";
 
@@ -443,7 +444,11 @@ export function useTradingData() {
       fetchOpenOrdersSafe(ids),
       api.listOrderRecords({ limit: 200 }),
       api.listOrderFills({ limit: 200 }),
-      api.listStrategyRecords(200).catch(() => null as StrategyRecord[] | null),
+      api.listStrategyRecords(200).catch((e) => {
+        const message = typeof e === "string" ? e : e instanceof Error ? e.message : "未知错误";
+        useConsoleStore.getState().addLog({ ts: Date.now(), level: "warn", source: "交易", message: `拉取策略记录失败：${message}` });
+        return null as StrategyRecord[] | null;
+      }),
     ]);
     return { open, failedAccountIds, records, fills, strategyRecords, startedAt };
   }, [accountIdsKey, tradableKey]);
@@ -543,7 +548,10 @@ export function useTradingData() {
           }),
           api.listOrderFills({ limit: 200 }).then((next) => { if (!unmountedRef.current && gen === fillsGenRef.current) setFills(next); }),
           api.listStrategyRecords(200).then((next) => { if (!unmountedRef.current && gen === fillsGenRef.current) setStrategyRecords(next); }),
-        ]).catch(() => {});
+        ]).catch((e) => {
+          const message = typeof e === "string" ? e : e instanceof Error ? e.message : "未知错误";
+          useConsoleStore.getState().addLog({ ts: Date.now(), level: "warn", source: "交易", message: `成交后刷新订单与策略记录失败：${message}` });
+        });
       }, 500);
     }
   }, [orderUpdateSeq]);

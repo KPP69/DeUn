@@ -1005,16 +1005,6 @@ impl RealtimeEngine {
             .map(|mut d| d.remove(exchange_id))
             .unwrap_or(false);
         if was_dropped {
-            if let Some(count) = drop_tracker.on_recover() {
-                self.bus.log(
-                    "warn",
-                    "行情",
-                    format!(
-                        "[公共 WS] {} [断线] 已重连恢复（近 30s 内共断线 {count} 次）",
-                        crate::core::util::exchange_label(exchange_id)
-                    ),
-                );
-            }
             if let Some(sync) = &self.sync {
                 sync.reconcile_exchange(exchange_id);
             }
@@ -1256,6 +1246,9 @@ impl RealtimeEngine {
         pending_tick.tick().await;
         let silence_sleep = tokio::time::sleep(READ_SILENCE_TIMEOUT);
         tokio::pin!(silence_sleep);
+        let recover_sleep = tokio::time::sleep(crate::venues::common::WsDropTracker::WINDOW);
+        tokio::pin!(recover_sleep);
+        let mut pending_recover_log = was_dropped;
         let mut pending_dynamic_subs: std::collections::VecDeque<String> =
             std::collections::VecDeque::new();
         let mut pending_dynamic_set: HashSet<String> = HashSet::new();
@@ -1267,6 +1260,19 @@ impl RealtimeEngine {
 
         loop {
             tokio::select! {
+                _ = &mut recover_sleep, if pending_recover_log => {
+                    pending_recover_log = false;
+                    if let Some(count) = drop_tracker.on_recover() {
+                        self.bus.log(
+                            "warn",
+                            "行情",
+                            format!(
+                                "[公共 WS] {} [断线] 已重连恢复（近 30s 内共断线 {count} 次）",
+                                crate::core::util::exchange_label(exchange_id)
+                            ),
+                        );
+                    }
+                }
                 _ = &mut silence_sleep => {
                     return Err(("公共行情流 45 秒无收包（半开连接），主动重连".to_string(), false));
                 }

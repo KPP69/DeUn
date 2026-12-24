@@ -210,30 +210,24 @@ impl ArchAdapter {
             .unwrap_or(catalog::DEFAULT_COLLATERAL_DECIMALS)
     }
 
-    /// Resolve an Arch order nonce from the in-memory `cloid_to_nonce` FIFO cache,
-    /// falling back to the persisted `OrderStore` (`order.order_id` parsed as `u64`)
-    /// when the cache misses (e.g. after restart or >4096 eviction), and
-    /// repopulating `cloid_to_nonce` on hit.
+    /// Resolve an Arch order nonce strictly from the in-memory `cloid_to_nonce` FIFO cache.
+    /// Never parses `OrderStore::order_id` as a nonce (that field stores the exchange `order_id`).
     pub(crate) fn resolve_nonce(&self, cloid: &str) -> Option<u64> {
-        if let Some(nonce) = self
-            .cloid_to_nonce
+        self.cloid_to_nonce
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .get(cloid)
             .copied()
-        {
-            return Some(nonce);
-        }
+    }
+
+    /// Resolve a persisted exchange `order_id` (`u64`) from `OrderStore` for this account.
+    /// Strictly read-only: never mutates `cloid_to_nonce`.
+    pub(crate) fn resolve_stored_oid(&self, cloid: &str) -> Option<u64> {
         let stored = self
             .orders
             .get(cloid)
             .filter(|o| o.account_id == self.account_id)?;
-        let nonce = stored.order_id.trim().parse::<u64>().ok()?;
-        self.cloid_to_nonce
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(cloid.to_string(), nonce);
-        Some(nonce)
+        stored.order_id.trim().parse::<u64>().ok()
     }
 }
 

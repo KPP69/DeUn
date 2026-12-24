@@ -209,12 +209,10 @@ export const useAccountStore = create<AccountState>((set, get) => {
       }
     },
     remove: async (id) => {
-      bumpConnectGen(id);
-      inFlightConnect.delete(id);
-      setBusy(id, null);
       try {
         await api.deleteAccount(id);
         ++fetchGen;
+        bumpConnectGen(id);
         connectGenById.delete(id);
         connectTried.delete(id);
         inFlightConnect.delete(id);

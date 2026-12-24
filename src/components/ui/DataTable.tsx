@@ -77,6 +77,14 @@ export default function DataTable({
     });
   }, [count]);
 
+  const prevVirtualizedRef = useRef(virtualized);
+  useEffect(() => {
+    if (!prevVirtualizedRef.current && virtualized) {
+      setScrollTop(scrollRef.current?.scrollTop ?? 0);
+    }
+    prevVirtualizedRef.current = virtualized;
+  }, [virtualized]);
+
   useEffect(() => {
     if (count === 0) {
       setScrollTop(0);

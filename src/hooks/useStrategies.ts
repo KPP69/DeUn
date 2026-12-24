@@ -39,6 +39,7 @@ export function resolveStrategyFeesBps(
 export function useStrategies() {
   const pairsData = useStrategyStore((s) => s.pairs);
   const listLoading = useStrategyStore((s) => s.loading);
+  const listRefreshing = useStrategyStore((s) => s.refreshing);
   const listError = useStrategyStore((s) => s.error);
   const storeRefresh = useStrategyStore((s) => s.refresh);
   const refreshList = useCallback(() => {
@@ -245,6 +246,7 @@ export function useStrategies() {
     instances,
     listData,
     listLoading,
+    listRefreshing,
     listError,
     refreshList,
     tradable,

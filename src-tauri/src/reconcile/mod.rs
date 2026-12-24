@@ -5,7 +5,7 @@
 //! 1. **Post-action immediate reconcile**: WS-notified short poll (`0.3s → 0.5s → 0.8s → 1.2s`)
 //!    for single-order settlement + dual-leg authoritative REST position check (`NaN`-safe).
 //! 2. **WS push reconcile**: post-fill 5s grace tracking & deduped fill accounting.
-//! 3. **Healthy private-WS unified fallback (20s)**: reconciles balances + positions +
+//! 3. **Healthy private-WS unified fallback (30s active / 120s idle)**: reconciles balances + positions +
 //!    open orders + unresolved orders (`> 3s`) in one cycle per connected account.
 //! 4. **Degraded/disconnected private-WS takeover (1s; Lighter 1.05s)**: polls balances +
 //!    positions every tick and reconciles open orders + unresolved orders every 5 ticks (~5s).
@@ -25,7 +25,7 @@ use crate::venues::ExchangeAdapter;
 /// Post-fill reconciliation grace window, in milliseconds (5s).
 pub const RECONCILE_GRACE_MS: i64 = 5_000;
 
-/// Healthy private-WS periodic unified reconciliation cadence (20s):
+/// Healthy private-WS periodic unified reconciliation cadence (30s active / 120s idle):
 /// reconciles balance + positions + open orders + unresolved orders together.
 /// Active healthy-WS reconcile cadence when holding positions or open/unresolved orders (30s).
 pub const HEALTHY_RECONCILE_ACTIVE_INTERVAL: Duration = Duration::from_secs(30);
@@ -965,7 +965,7 @@ pub async fn sync_open_orders_for_adapter(
 /// Unified per-account REST reconciliation loop (replaces separate 30s/1s account
 /// polling + 60s/10s `lib.rs` open-orders loop):
 /// - Startup: runs initial `poll_account(false)` + `sync_orders()`.
-/// - Healthy private WS: every `HEALTHY_RECONCILE_INTERVAL` (20s), reconciles
+/// - Healthy private WS: every `HEALTHY_RECONCILE_ACTIVE_INTERVAL` / `HEALTHY_RECONCILE_IDLE_INTERVAL` (30s active / 120s idle), reconciles
 ///   balance + positions + open orders + unresolved orders in one cycle.
 ///   Tracks `last_orders_sync` independently so frequent `wake_sync` fills never
 ///   starve periodic open-order/unresolved reconciliation.

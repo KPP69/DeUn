@@ -1650,7 +1650,20 @@ pub async fn tick_rotation_strategy(
                     cache.with_slot_mut(&inst.id, |slot| {
                         slot.last_funding_reconcile_attempt_ms = Some(ts);
                     });
-                    if reconcile_real_funding_payments(deps, inst, &mut state, &sym_a, &sym_b).await
+                    if reconcile_real_funding_payments_inner(
+                        &deps.exec.sync,
+                        inst,
+                        &mut state,
+                        &sym_a,
+                        &sym_b,
+                        Some(&MixedIntervalReconcileCtx {
+                            catalog: &deps.exec.catalog,
+                            cur_row,
+                            notional_usd,
+                            ts_ms: ts,
+                        }),
+                    )
+                    .await
                     {
                         cache.with_slot_mut(&inst.id, |slot| {
                             slot.last_funding_reconcile_bucket = Some(cur_bucket);
@@ -5072,8 +5085,9 @@ fn compute_effective_settled_funding_usd(ctx: &SettledFundingCtx<'_>) -> Option<
     }
     // Once a real funding settlement boundary (1h/4h/8h) + post-boundary delay has elapsed while
     // REST ledger reconciliation is still absent/unsupported, fall back gracefully to
-    // `accrued_funding_usd` (still subtracting any unsettled >1h paying-leg liability) rather than
-    // blinding exits forever.
+    // `accrued_funding_usd` (which already includes the paying leg's negative carry over
+    // `[opened_at_ms, ts]`) rather than double-subtracting `unpaid_pay_liability` or blinding
+    // exits forever.
     let settle_interval_ms = funding_interval_ms(Some(resolve_pair_funding_interval_hours(
         catalog,
         &inst.leg_a.exchange_id,
@@ -5085,8 +5099,8 @@ fn compute_effective_settled_funding_usd(ctx: &SettledFundingCtx<'_>) -> Option<
         .opened_at_ms
         .is_some_and(|opened| crossed_settlement_boundary(opened, ts, settle_interval_ms));
     if crossed_settlement {
-        return if unpaid_pay_liability < 0.0 && state.accrued_funding_usd.is_finite() {
-            Some(state.accrued_funding_usd + unpaid_pay_liability)
+        return if state.accrued_funding_usd.is_finite() {
+            Some(state.accrued_funding_usd)
         } else {
             None
         };
@@ -5098,12 +5112,71 @@ fn compute_effective_settled_funding_usd(ctx: &SettledFundingCtx<'_>) -> Option<
     None
 }
 
-pub(crate) async fn reconcile_real_funding_payments_with_sync(
+struct MixedIntervalReconcileCtx<'a> {
+    catalog: &'a crate::MarketCatalog,
+    cur_row: Option<&'a RotationSignalRow>,
+    notional_usd: f64,
+    ts_ms: i64,
+}
+
+fn compute_single_leg_unsettled_funding_usd(
+    state: &RotationState,
+    inst: &StrategyInstance,
+    sym_a: &str,
+    sym_b: &str,
+    ctx: &MixedIntervalReconcileCtx<'_>,
+    empty_is_a: bool,
+) -> Option<f64> {
+    let cur_row = ctx.cur_row?;
+    let catalog = ctx.catalog;
+    let notional_usd = ctx.notional_usd;
+    let now_ms = ctx.ts_ms;
+    if !notional_usd.is_finite() || notional_usd <= 0.0 {
+        return None;
+    }
+    let interval_h = if empty_is_a {
+        catalog
+            .get_exact(&inst.leg_a.exchange_id, sym_a)
+            .and_then(|m| m.funding_interval_h)
+            .unwrap_or(1.0)
+    } else {
+        catalog
+            .get_exact(&inst.leg_b.exchange_id, sym_b)
+            .and_then(|m| m.funding_interval_h)
+            .unwrap_or(1.0)
+    };
+    if interval_h <= 1.0 {
+        return None;
+    }
+    let since = if empty_is_a {
+        state.last_settled_ms_a.or(state.opened_at_ms)?
+    } else {
+        state.last_settled_ms_b.or(state.opened_at_ms)?
+    };
+    let long_a = state.direction == Some(DirectionChoice::LongAShortB);
+    let cf_1h_bps = if empty_is_a {
+        if long_a {
+            -cur_row.rate_a_1h_bps
+        } else {
+            cur_row.rate_a_1h_bps
+        }
+    } else if long_a {
+        cur_row.rate_b_1h_bps
+    } else {
+        -cur_row.rate_b_1h_bps
+    };
+    let hours = ((now_ms - since).max(0) as f64 / 3_600_000.0).min(interval_h);
+    let accrual = notional_usd * (cf_1h_bps / 10_000.0) * hours;
+    accrual.is_finite().then_some(accrual)
+}
+
+async fn reconcile_real_funding_payments_inner(
     sync: &crate::market::sync::SyncManager,
     inst: &StrategyInstance,
     state: &mut RotationState,
     sym_a: &str,
     sym_b: &str,
+    mixed_ctx: Option<&MixedIntervalReconcileCtx<'_>>,
 ) -> bool {
     let Some(opened_at) = state.opened_at_ms else {
         return false;
@@ -5146,17 +5219,23 @@ pub(crate) async fn reconcile_real_funding_payments_with_sync(
     if pa.is_empty() && pb.is_empty() {
         return false;
     }
-    let total: f64 = pa
+    let sum_a: f64 = pa
         .iter()
-        .chain(pb.iter())
         .map(|p| p.amount_usd)
         .filter(|v| v.is_finite())
         .sum();
+    let sum_b: f64 = pb
+        .iter()
+        .map(|p| p.amount_usd)
+        .filter(|v| v.is_finite())
+        .sum();
+    let total = sum_a + sum_b;
     if total.is_finite() {
-        let now = now_ms();
+        let now = mixed_ctx.map(|c| c.ts_ms).unwrap_or_else(now_ms);
         state.ledger_funding_usd = Some(total);
         state.last_ledger_reconcile_ms = Some(now);
         if !pa.is_empty() {
+            state.ledger_funding_a_usd = Some(sum_a);
             state.last_settled_ms_a = Some(
                 pa.iter()
                     .map(|p| p.ts_ms)
@@ -5166,6 +5245,7 @@ pub(crate) async fn reconcile_real_funding_payments_with_sync(
             );
         }
         if !pb.is_empty() {
+            state.ledger_funding_b_usd = Some(sum_b);
             state.last_settled_ms_b = Some(
                 pb.iter()
                     .map(|p| p.ts_ms)
@@ -5174,10 +5254,33 @@ pub(crate) async fn reconcile_real_funding_payments_with_sync(
                     .unwrap_or(now),
             );
         }
-        state.accrued_funding_usd = total;
+        if !pa.is_empty() && !pb.is_empty() {
+            state.accrued_funding_usd = total;
+        } else {
+            // Mixed-interval partial settlement: one leg posted while the other leg has not yet
+            // settled. Never overwrite `accrued_funding_usd` with single-leg `total`.
+            let empty_is_a = pa.is_empty();
+            if let Some(ctx) = mixed_ctx {
+                if let Some(unsettled_accrual) = compute_single_leg_unsettled_funding_usd(
+                    state, inst, sym_a, sym_b, ctx, empty_is_a,
+                ) {
+                    state.accrued_funding_usd = total + unsettled_accrual;
+                }
+            }
+        }
         return true;
     }
     false
+}
+
+pub(crate) async fn reconcile_real_funding_payments_with_sync(
+    sync: &crate::market::sync::SyncManager,
+    inst: &StrategyInstance,
+    state: &mut RotationState,
+    sym_a: &str,
+    sym_b: &str,
+) -> bool {
+    reconcile_real_funding_payments_inner(sync, inst, state, sym_a, sym_b, None).await
 }
 
 async fn reconcile_real_funding_payments(
@@ -5920,6 +6023,8 @@ mod tests {
             cycle_count: 0,
             accrued_funding_usd: 0.0,
             ledger_funding_usd: None,
+            ledger_funding_a_usd: None,
+            ledger_funding_b_usd: None,
             last_ledger_reconcile_ms: None,
             last_settled_ms_a: None,
             last_settled_ms_b: None,
@@ -8176,6 +8281,169 @@ mod tests {
         assert!((st.accrued_funding_usd - 2.50).abs() < 1e-12);
     }
 
+    #[tokio::test]
+    async fn reconcile_real_funding_payments_mixed_interval_preserves_unsettled_slower_leg() {
+        use crate::core::error::{VenueError, VenueResult};
+        use crate::core::types::{FundingPayment, Order, OrderInfo, OrderRequest, TradeInfo};
+        use crate::venues::ExchangeAdapter;
+
+        struct FundingStub {
+            id: &'static str,
+            payments: Vec<FundingPayment>,
+        }
+
+        #[async_trait::async_trait]
+        impl ExchangeAdapter for FundingStub {
+            fn id(&self) -> &str {
+                self.id
+            }
+            fn name(&self) -> &str {
+                self.id
+            }
+            async fn connect(&self) -> VenueResult<()> {
+                Ok(())
+            }
+            async fn disconnect(&self) -> VenueResult<()> {
+                Ok(())
+            }
+            async fn get_open_orders(&self, _: &str) -> VenueResult<Vec<Order>> {
+                Ok(vec![])
+            }
+            async fn place_order(&self, _: OrderRequest) -> VenueResult<Order> {
+                Err(VenueError::Unsupported("stub"))
+            }
+            async fn cancel_order(&self, _: &str, _: &str, _: &str) -> VenueResult<()> {
+                Ok(())
+            }
+            async fn query_fills(&self, _: &str, _: &str) -> VenueResult<Vec<TradeInfo>> {
+                Ok(vec![])
+            }
+            async fn query_funding_payments(
+                &self,
+                _: &str,
+                _: &str,
+                _: i64,
+            ) -> VenueResult<Vec<FundingPayment>> {
+                Ok(self.payments.clone())
+            }
+            async fn query_order_by_cloid(&self, _: &str, _: &str) -> VenueResult<OrderInfo> {
+                Err(VenueError::Unsupported("stub"))
+            }
+        }
+
+        let hour = 3_600_000i64;
+        let opened = 10 * hour;
+        let now = 11 * hour + 30_000;
+        let env = crate::strategy::testkit::pair_env(opened, crate::strategy::testkit::input());
+        let stub_a = Arc::new(FundingStub {
+            id: "lighter",
+            payments: vec![FundingPayment {
+                symbol: "BTC".into(),
+                amount_usd: -0.10,
+                ts_ms: 11 * hour,
+            }],
+        });
+        let stub_b = Arc::new(FundingStub {
+            id: "arcus",
+            payments: vec![], // 8h leg has not yet settled
+        });
+        let sync = crate::market::sync::SyncManager::new();
+        sync.insert(env.instance.leg_a.account_id.clone(), stub_a);
+        sync.insert(env.instance.leg_b.account_id.clone(), stub_b);
+
+        let catalog = crate::market::catalog::MarketCatalog::new(crate::bus::EventBus::new(16));
+        catalog.replace_rows_for_bench(
+            &env.instance.leg_a.exchange_id,
+            &[crate::core::market::Instrument {
+                exchange_id: env.instance.leg_a.exchange_id.clone(),
+                symbol: "BTC".into(),
+                tick_size: None,
+                step_size: None,
+                min_notional: None,
+                max_leverage: None,
+                maintenance_margin_fraction: None,
+                funding_interval_h: Some(1.0),
+                settlement_currency: "USDC".into(),
+                market_id: None,
+                status: "active".into(),
+                updated_at: 0,
+            }],
+        );
+        catalog.replace_rows_for_bench(
+            &env.instance.leg_b.exchange_id,
+            &[crate::core::market::Instrument {
+                exchange_id: env.instance.leg_b.exchange_id.clone(),
+                symbol: "BTC-USD".into(),
+                tick_size: None,
+                step_size: None,
+                min_notional: None,
+                max_leverage: None,
+                maintenance_margin_fraction: None,
+                funding_interval_h: Some(8.0),
+                settlement_currency: "USDC".into(),
+                market_id: None,
+                status: "active".into(),
+                updated_at: 0,
+            }],
+        );
+
+        let mut row = sample_signal_row("BTC", "longAShortB", true, 5.0, 2.0);
+        row.rate_a_1h_bps = 1.0; // Long A pays -1 bp/h
+        row.rate_b_1h_bps = 5.0; // Short B receives +5 bps/h => +0.50 USD/h on $1,000
+
+        let mut st = RotationState {
+            opened_at_ms: Some(opened),
+            direction: Some(DirectionChoice::LongAShortB),
+            accrued_funding_usd: 0.40,
+            ledger_funding_usd: None,
+            ..Default::default()
+        };
+
+        // 1) With mixed-interval context: ledger holds settled leg A (-0.10), while
+        //    accrued_funding_usd = settled leg A (-0.10) + Leg B's linear accrual over ~1.0083h.
+        assert!(
+            reconcile_real_funding_payments_inner(
+                &sync,
+                &env.instance,
+                &mut st,
+                "BTC",
+                "BTC-USD",
+                Some(&MixedIntervalReconcileCtx {
+                    catalog: &catalog,
+                    cur_row: Some(&row),
+                    notional_usd: 1_000.0,
+                    ts_ms: now,
+                }),
+            )
+            .await
+        );
+        assert_eq!(st.ledger_funding_a_usd, Some(-0.10));
+        assert_eq!(st.ledger_funding_b_usd, None);
+        assert!((st.ledger_funding_usd.unwrap() - (-0.10)).abs() < 1e-12);
+        let expected_b = 1_000.0 * (5.0 / 10_000.0) * ((now - opened) as f64 / 3_600_000.0);
+        assert!(
+            (st.accrued_funding_usd - (-0.10 + expected_b)).abs() < 1e-9,
+            "accrued_funding_usd must equal settled leg A + unsettled leg B accrual, got {}",
+            st.accrued_funding_usd
+        );
+
+        // 2) Without mixed-interval context (e.g. finalize/manual close): existing
+        //    accrued_funding_usd must be preserved, NEVER wiped to single-leg -0.10.
+        st.accrued_funding_usd = 0.77;
+        assert!(
+            reconcile_real_funding_payments_with_sync(
+                &sync,
+                &env.instance,
+                &mut st,
+                "BTC",
+                "BTC-USD",
+            )
+            .await
+        );
+        assert!((st.accrued_funding_usd - 0.77).abs() < 1e-12);
+        assert!((st.ledger_funding_usd.unwrap() - (-0.10)).abs() < 1e-12);
+    }
+
     #[test]
     fn select_best_idle_candidate_skips_spiked_rank1_and_picks_sustained_rank2() {
         let mut spike_row = sample_signal_row("SPIKE", "longAShortB", true, 10.0, 12.0);
@@ -8499,7 +8767,8 @@ mod tests {
             ts: 10 * hour + 45 * 60_000,
         });
         assert_eq!(pre, Some(0.0));
-        // After crossing 11:00:30 with no REST ledger (e.g. Lighter/Arcus): returns None so HoldingTick falls back to accrued_funding_usd.
+        // After crossing 11:00:30 with no REST ledger (e.g. Lighter/Arcus): returns Some(accrued_funding_usd)
+        // instead of None so exits are not blinded post-boundary.
         let post = compute_effective_settled_funding_usd(&SettledFundingCtx {
             state: &state,
             inst: &inst,
@@ -8510,7 +8779,7 @@ mod tests {
             notional_usd: 1_000.0,
             ts: 11 * hour + 30_000,
         });
-        assert_eq!(post, None);
+        assert_eq!(post, Some(2.5));
         // With REST ledger present, always returns exact ledger value.
         state.ledger_funding_usd = Some(1.75);
         let ledger = compute_effective_settled_funding_usd(&SettledFundingCtx {
@@ -8524,6 +8793,97 @@ mod tests {
             ts: 11 * hour + 30_000,
         });
         assert_eq!(ledger, Some(1.75));
+    }
+
+    #[test]
+    fn settled_funding_does_not_double_subtract_unpaid_liability_without_ledger() {
+        let hour = 3_600_000i64;
+        let opened = 10 * hour;
+        let catalog = crate::market::catalog::MarketCatalog::new(crate::bus::EventBus::new(16));
+        let inst =
+            crate::strategy::testkit::pair_env(opened, crate::strategy::testkit::input()).instance;
+        // Leg A: 1h, Leg B: 8h. Long A / Short B where Short B pays negative rate (-2 bps/h).
+        catalog.replace_rows_for_bench(
+            &inst.leg_a.exchange_id,
+            &[crate::core::market::Instrument {
+                exchange_id: inst.leg_a.exchange_id.clone(),
+                symbol: "BTC".into(),
+                tick_size: None,
+                step_size: None,
+                min_notional: None,
+                max_leverage: None,
+                maintenance_margin_fraction: None,
+                funding_interval_h: Some(1.0),
+                settlement_currency: "USDC".into(),
+                market_id: None,
+                status: "active".into(),
+                updated_at: 0,
+            }],
+        );
+        catalog.replace_rows_for_bench(
+            &inst.leg_b.exchange_id,
+            &[crate::core::market::Instrument {
+                exchange_id: inst.leg_b.exchange_id.clone(),
+                symbol: "BTC-USD".into(),
+                tick_size: None,
+                step_size: None,
+                min_notional: None,
+                max_leverage: None,
+                maintenance_margin_fraction: None,
+                funding_interval_h: Some(8.0),
+                settlement_currency: "USDC".into(),
+                market_id: None,
+                status: "active".into(),
+                updated_at: 0,
+            }],
+        );
+        let mut row = sample_signal_row("BTC", "longAShortB", true, 5.0, 2.0);
+        row.rate_a_1h_bps = -1.0; // Long A receives +1 bp/h
+        row.rate_b_1h_bps = -2.0; // Short B pays -2 bps/h => unpaid_pay_liability < 0.0
+
+        let mut state = RotationState {
+            phase: RotationPhase::Holding,
+            direction: Some(DirectionChoice::LongAShortB),
+            opened_at_ms: Some(opened),
+            // Already includes paying leg's negative carry over [opened, ts]
+            accrued_funding_usd: 1.25,
+            ledger_funding_usd: None,
+            ..Default::default()
+        };
+        let ts = 11 * hour + 30_000;
+        let post_no_ledger = compute_effective_settled_funding_usd(&SettledFundingCtx {
+            state: &state,
+            inst: &inst,
+            catalog: &catalog,
+            sym_a: "BTC",
+            sym_b: "BTC-USD",
+            cur_row: Some(&row),
+            notional_usd: 1_000.0,
+            ts,
+        });
+        assert_eq!(
+            post_no_ledger,
+            Some(1.25),
+            "without REST ledger, crossed_settlement must return accrued_funding_usd without double-subtracting unpaid_pay_liability"
+        );
+
+        // When REST ledger IS present, unpaid_pay_liability must still be subtracted from ledger.
+        state.ledger_funding_usd = Some(1.0);
+        let post_with_ledger = compute_effective_settled_funding_usd(&SettledFundingCtx {
+            state: &state,
+            inst: &inst,
+            catalog: &catalog,
+            sym_a: "BTC",
+            sym_b: "BTC-USD",
+            cur_row: Some(&row),
+            notional_usd: 1_000.0,
+            ts,
+        });
+        let v = post_with_ledger.expect("ledger branch returns Some");
+        assert!(
+            v < 1.0,
+            "with REST ledger present, unpaid_pay_liability must be added (negative), got {v}"
+        );
     }
 
     #[test]

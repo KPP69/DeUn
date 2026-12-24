@@ -6,6 +6,7 @@ interface StrategyStoreState {
   strategies: StrategyView[] | null;
   pairs: StrategyPairView[] | null;
   loading: boolean;
+  refreshing: boolean;
   error: string | null;
   lastUpdatedAt: number | null;
   refresh: (opts?: { maxAgeMs?: number }) => Promise<void>;
@@ -21,6 +22,7 @@ export const useStrategyStore = create<StrategyStoreState>((set, get) => ({
   strategies: null,
   pairs: null,
   loading: false,
+  refreshing: false,
   error: null,
   lastUpdatedAt: null,
   refresh: async (opts) => {
@@ -35,7 +37,7 @@ export const useStrategyStore = create<StrategyStoreState>((set, get) => ({
       return;
     }
     if (inFlightRefresh) return inFlightRefresh;
-    set((s) => ({ loading: s.pairs === null }));
+    set((s) => ({ loading: s.pairs === null, refreshing: true }));
     inFlightRefresh = (async () => {
       try {
         const pairs = await api.listStrategyPairs();
@@ -44,12 +46,14 @@ export const useStrategyStore = create<StrategyStoreState>((set, get) => ({
           pairs,
           strategies,
           loading: false,
+          refreshing: false,
           error: null,
           lastUpdatedAt: Date.now(),
         });
       } catch (e) {
         set({
           loading: false,
+          refreshing: false,
           error: e instanceof Error ? e.message : String(e),
         });
       } finally {

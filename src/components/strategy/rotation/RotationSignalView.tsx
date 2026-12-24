@@ -186,7 +186,8 @@ export default function RotationSignalView({ legs, report, focusSymbol, embedded
                 const unfeasible = isRowUnfeasible(row);
                 const missingDepth = isMissingDepthOrBook(row);
                 const rankNum = tradableRanks[idx];
-                const netAprCls = missingDepth ? "text-ds-text-3" : Number.isFinite(row.netAprPct) && row.netAprPct > 0 ? "text-ds-up" : Number.isFinite(row.netAprPct) && row.netAprPct < 0 ? "text-ds-down" : "text-ds-text-3";
+                const normNetApr = Number.isFinite(row.netAprPct) && Math.abs(row.netAprPct) < 0.05 ? 0 : row.netAprPct;
+                const netAprCls = missingDepth ? "text-ds-text-3" : Number.isFinite(normNetApr) && normNetApr > 0 ? "text-ds-up" : Number.isFinite(normNetApr) && normNetApr < 0 ? "text-ds-down" : "text-ds-text-3";
                 const netTone = missingDepth ? "muted" : row.expectedNetUsd != null && Number.isFinite(row.expectedNetUsd) && row.expectedNetUsd < -1e-6 ? "down" : row.expectedNetUsd != null && Number.isFinite(row.expectedNetUsd) && row.expectedNetUsd > 1e-6 ? "up" : "muted";
                 const corridorText = fmtFixed(row.corridorPct, 2, "%");
                 return (

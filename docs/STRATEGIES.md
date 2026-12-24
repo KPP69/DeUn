@@ -98,7 +98,7 @@
 | `marginPerLegUsd` | `1000` | 单腿保证金 (USD) |
 | `autoPoolSize` | `200` | 共同标的池上限 |
 | `basisWindowHours` | `4` | 基差均值窗口 (小时) |
-| `makerLegMode` | `"AutoLowFee"` | Maker 挂单腿（`AutoLowFee` / `LegA` / `LegB` / `None`） |
+| `makerLegMode` | `"AutoLowFee"` | Maker 挂单腿（`AutoLowFee` / `BothMaker` / `LegA` / `LegB` / `None`） |
 | `minAprPct` | `0` | 净年化门槛 (%) |
 | `cooldownSeconds` | `60` | 轮换冷却 (秒) |
 | `minCorridorPct` / `protectLiqBufferPct` | `3.0` / `1.0` | 开仓走廊下限 / 防强平缓冲 (%) |

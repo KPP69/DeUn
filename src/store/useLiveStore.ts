@@ -261,6 +261,14 @@ export const useLiveStore = create<S>((set, get) => {
     },
     pushOrderUpdate: (o) =>
       set((s) => {
+        if (!isTerminalOrderStatus(o.status)) {
+          const cutoff = Date.now() - TERMINAL_TOMBSTONE_TTL_MS;
+          for (const id of [o.clientOrderId, o.orderId]) {
+            if (!id) continue;
+            const ts = s.terminalTombstones[`${o.accountId}:${id}`];
+            if (ts !== undefined && ts >= cutoff) return s;
+          }
+        }
         const existingMatches = s.orderUpdateQueue.filter((x) => sameOrder(x, o));
         if (existingMatches.some((prev) => !shouldAcceptOrderUpdate(prev, o))) {
           return s;

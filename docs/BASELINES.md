@@ -4,7 +4,7 @@
 
 | 维度 | 目标 / 预算 | 验证来源 |
 | --- | --- | --- |
-| 前端单测 | 0 失败、单次 ≤ 30s（当前 `149` tests） | `npm test` |
+| 前端单测 | 0 失败、单次 ≤ 30s（当前 `178` tests） | `npm test` |
 | 前端体积 | 主 JS gzip ≤ 120 kB（当前 `75.58 kB`）· CSS ≤ 12 kB（`7.37 kB`） | `scripts/check-bundle-budget.mjs` |
 | 后端检查 | 0 失败、Clippy `-D warnings` 0 警告（lib + `gates` + `formal_invariants` + `integration` 全绿，以实跑结果为准） | `cargo test --lib --tests` / `cargo clippy` |
 | SQLite 并发写 | 0 丢写、0 原子回滚失败 | `writer_tx_tests` |
@@ -50,7 +50,7 @@ cargo bench --locked --manifest-path src-tauri/Cargo.toml --bench hot_paths
 | `spread_auto_pool_blocked_by_sibling_shortcircuit` | `6.370 us` | `0.130 us` | `48.99x`（0 目录重排） |
 | `rotation_exec_get_live_and_open_orders` | `184.703 us` | `3.847 us` | `48.01x` |
 
-## 六、Wave 1–4 全部 14 项热路径微基准 Release 实测（`src-tauri/benches/hot_paths.rs`）
+## 六、Wave 1–4 全部 16 项热路径微基准 Release 实测（`src-tauri/benches/hot_paths.rs`）
 
 `cargo bench --locked --manifest-path src-tauri/Cargo.toml --bench hot_paths`（`--release`，`mimalloc`）实测结果：
 

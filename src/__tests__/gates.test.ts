@@ -202,7 +202,7 @@ describe("Frontend repo-wide static & design gates", () => {
     }
   });
 
-  it("static_datatable_left_aligned_gate: DataTable, all <DataTable> consumers, pages/, and SpreadStrategyEditor never use text-right or justify-end", () => {
+  it("static_datatable_left_aligned_gate: components/ and pages/ never use text-right, justify-end (except Modal footer), or locked banned terms", () => {
     const srcRoot: string = fileURLToPath(new URL("../", import.meta.url));
     const walk = (dir: string, out: string[] = []): string[] => {
       for (const entry of readdirSync(dir, { withFileTypes: true })) {
@@ -212,23 +212,21 @@ describe("Frontend repo-wide static & design gates", () => {
       }
       return out;
     };
+    const bannedTerms = /选币|选股|品种|交易对|中轴|孤腿追平|孤腿平仓|风控补平|救腿|试运行|\[私有WS\]|\[公共WS\]/;
     let checked = 0;
     for (const file of walk(srcRoot)) {
       const rel = relative(srcRoot, file).replace(/\\/g, "/");
       if (rel.includes("__tests__/")) continue;
+      if (!rel.startsWith("components/") && !rel.startsWith("pages/")) continue;
       const text: string = readFileSync(file, "utf8");
-      const isTarget =
-        rel === "components/ui/DataTable.tsx" ||
-        rel === "components/strategy/StrategyList.tsx" ||
-        rel === "components/strategy/spread/SpreadStrategyEditor.tsx" ||
-        rel.startsWith("pages/") ||
-        text.includes("<DataTable");
-      if (!isTarget) continue;
       checked += 1;
       expect(text, `text-right forbidden in ${rel}`).not.toMatch(/\btext-right\b/);
-      expect(text, `justify-end forbidden in ${rel}`).not.toMatch(/\bjustify-end\b/);
+      if (rel !== "components/ui/Modal.tsx") {
+        expect(text, `justify-end forbidden in ${rel}`).not.toMatch(/\bjustify-end\b/);
+      }
+      expect(text, `locked banned term forbidden in ${rel}`).not.toMatch(bannedTerms);
     }
-    expect(checked).toBeGreaterThanOrEqual(9);
+    expect(checked).toBeGreaterThanOrEqual(20);
   });
 
   it("static_canonical_7_venue_count_gate: UI and docs never mention stale 5/6 venue counts", () => {
@@ -764,5 +762,27 @@ describe("Frontend repo-wide static & design gates", () => {
     expect(mptBody).toContain("sticky top-0 z-10");
     expect(mptBody).toContain("bg-ds-panel-2");
     expect(mptBody).not.toContain("border-collapse");
+
+    const walkTsx = (dir: string, out: string[] = []): string[] => {
+      for (const entry of readdirSync(dir, { withFileTypes: true })) {
+        const full: string = join(dir, entry.name);
+        if (entry.isDirectory()) walkTsx(full, out);
+        else if (entry.name.endsWith(".tsx")) out.push(full);
+      }
+      return out;
+    };
+    let tableFiles = 0;
+    for (const file of walkTsx(srcRoot)) {
+      const rel = relative(srcRoot, file).replace(/\\/g, "/");
+      if (rel.includes("__tests__/") || rel.endsWith("Skeleton.tsx")) continue;
+      const src: string = readFileSync(file, "utf8");
+      expect(src, `${rel} must not pass stickyHeader={false}`).not.toMatch(/stickyHeader=\{\s*false\s*\}/);
+      if (/<table\b/.test(src)) {
+        tableFiles += 1;
+        expect(src, `${rel} contains <table> and must use border-separate`).toContain("border-separate");
+        expect(src, `${rel} contains <table> and must use sticky top-0 headers`).toContain("sticky top-0");
+      }
+    }
+    expect(tableFiles).toBeGreaterThanOrEqual(3);
   });
 });

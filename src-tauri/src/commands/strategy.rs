@@ -705,13 +705,12 @@ fn compute_spread_fees_bps(
 ) -> f64 {
     let acc_a = accounts.iter().find(|a| a.id == inst.leg_a.account_id);
     let acc_b = accounts.iter().find(|a| a.id == inst.leg_b.account_id);
-    if acc_a.is_some() || acc_b.is_some() {
-        (acc_a.map(|a| a.taker_fee_pct).unwrap_or(0.0)
-            + acc_b.map(|a| a.taker_fee_pct).unwrap_or(0.0))
-            * 100.0
-    } else {
-        inst.params.effective_fee_a() + inst.params.effective_fee_b()
-    }
+    acc_a
+        .map(|a| a.taker_fee_pct * 100.0)
+        .unwrap_or_else(|| inst.params.effective_fee_a())
+        + acc_b
+            .map(|b| b.taker_fee_pct * 100.0)
+            .unwrap_or_else(|| inst.params.effective_fee_b())
 }
 
 fn build_spread_auto_analysis(
@@ -2569,5 +2568,47 @@ mod lock_concurrency_tests {
 
         crate::strategy::runtime::clear_strategy_control_epoch(&id);
         let _ = remove_strategy_round_lock(&id);
+    }
+
+    #[test]
+    fn compute_spread_fees_bps_falls_back_per_leg_when_one_account_missing() {
+        let mut inst = crate::strategy::testkit::pair_env(1_000, crate::strategy::testkit::input())
+            .instance;
+        inst.params.fee_bps_a = 4.0;
+        inst.params.fee_bps_b = 6.0;
+
+        let acc_a = crate::store::accounts::AccountRow {
+            id: inst.leg_a.account_id.clone(),
+            label: "A".into(),
+            exchange_id: inst.leg_a.exchange_id.clone(),
+            masked_identifier: "0xA".into(),
+            created_at: 0,
+            updated_at: 0,
+            status: "ok".into(),
+            credential_configured: true,
+            maker_fee_pct: 0.01,
+            taker_fee_pct: 0.02, // 2 bps
+        };
+        let acc_b = crate::store::accounts::AccountRow {
+            id: inst.leg_b.account_id.clone(),
+            label: "B".into(),
+            exchange_id: inst.leg_b.exchange_id.clone(),
+            masked_identifier: "0xB".into(),
+            created_at: 0,
+            updated_at: 0,
+            status: "ok".into(),
+            credential_configured: true,
+            maker_fee_pct: 0.01,
+            taker_fee_pct: 0.05, // 5 bps
+        };
+
+        // Both present -> 2 + 5 = 7 bps
+        assert!((super::compute_spread_fees_bps(&inst, &[acc_a.clone(), acc_b.clone()]) - 7.0).abs() < 1e-9);
+        // Only A present -> 2 + fallback(6) = 8 bps
+        assert!((super::compute_spread_fees_bps(&inst, &[acc_a]) - 8.0).abs() < 1e-9);
+        // Only B present -> fallback(4) + 5 = 9 bps
+        assert!((super::compute_spread_fees_bps(&inst, &[acc_b]) - 9.0).abs() < 1e-9);
+        // Neither present -> fallback(4) + fallback(6) = 10 bps
+        assert!((super::compute_spread_fees_bps(&inst, &[]) - 10.0).abs() < 1e-9);
     }
 }

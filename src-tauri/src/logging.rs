@@ -88,13 +88,18 @@ impl Write for RollingWriter {
     }
 }
 
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+
 #[derive(Clone)]
 struct AsyncLogMaker {
     tx: SyncSender<Vec<u8>>,
+    dropped: Arc<AtomicU64>,
 }
 
 struct AsyncLogWriter {
     tx: SyncSender<Vec<u8>>,
+    dropped: Arc<AtomicU64>,
 }
 
 impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for AsyncLogMaker {
@@ -103,6 +108,7 @@ impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for AsyncLogMaker {
     fn make_writer(&'a self) -> Self::Writer {
         AsyncLogWriter {
             tx: self.tx.clone(),
+            dropped: Arc::clone(&self.dropped),
         }
     }
 }
@@ -110,7 +116,20 @@ impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for AsyncLogMaker {
 impl Write for AsyncLogWriter {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         if !buf.is_empty() {
-            let _ = self.tx.try_send(buf.to_vec());
+            let pending_drops = self.dropped.swap(0, Ordering::Relaxed);
+            let payload = if pending_drops > 0 {
+                let notice = format!("[logger] dropped {pending_drops} log chunks\n");
+                let mut combined = Vec::with_capacity(notice.len() + buf.len());
+                combined.extend_from_slice(notice.as_bytes());
+                combined.extend_from_slice(buf);
+                combined
+            } else {
+                buf.to_vec()
+            };
+            if self.tx.try_send(payload).is_err() {
+                self.dropped
+                    .fetch_add(pending_drops.saturating_add(1), Ordering::Relaxed);
+            }
         }
         Ok(buf.len())
     }
@@ -125,6 +144,7 @@ impl Write for AsyncLogWriter {
 /// once at startup; a second call is a no-op. Never panics.
 pub fn init(log_dir: &Path) {
     let (tx, rx) = sync_channel::<Vec<u8>>(LOG_CHANNEL_CAPACITY);
+    let dropped = Arc::new(AtomicU64::new(0));
     let dir = log_dir.to_path_buf();
     let _ = std::thread::Builder::new()
         .name("deun-logger".into())
@@ -139,8 +159,38 @@ pub fn init(log_dir: &Path) {
             }
         });
     let _ = tracing_subscriber::fmt()
-        .with_writer(AsyncLogMaker { tx })
+        .with_writer(AsyncLogMaker { tx, dropped })
         .with_ansi(false)
         .with_env_filter("warn,deun_lib=info")
         .try_init();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn async_log_writer_counts_dropped_chunks_and_reports_on_recovery() {
+        let (tx, rx) = sync_channel::<Vec<u8>>(1);
+        let dropped = Arc::new(AtomicU64::new(0));
+        let mut writer = AsyncLogWriter {
+            tx,
+            dropped: Arc::clone(&dropped),
+        };
+
+        writer.write_all(b"first\n").unwrap();
+        // Channel full: these two chunks must be dropped and counted.
+        writer.write_all(b"second\n").unwrap();
+        writer.write_all(b"third\n").unwrap();
+        assert_eq!(dropped.load(Ordering::Relaxed), 2);
+
+        // Drain the first chunk to free space.
+        assert_eq!(rx.recv().unwrap(), b"first\n");
+
+        // Next write must prepend the dropped notice and reset counter to 0.
+        writer.write_all(b"fourth\n").unwrap();
+        assert_eq!(dropped.load(Ordering::Relaxed), 0);
+        let recovered = String::from_utf8(rx.recv().unwrap()).unwrap();
+        assert_eq!(recovered, "[logger] dropped 2 log chunks\nfourth\n");
+    }
 }

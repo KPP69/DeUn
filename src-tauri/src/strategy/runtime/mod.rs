@@ -1403,7 +1403,40 @@ pub(crate) fn disable_instance(deps: &RunnerDeps, inst: &StrategyInstance, reaso
                     Some(&origin_cancel),
                 );
                 if remaining == 0 {
-                    return;
+                    if attempt == 0 {
+                        let round_lock = strategy_round_lock(&id_cancel);
+                        if round_lock.try_lock().is_err() {
+                            let _round_guard = tokio::time::timeout(
+                                std::time::Duration::from_secs(3),
+                                round_lock.lock(),
+                            )
+                            .await
+                            .ok();
+                            if !crate::commands::strategy::is_strategy_still_disabled(
+                                &db_cancel,
+                                &id_cancel,
+                                disable_epoch,
+                            ) {
+                                return;
+                            }
+                            let _ = crate::commands::strategy::cancel_open_orders_for_origin(
+                                &exec_cancel,
+                                Some(&origin_cancel),
+                            )
+                            .await;
+                            remaining = crate::commands::strategy::count_open_orders_for_origin(
+                                &exec_cancel,
+                                Some(&origin_cancel),
+                            );
+                            if remaining == 0 {
+                                return;
+                            }
+                        } else {
+                            return;
+                        }
+                    } else {
+                        return;
+                    }
                 }
                 if let Some(delay) = backoffs.get(attempt) {
                     tokio::time::sleep(*delay).await;

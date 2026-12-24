@@ -17,6 +17,16 @@ fn account_lifecycle_lock(id: &str) -> Arc<tokio::sync::Mutex<()>> {
         .clone()
 }
 
+fn prune_account_lifecycle_lock(id: &str, lc_lock: Arc<tokio::sync::Mutex<()>>) {
+    drop(lc_lock);
+    if let Some(locks) = ACCOUNT_LIFECYCLE_LOCKS.get() {
+        let mut m = crate::core::util::lock_recover(locks);
+        if m.get(id).is_some_and(|l| Arc::strong_count(l) == 1) {
+            m.remove(id);
+        }
+    }
+}
+
 // ---- Real read-only exchange sync (phase 3) ----
 // Only the public identifier (wallet address / account index) is read from
 // the vault to build an adapter. Private keys are never used here and no
@@ -63,144 +73,150 @@ async fn connect_account_inner(
     id: String,
 ) -> Result<crate::core::types::AccountLive, String> {
     let lc_lock = account_lifecycle_lock(&id);
-    let _lc_guard = lc_lock.lock().await;
-    if state.sync.is_running(&id) {
-        if let Some(live) = state
+    let lc_guard = lc_lock.lock().await;
+    let res = async {
+        if state.sync.is_running(&id) {
+            if let Some(live) = state
+                .sync
+                .live_states()
+                .into_iter()
+                .find(|l| l.account_id == id)
+            {
+                return Ok(live);
+            }
+            let adapter_id = state
+                .db
+                .get_account(&id)
+                .ok()
+                .flatten()
+                .map(|r| r.exchange_id)
+                .unwrap_or_default();
+            return Ok(crate::core::types::AccountLive {
+                account_id: id.clone(),
+                adapter_id,
+                wallet_key: None,
+                status: "connecting".to_string(),
+                latency_ms: None,
+                equity_usd: 0.0,
+                available_usd: None,
+                pnl_usd: None,
+                currency: String::new(),
+                positions: vec![],
+                source: "rest".to_string(),
+                degraded: false,
+                error: None,
+                ts: chrono::Utc::now().timestamp_millis(),
+            });
+        }
+        let row = state
+            .db
+            .get_account(&id)?
+            .ok_or_else(|| "找不到该账户".to_string())?;
+        let vault = state.vault.store()?;
+        let mut creds = vault
+            .get(&id)
+            .ok_or_else(|| "该账户未保存凭证".to_string())?;
+        let adapter_res = crate::market::sync::build_adapter(
+            &row,
+            &creds,
+            &crate::venues::VenueCtx {
+                account_id: row.id.clone(),
+                bus: state.bus.clone(),
+                live: state.sync.live_map(),
+                reconcile: state.sync.reconcile_state(),
+                orders: state.orders.clone(),
+                sync: state.sync.clone(),
+                catalog: state.catalog.clone(),
+            },
+        );
+        crate::vault::zeroize_json_value(&mut creds);
+        let adapter = adapter_res?;
+        let acct_tag = format!(
+            "{} · {}",
+            row.label,
+            crate::core::util::exchange_label(&row.exchange_id)
+        );
+        state.bus.register_account_label(&row.id, acct_tag.clone());
+        state
+            .bus
+            .log("info", "账户", format!("[账户连接中] {acct_tag}"));
+        match tokio::time::timeout(Duration::from_secs(15), adapter.connect()).await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                let _ = adapter.disconnect().await;
+                return Err(e.to_string());
+            }
+            Err(_) => {
+                let _ = adapter.disconnect().await;
+                return Err("账户连接超时（15 秒）".to_string());
+            }
+        }
+        state.sync.insert(id.clone(), adapter.clone());
+        // The account may have been deleted while the connect was in flight:
+        // re-check the row before spawning the run loop, or a deleted account
+        // would keep syncing with no DB row behind it.
+        match state.db.get_account(&id) {
+            Ok(Some(_)) => {}
+            Ok(None) => {
+                stop_account_sync_parts_locked(&state.sync, &state.bus, &id).await;
+                return Err("该账户已被移除".to_string());
+            }
+            Err(e) => {
+                stop_account_sync_parts_locked(&state.sync, &state.bus, &id).await;
+                return Err(e);
+            }
+        }
+        let a = adapter.clone();
+        let handle = tauri::async_runtime::spawn(async move {
+            a.run().await;
+        });
+        state.sync.register_task(id.clone(), handle);
+        // The account may have been deleted between the DB re-check and the
+        // spawn: if it is gone now, abort the just-spawned task at once
+        // instead of leaving an orphaned poll loop (and its credentials)
+        // behind. A delete landing after this check aborts the task via the
+        // registered handle in stop_account_sync instead.
+        match state.db.get_account(&id) {
+            Ok(Some(_)) => {}
+            Ok(None) => {
+                stop_account_sync_parts_locked(&state.sync, &state.bus, &id).await;
+                return Err("该账户已被移除".to_string());
+            }
+            Err(e) => {
+                stop_account_sync_parts_locked(&state.sync, &state.bus, &id).await;
+                return Err(e);
+            }
+        }
+        state
+            .bus
+            .log("info", "账户", format!("[账户已连接] {acct_tag}"));
+        // Return the latest live snapshot (connecting), if any was published.
+        Ok(state
             .sync
             .live_states()
             .into_iter()
             .find(|l| l.account_id == id)
-        {
-            return Ok(live);
-        }
-        let adapter_id = state
-            .db
-            .get_account(&id)
-            .ok()
-            .flatten()
-            .map(|r| r.exchange_id)
-            .unwrap_or_default();
-        return Ok(crate::core::types::AccountLive {
-            account_id: id,
-            adapter_id,
-            wallet_key: None,
-            status: "connecting".to_string(),
-            latency_ms: None,
-            equity_usd: 0.0,
-            available_usd: None,
-            pnl_usd: None,
-            currency: String::new(),
-            positions: vec![],
-            source: "rest".to_string(),
-            degraded: false,
-            error: None,
-            ts: chrono::Utc::now().timestamp_millis(),
-        });
+            .unwrap_or(crate::core::types::AccountLive {
+                account_id: id.clone(),
+                adapter_id: row.exchange_id,
+                wallet_key: None,
+                status: "connecting".to_string(),
+                latency_ms: None,
+                equity_usd: 0.0,
+                available_usd: None,
+                pnl_usd: None,
+                currency: String::new(),
+                positions: vec![],
+                source: "rest".to_string(),
+                degraded: false,
+                error: None,
+                ts: chrono::Utc::now().timestamp_millis(),
+            }))
     }
-    let row = state
-        .db
-        .get_account(&id)?
-        .ok_or_else(|| "找不到该账户".to_string())?;
-    let vault = state.vault.store()?;
-    let mut creds = vault
-        .get(&id)
-        .ok_or_else(|| "该账户未保存凭证".to_string())?;
-    let adapter_res = crate::market::sync::build_adapter(
-        &row,
-        &creds,
-        &crate::venues::VenueCtx {
-            account_id: row.id.clone(),
-            bus: state.bus.clone(),
-            live: state.sync.live_map(),
-            reconcile: state.sync.reconcile_state(),
-            orders: state.orders.clone(),
-            sync: state.sync.clone(),
-            catalog: state.catalog.clone(),
-        },
-    );
-    crate::vault::zeroize_json_value(&mut creds);
-    let adapter = adapter_res?;
-    let acct_tag = format!(
-        "{} · {}",
-        row.label,
-        crate::core::util::exchange_label(&row.exchange_id)
-    );
-    state.bus.register_account_label(&row.id, acct_tag.clone());
-    state
-        .bus
-        .log("info", "账户", format!("[账户连接中] {acct_tag}"));
-    match tokio::time::timeout(Duration::from_secs(15), adapter.connect()).await {
-        Ok(Ok(())) => {}
-        Ok(Err(e)) => {
-            let _ = adapter.disconnect().await;
-            return Err(e.to_string());
-        }
-        Err(_) => {
-            let _ = adapter.disconnect().await;
-            return Err("账户连接超时（15 秒）".to_string());
-        }
-    }
-    state.sync.insert(id.clone(), adapter.clone());
-    // The account may have been deleted while the connect was in flight:
-    // re-check the row before spawning the run loop, or a deleted account
-    // would keep syncing with no DB row behind it.
-    match state.db.get_account(&id) {
-        Ok(Some(_)) => {}
-        Ok(None) => {
-            stop_account_sync_parts_locked(&state.sync, &state.bus, &id).await;
-            return Err("该账户已被移除".to_string());
-        }
-        Err(e) => {
-            stop_account_sync_parts_locked(&state.sync, &state.bus, &id).await;
-            return Err(e);
-        }
-    }
-    let a = adapter.clone();
-    let handle = tauri::async_runtime::spawn(async move {
-        a.run().await;
-    });
-    state.sync.register_task(id.clone(), handle);
-    // The account may have been deleted between the DB re-check and the
-    // spawn: if it is gone now, abort the just-spawned task at once
-    // instead of leaving an orphaned poll loop (and its credentials)
-    // behind. A delete landing after this check aborts the task via the
-    // registered handle in stop_account_sync instead.
-    match state.db.get_account(&id) {
-        Ok(Some(_)) => {}
-        Ok(None) => {
-            stop_account_sync_parts_locked(&state.sync, &state.bus, &id).await;
-            return Err("该账户已被移除".to_string());
-        }
-        Err(e) => {
-            stop_account_sync_parts_locked(&state.sync, &state.bus, &id).await;
-            return Err(e);
-        }
-    }
-    state
-        .bus
-        .log("info", "账户", format!("[账户已连接] {acct_tag}"));
-    // Return the latest live snapshot (connecting), if any was published.
-    Ok(state
-        .sync
-        .live_states()
-        .into_iter()
-        .find(|l| l.account_id == id)
-        .unwrap_or(crate::core::types::AccountLive {
-            account_id: id,
-            adapter_id: row.exchange_id,
-            wallet_key: None,
-            status: "connecting".to_string(),
-            latency_ms: None,
-            equity_usd: 0.0,
-            available_usd: None,
-            pnl_usd: None,
-            currency: String::new(),
-            positions: vec![],
-            source: "rest".to_string(),
-            degraded: false,
-            error: None,
-            ts: chrono::Utc::now().timestamp_millis(),
-        }))
+    .await;
+    drop(lc_guard);
+    prune_account_lifecycle_lock(&id, lc_lock);
+    res
 }
 
 /// Stop whatever is running for an account and drop its cached live
@@ -247,8 +263,10 @@ async fn stop_account_sync_parts(
     id: &str,
 ) {
     let lc_lock = account_lifecycle_lock(id);
-    let _lc_guard = lc_lock.lock().await;
+    let lc_guard = lc_lock.lock().await;
     stop_account_sync_parts_locked(sync, bus, id).await;
+    drop(lc_guard);
+    prune_account_lifecycle_lock(id, lc_lock);
 }
 
 async fn stop_account_sync(state: &Arc<AppState>, id: &str) {
@@ -334,20 +352,26 @@ pub(crate) async fn update_account_inner(
         .as_ref()
         .is_some_and(crate::accounts::has_new_credentials);
     let lc_lock = account_lifecycle_lock(&id);
-    let _lc_guard = lc_lock.lock().await;
-    // Validate and persist FIRST so validation errors never disconnect a healthy live account.
-    let res = crate::accounts::update_account(db, vault, input)?;
-    // Stop active adapter AFTER persistence succeeds so its signer drops and zeroizes keys.
-    if rotating_creds {
-        stop_account_sync_parts_locked(sync, bus, &id).await;
+    let lc_guard = lc_lock.lock().await;
+    let res = async {
+        // Validate and persist FIRST so validation errors never disconnect a healthy live account.
+        let view = crate::accounts::update_account(db, vault, input)?;
+        // Stop active adapter AFTER persistence succeeds so its signer drops and zeroizes keys.
+        if rotating_creds {
+            stop_account_sync_parts_locked(sync, bus, &id).await;
+        }
+        let acct_tag = format!(
+            "{} · {}",
+            view.label,
+            crate::core::util::exchange_label(&view.exchange_id)
+        );
+        bus.register_account_label(&view.id, acct_tag);
+        Ok(view)
     }
-    let acct_tag = format!(
-        "{} · {}",
-        res.label,
-        crate::core::util::exchange_label(&res.exchange_id)
-    );
-    bus.register_account_label(&res.id, acct_tag);
-    Ok(res)
+    .await;
+    drop(lc_guard);
+    prune_account_lifecycle_lock(&id, lc_lock);
+    res
 }
 
 #[tauri::command]
@@ -405,6 +429,13 @@ pub async fn delete_account(state: State<'_, Arc<AppState>>, id: String) -> Resu
         return Err("该账户仍有在途/未平挂单，请先撤单后再删除".to_string());
     }
     let tag = state.bus.account_tag(&id);
+    let adapter_id = state
+        .db
+        .get_account(&id)
+        .ok()
+        .flatten()
+        .map(|r| r.exchange_id)
+        .unwrap_or_default();
     // Stop the sync first while holding the per-account lifecycle lock: abort
     // any running connection / reconnect task and drop the cached live state
     // (zeroizing any in-memory signer keys) before the DB row and vault
@@ -413,6 +444,24 @@ pub async fn delete_account(state: State<'_, Arc<AppState>>, id: String) -> Resu
     let abort_after_disconnect = |reason: String| -> String {
         let msg = format!("{reason}（该账户连接已断开，如需继续使用请重新连接）");
         tracing::warn!("[账户已断开] {tag} 删除失败：{reason}");
+        state.bus.publish(crate::bus::AppEvent::AccountLive(
+            crate::core::types::AccountLive {
+                account_id: id.clone(),
+                adapter_id: adapter_id.clone(),
+                wallet_key: None,
+                status: "disconnected".to_string(),
+                latency_ms: None,
+                equity_usd: 0.0,
+                available_usd: None,
+                pnl_usd: None,
+                currency: String::new(),
+                positions: vec![],
+                source: "rest".to_string(),
+                degraded: false,
+                error: Some(reason.clone()),
+                ts: chrono::Utc::now().timestamp_millis(),
+            },
+        ));
         state
             .bus
             .log("warn", "账户", format!("[账户已断开] {tag} · 删除未完成：{msg}"));
@@ -453,13 +502,7 @@ pub async fn delete_account(state: State<'_, Arc<AppState>>, id: String) -> Resu
     state.orders.remove_account(&id);
     state.bus.remove_account_label(&id);
     drop(lc_guard);
-    drop(lc_lock);
-    if let Some(locks) = ACCOUNT_LIFECYCLE_LOCKS.get() {
-        let mut m = crate::core::util::lock_recover(locks);
-        if m.get(&id).is_some_and(|l| Arc::strong_count(l) == 1) {
-            m.remove(&id);
-        }
-    }
+    prune_account_lifecycle_lock(&id, lc_lock);
     state.bus.log("info", "账户", format!("[账户已移除] {tag}"));
     Ok(())
 }

@@ -327,7 +327,7 @@ pub async fn read_json(
 ) -> Result<serde_json::Value, String> {
     let (status, text) = send_read_text(build).await?;
     if !status.is_success() {
-        let snippet: String = text.chars().take(200).collect();
+        let snippet = crate::venues::common::sanitize_http_error_body(&text, 200);
         return Err(redact_url_query(&format!("HTTP {status}：{snippet}")));
     }
     serde_json::from_str(&text).map_err(|e| format!("解析响应失败：{e}"))

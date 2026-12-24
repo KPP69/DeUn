@@ -173,6 +173,30 @@ pub fn get_catalog_status(state: State<'_, Arc<AppState>>) -> CatalogStatus {
     }
 }
 
+const MAX_STREAM_SYMBOL_KEYS: usize = 512;
+
+fn normalize_stream_symbol_keys(
+    keys: Vec<crate::data_engine::realtime::StreamKeyInput>,
+) -> Vec<(String, String)> {
+    let mut seen = std::collections::HashSet::with_capacity(keys.len().min(MAX_STREAM_SYMBOL_KEYS));
+    let mut out = Vec::with_capacity(keys.len().min(MAX_STREAM_SYMBOL_KEYS));
+    for k in keys {
+        let ex = k.exchange_id.trim();
+        let sym = k.symbol.trim();
+        if ex.is_empty() || sym.is_empty() {
+            continue;
+        }
+        let pair = (ex.to_string(), sym.to_string());
+        if seen.insert(pair.clone()) {
+            out.push(pair);
+            if out.len() >= MAX_STREAM_SYMBOL_KEYS {
+                break;
+            }
+        }
+    }
+    out
+}
+
 /// Reconcile the on-demand realtime streams with the symbols on screen.
 /// The Data page calls this whenever its search hits change (and with
 /// an empty list when the query is cleared or the page is left): new
@@ -185,10 +209,7 @@ pub fn set_stream_symbols(
     keys: Vec<crate::data_engine::realtime::StreamKeyInput>,
     owner: Option<String>,
 ) {
-    let keys: Vec<(String, String)> = keys
-        .into_iter()
-        .map(|k| (k.exchange_id, k.symbol))
-        .collect();
+    let keys = normalize_stream_symbol_keys(keys);
     let owner = owner
         .as_deref()
         .map(str::trim)
@@ -213,4 +234,41 @@ pub fn rank_common_symbols(
     Ok(state
         .catalog
         .rank_common_symbols(&exchange_a, &exchange_b, &kind))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalize_stream_symbol_keys_filters_dedups_and_caps() {
+        let mut input = vec![
+            crate::data_engine::realtime::StreamKeyInput {
+                exchange_id: "  ".into(),
+                symbol: "BTC".into(),
+            },
+            crate::data_engine::realtime::StreamKeyInput {
+                exchange_id: "hl".into(),
+                symbol: "".into(),
+            },
+            crate::data_engine::realtime::StreamKeyInput {
+                exchange_id: " hl ".into(),
+                symbol: " BTC ".into(),
+            },
+            crate::data_engine::realtime::StreamKeyInput {
+                exchange_id: "hl".into(),
+                symbol: "BTC".into(),
+            },
+        ];
+        for i in 0..600 {
+            input.push(crate::data_engine::realtime::StreamKeyInput {
+                exchange_id: "ex".into(),
+                symbol: format!("SYM{i}"),
+            });
+        }
+        let out = normalize_stream_symbol_keys(input);
+        assert_eq!(out.len(), MAX_STREAM_SYMBOL_KEYS);
+        assert_eq!(out[0], ("hl".into(), "BTC".into()));
+        assert_eq!(out[1], ("ex".into(), "SYM0".into()));
+    }
 }

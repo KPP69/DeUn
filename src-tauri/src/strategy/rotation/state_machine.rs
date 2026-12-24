@@ -165,6 +165,12 @@ pub struct RotationState {
     /// `None` until REST funding ledger reconciliation succeeds for the active cycle.
     #[serde(default)]
     pub ledger_funding_usd: Option<f64>,
+    /// Per-leg REST-reconciled settled funding cash (USD), tracked separately so a faster
+    /// leg's settlement (e.g. 1h) never overwrites or wipes a slower unsettled leg (e.g. 8h).
+    #[serde(default)]
+    pub ledger_funding_a_usd: Option<f64>,
+    #[serde(default)]
+    pub ledger_funding_b_usd: Option<f64>,
     /// Timestamp (epoch ms) of the last successful REST funding ledger reconciliation.
     #[serde(default)]
     pub last_ledger_reconcile_ms: Option<i64>,
@@ -223,6 +229,8 @@ impl RotationState {
     pub fn reset_cycle_fields(&mut self) {
         self.accrued_funding_usd = 0.0;
         self.ledger_funding_usd = None;
+        self.ledger_funding_a_usd = None;
+        self.ledger_funding_b_usd = None;
         self.last_ledger_reconcile_ms = None;
         self.last_settled_ms_a = None;
         self.last_settled_ms_b = None;
@@ -982,6 +990,8 @@ mod tests {
             cycle_count: 3,
             accrued_funding_usd: 1.25,
             ledger_funding_usd: None,
+            ledger_funding_a_usd: None,
+            ledger_funding_b_usd: None,
             last_ledger_reconcile_ms: None,
             last_settled_ms_a: None,
             last_settled_ms_b: None,

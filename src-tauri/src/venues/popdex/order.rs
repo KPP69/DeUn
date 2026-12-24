@@ -36,6 +36,7 @@ const RECEIPT_POLL_INTERVAL: Duration = Duration::from_millis(150);
 /// Map PopDEX JSON-RPC / Core engine error codes to structured `VenueError`.
 pub(crate) fn map_popdex_rpc_error(code: i64, message: &str) -> VenueError {
     let lower = message.to_ascii_lowercase();
+    let safe_msg = crate::venues::common::sanitize_http_error_body(message, 200);
     if matches!(
         code,
         -32001 | -32002 | 50009 | 50011 | 10800 | 10801 | 10802
@@ -44,7 +45,7 @@ pub(crate) fn map_popdex_rpc_error(code: i64, message: &str) -> VenueError {
     {
         return VenueError::RateLimited {
             code: Some(code),
-            msg: format!("PopDEX 限流（{code}）：{message}"),
+            msg: format!("PopDEX 限流（{code}）：{safe_msg}"),
         };
     }
     if code == 13100 || lower.contains("order not found") {
@@ -54,9 +55,9 @@ pub(crate) fn map_popdex_rpc_error(code: i64, message: &str) -> VenueError {
         || lower.contains("insufficient margin")
         || lower.contains("insufficient balance")
     {
-        return VenueError::rejected(format!("PopDEX 保证金/余额不足（{code}）：{message}"));
+        return VenueError::rejected(format!("PopDEX 保证金/余额不足（{code}）：{safe_msg}"));
     }
-    VenueError::rejected(format!("PopDEX RPC 错误（{code}）：{message}"))
+    VenueError::rejected(format!("PopDEX RPC 错误（{code}）：{safe_msg}"))
 }
 
 /// Extract the PopDEX precompile (`0x...1000` / `0x...1009`) numeric revert code from the trailing
@@ -1074,5 +1075,30 @@ mod tests {
         // Must not retry if order was found in OrderStore or already attempted as trigger.
         assert!(!should_retry_cancel_as_trigger(true, false, &unknown_err));
         assert!(!should_retry_cancel_as_trigger(false, true, &unknown_err));
+    }
+
+    #[test]
+    fn map_popdex_rpc_error_redacts_query_secrets() {
+        let rate_err = map_popdex_rpc_error(
+            -32001,
+            "rate limit https://rpc.popdex.io/v1?api_key=SECRET123&sig=DEAD",
+        )
+        .to_string();
+        assert!(!rate_err.contains("SECRET123"), "leaked secret: {rate_err}");
+        assert!(!rate_err.contains("DEAD"), "leaked secret: {rate_err}");
+
+        let margin_err = map_popdex_rpc_error(
+            11305,
+            "insufficient margin https://rpc.popdex.io/v1?token=TOK999",
+        )
+        .to_string();
+        assert!(!margin_err.contains("TOK999"), "leaked secret: {margin_err}");
+
+        let generic_err = map_popdex_rpc_error(
+            -32000,
+            "rpc failure https://rpc.popdex.io/v1?secret=XYZ",
+        )
+        .to_string();
+        assert!(!generic_err.contains("XYZ"), "leaked secret: {generic_err}");
     }
 }
