@@ -1,4 +1,4 @@
-import React, { useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import Button from "./Button";
 import Modal from "./Modal";
 
@@ -25,13 +25,25 @@ export default function ConfirmDialog({
   onCancel: () => void;
 }) {
   const [busy, setBusy] = useState(false);
+  const busyRef = useRef(false);
+
+  useEffect(() => {
+    if (!open) {
+      busyRef.current = false;
+      setBusy(false);
+    }
+  }, [open]);
+
   const confirm = async () => {
+    if (busyRef.current) return;
+    busyRef.current = true;
     setBusy(true);
     try {
       await onConfirm();
     } catch (err) {
       console.error(err);
     } finally {
+      busyRef.current = false;
       setBusy(false);
     }
   };

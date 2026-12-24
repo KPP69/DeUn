@@ -9,6 +9,10 @@ import type { CommonSymbolRank as GeneratedCommonSymbolRank } from "./generated/
 import type { LegRef } from "./generated/LegRef";
 import type { LogEntry } from "./generated/LogEntry";
 import type { MakerLegMode } from "./generated/MakerLegMode";
+import type { OrderBook } from "./generated/OrderBook";
+import type { OrderInfo } from "./generated/OrderInfo";
+import type { OrderStatus } from "./generated/OrderStatus";
+import type { PriceLevel } from "./generated/PriceLevel";
 import type { PairArbiterAnchor } from "./generated/PairArbiterAnchor";
 import type { PairArbiterReport as GeneratedPairArbiterReport } from "./generated/PairArbiterReport";
 import type { PairSignalBundle as GeneratedPairSignalBundle } from "./generated/PairSignalBundle";
@@ -23,8 +27,10 @@ import type { RotationSignalRow } from "./generated/RotationSignalRow";
 import type { SpreadLiveSummary } from "./generated/SpreadLiveSummary";
 import type { SpreadParams } from "./generated/SpreadParams";
 import type { StrategyLeaderSummary } from "./generated/StrategyLeaderSummary";
+import type { StrategyPair } from "./generated/StrategyPair";
 import type { StrategyRecord } from "./generated/StrategyRecord";
 import type { StrategyView as GeneratedStrategyView } from "./generated/StrategyView";
+import type { TradeInfo } from "./generated/TradeInfo";
 import type { TriggerTier } from "./generated/TriggerTier";
 import type { VenueCapabilities } from "./generated/VenueCapabilities";
 import type { VenueCatalogStatus } from "./generated/VenueCatalogStatus";
@@ -41,6 +47,10 @@ export type {
   LegRef,
   LogEntry,
   MakerLegMode,
+  OrderBook,
+  OrderInfo,
+  OrderStatus,
+  PriceLevel,
   PairArbiterAnchor,
   PremiumAnalysis,
   ProofItem,
@@ -53,7 +63,9 @@ export type {
   SpreadLiveSummary,
   SpreadParams,
   StrategyLeaderSummary,
+  StrategyPair,
   StrategyRecord,
+  TradeInfo,
   TriggerTier,
   VenueCapabilities,
   VenueCatalogStatus,
@@ -64,11 +76,6 @@ export type {
 /** Credential values keyed by the field keys of the backend venue
  * schemas (`get_venue_schemas`); the frontend holds no field table. */
 export type CredentialMap = Record<string, string | number>;
-
-/** One price level of an order book: [price, quantity]. */
-type PriceLevel = [number, number];
-
-export type OrderBook = { adapterId: string; symbol: string; bids: PriceLevel[]; asks: PriceLevel[]; ts: number };
 
 type LivePosition = {
   symbol: string;
@@ -143,65 +150,6 @@ export type MarketInfo = {
    * until the first bulk or quote refresh (e.g. after a restart). */
   quoteAt: number | null;
   updatedAt: number;
-};
-
-/** Canonical order status (snake_case wire names). */
-export type OrderStatus =
-  | "pending"
-  | "submitted"
-  | "open"
-  | "partially_filled"
-  | "filled"
-  | "rejected"
-  | "canceled"
-  | "expired"
-  | "failed"
-  | "unresolved";
-
-/** Canonical order record (phase 5A §3/§4). */
-export type OrderInfo = {
-  orderId: string;
-  clientOrderId: string;
-  exchangeId: string;
-  accountId: string;
-  symbol: string;
-  side: string;
-  orderType: string;
-  status: OrderStatus;
-  price: number | null;
-  quantity: number;
-  filledQuantity: number;
-  remainingQuantity: number;
-  averageFillPrice: number | null;
-  error: string | null;
-  /** Trigger price for TP/SL orders, null otherwise. */
-  triggerPx: number | null;
-  /** Trigger purpose: "tp" | "sl", null for non-trigger orders. */
-  tpsl: string | null;
-  /** Whether the order can only reduce an existing position. */
-  reduceOnly: boolean;
-  /** Whether the order is a position-scoped TP/SL trigger. */
-  isPositionTpsl: boolean;
-  /** Where the order came from: "manual", or "strategy:<id>". */
-  origin: string;
-  createdAt: number;
-  updatedAt: number;
-};
-
-/** One fill of an order. */
-export type TradeInfo = {
-  tradeId: string;
-  exchangeId: string;
-  orderId: string;
-  clientOrderId: string;
-  accountId: string;
-  symbol: string;
-  side: string;
-  price: number;
-  quantity: number;
-  fee: number | null;
-  feeCurrency: string | null;
-  timestamp: number;
 };
 
 
@@ -349,15 +297,6 @@ export type SaveOutcome =
   | { ok: true; warning: string | null; savedId?: string }
   | { ok: false; errors: Record<string, string> }
   | null;
-
-/** Persisted AB-leg strategy pair container. */
-export type StrategyPair = {
-  id: string;
-  legA: LegRef;
-  legB: LegRef;
-  masterEnabled: boolean;
-  createdAt: number;
-};
 
 /** AB-leg pair container with child strategies and live Position Lease telemetry. */
 export const STRATEGY_KIND_LABELS: Record<string, string> = {

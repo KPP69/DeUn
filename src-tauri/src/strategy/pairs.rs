@@ -67,12 +67,15 @@ pub fn canonical_pair_key(acc_a: &str, acc_b: &str) -> String {
 /// Persisted AB-leg container holding 0..N sub-strategies (at most 1 per `kind`).
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, ts(export, export_to = "../../src/lib/generated/"))]
 pub struct StrategyPair {
     pub id: String,
     pub leg_a: LegRef,
     pub leg_b: LegRef,
     #[serde(default = "default_master_enabled")]
     pub master_enabled: bool,
+    #[cfg_attr(test, ts(type = "number"))]
     pub created_at: i64,
 }
 

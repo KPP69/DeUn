@@ -566,10 +566,13 @@ export function useTradingData() {
 
   const listsLoading = lists.loading && lists.data == null;
   const strategyPairsData = useStrategyStore((s) => s.pairs);
-  const strategyPairsLoading = useStrategyStore((s) => s.loading);
+  const strategyPairsRefreshing = useStrategyStore((s) => s.refreshing);
   const refreshStrategyStore = useStrategyStore((s) => s.refresh);
-  const refreshStrategies = useCallback(() => { void refreshStrategyStore(); }, [refreshStrategyStore]);
-  useEffect(() => { void refreshStrategyStore(); }, [refreshStrategyStore]);
+  const refreshStrategies = useCallback(
+    (opts?: { maxAgeMs?: number }) => { void refreshStrategyStore(opts); },
+    [refreshStrategyStore],
+  );
+  useEffect(() => { void refreshStrategyStore({ maxAgeMs: 9_000 }); }, [refreshStrategyStore]);
 
   const refreshLists = lists.refresh;
   const refreshAll = useCallback(() => {
@@ -579,22 +582,49 @@ export function useTradingData() {
 
   const [manualRefreshing, setManualRefreshing] = useState(false);
   const manualSeenLoadingRef = useRef(false);
+  const manualTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const refreshManual = useCallback(() => {
     manualSeenLoadingRef.current = false;
     setManualRefreshing(true);
-    refreshAll();
+    if (manualTimerRef.current) clearTimeout(manualTimerRef.current);
+    manualTimerRef.current = setTimeout(() => {
+      manualTimerRef.current = null;
+      manualSeenLoadingRef.current = false;
+      setManualRefreshing(false);
+    }, 15_000);
+    try {
+      refreshAll();
+    } catch (e) {
+      if (manualTimerRef.current) {
+        clearTimeout(manualTimerRef.current);
+        manualTimerRef.current = null;
+      }
+      manualSeenLoadingRef.current = false;
+      setManualRefreshing(false);
+      throw e;
+    }
   }, [refreshAll]);
   useEffect(() => {
     if (!manualRefreshing) return;
-    if (lists.loading || strategyPairsLoading) {
+    if (lists.loading || strategyPairsRefreshing) {
       manualSeenLoadingRef.current = true;
       return;
     }
     if (manualSeenLoadingRef.current) {
       manualSeenLoadingRef.current = false;
+      if (manualTimerRef.current) {
+        clearTimeout(manualTimerRef.current);
+        manualTimerRef.current = null;
+      }
       setManualRefreshing(false);
     }
-  }, [manualRefreshing, lists.loading, strategyPairsLoading]);
+  }, [manualRefreshing, lists.loading, strategyPairsRefreshing]);
+  useEffect(() => () => {
+    if (manualTimerRef.current) {
+      clearTimeout(manualTimerRef.current);
+      manualTimerRef.current = null;
+    }
+  }, []);
 
   const strategyByLeg = useMemo(() => buildStrategyByLegMap(strategyPairsData ?? []), [strategyPairsData]);
   const strategyFor = useCallback(
@@ -604,7 +634,7 @@ export function useTradingData() {
   );
 
   useEffect(() => {
-    const t = setInterval(() => { refreshLists(); refreshStrategies(); }, 10_000);
+    const t = setInterval(() => { refreshLists(); refreshStrategies({ maxAgeMs: 9_000 }); }, 10_000);
     return () => clearInterval(t);
   }, [refreshLists, refreshStrategies]);
 
@@ -626,7 +656,7 @@ export function useTradingData() {
     void api.setStreamSymbols(keys, "page:trading").catch(() => {});
   }, [positionKeys, tradableKey]);
 
-  useEffect(() => { refreshStrategies(); }, [positionKeys, refreshStrategies]);
+  useEffect(() => { refreshStrategies({ maxAgeMs: 9_000 }); }, [positionKeys, refreshStrategies]);
   useEffect(() => () => { void api.setStreamSymbols([], "page:trading").catch(() => {}); }, []);
 
   const [cancelingIds, setCancelingIds] = useState<Set<string>>(() => new Set());

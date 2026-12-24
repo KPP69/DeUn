@@ -288,7 +288,9 @@ export const useAccountStore = create<AccountState>((set, get) => {
             setBusy(id, null);
           }
         }
-        useLiveStore.getState().removeLive(id);
+        if (connectGenById.get(id) === gen) {
+          useLiveStore.getState().removeLive(id);
+        }
         return true;
       })();
       inFlightDisconnect.set(id, task);

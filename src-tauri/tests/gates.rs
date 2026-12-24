@@ -933,8 +933,8 @@ fn strip_test_code(raw: &str) -> String {
                 }
             } else if j + 2 < chars.len() && chars[j + 2] == 'u' {
                 let max_end = chars.len().min(j + 13);
-                for end in (j + 4)..max_end {
-                    if chars[end] == '\'' {
+                for (end, &ch) in chars.iter().enumerate().take(max_end).skip(j + 4) {
+                    if ch == '\'' {
                         return Some(end + 1);
                     }
                 }

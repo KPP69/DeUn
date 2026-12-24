@@ -159,8 +159,12 @@ export default function StrategyPage() {
                   onClick={async () => {
                     if (togglingMaster) return;
                     setTogglingMaster(true);
-                    try { await s.togglePair(masterOffPair.id, true); s.dismissMasterOffNotice(); }
-                    finally { setTogglingMaster(false); }
+                    try {
+                      const ok = await s.togglePair(masterOffPair.id, true);
+                      if (ok) s.dismissMasterOffNotice();
+                    } finally {
+                      setTogglingMaster(false);
+                    }
                   }}
                 >
                   {togglingMaster ? "开启中…" : "立即开启总闸"}
@@ -173,7 +177,7 @@ export default function StrategyPage() {
           <StrategyList
             pairs={s.pairsData} data={s.listData} loading={s.listLoading} error={s.listError} onRetry={s.refreshList}
             togglingId={s.togglingId} togglingPairId={s.togglingPairId} deletingId={s.deletingId} deletingPairId={s.deletingPairId}
-            onToggle={(v, next) => s.toggle(v, next)} onTogglePair={(pairId, enabled) => s.togglePair(pairId, enabled)}
+            onToggle={(v, next) => s.toggle(v, next)} onTogglePair={async (pairId, enabled) => { await s.togglePair(pairId, enabled); }}
             onDelete={(v) => s.remove(v)}
             onDeletePair={async (pairId) => { analyzeReqIdRef.current += 1; await s.deletePair(pairId); }}
             onAddStrategy={(pair) => { analyzeReqIdRef.current += 1; s.resetSymbols(); ui.openPickForPair(pair.id); }}

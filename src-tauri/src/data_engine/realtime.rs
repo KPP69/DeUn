@@ -2051,7 +2051,7 @@ impl RealtimeEngine {
                                 key.1
                             ),
                         );
-                        return FrameAction::None;
+                        FrameAction::None
                     }
                     crate::venues::arcus::stream::ArcusL2Event::Snapshot { bids, asks, .. } => {
                         if let Err(gap) = book.apply_snapshot(&bids, &asks) {
@@ -2150,10 +2150,7 @@ impl RealtimeEngine {
 /// Returns `false` when an Arcus snapshot's sequence ID regresses below the
 /// last accepted sequence ID for `sym` on the current connection.
 fn should_accept_arcus_seq(last_seq: &HashMap<String, u64>, sym: &str, seq: Option<u64>) -> bool {
-    match (seq, last_seq.get(sym)) {
-        (Some(s), Some(&prev)) if s < prev => false,
-        _ => true,
-    }
+    !matches!((seq, last_seq.get(sym)), (Some(s), Some(&prev)) if s < prev)
 }
 
 #[cfg(test)]

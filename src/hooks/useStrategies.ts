@@ -52,11 +52,11 @@ export function useStrategies() {
 
   useEffect(() => {
     void fetchAll();
-    void storeRefresh();
+    void storeRefresh({ maxAgeMs: 9_000 });
   }, [fetchAll, storeRefresh]);
 
   useEffect(() => {
-    const t = setInterval(() => void storeRefresh(), 10_000);
+    const t = setInterval(() => void storeRefresh({ maxAgeMs: 9_000 }), 10_000);
     return () => clearInterval(t);
   }, [storeRefresh]);
 
@@ -121,11 +121,13 @@ export function useStrategies() {
 
   const togglePairAct = useSingleKeyAction();
   const togglingPairId = togglePairAct.activeKey;
-  const togglePair = async (pairId: string, enabled: boolean): Promise<void> => {
-    await togglePairAct.run(pairId, async () => {
+  const togglePair = async (pairId: string, enabled: boolean): Promise<boolean> => {
+    const res = await togglePairAct.run(pairId, async () => {
       await api.setPairEnabled(pairId, enabled);
       refreshList();
+      return true;
     });
+    return res === true;
   };
 
   const deletePairAct = useSingleKeyAction();

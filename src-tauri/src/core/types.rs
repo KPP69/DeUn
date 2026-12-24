@@ -112,6 +112,8 @@ pub struct Order {
 /// an order-status query — it never becomes `Filled` on a guess.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, ts(export, export_to = "../../src/lib/generated/"))]
 pub enum OrderStatus {
     /// Built locally, not yet sent.
     Pending,
@@ -176,6 +178,8 @@ impl OrderStatus {
 /// maintained by `apply_fill`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, ts(export, export_to = "../../src/lib/generated/"))]
 pub struct OrderInfo {
     /// Exchange order id. Empty until the exchange acknowledges the order.
     pub order_id: String,
@@ -213,7 +217,9 @@ pub struct OrderInfo {
     /// reconciliation (the exchange never reports it).
     #[serde(default)]
     pub origin: String,
+    #[cfg_attr(test, ts(type = "number"))]
     pub created_at: i64,
+    #[cfg_attr(test, ts(type = "number"))]
     pub updated_at: i64,
 }
 
@@ -433,6 +439,8 @@ impl From<&OrderInfo> for Order {
 /// `client_order_id` and `account_id` are kept for reconciliation and routing.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, ts(export, export_to = "../../src/lib/generated/"))]
 pub struct TradeInfo {
     pub trade_id: String,
     pub exchange_id: String,
@@ -446,21 +454,27 @@ pub struct TradeInfo {
     pub quantity: f64,
     pub fee: Option<f64>,
     pub fee_currency: Option<String>,
+    #[cfg_attr(test, ts(type = "number"))]
     pub timestamp: i64,
 }
 
 /// One price level of an order book: [price, quantity].
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, ts(export, export_to = "../../src/lib/generated/"))]
 pub struct PriceLevel(pub f64, pub f64);
 
 /// Full order-book snapshot for one market (top levels only, best first).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, ts(export, export_to = "../../src/lib/generated/"))]
 pub struct OrderBook {
     pub adapter_id: String,
     pub symbol: String,
     pub bids: Vec<PriceLevel>,
     pub asks: Vec<PriceLevel>,
+    #[cfg_attr(test, ts(type = "number"))]
     pub ts: i64,
 }
 

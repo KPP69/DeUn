@@ -3292,3 +3292,157 @@ fn inv34_registry_7_venues_capabilities_and_rate_limits_invariants() {
         );
     }
 }
+
+/// INV-35 (Exhaustive Venue Transport Contract): all registered venues satisfy
+/// `WsTransportProfile::validate()` and declare a non-empty `degraded_poll_label`.
+/// Scope: `venues::all()` & `venues::common::WsTransportProfile`.
+#[test]
+fn inv35_all_venues_ws_transport_profile_valid_and_labeled() {
+    let venues = deun_lib::venues::all();
+    assert!(!venues.is_empty(), "venue registry must not be empty");
+    for v in venues {
+        let id = v.id();
+        let profile = v.transport_profile();
+        assert!(
+            profile.validate().is_ok(),
+            "venue `{id}` violates WsTransportProfile invariants: {:?}",
+            profile.validate().err()
+        );
+        assert!(
+            !profile.degraded_poll_label.trim().is_empty(),
+            "venue `{id}` must declare a non-empty degraded_poll_label"
+        );
+    }
+}
+
+/// INV-36 (Rotation Close Accounting & Record-Only Guard): `finalize_and_record_rotation_close`
+/// with `record_only: true` never writes `strategy_records`, always records `rotation_cycles`
+/// with `dry_run: true`, emits all 9 canonical `detail_json` keys, and sanitizes non-finite
+/// numeric inputs to `0.0`.
+/// Scope: `strategy::rotation::accounting::finalize_and_record_rotation_close`.
+#[test]
+fn inv36_finalize_rotation_close_record_only_and_canonical_detail_json() {
+    use deun_lib::bus::EventBus;
+    use deun_lib::data_engine::DataEngine;
+    use deun_lib::portable::PortablePaths;
+    use deun_lib::strategy::rotation::accounting::{
+        finalize_and_record_rotation_close, CloseSource, RotationCloseRecordInput,
+    };
+    use deun_lib::strategy::rotation::store::list_rotation_cycles;
+    use deun_lib::strategy::{LegRef, SpreadParams, StrategyInstance};
+
+    let root = std::env::temp_dir().join(format!(
+        "deun_formal_inv36_{}",
+        uuid::Uuid::new_v4()
+    ));
+    let data_dir = root.join("data");
+    let paths = PortablePaths {
+        db_path: data_dir.join("deun.db"),
+        log_dir: data_dir.join("logs"),
+        vault_key_path: data_dir.join("vault.key"),
+        vault_enc_path: data_dir.join("vault.enc"),
+        root: root.clone(),
+        data_dir,
+    };
+    let db = DataEngine::open(paths).expect("open temp db");
+    let bus = EventBus::new(16);
+    let inst = StrategyInstance {
+        id: "inv36-rot-1".to_string(),
+        pair_id: None,
+        kind: "rotation".to_string(),
+        mode: "auto".to_string(),
+        active_symbol: Some("BTC".to_string()),
+        leg_a: LegRef {
+            exchange_id: "hyperliquid".to_string(),
+            account_id: "acc-a".to_string(),
+            symbol: "BTC".to_string(),
+        },
+        leg_b: LegRef {
+            exchange_id: "lighter".to_string(),
+            account_id: "acc-b".to_string(),
+            symbol: "BTC".to_string(),
+        },
+        params: SpreadParams::default(),
+        rotation_params: None,
+        enabled: true,
+        record_only: true,
+        created_at: 1_700_000_000_000,
+    };
+
+    let expected_keys = [
+        "realizedPnl",
+        "fundingPnl",
+        "feeCost",
+        "netPnl",
+        "closeReason",
+        "elapsedSec",
+        "openedAtMs",
+        "closedAtMs",
+        "closeSource",
+    ];
+    let numeric_keys = ["realizedPnl", "fundingPnl", "feeCost", "netPnl", "elapsedSec"];
+
+    for (idx, (source, expected_src_str, notional, fee, realized, funding)) in [
+        (CloseSource::Auto, "auto", f64::NAN, f64::INFINITY, f64::NEG_INFINITY, f64::NAN),
+        (CloseSource::Manual, "manual", 1_000.0, 2.0, 10.0, 5.0),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let out = finalize_and_record_rotation_close(
+            &db,
+            &bus,
+            &inst,
+            RotationCloseRecordInput {
+                symbol: "BTC",
+                plan: "多A空B",
+                close_reason: "inv36_close",
+                urgent: idx == 0,
+                opened_at_ms: Some(1_700_000_000_000 + (idx as i64) * 100_000),
+                closed_at_ms: 1_700_000_060_000 + (idx as i64) * 100_000,
+                notional_usd: notional,
+                fee_cost: fee,
+                realized_pnl: realized,
+                funding_pnl: funding,
+                close_source: source,
+            },
+        );
+        assert!(out.cycle_recorded, "rotation_cycles insert must succeed");
+        assert!(!out.record_saved, "record_only=true must skip strategy_records");
+        assert!(out.net_pnl.is_finite(), "net_pnl must be finite");
+        assert!(out.return_pct.is_finite(), "return_pct must be finite");
+
+        let parsed: serde_json::Value =
+            serde_json::from_str(&out.detail_json).expect("detail_json must be valid JSON");
+        let obj = parsed.as_object().expect("detail_json must be an object");
+        assert_eq!(obj.len(), expected_keys.len(), "detail_json must have exactly 9 keys: {obj:?}");
+        for k in expected_keys {
+            assert!(obj.contains_key(k), "missing canonical key `{k}` in {obj:?}");
+        }
+        for k in numeric_keys {
+            let v = obj[k].as_f64().expect("numeric detail_json field");
+            assert!(v.is_finite(), "detail_json[{k}] must be finite, got {v}");
+        }
+        assert_eq!(obj["closeSource"].as_str(), Some(expected_src_str));
+        if idx == 0 {
+            assert_eq!(out.net_pnl, 0.0);
+            assert_eq!(out.return_pct, 0.0);
+            assert_eq!(obj["realizedPnl"].as_f64(), Some(0.0));
+            assert_eq!(obj["fundingPnl"].as_f64(), Some(0.0));
+            assert_eq!(obj["feeCost"].as_f64(), Some(0.0));
+            assert_eq!(obj["netPnl"].as_f64(), Some(0.0));
+        } else {
+            assert!((out.net_pnl - 13.0).abs() < 1e-9);
+            assert!((out.return_pct - 1.3).abs() < 1e-9);
+        }
+    }
+
+    let cycles = list_rotation_cycles(&db, &inst.id, 10);
+    assert_eq!(cycles.len(), 2, "both closes must be recorded in rotation_cycles");
+    assert!(cycles.iter().all(|c| c.dry_run), "all record_only cycles must be marked dry_run");
+
+    let recs = db.list_strategy_records(10).expect("list_strategy_records");
+    assert!(recs.is_empty(), "record_only=true must NEVER write strategy_records");
+
+    let _ = std::fs::remove_dir_all(&root);
+}
