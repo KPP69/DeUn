@@ -1039,7 +1039,6 @@ impl RealtimeEngine {
             arch_id_to_sym: HashMap<u16, (String, f64)>,
             arch_sym_to_id: HashMap<String, u16>,
             arch_pending_lot_updates: HashMap<u16, u64>,
-            arch_collateral_scale: f64,
         }
         impl<'a> MuxSubCtx<'a> {
             fn enqueue_pending_lighter(&mut self, sym: &str) {
@@ -1089,10 +1088,9 @@ impl RealtimeEngine {
             {
                 if self.kind == StreamKind::Arch {
                     let info = self.catalog.get_exact(self.exchange_id, sym);
-                    if let Some(scale) = info.as_ref().and_then(arch_collateral_scale_from_instrument)
-                    {
-                        self.arch_collateral_scale = scale;
-                    }
+                    let scale_opt = info
+                        .as_ref()
+                        .and_then(arch_collateral_scale_from_instrument);
                     let mid = info
                         .as_ref()
                         .and_then(|r| r.market_id)
@@ -1102,15 +1100,17 @@ impl RealtimeEngine {
                         .and_then(|r| r.tick_size)
                         .filter(|t| t.is_finite() && *t > 0.0);
                     if let (Some(id), Some(mut tick_size)) = (mid, tick) {
-                        if let Some(pending_lots) = self.arch_pending_lot_updates.remove(&id) {
-                            let pending_tick = pending_lots as f64 / self.arch_collateral_scale;
-                            if pending_tick.is_finite() && pending_tick > 0.0 {
-                                tick_size = pending_tick;
-                                self.catalog.update_tick_size_by_market_id(
-                                    self.exchange_id,
-                                    id as u64,
-                                    pending_tick,
-                                );
+                        if let Some(scale) = scale_opt {
+                            if let Some(pending_lots) = self.arch_pending_lot_updates.remove(&id) {
+                                let pending_tick = pending_lots as f64 / scale;
+                                if pending_tick.is_finite() && pending_tick > 0.0 {
+                                    tick_size = pending_tick;
+                                    self.catalog.update_tick_size_by_market_id(
+                                        self.exchange_id,
+                                        id as u64,
+                                        pending_tick,
+                                    );
+                                }
                             }
                         }
                         self.arch_id_to_sym.insert(id, (sym.to_string(), tick_size));
@@ -1173,7 +1173,6 @@ impl RealtimeEngine {
             arch_id_to_sym: HashMap::new(),
             arch_sym_to_id: HashMap::new(),
             arch_pending_lot_updates: HashMap::new(),
-            arch_collateral_scale: 1_000_000.0,
         };
         let mut books: HashMap<String, BookState> = HashMap::new();
         let mut slots: HashMap<String, Arc<crate::bus::BookSlot>> = HashMap::new();
@@ -1700,29 +1699,33 @@ impl RealtimeEngine {
                                 if let Some((market_id, lots_per_unit)) =
                                     crate::venues::arch::stream::parse_arch_lot_update(&v)
                                 {
-                                    let scale = self
+                                    if let Some(scale) = self
                                         .catalog
                                         .symbol_for_market_id(exchange_id, market_id as u64)
                                         .and_then(|sym| self.catalog.get_exact(exchange_id, &sym))
                                         .and_then(|ins| arch_collateral_scale_from_instrument(&ins))
-                                        .unwrap_or(sub_ctx.arch_collateral_scale);
-                                    sub_ctx.arch_collateral_scale = scale;
-                                    let new_tick = lots_per_unit as f64 / scale;
-                                    if new_tick.is_finite() && new_tick > 0.0 {
-                                        if let Some((_, tick_size)) =
-                                            sub_ctx.arch_id_to_sym.get_mut(&market_id)
-                                        {
-                                            *tick_size = new_tick;
-                                        } else {
-                                            sub_ctx
-                                                .arch_pending_lot_updates
-                                                .insert(market_id, lots_per_unit);
+                                    {
+                                        let new_tick = lots_per_unit as f64 / scale;
+                                        if new_tick.is_finite() && new_tick > 0.0 {
+                                            if let Some((_, tick_size)) =
+                                                sub_ctx.arch_id_to_sym.get_mut(&market_id)
+                                            {
+                                                *tick_size = new_tick;
+                                            } else {
+                                                sub_ctx
+                                                    .arch_pending_lot_updates
+                                                    .insert(market_id, lots_per_unit);
+                                            }
+                                            self.catalog.update_tick_size_by_market_id(
+                                                exchange_id,
+                                                market_id as u64,
+                                                new_tick,
+                                            );
                                         }
-                                        self.catalog.update_tick_size_by_market_id(
-                                            exchange_id,
-                                            market_id as u64,
-                                            new_tick,
-                                        );
+                                    } else {
+                                        sub_ctx
+                                            .arch_pending_lot_updates
+                                            .insert(market_id, lots_per_unit);
                                     }
                                     continue;
                                 }

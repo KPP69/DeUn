@@ -335,6 +335,117 @@ pub fn validate_pre_trade_margin_cap(
     Ok(())
 }
 
+/// Synchronous local preflight check for one opening leg before a two-leg
+/// strategy sends Leg 1. Mirrors the notional and live-margin checks inside
+/// `place_order` so an invalid or under-margined Leg 2 aborts the batch
+/// locally instead of leaving Leg 1 exposed.
+pub struct OpenLegPreflight<'a> {
+    pub account_id: &'a str,
+    pub symbol: &'a str,
+    pub quantity: f64,
+    pub price: f64,
+    pub reduce_only: bool,
+}
+
+pub fn preflight_validate_open_leg(
+    deps: &ExecDeps,
+    account_id: &str,
+    symbol: &str,
+    quantity: f64,
+    price: f64,
+    reduce_only: bool,
+) -> Result<(), String> {
+    if reduce_only {
+        return Ok(());
+    }
+    validate_pre_trade_notional(quantity, Some(price), false)?;
+    let live_snap = deps.sync.get_live(account_id);
+    let cached_lev = deps.sync.cached_leverage(account_id, symbol);
+    validate_pre_trade_margin_cap(live_snap.as_ref(), quantity, price, cached_lev, false)
+}
+
+/// Dual-leg synchronous preflight before sending Leg 1.
+/// Checks both legs individually AND, when both legs share the same account or
+/// unified wallet (`wallet_key`), verifies that the combined initial margin of
+/// both legs fits inside the shared available margin pool.
+pub fn preflight_validate_open_pair(
+    deps: &ExecDeps,
+    leg_a: &OpenLegPreflight<'_>,
+    leg_b: &OpenLegPreflight<'_>,
+) -> Result<(), String> {
+    preflight_validate_open_leg(
+        deps,
+        leg_a.account_id,
+        leg_a.symbol,
+        leg_a.quantity,
+        leg_a.price,
+        leg_a.reduce_only,
+    )?;
+    preflight_validate_open_leg(
+        deps,
+        leg_b.account_id,
+        leg_b.symbol,
+        leg_b.quantity,
+        leg_b.price,
+        leg_b.reduce_only,
+    )?;
+    if leg_a.reduce_only || leg_b.reduce_only {
+        return Ok(());
+    }
+    let live_a = deps.sync.get_live(leg_a.account_id);
+    let live_b = deps.sync.get_live(leg_b.account_id);
+    let same_account = leg_a.account_id == leg_b.account_id;
+    let same_wallet = match (
+        live_a.as_ref().and_then(|l| l.wallet_key.as_deref()),
+        live_b.as_ref().and_then(|l| l.wallet_key.as_deref()),
+    ) {
+        (Some(wa), Some(wb)) if !wa.trim().is_empty() && !wb.trim().is_empty() => {
+            wa.trim().eq_ignore_ascii_case(wb.trim())
+        }
+        _ => false,
+    };
+    if !same_account && !same_wallet {
+        return Ok(());
+    }
+    let budget = match (
+        live_a.as_ref().map(|l| l.available_usd.unwrap_or(l.equity_usd)),
+        live_b.as_ref().map(|l| l.available_usd.unwrap_or(l.equity_usd)),
+    ) {
+        (Some(ba), Some(bb)) => {
+            if !ba.is_finite() || !bb.is_finite() {
+                return Err("共用保证金池可用余额未知（fail-closed 拦截开仓）".to_string());
+            }
+            ba.min(bb)
+        }
+        (Some(b), None) | (None, Some(b)) => b,
+        (None, None) => return Ok(()),
+    };
+    if !budget.is_finite() || budget <= 0.0 {
+        return Err("共用保证金池可用余额不足（fail-closed 拦截开仓）".to_string());
+    }
+    let lev_a = deps
+        .sync
+        .cached_leverage(leg_a.account_id, leg_a.symbol)
+        .filter(|&lv| lv > 0)
+        .map(f64::from)
+        .unwrap_or(50.0);
+    let lev_b = deps
+        .sync
+        .cached_leverage(leg_b.account_id, leg_b.symbol)
+        .filter(|&lv| lv > 0)
+        .map(f64::from)
+        .unwrap_or(50.0);
+    let req_a = (leg_a.quantity * leg_a.price) / lev_a;
+    let req_b = (leg_b.quantity * leg_b.price) / lev_b;
+    let total_req = req_a + req_b;
+    if !total_req.is_finite() || total_req > budget * (1.0 + 1e-6) {
+        return Err(format!(
+            "双腿共用保证金池，合计所需保证金 ${total_req:.2} 超过账户可用保证金 ${budget:.2}"
+        ));
+    }
+    Ok(())
+}
+
 /// Place one order through the full pipeline. Returns the order
 /// record: Open / Filled / Unresolved are all `Ok` (an Unresolved
 /// order is a result the user must see, not a thrown error);
@@ -1973,7 +2084,13 @@ async fn try_cleanup_zombie_submitted(
     } = ctx;
     let now = crate::core::util::now_ms();
     if !(is_unknown_oid
-        && updated.status == OrderStatus::Submitted
+        && matches!(
+            updated.status,
+            OrderStatus::Submitted
+                | OrderStatus::Open
+                | OrderStatus::Unresolved
+                | OrderStatus::PartiallyFilled
+        )
         && now.saturating_sub(updated.updated_at) > 15_000)
     {
         return None;
@@ -1986,7 +2103,7 @@ async fn try_cleanup_zombie_submitted(
     if still_live {
         return None;
     }
-    if let Some(failed) = deps.orders.fail_if_still_submitted(
+    if let Some(failed) = deps.orders.converge_zombie_order(
         &updated.client_order_id,
         now,
         15_000,
@@ -5476,6 +5593,151 @@ mod prop_tests {
         let live = mk_live(100.0, Some(50.0));
         assert!(crate::execution::validate_pre_trade_margin_cap(Some(&live), 1.0, 100.0, Some(2), false).is_ok());
         assert!(crate::execution::validate_pre_trade_margin_cap(Some(&live), 1.0, 100.1, Some(2), false).is_err());
+    }
+
+    #[test]
+    fn preflight_validate_open_leg_checks_live_margin_and_allows_reduce_only() {
+        let store = std::sync::Arc::new(crate::store::orders::OrderStore::new());
+        let bus = crate::bus::EventBus::new(16);
+        let catalog = std::sync::Arc::new(crate::market::catalog::MarketCatalog::new(bus.clone()));
+        let sync = std::sync::Arc::new(crate::market::sync::SyncManager::new());
+        sync.live_map().write().unwrap().insert(
+            "acc-preflight".to_string(),
+            crate::core::types::AccountLive {
+                account_id: "acc-preflight".into(),
+                adapter_id: "hyperliquid".into(),
+                wallet_key: None,
+                status: "connected".into(),
+                latency_ms: None,
+                equity_usd: 10.0,
+                available_usd: Some(10.0),
+                pnl_usd: None,
+                currency: "USD".into(),
+                positions: vec![],
+                error: None,
+                source: "ws".into(),
+                degraded: false,
+                ts: 0,
+            },
+        );
+        let deps = crate::execution::ExecDeps {
+            orders: store,
+            sync,
+            streams: std::sync::Arc::new(crate::data_engine::realtime::RealtimeEngine::new(
+                bus.clone(),
+                catalog.clone(),
+                None,
+            )),
+            catalog,
+            bus,
+        };
+        assert!(crate::execution::preflight_validate_open_leg(
+            &deps,
+            "acc-preflight",
+            "BTC",
+            0.005,
+            80_000.0,
+            false,
+        )
+        .is_ok());
+        assert!(crate::execution::preflight_validate_open_leg(
+            &deps,
+            "acc-preflight",
+            "BTC",
+            0.01,
+            80_000.0,
+            false,
+        )
+        .is_err());
+        assert!(crate::execution::preflight_validate_open_leg(
+            &deps,
+            "acc-preflight",
+            "BTC",
+            1.0,
+            80_000.0,
+            true,
+        )
+        .is_ok());
+
+        // Shared wallet_key (e.g., Hyperliquid + Entropy unified margin pool):
+        // Each leg is $400 notional ($8 margin at 50x <= $10 individually),
+        // but combined required margin is $16 > $10 -> must reject before Leg 1 fires.
+        {
+            let live_map = deps.sync.live_map();
+            let mut m = live_map.write().unwrap();
+            m.insert(
+                "acc-hl-main".to_string(),
+                crate::core::types::AccountLive {
+                    account_id: "acc-hl-main".into(),
+                    adapter_id: "hyperliquid".into(),
+                    wallet_key: Some("0xAbCdEf".into()),
+                    status: "connected".into(),
+                    latency_ms: None,
+                    equity_usd: 10.0,
+                    available_usd: Some(10.0),
+                    pnl_usd: None,
+                    currency: "USD".into(),
+                    positions: vec![],
+                    error: None,
+                    source: "ws".into(),
+                    degraded: false,
+                    ts: 0,
+                },
+            );
+            m.insert(
+                "acc-hl-entropy".to_string(),
+                crate::core::types::AccountLive {
+                    account_id: "acc-hl-entropy".into(),
+                    adapter_id: "hyperliquid".into(),
+                    wallet_key: Some("0xabcdef".into()),
+                    status: "connected".into(),
+                    latency_ms: None,
+                    equity_usd: 10.0,
+                    available_usd: Some(10.0),
+                    pnl_usd: None,
+                    currency: "USD".into(),
+                    positions: vec![],
+                    error: None,
+                    source: "ws".into(),
+                    degraded: false,
+                    ts: 0,
+                },
+            );
+        }
+        let leg_main = crate::execution::OpenLegPreflight {
+            account_id: "acc-hl-main",
+            symbol: "BTC",
+            quantity: 0.005,
+            price: 80_000.0,
+            reduce_only: false,
+        };
+        let leg_ent = crate::execution::OpenLegPreflight {
+            account_id: "acc-hl-entropy",
+            symbol: "io:BTC",
+            quantity: 0.005,
+            price: 80_000.0,
+            reduce_only: false,
+        };
+        assert!(crate::execution::preflight_validate_open_pair(&deps, &leg_main, &leg_ent).is_err());
+
+        let leg_other = crate::execution::OpenLegPreflight {
+            account_id: "acc-preflight",
+            symbol: "BTC",
+            quantity: 0.005,
+            price: 80_000.0,
+            reduce_only: false,
+        };
+        assert!(crate::execution::preflight_validate_open_pair(&deps, &leg_main, &leg_other).is_ok());
+
+        let leg_main_ok = crate::execution::OpenLegPreflight {
+            quantity: 0.0025,
+            ..leg_main
+        };
+        let leg_ent_ok = crate::execution::OpenLegPreflight {
+            quantity: 0.0025,
+            ..leg_ent
+        };
+        assert!(crate::execution::preflight_validate_open_pair(&deps, &leg_main_ok, &leg_ent_ok).is_ok());
     }
 
     proptest::proptest! {

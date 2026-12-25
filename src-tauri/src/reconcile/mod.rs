@@ -575,6 +575,12 @@ async fn apply_queried_and_record_delta(
     }
 }
 
+struct ReconcileSingleOutcome {
+    order: OrderInfo,
+    unknown_oid: bool,
+    rate_limited: bool,
+}
+
 async fn reconcile_order_inner_with_unknown_oid(
     adapter: &dyn ExchangeAdapter,
     orders: &OrderStore,
@@ -584,6 +590,19 @@ async fn reconcile_order_inner_with_unknown_oid(
     emit_log: bool,
     fill_ts_override: Option<Instant>,
 ) -> (OrderInfo, bool) {
+    let out = reconcile_order_single(adapter, orders, sync, bus, info, emit_log, fill_ts_override).await;
+    (out.order, out.unknown_oid)
+}
+
+async fn reconcile_order_single(
+    adapter: &dyn ExchangeAdapter,
+    orders: &OrderStore,
+    sync: Option<&SyncManager>,
+    bus: &EventBus,
+    info: &OrderInfo,
+    emit_log: bool,
+    fill_ts_override: Option<Instant>,
+) -> ReconcileSingleOutcome {
     let fill_ts = conservative_fill_ts(info, Instant::now(), fill_ts_override);
     let deps = FillDeltaDeps {
         adapter,
@@ -599,7 +618,11 @@ async fn reconcile_order_inner_with_unknown_oid(
                 if emit_log {
                     log_order_outcome(bus, "[REST]", &merged);
                 }
-                return (merged, false);
+                return ReconcileSingleOutcome {
+                    order: merged,
+                    unknown_oid: false,
+                    rate_limited: false,
+                };
             }
             let latest = if merged.filled_quantity > 0.0 && merged.average_fill_price.is_none() {
                 const MAX_VWAP_BACKFILL_ATTEMPTS: u32 = 3;
@@ -644,14 +667,21 @@ async fn reconcile_order_inner_with_unknown_oid(
             if emit_log && outcome.did_transition_terminal {
                 log_order_outcome(bus, "[REST]", &latest);
             }
-            (latest, false)
+            ReconcileSingleOutcome {
+                order: latest,
+                unknown_oid: false,
+                rate_limited: false,
+            }
         }
         Err(err) => {
-            let (unknown_oid, detail) = match err {
+            let (unknown_oid, rate_limited, detail) = match err {
                 VenueError::Rejected { msg, .. } if msg == UNKNOWN_OID => {
-                    (true, "在交易所暂无记录".to_string())
+                    (true, false, "在交易所暂无记录".to_string())
                 }
-                e => (false, format!("对账查询失败（{e}）")),
+                VenueError::RateLimited { msg, .. } => {
+                    (false, true, format!("对账查询失败（{msg}）"))
+                }
+                e => (false, false, format!("对账查询失败（{e}）")),
             };
             log_reconcile(
                 bus,
@@ -664,12 +694,13 @@ async fn reconcile_order_inner_with_unknown_oid(
                     info.status.label_zh()
                 ),
             );
-            (
-                orders
+            ReconcileSingleOutcome {
+                order: orders
                     .get(&info.client_order_id)
                     .unwrap_or_else(|| info.clone()),
                 unknown_oid,
-            )
+                rate_limited,
+            }
         }
     }
 }
@@ -937,6 +968,7 @@ pub async fn reconcile_unresolved_for_adapter(
                     }
                 }
             }
+            Err(VenueError::RateLimited { .. }) => break,
             Err(_) => promote_stale_submitted_to_unresolved(orders, &record, now),
         }
     }
@@ -954,11 +986,49 @@ pub async fn sync_open_orders_for_adapter(
         .get_open_orders(account_id)
         .await
         .map_err(|e| e.to_string())?;
+    let now = crate::core::util::now_ms();
+    orders.prune_unknown_oid_strikes(now);
     let (live, missing) = orders.merge_open_orders(account_id, &exchange);
+    let mut hit_rate_limit = false;
     for record in missing {
-        let _ = reconcile_order(adapter, orders, sync, bus, &record).await;
+        let res =
+            reconcile_order_single(adapter, orders, sync, bus, &record, true, None).await;
+        if res.rate_limited {
+            hit_rate_limit = true;
+            break;
+        }
+        if res.unknown_oid {
+            if orders.unknown_oid_strike(&record.client_order_id, now) >= 5 {
+                if let Some(converged) = orders.converge_zombie_order(
+                    &record.client_order_id,
+                    now,
+                    15_000,
+                    "多次对账均无此单记录，已自动收敛移出挂单".to_string(),
+                ) {
+                    orders.clear_unknown_oid(&converged.client_order_id);
+                    log_reconcile(
+                        bus,
+                        "warn",
+                        format!(
+                            "[REST] {} {} [僵尸单收敛] 多次对账无记录，已自动标记{}（{}）",
+                            bus.account_tag_with_exchange(
+                                &converged.account_id,
+                                &converged.exchange_id
+                            ),
+                            converged.symbol,
+                            converged.status.label_zh(),
+                            crate::core::util::short_id(&converged.client_order_id),
+                        ),
+                    );
+                }
+            }
+        } else {
+            orders.clear_unknown_oid(&record.client_order_id);
+        }
     }
-    reconcile_unresolved_for_adapter(adapter, orders, sync, bus, account_id).await;
+    if !hit_rate_limit {
+        reconcile_unresolved_for_adapter(adapter, orders, sync, bus, account_id).await;
+    }
     Ok(live)
 }
 
@@ -2671,5 +2741,124 @@ mod tests {
         assert_eq!(orders.get(cloid).expect("stored").status, OrderStatus::Unresolved);
         // Strikes must NOT have been cleared while status remained Unresolved.
         assert!(orders.unknown_oid_strike(cloid, now) >= 6);
+    }
+
+    #[tokio::test]
+    async fn zombie_open_and_partial_orders_converge_on_unknown_oid_and_break_on_429() {
+        use crate::core::types::{Order, OrderRequest};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct StormAdapter {
+            mode_rate_limit: bool,
+            calls: AtomicUsize,
+        }
+        #[async_trait::async_trait]
+        impl ExchangeAdapter for StormAdapter {
+            fn id(&self) -> &str { "popdex" }
+            fn name(&self) -> &str { "PopDEX" }
+            async fn connect(&self) -> VenueResult<()> { Ok(()) }
+            async fn disconnect(&self) -> VenueResult<()> { Ok(()) }
+            async fn get_open_orders(&self, _account_id: &str) -> VenueResult<Vec<Order>> {
+                Ok(vec![])
+            }
+            async fn place_order(&self, _req: OrderRequest) -> VenueResult<Order> {
+                Err(VenueError::rejected("unused"))
+            }
+            async fn cancel_order(&self, _a: &str, _o: &str, _s: &str) -> VenueResult<()> {
+                Ok(())
+            }
+            async fn query_order_by_cloid(&self, _a: &str, _c: &str) -> VenueResult<OrderInfo> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                if self.mode_rate_limit {
+                    Err(VenueError::rate_limited(Some(429), "429 storm"))
+                } else {
+                    Err(VenueError::rejected(UNKNOWN_OID.to_string()))
+                }
+            }
+        }
+
+        let now = crate::core::util::now_ms();
+        let orders = Arc::new(OrderStore::new());
+        // Seed 10 Open + 10 PartiallyFilled zombie orders older than 15s.
+        for i in 0..20 {
+            let is_partial = i >= 10;
+            orders.insert(OrderInfo {
+                order_id: format!("oid-{i}"),
+                client_order_id: format!("cloid-{i}"),
+                status: if is_partial { OrderStatus::PartiallyFilled } else { OrderStatus::Open },
+                quantity: 1.0,
+                filled_quantity: if is_partial { 0.4 } else { 0.0 },
+                remaining_quantity: if is_partial { 0.6 } else { 1.0 },
+                created_at: now - 30_000,
+                updated_at: now - 30_000,
+                ..mk_order()
+            });
+        }
+        let bus = EventBus::new(64);
+
+        // Part A: On HTTP 429, sync loop MUST break on the very first RateLimited error (1 call, not 20).
+        let rl_adapter = StormAdapter {
+            mode_rate_limit: true,
+            calls: AtomicUsize::new(0),
+        };
+        let _ = sync_open_orders_for_adapter(&rl_adapter, &orders, None, &bus, "acc-1").await;
+        assert_eq!(
+            rl_adapter.calls.load(Ordering::SeqCst),
+            1,
+            "sync_open_orders_for_adapter must break immediately on first RateLimited"
+        );
+
+        // Part B: On repeated UNKNOWN_OID, after 5 cycles all 20 zombie Open/PartiallyFilled orders converge to Canceled.
+        let zombie_adapter = StormAdapter {
+            mode_rate_limit: false,
+            calls: AtomicUsize::new(0),
+        };
+        for _ in 0..5 {
+            let _ = sync_open_orders_for_adapter(&zombie_adapter, &orders, None, &bus, "acc-1").await;
+        }
+        for i in 0..20 {
+            let st = orders.get(&format!("cloid-{i}")).expect("stored");
+            assert_eq!(st.status, OrderStatus::Canceled, "zombie order {i} must converge to Canceled");
+            if i >= 10 {
+                assert!(
+                    (st.filled_quantity - 0.4).abs() < 1e-9,
+                    "PartiallyFilled zombie must preserve filled_quantity"
+                );
+            }
+        }
+        // Part C: P1-1 — merge_open_orders must report changed=true when discovering a missing order_id.
+        let orders2 = OrderStore::new();
+        orders2.insert(OrderInfo {
+            order_id: String::new(),
+            client_order_id: "cloid-discover".into(),
+            status: OrderStatus::Open,
+            quantity: 1.0,
+            remaining_quantity: 1.0,
+            ..mk_order()
+        });
+        let (changed_orders, _missing) = orders2.merge_open_orders(
+            "acc-1",
+            &[Order {
+                order_id: "999001".into(),
+                client_order_id: "cloid-discover".into(),
+                exchange_id: "popdex".into(),
+                account_id: "acc-1".into(),
+                symbol: "BTC".into(),
+                side: "buy".into(),
+                order_type: "limit".into(),
+                quantity: 1.0,
+                price: Some(100.0),
+                status: OrderStatus::Open,
+                ts: now,
+                trigger_px: None,
+                tpsl: None,
+                filled_quantity: 0.0,
+                average_fill_price: None,
+                reduce_only: false,
+                is_position_tpsl: false,
+            }],
+        );
+        assert!(!changed_orders.is_empty(), "discovering missing order_id must mark merge_open_orders as changed");
+        assert_eq!(orders2.get("cloid-discover").unwrap().order_id, "999001");
     }
 }

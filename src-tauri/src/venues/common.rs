@@ -218,12 +218,74 @@ pub fn apply_flash0_stickiness<T: Clone>(
     }
 }
 
-type CoolDownState = Option<(Instant, Option<i64>)>;
+#[derive(Clone, Copy, Default)]
+struct CoolDownBucket {
+    until: Option<Instant>,
+    code: Option<i64>,
+    streak: u32,
+    last_hit: Option<Instant>,
+}
 
-/// Shared 418/429/5xx cool-down gate across REST-polled venues.
+impl CoolDownBucket {
+    fn note_explicit(&mut self, code: Option<i64>, secs: u64, now: Instant) {
+        let new_until = now + Duration::from_secs(secs);
+        let (until, effective_code) = match (self.until, self.code) {
+            (Some(prev_until), prev_code) if now < prev_until => {
+                let prev_rl = matches!(prev_code, Some(418) | Some(429));
+                let new_rl = matches!(code, Some(418) | Some(429));
+                let kept_code = if prev_rl && !new_rl { prev_code } else { code };
+                (prev_until.max(new_until), kept_code)
+            }
+            _ => (new_until, code),
+        };
+        self.until = Some(until);
+        self.code = effective_code;
+        self.last_hit = Some(now);
+    }
+
+    fn note_escalating(&mut self, code: i64, now: Instant) {
+        let reset = self
+            .last_hit
+            .is_none_or(|prev| now.saturating_duration_since(prev) > Duration::from_secs(180));
+        self.streak = if reset { 1 } else { self.streak.saturating_add(1) };
+        let secs = match code {
+            418 => 120,
+            429 => match self.streak {
+                1 => 10,
+                2 => 20,
+                3 => 45,
+                4 => 90,
+                _ => 120,
+            },
+            _ => match self.streak {
+                1 => 5,
+                2 => 15,
+                _ => 30,
+            },
+        };
+        self.note_explicit(Some(code), secs, now);
+    }
+
+    fn active(&self, now: Instant) -> Option<(Instant, Option<i64>)> {
+        let until = self.until?;
+        (now < until).then_some((until, self.code))
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct CoolDownPair {
+    read: CoolDownBucket,
+    write: CoolDownBucket,
+}
+
+/// Domain-scoped 418/429/5xx cool-down gate across REST-polled venues.
+///
+/// Read-poll 429s isolate to `read` (escalating 10s->20s->45s->90s->120s) and
+/// never block risk-reducing writes (`cancel_order`, `reduce_only` closes/TP-SL).
+/// Read-poll 5xx responses never trigger a cool-down.
 #[derive(Clone, Default)]
 pub(crate) struct CoolDown {
-    state: Arc<Mutex<CoolDownState>>,
+    state: Arc<Mutex<CoolDownPair>>,
 }
 
 impl CoolDown {
@@ -233,52 +295,97 @@ impl CoolDown {
 
     pub(crate) fn note(&self, code: Option<i64>, secs: u64) {
         let now = Instant::now();
-        let new_until = now + Duration::from_secs(secs);
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let (until, effective_code) = match *guard {
-            Some((prev_until, prev_code)) if now < prev_until => {
-                let prev_rl = matches!(prev_code, Some(418) | Some(429));
-                let new_rl = matches!(code, Some(418) | Some(429));
-                let kept_code = if prev_rl && !new_rl { prev_code } else { code };
-                (prev_until.max(new_until), kept_code)
-            }
-            _ => (new_until, code),
+        guard.write.note_explicit(code, secs, now);
+        if matches!(code, Some(418) | Some(429)) {
+            guard.read.note_explicit(code, secs, now);
+        }
+    }
+
+    fn format_err(venue_name: &str, until: Instant, code: Option<i64>, now: Instant) -> VenueError {
+        let rem = until.saturating_duration_since(now).as_secs().max(1);
+        let msg = match code {
+            Some(418) => format!("{venue_name} 触发 IP 限流（418），冷却中，请 {rem} 秒后再试"),
+            Some(429) => format!("{venue_name} 触发限流，冷却中，请 {rem} 秒后再试"),
+            _ => format!("{venue_name} 服务异常，冷却中，请 {rem} 秒后再试"),
         };
-        *guard = Some((until, effective_code));
+        if matches!(code, Some(418) | Some(429)) {
+            return VenueError::RateLimited { code, msg };
+        }
+        VenueError::Rejected { code, msg }
     }
 
     pub(crate) fn check(&self, venue_name: &str) -> VenueResult<()> {
-        let entry = *self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((until, code)) = entry {
-            if Instant::now() < until {
-                let msg = match code {
-                    Some(418) => format!("{venue_name} 触发 IP 限流（418），冷却中，请 2 分钟后再试"),
-                    Some(429) => format!("{venue_name} 触发限流，冷却中，请 2 分钟后再试"),
-                    _ => format!("{venue_name} 服务异常，冷却中，请 2 分钟后再试"),
-                };
-                // M16: surface 418/429 cool-downs as `RateLimited` so C7 never fires a
-                // follow-up REST query during an active rate-limit window.
-                if matches!(code, Some(418) | Some(429)) {
-                    return Err(VenueError::RateLimited { code, msg });
-                }
-                return Err(VenueError::Rejected { code, msg });
+        let now = Instant::now();
+        let pair = *self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((until, code)) = pair.write.active(now) {
+            return Err(Self::format_err(venue_name, until, code, now));
+        }
+        if let Some((until, code)) = pair.read.active(now) {
+            return Err(Self::format_err(venue_name, until, code, now));
+        }
+        Ok(())
+    }
+
+    /// Risk-reducing operations (`cancel_order`, `reduce_only` closes/protect orders)
+    /// are exempt from read-poll cooldowns and transient 5xx cooldowns; only an active
+    /// HTTP 418 IP ban on the write path halts them.
+    pub(crate) fn check_risk_reducing(&self, venue_name: &str) -> VenueResult<()> {
+        let now = Instant::now();
+        let pair = *self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((until, code)) = pair.write.active(now) {
+            if code == Some(418) {
+                return Err(Self::format_err(venue_name, until, code, now));
             }
         }
         Ok(())
+    }
+
+    /// Record a read-endpoint HTTP status: ignores 5xx, isolates 429 to the read
+    /// bucket with escalating backoff, and escalates 418 (IP ban) to both buckets.
+    pub(crate) fn note_read_http_status(&self, status: reqwest::StatusCode) -> bool {
+        let code = status.as_u16();
+        if code != 418 && code != 429 {
+            return false;
+        }
+        let now = Instant::now();
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.read.note_escalating(code as i64, now);
+        if code == 418 {
+            guard.write.note_escalating(418, now);
+        }
+        true
     }
 
     pub(crate) fn note_http_status(&self, status: reqwest::StatusCode, include_5xx: bool) -> bool {
         let code = status.as_u16();
         let should_cool = code == 418 || code == 429 || (include_5xx && status.is_server_error());
         if should_cool {
-            self.note(Some(code as i64), 120);
+            let now = Instant::now();
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            guard.write.note_escalating(code as i64, now);
+            if code == 418 || code == 429 {
+                guard.read.note_escalating(code as i64, now);
+            }
         }
         should_cool
     }
 
     #[cfg(test)]
     pub(crate) fn set_for_test(&self, until: Option<Instant>, code: Option<i64>) {
-        *self.state.lock().unwrap_or_else(|e| e.into_inner()) = until.map(|u| (u, code));
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.write = CoolDownBucket {
+            until,
+            code,
+            streak: 0,
+            last_hit: None,
+        };
+        guard.read = CoolDownBucket {
+            until,
+            code,
+            streak: 0,
+            last_hit: None,
+        };
     }
 }
 
@@ -294,7 +401,7 @@ pub(crate) async fn get_json_with_cooldown(
         .await
         .map_err(|e| VenueError::transport(format!("{venue_name} GET failed: {e}")))?;
     if !status.is_success() {
-        cool_down.note_http_status(status, include_5xx);
+        if include_5xx { cool_down.note_http_status(status, true); } else { cool_down.note_read_http_status(status); }
         let code = status.as_u16();
         let snippet = sanitize_http_error_body(&text, 200);
         let msg = format!("{venue_name} HTTP {code}: {snippet}");
@@ -322,7 +429,7 @@ pub(crate) async fn post_json_with_cooldown(
         .await
         .map_err(|e| VenueError::transport(format!("{venue_name} POST failed: {e}")))?;
     if !status.is_success() {
-        cool_down.note_http_status(status, include_5xx);
+        if include_5xx { cool_down.note_http_status(status, true); } else { cool_down.note_read_http_status(status); }
         let code = status.as_u16();
         let snippet = sanitize_http_error_body(&text, 200);
         let msg = format!("{venue_name} HTTP {code}: {snippet}");
@@ -1012,11 +1119,14 @@ mod tests {
     fn cooldown_never_shortens_or_downgrades_active_429() {
         let cd = CoolDown::new();
         cd.note(Some(429), 120);
-        let until_429 = cd.state.lock().unwrap().unwrap().0;
+        let until_429 = cd.state.lock().unwrap().write.until.unwrap();
 
         // A shorter 500 must neither shorten the window nor downgrade 429 -> Rejected.
         cd.note(Some(500), 10);
-        let (until_after, code_after) = cd.state.lock().unwrap().unwrap();
+        let (until_after, code_after) = {
+            let st = cd.state.lock().unwrap();
+            (st.write.until.unwrap(), st.write.code)
+        };
         assert!(until_after >= until_429, "cooldown must not be shortened");
         assert_eq!(code_after, Some(429), "active 429 must not downgrade to 500");
         assert!(matches!(
@@ -1026,9 +1136,50 @@ mod tests {
 
         // A longer 500 extends the window while still preserving RateLimited (429).
         cd.note(Some(500), 180);
-        let (until_ext, code_ext) = cd.state.lock().unwrap().unwrap();
+        let (until_ext, code_ext) = {
+            let st = cd.state.lock().unwrap();
+            (st.write.until.unwrap(), st.write.code)
+        };
         assert!(until_ext > until_429, "longer cooldown must extend until");
         assert_eq!(code_ext, Some(429));
+    }
+
+    #[test]
+    fn read_5xx_and_429_never_block_cancel_or_reduce_only_and_escalate_read_backoff() {
+        let cd = CoolDown::new();
+        // Read 502 must be ignored completely (no cooldown on read or write).
+        cd.note_read_http_status(reqwest::StatusCode::BAD_GATEWAY);
+        assert!(cd.check("TestVenue").is_ok());
+        assert!(cd.check_risk_reducing("TestVenue").is_ok());
+
+        // Read 429 trips read cooldown with escalating backoff, but never blocks risk-reducing writes.
+        cd.note_read_http_status(reqwest::StatusCode::TOO_MANY_REQUESTS);
+        assert!(matches!(
+            cd.check("TestVenue"),
+            Err(VenueError::RateLimited { code: Some(429), .. })
+        ));
+        assert!(
+            cd.check_risk_reducing("TestVenue").is_ok(),
+            "read-poll 429 must NEVER block cancel_order or reduce_only close"
+        );
+        let first_until = cd.state.lock().unwrap().read.until.unwrap();
+        cd.note_read_http_status(reqwest::StatusCode::TOO_MANY_REQUESTS);
+        let second_until = cd.state.lock().unwrap().read.until.unwrap();
+        assert!(
+            second_until > first_until,
+            "consecutive read 429s must escalate backoff window"
+        );
+
+        // Write 5xx must not block risk-reducing writes either.
+        cd.note_http_status(reqwest::StatusCode::BAD_GATEWAY, true);
+        assert!(cd.check_risk_reducing("TestVenue").is_ok());
+
+        // Hard IP ban (418) on write MUST block even risk-reducing calls.
+        cd.note_http_status(reqwest::StatusCode::IM_A_TEAPOT, true);
+        assert!(matches!(
+            cd.check_risk_reducing("TestVenue"),
+            Err(VenueError::RateLimited { code: Some(418), .. })
+        ));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1555,6 +1706,15 @@ impl VenueBase {
             self.venue_label
         };
         self.cool_down.check(label)
+    }
+
+    pub(crate) fn check_cool_risk_reducing(&self) -> VenueResult<()> {
+        let label = if self.venue_label.is_empty() {
+            self.id.as_str()
+        } else {
+            self.venue_label
+        };
+        self.cool_down.check_risk_reducing(label)
     }
 
     pub(crate) fn note_cool(&self, code: i64) {

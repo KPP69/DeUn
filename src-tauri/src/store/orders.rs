@@ -866,6 +866,63 @@ impl OrderStore {
         )
     }
 
+    /// Atomically converge a confirmed `UNKNOWN_OID` zombie order out of active
+    /// status: `Submitted | Unresolved` (with zero fills) transition to `Failed`,
+    /// while `Open | PartiallyFilled` (already missing from `get_open_orders`)
+    /// transition to `Canceled` while preserving any recorded `filled_quantity`.
+    pub fn converge_zombie_order(
+        &self,
+        client_order_id: &str,
+        now_ts: i64,
+        min_age_ms: i64,
+        reason: String,
+    ) -> Option<OrderInfo> {
+        if self.is_in_flight(client_order_id) {
+            return None;
+        }
+        let transitioned = {
+            let mut core = crate::core::util::write_recover(&self.core);
+            let cur = core.orders.get_mut(client_order_id)?;
+            if cur.status.is_terminal() || cur.status == OrderStatus::Pending {
+                return None;
+            }
+            if min_age_ms > 0 && now_ts.saturating_sub(cur.updated_at) <= min_age_ms {
+                return None;
+            }
+            let target = match cur.status {
+                OrderStatus::Submitted | OrderStatus::Unresolved => {
+                    if cur.filled_quantity > 0.0 || cur.average_fill_price.is_some() {
+                        OrderStatus::Canceled
+                    } else {
+                        let has_real_fill = {
+                            let ledger = crate::core::util::read_recover(&self.fills);
+                            ledger
+                                .fills
+                                .get(client_order_id)
+                                .is_some_and(|trades| {
+                                    trades.iter().any(|t| !t.trade_id.starts_with("local:"))
+                                })
+                        };
+                        if has_real_fill {
+                            OrderStatus::Canceled
+                        } else {
+                            OrderStatus::Failed
+                        }
+                    }
+                }
+                OrderStatus::Open | OrderStatus::PartiallyFilled => OrderStatus::Canceled,
+                _ => return None,
+            };
+            cur.transition(target, now_ts).ok()?;
+            cur.error = Some(reason);
+            let out = cur.clone();
+            self.push_terminal_order_locked(&mut core, &out.client_order_id);
+            out
+        };
+        self.after_order_change(&transitioned);
+        Some(transitioned)
+    }
+
     #[cfg(test)]
     pub(crate) fn test_overwrite_order(&self, info: OrderInfo) {
         crate::core::util::write_recover(&self.core)
@@ -1631,10 +1688,12 @@ impl OrderStore {
                 if stored.status.is_terminal() {
                     continue;
                 }
-                if stored.order_id.is_empty() && !o.order_id.is_empty() {
+                let discovered_oid = stored.order_id.is_empty() && !o.order_id.is_empty();
+                if discovered_oid {
                     stored.order_id = o.order_id.clone();
                 }
-                if stored.status == OrderStatus::Open
+                if !discovered_oid
+                    && stored.status == OrderStatus::Open
                     && stored.order_id == o.order_id
                     && stored.price == o.price
                     && (stored.quantity - o.quantity).abs() < 1e-12

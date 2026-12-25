@@ -357,6 +357,9 @@ pub struct ObservedLegs {
     /// Executable net close PnL (USD) excluding funding:
     /// sum of per-leg `(close_vwap - entry_px) * signed_qty` minus taker exit fees and `entry_fee_usd`.
     pub executable_close_pnl_usd: Option<f64>,
+    /// Executable gross close price PnL (USD) before fees (`pnl_a + pnl_b` from live L2 VWAP),
+    /// used by `omega_elastic_tp` so L2 exit slippage is never double-counted with `depth_cost_bps`.
+    pub executable_close_gross_pnl_usd: Option<f64>,
 }
 
 impl ObservedLegs {
@@ -809,10 +812,14 @@ pub fn step(
                         && notional > 0.0
                     {
                         let exec_gross_usd = legs
-                            .executable_close_pnl_usd
+                            .executable_close_gross_pnl_usd
                             .filter(|v| v.is_finite())
-                            .map(|exec_pnl| exec_pnl + legs.est_round_trip_cost_usd)
-                            .unwrap_or(legs.unrealized_pnl_usd);
+                            .unwrap_or_else(|| {
+                                legs.executable_close_pnl_usd
+                                    .filter(|v| v.is_finite())
+                                    .map(|exec_pnl| exec_pnl + legs.est_round_trip_cost_usd)
+                                    .unwrap_or(legs.unrealized_pnl_usd)
+                            });
                         let gross_gain_bps =
                             ((exec_gross_usd + exit_funding_usd) / notional) * 10_000.0;
                         if gross_gain_bps >= target_bps && real_net_pnl >= 0.0 {
@@ -1029,6 +1036,7 @@ mod tests {
             has_executable_close_pnl: true,
             close_pnl_source: ClosePnlSource::ExecutableL2,
             executable_close_pnl_usd: None,
+            executable_close_gross_pnl_usd: None,
         }
     }
 
@@ -1102,6 +1110,7 @@ mod tests {
                     has_executable_close_pnl: true,
                     close_pnl_source: ClosePnlSource::ExecutableL2,
                     executable_close_pnl_usd: None,
+                    executable_close_gross_pnl_usd: None,
                 },
                 step_a: 0.001,
                 step_b: 0.001,
@@ -1170,6 +1179,7 @@ mod tests {
                     has_executable_close_pnl: true,
                     close_pnl_source: ClosePnlSource::ExecutableL2,
                     executable_close_pnl_usd: None,
+                    executable_close_gross_pnl_usd: None,
                 },
                 step_a: 0.001,
                 step_b: 0.001,
@@ -1762,6 +1772,7 @@ mod tests {
                     has_executable_close_pnl: true,
                     close_pnl_source: ClosePnlSource::ExecutableL2,
                     executable_close_pnl_usd: None,
+                    executable_close_gross_pnl_usd: None,
                 },
                 step_a: 0.001,
                 step_b: 0.001,
@@ -1804,6 +1815,7 @@ mod tests {
                     has_executable_close_pnl: true,
                     close_pnl_source: ClosePnlSource::ExecutableL2,
                     executable_close_pnl_usd: None,
+                    executable_close_gross_pnl_usd: None,
                 },
                 step_a: 0.001,
                 step_b: 0.001,
@@ -2015,6 +2027,7 @@ mod tests {
             has_executable_close_pnl: true,
             close_pnl_source: ClosePnlSource::ExecutableL2,
             executable_close_pnl_usd: None,
+            executable_close_gross_pnl_usd: None,
         };
 
         // held_sec == 119 (< TAKE_PROFIT_MIN_HOLD_SEC = 120) -> does NOT trigger.
@@ -2293,6 +2306,7 @@ mod tests {
                     has_executable_close_pnl: true,
                     close_pnl_source: ClosePnlSource::ExecutableL2,
                     executable_close_pnl_usd: None,
+                    executable_close_gross_pnl_usd: None,
                 },
                 step_a: 0.001,
                 step_b: 0.001,
@@ -2327,6 +2341,7 @@ mod tests {
                     has_executable_close_pnl: true,
                     close_pnl_source: ClosePnlSource::ExecutableL2,
                     executable_close_pnl_usd: None,
+                    executable_close_gross_pnl_usd: None,
                 },
                 step_a: 0.001,
                 step_b: 0.001,
@@ -2715,6 +2730,7 @@ mod tests {
             has_executable_close_pnl: true,
             close_pnl_source: ClosePnlSource::ExecutableL2,
             executable_close_pnl_usd: None,
+            executable_close_gross_pnl_usd: None,
                             },
                             step_a: 0.001,
                 step_b: 0.001,
@@ -2745,6 +2761,7 @@ mod tests {
             has_executable_close_pnl: true,
             close_pnl_source: ClosePnlSource::ExecutableL2,
             executable_close_pnl_usd: None,
+            executable_close_gross_pnl_usd: None,
                             },
                             step_a: 0.001,
                 step_b: 0.001,
@@ -3212,6 +3229,7 @@ mod tests {
                     has_executable_close_pnl: true,
                     close_pnl_source: ClosePnlSource::ExecutableL2,
                     executable_close_pnl_usd: None,
+                    executable_close_gross_pnl_usd: None,
                     pay_next_funding_ms: None,
                     next_settlement_carry_bps: None,
                 },
@@ -3510,5 +3528,56 @@ mod tests {
         assert_eq!(stayed.close_reason.as_deref(), Some("omega_elastic_tp"));
         assert_eq!(stayed.wait_started_ms, Some(999_000));
         assert!(stayed_cmds.is_empty());
+    }
+    #[test]
+    fn omega_elastic_tp_uses_executable_gross_without_double_counting_depth_cost() {
+        let mut st = populated_state(RotationPhase::Holding);
+        st.opened_at_ms = Some(10_000);
+
+        // Notional = 10_000 USD. Target = 12 bps (12 USD gross).
+        // Real executable L2 gross PnL is only +8.0 USD (8 bps < 12 bps target),
+        // net after 2 USD fees is +6.0 USD, while est_round_trip_cost_usd is 10.0 USD (fees + large depth_cost_bps).
+        // Old bug: exec_pnl (6.0) + est_round_trip_cost_usd (10.0) = 16.0 USD (16 bps >= 12 bps) -> false early TP!
+        // Fixed: uses executable_close_gross_pnl_usd (8.0 USD = 8 bps < 12 bps) -> holds position.
+        let legs = ObservedLegs {
+            qty_a: 0.1,
+            qty_b: -0.1,
+            unrealized_pnl_usd: 8.0,
+            mark_px: 100_000.0,
+            est_round_trip_cost_usd: 10.0,
+            accrued_funding_usd: 0.0,
+            settled_funding_usd: Some(0.0),
+            elastic_tp_bps: Some(12.0),
+            has_executable_close_pnl: true,
+            close_pnl_source: ClosePnlSource::ExecutableL2,
+            executable_close_pnl_usd: Some(6.0),
+            executable_close_gross_pnl_usd: Some(8.0),
+            ..ObservedLegs::default()
+        };
+        let params = RotationParams::default();
+        let (next, cmds) = step(
+            &st,
+            RotationEvent::HoldingTick {
+                now_ms: 10_000 + TAKE_PROFIT_MIN_HOLD_SEC * 1_000,
+                legs,
+                step_a: 0.001,
+                step_b: 0.001,
+                corridor: None,
+                current_gross_apr_pct: Some(30.0),
+                current_net_apr_pct: Some(25.0),
+                next_funding_time_ms: None,
+                switch_migration_justified: false,
+            },
+            &params,
+        );
+        assert_eq!(
+            next.phase,
+            RotationPhase::Holding,
+            "must NOT false-trigger omega_elastic_tp by double-counting depth_cost_bps"
+        );
+        assert!(
+            !cmds.iter().any(|c| matches!(c, RotationCommand::StartClose { .. })),
+            "must NOT emit StartClose when real executable L2 gross PnL is below elastic_tp_bps"
+        );
     }
 }

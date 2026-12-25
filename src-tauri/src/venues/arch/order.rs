@@ -385,8 +385,17 @@ impl ArchAdapter {
             .ok_or_else(|| VenueError::rejected(format!("Arch 未找到交易对：{key}")))
     }
 
-    async fn post_signed_json(&self, path: &str, body: &Value) -> VenueResult<Value> {
-        self.check_cool()?;
+    async fn post_signed_json(
+        &self,
+        path: &str,
+        body: &Value,
+        risk_reducing: bool,
+    ) -> VenueResult<Value> {
+        if risk_reducing {
+            self.check_cool_risk_reducing()?;
+        } else {
+            self.check_cool()?;
+        }
         let url = format!("{ARCH_REST_URL}{path}");
         let payload_str = body.to_string();
         let req = self
@@ -454,7 +463,11 @@ impl ExchangeAdapter for ArchAdapter {
     }
 
     async fn place_order(&self, req: OrderRequest) -> VenueResult<Order> {
-        self.check_cool()?;
+        if req.reduce_only {
+            self.check_cool_risk_reducing()?;
+        } else {
+            self.check_cool()?;
+        }
         let info = self
             .ensure_info()
             .await
@@ -557,7 +570,9 @@ impl ExchangeAdapter for ArchAdapter {
             &payload,
         );
 
-        let res = self.post_signed_json("/v2/orders", &body).await;
+        let res = self
+            .post_signed_json("/v2/orders", &body, req.reduce_only)
+            .await;
         if matches!(res, Ok(_) | Err(VenueError::UnknownOutcome(_))) {
             self.cloid_to_nonce
                 .lock()
@@ -584,7 +599,7 @@ impl ExchangeAdapter for ArchAdapter {
         order_id: &str,
         _symbol: &str,
     ) -> VenueResult<()> {
-        self.check_cool()?;
+        self.check_cool_risk_reducing()?;
         let info = self
             .ensure_info()
             .await
@@ -614,7 +629,9 @@ impl ExchangeAdapter for ArchAdapter {
             &sig,
             oid_u64,
         );
-        let _ = self.post_signed_json("/v2/orders/cancel", &body).await?;
+        let _ = self
+            .post_signed_json("/v2/orders/cancel", &body, true)
+            .await?;
         self.wake_sync();
         Ok(())
     }
@@ -683,7 +700,7 @@ impl ExchangeAdapter for ArchAdapter {
             "leverage_x100": leverage_x100,
             "nonce": nonce,
         });
-        let _ = self.post_signed_json("/v2/leverage", &body).await?;
+        let _ = self.post_signed_json("/v2/leverage", &body, false).await?;
         Ok(())
     }
 
@@ -714,7 +731,7 @@ impl ExchangeAdapter for ArchAdapter {
             "delta": delta,
             "nonce": nonce,
         });
-        let _ = self.post_signed_json("/v2/margin", &body).await?;
+        let _ = self.post_signed_json("/v2/margin", &body, false).await?;
         Ok(())
     }
 

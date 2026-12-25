@@ -226,11 +226,8 @@ impl PopdexAdapter {
         &self,
         method: &str,
         params: Value,
-        check_cool: bool,
+        is_write: bool,
     ) -> VenueResult<Value> {
-        if check_cool {
-            self.check_cool()?;
-        }
         let body = serde_json::json!({
             "jsonrpc": "2.0",
             "id": 1,
@@ -249,7 +246,11 @@ impl PopdexAdapter {
             .text()
             .await
             .map_err(|e| VenueError::UnknownOutcome(format!("读取 PopDEX RPC 响应失败：{e}")))?;
-        self.cool_down.note_http_status(status, true);
+        if is_write {
+            self.cool_down.note_http_status(status, true);
+        } else {
+            self.cool_down.note_read_http_status(status);
+        }
         if matches!(status.as_u16(), 418 | 429) {
             return Err(VenueError::RateLimited {
                 code: Some(status.as_u16() as i64),
@@ -277,7 +278,17 @@ impl PopdexAdapter {
         Ok(v["result"].clone())
     }
 
-    async fn sign_and_broadcast(&self, to: [u8; 20], calldata: &[u8]) -> VenueResult<String> {
+    async fn sign_and_broadcast(
+        &self,
+        to: [u8; 20],
+        calldata: &[u8],
+        risk_reducing: bool,
+    ) -> VenueResult<String> {
+        if risk_reducing {
+            self.check_cool_risk_reducing()?;
+        } else {
+            self.check_cool()?;
+        }
         let _guard = self.write_lock.lock().await;
         let nonce = self.next_tx_nonce();
         let (raw_tx, _local_hash) = self
@@ -447,7 +458,11 @@ impl ExchangeAdapter for PopdexAdapter {
     }
 
     async fn place_order(&self, req: OrderRequest) -> VenueResult<Order> {
-        self.check_cool()?;
+        if req.reduce_only {
+            self.check_cool_risk_reducing()?;
+        } else {
+            self.check_cool()?;
+        }
         self.ensure_account_settings().await?;
         let spec = self
             .resolve_market(&req.symbol)
@@ -589,7 +604,10 @@ impl ExchangeAdapter for PopdexAdapter {
             )
         };
 
-        let tx_hash = self.sign_and_broadcast(ORDER_PRECOMPILE, &calldata).await?;
+        let tx_hash = self
+            .sign_and_broadcast(ORDER_PRECOMPILE, &calldata, req.reduce_only)
+            .await?;
+        self.invalidate_plan_orders_cache();
         let mined = match self.wait_receipt(&tx_hash).await {
             Ok(v) => v,
             Err(err @ VenueError::Rejected { .. }) => {
@@ -656,7 +674,7 @@ impl ExchangeAdapter for PopdexAdapter {
         order_id: &str,
         _symbol: &str,
     ) -> VenueResult<()> {
-        self.check_cool()?;
+        self.check_cool_risk_reducing()?;
         let (oid_u128, cloid_bytes, is_trigger, found_in_store) =
             resolve_cancel_target_with_known(&self.orders, &self.account_id, order_id);
 
@@ -667,7 +685,10 @@ impl ExchangeAdapter for PopdexAdapter {
         };
 
         let first_res = async {
-            let tx_hash = self.sign_and_broadcast(ORDER_PRECOMPILE, &calldata).await?;
+            let tx_hash = self
+                .sign_and_broadcast(ORDER_PRECOMPILE, &calldata, true)
+                .await?;
+            self.invalidate_plan_orders_cache();
             let confirmed = self.wait_receipt(&tx_hash).await?;
             if !confirmed {
                 return Err(VenueError::UnknownOutcome(format!(
@@ -684,8 +705,9 @@ impl ExchangeAdapter for PopdexAdapter {
                 let trigger_calldata =
                     encode_cancel_trigger_order_calldata(self.wallet_bytes, oid_u128, cloid_bytes);
                 let tx_hash = self
-                    .sign_and_broadcast(ORDER_PRECOMPILE, &trigger_calldata)
+                    .sign_and_broadcast(ORDER_PRECOMPILE, &trigger_calldata, true)
                     .await?;
+                self.invalidate_plan_orders_cache();
                 let confirmed = self.wait_receipt(&tx_hash).await?;
                 if !confirmed {
                     return Err(VenueError::UnknownOutcome(format!(
@@ -728,7 +750,7 @@ impl ExchangeAdapter for PopdexAdapter {
             .map_err(VenueError::rejected)?;
         let calldata = encode_update_leverage_calldata(self.wallet_bytes, lev_u8, spec.symbol_id);
         let tx_hash = self
-            .sign_and_broadcast(USER_CONFIG_PRECOMPILE, &calldata)
+            .sign_and_broadcast(USER_CONFIG_PRECOMPILE, &calldata, false)
             .await?;
         let confirmed = self.wait_receipt(&tx_hash).await?;
         if !confirmed {

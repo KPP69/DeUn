@@ -189,7 +189,7 @@ impl LighterAdapter {
             .map_err(|e| format!("Lighter 盘口请求失败：{e}"))?;
         if !resp.status().is_success() {
             let status = resp.status();
-            self.cool_down.note_http_status(status, true);
+            self.cool_down.note_read_http_status(status);
             return Err(format!("lighter orderBooks returned HTTP {status}"));
         }
         let text = resp
@@ -233,7 +233,7 @@ impl LighterAdapter {
             .map_err(|e| format!("Lighter 账户请求失败：{e}"))?;
         if !resp.status().is_success() {
             let status = resp.status();
-            self.cool_down.note_http_status(status, true);
+            self.cool_down.note_read_http_status(status);
             return Err(format!("lighter account returned HTTP {status}"));
         }
         let v: Value = resp
@@ -429,12 +429,21 @@ impl LighterAdapter {
             || lower.contains("too many requests")
             || lower.contains("rate limit");
         if is_rate_limited {
-            self.note_cool(code.unwrap_or(429));
+            if is_write {
+                self.note_cool(code.unwrap_or(429));
+            } else {
+                let status = if code == Some(418) {
+                    reqwest::StatusCode::IM_A_TEAPOT
+                } else {
+                    reqwest::StatusCode::TOO_MANY_REQUESTS
+                };
+                self.cool_down.note_read_http_status(status);
+            }
             return VenueError::RateLimited { code, msg };
         }
         if let Some(c @ 500..=599) = code {
-            self.note_cool(c);
             if is_write {
+                self.note_cool(c);
                 return VenueError::UnknownOutcome(format!(
                     "Lighter 接口返回服务端错误（code {c}：{msg}），订单状态未知"
                 ));
@@ -506,9 +515,7 @@ impl LighterAdapter {
             .await
             .map_err(|e| crate::net::http_error(&e))
             .map_err(VenueError::transport)?;
-        if matches!(status.as_u16(), 418 | 429) || status.is_server_error() {
-            self.note_cool(status.as_u16() as i64);
-        }
+        self.cool_down.note_read_http_status(status);
         if !status.is_success() {
             return Err(super::order::map_order_error(status, &text));
         }
@@ -1475,5 +1482,27 @@ mod tests {
         assert!(adapter.should_fetch_markets());
         adapter.note_cool(429);
         assert!(!adapter.should_fetch_markets());
+    }
+
+    #[test]
+    fn read_envelope_429_and_5xx_do_not_block_risk_reducing_writes() {
+        let adapter = test_adapter();
+        let err_5xx = adapter.classify_envelope_err(Some(503), "upstream down".into(), false);
+        assert!(matches!(err_5xx, VenueError::Transport(_)));
+        assert!(adapter.check_cool().is_ok());
+        assert!(adapter.check_cool_risk_reducing().is_ok());
+
+        let err_429 = adapter.classify_envelope_err(Some(429), "too many requests".into(), false);
+        assert!(matches!(err_429, VenueError::RateLimited { code: Some(429), .. }));
+        assert!(adapter.check_cool_risk_reducing().is_ok());
+
+        let err_write_429 =
+            adapter.classify_envelope_err(Some(429), "too many requests".into(), true);
+        assert!(matches!(
+            err_write_429,
+            VenueError::RateLimited { code: Some(429), .. }
+        ));
+        assert!(adapter.check_cool().is_err());
+        assert!(adapter.check_cool_risk_reducing().is_ok());
     }
 }

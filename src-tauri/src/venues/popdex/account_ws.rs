@@ -111,7 +111,12 @@ impl PopdexAdapter {
                 self.note_ws_heartbeat();
                 if let Some(arr) = v["data"].as_array() {
                     for item in arr {
-                        if let Some(o) = parse_order_item(item, &self.account_id, "popdex") {
+                        let parsed = if super::rest::is_popdex_plan_order_payload(item) {
+                            super::rest::parse_plan_order_item(item, &self.account_id, "popdex")
+                        } else {
+                            parse_order_item(item, &self.account_id, "popdex")
+                        };
+                        if let Some(o) = parsed {
                             self.orders.apply_query(&order_to_info(&o));
                         }
                     }
@@ -149,7 +154,84 @@ impl PopdexAdapter {
                 self.wake_sync();
             }
             "position" => {
-                self.note_ws_heartbeat();
+                let items: Vec<&Value> = if let Some(arr) = v["data"].as_array() {
+                    arr.iter().collect()
+                } else if v["data"].is_object() {
+                    vec![&v["data"]]
+                } else {
+                    Vec::new()
+                };
+                let parsed: Vec<super::rest::ParsedPopdexPosition> = items
+                    .into_iter()
+                    .filter_map(super::rest::parse_position_item)
+                    .collect();
+                if !parsed.is_empty() {
+                    let rest_ok = self.rest_ok.load(std::sync::atomic::Ordering::SeqCst);
+                    let latency_ms = crate::venues::common::latency_ms_from(&self.last_rest_rtt);
+                    self.patch_ws_balance_live(rest_ok, |map, meta| {
+                        let (eq, avail, pnl_sum, positions) = {
+                            let mut snap = crate::core::util::lock_recover(&self.snapshot);
+                            for upd in &parsed {
+                                match upd {
+                                    super::rest::ParsedPopdexPosition::Active(pos) => {
+                                        if let Some(existing) = snap.positions.iter_mut().find(|p| {
+                                            p.symbol == pos.symbol && p.side == pos.side
+                                        }) {
+                                            *existing = pos.clone();
+                                        } else {
+                                            snap.positions.push(pos.clone());
+                                        }
+                                    }
+                                    super::rest::ParsedPopdexPosition::Closed { symbol, side } => {
+                                        snap.positions.retain(|p| {
+                                            if p.symbol != *symbol {
+                                                return true;
+                                            }
+                                            match side.as_deref() {
+                                                Some(s) => p.side != s,
+                                                None => false,
+                                            }
+                                        });
+                                    }
+                                }
+                            }
+                            snap.pnl_usd = snap.positions.iter().map(|p| p.unrealized_pnl).sum();
+                            (
+                                snap.equity_usd,
+                                snap.available_usd,
+                                snap.pnl_usd,
+                                snap.positions.clone(),
+                            )
+                        };
+                        if let Some(entry) = map.get_mut(&self.account_id) {
+                            entry.positions = positions;
+                            entry.pnl_usd = Some(pnl_sum);
+                            meta.apply_to(entry, latency_ms);
+                            Some(entry.clone())
+                        } else {
+                            let live = crate::core::types::AccountLive {
+                                account_id: self.account_id.clone(),
+                                adapter_id: self.id.clone(),
+                                wallet_key: None,
+                                status: meta.status,
+                                latency_ms,
+                                equity_usd: eq,
+                                available_usd: avail,
+                                pnl_usd: Some(pnl_sum),
+                                currency: "USDT".to_string(),
+                                positions,
+                                source: meta.source,
+                                degraded: meta.degraded,
+                                error: meta.error,
+                                ts: meta.ts,
+                            };
+                            map.insert(self.account_id.clone(), live.clone());
+                            Some(live)
+                        }
+                    });
+                } else {
+                    self.note_ws_heartbeat();
+                }
                 self.wake_sync();
             }
             _ => {}
@@ -380,5 +462,79 @@ mod tests {
         assert!(!entry.degraded, "subscribe ack must clear live.degraded");
         assert_eq!(entry.source, "ws", "subscribe ack must restore source=ws");
         assert!(entry.error.is_none());
+    }
+
+    #[test]
+    fn ws_position_and_plan_order_frames_update_live_and_preserve_trigger_metadata() {
+        let adapter = test_adapter();
+        adapter.running.store(true, std::sync::atomic::Ordering::SeqCst);
+        adapter.rest_ok.store(true, std::sync::atomic::Ordering::SeqCst);
+
+        // 1. WS "position" frame must update snapshot + live directly (no REST needed).
+        let pos_frame = serde_json::json!({
+            "arg": { "walletId": adapter.wallet_hex, "topic": "position" },
+            "data": [{
+                "category": "Futures",
+                "symbol": "BTCUSDT",
+                "holdQty": "0.25",
+                "positionSide": "Long",
+                "avgOpenPrice": "90000",
+                "markPrice": "91000",
+                "unPnl": "250.5",
+                "liquidationPrice": "75000",
+                "initialMargin": "2250",
+                "symbolLeverage": "10",
+                "marginMode": "Cross"
+            }]
+        })
+        .to_string();
+        adapter.on_ws_text(&pos_frame).expect("position frame ok");
+        {
+            let live = adapter.live.read().unwrap();
+            let entry = live.get(&adapter.account_id).expect("live entry created");
+            assert_eq!(entry.positions.len(), 1);
+            assert_eq!(entry.positions[0].symbol, "BTCUSDT");
+            assert!((entry.positions[0].qty - 0.25).abs() < 1e-9);
+            assert!((entry.pnl_usd.unwrap() - 250.5).abs() < 1e-9);
+        }
+
+        // 2. WS "position" with holdQty=0 must remove the closed position immediately.
+        let close_frame = serde_json::json!({
+            "arg": { "walletId": adapter.wallet_hex, "topic": "position" },
+            "data": [{
+                "category": "Futures",
+                "symbol": "BTCUSDT",
+                "holdQty": "0",
+                "positionSide": "Long"
+            }]
+        })
+        .to_string();
+        adapter.on_ws_text(&close_frame).expect("close position frame ok");
+        {
+            let live = adapter.live.read().unwrap();
+            let entry = live.get(&adapter.account_id).expect("live entry exists");
+            assert!(entry.positions.is_empty(), "holdQty=0 must remove closed position");
+        }
+
+        // 3. WS "order" frame for a plan/trigger order must preserve trigger_px & order_type="trigger".
+        let plan_frame = serde_json::json!({
+            "arg": { "walletId": adapter.wallet_hex, "topic": "order" },
+            "data": [{
+                "orderId": "888123",
+                "clientOid": "cloid-sl-1",
+                "symbol": "BTCUSDT",
+                "side": "Sell",
+                "qty": "0.25",
+                "status": "WaitToTrigger",
+                "isReduceOnly": true,
+                "plan": { "triggerPrice": "88000", "executePrice": "0" }
+            }]
+        })
+        .to_string();
+        adapter.on_ws_text(&plan_frame).expect("plan order frame ok");
+        let stored = adapter.orders.get("cloid-sl-1").expect("trigger order stored");
+        assert_eq!(stored.order_type, "trigger");
+        assert_eq!(stored.trigger_px, Some(88000.0));
+        assert!(stored.reduce_only);
     }
 }

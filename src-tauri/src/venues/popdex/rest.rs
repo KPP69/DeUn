@@ -112,6 +112,74 @@ fn sum_fee_detail_usd(v: &Value) -> Option<(f64, Option<String>)> {
     }
 }
 
+/// Parsed PopDEX futures position update (shared by REST `/positions` and WS `position`).
+#[derive(Debug, Clone)]
+pub(crate) enum ParsedPopdexPosition {
+    Active(LivePosition),
+    Closed { symbol: String, side: Option<String> },
+}
+
+/// Parse one PopDEX futures position JSON item.
+pub(crate) fn parse_position_item(p: &Value) -> Option<ParsedPopdexPosition> {
+    let cat = p["category"].as_str().unwrap_or("Futures");
+    if !cat.eq_ignore_ascii_case("Futures") {
+        return None;
+    }
+    let symbol = p["symbol"].as_str().unwrap_or("").trim().to_string();
+    if symbol.is_empty() {
+        return None;
+    }
+    let qty = parse_finite_f64(&p["holdQty"]).unwrap_or(0.0).abs();
+    let side_opt = parse_position_side(&p["positionSide"]);
+    if qty <= 0.0 {
+        return Some(ParsedPopdexPosition::Closed {
+            symbol,
+            side: side_opt,
+        });
+    }
+    let side = side_opt?;
+    let entry_price = parse_finite_f64(&p["avgOpenPrice"]).unwrap_or(0.0);
+    let mark_price = parse_finite_f64(&p["markPrice"]).unwrap_or(entry_price);
+    let unrealized_pnl = parse_finite_f64(&p["unPnl"]).unwrap_or(0.0);
+    let liquidation_price = parse_finite_f64(&p["liquidationPrice"]).filter(|p| *p > 0.0);
+    let margin_used = parse_finite_f64(&p["initialMargin"]).filter(|m| *m >= 0.0);
+    let leverage = parse_finite_f64(&p["symbolLeverage"]).filter(|l| *l > 0.0);
+    let is_isolated = p["marginMode"]
+        .as_str()
+        .map(|m| m.eq_ignore_ascii_case("Isolated"));
+    let cum_funding_usd = parse_finite_f64(&p["fundingFee"]);
+
+    Some(ParsedPopdexPosition::Active(LivePosition {
+        symbol,
+        side,
+        qty,
+        entry_price,
+        mark_price,
+        unrealized_pnl,
+        liquidation_price,
+        margin_used,
+        is_isolated,
+        leverage,
+        cum_funding_usd,
+    }))
+}
+
+/// Detect whether a PopDEX order JSON payload represents a plan / trigger / TP-SL order.
+pub(crate) fn is_popdex_plan_order_payload(item: &Value) -> bool {
+    item["plan"].is_object()
+        || item["tpsl"].is_object()
+        || item["orderType"].as_str().is_some_and(|s| {
+            s.eq_ignore_ascii_case("plan") || s.eq_ignore_ascii_case("trigger")
+        })
+        || item["type"].as_str().is_some_and(|s| {
+            s.eq_ignore_ascii_case("plan") || s.eq_ignore_ascii_case("trigger")
+        })
+        || item["status"]
+            .as_str()
+            .is_some_and(|s| s.eq_ignore_ascii_case("waittotrigger"))
+        || parse_finite_f64(&item["triggerPrice"]).is_some_and(|p| p > 0.0)
+}
+
 /// Parse `/api/v1/account/{wallet}/overview` + `/api/v1/account/{wallet}/positions`.
 pub(crate) fn parse_account_snapshot(
     overview_v: &Value,
@@ -131,46 +199,10 @@ pub(crate) fn parse_account_snapshot(
     let mut pnl_sum = 0.0;
     if let Some(arr) = pos_data.as_array() {
         for p in arr {
-            let cat = p["category"].as_str().unwrap_or("Futures");
-            if !cat.eq_ignore_ascii_case("Futures") {
-                continue;
+            if let Some(ParsedPopdexPosition::Active(pos)) = parse_position_item(p) {
+                pnl_sum += pos.unrealized_pnl;
+                positions.push(pos);
             }
-            let symbol = p["symbol"].as_str().unwrap_or("").trim().to_string();
-            if symbol.is_empty() {
-                continue;
-            }
-            let qty = parse_finite_f64(&p["holdQty"]).unwrap_or(0.0).abs();
-            if qty <= 0.0 {
-                continue;
-            }
-            let Some(side) = parse_position_side(&p["positionSide"]) else {
-                continue;
-            };
-            let entry_price = parse_finite_f64(&p["avgOpenPrice"]).unwrap_or(0.0);
-            let mark_price = parse_finite_f64(&p["markPrice"]).unwrap_or(entry_price);
-            let unrealized_pnl = parse_finite_f64(&p["unPnl"]).unwrap_or(0.0);
-            pnl_sum += unrealized_pnl;
-            let liquidation_price = parse_finite_f64(&p["liquidationPrice"]).filter(|p| *p > 0.0);
-            let margin_used = parse_finite_f64(&p["initialMargin"]).filter(|m| *m >= 0.0);
-            let leverage = parse_finite_f64(&p["symbolLeverage"]).filter(|l| *l > 0.0);
-            let is_isolated = p["marginMode"]
-                .as_str()
-                .map(|m| m.eq_ignore_ascii_case("Isolated"));
-            let cum_funding_usd = parse_finite_f64(&p["fundingFee"]);
-
-            positions.push(LivePosition {
-                symbol,
-                side,
-                qty,
-                entry_price,
-                mark_price,
-                unrealized_pnl,
-                liquidation_price,
-                margin_used,
-                is_isolated,
-                leverage,
-                cum_funding_usd,
-            });
         }
     }
 
@@ -268,6 +300,7 @@ pub(crate) fn parse_plan_order_item(
     let tpsl_obj = &item["tpsl"];
     let trigger_px = parse_finite_f64(&plan["triggerPrice"])
         .filter(|p| *p > 0.0)
+        .or_else(|| parse_finite_f64(&item["triggerPrice"]).filter(|p| *p > 0.0))
         .or_else(|| parse_finite_f64(&tpsl_obj["takeProfitPrice"]).filter(|p| *p > 0.0))
         .or_else(|| parse_finite_f64(&tpsl_obj["stopLossPrice"]).filter(|p| *p > 0.0));
     let price = parse_finite_f64(&plan["executePrice"])
@@ -554,7 +587,7 @@ impl PopdexAdapter {
         let (status, text) = crate::net::send_read_text(|| self.http().get(url))
             .await
             .map_err(|e| VenueError::transport(format!("PopDEX REST 请求失败：{e}")))?;
-        self.cool_down.note_http_status(status, true);
+        self.cool_down.note_read_http_status(status);
         if matches!(status.as_u16(), 418 | 429) {
             return Err(VenueError::rate_limited(
                 Some(status.as_u16() as i64),
@@ -662,6 +695,39 @@ impl PopdexAdapter {
         .await;
     }
 
+    pub(crate) fn invalidate_plan_orders_cache(&self) {
+        *crate::core::util::lock_recover(&self.plan_orders_cache) = None;
+    }
+
+    pub(crate) async fn fetch_plan_orders_cached(&self) -> VenueResult<Vec<Order>> {
+        const PLAN_ORDERS_CACHE_TTL: Duration = Duration::from_secs(2);
+        {
+            let guard = crate::core::util::lock_recover(&self.plan_orders_cache);
+            if let Some((ts, list)) = guard.as_ref() {
+                if ts.elapsed() < PLAN_ORDERS_CACHE_TTL {
+                    return Ok(list.clone());
+                }
+            }
+        }
+        let plan_url = format!(
+            "{POPDEX_REST_URL}/api/v1/account/{}/plan-orders?category=Futures",
+            self.wallet_hex
+        );
+        let v = self.get_rest_json_venue(&plan_url).await?;
+        let data = unwrap_rest_data(&v, "plan-orders").map_err(VenueError::transport)?;
+        let mut out = Vec::new();
+        if let Some(arr) = data.as_array() {
+            for item in arr {
+                if let Some(o) = parse_plan_order_item(item, &self.account_id, "popdex") {
+                    out.push(o);
+                }
+            }
+        }
+        *crate::core::util::lock_recover(&self.plan_orders_cache) =
+            Some((Instant::now(), out.clone()));
+        Ok(out)
+    }
+
     pub(crate) async fn get_open_orders_rest(&self) -> VenueResult<Vec<Order>> {
         self.check_cool()?;
         let reg_url = format!(
@@ -674,6 +740,19 @@ impl PopdexAdapter {
         );
         let (reg_res, plan_res) =
             tokio::join!(self.get_rest_json(&reg_url), self.get_rest_json(&plan_url));
+
+        if let Ok(ref plan_v) = plan_res {
+            if let Ok(data) = unwrap_rest_data(plan_v, "plan-orders") {
+                if let Some(arr) = data.as_array() {
+                    let cached: Vec<Order> = arr
+                        .iter()
+                        .filter_map(|item| parse_plan_order_item(item, &self.account_id, "popdex"))
+                        .collect();
+                    *crate::core::util::lock_recover(&self.plan_orders_cache) =
+                        Some((Instant::now(), cached));
+                }
+            }
+        }
 
         parse_open_orders_responses(
             reg_res.as_ref().map_err(|s| s.as_str()),
@@ -745,32 +824,17 @@ impl PopdexAdapter {
             }
         }
 
-        let plan_url = format!(
-            "{POPDEX_REST_URL}/api/v1/account/{}/plan-orders?category=Futures",
-            self.wallet_hex
-        );
-        match self.get_rest_json_venue(&plan_url).await {
-            Ok(v) => match unwrap_rest_data(&v, "plan-orders") {
-                Ok(data) => {
-                    if let Some(arr) = data.as_array() {
-                        for item in arr {
-                            let cid = item["clientOid"].as_str().unwrap_or("");
-                            if cid == clean || cid == cloid {
-                                if let Some(o) =
-                                    parse_plan_order_item(item, &self.account_id, "popdex")
-                                {
-                                    return Ok(order_to_info(&o));
-                                }
-                            }
-                        }
+        match self.fetch_plan_orders_cached().await {
+            Ok(plans) => {
+                for o in plans {
+                    if o.client_order_id == clean
+                        || o.client_order_id == cloid
+                        || (!o.order_id.is_empty() && o.order_id == clean)
+                    {
+                        return Ok(order_to_info(&o));
                     }
                 }
-                Err(msg) => {
-                    if first_err.is_none() {
-                        first_err = Some(VenueError::transport(msg));
-                    }
-                }
-            },
+            }
             Err(e @ VenueError::RateLimited { .. }) => return Err(e),
             Err(e) => {
                 if first_err.is_none() {

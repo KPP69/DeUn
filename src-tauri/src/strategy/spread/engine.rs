@@ -665,6 +665,33 @@ pub(crate) async fn execute(
             );
             return;
         }
+        if let Err(e) = execution::preflight_validate_open_pair(
+            &deps.exec,
+            &execution::OpenLegPreflight {
+                account_id: &inst.leg_a.account_id,
+                symbol: &inst.leg_a.symbol,
+                quantity: ia.quantity,
+                price: ia.price,
+                reduce_only: false,
+            },
+            &execution::OpenLegPreflight {
+                account_id: &inst.leg_b.account_id,
+                symbol: &inst.leg_b.symbol,
+                quantity: ib.quantity,
+                price: ib.price,
+                reduce_only: false,
+            },
+        ) {
+            log(
+                deps,
+                "warn",
+                format!(
+                    "策略 {} 开仓前双腿本地校验未通过，已中止本轮发单：{e}",
+                    inst.display_tag()
+                ),
+            );
+            return;
+        }
     }
     {
         let mut guard = deps.spread_guard.lock().unwrap_or_else(|e| e.into_inner());

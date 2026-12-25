@@ -82,12 +82,20 @@ function pruneWsCaches(
 export async function fetchOpenOrdersSafe(
   ids: readonly string[],
   fetcher: (id: string) => Promise<OrderInfo[]> = (id) => api.listOpenOrders(id),
-): Promise<{ open: OrderInfo[]; failedAccountIds: Set<string> }> {
+): Promise<{ open: OrderInfo[]; failedAccountIds: Set<string>; failedErrors: Map<string, string> }> {
   const failedAccountIds = new Set<string>();
+  const failedErrors = new Map<string, string>();
   const perAccount = await Promise.all(
-    ids.map((id) => fetcher(id).catch(() => (failedAccountIds.add(id), null))),
+    ids.map((id) =>
+      fetcher(id).catch((err) => {
+        failedAccountIds.add(id);
+        const msg = typeof err === "string" ? err : err instanceof Error ? err.message : "未知错误";
+        failedErrors.set(id, msg);
+        return null;
+      }),
+    ),
   );
-  return { open: perAccount.flatMap((list) => list ?? []), failedAccountIds };
+  return { open: perAccount.flatMap((list) => list ?? []), failedAccountIds, failedErrors };
 }
 
 /**
@@ -440,7 +448,7 @@ export function useTradingData() {
     const startedAt = Date.now();
     pollStartedAtRef.current = startedAt;
     const ids = accountIdsKey ? accountIdsKey.split(",") : [];
-    const [{ open, failedAccountIds }, records, fills, strategyRecords] = await Promise.all([
+    const [{ open, failedAccountIds, failedErrors }, records, fills, strategyRecords] = await Promise.all([
       fetchOpenOrdersSafe(ids),
       api.listOrderRecords({ limit: 200 }),
       api.listOrderFills({ limit: 200 }),
@@ -450,10 +458,12 @@ export function useTradingData() {
         return null as StrategyRecord[] | null;
       }),
     ]);
-    return { open, failedAccountIds, records, fills, strategyRecords, startedAt };
+    return { open, failedAccountIds, failedErrors, records, fills, strategyRecords, startedAt };
   }, [accountIdsKey, tradableKey]);
 
   const [openOrders, setOpenOrders] = useState<OrderInfo[]>([]);
+  const [openOrdersError, setOpenOrdersError] = useState<string | null>(null);
+  const lastOpenOrdersErrRef = useRef<string | null>(null);
   const [records, setRecords] = useState<OrderInfo[]>([]);
   const [fills, setFills] = useState<TradeInfo[]>([]);
   const [strategyRecords, setStrategyRecords] = useState<StrategyRecord[]>([]);
@@ -468,7 +478,28 @@ export function useTradingData() {
 
   useEffect(() => {
     if (!lists.data) return;
-    const { open: restOpen, failedAccountIds, records: restRecords, fills: restFills, strategyRecords: restStratRecs, startedAt } = lists.data;
+    const { open: restOpen, failedAccountIds, failedErrors, records: restRecords, fills: restFills, strategyRecords: restStratRecs, startedAt } = lists.data;
+    if (failedAccountIds.size > 0) {
+      const parts = [...failedAccountIds].map((id) => {
+        const name = accounts.find((a) => a.id === id)?.label ?? id;
+        const reason = failedErrors.get(id) ?? "拉取失败";
+        return `${name}（${reason}）`;
+      });
+      const summary = parts.join("；");
+      setOpenOrdersError(summary);
+      if (lastOpenOrdersErrRef.current !== summary) {
+        lastOpenOrdersErrRef.current = summary;
+        useConsoleStore.getState().addLog({
+          ts: Date.now(),
+          level: "warn",
+          source: "交易",
+          message: `部分账户拉取委托失败（暂保留旧挂单）：${summary}`,
+        });
+      }
+    } else {
+      setOpenOrdersError(null);
+      lastOpenOrdersErrRef.current = null;
+    }
     const pollStartedAt = startedAt || pollStartedAtRef.current;
     const wsTerminalAt = wsTerminalAtRef.current;
     const wsLatestByKey = wsLatestByKeyRef.current;
@@ -725,6 +756,7 @@ export function useTradingData() {
     tradeAccounts,
     listsLoading,
     listsError: lists.error,
+    openOrdersError,
     manualRefreshing,
     refreshManual,
     refresh: refreshAll,

@@ -72,6 +72,8 @@ pub struct PopdexAdapter {
     pub(crate) write_lock: tokio::sync::Mutex<()>,
     /// Short-TTL cache of open + recent history orders for `query_order_by_oid_rest`.
     pub(crate) oid_scan_cache: Mutex<Option<(Instant, Vec<crate::core::types::OrderInfo>)>>,
+    /// Short-TTL cache of active `/plan-orders?category=Futures` to avoid N× full-list scans.
+    pub(crate) plan_orders_cache: Mutex<Option<(Instant, Vec<crate::core::types::Order>)>>,
 }
 
 impl Deref for PopdexAdapter {
@@ -105,6 +107,7 @@ impl PopdexAdapter {
             tx_nonce: AtomicU64::new(initial_nonce),
             write_lock: tokio::sync::Mutex::new(()),
             oid_scan_cache: Mutex::new(None),
+            plan_orders_cache: Mutex::new(None),
         }
     }
 

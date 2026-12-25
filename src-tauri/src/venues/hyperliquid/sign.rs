@@ -88,8 +88,13 @@ impl HyperliquidAdapter {
         action_json: Value,
         action_mp: &Mp<'_>,
         nonce: u64,
+        risk_reducing: bool,
     ) -> Result<Value, VenueError> {
-        self.cool_down.check("Hyperliquid")?;
+        if risk_reducing {
+            self.check_cool_risk_reducing()?;
+        } else {
+            self.check_cool()?;
+        }
         let (secret, _) = self.signing_key()?;
         let sig =
             signing::sign_l1_action(&secret, action_mp, nonce).map_err(VenueError::rejected)?;
@@ -399,5 +404,70 @@ mod tests {
         assert!(!is_rate_limit_msg("Price 418.50 is invalid"));
         assert!(!is_rate_limit_msg("Order id 184290123 rejected"));
         assert_eq!(rate_limit_code("Price 418.50 is invalid"), None);
+    }
+
+    #[tokio::test]
+    async fn post_exchange_exempts_risk_reducing_on_read_429_and_write_5xx() {
+        use crate::bus::EventBus;
+        use crate::market::sync::SyncManager;
+        use crate::store::orders::OrderStore;
+        use crate::venues::hyperliquid::HyperliquidAdapter;
+        use std::sync::Arc;
+
+        let bus = EventBus::new(16);
+        let sync = Arc::new(SyncManager::new());
+        let adapter = HyperliquidAdapter::new(
+            crate::venues::common::VenueBase::new(
+                "hyperliquid",
+                "acc-hl-cd".to_string(),
+                bus,
+                sync.live_map(),
+                Arc::new(OrderStore::new()),
+                sync.reconcile_state(),
+            ),
+            None,
+            "0x1111111111111111111111111111111111111111".to_string(),
+            None,
+            sync,
+        );
+        adapter
+            .cool_down
+            .note_read_http_status(reqwest::StatusCode::TOO_MANY_REQUESTS);
+        let mp = update_leverage_action_mp(0, true, 5);
+        let open_err = adapter
+            .post_exchange(serde_json::json!({}), &mp, 1, false)
+            .await
+            .unwrap_err();
+        assert!(matches!(open_err, VenueError::RateLimited { code: Some(429), .. }));
+
+        let rr_err = adapter
+            .post_exchange(serde_json::json!({}), &mp, 2, true)
+            .await
+            .unwrap_err();
+        assert!(
+            !matches!(rr_err, VenueError::RateLimited { .. }),
+            "risk-reducing write must bypass read-429 cooldown, got {rr_err:?}"
+        );
+
+        adapter
+            .cool_down
+            .note_http_status(reqwest::StatusCode::SERVICE_UNAVAILABLE, true);
+        let rr_err_5xx = adapter
+            .post_exchange(serde_json::json!({}), &mp, 3, true)
+            .await
+            .unwrap_err();
+        assert!(
+            !rr_err_5xx.to_string().contains("冷却"),
+            "risk-reducing write must bypass 5xx cooldown, got {rr_err_5xx:?}"
+        );
+
+        adapter
+            .cool_down
+            .note_http_status(reqwest::StatusCode::IM_A_TEAPOT, true);
+        let rr_err_418 = adapter
+            .post_exchange(serde_json::json!({}), &mp, 4, true)
+            .await
+            .unwrap_err();
+        assert!(matches!(rr_err_418, VenueError::RateLimited { code: Some(418), .. }));
     }
 }

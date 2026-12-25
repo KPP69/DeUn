@@ -436,6 +436,35 @@ pub(crate) fn finalize_place_order_status(
     }
 }
 
+/// Recover the exchange `oid` of a newly placed trigger order when Hyperliquid
+/// responds with `"waitingForTrigger"` (which carries no `oid`).
+pub(crate) fn find_trigger_order_oid_in_open(
+    orders: &[Order],
+    cloid: &str,
+    symbol: &str,
+    side: &str,
+    trigger_px: f64,
+) -> Option<String> {
+    if !cloid.is_empty() {
+        if let Some(found) = orders
+            .iter()
+            .find(|o| !o.order_id.is_empty() && o.client_order_id == cloid)
+        {
+            return Some(found.order_id.clone());
+        }
+    }
+    let tol = (trigger_px.abs() * 1e-6).max(1e-6);
+    orders
+        .iter()
+        .find(|o| {
+            !o.order_id.is_empty()
+                && o.symbol == symbol
+                && o.side.eq_ignore_ascii_case(side)
+                && o.trigger_px.is_some_and(|p| (p - trigger_px).abs() <= tol)
+        })
+        .map(|o| o.order_id.clone())
+}
+
 fn parse_place_status(first: &Value) -> VenueResult<(String, OrderStatus, f64, f64)> {
     if let Some(resting) = first.get("resting") {
         Ok((
@@ -986,7 +1015,9 @@ impl ExchangeAdapter for HyperliquidAdapter {
             order_type,
             &cloid,
         );
-        let v = self.post_exchange(action_json, &action_mp, nonce).await?;
+        let v = self
+            .post_exchange(action_json, &action_mp, nonce, req.reduce_only)
+            .await?;
         if v["status"].as_str() == Some("err") {
             return Err(VenueError::rejected(format!(
                 "交易所拒绝下单：{}",
@@ -1001,7 +1032,22 @@ impl ExchangeAdapter for HyperliquidAdapter {
         let first = statuses.first().ok_or_else(|| {
             VenueError::UnknownOutcome("下单响应中没有订单状态，订单状态未知".to_string())
         })?;
-        let (oid, raw_status, fill_qty, fill_px) = parse_place_status(first)?;
+        let (mut oid, raw_status, fill_qty, fill_px) = parse_place_status(first)?;
+        if oid.is_empty() && raw_status == OrderStatus::Open {
+            if let Some(trig_px) = aligned_trigger_px {
+                if let Ok(open_orders) = self.get_open_orders(&req.account_id).await {
+                    if let Some(recovered) = find_trigger_order_oid_in_open(
+                        &open_orders,
+                        &cloid,
+                        &req.symbol,
+                        &req.side,
+                        trig_px,
+                    ) {
+                        oid = recovered;
+                    }
+                }
+            }
+        }
         let (status, filled_quantity) =
             finalize_place_order_status(raw_status, is_ioc, aligned_qty, fill_qty);
         Ok(Order {
@@ -1055,7 +1101,9 @@ impl ExchangeAdapter for HyperliquidAdapter {
             (cancel_action_mp(asset, oid), cancel_action_json(asset, oid))
         };
         let nonce = NonceAllocator::next(&agent_addr);
-        let v = self.post_exchange(action_json, &action_mp, nonce).await?;
+        let v = self
+            .post_exchange(action_json, &action_mp, nonce, true)
+            .await?;
         if v["status"].as_str() == Some("err") {
             return Err(VenueError::rejected(format!(
                 "交易所拒绝撤单：{}",
@@ -1130,7 +1178,9 @@ impl ExchangeAdapter for HyperliquidAdapter {
         let nonce = NonceAllocator::next(&agent_addr);
         let action_mp = update_leverage_action_mp(asset, is_cross, leverage);
         let action_json = update_leverage_action_json(asset, is_cross, leverage);
-        let v = self.post_exchange(action_json, &action_mp, nonce).await?;
+        let v = self
+            .post_exchange(action_json, &action_mp, nonce, false)
+            .await?;
         match v["status"].as_str() {
             Some("ok") => Ok(()),
             Some("err") => Err(VenueError::rejected(format!(
@@ -1168,7 +1218,9 @@ impl ExchangeAdapter for HyperliquidAdapter {
         let nonce = NonceAllocator::next(&agent_addr);
         let action_mp = update_isolated_margin_action_mp(asset, is_buy, ntli);
         let action_json = update_isolated_margin_action_json(asset, is_buy, ntli);
-        let v = self.post_exchange(action_json, &action_mp, nonce).await?;
+        let v = self
+            .post_exchange(action_json, &action_mp, nonce, false)
+            .await?;
         match v["status"].as_str() {
             Some("ok") => Ok(()),
             Some("err") => Err(VenueError::rejected(format!(
@@ -1946,4 +1998,42 @@ mod prop_tests {
         assert!(super::validate_hl_cloid("0x0123456789abcdefABCDEF012345678z").is_err());
         assert!(super::validate_hl_cloid("0x0123456789abcdefABCDEF01234567890").is_err());
     }
+    #[test]
+    fn find_trigger_order_oid_recovers_by_cloid_or_trigger_px() {
+        use crate::core::types::{Order, OrderStatus};
+        use crate::venues::hyperliquid::order::find_trigger_order_oid_in_open;
+        let mk = |oid: &str, cloid: &str, sym: &str, side: &str, trig: Option<f64>| Order {
+            order_id: oid.to_string(),
+            client_order_id: cloid.to_string(),
+            exchange_id: "hyperliquid".to_string(),
+            account_id: "acc-1".to_string(),
+            symbol: sym.to_string(),
+            side: side.to_string(),
+            order_type: "trigger".to_string(),
+            quantity: 1.0,
+            price: Some(90_000.0),
+            status: OrderStatus::Open,
+            ts: 0,
+            trigger_px: trig,
+            tpsl: Some("sl".to_string()),
+            filled_quantity: 0.0,
+            average_fill_price: None,
+            reduce_only: true,
+            is_position_tpsl: true,
+        };
+        let open = vec![
+            mk("111", "0xcloid1", "BTC", "sell", Some(88_000.0)),
+            mk("222", "", "ETH", "buy", Some(3_500.5)),
+        ];
+        assert_eq!(
+            find_trigger_order_oid_in_open(&open, "0xcloid1", "BTC", "sell", 88_000.0).as_deref(),
+            Some("111")
+        );
+        assert_eq!(
+            find_trigger_order_oid_in_open(&open, "0xmissing", "ETH", "buy", 3_500.5).as_deref(),
+            Some("222")
+        );
+        assert!(find_trigger_order_oid_in_open(&open, "0xnone", "SOL", "buy", 100.0).is_none());
+    }
+
 }

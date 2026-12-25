@@ -634,7 +634,11 @@ impl LighterAdapter {
     /// Trigger orders are rejected: the Lighter trigger variants
     /// (stop-loss / take-profit) are not wired to this entry.
     pub(crate) async fn place_order_lighter(&self, req: OrderRequest) -> VenueResult<Order> {
-        self.check_cool()?;
+        if req.reduce_only {
+            self.check_cool_risk_reducing()?;
+        } else {
+            self.check_cool()?;
+        }
         let is_ask = match req.side.as_str() {
             "buy" => false,
             "sell" => true,
@@ -958,7 +962,7 @@ impl LighterAdapter {
         order_id: &str,
         symbol: &str,
     ) -> VenueResult<()> {
-        self.check_cool()?;
+        self.check_cool_risk_reducing()?;
         if symbol.is_empty() {
             return Err(VenueError::rejected("撤单缺少标的".to_string()));
         }

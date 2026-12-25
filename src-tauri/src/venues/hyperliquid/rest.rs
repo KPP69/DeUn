@@ -461,7 +461,7 @@ impl HyperliquidAdapter {
     }
 
     fn record_info_status(&self, status: reqwest::StatusCode) {
-        self.cool_down.note_http_status(status, false);
+        self.cool_down.note_read_http_status(status);
     }
 
     /// One REST read of clearinghouseState for one dex (`None` = mainnet
@@ -892,7 +892,7 @@ impl HyperliquidAdapter {
                         }
                     }
                 } else {
-                    cool_down.note_http_status(resp.status(), false);
+                    cool_down.note_read_http_status(resp.status());
                 }
             }
         });

@@ -179,7 +179,7 @@ export default function TradingPage() {
 
       <Suspense fallback={null}>
         {segment === "open" && (
-          <OrdersSection {...sharedListProps} openOrders={data.openOrders} tradeAccounts={data.tradeAccounts} labelOf={data.labelOf} cancelingIds={data.cancelingIds} onCancel={data.cancel} />
+          <OrdersSection {...sharedListProps} error={data.listsError ?? data.openOrdersError} openOrders={data.openOrders} tradeAccounts={data.tradeAccounts} labelOf={data.labelOf} cancelingIds={data.cancelingIds} onCancel={data.cancel} />
         )}
         {segment === "records" && <StrategyRecordsSection {...sharedListProps} records={data.strategyRecords} />}
         {segment === "fills" && <TradesSection {...sharedListProps} fills={data.fills} records={data.records} labelOf={data.labelOf} />}

@@ -522,6 +522,30 @@ pub async fn execute_two_leg_with_cancel(
             stop_reason: None,
         };
     }
+    if !leg_a.reduce_only && !leg_b.reduce_only {
+        if let Err(e) = execution::preflight_validate_open_pair(
+            exec,
+            &execution::OpenLegPreflight {
+                account_id: &leg_a.account_id,
+                symbol: &leg_a.symbol,
+                quantity,
+                price: leg_a.mark_px,
+                reduce_only: false,
+            },
+            &execution::OpenLegPreflight {
+                account_id: &leg_b.account_id,
+                symbol: &leg_b.symbol,
+                quantity,
+                price: leg_b.mark_px,
+                reduce_only: false,
+            },
+        ) {
+            return TwoLegOutcome::NoFill {
+                reason: format!("开仓前双腿本地校验未通过，已中止发单：{e}"),
+                stop_reason: None,
+            };
+        }
+    }
 
     let a_post_only = crate::venues::by_id(&leg_a.exchange_id)
         .map(|v| v.capabilities().post_only_orders)

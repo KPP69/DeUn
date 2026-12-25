@@ -362,6 +362,7 @@ fn build_event_alphabet(
         has_executable_close_pnl: true,
         close_pnl_source: ClosePnlSource::ExecutableL2,
         executable_close_pnl_usd: Some(0.0),
+        executable_close_gross_pnl_usd: None,
     };
     let breached_legs = ObservedLegs {
         qty_a: 0.1,
@@ -379,6 +380,7 @@ fn build_event_alphabet(
         has_executable_close_pnl: false,
         close_pnl_source: ClosePnlSource::MarkPriceFallback,
         executable_close_pnl_usd: None,
+        executable_close_gross_pnl_usd: None,
     };
     let tp_legs = ObservedLegs {
         qty_a: 0.1,
@@ -396,6 +398,7 @@ fn build_event_alphabet(
         has_executable_close_pnl: true,
         close_pnl_source: ClosePnlSource::ExecutableL2,
         executable_close_pnl_usd: Some(50.0),
+        executable_close_gross_pnl_usd: None,
     };
     let imbalanced_legs = ObservedLegs {
         qty_a: 0.1,
@@ -413,6 +416,7 @@ fn build_event_alphabet(
         has_executable_close_pnl: false,
         close_pnl_source: ClosePnlSource::MarkPriceFallback,
         executable_close_pnl_usd: None,
+        executable_close_gross_pnl_usd: None,
     };
 
     vec![

@@ -141,7 +141,7 @@ impl ArcusAdapter {
         }
         if !resp.status().is_success() {
             let status = resp.status();
-            self.cool_down.note_http_status(status, true);
+            self.cool_down.note_read_http_status(status);
             let body = resp.text().await.unwrap_or_default();
             let snippet = crate::venues::common::sanitize_http_error_body(&body, 200);
             return Err(format!("Arcus 账户接口返回 HTTP {status}：{snippet}"));
@@ -263,9 +263,11 @@ impl ArcusAdapter {
         })?;
         if self.cool_down.note_http_status(status, true) {
             let msg = if status.as_u16() == 429 {
-                "Arcus 触发限流（429），已冷却 2 分钟".to_string()
+                "Arcus 触发限流（429），已进入自动退避冷却".to_string()
+            } else if status.as_u16() == 418 {
+                "Arcus 触发 IP 限流（418），已进入冷却".to_string()
             } else {
-                format!("Arcus 服务异常（HTTP {}），已冷却 2 分钟", status.as_u16())
+                format!("Arcus 服务异常（HTTP {}），已进入自动退避冷却", status.as_u16())
             };
             self.log("error", msg);
         }
@@ -550,7 +552,7 @@ impl ArcusAdapter {
             .map_err(|e| VenueError::transport(format!("Arcus {path} 请求失败：{e}")))?;
         let status = resp.status();
         let body = resp.text().await.unwrap_or_default();
-        self.cool_down.note_http_status(status, true);
+        self.cool_down.note_read_http_status(status);
         if !status.is_success() {
             return Err(map_order_error(status, &body));
         }
@@ -903,6 +905,12 @@ mod tests {
         a.cool_down
             .set_for_test(Some(Instant::now() - Duration::from_secs(1)), Some(429));
         assert!(a.check_cool().is_ok());
+
+        a.cool_down.note_read_http_status(reqwest::StatusCode::TOO_MANY_REQUESTS);
+        assert!(a.check_cool_risk_reducing().is_ok());
+        a.cool_down.note_http_status(reqwest::StatusCode::TOO_MANY_REQUESTS, true);
+        assert!(a.check_cool().is_err());
+        assert!(a.check_cool_risk_reducing().is_ok());
     }
 
     #[tokio::test]

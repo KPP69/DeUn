@@ -973,7 +973,7 @@ impl ArcusAdapter {
         sl: OrderRequest,
         tp: OrderRequest,
     ) -> VenueResult<(Order, Order)> {
-        self.check_cool()?;
+        self.check_cool_risk_reducing()?;
         if sl.symbol != tp.symbol {
             return Err(VenueError::rejected("positionTpsl 配对保护单标的必须一致"));
         }
@@ -1036,7 +1036,11 @@ impl ArcusAdapter {
     }
 
     pub(crate) async fn place_order_arcus(&self, req: OrderRequest) -> VenueResult<Order> {
-        self.check_cool()?;
+        if req.reduce_only {
+            self.check_cool_risk_reducing()?;
+        } else {
+            self.check_cool()?;
+        }
         let (side, side_str) = match req.side.as_str() {
             "buy" => (0i64, "BUY"),
             "sell" => (1i64, "SELL"),
@@ -1241,7 +1245,7 @@ impl ArcusAdapter {
     /// POST /v1/cancelOrder (op 2): exactly one of `c` (0x cloid)
     /// or `id` (numeric oid). The body carries `kind` + the same id.
     pub(crate) async fn cancel_order_arcus(&self, order_id: &str, symbol: &str) -> VenueResult<()> {
-        self.check_cool()?;
+        self.check_cool_risk_reducing()?;
         if symbol.is_empty() {
             return Err(VenueError::rejected("撤单缺少标的".to_string()));
         }

@@ -76,6 +76,9 @@ pub(crate) struct RotationSlot {
     pub(crate) protect_fail_streak: u8,
     pub(crate) protect_fail_symbol: Option<String>,
     pub(crate) last_monitor_log_ms: Option<i64>,
+    pub(crate) adl_probe_fail_streak: u32,
+    pub(crate) adl_probe_backoff_until_ms: Option<i64>,
+    pub(crate) last_adl_warn_log_ms: Option<i64>,
 }
 
 /// Low-noise periodic monitor heartbeat interval for rotation `Idle` scans (`5 min`).
@@ -688,6 +691,7 @@ async fn fetch_authoritative_observed_legs_detailed(
             has_executable_close_pnl: base.has_executable_close_pnl,
             close_pnl_source: base.close_pnl_source,
             executable_close_pnl_usd: base.executable_close_pnl_usd,
+            executable_close_gross_pnl_usd: base.executable_close_gross_pnl_usd,
         },
         upnl_a,
         upnl_b,
@@ -1658,22 +1662,53 @@ pub async fn tick_rotation_strategy(
                     &deps.exec, &inst.id, &state, &legs, step_a, step_b, ts,
                 );
                 if adl_suspected {
-                    deps.exec.bus.log(
-                        "warn",
-                        "策略",
-                        format!(
-                            "[ADL/外部减仓快速感知] {}/{} {} 持仓失衡 (A={:.6}, B={:.6}) 且无在途/未决单，跳过宽限期立即核查",
-                            inst.leg_a.exchange_id, inst.leg_b.exchange_id, base_sym, legs.qty_a, legs.qty_b
-                        ),
-                    );
+                    let in_backoff = cache.with_slot(&inst.id, |slot| {
+                        slot.and_then(|sl| sl.adl_probe_backoff_until_ms)
+                            .is_some_and(|until| ts < until)
+                    });
+                    if in_backoff {
+                        return;
+                    }
+                    let should_log = cache.with_slot_mut(&inst.id, |sl| {
+                        if sl
+                            .last_adl_warn_log_ms
+                            .is_none_or(|last| ts.saturating_sub(last) >= 15_000)
+                        {
+                            sl.last_adl_warn_log_ms = Some(ts);
+                            true
+                        } else {
+                            false
+                        }
+                    });
+                    if should_log {
+                        deps.exec.bus.log(
+                            "warn",
+                            "策略",
+                            format!(
+                                "[ADL/外部减仓快速感知] {}/{} {} 持仓失衡 (A={:.6}, B={:.6}) 且无在途/未决单，跳过宽限期立即核查",
+                                inst.leg_a.exchange_id, inst.leg_b.exchange_id, base_sym, legs.qty_a, legs.qty_b
+                            ),
+                        );
+                    }
                 } else if any_leg_in_grace(deps, inst) {
                     return;
                 }
                 let Some(auth_legs) =
                     fetch_authoritative_observed_legs(deps, inst, &sym_a, &sym_b, &legs).await
                 else {
+                    if adl_suspected {
+                        cache.with_slot_mut(&inst.id, |sl| {
+                            sl.adl_probe_fail_streak = sl.adl_probe_fail_streak.saturating_add(1);
+                            let backoff_ms = close_maker_backoff_ms(sl.adl_probe_fail_streak);
+                            sl.adl_probe_backoff_until_ms = Some(ts.saturating_add(backoff_ms));
+                        });
+                    }
                     return;
                 };
+                cache.with_slot_mut(&inst.id, |sl| {
+                    sl.adl_probe_fail_streak = 0;
+                    sl.adl_probe_backoff_until_ms = None;
+                });
                 legs = auth_legs;
             }
 
@@ -3048,6 +3083,7 @@ fn observe_legs_with_health(
             has_executable_close_pnl: false,
             close_pnl_source: ClosePnlSource::MarkPriceFallback,
             executable_close_pnl_usd: None,
+            executable_close_gross_pnl_usd: None,
         },
         both_healthy,
     )
@@ -3084,11 +3120,12 @@ struct AttachClosePnlCtx<'a> {
     now_ms: i64,
 }
 
-fn compute_executable_close_pnl_usd(
+/// Returns `(net_close_pnl_usd, gross_close_price_pnl_usd)` from live L2 VWAP.
+fn compute_executable_close_pnl_breakdown(
     leg_a: &LegCloseValuation<'_>,
     leg_b: &LegCloseValuation<'_>,
     entry_fee_usd: f64,
-) -> Option<f64> {
+) -> Option<(f64, f64)> {
     let vwap_for_close = |levels: &[(f64, f64)], qty: f64, bbo_only: bool| -> Option<f64> {
         if bbo_only {
             levels
@@ -3127,8 +3164,18 @@ fn compute_executable_close_pnl_usd(
     } else {
         0.0
     };
-    let net = (pnl_a + pnl_b) - (exit_fee_a + exit_fee_b) - entry_fee;
-    net.is_finite().then_some(net)
+    let gross = pnl_a + pnl_b;
+    let net = gross - (exit_fee_a + exit_fee_b) - entry_fee;
+    (net.is_finite() && gross.is_finite()).then_some((net, gross))
+}
+
+#[cfg(test)]
+fn compute_executable_close_pnl_usd(
+    leg_a: &LegCloseValuation<'_>,
+    leg_b: &LegCloseValuation<'_>,
+    entry_fee_usd: f64,
+) -> Option<f64> {
+    compute_executable_close_pnl_breakdown(leg_a, leg_b, entry_fee_usd).map(|(net, _)| net)
 }
 
 /// Evaluate fresh executable L2 close PnL from `bus` orderbooks and attach it to `legs`.
@@ -3158,6 +3205,7 @@ fn attach_executable_close_pnl(ctx: &AttachClosePnlCtx<'_>, legs: &mut ObservedL
         legs.has_executable_close_pnl = false;
         legs.close_pnl_source = ClosePnlSource::MarkPriceFallback;
         legs.executable_close_pnl_usd = None;
+        legs.executable_close_gross_pnl_usd = None;
         return;
     };
     let (entry_a, entry_b) = observe_leg_entry_prices(ctx.deps, ctx.inst, ctx.sym_a, ctx.sym_b);
@@ -3166,7 +3214,7 @@ fn attach_executable_close_pnl(ctx: &AttachClosePnlCtx<'_>, legs: &mut ObservedL
     let bids_b: Vec<(f64, f64)> = book_b.bids.iter().map(|l| (l.0, l.1)).collect();
     let asks_b: Vec<(f64, f64)> = book_b.asks.iter().map(|l| (l.0, l.1)).collect();
 
-    if let Some(exec_pnl) = compute_executable_close_pnl_usd(
+    if let Some((exec_pnl, exec_gross_pnl)) = compute_executable_close_pnl_breakdown(
         &LegCloseValuation {
             qty: legs.qty_a,
             entry_px: entry_a,
@@ -3188,10 +3236,12 @@ fn attach_executable_close_pnl(ctx: &AttachClosePnlCtx<'_>, legs: &mut ObservedL
         legs.has_executable_close_pnl = true;
         legs.close_pnl_source = ClosePnlSource::ExecutableL2;
         legs.executable_close_pnl_usd = Some(exec_pnl);
+        legs.executable_close_gross_pnl_usd = Some(exec_gross_pnl);
     } else {
         legs.has_executable_close_pnl = false;
         legs.close_pnl_source = ClosePnlSource::MarkPriceFallback;
         legs.executable_close_pnl_usd = None;
+        legs.executable_close_gross_pnl_usd = None;
     }
 }
 
@@ -7249,6 +7299,7 @@ mod tests {
             has_executable_close_pnl: false,
             close_pnl_source: ClosePnlSource::MarkPriceFallback,
             executable_close_pnl_usd: None,
+            executable_close_gross_pnl_usd: None,
         };
         promote_reconciled_to_holding(&mut st, &legs, 5_000);
         assert_eq!(st.phase, RotationPhase::Holding);
@@ -7282,6 +7333,7 @@ mod tests {
             has_executable_close_pnl: false,
             close_pnl_source: ClosePnlSource::MarkPriceFallback,
             executable_close_pnl_usd: None,
+            executable_close_gross_pnl_usd: None,
         };
 
         // 1. Some(0.0) anchor_px/target_qty and stale flipped direction must be overwritten.
@@ -7504,6 +7556,7 @@ mod tests {
             has_executable_close_pnl: false,
             close_pnl_source: ClosePnlSource::MarkPriceFallback,
             executable_close_pnl_usd: None,
+            executable_close_gross_pnl_usd: None,
         };
         assert!(flat_legs.both_flat(0.001, 0.001) && st.opened_at_ms.is_none());
 
@@ -7982,6 +8035,7 @@ mod tests {
                     has_executable_close_pnl: false,
                     close_pnl_source: ClosePnlSource::MarkPriceFallback,
                     executable_close_pnl_usd: None,
+                    executable_close_gross_pnl_usd: None,
                 },
                 step_a: 0.001,
                 step_b: 0.001,
@@ -8951,6 +9005,7 @@ mod tests {
             has_executable_close_pnl: false,
             close_pnl_source: ClosePnlSource::MarkPriceFallback,
             executable_close_pnl_usd: None,
+            executable_close_gross_pnl_usd: None,
         };
         // Unconfirmed flat -> ContinueClosing (never prematurely complete close).
         assert!(matches!(

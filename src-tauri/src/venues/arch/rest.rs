@@ -51,11 +51,15 @@ fn lookup_spec<'a>(
     None
 }
 
-fn fallback_lots_per_unit(item: &Value, spec: Option<&ArchMarketSpec>) -> i64 {
+fn resolve_lots_per_unit(
+    item: &Value,
+    ord: Option<&Value>,
+    spec: Option<&ArchMarketSpec>,
+) -> Option<i64> {
     parse_i64_value(&item["lots_per_unit"])
-        .or_else(|| spec.map(|s| i64::try_from(s.lots_per_unit).unwrap_or(i64::MAX)))
-        .unwrap_or(1)
-        .max(1)
+        .or_else(|| ord.and_then(|o| parse_i64_value(&o["lots_per_unit"])))
+        .or_else(|| spec.and_then(|s| i64::try_from(s.lots_per_unit).ok()))
+        .filter(|&v| v > 0)
 }
 
 fn u64_lots_to_qty(lots: u64, lots_per_unit: u64) -> f64 {
@@ -143,7 +147,12 @@ pub(crate) fn parse_account_response(
             if symbol.is_empty() {
                 continue;
             }
-            let lpu = fallback_lots_per_unit(p, spec);
+            let Some(lpu) = resolve_lots_per_unit(p, None, spec) else {
+                tracing::warn!(
+                    "Arch 持仓缺少 lots_per_unit 且未找到市场规格（symbol={symbol}，market={market_id:?}），已跳过该条持仓防精度污染"
+                );
+                continue;
+            };
             let size_lots = match parse_i64_value(&p["size"]) {
                 Some(n) => n,
                 None => continue,
@@ -201,7 +210,12 @@ pub(crate) fn parse_account_response(
                 .or_else(|| spec.map(|s| s.symbol.clone()))
                 .or_else(|| market_id.map(|id| format!("MARKET-{id}")))
                 .unwrap_or_default();
-            let lpu = fallback_lots_per_unit(item, spec);
+            let Some(lpu) = resolve_lots_per_unit(item, Some(ord), spec) else {
+                tracing::warn!(
+                    "Arch 挂单缺少 lots_per_unit 且未找到市场规格（oid={oid}，symbol={symbol}），已跳过该条挂单防精度污染"
+                );
+                continue;
+            };
             let total_lots = parse_u64_value(&ord["size"])
                 .or_else(|| parse_u64_value(&item["remaining"]))
                 .unwrap_or(0);
@@ -304,7 +318,12 @@ pub(crate) fn parse_order_history_item(
         .or_else(|| spec.map(|s| s.symbol.clone()))
         .or_else(|| market_id.map(|id| format!("MARKET-{id}")))
         .unwrap_or_default();
-    let lpu = fallback_lots_per_unit(item, spec);
+    let Some(lpu) = resolve_lots_per_unit(item, Some(ord), spec) else {
+        tracing::warn!(
+            "Arch 历史订单缺少 lots_per_unit 且未找到市场规格（oid={oid}，symbol={symbol}），已跳过"
+        );
+        return None;
+    };
     let total_lots = parse_u64_value(&ord["lots"])
         .or_else(|| parse_u64_value(&item["lots"]))
         .or_else(|| parse_u64_value(&ord["size"]))
@@ -397,7 +416,12 @@ pub(crate) fn parse_fill_item(
         .or_else(|| spec.map(|s| s.symbol.clone()))
         .or_else(|| market_id.map(|id| format!("MARKET-{id}")))
         .unwrap_or_default();
-    let lpu = fallback_lots_per_unit(f, spec);
+    let Some(lpu) = resolve_lots_per_unit(f, None, spec) else {
+        tracing::warn!(
+            "Arch 成交记录缺少 lots_per_unit 且未找到市场规格（symbol={symbol}），已跳过"
+        );
+        return None;
+    };
     let size_lots = parse_u64_value(&f["size"])
         .or_else(|| parse_u64_value(&f["lots"]))
         .unwrap_or(0);
@@ -562,7 +586,7 @@ impl ArchAdapter {
             .map_err(|e| format!("Arch 账户请求失败：{e}"))?;
         if !resp.status().is_success() {
             let status = resp.status();
-            self.cool_down.note_http_status(status, true);
+            self.cool_down.note_read_http_status(status);
             let body = resp.text().await.map_err(|e| {
                 format!("Arch 账户接口返回 HTTP {status}（读取响应体失败：{e}）")
             })?;
@@ -575,6 +599,14 @@ impl ArchAdapter {
             .json()
             .await
             .map_err(|e| format!("Arch 账户响应解析失败：{e}"))?;
+        if self
+            .markets_by_id
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty()
+        {
+            let _ = self.ensure_markets().await;
+        }
         let by_id = self
             .markets_by_id
             .lock()
@@ -676,7 +708,7 @@ impl ArchAdapter {
             return Err(VenueError::rejected(UNKNOWN_OID));
         }
         if !status.is_success() {
-            self.cool_down.note_http_status(status, true);
+            self.cool_down.note_read_http_status(status);
             return Err(VenueError::transport(format!(
                 "Arch by-nonce 返回 HTTP {status}：{}",
                 crate::venues::common::sanitize_http_error_body(&text, 200)
@@ -732,7 +764,7 @@ impl ArchAdapter {
             .map_err(|e| VenueError::transport(format!("Arch {label}请求失败：{e}")))?;
             let status = resp.status();
             if !status.is_success() {
-                self.cool_down.note_http_status(status, true);
+                self.cool_down.note_read_http_status(status);
                 let text = resp.text().await.map_err(|e| {
                     VenueError::transport(format!(
                         "Arch {label}返回 HTTP {status}（读取响应体失败：{e}）"
@@ -1028,5 +1060,87 @@ mod tests {
         assert_eq!(got.len(), 1);
         assert_eq!(got[0].ts_ms, 5000);
         assert!((got[0].amount_usd - 3.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn missing_lots_per_unit_and_spec_skips_item_instead_of_scaling_by_one() {
+        let empty_by_id = HashMap::new();
+        let empty_by_sym = HashMap::new();
+        let acc_payload = serde_json::json!({
+            "equity": 10_000_000i64,
+            "free_collateral": 9_000_000i64,
+            "realized_pnl": 0,
+            "positions": [{
+                "market": 99,
+                "symbol": "UNKNOWN-USD",
+                "size": 5000,
+                "entry_price": 100_000_000i64,
+                "mark_price": 100_000_000i64,
+                "unrealized_pnl": 0
+            }],
+            "orders": [{
+                "id": 777,
+                "order": {
+                    "market": 99,
+                    "symbol": "UNKNOWN-USD",
+                    "side": "buy",
+                    "size": 5000,
+                    "limit_price": 100_000_000i64
+                },
+                "remaining": 5000
+            }]
+        });
+        let (snap, open_orders) = parse_account_response(
+            &acc_payload,
+            "acc-1",
+            "arch",
+            6,
+            &empty_by_id,
+            &empty_by_sym,
+        )
+        .expect("account response parses");
+        assert!(
+            snap.positions.is_empty(),
+            "position without lots_per_unit or spec must be skipped, never scaled by 1"
+        );
+        assert!(
+            open_orders.is_empty(),
+            "order without lots_per_unit or spec must be skipped, never scaled by 1"
+        );
+
+        let hist_item = serde_json::json!({
+            "id": 888,
+            "state": "filled",
+            "order": { "market": 99, "symbol": "UNKNOWN-USD", "side": "buy", "lots": 5000 }
+        });
+        assert!(parse_order_history_item(
+            &hist_item,
+            "acc-1",
+            "arch",
+            None,
+            6,
+            &empty_by_id,
+            &empty_by_sym
+        )
+        .is_none());
+
+        let fill_item = serde_json::json!({
+            "fill_id": 999,
+            "order_id": 888,
+            "market": 99,
+            "symbol": "UNKNOWN-USD",
+            "side": "buy",
+            "size": 5000,
+            "price": 100_000_000i64
+        });
+        assert!(parse_fill_item(
+            &fill_item,
+            "acc-1",
+            "arch",
+            6,
+            &empty_by_id,
+            &empty_by_sym
+        )
+        .is_none());
     }
 }
