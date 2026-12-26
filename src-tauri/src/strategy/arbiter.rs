@@ -1523,7 +1523,15 @@ pub fn adapt_rotation_candidates_with_holding(
                 !is_holding_this && (!r.has_fresh_book || r.depth_cost_bps.is_none());
             let expected_net_usd = if is_holding_this {
                 if r.expected_net_bps.is_finite() {
-                    fin_or_zero(eff_notional_per_leg * r.expected_net_bps / 10_000.0)
+                    // For an active holding, entry cost is already sunk; when fresh-entry EV
+                    // turns negative, add back half the round-trip cost so Tier P reflects
+                    // forward carry minus exit cost rather than double-charging entry cost.
+                    let eff_bps = if r.expected_net_bps < 0.0 {
+                        r.expected_net_bps + 0.5 * fin_or_zero(r.effective_cost_bps).max(0.0)
+                    } else {
+                        r.expected_net_bps
+                    };
+                    fin_or_zero(eff_notional_per_leg * eff_bps / 10_000.0)
                 } else {
                     fin_or_zero(r.expected_net_usd)
                 }

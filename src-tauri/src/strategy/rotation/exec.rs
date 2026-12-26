@@ -2257,6 +2257,13 @@ pub async fn tick_rotation_strategy(
                         });
                     }
                     let wait_started = ensure_closing_wait_started(&mut state, ts);
+                    let eff_timing_timeout_min = if reason == "max_hold" {
+                        params.timing_timeout_min.min(5.0)
+                    } else if reason == "omega_elastic_tp" {
+                        params.timing_timeout_min.min(1.0)
+                    } else {
+                        params.timing_timeout_min
+                    };
                     let exit_dec = cache.with_slot(&inst.id, |slot| {
                         slot.and_then(|s| s.rings.get(&ring_key)).map(|ring| {
                             ring.evaluate_exit(
@@ -2264,7 +2271,7 @@ pub async fn tick_rotation_strategy(
                                 wait_started,
                                 long_a,
                                 params.exit_edge_bps,
-                                params.timing_timeout_min,
+                                eff_timing_timeout_min,
                             )
                         })
                     });
@@ -3646,8 +3653,19 @@ async fn run_close(
         maker_fee: fees_b.1,
     };
 
-    let slip = if urgent {
+    let is_emergency_risk_close = urgent
+        && matches!(
+            reason,
+            "corridor_breach" | "negative_funding" | "protect_failed" | "orphan_flatten"
+        );
+    let slip = if is_emergency_risk_close {
         params.order_slippage_bps.max(25.0)
+    } else if reason == "omega_elastic_tp" {
+        if let Some(cap) = state.close_slippage_cap_bps.filter(|v| v.is_finite() && *v > 0.0) {
+            params.order_slippage_bps.min(cap).max(1.0)
+        } else {
+            params.order_slippage_bps
+        }
     } else {
         params.order_slippage_bps
     };
@@ -3807,6 +3825,8 @@ async fn run_close(
                         },
                     )
                     .await;
+                    state.last_close_loss_exit =
+                        (total_pnl + state.accrued_funding_usd - total_fee) < 0.0;
                     let (s_next, _) = step(
                         state,
                         RotationEvent::CloseCompleted {
@@ -6098,6 +6118,9 @@ mod tests {
             closed_tranche_fee_usd: 0.0,
             closed_tranche_pnl_usd: 0.0,
             close_reason: None,
+            locked_hold_max_min: None,
+            close_slippage_cap_bps: None,
+            last_close_loss_exit: false,
             symbol_cooldowns: std::collections::HashMap::new(),
         }
     }

@@ -530,6 +530,16 @@ pub async fn reconcile_order_with_unknown_oid(
     reconcile_order_inner_with_unknown_oid(adapter, orders, sync, bus, info, true, None).await
 }
 
+pub async fn reconcile_order_with_unknown_oid_quiet(
+    adapter: &dyn ExchangeAdapter,
+    orders: &OrderStore,
+    sync: Option<&SyncManager>,
+    bus: &EventBus,
+    info: &OrderInfo,
+) -> (OrderInfo, bool) {
+    reconcile_order_inner_with_unknown_oid(adapter, orders, sync, bus, info, false, None).await
+}
+
 fn conservative_fill_ts(info: &OrderInfo, query_at: Instant, fill_ts_override: Option<Instant>) -> Instant {
     if let Some(sent_at) = fill_ts_override {
         return sent_at;
@@ -683,17 +693,19 @@ async fn reconcile_order_single(
                 }
                 e => (false, false, format!("对账查询失败（{e}）")),
             };
-            log_reconcile(
-                bus,
-                "warn",
-                format!(
-                    "[REST] {} {} 订单 {} {detail}，保持{}",
-                    bus.account_tag_with_exchange(&info.account_id, &info.exchange_id),
-                    info.symbol,
-                    crate::core::util::short_id(&info.client_order_id),
-                    info.status.label_zh()
-                ),
-            );
+            if emit_log {
+                log_reconcile(
+                    bus,
+                    "warn",
+                    format!(
+                        "[REST] {} {} 订单 {} {detail}，保持{}",
+                        bus.account_tag_with_exchange(&info.account_id, &info.exchange_id),
+                        info.symbol,
+                        crate::core::util::short_id(&info.client_order_id),
+                        info.status.label_zh()
+                    ),
+                );
+            }
             ReconcileSingleOutcome {
                 order: orders
                     .get(&info.client_order_id)

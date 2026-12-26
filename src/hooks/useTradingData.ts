@@ -469,8 +469,10 @@ export function useTradingData() {
   const [strategyRecords, setStrategyRecords] = useState<StrategyRecord[]>([]);
   const openOrdersRef = useRef(openOrders);
   const recordsRef = useRef(records);
+  const accountsRef = useRef(accounts);
   openOrdersRef.current = openOrders;
   recordsRef.current = records;
+  accountsRef.current = accounts;
 
   const fillTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const fillsGenRef = useRef(0);
@@ -481,7 +483,7 @@ export function useTradingData() {
     const { open: restOpen, failedAccountIds, failedErrors, records: restRecords, fills: restFills, strategyRecords: restStratRecs, startedAt } = lists.data;
     if (failedAccountIds.size > 0) {
       const parts = [...failedAccountIds].map((id) => {
-        const name = accounts.find((a) => a.id === id)?.label ?? id;
+        const name = accountsRef.current.find((a) => a.id === id)?.label ?? id;
         const reason = failedErrors.get(id) ?? "拉取失败";
         return `${name}（${reason}）`;
       });

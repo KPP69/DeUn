@@ -137,15 +137,9 @@ impl PopdexAdapter {
                             false,
                             true,
                             recv,
-                            |f, _| {
-                                let key = if !f.client_order_id.is_empty() {
-                                    f.client_order_id.clone()
-                                } else {
-                                    f.order_id.clone()
-                                };
-                                self.orders.append_fills(&key, vec![f.clone()]);
-                            },
+                            |_, _| {},
                         );
+                        self.base.group_and_append_fills(fills);
                         if let Some(live) = latest_live {
                             self.publish_ws_recovered_live(live);
                         }
@@ -166,9 +160,14 @@ impl PopdexAdapter {
                     .filter_map(super::rest::parse_position_item)
                     .collect();
                 if !parsed.is_empty() {
+                    let recv = std::time::Instant::now();
                     let rest_ok = self.rest_ok.load(std::sync::atomic::Ordering::SeqCst);
                     let latency_ms = crate::venues::common::latency_ms_from(&self.last_rest_rtt);
                     self.patch_ws_balance_live(rest_ok, |map, meta| {
+                        if !self.reconcile.accept_snapshot(&self.account_id, recv) {
+                            return None;
+                        }
+                        self.reconcile.note_ws_position_snapshot(&self.account_id, recv);
                         let (eq, avail, pnl_sum, positions) = {
                             let mut snap = crate::core::util::lock_recover(&self.snapshot);
                             for upd in &parsed {

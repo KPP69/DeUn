@@ -262,14 +262,26 @@ export function PairSignalPanel({ bundle, activeTab, focusSymbol, onTabChange, n
       {effectiveTab === "arbiter" && (
         <div className="flex-1 min-h-0 flex flex-col gap-3">
           <div className="shrink-0 grid grid-cols-2 gap-3 lg:grid-cols-4">
-            <StatCard title="可开仓竞标" value={`${tierACount} / ${arbiter.rows.length}`} sub={tierACount > 0 ? "达标参与 #1/#2 排名" : "暂无达标标的"} />
+            <StatCard
+              title="可开仓竞标"
+              value={`${tierACount} / ${arbiter.rows.length}`}
+              sub={
+                arbiter.rows.some((r) => r.tier === "P")
+                  ? tierACount > 0
+                    ? "不含当前持仓 · 达标参与排名"
+                    : "不含当前持仓 · 暂无达标"
+                  : tierACount > 0
+                    ? "达标参与 #1/#2 排名"
+                    : "暂无达标标的"
+              }
+            />
             <StatCard
               title="当前榜首 / 持仓"
               value={topCandidate ? `${displaySymbol(topCandidate.symbol)} · ${strategyKindShort(topCandidate.strategyKind)}` : "暂无合格标的"}
               sub={
                 topCandidate
                   ? topCandidate.tier === "P"
-                    ? `独占持仓 · ${topCandidate.triggerSummary}`
+                    ? `独占持仓 · ${topCandidate.triggerSummary.replace(/^持仓\s*/, "")}`
                     : `${topCandidate.compositeScore > 0 ? `仲裁 ${fmtFixed(topCandidate.compositeScore, 1)}` : "等待合格信号"} · ${shouldHideEv(topCandidate) ? "—" : fmtSignedUsdEv(topCandidate.expectedNetUsd)}`
                   : "等待合格信号"
               }

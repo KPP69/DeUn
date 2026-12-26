@@ -464,7 +464,7 @@ impl HyperliquidAdapter {
         };
         let (live, old_positions, margin_changed, positions_changed) = outcome;
         if let Some(old_ps) = old_positions {
-            self.log_position_drift(&old_ps, &live.positions);
+            self.log_position_drift("[WS]", &old_ps, &live.positions);
         }
         // Mark the socket alive and publish once only after `accept_snapshot` and merge.
         self.publish_ws_recovered_live(live);
@@ -632,6 +632,12 @@ impl HyperliquidAdapter {
         let latest_live = if delta_fills.is_empty() {
             None
         } else {
+            if !replay {
+                // Suppress false-positive drift warnings on the authoritative
+                // `clearinghouseState` frame arriving immediately after a live WS fill,
+                // without speculatively mutating `live.positions`.
+                self.reconcile.note_fill_at(&self.account_id, recv);
+            }
             self.base.apply_ws_trade_fills(
                 &delta_fills,
                 None,

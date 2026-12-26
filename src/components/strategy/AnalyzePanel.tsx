@@ -220,8 +220,8 @@ function AutoPoolView({ legs, pool, focusSymbol, embedded = false }: { legs: str
                       className={`border-t border-ds-line cursor-pointer transition-colors hover:bg-ds-hover ds-focus-ring ${expanded ? "bg-ds-hover" : ""} ${r.isTopHit ? "shadow-[inset_2px_0_0_rgb(var(--ds-accent))]" : ""}`}
                     >
                       <td className={`py-2.5 px-3 num font-medium ${r.isTopHit ? "text-ds-accent" : "text-ds-text-3"}`}>#{r.rank}</td>
-                      <td className={`py-2.5 px-3 font-semibold ${primaryCls}`}>
-                        <ExpandableChevronCell expanded={expanded} label={r.symbol} textClassName="" />
+                      <td className={`py-2.5 px-3 font-semibold overflow-hidden ${primaryCls}`}>
+                        <ExpandableChevronCell expanded={expanded} label={r.symbol} textClassName="truncate" />
                       </td>
                       <td className="py-2.5 px-3 num text-ds-text-3">{r.minutes}m</td>
                       <td className="py-2.5 px-3 num text-ds-text-2">{fmtNum1(r.midlineBps, true)}</td>
@@ -258,7 +258,13 @@ function AutoPoolView({ legs, pool, focusSymbol, embedded = false }: { legs: str
                                 <span>空间分 <strong className="text-ds-text-1">{fmtNum1(r.spaceScore)}</strong></span>
                                 <span>频次分 <strong className="text-ds-text-1">{fmtNum1(r.freqScore)}</strong></span>
                                 <span>采样 <strong className="text-ds-text-2">{r.samples.toLocaleString()}s</strong></span>
-                                <span>单趟保底净赚 <strong className="text-ds-text-1">≥ {fmtNum1(minTrip)} bps（50%平仓）</strong></span>
+                                <span>
+                                  {minTrip < 0 ? "单趟预估净亏" : "单趟保底净赚"}{" "}
+                                  <strong className={minTrip < 0 ? "text-ds-down" : "text-ds-up"}>
+                                    {minTrip < 0 ? "" : "≥ "}
+                                    {fmtNum1(minTrip)} bps（50%平仓）
+                                  </strong>
+                                </span>
                               </div>
                             </div>
                             <TierMatrix tiers={r.tiers} minUpper={pool.minUpperBps} minLower={pool.minLowerBps} />
@@ -303,7 +309,11 @@ function ManualSingleView({ legs, result, embedded = false }: { legs: string; re
             <span className="inline-flex items-center gap-1 text-xs text-ds-text-2"><span className="w-2 h-2 rounded-full bg-ds-up inline-block" />买 A</span>
           </div>
           <div className="text-xs text-ds-text-3">
-            单趟保底净赚：<span className="num font-semibold text-ds-text-1">≥ {fmtNum1(minTrip)} bps（50%平仓）</span>
+            {minTrip < 0 ? "单趟预估净亏：" : "单趟保底净赚："}
+            <span className={`num font-semibold ${minTrip < 0 ? "text-ds-down" : "text-ds-up"}`}>
+              {minTrip < 0 ? "" : "≥ "}
+              {fmtNum1(minTrip)} bps（50%平仓）
+            </span>
           </div>
         </div>
         <TierMatrix tiers={result.triggerPerDay} />

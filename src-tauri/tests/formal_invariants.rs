@@ -1257,11 +1257,11 @@ fn exhaustive_pre_trade_margin_cap_invariants() {
         );
     }
 
-    // 4) Boundary epsilon & fallback leverage (0/None -> 50x).
+    // 4) Boundary epsilon & fallback leverage (0/None -> conservative 5x).
     let live = mk_live(Some(100.0), 100.0);
     for (lev, eff) in [
-        (Some(0), 50.0),
-        (None, 50.0),
+        (Some(0), 5.0),
+        (None, 5.0),
         (Some(5), 5.0),
         (Some(20), 20.0),
     ] {

@@ -205,6 +205,17 @@ pub struct RotationState {
     /// kept separate from human-readable `last_reason` so multi-tick Closing preserves both.
     #[serde(default)]
     pub close_reason: Option<String>,
+    /// Locked maximum hold duration (minutes) captured when the cycle enters `Holding`,
+    /// preventing mid-hold unfeasibility (`optimal_hold_hours == 0`) from collapsing the cap to 12m.
+    #[serde(default)]
+    pub locked_hold_max_min: Option<f64>,
+    /// Optional per-leg slippage ceiling (bps) for profit-taking closes (`omega_elastic_tp`)
+    /// so thin books never get swept worse than the profit cushion that triggered the exit.
+    #[serde(default)]
+    pub close_slippage_cap_bps: Option<f64>,
+    /// Set by executor before `CloseCompleted` when the closed cycle realized net PnL < 0.
+    #[serde(default)]
+    pub last_close_loss_exit: bool,
     /// Per-symbol exponential backoff after stop-bleed/corridor exits (15m -> 30m -> 60m -> 120m).
     #[serde(default)]
     pub symbol_cooldowns: HashMap<String, SymbolCooldown>,
@@ -242,6 +253,9 @@ impl RotationState {
         self.closed_tranche_notional_usd = 0.0;
         self.closed_tranche_fee_usd = 0.0;
         self.closed_tranche_pnl_usd = 0.0;
+        self.locked_hold_max_min = None;
+        self.close_slippage_cap_bps = None;
+        self.last_close_loss_exit = false;
     }
 
     /// True if `symbol` is currently in exponential backoff cooldown at `now_ms`.
@@ -673,9 +687,17 @@ pub fn step(
                 .auto_hold_min
                 .filter(|v| v.is_finite() && *v >= 1.0)
                 .unwrap_or(60.0);
-            let hold_max_m = legs
-                .auto_hold_max
-                .filter(|v| v.is_finite() && *v >= hold_min_m)
+            if next.locked_hold_max_min.is_none() {
+                if let Some(v) = legs
+                    .auto_hold_max
+                    .filter(|v| v.is_finite() && *v >= hold_min_m && *v >= 30.0)
+                {
+                    next.locked_hold_max_min = Some(v);
+                }
+            }
+            let hold_max_m = next
+                .locked_hold_max_min
+                .or_else(|| legs.auto_hold_max.filter(|v| v.is_finite() && *v >= hold_min_m))
                 .unwrap_or(120.0)
                 .max(hold_min_m);
             let min_hold_sec = (hold_min_m * 60.0) as i64;
@@ -823,8 +845,10 @@ pub fn step(
                         let gross_gain_bps =
                             ((exec_gross_usd + exit_funding_usd) / notional) * 10_000.0;
                         if gross_gain_bps >= target_bps && real_net_pnl >= 0.0 {
+                            let headroom_bps = ((real_net_pnl / notional) * 10_000.0).max(0.0);
                             next.phase = RotationPhase::Closing;
-                            next.close_urgent = true;
+                            next.close_urgent = false;
+                            next.close_slippage_cap_bps = Some((headroom_bps / 2.0).max(1.0));
                             next.wait_started_ms = Some(now_ms);
                             next.last_reason = Some(format!(
                                 "触发 Ω 弹性止盈 (综合收益 {:.2} bps >= {:.2} bps)",
@@ -833,7 +857,7 @@ pub fn step(
                             next.close_reason = Some("omega_elastic_tp".into());
                             cmds.push(RotationCommand::StartClose {
                                 reason: "omega_elastic_tp".into(),
-                                urgent: true,
+                                urgent: false,
                             });
                             return (next, cmds);
                         }
@@ -910,6 +934,7 @@ pub fn step(
                 next.phase = RotationPhase::Holding;
                 next.wait_started_ms = None;
                 next.close_urgent = false;
+                next.close_slippage_cap_bps = None;
                 next.close_reason = None;
                 next.last_reason = Some(reason.clone());
                 cmds.push(RotationCommand::Log(format!(
@@ -925,7 +950,9 @@ pub fn step(
             if next.phase == RotationPhase::Closing {
                 if let Some(sym) = next.active_symbol.clone() {
                     let key = sym.to_uppercase();
-                    if matches!(reason.as_str(), "negative_funding" | "corridor_breach") {
+                    if matches!(reason.as_str(), "negative_funding" | "corridor_breach")
+                        || next.last_close_loss_exit
+                    {
                         let entry = next.symbol_cooldowns.entry(key).or_default();
                         entry.consecutive_stops = entry.consecutive_stops.saturating_add(1);
                         let shift = entry.consecutive_stops.saturating_sub(1).min(3);
@@ -1015,6 +1042,9 @@ mod tests {
             closed_tranche_fee_usd: 0.0,
             closed_tranche_pnl_usd: 0.0,
             close_reason: None,
+            locked_hold_max_min: None,
+            close_slippage_cap_bps: None,
+            last_close_loss_exit: false,
             symbol_cooldowns: HashMap::new(),
         }
     }
@@ -2951,10 +2981,11 @@ mod tests {
             &params,
         );
         assert_eq!(s_tp.phase, RotationPhase::Closing);
-        assert!(s_tp.close_urgent);
+        assert!(!s_tp.close_urgent);
+        assert!(s_tp.close_slippage_cap_bps.is_some());
         assert!(matches!(
             &c_tp[0],
-            RotationCommand::StartClose { reason, urgent: true } if reason == "omega_elastic_tp"
+            RotationCommand::StartClose { reason, urgent: false } if reason == "omega_elastic_tp"
         ));
 
         // 2. Bounded soft-extension past max_hold when carry > 0 and real_net_pnl < 0
@@ -3411,7 +3442,8 @@ mod tests {
             &params,
         );
         assert_eq!(s_close.phase, RotationPhase::Closing);
-        assert!(cmds_close.iter().any(|c| matches!(c, RotationCommand::StartClose { reason, urgent: true } if reason == "omega_elastic_tp")));
+        assert!(s_close.close_slippage_cap_bps.is_some());
+        assert!(cmds_close.iter().any(|c| matches!(c, RotationCommand::StartClose { reason, urgent: false } if reason == "omega_elastic_tp")));
     }
 
     #[test]
@@ -3579,5 +3611,84 @@ mod tests {
             !cmds.iter().any(|c| matches!(c, RotationCommand::StartClose { .. })),
             "must NOT emit StartClose when real executable L2 gross PnL is below elastic_tp_bps"
         );
+    }
+
+    #[test]
+    fn loss_exit_triggers_per_symbol_exponential_backoff() {
+        let params = RotationParams::default();
+        let mut closing = populated_state(RotationPhase::Closing);
+        closing.close_reason = Some("max_hold".to_string());
+        closing.last_close_loss_exit = true;
+        let now_ms = 1_000_000;
+        let (after, _) = step(
+            &closing,
+            RotationEvent::CloseCompleted {
+                now_ms,
+                reason: "max_hold".to_string(),
+            },
+            &params,
+        );
+        assert_eq!(after.phase, RotationPhase::Cooldown);
+        assert!(!after.last_close_loss_exit);
+        let cd = after
+            .symbol_cooldowns
+            .get("ETH")
+            .expect("ETH should enter cooldown after loss exit");
+        assert!(cd.blocked_until_ms > now_ms, "cooldown deadline must be in the future");
+        assert!(cd.consecutive_stops >= 1);
+    }
+
+    #[test]
+    fn locked_hold_max_min_freezes_hold_cap_during_holding() {
+        let params = RotationParams::default();
+        let mut holding = populated_state(RotationPhase::Holding);
+        let opened_ms = 500_000;
+        holding.opened_at_ms = Some(opened_ms);
+
+        // First HoldingTick locks hold_max at 120m from legs.auto_hold_max.
+        let mut legs1 = hedged_legs(3000.0);
+        legs1.auto_hold_min = Some(10.0);
+        legs1.auto_hold_max = Some(120.0);
+        let (holding_locked, cmds1) = step(
+            &holding,
+            RotationEvent::HoldingTick {
+                now_ms: opened_ms + 60_000,
+                legs: legs1,
+                step_a: 0.001,
+                step_b: 0.001,
+                corridor: None,
+                current_gross_apr_pct: Some(25.0),
+                current_net_apr_pct: Some(20.0),
+                next_funding_time_ms: None,
+                switch_migration_justified: false,
+            },
+            &params,
+        );
+        assert_eq!(holding_locked.phase, RotationPhase::Holding);
+        assert_eq!(holding_locked.locked_hold_max_min, Some(120.0));
+        assert!(cmds1.iter().all(|c| !matches!(c, RotationCommand::StartClose { .. })));
+
+        // Even if dynamic legs.auto_hold_max shrinks to 12m mid-holding, locked 120m prevents premature max_hold exit at 20m.
+        let mut legs2 = hedged_legs(3000.0);
+        legs2.auto_hold_min = Some(10.0);
+        legs2.auto_hold_max = Some(12.0);
+        let (still_holding, cmds2) = step(
+            &holding_locked,
+            RotationEvent::HoldingTick {
+                now_ms: opened_ms + 20 * 60_000,
+                legs: legs2,
+                step_a: 0.001,
+                step_b: 0.001,
+                corridor: None,
+                current_gross_apr_pct: Some(25.0),
+                current_net_apr_pct: Some(20.0),
+                next_funding_time_ms: None,
+                switch_migration_justified: false,
+            },
+            &params,
+        );
+        assert_eq!(still_holding.phase, RotationPhase::Holding);
+        assert_eq!(still_holding.locked_hold_max_min, Some(120.0));
+        assert!(cmds2.iter().all(|c| !matches!(c, RotationCommand::StartClose { .. })));
     }
 }

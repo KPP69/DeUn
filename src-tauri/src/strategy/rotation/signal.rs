@@ -959,7 +959,11 @@ fn evaluate_rotation_symbol_inner(
     };
     let c_pos = c_eff_bps.max(0.0);
     let elastic_tp_bps = c_eff_bps + (0.80 + 0.14 * c_pos);
-    let auto_hold_max = (ev.optimal_hold_hours * 60.0).clamp(12.0, 1440.0);
+    let auto_hold_max = if ev.optimal_hold_hours.is_finite() && ev.optimal_hold_hours > 0.0 {
+        (ev.optimal_hold_hours * 60.0).clamp(12.0, 1440.0)
+    } else {
+        120.0
+    };
     let auto_hold_min = (ev.breakeven_hours.unwrap_or(ev.optimal_hold_hours) * 60.0)
         .clamp(2.0, 720.0)
         .min(auto_hold_max);

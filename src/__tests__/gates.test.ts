@@ -893,4 +893,24 @@ describe("Frontend repo-wide static & design gates", () => {
     }
     expect(tableFiles).toBeGreaterThanOrEqual(3);
   });
+
+  it("static_pos_grid_locked_tracks_gate: .pos-grid keeps exact locked 140px pnl and 88px action tracks", () => {
+    const cssPath = fileURLToPath(new URL("../index.css", import.meta.url));
+    const css = readFileSync(cssPath, "utf8");
+    expect(css).toContain("grid-template-columns: 144px 82px 104px minmax(348px, 1fr) 140px 88px;");
+  });
+
+  it("static_dispatch_status_no_duplication_gate: backend dispatch_status never duplicates strategy or symbol from Card 2", () => {
+    const strategyCmdPath = fileURLToPath(new URL("../../src-tauri/src/commands/strategy.rs", import.meta.url));
+    const rustSrc = readFileSync(strategyCmdPath, "utf8");
+    expect(rustSrc).not.toContain("锁仓运行 · {owner}");
+    expect(rustSrc).not.toContain("仅护仓 · {owner}");
+  });
+
+  it("static_analyze_panel_negative_mintrip_sign_gate: AnalyzePanel branches label on minTrip < 0 instead of showing 保底净赚 for losses", () => {
+    const analyzePath = fileURLToPath(new URL("../components/strategy/AnalyzePanel.tsx", import.meta.url));
+    const src = readFileSync(analyzePath, "utf8");
+    expect(src).toContain("单趟预估净亏");
+    expect(src).toContain("minTrip < 0");
+  });
 });

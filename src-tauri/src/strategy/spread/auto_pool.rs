@@ -1554,7 +1554,7 @@ pub(crate) fn resolve_auto(
             entry.status_note = Some(note);
             if entry
                 .last_ready_log_ms
-                .is_none_or(|ts| now.saturating_sub(ts) >= 60_000)
+                .is_none_or(|ts| now.saturating_sub(ts) >= 300_000)
             {
                 entry.last_ready_log_ms = Some(now);
                 true

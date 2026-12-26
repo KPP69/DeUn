@@ -466,7 +466,10 @@ function RotationGroupCard({
       }
       pnlMain={fmtSignedUsd(pricePnl + accruedFunding, true)}
       pnlSub={
-        <div className="text-[11px] text-ds-text-3 mt-0.5 whitespace-nowrap">
+        <div
+          className="text-[11px] text-ds-text-3 mt-0.5 truncate"
+          title={`价差 ${priceFmt.text} · 费率 ${hasFunding ? fundFmt.text : "—"}`}
+        >
           价差 <span className={priceFmt.cls}>{priceFmt.text}</span> · 费率 <span className={fundCls}>{hasFunding ? fundFmt.text : "—"}</span>
         </div>
       }
@@ -682,6 +685,7 @@ function ManualGroupCard({
                           <Button
                             variant="ghost"
                             size="sm"
+                            className="px-2"
                             aria-label={isExpanded ? "收起保护" : "展开保护"}
                             aria-expanded={isExpanded}
                             onClick={() => onToggleExpand(key)}

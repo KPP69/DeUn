@@ -324,7 +324,7 @@ pub fn validate_pre_trade_margin_cap(
     if !notional.is_finite() || notional <= 0.0 {
         return Err("订单名义价值无效（非有限正数）".to_string());
     }
-    let eff_lev = leverage.filter(|&lv| lv > 0).map(f64::from).unwrap_or(50.0);
+    let eff_lev = leverage.filter(|&lv| lv > 0).map(f64::from).unwrap_or(5.0);
     let max_notional = budget * eff_lev * (1.0 + 1e-6);
     if !max_notional.is_finite() || notional > max_notional {
         return Err(format!(
@@ -428,13 +428,13 @@ pub fn preflight_validate_open_pair(
         .cached_leverage(leg_a.account_id, leg_a.symbol)
         .filter(|&lv| lv > 0)
         .map(f64::from)
-        .unwrap_or(50.0);
+        .unwrap_or(5.0);
     let lev_b = deps
         .sync
         .cached_leverage(leg_b.account_id, leg_b.symbol)
         .filter(|&lv| lv > 0)
         .map(f64::from)
-        .unwrap_or(50.0);
+        .unwrap_or(5.0);
     let req_a = (leg_a.quantity * leg_a.price) / lev_a;
     let req_b = (leg_b.quantity * leg_b.price) / lev_b;
     let total_req = req_a + req_b;
@@ -1905,6 +1905,7 @@ pub async fn place_position_tpsl_pair(
         ));
     }
     let transport = write_transport_tag(&adapter);
+    let acct_tag = deps.bus.account_tag_with_exchange(&sl_intent.account_id, &exchange_id);
     let sent_at = std::time::Instant::now();
     let pair_res = {
         let _in_flight_sl = deps.orders.mark_in_flight(sl_cloid.clone());
@@ -1955,6 +1956,14 @@ pub async fn place_position_tpsl_pair(
                 ),
             );
             if !tpsl_leg_active(sl_confirmed.status) || !tpsl_leg_active(tp_confirmed.status) {
+                log(
+                    deps,
+                    "warn",
+                    format!(
+                        "{transport} [保护] {acct_tag} {} 原子止盈止损未完整确认（SL={:?}, TP={:?}），执行回滚",
+                        sl_intent.symbol, sl_confirmed.status, tp_confirmed.status
+                    ),
+                );
                 rollback_incomplete_tpsl_pair(deps, &exchange_id, &sl_confirmed, &tp_confirmed, "原子止盈止损未完整确认").await;
                 return Err(format!(
                     "原子止盈止损保护单未完整确认（SL={:?}, TP={:?}）：{}",
@@ -1963,6 +1972,18 @@ pub async fn place_position_tpsl_pair(
                     crate::core::util::sanitize_error(&msg)
                 ));
             }
+            log(
+                deps,
+                "info",
+                format!(
+                    "{transport} [保护] {acct_tag} {} [止盈止损已挂] SL 触发 {} / TP 触发 {}（#{} / #{}）",
+                    sl_confirmed.symbol,
+                    sl_confirmed.trigger_px.map(|v| format!("{v}")).unwrap_or_else(|| "—".into()),
+                    tp_confirmed.trigger_px.map(|v| format!("{v}")).unwrap_or_else(|| "—".into()),
+                    crate::core::util::short_id(&sl_confirmed.client_order_id),
+                    crate::core::util::short_id(&tp_confirmed.client_order_id),
+                ),
+            );
             return Ok((sl_confirmed, tp_confirmed));
         }
         Err(e) => {
@@ -1983,6 +2004,14 @@ pub async fn place_position_tpsl_pair(
                 leg.error = Some(rec_err.clone());
                 deps.orders.insert(leg);
             }
+            log(
+                deps,
+                "warn",
+                format!(
+                    "{transport} [保护] {acct_tag} {} [止盈止损失败] {ret_err}",
+                    sl_intent.symbol
+                ),
+            );
             return Err(ret_err);
         }
     };
@@ -2050,12 +2079,32 @@ pub async fn place_position_tpsl_pair(
         confirm_order_if_pending(deps, adapter.as_ref(), tp_info, sent_at),
     );
     if !tpsl_leg_active(sl_final.status) || !tpsl_leg_active(tp_final.status) {
+        log(
+            deps,
+            "warn",
+            format!(
+                "{transport} [保护] {acct_tag} {} 原子止盈止损部分失败（SL={:?}, TP={:?}），执行回滚",
+                sl_final.symbol, sl_final.status, tp_final.status
+            ),
+        );
         rollback_incomplete_tpsl_pair(deps, &exchange_id, &sl_final, &tp_final, "原子止盈止损部分失败").await;
         return Err(format!(
             "原子止盈止损保护单未完整生效（SL={:?}, TP={:?}）",
             sl_final.status, tp_final.status
         ));
     }
+    log(
+        deps,
+        "info",
+        format!(
+            "{transport} [保护] {acct_tag} {} [止盈止损已挂] SL 触发 {} / TP 触发 {}（#{} / #{}）",
+            sl_final.symbol,
+            sl_final.trigger_px.map(|v| format!("{v}")).unwrap_or_else(|| "—".into()),
+            tp_final.trigger_px.map(|v| format!("{v}")).unwrap_or_else(|| "—".into()),
+            crate::core::util::short_id(&sl_final.client_order_id),
+            crate::core::util::short_id(&tp_final.client_order_id),
+        ),
+    );
     Ok((sl_final, tp_final))
 }
 
@@ -2103,23 +2152,46 @@ async fn try_cleanup_zombie_submitted(
     if still_live {
         return None;
     }
+    let is_flat_tpsl_cleanup = label == "撤单清理"
+        && (updated.is_position_tpsl || updated.tpsl.is_some())
+        && deps.sync.get_live(account_id).is_some_and(|l| {
+            !l.positions.iter().any(|p| p.symbol == symbol && p.qty.abs() > 1e-12)
+        });
+    let reason = if is_flat_tpsl_cleanup {
+        "仓位已平，保护单已随平仓自动撤销并清理".to_string()
+    } else {
+        "交易所无此订单记录，已清理本地残留".to_string()
+    };
     if let Some(failed) = deps.orders.converge_zombie_order(
         &updated.client_order_id,
         now,
         15_000,
-        "交易所无此订单记录，已清理本地残留".to_string(),
+        reason,
     ) {
         deps.orders.clear_unknown_oid(&failed.client_order_id);
-        log(
-            deps,
-            "warn",
-            format!(
-                "{transport} {} {} {label}（{}）：交易所无记录，已标记为失败并移出委托",
-                deps.bus.account_tag_with_exchange(account_id, adapter.id()),
-                symbol,
-                crate::core::util::short_id(&failed.client_order_id)
-            ),
-        );
+        if is_flat_tpsl_cleanup {
+            log(
+                deps,
+                "info",
+                format!(
+                    "{transport} {} {} {label}（{}）：仓位已平，保护单已随平仓自动撤销并清理",
+                    deps.bus.account_tag_with_exchange(account_id, adapter.id()),
+                    symbol,
+                    crate::core::util::short_id(&failed.client_order_id)
+                ),
+            );
+        } else {
+            log(
+                deps,
+                "warn",
+                format!(
+                    "{transport} {} {} {label}（{}）：交易所无记录，已标记为失败并移出委托",
+                    deps.bus.account_tag_with_exchange(account_id, adapter.id()),
+                    symbol,
+                    crate::core::util::short_id(&failed.client_order_id)
+                ),
+            );
+        }
         return Some(failed);
     }
     if let Some(latest) = deps.orders.get(&updated.client_order_id) {
@@ -2268,7 +2340,7 @@ pub async fn cancel_order(
                     return Ok(updated);
                 }
             }
-            let (mut updated, is_unknown_oid) = crate::reconcile::reconcile_order_with_unknown_oid(
+            let (mut updated, is_unknown_oid) = crate::reconcile::reconcile_order_with_unknown_oid_quiet(
                 adapter.as_ref(),
                 &deps.orders,
                 Some(deps.sync.as_ref()),
@@ -5631,11 +5703,13 @@ mod prop_tests {
             catalog,
             bus,
         };
+        // With $10 available margin and unset leverage, conservative 5x fallback allows $40 (0.0005 * 80k)
+        // and rejects $400 (0.005 * 80k) instead of assuming 50x.
         assert!(crate::execution::preflight_validate_open_leg(
             &deps,
             "acc-preflight",
             "BTC",
-            0.005,
+            0.0005,
             80_000.0,
             false,
         )
@@ -5644,7 +5718,7 @@ mod prop_tests {
             &deps,
             "acc-preflight",
             "BTC",
-            0.01,
+            0.005,
             80_000.0,
             false,
         )
@@ -5707,14 +5781,14 @@ mod prop_tests {
         let leg_main = crate::execution::OpenLegPreflight {
             account_id: "acc-hl-main",
             symbol: "BTC",
-            quantity: 0.005,
+            quantity: 0.0005,
             price: 80_000.0,
             reduce_only: false,
         };
         let leg_ent = crate::execution::OpenLegPreflight {
             account_id: "acc-hl-entropy",
             symbol: "io:BTC",
-            quantity: 0.005,
+            quantity: 0.0005,
             price: 80_000.0,
             reduce_only: false,
         };
@@ -5723,18 +5797,18 @@ mod prop_tests {
         let leg_other = crate::execution::OpenLegPreflight {
             account_id: "acc-preflight",
             symbol: "BTC",
-            quantity: 0.005,
+            quantity: 0.0005,
             price: 80_000.0,
             reduce_only: false,
         };
         assert!(crate::execution::preflight_validate_open_pair(&deps, &leg_main, &leg_other).is_ok());
 
         let leg_main_ok = crate::execution::OpenLegPreflight {
-            quantity: 0.0025,
+            quantity: 0.00025,
             ..leg_main
         };
         let leg_ent_ok = crate::execution::OpenLegPreflight {
-            quantity: 0.0025,
+            quantity: 0.00025,
             ..leg_ent
         };
         assert!(crate::execution::preflight_validate_open_pair(&deps, &leg_main_ok, &leg_ent_ok).is_ok());

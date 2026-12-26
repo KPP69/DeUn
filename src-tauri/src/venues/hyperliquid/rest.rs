@@ -363,7 +363,7 @@ impl HyperliquidAdapter {
         None
     }
 
-    pub(super) fn log_position_drift(&self, old_ps: &[LivePosition], new_ps: &[LivePosition]) {
+    pub(super) fn log_position_drift(&self, source: &str, old_ps: &[LivePosition], new_ps: &[LivePosition]) {
         let mut syms: Vec<&str> = new_ps.iter().map(|p| p.symbol.as_str()).collect();
         for q in old_ps {
             if !syms.contains(&q.symbol.as_str()) {
@@ -382,7 +382,7 @@ impl HyperliquidAdapter {
                 self.log(
                     "warn",
                     format!(
-                        "[REST] {} 持仓对账偏差：{s} 本地 {o:+} → 快照 {n:+}",
+                        "{source} {} 持仓对账偏差：{s} 本地 {o:+} → 快照 {n:+}",
                         self.account_tag()
                     ),
                 );
@@ -443,7 +443,7 @@ impl HyperliquidAdapter {
         // D10 §6: flag drift bigger than one step (snapshot wins; log
         // only, never block or retry). Logged outside `self.live.write()`.
         if let Some(old_ps) = old_positions {
-            self.log_position_drift(&old_ps, &live.positions);
+            self.log_position_drift("[REST]", &old_ps, &live.positions);
         }
         self.bus.publish(AppEvent::AccountLive(live));
     }
@@ -821,7 +821,7 @@ impl HyperliquidAdapter {
         );
         if check_drift {
             if let Some(old_ps) = old_positions {
-                self.log_position_drift(&old_ps, &snap.positions);
+                self.log_position_drift("[REST]", &old_ps, &snap.positions);
             }
         }
         self.bus.publish(AppEvent::AccountLive(live));

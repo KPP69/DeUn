@@ -783,6 +783,7 @@ fn compute_pair_stats(
     fees_bps: f64,
     min_upper_bps: Option<f64>,
     min_lower_bps: Option<f64>,
+    damp_short_window: bool,
 ) -> PairWindowStats {
     let mut closes: Vec<f64> = points.iter().map(|p| p.1).collect();
     let midline = round1(median_in_place(&mut closes));
@@ -799,7 +800,8 @@ fn compute_pair_stats(
         lower,
     );
     let n = points.len();
-    let days = (n as f64 / 1440.0).max(1.0 / 1440.0);
+    let eff_n = if damp_short_window { n.max(120) } else { n };
+    let days = (eff_n as f64 / 1440.0).max(1.0 / 1440.0);
     let mut sell_hits = 0usize;
     let mut buy_hits = 0usize;
     let sell_thresh = min_upper_bps.filter(|v| v.is_finite() && *v > 0.0).unwrap_or(upper);
@@ -886,7 +888,7 @@ pub fn analyze_premium(
         .iter()
         .map(|r| (r.minute_ts, r.premium_close, r.sell_edge_max, r.buy_edge_max))
         .collect();
-    let stats = compute_pair_stats(&pts, now, fees_bps, None, None);
+    let stats = compute_pair_stats(&pts, now, fees_bps, None, None, false);
     if stats.drifting {
         warnings.push(format!(
             "中枢漂移 {:.1} bps（超阈值），当前暂停开新仓",
@@ -1013,7 +1015,7 @@ pub fn rolling_profile_with_thresholds(
                 ));
                 return None;
             }
-            let stats = compute_pair_stats(&pts, now, fees, Some(min_upper), Some(min_lower));
+            let stats = compute_pair_stats(&pts, now, fees, Some(min_upper), Some(min_lower), true);
             let qualified = stats.upper >= min_upper && stats.lower >= min_lower && !stats.drifting;
             let prof = RollingProfile {
                 midline_bps: stats.midline,
@@ -1190,7 +1192,7 @@ pub fn analyze_auto_pool(
             .iter()
             .map(|r| (r.minute_ts, r.premium_close, r.sell_edge_max, r.buy_edge_max))
             .collect();
-        let stats = compute_pair_stats(&pts, now, fees, Some(min_upper), Some(min_lower));
+        let stats = compute_pair_stats(&pts, now, fees, Some(min_upper), Some(min_lower), true);
         let tiers = compute_trigger_tiers(&stats.sell_rooms, &stats.buy_rooms, stats.days);
         let upper_ok = stats.upper >= min_upper;
         let lower_ok = stats.lower >= min_lower;

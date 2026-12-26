@@ -2442,3 +2442,52 @@ fn gate_24_rotation_cycle_writes_go_through_accounting_ssot() {
     );
 }
 
+/// Gate 25: Risk-reducing / write RPC calls in PopDEX must stay exempt from read cooldown.
+#[test]
+fn gate_25_popdex_write_rpc_exempt_from_read_cooldown() {
+    let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let src = std::fs::read_to_string(manifest_dir.join("src/venues/popdex/order.rs"))
+        .expect("read popdex/order.rs");
+    let prod = strip_test_code(&src);
+    assert!(
+        prod.contains("if !is_write") && prod.contains("self.check_cool()?"),
+        "PopDEX send_rpc_single must guard check_cool() behind `if !is_write`"
+    );
+}
+
+/// Gate 26: PopDEX WS position updates must pass through SyncWatermark (`accept_snapshot` + `note_ws_position_snapshot`).
+#[test]
+fn gate_26_popdex_ws_position_uses_sync_watermark() {
+    let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let src = std::fs::read_to_string(manifest_dir.join("src/venues/popdex/account_ws.rs"))
+        .expect("read popdex/account_ws.rs");
+    let prod = strip_test_code(&src);
+    assert!(
+        prod.contains("accept_snapshot"),
+        "PopDEX account_ws must check SyncWatermark::accept_snapshot before mutating positions"
+    );
+    assert!(
+        prod.contains("note_ws_position_snapshot"),
+        "PopDEX account_ws must record note_ws_position_snapshot on position updates"
+    );
+}
+
+/// Gate 27: Hyperliquid WS fills must record fill grace window and `log_position_drift` must label WS vs REST source.
+#[test]
+fn gate_27_hyperliquid_fill_grace_and_drift_source_label() {
+    let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let ws_src = std::fs::read_to_string(manifest_dir.join("src/venues/hyperliquid/account_ws.rs"))
+        .expect("read hyperliquid/account_ws.rs");
+    let rest_src = std::fs::read_to_string(manifest_dir.join("src/venues/hyperliquid/rest.rs"))
+        .expect("read hyperliquid/rest.rs");
+    let ws_prod = strip_test_code(&ws_src);
+    let rest_prod = strip_test_code(&rest_src);
+    assert!(
+        ws_prod.contains("note_fill_at"),
+        "Hyperliquid account_ws must call note_fill_at on live WS fills"
+    );
+    assert!(
+        rest_prod.contains("pub(super) fn log_position_drift") && rest_prod.contains("source: &str"),
+        "Hyperliquid log_position_drift must accept explicit source (&str) for [WS] vs [REST]"
+    );
+}

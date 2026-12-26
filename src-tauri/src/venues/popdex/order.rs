@@ -228,6 +228,9 @@ impl PopdexAdapter {
         params: Value,
         is_write: bool,
     ) -> VenueResult<Value> {
+        if !is_write {
+            self.check_cool()?;
+        }
         let body = serde_json::json!({
             "jsonrpc": "2.0",
             "id": 1,

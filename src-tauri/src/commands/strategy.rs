@@ -1686,17 +1686,12 @@ pub async fn analyze_pair_signals(
 
         let dispatch_status = if !pair.master_enabled {
             if pair.lease_symbol.is_some() {
-                "总关·护仓（只平不开）".to_string()
+                "总关 · 仅护仓".to_string()
             } else {
                 "整组暂停".to_string()
             }
-        } else if let Some(ref sym) = pair.lease_symbol {
-            let owner = match pair.lease_owner_kind.as_deref() {
-                Some("spread") => "均值回归",
-                Some("rotation") => "费率轮换",
-                _ => "子策略",
-            };
-            format!("锁仓运行 · {owner} 持有 {sym}")
+        } else if pair.lease_symbol.is_some() {
+            "锁仓运行".to_string()
         } else if rows.iter().any(|r| r.tier == "A") {
             "空仓竞标中".to_string()
         } else {

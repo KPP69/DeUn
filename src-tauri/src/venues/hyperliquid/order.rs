@@ -460,6 +460,8 @@ pub(crate) fn find_trigger_order_oid_in_open(
             !o.order_id.is_empty()
                 && o.symbol == symbol
                 && o.side.eq_ignore_ascii_case(side)
+                && (o.order_type.eq_ignore_ascii_case("trigger") || o.tpsl.is_some() || o.is_position_tpsl)
+                && o.reduce_only
                 && o.trigger_px.is_some_and(|p| (p - trigger_px).abs() <= tol)
         })
         .map(|o| o.order_id.clone())

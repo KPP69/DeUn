@@ -118,9 +118,10 @@ export default function RotationSignalView({ legs, report, focusSymbol, embedded
   const bestRow = report.bestSymbol ? (report.rows.find((r) => r.symbol === report.bestSymbol) ?? null) : null;
   const virtual = useFixedVirtualList(report.rows.length, 40, { threshold: hasExpandedRow ? Number.POSITIVE_INFINITY : 120, overscan: 12 });
   const rowRefs = useFocusSymbolScroll(report.rows, focusSymbol, virtual.scrollToIndex, setExpandedSymbol, undefined, virtual.containerRef);
+  const hasHolding = useMemo(() => report.rows.some((r) => r.isActiveHolding), [report.rows]);
   const tradableRanks = useMemo(() => {
     let rank = 0;
-    return report.rows.map((r) => (r.tradable ? ++rank : 0));
+    return report.rows.map((r) => (r.tradable && !r.isActiveHolding ? ++rank : 0));
   }, [report.rows]);
 
   return (
@@ -142,7 +143,7 @@ export default function RotationSignalView({ legs, report, focusSymbol, embedded
         </SignalKpiTile>
         <SignalKpiTile label="当前可交易" className={ROT_TILE_CLS}>
           <div className={`mt-1 num text-base font-semibold ${report.tradableCount > 0 ? "text-ds-up" : "text-ds-text-1"}`}>{report.tradableCount}</div>
-          <div className="mt-0.5 text-xs text-ds-text-3 truncate">拦截 {Math.max(0, report.totalCommon - report.tradableCount)} 个</div>
+          <div className="mt-0.5 text-xs text-ds-text-3 truncate">{hasHolding ? "含当前持仓 · " : ""}拦截 {Math.max(0, report.totalCommon - report.tradableCount)} 个</div>
         </SignalKpiTile>
         <SignalKpiTile label="首选最优标的" className={ROT_TILE_CLS}>
           <div
@@ -160,7 +161,7 @@ export default function RotationSignalView({ legs, report, focusSymbol, embedded
         </SignalKpiTile>
         <SignalKpiTile label="排序规则" className={ROT_TILE_CLS}>
           <div className="mt-1 text-base font-semibold text-ds-text-1 truncate">先保本，再 60/40</div>
-          <div className="mt-0.5 text-xs text-ds-text-3 truncate">仅缺盘口/深度时隐藏数值，无法回本如实显示负净年化</div>
+          <div className="mt-0.5 text-xs text-ds-text-3 truncate" title="仅缺盘口/深度时隐藏数值，无法回本如实显示负净年化">缺盘口/深度时隐藏数值</div>
         </SignalKpiTile>
       </div>
 
