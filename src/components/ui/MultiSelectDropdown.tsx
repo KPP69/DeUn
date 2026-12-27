@@ -24,6 +24,7 @@ export default function MultiSelectDropdown({
 }) {
   const selected = new Set(values);
   const enabledOptions = options.filter((o) => !o.disabled);
+  const disabledSelected = values.filter((v) => options.find((o) => o.value === v)?.disabled);
   const allSelected = enabledOptions.length > 0 && enabledOptions.every((o) => selected.has(o.value));
   const firstEnabledIdx = Math.max(0, options.findIndex((o) => !o.disabled));
   const { errId, btnRef, menuRef, open, highlight, setHighlight, openMenu, close, style } =
@@ -65,15 +66,15 @@ export default function MultiSelectDropdown({
           <button
             type="button"
             onClick={() => onChange([...new Set([...values, ...enabledOptions.map((o) => o.value)])])}
-            disabled={allSelected}
+            disabled={enabledOptions.length === 0 || allSelected}
             className="text-xs text-ds-accent hover:underline disabled:text-ds-text-disabled disabled:no-underline rounded-ds-xs ds-focus-ring"
           >
             全选
           </button>
           <button
             type="button"
-            onClick={() => onChange([])}
-            disabled={values.length === 0}
+            onClick={() => onChange(disabledSelected)}
+            disabled={values.length === disabledSelected.length}
             className="text-xs text-ds-text-2 hover:text-ds-text-1 disabled:text-ds-text-disabled rounded-ds-xs ds-focus-ring"
           >
             清空

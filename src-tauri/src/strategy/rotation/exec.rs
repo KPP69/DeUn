@@ -951,7 +951,10 @@ pub async fn tick_rotation_strategy(
 
     match state.phase {
         RotationPhase::Paused => {
-            cache.with_slot_mut(&inst.id, |s| s.wait_started_by_candidate.clear());
+            cache.with_slot_mut(&inst.id, |s| {
+                s.wait_started_by_candidate.clear();
+                s.opening_cancel_wait_since_ms = None;
+            });
             deps.exec
                 .streams
                 .release_all_for(&format!("strategy:{}", inst.id), "轮换暂停保护");

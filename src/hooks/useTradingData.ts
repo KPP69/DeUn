@@ -558,8 +558,6 @@ export function useTradingData(activeSegment: TradingSegment = "positions") {
   useEffect(() => {
     if (!lists.data) return;
     const { open: restOpen, failedAccountIds, failedErrors, todaySummary: restSummary, records: restRecords, fills: restFills, strategyRecords: restStratRecs, fillsError: restFillsError, strategyRecordsError: restStratError, startedAt } = lists.data;
-    if (restFillsError !== undefined) setFillsError(restFillsError);
-    if (restStratError !== undefined) setStrategyRecordsError(restStratError);
     if (failedAccountIds.size > 0) {
       const parts = [...failedAccountIds].map((id) => {
         const name = accountsRef.current.find((a) => a.id === id)?.label ?? id;
@@ -597,6 +595,8 @@ export function useTradingData(activeSegment: TradingSegment = "positions") {
     }
     if (shouldApplyRestFills(pollStartedAt, lastWsFillTriggerAtRef.current)) {
       fillsGenRef.current += 1;
+      if (restFillsError !== undefined) setFillsError(restFillsError);
+      if (restStratError !== undefined) setStrategyRecordsError(restStratError);
       if (restSummary !== null) {
         setTodaySummary((prev) => (sameTodaySummary(prev, restSummary) ? prev : restSummary));
       }
@@ -681,6 +681,7 @@ export function useTradingData(activeSegment: TradingSegment = "positions") {
               if (!unmountedRef.current && gen === fillsGenRef.current) {
                 setFills(next);
                 setFillsLoaded(true);
+                setFillsError(null);
               }
             }),
           );
@@ -691,6 +692,7 @@ export function useTradingData(activeSegment: TradingSegment = "positions") {
               if (!unmountedRef.current && gen === fillsGenRef.current) {
                 setStrategyRecords(next);
                 setStrategyRecordsLoaded(true);
+                setStrategyRecordsError(null);
               }
             }),
           );
@@ -714,8 +716,8 @@ export function useTradingData(activeSegment: TradingSegment = "positions") {
   const listsLoading =
     lists.loading &&
     (lists.data == null ||
-      (activeSegment === "records" && !strategyRecordsLoaded) ||
-      (activeSegment === "fills" && !fillsLoaded));
+      (activeSegment === "records" && !strategyRecordsLoaded && !strategyRecordsError) ||
+      (activeSegment === "fills" && !fillsLoaded && !fillsError));
   const strategyPairsData = useStrategyStore((s) => s.pairs);
   const strategyPairsRefreshing = useStrategyStore((s) => s.refreshing);
   const refreshStrategyStore = useStrategyStore((s) => s.refresh);

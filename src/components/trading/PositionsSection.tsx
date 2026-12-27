@@ -130,7 +130,7 @@ function summarizeGroupMetrics(rows: PositionRow[]) {
   const qtySummary = uniqueQtys.length === 1 ? uniqueQtys[0] : uniqueQtys.join(" / ");
   const notionals = rows.map((r) => Math.abs(r.qty * r.markPrice)).filter((n) => Number.isFinite(n) && n > 0);
   const avgNotional = notionals.length > 0 ? notionals.reduce((a, b) => a + b, 0) / notionals.length : 0;
-  return { netExposure, isHedged, qtySummary, avgNotional };
+  return { allQtyFinite, netExposure, isHedged, qtySummary, avgNotional };
 }
 
 function toggleKeyDown(e: React.KeyboardEvent, fn: () => void, selfOnly = false) {
@@ -183,7 +183,7 @@ function StrategyGroupCard({
 }) {
   const firstSym = rows[0]?.symbol ?? "";
   const baseSym = firstSym ? displaySymbol(firstSym) : (strat.activeSymbol ?? "—");
-  const { netExposure, isHedged, qtySummary, avgNotional } = summarizeGroupMetrics(rows);
+  const { allQtyFinite, netExposure, isHedged, qtySummary, avgNotional } = summarizeGroupMetrics(rows);
 
   return (
     <div className={`rounded-lg border ${hasWarn ? "border-ds-warn/45" : "border-ds-line"} bg-ds-panel overflow-x-auto`}>
@@ -211,7 +211,7 @@ function StrategyGroupCard({
               已对冲
             </span>
           ) : (
-            <Badge tone="warn">敞口 {netExposure > 0 ? "+" : ""}{fmtQty(netExposure)}</Badge>
+            <Badge tone="warn">敞口 {allQtyFinite ? `${netExposure > 0 ? "+" : ""}${fmtQty(netExposure)}` : "—"}</Badge>
           )}
         </div>
         <div className="num min-w-0 overflow-hidden">

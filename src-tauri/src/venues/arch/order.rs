@@ -106,13 +106,10 @@ fn merge_ioc_cancel_refresh(order: &mut Order, latest: &OrderInfo) {
     {
         order.average_fill_price = latest.average_fill_price;
     }
-    order.status = if matches!(
-        latest.status,
-        OrderStatus::Filled | OrderStatus::Canceled | OrderStatus::Rejected
-    ) {
-        latest.status
-    } else {
-        OrderStatus::Canceled
+    order.status = match latest.status {
+        OrderStatus::Filled | OrderStatus::Canceled => latest.status,
+        OrderStatus::Rejected if order.filled_quantity <= 0.0 => OrderStatus::Rejected,
+        _ => OrderStatus::Canceled,
     };
 }
 
@@ -1370,6 +1367,12 @@ mod tests {
         merge_ioc_cancel_refresh(&mut order, &lagging);
         assert!((order.filled_quantity - 0.4).abs() < 1e-9);
         assert_eq!(order.average_fill_price, Some(89_950.0));
+        assert_eq!(order.status, OrderStatus::Canceled);
+
+        // Inconsistent Rejected status with existing partial fill must stay Canceled, never Rejected.
+        let bad_rejected = make_info(0.0, None, OrderStatus::Rejected);
+        merge_ioc_cancel_refresh(&mut order, &bad_rejected);
+        assert!((order.filled_quantity - 0.4).abs() < 1e-9);
         assert_eq!(order.status, OrderStatus::Canceled);
 
         // Newer by-nonce response advances to full fill: must advance filled_quantity and adopt Filled.
