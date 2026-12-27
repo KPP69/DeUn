@@ -172,9 +172,10 @@ export default function TradingPage() {
         hasRecords: s.roundCount + s.rescueCount > 0,
       });
     }
+    void data.dayKey;
     const startMs = new Date().setHours(0, 0, 0, 0);
     return formatTodayRealizedCard(summarizeTodayStrategyRecords(data.strategyRecords, startMs));
-  }, [data.todaySummary, data.strategyRecords]);
+  }, [data.todaySummary, data.strategyRecords, data.dayKey]);
 
   const volumeCard = useMemo(() => formatTodayVolumeCard(data.todaySummary), [data.todaySummary]);
   const sharedListProps = { loading: data.listsLoading, error: data.listsError, onRetry: data.refresh, venueName: data.venueName };
@@ -227,8 +228,8 @@ export default function TradingPage() {
         {segment === "open" && (
           <OrdersSection {...sharedListProps} error={data.listsError ?? data.openOrdersError} openOrders={data.openOrders} tradeAccounts={data.tradeAccounts} labelOf={data.labelOf} cancelingIds={data.cancelingIds} onCancel={data.cancel} />
         )}
-        {segment === "records" && <StrategyRecordsSection {...sharedListProps} records={data.strategyRecords} />}
-        {segment === "fills" && <TradesSection {...sharedListProps} fills={data.fills} records={data.records} labelOf={data.labelOf} />}
+        {segment === "records" && <StrategyRecordsSection {...sharedListProps} error={data.listsError ?? data.strategyRecordsError} records={data.strategyRecords} />}
+        {segment === "fills" && <TradesSection {...sharedListProps} error={data.listsError ?? data.fillsError} fills={data.fills} records={data.records} labelOf={data.labelOf} />}
       </Suspense>
 
       {closeTarget !== null && (

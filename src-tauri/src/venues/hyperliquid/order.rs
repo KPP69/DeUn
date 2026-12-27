@@ -288,7 +288,7 @@ fn parse_fills(
             quantity: f64_from(&f["sz"]),
             fee: Some(f64_from(&f["fee"])),
             fee_currency: Some(f["feeToken"].as_str().unwrap_or("USDC").trim().to_string()),
-            timestamp: f["time"].as_i64().unwrap_or(0),
+            timestamp: crate::venues::common::to_ms(f["time"].as_i64().unwrap_or(0)),
         })
         .collect()
 }

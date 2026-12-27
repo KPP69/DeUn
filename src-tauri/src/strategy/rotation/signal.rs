@@ -422,10 +422,10 @@ pub fn evaluate_single_rotation_symbol(
             .unwrap_or_else(|| default_fees_for_exchange(ctx.exchange_b)),
         a_post_only: crate::venues::by_id(ctx.exchange_a)
             .map(|v| v.capabilities().post_only_orders)
-            .unwrap_or(true),
+            .unwrap_or(false),
         b_post_only: crate::venues::by_id(ctx.exchange_b)
             .map(|v| v.capabilities().post_only_orders)
-            .unwrap_or(true),
+            .unwrap_or(false),
     };
     let mut scratch = BookScratch::default();
     evaluate_rotation_symbol_inner(ctx, base.to_string(), inst_a, inst_b, meta, &mut scratch)
@@ -1084,10 +1084,10 @@ pub fn analyze_rotation_signals_with_pin(ctx: &RotationSignalCtx<'_>) -> Rotatio
     let fee_b = fees_b.unwrap_or_else(|| default_fees_for_exchange(exchange_b));
     let a_post_only = crate::venues::by_id(exchange_a)
         .map(|v| v.capabilities().post_only_orders)
-        .unwrap_or(true);
+        .unwrap_or(false);
     let b_post_only = crate::venues::by_id(exchange_b)
         .map(|v| v.capabilities().post_only_orders)
-        .unwrap_or(true);
+        .unwrap_or(false);
 
     let mut rows = Vec::new();
     let mut settle_carries: Vec<(f64, f64)> = Vec::new();

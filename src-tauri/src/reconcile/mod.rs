@@ -589,6 +589,7 @@ struct ReconcileSingleOutcome {
     order: OrderInfo,
     unknown_oid: bool,
     rate_limited: bool,
+    queried_ok: bool,
 }
 
 async fn reconcile_order_inner_with_unknown_oid(
@@ -632,6 +633,7 @@ async fn reconcile_order_single(
                     order: merged,
                     unknown_oid: false,
                     rate_limited: false,
+                    queried_ok: true,
                 };
             }
             let latest = if merged.filled_quantity > 0.0 && merged.average_fill_price.is_none() {
@@ -681,6 +683,7 @@ async fn reconcile_order_single(
                 order: latest,
                 unknown_oid: false,
                 rate_limited: false,
+                queried_ok: true,
             }
         }
         Err(err) => {
@@ -712,6 +715,7 @@ async fn reconcile_order_single(
                     .unwrap_or_else(|| info.clone()),
                 unknown_oid,
                 rate_limited,
+                queried_ok: false,
             }
         }
     }
@@ -1034,7 +1038,7 @@ pub async fn sync_open_orders_for_adapter(
                     );
                 }
             }
-        } else {
+        } else if res.queried_ok {
             orders.clear_unknown_oid(&record.client_order_id);
         }
     }
@@ -2872,5 +2876,61 @@ mod tests {
         );
         assert!(!changed_orders.is_empty(), "discovering missing order_id must mark merge_open_orders as changed");
         assert_eq!(orders2.get("cloid-discover").unwrap().order_id, "999001");
+    }
+
+    #[tokio::test]
+    async fn sync_open_orders_preserves_unknown_oid_strikes_on_transient_error() {
+        use crate::core::types::{Order, OrderRequest};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        struct FlakyUnknownAdapter {
+            step: AtomicUsize,
+        }
+        #[async_trait::async_trait]
+        impl ExchangeAdapter for FlakyUnknownAdapter {
+            fn id(&self) -> &str { "popdex" }
+            fn name(&self) -> &str { "PopDEX" }
+            async fn connect(&self) -> VenueResult<()> { Ok(()) }
+            async fn disconnect(&self) -> VenueResult<()> { Ok(()) }
+            async fn get_open_orders(&self, _account_id: &str) -> VenueResult<Vec<Order>> {
+                Ok(vec![])
+            }
+            async fn place_order(&self, _req: OrderRequest) -> VenueResult<Order> {
+                Err(VenueError::rejected("unused"))
+            }
+            async fn cancel_order(&self, _a: &str, _o: &str, _s: &str) -> VenueResult<()> {
+                Ok(())
+            }
+            async fn query_order_by_cloid(&self, _a: &str, _c: &str) -> VenueResult<OrderInfo> {
+                let s = self.step.fetch_add(1, Ordering::SeqCst);
+                if s == 2 {
+                    Err(VenueError::transport("transient 503"))
+                } else {
+                    Err(VenueError::rejected(UNKNOWN_OID.to_string()))
+                }
+            }
+        }
+        let orders = OrderStore::new();
+        let bus = EventBus::new(16);
+        let now = crate::core::util::now_ms();
+        orders.insert(OrderInfo {
+            order_id: "oid-flaky".into(),
+            client_order_id: "cloid-flaky".into(),
+            status: OrderStatus::Open,
+            quantity: 1.0,
+            remaining_quantity: 1.0,
+            created_at: now - 30_000,
+            updated_at: now - 30_000,
+            ..mk_order()
+        });
+        let adapter = FlakyUnknownAdapter { step: AtomicUsize::new(0) };
+        // Steps 0,1 = UNKNOWN_OID (2 strikes); Step 2 = transient 503 (must NOT reset); Steps 3,4,5 = UNKNOWN_OID (5 strikes -> converge)
+        for _ in 0..6 {
+            let _ = sync_open_orders_for_adapter(&adapter, &orders, None, &bus, "acc-1").await;
+        }
+        assert_eq!(
+            orders.get("cloid-flaky").unwrap().status,
+            OrderStatus::Canceled,
+            "transient REST error must not reset accumulated unknown_oid strikes"
+        );
     }
 }

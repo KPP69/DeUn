@@ -994,7 +994,7 @@ impl ArcusAdapter {
                 "orders": [sl_obj, tp_obj],
             });
             let body_str = serde_json::to_string(&body)
-                .map_err(|e| VenueError::transport(format!("配对保护单请求构造失败：{e}")))?;
+                .map_err(|e| VenueError::rejected(format!("配对保护单请求构造失败：{e}")))?;
             let v = self
                 .signed_post("/v1/batchPlaceOrders", &sl_msg, &body_str, ts)
                 .await?;
@@ -1070,7 +1070,7 @@ impl ArcusAdapter {
                     "orders": [order_obj],
                 });
                 let body_str = serde_json::to_string(&body)
-                    .map_err(|e| VenueError::transport(format!("触发单请求构造失败：{e}")))?;
+                    .map_err(|e| VenueError::rejected(format!("触发单请求构造失败：{e}")))?;
                 let v = self
                     .signed_post("/v1/batchPlaceOrders", &msg, &body_str, ts)
                     .await?;
@@ -1169,7 +1169,7 @@ impl ArcusAdapter {
                 body["clientId"] = json!(cid);
             }
             let body_str = serde_json::to_string(&body)
-                .map_err(|e| VenueError::transport(format!("下单请求构造失败：{e}")))?;
+                .map_err(|e| VenueError::rejected(format!("下单请求构造失败：{e}")))?;
             if let Some(waiter) = self.try_enqueue_ws_post("placeOrder", &msg, &body_str, ts)? {
                 drop(_write_guard);
                 let v = self.await_ws_post("placeOrder", waiter).await?;
@@ -1310,7 +1310,7 @@ impl ArcusAdapter {
             // The id field is named by `kind` ("clientId" / "orderId").
             body[kind] = json!(target_id);
             let body_str = serde_json::to_string(&body)
-                .map_err(|e| VenueError::transport(format!("撤单请求构造失败：{e}")))?;
+                .map_err(|e| VenueError::rejected(format!("撤单请求构造失败：{e}")))?;
             if let Some(waiter) = self.try_enqueue_ws_post("cancelOrder", &msg, &body_str, ts)? {
                 drop(_write_guard);
                 self.await_ws_post("cancelOrder", waiter).await?;
@@ -1518,7 +1518,9 @@ impl ArcusAdapter {
                 qty += sz;
             }
         }
-        Ok(if qty > 0.0 { Some(notional / qty) } else { None })
+        Ok((qty > 0.0)
+            .then(|| notional / qty)
+            .filter(|v| v.is_finite() && *v > 0.0))
     }
 
     /// Query by cloid (or hex server orderId imported from website openOrders):

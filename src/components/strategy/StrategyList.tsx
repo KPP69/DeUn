@@ -151,7 +151,7 @@ function SubStrategyRow({
         <Switch
           checked={v.enabled}
           disabled={togglingId === v.id || isDeleting}
-          label={v.enabled ? `停用策略 ${v.id}` : `启用策略 ${v.id}`}
+          label={v.enabled ? `停用策略 ${strategyKindShort(v.kind)} ${symbolLabel}` : `启用策略 ${strategyKindShort(v.kind)} ${symbolLabel}`}
           onChange={(next) => (next ? void onToggle(v, true) : onPending({ kind: "disableSub", pairId: pair.id, subId: v.id }))}
         />
       </div>

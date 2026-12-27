@@ -268,14 +268,25 @@ impl PopdexAdapter {
             });
         }
         if !status.is_success() {
-            return Err(VenueError::UnknownOutcome(format!(
+            let msg = format!(
                 "PopDEX RPC HTTP {}: {}",
                 status.as_u16(),
                 crate::venues::common::sanitize_http_error_body(&text, 200)
-            )));
+            );
+            return Err(if is_write {
+                VenueError::UnknownOutcome(msg)
+            } else {
+                VenueError::transport(msg)
+            });
         }
-        let v: Value = serde_json::from_str(&text)
-            .map_err(|e| VenueError::UnknownOutcome(format!("PopDEX RPC JSON 解析失败：{e}")))?;
+        let v: Value = serde_json::from_str(&text).map_err(|e| {
+            let msg = format!("PopDEX RPC JSON 解析失败：{e}");
+            if is_write {
+                VenueError::UnknownOutcome(msg)
+            } else {
+                VenueError::transport(msg)
+            }
+        })?;
         if let Some(err) = v.get("error").filter(|e| !e.is_null()) {
             let code = err["code"].as_i64().unwrap_or(-32000);
             let msg = err["message"].as_str().unwrap_or("unknown rpc error");

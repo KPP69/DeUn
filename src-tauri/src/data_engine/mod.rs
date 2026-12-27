@@ -1175,6 +1175,9 @@ impl DataEngine {
     /// Aggregate full-day trading summary from `trade_fills` and `strategy_records`
     /// starting at local midnight `start_ms` (eliminating frontend `limit: 200` truncation).
     pub fn get_today_trading_summary(&self, start_ms: i64) -> Result<TodayTradingSummary, String> {
+        if let Err(e) = self.flush_order_history() {
+            tracing::warn!("[today_summary] 查询前刷盘失败，继续读取已落库记录：{e}");
+        }
         let conn = self.lock();
         let mut out = TodayTradingSummary::default();
 
@@ -1213,8 +1216,12 @@ impl DataEngine {
                 .map_err(|e| format!("读取今日成交汇总失败：{e}"))?;
             for row in rows {
                 let json_str = row.map_err(|e| format!("解析成交 JSON 行失败：{e}"))?;
-                let Ok(fill) = serde_json::from_str::<crate::core::types::TradeInfo>(&json_str) else {
-                    continue;
+                let fill = match serde_json::from_str::<crate::core::types::TradeInfo>(&json_str) {
+                    Ok(f) => f,
+                    Err(e) => {
+                        tracing::warn!("[today_summary] 跳过无法解析的成交记录 JSON：{e}");
+                        continue;
+                    }
                 };
                 out.fill_count += 1;
                 let notional = if fill.price.is_finite() && fill.quantity.is_finite() {
@@ -2460,5 +2467,105 @@ mod writer_tx_tests {
             .await
             .expect("flush_order_history_async ok");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn get_today_trading_summary_aggregates_flushed_fills_and_strategy_records() {
+        let dir = std::env::temp_dir().join(format!(
+            "deun_today_summary_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        struct TempDirGuard(std::path::PathBuf);
+        impl Drop for TempDirGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _guard = TempDirGuard(dir.clone());
+        let paths = PortablePaths {
+            db_path: dir.join("summary.db"),
+            log_dir: dir.join("logs"),
+            vault_key_path: dir.join("vault.key"),
+            vault_enc_path: dir.join("vault.enc"),
+            data_dir: dir.clone(),
+            root: dir.clone(),
+        };
+        let db = DataEngine::open(paths).unwrap();
+        let midnight_ms = 1_700_000_000_000i64;
+
+        let make_fill = |tid: &str, ts: i64, price: f64, qty: f64, fee: Option<f64>, cur: Option<&str>| {
+            crate::core::types::TradeInfo {
+                trade_id: tid.to_string(),
+                order_id: "oid-1".to_string(),
+                client_order_id: "cloid-1".to_string(),
+                account_id: "acc-1".to_string(),
+                exchange_id: "hyperliquid".to_string(),
+                symbol: "BTC".to_string(),
+                side: "buy".to_string(),
+                price,
+                quantity: qty,
+                fee,
+                fee_currency: cur.map(|s| s.to_string()),
+                timestamp: ts,
+            }
+        };
+
+        // Queue async fills WITHOUT manual flush to prove get_today_trading_summary flushes first.
+        db.save_trade_fills(
+            "cloid-1",
+            false,
+            &[
+                // Yesterday: must be excluded
+                make_fill("t-old", midnight_ms - 1, 50_000.0, 1.0, Some(10.0), Some("USDC")),
+                // Today USD-pegged fee
+                make_fill("t-usd", midnight_ms + 100, 60_000.0, 0.5, Some(15.0), Some("USDC")),
+                // Today non-USD fee (ETH -> counted in volume & fee_missing_count, excluded from total_fee_usd)
+                make_fill("t-eth", midnight_ms + 200, 2_000.0, 2.0, Some(0.01), Some("ETH")),
+                // Today missing fee
+                make_fill("t-none", midnight_ms + 300, 100.0, 10.0, None, None),
+            ],
+        );
+
+        // Insert a malformed payload_json row and strategy records directly.
+        {
+            let conn = db.lock();
+            conn.execute(
+                "INSERT INTO trade_fills (trade_id, client_order_id, exchange_id, timestamp, payload_json) VALUES (?1, ?2, ?3, ?4, ?5)",
+                params!["corrupt:1", "cloid-bad", "hyperliquid", midnight_ms + 400, "{not-valid-json"],
+            )
+            .expect("insert corrupt row");
+            conn.execute(
+                "INSERT INTO strategy_records (id, strategy_id, strategy_kind, symbol, exchange_a, exchange_b, opened_at, closed_at, notional_usd, fee_usd, net_pnl_usd, return_pct, close_reason) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                params!["r-old", "s1", "rotation", "BTC", "hyperliquid", "lighter", midnight_ms - 5000, midnight_ms - 10, 1000.0, 0.0, 99.0, 9.9, "normal"],
+            )
+            .expect("insert old record");
+            conn.execute(
+                "INSERT INTO strategy_records (id, strategy_id, strategy_kind, symbol, exchange_a, exchange_b, opened_at, closed_at, notional_usd, fee_usd, net_pnl_usd, return_pct, close_reason) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                params!["r-1", "s1", "rotation", "BTC", "hyperliquid", "lighter", midnight_ms, midnight_ms + 1000, 1000.0, 0.5, 12.5, 1.25, "take_profit"],
+            )
+            .expect("insert normal record");
+            conn.execute(
+                "INSERT INTO strategy_records (id, strategy_id, strategy_kind, symbol, exchange_a, exchange_b, opened_at, closed_at, notional_usd, fee_usd, net_pnl_usd, return_pct, close_reason) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                params!["r-2", "s1", "rotation", "ETH", "hyperliquid", "lighter", midnight_ms, midnight_ms + 2000, 1000.0, 0.0, -2.5, -0.25, "orphan_flatten"],
+            )
+            .expect("insert rescue record");
+        }
+
+        let summary = db
+            .get_today_trading_summary(midnight_ms)
+            .expect("today summary ok");
+        assert_eq!(summary.fill_count, 3);
+        assert!((summary.volume_usd - (30_000.0 + 4_000.0 + 1_000.0)).abs() < 1e-6);
+        assert!((summary.total_fee_usd - 15.0).abs() < 1e-6);
+        assert_eq!(summary.fee_known_count, 1);
+        assert!((summary.fee_known_volume_usd - 30_000.0).abs() < 1e-6);
+        assert_eq!(summary.fee_missing_count, 2);
+        assert!((summary.realized_pnl_usd - 10.0).abs() < 1e-6);
+        assert_eq!(summary.round_count, 1);
+        assert_eq!(summary.rescue_count, 1);
     }
 }

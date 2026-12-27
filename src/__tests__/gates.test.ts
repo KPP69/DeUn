@@ -934,7 +934,7 @@ describe("Frontend repo-wide static & design gates", () => {
     const intervalStart = src.indexOf("setInterval(() => {");
     expect(intervalStart).toBeGreaterThan(-1);
     const intervalBlock = src.slice(intervalStart, intervalStart + 900);
-    expect(intervalBlock).toContain("manualAnalyzeInFlightRef.current");
+    expect(intervalBlock).toContain("manualAnalyzeInFlightRef.current > 0");
     expect(intervalBlock).not.toContain("++analyzeReqIdRef.current");
   });
 

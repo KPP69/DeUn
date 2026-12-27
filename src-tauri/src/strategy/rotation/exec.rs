@@ -376,10 +376,10 @@ fn compute_residual_flatten_tranche(
 fn venue_post_only_caps(exchange_a: &str, exchange_b: &str) -> (bool, bool) {
     let a = crate::venues::by_id(exchange_a)
         .map(|v| v.capabilities().post_only_orders)
-        .unwrap_or(true);
+        .unwrap_or(false);
     let b = crate::venues::by_id(exchange_b)
         .map(|v| v.capabilities().post_only_orders)
-        .unwrap_or(true);
+        .unwrap_or(false);
     (a, b)
 }
 
@@ -803,9 +803,39 @@ async fn resolve_leg_symbols_or_pause(
             state.phase = RotationPhase::Paused;
             state.resume_at_ms = None;
             state.last_reason = Some(reason);
+            cache.with_slot_mut(&inst.id, |slot| {
+                slot.opening_cancel_wait_since_ms = None;
+            });
             persist_and_cache(deps, cache, inst, state, ts).await;
             None
         }
+    }
+}
+
+/// Advance or clear the Opening recovery cancel-wait deadline without
+/// resetting it during transient REST observation outages (`auth_legs_present == false`).
+fn update_opening_cancel_wait(
+    started_ms: &mut Option<i64>,
+    decision: &OpeningRecoveryDecision,
+    auth_legs_present: bool,
+    all_cancels_ok: bool,
+    ts: i64,
+    cap_ms: i64,
+) -> Option<i64> {
+    if matches!(decision, OpeningRecoveryDecision::Wait) && !all_cancels_ok {
+        if !auth_legs_present {
+            return None;
+        }
+        let started = *started_ms.get_or_insert(ts);
+        let elapsed = ts.saturating_sub(started);
+        if elapsed >= cap_ms {
+            Some(elapsed)
+        } else {
+            None
+        }
+    } else {
+        *started_ms = None;
+        None
     }
 }
 
@@ -817,6 +847,9 @@ async fn reset_to_idle_and_persist(
     ts: i64,
 ) {
     state.phase = RotationPhase::Idle;
+    cache.with_slot_mut(&inst.id, |slot| {
+        slot.opening_cancel_wait_since_ms = None;
+    });
     release_rotation_lease_if_confirmed_flat(deps, inst);
     persist_and_cache(deps, cache, inst, state, ts).await;
 }
@@ -2639,28 +2672,25 @@ pub async fn tick_rotation_strategy(
                 let mut decision =
                     decide_opening_recovery(false, auth_legs, all_cancels_ok, step_a, step_b);
                 let mut abort_reason = "重启恢复时双腿均无持仓";
-                if matches!(decision, OpeningRecoveryDecision::Wait)
-                    && auth_legs.is_some()
-                    && !all_cancels_ok
-                {
-                    let elapsed = cache.with_slot_mut(&inst.id, |slot| {
-                        let started = *slot.opening_cancel_wait_since_ms.get_or_insert(ts);
-                        ts.saturating_sub(started)
-                    });
-                    if elapsed >= OPENING_CANCEL_WAIT_CAP_MS {
-                        tracing::warn!(
-                            strategy_id = %inst.id,
-                            symbol = %base_sym,
-                            elapsed_ms = elapsed,
-                            "开仓恢复撤单超时（仍双腿空仓，已释放锁仓；请核实交易所无残留挂单）"
-                        );
-                        decision = OpeningRecoveryDecision::OpenAborted;
-                        abort_reason = "开仓恢复撤单超时（仍双腿空仓，已释放锁仓，请核实交易所无残留挂单）";
-                    }
-                } else {
-                    cache.with_slot_mut(&inst.id, |slot| {
-                        slot.opening_cancel_wait_since_ms = None;
-                    });
+                let timed_out_ms = cache.with_slot_mut(&inst.id, |slot| {
+                    update_opening_cancel_wait(
+                        &mut slot.opening_cancel_wait_since_ms,
+                        &decision,
+                        auth_legs.is_some(),
+                        all_cancels_ok,
+                        ts,
+                        OPENING_CANCEL_WAIT_CAP_MS,
+                    )
+                });
+                if let Some(elapsed) = timed_out_ms {
+                    tracing::warn!(
+                        strategy_id = %inst.id,
+                        symbol = %base_sym,
+                        elapsed_ms = elapsed,
+                        "开仓恢复撤单超时（仍双腿空仓，已释放锁仓；请核实交易所无残留挂单）"
+                    );
+                    decision = OpeningRecoveryDecision::OpenAborted;
+                    abort_reason = "开仓恢复撤单超时（仍双腿空仓，已释放锁仓，请核实交易所无残留挂单）";
                 }
                 let ev = match decision {
                     OpeningRecoveryDecision::Wait => return,
@@ -9600,5 +9630,38 @@ mod tests {
             has_orphan_rollback: true,
         });
         assert!((rolled - 4.0).abs() < 1e-9, "expected 4.0, got {rolled}");
+    }
+
+    #[test]
+    fn opening_cancel_wait_timer_survives_transient_auth_legs_none() {
+        let mut started: Option<i64> = None;
+        let cap = 120_000i64;
+
+        // t=10_000: authoritative legs present, cancel failed -> starts timer at 10_000.
+        assert_eq!(
+            update_opening_cancel_wait(&mut started, &OpeningRecoveryDecision::Wait, true, false, 10_000, cap),
+            None
+        );
+        assert_eq!(started, Some(10_000));
+
+        // t=70_000: transient REST outage (auth_legs_present=false) -> must NOT clear started!
+        assert_eq!(
+            update_opening_cancel_wait(&mut started, &OpeningRecoveryDecision::Wait, false, false, 70_000, cap),
+            None
+        );
+        assert_eq!(started, Some(10_000));
+
+        // t=130_000: authoritative legs return, elapsed=120_000 >= cap -> triggers timeout!
+        assert_eq!(
+            update_opening_cancel_wait(&mut started, &OpeningRecoveryDecision::Wait, true, false, 130_000, cap),
+            Some(120_000)
+        );
+
+        // Once cancels succeed or decision leaves Wait -> resets timer cleanly.
+        assert_eq!(
+            update_opening_cancel_wait(&mut started, &OpeningRecoveryDecision::Wait, true, true, 131_000, cap),
+            None
+        );
+        assert_eq!(started, None);
     }
 }

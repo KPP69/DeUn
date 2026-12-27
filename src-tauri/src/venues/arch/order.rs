@@ -90,6 +90,32 @@ pub(crate) fn build_cancel_request_body(
     })
 }
 
+/// Merge a post-cancel `/v2/orders/by-nonce` refresh into the simulated-IOC
+/// [`Order`] without ever regressing `filled_quantity` on a lagging read.
+fn merge_ioc_cancel_refresh(order: &mut Order, latest: &OrderInfo) {
+    let prev_filled = order.filled_quantity;
+    if latest.filled_quantity.is_finite() {
+        order.filled_quantity = order.filled_quantity.max(latest.filled_quantity);
+    }
+    let fill_advanced_or_matched =
+        latest.filled_quantity.is_finite() && latest.filled_quantity >= prev_filled;
+    if latest
+        .average_fill_price
+        .is_some_and(|p| p.is_finite() && p > 0.0)
+        && (order.average_fill_price.is_none() || fill_advanced_or_matched)
+    {
+        order.average_fill_price = latest.average_fill_price;
+    }
+    order.status = if matches!(
+        latest.status,
+        OrderStatus::Filled | OrderStatus::Canceled | OrderStatus::Rejected
+    ) {
+        latest.status
+    } else {
+        OrderStatus::Canceled
+    };
+}
+
 /// Map an Arch HTTP refusal response (422 / 429 / 503 / 5xx) to `VenueError`.
 pub(crate) fn map_arch_http_error(status: reqwest::StatusCode, body: &str) -> VenueError {
     let code = status.as_u16();
@@ -674,20 +700,7 @@ impl ExchangeAdapter for ArchAdapter {
         drop(_guard);
         if ioc_canceled {
             match self.fetch_order_by_nonce(nonce, Some(&cloid)).await {
-                Ok(latest) => {
-                    order.filled_quantity = latest.filled_quantity;
-                    if latest.average_fill_price.is_some_and(|p| p > 0.0) {
-                        order.average_fill_price = latest.average_fill_price;
-                    }
-                    order.status = if matches!(
-                        latest.status,
-                        OrderStatus::Filled | OrderStatus::Canceled | OrderStatus::Rejected
-                    ) {
-                        latest.status
-                    } else {
-                        OrderStatus::Canceled
-                    };
-                }
+                Ok(latest) => merge_ioc_cancel_refresh(&mut order, &latest),
                 Err(e) => {
                     tracing::warn!(
                         account_id = %self.account_id,
@@ -1297,5 +1310,73 @@ mod tests {
                 msg
             } if msg.contains("rate_limited")
         ));
+    }
+
+    #[test]
+    fn ioc_cancel_refresh_never_regresses_filled_quantity() {
+        let mut order = Order {
+            order_id: "1001".into(),
+            client_order_id: "cloid-arch-ioc-1".into(),
+            exchange_id: "arch".into(),
+            account_id: "acc-1".into(),
+            symbol: "BTC".into(),
+            side: "buy".into(),
+            order_type: "ioc".into(),
+            status: OrderStatus::PartiallyFilled,
+            price: Some(90_000.0),
+            quantity: 1.0,
+            filled_quantity: 0.4,
+            average_fill_price: Some(89_950.0),
+            trigger_px: None,
+            tpsl: None,
+            reduce_only: false,
+            is_position_tpsl: false,
+            ts: 1000,
+        };
+
+        let make_info = |filled_quantity: f64, avg_px: Option<f64>, status: OrderStatus| OrderInfo {
+            order_id: "1001".into(),
+            client_order_id: "cloid-arch-ioc-1".into(),
+            exchange_id: "arch".into(),
+            account_id: "acc-1".into(),
+            symbol: "BTC".into(),
+            side: "buy".into(),
+            order_type: "ioc".into(),
+            status,
+            price: Some(90_000.0),
+            quantity: 1.0,
+            filled_quantity,
+            remaining_quantity: (1.0 - filled_quantity).max(0.0),
+            average_fill_price: avg_px,
+            trigger_px: None,
+            tpsl: None,
+            reduce_only: false,
+            is_position_tpsl: false,
+            created_at: 1000,
+            updated_at: 1000,
+            origin: "manual".into(),
+            error: None,
+        };
+
+        // Lagging by-nonce response reports 0.2 filled with a stale avg_px: must NOT regress filled_quantity or average_fill_price.
+        let lagging_stale_px = make_info(0.2, Some(88_000.0), OrderStatus::PartiallyFilled);
+        merge_ioc_cancel_refresh(&mut order, &lagging_stale_px);
+        assert!((order.filled_quantity - 0.4).abs() < 1e-9);
+        assert_eq!(order.average_fill_price, Some(89_950.0));
+        assert_eq!(order.status, OrderStatus::Canceled);
+
+        // Lagging by-nonce response reports 0.0 filled and Open: must NOT regress filled_quantity or average_fill_price.
+        let lagging = make_info(0.0, None, OrderStatus::Open);
+        merge_ioc_cancel_refresh(&mut order, &lagging);
+        assert!((order.filled_quantity - 0.4).abs() < 1e-9);
+        assert_eq!(order.average_fill_price, Some(89_950.0));
+        assert_eq!(order.status, OrderStatus::Canceled);
+
+        // Newer by-nonce response advances to full fill: must advance filled_quantity and adopt Filled.
+        let filled = make_info(1.0, Some(89_980.0), OrderStatus::Filled);
+        merge_ioc_cancel_refresh(&mut order, &filled);
+        assert!((order.filled_quantity - 1.0).abs() < 1e-9);
+        assert_eq!(order.average_fill_price, Some(89_980.0));
+        assert_eq!(order.status, OrderStatus::Filled);
     }
 }

@@ -23,12 +23,16 @@ export default function MultiSelectDropdown({
   error?: string;
 }) {
   const selected = new Set(values);
-  const allSelected = options.length > 0 && values.length === options.length;
+  const enabledOptions = options.filter((o) => !o.disabled);
+  const allSelected = enabledOptions.length > 0 && enabledOptions.every((o) => selected.has(o.value));
+  const firstEnabledIdx = Math.max(0, options.findIndex((o) => !o.disabled));
   const { errId, btnRef, menuRef, open, highlight, setHighlight, openMenu, close, style } =
-    useDropdownMenu({ disabled, onOpen: useCallback(() => setHighlight(0), []) });
+    useDropdownMenu({ disabled, onOpen: useCallback(() => setHighlight(firstEnabledIdx), [firstEnabledIdx]) });
 
-  const toggle = (value: string) =>
+  const toggle = (value: string) => {
+    if (options.find((o) => o.value === value)?.disabled) return;
     onChange(selected.has(value) ? values.filter((v) => v !== value) : [...values, value]);
+  };
 
   return (
     <span className="block">
@@ -48,7 +52,11 @@ export default function MultiSelectDropdown({
             setHighlight,
             openMenu,
             confirmSpace: true,
-            onConfirm: () => options[highlight] && toggle(options[highlight].value),
+            isDisabled: (i) => Boolean(options[i]?.disabled),
+            onConfirm: () => {
+              const opt = options[highlight];
+              if (opt && !opt.disabled) toggle(opt.value);
+            },
           })
         }
       />
@@ -56,7 +64,7 @@ export default function MultiSelectDropdown({
         <div className="flex items-center justify-between px-3 py-1.5 border-b border-ds-line">
           <button
             type="button"
-            onClick={() => onChange(options.map((o) => o.value))}
+            onClick={() => onChange([...new Set([...values, ...enabledOptions.map((o) => o.value)])])}
             disabled={allSelected}
             className="text-xs text-ds-accent hover:underline disabled:text-ds-text-disabled disabled:no-underline rounded-ds-xs ds-focus-ring"
           >
@@ -79,10 +87,14 @@ export default function MultiSelectDropdown({
               type="button"
               role="option"
               aria-selected={isChecked}
-              onMouseEnter={() => setHighlight(i)}
-              onClick={() => toggle(o.value)}
-              className={`w-full text-left flex items-center gap-2 px-3 py-1.5 cursor-pointer text-[13px] text-ds-text-1 transition-colors duration-ds-fast ${
-                i === highlight ? "bg-ds-hover" : isChecked ? "bg-ds-accent-soft/10" : ""
+              aria-disabled={o.disabled || undefined}
+              disabled={o.disabled}
+              onMouseEnter={() => { if (!o.disabled) setHighlight(i); }}
+              onClick={() => { if (!o.disabled) toggle(o.value); }}
+              className={`w-full text-left flex items-center gap-2 px-3 py-1.5 text-[13px] transition-colors duration-ds-fast ${
+                o.disabled
+                  ? "opacity-50 cursor-not-allowed text-ds-text-3"
+                  : `cursor-pointer text-ds-text-1 ${i === highlight ? "bg-ds-hover" : isChecked ? "bg-ds-accent-soft/10" : ""}`
               }`}
             >
               <span

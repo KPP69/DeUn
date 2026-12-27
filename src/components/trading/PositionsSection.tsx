@@ -120,9 +120,13 @@ function legFundingRateBps(strat: StrategyView, p: PositionRow): number | null {
 }
 
 function summarizeGroupMetrics(rows: PositionRow[]) {
-  const netExposure = rows.reduce((s, r) => s + (r.side === "long" ? Math.abs(r.qty) : -Math.abs(r.qty)), 0);
-  const isHedged = rows.length >= 2 && Math.abs(netExposure) < 1e-6;
-  const uniqueQtys = [...new Set(rows.map((r) => fmtQty(Math.abs(r.qty))))];
+  const allQtyFinite = rows.every((r) => Number.isFinite(r.qty));
+  const netExposure = rows.reduce((s, r) => {
+    const q = Number.isFinite(r.qty) ? Math.abs(r.qty) : 0;
+    return s + (r.side === "long" ? q : -q);
+  }, 0);
+  const isHedged = allQtyFinite && rows.length >= 2 && Math.abs(netExposure) < 1e-6;
+  const uniqueQtys = [...new Set(rows.map((r) => (Number.isFinite(r.qty) ? fmtQty(Math.abs(r.qty)) : "—")))];
   const qtySummary = uniqueQtys.length === 1 ? uniqueQtys[0] : uniqueQtys.join(" / ");
   const notionals = rows.map((r) => Math.abs(r.qty * r.markPrice)).filter((n) => Number.isFinite(n) && n > 0);
   const avgNotional = notionals.length > 0 ? notionals.reduce((a, b) => a + b, 0) / notionals.length : 0;
@@ -398,7 +402,7 @@ function RotationGroupCard({
   onRequestClose: (strat: StrategyView) => void;
 }) {
   const live = strat.rotationLive ?? null;
-  const pricePnl = rows.reduce((s, r) => s + r.unrealizedPnl, 0);
+  const pricePnl = rows.reduce((s, r) => s + (Number.isFinite(r.unrealizedPnl) ? r.unrealizedPnl : 0), 0);
   const rawFunding = live?.accruedFundingUsd;
   const hasFunding = rawFunding != null && Number.isFinite(rawFunding);
   const accruedFunding = hasFunding ? rawFunding : 0;
@@ -409,11 +413,17 @@ function RotationGroupCard({
   const holdText = fmtHoldDuration(live?.openedAtMs, nowMs);
   const settleText = fmtNextSettlement(live?.nextFundingTimeMs, nowMs);
 
-  const marks = rows.map((r) => r.markPrice).filter((px) => px > 0);
+  const marks = rows.map((r) => r.markPrice).filter((px) => Number.isFinite(px) && px > 0);
   const avgMark = marks.length > 0 ? marks.reduce((a, b) => a + b, 0) / marks.length : null;
   const corrLow = live?.corridorLowerPx ?? null;
   const corrHigh = live?.corridorUpperPx ?? null;
-  const hasCorridor = corrLow != null && corrHigh != null && avgMark != null && corrHigh > corrLow;
+  const hasCorridor =
+    corrLow != null &&
+    corrHigh != null &&
+    Number.isFinite(corrLow) &&
+    Number.isFinite(corrHigh) &&
+    avgMark != null &&
+    corrHigh > corrLow;
   const corrPct = hasCorridor ? Math.max(3, Math.min(97, ((avgMark - corrLow) / (corrHigh - corrLow)) * 100)) : null;
   const nearEdge = corrPct != null && (corrPct > 88 || corrPct < 12);
   const rawNetApr = live?.netAprPct != null && Number.isFinite(live.netAprPct) ? live.netAprPct : null;
@@ -536,7 +546,7 @@ function SpreadGroupCard({
   closingStrategyId: string | null;
   onRequestClose: (strat: StrategyView) => void;
 }) {
-  const netPnl = rows.reduce((s, r) => s + r.unrealizedPnl, 0);
+  const netPnl = rows.reduce((s, r) => s + (Number.isFinite(r.unrealizedPnl) ? r.unrealizedPnl : 0), 0);
   const { avgNotional } = summarizeGroupMetrics(rows);
   const targetBps = strat.spreadLive?.midlineBps ?? null;
   const spread = computeSpreadMetrics(rows, targetBps, strat);
@@ -614,7 +624,7 @@ function ManualGroupCard({
   cancelingIds: ReadonlySet<string>;
   onCancel: (o: OrderInfo) => void;
 }) {
-  const totalFmt = fmtSignedUsd(rows.reduce((s, r) => s + r.unrealizedPnl, 0), true);
+  const totalFmt = fmtSignedUsd(rows.reduce((s, r) => s + (Number.isFinite(r.unrealizedPnl) ? r.unrealizedPnl : 0), 0), true);
   return (
     <div className="rounded-lg border border-ds-line bg-ds-panel overflow-x-auto">
       <div

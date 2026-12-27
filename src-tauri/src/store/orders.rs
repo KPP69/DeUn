@@ -231,7 +231,7 @@ impl OrderStore {
                 f.client_order_id.clone()
             };
             let entry = initial_fills.entry(key).or_default();
-            if !entry.iter().any(|e| e.trade_id == f.trade_id) {
+            if !entry.iter().any(|e| e.trade_id == f.trade_id && e.side == f.side) {
                 entry.push(f);
                 initial_fill_rows += 1;
             }
@@ -1503,14 +1503,34 @@ impl OrderStore {
         cur_rows
     }
 
+    /// Re-acquire `core` before `fills` when a concurrent writer crossed the
+    /// fill cap between pre-check and write lock, preserving `core -> fills`
+    /// lock order while protecting active orders from eviction.
+    fn prune_fills_with_active_snapshot(&self, keep_key: &str) {
+        let active = self.active_order_cloids();
+        let mut ledger = crate::core::util::write_recover(&self.fills);
+        let total_rows = self
+            .total_fill_rows
+            .load(std::sync::atomic::Ordering::Relaxed);
+        if ledger.fills.len() > MAX_FILL_BUCKETS || total_rows > MAX_FILL_ROWS {
+            let next_rows =
+                Self::prune_fills_locked(&mut ledger.fills, &active, keep_key, total_rows);
+            self.total_fill_rows
+                .store(next_rows, std::sync::atomic::Ordering::Release);
+        }
+    }
+
     fn upsert_fills_inner(&self, cloid: &str, fills: Vec<TradeInfo>, always_compute_vwap: bool) {
         if fills.is_empty() {
             return;
         }
         let replace_local = fills.iter().any(|f| !f.trade_id.starts_with("local:"));
         let active_cloids = if self.has_fills.load(std::sync::atomic::Ordering::Acquire) {
-            let need_active =
-                crate::core::util::read_recover(&self.fills).fills.len() >= MAX_FILL_BUCKETS;
+            let total_rows = self
+                .total_fill_rows
+                .load(std::sync::atomic::Ordering::Acquire);
+            let need_active = total_rows.saturating_add(fills.len()) > MAX_FILL_ROWS
+                || crate::core::util::read_recover(&self.fills).fills.len() >= MAX_FILL_BUCKETS;
             if need_active {
                 Some(self.active_order_cloids())
             } else {
@@ -1522,6 +1542,7 @@ impl OrderStore {
         let mut added = Vec::new();
         let mut removed_local = false;
         let mut real_vwap: Option<f64> = None;
+        let mut needs_deferred_prune = false;
         {
             let mut ledger = crate::core::util::write_recover(&self.fills);
             self.has_fills
@@ -1553,13 +1574,18 @@ impl OrderStore {
                 real_vwap = vwap_of_real_fills(entry);
             }
             if ledger.fills.len() > MAX_FILL_BUCKETS || total_rows > MAX_FILL_ROWS {
-                let empty = HashSet::new();
-                let active_ref = active_cloids.as_ref().unwrap_or(&empty);
-                total_rows =
-                    Self::prune_fills_locked(&mut ledger.fills, active_ref, cloid, total_rows);
+                if let Some(ref active_ref) = active_cloids {
+                    total_rows =
+                        Self::prune_fills_locked(&mut ledger.fills, active_ref, cloid, total_rows);
+                } else {
+                    needs_deferred_prune = true;
+                }
             }
             self.total_fill_rows
                 .store(total_rows, std::sync::atomic::Ordering::Release);
+        }
+        if needs_deferred_prune {
+            self.prune_fills_with_active_snapshot(cloid);
         }
         if !added.is_empty() || (replace_local && removed_local) {
             if let Some(db) = &self.db {
@@ -1588,14 +1614,18 @@ impl OrderStore {
             return;
         }
         let active_cloids = {
-            let need_active =
-                crate::core::util::read_recover(&self.fills).fills.len() >= MAX_FILL_BUCKETS;
+            let total_rows = self
+                .total_fill_rows
+                .load(std::sync::atomic::Ordering::Acquire);
+            let need_active = total_rows.saturating_add(1) > MAX_FILL_ROWS
+                || crate::core::util::read_recover(&self.fills).fills.len() >= MAX_FILL_BUCKETS;
             if need_active {
                 Some(self.active_order_cloids())
             } else {
                 None
             }
         };
+        let mut needs_deferred_prune = false;
         let stored = {
             let mut ledger = crate::core::util::write_recover(&self.fills);
             self.has_fills
@@ -1612,18 +1642,20 @@ impl OrderStore {
             entry.push(fill.clone());
             total_rows = total_rows.saturating_sub(old_len).saturating_add(1);
             if ledger.fills.len() > MAX_FILL_BUCKETS || total_rows > MAX_FILL_ROWS {
-                let empty = HashSet::new();
-                total_rows = Self::prune_fills_locked(
-                    &mut ledger.fills,
-                    active_cloids.as_ref().unwrap_or(&empty),
-                    cloid,
-                    total_rows,
-                );
+                if let Some(ref active_ref) = active_cloids {
+                    total_rows =
+                        Self::prune_fills_locked(&mut ledger.fills, active_ref, cloid, total_rows);
+                } else {
+                    needs_deferred_prune = true;
+                }
             }
             self.total_fill_rows
                 .store(total_rows, std::sync::atomic::Ordering::Release);
             true
         };
+        if needs_deferred_prune {
+            self.prune_fills_with_active_snapshot(cloid);
+        }
         if stored {
             if let Some(db) = &self.db {
                 db.save_trade_fills(cloid, true, &[fill]);
@@ -4757,5 +4789,142 @@ mod prop_tests {
             1.0,
         ));
         assert!(empty_prev.is_none());
+    }
+
+    #[test]
+    fn prune_fills_protects_active_order_when_total_rows_exceeds_cap() {
+        let store = OrderStore::new();
+        let active_cloid = "cloid-active-protected";
+        store.insert(OrderInfo {
+            exchange_id: "hyperliquid".into(),
+            account_id: "acc-1".into(),
+            symbol: "BTC".into(),
+            side: "buy".into(),
+            order_type: "limit".into(),
+            price: Some(90_000.0),
+            quantity: 10.0,
+            filled_quantity: 1.0,
+            remaining_quantity: 9.0,
+            average_fill_price: Some(90_000.0),
+            status: OrderStatus::PartiallyFilled,
+            order_id: "oid-active".into(),
+            client_order_id: active_cloid.into(),
+            reduce_only: false,
+            tpsl: None,
+            trigger_px: None,
+            origin: "manual".into(),
+            created_at: 1,
+            updated_at: 1,
+            is_position_tpsl: false,
+            error: None,
+        });
+
+        // Give the active order the oldest timestamp so it would be evicted first if active_cloids were empty.
+        store.record_fills(
+            active_cloid,
+            vec![crate::core::types::TradeInfo {
+                trade_id: "active-t1".into(),
+                order_id: "oid-active".into(),
+                client_order_id: active_cloid.into(),
+                account_id: "acc-1".into(),
+                exchange_id: "hyperliquid".into(),
+                symbol: "BTC".into(),
+                side: "buy".into(),
+                price: 90_000.0,
+                quantity: 1.0,
+                fee: Some(1.0),
+                fee_currency: Some("USDC".into()),
+                timestamp: 1,
+            }],
+        );
+
+        // Insert 20 terminal buckets x 220 rows = 4,400 rows (> MAX_FILL_ROWS=4096, < MAX_FILL_BUCKETS=2048).
+        for b in 0..20usize {
+            let cloid = format!("cloid-term-{b}");
+            let batch: Vec<crate::core::types::TradeInfo> = (0..220usize)
+                .map(|i| crate::core::types::TradeInfo {
+                    trade_id: format!("t-{b}-{i}"),
+                    order_id: format!("oid-{b}"),
+                    client_order_id: cloid.clone(),
+                    account_id: "acc-1".into(),
+                    exchange_id: "hyperliquid".into(),
+                    symbol: "ETH".into(),
+                    side: "buy".into(),
+                    price: 3_000.0,
+                    quantity: 0.01,
+                    fee: Some(0.01),
+                    fee_currency: Some("USDC".into()),
+                    timestamp: 1_000 + (b as i64) * 1000 + (i as i64),
+                })
+                .collect();
+            store.record_fills(&cloid, batch);
+        }
+
+        let active_fills: Vec<_> = store
+            .list_fills()
+            .into_iter()
+            .filter(|f| f.client_order_id == active_cloid)
+            .collect();
+        assert_eq!(
+            active_fills.len(),
+            1,
+            "active order fills must never be evicted when total_rows > MAX_FILL_ROWS"
+        );
+        assert_eq!(active_fills[0].trade_id, "active-t1");
+    }
+
+    #[test]
+    fn with_runtime_preserves_dual_side_self_trade_fills() {
+        let dir = std::env::temp_dir().join(format!(
+            "deun_hydrate_self_trade_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        struct TempDirGuard(std::path::PathBuf);
+        impl Drop for TempDirGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _guard = TempDirGuard(dir.clone());
+        let paths = crate::portable::PortablePaths {
+            db_path: dir.join("hydrate.db"),
+            log_dir: dir.join("logs"),
+            vault_key_path: dir.join("vault.key"),
+            vault_enc_path: dir.join("vault.enc"),
+            data_dir: dir.clone(),
+            root: dir.clone(),
+        };
+        let db = std::sync::Arc::new(crate::data_engine::DataEngine::open(paths).unwrap());
+
+        let buy_leg = crate::core::types::TradeInfo {
+            trade_id: "self-999".into(),
+            order_id: "oid-self".into(),
+            client_order_id: "cloid-self".into(),
+            account_id: "acc-1".into(),
+            exchange_id: "lighter".into(),
+            symbol: "BTC".into(),
+            side: "buy".into(),
+            price: 90_000.0,
+            quantity: 0.1,
+            fee: Some(0.0),
+            fee_currency: Some("USDC".into()),
+            timestamp: 2_000,
+        };
+        let mut sell_leg = buy_leg.clone();
+        sell_leg.side = "sell".into();
+        db.save_trade_fills("cloid-self", false, &[buy_leg, sell_leg]);
+        db.flush_order_history().expect("flush self-trade fills");
+
+        let hydrated = OrderStore::with_runtime(db, crate::bus::EventBus::new(16));
+        let fills: Vec<_> = hydrated
+            .list_fills()
+            .into_iter()
+            .filter(|f| f.client_order_id == "cloid-self")
+            .collect();
+        assert_eq!(fills.len(), 2, "both buy and sell legs of self-trade must survive restart hydration");
     }
 }

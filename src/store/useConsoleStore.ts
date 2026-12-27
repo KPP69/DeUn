@@ -284,6 +284,7 @@ export const useConsoleStore = create<S>((set) => ({
     }),
   setConsoleHeight: (height) =>
     set((s) => {
+      if (!Number.isFinite(height)) return s;
       const clamped = Math.min(MAX_CONSOLE_HEIGHT, Math.max(MIN_CONSOLE_HEIGHT, height));
       return s.consoleHeight === clamped ? s : { consoleHeight: clamped };
     }),

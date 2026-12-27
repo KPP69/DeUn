@@ -550,4 +550,59 @@ mod tests {
         assert_eq!(stored.trigger_px, Some(88000.0));
         assert!(stored.reduce_only);
     }
+
+    #[test]
+    fn position_frame_with_parse_error_fails_closed_without_mutating_snapshot() {
+        let adapter = test_adapter();
+        adapter.running.store(true, std::sync::atomic::Ordering::SeqCst);
+        adapter.rest_ok.store(true, std::sync::atomic::Ordering::SeqCst);
+
+        // Seed an active BTCUSDT long position first.
+        let seed_frame = serde_json::json!({
+            "arg": { "walletId": adapter.wallet_hex, "topic": "position" },
+            "data": [{
+                "category": "Futures",
+                "symbol": "BTCUSDT",
+                "holdQty": "0.5",
+                "positionSide": "Long",
+                "avgOpenPrice": "90000",
+                "markPrice": "90500",
+                "unPnl": "250.0",
+                "liquidationPrice": "75000",
+                "initialMargin": "4500",
+                "symbolLeverage": "10",
+                "marginMode": "Cross"
+            }]
+        })
+        .to_string();
+        adapter.on_ws_text(&seed_frame).expect("seed frame ok");
+
+        // Send a mixed frame: one valid close row + one malformed row (non-numeric holdQty).
+        // Fail-closed invariant: the entire frame must be rejected without mutating existing positions.
+        let bad_frame = serde_json::json!({
+            "arg": { "walletId": adapter.wallet_hex, "topic": "position" },
+            "data": [
+                {
+                    "category": "Futures",
+                    "symbol": "BTCUSDT",
+                    "holdQty": "0",
+                    "positionSide": "Long"
+                },
+                {
+                    "category": "Futures",
+                    "symbol": "ETHUSDT",
+                    "holdQty": "not-a-number",
+                    "positionSide": "Short"
+                }
+            ]
+        })
+        .to_string();
+        adapter.on_ws_text(&bad_frame).expect("bad frame returns Ok(None) fail-closed");
+
+        let live = adapter.live.read().unwrap();
+        let entry = live.get(&adapter.account_id).expect("live entry preserved");
+        assert_eq!(entry.positions.len(), 1, "fail-closed frame must not drop BTCUSDT");
+        assert_eq!(entry.positions[0].symbol, "BTCUSDT");
+        assert!((entry.positions[0].qty - 0.5).abs() < 1e-9);
+    }
 }

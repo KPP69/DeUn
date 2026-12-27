@@ -901,10 +901,10 @@ pub fn save_rotation_strategy(
         use rotation::MakerLegMode;
         let a_post_only = crate::venues::by_id(&input.leg_a.exchange_id)
             .map(|v| v.capabilities().post_only_orders)
-            .unwrap_or(true);
+            .unwrap_or(false);
         let b_post_only = crate::venues::by_id(&input.leg_b.exchange_id)
             .map(|v| v.capabilities().post_only_orders)
-            .unwrap_or(true);
+            .unwrap_or(false);
         match input.params.maker_leg_mode {
             MakerLegMode::LegA if !a_post_only => {
                 return Err(format!(

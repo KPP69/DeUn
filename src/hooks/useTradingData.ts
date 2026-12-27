@@ -493,6 +493,9 @@ export function useTradingData(activeSegment: TradingSegment = "positions") {
     const needFills = seg === "fills";
     const needStrategyRecords = seg === "records";
     const startMs = localMidnightMs();
+    let recordsError: string | null = null;
+    let fillsFetchError: string | null = null;
+    let strategyRecordsFetchError: string | null = null;
     const [{ open, failedAccountIds, failedErrors }, todaySummary, records, fills, strategyRecords] = await Promise.all([
       fetchOpenOrdersSafe(ids),
       api.getTodayTradingSummary(startMs).catch((e) => {
@@ -500,21 +503,40 @@ export function useTradingData(activeSegment: TradingSegment = "positions") {
         useConsoleStore.getState().addLog({ ts: Date.now(), level: "warn", source: "交易", message: `拉取今日交易汇总失败：${message}` });
         return null as TodayTradingSummary | null;
       }),
-      needFills ? api.listOrderRecords({ limit: 200 }) : Promise.resolve(null as OrderInfo[] | null),
-      needFills ? api.listOrderFills({ limit: 200 }) : Promise.resolve(null as TradeInfo[] | null),
+      needFills
+        ? api.listOrderRecords({ limit: 200 }).catch((e) => {
+            const message = typeof e === "string" ? e : e instanceof Error ? e.message : "未知错误";
+            recordsError = message;
+            useConsoleStore.getState().addLog({ ts: Date.now(), level: "warn", source: "交易", message: `拉取历史订单失败：${message}` });
+            return null as OrderInfo[] | null;
+          })
+        : Promise.resolve(null as OrderInfo[] | null),
+      needFills
+        ? api.listOrderFills({ limit: 200 }).catch((e) => {
+            const message = typeof e === "string" ? e : e instanceof Error ? e.message : "未知错误";
+            fillsFetchError = message;
+            useConsoleStore.getState().addLog({ ts: Date.now(), level: "warn", source: "交易", message: `拉取成交明细失败：${message}` });
+            return null as TradeInfo[] | null;
+          })
+        : Promise.resolve(null as TradeInfo[] | null),
       needStrategyRecords
         ? api.listStrategyRecords(200).catch((e) => {
             const message = typeof e === "string" ? e : e instanceof Error ? e.message : "未知错误";
+            strategyRecordsFetchError = message;
             useConsoleStore.getState().addLog({ ts: Date.now(), level: "warn", source: "交易", message: `拉取策略记录失败：${message}` });
             return null as StrategyRecord[] | null;
           })
         : Promise.resolve(null as StrategyRecord[] | null),
     ]);
-    return { open, failedAccountIds, failedErrors, todaySummary, records, fills, strategyRecords, startedAt };
+    const fillsError = needFills ? (fillsFetchError ?? recordsError) : undefined;
+    const strategyRecordsError = needStrategyRecords ? strategyRecordsFetchError : undefined;
+    return { open, failedAccountIds, failedErrors, todaySummary, records, fills, strategyRecords, fillsError, strategyRecordsError, startedAt };
   }, [accountIdsKey, tradableKey, activeSegment, dayKey]);
 
   const [openOrders, setOpenOrders] = useState<OrderInfo[]>([]);
   const [openOrdersError, setOpenOrdersError] = useState<string | null>(null);
+  const [fillsError, setFillsError] = useState<string | null>(null);
+  const [strategyRecordsError, setStrategyRecordsError] = useState<string | null>(null);
   const lastOpenOrdersErrRef = useRef<string | null>(null);
   const [todaySummary, setTodaySummary] = useState<TodayTradingSummary | null>(null);
   const [records, setRecords] = useState<OrderInfo[]>([]);
@@ -535,7 +557,9 @@ export function useTradingData(activeSegment: TradingSegment = "positions") {
 
   useEffect(() => {
     if (!lists.data) return;
-    const { open: restOpen, failedAccountIds, failedErrors, todaySummary: restSummary, records: restRecords, fills: restFills, strategyRecords: restStratRecs, startedAt } = lists.data;
+    const { open: restOpen, failedAccountIds, failedErrors, todaySummary: restSummary, records: restRecords, fills: restFills, strategyRecords: restStratRecs, fillsError: restFillsError, strategyRecordsError: restStratError, startedAt } = lists.data;
+    if (restFillsError !== undefined) setFillsError(restFillsError);
+    if (restStratError !== undefined) setStrategyRecordsError(restStratError);
     if (failedAccountIds.size > 0) {
       const parts = [...failedAccountIds].map((id) => {
         const name = accountsRef.current.find((a) => a.id === id)?.label ?? id;
@@ -843,6 +867,7 @@ export function useTradingData(activeSegment: TradingSegment = "positions") {
     positions,
     openOrders,
     todaySummary,
+    dayKey,
     records,
     fills,
     fillsLoaded,
@@ -856,6 +881,8 @@ export function useTradingData(activeSegment: TradingSegment = "positions") {
     listsLoading,
     listsError: lists.error,
     openOrdersError,
+    fillsError,
+    strategyRecordsError,
     manualRefreshing,
     refreshManual,
     refresh: refreshAll,

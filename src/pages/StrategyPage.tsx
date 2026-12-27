@@ -68,21 +68,19 @@ export default function StrategyPage() {
     }
   }, [view, activePairId, editingId, s.pairsData, activePair, editingInstance, backToList]);
 
-  const manualAnalyzeInFlightRef = useRef(false);
+  const manualAnalyzeInFlightRef = useRef(0);
   const handleAnalyzePair = async (
     pairId: string, initialTab: SignalTabKey = "arbiter", focusSymbol: string | null = null, isRefresh = false,
   ) => {
     const reqId = ++analyzeReqIdRef.current;
-    manualAnalyzeInFlightRef.current = true;
+    manualAnalyzeInFlightRef.current += 1;
     try {
       const bundle = await s.analyzePair(pairId);
       if (!bundle || reqId !== analyzeReqIdRef.current) return;
       if (isRefresh) ui.refreshPairBundle(bundle);
       else ui.openPairAnalyze(pairId, bundle, initialTab, focusSymbol);
     } finally {
-      if (reqId === analyzeReqIdRef.current) {
-        manualAnalyzeInFlightRef.current = false;
-      }
+      manualAnalyzeInFlightRef.current = Math.max(0, manualAnalyzeInFlightRef.current - 1);
     }
   };
 
@@ -102,7 +100,7 @@ export default function StrategyPage() {
     let silentInFlight = false;
     const t = setInterval(() => {
       if (typeof document !== "undefined" && document.hidden) return;
-      if (silentInFlight || manualAnalyzeInFlightRef.current) return;
+      if (silentInFlight || manualAnalyzeInFlightRef.current > 0) return;
       silentInFlight = true;
       const manualSeq = analyzeReqIdRef.current;
       void api
