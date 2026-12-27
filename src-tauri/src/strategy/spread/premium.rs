@@ -90,8 +90,20 @@ pub struct RollingProfile {
     pub midline_2h_bps: Option<f64>,
     /// Absolute drift `|midline_2h_bps - midline_bps|` (0.0 when `midline_2h_bps` is `None`).
     pub drift_bps: f64,
-    /// True when recent 2h midline drifted away from 24h midline beyond `max(min(upper, lower), 6.0)`.
+    /// True when recent 2h midline drifted away from 24h midline beyond `max(min(upper, lower), 6.0)`
+    /// or 6h-vs-18h normalized net drift ratio `NDR >= 0.5`.
     pub drifting: bool,
+    /// Time-decayed exclusive single-slot round-trips per day (2-bar confirmed, 5m gap reset).
+    pub rt_per_day: f64,
+    /// Unweighted completed round-trips in the rolling window.
+    pub raw_rt: usize,
+    /// Recent 2h IQR divided by 24h IQR (1.0 when < 15 recent minutes).
+    pub vol_ratio: f64,
+    /// True when `vol_ratio > 2.5` over >= 15 recent 2h minutes (pre-depeg whipsaw veto).
+    pub vol_diverging: bool,
+    /// Expected conservative daily yield in bps:
+    /// `trip_bps * w_rt_day * (raw_rt / (raw_rt + 2.0)) * vol_pen * tail_pen`.
+    pub expected_bps_per_day: f64,
 }
 
 /// Per-`(db_path, pair_key)` in-memory ring of qualifying minute summaries
@@ -758,6 +770,134 @@ where
     (Some(mid_2h), drift, drift > limit)
 }
 
+const SPREAD_GAP_RESET_MS: i64 = 300_000;
+const SPREAD_RT_HALF_LIFE_MS: f64 = 12.0 * 3_600_000.0;
+const SPREAD_BBO_ONLY_HAIRCUT_BPS: f64 = 2.0;
+const SPREAD_NDR_VETO_THRESHOLD: f64 = 0.5;
+const SPREAD_VOL_RATIO_VETO: f64 = 2.5;
+const SPREAD_VOL_PEN_START: f64 = 1.5;
+
+pub(crate) fn pair_key_has_bbo_only_venue(pair_key: &str) -> bool {
+    let mut parts = pair_key.split('|');
+    let ex_a = parts.next().unwrap_or("");
+    let _sym_a = parts.next();
+    let ex_b = parts.next().unwrap_or("");
+    super::is_bbo_only_venue(ex_a) || super::is_bbo_only_venue(ex_b)
+}
+
+/// Evaluate 6h-vs-18h Normalized Net Drift Ratio `|median_6h - median_18h| / max(band_width, 1.0)`.
+/// Returns `Some(ndr)` when both windows have enough samples (`>= 15` recent 6h, `>= 30` prev 18h).
+pub fn evaluate_ndr_24h<I>(points: I, now_ms: i64, upper_bps: f64, lower_bps: f64) -> Option<f64>
+where
+    I: IntoIterator<Item = (i64, f64)>,
+{
+    let recent_cutoff = now_ms - 6 * 3_600_000;
+    let mut recent_6h = Vec::new();
+    let mut prev_18h = Vec::new();
+    for (ts, close) in points {
+        if !close.is_finite() {
+            continue;
+        }
+        if ts >= recent_cutoff {
+            recent_6h.push(close);
+        } else {
+            prev_18h.push(close);
+        }
+    }
+    if recent_6h.len() < 15 || prev_18h.len() < 30 {
+        return None;
+    }
+    let m_recent = median_in_place(&mut recent_6h);
+    let m_prev = median_in_place(&mut prev_18h);
+    let band_width = (upper_bps.max(0.0) + lower_bps.max(0.0)).max(1.0);
+    Some((m_recent - m_prev).abs() / band_width)
+}
+
+/// Simulate exclusive single-slot round trips on `(minute_ts, sell_room, buy_room)`
+/// with 5m gap reset, 2-consecutive-bar entry confirmation (anti-1-tick BBO flicker),
+/// and `0.5 * band` hysteresis close. Returns `(raw_rt, w_rt_per_day, open_at_end)`.
+pub fn simulate_exclusive_round_trips(
+    timestamps: &[i64],
+    sell_rooms: &[f64],
+    buy_rooms: &[f64],
+    upper_bps: f64,
+    lower_bps: f64,
+    now_ms: i64,
+    damp_short_window: bool,
+) -> (usize, f64, bool) {
+    let n = timestamps.len().min(sell_rooms.len()).min(buy_rooms.len());
+    if n == 0 {
+        return (0, 0.0, false);
+    }
+    let thresh_u = upper_bps.max(0.0);
+    let thresh_l = lower_bps.max(0.0);
+    if thresh_u <= 0.0 || thresh_l <= 0.0 {
+        return (0, 0.0, false);
+    }
+    let close_sell = thresh_u * 0.5;
+    let close_buy = thresh_l * 0.5;
+
+    let mut state: i8 = 0; // 0=flat, -1=short_a, +1=long_a
+    let mut rt_close_ts: Vec<i64> = Vec::new();
+    for i in 0..n {
+        if i > 0 && (timestamps[i] - timestamps[i - 1]) > SPREAD_GAP_RESET_MS {
+            state = 0;
+        }
+        let s = sell_rooms[i];
+        let b = buy_rooms[i];
+        if !s.is_finite() || !b.is_finite() {
+            continue;
+        }
+        if state == -1 {
+            if b >= close_buy {
+                rt_close_ts.push(timestamps[i]);
+                state = 0;
+            }
+        } else if state == 1 {
+            if s >= close_sell {
+                rt_close_ts.push(timestamps[i]);
+                state = 0;
+            }
+        } else {
+            let adj_prev = i > 0 && (timestamps[i] - timestamps[i - 1]) <= SPREAD_GAP_RESET_MS;
+            if adj_prev
+                && s >= thresh_u
+                && sell_rooms[i - 1].is_finite()
+                && sell_rooms[i - 1] >= thresh_u
+                && s >= b
+            {
+                state = -1;
+            } else if adj_prev
+                && b >= thresh_l
+                && buy_rooms[i - 1].is_finite()
+                && buy_rooms[i - 1] >= thresh_l
+            {
+                state = 1;
+            }
+        }
+    }
+
+    let raw_rt = rt_close_ts.len();
+    if raw_rt == 0 {
+        return (0, 0.0, state != 0);
+    }
+    // Minute-align reference time to match minute_ts buckets and rolling_profile's
+    // per-minute cache key so UI and live runner produce identical decay weights.
+    let ref_ms = (now_ms / 60_000) * 60_000;
+    let decay = |ts: i64| -> f64 {
+        let age_ms = (ref_ms - ts).max(0) as f64;
+        0.5f64.powf(age_ms / SPREAD_RT_HALF_LIFE_MS)
+    };
+    let w_rt: f64 = rt_close_ts.iter().map(|&ts| decay(ts)).sum();
+    let w_mins: f64 = (0..n)
+        .filter(|&i| sell_rooms[i].is_finite() && buy_rooms[i].is_finite())
+        .map(|i| decay(timestamps[i]))
+        .sum();
+    let eff_w_mins = if damp_short_window { w_mins.max(120.0) } else { w_mins.max(1.0) };
+    let w_rt_day = w_rt / (eff_w_mins / 1440.0);
+    (raw_rt, w_rt_day, state != 0)
+}
+
 /// Unified pair window statistics shared identically by `analyze_premium`,
 /// `rolling_profile_with_thresholds`, and `analyze_auto_pool`.
 struct PairWindowStats {
@@ -771,16 +911,23 @@ struct PairWindowStats {
     midline_2h_bps: Option<f64>,
     drift_bps: f64,
     drifting: bool,
+    rt_per_day: f64,
+    raw_rt: usize,
+    vol_ratio: f64,
+    vol_diverging: bool,
+    expected_bps_per_day: f64,
     sell_rooms: Vec<f64>,
     buy_rooms: Vec<f64>,
 }
 
-/// Compute midline, p90 bands, bidirectional trigger rates, and 2h-vs-24h drift
-/// from `(minute_ts, premium_close, sell_edge_max, buy_edge_max)` points.
+/// Compute midline, fixed p90 bands, exclusive round-trip rate, pre-drift/whipsaw
+/// gates, and expected conservative daily bps yield from
+/// `(minute_ts, premium_close, sell_edge_max, buy_edge_max)` points.
 fn compute_pair_stats(
     points: &[(i64, f64, f64, f64)],
     now: i64,
     fees_bps: f64,
+    bbo_haircut_bps: f64,
     min_upper_bps: Option<f64>,
     min_lower_bps: Option<f64>,
     damp_short_window: bool,
@@ -788,17 +935,47 @@ fn compute_pair_stats(
     let mut closes: Vec<f64> = points.iter().map(|p| p.1).collect();
     let midline = round1(median_in_place(&mut closes));
     let buy_midline = super::signal::reciprocal_midline_bps(midline);
-    let sell_rooms: Vec<f64> = points.iter().map(|p| p.2 - midline - fees_bps).collect();
-    let buy_rooms: Vec<f64> = points.iter().map(|p| p.3 - buy_midline - fees_bps).collect();
+    let total_deduct = fees_bps + bbo_haircut_bps.max(0.0);
+    let sell_rooms: Vec<f64> = points.iter().map(|p| p.2 - midline - total_deduct).collect();
+    let buy_rooms: Vec<f64> = points.iter().map(|p| p.3 - buy_midline - total_deduct).collect();
     let upper = round_half(quantile(&sell_rooms, 0.9));
     let lower = round_half(quantile(&buy_rooms, 0.9));
-    let (midline_2h_bps, drift_bps, drifting) = evaluate_midline_drift(
+    let (midline_2h_bps, drift_bps, drifting_2h) = evaluate_midline_drift(
         points.iter().map(|&(ts, close, _, _)| (ts, close)),
         now,
         midline,
         upper,
         lower,
     );
+    let ndr_veto = evaluate_ndr_24h(
+        points.iter().map(|&(ts, close, _, _)| (ts, close)),
+        now,
+        upper,
+        lower,
+    )
+    .is_some_and(|ndr| ndr >= SPREAD_NDR_VETO_THRESHOLD);
+    let drifting = drifting_2h || ndr_veto;
+
+    // Recent 2h vs 24h IQR volatility divergence ratio (anti pre-depeg whipsaw).
+    let recent_2h_cutoff = now - DRIFT_WINDOW_MS;
+    let recent_2h_closes: Vec<f64> = points
+        .iter()
+        .filter_map(|&(ts, close, _, _)| (ts >= recent_2h_cutoff && close.is_finite()).then_some(close))
+        .collect();
+    let all_closes: Vec<f64> = points
+        .iter()
+        .filter_map(|&(_, close, _, _)| close.is_finite().then_some(close))
+        .collect();
+    let (vol_ratio, vol_diverging) = if recent_2h_closes.len() >= DRIFT_MIN_MINUTES && !all_closes.is_empty() {
+        let iqr_2h = (quantile(&recent_2h_closes, 0.75) - quantile(&recent_2h_closes, 0.25)).max(0.0);
+        let iqr_24h = (quantile(&all_closes, 0.75) - quantile(&all_closes, 0.25)).max(1.0);
+        let vr = iqr_2h / iqr_24h;
+        (vr, vr > SPREAD_VOL_RATIO_VETO)
+    } else {
+        (1.0, false)
+    };
+    let vol_pen = 1.0 / (1.0 + (vol_ratio - SPREAD_VOL_PEN_START).max(0.0).powi(2));
+
     let n = points.len();
     let eff_n = if damp_short_window { n.max(120) } else { n };
     let days = (eff_n as f64 / 1440.0).max(1.0 / 1440.0);
@@ -816,6 +993,26 @@ fn compute_pair_stats(
     }
     let sell_min_per_day = sell_hits as f64 / days;
     let buy_min_per_day = buy_hits as f64 / days;
+
+    let timestamps: Vec<i64> = points.iter().map(|p| p.0).collect();
+    let (raw_rt, rt_per_day, open_at_end) = simulate_exclusive_round_trips(
+        &timestamps,
+        &sell_rooms,
+        &buy_rooms,
+        upper,
+        lower,
+        now,
+        damp_short_window,
+    );
+    let trip_bps = conservative_single_trip_bps(upper, lower);
+    let confidence = (raw_rt as f64) / (raw_rt as f64 + 2.0);
+    let tail_pen = if open_at_end { 0.85 } else { 1.0 };
+    let expected_bps_per_day = if trip_bps <= 0.0 || raw_rt == 0 || drifting || vol_diverging {
+        0.0
+    } else {
+        trip_bps * rt_per_day * confidence * vol_pen * tail_pen
+    };
+
     PairWindowStats {
         midline,
         upper,
@@ -823,10 +1020,15 @@ fn compute_pair_stats(
         days,
         sell_min_per_day,
         buy_min_per_day,
-        min_freq_per_day: sell_min_per_day.min(buy_min_per_day),
+        min_freq_per_day: rt_per_day,
         midline_2h_bps,
         drift_bps,
         drifting,
+        rt_per_day,
+        raw_rt,
+        vol_ratio,
+        vol_diverging,
+        expected_bps_per_day,
         sell_rooms,
         buy_rooms,
     }
@@ -888,7 +1090,8 @@ pub fn analyze_premium(
         .iter()
         .map(|r| (r.minute_ts, r.premium_close, r.sell_edge_max, r.buy_edge_max))
         .collect();
-    let stats = compute_pair_stats(&pts, now, fees_bps, None, None, false);
+    let bbo_haircut = if pair_key_has_bbo_only_venue(pair_key) { SPREAD_BBO_ONLY_HAIRCUT_BPS } else { 0.0 };
+    let stats = compute_pair_stats(&pts, now, fees_bps, bbo_haircut, None, None, false);
     if stats.drifting {
         warnings.push(format!(
             "中枢漂移 {:.1} bps（超阈值），当前暂停开新仓",
@@ -1004,6 +1207,11 @@ pub fn rolling_profile_with_thresholds(
                     midline_2h_bps: None,
                     drift_bps: 0.0,
                     drifting: false,
+                    rt_per_day: 0.0,
+                    raw_rt: 0,
+                    vol_ratio: 1.0,
+                    vol_diverging: false,
+                    expected_bps_per_day: 0.0,
                 };
                 ring.cached_profile = Some((
                     cutoff_min,
@@ -1015,8 +1223,12 @@ pub fn rolling_profile_with_thresholds(
                 ));
                 return None;
             }
-            let stats = compute_pair_stats(&pts, now, fees, Some(min_upper), Some(min_lower), true);
-            let qualified = stats.upper >= min_upper && stats.lower >= min_lower && !stats.drifting;
+            let bbo_haircut = if pair_key_has_bbo_only_venue(pair_key) { SPREAD_BBO_ONLY_HAIRCUT_BPS } else { 0.0 };
+            let stats = compute_pair_stats(&pts, now, fees, bbo_haircut, Some(min_upper), Some(min_lower), true);
+            let qualified = stats.upper >= min_upper
+                && stats.lower >= min_lower
+                && !stats.drifting
+                && !stats.vol_diverging;
             let prof = RollingProfile {
                 midline_bps: stats.midline,
                 upper_bps: stats.upper,
@@ -1029,6 +1241,11 @@ pub fn rolling_profile_with_thresholds(
                 midline_2h_bps: stats.midline_2h_bps,
                 drift_bps: stats.drift_bps,
                 drifting: stats.drifting,
+                rt_per_day: stats.rt_per_day,
+                raw_rt: stats.raw_rt,
+                vol_ratio: stats.vol_ratio,
+                vol_diverging: stats.vol_diverging,
+                expected_bps_per_day: stats.expected_bps_per_day,
             };
             ring.cached_profile = Some((
                 cutoff_min,
@@ -1054,6 +1271,7 @@ pub fn rolling_profile_with_thresholds(
 /// `analyze_auto_pool` (UI panel) and `auto_pool::resolve_auto` (live runner).
 /// Input items are `(rt_room_bps, min_freq_per_day, symbol)`.
 /// Returns `(orig_idx, space_score, freq_score, total_score)` sorted best-first.
+#[cfg(test)]
 pub(crate) fn rank_pool_scores(items: &[(f64, f64, &str)]) -> Vec<(usize, f64, f64, f64)> {
     let space_vals: Vec<f64> = items.iter().map(|&(rt, _, _)| rt).collect();
     let freq_vals: Vec<f64> = items.iter().map(|&(_, freq, _)| freq).collect();
@@ -1076,6 +1294,36 @@ pub(crate) fn rank_pool_scores(items: &[(f64, f64, &str)]) -> Vec<(usize, f64, f
                     .unwrap_or(std::cmp::Ordering::Equal)
             })
             .then_with(|| items[a.0].2.cmp(items[b.0].2))
+    });
+    out
+}
+
+/// Decoupled Spread pool ranking by conservative expected daily yield (`expected_bps_per_day`).
+/// Input items: `(expected_bps_per_day, trip_bps, rt_per_day, symbol)`.
+/// Returns `(orig_idx, space_pct, freq_pct, expected_bps_per_day)` sorted best-first.
+pub(crate) fn rank_pool_by_expected_yield(items: &[(f64, f64, f64, &str)]) -> Vec<(usize, f64, f64, f64)> {
+    let trip_vals: Vec<f64> = items.iter().map(|&(_, trip, _, _)| trip).collect();
+    let freq_vals: Vec<f64> = items.iter().map(|&(_, _, rt, _)| rt).collect();
+    let space_pcts = percentile_scores(&trip_vals);
+    let freq_pcts = percentile_scores(&freq_vals);
+    let mut out: Vec<(usize, f64, f64, f64)> = (0..items.len())
+        .map(|i| {
+            let exp_bps = if items[i].0.is_finite() { items[i].0.max(0.0) } else { 0.0 };
+            let sp = if items[i].1 > 0.0 { space_pcts[i] } else { space_pcts[i] * 0.20 };
+            let fq = if items[i].2 > 0.0 { freq_pcts[i] } else { 0.0 };
+            (i, sp, fq, exp_bps)
+        })
+        .collect();
+    out.sort_by(|a, b| {
+        b.3.partial_cmp(&a.3)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| {
+                items[b.0]
+                    .1
+                    .partial_cmp(&items[a.0].1)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+            .then_with(|| items[a.0].3.cmp(items[b.0].3))
     });
     out
 }
@@ -1122,7 +1370,7 @@ pub fn percentile_scores(values: &[f64]) -> Vec<f64> {
 /// Analyze an entire Auto-mode recording pool:
 /// 1. Independently compute each symbol's 24h midline, p90 upper/lower, bidirectional trigger freq,
 ///    and 1.0..=20.0 bps tier breakdown.
-/// 2. Rank all ready symbols (`minutes >= 30`) by 50% space percentile + 50% freq percentile.
+/// 2. Rank all ready symbols (`minutes >= 30`) by conservative `expected_bps_per_day` descending.
 /// 3. Walk top-to-bottom matching `upper >= min_upper && lower >= min_lower`; mark the first
 ///    match as `is_top_hit`. Warmup symbols (`minutes < 30`) follow sorted by `minutes DESC`.
 pub fn analyze_auto_pool(
@@ -1192,11 +1440,12 @@ pub fn analyze_auto_pool(
             .iter()
             .map(|r| (r.minute_ts, r.premium_close, r.sell_edge_max, r.buy_edge_max))
             .collect();
-        let stats = compute_pair_stats(&pts, now, fees, Some(min_upper), Some(min_lower), true);
+        let bbo_haircut = if pair_key_has_bbo_only_venue(&pk) { SPREAD_BBO_ONLY_HAIRCUT_BPS } else { 0.0 };
+        let stats = compute_pair_stats(&pts, now, fees, bbo_haircut, Some(min_upper), Some(min_lower), true);
         let tiers = compute_trigger_tiers(&stats.sell_rooms, &stats.buy_rooms, stats.days);
         let upper_ok = stats.upper >= min_upper;
         let lower_ok = stats.lower >= min_lower;
-        let qualified = upper_ok && lower_ok && !stats.drifting;
+        let qualified = upper_ok && lower_ok && !stats.drifting && !stats.vol_diverging;
 
         ready_entries.push(AutoPoolEntry {
             rank: None,
@@ -1215,10 +1464,10 @@ pub fn analyze_auto_pool(
             min_freq_per_day: stats.min_freq_per_day,
             space_score: 0.0,
             freq_score: 0.0,
-            total_score: 0.0,
+            total_score: stats.expected_bps_per_day,
             upper_ok,
             lower_ok,
-            drifting: stats.drifting,
+            drifting: stats.drifting || stats.vol_diverging,
             drift_bps: stats.drift_bps,
             qualified,
             is_top_hit: false,
@@ -1226,17 +1475,18 @@ pub fn analyze_auto_pool(
         });
     }
 
-    let rank_inputs: Vec<(f64, f64, &str)> = ready_entries
+    let rank_inputs: Vec<(f64, f64, f64, &str)> = ready_entries
         .iter()
         .map(|e| {
             (
-                e.rt_room_bps.unwrap_or(0.0),
+                e.total_score,
+                e.min_trip_bps.unwrap_or(0.0),
                 e.min_freq_per_day,
                 e.symbol.as_str(),
             )
         })
         .collect();
-    let ranked_scores = rank_pool_scores(&rank_inputs);
+    let ranked_scores = rank_pool_by_expected_yield(&rank_inputs);
     for &(idx, sp, fq, tot) in &ranked_scores {
         ready_entries[idx].space_score = sp;
         ready_entries[idx].freq_score = fq;
@@ -1581,7 +1831,7 @@ mod tests {
         assert_eq!(prof.valid_minutes, 40);
 
         // With fees=5.0: raw_upper=3.0, raw_lower=3.0 => both < 4.0 => disqualified!
-        // Bidirectional frequency is still computed for whole-pool 50/50 ranking.
+        // Bidirectional frequency is still computed for expected daily net bps ranking.
         let prof_narrow = rolling_profile_with_thresholds(&db, pk, 24, 30, 5.0, AUTO_MIN_UPPER_BPS, AUTO_MIN_LOWER_BPS).expect("40 mins >= 30");
         assert!(!prof_narrow.qualified);
         assert!(prof_narrow.min_freq_per_day > 0.0);
@@ -1733,7 +1983,7 @@ mod tests {
         assert_eq!(res.warmup_count, 1);
         assert_eq!(res.qualified_count, 1);
         assert_eq!(res.entries.len(), 3);
-        // UNQ outranks HIT on 50/50 score (bigger space, tied freq), so UNQ is #1 (unqualified),
+        // UNQ outranks HIT on conservative expected_bps_per_day (bigger space, tied freq), so UNQ is #1 (unqualified),
         // HIT is #2 (qualified & is_top_hit), WARM is last (rank None, is_warmup true).
         assert_eq!(res.entries[0].symbol, "UNQ");
         assert_eq!(res.entries[0].rank, Some(1));
@@ -1920,7 +2170,7 @@ mod tests {
         }
 
         /// Invariant: `analyze_auto_pool` (UI ranking) and `rolling_profile_with_thresholds`
-        /// + `rank_pool_scores` (live `resolve_auto` ranking) MUST produce identical symbol
+        /// + `rank_pool_by_expected_yield` (live `resolve_auto` ranking) MUST produce identical symbol
         /// order and identical `total_score` across arbitrary pools.
         #[test]
         fn prop_analyze_and_resolve_auto_ranking_identical(
@@ -1979,11 +2229,11 @@ mod tests {
                     .expect("profile ready");
                 profiles.push((sym.as_str(), prof));
             }
-            let inputs: Vec<(f64, f64, &str)> = profiles
+            let inputs: Vec<(f64, f64, f64, &str)> = profiles
                 .iter()
-                .map(|(sym, p)| (p.upper_bps + p.lower_bps, p.min_freq_per_day, *sym))
+                .map(|(sym, p)| (p.expected_bps_per_day, conservative_single_trip_bps(p.upper_bps, p.lower_bps), p.min_freq_per_day, *sym))
                 .collect();
-            let ranked = rank_pool_scores(&inputs);
+            let ranked = rank_pool_by_expected_yield(&inputs);
             let runner_order: Vec<(String, f64)> = ranked
                 .iter()
                 .map(|&(i, _, _, tot)| (profiles[i].0.to_string(), tot))

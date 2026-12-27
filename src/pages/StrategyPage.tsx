@@ -137,7 +137,7 @@ export default function StrategyPage() {
       });
     }
     return () => unregister("strategy");
-  }, [register, unregister, view, hasEnabled, s.disablingAll, s.listLoading, s.analyzingId, s.refreshList, pairSignalBundle?.pair.id, backToList]);
+  }, [register, unregister, view, hasEnabled, s.disablingAll, s.listLoading, s.listRefreshing, s.analyzingId, s.refreshList, pairSignalBundle?.pair.id, backToList]);
 
   const masterOffPair = s.masterOffNoticePairId != null ? s.pairs.find((p) => p.id === s.masterOffNoticePairId) ?? null : null;
   const disableWarn = confirmDisableAll ? dangerExposureSummary(s.instances) : null;

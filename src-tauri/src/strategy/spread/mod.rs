@@ -53,6 +53,11 @@ pub async fn run_tick(
         &base.id,
         now,
     ) {
+        deps.pair_leases.clear_bid(
+            &base.leg_a.account_id,
+            &base.leg_b.account_id,
+            &base.id,
+        );
         auto_pool::sample_readonly_while_blocked(deps, base, now);
         let note = format!(
             "锁仓暂停：同组{}持仓 {} 中（只读采样）",
@@ -64,7 +69,7 @@ pub async fn run_tick(
         return;
     }
 
-    let Some(resolved) = auto_pool::resolve_auto(deps, base, now) else {
+    let Some(resolved) = auto_pool::resolve_auto_with_master(deps, base, now, master_on) else {
         return;
     };
     let effective = resolved.inst;

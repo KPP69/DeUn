@@ -1472,8 +1472,8 @@ fn compute_spread_live_band_touch(
 
 /// Pull-Based Pair Arbiter analysis for one AB-leg pair container:
 /// pulls native read-only snapshots from every child strategy in the pair,
-/// adapts them into unified `ArbiterCandidate`s, computes Strategy-Equal
-/// Geometric Mean Anchors & 60/40 saturation scores, and returns the unified
+/// adapts them into unified `ArbiterCandidate`s, ranks Tier A by physical
+/// `$/h` (with diagnostic geometric-mean anchors for telemetry), and returns the unified
 /// `PairSignalBundle` powering `[综合排行]` + every native strategy tab.
 #[tauri::command]
 pub async fn analyze_pair_signals(

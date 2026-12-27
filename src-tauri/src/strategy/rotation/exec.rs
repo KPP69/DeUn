@@ -94,6 +94,7 @@ pub(crate) fn maker_stop_reason_label(
         Some(MakerStopReason::AdverseDrift) => "对端不利漂移 >6bps",
         Some(MakerStopReason::ToxicObi) => "盘口毒流失衡 >0.80",
         Some(MakerStopReason::CanceledByFlag) => "策略停用取消",
+        Some(MakerStopReason::PostOnlyRejected) => "被交易所拒单/撤回",
         None => "执行中止",
     }
 }
@@ -362,8 +363,14 @@ fn entry_leg_fee_rates_with_caps(
     };
     match resolve_maker_role_with_caps(mode.into(), &leg_a, &leg_b, caps.0, caps.1) {
         MakerFeeRole::None => (taker_a, taker_b),
-        MakerFeeRole::LegA => (maker_a, taker_b),
-        MakerFeeRole::LegB => (taker_a, maker_b),
+        MakerFeeRole::LegA => (
+            crate::strategy::funding::blended_maker_fee(maker_a, taker_a),
+            taker_b,
+        ),
+        MakerFeeRole::LegB => (
+            taker_a,
+            crate::strategy::funding::blended_maker_fee(maker_b, taker_b),
+        ),
         MakerFeeRole::BothMaker | MakerFeeRole::AutoLowFee => {
             both_maker_expected_one_way_rates(&leg_a, &leg_b)
         }
@@ -569,6 +576,7 @@ async fn complete_rotation_close(
         },
     )
     .await;
+    state.last_close_loss_exit = (final_upnl + state.accrued_funding_usd - final_fee) < 0.0;
 }
 
 struct FinalizeCycleAccountingCtx<'a> {
@@ -894,10 +902,10 @@ pub async fn tick_rotation_strategy(
                 pin_symbol: None,
             });
 
-            // Pre-warm Top-5 BasisMidlineRing (hydrated from SQLite) and Top-10 FundingSpreadRing.
+            // Pre-warm Top-5 BasisMidlineRing (hydrated from SQLite) and Top-30 FundingSpreadRing.
             // Rank #6+ symbols stay absent from `cache.rings` until selected so they also hydrate
             // from SQLite history before evaluating entry timing.
-            for (idx, row) in report.rows.iter().take(10).enumerate() {
+            for (idx, row) in report.rows.iter().take(30).enumerate() {
                 if idx < 5 {
                     if let Some(b) = row.raw_basis_bps {
                         let key = format!("{}:{}", inst.id, row.symbol);
@@ -1009,6 +1017,11 @@ pub async fn tick_rotation_strategy(
                 }
             };
             if let Some(top) = timing_candidates.first() {
+                let h_eval = top
+                    .diffusion_horizon_hours
+                    .min(crate::strategy::funding::ROTATION_EVAL_HORIZON_CAP_HOURS)
+                    .max(crate::strategy::funding::MIN_SURVIVAL_HOLD_HOURS);
+                let rot_usd_per_h = (top.expected_net_usd.max(0.0)) / h_eval;
                 deps.pair_leases.update_top_bid_at(
                     &inst.leg_a.account_id,
                     &inst.leg_b.account_id,
@@ -1016,10 +1029,16 @@ pub async fn tick_rotation_strategy(
                         strategy_id: &inst.id,
                         kind: &inst.kind,
                         symbol: &top.symbol,
-                        score: top.rank_score,
+                        score: rot_usd_per_h,
                         actionable_now: master_on && !inst.record_only,
                     },
                     ts,
+                );
+            } else {
+                deps.pair_leases.clear_bid(
+                    &inst.leg_a.account_id,
+                    &inst.leg_b.account_id,
+                    &inst.id,
                 );
             }
 
@@ -2259,7 +2278,7 @@ pub async fn tick_rotation_strategy(
                     let wait_started = ensure_closing_wait_started(&mut state, ts);
                     let eff_timing_timeout_min = if reason == "max_hold" {
                         params.timing_timeout_min.min(5.0)
-                    } else if reason == "omega_elastic_tp" {
+                    } else if reason == "omega_elastic_tp" && !urgent {
                         params.timing_timeout_min.min(1.0)
                     } else {
                         params.timing_timeout_min
@@ -5588,7 +5607,7 @@ fn idle_utility_score(row: &RotationSignalRow) -> f64 {
 
 /// Select up to 5 highest-ranked tradable, non-cooled-down candidates that pass the
 /// 5m `p25` (min 60s continuous span) `FundingSpreadRing` anti-spike gate and lie within 15% of
-/// the top passing candidate's pure 60/40 utility score (never scaling tiered `+1e6` offsets).
+/// the top passing candidate's utility score (never scaling tiered `rank_score` offsets).
 fn select_idle_candidates_for_timing<'a, F>(
     rows: &'a [RotationSignalRow],
     state: &RotationState,
@@ -5614,13 +5633,16 @@ where
         }
         let util = idle_utility_score(row);
         if let Some(best_u) = top_utility {
-            if best_u <= 0.0 || util < best_u * SCORE_TOLERANCE_RATIO {
+            if best_u <= 0.0 {
                 break;
+            }
+            if util < best_u * SCORE_TOLERANCE_RATIO {
+                continue;
             }
         }
         let skey = format!("{strategy_id}:{}:{}", row.symbol, row.direction);
         let sring = spread_rings.entry(skey).or_default();
-        if idx >= 10 {
+        if idx >= 30 {
             sring.push(ts, row.gross_spread_1h_bps);
         }
         let interval_h = interval_for_row(row);
@@ -8132,9 +8154,9 @@ mod tests {
         });
         // Total notional = 0.5 * (1.0 * 102 + 1.0 * 100) = 101.0 (no 1.4x inflation).
         assert!(((n1 + n2) - 101.0).abs() < 1e-9, "got notional {}", n1 + n2);
-        // Round-trip fee (LegA maker entry + taker exit; LegB taker entry + taker exit):
-        // 1.0 * 102 * (0.0002 + 0.0005) + 1.0 * 100 * (0.0004 + 0.0004) = 0.0714 + 0.08 = 0.1514.
-        assert!(((f1 + f2) - 0.1514).abs() < 1e-9, "got fee {}", f1 + f2);
+        // Round-trip fee (LegA blended 75/25 maker entry 0.000275 + taker exit 0.0005; LegB taker + taker):
+        // 1.0 * 102 * (0.000275 + 0.0005) + 1.0 * 100 * (0.0004 + 0.0004) = 0.07905 + 0.08 = 0.15905.
+        assert!(((f1 + f2) - 0.15905).abs() < 1e-9, "got fee {}", f1 + f2);
         // Total uPnL = +40 + (+60 - 90) = +10.0 (no cross-leg skew).
         assert!(((u1 + u2) - 10.0).abs() < 1e-9, "got upnl {}", u1 + u2);
         // Tick 3 stale REST zero-fill adds nothing (no double-counting).
@@ -8160,21 +8182,14 @@ mod tests {
         let fees_a = (0.0003, -0.0005); // 3 bps taker, -5 bps maker rebate
         let fees_b = (0.0002, -0.0004); // 2 bps taker, -4 bps maker rebate
 
-        // BothMaker with both supporting post-only prices realistic 1-maker + 1-taker:
-        // min(-5 + 2, 3 - 4) = -3 bps/side => (-0.0005, 0.0002).
-        assert_eq!(
-            entry_leg_fee_rates_with_caps(MakerLegMode::BothMaker, fees_a, fees_b, (true, true)),
-            (-0.0005, 0.0002)
-        );
-        // BothMaker when Leg A lacks post-only falls back to Leg B maker -> (taker_a, maker_b).
-        assert_eq!(
-            entry_leg_fee_rates_with_caps(MakerLegMode::BothMaker, fees_a, fees_b, (false, true)),
-            (0.0003, -0.0004)
-        );
-        assert_eq!(
-            entry_leg_fee_rates(MakerLegMode::BothMaker, fees_a, fees_b),
-            (-0.0005, 0.0002)
-        );
+        // Wave C: BothMaker blends 25% taker fallback into maker legs and uses 0.7*worst + 0.3*best.
+        let (ra, rb) = entry_leg_fee_rates_with_caps(MakerLegMode::BothMaker, fees_a, fees_b, (true, true));
+        assert!((ra - 0.00012).abs() < 1e-12 && (rb - (-0.000115)).abs() < 1e-12);
+        // BothMaker when Leg A lacks post-only falls back to Leg B blended maker -> (taker_a, 0.75*maker_b + 0.25*taker_b).
+        let (fa, fb) = entry_leg_fee_rates_with_caps(MakerLegMode::BothMaker, fees_a, fees_b, (false, true));
+        assert!((fa - 0.0003).abs() < 1e-12 && (fb - (-0.00025)).abs() < 1e-12);
+        let (ra2, rb2) = entry_leg_fee_rates(MakerLegMode::BothMaker, fees_a, fees_b);
+        assert!((ra2 - 0.00012).abs() < 1e-12 && (rb2 - (-0.000115)).abs() < 1e-12);
 
         // Compute reconcile fill tranche fee using realistic 1-maker + 1-taker entry rates
         // and verify net negative fee (rebate exceeding taker fee) is preserved without clamping.
@@ -8194,11 +8209,11 @@ mod tests {
             fees_b: fees_reb_b,
             caps: (true, true),
         });
-        // Cheaper 1M+1T entry is (-0.0006, 0.0001).
-        // A: 100 * (-0.0006 + 0.0001) = -0.05; B: 100 * (0.0001 + 0.0001) = +0.02 => -0.03
+        // Blended 25% fallback + 0.7*worst + 0.3*best entry is (-0.0000575, -0.0001625);
+        // plus exit taker (0.0001, 0.0001) => net rate -0.00002 * 100 = -0.002 (rebate preserved).
         assert!(
-            (fee - (-0.03)).abs() < 1e-12,
-            "expected -0.03 rebate, got {fee}"
+            (fee - (-0.002)).abs() < 1e-12,
+            "expected -0.002 net rebate, got {fee}"
         );
 
         // Flat close totals preserve negative cached rebate and negative fallback_fee_bps.

@@ -5,8 +5,8 @@
 //!    publishes only native signal snapshots without knowing about containers.
 //! 2. Read-Only Adapter Layer: stateless functions translating native outputs
 //!    into unified `ArbiterCandidate` structs (5 physical quantities + display).
-//! 3. Pull-Based Pair Arbiter: strategy-agnostic observer computing Strategy-Equal
-//!    Geometric Mean Anchors (`m_vol`, `m_profit`) and 60/40 saturation scores
+//! 3. Pull-Based Pair Arbiter: strategy-agnostic observer ranking candidates by
+//!    physical expected hourly net profit (`$/h`) with 15% anti-churn hysteresis
 //!    across Tier P / A / B / C / D.
 //! 4. Position Lease Manager: exclusive AB-leg position ownership lifecycle
 //!    (acquire on flat, release on pre-trade abort or flat close, cold-start
@@ -24,12 +24,11 @@ use crate::strategy::rotation::signal::RotationSignalReport;
 use crate::strategy::spread::premium::{AutoPoolAnalysis, PremiumAnalysis};
 use crate::strategy::StrategyInstance;
 
-/// Weight of capital turnover efficiency (`R_vol`) in the composite arbiter score.
-pub const ARBITER_WEIGHT_VOL: f64 = 0.60;
-/// Weight of hourly profit efficiency (`R_profit`) in the composite arbiter score.
-pub const ARBITER_WEIGHT_PROFIT: f64 = 0.40;
-/// Absolute reference anchor when only 1 active strategy has Tier A candidates (`K = 1`),
-/// preventing every single-strategy leader from flattening to a constant `50.0` score.
+/// Minimum physical hourly-pay (`$/h`) advantage ratio required for a rival strategy to preempt
+/// an idle/reserved slot (15% hysteresis band to prevent slot thrashing).
+pub const ARBITER_HYSTERESIS_RATIO: f64 = 1.15;
+/// Diagnostic saturation reference anchor when only 1 active strategy has Tier A candidates
+/// (`K = 1`); live cross-strategy dispatch ranks strictly by physical `$/h` (`composite_score`).
 pub const ARBITER_SINGLE_STRATEGY_REF_VOL: f64 = 10.0;
 pub const ARBITER_SINGLE_STRATEGY_REF_PROFIT: f64 = 10.0;
 /// Post-close settling cooldown before a released AB-pair lease becomes `Vacant` for a new entry.
@@ -732,13 +731,18 @@ impl PairLeaseManager {
                     .filter(|b| b.actionable_now && b.score.is_finite())
                     .map(|b| b.score)
                     .unwrap_or(0.0);
+                let yield_threshold = if my_score > 0.0 {
+                    my_score * ARBITER_HYSTERESIS_RATIO
+                } else {
+                    0.0
+                };
                 if let Some(rival) = pair_bids
                     .values()
                     .filter(|b| {
                         b.strategy_id != req.strategy_id
                             && b.actionable_now
                             && b.score.is_finite()
-                            && b.score > my_score + 1e-6
+                            && b.score > yield_threshold + 1e-6
                             && now.saturating_sub(b.first_seen_at_ms) < LEASE_BID_YIELD_WINDOW_MS
                     })
                     .max_by(|a, b| {
@@ -749,7 +753,7 @@ impl PairLeaseManager {
                 {
                     let rival_label = strategy_kind_label(&rival.kind);
                     return Err(format!(
-                        "仲裁礼让：{rival_label} {} 更高分 ({:.1} > {:.1}) 优先抢占中",
+                        "时薪礼让：{rival_label} {} 预期时薪更高 (${:.2}/h > ${:.2}/h) 优先抢占中",
                         rival.symbol, rival.score, my_score
                     ));
                 }
@@ -962,22 +966,29 @@ pub fn adapt_spread_auto_candidates_with_opts(
                 upper_clean,
                 lower_clean,
             );
+            let has_triggers = e.min_freq_per_day.is_finite() && e.min_freq_per_day > 0.0;
+            let hold_h_opt = if (e.is_warmup && !is_holding_this) || !has_triggers {
+                None
+            } else {
+                Some(sanitize_hold_hours(
+                    24.0 / e.min_freq_per_day.max(0.5),
+                    0.08,
+                    24.0,
+                    24.0,
+                ))
+            };
+            // Match auto_pool.rs live $/h bid when penalized expected_bps_per_day (`e.total_score`)
+            // is positive; preserve signed single-trip EV for negative/unqualified bands.
             let expected_net_usd = if e.is_warmup && !is_holding_this {
                 0.0
+            } else if let Some(hold_h) = hold_h_opt.filter(|_| single_trip_bps > 0.0 && e.total_score.is_finite() && e.total_score > 0.0) {
+                fin_or_zero((e.total_score / 10_000.0) * leg_notional / 24.0 * hold_h)
             } else {
                 fin_or_zero(leg_notional * single_trip_bps / 10_000.0)
             };
-            let has_triggers = e.min_freq_per_day.is_finite() && e.min_freq_per_day > 0.0;
-            let (expected_hold_hours, r_vol, r_profit) =
-                if (e.is_warmup && !is_holding_this) || !has_triggers {
-                    (None, None, None)
-                } else {
-                    let hold_h = sanitize_hold_hours(
-                        24.0 / e.min_freq_per_day.max(0.5),
-                        0.08,
-                        24.0,
-                        24.0,
-                    );
+            let (expected_hold_hours, r_vol, r_profit) = match hold_h_opt {
+                None => (None, None, None),
+                Some(hold_h) => {
                     let (rv, rp) = compute_efficiency_rates(
                         expected_net_usd,
                         required_margin_usd,
@@ -985,7 +996,8 @@ pub fn adapt_spread_auto_candidates_with_opts(
                         expected_volume_usd,
                     );
                     (Some(hold_h), Some(rv), Some(rp))
-                };
+                }
+            };
 
             let drifting = e.drifting;
 
@@ -1523,14 +1535,10 @@ pub fn adapt_rotation_candidates_with_holding(
                 !is_holding_this && (!r.has_fresh_book || r.depth_cost_bps.is_none());
             let expected_net_usd = if is_holding_this {
                 if r.expected_net_bps.is_finite() {
-                    // For an active holding, entry cost is already sunk; when fresh-entry EV
-                    // turns negative, add back half the round-trip cost so Tier P reflects
-                    // forward carry minus exit cost rather than double-charging entry cost.
-                    let eff_bps = if r.expected_net_bps < 0.0 {
-                        r.expected_net_bps + 0.5 * fin_or_zero(r.effective_cost_bps).max(0.0)
-                    } else {
-                        r.expected_net_bps
-                    };
+                    // For an active holding, entry cost is already sunk; unconditionally add
+                    // back half the round-trip cost so Tier P reflects continuous forward carry
+                    // minus exit cost without a jump discontinuity at 0.0.
+                    let eff_bps = r.expected_net_bps + 0.5 * fin_or_zero(r.effective_cost_bps).max(0.0);
                     fin_or_zero(eff_notional_per_leg * eff_bps / 10_000.0)
                 } else {
                     fin_or_zero(r.expected_net_usd)
@@ -1554,10 +1562,20 @@ pub fn adapt_rotation_candidates_with_holding(
             let (expected_hold_hours, r_vol, r_profit) = if unfeasible || missing_depth {
                 (None, None, None)
             } else {
+                // `r.expected_net_usd` is evaluated over `h_eval = min(diffusion_horizon_hours, 12h)`
+                // (see `funding::evaluate_survival_ev`), so divide by `h_eval` to match `exec.rs` $/h.
+                let h_eval_raw = if r.diffusion_horizon_hours.is_finite()
+                    && r.diffusion_horizon_hours > 0.0
+                {
+                    r.diffusion_horizon_hours
+                        .min(crate::strategy::funding::ROTATION_EVAL_HORIZON_CAP_HOURS)
+                } else {
+                    r.optimal_hold_hours
+                };
                 let hold_h = sanitize_hold_hours(
-                    r.optimal_hold_hours,
+                    h_eval_raw,
                     crate::strategy::funding::MIN_SURVIVAL_HOLD_HOURS,
-                    72.0,
+                    crate::strategy::funding::ROTATION_EVAL_HORIZON_CAP_HOURS,
                     4.0,
                 );
                 let p_be_fill = crate::strategy::funding::breakeven_fill_prob(
@@ -1740,12 +1758,11 @@ pub fn adapt_rotation_candidates_with_holding(
         .collect()
 }
 
-/// Layer 3 Core Algorithm: Strategy-Equal Geometric Mean Anchor & 60/40 Saturation Ranking.
+/// Layer 3 Core Algorithm: Physical Expected Hourly Net Profit ($/h) Ranking.
 ///
-/// - `K >= 2` active Tier A strategies: neutral equal-weight geometric mean anchor across
-///   each strategy's top representative (immune to pool-size asymmetry).
-/// - `K == 1` active Tier A strategy: absolute reference anchor (`10x/h`, `10 bp/h`) so
-///   strong vs weak opportunities are separated instead of flattening to `50.0`.
+/// - Tier A ranks strictly by physical expected hourly net profit (`$/h`).
+/// - The geometric-mean anchor (`K >= 2`) / single-strategy reference (`K == 1`) is retained
+///   purely for diagnostic saturation sub-scores (`s_vol`, `s_profit`) and UI telemetry.
 /// - Tier C (`未达门槛 / 无法回本`): positive-EV valid-hold items rank first by `r_profit`
 ///   then `r_vol`, followed by negative-EV / unfeasible items ranked by bps-to-breakeven.
 pub fn rank_arbiter_candidates(
@@ -1765,7 +1782,7 @@ pub fn rank_arbiter_candidates(
     }
 
     // 1. Identify each active Tier A strategy's representative top candidate.
-    //    Prefer `actionable_now` first, then `(r_vol.max(0) * r_profit.max(0))`, `r_vol`, `r_profit`.
+    //    Prefer `actionable_now` first, then physical hourly pay (`$/h`), `r_profit`, `r_vol`.
     let mut best_per_strategy: BTreeMap<String, usize> = BTreeMap::new();
     for (idx, c) in all.iter().enumerate() {
         if c.tier != "A" {
@@ -1779,14 +1796,21 @@ pub fn rank_arbiter_candidates(
                 let prev = &all[prev_idx];
                 let p_rv = prev.r_vol.unwrap_or(0.0);
                 let p_rp = prev.r_profit.unwrap_or(0.0);
-                let prod_cur = (c_rv.max(0.0) + 1e-6).powf(0.6) * (c_rp.max(0.0) + 1e-6).powf(0.4);
-                let prod_prev =
-                    (p_rv.max(0.0) + 1e-6).powf(0.6) * (p_rp.max(0.0) + 1e-6).powf(0.4);
+                let h_cur = c
+                    .expected_hold_hours
+                    .filter(|&h| h.is_finite() && h > 0.0)
+                    .map(|h| (c.expected_net_usd / h).max(0.0))
+                    .unwrap_or(0.0);
+                let h_prev = prev
+                    .expected_hold_hours
+                    .filter(|&h| h.is_finite() && h > 0.0)
+                    .map(|h| (prev.expected_net_usd / h).max(0.0))
+                    .unwrap_or(0.0);
                 c.actionable_now
                     .cmp(&prev.actionable_now)
-                    .then_with(|| prod_cur.total_cmp(&prod_prev))
-                    .then_with(|| c_rv.total_cmp(&p_rv))
+                    .then_with(|| h_cur.total_cmp(&h_prev))
                     .then_with(|| c_rp.total_cmp(&p_rp))
+                    .then_with(|| c_rv.total_cmp(&p_rv))
                     .is_gt()
             }
         };
@@ -1813,7 +1837,7 @@ pub fn rank_arbiter_candidates(
             let log_sum: f64 = pos_vols.iter().map(|v| v.max(1e-9).ln()).sum();
             fin_or_zero((log_sum / pos_vols.len() as f64).exp())
         } else {
-            0.0
+            ARBITER_SINGLE_STRATEGY_REF_VOL
         };
         let pos_profits: Vec<f64> = best_per_strategy
             .values()
@@ -1830,14 +1854,18 @@ pub fn rank_arbiter_candidates(
         (mv, mp)
     };
 
-    // 2. Score all candidates against the neutral cross-strategy anchor.
+    // 2. Score all candidates using pure physical expected hourly net profit (`$/h`)
+    //    with zero abstract cross-strategy weights.
     for c in &mut all {
         let sv = saturation_score(c.r_vol.unwrap_or(0.0), m_vol);
         let sp = saturation_score(c.r_profit.unwrap_or(0.0), m_profit);
         c.s_vol = sv;
         c.s_profit = sp;
         c.composite_score = if c.tier == "A" {
-            100.0 * (ARBITER_WEIGHT_VOL * sv + ARBITER_WEIGHT_PROFIT * sp)
+            c.expected_hold_hours
+                .filter(|&h| h.is_finite() && h > 0.0)
+                .map(|h| (c.expected_net_usd / h).max(0.0))
+                .unwrap_or(0.0)
         } else {
             0.0
         };
@@ -1966,7 +1994,7 @@ mod tests {
             tier: tier.to_string(),
             rank: None,
             actionable_now: tier == "A",
-            expected_net_usd: if r_profit >= 0.0 { 1.0 } else { -1.0 },
+            expected_net_usd: if r_profit.is_finite() { r_profit } else { 0.0 },
             required_margin_usd: 1000.0,
             expected_hold_hours: Some(1.0),
             expected_volume_usd: r_vol * 1000.0,
@@ -1986,7 +2014,7 @@ mod tests {
     #[test]
     fn equal_weight_geometric_anchor_is_immune_to_pool_size_asymmetry() {
         // Strategy A has 1 strong candidate; Strategy B has 50 candidates.
-        // Anchor must weigh Strategy A and Strategy B 50/50 (geometric mean of their 2 leaders).
+        // Diagnostic anchor must weigh Strategy A and Strategy B equally (geometric mean of their 2 leaders).
         let mut cands = vec![make_cand("spread", "ETH", "A", 4.0, 20.0)];
         cands.push(make_cand("rotation", "SOL", "A", 1.0, 80.0));
         for i in 0..50 {
@@ -2002,12 +2030,12 @@ mod tests {
 
         let eth = ranked.iter().find(|c| c.symbol == "ETH").unwrap();
         let sol = ranked.iter().find(|c| c.symbol == "SOL").unwrap();
-        // ETH: 0.6*(4/6) + 0.4*(20/60) = 0.4 + 0.1333 = 53.33
-        // SOL: 0.6*(1/3) + 0.4*(80/120) = 0.2 + 0.2667 = 46.67
-        assert!((eth.composite_score - 53.333333).abs() < 1e-3);
-        assert!((sol.composite_score - 46.666667).abs() < 1e-3);
-        assert_eq!(eth.rank, Some(1));
-        assert_eq!(sol.rank, Some(2));
+        // Wave D physical $/h dispatch: composite_score equals physical r_profit ($/h) directly,
+        // immune to pool-size asymmetry (SOL $80/h > ETH $20/h).
+        assert!((sol.composite_score - 80.0).abs() < 1e-6);
+        assert!((eth.composite_score - 20.0).abs() < 1e-6);
+        assert_eq!(sol.rank, Some(1));
+        assert_eq!(eth.rank, Some(2));
     }
 
     #[test]
@@ -2019,17 +2047,17 @@ mod tests {
         assert!((anchor.m_profit - ARBITER_SINGLE_STRATEGY_REF_PROFIT).abs() < 1e-6);
         assert_eq!(ranked.len(), 1);
         assert!(ranked[0].composite_score.is_finite());
-        // 0.6 * (2.5 / 12.5) + 0.4 * 0 = 12.0
-        assert!((ranked[0].composite_score - 12.0).abs() < 1e-6);
+        // Zero hourly EV maps cleanly to 0.0 $/h without NaN.
+        assert!((ranked[0].composite_score - 0.0).abs() < 1e-6);
 
-        // K = 1 must distinguish strong vs weak opportunities instead of flattening to 50.0.
+        // K = 1 preserves physical $/h ordering cleanly (64.3 > 4.2).
         let strong = make_cand("rotation", "TSLA", "A", 7.1, 64.3);
         let weak = make_cand("rotation", "SOL", "A", 4.2, 4.2);
         let (_, k1_ranked, _) = rank_arbiter_candidates(vec![weak, strong]);
         assert_eq!(k1_ranked[0].symbol, "TSLA");
         assert_eq!(k1_ranked[1].symbol, "SOL");
-        assert!(k1_ranked[0].composite_score > 55.0);
-        assert!(k1_ranked[1].composite_score < 35.0);
+        assert!((k1_ranked[0].composite_score - 64.3).abs() < 1e-6);
+        assert!((k1_ranked[1].composite_score - 4.2).abs() < 1e-6);
     }
 
     #[test]
@@ -2050,7 +2078,7 @@ mod tests {
             record_only: false,
         };
         let err = mgr.try_acquire_pending_at(req_spread, t0 + 500).unwrap_err();
-        assert!(err.contains("仲裁礼让"), "expected priority yield, got {err}");
+        assert!(err.contains("时薪礼让"), "expected hourly-pay priority yield, got {err}");
 
         // Higher-scoring rotation can acquire immediately without yielding.
         let req_rot = LeaseAcquireRequest {

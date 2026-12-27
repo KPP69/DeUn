@@ -22,12 +22,12 @@ const ARBITER_COLUMNS: readonly SignalColumnSpec[] = [
   { label: "排名", colClassName: "w-[7%]", className: "py-2 pl-3 pr-2" },
   { label: "标的", colClassName: "w-[10%]", className: "py-2 px-2" },
   { label: "策略", colClassName: "w-[8%]", className: "py-2 px-2" },
-  { label: "触发与现状", colClassName: "w-[22%]", className: "py-2 pl-2 pr-4" },
+  { label: "触发与现状", colClassName: "w-[21%]", className: "py-2 pl-2 pr-4" },
   { label: "预计净赚", colClassName: "w-[8%]", className: "py-2 px-2" },
   { label: "保证金·持仓", colClassName: "w-[12%]", className: "py-2 px-2" },
   { label: "刷量效率", colClassName: "w-[8%]", className: "py-2 px-2" },
   { label: "净赚效率", colClassName: "w-[8%]", className: "py-2 px-2" },
-  { label: "仲裁分", title: "跨策略实时仲裁分（0~100）：综合刷量效率与净赚效率，用于 AB 组租约分配", colClassName: "w-[6%]", className: "py-2 px-2" },
+  { label: "预期时薪", title: "扣费后预期每小时净收益（$/h），同单位直比用于 AB 组槽位调度（15% 防震荡缓冲）", colClassName: "w-[7%]", className: "py-2 px-2" },
   { label: "状态", colClassName: "w-[11%]", className: "py-2 pl-2 pr-3" },
 ];
 
@@ -84,18 +84,17 @@ function fmtMarginHold(marginUsd: number, holdHours: number | null | undefined, 
 function buildVerdict(c: ArbiterCandidate, activeStrategyCount: number): { text: string; tone: "up" | "info" | "warn" } {
   if (c.tier === "P") return { text: "当前持仓中 · 独占本组 AB 腿仓位，其他策略暂停新开仓", tone: "up" };
   if (c.tier === "A") {
-    const scoreStr = fmtFixed(c.compositeScore, 1);
     const rankStr = c.rank != null ? `第 ${c.rank}` : "";
     if (c.actionableNow) {
       if (activeStrategyCount === 1) {
-        return { text: `此刻可开仓 · 单策略达标 ${rankStr}，按绝对基准（10x/h · 10 bp/h）评得 ${scoreStr} 分`, tone: "up" };
+        return { text: `此刻可开仓 · 单策略达标 ${rankStr}，预期时薪 $${fmtFixed(c.compositeScore, 2)}/h`, tone: "up" };
       }
       return {
-        text: `此刻可开仓 · 跨策略 ${rankStr}（刷量 ${fmtFixed(c.sVol * 100, 0)} 分 × 60% + 收益 ${fmtFixed(c.sProfit * 100, 0)} 分 × 40% = ${scoreStr} 分，可直接抢占租约）`,
+        text: `此刻可开仓 · 跨策略 ${rankStr}（预期时薪 $${fmtFixed(c.compositeScore, 2)}/h，高出 15% 防震荡缓冲即可优先抢占租约）`,
         tone: "up",
       };
     }
-    return { text: `已达标待触发 · 综合 ${rankStr}（${scoreStr} 分），不空占租约，等价格触发后再进场`, tone: "info" };
+    return { text: `已达标待触发 · ${rankStr}（预期时薪 $${fmtFixed(c.compositeScore, 2)}/h），按时薪动态预留或等触发进场`, tone: "info" };
   }
   return { text: `未开仓原因：${c.blockReason || c.statusLabel || "暂未满足开仓条件"}`, tone: "warn" };
 }
@@ -134,12 +133,6 @@ export function PairSignalPanel({ bundle, activeTab, focusSymbol, onTabChange, n
   const tierACount = arbiter.rows.filter((r) => r.tier === "A").length;
   const topCandidate = arbiter.rows.find((r) => r.tier === "P") ?? arbiter.rows.find((r) => r.tier === "A") ?? null;
   const activeStratCount = arbiter.anchor.activeStrategyCount;
-  const ruleSub =
-    activeStratCount >= 2
-      ? `${activeStratCount} 策略各派第 1 名定基准`
-      : activeStratCount === 1
-        ? "绝对基准 10x/h · 10 bp/h"
-        : "暂无合格标的";
 
   const renderExpandedDetail = (c: ArbiterCandidate) => {
     const targetTab: SignalTabKey =
@@ -175,7 +168,7 @@ export function PairSignalPanel({ bundle, activeTab, focusSymbol, onTabChange, n
                   : volUsd === "—" ? "—" : `$${volUsd}（单腿 $${legNotional}）`
               }
             />
-            <KvRow label="预计持仓" value={fmtHoldVerbose(c.expectedHoldHours, unfeasible)} tone={unfeasible ? "warn" : "default"} />
+            <KvRow label={c.strategyKind === "rotation" ? "评估窗口 (≤12h)" : "预计持仓"} value={fmtHoldVerbose(c.expectedHoldHours, unfeasible)} tone={unfeasible ? "warn" : "default"} />
             <KvRow label="预计单次净赚" value={hideEv ? "—" : fmtSignedUsdEv(c.expectedNetUsd)} tone={evTone(c.expectedNetUsd, hideEv)} />
           </KvCard>
 
@@ -237,8 +230,8 @@ export function PairSignalPanel({ bundle, activeTab, focusSymbol, onTabChange, n
           </td>
           <td className={effCls}>{noEff || c.rVol == null ? "—" : fmtFixed(c.rVol, 1, "x/h")}</td>
           <td className={effCls}>{noEff || c.rProfit == null ? "—" : fmtFixed(c.rProfit, 1, " bp/h")}</td>
-          <td className={`py-2.5 px-2 num text-xs font-semibold whitespace-nowrap overflow-hidden ${c.compositeScore > 0 ? "text-ds-accent" : "text-ds-text-3"}`}>
-            {c.compositeScore > 0 ? fmtFixed(c.compositeScore, 1) : "—"}
+          <td className={`py-2.5 px-2 num text-xs font-semibold whitespace-nowrap overflow-hidden ${Number.isFinite(c.compositeScore) && c.compositeScore > 0 ? "text-ds-accent" : "text-ds-text-3"}`}>
+            {Number.isFinite(c.compositeScore) && c.compositeScore > 0 ? `$${fmtFixed(c.compositeScore, 2)}/h` : "—"}
           </td>
           <td className="py-2.5 pl-2 pr-3 whitespace-nowrap overflow-hidden"><Badge tone={tb.tone}>{tb.label}</Badge></td>
         </tr>
@@ -282,11 +275,11 @@ export function PairSignalPanel({ bundle, activeTab, focusSymbol, onTabChange, n
                 topCandidate
                   ? topCandidate.tier === "P"
                     ? `独占持仓 · ${topCandidate.triggerSummary.replace(/^持仓\s*/, "")}`
-                    : `${topCandidate.compositeScore > 0 ? `仲裁 ${fmtFixed(topCandidate.compositeScore, 1)}` : "等待合格信号"} · ${shouldHideEv(topCandidate) ? "—" : fmtSignedUsdEv(topCandidate.expectedNetUsd)}`
+                    : `${Number.isFinite(topCandidate.compositeScore) && topCandidate.compositeScore > 0 ? `时薪 $${fmtFixed(topCandidate.compositeScore, 2)}/h` : "等待合格信号"} · ${shouldHideEv(topCandidate) ? "—" : fmtSignedUsdEv(topCandidate.expectedNetUsd)}`
                   : "等待合格信号"
               }
             />
-            <StatCard title="跨策略排序规则" value="60/40 刷量·收益" sub={ruleSub} />
+            <StatCard title="跨策略调度规则" value="按时薪动态优先" sub="同单位 $/h 直比 · 15% 防震荡缓冲" />
             <StatCard title="容器调度状态" value={arbiter.dispatchStatus} sub={pair.masterEnabled ? "总闸开 · 合格抢租约" : "总闸关 · 仅护仓"} />
           </div>
 

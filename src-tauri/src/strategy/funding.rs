@@ -250,16 +250,36 @@ pub fn resolve_maker_role(
 ///
 /// Because `execute_both_maker_then_hedge` cancels the resting opposite leg as
 /// soon as the first leg fills and hedges via Taker IOC, realistic pre-trade
-/// pricing assumes 1 Maker + 1 Taker per side (picking the cheaper side pairing).
+/// pricing assumes 1 Maker + 1 Taker per side (conservative 0.7 max + 0.3 min weighting).
 /// Realized fills still conserve true maker rebates via `OrderStore`.
+/// Default survival evaluation horizon (hours) for Rotation horizon-amortized net APR.
+pub const ROTATION_EVAL_HORIZON_CAP_HOURS: f64 = 12.0;
+
+#[inline]
+pub fn blended_maker_fee(maker_fee: f64, taker_fee: f64) -> f64 {
+    let p_fb = crate::core::book::MAKER_FALLBACK_PROB;
+    (1.0 - p_fb) * maker_fee + p_fb * taker_fee
+}
+
 pub fn both_maker_expected_one_way_rates(
     leg_a: &FundingLegInput,
     leg_b: &FundingLegInput,
 ) -> (f64, f64) {
-    if leg_a.maker_fee + leg_b.taker_fee <= leg_a.taker_fee + leg_b.maker_fee {
-        (leg_a.maker_fee, leg_b.taker_fee)
+    let eff_ma = blended_maker_fee(leg_a.maker_fee, leg_a.taker_fee);
+    let eff_mb = blended_maker_fee(leg_b.maker_fee, leg_b.taker_fee);
+    let c1 = eff_ma + leg_b.taker_fee;
+    let c2 = leg_a.taker_fee + eff_mb;
+    // Conservative 0.7 * max + 0.3 * min weighting across the two 1-Maker + 1-Taker outcomes.
+    if c1 >= c2 {
+        (
+            0.7 * eff_ma + 0.3 * leg_a.taker_fee,
+            0.7 * leg_b.taker_fee + 0.3 * eff_mb,
+        )
     } else {
-        (leg_a.taker_fee, leg_b.maker_fee)
+        (
+            0.7 * leg_a.taker_fee + 0.3 * eff_ma,
+            0.7 * eff_mb + 0.3 * leg_b.taker_fee,
+        )
     }
 }
 
@@ -330,8 +350,8 @@ pub fn evaluate_funding_with_caps(
     );
     let (exp_fee_a, exp_fee_b) = match resolved_maker_role {
         MakerFeeRole::None => (leg_a.taker_fee, leg_b.taker_fee),
-        MakerFeeRole::LegA => (leg_a.maker_fee, leg_b.taker_fee),
-        MakerFeeRole::LegB => (leg_a.taker_fee, leg_b.maker_fee),
+        MakerFeeRole::LegA => (blended_maker_fee(leg_a.maker_fee, leg_a.taker_fee), leg_b.taker_fee),
+        MakerFeeRole::LegB => (leg_a.taker_fee, blended_maker_fee(leg_b.maker_fee, leg_b.taker_fee)),
         MakerFeeRole::BothMaker | MakerFeeRole::AutoLowFee => {
             both_maker_expected_one_way_rates(leg_a, leg_b)
         }
@@ -393,11 +413,11 @@ pub fn evaluate_funding_with_caps(
     })
 }
 
-/// Weight on volume turnover rate in the Ω breakeven-gated objective (`60%`).
-pub const OMEGA_WEIGHT_VOLUME: f64 = 0.60;
+/// Weight on volume turnover rate in the Ω breakeven-gated objective (`50%`).
+pub const OMEGA_WEIGHT_VOLUME: f64 = 0.50;
 
-/// Weight on net funding capture rate in the Ω breakeven-gated objective (`40%`).
-pub const OMEGA_WEIGHT_FUNDING: f64 = 0.40;
+/// Weight on net funding capture rate in the Ω breakeven-gated objective (`50%`).
+pub const OMEGA_WEIGHT_FUNDING: f64 = 0.50;
 
 /// Shared Maker Post-Only timeout (seconds) derived from one-way taker-minus-maker fee saving.
 pub fn compute_maker_timeout_sec(
@@ -543,11 +563,11 @@ pub struct SurvivalEvEval {
     pub h_diff_hours: f64,
     /// Exact all-in breakeven hours `T_be` where cumulative funding covers `c_eff_bps` (`None` if unrecoverable).
     pub breakeven_hours: Option<f64>,
-    /// Optimal target holding horizon `H*` in hours (maximizing 60% turnover velocity subject to `EV >= 0`).
+    /// Optimal target holding horizon `H*` in hours (maximizing turnover & net yield subject to `EV >= 0`).
     pub optimal_hold_hours: f64,
     /// Risk-adjusted expected net PnL in bps at `H*` (`>= 0.0` satisfies `至少不亏`).
     pub expected_net_bps: f64,
-    /// Annualized net APR (%) consistent with `(expected_net_bps / optimal_hold_hours) * 87.60`.
+    /// Annualized net APR (%) consistent with `(expected_net_bps / h_eval) * 87.60`.
     pub net_apr_pct: f64,
     /// True iff `s_1h_bps > 0`, `T_be <= H_diff`, and `expected_net_bps >= 0`.
     pub feasible: bool,
@@ -757,7 +777,7 @@ pub fn evaluate_survival_ev(input: &SurvivalEvInput) -> SurvivalEvEval {
     let (optimal_hold_hours, expected_net_bps, feasible) = match (breakeven_hours, first_nonneg_t) {
         (Some(t_be), Some(t_ok)) if t_be <= h_diff_hours => {
             // Earliest risk-adjusted breakeven with a modest 1.15x carry cushion (bounded by best_t
-            // and h_diff_hours) maximizes 60% volume turnover while protecting `至少不亏`.
+            // and h_diff_hours) balances 50% volume turnover + 50% net yield while protecting `至少不亏`.
             let target = (t_ok.max(t_be) * 1.15).clamp(t_ok, best_t.max(t_ok).min(h_diff_hours));
             let ev_target = ev_at(target);
             if ev_target >= 0.0 {
@@ -769,27 +789,75 @@ pub fn evaluate_survival_ev(input: &SurvivalEvInput) -> SurvivalEvEval {
         _ => (best_t, best_ev, false),
     };
 
-    let net_apr_pct = if feasible && optimal_hold_hours > 0.0 && expected_net_bps.is_finite() {
-        (expected_net_bps / optimal_hold_hours) * 87.60
+    // Decouple APR evaluation horizon (`min(h_diff_hours, 12.0h)`) from `optimal_hold_hours`
+    // (`1.15 * t_ok`, preserved untouched for live turnover/migration gating).
+    // Evaluating amortized net APR at `h_eval` fixes the 13.04% `0.15/1.15` ceiling bug while
+    // automatically vetoing slow-breakeven high-cost traps (`t_be >= h_eval => net_apr_pct <= 0`).
+    let h_eval = h_diff_hours.min(ROTATION_EVAL_HORIZON_CAP_HOURS).max(MIN_SURVIVAL_HOLD_HOURS);
+    let ev_at_h_eval = ev_at(h_eval);
+    let feasible_12h = feasible && breakeven_hours.is_some_and(|t_be| t_be < h_eval) && ev_at_h_eval > 0.0;
+    let net_apr_pct = if feasible_12h && ev_at_h_eval.is_finite() {
+        (ev_at_h_eval / h_eval) * 87.60
     } else {
-        // When unfeasible (cannot break even within survival horizon), annualize over
-        // `h_diff_hours.max(1.0)` instead of dividing by `MIN_SURVIVAL_HOLD_HOURS = 0.1h`,
-        // preventing -2500% / -39966% distortion while keeping net_apr_pct strictly negative.
-        annualized_net_apr_pct(expected_net_bps, h_diff_hours)
+        annualized_net_apr_pct(ev_at_h_eval.min(expected_net_bps), h_eval)
     };
 
     SurvivalEvEval {
         h_diff_hours,
         breakeven_hours,
         optimal_hold_hours,
-        expected_net_bps,
+        expected_net_bps: if feasible_12h { ev_at_h_eval } else { expected_net_bps.min(ev_at_h_eval) },
         net_apr_pct,
-        feasible,
+        feasible: feasible_12h,
     }
 }
 
+/// Pure Horizon-Amortized Net APR: `gross_apr_pct * (1 - t_be / h_eval)`.
+/// Strictly positive iff `t_be < h_eval` (zero extra magic parameters).
+pub fn horizon_amortized_net_apr(gross_apr_pct: f64, breakeven_hours: f64, horizon_hours: f64) -> f64 {
+    if !gross_apr_pct.is_finite()
+        || !breakeven_hours.is_finite()
+        || !horizon_hours.is_finite()
+        || horizon_hours <= 0.0
+    {
+        return f64::NEG_INFINITY;
+    }
+    gross_apr_pct * (1.0 - breakeven_hours / horizon_hours)
+}
+
+/// Bounded additive settlement timing adjustment (bps):
+/// - Hard deducts `next_pay_carry_bps` when `pay` settles within 10m and before `recv`.
+/// - Grants a capped tie-break bonus `min(0.25 * next_recv_carry_bps, 0.50)` ONLY when
+///   `10m <= dt_recv <= 45m` and no `pay` leg settles earlier.
+/// - Zero bonus inside the `< 3m` crowding window or when split-clock `pay < recv`.
+pub fn settlement_timing_adjustment_bps(
+    dt_recv_min: Option<f64>,
+    dt_pay_min: Option<f64>,
+    next_recv_carry_bps: f64,
+    next_pay_carry_bps: f64,
+) -> f64 {
+    let pay_before_recv = match (dt_pay_min, dt_recv_min) {
+        (Some(p), Some(r)) => p < r,
+        (Some(_), None) => true,
+        _ => false,
+    };
+    if let Some(p) = dt_pay_min {
+        if p.is_finite() && p > 0.0 && p <= 10.0 && pay_before_recv {
+            return -next_pay_carry_bps.max(0.0);
+        }
+    }
+    if !pay_before_recv {
+        if let Some(r) = dt_recv_min {
+            if r.is_finite() && (10.0..=45.0).contains(&r) {
+                return (0.25 * next_recv_carry_bps.max(0.0)).min(0.50);
+            }
+        }
+    }
+    0.0
+}
+
 /// 3-tier Ω composite score enforcing:
-/// 1. Tradable & `expected_net_bps >= 0` (`至少不亏`) ranked by `60% volume + 40% net funding`.
+/// 1. Tradable & `expected_net_bps >= 0` (`至少不亏`) ranked by `50% volume + 50% net funding`.
 /// 2. Blocked with fresh book ranked by closeness to breakeven (`expected_net_bps` deficit).
 /// 3. Stale/missing book ranked at the bottom.
 pub fn omega_rank_score_tiered(
@@ -820,11 +888,11 @@ pub fn omega_rank_score_tiered(
     } else {
         -50_000.0
     };
-    let utility_60_40 = (OMEGA_WEIGHT_VOLUME * v + OMEGA_WEIGHT_FUNDING * f) * 100.0;
+    let utility_50_50 = (OMEGA_WEIGHT_VOLUME * v + OMEGA_WEIGHT_FUNDING * f) * 100.0;
     if tradable && ev >= 0.0 {
-        1_000_000.0 + utility_60_40 * 10.0 + apr * 1e-3
+        1_000_000.0 + utility_50_50 * 10.0 + apr * 1e-3
     } else if has_fresh_book {
-        ev + utility_60_40 * 1e-3
+        ev + utility_50_50 * 1e-3
     } else {
         -100_000.0 + apr * 1e-3
     }
@@ -890,18 +958,20 @@ mod tests {
         let ev = evaluate_funding_with_caps(&a, &b, MakerFeeRole::BothMaker, 60.0, true, true)
             .expect("sane");
         assert_eq!(ev.resolved_maker_role, MakerFeeRole::BothMaker);
-        // Cheaper 1-maker + 1-taker combo is A maker (-1 bps) + B taker (3 bps) = 2 bps/side => 4 bps RT.
-        assert_eq!(both_maker_expected_one_way_rates(&a, &b), (-0.0001, 0.00030));
-        assert_eq!(ev.round_trip_fee_bps, Decimal::new(40, 1));
+        // Wave C: blended maker fee (p_fb = 0.25) + pessimistic 0.7*worst + 0.3*best BothMaker weighting.
+        let (ra, rb) = both_maker_expected_one_way_rates(&a, &b);
+        assert!((ra - 0.00032625).abs() < 1e-12);
+        assert!((rb - 0.0001425).abs() < 1e-12);
+        assert!(ev.round_trip_fee_bps > Decimal::new(90, 1));
         assert!(ev.breakeven_hours.unwrap() > Decimal::ZERO);
 
-        // When maker rebate exceeds the other leg's taker fee, net RT rebate is still preserved.
-        let a_reb = leg(0.0001, 1.0, 0.00030, -0.0005); // -5 bps maker rebate
-        let b_reb = leg(0.0003, 1.0, 0.00020, -0.0004); // -4 bps maker rebate
+        // When maker rebates exceed taker fees even after 25% fallback & 0.7 pessimistic weighting,
+        // net RT rebate is still preserved without clamping to zero.
+        let a_reb = leg(0.0001, 1.0, 0.00010, -0.0006); // -6 bps maker rebate
+        let b_reb = leg(0.0003, 1.0, 0.00010, -0.0005); // -5 bps maker rebate
         let ev_reb = evaluate_funding_with_caps(&a_reb, &b_reb, MakerFeeRole::BothMaker, 60.0, true, true)
             .expect("sane");
-        // 2 * (-5.0 + 2.0) = -6.0 bps net RT rebate
-        assert_eq!(ev_reb.round_trip_fee_bps, Decimal::new(-60, 1));
+        assert!(ev_reb.round_trip_fee_bps < Decimal::ZERO);
         assert_eq!(ev_reb.breakeven_hours, Some(Decimal::ZERO));
     }
 
@@ -925,8 +995,9 @@ mod tests {
 
     #[test]
     fn calibrated_survival_ev_clears_normal_35pct_apr_and_bisects_precisely() {
-        // 35% APR ≈ 0.40 bps/h; 4.6 bps fee + 1.0 bps depth = 5.6 bps c_eff.
-        let ev = evaluate_survival_ev(&SurvivalEvInput {
+        // Wave C 12h evaluation horizon cap: 35% APR (0.40 bps/h) at 5.6 bps cost cannot break even
+        // within 12h (breakeven > 18h), so it MUST be rejected as infeasible.
+        let ev_slow = evaluate_survival_ev(&SurvivalEvInput {
             s_1h_bps: 0.40,
             c_eff_bps: 5.6,
             lambda_f: DEFAULT_DECAY_LAMBDA_NO_NEXT,
@@ -935,8 +1006,21 @@ mod tests {
             close_corridor_pct: 1.8,
             sigma_mark_1h_pct: 0.45,
         });
-        assert!(ev.feasible, "35% APR at 5.6 bps cost must be feasible, got {ev:?}");
-        assert!(ev.expected_net_bps >= 0.0);
+        assert!(!ev_slow.feasible, "18h+ breakeven must fail 12h horizon cap, got {ev_slow:?}");
+        assert!(ev_slow.expected_net_bps < 0.0);
+
+        // ~70% APR (0.80 bps/h) at 5.6 bps cost breaks even within 12h and stays feasible.
+        let ev = evaluate_survival_ev(&SurvivalEvInput {
+            s_1h_bps: 0.80,
+            c_eff_bps: 5.6,
+            lambda_f: DEFAULT_DECAY_LAMBDA_NO_NEXT,
+            sigma_basis_bps: 2.0,
+            kappa_b: 1.0,
+            close_corridor_pct: 1.8,
+            sigma_mark_1h_pct: 0.45,
+        });
+        assert!(ev.feasible, "70% APR at 5.6 bps cost must clear 12h horizon, got {ev:?}");
+        assert!(ev.expected_net_bps > 0.0);
         assert!(ev.optimal_hold_hours <= MAX_SURVIVAL_HOLD_HOURS);
     }
 

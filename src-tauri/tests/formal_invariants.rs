@@ -1594,7 +1594,7 @@ fn prove_run_close_degraded_never_skips_rest_or_releases_lease() {
 }
 
 /// INV-12: Exhaustive utility grid proof that tiered `+1_000_000` rank_score offsets
-/// never defeat the 15% pure 60/40 utility tolerance gate in Idle candidate selection.
+/// never defeat the 15% pure 50/50 utility tolerance gate in Idle candidate selection.
 #[test]
 fn prove_idle_timing_pool_enforces_true_utility_tolerance() {
     use deun_lib::strategy::funding::{
@@ -3449,4 +3449,426 @@ fn inv36_finalize_rotation_close_record_only_and_canonical_detail_json() {
     assert!(recs.is_empty(), "record_only=true must NEVER write strategy_records");
 
     let _ = std::fs::remove_dir_all(&root);
+}
+
+// ============================================================================
+// 8. Decoupled Math & Dynamic Hourly-Pay Dispatch Invariants (Red-Team 6)
+// ============================================================================
+
+#[test]
+fn inv_spread_ndr_veto_blocks_one_way_drift() {
+    use deun_lib::data_engine::DataEngine;
+    use deun_lib::portable::PortablePaths;
+    use deun_lib::strategy::spread::premium::{
+        evaluate_ndr_24h, rolling_profile_with_thresholds,
+    };
+
+    let now = 1_700_000_000_000i64;
+    let mut pts = Vec::new();
+    // Previous 18h centered around 0.0 bps
+    for i in 0..100 {
+        let ts = now - (7 * 3_600_000) - (i as i64) * 60_000;
+        pts.push((ts, if i % 2 == 0 { 1.0 } else { -1.0 }));
+    }
+    // Recent 6h drifted to +12.0 bps on a 16.0 bps total band (NDR = 12/16 = 0.75 >= 0.5)
+    for i in 0..40 {
+        let ts = now - (i as i64) * 60_000;
+        pts.push((ts, 12.0 + if i % 2 == 0 { 0.5 } else { -0.5 }));
+    }
+    let ndr = evaluate_ndr_24h(pts, now, 8.0, 8.0).expect("enough samples for NDR");
+    assert!(ndr >= 0.5, "expected NDR >= 0.5 for drifted series, got {ndr}");
+
+    // Negative control: stationary oscillating series must yield NDR < 0.1
+    let mut stat_pts = Vec::new();
+    for i in 0..100 {
+        let ts = now - (7 * 3_600_000) - (i as i64) * 60_000;
+        stat_pts.push((ts, if i % 2 == 0 { 1.0 } else { -1.0 }));
+    }
+    for i in 0..40 {
+        let ts = now - (i as i64) * 60_000;
+        stat_pts.push((ts, if i % 2 == 0 { 1.0 } else { -1.0 }));
+    }
+    let stat_ndr = evaluate_ndr_24h(stat_pts, now, 8.0, 8.0).expect("stationary NDR");
+    assert!(stat_ndr < 0.1, "stationary series must have NDR < 0.1, got {stat_ndr}");
+
+    // Sample-count boundary: < 15 recent 6h OR < 30 prev 18h returns None
+    let too_few_recent: Vec<(i64, f64)> = (0..40)
+        .map(|i| (now - (7 * 3_600_000) - i * 60_000, 0.0))
+        .chain((0..14).map(|i| (now - i * 60_000, 15.0)))
+        .collect();
+    assert!(evaluate_ndr_24h(too_few_recent, now, 8.0, 8.0).is_none());
+    let too_few_prev: Vec<(i64, f64)> = (0..29)
+        .map(|i| (now - (7 * 3_600_000) - i * 60_000, 0.0))
+        .chain((0..20).map(|i| (now - i * 60_000, 15.0)))
+        .collect();
+    assert!(evaluate_ndr_24h(too_few_prev, now, 8.0, 8.0).is_none());
+
+    // End-to-end production pipeline: rolling_profile_with_thresholds must mark drifted pair
+    // as drifting=true, qualified=false, and expected_bps_per_day=0.0.
+    let now_live_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock")
+        .as_millis() as i64;
+    let root = std::env::temp_dir().join(format!("deun_inv_ndr_{}", uuid::Uuid::new_v4()));
+    let data_dir = root.join("data");
+    let paths = PortablePaths {
+        db_path: data_dir.join("deun.db"),
+        log_dir: data_dir.join("logs"),
+        vault_key_path: data_dir.join("vault.key"),
+        vault_enc_path: data_dir.join("vault.enc"),
+        root: root.clone(),
+        data_dir,
+    };
+    let db_path = paths.db_path.clone();
+    let db = DataEngine::open(paths).expect("open temp db");
+    let pk = "lighter|BTC|hyperliquid|BTC";
+    let base_min = (now_live_ms / 60_000) * 60_000;
+    {
+        let conn = rusqlite::Connection::open(&db_path).expect("open sqlite for fixture");
+        for i in 0..80i64 {
+            let ts = base_min - (8 * 3_600_000) - i * 60_000;
+            let mid = if i % 2 == 0 { 1.0 } else { -1.0 };
+            conn.execute(
+                "INSERT INTO premium_minutes(pair_key, minute_ts, bid_a, ask_a, bid_b, ask_b,
+                   premium_open, premium_high, premium_low, premium_close, premium_mean,
+                   premium_std_bps, sell_edge_max_bps, buy_edge_max_bps, samples)
+                 VALUES (?1, ?2, 100.0, 100.1, 99.9, 100.0, ?3, ?3, ?3, ?3, ?3, 0.0, ?4, ?5, 30)",
+                rusqlite::params![pk, ts, mid, mid + 9.0, -(mid - 9.0)],
+            )
+            .unwrap();
+        }
+        for i in 0..40i64 {
+            let ts = base_min - i * 60_000;
+            let mid = 18.0 + if i % 2 == 0 { 0.5 } else { -0.5 };
+            conn.execute(
+                "INSERT INTO premium_minutes(pair_key, minute_ts, bid_a, ask_a, bid_b, ask_b,
+                   premium_open, premium_high, premium_low, premium_close, premium_mean,
+                   premium_std_bps, sell_edge_max_bps, buy_edge_max_bps, samples)
+                 VALUES (?1, ?2, 100.0, 100.1, 99.9, 100.0, ?3, ?3, ?3, ?3, ?3, 0.0, ?4, ?5, 30)",
+                rusqlite::params![pk, ts, mid, mid + 9.0, -(mid - 9.0)],
+            )
+            .unwrap();
+        }
+    }
+    let prof = rolling_profile_with_thresholds(&db, pk, 24, 30, 2.0, 4.0, 4.0)
+        .expect("rolling profile");
+    assert!(prof.drifting, "drifted series must set drifting=true");
+    assert!(!prof.qualified, "drifted series must set qualified=false");
+    assert_eq!(prof.expected_bps_per_day, 0.0, "drifted series must zero expected_bps_per_day");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn inv_spread_hysteresis_no_fake_rt_on_one_sided_jitter_or_gap() {
+    use deun_lib::strategy::spread::premium::simulate_exclusive_round_trips;
+
+    let now = 1_700_000_000_000i64;
+    // Case 1: One-sided jitter at upper band without ever crossing back to 0.5 * lower_bps.
+    let mut ts = Vec::new();
+    let mut sell = Vec::new();
+    let mut buy = Vec::new();
+    for i in 0..60 {
+        ts.push(now - (60 - i as i64) * 60_000);
+        sell.push(if i % 2 == 0 { 9.0 } else { 8.5 });
+        buy.push(0.5); // never hits close_buy = 4.0
+    }
+    let (raw_rt, w_rt_day, open_jitter) =
+        simulate_exclusive_round_trips(&ts, &sell, &buy, 8.0, 8.0, now, true);
+    assert_eq!(raw_rt, 0, "one-sided jitter must yield 0 round trips");
+    assert_eq!(w_rt_day, 0.0);
+    assert!(open_jitter, "one-sided jitter stays open without closing");
+
+    // Case 2: Outage gap (> 5m) between +15 bps and -15 bps must NOT fabricate a close.
+    let gap_ts = [now - 4 * 3_600_000, now - 4 * 3_600_000 + 60_000, now - 60_000, now];
+    let gap_sell = [15.0, 15.0, 0.0, 0.0];
+    let gap_buy = [0.0, 0.0, 15.0, 15.0];
+    let (gap_rt, _, open_gap) =
+        simulate_exclusive_round_trips(&gap_ts, &gap_sell, &gap_buy, 8.0, 8.0, now, true);
+    assert_eq!(gap_rt, 0, "outage gap > 5m must reset state and prevent fake close");
+    assert!(open_gap, "post-gap 2-bar buy signal opens a fresh leg without fabricating a close");
+
+    // Case 3 (positive control): Genuine 2-bar-confirmed open + 2-bar-confirmed close MUST count == 1 RT.
+    let ok_ts = [
+        now - 5 * 60_000,
+        now - 4 * 60_000,
+        now - 3 * 60_000,
+        now - 2 * 60_000,
+        now - 60_000,
+        now,
+    ];
+    let ok_sell = [10.0, 10.0, 2.0, 0.0, 0.0, 0.0];
+    let ok_buy = [0.0, 0.0, 2.0, 6.0, 6.0, 6.0];
+    let (ok_rt, ok_w_rt_day, open_ok) =
+        simulate_exclusive_round_trips(&ok_ts, &ok_sell, &ok_buy, 8.0, 8.0, now, true);
+    assert_eq!(ok_rt, 1, "positive control: genuine 2-bar round-trip must record raw_rt == 1");
+    assert!(ok_w_rt_day > 0.0);
+    assert!(!open_ok, "completed round-trip must end flat");
+}
+
+#[test]
+fn inv_rot_monotonicity_and_breakeven_trap() {
+    use deun_lib::strategy::funding::{
+        evaluate_survival_ev, horizon_amortized_net_apr, SurvivalEvInput,
+        ROTATION_EVAL_HORIZON_CAP_HOURS,
+    };
+
+    let h = ROTATION_EVAL_HORIZON_CAP_HOURS; // 12h
+    // Coin X: 200% APR (~2.283 bps/h), 45 bps cost -> ~19.71h breakeven (trap)
+    let score_x = horizon_amortized_net_apr(200.0, 19.71, h);
+    // Coin Y: 80% APR (~0.913 bps/h), 1.8 bps cost -> ~1.97h breakeven (robust)
+    let score_y = horizon_amortized_net_apr(80.0, 1.97, h);
+    assert!(
+        score_y > 0.0 && score_x < 0.0 && score_y > score_x,
+        "robust fast-BE Coin Y ({score_y}) must beat trap Coin X ({score_x})"
+    );
+    // Same APR, lower cost strictly better: Coin B (120%, 2.9h) > Coin A (120%, 14.6h)
+    let score_a = horizon_amortized_net_apr(120.0, 14.6, h);
+    let score_b = horizon_amortized_net_apr(120.0, 2.9, h);
+    assert!(score_b > 0.0 && score_a < 0.0 && score_b > score_a);
+
+    // Production survival-EV path: Coin Y and Coin B feasible & positive; Coin X and Coin A rejected.
+    let mk = |apr: f64, cost: f64| {
+        evaluate_survival_ev(&SurvivalEvInput {
+            s_1h_bps: apr / 87.60,
+            c_eff_bps: cost,
+            lambda_f: 0.03,
+            sigma_basis_bps: 1.0,
+            kappa_b: 1.0,
+            close_corridor_pct: 5.0,
+            sigma_mark_1h_pct: 0.50,
+        })
+    };
+    let ev_x = mk(200.0, 45.0);
+    let ev_y = mk(80.0, 1.8);
+    assert!(!ev_x.feasible && ev_x.expected_net_bps < 0.0, "trap Coin X must fail survival EV: {ev_x:?}");
+    assert!(ev_y.feasible && ev_y.expected_net_bps > 0.0 && ev_y.net_apr_pct > ev_x.net_apr_pct);
+
+    let ev_a = mk(120.0, 20.0);
+    let ev_b = mk(120.0, 4.0);
+    assert!(!ev_a.feasible && ev_b.feasible && ev_b.net_apr_pct > ev_a.net_apr_pct);
+}
+
+#[test]
+fn inv_rot_hard_horizon_gate() {
+    use deun_lib::strategy::funding::{
+        evaluate_survival_ev, horizon_amortized_net_apr, SurvivalEvInput,
+        ROTATION_EVAL_HORIZON_CAP_HOURS,
+    };
+
+    let h = ROTATION_EVAL_HORIZON_CAP_HOURS; // 12h
+    // Hard horizon gate: any coin with T_be >= H_eval must have score <= 0
+    let score_e = horizon_amortized_net_apr(40.0, 39.4, h);
+    assert!(score_e <= 0.0, "Coin E with T_be >= H_eval must be rejected: {score_e}");
+    assert!(horizon_amortized_net_apr(100.0, h, h) <= 0.0);
+    assert!(horizon_amortized_net_apr(100.0, 2.0, 0.0) <= 0.0);
+    assert!(horizon_amortized_net_apr(100.0, f64::NAN, h) <= 0.0);
+
+    // Production survival-EV path: Coin E (40% APR, 18 bps cost -> T_be > 39h >> 12h) must be unfeasible.
+    let ev_e = evaluate_survival_ev(&SurvivalEvInput {
+        s_1h_bps: 40.0 / 87.60,
+        c_eff_bps: 18.0,
+        lambda_f: 0.03,
+        sigma_basis_bps: 1.0,
+        kappa_b: 1.0,
+        close_corridor_pct: 5.0,
+        sigma_mark_1h_pct: 0.50,
+    });
+    assert!(!ev_e.feasible && ev_e.expected_net_bps <= 0.0, "Coin E must fail hard 12h gate: {ev_e:?}");
+}
+
+#[test]
+fn inv_rot_settlement_no_split_clock_trap() {
+    use deun_lib::strategy::funding::settlement_timing_adjustment_bps;
+
+    // Split clock: pay settles in 5m, recv settles in 25m -> strictly negative penalty, never bonus
+    let adj_split = settlement_timing_adjustment_bps(Some(25.0), Some(5.0), 3.0, 3.0);
+    assert!(adj_split < 0.0, "pay < recv within 10m must deduct carry, got {adj_split}");
+
+    // Safe recv window (20m) with no earlier pay -> positive but strictly < 0.5 * carry and <= 0.50
+    let adj_safe = settlement_timing_adjustment_bps(Some(20.0), Some(60.0), 1.0, 1.0);
+    assert!(adj_safe > 0.0 && adj_safe < 0.5 * 1.0 && adj_safe <= 0.50);
+
+    // Crowding window (< 3m) -> zero bonus
+    assert_eq!(settlement_timing_adjustment_bps(Some(2.0), Some(60.0), 5.0, 1.0), 0.0);
+
+    // High-carry safe window -> hard-capped at 0.50 bps
+    let adj_high = settlement_timing_adjustment_bps(Some(20.0), Some(60.0), 10.0, 1.0);
+    assert!((adj_high - 0.50).abs() < 1e-12, "high carry bonus must cap at 0.50 bps, got {adj_high}");
+
+    // Split clock outside 10m pay window (p=15m < r=25m) -> 0.0 (no bonus since pay settles first)
+    assert_eq!(settlement_timing_adjustment_bps(Some(25.0), Some(15.0), 3.0, 3.0), 0.0);
+}
+
+#[test]
+fn inv_arbiter_symmetry_and_hysteresis() {
+    use deun_lib::strategy::arbiter::{
+        LeaseAcquireRequest, LeaseBidInput, PairLeaseManager, ARBITER_HYSTERESIS_RATIO,
+    };
+
+    let mgr = PairLeaseManager::new();
+    let now = 1_700_000_000_000i64;
+    // Both strategies publish bids in $/h; rival has only +10% advantage (< 15% hysteresis)
+    mgr.update_top_bid_at(
+        "acc_a",
+        "acc_b",
+        LeaseBidInput {
+            strategy_id: "spr_1",
+            kind: "spread",
+            symbol: "BTC",
+            score: 10.0,
+            actionable_now: true,
+        },
+        now,
+    );
+    mgr.update_top_bid_at(
+        "acc_a",
+        "acc_b",
+        LeaseBidInput {
+            strategy_id: "rot_1",
+            kind: "rotation",
+            symbol: "ETH",
+            score: 10.0 * (ARBITER_HYSTERESIS_RATIO - 0.05),
+            actionable_now: true,
+        },
+        now,
+    );
+    // Spread MUST NOT yield when rival advantage is below the 15% hysteresis band
+    let res = mgr.try_acquire_pending_at(
+        LeaseAcquireRequest {
+            acc_a: "acc_a",
+            acc_b: "acc_b",
+            strategy_id: "spr_1",
+            kind: "spread",
+            symbol: "BTC",
+            record_only: false,
+            master_enabled: true,
+        },
+        now + 100,
+    );
+    assert!(
+        res.is_ok(),
+        "Spread should not yield when rival advantage is < 15% hysteresis: {res:?}"
+    );
+    drop(res);
+
+    // When rival exceeds 15% hysteresis (e.g. +30%), Spread yields cleanly within yield window
+    mgr.update_top_bid_at(
+        "acc_a",
+        "acc_b",
+        LeaseBidInput {
+            strategy_id: "rot_1",
+            kind: "rotation",
+            symbol: "ETH",
+            score: 13.0,
+            actionable_now: true,
+        },
+        now + 200,
+    );
+    let res2 = mgr.try_acquire_pending_at(
+        LeaseAcquireRequest {
+            acc_a: "acc_a",
+            acc_b: "acc_b",
+            strategy_id: "spr_1",
+            kind: "spread",
+            symbol: "BTC",
+            record_only: false,
+            master_enabled: true,
+        },
+        now + 250,
+    );
+    assert!(
+        res2.is_err(),
+        "Spread must yield when rival exceeds 15% hourly-pay hysteresis"
+    );
+
+    // Reverse direction: Rotation yields to Spread when Spread exceeds 15% hysteresis.
+    mgr.update_top_bid_at(
+        "acc_a",
+        "acc_b",
+        LeaseBidInput {
+            strategy_id: "spr_1",
+            kind: "spread",
+            symbol: "BTC",
+            score: 20.0,
+            actionable_now: true,
+        },
+        now + 300,
+    );
+    let res_rev = mgr.try_acquire_pending_at(
+        LeaseAcquireRequest {
+            acc_a: "acc_a",
+            acc_b: "acc_b",
+            strategy_id: "rot_1",
+            kind: "rotation",
+            symbol: "ETH",
+            record_only: false,
+            master_enabled: true,
+        },
+        now + 350,
+    );
+    assert!(
+        res_rev.is_err(),
+        "Rotation must symmetrically yield when Spread exceeds 15% hysteresis"
+    );
+
+    // Non-actionable rival must NOT block acquisition even with higher score.
+    mgr.update_top_bid_at(
+        "acc_a",
+        "acc_b",
+        LeaseBidInput {
+            strategy_id: "spr_1",
+            kind: "spread",
+            symbol: "BTC",
+            score: 100.0,
+            actionable_now: false,
+        },
+        now + 400,
+    );
+    let res_non_act = mgr.try_acquire_pending_at(
+        LeaseAcquireRequest {
+            acc_a: "acc_a",
+            acc_b: "acc_b",
+            strategy_id: "rot_1",
+            kind: "rotation",
+            symbol: "ETH",
+            record_only: false,
+            master_enabled: true,
+        },
+        now + 450,
+    );
+    assert!(
+        res_non_act.is_ok(),
+        "non-actionable rival must not block acquisition: {res_non_act:?}"
+    );
+    drop(res_non_act);
+
+    // Yield window expiry: after LEASE_BID_YIELD_WINDOW_MS passes, lower-bid strategy can proceed.
+    mgr.update_top_bid_at(
+        "acc_a",
+        "acc_b",
+        LeaseBidInput {
+            strategy_id: "spr_1",
+            kind: "spread",
+            symbol: "BTC",
+            score: 100.0,
+            actionable_now: true,
+        },
+        now + 500,
+    );
+    let res_expired = mgr.try_acquire_pending_at(
+        LeaseAcquireRequest {
+            acc_a: "acc_a",
+            acc_b: "acc_b",
+            strategy_id: "rot_1",
+            kind: "rotation",
+            symbol: "ETH",
+            record_only: false,
+            master_enabled: true,
+        },
+        now + 500 + deun_lib::strategy::arbiter::LEASE_BID_YIELD_WINDOW_MS + 1,
+    );
+    assert!(
+        res_expired.is_ok(),
+        "expired rival bid outside yield window must not block acquisition: {res_expired:?}"
+    );
 }

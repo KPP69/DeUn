@@ -403,7 +403,7 @@ impl FundingSpreadRing {
             return;
         }
         if let Some(&(last_ts, _)) = self.samples.back() {
-            if ts_ms < last_ts {
+            if ts_ms <= last_ts {
                 return;
             }
             if ts_ms.saturating_sub(last_ts) > 30_000 {

@@ -1921,7 +1921,7 @@ fn commands_rotation_analysis_passes_streams_and_pin() {
     );
 }
 
-/// Gate 20: `select_idle_candidates_for_timing` must compare pure 60/40 utility, never tiered `rank_score`.
+/// Gate 20: `select_idle_candidates_for_timing` must compare pure 50/50 utility, never tiered `rank_score`.
 #[test]
 fn idle_timing_pool_never_scales_tiered_rank_score() {
     use std::fs;
@@ -2489,5 +2489,87 @@ fn gate_27_hyperliquid_fill_grace_and_drift_source_label() {
     assert!(
         rest_prod.contains("pub(super) fn log_position_drift") && rest_prod.contains("source: &str"),
         "Hyperliquid log_position_drift must accept explicit source (&str) for [WS] vs [REST]"
+    );
+}
+
+/// Gate 28: Spread & Rotation must use decoupled native breakeven-gated models and physical
+/// hourly-pay (`$/h`) dispatch with 15% hysteresis, symmetric lease bidding, and Arch fill
+/// accounting — zero leftover forced 50/50 or 60/40 cross-strategy weights.
+#[test]
+fn gate_28_decoupled_native_models_and_hourly_pay_dispatch() {
+    use deun_lib::core::book::MAKER_FALLBACK_PROB;
+    use deun_lib::strategy::arbiter::ARBITER_HYSTERESIS_RATIO;
+    use deun_lib::strategy::funding::ROTATION_EVAL_HORIZON_CAP_HOURS;
+
+    assert!(ARBITER_HYSTERESIS_RATIO >= 1.15);
+    assert!((ROTATION_EVAL_HORIZON_CAP_HOURS - 12.0).abs() < 1e-12);
+    assert!((MAKER_FALLBACK_PROB - 0.25).abs() < 1e-12);
+
+    let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("repo root");
+
+    let panel_src =
+        std::fs::read_to_string(repo_root.join("src/components/strategy/PairSignalPanel.tsx"))
+            .expect("PairSignalPanel.tsx");
+    assert!(
+        !panel_src.contains("60/40") && !panel_src.contains("50/50"),
+        "PairSignalPanel.tsx must not display forced 50/50 or 60/40 cross-strategy weights"
+    );
+    assert!(
+        panel_src.contains("预期时薪") && panel_src.contains("按时薪动态优先"),
+        "PairSignalPanel.tsx must display physical hourly-pay dispatch"
+    );
+
+    let rot_src = std::fs::read_to_string(
+        repo_root.join("src/components/strategy/rotation/RotationSignalView.tsx"),
+    )
+    .expect("RotationSignalView.tsx");
+    assert!(
+        !rot_src.contains("60/40") && !rot_src.contains("50/50"),
+        "RotationSignalView.tsx must not display forced 50/50 or 60/40 weights"
+    );
+    assert!(
+        rot_src.contains("12h 生存窗净年化"),
+        "RotationSignalView.tsx must display 12h survival-window net APR rule"
+    );
+
+    let analyze_src = std::fs::read_to_string(
+        repo_root.join("src/components/strategy/AnalyzePanel.tsx"),
+    )
+    .expect("AnalyzePanel.tsx");
+    assert!(
+        !analyze_src.contains("50/50") && !analyze_src.contains("空间 50%"),
+        "AnalyzePanel.tsx must not display legacy 50/50 spread pool weights"
+    );
+    assert!(
+        analyze_src.contains("预期日收益"),
+        "AnalyzePanel.tsx must display expected daily yield (bps/day) ranking"
+    );
+
+    // Anti-regression: check non-test, non-comment production code only.
+    let strip_prod = |raw: &str| -> String {
+        strip_test_code(raw)
+            .lines()
+            .map(|l| l.split("//").next().unwrap_or(""))
+            .collect::<Vec<_>>()
+            .join("
+")
+    };
+    let ap_src = std::fs::read_to_string(
+        repo_root.join("src-tauri/src/strategy/spread/auto_pool.rs"),
+    )
+    .expect("auto_pool.rs");
+    assert!(
+        strip_prod(&ap_src).contains("pair_leases.update_top_bid_at"),
+        "spread/auto_pool.rs production code must symmetrically publish lease bids"
+    );
+    let arch_ws = std::fs::read_to_string(
+        repo_root.join("src-tauri/src/venues/arch/account_ws.rs"),
+    )
+    .expect("arch/account_ws.rs");
+    assert!(
+        strip_prod(&arch_ws).contains("group_and_append_fills"),
+        "venues/arch/account_ws.rs production code must append WS fills to OrderStore"
     );
 }

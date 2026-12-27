@@ -129,13 +129,14 @@ impl ArchAdapter {
                     parse_fill_item(&v, &self.account_id, &self.id, decimals, &by_id, &by_sym)
                 {
                     let latest_live = self.base.apply_ws_trade_fills(
-                        &[fill],
+                        std::slice::from_ref(&fill),
                         self.sync.as_deref(),
                         false,
                         true,
                         recv,
                         |_, _| {},
                     );
+                    self.base.group_and_append_fills(vec![fill]);
                     if let Some(live) = latest_live {
                         self.publish_ws_recovered_live(live);
                     }

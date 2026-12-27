@@ -91,6 +91,7 @@ pub enum MakerStopReason {
     ToxicObi,
     Timeout,
     CanceledByFlag,
+    PostOnlyRejected,
 }
 
 /// Fill metadata captured when an orphan leg is flattened via `ORPHAN_SLIPPAGE_STEPS`.
@@ -1012,10 +1013,14 @@ async fn execute_maker_then_taker(
                 MakerWaitStop::CanceledByFlag => "策略已停用/删除，Maker 挂单已撤单",
                 MakerWaitStop::AdverseDrift => "对冲腿盘口反向漂移超阈值，主动撤离防逆向选择",
                 MakerWaitStop::ToxicObi => "盘口失衡度超阈值，主动撤离防逆向毒单",
-                MakerWaitStop::Timeout | MakerWaitStop::Done => "Maker 挂单超时未成交，已撤单",
+                MakerWaitStop::Timeout => "Maker 挂单超时未成交，已撤单",
+                MakerWaitStop::Done => "Maker 挂单被交易所撤回/拒单，未成交",
             }
             .into(),
-            stop_reason: stop_reason.to_stop_reason(),
+            stop_reason: match stop_reason {
+                MakerWaitStop::Done => Some(MakerStopReason::PostOnlyRejected),
+                other => other.to_stop_reason(),
+            },
         };
     }
 
@@ -1369,10 +1374,14 @@ async fn execute_both_maker_then_hedge(
                 MakerWaitStop::CanceledByFlag => "策略已停用/删除，双腿 Maker 挂单已撤单",
                 MakerWaitStop::AdverseDrift => "双腿盘口反向漂移超阈值，主动撤离防逆向选择",
                 MakerWaitStop::ToxicObi => "双腿盘口失衡度超阈值，主动撤离防逆向毒单",
-                MakerWaitStop::Timeout | MakerWaitStop::Done => "双腿 Maker 挂单未成交，已撤单",
+                MakerWaitStop::Timeout => "双腿 Maker 挂单超时未成交，已撤单",
+                MakerWaitStop::Done => "双腿 Maker 挂单被交易所撤回/拒单，未成交",
             }
             .into(),
-            stop_reason: stop_reason.to_stop_reason(),
+            stop_reason: match stop_reason {
+                MakerWaitStop::Done => Some(MakerStopReason::PostOnlyRejected),
+                other => other.to_stop_reason(),
+            },
         };
     }
 

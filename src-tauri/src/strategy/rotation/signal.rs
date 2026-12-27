@@ -5,9 +5,9 @@
 //! 1. Dual-cost split: role-aware effective L2 cost `C_eff(Q)` for EV/sizing vs
 //!    worst-case 4x-Taker `C_stress(Q)` for corridor solvency (`corridor_bps >= 2 * C_stress`).
 //! 2. Competing-risk survival-EV on a single unified clock (`H*`, `T_be`, `H_diff`, `net_apr`).
-//! 3. Discrete L2 breakpoint sizing `Q*` maximizing `60% volume + 40% net funding`
+//! 3. Discrete L2 breakpoint sizing `Q*` maximizing `50% volume + 50% net funding`
 //!    subject to the unbreakable `EV >= 0` (`至少不亏`) hard floor.
-//! 4. 3-tier median-saturated `60/40` pool ranking with fail-closed stale-book protection.
+//! 4. Native 12h survival-window net APR ranking with fail-closed stale-book protection.
 
 use serde::{Deserialize, Serialize};
 
@@ -22,7 +22,7 @@ use crate::data_engine::realtime::RealtimeEngine;
 use crate::market::catalog::MarketCatalog;
 use crate::strategy::funding::{
     dec_to_f64, estimate_funding_decay_lambda, evaluate_funding_with_caps, evaluate_survival_ev,
-    median_saturate, omega_rank_score_tiered, DirectionChoice, FundingLegInput, MakerFeeRole,
+    median_saturate, DirectionChoice, FundingLegInput, MakerFeeRole,
     SurvivalEvEval, SurvivalEvInput, MIN_SURVIVAL_HOLD_HOURS, OMEGA_WEIGHT_FUNDING,
     OMEGA_WEIGHT_VOLUME,
 };
@@ -82,7 +82,7 @@ pub struct RotationSignalRow {
     pub volume_24h_usd: Option<f64>,
     pub maker_leg_label: String,
 
-    // Ω & Σ-EV diagnostics (split settlement clocks, survival-EV rhythm, 60/40 sub-scores)
+    // Ω & Σ-EV diagnostics (split settlement clocks, survival-EV rhythm, diagnostic sub-scores)
     #[serde(default)]
     #[cfg_attr(test, ts(type = "number | null"))]
     pub recv_next_funding_ms: Option<i64>,
@@ -284,16 +284,6 @@ fn role_aware_depth_cost_bps_with_bbo(
     if !mid4.is_finite() || mid4 <= 0.0 {
         return None;
     }
-    const BBO_ONLY_SLIPPAGE_BUFFER_BPS: f64 = 2.0;
-    let long_taker_bps = ((long_buy - long_sell).max(0.0) / mid4) * 10_000.0
-        + if long_bbo_only { BBO_ONLY_SLIPPAGE_BUFFER_BPS } else { 0.0 };
-    let short_taker_bps = ((short_buy - short_sell).max(0.0) / mid4) * 10_000.0
-        + if short_bbo_only { BBO_ONLY_SLIPPAGE_BUFFER_BPS } else { 0.0 };
-    let stress_4x = long_taker_bps + short_taker_bps;
-    if !stress_4x.is_finite() {
-        return None;
-    }
-
     let top_spread_bps = |asks: &[(f64, f64)], bids: &[(f64, f64)]| -> f64 {
         match (asks.first(), bids.first()) {
             (Some(&(a, _)), Some(&(b, _))) if a > b && b > 0.0 => {
@@ -302,14 +292,22 @@ fn role_aware_depth_cost_bps_with_bbo(
             _ => 0.0,
         }
     };
+    let long_top = top_spread_bps(long_asks, long_bids);
+    let short_top = top_spread_bps(short_asks, short_bids);
+    let long_bbo_buf = if long_bbo_only { 2.0_f64.max(0.5 * long_top) } else { 0.0 };
+    let short_bbo_buf = if short_bbo_only { 2.0_f64.max(0.5 * short_top) } else { 0.0 };
+    let long_taker_bps = ((long_buy - long_sell).max(0.0) / mid4) * 10_000.0 + long_bbo_buf;
+    let short_taker_bps = ((short_buy - short_sell).max(0.0) / mid4) * 10_000.0 + short_bbo_buf;
+    let stress_4x = long_taker_bps + short_taker_bps;
+    if !stress_4x.is_finite() {
+        return None;
+    }
+
     let maker_leg_cost = |taker_bps: f64, top_sp: f64| -> f64 {
-        let p_fb = 0.25_f64;
+        let p_fb = crate::core::book::MAKER_FALLBACK_PROB;
         let adv_reserve = (0.25 * top_sp).clamp(0.30, 1.50);
         (p_fb * taker_bps + (1.0 - p_fb) * adv_reserve).min(taker_bps)
     };
-
-    let long_top = top_spread_bps(long_asks, long_bids);
-    let short_top = top_spread_bps(short_asks, short_bids);
 
     let effective = match (long_is_maker, short_is_maker) {
         (false, false) => stress_4x,
@@ -318,7 +316,7 @@ fn role_aware_depth_cost_bps_with_bbo(
         (true, true) => {
             let c1 = maker_leg_cost(long_taker_bps, long_top) + short_taker_bps;
             let c2 = long_taker_bps + maker_leg_cost(short_taker_bps, short_top);
-            0.5 * (c1 + c2)
+            0.7 * c1.max(c2) + 0.3 * c1.min(c2)
         }
     };
     effective.is_finite().then_some((effective, stress_4x))
@@ -709,10 +707,14 @@ fn evaluate_rotation_symbol_inner(
                     && ev.net_apr_pct >= params.min_apr_pct;
 
                 let h_opt = ev.optimal_hold_hours.max(MIN_SURVIVAL_HOLD_HOURS);
+                let h_eval = ev
+                    .h_diff_hours
+                    .min(crate::strategy::funding::ROTATION_EVAL_HORIZON_CAP_HOURS)
+                    .max(MIN_SURVIVAL_HOLD_HOURS);
                 let t_be = ev.breakeven_hours.unwrap_or(h_opt).max(0.0);
                 let p_be_fill = (1.0 - (t_be / ev.h_diff_hours.max(1e-6)).clamp(0.0, 0.95)).max(0.05);
                 let v_rate = (2.0 * adj_notional * p_be_fill) / h_opt;
-                let f_rate = (ev.expected_net_bps.max(0.0) / 10_000.0) * adj_notional / h_opt;
+                let f_rate = (ev.expected_net_bps.max(0.0) / 10_000.0) * adj_notional / h_eval;
 
                 candidates.push(QtyCandidateEval {
                     qty: adj_qty,
@@ -1088,8 +1090,25 @@ pub fn analyze_rotation_signals_with_pin(ctx: &RotationSignalCtx<'_>) -> Rotatio
         .unwrap_or(true);
 
     let mut rows = Vec::new();
+    let mut settle_carries: Vec<(f64, f64)> = Vec::new();
     let pool_limit = params.effective_auto_pool_size();
     let mut scratch = BookScratch::default();
+
+    let earliest_carry = |a: Option<(i64, f64)>, b: Option<(i64, f64)>| -> f64 {
+        match (a, b) {
+            (Some((ta, ca)), Some((tb, cb))) => {
+                if ta < tb {
+                    ca
+                } else if tb < ta {
+                    cb
+                } else {
+                    ca + cb
+                }
+            }
+            (Some((_, c)), None) | (None, Some((_, c))) => c,
+            (None, None) => 0.0,
+        }
+    };
 
     for (base, inst_a) in map_a {
         let Some(inst_b) = map_b.get(&base) else {
@@ -1104,12 +1123,36 @@ pub fn analyze_rotation_signals_with_pin(ctx: &RotationSignalCtx<'_>) -> Rotatio
             meta,
             &mut scratch,
         ) {
+            let int_a = inst_a
+                .funding_interval_hours
+                .filter(|h| h.is_finite() && *h > 0.0)
+                .unwrap_or(1.0);
+            let int_b = inst_b
+                .funding_interval_hours
+                .filter(|h| h.is_finite() && *h > 0.0)
+                .unwrap_or(1.0);
+            let carry_a = row.rate_a_1h_bps.abs() * int_a;
+            let carry_b = row.rate_b_1h_bps.abs() * int_b;
+            let long_a = row.direction == "longAShortB";
+            let a_recv = if long_a { row.rate_a_1h_bps < 0.0 } else { row.rate_a_1h_bps > 0.0 };
+            let b_recv = if long_a { row.rate_b_1h_bps > 0.0 } else { row.rate_b_1h_bps < 0.0 };
+            let nft_a = inst_a.next_funding_time.filter(|&t| t > now_ms);
+            let nft_b = inst_b.next_funding_time.filter(|&t| t > now_ms);
+            let recv_carry = earliest_carry(
+                if a_recv { nft_a.map(|t| (t, carry_a)) } else { None },
+                if b_recv { nft_b.map(|t| (t, carry_b)) } else { None },
+            );
+            let pay_carry = earliest_carry(
+                if !a_recv { nft_a.map(|t| (t, carry_a)) } else { None },
+                if !b_recv { nft_b.map(|t| (t, carry_b)) } else { None },
+            );
+            settle_carries.push((recv_carry, pay_carry));
             rows.push(row);
         }
     }
 
-    // Stage-2 median-saturated 60/40 ranking on a single unified clock (`optimal_hold_hours`)
-    // normalized per `$1` of two-leg margin per hour.
+    // Stage-2 diagnostic rates normalized per `$1` of two-leg margin per hour
+    // (`f_rate` uses `h_eval` matching `expected_net_bps` from `evaluate_survival_ev`).
     let margin_usd = (2.0 * params.margin_per_leg_usd).max(1.0);
     let mut tradable_v = Vec::new();
     let mut tradable_f = Vec::new();
@@ -1118,6 +1161,10 @@ pub fn analyze_rotation_signals_with_pin(ctx: &RotationSignalCtx<'_>) -> Rotatio
 
     for r in &rows {
         let hold_h = r.optimal_hold_hours.max(MIN_SURVIVAL_HOLD_HOURS);
+        let h_eval = r
+            .diffusion_horizon_hours
+            .min(crate::strategy::funding::ROTATION_EVAL_HORIZON_CAP_HOURS)
+            .max(MIN_SURVIVAL_HOLD_HOURS);
         let p_be_fill = crate::strategy::funding::breakeven_fill_prob(
             r.breakeven_hours,
             hold_h,
@@ -1125,7 +1172,7 @@ pub fn analyze_rotation_signals_with_pin(ctx: &RotationSignalCtx<'_>) -> Rotatio
         );
         let v_rate = (r.target_notional_usd.max(0.0) * 4.0 * p_be_fill) / (hold_h * margin_usd);
         let f_rate = (r.expected_net_bps.max(0.0) / 10_000.0) * r.target_notional_usd.max(0.0)
-            / (hold_h * margin_usd);
+            / (h_eval * margin_usd);
         if r.tradable {
             tradable_v.push(v_rate);
             tradable_f.push(f_rate);
@@ -1147,8 +1194,13 @@ pub fn analyze_rotation_signals_with_pin(ctx: &RotationSignalCtx<'_>) -> Rotatio
         median_of_positives(&fresh_f)
     };
 
-    for r in &mut rows {
+    let now_rank_ms = now_ms;
+    for (r, &(recv_carry_bps, pay_carry_bps)) in rows.iter_mut().zip(settle_carries.iter()) {
         let hold_h = r.optimal_hold_hours.max(MIN_SURVIVAL_HOLD_HOURS);
+        let h_eval = r
+            .diffusion_horizon_hours
+            .min(crate::strategy::funding::ROTATION_EVAL_HORIZON_CAP_HOURS)
+            .max(MIN_SURVIVAL_HOLD_HOURS);
         let p_be_fill = crate::strategy::funding::breakeven_fill_prob(
             r.breakeven_hours,
             hold_h,
@@ -1156,20 +1208,65 @@ pub fn analyze_rotation_signals_with_pin(ctx: &RotationSignalCtx<'_>) -> Rotatio
         );
         let v_rate = (r.target_notional_usd.max(0.0) * 4.0 * p_be_fill) / (hold_h * margin_usd);
         let f_rate = (r.expected_net_bps.max(0.0) / 10_000.0) * r.target_notional_usd.max(0.0)
-            / (hold_h * margin_usd);
+            / (h_eval * margin_usd);
         let v_norm = median_saturate(v_rate, med_v);
         let f_norm = median_saturate(f_rate, med_f);
         r.volume_score = v_norm;
         r.funding_score = f_norm;
-        r.expected_net_usd = (r.expected_net_bps / 10_000.0) * r.target_notional_usd.max(0.0);
-        r.rank_score = omega_rank_score_tiered(
-            r.tradable,
-            r.has_fresh_book,
-            r.expected_net_bps,
-            v_norm,
-            f_norm,
-            r.net_apr_pct,
+
+        let dt_recv_m = r
+            .recv_next_funding_ms
+            .filter(|&t| t > now_rank_ms)
+            .map(|t| (t - now_rank_ms) as f64 / 60_000.0);
+        let dt_pay_m = r
+            .pay_next_funding_ms
+            .filter(|&t| t > now_rank_ms)
+            .map(|t| (t - now_rank_ms) as f64 / 60_000.0);
+        let settle_adj_bps = crate::strategy::funding::settlement_timing_adjustment_bps(
+            dt_recv_m,
+            dt_pay_m,
+            recv_carry_bps,
+            pay_carry_bps,
         );
+        let adj_ev_bps = r.expected_net_bps + settle_adj_bps;
+        if r.tradable && settle_adj_bps < 0.0 && adj_ev_bps < 0.0 {
+            r.tradable = false;
+            r.expected_net_bps = adj_ev_bps;
+            r.net_apr_pct = if h_eval > 0.0 && adj_ev_bps.is_finite() {
+                (adj_ev_bps / h_eval) * 87.60
+            } else {
+                -10_000.0
+            };
+            r.block_reasons.push(format!(
+                "即将先付资费（扣减 {:.1} bps 后预期净值 {:.1} bps < 0）",
+                -settle_adj_bps, adj_ev_bps
+            ));
+        }
+        r.expected_net_usd = (adj_ev_bps / 10_000.0) * r.target_notional_usd.max(0.0);
+        let adj_net_apr = if r.tradable && h_eval > 0.0 {
+            (adj_ev_bps / h_eval) * 87.60
+        } else {
+            r.net_apr_pct
+        };
+        // Native Rotation ranking: strictly monotonic in 12h Horizon-Amortized Net APR
+        // (no abstract cross-strategy 50/50 score; slow-breakeven traps already vetoed).
+        r.rank_score = if r.tradable && adj_ev_bps >= 0.0 {
+            let safe_apr = if adj_net_apr.is_finite() {
+                adj_net_apr.clamp(-10_000.0, 100_000.0)
+            } else {
+                -10_000.0
+            };
+            10_000.0 + safe_apr
+        } else if r.has_fresh_book {
+            let deficit = if adj_ev_bps.is_finite() {
+                adj_ev_bps.clamp(-5000.0, 5000.0)
+            } else {
+                -5000.0
+            };
+            deficit
+        } else {
+            -10_000.0
+        };
     }
 
     // Sort deterministically by composite optimal score descending, tie-breaking by symbol.

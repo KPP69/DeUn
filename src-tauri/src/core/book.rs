@@ -497,6 +497,9 @@ pub fn executable_bbo_basis_bps(
 ///   adverse-selection reserve bounded in `[0.30, 1.50] bps` per leg).
 /// - When both legs are flagged as Maker (`BothMaker`), one leg fills passively and the other hedges
 ///   as Taker, so the tighter-spread leg is priced as Taker and the wider-spread leg as Maker.
+/// Expected probability that a resting Maker leg falls back to Taker IOC.
+pub const MAKER_FALLBACK_PROB: f64 = 0.25;
+
 pub fn role_aware_depth_cost_bps(
     long_asks: &[(f64, f64)],
     long_bids: &[(f64, f64)],
@@ -530,7 +533,7 @@ pub fn role_aware_depth_cost_bps(
         }
     };
     let maker_leg_cost = |taker_bps: f64, top_sp: f64| -> f64 {
-        let p_fb = 0.25_f64;
+        let p_fb = MAKER_FALLBACK_PROB;
         let adv_reserve = (0.25 * top_sp).clamp(0.30, 1.50);
         // Never exceed full taker crossing cost on ultra-tight books.
         (p_fb * taker_bps + (1.0 - p_fb) * adv_reserve).min(taker_bps)
@@ -544,10 +547,11 @@ pub fn role_aware_depth_cost_bps(
         (true, false) => maker_leg_cost(long_taker_bps, long_top) + short_taker_bps,
         (false, true) => long_taker_bps + maker_leg_cost(short_taker_bps, short_top),
         (true, true) => {
-            // BothMaker executes as 1 Maker + 1 Taker hedge; average both symmetric possibilities.
+            // BothMaker executes as 1 Maker + 1 Taker hedge; weight conservatively toward the
+            // thinner/wider leg (0.7 * max + 0.3 * min) where passive fill systematically fails.
             let c1 = maker_leg_cost(long_taker_bps, long_top) + short_taker_bps;
             let c2 = long_taker_bps + maker_leg_cost(short_taker_bps, short_top);
-            0.5 * (c1 + c2)
+            0.7 * c1.max(c2) + 0.3 * c1.min(c2)
         }
     };
     effective.is_finite().then_some((effective, stress_4x))

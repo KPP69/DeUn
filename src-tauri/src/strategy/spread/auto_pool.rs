@@ -181,17 +181,18 @@ fn get_or_build_ready_list(
             total_score: 0.0,
         });
     }
-    let rank_inputs: Vec<(f64, f64, &str)> = ready_list
+    let rank_inputs: Vec<(f64, f64, f64, &str)> = ready_list
         .iter()
         .map(|r| {
             (
-                r.prof.upper_bps + r.prof.lower_bps,
-                r.prof.min_freq_per_day,
+                r.prof.expected_bps_per_day,
+                premium::conservative_single_trip_bps(r.prof.upper_bps, r.prof.lower_bps),
+                r.prof.rt_per_day,
                 r.cand.base_symbol.as_str(),
             )
         })
         .collect();
-    let ranked_scores = premium::rank_pool_scores(&rank_inputs);
+    let ranked_scores = premium::rank_pool_by_expected_yield(&rank_inputs);
     for &(idx, _, _, tot) in &ranked_scores {
         ready_list[idx].total_score = tot;
     }
@@ -779,12 +780,27 @@ fn persist_active_symbol(
     invalidate_strategy_cache(&deps.db);
 }
 
+#[cfg(test)]
 pub(crate) fn resolve_auto(
     deps: &RunnerDeps,
     inst: &StrategyInstance,
     now: i64,
 ) -> Option<ResolvedSpreadAuto> {
+    resolve_auto_with_master(deps, inst, now, true)
+}
+
+pub(crate) fn resolve_auto_with_master(
+    deps: &RunnerDeps,
+    inst: &StrategyInstance,
+    now: i64,
+    master_on: bool,
+) -> Option<ResolvedSpreadAuto> {
     if inst.mode != "auto" {
+        deps.pair_leases.clear_bid(
+            &inst.leg_a.account_id,
+            &inst.leg_b.account_id,
+            &inst.id,
+        );
         // Ensure both manual legs are pinned on public WS streams BEFORE
         // sampling or returning early during warmup/threshold gating;
         // otherwise `engine::check_ready` would never run to pin them!
@@ -1014,6 +1030,11 @@ pub(crate) fn resolve_auto(
         && !inst.leg_a.symbol.is_empty()
         && !inst.leg_b.symbol.is_empty()
     {
+        deps.pair_leases.clear_bid(
+            &inst.leg_a.account_id,
+            &inst.leg_b.account_id,
+            &inst.id,
+        );
         let (Some(live_a), Some(live_b)) = (
             live_of(&deps.exec, &inst.leg_a.account_id),
             live_of(&deps.exec, &inst.leg_b.account_id),
@@ -1287,6 +1308,11 @@ pub(crate) fn resolve_auto(
                         &existing.base_symbol,
                     );
                 }
+                deps.pair_leases.clear_bid(
+                    &inst.leg_a.account_id,
+                    &inst.leg_b.account_id,
+                    &inst.id,
+                );
                 persist_active_symbol(
                     deps,
                     &inst.id,
@@ -1330,6 +1356,11 @@ pub(crate) fn resolve_auto(
         now,
     );
     if pool.is_empty() {
+        deps.pair_leases.clear_bid(
+            &inst.leg_a.account_id,
+            &inst.leg_b.account_id,
+            &inst.id,
+        );
         set_status_note(deps, &inst.id, Some("暂无共同标的".to_string()));
         skip(deps, inst, "自动模式：双边交易所暂无共同标的");
         return None;
@@ -1342,6 +1373,11 @@ pub(crate) fn resolve_auto(
         live_b_opt.as_ref(),
         now,
     ) {
+        deps.pair_leases.clear_bid(
+            &inst.leg_a.account_id,
+            &inst.leg_b.account_id,
+            &inst.id,
+        );
         skip(deps, inst, &reason);
         return None;
     }
@@ -1387,6 +1423,7 @@ pub(crate) fn resolve_auto(
     );
 
     // Step 2: Walk the ranked pool top-to-bottom matching `upper >= min_upper && lower >= min_lower`.
+    // Only publish an actionable $/h lease bid when a symbol passes live claimed/cooldown/fresh-book/band-touch/margin checks.
     let mut ready_count = 0usize;
     let mut best_idle: Option<StrategyInstance> = None;
 
@@ -1509,7 +1546,7 @@ pub(crate) fn resolve_auto(
             &inst.id,
             candidate_inst.active_symbol.as_ref().map(|sym| {
                 format!(
-                    "自动执行：{sym}（净 {:.1}bps | 轨 {:.1}/+{:.1}/-{:.1} | 综合 {:.1}分）",
+                    "自动执行：{sym}（净 {:.1}bps | 轨 {:.1}/+{:.1}/-{:.1} | 预期 {:.1}bp/天）",
                     detail.exec_net_bps,
                     item.prof.midline_bps,
                     item.prof.upper_bps,
@@ -1518,12 +1555,45 @@ pub(crate) fn resolve_auto(
                 )
             }),
         );
+        let eff_lev = if candidate_inst.params.leverage_a >= 1.0
+            && candidate_inst.params.leverage_b >= 1.0
+        {
+            candidate_inst
+                .params
+                .leverage_a
+                .min(candidate_inst.params.leverage_b)
+        } else {
+            item.cand.max_leverage.unwrap_or(1).max(1) as f64
+        };
+        let slice_frac = candidate_inst.params.effective_order_slice_frac();
+        let notional_per_leg =
+            (candidate_inst.params.margin_per_leg_usd.max(0.0) * eff_lev * slice_frac).max(0.0);
+        let spr_usd_per_h =
+            (item.prof.expected_bps_per_day.max(0.0) / 10_000.0) * notional_per_leg / 24.0;
+        deps.pair_leases.update_top_bid_at(
+            &inst.leg_a.account_id,
+            &inst.leg_b.account_id,
+            crate::strategy::arbiter::LeaseBidInput {
+                strategy_id: &inst.id,
+                kind: &inst.kind,
+                symbol: &item.cand.base_symbol,
+                score: spr_usd_per_h,
+                actionable_now: master_on && !inst.record_only && !sibling_blocked,
+            },
+            now,
+        );
         return Some(ResolvedSpreadAuto {
             inst: candidate_inst,
             precomputed: Some(detail.intents),
             lease: None,
         });
     }
+
+    deps.pair_leases.clear_bid(
+        &inst.leg_a.account_id,
+        &inst.leg_b.account_id,
+        &inst.id,
+    );
 
     if let Some(sel) = best_idle {
         log_auto_pool_ready(deps, inst, &sel, pool.len(), now);

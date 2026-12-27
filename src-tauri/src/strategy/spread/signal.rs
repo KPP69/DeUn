@@ -158,6 +158,11 @@ fn walk_depth_with_bbo(
         net_a.is_finite() && gross_b.is_finite() && net_a >= gross_b
     };
 
+    // Conservative BBO-only slippage buffer (2.0..=8.0 bps scaled by cumulative notional).
+    let bbo_buf_frac = |cum_notional_usd: f64| -> f64 {
+        let bps = (2.0 + 0.5 * (cum_notional_usd.max(0.0) / 10_000.0)).clamp(2.0, 8.0);
+        bps / 10_000.0
+    };
     if bbo_only_a && !bbo_only_b {
         let Some(&(px_a, _)) = levels_a.first() else {
             return (0.0, None);
@@ -168,7 +173,13 @@ fn walk_depth_with_bbo(
         let mut accum = 0.0f64;
         let mut worst: Option<(f64, f64)> = None;
         for &(px_b, sz_b) in levels_b {
-            if !sz_b.is_finite() || sz_b <= 0.0 || !clears_band(px_a, px_b) {
+            if !sz_b.is_finite() || sz_b <= 0.0 {
+                break;
+            }
+            let next_notional = (accum + sz_b) * px_a;
+            let buf = bbo_buf_frac(next_notional);
+            let eff_px_a = if sell_a { px_a * (1.0 - buf) } else { px_a * (1.0 + buf) };
+            if !clears_band(eff_px_a, px_b) {
                 break;
             }
             accum += sz_b;
@@ -186,13 +197,38 @@ fn walk_depth_with_bbo(
         let mut accum = 0.0f64;
         let mut worst: Option<(f64, f64)> = None;
         for &(px_a, sz_a) in levels_a {
-            if !sz_a.is_finite() || sz_a <= 0.0 || !clears_band(px_a, px_b) {
+            if !sz_a.is_finite() || sz_a <= 0.0 {
+                break;
+            }
+            let next_notional = (accum + sz_a) * px_b;
+            let buf = bbo_buf_frac(next_notional);
+            let eff_px_b = if sell_a { px_b * (1.0 + buf) } else { px_b * (1.0 - buf) };
+            if !clears_band(px_a, eff_px_b) {
                 break;
             }
             accum += sz_a;
             worst = Some((px_a, px_b));
         }
         return (accum, worst);
+    }
+    if bbo_only_a && bbo_only_b {
+        let (Some(&(px_a, sz_a)), Some(&(px_b, sz_b))) = (levels_a.first(), levels_b.first()) else {
+            return (0.0, None);
+        };
+        if !(px_a > 0.0 && px_a.is_finite() && px_b > 0.0 && px_b.is_finite())
+            || !(sz_a.is_finite() && sz_a > 0.0 && sz_b.is_finite() && sz_b > 0.0)
+        {
+            return (0.0, None);
+        }
+        let qty = sz_a.min(sz_b);
+        let notional = qty * px_a.min(px_b);
+        let buf = bbo_buf_frac(notional);
+        let eff_px_a = if sell_a { px_a * (1.0 - buf) } else { px_a * (1.0 + buf) };
+        let eff_px_b = if sell_a { px_b * (1.0 + buf) } else { px_b * (1.0 - buf) };
+        if !clears_band(eff_px_a, eff_px_b) {
+            return (0.0, None);
+        }
+        return (qty, Some((px_a, px_b)));
     }
 
     let mut i = 0usize;

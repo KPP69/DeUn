@@ -299,7 +299,7 @@ pub fn validate_pre_trade_notional(
 /// - When `live` is `Some(l)` and `!reduce_only`, the available budget
 ///   (`available_usd.unwrap_or(equity_usd)`) must be finite and strictly positive,
 ///   and `quantity * price <= budget * eff_lev * (1.0 + 1e-6)` where `eff_lev` is
-///   `leverage` if `> 0`, else conservative ceiling `50.0`.
+///   `leverage` if `> 0`, else conservative fallback `5.0`.
 pub fn validate_pre_trade_margin_cap(
     live: Option<&crate::core::types::AccountLive>,
     quantity: f64,

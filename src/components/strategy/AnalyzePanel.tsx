@@ -28,7 +28,7 @@ const AUTO_POOL_COLUMNS: readonly SignalColumnSpec[] = [
   { label: "下轨 (p90)", colClassName: "w-[9%]", className: "py-2.5 px-3 font-medium whitespace-nowrap" },
   { label: "来回空间", colClassName: "w-[8%]", className: "py-2.5 px-3 font-medium whitespace-nowrap" },
   { label: "日触发 (卖/买)", colClassName: "w-[11%]", className: "py-2.5 px-3 font-medium whitespace-nowrap" },
-  { label: "池内分", title: "24h 自动池内相对分（空间分 50% + 频次分 50%），仅用于价差自动池内部初筛排序", colClassName: "w-[22%]", className: "py-2.5 px-3 font-medium whitespace-nowrap" },
+  { label: "预期日收益", title: "24h 扣除滑点与漂移/波动惩罚后的保守预期日净收益（bps/天），仅用于价差自动池排序", colClassName: "w-[22%]", className: "py-2.5 px-3 font-medium whitespace-nowrap" },
   { label: "状态", colClassName: "w-[11%]", className: "py-2.5 px-3 font-medium whitespace-nowrap" },
 ];
 
@@ -60,6 +60,17 @@ function StatusTag({ row }: { row: AutoPoolEntry }) {
   if (row.isTopHit) return <span className={`${base} font-semibold bg-ds-accent/12 text-ds-accent border border-ds-accent`}>首选命中</span>;
   if (row.qualified) return <span className={`${base} font-medium bg-ds-panel-2 text-ds-text-1 border border-ds-line-strong`}>合格</span>;
   if (row.drifting) {
+    const isVolOnly = Number.isFinite(row.driftBps) && Math.abs(row.driftBps) < 1e-6;
+    if (isVolOnly) {
+      return (
+        <span
+          title="近 2h 波动相对 24h 异常放大，暂不开新仓"
+          className={`${base} bg-ds-warn/10 text-ds-warn border border-ds-warn/30`}
+        >
+          波动异常
+        </span>
+      );
+    }
     const drift = fmtNum1(row.driftBps);
     return (
       <span
@@ -113,6 +124,10 @@ function AutoPoolView({ legs, pool, focusSymbol, embedded = false }: { legs: str
   const [expandedSymbol, setExpandedSymbol] = useState<string | null>(focusSymbol ?? null);
   const hasExpandedRow = expandedSymbol != null;
   const topHit = useMemo(() => pool.entries.find((e) => e.isTopHit) ?? null, [pool.entries]);
+  const maxExpectedBps = useMemo(
+    () => Math.max(1, ...pool.entries.map((e) => (Number.isFinite(e.totalScore) ? e.totalScore : 0))),
+    [pool.entries],
+  );
   const highestReady = useMemo(() => pool.entries.find((e) => !e.isWarmup) ?? null, [pool.entries]);
   const virtual = useFixedVirtualList(pool.entries.length, 40, { threshold: hasExpandedRow ? Number.POSITIVE_INFINITY : 120, overscan: 12 });
   const rowRefs = useFocusSymbolScroll(pool.entries, focusSymbol, virtual.scrollToIndex, setExpandedSymbol, isReadyEntry, virtual.containerRef);
@@ -168,8 +183,8 @@ function AutoPoolView({ legs, pool, focusSymbol, embedded = false }: { legs: str
             <span className="text-base font-semibold text-ds-text-2 truncate">暂无命中标的</span>
           )}
         </KpiTile>
-        <KpiTile label="排序与匹配规则" title="池内百分位：先全池排序，再按参数门槛从上往下匹配">
-          <span className="text-base font-semibold text-ds-text-1 truncate">空间 50% + 频次 50%</span>
+        <KpiTile label="排序与匹配规则" title="按 24h 保守预期日净收益（bps/天）降序排列，再按参数门槛从上往下匹配">
+          <span className="text-base font-semibold text-ds-text-1 truncate">预期日收益排序</span>
         </KpiTile>
       </div>
 
@@ -236,9 +251,9 @@ function AutoPoolView({ legs, pool, focusSymbol, embedded = false }: { legs: str
                       <td className="py-2.5 px-3">
                         <div className="flex items-center gap-2">
                           <div className="flex-1 min-w-[48px] max-w-[120px] h-1.5 rounded-full overflow-hidden bg-ds-bg-2">
-                            <div className={`h-full rounded-full ${barCls}`} style={{ width: `${Number.isFinite(r.totalScore) ? Math.min(100, Math.max(0, r.totalScore)) : 0}%` }} />
+                            <div className={`h-full rounded-full ${barCls}`} style={{ width: `${Number.isFinite(r.totalScore) && r.totalScore > 0 ? Math.min(100, (r.totalScore / maxExpectedBps) * 100) : 0}%` }} />
                           </div>
-                          <span className={`num w-8 font-medium ${primaryCls}`}>{fmtNum1(r.totalScore)}</span>
+                          <span className={`num min-w-[3.75rem] whitespace-nowrap font-medium ${primaryCls}`}>{fmtNum1(r.totalScore)} bp</span>
                         </div>
                       </td>
                       <td className="py-2.5 px-3"><StatusTag row={r} /></td>
