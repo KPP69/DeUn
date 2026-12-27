@@ -793,7 +793,7 @@ pub fn evaluate_survival_ev(input: &SurvivalEvInput) -> SurvivalEvEval {
     // (`1.15 * t_ok`, preserved untouched for live turnover/migration gating).
     // Evaluating amortized net APR at `h_eval` fixes the 13.04% `0.15/1.15` ceiling bug while
     // automatically vetoing slow-breakeven high-cost traps (`t_be >= h_eval => net_apr_pct <= 0`).
-    let h_eval = h_diff_hours.min(ROTATION_EVAL_HORIZON_CAP_HOURS).max(MIN_SURVIVAL_HOLD_HOURS);
+    let h_eval = h_diff_hours.clamp(MIN_SURVIVAL_HOLD_HOURS, ROTATION_EVAL_HORIZON_CAP_HOURS);
     let ev_at_h_eval = ev_at(h_eval);
     let feasible_12h = feasible && breakeven_hours.is_some_and(|t_be| t_be < h_eval) && ev_at_h_eval > 0.0;
     let net_apr_pct = if feasible_12h && ev_at_h_eval.is_finite() {

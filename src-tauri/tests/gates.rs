@@ -2501,7 +2501,7 @@ fn gate_28_decoupled_native_models_and_hourly_pay_dispatch() {
     use deun_lib::strategy::arbiter::ARBITER_HYSTERESIS_RATIO;
     use deun_lib::strategy::funding::ROTATION_EVAL_HORIZON_CAP_HOURS;
 
-    assert!(ARBITER_HYSTERESIS_RATIO >= 1.15);
+    const { assert!(ARBITER_HYSTERESIS_RATIO >= 1.15); }
     assert!((ROTATION_EVAL_HORIZON_CAP_HOURS - 12.0).abs() < 1e-12);
     assert!((MAKER_FALLBACK_PROB - 0.25).abs() < 1e-12);
 

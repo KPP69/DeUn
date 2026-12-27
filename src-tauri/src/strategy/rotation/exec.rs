@@ -1017,10 +1017,10 @@ pub async fn tick_rotation_strategy(
                 }
             };
             if let Some(top) = timing_candidates.first() {
-                let h_eval = top
-                    .diffusion_horizon_hours
-                    .min(crate::strategy::funding::ROTATION_EVAL_HORIZON_CAP_HOURS)
-                    .max(crate::strategy::funding::MIN_SURVIVAL_HOLD_HOURS);
+                let h_eval = top.diffusion_horizon_hours.clamp(
+                    crate::strategy::funding::MIN_SURVIVAL_HOLD_HOURS,
+                    crate::strategy::funding::ROTATION_EVAL_HORIZON_CAP_HOURS,
+                );
                 let rot_usd_per_h = (top.expected_net_usd.max(0.0)) / h_eval;
                 deps.pair_leases.update_top_bid_at(
                     &inst.leg_a.account_id,

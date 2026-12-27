@@ -707,10 +707,10 @@ fn evaluate_rotation_symbol_inner(
                     && ev.net_apr_pct >= params.min_apr_pct;
 
                 let h_opt = ev.optimal_hold_hours.max(MIN_SURVIVAL_HOLD_HOURS);
-                let h_eval = ev
-                    .h_diff_hours
-                    .min(crate::strategy::funding::ROTATION_EVAL_HORIZON_CAP_HOURS)
-                    .max(MIN_SURVIVAL_HOLD_HOURS);
+                let h_eval = ev.h_diff_hours.clamp(
+                    MIN_SURVIVAL_HOLD_HOURS,
+                    crate::strategy::funding::ROTATION_EVAL_HORIZON_CAP_HOURS,
+                );
                 let t_be = ev.breakeven_hours.unwrap_or(h_opt).max(0.0);
                 let p_be_fill = (1.0 - (t_be / ev.h_diff_hours.max(1e-6)).clamp(0.0, 0.95)).max(0.05);
                 let v_rate = (2.0 * adj_notional * p_be_fill) / h_opt;
@@ -1161,10 +1161,10 @@ pub fn analyze_rotation_signals_with_pin(ctx: &RotationSignalCtx<'_>) -> Rotatio
 
     for r in &rows {
         let hold_h = r.optimal_hold_hours.max(MIN_SURVIVAL_HOLD_HOURS);
-        let h_eval = r
-            .diffusion_horizon_hours
-            .min(crate::strategy::funding::ROTATION_EVAL_HORIZON_CAP_HOURS)
-            .max(MIN_SURVIVAL_HOLD_HOURS);
+        let h_eval = r.diffusion_horizon_hours.clamp(
+            MIN_SURVIVAL_HOLD_HOURS,
+            crate::strategy::funding::ROTATION_EVAL_HORIZON_CAP_HOURS,
+        );
         let p_be_fill = crate::strategy::funding::breakeven_fill_prob(
             r.breakeven_hours,
             hold_h,
@@ -1197,10 +1197,10 @@ pub fn analyze_rotation_signals_with_pin(ctx: &RotationSignalCtx<'_>) -> Rotatio
     let now_rank_ms = now_ms;
     for (r, &(recv_carry_bps, pay_carry_bps)) in rows.iter_mut().zip(settle_carries.iter()) {
         let hold_h = r.optimal_hold_hours.max(MIN_SURVIVAL_HOLD_HOURS);
-        let h_eval = r
-            .diffusion_horizon_hours
-            .min(crate::strategy::funding::ROTATION_EVAL_HORIZON_CAP_HOURS)
-            .max(MIN_SURVIVAL_HOLD_HOURS);
+        let h_eval = r.diffusion_horizon_hours.clamp(
+            MIN_SURVIVAL_HOLD_HOURS,
+            crate::strategy::funding::ROTATION_EVAL_HORIZON_CAP_HOURS,
+        );
         let p_be_fill = crate::strategy::funding::breakeven_fill_prob(
             r.breakeven_hours,
             hold_h,
@@ -1258,12 +1258,11 @@ pub fn analyze_rotation_signals_with_pin(ctx: &RotationSignalCtx<'_>) -> Rotatio
             };
             10_000.0 + safe_apr
         } else if r.has_fresh_book {
-            let deficit = if adj_ev_bps.is_finite() {
+            if adj_ev_bps.is_finite() {
                 adj_ev_bps.clamp(-5000.0, 5000.0)
             } else {
                 -5000.0
-            };
-            deficit
+            }
         } else {
             -10_000.0
         };

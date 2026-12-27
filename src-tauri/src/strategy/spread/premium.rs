@@ -1440,7 +1440,7 @@ pub fn analyze_auto_pool(
             .iter()
             .map(|r| (r.minute_ts, r.premium_close, r.sell_edge_max, r.buy_edge_max))
             .collect();
-        let bbo_haircut = if pair_key_has_bbo_only_venue(&pk) { SPREAD_BBO_ONLY_HAIRCUT_BPS } else { 0.0 };
+        let bbo_haircut = if pair_key_has_bbo_only_venue(pk) { SPREAD_BBO_ONLY_HAIRCUT_BPS } else { 0.0 };
         let stats = compute_pair_stats(&pts, now, fees, bbo_haircut, Some(min_upper), Some(min_lower), true);
         let tiers = compute_trigger_tiers(&stats.sell_rooms, &stats.buy_rooms, stats.days);
         let upper_ok = stats.upper >= min_upper;

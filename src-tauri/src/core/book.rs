@@ -497,6 +497,7 @@ pub fn executable_bbo_basis_bps(
 ///   adverse-selection reserve bounded in `[0.30, 1.50] bps` per leg).
 /// - When both legs are flagged as Maker (`BothMaker`), one leg fills passively and the other hedges
 ///   as Taker, so the tighter-spread leg is priced as Taker and the wider-spread leg as Maker.
+///
 /// Expected probability that a resting Maker leg falls back to Taker IOC.
 pub const MAKER_FALLBACK_PROB: f64 = 0.25;
 
