@@ -1029,7 +1029,7 @@ mod tests {
         // 50% decay over 1h => ln(2) ≈ 0.693/h
         let lam_drop = estimate_funding_decay_lambda(10.0, Some(5.0), 1.0);
         assert!((lam_drop - 2.0_f64.ln()).abs() < 1e-6);
-        // Missing next preview falls back to conservative 0.06/h floor
+        // Missing next preview falls back to conservative 0.03/h floor
         assert_eq!(estimate_funding_decay_lambda(10.0, None, 1.0), DEFAULT_DECAY_LAMBDA_NO_NEXT);
         // Ultra-low-cost positive-carry pair can reach optimal_hold_hours < 0.25h (down to 5m floor)
         let ev = evaluate_survival_ev(&SurvivalEvInput {
@@ -1046,7 +1046,7 @@ mod tests {
         assert!(ev.optimal_hold_hours < 0.25);
         assert!(ev.optimal_hold_hours >= MIN_SURVIVAL_HOLD_HOURS);
 
-        // Shared risk inputs stay bounded and survival horizon caps at 24h to match auto_hold_max.
+        // Shared risk inputs stay bounded and survival horizon caps at 48h (`MAX_SURVIVAL_HOLD_HOURS`).
         let (sig_b, sig_m) = estimate_ev_risk_inputs(10.0, 8.0, 10.0);
         assert!((sig_b - 7.8).abs() < 1e-9);
         assert!((sig_m - 0.48).abs() < 1e-9);

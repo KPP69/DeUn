@@ -118,7 +118,7 @@ const items: { key: PageKey; label: string; icon: IconName; shortcut: string }[]
 
 export default function Sidebar() {
   const page = useAppStore((s) => s.page);
-  const setPage = useAppStore((s) => s.setPage);
+  const requestPageChange = useAppStore((s) => s.requestPageChange);
   const appInfo = useAppStore((s) => s.appInfo);
   const loadAppInfo = useAppStore((s) => s.loadAppInfo);
   const theme = useThemeStore((s) => s.theme);
@@ -199,7 +199,7 @@ export default function Sidebar() {
           const btn = (
             <UnstyledButton
               key={i.key}
-              onClick={() => setPage(i.key)}
+              onClick={() => requestPageChange(i.key)}
               aria-current={active ? "page" : undefined}
               className={`relative w-full h-9 flex items-center ${
                 collapsed ? "justify-center px-0" : "gap-2.5 px-2.5"

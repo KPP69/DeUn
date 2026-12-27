@@ -697,8 +697,8 @@ impl PrivateWsHandler for HyperliquidAdapter {
     async fn ws_poll_account_force(&self) {
         self.poll_account_force().await;
     }
-    async fn build_subscriptions(&self) -> Vec<String> {
-        self.subscriptions().into_iter().collect()
+    async fn build_subscriptions(&self) -> Result<Vec<String>, String> {
+        Ok(self.subscriptions().into_iter().collect())
     }
     fn on_ws_text_frame(&self, text: &str) -> Result<Option<String>, (String, bool)> {
         self.on_ws_text(text);

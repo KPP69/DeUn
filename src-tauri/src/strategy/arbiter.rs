@@ -116,7 +116,7 @@ pub struct ArbiterCandidate {
     pub s_vol: f64,
     /// Saturated profit score in `[0, 1]`.
     pub s_profit: f64,
-    /// Final composite score in `[0, 100]`.
+    /// Physical expected hourly pay in USD/h (Tier `"A"`), or `0.0` otherwise.
     pub composite_score: f64,
     pub trigger_summary: String,
     pub status_label: String,
@@ -448,11 +448,16 @@ impl PairLeaseManager {
     ) {
         let key = canonical_pair_key(acc_a, acc_b);
         let mut all = lock_recover(&self.bids);
-        let pair_bids = all.entry(key).or_default();
         if !bid.actionable_now || !bid.score.is_finite() || bid.score <= 0.0 {
-            pair_bids.remove(bid.strategy_id);
+            if let Some(pair_bids) = all.get_mut(&key) {
+                pair_bids.remove(bid.strategy_id);
+                if pair_bids.is_empty() {
+                    all.remove(&key);
+                }
+            }
             return;
         }
+        let pair_bids = all.entry(key).or_default();
         let first_seen_at_ms = pair_bids
             .get(bid.strategy_id)
             .filter(|prev| now.saturating_sub(prev.updated_at_ms) <= LEASE_BID_TTL_MS)
@@ -2973,6 +2978,7 @@ mod tests {
             upper_ok: upper >= 4.0,
             lower_ok: lower >= 4.0,
             drifting: false,
+            vol_diverging: false,
             drift_bps: 0.0,
             qualified: upper >= 4.0 && lower >= 4.0,
             is_top_hit: is_top,

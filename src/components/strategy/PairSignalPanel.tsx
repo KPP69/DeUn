@@ -1,7 +1,7 @@
 import { useFixedVirtualList } from "../../hooks/useFixedVirtualList";
 import { Fragment, useEffect, useMemo, useState } from "react";
 import { Badge, Button, SegmentedControl, StatCard } from "../ui";
-import { fmtFixed, fmtSignedUsdEv } from "../../lib/format";
+import { fmtClock, fmtFixed, fmtSignedUsdEv } from "../../lib/format";
 import { displaySymbol } from "../../lib/symbol";
 import { strategyKindShort, type ArbiterCandidate, type PairSignalBundle } from "../../lib/types";
 import type { SignalTabKey } from "../../store/useStrategyUiStore";
@@ -81,20 +81,25 @@ function fmtMarginHold(marginUsd: number, holdHours: number | null | undefined, 
   return `${m === "—" ? "—" : `$${m}`} · ${fmtHold(holdHours, unfeasible)}`;
 }
 
+function fmtHourlyPay(v: number): string {
+  return Number.isFinite(v) && v > 0 ? `$${fmtFixed(v, 2)}/h` : "—";
+}
+
 function buildVerdict(c: ArbiterCandidate, activeStrategyCount: number): { text: string; tone: "up" | "info" | "warn" } {
   if (c.tier === "P") return { text: "当前持仓中 · 独占本组 AB 腿仓位，其他策略暂停新开仓", tone: "up" };
   if (c.tier === "A") {
     const rankStr = c.rank != null ? `第 ${c.rank}` : "";
+    const hourly = fmtHourlyPay(c.compositeScore);
     if (c.actionableNow) {
       if (activeStrategyCount === 1) {
-        return { text: `此刻可开仓 · 单策略达标 ${rankStr}，预期时薪 $${fmtFixed(c.compositeScore, 2)}/h`, tone: "up" };
+        return { text: `此刻可开仓 · 单策略达标 ${rankStr}，预期时薪 ${hourly}`, tone: "up" };
       }
       return {
-        text: `此刻可开仓 · 跨策略 ${rankStr}（预期时薪 $${fmtFixed(c.compositeScore, 2)}/h，高出 15% 防震荡缓冲即可优先抢占租约）`,
+        text: `此刻可开仓 · 跨策略 ${rankStr}（预期时薪 ${hourly}，高出 15% 防震荡缓冲即可优先抢占租约）`,
         tone: "up",
       };
     }
-    return { text: `已达标待触发 · ${rankStr}（预期时薪 $${fmtFixed(c.compositeScore, 2)}/h），按时薪动态预留或等触发进场`, tone: "info" };
+    return { text: `已达标待触发 · ${rankStr}（预期时薪 ${hourly}），按时薪动态预留或等触发进场`, tone: "info" };
   }
   return { text: `未开仓原因：${c.blockReason || c.statusLabel || "暂未满足开仓条件"}`, tone: "warn" };
 }
@@ -105,9 +110,10 @@ type PairSignalPanelProps = {
   focusSymbol: string | null;
   onTabChange: (tab: SignalTabKey, focusSymbol?: string | null) => void;
   names: Record<string, string>;
+  updatedAt?: number | null;
 };
 
-export function PairSignalPanel({ bundle, activeTab, focusSymbol, onTabChange, names }: PairSignalPanelProps) {
+export function PairSignalPanel({ bundle, activeTab, focusSymbol, onTabChange, names, updatedAt }: PairSignalPanelProps) {
   const { pair, arbiter } = bundle;
   const [expandedKey, setExpandedKey] = useState<string | null>(null);
 
@@ -248,6 +254,9 @@ export function PairSignalPanel({ bundle, activeTab, focusSymbol, onTabChange, n
         <div className="flex items-center gap-2.5 min-w-0">
           <div className="text-base font-semibold text-ds-text-1">信号数据</div>
           <Badge variant="tag" tone="neutral">{exA} ↔ {exB}</Badge>
+          {updatedAt != null && (
+            <span className="text-xs text-ds-text-3 num whitespace-nowrap">更新于 {fmtClock(updatedAt)}</span>
+          )}
         </div>
         <SegmentedControl ariaLabel="信号数据视图切换" options={tabOptions} value={effectiveTab} onChange={(v) => onTabChange(v as SignalTabKey, null)} />
       </div>

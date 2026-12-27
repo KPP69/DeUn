@@ -145,18 +145,16 @@ pub(crate) fn parse_account_response(
                 .or_else(|| market_id.map(|id| format!("MARKET-{id}")))
                 .unwrap_or_default();
             if symbol.is_empty() {
-                continue;
+                return Err(format!("Arch 持仓缺少合法 symbol（market={market_id:?}）"));
             }
             let Some(lpu) = resolve_lots_per_unit(p, None, spec) else {
-                tracing::warn!(
-                    "Arch 持仓缺少 lots_per_unit 且未找到市场规格（symbol={symbol}，market={market_id:?}），已跳过该条持仓防精度污染"
-                );
-                continue;
+                return Err(format!(
+                    "Arch 持仓缺少 lots_per_unit 且未找到市场规格（symbol={symbol}，market={market_id:?}）"
+                ));
             };
-            let size_lots = match parse_i64_value(&p["size"]) {
-                Some(n) => n,
-                None => continue,
-            };
+            let size_lots = parse_i64_value(&p["size"]).ok_or_else(|| {
+                format!("Arch 持仓缺少合法 size（symbol={symbol}，size={}）", p["size"])
+            })?;
             if size_lots == 0 {
                 continue;
             }
@@ -216,7 +214,10 @@ pub(crate) fn parse_account_response(
                 );
                 continue;
             };
-            let total_lots = parse_u64_value(&ord["size"])
+            let total_lots = parse_u64_value(&ord["lots"])
+                .or_else(|| parse_u64_value(&item["lots"]))
+                .or_else(|| parse_u64_value(&ord["size"]))
+                .or_else(|| parse_u64_value(&item["size"]))
                 .or_else(|| parse_u64_value(&item["remaining"]))
                 .unwrap_or(0);
             let remaining_lots = parse_u64_value(&item["remaining"]).unwrap_or(total_lots);
@@ -231,8 +232,8 @@ pub(crate) fn parse_account_response(
                 lpu,
                 collateral_decimals,
             );
-            let trigger_px =
-                parse_atom_price_or_usd(&ord["trigger_price"], lpu, collateral_decimals);
+            let (trigger_px, tpsl) =
+                extract_arch_trigger_px_and_tpsl(ord, &side, lpu, collateral_decimals);
             let order_type = if trigger_px.is_some() {
                 "trigger"
             } else if arch_kind_str(&ord["kind"]).is_some_and(|k| k.eq_ignore_ascii_case("market"))
@@ -268,7 +269,7 @@ pub(crate) fn parse_account_response(
                 status,
                 ts,
                 trigger_px,
-                tpsl: None,
+                tpsl,
                 filled_quantity: u64_lots_to_qty(filled_lots, lpu as u64),
                 average_fill_price: None,
                 reduce_only,
@@ -293,6 +294,37 @@ pub(crate) fn parse_account_response(
 fn arch_kind_str(v: &Value) -> Option<&str> {
     v.as_str()
         .or_else(|| v.get("type").and_then(|t| t.as_str()))
+}
+
+/// Extract Arch trigger price (flat or nested in `kind.trigger_price`) and infer `tp`/`sl`
+/// from `kind.above` + order side (exact inverse of `trigger_above_direction`).
+fn extract_arch_trigger_px_and_tpsl(
+    ord: &Value,
+    side: &str,
+    lpu: i64,
+    collateral_decimals: u32,
+) -> (Option<f64>, Option<String>) {
+    let trigger_px = parse_atom_price_or_usd(&ord["trigger_price"], lpu, collateral_decimals)
+        .or_else(|| {
+            ord.get("kind")
+                .and_then(|k| k.get("trigger_price"))
+                .and_then(|v| parse_atom_price_or_usd(v, lpu, collateral_decimals))
+        });
+    let tpsl = if trigger_px.is_some() {
+        ord.get("kind")
+            .and_then(|k| k.get("above"))
+            .and_then(|b| b.as_bool())
+            .map(|above| {
+                let is_buy = side.eq_ignore_ascii_case("buy");
+                match (is_buy, above) {
+                    (true, true) | (false, false) => "sl".to_string(),
+                    (true, false) | (false, true) => "tp".to_string(),
+                }
+            })
+    } else {
+        None
+    };
+    (trigger_px, tpsl)
 }
 
 /// Parse one Arch `/v2/orders/history` or `/v2/orders/by-nonce` object into `OrderInfo`.
@@ -345,7 +377,9 @@ pub(crate) fn parse_order_history_item(
         .or_else(|| parse_atom_price_or_usd(&ord["price"], lpu, collateral_decimals));
     let avg_px = parse_atom_price_or_usd(&item["average_price"], lpu, collateral_decimals)
         .or_else(|| parse_atom_price_or_usd(&item["avg_fill_price"], lpu, collateral_decimals));
-    let trigger_px = parse_atom_price_or_usd(&ord["trigger_price"], lpu, collateral_decimals);
+    let side = parse_order_side(&ord["side"]);
+    let (trigger_px, tpsl) =
+        extract_arch_trigger_px_and_tpsl(ord, &side, lpu, collateral_decimals);
     let order_type = if trigger_px.is_some() {
         "trigger"
     } else if arch_kind_str(&ord["kind"]).is_some_and(|k| k.eq_ignore_ascii_case("market")) {
@@ -380,7 +414,7 @@ pub(crate) fn parse_order_history_item(
         exchange_id: exchange_id.to_string(),
         account_id: account_id.to_string(),
         symbol,
-        side: parse_order_side(&ord["side"]),
+        side,
         order_type,
         status,
         price,
@@ -389,7 +423,7 @@ pub(crate) fn parse_order_history_item(
         remaining_quantity: u64_lots_to_qty(remaining_lots, lpu as u64),
         average_fill_price: avg_px,
         trigger_px,
-        tpsl: None,
+        tpsl,
         reduce_only: ord["reduce_only"].as_bool().unwrap_or(false),
         is_position_tpsl: false,
         error,
@@ -429,29 +463,47 @@ pub(crate) fn parse_fill_item(
         return None;
     }
     let price = parse_atom_price_or_usd(&f["price"], lpu, collateral_decimals).unwrap_or(0.0);
+    if !price.is_finite() || price <= 0.0 {
+        return None;
+    }
+    let side = parse_order_side(&f["side"]);
+    if side != "buy" && side != "sell" {
+        return None;
+    }
     let fee_atoms = f
         .get("outcome")
         .and_then(|o| o.get("fee"))
         .or_else(|| f.get("fee"));
     let fee = fee_atoms.and_then(|v| parse_atom_usd_signed(v, collateral_decimals));
     let oid = id_str(&f["order_id"]);
-    let trade_id = id_str(&f["fill_id"]);
-    let trade_id = if trade_id.is_empty() {
-        id_str(&f["id"])
-    } else {
-        trade_id
-    };
     let ts = parse_i64_value(&f["at_ms"])
         .or_else(|| parse_i64_value(&f["timestamp_ms"]))
         .or_else(|| parse_i64_value(&f["ts_ms"]))
         .map(to_ms)
         .unwrap_or_else(now_ms);
-    let side = parse_order_side(&f["side"]);
     let client_order_id = f["client_order_id"]
         .as_str()
         .filter(|s| !s.is_empty())
         .map(|s| s.to_string())
         .unwrap_or_else(|| oid.clone());
+    let quantity = u64_lots_to_qty(size_lots, lpu as u64);
+    if !quantity.is_finite() || quantity <= 0.0 {
+        return None;
+    }
+    let raw_tid = id_str(&f["fill_id"]);
+    let raw_tid = if raw_tid.is_empty() {
+        id_str(&f["id"])
+    } else {
+        raw_tid
+    };
+    let trade_id = if raw_tid.is_empty() {
+        format!(
+            "anon:{}:{}:{:.8}:{:.8}:{}",
+            client_order_id, side, quantity, price, ts
+        )
+    } else {
+        raw_tid
+    };
     Some(TradeInfo {
         trade_id,
         exchange_id: exchange_id.to_string(),
@@ -461,7 +513,7 @@ pub(crate) fn parse_fill_item(
         symbol,
         side,
         price,
-        quantity: u64_lots_to_qty(size_lots, lpu as u64),
+        quantity,
         fee,
         fee_currency: Some("aUSD".to_string()),
         timestamp: ts,
@@ -474,6 +526,7 @@ pub(crate) fn parse_funding_payments(
     symbol_filter: &str,
     since_ms: i64,
     collateral_decimals: u32,
+    markets_by_id: &HashMap<u16, ArchMarketSpec>,
 ) -> Vec<FundingPayment> {
     let arr = v
         .as_array()
@@ -485,7 +538,19 @@ pub(crate) fn parse_funding_payments(
     let filter_upper = symbol_filter.trim().to_ascii_uppercase();
     let mut out = Vec::new();
     for item in items {
-        let sym = item["symbol"].as_str().unwrap_or("").trim();
+        let sym = item["symbol"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                parse_u16_value(&item["market"])
+                    .and_then(|id| markets_by_id.get(&id).map(|s| s.symbol.as_str()))
+            })
+            .unwrap_or("");
+        if sym.is_empty() {
+            tracing::warn!(market = ?item.get("market"), "Arch 资金费率记录缺少 symbol 与市场映射，已跳过");
+            continue;
+        }
         if !filter_upper.is_empty() && sym.to_ascii_uppercase() != filter_upper {
             continue;
         }
@@ -919,7 +984,13 @@ impl ArchAdapter {
                     .unwrap_or_default()
             })
             .await?;
-        let parsed = parse_funding_payments(&Value::Array(items), symbol, since_ms, decimals);
+        let by_id = self
+            .markets_by_id
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let parsed =
+            parse_funding_payments(&Value::Array(items), symbol, since_ms, decimals, &by_id);
         let mut seen = HashSet::new();
         let mut out = Vec::new();
         for p in parsed {
@@ -1056,7 +1127,8 @@ mod tests {
             { "at_ms": 5000, "market": 1, "symbol": "BTC-USD", "lots_per_unit": 1000, "lots": 500, "amount": 3_000_000i64, "rate_ppb": -150 },
             { "at_ms": 6000, "market": 2, "symbol": "ETH-USD", "lots_per_unit": 1000, "lots": 500, "amount": 1_000_000i64, "rate_ppb": -50 }
         ]);
-        let got = parse_funding_payments(&payload, "BTC-USD", 2000, 6);
+        let (by_id, _) = sample_markets();
+        let got = parse_funding_payments(&payload, "BTC-USD", 2000, 6, &by_id);
         assert_eq!(got.len(), 1);
         assert_eq!(got[0].ts_ms, 5000);
         assert!((got[0].amount_usd - 3.0).abs() < 1e-6);
@@ -1090,19 +1162,35 @@ mod tests {
                 "remaining": 5000
             }]
         });
+        assert!(
+            parse_account_response(
+                &acc_payload,
+                "acc-1",
+                "arch",
+                6,
+                &empty_by_id,
+                &empty_by_sym,
+            )
+            .is_err(),
+            "position without lots_per_unit or spec must fail closed instead of looking flat"
+        );
+        let orders_only_payload = serde_json::json!({
+            "equity": 1_000_000_000i64,
+            "free_collateral": 1_000_000_000i64,
+            "realized_pnl": 0,
+            "positions": [],
+            "orders": acc_payload["orders"].clone()
+        });
         let (snap, open_orders) = parse_account_response(
-            &acc_payload,
+            &orders_only_payload,
             "acc-1",
             "arch",
             6,
             &empty_by_id,
             &empty_by_sym,
         )
-        .expect("account response parses");
-        assert!(
-            snap.positions.is_empty(),
-            "position without lots_per_unit or spec must be skipped, never scaled by 1"
-        );
+        .expect("account response without corrupt positions parses");
+        assert!(snap.positions.is_empty());
         assert!(
             open_orders.is_empty(),
             "order without lots_per_unit or spec must be skipped, never scaled by 1"
@@ -1142,5 +1230,52 @@ mod tests {
             &empty_by_sym
         )
         .is_none());
+    }
+
+    #[test]
+    fn parse_fill_item_rejects_invalid_price_or_side_and_synthesizes_anon_trade_id() {
+        let mut by_id = HashMap::new();
+        let mut by_sym = HashMap::new();
+        let spec = ArchMarketSpec {
+            market_id: 1,
+            symbol: "BTC-USD".to_string(),
+            lots_per_unit: 1000,
+            collateral_decimals: 6,
+            max_order_lots: 1_000_000,
+            max_position_lots: 1_000_000,
+            initial_margin_ppm: Some(50_000),
+            maintenance_margin_ppm: 25_000,
+            taker_fee_ppm: 500,
+            mark_price_atoms: None,
+            bid_atoms: 0,
+            ask_atoms: 0,
+        };
+        by_id.insert(1u16, spec.clone());
+        by_sym.insert("BTC-USD".to_string(), spec);
+
+        let zero_px = serde_json::json!({
+            "fill_id": 10, "order_id": 100, "market": 1, "symbol": "BTC-USD",
+            "side": "buy", "size": 100, "price": 0
+        });
+        assert!(parse_fill_item(&zero_px, "acc-1", "arch", 6, &by_id, &by_sym).is_none());
+
+        let bad_side = serde_json::json!({
+            "fill_id": 11, "order_id": 100, "market": 1, "symbol": "BTC-USD",
+            "side": "", "size": 100, "price": 50_000_000i64
+        });
+        assert!(parse_fill_item(&bad_side, "acc-1", "arch", 6, &by_id, &by_sym).is_none());
+
+        let anon1 = serde_json::json!({
+            "order_id": 100, "market": 1, "symbol": "BTC-USD",
+            "side": "buy", "size": 100, "price": 50_000_000i64, "at_ms": 1_700_000_000_001i64
+        });
+        let anon2 = serde_json::json!({
+            "order_id": 100, "market": 1, "symbol": "BTC-USD",
+            "side": "buy", "size": 100, "price": 50_000_000i64, "at_ms": 1_700_000_000_002i64
+        });
+        let f1 = parse_fill_item(&anon1, "acc-1", "arch", 6, &by_id, &by_sym).expect("anon1");
+        let f2 = parse_fill_item(&anon2, "acc-1", "arch", 6, &by_id, &by_sym).expect("anon2");
+        assert!(f1.trade_id.starts_with("anon:"));
+        assert_ne!(f1.trade_id, f2.trade_id);
     }
 }

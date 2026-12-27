@@ -10,6 +10,9 @@ const FOCUSABLE_SELECTOR =
 /** Module-level LIFO stack of open modal IDs so Escape & Tab focus-trap
  * apply strictly to the top-most modal and body scroll restores on last close. */
 const openModalStack: number[] = [];
+export function hasOpenModal(): boolean {
+  return openModalStack.length > 0;
+}
 let nextModalId = 1;
 let savedBodyOverflow: string | null = null;
 

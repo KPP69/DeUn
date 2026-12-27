@@ -448,8 +448,8 @@ impl PrivateWsHandler for ArcusAdapter {
     async fn ws_poll_account_force(&self) {
         self.poll_account_force().await;
     }
-    async fn build_subscriptions(&self) -> Vec<String> {
-        self.ws_subscriptions().into_iter().collect()
+    async fn build_subscriptions(&self) -> Result<Vec<String>, String> {
+        Ok(self.ws_subscriptions().into_iter().collect())
     }
     fn on_ws_text_frame(&self, text: &str) -> Result<Option<String>, (String, bool)> {
         Ok(self.on_ws_text(text))

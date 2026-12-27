@@ -72,12 +72,25 @@ export const PHASE_LABELS: Record<string, string> = {
   paused: "暂停保护", waiting: "锁仓待命", recording: "录制中", monitoring: "监控中", disabled: "已停用", idle: "空闲",
 };
 
-export function dangerExposureSummary(targets: readonly StrategyView[], pair?: StrategyPairView | null): string | null {
+export function dangerExposureSummary(
+  targets: readonly StrategyView[],
+  pairOrPairs?: StrategyPairView | readonly StrategyPairView[] | null,
+): string | null {
+  const pairList: readonly StrategyPairView[] = Array.isArray(pairOrPairs)
+    ? pairOrPairs
+    : pairOrPairs
+      ? [pairOrPairs]
+      : [];
+  const leaseByStrategy = new Map<string, StrategyPairView>();
+  for (const p of pairList) {
+    if (p.leaseOwnerStrategyId) leaseByStrategy.set(p.leaseOwnerStrategyId, p);
+  }
   const affected: string[] = [];
   for (const t of targets) {
-    const ownsLease = Boolean(pair?.leaseOwnerStrategyId && pair.leaseOwnerStrategyId === t.id);
+    const leasePair = leaseByStrategy.get(t.id) ?? null;
+    const ownsLease = leasePair !== null;
     if (!ownsLease && !(t.statusPhase && DANGER_PHASES.has(t.statusPhase)) && !t.activeSymbol) continue;
-    const sym = t.activeSymbol || (ownsLease ? pair?.leaseSymbol : null) || t.legA.symbol || "";
+    const sym = t.activeSymbol || (ownsLease ? leasePair.leaseSymbol : null) || t.legA.symbol || "";
     const phaseLabel = t.statusPhase ? (PHASE_LABELS[t.statusPhase] ?? t.statusPhase) : "";
     affected.push(`${strategyKindShort(t.kind)}${sym ? `（${displaySymbol(sym)}）` : ""}${phaseLabel ? `[${phaseLabel}]` : ""}`);
   }
@@ -177,7 +190,7 @@ function SubStrategyRow({
         <div className="flex items-center">
           <Button size="sm" variant="ghost" onClick={() => onEdit(v)} disabled={isDeleting}>编辑</Button>
         </div>
-        <div className="flex items-center justify-center">
+        <div className="flex items-center justify-start">
           <Button size="sm" variant="ghost-danger" loading={deletingId === v.id} disabled={isDeleting} onClick={() => onPending({ kind: "deleteSub", pairId: pair.id, subId: v.id })}>删除</Button>
         </div>
       </div>
@@ -328,7 +341,7 @@ export default function StrategyList({
                     <div className="flex items-center">
                       <Button size="sm" variant="secondary" loading={analyzingId === pair.id} disabled={pair.strategies.length === 0 || isDeletingPair || !onAnalyzePair} onClick={() => onAnalyzePair?.(pair)}>信号数据</Button>
                     </div>
-                    <div className="flex items-center justify-center">
+                    <div className="flex items-center justify-start">
                       <Button size="sm" variant="ghost-danger" loading={isDeletingPair} disabled={isDeletingPair || !onDeletePair} onClick={() => setPendingAction({ kind: "deletePair", pairId: pair.id })}>删除</Button>
                     </div>
                   </div>
@@ -339,7 +352,7 @@ export default function StrategyList({
                 ) : (
                   <div>
                     <div className={`${PAIR_GRID} py-2 border-b border-ds-line/70 bg-ds-bg-2/20 text-[11px] font-medium text-ds-text-3`}>
-                      <div>启用</div><div>状态</div><div>策略与标的</div><div>核心参数</div><div className="text-left">执行</div><div className={ACTION_GRID}><span /><span /><span className="text-center">操作</span></div>
+                      <div>启用</div><div>状态</div><div>策略与标的</div><div>核心参数</div><div className="text-left">执行</div><div className={ACTION_GRID}><span /><span /><span className="text-left">操作</span></div>
                     </div>
                     <div className="divide-y divide-ds-line/50">
                       {pair.strategies.map((v) => (

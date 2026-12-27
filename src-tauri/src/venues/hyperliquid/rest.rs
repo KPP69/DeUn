@@ -402,7 +402,9 @@ impl HyperliquidAdapter {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
-        let ok = self.rest_ok.load(Ordering::SeqCst) || ws_healthy;
+        let rest_ok = self.rest_ok.load(Ordering::SeqCst);
+        let baseline_ok = rest_ok || crate::core::util::lock_recover(&self.last_poll).is_some();
+        let ok = (rest_ok || ws_healthy) && baseline_ok;
         let status = live_status(ok, error.is_some()).to_string();
         let latency_ms = self.latency_ms();
         let check_drift = !self.reconcile.in_grace(&self.account_id);

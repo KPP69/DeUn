@@ -237,18 +237,21 @@ impl PopdexAdapter {
             "method": method,
             "params": params,
         });
-        let resp = self
-            .http()
-            .post(POPDEX_RPC_URL)
-            .json(&body)
-            .send()
-            .await
-            .map_err(|e| VenueError::UnknownOutcome(format!("PopDEX RPC 网络异常：{e}")))?;
-        let status = resp.status();
-        let text = resp
-            .text()
-            .await
-            .map_err(|e| VenueError::UnknownOutcome(format!("读取 PopDEX RPC 响应失败：{e}")))?;
+        let (status, text) = if is_write {
+            let resp = crate::net::send_write(self.http().post(POPDEX_RPC_URL).json(&body))
+                .await
+                .map_err(|e| VenueError::UnknownOutcome(format!("PopDEX RPC 网络异常：{e}")))?;
+            let status = resp.status();
+            let text = resp
+                .text()
+                .await
+                .map_err(|e| VenueError::UnknownOutcome(format!("读取 PopDEX RPC 响应失败：{e}")))?;
+            (status, text)
+        } else {
+            crate::net::send_read_text(|| self.http().post(POPDEX_RPC_URL).json(&body))
+                .await
+                .map_err(|e| VenueError::transport(format!("PopDEX RPC 网络异常：{e}")))?
+        };
         if is_write {
             self.cool_down.note_http_status(status, true);
         } else {

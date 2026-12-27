@@ -57,15 +57,19 @@ function KpiTile({ label, title, children }: { label: string; title?: string; ch
 function StatusTag({ row }: { row: AutoPoolEntry }) {
   const base = "inline-flex items-center px-2 py-0.5 rounded-ds-xs text-xs whitespace-nowrap";
   if (row.isWarmup) return <span className={`${base} text-ds-text-3 border border-ds-line`}>预热 {row.minutes}/30m</span>;
-  if (row.isTopHit) return <span className={`${base} font-semibold bg-ds-accent/12 text-ds-accent border border-ds-accent`}>首选命中</span>;
+  if (row.isTopHit) return <span className={`${base} font-semibold bg-ds-panel text-ds-accent border border-ds-accent`}>首选命中</span>;
   if (row.qualified) return <span className={`${base} font-medium bg-ds-panel-2 text-ds-text-1 border border-ds-line-strong`}>合格</span>;
   if (row.drifting) {
-    const isVolOnly = Number.isFinite(row.driftBps) && Math.abs(row.driftBps) < 1e-6;
-    if (isVolOnly) {
+    if (row.volDiverging) {
+      const drift = fmtNum1(row.driftBps);
       return (
         <span
-          title="近 2h 波动相对 24h 异常放大，暂不开新仓"
-          className={`${base} bg-ds-warn/10 text-ds-warn border border-ds-warn/30`}
+          title={
+            drift === "—" || Math.abs(row.driftBps) < 1e-6
+              ? "近 2h 波动相对 24h 异常放大，暂不开新仓"
+              : `近 2h 波动相对 24h 异常放大（中枢偏离 ${drift} bps），暂不开新仓`
+          }
+          className={`${base} bg-ds-panel text-ds-warn border border-ds-line-strong`}
         >
           波动异常
         </span>
@@ -75,14 +79,14 @@ function StatusTag({ row }: { row: AutoPoolEntry }) {
     return (
       <span
         title={drift === "—" ? "近 2h 中枢相对 24h 出现漂移" : `近 2h 中枢相对 24h 偏离 ${drift} bps`}
-        className={`${base} bg-ds-warn/10 text-ds-warn border border-ds-warn/30`}
+        className={`${base} bg-ds-panel text-ds-warn border border-ds-line-strong`}
       >
         {drift === "—" ? "价差漂移" : `价差漂移 ${drift}`}
       </span>
     );
   }
   return (
-    <span className={`${base} bg-ds-warn/10 text-ds-warn border border-ds-warn/30`}>
+    <span className={`${base} bg-ds-panel text-ds-warn border border-ds-line-strong`}>
       {!row.upperOk && !row.lowerOk ? "双轨不足" : !row.upperOk ? "上轨不足" : "下轨不足"}
     </span>
   );
@@ -90,7 +94,6 @@ function StatusTag({ row }: { row: AutoPoolEntry }) {
 
 function TierMatrix({ tiers, minUpper, minLower }: { tiers: TriggerTier[]; minUpper?: number; minLower?: number }) {
   const safe = (v: number | null | undefined) => (v != null && Number.isFinite(v) ? v : 0);
-  const maxVal = Math.max(1, ...tiers.map((t) => Math.max(safe(t.sellPerDay), safe(t.buyPerDay))));
   return (
     <div className="grid grid-cols-4 sm:grid-cols-6 lg:grid-cols-11 gap-1.5">
       {tiers.map((t, idx) => {
@@ -104,15 +107,11 @@ function TierMatrix({ tiers, minUpper, minLower }: { tiers: TriggerTier[]; minUp
           <div
             key={t.bandwidth}
             title={`带宽 ${bw} bps · 卖 ${s} / 买 ${b} 分/天`}
-            className={`rounded-ds-xs px-1.5 py-1.5 text-center min-w-0 ${isGate ? "ring-1 ring-inset ring-ds-accent bg-ds-accent/12" : "bg-ds-panel-2/70"}`}
+            className={`rounded-ds-xs px-2 py-1.5 text-left min-w-0 bg-ds-panel border ${isGate ? "border-ds-accent" : "border-ds-line/70"}`}
           >
             <div className={`num text-xs font-semibold ${isGate ? "text-ds-accent" : "text-ds-text-2"}`}>{bw}</div>
             <div className="num text-xs mt-1 font-medium text-ds-down">{idx === 0 ? <span className="text-xs mr-0.5">卖</span> : null}{s}</div>
             <div className="num text-xs font-medium text-ds-up">{idx === 0 ? <span className="text-xs mr-0.5">买</span> : null}{b}</div>
-            <div className="mt-1.5 space-y-0.5">
-              <div className="h-1 rounded-full overflow-hidden bg-ds-bg-2"><div className="h-full bg-ds-down" style={{ width: `${Math.min(100, Math.max(0, (s / maxVal) * 100))}%` }} /></div>
-              <div className="h-1 rounded-full overflow-hidden bg-ds-bg-2"><div className="h-full bg-ds-up" style={{ width: `${Math.min(100, Math.max(0, (b / maxVal) * 100))}%` }} /></div>
-            </div>
           </div>
         );
       })}
@@ -124,10 +123,6 @@ function AutoPoolView({ legs, pool, focusSymbol, embedded = false }: { legs: str
   const [expandedSymbol, setExpandedSymbol] = useState<string | null>(focusSymbol ?? null);
   const hasExpandedRow = expandedSymbol != null;
   const topHit = useMemo(() => pool.entries.find((e) => e.isTopHit) ?? null, [pool.entries]);
-  const maxExpectedBps = useMemo(
-    () => Math.max(1, ...pool.entries.map((e) => (Number.isFinite(e.totalScore) ? e.totalScore : 0))),
-    [pool.entries],
-  );
   const highestReady = useMemo(() => pool.entries.find((e) => !e.isWarmup) ?? null, [pool.entries]);
   const virtual = useFixedVirtualList(pool.entries.length, 40, { threshold: hasExpandedRow ? Number.POSITIVE_INFINITY : 120, overscan: 12 });
   const rowRefs = useFocusSymbolScroll(pool.entries, focusSymbol, virtual.scrollToIndex, setExpandedSymbol, isReadyEntry, virtual.containerRef);
@@ -219,7 +214,6 @@ function AutoPoolView({ legs, pool, focusSymbol, embedded = false }: { legs: str
                 }
                 const expanded = expandedSymbol === r.symbol;
                 const primaryCls = r.qualified ? "text-ds-text-1" : "text-ds-text-2";
-                const barCls = r.isTopHit ? "bg-ds-accent" : r.qualified ? "bg-ds-text-2" : "bg-ds-line-strong";
                 const minTrip =
                   r.minTripBps != null && Number.isFinite(r.minTripBps)
                     ? r.minTripBps
@@ -248,13 +242,8 @@ function AutoPoolView({ legs, pool, focusSymbol, embedded = false }: { legs: str
                         <span className="text-ds-text-3"> / </span>
                         <span className="text-ds-up">{Number.isFinite(r.buyMinPerDay) ? Math.round(r.buyMinPerDay) : "—"}</span>
                       </td>
-                      <td className="py-2.5 px-3">
-                        <div className="flex items-center gap-2">
-                          <div className="flex-1 min-w-[48px] max-w-[120px] h-1.5 rounded-full overflow-hidden bg-ds-bg-2">
-                            <div className={`h-full rounded-full ${barCls}`} style={{ width: `${Number.isFinite(r.totalScore) && r.totalScore > 0 ? Math.min(100, (r.totalScore / maxExpectedBps) * 100) : 0}%` }} />
-                          </div>
-                          <span className={`num min-w-[3.75rem] whitespace-nowrap font-medium ${primaryCls}`}>{fmtNum1(r.totalScore)} bp</span>
-                        </div>
+                      <td className={`py-2.5 px-3 num whitespace-nowrap font-medium ${r.isTopHit ? "text-ds-accent" : primaryCls}`}>
+                        {fmtNum1(r.totalScore)} bp
                       </td>
                       <td className="py-2.5 px-3"><StatusTag row={r} /></td>
                     </tr>
@@ -270,8 +259,8 @@ function AutoPoolView({ legs, pool, focusSymbol, embedded = false }: { legs: str
                                 <span className="text-ds-accent">青框 = 门槛档</span>
                               </div>
                               <div className="num flex flex-wrap items-center gap-x-3 gap-y-1 text-ds-text-3">
-                                <span>空间分 <strong className="text-ds-text-1">{fmtNum1(r.spaceScore)}</strong></span>
-                                <span>频次分 <strong className="text-ds-text-1">{fmtNum1(r.freqScore)}</strong></span>
+                                <span title="池内单趟空间百分位（仅参考，不参与排序）">空间参考 <strong className="text-ds-text-1">{fmtNum1(r.spaceScore)}</strong></span>
+                                <span title="池内往返频次百分位（仅参考，不参与排序）">频次参考 <strong className="text-ds-text-1">{fmtNum1(r.freqScore)}</strong></span>
                                 <span>采样 <strong className="text-ds-text-2">{r.samples.toLocaleString()}s</strong></span>
                                 <span>
                                   {minTrip < 0 ? "单趟预估净亏" : "单趟保底净赚"}{" "}

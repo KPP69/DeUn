@@ -257,8 +257,9 @@ fn static_architecture_gates_hold() {
             "internal NaN jargon forbidden in user-facing logs in {rel}"
         );
         if rel != "net/mod.rs" {
+            let compact: String = prod.split_whitespace().collect();
             assert!(
-                !prod.contains(".send().await"),
+                !compact.contains(".send().await"),
                 "direct `.send().await` outside net/mod.rs in {rel}"
             );
         }
@@ -2547,14 +2548,45 @@ fn gate_28_decoupled_native_models_and_hourly_pay_dispatch() {
         "AnalyzePanel.tsx must display expected daily yield (bps/day) ranking"
     );
 
-    // Anti-regression: check non-test, non-comment production code only.
+    let strat_doc = std::fs::read_to_string(repo_root.join("docs/STRATEGIES.md"))
+        .expect("docs/STRATEGIES.md");
+    assert!(
+        !strat_doc.contains("60/40")
+            && !strat_doc.contains("50/50 综合排序")
+            && !strat_doc.contains("空间 50%"),
+        "docs/STRATEGIES.md must stay synchronized with physical $/h & expected-daily-yield models"
+    );
+
+    // Anti-regression: check non-test, non-comment production code only (string-literal aware).
     let strip_prod = |raw: &str| -> String {
         strip_test_code(raw)
             .lines()
-            .map(|l| l.split("//").next().unwrap_or(""))
+            .map(|line| {
+                let mut in_str = false;
+                let mut escaped = false;
+                let bytes = line.as_bytes();
+                let mut i = 0;
+                while i < bytes.len() {
+                    let b = bytes[i];
+                    if in_str {
+                        if escaped {
+                            escaped = false;
+                        } else if b == b'\\' {
+                            escaped = true;
+                        } else if b == b'"' {
+                            in_str = false;
+                        }
+                    } else if b == b'"' {
+                        in_str = true;
+                    } else if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+                        return &line[..i];
+                    }
+                    i += 1;
+                }
+                line
+            })
             .collect::<Vec<_>>()
-            .join("
-")
+            .join("\n")
     };
     let ap_src = std::fs::read_to_string(
         repo_root.join("src-tauri/src/strategy/spread/auto_pool.rs"),

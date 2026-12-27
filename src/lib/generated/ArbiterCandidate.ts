@@ -26,6 +26,6 @@ sVol: number,
  */
 sProfit: number, 
 /**
- * Final composite score in `[0, 100]`.
+ * Physical expected hourly pay in USD/h (Tier `"A"`), or `0.0` otherwise.
  */
 compositeScore: number, triggerSummary: string, statusLabel: string, blockReason: string | null, proofItems: Array<ProofItem>, nativeTab: string, };

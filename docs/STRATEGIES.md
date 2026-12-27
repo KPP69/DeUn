@@ -6,7 +6,7 @@
 ## 一、运行模式（`kind = "spread"`）
 
 - **手动模式（`mode = "manual"`）**：用户指定双所共同标的，统一走 24h 标定录制、2h vs 24h 防漂移闸门与上下轨门槛校验。空仓不达门槛或处于中枢漂移时跳过开仓并在状态文案提示（如 `中枢漂移 X.Xbps`）；**持仓态遇漂移或不达标时置 `close_only = true` 阻断趋势加仓，但平仓路径绝不受阻断**。
-- **自动模式（`mode = "auto"`）**：按 `autoPoolSize`（`1..=200`，填 `0` 按上限 `200`）对双所共有标的进行全池并发永久录制（不驱逐已入池标的，仅补录新上线标的）。空仓时按 50/50 综合排序自上而下选取首个通过上下轨门槛且未漂移的标的并回填参数；开仓成交即锁定 `active_symbol`，直至双腿仓位归零后自动解锁换标。编辑策略变更 `mode`、账户或标的时，后端自动释放旧流订阅并清除旧尘仓内存状态。
+- **自动模式（`mode = "auto"`）**：按 `autoPoolSize`（`1..=200`，填 `0` 按上限 `200`）对双所共有标的进行全池并发永久录制（不驱逐已入池标的，仅补录新上线标的）。空仓时按预期日收益（`expected_bps_per_day`，由 `rank_pool_by_expected_yield` 排序）自上而下选取首个通过上下轨门槛、未发生中枢漂移/单边趋势（NDR）且无波动率异常放大的标的并回填参数；开仓成交即锁定 `active_symbol`，直至双腿仓位归零后自动解锁换标。编辑策略变更 `mode`、账户或标的时，后端自动释放旧流订阅并清除旧尘仓内存状态。
   - **自动恢复与敞口异常守卫**：`src-tauri/src/strategy/spread/auto_pool.rs` 恢复锁标时**绝不劫持无主单腿手动仓位或已被其他策略占用的标的**；`src-tauri/src/strategy/spread/engine.rs` 在信号评估前先执行敞口异常守卫，发现敞口异常优先走修复闭环而不盲目开仓。
 
 ## 二、录制与 24h 标定计算顺序
@@ -21,11 +21,12 @@
 1. **24h 中线**：取近 24h 有效分钟 `premium_close` 的中位数并按 0.1 bps 取整，记为 `midline_24h`。
 2. **逐分钟扣中线与双边费率**：分别计算卖 A 买 B（扣 `midline_24h`）与买 A 卖 B（扣精确倒数中线 `reciprocal_midline_bps(midline_24h)`，消除非零中线 AM-GM 虚增偏差）的净边际，并扣除账户真实双边 Taker 费率。
 3. **p90 净上下轨**：取双方向净边际的 90 分位数（0.5 bps 精度，不做人为下限截断或偏移），得 `upper_bps` 与 `lower_bps`；任一方向 `<= 0` 时对应触发频次恒为 `0`。
-4. **2h vs 24h 防中枢漂移闸门（`evaluate_midline_drift`）**：
-   - 取最近 `DRIFT_WINDOW_MS = 2h` 内有效分钟的 `premium_close`；不足 `DRIFT_MIN_MINUTES = 15` 分钟时不判漂移；
-   - 否则计算 `mid_2h = round1(median)`、`drift = |mid_2h - midline_24h|`、`limit = min(upper_bps, lower_bps).max(6.0)`（`DRIFT_FLOOR_BPS = 6.0`）；当 `drift > limit` 时置 `drifting = true`；
-   - `qualified = upper_ok && lower_ok && !drifting`，实盘 `rolling_profile_with_thresholds` 与 24h 分析面板 `analyze_auto_pool` 共用同一函数（由 `prop_analyze_and_resolve_auto_ranking_identical` 守门）；分析面板透传 `drifting` / `driftBps` 优先展示漂移标签，并通过 `conservative_single_trip_bps(upper, lower)`（不做 `.max(0.0)` 截断）输出 `minTripBps`，按 50% 平仓口径展示 `单趟保底净赚 = min(upper + 0.5*lower, lower + 0.5*upper) bps（50%平仓）`。
-5. **全池 50/50 综合排序（`rank_pool_scores`，池内分）**：对池内全部就绪标的独立计算池内百分位（并列取平均秩），`50%` 权重给未截断的全通道宽度 `rt_room_bps = upper_bps + lower_bps`（移除 `.max(0)` 截断以保留负值标的的相对排序）+ `50%` 权重给双向对称日频 `min(sell_min_per_day, buy_min_per_day)`，从高到低匹配首个 `qualified == true` 标的。
+4. **漂移、单边趋势（NDR）与波动率异常三重闸门（`evaluate_midline_drift` / `evaluate_ndr_24h`）**：
+   - **2h vs 24h 中枢漂移**：取最近 `DRIFT_WINDOW_MS = 2h` 内有效分钟的 `premium_close`（不足 `DRIFT_MIN_MINUTES = 15` 分钟时不判漂移），计算 `drift = |mid_2h - midline_24h|` 与 `limit = min(upper_bps, lower_bps).max(6.0)`；当 `drift > limit` 时置漂移拦截；
+   - **6h vs 18h 归一化净漂移（`evaluate_ndr_24h`）**：对比近 6h 与前 18h 中枢漂移相对波动带宽的比值，拦截持续单边趋势标的；
+   - **2h vs 24h 波动率异常（`vol_diverging`）**：当近 2h IQR 超过 24h IQR 的 `2.5×` 时触发波动异常拦截（透传独立 `volDiverging` 字段供前端展示「波动异常」）；
+   - `qualified = upper_ok && lower_ok && !drifting && !vol_diverging`，实盘 `rolling_profile_with_thresholds` 与 24h 分析面板 `analyze_auto_pool` 共用同一套计算（由 `prop_analyze_and_resolve_auto_ranking_identical` 守门），同时透传 `conservative_single_trip_bps(upper, lower)`（50% 平仓口径）作为单趟保底净赚参考。
+5. **独占往返模拟与预期日收益排序（`simulate_exclusive_round_trips` & `rank_pool_by_expected_yield`）**：基于单槽位独占状态机（2 根连续确认开仓、1 根确认 50% 平仓、5m 断档重置、12h 指数半衰期与短窗平滑阻尼）估算真实可执行日往返次数 `rt_per_day`，按保守预期日收益 `expected_bps_per_day`（`trip_bps × w_rt_day × shrinkage × vol_pen × tail_pen`）自高到低排序，匹配首个 `qualified == true` 标的；展开行内的 `spaceScore`/`freqScore` 仅作参考百分位，不参与排序。
 
 ## 三、信号评估与深度核算（`src-tauri/src/strategy/spread/signal.rs`）
 
@@ -69,7 +70,7 @@
 - `src-tauri/src/strategy/rotation/timing.rs`：滚动基差中线环形缓冲 `BasisMidlineRing`（`O(1)` 增量均值、`60s` 平滑、`30m` 预热、`45s` 新鲜度、`300 bps` 开仓基差熔断、冷启动 `10 bps` 逆向基差守卫 `COLD_START_MAX_ADVERSE_BASIS_BPS` 与 SQLite `hydrate`）与 `FundingSpreadRing`（5m 滑窗、连续 ≥10 样本且跨度 ≥60s、`>30s` 断流重置、`p25` 反尖峰门控）。
 - `src-tauri/src/strategy/rotation/protect.rs`：纯能力驱动保护单规划器（按 `VenueCapabilities` 自动分支原子配对 `positionTpsl` vs 独立 SL/TP，`0.5%` 价差 / `1%` 数量漂移才撤重挂，宁早勿晚触发价对齐），结合 `src-tauri/src/execution/hedge.rs` 护栏校验方向序。
 - `src-tauri/src/strategy/rotation/maker.rs`：双腿执行与孤儿腿渐进回滚阶梯（`[3, 6, 10, 15, 30, 60, 100, 150] bps`），叠加前 3 档订单簿失衡度（`orderbook_top_imbalance`）毒单防护（`|OBI| > 0.70` 退 1 tick、`> 0.80` 主动撤单）；全量经由 `src-tauri/src/execution/mod.rs` 单一写路径下单；**平仓路径不对称时绝不走 `reduce_only` 反向回滚**。
-- `src-tauri/src/strategy/rotation/exec.rs`：轮换运行态驱动（单策略运行时状态收拢于 `RotationSlot` 单锁）；**`CloseCompleted` 严格门控于双腿成交率 ≥ 98%**（未达标不提前结清）；`Idle` 期间对 Top-K 候选持续预热 `BasisMidlineRing` 与 `FundingSpreadRing`（5m 连续 10 样本 `p25` 反尖峰门控，按纯 60/40 效用 15% 容差选出 Top-5 择时顺延，关总闸/不健康/缺保证金时清空等待计时）；`run_close` 仅在双腿实时快照健康时才免 REST 复核，并与 `complete_rotation_close` 共用实账资金费结算归档；`Holding` 期间结合 `is_suspected_adl_or_external_reduction`（开仓满 15s 且无在途/未决单时绕过宽限期快速复核）与 `reconcile_real_funding_payments`（全量 7 所均经 `ExchangeAdapter::query_funding_payments` 按合约实际结算周期 `funding_interval_hours`（1h/4h/8h，缺失时回退 1h）及平仓前实账对账，遇网络或接口错误透明回退本地累计）。
+- `src-tauri/src/strategy/rotation/exec.rs`：轮换运行态驱动（单策略运行时状态收拢于 `RotationSlot` 单锁）；**`CloseCompleted` 严格门控于双腿成交率 ≥ 98%**（未达标不提前结清）；`Idle` 期间对 Top-K 候选持续预热 `BasisMidlineRing` 与 `FundingSpreadRing`（5m 连续 10 样本 `p25` 反尖峰门控，按 `OMEGA_WEIGHT_VOLUME / OMEGA_WEIGHT_FUNDING`（`0.50 / 0.50`）纯效用 15% 容差选出 Top-5 择时顺延，关总闸/不健康/缺保证金时清空等待计时）；`run_close` 仅在双腿实时快照健康时才免 REST 复核，并与 `complete_rotation_close` 共用实账资金费结算归档；`Holding` 期间结合 `is_suspected_adl_or_external_reduction`（开仓满 15s 且无在途/未决单时绕过宽限期快速复核）与 `reconcile_real_funding_payments`（全量 7 所均经 `ExchangeAdapter::query_funding_payments` 按合约实际结算周期 `funding_interval_hours`（1h/4h/8h，缺失时回退 1h）及平仓前实账对账，遇网络或接口错误透明回退本地累计）。
 - `src-tauri/src/strategy/rotation/state_machine.rs`：纯 7 状态有限状态机（`Idle` / `Opening` / `Holding` / `Closing` / `Reconciling` / `Paused` / `Cooldown`），已纳入 `src-tauri/tests/formal_invariants.rs` 有界 BFS 穷举验证；结算延迟经 `should_defer_for_settlement` 同时约束付息腿先结算（split-clock）与 `1.2x` 结算收益提前落袋（Funding-Cliff）绕过。
 - `src-tauri/src/strategy/rotation/store.rs`：SQLite WAL 持久化 `rotation_state`、`rotation_cycles`，并复用 `premium_minutes`（以 `rot|` 前缀严格隔离 `spread` 记录，零迁移）按分钟持久化/回放 `BasisMidlineRing`。
 - `src-tauri/src/strategy/rotation/signal.rs`：实时「信号数据」扫描与三栏诊断输出（IPC `analyze_rotation_signals`），使用 `list_exchange` 获取全所标的目录（替代空串 `search("")`）。
@@ -111,7 +112,7 @@
 
 - **Plane 1 — 24×7 只读数据平面（`src-tauri/src/strategy/runtime/data_plane.rs::PairDataPlane`）**：独立协调冷启动 `spawn_blocking` 环形缓存预热、1 秒采样节流与只读标的池解析；无论是否被兄弟策略阻塞，盘口订阅与预热持续运行，**严禁发单、改杠杆或修改租约**（已彻底移除后台 `prewarm_leverage`）。
 - **Plane 2 — 信号与仲裁平面（`HoldingSnapshot`、`spreadLive` 与口径区分）**：仲裁器通过 `HoldingSnapshot` 读取 Tier `"P"` 真实持仓规模/名义/保证金/浮盈（轮换 `expected_net_usd` 按持仓名义重算），与新鲜开仓 L2 估算严格解耦；`spread` 与 `rotation` 各自维护平行的实时快照 `spreadLive`（`SpreadLiveSummary`，含标定中枢/上下轨/`closeOnly`）与 `rotationLive`（`RotationLiveSummary`），严禁合并；`spread/` 与 `rotation/` 严禁交叉导入（由门禁守门）。
-  - **仲裁分 vs 池内分**：`池内分` 为单策略池内 50/50 百分位排序分（`rank_pool_scores`）；`仲裁分` 为跨策略等权几何均值锚点（`best_per_strategy` 按 `strategy_id` 而非 `strategy_kind` 独立聚合）下的 60/40 饱和评分，均值回归单趟净空间统一复用 `conservative_single_trip_bps(upper, lower)`（允许负值，不截断）。
+  - **跨策略物理时薪调度（`$/h`）与单策略原生排序解耦**：跨策略仲裁统一按物理预期时薪 `composite_score = (expected_net_usd / expected_hold_hours).max(0.0)`（USD/h）竞标，并采用 `ARBITER_HYSTERESIS_RATIO = 1.15`（15% 防震荡缓冲）决策租约优先权；单策略池内各自按原生收益口径排序（价差均值回归按 `expected_bps_per_day` 预期日收益，费率对冲轮换按 12h 生存窗净年化 `net_apr_pct`），绝不混用抽象跨策略权重。
   - **跨页状态徽章 5 级统一优先级与真实 EV 透出**：`arbiter.rs` 与 `src/components/strategy/rotation/RotationSignalView.tsx` 共享同一 5 级拦截分类口径（运行开关 > 数据完备 `缺盘口`/`深度缺` > 经济可行 `无正差`/`无法回本` > 风控门槛 `超走廊`/`走廊不足`/`基差大`/`仓位小`/`年化低`/`风控拦截` > `可开仓`），全量扫描 `block_reasons`；「综合排行」仅对 `预热中` / `缺盘口` / `深度缺` 隐藏预计单次净赚为 `—`，对 `无法回本` 行透出真实负 EV；**「费率对冲轮换」（Option A）**口径一致：`无法回本` 行如实展示真实负 `净年化`，仅 `缺盘口` / `缺深度` 行显示 `—`。
   - **触轨状态区分（`live_band_touch`）与 0 触发降级（`无触发`）**：`analyze_pair_signals` 实时读取双腿新鲜盘口（≤ `STALE_MS`）并按 `premiums` + `reciprocal_midline_bps` + 费率 + 标定轨道判定是否触轨。`min_freq_per_day <= 0`（或非有限值）的标的直接降入 Tier `"C"`（**`无触发`**），持仓时长与效率指标（`expected_hold_hours` / `r_vol` / `r_profit`）统一置空显示 `—`，绝不虚构 24h 持仓时长。Tier `"A"` 仅在 `live_band_touch == Some(true)` 时置 `actionableNow = true` 并标注 **`触轨可开`**；否则 `actionableNow = false`，池内首选标注 **`池内首选·待触轨`**，其余达标标的标注 **`达标待触发`**。
 - **Plane 3 — 独占租约平面（`PairLeaseManager` & `LeasePhase`）**：租约状态机细分为 `Pending` → `Holding` → `Closing` / `Rescuing` → `Settling`；平仓确认空仓后进入 **`POST_CLOSE_SETTLE_DEBOUNCE_MS = 3_000`（3s）** `Settling` 冷却期，期间拒绝兄弟策略与自身重新申请租约，满 3s 后才恢复 `Vacant`。

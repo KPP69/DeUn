@@ -94,4 +94,62 @@ describe("AccountPage walletKey deduplication property tests", () => {
     expect(r1.count).toBe(2);
     expect(r1.degradedCount).toBe(1);
   });
+
+  it("deduplicates positionCount, grossExposureUsd, and hedgedGroupCount across shared walletKey", () => {
+    const a1 = makeAccount("acc-1", "hyperliquid");
+    const a2 = makeAccount("acc-2", "entropy");
+    const a3 = makeAccount("acc-3", "lighter");
+    const sharedPositions = [
+      { symbol: "BTC-USD", side: "long", qty: 0.5, markPrice: 100_000 },
+    ];
+    const live = {
+      "acc-1": {
+        status: "connected",
+        equityUsd: 10_000,
+        availableUsd: 5_000,
+        pnlUsd: 100,
+        walletKey: "0xabc",
+        positions: sharedPositions,
+      },
+      "acc-2": {
+        status: "connected",
+        equityUsd: 10_000,
+        availableUsd: 5_000,
+        pnlUsd: 100,
+        walletKey: "0xabc",
+        positions: sharedPositions,
+      },
+      "acc-3": {
+        status: "connected",
+        equityUsd: 10_000,
+        availableUsd: 5_000,
+        pnlUsd: -50,
+        walletKey: null,
+        positions: [{ symbol: "BTC", side: "short", qty: 0.5, markPrice: 100_000 }],
+      },
+    };
+    const r1 = summarizeAccounts([a1, a2, a3], live);
+    const r2 = summarizeAccounts([a3, a2, a1], live);
+    expect(r1).toEqual(r2);
+    expect(r1.positionCount).toBe(2);
+    expect(r1.grossExposureUsd).toBe(100_000);
+    expect(r1.hedgedGroupCount).toBe(1);
+  });
+
+  it("guards non-finite equity/available/pnl values without poisoning totals", () => {
+    const a1 = makeAccount("acc-1", "lighter");
+    const res = summarizeAccounts([a1], {
+      "acc-1": {
+        status: "connected",
+        equityUsd: Number.NaN,
+        availableUsd: Number.POSITIVE_INFINITY,
+        pnlUsd: Number.NaN,
+        walletKey: null,
+      },
+    });
+    expect(res.equity).toBe(0);
+    expect(res.available).toBe(0);
+    expect(res.availableKnown).toBe(false);
+    expect(res.pnl).toBe(0);
+  });
 });

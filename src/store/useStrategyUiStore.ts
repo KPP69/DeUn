@@ -146,6 +146,7 @@ type S = {
   rotationDraft: RotationDraft;
   initialRotationSnap: string;
   pairSignalBundle: PairSignalBundle | null;
+  pairSignalUpdatedAt: number | null;
   analyzeTab: SignalTabKey;
   analyzeFocusSymbol: string | null;
   openPick: () => void;
@@ -170,12 +171,13 @@ type S = {
   setParam: (key: keyof SpreadParams, value: string) => void;
   patchRotationDraft: (partial: Partial<RotationDraft>) => void;
   setRotationParam: (key: RotationNumericParamKey, value: string) => void;
+  isEditingDirty: () => boolean;
 };
 
 const INITIAL_BLANK = makeBlankDraft("", "");
 const INITIAL_ROT_BLANK = makeBlankRotationDraft("", "");
 
-export const useStrategyUiStore = create<S>((set) => ({
+export const useStrategyUiStore = create<S>((set, get) => ({
   view: "list",
   activePairId: null,
   editingId: null,
@@ -185,6 +187,7 @@ export const useStrategyUiStore = create<S>((set) => ({
   rotationDraft: INITIAL_ROT_BLANK,
   initialRotationSnap: JSON.stringify(INITIAL_ROT_BLANK),
   pairSignalBundle: null,
+  pairSignalUpdatedAt: null,
   analyzeTab: "arbiter",
   analyzeFocusSymbol: null,
   openPick: () => set({ view: "pick", editingId: null }),
@@ -275,10 +278,11 @@ export const useStrategyUiStore = create<S>((set) => ({
       view: "analyze",
       activePairId: pairId,
       pairSignalBundle: bundle,
+      pairSignalUpdatedAt: Date.now(),
       analyzeTab: initialTab,
       analyzeFocusSymbol: focusSymbol,
     }),
-  refreshPairBundle: (bundle) => set({ pairSignalBundle: bundle }),
+  refreshPairBundle: (bundle) => set({ pairSignalBundle: bundle, pairSignalUpdatedAt: Date.now() }),
   setAnalyzeTab: (tab, focusSymbol = null) =>
     set({ analyzeTab: tab, analyzeFocusSymbol: focusSymbol }),
   backToList: () =>
@@ -287,6 +291,7 @@ export const useStrategyUiStore = create<S>((set) => ({
       activePairId: null,
       editingId: null,
       pairSignalBundle: null,
+      pairSignalUpdatedAt: null,
       analyzeTab: "arbiter",
       analyzeFocusSymbol: null,
     }),
@@ -302,4 +307,11 @@ export const useStrategyUiStore = create<S>((set) => ({
         params: { ...s.rotationDraft.params, [key]: value },
       },
     })),
+  isEditingDirty: () => {
+    const st = get();
+    if (st.view !== "edit") return false;
+    return st.editingKind === "rotation"
+      ? JSON.stringify(st.rotationDraft) !== st.initialRotationSnap
+      : JSON.stringify(st.draft) !== st.initialDraftSnap;
+  },
 }));

@@ -12,6 +12,7 @@ import type {
   StrategyPairView,
   StrategyRecord,
   StrategyView,
+  TodayTradingSummary,
   TradeInfo,
 } from "../lib/types";
 import { useAccountStore } from "../store/useAccountStore";
@@ -416,7 +417,31 @@ const POS_EQ_KEYS = [
 const positionsEqual = (a: PositionRow[], b: PositionRow[]): boolean =>
   a.length === b.length && a.every((x, i) => POS_EQ_KEYS.every((k) => x[k] === b[i][k]));
 
-export function useTradingData() {
+export type TradingSegment = "positions" | "open" | "records" | "fills";
+
+export function sameTodaySummary(a: TodayTradingSummary | null, b: TodayTradingSummary | null): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return (
+    a.volumeUsd === b.volumeUsd &&
+    a.fillCount === b.fillCount &&
+    a.totalFeeUsd === b.totalFeeUsd &&
+    a.feeKnownCount === b.feeKnownCount &&
+    a.feeMissingCount === b.feeMissingCount &&
+    a.feeKnownVolumeUsd === b.feeKnownVolumeUsd &&
+    a.realizedPnlUsd === b.realizedPnlUsd &&
+    a.roundCount === b.roundCount &&
+    a.rescueCount === b.rescueCount
+  );
+}
+
+function localMidnightMs(): number {
+  const d = new Date();
+  d.setHours(0, 0, 0, 0);
+  return d.getTime();
+}
+
+export function useTradingData(activeSegment: TradingSegment = "positions") {
   const orderUpdateSeq = useLiveStore((s) => s.orderUpdateSeq);
   const accounts = useAccountStore((s) => s.accounts);
   const lastPositionsRef = useRef<PositionRow[]>([]);
@@ -444,29 +469,59 @@ export function useTradingData() {
   const wsLatestByKeyRef = useRef<Map<string, OrderInfo>>(new Map());
   const wsSeenAtRef = useRef<Map<string, number>>(new Map());
 
+  const [dayKey, setDayKey] = useState(() => new Date().toDateString());
+  useEffect(() => {
+    const t = setInterval(() => {
+      const next = new Date().toDateString();
+      setDayKey((prev) => (prev === next ? prev : next));
+    }, 60_000);
+    return () => clearInterval(t);
+  }, []);
+
+  const activeSegmentRef = useRef<TradingSegment>(activeSegment);
+  activeSegmentRef.current = activeSegment;
+  const visitedRecordsRef = useRef(activeSegment === "records");
+  const visitedFillsRef = useRef(activeSegment === "fills");
+  if (activeSegment === "records") visitedRecordsRef.current = true;
+  if (activeSegment === "fills") visitedFillsRef.current = true;
+
   const lists = useInvoke(async () => {
     const startedAt = Date.now();
     pollStartedAtRef.current = startedAt;
     const ids = accountIdsKey ? accountIdsKey.split(",") : [];
-    const [{ open, failedAccountIds, failedErrors }, records, fills, strategyRecords] = await Promise.all([
+    const seg = activeSegmentRef.current;
+    const needFills = seg === "fills";
+    const needStrategyRecords = seg === "records";
+    const startMs = localMidnightMs();
+    const [{ open, failedAccountIds, failedErrors }, todaySummary, records, fills, strategyRecords] = await Promise.all([
       fetchOpenOrdersSafe(ids),
-      api.listOrderRecords({ limit: 200 }),
-      api.listOrderFills({ limit: 200 }),
-      api.listStrategyRecords(200).catch((e) => {
+      api.getTodayTradingSummary(startMs).catch((e) => {
         const message = typeof e === "string" ? e : e instanceof Error ? e.message : "未知错误";
-        useConsoleStore.getState().addLog({ ts: Date.now(), level: "warn", source: "交易", message: `拉取策略记录失败：${message}` });
-        return null as StrategyRecord[] | null;
+        useConsoleStore.getState().addLog({ ts: Date.now(), level: "warn", source: "交易", message: `拉取今日交易汇总失败：${message}` });
+        return null as TodayTradingSummary | null;
       }),
+      needFills ? api.listOrderRecords({ limit: 200 }) : Promise.resolve(null as OrderInfo[] | null),
+      needFills ? api.listOrderFills({ limit: 200 }) : Promise.resolve(null as TradeInfo[] | null),
+      needStrategyRecords
+        ? api.listStrategyRecords(200).catch((e) => {
+            const message = typeof e === "string" ? e : e instanceof Error ? e.message : "未知错误";
+            useConsoleStore.getState().addLog({ ts: Date.now(), level: "warn", source: "交易", message: `拉取策略记录失败：${message}` });
+            return null as StrategyRecord[] | null;
+          })
+        : Promise.resolve(null as StrategyRecord[] | null),
     ]);
-    return { open, failedAccountIds, failedErrors, records, fills, strategyRecords, startedAt };
-  }, [accountIdsKey, tradableKey]);
+    return { open, failedAccountIds, failedErrors, todaySummary, records, fills, strategyRecords, startedAt };
+  }, [accountIdsKey, tradableKey, activeSegment, dayKey]);
 
   const [openOrders, setOpenOrders] = useState<OrderInfo[]>([]);
   const [openOrdersError, setOpenOrdersError] = useState<string | null>(null);
   const lastOpenOrdersErrRef = useRef<string | null>(null);
+  const [todaySummary, setTodaySummary] = useState<TodayTradingSummary | null>(null);
   const [records, setRecords] = useState<OrderInfo[]>([]);
   const [fills, setFills] = useState<TradeInfo[]>([]);
+  const [fillsLoaded, setFillsLoaded] = useState(false);
   const [strategyRecords, setStrategyRecords] = useState<StrategyRecord[]>([]);
+  const [strategyRecordsLoaded, setStrategyRecordsLoaded] = useState(false);
   const openOrdersRef = useRef(openOrders);
   const recordsRef = useRef(records);
   const accountsRef = useRef(accounts);
@@ -480,7 +535,7 @@ export function useTradingData() {
 
   useEffect(() => {
     if (!lists.data) return;
-    const { open: restOpen, failedAccountIds, failedErrors, records: restRecords, fills: restFills, strategyRecords: restStratRecs, startedAt } = lists.data;
+    const { open: restOpen, failedAccountIds, failedErrors, todaySummary: restSummary, records: restRecords, fills: restFills, strategyRecords: restStratRecs, startedAt } = lists.data;
     if (failedAccountIds.size > 0) {
       const parts = [...failedAccountIds].map((id) => {
         const name = accountsRef.current.find((a) => a.id === id)?.label ?? id;
@@ -513,11 +568,22 @@ export function useTradingData() {
     }
 
     setOpenOrders((prev) => mergeRestOpenOrders(prev, restOpen, wsTerminalAt, wsLatestByKey, pollStartedAt, failedAccountIds, wsSeenAt));
-    setRecords((prev) => mergeRestRecords(prev, restRecords, wsLatestByKey, wsSeenAt, pollStartedAt));
+    if (restRecords !== null) {
+      setRecords((prev) => mergeRestRecords(prev, restRecords, wsLatestByKey, wsSeenAt, pollStartedAt));
+    }
     if (shouldApplyRestFills(pollStartedAt, lastWsFillTriggerAtRef.current)) {
       fillsGenRef.current += 1;
-      setFills(restFills);
-      if (restStratRecs !== null) setStrategyRecords(restStratRecs);
+      if (restSummary !== null) {
+        setTodaySummary((prev) => (sameTodaySummary(prev, restSummary) ? prev : restSummary));
+      }
+      if (restFills !== null) {
+        setFills(restFills);
+        setFillsLoaded(true);
+      }
+      if (restStratRecs !== null) {
+        setStrategyRecords(restStratRecs);
+        setStrategyRecordsLoaded(true);
+      }
     }
     pruneWsCaches(wsTerminalAt, wsLatestByKey, wsSeenAt, Date.now() - 5 * 60_000);
   }, [lists.data]);
@@ -573,15 +639,39 @@ export function useTradingData() {
         fillTimerRef.current = null;
         const gen = ++fillsGenRef.current;
         const debounceStartedAt = Date.now();
-        void Promise.all([
-          api.listOrderRecords({ limit: 200 }).then((next) => {
+        const tasks: Promise<unknown>[] = [
+          api.getTodayTradingSummary(localMidnightMs()).then((next) => {
             if (!unmountedRef.current && gen === fillsGenRef.current) {
-              setRecords((prev) => mergeRestRecords(prev, next, wsLatestByKeyRef.current, wsSeenAtRef.current, debounceStartedAt));
+              setTodaySummary((prev) => (sameTodaySummary(prev, next) ? prev : next));
             }
           }),
-          api.listOrderFills({ limit: 200 }).then((next) => { if (!unmountedRef.current && gen === fillsGenRef.current) setFills(next); }),
-          api.listStrategyRecords(200).then((next) => { if (!unmountedRef.current && gen === fillsGenRef.current) setStrategyRecords(next); }),
-        ]).catch((e) => {
+        ];
+        if (activeSegmentRef.current === "fills" || visitedFillsRef.current) {
+          tasks.push(
+            api.listOrderRecords({ limit: 200 }).then((next) => {
+              if (!unmountedRef.current && gen === fillsGenRef.current) {
+                setRecords((prev) => mergeRestRecords(prev, next, wsLatestByKeyRef.current, wsSeenAtRef.current, debounceStartedAt));
+              }
+            }),
+            api.listOrderFills({ limit: 200 }).then((next) => {
+              if (!unmountedRef.current && gen === fillsGenRef.current) {
+                setFills(next);
+                setFillsLoaded(true);
+              }
+            }),
+          );
+        }
+        if (activeSegmentRef.current === "records" || visitedRecordsRef.current) {
+          tasks.push(
+            api.listStrategyRecords(200).then((next) => {
+              if (!unmountedRef.current && gen === fillsGenRef.current) {
+                setStrategyRecords(next);
+                setStrategyRecordsLoaded(true);
+              }
+            }),
+          );
+        }
+        void Promise.all(tasks).catch((e) => {
           const message = typeof e === "string" ? e : e instanceof Error ? e.message : "未知错误";
           useConsoleStore.getState().addLog({ ts: Date.now(), level: "warn", source: "交易", message: `成交后刷新订单与策略记录失败：${message}` });
         });
@@ -597,7 +687,11 @@ export function useTradingData() {
     };
   }, []);
 
-  const listsLoading = lists.loading && lists.data == null;
+  const listsLoading =
+    lists.loading &&
+    (lists.data == null ||
+      (activeSegment === "records" && !strategyRecordsLoaded) ||
+      (activeSegment === "fills" && !fillsLoaded));
   const strategyPairsData = useStrategyStore((s) => s.pairs);
   const strategyPairsRefreshing = useStrategyStore((s) => s.refreshing);
   const refreshStrategyStore = useStrategyStore((s) => s.refresh);
@@ -748,9 +842,12 @@ export function useTradingData() {
   return {
     positions,
     openOrders,
+    todaySummary,
     records,
     fills,
+    fillsLoaded,
     strategyRecords,
+    strategyRecordsLoaded,
     tradable,
     labelOf,
     venueName,

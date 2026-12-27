@@ -1669,13 +1669,36 @@ pub async fn analyze_pair_signals(
                 );
                 let holding =
                     overlay_rotation_holding_report(&state, inst, lease.as_ref(), &mut report);
-                let cands = crate::strategy::arbiter::adapt_rotation_candidates_with_holding(
+                let mut cands = crate::strategy::arbiter::adapt_rotation_candidates_with_holding(
                     inst,
                     &report,
                     pair.master_enabled,
                     lease.as_ref(),
                     holding.as_ref(),
                 );
+                if pair.master_enabled && inst.enabled && !inst.record_only {
+                    let now_overlay_ms = crate::core::util::now_ms();
+                    for c in &mut cands {
+                        if c.tier == "A" && c.status_label == "可开仓" {
+                            if let Some(dir) = report
+                                .rows
+                                .iter()
+                                .find(|r| r.symbol == c.symbol && r.direction_label == c.direction_label)
+                                .map(|r| r.direction.as_str())
+                            {
+                                if let Some(live_label) = state.rotation_cache.idle_status_label(
+                                    &inst.id,
+                                    &c.symbol,
+                                    dir,
+                                    now_overlay_ms,
+                                ) {
+                                    c.status_label = live_label.to_string();
+                                    c.actionable_now = false;
+                                }
+                            }
+                        }
+                    }
+                }
                 all_candidates.extend(cands);
                 rotation_report = Some(report);
             }

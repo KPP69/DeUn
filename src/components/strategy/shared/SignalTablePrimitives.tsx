@@ -54,9 +54,9 @@ export function ExpandableChevronCell({
 }
 
 const VERDICT_TONE_CLS = {
-  up: "border-ds-up/30 bg-ds-up/10 text-ds-up",
-  info: "border-ds-info/30 bg-ds-info/10 text-ds-info",
-  warn: "border-ds-warn/30 bg-ds-warn/10 text-ds-warn",
+  up: "border-ds-line border-l-2 border-l-ds-up bg-ds-panel text-ds-text-1",
+  info: "border-ds-line border-l-2 border-l-ds-info bg-ds-panel text-ds-text-1",
+  warn: "border-ds-line border-l-2 border-l-ds-warn bg-ds-panel text-ds-text-1",
 } as const;
 
 export function VerdictBanner({

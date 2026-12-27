@@ -197,14 +197,12 @@ fn has_blocking_exposure_anomaly(net_a: f64, step_a: f64, net_b: f64, step_b: f6
 
 /// Resolve the effective execution price for one leg:
 /// - Prefer `OrderInfo::average_fill_price` ONLY when `filled_quantity > 0.0`.
-/// - Prefer `reconcile_px` when `triggered_rescue` is true, or when `filled_quantity <= 0.0`
-///   or `average_fill_price` is absent (so rescue execution price is never shadowed by the
-///   initial order's limit price `OrderInfo::price`).
+/// - Prefer `reconcile_px` when available (unless `opening_heavy_reduce` keeps the original
+///   entry fill price), or when `filled_quantity <= 0.0` / `average_fill_price` is absent.
 /// - Fall back to `OrderInfo::price`, then `fb`, only LAST.
 fn blend_px(
     r: &Result<crate::core::types::OrderInfo, String>,
     reconcile_px: Option<f64>,
-    _triggered_rescue: bool,
     opening_heavy_reduce: bool,
     fb: f64,
     fill: f64,
@@ -981,8 +979,8 @@ pub(crate) async fn execute(
                     record_miss_strike(deps, inst, &symbol_key, now);
                 }
                 if is_closing {
-                    let px_a = blend_px(&ra, None, triggered_rescue, false, ia.price, fill_a, rescue_fill_a);
-                    let px_b = blend_px(&rb, None, triggered_rescue, false, ib.price, fill_b, rescue_fill_b);
+                    let px_a = blend_px(&ra, None, false, ia.price, fill_a, rescue_fill_a);
+                    let px_b = blend_px(&rb, None, false, ib.price, fill_b, rescue_fill_b);
                     record_partial_round_close(deps, inst, PartialCloseArgs {
                         matched,
                         rem_a: (total_fill_a - matched).max(0.0),
@@ -990,8 +988,8 @@ pub(crate) async fn execute(
                         px_a, px_b, now, live_a: &live_a, live_b: &live_b,
                     });
                 } else if matched > 0.0 {
-                    let px_a = blend_px(&ra, None, triggered_rescue, false, ia.price, fill_a, rescue_fill_a);
-                    let px_b = blend_px(&rb, None, triggered_rescue, false, ib.price, fill_b, rescue_fill_b);
+                    let px_a = blend_px(&ra, None, false, ia.price, fill_a, rescue_fill_a);
+                    let px_b = blend_px(&rb, None, false, ib.price, fill_b, rescue_fill_b);
                     record_round_open(deps, inst, &ia.side, matched, px_a, px_b, now);
                 }
                 return;
@@ -1004,8 +1002,8 @@ pub(crate) async fn execute(
             lg.commit();
         }
         if is_closing && reconcile_snapshot_ok && !reconcile_recovered {
-            let px_a = blend_px(&ra, reconcile_px_a, triggered_rescue, false, ia.price, fill_a, rescue_fill_a);
-            let px_b = blend_px(&rb, reconcile_px_b, triggered_rescue, false, ib.price, fill_b, rescue_fill_b);
+            let px_a = blend_px(&ra, reconcile_px_a, false, ia.price, fill_a, rescue_fill_a);
+            let px_b = blend_px(&rb, reconcile_px_b, false, ib.price, fill_b, rescue_fill_b);
             record_partial_round_close(deps, inst, PartialCloseArgs {
                 matched,
                 rem_a: (eff_fill_a - matched).max(0.0),
@@ -1057,8 +1055,8 @@ pub(crate) async fn execute(
     }
     if reconcile_snapshot_ok && matched > 0.0 {
         let opening_heavy_reduce = !is_closing && reconcile_heavy_leg_reduced;
-        let px_a = blend_px(&ra, reconcile_px_a, triggered_rescue, opening_heavy_reduce, ia.price, fill_a, rescue_fill_a);
-        let px_b = blend_px(&rb, reconcile_px_b, triggered_rescue, opening_heavy_reduce, ib.price, fill_b, rescue_fill_b);
+        let px_a = blend_px(&ra, reconcile_px_a, opening_heavy_reduce, ia.price, fill_a, rescue_fill_a);
+        let px_b = blend_px(&rb, reconcile_px_b, opening_heavy_reduce, ib.price, fill_b, rescue_fill_b);
         let actual_net_bps = net_edge_bps(
             &ia.side,
             px_a,
@@ -1302,28 +1300,28 @@ mod tests {
         // 1) Zero-fill initial order with limit price 91_000 and reconcile_px 90_500:
         //    must pick reconcile_px (never shadowed by OrderInfo.price).
         let zero_fill = Ok(test_order_info(Some(91_000.0), 0.0, Some(91_000.0)));
-        assert_eq!(blend_px(&zero_fill, Some(90_500.0), false, false, 90_000.0, 0.0, None), 90_500.0);
+        assert_eq!(blend_px(&zero_fill, Some(90_500.0), false, 90_000.0, 0.0, None), 90_500.0);
 
         // 2) Filled order without average_fill_price: must pick reconcile_px over OrderInfo.price.
         let no_avg = Ok(test_order_info(Some(91_000.0), 0.5, None));
-        assert_eq!(blend_px(&no_avg, Some(90_400.0), false, false, 90_000.0, 0.5, None), 90_400.0);
+        assert_eq!(blend_px(&no_avg, Some(90_400.0), false, 90_000.0, 0.5, None), 90_400.0);
 
         // 3) Triggered rescue (non-opening-heavy-reduce) with reconcile_px: must pick rescue reconcile_px.
         let rescued = Ok(test_order_info(Some(91_000.0), 0.5, Some(90_800.0)));
-        assert_eq!(blend_px(&rescued, Some(90_200.0), true, false, 90_000.0, 0.5, None), 90_200.0);
+        assert_eq!(blend_px(&rescued, Some(90_200.0), false, 90_000.0, 0.5, None), 90_200.0);
 
         // 4) Opening-round Step 1 heavy-leg reduce: must NOT let rescue close price shadow surviving entry average_fill_price.
-        assert_eq!(blend_px(&rescued, Some(90_200.0), true, true, 90_000.0, 0.5, None), 90_800.0);
+        assert_eq!(blend_px(&rescued, Some(90_200.0), true, 90_000.0, 0.5, None), 90_800.0);
 
         // 5) Non-opening-heavy-reduce with refreshed reconcile_px: prefers authoritative post-cancel
         //    reconcile_px over stale pre-cancel average_fill_price; falls back to avg_fill_px if absent.
-        assert_eq!(blend_px(&rescued, Some(90_200.0), false, false, 90_000.0, 0.5, None), 90_200.0);
-        assert_eq!(blend_px(&rescued, None, false, false, 90_000.0, 0.5, None), 90_800.0);
+        assert_eq!(blend_px(&rescued, Some(90_200.0), false, 90_000.0, 0.5, None), 90_200.0);
+        assert_eq!(blend_px(&rescued, None, false, 90_000.0, 0.5, None), 90_800.0);
 
         // 6) Fallback to OrderInfo.price then fb only when both average_fill_price and reconcile_px are absent.
-        assert_eq!(blend_px(&no_avg, None, false, false, 90_000.0, 0.5, None), 91_000.0);
+        assert_eq!(blend_px(&no_avg, None, false, 90_000.0, 0.5, None), 91_000.0);
         let no_px = Ok(test_order_info(None, 0.0, None));
-        assert_eq!(blend_px(&no_px, None, false, false, 90_000.0, 0.0, None), 90_000.0);
+        assert_eq!(blend_px(&no_px, None, false, 90_000.0, 0.0, None), 90_000.0);
     }
 
     #[test]

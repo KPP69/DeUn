@@ -3587,7 +3587,7 @@ fn inv_spread_hysteresis_no_fake_rt_on_one_sided_jitter_or_gap() {
     assert_eq!(gap_rt, 0, "outage gap > 5m must reset state and prevent fake close");
     assert!(open_gap, "post-gap 2-bar buy signal opens a fresh leg without fabricating a close");
 
-    // Case 3 (positive control): Genuine 2-bar-confirmed open + 2-bar-confirmed close MUST count == 1 RT.
+    // Case 3 (positive control): Genuine 2-bar-confirmed open + 1-bar close MUST count == 1 RT.
     let ok_ts = [
         now - 5 * 60_000,
         now - 4 * 60_000,

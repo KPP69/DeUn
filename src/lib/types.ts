@@ -30,6 +30,7 @@ import type { StrategyLeaderSummary } from "./generated/StrategyLeaderSummary";
 import type { StrategyPair } from "./generated/StrategyPair";
 import type { StrategyRecord } from "./generated/StrategyRecord";
 import type { StrategyView as GeneratedStrategyView } from "./generated/StrategyView";
+import type { TodayTradingSummary } from "./generated/TodayTradingSummary";
 import type { TradeInfo } from "./generated/TradeInfo";
 import type { TriggerTier } from "./generated/TriggerTier";
 import type { VenueCapabilities } from "./generated/VenueCapabilities";
@@ -65,6 +66,7 @@ export type {
   StrategyLeaderSummary,
   StrategyPair,
   StrategyRecord,
+  TodayTradingSummary,
   TradeInfo,
   TriggerTier,
   VenueCapabilities,

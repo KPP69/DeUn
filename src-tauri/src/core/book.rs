@@ -496,7 +496,7 @@ pub fn executable_bbo_basis_bps(
 ///   realistic fallback + adverse-selection expectation (`p_fb = 0.25` taker fallback + `0.75` passive
 ///   adverse-selection reserve bounded in `[0.30, 1.50] bps` per leg).
 /// - When both legs are flagged as Maker (`BothMaker`), one leg fills passively and the other hedges
-///   as Taker, so the tighter-spread leg is priced as Taker and the wider-spread leg as Maker.
+///   as Taker, priced conservatively as `0.70 * max(leg_a_taker, leg_b_taker) + 0.30 * min(...)`.
 ///
 /// Expected probability that a resting Maker leg falls back to Taker IOC.
 pub const MAKER_FALLBACK_PROB: f64 = 0.25;

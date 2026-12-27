@@ -341,6 +341,8 @@ pub struct AutoPoolEntry {
     pub upper_ok: bool,
     pub lower_ok: bool,
     pub drifting: bool,
+    #[serde(default)]
+    pub vol_diverging: bool,
     pub drift_bps: f64,
     pub qualified: bool,
     pub is_top_hit: bool,
@@ -462,6 +464,9 @@ impl Recorder {
         let premium = (mid_a / mid_b - 1.0) * 10_000.0;
         let sell_edge = (bid_a / ask_b - 1.0) * 10_000.0;
         let buy_edge = (bid_b / ask_a - 1.0) * 10_000.0;
+        if !premium.is_finite() || !sell_edge.is_finite() || !buy_edge.is_finite() {
+            return finished;
+        }
         if agg.samples == 0 {
             agg.premium_open = premium;
             agg.premium_high = premium;
@@ -759,7 +764,7 @@ where
     let drift_cutoff = now_ms - DRIFT_WINDOW_MS;
     let mut recent: Vec<f64> = points
         .into_iter()
-        .filter_map(|(ts, close)| (ts >= drift_cutoff).then_some(close))
+        .filter_map(|(ts, close)| (ts >= drift_cutoff && close.is_finite()).then_some(close))
         .collect();
     if recent.len() < DRIFT_MIN_MINUTES {
         return (None, 0.0, false);
@@ -932,12 +937,24 @@ fn compute_pair_stats(
     min_lower_bps: Option<f64>,
     damp_short_window: bool,
 ) -> PairWindowStats {
-    let mut closes: Vec<f64> = points.iter().map(|p| p.1).collect();
+    let mut closes: Vec<f64> = points.iter().map(|p| p.1).filter(|v| v.is_finite()).collect();
     let midline = round1(median_in_place(&mut closes));
     let buy_midline = super::signal::reciprocal_midline_bps(midline);
     let total_deduct = fees_bps + bbo_haircut_bps.max(0.0);
-    let sell_rooms: Vec<f64> = points.iter().map(|p| p.2 - midline - total_deduct).collect();
-    let buy_rooms: Vec<f64> = points.iter().map(|p| p.3 - buy_midline - total_deduct).collect();
+    let sell_rooms: Vec<f64> = points
+        .iter()
+        .map(|p| {
+            let v = p.2 - midline - total_deduct;
+            if v.is_finite() { v } else { 0.0 }
+        })
+        .collect();
+    let buy_rooms: Vec<f64> = points
+        .iter()
+        .map(|p| {
+            let v = p.3 - buy_midline - total_deduct;
+            if v.is_finite() { v } else { 0.0 }
+        })
+        .collect();
     let upper = round_half(quantile(&sell_rooms, 0.9));
     let lower = round_half(quantile(&buy_rooms, 0.9));
     let (midline_2h_bps, drift_bps, drifting_2h) = evaluate_midline_drift(
@@ -1265,12 +1282,8 @@ pub fn rolling_profile_with_thresholds(
     None
 }
 
-/// Convert a slice of raw scores into 0..=100 within-pool percentile scores
-/// using average rank for ties. A single element receives 100.0.
-/// Shared Auto-pool scoring & deterministic ranking used identically by both
-/// `analyze_auto_pool` (UI panel) and `auto_pool::resolve_auto` (live runner).
-/// Input items are `(rt_room_bps, min_freq_per_day, symbol)`.
-/// Returns `(orig_idx, space_score, freq_score, total_score)` sorted best-first.
+/// Legacy test-only helper preserved for regression tests verifying negative
+/// `rt_room_bps` tie-breaking; production ranking uses `rank_pool_by_expected_yield`.
 #[cfg(test)]
 pub(crate) fn rank_pool_scores(items: &[(f64, f64, &str)]) -> Vec<(usize, f64, f64, f64)> {
     let space_vals: Vec<f64> = items.iter().map(|&(rt, _, _)| rt).collect();
@@ -1429,6 +1442,7 @@ pub fn analyze_auto_pool(
                 upper_ok: false,
                 lower_ok: false,
                 drifting: false,
+                vol_diverging: false,
                 drift_bps: 0.0,
                 qualified: false,
                 is_top_hit: false,
@@ -1468,6 +1482,7 @@ pub fn analyze_auto_pool(
             upper_ok,
             lower_ok,
             drifting: stats.drifting || stats.vol_diverging,
+            vol_diverging: stats.vol_diverging,
             drift_bps: stats.drift_bps,
             qualified,
             is_top_hit: false,
@@ -1931,7 +1946,7 @@ mod tests {
     }
 
     #[test]
-    fn analyze_auto_pool_ranks_50_50_and_matches_top_down() {
+    fn analyze_auto_pool_ranks_expected_yield_and_matches_top_down() {
         let (db, root) = temp_db();
         let now = now_ms() / 60_000 * 60_000;
         let pk_top_unqual = "hyperliquid|UNQ|entropy|io:UNQ";

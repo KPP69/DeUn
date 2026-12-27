@@ -6,6 +6,28 @@ pub mod realtime;
 
 use crate::portable::PortablePaths;
 
+/// Full-day trading summary computed directly in SQLite from local midnight `start_ms`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, ts(export, export_to = "../../src/lib/generated/"))]
+pub struct TodayTradingSummary {
+    pub volume_usd: f64,
+    #[cfg_attr(test, ts(type = "number"))]
+    pub fill_count: u64,
+    pub total_fee_usd: f64,
+    #[cfg_attr(test, ts(type = "number"))]
+    pub fee_known_count: u64,
+    #[cfg_attr(test, ts(type = "number"))]
+    pub fee_missing_count: u64,
+    pub fee_known_volume_usd: f64,
+    pub realized_pnl_usd: f64,
+    #[cfg_attr(test, ts(type = "number"))]
+    pub round_count: u64,
+    #[cfg_attr(test, ts(type = "number"))]
+    pub rescue_count: u64,
+}
+
 /// Persisted closed-round PnL & execution summary for a strategy instance.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -1148,6 +1170,98 @@ impl DataEngine {
         tokio::task::spawn_blocking(move || db.list_strategy_records(limit))
             .await
             .map_err(|e| format!("读取策略盈亏记录后台任务异常：{e}"))?
+    }
+
+    /// Aggregate full-day trading summary from `trade_fills` and `strategy_records`
+    /// starting at local midnight `start_ms` (eliminating frontend `limit: 200` truncation).
+    pub fn get_today_trading_summary(&self, start_ms: i64) -> Result<TodayTradingSummary, String> {
+        let conn = self.lock();
+        let mut out = TodayTradingSummary::default();
+
+        // 1) Closed strategy rounds & rescues since `start_ms`
+        {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT net_pnl_usd, close_reason FROM strategy_records WHERE closed_at >= ?1",
+                )
+                .map_err(|e| format!("查询今日策略盈亏汇总失败：{e}"))?;
+            let rows = stmt
+                .query_map(params![start_ms], |r| {
+                    Ok((r.get::<_, f64>(0)?, r.get::<_, String>(1)?))
+                })
+                .map_err(|e| format!("读取今日策略盈亏汇总失败：{e}"))?;
+            for row in rows {
+                let (pnl, reason) = row.map_err(|e| format!("解析策略盈亏行失败：{e}"))?;
+                if pnl.is_finite() {
+                    out.realized_pnl_usd += pnl;
+                }
+                if matches!(reason.as_str(), "orphan_flatten" | "imbalance_reconcile") {
+                    out.rescue_count += 1;
+                } else {
+                    out.round_count += 1;
+                }
+            }
+        }
+
+        // 2) Full-day fills since `start_ms` (indexed on `timestamp`)
+        {
+            let mut stmt = conn
+                .prepare("SELECT payload_json FROM trade_fills WHERE timestamp >= ?1")
+                .map_err(|e| format!("查询今日成交汇总失败：{e}"))?;
+            let rows = stmt
+                .query_map(params![start_ms], |r| r.get::<_, String>(0))
+                .map_err(|e| format!("读取今日成交汇总失败：{e}"))?;
+            for row in rows {
+                let json_str = row.map_err(|e| format!("解析成交 JSON 行失败：{e}"))?;
+                let Ok(fill) = serde_json::from_str::<crate::core::types::TradeInfo>(&json_str) else {
+                    continue;
+                };
+                out.fill_count += 1;
+                let notional = if fill.price.is_finite() && fill.quantity.is_finite() {
+                    (fill.price * fill.quantity).abs()
+                } else {
+                    0.0
+                };
+                out.volume_usd += notional;
+                let cur_upper = fill
+                    .fee_currency
+                    .as_deref()
+                    .unwrap_or("")
+                    .trim()
+                    .to_ascii_uppercase();
+                let is_usd_pegged = matches!(
+                    cur_upper.as_str(),
+                    "" | "USD" | "USDC" | "USDT" | "USDG" | "AUSD"
+                );
+                match fill.fee {
+                    Some(f) if f.is_finite() && is_usd_pegged => {
+                        out.total_fee_usd += f;
+                        out.fee_known_count += 1;
+                        out.fee_known_volume_usd += notional;
+                    }
+                    Some(f) if f.is_finite() => {
+                        // Non-USD fee currency (e.g. ETH/BTC): count as missing from USD fee sum.
+                        out.fee_missing_count += 1;
+                    }
+                    _ => {
+                        out.fee_missing_count += 1;
+                    }
+                }
+            }
+        }
+
+        Ok(out)
+    }
+
+    /// Async wrapper around [`Self::get_today_trading_summary`] on Tokio's blocking pool.
+    pub async fn get_today_trading_summary_async(
+        self: &std::sync::Arc<Self>,
+        start_ms: i64,
+    ) -> Result<TodayTradingSummary, String> {
+        let db = std::sync::Arc::clone(self);
+        tokio::task::spawn_blocking(move || db.get_today_trading_summary(start_ms))
+            .await
+            .map_err(|e| format!("读取今日交易汇总后台任务异常：{e}"))?
     }
 
     /// Delete `strategy_records` rows older than `keep_days`; returns rows removed.

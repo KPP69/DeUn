@@ -223,7 +223,7 @@ export default function RotationSignalView({ legs, report, focusSymbol, embedded
                             <VerdictBanner tone={row.isActiveHolding || row.tradable ? "up" : "warn"} className="leading-relaxed">
                               {buildRotationVerdict(row, unfeasible)}
                             </VerdictBanner>
-                            <div className="grid grid-cols-1 md:grid-cols-3 gap-3 text-xs">
+                            <div className="grid grid-cols-1 lg:grid-cols-2 xl:grid-cols-3 gap-3 text-xs">
                               <KvCard title="收支账本" sub="能不能赚">
                                 <KvRow label="A / B 腿 1h 费率" value={`${fmtRate1h(row.rateA1hBps)} / ${fmtRate1h(row.rateB1hBps)} bps/h（净 ${fmtRate1h(row.grossSpread1hBps)}）`} tone={row.tradable ? "up" : "default"} />
                                 <KvRow label="开平总成本" value={`${fmtFixed(row.effectiveCostBps, 1, " bps")}（手续费 ${fmtFixed(row.roundTripFeeBps, 1)} + 滑点 ${row.hasFreshBook === false ? "—" : fmtFixed(row.depthCostBps, 1)}）`} />

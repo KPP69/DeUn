@@ -4,7 +4,7 @@ import Icon from "./Icon";
 import { useFloatingPosition } from "./useFloatingPosition";
 import { pushEscape } from "../../lib/escapeStack";
 
-export type SelectOption = { value: string; label: string };
+export type SelectOption = { value: string; label: string; disabled?: boolean; title?: string };
 
 export function useDropdownMenu({
   disabled,
@@ -154,6 +154,21 @@ export function DropdownTrigger({
   );
 }
 
+function nextEnabledIndex(
+  cur: number,
+  step: 1 | -1,
+  count: number,
+  isDisabled?: (index: number) => boolean,
+): number {
+  if (count <= 0) return 0;
+  let next = cur + step;
+  while (next >= 0 && next < count) {
+    if (!isDisabled?.(next)) return next;
+    next += step;
+  }
+  return cur;
+}
+
 export function handleDropdownListKey(
   e: React.KeyboardEvent,
   opts: {
@@ -164,6 +179,7 @@ export function handleDropdownListKey(
     openMenu: () => void;
     onConfirm: () => void;
     confirmSpace?: boolean;
+    isDisabled?: (index: number) => boolean;
   },
 ) {
   if (opts.disabled) return;
@@ -176,10 +192,10 @@ export function handleDropdownListKey(
   }
   if (e.key === "ArrowDown" && opts.count > 0) {
     e.preventDefault();
-    opts.setHighlight((h) => Math.min(h + 1, opts.count - 1));
+    opts.setHighlight((h) => nextEnabledIndex(h, 1, opts.count, opts.isDisabled));
   } else if (e.key === "ArrowUp" && opts.count > 0) {
     e.preventDefault();
-    opts.setHighlight((h) => Math.max(h - 1, 0));
+    opts.setHighlight((h) => nextEnabledIndex(h, -1, opts.count, opts.isDisabled));
   } else if (e.key === "Enter" || (opts.confirmSpace && e.key === " ")) {
     e.preventDefault();
     opts.onConfirm();
@@ -214,12 +230,16 @@ export default function SelectDropdown({
   const showSearch = searchable ?? options.length >= 12;
   const selected = options.find((o) => o.value === value);
 
-  const visibleOptions = useMemo(() => {
-    const q = query.trim().toLowerCase();
-    return !showSearch || !q
-      ? options
-      : options.filter((o) => o.label.toLowerCase().includes(q) || o.value.toLowerCase().includes(q));
-  }, [options, query, showSearch]);
+  const filterOptions = useCallback(
+    (rawQuery: string) => {
+      const q = rawQuery.trim().toLowerCase();
+      return !showSearch || !q
+        ? options
+        : options.filter((o) => o.label.toLowerCase().includes(q) || o.value.toLowerCase().includes(q));
+    },
+    [options, showSearch],
+  );
+  const visibleOptions = useMemo(() => filterOptions(query), [filterOptions, query]);
 
   const { errId, btnRef, menuRef, open, highlight, setHighlight, openMenu, close, style } =
     useDropdownMenu({
@@ -227,8 +247,9 @@ export default function SelectDropdown({
       closeOnScroll: true,
       onOpen: useCallback(() => {
         setQuery("");
-        const idx = options.findIndex((o) => o.value === value);
-        setHighlight(idx >= 0 ? idx : 0);
+        const idx = options.findIndex((o) => o.value === value && !o.disabled);
+        const firstEnabled = options.findIndex((o) => !o.disabled);
+        setHighlight(idx >= 0 ? idx : firstEnabled >= 0 ? firstEnabled : 0);
       }, [options, value]),
       onClose: useCallback(() => setQuery(""), []),
     });
@@ -245,12 +266,19 @@ export default function SelectDropdown({
 
   const confirmHighlighted = () => {
     const opt = visibleOptions[highlight];
-    if (opt) {
+    if (opt && !opt.disabled) {
       onChange(opt.value);
       close();
     }
   };
-  const keyOpts = { disabled, count: visibleOptions.length, setHighlight, openMenu, onConfirm: confirmHighlighted };
+  const keyOpts = {
+    disabled,
+    count: visibleOptions.length,
+    setHighlight,
+    openMenu,
+    onConfirm: confirmHighlighted,
+    isDisabled: (i: number) => Boolean(visibleOptions[i]?.disabled),
+  };
 
   return (
     <span className="block">
@@ -273,8 +301,11 @@ export default function SelectDropdown({
               type="text"
               value={query}
               onChange={(e) => {
-                setQuery(e.target.value);
-                setHighlight(0);
+                const nextQuery = e.target.value;
+                setQuery(nextQuery);
+                const nextVisible = filterOptions(nextQuery);
+                const firstEnabled = nextVisible.findIndex((o) => !o.disabled);
+                setHighlight(firstEnabled >= 0 ? firstEnabled : 0);
               }}
               onKeyDown={(e) => handleDropdownListKey(e, { ...keyOpts, open: true })}
               placeholder="搜索…"
@@ -289,6 +320,7 @@ export default function SelectDropdown({
           ) : (
             visibleOptions.map((o, i) => {
               const active = o.value === value;
+              const optDisabled = Boolean(o.disabled);
               return (
                 <button
                   key={o.value}
@@ -298,14 +330,22 @@ export default function SelectDropdown({
                   type="button"
                   role="option"
                   tabIndex={-1}
+                  disabled={optDisabled}
+                  aria-disabled={optDisabled || undefined}
                   aria-selected={active}
-                  onMouseEnter={() => setHighlight(i)}
+                  title={o.title}
+                  onMouseEnter={() => {
+                    if (!optDisabled) setHighlight(i);
+                  }}
                   onClick={() => {
+                    if (optDisabled) return;
                     onChange(o.value);
                     close();
                   }}
-                  className={`block w-full text-left px-3 py-1.5 text-[13px] text-ds-text-1 transition-colors duration-ds-fast ${
-                    i === highlight ? "bg-ds-hover" : active ? "bg-ds-accent-soft/10" : ""
+                  className={`block w-full text-left px-3 py-1.5 text-[13px] transition-colors duration-ds-fast ${
+                    optDisabled
+                      ? "text-ds-text-3 opacity-55 cursor-not-allowed"
+                      : `text-ds-text-1 ${i === highlight ? "bg-ds-hover" : active ? "bg-ds-accent-soft/10" : ""}`
                   } ${active ? "font-medium" : ""}`}
                 >
                   {o.label}

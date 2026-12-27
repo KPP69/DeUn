@@ -69,6 +69,18 @@ export function fmtUsd(n: number | null | undefined, signed = false): string {
   return `$${abs}`;
 }
 
+
+/** Small-fee USD formatter: preserves 4-decimal precision for sub-cent fees (e.g. `$0.0023`),
+ * shows `<$0.0001` for microscopic non-zero fees, `$0.00` for zero, and `—` for missing values. */
+export function fmtFeeUsd(n: number | null | undefined): string {
+  if (n == null || !Number.isFinite(n)) return "—";
+  const abs = Math.abs(n);
+  if (abs === 0) return "$0.00";
+  if (abs < 0.0001) return n < 0 ? "<-$0.0001" : "<$0.0001";
+  if (abs < 0.01) return `${n < 0 ? "-" : ""}$${trimZeros(abs.toFixed(4))}`;
+  return fmtUsd(n);
+}
+
 /** Compact USD amount: `$3.41B` / `-$1.50M` / `$12.5K` / `$480` (N23a). */
 export function fmtUsdCompact(v: number | null | undefined): string {
   if (v == null || !Number.isFinite(v)) return "—";

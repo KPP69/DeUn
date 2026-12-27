@@ -10,10 +10,10 @@ export function KvCard({
   children: ReactNode;
 }) {
   return (
-    <div className="rounded-ds-sm border border-ds-line bg-ds-panel p-3 space-y-1.5">
-      <div className="flex items-center justify-between gap-2 pb-1.5 border-b border-ds-line/65">
-        <span className="text-xs font-semibold text-ds-text-1">{title}</span>
-        {sub && <span className="text-[11px] text-ds-text-3">{sub}</span>}
+    <div className="rounded-ds-sm border border-ds-line bg-ds-panel p-3 space-y-1.5 text-left min-w-0">
+      <div className="flex items-baseline gap-2 pb-1.5 border-b border-ds-line/65 min-w-0">
+        <span className="text-xs font-semibold text-ds-text-1 shrink-0">{title}</span>
+        {sub && <span className="text-[11px] text-ds-text-3 truncate">{sub}</span>}
       </div>
       {children}
     </div>
@@ -46,9 +46,11 @@ export function KvRow({
                 ? "text-ds-text-3"
                 : "text-ds-text-1";
   return (
-    <div className="flex items-baseline justify-between gap-2 text-xs">
+    <div className="grid grid-cols-[minmax(92px,auto)_1fr] items-baseline gap-x-3 text-xs text-left min-w-0">
       <span className="text-ds-text-3 shrink-0">{label}</span>
-      <span className={`num truncate ${valueCls}`} title={title ?? (typeof value === "string" ? value : undefined)}>{value}</span>
+      <span className={`num truncate min-w-0 ${valueCls}`} title={title ?? (typeof value === "string" ? value : undefined)}>
+        {value}
+      </span>
     </div>
   );
 }

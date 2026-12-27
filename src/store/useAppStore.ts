@@ -1,6 +1,7 @@
 import { create } from "zustand";
 import { api } from "../lib/tauri";
 import type { AppInfo } from "../lib/types";
+import { useStrategyUiStore } from "./useStrategyUiStore";
 
 export type PageKey = "account" | "strategy" | "trading" | "data" | "system";
 
@@ -8,14 +9,35 @@ let appInfoInFlight: Promise<void> | null = null;
 
 type S = {
   page: PageKey;
+  pendingNavPage: PageKey | null;
   setPage: (p: PageKey) => void;
+  requestPageChange: (p: PageKey) => void;
+  cancelPendingNav: () => void;
+  confirmPendingNav: () => void;
   appInfo: AppInfo | null;
   loadAppInfo: () => Promise<void>;
 };
 
 export const useAppStore = create<S>((set, get) => ({
   page: "trading",
-  setPage: (page) => set({ page }),
+  pendingNavPage: null,
+  setPage: (page) => set({ page, pendingNavPage: null }),
+  requestPageChange: (next) => {
+    const cur = get().page;
+    if (next === cur) return;
+    if (cur === "strategy" && useStrategyUiStore.getState().isEditingDirty()) {
+      set({ pendingNavPage: next });
+      return;
+    }
+    set({ page: next, pendingNavPage: null });
+  },
+  cancelPendingNav: () => set({ pendingNavPage: null }),
+  confirmPendingNav: () => {
+    const next = get().pendingNavPage;
+    if (!next) return;
+    useStrategyUiStore.getState().backToList();
+    set({ page: next, pendingNavPage: null });
+  },
   appInfo: null,
   loadAppInfo: async () => {
     if (get().appInfo !== null) return;

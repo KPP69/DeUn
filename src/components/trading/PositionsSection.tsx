@@ -761,7 +761,7 @@ export default function PositionsSection({
   const [pendingCancel, setPendingCancel] = useState<OrderInfo | null>(null);
   const [pendingStrategyClose, setPendingStrategyClose] = useState<StrategyView | null>(null);
   const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>({});
-  const nowMs = Date.now();
+  const [nowMs, setNowMs] = useState(() => Date.now());
   const toggleGroup = (key: string) => setCollapsedGroups((cur) => ({ ...cur, [key]: !cur[key] }));
 
   const groups = useMemo<Group[]>(() => {
@@ -777,6 +777,14 @@ export default function PositionsSection({
       a.strategy && !b.strategy ? -1 : !a.strategy && b.strategy ? 1 : a.key.localeCompare(b.key),
     );
   }, [positions, strategyFor]);
+
+  const hasRotationGroup = groups.some((g) => g.strategy?.kind === "rotation");
+  useEffect(() => {
+    if (!hasRotationGroup) return;
+    setNowMs(Date.now());
+    const t = setInterval(() => setNowMs(Date.now()), 30_000);
+    return () => clearInterval(t);
+  }, [hasRotationGroup]);
 
   return (
     <div className="space-y-3">

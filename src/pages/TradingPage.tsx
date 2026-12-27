@@ -1,9 +1,10 @@
-import { Suspense, lazy, useEffect, useLayoutEffect, useMemo, useState } from "react";
+import { Suspense, lazy, useLayoutEffect, useMemo, useState } from "react";
 import { RefreshButton, SegmentedControl, StatCard } from "../components/ui";
 import {
   useTradingData,
   type CloseTarget,
   type PositionRow,
+  type TradingSegment,
 } from "../hooks/useTradingData";
 import PositionsSection from "../components/trading/PositionsSection";
 
@@ -12,10 +13,9 @@ const OrdersSection = lazy(() => import("../components/trading/OrdersSection"));
 const ProtectionModal = lazy(() => import("../components/trading/ProtectionModal"));
 const StrategyRecordsSection = lazy(() => import("../components/trading/StrategyRecordsSection"));
 const TradesSection = lazy(() => import("../components/trading/TradesSection"));
-import { fmtUsd } from "../lib/format";
+import { fmtFeeUsd, fmtUsd } from "../lib/format";
+import type { TodayTradingSummary } from "../lib/types";
 import { useShellActions } from "../store/useShellActions";
-
-type Segment = "positions" | "open" | "records" | "fills";
 
 /** Canonical close reasons for automated rescue/flatten records (synced with StrategyRecordsSection REASON_LABEL). */
 export const RESCUE_CLOSE_REASONS = new Set(["orphan_flatten", "imbalance_reconcile"]);
@@ -53,9 +53,6 @@ export function formatTodayRealizedCard(stats: {
   roundCount: number;
   rescueCount: number;
   hasRecords: boolean;
-  unrealized: number;
-  rotationFunding: number;
-  hasRotation: boolean;
 }): { value: string; tone: "default" | "profit" | "loss"; sub: string } {
   return {
     value: stats.hasRecords ? fmtUsd(stats.realized, true) : fmtUsd(0),
@@ -65,13 +62,41 @@ export function formatTodayRealizedCard(stats: {
           ? "profit"
           : "loss"
         : "default",
-    sub: `今日 ${stats.roundCount} 轮 · ${stats.rescueCount} 次补平 · 未实现 ${fmtUsd(stats.unrealized, true)}${stats.hasRotation ? ` (费率 ${fmtUsd(stats.rotationFunding, true)})` : ""}`,
+    sub: `今日 ${stats.roundCount} 轮 · ${stats.rescueCount} 次补平`,
+  };
+}
+
+export function formatTodayVolumeCard(summary: TodayTradingSummary | null): { value: string; sub: string } {
+  if (!summary) {
+    return { value: fmtUsd(0), sub: "今日暂无成交" };
+  }
+  const volume = Number.isFinite(summary.volumeUsd) ? summary.volumeUsd : 0;
+  const fillCount = Math.max(0, summary.fillCount);
+  if (fillCount === 0) {
+    return { value: fmtUsd(volume), sub: "今日暂无成交" };
+  }
+  if (summary.feeKnownCount === 0 && summary.feeMissingCount > 0) {
+    return {
+      value: fmtUsd(volume),
+      sub: `${fillCount} 笔 · 手续费 —（交易所未回报）`,
+    };
+  }
+  const feeText = fmtFeeUsd(summary.totalFeeUsd);
+  const avgFeeBps =
+    summary.feeKnownVolumeUsd > 0 && Number.isFinite(summary.totalFeeUsd)
+      ? (summary.totalFeeUsd / summary.feeKnownVolumeUsd) * 10_000
+      : null;
+  const bpsPart = avgFeeBps != null && Number.isFinite(avgFeeBps) ? ` (${avgFeeBps.toFixed(1)} bps)` : "";
+  const missingPart = summary.feeMissingCount > 0 ? ` · ${summary.feeMissingCount} 笔未回报` : "";
+  return {
+    value: fmtUsd(volume),
+    sub: `${fillCount} 笔 · 费 ${feeText}${bpsPart}${missingPart}`,
   };
 }
 
 export default function TradingPage() {
-  const [segment, setSegment] = useState<Segment>("positions");
-  const data = useTradingData();
+  const [segment, setSegment] = useState<TradingSegment>("positions");
+  const data = useTradingData(segment);
   const [closeTarget, setCloseTarget] = useState<CloseTarget | null>(null);
   const [protectTarget, setProtectTarget] = useState<PositionRow | null>(null);
   const [expandedKey, setExpandedKey] = useState<string | null>(null);
@@ -82,17 +107,24 @@ export default function TradingPage() {
     () => [
       { value: "positions", label: "持仓", count: data.positions.length },
       { value: "open", label: "委托", count: data.openOrders.length },
-      { value: "records", label: "策略记录", count: data.strategyRecords.length },
-      { value: "fills", label: "成交", count: data.fills.length },
+      { value: "records", label: "策略记录", count: data.strategyRecordsLoaded ? data.strategyRecords.length : undefined },
+      { value: "fills", label: "成交", count: data.fillsLoaded ? data.fills.length : undefined },
     ],
-    [data.positions.length, data.openOrders.length, data.strategyRecords.length, data.fills.length],
+    [
+      data.positions.length,
+      data.openOrders.length,
+      data.strategyRecordsLoaded,
+      data.strategyRecords.length,
+      data.fillsLoaded,
+      data.fills.length,
+    ],
   );
 
   useLayoutEffect(() => {
     register("trading", {
       left: (
         <>
-          <SegmentedControl ariaLabel="交易视图" options={segmentOptions} value={segment} onChange={(v) => setSegment(v as Segment)} />
+          <SegmentedControl ariaLabel="交易视图" options={segmentOptions} value={segment} onChange={(v) => setSegment(v as TradingSegment)} />
           <RefreshButton loading={data.manualRefreshing} onClick={data.refreshManual} />
         </>
       ),
@@ -100,62 +132,76 @@ export default function TradingPage() {
     return () => unregister("trading");
   }, [register, unregister, segment, segmentOptions, data.manualRefreshing, data.refreshManual]);
 
-  const [dayKey, setDayKey] = useState(() => new Date().toDateString());
-  useEffect(() => {
-    const t = setInterval(() => {
-      const next = new Date().toDateString();
-      setDayKey((prev) => (prev === next ? prev : next));
-    }, 60_000);
-    return () => clearInterval(t);
-  }, []);
-
-  const stats = useMemo(() => {
-    const startMs = new Date().setHours(0, 0, 0, 0);
-    let volume = 0, fees = 0, fillCount = 0, rotationFunding = 0;
-    for (const f of data.fills) {
-      if (f.timestamp < startMs) continue;
-      volume += Math.abs(f.price * f.quantity);
-      const cur = (f.feeCurrency ?? "").trim().toUpperCase();
-      if (f.fee != null && Number.isFinite(f.fee) && (cur === "" || ["USD", "USDC", "USDT", "USDG", "AUSD"].includes(cur))) fees += f.fee;
-      fillCount++;
-    }
-    const { realized, roundCount, rescueCount, hasRecords } = summarizeTodayStrategyRecords(
-      data.strategyRecords,
-      startMs,
-    );
+  const unrealizedStats = useMemo(() => {
+    let rotationFunding = 0;
     const seenRotationIds = new Set<string>();
     const priceUnrealized = data.positions.reduce((s, p) => {
       const strat = data.strategyFor(p.accountId, p.symbol);
-      if (strat?.kind === "rotation" && !seenRotationIds.has(strat.id)) {
+      if (
+        strat?.kind === "rotation" &&
+        strat.rotationLive != null &&
+        Number.isFinite(strat.rotationLive.accruedFundingUsd) &&
+        !seenRotationIds.has(strat.id)
+      ) {
         seenRotationIds.add(strat.id);
-        const rawFund = strat.rotationLive?.accruedFundingUsd ?? 0;
-        if (Number.isFinite(rawFund)) rotationFunding += rawFund;
+        rotationFunding += strat.rotationLive.accruedFundingUsd;
       }
-      return s + p.unrealizedPnl;
+      return s + (Number.isFinite(p.unrealizedPnl) ? p.unrealizedPnl : 0);
     }, 0);
+    const total = priceUnrealized + rotationFunding;
+    const hasPositions = data.positions.length > 0;
+    const tone: "default" | "profit" | "loss" =
+      hasPositions && Math.abs(total) >= 0.005 ? (total > 0 ? "profit" : "loss") : "default";
+    const sub = !hasPositions
+      ? "当前空仓"
+      : `${data.positions.length} 条持仓${seenRotationIds.size > 0 ? ` · 含费率 ${fmtUsd(rotationFunding, true)}` : ""}`;
     return {
-      volume, fees, fillCount, realized, roundCount, rescueCount, hasRecords,
-      unrealized: priceUnrealized + rotationFunding,
-      rotationFunding,
-      hasRotation: seenRotationIds.size > 0,
+      value: hasPositions ? fmtUsd(total, true) : fmtUsd(0),
+      tone,
+      sub,
     };
-  }, [data.fills, data.strategyRecords, data.positions, data.strategyFor, dayKey]);
+  }, [data.positions, data.strategyFor]);
 
-  const realizedCard = formatTodayRealizedCard(stats);
+  const realizedCard = useMemo(() => {
+    const s = data.todaySummary;
+    if (s) {
+      return formatTodayRealizedCard({
+        realized: Number.isFinite(s.realizedPnlUsd) ? s.realizedPnlUsd : 0,
+        roundCount: Math.max(0, s.roundCount),
+        rescueCount: Math.max(0, s.rescueCount),
+        hasRecords: s.roundCount + s.rescueCount > 0,
+      });
+    }
+    const startMs = new Date().setHours(0, 0, 0, 0);
+    return formatTodayRealizedCard(summarizeTodayStrategyRecords(data.strategyRecords, startMs));
+  }, [data.todaySummary, data.strategyRecords]);
+
+  const volumeCard = useMemo(() => formatTodayVolumeCard(data.todaySummary), [data.todaySummary]);
   const sharedListProps = { loading: data.listsLoading, error: data.listsError, onRetry: data.refresh, venueName: data.venueName };
 
   return (
     <div className="flex flex-col">
       <div className="grid grid-cols-3 gap-3 mb-4">
-        <StatCard title="今日成交额" value={fmtUsd(stats.volume)} sub={`今日成交 ${stats.fillCount} 笔`} compact />
         <StatCard
-          title="今日已实现盈亏"
+          title="持仓浮盈"
+          value={unrealizedStats.value}
+          sub={unrealizedStats.sub}
+          tone={unrealizedStats.tone}
+          compact
+        />
+        <StatCard
+          title="今日已结案"
           value={realizedCard.value}
           sub={realizedCard.sub}
           tone={realizedCard.tone}
           compact
         />
-        <StatCard title="今日手续费" value={fmtUsd(stats.fees)} sub="按今日成交累计" compact />
+        <StatCard
+          title="今日成交额"
+          value={volumeCard.value}
+          sub={volumeCard.sub}
+          compact
+        />
       </div>
 
       {segment === "positions" && (

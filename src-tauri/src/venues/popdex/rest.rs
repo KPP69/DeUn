@@ -120,24 +120,36 @@ pub(crate) enum ParsedPopdexPosition {
 }
 
 /// Parse one PopDEX futures position JSON item.
-pub(crate) fn parse_position_item(p: &Value) -> Option<ParsedPopdexPosition> {
+/// Returns `Ok(None)` for non-Futures items and `Err` on malformed Futures rows (fail-closed).
+pub(crate) fn parse_position_item(p: &Value) -> Result<Option<ParsedPopdexPosition>, String> {
     let cat = p["category"].as_str().unwrap_or("Futures");
     if !cat.eq_ignore_ascii_case("Futures") {
-        return None;
+        return Ok(None);
     }
     let symbol = p["symbol"].as_str().unwrap_or("").trim().to_string();
     if symbol.is_empty() {
-        return None;
+        return Err("PopDEX 持仓缺少合法 symbol".to_string());
     }
-    let qty = parse_finite_f64(&p["holdQty"]).unwrap_or(0.0).abs();
+    let raw_qty = parse_finite_f64(&p["holdQty"]).ok_or_else(|| {
+        format!(
+            "PopDEX 持仓 {symbol} 缺少合法 holdQty: {}",
+            p["holdQty"]
+        )
+    })?;
+    let qty = raw_qty.abs();
     let side_opt = parse_position_side(&p["positionSide"]);
     if qty <= 0.0 {
-        return Some(ParsedPopdexPosition::Closed {
+        return Ok(Some(ParsedPopdexPosition::Closed {
             symbol,
             side: side_opt,
-        });
+        }));
     }
-    let side = side_opt?;
+    let side = side_opt.ok_or_else(|| {
+        format!(
+            "PopDEX 持仓 {symbol} 缺少合法 positionSide: {}",
+            p["positionSide"]
+        )
+    })?;
     let entry_price = parse_finite_f64(&p["avgOpenPrice"]).unwrap_or(0.0);
     let mark_price = parse_finite_f64(&p["markPrice"]).unwrap_or(entry_price);
     let unrealized_pnl = parse_finite_f64(&p["unPnl"]).unwrap_or(0.0);
@@ -149,7 +161,7 @@ pub(crate) fn parse_position_item(p: &Value) -> Option<ParsedPopdexPosition> {
         .map(|m| m.eq_ignore_ascii_case("Isolated"));
     let cum_funding_usd = parse_finite_f64(&p["fundingFee"]);
 
-    Some(ParsedPopdexPosition::Active(LivePosition {
+    Ok(Some(ParsedPopdexPosition::Active(LivePosition {
         symbol,
         side,
         qty,
@@ -161,7 +173,20 @@ pub(crate) fn parse_position_item(p: &Value) -> Option<ParsedPopdexPosition> {
         is_isolated,
         leverage,
         cum_funding_usd,
-    }))
+    })))
+}
+
+/// Case-insensitive check that a parsed PopDEX order actually belongs to `cloid` / `clean`.
+pub(crate) fn matches_popdex_cloid(order: &Order, cloid: &str, clean: &str) -> bool {
+    let raw = cloid.trim();
+    let order_cloid = order.client_order_id.trim();
+    let order_id = order.order_id.trim();
+    (!order_cloid.is_empty()
+        && (order_cloid.eq_ignore_ascii_case(clean)
+            || (!raw.is_empty() && order_cloid.eq_ignore_ascii_case(raw))))
+        || (!order_id.is_empty()
+            && (order_id.eq_ignore_ascii_case(clean)
+                || (!raw.is_empty() && order_id.eq_ignore_ascii_case(raw))))
 }
 
 /// Detect whether a PopDEX order JSON payload represents a plan / trigger / TP-SL order.
@@ -199,7 +224,7 @@ pub(crate) fn parse_account_snapshot(
     let mut pnl_sum = 0.0;
     if let Some(arr) = pos_data.as_array() {
         for p in arr {
-            if let Some(ParsedPopdexPosition::Active(pos)) = parse_position_item(p) {
+            if let Some(ParsedPopdexPosition::Active(pos)) = parse_position_item(p)? {
                 pnl_sum += pos.unrealized_pnl;
                 positions.push(pos);
             }
@@ -701,10 +726,16 @@ impl PopdexAdapter {
 
     pub(crate) async fn fetch_plan_orders_cached(&self) -> VenueResult<Vec<Order>> {
         const PLAN_ORDERS_CACHE_TTL: Duration = Duration::from_secs(2);
+        const PLAN_ORDERS_EMPTY_TTL: Duration = Duration::from_millis(250);
         {
             let guard = crate::core::util::lock_recover(&self.plan_orders_cache);
             if let Some((ts, list)) = guard.as_ref() {
-                if ts.elapsed() < PLAN_ORDERS_CACHE_TTL {
+                let ttl = if list.is_empty() {
+                    PLAN_ORDERS_EMPTY_TTL
+                } else {
+                    PLAN_ORDERS_CACHE_TTL
+                };
+                if ts.elapsed() < ttl {
                     return Ok(list.clone());
                 }
             }
@@ -777,7 +808,9 @@ impl PopdexAdapter {
                 Ok(data) => {
                     if data.is_object() {
                         if let Some(o) = parse_order_item(data, &self.account_id, "popdex") {
-                            return Ok(order_to_info(&o));
+                            if matches_popdex_cloid(&o, cloid, &clean) {
+                                return Ok(order_to_info(&o));
+                            }
                         }
                     }
                 }
@@ -803,10 +836,12 @@ impl PopdexAdapter {
             Ok(v) => match unwrap_rest_data(&v, "history/orders") {
                 Ok(data) => {
                     if let Some(arr) = data.as_array() {
-                        if let Some(first) = arr.first() {
-                            if let Some(o) = parse_order_item(first, &self.account_id, "popdex") {
-                                return Ok(order_to_info(&o));
-                            }
+                        if let Some(o) = arr
+                            .iter()
+                            .filter_map(|item| parse_order_item(item, &self.account_id, "popdex"))
+                            .find(|o| matches_popdex_cloid(o, cloid, &clean))
+                        {
+                            return Ok(order_to_info(&o));
                         }
                     }
                 }
@@ -827,10 +862,7 @@ impl PopdexAdapter {
         match self.fetch_plan_orders_cached().await {
             Ok(plans) => {
                 for o in plans {
-                    if o.client_order_id == clean
-                        || o.client_order_id == cloid
-                        || (!o.order_id.is_empty() && o.order_id == clean)
-                    {
+                    if matches_popdex_cloid(&o, cloid, &clean) {
                         return Ok(order_to_info(&o));
                     }
                 }

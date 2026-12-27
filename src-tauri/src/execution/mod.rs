@@ -428,13 +428,13 @@ pub fn preflight_validate_open_pair(
         .cached_leverage(leg_a.account_id, leg_a.symbol)
         .filter(|&lv| lv > 0)
         .map(f64::from)
-        .unwrap_or(5.0);
+        .unwrap_or(1.0);
     let lev_b = deps
         .sync
         .cached_leverage(leg_b.account_id, leg_b.symbol)
         .filter(|&lv| lv > 0)
         .map(f64::from)
-        .unwrap_or(5.0);
+        .unwrap_or(1.0);
     let req_a = (leg_a.quantity * leg_a.price) / lev_a;
     let req_b = (leg_b.quantity * leg_b.price) / lev_b;
     let total_req = req_a + req_b;
@@ -1304,7 +1304,11 @@ pub fn aggressive_flatten_price(
     fallback_px: f64,
     slippage_bps: f64,
 ) -> f64 {
-    let slip = slippage_bps / 10_000.0;
+    let slip = if slippage_bps.is_finite() && slippage_bps > 0.0 {
+        (slippage_bps / 10_000.0).min(0.9999)
+    } else {
+        0.0
+    };
     if close_side == "buy" {
         let base = book
             .and_then(|b| b.asks.first().map(|l| l.0))
@@ -1527,7 +1531,8 @@ pub async fn flatten_leg_with_steps(
         }
     }
     Err(format!(
-        "敞口补平 4 档滑点后仍余 {} 未成交（最近错误：{}）",
+        "敞口补平 {} 档滑点后仍余 {} 未成交（最近错误：{}）",
+        slippage_steps_bps.len(),
         crate::core::util::fmt_num(remaining),
         last_err.unwrap_or_else(|| "IOC 未完全成交".to_string())
     ))
@@ -2450,13 +2455,13 @@ pub async fn cancel_order(
 /// `trigger_px.is_some()`, `is_position_tpsl`, or `origin.starts_with("protect:")`)
 /// are excluded so pre-close / pre-reconcile / manual-close calls never strip SL/TP
 /// protection. When `include_protect` is `true`, all non-terminal orders are canceled.
-/// Returns the count of cancel attempts made.
-pub async fn cancel_open_orders_for_leg_with_protect(
+/// Cancel all matching open orders on `(account_id, symbol)` and return `(attempted, all_ok)`.
+pub async fn cancel_open_orders_for_leg_with_status(
     deps: &ExecDeps,
     account_id: &str,
     symbol: &str,
     include_protect: bool,
-) -> usize {
+) -> (usize, bool) {
     let targets: Vec<(String, String)> = deps
         .orders
         .list_open()
@@ -2489,10 +2494,25 @@ pub async fn cancel_open_orders_for_leg_with_protect(
                 include_protect,
                 "cancel_open_orders_for_leg failed: {e}"
             );
+            false
+        } else {
+            true
         }
     });
-    futures_util::future::join_all(futs).await;
-    attempted
+    let results = futures_util::future::join_all(futs).await;
+    let all_ok = results.into_iter().all(|ok| ok);
+    (attempted, all_ok)
+}
+
+pub async fn cancel_open_orders_for_leg_with_protect(
+    deps: &ExecDeps,
+    account_id: &str,
+    symbol: &str,
+    include_protect: bool,
+) -> usize {
+    cancel_open_orders_for_leg_with_status(deps, account_id, symbol, include_protect)
+        .await
+        .0
 }
 
 /// Cancel all non-terminal non-protective orders on `(account_id, symbol)` regardless of
@@ -5803,12 +5823,24 @@ mod prop_tests {
         };
         assert!(crate::execution::preflight_validate_open_pair(&deps, &leg_main, &leg_other).is_ok());
 
-        let leg_main_ok = crate::execution::OpenLegPreflight {
+        // With unknown leverage (conservative 1.0x fallback), $20 + $20 = $40 > $10 budget must fail closed.
+        let leg_main_over = crate::execution::OpenLegPreflight {
             quantity: 0.00025,
             ..leg_main
         };
-        let leg_ent_ok = crate::execution::OpenLegPreflight {
+        let leg_ent_over = crate::execution::OpenLegPreflight {
             quantity: 0.00025,
+            ..leg_ent
+        };
+        assert!(crate::execution::preflight_validate_open_pair(&deps, &leg_main_over, &leg_ent_over).is_err());
+
+        // Within 1.0x conservative budget ($4 + $4 = $8 <= $10), pair passes.
+        let leg_main_ok = crate::execution::OpenLegPreflight {
+            quantity: 0.00005,
+            ..leg_main
+        };
+        let leg_ent_ok = crate::execution::OpenLegPreflight {
+            quantity: 0.00005,
             ..leg_ent
         };
         assert!(crate::execution::preflight_validate_open_pair(&deps, &leg_main_ok, &leg_ent_ok).is_ok());

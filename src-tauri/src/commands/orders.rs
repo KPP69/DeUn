@@ -158,6 +158,17 @@ pub fn list_order_fills(
     rows
 }
 
+#[tauri::command]
+pub async fn get_today_trading_summary(
+    state: State<'_, Arc<AppState>>,
+    start_ms: i64,
+) -> Result<crate::data_engine::TodayTradingSummary, String> {
+    if start_ms < 0 {
+        return Err("start_ms 不能为负数".to_string());
+    }
+    state.db.get_today_trading_summary_async(start_ms).await
+}
+
 #[cfg(test)]
 mod tests {
     use super::{validate_account_and_symbol, validate_account_id};

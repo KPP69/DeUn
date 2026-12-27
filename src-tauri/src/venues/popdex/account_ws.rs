@@ -41,6 +41,8 @@ impl PopdexAdapter {
             return Ok(None);
         }
         let Ok(v) = serde_json::from_str::<Value>(trimmed) else {
+            tracing::warn!(account_id = %self.account_id, "PopDEX 私有 WS 收到非法 JSON 帧，触发 REST 校准");
+            self.wake_sync();
             return Ok(None);
         };
         if v.get("event").and_then(|e| e.as_str()) == Some("error") {
@@ -155,10 +157,22 @@ impl PopdexAdapter {
                 } else {
                     Vec::new()
                 };
-                let parsed: Vec<super::rest::ParsedPopdexPosition> = items
-                    .into_iter()
-                    .filter_map(super::rest::parse_position_item)
-                    .collect();
+                let mut parsed = Vec::with_capacity(items.len());
+                let mut had_parse_err = false;
+                for item in items {
+                    match super::rest::parse_position_item(item) {
+                        Ok(Some(pos)) => parsed.push(pos),
+                        Ok(None) => {}
+                        Err(e) => {
+                            had_parse_err = true;
+                            tracing::warn!(account_id = %self.account_id, "PopDEX 私有 WS 持仓行解析失败：{e}");
+                        }
+                    }
+                }
+                if had_parse_err {
+                    self.wake_sync();
+                    return Ok(None);
+                }
                 if !parsed.is_empty() {
                     let recv = std::time::Instant::now();
                     let rest_ok = self.rest_ok.load(std::sync::atomic::Ordering::SeqCst);
@@ -263,8 +277,8 @@ impl PrivateWsHandler for PopdexAdapter {
         self.poll_account_force().await;
     }
 
-    async fn build_subscriptions(&self) -> Vec<String> {
-        vec![build_account_subscribe_frame(&self.wallet_hex)]
+    async fn build_subscriptions(&self) -> Result<Vec<String>, String> {
+        Ok(vec![build_account_subscribe_frame(&self.wallet_hex)])
     }
 
     fn on_ws_text_frame(&self, text: &str) -> Result<Option<String>, (String, bool)> {

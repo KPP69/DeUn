@@ -897,6 +897,36 @@ pub fn save_rotation_strategy(
 ) -> Result<SaveStrategyResult, String> {
     input.params.validate()?;
     validate_legs(sync, db, &input.leg_a, &input.leg_b)?;
+    {
+        use rotation::MakerLegMode;
+        let a_post_only = crate::venues::by_id(&input.leg_a.exchange_id)
+            .map(|v| v.capabilities().post_only_orders)
+            .unwrap_or(true);
+        let b_post_only = crate::venues::by_id(&input.leg_b.exchange_id)
+            .map(|v| v.capabilities().post_only_orders)
+            .unwrap_or(true);
+        match input.params.maker_leg_mode {
+            MakerLegMode::LegA if !a_post_only => {
+                return Err(format!(
+                    "A 腿交易所（{}）不支持 post_only 挂单，请选择「自动低费」或其他模式",
+                    input.leg_a.exchange_id
+                ));
+            }
+            MakerLegMode::LegB if !b_post_only => {
+                return Err(format!(
+                    "B 腿交易所（{}）不支持 post_only 挂单，请选择「自动低费」或其他模式",
+                    input.leg_b.exchange_id
+                ));
+            }
+            MakerLegMode::BothMaker if !a_post_only || !b_post_only => {
+                return Err(
+                    "所选交易所不支持双腿 post_only 挂单，请选择「自动低费」或其他模式"
+                        .to_string(),
+                );
+            }
+            _ => {}
+        }
+    }
     let _cfg_guard = strategy_cfg_lock();
     let mut list = load_strategies_unlocked(db)?;
     let now = now_ms();

@@ -1425,13 +1425,17 @@ pub(crate) trait AccountWsLifecycle {
             let st = self.ws_state_lock().lock().unwrap_or_else(|e| e.into_inner());
             (st.is_healthy(), st.degraded)
         };
-        let ok = rest_ok || ws_healthy;
         let source_static: &'static str = if ws_healthy { "ws" } else { "rest" };
         let published = {
             let mut map = crate::core::util::write_recover(self.live_map_ref());
             if !self.ws_running_flag().load(Ordering::Acquire) {
                 return;
             }
+            let baseline_ok = rest_ok
+                || map
+                    .get(self.ws_account_id())
+                    .is_some_and(|e| e.status == "connected" && !e.degraded && e.ts > 0);
+            let ok = (rest_ok || ws_healthy) && baseline_ok;
             let prev_err = self
                 .last_error_lock()
                 .lock()
@@ -1740,7 +1744,9 @@ impl VenueBase {
             let st = self.ws_state.lock().unwrap_or_else(|e| e.into_inner());
             (st.is_healthy(), st.degraded)
         };
-        let ok = self.rest_ok.load(Ordering::SeqCst) || ws_healthy;
+        let rest_ok = self.rest_ok.load(Ordering::SeqCst);
+        let baseline_ok = rest_ok || crate::core::util::lock_recover(&self.last_poll).is_some();
+        let ok = (rest_ok || ws_healthy) && baseline_ok;
         let error = self.last_error.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let status = crate::core::util::live_status(ok, error.is_some()).to_string();
         let live = crate::core::types::AccountLive {
@@ -1778,7 +1784,9 @@ impl VenueBase {
             let st = self.ws_state.lock().unwrap_or_else(|e| e.into_inner());
             (st.is_healthy(), st.degraded)
         };
-        let ok = self.rest_ok.load(Ordering::SeqCst) || ws_healthy;
+        let rest_ok = self.rest_ok.load(Ordering::SeqCst);
+        let baseline_ok = rest_ok || crate::core::util::lock_recover(&self.last_poll).is_some();
+        let ok = (rest_ok || ws_healthy) && baseline_ok;
         let error = self.last_error.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let status = crate::core::util::live_status(ok, error.is_some()).to_string();
         let latency_ms = latency_ms_from(&self.last_rest_rtt);
@@ -2021,7 +2029,6 @@ impl VenueBase {
         if !force && !rest_poll_backoff_allows(&backoff_key) {
             return;
         }
-        *crate::core::util::lock_recover(&self.last_poll) = Some(Instant::now());
         let started = Instant::now();
         let res = fetch().await;
         if !self.running.load(Ordering::Acquire) {
@@ -2029,6 +2036,7 @@ impl VenueBase {
         }
         match res {
             Ok(val) => {
+                *crate::core::util::lock_recover(&self.last_poll) = Some(Instant::now());
                 rest_poll_record_ok(&backoff_key);
                 on_ok(val, started);
             }
@@ -2212,7 +2220,7 @@ pub(crate) trait PrivateWsHandler:
         )
         .await;
     }
-    async fn build_subscriptions(&self) -> Vec<String>;
+    async fn build_subscriptions(&self) -> Result<Vec<String>, String>;
     fn on_ws_text_frame(&self, text: &str) -> Result<Option<String>, (String, bool)>;
     fn on_ws_control_frame(&self) {
         self.note_ws_heartbeat();
@@ -2334,11 +2342,15 @@ async fn run_private_ws_once<H: PrivateWsHandler>(
     if !h.on_ws_connected(&mut ws).await? {
         return Ok(());
     }
+    let subs = h
+        .build_subscriptions()
+        .await
+        .map_err(|e| (format!("账户 WS 构建订阅失败：{e}"), false))?;
     {
         let mut st = h.ws_state_lock().lock().unwrap_or_else(|e| e.into_inner());
         st.on_connect(Instant::now());
     }
-    for sub in h.build_subscriptions().await {
+    for sub in subs {
         crate::net::ws::ws_send_timeout(&mut ws, Message::Text(sub.into()))
             .await
             .map_err(|e| (format!("账户 WS 订阅失败：{e}"), false))?;

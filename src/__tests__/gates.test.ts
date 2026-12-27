@@ -913,4 +913,37 @@ describe("Frontend repo-wide static & design gates", () => {
     expect(src).toContain("单趟预估净亏");
     expect(src).toContain("minTrip < 0");
   });
+
+  it("static_account_summary_no_useshallow_loop_gate: AccountSummaryStrip never wraps summarizeAccounts in useShallow", () => {
+    const accPath = fileURLToPath(new URL("../pages/AccountPage.tsx", import.meta.url));
+    const src = readFileSync(accPath, "utf8");
+    expect(src).not.toMatch(/useShallow\s*\(\s*\([^)]*\)\s*=>\s*summarizeAccounts/);
+    expect(src).toMatch(/useMemo\s*\(\s*\(\)\s*=>\s*summarizeAccounts\(accounts,\s*live\)/);
+  });
+
+  it("static_select_dropdown_search_skips_disabled_gate: SelectDropdown search resets highlight to first enabled option", () => {
+    const ddPath = fileURLToPath(new URL("../components/ui/SelectDropdown.tsx", import.meta.url));
+    const src = readFileSync(ddPath, "utf8");
+    expect(src).not.toMatch(/setQuery\(e\.target\.value\);\s*setHighlight\(0\)/);
+    expect(src).toMatch(/nextVisible\.findIndex\(\(o\)\s*=>\s*!o\.disabled\)/);
+  });
+
+  it("static_strategy_silent_refresh_isolation_gate: 15s silent refresh never increments manual analyzeReqIdRef", () => {
+    const spPath = fileURLToPath(new URL("../pages/StrategyPage.tsx", import.meta.url));
+    const src = readFileSync(spPath, "utf8");
+    const intervalStart = src.indexOf("setInterval(() => {");
+    expect(intervalStart).toBeGreaterThan(-1);
+    const intervalBlock = src.slice(intervalStart, intervalStart + 900);
+    expect(intervalBlock).toContain("manualAnalyzeInFlightRef.current");
+    expect(intervalBlock).not.toContain("++analyzeReqIdRef.current");
+  });
+
+  it("static_statcard_width_and_hashchange_guard_gate: StatCard keeps w-full inside Tooltip and hashchange respects dirty guard", () => {
+    const statPath = fileURLToPath(new URL("../components/ui/StatCard.tsx", import.meta.url));
+    const statSrc = readFileSync(statPath, "utf8");
+    expect(statSrc).toContain("w-full bg-ds-panel");
+    const appPath = fileURLToPath(new URL("../App.tsx", import.meta.url));
+    const appSrc = readFileSync(appPath, "utf8");
+    expect(appSrc).toMatch(/onHashChange[\s\S]*?requestPageChange\(/);
+  });
 });

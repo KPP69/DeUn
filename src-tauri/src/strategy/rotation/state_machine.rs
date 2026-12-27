@@ -825,8 +825,8 @@ pub fn step(
             }
 
             // 6b. Ω fee-elastic early profit-taking (`G_target(C_rt) = C_rt + 0.80 + 0.14 * C_rt`).
-            //     Fails closed without executable L2 close PnL; fires with `urgent = true` so
-            //     it executes immediately without entering basis timing wait.
+            //     Fails closed without executable L2 close PnL; fires with `urgent = false` so
+            //     exit still respects reversible L2 re-verification before firing.
             if legs.has_executable_close_pnl {
                 if let Some(target_bps) = legs.elastic_tp_bps {
                     if target_bps.is_finite()

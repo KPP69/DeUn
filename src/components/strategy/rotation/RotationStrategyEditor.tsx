@@ -156,6 +156,38 @@ export default function RotationStrategyEditor({
     accounts, usedAccountIds, tradable, names,
   });
 
+  const supportsPostOnly = (exId: string) => {
+    if (!exId) return true;
+    const schema = tradable.find((t) => t.id === exId);
+    return schema ? schema.capabilities.postOnlyOrders : true;
+  };
+  const aSupportsPostOnly = supportsPostOnly(rotDraft.exA);
+  const bSupportsPostOnly = supportsPostOnly(rotDraft.exB);
+  const makerLegUnsupportedReason = (mode: MakerLegMode, aOk: boolean, bOk: boolean, exA: string, exB: string): string | null => {
+    if (mode === "LegA" && !aOk) return `${names[exA] ?? exA} 不支持 Post-Only 挂单`;
+    if (mode === "LegB" && !bOk) return `${names[exB] ?? exB} 不支持 Post-Only 挂单`;
+    if (mode === "BothMaker" && (!aOk || !bOk)) {
+      const missing = [!aOk ? (names[exA] ?? exA) : null, !bOk ? (names[exB] ?? exB) : null].filter(Boolean).join(" / ");
+      return `${missing} 不支持 Post-Only 挂单`;
+    }
+    return null;
+  };
+  const makerLegOptions = useMemo(
+    () =>
+      MAKER_LEG_OPTIONS.map((opt) => {
+        const reason = makerLegUnsupportedReason(opt.value, aSupportsPostOnly, bSupportsPostOnly, rotDraft.exA, rotDraft.exB);
+        return reason ? { ...opt, disabled: true, title: reason } : opt;
+      }),
+    [aSupportsPostOnly, bSupportsPostOnly, rotDraft.exA, rotDraft.exB, names],
+  );
+  const legacyMakerWarning = makerLegUnsupportedReason(
+    rotDraft.makerLegMode,
+    aSupportsPostOnly,
+    bSupportsPostOnly,
+    rotDraft.exA,
+    rotDraft.exB,
+  );
+
   const parsedMargin = Number(rotDraft.params.marginPerLegUsd);
   const requiredMarginUsd = Number.isFinite(parsedMargin) && parsedMargin > 0 ? parsedMargin * 1.05 : null;
   const lockedBadge = instance?.activeSymbol ? `自动选标的 — 当前锁定：${displaySymbol(instance.activeSymbol)}` : "自动选标的";
@@ -172,10 +204,15 @@ export default function RotationStrategyEditor({
             <p className="text-xs leading-snug text-ds-text-3 mt-0.5 mb-1">优先以 Post-Only 挂单执行的一侧</p>
           </div>
           <SelectDropdown
-            options={MAKER_LEG_OPTIONS}
+            options={makerLegOptions}
             value={rotDraft.makerLegMode}
             onChange={(v) => patchRot({ makerLegMode: v as MakerLegMode })}
           />
+          {legacyMakerWarning && (
+            <span className="mt-1 block text-xs text-ds-warn">
+              当前配置「{legacyMakerWarning}」，建议改选「自动低费腿」或「双腿吃单 IOC」
+            </span>
+          )}
         </div>
       ),
     },
@@ -198,10 +235,50 @@ export default function RotationStrategyEditor({
       onPromptAnalyze={() => setConfirmDiscard("analyze")}
       formBodyRef={formBodyRef}
       requiredMarginUsd={requiredMarginUsd}
-      onExchangeAChange={(v) => patchRot({ exA: v, accA: "" })}
-      onAccountAChange={(v) => patchRot({ accA: v })}
-      onExchangeBChange={(v) => patchRot({ exB: v, accB: "" })}
-      onAccountBChange={(v) => patchRot({ accB: v })}
+      onExchangeAChange={(v) => {
+        const nextAOk = supportsPostOnly(v);
+        const invalid = makerLegUnsupportedReason(rotDraft.makerLegMode, nextAOk, bSupportsPostOnly, v, rotDraft.exB) != null;
+        patchRot({ exA: v, accA: "", ...(invalid ? { makerLegMode: "AutoLowFee" } : {}) });
+        setErrors((e) => {
+          if (!e.accA && !e.legA) return e;
+          const next = { ...e };
+          delete next.accA;
+          delete next.legA;
+          return next;
+        });
+      }}
+      onAccountAChange={(v) => {
+        patchRot({ accA: v });
+        setErrors((e) => {
+          if (!e.accA && !e.legA) return e;
+          const next = { ...e };
+          delete next.accA;
+          delete next.legA;
+          return next;
+        });
+      }}
+      onExchangeBChange={(v) => {
+        const nextBOk = supportsPostOnly(v);
+        const invalid = makerLegUnsupportedReason(rotDraft.makerLegMode, aSupportsPostOnly, nextBOk, rotDraft.exA, v) != null;
+        patchRot({ exB: v, accB: "", ...(invalid ? { makerLegMode: "AutoLowFee" } : {}) });
+        setErrors((e) => {
+          if (!e.accB && !e.legB) return e;
+          const next = { ...e };
+          delete next.accB;
+          delete next.legB;
+          return next;
+        });
+      }}
+      onAccountBChange={(v) => {
+        patchRot({ accB: v });
+        setErrors((e) => {
+          if (!e.accB && !e.legB) return e;
+          const next = { ...e };
+          delete next.accB;
+          delete next.legB;
+          return next;
+        });
+      }}
       accountAError={errors.accA ?? errors.legA}
       accountBError={errors.accB ?? errors.legB}
       switches={[

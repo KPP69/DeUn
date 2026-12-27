@@ -202,9 +202,8 @@ pub(crate) fn check_arch_http_200_error(v: &Value, path: &str) -> VenueResult<()
 fn validate_arch_order_type(order_type: &str) -> Result<String, String> {
     let ot = order_type.trim().to_ascii_lowercase();
     match ot.as_str() {
-        "limit" | "market" | "trigger" => Ok(ot),
+        "limit" | "market" | "ioc" | "trigger" => Ok(ot),
         "post_only" => Err("Arch 不支持 post_only 挂单".to_string()),
-        "ioc" => Err("Arch 不支持 IOC 订单".to_string()),
         "fok" => Err("Arch 不支持 FOK 订单".to_string()),
         other => Err(format!("Arch 不支持的订单类型：{other}")),
     }
@@ -293,6 +292,8 @@ pub(crate) fn parse_place_order_response(
     })?;
     let filled_quantity = lots_to_qty(filled_lots_i64, spec.lots_per_unit);
     let average_fill_price = (filled_quantity > 0.0).then_some(notional_sum / filled_quantity);
+    let req_ot = req.order_type.trim().to_ascii_lowercase();
+    let is_immediate_req = matches!(req_ot.as_str(), "ioc" | "market");
     let status = match status_str.as_str() {
         "filled" => OrderStatus::Filled,
         "resting" | "open" => {
@@ -303,7 +304,24 @@ pub(crate) fn parse_place_order_response(
             }
         }
         "partially_filled" => OrderStatus::PartiallyFilled,
-        "rejected" | "cancelled" | "canceled" | "expired" | "failed" | "error" => {
+        "cancelled" | "canceled" | "expired" => {
+            if filled_quantity > 0.0 || is_immediate_req {
+                if status_str == "expired" {
+                    OrderStatus::Expired
+                } else {
+                    OrderStatus::Canceled
+                }
+            } else {
+                let reason = v["reason"]
+                    .as_str()
+                    .or_else(|| v["error"].as_str())
+                    .unwrap_or(&status_str);
+                return Err(VenueError::rejected(format!(
+                    "Arch 下单被拒绝（status={status_str}）：{reason}"
+                )));
+            }
+        }
+        "rejected" | "failed" | "error" => {
             let reason = v["reason"]
                 .as_str()
                 .or_else(|| v["error"].as_str())
@@ -335,7 +353,10 @@ pub(crate) fn parse_place_order_response(
             }
         }
     };
-    if oid.is_empty() && status != OrderStatus::Filled {
+    let allow_empty_oid = matches!(status, OrderStatus::Filled)
+        || (matches!(status, OrderStatus::Canceled | OrderStatus::Expired)
+            && (filled_quantity > 0.0 || is_immediate_req));
+    if oid.is_empty() && !allow_empty_oid {
         return Err(VenueError::UnknownOutcome(format!(
             "Arch 下单响应缺少 order_id（status={status_str}）"
         )));
@@ -383,6 +404,26 @@ impl ArchAdapter {
             .get(key)
             .cloned()
             .ok_or_else(|| VenueError::rejected(format!("Arch 未找到交易对：{key}")))
+    }
+
+    async fn send_cancel_locked(
+        &self,
+        exchange_bytes: &[u8; 32],
+        oid_u64: u64,
+    ) -> VenueResult<()> {
+        let (tag, borsh) = encode_cancel_v1(&self.account_bytes, oid_u64);
+        let digest = digest_tagged(exchange_bytes, tag, &borsh);
+        let sig = self.signer.try_sign_digest(&digest).map_err(VenueError::rejected)?;
+        let body = build_cancel_request_body(
+            &self.account_hex,
+            &self.signer.public_key_hex(),
+            &sig,
+            oid_u64,
+        );
+        let _ = self
+            .post_signed_json("/v2/orders/cancel", &body, true)
+            .await?;
+        Ok(())
     }
 
     async fn post_signed_json(
@@ -512,7 +553,7 @@ impl ExchangeAdapter for ArchAdapter {
             )
         } else {
             match ot.as_str() {
-                "market" => (
+                "market" | "ioc" => (
                     ArchOrderKind::Market,
                     limit_px_atoms,
                     now + MARKET_EXPIRY_MS,
@@ -579,16 +620,84 @@ impl ExchangeAdapter for ArchAdapter {
                 .unwrap_or_else(|e| e.into_inner())
                 .insert(cloid.clone(), nonce);
         }
-        let v = res?;
-        let order = parse_place_order_response(
+        let v = match res {
+            Ok(v) => v,
+            Err(e) => {
+                drop(_guard);
+                return Err(e);
+            }
+        };
+        let mut order = match parse_place_order_response(
             &v,
             &req,
-            cloid,
+            cloid.clone(),
             &self.account_id,
             &self.id,
             &spec,
             decimals,
-        )?;
+        ) {
+            Ok(o) => o,
+            Err(e) => {
+                drop(_guard);
+                return Err(e);
+            }
+        };
+        let ioc_canceled = if ot == "ioc"
+            && matches!(order.status, OrderStatus::Open | OrderStatus::PartiallyFilled)
+            && !order.order_id.is_empty()
+        {
+            match order.order_id.trim().parse::<u64>() {
+                Ok(oid_u64) => match self.send_cancel_locked(&info.exchange_bytes, oid_u64).await {
+                    Ok(()) => true,
+                    Err(e) => {
+                        tracing::warn!(
+                            account_id = %self.account_id,
+                            order_id = %order.order_id,
+                            symbol = %req.symbol,
+                            "Arch 模拟 IOC 下单后撤单失败（订单最长 60s 自动过期，交对账收敛）：{e}"
+                        );
+                        false
+                    }
+                },
+                Err(_) => {
+                    tracing::warn!(
+                        account_id = %self.account_id,
+                        order_id = %order.order_id,
+                        "Arch 模拟 IOC 订单号无法解析为 u64，跳过即时撤单"
+                    );
+                    false
+                }
+            }
+        } else {
+            false
+        };
+        drop(_guard);
+        if ioc_canceled {
+            match self.fetch_order_by_nonce(nonce, Some(&cloid)).await {
+                Ok(latest) => {
+                    order.filled_quantity = latest.filled_quantity;
+                    if latest.average_fill_price.is_some_and(|p| p > 0.0) {
+                        order.average_fill_price = latest.average_fill_price;
+                    }
+                    order.status = if matches!(
+                        latest.status,
+                        OrderStatus::Filled | OrderStatus::Canceled | OrderStatus::Rejected
+                    ) {
+                        latest.status
+                    } else {
+                        OrderStatus::Canceled
+                    };
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        account_id = %self.account_id,
+                        order_id = %order.order_id,
+                        "Arch 模拟 IOC 撤单后复查成交量失败，按已撤单返回并交对账收敛：{e}"
+                    );
+                    order.status = OrderStatus::Canceled;
+                }
+            }
+        }
         self.wake_sync();
         Ok(order)
     }
@@ -619,19 +728,8 @@ impl ExchangeAdapter for ArchAdapter {
         };
 
         let _guard = self.write_lock.lock().await;
-        let (tag, borsh) = encode_cancel_v1(&self.account_bytes, oid_u64);
-        let digest = digest_tagged(&info.exchange_bytes, tag, &borsh);
-        let sig = self.signer.try_sign_digest(&digest).map_err(VenueError::rejected)?;
-
-        let body = build_cancel_request_body(
-            &self.account_hex,
-            &self.signer.public_key_hex(),
-            &sig,
-            oid_u64,
-        );
-        let _ = self
-            .post_signed_json("/v2/orders/cancel", &body, true)
-            .await?;
+        self.send_cancel_locked(&info.exchange_bytes, oid_u64).await?;
+        drop(_guard);
         self.wake_sync();
         Ok(())
     }
@@ -1065,10 +1163,10 @@ mod tests {
 
     #[test]
     fn arch_order_type_lots_and_leverage_guards() {
-        for ok_ty in ["limit", "MARKET", "trigger"] {
+        for ok_ty in ["limit", "MARKET", "ioc", "IOC", "trigger"] {
             assert!(validate_arch_order_type(ok_ty).is_ok(), "{ok_ty}");
         }
-        for bad_ty in ["post_only", "ioc", "fok", "alo", ""] {
+        for bad_ty in ["post_only", "fok", "alo", ""] {
             assert!(validate_arch_order_type(bad_ty).is_err(), "{bad_ty}");
         }
 

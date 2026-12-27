@@ -832,7 +832,7 @@ fn evaluate_rotation_symbol_inner(
         } else {
             0.5 / sig_m
         };
-        let h_diff_hours = (0.75 * ratio * ratio).clamp(
+        let h_diff_hours = (1.5 * ratio * ratio).clamp(
             MIN_SURVIVAL_HOLD_HOURS,
             crate::strategy::funding::MAX_SURVIVAL_HOLD_HOURS,
         );
@@ -1229,20 +1229,32 @@ pub fn analyze_rotation_signals_with_pin(ctx: &RotationSignalCtx<'_>) -> Rotatio
             pay_carry_bps,
         );
         let adj_ev_bps = r.expected_net_bps + settle_adj_bps;
-        if r.tradable && settle_adj_bps < 0.0 && adj_ev_bps < 0.0 {
-            r.tradable = false;
+        if r.has_fresh_book && settle_adj_bps != 0.0 {
             r.expected_net_bps = adj_ev_bps;
             r.net_apr_pct = if h_eval > 0.0 && adj_ev_bps.is_finite() {
                 (adj_ev_bps / h_eval) * 87.60
             } else {
                 -10_000.0
             };
-            r.block_reasons.push(format!(
-                "即将先付资费（扣减 {:.1} bps 后预期净值 {:.1} bps < 0）",
-                -settle_adj_bps, adj_ev_bps
-            ));
+            if r.tradable && settle_adj_bps < 0.0 {
+                if adj_ev_bps < 0.0 {
+                    r.tradable = false;
+                    r.block_reasons.push(format!(
+                        "即将先付资费（扣减 {:.1} bps 后预期净值 {:.1} bps < 0）",
+                        -settle_adj_bps, adj_ev_bps
+                    ));
+                } else if r.net_apr_pct < params.min_apr_pct {
+                    r.tradable = false;
+                    r.block_reasons.push(format!(
+                        "即将先付资费（扣减 {:.1} bps 后净年化 {:.1}% < 门槛 {:.1}%）",
+                        -settle_adj_bps, r.net_apr_pct, params.min_apr_pct
+                    ));
+                }
+            }
         }
-        r.expected_net_usd = (adj_ev_bps / 10_000.0) * r.target_notional_usd.max(0.0);
+        if r.has_fresh_book {
+            r.expected_net_usd = (adj_ev_bps / 10_000.0) * r.target_notional_usd.max(0.0);
+        }
         let adj_net_apr = if r.tradable && h_eval > 0.0 {
             (adj_ev_bps / h_eval) * 87.60
         } else {

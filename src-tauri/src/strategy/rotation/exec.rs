@@ -79,6 +79,7 @@ pub(crate) struct RotationSlot {
     pub(crate) adl_probe_fail_streak: u32,
     pub(crate) adl_probe_backoff_until_ms: Option<i64>,
     pub(crate) last_adl_warn_log_ms: Option<i64>,
+    pub(crate) opening_cancel_wait_since_ms: Option<i64>,
 }
 
 /// Low-noise periodic monitor heartbeat interval for rotation `Idle` scans (`5 min`).
@@ -212,6 +213,49 @@ impl RotationRuntimeCache {
     ) -> R {
         let slots = lock_recover(&self.slots);
         f(slots.get(strategy_id))
+    }
+
+    /// Read-only live idle status for a running rotation strategy candidate.
+    /// Scoped strictly to `strategy_id` inside `self.slots` (zero cross-strategy leakage).
+    pub fn idle_status_label(
+        &self,
+        strategy_id: &str,
+        symbol: &str,
+        direction: &str,
+        now_ms: i64,
+    ) -> Option<&'static str> {
+        let slots = lock_recover(&self.slots);
+        let slot = slots.get(strategy_id)?;
+        if !slot
+            .state
+            .as_ref()
+            .is_some_and(|s| s.phase == RotationPhase::Idle)
+        {
+            return None;
+        }
+        if slot
+            .state
+            .as_ref()
+            .is_some_and(|s| s.is_symbol_cooled_down(symbol, now_ms))
+        {
+            return Some("标的冷却");
+        }
+        let ring_key = format!("{strategy_id}:{symbol}:{direction}");
+        if slot
+            .spread_rings
+            .get(&ring_key)
+            .is_some_and(|r| !r.is_warm_at(now_ms))
+        {
+            return Some("反尖峰预热");
+        }
+        if slot
+            .wait_started_by_candidate
+            .get(&(symbol.to_string(), direction.to_string()))
+            .is_some_and(|(_, last_seen)| now_ms.saturating_sub(*last_seen) <= 60_000)
+        {
+            return Some("等基差择时");
+        }
+        None
     }
 }
 
@@ -1016,39 +1060,27 @@ pub async fn tick_rotation_strategy(
                     return;
                 }
             };
-            if let Some(top) = timing_candidates.first() {
-                let h_eval = top.diffusion_horizon_hours.clamp(
-                    crate::strategy::funding::MIN_SURVIVAL_HOLD_HOURS,
-                    crate::strategy::funding::ROTATION_EVAL_HORIZON_CAP_HOURS,
-                );
-                let rot_usd_per_h = (top.expected_net_usd.max(0.0)) / h_eval;
-                deps.pair_leases.update_top_bid_at(
-                    &inst.leg_a.account_id,
-                    &inst.leg_b.account_id,
-                    crate::strategy::arbiter::LeaseBidInput {
-                        strategy_id: &inst.id,
-                        kind: &inst.kind,
-                        symbol: &top.symbol,
-                        score: rot_usd_per_h,
-                        actionable_now: master_on && !inst.record_only,
-                    },
-                    ts,
-                );
-            } else {
+            // Check sibling lease access BEFORE publishing our bid so a blocked strategy
+            // never advertises `actionable_now: true` (matches `spread::auto_pool`).
+            let blocked_lease = match deps.pair_leases.check_access(
+                &inst.leg_a.account_id,
+                &inst.leg_b.account_id,
+                &inst.id,
+            ) {
+                crate::strategy::arbiter::PairAccess::BlockedBySibling(lease) => Some(lease),
+                _ => None,
+            };
+            let sibling_blocked = blocked_lease.is_some();
+
+            // When a sibling strategy in the same AB pair holds the exclusive position lease,
+            // stay strictly read-only (keep basis rings warm) and clear all wait timers so
+            // timing timeout cannot accumulate while blocked and force a bad-basis entry on release.
+            if let Some(lease) = blocked_lease {
                 deps.pair_leases.clear_bid(
                     &inst.leg_a.account_id,
                     &inst.leg_b.account_id,
                     &inst.id,
                 );
-            }
-
-            // When a sibling strategy in the same AB pair holds the exclusive position lease,
-            // stay strictly read-only (keep basis rings warm) and clear all wait timers so
-            // timing timeout cannot accumulate while blocked and force a bad-basis entry on release.
-            if let crate::strategy::arbiter::PairAccess::BlockedBySibling(lease) = deps
-                .pair_leases
-                .check_access(&inst.leg_a.account_id, &inst.leg_b.account_id, &inst.id)
-            {
                 let note = format!(
                     "锁仓暂停：同组{}持仓 {} 中（只读预热）",
                     crate::strategy::arbiter::strategy_kind_label(&lease.owner_kind),
@@ -1061,12 +1093,22 @@ pub async fn tick_rotation_strategy(
             // Non-openable states (!master_on, unhealthy live snapshots, insufficient margin)
             // must never accumulate wait timers or trigger TimeoutExecute on resume (INV-14).
             if !master_on {
+                deps.pair_leases.clear_bid(
+                    &inst.leg_a.account_id,
+                    &inst.leg_b.account_id,
+                    &inst.id,
+                );
                 clear_wait_and_defer(deps, cache, inst, &mut state, "总闸关闭，暂停开仓计时", ts).await;
                 return;
             }
             if !inst.record_only {
                 if let Err(note) = check_pre_open_live_and_margin(deps, inst, params.margin_per_leg_usd)
                 {
+                    deps.pair_leases.clear_bid(
+                        &inst.leg_a.account_id,
+                        &inst.leg_b.account_id,
+                        &inst.id,
+                    );
                     clear_wait_and_defer(deps, cache, inst, &mut state, &note, ts).await;
                     return;
                 }
@@ -1172,6 +1214,11 @@ pub async fn tick_rotation_strategy(
             }
 
             let Some(best) = chosen_candidate else {
+                deps.pair_leases.clear_bid(
+                    &inst.leg_a.account_id,
+                    &inst.leg_b.account_id,
+                    &inst.id,
+                );
                 let note = lead_wait_note
                     .as_deref()
                     .unwrap_or("候选等待基差择时触发");
@@ -1180,6 +1227,11 @@ pub async fn tick_rotation_strategy(
             };
 
             if inst.record_only {
+                deps.pair_leases.clear_bid(
+                    &inst.leg_a.account_id,
+                    &inst.leg_b.account_id,
+                    &inst.id,
+                );
                 let note = format!(
                     "[演练] 最优 {} ({}) 净年化 {:.1}% / 走廊 {:.2}%",
                     best.symbol, best.direction_label, best.net_apr_pct, best.corridor_pct
@@ -1189,6 +1241,11 @@ pub async fn tick_rotation_strategy(
             }
 
             if let Err(note) = check_pre_open_depth(best.depth_cost_bps, &best.symbol) {
+                deps.pair_leases.clear_bid(
+                    &inst.leg_a.account_id,
+                    &inst.leg_b.account_id,
+                    &inst.id,
+                );
                 let owner = format!("strategy:{}", inst.id);
                 deps.exec.streams.ensure_wanted_for(
                     &owner,
@@ -1205,10 +1262,53 @@ pub async fn tick_rotation_strategy(
                 match check_pre_open_live_and_margin(deps, inst, params.margin_per_leg_usd) {
                     Ok(pair) => pair,
                     Err(note) => {
+                        deps.pair_leases.clear_bid(
+                            &inst.leg_a.account_id,
+                            &inst.leg_b.account_id,
+                            &inst.id,
+                        );
                         defer_with_note(deps, cache, inst, &state, &note, ts).await;
                         return;
                     }
                 };
+
+            // Publish arbiter bid ONLY after passing basis timing, record_only, depth, and margin checks
+            // (symmetric with `spread::auto_pool`), using the actual winning `best` candidate.
+            {
+                let h_eval_raw = if best.diffusion_horizon_hours.is_finite()
+                    && best.diffusion_horizon_hours > 0.0
+                {
+                    best.diffusion_horizon_hours
+                        .min(crate::strategy::funding::ROTATION_EVAL_HORIZON_CAP_HOURS)
+                } else {
+                    best.optimal_hold_hours
+                };
+                let h_eval = if h_eval_raw.is_finite() && h_eval_raw > 0.0 {
+                    h_eval_raw.clamp(
+                        crate::strategy::funding::MIN_SURVIVAL_HOLD_HOURS,
+                        crate::strategy::funding::ROTATION_EVAL_HORIZON_CAP_HOURS,
+                    )
+                } else {
+                    4.0
+                };
+                let rot_usd_per_h = if best.expected_net_usd.is_finite() {
+                    best.expected_net_usd.max(0.0) / h_eval
+                } else {
+                    0.0
+                };
+                deps.pair_leases.update_top_bid_at(
+                    &inst.leg_a.account_id,
+                    &inst.leg_b.account_id,
+                    crate::strategy::arbiter::LeaseBidInput {
+                        strategy_id: &inst.id,
+                        kind: &inst.kind,
+                        symbol: &best.symbol,
+                        score: rot_usd_per_h,
+                        actionable_now: master_on && !inst.record_only && !sibling_blocked,
+                    },
+                    ts,
+                );
+            }
             let avail_a = la.available_usd;
             let avail_b = lb.available_usd;
             let mut lease_guard = match deps.pair_leases.try_acquire_pending(
@@ -1995,6 +2095,25 @@ pub async fn tick_rotation_strategy(
                             },
                         )
                         .await;
+                        if pre_step_state.last_close_loss_exit {
+                            let key = base_sym.to_uppercase();
+                            let entry = state.symbol_cooldowns.entry(key).or_default();
+                            entry.consecutive_stops = entry.consecutive_stops.saturating_add(1);
+                            let shift = entry.consecutive_stops.saturating_sub(1).min(3);
+                            let backoff_ms = super::state_machine::SYMBOL_BACKOFF_BASE_MS
+                                .saturating_mul(1i64 << shift);
+                            entry.blocked_until_ms = now.saturating_add(backoff_ms);
+                            state.last_close_loss_exit = true;
+                            let _ = persist_state_if_dirty(
+                                &deps.db,
+                                cache,
+                                &inst.id,
+                                inst.record_only,
+                                &state,
+                                now,
+                            )
+                            .await;
+                        }
                     }
                     _ => {}
                 }
@@ -2510,14 +2629,40 @@ pub async fn tick_rotation_strategy(
                 else {
                     return;
                 };
+                const OPENING_CANCEL_WAIT_CAP_MS: i64 = 120_000;
                 let (step_a, step_b) = leg_step_sizes(deps, inst, &sym_a, &sym_b);
+                let all_cancels_ok =
+                    cancel_both_legs_open_orders_checked(deps, inst, &sym_a, &sym_b, false).await;
                 let base_legs = observe_legs(deps, inst, &sym_a, &sym_b, 0.0, None, 0.0);
                 let auth_legs =
                     fetch_authoritative_observed_legs(deps, inst, &sym_a, &sym_b, &base_legs).await;
-                if auth_legs.is_some() {
-                    cancel_both_legs_open_orders(deps, inst, &sym_a, &sym_b, false).await;
+                let mut decision =
+                    decide_opening_recovery(false, auth_legs, all_cancels_ok, step_a, step_b);
+                let mut abort_reason = "重启恢复时双腿均无持仓";
+                if matches!(decision, OpeningRecoveryDecision::Wait)
+                    && auth_legs.is_some()
+                    && !all_cancels_ok
+                {
+                    let elapsed = cache.with_slot_mut(&inst.id, |slot| {
+                        let started = *slot.opening_cancel_wait_since_ms.get_or_insert(ts);
+                        ts.saturating_sub(started)
+                    });
+                    if elapsed >= OPENING_CANCEL_WAIT_CAP_MS {
+                        tracing::warn!(
+                            strategy_id = %inst.id,
+                            symbol = %base_sym,
+                            elapsed_ms = elapsed,
+                            "开仓恢复撤单超时（仍双腿空仓，已释放锁仓；请核实交易所无残留挂单）"
+                        );
+                        decision = OpeningRecoveryDecision::OpenAborted;
+                        abort_reason = "开仓恢复撤单超时（仍双腿空仓，已释放锁仓，请核实交易所无残留挂单）";
+                    }
+                } else {
+                    cache.with_slot_mut(&inst.id, |slot| {
+                        slot.opening_cancel_wait_since_ms = None;
+                    });
                 }
-                let ev = match decide_opening_recovery(false, auth_legs, step_a, step_b) {
+                let ev = match decision {
                     OpeningRecoveryDecision::Wait => return,
                     OpeningRecoveryDecision::OpenCompleted {
                         anchor_px,
@@ -2528,10 +2673,13 @@ pub async fn tick_rotation_strategy(
                         filled_qty,
                     },
                     OpeningRecoveryDecision::OpenAborted => {
+                        cache.with_slot_mut(&inst.id, |slot| {
+                            slot.opening_cancel_wait_since_ms = None;
+                        });
                         clear_active_symbol_and_invalidate(deps, &inst.id);
                         RotationEvent::OpenAborted {
                             now_ms: ts,
-                            reason: "重启恢复时双腿均无持仓".into(),
+                            reason: abort_reason.into(),
                         }
                     }
                     OpeningRecoveryDecision::ImbalanceDetected => {
@@ -5553,7 +5701,7 @@ fn should_attempt_funding_reconcile_for_interval(
 /// Returns `Some(cur_bucket)` when an opened position crossed a UTC hour boundary,
 /// at least 30s elapsed past the boundary, `cur_bucket` has not yet been reconciled,
 /// and at least 60s elapsed since the previous attempt.
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 fn should_attempt_hourly_funding_reconcile(
     opened_at_ms: Option<i64>,
     now_ms: i64,
@@ -5935,6 +6083,31 @@ fn resolve_leg_mark_prices(
     )
 }
 
+/// Cancel open orders on both legs and return `true` iff every cancel succeeded.
+async fn cancel_both_legs_open_orders_checked(
+    deps: &RunnerDeps,
+    inst: &StrategyInstance,
+    sym_a: &str,
+    sym_b: &str,
+    include_protect: bool,
+) -> bool {
+    let ((_, ok_a), (_, ok_b)) = tokio::join!(
+        execution::cancel_open_orders_for_leg_with_status(
+            &deps.exec,
+            &inst.leg_a.account_id,
+            sym_a,
+            include_protect,
+        ),
+        execution::cancel_open_orders_for_leg_with_status(
+            &deps.exec,
+            &inst.leg_b.account_id,
+            sym_b,
+            include_protect,
+        ),
+    );
+    ok_a && ok_b
+}
+
 /// Best-effort cancel open orders (and optionally protective TP/SL orders) on both legs.
 async fn cancel_both_legs_open_orders(
     deps: &RunnerDeps,
@@ -5943,20 +6116,7 @@ async fn cancel_both_legs_open_orders(
     sym_b: &str,
     include_protect: bool,
 ) {
-    let _ = tokio::join!(
-        execution::cancel_open_orders_for_leg_with_protect(
-            &deps.exec,
-            &inst.leg_a.account_id,
-            sym_a,
-            include_protect,
-        ),
-        execution::cancel_open_orders_for_leg_with_protect(
-            &deps.exec,
-            &inst.leg_b.account_id,
-            sym_b,
-            include_protect,
-        ),
-    );
+    let _ = cancel_both_legs_open_orders_checked(deps, inst, sym_a, sym_b, include_protect).await;
 }
 
 /// Minimum filled fraction of `close_qty` required to consider a close complete
@@ -5996,6 +6156,7 @@ enum CloseHedgedDecision {
 fn decide_opening_recovery(
     in_grace: bool,
     auth_legs: Option<ObservedLegs>,
+    all_cancels_ok: bool,
     step_a: f64,
     step_b: f64,
 ) -> OpeningRecoveryDecision {
@@ -6011,7 +6172,11 @@ fn decide_opening_recovery(
             filled_qty: legs.qty_a.abs().min(legs.qty_b.abs()),
         }
     } else if legs.both_flat(step_a, step_b) {
-        OpeningRecoveryDecision::OpenAborted
+        if all_cancels_ok {
+            OpeningRecoveryDecision::OpenAborted
+        } else {
+            OpeningRecoveryDecision::Wait
+        }
     } else {
         OpeningRecoveryDecision::ImbalanceDetected
     }
@@ -6223,34 +6388,38 @@ mod tests {
 
         // Grace window active: never declare flat, hedged, or imbalanced.
         assert_eq!(
-            decide_opening_recovery(true, Some(flat), 0.001, 0.001),
+            decide_opening_recovery(true, Some(flat), true, 0.001, 0.001),
             OpeningRecoveryDecision::Wait
         );
         assert_eq!(
-            decide_opening_recovery(true, Some(orphan), 0.001, 0.001),
+            decide_opening_recovery(true, Some(orphan), true, 0.001, 0.001),
             OpeningRecoveryDecision::Wait
         );
 
         // Authoritative REST returned None: fail closed and wait.
         assert_eq!(
-            decide_opening_recovery(false, None, 0.001, 0.001),
+            decide_opening_recovery(false, None, true, 0.001, 0.001),
             OpeningRecoveryDecision::Wait
         );
 
         // Authoritative REST confirmed states.
         assert_eq!(
-            decide_opening_recovery(false, Some(hedged), 0.001, 0.001),
+            decide_opening_recovery(false, Some(hedged), false, 0.001, 0.001),
             OpeningRecoveryDecision::OpenCompleted {
                 anchor_px: 100_000.0,
                 filled_qty: 1.0,
             }
         );
         assert_eq!(
-            decide_opening_recovery(false, Some(flat), 0.001, 0.001),
+            decide_opening_recovery(false, Some(flat), true, 0.001, 0.001),
             OpeningRecoveryDecision::OpenAborted
         );
         assert_eq!(
-            decide_opening_recovery(false, Some(orphan), 0.001, 0.001),
+            decide_opening_recovery(false, Some(flat), false, 0.001, 0.001),
+            OpeningRecoveryDecision::Wait
+        );
+        assert_eq!(
+            decide_opening_recovery(false, Some(orphan), false, 0.001, 0.001),
             OpeningRecoveryDecision::ImbalanceDetected
         );
     }

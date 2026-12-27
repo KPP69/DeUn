@@ -1,5 +1,5 @@
-//! Strategy 1 (`spread`) Auto-mode pool recording, 3-gate qualification, and
-//! 3-tier deterministic candidate ranking.
+//! Strategy 1 (`spread`) Auto-mode pool recording, drift/volatility veto,
+//! and expected-daily-yield (`expected_bps_per_day`) deterministic candidate ranking.
 
 use std::collections::{HashMap, HashSet};
 
@@ -1298,6 +1298,11 @@ pub(crate) fn resolve_auto_with_master(
                 let close_only = prof.as_ref().is_none_or(|p| p.drifting || !p.qualified);
                 let mut locked = apply_candidate(inst, existing, prof);
                 locked.params.close_only |= close_only;
+                deps.pair_leases.clear_bid(
+                    &inst.leg_a.account_id,
+                    &inst.leg_b.account_id,
+                    &inst.id,
+                );
                 let lease = runtime::try_acquire_auto_lease(deps, &locked)?;
                 if !locked.record_only {
                     deps.pair_leases.hydrate_if_vacant(
@@ -1308,11 +1313,6 @@ pub(crate) fn resolve_auto_with_master(
                         &existing.base_symbol,
                     );
                 }
-                deps.pair_leases.clear_bid(
-                    &inst.leg_a.account_id,
-                    &inst.leg_b.account_id,
-                    &inst.id,
-                );
                 persist_active_symbol(
                     deps,
                     &inst.id,

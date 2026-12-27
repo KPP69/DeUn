@@ -218,24 +218,18 @@ impl PrivateWsHandler for ArchAdapter {
         self.poll_account_force().await;
     }
 
-    async fn build_subscriptions(&self) -> Vec<String> {
-        let info = match self.ensure_info().await {
-            Ok(info) => info,
-            Err(e) => {
-                self.log(
-                    "warn",
-                    format!("[私有 WS] {} 获取 info 失败：{e}", self.account_tag()),
-                );
-                return Vec::new();
-            }
-        };
-        vec![build_account_subscribe_frame(
+    async fn build_subscriptions(&self) -> Result<Vec<String>, String> {
+        let info = self
+            .ensure_info()
+            .await
+            .map_err(|e| format!("Arch 获取 info 失败：{e}"))?;
+        Ok(vec![build_account_subscribe_frame(
             &self.account_hex,
             &self.account_bytes,
             &info.exchange_bytes,
             &self.signer,
             now_ms(),
-        )]
+        )])
     }
 
     fn on_ws_text_frame(&self, text: &str) -> Result<Option<String>, (String, bool)> {

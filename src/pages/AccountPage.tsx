@@ -16,6 +16,7 @@ import {
 } from "../components/ui";
 import { useVenueSchemas } from "../hooks/useVenueSchemas";
 import { fmtFeePair, fmtUsd } from "../lib/format";
+import { displaySymbol } from "../lib/symbol";
 import type { AccountView } from "../lib/types";
 import { useAccountStore } from "../store/useAccountStore";
 import { useAccountUiStore } from "../store/useAccountUiStore";
@@ -38,46 +39,187 @@ const COL_WIDTHS: (number | string)[] = ["22%", "18%", "14%", "14%", "14%", "18%
  * Shared-wallet accounts merge non-null `availableUsd` / `pnlUsd` regardless of
  * ordering; accounts without `walletKey` fall back to `account:${a.id}`.
  */
+type LiveSummaryInput = {
+  status?: string;
+  degraded?: boolean;
+  equityUsd: number;
+  availableUsd: number | null;
+  pnlUsd: number | null;
+  walletKey?: string | null;
+  currency?: string;
+  positions?: ReadonlyArray<{ symbol: string; side: string; qty: number; markPrice: number }>;
+};
+
 export function summarizeAccounts(
   accounts: AccountView[],
-  live: Record<string, { status?: string; degraded?: boolean; equityUsd: number; availableUsd: number | null; pnlUsd: number | null; walletKey?: string | null }>,
+  live: Record<string, LiveSummaryInput>,
 ) {
-  const groups = new Map<string, { equity: number; available: number | null; pnl: number | null; degraded: boolean }>();
+  const groups = new Map<
+    string,
+    {
+      equity: number;
+      available: number | null;
+      pnl: number | null;
+      degraded: boolean;
+      currency: string;
+      positions: ReadonlyArray<{ symbol: string; side: string; qty: number; markPrice: number }>;
+    }
+  >();
+  let connectingCount = 0;
+  let grossExposureUsd = 0;
+  let positionCount = 0;
+  const sidesBySymbol = new Map<string, { long: boolean; short: boolean }>();
+
   for (const a of [...accounts].sort((x, y) => x.id.localeCompare(y.id))) {
     const lv = live[a.id];
-    if (!lv || (lv.status != null && lv.status !== "connected")) continue;
+    if (!lv) continue;
+    if (lv.status === "connecting") {
+      connectingCount += 1;
+      continue;
+    }
+    if (lv.status != null && lv.status !== "connected") continue;
+
+    const eq = Number.isFinite(lv.equityUsd) ? lv.equityUsd : 0;
+    const avail = lv.availableUsd != null && Number.isFinite(lv.availableUsd) ? lv.availableUsd : null;
+    const pnlVal = lv.pnlUsd != null && Number.isFinite(lv.pnlUsd) ? lv.pnlUsd : null;
+    const pos = lv.positions ?? [];
     const key = lv.walletKey ? `wallet:${lv.walletKey}` : `account:${a.id}`;
+    const cur = (lv.currency ?? "USD").trim().toUpperCase() || "USD";
     const prev = groups.get(key);
     if (!prev) {
-      groups.set(key, { equity: lv.equityUsd, available: lv.availableUsd, pnl: lv.pnlUsd, degraded: Boolean(lv.degraded) });
+      groups.set(key, {
+        equity: eq,
+        available: avail,
+        pnl: pnlVal,
+        degraded: Boolean(lv.degraded),
+        currency: cur,
+        positions: pos,
+      });
     } else {
-      if (prev.equity === 0 && lv.equityUsd > 0) prev.equity = lv.equityUsd;
-      if (prev.available == null && lv.availableUsd != null) prev.available = lv.availableUsd;
-      if (prev.pnl == null && lv.pnlUsd != null) prev.pnl = lv.pnlUsd;
+      if (prev.equity === 0 && eq > 0) prev.equity = eq;
+      if (prev.available == null && avail != null) prev.available = avail;
+      if (prev.pnl == null && pnlVal != null) prev.pnl = pnlVal;
       if (lv.degraded) prev.degraded = true;
+      if (prev.currency === "USD" && cur !== "USD") prev.currency = cur;
+      if (prev.positions.length === 0 && pos.length > 0) prev.positions = pos;
     }
   }
+
   let equity = 0, available = 0, pnl = 0, availableKnown = false, degradedCount = 0;
+  const byCurrency = new Map<string, number>();
   for (const g of groups.values()) {
     equity += g.equity;
-    if (g.available != null) { available += g.available; availableKnown = true; }
+    if (g.available != null) {
+      available += g.available;
+      availableKnown = true;
+      byCurrency.set(g.currency, (byCurrency.get(g.currency) ?? 0) + g.available);
+    }
     if (g.pnl != null) pnl += g.pnl;
     if (g.degraded) degradedCount += 1;
+    for (const p of g.positions) {
+      if (!Number.isFinite(p.qty) || Math.abs(p.qty) <= 0) continue;
+      positionCount += 1;
+      const notional = Math.abs(p.qty * (Number.isFinite(p.markPrice) ? p.markPrice : 0));
+      if (Number.isFinite(notional)) grossExposureUsd += notional;
+      const symKey = displaySymbol(p.symbol).trim().toUpperCase();
+      if (symKey) {
+        const entry = sidesBySymbol.get(symKey) ?? { long: false, short: false };
+        if (p.side === "long") entry.long = true;
+        else if (p.side === "short") entry.short = true;
+        sidesBySymbol.set(symKey, entry);
+      }
+    }
   }
-  return { equity, available, availableKnown, pnl, count: groups.size, degradedCount };
+
+  let hedgedGroupCount = 0;
+  for (const sides of sidesBySymbol.values()) {
+    if (sides.long && sides.short) hedgedGroupCount += 1;
+  }
+
+  const currencyBreakdown = [...byCurrency.entries()]
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([currency, amount]) => ({ currency, amount }));
+
+  return {
+    equity,
+    available,
+    availableKnown,
+    pnl,
+    count: groups.size,
+    degradedCount,
+    connectingCount,
+    grossExposureUsd,
+    positionCount,
+    hedgedGroupCount,
+    currencyBreakdown,
+  };
 }
 
-const AccountSummaryStrip = memo(function AccountSummaryStrip({ accounts }: { accounts: AccountView[] }) {
-  const s = useLiveStore(useShallow((st) => summarizeAccounts(accounts, st.live)));
-  const subText =
-    s.degradedCount > 0
-      ? `已连接 ${s.count} 个账户（含 ${s.degradedCount} 个降级，按主钱包去重）`
-      : `已连接 ${s.count} 个账户（按主钱包去重）`;
+export const AccountSummaryStrip = memo(function AccountSummaryStrip({ accounts }: { accounts: AccountView[] }) {
+  const live = useLiveStore((st) => st.live);
+  const s = useMemo(() => summarizeAccounts(accounts, live), [accounts, live]);
+  const syncingOnly = s.count === 0 && s.connectingCount > 0;
+  const notes: string[] = [];
+  if (s.degradedCount > 0) notes.push(`含 ${s.degradedCount} 降级`);
+  if (s.connectingCount > 0) notes.push(`${s.connectingCount} 同步中`);
+  const equitySub = syncingOnly
+    ? `${s.connectingCount} 个账户正在同步初始数据`
+    : s.count === 0
+      ? "暂未连接账户"
+      : notes.length > 0
+        ? `已连接 ${s.count} 个账户（${notes.join("，")}，按主钱包去重）`
+        : `已连接 ${s.count} 个账户（按主钱包去重）`;
+
+  const availPct = s.availableKnown && s.equity > 0
+    ? Math.min(100, Math.max(0, (s.available / s.equity) * 100))
+    : null;
+  const hasMultiCurrency = s.currencyBreakdown.length > 1;
+  const availSub = syncingOnly
+    ? "等待各所首次快照"
+    : availPct != null
+      ? `占总权益 ${availPct.toFixed(0)}%${hasMultiCurrency ? " · 悬停看币种明细" : ""}`
+      : "各所可用保证金合计";
+  const availTooltip = hasMultiCurrency ? (
+    <div className="space-y-0.5 text-xs">
+      <div className="text-ds-text-3 mb-1">可用保证金币种明细（按主钱包去重）</div>
+      {s.currencyBreakdown.map((c) => (
+        <div key={c.currency} className="flex items-center justify-between gap-4 num">
+          <span className="text-ds-text-2">{c.currency}</span>
+          <span className="text-ds-text-1 font-medium">{fmtUsd(c.amount)}</span>
+        </div>
+      ))}
+    </div>
+  ) : undefined;
+
+  const exposureSub = syncingOnly
+    ? "同步持仓中"
+    : s.count === 0
+      ? "连接账户后显示在仓规模"
+      : s.positionCount === 0
+        ? "当前空仓"
+        : `${s.positionCount} 条持仓腿${s.hedgedGroupCount > 0 ? ` · ${s.hedgedGroupCount} 组对冲` : ""}`;
+
   return (
     <div className="grid grid-cols-3 gap-3 mb-4">
-      <StatCard title="总权益" value={s.count === 0 ? "—" : fmtUsd(s.equity)} sub={subText} compact />
-      <StatCard title="可用权益" value={s.availableKnown ? fmtUsd(s.available) : "—"} sub="各所可用保证金合计" compact />
-      <StatCard title="总盈亏" value={s.count === 0 ? "—" : fmtUsd(s.pnl, true)} tone={s.count === 0 ? "default" : s.pnl > 0 ? "profit" : s.pnl < 0 ? "loss" : "default"} sub="未实现盈亏合计" compact />
+      <StatCard
+        title="总权益"
+        value={syncingOnly ? "同步中…" : s.count === 0 ? "—" : fmtUsd(s.equity)}
+        sub={equitySub}
+        compact
+      />
+      <StatCard
+        title="可用保证金"
+        value={syncingOnly ? "同步中…" : s.availableKnown ? fmtUsd(s.available) : "—"}
+        sub={availSub}
+        tooltip={availTooltip}
+        compact
+      />
+      <StatCard
+        title="在仓规模"
+        value={syncingOnly ? "同步中…" : s.count === 0 ? "—" : fmtUsd(s.grossExposureUsd)}
+        sub={exposureSub}
+        compact
+      />
     </div>
   );
 });

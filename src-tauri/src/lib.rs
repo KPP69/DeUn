@@ -309,6 +309,7 @@ pub fn run() {
             commands::orders::list_open_orders,
             commands::orders::list_order_records,
             commands::orders::list_order_fills,
+            commands::orders::get_today_trading_summary,
             commands::strategy::list_strategies,
             commands::strategy::list_strategy_pairs,
             commands::strategy::create_strategy_pair,

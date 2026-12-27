@@ -664,13 +664,13 @@ impl PrivateWsHandler for LighterAdapter {
         pending.insert(self.account_id.clone(), subs);
         Ok(true)
     }
-    async fn build_subscriptions(&self) -> Vec<String> {
-        PENDING_WS_SUBS
+    async fn build_subscriptions(&self) -> Result<Vec<String>, String> {
+        Ok(PENDING_WS_SUBS
             .get_or_init(|| Mutex::new(HashMap::new()))
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(&self.account_id)
-            .unwrap_or_default()
+            .unwrap_or_default())
     }
     fn on_ws_text_frame(&self, text: &str) -> Result<Option<String>, (String, bool)> {
         self.on_ws_text(text)

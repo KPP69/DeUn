@@ -15,6 +15,7 @@ import type {
   CatalogStatus,
   CommonSymbolRank,
   OrderInfo,
+  TodayTradingSummary,
   TradeInfo,
   VenueSchema,
   LegRef,
@@ -131,6 +132,8 @@ export const api = {
     if (opts?.sinceTs !== undefined) args.sinceTs = opts.sinceTs;
     return invoke<TradeInfo[]>("list_order_fills", args);
   },
+  getTodayTradingSummary: (startMs: number) =>
+    invoke<TodayTradingSummary>("get_today_trading_summary", { startMs }),
 
   // Strategies & AB-leg Pair Containers
   listStrategies: () => invoke<StrategyView[]>("list_strategies"),

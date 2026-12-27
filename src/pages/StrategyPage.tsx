@@ -5,6 +5,7 @@ import PageState from "../components/PageState";
 import StrategyList, { dangerExposureSummary } from "../components/strategy/StrategyList";
 import { useStrategies } from "../hooks/useStrategies";
 import { pushEscape } from "../lib/escapeStack";
+import { api } from "../lib/tauri";
 import type { StrategyPairView, StrategyView } from "../lib/types";
 import { useShellActions } from "../store/useShellActions";
 import { useStrategyUiStore, type SignalTabKey } from "../store/useStrategyUiStore";
@@ -25,13 +26,13 @@ export default function StrategyPage() {
   const ui = useStrategyUiStore(
     useShallow((x) => ({
       view: x.view, activePairId: x.activePairId, editingId: x.editingId, editingKind: x.editingKind,
-      pairSignalBundle: x.pairSignalBundle, analyzeTab: x.analyzeTab, analyzeFocusSymbol: x.analyzeFocusSymbol,
+      pairSignalBundle: x.pairSignalBundle, pairSignalUpdatedAt: x.pairSignalUpdatedAt, analyzeTab: x.analyzeTab, analyzeFocusSymbol: x.analyzeFocusSymbol,
       openPickForPair: x.openPickForPair, openNew: x.openNew, openNewRotation: x.openNewRotation,
       openNewForPair: x.openNewForPair, openEdit: x.openEdit, openPairAnalyze: x.openPairAnalyze,
       refreshPairBundle: x.refreshPairBundle, setAnalyzeTab: x.setAnalyzeTab, storeBackToList: x.backToList,
     })),
   );
-  const { view, activePairId, editingId, editingKind, pairSignalBundle, analyzeTab, analyzeFocusSymbol } = ui;
+  const { view, activePairId, editingId, editingKind, pairSignalBundle, pairSignalUpdatedAt, analyzeTab, analyzeFocusSymbol } = ui;
 
   const [newPairOpen, setNewPairOpen] = useState(false);
   const [confirmDisableAll, setConfirmDisableAll] = useState(false);
@@ -67,14 +68,22 @@ export default function StrategyPage() {
     }
   }, [view, activePairId, editingId, s.pairsData, activePair, editingInstance, backToList]);
 
+  const manualAnalyzeInFlightRef = useRef(false);
   const handleAnalyzePair = async (
     pairId: string, initialTab: SignalTabKey = "arbiter", focusSymbol: string | null = null, isRefresh = false,
   ) => {
     const reqId = ++analyzeReqIdRef.current;
-    const bundle = await s.analyzePair(pairId);
-    if (!bundle || reqId !== analyzeReqIdRef.current) return;
-    if (isRefresh) ui.refreshPairBundle(bundle);
-    else ui.openPairAnalyze(pairId, bundle, initialTab, focusSymbol);
+    manualAnalyzeInFlightRef.current = true;
+    try {
+      const bundle = await s.analyzePair(pairId);
+      if (!bundle || reqId !== analyzeReqIdRef.current) return;
+      if (isRefresh) ui.refreshPairBundle(bundle);
+      else ui.openPairAnalyze(pairId, bundle, initialTab, focusSymbol);
+    } finally {
+      if (reqId === analyzeReqIdRef.current) {
+        manualAnalyzeInFlightRef.current = false;
+      }
+    }
   };
 
   const handleAnalyzeStrategy = async (v: StrategyView) => {
@@ -85,6 +94,40 @@ export default function StrategyPage() {
 
   const handleAnalyzePairRef = useRef(handleAnalyzePair);
   handleAnalyzePairRef.current = handleAnalyzePair;
+
+  const analyzePairId = view === "analyze" ? pairSignalBundle?.pair.id ?? null : null;
+  useEffect(() => {
+    if (!analyzePairId) return;
+    let cancelled = false;
+    let silentInFlight = false;
+    const t = setInterval(() => {
+      if (typeof document !== "undefined" && document.hidden) return;
+      if (silentInFlight || manualAnalyzeInFlightRef.current) return;
+      silentInFlight = true;
+      const manualSeq = analyzeReqIdRef.current;
+      void api
+        .analyzePairSignals(analyzePairId)
+        .then((bundle) => {
+          const st = useStrategyUiStore.getState();
+          if (
+            !cancelled &&
+            manualSeq === analyzeReqIdRef.current &&
+            st.view === "analyze" &&
+            st.pairSignalBundle?.pair.id === analyzePairId
+          ) {
+            ui.refreshPairBundle(bundle);
+          }
+        })
+        .catch(() => {})
+        .finally(() => {
+          silentInFlight = false;
+        });
+    }, 15_000);
+    return () => {
+      cancelled = true;
+      clearInterval(t);
+    };
+  }, [analyzePairId, ui.refreshPairBundle]);
 
   const register = useShellActions((x) => x.register);
   const unregister = useShellActions((x) => x.unregister);
@@ -140,7 +183,7 @@ export default function StrategyPage() {
   }, [register, unregister, view, hasEnabled, s.disablingAll, s.listLoading, s.listRefreshing, s.analyzingId, s.refreshList, pairSignalBundle?.pair.id, backToList]);
 
   const masterOffPair = s.masterOffNoticePairId != null ? s.pairs.find((p) => p.id === s.masterOffNoticePairId) ?? null : null;
-  const disableWarn = confirmDisableAll ? dangerExposureSummary(s.instances) : null;
+  const disableWarn = confirmDisableAll ? dangerExposureSummary(s.instances, s.pairs) : null;
 
   return (
     <div className={view === "edit" || view === "analyze" ? "h-full" : undefined}>
@@ -246,7 +289,7 @@ export default function StrategyPage() {
 
       {view === "analyze" && pairSignalBundle && (
         <Suspense fallback={<PageState loading loadingText="加载信号数据…" />}>
-          <PairSignalPanel bundle={pairSignalBundle} activeTab={analyzeTab} focusSymbol={analyzeFocusSymbol} onTabChange={ui.setAnalyzeTab} names={s.names} />
+          <PairSignalPanel bundle={pairSignalBundle} activeTab={analyzeTab} focusSymbol={analyzeFocusSymbol} onTabChange={ui.setAnalyzeTab} names={s.names} updatedAt={pairSignalUpdatedAt} />
         </Suspense>
       )}
 
