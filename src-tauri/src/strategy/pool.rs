@@ -152,27 +152,6 @@ pub(crate) fn update_auto_recording_pool_simple(
     *pool = kept;
 }
 
-#[cfg(test)]
-pub(crate) fn update_auto_recording_pool(
-    pool: &mut Vec<String>,
-    ranked_bases: &[String],
-    _progress: &HashMap<String, usize>,
-    max_len: usize,
-) {
-    update_auto_recording_pool_simple(pool, ranked_bases, max_len);
-}
-
-#[cfg(test)]
-pub(crate) fn update_auto_recording_pool_with_quality(
-    pool: &mut Vec<String>,
-    ranked_bases: &[String],
-    _progress: &HashMap<String, usize>,
-    _quality: &HashMap<String, f64>,
-    max_len: usize,
-) {
-    update_auto_recording_pool_simple(pool, ranked_bases, max_len);
-}
-
 /// Pure isolated-margin top-up formula (N37):
 /// `max(0, (avail_usd - consumed_this_fill) - remaining_pairs * margin_per_leg - 1)`.
 pub(crate) fn isolated_margin_top_up_usd(
@@ -514,12 +493,7 @@ mod tests {
         .into_iter()
         .map(String::from)
         .collect();
-        let mut progress = HashMap::new();
-        progress.insert("WARM".to_string(), 15);
-        progress.insert("READY_SYMBOL".to_string(), 60);
-        progress.insert("ZERO_NEW".to_string(), 0);
-
-        update_auto_recording_pool(&mut pool, &ranked, &progress, 200);
+        update_auto_recording_pool_simple(&mut pool, &ranked, 200);
         assert_eq!(pool.len(), 6);
         assert!(pool.contains(&"WARM".to_string()));
         assert!(pool.contains(&"READY_SYMBOL".to_string()));
@@ -535,9 +509,7 @@ mod tests {
             .into_iter()
             .map(String::from)
             .collect();
-        let progress = HashMap::new();
-        let quality = HashMap::new();
-        update_auto_recording_pool_with_quality(&mut pool, &ranked, &progress, &quality, 3);
+        update_auto_recording_pool_simple(&mut pool, &ranked, 3);
         assert_eq!(pool, vec!["A".to_string(), "B".to_string(), "C".to_string()]);
     }
 
@@ -645,7 +617,7 @@ mod prop_tests {
     use proptest::prelude::*;
 
     use super::{
-        isolated_margin_top_up_usd, update_auto_recording_pool, update_auto_recording_pool_simple,
+        isolated_margin_top_up_usd, update_auto_recording_pool_simple,
         MarginReservationGuard, MarginReservations,
     };
     use crate::strategy::testkit;
@@ -791,7 +763,8 @@ mod prop_tests {
                     .collect()
             };
 
-            update_auto_recording_pool(&mut pool, &ranked, &progress, max_len1);
+            let _ = &progress;
+            update_auto_recording_pool_simple(&mut pool, &ranked, max_len1);
             prop_assert_eq!(pool.len(), ranked.len().min(max_len1));
             let uniq: HashSet<&str> = pool.iter().map(|s| s.as_str()).collect();
             prop_assert_eq!(uniq.len(), pool.len());
@@ -805,7 +778,7 @@ mod prop_tests {
             let mut reversed = ranked.clone();
             reversed.reverse();
             let before_rev = pool.clone();
-            update_auto_recording_pool(&mut pool, &reversed, &progress, max_len2);
+            update_auto_recording_pool_simple(&mut pool, &reversed, max_len2);
             prop_assert!(pool.len() <= max_len2);
             for s in before_rev.iter().take(max_len2) {
                 prop_assert!(pool.contains(s));

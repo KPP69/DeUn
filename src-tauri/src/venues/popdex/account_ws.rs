@@ -143,7 +143,7 @@ impl PopdexAdapter {
                         );
                         self.base.group_and_append_fills(fills);
                         if let Some(live) = latest_live {
-                            self.publish_ws_recovered_live(live);
+                            self.publish_ws_estimated_live(live);
                         }
                     }
                 }

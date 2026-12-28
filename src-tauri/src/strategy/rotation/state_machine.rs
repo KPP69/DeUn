@@ -729,7 +729,7 @@ pub fn step(
             // 3. Two-zone funding reversal stop-bleed (bypasses min_hold_sec):
             //    - Severe bleed (gross APR < -20%): urgent immediate exit (`StopBleedUrgent`).
             //    - Mild flip (-20% <= gross APR < 0%): 60s persistence debounce before non-urgent exit.
-            if let Some(g) = current_gross_apr_pct {
+            if let Some(g) = current_gross_apr_pct.filter(|v| v.is_finite()) {
                 if g < SEVERE_NEGATIVE_APR_PCT {
                     next.mild_neg_since_ms = None;
                     next.phase = RotationPhase::Closing;
@@ -3690,5 +3690,37 @@ mod tests {
         assert_eq!(still_holding.phase, RotationPhase::Holding);
         assert_eq!(still_holding.locked_hold_max_min, Some(120.0));
         assert!(cmds2.iter().all(|c| !matches!(c, RotationCommand::StartClose { .. })));
+    }
+
+    #[test]
+    fn nan_gross_apr_does_not_clear_mild_negative_debounce_timer() {
+        let params = RotationParams::default();
+        let opened_ms = 1_700_000_000_000i64;
+        let mut s = populated_state(RotationPhase::Holding);
+        s.opened_at_ms = Some(opened_ms);
+        s.mild_neg_since_ms = Some(opened_ms + 10_000);
+
+        let (next, cmds) = step(
+            &s,
+            RotationEvent::HoldingTick {
+                now_ms: opened_ms + 30_000,
+                legs: hedged_legs(3000.0),
+                step_a: 0.001,
+                step_b: 0.001,
+                corridor: None,
+                current_gross_apr_pct: Some(f64::NAN),
+                current_net_apr_pct: None,
+                next_funding_time_ms: None,
+                switch_migration_justified: false,
+            },
+            &params,
+        );
+        assert_eq!(next.phase, RotationPhase::Holding);
+        assert_eq!(
+            next.mild_neg_since_ms,
+            Some(opened_ms + 10_000),
+            "transient NaN gross APR must not reset mild_neg_since_ms"
+        );
+        assert!(cmds.iter().all(|c| !matches!(c, RotationCommand::StartClose { .. })));
     }
 }

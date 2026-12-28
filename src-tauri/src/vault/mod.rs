@@ -376,7 +376,6 @@ impl VaultHandle {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::PathBuf;
 
     fn temp_paths(tag: &str) -> PortablePaths {
         let root = std::env::temp_dir().join(format!(
@@ -492,7 +491,6 @@ mod tests {
         let paths = temp_paths("layout");
         assert!(paths.vault_key_path.starts_with(&paths.data_dir));
         assert!(paths.vault_enc_path.starts_with(&paths.data_dir));
-        let _ = PathBuf::new();
     }
 
     #[test]

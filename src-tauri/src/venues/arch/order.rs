@@ -304,8 +304,12 @@ pub(crate) fn parse_place_order_response(
                 })?;
                 let qty = lots_to_qty(lots_i64, spec.lots_per_unit);
                 let px = atoms_per_lot_to_usd(px_atoms, spec.lots_per_unit, collateral_decimals);
-                filled_lots = filled_lots.saturating_add(lots);
-                notional_sum += qty * px;
+                filled_lots = filled_lots.checked_add(lots).ok_or_else(|| {
+                    VenueError::UnknownOutcome(format!("Arch 累计成交 lots 溢出：{filled_lots} + {lots}"))
+                })?;
+                if qty.is_finite() && px.is_finite() {
+                    notional_sum += qty * px;
+                }
             }
         }
     }
@@ -314,7 +318,9 @@ pub(crate) fn parse_place_order_response(
         VenueError::UnknownOutcome(format!("Arch 累计成交 lots 超出 i64 范围：{filled_lots}"))
     })?;
     let filled_quantity = lots_to_qty(filled_lots_i64, spec.lots_per_unit);
-    let average_fill_price = (filled_quantity > 0.0).then_some(notional_sum / filled_quantity);
+    let average_fill_price = (filled_quantity > 0.0)
+        .then_some(notional_sum / filled_quantity)
+        .filter(|p| p.is_finite() && *p > 0.0);
     let req_ot = req.order_type.trim().to_ascii_lowercase();
     let is_immediate_req = matches!(req_ot.as_str(), "ioc" | "market");
     let status = match status_str.as_str() {

@@ -376,7 +376,6 @@ pub fn delete_account(db: &DataEngine, vault: &VaultStore, id: &str) -> Result<(
 mod tests {
     use super::*;
     use crate::portable::PortablePaths;
-    use std::path::PathBuf;
 
     fn temp_paths(tag: &str) -> PortablePaths {
         let root = std::env::temp_dir().join(format!(
@@ -570,7 +569,6 @@ mod tests {
         assert!(!text.contains("deadbeef"), "private key leaked into SQLite");
         let key_bytes = std::fs::read(&paths.vault_key_path).unwrap();
         assert_ne!(key_bytes.len(), 0);
-        let _ = PathBuf::new();
     }
 
     #[test]

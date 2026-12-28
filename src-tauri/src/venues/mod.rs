@@ -224,9 +224,9 @@ pub trait Venue: Send + Sync {
     }
 }
 
-/// Unified exchange contract, implemented by the real read-only adapters
-/// (Hyperliquid / Entropy / Lighter). No mock adapter remains: every
-/// number the app shows comes from a real exchange read.
+/// Unified exchange contract, implemented by the 7 canonical venue adapters
+/// (Hyperliquid / Lighter / RH Lighter / Entropy / Arcus / Arch / PopDEX).
+/// No mock adapter remains: every number the app shows comes from a real exchange read.
 #[async_trait]
 pub trait ExchangeAdapter: Send + Sync {
     fn id(&self) -> &str;
@@ -361,7 +361,7 @@ pub trait ExchangeAdapter: Send + Sync {
 }
 
 /// The registry: adding a venue is one directory + one line here.
-/// Registered venues: Hyperliquid, Lighter, RH Lighter, Entropy, Arcus, Arch.
+/// Registered venues: Hyperliquid, Lighter, RH Lighter, Entropy, Arcus, Arch, PopDEX.
 pub fn all() -> &'static [&'static dyn Venue] {
     static ALL: [&'static dyn Venue; 7] = [
         &hyperliquid::HYPERLIQUID,

@@ -1482,10 +1482,21 @@ fn static_structural_root_cause_invariants_gate() {
         let rel = format!("venues/{venue}/account_ws.rs");
         let raw = fs::read_to_string(src_dir.join(&rel)).expect(&rel);
         let prod = strip_comments(&strip_test_code(&raw));
-        assert!(
-            prod.contains("publish_ws_recovered_live("),
-            "{rel} must publish recovered AccountLive via AccountWsLifecycle::publish_ws_recovered_live"
-        );
+        if matches!(venue.as_str(), "arch" | "popdex") {
+            assert!(
+                prod.contains("publish_ws_estimated_live("),
+                "{rel} (fill-only WS) must publish estimated AccountLive via AccountWsLifecycle::publish_ws_estimated_live"
+            );
+            assert!(
+                !prod.contains("publish_ws_recovered_live("),
+                "{rel} (fill-only WS) must not call publish_ws_recovered_live without an authoritative account snapshot"
+            );
+        } else {
+            assert!(
+                prod.contains("publish_ws_recovered_live("),
+                "{rel} must publish recovered AccountLive via AccountWsLifecycle::publish_ws_recovered_live"
+            );
+        }
         assert!(
             !prod.contains("AppEvent::AccountLive("),
             "{rel} must never bypass AccountWsLifecycle to call bus.publish(AppEvent::AccountLive(...)) directly"
@@ -1507,6 +1518,16 @@ fn static_structural_root_cause_invariants_gate() {
         assert!(
             prod.contains("patch_ws_balance_live("),
             "{rel} must handle balance-only WS frames via AccountWsLifecycle::patch_ws_balance_live"
+        );
+    }
+    // Fill-only WS paths must route through `publish_ws_estimated_live` to preserve degraded status.
+    for venue in ["arch", "popdex"] {
+        let rel = format!("venues/{venue}/account_ws.rs");
+        let raw = fs::read_to_string(src_dir.join(&rel)).expect(&rel);
+        let prod = strip_comments(&strip_test_code(&raw));
+        assert!(
+            prod.contains("publish_ws_estimated_live("),
+            "{rel} must handle fill-only WS frames via AccountWsLifecycle::publish_ws_estimated_live"
         );
     }
 

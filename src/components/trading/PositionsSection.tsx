@@ -119,7 +119,7 @@ function legFundingRateBps(strat: StrategyView, p: PositionRow): number | null {
   return null;
 }
 
-function summarizeGroupMetrics(rows: PositionRow[]) {
+export function summarizeGroupMetrics(rows: PositionRow[]) {
   const allQtyFinite = rows.every((r) => Number.isFinite(r.qty));
   const netExposure = rows.reduce((s, r) => {
     const q = Number.isFinite(r.qty) ? Math.abs(r.qty) : 0;

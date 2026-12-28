@@ -1519,7 +1519,7 @@ impl ArcusAdapter {
             }
         }
         Ok((qty > 0.0)
-            .then(|| notional / qty)
+            .then_some(notional / qty)
             .filter(|v| v.is_finite() && *v > 0.0))
     }
 

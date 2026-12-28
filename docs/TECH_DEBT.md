@@ -1,6 +1,6 @@
 # DeUn 技术债台账（`docs/TECH_DEBT.md`）
 
-历史 6 项核心技术债已全部清零并编码进门禁（`src-tauri/tests/gates.rs` 与 `src/__tests__/gates.test.ts`）；100× 架构简化计划中已完成 Wave 0–4 核心收敛，下表同时记录已结项与显式延后的深水区架构演进项。
+历史 6 项核心技术债已全部清零并编码进门禁（`src-tauri/tests/gates.rs` 与 `src/__tests__/gates.test.ts`）；100× 架构简化计划中已完成 Wave 0–8 核心收敛与深度审计加固，下表同时记录已结项与显式延后的深水区架构演进项。
 
 | 项目 | 位置 | 结项状态 |
 | --- | --- | --- |

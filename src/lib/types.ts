@@ -301,19 +301,10 @@ export type SaveOutcome =
   | null;
 
 /** AB-leg pair container with child strategies and live Position Lease telemetry. */
-export const STRATEGY_KIND_LABELS: Record<string, string> = {
-  spread: "价差均值回归",
-  rotation: "费率对冲轮换",
-};
-
-export const STRATEGY_KIND_SHORT: Record<string, string> = {
+const STRATEGY_KIND_SHORT: Record<string, string> = {
   spread: "均值回归",
   rotation: "费率轮换",
 };
-
-export function strategyKindLabel(kind: string): string {
-  return STRATEGY_KIND_LABELS[kind] ?? kind;
-}
 
 export function strategyKindShort(kind: string): string {
   return STRATEGY_KIND_SHORT[kind] ?? kind;

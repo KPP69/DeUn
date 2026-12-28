@@ -2081,8 +2081,10 @@ impl OrderStore {
             } else {
                 None
             };
-            if let Some(canonical_key) = target_key {
-                if let Some(stored) = core.orders.get_mut(&canonical_key) {
+            if let Some((canonical_key, stored)) = target_key
+                .as_deref()
+                .and_then(|k| core.orders.get_mut(k).map(|s| (k, s)))
+            {
                     let prev = stored.clone();
                     // C5: terminal state is immutable — never overwrite a terminal record.
                     // Exception: backfill a previously missing average_fill_price when the
@@ -2126,37 +2128,20 @@ impl OrderStore {
                         if matches!(stored.status, OrderStatus::Unresolved | OrderStatus::Submitted)
                             && merged.status.is_terminal()
                         {
-                            self.clear_unknown_oid(&canonical_key);
+                            self.clear_unknown_oid(canonical_key);
                         }
                         let newly_terminal = merged.status.is_terminal();
                         let oid_to_index = (!merged.order_id.is_empty())
                             .then(|| (merged.account_id.clone(), merged.order_id.clone()));
                         *stored = merged.clone();
                         if newly_terminal {
-                            self.push_terminal_order_locked(&mut core, &canonical_key);
+                            self.push_terminal_order_locked(&mut core, canonical_key);
                         }
                         if let Some((acc, oid)) = oid_to_index {
-                            core.index_oid(&acc, &oid, &canonical_key);
+                            core.index_oid(&acc, &oid, canonical_key);
                         }
                         (merged, Some(prev), true)
                     }
-                } else {
-                    let mut inserted = queried.clone();
-                    sanitize_order_fields(&mut inserted);
-                    if inserted.status.is_terminal() {
-                        self.push_terminal_order_locked(&mut core, &inserted.client_order_id);
-                    }
-                    if !inserted.order_id.is_empty() {
-                        core.index_oid(
-                            &inserted.account_id,
-                            &inserted.order_id,
-                            &inserted.client_order_id,
-                        );
-                    }
-                    core.orders
-                        .insert(inserted.client_order_id.clone(), inserted.clone());
-                    (inserted, None, true)
-                }
             } else {
                 let mut inserted = queried.clone();
                 sanitize_order_fields(&mut inserted);

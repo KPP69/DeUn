@@ -7,6 +7,10 @@ import { DropdownPortal, DropdownTrigger, handleDropdownListKey, useDropdownMenu
  * Portal-mounted MultiSelectDropdown sharing portal, positioning, escape,
  * outside-click, and keyboard logic with `SelectDropdown`.
  */
+export function computeMultiSelectClear(options: SelectOption[], values: string[]): string[] {
+  return values.filter((v) => options.find((o) => o.value === v)?.disabled);
+}
+
 export default function MultiSelectDropdown({
   options,
   values,
@@ -24,7 +28,7 @@ export default function MultiSelectDropdown({
 }) {
   const selected = new Set(values);
   const enabledOptions = options.filter((o) => !o.disabled);
-  const disabledSelected = values.filter((v) => options.find((o) => o.value === v)?.disabled);
+  const disabledSelected = computeMultiSelectClear(options, values);
   const allSelected = enabledOptions.length > 0 && enabledOptions.every((o) => selected.has(o.value));
   const firstEnabledIdx = Math.max(0, options.findIndex((o) => !o.disabled));
   const { errId, btnRef, menuRef, open, highlight, setHighlight, openMenu, close, style } =
@@ -101,7 +105,7 @@ export default function MultiSelectDropdown({
               <span
                 aria-hidden="true"
                 className={`w-4 h-4 shrink-0 rounded-ds-xs border flex items-center justify-center transition-colors duration-ds-fast ${
-                  isChecked ? "bg-ds-accent border-ds-accent text-white" : "bg-ds-bg-1 border-ds-line-strong"
+                  isChecked ? "bg-ds-accent border-ds-accent text-ds-accent-contrast" : "bg-ds-bg border-ds-line-strong"
                 }`}
               >
                 {isChecked && <Icon name="check" size={12} />}

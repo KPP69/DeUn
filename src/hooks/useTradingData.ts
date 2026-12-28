@@ -663,11 +663,18 @@ export function useTradingData(activeSegment: TradingSegment = "positions") {
         fillTimerRef.current = null;
         const gen = ++fillsGenRef.current;
         const debounceStartedAt = Date.now();
+        const logDebounceErr = (label: string, e: unknown) => {
+          const message = typeof e === "string" ? e : e instanceof Error ? e.message : "未知错误";
+          useConsoleStore.getState().addLog({ ts: Date.now(), level: "warn", source: "交易", message: `成交后刷新${label}失败：${message}` });
+          return message;
+        };
         const tasks: Promise<unknown>[] = [
           api.getTodayTradingSummary(localMidnightMs()).then((next) => {
             if (!unmountedRef.current && gen === fillsGenRef.current) {
               setTodaySummary((prev) => (sameTodaySummary(prev, next) ? prev : next));
             }
+          }).catch((e) => {
+            logDebounceErr("今日统计", e);
           }),
         ];
         if (activeSegmentRef.current === "fills" || visitedFillsRef.current) {
@@ -676,12 +683,19 @@ export function useTradingData(activeSegment: TradingSegment = "positions") {
               if (!unmountedRef.current && gen === fillsGenRef.current) {
                 setRecords((prev) => mergeRestRecords(prev, next, wsLatestByKeyRef.current, wsSeenAtRef.current, debounceStartedAt));
               }
+            }).catch((e) => {
+              logDebounceErr("订单记录", e);
             }),
             api.listOrderFills({ limit: 200 }).then((next) => {
               if (!unmountedRef.current && gen === fillsGenRef.current) {
                 setFills(next);
                 setFillsLoaded(true);
                 setFillsError(null);
+              }
+            }).catch((e) => {
+              const message = logDebounceErr("成交明细", e);
+              if (!unmountedRef.current && gen === fillsGenRef.current) {
+                setFillsError(message);
               }
             }),
           );
@@ -694,13 +708,15 @@ export function useTradingData(activeSegment: TradingSegment = "positions") {
                 setStrategyRecordsLoaded(true);
                 setStrategyRecordsError(null);
               }
+            }).catch((e) => {
+              const message = logDebounceErr("策略记录", e);
+              if (!unmountedRef.current && gen === fillsGenRef.current) {
+                setStrategyRecordsError(message);
+              }
             }),
           );
         }
-        void Promise.all(tasks).catch((e) => {
-          const message = typeof e === "string" ? e : e instanceof Error ? e.message : "未知错误";
-          useConsoleStore.getState().addLog({ ts: Date.now(), level: "warn", source: "交易", message: `成交后刷新订单与策略记录失败：${message}` });
-        });
+        void Promise.allSettled(tasks);
       }, 500);
     }
   }, [orderUpdateSeq]);

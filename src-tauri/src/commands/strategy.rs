@@ -22,15 +22,17 @@ pub async fn disable_all_strategies(state: State<'_, Arc<AppState>>) -> Result<u
         let _ctl = crate::strategy::runtime::strategy_control_lock();
         crate::strategy::pairs::disable_all_pairs_db_only(&state.db)?;
         let ids = crate::strategy::disable_all_strategies_db_only(&state.db)?;
-        if let Ok(all) = crate::strategy::load_strategies(&state.db) {
-            for s in &all {
-                let _ = crate::strategy::runtime::bump_strategy_control_epoch(&s.id);
-            }
-        }
         let mut epochs = std::collections::HashMap::with_capacity(ids.len());
         for id in &ids {
             let epoch = crate::strategy::runtime::bump_epoch_and_signal_cancel(id);
             epochs.insert(id.clone(), epoch);
+        }
+        if let Ok(all) = crate::strategy::load_strategies(&state.db) {
+            for s in &all {
+                if !epochs.contains_key(&s.id) {
+                    let _ = crate::strategy::runtime::bump_strategy_control_epoch(&s.id);
+                }
+            }
         }
         crate::strategy::runtime::invalidate_strategy_cache(&state.db);
         (ids, epochs)
@@ -88,8 +90,6 @@ pub fn list_strategies(state: State<'_, Arc<AppState>>) -> Result<Vec<StrategyVi
 struct RestoreCancelOnDrop<'a> {
     db: &'a crate::data_engine::DataEngine,
     id: String,
-    #[allow(dead_code)]
-    epoch: u64,
     waiter_held: bool,
 }
 
@@ -169,11 +169,10 @@ where
 {
     let mut cancel_restore: Option<RestoreCancelOnDrop<'_>> = None;
     let round_guard = if let Some(id) = edit_id {
-        let epoch = crate::strategy::runtime::signal_strategy_cancel_with_epoch(id);
+        let _ = crate::strategy::runtime::signal_strategy_cancel_with_epoch(id);
         cancel_restore = Some(RestoreCancelOnDrop {
             db,
             id: id.to_string(),
-            epoch,
             waiter_held: true,
         });
         let guard = crate::strategy::runtime::acquire_strategy_round_lock(
@@ -2337,12 +2336,11 @@ mod lock_concurrency_tests {
         let flag = crate::strategy::runtime::get_or_create_cancel_flag(&id);
 
         // Case 1: DB enabled and last waiter exits => Drop clears cancel flag.
-        let epoch1 = crate::strategy::runtime::signal_strategy_cancel_with_epoch(&id);
+        let _ = crate::strategy::runtime::signal_strategy_cancel_with_epoch(&id);
         {
             let _guard = super::RestoreCancelOnDrop {
                 db: &env.db,
                 id: id.clone(),
-                epoch: epoch1,
                 waiter_held: true,
             };
         }
@@ -2353,12 +2351,11 @@ mod lock_concurrency_tests {
 
         // Case 2: concurrent disable -> enable while waiter is held => enable keeps
         // cancel=true while waiter > 0; waiter exit clears cancel=false (no stuck canceled).
-        let epoch2 = crate::strategy::runtime::signal_strategy_cancel_with_epoch(&id);
+        let _ = crate::strategy::runtime::signal_strategy_cancel_with_epoch(&id);
         {
             let _guard = super::RestoreCancelOnDrop {
                 db: &env.db,
                 id: id.clone(),
-                epoch: epoch2,
                 waiter_held: true,
             };
             let _ = super::set_strategy_enabled_atomic(&env.db, &id, false)
@@ -2376,13 +2373,12 @@ mod lock_concurrency_tests {
         );
 
         // Case 3: DB concurrently disabled => Drop must NOT clear cancel flag.
-        let epoch3 = crate::strategy::runtime::signal_strategy_cancel_with_epoch(&id);
+        let _ = crate::strategy::runtime::signal_strategy_cancel_with_epoch(&id);
         crate::strategy::set_strategy_enabled(&env.db, &id, false).expect("disable in db");
         {
             let _guard = super::RestoreCancelOnDrop {
                 db: &env.db,
                 id: id.clone(),
-                epoch: epoch3,
                 waiter_held: true,
             };
         }
@@ -2393,13 +2389,12 @@ mod lock_concurrency_tests {
 
         // Case 4: already released (waiter_held == false) => Drop must NOT clear cancel flag.
         crate::strategy::set_strategy_enabled(&env.db, &id, true).expect("re-enable in db");
-        let epoch4 = crate::strategy::runtime::strategy_control_epoch(&id);
+        let _ = crate::strategy::runtime::strategy_control_epoch(&id);
         crate::strategy::runtime::signal_strategy_cancel(&id);
         {
             let _guard = super::RestoreCancelOnDrop {
                 db: &env.db,
                 id: id.clone(),
-                epoch: epoch4,
                 waiter_held: false,
             };
         }
@@ -2423,14 +2418,12 @@ mod lock_concurrency_tests {
         let g1 = super::RestoreCancelOnDrop {
             db: &env.db,
             id: id.clone(),
-            epoch: e1,
             waiter_held: true,
         };
         let e2 = crate::strategy::runtime::signal_strategy_cancel_with_epoch(&id);
         let g2 = super::RestoreCancelOnDrop {
             db: &env.db,
             id: id.clone(),
-            epoch: e2,
             waiter_held: true,
         };
         assert_eq!(e1, e2);
@@ -2460,11 +2453,10 @@ mod lock_concurrency_tests {
         let id = env.instance.id.clone();
         let flag = crate::strategy::runtime::get_or_create_cancel_flag(&id);
 
-        let e = crate::strategy::runtime::signal_strategy_cancel_with_epoch(&id);
+        let _ = crate::strategy::runtime::signal_strategy_cancel_with_epoch(&id);
         let guard = super::RestoreCancelOnDrop {
             db: &env.db,
             id: id.clone(),
-            epoch: e,
             waiter_held: true,
         };
 

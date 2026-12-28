@@ -629,29 +629,23 @@ impl HyperliquidAdapter {
             })
             .cloned()
             .collect();
-        let latest_live = if delta_fills.is_empty() {
-            None
-        } else {
+        if !delta_fills.is_empty() {
             if !replay {
                 // Suppress false-positive drift warnings on the authoritative
                 // `clearinghouseState` frame arriving immediately after a live WS fill,
                 // without speculatively mutating `live.positions`.
                 self.reconcile.note_fill_at(&self.account_id, recv);
             }
-            self.base.apply_ws_trade_fills(
+            let _ = self.base.apply_ws_trade_fills(
                 &delta_fills,
                 None,
                 replay,
                 false,
                 recv,
                 |_, _| {},
-            )
-        };
-        if let Some(live) = latest_live {
-            self.publish_ws_recovered_live(live);
-        } else {
-            self.note_ws_heartbeat();
+            );
         }
+        self.note_ws_heartbeat();
         // Group by cloid: one append per order keeps the store write
         // to one lock per order, not one per fill.
         // P1 #10: authoritative `clearinghouseState` owns live positions; skip

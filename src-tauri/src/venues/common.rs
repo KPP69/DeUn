@@ -1406,6 +1406,17 @@ pub(crate) trait AccountWsLifecycle {
         }
     }
 
+    /// Publish a locally-estimated fill delta `AccountLive` without clearing
+    /// `degraded` or `last_error`. Fill-only WS frames are not full account/position
+    /// snapshots and must not suppress degraded REST takeover polling.
+    fn publish_ws_estimated_live(&self, live: crate::core::types::AccountLive) {
+        if !self.ws_running_flag().load(Ordering::Acquire) {
+            return;
+        }
+        self.note_ws_heartbeat();
+        self.ws_bus_ref().publish(crate::bus::AppEvent::AccountLive(live));
+    }
+
     /// Apply a balance-only WS frame without clearing `degraded` or `last_error`.
     /// Refreshes heartbeat timestamp, derives `(status, source, degraded, prev_err)`
     /// under strict acyclic lock order (`live -> last_error`), invokes `patch` to
@@ -2788,6 +2799,42 @@ mod rest_poll_backoff_tests {
             "publish_ws_recovered_live must never double-publish AccountLive"
         );
         assert_eq!(ws.logs.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn account_ws_lifecycle_publish_estimated_preserves_degraded_and_error() {
+        let ws = DummyWsLifecycle::new();
+        {
+            let mut st = ws.ws_state.lock().unwrap();
+            st.ever_healthy = true;
+            st.degraded = true;
+        }
+        *ws.last_error.lock().unwrap() = Some("degraded ws".to_string());
+        let mut seed = test_support::test_live("acc-contract", "dummy", "USDC", 1200.0, vec![]);
+        seed.degraded = true;
+        seed.source = "rest".to_string();
+        seed.error = Some("degraded ws".to_string());
+        ws.live.write().unwrap().insert("acc-contract".to_string(), seed.clone());
+        let mut rx = ws.bus.subscribe();
+
+        ws.publish_ws_estimated_live(seed);
+
+        assert!(ws.ws_state.lock().unwrap().degraded, "fill-only estimate must not clear degraded");
+        assert_eq!(ws.last_error.lock().unwrap().as_deref(), Some("degraded ws"));
+        let stored = ws.live.read().unwrap().get("acc-contract").cloned().unwrap();
+        assert!(stored.degraded);
+        assert_eq!(stored.source, "rest");
+        assert_eq!(stored.error.as_deref(), Some("degraded ws"));
+        let ev = rx.try_recv().expect("must publish estimated AccountLive once");
+        match ev {
+            crate::bus::AppEvent::AccountLive(a) => {
+                assert!(a.degraded);
+                assert_eq!(a.source, "rest");
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+        assert!(rx.try_recv().is_err());
+        assert!(ws.logs.lock().unwrap().is_empty(), "must not log false recovery");
     }
 
     #[test]

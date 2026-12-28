@@ -589,23 +589,29 @@ impl HyperliquidAdapter {
             .await
             .ok()?;
         let arr = v.as_array()?;
-        let mut qty = 0.0f64;
-        let mut notional = 0.0f64;
-        for f in arr {
-            if f["oid"].as_u64() != Some(oid) {
-                continue;
-            }
-            let sz = f64_from(&f["sz"]);
-            let px = f64_from(&f["px"]);
-            qty += sz;
-            notional += sz * px;
-        }
-        if qty > 0.0 {
-            Some(notional / qty)
-        } else {
-            None
-        }
+        compute_fills_vwap(arr, oid)
     }
+}
+
+fn compute_fills_vwap(arr: &[Value], oid: u64) -> Option<f64> {
+    let mut qty = 0.0f64;
+    let mut notional = 0.0f64;
+    for f in arr {
+        if f["oid"].as_u64() != Some(oid) {
+            continue;
+        }
+        let sz = f64_from(&f["sz"]);
+        let px = f64_from(&f["px"]);
+        let prod = sz * px;
+        if !sz.is_finite() || sz <= 0.0 || !px.is_finite() || px <= 0.0 || !prod.is_finite() {
+            continue;
+        }
+        qty += sz;
+        notional += prod;
+    }
+    (qty > 0.0)
+        .then_some(notional / qty)
+        .filter(|p| p.is_finite() && *p > 0.0)
 }
 
 
@@ -2036,6 +2042,26 @@ mod prop_tests {
             Some("222")
         );
         assert!(find_trigger_order_oid_in_open(&open, "0xnone", "SOL", "buy", 100.0).is_none());
+    }
+
+    #[test]
+    fn compute_fills_vwap_ignores_non_positive_and_non_finite_entries() {
+        let arr = vec![
+            serde_json::json!({"oid": 42, "sz": "2.0", "px": "100.0"}),
+            serde_json::json!({"oid": 42, "sz": "-1.0", "px": "999.0"}),
+            serde_json::json!({"oid": 42, "sz": "1.0", "px": "-50.0"}),
+            serde_json::json!({"oid": 42, "sz": "NaN", "px": "200.0"}),
+            serde_json::json!({"oid": 42, "sz": "3.0", "px": "110.0"}),
+            serde_json::json!({"oid": 99, "sz": "5.0", "px": "500.0"}),
+        ];
+        let vwap = super::compute_fills_vwap(&arr, 42).expect("valid fills produce finite VWAP");
+        assert!((vwap - 106.0).abs() < 1e-9, "expected 106.0, got {vwap}");
+
+        let bad_only = vec![
+            serde_json::json!({"oid": 7, "sz": "-2.0", "px": "100.0"}),
+            serde_json::json!({"oid": 7, "sz": "0", "px": "100.0"}),
+        ];
+        assert!(super::compute_fills_vwap(&bad_only, 7).is_none());
     }
 
 }

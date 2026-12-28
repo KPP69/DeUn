@@ -138,7 +138,7 @@ impl ArchAdapter {
                     );
                     self.base.group_and_append_fills(vec![fill]);
                     if let Some(live) = latest_live {
-                        self.publish_ws_recovered_live(live);
+                        self.publish_ws_estimated_live(live);
                     }
                 }
                 self.wake_sync();

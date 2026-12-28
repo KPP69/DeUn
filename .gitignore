@@ -10,3 +10,10 @@ src-tauri/icons/icon.png
 
 src-tauri/icons/icon.ico
 src-tauri/gen/
+
+# local handoff & secret safety
+PROJECT_STATE.md
+.env
+.env.*
+*.pem
+*.key

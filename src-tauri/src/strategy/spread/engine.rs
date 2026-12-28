@@ -810,10 +810,7 @@ pub(crate) async fn execute(
     } else {
         None
     };
-    if fill_a > 0.0
-        || fill_b > 0.0
-        || should_commit_pending_lease(&ra, &rb, fill_a, fill_b, true, true, false)
-    {
+    if should_commit_pending_lease(&ra, &rb, fill_a, fill_b, true, true, false) {
         if let Some(ref mut lg) = lease_guard {
             lg.commit();
         }

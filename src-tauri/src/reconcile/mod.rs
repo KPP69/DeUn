@@ -208,8 +208,7 @@ pub async fn query_order_latest(
             .await
     } else if let Ok(oid) = info.order_id.parse::<u64>() {
         adapter.query_order_by_oid(&info.account_id, oid).await
-    } else if has_real_cloid && info.client_order_id.parse::<u64>().is_ok() {
-        let oid = info.client_order_id.parse::<u64>().unwrap_or(0);
+    } else if let (true, Ok(oid)) = (has_real_cloid, info.client_order_id.parse::<u64>()) {
         adapter.query_order_by_oid(&info.account_id, oid).await
     } else if has_real_cloid {
         adapter
@@ -1137,7 +1136,7 @@ pub async fn run_account_reconcile_loop<FA, FutA, FO, FutO, H>(
         } else {
             0
         };
-        let (woken, grace_expired) = if pending_post_grace_wake && grace_wait_ms > 0 {
+        let (woken, _grace_expired) = if pending_post_grace_wake && grace_wait_ms > 0 {
             tokio::select! {
                 _ = tokio::time::sleep(Duration::from_millis(grace_wait_ms)) => (false, true),
                 _ = tick.tick() => (false, false),
@@ -1173,7 +1172,7 @@ pub async fn run_account_reconcile_loop<FA, FutA, FO, FutO, H>(
             .map(|t| t.elapsed() >= healthy_interval)
             .unwrap_or(true);
         let orders_due = last_orders_sync.elapsed() >= healthy_interval;
-        let run_deferred_wake = pending_post_grace_wake && (grace_expired || !in_grace) && !in_grace;
+        let run_deferred_wake = pending_post_grace_wake && !in_grace;
         if !woken && !run_deferred_wake && healthy && !orders_due && (!acct_due || in_grace) {
             continue;
         }

@@ -1512,8 +1512,6 @@ pub async fn close_strategy_positions_with_rounds(
 struct ClearCancelIfEnabledOnDrop<'a> {
     db: &'a DataEngine,
     strategy_id: &'a str,
-    #[allow(dead_code)]
-    epoch: u64,
 }
 
 impl Drop for ClearCancelIfEnabledOnDrop<'_> {
@@ -1537,11 +1535,10 @@ pub async fn close_strategy_positions_with_context(
     post_close_cleanup: Option<Box<dyn FnOnce() + Send>>,
     pair_leases: Option<&super::arbiter::PairLeaseManager>,
 ) -> Result<String, String> {
-    let epoch = signal_strategy_cancel_with_epoch(strategy_id);
+    let _ = signal_strategy_cancel_with_epoch(strategy_id);
     let _cancel_guard = ClearCancelIfEnabledOnDrop {
         db,
         strategy_id,
-        epoch,
     };
     let Some(_round_guard) = acquire_strategy_round_lock(
         strategy_id,
@@ -2621,12 +2618,11 @@ mod cache_tests {
         let flag = get_or_create_cancel_flag(&id);
 
         // Case 1: DB enabled and last waiter exits => Drop clears cancel flag.
-        let epoch1 = signal_strategy_cancel_with_epoch(&id);
+        let _ = signal_strategy_cancel_with_epoch(&id);
         {
             let _guard = super::ClearCancelIfEnabledOnDrop {
                 db: &env.db,
                 strategy_id: &id,
-                epoch: epoch1,
             };
         }
         assert!(
@@ -2636,12 +2632,11 @@ mod cache_tests {
 
         // Case 2: concurrent disable -> enable while waiter is held => enable keeps
         // cancel=true while waiter > 0; dropping the waiter clears cancel=false (no stuck canceled).
-        let epoch2 = signal_strategy_cancel_with_epoch(&id);
+        let _ = signal_strategy_cancel_with_epoch(&id);
         {
             let _guard = super::ClearCancelIfEnabledOnDrop {
                 db: &env.db,
                 strategy_id: &id,
-                epoch: epoch2,
             };
             {
                 let _ctl = strategy_control_lock();
@@ -2664,13 +2659,12 @@ mod cache_tests {
         );
 
         // Case 3: DB concurrently disabled => Drop must NOT clear cancel flag.
-        let epoch3 = signal_strategy_cancel_with_epoch(&id);
+        let _ = signal_strategy_cancel_with_epoch(&id);
         set_strategy_enabled(&env.db, &id, false).expect("disable in db");
         {
             let _guard = super::ClearCancelIfEnabledOnDrop {
                 db: &env.db,
                 strategy_id: &id,
-                epoch: epoch3,
             };
         }
         assert!(
@@ -2692,13 +2686,11 @@ mod cache_tests {
         let g1 = super::ClearCancelIfEnabledOnDrop {
             db: &env.db,
             strategy_id: &id,
-            epoch: e1,
         };
         let e2 = signal_strategy_cancel_with_epoch(&id);
         let g2 = super::ClearCancelIfEnabledOnDrop {
             db: &env.db,
             strategy_id: &id,
-            epoch: e2,
         };
         assert_eq!(e1, e2);
         assert!(flag.load(std::sync::atomic::Ordering::Acquire));

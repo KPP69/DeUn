@@ -564,7 +564,7 @@ impl LighterAdapter {
             filled_quantity: filled,
             remaining_quantity: f64_from(&v["remaining_base_amount"]).max(0.0),
             average_fill_price: (filled > 0.0 && filled_quote > 0.0)
-                .then(|| filled_quote / filled)
+                .then_some(filled_quote / filled)
                 .filter(|v| v.is_finite() && *v > 0.0),
             trigger_px,
             tpsl: tpsl_of(v),
