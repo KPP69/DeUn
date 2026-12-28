@@ -45,7 +45,6 @@ export function validateRotationForm(
 
   const parsed: RotationParams = {
     ...DEFAULT_ROTATION_PARAMS,
-    makerLegMode: form.makerLegMode,
     protectOrders: form.protectOrders,
   };
 

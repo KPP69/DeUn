@@ -87,6 +87,20 @@ pub fn book_is_fresh(exec: &ExecDeps, leg: &LegRef, book: &OrderBook, now: i64) 
         .is_fresh_at(&(leg.exchange_id.clone(), leg.symbol.clone()), Some(book.ts), now)
 }
 
+/// Strict entry-only freshness check for one leg:
+/// enforces finite/positive/uncrossed BBO plus 10s per-symbol freshness (no 60s quiet bypass).
+pub fn book_is_fresh_for_entry(exec: &ExecDeps, leg: &LegRef, book: &OrderBook, now: i64) -> bool {
+    let (Some(bid_lvl), Some(ask_lvl)) = (book.bids.first(), book.asks.first()) else {
+        return false;
+    };
+    let (bid, ask) = (bid_lvl.0, ask_lvl.0);
+    if !bid.is_finite() || !ask.is_finite() || bid <= 0.0 || bid >= ask {
+        return false;
+    }
+    exec.streams
+        .is_entry_fresh_at(&(leg.exchange_id.clone(), leg.symbol.clone()), Some(book.ts), now)
+}
+
 /// Verified inputs for one strategy evaluation round.
 pub struct ReadyContext {
     pub book_a: Arc<OrderBook>,

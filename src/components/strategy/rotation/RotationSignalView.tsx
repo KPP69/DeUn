@@ -131,7 +131,7 @@ export default function RotationSignalView({ legs, report, focusSymbol, embedded
           <div className="flex flex-wrap items-center gap-2.5">
             <div className="text-base font-semibold text-ds-text-1">信号数据</div>
             <Badge variant="tag" tone="neutral">{legs}</Badge>
-            <span className="text-xs text-ds-text-3">按 12h 生存窗净年化排序</span>
+            <span className="text-xs text-ds-text-3">按 24h 生存窗净年化排序</span>
           </div>
         </div>
       )}
@@ -160,7 +160,7 @@ export default function RotationSignalView({ legs, report, focusSymbol, embedded
           </div>
         </SignalKpiTile>
         <SignalKpiTile label="排序规则" className={ROT_TILE_CLS}>
-          <div className="mt-1 text-base font-semibold text-ds-text-1 truncate">12h 生存窗净年化</div>
+          <div className="mt-1 text-base font-semibold text-ds-text-1 truncate">24h 生存窗净年化</div>
           <div className="mt-0.5 text-xs text-ds-text-3 truncate" title="仅缺盘口/深度时隐藏数值，无法回本如实显示负净年化">缺盘口/深度时隐藏数值</div>
         </SignalKpiTile>
       </div>

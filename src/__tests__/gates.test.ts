@@ -565,12 +565,12 @@ describe("Frontend repo-wide static & design gates", () => {
 
     const typesTs = read("src/lib/types.ts");
     expect(typesTs).toContain("persistSec: 1,");
-    expect(typesTs).toContain("legSlippageBps: 15,");
+    expect(typesTs).toContain("legSlippageBps: 0,");
     expect(typesTs).toContain("hedgeSlippageBps: 20,");
 
     const docsStrats = read("docs/STRATEGIES.md");
     expect(docsStrats).toContain("persistSec`（默认 `1s`）");
-    expect(docsStrats).toContain("legSlippageBps`（默认 `15.0 bps`）");
+    expect(docsStrats).toContain("legSlippageBps`（默认 `0 bps`，自动保护）");
 
     for (const editorRel of [
       "src/components/strategy/spread/SpreadStrategyEditor.tsx",

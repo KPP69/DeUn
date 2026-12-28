@@ -399,6 +399,8 @@ pub struct LeaseBid {
     pub kind: String,
     pub symbol: String,
     pub score: f64,
+    pub vol_usd_per_h: f64,
+    pub pair_margin_usd: f64,
     pub actionable_now: bool,
     pub first_seen_at_ms: i64,
     pub updated_at_ms: i64,
@@ -430,7 +432,76 @@ pub struct LeaseBidInput<'a> {
     pub kind: &'a str,
     pub symbol: &'a str,
     pub score: f64,
+    pub vol_usd_per_h: f64,
+    pub pair_margin_usd: f64,
     pub actionable_now: bool,
+}
+
+/// Partition-scoped profit cutoff: a candidate within `[cutoff, p_max]` is in the
+/// top profit band (indistinguishable profit -> turnover breaks ties).
+/// `delta_noise = max(0.01, pair_margin_ref * 0.000025)`.
+#[inline]
+pub fn arbiter_profit_cutoff(p_max: f64, pair_margin_ref: f64) -> f64 {
+    if !p_max.is_finite() || p_max <= 0.0 {
+        return 0.0;
+    }
+    let margin_ref = if pair_margin_ref.is_finite() {
+        pair_margin_ref.max(0.0)
+    } else {
+        0.0
+    };
+    let delta_noise = (margin_ref * 0.000025).max(0.01);
+    (p_max / ARBITER_HYSTERESIS_RATIO).min(p_max - delta_noise)
+}
+
+/// Strict total order for Tier A candidates within a fixed `actionable_now` partition.
+/// Priority hierarchy:
+/// 1. `actionable_now` first
+/// 2. Tier 1: top profit band (`composite_score >= cutoff`) beats strictly lower profit
+/// 3. Tier 2: within top profit band, higher hourly turnover (`vol_usd_per_h`) wins
+/// 4. Deterministic tie-breakers (`composite_score`, `r_profit`, `r_vol`, `symbol`) using `.total_cmp()`.
+pub fn cmp_tier_a_total(
+    a: &ArbiterCandidate,
+    b: &ArbiterCandidate,
+    cutoff_actionable: f64,
+    cutoff_waiting: f64,
+) -> std::cmp::Ordering {
+    let ord_act = b.actionable_now.cmp(&a.actionable_now);
+    if ord_act != std::cmp::Ordering::Equal {
+        return ord_act;
+    }
+    let cutoff = if a.actionable_now {
+        cutoff_actionable
+    } else {
+        cutoff_waiting
+    };
+    let a_in_band = cutoff <= 0.0 || a.composite_score >= cutoff;
+    let b_in_band = cutoff <= 0.0 || b.composite_score >= cutoff;
+    let ord_band = b_in_band.cmp(&a_in_band);
+    if ord_band != std::cmp::Ordering::Equal {
+        return ord_band;
+    }
+    let vol_per_h = |c: &ArbiterCandidate| -> f64 {
+        c.expected_hold_hours
+            .filter(|&h| h.is_finite() && h > 0.0)
+            .map(|h| fin_or_zero(c.expected_volume_usd / h).max(0.0))
+            .unwrap_or(0.0)
+    };
+    if a_in_band {
+        vol_per_h(b)
+            .total_cmp(&vol_per_h(a))
+            .then_with(|| b.composite_score.total_cmp(&a.composite_score))
+            .then_with(|| b.r_profit.unwrap_or(0.0).total_cmp(&a.r_profit.unwrap_or(0.0)))
+            .then_with(|| b.r_vol.unwrap_or(0.0).total_cmp(&a.r_vol.unwrap_or(0.0)))
+            .then_with(|| a.symbol.cmp(&b.symbol))
+    } else {
+        b.composite_score
+            .total_cmp(&a.composite_score)
+            .then_with(|| vol_per_h(b).total_cmp(&vol_per_h(a)))
+            .then_with(|| b.r_profit.unwrap_or(0.0).total_cmp(&a.r_profit.unwrap_or(0.0)))
+            .then_with(|| b.r_vol.unwrap_or(0.0).total_cmp(&a.r_vol.unwrap_or(0.0)))
+            .then_with(|| a.symbol.cmp(&b.symbol))
+    }
 }
 
 impl PairLeaseManager {
@@ -448,7 +519,21 @@ impl PairLeaseManager {
     ) {
         let key = canonical_pair_key(acc_a, acc_b);
         let mut all = lock_recover(&self.bids);
-        if !bid.actionable_now || !bid.score.is_finite() || bid.score <= 0.0 {
+        let vol_clean = if bid.vol_usd_per_h.is_finite() {
+            bid.vol_usd_per_h.max(0.0)
+        } else {
+            0.0
+        };
+        let margin_clean = if bid.pair_margin_usd.is_finite() {
+            bid.pair_margin_usd.max(0.0)
+        } else {
+            0.0
+        };
+        if !bid.actionable_now
+            || !bid.score.is_finite()
+            || bid.score < 0.0
+            || (bid.score <= 0.0 && vol_clean <= 0.0)
+        {
             if let Some(pair_bids) = all.get_mut(&key) {
                 pair_bids.remove(bid.strategy_id);
                 if pair_bids.is_empty() {
@@ -470,6 +555,8 @@ impl PairLeaseManager {
                 kind: bid.kind.to_string(),
                 symbol: bid.symbol.to_string(),
                 score: bid.score,
+                vol_usd_per_h: vol_clean,
+                pair_margin_usd: margin_clean,
                 actionable_now: bid.actionable_now,
                 first_seen_at_ms,
                 updated_at_ms: now,
@@ -731,29 +818,50 @@ impl PairLeaseManager {
             let mut all_bids = lock_recover(&self.bids);
             if let Some(pair_bids) = all_bids.get_mut(&key) {
                 pair_bids.retain(|_, b| now.saturating_sub(b.updated_at_ms) <= LEASE_BID_TTL_MS);
-                let my_score = pair_bids
+                let my_bid = pair_bids
                     .get(req.strategy_id)
+                    .filter(|b| b.actionable_now && b.score.is_finite());
+                let my_score = my_bid.map(|b| b.score).unwrap_or(0.0);
+                let my_vol = my_bid.map(|b| b.vol_usd_per_h).unwrap_or(0.0);
+                let p_max = pair_bids
+                    .values()
                     .filter(|b| b.actionable_now && b.score.is_finite())
                     .map(|b| b.score)
-                    .unwrap_or(0.0);
-                let yield_threshold = if my_score > 0.0 {
-                    my_score * ARBITER_HYSTERESIS_RATIO
-                } else {
-                    0.0
-                };
+                    .fold(0.0_f64, f64::max);
+                let pair_margin_ref = pair_bids
+                    .values()
+                    .filter(|b| b.actionable_now && b.pair_margin_usd.is_finite())
+                    .map(|b| b.pair_margin_usd)
+                    .fold(0.0_f64, f64::max);
+                let cutoff = arbiter_profit_cutoff(p_max, pair_margin_ref);
+                let my_in_band = my_bid.is_some() && (cutoff <= 0.0 || my_score >= cutoff);
                 if let Some(rival) = pair_bids
                     .values()
                     .filter(|b| {
-                        b.strategy_id != req.strategy_id
-                            && b.actionable_now
-                            && b.score.is_finite()
-                            && b.score > yield_threshold + 1e-6
-                            && now.saturating_sub(b.first_seen_at_ms) < LEASE_BID_YIELD_WINDOW_MS
+                        if b.strategy_id == req.strategy_id
+                            || !b.actionable_now
+                            || !b.score.is_finite()
+                            || now.saturating_sub(b.first_seen_at_ms) >= LEASE_BID_YIELD_WINDOW_MS
+                        {
+                            return false;
+                        }
+                        let rival_in_band = cutoff <= 0.0 || b.score >= cutoff;
+                        if rival_in_band && !my_in_band {
+                            // Tier 1: rival is in top profit band while we are strictly below cutoff
+                            // (or we have no registered bid).
+                            b.score > my_score * ARBITER_HYSTERESIS_RATIO + 1e-6
+                                || (my_bid.is_none() && (b.score > 0.0 || b.vol_usd_per_h > 0.0))
+                        } else if rival_in_band && my_in_band {
+                            // Tier 2: similar profit -> higher hourly turnover wins (with 15% hysteresis).
+                            b.vol_usd_per_h > my_vol * ARBITER_HYSTERESIS_RATIO + 1e-6
+                        } else {
+                            false
+                        }
                     })
                     .max_by(|a, b| {
                         a.score
-                            .partial_cmp(&b.score)
-                            .unwrap_or(std::cmp::Ordering::Equal)
+                            .total_cmp(&b.score)
+                            .then_with(|| a.vol_usd_per_h.total_cmp(&b.vol_usd_per_h))
                     })
                 {
                     let rival_label = strategy_kind_label(&rival.kind);
@@ -954,7 +1062,7 @@ pub fn adapt_spread_auto_candidates_with_opts(
             let leg_notional = live_hold
                 .map(|h| fin_or_zero(h.notional_per_leg_usd).max(0.0))
                 .filter(|&v| v > 0.0)
-                .unwrap_or_else(|| fin_or_zero(margin_per_leg * eff_lev * slice_frac).max(0.0));
+                .unwrap_or_else(|| fin_or_zero(margin_per_leg * eff_lev).max(0.0));
             let required_margin_usd = live_hold
                 .map(|h| fin_or_zero(h.margin_used_usd).max(0.0))
                 .filter(|&v| v > 0.0)
@@ -1235,7 +1343,7 @@ pub fn adapt_spread_manual_candidate_with_opts(
     let leg_notional = live_hold
         .map(|h| fin_or_zero(h.notional_per_leg_usd).max(0.0))
         .filter(|&v| v > 0.0)
-        .unwrap_or_else(|| fin_or_zero(margin_per_leg * eff_lev * slice_frac).max(0.0));
+        .unwrap_or_else(|| fin_or_zero(margin_per_leg * eff_lev).max(0.0));
     let required_margin_usd = live_hold
         .map(|h| fin_or_zero(h.margin_used_usd).max(0.0))
         .filter(|&v| v > 0.0)
@@ -1573,14 +1681,14 @@ pub fn adapt_rotation_candidates_with_holding(
                     && r.diffusion_horizon_hours > 0.0
                 {
                     r.diffusion_horizon_hours
-                        .min(crate::strategy::funding::ROTATION_EVAL_HORIZON_CAP_HOURS)
+                        .min(crate::strategy::funding::ROTATION_H_REF_HOURS)
                 } else {
                     r.optimal_hold_hours
                 };
                 let hold_h = sanitize_hold_hours(
                     h_eval_raw,
                     crate::strategy::funding::MIN_SURVIVAL_HOLD_HOURS,
-                    crate::strategy::funding::ROTATION_EVAL_HORIZON_CAP_HOURS,
+                    crate::strategy::funding::ROTATION_H_REF_HOURS,
                     4.0,
                 );
                 let p_be_fill = crate::strategy::funding::breakeven_fill_prob(
@@ -1920,18 +2028,28 @@ pub fn rank_arbiter_candidates(
         }
     };
 
+    let (p_max_act, margin_ref_act) = active
+        .iter()
+        .filter(|c| c.tier == "A" && c.actionable_now)
+        .fold((0.0_f64, 0.0_f64), |(pm, mr), c| {
+            (pm.max(c.composite_score), mr.max(c.required_margin_usd))
+        });
+    let (p_max_wait, margin_ref_wait) = active
+        .iter()
+        .filter(|c| c.tier == "A" && !c.actionable_now)
+        .fold((0.0_f64, 0.0_f64), |(pm, mr), c| {
+            (pm.max(c.composite_score), mr.max(c.required_margin_usd))
+        });
+    let cutoff_actionable = arbiter_profit_cutoff(p_max_act, margin_ref_act);
+    let cutoff_waiting = arbiter_profit_cutoff(p_max_wait, margin_ref_wait);
+
     active.sort_by(|a, b| {
         let ord = tier_order(&a.tier).cmp(&tier_order(&b.tier));
         if ord != std::cmp::Ordering::Equal {
             return ord;
         }
         if a.tier == "A" {
-            b.actionable_now
-                .cmp(&a.actionable_now)
-                .then_with(|| b.composite_score.total_cmp(&a.composite_score))
-                .then_with(|| b.r_profit.unwrap_or(0.0).total_cmp(&a.r_profit.unwrap_or(0.0)))
-                .then_with(|| b.r_vol.unwrap_or(0.0).total_cmp(&a.r_vol.unwrap_or(0.0)))
-                .then_with(|| a.symbol.cmp(&b.symbol))
+            cmp_tier_a_total(a, b, cutoff_actionable, cutoff_waiting)
         } else if a.tier == "C" {
             let is_missing = |c: &ArbiterCandidate| {
                 c.status_label == "缺盘口" || c.status_label == "深度缺"
@@ -2070,9 +2188,9 @@ mod tests {
         let mgr = PairLeaseManager::new();
         let t0 = 100_000;
         // Rotation publishes a higher-scoring Tier-A bid (score 42.0) on the pair.
-        mgr.update_top_bid_at("acc_a", "acc_b", LeaseBidInput { strategy_id: "rot_1", kind: "rotation", symbol: "MU", score: 42.0, actionable_now: true }, t0);
+        mgr.update_top_bid_at("acc_a", "acc_b", LeaseBidInput { strategy_id: "rot_1", kind: "rotation", symbol: "MU", score: 42.0, vol_usd_per_h: 5000.0, pair_margin_usd: 1000.0, actionable_now: true }, t0);
         // Spread publishes a lower-scoring bid (score 12.0) and attempts to acquire within yield window.
-        mgr.update_top_bid_at("acc_a", "acc_b", LeaseBidInput { strategy_id: "spr_1", kind: "spread", symbol: "INJ", score: 12.0, actionable_now: true }, t0 + 100);
+        mgr.update_top_bid_at("acc_a", "acc_b", LeaseBidInput { strategy_id: "spr_1", kind: "spread", symbol: "INJ", score: 12.0, vol_usd_per_h: 5000.0, pair_margin_usd: 1000.0, actionable_now: true }, t0 + 100);
         let req_spread = LeaseAcquireRequest {
             acc_a: "acc_a",
             acc_b: "acc_b",
@@ -2102,7 +2220,7 @@ mod tests {
 
         // After LEASE_BID_YIELD_WINDOW_MS (1500ms) elapses without rotation taking the lease,
         // spread acquires cleanly without deadlock even if rotation refreshes its bid.
-        mgr.update_top_bid_at("acc_a", "acc_b", LeaseBidInput { strategy_id: "rot_1", kind: "rotation", symbol: "MU", score: 42.0, actionable_now: true }, t0 + 1_600);
+        mgr.update_top_bid_at("acc_a", "acc_b", LeaseBidInput { strategy_id: "rot_1", kind: "rotation", symbol: "MU", score: 42.0, vol_usd_per_h: 5000.0, pair_margin_usd: 1000.0, actionable_now: true }, t0 + 1_600);
         let guard = mgr
             .try_acquire_pending_at(req_spread, t0 + LEASE_BID_YIELD_WINDOW_MS + 100)
             .expect("yield window expiry must prevent deadlock");

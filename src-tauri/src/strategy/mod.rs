@@ -62,7 +62,7 @@ fn default_persist_sec() -> f64 {
 }
 
 fn default_leg_slippage_bps() -> f64 {
-    15.0
+    0.0
 }
 
 fn default_hedge_slippage_bps() -> f64 {
@@ -445,6 +445,12 @@ pub struct StrategyView {
     pub rotation_live: Option<RotationLiveSummary>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub spread_live: Option<SpreadLiveSummary>,
+    #[serde(default = "default_true")]
+    pub pnl_valid: bool,
+    #[serde(default)]
+    pub unreconciled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fee_drift_warning: Option<String>,
 }
 
 const SETTINGS_KEY: &str = "strategies";
@@ -897,36 +903,6 @@ pub fn save_rotation_strategy(
 ) -> Result<SaveStrategyResult, String> {
     input.params.validate()?;
     validate_legs(sync, db, &input.leg_a, &input.leg_b)?;
-    {
-        use rotation::MakerLegMode;
-        let a_post_only = crate::venues::by_id(&input.leg_a.exchange_id)
-            .map(|v| v.capabilities().post_only_orders)
-            .unwrap_or(false);
-        let b_post_only = crate::venues::by_id(&input.leg_b.exchange_id)
-            .map(|v| v.capabilities().post_only_orders)
-            .unwrap_or(false);
-        match input.params.maker_leg_mode {
-            MakerLegMode::LegA if !a_post_only => {
-                return Err(format!(
-                    "A 腿交易所（{}）不支持 post_only 挂单，请选择「自动低费」或其他模式",
-                    input.leg_a.exchange_id
-                ));
-            }
-            MakerLegMode::LegB if !b_post_only => {
-                return Err(format!(
-                    "B 腿交易所（{}）不支持 post_only 挂单，请选择「自动低费」或其他模式",
-                    input.leg_b.exchange_id
-                ));
-            }
-            MakerLegMode::BothMaker if !a_post_only || !b_post_only => {
-                return Err(
-                    "所选交易所不支持双腿 post_only 挂单，请选择「自动低费」或其他模式"
-                        .to_string(),
-                );
-            }
-            _ => {}
-        }
-    }
     let _cfg_guard = strategy_cfg_lock();
     let mut list = load_strategies_unlocked(db)?;
     let now = now_ms();
@@ -1361,9 +1337,18 @@ pub fn list_strategy_views(
             let origin = format!("strategy:{}", s.id);
             let orders_placed = counts.get(&origin).copied().unwrap_or(0);
             let st = stats_snap.get(&s.id);
+            let persisted_rot = if s.kind == "rotation" {
+                Some(rotation::store::load_rotation_state(db, &s.id))
+            } else {
+                None
+            };
+            let (pnl_valid, unreconciled, fee_drift_warning) = match persisted_rot.as_ref() {
+                Some(p) => (!p.unreconciled_pnl, p.unreconciled_pnl, p.fee_drift_warning.clone()),
+                None => (true, false, None),
+            };
             let rotation_live = if s.kind == "rotation" {
                 st.and_then(|x| x.rotation_live.clone()).or_else(|| {
-                    let persisted = rotation::store::load_rotation_state(db, &s.id);
+                    let persisted = persisted_rot.as_ref()?;
                     let is_flat_phase = matches!(
                         persisted.phase,
                         rotation::state_machine::RotationPhase::Idle
@@ -1442,6 +1427,9 @@ pub fn list_strategy_views(
                 orders_placed,
                 rotation_live,
                 spread_live,
+                pnl_valid,
+                unreconciled,
+                fee_drift_warning,
             }
         })
         .collect())
@@ -2185,16 +2173,16 @@ mod prop_tests {
         use crate::strategy::SpreadParams;
         let d = SpreadParams::default();
         assert!((d.persist_sec - 1.0).abs() < 1e-12);
-        assert!((d.leg_slippage_bps - 15.0).abs() < 1e-12);
+        assert!((d.leg_slippage_bps - 0.0).abs() < 1e-12);
         assert!((d.hedge_slippage_bps - 20.0).abs() < 1e-12);
-        assert!((d.effective_leg_slippage_bps() - 15.0).abs() < 1e-12);
+        assert!((d.effective_leg_slippage_bps() - 0.0).abs() < 1e-12);
 
         let parsed: SpreadParams = serde_json::from_str(
             r#"{"midlineBps":0,"upperBps":5,"lowerBps":5,"takeFraction":0.5}"#,
         )
         .expect("serde defaults");
         assert!((parsed.persist_sec - 1.0).abs() < 1e-12);
-        assert!((parsed.leg_slippage_bps - 15.0).abs() < 1e-12);
+        assert!((parsed.leg_slippage_bps - 0.0).abs() < 1e-12);
         assert!((parsed.hedge_slippage_bps - 20.0).abs() < 1e-12);
 
         let now = now_ms();

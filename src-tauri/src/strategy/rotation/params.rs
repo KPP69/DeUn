@@ -4,38 +4,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::strategy::funding::MakerFeeRole;
 use crate::strategy::LegRef;
-
-/// Which leg executes as Maker (Post-Only) during open/close.
-#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
-#[cfg_attr(test, derive(ts_rs::TS))]
-#[cfg_attr(test, ts(export, export_to = "../../src/lib/generated/"))]
-pub enum MakerLegMode {
-    /// Automatically choose the leg with greater taker-minus-maker fee savings.
-    #[default]
-    AutoLowFee,
-    /// Use Leg A as Maker, Leg B as Taker hedge.
-    LegA,
-    /// Use Leg B as Maker, Leg A as Taker hedge.
-    LegB,
-    /// Conditional dual-Maker Post-Only on both legs (when both venues support post-only).
-    BothMaker,
-    /// Dual-Taker IOC on both legs.
-    None,
-}
-
-impl From<MakerLegMode> for MakerFeeRole {
-    fn from(m: MakerLegMode) -> Self {
-        match m {
-            MakerLegMode::AutoLowFee => MakerFeeRole::AutoLowFee,
-            MakerLegMode::LegA => MakerFeeRole::LegA,
-            MakerLegMode::LegB => MakerFeeRole::LegB,
-            MakerLegMode::BothMaker => MakerFeeRole::BothMaker,
-            MakerLegMode::None => MakerFeeRole::None,
-        }
-    }
-}
 
 /// Complete parameter set for `费率对冲轮换` (`kind = "rotation"`).
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -51,8 +20,6 @@ pub struct RotationParams {
     pub auto_pool_size: u32,
     /// Rolling basis midline window in hours.
     pub basis_window_hours: f64,
-    /// Maker leg assignment mode.
-    pub maker_leg_mode: MakerLegMode,
 
     // Row 2
     /// Minimum net annualized funding yield (%) required to open.
@@ -93,7 +60,6 @@ impl Default for RotationParams {
             margin_per_leg_usd: 1000.0,
             auto_pool_size: 200,
             basis_window_hours: 4.0,
-            maker_leg_mode: MakerLegMode::AutoLowFee,
             min_apr_pct: 0.0,
             cooldown_seconds: 60.0,
             min_corridor_pct: 3.0,
@@ -244,7 +210,6 @@ mod tests {
         assert_eq!(parsed.margin_per_leg_usd, 250.0);
         assert_eq!(parsed.auto_pool_size, 25);
         assert_eq!(parsed.min_apr_pct, 12.5);
-        assert_eq!(parsed.maker_leg_mode, MakerLegMode::BothMaker);
     }
 
     #[test]

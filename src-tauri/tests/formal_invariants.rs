@@ -363,6 +363,7 @@ fn build_event_alphabet(
         close_pnl_source: ClosePnlSource::ExecutableL2,
         executable_close_pnl_usd: Some(0.0),
         executable_close_gross_pnl_usd: None,
+        adverse_basis_pct: None,
     };
     let breached_legs = ObservedLegs {
         qty_a: 0.1,
@@ -381,6 +382,7 @@ fn build_event_alphabet(
         close_pnl_source: ClosePnlSource::MarkPriceFallback,
         executable_close_pnl_usd: None,
         executable_close_gross_pnl_usd: None,
+        adverse_basis_pct: None,
     };
     let tp_legs = ObservedLegs {
         qty_a: 0.1,
@@ -399,6 +401,7 @@ fn build_event_alphabet(
         close_pnl_source: ClosePnlSource::ExecutableL2,
         executable_close_pnl_usd: Some(50.0),
         executable_close_gross_pnl_usd: None,
+        adverse_basis_pct: None,
     };
     let imbalanced_legs = ObservedLegs {
         qty_a: 0.1,
@@ -417,6 +420,7 @@ fn build_event_alphabet(
         close_pnl_source: ClosePnlSource::MarkPriceFallback,
         executable_close_pnl_usd: None,
         executable_close_gross_pnl_usd: None,
+        adverse_basis_pct: None,
     };
 
     vec![
@@ -1359,60 +1363,6 @@ fn exhaustive_round_lock_shutdown_barrier_outcomes() {
         assert!(t4.elapsed() < Duration::from_millis(500));
         drop(held4);
     });
-}
-
-#[test]
-fn exhaustive_both_maker_partial_failure_safety() {
-    use deun_lib::strategy::rotation::maker::{
-        classify_both_maker_single_leg_error, weighted_fill_vwap, TwoLegOutcome,
-    };
-
-    let statuses = [
-        OrderStatus::Pending,
-        OrderStatus::Submitted,
-        OrderStatus::Open,
-        OrderStatus::PartiallyFilled,
-        OrderStatus::Filled,
-        OrderStatus::Canceled,
-        OrderStatus::Rejected,
-        OrderStatus::Expired,
-        OrderStatus::Failed,
-        OrderStatus::Unresolved,
-    ];
-    let fills = [f64::NAN, -1.0, 0.0, 0.001, 1.0];
-    let errs = ["network timeout", "FILL_WILL_EXCEED_TRADING_BOUND"];
-
-    for status in statuses {
-        for filled in fills {
-            for err in errs {
-                let out = classify_both_maker_single_leg_error(status, filled, err.into(), "B");
-                let must_imbalance = !status.is_terminal() || !filled.is_finite() || filled != 0.0;
-                if must_imbalance {
-                    assert!(
-                        matches!(out, TwoLegOutcome::Imbalanced { .. }),
-                        "expected Imbalanced for ({status:?}, {filled}, {err}), got {out:?}"
-                    );
-                } else if err == "FILL_WILL_EXCEED_TRADING_BOUND" {
-                    assert!(matches!(out, TwoLegOutcome::TradingBound { .. }));
-                } else {
-                    assert!(matches!(out, TwoLegOutcome::NoFill { .. }));
-                }
-            }
-        }
-    }
-
-    // Exact quantity-weighted VWAP conservation across partial Maker + Taker hedge.
-    let vwap = weighted_fill_vwap(0.3, Some(100.0), 0.7, Some(110.0)).expect("vwap");
-    assert!((vwap - 107.0).abs() < 1e-12);
-    assert_eq!(
-        weighted_fill_vwap(0.0, Some(100.0), 0.5, Some(105.0)),
-        Some(105.0)
-    );
-    assert_eq!(
-        weighted_fill_vwap(0.5, Some(f64::NAN), 0.5, Some(105.0)),
-        Some(105.0)
-    );
-    assert_eq!(weighted_fill_vwap(0.5, Some(f64::NAN), 0.0, None), None);
 }
 
 #[test]
@@ -2895,7 +2845,7 @@ fn inv28_revert_closing_to_holding_and_urgent_guard() {
 
     let urgent = RotationState {
         close_urgent: true,
-        close_reason: Some("omega_elastic_tp".into()),
+        close_reason: Some("take_profit".into()),
         ..non_urgent
     };
     let (kept, cmds) = step(
@@ -2908,7 +2858,7 @@ fn inv28_revert_closing_to_holding_and_urgent_guard() {
     );
     assert_eq!(kept.phase, RotationPhase::Closing);
     assert!(kept.close_urgent);
-    assert_eq!(kept.close_reason.as_deref(), Some("omega_elastic_tp"));
+    assert_eq!(kept.close_reason.as_deref(), Some("take_profit"));
     assert_eq!(kept.opened_at_ms, Some(1_000_000));
     assert!((kept.accrued_funding_usd - 12.34).abs() < 1e-12);
     assert_eq!(kept.entry_fee_usd, Some(1.56));
@@ -3378,6 +3328,8 @@ fn inv36_finalize_rotation_close_record_only_and_canonical_detail_json() {
         "fundingPnl",
         "feeCost",
         "netPnl",
+        "pnlValid",
+        "unreconciled",
         "closeReason",
         "elapsedSec",
         "openedAtMs",
@@ -3413,29 +3365,40 @@ fn inv36_finalize_rotation_close_record_only_and_canonical_detail_json() {
         );
         assert!(out.cycle_recorded, "rotation_cycles insert must succeed");
         assert!(!out.record_saved, "record_only=true must skip strategy_records");
-        assert!(out.net_pnl.is_finite(), "net_pnl must be finite");
-        assert!(out.return_pct.is_finite(), "return_pct must be finite");
+        if idx == 0 {
+            assert!(!out.net_pnl.is_finite(), "invalid inputs must keep net_pnl non-finite (fail-closed)");
+        } else {
+            assert!(out.net_pnl.is_finite(), "net_pnl must be finite");
+            assert!(out.return_pct.is_finite(), "return_pct must be finite");
+        }
 
         let parsed: serde_json::Value =
             serde_json::from_str(&out.detail_json).expect("detail_json must be valid JSON");
         let obj = parsed.as_object().expect("detail_json must be an object");
-        assert_eq!(obj.len(), expected_keys.len(), "detail_json must have exactly 9 keys: {obj:?}");
+        assert_eq!(obj.len(), expected_keys.len(), "detail_json must have exactly 11 keys: {obj:?}");
         for k in expected_keys {
             assert!(obj.contains_key(k), "missing canonical key `{k}` in {obj:?}");
         }
-        for k in numeric_keys {
-            let v = obj[k].as_f64().expect("numeric detail_json field");
-            assert!(v.is_finite(), "detail_json[{k}] must be finite, got {v}");
-        }
         assert_eq!(obj["closeSource"].as_str(), Some(expected_src_str));
         if idx == 0 {
-            assert_eq!(out.net_pnl, 0.0);
-            assert_eq!(out.return_pct, 0.0);
-            assert_eq!(obj["realizedPnl"].as_f64(), Some(0.0));
-            assert_eq!(obj["fundingPnl"].as_f64(), Some(0.0));
-            assert_eq!(obj["feeCost"].as_f64(), Some(0.0));
-            assert_eq!(obj["netPnl"].as_f64(), Some(0.0));
+            // Fail-closed: non-finite inputs mark pnl_valid=false, unreconciled=true, and serialize null.
+            assert!(!out.pnl_valid);
+            assert!(out.unreconciled);
+            assert_eq!(obj["pnlValid"].as_bool(), Some(false));
+            assert_eq!(obj["unreconciled"].as_bool(), Some(true));
+            assert!(obj["realizedPnl"].is_null());
+            assert!(obj["fundingPnl"].is_null());
+            assert!(obj["feeCost"].is_null());
+            assert!(obj["netPnl"].is_null());
         } else {
+            assert!(out.pnl_valid);
+            assert!(!out.unreconciled);
+            assert_eq!(obj["pnlValid"].as_bool(), Some(true));
+            assert_eq!(obj["unreconciled"].as_bool(), Some(false));
+            for k in numeric_keys {
+                let v = obj[k].as_f64().expect("numeric detail_json field");
+                assert!(v.is_finite(), "detail_json[{k}] must be finite, got {v}");
+            }
             assert!((out.net_pnl - 13.0).abs() < 1e-9);
             assert!((out.return_pct - 1.3).abs() < 1e-9);
         }
@@ -3612,17 +3575,17 @@ fn inv_rot_monotonicity_and_breakeven_trap() {
         ROTATION_EVAL_HORIZON_CAP_HOURS,
     };
 
-    let h = ROTATION_EVAL_HORIZON_CAP_HOURS; // 12h
-    // Coin X: 200% APR (~2.283 bps/h), 45 bps cost -> ~19.71h breakeven (trap)
-    let score_x = horizon_amortized_net_apr(200.0, 19.71, h);
+    let h = ROTATION_EVAL_HORIZON_CAP_HOURS; // 24h
+    // Coin X: 200% APR (~2.283 bps/h), 60 bps cost -> ~26.28h breakeven (trap > 24h)
+    let score_x = horizon_amortized_net_apr(200.0, 26.28, h);
     // Coin Y: 80% APR (~0.913 bps/h), 1.8 bps cost -> ~1.97h breakeven (robust)
     let score_y = horizon_amortized_net_apr(80.0, 1.97, h);
     assert!(
         score_y > 0.0 && score_x < 0.0 && score_y > score_x,
         "robust fast-BE Coin Y ({score_y}) must beat trap Coin X ({score_x})"
     );
-    // Same APR, lower cost strictly better: Coin B (120%, 2.9h) > Coin A (120%, 14.6h)
-    let score_a = horizon_amortized_net_apr(120.0, 14.6, h);
+    // Same APR, lower cost strictly better: Coin B (120%, 2.9h) > Coin A (120%, 26.0h)
+    let score_a = horizon_amortized_net_apr(120.0, 26.0, h);
     let score_b = horizon_amortized_net_apr(120.0, 2.9, h);
     assert!(score_b > 0.0 && score_a < 0.0 && score_b > score_a);
 
@@ -3638,12 +3601,12 @@ fn inv_rot_monotonicity_and_breakeven_trap() {
             sigma_mark_1h_pct: 0.50,
         })
     };
-    let ev_x = mk(200.0, 45.0);
+    let ev_x = mk(200.0, 70.0);
     let ev_y = mk(80.0, 1.8);
     assert!(!ev_x.feasible && ev_x.expected_net_bps < 0.0, "trap Coin X must fail survival EV: {ev_x:?}");
     assert!(ev_y.feasible && ev_y.expected_net_bps > 0.0 && ev_y.net_apr_pct > ev_x.net_apr_pct);
 
-    let ev_a = mk(120.0, 20.0);
+    let ev_a = mk(120.0, 40.0);
     let ev_b = mk(120.0, 4.0);
     assert!(!ev_a.feasible && ev_b.feasible && ev_b.net_apr_pct > ev_a.net_apr_pct);
 }
@@ -3716,6 +3679,8 @@ fn inv_arbiter_symmetry_and_hysteresis() {
             kind: "spread",
             symbol: "BTC",
             score: 10.0,
+            vol_usd_per_h: 5_000.0,
+            pair_margin_usd: 1_000.0,
             actionable_now: true,
         },
         now,
@@ -3728,6 +3693,8 @@ fn inv_arbiter_symmetry_and_hysteresis() {
             kind: "rotation",
             symbol: "ETH",
             score: 10.0 * (ARBITER_HYSTERESIS_RATIO - 0.05),
+            vol_usd_per_h: 5_000.0,
+            pair_margin_usd: 1_000.0,
             actionable_now: true,
         },
         now,
@@ -3760,6 +3727,8 @@ fn inv_arbiter_symmetry_and_hysteresis() {
             kind: "rotation",
             symbol: "ETH",
             score: 13.0,
+            vol_usd_per_h: 5_000.0,
+            pair_margin_usd: 1_000.0,
             actionable_now: true,
         },
         now + 200,
@@ -3790,6 +3759,8 @@ fn inv_arbiter_symmetry_and_hysteresis() {
             kind: "spread",
             symbol: "BTC",
             score: 20.0,
+            vol_usd_per_h: 5_000.0,
+            pair_margin_usd: 1_000.0,
             actionable_now: true,
         },
         now + 300,
@@ -3820,6 +3791,8 @@ fn inv_arbiter_symmetry_and_hysteresis() {
             kind: "spread",
             symbol: "BTC",
             score: 100.0,
+            vol_usd_per_h: 5_000.0,
+            pair_margin_usd: 1_000.0,
             actionable_now: false,
         },
         now + 400,
@@ -3851,6 +3824,8 @@ fn inv_arbiter_symmetry_and_hysteresis() {
             kind: "spread",
             symbol: "BTC",
             score: 100.0,
+            vol_usd_per_h: 5_000.0,
+            pair_margin_usd: 1_000.0,
             actionable_now: true,
         },
         now + 500,

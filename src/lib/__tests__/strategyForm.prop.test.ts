@@ -143,7 +143,7 @@ describe("Strategy form real validation property tests", () => {
         name: "Entropy",
         note: null,
         symbolPrefix: "xyz:",
-        capabilities: { trading: true, triggerOrders: true, triggerLimitOrders: false, accountWs: true, setLeverage: true, wsTrading: false, isolatedMarginOnly: false, postOnlyOrders: true, atomicTpslPair: false, nativeLiquidationPrice: true, serverTimeEndpoint: false, marketTriggerSlippageBps: 500, maxPositionTpslGroups: 1 },
+        capabilities: { trading: true, triggerOrders: true, triggerLimitOrders: false, accountWs: true, setLeverage: true, wsTrading: false, isolatedMarginOnly: false, postOnlyOrders: true, fastCancel: true, atomicTpslPair: false, nativeLiquidationPrice: true, serverTimeEndpoint: false, marketTriggerSlippageBps: 500, maxPositionTpslGroups: 1 },
         fields: [],
       },
       {
@@ -151,7 +151,7 @@ describe("Strategy form real validation property tests", () => {
         name: "Hyperliquid",
         note: null,
         symbolPrefix: null,
-        capabilities: { trading: true, triggerOrders: true, triggerLimitOrders: false, accountWs: true, setLeverage: true, wsTrading: false, isolatedMarginOnly: false, postOnlyOrders: true, atomicTpslPair: false, nativeLiquidationPrice: true, serverTimeEndpoint: false, marketTriggerSlippageBps: 500, maxPositionTpslGroups: 1 },
+        capabilities: { trading: true, triggerOrders: true, triggerLimitOrders: false, accountWs: true, setLeverage: true, wsTrading: false, isolatedMarginOnly: false, postOnlyOrders: true, fastCancel: true, atomicTpslPair: false, nativeLiquidationPrice: true, serverTimeEndpoint: false, marketTriggerSlippageBps: 500, maxPositionTpslGroups: 1 },
         fields: [],
       },
     ];
@@ -235,10 +235,10 @@ describe("Strategy form real validation property tests", () => {
     expect(DEFAULT_PARAMS.upperBps).toBe(10);
     expect(DEFAULT_PARAMS.lowerBps).toBe(10);
     expect(DEFAULT_PARAMS.persistSec).toBe(1);
-    expect(DEFAULT_PARAMS.legSlippageBps).toBe(15);
+    expect(DEFAULT_PARAMS.legSlippageBps).toBe(0);
     expect(DEFAULT_PARAMS.hedgeSlippageBps).toBe(20);
-    expect(DEFAULT_PARAMS.autoMinUpperBps).toBe(4);
-    expect(DEFAULT_PARAMS.autoMinLowerBps).toBe(4);
+    expect(DEFAULT_PARAMS.autoMinUpperBps).toBe(0);
+    expect(DEFAULT_PARAMS.autoMinLowerBps).toBe(0);
     expect(DEFAULT_PARAMS.orderSliceFrac).toBe(0.5);
     expect(DEFAULT_PARAMS.inventoryFloorFrac).toBe(0);
     expect(DEFAULT_PARAMS.inventoryScaleBps).toBe(5);
@@ -337,7 +337,6 @@ describe("validateRotationForm property invariants", () => {
       legA: { exchangeId: "hyperliquid", accountId: "acc-a", symbol: "" },
       legB: { exchangeId: "arcus", accountId: "acc-b", symbol: "" },
       params: blankParams,
-      makerLegMode: "AutoLowFee",
       protectOrders: true,
       enabled: true,
       recordOnly: false,
@@ -364,8 +363,7 @@ describe("validateRotationForm property invariants", () => {
               ...base,
               minCorridorPct: String(badCorr),
             },
-            makerLegMode: "AutoLowFee",
-            protectOrders: true,
+                  protectOrders: true,
             enabled: true,
             recordOnly: false,
           });
@@ -393,8 +391,7 @@ describe("validateRotationForm property invariants", () => {
         legA: { exchangeId: "hyperliquid", accountId: "acc-a", symbol: "" },
         legB: { exchangeId: "arcus", accountId: "acc-b", symbol: "" },
         params: { ...base, minAprPct: String(val) },
-        makerLegMode: "AutoLowFee",
-        protectOrders: true,
+          protectOrders: true,
         enabled: true,
         recordOnly: false,
       });
@@ -419,8 +416,7 @@ describe("validateRotationForm property invariants", () => {
         legA: { exchangeId: "hyperliquid", accountId: "acc-a", symbol: "" },
         legB: { exchangeId: "arcus", accountId: "acc-b", symbol: "" },
         params: { ...base, protectLiqBufferPct: String(val) },
-        makerLegMode: "AutoLowFee",
-        protectOrders: true,
+          protectOrders: true,
         enabled: true,
         recordOnly: false,
       });

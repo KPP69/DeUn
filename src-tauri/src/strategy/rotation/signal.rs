@@ -421,10 +421,16 @@ pub fn evaluate_single_rotation_symbol(
             .fees_b
             .unwrap_or_else(|| default_fees_for_exchange(ctx.exchange_b)),
         a_post_only: crate::venues::by_id(ctx.exchange_a)
-            .map(|v| v.capabilities().post_only_orders)
+            .map(|v| {
+                let c = v.capabilities();
+                c.post_only_orders && c.fast_cancel
+            })
             .unwrap_or(false),
         b_post_only: crate::venues::by_id(ctx.exchange_b)
-            .map(|v| v.capabilities().post_only_orders)
+            .map(|v| {
+                let c = v.capabilities();
+                c.post_only_orders && c.fast_cancel
+            })
             .unwrap_or(false),
     };
     let mut scratch = BookScratch::default();
@@ -460,7 +466,7 @@ fn evaluate_rotation_symbol_inner(
     let fev = evaluate_funding_with_caps(
         &leg_a_in,
         &leg_b_in,
-        params.maker_leg_mode.into(),
+        MakerFeeRole::AutoLowFee,
         UNIT_HOUR_MINUTES,
         a_post_only,
         b_post_only,
@@ -521,7 +527,6 @@ fn evaluate_rotation_symbol_inner(
         MakerFeeRole::None => (false, false),
         MakerFeeRole::LegA => (long_a, !long_a),
         MakerFeeRole::LegB => (!long_a, long_a),
-        MakerFeeRole::BothMaker => (true, true),
         MakerFeeRole::AutoLowFee => {
             if maker_a + taker_b <= taker_a + maker_b {
                 (long_a, !long_a)
@@ -978,7 +983,6 @@ fn evaluate_rotation_symbol_inner(
     let maker_leg_label = match fev.resolved_maker_role {
         MakerFeeRole::LegA => "A 腿 Maker".to_string(),
         MakerFeeRole::LegB => "B 腿 Maker".to_string(),
-        MakerFeeRole::BothMaker => "双腿 Maker".to_string(),
         MakerFeeRole::None => "双腿吃单".to_string(),
         MakerFeeRole::AutoLowFee => "自动低费腿".to_string(),
     };
@@ -1083,10 +1087,16 @@ pub fn analyze_rotation_signals_with_pin(ctx: &RotationSignalCtx<'_>) -> Rotatio
     let fee_a = fees_a.unwrap_or_else(|| default_fees_for_exchange(exchange_a));
     let fee_b = fees_b.unwrap_or_else(|| default_fees_for_exchange(exchange_b));
     let a_post_only = crate::venues::by_id(exchange_a)
-        .map(|v| v.capabilities().post_only_orders)
+        .map(|v| {
+            let c = v.capabilities();
+            c.post_only_orders && c.fast_cancel
+        })
         .unwrap_or(false);
     let b_post_only = crate::venues::by_id(exchange_b)
-        .map(|v| v.capabilities().post_only_orders)
+        .map(|v| {
+            let c = v.capabilities();
+            c.post_only_orders && c.fast_cancel
+        })
         .unwrap_or(false);
 
     let mut rows = Vec::new();

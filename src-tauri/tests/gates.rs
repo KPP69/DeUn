@@ -746,8 +746,8 @@ fn spread_params_defaults_match_frontend_types() {
         ts_defaults["persistSec"]
     );
     assert!(
-        (ts_defaults["legSlippageBps"] - 15.0).abs() < 1e-9,
-        "DEFAULT_PARAMS.legSlippageBps must be 15, got {}",
+        (ts_defaults["legSlippageBps"] - 0.0).abs() < 1e-9,
+        "DEFAULT_PARAMS.legSlippageBps must be 0 (auto-protect), got {}",
         ts_defaults["legSlippageBps"]
     );
     let rust_defaults: deun_lib::strategy::SpreadParams = serde_json::from_str(
@@ -1260,8 +1260,8 @@ fn rotation_params_defaults_match_frontend_types() {
 
     assert_eq!(
         ts_obj.len(),
-        15,
-        "expected exactly 15 fields in DEFAULT_ROTATION_PARAMS, got {}",
+        14,
+        "expected exactly 14 fields in DEFAULT_ROTATION_PARAMS, got {}",
         ts_obj.len()
     );
 
@@ -1672,8 +1672,8 @@ fn static_phase3_converged_invariants_and_zero_too_many_arguments() {
 
     let maker_src = fs::read_to_string(src_dir.join("strategy/rotation/maker.rs")).expect("maker");
     assert!(
-        maker_src.contains("classify_both_maker_single_leg_error("),
-        "strategy/rotation/maker.rs must classify BothMaker single-leg errors fail-closed"
+        !maker_src.contains("BothMaker"),
+        "strategy/rotation/maker.rs must not contain removed BothMaker mode"
     );
 
     // Phase 4 gates: forbid `unreachable!(` and `.replace_positions(` in production Rust code.
@@ -2521,7 +2521,7 @@ fn gate_28_decoupled_native_models_and_hourly_pay_dispatch() {
     use deun_lib::strategy::funding::ROTATION_EVAL_HORIZON_CAP_HOURS;
 
     const { assert!(ARBITER_HYSTERESIS_RATIO >= 1.15); }
-    assert!((ROTATION_EVAL_HORIZON_CAP_HOURS - 12.0).abs() < 1e-12);
+    assert!((ROTATION_EVAL_HORIZON_CAP_HOURS - 24.0).abs() < 1e-12);
     assert!((MAKER_FALLBACK_PROB - 0.25).abs() < 1e-12);
 
     let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -2549,8 +2549,8 @@ fn gate_28_decoupled_native_models_and_hourly_pay_dispatch() {
         "RotationSignalView.tsx must not display forced 50/50 or 60/40 weights"
     );
     assert!(
-        rot_src.contains("12h 生存窗净年化"),
-        "RotationSignalView.tsx must display 12h survival-window net APR rule"
+        rot_src.contains("24h 生存窗净年化"),
+        "RotationSignalView.tsx must display 24h survival-window net APR rule"
     );
 
     let analyze_src = std::fs::read_to_string(

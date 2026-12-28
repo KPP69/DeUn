@@ -19,7 +19,9 @@ export const REASON_LABEL: Record<string, string> = {
   manual: "手动平仓",
   manual_strategy_close: "策略平仓",
   corridor_breach: "突破价格走廊",
+  adverse_basis_stop: "逆向基差止损",
   negative_funding: "费率转负退出",
+  stale_yield_escape: "低收益久持退出",
   take_profit: "达到止盈目标",
   omega_elastic_tp: "弹性止盈",
   breakeven_decay: "保本衰减退出",
@@ -71,6 +73,7 @@ export function closeReasonTone(raw: string): "up" | "info" | "warn" | "down" | 
     raw === "breakeven_decay" ||
     raw === "max_hold" ||
     raw === "negative_funding" ||
+    raw === "stale_yield_escape" ||
     raw.includes("费率差反转") ||
     raw.includes("净年化低于门槛") ||
     raw.includes("轮换周期上限")
@@ -79,6 +82,7 @@ export function closeReasonTone(raw: string): "up" | "info" | "warn" | "down" | 
   }
   if (
     raw === "corridor_breach" ||
+    raw === "adverse_basis_stop" ||
     raw === "emergency_stop" ||
     raw === "risk_stop" ||
     raw.includes("平仓走廊")

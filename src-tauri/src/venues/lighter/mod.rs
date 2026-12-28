@@ -149,7 +149,6 @@ pub struct LighterAdapter {
     pub(crate) precision: Arc<Mutex<HashMap<String, Arc<MarketPrecision>>>>,
     /// Serializes `nextNonce` + sign + `sendTx` per adapter so concurrent
     /// place/cancel calls never collide on the same nonce.
-    pub(crate) write_lock: tokio::sync::Mutex<()>,
     /// Bounded cache of `cloid -> tx_hash` returned by `sendTx` so
     /// `/api/v1/tx` can confirm sequencer execution or rejection.
     pub(crate) tx_hashes: Mutex<std::collections::VecDeque<(String, String)>>,
@@ -189,7 +188,6 @@ impl LighterAdapter {
             sync: None,
             snapshot: Mutex::new(Snapshot::default()),
             precision: Arc::new(Mutex::new(HashMap::new())),
-            write_lock: tokio::sync::Mutex::new(()),
             tx_hashes: Mutex::new(std::collections::VecDeque::new()),
             client_index_to_cloid: Mutex::new(ClientIndexMap::default()),
             ws_rpc: crate::venues::common::WsRpcHub::new(),
@@ -328,7 +326,7 @@ impl LighterVenue {
 #[async_trait]
 impl Venue for LighterVenue {
     fn default_fees(&self) -> (f64, f64) {
-        (0.00020, 0.00000)
+        (0.0, 0.0)
     }
     fn id(&self) -> &'static str {
         self.id
@@ -351,6 +349,7 @@ impl Venue for LighterVenue {
             ws_trading: true,
             isolated_margin_only: false,
             post_only_orders: true,
+            fast_cancel: false,
             atomic_tpsl_pair: false,
             native_liquidation_price: true,
             server_time_endpoint: false,
@@ -364,8 +363,8 @@ impl Venue for LighterVenue {
     }
     fn transport_profile(&self) -> crate::venues::common::WsTransportProfile {
         crate::venues::common::WsTransportProfile {
-            degraded_poll_interval: std::time::Duration::from_millis(1050),
-            degraded_poll_label: "1.05s",
+            degraded_poll_interval: std::time::Duration::from_secs(5),
+            degraded_poll_label: "5s",
             ..crate::venues::common::WsTransportProfile::STANDARD
         }
     }

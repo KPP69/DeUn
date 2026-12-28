@@ -39,6 +39,9 @@ pub struct VenueCapabilities {
     pub isolated_margin_only: bool,
     /// True when the venue supports ALO / Post-Only passive limit orders.
     pub post_only_orders: bool,
+    /// True when the venue supports fast low-latency cancel/replace (false for ~300ms batch venues like Lighter).
+    #[serde(default)]
+    pub fast_cancel: bool,
     /// True when position TP/SL must be submitted atomically as a 2-order pair (Arcus).
     pub atomic_tpsl_pair: bool,
     /// True when the venue reports native `liquidation_price` on positions.
@@ -172,6 +175,14 @@ pub trait Venue: Send + Sync {
     /// Per-exchange sliding 60-second active order budget (opening/adding only).
     fn order_rate_limit_per_min(&self) -> usize {
         60
+    }
+    /// Static expected taker execution latency (ms) used for deterministic slippage bounding.
+    fn expected_taker_latency_ms(&self) -> u64 {
+        if self.capabilities().fast_cancel {
+            50
+        } else {
+            300
+        }
     }
     /// Declared private WS + REST takeover transport profile; defaults to [`common::WsTransportProfile::STANDARD`].
     fn transport_profile(&self) -> common::WsTransportProfile {

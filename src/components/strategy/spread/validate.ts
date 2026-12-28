@@ -100,13 +100,13 @@ export function validateSpreadForm(
     feeBpsB: DEFAULT_PARAMS.feeBpsB,
     inventoryScaleBps: DEFAULT_PARAMS.inventoryScaleBps ?? 5,
     inventoryFloorFrac: DEFAULT_PARAMS.inventoryFloorFrac ?? 0,
-    legSlippageBps: DEFAULT_PARAMS.legSlippageBps ?? 15,
+    legSlippageBps: DEFAULT_PARAMS.legSlippageBps ?? 0,
     hedgeSlippageBps: DEFAULT_PARAMS.hedgeSlippageBps ?? 20,
     cooldownSec: DEFAULT_PARAMS.cooldownSec ?? 10,
     maxPriceDiffBps: DEFAULT_PARAMS.maxPriceDiffBps ?? 500,
     autoPoolSize: DEFAULT_PARAMS.autoPoolSize ?? 200,
-    autoMinUpperBps: DEFAULT_PARAMS.autoMinUpperBps ?? 4,
-    autoMinLowerBps: DEFAULT_PARAMS.autoMinLowerBps ?? 4,
+    autoMinUpperBps: DEFAULT_PARAMS.autoMinUpperBps ?? 0,
+    autoMinLowerBps: DEFAULT_PARAMS.autoMinLowerBps ?? 0,
   };
 
   const activeKeys = isAuto ? PARAM_KEYS : PARAM_KEYS.filter((k) => k !== "autoPoolSize");

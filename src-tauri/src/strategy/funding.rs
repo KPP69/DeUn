@@ -36,8 +36,6 @@ pub enum MakerFeeRole {
     LegA,
     /// Leg B opens/closes as Maker, Leg A as Taker.
     LegB,
-    /// Both legs execute as Maker (Post-Only) when both venues support it.
-    BothMaker,
     /// Automatically assign Maker to whichever leg has the lower maker fee
     /// (or higher taker-minus-maker saving).
     AutoLowFee,
@@ -190,19 +188,6 @@ pub fn resolve_maker_role_with_caps(
                 MakerFeeRole::None
             }
         }
-        MakerFeeRole::BothMaker => {
-            if a_supports_post_only && b_supports_post_only {
-                MakerFeeRole::BothMaker
-            } else {
-                resolve_maker_role_with_caps(
-                    MakerFeeRole::AutoLowFee,
-                    leg_a,
-                    leg_b,
-                    a_supports_post_only,
-                    b_supports_post_only,
-                )
-            }
-        }
         MakerFeeRole::AutoLowFee => {
             if !a_supports_post_only && !b_supports_post_only {
                 return MakerFeeRole::None;
@@ -246,41 +231,15 @@ pub fn resolve_maker_role(
     resolve_maker_role_with_caps(role, leg_a, leg_b, true, true)
 }
 
-/// Expected one-way `(fee_a, fee_b)` rates for `MakerFeeRole::BothMaker`.
-///
-/// Because `execute_both_maker_then_hedge` cancels the resting opposite leg as
-/// soon as the first leg fills and hedges via Taker IOC, realistic pre-trade
-/// pricing assumes 1 Maker + 1 Taker per side (conservative 0.7 max + 0.3 min weighting).
-/// Realized fills still conserve true maker rebates via `OrderStore`.
-/// Default survival evaluation horizon (hours) for Rotation horizon-amortized net APR.
-pub const ROTATION_EVAL_HORIZON_CAP_HOURS: f64 = 12.0;
+/// Unified reference survival evaluation horizon (hours) for Rotation horizon-amortized net APR.
+pub const ROTATION_H_REF_HOURS: f64 = 24.0;
+/// Backwards-compatible alias for [`ROTATION_H_REF_HOURS`].
+pub const ROTATION_EVAL_HORIZON_CAP_HOURS: f64 = ROTATION_H_REF_HOURS;
 
 #[inline]
 pub fn blended_maker_fee(maker_fee: f64, taker_fee: f64) -> f64 {
     let p_fb = crate::core::book::MAKER_FALLBACK_PROB;
     (1.0 - p_fb) * maker_fee + p_fb * taker_fee
-}
-
-pub fn both_maker_expected_one_way_rates(
-    leg_a: &FundingLegInput,
-    leg_b: &FundingLegInput,
-) -> (f64, f64) {
-    let eff_ma = blended_maker_fee(leg_a.maker_fee, leg_a.taker_fee);
-    let eff_mb = blended_maker_fee(leg_b.maker_fee, leg_b.taker_fee);
-    let c1 = eff_ma + leg_b.taker_fee;
-    let c2 = leg_a.taker_fee + eff_mb;
-    // Conservative 0.7 * max + 0.3 * min weighting across the two 1-Maker + 1-Taker outcomes.
-    if c1 >= c2 {
-        (
-            0.7 * eff_ma + 0.3 * leg_a.taker_fee,
-            0.7 * leg_b.taker_fee + 0.3 * eff_mb,
-        )
-    } else {
-        (
-            0.7 * leg_a.taker_fee + 0.3 * eff_ma,
-            0.7 * eff_mb + 0.3 * leg_b.taker_fee,
-        )
-    }
 }
 
 /// Evaluate funding carry, direction, fee amortization, breakeven hours, and
@@ -352,9 +311,7 @@ pub fn evaluate_funding_with_caps(
         MakerFeeRole::None => (leg_a.taker_fee, leg_b.taker_fee),
         MakerFeeRole::LegA => (blended_maker_fee(leg_a.maker_fee, leg_a.taker_fee), leg_b.taker_fee),
         MakerFeeRole::LegB => (leg_a.taker_fee, blended_maker_fee(leg_b.maker_fee, leg_b.taker_fee)),
-        MakerFeeRole::BothMaker | MakerFeeRole::AutoLowFee => {
-            both_maker_expected_one_way_rates(leg_a, leg_b)
-        }
+        MakerFeeRole::AutoLowFee => (leg_a.taker_fee, leg_b.taker_fee),
     };
     let fee_a = Decimal::from_f64(exp_fee_a).unwrap_or(Decimal::ZERO);
     let fee_b = Decimal::from_f64(exp_fee_b).unwrap_or(Decimal::ZERO);
@@ -440,7 +397,7 @@ pub fn compute_maker_timeout_sec(
     let one_way_maker_saving_bps = match role {
         MakerFeeRole::LegA => saving_a.max(0.0),
         MakerFeeRole::LegB => saving_b.max(0.0),
-        MakerFeeRole::BothMaker | MakerFeeRole::AutoLowFee => saving_a.max(saving_b).max(0.0),
+        MakerFeeRole::AutoLowFee => saving_a.max(saving_b).max(0.0),
         MakerFeeRole::None => 0.0,
     };
     (15.0 + 8.0 * one_way_maker_saving_bps).clamp(15.0, 60.0)
@@ -481,9 +438,11 @@ pub const MIN_SURVIVAL_HOLD_HOURS: f64 = 1.0 / 12.0;
 /// so allowing up to 48h prevents artificial deadlocks on normal 25%-55% APR spreads.
 pub const MAX_SURVIVAL_HOLD_HOURS: f64 = 48.0;
 
-/// Balanced online funding-spread decay hazard rate (`h^-1`) when no next-interval preview
-/// is published (`0.03/h` ≈ 23.1h half-life).
-pub const DEFAULT_DECAY_LAMBDA_NO_NEXT: f64 = 0.03;
+/// Unified online funding-spread decay hazard rate (`h^-1`) when no next-interval preview
+/// is published (`0.05/h` ≈ 13.9h half-life).
+pub const DEFAULT_FUNDING_DECAY_LAMBDA: f64 = 0.05;
+/// Alias for [`DEFAULT_FUNDING_DECAY_LAMBDA`].
+pub const DEFAULT_DECAY_LAMBDA_NO_NEXT: f64 = DEFAULT_FUNDING_DECAY_LAMBDA;
 
 /// Unified online basis-volatility & 1h mark-volatility risk inputs shared by
 /// `rotation/signal.rs` and `rotation/exec.rs` so entry gating and signal scoring never diverge.
@@ -793,7 +752,7 @@ pub fn evaluate_survival_ev(input: &SurvivalEvInput) -> SurvivalEvEval {
     // (`1.15 * t_ok`, preserved untouched for live turnover/migration gating).
     // Evaluating amortized net APR at `h_eval` fixes the 13.04% `0.15/1.15` ceiling bug while
     // automatically vetoing slow-breakeven high-cost traps (`t_be >= h_eval => net_apr_pct <= 0`).
-    let h_eval = h_diff_hours.clamp(MIN_SURVIVAL_HOLD_HOURS, ROTATION_EVAL_HORIZON_CAP_HOURS);
+    let h_eval = h_diff_hours.clamp(MIN_SURVIVAL_HOLD_HOURS, ROTATION_H_REF_HOURS);
     let ev_at_h_eval = ev_at(h_eval);
     let feasible_12h = feasible && breakeven_hours.is_some_and(|t_be| t_be < h_eval) && ev_at_h_eval > 0.0;
     let net_apr_pct = if feasible_12h && ev_at_h_eval.is_finite() {
@@ -952,25 +911,20 @@ mod tests {
     }
 
     #[test]
-    fn both_maker_prices_realistic_one_maker_one_taker_and_preserves_rebates() {
-        let a = leg(0.0001, 1.0, 0.00045, -0.0001); // 4.5 bps taker, -1 bps maker rebate
-        let b = leg(0.0003, 1.0, 0.00030, 0.0000);  // 3.0 bps taker, 0 bps maker
-        let ev = evaluate_funding_with_caps(&a, &b, MakerFeeRole::BothMaker, 60.0, true, true)
+    fn auto_low_fee_picks_single_best_maker_leg_and_preserves_rebates() {
+        let a = leg(0.0001, 1.0, 0.00045, -0.0001); // 4.5 bps taker, -1 bps maker rebate (save 5.5 bps)
+        let b = leg(0.0003, 1.0, 0.00030, 0.0000);  // 3.0 bps taker, 0 bps maker (save 3.0 bps)
+        let ev = evaluate_funding_with_caps(&a, &b, MakerFeeRole::AutoLowFee, 60.0, true, true)
             .expect("sane");
-        assert_eq!(ev.resolved_maker_role, MakerFeeRole::BothMaker);
-        // Wave C: blended maker fee (p_fb = 0.25) + pessimistic 0.7*worst + 0.3*best BothMaker weighting.
-        let (ra, rb) = both_maker_expected_one_way_rates(&a, &b);
-        assert!((ra - 0.00032625).abs() < 1e-12);
-        assert!((rb - 0.0001425).abs() < 1e-12);
-        assert!(ev.round_trip_fee_bps > Decimal::new(90, 1));
+        assert_eq!(ev.resolved_maker_role, MakerFeeRole::LegA);
         assert!(ev.breakeven_hours.unwrap() > Decimal::ZERO);
 
-        // When maker rebates exceed taker fees even after 25% fallback & 0.7 pessimistic weighting,
-        // net RT rebate is still preserved without clamping to zero.
+        // When maker rebate exceeds taker fee on the opposite leg, net RT rebate is preserved.
         let a_reb = leg(0.0001, 1.0, 0.00010, -0.0006); // -6 bps maker rebate
         let b_reb = leg(0.0003, 1.0, 0.00010, -0.0005); // -5 bps maker rebate
-        let ev_reb = evaluate_funding_with_caps(&a_reb, &b_reb, MakerFeeRole::BothMaker, 60.0, true, true)
+        let ev_reb = evaluate_funding_with_caps(&a_reb, &b_reb, MakerFeeRole::AutoLowFee, 60.0, true, true)
             .expect("sane");
+        assert_eq!(ev_reb.resolved_maker_role, MakerFeeRole::LegA);
         assert!(ev_reb.round_trip_fee_bps < Decimal::ZERO);
         assert_eq!(ev_reb.breakeven_hours, Some(Decimal::ZERO));
     }
@@ -982,9 +936,7 @@ mod tests {
         // Leg A has bigger saving, but does NOT support post_only -> must choose Leg B
         let role = resolve_maker_role_with_caps(MakerFeeRole::AutoLowFee, &a, &b, false, true);
         assert_eq!(role, MakerFeeRole::LegB);
-        // BothMaker falls back to LegB when A lacks post_only
-        let role_both = resolve_maker_role_with_caps(MakerFeeRole::BothMaker, &a, &b, false, true);
-        assert_eq!(role_both, MakerFeeRole::LegB);
+
         // 0/0 fee pair must NOT force Maker when neither leg saves fees
         let z = leg(0.0001, 1.0, 0.0, 0.0);
         assert_eq!(
@@ -995,18 +947,18 @@ mod tests {
 
     #[test]
     fn calibrated_survival_ev_clears_normal_35pct_apr_and_bisects_precisely() {
-        // Wave C 12h evaluation horizon cap: 35% APR (0.40 bps/h) at 5.6 bps cost cannot break even
-        // within 12h (breakeven > 18h), so it MUST be rejected as infeasible.
+        // Unified 24h evaluation horizon (`ROTATION_H_REF_HOURS`): 18% APR (0.20 bps/h) at 8.0 bps
+        // cost with lambda=0.05/h cannot break even within 24h, so it MUST be rejected as infeasible.
         let ev_slow = evaluate_survival_ev(&SurvivalEvInput {
-            s_1h_bps: 0.40,
-            c_eff_bps: 5.6,
-            lambda_f: DEFAULT_DECAY_LAMBDA_NO_NEXT,
+            s_1h_bps: 0.20,
+            c_eff_bps: 8.0,
+            lambda_f: DEFAULT_FUNDING_DECAY_LAMBDA,
             sigma_basis_bps: 2.0,
             kappa_b: 1.0,
             close_corridor_pct: 1.8,
             sigma_mark_1h_pct: 0.45,
         });
-        assert!(!ev_slow.feasible, "18h+ breakeven must fail 12h horizon cap, got {ev_slow:?}");
+        assert!(!ev_slow.feasible, "unrecoverable breakeven must fail 24h horizon cap, got {ev_slow:?}");
         assert!(ev_slow.expected_net_bps < 0.0);
 
         // ~70% APR (0.80 bps/h) at 5.6 bps cost breaks even within 12h and stays feasible.
@@ -1106,7 +1058,7 @@ mod tests {
             }
         }
         #[test]
-        fn both_maker_fee_bounded_between_double_maker_and_double_taker(
+        fn auto_low_fee_bounded_between_double_maker_and_double_taker(
             taker_a in 0.0f64..0.002f64,
             taker_b in 0.0f64..0.002f64,
             maker_disc_a in 0.0f64..0.002f64,
@@ -1117,12 +1069,12 @@ mod tests {
             let maker_b = taker_b - maker_disc_b;
             let a = leg(0.0001, 1.0, taker_a, maker_a);
             let b = leg(0.0004, 1.0, taker_b, maker_b);
-            let ev_both = evaluate_funding_with_caps(&a, &b, MakerFeeRole::BothMaker, hold_min, true, true).unwrap();
+            let ev_auto = evaluate_funding_with_caps(&a, &b, MakerFeeRole::AutoLowFee, hold_min, true, true).unwrap();
             let ev_taker = evaluate_funding_with_caps(&a, &b, MakerFeeRole::None, hold_min, true, true).unwrap();
             let dbl_maker_bps = Decimal::from_f64(2.0 * (maker_a + maker_b) * 10_000.0).unwrap();
             let eps = Decimal::new(1, 6);
-            prop_assert!(ev_both.round_trip_fee_bps + eps >= dbl_maker_bps);
-            prop_assert!(ev_both.round_trip_fee_bps <= ev_taker.round_trip_fee_bps + eps);
+            prop_assert!(ev_auto.round_trip_fee_bps + eps >= dbl_maker_bps);
+            prop_assert!(ev_auto.round_trip_fee_bps <= ev_taker.round_trip_fee_bps + eps);
         }
 
         #[test]

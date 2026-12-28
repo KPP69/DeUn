@@ -174,7 +174,7 @@ export function PairSignalPanel({ bundle, activeTab, focusSymbol, onTabChange, n
                   : volUsd === "—" ? "—" : `$${volUsd}（单腿 $${legNotional}）`
               }
             />
-            <KvRow label={c.strategyKind === "rotation" ? "评估窗口 (≤12h)" : "预计持仓"} value={fmtHoldVerbose(c.expectedHoldHours, unfeasible)} tone={unfeasible ? "warn" : "default"} />
+            <KvRow label={c.strategyKind === "rotation" ? "评估窗口 (≤24h)" : "预计持仓"} value={fmtHoldVerbose(c.expectedHoldHours, unfeasible)} tone={unfeasible ? "warn" : "default"} />
             <KvRow label="预计单次净赚" value={hideEv ? "—" : fmtSignedUsdEv(c.expectedNetUsd)} tone={evTone(c.expectedNetUsd, hideEv)} />
           </KvCard>
 
@@ -292,7 +292,7 @@ export function PairSignalPanel({ bundle, activeTab, focusSymbol, onTabChange, n
                   : "等待合格信号"
               }
             />
-            <StatCard compact title="跨策略调度规则" value="按时薪动态优先" sub="同单位 $/h 直比 · 15% 防震荡缓冲" />
+            <StatCard compact title="跨策略调度规则" value="按时薪动态优先" sub="赚钱优先 · 同档比刷量 · 15% 防震荡缓冲" />
             <StatCard compact title="容器调度状态" value={arbiter.dispatchStatus} sub={pair.masterEnabled ? "总闸开 · 合格抢租约" : "总闸关 · 仅护仓"} />
           </div>
 

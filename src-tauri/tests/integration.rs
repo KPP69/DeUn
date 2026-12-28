@@ -441,6 +441,9 @@ proptest! {
                 corridor_upper_px: Some(146.5),
             }),
             spread_live: None,
+            pnl_valid: true,
+            unreconciled: false,
+            fee_drift_warning: None,
         };
         let vv = serde_json::to_value(&view).unwrap();
         assert_no_snake_case_keys(&vv)?;
@@ -513,6 +516,7 @@ proptest! {
                 ws_trading: true,
                 isolated_margin_only: false,
                 post_only_orders: true,
+                fast_cancel: true,
                 atomic_tpsl_pair: false,
                 native_liquidation_price: true,
                 server_time_endpoint: false,

@@ -67,6 +67,12 @@ pub fn is_fresh_timestamps(book_ts: i64, socket_alive_ts: Option<i64>, now_ms: i
     false
 }
 
+/// Strict entry-only per-symbol freshness predicate (10s):
+/// drops the 60s quiet-symbol socket-heartbeat bypass so new entries never fire on stale books.
+pub fn is_entry_fresh_timestamps(book_ts: i64, now_ms: i64) -> bool {
+    book_ts > 0 && now_ms.saturating_sub(book_ts) <= STREAM_STALE_MS
+}
+
 /// One subscribed market: `(exchange_id, symbol)`.
 pub type StreamKey = (String, String);
 
@@ -830,6 +836,20 @@ impl RealtimeEngine {
         let book_ts = book_ts_override.unwrap_or(primed);
         let socket_alive = self.exchange_alive_at(&key.0);
         is_fresh_timestamps(book_ts, socket_alive, now_ms)
+    }
+
+    /// Strict entry-only freshness check for `key` at `now_ms` (10s per-symbol book age, no 60s bypass).
+    pub fn is_entry_fresh_at(
+        &self,
+        key: &StreamKey,
+        book_ts_override: Option<i64>,
+        now_ms: i64,
+    ) -> bool {
+        let Some(primed) = self.symbol_last_update_at(key) else {
+            return false;
+        };
+        let book_ts = book_ts_override.unwrap_or(primed);
+        is_entry_fresh_timestamps(book_ts, now_ms)
     }
 
     /// True when the key has no fresh stream under the two-tier freshness policy.
@@ -3525,6 +3545,16 @@ mod prop_tests {
             super::extract_ws_error(&priority).as_deref(),
             Some("primary")
         );
+    }
+
+    #[test]
+    fn entry_freshness_enforces_strict_10s_without_60s_quiet_bypass() {
+        let now = 1_700_000_000_000i64;
+        assert!(crate::data_engine::realtime::is_entry_fresh_timestamps(now - 10_000, now));
+        assert!(!crate::data_engine::realtime::is_entry_fresh_timestamps(now - 10_001, now));
+        assert!(!crate::data_engine::realtime::is_entry_fresh_timestamps(0, now));
+        // Contrast: two-tier display/close freshness still allows 10s..60s with fresh heartbeat.
+        assert!(crate::data_engine::realtime::is_fresh_timestamps(now - 20_000, Some(now), now));
     }
 
 }

@@ -10,4 +10,4 @@ import type { SpreadParams } from "./SpreadParams";
  * plus the runtime stats and the order count (orders whose origin is
  * `strategy:<id>`).
  */
-export type StrategyView = { id: string, pairId: string | null, kind: string, mode: string, activeSymbol: string | null, legA: LegRef, legB: LegRef, params: SpreadParams, rotationParams: RotationParams | null, enabled: boolean, recordOnly: boolean, createdAt: number, lastEvalMs: number | null, lastError: string | null, statusPhase: string, statusNote: string | null, ordersPlaced: number, rotationLive: RotationLiveSummary | null, spreadLive: SpreadLiveSummary | null, };
+export type StrategyView = { id: string, pairId: string | null, kind: string, mode: string, activeSymbol: string | null, legA: LegRef, legB: LegRef, params: SpreadParams, rotationParams: RotationParams | null, enabled: boolean, recordOnly: boolean, createdAt: number, lastEvalMs: number | null, lastError: string | null, statusPhase: string, statusNote: string | null, ordersPlaced: number, rotationLive: RotationLiveSummary | null, spreadLive: SpreadLiveSummary | null, pnlValid: boolean, unreconciled: boolean, feeDriftWarning: string | null, };

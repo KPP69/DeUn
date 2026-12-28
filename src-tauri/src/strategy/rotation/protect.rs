@@ -277,6 +277,7 @@ mod tests {
             account_ws: true,
             set_leverage: true,
             post_only_orders: true,
+            fast_cancel: true,
             market_trigger_slippage_bps: 500,
             trigger_orders: true,
             trigger_limit_orders: true,

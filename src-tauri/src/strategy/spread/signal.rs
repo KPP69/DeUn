@@ -426,6 +426,45 @@ pub fn evaluate_detailed(
     evaluate_detailed_with_bbo(leg_a, leg_b, p, st, net_qty, now_ms, (false, false))
 }
 
+/// Static venue fast-cancel capability lookup for deterministic auto bounded slippage.
+pub fn is_fast_cancel_venue(exchange_id: &str) -> bool {
+    crate::venues::by_id(exchange_id)
+        .map(|v| v.capabilities().fast_cancel)
+        .unwrap_or(true)
+}
+
+/// Resolve per-leg IOC slippage protection (bps):
+/// - Explicit `configured_bps > 0` is strictly obeyed symmetrically on both legs.
+/// - `0` (auto bounded): tighter cap on fast legs `[2, 6]` bps, jitter-buffered cap on slow/300ms legs `[4, 12]` bps.
+pub fn resolved_leg_slippage_bps(
+    configured_bps: f64,
+    net_edge_bps: f64,
+    fast_cancel: (bool, bool),
+) -> (f64, f64) {
+    if configured_bps.is_finite() && configured_bps > 0.0 {
+        return (configured_bps, configured_bps);
+    }
+    let edge = if net_edge_bps.is_finite() {
+        net_edge_bps.max(0.0)
+    } else {
+        0.0
+    };
+    let cap = |fast: bool| -> f64 {
+        if fast {
+            (0.35 * edge).clamp(2.0, 6.0)
+        } else {
+            (0.65 * edge + 2.0).clamp(4.0, 12.0)
+        }
+    };
+    (cap(fast_cancel.0), cap(fast_cancel.1))
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct VenuePairCaps {
+    pub bbo_only: (bool, bool),
+    pub fast_cancel: (bool, bool),
+}
+
 pub fn evaluate_detailed_with_bbo(
     leg_a: LegMarket<'_>,
     leg_b: LegMarket<'_>,
@@ -435,6 +474,31 @@ pub fn evaluate_detailed_with_bbo(
     now_ms: i64,
     bbo_only: (bool, bool),
 ) -> Option<EvaluateDetail> {
+    evaluate_detailed_with_venue_caps(
+        leg_a,
+        leg_b,
+        p,
+        st,
+        net_qty,
+        now_ms,
+        VenuePairCaps {
+            bbo_only,
+            fast_cancel: (true, true),
+        },
+    )
+}
+
+pub fn evaluate_detailed_with_venue_caps(
+    leg_a: LegMarket<'_>,
+    leg_b: LegMarket<'_>,
+    p: &SpreadParams,
+    st: &mut SpreadState,
+    net_qty: f64,
+    now_ms: i64,
+    caps: VenuePairCaps,
+) -> Option<EvaluateDetail> {
+    let bbo_only = caps.bbo_only;
+    let fast_cancel = caps.fast_cancel;
     let LegMarket { book: a, spec: spec_a } = leg_a;
     let LegMarket { book: b, spec: spec_b } = leg_b;
     if now_ms - a.last_update_ms > STALE_MS || now_ms - b.last_update_ms > STALE_MS {
@@ -671,15 +735,35 @@ pub fn evaluate_detailed_with_bbo(
     // Compute exact post-slippage limit prices BEFORE min-notional checks so
     // `signal::evaluate_detailed` and `execution::place_order` agree 100% on
     // whether an opening/adding leg passes `min_notional` (prevents single-leg naked fills).
-    let slip_bps = p.effective_leg_slippage_bps();
-    let prot = slip_bps / 10_000.0;
+    let raw_edge_bps = match dir {
+        Dir::SellA => prem_sell
+            .map(|prem| (prem - (p.midline_bps + eff_upper + fees_bps + skew_sell_a)).max(0.0))
+            .unwrap_or(0.0),
+        Dir::BuyA => prem_buy
+            .map(|prem| (prem - (buy_midline + eff_lower + fees_bps + skew_buy_a)).max(0.0))
+            .unwrap_or(0.0),
+    };
+    let (slip_a_bps, slip_b_bps) =
+        resolved_leg_slippage_bps(p.effective_leg_slippage_bps(), raw_edge_bps, fast_cancel);
+    let prot_a = slip_a_bps / 10_000.0;
+    let prot_b = slip_b_bps / 10_000.0;
     let (vwap_a_opt, marg_a_opt) = sweep_vwap_and_marginal(levels_a, qty);
     let (vwap_b_opt, marg_b_opt) = sweep_vwap_and_marginal(levels_b, qty);
     let lim_base_a = marg_a_opt.unwrap_or(worst_px_a);
     let lim_base_b = marg_b_opt.unwrap_or(worst_px_b);
     let (raw_lim_a, raw_lim_b, buy_a, buy_b) = match dir {
-        Dir::SellA => (lim_base_a * (1.0 - prot), lim_base_b * (1.0 + prot), false, true),
-        Dir::BuyA => (lim_base_a * (1.0 + prot), lim_base_b * (1.0 - prot), true, false),
+        Dir::SellA => (
+            lim_base_a * (1.0 - prot_a),
+            lim_base_b * (1.0 + prot_b),
+            false,
+            true,
+        ),
+        Dir::BuyA => (
+            lim_base_a * (1.0 + prot_a),
+            lim_base_b * (1.0 - prot_b),
+            true,
+            false,
+        ),
     };
     if !is_full_close {
         let min_a = spec_a.min_notional.filter(|&m| m > 0.0);
@@ -1044,23 +1128,35 @@ mod tests {
     }
 
     #[test]
-    fn leg_slippage_bps_controls_ioc_protection_and_defaults_to_15() {
+    fn leg_slippage_bps_controls_ioc_protection_and_auto_bounds_on_zero() {
+        // Explicit user override (> 0) is strictly obeyed symmetrically.
+        assert_eq!(resolved_leg_slippage_bps(13.0, 50.0, (true, false)), (13.0, 13.0));
+        // Auto bounded (0): fast leg clamped [2, 6], slow/300ms leg clamped [4, 12].
+        assert_eq!(resolved_leg_slippage_bps(0.0, 0.0, (true, false)), (2.0, 4.0));
+        assert_eq!(resolved_leg_slippage_bps(0.0, 100.0, (true, false)), (6.0, 12.0));
+
         let (a, b) = wide_books(1000);
         let mut p = params();
-        p.leg_slippage_bps = 0.0; // falls back to 15 bps uniformly
-        let mut st_close = SpreadState::default();
-        let close_intents =
-            evaluate(LegMarket { book: &a, spec: &spec(0.001, None) }, LegMarket { book: &b, spec: &spec(0.001, None) }, &p, &mut st_close, 1.0, 1000)
-                .expect("closing fires");
-        assert!((close_intents[0].price - 91000.0 * 0.9985).abs() < 1e-9);
-        assert!((close_intents[1].price - 90000.0 * 1.0015).abs() < 1e-9);
-
+        p.leg_slippage_bps = 0.0; // auto bounded: fast/fast caps at 6 bps on wide 111bps edge
         let mut st_open = SpreadState::default();
-        let open_intents =
-            evaluate(LegMarket { book: &a, spec: &spec(0.001, None) }, LegMarket { book: &b, spec: &spec(0.001, None) }, &p, &mut st_open, 0.0, 1000)
-                .expect("opening fires");
-        assert!((open_intents[0].price - 91000.0 * 0.9985).abs() < 1e-9);
-        assert!((open_intents[1].price - 90000.0 * 1.0015).abs() < 1e-9);
+        let open_intents = evaluate_detailed_with_venue_caps(
+            LegMarket { book: &a, spec: &spec(0.001, None) },
+            LegMarket { book: &b, spec: &spec(0.001, None) },
+            &p,
+            &mut st_open,
+            0.0,
+            1000,
+            VenuePairCaps {
+                bbo_only: (false, false),
+                fast_cancel: (true, false),
+            },
+        )
+        .expect("opening fires")
+        .intents;
+        assert_eq!(open_intents[0].order_type, "ioc");
+        assert_eq!(open_intents[1].order_type, "ioc");
+        assert!((open_intents[0].price - 91000.0 * (1.0 - 6.0 / 10_000.0)).abs() < 1e-9);
+        assert!((open_intents[1].price - 90000.0 * (1.0 + 12.0 / 10_000.0)).abs() < 1e-9);
     }
 
     #[test]

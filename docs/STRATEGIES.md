@@ -36,7 +36,7 @@
    - 开仓与加仓按 100% `upper_bps` / `lower_bps`（加仓额外叠加库存偏移 `inventoryScaleBps`）；
    - 平仓方向的 L1 触发线与深度遍历目标同步采用 `0.5 * upper_bps` / `0.5 * lower_bps`，且 `skew = 0.0`、下单强制带 `reduce_only = true`。
 3. **`walk_depth` 乘法扣费与步长对齐**：双指针遍历两所订单簿，按乘法扣双边费率累计满足目标净空间的深度并乘以 `takeFraction`；开仓/加仓受 `总仓上限 = margin × min(lev_a, lev_b)` 与 `单笔上限 = 总仓上限 × orderSliceFrac` 约束，双腿数量经 `align_qty` 对齐至双所步长最小公倍数（`lcm`）；平仓内置防残仓尾差保护（部分平仓确保双边剩余均 ≥ `min_notional`，否则等待深度足够一次全平）与残仓全平放行。
-4. **实际 `qty` 边际价设 IOC 保护价**：经 `marginal_px_for_qty(levels, qty)` 取得实际吃满 `qty` 触及的最深一档价格作为基准，叠加 `legSlippageBps`（默认 `15.0 bps`）生成双腿 IOC 限价，避免按全深度最差价导致滑点过宽。
+4. **实际 `qty` 边际价设 IOC 保护价**：经 `marginal_px_for_qty(levels, qty)` 取得实际吃满 `qty` 触及的最深一档价格作为基准，叠加 `legSlippageBps`（默认 `0 bps`，自动保护）生成双腿 IOC 限价，避免按全深度最差价导致滑点过宽。
 
 ## 四、异常兜底、限频与记账
 
@@ -65,7 +65,7 @@
 
 ### 1. 模块分层（`src-tauri/src/strategy/`）
 - `src-tauri/src/strategy/common.rs`：`spread/` 与 `rotation/` 共享的 fail-closed 原生标的解析（`lookup_venue_native_symbol` / `resolve_pair_leg_symbols`）、健康快照校验与平仓确认释放租约原语；两者严禁互相直接导入。
-- `src-tauri/src/strategy/funding.rs`：纯 `Decimal` 资金费率标准化（1h/4h/8h，单期 `|rate| <= 5%` 异常值拦截）、多空方向自动选择、下期预测费率保守取小、`BothMaker` 现实 `1 Maker + 1 Taker` 盘前定价（`both_maker_expected_one_way_rates`）、Maker/Taker 双边手续费摊销、回本时长与地板费率预警，有底生存期净值模型 `evaluate_survival_ev`、单调衰减估算 `estimate_funding_decay_lambda` 与开平共享被动挂单超时 `compute_maker_timeout_sec`。
+- `src-tauri/src/strategy/funding.rs`：纯 `Decimal` 资金费率标准化（1h/4h/8h，单期 `|rate| <= 5%` 异常值拦截）、多空方向自动选择、下期预测费率保守取小、Maker/Taker 双边手续费摊销、回本时长与地板费率预警，有底生存期净值模型 `evaluate_survival_ev`、单调衰减估算 `estimate_funding_decay_lambda` 与开平共享被动挂单超时 `compute_maker_timeout_sec`。
 - `src-tauri/src/strategy/rotation/corridor.rs`：双腿强平走廊 `x_cross`、安全整数杠杆 `L_safe`（含 `0.95` 安全系数与动态深度+费率缓冲 `dynamic_corridor_buffer_fraction`）、实时强平价单调收紧 `tighten_corridor_with_native_liq` 及安全 Rebase 守卫。
 - `src-tauri/src/strategy/rotation/timing.rs`：滚动基差中线环形缓冲 `BasisMidlineRing`（`O(1)` 增量均值、`60s` 平滑、`30m` 预热、`45s` 新鲜度、`300 bps` 开仓基差熔断、冷启动 `10 bps` 逆向基差守卫 `COLD_START_MAX_ADVERSE_BASIS_BPS` 与 SQLite `hydrate`）与 `FundingSpreadRing`（5m 滑窗、连续 ≥10 样本且跨度 ≥60s、`>30s` 断流重置、`p25` 反尖峰门控）。
 - `src-tauri/src/strategy/rotation/protect.rs`：纯能力驱动保护单规划器（按 `VenueCapabilities` 自动分支原子配对 `positionTpsl` vs 独立 SL/TP，`0.5%` 价差 / `1%` 数量漂移才撤重挂，宁早勿晚触发价对齐），结合 `src-tauri/src/execution/hedge.rs` 护栏校验方向序。

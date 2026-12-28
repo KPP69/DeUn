@@ -34,9 +34,9 @@ pub const HEALTHY_RECONCILE_IDLE_INTERVAL: Duration = Duration::from_secs(120);
 /// Backward-compatible alias for the active healthy-WS reconcile cadence (30s).
 pub const HEALTHY_RECONCILE_INTERVAL: Duration = HEALTHY_RECONCILE_ACTIVE_INTERVAL;
 
-/// When private WS is degraded/disconnected (1s / Lighter 1.05s polling),
-/// also reconcile open orders + unresolved orders every N ticks (~5s).
-pub const DEGRADED_ORDERS_EVERY_N_TICKS: u32 = 5;
+/// Independent wall-clock interval for open/unresolved order sync while private WS is degraded (8s).
+/// Decoupled from `degraded_poll_interval` so slower account polls (e.g. Lighter 5s) never stretch order sync.
+pub const DEGRADED_ORDERS_INTERVAL: Duration = Duration::from_secs(8);
 
 /// Short coalesce window for `wake_sync` triggers so burst fills merge into a
 /// single authoritative REST poll without waiting out the 5s periodic grace.
@@ -1127,7 +1127,7 @@ pub async fn run_account_reconcile_loop<FA, FutA, FO, FutO, H>(
     let mut tick = tokio::time::interval(poll_interval);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     tick.tick().await;
-    let mut degraded_ticks: u32 = 0;
+    // Degraded open-order reconciliation is driven by wall-clock `DEGRADED_ORDERS_INTERVAL`.
     let mut pending_post_grace_wake = false;
 
     while running.load(Ordering::SeqCst) {
@@ -1220,17 +1220,11 @@ pub async fn run_account_reconcile_loop<FA, FutA, FO, FutO, H>(
         let poll_succeeded = polled_account
             && rest_is_ok
             && *crate::core::util::lock_recover(last_poll) != before_poll;
+        let degraded_orders_due = last_orders_sync.elapsed() >= DEGRADED_ORDERS_INTERVAL;
         let should_sync_orders = if healthy {
-            degraded_ticks = 0;
             orders_due || (!woken && poll_succeeded)
         } else if !woken {
-            degraded_ticks = degraded_ticks.wrapping_add(1);
-            if degraded_ticks >= DEGRADED_ORDERS_EVERY_N_TICKS {
-                degraded_ticks = 0;
-                true
-            } else {
-                false
-            }
+            degraded_orders_due
         } else {
             false
         };
@@ -1344,10 +1338,11 @@ mod tests {
             .await;
         });
 
-        // Allow ~6 ticks (initial + 5 degraded ticks) so orders sync runs twice (initial + 5th tick).
+        // Advance past wall-clock DEGRADED_ORDERS_INTERVAL (8s) while degraded ticks run:
+        // verifies sync_orders fires on wall-clock timer rather than tick-count multiplication.
         tokio::task::yield_now().await;
-        for _ in 0..6 {
-            tokio::time::advance(Duration::from_millis(12)).await;
+        for _ in 0..5 {
+            tokio::time::advance(Duration::from_millis(2_000)).await;
             tokio::task::yield_now().await;
         }
         running.store(false, Ordering::SeqCst);
@@ -1355,10 +1350,10 @@ mod tests {
         let _ = tokio::time::timeout(Duration::from_millis(200), handle).await;
         let a = acct_polls.load(Ordering::SeqCst);
         let o = order_syncs.load(Ordering::SeqCst);
-        assert!(a >= 6, "expected >=6 degraded account polls, got {a}");
+        assert!(a >= 5, "expected >=5 degraded account polls, got {a}");
         assert!(
             o >= 2 && o < a,
-            "expected orders synced on startup + every 5 degraded ticks (got orders={o}, acct={a})"
+            "expected orders synced on startup + wall-clock DEGRADED_ORDERS_INTERVAL (got orders={o}, acct={a})"
         );
     }
 

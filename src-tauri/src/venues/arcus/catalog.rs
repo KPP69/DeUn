@@ -41,7 +41,7 @@ fn parse_arcus(v: &serde_json::Value, now_ms: i64) -> Result<Vec<MarketInfo>, St
             .or_else(|| max_leverage.filter(|l| *l > 0.0).map(|l| 1.0 / (2.0 * l)));
         let funding_raw = num_field(m, "fundingRate");
         let next_funding_rate = num_field(m, "nextFundingRate");
-        let effective_funding = next_funding_rate.or(funding_raw);
+        let effective_funding = funding_raw.or(next_funding_rate);
         let next_funding = m
             .get("nextFundingAt")
             .and_then(|n| n.as_i64())
@@ -184,8 +184,8 @@ mod tests {
         assert_eq!(rows.len(), 1);
         let eth = &rows[0];
         assert_eq!(eth.next_funding_rate, Some(0.000025));
-        assert_eq!(eth.funding_1h, Some(0.000025));
-        assert_eq!(eth.funding_rate_raw, Some(0.000025));
+        assert_eq!(eth.funding_1h, Some(0.00001));
+        assert_eq!(eth.funding_rate_raw, Some(0.00001));
         assert_eq!(eth.funding_rate_raw, eth.funding_1h);
     }
 }

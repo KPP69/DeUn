@@ -1,8 +1,9 @@
 //! Lighter / RH Lighter account REST sync, balance/position parsing, and
 //! fallback polling (private account WS and WS trading live in `account_ws.rs` / `order.rs`).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::Ordering;
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
@@ -13,6 +14,70 @@ use crate::core::error::{VenueError, VenueResult};
 use crate::core::types::{LivePosition, Order, OrderInfo, OrderRequest, TradeInfo};
 use crate::core::util::{f64_from, parse_finite_f64};
 use crate::venues::ExchangeAdapter;
+
+/// Priority lane for Lighter REST requests under the 60s shared rate budget.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RequestPriority {
+    /// Routine reads, account polls, new entries, leverage updates (capped at 35 req/min).
+    Normal,
+    /// Reduce-only closes, orphan rescues, cancels, and safety nonce re-syncs (can use the reserved 15 req/min).
+    Safety,
+}
+
+/// Process-wide 60s sliding-window REST rate budget for Lighter (50 total: 35 normal + 15 safety reserved).
+#[derive(Debug)]
+pub(crate) struct LighterRateBudget {
+    window: Duration,
+    total_cap: usize,
+    reserved_safety: usize,
+    timestamps: Mutex<VecDeque<Instant>>,
+}
+
+impl LighterRateBudget {
+    pub(crate) fn new(window: Duration, total_cap: usize, reserved_safety: usize) -> Self {
+        Self {
+            window,
+            total_cap,
+            reserved_safety: reserved_safety.min(total_cap),
+            timestamps: Mutex::new(VecDeque::new()),
+        }
+    }
+
+    /// Fail-fast acquisition (never sleeps while holding any nonce lock).
+    pub(crate) fn try_acquire_at(&self, priority: RequestPriority, now: Instant) -> bool {
+        let mut q = self.timestamps.lock().unwrap_or_else(|e| e.into_inner());
+        while let Some(&front) = q.front() {
+            if now.saturating_duration_since(front) >= self.window {
+                q.pop_front();
+            } else {
+                break;
+            }
+        }
+        let limit = match priority {
+            RequestPriority::Normal => self.total_cap.saturating_sub(self.reserved_safety),
+            RequestPriority::Safety => self.total_cap,
+        };
+        if q.len() >= limit {
+            return false;
+        }
+        q.push_back(now);
+        true
+    }
+
+    pub(crate) fn try_acquire(&self, priority: RequestPriority) -> bool {
+        self.try_acquire_at(priority, Instant::now())
+    }
+}
+
+fn lighter_rest_budget_for(network: LighterNetwork) -> &'static LighterRateBudget {
+    static MAINNET_BUDGET: OnceLock<LighterRateBudget> = OnceLock::new();
+    static ROBINHOOD_BUDGET: OnceLock<LighterRateBudget> = OnceLock::new();
+    let cell = match network {
+        LighterNetwork::Mainnet => &MAINNET_BUDGET,
+        LighterNetwork::Robinhood => &ROBINHOOD_BUDGET,
+    };
+    cell.get_or_init(|| LighterRateBudget::new(Duration::from_secs(60), 50, 15))
+}
 
 pub(super) fn u64_from(v: &Value) -> Option<u64> {
     match v {
@@ -529,8 +594,20 @@ impl LighterAdapter {
     /// One authenticated GET (order reads): the Authorization header
     /// carries a fresh auth token from the DLL. A token failure is
     /// pre-send (the read was never sent).
+    pub(crate) fn acquire_rest_budget(&self, priority: RequestPriority) -> VenueResult<()> {
+        if lighter_rest_budget_for(self.network).try_acquire(priority) {
+            Ok(())
+        } else {
+            Err(VenueError::rate_limited(
+                None,
+                "Lighter 本地 60s REST 配额已满，稍后重试",
+            ))
+        }
+    }
+
     pub(crate) async fn authed_get(&self, path: &str) -> VenueResult<Value> {
         self.check_cool()?;
+        self.acquire_rest_budget(RequestPriority::Normal)?;
         let token = self
             .signer
             .auth_token_async()
@@ -543,20 +620,34 @@ impl LighterAdapter {
                 .map_err(VenueError::transport)?;
         self.json_body(resp).await
     }
-    /// One public GET (nextNonce, orderBookDetails, trades).
-    pub(crate) async fn get_json_read(&self, path: &str) -> VenueResult<Value> {
+    /// One public GET (nextNonce, orderBookDetails, trades) with explicit priority lane.
+    pub(crate) async fn get_json_read_with_priority(
+        &self,
+        path: &str,
+        priority: RequestPriority,
+    ) -> VenueResult<Value> {
         self.check_cool()?;
+        self.acquire_rest_budget(priority)?;
         let url = format!("{}{}", self.network.rest_base(), path);
         let resp = crate::net::send_read(|| self.http().get(&url))
             .await
             .map_err(VenueError::transport)?;
         self.json_body(resp).await
     }
+    /// One public GET (default Normal priority).
+    pub(crate) async fn get_json_read(&self, path: &str) -> VenueResult<Value> {
+        self.get_json_read_with_priority(path, RequestPriority::Normal).await
+    }
     /// One sendTx POST (form `tx_type` + `tx_info`). Sent once,
     /// plainly — never retried: a retried write can execute twice.
     /// A transport failure is `UnknownOutcome` (the tx may have
     /// been accepted). Returns the accepted tx hash.
-    pub(crate) async fn post_send_tx(&self, tx_type: u8, tx_info: &str) -> VenueResult<String> {
+    pub(crate) async fn post_send_tx(
+        &self,
+        tx_type: u8,
+        tx_info: &str,
+        priority: RequestPriority,
+    ) -> VenueResult<String> {
         // Primary path: send signed transaction over the live private WS (`jsonapi/sendtx`)
         // with a 3s timeout; seamlessly fall back to REST when WS is not connected.
         if self.ws_rpc.is_connected() {
@@ -609,6 +700,8 @@ impl LighterAdapter {
                 }
             }
         }
+        // Consume REST rate budget only when falling back from WS RPC to HTTP /api/v1/sendTx.
+        self.acquire_rest_budget(priority)?;
         let url = format!("{}/api/v1/sendTx", self.network.rest_base());
         let req = self
             .http()
@@ -1507,4 +1600,45 @@ mod tests {
         assert!(adapter.check_cool().is_err());
         assert!(adapter.check_cool_risk_reducing().is_ok());
     }
+    #[test]
+    fn lighter_rate_budget_reserves_safety_pool_and_expires_after_window() {
+        let budget = LighterRateBudget::new(Duration::from_secs(60), 50, 15);
+        let t0 = Instant::now();
+        for _ in 0..35 {
+            assert!(budget.try_acquire_at(RequestPriority::Normal, t0));
+        }
+        // 36th Normal request must fail fast while 15 Safety slots remain available.
+        assert!(!budget.try_acquire_at(RequestPriority::Normal, t0));
+        for _ in 0..15 {
+            assert!(budget.try_acquire_at(RequestPriority::Safety, t0));
+        }
+        assert!(!budget.try_acquire_at(RequestPriority::Safety, t0));
+        // After the 60s window slides past, budget refills cleanly.
+        assert!(budget.try_acquire_at(
+            RequestPriority::Normal,
+            t0 + Duration::from_secs(61)
+        ));
+    }
+
+    #[test]
+    fn default_fees_match_canonical_venues() {
+        use crate::venues::Venue;
+        assert_eq!(crate::venues::lighter::LIGHTER.default_fees(), (0.0, 0.0));
+        assert_eq!(
+            crate::venues::lighter::LIGHTER_ROBINHOOD.default_fees(),
+            (0.0, 0.0)
+        );
+        assert_eq!(
+            crate::venues::hyperliquid::HYPERLIQUID.default_fees(),
+            (0.00045, 0.00015)
+        );
+        assert_eq!(
+            crate::venues::hyperliquid::ENTROPY.default_fees(),
+            (0.00090, 0.00030)
+        );
+        assert!(!crate::venues::lighter::LIGHTER.capabilities().fast_cancel);
+        assert!(!crate::venues::lighter::LIGHTER_ROBINHOOD.capabilities().fast_cancel);
+        assert!(crate::venues::hyperliquid::ENTROPY.capabilities().fast_cancel);
+    }
+
 }

@@ -22,6 +22,10 @@ isolatedMarginOnly: boolean,
  */
 postOnlyOrders: boolean, 
 /**
+ * True when the venue supports fast low-latency cancel/replace (false for ~300ms batch venues like Lighter).
+ */
+fastCancel: boolean, 
+/**
  * True when position TP/SL must be submitted atomically as a 2-order pair (Arcus).
  */
 atomicTpslPair: boolean, 

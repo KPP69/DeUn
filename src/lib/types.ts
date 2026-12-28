@@ -8,7 +8,6 @@ import type { CatalogStatus } from "./generated/CatalogStatus";
 import type { CommonSymbolRank as GeneratedCommonSymbolRank } from "./generated/CommonSymbolRank";
 import type { LegRef } from "./generated/LegRef";
 import type { LogEntry } from "./generated/LogEntry";
-import type { MakerLegMode } from "./generated/MakerLegMode";
 import type { OrderBook } from "./generated/OrderBook";
 import type { OrderInfo } from "./generated/OrderInfo";
 import type { OrderStatus } from "./generated/OrderStatus";
@@ -47,7 +46,6 @@ export type {
   CatalogStatus,
   LegRef,
   LogEntry,
-  MakerLegMode,
   OrderBook,
   OrderInfo,
   OrderStatus,
@@ -173,13 +171,13 @@ export const DEFAULT_PARAMS: SpreadParams = {
   maxConsecutiveFailures: 3,
   inventoryScaleBps: 5,
   inventoryFloorFrac: 0,
-  legSlippageBps: 15,
+  legSlippageBps: 0,
   hedgeSlippageBps: 20,
   cooldownSec: 10,
   maxPriceDiffBps: 500,
   autoPoolSize: 200,
-  autoMinUpperBps: 4,
-  autoMinLowerBps: 4,
+  autoMinUpperBps: 0,
+  autoMinLowerBps: 0,
 };
 
 export const PARAM_KEYS = Object.keys(DEFAULT_PARAMS) as (keyof SpreadParams)[];
@@ -189,7 +187,6 @@ export const DEFAULT_ROTATION_PARAMS: RotationParams = {
   marginPerLegUsd: 1000,
   autoPoolSize: 200,
   basisWindowHours: 4,
-  makerLegMode: "AutoLowFee",
   minAprPct: 0,
   cooldownSeconds: 60,
   minCorridorPct: 3.0,
@@ -205,7 +202,7 @@ export const DEFAULT_ROTATION_PARAMS: RotationParams = {
 
 export type RotationNumericParamKey = Exclude<
   keyof RotationParams,
-  "makerLegMode" | "protectOrders"
+  "protectOrders"
 >;
 
 export type SaveRotationStrategyInput = {
@@ -224,7 +221,6 @@ export type RotationFormValues = {
   legA: LegRef;
   legB: LegRef;
   params: Record<RotationNumericParamKey, string>;
-  makerLegMode: MakerLegMode;
   protectOrders: boolean;
   enabled: boolean;
   recordOnly: boolean;

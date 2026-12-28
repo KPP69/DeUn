@@ -745,7 +745,7 @@ fn ensure_auto_leverage(deps: &RunnerDeps, out: &mut StrategyInstance) {
 }
 
 fn apply_holding_profile(
-    db: &crate::data_engine::DataEngine,
+    deps: &RunnerDeps,
     pk: &str,
     out: &mut StrategyInstance,
     prof_opt: Option<premium::RollingProfile>,
@@ -754,15 +754,33 @@ fn apply_holding_profile(
 ) {
     if let Some(prof) = prof_opt {
         out.params.midline_bps = prof.midline_bps;
-        out.params.upper_bps = prof.upper_bps.max(min_upper);
-        out.params.lower_bps = prof.lower_bps.max(min_lower);
+        let target_upper = prof.upper_bps.max(min_upper);
+        let target_lower = prof.lower_bps.max(min_lower);
+        let seed_upper = if out.params.upper_bps.is_finite() && out.params.upper_bps > 0.0 {
+            out.params.upper_bps.min(target_upper)
+        } else {
+            target_upper
+        };
+        let seed_lower = if out.params.lower_bps.is_finite() && out.params.lower_bps > 0.0 {
+            out.params.lower_bps.min(target_lower)
+        } else {
+            target_lower
+        };
+        let (ratchet_u, ratchet_l) = crate::core::util::lock_recover(&deps.spread_guard)
+            .ratchet_holding_bands(&out.id, pk, seed_upper, seed_lower);
+        out.params.upper_bps = ratchet_u;
+        out.params.lower_bps = ratchet_l;
         out.params.close_only |= prof.drifting || !prof.qualified;
     } else {
-        if let Some((mid, _)) = premium::rolling_midline(db, pk, 24, 30) {
+        if let Some((mid, _)) = premium::rolling_midline(&deps.db, pk, 24, 30) {
             out.params.midline_bps = mid;
         }
-        out.params.upper_bps = out.params.upper_bps.max(min_upper);
-        out.params.lower_bps = out.params.lower_bps.max(min_lower);
+        if !(out.params.upper_bps.is_finite() && out.params.upper_bps > 0.0) {
+            out.params.upper_bps = min_upper;
+        }
+        if !(out.params.lower_bps.is_finite() && out.params.lower_bps > 0.0) {
+            out.params.lower_bps = min_lower;
+        }
         out.params.close_only = true;
     }
 }
@@ -796,11 +814,6 @@ pub(crate) fn resolve_auto_with_master(
     master_on: bool,
 ) -> Option<ResolvedSpreadAuto> {
     if inst.mode != "auto" {
-        deps.pair_leases.clear_bid(
-            &inst.leg_a.account_id,
-            &inst.leg_b.account_id,
-            &inst.id,
-        );
         // Ensure both manual legs are pinned on public WS streams BEFORE
         // sampling or returning early during warmup/threshold gating;
         // otherwise `engine::check_ready` would never run to pin them!
@@ -877,7 +890,7 @@ pub(crate) fn resolve_auto_with_master(
                 }
                 let mut out = inst.clone();
                 ensure_auto_leverage(deps, &mut out);
-                apply_holding_profile(&deps.db, &pk, &mut out, prof_opt, min_upper_bps, min_lower_bps);
+                apply_holding_profile(deps, &pk, &mut out, prof_opt, min_upper_bps, min_lower_bps);
                 set_status_phase(deps, &inst.id, "holding");
                 set_stats_spread_live(
                     deps,
@@ -911,7 +924,11 @@ pub(crate) fn resolve_auto_with_master(
                     }
                 }
             }
+            crate::core::util::lock_recover(&deps.spread_guard)
+                .clear_holding_bands(&inst.id, &pk);
             let Some(prof) = prof_opt else {
+                deps.pair_leases
+                    .clear_bid(&inst.leg_a.account_id, &inst.leg_b.account_id, &inst.id);
                 let mins = premium::recent_minute_count(&deps.db, &pk, 24);
                 set_status_phase(deps, &inst.id, "recording");
                 set_stats_spread_live(deps, &inst.id, None);
@@ -920,6 +937,8 @@ pub(crate) fn resolve_auto_with_master(
                 return None;
             };
             if !prof.qualified {
+                deps.pair_leases
+                    .clear_bid(&inst.leg_a.account_id, &inst.leg_b.account_id, &inst.id);
                 set_status_phase(deps, &inst.id, "monitoring");
                 set_stats_spread_live(
                     deps,
@@ -1092,7 +1111,7 @@ pub(crate) fn resolve_auto_with_master(
                 min_upper_bps,
                 min_lower_bps,
             );
-            apply_holding_profile(&deps.db, &pk, &mut locked, prof_opt, min_upper_bps, min_lower_bps);
+            apply_holding_profile(deps, &pk, &mut locked, prof_opt, min_upper_bps, min_lower_bps);
             set_status_note(
                 deps,
                 &inst.id,
@@ -1427,6 +1446,7 @@ pub(crate) fn resolve_auto_with_master(
     let mut ready_count = 0usize;
     let mut best_idle: Option<StrategyInstance> = None;
 
+    let mut best_ready: Option<(f64, CachedReadyEntry, StrategyInstance, signal::EvaluateDetail, String)> = None;
     for item in ready_list {
         if claimed.contains(&(inst.leg_a.account_id.clone(), item.cand.symbol_a.clone()))
             || claimed.contains(&(inst.leg_b.account_id.clone(), item.cand.symbol_b.clone()))
@@ -1451,8 +1471,8 @@ pub(crate) fn resolve_auto_with_master(
         ) else {
             continue;
         };
-        if !guard::book_is_fresh(&deps.exec, &item.la, &ba, now)
-            || !guard::book_is_fresh(&deps.exec, &item.lb, &bb, now)
+        if !guard::book_is_fresh_for_entry(&deps.exec, &item.la, &ba, now)
+            || !guard::book_is_fresh_for_entry(&deps.exec, &item.lb, &bb, now)
         {
             continue;
         }
@@ -1497,17 +1517,23 @@ pub(crate) fn resolve_auto_with_master(
             let states = deps.states.lock().unwrap_or_else(|e| e.into_inner());
             states.get(&skey).cloned().unwrap_or_default()
         };
-        let Some(detail) = signal::evaluate_detailed_with_bbo(
+        let Some(detail) = signal::evaluate_detailed_with_venue_caps(
             signal::LegMarket { book: &sa, spec: &spec_a },
             signal::LegMarket { book: &sb, spec: &spec_b },
             &candidate_inst.params,
             &mut st_probe,
             0.0,
             now,
-            (
-                signal::is_bbo_only_venue(&candidate_inst.leg_a.exchange_id),
-                signal::is_bbo_only_venue(&candidate_inst.leg_b.exchange_id),
-            ),
+            signal::VenuePairCaps {
+                bbo_only: (
+                    signal::is_bbo_only_venue(&candidate_inst.leg_a.exchange_id),
+                    signal::is_bbo_only_venue(&candidate_inst.leg_b.exchange_id),
+                ),
+                fast_cancel: (
+                    signal::is_fast_cancel_venue(&candidate_inst.leg_a.exchange_id),
+                    signal::is_fast_cancel_venue(&candidate_inst.leg_b.exchange_id),
+                ),
+            },
         ) else {
             let mut states = deps.states.lock().unwrap_or_else(|e| e.into_inner());
             states.insert(skey, st_probe);
@@ -1525,9 +1551,27 @@ pub(crate) fn resolve_auto_with_master(
                 continue;
             }
         }
+        let is_better = match &best_ready {
+            None => true,
+            Some((best_net, best_item, _, _, _)) => {
+                detail.exec_net_bps > *best_net
+                    || ((detail.exec_net_bps - *best_net).abs() < 1e-9
+                        && (item.total_score > best_item.total_score
+                            || ((item.total_score - best_item.total_score).abs() < 1e-9
+                                && item.cand.base_symbol < best_item.cand.base_symbol)))
+            }
+        };
+        if is_better {
+            best_ready = Some((detail.exec_net_bps, item, candidate_inst, detail, skey));
+        }
+    }
+
+    if let Some((_net, item, candidate_inst, detail, win_skey)) = best_ready {
         {
             let mut states = deps.states.lock().unwrap_or_else(|e| e.into_inner());
-            states.insert(skey, st_probe);
+            if let Some(st) = states.get_mut(&win_skey) {
+                st.clear();
+            }
         }
         log_auto_pool_ready(deps, inst, &candidate_inst, pool.len(), now);
         set_stats_spread_live(
@@ -1565,11 +1609,21 @@ pub(crate) fn resolve_auto_with_master(
         } else {
             item.cand.max_leverage.unwrap_or(1).max(1) as f64
         };
-        let slice_frac = candidate_inst.params.effective_order_slice_frac();
-        let notional_per_leg =
-            (candidate_inst.params.margin_per_leg_usd.max(0.0) * eff_lev * slice_frac).max(0.0);
-        let spr_usd_per_h =
-            (item.prof.expected_bps_per_day.max(0.0) / 10_000.0) * notional_per_leg / 24.0;
+        let eff_lev = if eff_lev.is_finite() { eff_lev.max(1.0) } else { 1.0 };
+        let margin_per_leg = candidate_inst.params.margin_per_leg_usd.max(1.0);
+        let notional_per_leg = (margin_per_leg * eff_lev).max(0.0);
+        let exp_bps_day = if item.prof.expected_bps_per_day.is_finite() {
+            item.prof.expected_bps_per_day.max(0.0)
+        } else {
+            0.0
+        };
+        let spr_usd_per_h = (exp_bps_day / 10_000.0) * notional_per_leg / 24.0;
+        let rt_per_day = if item.prof.min_freq_per_day.is_finite() {
+            item.prof.min_freq_per_day.max(0.0)
+        } else {
+            0.0
+        };
+        let vol_usd_per_h = (rt_per_day * 4.0 * notional_per_leg) / 24.0;
         deps.pair_leases.update_top_bid_at(
             &inst.leg_a.account_id,
             &inst.leg_b.account_id,
@@ -1578,6 +1632,8 @@ pub(crate) fn resolve_auto_with_master(
                 kind: &inst.kind,
                 symbol: &item.cand.base_symbol,
                 score: spr_usd_per_h,
+                vol_usd_per_h,
+                pair_margin_usd: 2.0 * margin_per_leg,
                 actionable_now: master_on && !inst.record_only && !sibling_blocked,
             },
             now,

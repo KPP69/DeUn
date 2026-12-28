@@ -2,7 +2,6 @@ import { create } from "zustand";
 import { displaySymbol } from "../lib/symbol";
 import { DEFAULT_PARAMS, DEFAULT_ROTATION_PARAMS } from "../lib/types";
 import type {
-  MakerLegMode,
   PairSignalBundle,
   RotationNumericParamKey,
   SpreadParams,
@@ -37,7 +36,6 @@ type RotationDraft = {
   exB: string;
   accB: string;
   params: Record<RotationNumericParamKey, string>;
-  makerLegMode: MakerLegMode;
   protectOrders: boolean;
   enabled: boolean;
   recordOnly: boolean;
@@ -110,7 +108,6 @@ function makeBlankRotationDraft(
     exB,
     accB,
     params,
-    makerLegMode: DEFAULT_ROTATION_PARAMS.makerLegMode,
     protectOrders: DEFAULT_ROTATION_PARAMS.protectOrders,
     enabled: true,
     recordOnly: false,
@@ -129,7 +126,6 @@ function makeEditRotationDraft(v: StrategyView): RotationDraft {
     exB: v.legB.exchangeId,
     accB: v.legB.accountId,
     params,
-    makerLegMode: src.makerLegMode,
     protectOrders: src.protectOrders,
     enabled: v.enabled,
     recordOnly: v.recordOnly,

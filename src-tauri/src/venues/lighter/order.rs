@@ -375,15 +375,31 @@ impl LighterAdapter {
         Ok(row)
     }
 
+    fn nonce_lock_for(key: NonceKey) -> Arc<tokio::sync::Mutex<()>> {
+        static NONCE_LOCKS: OnceLock<Mutex<HashMap<NonceKey, Arc<tokio::sync::Mutex<()>>>>> =
+            OnceLock::new();
+        let mut map = NONCE_LOCKS
+            .get_or_init(|| Mutex::new(HashMap::new()))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        Arc::clone(
+            map.entry(key)
+                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
+        )
+    }
+
     /// The next nonce for this account + API key
-    /// (`GET /api/v1/nextNonce`). The signer takes it explicitly
-    /// (`skipNonce=1`), so signing is fully offline.
-    async fn next_nonce(&self) -> VenueResult<i64> {
+    /// (`GET /api/v1/nextNonce`). Inherits `priority` so emergency closes/cancels
+    /// can always re-sync nonces via the reserved Safety pool.
+    async fn next_nonce(&self, priority: super::rest::RequestPriority) -> VenueResult<i64> {
         let v = self
-            .get_json_read(&format!(
-                "/api/v1/nextNonce?account_index={}&api_key_index={}",
-                self.account_index, self.api_key_index
-            ))
+            .get_json_read_with_priority(
+                &format!(
+                    "/api/v1/nextNonce?account_index={}&api_key_index={}",
+                    self.account_index, self.api_key_index
+                ),
+                priority,
+            )
             .await?;
         v.get("nonce")
             .and_then(|n| n.as_i64())
@@ -418,7 +434,7 @@ impl LighterAdapter {
             .cloned()
     }
 
-    async fn allocate_nonce(&self) -> VenueResult<i64> {
+    async fn allocate_nonce(&self, priority: super::rest::RequestPriority) -> VenueResult<i64> {
         let key = self.nonce_key();
         let last = {
             let map = last_nonces().lock().unwrap_or_else(|e| e.into_inner());
@@ -428,7 +444,7 @@ impl LighterAdapter {
                 .insert(key);
             map.get(&key).copied()
         };
-        allocate_nonce_with(last, || self.next_nonce()).await
+        allocate_nonce_with(last, || self.next_nonce(priority)).await
     }
 
     fn record_nonce(&self, nonce: i64) {
@@ -459,17 +475,25 @@ impl LighterAdapter {
         }
     }
 
-    async fn send_signed_with_nonce_retry<F, Fut>(&self, mut sign_fn: F) -> VenueResult<(String, i64)>
+    async fn send_signed_with_nonce_retry<F, Fut>(
+        &self,
+        priority: super::rest::RequestPriority,
+        mut sign_fn: F,
+    ) -> VenueResult<(String, i64)>
     where
         F: FnMut(i64) -> Fut,
         Fut: std::future::Future<Output = Result<super::sign::SignedTx, String>>,
     {
-        let _write_guard = self.write_lock.lock().await;
+        let key_lock = Self::nonce_lock_for(self.nonce_key());
+        let _write_guard = key_lock.lock().await;
         let mut attempt = 0u8;
         loop {
-            let nonce = self.allocate_nonce().await?;
+            let nonce = self.allocate_nonce(priority).await?;
             let signed = sign_fn(nonce).await.map_err(VenueError::rejected)?;
-            match self.post_send_tx(signed.tx_type, &signed.tx_info).await {
+            match self
+                .post_send_tx(signed.tx_type, &signed.tx_info, priority)
+                .await
+            {
                 Ok(h) => {
                     self.record_nonce(nonce);
                     return Ok((h, nonce));
@@ -481,6 +505,10 @@ impl LighterAdapter {
                             attempt = 1;
                             continue;
                         }
+                    } else if matches!(e, VenueError::UnknownOutcome(_)) {
+                        // Never retry UnknownOutcome (double-fill risk), but drop cached nonce
+                        // so the next write re-syncs cleanly from GET /api/v1/nextNonce.
+                        self.reset_nonce();
                     } else if !e.pre_send() {
                         self.record_nonce(nonce);
                     }
@@ -728,8 +756,13 @@ impl LighterAdapter {
 
         // Serialize nonce fetch + sign + sendTx per adapter so concurrent
         // place/cancel calls never collide on the same nonce.
+        let priority = if reduce_only {
+            super::rest::RequestPriority::Safety
+        } else {
+            super::rest::RequestPriority::Normal
+        };
         let (tx_hash, used_nonce) = self
-            .send_signed_with_nonce_retry(|nonce| {
+            .send_signed_with_nonce_retry(priority, |nonce| {
                 let signer = &self.signer;
                 let market_index = precision.market_id as i64;
                 async move {
@@ -998,7 +1031,7 @@ impl LighterAdapter {
 
         let precision = self.market_precision(symbol).await?;
         let (cancel_tx_hash, cancel_nonce) = self
-            .send_signed_with_nonce_retry(|nonce| {
+            .send_signed_with_nonce_retry(super::rest::RequestPriority::Safety, |nonce| {
                 self.signer
                     .sign_cancel_order_async(precision.market_id as i64, cancel_index, nonce)
             })
@@ -1120,7 +1153,7 @@ impl LighterAdapter {
         };
         let precision = self.market_precision(symbol).await?;
         let _ = self
-            .send_signed_with_nonce_retry(|nonce| {
+            .send_signed_with_nonce_retry(super::rest::RequestPriority::Normal, |nonce| {
                 self.signer.sign_update_leverage_async(
                     precision.market_id as i64,
                     fraction,

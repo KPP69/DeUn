@@ -211,7 +211,11 @@ pub static ENTROPY: HyperliquidVenue = HyperliquidVenue {
 #[async_trait]
 impl Venue for HyperliquidVenue {
     fn default_fees(&self) -> (f64, f64) {
-        (0.00045, 0.00015)
+        if self.dex.is_some() {
+            (0.00090, 0.00030)
+        } else {
+            (0.00045, 0.00015)
+        }
     }
     fn id(&self) -> &'static str {
         self.id
@@ -226,6 +230,7 @@ impl Venue for HyperliquidVenue {
             ws_trading: true,
             isolated_margin_only: self.dex.is_some(),
             post_only_orders: true,
+            fast_cancel: true,
             atomic_tpsl_pair: false,
             native_liquidation_price: true,
             server_time_endpoint: false,

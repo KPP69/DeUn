@@ -32,12 +32,16 @@ pub struct SpreadGuard {
     margin_pause_until: HashMap<String, i64>,
     /// Consecutive zero-fill / single-leg-rescue strikes per `(inst_id, symbol)`.
     strikes: HashMap<(String, String), u32>,
+    /// Exponential backoff tier per `(inst_id, symbol)` across repeated cooldowns (reset on clean fill).
+    backoff_tier: HashMap<(String, String), u32>,
     /// Per-symbol cooldown expiry after reaching `COOLDOWN_STRIKE_THRESHOLD`.
     symbol_cooldown_until: HashMap<(String, String), i64>,
     /// Last per-leg book frame timestamps `(book_a.ts, book_b.ts)` when an order
     /// pair was sent for `(inst_id, pair_key)`, preventing stale-book refires
     /// without stalling when one venue is quiet or blocking other symbols in Auto mode.
     last_send_book_ts: HashMap<(String, String), (i64, i64)>,
+    /// Monotone non-widening holding-period band ratchet `(upper_bps, lower_bps)` per `(inst_id, pair_key)`.
+    holding_band_ratchet: HashMap<(String, String), (f64, f64)>,
 }
 
 impl SpreadGuard {
@@ -127,7 +131,10 @@ impl SpreadGuard {
         *count = count.saturating_add(1);
         if *count >= COOLDOWN_STRIKE_THRESHOLD {
             *count = 0;
-            let duration_ms = (cooldown_sec * 1000.0).round() as i64;
+            let tier_entry = self.backoff_tier.entry(key.clone()).or_insert(0);
+            let mult = 2_f64.powi((*tier_entry).min(4) as i32);
+            *tier_entry = tier_entry.saturating_add(1).min(4);
+            let duration_ms = ((cooldown_sec * 1000.0 * mult).round() as i64).min(300_000);
             if duration_ms > 0 {
                 self.symbol_cooldown_until
                     .insert(key, now_ms + duration_ms);
@@ -151,10 +158,46 @@ impl SpreadGuard {
         }
     }
 
-    /// Reset consecutive miss/rescue strikes after a clean two-leg fill.
+    /// Reset consecutive miss/rescue strikes and exponential backoff tier after a clean two-leg fill.
     pub fn reset_strikes(&mut self, inst_id: &str, symbol: &str) {
-        self.strikes
-            .remove(&(inst_id.to_string(), symbol.to_string()));
+        let key = (inst_id.to_string(), symbol.to_string());
+        self.strikes.remove(&key);
+        self.backoff_tier.remove(&key);
+    }
+
+    /// Monotone non-widening band ratchet while holding a position:
+    /// returns `(min(prev_upper, target_upper), min(prev_lower, target_lower))`.
+    pub fn ratchet_holding_bands(
+        &mut self,
+        inst_id: &str,
+        pair_key: &str,
+        target_upper: f64,
+        target_lower: f64,
+    ) -> (f64, f64) {
+        let key = (inst_id.to_string(), pair_key.to_string());
+        let next = match self.holding_band_ratchet.get(&key).copied() {
+            Some((prev_u, prev_l)) => (
+                if prev_u.is_finite() && prev_u > 0.0 {
+                    prev_u.min(target_upper)
+                } else {
+                    target_upper
+                },
+                if prev_l.is_finite() && prev_l > 0.0 {
+                    prev_l.min(target_lower)
+                } else {
+                    target_lower
+                },
+            ),
+            None => (target_upper, target_lower),
+        };
+        self.holding_band_ratchet.insert(key, next);
+        next
+    }
+
+    /// Clear holding band ratchet once the position is confirmed flat.
+    pub fn clear_holding_bands(&mut self, inst_id: &str, pair_key: &str) {
+        self.holding_band_ratchet
+            .remove(&(inst_id.to_string(), pair_key.to_string()));
     }
 
     /// Remaining ms if `(inst_id, symbol)` is currently in 3-strike cooldown.
@@ -424,4 +467,36 @@ mod prop_tests {
             );
         }
     }
+    #[test]
+    fn exponential_strike_backoff_escalates_and_resets_on_clean_fill() {
+        let mut g = SpreadGuard::default();
+        for _ in 0..2 {
+            assert!(g.record_miss_or_rescue("s1", "BTC", 10.0, 1_000).is_none());
+        }
+        assert_eq!(g.record_miss_or_rescue("s1", "BTC", 10.0, 1_000), Some(10_000));
+        for _ in 0..2 {
+            assert!(g.record_miss_or_rescue("s1", "BTC", 10.0, 20_000).is_none());
+        }
+        assert_eq!(g.record_miss_or_rescue("s1", "BTC", 10.0, 20_000), Some(20_000));
+        for _ in 0..2 {
+            assert!(g.record_miss_or_rescue("s1", "BTC", 10.0, 50_000).is_none());
+        }
+        assert_eq!(g.record_miss_or_rescue("s1", "BTC", 10.0, 50_000), Some(40_000));
+        g.reset_strikes("s1", "BTC");
+        for _ in 0..2 {
+            assert!(g.record_miss_or_rescue("s1", "BTC", 10.0, 100_000).is_none());
+        }
+        assert_eq!(g.record_miss_or_rescue("s1", "BTC", 10.0, 100_000), Some(10_000));
+    }
+
+    #[test]
+    fn holding_band_ratchet_is_monotone_non_widening_and_clears_on_flat() {
+        let mut g = SpreadGuard::default();
+        assert_eq!(g.ratchet_holding_bands("s1", "pk", 8.0, 8.0), (8.0, 8.0));
+        assert_eq!(g.ratchet_holding_bands("s1", "pk", 12.0, 10.0), (8.0, 8.0));
+        assert_eq!(g.ratchet_holding_bands("s1", "pk", 6.0, 7.0), (6.0, 7.0));
+        g.clear_holding_bands("s1", "pk");
+        assert_eq!(g.ratchet_holding_bands("s1", "pk", 12.0, 10.0), (12.0, 10.0));
+    }
+
 }

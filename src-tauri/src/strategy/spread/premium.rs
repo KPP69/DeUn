@@ -64,8 +64,8 @@ const DRIFT_FLOOR_BPS: f64 = 6.0;
 /// - `upper_bps >= min_upper_bps` (default 4.0 bps)
 /// - `lower_bps >= min_lower_bps` (default 4.0 bps)
 /// - Auto-filled execution bands use the measured p90 `upper_bps` / `lower_bps` directly.
-pub const AUTO_MIN_UPPER_BPS: f64 = 4.0;
-pub const AUTO_MIN_LOWER_BPS: f64 = 4.0;
+pub const AUTO_MIN_UPPER_BPS: f64 = 0.0;
+pub const AUTO_MIN_LOWER_BPS: f64 = 0.0;
 
 /// Rolling 24h statistical profile for one pair (computed from recorded
 /// `premium_minutes`, cached in O(1) per minute bucket).
@@ -1242,8 +1242,18 @@ pub fn rolling_profile_with_thresholds(
             }
             let bbo_haircut = if pair_key_has_bbo_only_venue(pair_key) { SPREAD_BBO_ONLY_HAIRCUT_BPS } else { 0.0 };
             let stats = compute_pair_stats(&pts, now, fees, bbo_haircut, Some(min_upper), Some(min_lower), true);
-            let qualified = stats.upper >= min_upper
-                && stats.lower >= min_lower
+            let upper_ok = if min_upper > 0.0 {
+                stats.upper >= min_upper
+            } else {
+                stats.upper > 0.0
+            };
+            let lower_ok = if min_lower > 0.0 {
+                stats.lower >= min_lower
+            } else {
+                stats.lower > 0.0
+            };
+            let qualified = upper_ok
+                && lower_ok
                 && !stats.drifting
                 && !stats.vol_diverging;
             let prof = RollingProfile {
@@ -1845,11 +1855,13 @@ mod tests {
         assert!(prof.min_freq_per_day > 0.0);
         assert_eq!(prof.valid_minutes, 40);
 
-        // With fees=5.0: raw_upper=3.0, raw_lower=3.0 => both < 4.0 => disqualified!
-        // Bidirectional frequency is still computed for expected daily net bps ranking.
-        let prof_narrow = rolling_profile_with_thresholds(&db, pk, 24, 30, 5.0, AUTO_MIN_UPPER_BPS, AUTO_MIN_LOWER_BPS).expect("40 mins >= 30");
-        assert!(!prof_narrow.qualified);
-        assert!(prof_narrow.min_freq_per_day > 0.0);
+        // With fees=5.0: raw_upper=3.0, raw_lower=3.0 => under explicit 4.0 threshold disqualified,
+        // while under 0.0 adaptive threshold (strict > 0.0) qualifies cleanly!
+        let prof_narrow_strict = rolling_profile_with_thresholds(&db, pk, 24, 30, 5.0, 4.0, 4.0).expect("40 mins >= 30");
+        assert!(!prof_narrow_strict.qualified);
+        assert!(prof_narrow_strict.min_freq_per_day > 0.0);
+        let prof_narrow_adaptive = rolling_profile_with_thresholds(&db, pk, 24, 30, 5.0, 0.0, 0.0).expect("40 mins >= 30");
+        assert!(prof_narrow_adaptive.qualified);
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -1917,10 +1929,13 @@ mod tests {
             .unwrap();
         }
         drop(conn);
-        let prof = rolling_profile_with_thresholds(&db, pk, 24, 30, 2.0, AUTO_MIN_UPPER_BPS, AUTO_MIN_LOWER_BPS).expect("35 mins >= 30");
+        let prof = rolling_profile_with_thresholds(&db, pk, 24, 30, 2.0, 4.0, 4.0).expect("35 mins >= 30");
         assert!((prof.upper_bps - 16.0).abs() < 1e-6);
         assert!((prof.lower_bps - 2.0).abs() < 1e-6);
-        assert!(!prof.qualified, "lower band 2.0 < default min_lower 4.0 must not qualify");
+        assert!(!prof.qualified, "lower band 2.0 < explicit min_lower 4.0 must not qualify");
+        // Under 0.0 adaptive threshold (strict > 0.0), lower=2.0 > 0 qualifies; zero room does not.
+        let prof_zero = rolling_profile_with_thresholds(&db, pk, 24, 30, 4.0, 0.0, 0.0).expect("35 mins >= 30");
+        assert!(!prof_zero.qualified, "lower band 0.0 must not qualify in adaptive mode");
 
         // Custom per-strategy thresholds (min_upper=4.0, min_lower=2.0) make the same pair qualify
         // without stale cache hit, and auto-filled bands use raw p90 directly (16.0 / 2.0).

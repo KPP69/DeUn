@@ -13,7 +13,7 @@ use crate::core::book::basis_bps;
 use crate::core::util::{lock_recover, now_ms};
 use crate::execution::{self, PlaceIntent};
 use crate::strategy::funding::{
-    both_maker_expected_one_way_rates, resolve_maker_role_with_caps, DirectionChoice,
+    resolve_maker_role_with_caps, DirectionChoice,
     FundingLegInput, MakerFeeRole,
 };
 use crate::strategy::guard::{fresh_unresolved, has_inflight_order};
@@ -30,7 +30,7 @@ use crate::strategy::rotation::maker::{
     execute_two_leg_with_cancel, LegExecSpec, MakerStopReason, OrphanRollbackInfo, TwoLegExecCtx,
     TwoLegOutcome, ORPHAN_SLIPPAGE_STEPS,
 };
-use crate::strategy::rotation::params::{MakerLegMode, RotationParams};
+use crate::strategy::rotation::params::RotationParams;
 use crate::strategy::rotation::protect::{
     plan_protect_sync, ExistingProtectOrder, ProtectAction, ProtectLegInput,
     PROTECT_TRIGGER_SLIPPAGE_BPS,
@@ -100,10 +100,10 @@ pub(crate) fn maker_stop_reason_label(
     }
 }
 
-/// Exponential backoff (ms) before retrying a Maker close after `AdverseDrift` or `ToxicObi`:
+/// Exponential backoff (ms) before retrying an authoritative ADL position probe on REST failure:
 /// `3_000 -> 6_000 -> 12_000 -> 24_000 -> 30_000` (cap).
-pub(crate) fn close_maker_backoff_ms(adverse_count: u32) -> i64 {
-    let exp = adverse_count.saturating_sub(1).min(4);
+pub(crate) fn adl_probe_backoff_ms(fail_streak: u32) -> i64 {
+    let exp = fail_streak.saturating_sub(1).min(4);
     (3_000_i64.saturating_mul(1_i64 << exp)).min(30_000_i64)
 }
 
@@ -375,16 +375,21 @@ fn compute_residual_flatten_tranche(
 
 fn venue_post_only_caps(exchange_a: &str, exchange_b: &str) -> (bool, bool) {
     let a = crate::venues::by_id(exchange_a)
-        .map(|v| v.capabilities().post_only_orders)
+        .map(|v| {
+            let c = v.capabilities();
+            c.post_only_orders && c.fast_cancel
+        })
         .unwrap_or(false);
     let b = crate::venues::by_id(exchange_b)
-        .map(|v| v.capabilities().post_only_orders)
+        .map(|v| {
+            let c = v.capabilities();
+            c.post_only_orders && c.fast_cancel
+        })
         .unwrap_or(false);
     (a, b)
 }
 
 fn entry_leg_fee_rates_with_caps(
-    mode: MakerLegMode,
     fees_a: (f64, f64),
     fees_b: (f64, f64),
     caps: (bool, bool),
@@ -405,8 +410,7 @@ fn entry_leg_fee_rates_with_caps(
         taker_fee: taker_b,
         maker_fee: maker_b,
     };
-    match resolve_maker_role_with_caps(mode.into(), &leg_a, &leg_b, caps.0, caps.1) {
-        MakerFeeRole::None => (taker_a, taker_b),
+    match resolve_maker_role_with_caps(MakerFeeRole::AutoLowFee, &leg_a, &leg_b, caps.0, caps.1) {
         MakerFeeRole::LegA => (
             crate::strategy::funding::blended_maker_fee(maker_a, taker_a),
             taker_b,
@@ -415,15 +419,13 @@ fn entry_leg_fee_rates_with_caps(
             taker_a,
             crate::strategy::funding::blended_maker_fee(maker_b, taker_b),
         ),
-        MakerFeeRole::BothMaker | MakerFeeRole::AutoLowFee => {
-            both_maker_expected_one_way_rates(&leg_a, &leg_b)
-        }
+        MakerFeeRole::None | MakerFeeRole::AutoLowFee => (taker_a, taker_b),
     }
 }
 
 #[cfg(test)]
-fn entry_leg_fee_rates(mode: MakerLegMode, fees_a: (f64, f64), fees_b: (f64, f64)) -> (f64, f64) {
-    entry_leg_fee_rates_with_caps(mode, fees_a, fees_b, (true, true))
+fn entry_leg_fee_rates(fees_a: (f64, f64), fees_b: (f64, f64)) -> (f64, f64) {
+    entry_leg_fee_rates_with_caps(fees_a, fees_b, (true, true))
 }
 
 /// Compute per-leg notional, round-trip (entry + taker exit) fee, and realized uPnL
@@ -440,7 +442,6 @@ struct ReconcileFillTrancheInput {
     px_b: f64,
     upnl_a: f64,
     upnl_b: f64,
-    mode: MakerLegMode,
     fees_a: (f64, f64),
     fees_b: (f64, f64),
     caps: (bool, bool),
@@ -514,7 +515,6 @@ fn compute_reconcile_fill_tranche(input: &ReconcileFillTrancheInput) -> (f64, f6
         px_b,
         upnl_a,
         upnl_b,
-        mode,
         fees_a,
         fees_b,
         caps,
@@ -528,7 +528,7 @@ fn compute_reconcile_fill_tranche(input: &ReconcileFillTrancheInput) -> (f64, f6
         pos_or_zero(px_b),
     );
     let notional = (0.5 * (fa * pa + fb * pb)).max(0.0);
-    let (entry_fee_a, entry_fee_b) = entry_leg_fee_rates_with_caps(mode, fees_a, fees_b, caps);
+    let (entry_fee_a, entry_fee_b) = entry_leg_fee_rates_with_caps(fees_a, fees_b, caps);
     let fee_a = fa * pa * (fin_or_zero(entry_fee_a) + fin_or_zero(fees_a.0));
     let fee_b = fb * pb * (fin_or_zero(entry_fee_b) + fin_or_zero(fees_b.0));
     let share = |f: f64, pre: f64| {
@@ -570,7 +570,7 @@ async fn complete_rotation_close(
     let cached_pnl = resolve_cached_close_pnl(cached, fallback_cached_pnl);
     let caps = venue_post_only_caps(&inst.leg_a.exchange_id, &inst.leg_b.exchange_id);
     let fallback_fee_bps =
-        fallback_round_trip_fee_bps_with_caps(params.maker_leg_mode, fees_a, fees_b, caps);
+        fallback_round_trip_fee_bps_with_caps(fees_a, fees_b, caps);
     let (final_notional, final_fee, final_upnl) =
         compute_flat_close_totals(state, cached_pnl, mark_px, fallback_fee_bps);
     let funding_notional = if !has_closed_tranches(state) {
@@ -664,7 +664,7 @@ async fn finalize_rotation_cycle_accounting(
     }
     clear_active_symbol_and_invalidate(deps, &inst.id);
     let plan = ctx.prev_direction.map(|d| d.label_cn()).unwrap_or("-");
-    finalize_and_record_rotation_close(
+    let outcome = finalize_and_record_rotation_close(
         &deps.db,
         &deps.exec.bus,
         inst,
@@ -682,6 +682,9 @@ async fn finalize_rotation_cycle_accounting(
             close_source: CloseSource::Auto,
         },
     );
+    if outcome.unreconciled {
+        state.unreconciled_pnl = true;
+    }
 }
 
 fn any_leg_in_grace(deps: &RunnerDeps, inst: &StrategyInstance) -> bool {
@@ -745,6 +748,7 @@ async fn fetch_authoritative_observed_legs_detailed(
             close_pnl_source: base.close_pnl_source,
             executable_close_pnl_usd: base.executable_close_pnl_usd,
             executable_close_gross_pnl_usd: base.executable_close_gross_pnl_usd,
+            adverse_basis_pct: None,
         },
         upnl_a,
         upnl_b,
@@ -892,8 +896,16 @@ pub async fn tick_rotation_strategy(
     let ts = now_ms();
     let fees_a = account_fees_fraction(&deps.db, &inst.leg_a.account_id);
     let fees_b = account_fees_fraction(&deps.db, &inst.leg_b.account_id);
-    let (taker_a, maker_a) = fees_a.unwrap_or((0.0, 0.0));
-    let (taker_b, maker_b) = fees_b.unwrap_or((0.0, 0.0));
+    let (taker_a, maker_a) = fees_a.unwrap_or_else(|| {
+        crate::venues::by_id(&inst.leg_a.exchange_id)
+            .map(|v| v.default_fees())
+            .unwrap_or((0.00050, 0.00020))
+    });
+    let (taker_b, maker_b) = fees_b.unwrap_or_else(|| {
+        crate::venues::by_id(&inst.leg_b.exchange_id)
+            .map(|v| v.default_fees())
+            .unwrap_or((0.00050, 0.00020))
+    });
 
     // Load cached or SQLite-persisted state (offloaded to blocking pool on cold start).
     let cached = cache.get_state(&inst.id);
@@ -1316,14 +1328,14 @@ pub async fn tick_rotation_strategy(
                     && best.diffusion_horizon_hours > 0.0
                 {
                     best.diffusion_horizon_hours
-                        .min(crate::strategy::funding::ROTATION_EVAL_HORIZON_CAP_HOURS)
+                        .min(crate::strategy::funding::ROTATION_H_REF_HOURS)
                 } else {
                     best.optimal_hold_hours
                 };
                 let h_eval = if h_eval_raw.is_finite() && h_eval_raw > 0.0 {
                     h_eval_raw.clamp(
                         crate::strategy::funding::MIN_SURVIVAL_HOLD_HOURS,
-                        crate::strategy::funding::ROTATION_EVAL_HORIZON_CAP_HOURS,
+                        crate::strategy::funding::ROTATION_H_REF_HOURS,
                     )
                 } else {
                     4.0
@@ -1333,6 +1345,14 @@ pub async fn tick_rotation_strategy(
                 } else {
                     0.0
                 };
+                let rot_margin_per_leg = params.margin_per_leg_usd.max(1.0);
+                let rot_notional_per_leg = if best.safe_leverage.is_finite() && best.safe_leverage > 0.0 {
+                    rot_margin_per_leg * best.safe_leverage
+                } else {
+                    rot_margin_per_leg
+                };
+                let vol_usd_per_h = (4.0 * rot_notional_per_leg) / h_eval;
+                let pair_margin_usd = 2.0 * rot_margin_per_leg;
                 deps.pair_leases.update_top_bid_at(
                     &inst.leg_a.account_id,
                     &inst.leg_b.account_id,
@@ -1341,6 +1361,8 @@ pub async fn tick_rotation_strategy(
                         kind: &inst.kind,
                         symbol: &best.symbol,
                         score: rot_usd_per_h,
+                        vol_usd_per_h,
+                        pair_margin_usd,
                         actionable_now: master_on && !inst.record_only && !sibling_blocked,
                     },
                     ts,
@@ -1499,7 +1521,6 @@ pub async fn tick_rotation_strategy(
                             leg_a: &leg_a,
                             leg_b: &leg_b,
                             quantity: target_qty,
-                            maker_mode: params.maker_leg_mode,
                             maker_timeout_sec: open_maker_timeout_sec,
                             order_slippage_bps: params.order_slippage_bps,
                             origin: &origin,
@@ -1690,7 +1711,6 @@ pub async fn tick_rotation_strategy(
             let caps = venue_post_only_caps(&inst.leg_a.exchange_id, &inst.leg_b.exchange_id);
             let rt_fee_bps = cur_row.map(|r| r.round_trip_fee_bps).unwrap_or_else(|| {
                 fallback_round_trip_fee_bps_with_caps(
-                    params.maker_leg_mode,
                     (taker_a, maker_a),
                     (taker_b, maker_b),
                     caps,
@@ -1855,7 +1875,7 @@ pub async fn tick_rotation_strategy(
                     if adl_suspected {
                         cache.with_slot_mut(&inst.id, |sl| {
                             sl.adl_probe_fail_streak = sl.adl_probe_fail_streak.saturating_add(1);
-                            let backoff_ms = close_maker_backoff_ms(sl.adl_probe_fail_streak);
+                            let backoff_ms = adl_probe_backoff_ms(sl.adl_probe_fail_streak);
                             sl.adl_probe_backoff_until_ms = Some(ts.saturating_add(backoff_ms));
                         });
                     }
@@ -1971,6 +1991,28 @@ pub async fn tick_rotation_strategy(
                 });
                 legs.auto_hold_min = cur_row.map(|r| r.auto_hold_min);
                 legs.auto_hold_max = cur_row.map(|r| r.auto_hold_max);
+                // Compute cross-leg adverse basis divergence (%) relative to entry prices.
+                legs.adverse_basis_pct = {
+                    let (ea, eb) = observe_leg_entry_prices(deps, inst, &sym_a, &sym_b);
+                    let (ma, mb) = resolve_leg_mark_prices(deps, inst, &sym_a, &sym_b, legs.mark_px);
+                    match (ea, eb, state.direction) {
+                        (Some(ea), Some(eb), Some(dir))
+                            if ea.is_finite() && eb.is_finite() && ea > 0.0 && eb > 0.0
+                                && ma.is_finite() && mb.is_finite() && ma > 0.0 && mb > 0.0 =>
+                        {
+                            let mid_e = 0.5 * (ea + eb);
+                            let mid_m = 0.5 * (ma + mb);
+                            let entry_b = (eb - ea) / mid_e;
+                            let now_b = (mb - ma) / mid_m;
+                            let adv = match dir {
+                                DirectionChoice::LongAShortB => (now_b - entry_b) * 100.0,
+                                DirectionChoice::ShortALongB => (entry_b - now_b) * 100.0,
+                            };
+                            (adv.is_finite() && adv > 0.0).then_some(adv)
+                        }
+                        _ => None,
+                    }
+                };
                 legs.pay_next_funding_ms = cur_row.and_then(|r| r.pay_next_funding_ms);
                 legs.next_settlement_carry_bps = cur_row.and_then(|r| {
                     compute_next_settlement_carry_bps(
@@ -2432,13 +2474,7 @@ pub async fn tick_rotation_strategy(
                         });
                     }
                     let wait_started = ensure_closing_wait_started(&mut state, ts);
-                    let eff_timing_timeout_min = if reason == "max_hold" {
-                        params.timing_timeout_min.min(5.0)
-                    } else if reason == "omega_elastic_tp" && !urgent {
-                        params.timing_timeout_min.min(1.0)
-                    } else {
-                        params.timing_timeout_min
-                    };
+                    let eff_timing_timeout_min = params.timing_timeout_min;
                     let exit_dec = cache.with_slot(&inst.id, |slot| {
                         slot.and_then(|s| s.rings.get(&ring_key)).map(|ring| {
                             ring.evaluate_exit(
@@ -2472,7 +2508,7 @@ pub async fn tick_rotation_strategy(
                     // re-evaluate live executable L2 close PnL; revert to Holding if criteria no longer hold.
                     let is_voluntary_close = matches!(
                         reason.as_str(),
-                        "take_profit" | "omega_elastic_tp" | "breakeven_decay" | "migration_switch"
+                        "take_profit" | "migration_switch"
                     );
                     if is_voluntary_close {
                         let mut recheck_legs = observe_legs(
@@ -2495,7 +2531,6 @@ pub async fn tick_rotation_strategy(
                         let cur_row: Option<&super::signal::RotationSignalRow> = cached_row.as_ref();
                         let rt_fee_bps = cur_row.map(|r| r.round_trip_fee_bps).unwrap_or_else(|| {
                             fallback_round_trip_fee_bps_with_caps(
-                                params.maker_leg_mode,
                                 (taker_a, maker_a),
                                 (taker_b, maker_b),
                                 caps,
@@ -2752,12 +2787,11 @@ fn position_notional_usd(qty_a: f64, qty_b: f64, mark_px: f64) -> f64 {
 }
 
 fn fallback_round_trip_fee_bps_with_caps(
-    mode: MakerLegMode,
     fees_a: (f64, f64),
     fees_b: (f64, f64),
     caps: (bool, bool),
 ) -> f64 {
-    let (one_a, one_b) = entry_leg_fee_rates_with_caps(mode, fees_a, fees_b, caps);
+    let (one_a, one_b) = entry_leg_fee_rates_with_caps(fees_a, fees_b, caps);
     2.0 * (one_a + one_b) * 10_000.0
 }
 
@@ -3296,6 +3330,7 @@ fn observe_legs_with_health(
             close_pnl_source: ClosePnlSource::MarkPriceFallback,
             executable_close_pnl_usd: None,
             executable_close_gross_pnl_usd: None,
+            adverse_basis_pct: None,
         },
         both_healthy,
     )
@@ -3591,10 +3626,18 @@ fn build_corridor_for_holding(
         maintenance_margin_fraction: inst_b.maintenance_margin_fraction,
         is_long: !long_a,
     };
-    let fee_a = account_fees_fraction(&deps.db, &inst.leg_a.account_id).unwrap_or((0.0, 0.0));
-    let fee_b = account_fees_fraction(&deps.db, &inst.leg_b.account_id).unwrap_or((0.0, 0.0));
+    let fee_a = account_fees_fraction(&deps.db, &inst.leg_a.account_id).unwrap_or_else(|| {
+        crate::venues::by_id(&inst.leg_a.exchange_id)
+            .map(|v| v.default_fees())
+            .unwrap_or((0.00050, 0.00020))
+    });
+    let fee_b = account_fees_fraction(&deps.db, &inst.leg_b.account_id).unwrap_or_else(|| {
+        crate::venues::by_id(&inst.leg_b.exchange_id)
+            .map(|v| v.default_fees())
+            .unwrap_or((0.00050, 0.00020))
+    });
     let caps = venue_post_only_caps(&inst.leg_a.exchange_id, &inst.leg_b.exchange_id);
-    let rt_fee_bps = fallback_round_trip_fee_bps_with_caps(params.maker_leg_mode, fee_a, fee_b, caps);
+    let rt_fee_bps = fallback_round_trip_fee_bps_with_caps(fee_a, fee_b, caps);
     let plan = build_corridor_with_locked_leverage_and_buffer(
         anchor,
         state.safe_leverage,
@@ -3799,37 +3842,35 @@ async fn run_close(
             maker_fee: fees_b.1,
         };
         let resolved_role = resolve_maker_role_with_caps(
-            params.maker_leg_mode.into(),
+            MakerFeeRole::AutoLowFee,
             &leg_a_in,
             &leg_b_in,
             close_caps.0,
             close_caps.1,
         );
-        crate::strategy::funding::compute_maker_timeout_sec(resolved_role, fees_a, fees_b)
+        let raw_timeout =
+            crate::strategy::funding::compute_maker_timeout_sec(resolved_role, fees_a, fees_b);
+        if reason == "migration_switch" {
+            raw_timeout.min(15.0)
+        } else {
+            raw_timeout
+        }
     };
     let now_close = now_ms();
-    let (escalate_ioc, backoff_until_ms) = if urgent {
-        (true, None)
+    let escalate_ioc = if urgent {
+        true
     } else {
         cache.with_slot_mut(&inst.id, |slot| {
             let started = *slot.close_maker_started_ms.get_or_insert(now_close);
-            let escalate = should_escalate_close_to_ioc(
+            should_escalate_close_to_ioc(
                 started,
                 now_close,
                 close_maker_timeout_sec,
                 slot.close_maker_adverse_count,
-            );
-            (escalate, slot.close_maker_backoff_until_ms)
+            )
         })
     };
     let urgent = urgent || escalate_ioc;
-    if !urgent {
-        if let Some(until) = backoff_until_ms {
-            if now_close < until {
-                return;
-            }
-        }
-    }
 
     let origin = format!("strategy:{}:close", inst.id);
 
@@ -3861,23 +3902,16 @@ async fn run_close(
     let is_emergency_risk_close = urgent
         && matches!(
             reason,
-            "corridor_breach" | "negative_funding" | "protect_failed" | "orphan_flatten"
+            "corridor_breach"
+                | "adverse_basis_stop"
+                | "negative_funding"
+                | "protect_failed"
+                | "orphan_flatten"
         );
     let slip = if is_emergency_risk_close {
         params.order_slippage_bps.max(25.0)
-    } else if reason == "omega_elastic_tp" {
-        if let Some(cap) = state.close_slippage_cap_bps.filter(|v| v.is_finite() && *v > 0.0) {
-            params.order_slippage_bps.min(cap).max(1.0)
-        } else {
-            params.order_slippage_bps
-        }
     } else {
         params.order_slippage_bps
-    };
-    let mode = if urgent {
-        crate::strategy::rotation::params::MakerLegMode::None
-    } else {
-        params.maker_leg_mode
     };
     let (entry_px_a, entry_px_b) = observe_leg_entry_prices(deps, inst, sym_a, sym_b);
     let cancel_flag = deps.get_or_create_cancel_flag(&inst.id);
@@ -3888,7 +3922,6 @@ async fn run_close(
             leg_a: &leg_a,
             leg_b: &leg_b,
             quantity: close_qty,
-            maker_mode: mode,
             maker_timeout_sec: if urgent {
                 0.0
             } else {
@@ -3952,7 +3985,6 @@ async fn run_close(
                         legs.qty_b,
                         legs.mark_px,
                         fallback_round_trip_fee_bps_with_caps(
-                            mode,
                             fees_a,
                             fees_b,
                             venue_post_only_caps(&inst.leg_a.exchange_id, &inst.leg_b.exchange_id),
@@ -4056,7 +4088,6 @@ async fn run_close(
                             filled_qty,
                             legs.mark_px,
                             fallback_round_trip_fee_bps_with_caps(
-                                mode,
                                 fees_a,
                                 fees_b,
                                 venue_post_only_caps(
@@ -4148,32 +4179,28 @@ async fn run_close(
             *state = s_next;
         }
         TwoLegOutcome::NoFill { stop_reason, .. } => {
-            if matches!(
+            if reason == "migration_switch" {
+                cache.with_slot_mut(&inst.id, reset_close_maker_state);
+                let (s_next, _) = step(
+                    state,
+                    RotationEvent::RevertClosingToHolding {
+                        now_ms: now_ms(),
+                        reason: format!(
+                            "迁移轮换单次挂单未成交 ({})，恢复持仓监控",
+                            maker_stop_reason_label(stop_reason)
+                        ),
+                    },
+                    params,
+                );
+                *state = s_next;
+            } else if matches!(
                 stop_reason,
                 Some(MakerStopReason::AdverseDrift | MakerStopReason::ToxicObi)
             ) {
-                let now_b = now_ms();
-                let mut adverse_count = 0u32;
-                let mut delay_ms = 0i64;
                 cache.with_slot_mut(&inst.id, |slot| {
                     slot.close_maker_adverse_count =
                         slot.close_maker_adverse_count.saturating_add(1);
-                    adverse_count = slot.close_maker_adverse_count;
-                    delay_ms = close_maker_backoff_ms(adverse_count);
-                    slot.close_maker_backoff_until_ms = Some(now_b + delay_ms);
                 });
-                deps.exec.bus.log(
-                    "warn",
-                    "策略",
-                    format!(
-                        "[轮换平仓退避] {} {} 触发{}，第 {} 次退避 {:.1}s",
-                        inst.display_tag(),
-                        base_sym,
-                        maker_stop_reason_label(stop_reason),
-                        adverse_count,
-                        (delay_ms as f64) / 1000.0
-                    ),
-                );
             }
             sync_protect_orders(deps, cache, inst, state, params).await;
         }
@@ -4403,7 +4430,6 @@ async fn run_reconcile(
                 px_b,
                 upnl_a,
                 upnl_b,
-                mode: params.maker_leg_mode,
                 fees_a,
                 fees_b,
                 caps: venue_post_only_caps(&inst.leg_a.exchange_id, &inst.leg_b.exchange_id),
@@ -6347,6 +6373,8 @@ mod tests {
             close_slippage_cap_bps: None,
             last_close_loss_exit: false,
             symbol_cooldowns: std::collections::HashMap::new(),
+            unreconciled_pnl: false,
+            fee_drift_warning: None,
         }
     }
 
@@ -7552,6 +7580,7 @@ mod tests {
             close_pnl_source: ClosePnlSource::MarkPriceFallback,
             executable_close_pnl_usd: None,
             executable_close_gross_pnl_usd: None,
+            adverse_basis_pct: None,
         };
         promote_reconciled_to_holding(&mut st, &legs, 5_000);
         assert_eq!(st.phase, RotationPhase::Holding);
@@ -7586,6 +7615,7 @@ mod tests {
             close_pnl_source: ClosePnlSource::MarkPriceFallback,
             executable_close_pnl_usd: None,
             executable_close_gross_pnl_usd: None,
+            adverse_basis_pct: None,
         };
 
         // 1. Some(0.0) anchor_px/target_qty and stale flipped direction must be overwritten.
@@ -7809,6 +7839,7 @@ mod tests {
             close_pnl_source: ClosePnlSource::MarkPriceFallback,
             executable_close_pnl_usd: None,
             executable_close_gross_pnl_usd: None,
+            adverse_basis_pct: None,
         };
         assert!(flat_legs.both_flat(0.001, 0.001) && st.opened_at_ms.is_none());
 
@@ -8288,6 +8319,7 @@ mod tests {
                     close_pnl_source: ClosePnlSource::MarkPriceFallback,
                     executable_close_pnl_usd: None,
                     executable_close_gross_pnl_usd: None,
+            adverse_basis_pct: None,
                 },
                 step_a: 0.001,
                 step_b: 0.001,
@@ -8339,7 +8371,6 @@ mod tests {
             px_b: 100.0,
             upnl_a: 100.0,
             upnl_b: -90.0,
-            mode: MakerLegMode::LegA,
             fees_a,
             fees_b,
             caps: (true, true),
@@ -8354,7 +8385,6 @@ mod tests {
             px_b: 100.0,
             upnl_a: 60.0,
             upnl_b: -90.0,
-            mode: MakerLegMode::LegA,
             fees_a,
             fees_b,
             caps: (true, true),
@@ -8376,7 +8406,6 @@ mod tests {
             px_b: 100.0,
             upnl_a: 100.0,
             upnl_b: -90.0,
-            mode: MakerLegMode::LegA,
             fees_a,
             fees_b,
             caps: (true, true),
@@ -8385,18 +8414,18 @@ mod tests {
     }
 
     #[test]
-    fn negative_maker_rebates_and_both_maker_cap_fallback_conserve_fees() {
-        let fees_a = (0.0003, -0.0005); // 3 bps taker, -5 bps maker rebate
-        let fees_b = (0.0002, -0.0004); // 2 bps taker, -4 bps maker rebate
+    fn negative_maker_rebates_and_auto_low_fee_cap_fallback_conserve_fees() {
+        let fees_a = (0.0003, -0.0005); // 3 bps taker, -5 bps maker rebate (save 8 bps)
+        let fees_b = (0.0002, -0.0004); // 2 bps taker, -4 bps maker rebate (save 6 bps)
 
-        // Wave C: BothMaker blends 25% taker fallback into maker legs and uses 0.7*worst + 0.3*best.
-        let (ra, rb) = entry_leg_fee_rates_with_caps(MakerLegMode::BothMaker, fees_a, fees_b, (true, true));
-        assert!((ra - 0.00012).abs() < 1e-12 && (rb - (-0.000115)).abs() < 1e-12);
-        // BothMaker when Leg A lacks post-only falls back to Leg B blended maker -> (taker_a, 0.75*maker_b + 0.25*taker_b).
-        let (fa, fb) = entry_leg_fee_rates_with_caps(MakerLegMode::BothMaker, fees_a, fees_b, (false, true));
+        // Deterministic AutoLowFee selects Leg A (8 bps > 6 bps saving): (0.75*(-0.0005)+0.25*0.0003, 0.0002)
+        let (ra, rb) = entry_leg_fee_rates_with_caps(fees_a, fees_b, (true, true));
+        assert!((ra - (-0.0003)).abs() < 1e-12 && (rb - 0.0002).abs() < 1e-12);
+        // When Leg A lacks post-only/fast-cancel, falls back to Leg B blended maker -> (0.0003, -0.00025).
+        let (fa, fb) = entry_leg_fee_rates_with_caps(fees_a, fees_b, (false, true));
         assert!((fa - 0.0003).abs() < 1e-12 && (fb - (-0.00025)).abs() < 1e-12);
-        let (ra2, rb2) = entry_leg_fee_rates(MakerLegMode::BothMaker, fees_a, fees_b);
-        assert!((ra2 - 0.00012).abs() < 1e-12 && (rb2 - (-0.000115)).abs() < 1e-12);
+        let (ra2, rb2) = entry_leg_fee_rates(fees_a, fees_b);
+        assert!((ra2 - (-0.0003)).abs() < 1e-12 && (rb2 - 0.0002).abs() < 1e-12);
 
         // Compute reconcile fill tranche fee using realistic 1-maker + 1-taker entry rates
         // and verify net negative fee (rebate exceeding taker fee) is preserved without clamping.
@@ -8411,16 +8440,15 @@ mod tests {
             px_b: 100.0,
             upnl_a: 0.0,
             upnl_b: 0.0,
-            mode: MakerLegMode::BothMaker,
             fees_a: fees_reb_a,
             fees_b: fees_reb_b,
             caps: (true, true),
         });
-        // Blended 25% fallback + 0.7*worst + 0.3*best entry is (-0.0000575, -0.0001625);
-        // plus exit taker (0.0001, 0.0001) => net rate -0.00002 * 100 = -0.002 (rebate preserved).
+        // Leg A blended entry = 0.75*(-0.0006) + 0.25*0.0001 = -0.000425; exit taker = 0.0001 => -0.000325
+        // Leg B entry+exit taker = 0.0002 => net rate -0.000125 * 100 = -0.0125 (rebate preserved).
         assert!(
-            (fee - (-0.002)).abs() < 1e-12,
-            "expected -0.002 net rebate, got {fee}"
+            (fee - (-0.0125)).abs() < 1e-12,
+            "expected -0.0125 net rebate, got {fee}"
         );
 
         // Flat close totals preserve negative cached rebate and negative fallback_fee_bps.
@@ -9251,6 +9279,7 @@ mod tests {
             close_pnl_source: ClosePnlSource::MarkPriceFallback,
             executable_close_pnl_usd: None,
             executable_close_gross_pnl_usd: None,
+            adverse_basis_pct: None,
         };
         // Unconfirmed flat -> ContinueClosing (never prematurely complete close).
         assert!(matches!(
@@ -9455,14 +9484,14 @@ mod tests {
     }
 
     #[test]
-    fn close_maker_backoff_progresses_exponentially_and_caps_at_30s() {
-        assert_eq!(close_maker_backoff_ms(0), 3_000);
-        assert_eq!(close_maker_backoff_ms(1), 3_000);
-        assert_eq!(close_maker_backoff_ms(2), 6_000);
-        assert_eq!(close_maker_backoff_ms(3), 12_000);
-        assert_eq!(close_maker_backoff_ms(4), 24_000);
-        assert_eq!(close_maker_backoff_ms(5), 30_000);
-        assert_eq!(close_maker_backoff_ms(100), 30_000);
+    fn adl_probe_backoff_progresses_exponentially_and_caps_at_30s() {
+        assert_eq!(adl_probe_backoff_ms(0), 3_000);
+        assert_eq!(adl_probe_backoff_ms(1), 3_000);
+        assert_eq!(adl_probe_backoff_ms(2), 6_000);
+        assert_eq!(adl_probe_backoff_ms(3), 12_000);
+        assert_eq!(adl_probe_backoff_ms(4), 24_000);
+        assert_eq!(adl_probe_backoff_ms(5), 30_000);
+        assert_eq!(adl_probe_backoff_ms(100), 30_000);
     }
 
     #[test]

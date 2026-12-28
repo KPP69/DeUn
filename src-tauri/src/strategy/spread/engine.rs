@@ -526,6 +526,10 @@ pub(crate) async fn execute(
         entry.last_eval_ms = Some(now);
     }
     let Some(intents) = intents else {
+        if inst.mode != "auto" && signal::is_flat_pos(net, spec_a.step_size) {
+            deps.pair_leases
+                .clear_bid(&inst.leg_a.account_id, &inst.leg_b.account_id, &inst.id);
+        }
         let mut stats = deps.stats.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(entry) = stats.get_mut(&inst.id) {
             entry.last_error = None;
@@ -552,18 +556,74 @@ pub(crate) async fn execute(
             .to_f64()
             .unwrap_or(0.0);
         if adj_a > 0.0 && adj_b > 0.0 {
-            let prot = inst.params.effective_leg_slippage_bps() / 10_000.0;
+            let (slip_a_bps, slip_b_bps) = signal::resolved_leg_slippage_bps(
+                inst.params.effective_leg_slippage_bps(),
+                0.0,
+                (
+                    signal::is_fast_cancel_venue(&inst.leg_a.exchange_id),
+                    signal::is_fast_cancel_venue(&inst.leg_b.exchange_id),
+                ),
+            );
             let (levels_a, levels_b) = if ia.side == "sell" {
                 (&snap_a.bids, &snap_b.asks)
             } else {
                 (&snap_a.asks, &snap_b.bids)
             };
-            apply_marginal_limit_px(&mut ia, levels_a, adj_a, prot);
-            apply_marginal_limit_px(&mut ib, levels_b, adj_b, prot);
+            apply_marginal_limit_px(&mut ia, levels_a, adj_a, slip_a_bps / 10_000.0);
+            apply_marginal_limit_px(&mut ib, levels_b, adj_b, slip_b_bps / 10_000.0);
         }
     }
     let (ia, ib) = (&ia, &ib);
     if !is_closing {
+        if !guard::book_is_fresh_for_entry(&deps.exec, &inst.leg_a, &book_a, now)
+            || !guard::book_is_fresh_for_entry(&deps.exec, &inst.leg_b, &book_b, now)
+        {
+            return skip(deps, inst, "盘口超过 10s 未更新，暂不开新仓");
+        }
+        if inst.mode != "auto" {
+            let eff_lev = if inst.params.leverage_a >= 1.0 && inst.params.leverage_b >= 1.0 {
+                inst.params.leverage_a.min(inst.params.leverage_b)
+            } else {
+                inst.params.leverage_a.max(1.0)
+            };
+            let margin_per_leg = inst.params.margin_per_leg_usd.max(1.0);
+            let notional_per_leg = (margin_per_leg * eff_lev).max(0.0);
+            let pk = super::premium::pair_key(&inst.leg_a, &inst.leg_b);
+            let fees_bps = inst.params.effective_fee_a() + inst.params.effective_fee_b();
+            let prof_opt = super::premium::rolling_profile_with_thresholds(
+                &deps.db,
+                &pk,
+                24,
+                30,
+                fees_bps,
+                inst.params.effective_auto_min_upper_bps(),
+                inst.params.effective_auto_min_lower_bps(),
+            );
+            let exp_bps_day = prof_opt
+                .as_ref()
+                .map(|p| p.expected_bps_per_day.max(0.0))
+                .unwrap_or_else(|| (inst.params.upper_bps + inst.params.lower_bps).max(0.0));
+            let rt_per_day = prof_opt
+                .as_ref()
+                .map(|p| if p.min_freq_per_day.is_finite() { p.min_freq_per_day.max(0.0) } else { 0.0 })
+                .unwrap_or(1.0);
+            let spr_usd_per_h = (exp_bps_day / 10_000.0) * notional_per_leg / 24.0;
+            let vol_usd_per_h = (rt_per_day * 4.0 * notional_per_leg) / 24.0;
+            deps.pair_leases.update_top_bid_at(
+                &inst.leg_a.account_id,
+                &inst.leg_b.account_id,
+                crate::strategy::arbiter::LeaseBidInput {
+                    strategy_id: &inst.id,
+                    kind: &inst.kind,
+                    symbol: &symbol_key,
+                    score: spr_usd_per_h,
+                    vol_usd_per_h,
+                    pair_margin_usd: 2.0 * margin_per_leg,
+                    actionable_now: master_on && !inst.record_only,
+                },
+                now,
+            );
+        }
         if live_a.degraded {
             return skip(deps, inst, "A 腿账户数据降级，不开新仓");
         }
