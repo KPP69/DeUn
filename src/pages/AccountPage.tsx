@@ -285,7 +285,7 @@ const AccountRow = memo(function AccountRow({
         <div className="flex items-center justify-start gap-1">
           {connecting ? (
             <Button variant="secondary" size="sm" loading disabled>连接中</Button>
-          ) : lv && (lv.status === "connected" || lv.status === "error" || lv.status === "connecting") ? (
+          ) : lv && (lv.status === "connected" || lv.status === "error") ? (
             <Button variant="secondary" size="sm" loading={rowBusy === "disconnect"} disabled={Boolean(rowBusy)} onClick={() => onDisconnect(a)}>断开</Button>
           ) : isSyncable && a.credentialConfigured ? (
             <Button variant="secondary" size="sm" disabled={Boolean(rowBusy)} onClick={() => onConnect(a)}>连接</Button>

@@ -14,9 +14,13 @@ use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{sync_channel, SyncSender};
+use std::time::{Duration, Instant};
 
 /// One log file holds at most this many bytes before rotation.
 const MAX_BYTES: u64 = 5 * 1024 * 1024;
+/// Backoff interval after a failed log rename (e.g. Windows sharing violation)
+/// so the logger thread does not enter a tight retry storm on every log line.
+const ROTATE_RETRY_COOLDOWN: Duration = Duration::from_secs(30);
 /// Bounded queue depth for async log writes; excess lines are dropped on
 /// `TrySendError::Full` so Tokio workers never stall on disk I/O or rotation.
 const LOG_CHANNEL_CAPACITY: usize = 4096;
@@ -27,6 +31,7 @@ struct RollingWriter {
     dir: PathBuf,
     file: Option<File>,
     written: u64,
+    next_rotate_after: Option<Instant>,
 }
 
 impl RollingWriter {
@@ -45,6 +50,7 @@ impl RollingWriter {
             dir: dir.to_path_buf(),
             file,
             written,
+            next_rotate_after: None,
         }
     }
 
@@ -63,11 +69,13 @@ impl RollingWriter {
             }
         };
         self.file = OpenOptions::new().create(true).append(true).open(&cur).ok();
-        self.written = if rotated {
-            0
+        if rotated {
+            self.written = 0;
+            self.next_rotate_after = None;
         } else {
-            std::fs::metadata(&cur).map(|m| m.len()).unwrap_or(0)
-        };
+            self.written = std::fs::metadata(&cur).map(|m| m.len()).unwrap_or(0);
+            self.next_rotate_after = Some(Instant::now() + ROTATE_RETRY_COOLDOWN);
+        }
     }
 }
 
@@ -76,7 +84,10 @@ impl Write for RollingWriter {
         let Some(f) = self.file.as_mut() else {
             return Ok(buf.len());
         };
-        if self.written + buf.len() as u64 > MAX_BYTES {
+        let can_rotate = self
+            .next_rotate_after
+            .is_none_or(|deadline| Instant::now() >= deadline);
+        if can_rotate && self.written + buf.len() as u64 > MAX_BYTES {
             self.rotate();
             let Some(f) = self.file.as_mut() else {
                 return Ok(buf.len());
@@ -202,5 +213,35 @@ mod tests {
         assert_eq!(dropped.load(Ordering::Relaxed), 0);
         let recovered = String::from_utf8(rx.recv().unwrap()).unwrap();
         assert_eq!(recovered, "[logger] dropped 2 log chunks\nfourth\n");
+    }
+
+    #[test]
+    fn rolling_writer_sets_cooldown_when_rotate_rename_fails() {
+        let dir = std::env::temp_dir().join(format!(
+            "deun-log-rot-fail-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        // Create a non-empty directory at `app.log.1` so `rename(app.log, app.log.1)` fails.
+        let blocker = dir.join("app.log.1");
+        std::fs::create_dir_all(&blocker).unwrap();
+        std::fs::write(blocker.join("keep"), b"x").unwrap();
+
+        let mut w = RollingWriter::new(&dir);
+        w.written = MAX_BYTES;
+        w.write_all(b"trigger-rotate\n").unwrap();
+        assert!(
+            w.next_rotate_after.is_some(),
+            "failed rotation must arm a retry cooldown to prevent a retry storm"
+        );
+        let first_deadline = w.next_rotate_after.unwrap();
+        // Subsequent write during cooldown must NOT re-invoke rotate().
+        w.write_all(b"during-cooldown\n").unwrap();
+        assert_eq!(w.next_rotate_after, Some(first_deadline));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

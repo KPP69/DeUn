@@ -48,6 +48,7 @@ export function matchGlobalShortcut(
 }
 
 const HOLDING_PHASES = new Set(["holding", "trading", "rescuing", "reconciling", "paused"]);
+const EMPTY_PAIRS: readonly never[] = [];
 
 function ExitConfirmDialogBody({
   onCancel,
@@ -56,7 +57,8 @@ function ExitConfirmDialogBody({
   onCancel: () => void;
   onConfirm: () => Promise<void>;
 }) {
-  const pairs = useStrategyStore((s) => s.pairs ?? []);
+  const rawPairs = useStrategyStore((s) => s.pairs);
+  const pairs = rawPairs ?? EMPTY_PAIRS;
   const live = useLiveStore((s) => s.live);
 
   let runningCount = 0;
@@ -147,7 +149,9 @@ export default function App() {
   useEffect(() => {
     const initHash = window.location.hash.replace(/^#\/?/, "");
     if ((PAGE_KEYS as string[]).includes(initHash)) {
-      setPage(initHash as PageKey);
+      if (useAppStore.getState().page !== initHash) {
+        setPage(initHash as PageKey);
+      }
     } else {
       window.history.replaceState(null, "", `#/${useAppStore.getState().page}`);
     }

@@ -620,7 +620,8 @@ async fn complete_rotation_close(
         },
     )
     .await;
-    state.last_close_loss_exit = (final_upnl + state.accrued_funding_usd - final_fee) < 0.0;
+    let net_close_pnl = final_upnl + state.accrued_funding_usd - final_fee;
+    state.last_close_loss_exit = !net_close_pnl.is_finite() || net_close_pnl < 0.0;
 }
 
 struct FinalizeCycleAccountingCtx<'a> {
@@ -3179,11 +3180,15 @@ fn compute_flat_close_totals(
         state.target_qty.unwrap_or(0.0),
         state.anchor_px.unwrap_or(mark_px),
     );
-    let prev_upnl = cached_pnl.map(|(u, _)| u).unwrap_or(0.0);
+    let prev_upnl = cached_pnl
+        .map(|(u, _)| u)
+        .filter(|u| u.is_finite())
+        .unwrap_or(0.0);
+    let fallback_fee = prev_notional * (fallback_fee_bps / 10_000.0);
     let prev_fee = cached_pnl
         .and_then(|(_, f)| f)
         .filter(|f| f.is_finite())
-        .unwrap_or(prev_notional * (fallback_fee_bps / 10_000.0));
+        .unwrap_or(if fallback_fee.is_finite() { fallback_fee } else { 0.0 });
     (prev_notional, prev_fee, prev_upnl)
 }
 

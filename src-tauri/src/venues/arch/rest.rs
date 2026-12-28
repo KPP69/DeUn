@@ -699,9 +699,6 @@ impl ArchAdapter {
                         currency: "aUSD".to_string(),
                         positions: snap.positions.clone(),
                     };
-                    let _ = self
-                        .orders
-                        .merge_open_orders(&self.account_id, &open_orders);
                     self.base.apply_polled_snapshot(
                         &self.snapshot,
                         payload,
@@ -709,6 +706,9 @@ impl ArchAdapter {
                         started,
                         |prev| (prev.positions.clone(), Some(prev.pnl_usd)),
                         |dst, positions, pnl_usd, _held_sticky| {
+                            let _ = self
+                                .orders
+                                .merge_open_orders(&self.account_id, &open_orders);
                             dst.equity_usd = snap.equity_usd;
                             dst.available_usd = snap.available_usd;
                             dst.pnl_usd = pnl_usd.unwrap_or(snap.pnl_usd);

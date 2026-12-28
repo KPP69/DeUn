@@ -192,7 +192,7 @@ function StrategyGroupCard({
         tabIndex={0}
         aria-expanded={!isCollapsed}
         onClick={onToggle}
-        onKeyDown={(e) => toggleKeyDown(e, onToggle)}
+        onKeyDown={(e) => toggleKeyDown(e, onToggle, true)}
         className="relative pos-grid px-4 py-3 cursor-pointer hover:bg-ds-hover/70 transition-colors"
       >
         <span className={`absolute left-0 top-0 bottom-0 w-0.5 ${accentCls}`} />
@@ -226,7 +226,7 @@ function StrategyGroupCard({
           <div className={`text-sm font-semibold ${pnlMain.cls}`}>{pnlMain.text}</div>
           {pnlSub}
         </div>
-        <div className="min-w-0 overflow-hidden" onClick={(e) => e.stopPropagation()}>
+        <div className="min-w-0 overflow-hidden" onClick={(e) => e.stopPropagation()} onKeyDown={(e) => e.stopPropagation()}>
           <Button
             variant="danger"
             size="sm"
@@ -268,8 +268,6 @@ function PositionLegRow({
 
   return (
     <div
-      role={onClick ? "button" : undefined}
-      tabIndex={onClick ? 0 : undefined}
       onClick={onClick}
       onKeyDown={onKeyDown}
       className={`pos-grid px-4 py-2 border-t border-ds-line/55 bg-ds-bg-2 hover:bg-ds-hover/60 transition-colors text-xs${onClick ? " cursor-pointer" : ""}`}
@@ -632,7 +630,7 @@ function ManualGroupCard({
         tabIndex={0}
         aria-expanded={!isCollapsed}
         onClick={onToggle}
-        onKeyDown={(e) => toggleKeyDown(e, onToggle)}
+        onKeyDown={(e) => toggleKeyDown(e, onToggle, true)}
         className="pos-grid px-4 py-2.5 cursor-pointer hover:bg-ds-hover/70 transition-colors"
       >
         <div className="flex items-center gap-1.5 min-w-0 overflow-hidden">
@@ -669,7 +667,7 @@ function ManualGroupCard({
                           <span
                             role="button"
                             tabIndex={0}
-                            className="block w-full min-w-0 overflow-hidden truncate text-left text-[11px] text-ds-text-3 cursor-pointer hover:text-ds-text-2 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ds-accent rounded-xs"
+                            className="block w-full min-w-0 overflow-hidden truncate text-left text-[11px] text-ds-text-3 cursor-pointer hover:text-ds-text-2 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ds-accent rounded-ds-xs"
                             onClick={(e) => {
                               e.stopPropagation();
                               onProtect(p);

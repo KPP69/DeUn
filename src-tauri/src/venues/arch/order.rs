@@ -291,6 +291,7 @@ pub(crate) fn parse_place_order_response(
         .unwrap_or_default();
 
     let mut filled_lots: u64 = 0;
+    let mut priced_qty: f64 = 0.0;
     let mut notional_sum: f64 = 0.0;
     if let Some(fills) = v["fills"].as_array() {
         for f in fills {
@@ -311,6 +312,7 @@ pub(crate) fn parse_place_order_response(
                     let prod = qty * px;
                     if prod.is_finite() {
                         notional_sum += prod;
+                        priced_qty += qty;
                     }
                 }
             }
@@ -321,8 +323,8 @@ pub(crate) fn parse_place_order_response(
         VenueError::UnknownOutcome(format!("Arch 累计成交 lots 超出 i64 范围：{filled_lots}"))
     })?;
     let filled_quantity = lots_to_qty(filled_lots_i64, spec.lots_per_unit);
-    let average_fill_price = (filled_quantity > 0.0)
-        .then_some(notional_sum / filled_quantity)
+    let average_fill_price = (priced_qty > 0.0)
+        .then_some(notional_sum / priced_qty)
         .filter(|p| p.is_finite() && *p > 0.0);
     let req_ot = req.order_type.trim().to_ascii_lowercase();
     let is_immediate_req = matches!(req_ot.as_str(), "ioc" | "market");
@@ -733,15 +735,18 @@ impl ExchangeAdapter for ArchAdapter {
             .await
             .map_err(|e| VenueError::rejected(format!("Arch 获取 info 失败：{e}")))?;
         let trimmed = order_id.trim();
-        let oid_u64 = if let Some(nonce) = self.resolve_nonce(trimmed) {
+        // Prefer locally cached exchange order_id (or numeric oid) before
+        // falling back to `fetch_order_by_nonce` so risk-reducing cancels are
+        // never blocked by a read-poll 429 or transient 5xx cooldown.
+        let oid_u64 = if let Some(oid) = self.resolve_stored_oid(trimmed) {
+            oid
+        } else if let Ok(n) = trimmed.parse::<u64>() {
+            n
+        } else if let Some(nonce) = self.resolve_nonce(trimmed) {
             let ord_info = self.fetch_order_by_nonce(nonce, Some(trimmed)).await?;
             ord_info.order_id.parse::<u64>().map_err(|_| {
                 VenueError::rejected(format!("无法解析订单号：{}", ord_info.order_id))
             })?
-        } else if let Some(oid) = self.resolve_stored_oid(trimmed) {
-            oid
-        } else if let Ok(n) = trimmed.parse::<u64>() {
-            n
         } else {
             return Err(VenueError::rejected(format!("未知订单 ID：{order_id}")));
         };

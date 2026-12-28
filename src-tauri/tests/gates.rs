@@ -15,10 +15,14 @@ proptest! {
         prop_assert!(!label.is_empty());
         prop_assert_ne!(label, ex_id, "exchange_label must not return raw lowercase id: {}", ex_id);
 
-        let arcus_src = include_str!("../src/venues/arcus/rest.rs");
-        prop_assert!(!arcus_src.contains("&adapter_name"), "arcus/rest.rs must not log raw adapter_name");
-        prop_assert!(arcus_src.contains("\"账户\""));
     }
+}
+
+#[test]
+fn arcus_rest_uses_closed_log_source() {
+    let arcus_src = include_str!("../src/venues/arcus/rest.rs");
+    assert!(!arcus_src.contains("&adapter_name"), "arcus/rest.rs must not log raw adapter_name");
+    assert!(arcus_src.contains("\"账户\""));
 }
 
 /// Doc hygiene & anti-staleness gate:
@@ -610,6 +614,10 @@ fn capabilities_default_forbids_wildcard_path() {
     assert!(
         !compact.contains("\"path\":\"**\""),
         "wildcard `\"path\": \"**\"` is forbidden in src-tauri/capabilities/default.json"
+    );
+    assert!(
+        !compact.contains("\"opener:default\""),
+        "unused `opener:default` permission must stay removed; only scoped `opener:allow-open-path` is allowed"
     );
 
     let json: serde_json::Value =

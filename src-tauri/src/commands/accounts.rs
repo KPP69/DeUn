@@ -274,36 +274,23 @@ async fn stop_account_sync_parts_locked(
     sync.remove_live(id);
 }
 
-async fn stop_account_sync_parts(
-    sync: &crate::market::sync::SyncManager,
-    bus: &crate::bus::EventBus,
-    id: &str,
-) {
-    let _lc_guard = LifecycleGuard::acquire(id).await;
-    stop_account_sync_parts_locked(sync, bus, id).await;
-}
-
-async fn stop_account_sync(state: &Arc<AppState>, id: &str) {
-    stop_account_sync_parts(&state.sync, &state.bus, id).await;
-}
-
 #[tauri::command]
 pub async fn disconnect_account(state: State<'_, Arc<AppState>>, id: String) -> Result<(), String> {
-    if let Ok(strategies) = crate::strategy::load_strategies(&state.db) {
-        if let Some(active) = strategies
-            .iter()
-            .find(|s| s.enabled && (s.leg_a.account_id == id || s.leg_b.account_id == id))
-        {
-            return Err(format!(
-                "账户正被运行中的策略「{}」引用，请先暂停策略后再断开连接",
-                active.display_tag()
-            ));
-        }
+    let _lc_guard = LifecycleGuard::acquire(&id).await;
+    let strategies = crate::strategy::load_strategies(&state.db)?;
+    if let Some(active) = strategies
+        .iter()
+        .find(|s| s.enabled && (s.leg_a.account_id == id || s.leg_b.account_id == id))
+    {
+        return Err(format!(
+            "账户正被运行中的策略「{}」引用，请先暂停策略后再断开连接",
+            active.display_tag()
+        ));
     }
     if state.orders.has_active_for_account(&id) {
         return Err("账户仍有未结案/在途委托，请先撤单或等待结案后再断开连接".to_string());
     }
-    stop_account_sync(state.inner(), &id).await;
+    stop_account_sync_parts_locked(&state.sync, &state.bus, &id).await;
     let tag = state.bus.account_tag(&id);
     state.bus.log("info", "账户", format!("[账户已断开] {tag}"));
     Ok(())

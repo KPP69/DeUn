@@ -1,5 +1,5 @@
 //! Bulk market catalog (phase 4): contract specs + live prices + funding rates
-//! for all six exchanges, standardized into [`MarketInfo`] and served to the
+//! for all seven exchanges, standardized into [`MarketInfo`] and served to the
 //! Data page's symbol search.
 //!
 //! Search is zero-network: static fields live in SQLite

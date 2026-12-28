@@ -1746,6 +1746,7 @@ impl VenueBase {
         self.cool_down.check_risk_reducing(label)
     }
 
+    #[cfg(test)]
     pub(crate) fn note_cool(&self, code: i64) {
         self.cool_down.note(Some(code), 120);
     }
@@ -1763,7 +1764,7 @@ impl VenueBase {
     }
 
     /// Shared `AccountLive` assembly & publication for venues whose connectivity is
-    /// `rest_ok || ws_healthy` (Arcus, Lighter).
+    /// `rest_ok || ws_healthy` (Arcus, Lighter, RH Lighter, Arch, PopDEX).
     pub(crate) fn publish_ws_or_rest_live(&self, payload: LiveSnapshotPayload) {
         let (ws_healthy, degraded) = {
             let st = self.ws_state.lock().unwrap_or_else(|e| e.into_inner());

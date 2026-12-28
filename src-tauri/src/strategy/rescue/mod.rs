@@ -1317,28 +1317,98 @@ async fn execute_anomaly_rescue(
             }
         }
         ExposureAnomaly::SameDirection => {
+            struct SameDirLeg<'a> {
+                leg: &'a LegRef,
+                net: f64,
+                mark: f64,
+                step: f64,
+                lev: f64,
+            }
+            async fn close_same_dir_leg(
+                deps: &RunnerDeps,
+                inst_id: &str,
+                target: SameDirLeg<'_>,
+                origin: &str,
+                slip_bps: f64,
+            ) -> Result<crate::core::types::OrderInfo, String> {
+                let side = side_for_qty(target.net);
+                let qty = target.net.abs();
+                match rescue_orphan_with_base(&deps.exec, target.leg, side, qty, target.mark, origin, slip_bps).await {
+                    Ok(info) => Ok(info),
+                    Err(e) if execution::is_min_notional_rejection(&e) => {
+                        if mark_bump_tried(deps, inst_id, &target.leg.symbol, qty, target.step) {
+                            execution::bump_and_flatten_leg(
+                                &deps.exec,
+                                &execution::TopUpLegParams {
+                                    account_id: &target.leg.account_id,
+                                    exchange_id: &target.leg.exchange_id,
+                                    symbol: &target.leg.symbol,
+                                    side,
+                                    qty,
+                                    fallback_px: target.mark,
+                                    leverage: target.lev,
+                                    origin,
+                                    slippage_bps: slip_bps,
+                                },
+                            ).await
+                        } else {
+                            Err(e)
+                        }
+                    }
+                    Err(e) => Err(e),
+                }
+            }
             let (ra, rb) = tokio::join!(
-                rescue_orphan_with_base(&deps.exec, leg_a, side_for_qty(net_a), net_a.abs(), mark_a, &origin, policy.base_slippage_bps),
-                rescue_orphan_with_base(&deps.exec, leg_b, side_for_qty(net_b), net_b.abs(), mark_b, &origin, policy.base_slippage_bps),
+                close_same_dir_leg(deps, &inst.id, SameDirLeg { leg: leg_a, net: net_a, mark: mark_a, step: step_a, lev: policy.leverage_a }, &origin, policy.base_slippage_bps),
+                close_same_dir_leg(deps, &inst.id, SameDirLeg { leg: leg_b, net: net_b, mark: mark_b, step: step_b, lev: policy.leverage_b }, &origin, policy.base_slippage_bps),
             );
             wake_both();
+            let residual_signed = |net: f64, info: &crate::core::types::OrderInfo, step: f64| -> f64 {
+                let filled = if info.filled_quantity.is_finite() && info.filled_quantity > 0.0 {
+                    info.filled_quantity.min(net.abs())
+                } else {
+                    0.0
+                };
+                let rem = (net.abs() - filled).max(0.0);
+                if rem <= step.max(1e-9) { 0.0 } else { rem.copysign(net) }
+            };
             match (&ra, &rb) {
                 (Ok(ia), Ok(ib)) => {
-                    if let Some(ts) = record_close_now {
-                        let ea = ia.average_fill_price.or(ia.price).unwrap_or(mark_a);
-                        let eb = ib.average_fill_price.or(ib.price).unwrap_or(mark_b);
-                        crate::strategy::round_tracker::record_round_close_same_direction(
-                            deps, inst, &round_close_input(ea, eb, ts),
-                        );
+                    let rem_a = residual_signed(net_a, ia, step_a);
+                    let rem_b = residual_signed(net_b, ib, step_b);
+                    let fully_flat = rem_a == 0.0 && rem_b == 0.0;
+                    if fully_flat {
+                        if let Some(ts) = record_close_now {
+                            let ea = ia.average_fill_price.or(ia.price).unwrap_or(mark_a);
+                            let eb = ib.average_fill_price.or(ib.price).unwrap_or(mark_b);
+                            crate::strategy::round_tracker::record_round_close_same_direction(
+                                deps, inst, &round_close_input(ea, eb, ts),
+                            );
+                        }
+                        rlog("warn", format!("[敞口补平] 策略 {} {context_tag}同向双边敞口（A={}, B={}），已双腿平仓，策略保持运行", inst.display_tag(), fmt(net_a), fmt(net_b)));
+                        AnomalyRescueOutcome::recovered(false, 0.0, 0.0, positive_fill_px(ia), positive_fill_px(ib))
+                    } else {
+                        rlog("warn", format!("[敞口补平] 策略 {} {context_tag}同向双边敞口部分平仓（剩余 A={}, B={}），下轮继续补平", inst.display_tag(), fmt(rem_a), fmt(rem_b)));
+                        AnomalyRescueOutcome {
+                            block_tick: true,
+                            recovered: false,
+                            ..AnomalyRescueOutcome::recovered(false, rem_a, rem_b, positive_fill_px(ia), positive_fill_px(ib))
+                        }
                     }
-                    rlog("warn", format!("[敞口补平] 策略 {} {context_tag}同向双边敞口（A={}, B={}），已双腿平仓，策略保持运行", inst.display_tag(), fmt(net_a), fmt(net_b)));
-                    AnomalyRescueOutcome::recovered(false, 0.0, 0.0, positive_fill_px(ia), positive_fill_px(ib))
                 }
                 _ => {
-                    let ea = ra.as_ref().err().map(|s| s.as_str()).unwrap_or("正常");
-                    let eb = rb.as_ref().err().map(|s| s.as_str()).unwrap_or("正常");
-                    rlog("error", format!("[敞口补平] 策略 {} {context_tag}同向双边敞口（A={}, B={}）本次平仓未完全成功（A={ea}, B={eb}），下轮持续自动重试", inst.display_tag(), fmt(net_a), fmt(net_b)));
-                    AnomalyRescueOutcome::failed(true, net_a, net_b)
+                    let rem_a = ra.as_ref().map(|ia| residual_signed(net_a, ia, step_a)).unwrap_or(net_a);
+                    let rem_b = rb.as_ref().map(|ib| residual_signed(net_b, ib, step_b)).unwrap_or(net_b);
+                    let px_a = ra.as_ref().ok().and_then(positive_fill_px);
+                    let px_b = rb.as_ref().ok().and_then(positive_fill_px);
+                    let ea = ra.as_ref().err().map(|s| s.as_str()).unwrap_or("已平");
+                    let eb = rb.as_ref().err().map(|s| s.as_str()).unwrap_or("已平");
+                    rlog("error", format!("[敞口补平] 策略 {} {context_tag}同向双边敞口（A={}, B={}）本次平仓未完全成功（A={ea}, B={eb}；剩余 A={}, B={}），下轮持续自动重试", inst.display_tag(), fmt(net_a), fmt(net_b), fmt(rem_a), fmt(rem_b)));
+                    AnomalyRescueOutcome {
+                        px_a,
+                        px_b,
+                        ..AnomalyRescueOutcome::failed(true, rem_a, rem_b)
+                    }
                 }
             }
         }

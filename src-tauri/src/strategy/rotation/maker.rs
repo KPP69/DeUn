@@ -173,6 +173,9 @@ pub struct LegExecSpec {
 
 /// Compute an aggressive IOC limit price given `side` and `slippage_bps`.
 pub fn ioc_price(mark_px: f64, side: &str, slippage_bps: f64) -> f64 {
+    if !mark_px.is_finite() || mark_px <= 0.0 {
+        return 0.0;
+    }
     let safe_slip = if slippage_bps.is_finite() {
         slippage_bps.clamp(0.0, 300.0)
     } else {
@@ -2173,5 +2176,15 @@ mod tests {
         bus.publish(AppEvent::Book(toxic_book));
         assert_eq!(passive_maker_price(&exec, &buy_leg, 0), 98.5);
         assert_eq!(passive_maker_price(&exec, &sell_leg, 0), 102.0);
+    }
+
+    #[test]
+    fn ioc_price_returns_zero_for_non_finite_or_non_positive_mark_px() {
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 0.0, -10.0] {
+            assert_eq!(ioc_price(bad, "buy", 15.0), 0.0);
+            assert_eq!(ioc_price(bad, "sell", 15.0), 0.0);
+        }
+        assert!(ioc_price(100.0, "buy", 10.0) > 100.0);
+        assert!(ioc_price(100.0, "sell", 10.0) < 100.0);
     }
 }

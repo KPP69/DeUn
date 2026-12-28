@@ -1,6 +1,6 @@
 //! Low-level read-only helpers for strategy modules.
 //!
-//! Each strategy (`spread`, `instant`) owns its own independent readiness gate,
+//! Each strategy (`spread`, `rotation`) owns its own independent readiness gate,
 //! auto-pool, signal, execution, and exposure policy so editing one strategy
 //! can never affect another.
 

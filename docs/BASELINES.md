@@ -4,8 +4,8 @@
 
 | 维度 | 目标 / 预算 | 验证来源 |
 | --- | --- | --- |
-| 前端单测 | 0 失败、单次 ≤ 30s（当前 `194` tests） | `npm test` |
-| 前端体积 | 主 JS gzip ≤ 120 kB（当前 `85.79 kB`）· CSS ≤ 12 kB（`7.60 kB`） | `scripts/check-bundle-budget.mjs` |
+| 前端单测 | 0 失败、单次 ≤ 30s（当前 `199` tests） | `npm test` |
+| 前端体积 | 主 JS gzip ≤ 120 kB（当前 `86.10 kB`）· CSS ≤ 12 kB（`7.64 kB`） | `scripts/check-bundle-budget.mjs` |
 | 后端检查 | 0 失败、Clippy `-D warnings` 0 警告（lib + `gates` + `formal_invariants` + `integration` 全绿，以实跑结果为准） | `cargo test --lib --tests` / `cargo clippy` |
 | SQLite 并发写 | 0 丢写、0 原子回滚失败 | `writer_tx_tests` |
 

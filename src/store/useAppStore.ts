@@ -5,6 +5,14 @@ import { useStrategyUiStore } from "./useStrategyUiStore";
 
 export type PageKey = "account" | "strategy" | "trading" | "data" | "system";
 
+const VALID_PAGE_KEYS: readonly PageKey[] = ["account", "strategy", "trading", "data", "system"];
+
+export function initialPageFromHash(): PageKey {
+  if (typeof window === "undefined") return "trading";
+  const h = window.location.hash.replace(/^#\/?/, "") as PageKey;
+  return VALID_PAGE_KEYS.includes(h) ? h : "trading";
+}
+
 let appInfoInFlight: Promise<void> | null = null;
 
 type S = {
@@ -19,7 +27,7 @@ type S = {
 };
 
 export const useAppStore = create<S>((set, get) => ({
-  page: "trading",
+  page: initialPageFromHash(),
   pendingNavPage: null,
   setPage: (page) => set({ page, pendingNavPage: null }),
   requestPageChange: (next) => {

@@ -2518,7 +2518,7 @@ pub async fn cancel_open_orders_for_leg(
 }
 
 /// Live open orders from the in-memory `OrderStore` only: the unified
-/// `reconcile::run_account_reconcile_loop` owns exchange sync (20s healthy / ~5s degraded).
+/// `reconcile::run_account_reconcile_loop` owns exchange sync (15s healthy / ~5s degraded).
 /// Includes `Unresolved` and `Pending` so timed-out/unreconciled orders remain visible.
 pub async fn list_open_orders(deps: &ExecDeps, account_id: &str) -> Result<Vec<OrderInfo>, String> {
     Ok(deps.orders.list_open_for_account(account_id))
