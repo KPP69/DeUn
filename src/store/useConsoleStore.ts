@@ -9,6 +9,16 @@ const DEFAULT_CONSOLE_HEIGHT = 260;
 export const MIN_CONSOLE_HEIGHT = 160;
 export const MAX_CONSOLE_HEIGHT = 520;
 
+export function effectiveMaxConsoleHeight(viewportHeight?: number): number {
+  const vh =
+    viewportHeight ??
+    (typeof window !== "undefined" && Number.isFinite(window.innerHeight) && window.innerHeight > 0
+      ? window.innerHeight
+      : 0);
+  if (vh <= 0) return MAX_CONSOLE_HEIGHT;
+  return Math.max(MIN_CONSOLE_HEIGHT, Math.min(MAX_CONSOLE_HEIGHT, Math.floor(vh * 0.45)));
+}
+
 export type ConsoleLogItem = LogEntry & { seq: number };
 
 let nextLogSeq = 1;
@@ -17,15 +27,16 @@ function stampSeq(entry: LogEntry): ConsoleLogItem {
 }
 
 function readInitialConsoleHeight(): number {
+  const maxH = effectiveMaxConsoleHeight();
   try {
     const saved = Number(localStorage.getItem(CONSOLE_HEIGHT_KEY));
-    if (Number.isFinite(saved) && saved >= MIN_CONSOLE_HEIGHT && saved <= MAX_CONSOLE_HEIGHT) {
-      return saved;
+    if (Number.isFinite(saved) && saved >= MIN_CONSOLE_HEIGHT) {
+      return Math.min(maxH, saved);
     }
   } catch {
     // ignore storage errors in restricted environments
   }
-  return DEFAULT_CONSOLE_HEIGHT;
+  return Math.min(maxH, DEFAULT_CONSOLE_HEIGHT);
 }
 
 export type ConsoleLevelFilter = "all" | "warn" | "error";
@@ -285,7 +296,7 @@ export const useConsoleStore = create<S>((set) => ({
   setConsoleHeight: (height) =>
     set((s) => {
       if (!Number.isFinite(height)) return s;
-      const clamped = Math.min(MAX_CONSOLE_HEIGHT, Math.max(MIN_CONSOLE_HEIGHT, height));
+      const clamped = Math.min(effectiveMaxConsoleHeight(), Math.max(MIN_CONSOLE_HEIGHT, height));
       return s.consoleHeight === clamped ? s : { consoleHeight: clamped };
     }),
   clear: () =>

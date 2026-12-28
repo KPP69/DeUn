@@ -1,5 +1,5 @@
 import { Icon, UnstyledButton } from "./ui";
-import { useConsoleStore } from "../store/useConsoleStore";
+import { effectiveMaxConsoleHeight, useConsoleStore } from "../store/useConsoleStore";
 import { useToastStore } from "../store/useToastStore";
 
 /** Toast stack anchored bottom-right, automatically clearing the open ConsoleDrawer. */
@@ -12,8 +12,8 @@ export default function Toast() {
   if (toasts.length === 0) return null;
   return (
     <div
-      className="fixed right-5 z-ds-toast flex flex-col gap-2 w-80 pointer-events-none"
-      style={{ bottom: consoleOpen ? consoleHeight + 16 : 16 }}
+      className="fixed right-5 z-ds-toast flex flex-col gap-2 w-80 max-h-[calc(100vh-72px)] overflow-hidden pointer-events-none"
+      style={{ bottom: consoleOpen ? `calc(min(${Math.min(consoleHeight, effectiveMaxConsoleHeight())}px, 45vh) + 16px)` : 16 }}
     >
       {toasts.map((t) => {
         const isWarn = t.kind === "warn";

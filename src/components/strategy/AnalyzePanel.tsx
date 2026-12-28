@@ -22,14 +22,14 @@ type AnalyzePanelProps = { analysis: SpreadAnalyzeTarget; focusSymbol?: string |
 const AUTO_POOL_COLUMNS: readonly SignalColumnSpec[] = [
   { label: "排名", colClassName: "w-[6%]", className: "py-2.5 px-3 font-medium whitespace-nowrap" },
   { label: "标的", colClassName: "w-[10%]", className: "py-2.5 px-3 font-medium whitespace-nowrap" },
-  { label: "已录", colClassName: "w-[7%]", className: "py-2.5 px-3 font-medium whitespace-nowrap" },
-  { label: "中线", colClassName: "w-[7%]", className: "py-2.5 px-3 font-medium whitespace-nowrap" },
-  { label: "上轨 (p90)", colClassName: "w-[9%]", className: "py-2.5 px-3 font-medium whitespace-nowrap" },
-  { label: "下轨 (p90)", colClassName: "w-[9%]", className: "py-2.5 px-3 font-medium whitespace-nowrap" },
-  { label: "来回空间", colClassName: "w-[8%]", className: "py-2.5 px-3 font-medium whitespace-nowrap" },
-  { label: "日触发 (卖/买)", colClassName: "w-[11%]", className: "py-2.5 px-3 font-medium whitespace-nowrap" },
-  { label: "预期日收益", title: "24h 扣除滑点与漂移/波动惩罚后的保守预期日净收益（bps/天），仅用于价差自动池排序", colClassName: "w-[22%]", className: "py-2.5 px-3 font-medium whitespace-nowrap" },
-  { label: "状态", colClassName: "w-[11%]", className: "py-2.5 px-3 font-medium whitespace-nowrap" },
+  { label: "已录", colClassName: "w-[8%]", className: "py-2.5 px-2.5 font-medium whitespace-nowrap" },
+  { label: "中线", colClassName: "w-[8%]", className: "py-2.5 px-2.5 font-medium whitespace-nowrap" },
+  { label: "上轨 (p90)", colClassName: "w-[9%]", className: "py-2.5 px-2.5 font-medium whitespace-nowrap" },
+  { label: "下轨 (p90)", colClassName: "w-[9%]", className: "py-2.5 px-2.5 font-medium whitespace-nowrap" },
+  { label: "来回空间", colClassName: "w-[8%]", className: "py-2.5 px-2.5 font-medium whitespace-nowrap" },
+  { label: "日触发 (卖/买)", colClassName: "w-[11%]", className: "py-2.5 px-2.5 font-medium whitespace-nowrap" },
+  { label: "预期日收益", title: "24h 扣除滑点与漂移/波动惩罚后的保守预期日净收益（bps/天），仅用于价差自动池排序", colClassName: "w-[16%]", className: "py-2.5 px-2.5 font-medium whitespace-nowrap" },
+  { label: "状态", colClassName: "w-[15%]", className: "py-2.5 px-2.5 font-medium whitespace-nowrap" },
 ];
 
 const isReadyEntry = (e: AutoPoolEntry) => !e.isWarmup;
@@ -189,7 +189,7 @@ function AutoPoolView({ legs, pool, focusSymbol, embedded = false }: { legs: str
         columns={AUTO_POOL_COLUMNS}
         useColGroup
         disableVirtualization={hasExpandedRow}
-        tableClassName="w-full min-w-[960px] text-left border-separate border-spacing-0 text-xs [&_tbody>tr>td]:border-t [&_tbody>tr>td]:border-ds-line"
+        tableClassName="w-full min-w-[960px] table-fixed text-left border-separate border-spacing-0 text-xs [&_tbody>tr>td]:border-t [&_tbody>tr>td]:border-ds-line"
         theadClassName="bg-ds-panel-2"
         headerRowClassName="text-ds-text-3 bg-ds-panel-2"
       >
@@ -203,12 +203,12 @@ function AutoPoolView({ legs, pool, focusSymbol, embedded = false }: { legs: str
                 if (r.isWarmup) {
                   return (
                     <tr key={r.pairKey} className="border-t border-ds-line">
-                      <td className="py-2.5 px-3 num text-ds-text-3">—</td>
-                      <td className="py-2.5 px-3 font-medium text-ds-text-2">{r.symbol}</td>
-                      <td className="py-2.5 px-3 num text-ds-text-3">{r.minutes}/30m</td>
-                      {Array.from({ length: 5 }, (_, i) => <td key={i} className="py-2.5 px-3 num text-ds-text-3">—</td>)}
-                      <td className="py-2.5 px-3 text-ds-text-3">等待录满 30m</td>
-                      <td className="py-2.5 px-3"><StatusTag row={r} /></td>
+                      <td className="py-2.5 px-3 num text-ds-text-3 whitespace-nowrap overflow-hidden">—</td>
+                      <td className="py-2.5 px-3 font-medium text-ds-text-2 whitespace-nowrap overflow-hidden truncate" title={r.symbol}>{r.symbol}</td>
+                      <td className="py-2.5 px-2.5 num text-ds-text-3 whitespace-nowrap overflow-hidden">{r.minutes}/30m</td>
+                      {Array.from({ length: 5 }, (_, i) => <td key={i} className="py-2.5 px-2.5 num text-ds-text-3 whitespace-nowrap overflow-hidden">—</td>)}
+                      <td className="py-2.5 px-2.5 text-ds-text-3 whitespace-nowrap overflow-hidden">等待录满 30m</td>
+                      <td className="py-2.5 px-2.5 whitespace-nowrap overflow-hidden"><StatusTag row={r} /></td>
                     </tr>
                   );
                 }
@@ -228,24 +228,24 @@ function AutoPoolView({ legs, pool, focusSymbol, embedded = false }: { legs: str
                       onKeyDown={(ev) => expandRowKeyDown(ev, () => setExpandedSymbol(expanded ? null : r.symbol))}
                       className={`border-t border-ds-line cursor-pointer transition-colors hover:bg-ds-hover ds-focus-ring ${expanded ? "bg-ds-hover" : ""} ${r.isTopHit ? "shadow-[inset_2px_0_0_rgb(var(--ds-accent))]" : ""}`}
                     >
-                      <td className={`py-2.5 px-3 num font-medium ${r.isTopHit ? "text-ds-accent" : "text-ds-text-3"}`}>#{r.rank}</td>
+                      <td className={`py-2.5 px-3 num font-medium whitespace-nowrap overflow-hidden ${r.isTopHit ? "text-ds-accent" : "text-ds-text-3"}`}>#{r.rank}</td>
                       <td className={`py-2.5 px-3 font-semibold overflow-hidden ${primaryCls}`}>
                         <ExpandableChevronCell expanded={expanded} label={r.symbol} textClassName="truncate" />
                       </td>
-                      <td className="py-2.5 px-3 num text-ds-text-3">{r.minutes}m</td>
-                      <td className="py-2.5 px-3 num text-ds-text-2">{fmtNum1(r.midlineBps, true)}</td>
-                      <td className={`py-2.5 px-3 num font-medium ${r.upperOk ? "text-ds-text-1" : "text-ds-text-3"}`}>{fmtNum1(r.upperBps)}</td>
-                      <td className={`py-2.5 px-3 num font-medium ${r.lowerOk ? "text-ds-text-1" : "text-ds-text-3"}`}>{fmtNum1(r.lowerBps)}</td>
-                      <td className={`py-2.5 px-3 num font-semibold ${primaryCls}`}>{fmtNum1(r.rtRoomBps)}</td>
-                      <td className="py-2.5 px-3 num">
+                      <td className="py-2.5 px-2.5 num text-ds-text-3 whitespace-nowrap overflow-hidden">{r.minutes}m</td>
+                      <td className="py-2.5 px-2.5 num text-ds-text-2 whitespace-nowrap overflow-hidden">{fmtNum1(r.midlineBps, true)}</td>
+                      <td className={`py-2.5 px-2.5 num font-medium whitespace-nowrap overflow-hidden ${r.upperOk ? "text-ds-text-1" : "text-ds-text-3"}`}>{fmtNum1(r.upperBps)}</td>
+                      <td className={`py-2.5 px-2.5 num font-medium whitespace-nowrap overflow-hidden ${r.lowerOk ? "text-ds-text-1" : "text-ds-text-3"}`}>{fmtNum1(r.lowerBps)}</td>
+                      <td className={`py-2.5 px-2.5 num font-semibold whitespace-nowrap overflow-hidden ${primaryCls}`}>{fmtNum1(r.rtRoomBps)}</td>
+                      <td className="py-2.5 px-2.5 num whitespace-nowrap overflow-hidden">
                         <span className="text-ds-down">{Number.isFinite(r.sellMinPerDay) ? Math.round(r.sellMinPerDay) : "—"}</span>
                         <span className="text-ds-text-3"> / </span>
                         <span className="text-ds-up">{Number.isFinite(r.buyMinPerDay) ? Math.round(r.buyMinPerDay) : "—"}</span>
                       </td>
-                      <td className={`py-2.5 px-3 num whitespace-nowrap font-medium ${r.isTopHit ? "text-ds-accent" : primaryCls}`}>
+                      <td className={`py-2.5 px-2.5 num whitespace-nowrap overflow-hidden font-medium ${r.isTopHit ? "text-ds-accent" : primaryCls}`}>
                         {fmtNum1(r.totalScore)} bp
                       </td>
-                      <td className="py-2.5 px-3"><StatusTag row={r} /></td>
+                      <td className="py-2.5 px-2.5 whitespace-nowrap overflow-hidden"><StatusTag row={r} /></td>
                     </tr>
                     {expanded && (
                       <tr>

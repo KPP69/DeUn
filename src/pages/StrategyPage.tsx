@@ -188,8 +188,8 @@ export default function StrategyPage() {
       {view === "list" && (
         <div className="space-y-3">
           {masterOffPair && !masterOffPair.masterEnabled && (
-            <div className="flex flex-wrap items-center justify-between gap-2 rounded-ds-md border border-ds-warn/40 bg-ds-panel px-3.5 py-2.5 text-xs text-ds-text-2">
-              <span>
+            <div className="flex items-center justify-between gap-3 rounded-ds-md border border-ds-warn/40 bg-ds-panel px-3.5 py-2.5 text-xs text-ds-text-2">
+              <span className="min-w-0 flex-1 leading-relaxed">
                 子策略已保存为启用，但当前 AB 策略组（<strong className="text-ds-text-1">{pairLabel(masterOffPair)}</strong>）总闸处于关闭状态，暂不会实盘开仓。
               </span>
               <div className="flex items-center gap-2 shrink-0">

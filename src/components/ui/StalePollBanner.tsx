@@ -15,7 +15,7 @@ export default function StalePollBanner({
 }) {
   return (
     <div className="mb-2 flex items-center justify-between gap-2 rounded-ds-md border border-ds-warn/50 bg-ds-warn/10 px-3 py-1.5 text-xs text-ds-warn">
-      <span className="truncate">
+      <span className="min-w-0 flex-1 truncate">
         {prefix}
         {error}
       </span>

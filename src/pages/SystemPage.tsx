@@ -27,7 +27,7 @@ function SectionCard({ title, desc, children }: { title: string; desc: string; c
 function LoadError({ message, onRetry, className = "" }: { message: string; onRetry: () => void; className?: string }) {
   return (
     <div className={`flex items-center gap-2 text-xs text-ds-down ${className}`}>
-      <span>{message}</span>
+      <span className="min-w-0 flex-1 break-words">{message}</span>
       <Button variant="secondary" size="sm" onClick={onRetry}>
         重试
       </Button>

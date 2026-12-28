@@ -946,4 +946,48 @@ describe("Frontend repo-wide static & design gates", () => {
     const appSrc = readFileSync(appPath, "utf8");
     expect(appSrc).toMatch(/onHashChange[\s\S]*?requestPageChange\(/);
   });
+
+  it("static_default_window_1280_layout_gate: no xl:/2xl: breakpoints and action banners keep right-aligned non-wrapping buttons at 1280x800", () => {
+    const srcRoot: string = fileURLToPath(new URL("../", import.meta.url));
+    const walkTsx = (dir: string, out: string[] = []): string[] => {
+      for (const entry of readdirSync(dir, { withFileTypes: true })) {
+        if (entry.name === "__tests__") continue;
+        const full: string = join(dir, entry.name);
+        if (entry.isDirectory()) walkTsx(full, out);
+        else if (entry.name.endsWith(".tsx")) out.push(full);
+      }
+      return out;
+    };
+    const xlHits: string[] = [];
+    for (const file of walkTsx(srcRoot)) {
+      const text: string = readFileSync(file, "utf8");
+      if (/\b(?:xl|2xl):/.test(text)) {
+        xlHits.push(relative(srcRoot, file).replace(/\\/g, "/"));
+      }
+    }
+    expect(xlHits, `xl:/2xl: breakpoints break default 1280x800 window layout: ${xlHits.join(", ")}`).toEqual([]);
+
+    const rotSrc: string = readFileSync(join(srcRoot, "components/strategy/rotation/RotationSignalView.tsx"), "utf8");
+    expect(rotSrc).toContain("grid-cols-1 lg:grid-cols-3");
+
+    const pairSrc: string = readFileSync(join(srcRoot, "components/strategy/PairSignalPanel.tsx"), "utf8");
+    expect(pairSrc).toContain('<VerdictBanner tone={verdict.tone} className="flex items-center justify-between gap-3">');
+    expect(pairSrc).toContain('<span className="min-w-0 flex-1 leading-relaxed">{verdict.text}</span>');
+
+    const strategySrc: string = readFileSync(join(srcRoot, "pages/StrategyPage.tsx"), "utf8");
+    expect(strategySrc).not.toMatch(/flex-wrap[^"]*border-ds-warn/);
+    expect(strategySrc).toContain('<span className="min-w-0 flex-1 leading-relaxed">');
+
+    const buttonSrc: string = readFileSync(join(srcRoot, "components/ui/Button.tsx"), "utf8");
+    expect(buttonSrc).toContain("shrink-0 whitespace-nowrap");
+
+    const analyzeSrc: string = readFileSync(join(srcRoot, "components/strategy/AnalyzePanel.tsx"), "utf8");
+    expect(analyzeSrc).toContain("min-w-[960px] table-fixed");
+
+    const consoleStoreSrc: string = readFileSync(join(srcRoot, "store/useConsoleStore.ts"), "utf8");
+    expect(consoleStoreSrc).toContain("export function effectiveMaxConsoleHeight");
+
+    const toastSrc: string = readFileSync(join(srcRoot, "components/Toast.tsx"), "utf8");
+    expect(toastSrc).toContain("max-h-[calc(100vh-72px)]");
+  });
 });

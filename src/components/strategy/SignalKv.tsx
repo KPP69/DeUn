@@ -46,9 +46,9 @@ export function KvRow({
                 ? "text-ds-text-3"
                 : "text-ds-text-1";
   return (
-    <div className="grid grid-cols-[minmax(92px,auto)_1fr] items-baseline gap-x-3 text-xs text-left min-w-0">
+    <div className="grid grid-cols-[minmax(80px,auto)_1fr] items-baseline gap-x-2.5 text-xs text-left min-w-0">
       <span className="text-ds-text-3 shrink-0">{label}</span>
-      <span className={`num truncate min-w-0 ${valueCls}`} title={title ?? (typeof value === "string" ? value : undefined)}>
+      <span className={`num break-words leading-snug min-w-0 ${valueCls}`} title={title ?? (typeof value === "string" ? value : undefined)}>
         {value}
       </span>
     </div>

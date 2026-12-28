@@ -201,20 +201,20 @@ export default function RotationSignalView({ legs, report, focusSymbol, embedded
                       onKeyDown={(e) => expandRowKeyDown(e, () => setExpandedSymbol(expanded ? null : row.symbol))}
                       className={`border-b border-ds-line/55 hover:bg-ds-hover/50 cursor-pointer transition-colors ds-focus-ring ${expanded ? "bg-ds-hover/40" : ""} ${!row.tradable && !row.isActiveHolding ? "opacity-85" : ""}`}
                     >
-                      <td className={`py-2.5 pl-3 pr-2 num whitespace-nowrap ${row.tradable || row.isActiveHolding ? "font-semibold text-ds-text-1" : "text-ds-text-3"}`}>
+                      <td className={`py-2.5 pl-3 pr-2 num whitespace-nowrap overflow-hidden ${row.tradable || row.isActiveHolding ? "font-semibold text-ds-text-1" : "text-ds-text-3"}`}>
                         {row.isActiveHolding ? <Badge tone="up">持仓</Badge> : rankNum > 0 ? `#${rankNum}` : "—"}
                       </td>
-                      <td className="py-2.5 px-2 font-semibold text-ds-text-1 whitespace-nowrap">
+                      <td className="py-2.5 px-2 font-semibold text-ds-text-1 whitespace-nowrap overflow-hidden">
                         <ExpandableChevronCell expanded={expanded} label={row.symbol} textClassName="num" />
                       </td>
-                      <td className="py-2.5 px-2 text-ds-text-2 whitespace-nowrap">{row.directionLabel}</td>
-                      <td className={`py-2.5 px-2 num font-semibold whitespace-nowrap ${netAprCls}`}>{missingDepth ? "—" : fmtFixed(row.netAprPct, 1, "%", true)}</td>
-                      <td className="py-2.5 px-2 num text-ds-text-2 whitespace-nowrap">{fmtFixed(row.grossAprPct, 1, "%", true)}</td>
-                      <td className="py-2.5 px-2 num text-ds-text-2 whitespace-nowrap">{fmtFixed(row.safeLeverage, 0, "x")}</td>
-                      <td className="py-2.5 px-2 num text-ds-text-2 whitespace-nowrap">{corridorText === "—" ? "—" : `±${corridorText}`}</td>
-                      <td className="py-2.5 px-2 num text-ds-text-2 whitespace-nowrap">{row.hasFreshBook === false ? "—" : fmtFixed(row.depthCostBps, 1, " bps")}</td>
-                      <td className={`py-2.5 px-2 num whitespace-nowrap ${unfeasible || missingDepth ? "text-ds-text-3" : "text-ds-text-1"}`}>{missingDepth ? "—" : unfeasible ? "无法回本" : fmtFixed(row.breakevenHours, 1, "h")}</td>
-                      <td className="py-2.5 pl-2 pr-3 whitespace-nowrap"><StatusBadge row={row} /></td>
+                      <td className="py-2.5 px-2 text-ds-text-2 whitespace-nowrap overflow-hidden truncate" title={row.directionLabel}>{row.directionLabel}</td>
+                      <td className={`py-2.5 px-2 num font-semibold whitespace-nowrap overflow-hidden ${netAprCls}`}>{missingDepth ? "—" : fmtFixed(row.netAprPct, 1, "%", true)}</td>
+                      <td className="py-2.5 px-2 num text-ds-text-2 whitespace-nowrap overflow-hidden">{fmtFixed(row.grossAprPct, 1, "%", true)}</td>
+                      <td className="py-2.5 px-2 num text-ds-text-2 whitespace-nowrap overflow-hidden">{fmtFixed(row.safeLeverage, 0, "x")}</td>
+                      <td className="py-2.5 px-2 num text-ds-text-2 whitespace-nowrap overflow-hidden">{corridorText === "—" ? "—" : `±${corridorText}`}</td>
+                      <td className="py-2.5 px-2 num text-ds-text-2 whitespace-nowrap overflow-hidden">{row.hasFreshBook === false ? "—" : fmtFixed(row.depthCostBps, 1, " bps")}</td>
+                      <td className={`py-2.5 px-2 num whitespace-nowrap overflow-hidden ${unfeasible || missingDepth ? "text-ds-text-3" : "text-ds-text-1"}`}>{missingDepth ? "—" : unfeasible ? "无法回本" : fmtFixed(row.breakevenHours, 1, "h")}</td>
+                      <td className="py-2.5 pl-2 pr-3 whitespace-nowrap overflow-hidden"><StatusBadge row={row} /></td>
                     </tr>
                     {expanded && (
                       <tr className="bg-ds-bg-2/75 border-b border-ds-line">
@@ -223,7 +223,7 @@ export default function RotationSignalView({ legs, report, focusSymbol, embedded
                             <VerdictBanner tone={row.isActiveHolding || row.tradable ? "up" : "warn"} className="leading-relaxed">
                               {buildRotationVerdict(row, unfeasible)}
                             </VerdictBanner>
-                            <div className="grid grid-cols-1 lg:grid-cols-2 xl:grid-cols-3 gap-3 text-xs">
+                            <div className="grid grid-cols-1 lg:grid-cols-3 gap-3 text-xs">
                               <KvCard title="收支账本" sub="能不能赚">
                                 <KvRow label="A / B 腿 1h 费率" value={`${fmtRate1h(row.rateA1hBps)} / ${fmtRate1h(row.rateB1hBps)} bps/h（净 ${fmtRate1h(row.grossSpread1hBps)}）`} tone={row.tradable ? "up" : "default"} />
                                 <KvRow label="开平总成本" value={`${fmtFixed(row.effectiveCostBps, 1, " bps")}（手续费 ${fmtFixed(row.roundTripFeeBps, 1)} + 滑点 ${row.hasFreshBook === false ? "—" : fmtFixed(row.depthCostBps, 1)}）`} />
@@ -243,7 +243,7 @@ export default function RotationSignalView({ legs, report, focusSymbol, embedded
                                   label={row.isActiveHolding ? "新开目标仓位（L2）" : "单腿仓位"}
                                   value={`${row.targetNotionalUsd != null && Number.isFinite(row.targetNotionalUsd) ? `$${fmtFixed(row.targetNotionalUsd, 0)}` : "—"}（${fmtQty(row.targetQty)} ${row.symbol} · ${fmtFixed(row.safeLeverage, 0, "x")}）`}
                                 />
-                                <KvRow label="安全波动区间" value={`${fmtPx(row.lowerLiqPx)} ~ ${fmtPx(row.upperLiqPx)}（单边 ±${fmtFixed(row.corridorPct, 2, "%")}）`} />
+                                <KvRow label="安全波动区间" value={`${fmtPx(row.lowerLiqPx)} ~ ${fmtPx(row.upperLiqPx)} (±${fmtFixed(row.corridorPct, 2, "%")})`} />
                                 <KvRow label="触发保护平仓" value={row.closeCorridorPct != null && Number.isFinite(row.closeCorridorPct) ? `涨跌超 ±${fmtFixed(row.closeCorridorPct, 2, "%")} 自动平仓` : "—"} />
                               </KvCard>
                               <KvCard title="盘口与成交" sub="好不好进出">

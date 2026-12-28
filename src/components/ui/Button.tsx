@@ -17,7 +17,7 @@ type Size = "sm" | "md";
 // Loading keeps the label in the layout (invisible) and centers a
 // spinner over it, so the width never jumps.
 const base =
-  "relative inline-flex items-center justify-center font-medium transition-[transform,background-color,border-color,color] duration-ds-press ease-ds-out enabled:active:scale-[0.97] disabled:bg-ds-bg-disabled disabled:text-ds-text-disabled disabled:border-ds-line/50 disabled:cursor-not-allowed ds-focus-ring";
+  "relative inline-flex shrink-0 whitespace-nowrap items-center justify-center font-medium transition-[transform,background-color,border-color,color] duration-ds-press ease-ds-out enabled:active:scale-[0.97] disabled:bg-ds-bg-disabled disabled:text-ds-text-disabled disabled:border-ds-line/50 disabled:cursor-not-allowed ds-focus-ring";
 
 const variants: Record<Variant, string> = {
   primary:

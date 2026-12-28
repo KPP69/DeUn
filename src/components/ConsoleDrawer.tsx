@@ -4,8 +4,8 @@ import { fmtClock } from "../lib/format";
 import { computeFixedWindow } from "../lib/virtualWindow";
 import {
   CONSOLE_HEIGHT_KEY,
-  MAX_CONSOLE_HEIGHT,
   MIN_CONSOLE_HEIGHT,
+  effectiveMaxConsoleHeight,
   filterConsoleLogs,
   useConsoleStore,
   type ConsoleLevelFilter,
@@ -311,7 +311,7 @@ function ConsoleDrawerBody({ onClose }: { onClose: () => void }) {
   return (
     <div
       className="shrink-0 flex flex-col bg-ds-panel border-t border-ds-line"
-      style={{ height }}
+      style={{ height: Math.min(height, effectiveMaxConsoleHeight()), maxHeight: "min(520px, 45vh)" }}
     >
       <div
         role="separator"
@@ -320,7 +320,7 @@ function ConsoleDrawerBody({ onClose }: { onClose: () => void }) {
         onMouseDown={onDragStart}
         className="h-1.5 shrink-0 cursor-ns-resize bg-transparent hover:bg-ds-accent/30 transition-colors"
       />
-      <div className="shrink-0 flex flex-wrap items-center gap-2 px-4 py-1.5 border-b border-ds-line">
+      <div className="shrink-0 flex items-center gap-2 px-4 py-1.5 border-b border-ds-line">
         <SegmentedControl
           ariaLabel="日志过滤"
           options={[
@@ -442,7 +442,7 @@ export function attachConsoleDragListeners(
   const onMove = (ev: MouseEvent) => {
     if (!active) return;
     const delta = startY - ev.clientY;
-    latestH = Math.min(MAX_CONSOLE_HEIGHT, Math.max(MIN_CONSOLE_HEIGHT, startH + delta));
+    latestH = Math.min(effectiveMaxConsoleHeight(), Math.max(MIN_CONSOLE_HEIGHT, startH + delta));
     onHeight(latestH);
   };
   const detach = () => {

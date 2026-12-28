@@ -22,12 +22,12 @@ const ARBITER_COLUMNS: readonly SignalColumnSpec[] = [
   { label: "排名", colClassName: "w-[7%]", className: "py-2 pl-3 pr-2" },
   { label: "标的", colClassName: "w-[10%]", className: "py-2 px-2" },
   { label: "策略", colClassName: "w-[8%]", className: "py-2 px-2" },
-  { label: "触发与现状", colClassName: "w-[21%]", className: "py-2 pl-2 pr-4" },
+  { label: "触发与现状", colClassName: "w-[19%]", className: "py-2 pl-2 pr-4" },
   { label: "预计净赚", colClassName: "w-[8%]", className: "py-2 px-2" },
   { label: "保证金·持仓", colClassName: "w-[12%]", className: "py-2 px-2" },
   { label: "刷量效率", colClassName: "w-[8%]", className: "py-2 px-2" },
   { label: "净赚效率", colClassName: "w-[8%]", className: "py-2 px-2" },
-  { label: "预期时薪", title: "扣费后预期每小时净收益（$/h），同单位直比用于 AB 组槽位调度（15% 防震荡缓冲）", colClassName: "w-[7%]", className: "py-2 px-2" },
+  { label: "预期时薪", title: "扣费后预期每小时净收益（$/h），同单位直比用于 AB 组槽位调度（15% 防震荡缓冲）", colClassName: "w-[9%]", className: "py-2 px-2" },
   { label: "状态", colClassName: "w-[11%]", className: "py-2 pl-2 pr-3" },
 ];
 
@@ -154,10 +154,10 @@ export function PairSignalPanel({ bundle, activeTab, focusSymbol, onTabChange, n
 
     return (
       <div className="bg-ds-bg-2/75 border-b border-ds-line px-4 py-3 space-y-2.5">
-        <VerdictBanner tone={verdict.tone} className="flex flex-wrap items-center justify-between gap-2">
-          <span className="leading-relaxed">{verdict.text}</span>
+        <VerdictBanner tone={verdict.tone} className="flex items-center justify-between gap-3">
+          <span className="min-w-0 flex-1 leading-relaxed">{verdict.text}</span>
           {targetTab !== "arbiter" && (
-            <Button size="sm" variant="secondary" onClick={(e) => { e.stopPropagation(); onTabChange(targetTab, c.symbol); }}>
+            <Button size="sm" variant="secondary" className="shrink-0" onClick={(e) => { e.stopPropagation(); onTabChange(targetTab, c.symbol); }}>
               查看「{strategyKindShort(c.strategyKind)}」明细 →
             </Button>
           )}
@@ -250,21 +250,24 @@ export function PairSignalPanel({ bundle, activeTab, focusSymbol, onTabChange, n
 
   return (
     <div className="flex flex-col gap-3 h-full min-h-0">
-      <div className="flex flex-wrap items-center justify-between gap-3 pb-2 border-b border-ds-line">
+      <div className="flex items-center justify-between gap-3 pb-2 border-b border-ds-line">
         <div className="flex items-center gap-2.5 min-w-0">
-          <div className="text-base font-semibold text-ds-text-1">信号数据</div>
-          <Badge variant="tag" tone="neutral">{exA} ↔ {exB}</Badge>
+          <div className="text-base font-semibold text-ds-text-1 shrink-0">信号数据</div>
+          <Badge variant="tag" tone="neutral" className="truncate">{exA} ↔ {exB}</Badge>
           {updatedAt != null && (
-            <span className="text-xs text-ds-text-3 num whitespace-nowrap">更新于 {fmtClock(updatedAt)}</span>
+            <span className="text-xs text-ds-text-3 num whitespace-nowrap shrink-0">更新于 {fmtClock(updatedAt)}</span>
           )}
         </div>
-        <SegmentedControl ariaLabel="信号数据视图切换" options={tabOptions} value={effectiveTab} onChange={(v) => onTabChange(v as SignalTabKey, null)} />
+        <div className="shrink-0">
+          <SegmentedControl ariaLabel="信号数据视图切换" options={tabOptions} value={effectiveTab} onChange={(v) => onTabChange(v as SignalTabKey, null)} />
+        </div>
       </div>
 
       {effectiveTab === "arbiter" && (
         <div className="flex-1 min-h-0 flex flex-col gap-3">
           <div className="shrink-0 grid grid-cols-2 gap-3 lg:grid-cols-4">
             <StatCard
+              compact
               title="可开仓竞标"
               value={`${tierACount} / ${arbiter.rows.length}`}
               sub={
@@ -278,6 +281,7 @@ export function PairSignalPanel({ bundle, activeTab, focusSymbol, onTabChange, n
               }
             />
             <StatCard
+              compact
               title="当前榜首 / 持仓"
               value={topCandidate ? `${displaySymbol(topCandidate.symbol)} · ${strategyKindShort(topCandidate.strategyKind)}` : "暂无合格标的"}
               sub={
@@ -288,8 +292,8 @@ export function PairSignalPanel({ bundle, activeTab, focusSymbol, onTabChange, n
                   : "等待合格信号"
               }
             />
-            <StatCard title="跨策略调度规则" value="按时薪动态优先" sub="同单位 $/h 直比 · 15% 防震荡缓冲" />
-            <StatCard title="容器调度状态" value={arbiter.dispatchStatus} sub={pair.masterEnabled ? "总闸开 · 合格抢租约" : "总闸关 · 仅护仓"} />
+            <StatCard compact title="跨策略调度规则" value="按时薪动态优先" sub="同单位 $/h 直比 · 15% 防震荡缓冲" />
+            <StatCard compact title="容器调度状态" value={arbiter.dispatchStatus} sub={pair.masterEnabled ? "总闸开 · 合格抢租约" : "总闸关 · 仅护仓"} />
           </div>
 
           <SignalTableShell

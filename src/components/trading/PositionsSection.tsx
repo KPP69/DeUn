@@ -273,7 +273,7 @@ function PositionLegRow({
       className={`pos-grid px-4 py-2 border-t border-ds-line/55 bg-ds-bg-2 hover:bg-ds-hover/60 transition-colors text-xs${onClick ? " cursor-pointer" : ""}`}
     >
       {showQuote ? (
-        <div className="relative pl-3 min-w-0 overflow-hidden truncate">
+        <div className="relative pl-3 min-w-0 overflow-hidden truncate" title={`${venueLabel}${parsed?.quote ? ` ${parsed.quote}` : ""}`}>
           <span className="absolute left-0 top-0.5 bottom-0.5 w-0.5 rounded-full bg-ds-line-strong" />
           <span className="text-ds-text-1 font-medium">{venueLabel}</span>
           {parsed?.quote && <span className="text-ds-text-3 ml-1.5 text-[11px]">{parsed.quote}</span>}
@@ -292,7 +292,7 @@ function PositionLegRow({
         {legNotional && <span className="text-[11px] font-normal text-ds-text-3">{legNotional}</span>}
       </div>
       <div className="num leg-detail-grid min-w-0 overflow-hidden">
-        <span className="whitespace-nowrap min-w-0 overflow-hidden">
+        <span className="whitespace-nowrap min-w-0 overflow-hidden truncate" title={`${fmtPrice(p.entryPrice)} → ${fmtPrice(p.markPrice)}`}>
           <SplitPair
             left={fmtPrice(p.entryPrice)}
             right={fmtPrice(p.markPrice)}
@@ -353,7 +353,7 @@ function ManualProtectionTable({
             const isTp = tpslLabel(o, position) === "tp";
             return (
               <tr key={oid} className="[&>td]:border-b [&>td]:border-ds-line/60 last:[&>td]:border-b-0 text-[13px] text-ds-text-1">
-                <td className="py-1.5 pr-3 font-mono num whitespace-nowrap">{oid}</td>
+                <td className="py-1.5 pr-3 font-mono num whitespace-nowrap max-w-[200px] truncate" title={oid}>{oid}</td>
                 <td className="py-1.5 pr-3 whitespace-nowrap">
                   <Badge variant="tag" tone={isTp ? "up" : "down"}>{isTp ? "止盈" : "止损"}</Badge>
                 </td>

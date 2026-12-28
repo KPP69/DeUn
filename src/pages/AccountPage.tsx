@@ -32,7 +32,7 @@ const STATUS_META: Record<string, [string, "up" | "info" | "down" | "neutral"]> 
   disconnected: ["已断开", "neutral"],
 };
 const HEADERS = ["名称", "交易所", "状态", "权益", "可用", "操作"];
-const COL_WIDTHS: (number | string)[] = ["22%", "18%", "14%", "14%", "14%", "18%"];
+const COL_WIDTHS: (number | string)[] = ["20%", "18%", "14%", "14%", "14%", "20%"];
 
 /**
  * Permutation-invariant portfolio equity summary with `walletKey` deduplication.

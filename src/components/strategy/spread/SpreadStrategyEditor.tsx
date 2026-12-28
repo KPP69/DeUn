@@ -22,18 +22,16 @@ type SpreadKey = keyof SpreadParams;
 
 const BUILD_SPREAD_ROWS = (isAuto: boolean): ParamFieldSpec<SpreadKey>[][] => [
   [
-    { key: "maxPriceDiffBps", label: "最大价差保护", hint: "两所实时价差超过此值拒绝开仓，0 按默认 500", placeholder: "默认 500", unit: "bps" },
     isAuto
       ? { key: "autoPoolSize", label: "标的池上限", hint: "最多同时监控录制的共同标的数，0 为 200", placeholder: "默认 200", unit: "个", integerOnly: true }
       : { kind: "badge", id: "autoPoolSize", label: "标的池上限", unit: "个", hint: "仅自动模式生效，手动模式固定单一标的", badge: "不可用", tone: "warn" },
-  ],
-  [
     { key: "autoMinUpperBps", label: "上轨门槛", hint: "筛选标的的 90 分位上轨净空间下限，0 按默认 4", placeholder: "默认 4", unit: "bps" },
     { key: "autoMinLowerBps", label: "下轨门槛", hint: "筛选标的的 90 分位下轨净空间下限，0 按默认 4", placeholder: "默认 4", unit: "bps" },
     { kind: "badge", id: "bands", label: "轨线与中线", hint: "按近 24h 录制数据自动标定中线与上下轨", badge: "24h 自动标定", tone: "info" },
-    { key: "persistSec", label: "持续秒数", hint: "信号连续满足该时长才下单防毛刺，0 为不等待", placeholder: "默认 1", unit: "秒" },
   ],
   [
+    { key: "persistSec", label: "持续秒数", hint: "信号连续满足该时长才下单防毛刺，0 为不等待", placeholder: "默认 1", unit: "秒" },
+    { key: "maxPriceDiffBps", label: "最大价差保护", hint: "两所实时价差超过此值拒绝开仓，0 按默认 500", placeholder: "默认 500", unit: "bps" },
     { key: "legSlippageBps", label: "滑点保护", hint: "双腿 IOC 限价下单允许的最大滑点，0 按默认 15", placeholder: "默认 15", unit: "bps" },
     { key: "hedgeSlippageBps", label: "补平滑点", hint: "单腿成交后敞口补平的起始滑点，0 按默认 20", placeholder: "默认 20", unit: "bps" },
   ],

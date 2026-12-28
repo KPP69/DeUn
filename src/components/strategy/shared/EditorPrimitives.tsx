@@ -227,16 +227,16 @@ export function EditorActionBar({
 }) {
   return (
     <>
-      <div className="shrink-0 px-4 py-3 border-t border-ds-line bg-ds-panel flex flex-wrap items-center justify-between gap-4">
-        <div className="flex flex-wrap items-center gap-4">
+      <div className="shrink-0 px-4 py-3 border-t border-ds-line bg-ds-panel flex items-center justify-between gap-4">
+        <div className="flex flex-wrap items-center gap-4 min-w-0">
           {switches.map((sw) => (
-            <div key={sw.label} className="flex items-center gap-2">
+            <div key={sw.label} className="flex items-center gap-2 shrink-0">
               <Switch checked={sw.checked} onChange={sw.onChange} label={sw.label} />
-              <span className="text-xs text-ds-text-2">{sw.label}</span>
+              <span className="text-xs text-ds-text-2 whitespace-nowrap">{sw.label}</span>
             </div>
           ))}
         </div>
-        <div className="flex items-center gap-2">
+        <div className="flex items-center gap-2 shrink-0">
           <Button variant="secondary" onClick={onCancel} disabled={saving}>
             取消
           </Button>
@@ -538,11 +538,11 @@ export function StrategyEditorShell({
 
   return (
     <div className="max-h-full flex flex-col overflow-hidden rounded-ds-md border border-ds-line bg-ds-panel shadow-ds-card">
-      <div className="shrink-0 min-h-[55px] flex flex-wrap items-center justify-between gap-2 px-4 py-3 border-b border-ds-line">
-        <div className="flex items-center gap-2.5">
-          <div className="text-base font-semibold text-ds-text-1">{title}</div>
+      <div className="shrink-0 min-h-[55px] flex items-center justify-between gap-3 px-4 py-3 border-b border-ds-line">
+        <div className="flex items-center gap-2.5 min-w-0">
+          <div className="text-base font-semibold text-ds-text-1 shrink-0">{title}</div>
           {exA && exB && (
-            <Badge tone="neutral">
+            <Badge tone="neutral" className="truncate">
               {exAName} ↔ {exBName}
             </Badge>
           )}
@@ -551,6 +551,7 @@ export function StrategyEditorShell({
           <Button
             variant="secondary"
             size="sm"
+            className="shrink-0"
             loading={analyzing}
             disabled={analyzeDisabled}
             onClick={() => (isDirty ? onPromptAnalyze() : onAnalyze(instance))}

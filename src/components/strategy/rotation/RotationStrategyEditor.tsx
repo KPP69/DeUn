@@ -37,6 +37,8 @@ const ROTATION_ROWS: ParamFieldSpec<RotationNumericParamKey>[][] = [
   [
     { key: "autoPoolSize", label: "标的池上限", hint: "参与费率排序的共同标的数量上限", unit: "个", integerOnly: true },
     { key: "minAprPct", label: "净年化门槛", hint: "扣减轮换手续费后的最低开仓年化", unit: "%" },
+    { key: "minCorridorPct", label: "开仓走廊下限", hint: "双腿强平距离下限，用于反推安全杠杆", unit: "%" },
+    { key: "protectLiqBufferPct", label: "防强平缓冲", hint: "保护止损单距强平价向内预留的缓冲", unit: "%" },
   ],
   [
     { key: "entryEdgeBps", label: "开仓基差优势", hint: "开仓需相对基差中线占优的最低点数", unit: "bps" },
@@ -50,8 +52,6 @@ const ROTATION_ROWS: ParamFieldSpec<RotationNumericParamKey>[][] = [
     { key: "takeProfitMinUsd", label: "止盈最低净赚", hint: "净浮盈达到此金额触发提前止盈，0 关闭", unit: "USD" },
   ],
   [
-    { key: "minCorridorPct", label: "开仓走廊下限", hint: "双腿强平距离下限，用于反推安全杠杆", unit: "%" },
-    { key: "protectLiqBufferPct", label: "防强平缓冲", hint: "保护止损单距强平价向内预留的缓冲", unit: "%" },
     { key: "cooldownSeconds", label: "轮换冷却", hint: "平仓或修复结束后进入下轮扫描间隔", unit: "秒" },
   ],
 ];
@@ -198,21 +198,21 @@ export default function RotationStrategyEditor({
       kind: "custom",
       id: "makerLegMode",
       node: (
-        <div className="flex flex-col justify-between">
+        <div className="h-full flex flex-col justify-between">
           <div>
             <label className="block text-xs font-medium text-ds-text-1">Maker 挂单腿</label>
             <p className="text-xs leading-snug text-ds-text-3 mt-0.5 mb-1">优先以 Post-Only 挂单执行的一侧</p>
+            {legacyMakerWarning && (
+              <span className="mb-1 block text-xs text-ds-warn">
+                当前配置「{legacyMakerWarning}」，建议改选「自动低费腿」或「双腿吃单 IOC」
+              </span>
+            )}
           </div>
           <SelectDropdown
             options={makerLegOptions}
             value={rotDraft.makerLegMode}
             onChange={(v) => patchRot({ makerLegMode: v as MakerLegMode })}
           />
-          {legacyMakerWarning && (
-            <span className="mt-1 block text-xs text-ds-warn">
-              当前配置「{legacyMakerWarning}」，建议改选「自动低费腿」或「双腿吃单 IOC」
-            </span>
-          )}
         </div>
       ),
     },
