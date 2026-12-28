@@ -1513,9 +1513,12 @@ impl ArcusAdapter {
             }
             let px = f64_from(&f["price"]);
             let sz = f64_from(&f["size"]);
-            if px > 0.0 && sz > 0.0 {
-                notional += px * sz;
-                qty += sz;
+            if px.is_finite() && px > 0.0 && sz.is_finite() && sz > 0.0 {
+                let prod = px * sz;
+                if prod.is_finite() {
+                    notional += prod;
+                    qty += sz;
+                }
             }
         }
         Ok((qty > 0.0)

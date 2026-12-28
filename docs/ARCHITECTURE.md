@@ -6,13 +6,13 @@
 
 | 目录 | 职责 |
 | --- | --- |
-| `src/pages/` | 5 个固定业务页（`React.lazy` 按路由懒加载，主 JS gzip `~75.6 kB`） |
+| `src/pages/` | 5 个固定业务页（`React.lazy` 按路由懒加载，主 JS gzip `~86 kB`） |
 | `src/components/ui/` | 基础组件库（原生控件边界由 `src/__tests__/gates.test.ts` 守门） |
 | `src/components/` | 壳层、控制台与业务子组件（`strategy/shared/` 公共壳层 + `strategy/spread/`、`strategy/rotation/` 严格隔离） |
 | `src/hooks/` | `useLiveStream`（5 Hz BBO `market://books`）、`useTradingData`、`useStrategies`、`useKeyedAction`、`useWindowCloseGuard` |
 | `src/store/` | Zustand 全局状态（含 `useStrategyStore`）与切页表单草稿持久化 |
 | `src/lib/` | Tauri IPC（`tauri.ts`）、类型定义（`types.ts` + `generated/` 由 `ts-rs` 导出 39 个 Rust→TS DTO 绑定）、格式化（`format.ts`） |
-| `src/__tests__/` | 全仓前端静态门禁（`gates.test.ts`） |
+| `src/__tests__/` | 全仓前端静态门禁（`gates.test.ts`）与回归测试（`pr4_regressions.test.ts`、`wave78Regression.test.ts` 等 27 个测试文件） |
 
 ### 后端（`src-tauri/`，Rust + Tauri v2 + SQLite WAL）
 
@@ -31,7 +31,7 @@
 | `src-tauri/src/execution/` | 唯一写路径、`PlaceIntent::{ioc, post_only}` 构造器、保证金硬熔断（`validate_pre_trade_margin_cap`）与 `hedge.rs` |
 | `src-tauri/src/strategy/` | `common.rs`（零隔离违反共享内核：`LegLiveSnapshot` / 合约符号解析 / 租约释放）、`runtime/`（`RoundLockOutcome`）、`rescue/`、`spread/` 与 `rotation/`（严格零交叉导入） |
 | `src-tauri/src/commands/` | Tauri IPC 薄封装（42 命令，统一 `camelCase` DTO） |
-| `src-tauri/tests/` | `gates.rs`（32 项静态架构门禁）、`integration.rs`、`formal_invariants.rs`（`INV-1..36` + 6 项红队数学不变量 + Kani 钩子） |
+| `src-tauri/tests/` | `gates.rs`（静态架构门禁）、`integration.rs`、`formal_invariants.rs`（`INV-1..36` + 6 项红队数学不变量 + Kani 钩子）、`perf_stress.rs` |
 
 ## 二、核心数据流
 

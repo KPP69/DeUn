@@ -1520,17 +1520,6 @@ fn static_structural_root_cause_invariants_gate() {
             "{rel} must handle balance-only WS frames via AccountWsLifecycle::patch_ws_balance_live"
         );
     }
-    // Fill-only WS paths must route through `publish_ws_estimated_live` to preserve degraded status.
-    for venue in ["arch", "popdex"] {
-        let rel = format!("venues/{venue}/account_ws.rs");
-        let raw = fs::read_to_string(src_dir.join(&rel)).expect(&rel);
-        let prod = strip_comments(&strip_test_code(&raw));
-        assert!(
-            prod.contains("publish_ws_estimated_live("),
-            "{rel} must handle fill-only WS frames via AccountWsLifecycle::publish_ws_estimated_live"
-        );
-    }
-
     // 2) `strategy/runtime/mod.rs` must delegate manual close accounting to `OpenRound::settle_manual_close`.
     let runtime_raw = fs::read_to_string(src_dir.join("strategy/runtime/mod.rs"))
         .expect("read strategy/runtime/mod.rs");

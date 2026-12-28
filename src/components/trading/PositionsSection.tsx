@@ -665,29 +665,46 @@ function ManualGroupCard({
                       onClick={() => onToggleExpand(key)}
                       onKeyDown={(e) => toggleKeyDown(e, () => onToggleExpand(key), true)}
                       rightDetailCol={
-                        <span
-                          className="block min-w-0 overflow-hidden truncate text-[11px] text-ds-text-3"
-                          onClick={(e) => {
-                            if (hasProt && act) {
+                        hasProt && act ? (
+                          <span
+                            role="button"
+                            tabIndex={0}
+                            className="block w-full min-w-0 overflow-hidden truncate text-left text-[11px] text-ds-text-3 cursor-pointer hover:text-ds-text-2 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ds-accent rounded-xs"
+                            onClick={(e) => {
                               e.stopPropagation();
                               onProtect(p);
+                            }}
+                            onKeyDown={(e) => {
+                              if (e.key === "Enter" || e.key === " ") {
+                                e.stopPropagation();
+                                e.preventDefault();
+                                onProtect(p);
+                              }
+                            }}
+                            title={`SL ${prot.sl != null ? fmtPrice(prot.sl) : "—"} · TP ${prot.tp != null ? fmtPrice(prot.tp) : "—"}（点击编辑止盈止损）`}
+                          >
+                            SL <span className="text-ds-down">{prot.sl != null ? fmtPrice(prot.sl) : "—"}</span> · TP{" "}
+                            <span className="text-ds-up">{prot.tp != null ? fmtPrice(prot.tp) : "—"}</span>
+                          </span>
+                        ) : (
+                          <span
+                            className="block min-w-0 overflow-hidden truncate text-[11px] text-ds-text-3"
+                            title={
+                              hasProt
+                                ? `SL ${prot.sl != null ? fmtPrice(prot.sl) : "—"} · TP ${prot.tp != null ? fmtPrice(prot.tp) : "—"}`
+                                : undefined
                             }
-                          }}
-                          title={
-                            hasProt
-                              ? `SL ${prot.sl != null ? fmtPrice(prot.sl) : "—"} · TP ${prot.tp != null ? fmtPrice(prot.tp) : "—"}（点击编辑止盈止损）`
-                              : undefined
-                          }
-                        >
-                          {hasProt ? (
-                            <>
-                              SL <span className="text-ds-down">{prot.sl != null ? fmtPrice(prot.sl) : "—"}</span> · TP{" "}
-                              <span className="text-ds-up">{prot.tp != null ? fmtPrice(prot.tp) : "—"}</span>
-                            </>
-                          ) : (
-                            "无保护单"
-                          )}
-                        </span>
+                          >
+                            {hasProt ? (
+                              <>
+                                SL <span className="text-ds-down">{prot.sl != null ? fmtPrice(prot.sl) : "—"}</span> · TP{" "}
+                                <span className="text-ds-up">{prot.tp != null ? fmtPrice(prot.tp) : "—"}</span>
+                              </>
+                            ) : (
+                              "无保护单"
+                            )}
+                          </span>
+                        )
                       }
                       actionCol={
                         <div className="flex items-center gap-1 whitespace-nowrap min-w-0 overflow-hidden" onClick={(e) => e.stopPropagation()}>

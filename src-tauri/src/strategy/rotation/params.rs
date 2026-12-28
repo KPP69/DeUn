@@ -140,8 +140,8 @@ impl RotationParams {
             return Err("净年化门槛超出合理范围".into());
         }
         check_fin(self.cooldown_seconds, "轮换冷却")?;
-        if self.cooldown_seconds < 0.0 {
-            return Err("轮换冷却不能为负数".into());
+        if !(0.0..=86_400.0).contains(&self.cooldown_seconds) {
+            return Err("轮换冷却必须在 0 ~ 86400 秒之间".into());
         }
         check_fin(self.min_corridor_pct, "开仓走廊下限")?;
         check_fin(self.protect_liq_buffer_pct, "防强平缓冲")?;
@@ -245,6 +245,27 @@ mod tests {
         assert_eq!(parsed.auto_pool_size, 25);
         assert_eq!(parsed.min_apr_pct, 12.5);
         assert_eq!(parsed.maker_leg_mode, MakerLegMode::BothMaker);
+    }
+
+    #[test]
+    fn rejects_excessive_cooldown_seconds() {
+        let huge = RotationParams {
+            cooldown_seconds: 1e16,
+            ..Default::default()
+        };
+        assert!(huge.validate().is_err(), "cooldown_seconds > 86400 must be rejected");
+
+        let neg = RotationParams {
+            cooldown_seconds: -1.0,
+            ..Default::default()
+        };
+        assert!(neg.validate().is_err(), "negative cooldown_seconds must be rejected");
+
+        let max_ok = RotationParams {
+            cooldown_seconds: 86_400.0,
+            ..Default::default()
+        };
+        assert!(max_ok.validate().is_ok(), "cooldown_seconds == 86400 must be accepted");
     }
 
 }

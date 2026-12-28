@@ -524,7 +524,7 @@ pub fn step(
             if had_active {
                 next.cycle_count = next.cycle_count.saturating_add(1);
             }
-            next.resume_at_ms = Some(now_ms + (params.cooldown_seconds.max(0.0) * 1000.0) as i64);
+            next.resume_at_ms = Some(now_ms.saturating_add((params.cooldown_seconds.clamp(0.0, 86_400.0) * 1000.0) as i64));
             next.last_reason = Some(reason.clone());
             cmds.push(RotationCommand::Log(format!(
                 "单腿修复完成，进入冷却: {reason}"
@@ -621,8 +621,9 @@ pub fn step(
                 next.target_qty = None;
                 next.wait_started_ms = None;
                 next.reset_cycle_fields();
-                next.resume_at_ms =
-                    Some(now_ms + (params.cooldown_seconds.max(10.0) * 1000.0) as i64);
+                next.resume_at_ms = Some(
+                    now_ms.saturating_add((params.cooldown_seconds.clamp(10.0, 86_400.0) * 1000.0) as i64),
+                );
                 next.last_reason = Some(reason.clone());
                 cmds.push(RotationCommand::Log(format!(
                     "建仓中止，进入冷却: {reason}"
@@ -659,8 +660,9 @@ pub fn step(
                 next.wait_started_ms = None;
                 next.reset_cycle_fields();
                 next.cycle_count += 1;
-                next.resume_at_ms =
-                    Some(now_ms + (params.cooldown_seconds.max(0.0) * 1000.0) as i64);
+                next.resume_at_ms = Some(
+                    now_ms.saturating_add((params.cooldown_seconds.clamp(0.0, 86_400.0) * 1000.0) as i64),
+                );
                 next.last_reason = Some("持仓已归零（可能触发保护单），进入冷却".into());
                 cmds.push(RotationCommand::RecordCycle {
                     reason: "external_flat".into(),
@@ -770,7 +772,13 @@ pub fn step(
             let exit_funding_usd = legs
                 .settled_funding_usd
                 .filter(|v| v.is_finite())
-                .unwrap_or(legs.accrued_funding_usd);
+                .unwrap_or_else(|| {
+                    if legs.accrued_funding_usd.is_finite() {
+                        legs.accrued_funding_usd
+                    } else {
+                        0.0
+                    }
+                });
             let notional = legs.qty_a.abs() * legs.mark_px;
             let buffer_usd = notional * (params.tp_buffer_bps / 10_000.0);
             let net_after_costs_usd = match (legs.has_executable_close_pnl, legs.executable_close_pnl_usd) {
@@ -978,8 +986,9 @@ pub fn step(
                 next.reset_cycle_fields();
                 next.cycle_count += 1;
                 next.close_reason = None;
-                next.resume_at_ms =
-                    Some(now_ms + (params.cooldown_seconds.max(0.0) * 1000.0) as i64);
+                next.resume_at_ms = Some(
+                    now_ms.saturating_add((params.cooldown_seconds.clamp(0.0, 86_400.0) * 1000.0) as i64),
+                );
                 let is_short_key = !reason.is_empty()
                     && reason
                         .bytes()

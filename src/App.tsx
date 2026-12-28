@@ -1,4 +1,4 @@
-import { Suspense, lazy, useEffect } from "react";
+import { Suspense, lazy, useEffect, useRef } from "react";
 import AppShell from "./components/AppShell";
 import ErrorBoundary from "./components/ErrorBoundary";
 import PageState from "./components/PageState";
@@ -142,9 +142,16 @@ export default function App() {
     void useAccountStore.getState().fetchAll();
   }, []);
 
+  const hashInitializedRef = useRef(false);
+
   useEffect(() => {
     const initHash = window.location.hash.replace(/^#\/?/, "");
-    if ((PAGE_KEYS as string[]).includes(initHash)) setPage(initHash as PageKey);
+    if ((PAGE_KEYS as string[]).includes(initHash)) {
+      setPage(initHash as PageKey);
+    } else {
+      window.history.replaceState(null, "", `#/${useAppStore.getState().page}`);
+    }
+    hashInitializedRef.current = true;
     const onHashChange = () => {
       const h = window.location.hash.replace(/^#\/?/, "");
       if (!(PAGE_KEYS as string[]).includes(h)) return;
@@ -159,6 +166,7 @@ export default function App() {
   }, [setPage, requestPageChange]);
 
   useEffect(() => {
+    if (!hashInitializedRef.current) return;
     window.history.replaceState(null, "", `#/${page}`);
   }, [page]);
 

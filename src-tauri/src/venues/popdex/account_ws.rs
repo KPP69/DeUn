@@ -83,7 +83,7 @@ impl PopdexAdapter {
                                 entry.available_usd = avail;
                             }
                             meta.apply_to(entry, latency_ms);
-                            Some(entry.clone())
+                            crate::venues::common::WsLivePatch::Publish(Box::new(entry.clone()))
                         } else {
                             let live = crate::core::types::AccountLive {
                                 account_id: self.account_id.clone(),
@@ -102,7 +102,7 @@ impl PopdexAdapter {
                                 ts: meta.ts,
                             };
                             map.insert(self.account_id.clone(), live.clone());
-                            Some(live)
+                            crate::venues::common::WsLivePatch::Publish(Box::new(live))
                         }
                     });
                 } else {
@@ -179,7 +179,7 @@ impl PopdexAdapter {
                     let latency_ms = crate::venues::common::latency_ms_from(&self.last_rest_rtt);
                     self.patch_ws_balance_live(rest_ok, |map, meta| {
                         if !self.reconcile.accept_snapshot(&self.account_id, recv) {
-                            return None;
+                            return crate::venues::common::WsLivePatch::Skip;
                         }
                         self.reconcile.note_ws_position_snapshot(&self.account_id, recv);
                         let (eq, avail, pnl_sum, positions) = {
@@ -220,7 +220,7 @@ impl PopdexAdapter {
                             entry.positions = positions;
                             entry.pnl_usd = Some(pnl_sum);
                             meta.apply_to(entry, latency_ms);
-                            Some(entry.clone())
+                            crate::venues::common::WsLivePatch::Publish(Box::new(entry.clone()))
                         } else {
                             let live = crate::core::types::AccountLive {
                                 account_id: self.account_id.clone(),
@@ -239,7 +239,7 @@ impl PopdexAdapter {
                                 ts: meta.ts,
                             };
                             map.insert(self.account_id.clone(), live.clone());
-                            Some(live)
+                            crate::venues::common::WsLivePatch::Publish(Box::new(live))
                         }
                     });
                 } else {
@@ -604,5 +604,78 @@ mod tests {
         assert_eq!(entry.positions.len(), 1, "fail-closed frame must not drop BTCUSDT");
         assert_eq!(entry.positions[0].symbol, "BTCUSDT");
         assert!((entry.positions[0].qty - 0.5).abs() < 1e-9);
+    }
+
+    #[test]
+    fn stale_position_frame_rejected_by_watermark_preserves_fill_derived_position() {
+        let adapter = test_adapter();
+        adapter.running.store(true, std::sync::atomic::Ordering::SeqCst);
+        adapter.rest_ok.store(true, std::sync::atomic::Ordering::SeqCst);
+
+        // Seed stale snapshot with 0 positions and newer fill-derived live position (qty 1.0).
+        {
+            let mut snap = crate::core::util::lock_recover(&adapter.snapshot);
+            snap.equity_usd = 5000.0;
+            snap.positions.clear();
+        }
+        {
+            let fill_pos = crate::core::types::LivePosition {
+                symbol: "BTCUSDT".to_string(),
+                side: "long".to_string(),
+                qty: 1.0,
+                entry_price: 90000.0,
+                mark_price: 90100.0,
+                unrealized_pnl: 100.0,
+                liquidation_price: Some(80000.0),
+                margin_used: Some(9000.0),
+                is_isolated: Some(false),
+                leverage: Some(10.0),
+                cum_funding_usd: None,
+            };
+            let live = crate::venues::common::test_support::test_live(
+                &adapter.account_id,
+                &adapter.id,
+                "USDT",
+                5000.0,
+                vec![fill_pos],
+            );
+            adapter.live.write().unwrap().insert(adapter.account_id.clone(), live);
+        }
+
+        // Advance fill watermark into the future so any current WS position frame is rejected as stale.
+        let future = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        adapter.reconcile.note_fill_at(&adapter.account_id, future);
+        let mut rx = adapter.bus.subscribe();
+
+        // Send a stale WS position frame trying to overwrite BTCUSDT qty to 0.25.
+        let stale_frame = serde_json::json!({
+            "arg": { "walletId": adapter.wallet_hex, "topic": "position" },
+            "data": [{
+                "category": "Futures",
+                "symbol": "BTCUSDT",
+                "holdQty": "0.25",
+                "positionSide": "Long",
+                "avgOpenPrice": "90000",
+                "markPrice": "90100",
+                "unPnl": "25.0",
+                "liquidationPrice": "80000",
+                "initialMargin": "2250",
+                "symbolLeverage": "10",
+                "marginMode": "Cross"
+            }]
+        })
+        .to_string();
+        adapter.on_ws_text(&stale_frame).expect("stale frame ok");
+
+        // Must NOT call fallback publish_live or overwrite fill-derived self.live position.
+        assert!(rx.try_recv().is_err(), "watermark-rejected position frame must not publish AccountLive");
+        let live = adapter.live.read().unwrap();
+        let entry = live.get(&adapter.account_id).expect("live entry preserved");
+        assert_eq!(entry.positions.len(), 1);
+        assert_eq!(entry.positions[0].symbol, "BTCUSDT");
+        assert!(
+            (entry.positions[0].qty - 1.0).abs() < 1e-9,
+            "fill-derived qty 1.0 must not be overwritten by stale snapshot"
+        );
     }
 }

@@ -1669,15 +1669,6 @@ pub async fn bump_and_flatten_leg(
     .await
 }
 
-/// Cancel one order and wait for the result. `order_id` is the
-/// exchange oid (from the open-orders list) or a cloid. Returns the
-/// merged record: Canceled, Filled (the cancel lost the race),
-/// PartiallyFilled-then-Canceled (status Canceled with fills), or
-/// Unresolved when the outcome could not be confirmed. Only a
-/// cancel that was never attempted (no key, bad symbol) is `Err`.
-/// Atomically submit a paired `(SL, TP)` protection bracket on venues where
-/// `capabilities().atomic_tpsl_pair == true` (Arcus), or fall back to two
-/// independent `place_order` calls on all other venues.
 /// Cancel a non-terminal TPSL leg during pair compensation, optionally logging a
 /// sanitized warning with `warn_context` if the cancel fails.
 async fn compensate_cancel_leg(
@@ -2450,12 +2441,12 @@ pub async fn cancel_order(
 }
 
 /// Cancel all non-terminal orders on `(account_id, symbol)` regardless of
-/// `origin` (including post-restart `"manual"` imports from `merge_open_orders`).
+/// `origin` (including post-restart `"manual"` imports from `merge_open_orders`),
+/// returning `(attempted, all_ok)`.
 /// When `include_protect` is `false`, protective trigger orders (`tpsl.is_some()`,
 /// `trigger_px.is_some()`, `is_position_tpsl`, or `origin.starts_with("protect:")`)
 /// are excluded so pre-close / pre-reconcile / manual-close calls never strip SL/TP
 /// protection. When `include_protect` is `true`, all non-terminal orders are canceled.
-/// Cancel all matching open orders on `(account_id, symbol)` and return `(attempted, all_ok)`.
 pub async fn cancel_open_orders_for_leg_with_status(
     deps: &ExecDeps,
     account_id: &str,

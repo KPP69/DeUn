@@ -17,21 +17,6 @@
         },
         {
           "path": "$EXE/data/**"
-        },
-        {
-          "path": "$APPCONFIG/**"
-        },
-        {
-          "path": "$APPLOCALDATA/**"
-        },
-        {
-          "path": "$APPDATA/**"
-        },
-        {
-          "path": "$APPLOG/**"
-        },
-        {
-          "path": "$RESOURCE/**"
         }
       ]
     }

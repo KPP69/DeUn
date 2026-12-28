@@ -149,7 +149,7 @@ pub fn run() {
             }
             // Note: per-account balance/positions/open-orders/unresolved reconciliation
             // now runs inside the unified `reconcile::run_account_reconcile_loop` per
-            // connected account (20s healthy / 1s or 1.05s degraded + orders every 5 ticks).
+            // connected account (30s active / 120s idle when healthy; 1s or 1.05s degraded + orders every 5 ticks).
             // Portable WebView2 cache: the main window is created here (not
             // from the static `windows` array in tauri.conf.json) so its
             // user-data directory can be forced to exe-adjacent

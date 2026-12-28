@@ -1225,6 +1225,16 @@ mod tests {
 }
 
 
+/// Outcome returned by a `AccountWsLifecycle::patch_ws_balance_live` closure.
+pub(crate) enum WsLivePatch {
+    /// Publish the patched live snapshot directly.
+    Publish(Box<crate::core::types::AccountLive>),
+    /// No existing live entry was present; fall back to `ws_publish_live`.
+    FallbackPublish,
+    /// Frame was intentionally skipped (e.g. stale watermark); do not publish.
+    Skip,
+}
+
 /// Metadata computed by `AccountWsLifecycle::patch_ws_balance_live` for balance-only WS frames.
 /// Preserves `degraded` and `last_error` instead of falsely declaring full WS recovery.
 #[derive(Clone, Debug)]
@@ -1252,7 +1262,7 @@ impl WsBalanceLiveMeta {
 }
 
 /// Shared private-WS disconnect / degrade / health-tick / heartbeat lifecycle
-/// across all 4 venue `account_ws` adapters (eliminates 4x identical state-machine code).
+/// across all 5 venue `account_ws` modules (7 canonical venues).
 pub(crate) trait AccountWsLifecycle {
     fn ws_state_lock(&self) -> &Mutex<AccountWsState>;
     fn live_map_ref(&self) -> &std::sync::RwLock<HashMap<String, crate::core::types::AccountLive>>;
@@ -1426,7 +1436,7 @@ pub(crate) trait AccountWsLifecycle {
         F: FnOnce(
             &mut HashMap<String, crate::core::types::AccountLive>,
             WsBalanceLiveMeta,
-        ) -> Option<crate::core::types::AccountLive>,
+        ) -> WsLivePatch,
     {
         if !self.ws_running_flag().load(Ordering::Acquire) {
             return;
@@ -1462,10 +1472,14 @@ pub(crate) trait AccountWsLifecycle {
             };
             patch(&mut map, meta)
         };
-        if let Some(live) = published {
-            self.ws_bus_ref().publish(crate::bus::AppEvent::AccountLive(live));
-        } else {
-            self.ws_publish_live(source_static);
+        match published {
+            WsLivePatch::Publish(live) => {
+                self.ws_bus_ref().publish(crate::bus::AppEvent::AccountLive(*live));
+            }
+            WsLivePatch::FallbackPublish => {
+                self.ws_publish_live(source_static);
+            }
+            WsLivePatch::Skip => {}
         }
     }
 
@@ -1616,7 +1630,7 @@ macro_rules! impl_account_ws_lifecycle {
 }
 pub(crate) use impl_account_ws_lifecycle;
 
-/// Shared runtime state embedded in all 4 venue adapters via `Deref<Target = VenueBase>`.
+/// Shared runtime state embedded in all venue adapters (7 canonical venues) via `Deref<Target = VenueBase>`.
 /// Public so `pub struct *Adapter` can expose `impl Deref<Target = VenueBase>` without `E0446`;
 /// all fields remain crate-private.
 pub struct VenueBase {
@@ -2165,7 +2179,7 @@ pub(crate) enum PrivateWsPing {
 }
 
 /// Unified private account WebSocket driver contract implemented by all 4
-/// venue `account_ws` modules (eliminates 4x identical reconnect / select /
+/// venue `account_ws` modules (eliminates duplicate reconnect / select /
 /// heartbeat / zombie / RPC-hub loops).
 #[async_trait::async_trait]
 pub(crate) trait PrivateWsHandler:
@@ -2879,10 +2893,12 @@ mod rest_poll_backoff_tests {
         let mut rx = ws.bus.subscribe();
 
         ws.patch_ws_balance_live(false, |map, meta| {
-            let entry = map.get_mut("acc-contract")?;
+            let Some(entry) = map.get_mut("acc-contract") else {
+                return WsLivePatch::Skip;
+            };
             entry.equity_usd = 1050.0;
             meta.apply_to(entry, Some(42));
-            Some(entry.clone())
+            WsLivePatch::Publish(Box::new(entry.clone()))
         });
 
         assert!(ws.ws_state.lock().unwrap().degraded, "balance-only frame must not clear degraded");

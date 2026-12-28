@@ -7,7 +7,8 @@ import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { computeMultiSelectClear } from "../components/ui/MultiSelectDropdown";
 import { summarizeGroupMetrics } from "../components/trading/PositionsSection";
-import type { PositionRow } from "../hooks/useTradingData";
+import { runFillsAndRecordsRefresh, type PositionRow } from "../hooks/useTradingData";
+import { shouldSkipMarketSearchTick } from "../hooks/useMarketSearch";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 
@@ -63,13 +64,56 @@ describe("Wave 7-8 frontend regressions", () => {
     expect(src).toContain("bg-ds-bg border-ds-line-strong");
   });
 
-  it("useTradingData debounced WS-fill refresh sets fillsError/strategyRecordsError per-call via Promise.allSettled", () => {
-    const src = readFileSync(
-      resolve(HERE, "../hooks/useTradingData.ts"),
-      "utf-8",
-    );
-    expect(src).toContain("void Promise.allSettled(tasks);");
-    expect(src).toContain("setFillsError(message);");
-    expect(src).toContain("setStrategyRecordsError(message);");
+  it("runFillsAndRecordsRefresh preserves recordsErr when listOrderRecords fails and listOrderFills succeeds (F1)", async () => {
+    const errors: Array<string | null> = [];
+    const fillsSeen: number[][] = [];
+    const recordsSeen: number[][] = [];
+
+    await runFillsAndRecordsRefresh({
+      fetchRecords: () => Promise.reject(new Error("records DB timeout")),
+      fetchFills: () => Promise.resolve([1, 2]),
+      isCurrent: () => true,
+      onRecords: (r) => recordsSeen.push(r),
+      onFills: (f) => fillsSeen.push(f),
+      onError: (label, e) => `${label}: ${(e as Error).message}`,
+      onFillsError: (err) => errors.push(err),
+    });
+
+    expect(recordsSeen).toEqual([]);
+    expect(fillsSeen).toEqual([[1, 2]]);
+    expect(errors).toEqual(["订单记录: records DB timeout"]);
+  });
+
+  it("runFillsAndRecordsRefresh clears fillsError only when both succeed and ignores stale generations (F1)", async () => {
+    const errors: Array<string | null> = [];
+    await runFillsAndRecordsRefresh({
+      fetchRecords: () => Promise.resolve(["r1"]),
+      fetchFills: () => Promise.resolve(["f1"]),
+      isCurrent: () => true,
+      onRecords: () => {},
+      onFills: () => {},
+      onError: () => "err",
+      onFillsError: (err) => errors.push(err),
+    });
+    expect(errors).toEqual([null]);
+
+    const staleErrors: Array<string | null> = [];
+    await runFillsAndRecordsRefresh({
+      fetchRecords: () => Promise.reject(new Error("late")),
+      fetchFills: () => Promise.resolve([]),
+      isCurrent: () => false,
+      onRecords: () => {},
+      onFills: () => {},
+      onError: () => "late",
+      onFillsError: (err) => staleErrors.push(err),
+    });
+    expect(staleErrors).toEqual([]);
+  });
+
+  it("shouldSkipMarketSearchTick prevents catalog tick from preempting an in-flight fresh search (F2)", () => {
+    expect(shouldSkipMarketSearchTick("tick", true)).toBe(true);
+    expect(shouldSkipMarketSearchTick("tick", false)).toBe(false);
+    expect(shouldSkipMarketSearchTick("fresh", true)).toBe(false);
+    expect(shouldSkipMarketSearchTick("fresh", false)).toBe(false);
   });
 });

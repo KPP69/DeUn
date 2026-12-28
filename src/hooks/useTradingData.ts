@@ -419,7 +419,35 @@ const positionsEqual = (a: PositionRow[], b: PositionRow[]): boolean =>
 
 export type TradingSegment = "positions" | "open" | "records" | "fills";
 
-export function sameTodaySummary(a: TodayTradingSummary | null, b: TodayTradingSummary | null): boolean {
+export async function runFillsAndRecordsRefresh<TRecord, TFill>(opts: {
+  fetchRecords: () => Promise<TRecord>;
+  fetchFills: () => Promise<TFill>;
+  isCurrent: () => boolean;
+  onRecords: (next: TRecord) => void;
+  onFills: (next: TFill) => void;
+  onError: (label: string, err: unknown) => string;
+  onFillsError: (err: string | null) => void;
+}): Promise<void> {
+  let recordsErr: string | null = null;
+  let fillsErr: string | null = null;
+  await Promise.all([
+    opts.fetchRecords().then((next) => {
+      if (opts.isCurrent()) opts.onRecords(next);
+    }).catch((e) => {
+      recordsErr = opts.onError("订单记录", e);
+    }),
+    opts.fetchFills().then((next) => {
+      if (opts.isCurrent()) opts.onFills(next);
+    }).catch((e) => {
+      fillsErr = opts.onError("成交明细", e);
+    }),
+  ]);
+  if (opts.isCurrent()) {
+    opts.onFillsError(fillsErr ?? recordsErr);
+  }
+}
+
+function sameTodaySummary(a: TodayTradingSummary | null, b: TodayTradingSummary | null): boolean {
   if (a === b) return true;
   if (!a || !b) return false;
   return (
@@ -458,10 +486,19 @@ export function useTradingData(activeSegment: TradingSegment = "positions") {
   const labelOf = (accountId: string) => accounts.find((a) => a.id === accountId)?.label ?? accountId;
 
   const { schemas } = useVenueSchemas();
-  const tradable = new Set((schemas ?? []).filter((s) => s.capabilities.trading).map((s) => s.id));
-  const tradableKey = [...tradable].sort().join(",");
-  const tradeAccounts = accounts.filter((a) => tradable.has(a.exchangeId));
-  const accountIdsKey = tradeAccounts.map((a) => a.id).sort().join(",");
+  const tradable = useMemo(
+    () => new Set((schemas ?? []).filter((s) => s.capabilities.trading).map((s) => s.id)),
+    [schemas],
+  );
+  const tradableKey = useMemo(() => [...tradable].sort().join(","), [tradable]);
+  const tradeAccounts = useMemo(
+    () => accounts.filter((a) => tradable.has(a.exchangeId)),
+    [accounts, tradable],
+  );
+  const accountIdsKey = useMemo(
+    () => tradeAccounts.map((a) => a.id).sort().join(","),
+    [tradeAccounts],
+  );
 
   const pollStartedAtRef = useRef(0);
   const lastWsFillTriggerAtRef = useRef(0);
@@ -679,24 +716,19 @@ export function useTradingData(activeSegment: TradingSegment = "positions") {
         ];
         if (activeSegmentRef.current === "fills" || visitedFillsRef.current) {
           tasks.push(
-            api.listOrderRecords({ limit: 200 }).then((next) => {
-              if (!unmountedRef.current && gen === fillsGenRef.current) {
+            runFillsAndRecordsRefresh({
+              fetchRecords: () => api.listOrderRecords({ limit: 200 }),
+              fetchFills: () => api.listOrderFills({ limit: 200 }),
+              isCurrent: () => !unmountedRef.current && gen === fillsGenRef.current,
+              onRecords: (next) => {
                 setRecords((prev) => mergeRestRecords(prev, next, wsLatestByKeyRef.current, wsSeenAtRef.current, debounceStartedAt));
-              }
-            }).catch((e) => {
-              logDebounceErr("订单记录", e);
-            }),
-            api.listOrderFills({ limit: 200 }).then((next) => {
-              if (!unmountedRef.current && gen === fillsGenRef.current) {
+              },
+              onFills: (next) => {
                 setFills(next);
                 setFillsLoaded(true);
-                setFillsError(null);
-              }
-            }).catch((e) => {
-              const message = logDebounceErr("成交明细", e);
-              if (!unmountedRef.current && gen === fillsGenRef.current) {
-                setFillsError(message);
-              }
+              },
+              onError: logDebounceErr,
+              onFillsError: setFillsError,
             }),
           );
         }

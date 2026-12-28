@@ -489,6 +489,9 @@ pub fn executable_bbo_basis_bps(
     basis_bps(long_ask, short_bid)
 }
 
+/// Expected probability that a resting Maker leg falls back to Taker IOC.
+pub const MAKER_FALLBACK_PROB: f64 = 0.25;
+
 /// Role-aware round-trip execution depth cost `(effective_depth_bps, stress_4x_depth_bps)` for `qty`.
 ///
 /// - `stress_4x_depth_bps` is always the worst-case 4x Taker L2 sweep cost (used for corridor solvency).
@@ -497,10 +500,6 @@ pub fn executable_bbo_basis_bps(
 ///   adverse-selection reserve bounded in `[0.30, 1.50] bps` per leg).
 /// - When both legs are flagged as Maker (`BothMaker`), one leg fills passively and the other hedges
 ///   as Taker, priced conservatively as `0.70 * max(leg_a_taker, leg_b_taker) + 0.30 * min(...)`.
-///
-/// Expected probability that a resting Maker leg falls back to Taker IOC.
-pub const MAKER_FALLBACK_PROB: f64 = 0.25;
-
 pub fn role_aware_depth_cost_bps(
     long_asks: &[(f64, f64)],
     long_bids: &[(f64, f64)],

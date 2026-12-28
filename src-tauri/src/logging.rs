@@ -55,9 +55,19 @@ impl RollingWriter {
         let cur = self.dir.join("app.log");
         let prev = self.dir.join("app.log.1");
         let _ = std::fs::remove_file(&prev);
-        let _ = std::fs::rename(&cur, &prev);
+        let rotated = match std::fs::rename(&cur, &prev) {
+            Ok(()) => true,
+            Err(e) => {
+                eprintln!("[logging] rotate rename {cur:?} -> {prev:?} failed: {e}");
+                false
+            }
+        };
         self.file = OpenOptions::new().create(true).append(true).open(&cur).ok();
-        self.written = 0;
+        self.written = if rotated {
+            0
+        } else {
+            std::fs::metadata(&cur).map(|m| m.len()).unwrap_or(0)
+        };
     }
 }
 

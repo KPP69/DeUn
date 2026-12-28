@@ -12,7 +12,7 @@ import type {
 import { ROTATION_NUMERIC_KEYS } from "../components/strategy/rotation/validate";
 
 type StrategyUiView = "list" | "pick" | "edit" | "analyze";
-export type StrategyKind = "spread" | "rotation";
+type StrategyKind = "spread" | "rotation";
 export type SignalTabKey = "arbiter" | "spread" | "rotation";
 
 type StrategyDraft = {
@@ -30,7 +30,7 @@ type StrategyDraft = {
   recordOnly: boolean;
 };
 
-export type RotationDraft = {
+type RotationDraft = {
   pairId: string | null;
   exA: string;
   accA: string;

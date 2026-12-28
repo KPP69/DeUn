@@ -391,10 +391,7 @@ pub fn spawn_bus_forwarder(
                 }
                 recv = rx.recv() => match recv {
                     Ok(ev) => match ev {
-                        crate::bus::AppEvent::Book(b) => {
-                            let slot = state.bus.get_or_register_slot(&b.adapter_id, &b.symbol);
-                            dirty_books.insert((Arc::clone(&slot.adapter_id), Arc::clone(&slot.symbol)), Arc::new(b));
-                        }
+                        crate::bus::AppEvent::Book(_) => {} // Routed exclusively via book_tx
                         crate::bus::AppEvent::AccountLive(a) => {
                             if let Err(e) = handle.emit("account://live", a) {
                                 tracing::debug!("[bus] emit account://live failed: {e}");

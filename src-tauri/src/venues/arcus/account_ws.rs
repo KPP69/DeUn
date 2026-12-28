@@ -317,7 +317,7 @@ impl ArcusAdapter {
                         entry.available_usd = Some(avail);
                     }
                     meta.apply_to(entry, latency_ms);
-                    Some(entry.clone())
+                    crate::venues::common::WsLivePatch::Publish(Box::new(entry.clone()))
                 } else {
                     let live = crate::core::types::AccountLive {
                         account_id: self.account_id.clone(),
@@ -336,7 +336,7 @@ impl ArcusAdapter {
                         ts: meta.ts,
                     };
                     map.insert(self.account_id.clone(), live.clone());
-                    Some(live)
+                    crate::venues::common::WsLivePatch::Publish(Box::new(live))
                 }
             });
         }

@@ -84,7 +84,7 @@ function bumpConnectGen(id: string): number {
 
 /** Returns true only for permanent missing-credential errors where autoConnect
  * should not retry until credentials are updated or the user manually connects. */
-export function isPermanentCredentialError(errMsg: string): boolean {
+function isPermanentCredentialError(errMsg: string): boolean {
   const s = errMsg.toLowerCase();
   return (
     s.includes("未配置凭证") ||

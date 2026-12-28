@@ -1,6 +1,6 @@
 import { useCallback, useRef, useState } from "react";
 
-export type AsyncActionOptions<R> = {
+type AsyncActionOptions<R> = {
   onSuccess?: (result: R) => void;
   onError?: (err: unknown) => void;
 };

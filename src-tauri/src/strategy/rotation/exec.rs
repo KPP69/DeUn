@@ -7823,7 +7823,7 @@ mod tests {
         assert_eq!(st.wait_started_ms, None);
         assert_eq!(
             st.resume_at_ms,
-            Some(t_reconcile + (params.cooldown_seconds.max(0.0) * 1000.0) as i64)
+            Some(t_reconcile.saturating_add((params.cooldown_seconds.clamp(0.0, 86_400.0) * 1000.0) as i64))
         );
         assert_eq!(st.last_reason.as_deref(), Some(reason));
     }

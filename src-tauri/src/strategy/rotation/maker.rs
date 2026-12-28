@@ -173,7 +173,12 @@ pub struct LegExecSpec {
 
 /// Compute an aggressive IOC limit price given `side` and `slippage_bps`.
 pub fn ioc_price(mark_px: f64, side: &str, slippage_bps: f64) -> f64 {
-    let frac = slippage_bps.clamp(0.0, 300.0) / 10_000.0;
+    let safe_slip = if slippage_bps.is_finite() {
+        slippage_bps.clamp(0.0, 300.0)
+    } else {
+        0.0
+    };
+    let frac = safe_slip / 10_000.0;
     if side == "buy" {
         mark_px * (1.0 + frac)
     } else {

@@ -12,7 +12,7 @@ const LIVE_FLUSH_MS = 100;
 /** H17/P11: cap queued order updates when off TradingPage so memory stays bounded. */
 export const MAX_ORDER_QUEUE = 200;
 /** TTL for terminal order tombstones so delayed REST openOrders snapshots cannot resurrect canceled/rejected orders. */
-export const TERMINAL_TOMBSTONE_TTL_MS = 60_000;
+const TERMINAL_TOMBSTONE_TTL_MS = 60_000;
 const MAX_TERMINAL_TOMBSTONES = 2000;
 
 export function isTerminalOrderStatus(st: string): boolean {

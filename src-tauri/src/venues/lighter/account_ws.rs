@@ -350,9 +350,9 @@ impl LighterAdapter {
                 entry.equity_usd = equity;
                 entry.available_usd = Some(available);
                 meta.apply_to(entry, latency_ms);
-                Some(entry.clone())
+                crate::venues::common::WsLivePatch::Publish(Box::new(entry.clone()))
             } else {
-                None
+                crate::venues::common::WsLivePatch::FallbackPublish
             }
         });
     }

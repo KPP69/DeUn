@@ -33,7 +33,7 @@ import type {
   PremiumAnalysis,
 } from "./types";
 
-export type PlaceOrderInput = {
+type PlaceOrderInput = {
   accountId: string;
   symbol: string;
   side: string;

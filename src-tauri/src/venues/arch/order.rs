@@ -307,8 +307,11 @@ pub(crate) fn parse_place_order_response(
                 filled_lots = filled_lots.checked_add(lots).ok_or_else(|| {
                     VenueError::UnknownOutcome(format!("Arch 累计成交 lots 溢出：{filled_lots} + {lots}"))
                 })?;
-                if qty.is_finite() && px.is_finite() {
-                    notional_sum += qty * px;
+                if qty.is_finite() && qty > 0.0 && px.is_finite() && px > 0.0 {
+                    let prod = qty * px;
+                    if prod.is_finite() {
+                        notional_sum += prod;
+                    }
                 }
             }
         }

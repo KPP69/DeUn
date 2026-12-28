@@ -1136,19 +1136,19 @@ pub async fn run_account_reconcile_loop<FA, FutA, FO, FutO, H>(
         } else {
             0
         };
-        let (woken, _grace_expired) = if pending_post_grace_wake && grace_wait_ms > 0 {
+        let woken = if pending_post_grace_wake && grace_wait_ms > 0 {
             tokio::select! {
-                _ = tokio::time::sleep(Duration::from_millis(grace_wait_ms)) => (false, true),
-                _ = tick.tick() => (false, false),
-                _ = wake.notified() => (true, false),
+                _ = tokio::time::sleep(Duration::from_millis(grace_wait_ms)) => false,
+                _ = tick.tick() => false,
+                _ = wake.notified() => true,
                 _ = stop.notified() => break,
             }
         } else if pending_post_grace_wake {
-            (false, true)
+            false
         } else {
             tokio::select! {
-                _ = tick.tick() => (false, false),
-                _ = wake.notified() => (true, false),
+                _ = tick.tick() => false,
+                _ = wake.notified() => true,
                 _ = stop.notified() => break,
             }
         };

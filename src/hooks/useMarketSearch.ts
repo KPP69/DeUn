@@ -19,6 +19,10 @@ export function streamSignature(keys: { exchangeId: string; symbol: string }[]):
  * - `searchGen` bumps only on fresh searches / filter changes so DataPage
  *   can lock row sort order and update live prices in-place without jumping.
  */
+export function shouldSkipMarketSearchTick(mode: "fresh" | "tick", freshInFlight: boolean): boolean {
+  return mode === "tick" && freshInFlight;
+}
+
 export function useMarketSearch() {
   const query = useDataUiStore((s) => s.query);
   const setQuery = useDataUiStore((s) => s.setQuery);
@@ -37,6 +41,7 @@ export function useMarketSearch() {
   const [cacheUpdatedAt, setCacheUpdatedAt] = useState<number | null>(null);
   const [expandedKey, setExpandedKey] = useState<string | null>(null);
   const reqId = useRef(0);
+  const freshInFlightRef = useRef(false);
   const lastStreamSigRef = useRef<string>("");
 
   const status = useInvoke(() => api.getCatalogStatus(), []);
@@ -48,6 +53,7 @@ export function useMarketSearch() {
       const trimmed = q.trim();
       if (!trimmed) {
         reqId.current += 1;
+        freshInFlightRef.current = false;
         setResults([]);
         setSearchGen((g) => g + 1);
         setSearched(false);
@@ -57,8 +63,14 @@ export function useMarketSearch() {
         setExpandedKey(null);
         return;
       }
+      if (shouldSkipMarketSearchTick(mode, freshInFlightRef.current)) {
+        return;
+      }
       const id = ++reqId.current;
-      if (mode === "fresh") setSearching(true);
+      if (mode === "fresh") {
+        freshInFlightRef.current = true;
+        setSearching(true);
+      }
       try {
         const rows = await api.searchMarketInfo(trimmed, exchangeIds);
         if (reqId.current === id) {
@@ -91,7 +103,10 @@ export function useMarketSearch() {
           }
         }
       } finally {
-        if (reqId.current === id) setSearching(false);
+        if (reqId.current === id) {
+          if (mode === "fresh") freshInFlightRef.current = false;
+          setSearching(false);
+        }
       }
     },
     [],

@@ -72,7 +72,9 @@ export default function OrdersSection({
           headers={["时间", "账户 · 交易所", "标的", "方向", "数量", "价格", "状态", "来源", "操作"]}
           minWidth={940}
           colWidths={["12%", "20%", "12%", "6%", "9%", "10%", "11%", "11%", "9%"]}
-          rows={openOrders.map((o) => [
+          rows={openOrders.map((o) => {
+            const isCanceling = cancelingIds.has(orderMapKey(o.accountId, o.orderId || o.clientOrderId));
+            return [
             <span key="t" className="num whitespace-nowrap">{fmtTimeSmart(o.createdAt)}</span>,
             <AccountCell
               key="a"
@@ -95,13 +97,14 @@ export default function OrdersSection({
               <Button
                 variant="ghost-danger"
                 size="sm"
-                disabled={cancelingIds.has(orderMapKey(o.accountId, o.orderId || o.clientOrderId))}
+                disabled={isCanceling}
                 onClick={() => setPendingCancel(o)}
               >
-                {cancelingIds.has(orderMapKey(o.accountId, o.orderId || o.clientOrderId)) ? "撤单中…" : "撤单"}
+                {isCanceling ? "撤单中…" : "撤单"}
               </Button>
             </span>,
-          ])}
+          ];
+          })}
         />
       </TradingTableSection>
 

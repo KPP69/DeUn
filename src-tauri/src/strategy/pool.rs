@@ -611,7 +611,7 @@ mod tests {
 
 #[cfg(test)]
 mod prop_tests {
-    use std::collections::{HashMap, HashSet};
+    use std::collections::HashSet;
     use std::sync::Arc;
 
     use proptest::prelude::*;
@@ -743,13 +743,8 @@ mod prop_tests {
             max_len2 in 1usize..=20,
             universe_sz in 1usize..=30,
             init_indices in prop::collection::vec(0usize..30, 0..10),
-            mins in prop::collection::vec(0usize..90, 30..=30),
         ) {
             let ranked: Vec<String> = (0..universe_sz).map(|i| format!("SYM{i}")).collect();
-            let mut progress: HashMap<String, usize> = HashMap::new();
-            for (i, sym) in ranked.iter().enumerate() {
-                progress.insert(sym.clone(), mins[i]);
-            }
             let mut pool: Vec<String> = init_indices
                 .into_iter()
                 .map(|i| format!("SYM{i}"))
@@ -763,7 +758,6 @@ mod prop_tests {
                     .collect()
             };
 
-            let _ = &progress;
             update_auto_recording_pool_simple(&mut pool, &ranked, max_len1);
             prop_assert_eq!(pool.len(), ranked.len().min(max_len1));
             let uniq: HashSet<&str> = pool.iter().map(|s| s.as_str()).collect();
