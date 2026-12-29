@@ -707,6 +707,7 @@ impl WsRpcHub {
     }
 
     /// Attach both normal and urgent (cancel / reduce-only) outbound WS channels.
+    #[allow(dead_code)]
     pub(crate) fn attach_with_priority(
         &self,
         normal_tx: mpsc::UnboundedSender<String>,

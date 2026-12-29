@@ -236,6 +236,7 @@ impl HyperliquidAdapter {
 /// the tests below pin the adapter's construction to those vectors,
 /// so a future key-name drift fails loudly instead of silently
 /// leaving the order on the book.
+#[cfg(test)]
 pub(crate) fn cancel_action_mp(asset: u32, oid: u64) -> Mp<'static> {
     cancel_action_mp_with_fast(asset, oid, false)
 }
@@ -257,6 +258,7 @@ pub(crate) fn cancel_action_mp_with_fast(asset: u32, oid: u64, fast: bool) -> Mp
     Mp::Map(fields)
 }
 
+#[cfg(test)]
 pub(crate) fn cancel_action_json(asset: u32, oid: u64) -> Value {
     cancel_action_json_with_fast(asset, oid, false)
 }
@@ -276,6 +278,7 @@ pub(crate) fn cancel_action_json_with_fast(asset: u32, oid: u64, fast: bool) -> 
     }
 }
 
+#[cfg(test)]
 pub(crate) fn cancel_by_cloid_action_mp<'a>(asset: u32, cloid: &'a str) -> Mp<'a> {
     cancel_by_cloid_action_mp_with_fast(asset, cloid, false)
 }
@@ -301,6 +304,7 @@ pub(crate) fn cancel_by_cloid_action_mp_with_fast<'a>(
     Mp::Map(fields)
 }
 
+#[cfg(test)]
 pub(crate) fn cancel_by_cloid_action_json(asset: u32, cloid: &str) -> Value {
     cancel_by_cloid_action_json_with_fast(asset, cloid, false)
 }

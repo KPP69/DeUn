@@ -5542,6 +5542,7 @@ async fn hydrate_and_record_basis(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn is_suspected_adl_or_external_reduction(
     exec: &crate::execution::ExecDeps,
     inst_id: &str,
