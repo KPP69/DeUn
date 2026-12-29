@@ -455,6 +455,10 @@ pub(crate) async fn execute(
             .unwrap_or_else(|e| e.into_inner())
             .symbol_cooldown_remaining_ms(&inst.id, &symbol_key, now)
         {
+            if inst.mode != "auto" && signal::is_flat_pos(net, spec_a.step_size) {
+                deps.pair_leases
+                    .clear_bid(&inst.leg_a.account_id, &inst.leg_b.account_id, &inst.id);
+            }
             let rem_s = (rem_ms as f64 / 1000.0).ceil() as i64;
             return skip(
                 deps,
@@ -478,6 +482,10 @@ pub(crate) async fn execute(
         if let Some(dev_bps) = crate::market::catalog::MarketCatalog::price_deviation_bps(ma, mb) {
             let max_diff = inst.params.effective_max_price_diff_bps();
             if dev_bps > max_diff && signal::is_flat_pos(net, spec_a.step_size) {
+                if inst.mode != "auto" {
+                    deps.pair_leases
+                        .clear_bid(&inst.leg_a.account_id, &inst.leg_b.account_id, &inst.id);
+                }
                 return skip(
                     deps,
                     inst,
@@ -491,6 +499,10 @@ pub(crate) async fn execute(
         }
     }
     if has_blocking_exposure_anomaly(net, spec_a.step_size, net_b, spec_b.step_size) {
+        if inst.mode != "auto" {
+            deps.pair_leases
+                .clear_bid(&inst.leg_a.account_id, &inst.leg_b.account_id, &inst.id);
+        }
         return skip(deps, inst, "持仓处于单边或同向异常态，阻断策略发单");
     }
     clear_skip(deps, inst);
@@ -502,18 +514,25 @@ pub(crate) async fn execute(
             let mut states = deps.states.lock().unwrap_or_else(|e| e.into_inner());
             states.remove(&skey).unwrap_or_default()
         };
-        let out = signal::evaluate_with_bbo(
+        let out = signal::evaluate_detailed_with_venue_caps(
             signal::LegMarket { book: &snap_a, spec: &spec_a },
             signal::LegMarket { book: &snap_b, spec: &spec_b },
             &inst.params,
             &mut state,
             net,
             now,
-            (
-                signal::is_bbo_only_venue(&inst.leg_a.exchange_id),
-                signal::is_bbo_only_venue(&inst.leg_b.exchange_id),
-            ),
-        );
+            signal::VenuePairCaps {
+                bbo_only: (
+                    signal::is_bbo_only_venue(&inst.leg_a.exchange_id),
+                    signal::is_bbo_only_venue(&inst.leg_b.exchange_id),
+                ),
+                fast_cancel: (
+                    signal::is_fast_cancel_venue(&inst.leg_a.exchange_id),
+                    signal::is_fast_cancel_venue(&inst.leg_b.exchange_id),
+                ),
+            },
+        )
+        .map(|d| d.intents);
         {
             let mut states = deps.states.lock().unwrap_or_else(|e| e.into_inner());
             states.insert(skey, state);
@@ -581,12 +600,21 @@ pub(crate) async fn execute(
             return skip(deps, inst, "盘口超过 10s 未更新，暂不开新仓");
         }
         if inst.mode != "auto" {
-            let eff_lev = if inst.params.leverage_a >= 1.0 && inst.params.leverage_b >= 1.0 {
+            let eff_lev_raw = if inst.params.leverage_a >= 1.0 && inst.params.leverage_b >= 1.0 {
                 inst.params.leverage_a.min(inst.params.leverage_b)
             } else {
                 inst.params.leverage_a.max(1.0)
             };
-            let margin_per_leg = inst.params.margin_per_leg_usd.max(1.0);
+            let eff_lev = if eff_lev_raw.is_finite() {
+                eff_lev_raw.max(1.0)
+            } else {
+                1.0
+            };
+            let margin_per_leg = if inst.params.margin_per_leg_usd.is_finite() {
+                inst.params.margin_per_leg_usd.max(1.0)
+            } else {
+                1.0
+            };
             let notional_per_leg = (margin_per_leg * eff_lev).max(0.0);
             let pk = super::premium::pair_key(&inst.leg_a, &inst.leg_b);
             let fees_bps = inst.params.effective_fee_a() + inst.params.effective_fee_b();
@@ -601,14 +629,21 @@ pub(crate) async fn execute(
             );
             let exp_bps_day = prof_opt
                 .as_ref()
-                .map(|p| p.expected_bps_per_day.max(0.0))
-                .unwrap_or_else(|| (inst.params.upper_bps + inst.params.lower_bps).max(0.0));
+                .filter(|p| p.expected_bps_per_day.is_finite() && p.expected_bps_per_day > 0.0)
+                .map(|p| p.expected_bps_per_day)
+                .unwrap_or(0.0);
             let rt_per_day = prof_opt
                 .as_ref()
-                .map(|p| if p.min_freq_per_day.is_finite() { p.min_freq_per_day.max(0.0) } else { 0.0 })
-                .unwrap_or(1.0);
+                .filter(|p| p.min_freq_per_day.is_finite() && p.min_freq_per_day > 0.0)
+                .map(|p| p.min_freq_per_day)
+                .unwrap_or(0.0);
             let spr_usd_per_h = (exp_bps_day / 10_000.0) * notional_per_leg / 24.0;
-            let vol_usd_per_h = (rt_per_day * 4.0 * notional_per_leg) / 24.0;
+            let vol_usd_per_h = if rt_per_day > 0.0 {
+                let hold_h = (24.0 / rt_per_day.max(0.5)).clamp(0.08, 24.0);
+                (4.0 * notional_per_leg) / hold_h
+            } else {
+                0.0
+            };
             deps.pair_leases.update_top_bid_at(
                 &inst.leg_a.account_id,
                 &inst.leg_b.account_id,

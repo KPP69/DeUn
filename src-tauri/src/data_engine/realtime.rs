@@ -67,10 +67,18 @@ pub fn is_fresh_timestamps(book_ts: i64, socket_alive_ts: Option<i64>, now_ms: i
     false
 }
 
+/// Maximum tolerated future clock skew for venue orderbook timestamps (5 seconds).
+const MAX_FUTURE_CLOCK_SKEW_MS: i64 = 5_000;
+
 /// Strict entry-only per-symbol freshness predicate (10s):
-/// drops the 60s quiet-symbol socket-heartbeat bypass so new entries never fire on stale books.
+/// drops the 60s quiet-symbol socket-heartbeat bypass so new entries never fire on stale books,
+/// and rejects timestamps implausibly far in the future beyond `MAX_FUTURE_CLOCK_SKEW_MS`.
 pub fn is_entry_fresh_timestamps(book_ts: i64, now_ms: i64) -> bool {
-    book_ts > 0 && now_ms.saturating_sub(book_ts) <= STREAM_STALE_MS
+    if book_ts <= 0 {
+        return false;
+    }
+    let age = now_ms.saturating_sub(book_ts);
+    (-MAX_FUTURE_CLOCK_SKEW_MS..=STREAM_STALE_MS).contains(&age)
 }
 
 /// One subscribed market: `(exchange_id, symbol)`.

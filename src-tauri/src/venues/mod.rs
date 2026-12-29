@@ -176,14 +176,6 @@ pub trait Venue: Send + Sync {
     fn order_rate_limit_per_min(&self) -> usize {
         60
     }
-    /// Static expected taker execution latency (ms) used for deterministic slippage bounding.
-    fn expected_taker_latency_ms(&self) -> u64 {
-        if self.capabilities().fast_cancel {
-            50
-        } else {
-            300
-        }
-    }
     /// Declared private WS + REST takeover transport profile; defaults to [`common::WsTransportProfile::STANDARD`].
     fn transport_profile(&self) -> common::WsTransportProfile {
         common::WsTransportProfile::STANDARD

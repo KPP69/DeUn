@@ -60,9 +60,9 @@ const DRIFT_MIN_MINUTES: usize = 15;
 /// Floor tolerance (bps) for 2h-vs-24h midline drift.
 const DRIFT_FLOOR_BPS: f64 = 6.0;
 
-/// Qualification constants (aligned with `entropy-arb` single-pair p90 rules):
-/// - `upper_bps >= min_upper_bps` (default 4.0 bps)
-/// - `lower_bps >= min_lower_bps` (default 4.0 bps)
+/// Qualification constants (0.0 = pure live-data auto-adaptation requiring strict > 0.0 net room):
+/// - `upper_bps >= min_upper_bps` when `min_upper_bps > 0.0`, else `upper_bps > 0.0` (default 0.0)
+/// - `lower_bps >= min_lower_bps` when `min_lower_bps > 0.0`, else `lower_bps > 0.0` (default 0.0)
 /// - Auto-filled execution bands use the measured p90 `upper_bps` / `lower_bps` directly.
 pub const AUTO_MIN_UPPER_BPS: f64 = 0.0;
 pub const AUTO_MIN_LOWER_BPS: f64 = 0.0;
@@ -1467,8 +1467,16 @@ pub fn analyze_auto_pool(
         let bbo_haircut = if pair_key_has_bbo_only_venue(pk) { SPREAD_BBO_ONLY_HAIRCUT_BPS } else { 0.0 };
         let stats = compute_pair_stats(&pts, now, fees, bbo_haircut, Some(min_upper), Some(min_lower), true);
         let tiers = compute_trigger_tiers(&stats.sell_rooms, &stats.buy_rooms, stats.days);
-        let upper_ok = stats.upper >= min_upper;
-        let lower_ok = stats.lower >= min_lower;
+        let upper_ok = if min_upper > 0.0 {
+            stats.upper >= min_upper
+        } else {
+            stats.upper > 0.0
+        };
+        let lower_ok = if min_lower > 0.0 {
+            stats.lower >= min_lower
+        } else {
+            stats.lower > 0.0
+        };
         let qualified = upper_ok && lower_ok && !stats.drifting && !stats.vol_diverging;
 
         ready_entries.push(AutoPoolEntry {

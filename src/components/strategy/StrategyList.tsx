@@ -141,7 +141,7 @@ function SubStrategyRow({
   const levText = isRotation ? "自动安全杠杆" : "自动双边最大";
   const ruleText = isRotation
     ? `净年化 ≥ ${rp?.minAprPct ?? 0}% · 走廊 ≥ ${rp?.minCorridorPct ?? 3}% · 防强平 ${rp?.protectLiqBufferPct ?? 1}%`
-    : `上轨 ${v.params.autoMinUpperBps > 0 ? `≥ ${v.params.autoMinUpperBps}` : "自适应"} / 下轨 ${v.params.autoMinLowerBps > 0 ? `≥ ${v.params.autoMinLowerBps} bps` : "自适应"} · 持续 ${v.params.persistSec}s`;
+    : `上轨 ${v.params.autoMinUpperBps > 0 ? `≥ ${v.params.autoMinUpperBps} bps` : "自适应"} / 下轨 ${v.params.autoMinLowerBps > 0 ? `≥ ${v.params.autoMinLowerBps} bps` : "自适应"} · 持续 ${v.params.persistSec}s`;
   const isDeleting = deletingId === v.id || isDeletingPair;
   const dim = !pair.masterEnabled || !v.enabled;
 
@@ -164,7 +164,7 @@ function SubStrategyRow({
           <span className="inline-flex shrink-0"><Badge tone={pm.tone}>{pm.label}</Badge></span>
         )}
       </div>
-      <div className="flex items-center gap-1.5 min-w-0 overflow-hidden whitespace-nowrap">
+      <div className="flex flex-wrap items-center gap-1 min-w-0">
         <span className={`text-[13px] font-semibold ${dim ? "text-ds-text-2" : "text-ds-text-1"}`}>{strategyKindShort(v.kind)}</span>
         <Badge variant="tag" tone={isAuto ? "info" : "neutral"} className="min-w-0">{isAuto ? `自动·${symbolLabel}` : `手动·${symbolLabel}`}</Badge>
         {v.recordOnly && <Badge variant="tag" tone="warn">演练</Badge>}

@@ -439,7 +439,9 @@ pub struct LeaseBidInput<'a> {
 
 /// Partition-scoped profit cutoff: a candidate within `[cutoff, p_max]` is in the
 /// top profit band (indistinguishable profit -> turnover breaks ties).
-/// `delta_noise = max(0.01, pair_margin_ref * 0.000025)`.
+/// `delta_noise = max(0.01, pair_margin_ref * 1e-6)` (~0.88% APR on pair margin).
+/// Invariant: whenever `p_max > 0.0`, cutoff is strictly `> 0.0` so zero-profit
+/// candidates never preempt positive-profit candidates via Tier 2 turnover.
 #[inline]
 pub fn arbiter_profit_cutoff(p_max: f64, pair_margin_ref: f64) -> f64 {
     if !p_max.is_finite() || p_max <= 0.0 {
@@ -450,8 +452,13 @@ pub fn arbiter_profit_cutoff(p_max: f64, pair_margin_ref: f64) -> f64 {
     } else {
         0.0
     };
-    let delta_noise = (margin_ref * 0.000025).max(0.01);
-    (p_max / ARBITER_HYSTERESIS_RATIO).min(p_max - delta_noise)
+    let delta_noise = (margin_ref * 1e-6).max(0.01);
+    let pct_cut = p_max / ARBITER_HYSTERESIS_RATIO;
+    if p_max > delta_noise {
+        pct_cut.min(p_max - delta_noise).max(1e-9)
+    } else {
+        pct_cut.max(1e-9)
+    }
 }
 
 /// Strict total order for Tier A candidates within a fixed `actionable_now` partition.
@@ -848,8 +855,8 @@ impl PairLeaseManager {
                         let rival_in_band = cutoff <= 0.0 || b.score >= cutoff;
                         if rival_in_band && !my_in_band {
                             // Tier 1: rival is in top profit band while we are strictly below cutoff
-                            // (or we have no registered bid).
-                            b.score > my_score * ARBITER_HYSTERESIS_RATIO + 1e-6
+                            // (which already embeds the 15% + delta_noise margin), or we have no bid.
+                            (cutoff > 0.0 && b.score >= cutoff)
                                 || (my_bid.is_none() && (b.score > 0.0 || b.vol_usd_per_h > 0.0))
                         } else if rival_in_band && my_in_band {
                             // Tier 2: similar profit -> higher hourly turnover wins (with 15% hysteresis).
@@ -859,12 +866,20 @@ impl PairLeaseManager {
                         }
                     })
                     .max_by(|a, b| {
-                        a.score
-                            .total_cmp(&b.score)
-                            .then_with(|| a.vol_usd_per_h.total_cmp(&b.vol_usd_per_h))
+                        // Match `cmp_tier_a_total`: among in-band rivals, higher hourly turnover wins first,
+                        // then higher hourly net profit.
+                        a.vol_usd_per_h
+                            .total_cmp(&b.vol_usd_per_h)
+                            .then_with(|| a.score.total_cmp(&b.score))
                     })
                 {
                     let rival_label = strategy_kind_label(&rival.kind);
+                    if my_in_band {
+                        return Err(format!(
+                            "同档收益礼让：{rival_label} {} 成交量更高 (${:.0}/h > ${:.0}/h) 优先抢占中",
+                            rival.symbol, rival.vol_usd_per_h, my_vol
+                        ));
+                    }
                     return Err(format!(
                         "时薪礼让：{rival_label} {} 预期时薪更高 (${:.2}/h > ${:.2}/h) 优先抢占中",
                         rival.symbol, rival.score, my_score
@@ -1165,6 +1180,12 @@ pub fn adapt_spread_auto_candidates_with_opts(
                     "无触发".to_string(),
                     Some("近 24 小时观测触发频率为 0，暂不参与竞标".to_string()),
                 )
+            } else if expected_net_usd < 0.0 || single_trip_bps < 0.0 {
+                (
+                    "C".to_string(),
+                    "净收益为负".to_string(),
+                    Some("单程净收益为负，不参与实盘竞标".to_string()),
+                )
             } else if e.is_top_hit && opts.live_band_touch == Some(true) {
                 ("A".to_string(), "触轨可开".to_string(), None)
             } else if e.is_top_hit {
@@ -1394,7 +1415,17 @@ pub fn adapt_spread_manual_candidate_with_opts(
             (Some(hold_h), Some(rv), Some(rp))
         };
 
-    let qualified = !is_warmup && upper_clean >= min_upper && lower_clean >= min_lower;
+    let upper_ok = if min_upper > 0.0 {
+        upper_clean >= min_upper
+    } else {
+        upper_clean > 0.0
+    };
+    let lower_ok = if min_lower > 0.0 {
+        lower_clean >= min_lower
+    } else {
+        lower_clean > 0.0
+    };
+    let qualified = !is_warmup && upper_ok && lower_ok;
     let upper_str = fmt_num1(upper_clean);
     let lower_str = fmt_num1(lower_clean);
     let mid_str = fmt_signed_num1(fin_or_zero(analysis.midline));
@@ -1431,6 +1462,12 @@ pub fn adapt_spread_manual_candidate_with_opts(
             "C".to_string(),
             "无触发".to_string(),
             Some("近 24 小时观测触发频率为 0，暂不参与竞标".to_string()),
+        )
+    } else if expected_net_usd < 0.0 || single_trip_bps < 0.0 {
+        (
+            "C".to_string(),
+            "净收益为负".to_string(),
+            Some("单程净收益为负，不参与实盘竞标".to_string()),
         )
     } else if opts.live_band_touch == Some(true) {
         ("A".to_string(), "触轨可开".to_string(), None)
@@ -1675,7 +1712,7 @@ pub fn adapt_rotation_candidates_with_holding(
             let (expected_hold_hours, r_vol, r_profit) = if unfeasible || missing_depth {
                 (None, None, None)
             } else {
-                // `r.expected_net_usd` is evaluated over `h_eval = min(diffusion_horizon_hours, 12h)`
+                // `r.expected_net_usd` is evaluated over `h_eval = min(diffusion_horizon_hours, 24h)`
                 // (see `funding::evaluate_survival_ev`), so divide by `h_eval` to match `exec.rs` $/h.
                 let h_eval_raw = if r.diffusion_horizon_hours.is_finite()
                     && r.diffusion_horizon_hours > 0.0
@@ -3496,4 +3533,138 @@ mod tests {
         assert_eq!(manual_cand.r_vol, None);
         assert_eq!(manual_cand.r_profit, None);
     }
+
+    #[test]
+    fn arbiter_profit_cutoff_never_collapses_small_positive_profit() {
+        // $10,000 pair margin: $0.20/h (~17.5% APR) must have strictly positive cutoff
+        // so $0.00/h breakeven candidates NEVER enter the top profit band.
+        let cutoff_20c = arbiter_profit_cutoff(0.20, 10_000.0);
+        assert!(cutoff_20c > 0.15 && cutoff_20c < 0.20, "got {cutoff_20c}");
+
+        // Even tiny sub-penny positive profit ($0.005/h) keeps cutoff > 0.0.
+        let cutoff_tiny = arbiter_profit_cutoff(0.005, 10_000.0);
+        assert!(cutoff_tiny > 0.0 && cutoff_tiny < 0.005, "got {cutoff_tiny}");
+
+        // Zero profit yields cutoff == 0.0 (Tier 3 breakeven+ turnover mode).
+        assert_eq!(arbiter_profit_cutoff(0.0, 10_000.0), 0.0);
+    }
+
+    #[test]
+    fn lease_yield_respects_tier1_small_profit_over_zero_profit_high_turnover() {
+        let mgr = PairLeaseManager::new();
+        let now = 1_700_000_000_000_i64;
+        // Rotation has $0.20/h (~17.5% APR) on $10k margin, low turnover.
+        mgr.update_top_bid_at(
+            "acc-a",
+            "acc-b",
+            LeaseBidInput {
+                strategy_id: "rot-1",
+                kind: "rotation",
+                symbol: "BTC",
+                score: 0.20,
+                vol_usd_per_h: 500.0,
+                pair_margin_usd: 10_000.0,
+                actionable_now: true,
+            },
+            now,
+        );
+        // Spread has $0.00/h breakeven, massive turnover.
+        mgr.update_top_bid_at(
+            "acc-a",
+            "acc-b",
+            LeaseBidInput {
+                strategy_id: "spr-1",
+                kind: "spread",
+                symbol: "ETH",
+                score: 0.0,
+                vol_usd_per_h: 50_000.0,
+                pair_margin_usd: 10_000.0,
+                actionable_now: true,
+            },
+            now,
+        );
+        // Spread ($0.00/h) must yield to Rotation ($0.20/h).
+        let err = mgr
+            .try_acquire_pending_at(
+                LeaseAcquireRequest {
+                    acc_a: "acc-a",
+                    acc_b: "acc-b",
+                    strategy_id: "spr-1",
+                    kind: "spread",
+                    symbol: "ETH",
+                    master_enabled: true,
+                    record_only: false,
+                },
+                now + 100,
+            )
+            .expect_err("zero-profit spread must yield to positive-profit rotation");
+        assert!(err.contains("预期时薪更高"), "unexpected yield msg: {err}");
+
+        // Rotation ($0.20/h) must NOT yield to zero-profit Spread.
+        let guard = mgr
+            .try_acquire_pending_at(
+                LeaseAcquireRequest {
+                    acc_a: "acc-a",
+                    acc_b: "acc-b",
+                    strategy_id: "rot-1",
+                    kind: "rotation",
+                    symbol: "BTC",
+                    master_enabled: true,
+                    record_only: false,
+                },
+                now + 100,
+            )
+            .expect("positive-profit rotation must win lease");
+        drop(guard);
+    }
+
+    #[test]
+    fn lease_yield_tier2_similar_profit_uses_turnover_message() {
+        let mgr = PairLeaseManager::new();
+        let now = 1_700_000_000_000_i64;
+        mgr.update_top_bid_at(
+            "acc-a",
+            "acc-b",
+            LeaseBidInput {
+                strategy_id: "rot-1",
+                kind: "rotation",
+                symbol: "BTC",
+                score: 1.00,
+                vol_usd_per_h: 1_000.0,
+                pair_margin_usd: 2_000.0,
+                actionable_now: true,
+            },
+            now,
+        );
+        mgr.update_top_bid_at(
+            "acc-a",
+            "acc-b",
+            LeaseBidInput {
+                strategy_id: "spr-1",
+                kind: "spread",
+                symbol: "ETH",
+                score: 0.95,
+                vol_usd_per_h: 5_000.0,
+                pair_margin_usd: 2_000.0,
+                actionable_now: true,
+            },
+            now,
+        );
+        let err = mgr
+            .try_acquire_pending_at(
+                LeaseAcquireRequest {
+                    acc_a: "acc-a",
+                    acc_b: "acc-b",
+                    strategy_id: "rot-1",
+                    kind: "rotation",
+                    symbol: "BTC",
+                    master_enabled: true,
+                    record_only: false,
+                },
+                now + 100,
+            )
+            .expect_err("lower turnover in same profit band must yield");
+        assert!(err.contains("成交量更高"), "expected Tier 2 turnover label, got: {err}");
+    }
+
 }

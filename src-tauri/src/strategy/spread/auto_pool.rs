@@ -1192,6 +1192,8 @@ pub(crate) fn resolve_auto_with_master(
             return None;
         };
         crate::strategy::runtime::clear_dust_state(deps, &inst.id);
+        crate::core::util::lock_recover(&deps.spread_guard)
+            .clear_holding_bands(&inst.id, &premium::pair_key(&inst.leg_a, &inst.leg_b));
         deps.pair_leases.release_to_settling_if_confirmed_flat(proof, crate::core::util::now_ms());
         crate::strategy::round_tracker::close_open_round_if_external_flat(
             deps,
@@ -1617,13 +1619,26 @@ pub(crate) fn resolve_auto_with_master(
         } else {
             0.0
         };
-        let spr_usd_per_h = (exp_bps_day / 10_000.0) * notional_per_leg / 24.0;
-        let rt_per_day = if item.prof.min_freq_per_day.is_finite() {
+        let single_trip_bps = premium::conservative_single_trip_bps(
+            item.prof.upper_bps,
+            item.prof.lower_bps,
+        );
+        let spr_usd_per_h = if single_trip_bps >= 0.0 {
+            (exp_bps_day / 10_000.0) * notional_per_leg / 24.0
+        } else {
+            0.0
+        };
+        let rt_per_day = if item.prof.min_freq_per_day.is_finite() && single_trip_bps >= 0.0 {
             item.prof.min_freq_per_day.max(0.0)
         } else {
             0.0
         };
-        let vol_usd_per_h = (rt_per_day * 4.0 * notional_per_leg) / 24.0;
+        let vol_usd_per_h = if rt_per_day > 0.0 {
+            let hold_h = (24.0 / rt_per_day.max(0.5)).clamp(0.08, 24.0);
+            (4.0 * notional_per_leg) / hold_h
+        } else {
+            0.0
+        };
         deps.pair_leases.update_top_bid_at(
             &inst.leg_a.account_id,
             &inst.leg_b.account_id,

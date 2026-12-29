@@ -355,6 +355,15 @@ impl LighterAdapter {
     /// `orderBookDetails` fetch on a miss). The place path needs it
     /// for the market id and the integer conversions.
     pub(crate) async fn market_precision(&self, symbol: &str) -> VenueResult<Arc<MarketPrecision>> {
+        self.market_precision_with_priority(symbol, super::rest::RequestPriority::Normal)
+            .await
+    }
+
+    pub(crate) async fn market_precision_with_priority(
+        &self,
+        symbol: &str,
+        priority: super::rest::RequestPriority,
+    ) -> VenueResult<Arc<MarketPrecision>> {
         if let Some(row) = self
             .precision
             .lock()
@@ -363,7 +372,9 @@ impl LighterAdapter {
         {
             return Ok(row.clone());
         }
-        let v = self.get_json_read("/api/v1/orderBookDetails").await?;
+        let v = self
+            .get_json_read_with_priority("/api/v1/orderBookDetails", priority)
+            .await?;
         let row = parse_precision(&v, symbol).ok_or_else(|| {
             VenueError::rejected(format!("无法下单：标的 {symbol} 未在 Lighter 上线"))
         })?;
@@ -685,7 +696,14 @@ impl LighterAdapter {
         let client_order_index = sign::cloid_to_client_order_index(&cloid).ok_or_else(|| {
             VenueError::rejected("client order id 无法转为 Lighter 订单号".to_string())
         })?;
-        let precision = self.market_precision(&req.symbol).await?;
+        let precision_priority = if req.reduce_only {
+            super::rest::RequestPriority::Safety
+        } else {
+            super::rest::RequestPriority::Normal
+        };
+        let precision = self
+            .market_precision_with_priority(&req.symbol, precision_priority)
+            .await?;
         check_min_base_amount(req.quantity, precision.min_base_amount)?;
         let base_amount = sign::to_base_amount(req.quantity, precision.size_decimals)
             .map_err(VenueError::rejected)?;
@@ -754,8 +772,8 @@ impl LighterAdapter {
         let mut ws_wake = Box::pin(ws_notify.notified());
         ws_wake.as_mut().enable();
 
-        // Serialize nonce fetch + sign + sendTx per adapter so concurrent
-        // place/cancel calls never collide on the same nonce.
+        // Serialize nonce fetch + sign + sendTx per process-wide NonceKey so concurrent
+        // place/cancel calls across adapters never collide on the same nonce.
         let priority = if reduce_only {
             super::rest::RequestPriority::Safety
         } else {
@@ -1029,7 +1047,9 @@ impl LighterAdapter {
             f
         });
 
-        let precision = self.market_precision(symbol).await?;
+        let precision = self
+            .market_precision_with_priority(symbol, super::rest::RequestPriority::Safety)
+            .await?;
         let (cancel_tx_hash, cancel_nonce) = self
             .send_signed_with_nonce_retry(super::rest::RequestPriority::Safety, |nonce| {
                 self.signer

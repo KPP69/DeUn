@@ -248,6 +248,8 @@ impl LighterAdapter {
     /// Resolve BTC/ETH market ids from the public market list. Market ids
     /// differ between deployments and over time, so they are never hardcoded.
     async fn fetch_markets(&self) -> Result<(), String> {
+        self.acquire_rest_budget(RequestPriority::Normal)
+            .map_err(|e| e.to_string())?;
         let url = format!("{}/api/v1/orderBooks", self.network.rest_base());
         let resp = crate::net::send_read(|| self.http().get(&url))
             .await
@@ -288,6 +290,8 @@ impl LighterAdapter {
     }
     /// One REST read of the public account endpoint.
     async fn fetch_account(&self) -> Result<(Snapshot, HashSet<String>), String> {
+        self.acquire_rest_budget(RequestPriority::Normal)
+            .map_err(|e| e.to_string())?;
         let url = format!(
             "{}/api/v1/account?by=index&value={}",
             self.network.rest_base(),
@@ -626,7 +630,10 @@ impl LighterAdapter {
         path: &str,
         priority: RequestPriority,
     ) -> VenueResult<Value> {
-        self.check_cool()?;
+        match priority {
+            RequestPriority::Safety => self.check_cool_risk_reducing()?,
+            RequestPriority::Normal => self.check_cool()?,
+        }
         self.acquire_rest_budget(priority)?;
         let url = format!("{}{}", self.network.rest_base(), path);
         let resp = crate::net::send_read(|| self.http().get(&url))
@@ -773,7 +780,11 @@ impl ExchangeAdapter for LighterAdapter {
         let http_prec = self.http();
         let cool_down_prec = self.cool_down.clone();
         let venue_name_prec = venue_name.clone();
+        let network_prec = self.network;
         tokio::spawn(async move {
+            if !lighter_rest_budget_for(network_prec).try_acquire(RequestPriority::Normal) {
+                return;
+            }
             let url = format!("{rest_base}/api/v1/orderBookDetails");
             if let Ok(v) = crate::venues::common::get_json_with_cooldown(
                 &http_prec,
@@ -799,7 +810,11 @@ impl ExchangeAdapter for LighterAdapter {
             let api_key_index = self.api_key_index;
             let http_nonce = self.http();
             let cool_down_nonce = self.cool_down.clone();
+            let network_nonce = self.network;
             tokio::spawn(async move {
+                if !lighter_rest_budget_for(network_nonce).try_acquire(RequestPriority::Normal) {
+                    return;
+                }
                 let url = format!(
                     "{rest_base}/api/v1/nextNonce?account_index={account_index}&api_key_index={api_key_index}"
                 );

@@ -215,7 +215,7 @@ fn book_is_fresh(
         return false;
     }
     if let Some(st) = streams {
-        st.is_fresh_at(
+        st.is_entry_fresh_at(
             &(exchange_id.to_string(), symbol.to_string()),
             Some(book.ts),
             now_ms,
@@ -527,13 +527,7 @@ fn evaluate_rotation_symbol_inner(
         MakerFeeRole::None => (false, false),
         MakerFeeRole::LegA => (long_a, !long_a),
         MakerFeeRole::LegB => (!long_a, long_a),
-        MakerFeeRole::AutoLowFee => {
-            if maker_a + taker_b <= taker_a + maker_b {
-                (long_a, !long_a)
-            } else {
-                (!long_a, long_a)
-            }
-        }
+        MakerFeeRole::AutoLowFee => (false, false),
     };
 
     let gross_apr = dec_to_f64(fev.gross_apr_pct);

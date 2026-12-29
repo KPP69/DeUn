@@ -188,4 +188,29 @@ mod tests {
         assert_eq!(eth.funding_rate_raw, Some(0.00001));
         assert_eq!(eth.funding_rate_raw, eth.funding_1h);
     }
+
+    #[test]
+    fn arcus_funding_falls_back_on_null_and_preserves_explicit_zero() {
+        let v: serde_json::Value = serde_json::from_str(
+            r#"{"markets":[
+                {"marketDisplayName":"BTC-USD","status":"ONLINE","type":"PERPETUAL","baseAsset":"BTC",
+                 "tickSize":"0.1","stepSize":"0.001","minOrderNotional":"5",
+                 "oraclePrice":"60000.0","markPrice":"60000.0",
+                 "fundingRate":null,"nextFundingRate":"0.00004",
+                 "nextFundingAt":1795622400,"initialMarginFraction":"0.05","isOutsideRth":false},
+                {"marketDisplayName":"SOL-USD","status":"ONLINE","type":"PERPETUAL","baseAsset":"SOL",
+                 "tickSize":"0.01","stepSize":"0.1","minOrderNotional":"5",
+                 "oraclePrice":"150.0","markPrice":"150.0",
+                 "fundingRate":"0","nextFundingRate":"0.00004",
+                 "nextFundingAt":1795622400,"initialMarginFraction":"0.05","isOutsideRth":false}
+            ]}"#,
+        )
+        .unwrap();
+        let rows = parse_arcus(&v, 1_795_622_400_000).unwrap();
+        let btc = rows.iter().find(|r| r.base_symbol == "BTC").unwrap();
+        let sol = rows.iter().find(|r| r.base_symbol == "SOL").unwrap();
+        assert_eq!(btc.funding_1h, Some(0.00004));
+        assert_eq!(sol.funding_1h, Some(0.0));
+    }
+
 }

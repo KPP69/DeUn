@@ -33,7 +33,7 @@ inventoryScaleBps: number,
  */
 inventoryFloorFrac: number, 
 /**
- * IOC slippage protection (bps) for entry/close legs (0 falls back to 15.0).
+ * IOC slippage protection (bps) for entry/close legs (0 = auto-bounded by venue cancel speed).
  */
 legSlippageBps: number, 
 /**
@@ -54,10 +54,10 @@ maxPriceDiffBps: number,
  */
 autoPoolSize: number, 
 /**
- * Auto-mode minimum upper p90 net space `upper_bps` (bps, 0 falls back to 4.0).
+ * Auto-mode minimum upper p90 net space `upper_bps` (bps, 0 = pure auto-adaptive > 0.0).
  */
 autoMinUpperBps: number, 
 /**
- * Auto-mode minimum lower p90 net space `lower_bps` (bps, 0 falls back to 4.0).
+ * Auto-mode minimum lower p90 net space `lower_bps` (bps, 0 = pure auto-adaptive > 0.0).
  */
 autoMinLowerBps: number, };

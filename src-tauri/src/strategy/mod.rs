@@ -131,7 +131,7 @@ pub struct SpreadParams {
     /// Utilization fraction above which inventory skew starts ramping (0..1).
     #[serde(default = "default_inventory_floor_frac")]
     pub inventory_floor_frac: f64,
-    /// IOC slippage protection (bps) for entry/close legs (0 falls back to 15.0).
+    /// IOC slippage protection (bps) for entry/close legs (0 = auto-bounded by venue cancel speed).
     #[serde(default = "default_leg_slippage_bps")]
     pub leg_slippage_bps: f64,
     /// Starting slippage (bps) for orphan-leg rescue ladder.
@@ -147,10 +147,10 @@ pub struct SpreadParams {
     /// Maximum common symbols recorded concurrently in Auto mode (default 200, clamped 1..=200).
     #[serde(default = "default_auto_pool_size")]
     pub auto_pool_size: usize,
-    /// Auto-mode minimum upper p90 net space `upper_bps` (bps, 0 falls back to 4.0).
+    /// Auto-mode minimum upper p90 net space `upper_bps` (bps, 0 = pure auto-adaptive > 0.0).
     #[serde(default = "default_auto_min_upper_bps")]
     pub auto_min_upper_bps: f64,
-    /// Auto-mode minimum lower p90 net space `lower_bps` (bps, 0 falls back to 4.0).
+    /// Auto-mode minimum lower p90 net space `lower_bps` (bps, 0 = pure auto-adaptive > 0.0).
     #[serde(default = "default_auto_min_lower_bps")]
     pub auto_min_lower_bps: f64,
 
@@ -1271,6 +1271,20 @@ pub fn set_strategy_enabled(
     slot.enabled = enabled;
     let out = slot.clone();
     store_strategies(db, &list)?;
+    // Manual re-enable clears a stale unreconciled_pnl latch once the operator has reviewed the strategy.
+    if enabled && out.kind == "rotation" {
+        let mut rs = crate::strategy::rotation::store::load_rotation_state(db, id);
+        if rs.unreconciled_pnl {
+            rs.unreconciled_pnl = false;
+            let _ = crate::strategy::rotation::store::save_rotation_state(
+                db,
+                id,
+                &rs,
+                out.record_only,
+                crate::core::util::now_ms(),
+            );
+        }
+    }
     Ok(out)
 }
 

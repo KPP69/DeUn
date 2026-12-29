@@ -1055,8 +1055,8 @@ pub async fn sync_open_orders_for_adapter(
 ///   Tracks `last_orders_sync` independently so frequent `wake_sync` fills never
 ///   starve periodic open-order/unresolved reconciliation.
 /// - Degraded / disconnected private WS: polls balance + positions every `poll_interval`
-///   (`1s`; Lighter `1.05s`), and reconciles open orders + unresolved orders every
-///   `DEGRADED_ORDERS_EVERY_N_TICKS` (5 ticks ≈ 5s).
+///   (`1s`; Lighter `5s`), and reconciles open orders + unresolved orders every
+///   `DEGRADED_ORDERS_INTERVAL` (`8s` wall-clock).
 /// - `wake_sync` during 5s post-fill grace: coalesces N fills into 1 post-grace
 ///   authoritative sync with `force = true` (bypasses short shared wallet caches).
 ///

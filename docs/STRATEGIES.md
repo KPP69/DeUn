@@ -70,14 +70,14 @@
 - `src-tauri/src/strategy/rotation/timing.rs`：滚动基差中线环形缓冲 `BasisMidlineRing`（`O(1)` 增量均值、`60s` 平滑、`30m` 预热、`45s` 新鲜度、`300 bps` 开仓基差熔断、冷启动 `10 bps` 逆向基差守卫 `COLD_START_MAX_ADVERSE_BASIS_BPS` 与 SQLite `hydrate`）与 `FundingSpreadRing`（5m 滑窗、连续 ≥10 样本且跨度 ≥60s、`>30s` 断流重置、`p25` 反尖峰门控）。
 - `src-tauri/src/strategy/rotation/protect.rs`：纯能力驱动保护单规划器（按 `VenueCapabilities` 自动分支原子配对 `positionTpsl` vs 独立 SL/TP，`0.5%` 价差 / `1%` 数量漂移才撤重挂，宁早勿晚触发价对齐），结合 `src-tauri/src/execution/hedge.rs` 护栏校验方向序。
 - `src-tauri/src/strategy/rotation/maker.rs`：双腿执行与孤儿腿渐进回滚阶梯（`[3, 6, 10, 15, 30, 60, 100, 150] bps`），叠加前 3 档订单簿失衡度（`orderbook_top_imbalance`）毒单防护（`|OBI| > 0.70` 退 1 tick、`> 0.80` 主动撤单）；全量经由 `src-tauri/src/execution/mod.rs` 单一写路径下单；**平仓路径不对称时绝不走 `reduce_only` 反向回滚**。
-- `src-tauri/src/strategy/rotation/exec.rs`：轮换运行态驱动（单策略运行时状态收拢于 `RotationSlot` 单锁）；**`CloseCompleted` 严格门控于双腿成交率 ≥ 98%**（未达标不提前结清）；`Idle` 期间对 Top-K 候选持续预热 `BasisMidlineRing` 与 `FundingSpreadRing`（5m 连续 10 样本 `p25` 反尖峰门控，按 `OMEGA_WEIGHT_VOLUME / OMEGA_WEIGHT_FUNDING`（`0.50 / 0.50`）纯效用 15% 容差选出 Top-5 择时顺延，关总闸/不健康/缺保证金时清空等待计时）；`run_close` 仅在双腿实时快照健康时才免 REST 复核，并与 `complete_rotation_close` 共用实账资金费结算归档；`Holding` 期间结合 `is_suspected_adl_or_external_reduction`（开仓满 15s 且无在途/未决单时绕过宽限期快速复核）与 `reconcile_real_funding_payments`（全量 7 所均经 `ExchangeAdapter::query_funding_payments` 按合约实际结算周期 `funding_interval_hours`（1h/4h/8h，缺失时回退 1h）及平仓前实账对账，遇网络或接口错误透明回退本地累计）。
+- `src-tauri/src/strategy/rotation/exec.rs`：轮换运行态驱动（单策略运行时状态收拢于 `RotationSlot` 单锁）；**`CloseCompleted` 严格门控于双腿成交率 ≥ 98%**（未达标不提前结清）；`Idle` 期间对 Top-K 候选持续预热 `BasisMidlineRing` 与 `FundingSpreadRing`（5m 连续 10 样本 `p25` 反尖峰门控，按 3 层资金调度优先级（高收益优先、同档比成交量、零利润保本换手兜底）选出 Top-5 择时顺延，关总闸/不健康/缺保证金时清空等待计时）；`run_close` 仅在双腿实时快照健康时才免 REST 复核，并与 `complete_rotation_close` 共用实账资金费结算归档；`Holding` 期间结合 `is_suspected_adl_or_external_reduction`（开仓满 15s 且无在途/未决单时绕过宽限期快速复核）与 `reconcile_real_funding_payments`（全量 7 所均经 `ExchangeAdapter::query_funding_payments` 按合约实际结算周期 `funding_interval_hours`（1h/4h/8h，缺失时回退 1h）及平仓前实账对账，遇网络或接口错误透明回退本地累计）。
 - `src-tauri/src/strategy/rotation/state_machine.rs`：纯 7 状态有限状态机（`Idle` / `Opening` / `Holding` / `Closing` / `Reconciling` / `Paused` / `Cooldown`），已纳入 `src-tauri/tests/formal_invariants.rs` 有界 BFS 穷举验证；结算延迟经 `should_defer_for_settlement` 同时约束付息腿先结算（split-clock）与 `1.2x` 结算收益提前落袋（Funding-Cliff）绕过。
 - `src-tauri/src/strategy/rotation/store.rs`：SQLite WAL 持久化 `rotation_state`、`rotation_cycles`，并复用 `premium_minutes`（以 `rot|` 前缀严格隔离 `spread` 记录，零迁移）按分钟持久化/回放 `BasisMidlineRing`。
 - `src-tauri/src/strategy/rotation/signal.rs`：实时「信号数据」扫描与三栏诊断输出（IPC `analyze_rotation_signals`），使用 `list_exchange` 获取全所标的目录（替代空串 `search("")`）。
 
 ### 2. 自适应开平仓、全成本核算与预热机制
 - **开仓 `net_apr` 摊销与反尖峰门控（`src-tauri/src/strategy/funding.rs` & `src-tauri/src/strategy/rotation/signal.rs`）**：
-  - 开仓评估 `net_apr` 与 `EV >= 0` 时统一采用 `evaluate_survival_ev`（有底衰减 + 精确零漂移布朗首达生存期），`BothMaker` 按现实 `1 Maker + 1 Taker` 计费；`Idle` 开仓再经 `FundingSpreadRing` 5m 连续 10 样本 `p25` 反尖峰校验；
+  - 开仓评估 `net_apr` 与 `EV >= 0` 时统一采用 `evaluate_survival_ev`（24h 评估窗 + 0.05/h 衰减 + 精确零漂移布朗首达生存期），采用单一确定性 Maker/IOC 规则（仅在支持 `post_only` + 快速撤单且 `taker > maker` 的省费腿挂单，对腿立刻 IOC 对冲，否则双边 IOC）；`Idle` 开仓再经 `FundingSpreadRing` 5m 连续 10 样本 `p25` 反尖峰校验；
   - 同步保留正费率套利硬底线 `gross_apr > 0`，绝不开立负毛利头寸。
 - **真实全成本净盈亏核算（`src-tauri/src/strategy/rotation/exec.rs` & `src-tauri/src/strategy/rotation/state_machine.rs`）**：
   - 统一按 `real_net_pnl = unrealized_pnl_usd + accrued_funding_usd - est_round_trip_cost_usd - buffer_usd` 评估持仓真实净收益；
@@ -88,7 +88,7 @@
   1. **紧急走廊 / 敞口失衡（最高优先）**：强平走廊触及自动软平仓线（`closeCorridorPct`）或双腿名义敞口失衡时立即平仓，不受锁仓或结算延迟约束；
   2. **费率反转快撤**：持仓方向资金费率差反转时**绕过自动最小持仓锁**，快速平仓止损；
   3. **结算前延迟平仓（Settlement-Aware Defer）**：在交易所 `next_funding_time_ms` 资金费率结算前 `5m` 内且当前仍保持正向持仓收益（positive carry）时，自动延迟非紧急平仓直至结算落袋后再评估；
-  4. **常规自适应平仓**：依次覆盖**快速止盈 / Ω 弹性止盈**（`omega_elastic_tp` 达标且具备 `ExecutableL2` 估值时以 `urgent: true` 立即触发）、**衰减保本释放**（持仓满自动最短周期后若净年化低于门槛且 `real_net_pnl >= 0` 即保本平仓释放资金）、**迁移回本切换**（新候选标的 1h 增益满足 `gain_1h_bps * auto_hold_max_h >= round_trip_fee_bps` 才触发换标轮换）以及**自动周期上限**（正费率未回本时有界软延展 60m）。
+  4. **硬风控与自适应平仓**：包含 4 项硬退出（**强平走廊触发**、**逆向基差止损 `adverse_basis_stop`**、**负费率紧急快撤 `negative_funding`**、**15 秒上限迁移切换 `migration_switch`**），外加 **24 小时低收益保本逃生（`stale_yield_escape`）** 与常规 **浮盈止盈（`take_profit`）**。
   - **可逆平仓回退（`RevertClosingToHolding`）**：非紧急 `Closing` 在平仓前 L2 复核不再满足退出条件时，可无损回退至 `Holding` 并完整保留 `opened_at_ms`、`accrued_funding_usd`、`entry_fee_usd` 与 `cycle_count`，同时记录 15 秒自愿退出冷却（`last_revert_ms`，冷却期内仅允许安全退出，防止临界点高频往返抖动）；紧急 `Closing`（`close_urgent == true`）**绝不回退**。
 - **`Idle` 持续 Top-K 预热与按需盘口订阅（`src-tauri/src/strategy/rotation/exec.rs` & `src-tauri/src/strategy/rotation/timing.rs`）**：
   - 策略处于 `Idle` 空仓巡检期时，持续对综合排序 Top-K 候选标的按需订阅双所公开盘口（public order book）并同步灌入 `BasisMidlineRing` 预热，避免选中头部标的时才冷启动等待基差中线就绪。
@@ -99,12 +99,11 @@
 | `marginPerLegUsd` | `1000` | 单腿保证金 (USD) |
 | `autoPoolSize` | `200` | 共同标的池上限 |
 | `basisWindowHours` | `4` | 基差均值窗口 (小时) |
-| `makerLegMode` | `"AutoLowFee"` | Maker 挂单腿（`AutoLowFee` / `BothMaker` / `LegA` / `LegB` / `None`） |
 | `minAprPct` | `0` | 净年化门槛 (%) |
 | `cooldownSeconds` | `60` | 轮换冷却 (秒) |
 | `minCorridorPct` / `protectLiqBufferPct` | `3.0` / `1.0` | 开仓走廊下限 / 防强平缓冲 (%) |
 | `entryEdgeBps` / `exitEdgeBps` / `timingTimeoutMin` | `2.0` / `2.0` / `30` | 开平仓基差优势 (bps) 与择时超时 (分钟) |
-| `makerTimeoutSec` / `orderSlippageBps` | `0`（自动）/ `10` | Maker 超时 (秒，0 按省费由 `compute_maker_timeout_sec` 动态计算) 与吃单滑点上限 (bps) |
+| `orderSlippageBps` | `10` | 吃单滑点上限 (bps)；Maker 超时由 `compute_maker_timeout_sec` 按省费自动计算 |
 | `tpBufferBps` / `takeProfitMinUsd` | `1.0` / `0` | 浮盈止盈缓冲 (bps) 与止盈最低净赚 (USD，0 关闭) |
 | `protectOrders` | `true` | 持仓期间维持交易所侧保护性 TP/SL 委托 |
 
@@ -112,7 +111,7 @@
 
 - **Plane 1 — 24×7 只读数据平面（`src-tauri/src/strategy/runtime/data_plane.rs::PairDataPlane`）**：独立协调冷启动 `spawn_blocking` 环形缓存预热、1 秒采样节流与只读标的池解析；无论是否被兄弟策略阻塞，盘口订阅与预热持续运行，**严禁发单、改杠杆或修改租约**（已彻底移除后台 `prewarm_leverage`）。
 - **Plane 2 — 信号与仲裁平面（`HoldingSnapshot`、`spreadLive` 与口径区分）**：仲裁器通过 `HoldingSnapshot` 读取 Tier `"P"` 真实持仓规模/名义/保证金/浮盈（轮换 `expected_net_usd` 按持仓名义重算），与新鲜开仓 L2 估算严格解耦；`spread` 与 `rotation` 各自维护平行的实时快照 `spreadLive`（`SpreadLiveSummary`，含标定中枢/上下轨/`closeOnly`）与 `rotationLive`（`RotationLiveSummary`），严禁合并；`spread/` 与 `rotation/` 严禁交叉导入（由门禁守门）。
-  - **跨策略物理时薪调度（`$/h`）与单策略原生排序解耦**：跨策略仲裁统一按物理预期时薪 `composite_score = (expected_net_usd / expected_hold_hours).max(0.0)`（USD/h）竞标，并采用 `ARBITER_HYSTERESIS_RATIO = 1.15`（15% 防震荡缓冲）决策租约优先权；单策略池内各自按原生收益口径排序（价差均值回归按 `expected_bps_per_day` 预期日收益，费率对冲轮换按 12h 生存窗净年化 `net_apr_pct`），绝不混用抽象跨策略权重。
+  - **跨策略物理时薪调度（`$/h`）与单策略原生排序解耦**：跨策略仲裁统一按物理预期时薪 `composite_score = (expected_net_usd / expected_hold_hours).max(0.0)`（USD/h）竞标，并采用 `ARBITER_HYSTERESIS_RATIO = 1.15`（15% 防震荡缓冲）决策租约优先权；单策略池内各自按原生收益口径排序（价差均值回归按 `expected_bps_per_day` 预期日收益，费率对冲轮换按 24h 生存窗净年化 `net_apr_pct`），绝不混用抽象跨策略权重。
   - **跨页状态徽章 5 级统一优先级与真实 EV 透出**：`arbiter.rs` 与 `src/components/strategy/rotation/RotationSignalView.tsx` 共享同一 5 级拦截分类口径（运行开关 > 数据完备 `缺盘口`/`深度缺` > 经济可行 `无正差`/`无法回本` > 风控门槛 `超走廊`/`走廊不足`/`基差大`/`仓位小`/`年化低`/`风控拦截` > `可开仓`），全量扫描 `block_reasons`；「综合排行」仅对 `预热中` / `缺盘口` / `深度缺` 隐藏预计单次净赚为 `—`，对 `无法回本` 行透出真实负 EV；**「费率对冲轮换」（Option A）**口径一致：`无法回本` 行如实展示真实负 `净年化`，仅 `缺盘口` / `缺深度` 行显示 `—`。
   - **触轨状态区分（`live_band_touch`）与 0 触发降级（`无触发`）**：`analyze_pair_signals` 实时读取双腿新鲜盘口（≤ `STALE_MS`）并按 `premiums` + `reciprocal_midline_bps` + 费率 + 标定轨道判定是否触轨。`min_freq_per_day <= 0`（或非有限值）的标的直接降入 Tier `"C"`（**`无触发`**），持仓时长与效率指标（`expected_hold_hours` / `r_vol` / `r_profit`）统一置空显示 `—`，绝不虚构 24h 持仓时长。Tier `"A"` 仅在 `live_band_touch == Some(true)` 时置 `actionableNow = true` 并标注 **`触轨可开`**；否则 `actionableNow = false`，池内首选标注 **`池内首选·待触轨`**，其余达标标的标注 **`达标待触发`**。
 - **Plane 3 — 独占租约平面（`PairLeaseManager` & `LeasePhase`）**：租约状态机细分为 `Pending` → `Holding` → `Closing` / `Rescuing` → `Settling`；平仓确认空仓后进入 **`POST_CLOSE_SETTLE_DEBOUNCE_MS = 3_000`（3s）** `Settling` 冷却期，期间拒绝兄弟策略与自身重新申请租约，满 3s 后才恢复 `Vacant`。

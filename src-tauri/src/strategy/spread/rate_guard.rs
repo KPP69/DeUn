@@ -200,6 +200,22 @@ impl SpreadGuard {
             .remove(&(inst_id.to_string(), pair_key.to_string()));
     }
 
+    /// Prune expired cooldown/pause entries to prevent unbounded growth over long sessions.
+    pub fn prune_expired(&mut self, now_ms: i64) {
+        self.rate_limit_until.retain(|_, until| *until > now_ms);
+        self.margin_pause_until.retain(|_, until| *until > now_ms);
+        self.symbol_cooldown_until.retain(|_, until| *until > now_ms);
+    }
+
+    /// Remove all per-strategy state when a strategy instance is deleted.
+    pub fn remove_strategy(&mut self, inst_id: &str) {
+        self.strikes.retain(|(id, _), _| id != inst_id);
+        self.backoff_tier.retain(|(id, _), _| id != inst_id);
+        self.symbol_cooldown_until.retain(|(id, _), _| id != inst_id);
+        self.last_send_book_ts.retain(|(id, _), _| id != inst_id);
+        self.holding_band_ratchet.retain(|(id, _), _| id != inst_id);
+    }
+
     /// Remaining ms if `(inst_id, symbol)` is currently in 3-strike cooldown.
     pub fn symbol_cooldown_remaining_ms(
         &self,
@@ -497,6 +513,30 @@ mod prop_tests {
         assert_eq!(g.ratchet_holding_bands("s1", "pk", 6.0, 7.0), (6.0, 7.0));
         g.clear_holding_bands("s1", "pk");
         assert_eq!(g.ratchet_holding_bands("s1", "pk", 12.0, 10.0), (12.0, 10.0));
+    }
+
+
+    #[test]
+    fn exponential_strike_backoff_caps_at_300s_and_prunes_strategy() {
+        let mut g = SpreadGuard::default();
+        // Base 30s -> tiers: 30s, 60s, 120s, 240s, 300s (cap)
+        let mut t = 1_000_i64;
+        let expected = [30_000_i64, 60_000, 120_000, 240_000, 300_000, 300_000];
+        for exp in expected {
+            for _ in 0..2 {
+                assert!(g.record_miss_or_rescue("s1", "ETH", 30.0, t).is_none());
+            }
+            assert_eq!(g.record_miss_or_rescue("s1", "ETH", 30.0, t), Some(exp));
+            t += exp + 1_000;
+        }
+        g.prune_expired(t + 1_000_000);
+        assert!(g.symbol_cooldown_remaining_ms("s1", "ETH", t + 1_000_000).is_none());
+        g.remove_strategy("s1");
+        // After remove_strategy, backoff tier is gone -> starts back at 30s.
+        for _ in 0..2 {
+            assert!(g.record_miss_or_rescue("s1", "ETH", 30.0, t + 2_000_000).is_none());
+        }
+        assert_eq!(g.record_miss_or_rescue("s1", "ETH", 30.0, t + 2_000_000), Some(30_000));
     }
 
 }

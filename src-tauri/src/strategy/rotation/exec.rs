@@ -70,8 +70,8 @@ pub(crate) struct RotationSlot {
     pub(crate) last_non_flat_pnl: Option<(f64, f64)>,
     pub(crate) last_revert_ms: Option<i64>,
     pub(crate) last_cur_row: Option<super::signal::RotationSignalRow>,
-    pub(crate) close_maker_backoff_until_ms: Option<i64>,
     pub(crate) close_maker_adverse_count: u32,
+    pub(crate) fee_drift_streak: u32,
     pub(crate) close_maker_started_ms: Option<i64>,
     pub(crate) protect_fail_streak: u8,
     pub(crate) protect_fail_symbol: Option<String>,
@@ -123,7 +123,6 @@ pub(crate) fn should_escalate_close_to_ioc(
 }
 
 pub(crate) fn reset_close_maker_state(slot: &mut RotationSlot) {
-    slot.close_maker_backoff_until_ms = None;
     slot.close_maker_adverse_count = 0;
     slot.close_maker_started_ms = None;
 }
@@ -684,6 +683,41 @@ async fn finalize_rotation_cycle_accounting(
     );
     if outcome.unreconciled {
         state.unreconciled_pnl = true;
+    } else {
+        state.unreconciled_pnl = false;
+        if ctx.notional_usd.is_finite() && ctx.notional_usd > 0.0 && ctx.fee_usd.is_finite() {
+            let (ta, _) = account_fees_fraction(&deps.db, &inst.leg_a.account_id)
+                .unwrap_or_else(|| {
+                    crate::venues::by_id(&inst.leg_a.exchange_id)
+                        .map(|v| v.default_fees())
+                        .unwrap_or((0.00050, 0.00020))
+                });
+            let (tb, _) = account_fees_fraction(&deps.db, &inst.leg_b.account_id)
+                .unwrap_or_else(|| {
+                    crate::venues::by_id(&inst.leg_b.exchange_id)
+                        .map(|v| v.default_fees())
+                        .unwrap_or((0.00050, 0.00020))
+                });
+            // Expected max round-trip dual-taker fee (notional_usd is 2-leg notional, round-trip = 2x).
+            let expected_max_fee = ctx.notional_usd * (ta + tb);
+            let drifted = ctx.fee_usd > expected_max_fee * 1.35 + 0.05;
+            let streak = cache.with_slot_mut(&inst.id, |s| {
+                if drifted {
+                    s.fee_drift_streak = s.fee_drift_streak.saturating_add(1);
+                } else {
+                    s.fee_drift_streak = 0;
+                }
+                s.fee_drift_streak
+            });
+            if streak >= 2 {
+                state.fee_drift_warning = Some(format!(
+                    "连续 {} 轮实付手续费 (${:.2}) 高于配置上限 (${:.2})，请核对账户费率",
+                    streak, ctx.fee_usd, expected_max_fee
+                ));
+            } else if !drifted {
+                state.fee_drift_warning = None;
+            }
+        }
     }
 }
 
@@ -1351,7 +1385,12 @@ pub async fn tick_rotation_strategy(
                 } else {
                     rot_margin_per_leg
                 };
-                let vol_usd_per_h = (4.0 * rot_notional_per_leg) / h_eval;
+                let p_be_fill = crate::strategy::funding::breakeven_fill_prob(
+                    best.breakeven_hours,
+                    h_eval,
+                    best.diffusion_horizon_hours,
+                );
+                let vol_usd_per_h = (4.0 * rot_notional_per_leg * p_be_fill) / h_eval;
                 let pair_margin_usd = 2.0 * rot_margin_per_leg;
                 deps.pair_leases.update_top_bid_at(
                     &inst.leg_a.account_id,
@@ -4382,10 +4421,16 @@ async fn run_reconcile(
         Ok(None)
     };
 
-    let fees_a =
-        account_fees_fraction(&deps.db, &inst.leg_a.account_id).unwrap_or((0.0, 0.0));
-    let fees_b =
-        account_fees_fraction(&deps.db, &inst.leg_b.account_id).unwrap_or((0.0, 0.0));
+    let fees_a = account_fees_fraction(&deps.db, &inst.leg_a.account_id).unwrap_or_else(|| {
+        crate::venues::by_id(&inst.leg_a.exchange_id)
+            .map(|v| v.default_fees())
+            .unwrap_or((0.00050, 0.00020))
+    });
+    let fees_b = account_fees_fraction(&deps.db, &inst.leg_b.account_id).unwrap_or_else(|| {
+        crate::venues::by_id(&inst.leg_b.exchange_id)
+            .map(|v| v.default_fees())
+            .unwrap_or((0.00050, 0.00020))
+    });
     let record_partial_reconcile_fills = |st: &mut RotationState,
                                           ord_a: Option<&crate::core::types::OrderInfo>,
                                           ord_b: Option<&crate::core::types::OrderInfo>,
@@ -9508,13 +9553,11 @@ mod tests {
 
         // Reset clears all close-maker fields.
         let mut slot = RotationSlot {
-            close_maker_backoff_until_ms: Some(99_999),
             close_maker_adverse_count: 3,
             close_maker_started_ms: Some(1_000),
             ..RotationSlot::default()
         };
         reset_close_maker_state(&mut slot);
-        assert_eq!(slot.close_maker_backoff_until_ms, None);
         assert_eq!(slot.close_maker_adverse_count, 0);
         assert_eq!(slot.close_maker_started_ms, None);
     }

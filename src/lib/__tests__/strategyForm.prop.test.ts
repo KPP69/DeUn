@@ -363,7 +363,7 @@ describe("validateRotationForm property invariants", () => {
               ...base,
               minCorridorPct: String(badCorr),
             },
-                  protectOrders: true,
+            protectOrders: true,
             enabled: true,
             recordOnly: false,
           });
@@ -391,7 +391,7 @@ describe("validateRotationForm property invariants", () => {
         legA: { exchangeId: "hyperliquid", accountId: "acc-a", symbol: "" },
         legB: { exchangeId: "arcus", accountId: "acc-b", symbol: "" },
         params: { ...base, minAprPct: String(val) },
-          protectOrders: true,
+        protectOrders: true,
         enabled: true,
         recordOnly: false,
       });
@@ -416,7 +416,7 @@ describe("validateRotationForm property invariants", () => {
         legA: { exchangeId: "hyperliquid", accountId: "acc-a", symbol: "" },
         legB: { exchangeId: "arcus", accountId: "acc-b", symbol: "" },
         params: { ...base, protectLiqBufferPct: String(val) },
-          protectOrders: true,
+        protectOrders: true,
         enabled: true,
         recordOnly: false,
       });

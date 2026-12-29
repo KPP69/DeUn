@@ -147,8 +147,6 @@ pub struct LighterAdapter {
     /// Per-symbol order precision, from /api/v1/orderBookDetails
     /// (session cache; decimals are static; prewarmed asynchronously on connect).
     pub(crate) precision: Arc<Mutex<HashMap<String, Arc<MarketPrecision>>>>,
-    /// Serializes `nextNonce` + sign + `sendTx` per adapter so concurrent
-    /// place/cancel calls never collide on the same nonce.
     /// Bounded cache of `cloid -> tx_hash` returned by `sendTx` so
     /// `/api/v1/tx` can confirm sequencer execution or rejection.
     pub(crate) tx_hashes: Mutex<std::collections::VecDeque<(String, String)>>,

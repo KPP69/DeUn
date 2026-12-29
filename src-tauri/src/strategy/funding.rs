@@ -748,14 +748,14 @@ pub fn evaluate_survival_ev(input: &SurvivalEvInput) -> SurvivalEvEval {
         _ => (best_t, best_ev, false),
     };
 
-    // Decouple APR evaluation horizon (`min(h_diff_hours, 12.0h)`) from `optimal_hold_hours`
+    // Decouple APR evaluation horizon (`min(h_diff_hours, 24.0h)`) from `optimal_hold_hours`
     // (`1.15 * t_ok`, preserved untouched for live turnover/migration gating).
     // Evaluating amortized net APR at `h_eval` fixes the 13.04% `0.15/1.15` ceiling bug while
     // automatically vetoing slow-breakeven high-cost traps (`t_be >= h_eval => net_apr_pct <= 0`).
     let h_eval = h_diff_hours.clamp(MIN_SURVIVAL_HOLD_HOURS, ROTATION_H_REF_HOURS);
     let ev_at_h_eval = ev_at(h_eval);
-    let feasible_12h = feasible && breakeven_hours.is_some_and(|t_be| t_be < h_eval) && ev_at_h_eval > 0.0;
-    let net_apr_pct = if feasible_12h && ev_at_h_eval.is_finite() {
+    let feasible_24h = feasible && breakeven_hours.is_some_and(|t_be| t_be < h_eval) && ev_at_h_eval > 0.0;
+    let net_apr_pct = if feasible_24h && ev_at_h_eval.is_finite() {
         (ev_at_h_eval / h_eval) * 87.60
     } else {
         annualized_net_apr_pct(ev_at_h_eval.min(expected_net_bps), h_eval)
@@ -765,9 +765,9 @@ pub fn evaluate_survival_ev(input: &SurvivalEvInput) -> SurvivalEvEval {
         h_diff_hours,
         breakeven_hours,
         optimal_hold_hours,
-        expected_net_bps: if feasible_12h { ev_at_h_eval } else { expected_net_bps.min(ev_at_h_eval) },
+        expected_net_bps: if feasible_24h { ev_at_h_eval } else { expected_net_bps.min(ev_at_h_eval) },
         net_apr_pct,
-        feasible: feasible_12h,
+        feasible: feasible_24h,
     }
 }
 
