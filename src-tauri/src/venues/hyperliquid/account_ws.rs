@@ -642,6 +642,7 @@ impl HyperliquidAdapter {
                 },
             );
             if !replay && any_new_fill {
+                self.reconcile.note_fill_at(&self.account_id, recv);
                 crate::venues::ExchangeAdapter::wake_sync(self);
             }
         }

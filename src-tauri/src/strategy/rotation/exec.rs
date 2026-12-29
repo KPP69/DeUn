@@ -1958,12 +1958,10 @@ pub async fn tick_rotation_strategy(
                 let adl_suspected = is_suspected_adl_or_external_reduction(
                     &deps.exec,
                     &inst.id,
-                    &inst.leg_a.account_id,
-                    &inst.leg_b.account_id,
+                    (&inst.leg_a.account_id, &inst.leg_b.account_id),
                     &state,
                     &legs,
-                    step_a,
-                    step_b,
+                    (step_a, step_b),
                     ts,
                 );
                 if adl_suspected {
@@ -5542,18 +5540,17 @@ async fn hydrate_and_record_basis(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn is_suspected_adl_or_external_reduction(
     exec: &crate::execution::ExecDeps,
     inst_id: &str,
-    acc_a: &str,
-    acc_b: &str,
+    accounts: (&str, &str),
     state: &RotationState,
     legs: &ObservedLegs,
-    step_a: f64,
-    step_b: f64,
+    steps: (f64, f64),
     now: i64,
 ) -> bool {
+    let (acc_a, acc_b) = accounts;
+    let (step_a, step_b) = steps;
     let reconcile = exec.sync.reconcile_state();
     let ws_confirmed_post_fill = reconcile.has_ws_position_after_last_fill(acc_a)
         && reconcile.has_ws_position_after_last_fill(acc_b);
@@ -7719,16 +7716,16 @@ mod tests {
         };
         // With no active grace and no inflight/unresolved -> fast-detect triggers immediately (0ms, no 15s blind spot)!
         assert!(is_suspected_adl_or_external_reduction(
-            &env.exec, "s1", "acc-a", "acc-b", &state, &orphan, 0.001, 0.001, 20_000
+            &env.exec, "s1", ("acc-a", "acc-b"), &state, &orphan, (0.001, 0.001), 20_000
         ));
         // During post-fill grace before WS position confirms post-fill state -> do NOT bypass grace (protects against REST RYW lag).
         env.exec.sync.reconcile_state().note_fill("acc-b");
         assert!(!is_suspected_adl_or_external_reduction(
-            &env.exec, "s1", "acc-a", "acc-b", &state, &orphan, 0.001, 0.001, 20_000
+            &env.exec, "s1", ("acc-a", "acc-b"), &state, &orphan, (0.001, 0.001), 20_000
         ));
         // Hedged positions never trigger ADL fast-detect.
         assert!(!is_suspected_adl_or_external_reduction(
-            &env.exec, "s1", "acc-a", "acc-b", &state, &hedged, 0.001, 0.001, 30_000
+            &env.exec, "s1", ("acc-a", "acc-b"), &state, &hedged, (0.001, 0.001), 30_000
         ));
     }
 
