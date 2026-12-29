@@ -655,6 +655,7 @@ type PendingRpcMap = HashMap<String, oneshot::Sender<Result<Value, String>>>;
 #[derive(Default)]
 struct WsRpcInner {
     tx: Option<mpsc::UnboundedSender<String>>,
+    urgent_tx: Option<mpsc::UnboundedSender<String>>,
     pending: PendingRpcMap,
 }
 
@@ -700,7 +701,20 @@ impl WsRpcHub {
 
     /// Attach a fresh WS outbound channel when a private WS session connects.
     pub(crate) fn attach(&self, tx: mpsc::UnboundedSender<String>) {
-        self.inner.lock().unwrap_or_else(|e| e.into_inner()).tx = Some(tx);
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.tx = Some(tx);
+        guard.urgent_tx = None;
+    }
+
+    /// Attach both normal and urgent (cancel / reduce-only) outbound WS channels.
+    pub(crate) fn attach_with_priority(
+        &self,
+        normal_tx: mpsc::UnboundedSender<String>,
+        urgent_tx: mpsc::UnboundedSender<String>,
+    ) {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.tx = Some(normal_tx);
+        guard.urgent_tx = Some(urgent_tx);
     }
 
     /// Detach on disconnect and fail all in-flight RPC waiters immediately so
@@ -708,6 +722,7 @@ impl WsRpcHub {
     pub(crate) fn detach(&self, reason: &str) {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         guard.tx = None;
+        guard.urgent_tx = None;
         for (_, waiter) in guard.pending.drain() {
             let _ = waiter.send(Err(reason.to_string()));
         }
@@ -771,6 +786,38 @@ impl WsRpcHub {
         timeout: Duration,
     ) -> Result<Value, WsRpcErr> {
         self.enqueue(id, frame)?.wait(timeout).await
+    }
+
+    /// Enqueue a high-priority frame (cancel / reduce-only) onto the urgent lane
+    /// when attached, falling back seamlessly to the normal lane otherwise.
+    pub(crate) fn enqueue_urgent(
+        &self,
+        id: String,
+        frame: String,
+    ) -> Result<WsRpcWaiter, WsRpcErr> {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(tx) = guard.urgent_tx.as_ref().or(guard.tx.as_ref()) else {
+            return Err(WsRpcErr::NotConnected);
+        };
+        let (resp_tx, resp_rx) = oneshot::channel();
+        if tx.send(frame).is_err() {
+            return Err(WsRpcErr::NotConnected);
+        }
+        guard.pending.insert(id.clone(), resp_tx);
+        Ok(WsRpcWaiter {
+            id,
+            resp_rx,
+            inner: Arc::clone(&self.inner),
+        })
+    }
+
+    pub(crate) async fn call_urgent(
+        &self,
+        id: String,
+        frame: String,
+        timeout: Duration,
+    ) -> Result<Value, WsRpcErr> {
+        self.enqueue_urgent(id, frame)?.wait(timeout).await
     }
 }
 
@@ -2109,7 +2156,7 @@ impl VenueBase {
         // reconnecting replays the same anonymous fills in the same frame order,
         // so resetting occurrences per frame preserves reconnect replay idempotency
         // while still disambiguating identical fills inside a single frame.
-        let mut anon_occ: std::collections::HashMap<String, u32> = std::collections::HashMap::new();
+        let mut anon_occ: Option<std::collections::HashMap<String, u32>> = None;
         let mut any_applied = false;
         let mut latest_live = None;
         for f in fills.iter() {
@@ -2140,7 +2187,10 @@ impl VenueBase {
                     f.quantity.to_bits(),
                     f.price.to_bits()
                 );
-                let occ = anon_occ.entry(base.clone()).or_insert(0);
+                let occ = anon_occ
+                    .get_or_insert_with(std::collections::HashMap::new)
+                    .entry(base.clone())
+                    .or_insert(0);
                 *occ += 1;
                 format!("{base}#{occ}")
             };
@@ -2165,7 +2215,7 @@ impl VenueBase {
                 }
             }
         }
-        if note_reconcile && !is_snapshot && any_applied && !ws_healthy {
+        if note_reconcile && !is_snapshot && any_applied {
             self.reconcile.note_fill_at(&self.account_id, recv);
         }
         latest_live

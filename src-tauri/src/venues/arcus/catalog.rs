@@ -45,7 +45,8 @@ fn parse_arcus(v: &serde_json::Value, now_ms: i64) -> Result<Vec<MarketInfo>, St
         let next_funding = m
             .get("nextFundingAt")
             .and_then(|n| n.as_i64())
-            .and_then(|s| s.checked_mul(1000));
+            .and_then(|s| s.checked_mul(1000))
+            .or_else(|| Some(((now_ms / 3_600_000) + 1) * 3_600_000));
         let mark_px = num_field(m, "markPrice");
         // Open interest is quoted in base units; convert with the mark price.
         let open_interest_usd = match (num_field(m, "openInterest"), mark_px) {

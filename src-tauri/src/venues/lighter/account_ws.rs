@@ -149,7 +149,7 @@ pub(crate) fn merge_ws_positions(
         }
         let parsed = match super::rest::parse_lighter_position(p, symbol.clone()) {
             Ok(opt) => opt,
-            Err(_) => continue,
+            Err(_) => return None,
         };
         let Some((next, opt_upnl)) = parsed else {
             existing.retain(|pos| pos.symbol != symbol);
@@ -609,7 +609,7 @@ impl LighterAdapter {
             &fills,
             None,
             is_snapshot,
-            false,
+            true,
             recv,
             |_, _| {
                 any_new_fill = true;
@@ -1173,7 +1173,7 @@ mod tests {
         let bad_inc = serde_json::json!({
             "1": { "market_id": 1 }
         });
-        assert!(merge_ws_positions(&mut existing, &mut unknown, &bad_inc, &sym_fn, false).is_some());
+        assert!(merge_ws_positions(&mut existing, &mut unknown, &bad_inc, &sym_fn, false).is_none());
         assert_eq!(existing.len(), 1);
         assert_eq!(existing[0].symbol, "BTC");
         assert!((existing[0].qty - 0.5).abs() < 1e-9);
@@ -1825,7 +1825,7 @@ mod tests {
             "expected -0.826 without double count, got {}",
             eth.qty
         );
-        assert!(!reconcile.in_grace("acc-lighter-no-dbl"));
+        assert!(reconcile.in_grace("acc-lighter-no-dbl"));
     }
 
     #[test]

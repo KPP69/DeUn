@@ -96,6 +96,8 @@ impl SyncWatermark {
 /// so stale REST/WS snapshots never overwrite newer account state.
 pub struct ReconcileState {
     last_fill_at: Mutex<HashMap<String, Instant>>,
+    last_ws_pos_at: Mutex<HashMap<String, Instant>>,
+    position_notify: Mutex<HashMap<String, Arc<tokio::sync::Notify>>>,
     watermarks: Mutex<HashMap<String, SyncWatermark>>,
 }
 
@@ -103,16 +105,69 @@ impl ReconcileState {
     pub fn new() -> Self {
         Self {
             last_fill_at: Mutex::new(HashMap::new()),
+            last_ws_pos_at: Mutex::new(HashMap::new()),
+            position_notify: Mutex::new(HashMap::new()),
             watermarks: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// Return (or create) a per-account `Notify` woken whenever a WS position
+    /// snapshot or live fill is recorded, enabling zero-sleep event-driven sync.
+    pub fn position_notifier(&self, account_id: &str) -> Arc<tokio::sync::Notify> {
+        crate::core::util::lock_recover(&self.position_notify)
+            .entry(account_id.to_string())
+            .or_insert_with(|| Arc::new(tokio::sync::Notify::new()))
+            .clone()
+    }
+
+    fn wake_position_notifier(&self, account_id: &str) {
+        if let Some(n) = crate::core::util::lock_recover(&self.position_notify)
+            .get(account_id)
+            .cloned()
+        {
+            n.notify_waiters();
         }
     }
 
     /// Record receipt of an authoritative WS position snapshot for `account_id`.
     pub fn note_ws_position_snapshot(&self, account_id: &str, recv: Instant) {
+        {
+            let mut map = crate::core::util::lock_recover(&self.last_ws_pos_at);
+            map.entry(account_id.to_string())
+                .and_modify(|prev| {
+                    if recv > *prev {
+                        *prev = recv;
+                    }
+                })
+                .or_insert(recv);
+        }
         crate::core::util::lock_recover(&self.watermarks)
             .entry(account_id.to_string())
             .or_default()
             .note_ws_position_snapshot(recv);
+        self.wake_position_notifier(account_id);
+    }
+
+    /// True if a WS position snapshot arrived strictly after the latest recorded fill
+    /// (or if no fill is currently recorded), meaning WS already reflects post-fill state.
+    pub fn has_ws_position_after_last_fill(&self, account_id: &str) -> bool {
+        let last_fill = crate::core::util::lock_recover(&self.last_fill_at)
+            .get(account_id)
+            .copied();
+        let Some(fill_at) = last_fill else {
+            return true;
+        };
+        crate::core::util::lock_recover(&self.last_ws_pos_at)
+            .get(account_id)
+            .copied()
+            .is_some_and(|ws_at| ws_at > fill_at)
+    }
+
+    /// Return the latest fill timestamp recorded for `account_id`, if any.
+    pub fn last_fill_at(&self, account_id: &str) -> Option<Instant> {
+        crate::core::util::lock_recover(&self.last_fill_at)
+            .get(account_id)
+            .copied()
     }
 
     /// Accept a snapshot started at `started` for `account_id` iff
@@ -136,6 +191,8 @@ impl ReconcileState {
     /// for `account_id` so re-connecting starts from a clean slate.
     pub fn remove_account(&self, account_id: &str) {
         crate::core::util::lock_recover(&self.last_fill_at).remove(account_id);
+        crate::core::util::lock_recover(&self.last_ws_pos_at).remove(account_id);
+        crate::core::util::lock_recover(&self.position_notify).remove(account_id);
         crate::core::util::lock_recover(&self.watermarks).remove(account_id);
     }
 
@@ -149,6 +206,7 @@ impl ReconcileState {
             .entry(account_id.to_string())
             .or_default()
             .note_fill(now);
+        self.wake_position_notifier(account_id);
     }
 
     pub fn in_grace(&self, account_id: &str) -> bool {
@@ -878,7 +936,7 @@ pub async fn fetch_pair_positions_authoritative_opt(
     adapter_b: &Arc<dyn ExchangeAdapter>,
 ) -> Result<(Option<Vec<LivePosition>>, Option<Vec<LivePosition>>), String> {
     let mut last_err = String::new();
-    for delay in [0u64, 400] {
+    for delay in [0u64, 250, 500] {
         if delay > 0 {
             tokio::time::sleep(Duration::from_millis(delay)).await;
         }

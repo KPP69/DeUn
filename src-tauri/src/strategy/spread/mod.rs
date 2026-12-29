@@ -53,12 +53,7 @@ pub async fn run_tick(
         &base.id,
         now,
     ) {
-        deps.pair_leases.clear_bid(
-            &base.leg_a.account_id,
-            &base.leg_b.account_id,
-            &base.id,
-        );
-        auto_pool::sample_readonly_while_blocked(deps, base, now);
+        auto_pool::sample_readonly_while_blocked(deps, base, now, master_on);
         let note = format!(
             "锁仓暂停：同组{}持仓 {} 中（只读采样）",
             strategy_kind_label(&lease.owner_kind),

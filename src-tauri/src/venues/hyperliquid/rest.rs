@@ -545,8 +545,15 @@ impl HyperliquidAdapter {
         };
         {
             let mut cache = crate::core::util::lock_recover(user_abstraction_cache());
+            let prev = cache.get(&addr_key).map(|(_, u)| *u);
             cache.insert(addr_key, (Instant::now(), unified));
             prune_timed_cache(&mut cache, USER_ABSTRACTION_TTL, |(t, _)| *t);
+            if unified && prev != Some(true) {
+                tracing::info!(
+                    "[hyperliquid] unified/portfolio margin mode detected for account {} (mempool priority differs from standard margin)",
+                    self.account_id
+                );
+            }
         }
         unified
     }

@@ -613,14 +613,14 @@ impl ExchangeAdapter for ArchAdapter {
             }
         };
 
+        let _guard = self.write_lock.lock().await;
+        let nonce = self.next_order_nonce();
+
         let cloid = req
             .client_order_id
             .clone()
             .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| format!("arch-{now}"));
-
-        let _guard = self.write_lock.lock().await;
-        let nonce = self.next_order_nonce();
+            .unwrap_or_else(|| format!("arch-{now}-{nonce}"));
 
         let payload = ArchOrderPayload {
             account: self.account_bytes,
@@ -1058,6 +1058,7 @@ mod tests {
             is_market: Some(true),
             trigger_is_market: None,
             trigger_slippage_bps: None,
+            expires_after_ms: None,
         };
         let resp = serde_json::json!({
             "status": "filled",
@@ -1125,6 +1126,7 @@ mod tests {
             is_market: None,
             trigger_is_market: None,
             trigger_slippage_bps: None,
+            expires_after_ms: None,
         };
 
         for rej_status in ["rejected", "cancelled", "expired"] {

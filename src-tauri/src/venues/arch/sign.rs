@@ -120,11 +120,30 @@ pub(crate) struct ArchOrderPayload {
 
 /// Compute BIP-340-style domain-separated tagged SHA-256 digest:
 /// `sha256(sha256(tag) || sha256(tag) || exchange_32b || borsh)`.
+fn cached_tag_hash(tag: &str) -> [u8; 32] {
+    use std::sync::OnceLock;
+    static ORDER_V1: OnceLock<[u8; 32]> = OnceLock::new();
+    static CANCEL_V1: OnceLock<[u8; 32]> = OnceLock::new();
+    static AUTH_V1: OnceLock<[u8; 32]> = OnceLock::new();
+    let compute = |t: &str| {
+        let d = digest(&SHA256, t.as_bytes());
+        let mut arr = [0u8; 32];
+        arr.copy_from_slice(d.as_ref());
+        arr
+    };
+    match tag {
+        "arch-perps/order/v1" => *ORDER_V1.get_or_init(|| compute(tag)),
+        "arch-perps/cancel/v1" => *CANCEL_V1.get_or_init(|| compute(tag)),
+        "arch-perps/auth/v1" => *AUTH_V1.get_or_init(|| compute(tag)),
+        _ => compute(tag),
+    }
+}
+
 pub(crate) fn digest_tagged(exchange: &[u8; 32], tag: &str, borsh: &[u8]) -> [u8; 32] {
-    let tag_hash = digest(&SHA256, tag.as_bytes());
+    let tag_hash = cached_tag_hash(tag);
     let mut preimage = Vec::with_capacity(64 + 32 + borsh.len());
-    preimage.extend_from_slice(tag_hash.as_ref());
-    preimage.extend_from_slice(tag_hash.as_ref());
+    preimage.extend_from_slice(&tag_hash);
+    preimage.extend_from_slice(&tag_hash);
     preimage.extend_from_slice(exchange);
     preimage.extend_from_slice(borsh);
     let out = digest(&SHA256, &preimage);

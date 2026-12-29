@@ -90,20 +90,32 @@ impl HyperliquidAdapter {
         nonce: u64,
         risk_reducing: bool,
     ) -> Result<Value, VenueError> {
+        self.post_exchange_with_expiry(action_json, action_mp, nonce, risk_reducing, None)
+            .await
+    }
+
+    pub(crate) async fn post_exchange_with_expiry(
+        &self,
+        action_json: Value,
+        action_mp: &Mp<'_>,
+        nonce: u64,
+        risk_reducing: bool,
+        expires_after: Option<u64>,
+    ) -> Result<Value, VenueError> {
         if risk_reducing {
             self.check_cool_risk_reducing()?;
         } else {
             self.check_cool()?;
         }
         let (secret, _) = self.signing_key()?;
-        let sig =
-            signing::sign_l1_action(&secret, action_mp, nonce).map_err(VenueError::rejected)?;
+        let sig = signing::sign_l1_action_with_expiry(&secret, action_mp, nonce, expires_after)
+            .map_err(VenueError::rejected)?;
         let body = serde_json::json!({
             "action": action_json,
             "nonce": nonce,
             "signature": {"r": sig.r, "s": sig.s, "v": sig.v},
             "vaultAddress": null,
-            "expiresAfter": null,
+            "expiresAfter": expires_after,
         });
         // Primary path: send signed action over the live private WS (`method: "post"`)
         // with a 3s timeout; seamlessly fall back to REST when WS is not connected.
@@ -120,10 +132,16 @@ impl HyperliquidAdapter {
                 },
             })
             .to_string();
-            match self
-                .ws_rpc
-                .call(req_id.to_string(), frame, std::time::Duration::from_secs(3))
-                .await
+            let rpc_res = if risk_reducing {
+                self.ws_rpc
+                    .call_urgent(req_id.to_string(), frame, std::time::Duration::from_secs(3))
+                    .await
+            } else {
+                self.ws_rpc
+                    .call(req_id.to_string(), frame, std::time::Duration::from_secs(3))
+                    .await
+            };
+            match rpc_res
             {
                 Ok(data) => {
                     let resp = &data["response"];
@@ -219,7 +237,11 @@ impl HyperliquidAdapter {
 /// so a future key-name drift fails loudly instead of silently
 /// leaving the order on the book.
 pub(crate) fn cancel_action_mp(asset: u32, oid: u64) -> Mp<'static> {
-    Mp::Map(vec![
+    cancel_action_mp_with_fast(asset, oid, false)
+}
+
+pub(crate) fn cancel_action_mp_with_fast(asset: u32, oid: u64, fast: bool) -> Mp<'static> {
+    let mut fields = vec![
         ("type", Mp::Str("cancel")),
         (
             "cancels",
@@ -228,18 +250,42 @@ pub(crate) fn cancel_action_mp(asset: u32, oid: u64) -> Mp<'static> {
                 ("o", Mp::UInt(oid)),
             ])]),
         ),
-    ])
+    ];
+    if fast {
+        fields.push(("f", Mp::Bool(true)));
+    }
+    Mp::Map(fields)
 }
 
 pub(crate) fn cancel_action_json(asset: u32, oid: u64) -> Value {
-    serde_json::json!({
-        "type": "cancel",
-        "cancels": [{"a": asset, "o": oid}],
-    })
+    cancel_action_json_with_fast(asset, oid, false)
+}
+
+pub(crate) fn cancel_action_json_with_fast(asset: u32, oid: u64, fast: bool) -> Value {
+    if fast {
+        serde_json::json!({
+            "type": "cancel",
+            "cancels": [{"a": asset, "o": oid}],
+            "f": true,
+        })
+    } else {
+        serde_json::json!({
+            "type": "cancel",
+            "cancels": [{"a": asset, "o": oid}],
+        })
+    }
 }
 
 pub(crate) fn cancel_by_cloid_action_mp<'a>(asset: u32, cloid: &'a str) -> Mp<'a> {
-    Mp::Map(vec![
+    cancel_by_cloid_action_mp_with_fast(asset, cloid, false)
+}
+
+pub(crate) fn cancel_by_cloid_action_mp_with_fast<'a>(
+    asset: u32,
+    cloid: &'a str,
+    fast: bool,
+) -> Mp<'a> {
+    let mut fields = vec![
         ("type", Mp::Str("cancelByCloid")),
         (
             "cancels",
@@ -248,14 +294,34 @@ pub(crate) fn cancel_by_cloid_action_mp<'a>(asset: u32, cloid: &'a str) -> Mp<'a
                 ("cloid", Mp::Str(cloid)),
             ])]),
         ),
-    ])
+    ];
+    if fast {
+        fields.push(("f", Mp::Bool(true)));
+    }
+    Mp::Map(fields)
 }
 
 pub(crate) fn cancel_by_cloid_action_json(asset: u32, cloid: &str) -> Value {
-    serde_json::json!({
-        "type": "cancelByCloid",
-        "cancels": [{"asset": asset, "cloid": cloid}],
-    })
+    cancel_by_cloid_action_json_with_fast(asset, cloid, false)
+}
+
+pub(crate) fn cancel_by_cloid_action_json_with_fast(
+    asset: u32,
+    cloid: &str,
+    fast: bool,
+) -> Value {
+    if fast {
+        serde_json::json!({
+            "type": "cancelByCloid",
+            "cancels": [{"asset": asset, "cloid": cloid}],
+            "f": true,
+        })
+    } else {
+        serde_json::json!({
+            "type": "cancelByCloid",
+            "cancels": [{"asset": asset, "cloid": cloid}],
+        })
+    }
 }
 
 /// The `updateLeverage` L1 action (`Exchange.update_leverage` in the

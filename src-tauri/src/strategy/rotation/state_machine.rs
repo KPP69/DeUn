@@ -88,8 +88,23 @@ pub const SEVERE_NEGATIVE_APR_PCT: f64 = -20.0;
 /// so transient 1-tick negative blips do not trigger unnecessary close churn (`60` seconds).
 pub const MILD_NEG_DEBOUNCE_MS: i64 = 60_000;
 
-/// Hold duration threshold (seconds) for the `stale_yield_escape` escape valve (`24` hours).
-pub const STALE_YIELD_ESCAPE_SEC: i64 = 24 * 3600;
+/// Persistence cap (ms) for mild negative funding (`6` hours) before non-urgent Maker escape.
+pub const MILD_NEG_PERSIST_EXIT_MS: i64 = 6 * 3_600_000;
+
+/// Imminent settlement window (ms) before paying funding (`3` minutes).
+pub const MILD_NEG_IMMINENT_MS: i64 = 3 * 60_000;
+
+/// Approaching settlement window (ms) for Maker economic-gate exit (`10` minutes).
+pub const MILD_NEG_APPROACH_MS: i64 = 10 * 60_000;
+
+/// Severe extreme bleed threshold (%) that always escalates immediately to urgent IOC.
+pub const EXTREME_NEGATIVE_APR_PCT: f64 = -50.0;
+
+/// Hold duration threshold (seconds) for the `stale_yield_escape` escape valve (`5` hours).
+pub const STALE_YIELD_ESCAPE_SEC: i64 = 5 * 3600;
+
+/// Maximum minimum-hold lock (seconds) for breakeven `migration_switch` when carry decayed (`30` minutes).
+pub const MIGRATION_DECAY_MIN_HOLD_CAP_SEC: i64 = 30 * 60;
 
 /// Compute the cross-leg adverse basis stop-loss threshold (%):
 /// `min(0.5 * corridor_pct, max(0.5, corridor_pct - protect_liq_buffer_pct))`.
@@ -396,6 +411,9 @@ pub struct ObservedLegs {
     pub executable_close_gross_pnl_usd: Option<f64>,
     /// Cross-leg adverse basis divergence (%) relative to entry/mid for `adverse_basis_stop`.
     pub adverse_basis_pct: Option<f64>,
+    /// True when the pair arbiter confirmed a strictly superior rival strategy bid
+    /// (sustained >= 12s, >15% hysteresis, outside 180s cooldown) requesting a breakeven yield.
+    pub arbiter_preempt_justified: bool,
 }
 
 impl ObservedLegs {
@@ -772,45 +790,7 @@ pub fn step(
                 }
             }
 
-            // 3. Hard Exit 3: Two-zone funding reversal stop-bleed (bypasses min_hold_sec, forces IOC):
-            //    - Severe bleed (gross APR < -20%): urgent immediate IOC exit.
-            //    - Mild flip (-20% <= gross APR < 0%): 60s persistence debounce, then urgent IOC exit.
-            if let Some(g) = current_gross_apr_pct.filter(|v| v.is_finite()) {
-                if g < SEVERE_NEGATIVE_APR_PCT {
-                    next.mild_neg_since_ms = None;
-                    next.phase = RotationPhase::Closing;
-                    next.close_urgent = true;
-                    next.wait_started_ms = Some(now_ms);
-                    next.last_reason =
-                        Some(format!("实时费率差严重倒贴 ({g:.1}%)，紧急平仓止血"));
-                    next.close_reason = Some("negative_funding".into());
-                    cmds.push(RotationCommand::StartClose {
-                        reason: "negative_funding".into(),
-                        urgent: true,
-                    });
-                    return (next, cmds);
-                } else if g < 0.0 {
-                    let since = *next.mild_neg_since_ms.get_or_insert(now_ms);
-                    if now_ms.saturating_sub(since) >= MILD_NEG_DEBOUNCE_MS {
-                        next.mild_neg_since_ms = None;
-                        next.phase = RotationPhase::Closing;
-                        next.close_urgent = true;
-                        next.wait_started_ms = Some(now_ms);
-                        next.last_reason =
-                            Some("实时费率差持续反转倒贴超过 60s，立即吃单平仓止血".to_string());
-                        next.close_reason = Some("negative_funding".into());
-                        cmds.push(RotationCommand::StartClose {
-                            reason: "negative_funding".into(),
-                            urgent: true,
-                        });
-                        return (next, cmds);
-                    }
-                } else {
-                    next.mild_neg_since_ms = None;
-                }
-            }
-
-            // 4. Real net PnL using REST-settled funding when available (preventing phantom linear
+            // 3. Real net PnL using REST-settled funding when available (preventing phantom linear
             //    accrual from firing premature voluntary exits) and executable L2 close PnL when
             //    backed by live orderbook depth (falling back to mark-price uPnL minus est cost).
             let exit_funding_usd = legs
@@ -836,6 +816,131 @@ pub fn step(
                 0.0
             };
 
+            // 4. Hard Exit 3: Settlement-aware & cost-aware funding reversal stop-bleed:
+            //    - Severe bleed (gross APR < -20%): immediate IOC if < -50% or paying within 10m
+            //      (or clock unknown), else non-urgent Maker first while time permits.
+            //    - Mild flip (-20% <= gross APR < 0%): NEVER fire urgent IOC outside <= 3m before
+            //      paying settlement; compare next-settlement cash bleed vs marginal close cost
+            //      so we never burn 28 bps IOC to dodge a 0.2 bps funding tick.
+            if let Some(g) = current_gross_apr_pct.filter(|v| v.is_finite()) {
+                let tau_pay_ms = legs
+                    .pay_next_funding_ms
+                    .filter(|&t| t > now_ms)
+                    .map(|t| t.saturating_sub(now_ms));
+                let hourly_bleed_usd = if notional > 0.0 {
+                    notional * (g.abs() / 100.0) / 8_760.0
+                } else {
+                    0.0
+                };
+                let carry_bleed_usd = legs
+                    .next_settlement_carry_bps
+                    .filter(|v| v.is_finite() && *v < 0.0)
+                    .map(|bps| notional * (-bps) / 10_000.0)
+                    .unwrap_or(0.0);
+                let next_pay_loss_usd = hourly_bleed_usd.max(carry_bleed_usd);
+                let marginal_close_cost_usd = 0.5 * legs.est_round_trip_cost_usd.max(0.0);
+
+                if g < SEVERE_NEGATIVE_APR_PCT {
+                    let urgent = g < EXTREME_NEGATIVE_APR_PCT
+                        || tau_pay_ms.is_none_or(|t| t <= MILD_NEG_APPROACH_MS);
+                    next.mild_neg_since_ms = None;
+                    next.phase = RotationPhase::Closing;
+                    next.close_urgent = urgent;
+                    next.wait_started_ms = Some(now_ms);
+                    next.last_reason = Some(if urgent {
+                        format!("实时费率差严重倒贴 ({g:.1}%)，紧急平仓止血")
+                    } else {
+                        format!("实时费率差严重倒贴 ({g:.1}%)，距结算尚早先挂单平滑离场")
+                    });
+                    next.close_reason = Some("negative_funding".into());
+                    cmds.push(RotationCommand::StartClose {
+                        reason: "negative_funding".into(),
+                        urgent,
+                    });
+                    return (next, cmds);
+                } else if g < 0.0 {
+                    let since = *next.mild_neg_since_ms.get_or_insert(now_ms);
+                    let elapsed = now_ms.saturating_sub(since);
+                    let free_maker_exit = legs.has_executable_close_pnl && real_net_pnl >= 0.0;
+                    let bleed_beats_close =
+                        next_pay_loss_usd > 0.0 && next_pay_loss_usd >= marginal_close_cost_usd;
+
+                    if let Some(tau) = tau_pay_ms {
+                        if tau <= MILD_NEG_IMMINENT_MS && bleed_beats_close {
+                            next.mild_neg_since_ms = None;
+                            next.phase = RotationPhase::Closing;
+                            next.close_urgent = true;
+                            next.wait_started_ms = Some(now_ms);
+                            next.last_reason = Some(format!(
+                                "临近扣费结算且单次倒贴 ({:.3} USD) 高于平仓成本，结算前快平止血",
+                                next_pay_loss_usd
+                            ));
+                            next.close_reason = Some("negative_funding".into());
+                            cmds.push(RotationCommand::StartClose {
+                                reason: "negative_funding".into(),
+                                urgent: true,
+                            });
+                            return (next, cmds);
+                        } else if tau <= MILD_NEG_APPROACH_MS
+                            && elapsed >= MILD_NEG_DEBOUNCE_MS
+                            && (free_maker_exit || bleed_beats_close)
+                        {
+                            next.mild_neg_since_ms = None;
+                            next.phase = RotationPhase::Closing;
+                            next.close_urgent = false;
+                            next.wait_started_ms = Some(now_ms);
+                            next.last_reason = Some(
+                                "轻度负费率临近结算，挂单平滑离场".to_string(),
+                            );
+                            next.close_reason = Some("negative_funding".into());
+                            cmds.push(RotationCommand::StartClose {
+                                reason: "negative_funding".into(),
+                                urgent: false,
+                            });
+                            return (next, cmds);
+                        } else if elapsed >= MILD_NEG_DEBOUNCE_MS
+                            && (free_maker_exit || elapsed >= MILD_NEG_PERSIST_EXIT_MS)
+                        {
+                            next.mild_neg_since_ms = None;
+                            next.phase = RotationPhase::Closing;
+                            next.close_urgent = false;
+                            next.wait_started_ms = Some(now_ms);
+                            next.last_reason = Some(if free_maker_exit {
+                                "轻度负费率已达保本线，挂单无痛离场".to_string()
+                            } else {
+                                "轻度负费率持续超过 6 小时，挂单平滑退出".to_string()
+                            });
+                            next.close_reason = Some("negative_funding".into());
+                            cmds.push(RotationCommand::StartClose {
+                                reason: "negative_funding".into(),
+                                urgent: false,
+                            });
+                            return (next, cmds);
+                        }
+                    } else if elapsed >= MILD_NEG_DEBOUNCE_MS
+                        && (free_maker_exit || elapsed >= MILD_NEG_PERSIST_EXIT_MS)
+                    {
+                        next.mild_neg_since_ms = None;
+                        next.phase = RotationPhase::Closing;
+                        next.close_urgent = false;
+                        next.wait_started_ms = Some(now_ms);
+                        next.last_reason = Some(if free_maker_exit {
+                            "轻度负费率已达保本线，挂单无痛离场".to_string()
+                        } else {
+                            "轻度负费率持续超过 6 小时，挂单平滑退出".to_string()
+                        });
+                        next.close_reason = Some("negative_funding".into());
+                        cmds.push(RotationCommand::StartClose {
+                            reason: "negative_funding".into(),
+                            urgent: false,
+                        });
+                        return (next, cmds);
+                    }
+                } else {
+                    next.mild_neg_since_ms = None;
+                }
+            }
+
             // 5. Settlement-aware defer for positive carry within 5m of next funding settlement.
             if current_gross_apr_pct.is_some_and(|g| g > 0.0)
                 && should_defer_for_settlement(&SettlementDeferInput {
@@ -854,19 +959,37 @@ pub fn step(
                 return (next, cmds);
             }
 
-            // 6. Fast take-profit (only after TAKE_PROFIT_MIN_HOLD_SEC = 120s and L2 verified).
+            // 6. Fast take-profit (only after TAKE_PROFIT_MIN_HOLD_SEC = 120s and L2 verified):
+            //    - Explicit user threshold (`take_profit_min_usd > 0`): strictly respected.
+            //    - Auto mode (`take_profit_min_usd <= 0`): wire fee-elastic `elastic_tp_bps`
+            //      with hard `real_net_pnl >= 0.0` floor so small accounts rotate out fast on profit.
+            let explicit_tp_hit =
+                params.take_profit_min_usd > 0.0 && real_net_pnl >= params.take_profit_min_usd;
+            let elastic_tp_hit = params.take_profit_min_usd <= 0.0
+                && real_net_pnl >= 0.0
+                && legs
+                    .elastic_tp_bps
+                    .is_some_and(|tp| tp.is_finite() && tp > 0.0 && net_gain_bps >= tp);
             if legs.has_executable_close_pnl
-                && params.take_profit_min_usd > 0.0
                 && held_sec >= TAKE_PROFIT_MIN_HOLD_SEC
-                && real_net_pnl >= params.take_profit_min_usd
+                && (explicit_tp_hit || elastic_tp_hit)
             {
                 next.phase = RotationPhase::Closing;
                 next.close_urgent = false;
                 next.wait_started_ms = Some(now_ms);
-                let detail = format!(
-                    "触发浮盈止盈 (净浮盈 {:.2} USD >= {:.2} USD)",
-                    real_net_pnl, params.take_profit_min_usd
-                );
+                let detail = if explicit_tp_hit {
+                    format!(
+                        "触发浮盈止盈 (净浮盈 {:.2} USD >= {:.2} USD)",
+                        real_net_pnl, params.take_profit_min_usd
+                    )
+                } else {
+                    format!(
+                        "触发弹性浮盈止盈 (净收益 {:.1} bps >= {:.1} bps，净浮盈 {:.2} USD)",
+                        net_gain_bps,
+                        legs.elastic_tp_bps.unwrap_or(0.0),
+                        real_net_pnl
+                    )
+                };
                 next.last_reason = Some(detail);
                 next.close_reason = Some("take_profit".into());
                 cmds.push(RotationCommand::StartClose {
@@ -876,10 +999,38 @@ pub fn step(
                 return (next, cmds);
             }
 
-            // 7. Hard Exit 4: Migration switch to a strictly better candidate (breakeven gated, L2 verified).
-            let _ = current_net_apr_pct;
+            // 7. Cross-strategy breakeven preemption (`arbiter_preempt`, strictly Net PnL >= 0):
             if legs.has_executable_close_pnl
-                && held_sec >= min_hold_sec
+                && held_sec >= TAKE_PROFIT_MIN_HOLD_SEC
+                && legs.arbiter_preempt_justified
+                && real_net_pnl >= 0.0
+            {
+                next.phase = RotationPhase::Closing;
+                next.close_urgent = false;
+                next.wait_started_ms = Some(now_ms);
+                next.last_reason =
+                    Some("同组发现更优策略机会，保本让位释放资金".to_string());
+                next.close_reason = Some("arbiter_preempt".into());
+                cmds.push(RotationCommand::StartClose {
+                    reason: "arbiter_preempt".into(),
+                    urgent: false,
+                });
+                return (next, cmds);
+            }
+
+            // 8. Hard Exit 4: Migration switch to a strictly better candidate (breakeven gated, L2 verified).
+            //    When carry decayed below target floor, cap min_hold_sec at 30m so auto_hold_min
+            //    never traps a breakeven position for 12 hours.
+            let _ = current_net_apr_pct;
+            let carry_decayed = current_gross_apr_pct
+                .is_some_and(|g| g.is_finite() && g < params.min_apr_pct.max(10.0));
+            let effective_migration_min_hold = if carry_decayed {
+                min_hold_sec.min(MIGRATION_DECAY_MIN_HOLD_CAP_SEC)
+            } else {
+                min_hold_sec
+            };
+            if legs.has_executable_close_pnl
+                && held_sec >= effective_migration_min_hold
                 && switch_migration_justified
                 && real_net_pnl >= 0.0
             {
@@ -896,20 +1047,20 @@ pub fn step(
                 return (next, cmds);
             }
 
-            // 8. Escape Valve (`stale_yield_escape`): held >= 24h, gross APR dropped below
-            //    50% of `max(min_apr_pct, 10%)`, and real net PnL is within `-0.5 * C_rt`.
+            // 9. Escape Valve (`stale_yield_escape`): held >= 5h, gross APR dropped below
+            //    50% of `max(min_apr_pct, 10%)`, strictly L2-verified and breakeven (`real_net_pnl >= 0.0`).
             let stale_yield_floor_apr = params.min_apr_pct.max(10.0) * 0.5;
-            let stale_cost_floor_usd = -0.5 * legs.est_round_trip_cost_usd.max(0.0);
-            if held_sec >= STALE_YIELD_ESCAPE_SEC
+            if legs.has_executable_close_pnl
+                && held_sec >= STALE_YIELD_ESCAPE_SEC
                 && current_gross_apr_pct.is_some_and(|g| g.is_finite() && g < stale_yield_floor_apr)
-                && net_after_costs_usd.is_finite()
-                && net_after_costs_usd >= stale_cost_floor_usd
+                && real_net_pnl.is_finite()
+                && real_net_pnl >= 0.0
             {
                 next.phase = RotationPhase::Closing;
                 next.close_urgent = false;
                 next.wait_started_ms = Some(now_ms);
                 next.last_reason = Some(format!(
-                    "持仓满 24h 且毛年化低于 {:.1}% 阈值，低收益久持退出释放资金",
+                    "持仓满 5h 且毛年化低于 {:.1}% 阈值，保本退出释放资金",
                     stale_yield_floor_apr
                 ));
                 next.close_reason = Some("stale_yield_escape".into());
@@ -1061,6 +1212,7 @@ mod tests {
             accrued_funding_usd: 0.0,
             settled_funding_usd: None,
             elastic_tp_bps: None,
+            arbiter_preempt_justified: false,
             pay_next_funding_ms: None,
             next_settlement_carry_bps: None,
             auto_hold_min: None,
@@ -1139,6 +1291,7 @@ mod tests {
                     est_round_trip_cost_usd: 1.0,
                     settled_funding_usd: None,
                     elastic_tp_bps: None,
+            arbiter_preempt_justified: false,
                     pay_next_funding_ms: None,
                     next_settlement_carry_bps: None,
                     auto_hold_min: None,
@@ -1209,6 +1362,7 @@ mod tests {
                     est_round_trip_cost_usd: 1.0,
                     settled_funding_usd: None,
                     elastic_tp_bps: None,
+            arbiter_preempt_justified: false,
                     pay_next_funding_ms: None,
                     next_settlement_carry_bps: None,
                     auto_hold_min: None,
@@ -1803,6 +1957,7 @@ mod tests {
                     est_round_trip_cost_usd: 0.0,
                     settled_funding_usd: None,
                     elastic_tp_bps: None,
+            arbiter_preempt_justified: false,
                     pay_next_funding_ms: None,
                     next_settlement_carry_bps: None,
                     auto_hold_min: None,
@@ -1847,6 +2002,7 @@ mod tests {
                     est_round_trip_cost_usd: 0.0,
                     settled_funding_usd: None,
                     elastic_tp_bps: None,
+            arbiter_preempt_justified: false,
                     pay_next_funding_ms: None,
                     next_settlement_carry_bps: None,
                     auto_hold_min: None,
@@ -1977,12 +2133,15 @@ mod tests {
         );
         assert_eq!(s_before.phase, RotationPhase::Holding);
 
-        // Exact 24h with APR < 50% * max(min_apr, 10%) and near-breakeven -> Closing (stale_yield_escape, urgent: false).
+        // Exact 5h with APR < 50% * max(min_apr, 10%) and Net PnL >= 0 -> Closing (stale_yield_escape, urgent: false).
+        let mut be_legs = hedged_legs(3_000.0);
+        be_legs.executable_close_pnl_usd = Some(1.5);
+        be_legs.has_executable_close_pnl = true;
         let (s_exact, c_exact) = step(
             &holding,
             RotationEvent::HoldingTick {
                 now_ms: 10_000 + escape_ms,
-                legs: hedged_legs(3_000.0),
+                legs: be_legs,
                 step_a: 0.001,
                 step_b: 0.001,
                 corridor: None,
@@ -2061,6 +2220,7 @@ mod tests {
             est_round_trip_cost_usd: 3.0,
             settled_funding_usd: None,
             elastic_tp_bps: None,
+            arbiter_preempt_justified: false,
             pay_next_funding_ms: None,
             next_settlement_carry_bps: None,
             auto_hold_min: None,
@@ -2339,6 +2499,7 @@ mod tests {
                     accrued_funding_usd: 0.0,
                     settled_funding_usd: None,
                     elastic_tp_bps: None,
+            arbiter_preempt_justified: false,
                     pay_next_funding_ms: None,
                     next_settlement_carry_bps: None,
                     auto_hold_min: None,
@@ -2375,6 +2536,7 @@ mod tests {
                     accrued_funding_usd: 7.0,
                     settled_funding_usd: None,
                     elastic_tp_bps: None,
+            arbiter_preempt_justified: false,
                     pay_next_funding_ms: None,
                     next_settlement_carry_bps: None,
                     auto_hold_min: None,
@@ -2431,14 +2593,17 @@ mod tests {
         assert_eq!(s_first.phase, RotationPhase::Holding);
         assert_eq!(s_first.mild_neg_since_ms, Some(now));
 
-        // After 60s of continuous mild negative carry (still < min_hold_sec and within
-        // settlement defer window), transitions to Closing (`urgent: false`).
+        // After 60s of continuous mild negative carry with imminent pay settlement (<= 3m)
+        // where next-settlement bleed >= marginal close cost, transitions to Closing (`urgent: true`).
         let now_after = now + MILD_NEG_DEBOUNCE_MS;
+        let mut imminent_legs = hedged_legs(3_000.0);
+        imminent_legs.pay_next_funding_ms = Some(now_after + 2 * 60_000);
+        imminent_legs.next_settlement_carry_bps = Some(-20.0);
         let (s_rev, c_rev) = step(
             &s_first,
             RotationEvent::HoldingTick {
                 now_ms: now_after,
-                legs: hedged_legs(3_000.0),
+                legs: imminent_legs,
                 step_a: 0.001,
                 step_b: 0.001,
                 corridor: None,
@@ -2456,7 +2621,7 @@ mod tests {
             if reason == "negative_funding"
         ));
 
-        // Severe bleed (< -20%) still exits immediately with `urgent: true` (zero debounce).
+        // Extreme bleed (<= -50% APR) still exits immediately with `urgent: true` (zero debounce).
         let (s_sev, c_sev) = step(
             &holding,
             RotationEvent::HoldingTick {
@@ -2465,7 +2630,7 @@ mod tests {
                 step_a: 0.001,
                 step_b: 0.001,
                 corridor: None,
-                current_gross_apr_pct: Some(-25.0),
+                current_gross_apr_pct: Some(-55.0),
                 current_net_apr_pct: Some(-30.0),
                 next_funding_time_ms: Some(now + 2 * 60_000),
                 switch_migration_justified: false,
@@ -2765,6 +2930,7 @@ mod tests {
                     est_round_trip_cost_usd: 1.0,
                                 settled_funding_usd: None,
                                 elastic_tp_bps: None,
+            arbiter_preempt_justified: false,
                                 pay_next_funding_ms: None,
                                 next_settlement_carry_bps: None,
             auto_hold_min: None,
@@ -2797,6 +2963,7 @@ mod tests {
                     est_round_trip_cost_usd: 1.0,
                                 settled_funding_usd: None,
                                 elastic_tp_bps: None,
+            arbiter_preempt_justified: false,
                                 pay_next_funding_ms: None,
                                 next_settlement_carry_bps: None,
             auto_hold_min: None,
@@ -3099,6 +3266,7 @@ mod tests {
             accrued_funding_usd: 12.0,         // phantom linear preview
             settled_funding_usd: Some(0.0),    // REST-settled cash is still 0
             elastic_tp_bps: Some(5.0),
+            arbiter_preempt_justified: false,
             ..Default::default()
         };
         let (next, cmds) = step(
@@ -3273,6 +3441,7 @@ mod tests {
                     accrued_funding_usd: 0.0,
                     settled_funding_usd: None,
                     elastic_tp_bps: None,
+            arbiter_preempt_justified: false,
                     auto_hold_min: None,
                     auto_hold_max: None,
                     has_executable_close_pnl: true,
@@ -3598,6 +3767,7 @@ mod tests {
             accrued_funding_usd: 0.0,
             settled_funding_usd: Some(0.0),
             elastic_tp_bps: Some(12.0),
+            arbiter_preempt_justified: false,
             has_executable_close_pnl: true,
             close_pnl_source: ClosePnlSource::ExecutableL2,
             executable_close_pnl_usd: Some(6.0),

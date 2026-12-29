@@ -1,4 +1,4 @@
-import { Badge, DataTable, SymbolLabel } from "../ui";
+import { Badge, DataTable, SymbolLabel, Tooltip } from "../ui";
 import { fmtPct, fmtTimeSmart, fmtUsd } from "../../lib/format";
 import type { StrategyRecord } from "../../lib/types";
 import { TradingTableSection } from "./tradingShared";
@@ -26,6 +26,7 @@ export const REASON_LABEL: Record<string, string> = {
   omega_elastic_tp: "弹性止盈",
   breakeven_decay: "保本衰减退出",
   migration_switch: "费率迁移轮换",
+  arbiter_preempt: "跨策略优先让位",
   max_hold: "到达最大持仓",
   external_flat: "外部平仓归零",
   imbalance_reconcile: "不平衡补平",
@@ -44,6 +45,8 @@ export function formatCloseReason(raw: string): string {
   if (raw.includes("迁移回本") || raw.includes("更优标的")) return REASON_LABEL.migration_switch;
   if (raw.includes("轮换周期上限")) return REASON_LABEL.max_hold;
   if (raw.includes("保护单或外部已平仓")) return REASON_LABEL.external_flat;
+  if (raw.includes("不平衡") || raw.includes("重试")) return REASON_LABEL.imbalance_reconcile;
+  if (raw.includes("孤儿") || raw.includes("单腿")) return REASON_LABEL.orphan_flatten;
   return raw;
 }
 
@@ -60,6 +63,7 @@ export function closeReasonTone(raw: string): "up" | "info" | "warn" | "down" | 
   }
   if (
     raw === "migration_switch" ||
+    raw === "arbiter_preempt" ||
     raw.startsWith("signal_close") ||
     raw === "auto_flat_reconcile" ||
     raw.includes("迁移回本") ||
@@ -155,15 +159,17 @@ export default function StrategyRecordsSection({
               <span className="block">{fmtUsd(r.netPnlUsd, true)}</span>
               <span className="block text-xs">{fmtPct(r.returnPct, 2, true)}</span>
             </span>,
-            <span key="res" className="block max-w-full" title={r.closeReason}>
-              <Badge
-                variant="tag"
-                tone={closeReasonTone(r.closeReason)}
-                className="max-w-full"
-              >
-                {formatCloseReason(r.closeReason)}
-              </Badge>
-            </span>,
+            <Tooltip key="res" content={r.closeReason}>
+              <span className="block max-w-full min-w-0">
+                <Badge
+                  variant="tag"
+                  tone={closeReasonTone(r.closeReason)}
+                  className="max-w-full"
+                >
+                  {formatCloseReason(r.closeReason)}
+                </Badge>
+              </span>
+            </Tooltip>,
           ];
         })}
       />

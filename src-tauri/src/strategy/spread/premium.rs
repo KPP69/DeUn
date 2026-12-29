@@ -771,7 +771,7 @@ where
     }
     let mid_2h = round1(median_in_place(&mut recent));
     let drift = (mid_2h - midline_24h).abs();
-    let limit = upper_bps.min(lower_bps).max(DRIFT_FLOOR_BPS);
+    let limit = (0.5 * (upper_bps + lower_bps)).max(DRIFT_FLOOR_BPS);
     (Some(mid_2h), drift, drift > limit)
 }
 
@@ -1499,7 +1499,7 @@ pub fn analyze_auto_pool(
             total_score: stats.expected_bps_per_day,
             upper_ok,
             lower_ok,
-            drifting: stats.drifting || stats.vol_diverging,
+            drifting: stats.drifting,
             vol_diverging: stats.vol_diverging,
             drift_bps: stats.drift_bps,
             qualified,
@@ -2114,7 +2114,7 @@ mod tests {
                 "INSERT INTO premium_minutes(pair_key, minute_ts, bid_a, ask_a, bid_b, ask_b,
                    premium_open, premium_high, premium_low, premium_close, premium_mean,
                    premium_std_bps, sell_edge_max_bps, buy_edge_max_bps, samples)
-                 VALUES (?1, ?2, 100.0, 100.1, 99.9, 100.0, 15.0, 15.0, 15.0, 15.0, 15.0, 0.0, 25.0, -5.0, 30)",
+                 VALUES (?1, ?2, 100.0, 100.1, 99.9, 100.0, 25.0, 25.0, 25.0, 25.0, 25.0, 0.0, 25.0, -5.0, 30)",
                 rusqlite::params![pk, ts],
             )
             .unwrap();
@@ -2124,8 +2124,8 @@ mod tests {
         let prof = rolling_profile_with_thresholds(&db, pk, 24, 30, 2.0, 4.0, 4.0)
             .expect("drifting profile ready");
         assert!((prof.midline_bps - 0.0).abs() < 1e-9);
-        assert_eq!(prof.midline_2h_bps, Some(15.0));
-        assert!((prof.drift_bps - 15.0).abs() < 1e-9);
+        assert_eq!(prof.midline_2h_bps, Some(25.0));
+        assert!((prof.drift_bps - 25.0).abs() < 1e-9);
         assert!(prof.drifting, "2h midline +15 vs 24h 0 must flag drifting");
         assert!(!prof.qualified, "drifting pair must be disqualified");
 
@@ -2309,7 +2309,7 @@ mod tests {
             if recent_n < DRIFT_MIN_MINUTES {
                 proptest::prop_assert!(mid_2h.is_none() && drift == 0.0 && !drifting);
             } else {
-                let limit = upper.min(lower).max(DRIFT_FLOOR_BPS);
+                let limit = (0.5 * (upper + lower)).max(DRIFT_FLOOR_BPS);
                 proptest::prop_assert!(mid_2h.is_some() && drift.is_finite());
                 proptest::prop_assert_eq!(drifting, drift > limit);
             }

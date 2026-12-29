@@ -1486,7 +1486,10 @@ pub(crate) async fn check_holding_orphan_with_policy(
             && !has_inflight_order(&deps.exec, &inst.id)
             && fresh_unresolved(&deps.exec, &inst.id, ts).is_none()
             && !deps.exec.orders.has_any_unresolved_for_origin(&strat_origin)
-            && (bypass_grace || (!reconcile.in_grace(&leg_a.account_id) && !reconcile.in_grace(&leg_b.account_id)))
+            && (bypass_grace
+                || (!reconcile.in_grace(&leg_a.account_id) && !reconcile.in_grace(&leg_b.account_id))
+                || (reconcile.has_ws_position_after_last_fill(&leg_a.account_id)
+                    && reconcile.has_ws_position_after_last_fill(&leg_b.account_id)))
     };
     if !live_ready(&live_a, &live_b, now) {
         return false;

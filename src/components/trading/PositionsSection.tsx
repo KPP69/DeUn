@@ -512,13 +512,13 @@ function RotationGroupCard({
               </span>
             }
             rightDetailCol={
-              <span
-                className="block min-w-0 overflow-hidden truncate text-[11px] text-ds-text-3"
+              <div
+                className="flex flex-col gap-0.5 min-w-0 text-[11px] leading-tight text-ds-text-3"
                 title={`SL ${prot.sl != null ? fmtPrice(prot.sl) : protectExpected ? "待补挂" : "—"} · TP ${prot.tp != null ? fmtPrice(prot.tp) : protectExpected ? "待补挂" : "—"}`}
               >
-                <ProtTriggerText label="SL" value={prot.sl} protectExpected={protectExpected} /> ·{" "}
-                <ProtTriggerText label="TP" value={prot.tp} protectExpected={protectExpected} />
-              </span>
+                <span className="truncate"><ProtTriggerText label="SL" value={prot.sl} protectExpected={protectExpected} /></span>
+                <span className="truncate"><ProtTriggerText label="TP" value={prot.tp} protectExpected={protectExpected} /></span>
+              </div>
             }
           />
         );
@@ -664,10 +664,10 @@ function ManualGroupCard({
                       onKeyDown={(e) => toggleKeyDown(e, () => onToggleExpand(key), true)}
                       rightDetailCol={
                         hasProt && act ? (
-                          <span
+                          <div
                             role="button"
                             tabIndex={0}
-                            className="block w-full min-w-0 overflow-hidden truncate text-left text-[11px] text-ds-text-3 cursor-pointer hover:text-ds-text-2 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ds-accent rounded-ds-xs"
+                            className="flex flex-col gap-0.5 w-full min-w-0 text-left text-[11px] leading-tight text-ds-text-3 cursor-pointer hover:text-ds-text-2 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ds-accent rounded-ds-xs"
                             onClick={(e) => {
                               e.stopPropagation();
                               onProtect(p);
@@ -681,12 +681,12 @@ function ManualGroupCard({
                             }}
                             title={`SL ${prot.sl != null ? fmtPrice(prot.sl) : "—"} · TP ${prot.tp != null ? fmtPrice(prot.tp) : "—"}（点击编辑止盈止损）`}
                           >
-                            SL <span className="text-ds-down">{prot.sl != null ? fmtPrice(prot.sl) : "—"}</span> · TP{" "}
-                            <span className="text-ds-up">{prot.tp != null ? fmtPrice(prot.tp) : "—"}</span>
-                          </span>
+                            <span className="truncate">SL <span className="text-ds-down">{prot.sl != null ? fmtPrice(prot.sl) : "—"}</span></span>
+                            <span className="truncate">TP <span className="text-ds-up">{prot.tp != null ? fmtPrice(prot.tp) : "—"}</span></span>
+                          </div>
                         ) : (
-                          <span
-                            className="block min-w-0 overflow-hidden truncate text-[11px] text-ds-text-3"
+                          <div
+                            className="flex flex-col gap-0.5 min-w-0 text-[11px] leading-tight text-ds-text-3"
                             title={
                               hasProt
                                 ? `SL ${prot.sl != null ? fmtPrice(prot.sl) : "—"} · TP ${prot.tp != null ? fmtPrice(prot.tp) : "—"}`
@@ -695,13 +695,13 @@ function ManualGroupCard({
                           >
                             {hasProt ? (
                               <>
-                                SL <span className="text-ds-down">{prot.sl != null ? fmtPrice(prot.sl) : "—"}</span> · TP{" "}
-                                <span className="text-ds-up">{prot.tp != null ? fmtPrice(prot.tp) : "—"}</span>
+                                <span className="truncate">SL <span className="text-ds-down">{prot.sl != null ? fmtPrice(prot.sl) : "—"}</span></span>
+                                <span className="truncate">TP <span className="text-ds-up">{prot.tp != null ? fmtPrice(prot.tp) : "—"}</span></span>
                               </>
                             ) : (
-                              "无保护单"
+                              <span className="truncate">无保护单</span>
                             )}
-                          </span>
+                          </div>
                         )
                       }
                       actionCol={

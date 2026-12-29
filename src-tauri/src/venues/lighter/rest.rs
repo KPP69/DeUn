@@ -655,6 +655,9 @@ impl LighterAdapter {
         tx_info: &str,
         priority: RequestPriority,
     ) -> VenueResult<String> {
+        // Lighter Standard accounts share the 60/min write budget across both WS
+        // `jsonapi/sendtx` and REST `/api/v1/sendTx`, so acquire once up front.
+        self.acquire_rest_budget(priority)?;
         // Primary path: send signed transaction over the live private WS (`jsonapi/sendtx`)
         // with a 3s timeout; seamlessly fall back to REST when WS is not connected.
         if self.ws_rpc.is_connected() {
@@ -670,10 +673,16 @@ impl LighterAdapter {
                 },
             })
             .to_string();
-            match self
-                .ws_rpc
-                .call(req_id, frame, Duration::from_secs(3))
-                .await
+            let rpc_res = if matches!(priority, RequestPriority::Safety) {
+                self.ws_rpc
+                    .call_urgent(req_id, frame, Duration::from_secs(3))
+                    .await
+            } else {
+                self.ws_rpc
+                    .call(req_id, frame, Duration::from_secs(3))
+                    .await
+            };
+            match rpc_res
             {
                 Ok(v) => {
                     if let Some(err) = v.get("error").filter(|e| !e.is_null()) {
@@ -707,8 +716,7 @@ impl LighterAdapter {
                 }
             }
         }
-        // Consume REST rate budget only when falling back from WS RPC to HTTP /api/v1/sendTx.
-        self.acquire_rest_budget(priority)?;
+
         let url = format!("{}/api/v1/sendTx", self.network.rest_base());
         let req = self
             .http()

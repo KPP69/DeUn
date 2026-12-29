@@ -521,8 +521,8 @@ async fn holding_orphan_aborts_when_rest_confirm_fails() {
         handled,
         "H11: REST error must block new opens while aborting blind flatten"
     );
-    assert_eq!(fake_a.rest_position_calls.load(std::sync::atomic::Ordering::SeqCst), 2);
-    assert_eq!(fake_b.rest_position_calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+    assert_eq!(fake_a.rest_position_calls.load(std::sync::atomic::Ordering::SeqCst), 3);
+    assert_eq!(fake_b.rest_position_calls.load(std::sync::atomic::Ordering::SeqCst), 3);
     assert!(fake_a.placed.lock().unwrap().is_empty());
     assert!(fake_b.placed.lock().unwrap().is_empty());
     assert!(crate::strategy::load_strategies(&deps.db).unwrap()[0].enabled);

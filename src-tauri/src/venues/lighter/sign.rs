@@ -436,6 +436,7 @@ pub struct LighterSigner {
     public: [u8; ELEMENT_BYTES],
     seed: [u8; 32],
     nonce_guard: Mutex<NonceGuard>,
+    cached_auth_token: Mutex<Option<(std::time::Instant, String)>>,
 }
 
 impl std::fmt::Debug for LighterSigner {
@@ -539,6 +540,7 @@ impl LighterSigner {
             public,
             seed,
             nonce_guard: Mutex::new(NonceGuard::default()),
+            cached_auth_token: Mutex::new(None),
         })
     }
 
@@ -731,10 +733,27 @@ impl LighterSigner {
     }
 
     pub async fn auth_token_async(self: &Arc<Self>) -> Result<String, String> {
+        // Lighter auth tokens are valid for 7 hours; cache for 6 hours to avoid
+        // repeating ECgFp5 Schnorr signing on every authenticated GET.
+        const AUTH_TOKEN_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(6 * 3600);
+        if let Some((_, tok)) = self
+            .cached_auth_token
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .filter(|(t, _)| t.elapsed() < AUTH_TOKEN_CACHE_TTL)
+        {
+            return Ok(tok.clone());
+        }
         let signer = Arc::clone(self);
-        tokio::task::spawn_blocking(move || signer.auth_token())
+        let tok = tokio::task::spawn_blocking(move || signer.auth_token())
             .await
-            .map_err(|e| format!("Lighter 认证令牌任务异常：{e}"))?
+            .map_err(|e| format!("Lighter 认证令牌任务异常：{e}"))??;
+        *self
+            .cached_auth_token
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some((std::time::Instant::now(), tok.clone()));
+        Ok(tok)
     }
 }
 

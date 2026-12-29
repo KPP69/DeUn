@@ -407,10 +407,17 @@ pub struct LeaseBid {
 }
 
 /// Thread-safe in-memory Position Lease manager keyed by `canonical_pair_key(acc_a, acc_b)`.
+/// Minimum continuous dominance duration (ms) before a rival strategy can request breakeven preemption (`12s`).
+pub const ARBITER_PREEMPT_DOMINANCE_MS: i64 = 12_000;
+/// Minimum cooldown (ms) between cross-strategy preemptions on the same AB pair (`180s`).
+pub const ARBITER_PREEMPT_COOLDOWN_MS: i64 = 180_000;
+
 #[derive(Debug, Default)]
 pub struct PairLeaseManager {
     leases: Mutex<HashMap<String, PositionLease>>,
     bids: Mutex<HashMap<String, HashMap<String, LeaseBid>>>,
+    preempt_since_ms: Mutex<HashMap<String, (String, i64)>>,
+    last_preempt_ms: Mutex<HashMap<String, i64>>,
 }
 
 /// Request payload for acquiring an exclusive AB-leg position lease.
@@ -597,6 +604,72 @@ impl PairLeaseManager {
     pub fn get(&self, acc_a: &str, acc_b: &str) -> Option<PositionLease> {
         let key = canonical_pair_key(acc_a, acc_b);
         lock_recover(&self.leases).get(&key).cloned()
+    }
+
+    /// Check whether a sibling strategy holds a fresh, actionable Tier-A bid that
+    /// strictly dominates `holder_hourly_usd` (by `ARBITER_HYSTERESIS_RATIO` + noise floor)
+    /// continuously for at least `ARBITER_PREEMPT_DOMINANCE_MS` outside the 180s pair cooldown.
+    pub fn check_preempt_offer_at(
+        &self,
+        acc_a: &str,
+        acc_b: &str,
+        holder_strategy_id: &str,
+        holder_hourly_usd: f64,
+        now: i64,
+    ) -> Option<(String, String, f64)> {
+        let key = canonical_pair_key(acc_a, acc_b);
+        if lock_recover(&self.last_preempt_ms)
+            .get(&key)
+            .is_some_and(|&t| now.saturating_sub(t) < ARBITER_PREEMPT_COOLDOWN_MS)
+        {
+            return None;
+        }
+        let holder_base = if holder_hourly_usd.is_finite() {
+            holder_hourly_usd.max(0.0)
+        } else {
+            0.0
+        };
+        let threshold = (holder_base * ARBITER_HYSTERESIS_RATIO).max(holder_base + 0.005);
+        let best_rival = {
+            let bids = lock_recover(&self.bids);
+            bids.get(&key).and_then(|pair_bids| {
+                pair_bids
+                    .values()
+                    .filter(|b| {
+                        b.strategy_id != holder_strategy_id
+                            && b.actionable_now
+                            && now.saturating_sub(b.updated_at_ms) <= LEASE_BID_TTL_MS
+                            && b.score.is_finite()
+                            && b.score >= threshold
+                    })
+                    .max_by(|a, b| a.score.total_cmp(&b.score))
+                    .cloned()
+            })
+        };
+        let mut since_map = lock_recover(&self.preempt_since_ms);
+        let Some(rival) = best_rival else {
+            since_map.remove(&key);
+            return None;
+        };
+        let first_ts = match since_map.get(&key) {
+            Some((prev_id, ts)) if prev_id == &rival.strategy_id => *ts,
+            _ => {
+                since_map.insert(key.clone(), (rival.strategy_id.clone(), now));
+                now
+            }
+        };
+        if now.saturating_sub(first_ts) >= ARBITER_PREEMPT_DOMINANCE_MS {
+            Some((rival.strategy_id, rival.symbol, rival.score))
+        } else {
+            None
+        }
+    }
+
+    /// Record completion of a cross-strategy breakeven preemption to enforce the 180s cooldown.
+    pub fn note_preempt_completed_at(&self, acc_a: &str, acc_b: &str, now: i64) {
+        let key = canonical_pair_key(acc_a, acc_b);
+        lock_recover(&self.preempt_since_ms).remove(&key);
+        lock_recover(&self.last_preempt_ms).insert(key, now);
     }
 
     /// Snapshot all currently active `(pair_key, PositionLease)` entries.
@@ -1141,7 +1214,11 @@ pub fn adapt_spread_auto_candidates_with_opts(
                 format!("{}/{} bps", fmt_num1(pool.min_upper_bps), fmt_num1(pool.min_lower_bps))
             };
 
-            let (tier, status_label, block_reason) = if is_holding_this {
+            let is_pending_entry = is_holding_this
+                && live_hold.is_some_and(|h| h.phase == "pending" && h.qty_base.abs() <= 1e-12);
+            let (tier, status_label, block_reason) = if is_pending_entry {
+                ("P".to_string(), "挂单中".to_string(), None)
+            } else if is_holding_this {
                 ("P".to_string(), "持仓中".to_string(), None)
             } else if inst.record_only {
                 ("D".to_string(), "演练中".to_string(), Some("演练模式，不参与实盘竞标".to_string()))

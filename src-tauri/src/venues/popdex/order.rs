@@ -322,6 +322,66 @@ impl PopdexAdapter {
         Ok(tx_hash.to_string())
     }
 
+    /// Wait briefly for on-chain receipt (`status == "0x1"`), waking early when
+    /// private WS pushes an authoritative order status for `cloid`.
+    async fn wait_receipt_or_ws(&self, tx_hash: &str, cloid: &str) -> VenueResult<bool> {
+        let ws_notify = self.ws_healthy().then(|| self.orders.notifier_for(cloid));
+        let deadline = Instant::now() + RECEIPT_POLL_TIMEOUT;
+        while Instant::now() < deadline {
+            if let Some(o) = self.orders.get(cloid) {
+                if o.status.is_terminal() || (!o.order_id.is_empty() && o.status == OrderStatus::Open) {
+                    return Ok(true);
+                }
+            }
+            match self
+                .send_rpc_single(
+                    "eth_getTransactionReceipt",
+                    serde_json::json!([tx_hash]),
+                    false,
+                )
+                .await
+            {
+                Ok(res) => {
+                    if res.is_object() {
+                        let status = res["status"].as_str().unwrap_or("");
+                        if status.eq_ignore_ascii_case("0x1") {
+                            return Ok(true);
+                        }
+                        if status.eq_ignore_ascii_case("0x0") {
+                            if let Some(code) = extract_popdex_revert_code(&res) {
+                                let code_i64 = code as i64;
+                                if matches!(
+                                    code_i64,
+                                    -32001 | -32002 | 50009 | 50011 | 10800 | 10801 | 10802
+                                        | 13100 | 11305 | 12300 | 12301 | 13211
+                                ) {
+                                    return Err(map_popdex_rpc_error(
+                                        code_i64,
+                                        &format!("链上交易回滚（tx={tx_hash}）"),
+                                    ));
+                                }
+                                return Err(VenueError::rejected(format!(
+                                    "PopDEX 链上交易回滚（code={code}，tx={tx_hash}）"
+                                )));
+                            }
+                            return Err(VenueError::rejected(format!(
+                                "PopDEX 链上交易回滚（tx={tx_hash}）"
+                            )));
+                        }
+                    }
+                }
+                Err(err @ VenueError::RateLimited { .. }) => return Err(err),
+                Err(_) => {}
+            }
+            if let Some(ref notify) = ws_notify {
+                let _ = tokio::time::timeout(RECEIPT_POLL_INTERVAL, notify.notified()).await;
+            } else {
+                tokio::time::sleep(RECEIPT_POLL_INTERVAL).await;
+            }
+        }
+        Ok(false)
+    }
+
     /// Wait briefly for on-chain receipt (`status == "0x1"`).
     async fn wait_receipt(&self, tx_hash: &str) -> VenueResult<bool> {
         let deadline = Instant::now() + RECEIPT_POLL_TIMEOUT;
@@ -625,7 +685,7 @@ impl ExchangeAdapter for PopdexAdapter {
             .sign_and_broadcast(ORDER_PRECOMPILE, &calldata, req.reduce_only)
             .await?;
         self.invalidate_plan_orders_cache();
-        let mined = match self.wait_receipt(&tx_hash).await {
+        let mined = match self.wait_receipt_or_ws(&tx_hash, &clean_cloid).await {
             Ok(v) => v,
             Err(err @ VenueError::Rejected { .. }) => {
                 // Invalidate cached position mode so the next order re-checks hedge/oneway.

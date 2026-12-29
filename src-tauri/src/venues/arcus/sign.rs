@@ -199,6 +199,14 @@ pub fn good_til_us() -> i64 {
     now_us + 40 * 24 * 3600 * 1_000_000
 }
 
+pub fn good_til_us_for(expires_after_ms: Option<i64>) -> i64 {
+    let now_us = adjusted_wall_ns().max(LAST_NS.load(Ordering::SeqCst)) / 1_000;
+    match expires_after_ms {
+        Some(ms) if ms > 0 => ms.saturating_mul(1_000).max(now_us + 5_000_000),
+        _ => now_us + 40 * 24 * 3600 * 1_000_000,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

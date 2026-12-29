@@ -42,6 +42,12 @@ pub struct VenueCapabilities {
     /// True when the venue supports fast low-latency cancel/replace (false for ~300ms batch venues like Lighter).
     #[serde(default)]
     pub fast_cancel: bool,
+    /// True when the venue supports native atomic order modification (cancel+replace in one call).
+    #[serde(default)]
+    pub native_modify: bool,
+    /// True when the venue supports native order TTL / `expiresAfter` on entry orders.
+    #[serde(default)]
+    pub order_ttl: bool,
     /// True when position TP/SL must be submitted atomically as a 2-order pair (Arcus).
     pub atomic_tpsl_pair: bool,
     /// True when the venue reports native `liquidation_price` on positions.
@@ -259,6 +265,16 @@ pub trait ExchangeAdapter: Send + Sync {
     /// — the caller must query as well.
     async fn cancel_order(&self, account_id: &str, order_id: &str, symbol: &str)
         -> VenueResult<()>;
+    /// Atomically modify an existing resting order (price/quantity) when
+    /// `capabilities().native_modify == true`. Default: unsupported.
+    async fn modify_order(
+        &self,
+        _account_id: &str,
+        _order_id: &str,
+        _req: OrderRequest,
+    ) -> VenueResult<Order> {
+        Err(VenueError::Unsupported("modify_order"))
+    }
     /// Authoritative order state by cloid (orderStatus + fills).
     /// `Err(Rejected { msg, .. })` with `msg == UNKNOWN_OID` means
     /// the exchange has no such order — the caller keeps the order

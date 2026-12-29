@@ -178,10 +178,18 @@ fn keccak256(data: &[u8]) -> [u8; 32] {
 /// vault-address flag for `vaultAddress = None`; no `expires_after`
 /// is ever appended (we never set one).
 pub fn action_hash(action: &Mp, nonce: u64) -> [u8; 32] {
+    action_hash_with_expiry(action, nonce, None)
+}
+
+pub fn action_hash_with_expiry(action: &Mp, nonce: u64, expires_after: Option<u64>) -> [u8; 32] {
     let mut data = Vec::new();
     encode_msgpack(action, &mut data);
     data.extend_from_slice(&nonce.to_be_bytes());
     data.push(0x00);
+    if let Some(exp) = expires_after {
+        data.push(0x00);
+        data.extend_from_slice(&exp.to_be_bytes());
+    }
     keccak256(&data)
 }
 
@@ -264,8 +272,17 @@ fn cached_signing_key(secret: &[u8; 32]) -> Result<SigningKey, String> {
 }
 
 pub fn sign_l1_action(secret: &[u8; 32], action: &Mp, nonce: u64) -> Result<HlSignature, String> {
+    sign_l1_action_with_expiry(secret, action, nonce, None)
+}
+
+pub fn sign_l1_action_with_expiry(
+    secret: &[u8; 32],
+    action: &Mp,
+    nonce: u64,
+    expires_after: Option<u64>,
+) -> Result<HlSignature, String> {
     let sk = cached_signing_key(secret)?;
-    let digest = l1_digest(action_hash(action, nonce));
+    let digest = l1_digest(action_hash_with_expiry(action, nonce, expires_after));
     let (sig, recid) = sk
         .sign_prehash_recoverable(&digest)
         .map_err(|e| format!("EIP-712 签名失败：{e}"))?;

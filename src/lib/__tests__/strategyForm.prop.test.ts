@@ -143,7 +143,7 @@ describe("Strategy form real validation property tests", () => {
         name: "Entropy",
         note: null,
         symbolPrefix: "xyz:",
-        capabilities: { trading: true, triggerOrders: true, triggerLimitOrders: false, accountWs: true, setLeverage: true, wsTrading: false, isolatedMarginOnly: false, postOnlyOrders: true, fastCancel: true, atomicTpslPair: false, nativeLiquidationPrice: true, serverTimeEndpoint: false, marketTriggerSlippageBps: 500, maxPositionTpslGroups: 1 },
+        capabilities: { trading: true, triggerOrders: true, triggerLimitOrders: false, accountWs: true, setLeverage: true, wsTrading: false, isolatedMarginOnly: false, postOnlyOrders: true, fastCancel: true, nativeModify: false, orderTtl: false, atomicTpslPair: false, nativeLiquidationPrice: true, serverTimeEndpoint: false, marketTriggerSlippageBps: 500, maxPositionTpslGroups: 1 },
         fields: [],
       },
       {
@@ -151,7 +151,7 @@ describe("Strategy form real validation property tests", () => {
         name: "Hyperliquid",
         note: null,
         symbolPrefix: null,
-        capabilities: { trading: true, triggerOrders: true, triggerLimitOrders: false, accountWs: true, setLeverage: true, wsTrading: false, isolatedMarginOnly: false, postOnlyOrders: true, fastCancel: true, atomicTpslPair: false, nativeLiquidationPrice: true, serverTimeEndpoint: false, marketTriggerSlippageBps: 500, maxPositionTpslGroups: 1 },
+        capabilities: { trading: true, triggerOrders: true, triggerLimitOrders: false, accountWs: true, setLeverage: true, wsTrading: false, isolatedMarginOnly: false, postOnlyOrders: true, fastCancel: true, nativeModify: false, orderTtl: false, atomicTpslPair: false, nativeLiquidationPrice: true, serverTimeEndpoint: false, marketTriggerSlippageBps: 500, maxPositionTpslGroups: 1 },
         fields: [],
       },
     ];

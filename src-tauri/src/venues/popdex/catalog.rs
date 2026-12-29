@@ -284,7 +284,12 @@ async fn fetch_paginated_list(
         }
         let batch_len = arr.len();
         all.extend(arr.iter().cloned());
-        let next_cursor = v["cursor"].as_str().unwrap_or("").trim().to_string();
+        let next_cursor = v["nextCursor"]
+            .as_str()
+            .or_else(|| v["cursor"].as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
         if batch_len < 100 || next_cursor.is_empty() || next_cursor == cursor {
             break;
         }

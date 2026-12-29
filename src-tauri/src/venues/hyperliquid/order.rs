@@ -9,7 +9,7 @@ use async_trait::async_trait;
 use serde_json::Value;
 
 use super::sign::{
-    cancel_action_json, cancel_action_mp, cancel_by_cloid_action_json, cancel_by_cloid_action_mp,
+    cancel_action_json_with_fast, cancel_action_mp_with_fast, cancel_by_cloid_action_json_with_fast, cancel_by_cloid_action_mp_with_fast,
     update_isolated_margin_action_json, update_isolated_margin_action_mp,
     update_leverage_action_json, update_leverage_action_mp, usd_to_ntli,
 };
@@ -1023,8 +1023,19 @@ impl ExchangeAdapter for HyperliquidAdapter {
             order_type,
             &cloid,
         );
+        let expires_after = if !req.reduce_only && req.trigger_px.is_none() {
+            req.expires_after_ms.filter(|&ms| ms > 0).map(|ms| ms as u64)
+        } else {
+            None
+        };
         let v = self
-            .post_exchange(action_json, &action_mp, nonce, req.reduce_only)
+            .post_exchange_with_expiry(
+                action_json,
+                &action_mp,
+                nonce,
+                req.reduce_only,
+                expires_after,
+            )
             .await?;
         if v["status"].as_str() == Some("err") {
             return Err(VenueError::rejected(format!(
@@ -1043,7 +1054,9 @@ impl ExchangeAdapter for HyperliquidAdapter {
         let (mut oid, raw_status, fill_qty, fill_px) = parse_place_status(first)?;
         if oid.is_empty() && raw_status == OrderStatus::Open {
             if let Some(trig_px) = aligned_trigger_px {
-                if let Ok(open_orders) = self.get_open_orders(&req.account_id).await {
+                if let Some(cached) = self.orders.get(&cloid).filter(|o| !o.order_id.is_empty()) {
+                    oid = cached.order_id;
+                } else if let Ok(open_orders) = self.get_open_orders(&req.account_id).await {
                     if let Some(recovered) = find_trigger_order_oid_in_open(
                         &open_orders,
                         &cloid,
@@ -1096,17 +1109,27 @@ impl ExchangeAdapter for HyperliquidAdapter {
         let (_secret, agent_addr) = self.signing_key()?;
         let asset = self.resolve_asset(symbol).await?;
         let normalized_cloid: String;
+        // Hyperliquid fast-cancel (`f: true`) is strictly for non-trigger orders;
+        // trigger cancels reject `f: true` and `f: false` must be omitted.
+        let use_fast_cancel = self
+            .orders
+            .get_by_account_oid(&self.account_id, order_id)
+            .or_else(|| self.orders.get(order_id))
+            .is_some_and(|o| o.trigger_px.is_none() && !o.is_position_tpsl);
         let (action_mp, action_json) = if order_id.starts_with("0x") || order_id.starts_with("0X") {
             normalized_cloid = validate_hl_cloid(order_id).map_err(VenueError::rejected)?;
             (
-                cancel_by_cloid_action_mp(asset, &normalized_cloid),
-                cancel_by_cloid_action_json(asset, &normalized_cloid),
+                cancel_by_cloid_action_mp_with_fast(asset, &normalized_cloid, use_fast_cancel),
+                cancel_by_cloid_action_json_with_fast(asset, &normalized_cloid, use_fast_cancel),
             )
         } else {
             let oid: u64 = order_id
                 .parse()
                 .map_err(|_| VenueError::rejected(format!("订单号格式不正确：{order_id}")))?;
-            (cancel_action_mp(asset, oid), cancel_action_json(asset, oid))
+            (
+                cancel_action_mp_with_fast(asset, oid, use_fast_cancel),
+                cancel_action_json_with_fast(asset, oid, use_fast_cancel),
+            )
         };
         let nonce = NonceAllocator::next(&agent_addr);
         let v = self

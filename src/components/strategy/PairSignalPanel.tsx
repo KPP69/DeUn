@@ -82,11 +82,18 @@ function fmtMarginHold(marginUsd: number, holdHours: number | null | undefined, 
 }
 
 function fmtHourlyPay(v: number): string {
-  return Number.isFinite(v) && v > 0 ? `$${fmtFixed(v, 2)}/h` : "—";
+  if (!Number.isFinite(v) || v <= 0) return "—";
+  if (v < 0.005) return "<$0.01/h";
+  return `$${fmtFixed(v, 2)}/h`;
 }
 
 function buildVerdict(c: ArbiterCandidate, activeStrategyCount: number): { text: string; tone: "up" | "info" | "warn" } {
-  if (c.tier === "P") return { text: "当前持仓中 · 独占本组 AB 腿仓位，其他策略暂停新开仓", tone: "up" };
+  if (c.tier === "P") {
+    if (c.statusLabel === "挂单中") {
+      return { text: "当前开仓挂单等待成交 · 已锁定本组 AB 腿仓位，其他策略暂停新开仓", tone: "info" };
+    }
+    return { text: "当前持仓中 · 独占本组 AB 腿仓位，其他策略暂停新开仓", tone: "up" };
+  }
   if (c.tier === "A") {
     const rankStr = c.rank != null ? `第 ${c.rank}` : "";
     const hourly = fmtHourlyPay(c.compositeScore);
@@ -219,7 +226,7 @@ export function PairSignalPanel({ bundle, activeTab, focusSymbol, onTabChange, n
           className={`cursor-pointer border-b border-ds-line/55 transition-colors hover:bg-ds-hover/50 ds-focus-ring ${expanded ? "bg-ds-hover/40" : ""} ${c.tier === "C" || c.tier === "D" ? "opacity-85" : ""}`}
         >
           <td className="py-2.5 pl-3 pr-2 num text-xs text-ds-text-3 whitespace-nowrap overflow-hidden">
-            {c.tier === "P" ? <Badge tone="up">持仓</Badge> : c.rank != null ? <span className="font-semibold text-ds-text-1">#{c.rank}</span> : "—"}
+            {c.tier === "P" ? <Badge tone={c.statusLabel === "挂单中" ? "info" : "up"}>{c.statusLabel === "挂单中" ? "挂单" : "持仓"}</Badge> : c.rank != null ? <span className="font-semibold text-ds-text-1">#{c.rank}</span> : "—"}
           </td>
           <td className="py-2.5 px-2 whitespace-nowrap overflow-hidden">
             <ExpandableChevronCell expanded={expanded} label={sym} title={sym} />
@@ -237,7 +244,7 @@ export function PairSignalPanel({ bundle, activeTab, focusSymbol, onTabChange, n
           <td className={effCls}>{noEff || c.rVol == null ? "—" : fmtFixed(c.rVol, 1, "x/h")}</td>
           <td className={effCls}>{noEff || c.rProfit == null ? "—" : fmtFixed(c.rProfit, 1, " bp/h")}</td>
           <td className={`py-2.5 px-2 num text-xs font-semibold whitespace-nowrap overflow-hidden ${Number.isFinite(c.compositeScore) && c.compositeScore > 0 ? "text-ds-accent" : "text-ds-text-3"}`}>
-            {Number.isFinite(c.compositeScore) && c.compositeScore > 0 ? `$${fmtFixed(c.compositeScore, 2)}/h` : "—"}
+            {fmtHourlyPay(c.compositeScore)}
           </td>
           <td className="py-2.5 pl-2 pr-3 whitespace-nowrap overflow-hidden"><Badge tone={tb.tone}>{tb.label}</Badge></td>
         </tr>
@@ -288,7 +295,7 @@ export function PairSignalPanel({ bundle, activeTab, focusSymbol, onTabChange, n
                 topCandidate
                   ? topCandidate.tier === "P"
                     ? `独占持仓 · ${topCandidate.triggerSummary.replace(/^持仓\s*/, "")}`
-                    : `${Number.isFinite(topCandidate.compositeScore) && topCandidate.compositeScore > 0 ? `时薪 $${fmtFixed(topCandidate.compositeScore, 2)}/h` : "等待合格信号"} · ${shouldHideEv(topCandidate) ? "—" : fmtSignedUsdEv(topCandidate.expectedNetUsd)}`
+                    : `${Number.isFinite(topCandidate.compositeScore) && topCandidate.compositeScore > 0 ? `时薪 ${fmtHourlyPay(topCandidate.compositeScore)}` : "等待合格信号"} · ${shouldHideEv(topCandidate) ? "—" : fmtSignedUsdEv(topCandidate.expectedNetUsd)}`
                   : "等待合格信号"
               }
             />

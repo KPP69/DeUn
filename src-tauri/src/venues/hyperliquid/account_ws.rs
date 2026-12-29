@@ -630,20 +630,20 @@ impl HyperliquidAdapter {
             .cloned()
             .collect();
         if !delta_fills.is_empty() {
-            if !replay {
-                // Suppress false-positive drift warnings on the authoritative
-                // `clearinghouseState` frame arriving immediately after a live WS fill,
-                // without speculatively mutating `live.positions`.
-                self.reconcile.note_fill_at(&self.account_id, recv);
-            }
+            let mut any_new_fill = false;
             let _ = self.base.apply_ws_trade_fills(
                 &delta_fills,
                 None,
                 replay,
-                false,
+                true,
                 recv,
-                |_, _| {},
+                |_, _| {
+                    any_new_fill = true;
+                },
             );
+            if !replay && any_new_fill {
+                crate::venues::ExchangeAdapter::wake_sync(self);
+            }
         }
         self.note_ws_heartbeat();
         // Group by cloid: one append per order keeps the store write

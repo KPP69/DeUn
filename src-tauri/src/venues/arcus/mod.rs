@@ -161,6 +161,8 @@ impl Venue for ArcusVenue {
             isolated_margin_only: false,
             post_only_orders: true,
             fast_cancel: true,
+            native_modify: true,
+            order_ttl: true,
             atomic_tpsl_pair: true,
             native_liquidation_price: true,
             server_time_endpoint: true,

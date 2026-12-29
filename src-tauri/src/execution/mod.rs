@@ -950,6 +950,7 @@ pub async fn place_order(deps: &ExecDeps, mut intent: PlaceIntent) -> Result<Ord
         is_market: intent.is_market,
         trigger_is_market: intent.trigger_is_market.or(intent.is_market),
         trigger_slippage_bps: intent.trigger_slippage_bps,
+            expires_after_ms: None,
     };
     info.transition(OrderStatus::Submitted, crate::core::util::now_ms())
         .ok();
@@ -1877,6 +1878,7 @@ pub async fn place_position_tpsl_pair(
             is_market: intent.is_market.or(Some(true)),
             trigger_is_market: intent.trigger_is_market.or(intent.is_market).or(Some(true)),
             trigger_slippage_bps: intent.trigger_slippage_bps,
+            expires_after_ms: None,
         }
     };
     let sl_req = build_req(&sl_intent, "sl");
@@ -1972,7 +1974,7 @@ pub async fn place_position_tpsl_pair(
                 deps,
                 "info",
                 format!(
-                    "{transport} [保护] {acct_tag} {} [止盈止损已挂] SL 触发 {} / TP 触发 {}（#{} / #{}）",
+                    "{transport} [保护] {acct_tag} {} [止盈止损已挂] SL 触发 {} / TP 触发 {}（{} / {}）",
                     sl_confirmed.symbol,
                     sl_confirmed.trigger_px.map(|v| format!("{v}")).unwrap_or_else(|| "—".into()),
                     tp_confirmed.trigger_px.map(|v| format!("{v}")).unwrap_or_else(|| "—".into()),
@@ -2093,7 +2095,7 @@ pub async fn place_position_tpsl_pair(
         deps,
         "info",
         format!(
-            "{transport} [保护] {acct_tag} {} [止盈止损已挂] SL 触发 {} / TP 触发 {}（#{} / #{}）",
+            "{transport} [保护] {acct_tag} {} [止盈止损已挂] SL 触发 {} / TP 触发 {}（{} / {}）",
             sl_final.symbol,
             sl_final.trigger_px.map(|v| format!("{v}")).unwrap_or_else(|| "—".into()),
             tp_final.trigger_px.map(|v| format!("{v}")).unwrap_or_else(|| "—".into()),
@@ -2229,17 +2231,21 @@ async fn await_ws_cancel_terminal(
     cloid: &str,
     notify: &tokio::sync::Notify,
     mut wake: std::pin::Pin<Box<tokio::sync::futures::Notified<'_>>>,
+    wait_ms: u64,
 ) -> Option<OrderInfo> {
     let is_cancel_terminal = |s: OrderStatus| {
         matches!(
             s,
-            OrderStatus::Canceled | OrderStatus::Filled | OrderStatus::Rejected
+            OrderStatus::Canceled
+                | OrderStatus::Filled
+                | OrderStatus::Rejected
+                | OrderStatus::Expired
         )
     };
     if let Some(o) = orders.get(cloid).filter(|o| is_cancel_terminal(o.status)) {
         return Some(o);
     }
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(250);
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(wait_ms);
     while let Some(remaining) = deadline.checked_duration_since(tokio::time::Instant::now()) {
         if remaining.is_zero() {
             break;
@@ -2328,9 +2334,21 @@ pub async fn cancel_order(
     match adapter.cancel_order(account_id, &cancel_id, symbol).await {
         Ok(()) | Err(VenueError::UnknownOutcome(_)) | Err(VenueError::Transport(_)) => {
             if let (Some(notify), Some(wake)) = (ws_cancel_notify.as_ref(), ws_cancel_wake) {
-                if let Some(updated) =
-                    await_ws_cancel_terminal(&deps.orders, &info.client_order_id, notify, wake)
-                        .await
+                let cancel_wait_ms = if crate::venues::by_id(adapter.id())
+                    .is_some_and(|v| v.capabilities().fast_cancel)
+                {
+                    120
+                } else {
+                    250
+                };
+                if let Some(updated) = await_ws_cancel_terminal(
+                    &deps.orders,
+                    &info.client_order_id,
+                    notify,
+                    wake,
+                    cancel_wait_ms,
+                )
+                .await
                 {
                     log_cancel_outcome(deps, transport, account_id, adapter.id(), symbol, &updated, " [WS]");
                     return Ok(updated);

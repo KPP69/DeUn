@@ -107,8 +107,24 @@ export default function TradingPage() {
     () => [
       { value: "positions", label: "持仓", count: data.positions.length },
       { value: "open", label: "委托", count: data.openOrders.length },
-      { value: "records", label: "策略记录", count: data.strategyRecordsLoaded ? data.strategyRecords.length : undefined },
-      { value: "fills", label: "成交", count: data.fillsLoaded ? data.fills.length : undefined },
+      {
+        value: "records",
+        label: "策略记录",
+        count: data.strategyRecordsLoaded
+          ? data.strategyRecords.length
+          : data.todaySummary
+            ? Math.max(0, data.todaySummary.roundCount) + Math.max(0, data.todaySummary.rescueCount)
+            : undefined,
+      },
+      {
+        value: "fills",
+        label: "成交",
+        count: data.fillsLoaded
+          ? data.fills.length
+          : data.todaySummary
+            ? Math.max(0, data.todaySummary.fillCount)
+            : undefined,
+      },
     ],
     [
       data.positions.length,
@@ -117,6 +133,7 @@ export default function TradingPage() {
       data.strategyRecords.length,
       data.fillsLoaded,
       data.fills.length,
+      data.todaySummary,
     ],
   );
 

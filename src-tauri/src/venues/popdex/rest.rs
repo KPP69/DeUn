@@ -150,9 +150,21 @@ pub(crate) fn parse_position_item(p: &Value) -> Result<Option<ParsedPopdexPositi
             p["positionSide"]
         )
     })?;
-    let entry_price = parse_finite_f64(&p["avgOpenPrice"]).unwrap_or(0.0);
-    let mark_price = parse_finite_f64(&p["markPrice"]).unwrap_or(entry_price);
-    let unrealized_pnl = parse_finite_f64(&p["unPnl"]).unwrap_or(0.0);
+    let entry_price = parse_finite_f64(&p["avgOpenPrice"])
+        .filter(|v| *v > 0.0)
+        .or_else(|| parse_finite_f64(&p["markPrice"]).filter(|v| *v > 0.0))
+        .unwrap_or(0.0);
+    let mark_price = parse_finite_f64(&p["markPrice"])
+        .filter(|v| *v > 0.0)
+        .unwrap_or(entry_price);
+    let unrealized_pnl = parse_finite_f64(&p["unPnl"]).unwrap_or_else(|| {
+        if entry_price > 0.0 && mark_price > 0.0 {
+            let dir = if side == "long" { 1.0 } else { -1.0 };
+            (mark_price - entry_price) * qty * dir
+        } else {
+            0.0
+        }
+    });
     let liquidation_price = parse_finite_f64(&p["liquidationPrice"]).filter(|p| *p > 0.0);
     let margin_used = parse_finite_f64(&p["initialMargin"]).filter(|m| *m >= 0.0);
     let leverage = parse_finite_f64(&p["symbolLeverage"]).filter(|l| *l > 0.0);

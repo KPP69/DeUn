@@ -101,7 +101,7 @@ fn build_shared_client() -> reqwest::Client {
         .tcp_keepalive(std::time::Duration::from_secs(20))
         .http2_keep_alive_interval(std::time::Duration::from_secs(10))
         .http2_keep_alive_while_idle(true)
-        .pool_idle_timeout(std::time::Duration::from_secs(25))
+        .pool_idle_timeout(std::time::Duration::from_secs(75))
         .user_agent("DeUn/0.1.0");
     let (b, _) = apply_proxy_policy(b, proxy::resolve_proxy().as_deref());
     b.build().unwrap_or_else(|e| {

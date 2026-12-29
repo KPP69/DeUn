@@ -585,6 +585,7 @@ pub(super) fn sample_readonly_while_blocked(
     deps: &RunnerDeps,
     inst: &StrategyInstance,
     now: i64,
+    master_on: bool,
 ) {
     let sample_key = format!(
         "ro:{}:{}",
@@ -719,6 +720,99 @@ pub(super) fn sample_readonly_while_blocked(
         } else {
             let _ = premium::insert_minutes_batch(&db, &finished_batch);
         }
+    }
+
+    // Read-only bid publication so the holding sibling's arbiter_preempt check can see
+    // genuine actionable spread opportunities without placing orders or claiming symbols.
+    if !master_on || inst.record_only {
+        deps.pair_leases.clear_bid(
+            &inst.leg_a.account_id,
+            &inst.leg_b.account_id,
+            &inst.id,
+        );
+        return;
+    }
+    let fees_bps = inst.params.effective_fee_a() + inst.params.effective_fee_b();
+    let min_upper = inst.params.effective_auto_min_upper_bps();
+    let min_lower = inst.params.effective_auto_min_lower_bps();
+    let margin_per_leg = inst.params.margin_per_leg_usd.max(1.0);
+    let mut best_bid: Option<(String, f64, f64)> = None;
+    for (sym_a, sym_b) in &pairs_to_sample {
+        let la = LegRef {
+            account_id: inst.leg_a.account_id.clone(),
+            exchange_id: inst.leg_a.exchange_id.clone(),
+            symbol: sym_a.clone(),
+        };
+        let lb = LegRef {
+            account_id: inst.leg_b.account_id.clone(),
+            exchange_id: inst.leg_b.exchange_id.clone(),
+            symbol: sym_b.clone(),
+        };
+        let (Some(ba), Some(bb)) = (find_book(&deps.exec, &la), find_book(&deps.exec, &lb)) else {
+            continue;
+        };
+        if !guard::book_is_fresh(&deps.exec, &la, &ba, now)
+            || !guard::book_is_fresh(&deps.exec, &lb, &bb, now)
+        {
+            continue;
+        }
+        let pk = premium::pair_key(&la, &lb);
+        let Some(prof) = premium::rolling_profile_with_thresholds(
+            &deps.db, &pk, 24, 30, fees_bps, min_upper, min_lower,
+        ) else {
+            continue;
+        };
+        if prof.drifting {
+            continue;
+        }
+        let single_trip_bps = premium::conservative_single_trip_bps(prof.upper_bps, prof.lower_bps);
+        if single_trip_bps < 0.0 || !prof.expected_bps_per_day.is_finite() || prof.expected_bps_per_day <= 0.0 {
+            continue;
+        }
+        let eff_lev = if inst.params.leverage_a >= 1.0 && inst.params.leverage_b >= 1.0 {
+            inst.params.leverage_a.min(inst.params.leverage_b)
+        } else {
+            1.0
+        };
+        let notional_per_leg = (margin_per_leg * eff_lev.max(1.0)).max(0.0);
+        let spr_usd_per_h = (prof.expected_bps_per_day / 10_000.0) * notional_per_leg / 24.0;
+        let rt_per_day = if prof.min_freq_per_day.is_finite() {
+            prof.min_freq_per_day.max(0.0)
+        } else {
+            0.0
+        };
+        let vol_usd_per_h = if rt_per_day > 0.0 {
+            let hold_h = (24.0 / rt_per_day.max(0.5)).clamp(0.08, 24.0);
+            (4.0 * notional_per_leg) / hold_h
+        } else {
+            0.0
+        };
+        let base_sym = crate::core::symbol::normalize_base_symbol(sym_a);
+        if best_bid.as_ref().is_none_or(|(_, s, _)| spr_usd_per_h > *s) {
+            best_bid = Some((base_sym, spr_usd_per_h, vol_usd_per_h));
+        }
+    }
+    if let Some((sym, score, vol_usd_per_h)) = best_bid {
+        deps.pair_leases.update_top_bid_at(
+            &inst.leg_a.account_id,
+            &inst.leg_b.account_id,
+            crate::strategy::arbiter::LeaseBidInput {
+                strategy_id: &inst.id,
+                kind: &inst.kind,
+                symbol: &sym,
+                score,
+                vol_usd_per_h,
+                pair_margin_usd: 2.0 * margin_per_leg,
+                actionable_now: true,
+            },
+            now,
+        );
+    } else {
+        deps.pair_leases.clear_bid(
+            &inst.leg_a.account_id,
+            &inst.leg_b.account_id,
+            &inst.id,
+        );
     }
 }
 

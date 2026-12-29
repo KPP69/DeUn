@@ -234,6 +234,7 @@ impl ArcusAdapter {
                 if !self.reconcile.accept_snapshot(&self.account_id, recv) {
                     return;
                 }
+                self.reconcile.note_ws_position_snapshot(&self.account_id, recv);
                 let mut cur = self.snapshot.lock().unwrap_or_else(|e| e.into_inner());
                 if !is_snapshot {
                     let mut prune_zero = |p: &Value| {
@@ -409,7 +410,7 @@ impl ArcusAdapter {
             &parsed_fills,
             None,
             is_snapshot,
-            false,
+            true,
             recv,
             |_, _| {
                 any_new_fill = true;
@@ -1043,6 +1044,6 @@ mod tests {
             "expected BTC-USD 0.1 without double-count, got {}",
             btc.qty
         );
-        assert!(!reconcile.in_grace("acc-arcus-no-dbl"));
+        assert!(reconcile.in_grace("acc-arcus-no-dbl"));
     }
 }

@@ -995,9 +995,15 @@ impl ArcusAdapter {
             });
             let body_str = serde_json::to_string(&body)
                 .map_err(|e| VenueError::rejected(format!("配对保护单请求构造失败：{e}")))?;
-            let v = self
-                .signed_post("/v1/batchPlaceOrders", &sl_msg, &body_str, ts)
-                .await?;
+            let v = if let Some(waiter) =
+                self.try_enqueue_ws_post("batchPlaceOrders", &sl_msg, &body_str, ts)?
+            {
+                drop(_write_guard);
+                self.await_ws_post("batchPlaceOrders", waiter).await?
+            } else {
+                self.signed_post("/v1/batchPlaceOrders", &sl_msg, &body_str, ts)
+                    .await?
+            };
             (ts, v)
         };
         let (sl_resp, tp_resp) = match inspect_batch_tpsl_pair_responses(&v)? {
@@ -1071,9 +1077,15 @@ impl ArcusAdapter {
                 });
                 let body_str = serde_json::to_string(&body)
                     .map_err(|e| VenueError::rejected(format!("触发单请求构造失败：{e}")))?;
-                let v = self
-                    .signed_post("/v1/batchPlaceOrders", &msg, &body_str, ts)
-                    .await?;
+                let v = if let Some(waiter) =
+                    self.try_enqueue_ws_post("batchPlaceOrders", &msg, &body_str, ts)?
+                {
+                    drop(_write_guard);
+                    self.await_ws_post("batchPlaceOrders", waiter).await?
+                } else {
+                    self.signed_post("/v1/batchPlaceOrders", &msg, &body_str, ts)
+                        .await?
+                };
                 (ts, v)
             };
             let first = parse_batch_tpsl_first_response(&v)?;
@@ -1139,7 +1151,11 @@ impl ArcusAdapter {
         let (ts, v) = {
             let _write_guard = self.write_lock.lock().await;
             let ts = sign::now_ns();
-            let good_til = sign::good_til_us();
+            let good_til = sign::good_til_us_for(if !req.reduce_only {
+                req.expires_after_ms
+            } else {
+                None
+            });
             let msg = Self::place_canonical(&CanonicalOrderPayload {
                 address: &self.address,
                 market_id: market.market_id,
@@ -2265,6 +2281,7 @@ mod tests {
             trigger_px: None,
             tpsl: None,
             trigger_slippage_bps: None,
+            expires_after_ms: None,
         };
         let t0 = Instant::now();
         let (r1, r2) = tokio::join!(
@@ -2632,6 +2649,7 @@ mod tests {
             is_market: None,
             trigger_is_market: None,
             trigger_slippage_bps: None,
+            expires_after_ms: None,
         };
         let ack = json!({"orderId": "ord-1", "status": "FILLED", "filledSize": "0.1"});
         let info = a.parse_place_response(&ack, &req, 90000.0, 1_000_000_000, "0x01");
@@ -2770,6 +2788,7 @@ mod tests {
             is_market: None,
             trigger_is_market: None,
             trigger_slippage_bps: None,
+            expires_after_ms: None,
         };
         let nested_ack = json!({
             "order": {
@@ -2838,6 +2857,7 @@ mod tests {
             is_market: None,
             trigger_is_market: None,
             trigger_slippage_bps: None,
+            expires_after_ms: None,
         };
         let validated = super::validate_arcus_cloid("0xABCDEF").unwrap();
         let cloid = validated.as_deref().unwrap_or("");
@@ -2929,6 +2949,7 @@ mod tests {
             trigger_px: Some(90.0),
             tpsl: Some("invalid".into()),
             trigger_slippage_bps: None,
+            expires_after_ms: None,
         };
         assert!(super::ArcusAdapter::prepare_tpsl_leg(&market, &req, "sl").is_err());
 

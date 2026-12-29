@@ -26,6 +26,14 @@ postOnlyOrders: boolean,
  */
 fastCancel: boolean, 
 /**
+ * True when the venue supports native atomic order modification (cancel+replace in one call).
+ */
+nativeModify: boolean, 
+/**
+ * True when the venue supports native order TTL / `expiresAfter` on entry orders.
+ */
+orderTtl: boolean, 
+/**
  * True when position TP/SL must be submitted atomically as a 2-order pair (Arcus).
  */
 atomicTpslPair: boolean, 

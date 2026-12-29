@@ -36,6 +36,10 @@ pub struct OrderRequest {
     /// Optional slippage buffer in bps for market-trigger protection prices (default 500 bps).
     #[serde(default)]
     pub trigger_slippage_bps: Option<i64>,
+    /// Optional absolute UTC millisecond expiry for non-reduce-only entry orders
+    /// on venues supporting native order TTL (`VenueCapabilities::order_ttl`).
+    #[serde(default)]
+    pub expires_after_ms: Option<i64>,
 }
 
 /// The `place_order` command's input, exactly as the Trading page sends

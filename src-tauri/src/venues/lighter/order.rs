@@ -647,16 +647,22 @@ impl LighterAdapter {
     /// returns only a tx hash, never the order index). Up to 3
     /// tries, 300ms apart; `None` when the sequencer has not
     /// indexed the order yet — reconcile fills it in later.
+    fn find_order_by_client_index(v: &Value, client_order_index: i64) -> Option<Value> {
+        Self::orders_of(v).into_iter().find(|o| {
+            o.get("client_order_index")
+                .and_then(|v| v.as_i64().or_else(|| v.as_str().and_then(|s| s.parse::<i64>().ok())))
+                == Some(client_order_index)
+        })
+    }
+
     async fn resolve_order_index(&self, client_order_index: i64) -> Option<u64> {
         for _ in 0..3 {
             if let Ok(v) = self
                 .account_orders_by_client_index(client_order_index)
                 .await
             {
-                if let Some(idx) = Self::orders_of(&v)
-                    .first()
-                    .and_then(|o| o.get("order_index"))
-                    .and_then(super::rest::u64_from)
+                if let Some(idx) = Self::find_order_by_client_index(&v, client_order_index)
+                    .and_then(|o| o.get("order_index").and_then(super::rest::u64_from))
                 {
                     return Some(idx);
                 }
@@ -841,7 +847,7 @@ impl LighterAdapter {
                 interval = (interval + Duration::from_millis(100)).min(Duration::from_millis(400));
 
                 if let Ok(v) = self.account_orders_by_client_index(client_order_index).await {
-                    if let Some(row) = Self::orders_of(&v).into_iter().next() {
+                    if let Some(row) = Self::find_order_by_client_index(&v, client_order_index) {
                         let parsed = self.parse_order_object(&row, &cloid);
                         if parsed.status.is_terminal() {
                             return Ok(Order::from(&parsed));
@@ -865,7 +871,7 @@ impl LighterAdapter {
                                 if let Ok(v) =
                                     self.account_orders_by_client_index(client_order_index).await
                                 {
-                                    if let Some(row) = Self::orders_of(&v).into_iter().next() {
+                                    if let Some(row) = Self::find_order_by_client_index(&v, client_order_index) {
                                         let parsed = self.parse_order_object(&row, &cloid);
                                         if parsed.status.is_terminal() {
                                             return Ok(Order::from(&parsed));
@@ -1229,8 +1235,17 @@ impl LighterAdapter {
     /// Query `GET /api/v1/tx?by=hash&value={tx_hash}` (official status mapping:
     /// 0 = Failed, 1 = Pending, 2 = Executed, 3 = Pending - Final State).
     async fn fetch_tx_status(&self, tx_hash: &str) -> Option<LighterTxStatus> {
+        self.fetch_tx_status_with_priority(tx_hash, super::rest::RequestPriority::Safety)
+            .await
+    }
+
+    async fn fetch_tx_status_with_priority(
+        &self,
+        tx_hash: &str,
+        priority: super::rest::RequestPriority,
+    ) -> Option<LighterTxStatus> {
         let url = format!("/api/v1/tx?by=hash&value={tx_hash}");
-        let v = self.get_json_read(&url).await.ok()?;
+        let v = self.get_json_read_with_priority(&url, priority).await.ok()?;
         let status = v
             .get("status")
             .and_then(|s| s.as_i64())
@@ -1252,7 +1267,7 @@ impl LighterAdapter {
         let v = self
             .account_orders_by_client_index(client_order_index)
             .await?;
-        if let Some(row) = Self::orders_of(&v).into_iter().next() {
+        if let Some(row) = Self::find_order_by_client_index(&v, client_order_index) {
             return Ok(self.parse_order_object(&row, cloid));
         }
         // Not indexed in accountOrders: check saved tx_hash via /api/v1/tx so

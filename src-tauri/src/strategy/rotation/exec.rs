@@ -621,6 +621,13 @@ async fn complete_rotation_close(
     .await;
     let net_close_pnl = final_upnl + state.accrued_funding_usd - final_fee;
     state.last_close_loss_exit = !net_close_pnl.is_finite() || net_close_pnl < 0.0;
+    if reason == "arbiter_preempt" {
+        deps.pair_leases.note_preempt_completed_at(
+            &inst.leg_a.account_id,
+            &inst.leg_b.account_id,
+            now,
+        );
+    }
 }
 
 struct FinalizeCycleAccountingCtx<'a> {
@@ -774,6 +781,7 @@ async fn fetch_authoritative_observed_legs_detailed(
             accrued_funding_usd: base.accrued_funding_usd,
             settled_funding_usd: None,
             elastic_tp_bps: None,
+            arbiter_preempt_justified: false,
             pay_next_funding_ms: base.pay_next_funding_ms,
             next_settlement_carry_bps: base.next_settlement_carry_bps,
             auto_hold_min: base.auto_hold_min,
@@ -1159,11 +1167,68 @@ pub async fn tick_rotation_strategy(
             // stay strictly read-only (keep basis rings warm) and clear all wait timers so
             // timing timeout cannot accumulate while blocked and force a bad-basis entry on release.
             if let Some(lease) = blocked_lease {
-                deps.pair_leases.clear_bid(
-                    &inst.leg_a.account_id,
-                    &inst.leg_b.account_id,
-                    &inst.id,
-                );
+                if master_on && !inst.record_only {
+                    if let Some(best) = timing_candidates.first().copied() {
+                        let h_eval = if best.diffusion_horizon_hours.is_finite() && best.diffusion_horizon_hours > 0.0 {
+                            best.diffusion_horizon_hours
+                                .min(crate::strategy::funding::ROTATION_H_REF_HOURS)
+                                .clamp(0.5, 48.0)
+                        } else {
+                            4.0
+                        };
+                        let rot_usd_per_h = if best.expected_net_usd.is_finite() {
+                            best.expected_net_usd.max(0.0) / h_eval
+                        } else {
+                            0.0
+                        };
+                        if rot_usd_per_h > 0.0 {
+                            let rot_margin_per_leg = params.margin_per_leg_usd.max(1.0);
+                            let rot_notional_per_leg = if best.safe_leverage.is_finite() && best.safe_leverage > 0.0 {
+                                rot_margin_per_leg * best.safe_leverage
+                            } else {
+                                rot_margin_per_leg
+                            };
+                            let p_be_fill = crate::strategy::funding::breakeven_fill_prob(
+                                best.breakeven_hours,
+                                h_eval,
+                                best.diffusion_horizon_hours,
+                            );
+                            let vol_usd_per_h = (4.0 * rot_notional_per_leg * p_be_fill) / h_eval;
+                            deps.pair_leases.update_top_bid_at(
+                                &inst.leg_a.account_id,
+                                &inst.leg_b.account_id,
+                                crate::strategy::arbiter::LeaseBidInput {
+                                    strategy_id: &inst.id,
+                                    kind: &inst.kind,
+                                    symbol: &best.symbol,
+                                    score: rot_usd_per_h,
+                                    vol_usd_per_h,
+                                    pair_margin_usd: 2.0 * rot_margin_per_leg,
+                                    actionable_now: true,
+                                },
+                                ts,
+                            );
+                        } else {
+                            deps.pair_leases.clear_bid(
+                                &inst.leg_a.account_id,
+                                &inst.leg_b.account_id,
+                                &inst.id,
+                            );
+                        }
+                    } else {
+                        deps.pair_leases.clear_bid(
+                            &inst.leg_a.account_id,
+                            &inst.leg_b.account_id,
+                            &inst.id,
+                        );
+                    }
+                } else {
+                    deps.pair_leases.clear_bid(
+                        &inst.leg_a.account_id,
+                        &inst.leg_b.account_id,
+                        &inst.id,
+                    );
+                }
                 let note = format!(
                     "锁仓暂停：同组{}持仓 {} 中（只读预热）",
                     crate::strategy::arbiter::strategy_kind_label(&lease.owner_kind),
@@ -1828,12 +1893,29 @@ pub async fn tick_rotation_strategy(
                     -r.gross_apr_pct
                 }
             });
-            let current_net_apr_pct = cur_row.map(|r| {
-                if direction_matches(state.direction, &r.direction) {
+            let current_net_apr_pct = cur_row.and_then(|r| {
+                if !r.has_fresh_book || r.depth_cost_bps.is_none() {
+                    return None;
+                }
+                let base_net = if direction_matches(state.direction, &r.direction) {
                     r.net_apr_pct
                 } else {
                     opposite_direction_net_apr_pct(r)
-                }
+                };
+                // Entry cost is already sunk while holding: add back 0.5 * effective_cost_bps
+                // annualized over the reference hold horizon so live holding net APR matches Tier P.
+                let eff_cost = if r.effective_cost_bps.is_finite() {
+                    r.effective_cost_bps.max(0.0)
+                } else {
+                    0.0
+                };
+                let hold_h = if r.auto_hold_max.is_finite() && r.auto_hold_max > 0.0 {
+                    r.auto_hold_max.max(1.0)
+                } else {
+                    DEFAULT_AUTO_HOLD_MAX.max(1.0)
+                };
+                let sunk_entry_apr = (0.5 * eff_cost / 100.0) * (8_760.0 / hold_h);
+                Some(base_net + sunk_entry_apr)
             });
             let next_funding_time_ms = cur_row.and_then(|r| r.next_funding_time_ms);
             let auto_hold_max = cur_row
@@ -1874,7 +1956,15 @@ pub async fn tick_rotation_strategy(
             // Gate Holding -> Reconciling / Cooldown transitions on grace window & authoritative REST.
             if legs.both_flat(step_a, step_b) || !legs.is_hedged(step_a, step_b) {
                 let adl_suspected = is_suspected_adl_or_external_reduction(
-                    &deps.exec, &inst.id, &state, &legs, step_a, step_b, ts,
+                    &deps.exec,
+                    &inst.id,
+                    &inst.leg_a.account_id,
+                    &inst.leg_b.account_id,
+                    &state,
+                    &legs,
+                    step_a,
+                    step_b,
+                    ts,
                 );
                 if adl_suspected {
                     let in_backoff = cache.with_slot(&inst.id, |slot| {
@@ -2052,7 +2142,33 @@ pub async fn tick_rotation_strategy(
                         _ => None,
                     }
                 };
-                legs.pay_next_funding_ms = cur_row.and_then(|r| r.pay_next_funding_ms);
+                // Compute pay/receive settlement clocks strictly from HELD `state.direction`
+                // (never `cur_row.direction`, which flips when funding reverses!).
+                let (held_recv_ms, held_pay_ms) = if let Some(r) = cur_row {
+                    if direction_matches(state.direction, &r.direction) {
+                        (r.recv_next_funding_ms, r.pay_next_funding_ms)
+                    } else {
+                        (r.pay_next_funding_ms, r.recv_next_funding_ms)
+                    }
+                } else {
+                    (None, None)
+                };
+                legs.pay_next_funding_ms = held_pay_ms;
+                legs.elastic_tp_bps = cur_row.map(|r| r.elastic_tp_bps);
+                let holder_hourly_usd = current_gross_apr_pct
+                    .filter(|v| v.is_finite())
+                    .map(|g| (legs.qty_a.abs() * legs.mark_px) * (g / 100.0) / 8_760.0)
+                    .unwrap_or(0.0);
+                legs.arbiter_preempt_justified = deps
+                    .pair_leases
+                    .check_preempt_offer_at(
+                        &inst.leg_a.account_id,
+                        &inst.leg_b.account_id,
+                        &inst.id,
+                        holder_hourly_usd,
+                        ts,
+                    )
+                    .is_some();
                 legs.next_settlement_carry_bps = cur_row.and_then(|r| {
                     compute_next_settlement_carry_bps(
                         &deps.exec.catalog,
@@ -2063,6 +2179,7 @@ pub async fn tick_rotation_strategy(
                         r,
                     )
                 });
+                let _ = held_recv_ms;
                 cache.with_slot_mut(&inst.id, |slot| {
                     slot.last_non_flat_pnl =
                         Some((legs.unrealized_pnl_usd, legs.est_round_trip_cost_usd));
@@ -3361,6 +3478,7 @@ fn observe_legs_with_health(
             accrued_funding_usd,
             settled_funding_usd: None,
             elastic_tp_bps: None,
+            arbiter_preempt_justified: false,
             pay_next_funding_ms: None,
             next_settlement_carry_bps: None,
             auto_hold_min: None,
@@ -4550,6 +4668,20 @@ async fn run_reconcile(
         return;
     }
 
+    // Event-driven post-flatten wake: give WS position push up to 600ms to confirm
+    // zero before hitting REST so read-your-writes lag does not trigger duplicate flattens.
+    {
+        let reconcile = deps.exec.sync.reconcile_state();
+        let notify_a = reconcile.position_notifier(&inst.leg_a.account_id);
+        let notify_b = reconcile.position_notifier(&inst.leg_b.account_id);
+        let _ = tokio::time::timeout(std::time::Duration::from_millis(600), async {
+            tokio::select! {
+                _ = notify_a.notified() => {}
+                _ = notify_b.notified() => {}
+            }
+        })
+        .await;
+    }
     // Verify post-flatten authoritative REST positions are flat on both legs before completing.
     let post_flat = fetch_authoritative_observed_legs(deps, inst, sym_a, sym_b, &legs)
         .await
@@ -4583,6 +4715,10 @@ async fn run_reconcile(
             now,
         );
     }
+    let canonical_reason = match reason {
+        "orphan_flatten" | "imbalance_reconcile" => reason,
+        _ => "imbalance_reconcile",
+    };
     complete_rotation_close(
         deps,
         cache,
@@ -4599,7 +4735,7 @@ async fn run_reconcile(
             prev_opened_at,
             mark_px: legs.mark_px,
             fallback_cached_pnl: Some((legs.unrealized_pnl_usd, None)),
-            reason,
+            reason: canonical_reason,
             urgent: true,
             now,
             cancel_open_orders: true,
@@ -4610,7 +4746,7 @@ async fn run_reconcile(
         state,
         RotationEvent::ReconcileCompleted {
             now_ms: now,
-            reason: reason.to_string(),
+            reason: canonical_reason.to_string(),
         },
         params,
     );
@@ -5409,20 +5545,27 @@ async fn hydrate_and_record_basis(
 fn is_suspected_adl_or_external_reduction(
     exec: &crate::execution::ExecDeps,
     inst_id: &str,
+    acc_a: &str,
+    acc_b: &str,
     state: &RotationState,
     legs: &ObservedLegs,
     step_a: f64,
     step_b: f64,
     now: i64,
 ) -> bool {
+    let reconcile = exec.sync.reconcile_state();
+    let ws_confirmed_post_fill = reconcile.has_ws_position_after_last_fill(acc_a)
+        && reconcile.has_ws_position_after_last_fill(acc_b);
+    let outside_grace = !reconcile.in_grace(acc_a) && !reconcile.in_grace(acc_b);
     !legs.both_flat(step_a, step_b)
         && !legs.is_hedged(step_a, step_b)
         && state.target_qty.is_some()
-        && state
-            .opened_at_ms
-            .is_some_and(|t| now.saturating_sub(t) >= 15_000)
+        && (outside_grace || ws_confirmed_post_fill)
         && !has_inflight_order(exec, inst_id)
         && fresh_unresolved(exec, inst_id, now).is_none()
+        && !exec
+            .orders
+            .has_any_unresolved_for_origin(&format!("strategy:{inst_id}"))
 }
 
 fn compute_next_settlement_carry_bps(
@@ -7573,17 +7716,18 @@ mod tests {
             mark_px: 100.0,
             ..Default::default()
         };
-        // Within first 15s -> do not bypass grace yet.
-        assert!(!is_suspected_adl_or_external_reduction(
-            &env.exec, "s1", &state, &orphan, 0.001, 0.001, 20_000
-        ));
-        // After 15s with imbalance and no inflight/unresolved -> fast-detect triggers!
+        // With no active grace and no inflight/unresolved -> fast-detect triggers immediately (0ms, no 15s blind spot)!
         assert!(is_suspected_adl_or_external_reduction(
-            &env.exec, "s1", &state, &orphan, 0.001, 0.001, 30_000
+            &env.exec, "s1", "acc-a", "acc-b", &state, &orphan, 0.001, 0.001, 20_000
+        ));
+        // During post-fill grace before WS position confirms post-fill state -> do NOT bypass grace (protects against REST RYW lag).
+        env.exec.sync.reconcile_state().note_fill("acc-b");
+        assert!(!is_suspected_adl_or_external_reduction(
+            &env.exec, "s1", "acc-a", "acc-b", &state, &orphan, 0.001, 0.001, 20_000
         ));
         // Hedged positions never trigger ADL fast-detect.
         assert!(!is_suspected_adl_or_external_reduction(
-            &env.exec, "s1", &state, &hedged, 0.001, 0.001, 30_000
+            &env.exec, "s1", "acc-a", "acc-b", &state, &hedged, 0.001, 0.001, 30_000
         ));
     }
 
@@ -7617,6 +7761,7 @@ mod tests {
             accrued_funding_usd: 0.0,
             settled_funding_usd: None,
             elastic_tp_bps: None,
+            arbiter_preempt_justified: false,
             pay_next_funding_ms: None,
             next_settlement_carry_bps: None,
             auto_hold_min: None,
@@ -7652,6 +7797,7 @@ mod tests {
             accrued_funding_usd: 0.0,
             settled_funding_usd: None,
             elastic_tp_bps: None,
+            arbiter_preempt_justified: false,
             pay_next_funding_ms: None,
             next_settlement_carry_bps: None,
             auto_hold_min: None,
@@ -7876,6 +8022,7 @@ mod tests {
             accrued_funding_usd: 0.0,
             settled_funding_usd: None,
             elastic_tp_bps: None,
+            arbiter_preempt_justified: false,
             pay_next_funding_ms: None,
             next_settlement_carry_bps: None,
             auto_hold_min: None,
@@ -8356,6 +8503,7 @@ mod tests {
                     accrued_funding_usd: 4.5,
                     settled_funding_usd: None,
                     elastic_tp_bps: None,
+            arbiter_preempt_justified: false,
                     pay_next_funding_ms: None,
                     next_settlement_carry_bps: None,
                     auto_hold_min: None,
@@ -9316,6 +9464,7 @@ mod tests {
             accrued_funding_usd: 0.0,
             settled_funding_usd: None,
             elastic_tp_bps: None,
+            arbiter_preempt_justified: false,
             pay_next_funding_ms: None,
             next_settlement_carry_bps: None,
             auto_hold_min: None,
