@@ -103,15 +103,17 @@ fn create_tmp_file(tmp: &Path) -> std::io::Result<std::fs::File> {
     use std::os::unix::fs::OpenOptionsExt;
     std::fs::OpenOptions::new()
         .write(true)
-        .create(true)
-        .truncate(true)
+        .create_new(true)
         .mode(0o600)
         .open(tmp)
 }
 
 #[cfg(not(unix))]
 fn create_tmp_file(tmp: &Path) -> std::io::Result<std::fs::File> {
-    std::fs::File::create(tmp)
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(tmp)
 }
 
 /// Zeroize sensitive bytes in memory via `zeroize` (volatile wipe + fence, zero `unsafe`).
@@ -141,8 +143,15 @@ pub(crate) fn zeroize_json_value(v: &mut Value) {
 /// rename, so a crash mid-write can never corrupt the previous good file and
 /// `vault.key` / `vault.enc` never share the same temp filename.
 fn atomic_write(path: &Path, bytes: &[u8]) -> VaultResult<()> {
+    static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let pid = std::process::id();
+    let nonce_suffix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
     let mut tmp_os = path.as_os_str().to_os_string();
-    tmp_os.push(".tmp");
+    tmp_os.push(format!(".tmp.{pid}.{seq}.{nonce_suffix}"));
     let tmp = std::path::PathBuf::from(tmp_os);
     let write_res: VaultResult<()> = (|| {
         let mut f = create_tmp_file(&tmp)?;

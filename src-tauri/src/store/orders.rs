@@ -2460,6 +2460,8 @@ fn sanitize_order_fields(info: &mut OrderInfo) {
     }
     if !info.filled_quantity.is_finite() || info.filled_quantity < 0.0 {
         info.filled_quantity = 0.0;
+    } else if info.quantity > 0.0 && info.filled_quantity > info.quantity {
+        info.filled_quantity = info.quantity;
     }
     if !info.remaining_quantity.is_finite()
         || info.remaining_quantity < 0.0
@@ -4674,11 +4676,13 @@ mod prop_tests {
         o1.origin = "strategy:s-iso".into();
         o1.account_id = "acc-1".into();
         o1.order_id = "shared-oid".into();
+        o1.quantity = 1.0;
         o1.filled_quantity = 1.0;
         let mut o2 = crate::store::orders::tests::sample_order("c-acc2", OrderStatus::Filled, 10_000);
         o2.origin = "strategy:other".into();
         o2.account_id = "acc-2".into();
         o2.order_id = "shared-oid".into();
+        o2.quantity = 1.0;
         o2.filled_quantity = 1.0;
         store.insert(o1);
         store.insert(o2);

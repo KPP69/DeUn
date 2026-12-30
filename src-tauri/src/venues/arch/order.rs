@@ -871,7 +871,12 @@ impl ExchangeAdapter for ArchAdapter {
         _is_buy: bool,
         delta_usd: f64,
     ) -> VenueResult<()> {
-        self.check_cool()?;
+        let risk_reducing = delta_usd > 0.0;
+        if risk_reducing {
+            self.check_cool_risk_reducing()?;
+        } else {
+            self.check_cool()?;
+        }
         let info = self
             .ensure_info()
             .await
@@ -892,7 +897,9 @@ impl ExchangeAdapter for ArchAdapter {
             "delta": delta,
             "nonce": nonce,
         });
-        let _ = self.post_signed_json("/v2/margin", &body, false).await?;
+        let _ = self
+            .post_signed_json("/v2/margin", &body, risk_reducing)
+            .await?;
         Ok(())
     }
 

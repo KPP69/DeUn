@@ -500,7 +500,11 @@ fn parse_place_status(first: &Value) -> VenueResult<(String, OrderStatus, f64, f
 impl HyperliquidAdapter {
     /// Resolve a catalog symbol to `(asset_index, sz_decimals, only_isolated)`,
     /// using the cached meta universe (5 min TTL) (N36).
-    async fn resolve_asset_info(&self, symbol: &str) -> Result<(u32, u8, bool), VenueError> {
+    async fn resolve_asset_info_with_mode(
+        &self,
+        symbol: &str,
+        risk_reducing: bool,
+    ) -> Result<(u32, u8, bool), VenueError> {
         let primary_dex = self.dex_name();
         let use_main_fallback = !primary_dex.is_empty() && !symbol.contains(':');
         let dex = if use_main_fallback { "" } else { primary_dex };
@@ -522,18 +526,30 @@ impl HyperliquidAdapter {
             move |body| {
                 let http = http.clone();
                 let cool_down = cool_down.clone();
-                async move { post_info_http(&http, &cool_down, body).await }
+                async move { post_info_http_with_mode(&http, &cool_down, body, risk_reducing).await }
             },
         )
         .await
     }
 
-    async fn resolve_asset_with_decimals(&self, symbol: &str) -> Result<(u32, u8), VenueError> {
-        self.resolve_asset_info(symbol).await.map(|(a, d, _)| (a, d))
+    async fn resolve_asset_info(&self, symbol: &str) -> Result<(u32, u8, bool), VenueError> {
+        self.resolve_asset_info_with_mode(symbol, false).await
     }
 
-    async fn resolve_asset(&self, symbol: &str) -> Result<u32, VenueError> {
-        self.resolve_asset_info(symbol).await.map(|(a, _, _)| a)
+    async fn resolve_asset_with_decimals(
+        &self,
+        symbol: &str,
+        risk_reducing: bool,
+    ) -> Result<(u32, u8), VenueError> {
+        self.resolve_asset_info_with_mode(symbol, risk_reducing)
+            .await
+            .map(|(a, d, _)| (a, d))
+    }
+
+    async fn resolve_asset(&self, symbol: &str, risk_reducing: bool) -> Result<u32, VenueError> {
+        self.resolve_asset_info_with_mode(symbol, risk_reducing)
+            .await
+            .map(|(a, _, _)| a)
     }
 
     /// One `orderStatus` lookup. `numeric` posts the id as a JSON
@@ -615,11 +631,32 @@ fn compute_fills_vwap(arr: &[Value], oid: u64) -> Option<f64> {
 }
 
 
-async fn post_info_http(
+async fn post_info_http_with_mode(
     http: &reqwest::Client,
     cool_down: &crate::venues::common::CoolDown,
     body: Value,
+    risk_reducing: bool,
 ) -> Result<Value, VenueError> {
+    if risk_reducing {
+        cool_down.check_risk_reducing("Hyperliquid")?;
+        let (status, text) = crate::net::send_read_text(|| http.post(super::HL_INFO_URL).json(&body))
+            .await
+            .map_err(|e| VenueError::transport(format!("Hyperliquid POST failed: {e}")))?;
+        if !status.is_success() {
+            cool_down.note_read_http_status(status);
+            let code = status.as_u16();
+            let snippet = crate::venues::common::sanitize_http_error_body(&text, 200);
+            let msg = format!("Hyperliquid HTTP {code}: {snippet}");
+            if code == 418 || code == 429 {
+                return Err(VenueError::rate_limited(Some(code as i64), msg));
+            }
+            return Err(VenueError::transport(msg));
+        }
+        return serde_json::from_str::<Value>(&text).map_err(|e| {
+            let snippet = crate::venues::common::sanitize_http_error_body(&text, 200);
+            VenueError::transport(format!("Hyperliquid JSON decode failed: {e} ({snippet})"))
+        });
+    }
     crate::venues::common::post_json_with_cooldown(
         http,
         super::HL_INFO_URL,
@@ -629,6 +666,14 @@ async fn post_info_http(
         false,
     )
     .await
+}
+
+async fn post_info_http(
+    http: &reqwest::Client,
+    cool_down: &crate::venues::common::CoolDown,
+    body: Value,
+) -> Result<Value, VenueError> {
+    post_info_http_with_mode(http, cool_down, body, false).await
 }
 
 fn lookup_asset_in_meta(m: &AssetMeta, symbol: &str, dex_is_isolated: bool) -> Option<(u32, u8, bool)> {
@@ -933,7 +978,9 @@ impl ExchangeAdapter for HyperliquidAdapter {
 
     async fn place_order(&self, req: OrderRequest) -> VenueResult<Order> {
         let (_secret, agent_addr) = self.signing_key()?;
-        let (asset, sz_decimals) = self.resolve_asset_with_decimals(&req.symbol).await?;
+        let (asset, sz_decimals) = self
+            .resolve_asset_with_decimals(&req.symbol, req.reduce_only)
+            .await?;
         let price = req
             .price
             .filter(|p| p.is_finite() && *p > 0.0)
@@ -1107,7 +1154,7 @@ impl ExchangeAdapter for HyperliquidAdapter {
         symbol: &str,
     ) -> VenueResult<()> {
         let (_secret, agent_addr) = self.signing_key()?;
-        let asset = self.resolve_asset(symbol).await?;
+        let asset = self.resolve_asset(symbol, true).await?;
         let normalized_cloid: String;
         // Hyperliquid fast-cancel (`f: true`) is strictly for non-trigger orders;
         // trigger cancels reject `f: true` and `f: false` must be omitted.
@@ -1245,7 +1292,7 @@ impl ExchangeAdapter for HyperliquidAdapter {
             return Ok(());
         }
         let (_secret, agent_addr) = self.signing_key()?;
-        let asset = self.resolve_asset(symbol).await?;
+        let asset = self.resolve_asset(symbol, ntli > 0).await?;
         let nonce = NonceAllocator::next(&agent_addr);
         let action_mp = update_isolated_margin_action_mp(asset, is_buy, ntli);
         let action_json = update_isolated_margin_action_json(asset, is_buy, ntli);

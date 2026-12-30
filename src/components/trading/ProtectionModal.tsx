@@ -422,10 +422,16 @@ export default function ProtectionModal({
               placeholder: "止盈价格",
               value: tpInput,
               error: tpError,
-              onChange: setTpInput,
+              onChange: (v: string) => {
+                setTpInput(v);
+                if (tpError) setTpError(undefined);
+              },
               qtyValue: tpQtyInput,
               qtyError: tpQtyError,
-              onQtyChange: setTpQtyInput,
+              onQtyChange: (v: string) => {
+                setTpQtyInput(v);
+                if (tpQtyError) setTpQtyError(undefined);
+              },
             },
             {
               key: "sl",
@@ -433,10 +439,16 @@ export default function ProtectionModal({
               placeholder: "止损价格",
               value: slInput,
               error: slError,
-              onChange: setSlInput,
+              onChange: (v: string) => {
+                setSlInput(v);
+                if (slError) setSlError(undefined);
+              },
               qtyValue: slQtyInput,
               qtyError: slQtyError,
-              onQtyChange: setSlQtyInput,
+              onQtyChange: (v: string) => {
+                setSlQtyInput(v);
+                if (slQtyError) setSlQtyError(undefined);
+              },
             },
           ].map((row) => (
             <div key={row.key} className="grid grid-cols-2 gap-3">

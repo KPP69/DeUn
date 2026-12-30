@@ -953,11 +953,33 @@ impl DataEngine {
                 |cur| Some(cur.saturating_sub(1)),
             );
             tracing::error!(
-                "[order_history] writer disconnected for {label}; falling back to sync write"
+                "[order_history] writer disconnected for {label}; falling back to blocking write"
             );
-            let mut conn = self.lock();
-            if let Err(e) = execute_order_write_batch(&mut conn, &[failed_cmd]) {
-                tracing::error!("[order_history] sync fallback failed for {label}: {e}");
+            let label_owned = label.to_string();
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                let db_path = self.paths.db_path.clone();
+                handle.spawn_blocking(move || {
+                    match Connection::open(&db_path) {
+                        Ok(mut conn) => {
+                            let _ = conn.busy_timeout(std::time::Duration::from_secs(5));
+                            if let Err(e) = execute_order_write_batch(&mut conn, &[failed_cmd]) {
+                                tracing::error!(
+                                    "[order_history] blocking fallback failed for {label_owned}: {e}"
+                                );
+                            }
+                        }
+                        Err(e) => {
+                            tracing::error!(
+                                "[order_history] blocking fallback failed to open db for {label_owned}: {e}"
+                            );
+                        }
+                    }
+                });
+            } else {
+                let mut conn = self.lock();
+                if let Err(e) = execute_order_write_batch(&mut conn, &[failed_cmd]) {
+                    tracing::error!("[order_history] sync fallback failed for {label_owned}: {e}");
+                }
             }
         }
     }

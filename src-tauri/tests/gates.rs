@@ -2765,6 +2765,15 @@ fn gate_29_popdex_post_broadcast_receipt_no_read_cooldown() {
         prod.contains("kind == RpcCallKind::Read") || prod.contains("matches!(kind, RpcCallKind::Read)"),
         "PopDEX send_rpc_single must only run check_cool() for RpcCallKind::Read"
     );
+    let rate_limit_idx = prod
+        .find("matches!(status.as_u16(), 418 | 429)")
+        .expect("PopDEX send_rpc_single must handle HTTP 418/429");
+    let rate_limit_block = &prod[rate_limit_idx..(rate_limit_idx + 450).min(prod.len())];
+    assert!(
+        rate_limit_block.contains("if is_post_send")
+            && rate_limit_block.contains("VenueError::UnknownOutcome"),
+        "PopDEX 418/429 handler must classify RpcCallKind::PostSendReceipt as VenueError::UnknownOutcome, never RateLimited"
+    );
 }
 
 /// Gate 30: WS RPC admission across HL, Lighter, and Arcus must check `ws_healthy()`,

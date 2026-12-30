@@ -1072,12 +1072,17 @@ pub async fn place_order(deps: &ExecDeps, mut intent: PlaceIntent) -> Result<Ord
                 OrderStatus::Filled | OrderStatus::PartiallyFilled => {
                     let now_ts = crate::core::util::now_ms();
                     let is_full = order.status == OrderStatus::Filled;
-                    let fill_qty = if order.filled_quantity.is_finite() && order.filled_quantity > 0.0 {
-                        if is_full { order.filled_quantity } else { order.filled_quantity.min(info.quantity) }
+                    let raw_fill_qty = if order.filled_quantity.is_finite() && order.filled_quantity > 0.0 {
+                        order.filled_quantity
                     } else if is_full {
                         if order.quantity.is_finite() && order.quantity > 0.0 { order.quantity } else { info.quantity }
                     } else {
                         0.0
+                    };
+                    let fill_qty = if info.quantity.is_finite() && info.quantity > 0.0 {
+                        raw_fill_qty.min(info.quantity)
+                    } else {
+                        raw_fill_qty
                     };
                     let resolved_avg = order.average_fill_price.or_else(|| deps.orders.real_fill_vwap(&cloid));
                     if fill_qty > 0.0 {
@@ -1296,8 +1301,20 @@ fn record_sync_fill(deps: &ExecDeps, adapter: &dyn ExchangeAdapter, input: SyncF
     );
 }
 
+/// Resting check for non-atomic sequential TP/SL placement: an already-`Filled`
+/// leg closed the position immediately, so placing or retaining the sibling leg
+/// would leave an unlinked orphan order.
+fn tpsl_leg_resting(st: OrderStatus) -> bool {
+    matches!(st, OrderStatus::Open | OrderStatus::PartiallyFilled)
+}
+
+/// Active check for atomic OCO TP/SL venues, where an immediate fill on one leg
+/// is handled atomically by the venue's OCO engine.
 fn tpsl_leg_active(st: OrderStatus) -> bool {
-    matches!(st, OrderStatus::Open | OrderStatus::PartiallyFilled | OrderStatus::Filled)
+    matches!(
+        st,
+        OrderStatus::Open | OrderStatus::PartiallyFilled | OrderStatus::Filled
+    )
 }
 
 async fn confirm_order_if_pending(
@@ -1808,11 +1825,7 @@ pub async fn place_position_tpsl_pair(
     tp_intent.symbol = tp_intent.symbol.trim().to_string();
 
     let reference_px = deps.sync.get_live(&sl_intent.account_id).and_then(|live| {
-        live.positions
-            .iter()
-            .find(|p| p.symbol.eq_ignore_ascii_case(&sl_intent.symbol))
-            .map(|p| p.mark_price)
-            .filter(|px| px.is_finite() && *px > 0.0)
+        find_closing_position_mark_price(&live.positions, &sl_intent.symbol, &sl_intent.side)
     });
     hedge::validate_tpsl_pair_guardrails(&sl_intent, &tp_intent, reference_px)?;
     let adapter = deps
@@ -1861,7 +1874,7 @@ pub async fn place_position_tpsl_pair(
 
         let sl = place_order(deps, sl_intent).await?;
         let sl_cur = deps.orders.get(&sl.client_order_id).unwrap_or(sl);
-        if !tpsl_leg_active(sl_cur.status) {
+        if !tpsl_leg_resting(sl_cur.status) {
             let sl_ctx = format!("止损腿未确认生效({:?})后补偿撤单", sl_cur.status);
             compensate_cancel_leg(deps, &exchange_id, &sl_cur, Some(&sl_ctx)).await;
             return Err(format!("止损腿未确认生效（状态：{:?}）", sl_cur.status));
@@ -1873,14 +1886,14 @@ pub async fn place_position_tpsl_pair(
                     .orders
                     .get(&sl_cur.client_order_id)
                     .unwrap_or(sl_cur);
-                if tpsl_leg_active(tp_cur.status) && tpsl_leg_active(sl_latest.status) {
+                if tpsl_leg_resting(tp_cur.status) && tpsl_leg_resting(sl_latest.status) {
                     return Ok((sl_latest, tp_cur));
                 }
                 let sl_ctx = format!("止盈腿状态异常({:?})后补偿撤单止损腿", tp_cur.status);
                 let tp_ctx = format!("双腿保护校验失败(SL:{:?}/TP:{:?})后补偿撤单止盈腿", sl_latest.status, tp_cur.status);
                 compensate_cancel_leg(deps, &exchange_id, &sl_latest, Some(&sl_ctx)).await;
                 compensate_cancel_leg(deps, &exchange_id, &tp_cur, Some(&tp_ctx)).await;
-                return Err(if !tpsl_leg_active(sl_latest.status) && tpsl_leg_active(tp_cur.status) {
+                return Err(if !tpsl_leg_resting(sl_latest.status) && tpsl_leg_resting(tp_cur.status) {
                     format!("止损腿在止盈下单期间失效（状态：{:?}）", sl_latest.status)
                 } else {
                     format!("止盈腿未确认生效（状态：{:?}，止损腿状态：{:?}）", tp_cur.status, sl_latest.status)
@@ -2439,7 +2452,10 @@ pub async fn cancel_order(
                                 deps.orders.apply_query(&updated);
                             } else if let Ok(fills) = tokio::time::timeout(
                                 std::time::Duration::from_millis(600),
-                                adapter.query_fills(&updated.account_id, &updated.client_order_id),
+                                adapter.query_fills(
+                                    &updated.account_id,
+                                    crate::reconcile::query_fills_key(&updated),
+                                ),
                             )
                             .await
                             .unwrap_or(Err(VenueError::Transport("timeout".into())))
@@ -2480,14 +2496,16 @@ pub async fn cancel_order(
                     return Ok(updated);
                 }
             }
-            let (mut updated, is_unknown_oid) = crate::reconcile::reconcile_order_with_unknown_oid_quiet(
-                adapter.as_ref(),
-                &deps.orders,
-                Some(deps.sync.as_ref()),
-                &deps.bus,
-                &info,
-            )
-            .await;
+            let (mut updated, is_unknown_oid) =
+                crate::reconcile::reconcile_order_with_unknown_oid_quiet_at(
+                    adapter.as_ref(),
+                    &deps.orders,
+                    Some(deps.sync.as_ref()),
+                    &deps.bus,
+                    &info,
+                    Some(cancel_started_at),
+                )
+                .await;
             if let Some(failed) = try_cleanup_zombie_submitted(
                 ZombieCleanupCtx {
                     deps,

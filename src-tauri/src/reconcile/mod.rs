@@ -414,12 +414,7 @@ async fn record_fill_delta_and_wake(
         bus,
     } = *deps;
     let mut recorded_real = false;
-    let synthetic_cloid = format!("{}:oid:{}", info.account_id, info.order_id);
-    let query_key = if !info.order_id.is_empty() && info.client_order_id == synthetic_cloid {
-        info.order_id.as_str()
-    } else {
-        info.client_order_id.as_str()
-    };
+    let query_key = query_fills_key(info);
     if let Ok(fills) = adapter.query_fills(&info.account_id, query_key).await {
         if !fills.is_empty() {
             orders.record_fills(&info.client_order_id, fills);
@@ -599,6 +594,23 @@ pub async fn reconcile_order_with_unknown_oid(
     reconcile_order_inner_with_unknown_oid(adapter, orders, sync, bus, info, true, None).await
 }
 
+/// Resolve the key to pass to `adapter.query_fills`: strips synthetic
+/// `{account_id}:oid:{order_id}` placeholders back to the bare exchange
+/// `order_id` so imported/external orders resolve across all venues.
+pub(crate) fn query_fills_key(info: &OrderInfo) -> &str {
+    if !info.order_id.is_empty()
+        && info
+            .client_order_id
+            .strip_prefix(&info.account_id)
+            .and_then(|rest| rest.strip_prefix(":oid:"))
+            .is_some_and(|oid| oid == info.order_id)
+    {
+        info.order_id.as_str()
+    } else {
+        info.client_order_id.as_str()
+    }
+}
+
 pub async fn reconcile_order_with_unknown_oid_quiet(
     adapter: &dyn ExchangeAdapter,
     orders: &OrderStore,
@@ -607,6 +619,26 @@ pub async fn reconcile_order_with_unknown_oid_quiet(
     info: &OrderInfo,
 ) -> (OrderInfo, bool) {
     reconcile_order_inner_with_unknown_oid(adapter, orders, sync, bus, info, false, None).await
+}
+
+pub async fn reconcile_order_with_unknown_oid_quiet_at(
+    adapter: &dyn ExchangeAdapter,
+    orders: &OrderStore,
+    sync: Option<&SyncManager>,
+    bus: &EventBus,
+    info: &OrderInfo,
+    fill_ts_override: Option<Instant>,
+) -> (OrderInfo, bool) {
+    reconcile_order_inner_with_unknown_oid(
+        adapter,
+        orders,
+        sync,
+        bus,
+        info,
+        false,
+        fill_ts_override,
+    )
+    .await
 }
 
 fn conservative_fill_ts(info: &OrderInfo, query_at: Instant, fill_ts_override: Option<Instant>) -> Instant {
@@ -853,7 +885,7 @@ pub async fn confirm_order_after_submit_at(
                         orders.apply_query(&settled);
                     } else if let Ok(fills) = tokio::time::timeout(
                         Duration::from_millis(600),
-                        adapter.query_fills(&settled.account_id, &settled.client_order_id),
+                        adapter.query_fills(&settled.account_id, query_fills_key(&settled)),
                     )
                     .await
                     .unwrap_or(Err(crate::core::error::VenueError::Transport("timeout".into())))

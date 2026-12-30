@@ -12,7 +12,7 @@
 | `src/hooks/` | `useLiveStream`（5 Hz BBO `market://books`）、`useTradingData`、`useStrategies`、`useKeyedAction`、`useWindowCloseGuard` |
 | `src/store/` | Zustand 全局状态（含 `useStrategyStore`）与切页表单草稿持久化 |
 | `src/lib/` | Tauri IPC（`tauri.ts`）、类型定义（`types.ts` + `generated/` 由 `ts-rs` 导出 38 个 Rust→TS DTO 绑定）、格式化（`format.ts`） |
-| `src/__tests__/` | 全仓前端静态门禁（`gates.test.ts`）与回归测试（`pr4_regressions.test.ts`、`wave78Regression.test.ts` 等 29 个测试文件） |
+| `src/__tests__/` | 全仓前端静态门禁（`gates.test.ts`）与根级回归测试（5 个文件；含各模块 `**/__tests__/` 子目录全前端共 29 个测试文件） |
 
 ### 后端（`src-tauri/`，Rust + Tauri v2 + SQLite WAL）
 

@@ -350,54 +350,19 @@ impl PopdexAdapter {
         Ok(tx_hash.to_string())
     }
 
-    /// Poll a single on-chain receipt. Returns `Ok(Some(true))` on confirmed
-    /// `0x1`, `Err(...)` on on-chain revert `0x0`, and `Ok(None)` while pending
-    /// or when a transient RPC read error occurs so callers keep retrying until
-    /// `RECEIPT_POLL_TIMEOUT`.
-    async fn poll_receipt_once(&self, tx_hash: &str) -> VenueResult<Option<bool>> {
-        match self
+    /// Poll a single on-chain receipt. Returns `ReceiptPollStep::Confirmed` on
+    /// confirmed `0x1`, `Err(...)` on on-chain revert `0x0`, `RateLimited` on
+    /// HTTP 418/429 (so callers back off instead of hammering ~40x/6s), and
+    /// `Pending` while unmined or on transient RPC errors.
+    async fn poll_receipt_once(&self, tx_hash: &str) -> VenueResult<ReceiptPollStep> {
+        let res = self
             .send_rpc_single(
                 "eth_getTransactionReceipt",
                 serde_json::json!([tx_hash]),
                 RpcCallKind::PostSendReceipt,
             )
-            .await
-        {
-            Ok(res) => {
-                if res.is_object() {
-                    let status = res["status"].as_str().unwrap_or("");
-                    if status.eq_ignore_ascii_case("0x1") {
-                        return Ok(Some(true));
-                    }
-                    if status.eq_ignore_ascii_case("0x0") {
-                        if let Some(code) = extract_popdex_revert_code(&res) {
-                            let code_i64 = code as i64;
-                            if matches!(
-                                code_i64,
-                                50009 | 50011 | 10800 | 10801 | 10802 | 13100 | 11305
-                                    | 12300 | 12301 | 13211
-                            ) {
-                                return Err(map_popdex_rpc_error(
-                                    code_i64,
-                                    &format!("链上交易回滚（tx={tx_hash}）"),
-                                ));
-                            }
-                            return Err(VenueError::rejected(format!(
-                                "PopDEX 链上交易回滚（code={code}，tx={tx_hash}）"
-                            )));
-                        }
-                        return Err(VenueError::rejected(format!(
-                            "PopDEX 链上交易回滚（tx={tx_hash}）"
-                        )));
-                    }
-                }
-                Ok(None)
-            }
-            Err(e) => {
-                tracing::debug!("[PopDEX] receipt poll transient error for {tx_hash}: {e}");
-                Ok(None)
-            }
-        }
+            .await;
+        classify_receipt_poll_result(tx_hash, res)
     }
 
     /// Wait briefly for on-chain receipt (`status == "0x1"`), waking early when
@@ -405,19 +370,36 @@ impl PopdexAdapter {
     async fn wait_receipt_or_ws(&self, tx_hash: &str, cloid: &str) -> VenueResult<bool> {
         let ws_notify = self.ws_healthy().then(|| self.orders.notifier_for(cloid));
         let deadline = Instant::now() + RECEIPT_POLL_TIMEOUT;
+        let mut consecutive_rate_limits: u32 = 0;
         while Instant::now() < deadline {
             if let Some(o) = self.orders.get(cloid) {
                 if o.status.is_terminal() || (!o.order_id.is_empty() && o.status == OrderStatus::Open) {
                     return Ok(true);
                 }
             }
-            if let Some(confirmed) = self.poll_receipt_once(tx_hash).await? {
-                return Ok(confirmed);
+            let wait_dur = match self.poll_receipt_once(tx_hash).await? {
+                ReceiptPollStep::Confirmed => return Ok(true),
+                ReceiptPollStep::Pending => {
+                    consecutive_rate_limits = 0;
+                    RECEIPT_POLL_INTERVAL
+                }
+                ReceiptPollStep::RateLimited => {
+                    consecutive_rate_limits = consecutive_rate_limits.saturating_add(1);
+                    if consecutive_rate_limits >= RECEIPT_RATE_LIMIT_MAX_ATTEMPTS {
+                        return Ok(false);
+                    }
+                    receipt_rate_limit_backoff(consecutive_rate_limits)
+                }
+            };
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                break;
             }
+            let sleep_for = wait_dur.min(rem);
             if let Some(ref notify) = ws_notify {
-                let _ = tokio::time::timeout(RECEIPT_POLL_INTERVAL, notify.notified()).await;
+                let _ = tokio::time::timeout(sleep_for, notify.notified()).await;
             } else {
-                tokio::time::sleep(RECEIPT_POLL_INTERVAL).await;
+                tokio::time::sleep(sleep_for).await;
             }
         }
         Ok(false)
@@ -452,13 +434,102 @@ impl PopdexAdapter {
 
     async fn wait_receipt(&self, tx_hash: &str) -> VenueResult<bool> {
         let deadline = Instant::now() + RECEIPT_POLL_TIMEOUT;
+        let mut consecutive_rate_limits: u32 = 0;
         while Instant::now() < deadline {
-            if let Some(confirmed) = self.poll_receipt_once(tx_hash).await? {
-                return Ok(confirmed);
+            let wait_dur = match self.poll_receipt_once(tx_hash).await? {
+                ReceiptPollStep::Confirmed => return Ok(true),
+                ReceiptPollStep::Pending => {
+                    consecutive_rate_limits = 0;
+                    RECEIPT_POLL_INTERVAL
+                }
+                ReceiptPollStep::RateLimited => {
+                    consecutive_rate_limits = consecutive_rate_limits.saturating_add(1);
+                    if consecutive_rate_limits >= RECEIPT_RATE_LIMIT_MAX_ATTEMPTS {
+                        return Ok(false);
+                    }
+                    receipt_rate_limit_backoff(consecutive_rate_limits)
+                }
+            };
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                break;
             }
-            tokio::time::sleep(RECEIPT_POLL_INTERVAL).await;
+            tokio::time::sleep(wait_dur.min(rem)).await;
         }
         Ok(false)
+    }
+}
+
+const RECEIPT_RATE_LIMIT_MAX_ATTEMPTS: u32 = 3;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReceiptPollStep {
+    Confirmed,
+    Pending,
+    RateLimited,
+}
+
+fn receipt_rate_limit_backoff(attempt: u32) -> Duration {
+    match attempt {
+        0 | 1 => Duration::from_millis(500),
+        2 => Duration::from_secs(1),
+        _ => Duration::from_secs(2),
+    }
+}
+
+fn is_receipt_rate_limit_error(err: &VenueError) -> bool {
+    match err {
+        VenueError::RateLimited { .. } => true,
+        VenueError::UnknownOutcome(msg) => {
+            msg.contains("PopDEX RPC 418") || msg.contains("PopDEX RPC 429")
+        }
+        _ => false,
+    }
+}
+
+fn classify_receipt_poll_result(
+    tx_hash: &str,
+    res: VenueResult<Value>,
+) -> VenueResult<ReceiptPollStep> {
+    match res {
+        Ok(val) => {
+            if val.is_object() {
+                let status = val["status"].as_str().unwrap_or("");
+                if status.eq_ignore_ascii_case("0x1") {
+                    return Ok(ReceiptPollStep::Confirmed);
+                }
+                if status.eq_ignore_ascii_case("0x0") {
+                    if let Some(code) = extract_popdex_revert_code(&val) {
+                        let code_i64 = code as i64;
+                        if matches!(
+                            code_i64,
+                            50009 | 50011 | 10800 | 10801 | 10802 | 13100 | 11305
+                                | 12300 | 12301 | 13211
+                        ) {
+                            return Err(map_popdex_rpc_error(
+                                code_i64,
+                                &format!("链上交易回滚（tx={tx_hash}）"),
+                            ));
+                        }
+                        return Err(VenueError::rejected(format!(
+                            "PopDEX 链上交易回滚（code={code}，tx={tx_hash}）"
+                        )));
+                    }
+                    return Err(VenueError::rejected(format!(
+                        "PopDEX 链上交易回滚（tx={tx_hash}）"
+                    )));
+                }
+            }
+            Ok(ReceiptPollStep::Pending)
+        }
+        Err(e) => {
+            if is_receipt_rate_limit_error(&e) {
+                tracing::warn!("[PopDEX] receipt poll rate-limited for {tx_hash}: {e}");
+                return Ok(ReceiptPollStep::RateLimited);
+            }
+            tracing::debug!("[PopDEX] receipt poll transient error for {tx_hash}: {e}");
+            Ok(ReceiptPollStep::Pending)
+        }
     }
 }
 
@@ -1265,5 +1336,46 @@ mod tests {
         )
         .to_string();
         assert!(!generic_err.contains("XYZ"), "leaked secret: {generic_err}");
+    }
+
+    #[test]
+    fn popdex_receipt_poll_classifies_confirmed_revert_pending_and_rate_limit() {
+        assert_eq!(
+            classify_receipt_poll_result("0xabc", Ok(serde_json::json!({ "status": "0x1" }))).unwrap(),
+            ReceiptPollStep::Confirmed
+        );
+        assert_eq!(
+            classify_receipt_poll_result("0xabc", Ok(Value::Null)).unwrap(),
+            ReceiptPollStep::Pending
+        );
+        assert!(
+            classify_receipt_poll_result("0xabc", Ok(serde_json::json!({ "status": "0x0" }))).is_err()
+        );
+        assert_eq!(
+            classify_receipt_poll_result(
+                "0xabc",
+                Err(VenueError::UnknownOutcome("PopDEX RPC 429：too many requests".into()))
+            )
+            .unwrap(),
+            ReceiptPollStep::RateLimited
+        );
+        assert_eq!(
+            classify_receipt_poll_result(
+                "0xabc",
+                Err(VenueError::UnknownOutcome("PopDEX RPC 418：banned".into()))
+            )
+            .unwrap(),
+            ReceiptPollStep::RateLimited
+        );
+        assert_eq!(
+            classify_receipt_poll_result(
+                "0xabc",
+                Err(VenueError::UnknownOutcome("PopDEX RPC 网络异常：timeout".into()))
+            )
+            .unwrap(),
+            ReceiptPollStep::Pending
+        );
+        assert!(receipt_rate_limit_backoff(1) < receipt_rate_limit_backoff(2));
+        assert!(receipt_rate_limit_backoff(2) < receipt_rate_limit_backoff(3));
     }
 }

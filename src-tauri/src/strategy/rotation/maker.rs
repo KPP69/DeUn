@@ -536,8 +536,12 @@ pub async fn execute_two_leg_with_cancel(
     if !leg_a.reduce_only && !leg_b.reduce_only {
         let live_a = exec.sync.get_live(&leg_a.account_id);
         let live_b = exec.sync.get_live(&leg_b.account_id);
-        let a_ok = live_a.as_ref().is_some_and(|l| l.status == "connected");
-        let b_ok = live_b.as_ref().is_some_and(|l| l.status == "connected");
+        let a_ok = live_a
+            .as_ref()
+            .is_some_and(|l| l.status == "connected" && !l.degraded && l.ts > 0);
+        let b_ok = live_b
+            .as_ref()
+            .is_some_and(|l| l.status == "connected" && !l.degraded && l.ts > 0);
         if !a_ok || !b_ok {
             return TwoLegOutcome::NoFill {
                 reason: "开仓前检测到账户未处于已连接状态，已中止发单".into(),
@@ -1258,9 +1262,9 @@ pub async fn execute_dual_ioc(
             Err(e) => Err(e),
         };
         let filled_a = final_a.as_ref().map(|o| o.filled_quantity).unwrap_or(0.0);
-        let avg_a = final_a.as_ref().ok().and_then(|o| o.average_fill_price);
+        let avg_a = final_a.as_ref().ok().and_then(positive_avg_px);
         let filled_b = final_b.as_ref().map(|o| o.filled_quantity).unwrap_or(0.0);
-        let avg_b = final_b.as_ref().ok().and_then(|o| o.average_fill_price);
+        let avg_b = final_b.as_ref().ok().and_then(positive_avg_px);
         return TwoLegOutcome::Imbalanced {
             reason: format!(
                 "双腿 IOC 存在未达终态订单 (A={:?}, B={:?})，跳过盲目回滚并交由单腿修复核实",

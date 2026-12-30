@@ -157,7 +157,7 @@ export function useStrategies() {
 
   const notifyIfMasterOff = (pairId: string | null | undefined, subEnabled: boolean) => {
     if (!subEnabled || !pairId) return;
-    const p = pairs.find((x) => x.id === pairId);
+    const p = useStrategyStore.getState().pairs?.find((x) => x.id === pairId);
     if (p && !p.masterEnabled) {
       setMasterOffNoticePairId(p.id);
     }

@@ -249,7 +249,17 @@ async fn stop_account_sync_parts_locked(
     bus: &crate::bus::EventBus,
     id: &str,
 ) {
-    if let Some(adapter) = sync.remove(id) {
+    let adapter = sync.remove(id);
+    stop_account_sync_with_detached_adapter(sync, bus, id, adapter).await;
+}
+
+async fn stop_account_sync_with_detached_adapter(
+    sync: &crate::market::sync::SyncManager,
+    bus: &crate::bus::EventBus,
+    id: &str,
+    adapter: Option<Arc<dyn crate::venues::ExchangeAdapter>>,
+) {
+    if let Some(adapter) = adapter {
         match tokio::time::timeout(Duration::from_secs(3), adapter.disconnect()).await {
             Ok(Ok(())) => {}
             Ok(Err(e)) => {
@@ -279,30 +289,36 @@ pub async fn disconnect_account(state: State<'_, Arc<AppState>>, id: String) -> 
     let _lc_guard = LifecycleGuard::acquire(&id).await;
     let st_chk = Arc::clone(state.inner());
     let id_chk = id.clone();
-    tokio::task::spawn_blocking(move || -> Result<(), String> {
-        let _strat_guard = crate::strategy::strategy_cfg_lock();
-        let _pairs_guard = crate::strategy::pairs::pairs_cfg_lock();
-        let strategies = crate::strategy::load_strategies_unlocked(&st_chk.db)?;
-        if let Some(active) = strategies
-            .iter()
-            .find(|s| s.enabled && (s.leg_a.account_id == id_chk || s.leg_b.account_id == id_chk))
-        {
-            return Err(format!(
-                "账户正被运行中的策略「{}」引用，请先暂停策略后再断开连接",
-                active.display_tag()
-            ));
-        }
-        if st_chk.pair_leases.has_lease_for_account(&id_chk) {
-            return Err("该账户所在策略组仍持有未核销仓位租约，请先确认平仓后再断开连接".to_string());
-        }
-        if st_chk.orders.has_active_for_account(&id_chk) {
-            return Err("账户仍有未结案/在途委托，请先撤单或等待结案后再断开连接".to_string());
-        }
-        Ok(())
-    })
+    let detached_adapter = tokio::task::spawn_blocking(
+        move || -> Result<Option<Arc<dyn crate::venues::ExchangeAdapter>>, String> {
+            let _strat_guard = crate::strategy::strategy_cfg_lock();
+            let _pairs_guard = crate::strategy::pairs::pairs_cfg_lock();
+            let strategies = crate::strategy::load_strategies_unlocked(&st_chk.db)?;
+            if let Some(active) = strategies
+                .iter()
+                .find(|s| s.enabled && (s.leg_a.account_id == id_chk || s.leg_b.account_id == id_chk))
+            {
+                return Err(format!(
+                    "账户正被运行中的策略「{}」引用，请先暂停策略后再断开连接",
+                    active.display_tag()
+                ));
+            }
+            if st_chk.pair_leases.has_lease_for_account(&id_chk) {
+                return Err("该账户所在策略组仍持有未核销仓位租约，请先确认平仓后再断开连接".to_string());
+            }
+            if st_chk.orders.has_active_for_account(&id_chk) {
+                return Err("账户仍有未结案/在途委托，请先撤单或等待结案后再断开连接".to_string());
+            }
+            // Detach adapter & live state atomically while still holding strategy/pair locks
+            // so concurrent strategy enable commands cannot observe this account as connected.
+            let adapter = st_chk.sync.remove(&id_chk);
+            st_chk.sync.remove_live(&id_chk);
+            Ok(adapter)
+        },
+    )
     .await
     .map_err(|e| format!("后台任务执行失败：{e}"))??;
-    stop_account_sync_parts_locked(&state.sync, &state.bus, &id).await;
+    stop_account_sync_with_detached_adapter(&state.sync, &state.bus, &id, detached_adapter).await;
     let tag = state.bus.account_tag(&id);
     state.bus.log("info", "账户", format!("[账户已断开] {tag}"));
     Ok(())

@@ -147,7 +147,13 @@ pub fn to_quantums(size: f64, step_size: f64) -> Result<i64, String> {
     if t <= Decimal::ZERO {
         return Err("step 必须大于 0".to_string());
     }
-    let q = s / t;
+    let q = s.checked_div(t).ok_or_else(|| {
+        format!(
+            "quantum 数超出范围：{} / {}",
+            crate::core::util::fmt_price_or_qty(size),
+            crate::core::util::fmt_price_or_qty(step_size)
+        )
+    })?;
     if q <= Decimal::ZERO {
         return Err("数量过小，低于最小步长".to_string());
     }

@@ -619,3 +619,34 @@ fn post_audit_a4_9_precision_case_insensitive_trigger_and_fok() {
     assert_eq!(align_price_for_order_type(px, tick, true, "fok"), up);
     assert_eq!(align_price_for_order_type(px, tick, false, "FOK"), dn);
 }
+
+/// Post-audit2 P2-A2: OrderStore clamps over-reported `filled_quantity` to `info.quantity`.
+#[test]
+fn post_audit2_p2_a2_order_store_clamps_overreported_filled_qty() {
+    let store = OrderStore::new();
+    let info = mk_order(
+        "cl-p2-a2",
+        "oid-p2-a2",
+        "acc1",
+        "hyperliquid",
+        OrderStatus::Filled,
+        1.0,
+        1.5,
+        Some(100.0),
+    );
+    store.insert(info);
+    let stored = store.get("cl-p2-a2").expect("stored order");
+    assert!(
+        (stored.filled_quantity - 1.0).abs() < 1e-12,
+        "filled_quantity must be clamped to quantity (1.0), got {}",
+        stored.filled_quantity
+    );
+    assert!(stored.remaining_quantity.abs() < 1e-12);
+}
+
+/// Post-audit2 P2-B4: Arcus `to_quantums` returns clean Err instead of panicking on Decimal overflow.
+#[test]
+fn post_audit2_p2_b4_arcus_to_quantums_checked_div_no_panic() {
+    let res = deun_lib::venues::arcus::order::to_quantums(1e20, 1e-12);
+    assert!(res.is_err(), "extreme ratio must return Err instead of panicking");
+}

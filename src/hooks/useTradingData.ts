@@ -888,7 +888,10 @@ export function useTradingData(activeSegment: TradingSegment = "positions") {
     closingStrategyRef.current = strategyId;
     setClosingStrategyId(strategyId);
     try {
-      await api.closeStrategyPositions(strategyId);
+      const msg = await api.closeStrategyPositions(strategyId);
+      if (msg && !msg.startsWith("已平仓")) {
+        toast.warn(msg);
+      }
     } catch (e) {
       toast.error(e instanceof Error ? e.message : String(e));
     } finally {
