@@ -457,7 +457,7 @@ async fn record_fill_delta_and_wake(
             );
         }
     }
-    apply_cum_fill_deduped(
+    apply_cum_fill_deduped_with_alias(
         orders,
         sync,
         bus,
@@ -470,6 +470,7 @@ async fn record_fill_delta_and_wake(
             fill_price: fill_px,
             fill_ts: query_at,
         },
+        Some(&info.client_order_id),
     );
     adapter.wake_sync();
     latest
@@ -661,7 +662,7 @@ pub async fn reconcile_order_with_unknown_oid_quiet_at(
     .await
 }
 
-fn conservative_fill_ts(info: &OrderInfo, query_at: Instant, fill_ts_override: Option<Instant>) -> Instant {
+pub(crate) fn conservative_fill_ts(info: &OrderInfo, query_at: Instant, fill_ts_override: Option<Instant>) -> Instant {
     if let Some(sent_at) = fill_ts_override {
         return sent_at;
     }

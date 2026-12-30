@@ -182,6 +182,18 @@ fn write_key_file(path: &Path, key: &[u8; KEY_LEN]) -> VaultResult<()> {
 }
 
 fn read_key_file(path: &Path) -> VaultResult<zeroize::Zeroizing<[u8; KEY_LEN]>> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Ok(meta) = std::fs::metadata(path) {
+            let mode = meta.permissions().mode();
+            if mode & 0o077 != 0 {
+                if let Err(e) = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)) {
+                    tracing::warn!("[vault] failed to tighten key file permissions to 0600: {e}");
+                }
+            }
+        }
+    }
     let mut bytes = std::fs::read(path)?;
     if bytes.len() != KEY_LEN {
         let len = bytes.len();

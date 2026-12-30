@@ -931,9 +931,11 @@ describe("Frontend repo-wide static & design gates", () => {
   it("static_strategy_silent_refresh_isolation_gate: 15s silent refresh never increments manual analyzeReqIdRef", () => {
     const spPath = fileURLToPath(new URL("../pages/StrategyPage.tsx", import.meta.url));
     const src = readFileSync(spPath, "utf8");
-    const intervalStart = src.indexOf("setInterval(() => {");
+    const intervalStart = src.indexOf("const t = setInterval(() => {");
     expect(intervalStart).toBeGreaterThan(-1);
-    const intervalBlock = src.slice(intervalStart, intervalStart + 900);
+    const intervalEnd = src.indexOf("}, 15_000);", intervalStart);
+    expect(intervalEnd).toBeGreaterThan(intervalStart);
+    const intervalBlock = src.slice(intervalStart, intervalEnd);
     expect(intervalBlock).toContain("manualAnalyzeInFlightRef.current > 0");
     expect(intervalBlock).not.toContain("++analyzeReqIdRef.current");
   });

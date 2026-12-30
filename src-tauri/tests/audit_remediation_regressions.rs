@@ -682,3 +682,49 @@ fn audit3_b1_1_arcus_to_ticks_decimal_checked_div_no_panic() {
     let res = deun_lib::venues::arcus::order::to_ticks_decimal(rust_decimal::Decimal::MAX, 1e-12);
     assert!(res.is_err(), "extreme price/tick ratio must return Err instead of panicking");
 }
+
+/// Audit4 B-1: Arcus `map_order_error` preserves HTTP 418/429 status code on `VenueError::RateLimited`.
+#[test]
+fn audit4_b1_arcus_map_order_error_preserves_418_and_429_code() {
+    let err_418 = deun_lib::venues::arcus::order::map_order_error(
+        reqwest::StatusCode::from_u16(418).unwrap(),
+        r#"{"error":"ip banned"}"#,
+    );
+    assert!(
+        matches!(err_418, deun_lib::core::error::VenueError::RateLimited { code: Some(418), .. }),
+        "expected RateLimited {{ code: Some(418) }}, got {err_418:?}"
+    );
+    let err_429 = deun_lib::venues::arcus::order::map_order_error(
+        reqwest::StatusCode::TOO_MANY_REQUESTS,
+        r#"{"error":"too many requests"}"#,
+    );
+    assert!(
+        matches!(err_429, deun_lib::core::error::VenueError::RateLimited { code: Some(429), .. }),
+        "expected RateLimited {{ code: Some(429) }}, got {err_429:?}"
+    );
+}
+
+/// Audit4 D-2: `list_strategy_records(usize::MAX)` clamps safely without negative i64 SQLite wrap.
+#[test]
+fn audit4_d2_list_strategy_records_clamps_usize_max_without_wrap() {
+    let dir = std::env::temp_dir().join(format!(
+        "deun_audit4_d2_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    ));
+    let paths = deun_lib::portable::PortablePaths {
+        root: dir.clone(),
+        data_dir: dir.clone(),
+        db_path: dir.join("deun.db"),
+        log_dir: dir.join("logs"),
+        vault_key_path: dir.join("vault.key"),
+        vault_enc_path: dir.join("vault.enc"),
+    };
+    let db = deun_lib::data_engine::DataEngine::open(paths).expect("open DataEngine");
+    let rows = db.list_strategy_records(usize::MAX).expect("list_strategy_records(usize::MAX)");
+    assert!(rows.is_empty());
+    let _ = std::fs::remove_dir_all(&dir);
+}

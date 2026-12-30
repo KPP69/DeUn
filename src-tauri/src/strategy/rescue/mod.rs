@@ -836,14 +836,14 @@ pub(crate) async fn settle_terminal_imbalance(
         match rescue_orphan_with_base(&deps.exec, leg, orig_side, excess, fallback_px, &origin, policy.base_slippage_bps).await {
             Ok(info) => {
                 let r_px = positive_fill_px(&info).unwrap_or(0.0);
-                if is_closing && info.filled_quantity > 0.0 {
+                if is_closing && info.filled_quantity.is_finite() && info.filled_quantity > 0.0 {
                     out.matched_delta += info.filled_quantity;
                     if is_leg_a {
                         out.fill_a = Some((info.filled_quantity, r_px));
                     } else {
                         out.fill_b = Some((info.filled_quantity, r_px));
                     }
-                } else if !is_closing && info.filled_quantity > 0.0 && r_px > 0.0 {
+                } else if !is_closing && info.filled_quantity.is_finite() && info.filled_quantity > 0.0 && r_px > 0.0 {
                     let symbol = inst
                         .active_symbol
                         .as_deref()
@@ -981,8 +981,8 @@ impl AnomalyRescueOutcome {
 
 fn positive_fill_px(info: &crate::core::types::OrderInfo) -> Option<f64> {
     info.average_fill_price
-        .or(info.price)
         .filter(|p| p.is_finite() && *p > 0.0)
+        .or_else(|| info.price.filter(|p| p.is_finite() && *p > 0.0))
 }
 
 struct AnomalyRescueCtx<'a> {

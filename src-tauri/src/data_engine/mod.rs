@@ -967,7 +967,7 @@ impl DataEngine {
                     match Connection::open(&db_path) {
                         Ok(mut conn) => {
                             let _ = conn.execute_batch(
-                                "PRAGMA busy_timeout=5000;                                 PRAGMA journal_mode=WAL;                                 PRAGMA synchronous=NORMAL;                                 PRAGMA foreign_keys=ON;",
+                                "PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON;",
                             );
                             if let Err(e) = execute_order_write_batch(&mut conn, &[failed_cmd]) {
                                 tracing::error!(
@@ -1041,7 +1041,8 @@ impl DataEngine {
         sql: &str,
         limit: usize,
     ) -> Vec<T> {
-        let Ok(rows) = self.query_rows(sql, params![limit as i64], |r| r.get::<_, String>(0)) else {
+        let clamped_limit = limit.min(i64::MAX as usize) as i64;
+        let Ok(rows) = self.query_rows(sql, params![clamped_limit], |r| r.get::<_, String>(0)) else {
             return Vec::new();
         };
         rows.into_iter()
@@ -1218,7 +1219,7 @@ impl DataEngine {
              FROM strategy_records
              ORDER BY closed_at DESC
              LIMIT ?1",
-            params![limit as i64],
+            params![limit.min(i64::MAX as usize) as i64],
             |r| {
                 Ok(StrategyRecord {
                     id: r.get(0)?,

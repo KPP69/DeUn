@@ -2,6 +2,7 @@ import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "re
 import { Button, Icon, SegmentedControl, UnstyledButton } from "./ui";
 import { fmtClock } from "../lib/format";
 import { computeFixedWindow } from "../lib/virtualWindow";
+import { toast } from "../store/useToastStore";
 import {
   CONSOLE_HEIGHT_KEY,
   MIN_CONSOLE_HEIGHT,
@@ -55,8 +56,8 @@ const Row = React.memo(function Row({ log }: { log: ConsoleLogItem }) {
         setCopied(false);
         copyTimerRef.current = null;
       }, 1200);
-    } catch {
-      // ignore clipboard errors
+    } catch (e) {
+      toast.error(`复制失败：${e instanceof Error ? e.message : String(e)}`);
     }
   };
 
@@ -294,8 +295,8 @@ function ConsoleDrawerBody({ onClose }: { onClose: () => void }) {
         setCopiedAll(false);
         copyAllTimerRef.current = null;
       }, 1200);
-    } catch {
-      // ignore
+    } catch (e) {
+      toast.error(`复制失败：${e instanceof Error ? e.message : String(e)}`);
     }
   };
 

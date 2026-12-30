@@ -9,6 +9,7 @@ import { api } from "../lib/tauri";
 import type { StrategyPairView, StrategyView } from "../lib/types";
 import { useShellActions } from "../store/useShellActions";
 import { useStrategyUiStore, type SignalTabKey } from "../store/useStrategyUiStore";
+import { useConsoleStore } from "../store/useConsoleStore";
 import { toast } from "../store/useToastStore";
 
 const PairSignalPanel = lazy(() => import("../components/strategy/PairSignalPanel").then((m) => ({ default: m.PairSignalPanel })));
@@ -116,7 +117,14 @@ export default function StrategyPage() {
             ui.refreshPairBundle(bundle);
           }
         })
-        .catch(() => {})
+        .catch((e) => {
+          useConsoleStore.getState().addLog({
+            ts: Date.now(),
+            level: "warn",
+            source: "策略",
+            message: `后台信号刷新失败：${e instanceof Error ? e.message : String(e)}`,
+          });
+        })
         .finally(() => {
           silentInFlight = false;
         });

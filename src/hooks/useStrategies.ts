@@ -98,8 +98,11 @@ export function useStrategies() {
     try {
       const rows = await api.rankCommonSymbols(exA, exB, kind);
       if (gen === loadGen.current) setRankedSymbols(rows);
-    } catch {
-      if (gen === loadGen.current) setRankedSymbols([]);
+    } catch (e) {
+      if (gen === loadGen.current) {
+        toast.error(e instanceof Error ? e.message : String(e));
+        setRankedSymbols([]);
+      }
     } finally {
       if (gen === loadGen.current) setSymbolsLoading(false);
     }

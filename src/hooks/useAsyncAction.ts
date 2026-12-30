@@ -1,4 +1,5 @@
 import { useCallback, useRef, useState } from "react";
+import { toast } from "../store/useToastStore";
 
 type AsyncActionOptions<R> = {
   onSuccess?: (result: R) => void;
@@ -28,7 +29,11 @@ export function useAsyncAction<A extends unknown[], R>(
       optRef.current?.onSuccess?.(result);
       return result;
     } catch (err) {
-      optRef.current?.onError?.(err);
+      if (optRef.current?.onError) {
+        optRef.current.onError(err);
+      } else {
+        toast.error(err instanceof Error ? err.message : String(err));
+      }
       return undefined;
     } finally {
       busyRef.current = false;

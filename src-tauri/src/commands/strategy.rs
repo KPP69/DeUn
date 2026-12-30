@@ -677,7 +677,10 @@ pub async fn list_strategy_records(
     state: State<'_, Arc<AppState>>,
     limit: Option<usize>,
 ) -> Result<Vec<crate::data_engine::StrategyRecord>, String> {
-    state.db.list_strategy_records_async(limit.unwrap_or(200)).await
+    state
+        .db
+        .list_strategy_records_async(limit.unwrap_or(200).min(2_000))
+        .await
 }
 
 /// Manually flatten both legs of a strategy instance via the escalating

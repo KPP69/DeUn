@@ -1951,8 +1951,10 @@ impl OrderStore {
             sanitize_order_fields(&mut row);
             if !unchanged {
                 self.insert(row.clone());
+                live.push(self.get(&row.client_order_id).unwrap_or(row));
+            } else {
+                live.push(row);
             }
-            live.push(row);
         }
         let missing: Vec<OrderInfo> = crate::core::util::read_recover(&self.core)
             .orders

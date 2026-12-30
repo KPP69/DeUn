@@ -7,8 +7,24 @@ import { useLiveStore } from "../store/useLiveStore";
  * Root-only Tauri event subscriptions: market://books, account://live,
  * order://update, and app://log, plus one-shot runtime snapshot hydration.
  */
+function isTauriRuntime(): boolean {
+  return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+}
+
+function reportStreamError(prefix: string, e: unknown) {
+  const detail = e instanceof Error ? e.message : String(e);
+  console.error(`${prefix}：${detail}`);
+  useConsoleStore.getState().addLog({
+    ts: Date.now(),
+    level: "error",
+    source: "系统",
+    message: `${prefix}：${detail}`,
+  });
+}
+
 export function useLiveStream() {
   useEffect(() => {
+    if (!isTauriRuntime()) return;
     let cancelled = false;
     let unbook: (() => void) | undefined;
     let unlive: (() => void) | undefined;
@@ -20,25 +36,25 @@ export function useLiveStream() {
         if (cancelled) u();
         else unbook = u;
       })
-      .catch(() => {});
+      .catch((e) => reportStreamError("行情推送订阅失败", e));
     void onAccountLive((a) => useLiveStore.getState().setLive(a))
       .then((u) => {
         if (cancelled) u();
         else unlive = u;
       })
-      .catch(() => {});
+      .catch((e) => reportStreamError("账户实时订阅失败", e));
     void onOrderUpdate((o) => useLiveStore.getState().pushOrderUpdate(o))
       .then((u) => {
         if (cancelled) u();
         else unorder = u;
       })
-      .catch(() => {});
+      .catch((e) => reportStreamError("订单实时订阅失败", e));
     void onLog((l) => useConsoleStore.getState().addLog(l))
       .then((u) => {
         if (cancelled) u();
         else unlog = u;
       })
-      .catch(() => {});
+      .catch((e) => reportStreamError("日志实时订阅失败", e));
 
     const requestStartedAt = Date.now();
     api
@@ -50,9 +66,7 @@ export function useLiveStream() {
         useConsoleStore.getState().addLogs(snap.logs ?? []);
       })
       .catch((e) => {
-        console.error(
-          `启动快照加载失败：${e instanceof Error ? e.message : String(e)}`,
-        );
+        reportStreamError("启动快照加载失败", e);
       });
 
     return () => {

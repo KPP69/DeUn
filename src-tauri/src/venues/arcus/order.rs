@@ -268,7 +268,7 @@ fn map_order_error_inner(
     }
     match status.as_u16() {
         418 | 429 => VenueError::RateLimited {
-            code: None,
+            code: Some(i64::from(status.as_u16())),
             msg: if msg.is_empty() {
                 "请求过于频繁".to_string()
             } else {
@@ -3022,7 +3022,7 @@ mod tests {
         );
         assert!(matches!(
             err,
-            crate::core::error::VenueError::RateLimited { code: None, msg }
+            crate::core::error::VenueError::RateLimited { code: Some(418), msg }
                 if msg == "ip banned temporarily"
         ));
     }

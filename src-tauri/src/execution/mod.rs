@@ -2416,7 +2416,6 @@ pub async fn cancel_order(
         w.as_mut().enable();
     }
 
-    let cancel_started_at = std::time::Instant::now();
     let transport = write_transport_tag(&adapter);
     let acct_tag = deps.bus.account_tag_with_exchange(account_id, adapter.id());
     match adapter.cancel_order(account_id, &cancel_id, symbol).await {
@@ -2479,7 +2478,11 @@ pub async fn cancel_order(
                                 side: &updated.side,
                                 cum_qty: updated.filled_quantity,
                                 fill_price: fill_px,
-                                fill_ts: cancel_started_at,
+                                fill_ts: crate::reconcile::conservative_fill_ts(
+                                    &updated,
+                                    std::time::Instant::now(),
+                                    None,
+                                ),
                             },
                             Some(&updated.client_order_id),
                         );
@@ -2490,13 +2493,12 @@ pub async fn cancel_order(
                 }
             }
             let (mut updated, is_unknown_oid) =
-                crate::reconcile::reconcile_order_with_unknown_oid_quiet_at(
+                crate::reconcile::reconcile_order_with_unknown_oid_quiet(
                     adapter.as_ref(),
                     &deps.orders,
                     Some(deps.sync.as_ref()),
                     &deps.bus,
                     &info,
-                    Some(cancel_started_at),
                 )
                 .await;
             if let Some(failed) = try_cleanup_zombie_submitted(
@@ -2524,13 +2526,12 @@ pub async fn cancel_order(
             // C7: query REST to resolve cancel-vs-fill races before surfacing an error.
             if found_in_store {
                 let (mut updated, is_unknown_oid) =
-                    crate::reconcile::reconcile_order_with_unknown_oid_at(
+                    crate::reconcile::reconcile_order_with_unknown_oid(
                         adapter.as_ref(),
                         &deps.orders,
                         Some(deps.sync.as_ref()),
                         &deps.bus,
                         &info,
-                        Some(cancel_started_at),
                     )
                     .await;
                 if updated.status.is_terminal() {

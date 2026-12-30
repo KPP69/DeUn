@@ -1263,9 +1263,15 @@ async fn execute_dual_ioc(
             Ok(ob) => Ok(best_effort_cancel_non_terminal(exec, leg_b, &ob).await.unwrap_or(ob)),
             Err(e) => Err(e),
         };
-        let filled_a = final_a.as_ref().map(|o| o.filled_quantity).unwrap_or(0.0);
+        let filled_a = final_a
+            .as_ref()
+            .map(|o| if o.filled_quantity.is_finite() { o.filled_quantity.max(0.0) } else { 0.0 })
+            .unwrap_or(0.0);
         let avg_a = final_a.as_ref().ok().and_then(positive_avg_px);
-        let filled_b = final_b.as_ref().map(|o| o.filled_quantity).unwrap_or(0.0);
+        let filled_b = final_b
+            .as_ref()
+            .map(|o| if o.filled_quantity.is_finite() { o.filled_quantity.max(0.0) } else { 0.0 })
+            .unwrap_or(0.0);
         let avg_b = final_b.as_ref().ok().and_then(positive_avg_px);
         return TwoLegOutcome::Imbalanced {
             reason: format!(

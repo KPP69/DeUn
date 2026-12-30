@@ -413,15 +413,15 @@ impl ArcusAdapter {
             Ok(v) => {
                 let code = v["status"].as_u64().unwrap_or(200) as u16;
                 if v["type"].as_str() == Some("error") || code >= 400 {
-                    if code == 429 {
-                        self.cool_down.note(Some(429), 120);
+                    if matches!(code, 418 | 429) {
+                        self.cool_down.note(Some(i64::from(code)), 120);
                         let msg = v["error"]
                             .as_str()
                             .filter(|s| !s.is_empty())
                             .unwrap_or("请求过于频繁")
                             .to_string();
                         return Err(VenueError::RateLimited {
-                            code: Some(429),
+                            code: Some(i64::from(code)),
                             msg,
                         });
                     }

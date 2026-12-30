@@ -194,9 +194,11 @@ pub fn write_proxy_file(url: Option<&str>) -> Result<(), String> {
                 let _ = dir.sync_all();
             }
         }
-        None => {
-            let _ = std::fs::remove_file(&path);
-        }
+        None => match std::fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("删除 proxy.json 失败：{e}")),
+        },
     }
     Ok(())
 }

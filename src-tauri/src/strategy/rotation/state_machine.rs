@@ -1071,7 +1071,7 @@ pub fn step(
                 return (next, cmds);
             }
 
-            // 9. Otherwise stay Holding and keep protective orders synced.
+            // 10. Otherwise stay Holding and keep protective orders synced.
             if params.protect_orders {
                 cmds.push(RotationCommand::SyncProtect);
             }

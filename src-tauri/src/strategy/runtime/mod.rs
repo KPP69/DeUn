@@ -1831,7 +1831,7 @@ pub async fn close_strategy_positions_with_context(
                     .or_else(|| info.price.filter(|p| p.is_finite() && *p > 0.0))
                     .unwrap_or(mark);
                 *exit_px_slot = px;
-                let qty = if info.filled_quantity > 0.0 { info.filled_quantity } else { net.abs() };
+                let qty = if info.filled_quantity.is_finite() && info.filled_quantity > 0.0 { info.filled_quantity } else { net.abs() };
                 succeeded_leg = Some((which, px, qty));
                 notional_usd += qty * px;
                 exit_fee_usd += qty * px * fee_rate;
