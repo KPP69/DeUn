@@ -3,7 +3,6 @@ import { openPath } from "@tauri-apps/plugin-opener";
 import { Button, Skeleton, Tooltip } from "../components/ui";
 import ThemeSwitcher from "../components/ThemeSwitcher";
 import { useInvoke } from "../hooks/useInvoke";
-import { useAsyncAction } from "../hooks/useAsyncAction";
 import { fmtTime } from "../lib/format";
 import { api } from "../lib/tauri";
 import { useAppStore } from "../store/useAppStore";
@@ -70,13 +69,12 @@ export default function SystemPage() {
     void loadAppInfo();
   }, [loadAppInfo]);
 
-  const { run: refreshNetwork, busy: refreshingNetwork } = useAsyncAction(
-    async () => {
-      await api.refreshProxy();
+  useEffect(() => {
+    const id = window.setInterval(() => {
       proxy.refresh();
-    },
-    { onError: (e) => toast.error(e instanceof Error ? e.message : String(e)) },
-  );
+    }, 3_000);
+    return () => window.clearInterval(id);
+  }, [proxy.refresh]);
 
   const openDir = async (path: string) => {
     try {
@@ -96,33 +94,22 @@ export default function SystemPage() {
         <ThemeSwitcher />
       </SectionCard>
 
-      <SectionCard title="网络环境" desc="自动跟随电脑网络，无需手动填写：开启 TUN 走 TUN，开启系统代理自动跟随系统代理。">
+      <SectionCard title="网络环境" desc="全程自动跟随电脑网络，切换 TUN 或系统代理后会自动重连，无需任何手动操作。">
         {proxy.loading && !proxy.data ? (
           <Skeleton className="h-4 w-48" />
         ) : proxy.error && !proxy.data ? (
           <LoadError message={`网络状态加载失败：${proxy.error}`} onRetry={() => proxy.refresh()} />
         ) : proxy.data ? (
-          <div className="flex items-center justify-between gap-2">
-            <div className="text-xs text-ds-text-3 flex items-center gap-1.5 min-w-0">
-              <span className={`inline-block h-1.5 w-1.5 rounded-full shrink-0 ${proxy.data.effective ? "bg-ds-up" : "bg-ds-text-3"}`} aria-hidden="true" />
-              <span className="truncate">
-                当前网络：
-                {proxy.data.effective ? (
-                  <span className="font-mono num text-ds-text-2">系统代理 {proxy.data.effective}</span>
-                ) : (
-                  "跟随系统（直连 / TUN）"
-                )}
-              </span>
-            </div>
-            <Button
-              variant="secondary"
-              size="sm"
-              onClick={() => void refreshNetwork()}
-              loading={refreshingNetwork}
-              disabled={refreshingNetwork}
-            >
-              重新检测
-            </Button>
+          <div className="text-xs text-ds-text-3 flex items-center gap-1.5 min-w-0">
+            <span className={`inline-block h-1.5 w-1.5 rounded-full shrink-0 ${proxy.data.effective ? "bg-ds-up" : "bg-ds-text-3"}`} aria-hidden="true" />
+            <span className="truncate">
+              当前网络：
+              {proxy.data.effective ? (
+                <span className="font-mono num text-ds-text-2">系统代理 {proxy.data.effective}</span>
+              ) : (
+                "跟随系统（直连 / TUN）"
+              )}
+            </span>
           </div>
         ) : null}
       </SectionCard>

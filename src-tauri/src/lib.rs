@@ -269,6 +269,58 @@ pub fn run() {
                 });
                 crate::core::util::lock_recover(&s2.background_tasks).push(catalog_handle);
             }
+            // Automatic OS network watcher: detects system proxy <-> direct/TUN toggles
+            // every 3s and transparently rebuilds HTTP + reconnects WS streams with zero
+            // manual clicks required.
+            {
+                let state = catalog_state.clone();
+                let s2 = catalog_state.clone();
+                let net_shutdown = state.runner_shutdown.clone();
+                let net_handle = tauri::async_runtime::spawn(async move {
+                    let mut last_proxy = tokio::task::spawn_blocking(crate::net::proxy::resolve_proxy)
+                        .await
+                        .unwrap_or(None);
+                    let mut tick = tokio::time::interval(Duration::from_secs(3));
+                    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                    tick.tick().await;
+                    loop {
+                        tokio::select! {
+                            biased;
+                            _ = net_shutdown.wait_stopping() => break,
+                            _ = tick.tick() => {
+                                let current = match tokio::task::spawn_blocking(
+                                    crate::net::proxy::resolve_proxy,
+                                )
+                                .await
+                                {
+                                    Ok(v) => v,
+                                    Err(_) => continue,
+                                };
+                                if current != last_proxy {
+                                    last_proxy = current.clone();
+                                    let st = state.clone();
+                                    let label = current
+                                        .as_deref()
+                                        .map(|u| format!("系统代理 {}", crate::net::redact_url_for_log(u)))
+                                        .unwrap_or_else(|| "系统直连 / TUN".to_string());
+                                    let _ = tokio::task::spawn_blocking(move || {
+                                        crate::net::reset_http_client();
+                                        st.streams.reconnect_all();
+                                        st.sync.reconnect_all_ws();
+                                        st.catalog.clear_error_backoffs();
+                                    })
+                                    .await;
+                                    state.bus.log(
+                                        "info",
+                                        format!("[网络] 检测到系统网络切换为 {label}，已自动重连"),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                });
+                crate::core::util::lock_recover(&s2.background_tasks).push(net_handle);
+            }
             // Strategy runtime supervisor: spawns one event-driven Actor
             // per enabled strategy instance with isolated spread execution.
             {
@@ -311,7 +363,6 @@ pub fn run() {
             commands::accounts::list_account_live,
             commands::system::get_runtime_snapshot,
             commands::system::get_proxy,
-            commands::system::refresh_proxy,
             commands::market::search_market_info,
             commands::market::refresh_market_catalog,
             commands::market::refresh_quotes,

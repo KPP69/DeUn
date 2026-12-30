@@ -496,24 +496,6 @@ pub fn get_proxy() -> ProxyState {
     build_proxy_state()
 }
 
-/// Re-detect the OS network environment (system proxy / TUN / direct),
-/// reset the shared HTTP client, reconnect public & private WS streams,
-/// and clear catalog error backoffs so all connected adapters follow
-/// the current OS network immediately.
-#[tauri::command]
-pub async fn refresh_proxy(state: State<'_, Arc<AppState>>) -> Result<ProxyState, String> {
-    let st = Arc::clone(state.inner());
-    tokio::task::spawn_blocking(move || {
-        crate::net::reset_http_client();
-        st.streams.reconnect_all();
-        st.sync.reconnect_all_ws();
-        st.catalog.clear_error_backoffs();
-        Ok(build_proxy_state())
-    })
-    .await
-    .map_err(|e| format!("后台任务执行失败：{e}"))?
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
