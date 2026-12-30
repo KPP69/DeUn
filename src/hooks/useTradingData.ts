@@ -859,9 +859,13 @@ export function useTradingData(activeSegment: TradingSegment = "positions") {
 
   const names = useVenueStore((s) => s.names);
   const venueName = (id: string) => names[id] ?? id;
-  const positionKeys = positions
-    .filter((p) => tradable.has(p.adapterId))
-    .map((p) => `${p.adapterId}:${p.symbol}`)
+  const positionKeys = Array.from(
+    new Set(
+      positions
+        .filter((p) => tradable.has(p.adapterId))
+        .map((p) => `${p.adapterId}:${p.symbol}`),
+    ),
+  )
     .sort()
     .join(",");
 
@@ -873,7 +877,7 @@ export function useTradingData(activeSegment: TradingSegment = "positions") {
         })
       : [];
     void api.setStreamSymbols(keys, "page:trading").catch((e) => console.warn("[trading] setStreamSymbols failed:", e));
-  }, [positionKeys, tradableKey]);
+  }, [positionKeys]);
 
   useEffect(() => { refreshStrategies({ maxAgeMs: 9_000 }); }, [positionKeys, refreshStrategies]);
   useEffect(() => () => { void api.setStreamSymbols([], "page:trading").catch((e) => console.warn("[trading] setStreamSymbols cleanup failed:", e)); }, []);

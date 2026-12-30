@@ -1,6 +1,6 @@
-import { useEffect, useState } from "react";
+import { useEffect } from "react";
 import { openPath } from "@tauri-apps/plugin-opener";
-import { Button, Input, Skeleton, Tooltip } from "../components/ui";
+import { Button, Skeleton, Tooltip } from "../components/ui";
 import ThemeSwitcher from "../components/ThemeSwitcher";
 import { useInvoke } from "../hooks/useInvoke";
 import { useAsyncAction } from "../hooks/useAsyncAction";
@@ -58,18 +58,11 @@ function DirActionFooter({
   );
 }
 
-/** Pure dirty predicate for the local proxy input vs. persisted config. */
-export function isProxyDirty(input: string, configured: string | null | undefined): boolean {
-  return input.trim() !== (configured ?? "").trim();
-}
-
 export default function SystemPage() {
   const proxy = useInvoke(() => api.getProxy(), []);
   const catalog = useInvoke(() => api.getCatalogStatus(), []);
   const appInfo = useAppStore((s) => s.appInfo);
   const loadAppInfo = useAppStore((s) => s.loadAppInfo);
-  const [input, setInput] = useState("");
-  const [savedProxy, setSavedProxy] = useState<string | null | undefined>(undefined);
   const names = useVenueStore((s) => s.names);
   const venueName = (id: string) => names[id] ?? id;
 
@@ -77,17 +70,9 @@ export default function SystemPage() {
     void loadAppInfo();
   }, [loadAppInfo]);
 
-  useEffect(() => {
-    if (!proxy.data) return;
-    setInput(proxy.data.custom ?? "");
-    setSavedProxy(proxy.data.custom ?? null);
-  }, [proxy.data]);
-
-  const { run: save, busy: saving } = useAsyncAction(
+  const { run: refreshNetwork, busy: refreshingNetwork } = useAsyncAction(
     async () => {
-      const updated = await api.setProxy(input);
-      setInput(updated.custom ?? "");
-      setSavedProxy(updated.custom ?? null);
+      await api.refreshProxy();
       proxy.refresh();
     },
     { onError: (e) => toast.error(e instanceof Error ? e.message : String(e)) },
@@ -111,35 +96,33 @@ export default function SystemPage() {
         <ThemeSwitcher />
       </SectionCard>
 
-      <SectionCard title="本地代理（Clash Verge 等）" desc="留空则自动读取环境变量与系统代理。填写后 REST 与 WS 都会走该代理。">
-        <div className="flex items-center gap-2">
-          <div className="flex-1 min-w-0">
-            <Input value={input} onChange={(e) => setInput(e.target.value)} placeholder="http://127.0.0.1:7897" />
-          </div>
-          <Button
-            onClick={() => void save()}
-            loading={saving}
-            disabled={
-              !proxy.data ||
-              proxy.loading ||
-              !isProxyDirty(input, savedProxy !== undefined ? savedProxy : proxy.data.custom) ||
-              saving
-            }
-          >
-            保存
-          </Button>
-        </div>
+      <SectionCard title="网络环境" desc="自动跟随电脑网络，无需手动填写：开启 TUN 走 TUN，开启系统代理自动跟随系统代理。">
         {proxy.loading && !proxy.data ? (
-          <div className="mt-2"><Skeleton className="h-4 w-48" /></div>
+          <Skeleton className="h-4 w-48" />
         ) : proxy.error && !proxy.data ? (
-          <LoadError className="mt-2" message={`代理设置加载失败：${proxy.error}`} onRetry={() => proxy.refresh()} />
+          <LoadError message={`网络状态加载失败：${proxy.error}`} onRetry={() => proxy.refresh()} />
         ) : proxy.data ? (
-          <div className="text-xs text-ds-text-3 mt-2 flex items-center gap-1.5">
-            <span className={`inline-block h-1.5 w-1.5 rounded-full shrink-0 ${proxy.data.effective ? "bg-ds-up" : "bg-ds-text-3"}`} aria-hidden="true" />
-            <span>
-              当前生效：
-              {proxy.data.effective ? <span className="font-mono num text-ds-text-2">{proxy.data.effective}</span> : "未使用代理（直连）"}
-            </span>
+          <div className="flex items-center justify-between gap-2">
+            <div className="text-xs text-ds-text-3 flex items-center gap-1.5 min-w-0">
+              <span className={`inline-block h-1.5 w-1.5 rounded-full shrink-0 ${proxy.data.effective ? "bg-ds-up" : "bg-ds-text-3"}`} aria-hidden="true" />
+              <span className="truncate">
+                当前网络：
+                {proxy.data.effective ? (
+                  <span className="font-mono num text-ds-text-2">系统代理 {proxy.data.effective}</span>
+                ) : (
+                  "跟随系统（直连 / TUN）"
+                )}
+              </span>
+            </div>
+            <Button
+              variant="secondary"
+              size="sm"
+              onClick={() => void refreshNetwork()}
+              loading={refreshingNetwork}
+              disabled={refreshingNetwork}
+            >
+              重新检测
+            </Button>
           </div>
         ) : null}
       </SectionCard>

@@ -1071,24 +1071,34 @@ pub fn reconcile_disabled_lease_holders(deps: &RunnerDeps, instances: &[Strategy
                     rot_state.leg_b_symbol = None;
                     rot_state.wait_started_ms = None;
                     rot_state.reset_cycle_fields();
-                    let _ = super::rotation::store::save_rotation_state(
+                    if let Err(e) = super::rotation::store::save_rotation_state(
                         &deps.db,
                         &inst.id,
                         &rot_state,
                         inst.record_only,
                         now,
-                    );
+                    ) {
+                        tracing::error!(
+                            "[strategy/runtime] failed to persist Idle rotation_state for {}: {e}",
+                            inst.id
+                        );
+                    }
                     deps.rotation_cache.evict(&inst.id);
                 }
             }
             if inst.active_symbol.is_some() {
-                let _ = super::update_active_symbol(
+                if let Err(e) = super::update_active_symbol(
                     &deps.db,
                     &inst.id,
                     None,
                     Some(String::new()),
                     Some(String::new()),
-                );
+                ) {
+                    tracing::error!(
+                        "[strategy/runtime] failed to clear active_symbol for {}: {e}",
+                        inst.id
+                    );
+                }
                 invalidate_strategy_cache(&deps.db);
             }
             deps.pair_leases.release_if_confirmed_flat(proof);

@@ -1665,9 +1665,10 @@ fn static_phase3_converged_invariants_and_zero_too_many_arguments() {
         .find("pub fn sum_real_fill_fees_usd(")
         .expect("sum_real_fill_fees_usd");
     let rest = &orders_src[start..];
-    let end = rest
-        .find("\n    fn ")
-        .or_else(|| rest.find("\n    pub fn "))
+    let end = [rest.find("\n    fn "), rest.find("\n    pub fn ")]
+        .into_iter()
+        .flatten()
+        .min()
         .unwrap_or(rest.len());
     let body = &rest[..end];
     assert!(
@@ -1798,11 +1799,16 @@ fn multi_strategy_entry_must_check_pair_leases() {
         .find("pub async fn close_strategy_positions_with_context(")
         .expect("close_strategy_positions_with_context");
     let rest = &rt[start..];
-    let end = rest[1..]
-        .find("\npub ")
-        .or_else(|| rest[1..].find("\nfn "))
-        .map(|i| i + 1)
-        .unwrap_or(rest.len());
+    let end = [
+        rest[1..].find("\npub "),
+        rest[1..].find("\nfn "),
+        rest[1..].find("\nasync fn "),
+    ]
+    .into_iter()
+    .flatten()
+    .min()
+    .map(|i| i + 1)
+    .unwrap_or(rest.len());
     let body = &rest[..end];
     assert!(
         body.contains(".check_access(") && body.contains("pair_leases"),
@@ -1824,7 +1830,11 @@ fn master_enabled_check_must_fail_closed() {
         .find("pub fn is_master_enabled_for_instance(")
         .expect("is_master_enabled_for_instance");
     let rest = &pairs_rs[start..];
-    let end = rest.find("\n///").or_else(|| rest.find("\npub fn ")).unwrap_or(rest.len());
+    let end = [rest.find("\n///"), rest.find("\npub fn "), rest.find("\nfn ")]
+        .into_iter()
+        .flatten()
+        .min()
+        .unwrap_or(rest.len());
     let body = &rest[..end];
     assert!(
         body.contains("Err(") && body.contains("return false"),
@@ -2048,11 +2058,16 @@ fn wave0_wave1_regression_static_gates_hold() {
         .find("fn place_order_arcus(")
         .expect("missing place_order_arcus in venues/arcus/order.rs");
     let place_rest = &arcus_prod[place_start..];
-    let place_end = place_rest[1..]
-        .find("\n    fn ")
-        .or_else(|| place_rest[1..].find("\n    pub"))
-        .map(|i| i + 1)
-        .unwrap_or(place_rest.len());
+    let place_end = [
+        place_rest[1..].find("\n    fn "),
+        place_rest[1..].find("\n    pub"),
+        place_rest[1..].find("\n    async fn "),
+    ]
+    .into_iter()
+    .flatten()
+    .min()
+    .map(|i| i + 1)
+    .unwrap_or(place_rest.len());
     let place_body = &place_rest[..place_end];
     assert!(
         place_body.contains("!req.reduce_only"),

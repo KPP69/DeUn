@@ -1084,7 +1084,8 @@ pub async fn place_order(deps: &ExecDeps, mut intent: PlaceIntent) -> Result<Ord
                     } else {
                         raw_fill_qty
                     };
-                    let resolved_avg = order.average_fill_price.or_else(|| deps.orders.real_fill_vwap(&cloid));
+                    let resolved_avg = positive_finite_price(order.average_fill_price)
+                        .or_else(|| deps.orders.real_fill_vwap(&cloid));
                     if fill_qty > 0.0 {
                         info.filled_quantity = fill_qty;
                         info.average_fill_price = resolved_avg;
@@ -1110,7 +1111,8 @@ pub async fn place_order(deps: &ExecDeps, mut intent: PlaceIntent) -> Result<Ord
                         0.0
                     };
                     let resolved_avg = if filled > 0.0 {
-                        let avg = order.average_fill_price.or_else(|| deps.orders.real_fill_vwap(&cloid));
+                        let avg = positive_finite_price(order.average_fill_price)
+                            .or_else(|| deps.orders.real_fill_vwap(&cloid));
                         info.filled_quantity = filled;
                         info.average_fill_price = avg;
                         info.remaining_quantity = if other.is_terminal() { 0.0 } else { (info.quantity - filled).max(0.0) };
@@ -1276,8 +1278,17 @@ struct SyncFillInput<'a> {
     now_ts: i64,
 }
 
+/// Return `Some(p)` only when `p` is finite and strictly positive.
+pub fn positive_finite_price(px: Option<f64>) -> Option<f64> {
+    px.filter(|p| p.is_finite() && *p > 0.0)
+}
+
 fn record_sync_fill(deps: &ExecDeps, adapter: &dyn ExchangeAdapter, input: SyncFillInput<'_>) {
     let order_key = order_key_for(&input.info.order_id, &input.info.client_order_id);
+    let safe_avg = positive_finite_price(input.resolved_avg);
+    let safe_px = safe_avg
+        .or_else(|| positive_finite_price(input.fallback_px))
+        .unwrap_or(0.0);
     crate::reconcile::apply_cum_fill_deduped_with_alias(
         &deps.orders,
         Some(deps.sync.as_ref()),
@@ -1288,7 +1299,7 @@ fn record_sync_fill(deps: &ExecDeps, adapter: &dyn ExchangeAdapter, input: SyncF
             symbol: &input.info.symbol,
             side: &input.info.side,
             cum_qty: input.fill_qty,
-            fill_price: input.resolved_avg.or(input.fallback_px).unwrap_or(0.0),
+            fill_price: safe_px,
             fill_ts: input.sent_at,
         },
         Some(&input.info.client_order_id),
@@ -1299,7 +1310,7 @@ fn record_sync_fill(deps: &ExecDeps, adapter: &dyn ExchangeAdapter, input: SyncF
         input.info,
         order_key,
         input.fill_qty,
-        input.resolved_avg,
+        safe_avg,
         input.now_ts,
     );
 }
@@ -2149,7 +2160,8 @@ pub async fn place_position_tpsl_pair(
             0.0
         };
         if fill_qty > 0.0 {
-            let resolved_avg = info.average_fill_price.or_else(|| deps.orders.real_fill_vwap(&info.client_order_id));
+            let resolved_avg = positive_finite_price(info.average_fill_price)
+                .or_else(|| deps.orders.real_fill_vwap(&info.client_order_id));
             info.filled_quantity = fill_qty;
             info.average_fill_price = resolved_avg;
             info.remaining_quantity = if info.status == OrderStatus::Filled { 0.0 } else { (info.quantity - fill_qty).max(0.0) };

@@ -155,17 +155,26 @@ export const useAccountStore = create<AccountState>((set, get) => {
       const gen = ++fetchGen;
       set({ loading: true });
       try {
-        const [accounts, vaultError] = await Promise.all([
+        const [accounts, vaultCheck] = await Promise.all([
           api.listAccounts(),
-          api.getVaultStatus().catch(() => null),
+          api.getVaultStatus().then(
+            (vaultError) => ({ ok: true as const, vaultError }),
+            (err) => ({ ok: false as const, ipcError: errText(err) }),
+          ),
         ]);
         if (gen !== fetchGen) return;
-        if (vaultError && vaultError !== lastVaultErrorLogged) {
-          lastVaultErrorLogged = vaultError;
+        if (!vaultCheck.ok) {
+          const msg = `检查 Vault 状态失败：${vaultCheck.ipcError}`;
+          if (msg !== lastVaultErrorLogged) {
+            lastVaultErrorLogged = msg;
+            consoleError(msg);
+          }
+        } else if (vaultCheck.vaultError && vaultCheck.vaultError !== lastVaultErrorLogged) {
+          lastVaultErrorLogged = vaultCheck.vaultError;
           consoleError(
-            `Vault 初始化失败，账户凭证功能不可用：${vaultError}（原有 vault 文件未被修改，请检查 data 目录下的 vault.key / vault.enc）`
+            `Vault 初始化失败，账户凭证功能不可用：${vaultCheck.vaultError}（原有 vault 文件未被修改，请检查 data 目录下的 vault.key / vault.enc）`
           );
-        } else if (!vaultError) {
+        } else if (!vaultCheck.vaultError) {
           lastVaultErrorLogged = null;
         }
         set({ accounts, error: null, listError: null, loading: false });

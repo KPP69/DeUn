@@ -354,8 +354,11 @@ pub(crate) fn valid_address(credentials: &Value, key: &str, label: &str) -> Resu
         .and_then(|v| v.as_str())
         .ok_or_else(|| format!("保存的凭证缺少{label}"))?
         .to_string();
-    if !address.starts_with("0x") || address.len() != 42 {
-        return Err(format!("{label}格式不正确（应为 0x 开头的 42 位地址）"));
+    if !address.starts_with("0x")
+        || address.len() != 42
+        || !address.as_bytes()[2..].iter().all(u8::is_ascii_hexdigit)
+    {
+        return Err(format!("{label}格式不正确（应为 0x 开头的 42 位十六进制地址）"));
     }
     Ok(address)
 }

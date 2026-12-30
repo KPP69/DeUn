@@ -329,12 +329,13 @@ async fn connect_via_proxy(
     } else {
         format!("{host}:{port}")
     };
-    let req = match &cfg.basic_auth {
+    let req = zeroize::Zeroizing::new(match &cfg.basic_auth {
         Some(token) => format!(
-            "CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\nProxy-Authorization: Basic {token}\r\n\r\n"
+            "CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\nProxy-Authorization: Basic {}\r\n\r\n",
+            token.as_str()
         ),
         None => format!("CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n\r\n"),
-    };
+    });
     reader
         .write_all(req.as_bytes())
         .await

@@ -306,13 +306,18 @@ fn release_rotation_lease_if_confirmed_flat(deps: &RunnerDeps, inst: &StrategyIn
 }
 
 fn clear_active_symbol_and_invalidate(deps: &RunnerDeps, inst: &StrategyInstance) {
-    let _ = strategy::update_active_symbol(
+    if let Err(e) = strategy::update_active_symbol(
         &deps.db,
         &inst.id,
         None,
         Some(String::new()),
         Some(String::new()),
-    );
+    ) {
+        tracing::error!(
+            "[rotation] failed to clear active_symbol for {}: {e}",
+            inst.id
+        );
+    }
     release_rotation_lease_if_confirmed_flat(deps, inst);
     crate::strategy::runtime::invalidate_strategy_cache(&deps.db);
 }

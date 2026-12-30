@@ -34,13 +34,14 @@ const RECEIPT_POLL_TIMEOUT: Duration = Duration::from_secs(6);
 const RECEIPT_POLL_INTERVAL: Duration = Duration::from_millis(150);
 
 /// Map PopDEX JSON-RPC / Core engine error codes to structured `VenueError`.
-pub(crate) fn map_popdex_rpc_error(code: i64, message: &str) -> VenueError {
+pub fn map_popdex_rpc_error(code: i64, message: &str) -> VenueError {
     let lower = message.to_ascii_lowercase();
     let safe_msg = crate::venues::common::sanitize_http_error_body(message, 200);
     if matches!(
         code,
-        -32001 | -32002 | 50009 | 50011 | 10800 | 10801 | 10802
+        418 | 429 | -32001 | -32002 | 50009 | 50011 | 10800 | 10801 | 10802
     ) || lower.contains("rate limit")
+        || lower.contains("too many requests")
         || lower.contains("quota exhausted")
     {
         return VenueError::RateLimited {
@@ -311,13 +312,16 @@ impl PopdexAdapter {
             let code = err["code"].as_i64().unwrap_or(-32000);
             let msg = err["message"].as_str().unwrap_or("unknown rpc error");
             let mapped = map_popdex_rpc_error(code, msg);
-            if matches!(mapped, VenueError::RateLimited { .. }) {
-                if is_write {
-                    self.cool_down
-                        .note_http_status(reqwest::StatusCode::TOO_MANY_REQUESTS, true);
+            if let VenueError::RateLimited { code: rl_code, .. } = &mapped {
+                let status = if *rl_code == Some(418) {
+                    reqwest::StatusCode::IM_A_TEAPOT
                 } else {
-                    self.cool_down
-                        .note_read_http_status(reqwest::StatusCode::TOO_MANY_REQUESTS);
+                    reqwest::StatusCode::TOO_MANY_REQUESTS
+                };
+                if is_write {
+                    self.cool_down.note_http_status(status, true);
+                } else {
+                    self.cool_down.note_read_http_status(status);
                 }
             }
             if is_post_send {

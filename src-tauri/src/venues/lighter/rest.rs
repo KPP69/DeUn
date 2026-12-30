@@ -510,6 +510,14 @@ impl LighterAdapter {
             }
             return VenueError::RateLimited { code, msg };
         }
+        if code == Some(408) {
+            if is_write {
+                return VenueError::UnknownOutcome(format!(
+                    "Lighter 接口返回请求超时（code 408：{msg}），订单状态未知"
+                ));
+            }
+            return VenueError::transport(format!("Lighter 接口返回请求超时（code 408：{msg}）"));
+        }
         if let Some(c @ 500..=599) = code {
             if is_write {
                 let status = reqwest::StatusCode::from_u16(c as u16)

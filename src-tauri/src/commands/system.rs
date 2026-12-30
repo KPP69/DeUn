@@ -474,21 +474,18 @@ pub fn get_runtime_snapshot(state: State<'_, Arc<AppState>>) -> RuntimeSnapshot 
     }
 }
 
-/// Effective proxy: the user-configured one plus what is actually in
-/// effect (custom file > env vars > Windows system proxy).
+/// Effective OS network proxy in effect (env vars > Windows system proxy).
+/// `None` means direct connection / OS TUN mode.
 #[derive(serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 #[cfg_attr(test, derive(ts_rs::TS))]
 #[cfg_attr(test, ts(export, export_to = "../../src/lib/generated/"))]
 pub struct ProxyState {
-    pub custom: Option<String>,
     pub effective: Option<String>,
 }
 
 fn build_proxy_state() -> ProxyState {
     ProxyState {
-        custom: crate::net::proxy::read_proxy_file_pub()
-            .map(|u| crate::net::redact_url_for_log(&u)),
         effective: crate::net::proxy::resolve_proxy()
             .map(|u| crate::net::redact_url_for_log(&u)),
     }
@@ -499,20 +496,14 @@ pub fn get_proxy() -> ProxyState {
     build_proxy_state()
 }
 
-/// Set (or clear with an empty string) the custom local proxy, e.g.
-/// `http://127.0.0.1:7897` for Clash Verge. Resets the shared HTTP client,
-/// reconnects public & private WS streams, and clears catalog error backoffs
-/// so all connected adapters pick up the new proxy immediately.
+/// Re-detect the OS network environment (system proxy / TUN / direct),
+/// reset the shared HTTP client, reconnect public & private WS streams,
+/// and clear catalog error backoffs so all connected adapters follow
+/// the current OS network immediately.
 #[tauri::command]
-pub async fn set_proxy(state: State<'_, Arc<AppState>>, url: String) -> Result<ProxyState, String> {
+pub async fn refresh_proxy(state: State<'_, Arc<AppState>>) -> Result<ProxyState, String> {
     let st = Arc::clone(state.inner());
     tokio::task::spawn_blocking(move || {
-        let trimmed = url.trim();
-        crate::net::proxy::write_proxy_file(if trimmed.is_empty() {
-            None
-        } else {
-            Some(trimmed)
-        })?;
         crate::net::reset_http_client();
         st.streams.reconnect_all();
         st.sync.reconnect_all_ws();
@@ -541,7 +532,7 @@ mod tests {
     }
 
     #[test]
-    fn build_proxy_state_redacts_custom_and_effective_credentials() {
+    fn build_proxy_state_redacts_effective_credentials() {
         let saved: Vec<(String, Option<String>)> =
             ["HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy"]
                 .iter()
@@ -552,23 +543,9 @@ mod tests {
         }
         std::env::set_var("HTTP_PROXY", "http://alice:secret@127.0.0.1:7897");
 
-        let path = crate::portable::data_dir().join("proxy.json");
-        let prev_file = std::fs::read_to_string(&path).ok();
-        crate::net::proxy::write_proxy_file(Some("http://alice:secret@127.0.0.1:7897"))
-            .expect("write custom proxy");
-
         let ps = build_proxy_state();
-        assert_eq!(ps.custom.as_deref(), Some("http://127.0.0.1:7897"));
         assert_eq!(ps.effective.as_deref(), Some("http://127.0.0.1:7897"));
 
-        match prev_file {
-            Some(old) => {
-                let _ = std::fs::write(&path, old);
-            }
-            None => {
-                let _ = std::fs::remove_file(&path);
-            }
-        }
         for (k, v) in saved {
             match v {
                 Some(v) => std::env::set_var(&k, v),

@@ -92,7 +92,7 @@ export const api = {
   getAppInfo: () => invoke<AppInfo>("get_app_info"),
   getRuntimeSnapshot: () => invoke<RuntimeSnapshot>("get_runtime_snapshot"),
   getProxy: () => invoke<ProxyState>("get_proxy"),
-  setProxy: (url: string) => invoke<ProxyState>("set_proxy", { url }),
+  refreshProxy: () => invoke<ProxyState>("refresh_proxy"),
   getVenueSchemas: () => invoke<VenueSchema[]>("get_venue_schemas"),
 
   // Market catalog & streaming

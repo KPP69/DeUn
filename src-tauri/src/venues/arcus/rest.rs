@@ -414,7 +414,12 @@ impl ArcusAdapter {
                 let code = v["status"].as_u64().unwrap_or(200) as u16;
                 if v["type"].as_str() == Some("error") || code >= 400 {
                     if matches!(code, 418 | 429) {
-                        self.cool_down.note(Some(i64::from(code)), 120);
+                        let rl_status = if code == 418 {
+                            reqwest::StatusCode::IM_A_TEAPOT
+                        } else {
+                            reqwest::StatusCode::TOO_MANY_REQUESTS
+                        };
+                        self.cool_down.note_http_status(rl_status, true);
                         let msg = v["error"]
                             .as_str()
                             .filter(|s| !s.is_empty())

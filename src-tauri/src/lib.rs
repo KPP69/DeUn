@@ -311,7 +311,7 @@ pub fn run() {
             commands::accounts::list_account_live,
             commands::system::get_runtime_snapshot,
             commands::system::get_proxy,
-            commands::system::set_proxy,
+            commands::system::refresh_proxy,
             commands::market::search_market_info,
             commands::market::refresh_market_catalog,
             commands::market::refresh_quotes,

@@ -52,20 +52,39 @@ pub fn data_dir() -> PathBuf {
 /// backtrace) to ./data/logs/crash.log next to the exe, so a release build
 /// with the Windows GUI subsystem never dies silently. Call this as the
 /// very first thing in main()/run(), before any code that can panic.
+const MAX_CRASH_LOG_BYTES: u64 = 2 * 1024 * 1024;
+
+fn open_append_private(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    opts.open(path)
+}
+
 pub fn install_panic_hook() {
     let paths = PortablePaths::resolve();
     let _ = paths.ensure_dirs();
     let crash_log = paths.log_dir.join("crash.log");
+    let crash_log_prev = paths.log_dir.join("crash.log.1");
     std::panic::set_hook(Box::new(move |info| {
         let ts = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%S%.3fZ");
         let backtrace = std::backtrace::Backtrace::force_capture();
-        let msg = format!("[{ts}] PANIC {info}\nbacktrace:\n{backtrace}\n---\n");
+        let raw_info = format!("{info}");
+        let safe_info = crate::net::redact_url_query(&raw_info);
+        let msg = format!("[{ts}] PANIC {safe_info}\nbacktrace:\n{backtrace}\n---\n");
         eprint!("{msg}");
-        if let Ok(mut f) = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&crash_log)
+        if std::fs::metadata(&crash_log)
+            .map(|m| m.len() >= MAX_CRASH_LOG_BYTES)
+            .unwrap_or(false)
         {
+            let _ = std::fs::remove_file(&crash_log_prev);
+            let _ = std::fs::rename(&crash_log, &crash_log_prev);
+        }
+        if let Ok(mut f) = open_append_private(&crash_log) {
             use std::io::Write;
             let _ = f.write_all(msg.as_bytes());
         }

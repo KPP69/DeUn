@@ -345,7 +345,7 @@ impl OrderInfo {
                 self.client_order_id
             ));
         }
-        let new_avg = match self.average_fill_price {
+        let new_avg = match self.average_fill_price.filter(|p| p.is_finite() && *p > 0.0) {
             Some(prev) => {
                 let prev_filled = crate::core::precision::to_decimal(self.filled_quantity);
                 let prev_notional = crate::core::precision::to_decimal(prev)

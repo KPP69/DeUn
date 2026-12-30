@@ -27,6 +27,17 @@ const LOG_CHANNEL_CAPACITY: usize = 4096;
 
 /// Append-only writer that rotates `app.log` to `app.log.1` (keeping
 /// only the previous file) once it passes [`MAX_BYTES`].
+fn open_log_append(path: &Path) -> io::Result<File> {
+    let mut opts = OpenOptions::new();
+    opts.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    opts.open(path)
+}
+
 struct RollingWriter {
     dir: PathBuf,
     file: Option<File>,
@@ -38,7 +49,7 @@ impl RollingWriter {
     fn new(dir: &Path) -> Self {
         let path = dir.join("app.log");
         let written = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-        let file = OpenOptions::new().create(true).append(true).open(&path);
+        let file = open_log_append(&path);
         let file = match file {
             Ok(f) => Some(f),
             Err(e) => {
@@ -68,7 +79,7 @@ impl RollingWriter {
                 false
             }
         };
-        self.file = OpenOptions::new().create(true).append(true).open(&cur).ok();
+        self.file = open_log_append(&cur).ok();
         if rotated {
             self.written = 0;
             self.next_rotate_after = None;

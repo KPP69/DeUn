@@ -536,10 +536,12 @@ fn sync_auto_spread_pool_and_sample(
         let db = deps.db.clone();
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             handle.spawn_blocking(move || {
-                let _ = premium::insert_minutes_batch(&db, &finished_batch);
+                if let Err(e) = premium::insert_minutes_batch(&db, &finished_batch) {
+                    tracing::warn!("[spread/auto_pool] insert_minutes_batch failed: {e}");
+                }
             });
-        } else {
-            let _ = premium::insert_minutes_batch(&db, &finished_batch);
+        } else if let Err(e) = premium::insert_minutes_batch(&db, &finished_batch) {
+            tracing::warn!("[spread/auto_pool] insert_minutes_batch failed: {e}");
         }
     }
     top5
@@ -723,10 +725,12 @@ pub(super) fn sample_readonly_while_blocked(
         let db = deps.db.clone();
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             handle.spawn_blocking(move || {
-                let _ = premium::insert_minutes_batch(&db, &finished_batch);
+                if let Err(e) = premium::insert_minutes_batch(&db, &finished_batch) {
+                    tracing::warn!("[spread/auto_pool] insert_minutes_batch failed: {e}");
+                }
             });
-        } else {
-            let _ = premium::insert_minutes_batch(&db, &finished_batch);
+        } else if let Err(e) = premium::insert_minutes_batch(&db, &finished_batch) {
+            tracing::warn!("[spread/auto_pool] insert_minutes_batch failed: {e}");
         }
     }
 

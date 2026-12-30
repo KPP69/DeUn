@@ -4,7 +4,6 @@ import { computeCloseFractionQty } from "../trading/CloseConfirm";
 import { matchGlobalShortcut } from "../../App";
 import { attachConsoleDragListeners } from "../ConsoleDrawer";
 import { hasStrategyAlert } from "../Sidebar";
-import { isProxyDirty } from "../../pages/SystemPage";
 import { shouldShowDataReset } from "../../pages/DataPage";
 
 describe("UI component interaction invariants", () => {
@@ -124,22 +123,6 @@ describe("UI component interaction invariants", () => {
     expect(hasStrategyAlert([{ enabled: false, statusPhase: "rescuing", lastError: "err" }])).toBe(true);
     expect(hasStrategyAlert([{ enabled: false, statusPhase: "idle", lastError: null }])).toBe(false);
     expect(hasStrategyAlert([{ enabled: true, statusPhase: "monitoring", lastError: null }])).toBe(false);
-  });
-
-  it("prop_is_proxy_dirty_trims_and_handles_nullish: unchanged or whitespace-only diff is clean", () => {
-    fc.assert(
-      fc.property(
-        fc.string({ maxLength: 40 }),
-        fc.option(fc.string({ maxLength: 40 }), { nil: undefined }),
-        (input, configured) => {
-          const dirty = isProxyDirty(input, configured);
-          expect(dirty).toBe(input.trim() !== (configured ?? "").trim());
-          expect(isProxyDirty(input, input)).toBe(false);
-          expect(isProxyDirty(`  ${input}  `, input)).toBe(false);
-        },
-      ),
-      { numRuns: 200 },
-    );
   });
 
   it("prop_data_reset_visibility_on_demand: Reset renders iff query, submittedQuery, or searched is active", () => {

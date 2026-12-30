@@ -607,7 +607,6 @@ proptest! {
 
         // 8) ProxyState (Serialize)
         let proxy = ProxyState {
-            custom: Some("http://127.0.0.1:7897".into()),
             effective: Some("http://127.0.0.1:7897".into()),
         };
         let pxv = serde_json::to_value(&proxy).unwrap();

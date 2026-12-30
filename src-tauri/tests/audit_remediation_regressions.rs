@@ -883,3 +883,46 @@ fn audit5_d2_d4_vault_key_tightens_0644_and_skips_symlink() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Audit6 B-P2-2: PopDEX JSON-RPC error mapper classifies numeric 418/429 and
+/// "too many requests" as `RateLimited` instead of `Rejected`.
+#[test]
+fn audit6_popdex_rpc_error_maps_numeric_418_429_and_too_many_requests() {
+    let e429 = deun_lib::venues::popdex::order::map_popdex_rpc_error(429, "Too many requests");
+    assert!(
+        matches!(e429, deun_lib::core::error::VenueError::RateLimited { code: Some(429), .. }),
+        "numeric 429 must map to RateLimited, got {e429:?}"
+    );
+    let e418 = deun_lib::venues::popdex::order::map_popdex_rpc_error(418, "IP banned");
+    assert!(
+        matches!(e418, deun_lib::core::error::VenueError::RateLimited { code: Some(418), .. }),
+        "numeric 418 must map to RateLimited, got {e418:?}"
+    );
+    let etmr = deun_lib::venues::popdex::order::map_popdex_rpc_error(-32099, "Too Many Requests");
+    assert!(
+        matches!(etmr, deun_lib::core::error::VenueError::RateLimited { .. }),
+        "too many requests message must map to RateLimited, got {etmr:?}"
+    );
+}
+
+/// Audit6 A-P2-1 / A-P2-2: `positive_finite_price` filters zero/NaN/negative
+/// prices and `OrderInfo::apply_fill` ignores a corrupted non-positive prior average.
+#[test]
+fn audit6_positive_finite_price_and_apply_fill_filter_invalid_prices() {
+    assert_eq!(deun_lib::execution::positive_finite_price(None), None);
+    assert_eq!(deun_lib::execution::positive_finite_price(Some(0.0)), None);
+    assert_eq!(deun_lib::execution::positive_finite_price(Some(-1.5)), None);
+    assert_eq!(deun_lib::execution::positive_finite_price(Some(f64::NAN)), None);
+    assert_eq!(deun_lib::execution::positive_finite_price(Some(f64::INFINITY)), None);
+    assert_eq!(deun_lib::execution::positive_finite_price(Some(42.5)), Some(42.5));
+
+    let mut info = sample_audit5_order_info();
+    info.status = deun_lib::core::types::OrderStatus::Open;
+    info.quantity = 2.0;
+    info.filled_quantity = 0.0;
+    info.remaining_quantity = 2.0;
+    info.average_fill_price = Some(0.0);
+    info.apply_fill(1.0, 100.0, 1_000).expect("apply fill");
+    assert_eq!(info.average_fill_price, Some(100.0));
+}
+
