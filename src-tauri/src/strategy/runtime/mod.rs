@@ -752,6 +752,8 @@ async fn run_strategy_actor(
                 .then(|| deps.exec.bus.exchange_book_notify(&inst.leg_b.exchange_id));
             let mut book_woke = false;
             tokio::select! {
+                biased;
+                _ = deps.shutdown.wait_stopping() => break,
                 changed = cfg_rx.changed() => {
                     if changed.is_err() || cfg_rx.borrow().is_none() {
                         break;
@@ -779,6 +781,8 @@ async fn run_strategy_actor(
                 if elapsed < ROTATION_BOOK_MIN_INTERVAL {
                     let wait = ROTATION_BOOK_MIN_INTERVAL - elapsed;
                     tokio::select! {
+                        biased;
+                        _ = deps.shutdown.wait_stopping() => break,
                         changed = cfg_rx.changed() => {
                             if changed.is_err() || cfg_rx.borrow().is_none() {
                                 break;

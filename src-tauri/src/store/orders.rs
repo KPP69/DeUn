@@ -2209,9 +2209,13 @@ impl OrderStore {
     /// Drop strike entries not updated for over 10 minutes (F4):
     /// the table must not grow with runtime.
     pub fn prune_unknown_oid_strikes(&self, now_ms: i64) {
-        crate::core::util::lock_recover(&self.ephemeral)
-            .unresolved_attempts
+        let mut eph = crate::core::util::lock_recover(&self.ephemeral);
+        eph.unresolved_attempts
             .retain(|_, (_, ts)| now_ms - *ts <= 600_000);
+        if eph.unresolved_attempts.is_empty() {
+            self.has_unresolved_attempts
+                .store(false, std::sync::atomic::Ordering::Release);
+        }
     }
 
     /// Apply an authoritative query result to the stored record
@@ -2296,6 +2300,14 @@ impl OrderStore {
                     {
                         stored.average_fill_price = queried.average_fill_price;
                         updated = true;
+                    }
+                    if updated {
+                        let bump_ts = queried
+                            .updated_at
+                            .max(chrono::Utc::now().timestamp_millis());
+                        if bump_ts > stored.updated_at {
+                            stored.updated_at = bump_ts;
+                        }
                     }
                     let out = stored.clone();
                     if let Some((ex, acc, oid, cl)) = newly_indexed_oid {

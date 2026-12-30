@@ -2749,7 +2749,7 @@ fn all_ts_rs_dtos_enforce_camel_case() {
     );
 }
 
-/// Gate 29: PopDEX post-broadcast receipt polling must use `RpcCallKind::PostBroadcastRead`
+/// Gate 29: PopDEX post-broadcast receipt polling must use `RpcCallKind::PostSendReceipt`
 /// and never gate on read cooldown or classify 429 as `RateLimited`.
 #[test]
 fn gate_29_popdex_post_broadcast_receipt_no_read_cooldown() {

@@ -575,6 +575,13 @@ impl PopdexAdapter {
     }
 
     pub(crate) async fn ensure_account_settings(&self) -> VenueResult<()> {
+        self.ensure_account_settings_with_priority(false).await
+    }
+
+    pub(crate) async fn ensure_account_settings_with_priority(
+        &self,
+        risk_reducing: bool,
+    ) -> VenueResult<()> {
         const SETTINGS_TTL: Duration = Duration::from_secs(60);
         const SETTINGS_MAX_STALE: Duration = Duration::from_secs(60 * 5);
         let (fresh, cached_elapsed) = {
@@ -603,7 +610,11 @@ impl PopdexAdapter {
             "{POPDEX_REST_URL}/api/v1/account/{}/settings",
             self.wallet_hex
         );
-        match self.get_rest_json(&url).await {
+        match self
+            .get_rest_json_venue_with_priority(&url, risk_reducing)
+            .await
+            .map_err(|e| e.to_string())
+        {
             Ok(v) => match unwrap_rest_data(&v, "settings").and_then(parse_position_mode) {
                 Ok(is_hedge) => {
                     self.is_hedge_mode.store(is_hedge, Ordering::Relaxed);
@@ -620,7 +631,19 @@ impl PopdexAdapter {
     }
 
     pub(crate) async fn get_rest_json_venue(&self, url: &str) -> VenueResult<Value> {
-        self.check_cool()?;
+        self.get_rest_json_venue_with_priority(url, false).await
+    }
+
+    pub(crate) async fn get_rest_json_venue_with_priority(
+        &self,
+        url: &str,
+        risk_reducing: bool,
+    ) -> VenueResult<Value> {
+        if risk_reducing {
+            self.check_cool_risk_reducing()?;
+        } else {
+            self.check_cool()?;
+        }
         let (status, text) = crate::net::send_read_text(|| self.http().get(url))
             .await
             .map_err(|e| VenueError::transport(format!("PopDEX REST 请求失败：{e}")))?;

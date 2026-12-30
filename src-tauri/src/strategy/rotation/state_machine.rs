@@ -1110,7 +1110,7 @@ pub fn step(
                         entry.blocked_until_ms = now_ms.saturating_add(backoff_ms);
                     } else if matches!(
                         reason.as_str(),
-                        "take_profit" | "migration_switch" | "stale_yield_escape"
+                        "take_profit" | "migration_switch" | "stale_yield_escape" | "arbiter_preempt"
                     ) {
                         next.symbol_cooldowns.remove(&key);
                     }
@@ -2115,7 +2115,7 @@ mod tests {
         holding.opened_at_ms = Some(10_000);
         let escape_ms = STALE_YIELD_ESCAPE_SEC * 1_000;
 
-        // 1 second before 24h stale_yield_escape -> stays Holding even with low APR.
+        // 1 second before 5h stale_yield_escape -> stays Holding even with low APR.
         let (s_before, _) = step(
             &holding,
             RotationEvent::HoldingTick {
@@ -2415,7 +2415,7 @@ mod tests {
             },
             &params,
         );
-        // breakeven_decay was removed: low APR alone does not force early exit before 24h stale_yield_escape.
+        // breakeven_decay was removed: low APR alone does not force early exit before 5h stale_yield_escape.
         assert_eq!(s_apr.phase, RotationPhase::Holding);
         assert!(c_apr.iter().all(|c| !matches!(c, RotationCommand::StartClose { .. })));
 

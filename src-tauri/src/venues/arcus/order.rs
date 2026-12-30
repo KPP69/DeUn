@@ -136,12 +136,21 @@ pub fn validate_arcus_cloid(cloid: &str) -> Result<Option<String>, String> {
 /// Exact conversion size → integer quantums (`q` = size ÷
 /// stepSize with no remainder).
 pub fn to_quantums(size: f64, step_size: f64) -> Result<i64, String> {
+    if !size.is_finite() || !step_size.is_finite() {
+        return Err("数量与 step 必须为有限数值".to_string());
+    }
     let s = to_decimal(size);
     let t = to_decimal(step_size);
+    if s <= Decimal::ZERO {
+        return Err("数量必须大于 0".to_string());
+    }
     if t <= Decimal::ZERO {
         return Err("step 必须大于 0".to_string());
     }
     let q = s / t;
+    if q <= Decimal::ZERO {
+        return Err("数量过小，低于最小步长".to_string());
+    }
     if q.fract() != Decimal::ZERO {
         return Err(format!(
             "数量 {} 不是 step {} 的倍数",
@@ -743,20 +752,26 @@ impl ArcusAdapter {
     /// returns cached specs immediately with 0 blocking REST even past TTL,
     /// refreshing asynchronously via a per-symbol single-flight task.
     pub(crate) async fn market_row(&self, symbol: &str) -> VenueResult<Arc<MarketRow>> {
-        Ok(self.market_row_with_freshness(symbol).await?.0)
+        Ok(self.market_row_with_freshness_priority(symbol, false).await?.0)
+    }
+
+    pub(crate) async fn market_row_risk_reducing(&self, symbol: &str) -> VenueResult<Arc<MarketRow>> {
+        Ok(self.market_row_with_freshness_priority(symbol, true).await?.0)
     }
 
     async fn fetch_market_row(
         http: &reqwest::Client,
         cool_down: &crate::venues::common::CoolDown,
         sym: &str,
+        risk_reducing: bool,
     ) -> VenueResult<MarketRow> {
-        let v = crate::venues::common::get_json_with_cooldown(
+        let v = crate::venues::common::get_json_with_cooldown_priority(
             http,
             &format!("{ARCUS_REST_URL}/v1/markets?market={sym}"),
             cool_down,
             "Arcus",
             false,
+            risk_reducing,
         )
         .await?;
         parse_market_row(&v, sym).ok_or_else(|| {
@@ -764,20 +779,24 @@ impl ArcusAdapter {
         })
     }
 
-    async fn market_row_with_freshness(&self, symbol: &str) -> VenueResult<(Arc<MarketRow>, bool)> {
+    async fn market_row_with_freshness_priority(
+        &self,
+        symbol: &str,
+        risk_reducing: bool,
+    ) -> VenueResult<(Arc<MarketRow>, bool)> {
         let http = self.http();
         let cool_down = self.cool_down.clone();
         market_row_swr_with_freshness(&self.markets, &self.markets_refreshing, symbol, move |sym| {
             let http = http.clone();
             let cool_down = cool_down.clone();
-            async move { Self::fetch_market_row(&http, &cool_down, &sym).await }
+            async move { Self::fetch_market_row(&http, &cool_down, &sym, risk_reducing).await }
         })
         .await
     }
 
     async fn refresh_market_row_sync(&self, symbol: &str) -> VenueResult<Arc<MarketRow>> {
         let http = self.http();
-        let row = Arc::new(Self::fetch_market_row(&http, &self.cool_down, symbol).await?);
+        let row = Arc::new(Self::fetch_market_row(&http, &self.cool_down, symbol, false).await?);
         self.markets
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -977,7 +996,7 @@ impl ArcusAdapter {
         if sl.symbol != tp.symbol {
             return Err(VenueError::rejected("positionTpsl 配对保护单标的必须一致"));
         }
-        let market = self.market_row(&sl.symbol).await?;
+        let market = self.market_row_risk_reducing(&sl.symbol).await?;
         let sl_p = Self::prepare_tpsl_leg(&market, &sl, "sl")?;
         let tp_p = Self::prepare_tpsl_leg(&market, &tp, "tp")?;
         let (ts, v) = {
@@ -1061,7 +1080,10 @@ impl ArcusAdapter {
             return Err(VenueError::rejected("下单数量必须大于 0".to_string()));
         }
         if req.trigger_px.is_some() {
-            let market = self.market_row(&req.symbol).await?;
+            let market = self
+                .market_row_with_freshness_priority(&req.symbol, req.reduce_only)
+                .await?
+                .0;
             let leg = Self::prepare_tpsl_leg(&market, &req, "sl")?;
             let (ts, v) = {
                 let _write_guard = self.write_lock.lock().await;
@@ -1102,7 +1124,9 @@ impl ArcusAdapter {
             .price
             .filter(|p| p.is_finite() && *p > 0.0)
             .ok_or_else(|| VenueError::rejected("下单必须有大于 0 的价格".to_string()))?;
-        let (mut market, mut mark_fresh) = self.market_row_with_freshness(&req.symbol).await?;
+        let (mut market, mut mark_fresh) = self
+            .market_row_with_freshness_priority(&req.symbol, req.reduce_only)
+            .await?;
         let is_taker = matches!(req.order_type.as_str(), "ioc" | "market");
         let (mut tick, mut rounded_dec, mut rounded) =
             align_order_price_for_market(&market, price, side == 0, is_taker)?;
@@ -1303,7 +1327,7 @@ impl ArcusAdapter {
             f
         });
 
-        let market = self.market_row(symbol).await?;
+        let market = self.market_row_risk_reducing(symbol).await?;
         {
             let _write_guard = self.write_lock.lock().await;
             let ts = sign::now_ns();

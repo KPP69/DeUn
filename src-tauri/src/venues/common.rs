@@ -402,7 +402,22 @@ pub(crate) async fn get_json_with_cooldown(
     venue_name: &str,
     include_5xx: bool,
 ) -> VenueResult<serde_json::Value> {
-    cool_down.check(venue_name)?;
+    get_json_with_cooldown_priority(http, url, cool_down, venue_name, include_5xx, false).await
+}
+
+pub(crate) async fn get_json_with_cooldown_priority(
+    http: &reqwest::Client,
+    url: &str,
+    cool_down: &CoolDown,
+    venue_name: &str,
+    include_5xx: bool,
+    risk_reducing: bool,
+) -> VenueResult<serde_json::Value> {
+    if risk_reducing {
+        cool_down.check_risk_reducing(venue_name)?;
+    } else {
+        cool_down.check(venue_name)?;
+    }
     let (status, text) = crate::net::send_read_text(|| http.get(url))
         .await
         .map_err(|e| VenueError::transport(format!("{venue_name} GET failed: {e}")))?;

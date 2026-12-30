@@ -350,6 +350,56 @@ impl PopdexAdapter {
         Ok(tx_hash.to_string())
     }
 
+    /// Poll a single on-chain receipt. Returns `Ok(Some(true))` on confirmed
+    /// `0x1`, `Err(...)` on on-chain revert `0x0`, and `Ok(None)` while pending
+    /// or when a transient RPC read error occurs so callers keep retrying until
+    /// `RECEIPT_POLL_TIMEOUT`.
+    async fn poll_receipt_once(&self, tx_hash: &str) -> VenueResult<Option<bool>> {
+        match self
+            .send_rpc_single(
+                "eth_getTransactionReceipt",
+                serde_json::json!([tx_hash]),
+                RpcCallKind::PostSendReceipt,
+            )
+            .await
+        {
+            Ok(res) => {
+                if res.is_object() {
+                    let status = res["status"].as_str().unwrap_or("");
+                    if status.eq_ignore_ascii_case("0x1") {
+                        return Ok(Some(true));
+                    }
+                    if status.eq_ignore_ascii_case("0x0") {
+                        if let Some(code) = extract_popdex_revert_code(&res) {
+                            let code_i64 = code as i64;
+                            if matches!(
+                                code_i64,
+                                50009 | 50011 | 10800 | 10801 | 10802 | 13100 | 11305
+                                    | 12300 | 12301 | 13211
+                            ) {
+                                return Err(map_popdex_rpc_error(
+                                    code_i64,
+                                    &format!("链上交易回滚（tx={tx_hash}）"),
+                                ));
+                            }
+                            return Err(VenueError::rejected(format!(
+                                "PopDEX 链上交易回滚（code={code}，tx={tx_hash}）"
+                            )));
+                        }
+                        return Err(VenueError::rejected(format!(
+                            "PopDEX 链上交易回滚（tx={tx_hash}）"
+                        )));
+                    }
+                }
+                Ok(None)
+            }
+            Err(e) => {
+                tracing::debug!("[PopDEX] receipt poll transient error for {tx_hash}: {e}");
+                Ok(None)
+            }
+        }
+    }
+
     /// Wait briefly for on-chain receipt (`status == "0x1"`), waking early when
     /// private WS pushes an authoritative order status for `cloid`.
     async fn wait_receipt_or_ws(&self, tx_hash: &str, cloid: &str) -> VenueResult<bool> {
@@ -361,44 +411,8 @@ impl PopdexAdapter {
                     return Ok(true);
                 }
             }
-            match self
-                .send_rpc_single(
-                    "eth_getTransactionReceipt",
-                    serde_json::json!([tx_hash]),
-                    RpcCallKind::PostSendReceipt,
-                )
-                .await
-            {
-                Ok(res) => {
-                    if res.is_object() {
-                        let status = res["status"].as_str().unwrap_or("");
-                        if status.eq_ignore_ascii_case("0x1") {
-                            return Ok(true);
-                        }
-                        if status.eq_ignore_ascii_case("0x0") {
-                            if let Some(code) = extract_popdex_revert_code(&res) {
-                                let code_i64 = code as i64;
-                                if matches!(
-                                    code_i64,
-                                    50009 | 50011 | 10800 | 10801 | 10802 | 13100 | 11305
-                                        | 12300 | 12301 | 13211
-                                ) {
-                                    return Err(map_popdex_rpc_error(
-                                        code_i64,
-                                        &format!("链上交易回滚（tx={tx_hash}）"),
-                                    ));
-                                }
-                                return Err(VenueError::rejected(format!(
-                                    "PopDEX 链上交易回滚（code={code}，tx={tx_hash}）"
-                                )));
-                            }
-                            return Err(VenueError::rejected(format!(
-                                "PopDEX 链上交易回滚（tx={tx_hash}）"
-                            )));
-                        }
-                    }
-                }
-                Err(_) => return Ok(false),
+            if let Some(confirmed) = self.poll_receipt_once(tx_hash).await? {
+                return Ok(confirmed);
             }
             if let Some(ref notify) = ws_notify {
                 let _ = tokio::time::timeout(RECEIPT_POLL_INTERVAL, notify.notified()).await;
@@ -439,44 +453,8 @@ impl PopdexAdapter {
     async fn wait_receipt(&self, tx_hash: &str) -> VenueResult<bool> {
         let deadline = Instant::now() + RECEIPT_POLL_TIMEOUT;
         while Instant::now() < deadline {
-            match self
-                .send_rpc_single(
-                    "eth_getTransactionReceipt",
-                    serde_json::json!([tx_hash]),
-                    RpcCallKind::PostSendReceipt,
-                )
-                .await
-            {
-                Ok(res) => {
-                    if res.is_object() {
-                        let status = res["status"].as_str().unwrap_or("");
-                        if status.eq_ignore_ascii_case("0x1") {
-                            return Ok(true);
-                        }
-                        if status.eq_ignore_ascii_case("0x0") {
-                            if let Some(code) = extract_popdex_revert_code(&res) {
-                                let code_i64 = code as i64;
-                                if matches!(
-                                    code_i64,
-                                    50009 | 50011 | 10800 | 10801 | 10802 | 13100 | 11305
-                                        | 12300 | 12301 | 13211
-                                ) {
-                                    return Err(map_popdex_rpc_error(
-                                        code_i64,
-                                        &format!("链上交易回滚（tx={tx_hash}）"),
-                                    ));
-                                }
-                                return Err(VenueError::rejected(format!(
-                                    "PopDEX 链上交易回滚（code={code}，tx={tx_hash}）"
-                                )));
-                            }
-                            return Err(VenueError::rejected(format!(
-                                "PopDEX 链上交易回滚（tx={tx_hash}）"
-                            )));
-                        }
-                    }
-                }
-                Err(_) => return Ok(false),
+            if let Some(confirmed) = self.poll_receipt_once(tx_hash).await? {
+                return Ok(confirmed);
             }
             tokio::time::sleep(RECEIPT_POLL_INTERVAL).await;
         }
@@ -592,7 +570,7 @@ impl ExchangeAdapter for PopdexAdapter {
         } else {
             self.check_cool()?;
         }
-        self.ensure_account_settings().await?;
+        self.ensure_account_settings_with_priority(req.reduce_only).await?;
         let spec = self
             .resolve_market(&req.symbol)
             .await

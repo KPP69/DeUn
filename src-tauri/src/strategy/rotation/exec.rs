@@ -2818,7 +2818,13 @@ pub async fn tick_rotation_strategy(
                         let buffer_usd = recheck_notional * (params.tp_buffer_bps / 10_000.0);
                         let preempt_offer_still_valid = if reason == "arbiter_preempt" {
                             let holder_hourly_usd = cur_row
-                                .map(|r| r.gross_apr_pct)
+                                .map(|r| {
+                                    if direction_matches(state.direction, &r.direction) {
+                                        r.gross_apr_pct
+                                    } else {
+                                        -r.gross_apr_pct
+                                    }
+                                })
                                 .filter(|v| v.is_finite())
                                 .map(|g| recheck_notional * (g / 100.0) / 8_760.0)
                                 .unwrap_or(0.0);

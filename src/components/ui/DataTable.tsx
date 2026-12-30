@@ -222,6 +222,14 @@ export default function DataTable({
       setScrollTop(el.scrollTop);
     });
   };
+  useEffect(() => {
+    if (!virtualized) {
+      setScrollTop(0);
+    } else if (scrollRef.current) {
+      setScrollTop(scrollRef.current.scrollTop);
+    }
+  }, [virtualized]);
+
   useEffect(
     () => () => {
       if (scrollRafRef.current) {
@@ -234,7 +242,7 @@ export default function DataTable({
 
   return (
     <div
-      ref={virtualized ? scrollRef : undefined}
+      ref={scrollRef}
       onScroll={virtualized ? onScroll : undefined}
       className={`bg-ds-panel border border-ds-line rounded-ds-md shadow-ds-card overflow-x-auto [overflow-anchor:none] ${
         useScrollContainer ? "max-h-[560px] overflow-y-auto [scrollbar-gutter:stable]" : ""

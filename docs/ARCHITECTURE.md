@@ -11,14 +11,14 @@
 | `src/components/` | 壳层、控制台与业务子组件（`strategy/shared/` 公共壳层 + `strategy/spread/`、`strategy/rotation/` 严格隔离） |
 | `src/hooks/` | `useLiveStream`（5 Hz BBO `market://books`）、`useTradingData`、`useStrategies`、`useKeyedAction`、`useWindowCloseGuard` |
 | `src/store/` | Zustand 全局状态（含 `useStrategyStore`）与切页表单草稿持久化 |
-| `src/lib/` | Tauri IPC（`tauri.ts`）、类型定义（`types.ts` + `generated/` 由 `ts-rs` 导出 39 个 Rust→TS DTO 绑定）、格式化（`format.ts`） |
-| `src/__tests__/` | 全仓前端静态门禁（`gates.test.ts`）与回归测试（`pr4_regressions.test.ts`、`wave78Regression.test.ts` 等 27 个测试文件） |
+| `src/lib/` | Tauri IPC（`tauri.ts`）、类型定义（`types.ts` + `generated/` 由 `ts-rs` 导出 38 个 Rust→TS DTO 绑定）、格式化（`format.ts`） |
+| `src/__tests__/` | 全仓前端静态门禁（`gates.test.ts`）与回归测试（`pr4_regressions.test.ts`、`wave78Regression.test.ts` 等 29 个测试文件） |
 
 ### 后端（`src-tauri/`，Rust + Tauri v2 + SQLite WAL）
 
 | 目录 | 职责 |
 | --- | --- |
-| `src-tauri/src/core/` | 类型（含 `OrderInfo::skeleton_from_req`）、Decimal 精度、盘口状态机、`error.rs` 统一错误分类 |
+| `src-tauri/src/core/` | 核心类型、Decimal 精度、盘口状态机、`error.rs` 统一错误分类 |
 | `src-tauri/src/net/` | HTTP 读写分离（`send_read`/`send_write`）、热代理与 `ws.rs` |
 | `src-tauri/src/bus/` | 内存事件总线（`BookSlot` 每币对独立槽位零全局锁）与 5 Hz BBO `market://books` 节流推送 |
 | `src-tauri/src/vault/` | `./data/vault.key` + `vault.enc`（`ring::aead::AES_256_GCM`，已移除冗余 `aes-gcm` 依赖） |

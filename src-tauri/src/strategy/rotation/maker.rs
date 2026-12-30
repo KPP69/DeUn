@@ -534,6 +534,16 @@ pub async fn execute_two_leg_with_cancel(
         };
     }
     if !leg_a.reduce_only && !leg_b.reduce_only {
+        let live_a = exec.sync.get_live(&leg_a.account_id);
+        let live_b = exec.sync.get_live(&leg_b.account_id);
+        let a_ok = live_a.as_ref().is_some_and(|l| l.status == "connected");
+        let b_ok = live_b.as_ref().is_some_and(|l| l.status == "connected");
+        if !a_ok || !b_ok {
+            return TwoLegOutcome::NoFill {
+                reason: "开仓前检测到账户未处于已连接状态，已中止发单".into(),
+                stop_reason: None,
+            };
+        }
         if let Err(e) = execution::preflight_validate_open_pair(
             exec,
             &execution::OpenLegPreflight {
@@ -1239,19 +1249,28 @@ pub async fn execute_dual_ioc(
     if res_a.as_ref().is_ok_and(is_non_terminal_order)
         || res_b.as_ref().is_ok_and(is_non_terminal_order)
     {
-        if let Ok(ref oa) = res_a {
-            best_effort_cancel_non_terminal(exec, leg_a, oa).await;
-        }
-        if let Ok(ref ob) = res_b {
-            best_effort_cancel_non_terminal(exec, leg_b, ob).await;
-        }
+        let final_a = match res_a {
+            Ok(oa) => Ok(best_effort_cancel_non_terminal(exec, leg_a, &oa).await.unwrap_or(oa)),
+            Err(e) => Err(e),
+        };
+        let final_b = match res_b {
+            Ok(ob) => Ok(best_effort_cancel_non_terminal(exec, leg_b, &ob).await.unwrap_or(ob)),
+            Err(e) => Err(e),
+        };
+        let filled_a = final_a.as_ref().map(|o| o.filled_quantity).unwrap_or(0.0);
+        let avg_a = final_a.as_ref().ok().and_then(|o| o.average_fill_price);
+        let filled_b = final_b.as_ref().map(|o| o.filled_quantity).unwrap_or(0.0);
+        let avg_b = final_b.as_ref().ok().and_then(|o| o.average_fill_price);
         return TwoLegOutcome::Imbalanced {
             reason: format!(
                 "双腿 IOC 存在未达终态订单 (A={:?}, B={:?})，跳过盲目回滚并交由单腿修复核实",
-                res_a.as_ref().map(|o| o.status),
-                res_b.as_ref().map(|o| o.status),
+                final_a.as_ref().map(|o| o.status),
+                final_b.as_ref().map(|o| o.status),
             ),
-            filled_a: 0.0, avg_a: None, filled_b: 0.0, avg_b: None,
+            filled_a,
+            avg_a,
+            filled_b,
+            avg_b,
         };
     }
 

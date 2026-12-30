@@ -62,7 +62,7 @@ enum OrderWriteCmd {
         replace_local: bool,
         fills: Vec<crate::core::types::TradeInfo>,
     },
-    #[allow(dead_code)]
+    #[cfg(test)]
     Batch(Vec<OrderWriteCmd>),
     Flush(std::sync::mpsc::SyncSender<Result<(), String>>),
 }
@@ -71,6 +71,7 @@ impl OrderWriteCmd {
     fn has_writes(&self) -> bool {
         match self {
             Self::Save(_) | Self::SaveFills { .. } => true,
+            #[cfg(test)]
             Self::Batch(cmds) => cmds.iter().any(Self::has_writes),
             Self::Flush(_) => false,
         }
@@ -87,6 +88,7 @@ impl OrderWriteCmd {
                     *delivered = true;
                 }
             }
+            #[cfg(test)]
             Self::Batch(cmds) => {
                 for cmd in cmds {
                     cmd.deliver_flushes(pending_err, delivered);
@@ -130,6 +132,7 @@ fn collect_batch_cloids(batch: &[OrderWriteCmd], out: &mut Vec<String>) {
         match cmd {
             OrderWriteCmd::Save(o) => out.push(o.client_order_id.clone()),
             OrderWriteCmd::SaveFills { cloid, .. } => out.push(cloid.clone()),
+            #[cfg(test)]
             OrderWriteCmd::Batch(cmds) => collect_batch_cloids(cmds, out),
             OrderWriteCmd::Flush(_) => {}
         }
@@ -172,8 +175,14 @@ fn execute_order_write_batch_once(
                          AND COALESCE(excluded.filled_qty, 0.0) >= COALESCE(order_history.filled_qty, 0.0)
                        )
                        OR (
+                         COALESCE(order_history.status, '') NOT IN ('filled', 'canceled', 'rejected', 'failed', 'expired')
+                         AND excluded.status IN ('filled', 'canceled', 'rejected', 'failed', 'expired')
+                         AND COALESCE(excluded.filled_qty, 0.0) >= COALESCE(order_history.filled_qty, 0.0)
+                       )
+                       OR (
                          order_history.avg_fill_px IS NULL
                          AND excluded.avg_fill_px IS NOT NULL
+                         AND excluded.updated_at >= order_history.updated_at
                          AND COALESCE(excluded.filled_qty, 0.0) >= COALESCE(order_history.filled_qty, 0.0)
                        )
                      )
@@ -369,6 +378,7 @@ fn execute_order_write_batch_once(
                         }
                     }
                 }
+                #[cfg(test)]
                 OrderWriteCmd::Batch(cmds) => {
                     for inner in cmds {
                         apply_cmd(inner, save_stmt, del_local, has_real_fill, ins_fill)?;
@@ -476,6 +486,9 @@ fn spawn_order_history_writer(
                     let mut keep = vec![true; batch.len()];
                     for (idx, cmd) in batch.iter().enumerate().rev() {
                         if let OrderWriteCmd::Save(o) = cmd {
+                            if o.client_order_id.is_empty() {
+                                continue;
+                            }
                             if let Some(&(later_ts, later_fq, later_has_px)) =
                                 latest_save.get(&o.client_order_id)
                             {
@@ -670,21 +683,24 @@ fn migrate_order_history_scalar_columns(conn: &mut Connection) -> Result<(), Box
             Err(e) => return Err(Box::new(e)),
         }
     }
-    let needs_backfill = added_any
-        || conn
-            .query_row(
-                "SELECT 1 FROM order_history WHERE status IS NULL LIMIT 1",
-                [],
-                |_| Ok(true),
-            )
-            .unwrap_or(false);
+    let backfilled: bool = conn
+        .query_row(
+            "SELECT value FROM settings WHERE key = 'order_history_scalar_backfill_v1'",
+            [],
+            |r| r.get::<_, String>(0),
+        )
+        .map(|v| v == "1")
+        .unwrap_or(false);
+    let needs_backfill = added_any || !backfilled;
     if needs_backfill {
         conn.execute_batch(
             "UPDATE order_history
              SET status = json_extract(payload_json, '$.status'),
                  filled_qty = json_extract(payload_json, '$.filledQuantity'),
                  avg_fill_px = json_extract(payload_json, '$.averageFillPrice')
-             WHERE status IS NULL;",
+             WHERE status IS NULL;
+             INSERT OR REPLACE INTO settings(key, value)
+             VALUES ('order_history_scalar_backfill_v1', '1');",
         )?;
     }
     Ok(())
@@ -895,6 +911,23 @@ impl DataEngine {
     }
 
     fn enqueue_order_cmd(&self, cmd: OrderWriteCmd, label: &str) {
+        let current_depth = self
+            .order_writer_pending
+            .load(std::sync::atomic::Ordering::Acquire);
+        if current_depth >= ORDER_WRITER_CRITICAL_BACKLOG {
+            if let OrderWriteCmd::Save(ref o) = cmd {
+                if !o.status.is_terminal() && o.average_fill_price.is_none() {
+                    if current_depth == ORDER_WRITER_CRITICAL_BACKLOG
+                        || current_depth.is_multiple_of(1024)
+                    {
+                        tracing::error!(
+                            "[order_history] shedding non-terminal Save for {label} above critical backlog ({current_depth})"
+                        );
+                    }
+                    return;
+                }
+            }
+        }
         let tx = self.order_writer_tx();
         let depth = self
             .order_writer_pending

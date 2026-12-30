@@ -95,13 +95,13 @@ fn w1_1_align_qty_pair_handles_decimal_step_lcm() {
     assert!((aligned - 0.3).abs() < 1e-12, "expected 0.3, got {aligned}");
 }
 
-/// 3. Shared venue oid namespaces group HL+Entropy and Lighter+RH while isolating unrelated venues.
+/// 3. Shared venue oid namespaces group HL+Entropy while keeping separate chains isolated.
 #[test]
 fn w2_1_oid_namespace_shares_families_and_isolates_unrelated_venues() {
     assert_eq!(oid_namespace("hyperliquid"), "hyperliquid");
     assert_eq!(oid_namespace("entropy"), "hyperliquid");
     assert_eq!(oid_namespace("lighter"), "lighter");
-    assert_eq!(oid_namespace("rh_lighter"), "lighter");
+    assert_eq!(oid_namespace("lighter_robinhood"), "lighter_robinhood");
     assert_eq!(oid_namespace("arcus"), "arcus");
     assert_eq!(oid_namespace("arch"), "arch");
     assert_eq!(oid_namespace("popdex"), "popdex");
@@ -472,4 +472,150 @@ fn w2_1_apply_query_rejects_cross_account_mutation() {
     let stored = store.get("cl-shared").expect("order still present");
     assert_eq!(stored.account_id, "acc-owner");
     assert_eq!(stored.status, OrderStatus::Open);
+}
+
+/// Post-audit A4-1: order_history upsert accepts older-ts terminal events over
+/// non-terminal rows and blocks older non-terminal rows from overwriting newer rows.
+#[test]
+fn post_audit_a4_1_order_history_terminal_and_non_terminal_upsert_rules() {
+    let (db, dir) = temp_db("a4_1_upsert");
+    let mut open = mk_order(
+        "cl-a4-1",
+        "oid-a4-1",
+        "acc-a",
+        "hyperliquid",
+        OrderStatus::Open,
+        1.0,
+        0.0,
+        None,
+    );
+    open.updated_at = 2_000;
+    db.save_order_history(&open);
+    db.flush_order_history().expect("flush open");
+
+    // Older-ts terminal event (clock skew) must still overwrite non-terminal row.
+    let mut filled_older_ts = mk_order(
+        "cl-a4-1",
+        "oid-a4-1",
+        "acc-a",
+        "hyperliquid",
+        OrderStatus::Filled,
+        1.0,
+        1.0,
+        None,
+    );
+    filled_older_ts.updated_at = 1_500;
+    db.save_order_history(&filled_older_ts);
+    db.flush_order_history().expect("flush terminal");
+
+    let rows = db.load_order_history_no_flush(20);
+    let saved = rows
+        .iter()
+        .find(|o| o.client_order_id == "cl-a4-1")
+        .expect("saved order");
+    assert_eq!(saved.status, OrderStatus::Filled);
+    assert!((saved.filled_quantity - 1.0).abs() < 1e-12);
+
+    // Older non-terminal row with avg_fill_px must NOT overwrite newer non-terminal row.
+    let mut newer_open = mk_order(
+        "cl-a4-1b",
+        "oid-a4-1b",
+        "acc-a",
+        "hyperliquid",
+        OrderStatus::Open,
+        1.0,
+        0.2,
+        None,
+    );
+    newer_open.updated_at = 3_000;
+    db.save_order_history(&newer_open);
+    db.flush_order_history().expect("flush newer_open");
+
+    let mut older_partial = mk_order(
+        "cl-a4-1b",
+        "oid-a4-1b",
+        "acc-a",
+        "hyperliquid",
+        OrderStatus::PartiallyFilled,
+        1.0,
+        0.2,
+        Some(100.0),
+    );
+    older_partial.updated_at = 2_500;
+    db.save_order_history(&older_partial);
+    db.flush_order_history().expect("flush older_partial");
+
+    let rows2 = db.load_order_history_no_flush(20);
+    let saved2 = rows2
+        .iter()
+        .find(|o| o.client_order_id == "cl-a4-1b")
+        .expect("saved2 order");
+    assert_eq!(saved2.status, OrderStatus::Open);
+    assert_eq!(saved2.average_fill_price, None);
+
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Post-audit A1-6: terminal backfill in `apply_query_with_prev` bumps `updated_at`.
+#[test]
+fn post_audit_a1_6_terminal_backfill_bumps_updated_at() {
+    let store = OrderStore::new();
+    let mut initial = mk_order(
+        "cl-a1-6",
+        "",
+        "acc-a",
+        "hyperliquid",
+        OrderStatus::Filled,
+        1.0,
+        1.0,
+        None,
+    );
+    initial.updated_at = 1_000;
+    store.insert(initial);
+
+    let mut backfill = mk_order(
+        "cl-a1-6",
+        "oid-a1-6",
+        "acc-a",
+        "hyperliquid",
+        OrderStatus::Filled,
+        1.0,
+        1.0,
+        Some(99.5),
+    );
+    backfill.updated_at = 1_000;
+    let (updated, _) = store.apply_query_with_prev(&backfill);
+    assert_eq!(updated.order_id, "oid-a1-6");
+    assert_eq!(updated.average_fill_price, Some(99.5));
+    assert!(updated.updated_at > 1_000);
+}
+
+/// Post-audit A4-8: `classify_order_error` requires token boundary for `alo`.
+#[test]
+fn post_audit_a4_8_alo_word_boundary() {
+    assert_ne!(
+        classify_order_error("catalog rejected due to schema mismatch"),
+        OrderErrorKind::PostOnlyCrossed
+    );
+    assert_eq!(
+        classify_order_error("ALO order rejected: would cross book"),
+        OrderErrorKind::PostOnlyCrossed
+    );
+}
+
+/// Post-audit A4-9: `align_trigger_price` is case-insensitive and `fok` aligns as taker.
+#[test]
+fn post_audit_a4_9_precision_case_insensitive_trigger_and_fok() {
+    use deun_lib::core::precision::{align_price_for_order_type, align_trigger_price};
+    use rust_decimal::Decimal;
+
+    let px = Decimal::new(1003, 1);
+    let tick = Decimal::new(5, 1);
+    let up = Decimal::new(1005, 1);
+    let dn = Decimal::new(1000, 1);
+
+    assert_eq!(align_trigger_price(px, tick, true, "TP"), up);
+    assert_eq!(align_trigger_price(px, tick, false, "SL"), up);
+    assert_eq!(align_price_for_order_type(px, tick, true, "fok"), up);
+    assert_eq!(align_price_for_order_type(px, tick, false, "FOK"), dn);
 }

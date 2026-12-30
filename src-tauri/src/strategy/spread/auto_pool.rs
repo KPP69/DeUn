@@ -311,21 +311,29 @@ fn strategy_owns_leg_order(
             return owned;
         }
     }
-    let db_owned = deps.db.load_order_history_no_flush(200).iter().any(|o| {
-        o.account_id == account_id
-            && o.symbol.eq_ignore_ascii_case(symbol)
-            && origin_matches_strategy(&o.origin, inst_id)
-    }) || deps
-        .db
-        .list_strategy_records(50)
-        .map(|recs| {
-            recs.iter().any(|r| {
-                r.strategy_id == inst_id
-                    && (r.symbol.eq_ignore_ascii_case(symbol)
-                        || r.symbol.eq_ignore_ascii_case(base_symbol))
+    let query_db = || {
+        deps.db.load_order_history_no_flush(200).iter().any(|o| {
+            o.account_id == account_id
+                && o.symbol.eq_ignore_ascii_case(symbol)
+                && origin_matches_strategy(&o.origin, inst_id)
+        }) || deps
+            .db
+            .list_strategy_records(50)
+            .map(|recs| {
+                recs.iter().any(|r| {
+                    r.strategy_id == inst_id
+                        && (r.symbol.eq_ignore_ascii_case(symbol)
+                            || r.symbol.eq_ignore_ascii_case(base_symbol))
+                })
             })
-        })
-        .unwrap_or(false);
+            .unwrap_or(false)
+    };
+    let db_owned = match tokio::runtime::Handle::try_current() {
+        Ok(h) if h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+            tokio::task::block_in_place(query_db)
+        }
+        _ => query_db(),
+    };
     let mut map = crate::core::util::lock_recover(cache);
     if map.len() > 256 {
         map.retain(|_, (_, at)| at.elapsed() < CACHE_TTL);

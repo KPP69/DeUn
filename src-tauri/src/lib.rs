@@ -223,12 +223,16 @@ pub fn run() {
             // multiplexed public WS (`RealtimeEngine`), never 10s REST polling.
             {
                 let state = catalog_state.clone();
+                let catalog_shutdown = state.runner_shutdown.clone();
                 let catalog_handle = tauri::async_runtime::spawn(async move {
                     let ids: Vec<String> = crate::venues::all()
                         .iter()
                         .map(|v| v.id().to_string())
                         .collect();
                     state.catalog.refresh_exchanges(&ids, false).await;
+                    if catalog_shutdown.is_stopping() {
+                        return;
+                    }
                     let failed: Vec<String> = ids
                         .iter()
                         .filter(|id| state.catalog.last_refresh_error(id).is_some())
@@ -245,6 +249,8 @@ pub fn run() {
                     quote_tick.tick().await;
                     loop {
                         tokio::select! {
+                            biased;
+                            _ = catalog_shutdown.wait_stopping() => break,
                             _ = full_tick.tick() => {
                                 state.catalog.refresh_exchanges(&ids, false).await;
                             }
@@ -412,13 +418,16 @@ pub fn run() {
                         ));
                     }
                     // H3: flush queued terminal orders & trade fills to SQLite
-                    // and checkpoint WAL before process exit.
-                    if let Err(e) = tauri::async_runtime::block_on(
+                    // and checkpoint WAL before process exit (skip WAL checkpoint
+                    // if flush timed out/failed to avoid blocking on active writer).
+                    match tauri::async_runtime::block_on(
                         state.db.flush_order_history_async(),
                     ) {
-                        tracing::error!("[shutdown] flush_order_history failed: {e}");
+                        Ok(()) => state.db.checkpoint_wal(),
+                        Err(e) => {
+                            tracing::error!("[shutdown] flush_order_history failed, skipping checkpoint_wal: {e}");
+                        }
                     }
-                    state.db.checkpoint_wal();
                 }
             }
         });

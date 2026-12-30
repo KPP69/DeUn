@@ -576,15 +576,28 @@ pub async fn delete_strategy(
 ) -> Result<StrategyInstance, String> {
     let (mut guards, mut rollbacks) =
         lock_children_armed(state.inner(), std::slice::from_ref(&id)).await?;
-    let res = crate::strategy::delete_strategy_with_canceled(&state.db, &state.streams, &id, 0)?;
+    let guard = guards.pop().and_then(|(_, g)| g);
+    let canceled = if guard.is_some() {
+        cancel_strategy_open_orders(state.inner(), Some(&format!("strategy:{id}"))).await
+    } else {
+        0
+    };
+    let st_del = Arc::clone(state.inner());
+    let id_del = id.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        crate::strategy::delete_strategy_with_canceled(
+            &st_del.db,
+            &st_del.streams,
+            &id_del,
+            canceled,
+        )
+    })
+    .await
+    .map_err(|e| format!("后台任务执行失败：{e}"))??;
     for rb in &mut rollbacks {
         rb.armed = false;
     }
     drop(rollbacks);
-    let guard = guards.pop().and_then(|(_, g)| g);
-    if guard.is_some() {
-        let _ = cancel_strategy_open_orders(state.inner(), Some(&format!("strategy:{id}"))).await;
-    }
     cleanup_deleted_strategy_state(state.inner(), &id, guard);
     Ok(res)
 }
@@ -1395,53 +1408,8 @@ pub async fn delete_strategy_pair(
 
     let (guards, mut rollbacks) = lock_children_armed(state.inner(), &child_ids).await?;
 
-    // Atomically re-verify under STRATEGY_CFG_LOCK -> PAIRS_CFG_LOCK (zero `.await`)
-    // that no concurrent `save_strategy` added a new child to this pair while we were
-    // acquiring round locks, BEFORE disarming rollbacks or canceling open orders.
-    // If a concurrent child appeared (or DB deletion fails), `rollbacks` stay armed
-    // and automatically restore `enabled = true` on drop with zero orders canceled.
-    let removed = {
-        let _cfg_guard = crate::strategy::strategy_cfg_lock();
-        let _pairs_guard = crate::strategy::pairs::pairs_cfg_lock();
-        let mut current_strategies = crate::strategy::load_strategies_unlocked(&state.db)?;
-        let current_pairs = crate::strategy::pairs::load_pairs_unlocked(&state.db)?;
-        let current_pair_key = current_pairs
-            .iter()
-            .find(|p| p.id == pair_id)
-            .map(|p| p.pair_key());
-        let locked_set: std::collections::HashSet<&str> =
-            child_ids.iter().map(String::as_str).collect();
-        let has_concurrent_new_child = current_strategies.iter().any(|s| {
-            strategy_belongs_to_pair(s, &pair_id, current_pair_key.as_deref())
-                && !locked_set.contains(s.id.as_str())
-        });
-        if has_concurrent_new_child {
-            return Err("删除期间策略组内有新策略加入，请重试删除".to_string());
-        }
-        let prev_strategies = current_strategies.clone();
-        current_strategies.retain(|s| !locked_set.contains(s.id.as_str()));
-        crate::strategy::store_strategies(&state.db, &current_strategies)?;
-        let removed = match crate::strategy::pairs::delete_pair_record_unlocked(&state.db, &pair_id)
-        {
-            Ok(removed) => removed,
-            Err(e) => {
-                if let Err(restore_err) =
-                    crate::strategy::store_strategies(&state.db, &prev_strategies)
-                {
-                    tracing::error!(
-                        "[delete_strategy_pair] rollback restore_strategies failed for {pair_id}: {restore_err}"
-                    );
-                }
-                return Err(e);
-            }
-        };
-        for rb in &mut rollbacks {
-            rb.armed = false;
-        }
-        removed
-    };
-    drop(rollbacks);
-
+    // Cancel non-TPSL open orders BEFORE removing DB rows so a failed DB write
+    // never leaves orphaned resting orders while rollbacks remain armed.
     let mut canceled_counts: Vec<(String, usize)> = Vec::with_capacity(guards.len());
     for (cid, g) in &guards {
         let canceled = if g.is_some() {
@@ -1451,6 +1419,53 @@ pub async fn delete_strategy_pair(
         };
         canceled_counts.push((cid.clone(), canceled));
     }
+
+    // Atomically re-verify under STRATEGY_CFG_LOCK -> PAIRS_CFG_LOCK inside
+    // `spawn_blocking` so SQLite writes never block async Tokio workers.
+    let st_del = Arc::clone(state.inner());
+    let pair_id_del = pair_id.clone();
+    let child_ids_del = child_ids.clone();
+    let removed = tokio::task::spawn_blocking(move || -> Result<_, String> {
+        let _cfg_guard = crate::strategy::strategy_cfg_lock();
+        let _pairs_guard = crate::strategy::pairs::pairs_cfg_lock();
+        let mut current_strategies = crate::strategy::load_strategies_unlocked(&st_del.db)?;
+        let current_pairs = crate::strategy::pairs::load_pairs_unlocked(&st_del.db)?;
+        let current_pair_key = current_pairs
+            .iter()
+            .find(|p| p.id == pair_id_del)
+            .map(|p| p.pair_key());
+        let locked_set: std::collections::HashSet<&str> =
+            child_ids_del.iter().map(String::as_str).collect();
+        let has_concurrent_new_child = current_strategies.iter().any(|s| {
+            strategy_belongs_to_pair(s, &pair_id_del, current_pair_key.as_deref())
+                && !locked_set.contains(s.id.as_str())
+        });
+        if has_concurrent_new_child {
+            return Err("删除期间策略组内有新策略加入，请重试删除".to_string());
+        }
+        let prev_strategies = current_strategies.clone();
+        current_strategies.retain(|s| !locked_set.contains(s.id.as_str()));
+        crate::strategy::store_strategies(&st_del.db, &current_strategies)?;
+        match crate::strategy::pairs::delete_pair_record_unlocked(&st_del.db, &pair_id_del) {
+            Ok(removed) => Ok(removed),
+            Err(e) => {
+                if let Err(restore_err) =
+                    crate::strategy::store_strategies(&st_del.db, &prev_strategies)
+                {
+                    tracing::error!(
+                        "[delete_strategy_pair] rollback restore_strategies failed for {pair_id_del}: {restore_err}"
+                    );
+                }
+                Err(e)
+            }
+        }
+    })
+    .await
+    .map_err(|e| format!("后台任务执行失败：{e}"))??;
+    for rb in &mut rollbacks {
+        rb.armed = false;
+    }
+    drop(rollbacks);
     for (cid, _canceled) in &canceled_counts {
         state
             .streams

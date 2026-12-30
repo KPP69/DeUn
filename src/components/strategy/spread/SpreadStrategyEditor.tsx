@@ -280,7 +280,16 @@ export default function SpreadStrategyEditor({
       <div className={`${SECTION_CARD_CLS} space-y-3`}>
         <div className="text-[13px] font-semibold text-ds-text-1">策略参数</div>
         {paramRows.map((row, idx) => (
-          <ParamFieldGrid key={idx} fields={row} values={draft.params} errors={fieldErrors} onChange={setParam} />
+          <ParamFieldGrid
+            key={idx}
+            fields={row}
+            values={draft.params}
+            errors={fieldErrors}
+            onChange={(key, value) => {
+              clearFieldError(key);
+              setParam(key, value);
+            }}
+          />
         ))}
         {formWarning && (
           <div className="rounded-ds-sm border border-ds-warn/50 bg-ds-panel-2 px-3 py-2 text-xs text-ds-warn">

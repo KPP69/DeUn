@@ -185,7 +185,11 @@ export function NewPairModal({
       widthClass="w-[640px]"
       footer={
         <div className="w-full flex items-center justify-between gap-3">
-          <div className="min-w-0 truncate text-xs text-ds-down" role={error ? "alert" : undefined}>
+          <div
+            className="min-w-0 truncate text-xs text-ds-down"
+            role={error ? "alert" : undefined}
+            title={error ?? undefined}
+          >
             {error ?? ""}
           </div>
           <div className="flex items-center gap-2 shrink-0">

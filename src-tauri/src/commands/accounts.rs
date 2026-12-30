@@ -277,19 +277,31 @@ async fn stop_account_sync_parts_locked(
 #[tauri::command]
 pub async fn disconnect_account(state: State<'_, Arc<AppState>>, id: String) -> Result<(), String> {
     let _lc_guard = LifecycleGuard::acquire(&id).await;
-    let strategies = crate::strategy::load_strategies(&state.db)?;
-    if let Some(active) = strategies
-        .iter()
-        .find(|s| s.enabled && (s.leg_a.account_id == id || s.leg_b.account_id == id))
-    {
-        return Err(format!(
-            "账户正被运行中的策略「{}」引用，请先暂停策略后再断开连接",
-            active.display_tag()
-        ));
-    }
-    if state.orders.has_active_for_account(&id) {
-        return Err("账户仍有未结案/在途委托，请先撤单或等待结案后再断开连接".to_string());
-    }
+    let st_chk = Arc::clone(state.inner());
+    let id_chk = id.clone();
+    tokio::task::spawn_blocking(move || -> Result<(), String> {
+        let _strat_guard = crate::strategy::strategy_cfg_lock();
+        let _pairs_guard = crate::strategy::pairs::pairs_cfg_lock();
+        let strategies = crate::strategy::load_strategies_unlocked(&st_chk.db)?;
+        if let Some(active) = strategies
+            .iter()
+            .find(|s| s.enabled && (s.leg_a.account_id == id_chk || s.leg_b.account_id == id_chk))
+        {
+            return Err(format!(
+                "账户正被运行中的策略「{}」引用，请先暂停策略后再断开连接",
+                active.display_tag()
+            ));
+        }
+        if st_chk.pair_leases.has_lease_for_account(&id_chk) {
+            return Err("该账户所在策略组仍持有未核销仓位租约，请先确认平仓后再断开连接".to_string());
+        }
+        if st_chk.orders.has_active_for_account(&id_chk) {
+            return Err("账户仍有未结案/在途委托，请先撤单或等待结案后再断开连接".to_string());
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|e| format!("后台任务执行失败：{e}"))??;
     stop_account_sync_parts_locked(&state.sync, &state.bus, &id).await;
     let tag = state.bus.account_tag(&id);
     state.bus.log("info", "账户", format!("[账户已断开] {tag}"));
@@ -345,6 +357,43 @@ pub async fn create_account(
     .map_err(|e| format!("后台任务执行失败：{e}"))?
 }
 
+fn update_account_checked_sync(
+    db: &crate::data_engine::DataEngine,
+    vault: &crate::vault::VaultStore,
+    orders: Option<&crate::store::orders::OrderStore>,
+    pair_leases: Option<&crate::strategy::arbiter::PairLeaseManager>,
+    input: crate::accounts::AccountUpdateInput<'_>,
+) -> Result<crate::accounts::AccountView, String> {
+    let rotating_creds = input
+        .credentials
+        .as_ref()
+        .is_some_and(crate::accounts::has_new_credentials);
+    let _strat_guard = rotating_creds.then(crate::strategy::strategy_cfg_lock);
+    let _pairs_guard = rotating_creds.then(crate::strategy::pairs::pairs_cfg_lock);
+    if rotating_creds {
+        let active_strats = crate::strategy::load_strategies_unlocked(db)?
+            .into_iter()
+            .filter(|s| {
+                s.enabled && (s.leg_a.account_id == input.id || s.leg_b.account_id == input.id)
+            })
+            .count();
+        if active_strats > 0 {
+            return Err(format!(
+                "该账户仍有 {active_strats} 个运行中策略，请先停用相关策略后再更换 API 凭据"
+            ));
+        }
+        if pair_leases.is_some_and(|pl| pl.has_lease_for_account(input.id)) {
+            return Err("该账户所在策略组仍持有未核销仓位租约，请先确认平仓后再更换 API 凭据".to_string());
+        }
+        if orders.is_some_and(|os| os.has_active_for_account(input.id)) {
+            return Err("该账户仍有未结在途委托，请先撤单或等待成交后再更换 API 凭据".to_string());
+        }
+    }
+    // Validate and persist FIRST so validation errors never disconnect a healthy live account.
+    crate::accounts::update_account(db, vault, input)
+}
+
+#[cfg(test)]
 pub(crate) async fn update_account_inner(
     db: &crate::data_engine::DataEngine,
     vault: &crate::vault::VaultStore,
@@ -359,38 +408,17 @@ pub(crate) async fn update_account_inner(
         .as_ref()
         .is_some_and(crate::accounts::has_new_credentials);
     let _lc_guard = LifecycleGuard::acquire(&id).await;
-    let res = async {
-        if rotating_creds {
-            let active_strats = crate::strategy::load_strategies(db)
-                .unwrap_or_default()
-                .into_iter()
-                .filter(|s| s.enabled && (s.leg_a.account_id == id || s.leg_b.account_id == id))
-                .count();
-            if active_strats > 0 {
-                return Err(format!(
-                    "该账户仍有 {active_strats} 个运行中策略，请先停用相关策略后再更换 API 凭据"
-                ));
-            }
-            if orders.is_some_and(|os| os.has_active_for_account(&id)) {
-                return Err("该账户仍有未结在途委托，请先撤单或等待成交后再更换 API 凭据".to_string());
-            }
-        }
-        // Validate and persist FIRST so validation errors never disconnect a healthy live account.
-        let view = crate::accounts::update_account(db, vault, input)?;
-        // Stop active adapter AFTER persistence succeeds so its signer drops and zeroizes keys.
-        if rotating_creds {
-            stop_account_sync_parts_locked(sync, bus, &id).await;
-        }
-        let acct_tag = format!(
-            "{} · {}",
-            view.label,
-            crate::core::util::exchange_label(&view.exchange_id)
-        );
-        bus.register_account_label(&view.id, acct_tag);
-        Ok(view)
+    let view = update_account_checked_sync(db, vault, orders, None, input)?;
+    if rotating_creds {
+        stop_account_sync_parts_locked(sync, bus, &id).await;
     }
-    .await;
-    res
+    let acct_tag = format!(
+        "{} · {}",
+        view.label,
+        crate::core::util::exchange_label(&view.exchange_id)
+    );
+    bus.register_account_label(&view.id, acct_tag);
+    Ok(view)
 }
 
 #[tauri::command]
@@ -403,32 +431,50 @@ pub async fn update_account(
     maker_fee_pct: Option<f64>,
     taker_fee_pct: Option<f64>,
 ) -> Result<crate::accounts::AccountView, String> {
-    let vault = match state.vault.store() {
-        Ok(v) => v,
-        Err(e) => {
-            if let Some(creds) = credentials {
-                let mut val = serde_json::Value::Object(creds);
-                crate::vault::zeroize_json_value(&mut val);
+    let rotating_creds = credentials
+        .as_ref()
+        .is_some_and(crate::accounts::has_new_credentials);
+    let _lc_guard = LifecycleGuard::acquire(&id).await;
+    let st = Arc::clone(state.inner());
+    let id_upd = id.clone();
+    let view = tokio::task::spawn_blocking(move || {
+        let vault = match st.vault.store() {
+            Ok(v) => v,
+            Err(e) => {
+                if let Some(creds) = credentials {
+                    let mut val = serde_json::Value::Object(creds);
+                    crate::vault::zeroize_json_value(&mut val);
+                }
+                return Err(e);
             }
-            return Err(e);
-        }
-    };
-    update_account_inner(
-        &state.db,
-        vault,
-        &state.sync,
-        Some(&state.orders),
-        &state.bus,
-        crate::accounts::AccountUpdateInput {
-            id: &id,
-            label: &label,
-            exchange_id: &exchange_id,
-            credentials,
-            maker_fee_pct,
-            taker_fee_pct,
-        },
-    )
+        };
+        update_account_checked_sync(
+            &st.db,
+            vault,
+            Some(&st.orders),
+            Some(&st.pair_leases),
+            crate::accounts::AccountUpdateInput {
+                id: &id_upd,
+                label: &label,
+                exchange_id: &exchange_id,
+                credentials,
+                maker_fee_pct,
+                taker_fee_pct,
+            },
+        )
+    })
     .await
+    .map_err(|e| format!("后台任务执行失败：{e}"))??;
+    if rotating_creds {
+        stop_account_sync_parts_locked(&state.sync, &state.bus, &id).await;
+    }
+    let acct_tag = format!(
+        "{} · {}",
+        view.label,
+        crate::core::util::exchange_label(&view.exchange_id)
+    );
+    state.bus.register_account_label(&view.id, acct_tag);
+    Ok(view)
 }
 
 #[tauri::command]
@@ -513,6 +559,9 @@ pub async fn delete_account(state: State<'_, Arc<AppState>>, id: String) -> Resu
         }
         if st_del.orders.has_active_for_account(&id_del) {
             return Err("该账户仍有在途/未平挂单，请先撤单后再删除".to_string());
+        }
+        if st_del.pair_leases.has_lease_for_account(&id_del) {
+            return Err("该账户所在策略组仍持有未核销仓位租约，请先确认平仓后再删除".to_string());
         }
         let vault = st_del.vault.store()?;
         crate::accounts::delete_account(&st_del.db, vault, &id_del)

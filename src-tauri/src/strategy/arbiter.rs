@@ -1070,6 +1070,7 @@ impl PairLeaseManager {
     }
 
     /// Release any lease held by `strategy_id` across all pairs (used on delete / leg-change / confirmed manual close).
+    #[doc(hidden)]
     pub fn release_by_strategy(&self, strategy_id: &str) -> bool {
         let mut map = lock_recover(&self.leases);
         let before = map.len();

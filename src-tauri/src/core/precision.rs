@@ -101,7 +101,7 @@ pub fn align_price_for_order_type(
     order_type: &str,
 ) -> Decimal {
     match order_type.to_ascii_lowercase().as_str() {
-        "ioc" | "market" => align_price_for_taker(price, tick, is_buy),
+        "ioc" | "fok" | "market" => align_price_for_taker(price, tick, is_buy),
         _ => align_price_for_side(price, tick, is_buy),
     }
 }
@@ -110,7 +110,8 @@ pub fn align_price_for_order_type(
 /// - Buy TP (short TP, fires on drop) or Sell SL (long SL, fires on drop): round UP.
 /// - Buy SL (short SL, fires on rise) or Sell TP (long TP, fires on rise): round DOWN.
 pub fn align_trigger_price(price: Decimal, tick: Decimal, is_buy: bool, tpsl: &str) -> Decimal {
-    let earlier_up = (is_buy && tpsl == "tp") || (!is_buy && tpsl == "sl");
+    let earlier_up = (is_buy && tpsl.eq_ignore_ascii_case("tp"))
+        || (!is_buy && tpsl.eq_ignore_ascii_case("sl"));
     if earlier_up {
         align_up(price, tick)
     } else {

@@ -936,9 +936,9 @@ impl ExchangeAdapter for HyperliquidAdapter {
         let (asset, sz_decimals) = self.resolve_asset_with_decimals(&req.symbol).await?;
         let price = req
             .price
-            .filter(|p| *p > 0.0)
+            .filter(|p| p.is_finite() && *p > 0.0)
             .ok_or_else(|| VenueError::rejected("限价单必须有大于 0 的价格".to_string()))?;
-        if req.quantity <= 0.0 {
+        if !req.quantity.is_finite() || req.quantity <= 0.0 {
             return Err(VenueError::rejected("下单数量必须大于 0".to_string()));
         }
         let trigger_is_market = req.trigger_is_market.or(req.is_market).unwrap_or(true);

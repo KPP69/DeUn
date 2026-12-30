@@ -625,12 +625,31 @@ impl HyperliquidAdapter {
         if fills.is_empty() {
             return;
         }
+        self.note_ws_heartbeat();
+        // P1 #10 / A2-3: Filter out fills belonging to another account or a sibling
+        // Hyperliquid main-dex account BEFORE triggering `apply_ws_trade_fills`
+        // / `note_fill_at` / `wake_sync` or persisting to `OrderStore`.
+        let owned_fills: Vec<TradeInfo> = fills
+            .into_iter()
+            .filter(|f| {
+                !is_owned_by_other_account(
+                    &self.orders,
+                    &self.id,
+                    &self.account_id,
+                    &f.client_order_id,
+                    &f.order_id,
+                ) && !(!dex.is_empty() && !coin_matches_dex(&f.symbol, dex) && has_sibling_hl)
+            })
+            .collect();
+        if owned_fills.is_empty() {
+            return;
+        }
         let replay = data["isSnapshot"].as_bool().unwrap_or(false);
         let (main_wm_ms, io_wm_ms) = {
             let legs = self.ws_legs.lock().unwrap_or_else(|e| e.into_inner());
             (legs.main_exchange_snapshot_ms, legs.io_exchange_snapshot_ms)
         };
-        let delta_fills: Vec<TradeInfo> = fills
+        let delta_fills: Vec<TradeInfo> = owned_fills
             .iter()
             .filter(|f| {
                 let wm = if coin_matches_dex(&f.symbol, "io") {
@@ -659,25 +678,8 @@ impl HyperliquidAdapter {
                 crate::venues::ExchangeAdapter::wake_sync(self);
             }
         }
-        self.note_ws_heartbeat();
         // Group by cloid: one append per order keeps the store write
         // to one lock per order, not one per fill.
-        // P1 #10: authoritative `clearinghouseState` owns live positions; skip
-        // persisting fills to `OrderStore` when a sibling Hyperliquid account
-        // shares the wallet OR when the order is owned by another account
-        // (symmetrically enforced even when `dex.is_empty()`).
-        let owned_fills: Vec<TradeInfo> = fills
-            .into_iter()
-            .filter(|f| {
-                !is_owned_by_other_account(
-                    &self.orders,
-                    &self.id,
-                    &self.account_id,
-                    &f.client_order_id,
-                    &f.order_id,
-                ) && !(!dex.is_empty() && !coin_matches_dex(&f.symbol, dex) && has_sibling_hl)
-            })
-            .collect();
         self.base.group_and_append_fills(owned_fills);
     }
 

@@ -100,21 +100,20 @@ pub enum NumberViolation {
     Forbidden,
 }
 
-/// Check one numeric field value against its declared bounds.
-/// Returns the first violation, or `None` when the value is valid.
-/// Venues that share an underlying order-id space (e.g. Hyperliquid + Entropy HIP-3,
-/// Lighter + RH Lighter) map to the same namespace; unrelated venues stay isolated.
+/// Venues that share an underlying order-id space (Hyperliquid + Entropy HIP-3)
+/// map to the same namespace; unrelated venues (including Lighter chain 304 vs
+/// Lighter Robinhood chain 466324) stay isolated.
 #[inline]
 pub fn oid_namespace(exchange_id: &str) -> &str {
     if exchange_id.eq_ignore_ascii_case("entropy") {
         "hyperliquid"
-    } else if exchange_id.eq_ignore_ascii_case("rh_lighter") {
-        "lighter"
     } else {
         exchange_id
     }
 }
 
+/// Check one numeric field value against its declared bounds.
+/// Returns the first violation, or `None` when the value is valid.
 pub fn check_number_bounds(value: i64, field: &CredentialField) -> Option<NumberViolation> {
     if field.kind != CredentialKind::Number {
         return None;

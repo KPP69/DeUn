@@ -233,7 +233,7 @@ pub fn classify_order_error(err: &str) -> OrderErrorKind {
                 || lower.contains("reject")
                 || lower.contains("book")
                 || lower.contains("immediately")))
-        || (lower.contains("alo")
+        || (contains_code_token(&lower, "alo")
             && (lower.contains("reject") || lower.contains("cross") || lower.contains("match")))
     {
         return OrderErrorKind::PostOnlyCrossed;

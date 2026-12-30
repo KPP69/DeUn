@@ -808,8 +808,8 @@ pub async fn place_order(deps: &ExecDeps, mut intent: PlaceIntent) -> Result<Ord
     let aligned_price_f64 = aligned_price.to_f64().unwrap_or(0.0);
     let aligned_qty_f64 = aligned_qty.to_f64().unwrap_or(0.0);
     validate_pre_trade_notional(
-        aligned_qty.to_f64().unwrap_or(intent.quantity),
-        Some(aligned_price.to_f64().unwrap_or(intent.price)),
+        aligned_qty_f64,
+        Some(aligned_price_f64),
         intent.reduce_only,
     )?;
     if !intent.reduce_only {
@@ -1859,15 +1859,9 @@ pub async fn place_position_tpsl_pair(
             hedge::validate_tpsl_pair_guardrails(&sl_check, &tp_check, reference_px)?;
         }
 
-        let leg_ok = |st: OrderStatus| {
-            matches!(
-                st,
-                OrderStatus::Open | OrderStatus::PartiallyFilled | OrderStatus::Filled
-            )
-        };
         let sl = place_order(deps, sl_intent).await?;
         let sl_cur = deps.orders.get(&sl.client_order_id).unwrap_or(sl);
-        if !leg_ok(sl_cur.status) {
+        if !tpsl_leg_active(sl_cur.status) {
             let sl_ctx = format!("止损腿未确认生效({:?})后补偿撤单", sl_cur.status);
             compensate_cancel_leg(deps, &exchange_id, &sl_cur, Some(&sl_ctx)).await;
             return Err(format!("止损腿未确认生效（状态：{:?}）", sl_cur.status));
@@ -1879,14 +1873,14 @@ pub async fn place_position_tpsl_pair(
                     .orders
                     .get(&sl_cur.client_order_id)
                     .unwrap_or(sl_cur);
-                if leg_ok(tp_cur.status) && leg_ok(sl_latest.status) {
+                if tpsl_leg_active(tp_cur.status) && tpsl_leg_active(sl_latest.status) {
                     return Ok((sl_latest, tp_cur));
                 }
                 let sl_ctx = format!("止盈腿状态异常({:?})后补偿撤单止损腿", tp_cur.status);
                 let tp_ctx = format!("双腿保护校验失败(SL:{:?}/TP:{:?})后补偿撤单止盈腿", sl_latest.status, tp_cur.status);
                 compensate_cancel_leg(deps, &exchange_id, &sl_latest, Some(&sl_ctx)).await;
                 compensate_cancel_leg(deps, &exchange_id, &tp_cur, Some(&tp_ctx)).await;
-                return Err(if !leg_ok(sl_latest.status) && leg_ok(tp_cur.status) {
+                return Err(if !tpsl_leg_active(sl_latest.status) && tpsl_leg_active(tp_cur.status) {
                     format!("止损腿在止盈下单期间失效（状态：{:?}）", sl_latest.status)
                 } else {
                     format!("止盈腿未确认生效（状态：{:?}，止损腿状态：{:?}）", tp_cur.status, sl_latest.status)
@@ -2416,6 +2410,7 @@ pub async fn cancel_order(
         w.as_mut().enable();
     }
 
+    let cancel_started_at = std::time::Instant::now();
     let transport = write_transport_tag(&adapter);
     let acct_tag = deps.bus.account_tag_with_exchange(account_id, adapter.id());
     match adapter.cancel_order(account_id, &cancel_id, symbol).await {
@@ -2475,7 +2470,7 @@ pub async fn cancel_order(
                                 side: &updated.side,
                                 cum_qty: updated.filled_quantity,
                                 fill_price: fill_px,
-                                fill_ts: std::time::Instant::now(),
+                                fill_ts: cancel_started_at,
                             },
                             Some(&updated.client_order_id),
                         );
@@ -2527,7 +2522,7 @@ pub async fn cancel_order(
                     )
                     .await;
                 if updated.status.is_terminal() {
-                    if !updated.status.is_terminal() || updated.status == info.status {
+                    if updated.status != info.status {
                         log(
                             deps,
                             "info",
