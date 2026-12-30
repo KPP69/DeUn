@@ -312,7 +312,8 @@ pub fn run() {
                                     .await;
                                     state.bus.log(
                                         "info",
-                                        format!("[网络] 检测到系统网络切换为 {label}，已自动重连"),
+                                        "net",
+                                        format!("检测到系统网络切换为 {label}，已自动重连"),
                                     );
                                 }
                             }
