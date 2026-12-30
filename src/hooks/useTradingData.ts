@@ -872,11 +872,11 @@ export function useTradingData(activeSegment: TradingSegment = "positions") {
           return { exchangeId: pair.slice(0, idx), symbol: pair.slice(idx + 1) };
         })
       : [];
-    void api.setStreamSymbols(keys, "page:trading").catch(() => {});
+    void api.setStreamSymbols(keys, "page:trading").catch((e) => console.warn("[trading] setStreamSymbols failed:", e));
   }, [positionKeys, tradableKey]);
 
   useEffect(() => { refreshStrategies({ maxAgeMs: 9_000 }); }, [positionKeys, refreshStrategies]);
-  useEffect(() => () => { void api.setStreamSymbols([], "page:trading").catch(() => {}); }, []);
+  useEffect(() => () => { void api.setStreamSymbols([], "page:trading").catch((e) => console.warn("[trading] setStreamSymbols cleanup failed:", e)); }, []);
 
   const [cancelingIds, setCancelingIds] = useState<Set<string>>(() => new Set());
   const cancelingRef = useRef<Set<string>>(new Set());

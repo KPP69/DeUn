@@ -311,6 +311,15 @@ impl PopdexAdapter {
             let code = err["code"].as_i64().unwrap_or(-32000);
             let msg = err["message"].as_str().unwrap_or("unknown rpc error");
             let mapped = map_popdex_rpc_error(code, msg);
+            if matches!(mapped, VenueError::RateLimited { .. }) {
+                if is_write {
+                    self.cool_down
+                        .note_http_status(reqwest::StatusCode::TOO_MANY_REQUESTS, true);
+                } else {
+                    self.cool_down
+                        .note_read_http_status(reqwest::StatusCode::TOO_MANY_REQUESTS);
+                }
+            }
             if is_post_send {
                 return Err(VenueError::UnknownOutcome(mapped.to_string()));
             }
@@ -465,11 +474,16 @@ fn receipt_rate_limit_backoff(attempt: u32) -> Duration {
     }
 }
 
-fn is_receipt_rate_limit_error(err: &VenueError) -> bool {
+pub fn is_receipt_rate_limit_error(err: &VenueError) -> bool {
     match err {
         VenueError::RateLimited { .. } => true,
         VenueError::UnknownOutcome(msg) => {
-            msg.contains("PopDEX RPC 418") || msg.contains("PopDEX RPC 429")
+            let lower = msg.to_ascii_lowercase();
+            msg.contains("PopDEX RPC 418")
+                || msg.contains("PopDEX RPC 429")
+                || msg.contains("限流")
+                || lower.contains("rate limit")
+                || lower.contains("quota exhausted")
         }
         _ => false,
     }

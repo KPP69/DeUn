@@ -1797,7 +1797,13 @@ fn multi_strategy_entry_must_check_pair_leases() {
     let start = rt
         .find("pub async fn close_strategy_positions_with_context(")
         .expect("close_strategy_positions_with_context");
-    let body = &rt[start..start + 2500.min(rt.len() - start)];
+    let rest = &rt[start..];
+    let end = rest[1..]
+        .find("\npub ")
+        .or_else(|| rest[1..].find("\nfn "))
+        .map(|i| i + 1)
+        .unwrap_or(rest.len());
+    let body = &rest[..end];
     assert!(
         body.contains(".check_access(") && body.contains("pair_leases"),
         "close_strategy_positions_with_context must reject sibling-owned pair leases"

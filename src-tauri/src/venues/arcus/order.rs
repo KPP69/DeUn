@@ -275,6 +275,14 @@ fn map_order_error_inner(
                 msg
             },
         },
+        408 => VenueError::UnknownOutcome(format!(
+            "Arcus 接口请求超时 HTTP 408：{}",
+            if msg.is_empty() {
+                crate::venues::common::sanitize_http_error_body(body, 200)
+            } else {
+                msg
+            }
+        )),
         _ if status.is_client_error() => VenueError::Rejected {
             code: None,
             msg: if !reason.is_empty() && msg.is_empty() {

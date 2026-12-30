@@ -1042,12 +1042,25 @@ impl DataEngine {
         limit: usize,
     ) -> Vec<T> {
         let clamped_limit = limit.min(i64::MAX as usize) as i64;
-        let Ok(rows) = self.query_rows(sql, params![clamped_limit], |r| r.get::<_, String>(0)) else {
-            return Vec::new();
+        let rows = match self.query_rows(sql, params![clamped_limit], |r| r.get::<_, String>(0)) {
+            Ok(rows) => rows,
+            Err(e) => {
+                tracing::error!("[data_engine] history query failed: {e}");
+                return Vec::new();
+            }
         };
-        rows.into_iter()
-            .filter_map(|s| serde_json::from_str::<T>(&s).ok())
-            .collect()
+        let mut out = Vec::with_capacity(rows.len());
+        let mut parse_errors = 0usize;
+        for s in rows {
+            match serde_json::from_str::<T>(&s) {
+                Ok(v) => out.push(v),
+                Err(_) => parse_errors += 1,
+            }
+        }
+        if parse_errors > 0 {
+            tracing::warn!("[data_engine] skipped {parse_errors} malformed history JSON row(s)");
+        }
+        out
     }
 
     fn load_json_history<T: serde::de::DeserializeOwned>(&self, sql: &str, limit: usize) -> Vec<T> {

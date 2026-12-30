@@ -45,15 +45,17 @@ pub fn resolve_proxy() -> Option<String> {
 
 /// Redact any userinfo credentials (`user:pass@`) before logging a proxy URL.
 fn redact_proxy_url(raw: &str) -> String {
-    let Some((scheme, rest)) = raw.split_once("://") else {
+    if !raw.contains("://") {
         return "<invalid-proxy>".to_string();
-    };
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-    let hostport = match authority.rsplit_once('@') {
-        Some((_, hp)) => hp,
-        None => authority,
-    };
-    format!("{scheme}://{hostport}")
+    }
+    let redacted = crate::net::redact_url_for_log(raw);
+    if let Some(pos) = redacted.find("://") {
+        let after_scheme = &redacted[pos + 3..];
+        let authority = after_scheme.split('/').next().unwrap_or(after_scheme);
+        format!("{}{authority}", &redacted[..pos + 3])
+    } else {
+        redacted
+    }
 }
 
 /// Accept only valid plain `http://` proxy URLs; log a redacted warning otherwise.
@@ -129,23 +131,7 @@ pub fn read_proxy_file_pub() -> Option<String> {
 /// Create the temp file for an atomic write. On Unix the file is created
 /// with mode 0600 in the same open() call, so proxy credentials never exist
 /// on disk with looser permissions — no create-then-chmod window.
-#[cfg(unix)]
-fn create_tmp_file(tmp: &std::path::Path) -> std::io::Result<std::fs::File> {
-    use std::os::unix::fs::OpenOptionsExt;
-    std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(tmp)
-}
-
-#[cfg(not(unix))]
-fn create_tmp_file(tmp: &std::path::Path) -> std::io::Result<std::fs::File> {
-    std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(tmp)
-}
+use crate::portable::create_tmp_file;
 
 /// Persist (or clear with `None`) the user-configured proxy atomically
 /// (temp file in the same parent directory + rename into `proxy.json`).
@@ -204,11 +190,21 @@ pub fn write_proxy_file(url: Option<&str>) -> Result<(), String> {
 }
 
 /// Parsed HTTP proxy endpoint and optional Base64-encoded Basic auth token.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub(crate) struct ProxyConfig {
     pub host: String,
     pub port: u16,
     pub basic_auth: Option<String>,
+}
+
+impl std::fmt::Debug for ProxyConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProxyConfig")
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("basic_auth", &self.basic_auth.as_ref().map(|_| "<redacted>"))
+            .finish()
+    }
 }
 
 /// Percent-decode a URL userinfo component into raw bytes (matching `url` / `reqwest`).
@@ -254,7 +250,7 @@ pub(crate) fn parse_proxy_url(raw: &str) -> Result<ProxyConfig, String> {
             let auth = if userinfo.is_empty() {
                 None
             } else {
-                let raw_creds = match userinfo.split_once(':') {
+                let raw_creds = zeroize::Zeroizing::new(match userinfo.split_once(':') {
                     Some((user, pass)) => {
                         let mut buf = percent_decode_bytes(user);
                         buf.push(b':');
@@ -267,8 +263,8 @@ pub(crate) fn parse_proxy_url(raw: &str) -> Result<ProxyConfig, String> {
                         buf.push(b':');
                         buf
                     }
-                };
-                Some(base64::engine::general_purpose::STANDARD.encode(raw_creds))
+                });
+                Some(base64::engine::general_purpose::STANDARD.encode(raw_creds.as_slice()))
             };
             (auth, hp)
         }

@@ -331,13 +331,21 @@ pub fn map_order_error(status: reqwest::StatusCode, body: &str) -> VenueError {
     let code = v.get("code").and_then(|c| c.as_i64());
     match status.as_u16() {
         418 | 429 => VenueError::RateLimited {
-            code,
+            code: code.or(Some(i64::from(status.as_u16()))),
             msg: if msg.is_empty() {
                 "请求过于频繁".to_string()
             } else {
                 msg
             },
         },
+        408 => VenueError::UnknownOutcome(format!(
+            "Lighter 接口请求超时 HTTP 408：{}",
+            if msg.is_empty() {
+                crate::venues::common::sanitize_http_error_body(body, 200)
+            } else {
+                msg
+            }
+        )),
         _ if status.is_client_error() => VenueError::Rejected {
             code,
             msg: if msg.is_empty() {

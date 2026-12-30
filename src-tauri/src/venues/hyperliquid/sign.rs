@@ -151,7 +151,8 @@ impl HyperliquidAdapter {
                             .unwrap_or("Hyperliquid WS 请求被拒")
                             .to_string();
                         if let Some(code) = rate_limit_code(&msg) {
-                            self.cool_down.note(Some(code), 30);
+                            let secs = if code == 418 { 120 } else { 30 };
+                            self.cool_down.note(Some(code), secs);
                             return Err(VenueError::RateLimited {
                                 code: Some(code),
                                 msg,

@@ -45,7 +45,8 @@ pub async fn search_market_info(
             catalog.refresh_exchanges(&ids, false).await;
         });
         let took = started.elapsed().as_millis();
-        tracing::info!("search q={query} venues={venues} hits=0 took={took}ms network=0");
+        let log_q: String = query.chars().take(64).map(|c| if c.is_control() { ' ' } else { c }).collect();
+        tracing::info!("search q={log_q:?} venues={venues} hits=0 took={took}ms network=0");
         if !exchange_ids.iter().any(|id| state.catalog.has_rows_for(id)) {
             return Err("目录未就绪，正在拉取".to_string());
         }
@@ -72,8 +73,9 @@ pub async fn search_market_info(
         });
     }
     let took = started.elapsed().as_millis();
+    let log_q: String = query.chars().take(64).map(|c| if c.is_control() { ' ' } else { c }).collect();
     tracing::info!(
-        "search q={query} venues={venues} hits={} took={took}ms network=0",
+        "search q={log_q:?} venues={venues} hits={} took={took}ms network=0",
         rows.len()
     );
     Ok(rows)

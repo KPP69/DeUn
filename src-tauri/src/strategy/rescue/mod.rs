@@ -306,8 +306,14 @@ pub fn plan_pair_settlement(
     if cancel_a || cancel_b {
         return PairSettlementPlan::CancelThenReconcile { cancel_a, cancel_b };
     }
-    let fill_a = ra.as_ref().map(|i| i.filled_quantity.max(0.0)).unwrap_or(0.0);
-    let fill_b = rb.as_ref().map(|i| i.filled_quantity.max(0.0)).unwrap_or(0.0);
+    let fill_a = ra
+        .as_ref()
+        .map(|i| if i.filled_quantity.is_finite() { i.filled_quantity.max(0.0) } else { 0.0 })
+        .unwrap_or(0.0);
+    let fill_b = rb
+        .as_ref()
+        .map(|i| if i.filled_quantity.is_finite() { i.filled_quantity.max(0.0) } else { 0.0 })
+        .unwrap_or(0.0);
     let (excess_a, excess_b) = if is_closing {
         let (ea, eb) = close_rescue_amounts(
             to_decimal(req_a),
@@ -733,6 +739,7 @@ async fn try_top_up_or_exempt(
     {
         Ok((info, aligned_qty))
             if info.status.is_terminal()
+                && info.filled_quantity.is_finite()
                 && info.filled_quantity >= aligned_qty - 0.5 * step.max(1e-9) =>
         {
             clear_dust_exempt(deps, &inst.id);
@@ -742,7 +749,7 @@ async fn try_top_up_or_exempt(
             ));
             (info.filled_quantity, positive_fill_px(&info), false)
         }
-        Ok((info, _)) if info.filled_quantity > 0.0 => {
+        Ok((info, _)) if info.filled_quantity.is_finite() && info.filled_quantity > 0.0 => {
             clear_dust_exempt(deps, &inst.id);
             deps.exec.bus.log("warn", "策略", format!(
                 "[敞口补平] 策略 {} 较轻腿 {} 部分补仓 {}，下轮按剩余差额继续处理",
@@ -979,7 +986,7 @@ impl AnomalyRescueOutcome {
     }
 }
 
-fn positive_fill_px(info: &crate::core::types::OrderInfo) -> Option<f64> {
+pub fn positive_fill_px(info: &crate::core::types::OrderInfo) -> Option<f64> {
     info.average_fill_price
         .filter(|p| p.is_finite() && *p > 0.0)
         .or_else(|| info.price.filter(|p| p.is_finite() && *p > 0.0))
@@ -1062,7 +1069,7 @@ async fn execute_anomaly_rescue(
                 } else if allow_orphan_roundtrip && px > 0.0 {
                     let qty = if was_bumped {
                         naked_qty.abs()
-                    } else if info.filled_quantity > 0.0 {
+                    } else if info.filled_quantity.is_finite() && info.filled_quantity > 0.0 {
                         info.filled_quantity
                     } else {
                         naked_qty.abs()
@@ -1197,7 +1204,7 @@ async fn execute_anomaly_rescue(
                     clear_dust_exempt(deps, &inst.id);
                     wake_both();
                     let fill_px = positive_fill_px(&info);
-                    let filled = info.filled_quantity.max(0.0);
+                    let filled = if info.filled_quantity.is_finite() { info.filled_quantity.max(0.0) } else { 0.0 };
                     if filled > 0.0 {
                         let exit_px = fill_px.unwrap_or(heavy_px);
                         let closed_at = if info.updated_at > 0 {

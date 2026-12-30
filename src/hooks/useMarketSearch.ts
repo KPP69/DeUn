@@ -82,7 +82,7 @@ export function useMarketSearch() {
             setExpandedKey(null);
             setSearchGen((g) => g + 1);
             if (rows.some((r) => r.quoteAt == null || r.markPx == null) && exchangeIds.length > 0) {
-              void api.refreshQuotes(exchangeIds, false).catch(() => {});
+              void api.refreshQuotes(exchangeIds, false).catch((e) => console.warn('[market] refreshQuotes failed:', e));
             }
           }
           if (rows.length > 0) {
@@ -136,7 +136,7 @@ export function useMarketSearch() {
         if (cancelled) u();
         else unlisten = u;
       })
-      .catch(() => {});
+      .catch((e) => console.warn('[market] onCatalogUpdated subscribe failed:', e));
     return () => {
       cancelled = true;
       unlisten?.();
@@ -152,14 +152,14 @@ export function useMarketSearch() {
     const sig = streamSignature(keys);
     if (sig === lastStreamSigRef.current) return;
     lastStreamSigRef.current = sig;
-    void api.setStreamSymbols(keys, "page:data").catch(() => {});
+    void api.setStreamSymbols(keys, "page:data").catch((e) => console.warn("[market] setStreamSymbols failed:", e));
   }, [submittedQuery, results]);
 
   // Unsubscribe on unmount.
   useEffect(() => () => {
     if (lastStreamSigRef.current !== "") {
       lastStreamSigRef.current = "";
-      void api.setStreamSymbols([], "page:data").catch(() => {});
+      void api.setStreamSymbols([], "page:data").catch((e) => console.warn("[market] setStreamSymbols clear failed:", e));
     }
   }, []);
 
@@ -179,7 +179,7 @@ export function useMarketSearch() {
     void runSearch("", checked, "fresh");
     if (lastStreamSigRef.current !== "") {
       lastStreamSigRef.current = "";
-      void api.setStreamSymbols([], "page:data").catch(() => {});
+      void api.setStreamSymbols([], "page:data").catch((e) => console.warn("[market] setStreamSymbols clear failed:", e));
     }
   }, [checked, runSearch, setQuery, setSubmittedQuery]);
 

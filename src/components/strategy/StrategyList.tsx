@@ -67,7 +67,7 @@ export function phaseMeta(
 
 const DANGER_PHASES = new Set(["holding", "trading", "rescuing", "reconciling", "paused"]);
 
-export const PHASE_LABELS: Record<string, string> = {
+const PHASE_LABELS: Record<string, string> = {
   holding: "持仓中", trading: "下单中", rescuing: "补平中", reconciling: "对账中",
   paused: "暂停保护", waiting: "锁仓待命", recording: "录制中", monitoring: "监控中", disabled: "已停用", idle: "空闲",
 };

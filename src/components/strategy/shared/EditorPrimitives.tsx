@@ -125,7 +125,7 @@ export function useStrategyEditorGuards({
   return { formBodyRef, usedAccountIds, scrollToFirstInvalid, requestCancel };
 }
 
-export function LegPairCard({
+function LegPairCard({
   title,
   exchangeOptions,
   exchangeValue,
@@ -210,7 +210,7 @@ export function LegPairCard({
   );
 }
 
-export function EditorActionBar({
+function EditorActionBar({
   switches,
   saving,
   onCancel,

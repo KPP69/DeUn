@@ -35,7 +35,7 @@ export const REASON_LABEL: Record<string, string> = {
 };
 
 /** Normalize canonical keys and legacy verbose DB sentences into compact labels. */
-export function formatCloseReason(raw: string): string {
+function formatCloseReason(raw: string): string {
   const direct = REASON_LABEL[raw];
   if (direct) return direct;
   if (raw.includes("费率差反转")) return REASON_LABEL.negative_funding;
@@ -50,7 +50,7 @@ export function formatCloseReason(raw: string): string {
   return raw;
 }
 
-export function closeReasonTone(raw: string): "up" | "info" | "warn" | "down" | "neutral" {
+function closeReasonTone(raw: string): "up" | "info" | "warn" | "down" | "neutral" {
   if (
     raw === "take_profit" ||
     raw === "omega_elastic_tp" ||

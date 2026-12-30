@@ -98,23 +98,7 @@ fn decrypt_bytes(key: &[u8; KEY_LEN], data: &[u8]) -> VaultResult<Vec<u8>> {
 /// with mode 0600 in the same open() call, so sensitive material (the vault
 /// key) never exists on disk with looser permissions — no create-then-chmod
 /// window. Windows keeps the default permissions.
-#[cfg(unix)]
-fn create_tmp_file(tmp: &Path) -> std::io::Result<std::fs::File> {
-    use std::os::unix::fs::OpenOptionsExt;
-    std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(tmp)
-}
-
-#[cfg(not(unix))]
-fn create_tmp_file(tmp: &Path) -> std::io::Result<std::fs::File> {
-    std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(tmp)
-}
+use crate::portable::create_tmp_file;
 
 /// Zeroize sensitive bytes in memory via `zeroize` (volatile wipe + fence, zero `unsafe`).
 fn zeroize_bytes(buf: &mut [u8]) {
@@ -185,11 +169,17 @@ fn read_key_file(path: &Path) -> VaultResult<zeroize::Zeroizing<[u8; KEY_LEN]>> 
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        if let Ok(meta) = std::fs::metadata(path) {
-            let mode = meta.permissions().mode();
-            if mode & 0o077 != 0 {
-                if let Err(e) = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)) {
-                    tracing::warn!("[vault] failed to tighten key file permissions to 0600: {e}");
+        if let Ok(meta) = std::fs::symlink_metadata(path) {
+            if meta.file_type().is_symlink() {
+                tracing::warn!("[vault] vault key path is a symlink; skipping permission tightening");
+            } else {
+                let mode = meta.permissions().mode();
+                if mode & 0o077 != 0 {
+                    if let Err(e) =
+                        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+                    {
+                        tracing::warn!("[vault] failed to tighten key file permissions to 0600: {e}");
+                    }
                 }
             }
         }

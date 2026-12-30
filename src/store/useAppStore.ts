@@ -53,7 +53,7 @@ export const useAppStore = create<S>((set, get) => ({
     appInfoInFlight = api
       .getAppInfo()
       .then((info) => set({ appInfo: info }))
-      .catch(() => {})
+      .catch((e) => console.warn('[app] getAppInfo failed:', e))
       .finally(() => {
         appInfoInFlight = null;
       });

@@ -921,8 +921,14 @@ pub(crate) async fn execute(
             },
         }
     }
-    let fill_a = ra.as_ref().map(|i| i.filled_quantity.max(0.0)).unwrap_or(0.0);
-    let fill_b = rb.as_ref().map(|i| i.filled_quantity.max(0.0)).unwrap_or(0.0);
+    let fill_a = ra
+        .as_ref()
+        .map(|i| if i.filled_quantity.is_finite() { i.filled_quantity.max(0.0) } else { 0.0 })
+        .unwrap_or(0.0);
+    let fill_b = rb
+        .as_ref()
+        .map(|i| if i.filled_quantity.is_finite() { i.filled_quantity.max(0.0) } else { 0.0 })
+        .unwrap_or(0.0);
     if let (Err(ea), Err(eb)) = (&ra, &rb) {
         let err_msg = format!("下单失败：A {ea} / B {eb}");
         {

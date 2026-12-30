@@ -2466,7 +2466,11 @@ pub async fn cancel_order(
                         } else {
                             updated.client_order_id.as_str()
                         };
-                        let fill_px = updated.average_fill_price.or(updated.price).unwrap_or(0.0);
+                        let fill_px = updated
+                            .average_fill_price
+                            .filter(|p| p.is_finite() && *p > 0.0)
+                            .or_else(|| updated.price.filter(|p| p.is_finite() && *p > 0.0))
+                            .unwrap_or(0.0);
                         crate::reconcile::apply_cum_fill_deduped_with_alias(
                             &deps.orders,
                             Some(deps.sync.as_ref()),

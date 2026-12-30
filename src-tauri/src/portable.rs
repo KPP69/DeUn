@@ -71,3 +71,23 @@ pub fn install_panic_hook() {
         }
     }));
 }
+
+/// Create a new temporary file for an atomic write. On Unix the file is created
+/// with mode `0600` in the same `open()` call (no create-then-chmod window).
+#[cfg(unix)]
+pub(crate) fn create_tmp_file(tmp: &std::path::Path) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(tmp)
+}
+
+#[cfg(not(unix))]
+pub(crate) fn create_tmp_file(tmp: &std::path::Path) -> std::io::Result<std::fs::File> {
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(tmp)
+}

@@ -728,3 +728,158 @@ fn audit4_d2_list_strategy_records_clamps_usize_max_without_wrap() {
     assert!(rows.is_empty());
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Audit5 B-1: PopDEX receipt rate-limit detection catches JSON-RPC rate-limit errors wrapped as UnknownOutcome.
+#[test]
+fn audit5_b1_popdex_receipt_rate_limit_detects_wrapped_rpc_rate_limit() {
+    let wrapped = deun_lib::core::error::VenueError::UnknownOutcome(
+        "请求限流：quota exhausted".to_string(),
+    );
+    assert!(
+        deun_lib::venues::popdex::order::is_receipt_rate_limit_error(&wrapped),
+        "wrapped JSON-RPC rate-limit error must trigger receipt poll backoff"
+    );
+    let non_rl = deun_lib::core::error::VenueError::UnknownOutcome("timeout".to_string());
+    assert!(!deun_lib::venues::popdex::order::is_receipt_rate_limit_error(&non_rl));
+}
+
+/// Audit5 B-2 & B-4: Lighter preserves 418/429 status code when JSON lacks `code`,
+/// and both Lighter & Arcus classify HTTP 408 Request Timeout as UnknownOutcome (not Rejected).
+#[test]
+fn audit5_b2_b4_lighter_and_arcus_418_429_408_mapping() {
+    let l418 = deun_lib::venues::lighter::order::map_order_error(
+        reqwest::StatusCode::from_u16(418).unwrap(),
+        "<html>ip ban</html>",
+    );
+    assert!(matches!(
+        l418,
+        deun_lib::core::error::VenueError::RateLimited { code: Some(418), .. }
+    ));
+    let l408 = deun_lib::venues::lighter::order::map_order_error(
+        reqwest::StatusCode::REQUEST_TIMEOUT,
+        "gateway timeout",
+    );
+    assert!(matches!(
+        l408,
+        deun_lib::core::error::VenueError::UnknownOutcome(_)
+    ));
+    let a408 = deun_lib::venues::arcus::order::map_order_error(
+        reqwest::StatusCode::REQUEST_TIMEOUT,
+        "request timeout",
+    );
+    assert!(matches!(
+        a408,
+        deun_lib::core::error::VenueError::UnknownOutcome(_)
+    ));
+}
+
+fn sample_audit5_order_info() -> deun_lib::core::types::OrderInfo {
+    deun_lib::core::types::OrderInfo {
+        order_id: String::new(),
+        client_order_id: "audit5-cloid".to_string(),
+        exchange_id: "hyperliquid".to_string(),
+        account_id: "acc-1".to_string(),
+        symbol: "BTC".to_string(),
+        side: "buy".to_string(),
+        order_type: "limit".to_string(),
+        status: deun_lib::core::types::OrderStatus::Filled,
+        price: None,
+        quantity: 1.0,
+        filled_quantity: 1.0,
+        remaining_quantity: 0.0,
+        average_fill_price: None,
+        trigger_px: None,
+        tpsl: None,
+        reduce_only: false,
+        is_position_tpsl: false,
+        error: None,
+        origin: "manual".to_string(),
+        created_at: 0,
+        updated_at: 0,
+    }
+}
+
+/// Audit5 A-1-ts: `conservative_fill_ts` anchors missing/zero `created_at` strictly in the past.
+#[test]
+fn audit5_a1_conservative_fill_ts_anchors_missing_created_at_in_past() {
+    let mut info = sample_audit5_order_info();
+    info.created_at = 0;
+    let now = std::time::Instant::now();
+    let ts = deun_lib::reconcile::conservative_fill_ts(&info, now, None);
+    assert!(ts <= now, "conservative_fill_ts must never exceed query_at");
+    if now.checked_sub(std::time::Duration::from_secs(1)).is_some() {
+        assert!(
+            ts < now,
+            "missing created_at=0 must anchor strictly before query_at when monotonic clock allows"
+        );
+    }
+}
+
+/// Audit5 C-1 / F-2: `positive_fill_px` filters zero/NaN/negative `average_fill_price` before falling back to `price`.
+#[test]
+fn audit5_c1_positive_fill_px_filters_invalid_average_fill_price() {
+    let mut info = sample_audit5_order_info();
+    info.average_fill_price = Some(0.0);
+    info.price = Some(102.5);
+    assert_eq!(deun_lib::strategy::rescue::positive_fill_px(&info), Some(102.5));
+
+    info.average_fill_price = Some(f64::NAN);
+    assert_eq!(deun_lib::strategy::rescue::positive_fill_px(&info), Some(102.5));
+
+    info.average_fill_price = Some(-5.0);
+    info.price = Some(0.0);
+    assert_eq!(deun_lib::strategy::rescue::positive_fill_px(&info), None);
+}
+
+/// Audit5 D-2 / F-2: Unix vault key open tightens loose 0644 permissions to 0600 and does not follow symlinks.
+#[cfg(unix)]
+#[test]
+fn audit5_d2_d4_vault_key_tightens_0644_and_skips_symlink() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = std::env::temp_dir().join(format!(
+        "deun_audit5_vault_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    ));
+    let data_dir = dir.join("data");
+    std::fs::create_dir_all(&data_dir).unwrap();
+    let key_path = data_dir.join("vault.key");
+    let enc_path = data_dir.join("vault.enc");
+    std::fs::write(&key_path, [7u8; 32]).unwrap();
+    std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+    let paths = deun_lib::portable::PortablePaths {
+        root: dir.clone(),
+        data_dir: data_dir.clone(),
+        db_path: data_dir.join("deun.db"),
+        log_dir: data_dir.join("logs"),
+        vault_key_path: key_path.clone(),
+        vault_enc_path: enc_path.clone(),
+    };
+    let _vault = deun_lib::vault::VaultStore::open(&paths).expect("open vault");
+    let mode = std::fs::symlink_metadata(&key_path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600, "existing loose vault.key must be tightened to 0600");
+
+    // Verify symlink target permissions are NOT altered when opening via symlink
+    let target = data_dir.join("real_target.key");
+    let link = data_dir.join("link_vault.key");
+    std::fs::write(&target, [9u8; 32]).unwrap();
+    std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o644)).unwrap();
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    let paths2 = deun_lib::portable::PortablePaths {
+        root: dir.clone(),
+        data_dir: data_dir.clone(),
+        db_path: data_dir.join("deun2.db"),
+        log_dir: data_dir.join("logs"),
+        vault_key_path: link,
+        vault_enc_path: data_dir.join("vault2.enc"),
+    };
+    let _vault2 = deun_lib::vault::VaultStore::open(&paths2).expect("open symlink vault");
+    let target_mode = std::fs::symlink_metadata(&target).unwrap().permissions().mode() & 0o777;
+    assert_eq!(target_mode, 0o644, "symlink target permissions must not be modified");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -7,7 +7,7 @@ export const MAX_CONSOLE_LOGS = 500;
 export const CONSOLE_HEIGHT_KEY = "deun:console-height";
 const DEFAULT_CONSOLE_HEIGHT = 260;
 export const MIN_CONSOLE_HEIGHT = 160;
-export const MAX_CONSOLE_HEIGHT = 520;
+const MAX_CONSOLE_HEIGHT = 520;
 
 export function effectiveMaxConsoleHeight(viewportHeight?: number): number {
   const vh =

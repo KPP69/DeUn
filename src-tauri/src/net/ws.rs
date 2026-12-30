@@ -248,7 +248,7 @@ fn parse_ws_url(url: &str) -> Result<(String, u16, bool), String> {
     } else {
         return Err(format!("不支持的行情地址：{}", safe_url()));
     };
-    let hostport = rest.split(['/', '?']).next().unwrap_or("");
+    let hostport = rest.split(['/', '?', '#']).next().unwrap_or("");
     let default_port = if tls { 443 } else { 80 };
     let (host, port) = if let Some(after_bracket) = hostport.strip_prefix('[') {
         let (h, tail) = after_bracket
@@ -274,7 +274,11 @@ fn parse_ws_url(url: &str) -> Result<(String, u16, bool), String> {
             None => (hostport.to_string(), default_port),
         }
     };
-    if host.is_empty() {
+    if host.is_empty()
+        || port == 0
+        || host.contains('@')
+        || host.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
         return Err(format!("行情地址无效：{}", safe_url()));
     }
     Ok((host, port, tls))

@@ -1141,7 +1141,7 @@ async fn execute_maker_then_taker(
                 reason: format!(
                     "Taker 对冲单未达终态 (status={:?}, filled={})，跳过盲目回滚并交由单腿修复核实",
                     latest.status,
-                    fmt_num(latest.filled_quantity)
+                    fmt_num(latest_filled)
                 ),
                 filled_a: fa,
                 avg_a: aa,

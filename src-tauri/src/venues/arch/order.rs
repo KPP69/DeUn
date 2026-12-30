@@ -861,7 +861,7 @@ impl ExchangeAdapter for ArchAdapter {
             "leverage_x100": leverage_x100,
             "nonce": nonce,
         });
-        let _ = self.post_signed_json("/v2/leverage", &body, false).await?;
+        self.post_signed_json("/v2/leverage", &body, false).await?;
         Ok(())
     }
 

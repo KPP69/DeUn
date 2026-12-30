@@ -440,7 +440,11 @@ async fn record_fill_delta_and_wake(
     } else {
         info.client_order_id.as_str()
     };
-    let fill_px = latest.average_fill_price.or(latest.price).unwrap_or(0.0);
+    let fill_px = latest
+        .average_fill_price
+        .filter(|p| p.is_finite() && *p > 0.0)
+        .or_else(|| latest.price.filter(|p| p.is_finite() && *p > 0.0))
+        .unwrap_or(0.0);
     if !recorded_real {
         if let Some(avg_px) = latest
             .average_fill_price
@@ -595,26 +599,6 @@ pub async fn reconcile_order_with_unknown_oid(
     reconcile_order_inner_with_unknown_oid(adapter, orders, sync, bus, info, true, None).await
 }
 
-pub async fn reconcile_order_with_unknown_oid_at(
-    adapter: &dyn ExchangeAdapter,
-    orders: &OrderStore,
-    sync: Option<&SyncManager>,
-    bus: &EventBus,
-    info: &OrderInfo,
-    fill_ts_override: Option<Instant>,
-) -> (OrderInfo, bool) {
-    reconcile_order_inner_with_unknown_oid(
-        adapter,
-        orders,
-        sync,
-        bus,
-        info,
-        true,
-        fill_ts_override,
-    )
-    .await
-}
-
 /// Resolve the key to pass to `adapter.query_fills`: strips synthetic
 /// `{account_id}:oid:{order_id}` placeholders back to the bare exchange
 /// `order_id` so imported/external orders resolve across all venues.
@@ -642,34 +626,28 @@ pub async fn reconcile_order_with_unknown_oid_quiet(
     reconcile_order_inner_with_unknown_oid(adapter, orders, sync, bus, info, false, None).await
 }
 
-pub async fn reconcile_order_with_unknown_oid_quiet_at(
-    adapter: &dyn ExchangeAdapter,
-    orders: &OrderStore,
-    sync: Option<&SyncManager>,
-    bus: &EventBus,
+pub fn conservative_fill_ts(
     info: &OrderInfo,
+    query_at: Instant,
     fill_ts_override: Option<Instant>,
-) -> (OrderInfo, bool) {
-    reconcile_order_inner_with_unknown_oid(
-        adapter,
-        orders,
-        sync,
-        bus,
-        info,
-        false,
-        fill_ts_override,
-    )
-    .await
-}
-
-pub(crate) fn conservative_fill_ts(info: &OrderInfo, query_at: Instant, fill_ts_override: Option<Instant>) -> Instant {
+) -> Instant {
     if let Some(sent_at) = fill_ts_override {
         return sent_at;
     }
-    let age_ms = crate::core::util::now_ms().saturating_sub(info.created_at).max(0) as u64;
+    if info.created_at > 0 {
+        let age_ms = crate::core::util::now_ms()
+            .saturating_sub(info.created_at)
+            .max(0) as u64;
+        if let Some(ts) = query_at.checked_sub(Duration::from_millis(age_ms)) {
+            return ts;
+        }
+    }
+    for secs in [86_400_u64 * 365, 86_400, 3_600, 60, 1] {
+        if let Some(ts) = query_at.checked_sub(Duration::from_secs(secs)) {
+            return ts;
+        }
+    }
     query_at
-        .checked_sub(Duration::from_millis(age_ms))
-        .unwrap_or(query_at)
 }
 
 const FILL_DELTA_EPS: f64 = 1e-12;
@@ -919,7 +897,11 @@ pub async fn confirm_order_after_submit_at(
             } else {
                 settled.client_order_id.as_str()
             };
-            let fill_px = settled.average_fill_price.or(settled.price).unwrap_or(0.0);
+            let fill_px = settled
+                .average_fill_price
+                .filter(|p| p.is_finite() && *p > 0.0)
+                .or_else(|| settled.price.filter(|p| p.is_finite() && *p > 0.0))
+                .unwrap_or(0.0);
             apply_cum_fill_deduped_with_alias(
                 orders,
                 sync,
