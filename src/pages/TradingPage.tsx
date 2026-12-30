@@ -110,20 +110,12 @@ export default function TradingPage() {
       {
         value: "records",
         label: "策略记录",
-        count: data.strategyRecordsLoaded
-          ? data.strategyRecords.length
-          : data.todaySummary
-            ? Math.max(0, data.todaySummary.roundCount) + Math.max(0, data.todaySummary.rescueCount)
-            : undefined,
+        count: data.strategyRecordsLoaded ? data.strategyRecords.length : undefined,
       },
       {
         value: "fills",
         label: "成交",
-        count: data.fillsLoaded
-          ? data.fills.length
-          : data.todaySummary
-            ? Math.max(0, data.todaySummary.fillCount)
-            : undefined,
+        count: data.fillsLoaded ? data.fills.length : undefined,
       },
     ],
     [

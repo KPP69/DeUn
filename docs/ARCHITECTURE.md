@@ -61,3 +61,9 @@
 - **两阶段租约守卫（`src-tauri/src/strategy/arbiter.rs`）**：`PairLeaseManager` 通过 `try_acquire_pending` 返回 `PendingLeaseGuard`（RAII 守卫，未 `.commit()` 自动回滚释放）；运行期空仓释放强制依赖 `ConfirmedFlatProof`（双腿 `connected && !degraded && ts > 0`、仓位归零、无在途/未决单）。
 - **只读总闸缓存（`src-tauri/src/strategy/pairs.rs`）**：`load_pairs_cached` 与 `is_master_enabled_for_instance` 走内存 `PAIRS_CACHE`（写入失效、`Err` 强制 fail-closed 返回 `false`），一次性旧配置迁移收敛于启动阶段 `migrate_legacy_pairs_on_startup`。
 - **全局锁偏序**：`STRATEGY_CONTROL_LOCK -> STRATEGY_CFG_LOCK -> PAIRS_CFG_LOCK -> DataEngine.conn`；严禁持 `std::sync::Mutex`/`RwLock` 跨越 `.await`。
+
+## 六、全栈稳定性与安全边界加固（v2 审计收口）
+
+- **数据库长跑稳定**：`premium_minutes` 建有 `idx_premium_minutes_ts` 索引，历史 90 天清理采用每批 10,000 行分批删（批次间释放锁）并由受 `background_tasks` 与 `runner_shutdown` 管控的 24 小时后台任务调度；`checkpoint_wal` 检查 `(busy, log, checkpointed)` 并在未完全落盘时记录告警。
+- **非阻塞 IPC 与安全权限**：重型 SQLite/Vault 读写命令统一走 `async fn` + `spawn_blocking`；`src-tauri/capabilities/default.json` 严格限制 `opener:allow-open-path` 仅允许 `$EXE/data` 与 `$EXE/data/logs`（禁用 `/**` 递归通配）。
+- **订单账务与退出控制面**：`OrderStore` 按 `(oid_namespace, order_id)` 隔离跨所编号、终态允许 `filled_quantity` 单调递增并自动迁移先行 WS 成交以消除 `local:*` 占位双计；`RunEvent::Exit` 同步广播全策略撤单信号；前端经 `src/lib/positions.ts` 统一执行共享钱包持仓去重。

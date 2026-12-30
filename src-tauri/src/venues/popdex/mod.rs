@@ -193,7 +193,7 @@ impl Venue for PopdexVenue {
             ws_trading: false,
             isolated_margin_only: false,
             post_only_orders: true,
-            fast_cancel: true,
+            fast_cancel: false,
             native_modify: false,
             order_ttl: false,
             atomic_tpsl_pair: false,

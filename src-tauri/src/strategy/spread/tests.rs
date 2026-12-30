@@ -343,7 +343,7 @@ async fn spread_pairs_cap_blocks_adding_but_allows_closing() {
 
 #[tokio::test]
 async fn three_consecutive_misses_trigger_cooldown_until_elapsed() {
-    let now = now_ms();
+    let now = now_ms() - 7_000;
     let h = harness(now).await;
     // Configure fake adapters to return terminal Canceled (0 fill) on IOC misses.
     h.fake_a

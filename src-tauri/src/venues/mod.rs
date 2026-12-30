@@ -102,6 +102,19 @@ pub enum NumberViolation {
 
 /// Check one numeric field value against its declared bounds.
 /// Returns the first violation, or `None` when the value is valid.
+/// Venues that share an underlying order-id space (e.g. Hyperliquid + Entropy HIP-3,
+/// Lighter + RH Lighter) map to the same namespace; unrelated venues stay isolated.
+#[inline]
+pub fn oid_namespace(exchange_id: &str) -> &str {
+    if exchange_id.eq_ignore_ascii_case("entropy") {
+        "hyperliquid"
+    } else if exchange_id.eq_ignore_ascii_case("rh_lighter") {
+        "lighter"
+    } else {
+        exchange_id
+    }
+}
+
 pub fn check_number_bounds(value: i64, field: &CredentialField) -> Option<NumberViolation> {
     if field.kind != CredentialKind::Number {
         return None;
@@ -352,6 +365,12 @@ pub trait ExchangeAdapter: Send + Sync {
     /// local estimate.
     fn ws_healthy(&self) -> bool {
         false
+    }
+    /// Whether this venue's private WS pushes authoritative position snapshots.
+    /// Venues whose private WS only streams order/fill events (e.g. Arch) return
+    /// `false` so fills still update local positions and bypass the 5s REST grace hold.
+    fn ws_pushes_position_snapshots(&self) -> bool {
+        true
     }
 
     /// True while this adapter's account data is degraded (WS down or

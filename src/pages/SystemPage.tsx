@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { openPath } from "@tauri-apps/plugin-opener";
-import { Button, Input, Skeleton } from "../components/ui";
+import { Button, Input, Skeleton, Tooltip } from "../components/ui";
 import ThemeSwitcher from "../components/ThemeSwitcher";
 import { useInvoke } from "../hooks/useInvoke";
 import { useAsyncAction } from "../hooks/useAsyncAction";
@@ -167,7 +167,7 @@ export default function SystemPage() {
                     <span className="num whitespace-nowrap text-xs text-ds-text-3">
                       <span className="font-medium text-ds-text-1">{v.rows}</span> 个标的 ·{" "}
                       {v.error ? (
-                        <span className="text-ds-down">刷新失败</span>
+                        <Tooltip content={v.error}><span className="text-ds-down cursor-help">刷新失败</span></Tooltip>
                       ) : v.updatedAt == null ? (
                         <span className="text-ds-warn">未就绪</span>
                       ) : (

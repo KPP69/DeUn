@@ -23,6 +23,7 @@ pub enum AppEvent {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
 #[cfg_attr(test, ts(export, export_to = "../../src/lib/generated/"))]
+#[serde(rename_all = "camelCase")]
 pub struct LogEntry {
     pub level: String,
     pub source: String,

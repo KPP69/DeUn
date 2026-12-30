@@ -2,7 +2,10 @@ import { useEffect, useState } from "react";
 import { Icon, Tooltip, UnstyledButton, type IconName } from "./ui";
 import type { StrategyView } from "../lib/types";
 import { useAppStore, type PageKey } from "../store/useAppStore";
+import { dedupeLivePositions } from "../lib/positions";
+import { useAccountStore } from "../store/useAccountStore";
 import { useLiveStore } from "../store/useLiveStore";
+import { useVenueStore } from "../store/useVenueStore";
 import { useStrategyStore } from "../store/useStrategyStore";
 import { useThemeStore } from "../store/useThemeStore";
 
@@ -131,17 +134,15 @@ export default function Sidebar() {
     }
     return hasDegraded ? "degraded" : null;
   });
-  const tradingCount = useLiveStore((s) => {
-    let count = 0;
-    for (const lv of Object.values(s.live)) {
-      if (lv.positions?.length) {
-        for (const p of lv.positions) {
-          if (Math.abs(p.qty) > 0) count += 1;
-        }
-      }
-    }
-    return count;
-  });
+  const live = useLiveStore((s) => s.live);
+  const accounts = useAccountStore((s) => s.accounts);
+  const schemas = useVenueStore((s) => s.schemas);
+  const pairs = useStrategyStore((s) => s.pairs);
+  const tradingCount = dedupeLivePositions(live, {
+    accounts: accounts.length > 0 ? accounts : null,
+    schemas,
+    pairs,
+  }).length;
   const strategyAlert = useStrategyStore((s) =>
     s.strategies ? hasStrategyAlert(s.strategies) : false,
   );
@@ -149,8 +150,19 @@ export default function Sidebar() {
 
   useEffect(() => {
     void refreshStrategies({ maxAgeMs: 5_000 });
-    const t = setInterval(() => void refreshStrategies({ maxAgeMs: 12_000 }), 15_000);
-    return () => clearInterval(t);
+    const tick = () => {
+      if (typeof document !== "undefined" && document.hidden) return;
+      void refreshStrategies({ maxAgeMs: 12_000 });
+    };
+    const onVis = () => {
+      if (typeof document !== "undefined" && !document.hidden) tick();
+    };
+    const t = setInterval(tick, 15_000);
+    document.addEventListener("visibilitychange", onVis);
+    return () => {
+      clearInterval(t);
+      document.removeEventListener("visibilitychange", onVis);
+    };
   }, [refreshStrategies]);
 
   const [collapsed, setCollapsed] = useState<boolean>(() => {

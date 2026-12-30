@@ -116,3 +116,9 @@
   - **触轨状态区分（`live_band_touch`）与 0 触发降级（`无触发`）**：`analyze_pair_signals` 实时读取双腿新鲜盘口（≤ `STALE_MS`）并按 `premiums` + `reciprocal_midline_bps` + 费率 + 标定轨道判定是否触轨。`min_freq_per_day <= 0`（或非有限值）的标的直接降入 Tier `"C"`（**`无触发`**），持仓时长与效率指标（`expected_hold_hours` / `r_vol` / `r_profit`）统一置空显示 `—`，绝不虚构 24h 持仓时长。Tier `"A"` 仅在 `live_band_touch == Some(true)` 时置 `actionableNow = true` 并标注 **`触轨可开`**；否则 `actionableNow = false`，池内首选标注 **`池内首选·待触轨`**，其余达标标的标注 **`达标待触发`**。
 - **Plane 3 — 独占租约平面（`PairLeaseManager` & `LeasePhase`）**：租约状态机细分为 `Pending` → `Holding` → `Closing` / `Rescuing` → `Settling`；平仓确认空仓后进入 **`POST_CLOSE_SETTLE_DEBOUNCE_MS = 3_000`（3s）** `Settling` 冷却期，期间拒绝兄弟策略与自身重新申请租约，满 3s 后才恢复 `Vacant`。
 - **入口硬门禁与停用护仓**：`src-tauri/src/strategy/spread/mod.rs`、`src-tauri/src/strategy/spread/auto_pool.rs` 与 `src-tauri/src/strategy/rotation/exec.rs` 在执行孤儿复核或开平仓前均通过 `pair_leases.check_access` 校验；遇 `BlockedBySibling` 时仅允许只读盘口/溢价采样，严禁发单、改杠杆或撤同组兄弟策略保护单。`rotation` 在 `Idle` 阻塞期清空 `wait_started_ms` 防误触发 `TimeoutExecute`。`src-tauri/src/strategy/runtime/mod.rs` 在冷启动回填持仓租约，并在主循环每 5s 确认双腿健康空仓后核销已停用策略租约；`close_strategy_positions_with_context` 严禁平仓或撤单同组兄弟策略持有的租约仓位。
+
+## 八、v2 实盘风控与账务精确度加固
+
+- **救援与精度守卫**：浮点余量统一经十进制安全步长对齐防止误判尘埃；救援确认双腿权威仓位时严格受 `SyncWatermark` 门禁保护（被拒立即中止下单）。
+- **抢占与保本底线**：阻塞态策略强制清空竞标防虚假抢占；`arbiter_preempt` 与 `stale_yield_escape` 纳入自愿平仓保本底线（`Net PnL >= 0`），并在抢占完成后写入冷却窗口防高频来回切换。
+- **1h/8h 混搭资金费与保护单熔断**：按收款腿真实结算周期核算实得资金费，恢复有符号负费率悬崖急逃保护；止损/止盈独立追踪缺失计数，缺止损单补挂失败 3 次独立触发熔断；不对称平仓保留已平腿盈亏后再进入对账。

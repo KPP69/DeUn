@@ -246,7 +246,7 @@ fn static_architecture_gates_hold() {
             .unwrap_or(path)
             .to_string_lossy()
             .replace('\\', "/");
-        if rel.contains("test") || rel.contains("props") {
+        if is_test_source(&rel) {
             continue;
         }
         let raw = fs::read_to_string(path).expect("read rust source");
@@ -626,10 +626,15 @@ fn capabilities_default_forbids_wildcard_path() {
         match v {
             serde_json::Value::Object(map) => {
                 if let Some(serde_json::Value::String(p)) = map.get("path") {
+                    let trimmed = p.trim();
                     assert_ne!(
-                        p.trim(),
+                        trimmed,
                         "**",
                         "wildcard `\"path\": \"**\"` is forbidden in src-tauri/capabilities/default.json"
+                    );
+                    assert!(
+                        !trimmed.ends_with("/**") && trimmed != "$EXE/data/**",
+                        "broad recursive wildcard path `{trimmed}` is forbidden in src-tauri/capabilities/default.json"
                     );
                 }
                 for val in map.values() {
@@ -1175,7 +1180,7 @@ fn prod_expect_calls_are_strictly_bounded() {
             .unwrap_or(path)
             .to_string_lossy()
             .replace('\\', "/");
-        if rel.contains("test") || rel.contains("props") {
+        if is_test_source(&rel) {
             continue;
         }
         let raw = fs::read_to_string(path).expect("read rust source");
@@ -1738,7 +1743,7 @@ fn no_raw_pair_lease_release_outside_arbiter() {
             .unwrap_or(&path)
             .to_string_lossy()
             .replace('\\', "/");
-        if rel == "strategy/arbiter.rs" || rel.contains("test") {
+        if rel == "strategy/arbiter.rs" || is_test_source(&rel) {
             continue;
         }
         let raw = fs::read_to_string(&path).expect("read rs");
@@ -1751,6 +1756,15 @@ fn no_raw_pair_lease_release_outside_arbiter() {
             if t.contains("pair_leases.release(") || t.contains("pair_leases.try_acquire(") {
                 bad.push(format!("{rel}:{}: {t}", idx + 1));
             }
+        }
+        let no_comments: String = prod
+            .lines()
+            .map(|l| l.split("//").next().unwrap_or(""))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let compact: String = no_comments.chars().filter(|c| !c.is_whitespace()).collect();
+        if compact.contains(".release_by_strategy(") {
+            bad.push(format!("{rel}: raw .release_by_strategy() forbidden outside arbiter.rs"));
         }
     }
     assert!(
@@ -2461,7 +2475,23 @@ fn gate_24_rotation_cycle_writes_go_through_accounting_ssot() {
     );
 }
 
-/// Gate 25: Risk-reducing / write RPC calls in PopDEX must stay exempt from read cooldown.
+/// Exact filename/directory check for test-only Rust source files so production
+/// files containing the substring `test` (e.g. `latest.rs`, `attest.rs`) never escape gates.
+fn is_test_source(rel: &str) -> bool {
+    rel.ends_with("_test.rs")
+        || rel.ends_with("_tests.rs")
+        || rel.ends_with("/tests.rs")
+        || rel == "tests.rs"
+        || rel.contains("/tests/")
+        || rel.starts_with("tests/")
+        || rel.ends_with("/testkit.rs")
+        || rel == "testkit.rs"
+        || rel.ends_with("_props.rs")
+        || rel.ends_with("/props.rs")
+        || rel == "props.rs"
+}
+
+/// Gate 25: Risk-reducing / write and post-broadcast receipt RPC calls in PopDEX must stay exempt from read cooldown.
 #[test]
 fn gate_25_popdex_write_rpc_exempt_from_read_cooldown() {
     let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -2469,8 +2499,8 @@ fn gate_25_popdex_write_rpc_exempt_from_read_cooldown() {
         .expect("read popdex/order.rs");
     let prod = strip_test_code(&src);
     assert!(
-        prod.contains("if !is_write") && prod.contains("self.check_cool()?"),
-        "PopDEX send_rpc_single must guard check_cool() behind `if !is_write`"
+        prod.contains("RpcCallKind::Read") && prod.contains("self.check_cool()?"),
+        "PopDEX send_rpc_single must guard check_cool() behind `RpcCallKind::Read`"
     );
 }
 
@@ -2621,5 +2651,198 @@ fn gate_28_decoupled_native_models_and_hourly_pay_dispatch() {
     assert!(
         strip_prod(&arch_ws).contains("group_and_append_fills"),
         "venues/arch/account_ws.rs production code must append WS fills to OrderStore"
+    );
+}
+
+
+/// Repo-wide IPC contract gate: every `#[derive(...TS...)]` struct/enum across `src-tauri/src/`
+/// (except intentionally `snake_case` `OrderStatus` and tuple structs like `PriceLevel`)
+/// must carry `#[serde(rename_all = "camelCase")]`.
+#[test]
+fn all_ts_rs_dtos_enforce_camel_case() {
+    use std::fs;
+    use std::path::Path;
+
+    fn walk_rs(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
+        if let Ok(entries) = fs::read_dir(dir) {
+            for e in entries.flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    walk_rs(&p, out);
+                } else if p.extension().and_then(|s| s.to_str()) == Some("rs") {
+                    out.push(p);
+                }
+            }
+        }
+    }
+
+    let src_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut files = Vec::new();
+    walk_rs(&src_dir, &mut files);
+    files.sort();
+
+    let mut checked = 0usize;
+    let mut violations = Vec::new();
+    for path in files {
+        let rel = path
+            .strip_prefix(&src_dir)
+            .unwrap_or(&path)
+            .to_string_lossy()
+            .replace('\\', "/");
+        if is_test_source(&rel) {
+            continue;
+        }
+        let raw = fs::read_to_string(&path).expect("read rs");
+        let prod_prefix = raw.split("#[cfg(test)]\nmod ").next().unwrap_or(&raw);
+        let mut attrs = String::new();
+        for (idx, line) in prod_prefix.lines().enumerate() {
+            let t = line.trim();
+            if t.is_empty() || t.starts_with("//") {
+                continue;
+            }
+            if t.starts_with('#') {
+                attrs.push_str(t);
+                attrs.push('\n');
+                continue;
+            }
+            let is_item = t.starts_with("pub struct ")
+                || t.starts_with("pub(crate) struct ")
+                || t.starts_with("struct ")
+                || t.starts_with("pub enum ")
+                || t.starts_with("pub(crate) enum ")
+                || t.starts_with("enum ");
+            if is_item {
+                let compact_attrs: String = attrs.chars().filter(|c| !c.is_whitespace()).collect();
+                let has_ts = attrs.lines().any(|a| {
+                    let c: String = a.chars().filter(|ch| !ch.is_whitespace()).collect();
+                    c.contains("ts_rs::TS")
+                        || (c.starts_with("#[derive(")
+                            && (c.contains(",TS)")
+                                || c.contains(",TS,")
+                                || c.contains("(TS)")
+                                || c.contains("(TS,")))
+                });
+                if has_ts {
+                    let is_order_status = t.contains("enum OrderStatus");
+                    let is_tuple_struct = t.contains("struct ") && t.contains('(');
+                    if !is_order_status && !is_tuple_struct {
+                        checked += 1;
+                        if !(compact_attrs.contains("#[serde(")
+                            && compact_attrs.contains("rename_all=\"camelCase\""))
+                        {
+                            violations.push(format!("{rel}:{}: {t}", idx + 1));
+                        }
+                    }
+                }
+            }
+            attrs.clear();
+        }
+    }
+    assert!(
+        checked >= 15,
+        "expected >= 15 TS-exported DTOs checked, got {checked}"
+    );
+    assert!(
+        violations.is_empty(),
+        "TS-exported DTOs missing #[serde(rename_all = \"camelCase\")]:\n{}",
+        violations.join("\n")
+    );
+}
+
+/// Gate 29: PopDEX post-broadcast receipt polling must use `RpcCallKind::PostBroadcastRead`
+/// and never gate on read cooldown or classify 429 as `RateLimited`.
+#[test]
+fn gate_29_popdex_post_broadcast_receipt_no_read_cooldown() {
+    let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let src = std::fs::read_to_string(manifest_dir.join("src/venues/popdex/order.rs"))
+        .expect("read popdex/order.rs");
+    let prod = strip_test_code(&src);
+    assert!(
+        prod.contains("RpcCallKind::PostSendReceipt"),
+        "PopDEX order.rs must classify post-broadcast receipt polling as RpcCallKind::PostSendReceipt"
+    );
+    assert!(
+        prod.contains("kind == RpcCallKind::Read") || prod.contains("matches!(kind, RpcCallKind::Read)"),
+        "PopDEX send_rpc_single must only run check_cool() for RpcCallKind::Read"
+    );
+}
+
+/// Gate 30: WS RPC admission across HL, Lighter, and Arcus must check `ws_healthy()`,
+/// and `run_private_ws_once` must detach `ws_rpc` when entering degraded state.
+#[test]
+fn gate_30_ws_rpc_requires_ws_healthy_and_detach_on_degraded() {
+    let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    for rel in [
+        "src/venues/hyperliquid/sign.rs",
+        "src/venues/lighter/rest.rs",
+        "src/venues/arcus/rest.rs",
+    ] {
+        let src = std::fs::read_to_string(manifest_dir.join(rel)).expect(rel);
+        let prod = strip_test_code(&src);
+        assert!(
+            prod.contains("ws_healthy()"),
+            "{rel} must gate WS RPC admission on ws_healthy()"
+        );
+    }
+    let common_src = std::fs::read_to_string(manifest_dir.join("src/venues/common.rs"))
+        .expect("venues/common.rs");
+    let common_prod = strip_test_code(&common_src);
+    assert!(
+        common_prod.contains("attach_with_priority")
+            && common_prod.contains("rpc.detach(")
+            && common_prod.contains("已降级"),
+        "venues/common.rs must use attach_with_priority and detach ws_rpc when degraded"
+    );
+}
+
+/// Gate 31: Rotation `is_voluntary_close` must include `arbiter_preempt` & `stale_yield_escape`,
+/// and `finalize_rotation_cycle_accounting` must record `note_preempt_completed_at`.
+#[test]
+fn gate_31_voluntary_close_includes_preempt_and_notes_cooldown() {
+    let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let sm_src = std::fs::read_to_string(
+        manifest_dir.join("src/strategy/rotation/state_machine.rs"),
+    )
+    .expect("rotation/state_machine.rs");
+    let sm_prod = strip_test_code(&sm_src);
+    assert!(
+        sm_prod.contains("\"arbiter_preempt\"") && sm_prod.contains("\"stale_yield_escape\""),
+        "rotation/state_machine.rs is_voluntary_close must include arbiter_preempt and stale_yield_escape"
+    );
+    let exec_src = std::fs::read_to_string(manifest_dir.join("src/strategy/rotation/exec.rs"))
+        .expect("rotation/exec.rs");
+    let exec_prod = strip_test_code(&exec_src);
+    assert!(
+        exec_prod.contains("note_preempt_completed_at"),
+        "rotation/exec.rs must record note_preempt_completed_at when arbiter_preempt closes"
+    );
+}
+
+/// Gate 32: `RunEvent::Exit` in `lib.rs` must trigger `signal_all_strategies_cancel()` so
+/// in-flight makers cancel promptly during the shutdown drain window.
+#[test]
+fn gate_32_run_event_exit_signals_all_strategies_cancel() {
+    let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let lib_src = std::fs::read_to_string(manifest_dir.join("src/lib.rs")).expect("src/lib.rs");
+    let lib_prod = strip_test_code(&lib_src);
+    assert!(
+        lib_prod.contains("signal_all_strategies_cancel()"),
+        "src/lib.rs RunEvent::Exit must invoke signal_all_strategies_cancel()"
+    );
+}
+
+/// Gate 33: Rescue `commit_authoritative_positions` must return `bool` with `#[must_use]`
+/// so callers never ignore SyncWatermark rejections.
+#[test]
+fn gate_33_rescue_commit_authoritative_positions_must_use() {
+    let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let rescue_src = std::fs::read_to_string(manifest_dir.join("src/strategy/rescue/mod.rs"))
+        .expect("strategy/rescue/mod.rs");
+    let rescue_prod = strip_test_code(&rescue_src);
+    assert!(
+        rescue_prod.contains("#[must_use]")
+            && rescue_prod.contains("fn commit_authoritative_positions")
+            && rescue_prod.contains(") -> bool"),
+        "strategy/rescue/mod.rs commit_authoritative_positions must be #[must_use] -> bool"
     );
 }

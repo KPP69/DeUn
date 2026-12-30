@@ -142,7 +142,6 @@ pub(crate) fn parse_account_response(
             let symbol = sym_opt
                 .map(|s| s.to_string())
                 .or_else(|| spec.map(|s| s.symbol.clone()))
-                .or_else(|| market_id.map(|id| format!("MARKET-{id}")))
                 .unwrap_or_default();
             if symbol.is_empty() {
                 return Err(format!("Arch 持仓缺少合法 symbol（market={market_id:?}）"));
@@ -258,7 +257,7 @@ pub(crate) fn parse_account_response(
                     .as_str()
                     .filter(|s| !s.is_empty())
                     .map(|s| s.to_string())
-                    .unwrap_or(oid),
+                    .unwrap_or_else(|| if oid.is_empty() { String::new() } else { format!("{account_id}:oid:{oid}") }),
                 exchange_id: exchange_id.to_string(),
                 account_id: account_id.to_string(),
                 symbol,
@@ -397,7 +396,7 @@ pub(crate) fn parse_order_history_item(
                 .filter(|s| !s.is_empty())
                 .map(|s| s.to_string())
         })
-        .unwrap_or_else(|| oid.clone());
+        .unwrap_or_else(|| if oid.is_empty() { String::new() } else { format!("{account_id}:oid:{oid}") });
     let created_at = parse_i64_value(&item["placed_at_ms"])
         .or_else(|| parse_i64_value(&item["created_at_ms"]))
         .map(to_ms)
@@ -485,7 +484,7 @@ pub(crate) fn parse_fill_item(
         .as_str()
         .filter(|s| !s.is_empty())
         .map(|s| s.to_string())
-        .unwrap_or_else(|| oid.clone());
+        .unwrap_or_else(|| if oid.is_empty() { String::new() } else { format!("{account_id}:oid:{oid}") });
     let quantity = u64_lots_to_qty(size_lots, lpu as u64);
     if !quantity.is_finite() || quantity <= 0.0 {
         return None;
@@ -664,14 +663,7 @@ impl ArchAdapter {
             .json()
             .await
             .map_err(|e| format!("Arch 账户响应解析失败：{e}"))?;
-        if self
-            .markets_by_id
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .is_empty()
-        {
-            let _ = self.ensure_markets().await;
-        }
+        let _ = self.ensure_markets().await;
         let by_id = self
             .markets_by_id
             .lock()
@@ -682,7 +674,26 @@ impl ArchAdapter {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
-        parse_account_response(&v, &self.account_id, &self.id, decimals, &by_id, &by_sym)
+        match parse_account_response(&v, &self.account_id, &self.id, decimals, &by_id, &by_sym) {
+            Ok(parsed) => Ok(parsed),
+            Err(err)
+                if err.contains("缺少合法 symbol") || err.contains("未找到市场规格") =>
+            {
+                let _ = self.refresh_markets().await;
+                let by_id2 = self
+                    .markets_by_id
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
+                let by_sym2 = self
+                    .markets
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
+                parse_account_response(&v, &self.account_id, &self.id, decimals, &by_id2, &by_sym2)
+            }
+            Err(err) => Err(err),
+        }
     }
 
     pub(crate) async fn fetch_and_publish_account(&self, force: bool) {
@@ -728,7 +739,8 @@ impl ArchAdapter {
 
     pub(crate) async fn rest_loop(&self) {
         crate::reconcile::run_account_reconcile_loop(
-            crate::reconcile::AccountReconcileLoop::from_base(&self.base),
+            crate::reconcile::AccountReconcileLoop::from_base(&self.base)
+                .without_ws_position_snapshots(),
             || self.ws_healthy(),
             |force| self.fetch_and_publish_account(force),
             || async {
@@ -752,8 +764,13 @@ impl ArchAdapter {
         &self,
         nonce: u64,
         fallback_cloid: Option<&str>,
+        risk_reducing: bool,
     ) -> VenueResult<OrderInfo> {
-        self.check_cool()?;
+        if risk_reducing {
+            self.check_cool_risk_reducing()?;
+        } else {
+            self.check_cool()?;
+        }
         let _ = self.ensure_markets().await;
         let decimals = self.collateral_decimals();
         let signer_hex = self.signer.public_key_hex();
@@ -970,6 +987,7 @@ impl ArchAdapter {
         since_ms: i64,
     ) -> VenueResult<Vec<FundingPayment>> {
         self.check_cool()?;
+        let _ = self.ensure_markets().await;
         let decimals = self.collateral_decimals();
         let url = format!(
             "{ARCH_REST_URL}/v2/funding/payments?account={}",

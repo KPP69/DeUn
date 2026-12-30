@@ -15,7 +15,7 @@
           "path": "$EXE/data"
         },
         {
-          "path": "$EXE/data/**"
+          "path": "$EXE/data/logs"
         }
       ]
     }

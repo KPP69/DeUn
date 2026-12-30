@@ -119,7 +119,7 @@ impl HyperliquidAdapter {
         });
         // Primary path: send signed action over the live private WS (`method: "post"`)
         // with a 3s timeout; seamlessly fall back to REST when WS is not connected.
-        if self.ws_rpc.is_connected() {
+        if self.ws_healthy() && self.ws_rpc.is_connected() {
             let req_id = self
                 .ws_rpc_seq
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -207,10 +207,10 @@ impl HyperliquidAdapter {
                         snippet
                     },
                 },
-                400 => VenueError::Rejected {
-                    code: Some(400),
+                400 | 422 => VenueError::Rejected {
+                    code: Some(i64::from(status.as_u16())),
                     msg: if snippet.is_empty() {
-                        "Hyperliquid 请求参数无效（HTTP 400）".to_string()
+                        format!("Hyperliquid 请求参数无效（HTTP {status}）")
                     } else {
                         snippet
                     },

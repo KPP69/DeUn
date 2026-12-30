@@ -694,17 +694,25 @@ fn query_minutes_batch(
     Ok(grouped)
 }
 
-/// Delete rows older than 90 days. Called once at startup; a failure
-/// only leaves old rows behind.
+/// Delete rows older than 90 days in bounded batches of 10,000 rows,
+/// releasing the SQLite mutex between batches so live trading writes are
+/// never starved.
 pub fn prune_old(db: &DataEngine) -> Result<(), String> {
+    const BATCH_LIMIT: usize = 10_000;
     let cutoff = now_ms() - RETENTION_MS;
-    let conn = db.lock();
-    conn.execute(
-        "DELETE FROM premium_minutes WHERE minute_ts < ?1",
-        rusqlite::params![cutoff],
-    )
-    .map_err(|e| format!("清理旧溢价分钟数据失败：{e}"))?;
-    drop(conn);
+    loop {
+        let deleted = {
+            let conn = db.lock();
+            conn.execute(
+                "DELETE FROM premium_minutes WHERE rowid IN (SELECT rowid FROM premium_minutes WHERE minute_ts < ?1 LIMIT ?2)",
+                rusqlite::params![cutoff, BATCH_LIMIT as i64],
+            )
+            .map_err(|e| format!("清理旧溢价分钟数据失败：{e}"))?
+        };
+        if deleted < BATCH_LIMIT {
+            break;
+        }
+    }
     cache_clear_db(db);
     Ok(())
 }

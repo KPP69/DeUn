@@ -871,10 +871,20 @@ fn evaluate_rotation_symbol_inner(
     } else {
         rate_a_1h_bps > 0.0
     };
+    let a_pays = if long_a {
+        rate_a_1h_bps > 0.0
+    } else {
+        rate_a_1h_bps < 0.0
+    };
     let b_receives = if long_a {
         rate_b_1h_bps > 0.0
     } else {
         rate_b_1h_bps < 0.0
+    };
+    let b_pays = if long_a {
+        rate_b_1h_bps < 0.0
+    } else {
+        rate_b_1h_bps > 0.0
     };
     let nft_a = inst_a.next_funding_time.filter(|&t| t > now_ms);
     let nft_b = inst_b.next_funding_time.filter(|&t| t > now_ms);
@@ -886,8 +896,8 @@ fn evaluate_rotation_symbol_inner(
     .flatten()
     .min();
     let pay_next_funding_ms = [
-        if !a_receives { nft_a } else { None },
-        if !b_receives { nft_b } else { None },
+        if a_pays { nft_a } else { None },
+        if b_pays { nft_b } else { None },
     ]
     .into_iter()
     .flatten()

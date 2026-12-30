@@ -70,17 +70,27 @@ fn record_dust_exempt(deps: &RunnerDeps, inst_id: &str, symbol: &str, excess: f6
         .insert(inst_id.to_string(), (symbol.to_string(), excess));
 }
 
+fn bump_key(inst_id: &str, account_id: &str, symbol: &str) -> (String, String, String) {
+    (
+        inst_id.to_string(),
+        account_id.to_string(),
+        symbol.to_ascii_uppercase(),
+    )
+}
+
 fn is_bump_tried(
     deps: &RunnerDeps,
     inst_id: &str,
+    account_id: &str,
     symbol: &str,
     naked_qty_abs: f64,
     step: f64,
 ) -> bool {
     let tol = 0.5 * step.max(1e-9);
-    crate::core::util::lock_recover(&deps.dust_bump_tried_qty)
-        .get(inst_id)
-        .is_some_and(|(s, tried_qty)| s.eq_ignore_ascii_case(symbol) && naked_qty_abs <= *tried_qty + tol)
+    let key = bump_key(inst_id, account_id, symbol);
+    crate::core::util::lock_recover(&deps.dust_bump_tried)
+        .get(&key)
+        .is_some_and(|tried_qty| naked_qty_abs <= *tried_qty + tol)
 }
 
 fn pause_on_bump_failure(
@@ -106,39 +116,24 @@ fn pause_on_bump_failure(
         .log("error", "策略", format!("[敞口补平] 策略 {} {alert}", inst.display_tag()));
 }
 
-/// Strict symbol-level single-shot guard for Step 5 non-`reduce_only` bump orders:
-/// returns `false` once a bump has already been attempted for `(inst_id, symbol)`
-/// (even if a partial bump fill enlarged `naked_qty_abs`), while updating
-/// `dust_bump_tried_qty` so `is_bump_tried` reflects the enlarged size.
+/// Atomic per-(inst_id, account_id, symbol) single-shot guard for Step 5
+/// non-`reduce_only` bump orders: returns `true` only on the first attempt,
+/// and monotonically tracks `max_tried_qty_abs` under a single lock.
 fn mark_bump_tried(
     deps: &RunnerDeps,
     inst_id: &str,
+    account_id: &str,
     symbol: &str,
     naked_qty_abs: f64,
     _step: f64,
 ) -> bool {
-    let already_bumped = deps
-        .dust_bump_tried
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get(inst_id)
-        .is_some_and(|s| s.eq_ignore_ascii_case(symbol));
-    {
-        let mut mq = crate::core::util::lock_recover(&deps.dust_bump_tried_qty);
-        let next_qty = match mq.get(inst_id) {
-            Some((s, prev)) if s.eq_ignore_ascii_case(symbol) => prev.max(naked_qty_abs),
-            _ => naked_qty_abs,
-        };
-        mq.insert(inst_id.to_string(), (symbol.to_string(), next_qty));
-    }
-    if already_bumped {
+    let key = bump_key(inst_id, account_id, symbol);
+    let mut m = crate::core::util::lock_recover(&deps.dust_bump_tried);
+    if let Some(prev) = m.get_mut(&key) {
+        *prev = prev.max(naked_qty_abs);
         return false;
     }
-    let mut m = deps
-        .dust_bump_tried
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    m.insert(inst_id.to_string(), symbol.to_string());
+    m.insert(key, naked_qty_abs);
     true
 }
 
@@ -351,12 +346,13 @@ fn signed_net_from_slice(positions: &[crate::core::types::LivePosition], sym: &s
 /// Apply an authoritative REST position snapshot directly into `SyncManager`,
 /// `EventBus`, and `OrderStore` if its start watermark (`fetched_at`) is still
 /// fresh relative to newer WS snapshots or fills.
+#[must_use]
 fn commit_authoritative_positions(
     exec: &ExecDeps,
     account_id: &str,
     positions: &[crate::core::types::LivePosition],
     fetched_at: Instant,
-) {
+) -> bool {
     if let Some(live) = exec.sync.replace_positions_if_fresh(
         account_id,
         positions.to_vec(),
@@ -365,6 +361,9 @@ fn commit_authoritative_positions(
     ) {
         exec.bus.publish(crate::bus::AppEvent::AccountLive(live));
         exec.orders.note_snapshot(account_id, fetched_at);
+        true
+    } else {
+        false
     }
 }
 
@@ -496,12 +495,11 @@ pub async fn reconcile_pair_immediately(
     let step_a = spec_for(&deps.exec, leg_a).map(|s| s.step_size).unwrap_or(0.0);
     let step_b = spec_for(&deps.exec, leg_b).map(|s| s.step_size).unwrap_or(0.0);
 
-    let fetched_at = Instant::now();
     let fetched = crate::reconcile::fetch_pair_positions_authoritative(&adapter_a, &adapter_b).await;
     adapter_a.wake_sync();
     adapter_b.wake_sync();
 
-    let Some((pos_a, pos_b)) = fetched else {
+    let Some((pos_a, pos_b, fetched_at)) = fetched else {
         deps.exec.bus.log(
             "warn",
             "策略",
@@ -518,8 +516,24 @@ pub async fn reconcile_pair_immediately(
         };
     };
 
-    commit_authoritative_positions(&deps.exec, &leg_a.account_id, &pos_a, fetched_at);
-    commit_authoritative_positions(&deps.exec, &leg_b.account_id, &pos_b, fetched_at);
+    let ok_a = commit_authoritative_positions(&deps.exec, &leg_a.account_id, &pos_a, fetched_at);
+    let ok_b = commit_authoritative_positions(&deps.exec, &leg_b.account_id, &pos_b, fetched_at);
+    if !ok_a || !ok_b {
+        deps.exec.bus.log(
+            "info",
+            "策略",
+            format!(
+                "[对账中] 策略 {} 拉仓期间收到更新的 WS 快照/成交水位线（A={ok_a}, B={ok_b}），本轮跳过补平避免基于旧仓位误单",
+                inst.display_tag()
+            ),
+        );
+        return ImmediateReconcileOutcome {
+            post_net_a: pre_net_a,
+            post_net_b: pre_net_b,
+            orders_terminal,
+            ..Default::default()
+        };
+    }
 
     let net_a = signed_net_from_slice(&pos_a, &leg_a.symbol);
     let mark_a = fallback_px_from_positions(&deps.exec, &pos_a, &leg_a.exchange_id, &leg_a.symbol);
@@ -1099,7 +1113,14 @@ async fn execute_anomaly_rescue(
                 AnomalyRescueOutcome::recovered(false, pa, pb, pxa, pxb)
             };
             let naked_step = spec_for(&deps.exec, naked_leg).map(|s| s.step_size).unwrap_or(0.0);
-            if is_bump_tried(deps, &inst.id, &naked_leg.symbol, naked_qty.abs(), naked_step) {
+            if is_bump_tried(
+                deps,
+                &inst.id,
+                &naked_leg.account_id,
+                &naked_leg.symbol,
+                naked_qty.abs(),
+                naked_step,
+            ) {
                 return AnomalyRescueOutcome::failed(false, net_a, net_b);
             }
             match rescue_orphan_with_base(&deps.exec, naked_leg, orig_side, naked_qty.abs(), fallback_px, &origin, policy.base_slippage_bps).await {
@@ -1109,7 +1130,14 @@ async fn execute_anomaly_rescue(
                     false,
                 ),
                 Err(e) if execution::is_min_notional_rejection(&e) => {
-                    if mark_bump_tried(deps, &inst.id, &naked_leg.symbol, naked_qty.abs(), naked_step) {
+                    if mark_bump_tried(
+                        deps,
+                        &inst.id,
+                        &naked_leg.account_id,
+                        &naked_leg.symbol,
+                        naked_qty.abs(),
+                        naked_step,
+                    ) {
                         match execution::bump_and_flatten_leg(
                             &deps.exec,
                             &execution::TopUpLegParams {
@@ -1336,7 +1364,14 @@ async fn execute_anomaly_rescue(
                 match rescue_orphan_with_base(&deps.exec, target.leg, side, qty, target.mark, origin, slip_bps).await {
                     Ok(info) => Ok(info),
                     Err(e) if execution::is_min_notional_rejection(&e) => {
-                        if mark_bump_tried(deps, inst_id, &target.leg.symbol, qty, target.step) {
+                        if mark_bump_tried(
+                            deps,
+                            inst_id,
+                            &target.leg.account_id,
+                            &target.leg.symbol,
+                            qty,
+                            target.step,
+                        ) {
                             execution::bump_and_flatten_leg(
                                 &deps.exec,
                                 &execution::TopUpLegParams {
@@ -1350,9 +1385,11 @@ async fn execute_anomaly_rescue(
                                     origin,
                                     slippage_bps: slip_bps,
                                 },
-                            ).await
+                            )
+                            .await
+                            .map_err(|bump_err| format!("bump_failed:{bump_err}"))
                         } else {
-                            Err(e)
+                            Err(format!("bump_failed:{e}"))
                         }
                     }
                     Err(e) => Err(e),
@@ -1364,13 +1401,22 @@ async fn execute_anomaly_rescue(
             );
             wake_both();
             let residual_signed = |net: f64, info: &crate::core::types::OrderInfo, step: f64| -> f64 {
+                use rust_decimal::prelude::ToPrimitive;
+                use rust_decimal::Decimal;
                 let filled = if info.filled_quantity.is_finite() && info.filled_quantity > 0.0 {
                     info.filled_quantity.min(net.abs())
                 } else {
                     0.0
                 };
-                let rem = (net.abs() - filled).max(0.0);
-                if rem <= step.max(1e-9) { 0.0 } else { rem.copysign(net) }
+                let rem_dec = (crate::core::precision::to_decimal(net.abs())
+                    - crate::core::precision::to_decimal(filled))
+                .max(Decimal::ZERO);
+                let rem = rem_dec.to_f64().unwrap_or(0.0);
+                if crate::core::precision::is_order_flat(rem, step) {
+                    0.0
+                } else {
+                    rem.copysign(net)
+                }
             };
             match (&ra, &rb) {
                 (Ok(ia), Ok(ib)) => {
@@ -1403,6 +1449,14 @@ async fn execute_anomaly_rescue(
                     let px_b = rb.as_ref().ok().and_then(positive_fill_px);
                     let ea = ra.as_ref().err().map(|s| s.as_str()).unwrap_or("已平");
                     let eb = rb.as_ref().err().map(|s| s.as_str()).unwrap_or("已平");
+                    if ea.starts_with("bump_failed:") || eb.starts_with("bump_failed:") {
+                        let detail = format!(
+                            "A={}, B={}",
+                            ea.trim_start_matches("bump_failed:"),
+                            eb.trim_start_matches("bump_failed:")
+                        );
+                        pause_on_bump_failure(deps, inst, rem_a, rem_b, &detail);
+                    }
                     rlog("error", format!("[敞口补平] 策略 {} {context_tag}同向双边敞口（A={}, B={}）本次平仓未完全成功（A={ea}, B={eb}；剩余 A={}, B={}），下轮持续自动重试", inst.display_tag(), fmt(net_a), fmt(net_b), fmt(rem_a), fmt(rem_b)));
                     AnomalyRescueOutcome {
                         px_a,
@@ -1533,7 +1587,7 @@ pub(crate) async fn check_holding_orphan_with_policy(
                 (leg_a, net_a)
             };
             let step = spec_for(&deps.exec, leg).map(|s| s.step_size).unwrap_or(0.0);
-            if is_bump_tried(deps, &inst.id, &leg.symbol, net.abs(), step) {
+            if is_bump_tried(deps, &inst.id, &leg.account_id, &leg.symbol, net.abs(), step) {
                 return true;
             }
         }
@@ -1572,8 +1626,7 @@ pub(crate) async fn check_holding_orphan_with_policy(
     ) else {
         return false;
     };
-    let fetched_at = Instant::now();
-    let (rest_pos_a, rest_pos_b) =
+    let (rest_pos_a, rest_pos_b, fetched_at) =
         match crate::reconcile::fetch_pair_positions_authoritative_opt(&adapter_a, &adapter_b).await
         {
             Ok(pair) => pair,
@@ -1593,11 +1646,24 @@ pub(crate) async fn check_holding_orphan_with_policy(
                 return true;
             }
         };
-    if let Some(ref pos_a) = rest_pos_a {
-        commit_authoritative_positions(&deps.exec, &leg_a.account_id, pos_a, fetched_at);
-    }
-    if let Some(ref pos_b) = rest_pos_b {
-        commit_authoritative_positions(&deps.exec, &leg_b.account_id, pos_b, fetched_at);
+    let ok_a = rest_pos_a
+        .as_ref()
+        .map(|pos_a| commit_authoritative_positions(&deps.exec, &leg_a.account_id, pos_a, fetched_at))
+        .unwrap_or(true);
+    let ok_b = rest_pos_b
+        .as_ref()
+        .map(|pos_b| commit_authoritative_positions(&deps.exec, &leg_b.account_id, pos_b, fetched_at))
+        .unwrap_or(true);
+    if !ok_a || !ok_b {
+        deps.exec.bus.log(
+            "info",
+            "策略",
+            format!(
+                "[敞口补平] 策略 {} 拉仓期间收到更新的 WS 水位线（A={ok_a}, B={ok_b}），本轮跳过补平等待下一周期核对",
+                inst.display_tag()
+            ),
+        );
+        return true;
     }
 
     let now2 = now_ms();
@@ -1744,17 +1810,19 @@ mod dust_tests {
         };
         let deps = RunnerDeps::new(exec, db, std::sync::Arc::new(std::sync::Mutex::new(Default::default())));
         let step = 0.001;
-        // First mark records (symbol, tried_qty_abs).
-        assert!(mark_bump_tried(&deps, "s1", "BTC", 0.01, step));
+        // First mark records (inst_id, account_id, symbol) -> tried_qty_abs.
+        assert!(mark_bump_tried(&deps, "s1", "acc-a", "BTC", 0.01, step));
         // Same or smaller qty (within 0.5 * step tolerance) short-circuits unconditionally.
-        assert!(is_bump_tried(&deps, "s1", "BTC", 0.01, step));
-        assert!(is_bump_tried(&deps, "s1", "BTC", 0.0104, step));
-        assert!(is_bump_tried(&deps, "s1", "BTC", 0.005, step));
+        assert!(is_bump_tried(&deps, "s1", "acc-a", "BTC", 0.01, step));
+        assert!(is_bump_tried(&deps, "s1", "acc-a", "BTC", 0.0104, step));
+        assert!(is_bump_tried(&deps, "s1", "acc-a", "BTC", 0.005, step));
+        // Different account is independent (SameDirection multi-leg safety).
+        assert!(!is_bump_tried(&deps, "s1", "acc-b", "BTC", 0.01, step));
         // Duplicate mark for <= tried_qty returns false.
-        assert!(!mark_bump_tried(&deps, "s1", "BTC", 0.01, step));
+        assert!(!mark_bump_tried(&deps, "s1", "acc-a", "BTC", 0.01, step));
         // Materially larger qty (> tried_qty + 0.5 * step) is NOT suppressed.
-        assert!(!is_bump_tried(&deps, "s1", "BTC", 0.02, step));
-        assert!(!is_bump_tried(&deps, "s1", "ETH", 0.01, step));
+        assert!(!is_bump_tried(&deps, "s1", "acc-a", "BTC", 0.02, step));
+        assert!(!is_bump_tried(&deps, "s1", "acc-a", "ETH", 0.01, step));
     }
 
     #[test]
@@ -1793,9 +1861,9 @@ mod dust_tests {
         assert!(is_dust_exempt(&deps, "s-case", "Btc-Usd", 0.005, step));
         assert!(!is_dust_exempt(&deps, "s-case", "eth-usd", 0.005, step));
 
-        assert!(mark_bump_tried(&deps, "s-case", "SOL-PERP", 0.01, step));
-        assert!(is_bump_tried(&deps, "s-case", "sol-perp", 0.01, step));
-        assert!(is_bump_tried(&deps, "s-case", "Sol-Perp", 0.0104, step));
-        assert!(!is_bump_tried(&deps, "s-case", "eth-perp", 0.01, step));
+        assert!(mark_bump_tried(&deps, "s-case", "acc-a", "SOL-PERP", 0.01, step));
+        assert!(is_bump_tried(&deps, "s-case", "acc-a", "sol-perp", 0.01, step));
+        assert!(is_bump_tried(&deps, "s-case", "acc-a", "Sol-Perp", 0.0104, step));
+        assert!(!is_bump_tried(&deps, "s-case", "acc-a", "eth-perp", 0.01, step));
     }
 }

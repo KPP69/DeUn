@@ -486,13 +486,32 @@ impl MarketCatalog {
             }
             drop(id_idx);
             drop(data);
-            if !removed.is_empty() || !clear_enriched_syms.is_empty() {
+            let fresh_bbo_syms: Vec<String> = {
+                let data_r = self.data.read().unwrap_or_else(|e| e.into_inner());
+                data_r
+                    .get(exchange_id)
+                    .map(|b| {
+                        b.values()
+                            .filter(|r| {
+                                r.bid_px.is_some_and(|p| p.is_finite() && p > 0.0)
+                                    && r.ask_px.is_some_and(|p| p.is_finite() && p > 0.0)
+                            })
+                            .map(|r| r.symbol.clone())
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            };
+            if !removed.is_empty() || !clear_enriched_syms.is_empty() || !fresh_bbo_syms.is_empty() {
                 let mut ts_map = self.enriched_at.write().unwrap_or_else(|e| e.into_inner());
+                let now_inst = Instant::now();
                 for sym in &removed {
                     ts_map.remove(&(exchange_id.to_string(), (*sym).to_string()));
                 }
                 for sym in clear_enriched_syms {
                     ts_map.remove(&(exchange_id.to_string(), sym));
+                }
+                for sym in fresh_bbo_syms {
+                    ts_map.insert((exchange_id.to_string(), sym), now_inst);
                 }
             }
             self.version
@@ -1220,9 +1239,22 @@ impl MarketCatalog {
         market_id: u64,
         tick_size: f64,
     ) -> bool {
+        self.update_tick_and_step_by_market_id(exchange_id, market_id, tick_size, None)
+    }
+
+    /// W3-3: Atomically update `tick_size` and optional `step_size` for `(exchange_id, market_id)`
+    /// (preserves `tick_size * step_size == 1 / scale` across Arch `lot` updates).
+    pub fn update_tick_and_step_by_market_id(
+        &self,
+        exchange_id: &str,
+        market_id: u64,
+        tick_size: f64,
+        step_size: Option<f64>,
+    ) -> bool {
         if !tick_size.is_finite() || tick_size <= 0.0 {
             return false;
         }
+        let valid_step = step_size.filter(|s| s.is_finite() && *s > 0.0);
         let Some(sym) = self.symbol_for_market_id(exchange_id, market_id) else {
             return false;
         };
@@ -1230,10 +1262,14 @@ impl MarketCatalog {
         let Some(row) = data.get_mut(exchange_id).and_then(|bucket| bucket.get_mut(&sym)) else {
             return false;
         };
-        if row.tick_size == Some(tick_size) {
+        let step_changed = valid_step.is_some_and(|s| row.step_size != Some(s));
+        if row.tick_size == Some(tick_size) && !step_changed {
             return false;
         }
         row.tick_size = Some(tick_size);
+        if let Some(step) = valid_step {
+            row.step_size = Some(step);
+        }
         self.version
             .fetch_add(1, std::sync::atomic::Ordering::Release);
         true

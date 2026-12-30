@@ -644,25 +644,55 @@ pub(crate) async fn execute(
             } else {
                 0.0
             };
-            deps.pair_leases.update_top_bid_at(
-                &inst.leg_a.account_id,
-                &inst.leg_b.account_id,
-                crate::strategy::arbiter::LeaseBidInput {
-                    strategy_id: &inst.id,
-                    kind: &inst.kind,
-                    symbol: &symbol_key,
-                    score: spr_usd_per_h,
-                    vol_usd_per_h,
-                    pair_margin_usd: 2.0 * margin_per_leg,
-                    actionable_now: master_on && !inst.record_only,
-                },
-                now,
-            );
+            let can_bid = master_on
+                && !inst.record_only
+                && !live_a.degraded
+                && !live_b.degraded
+                && deps
+                    .spread_guard
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .symbol_cooldown_remaining_ms(&inst.id, &symbol_key, now)
+                    .is_none()
+                && check_opening_rate_gates(deps, inst, Some(&live_a), Some(&live_b), now).is_none()
+                && inst.params.leverage_a > 0.0
+                && inst.params.leverage_b > 0.0
+                && !super::auto_pool::insufficient_margin_with_reservations(
+                    &deps.margin_res,
+                    &live_a,
+                    ia.quantity * ia.price / inst.params.leverage_a,
+                    &live_b,
+                    ib.quantity * ib.price / inst.params.leverage_b,
+                );
+            if can_bid {
+                deps.pair_leases.update_top_bid_at(
+                    &inst.leg_a.account_id,
+                    &inst.leg_b.account_id,
+                    crate::strategy::arbiter::LeaseBidInput {
+                        strategy_id: &inst.id,
+                        kind: &inst.kind,
+                        symbol: &symbol_key,
+                        score: spr_usd_per_h,
+                        vol_usd_per_h,
+                        pair_margin_usd: 2.0 * margin_per_leg,
+                        actionable_now: true,
+                    },
+                    now,
+                );
+            } else {
+                deps.pair_leases.clear_bid(
+                    &inst.leg_a.account_id,
+                    &inst.leg_b.account_id,
+                    &inst.id,
+                );
+            }
         }
         if live_a.degraded {
+            deps.pair_leases.clear_bid(&inst.leg_a.account_id, &inst.leg_b.account_id, &inst.id);
             return skip(deps, inst, "A 腿账户数据降级，不开新仓");
         }
         if live_b.degraded {
+            deps.pair_leases.clear_bid(&inst.leg_a.account_id, &inst.leg_b.account_id, &inst.id);
             return skip(deps, inst, "B 腿账户数据降级，不开新仓");
         }
         if let Some(rem_ms) = deps
@@ -671,10 +701,12 @@ pub(crate) async fn execute(
             .unwrap_or_else(|e| e.into_inner())
             .symbol_cooldown_remaining_ms(&inst.id, &symbol_key, now)
         {
+            deps.pair_leases.clear_bid(&inst.leg_a.account_id, &inst.leg_b.account_id, &inst.id);
             let rem_s = (rem_ms as f64 / 1000.0).ceil() as i64;
             return skip(deps, inst, &format!("连续 {} 次未成交/敞口补平，策略冷却中（剩余 {rem_s} 秒）", rate_guard::COOLDOWN_STRIKE_THRESHOLD));
         }
         if let Some(reason) = check_opening_rate_gates(deps, inst, Some(&live_a), Some(&live_b), now) {
+            deps.pair_leases.clear_bid(&inst.leg_a.account_id, &inst.leg_b.account_id, &inst.id);
             return skip(deps, inst, &reason);
         }
     }
@@ -810,6 +842,12 @@ pub(crate) async fn execute(
                 inst.params.midline_bps,
             )
         });
+    if deps
+        .get_or_create_cancel_flag(&inst.id)
+        .load(std::sync::atomic::Ordering::Acquire)
+    {
+        return;
+    }
     let (ra, rb) = tokio::join!(
         execution::place_order(&deps.exec, to_exec_intent(&inst.leg_a, ia, &origin, is_closing)),
         execution::place_order(&deps.exec, to_exec_intent(&inst.leg_b, ib, &origin, is_closing)),
@@ -1136,6 +1174,12 @@ pub(crate) async fn execute(
             "info",
             format!("[未成交] 策略 {} 本轮双腿均未成交", inst.display_tag()),
         );
+    }
+    if (zero_fill_miss || (!is_closing && triggered_rescue && matched == 0.0))
+        && reconcile_snapshot_ok
+        && reconcile_recovered
+    {
+        crate::strategy::common::try_release_lease_if_confirmed_flat(deps, inst);
     }
     if !had_transient_pause && !is_closing && (zero_fill_miss || triggered_rescue) {
         record_miss_strike(deps, inst, &symbol_key, now);

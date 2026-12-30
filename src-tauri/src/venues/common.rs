@@ -233,7 +233,13 @@ impl CoolDownBucket {
             (Some(prev_until), prev_code) if now < prev_until => {
                 let prev_rl = matches!(prev_code, Some(418) | Some(429));
                 let new_rl = matches!(code, Some(418) | Some(429));
-                let kept_code = if prev_rl && !new_rl { prev_code } else { code };
+                let kept_code = if prev_code == Some(418) {
+                    Some(418)
+                } else if prev_rl && !new_rl {
+                    prev_code
+                } else {
+                    code
+                };
                 (prev_until.max(new_until), kept_code)
             }
             _ => (new_until, code),
@@ -700,6 +706,7 @@ impl WsRpcHub {
     }
 
     /// Attach a fresh WS outbound channel when a private WS session connects.
+    #[allow(dead_code)]
     pub(crate) fn attach(&self, tx: mpsc::UnboundedSender<String>) {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         guard.tx = Some(tx);
@@ -707,7 +714,6 @@ impl WsRpcHub {
     }
 
     /// Attach both normal and urgent (cancel / reduce-only) outbound WS channels.
-    #[allow(dead_code)]
     pub(crate) fn attach_with_priority(
         &self,
         normal_tx: mpsc::UnboundedSender<String>,
@@ -1049,6 +1055,7 @@ mod tests {
                     live: None,
                     orders: None,
                     rest_ok: None,
+                    ws_pushes_positions: true,
                 },
                 || true, // healthy WS: 30s cadence won't fire on its own
                 |_force| {
@@ -2153,6 +2160,9 @@ impl VenueBase {
         F: FnMut(&crate::core::types::TradeInfo, Instant),
     {
         let ws_healthy = self.ws_healthy();
+        let ws_pushes_positions = sync
+            .and_then(|s| s.adapter(&self.account_id))
+            .is_none_or(|a| a.ws_pushes_position_snapshots());
         // Intentionally scoped per call / per WS frame (not persistent on self):
         // reconnecting replays the same anonymous fills in the same frame order,
         // so resetting occurrences per frame preserves reconnect replay idempotency
@@ -2205,7 +2215,7 @@ impl VenueBase {
             if !is_snapshot && delta > 1e-12 && self.orders.fill_fresh(&self.account_id, recv) {
                 any_applied = true;
                 on_applied(f, recv);
-                if !ws_healthy {
+                if !(ws_healthy && ws_pushes_positions) {
                     if let Some(sync) = sync {
                         if let Some(live) =
                             sync.apply_fill(&self.account_id, &f.symbol, &f.side, delta, f.price)
@@ -2432,12 +2442,13 @@ async fn run_private_ws_once<H: PrivateWsHandler>(
             .await
             .map_err(|e| (format!("账户 WS 订阅失败：{e}"), false))?;
     }
-    let mut rpc_rx = if let Some(rpc) = h.ws_rpc_hub() {
+    let (mut rpc_rx, mut urgent_rx) = if let Some(rpc) = h.ws_rpc_hub() {
         let (tx, rx) = mpsc::unbounded_channel::<String>();
-        rpc.attach(tx);
-        Some(rx)
+        let (utx, urx) = mpsc::unbounded_channel::<String>();
+        rpc.attach_with_priority(tx, utx);
+        (Some(rx), Some(urx))
     } else {
-        None
+        (None, None)
     };
     if attempt == 0 {
         h.ws_log("info", format!("[私有 WS] {} 已连接", h.ws_account_tag()));
@@ -2519,11 +2530,35 @@ async fn run_private_ws_once<H: PrivateWsHandler>(
                 }
             }
             outbound = async {
+                match urgent_rx.as_mut() {
+                    Some(rx) => rx.recv().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                if let Some(frame) = outbound {
+                    if let Err(e) = crate::net::ws::ws_send_timeout(&mut ws, Message::Text(frame.into())).await {
+                        detach(&format!("{venue} 私有 WS 紧急 RPC 发送超时"));
+                        return Err((format!("账户 WS 紧急 RPC 发送失败：{e}"), false));
+                    }
+                } else {
+                    urgent_rx = None;
+                }
+            }
+            outbound = async {
                 match rpc_rx.as_mut() {
                     Some(rx) => rx.recv().await,
                     None => std::future::pending().await,
                 }
             } => {
+                // Always prioritize any queued urgent frame before sending a normal frame.
+                if let Some(urx) = urgent_rx.as_mut() {
+                    while let Ok(uframe) = urx.try_recv() {
+                        if let Err(e) = crate::net::ws::ws_send_timeout(&mut ws, Message::Text(uframe.into())).await {
+                            detach(&format!("{venue} 私有 WS 紧急 RPC 发送超时"));
+                            return Err((format!("账户 WS 紧急 RPC 发送失败：{e}"), false));
+                        }
+                    }
+                }
                 if let Some(frame) = outbound {
                     if let Err(e) = crate::net::ws::ws_send_timeout(&mut ws, Message::Text(frame.into())).await {
                         detach(&format!("{venue} 私有 WS RPC 发送超时"));
@@ -2555,17 +2590,26 @@ async fn run_private_ws_once<H: PrivateWsHandler>(
             }
             _ = health_tick.tick() => {
                 h.ws_health_tick();
-                let (zombie, silence_secs) = {
+                let (zombie, degraded, silence_secs) = {
                     let st = h
                         .ws_state_lock()
                         .lock()
                         .unwrap_or_else(|e| e.into_inner());
-                    (st.is_zombie_at(Instant::now()), st.silence_disconnect.as_secs())
+                    (
+                        st.is_zombie_at(Instant::now()),
+                        st.degraded,
+                        st.silence_disconnect.as_secs(),
+                    )
                 };
                 if zombie {
                     detach(&format!("{venue} 私有 WS 僵尸连接重连"));
                     crate::net::ws::ws_close_timeout(&mut ws).await;
                     return Err((format!("账户 WS {silence_secs} 秒无帧，主动重连"), false));
+                }
+                if degraded && h.ws_rpc_hub().is_some_and(|r| r.is_connected()) {
+                    detach(&format!("{venue} 私有 WS 已降级，释放写通道并切换 REST"));
+                    crate::net::ws::ws_close_timeout(&mut ws).await;
+                    return Err(("账户 WS 降级，主动重连恢复写通道".to_string(), false));
                 }
             }
             _ = async {

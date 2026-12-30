@@ -164,6 +164,18 @@ pub fn signal_strategy_cancel(strategy_id: &str) {
     });
 }
 
+/// W2-4: Signal cooperative cancellation across ALL tracked strategies simultaneously
+/// (invoked on application exit so in-flight Maker loops abort and cancel resting orders
+/// well within the 7s shutdown drain window).
+pub fn signal_all_strategies_cancel() {
+    let map = crate::core::util::lock_recover(strategy_control_state());
+    for entry in map.values() {
+        if let Some(flag) = &entry.cancel {
+            flag.store(true, std::sync::atomic::Ordering::Release);
+        }
+    }
+}
+
 /// Atomically increment `cancel_waiters`, signal `cancel_flag = true`, AND return
 /// the current control epoch under the same lock. Must be paired with
 /// `release_strategy_cancel_waiter`.
@@ -447,6 +459,9 @@ pub use super::round_tracker::OpenRound;
 type AutoLeasePair = [(String, String); 2];
 type AutoLeaseMap = HashMap<String, AutoLeasePair>;
 
+/// Step 5 single-shot guard map: `(strategy_id, account_id, symbol_upper) -> max_tried_qty_abs`.
+pub type DustBumpTriedMap = Arc<Mutex<HashMap<(String, String, String), f64>>>;
+
 pub struct RunnerDeps {
     pub exec: ExecDeps,
     pub db: Arc<DataEngine>,
@@ -476,11 +491,9 @@ pub struct RunnerDeps {
     /// populated only after both Step 1 (heavy-leg reduce) and Step 2 (lighter-leg top-up)
     /// fail due to exchange minimum-notional limits, preventing infinite retry loops.
     pub dust_exempt: Arc<Mutex<HashMap<String, (String, f64)>>>,
-    /// Step 5 single-shot guard (`strategy_id -> symbol`) for naked dust bump-and-flatten.
-    /// Kept as `String` for `AppState` ABI compatibility; quantity guard lives in `dust_bump_tried_qty`.
-    pub dust_bump_tried: Arc<Mutex<HashMap<String, String>>>,
-    /// Step 5 single-shot guard with tried quantity (`strategy_id -> (symbol, tried_qty_abs)`).
-    pub dust_bump_tried_qty: Arc<Mutex<HashMap<String, (String, f64)>>>,
+    /// Step 5 single-shot guard (`(strategy_id, account_id, symbol_upper) -> max_tried_qty_abs`)
+    /// for naked dust bump-and-flatten.
+    pub dust_bump_tried: DustBumpTriedMap,
     /// Strategy 1 (`spread`) rate-budget, 429/margin 10s pause, and 3-strike symbol cooldown.
     pub spread_guard: Arc<Mutex<super::spread::rate_guard::SpreadGuard>>,
     /// Strategy 2 (`rotation`) shared in-memory state/ring/persistence-dedup cache.
@@ -507,7 +520,6 @@ impl RunnerDeps {
             auto_leases: Default::default(),
             dust_exempt: Default::default(),
             dust_bump_tried: Default::default(),
-            dust_bump_tried_qty: Default::default(),
             spread_guard: Default::default(),
             rotation_cache: super::rotation::RotationRuntimeCache::new(),
             pair_leases: super::arbiter::PairLeaseManager::new(),
@@ -524,8 +536,8 @@ impl RunnerDeps {
 /// return flat or when the strategy is disabled / its actor exits).
 pub(crate) fn clear_dust_state(deps: &RunnerDeps, strategy_id: &str) {
     crate::core::util::lock_recover(&deps.dust_exempt).remove(strategy_id);
-    crate::core::util::lock_recover(&deps.dust_bump_tried).remove(strategy_id);
-    crate::core::util::lock_recover(&deps.dust_bump_tried_qty).remove(strategy_id);
+    crate::core::util::lock_recover(&deps.dust_bump_tried)
+        .retain(|(id, _, _), _| id != strategy_id);
 }
 
 pub(crate) struct AutoLeaseGuard {
@@ -940,14 +952,31 @@ pub fn reconcile_disabled_lease_holders(deps: &RunnerDeps, instances: &[Strategy
         return;
     }
     for (key, lease) in active_leases {
+        if matches!(
+            lease.phase,
+            super::arbiter::LeasePhase::Pending | super::arbiter::LeasePhase::Settling
+        ) {
+            continue;
+        }
+        let round_lock = strategy_round_lock(&lease.owner_strategy_id);
+        let Ok(_round_guard) = round_lock.try_lock() else {
+            continue;
+        };
+        let Some((acc_a, acc_b)) = key.split_once('|') else {
+            continue;
+        };
         let Some(inst) = instances.iter().find(|s| s.id == lease.owner_strategy_id) else {
             // Deleted/removed config MUST still fail closed and pass verify_confirmed_flat
             // before releasing a held lease so an orphan position can never deadlock or double-open.
-            let Some((acc_a, acc_b)) = key.split_once('|') else {
-                continue;
-            };
             let live_a = deps.exec.sync.get_live(acc_a);
             let live_b = deps.exec.sync.get_live(acc_b);
+            let (sym_a, sym_b, step_a, step_b) =
+                super::common::resolve_lease_symbols_and_steps_by_accounts(
+                    &deps.exec.catalog,
+                    live_a.as_ref(),
+                    live_b.as_ref(),
+                    &lease.symbol,
+                );
             let origin = format!("strategy:{}", lease.owner_strategy_id);
             let has_inflight = deps.exec.orders.has_active_for_origin(&origin);
             let has_unresolved = deps.exec.orders.has_any_unresolved_for_origin(&origin);
@@ -956,12 +985,12 @@ pub fn reconcile_disabled_lease_holders(deps: &RunnerDeps, instances: &[Strategy
                     acc_a,
                     acc_b,
                     strategy_id: &lease.owner_strategy_id,
-                    sym_a: &lease.symbol,
-                    sym_b: &lease.symbol,
+                    sym_a: &sym_a,
+                    sym_b: &sym_b,
                     live_a: live_a.as_ref(),
                     live_b: live_b.as_ref(),
-                    step_a: 0.0,
-                    step_b: 0.0,
+                    step_a,
+                    step_b,
                     has_inflight_order: has_inflight,
                     has_unresolved_for_origin: has_unresolved,
                 },
@@ -970,24 +999,40 @@ pub fn reconcile_disabled_lease_holders(deps: &RunnerDeps, instances: &[Strategy
             }
             continue;
         };
-        if inst.enabled {
+        let pair_matches =
+            super::pairs::canonical_pair_key(&inst.leg_a.account_id, &inst.leg_b.account_id) == key;
+        if inst.enabled && !inst.record_only && pair_matches {
             continue;
         }
-        let (sym_a, sym_b, step_a, step_b) = super::resolve_flat_check_symbols_and_steps(
-            &deps.db,
-            &deps.exec.catalog,
-            inst,
-            &lease.symbol,
-        );
-        let live_a = deps.exec.sync.get_live(&inst.leg_a.account_id);
-        let live_b = deps.exec.sync.get_live(&inst.leg_b.account_id);
+        let live_a = deps.exec.sync.get_live(acc_a);
+        let live_b = deps.exec.sync.get_live(acc_b);
+        let (sym_a, sym_b, step_a, step_b) = if pair_matches {
+            let (sa, sb, sta, stb) = super::resolve_flat_check_symbols_and_steps(
+                &deps.db,
+                &deps.exec.catalog,
+                inst,
+                &lease.symbol,
+            );
+            if inst.leg_a.account_id == acc_a {
+                (sa, sb, sta, stb)
+            } else {
+                (sb, sa, stb, sta)
+            }
+        } else {
+            super::common::resolve_lease_symbols_and_steps_by_accounts(
+                &deps.exec.catalog,
+                live_a.as_ref(),
+                live_b.as_ref(),
+                &lease.symbol,
+            )
+        };
         let origin = format!("strategy:{}", inst.id);
         let has_inflight = deps.exec.orders.has_active_for_origin(&origin);
         let has_unresolved = deps.exec.orders.has_any_unresolved_for_origin(&origin);
         if let Some(proof) = super::arbiter::verify_confirmed_flat(
             super::arbiter::FlatCheckInput {
-                acc_a: &inst.leg_a.account_id,
-                acc_b: &inst.leg_b.account_id,
+                acc_a,
+                acc_b,
                 strategy_id: &inst.id,
                 sym_a: &sym_a,
                 sym_b: &sym_b,
@@ -1068,6 +1113,7 @@ pub async fn run(deps: RunnerDeps) {
         tokio::pin!(cfg_notified);
         cfg_notified.as_mut().enable();
         tokio::select! {
+            _ = deps.shutdown.wait_stopping() => break,
             _ = cfg_notified => {}
             _ = sync_tick.tick() => {}
         }
@@ -1667,7 +1713,7 @@ pub async fn close_strategy_positions_with_context(
         }
         _ => None,
     };
-    let Some((pa, pb)) = auth_pos else {
+    let Some((pa, pb, _)) = auth_pos else {
         return Err("查仓失败，请稍后重试手动平仓".to_string());
     };
     let (net_a, net_b) = (

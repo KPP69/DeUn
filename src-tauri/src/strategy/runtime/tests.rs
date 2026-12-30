@@ -180,7 +180,7 @@ async fn inflight_order_blocks_the_next_fire() {
 
 #[tokio::test]
 async fn filled_or_canceled_order_unblocks_firing() {
-    let now = now_ms();
+    let now = now_ms() - 7_000;
     let h = harness(now).await;
     *h.fake_a.cancel_status_override.lock().unwrap_or_else(|e| e.into_inner()) = Some(OrderStatus::Open);
     *h.fake_b.cancel_status_override.lock().unwrap_or_else(|e| e.into_inner()) = Some(OrderStatus::Open);

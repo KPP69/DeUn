@@ -115,3 +115,112 @@ pub fn try_release_lease_if_confirmed_flat(deps: &RunnerDeps, inst: &StrategyIns
         deps.pair_leases.release_to_settling_if_confirmed_flat(proof, crate::core::util::now_ms());
     }
 }
+
+/// Resolve per-leg native symbols and step sizes for an arbitrary `(acc_a, acc_b)` lease
+/// using live exchange IDs and catalog metadata (handles deleted strategies or account-changed
+/// strategies where `inst.leg_a/leg_b` no longer match the lease key).
+pub fn resolve_lease_symbols_and_steps_by_accounts(
+    catalog: &crate::market::catalog::MarketCatalog,
+    live_a: Option<&crate::core::types::AccountLive>,
+    live_b: Option<&crate::core::types::AccountLive>,
+    base_symbol: &str,
+) -> (String, String, f64, f64) {
+    let resolve_leg = |live: Option<&crate::core::types::AccountLive>| -> (String, f64) {
+        let Some(lv) = live else {
+            return (base_symbol.to_string(), 0.0);
+        };
+        if base_symbol.trim().is_empty() {
+            return (String::new(), 0.0);
+        }
+        let ex = lv.adapter_id.as_str();
+        let sym = if let Some(inst) = catalog.get_exact(ex, base_symbol) {
+            inst.symbol
+        } else if let Some(prefix) = crate::venues::by_id(ex).and_then(|v| v.symbol_prefix()) {
+            let trimmed = base_symbol.trim();
+            if trimmed.to_ascii_lowercase().starts_with(&prefix.to_ascii_lowercase()) {
+                trimmed.to_string()
+            } else {
+                format!("{prefix}{trimmed}")
+            }
+        } else {
+            base_symbol.to_string()
+        };
+        let step = catalog
+            .get_exact(ex, &sym)
+            .and_then(|i| i.step_size)
+            .filter(|s| s.is_finite() && *s > 0.0)
+            .unwrap_or(0.0);
+        (sym, step)
+    };
+    let (sym_a, step_a) = resolve_leg(live_a);
+    let (sym_b, step_b) = resolve_leg(live_b);
+    (sym_a, sym_b, step_a, step_b)
+}
+
+/// Safe fail-closed lease release for strategy delete / leg-change / dry-run / manual close.
+/// Never bypasses `verify_confirmed_flat`: if either leg still holds a position, has in-flight
+/// or unresolved orders, or is degraded/disconnected, retains the lease for background reconciliation.
+pub fn try_release_strategy_lease_if_flat(
+    db: &crate::data_engine::DataEngine,
+    exec: &crate::execution::ExecDeps,
+    pair_leases: &crate::strategy::arbiter::PairLeaseManager,
+    inst_opt: Option<&StrategyInstance>,
+    strategy_id: &str,
+) -> bool {
+    let Some((key, lease)) = pair_leases.find_lease_for_strategy(strategy_id) else {
+        return true;
+    };
+    let Some((acc_a, acc_b)) = key.split_once('|') else {
+        return false;
+    };
+    let live_a = exec.sync.get_live(acc_a);
+    let live_b = exec.sync.get_live(acc_b);
+    let origin = format!("strategy:{strategy_id}");
+    let has_inflight = exec.orders.has_active_for_origin(&origin);
+    let has_unresolved = exec.orders.has_any_unresolved_for_origin(&origin);
+    let (sym_a, sym_b, step_a, step_b) = match inst_opt {
+        Some(inst)
+            if crate::strategy::pairs::canonical_pair_key(
+                &inst.leg_a.account_id,
+                &inst.leg_b.account_id,
+            ) == key =>
+        {
+            let (sa, sb, sta, stb) =
+                resolve_flat_check_symbols_and_steps(db, &exec.catalog, inst, &lease.symbol);
+            if inst.leg_a.account_id == acc_a {
+                (sa, sb, sta, stb)
+            } else {
+                (sb, sa, stb, sta)
+            }
+        }
+        _ => resolve_lease_symbols_and_steps_by_accounts(
+            &exec.catalog,
+            live_a.as_ref(),
+            live_b.as_ref(),
+            &lease.symbol,
+        ),
+    };
+    if let Some(proof) = verify_confirmed_flat(FlatCheckInput {
+        acc_a,
+        acc_b,
+        strategy_id,
+        sym_a: &sym_a,
+        sym_b: &sym_b,
+        live_a: live_a.as_ref(),
+        live_b: live_b.as_ref(),
+        step_a,
+        step_b,
+        has_inflight_order: has_inflight,
+        has_unresolved_for_origin: has_unresolved,
+    }) {
+        pair_leases.release_if_confirmed_flat(proof)
+    } else {
+        tracing::warn!(
+            strategy_id = %strategy_id,
+            pair_key = %key,
+            symbol = %lease.symbol,
+            "策略租约核销暂缓：账户降级、存在持仓或在途未决订单，保留租约交后台对账确认空仓后自动释放"
+        );
+        false
+    }
+}

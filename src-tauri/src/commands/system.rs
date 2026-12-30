@@ -504,18 +504,23 @@ pub fn get_proxy() -> ProxyState {
 /// reconnects public & private WS streams, and clears catalog error backoffs
 /// so all connected adapters pick up the new proxy immediately.
 #[tauri::command]
-pub fn set_proxy(state: State<'_, Arc<AppState>>, url: String) -> Result<ProxyState, String> {
-    let trimmed = url.trim();
-    crate::net::proxy::write_proxy_file(if trimmed.is_empty() {
-        None
-    } else {
-        Some(trimmed)
-    })?;
-    crate::net::reset_http_client();
-    state.streams.reconnect_all();
-    state.sync.reconnect_all_ws();
-    state.catalog.clear_error_backoffs();
-    Ok(build_proxy_state())
+pub async fn set_proxy(state: State<'_, Arc<AppState>>, url: String) -> Result<ProxyState, String> {
+    let st = Arc::clone(state.inner());
+    tokio::task::spawn_blocking(move || {
+        let trimmed = url.trim();
+        crate::net::proxy::write_proxy_file(if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed)
+        })?;
+        crate::net::reset_http_client();
+        st.streams.reconnect_all();
+        st.sync.reconnect_all_ws();
+        st.catalog.clear_error_backoffs();
+        Ok(build_proxy_state())
+    })
+    .await
+    .map_err(|e| format!("后台任务执行失败：{e}"))?
 }
 
 #[cfg(test)]

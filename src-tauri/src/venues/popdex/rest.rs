@@ -55,12 +55,12 @@ pub(crate) fn should_use_stale_settings(
 
 pub(crate) fn map_popdex_order_status(status: &str) -> OrderStatus {
     match status.to_ascii_lowercase().as_str() {
-        "waittosend" | "pendingnew" | "newaccept" | "waittotrigger" | "open" | "new" => {
+        "waittosend" | "pendingnew" | "newaccept" | "waittotrigger" | "open" | "new" | "pendingcancel" => {
             OrderStatus::Open
         }
         "partiallyfilled" | "partially_filled" => OrderStatus::PartiallyFilled,
-        "fullyfilled" | "filled" | "alreadytrigger" => OrderStatus::Filled,
-        "cancelled" | "canceled" | "pendingcancel" | "partiallyfilledcancelled" => {
+        "fullyfilled" | "filled" => OrderStatus::Filled,
+        "cancelled" | "canceled" | "partiallyfilledcancelled" | "alreadytrigger" => {
             OrderStatus::Canceled
         }
         "expired" => OrderStatus::Expired,
@@ -259,7 +259,7 @@ pub(crate) fn parse_order_item(item: &Value, account_id: &str, exchange_id: &str
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string)
-        .unwrap_or_else(|| order_id.clone());
+        .unwrap_or_else(|| if order_id.is_empty() { String::new() } else { format!("{account_id}:oid:{order_id}") });
     if order_id.is_empty() && client_order_id.is_empty() {
         return None;
     }
@@ -317,7 +317,7 @@ pub(crate) fn parse_plan_order_item(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string)
-        .unwrap_or_else(|| order_id.clone());
+        .unwrap_or_else(|| if order_id.is_empty() { String::new() } else { format!("{account_id}:oid:{order_id}") });
     if order_id.is_empty() && client_order_id.is_empty() {
         return None;
     }
@@ -433,7 +433,7 @@ pub(crate) fn parse_fill_item(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string)
-        .unwrap_or_else(|| order_id.clone());
+        .unwrap_or_else(|| if order_id.is_empty() { String::new() } else { format!("{account_id}:oid:{order_id}") });
 
     Some(TradeInfo {
         trade_id: if trade_id.is_empty() {
@@ -871,6 +871,7 @@ impl PopdexAdapter {
             }
         }
 
+        let mut plan_miss = false;
         match self.fetch_plan_orders_cached().await {
             Ok(plans) => {
                 for o in plans {
@@ -878,11 +879,32 @@ impl PopdexAdapter {
                         return Ok(order_to_info(&o));
                     }
                 }
+                plan_miss = true;
             }
             Err(e @ VenueError::RateLimited { .. }) => return Err(e),
             Err(e) => {
                 if first_err.is_none() {
                     first_err = Some(e);
+                }
+            }
+        }
+        // W3-2: Negative cache hit bypass — a 2s non-empty plan_orders_cache can hide a
+        // freshly placed 2nd protection leg; invalidate and retry once.
+        if plan_miss {
+            self.invalidate_plan_orders_cache();
+            match self.fetch_plan_orders_cached().await {
+                Ok(plans) => {
+                    for o in plans {
+                        if matches_popdex_cloid(&o, cloid, &clean) {
+                            return Ok(order_to_info(&o));
+                        }
+                    }
+                }
+                Err(e @ VenueError::RateLimited { .. }) => return Err(e),
+                Err(e) => {
+                    if first_err.is_none() {
+                        first_err = Some(e);
+                    }
                 }
             }
         }
@@ -957,6 +979,12 @@ impl PopdexAdapter {
         const MAX_PAGES: usize = 10;
         const PAGE_LIMIT: usize = 100;
         let clean = super::sign::sanitize_client_order_id(cloid);
+        let stored_oid = self
+            .orders
+            .get(cloid)
+            .or_else(|| self.orders.get(&clean))
+            .map(|o| o.order_id)
+            .filter(|id| !id.is_empty());
         let mut seen_ids = std::collections::HashSet::new();
         let mut out = Vec::new();
         let mut end_time: Option<i64> = None;
@@ -985,10 +1013,13 @@ impl PopdexAdapter {
             for item in arr {
                 if let Some(t) = parse_fill_item(item, &self.account_id, "popdex") {
                     oldest_ts = Some(oldest_ts.map_or(t.timestamp, |cur| cur.min(t.timestamp)));
-                    if (t.client_order_id == cloid
-                        || t.client_order_id == clean
-                        || t.order_id == cloid)
-                        && seen_ids.insert(t.trade_id.clone())
+                    let cloid_matches = t.client_order_id.eq_ignore_ascii_case(cloid)
+                        || t.client_order_id.eq_ignore_ascii_case(&clean)
+                        || t.order_id.eq_ignore_ascii_case(cloid)
+                        || stored_oid
+                            .as_deref()
+                            .is_some_and(|oid| !oid.is_empty() && t.order_id.eq_ignore_ascii_case(oid));
+                    if cloid_matches && seen_ids.insert(t.trade_id.clone())
                     {
                         out.push(t);
                     }

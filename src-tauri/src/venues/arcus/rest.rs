@@ -305,7 +305,7 @@ impl ArcusAdapter {
         payload_json: &str,
         ts_ns: i64,
     ) -> VenueResult<Option<crate::venues::common::WsRpcWaiter>> {
-        if !self.ws_rpc.is_connected() {
+        if !(self.ws_healthy() && self.ws_rpc.is_connected()) {
             return Ok(None);
         }
         let signature = self.signer.sign_hex(canonical_msg.as_bytes());
@@ -366,6 +366,17 @@ impl ArcusAdapter {
     }
 
     fn is_http_200_error(v: &Value) -> bool {
+        // W3-4: Batch endpoints (`place_tpsl_pair_arcus`) return per-leg statuses inside
+        // `responses`/`orders`/`results`; never short-circuit on top-level fields so partial
+        // failures can roll back the succeeded leg.
+        for batch_key in ["responses", "orders", "results"] {
+            if v.get(batch_key)
+                .and_then(|a| a.as_array())
+                .is_some_and(|a| !a.is_empty())
+            {
+                return false;
+            }
+        }
         let inner = v.get("order").unwrap_or(v);
         if v.get("success").and_then(|b| b.as_bool()) == Some(false)
             || inner.get("success").and_then(|b| b.as_bool()) == Some(false)
@@ -415,7 +426,7 @@ impl ArcusAdapter {
                         });
                     }
                     if code >= 500 {
-                        self.cool_down.note(Some(code as i64), 120);
+                        self.cool_down.note_http_status(reqwest::StatusCode::from_u16(code).unwrap_or(reqwest::StatusCode::INTERNAL_SERVER_ERROR), true);
                         return Err(VenueError::UnknownOutcome(format!(
                             "Arcus 私有 WS {action_type} 服务异常（HTTP {code}）"
                         )));

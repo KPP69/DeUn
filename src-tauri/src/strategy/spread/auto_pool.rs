@@ -724,17 +724,36 @@ pub(super) fn sample_readonly_while_blocked(
 
     // Read-only bid publication so the holding sibling's arbiter_preempt check can see
     // genuine actionable spread opportunities without placing orders or claiming symbols.
-    if !master_on || inst.record_only {
+    let clear_my_bid = || {
         deps.pair_leases.clear_bid(
             &inst.leg_a.account_id,
             &inst.leg_b.account_id,
             &inst.id,
         );
+    };
+    if !master_on || inst.record_only || inst.params.close_only {
+        clear_my_bid();
         return;
     }
+    let (Some(live_a), Some(live_b)) = (
+        deps.exec.sync.get_live(&inst.leg_a.account_id),
+        deps.exec.sync.get_live(&inst.leg_b.account_id),
+    ) else {
+        clear_my_bid();
+        return;
+    };
+    if !is_live_healthy(&live_a, &live_b)
+        || super::engine::check_opening_rate_gates(deps, inst, Some(&live_a), Some(&live_b), now)
+            .is_some()
+    {
+        clear_my_bid();
+        return;
+    }
+    let claimed = cached_claimed_account_symbols(deps, &inst.id, now);
     let fees_bps = inst.params.effective_fee_a() + inst.params.effective_fee_b();
     let min_upper = inst.params.effective_auto_min_upper_bps();
     let min_lower = inst.params.effective_auto_min_lower_bps();
+    let max_diff_bps = inst.params.effective_max_price_diff_bps();
     let margin_per_leg = inst.params.margin_per_leg_usd.max(1.0);
     let mut best_bid: Option<(String, f64, f64)> = None;
     for (sym_a, sym_b) in &pairs_to_sample {
@@ -748,13 +767,47 @@ pub(super) fn sample_readonly_while_blocked(
             exchange_id: inst.leg_b.exchange_id.clone(),
             symbol: sym_b.clone(),
         };
+        let base_sym = crate::core::symbol::normalize_base_symbol(sym_a);
+        if claimed.contains(&(inst.leg_a.account_id.clone(), sym_a.clone()))
+            || claimed.contains(&(inst.leg_b.account_id.clone(), sym_b.clone()))
+        {
+            continue;
+        }
+        if deps
+            .spread_guard
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .symbol_cooldown_remaining_ms(&inst.id, &base_sym, now)
+            .is_some()
+        {
+            continue;
+        }
         let (Some(ba), Some(bb)) = (find_book(&deps.exec, &la), find_book(&deps.exec, &lb)) else {
             continue;
         };
-        if !guard::book_is_fresh(&deps.exec, &la, &ba, now)
-            || !guard::book_is_fresh(&deps.exec, &lb, &bb, now)
+        if !guard::book_is_fresh_for_entry(&deps.exec, &la, &ba, now)
+            || !guard::book_is_fresh_for_entry(&deps.exec, &lb, &bb, now)
         {
             continue;
+        }
+        let sa = BookSnapshot::from_order_book_with_ts(
+            &ba,
+            guard::effective_book_ts(&deps.exec, &la, &ba),
+        );
+        let sb = BookSnapshot::from_order_book_with_ts(
+            &bb,
+            guard::effective_book_ts(&deps.exec, &lb, &bb),
+        );
+        if max_diff_bps.is_finite() && max_diff_bps > 0.0 {
+            if let (Some(ma), Some(mb)) = (sa.mid(), sb.mid()) {
+                if let Some(dev_bps) =
+                    crate::market::catalog::MarketCatalog::price_deviation_bps(ma, mb)
+                {
+                    if dev_bps > max_diff_bps {
+                        continue;
+                    }
+                }
+            }
         }
         let pk = premium::pair_key(&la, &lb);
         let Some(prof) = premium::rolling_profile_with_thresholds(
@@ -762,19 +815,78 @@ pub(super) fn sample_readonly_while_blocked(
         ) else {
             continue;
         };
-        if prof.drifting {
+        if !prof.qualified || prof.drifting {
             continue;
         }
         let single_trip_bps = premium::conservative_single_trip_bps(prof.upper_bps, prof.lower_bps);
         if single_trip_bps < 0.0 || !prof.expected_bps_per_day.is_finite() || prof.expected_bps_per_day <= 0.0 {
             continue;
         }
+        let (Some(spec_a), Some(spec_b)) = (spec_for(&deps.exec, &la), spec_for(&deps.exec, &lb)) else {
+            continue;
+        };
+        let cat_lev = deps
+            .exec
+            .catalog
+            .get_exact(&la.exchange_id, &la.symbol)
+            .and_then(|i| i.max_leverage)
+            .zip(
+                deps.exec
+                    .catalog
+                    .get_exact(&lb.exchange_id, &lb.symbol)
+                    .and_then(|i| i.max_leverage),
+            )
+            .map(|(a, b)| a.min(b).max(1.0))
+            .unwrap_or(1.0);
         let eff_lev = if inst.params.leverage_a >= 1.0 && inst.params.leverage_b >= 1.0 {
             inst.params.leverage_a.min(inst.params.leverage_b)
         } else {
-            1.0
+            cat_lev
         };
-        let notional_per_leg = (margin_per_leg * eff_lev.max(1.0)).max(0.0);
+        let eff_lev = if eff_lev.is_finite() { eff_lev.max(1.0) } else { 1.0 };
+        let mut probe_params = inst.params.clone();
+        probe_params.midline_bps = prof.midline_bps;
+        probe_params.upper_bps = prof.upper_bps;
+        probe_params.lower_bps = prof.lower_bps;
+        if probe_params.leverage_a < 1.0 {
+            probe_params.leverage_a = eff_lev;
+        }
+        if probe_params.leverage_b < 1.0 {
+            probe_params.leverage_b = eff_lev;
+        }
+        let skey = spread_state_key(&inst.id, &pk);
+        let mut st_probe = {
+            let states = deps.states.lock().unwrap_or_else(|e| e.into_inner());
+            states.get(&skey).cloned().unwrap_or_default()
+        };
+        let Some(detail) = signal::evaluate_detailed_with_venue_caps(
+            signal::LegMarket { book: &sa, spec: &spec_a },
+            signal::LegMarket { book: &sb, spec: &spec_b },
+            &probe_params,
+            &mut st_probe,
+            0.0,
+            now,
+            signal::VenuePairCaps {
+                bbo_only: (
+                    signal::is_bbo_only_venue(&la.exchange_id),
+                    signal::is_bbo_only_venue(&lb.exchange_id),
+                ),
+                fast_cancel: (
+                    signal::is_fast_cancel_venue(&la.exchange_id),
+                    signal::is_fast_cancel_venue(&lb.exchange_id),
+                ),
+            },
+        ) else {
+            continue;
+        };
+        let ia = &detail.intents[0];
+        let ib = &detail.intents[1];
+        let margin_a = ia.quantity * ia.price / probe_params.leverage_a.max(1.0);
+        let margin_b = ib.quantity * ib.price / probe_params.leverage_b.max(1.0);
+        if insufficient_margin_with_reservations(&deps.margin_res, &live_a, margin_a, &live_b, margin_b) {
+            continue;
+        }
+        let notional_per_leg = (margin_per_leg * eff_lev).max(0.0);
         let spr_usd_per_h = (prof.expected_bps_per_day / 10_000.0) * notional_per_leg / 24.0;
         let rt_per_day = if prof.min_freq_per_day.is_finite() {
             prof.min_freq_per_day.max(0.0)
@@ -787,7 +899,6 @@ pub(super) fn sample_readonly_while_blocked(
         } else {
             0.0
         };
-        let base_sym = crate::core::symbol::normalize_base_symbol(sym_a);
         if best_bid.as_ref().is_none_or(|(_, s, _)| spr_usd_per_h > *s) {
             best_bid = Some((base_sym, spr_usd_per_h, vol_usd_per_h));
         }
@@ -1847,7 +1958,7 @@ pub(crate) fn resolve_auto_with_master(
 /// subtracting active `MarginReservations` keyed by `effective_margin_key`.
 /// When both legs share a wallet key, combines `margin_a + margin_b` against
 /// `min(avail_a, avail_b) - reserved`.
-fn insufficient_margin_with_reservations(
+pub(crate) fn insufficient_margin_with_reservations(
     margin_res: &crate::strategy::pool::MarginReservations,
     live_a: &crate::core::types::AccountLive,
     margin_a: f64,
@@ -1872,17 +1983,17 @@ fn insufficient_margin_with_reservations(
             }
             (Some(avail_a), None) => margin_a + margin_b > (avail_a - reserved).max(0.0) + 1e-9,
             (None, Some(avail_b)) => margin_a + margin_b > (avail_b - reserved).max(0.0) + 1e-9,
-            (None, None) => false,
+            (None, None) => true,
         }
     } else {
         let res_a = margin_res.reserved_for(&key_a);
         let res_b = margin_res.reserved_for(&key_b);
         let insuff_a = live_a
             .available_usd
-            .is_some_and(|avail_a| margin_a > (avail_a - res_a).max(0.0) + 1e-9);
+            .is_none_or(|avail_a| margin_a > (avail_a - res_a).max(0.0) + 1e-9);
         let insuff_b = live_b
             .available_usd
-            .is_some_and(|avail_b| margin_b > (avail_b - res_b).max(0.0) + 1e-9);
+            .is_none_or(|avail_b| margin_b > (avail_b - res_b).max(0.0) + 1e-9);
         insuff_a || insuff_b
     }
 }

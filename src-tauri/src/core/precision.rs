@@ -34,7 +34,9 @@ pub fn is_order_flat(qty: f64, step: f64) -> bool {
     if !qty.is_finite() || !step.is_finite() {
         return false;
     }
-    is_flat(qty, step) || qty.abs() < step.max(1e-12)
+    let s = step.max(1e-12);
+    let eps = (s * 1e-9).max(1e-12);
+    is_flat(qty, step) || (qty.abs() + eps) < s
 }
 
 /// Round `value` DOWN to a whole multiple of `step`.

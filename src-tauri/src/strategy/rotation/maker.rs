@@ -154,7 +154,15 @@ pub enum TwoLegOutcome {
     /// Venue returned a trading price-bound error -> pause 30 min.
     TradingBound { reason: String },
     /// Non-flat residual exposure remains -> transition to `Reconciling`.
-    Imbalanced { reason: String },
+    /// Optional `filled_a`/`avg_a` and `filled_b`/`avg_b` preserve already-closed leg fills
+    /// so `run_close` can record realized PnL into `closed_tranche_*` before reconciling.
+    Imbalanced {
+        reason: String,
+        filled_a: f64,
+        avg_a: Option<f64>,
+        filled_b: f64,
+        avg_b: Option<f64>,
+    },
 }
 
 /// Parameters for one leg in a two-leg execution.
@@ -684,7 +692,7 @@ pub async fn execute_two_leg_with_cancel(
                 ),
             );
         }
-        TwoLegOutcome::Imbalanced { reason } => {
+        TwoLegOutcome::Imbalanced { reason, .. } => {
             exec.bus.log(
                 "warn",
                 "策略",
@@ -905,14 +913,52 @@ async fn execute_maker_then_taker(
         exec.bus.book_notify(&maker_leg.exchange_id, &maker_leg.symbol),
     ];
     let maker_tick = leg_tick_size(exec, maker_leg);
+    let taker_inst = exec
+        .catalog
+        .get_exact(&taker_leg.exchange_id, &taker_leg.symbol);
+    let taker_step = taker_inst
+        .as_ref()
+        .and_then(|i| i.step_size)
+        .filter(|s| s.is_finite() && *s > 0.0)
+        .unwrap_or(0.0);
+    let taker_min_notional = taker_inst
+        .as_ref()
+        .and_then(|i| i.min_notional)
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .unwrap_or(0.0);
+    let is_partial_hedgeable = |filled: f64| -> bool {
+        filled.is_finite()
+            && filled > 0.0
+            && !crate::core::precision::is_order_flat(filled, taker_step)
+            && (taker_min_notional <= 0.0
+                || !initial_taker_ref.is_finite()
+                || initial_taker_ref <= 0.0
+                || filled * initial_taker_ref >= taker_min_notional)
+    };
+    const PARTIAL_FILL_TAIL_SWEEP_MS: i64 = 200;
+    const PARTIAL_DUST_ACCUM_MS: i64 = 1_500;
+    let mut partial_fill_seen_at_ms: Option<i64> = None;
     let hard_deadline_ms =
         now_ms() + ((maker_timeout_sec * 3.0).max(120.0).clamp(1.0, 600.0) * 1000.0) as i64;
     let stop_reason = loop {
-        let rem_hard_sec = (hard_deadline_ms.saturating_sub(now_ms()).max(0) as f64) / 1000.0;
+        let now_loop = now_ms();
+        let rem_hard_sec = (hard_deadline_ms.saturating_sub(now_loop).max(0) as f64) / 1000.0;
         if rem_hard_sec <= 0.0 {
             break MakerWaitStop::Timeout;
         }
-        let window_sec = maker_timeout_sec.min(rem_hard_sec);
+        let mut window_sec = maker_timeout_sec.min(rem_hard_sec);
+        if let Some(seen_at) = partial_fill_seen_at_ms {
+            let cap_ms = if is_partial_hedgeable(maker_order.filled_quantity) {
+                PARTIAL_FILL_TAIL_SWEEP_MS
+            } else {
+                PARTIAL_DUST_ACCUM_MS
+            };
+            let rem_partial = cap_ms.saturating_sub(now_loop.saturating_sub(seen_at)).max(0);
+            if rem_partial == 0 {
+                break MakerWaitStop::Done;
+            }
+            window_sec = window_sec.min((rem_partial as f64) / 1000.0);
+        }
         let stop = monitor_resting_makers(&notifiers, window_sec, || {
             refresh_order(exec, &mut maker_order);
             if maker_order.status.is_terminal() || maker_order.filled_quantity >= quantity * 0.98 {
@@ -920,6 +966,20 @@ async fn execute_maker_then_taker(
             }
             if cancel_flag.is_some_and(|f| f.load(Ordering::Relaxed)) {
                 return Some(MakerWaitStop::CanceledByFlag);
+            }
+            if maker_order.filled_quantity > 0.0
+                || maker_order.status == OrderStatus::PartiallyFilled
+            {
+                let now_p = now_ms();
+                let seen_at = *partial_fill_seen_at_ms.get_or_insert(now_p);
+                let cap_ms = if is_partial_hedgeable(maker_order.filled_quantity) {
+                    PARTIAL_FILL_TAIL_SWEEP_MS
+                } else {
+                    PARTIAL_DUST_ACCUM_MS
+                };
+                if now_p.saturating_sub(seen_at) >= cap_ms {
+                    return Some(MakerWaitStop::Done);
+                }
             }
             if (quantity - maker_order.filled_quantity) > quantity * 0.02 {
                 let now_t = now_ms();
@@ -944,6 +1004,21 @@ async fn execute_maker_then_taker(
             break MakerWaitStop::CanceledByFlag;
         }
         let now_t = now_ms();
+        if maker_order.filled_quantity > 0.0
+            || maker_order.status == OrderStatus::PartiallyFilled
+        {
+            let seen_at = *partial_fill_seen_at_ms.get_or_insert(now_t);
+            let cap_ms = if is_partial_hedgeable(maker_order.filled_quantity) {
+                PARTIAL_FILL_TAIL_SWEEP_MS
+            } else {
+                PARTIAL_DUST_ACCUM_MS
+            };
+            if now_t.saturating_sub(seen_at) >= cap_ms {
+                break MakerWaitStop::Done;
+            }
+            // Wait only the remaining partial tail-sweep/accumulation grace, never full timeout renew.
+            continue;
+        }
         if (quantity - maker_order.filled_quantity) > quantity * 0.02 {
             if is_adverse_drift(exec, taker_leg, initial_taker_ref, now_t) {
                 break MakerWaitStop::AdverseDrift;
@@ -955,10 +1030,8 @@ async fn execute_maker_then_taker(
         let desired_px = anchored_maker_price(exec, maker_leg, taker_leg, 0, initial_taker_ref);
         let resting_px = maker_order.price.unwrap_or(0.0);
         if now_t < hard_deadline_ms
-            && matches!(
-                maker_order.status,
-                OrderStatus::Open | OrderStatus::PartiallyFilled
-            )
+            && maker_order.status == OrderStatus::Open
+            && maker_order.filled_quantity <= 0.0
             && should_keep_resting_price(resting_px, desired_px, maker_tick)
         {
             continue;
@@ -993,6 +1066,10 @@ async fn execute_maker_then_taker(
             };
             return TwoLegOutcome::Imbalanced {
                 reason: format!("Maker 撤单后仍非终态 ({detail})，禁止对冲并交由单腿修复"),
+                filled_a: 0.0,
+                avg_a: None,
+                filled_b: 0.0,
+                avg_b: None,
             };
         }
     }
@@ -1001,6 +1078,10 @@ async fn execute_maker_then_taker(
     if !filled_maker.is_finite() || filled_maker < 0.0 {
         return TwoLegOutcome::Imbalanced {
             reason: format!("Maker 成交数量异常 ({filled_maker})，禁止对冲并交由单腿修复"),
+            filled_a: 0.0,
+            avg_a: None,
+            filled_b: 0.0,
+            avg_b: None,
         };
     }
     if filled_maker <= 0.0 {
@@ -1030,12 +1111,21 @@ async fn execute_maker_then_taker(
             let latest = best_effort_cancel_non_terminal(exec, taker_leg, hedge_order)
                 .await
                 .unwrap_or_else(|| hedge_order.clone());
+            let (fa, aa, fb, ab) = if maker_is_a {
+                (filled_maker, maker_order.average_fill_price.or(maker_order.price), latest.filled_quantity.max(0.0), latest.average_fill_price.or(latest.price))
+            } else {
+                (latest.filled_quantity.max(0.0), latest.average_fill_price.or(latest.price), filled_maker, maker_order.average_fill_price.or(maker_order.price))
+            };
             return TwoLegOutcome::Imbalanced {
                 reason: format!(
                     "Taker 对冲单未达终态 (status={:?}, filled={})，跳过盲目回滚并交由单腿修复核实",
                     latest.status,
                     fmt_num(latest.filled_quantity)
                 ),
+                filled_a: fa,
+                avg_a: aa,
+                filled_b: fb,
+                avg_b: ab,
             };
         }
         Err(ref e) => {
@@ -1124,6 +1214,7 @@ fn validate_dual_ioc_fills(filled_a: f64, filled_b: f64) -> Option<TwoLegOutcome
             reason: format!(
                 "双腿 IOC 返回非法成交量 (A={filled_a}, B={filled_b})，进入单腿修复"
             ),
+            filled_a: 0.0, avg_a: None, filled_b: 0.0, avg_b: None,
         });
     }
     None
@@ -1160,6 +1251,7 @@ pub async fn execute_dual_ioc(
                 res_a.as_ref().map(|o| o.status),
                 res_b.as_ref().map(|o| o.status),
             ),
+            filled_a: 0.0, avg_a: None, filled_b: 0.0, avg_b: None,
         };
     }
 
@@ -1246,6 +1338,7 @@ fn check_taker_overfill(filled_maker: f64, filled_taker: f64) -> Option<TwoLegOu
             reason: format!(
                 "成交数量非法 (Maker={filled_maker}, Taker={filled_taker})，交由单腿修复核实"
             ),
+            filled_a: 0.0, avg_a: None, filled_b: 0.0, avg_b: None,
         })
     } else if filled_taker > filled_maker * 1.02 {
         Some(TwoLegOutcome::Imbalanced {
@@ -1254,6 +1347,7 @@ fn check_taker_overfill(filled_maker: f64, filled_taker: f64) -> Option<TwoLegOu
                 fmt_num(filled_maker),
                 fmt_num(filled_taker)
             ),
+            filled_a: 0.0, avg_a: None, filled_b: 0.0, avg_b: None,
         })
     } else {
         None
@@ -1293,6 +1387,7 @@ where
     if reduce_only {
         return TwoLegOutcome::Imbalanced {
             reason: close_imbalance_reason,
+            filled_a: 0.0, avg_a: None, filled_b: 0.0, avg_b: None,
         };
     }
 
@@ -1326,9 +1421,11 @@ where
         }
         Ok(_) => TwoLegOutcome::Imbalanced {
             reason: rollback_partial_reason,
+            filled_a: 0.0, avg_a: None, filled_b: 0.0, avg_b: None,
         },
         Err(e) => TwoLegOutcome::Imbalanced {
             reason: format!("{rollback_err_prefix}: {e}"),
+            filled_a: 0.0, avg_a: None, filled_b: 0.0, avg_b: None,
         },
     }
 }
@@ -1628,7 +1725,7 @@ mod tests {
         assert!(check_taker_overfill(1.0, 1.0).is_none());
         assert!(check_taker_overfill(1.0, 1.02).is_none());
         match check_taker_overfill(1.0, 1.05) {
-            Some(TwoLegOutcome::Imbalanced { reason }) => {
+            Some(TwoLegOutcome::Imbalanced { reason, .. }) => {
                 assert!(reason.contains("超额成交"));
             }
             other => panic!("expected Imbalanced for taker overfill, got {other:?}"),
@@ -1670,7 +1767,7 @@ mod tests {
             (1.0, -0.01),
         ] {
             match validate_dual_ioc_fills(fa, fb) {
-                Some(TwoLegOutcome::Imbalanced { reason }) => {
+                Some(TwoLegOutcome::Imbalanced { reason, .. }) => {
                     assert!(
                         reason.contains("非法成交量"),
                         "expected invalid fill guard reason for ({fa}, {fb}), got {reason}"

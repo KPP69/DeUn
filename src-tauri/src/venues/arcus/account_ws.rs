@@ -365,8 +365,8 @@ impl ArcusAdapter {
                     info.origin = "external".to_string();
                 }
                 if !info.client_order_id.is_empty() || !info.order_id.is_empty() {
-                    if info.client_order_id.is_empty() {
-                        info.client_order_id = info.order_id.clone();
+                    if info.client_order_id.is_empty() && !info.order_id.is_empty() {
+                        info.client_order_id = format!("{}:oid:{}", self.account_id, info.order_id);
                     }
                     self.orders.apply_query(&info);
                 }
@@ -376,8 +376,8 @@ impl ArcusAdapter {
             if info.origin.is_empty() {
                 info.origin = "external".to_string();
             }
-            if info.client_order_id.is_empty() {
-                info.client_order_id = info.order_id.clone();
+            if info.client_order_id.is_empty() && !info.order_id.is_empty() {
+                info.client_order_id = format!("{}:oid:{}", self.account_id, info.order_id);
             }
             if !info.client_order_id.is_empty() {
                 self.orders.apply_query(&info);

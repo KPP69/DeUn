@@ -242,10 +242,10 @@ impl PopdexAdapter {
                             crate::venues::common::WsLivePatch::Publish(Box::new(live))
                         }
                     });
+                    self.orders.note_snapshot(&self.account_id, recv);
                 } else {
                     self.note_ws_heartbeat();
                 }
-                self.wake_sync();
             }
             _ => {}
         }

@@ -1,0 +1,475 @@
+//! Directed regression test matrix for the v2 full-stack audit remediation (Waves 1–5).
+
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use deun_lib::bus::EventBus;
+use deun_lib::core::error::{classify_order_error, OrderErrorKind};
+use deun_lib::core::precision::{align_qty_pair, is_flat, is_order_flat};
+use deun_lib::core::types::{OrderInfo, OrderStatus, TradeInfo};
+use deun_lib::data_engine::realtime::is_fresh_timestamps;
+use deun_lib::data_engine::DataEngine;
+use deun_lib::portable::PortablePaths;
+use deun_lib::store::orders::OrderStore;
+use deun_lib::strategy::arbiter::{LeaseBidInput, PairAccess, PairLeaseManager};
+use deun_lib::strategy::spread::premium::prune_old;
+use deun_lib::venues::oid_namespace;
+
+fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+fn temp_db(tag: &str) -> (Arc<DataEngine>, std::path::PathBuf) {
+    let dir = std::env::temp_dir().join(format!(
+        "deun_audit_reg_{tag}_{}_{}",
+        std::process::id(),
+        now_ms()
+    ));
+    let _ = std::fs::create_dir_all(dir.join("logs"));
+    let paths = PortablePaths {
+        root: dir.clone(),
+        data_dir: dir.clone(),
+        db_path: dir.join("deun.db"),
+        log_dir: dir.join("logs"),
+        vault_key_path: dir.join("vault.key"),
+        vault_enc_path: dir.join("vault.enc"),
+    };
+    let db = DataEngine::open(paths).expect("open DataEngine");
+    (Arc::new(db), dir)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn mk_order(
+    cloid: &str,
+    oid: &str,
+    account_id: &str,
+    exchange_id: &str,
+    status: OrderStatus,
+    qty: f64,
+    filled: f64,
+    avg_px: Option<f64>,
+) -> OrderInfo {
+    OrderInfo {
+        order_id: oid.to_string(),
+        client_order_id: cloid.to_string(),
+        account_id: account_id.to_string(),
+        exchange_id: exchange_id.to_string(),
+        symbol: "BTC".to_string(),
+        side: "buy".to_string(),
+        order_type: "limit".to_string(),
+        quantity: qty,
+        filled_quantity: filled,
+        remaining_quantity: (qty - filled).max(0.0),
+        price: Some(50_000.0),
+        average_fill_price: avg_px,
+        status,
+        reduce_only: false,
+        tpsl: None,
+        trigger_px: None,
+        is_position_tpsl: false,
+        origin: "strategy:s1".to_string(),
+        created_at: now_ms(),
+        updated_at: now_ms(),
+        error: None,
+    }
+}
+
+/// 1. Exact float remainder rounding avoids dust false-positives like `0.3 - 0.2 = 0.09999999999999998`.
+#[test]
+fn w1_1_float_remainder_does_not_drop_valid_step_unit() {
+    let rem_a = 0.3_f64 - 0.2_f64;
+    let rem_b = 1.0_f64 - 0.9_f64;
+    assert!(!is_flat(rem_a, 0.1), "0.3 - 0.2 must NOT be misclassified as flat at step 0.1");
+    assert!(!is_flat(rem_b, 0.1), "1.0 - 0.9 must NOT be misclassified as flat at step 0.1");
+    assert!(!is_order_flat(rem_a, 0.1));
+    assert!((align_qty_pair(rem_a, 0.1, 0.1) - 0.1).abs() < 1e-12);
+}
+
+/// 2. `align_qty_pair` preserves exact step alignment for binary float edge cases.
+#[test]
+fn w1_1_align_qty_pair_handles_decimal_step_lcm() {
+    let aligned = align_qty_pair(1.0 - 0.7, 0.1, 0.05);
+    assert!((aligned - 0.3).abs() < 1e-12, "expected 0.3, got {aligned}");
+}
+
+/// 3. Shared venue oid namespaces group HL+Entropy and Lighter+RH while isolating unrelated venues.
+#[test]
+fn w2_1_oid_namespace_shares_families_and_isolates_unrelated_venues() {
+    assert_eq!(oid_namespace("hyperliquid"), "hyperliquid");
+    assert_eq!(oid_namespace("entropy"), "hyperliquid");
+    assert_eq!(oid_namespace("lighter"), "lighter");
+    assert_eq!(oid_namespace("rh_lighter"), "lighter");
+    assert_eq!(oid_namespace("arcus"), "arcus");
+    assert_eq!(oid_namespace("arch"), "arch");
+    assert_eq!(oid_namespace("popdex"), "popdex");
+}
+
+/// 4. OrderStore terminal orders stay terminal while allowing monotonic filled_quantity + VWAP updates.
+#[test]
+fn w2_1_order_store_terminal_monotonic_fill_and_cross_account_isolation() {
+    let store = OrderStore::new();
+    let initial = mk_order(
+        "cl-1",
+        "1001",
+        "acc_a",
+        "hyperliquid",
+        OrderStatus::Canceled,
+        1.0,
+        0.2,
+        None,
+    );
+    store.insert(initial);
+
+    let updated = mk_order(
+        "cl-1",
+        "1001",
+        "acc_a",
+        "hyperliquid",
+        OrderStatus::Canceled,
+        1.0,
+        0.5,
+        Some(50_123.5),
+    );
+    let merged = store.apply_query(&updated);
+    assert_eq!(merged.status, OrderStatus::Canceled);
+    assert!((merged.filled_quantity - 0.5).abs() < 1e-12);
+    assert_eq!(merged.average_fill_price, Some(50_123.5));
+
+    let stale = mk_order(
+        "cl-1",
+        "1001",
+        "acc_a",
+        "hyperliquid",
+        OrderStatus::Canceled,
+        1.0,
+        0.1,
+        None,
+    );
+    let kept = store.apply_query(&stale);
+    assert!((kept.filled_quantity - 0.5).abs() < 1e-12);
+
+    let other = mk_order(
+        "cl-other",
+        "1001",
+        "acc_b",
+        "arcus",
+        OrderStatus::Open,
+        2.0,
+        0.0,
+        None,
+    );
+    store.insert(other);
+    assert_eq!(store.get("cl-1").unwrap().account_id, "acc_a");
+    assert_eq!(store.get("cl-other").unwrap().account_id, "acc_b");
+}
+
+/// 5. OrderStore migrates early WS fills keyed by oid into the bound cloid bucket
+///    and purges superseded synthetic `local:*` fills so today's summary never double-counts.
+#[test]
+fn w2_1_early_ws_fill_migration_and_zero_double_count_today_summary() {
+    let (db, dir) = temp_db("early_fill");
+    let store = OrderStore::with_runtime(Arc::clone(&db), EventBus::new(64));
+    let ts = now_ms();
+
+    store.record_synthetic_fill(
+        "cl-mig",
+        TradeInfo {
+            trade_id: "local:cl-mig".to_string(),
+            order_id: "998877".to_string(),
+            client_order_id: "cl-mig".to_string(),
+            account_id: "acc_hl".to_string(),
+            exchange_id: "hyperliquid".to_string(),
+            symbol: "BTC".to_string(),
+            side: "buy".to_string(),
+            quantity: 0.5,
+            price: 60_000.0,
+            fee: Some(1.0),
+            fee_currency: Some("USDC".to_string()),
+            timestamp: ts,
+        },
+    );
+
+    store.record_fills(
+        "998877",
+        vec![TradeInfo {
+            trade_id: "real-trade-1".to_string(),
+            order_id: "998877".to_string(),
+            client_order_id: "998877".to_string(),
+            account_id: "acc_hl".to_string(),
+            exchange_id: "hyperliquid".to_string(),
+            symbol: "BTC".to_string(),
+            side: "buy".to_string(),
+            quantity: 0.5,
+            price: 60_010.0,
+            fee: Some(1.2),
+            fee_currency: Some("USDC".to_string()),
+            timestamp: ts,
+        }],
+    );
+
+    store.insert(mk_order(
+        "cl-mig",
+        "998877",
+        "acc_hl",
+        "hyperliquid",
+        OrderStatus::Filled,
+        0.5,
+        0.5,
+        Some(60_010.0),
+    ));
+
+    let fills: Vec<_> = store
+        .list_fills()
+        .into_iter()
+        .filter(|f| f.order_id == "998877" || f.client_order_id == "cl-mig")
+        .collect();
+    assert_eq!(fills.len(), 1, "synthetic local:* fill must be replaced by real fill");
+    assert_eq!(fills[0].trade_id, "real-trade-1");
+
+    let summary = db
+        .get_today_trading_summary(ts - 60_000)
+        .expect("today summary");
+    assert_eq!(summary.fill_count, 1, "today summary must never double-count local:* + real");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// 6. Error classifier maps Chinese MinNotional & InsufficientMargin messages and ignores price literals.
+#[test]
+fn w2_3_and_w5_error_classification_min_notional_margin_and_price_token() {
+    assert_eq!(
+        classify_order_error("下单数量低于最小值"),
+        OrderErrorKind::MinNotional
+    );
+    assert_eq!(
+        classify_order_error("超过账户可用保证金"),
+        OrderErrorKind::InsufficientMargin
+    );
+    assert_eq!(
+        classify_order_error("可用保证金未知或不足"),
+        OrderErrorKind::InsufficientMargin
+    );
+    assert_ne!(
+        classify_order_error("limit price 429.50 rejected by book"),
+        OrderErrorKind::RateLimited
+    );
+}
+
+/// 7. PairLeaseManager: hydrated lease blocks competing sibling strategy.
+#[test]
+fn w1_4_pair_lease_blocks_competing_sibling_strategy() {
+    let mgr = PairLeaseManager::new();
+    mgr.hydrate_if_vacant("acc-a", "acc-b", "strat-a", "spread", "BTC");
+    assert!(matches!(
+        mgr.check_access("acc-a", "acc-b", "strat-b"),
+        PairAccess::BlockedBySibling(_)
+    ));
+    assert!(matches!(
+        mgr.check_access("acc-a", "acc-b", "strat-a"),
+        PairAccess::OwnedBySelf(_)
+    ));
+}
+
+/// 8. PairLeaseManager: release_by_strategy is idempotent and clears account lease tracking.
+#[test]
+fn w1_4_pair_lease_release_idempotent() {
+    let mgr = PairLeaseManager::new();
+    mgr.hydrate_if_vacant("acc-a", "acc-b", "s-1", "spread", "SOL");
+    assert!(mgr.has_lease_for_account("acc-a"));
+    assert!(mgr.has_lease_for_account("acc-b"));
+    assert!(mgr.release_by_strategy("s-1"));
+    assert!(!mgr.has_lease_for_account("acc-a"));
+    assert!(!mgr.release_by_strategy("s-1"));
+}
+
+/// 9. PairLeaseManager: preempt cooldown enforces grace after `note_preempt_completed_at`.
+#[test]
+fn w1_6_arbiter_preempt_enforces_cooldown_after_completion() {
+    let mgr = PairLeaseManager::new();
+    let now = now_ms();
+    mgr.hydrate_if_vacant("acc-a", "acc-b", "strat-rot", "rotation", "ETH");
+    mgr.note_preempt_completed_at("acc-a", "acc-b", now);
+    mgr.update_top_bid_at(
+        "acc-a",
+        "acc-b",
+        LeaseBidInput {
+            strategy_id: "strat-spr",
+            kind: "spread",
+            symbol: "BTC",
+            score: 50.0,
+            vol_usd_per_h: 5000.0,
+            pair_margin_usd: 200.0,
+            actionable_now: true,
+        },
+        now + 1_000,
+    );
+    let offer = mgr.check_preempt_offer_at("acc-a", "acc-b", "strat-rot", 1.0, now + 1_000);
+    assert!(
+        offer.is_none(),
+        "arbiter must respect preempt cooldown window after completion"
+    );
+}
+
+/// 10. PairLeaseManager: clearing a blocked strategy's bid prevents false preemption.
+#[test]
+fn w1_6_clearing_blocked_bid_prevents_false_preemption() {
+    let mgr = PairLeaseManager::new();
+    let now = now_ms();
+    mgr.hydrate_if_vacant("acc-a", "acc-b", "strat-rot", "rotation", "ETH");
+    mgr.update_top_bid_at(
+        "acc-a",
+        "acc-b",
+        LeaseBidInput {
+            strategy_id: "strat-spr",
+            kind: "spread",
+            symbol: "BTC",
+            score: 50.0,
+            vol_usd_per_h: 5000.0,
+            pair_margin_usd: 200.0,
+            actionable_now: true,
+        },
+        now,
+    );
+    mgr.clear_bid("acc-a", "acc-b", "strat-spr");
+    let offer = mgr.check_preempt_offer_at("acc-a", "acc-b", "strat-rot", 1.0, now + 1_000);
+    assert!(offer.is_none(), "cleared bid must never trigger preempt");
+}
+
+/// 11. `is_fresh_timestamps` rejects implausible future clock skew beyond 5 seconds.
+#[test]
+fn w5_realtime_is_fresh_timestamps_rejects_future_clock_skew() {
+    let now = 1_700_000_000_000_i64;
+    assert!(is_fresh_timestamps(now - 2_000, Some(now - 1_000), now));
+    assert!(is_fresh_timestamps(now + 2_000, Some(now), now));
+    assert!(!is_fresh_timestamps(now + 30_000, Some(now), now));
+    assert!(!is_fresh_timestamps(now - 20_000, Some(now + 30_000), now));
+}
+
+/// 12. SQLite `premium_minutes` creates `idx_premium_minutes_ts` index and `prune_old` deletes
+///     >10,000 old rows cleanly in batches while keeping fresh rows intact.
+#[test]
+fn w5_premium_minutes_index_and_batched_prune() {
+    let (db, dir) = temp_db("premium_prune");
+
+    let idx_count: i64 = db
+        .transaction(|tx| {
+            tx.query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name='idx_premium_minutes_ts'",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(|e| e.to_string())
+        })
+        .expect("query sqlite_master");
+    assert_eq!(idx_count, 1, "idx_premium_minutes_ts must exist");
+
+    let old_ts_base = now_ms() - 100 * 86_400_000_i64;
+    let fresh_ts_base = now_ms() - 60_000_i64;
+    db.transaction(|tx| {
+        let mut stmt = tx
+            .prepare(
+                "INSERT INTO premium_minutes(pair_key, minute_ts, bid_a, ask_a, bid_b, ask_b,
+                 premium_open, premium_high, premium_low, premium_close, premium_mean,
+                 premium_std_bps, sell_edge_max_bps, buy_edge_max_bps, samples)
+                 VALUES (?1, ?2, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 1)",
+            )
+            .map_err(|e| e.to_string())?;
+        for i in 0..10_050_i64 {
+            stmt.execute(rusqlite::params!["hl:lg:BTC", old_ts_base + i])
+                .map_err(|e| e.to_string())?;
+        }
+        for i in 0..5_i64 {
+            stmt.execute(rusqlite::params!["hl:lg:BTC", fresh_ts_base + i])
+                .map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    })
+    .expect("seed premium_minutes");
+
+    prune_old(&db).expect("batched prune_old");
+
+    let remaining: i64 = db
+        .transaction(|tx| {
+            tx.query_row("SELECT COUNT(*) FROM premium_minutes", [], |r| r.get(0))
+                .map_err(|e| e.to_string())
+        })
+        .expect("count remaining");
+    assert_eq!(remaining, 5, "batched prune_old must delete all 10,050 old rows and keep 5 fresh rows");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// 13. WAL checkpoint runs cleanly without panicking on a fresh DB.
+#[test]
+fn w5_checkpoint_wal_runs_cleanly() {
+    let (db, dir) = temp_db("wal_ckpt");
+    db.checkpoint_wal();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// 14. Strategy shutdown cancel broadcast runs cleanly without panicking.
+#[test]
+fn w2_4_signal_all_strategies_cancel_is_safe_and_idempotent() {
+    deun_lib::strategy::runtime::signal_all_strategies_cancel();
+    deun_lib::strategy::runtime::signal_all_strategies_cancel();
+}
+
+/// 15. OrderStore `has_active_for_account` guards credential rotation when any active order exists.
+#[test]
+fn w2_4_order_store_has_active_for_account_blocks_credential_rotation() {
+    let store = OrderStore::new();
+    assert!(!store.has_active_for_account("acc-rot"));
+    store.insert(mk_order(
+        "cl-open",
+        "777",
+        "acc-rot",
+        "lighter",
+        OrderStatus::Open,
+        1.0,
+        0.0,
+        None,
+    ));
+    assert!(store.has_active_for_account("acc-rot"));
+    store.insert(mk_order(
+        "cl-open",
+        "777",
+        "acc-rot",
+        "lighter",
+        OrderStatus::Canceled,
+        1.0,
+        0.0,
+        None,
+    ));
+    assert!(!store.has_active_for_account("acc-rot"));
+}
+
+/// 16. Cross-account order query with identical cloid/oid never overwrites another account's order.
+#[test]
+fn w2_1_apply_query_rejects_cross_account_mutation() {
+    let store = OrderStore::new();
+    store.insert(mk_order(
+        "cl-shared",
+        "5555",
+        "acc-owner",
+        "hyperliquid",
+        OrderStatus::Open,
+        1.0,
+        0.0,
+        None,
+    ));
+    let foreign = mk_order(
+        "cl-shared",
+        "5555",
+        "acc-foreign",
+        "hyperliquid",
+        OrderStatus::Canceled,
+        1.0,
+        0.0,
+        None,
+    );
+    let _ = store.apply_query(&foreign);
+    let stored = store.get("cl-shared").expect("order still present");
+    assert_eq!(stored.account_id, "acc-owner");
+    assert_eq!(stored.status, OrderStatus::Open);
+}

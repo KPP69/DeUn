@@ -180,17 +180,9 @@ fn find_next_url(s: &str) -> Option<usize> {
 }
 
 fn extract_status_code(s: &str) -> Option<&'static str> {
-    for code in ["429", "401", "403", "500", "502", "503", "504", "400", "404"] {
-        if let Some(pos) = s.find(code) {
-            let prev_ok = pos == 0 || !s.as_bytes()[pos - 1].is_ascii_digit();
-            let next_pos = pos + code.len();
-            let next_ok = next_pos == s.len() || !s.as_bytes()[next_pos].is_ascii_digit();
-            if prev_ok && next_ok {
-                return Some(code);
-            }
-        }
-    }
-    None
+    ["429", "401", "403", "500", "502", "503", "504", "400", "404"]
+        .into_iter()
+        .find(|&code| crate::core::error::contains_code_token(s, code))
 }
 
 fn extract_exchange_code(s: &str) -> Option<String> {

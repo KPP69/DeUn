@@ -273,14 +273,20 @@ const AccountRow = memo(function AccountRow({
       </td>
       <td className={tdClsCompact}>
         <div className="inline-flex items-center justify-start gap-1.5 whitespace-nowrap">
-          <Badge tone={statusTone}>{statusLabel}</Badge>
+          {lv?.error || (lv?.status === "connected" && lv.degraded) ? (
+            <Tooltip content={lv.error || "连接已降级，部分实时流正在重连"}>
+              <span className="inline-flex"><Badge tone={statusTone}>{statusLabel}</Badge></span>
+            </Tooltip>
+          ) : (
+            <Badge tone={statusTone}>{statusLabel}</Badge>
+          )}
           {lv?.status === "connected" && lv.latencyMs !== null && (
             <span className={`text-xs num ${latencyCls}`}>{lv.latencyMs}ms</span>
           )}
         </div>
       </td>
-      <td className={`${tdClsCompact} num`}>{lv && lv.status !== "connecting" ? fmtUsd(lv.equityUsd) : <span className="text-ds-text-3">—</span>}</td>
-      <td className={`${tdClsCompact} num`}>{lv && lv.status !== "connecting" && lv.availableUsd != null ? fmtUsd(lv.availableUsd) : <span className="text-ds-text-3">—</span>}</td>
+      <td className={`${tdClsCompact} num`}>{lv && lv.status === "connected" ? fmtUsd(lv.equityUsd) : <span className="text-ds-text-3">—</span>}</td>
+      <td className={`${tdClsCompact} num`}>{lv && lv.status === "connected" && lv.availableUsd != null ? fmtUsd(lv.availableUsd) : <span className="text-ds-text-3">—</span>}</td>
       <td className="text-left px-2.5 py-2 text-[13px] text-ds-text-1 whitespace-nowrap">
         <div className="flex items-center justify-start gap-1">
           {connecting ? (

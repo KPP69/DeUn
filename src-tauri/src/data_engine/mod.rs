@@ -753,6 +753,7 @@ impl DataEngine {
                samples INTEGER NOT NULL,
                PRIMARY KEY (pair_key, minute_ts)
              );
+             CREATE INDEX IF NOT EXISTS idx_premium_minutes_ts ON premium_minutes(minute_ts);
              CREATE TABLE IF NOT EXISTS strategy_records(
                id TEXT PRIMARY KEY,
                strategy_id TEXT NOT NULL,
@@ -820,8 +821,23 @@ impl DataEngine {
     /// Checkpoint and truncate the SQLite WAL file without panicking.
     pub fn checkpoint_wal(&self) {
         let conn = self.lock();
-        if let Err(e) = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);") {
-            tracing::warn!("[data_engine] wal_checkpoint(TRUNCATE) failed: {e}");
+        match conn.query_row("PRAGMA wal_checkpoint(TRUNCATE);", [], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, i64>(2)?,
+            ))
+        }) {
+            Ok((busy, log, checkpointed)) => {
+                if busy != 0 || checkpointed < log {
+                    tracing::warn!(
+                        "[data_engine] wal_checkpoint(TRUNCATE) incomplete: busy={busy}, log={log}, checkpointed={checkpointed}"
+                    );
+                }
+            }
+            Err(e) => {
+                tracing::warn!("[data_engine] wal_checkpoint(TRUNCATE) failed: {e}");
+            }
         }
     }
 
@@ -1207,15 +1223,25 @@ impl DataEngine {
         }
 
         // 2) Full-day fills since `start_ms` (indexed on `timestamp`)
+        // W2-1: Deduplicate residual `local:*` synthetic fills whenever a real exchange
+        // fill already exists for the same `(account_id, order_id)` or `(account_id, client_order_id)`.
         {
             let mut stmt = conn
-                .prepare("SELECT payload_json FROM trade_fills WHERE timestamp >= ?1")
+                .prepare("SELECT client_order_id, payload_json FROM trade_fills WHERE timestamp >= ?1")
                 .map_err(|e| format!("查询今日成交汇总失败：{e}"))?;
             let rows = stmt
-                .query_map(params![start_ms], |r| r.get::<_, String>(0))
+                .query_map(params![start_ms], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                })
                 .map_err(|e| format!("读取今日成交汇总失败：{e}"))?;
+            let mut parsed_fills: Vec<(String, crate::core::types::TradeInfo)> = Vec::new();
+            let mut real_by_oid: std::collections::HashSet<(String, String)> =
+                std::collections::HashSet::new();
+            let mut real_by_cloid: std::collections::HashSet<(String, String)> =
+                std::collections::HashSet::new();
             for row in rows {
-                let json_str = row.map_err(|e| format!("解析成交 JSON 行失败：{e}"))?;
+                let (row_cloid, json_str) =
+                    row.map_err(|e| format!("解析成交 JSON 行失败：{e}"))?;
                 let fill = match serde_json::from_str::<crate::core::types::TradeInfo>(&json_str) {
                     Ok(f) => f,
                     Err(e) => {
@@ -1223,6 +1249,32 @@ impl DataEngine {
                         continue;
                     }
                 };
+                if !fill.trade_id.starts_with("local:") {
+                    if !fill.order_id.is_empty() {
+                        real_by_oid.insert((fill.account_id.clone(), fill.order_id.clone()));
+                    }
+                    if !fill.client_order_id.is_empty() {
+                        real_by_cloid.insert((fill.account_id.clone(), fill.client_order_id.clone()));
+                    }
+                    if !row_cloid.is_empty() {
+                        real_by_cloid.insert((fill.account_id.clone(), row_cloid.clone()));
+                    }
+                }
+                parsed_fills.push((row_cloid, fill));
+            }
+            for (row_cloid, fill) in parsed_fills {
+                if fill.trade_id.starts_with("local:") {
+                    let dup_oid = !fill.order_id.is_empty()
+                        && real_by_oid.contains(&(fill.account_id.clone(), fill.order_id.clone()));
+                    let dup_cloid = (!fill.client_order_id.is_empty()
+                        && real_by_cloid
+                            .contains(&(fill.account_id.clone(), fill.client_order_id.clone())))
+                        || (!row_cloid.is_empty()
+                            && real_by_cloid.contains(&(fill.account_id.clone(), row_cloid)));
+                    if dup_oid || dup_cloid {
+                        continue;
+                    }
+                }
                 out.fill_count += 1;
                 let notional = if fill.price.is_finite() && fill.quantity.is_finite() {
                     (fill.price * fill.quantity).abs()

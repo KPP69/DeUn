@@ -282,19 +282,38 @@ fn resolve_and_backfill_leg_symbols(
     )
 }
 
+fn rotation_bid_h_eval(best: &super::signal::RotationSignalRow) -> f64 {
+    let h_eval_raw = if best.diffusion_horizon_hours.is_finite()
+        && best.diffusion_horizon_hours > 0.0
+    {
+        best.diffusion_horizon_hours
+            .min(crate::strategy::funding::ROTATION_H_REF_HOURS)
+    } else {
+        best.optimal_hold_hours
+    };
+    if h_eval_raw.is_finite() && h_eval_raw > 0.0 {
+        h_eval_raw.clamp(
+            crate::strategy::funding::MIN_SURVIVAL_HOLD_HOURS,
+            crate::strategy::funding::ROTATION_H_REF_HOURS,
+        )
+    } else {
+        4.0
+    }
+}
+
 fn release_rotation_lease_if_confirmed_flat(deps: &RunnerDeps, inst: &StrategyInstance) {
     crate::strategy::common::try_release_lease_if_confirmed_flat(deps, inst);
 }
 
-fn clear_active_symbol_and_invalidate(deps: &RunnerDeps, strategy_id: &str) {
+fn clear_active_symbol_and_invalidate(deps: &RunnerDeps, inst: &StrategyInstance) {
     let _ = strategy::update_active_symbol(
         &deps.db,
-        strategy_id,
+        &inst.id,
         None,
         Some(String::new()),
         Some(String::new()),
     );
-    deps.pair_leases.release_by_strategy(strategy_id);
+    release_rotation_lease_if_confirmed_flat(deps, inst);
     crate::strategy::runtime::invalidate_strategy_cache(&deps.db);
 }
 
@@ -621,13 +640,6 @@ async fn complete_rotation_close(
     .await;
     let net_close_pnl = final_upnl + state.accrued_funding_usd - final_fee;
     state.last_close_loss_exit = !net_close_pnl.is_finite() || net_close_pnl < 0.0;
-    if reason == "arbiter_preempt" {
-        deps.pair_leases.note_preempt_completed_at(
-            &inst.leg_a.account_id,
-            &inst.leg_b.account_id,
-            now,
-        );
-    }
 }
 
 struct FinalizeCycleAccountingCtx<'a> {
@@ -645,6 +657,41 @@ struct FinalizeCycleAccountingCtx<'a> {
     cancel_open_orders: bool,
 }
 
+/// W4: Query both legs' authoritative REST funding ledgers at cycle close.
+/// When BOTH legs return `Ok`, returns `Some(sum_a + sum_b)` directly (including `0.0` when
+/// no settlement occurred), preventing linear `accrued_funding_usd` from fabricating unsettled
+/// funding PnL.
+async fn query_exact_close_funding_usd(
+    sync: &crate::market::sync::SyncManager,
+    inst: &StrategyInstance,
+    state: &mut RotationState,
+    sym_a: &str,
+    sym_b: &str,
+) -> Option<f64> {
+    let opened_at = state.opened_at_ms?;
+    let (ad_a, ad_b) = (
+        sync.adapter(&inst.leg_a.account_id)?,
+        sync.adapter(&inst.leg_b.account_id)?,
+    );
+    let (res_a, res_b) = tokio::join!(
+        ad_a.query_funding_payments(&inst.leg_a.account_id, sym_a, opened_at),
+        ad_b.query_funding_payments(&inst.leg_b.account_id, sym_b, opened_at),
+    );
+    let (Ok(pa), Ok(pb)) = (res_a, res_b) else {
+        return None;
+    };
+    let sum_a: f64 = pa.iter().map(|p| p.amount_usd).filter(|v| v.is_finite()).sum();
+    let sum_b: f64 = pb.iter().map(|p| p.amount_usd).filter(|v| v.is_finite()).sum();
+    let total = sum_a + sum_b;
+    if total.is_finite() {
+        state.ledger_funding_usd = Some(total);
+        state.accrued_funding_usd = total;
+        Some(total)
+    } else {
+        None
+    }
+}
+
 async fn finalize_rotation_cycle_accounting(
     deps: &RunnerDeps,
     cache: &RotationRuntimeCache,
@@ -652,7 +699,11 @@ async fn finalize_rotation_cycle_accounting(
     state: &mut RotationState,
     ctx: FinalizeCycleAccountingCtx<'_>,
 ) {
-    if !reconcile_real_funding_payments(deps, inst, state, ctx.sym_a, ctx.sym_b).await {
+    let exact_rest_funding =
+        query_exact_close_funding_usd(&deps.exec.sync, inst, state, ctx.sym_a, ctx.sym_b).await;
+    if exact_rest_funding.is_none()
+        && !reconcile_real_funding_payments(deps, inst, state, ctx.sym_a, ctx.sym_b).await
+    {
         tracing::warn!(
             "[rotation] reconcile_real_funding_payments returned false during close accounting for {} ({} / {})",
             inst.id,
@@ -664,11 +715,18 @@ async fn finalize_rotation_cycle_accounting(
         s.last_funding_reconcile_bucket = None;
         s.last_funding_reconcile_attempt_ms = None;
     });
-    let final_funding = state.accrued_funding_usd;
+    let final_funding = exact_rest_funding.unwrap_or(state.accrued_funding_usd);
     if ctx.cancel_open_orders {
         cancel_both_legs_open_orders(deps, inst, ctx.sym_a, ctx.sym_b, true).await;
     }
-    clear_active_symbol_and_invalidate(deps, &inst.id);
+    if ctx.reason == "arbiter_preempt" {
+        deps.pair_leases.note_preempt_completed_at(
+            &inst.leg_a.account_id,
+            &inst.leg_b.account_id,
+            ctx.now_ms,
+        );
+    }
+    clear_active_symbol_and_invalidate(deps, inst);
     let plan = ctx.prev_direction.map(|d| d.label_cn()).unwrap_or("-");
     let outcome = finalize_and_record_rotation_close(
         &deps.db,
@@ -765,7 +823,7 @@ async fn fetch_authoritative_observed_legs_detailed(
 ) -> Option<(ObservedLegs, f64, f64)> {
     let adapter_a = deps.exec.sync.adapter(&inst.leg_a.account_id)?;
     let adapter_b = deps.exec.sync.adapter(&inst.leg_b.account_id)?;
-    let (pos_list_a, pos_list_b) =
+    let (pos_list_a, pos_list_b, _) =
         crate::reconcile::fetch_pair_positions_authoritative(&adapter_a, &adapter_b).await?;
     let (qty_a, upnl_a, mark_a) = sum_leg_positions(&pos_list_a, sym_a);
     let (qty_b, upnl_b, mark_b) = sum_leg_positions(&pos_list_b, sym_b);
@@ -1167,15 +1225,43 @@ pub async fn tick_rotation_strategy(
             // stay strictly read-only (keep basis rings warm) and clear all wait timers so
             // timing timeout cannot accumulate while blocked and force a bad-basis entry on release.
             if let Some(lease) = blocked_lease {
-                if master_on && !inst.record_only {
-                    if let Some(best) = timing_candidates.first().copied() {
-                        let h_eval = if best.diffusion_horizon_hours.is_finite() && best.diffusion_horizon_hours > 0.0 {
-                            best.diffusion_horizon_hours
-                                .min(crate::strategy::funding::ROTATION_H_REF_HOURS)
-                                .clamp(0.5, 48.0)
-                        } else {
-                            4.0
+                let clear_rot_bid = || {
+                    deps.pair_leases.clear_bid(
+                        &inst.leg_a.account_id,
+                        &inst.leg_b.account_id,
+                        &inst.id,
+                    );
+                };
+                if master_on
+                    && !inst.record_only
+                    && check_pre_open_live_and_margin(deps, inst, params.margin_per_leg_usd).is_ok()
+                {
+                    let actionable_best = timing_candidates.iter().copied().find(|cand| {
+                        let Some(raw_b) = cand.raw_basis_bps else {
+                            return false;
                         };
+                        let ring_key = format!("{}:{}", inst.id, cand.symbol);
+                        let dir_long_a = cand.direction == "longAShortB";
+                        cache.with_slot(&inst.id, |slot_opt| {
+                            let Some(ring) = slot_opt.and_then(|s| s.rings.get(&ring_key)) else {
+                                return true;
+                            };
+                            matches!(
+                                ring.evaluate_entry(
+                                    ts,
+                                    ts,
+                                    raw_b,
+                                    dir_long_a,
+                                    params.entry_edge_bps,
+                                    params.timing_timeout_min,
+                                ),
+                                TimingDecision::Execute { .. }
+                                    | TimingDecision::TimeoutExecute { .. }
+                            )
+                        })
+                    });
+                    if let Some(best) = actionable_best {
+                        let h_eval = rotation_bid_h_eval(best);
                         let rot_usd_per_h = if best.expected_net_usd.is_finite() {
                             best.expected_net_usd.max(0.0) / h_eval
                         } else {
@@ -1183,7 +1269,11 @@ pub async fn tick_rotation_strategy(
                         };
                         if rot_usd_per_h > 0.0 {
                             let rot_margin_per_leg = params.margin_per_leg_usd.max(1.0);
-                            let rot_notional_per_leg = if best.safe_leverage.is_finite() && best.safe_leverage > 0.0 {
+                            let rot_notional_per_leg = if best.target_notional_usd.is_finite()
+                                && best.target_notional_usd > 0.0
+                            {
+                                best.target_notional_usd
+                            } else if best.safe_leverage.is_finite() && best.safe_leverage > 0.0 {
                                 rot_margin_per_leg * best.safe_leverage
                             } else {
                                 rot_margin_per_leg
@@ -1209,25 +1299,13 @@ pub async fn tick_rotation_strategy(
                                 ts,
                             );
                         } else {
-                            deps.pair_leases.clear_bid(
-                                &inst.leg_a.account_id,
-                                &inst.leg_b.account_id,
-                                &inst.id,
-                            );
+                            clear_rot_bid();
                         }
                     } else {
-                        deps.pair_leases.clear_bid(
-                            &inst.leg_a.account_id,
-                            &inst.leg_b.account_id,
-                            &inst.id,
-                        );
+                        clear_rot_bid();
                     }
                 } else {
-                    deps.pair_leases.clear_bid(
-                        &inst.leg_a.account_id,
-                        &inst.leg_b.account_id,
-                        &inst.id,
-                    );
+                    clear_rot_bid();
                 }
                 let note = format!(
                     "锁仓暂停：同组{}持仓 {} 中（只读预热）",
@@ -1423,29 +1501,18 @@ pub async fn tick_rotation_strategy(
             // Publish arbiter bid ONLY after passing basis timing, record_only, depth, and margin checks
             // (symmetric with `spread::auto_pool`), using the actual winning `best` candidate.
             {
-                let h_eval_raw = if best.diffusion_horizon_hours.is_finite()
-                    && best.diffusion_horizon_hours > 0.0
-                {
-                    best.diffusion_horizon_hours
-                        .min(crate::strategy::funding::ROTATION_H_REF_HOURS)
-                } else {
-                    best.optimal_hold_hours
-                };
-                let h_eval = if h_eval_raw.is_finite() && h_eval_raw > 0.0 {
-                    h_eval_raw.clamp(
-                        crate::strategy::funding::MIN_SURVIVAL_HOLD_HOURS,
-                        crate::strategy::funding::ROTATION_H_REF_HOURS,
-                    )
-                } else {
-                    4.0
-                };
+                let h_eval = rotation_bid_h_eval(best);
                 let rot_usd_per_h = if best.expected_net_usd.is_finite() {
                     best.expected_net_usd.max(0.0) / h_eval
                 } else {
                     0.0
                 };
                 let rot_margin_per_leg = params.margin_per_leg_usd.max(1.0);
-                let rot_notional_per_leg = if best.safe_leverage.is_finite() && best.safe_leverage > 0.0 {
+                let rot_notional_per_leg = if best.target_notional_usd.is_finite()
+                    && best.target_notional_usd > 0.0
+                {
+                    best.target_notional_usd
+                } else if best.safe_leverage.is_finite() && best.safe_leverage > 0.0 {
                     rot_margin_per_leg * best.safe_leverage
                 } else {
                     rot_margin_per_leg
@@ -1563,7 +1630,7 @@ pub async fn tick_rotation_strategy(
                         ),
                     );
                     if let Err(err) = lev_a_res.and(lev_b_res) {
-                        clear_active_symbol_and_invalidate(deps, &inst.id);
+                        clear_active_symbol_and_invalidate(deps, inst);
                         let (s_after, _) = step(
                             &state,
                             RotationEvent::OpenAborted {
@@ -1683,7 +1750,7 @@ pub async fn tick_rotation_strategy(
                             reason,
                             stop_reason: _,
                         } => {
-                            clear_active_symbol_and_invalidate(deps, &inst.id);
+                            clear_active_symbol_and_invalidate(deps, inst);
                             RotationEvent::OpenAborted {
                                 now_ms: now_ms(),
                                 reason: format!("{symbol}: {reason}"),
@@ -1699,7 +1766,7 @@ pub async fn tick_rotation_strategy(
                                 &symbol,
                                 orphan_rollback.as_ref(),
                             );
-                            clear_active_symbol_and_invalidate(deps, &inst.id);
+                            clear_active_symbol_and_invalidate(deps, inst);
                             RotationEvent::OpenAborted {
                                 now_ms: now_ms(),
                                 reason: format!("{symbol}: {reason}"),
@@ -1716,7 +1783,7 @@ pub async fn tick_rotation_strategy(
                                     reason
                                 ),
                             );
-                            clear_active_symbol_and_invalidate(deps, &inst.id);
+                            clear_active_symbol_and_invalidate(deps, inst);
                             // Opening TradingBound only fires on guaranteed zero-fill rejections;
                             // clear in-memory active_symbol before step/persist so pause expiry
                             // resumes cleanly to Idle instead of Reconciling.
@@ -1728,7 +1795,7 @@ pub async fn tick_rotation_strategy(
                                 reason,
                             }
                         }
-                        TwoLegOutcome::Imbalanced { reason } => {
+                        TwoLegOutcome::Imbalanced { reason, .. } => {
                             deps.exec.bus.log(
                                 "warn",
                                 "策略",
@@ -1910,7 +1977,7 @@ pub async fn tick_rotation_strategy(
                     0.0
                 };
                 let hold_h = if r.auto_hold_max.is_finite() && r.auto_hold_max > 0.0 {
-                    r.auto_hold_max.max(1.0)
+                    (r.auto_hold_max / 60.0).max(1.0)
                 } else {
                     DEFAULT_AUTO_HOLD_MAX.max(1.0)
                 };
@@ -2152,7 +2219,6 @@ pub async fn tick_rotation_strategy(
                     (None, None)
                 };
                 legs.pay_next_funding_ms = held_pay_ms;
-                legs.elastic_tp_bps = cur_row.map(|r| r.elastic_tp_bps);
                 let holder_hourly_usd = current_gross_apr_pct
                     .filter(|v| v.is_finite())
                     .map(|g| (legs.qty_a.abs() * legs.mark_px) * (g / 100.0) / 8_760.0)
@@ -2328,6 +2394,8 @@ pub async fn tick_rotation_strategy(
                             },
                         )
                         .await;
+                        state.unreconciled_pnl = pre_step_state.unreconciled_pnl;
+                        state.fee_drift_warning = pre_step_state.fee_drift_warning.clone();
                         if pre_step_state.last_close_loss_exit {
                             let key = base_sym.to_uppercase();
                             let entry = state.symbol_cooldowns.entry(key).or_default();
@@ -2337,6 +2405,11 @@ pub async fn tick_rotation_strategy(
                                 .saturating_mul(1i64 << shift);
                             entry.blocked_until_ms = now.saturating_add(backoff_ms);
                             state.last_close_loss_exit = true;
+                        }
+                        if pre_step_state.last_close_loss_exit
+                            || state.unreconciled_pnl
+                            || state.fee_drift_warning.is_some()
+                        {
                             let _ = persist_state_if_dirty(
                                 &deps.db,
                                 cache,
@@ -2372,12 +2445,15 @@ pub async fn tick_rotation_strategy(
                 let mut urgent = state.close_urgent;
                 if !urgent {
                     let (step_a, step_b) = leg_step_sizes(deps, inst, &sym_a, &sym_b);
+                    let cached_fee_est = cache
+                        .with_slot(&inst.id, |slot| slot.and_then(|s| s.last_non_flat_pnl).map(|(_, f)| f))
+                        .unwrap_or(0.0);
                     let legs = observe_legs(
                         deps,
                         inst,
                         &sym_a,
                         &sym_b,
-                        0.0,
+                        cached_fee_est,
                         None,
                         state.accrued_funding_usd,
                     );
@@ -2662,7 +2738,7 @@ pub async fn tick_rotation_strategy(
                     // re-evaluate live executable L2 close PnL; revert to Holding if criteria no longer hold.
                     let is_voluntary_close = matches!(
                         reason.as_str(),
-                        "take_profit" | "migration_switch"
+                        "take_profit" | "migration_switch" | "arbiter_preempt" | "stale_yield_escape"
                     );
                     if is_voluntary_close {
                         let mut recheck_legs = observe_legs(
@@ -2740,20 +2816,39 @@ pub async fn tick_rotation_strategy(
                         .filter(|v| v.is_finite())
                         .unwrap_or(state.accrued_funding_usd);
                         let buffer_usd = recheck_notional * (params.tp_buffer_bps / 10_000.0);
-                        let still_valid = match (
-                            recheck_legs.has_executable_close_pnl,
-                            recheck_legs.executable_close_pnl_usd,
-                        ) {
-                            (true, Some(exec_pnl)) if exec_pnl.is_finite() => {
-                                let real_net = exec_pnl + exit_funding_usd - buffer_usd;
-                                if reason == "take_profit" {
-                                    real_net >= params.take_profit_min_usd
-                                } else {
-                                    real_net >= 0.0
-                                }
-                            }
-                            _ => false,
+                        let preempt_offer_still_valid = if reason == "arbiter_preempt" {
+                            let holder_hourly_usd = cur_row
+                                .map(|r| r.gross_apr_pct)
+                                .filter(|v| v.is_finite())
+                                .map(|g| recheck_notional * (g / 100.0) / 8_760.0)
+                                .unwrap_or(0.0);
+                            deps.pair_leases
+                                .check_preempt_offer_at(
+                                    &inst.leg_a.account_id,
+                                    &inst.leg_b.account_id,
+                                    &inst.id,
+                                    holder_hourly_usd,
+                                    ts,
+                                )
+                                .is_some()
+                        } else {
+                            true
                         };
+                        let still_valid = preempt_offer_still_valid
+                            && match (
+                                recheck_legs.has_executable_close_pnl,
+                                recheck_legs.executable_close_pnl_usd,
+                            ) {
+                                (true, Some(exec_pnl)) if exec_pnl.is_finite() => {
+                                    let real_net = exec_pnl + exit_funding_usd - buffer_usd;
+                                    if reason == "take_profit" {
+                                        real_net >= params.take_profit_min_usd
+                                    } else {
+                                        real_net >= 0.0
+                                    }
+                                }
+                                _ => false,
+                            };
                         if !still_valid {
                             let revert_reason = format!(
                                 "平仓前 L2 复核 ({reason}) 未再满足盈利/保本门槛，撤回平仓恢复持仓"
@@ -2899,7 +2994,7 @@ pub async fn tick_rotation_strategy(
                         cache.with_slot_mut(&inst.id, |slot| {
                             slot.opening_cancel_wait_since_ms = None;
                         });
-                        clear_active_symbol_and_invalidate(deps, &inst.id);
+                        clear_active_symbol_and_invalidate(deps, inst);
                         RotationEvent::OpenAborted {
                             now_ms: ts,
                             reason: abort_reason.into(),
@@ -4321,7 +4416,45 @@ async fn run_close(
             );
             *state = s_next;
         }
-        TwoLegOutcome::Imbalanced { reason } => {
+        TwoLegOutcome::Imbalanced {
+            reason,
+            filled_a,
+            avg_a,
+            filled_b,
+            avg_b,
+        } => {
+            // W4: Preserve realized PnL of any leg that already closed before transitioning to Reconciling.
+            let (ea_opt, eb_opt) = observe_leg_entry_prices(deps, inst, sym_a, sym_b);
+            let mut partial_notional = 0.0_f64;
+            let mut partial_pnl = 0.0_f64;
+            let long_a = state.direction == Some(DirectionChoice::LongAShortB);
+            if filled_a.is_finite() && filled_a > 0.0 {
+                if let Some(px_a) = avg_a.filter(|p| p.is_finite() && *p > 0.0) {
+                    partial_notional += filled_a * px_a;
+                    if let Some(entry_a) = ea_opt.filter(|p| p.is_finite() && *p > 0.0) {
+                        partial_pnl += if long_a {
+                            (px_a - entry_a) * filled_a
+                        } else {
+                            (entry_a - px_a) * filled_a
+                        };
+                    }
+                }
+            }
+            if filled_b.is_finite() && filled_b > 0.0 {
+                if let Some(px_b) = avg_b.filter(|p| p.is_finite() && *p > 0.0) {
+                    partial_notional += filled_b * px_b;
+                    if let Some(entry_b) = eb_opt.filter(|p| p.is_finite() && *p > 0.0) {
+                        partial_pnl += if long_a {
+                            (entry_b - px_b) * filled_b
+                        } else {
+                            (px_b - entry_b) * filled_b
+                        };
+                    }
+                }
+            }
+            if partial_notional > 0.0 || partial_pnl != 0.0 {
+                accumulate_closed_tranche(state, partial_notional, 0.0, partial_pnl);
+            }
             cache.with_slot_mut(&inst.id, reset_close_maker_state);
             let (s_next, _) = step(
                 state,
@@ -4473,7 +4606,7 @@ async fn run_reconcile(
         let now = now_ms();
         cancel_both_legs_open_orders(deps, inst, sym_a, sym_b, true).await;
         cache.with_slot_mut(&inst.id, |s| { s.last_non_flat_pnl = None; });
-        clear_active_symbol_and_invalidate(deps, &inst.id);
+        clear_active_symbol_and_invalidate(deps, inst);
         complete_unopened_flat_reconcile(state, params, now, reason);
         deps.exec.bus.log(
             "info",
@@ -5191,7 +5324,12 @@ async fn sync_single_protect_leg(
             } => {
                 // Place replacement triggers BEFORE canceling stale triggers so the position
                 // is never left naked if replacement placement fails.
-                let had_existing = !existing.is_empty();
+                let had_existing_sl = existing
+                    .iter()
+                    .any(|o| o.tpsl.eq_ignore_ascii_case("sl"));
+                let had_existing_tp = existing
+                    .iter()
+                    .any(|o| o.tpsl.eq_ignore_ascii_case("tp"));
                 let mut placement_err: Option<String> = None;
                 let mut sl_ok = place_sl.is_none();
                 let mut tp_ok = place_tp.is_none();
@@ -5278,10 +5416,12 @@ async fn sync_single_protect_leg(
                 }
                 if !(sl_ok && tp_ok) {
                     leg_failed = true;
-                    if !had_existing {
+                    let sl_unprotected = !sl_ok && !had_existing_sl;
+                    let tp_only_unprotected = !tp_ok && !had_existing_tp && !had_existing_sl;
+                    if sl_unprotected || tp_only_unprotected {
                         let detail = placement_err.unwrap_or_else(|| "未知错误".to_string());
                         let msg = format!(
-                            "[保护单缺失] 策略 {} 初始挂单保护失败 ({}/{}): {detail}，当前持仓暂未受保护",
+                            "[保护单缺失] 策略 {} 止损/保护单缺失 ({}/{}): {detail}，当前持仓暂未受保护",
                             inst.display_tag(),
                             leg_ref.exchange_id,
                             sym
@@ -5574,27 +5714,54 @@ fn compute_next_settlement_carry_bps(
     state_dir: Option<DirectionChoice>,
     cur_row: &RotationSignalRow,
 ) -> Option<f64> {
-    if !direction_matches(state_dir, &cur_row.direction) {
-        return Some(0.0);
-    }
-    let long_a = state_dir == Some(DirectionChoice::LongAShortB);
-    let a_receives = if long_a {
-        cur_row.rate_a_1h_bps < 0.0
-    } else {
-        cur_row.rate_a_1h_bps > 0.0
+    let long_a = match state_dir {
+        Some(DirectionChoice::LongAShortB) => true,
+        Some(DirectionChoice::ShortALongB) => false,
+        None => return None,
     };
-    let (recv_ex, recv_sym) = if a_receives {
-        (&inst.leg_a.exchange_id, sym_a)
+    let a_cf_1h_bps = if long_a {
+        -cur_row.rate_a_1h_bps
     } else {
-        (&inst.leg_b.exchange_id, sym_b)
+        cur_row.rate_a_1h_bps
     };
-    let interval_h = catalog
-        .get_exact(recv_ex, recv_sym)
+    let b_cf_1h_bps = if long_a {
+        cur_row.rate_b_1h_bps
+    } else {
+        -cur_row.rate_b_1h_bps
+    };
+    let interval_a = catalog
+        .get_exact(&inst.leg_a.exchange_id, sym_a)
         .and_then(|m| m.funding_interval_h)
         .filter(|h| h.is_finite() && *h > 0.0)
         .unwrap_or(1.0)
         .clamp(1.0, 8.0);
-    Some((cur_row.gross_spread_1h_bps * interval_h).max(0.0))
+    let interval_b = catalog
+        .get_exact(&inst.leg_b.exchange_id, sym_b)
+        .and_then(|m| m.funding_interval_h)
+        .filter(|h| h.is_finite() && *h > 0.0)
+        .unwrap_or(1.0)
+        .clamp(1.0, 8.0);
+    let net_cf_1h = a_cf_1h_bps + b_cf_1h_bps;
+    if !net_cf_1h.is_finite() {
+        return None;
+    }
+    if net_cf_1h < 0.0 {
+        let pay_iv = match (a_cf_1h_bps < 0.0, b_cf_1h_bps < 0.0) {
+            (true, true) => interval_a.max(interval_b),
+            (true, false) => interval_a,
+            (false, true) => interval_b,
+            (false, false) => interval_a.max(interval_b),
+        };
+        Some(net_cf_1h * pay_iv)
+    } else {
+        let recv_iv = match (a_cf_1h_bps > 0.0, b_cf_1h_bps > 0.0) {
+            (true, true) => interval_a.min(interval_b),
+            (true, false) => interval_a,
+            (false, true) => interval_b,
+            (false, false) => 1.0,
+        };
+        Some(net_cf_1h * recv_iv)
+    }
 }
 
 /// Compute conservative settled funding cash for voluntary exit gating:
@@ -5674,13 +5841,33 @@ fn compute_effective_settled_funding_usd(ctx: &SettledFundingCtx<'_>) -> Option<
     // `accrued_funding_usd` (which already includes the paying leg's negative carry over
     // `[opened_at_ms, ts]`) rather than double-subtracting `unpaid_pay_liability` or blinding
     // exits forever.
-    let settle_interval_ms = funding_interval_ms(Some(resolve_pair_funding_interval_hours(
-        catalog,
-        &inst.leg_a.exchange_id,
-        sym_a,
-        &inst.leg_b.exchange_id,
-        sym_b,
-    )));
+    // W4: Only allow estimated fallback after the RECEIVING leg's real settlement boundary
+    // has elapsed (never min(interval_a, interval_b) which would credit an unsettled 8h leg at 1h).
+    let recv_interval_h = {
+        let ia = catalog
+            .get_exact(&inst.leg_a.exchange_id, sym_a)
+            .and_then(|m| m.funding_interval_h)
+            .filter(|h| h.is_finite() && *h > 0.0)
+            .unwrap_or(1.0);
+        let ib = catalog
+            .get_exact(&inst.leg_b.exchange_id, sym_b)
+            .and_then(|m| m.funding_interval_h)
+            .filter(|h| h.is_finite() && *h > 0.0)
+            .unwrap_or(1.0);
+        if let Some(row) = cur_row {
+            let long_a = state.direction == Some(DirectionChoice::LongAShortB);
+            let a_cf = if long_a { -row.rate_a_1h_bps } else { row.rate_a_1h_bps };
+            let b_cf = if long_a { row.rate_b_1h_bps } else { -row.rate_b_1h_bps };
+            match (a_cf > 0.0, b_cf > 0.0) {
+                (true, false) => ia,
+                (false, true) => ib,
+                _ => ia.max(ib),
+            }
+        } else {
+            ia.max(ib)
+        }
+    };
+    let settle_interval_ms = funding_interval_ms(Some(recv_interval_h));
     let crossed_settlement = state
         .opened_at_ms
         .is_some_and(|opened| crossed_settlement_boundary(opened, ts, settle_interval_ms));

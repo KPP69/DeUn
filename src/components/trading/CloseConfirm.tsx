@@ -193,7 +193,7 @@ export default function CloseConfirm({
           </div>
         )
       }
-      onConfirm={() => void confirm()}
+      onConfirm={confirm}
       onCancel={() => {
         if (!closing) onClose();
       }}

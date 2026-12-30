@@ -45,30 +45,38 @@ pub const SOCKET_ALIVE_MS: i64 = 25_000;
 /// Hard ceiling on how long a quiet symbol can remain fresh via shared-socket traffic (60s).
 pub const SYMBOL_QUIET_MAX_MS: i64 = 60_000;
 
+/// Maximum tolerated future clock skew for venue orderbook timestamps (5 seconds).
+const MAX_FUTURE_CLOCK_SKEW_MS: i64 = 5_000;
+
 /// Pure two-tier freshness predicate:
 /// - Tier 1: the symbol's own book timestamp is within [`STREAM_STALE_MS`] (10s).
 /// - Tier 2: the symbol is quiet (`<= SYMBOL_QUIET_MAX_MS`, 60s) AND the shared
 ///   exchange socket has received traffic within [`SOCKET_ALIVE_MS`] (25s).
+///
+/// Timestamps implausibly far in the future beyond `MAX_FUTURE_CLOCK_SKEW_MS` are rejected.
 pub fn is_fresh_timestamps(book_ts: i64, socket_alive_ts: Option<i64>, now_ms: i64) -> bool {
     if book_ts <= 0 {
         return false;
     }
     let book_age = now_ms.saturating_sub(book_ts);
+    if book_age < -MAX_FUTURE_CLOCK_SKEW_MS {
+        return false;
+    }
     if book_age <= STREAM_STALE_MS {
         return true;
     }
     if book_age <= SYMBOL_QUIET_MAX_MS {
         if let Some(alive_ts) = socket_alive_ts {
-            if alive_ts > 0 && now_ms.saturating_sub(alive_ts) <= SOCKET_ALIVE_MS {
-                return true;
+            if alive_ts > 0 {
+                let alive_age = now_ms.saturating_sub(alive_ts);
+                if (-MAX_FUTURE_CLOCK_SKEW_MS..=SOCKET_ALIVE_MS).contains(&alive_age) {
+                    return true;
+                }
             }
         }
     }
     false
 }
-
-/// Maximum tolerated future clock skew for venue orderbook timestamps (5 seconds).
-const MAX_FUTURE_CLOCK_SKEW_MS: i64 = 5_000;
 
 /// Strict entry-only per-symbol freshness predicate (10s):
 /// drops the 60s quiet-symbol socket-heartbeat bypass so new entries never fire on stale books,
@@ -1712,6 +1720,15 @@ impl RealtimeEngine {
                                         ),
                                     );
                                 } else {
+                                    if let Some(failed_sym) = v
+                                        .get("symbol")
+                                        .and_then(|s| s.as_str())
+                                        .or_else(|| v.get("id").and_then(|s| s.as_str()))
+                                        .filter(|s| !s.is_empty() && sub_ctx.subscribed.contains(*s))
+                                        .map(|s| s.to_string())
+                                    {
+                                        sub_ctx.subscribed.remove(&failed_sym);
+                                    }
                                     self.bus.log(
                                         "warn",
                                         "行情",
@@ -1744,10 +1761,13 @@ impl RealtimeEngine {
                                                     .arch_pending_lot_updates
                                                     .insert(market_id, lots_per_unit);
                                             }
-                                            self.catalog.update_tick_size_by_market_id(
+                                            let new_step = (lots_per_unit > 0)
+                                                .then_some(1.0 / lots_per_unit as f64);
+                                            self.catalog.update_tick_and_step_by_market_id(
                                                 exchange_id,
                                                 market_id as u64,
                                                 new_tick,
+                                                new_step,
                                             );
                                         }
                                     } else {

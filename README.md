@@ -50,7 +50,7 @@ cargo clippy --locked --manifest-path src-tauri/Cargo.toml \
 cargo test --locked --manifest-path src-tauri/Cargo.toml
 ```
 
-推送分支或 PR 后，`.github/workflows/build.yml` 自动执行 Linux 全量检查与 Windows 便携包构建。
+推送分支或 PR 后，`.github/workflows/build.yml` 自动执行 Linux 全量检查与 Windows 便携包构建（含 39 项后端静态门禁、全量前后端回归测试与打包体积预算校验，v2 实盘加固已全面覆盖 7 家永续 DEX 与双策略引擎）。
 
 ## 文档索引
 

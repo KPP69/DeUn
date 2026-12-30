@@ -1481,13 +1481,17 @@ impl ArcusAdapter {
             .await?;
         let mut parsed = self.parse_order_object(&v);
         if parsed.filled_quantity > 0.0 && parsed.average_fill_price.is_none() {
+            let covered_vwap = |key: &str| -> Option<f64> {
+                self.orders
+                    .real_fill_vwap_if_covered(key, parsed.filled_quantity)
+            };
             let cached_vwap = (!parsed.client_order_id.is_empty())
-                .then(|| self.orders.real_fill_vwap(&parsed.client_order_id))
+                .then(|| covered_vwap(&parsed.client_order_id))
                 .flatten()
                 .or_else(|| {
                     self.orders
                         .get_by_account_oid(&self.account_id, &parsed.order_id)
-                        .and_then(|o| self.orders.real_fill_vwap(&o.client_order_id))
+                        .and_then(|o| covered_vwap(&o.client_order_id))
                 });
             if let Some(px) = cached_vwap {
                 parsed.average_fill_price = Some(px);
@@ -2239,6 +2243,7 @@ mod tests {
         );
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
         a.ws_rpc.attach(tx);
+        { let mut st = a.ws_state.lock().unwrap(); st.on_connect(Instant::now()); st.degraded = false; }
         let a_bg = Arc::clone(&a);
         let timestamps = Arc::new(std::sync::Mutex::new(Vec::<i64>::new()));
         let ts_bg = Arc::clone(&timestamps);

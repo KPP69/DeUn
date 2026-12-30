@@ -56,8 +56,19 @@ export function useStrategies() {
   }, [fetchAll, storeRefresh]);
 
   useEffect(() => {
-    const t = setInterval(() => void storeRefresh({ maxAgeMs: 9_000 }), 10_000);
-    return () => clearInterval(t);
+    const tick = () => {
+      if (typeof document !== "undefined" && document.hidden) return;
+      void storeRefresh({ maxAgeMs: 9_000 });
+    };
+    const onVis = () => {
+      if (typeof document !== "undefined" && !document.hidden) tick();
+    };
+    const t = setInterval(tick, 10_000);
+    document.addEventListener("visibilitychange", onVis);
+    return () => {
+      clearInterval(t);
+      document.removeEventListener("visibilitychange", onVis);
+    };
   }, [storeRefresh]);
 
   const tradable = useMemo(

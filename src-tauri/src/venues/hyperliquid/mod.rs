@@ -231,7 +231,7 @@ impl Venue for HyperliquidVenue {
             isolated_margin_only: self.dex.is_some(),
             post_only_orders: true,
             fast_cancel: true,
-            native_modify: true,
+            native_modify: false,
             order_ttl: true,
             atomic_tpsl_pair: false,
             native_liquidation_price: true,

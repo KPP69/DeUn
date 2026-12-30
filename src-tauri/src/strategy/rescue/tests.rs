@@ -1032,9 +1032,11 @@ async fn dust_step_5_bump_and_flatten_runs_once_and_guards_zero_fill() {
     // target_notional = 10.0 * 1.15 = 11.5; bump_px = 100.1 * 1.001 = 100.2001; align_up(11.5/100.2001, 0.001) = 0.115.
     assert!((pb[1].quantity - 0.115).abs() < 1e-12, "bump qty={}", pb[1].quantity);
     assert_eq!(pb[1].price, Some(101.0));
-    assert_eq!(
-        deps.dust_bump_tried.lock().unwrap().get(&inst.id).map(|s| s.as_str()),
-        Some("io:BTC")
+    assert!(
+        deps.dust_bump_tried
+            .lock()
+            .unwrap()
+            .contains_key(&(inst.id.clone(), inst.leg_b.account_id.clone(), "IO:BTC".to_string()))
     );
     {
         let stats = deps.stats.lock().unwrap();
@@ -1487,9 +1489,16 @@ mod prop_tests {
                     .find(|s| s.id == env.instance.id)
                     .unwrap();
                 prop_assert!(reloaded.enabled, "I3: Step 5 failure must pause status_phase, never disable strategy");
-                prop_assert_eq!(
-                    deps.dust_bump_tried.lock().unwrap().get(&env.instance.id).cloned(),
-                    Some(naked_sym.clone())
+                let naked_acc = if on_leg_a {
+                    env.instance.leg_a.account_id.clone()
+                } else {
+                    env.instance.leg_b.account_id.clone()
+                };
+                prop_assert!(
+                    deps.dust_bump_tried
+                        .lock()
+                        .unwrap()
+                        .contains_key(&(env.instance.id.clone(), naked_acc, naked_sym.to_ascii_uppercase()))
                 );
 
                 let (naked_placed, flat_placed) = if on_leg_a {
@@ -1583,9 +1592,11 @@ mod prop_tests {
         assert!(!pa[1].reduce_only);
         assert_eq!(pa[1].price, Some(90191.0));
         assert!(env.fake_b.placed.lock().unwrap().is_empty());
-        assert_eq!(
-            deps.dust_bump_tried.lock().unwrap().get(&env.instance.id).map(|s| s.as_str()),
-            Some("BTC")
+        assert!(
+            deps.dust_bump_tried
+                .lock()
+                .unwrap()
+                .contains_key(&(env.instance.id.clone(), env.instance.leg_a.account_id.clone(), "BTC".to_string()))
         );
         assert!(crate::strategy::load_strategies(&deps.db).unwrap()[0].enabled);
     }

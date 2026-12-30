@@ -10,7 +10,9 @@ import { EXIT_CONFIRM_DIALOG, useWindowCloseGuard } from "./hooks/useWindowClose
 import { useAccountStore } from "./store/useAccountStore";
 import { useAppStore, type PageKey } from "./store/useAppStore";
 import { useConsoleStore } from "./store/useConsoleStore";
+import { dedupeLivePositions } from "./lib/positions";
 import { useLiveStore } from "./store/useLiveStore";
+import { useVenueStore } from "./store/useVenueStore";
 import { useStrategyStore } from "./store/useStrategyStore";
 import TradingPage from "./pages/TradingPage";
 
@@ -60,6 +62,8 @@ function ExitConfirmDialogBody({
   const rawPairs = useStrategyStore((s) => s.pairs);
   const pairs = rawPairs ?? EMPTY_PAIRS;
   const live = useLiveStore((s) => s.live);
+  const accounts = useAccountStore((s) => s.accounts);
+  const schemas = useVenueStore((s) => s.schemas);
 
   let runningCount = 0;
   let holdingMasterOffCount = 0;
@@ -77,12 +81,11 @@ function ExitConfirmDialogBody({
     }
   }
 
-  let activeLegs = 0;
-  for (const lv of Object.values(live)) {
-    for (const pos of lv.positions) {
-      if (Math.abs(pos.qty) > 0) activeLegs += 1;
-    }
-  }
+  const activeLegs = dedupeLivePositions(live, {
+    accounts: accounts.length > 0 ? accounts : null,
+    schemas,
+    pairs,
+  }).length;
 
   const hasRisk = runningCount > 0 || holdingMasterOffCount > 0 || activeLegs > 0;
   const parts: string[] = [];

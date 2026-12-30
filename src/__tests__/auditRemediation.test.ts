@@ -1,0 +1,213 @@
+import { describe, expect, it } from "vitest";
+// @ts-expect-error Vitest runs in Node; @types/node is intentionally omitted from browser tsconfig
+import { readFileSync } from "node:fs";
+// @ts-expect-error Vitest runs in Node; @types/node is intentionally omitted from browser tsconfig
+import { join } from "node:path";
+// @ts-expect-error Vitest runs in Node; @types/node is intentionally omitted from browser tsconfig
+import { fileURLToPath } from "node:url";
+import { dedupeLivePositions } from "../lib/positions";
+import { applyOrderUpdates } from "../hooks/useTradingData";
+import { validateSpreadForm } from "../components/strategy/spread/validate";
+import { validateRotationForm } from "../components/strategy/rotation/validate";
+import type { AccountLive, OrderInfo, StrategyView } from "../lib/types";
+
+const repoRoot = fileURLToPath(new URL("../../", import.meta.url));
+const readSrc = (rel: string): string => readFileSync(join(repoRoot, rel), "utf-8");
+
+function mkOrder(idx: number, status: OrderInfo["status"] = "filled"): OrderInfo {
+  return {
+    orderId: `oid-${idx}`,
+    clientOrderId: `cl-${idx}`,
+    accountId: "acc-1",
+    exchangeId: "hyperliquid",
+    symbol: "BTC",
+    side: "buy",
+    orderType: "limit",
+    quantity: 0.1,
+    filledQuantity: status === "filled" ? 0.1 : 0,
+    remainingQuantity: status === "filled" ? 0 : 0.1,
+    price: 50000,
+    averageFillPrice: status === "filled" ? 50000 : null,
+    status,
+    reduceOnly: false,
+    tpsl: null,
+    triggerPx: null,
+    isPositionTpsl: false,
+    origin: "manual",
+    createdAt: 1_700_000_000_000 + idx,
+    updatedAt: 1_700_000_000_000 + idx,
+    error: null,
+  };
+}
+
+describe("Wave 1-7 & Wave 6 frontend audit remediation regressions", () => {
+  it("1. dedupeLivePositions deduplicates shared-wallet HL + Entropy positions by symbolPrefix and guards accounts=null", () => {
+    const live: Record<string, AccountLive> = {
+      "acc-hl": {
+        accountId: "acc-hl",
+        adapterId: "hyperliquid",
+        walletKey: "0xAbCd",
+        status: "connected",
+        latencyMs: 30,
+        equityUsd: 1000,
+        availableUsd: 800,
+        pnlUsd: 10,
+        currency: "USDC",
+        positions: [
+          { symbol: "BTC", side: "long", qty: 1, entryPrice: 50000, markPrice: 50100, unrealizedPnl: 100 },
+          { symbol: "io:NVDA", side: "long", qty: 2, entryPrice: 120, markPrice: 125, unrealizedPnl: 10 },
+        ],
+        source: "ws",
+        degraded: false,
+        error: null,
+        ts: Date.now(),
+      },
+      "acc-ent": {
+        accountId: "acc-ent",
+        adapterId: "entropy",
+        walletKey: "0xabcd",
+        status: "connected",
+        latencyMs: 35,
+        equityUsd: 1000,
+        availableUsd: 800,
+        pnlUsd: 10,
+        currency: "USDC",
+        positions: [
+          { symbol: "BTC", side: "long", qty: 1, entryPrice: 50000, markPrice: 50100, unrealizedPnl: 100 },
+          { symbol: "io:NVDA", side: "long", qty: 2, entryPrice: 120, markPrice: 125, unrealizedPnl: 10 },
+        ],
+        source: "ws",
+        degraded: false,
+        error: null,
+        ts: Date.now(),
+      },
+    };
+    const schemas = [
+      { id: "hyperliquid", symbolPrefix: "" },
+      { id: "entropy", symbolPrefix: "io:" },
+    ];
+    const deduped = dedupeLivePositions(live, { accounts: null, schemas, pairs: null });
+    expect(deduped).toHaveLength(2);
+    const btc = deduped.find((p) => p.symbol === "BTC");
+    const nvda = deduped.find((p) => p.symbol === "io:NVDA");
+    expect(btc?.accountId).toBe("acc-hl");
+    expect(nvda?.accountId).toBe("acc-ent");
+  });
+
+  it("2. applyOrderUpdates enforces 200-record cap and useTradingData skips setRecords off fills tab", () => {
+    const initial = Array.from({ length: 198 }, (_, i) => mkOrder(i));
+    const batch = Array.from({ length: 10 }, (_, i) => mkOrder(200 + i));
+    const { records } = applyOrderUpdates(initial, [], batch);
+    expect(records.length).toBe(200);
+
+    const hookSrc = readSrc("src/hooks/useTradingData.ts");
+    expect(hookSrc).toContain('if (activeSegmentRef.current === "fills")');
+    expect(hookSrc).toContain("document.hidden");
+    expect(hookSrc).toContain("visibilitychange");
+  });
+
+  it("3. PositionsSection decouples protection buttons from stale public book and wraps only close button in FreshnessBadge", () => {
+    const posSrc = readSrc("src/components/trading/PositionsSection.tsx");
+    expect(posSrc).toContain("React.memo(function PositionsSection");
+    expect(posSrc).toContain("实时盘口未就绪，暂不可平仓");
+    expect(posSrc).toContain("disabled={!canAct} onClick={() => onProtect(p)}>编辑保护");
+    expect(posSrc).toContain("disabled={!canAct} onClick={() => onProtect(p)}>添加保护");
+  });
+
+  it("4. AccountPage shows em-dash for disconnected/error equity and tooltips for errors", () => {
+    const accSrc = readSrc("src/pages/AccountPage.tsx");
+    expect(accSrc).toContain('lv && lv.status === "connected" ? fmtUsd(lv.equityUsd)');
+    expect(accSrc).toContain('lv?.error || (lv?.status === "connected" && lv.degraded)');
+    const sysSrc = readSrc("src/pages/SystemPage.tsx");
+    expect(sysSrc).toContain('<Tooltip content={v.error}>');
+  });
+
+  it("5. validateSpreadForm allows saving existing manual symbol even when excluded from >500 bps ranked list, and rotation caps cooldownSeconds <= 86400", () => {
+    const existing = {
+      id: "s-manual",
+      kind: "spread",
+      mode: "manual",
+      legA: { exchangeId: "hyperliquid", accountId: "a1", symbol: "PEPE" },
+      legB: { exchangeId: "lighter", accountId: "b1", symbol: "PEPE" },
+    } as unknown as StrategyView;
+
+    const res = validateSpreadForm(
+      {
+        id: "s-manual",
+        pairId: "p1",
+        kind: "spread",
+        mode: "manual",
+        legA: { exchangeId: "hyperliquid", accountId: "a1", symbol: "PEPE" },
+        legB: { exchangeId: "lighter", accountId: "b1", symbol: "PEPE" },
+        params: {
+          marginPerLegUsd: "100",
+          leverageA: "0",
+          leverageB: "0",
+          midlineBps: "0",
+          upperBps: "20",
+          lowerBps: "20",
+          persistSec: "3",
+          takeFraction: "0.5",
+          orderSliceFrac: "0.5",
+          maxConsecutiveFailures: "3",
+          feeBpsA: "3",
+          feeBpsB: "3",
+          inventoryScaleBps: "5",
+          inventoryFloorFrac: "0",
+          legSlippageBps: "0",
+          hedgeSlippageBps: "20",
+          cooldownSec: "10",
+          maxPriceDiffBps: "500",
+          autoPoolSize: "200",
+          autoMinUpperBps: "0",
+          autoMinLowerBps: "0",
+        },
+        enabled: true,
+        recordOnly: false,
+      },
+      [{ baseSymbol: "BTC", spreadBps: 5, maxLeverage: 20, maxLeverageA: 20, maxLeverageB: 20 } as never],
+      null,
+      existing,
+    );
+    expect(res.ok).toBe(true);
+
+    const rotRes = validateRotationForm({
+      id: "r1",
+      pairId: "p1",
+      protectOrders: true,
+      legA: { exchangeId: "hyperliquid", accountId: "a1", symbol: "" },
+      legB: { exchangeId: "lighter", accountId: "b1", symbol: "" },
+      params: {
+        marginPerLegUsd: "100",
+        autoPoolSize: "50",
+        basisWindowHours: "4",
+        minAprPct: "10",
+        cooldownSeconds: "90000",
+        minCorridorPct: "2",
+        protectLiqBufferPct: "5",
+        entryEdgeBps: "2",
+        exitEdgeBps: "2",
+        timingTimeoutMin: "30",
+        orderSlippageBps: "10",
+        tpBufferBps: "1",
+        takeProfitMinUsd: "0",
+      },
+      enabled: false,
+      recordOnly: false,
+    });
+    expect(rotRes.ok).toBe(false);
+    if (!rotRes.ok) {
+      expect(rotRes.errors.cooldownSeconds).toBeTruthy();
+    }
+  });
+
+  it("6. Modal ignores drag-release on backdrop and CloseConfirm passes Promise-returning confirm directly", () => {
+    const modalSrc = readSrc("src/components/ui/Modal.tsx");
+    expect(modalSrc).toContain("backdropMouseDownRef");
+    expect(modalSrc).toContain("onMouseDown");
+
+    const closeSrc = readSrc("src/components/trading/CloseConfirm.tsx");
+    expect(closeSrc).toContain("onConfirm={confirm}");
+    expect(closeSrc).not.toContain("onConfirm={() => void confirm()}");
+  });
+});

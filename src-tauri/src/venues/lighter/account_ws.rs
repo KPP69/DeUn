@@ -141,6 +141,8 @@ pub(crate) fn merge_ws_positions(
             None
         });
     }
+    let mut next_positions = existing.clone();
+    let mut next_unknown = unknown_upnl_symbols.clone();
     let mut all_upnl_valid = true;
     for (key_opt, p) in entries {
         let symbol = extract_ws_position_symbol(key_opt, p, symbol_for);
@@ -152,25 +154,27 @@ pub(crate) fn merge_ws_positions(
             Err(_) => return None,
         };
         let Some((next, opt_upnl)) = parsed else {
-            existing.retain(|pos| pos.symbol != symbol);
-            unknown_upnl_symbols.remove(&symbol);
+            next_positions.retain(|pos| pos.symbol != symbol);
+            next_unknown.remove(&symbol);
             continue;
         };
         match opt_upnl {
             Some(_) => {
-                unknown_upnl_symbols.remove(&symbol);
+                next_unknown.remove(&symbol);
             }
             None => {
-                unknown_upnl_symbols.insert(symbol.clone());
+                next_unknown.insert(symbol.clone());
                 all_upnl_valid = false;
             }
         }
-        if let Some(slot) = existing.iter_mut().find(|pos| pos.symbol == symbol) {
+        if let Some(slot) = next_positions.iter_mut().find(|pos| pos.symbol == symbol) {
             *slot = next;
         } else {
-            existing.push(next);
+            next_positions.push(next);
         }
     }
+    *existing = next_positions;
+    *unknown_upnl_symbols = next_unknown;
     unknown_upnl_symbols.retain(|sym| existing.iter().any(|p| &p.symbol == sym));
     if all_upnl_valid && unknown_upnl_symbols.is_empty() {
         Some(Some(existing.iter().map(|p| p.unrealized_pnl).sum()))
@@ -263,7 +267,7 @@ fn build_ws_subscriptions(
 
 impl LighterAdapter {
     async fn ws_subscriptions(&self) -> Result<Vec<String>, String> {
-        let auth_res = self.signer.auth_token_async().await;
+        let auth_res = self.signer.auth_token_fresh_async().await;
         build_ws_subscriptions(self.account_index, auth_res).map_err(|e| {
             let msg = format!(
                 "[私有 WS] {} {e}，拒绝无订单/成交通道建连",

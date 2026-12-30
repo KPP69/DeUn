@@ -38,6 +38,7 @@ export default function Modal({
   widthClass?: string;
 }) {
   const dialogRef = useRef<HTMLDivElement>(null);
+  const backdropMouseDownRef = useRef(false);
   const prevFocus = useRef<Element | null>(null);
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
@@ -104,7 +105,16 @@ export default function Modal({
   return createPortal(
     <div
       className="fixed inset-0 z-ds-modal flex items-center justify-center bg-ds-overlay/55 p-4"
-      onClick={onClose}
+      onMouseDown={(e) => {
+        backdropMouseDownRef.current = e.target === e.currentTarget;
+      }}
+      onClick={(e) => {
+        const startedOnBackdrop = backdropMouseDownRef.current;
+        backdropMouseDownRef.current = false;
+        if (e.target === e.currentTarget && startedOnBackdrop) {
+          onClose();
+        }
+      }}
     >
       <div
         ref={dialogRef}

@@ -232,7 +232,7 @@ function AutoPoolView({ legs, pool, focusSymbol, embedded = false }: { legs: str
                       <td className={`py-2.5 px-3 font-semibold overflow-hidden ${primaryCls}`}>
                         <ExpandableChevronCell expanded={expanded} label={r.symbol} textClassName="truncate" />
                       </td>
-                      <td className="py-2.5 px-2.5 num text-ds-text-3 whitespace-nowrap overflow-hidden">{r.minutes}m</td>
+                      <td className="py-2.5 px-2.5 num text-ds-text-3 whitespace-nowrap overflow-hidden">{Number.isFinite(r.minutes) ? `${r.minutes}m` : "—"}</td>
                       <td className="py-2.5 px-2.5 num text-ds-text-2 whitespace-nowrap overflow-hidden">{fmtNum1(r.midlineBps, true)}</td>
                       <td className={`py-2.5 px-2.5 num font-medium whitespace-nowrap overflow-hidden ${r.upperOk ? "text-ds-text-1" : "text-ds-text-3"}`}>{fmtNum1(r.upperBps)}</td>
                       <td className={`py-2.5 px-2.5 num font-medium whitespace-nowrap overflow-hidden ${r.lowerOk ? "text-ds-text-1" : "text-ds-text-3"}`}>{fmtNum1(r.lowerBps)}</td>
@@ -243,7 +243,7 @@ function AutoPoolView({ legs, pool, focusSymbol, embedded = false }: { legs: str
                         <span className="text-ds-up">{Number.isFinite(r.buyMinPerDay) ? Math.round(r.buyMinPerDay) : "—"}</span>
                       </td>
                       <td className={`py-2.5 px-2.5 num whitespace-nowrap overflow-hidden font-medium ${r.isTopHit ? "text-ds-accent" : primaryCls}`}>
-                        {fmtNum1(r.totalScore)} bp
+                        {Number.isFinite(r.totalScore) ? `${fmtNum1(r.totalScore)} bps` : "—"}
                       </td>
                       <td className="py-2.5 px-2.5 whitespace-nowrap overflow-hidden"><StatusTag row={r} /></td>
                     </tr>

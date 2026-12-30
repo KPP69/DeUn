@@ -100,14 +100,23 @@ export default function SpreadStrategyEditor({
     () => rankedSymbols?.find((r) => r.baseSymbol === draft.symbol) ?? null,
     [rankedSymbols, draft.symbol],
   );
-  const symbolSelectOptions = useMemo(
-    () =>
-      (rankedSymbols ?? []).map((r) => ({
-        value: r.baseSymbol,
-        label: `${r.baseSymbol} · 价差 ${fmtBps(Math.abs(r.spreadBps))}${r.maxLeverage != null ? ` · 最大 ${r.maxLeverage}x` : ""}`,
-      })),
-    [rankedSymbols],
-  );
+  const symbolSelectOptions = useMemo(() => {
+    const opts = (rankedSymbols ?? []).map((r) => ({
+      value: r.baseSymbol,
+      label: `${r.baseSymbol} · 价差 ${fmtBps(Math.abs(r.spreadBps))}${r.maxLeverage != null ? ` · 最大 ${r.maxLeverage}x` : ""}`,
+    }));
+    if (isEdit && draft.symbol && !opts.some((o) => o.value === draft.symbol)) {
+      opts.unshift({ value: draft.symbol, label: `${draft.symbol}（当前已配置）` });
+    }
+    return opts;
+  }, [rankedSymbols, isEdit, draft.symbol]);
+  const clearFieldError = (...keys: string[]) =>
+    setFieldErrors((prev) => {
+      if (!keys.some((k) => k in prev)) return prev;
+      const next = { ...prev };
+      for (const k of keys) delete next[k];
+      return next;
+    });
   const paramRows = useMemo(() => BUILD_SPREAD_ROWS(isAuto), [isAuto]);
 
   const handleSave = async () => {
@@ -189,10 +198,10 @@ export default function SpreadStrategyEditor({
       requiredMarginUsd={marginUsd}
       maxLeverageA={selectedRank?.maxLeverageA}
       maxLeverageB={selectedRank?.maxLeverageB}
-      onExchangeAChange={(v) => patchDraft({ exA: v, accA: "", symbol: "" })}
-      onAccountAChange={(v) => patchDraft({ accA: v })}
-      onExchangeBChange={(v) => patchDraft({ exB: v, accB: "", symbol: "" })}
-      onAccountBChange={(v) => patchDraft({ accB: v })}
+      onExchangeAChange={(v) => { clearFieldError("legA", "symbol"); patchDraft({ exA: v, accA: "", symbol: "" }); }}
+      onAccountAChange={(v) => { clearFieldError("legA", "legB"); patchDraft({ accA: v }); }}
+      onExchangeBChange={(v) => { clearFieldError("legB", "symbol"); patchDraft({ exB: v, accB: "", symbol: "" }); }}
+      onAccountBChange={(v) => { clearFieldError("legA", "legB"); patchDraft({ accB: v }); }}
       accountAError={fieldErrors.legA}
       accountBError={fieldErrors.legB}
       switches={[
@@ -239,7 +248,7 @@ export default function SpreadStrategyEditor({
               <SelectDropdown
                 options={symbolSelectOptions}
                 value={draft.symbol}
-                onChange={(v) => patchDraft({ symbol: v })}
+                onChange={(v) => { clearFieldError("symbol"); patchDraft({ symbol: v }); }}
                 searchable
                 disabled={symbolsLoading || symbolSelectOptions.length === 0}
                 placeholder={
@@ -261,7 +270,7 @@ export default function SpreadStrategyEditor({
             unit="USD"
             hint="每条腿投入的最大保证金本金"
             value={draft.params.marginPerLegUsd ?? ""}
-            onChange={(v) => setParam("marginPerLegUsd", v)}
+            onChange={(v) => { clearFieldError("marginPerLegUsd"); setParam("marginPerLegUsd", v); }}
             placeholder="默认 10"
             error={fieldErrors.marginPerLegUsd}
           />

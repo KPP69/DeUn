@@ -411,7 +411,7 @@ fn bench_order_store_foreign_owner(iters: usize) {
         let oid = format!("oid-{idx}");
         let t0 = Instant::now();
         for _ in 0..10 {
-            black_box(store.is_owned_by_other_account("acc-a", &cloid, &oid));
+            black_box(store.is_owned_by_other_account("hyperliquid", "acc-a", &cloid, &oid));
         }
         samples.push(t0.elapsed().as_nanos());
     }

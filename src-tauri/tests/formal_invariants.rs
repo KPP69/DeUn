@@ -2309,7 +2309,7 @@ fn inv18_order_store_o1_foreign_owner_matches_full_scan() {
                     for p in 0u16..16 {
                         let cl = format!("cl-{p}");
                         let oid = format!("oid-{}", p % 12);
-                        let fast = store.is_owned_by_other_account(probe_acc, &cl, &oid);
+                        let fast = store.is_owned_by_other_account("hyperliquid", probe_acc, &cl, &oid);
                         let slow = brute_force_foreign(&store, probe_acc, &cl, &oid);
                         prop_assert_eq!(
                             fast,
@@ -3834,6 +3834,20 @@ fn inv_arbiter_symmetry_and_hysteresis() {
         },
         now + 500,
     );
+    let _ = mgr
+        .try_acquire_pending_at(
+            LeaseAcquireRequest {
+                acc_a: "acc_a",
+                acc_b: "acc_b",
+                strategy_id: "rot_1",
+                kind: "rotation",
+                symbol: "ETH",
+                record_only: false,
+                master_enabled: true,
+            },
+            now + 500,
+        )
+        .expect_err("first attempt against higher rival bid starts yield window");
     let res_expired = mgr.try_acquire_pending_at(
         LeaseAcquireRequest {
             acc_a: "acc_a",

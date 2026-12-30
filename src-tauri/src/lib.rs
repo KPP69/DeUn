@@ -46,8 +46,7 @@ pub struct AppState {
     /// Shared holding-period dust imbalance exemptions cleared on manual close.
     pub dust_exempt: Arc<std::sync::Mutex<std::collections::HashMap<String, (String, f64)>>>,
     /// Shared single-shot naked-dust bump guard cleared on manual close.
-    pub dust_bump_tried: Arc<std::sync::Mutex<std::collections::HashMap<String, String>>>,
-    pub dust_bump_tried_qty: Arc<std::sync::Mutex<std::collections::HashMap<String, (String, f64)>>>,
+    pub dust_bump_tried: crate::strategy::runtime::DustBumpTriedMap,
     /// Shared active auto-mode recording candidate pools (`strategy_id -> base_symbols`)
     /// so `analyze_auto_pool` inspects the exact live recording pool.
     pub auto_pools: Arc<std::sync::Mutex<std::collections::HashMap<String, Vec<String>>>>,
@@ -101,7 +100,6 @@ pub fn run() {
     ));
     let dust_exempt = Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
     let dust_bump_tried = Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
-    let dust_bump_tried_qty = Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
     let auto_pools = Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
     let rotation_cache = crate::strategy::rotation::RotationRuntimeCache::new();
     let pair_leases = crate::strategy::arbiter::PairLeaseManager::new();
@@ -120,7 +118,6 @@ pub fn run() {
         open_rounds,
         dust_exempt,
         dust_bump_tried,
-        dust_bump_tried_qty,
         auto_pools,
         rotation_cache,
         pair_leases,
@@ -133,19 +130,33 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .manage(state)
         .setup(move |app| {
-            // Defer 90-day SQLite retention pruning off the main thread so
-            // window creation is never blocked on startup.
+            // Defer 90-day SQLite retention pruning off the main thread and repeat every 24h,
+            // tracked under `background_tasks` and cooperatively stopped via `runner_shutdown`.
             {
                 let prune_db = s2.db.clone();
-                tauri::async_runtime::spawn(async move {
-                    let _ = tokio::task::spawn_blocking(move || {
-                        let _ = crate::strategy::spread::premium::prune_old(&prune_db);
-                        prune_db.prune_order_history(90);
-                        let _ = prune_db.prune_strategy_records(90);
-                        prune_db.prune_rotation_cycles(90);
-                    })
-                    .await;
+                let prune_shutdown = s2.runner_shutdown.clone();
+                let prune_handle = tauri::async_runtime::spawn(async move {
+                    let mut delay = std::time::Duration::from_secs(10);
+                    while !prune_shutdown.is_stopping() {
+                        tokio::select! {
+                            _ = prune_shutdown.wait_stopping() => break,
+                            _ = tokio::time::sleep(delay) => {}
+                        }
+                        if prune_shutdown.is_stopping() {
+                            break;
+                        }
+                        let db_batch = prune_db.clone();
+                        let _ = tokio::task::spawn_blocking(move || {
+                            let _ = crate::strategy::spread::premium::prune_old(&db_batch);
+                            db_batch.prune_order_history(90);
+                            let _ = db_batch.prune_strategy_records(90);
+                            db_batch.prune_rotation_cycles(90);
+                        })
+                        .await;
+                        delay = std::time::Duration::from_secs(86_400);
+                    }
                 });
+                crate::core::util::lock_recover(&s2.background_tasks).push(prune_handle);
             }
             // Note: per-account balance/positions/open-orders/unresolved reconciliation
             // now runs inside the unified `reconcile::run_account_reconcile_loop` per
@@ -273,7 +284,6 @@ pub fn run() {
                     deps.open_rounds = state.open_rounds.clone();
                     deps.dust_exempt = state.dust_exempt.clone();
                     deps.dust_bump_tried = state.dust_bump_tried.clone();
-                    deps.dust_bump_tried_qty = state.dust_bump_tried_qty.clone();
                     deps.auto_pools = state.auto_pools.clone();
                     deps.rotation_cache = state.rotation_cache.clone();
                     deps.pair_leases = state.pair_leases.clone();
@@ -336,6 +346,7 @@ pub fn run() {
                     // P1 #4 / #7 / #8: stop strategy runner and drain in-flight rounds
                     // while orderbooks remain live, then shut down public WS streams
                     // before disconnecting sync adapters.
+                    crate::strategy::runtime::signal_all_strategies_cancel();
                     state.runner_shutdown.request_stop();
                     let drain_start = std::time::Instant::now();
                     tauri::async_runtime::block_on(

@@ -116,8 +116,7 @@ pub fn compute_protect_targets(input: &ProtectLegInput) -> Option<ProtectTargets
             _ => input.corridor_lower_px,
         };
         let sl = (effective_liq * (1.0 + buf)).min(mark * (1.0 - PROTECT_MIN_GAP));
-        let tp = input
-            .corridor_upper_px
+        let tp = (input.corridor_upper_px * (1.0 - buf))
             .max(mark * (1.0 + PROTECT_MIN_GAP));
         ("sell", sl, tp)
     } else {
@@ -127,8 +126,7 @@ pub fn compute_protect_targets(input: &ProtectLegInput) -> Option<ProtectTargets
             _ => input.corridor_upper_px,
         };
         let sl = (effective_liq * (1.0 - buf)).max(mark * (1.0 + PROTECT_MIN_GAP));
-        let tp = input
-            .corridor_lower_px
+        let tp = (input.corridor_lower_px * (1.0 + buf))
             .min(mark * (1.0 - PROTECT_MIN_GAP))
             .max(f64::EPSILON);
         ("buy", sl, tp)
@@ -308,7 +306,7 @@ mod tests {
         let t = compute_protect_targets(&input).unwrap();
         assert_eq!(t.close_side, "sell");
         assert!(t.sl_trigger_px > 95_000.0 && t.sl_trigger_px < 100_000.0);
-        assert!(t.tp_trigger_px >= 105_000.0);
+        assert!(t.tp_trigger_px > 100_000.0 && t.tp_trigger_px <= 105_000.0);
 
         let existing = vec![
             ExistingProtectOrder {

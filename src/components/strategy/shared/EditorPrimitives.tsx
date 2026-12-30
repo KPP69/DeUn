@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, type ReactNode } from "react";
 import { Badge, Button, ConfirmDialog, Input, SelectDropdown, Switch } from "../../ui";
 import type { SelectOption } from "../../ui";
 import { pushEscape } from "../../../lib/escapeStack";
+import { hasOpenModal } from "../../ui/Modal";
 import { fmtUsd } from "../../../lib/format";
 import { useLiveStore } from "../../../store/useLiveStore";
 import { PairLegSummaryStrip } from "../PairLegSummaryStrip";
@@ -104,6 +105,7 @@ export function useStrategyEditorGuards({
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === "s") {
+        if (hasOpenModal()) return;
         e.preventDefault();
         void onSaveRef.current();
       }

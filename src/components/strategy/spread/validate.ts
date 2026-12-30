@@ -80,7 +80,7 @@ export function validateSpreadForm(
       if (!existingMatchesBase(sym)) {
         errors.symbol = "共同标的列表尚未加载完成，请稍候再保存。";
       }
-    } else if (!ranked.some((r) => r.baseSymbol === sym)) {
+    } else if (!ranked.some((r) => r.baseSymbol === sym) && !existingMatchesBase(sym)) {
       errors.symbol = "所选标的不在两所共同标的中。";
     }
   }

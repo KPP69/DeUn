@@ -109,7 +109,7 @@ fn merge_ioc_cancel_refresh(order: &mut Order, latest: &OrderInfo) {
     order.status = match latest.status {
         OrderStatus::Filled | OrderStatus::Canceled => latest.status,
         OrderStatus::Rejected if order.filled_quantity <= 0.0 => OrderStatus::Rejected,
-        _ => OrderStatus::Canceled,
+        _ => OrderStatus::Unresolved,
     };
 }
 
@@ -419,6 +419,7 @@ pub(crate) fn parse_place_order_response(
 
 impl ArchAdapter {
     async fn resolve_market(&self, symbol: &str) -> VenueResult<ArchMarketSpec> {
+        let _ = self.ensure_markets().await;
         let key = symbol.trim();
         let cached = self
             .markets
@@ -507,6 +508,10 @@ impl ExchangeAdapter for ArchAdapter {
         "Arch"
     }
 
+    fn ws_pushes_position_snapshots(&self) -> bool {
+        false
+    }
+
     async fn connect(&self) -> VenueResult<()> {
         let _ = self
             .ensure_info()
@@ -557,9 +562,24 @@ impl ExchangeAdapter for ArchAdapter {
         let lots = qty_to_lots(req.quantity, spec.lots_per_unit).map_err(VenueError::rejected)?;
         validate_arch_lots(lots, spec.max_order_lots).map_err(VenueError::rejected)?;
         let decimals = info.collateral_decimals;
+        let round_up = if ot == "market" || ot == "ioc" {
+            is_buy
+        } else {
+            !is_buy
+        };
         let limit_px_atoms = match validate_arch_limit_price(req.price).map_err(VenueError::rejected)? {
-            Some(p) => usd_to_atoms_per_lot_directional(p, spec.lots_per_unit, decimals, !is_buy)
-                .map_err(VenueError::rejected)?,
+            Some(p) => {
+                let atoms =
+                    usd_to_atoms_per_lot_directional(p, spec.lots_per_unit, decimals, round_up)
+                        .map_err(VenueError::rejected)?;
+                if atoms == 0 {
+                    return Err(VenueError::rejected(
+                        "订单价格低于 Arch 最小原子刻度（向下取整为 0），已拒绝防误发无保护市价单"
+                            .to_string(),
+                    ));
+                }
+                atoms
+            }
             None => 0,
         };
 
@@ -572,6 +592,11 @@ impl ExchangeAdapter for ArchAdapter {
             }
             let trigger_price = usd_to_atoms_per_lot(trig_usd, spec.lots_per_unit, decimals)
                 .map_err(VenueError::rejected)?;
+            if trigger_price == 0 {
+                return Err(VenueError::rejected(
+                    "触发价低于 Arch 最小原子刻度（取整为 0），已拒绝".to_string(),
+                ));
+            }
             let above = trigger_above_direction(req.tpsl.as_deref(), is_buy)
                 .map_err(VenueError::rejected)?;
             let trig_is_mkt = req.trigger_is_market.or(req.is_market).unwrap_or(true);
@@ -676,46 +701,42 @@ impl ExchangeAdapter for ArchAdapter {
                 return Err(e);
             }
         };
-        let ioc_canceled = if ot == "ioc"
+        let needs_ioc_cancel = ot == "ioc"
             && matches!(order.status, OrderStatus::Open | OrderStatus::PartiallyFilled)
-            && !order.order_id.is_empty()
-        {
+            && !order.order_id.is_empty();
+        drop(_guard);
+        if needs_ioc_cancel {
             match order.order_id.trim().parse::<u64>() {
-                Ok(oid_u64) => match self.send_cancel_locked(&info.exchange_bytes, oid_u64).await {
-                    Ok(()) => true,
-                    Err(e) => {
+                Ok(oid_u64) => {
+                    if let Err(e) = self.send_cancel_locked(&info.exchange_bytes, oid_u64).await {
                         tracing::warn!(
                             account_id = %self.account_id,
                             order_id = %order.order_id,
                             symbol = %req.symbol,
-                            "Arch 模拟 IOC 下单后撤单失败（订单最长 60s 自动过期，交对账收敛）：{e}"
+                            "Arch 模拟 IOC 下单后撤单失败（订单最长 60s 自动过期，复查权威态交对账收敛）：{e}"
                         );
-                        false
                     }
-                },
+                }
                 Err(_) => {
                     tracing::warn!(
                         account_id = %self.account_id,
                         order_id = %order.order_id,
-                        "Arch 模拟 IOC 订单号无法解析为 u64，跳过即时撤单"
+                        "Arch 模拟 IOC 订单号无法解析为 u64，跳过即时撤单并复查权威态"
                     );
-                    false
                 }
             }
-        } else {
-            false
-        };
-        drop(_guard);
-        if ioc_canceled {
-            match self.fetch_order_by_nonce(nonce, Some(&cloid)).await {
+            match self
+                .fetch_order_by_nonce(nonce, Some(&cloid), req.reduce_only)
+                .await
+            {
                 Ok(latest) => merge_ioc_cancel_refresh(&mut order, &latest),
                 Err(e) => {
                     tracing::warn!(
                         account_id = %self.account_id,
                         order_id = %order.order_id,
-                        "Arch 模拟 IOC 撤单后复查成交量失败，按已撤单返回并交对账收敛：{e}"
+                        "Arch 模拟 IOC 撤单后复查成交量失败，标记 Unresolved 交对账收敛：{e}"
                     );
-                    order.status = OrderStatus::Canceled;
+                    order.status = OrderStatus::Unresolved;
                 }
             }
         }
@@ -743,7 +764,7 @@ impl ExchangeAdapter for ArchAdapter {
         } else if let Ok(n) = trimmed.parse::<u64>() {
             n
         } else if let Some(nonce) = self.resolve_nonce(trimmed) {
-            let ord_info = self.fetch_order_by_nonce(nonce, Some(trimmed)).await?;
+            let ord_info = self.fetch_order_by_nonce(nonce, Some(trimmed), true).await?;
             ord_info.order_id.parse::<u64>().map_err(|_| {
                 VenueError::rejected(format!("无法解析订单号：{}", ord_info.order_id))
             })?
@@ -751,16 +772,14 @@ impl ExchangeAdapter for ArchAdapter {
             return Err(VenueError::rejected(format!("未知订单 ID：{order_id}")));
         };
 
-        let _guard = self.write_lock.lock().await;
         self.send_cancel_locked(&info.exchange_bytes, oid_u64).await?;
-        drop(_guard);
         self.wake_sync();
         Ok(())
     }
 
     async fn query_order_by_cloid(&self, _account_id: &str, cloid: &str) -> VenueResult<OrderInfo> {
         if let Some(nonce) = self.resolve_nonce(cloid) {
-            return self.fetch_order_by_nonce(nonce, Some(cloid)).await;
+            return self.fetch_order_by_nonce(nonce, Some(cloid), false).await;
         }
         let stored_oid_str = self.resolve_stored_oid(cloid).map(|oid| oid.to_string());
         let history = self.fetch_order_history().await?;
@@ -784,10 +803,30 @@ impl ExchangeAdapter for ArchAdapter {
     }
 
     async fn query_fills(&self, _account_id: &str, cloid: &str) -> VenueResult<Vec<TradeInfo>> {
+        let mut resolved_oid = self.resolve_stored_oid(cloid).map(|o| o.to_string());
+        if resolved_oid.is_none() {
+            if let Some(nonce) = self.resolve_nonce(cloid) {
+                if let Ok(ord) = self.fetch_order_by_nonce(nonce, Some(cloid), false).await {
+                    if !ord.order_id.is_empty() {
+                        resolved_oid = Some(ord.order_id);
+                    }
+                }
+            }
+        }
         let fills = self.fetch_fills_all().await?;
         Ok(fills
             .into_iter()
-            .filter(|f| f.client_order_id == cloid || f.order_id == cloid)
+            .filter(|f| {
+                f.client_order_id == cloid
+                    || f.order_id == cloid
+                    || resolved_oid
+                        .as_deref()
+                        .is_some_and(|oid| !oid.is_empty() && f.order_id == oid)
+            })
+            .map(|mut f| {
+                f.client_order_id = cloid.to_string();
+                f
+            })
             .collect())
     }
 
@@ -1371,25 +1410,26 @@ mod tests {
             error: None,
         };
 
-        // Lagging by-nonce response reports 0.2 filled with a stale avg_px: must NOT regress filled_quantity or average_fill_price.
+        // Lagging by-nonce response reports 0.2 filled with a stale avg_px: must NOT regress filled_quantity or average_fill_price,
+        // and non-terminal status stays Unresolved for reconciliation instead of fabricating Canceled.
         let lagging_stale_px = make_info(0.2, Some(88_000.0), OrderStatus::PartiallyFilled);
         merge_ioc_cancel_refresh(&mut order, &lagging_stale_px);
         assert!((order.filled_quantity - 0.4).abs() < 1e-9);
         assert_eq!(order.average_fill_price, Some(89_950.0));
-        assert_eq!(order.status, OrderStatus::Canceled);
+        assert_eq!(order.status, OrderStatus::Unresolved);
 
         // Lagging by-nonce response reports 0.0 filled and Open: must NOT regress filled_quantity or average_fill_price.
         let lagging = make_info(0.0, None, OrderStatus::Open);
         merge_ioc_cancel_refresh(&mut order, &lagging);
         assert!((order.filled_quantity - 0.4).abs() < 1e-9);
         assert_eq!(order.average_fill_price, Some(89_950.0));
-        assert_eq!(order.status, OrderStatus::Canceled);
+        assert_eq!(order.status, OrderStatus::Unresolved);
 
-        // Inconsistent Rejected status with existing partial fill must stay Canceled, never Rejected.
+        // Inconsistent Rejected status with existing partial fill must stay Unresolved, never Rejected.
         let bad_rejected = make_info(0.0, None, OrderStatus::Rejected);
         merge_ioc_cancel_refresh(&mut order, &bad_rejected);
         assert!((order.filled_quantity - 0.4).abs() < 1e-9);
-        assert_eq!(order.status, OrderStatus::Canceled);
+        assert_eq!(order.status, OrderStatus::Unresolved);
 
         // Newer by-nonce response advances to full fill: must advance filled_quantity and adopt Filled.
         let filled = make_info(1.0, Some(89_980.0), OrderStatus::Filled);

@@ -660,7 +660,7 @@ impl LighterAdapter {
         self.acquire_rest_budget(priority)?;
         // Primary path: send signed transaction over the live private WS (`jsonapi/sendtx`)
         // with a 3s timeout; seamlessly fall back to REST when WS is not connected.
-        if self.ws_rpc.is_connected() {
+        if self.ws_healthy() && self.ws_rpc.is_connected() {
             let tx_info_val: Value = serde_json::from_str(tx_info)
                 .unwrap_or_else(|_| Value::String(tx_info.to_string()));
             let req_id = self.ws_rpc_seq.fetch_add(1, Ordering::Relaxed).to_string();

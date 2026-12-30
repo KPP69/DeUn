@@ -186,6 +186,8 @@ pub fn classify_order_error(err: &str) -> OrderErrorKind {
         || err.contains("保证金不足")
         || err.contains("余额不足")
         || err.contains("可用保证金不足")
+        || err.contains("超过账户可用保证金")
+        || err.contains("可用保证金未知或不足")
     {
         return OrderErrorKind::InsufficientMargin;
     }
@@ -209,6 +211,7 @@ pub fn classify_order_error(err: &str) -> OrderErrorKind {
         || lower.contains("minordernotional")
         || lower.contains("below minimum")
         || err.contains("订单名义价值低于")
+        || err.contains("下单数量低于最小值")
     {
         return OrderErrorKind::MinNotional;
     }

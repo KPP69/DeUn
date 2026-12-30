@@ -88,11 +88,12 @@ pub(crate) fn coin_matches_dex(coin: &str, dex: &str) -> bool {
 /// tracked in `orders` under a different `account_id`.
 pub(super) fn is_owned_by_other_account(
     orders: &crate::store::orders::OrderStore,
+    exchange_id: &str,
     my_account_id: &str,
     cloid: &str,
     oid: &str,
 ) -> bool {
-    orders.is_owned_by_other_account(my_account_id, cloid, oid)
+    orders.is_owned_by_other_account(exchange_id, my_account_id, cloid, oid)
 }
 
 /// Collect `(foreign_oids, foreign_cloids)` for orders currently tracked under
@@ -175,7 +176,7 @@ pub(crate) fn parse_order_updates_frame(
                 .unwrap_or_else(|| {
                     item["order"]["oid"]
                         .as_u64()
-                        .map(|o| o.to_string())
+                        .map(|o| format!("{account_id}:oid:{o}"))
                         .unwrap_or_default()
                 });
             let wrapped = serde_json::json!({ "order": item });
@@ -219,7 +220,9 @@ pub(crate) fn parse_user_fills_frame(
     arr.iter()
         .filter_map(|f| {
             let oid = f["oid"].as_u64().map(|n| n.to_string()).unwrap_or_default();
-            let cloid = cloid_of_oid(&oid).unwrap_or_else(|| oid.clone());
+            let cloid = cloid_of_oid(&oid).unwrap_or_else(|| {
+                if oid.is_empty() { String::new() } else { format!("{account_id}:oid:{oid}") }
+            });
             parse_ws_fill(f, exchange_id, account_id, &cloid)
         })
         .collect()
@@ -351,16 +354,25 @@ impl HyperliquidAdapter {
             let merged = {
                 let mut legs = self.ws_legs.lock().unwrap_or_else(|e| e.into_inner());
                 if !dex.is_empty() && legs.main.is_none() {
-                    // Reject stale io frames arriving before the first main frame so they
-                    // cannot be cached and merged later.
                     if let Some(hw) = self.reconcile.last_watermark(&self.account_id) {
                         if recv < hw {
                             return;
                         }
                     }
-                    // Cache io leg without advancing reconcile or exchange watermarks until main dex is present.
                     legs.io = Some(snap);
                     legs.io_at = Some(recv);
+                    return;
+                }
+                if self.dex.is_some() && dex.is_empty() && legs.io.is_none() {
+                    if let Some(hw) = self.reconcile.last_watermark(&self.account_id) {
+                        if recv < hw {
+                            return;
+                        }
+                    }
+                    // W3-4: Entropy requires `io` dex positions; cache `main` balance/equity
+                    // without advancing watermarks or publishing empty positions until `io` arrives.
+                    legs.main = Some(snap);
+                    legs.main_at = Some(recv);
                     return;
                 }
                 if !self.reconcile.accept_snapshot(&self.account_id, recv) {
@@ -570,6 +582,7 @@ impl HyperliquidAdapter {
         for info in &updates {
             if is_owned_by_other_account(
                 &self.orders,
+                &self.id,
                 &self.account_id,
                 &info.client_order_id,
                 &info.order_id,
@@ -658,6 +671,7 @@ impl HyperliquidAdapter {
             .filter(|f| {
                 !is_owned_by_other_account(
                     &self.orders,
+                    &self.id,
                     &self.account_id,
                     &f.client_order_id,
                     &f.order_id,

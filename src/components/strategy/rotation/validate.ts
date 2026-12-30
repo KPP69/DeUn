@@ -80,8 +80,11 @@ export function validateRotationForm(
   ) {
     errors.minAprPct = "需在 -1000% ~ 100000% 之间";
   }
-  if (!errors.cooldownSeconds && parsed.cooldownSeconds < 0) {
-    errors.cooldownSeconds = "不能为负数";
+  if (
+    !errors.cooldownSeconds &&
+    (parsed.cooldownSeconds < 0 || parsed.cooldownSeconds > 86_400)
+  ) {
+    errors.cooldownSeconds = "需在 0 ~ 86400 秒之间";
   }
   if (
     !errors.minCorridorPct &&

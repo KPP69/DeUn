@@ -125,9 +125,17 @@ impl ArchAdapter {
                     .unwrap_or_else(|e| e.into_inner())
                     .clone();
                 let decimals = self.collateral_decimals();
-                if let Some(fill) =
+                if let Some(mut fill) =
                     parse_fill_item(&v, &self.account_id, &self.id, decimals, &by_id, &by_sym)
                 {
+                    if !fill.order_id.is_empty() {
+                        if let Some(stored) = self
+                            .orders
+                            .get_by_account_oid(&self.account_id, &fill.order_id)
+                        {
+                            fill.client_order_id = stored.client_order_id;
+                        }
+                    }
                     let latest_live = self.base.apply_ws_trade_fills(
                         std::slice::from_ref(&fill),
                         self.sync.as_deref(),

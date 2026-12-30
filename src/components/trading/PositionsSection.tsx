@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useState } from "react";
-import { Badge, Button, ConfirmDialog, Icon, SplitPair, SymbolLabel } from "../ui";
+import { Badge, Button, ConfirmDialog, Icon, SplitPair, SymbolLabel, Tooltip } from "../ui";
 import { displaySymbol, splitSymbol } from "../../lib/symbol";
 import { fmtNum1, fmtPrice, fmtQty, fmtUsd } from "../../lib/format";
 import type { OrderInfo, StrategyView } from "../../lib/types";
@@ -653,9 +653,6 @@ function ManualGroupCard({
           const hasProt = prot.tp != null || prot.sl != null;
           return (
             <React.Fragment key={key}>
-              <FreshnessBadge adapterId={p.adapterId} symbol={p.symbol} enabled={canAct}>
-                {(act) => (
-                  <>
                     <PositionLegRow
                       p={p}
                       venueLabel={venueName(p.adapterId)}
@@ -663,7 +660,7 @@ function ManualGroupCard({
                       onClick={() => onToggleExpand(key)}
                       onKeyDown={(e) => toggleKeyDown(e, () => onToggleExpand(key), true)}
                       rightDetailCol={
-                        hasProt && act ? (
+                        hasProt && canAct ? (
                           <div
                             role="button"
                             tabIndex={0}
@@ -706,7 +703,19 @@ function ManualGroupCard({
                       }
                       actionCol={
                         <div className="flex items-center gap-1 whitespace-nowrap min-w-0 overflow-hidden" onClick={(e) => e.stopPropagation()}>
-                          <Button variant="danger" size="sm" disabled={!act} onClick={() => onClose(p)}>平仓</Button>
+                          <FreshnessBadge adapterId={p.adapterId} symbol={p.symbol} enabled={canAct}>
+                            {(act) =>
+                              canAct && !act ? (
+                                <Tooltip content="实时盘口未就绪，暂不可平仓">
+                                  <span className="inline-flex">
+                                    <Button variant="danger" size="sm" disabled onClick={() => onClose(p)}>平仓</Button>
+                                  </span>
+                                </Tooltip>
+                              ) : (
+                                <Button variant="danger" size="sm" disabled={!act} onClick={() => onClose(p)}>平仓</Button>
+                              )
+                            }
+                          </FreshnessBadge>
                           <Button
                             variant="ghost"
                             size="sm"
@@ -729,22 +738,19 @@ function ManualGroupCard({
                         <div className="flex items-center justify-between mb-2">
                           <span className="font-semibold text-xs text-ds-text-2">保护单</span>
                           {prot.orders.length > 0 && (
-                            <Button variant="secondary" size="sm" disabled={!act} onClick={() => onProtect(p)}>编辑保护</Button>
+                            <Button variant="secondary" size="sm" disabled={!canAct} onClick={() => onProtect(p)}>编辑保护</Button>
                           )}
                         </div>
                         {prot.orders.length === 0 ? (
                           <div className="flex items-center justify-between gap-3 py-1 text-xs text-ds-text-3">
                             <span>当前无保护单</span>
-                            <Button variant="secondary" size="sm" disabled={!act} onClick={() => onProtect(p)}>添加保护</Button>
+                            <Button variant="secondary" size="sm" disabled={!canAct} onClick={() => onProtect(p)}>添加保护</Button>
                           </div>
                         ) : (
                           <ManualProtectionTable position={p} orders={prot.orders} cancelingIds={cancelingIds} onCancel={onCancel} />
                         )}
                       </div>
                     )}
-                  </>
-                )}
-              </FreshnessBadge>
             </React.Fragment>
           );
         })}
@@ -752,7 +758,7 @@ function ManualGroupCard({
   );
 }
 
-export default function PositionsSection({
+const PositionsSection = React.memo(function PositionsSection({
   positions,
   openOrders,
   listsLoading = false,
@@ -807,8 +813,19 @@ export default function PositionsSection({
   useEffect(() => {
     if (!hasRotationGroup) return;
     setNowMs(Date.now());
-    const t = setInterval(() => setNowMs(Date.now()), 30_000);
-    return () => clearInterval(t);
+    const tick = () => {
+      if (typeof document !== "undefined" && document.hidden) return;
+      setNowMs(Date.now());
+    };
+    const onVis = () => {
+      if (typeof document !== "undefined" && !document.hidden) setNowMs(Date.now());
+    };
+    const t = setInterval(tick, 30_000);
+    document.addEventListener("visibilitychange", onVis);
+    return () => {
+      clearInterval(t);
+      document.removeEventListener("visibilitychange", onVis);
+    };
   }, [hasRotationGroup]);
 
   return (
@@ -902,4 +919,6 @@ export default function PositionsSection({
       />
     </div>
   );
-}
+});
+
+export default PositionsSection;

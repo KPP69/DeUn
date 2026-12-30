@@ -107,7 +107,11 @@ export function pairHeaderStatus(p: StrategyPairView): { label: string; tone: "n
     Boolean(p.leaseSymbol) || Boolean(p.persistedActiveSymbol) ||
     p.strategies.some((s) => s.statusPhase === "holding" || s.statusPhase === "trading" || Boolean(s.activeSymbol));
   if (!p.masterEnabled) return hasHolding ? { label: "总关·护仓", tone: "warn" } : { label: "整组暂停", tone: "neutral" };
-  if (p.leaseSymbol) return { label: `持仓·${p.leaseOwnerKind ? strategyKindShort(p.leaseOwnerKind) : "子策略"}`, tone: "up" };
+  if (p.leaseSymbol) {
+    const ownerExists = p.leaseOwnerStrategyId != null && p.strategies.some((s) => s.id === p.leaseOwnerStrategyId);
+    if (!ownerExists) return { label: "孤儿持仓·待核", tone: "warn" };
+    return { label: `持仓·${p.leaseOwnerKind ? strategyKindShort(p.leaseOwnerKind) : "子策略"}`, tone: "up" };
+  }
   if (p.persistedActiveSymbol || hasHolding) return { label: "残留待核", tone: "warn" };
   return p.strategies.some((s) => s.enabled) ? { label: "运行中", tone: "info" } : { label: "空仓待命", tone: "neutral" };
 }
@@ -346,7 +350,7 @@ export default function StrategyList({
                   </div>
                   <div className={ACTION_GRID}>
                     <div className="flex items-center">
-                      <Button size="sm" variant="secondary" disabled={isDeletingPair || !onAddStrategy} onClick={() => onAddStrategy?.(pair)}>添加策略</Button>
+                      <Button size="sm" variant="secondary" disabled={pair.strategies.length >= 2 || isDeletingPair || !onAddStrategy} onClick={() => onAddStrategy?.(pair)}>添加策略</Button>
                     </div>
                     <div className="flex items-center">
                       <Button size="sm" variant="secondary" loading={analyzingId === pair.id} disabled={pair.strategies.length === 0 || isDeletingPair || !onAnalyzePair} onClick={() => onAnalyzePair?.(pair)}>信号数据</Button>

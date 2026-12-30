@@ -42,6 +42,19 @@ pub async fn disable_all_strategies(state: State<'_, Arc<AppState>>) -> Result<u
     //    concurrently with an independent 3s deadline per strategy so one slow strategy
     //    never starves cancellation or stream cleanup for strategies 2..N.
     let mut sorted_ids = ids.clone();
+    // W2-4: Also sweep any residual non-protection `strategy:*` open orders belonging to
+    // previously disabled/paused strategies that still have resting orders on the book.
+    for o in state.orders.list_open() {
+        if o.trigger_px.is_some() || o.is_position_tpsl {
+            continue;
+        }
+        if let Some(rest) = o.origin.strip_prefix("strategy:") {
+            let sid = rest.split(':').next().unwrap_or("").trim();
+            if !sid.is_empty() {
+                sorted_ids.push(sid.to_string());
+            }
+        }
+    }
     sorted_ids.sort();
     sorted_ids.dedup();
     let app = state.inner();
@@ -83,8 +96,13 @@ pub async fn disable_all_strategies(state: State<'_, Arc<AppState>>) -> Result<u
 /// All persisted strategy instances with their runtime stats (the
 /// page refreshes this after every save / enable toggle).
 #[tauri::command]
-pub fn list_strategies(state: State<'_, Arc<AppState>>) -> Result<Vec<StrategyView>, String> {
-    crate::strategy::list_strategy_views(&state.db, &state.orders, &state.strategy_stats)
+pub async fn list_strategies(state: State<'_, Arc<AppState>>) -> Result<Vec<StrategyView>, String> {
+    let st = Arc::clone(state.inner());
+    tokio::task::spawn_blocking(move || {
+        crate::strategy::list_strategy_views(&st.db, &st.orders, &st.strategy_stats)
+    })
+    .await
+    .map_err(|e| format!("后台任务执行失败：{e}"))?
 }
 
 struct RestoreCancelOnDrop<'a> {
@@ -236,10 +254,7 @@ struct SaveStrategyDeps<'a> {
         std::sync::Mutex<std::collections::HashMap<String, crate::strategy::runtime::OpenRound>>,
     >,
     dust_exempt: &'a std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, (String, f64)>>>,
-    dust_bump_tried: &'a std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, String>>>,
-    dust_bump_tried_qty: &'a std::sync::Arc<
-        std::sync::Mutex<std::collections::HashMap<String, (String, f64)>>,
-    >,
+    dust_bump_tried: &'a crate::strategy::runtime::DustBumpTriedMap,
     auto_pools: &'a std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, Vec<String>>>>,
     pair_leases: &'a crate::strategy::arbiter::PairLeaseManager,
 }
@@ -260,7 +275,6 @@ async fn save_strategy_inner(
         open_rounds,
         dust_exempt,
         dust_bump_tried,
-        dust_bump_tried_qty,
         auto_pools,
         pair_leases,
     } = deps;
@@ -288,12 +302,18 @@ async fn save_strategy_inner(
             || old.leg_b.account_id != res.instance.leg_b.account_id
             || (!old.record_only && res.instance.record_only);
         if legs_or_dry_changed {
-            pair_leases.release_by_strategy(&res.instance.id);
+            crate::strategy::common::try_release_strategy_lease_if_flat(
+                db,
+                exec,
+                pair_leases,
+                Some(&old),
+                &res.instance.id,
+            );
         }
         if changed {
             crate::core::util::lock_recover(dust_exempt).remove(&res.instance.id);
-            crate::core::util::lock_recover(dust_bump_tried).remove(&res.instance.id);
-            crate::core::util::lock_recover(dust_bump_tried_qty).remove(&res.instance.id);
+            crate::core::util::lock_recover(dust_bump_tried)
+                .retain(|(id, _, _), _| id != &res.instance.id);
             crate::strategy::round_tracker::mutate_and_persist_open_rounds(
                 db,
                 open_rounds,
@@ -333,7 +353,6 @@ pub async fn save_strategy(
             open_rounds: &state.open_rounds,
             dust_exempt: &state.dust_exempt,
             dust_bump_tried: &state.dust_bump_tried,
-            dust_bump_tried_qty: &state.dust_bump_tried_qty,
             auto_pools: &state.auto_pools,
             pair_leases: &state.pair_leases,
         },
@@ -591,7 +610,14 @@ fn cleanup_deleted_strategy_state(
             .log("warn", "策略", format!("[删除策略] 清理轮换状态失败：{e}"));
     }
     state.rotation_cache.evict(id);
-    state.pair_leases.release_by_strategy(id);
+    let exec = super::exec_deps(state);
+    crate::strategy::common::try_release_strategy_lease_if_flat(
+        &state.db,
+        &exec,
+        &state.pair_leases,
+        None,
+        id,
+    );
     crate::core::util::lock_recover(&state.strategy_stats).remove(id);
     crate::strategy::round_tracker::mutate_and_persist_open_rounds(
         &state.db,
@@ -599,8 +625,7 @@ fn cleanup_deleted_strategy_state(
         |rounds| rounds.remove(id),
     );
     crate::core::util::lock_recover(&state.dust_exempt).remove(id);
-    crate::core::util::lock_recover(&state.dust_bump_tried).remove(id);
-    crate::core::util::lock_recover(&state.dust_bump_tried_qty).remove(id);
+    crate::core::util::lock_recover(&state.dust_bump_tried).retain(|(sid, _, _), _| sid != id);
     crate::core::util::lock_recover(&state.auto_pools).remove(id);
     crate::strategy::runtime::invalidate_strategy_cache(&state.db);
     drop(round_guard);
@@ -635,11 +660,11 @@ fn cleanup_deleted_strategy_state(
 
 /// Recent completed strategy trade rounds (`strategy_records` table).
 #[tauri::command]
-pub fn list_strategy_records(
+pub async fn list_strategy_records(
     state: State<'_, Arc<AppState>>,
     limit: Option<usize>,
 ) -> Result<Vec<crate::data_engine::StrategyRecord>, String> {
-    state.db.list_strategy_records(limit.unwrap_or(200))
+    state.db.list_strategy_records_async(limit.unwrap_or(200)).await
 }
 
 /// Manually flatten both legs of a strategy instance via the escalating
@@ -663,12 +688,15 @@ pub async fn close_strategy_positions(
             crate::core::util::lock_recover(&state_for_cleanup.dust_exempt)
                 .remove(&strategy_id_for_cleanup);
             crate::core::util::lock_recover(&state_for_cleanup.dust_bump_tried)
-                .remove(&strategy_id_for_cleanup);
-            crate::core::util::lock_recover(&state_for_cleanup.dust_bump_tried_qty)
-                .remove(&strategy_id_for_cleanup);
-            state_for_cleanup
-                .pair_leases
-                .release_by_strategy(&strategy_id_for_cleanup);
+                .retain(|(sid, _, _), _| sid != &strategy_id_for_cleanup);
+            let exec = super::exec_deps(&state_for_cleanup);
+            crate::strategy::common::try_release_strategy_lease_if_flat(
+                &state_for_cleanup.db,
+                &exec,
+                &state_for_cleanup.pair_leases,
+                None,
+                &strategy_id_for_cleanup,
+            );
             if let Some(st) = crate::core::util::lock_recover(&state_for_cleanup.strategy_stats)
                 .get_mut(&strategy_id_for_cleanup)
             {
@@ -685,13 +713,18 @@ pub async fn close_strategy_positions(
 /// minutes into a midline / upper / lower band. `hours` is the look
 /// back window, `fees_bps` the combined taker fee.
 #[tauri::command]
-pub fn analyze_premium(
+pub async fn analyze_premium(
     state: State<'_, Arc<AppState>>,
     pair_key: String,
     hours: f64,
     fees_bps: f64,
 ) -> Result<PremiumAnalysis, String> {
-    crate::strategy::spread::premium::analyze_premium(&state.db, &pair_key, hours, fees_bps)
+    let db = state.db.clone();
+    tokio::task::spawn_blocking(move || {
+        crate::strategy::spread::premium::analyze_premium(&db, &pair_key, hours, fees_bps)
+    })
+    .await
+    .map_err(|e| format!("后台任务执行失败：{e}"))?
 }
 
 /// Auto-mode 24h pool calibration ranking: evaluates all common symbols in the
@@ -927,7 +960,13 @@ async fn save_rotation_strategy_inner(
         cancel_and_release_if_needed(exec, &inst.id, accounts_or_exchanges_changed, disabling)
             .await;
         if accounts_or_exchanges_changed || (!old.record_only && inst.record_only) {
-            pair_leases.release_by_strategy(&inst.id);
+            crate::strategy::common::try_release_strategy_lease_if_flat(
+                db,
+                exec,
+                pair_leases,
+                Some(&old),
+                &inst.id,
+            );
         }
         if accounts_or_exchanges_changed {
             if let Err(e) =
@@ -1239,26 +1278,34 @@ fn build_strategy_pair_views(
 
 /// List all AB-leg strategy pair containers with their child strategies and live lease info.
 #[tauri::command]
-pub fn list_strategy_pairs(
+pub async fn list_strategy_pairs(
     state: State<'_, Arc<AppState>>,
 ) -> Result<Vec<crate::strategy::pairs::StrategyPairView>, String> {
-    build_strategy_pair_views(state.inner())
+    let st = Arc::clone(state.inner());
+    tokio::task::spawn_blocking(move || build_strategy_pair_views(&st))
+        .await
+        .map_err(|e| format!("后台任务执行失败：{e}"))?
 }
 
 /// Create a new AB-leg strategy pair container.
 #[tauri::command]
-pub fn create_strategy_pair(
+pub async fn create_strategy_pair(
     state: State<'_, Arc<AppState>>,
     leg_a: crate::strategy::LegRef,
     leg_b: crate::strategy::LegRef,
 ) -> Result<crate::strategy::pairs::StrategyPair, String> {
-    let pair = crate::strategy::pairs::create_pair(&state.db, &state.sync, leg_a, leg_b)?;
-    state.bus.log(
-        "info",
-        "策略",
-        format!("[新建策略组] {}", pair.display_tag()),
-    );
-    Ok(pair)
+    let st = Arc::clone(state.inner());
+    tokio::task::spawn_blocking(move || {
+        let pair = crate::strategy::pairs::create_pair(&st.db, &st.sync, leg_a, leg_b)?;
+        st.bus.log(
+            "info",
+            "策略",
+            format!("[新建策略组] {}", pair.display_tag()),
+        );
+        Ok(pair)
+    })
+    .await
+    .map_err(|e| format!("后台任务执行失败：{e}"))?
 }
 
 /// Toggle the master breaker of one AB-leg pair container without mutating
@@ -2208,8 +2255,6 @@ mod lock_concurrency_tests {
         let dust_exempt = std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
         let dust_bump_tried =
             std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
-        let dust_bump_tried_qty =
-            std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
         let auto_pools = std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
         let err = super::save_strategy_inner(
             super::SaveStrategyDeps {
@@ -2218,7 +2263,6 @@ mod lock_concurrency_tests {
                 open_rounds: &open_rounds,
                 dust_exempt: &dust_exempt,
                 dust_bump_tried: &dust_bump_tried,
-                dust_bump_tried_qty: &dust_bump_tried_qty,
                 auto_pools: &auto_pools,
                 pair_leases: &crate::strategy::arbiter::PairLeaseManager::new(),
             },

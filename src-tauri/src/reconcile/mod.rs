@@ -201,12 +201,16 @@ impl ReconcileState {
     }
 
     pub fn note_fill_at(&self, account_id: &str, now: Instant) {
-        crate::core::util::lock_recover(&self.last_fill_at).insert(account_id.to_string(), now);
+        {
+            let mut map = crate::core::util::lock_recover(&self.last_fill_at);
+            map.entry(account_id.to_string())
+                .and_modify(|prev| *prev = (*prev).max(now))
+                .or_insert(now);
+        }
         crate::core::util::lock_recover(&self.watermarks)
             .entry(account_id.to_string())
             .or_default()
             .note_fill(now);
-        self.wake_position_notifier(account_id);
     }
 
     pub fn in_grace(&self, account_id: &str) -> bool {
@@ -331,15 +335,23 @@ pub fn apply_cum_fill_deduped_with_alias(
     );
     if delta > 0.0 && orders.fill_fresh(fill.account_id, fill.fill_ts) {
         if let Some(sync_mgr) = sync {
-            let ws_healthy = sync_mgr
-                .adapter(fill.account_id)
-                .is_some_and(|a| a.ws_healthy());
-            if !ws_healthy {
-                if let Some(live) =
-                    sync_mgr.apply_fill(fill.account_id, fill.symbol, &side_lower, delta, fill.fill_price)
-                {
+            let adapter = sync_mgr.adapter(fill.account_id);
+            let ws_healthy = adapter.as_ref().is_some_and(|a| a.ws_healthy());
+            let ws_pushes_positions = adapter
+                .as_ref()
+                .is_none_or(|a| a.ws_pushes_position_snapshots());
+            if !ws_healthy || !ws_pushes_positions {
+                if let Some(live) = sync_mgr.apply_fill(
+                    fill.account_id,
+                    fill.symbol,
+                    &side_lower,
+                    delta,
+                    fill.fill_price,
+                ) {
                     bus.publish(AppEvent::AccountLive(live));
                 }
+            } else {
+                sync_mgr.note_fill(fill.account_id);
             }
         }
     }
@@ -814,27 +826,55 @@ pub async fn confirm_order_after_submit_at(
 ) -> OrderInfo {
     let cloid = initial.client_order_id.clone();
     let is_settled = |st: &OrderStatus| order_is_settled(st, is_resting_order);
-    if is_settled(&initial.status) {
-        return initial;
-    }
+    let notifier = orders.notifier_for(&cloid);
 
     #[cfg(test)]
-    const DELAYS_MS: [u64; 4] = [20, 30, 40, 50];
+    const FILL_PX_WAIT_MS: u64 = 15;
     #[cfg(not(test))]
-    const DELAYS_MS: [u64; 4] = [300, 500, 800, 1200];
+    const FILL_PX_WAIT_MS: u64 = 150;
 
-    let notifier = orders.notifier_for(&cloid);
-    let mut latest = initial;
-
-    let finish_ws_settled = |settled: &OrderInfo| {
+    async fn finish_ws_settled_async(
+        adapter: &dyn ExchangeAdapter,
+        orders: &OrderStore,
+        sync: Option<&SyncManager>,
+        bus: &EventBus,
+        mut settled: OrderInfo,
+        sent_at: Instant,
+    ) -> OrderInfo {
         if settled.filled_quantity > 0.0 {
+            if settled.average_fill_price.is_none() {
+                if let Some(vwap) = orders.real_fill_vwap(&settled.client_order_id) {
+                    settled.average_fill_price = Some(vwap);
+                    orders.apply_query(&settled);
+                } else {
+                    tokio::time::sleep(Duration::from_millis(FILL_PX_WAIT_MS)).await;
+                    if let Some(vwap) = orders.real_fill_vwap(&settled.client_order_id) {
+                        settled.average_fill_price = Some(vwap);
+                        orders.apply_query(&settled);
+                    } else if let Ok(fills) = tokio::time::timeout(
+                        Duration::from_millis(600),
+                        adapter.query_fills(&settled.account_id, &settled.client_order_id),
+                    )
+                    .await
+                    .unwrap_or(Err(crate::core::error::VenueError::Transport("timeout".into())))
+                    {
+                        if !fills.is_empty() {
+                            orders.record_fills(&settled.client_order_id, fills);
+                            if let Some(vwap) = orders.real_fill_vwap(&settled.client_order_id) {
+                                settled.average_fill_price = Some(vwap);
+                                orders.apply_query(&settled);
+                            }
+                        }
+                    }
+                }
+            }
             let order_key = if !settled.order_id.is_empty() {
                 settled.order_id.as_str()
             } else {
                 settled.client_order_id.as_str()
             };
             let fill_px = settled.average_fill_price.or(settled.price).unwrap_or(0.0);
-            apply_cum_fill_deduped(
+            apply_cum_fill_deduped_with_alias(
                 orders,
                 sync,
                 bus,
@@ -847,11 +887,24 @@ pub async fn confirm_order_after_submit_at(
                     fill_price: fill_px,
                     fill_ts: sent_at,
                 },
+                Some(&settled.client_order_id),
             );
         }
         adapter.wake_sync();
-        log_order_outcome(bus, "[私有 WS]", settled);
-    };
+        log_order_outcome(bus, "[私有 WS]", &settled);
+        settled
+    }
+
+    if is_settled(&initial.status) {
+        return finish_ws_settled_async(adapter, orders, sync, bus, initial, sent_at).await;
+    }
+
+    #[cfg(test)]
+    const DELAYS_MS: [u64; 4] = [20, 30, 40, 50];
+    #[cfg(not(test))]
+    const DELAYS_MS: [u64; 4] = [300, 500, 800, 1200];
+
+    let mut latest = initial;
 
     for delay_ms in DELAYS_MS {
         let deadline = tokio::time::Instant::now() + Duration::from_millis(delay_ms);
@@ -863,8 +916,7 @@ pub async fn confirm_order_after_submit_at(
             if let Some(cur) = orders.get(&cloid) {
                 latest = cur;
                 if is_settled(&latest.status) {
-                    finish_ws_settled(&latest);
-                    return latest;
+                    return finish_ws_settled_async(adapter, orders, sync, bus, latest, sent_at).await;
                 }
             }
 
@@ -875,8 +927,7 @@ pub async fn confirm_order_after_submit_at(
             if let Some(cur) = orders.get(&cloid) {
                 latest = cur;
                 if is_settled(&latest.status) {
-                    finish_ws_settled(&latest);
-                    return latest;
+                    return finish_ws_settled_async(adapter, orders, sync, bus, latest, sent_at).await;
                 }
             }
             if !woke_by_ws {
@@ -921,31 +972,33 @@ pub async fn confirm_order_after_submit_at(
 pub async fn fetch_pair_positions_authoritative(
     adapter_a: &Arc<dyn ExchangeAdapter>,
     adapter_b: &Arc<dyn ExchangeAdapter>,
-) -> Option<(Vec<LivePosition>, Vec<LivePosition>)> {
+) -> Option<(Vec<LivePosition>, Vec<LivePosition>, Instant)> {
     match fetch_pair_positions_authoritative_opt(adapter_a, adapter_b).await {
-        Ok((Some(va), Some(vb))) => Some((va, vb)),
+        Ok((Some(va), Some(vb), started_at)) => Some((va, vb, started_at)),
         _ => None,
     }
 }
 
 /// Dual-leg authoritative REST position fetch preserving `Ok(None)` for unit-test
 /// stubs while still returning `Err(reason)` (`NaN` sentinel) on any REST error
-/// or timeout (`0ms` + `400ms` retry, 3s timeout per leg).
+/// or timeout (`0ms` + `250ms` + `500ms` retry, 3s timeout per leg).
+/// Returns `attempt_started` sampled immediately before the winning HTTP attempt.
 pub async fn fetch_pair_positions_authoritative_opt(
     adapter_a: &Arc<dyn ExchangeAdapter>,
     adapter_b: &Arc<dyn ExchangeAdapter>,
-) -> Result<(Option<Vec<LivePosition>>, Option<Vec<LivePosition>>), String> {
+) -> Result<(Option<Vec<LivePosition>>, Option<Vec<LivePosition>>, Instant), String> {
     let mut last_err = String::new();
     for delay in [0u64, 250, 500] {
         if delay > 0 {
             tokio::time::sleep(Duration::from_millis(delay)).await;
         }
+        let attempt_started = Instant::now();
         let (pa, pb) = tokio::join!(
             tokio::time::timeout(Duration::from_secs(3), adapter_a.fetch_positions_rest()),
             tokio::time::timeout(Duration::from_secs(3), adapter_b.fetch_positions_rest()),
         );
         match (pa, pb) {
-            (Ok(Ok(va)), Ok(Ok(vb))) => return Ok((va, vb)),
+            (Ok(Ok(va)), Ok(Ok(vb))) => return Ok((va, vb, attempt_started)),
             (Ok(Err(e)), _) => last_err = format!("A 腿 REST 查仓失败：{e}"),
             (Err(_), _) => last_err = "A 腿 REST 查仓超时".to_string(),
             (_, Ok(Err(e))) => last_err = format!("B 腿 REST 查仓失败：{e}"),
@@ -1132,6 +1185,7 @@ pub struct AccountReconcileLoop<'a> {
     pub live: Option<&'a std::sync::RwLock<std::collections::HashMap<String, crate::core::types::AccountLive>>>,
     pub orders: Option<&'a OrderStore>,
     pub rest_ok: Option<&'a AtomicBool>,
+    pub ws_pushes_positions: bool,
 }
 
 impl<'a> AccountReconcileLoop<'a> {
@@ -1149,7 +1203,13 @@ impl<'a> AccountReconcileLoop<'a> {
             live: Some(&base.live),
             orders: Some(&base.orders),
             rest_ok: Some(&base.rest_ok),
+            ws_pushes_positions: true,
         }
+    }
+
+    pub fn without_ws_position_snapshots(mut self) -> Self {
+        self.ws_pushes_positions = false;
+        self
     }
 }
 
@@ -1178,6 +1238,7 @@ pub async fn run_account_reconcile_loop<FA, FutA, FO, FutO, H>(
         live,
         orders,
         rest_ok,
+        ws_pushes_positions,
     } = ctx;
     poll_account(false).await;
     sync_orders().await;
@@ -1253,7 +1314,7 @@ pub async fn run_account_reconcile_loop<FA, FutA, FO, FutO, H>(
         }
         let now_in_grace = reconcile.in_grace(account_id);
         let force_poll = if woken {
-            if !healthy || !now_in_grace {
+            if !healthy || !now_in_grace || !ws_pushes_positions {
                 Some(true)
             } else {
                 // Re-arm so an authoritative poll fires as soon as grace expires.
@@ -1375,6 +1436,7 @@ mod tests {
                     live: None,
                     orders: None,
                     rest_ok: None,
+                    ws_pushes_positions: true,
                 },
                 || false, // degraded WS
                 |force| {
@@ -1445,6 +1507,7 @@ mod tests {
                     live: None,
                     orders: None,
                     rest_ok: None,
+                    ws_pushes_positions: true,
                 },
                 || true, // healthy WS
                 |force| {
@@ -1791,6 +1854,7 @@ mod tests {
                     live: None,
                     orders: None,
                     rest_ok: None,
+                    ws_pushes_positions: true,
                 },
                 || false, // degraded WS so periodic ticks would normally poll every 100ms
                 |force| {
@@ -2019,6 +2083,7 @@ mod tests {
                     live: None,
                     orders: None,
                     rest_ok: None,
+                    ws_pushes_positions: true,
                 },
                 || true, // healthy WS
                 |_force| async {

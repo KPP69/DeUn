@@ -313,7 +313,9 @@ pub fn validate_pre_trade_margin_cap(
     let Some(l) = live else {
         return Ok(());
     };
-    let budget = l.available_usd.unwrap_or(l.equity_usd);
+    let Some(budget) = l.available_usd else {
+        return Err("账户可用保证金未知或不足（fail-closed 拦截开仓）".to_string());
+    };
     if !budget.is_finite() || budget <= 0.0 {
         return Err("账户可用保证金未知或不足（fail-closed 拦截开仓）".to_string());
     }
@@ -347,6 +349,41 @@ pub struct OpenLegPreflight<'a> {
     pub reduce_only: bool,
 }
 
+/// Resolve effective leverage for margin-cap validation:
+/// `cached_leverage -> LivePosition.leverage -> intent_leverage -> catalog.max_leverage`.
+fn resolve_effective_leverage(
+    deps: &ExecDeps,
+    account_id: &str,
+    exchange_id: Option<&str>,
+    symbol: &str,
+    live_snap: Option<&crate::core::types::AccountLive>,
+    intent_leverage: Option<u32>,
+) -> Option<u32> {
+    if let Some(lv) = deps.sync.cached_leverage(account_id, symbol).filter(|&v| v > 0) {
+        return Some(lv);
+    }
+    if let Some(lv) = live_snap.and_then(|l| {
+        l.positions
+            .iter()
+            .find(|p| p.symbol.eq_ignore_ascii_case(symbol))
+            .and_then(|p| p.leverage)
+            .filter(|v| v.is_finite() && *v >= 1.0)
+            .map(|v| v.round() as u32)
+            .filter(|&v| v > 0)
+    }) {
+        return Some(lv);
+    }
+    if let Some(lv) = intent_leverage.filter(|&v| v > 0) {
+        return Some(lv);
+    }
+    let ex = exchange_id.or_else(|| live_snap.map(|l| l.adapter_id.as_str()));
+    ex.and_then(|e| deps.catalog.get_exact(e, symbol))
+        .and_then(|i| i.max_leverage)
+        .filter(|v| v.is_finite() && *v >= 1.0)
+        .map(|v| v.round() as u32)
+        .filter(|&v| v > 0)
+}
+
 pub fn preflight_validate_open_leg(
     deps: &ExecDeps,
     account_id: &str,
@@ -360,8 +397,24 @@ pub fn preflight_validate_open_leg(
     }
     validate_pre_trade_notional(quantity, Some(price), false)?;
     let live_snap = deps.sync.get_live(account_id);
-    let cached_lev = deps.sync.cached_leverage(account_id, symbol);
-    validate_pre_trade_margin_cap(live_snap.as_ref(), quantity, price, cached_lev, false)
+    if let Some(inst) = live_snap
+        .as_ref()
+        .and_then(|l| deps.catalog.get_exact(&l.adapter_id, symbol))
+    {
+        if let Some(min_n) = inst.min_notional.filter(|m| m.is_finite() && *m > 0.0) {
+            let eff_qty = if let Some(step) = inst.step_size.filter(|s| s.is_finite() && *s > 0.0) {
+                (quantity / step).floor() * step
+            } else {
+                quantity
+            };
+            let notional = eff_qty * price;
+            if !notional.is_finite() || notional < min_n {
+                return Err(format!("订单名义价值低于该标的最小值 ${min_n}"));
+            }
+        }
+    }
+    let eff_lev = resolve_effective_leverage(deps, account_id, None, symbol, live_snap.as_ref(), None);
+    validate_pre_trade_margin_cap(live_snap.as_ref(), quantity, price, eff_lev, false)
 }
 
 /// Dual-leg synchronous preflight before sending Leg 1.
@@ -408,8 +461,8 @@ pub fn preflight_validate_open_pair(
         return Ok(());
     }
     let budget = match (
-        live_a.as_ref().map(|l| l.available_usd.unwrap_or(l.equity_usd)),
-        live_b.as_ref().map(|l| l.available_usd.unwrap_or(l.equity_usd)),
+        live_a.as_ref().and_then(|l| l.available_usd),
+        live_b.as_ref().and_then(|l| l.available_usd),
     ) {
         (Some(ba), Some(bb)) => {
             if !ba.is_finite() || !bb.is_finite() {
@@ -417,24 +470,31 @@ pub fn preflight_validate_open_pair(
             }
             ba.min(bb)
         }
-        (Some(b), None) | (None, Some(b)) => b,
-        (None, None) => return Ok(()),
+        _ => return Err("共用保证金池可用余额未知（fail-closed 拦截开仓）".to_string()),
     };
     if !budget.is_finite() || budget <= 0.0 {
         return Err("共用保证金池可用余额不足（fail-closed 拦截开仓）".to_string());
     }
-    let lev_a = deps
-        .sync
-        .cached_leverage(leg_a.account_id, leg_a.symbol)
-        .filter(|&lv| lv > 0)
-        .map(f64::from)
-        .unwrap_or(1.0);
-    let lev_b = deps
-        .sync
-        .cached_leverage(leg_b.account_id, leg_b.symbol)
-        .filter(|&lv| lv > 0)
-        .map(f64::from)
-        .unwrap_or(1.0);
+    let lev_a = resolve_effective_leverage(
+        deps,
+        leg_a.account_id,
+        None,
+        leg_a.symbol,
+        live_a.as_ref(),
+        None,
+    )
+    .map(f64::from)
+    .unwrap_or(1.0);
+    let lev_b = resolve_effective_leverage(
+        deps,
+        leg_b.account_id,
+        None,
+        leg_b.symbol,
+        live_b.as_ref(),
+        None,
+    )
+    .map(f64::from)
+    .unwrap_or(1.0);
     let req_a = (leg_a.quantity * leg_a.price) / lev_a;
     let req_b = (leg_b.quantity * leg_b.price) / lev_b;
     let total_req = req_a + req_b;
@@ -754,12 +814,19 @@ pub async fn place_order(deps: &ExecDeps, mut intent: PlaceIntent) -> Result<Ord
     )?;
     if !intent.reduce_only {
         let live_snap = deps.sync.get_live(&intent.account_id);
-        let cached_lev = deps.sync.cached_leverage(&intent.account_id, &symbol);
+        let eff_lev = resolve_effective_leverage(
+            deps,
+            &intent.account_id,
+            Some(&exchange_id),
+            &symbol,
+            live_snap.as_ref(),
+            None,
+        );
         validate_pre_trade_margin_cap(
             live_snap.as_ref(),
             aligned_qty.to_f64().unwrap_or(intent.quantity),
             aligned_price.to_f64().unwrap_or(intent.price),
-            cached_lev,
+            eff_lev,
             false,
         )?;
     }
@@ -1471,17 +1538,33 @@ pub async fn flatten_leg_with_steps(
     ensure_catalog_ready(exec, exchange_id).await;
     let (_, _, step_opt) = resolve_catalog_instrument(&exec.catalog, exchange_id, symbol);
     let mut step_size = step_opt.filter(|s| *s > 0.0).unwrap_or(0.0);
-    let mut remaining = excess;
+    use rust_decimal::prelude::ToPrimitive;
+    use rust_decimal::Decimal;
+    let mut remaining_dec = crate::core::precision::to_decimal(excess).max(Decimal::ZERO);
     let (mut total_filled, mut priced_filled, mut total_notional) = (0.0f64, 0.0f64, 0.0f64);
     let mut last_order: Option<OrderInfo> = None;
     let mut last_err: Option<String> = None;
 
     for &slip_bps in slippage_steps_bps {
-        if crate::core::precision::is_order_flat(remaining, step_size) {
+        let rem_f64 = remaining_dec.to_f64().unwrap_or(0.0);
+        if crate::core::precision::is_order_flat(rem_f64, step_size) {
+            break;
+        }
+        let order_qty = if step_size > 0.0 {
+            crate::core::precision::align_down(
+                remaining_dec,
+                crate::core::precision::to_decimal(step_size),
+            )
+            .to_f64()
+            .unwrap_or(rem_f64)
+        } else {
+            rem_f64
+        };
+        if crate::core::precision::is_order_flat(order_qty, step_size) {
             break;
         }
         let price = fresh_aggressive_price(exec, exchange_id, symbol, close_side, fallback_px, slip_bps);
-        let intent = build_ioc_intent(account_id, symbol, close_side, remaining, price, true, origin);
+        let intent = build_ioc_intent(account_id, symbol, close_side, order_qty, price, true, origin);
         match place_order(exec, intent).await {
             Ok(info) => {
                 if step_size <= 0.0 {
@@ -1509,10 +1592,13 @@ pub async fn flatten_leg_with_steps(
                         priced_filled += info.filled_quantity;
                         total_notional += info.filled_quantity * avg_px;
                     }
-                    remaining = (remaining - info.filled_quantity).max(0.0);
+                    remaining_dec = (remaining_dec
+                        - crate::core::precision::to_decimal(info.filled_quantity))
+                        .max(Decimal::ZERO);
                 }
                 last_order = Some(info);
-                if crate::core::precision::is_order_flat(remaining, step_size) {
+                let rem_now = remaining_dec.to_f64().unwrap_or(0.0);
+                if crate::core::precision::is_order_flat(rem_now, step_size) {
                     let summary = last_order.ok_or_else(|| "敞口补平缺少订单回报".to_string())?;
                     return Ok(finalize_flatten_summary(summary, total_filled, priced_filled, total_notional));
                 }
@@ -1526,7 +1612,8 @@ pub async fn flatten_leg_with_steps(
         }
     }
 
-    if crate::core::precision::is_order_flat(remaining, step_size) {
+    let rem_final = remaining_dec.to_f64().unwrap_or(0.0);
+    if crate::core::precision::is_order_flat(rem_final, step_size) {
         if let Some(summary) = last_order {
             return Ok(finalize_flatten_summary(summary, total_filled, priced_filled, total_notional));
         }
@@ -1534,7 +1621,7 @@ pub async fn flatten_leg_with_steps(
     Err(format!(
         "敞口补平 {} 档滑点后仍余 {} 未成交（最近错误：{}）",
         slippage_steps_bps.len(),
-        crate::core::util::fmt_num(remaining),
+        crate::core::util::fmt_num(rem_final),
         last_err.unwrap_or_else(|| "IOC 未完全成交".to_string())
     ))
 }
@@ -2341,7 +2428,7 @@ pub async fn cancel_order(
                 } else {
                     250
                 };
-                if let Some(updated) = await_ws_cancel_terminal(
+                if let Some(mut updated) = await_ws_cancel_terminal(
                     &deps.orders,
                     &info.client_order_id,
                     notify,
@@ -2350,6 +2437,50 @@ pub async fn cancel_order(
                 )
                 .await
                 {
+                    if updated.filled_quantity > 0.0 {
+                        if updated.average_fill_price.is_none() {
+                            if let Some(vwap) = deps.orders.real_fill_vwap(&updated.client_order_id) {
+                                updated.average_fill_price = Some(vwap);
+                                deps.orders.apply_query(&updated);
+                            } else if let Ok(fills) = tokio::time::timeout(
+                                std::time::Duration::from_millis(600),
+                                adapter.query_fills(&updated.account_id, &updated.client_order_id),
+                            )
+                            .await
+                            .unwrap_or(Err(VenueError::Transport("timeout".into())))
+                            {
+                                if !fills.is_empty() {
+                                    deps.orders.record_fills(&updated.client_order_id, fills);
+                                    if let Some(vwap) = deps.orders.real_fill_vwap(&updated.client_order_id) {
+                                        updated.average_fill_price = Some(vwap);
+                                        deps.orders.apply_query(&updated);
+                                    }
+                                }
+                            }
+                        }
+                        let order_key = if !updated.order_id.is_empty() {
+                            updated.order_id.as_str()
+                        } else {
+                            updated.client_order_id.as_str()
+                        };
+                        let fill_px = updated.average_fill_price.or(updated.price).unwrap_or(0.0);
+                        crate::reconcile::apply_cum_fill_deduped_with_alias(
+                            &deps.orders,
+                            Some(deps.sync.as_ref()),
+                            &deps.bus,
+                            &crate::reconcile::CumFillApply {
+                                account_id: &updated.account_id,
+                                order_key,
+                                symbol: &updated.symbol,
+                                side: &updated.side,
+                                cum_qty: updated.filled_quantity,
+                                fill_price: fill_px,
+                                fill_ts: std::time::Instant::now(),
+                            },
+                            Some(&updated.client_order_id),
+                        );
+                        adapter.wake_sync();
+                    }
                     log_cancel_outcome(deps, transport, account_id, adapter.id(), symbol, &updated, " [WS]");
                     return Ok(updated);
                 }
@@ -2395,7 +2526,7 @@ pub async fn cancel_order(
                         &info,
                     )
                     .await;
-                if updated.status.is_terminal() || updated.filled_quantity > 0.0 {
+                if updated.status.is_terminal() {
                     if !updated.status.is_terminal() || updated.status == info.status {
                         log(
                             deps,

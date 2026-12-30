@@ -221,14 +221,23 @@ fn validate_popdex_leverage(leverage: u32) -> Result<u8, String> {
     Ok(u8::try_from(leverage.min(200)).unwrap_or(200))
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RpcCallKind {
+    Write,
+    PostSendReceipt,
+    Read,
+}
+
 impl PopdexAdapter {
     async fn send_rpc_single(
         &self,
         method: &str,
         params: Value,
-        is_write: bool,
+        kind: RpcCallKind,
     ) -> VenueResult<Value> {
-        if !is_write {
+        let is_write = kind == RpcCallKind::Write;
+        let is_post_send = kind == RpcCallKind::PostSendReceipt;
+        if kind == RpcCallKind::Read {
             self.check_cool()?;
         }
         let body = serde_json::json!({
@@ -250,7 +259,14 @@ impl PopdexAdapter {
         } else {
             crate::net::send_read_text(|| self.http().post(POPDEX_RPC_URL).json(&body))
                 .await
-                .map_err(|e| VenueError::transport(format!("PopDEX RPC 网络异常：{e}")))?
+                .map_err(|e| {
+                    let msg = format!("PopDEX RPC 网络异常：{e}");
+                    if is_post_send {
+                        VenueError::UnknownOutcome(msg)
+                    } else {
+                        VenueError::transport(msg)
+                    }
+                })?
         };
         if is_write {
             self.cool_down.note_http_status(status, true);
@@ -258,13 +274,17 @@ impl PopdexAdapter {
             self.cool_down.note_read_http_status(status);
         }
         if matches!(status.as_u16(), 418 | 429) {
+            let msg = format!(
+                "PopDEX RPC {}：{}",
+                status.as_u16(),
+                crate::venues::common::sanitize_http_error_body(&text, 200)
+            );
+            if is_post_send {
+                return Err(VenueError::UnknownOutcome(msg));
+            }
             return Err(VenueError::RateLimited {
                 code: Some(status.as_u16() as i64),
-                msg: format!(
-                    "PopDEX RPC {}：{}",
-                    status.as_u16(),
-                    crate::venues::common::sanitize_http_error_body(&text, 200)
-                ),
+                msg,
             });
         }
         if !status.is_success() {
@@ -273,7 +293,7 @@ impl PopdexAdapter {
                 status.as_u16(),
                 crate::venues::common::sanitize_http_error_body(&text, 200)
             );
-            return Err(if is_write {
+            return Err(if is_write || is_post_send {
                 VenueError::UnknownOutcome(msg)
             } else {
                 VenueError::transport(msg)
@@ -281,7 +301,7 @@ impl PopdexAdapter {
         }
         let v: Value = serde_json::from_str(&text).map_err(|e| {
             let msg = format!("PopDEX RPC JSON 解析失败：{e}");
-            if is_write {
+            if is_write || is_post_send {
                 VenueError::UnknownOutcome(msg)
             } else {
                 VenueError::transport(msg)
@@ -290,7 +310,11 @@ impl PopdexAdapter {
         if let Some(err) = v.get("error").filter(|e| !e.is_null()) {
             let code = err["code"].as_i64().unwrap_or(-32000);
             let msg = err["message"].as_str().unwrap_or("unknown rpc error");
-            return Err(map_popdex_rpc_error(code, msg));
+            let mapped = map_popdex_rpc_error(code, msg);
+            if is_post_send {
+                return Err(VenueError::UnknownOutcome(mapped.to_string()));
+            }
+            return Err(mapped);
         }
         Ok(v["result"].clone())
     }
@@ -313,7 +337,11 @@ impl PopdexAdapter {
             .sign_legacy_tx(nonce, to, calldata, DEFAULT_GAS_LIMIT, POPDEX_CHAIN_ID)
             .map_err(VenueError::rejected)?;
         let res = self
-            .send_rpc_single("eth_sendRawTransaction", serde_json::json!([raw_tx]), true)
+            .send_rpc_single(
+                "eth_sendRawTransaction",
+                serde_json::json!([raw_tx]),
+                RpcCallKind::Write,
+            )
             .await?;
         let tx_hash = res
             .as_str()
@@ -337,7 +365,7 @@ impl PopdexAdapter {
                 .send_rpc_single(
                     "eth_getTransactionReceipt",
                     serde_json::json!([tx_hash]),
-                    false,
+                    RpcCallKind::PostSendReceipt,
                 )
                 .await
             {
@@ -352,8 +380,8 @@ impl PopdexAdapter {
                                 let code_i64 = code as i64;
                                 if matches!(
                                     code_i64,
-                                    -32001 | -32002 | 50009 | 50011 | 10800 | 10801 | 10802
-                                        | 13100 | 11305 | 12300 | 12301 | 13211
+                                    50009 | 50011 | 10800 | 10801 | 10802 | 13100 | 11305
+                                        | 12300 | 12301 | 13211
                                 ) {
                                     return Err(map_popdex_rpc_error(
                                         code_i64,
@@ -370,8 +398,7 @@ impl PopdexAdapter {
                         }
                     }
                 }
-                Err(err @ VenueError::RateLimited { .. }) => return Err(err),
-                Err(_) => {}
+                Err(_) => return Ok(false),
             }
             if let Some(ref notify) = ws_notify {
                 let _ = tokio::time::timeout(RECEIPT_POLL_INTERVAL, notify.notified()).await;
@@ -383,6 +410,32 @@ impl PopdexAdapter {
     }
 
     /// Wait briefly for on-chain receipt (`status == "0x1"`).
+    /// W3-2: Race on-chain cancel receipt against private WS terminal confirmation (0ms fast return).
+    async fn wait_cancel_receipt_or_ws(&self, tx_hash: &str, target_cloid: Option<&str>) -> VenueResult<bool> {
+        let Some(cloid) = target_cloid.filter(|c| !c.is_empty()) else {
+            return self.wait_receipt(tx_hash).await;
+        };
+        if !self.ws_healthy() {
+            return self.wait_receipt(tx_hash).await;
+        }
+        let notifier = self.orders.notifier_for(cloid);
+        let ws_fut = async {
+            loop {
+                let notified = notifier.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if self.orders.get(cloid).is_some_and(|o| o.status.is_terminal()) {
+                    return;
+                }
+                notified.await;
+            }
+        };
+        tokio::select! {
+            _ = ws_fut => Ok(true),
+            res = self.wait_receipt(tx_hash) => res,
+        }
+    }
+
     async fn wait_receipt(&self, tx_hash: &str) -> VenueResult<bool> {
         let deadline = Instant::now() + RECEIPT_POLL_TIMEOUT;
         while Instant::now() < deadline {
@@ -390,7 +443,7 @@ impl PopdexAdapter {
                 .send_rpc_single(
                     "eth_getTransactionReceipt",
                     serde_json::json!([tx_hash]),
-                    false,
+                    RpcCallKind::PostSendReceipt,
                 )
                 .await
             {
@@ -405,8 +458,8 @@ impl PopdexAdapter {
                                 let code_i64 = code as i64;
                                 if matches!(
                                     code_i64,
-                                    -32001 | -32002 | 50009 | 50011 | 10800 | 10801 | 10802
-                                        | 13100 | 11305 | 12300 | 12301 | 13211
+                                    50009 | 50011 | 10800 | 10801 | 10802 | 13100 | 11305
+                                        | 12300 | 12301 | 13211
                                 ) {
                                     return Err(map_popdex_rpc_error(
                                         code_i64,
@@ -423,8 +476,7 @@ impl PopdexAdapter {
                         }
                     }
                 }
-                Err(err @ VenueError::RateLimited { .. }) => return Err(err),
-                Err(_) => {}
+                Err(_) => return Ok(false),
             }
             tokio::time::sleep(RECEIPT_POLL_INTERVAL).await;
         }
@@ -700,6 +752,35 @@ impl ExchangeAdapter for PopdexAdapter {
             )));
         }
 
+        // W3-2: If private WS already delivered a terminal state or an Open order with
+        // exchange `order_id`, return in 0ms without an extra REST query.
+        if let Some(info) = self.orders.get(&clean_cloid) {
+            if info.status.is_terminal()
+                || (matches!(info.status, OrderStatus::Open | OrderStatus::PartiallyFilled)
+                    && !info.order_id.is_empty())
+            {
+                return Ok(Order {
+                    order_id: info.order_id,
+                    client_order_id: clean_cloid,
+                    account_id: self.account_id.clone(),
+                    exchange_id: "popdex".to_string(),
+                    symbol: spec.symbol,
+                    side: req.side,
+                    order_type: order_type_lower,
+                    price: info.price.or(aligned_px_opt).or(req.price),
+                    quantity: aligned_qty,
+                    filled_quantity: info.filled_quantity,
+                    average_fill_price: info.average_fill_price,
+                    status: info.status,
+                    reduce_only: req.reduce_only,
+                    ts: info.updated_at,
+                    trigger_px: req.trigger_px,
+                    tpsl: req.tpsl,
+                    is_position_tpsl: false,
+                });
+            }
+        }
+
         match self.query_order_by_cloid_rest(&clean_cloid).await {
             Ok(info) => Ok(Order {
                 order_id: info.order_id,
@@ -754,6 +835,11 @@ impl ExchangeAdapter for PopdexAdapter {
         self.check_cool_risk_reducing()?;
         let (oid_u128, cloid_bytes, is_trigger, found_in_store) =
             resolve_cancel_target_with_known(&self.orders, &self.account_id, order_id);
+        let target_cloid = self
+            .orders
+            .get(order_id)
+            .or_else(|| self.orders.get_by_account_oid(&self.account_id, order_id))
+            .map(|o| o.client_order_id);
 
         let calldata = if is_trigger {
             encode_cancel_trigger_order_calldata(self.wallet_bytes, oid_u128, cloid_bytes)
@@ -766,7 +852,9 @@ impl ExchangeAdapter for PopdexAdapter {
                 .sign_and_broadcast(ORDER_PRECOMPILE, &calldata, true)
                 .await?;
             self.invalidate_plan_orders_cache();
-            let confirmed = self.wait_receipt(&tx_hash).await?;
+            let confirmed = self
+                .wait_cancel_receipt_or_ws(&tx_hash, target_cloid.as_deref())
+                .await?;
             if !confirmed {
                 return Err(VenueError::UnknownOutcome(format!(
                     "PopDEX 链上回执超时（tx={tx_hash}）"
@@ -785,7 +873,7 @@ impl ExchangeAdapter for PopdexAdapter {
                     .sign_and_broadcast(ORDER_PRECOMPILE, &trigger_calldata, true)
                     .await?;
                 self.invalidate_plan_orders_cache();
-                let confirmed = self.wait_receipt(&tx_hash).await?;
+                let confirmed = self.wait_cancel_receipt_or_ws(&tx_hash, target_cloid.as_deref()).await?;
                 if !confirmed {
                     return Err(VenueError::UnknownOutcome(format!(
                         "PopDEX 链上回执超时（tx={tx_hash}）"

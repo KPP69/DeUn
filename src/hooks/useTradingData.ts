@@ -1,3 +1,4 @@
+import { dedupeLivePositions } from "../lib/positions";
 import { displaySymbol } from "../lib/symbol";
 import { fmtPrice, fmtQty } from "../lib/format";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -197,6 +198,9 @@ export function applyOrderUpdates(
     const filtered = openOrders.filter((x) => !sameOrder(x, o));
     openOrders = isActiveOrderStatus(o.status) ? [o, ...filtered] : filtered;
   }
+  if (records.length > 200) {
+    records = records.slice(0, 200);
+  }
   return { records, openOrders };
 }
 
@@ -354,22 +358,14 @@ export function validateProtect(
   return out;
 }
 
-/** Derive visible positions strictly for accounts present in `accounts`. */
+/** Derive visible positions strictly for accounts present in `accounts`, deduplicating shared-wallet accounts. */
 export function deriveVisiblePositions(
   live: Record<string, AccountLive>,
   accounts: readonly Pick<AccountView, "id">[],
+  schemas?: readonly Pick<import("../lib/types").VenueSchema, "id" | "symbolPrefix">[] | null,
+  pairs?: readonly StrategyPairView[] | null,
 ): PositionRow[] {
-  const knownIds = new Set(accounts.map((a) => a.id));
-  return Object.values(live)
-    .filter((a) => knownIds.has(a.accountId))
-    .flatMap((a) =>
-      a.positions.map((p) => ({
-        ...p,
-        accountId: a.accountId,
-        adapterId: a.adapterId,
-        currency: a.currency,
-      })),
-    );
+  return dedupeLivePositions(live, { accounts, schemas, pairs });
 }
 
 export const shouldApplyRestFills = (pollStartedAt: number, lastWsFillTriggerAt: number): boolean =>
@@ -472,20 +468,20 @@ function localMidnightMs(): number {
 export function useTradingData(activeSegment: TradingSegment = "positions") {
   const orderUpdateSeq = useLiveStore((s) => s.orderUpdateSeq);
   const accounts = useAccountStore((s) => s.accounts);
+  const { schemas } = useVenueSchemas();
+  const strategyPairs = useStrategyStore((s) => s.pairs);
   const lastPositionsRef = useRef<PositionRow[]>([]);
   const selectPositions = useCallback(
     (s: { live: Record<string, AccountLive> }) => {
-      const next = deriveVisiblePositions(s.live, accounts);
+      const next = deriveVisiblePositions(s.live, accounts, schemas, strategyPairs);
       if (positionsEqual(lastPositionsRef.current, next)) return lastPositionsRef.current;
       lastPositionsRef.current = next;
       return next;
     },
-    [accounts],
+    [accounts, schemas, strategyPairs],
   );
   const positions = useLiveStore(selectPositions);
   const labelOf = (accountId: string) => accounts.find((a) => a.id === accountId)?.label ?? accountId;
-
-  const { schemas } = useVenueSchemas();
   const tradable = useMemo(
     () => new Set((schemas ?? []).filter((s) => s.capabilities.trading).map((s) => s.id)),
     [schemas],
@@ -688,7 +684,9 @@ export function useTradingData(activeSegment: TradingSegment = "positions") {
         }
       }
       if (acceptedBatch.length > 0) {
-        setRecords((prev) => applyOrderUpdates(prev, [], acceptedBatch).records);
+        if (activeSegmentRef.current === "fills") {
+          setRecords((prev) => applyOrderUpdates(prev, [], acceptedBatch).records);
+        }
         setOpenOrders((prev) => applyOrderUpdates([], prev, acceptedBatch).openOrders);
       }
     }
@@ -835,8 +833,28 @@ export function useTradingData(activeSegment: TradingSegment = "positions") {
   );
 
   useEffect(() => {
-    const t = setInterval(() => { refreshLists(); refreshStrategies({ maxAgeMs: 9_000 }); }, 10_000);
-    return () => clearInterval(t);
+    if (activeSegment !== "fills") return;
+    const cached = [...wsLatestByKeyRef.current.values()];
+    if (cached.length > 0) {
+      setRecords((prev) => applyOrderUpdates(prev, [], cached).records);
+    }
+  }, [activeSegment]);
+
+  useEffect(() => {
+    const tick = () => {
+      if (typeof document !== "undefined" && document.hidden) return;
+      refreshLists();
+      refreshStrategies({ maxAgeMs: 9_000 });
+    };
+    const onVis = () => {
+      if (typeof document !== "undefined" && !document.hidden) tick();
+    };
+    const t = setInterval(tick, 10_000);
+    document.addEventListener("visibilitychange", onVis);
+    return () => {
+      clearInterval(t);
+      document.removeEventListener("visibilitychange", onVis);
+    };
   }, [refreshLists, refreshStrategies]);
 
   const names = useVenueStore((s) => s.names);

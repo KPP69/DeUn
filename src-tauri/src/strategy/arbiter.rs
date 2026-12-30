@@ -418,6 +418,9 @@ pub struct PairLeaseManager {
     bids: Mutex<HashMap<String, HashMap<String, LeaseBid>>>,
     preempt_since_ms: Mutex<HashMap<String, (String, i64)>>,
     last_preempt_ms: Mutex<HashMap<String, i64>>,
+    /// Tracks when a Vacant pair first yielded to a higher-scoring rival `(rival_strategy_id, started_ms)`
+    /// so `LEASE_BID_YIELD_WINDOW_MS` starts from actual Vacant yield rather than bid first-seen time.
+    yield_started_ms: Mutex<HashMap<String, (String, i64)>>,
 }
 
 /// Request payload for acquiring an exclusive AB-leg position lease.
@@ -554,6 +557,11 @@ impl PairLeaseManager {
                     all.remove(&key);
                 }
             }
+            drop(all);
+            let mut ys = lock_recover(&self.yield_started_ms);
+            if ys.get(&key).is_some_and(|(sid, _)| sid == bid.strategy_id) {
+                ys.remove(&key);
+            }
             return;
         }
         let pair_bids = all.entry(key).or_default();
@@ -593,6 +601,31 @@ impl PairLeaseManager {
                 all.remove(&key);
             }
         }
+        drop(all);
+        let mut ys = lock_recover(&self.yield_started_ms);
+        if ys.get(&key).is_some_and(|(sid, _)| sid == strategy_id) {
+            ys.remove(&key);
+        }
+    }
+
+    /// True if any active (non-expired) lease involves `account_id` on either leg.
+    pub fn has_lease_for_account(&self, account_id: &str) -> bool {
+        let now = now_ms();
+        let map = lock_recover(&self.leases);
+        map.iter().any(|(k, l)| {
+            !Self::is_settling_expired(l, now)
+                && k.split_once('|')
+                    .is_some_and(|(a, b)| a == account_id || b == account_id)
+        })
+    }
+
+    /// Find the canonical pair key and lease currently owned by `strategy_id`, if any.
+    pub fn find_lease_for_strategy(&self, strategy_id: &str) -> Option<(String, PositionLease)> {
+        let now = now_ms();
+        let map = lock_recover(&self.leases);
+        map.iter()
+            .find(|(_, l)| !Self::is_settling_expired(l, now) && l.owner_strategy_id == strategy_id)
+            .map(|(k, l)| (k.clone(), l.clone()))
     }
 
     #[inline]
@@ -921,7 +954,6 @@ impl PairLeaseManager {
                         if b.strategy_id == req.strategy_id
                             || !b.actionable_now
                             || !b.score.is_finite()
-                            || now.saturating_sub(b.first_seen_at_ms) >= LEASE_BID_YIELD_WINDOW_MS
                         {
                             return false;
                         }
@@ -946,20 +978,35 @@ impl PairLeaseManager {
                             .then_with(|| a.score.total_cmp(&b.score))
                     })
                 {
-                    let rival_label = strategy_kind_label(&rival.kind);
-                    if my_in_band {
+                    let mut ys = lock_recover(&self.yield_started_ms);
+                    let yield_elapsed = match ys.get(&key) {
+                        Some((sid, started)) if sid == &rival.strategy_id => {
+                            now.saturating_sub(*started)
+                        }
+                        _ => {
+                            ys.insert(key.clone(), (rival.strategy_id.clone(), now));
+                            0
+                        }
+                    };
+                    if yield_elapsed < LEASE_BID_YIELD_WINDOW_MS {
+                        let rival_label = strategy_kind_label(&rival.kind);
+                        if my_in_band {
+                            return Err(format!(
+                                "同档收益礼让：{rival_label} {} 成交量更高 (${:.0}/h > ${:.0}/h) 优先抢占中",
+                                rival.symbol, rival.vol_usd_per_h, my_vol
+                            ));
+                        }
                         return Err(format!(
-                            "同档收益礼让：{rival_label} {} 成交量更高 (${:.0}/h > ${:.0}/h) 优先抢占中",
-                            rival.symbol, rival.vol_usd_per_h, my_vol
+                            "时薪礼让：{rival_label} {} 预期时薪更高 (${:.2}/h > ${:.2}/h) 优先抢占中",
+                            rival.symbol, rival.score, my_score
                         ));
                     }
-                    return Err(format!(
-                        "时薪礼让：{rival_label} {} 预期时薪更高 (${:.2}/h > ${:.2}/h) 优先抢占中",
-                        rival.symbol, rival.score, my_score
-                    ));
+                    // Anti-starvation window expired: allow fallback acquisition and clear yield state.
+                    ys.remove(&key);
                 }
             }
         }
+        lock_recover(&self.yield_started_ms).remove(&key);
         let lease = PositionLease {
             owner_strategy_id: req.strategy_id.to_string(),
             owner_kind: req.kind.to_string(),
@@ -2332,11 +2379,15 @@ mod tests {
             drop(guard); // auto-releases uncommitted
         }
 
-        // After LEASE_BID_YIELD_WINDOW_MS (1500ms) elapses without rotation taking the lease,
-        // spread acquires cleanly without deadlock even if rotation refreshes its bid.
+        // After rot_1 released its pending lease and refreshed its bid, spread yields once
+        // (starting a fresh yield window), and once LEASE_BID_YIELD_WINDOW_MS elapses without
+        // rotation taking the lease, spread acquires cleanly without deadlock.
         mgr.update_top_bid_at("acc_a", "acc_b", LeaseBidInput { strategy_id: "rot_1", kind: "rotation", symbol: "MU", score: 42.0, vol_usd_per_h: 5000.0, pair_margin_usd: 1000.0, actionable_now: true }, t0 + 1_600);
+        let _ = mgr
+            .try_acquire_pending_at(req_spread, t0 + 1_600)
+            .expect_err("first attempt after rival refresh starts yield window");
         let guard = mgr
-            .try_acquire_pending_at(req_spread, t0 + LEASE_BID_YIELD_WINDOW_MS + 100)
+            .try_acquire_pending_at(req_spread, t0 + 1_600 + LEASE_BID_YIELD_WINDOW_MS + 100)
             .expect("yield window expiry must prevent deadlock");
         drop(guard);
     }

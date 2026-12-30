@@ -755,6 +755,20 @@ impl LighterSigner {
             .unwrap_or_else(|e| e.into_inner()) = Some((std::time::Instant::now(), tok.clone()));
         Ok(tok)
     }
+
+    /// W3-4: Always mint a fresh 7h auth token (and update cache) for WS reconnects so a
+    /// near-expiry cached token never silently loses `account_all_orders` / `account_all_trades`.
+    pub async fn auth_token_fresh_async(self: &Arc<Self>) -> Result<String, String> {
+        let signer = Arc::clone(self);
+        let tok = tokio::task::spawn_blocking(move || signer.auth_token())
+            .await
+            .map_err(|e| format!("Lighter 认证令牌任务异常：{e}"))??;
+        *self
+            .cached_auth_token
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some((std::time::Instant::now(), tok.clone()));
+        Ok(tok)
+    }
 }
 
 /// Verify an ECgFp5 Schnorr signature over a 40-byte Poseidon2 message hash.

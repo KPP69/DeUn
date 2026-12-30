@@ -1115,7 +1115,7 @@ impl ExchangeAdapter for HyperliquidAdapter {
             .orders
             .get_by_account_oid(&self.account_id, order_id)
             .or_else(|| self.orders.get(order_id))
-            .is_some_and(|o| o.trigger_px.is_none() && !o.is_position_tpsl);
+            .is_some_and(|o| o.trigger_px.is_none() && !o.is_position_tpsl && o.tpsl.is_none() && !o.order_type.eq_ignore_ascii_case("trigger"));
         let (action_mp, action_json) = if order_id.starts_with("0x") || order_id.starts_with("0X") {
             normalized_cloid = validate_hl_cloid(order_id).map_err(VenueError::rejected)?;
             (
@@ -1169,7 +1169,7 @@ impl ExchangeAdapter for HyperliquidAdapter {
         // body into the target type" (verified live 2026-11-26), so
         // the post-cancel reconcile of an oid-only order silently
         // kept the old state. Route it to the numeric form instead.
-        if !cloid.starts_with("0x") {
+        if !cloid.starts_with("0x") && !cloid.starts_with("0X") {
             if let Ok(oid) = cloid.parse::<u64>() {
                 return self.query_order_by_oid(_account_id, oid).await;
             }
@@ -1250,7 +1250,7 @@ impl ExchangeAdapter for HyperliquidAdapter {
         let action_mp = update_isolated_margin_action_mp(asset, is_buy, ntli);
         let action_json = update_isolated_margin_action_json(asset, is_buy, ntli);
         let v = self
-            .post_exchange(action_json, &action_mp, nonce, false)
+            .post_exchange(action_json, &action_mp, nonce, ntli > 0)
             .await?;
         match v["status"].as_str() {
             Some("ok") => Ok(()),
@@ -1333,7 +1333,13 @@ impl ExchangeAdapter for HyperliquidAdapter {
             let Some(mt) = max_ts.filter(|&t| t >= cursor_start) else {
                 break;
             };
-            cursor_start = mt.saturating_add(1);
+            // W3-4: Advance to `mt` when progress is made (relying on `seen` for dedup)
+            // so additional coins sharing the exact boundary millisecond are never skipped.
+            cursor_start = if mt > cursor_start {
+                mt
+            } else {
+                mt.saturating_add(1)
+            };
         }
         Ok(out)
     }
