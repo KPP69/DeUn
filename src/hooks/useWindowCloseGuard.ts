@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
+import { toast } from "../store/useToastStore";
 
 export const EXIT_CONFIRM_DIALOG = {
   title: "确认退出DeUn吗？",
@@ -34,6 +35,7 @@ export function attachWindowCloseGuard(
     })
     .catch((err) => {
       console.error(err);
+      toast.error(err instanceof Error ? err.message : String(err));
     });
   return () => {
     disposed = true;

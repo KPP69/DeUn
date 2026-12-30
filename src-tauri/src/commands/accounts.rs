@@ -376,10 +376,12 @@ pub async fn create_account(
 fn update_account_checked_sync(
     db: &crate::data_engine::DataEngine,
     vault: &crate::vault::VaultStore,
+    sync: Option<&crate::market::sync::SyncManager>,
     orders: Option<&crate::store::orders::OrderStore>,
     pair_leases: Option<&crate::strategy::arbiter::PairLeaseManager>,
     input: crate::accounts::AccountUpdateInput<'_>,
-) -> Result<crate::accounts::AccountView, String> {
+) -> Result<(crate::accounts::AccountView, Option<Arc<dyn crate::venues::ExchangeAdapter>>), String> {
+    let id = input.id.to_string();
     let rotating_creds = input
         .credentials
         .as_ref()
@@ -390,7 +392,7 @@ fn update_account_checked_sync(
         let active_strats = crate::strategy::load_strategies_unlocked(db)?
             .into_iter()
             .filter(|s| {
-                s.enabled && (s.leg_a.account_id == input.id || s.leg_b.account_id == input.id)
+                s.enabled && (s.leg_a.account_id == id || s.leg_b.account_id == id)
             })
             .count();
         if active_strats > 0 {
@@ -398,15 +400,27 @@ fn update_account_checked_sync(
                 "该账户仍有 {active_strats} 个运行中策略，请先停用相关策略后再更换 API 凭据"
             ));
         }
-        if pair_leases.is_some_and(|pl| pl.has_lease_for_account(input.id)) {
+        if pair_leases.is_some_and(|pl| pl.has_lease_for_account(&id)) {
             return Err("该账户所在策略组仍持有未核销仓位租约，请先确认平仓后再更换 API 凭据".to_string());
         }
-        if orders.is_some_and(|os| os.has_active_for_account(input.id)) {
+        if orders.is_some_and(|os| os.has_active_for_account(&id)) {
             return Err("该账户仍有未结在途委托，请先撤单或等待成交后再更换 API 凭据".to_string());
         }
     }
     // Validate and persist FIRST so validation errors never disconnect a healthy live account.
-    crate::accounts::update_account(db, vault, input)
+    let view = crate::accounts::update_account(db, vault, input)?;
+    // Detach adapter & live state while still holding strategy + pair locks so no concurrent
+    // strategy enable can observe the stale-credential adapter as connected.
+    let detached = if rotating_creds {
+        sync.and_then(|s| {
+            let a = s.remove(&id);
+            s.remove_live(&id);
+            a
+        })
+    } else {
+        None
+    };
+    Ok((view, detached))
 }
 
 #[cfg(test)]
@@ -424,9 +438,9 @@ pub(crate) async fn update_account_inner(
         .as_ref()
         .is_some_and(crate::accounts::has_new_credentials);
     let _lc_guard = LifecycleGuard::acquire(&id).await;
-    let view = update_account_checked_sync(db, vault, orders, None, input)?;
+    let (view, detached) = update_account_checked_sync(db, vault, Some(sync), orders, None, input)?;
     if rotating_creds {
-        stop_account_sync_parts_locked(sync, bus, &id).await;
+        stop_account_sync_with_detached_adapter(sync, bus, &id, detached).await;
     }
     let acct_tag = format!(
         "{} · {}",
@@ -453,7 +467,7 @@ pub async fn update_account(
     let _lc_guard = LifecycleGuard::acquire(&id).await;
     let st = Arc::clone(state.inner());
     let id_upd = id.clone();
-    let view = tokio::task::spawn_blocking(move || {
+    let (view, detached) = tokio::task::spawn_blocking(move || {
         let vault = match st.vault.store() {
             Ok(v) => v,
             Err(e) => {
@@ -467,6 +481,7 @@ pub async fn update_account(
         update_account_checked_sync(
             &st.db,
             vault,
+            Some(&st.sync),
             Some(&st.orders),
             Some(&st.pair_leases),
             crate::accounts::AccountUpdateInput {
@@ -482,7 +497,7 @@ pub async fn update_account(
     .await
     .map_err(|e| format!("后台任务执行失败：{e}"))??;
     if rotating_creds {
-        stop_account_sync_parts_locked(&state.sync, &state.bus, &id).await;
+        stop_account_sync_with_detached_adapter(&state.sync, &state.bus, &id, detached).await;
     }
     let acct_tag = format!(
         "{} · {}",

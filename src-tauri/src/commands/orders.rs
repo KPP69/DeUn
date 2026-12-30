@@ -135,9 +135,8 @@ pub fn list_order_records(
     if let Some(ts) = since_ts {
         rows.retain(|o| o.updated_at >= ts);
     }
-    if let Some(max) = limit {
-        rows.truncate(max);
-    }
+    let max = limit.unwrap_or(2_000).min(2_000);
+    rows.truncate(max);
     rows
 }
 
@@ -152,9 +151,8 @@ pub fn list_order_fills(
     if let Some(ts) = since_ts {
         rows.retain(|f| f.timestamp >= ts);
     }
-    if let Some(max) = limit {
-        rows.truncate(max);
-    }
+    let max = limit.unwrap_or(2_000).min(2_000);
+    rows.truncate(max);
     rows
 }
 

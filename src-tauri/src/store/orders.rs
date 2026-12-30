@@ -2458,16 +2458,23 @@ fn sanitize_order_fields(info: &mut OrderInfo) {
     if !info.quantity.is_finite() || info.quantity < 0.0 {
         info.quantity = 0.0;
     }
+    let mut clamped_filled = false;
     if !info.filled_quantity.is_finite() || info.filled_quantity < 0.0 {
         info.filled_quantity = 0.0;
     } else if info.quantity > 0.0 && info.filled_quantity > info.quantity {
         info.filled_quantity = info.quantity;
+        clamped_filled = true;
     }
-    if !info.remaining_quantity.is_finite()
+    let expected_remaining = (info.quantity - info.filled_quantity).max(0.0);
+    if clamped_filled
+        || !info.remaining_quantity.is_finite()
         || info.remaining_quantity < 0.0
-        || info.remaining_quantity > info.quantity
+        || info.remaining_quantity > expected_remaining + 1e-12
+        || (!info.status.is_terminal()
+            && info.quantity > 0.0
+            && (info.remaining_quantity - expected_remaining).abs() > 1e-12)
     {
-        info.remaining_quantity = (info.quantity - info.filled_quantity).max(0.0);
+        info.remaining_quantity = expected_remaining;
     }
     if info.price.is_some_and(|p| !p.is_finite() || p <= 0.0) {
         info.price = None;

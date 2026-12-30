@@ -93,7 +93,9 @@ pub fn to_ticks_decimal(p: Decimal, tick_size: f64) -> Result<i64, String> {
     if t <= Decimal::ZERO {
         return Err("tick 必须大于 0".to_string());
     }
-    let ticks = p / t;
+    let ticks = p
+        .checked_div(t)
+        .ok_or_else(|| format!("tick 数超出范围：{p} / {tick_size}"))?;
     if ticks.fract() != Decimal::ZERO {
         return Err(format!("价格 {p} 不是 tick {tick_size} 的倍数"));
     }
@@ -1641,6 +1643,7 @@ impl ArcusAdapter {
         let info = self
             .orders
             .get(cloid)
+            .or_else(|| self.orders.get_by_account_oid(&self.account_id, cloid))
             .ok_or_else(|| VenueError::rejected(UNKNOWN_OID.to_string()))?;
         if info.order_id.trim().is_empty() {
             return Err(VenueError::rejected("订单号为空，无法查询成交"));

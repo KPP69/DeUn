@@ -103,8 +103,24 @@ fn build_shared_client() -> reqwest::Client {
         .http2_keep_alive_while_idle(true)
         .pool_idle_timeout(std::time::Duration::from_secs(75))
         .user_agent("DeUn/0.1.0");
-    let (b, _) = apply_proxy_policy(b, proxy::resolve_proxy().as_deref());
+    let resolved_proxy = proxy::resolve_proxy();
+    let (b, used_proxy) = apply_proxy_policy(b, resolved_proxy.as_deref());
     b.build().unwrap_or_else(|e| {
+        if used_proxy {
+            tracing::error!(
+                "[http] failed to build proxied shared client: {e}; retrying minimal http1 proxied client (fail-closed, never bypassing proxy)"
+            );
+            let (fallback, _) = apply_proxy_policy(
+                reqwest::Client::builder().http1_only(),
+                resolved_proxy.as_deref(),
+            );
+            return fallback.build().unwrap_or_else(|e2| {
+                tracing::error!(
+                    "[http] minimal proxied client failed (fail-closed): {e2}"
+                );
+                std::process::abort()
+            });
+        }
         tracing::error!(
             "[http] failed to build shared client: {e}; retrying minimal no_proxy client"
         );

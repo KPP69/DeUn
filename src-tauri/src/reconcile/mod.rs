@@ -594,6 +594,26 @@ pub async fn reconcile_order_with_unknown_oid(
     reconcile_order_inner_with_unknown_oid(adapter, orders, sync, bus, info, true, None).await
 }
 
+pub async fn reconcile_order_with_unknown_oid_at(
+    adapter: &dyn ExchangeAdapter,
+    orders: &OrderStore,
+    sync: Option<&SyncManager>,
+    bus: &EventBus,
+    info: &OrderInfo,
+    fill_ts_override: Option<Instant>,
+) -> (OrderInfo, bool) {
+    reconcile_order_inner_with_unknown_oid(
+        adapter,
+        orders,
+        sync,
+        bus,
+        info,
+        true,
+        fill_ts_override,
+    )
+    .await
+}
+
 /// Resolve the key to pass to `adapter.query_fills`: strips synthetic
 /// `{account_id}:oid:{order_id}` placeholders back to the bare exchange
 /// `order_id` so imported/external orders resolve across all venues.
@@ -745,14 +765,7 @@ async fn reconcile_order_single(
                     MAX_VWAP_BACKFILL_ATTEMPTS,
                     MAX_VWAP_BACKFILL_KEYS,
                 ) {
-                    let synthetic_cloid = format!("{}:oid:{}", info.account_id, info.order_id);
-                    let query_key = if !info.order_id.is_empty()
-                        && info.client_order_id == synthetic_cloid
-                    {
-                        info.order_id.as_str()
-                    } else {
-                        info.client_order_id.as_str()
-                    };
+                    let query_key = query_fills_key(info);
                     if let Ok(fills) = adapter.query_fills(&info.account_id, query_key).await {
                         if !fills.is_empty() {
                             orders.record_fills(&info.client_order_id, fills);

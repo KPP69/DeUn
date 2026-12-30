@@ -1825,7 +1825,11 @@ pub async fn close_strategy_positions_with_context(
                 {
                     manual_close_cloids.push(info.client_order_id.clone());
                 }
-                let px = info.average_fill_price.or(info.price).unwrap_or(mark);
+                let px = info
+                    .average_fill_price
+                    .filter(|p| p.is_finite() && *p > 0.0)
+                    .or_else(|| info.price.filter(|p| p.is_finite() && *p > 0.0))
+                    .unwrap_or(mark);
                 *exit_px_slot = px;
                 let qty = if info.filled_quantity > 0.0 { info.filled_quantity } else { net.abs() };
                 succeeded_leg = Some((which, px, qty));

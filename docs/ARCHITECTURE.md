@@ -31,7 +31,7 @@
 | `src-tauri/src/execution/` | 唯一写路径、`PlaceIntent::{ioc, post_only}` 构造器、保证金硬熔断（`validate_pre_trade_margin_cap`）与 `hedge.rs` |
 | `src-tauri/src/strategy/` | `common.rs`（零隔离违反共享内核：`LegLiveSnapshot` / 合约符号解析 / 租约释放）、`runtime/`（`RoundLockOutcome`）、`rescue/`、`spread/` 与 `rotation/`（严格零交叉导入） |
 | `src-tauri/src/commands/` | Tauri IPC 薄封装（42 命令，统一 `camelCase` DTO） |
-| `src-tauri/tests/` | `gates.rs`（静态架构门禁）、`integration.rs`、`formal_invariants.rs`（`INV-1..36` + 6 项红队数学不变量 + Kani 钩子）、`perf_stress.rs` |
+| `src-tauri/tests/` | `gates.rs`（静态架构门禁）、`audit_remediation_regressions.rs`（审计回归测试）、`integration.rs`、`formal_invariants.rs`（`INV-1..36` + 6 项红队数学不变量 + Kani 钩子）、`perf_stress.rs` |
 
 ## 二、核心数据流
 

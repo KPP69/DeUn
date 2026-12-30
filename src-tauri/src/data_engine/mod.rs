@@ -109,6 +109,8 @@ pub struct DataEngine {
     /// persistence never stalls order execution hot paths while preserving FIFO order.
     order_writer: Mutex<std::sync::mpsc::Sender<OrderWriteCmd>>,
     order_writer_pending: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    /// Serializes blocking fallback SQLite writes when the background writer has disconnected.
+    fallback_write_lock: std::sync::Arc<Mutex<()>>,
     pub(crate) account_fees_cache: Mutex<AccountFeesCache>,
     #[cfg(test)]
     writer_started: std::sync::Arc<(Mutex<usize>, std::sync::Condvar)>,
@@ -817,6 +819,7 @@ impl DataEngine {
             paths,
             order_writer,
             order_writer_pending,
+            fallback_write_lock: std::sync::Arc::new(Mutex::new(())),
             account_fees_cache: Mutex::new((0, None)),
             #[cfg(test)]
             writer_started,
@@ -958,10 +961,14 @@ impl DataEngine {
             let label_owned = label.to_string();
             if let Ok(handle) = tokio::runtime::Handle::try_current() {
                 let db_path = self.paths.db_path.clone();
+                let fallback_lock = std::sync::Arc::clone(&self.fallback_write_lock);
                 handle.spawn_blocking(move || {
+                    let _guard = fallback_lock.lock().unwrap_or_else(|e| e.into_inner());
                     match Connection::open(&db_path) {
                         Ok(mut conn) => {
-                            let _ = conn.busy_timeout(std::time::Duration::from_secs(5));
+                            let _ = conn.execute_batch(
+                                "PRAGMA busy_timeout=5000;                                 PRAGMA journal_mode=WAL;                                 PRAGMA synchronous=NORMAL;                                 PRAGMA foreign_keys=ON;",
+                            );
                             if let Err(e) = execute_order_write_batch(&mut conn, &[failed_cmd]) {
                                 tracing::error!(
                                     "[order_history] blocking fallback failed for {label_owned}: {e}"
@@ -986,16 +993,18 @@ impl DataEngine {
 
     /// Persist (upsert) one order record into `order_history` via the
     /// non-blocking unbounded background writer thread (never stalls Tokio
-    /// workers while preserving strict FIFO ordering). Only falls back to
-    /// `self.conn` if the writer thread has disconnected.
+    /// workers while preserving strict FIFO ordering). If the writer thread
+    /// has disconnected, falls back to a serialized blocking DB connection
+    /// (inside Tokio) or `self.conn` (outside Tokio).
     pub fn save_order_history(&self, o: &crate::core::types::OrderInfo) {
         let label = format!("order {}", o.client_order_id);
         self.enqueue_order_cmd(OrderWriteCmd::Save(Box::new(o.clone())), &label);
     }
 
     /// Persist trade fills asynchronously via the shared unbounded background
-    /// writer (never blocks Tokio workers, strict FIFO order). Falls back to
-    /// a synchronous write via `self.conn` only if the writer disconnected.
+    /// writer (never blocks Tokio workers, strict FIFO order). If the writer
+    /// disconnected, falls back to a serialized blocking DB connection (inside
+    /// Tokio) or `self.conn` (outside Tokio).
     pub fn save_trade_fills(
         &self,
         cloid: &str,

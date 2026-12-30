@@ -141,7 +141,10 @@ fn create_tmp_file(tmp: &std::path::Path) -> std::io::Result<std::fs::File> {
 
 #[cfg(not(unix))]
 fn create_tmp_file(tmp: &std::path::Path) -> std::io::Result<std::fs::File> {
-    std::fs::File::create(tmp)
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(tmp)
 }
 
 /// Persist (or clear with `None`) the user-configured proxy atomically
@@ -165,7 +168,12 @@ pub fn write_proxy_file(url: Option<&str>) -> Result<(), String> {
             let payload = serde_json::to_string_pretty(&body)
                 .map_err(|e| format!("序列化 proxy.json 失败：{e}"))?;
             let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-            let tmp_path = parent.join(format!("proxy.json.tmp.{}.{seq}", std::process::id()));
+            let ns = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let tmp_path =
+                parent.join(format!("proxy.json.tmp.{}.{seq}.{ns}", std::process::id()));
             let mut file = create_tmp_file(&tmp_path)
                 .map_err(|e| format!("创建 proxy.json 临时文件失败：{e}"))?;
             if let Err(e) = file
@@ -180,6 +188,10 @@ pub fn write_proxy_file(url: Option<&str>) -> Result<(), String> {
             if let Err(e) = std::fs::rename(&tmp_path, &path) {
                 let _ = std::fs::remove_file(&tmp_path);
                 return Err(format!("替换 proxy.json 失败：{e}"));
+            }
+            #[cfg(unix)]
+            if let Ok(dir) = std::fs::File::open(parent) {
+                let _ = dir.sync_all();
             }
         }
         None => {

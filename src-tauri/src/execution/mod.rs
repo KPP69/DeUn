@@ -1278,8 +1278,10 @@ struct SyncFillInput<'a> {
 
 fn record_sync_fill(deps: &ExecDeps, adapter: &dyn ExchangeAdapter, input: SyncFillInput<'_>) {
     let order_key = order_key_for(&input.info.order_id, &input.info.client_order_id);
-    apply_cum_fill_deduped(
-        deps,
+    crate::reconcile::apply_cum_fill_deduped_with_alias(
+        &deps.orders,
+        Some(deps.sync.as_ref()),
+        &deps.bus,
         &crate::reconcile::CumFillApply {
             account_id: &input.info.account_id,
             order_key,
@@ -1289,6 +1291,7 @@ fn record_sync_fill(deps: &ExecDeps, adapter: &dyn ExchangeAdapter, input: SyncF
             fill_price: input.resolved_avg.or(input.fallback_px).unwrap_or(0.0),
             fill_ts: input.sent_at,
         },
+        Some(&input.info.client_order_id),
     );
     adapter.wake_sync();
     maybe_record_synthetic_fill(
@@ -1365,16 +1368,6 @@ async fn rollback_incomplete_tpsl_pair(
             }
         }
     }
-}
-
-/// Single deduped fill-accounting entry point (delegated to `crate::reconcile`).
-fn apply_cum_fill_deduped(deps: &ExecDeps, fill: &crate::reconcile::CumFillApply<'_>) {
-    crate::reconcile::apply_cum_fill_deduped(
-        &deps.orders,
-        Some(deps.sync.as_ref()),
-        &deps.bus,
-        fill,
-    );
 }
 
 /// Pure settlement predicate for post-submit confirmation (delegated to `crate::reconcile`).
@@ -2531,12 +2524,13 @@ pub async fn cancel_order(
             // C7: query REST to resolve cancel-vs-fill races before surfacing an error.
             if found_in_store {
                 let (mut updated, is_unknown_oid) =
-                    crate::reconcile::reconcile_order_with_unknown_oid(
+                    crate::reconcile::reconcile_order_with_unknown_oid_at(
                         adapter.as_ref(),
                         &deps.orders,
                         Some(deps.sync.as_ref()),
                         &deps.bus,
                         &info,
+                        Some(cancel_started_at),
                     )
                     .await;
                 if updated.status.is_terminal() {

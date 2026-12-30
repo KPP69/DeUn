@@ -2765,10 +2765,19 @@ fn gate_29_popdex_post_broadcast_receipt_no_read_cooldown() {
         prod.contains("kind == RpcCallKind::Read") || prod.contains("matches!(kind, RpcCallKind::Read)"),
         "PopDEX send_rpc_single must only run check_cool() for RpcCallKind::Read"
     );
-    let rate_limit_idx = prod
+    let send_fn_start = prod
+        .find("async fn send_rpc_single(")
+        .expect("PopDEX order.rs must define send_rpc_single");
+    let send_fn_rest = &prod[send_fn_start..];
+    let send_fn_end = send_fn_rest[1..]
+        .find("\n    async fn ")
+        .map(|i| i + 1)
+        .unwrap_or(send_fn_rest.len());
+    let send_fn_body = &send_fn_rest[..send_fn_end];
+    let rate_limit_idx = send_fn_body
         .find("matches!(status.as_u16(), 418 | 429)")
         .expect("PopDEX send_rpc_single must handle HTTP 418/429");
-    let rate_limit_block = &prod[rate_limit_idx..(rate_limit_idx + 450).min(prod.len())];
+    let rate_limit_block = &send_fn_body[rate_limit_idx..];
     assert!(
         rate_limit_block.contains("if is_post_send")
             && rate_limit_block.contains("VenueError::UnknownOutcome"),

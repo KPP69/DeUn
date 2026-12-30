@@ -1125,10 +1125,17 @@ async fn execute_maker_then_taker(
             let latest = best_effort_cancel_non_terminal(exec, taker_leg, hedge_order)
                 .await
                 .unwrap_or_else(|| hedge_order.clone());
-            let (fa, aa, fb, ab) = if maker_is_a {
-                (filled_maker, maker_order.average_fill_price.or(maker_order.price), latest.filled_quantity.max(0.0), latest.average_fill_price.or(latest.price))
+            let latest_filled = if latest.filled_quantity.is_finite() {
+                latest.filled_quantity.max(0.0)
             } else {
-                (latest.filled_quantity.max(0.0), latest.average_fill_price.or(latest.price), filled_maker, maker_order.average_fill_price.or(maker_order.price))
+                0.0
+            };
+            let maker_px = positive_avg_px(&maker_order);
+            let latest_px = positive_avg_px(&latest);
+            let (fa, aa, fb, ab) = if maker_is_a {
+                (filled_maker, maker_px, latest_filled, latest_px)
+            } else {
+                (latest_filled, latest_px, filled_maker, maker_px)
             };
             return TwoLegOutcome::Imbalanced {
                 reason: format!(
@@ -1180,14 +1187,10 @@ async fn execute_maker_then_taker(
 
     // 5. On CLOSE paths (`reduce_only`), never roll back; on OPEN paths, roll back excess.
     let excess = (filled_maker - filled_taker).max(0.0);
-    let avg_m_partial = maker_order.average_fill_price.unwrap_or(maker_leg.mark_px);
-    let avg_t_partial = hedge_res
-        .as_ref()
-        .ok()
-        .and_then(|o| o.average_fill_price)
-        .unwrap_or(taker_leg.mark_px);
     let avg_m_opt = positive_avg_px(&maker_order);
     let avg_t_opt = hedge_res.as_ref().ok().and_then(positive_avg_px);
+    let avg_m_partial = avg_m_opt.unwrap_or(maker_leg.mark_px);
+    let avg_t_partial = avg_t_opt.unwrap_or(taker_leg.mark_px);
     let (avg_px_a, avg_px_b) = if maker_is_a {
         (avg_m_opt, avg_t_opt)
     } else {
@@ -1234,9 +1237,8 @@ fn validate_dual_ioc_fills(filled_a: f64, filled_b: f64) -> Option<TwoLegOutcome
     None
 }
 
-/// Quantity-weighted average fill price combining two partial fill legs
-/// (e.g. a lagging Maker partial fill plus the Taker IOC hedge fill).
-pub async fn execute_dual_ioc(
+/// Execute both legs concurrently via aggressive IOC orders and reconcile any fill asymmetry.
+async fn execute_dual_ioc(
     exec: &ExecDeps,
     leg_a: &LegExecSpec,
     leg_b: &LegExecSpec,

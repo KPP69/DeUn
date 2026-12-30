@@ -835,7 +835,7 @@ pub(crate) async fn settle_terminal_imbalance(
         out.triggered = true;
         match rescue_orphan_with_base(&deps.exec, leg, orig_side, excess, fallback_px, &origin, policy.base_slippage_bps).await {
             Ok(info) => {
-                let r_px = info.average_fill_price.or(info.price).unwrap_or(0.0);
+                let r_px = positive_fill_px(&info).unwrap_or(0.0);
                 if is_closing && info.filled_quantity > 0.0 {
                     out.matched_delta += info.filled_quantity;
                     if is_leg_a {
@@ -1049,7 +1049,7 @@ async fn execute_anomaly_rescue(
             let orig_side = side_for_qty(naked_qty);
             let finish_naked = |info: &crate::core::types::OrderInfo, msg: String, was_bumped: bool| {
                 clear_dust_state(deps, &inst.id);
-                let px = info.average_fill_price.or(info.price).unwrap_or(fallback_px);
+                let px = positive_fill_px(info).unwrap_or(fallback_px);
                 if let Some(ts) = record_close_now {
                     let (ea, eb, closed_leg) = if b_open {
                         (0.0, px, crate::strategy::round_tracker::ClosedLeg::LegB)
@@ -1425,8 +1425,8 @@ async fn execute_anomaly_rescue(
                     let fully_flat = rem_a == 0.0 && rem_b == 0.0;
                     if fully_flat {
                         if let Some(ts) = record_close_now {
-                            let ea = ia.average_fill_price.or(ia.price).unwrap_or(mark_a);
-                            let eb = ib.average_fill_price.or(ib.price).unwrap_or(mark_b);
+                            let ea = positive_fill_px(ia).unwrap_or(mark_a);
+                            let eb = positive_fill_px(ib).unwrap_or(mark_b);
                             crate::strategy::round_tracker::record_round_close_same_direction(
                                 deps, inst, &round_close_input(ea, eb, ts),
                             );

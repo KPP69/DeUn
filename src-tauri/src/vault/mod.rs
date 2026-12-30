@@ -231,8 +231,8 @@ impl VaultStore {
     /// - enc, no key     -> hard error, nothing is created or overwritten
     pub fn open(paths: &PortablePaths) -> VaultResult<Self> {
         paths.ensure_dirs()?;
-        let key_exists = paths.vault_key_path.exists();
-        let enc_exists = paths.vault_enc_path.exists();
+        let key_exists = paths.vault_key_path.try_exists()?;
+        let enc_exists = paths.vault_enc_path.try_exists()?;
         match (key_exists, enc_exists) {
             (false, true) => Err(VaultError::MissingKeyWithData),
             (false, false) => {

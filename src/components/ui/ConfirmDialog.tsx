@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from "react";
 import Button from "./Button";
 import Modal from "./Modal";
+import { toast } from "../../store/useToastStore";
 
 /** Unified second-confirmation dialog (never window.confirm). While
  * the confirm handler runs, both buttons are disabled (the confirm
@@ -42,6 +43,7 @@ export default function ConfirmDialog({
       await onConfirm();
     } catch (err) {
       console.error(err);
+      toast.error(err instanceof Error ? err.message : String(err));
     } finally {
       busyRef.current = false;
       setBusy(false);

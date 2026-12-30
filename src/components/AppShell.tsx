@@ -11,7 +11,7 @@ import { useShellActions } from "../store/useShellActions";
  * Compact institutional desktop shell shared by all 5 pages:
  * - Single-row 52px top bar: [Title] | [page.left] ... [page.right] | [Console]
  * - Collapsible left Sidebar (160px / 56px)
- * - Independently scrolling main area + right-column docked resizable ConsoleDrawer
+ * - Independently scrolling main area + bottom-docked resizable ConsoleDrawer
  */
 export default function AppShell({
   title,

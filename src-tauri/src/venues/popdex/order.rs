@@ -368,41 +368,29 @@ impl PopdexAdapter {
     /// Wait briefly for on-chain receipt (`status == "0x1"`), waking early when
     /// private WS pushes an authoritative order status for `cloid`.
     async fn wait_receipt_or_ws(&self, tx_hash: &str, cloid: &str) -> VenueResult<bool> {
-        let ws_notify = self.ws_healthy().then(|| self.orders.notifier_for(cloid));
-        let deadline = Instant::now() + RECEIPT_POLL_TIMEOUT;
-        let mut consecutive_rate_limits: u32 = 0;
-        while Instant::now() < deadline {
-            if let Some(o) = self.orders.get(cloid) {
-                if o.status.is_terminal() || (!o.order_id.is_empty() && o.status == OrderStatus::Open) {
-                    return Ok(true);
-                }
-            }
-            let wait_dur = match self.poll_receipt_once(tx_hash).await? {
-                ReceiptPollStep::Confirmed => return Ok(true),
-                ReceiptPollStep::Pending => {
-                    consecutive_rate_limits = 0;
-                    RECEIPT_POLL_INTERVAL
-                }
-                ReceiptPollStep::RateLimited => {
-                    consecutive_rate_limits = consecutive_rate_limits.saturating_add(1);
-                    if consecutive_rate_limits >= RECEIPT_RATE_LIMIT_MAX_ATTEMPTS {
-                        return Ok(false);
-                    }
-                    receipt_rate_limit_backoff(consecutive_rate_limits)
-                }
-            };
-            let rem = deadline.saturating_duration_since(Instant::now());
-            if rem.is_zero() {
-                break;
-            }
-            let sleep_for = wait_dur.min(rem);
-            if let Some(ref notify) = ws_notify {
-                let _ = tokio::time::timeout(sleep_for, notify.notified()).await;
-            } else {
-                tokio::time::sleep(sleep_for).await;
-            }
+        if !self.ws_healthy() {
+            return self.wait_receipt(tx_hash).await;
         }
-        Ok(false)
+        let notifier = self.orders.notifier_for(cloid);
+        let ws_fut = async {
+            loop {
+                let notified = notifier.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if let Some(o) = self.orders.get(cloid) {
+                    if o.status.is_terminal()
+                        || (!o.order_id.is_empty() && o.status == OrderStatus::Open)
+                    {
+                        return;
+                    }
+                }
+                notified.await;
+            }
+        };
+        tokio::select! {
+            _ = ws_fut => Ok(true),
+            res = self.wait_receipt(tx_hash) => res,
+        }
     }
 
     /// Wait briefly for on-chain receipt (`status == "0x1"`).

@@ -650,3 +650,35 @@ fn post_audit2_p2_b4_arcus_to_quantums_checked_div_no_panic() {
     let res = deun_lib::venues::arcus::order::to_quantums(1e20, 1e-12);
     assert!(res.is_err(), "extreme ratio must return Err instead of panicking");
 }
+
+/// Audit3 A1-2: OrderStore recomputes `remaining_quantity` when inconsistent or after clamping `filled_quantity`.
+#[test]
+fn audit3_a1_2_order_store_recomputes_inconsistent_remaining_quantity() {
+    let store = OrderStore::new();
+    let mut info = mk_order(
+        "cl-a1-2",
+        "oid-a1-2",
+        "acc1",
+        "hyperliquid",
+        OrderStatus::PartiallyFilled,
+        2.0,
+        0.75,
+        Some(100.0),
+    );
+    // Simulate a stale/inconsistent remaining_quantity from an upstream payload.
+    info.remaining_quantity = 2.0;
+    store.insert(info);
+    let stored = store.get("cl-a1-2").expect("stored order");
+    assert!(
+        (stored.remaining_quantity - 1.25).abs() < 1e-12,
+        "remaining_quantity must be recomputed to quantity - filled_quantity (1.25), got {}",
+        stored.remaining_quantity
+    );
+}
+
+/// Audit3 B1-1: Arcus `to_ticks_decimal` returns clean Err instead of panicking on Decimal overflow.
+#[test]
+fn audit3_b1_1_arcus_to_ticks_decimal_checked_div_no_panic() {
+    let res = deun_lib::venues::arcus::order::to_ticks_decimal(rust_decimal::Decimal::MAX, 1e-12);
+    assert!(res.is_err(), "extreme price/tick ratio must return Err instead of panicking");
+}
