@@ -560,12 +560,12 @@ impl LighterAdapter {
     /// before the error is returned.
     async fn json_body(&self, resp: reqwest::Response) -> VenueResult<Value> {
         let status = resp.status();
+        self.cool_down.note_read_http_status(status);
         let text = resp
             .text()
             .await
             .map_err(|e| crate::net::http_error(&e))
             .map_err(VenueError::transport)?;
-        self.cool_down.note_read_http_status(status);
         if !status.is_success() {
             return Err(match super::order::map_order_error(status, &text) {
                 VenueError::UnknownOutcome(msg) => VenueError::transport(msg),
@@ -727,6 +727,11 @@ impl LighterAdapter {
             ))
         })?;
         let status = resp.status();
+        if matches!(status.as_u16(), 418 | 429) {
+            self.cool_down.note_http_status(status, false);
+        } else if status.is_server_error() {
+            self.cool_down.note_http_status(status, true);
+        }
         let text = resp.text().await.map_err(|e| {
             VenueError::UnknownOutcome(format!(
                 "Lighter sendTx 响应读取失败，订单状态未知：{}",
@@ -734,11 +739,9 @@ impl LighterAdapter {
             ))
         })?;
         if matches!(status.as_u16(), 418 | 429) {
-            self.cool_down.note_http_status(status, false);
             return Err(super::order::map_order_error(status, &text));
         }
         if status.is_server_error() {
-            self.cool_down.note_http_status(status, true);
             return Err(VenueError::UnknownOutcome(format!(
                 "Lighter sendTx 返回 HTTP {status}，订单状态未知"
             )));

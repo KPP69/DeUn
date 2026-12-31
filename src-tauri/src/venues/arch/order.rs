@@ -483,12 +483,14 @@ impl ArchAdapter {
             .await
             .map_err(|e| VenueError::UnknownOutcome(format!("Arch {path} 发送失败：{e}")))?;
         let status = resp.status();
+        if !status.is_success() {
+            self.cool_down.note_http_status(status, true);
+        }
         let text = resp
             .text()
             .await
             .map_err(|e| VenueError::UnknownOutcome(format!("Arch {path} 读取响应失败：{e}")))?;
         if !status.is_success() {
-            self.cool_down.note_http_status(status, true);
             return Err(map_arch_http_error(status, &text));
         }
         let v: Value = serde_json::from_str(&text)

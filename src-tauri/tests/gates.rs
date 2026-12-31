@@ -2874,13 +2874,10 @@ fn gate_32_run_event_exit_signals_all_strategies_cancel() {
         .split("if let tauri::RunEvent::Exit = event")
         .nth(1)
         .expect("RunEvent::Exit branch in src/lib.rs");
-    let before_stop = exit_branch
-        .split("state.runner_shutdown.request_stop()")
-        .next()
-        .expect("request_stop() inside RunEvent::Exit");
-    // Strip // line comments, nested /* ... */ block comments, raw strings, char literals, and "..." strings.
-    let chars: Vec<char> = before_stop.chars().collect();
-    let mut code_only = String::with_capacity(before_stop.len());
+    // Strip // line comments, nested /* ... */ block comments, raw strings, char literals, and "..." strings
+    // BEFORE splitting on `request_stop()` so comments mentioning `request_stop()` cannot cut the scan early.
+    let chars: Vec<char> = exit_branch.chars().collect();
+    let mut code_only = String::with_capacity(exit_branch.len());
     let mut i = 0usize;
     let mut block_depth = 0usize;
     while i < chars.len() {
@@ -2941,7 +2938,7 @@ fn gate_32_run_event_exit_signals_all_strategies_cancel() {
             i = j;
             continue;
         }
-        // Char literal (e.g. '"', '\'', '\x22')
+        // Char literal (e.g. '"', '\'')
         if chars[i] == '\'' && i + 2 < chars.len() {
             if chars[i + 1] == '\\' && i + 3 < chars.len() && chars[i + 3] == '\'' {
                 i += 4;
@@ -2968,7 +2965,10 @@ fn gate_32_run_event_exit_signals_all_strategies_cancel() {
         code_only.push(chars[i]);
         i += 1;
     }
-    let has_active_cancel_call = code_only.contains("signal_all_strategies_cancel()");
+    let (before_stop, _) = code_only
+        .split_once("state.runner_shutdown.request_stop()")
+        .expect("active request_stop() inside RunEvent::Exit");
+    let has_active_cancel_call = before_stop.contains("signal_all_strategies_cancel()");
     assert!(
         has_active_cancel_call,
         "src/lib.rs RunEvent::Exit must invoke signal_all_strategies_cancel() before request_stop()"

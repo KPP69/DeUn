@@ -61,6 +61,12 @@ pub(crate) fn open_append_private(path: &std::path::Path) -> std::io::Result<std
                 "refusing to open symlink log file",
             ));
         }
+        if !meta.file_type().is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "refusing to open non-regular log file",
+            ));
+        }
     }
     let mut opts = std::fs::OpenOptions::new();
     opts.create(true).append(true);

@@ -191,6 +191,7 @@ impl HyperliquidAdapter {
         })?;
         if !resp.status().is_success() {
             let status = resp.status();
+            self.cool_down.note_http_status(status, true);
             let text = resp.text().await.map_err(|e| {
                 VenueError::UnknownOutcome(format!(
                     "读取交易所错误响应失败：{}",
@@ -198,7 +199,6 @@ impl HyperliquidAdapter {
                 ))
             })?;
             let snippet = crate::venues::common::sanitize_http_error_body(&text, 200);
-            self.cool_down.note_http_status(status, true);
             return Err(match status.as_u16() {
                 code @ (418 | 429) => VenueError::RateLimited {
                     code: Some(code as i64),

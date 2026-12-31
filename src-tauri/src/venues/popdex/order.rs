@@ -283,6 +283,7 @@ impl PopdexAdapter {
                 .await
                 .map_err(|e| VenueError::UnknownOutcome(format!("PopDEX RPC 网络异常：{e}")))?;
             let status = resp.status();
+            self.cool_down.note_http_status(status, true);
             let text = resp
                 .text()
                 .await
@@ -300,9 +301,7 @@ impl PopdexAdapter {
                     }
                 })?
         };
-        if is_write {
-            self.cool_down.note_http_status(status, true);
-        } else {
+        if !is_write {
             self.cool_down.note_read_http_status(status);
         }
         if matches!(status.as_u16(), 418 | 429) {

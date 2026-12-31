@@ -557,8 +557,8 @@ pub(crate) fn try_acquire_auto_lease(
     inst: &StrategyInstance,
 ) -> Option<AutoLeaseGuard> {
     let pair = [
-        (inst.leg_a.account_id.clone(), inst.leg_a.symbol.clone()),
-        (inst.leg_b.account_id.clone(), inst.leg_b.symbol.clone()),
+        (inst.leg_a.account_id.clone(), inst.leg_a.symbol.to_uppercase()),
+        (inst.leg_b.account_id.clone(), inst.leg_b.symbol.to_uppercase()),
     ];
     let mut map = deps.auto_leases.lock().unwrap_or_else(|e| e.into_inner());
     let conflict = map.iter().any(|(other_id, other_pair)| {

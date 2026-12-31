@@ -10,6 +10,7 @@ import { toast } from "../store/useToastStore";
 import { useVenueStore } from "../store/useVenueStore";
 
 import type { ReactNode } from "react";
+import type { ProxyState } from "../lib/types";
 
 const CARD = "bg-ds-panel border border-ds-line rounded-ds-md shadow-ds-card p-4";
 
@@ -58,7 +59,7 @@ function DirActionFooter({
 }
 
 export default function SystemPage() {
-  const [proxyData, setProxyData] = useState<{ effective: string | null } | null>(null);
+  const [proxyData, setProxyData] = useState<ProxyState | null>(null);
   const [proxyLoading, setProxyLoading] = useState(true);
   const [proxyError, setProxyError] = useState<string | null>(null);
   const proxyInFlightRef = useRef(false);

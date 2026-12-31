@@ -142,7 +142,10 @@ impl ArcusAdapter {
         if !resp.status().is_success() {
             let status = resp.status();
             self.cool_down.note_read_http_status(status);
-            let body = resp.text().await.unwrap_or_default();
+            let body = resp
+                .text()
+                .await
+                .unwrap_or_else(|e| format!("读取响应体失败：{}", crate::net::http_error(&e)));
             let snippet = crate::venues::common::sanitize_http_error_body(&body, 200);
             return Err(format!("Arcus 账户接口返回 HTTP {status}：{snippet}"));
         }
@@ -258,9 +261,6 @@ impl ArcusAdapter {
             super::sign::sync_clock_from_http_date(d);
         }
         let status = resp.status();
-        let text = resp.text().await.map_err(|e| {
-            format!("Arcus {path} 读取响应体失败：{}", crate::net::http_error(&e))
-        })?;
         if self.cool_down.note_http_status(status, true) {
             let msg = if status.as_u16() == 429 {
                 "Arcus 触发限流（429），已进入自动退避冷却".to_string()
@@ -271,6 +271,9 @@ impl ArcusAdapter {
             };
             self.log("error", msg);
         }
+        let text = resp.text().await.map_err(|e| {
+            format!("Arcus {path} 读取响应体失败：{}", crate::net::http_error(&e))
+        })?;
         Ok((status, text))
     }
 
@@ -567,13 +570,13 @@ impl ArcusAdapter {
             .await
             .map_err(|e| VenueError::transport(format!("Arcus {path} 请求失败：{e}")))?;
         let status = resp.status();
+        self.cool_down.note_read_http_status(status);
         let body = resp.text().await.map_err(|e| {
             VenueError::transport(format!(
                 "Arcus {path} 读取响应失败：{}",
                 crate::net::http_error(&e)
             ))
         })?;
-        self.cool_down.note_read_http_status(status);
         if !status.is_success() {
             return Err(match map_order_error(status, &body) {
                 VenueError::UnknownOutcome(msg) => VenueError::transport(msg),

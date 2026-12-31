@@ -1351,19 +1351,37 @@ fn audit14_proxy_override_debounce_and_bracketed_ipv6_cidr() {
         .expect("initial override change should commit");
     assert!(!c1.proxy_changed && c1.override_changed);
 
-    // Rapid toggle back within 10s flap window must be debounced on 1st sample.
+    // Rapid override-only change within 10s flap window must be debounced on 1st sample
+    // while keeping the active proxy unchanged, then commit on the 2nd identical sample.
     assert!(w
-        .observe_with_override(None, None, 4_000)
+        .observe_with_override(
+            Some("http://127.0.0.1:7890".to_string()),
+            Some("localhost,192.168.0.0/16".to_string()),
+            3_000,
+        )
+        .is_none());
+    let c_ovr = w
+        .observe_with_override(
+            Some("http://127.0.0.1:7890".to_string()),
+            Some("localhost,192.168.0.0/16".to_string()),
+            6_000,
+        )
+        .expect("second identical override-only sample should commit");
+    assert!(!c_ovr.proxy_changed && c_ovr.override_changed);
+
+    // Rapid toggle to direct mode within 10s flap window must be debounced on 1st sample.
+    assert!(w
+        .observe_with_override(None, None, 9_000)
         .is_none());
     // 2nd consecutive identical sample commits the switch.
     let c2 = w
-        .observe_with_override(None, None, 7_000)
+        .observe_with_override(None, None, 12_000)
         .expect("second identical sample should commit");
     assert!(c2.proxy_changed && c2.proxy.is_none());
 
     // Direct mode: override-only changes must never trigger a reconnect.
     assert!(w
-        .observe_with_override(None, Some("127.0.0.0/8".to_string()), 25_000)
+        .observe_with_override(None, Some("127.0.0.0/8".to_string()), 30_000)
         .is_none());
 
     // Bracketed IPv6 CIDR matches IPv6 host.

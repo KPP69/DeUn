@@ -782,19 +782,25 @@ impl ArchAdapter {
             .await
             .map_err(|e| VenueError::transport(format!("Arch by-nonce 请求失败：{e}")))?;
         let status = resp.status();
+        self.cool_down.note_read_http_status(status);
         let text = resp
             .text()
             .await
             .map_err(|e| VenueError::transport(format!("Arch by-nonce 响应体读取失败：{e}")))?;
-        if status.as_u16() == 404 || text.contains("not_found") {
+        if status.as_u16() == 404 {
             return Err(VenueError::rejected(UNKNOWN_OID));
         }
         if !status.is_success() {
-            self.cool_down.note_read_http_status(status);
+            if status.as_u16() == 400 && text.contains("not_found") {
+                return Err(VenueError::rejected(UNKNOWN_OID));
+            }
             return Err(VenueError::transport(format!(
                 "Arch by-nonce 返回 HTTP {status}：{}",
                 crate::venues::common::sanitize_http_error_body(&text, 200)
             )));
+        }
+        if text.contains("not_found") {
+            return Err(VenueError::rejected(UNKNOWN_OID));
         }
         let v: Value = serde_json::from_str(&text)
             .map_err(|e| VenueError::transport(format!("Arch by-nonce JSON 解析失败：{e}")))?;
