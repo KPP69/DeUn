@@ -862,7 +862,7 @@ pub async fn place_order(deps: &ExecDeps, mut intent: PlaceIntent) -> Result<Ord
         aligned_trigger_px.is_some() && intent.origin.starts_with("protect:"),
         now,
     );
-    {
+    let inserted_pending = {
         let _cfg_guard = crate::strategy::strategy_cfg_lock();
         let still_same_adapter = deps
             .sync
@@ -872,15 +872,21 @@ pub async fn place_order(deps: &ExecDeps, mut intent: PlaceIntent) -> Result<Ord
         if !still_same_adapter {
             return Err("账户连接已变更或已断开，请重试下单".to_string());
         }
-        if let Err(dup) = deps
+        match deps
             .orders
-            .try_insert_if_no_unresolved_duplicate(info.clone(), aligned_price_f64)
+            .try_insert_if_no_unresolved_duplicate_deferred(info.clone(), aligned_price_f64)
         {
-            return Err(format!(
-                "存在未确认订单 {}（相同账户/标的/方向/数量/价格），请先查询或对账，禁止重复提交",
-                crate::core::util::short_id(&dup)
-            ));
+            Ok(opt) => opt,
+            Err(dup) => {
+                return Err(format!(
+                    "存在未确认订单 {}（相同账户/标的/方向/数量/价格），请先查询或对账，禁止重复提交",
+                    crate::core::util::short_id(&dup)
+                ));
+            }
         }
+    };
+    if let Some(ref inserted) = inserted_pending {
+        deps.orders.notify_order_change(inserted);
     }
 
     // Only pin the stream temporarily when it is currently stale/cold;
@@ -2137,17 +2143,37 @@ pub async fn place_position_tpsl_pair(
         new_order_skeleton(&sl_intent, &exchange_id, &sl_cloid, OrderStatus::Submitted, true, submit_ts);
     let mut tp_submitted =
         new_order_skeleton(&tp_intent, &exchange_id, &tp_cloid, OrderStatus::Submitted, true, submit_ts);
-    if let Err((leg, dup)) = deps.orders.try_insert_pair_if_no_unresolved_duplicate(
-        sl_submitted.clone(),
-        sl_intent.price,
-        tp_submitted.clone(),
-        tp_intent.price,
-    ) {
-        let label = if leg == "sl" { "止损" } else { "止盈" };
-        return Err(format!(
-            "存在未确认{label}订单 {}（相同账户/标的/方向/数量/价格），请先查询或对账，禁止重复提交",
-            crate::core::util::short_id(&dup)
-        ));
+    let [sl_inserted, tp_inserted] = {
+        let _cfg_guard = crate::strategy::strategy_cfg_lock();
+        let still_same_adapter = deps
+            .sync
+            .adapter(&sl_intent.account_id)
+            .as_ref()
+            .is_some_and(|cur| Arc::ptr_eq(cur, &adapter));
+        if !still_same_adapter {
+            return Err("账户连接已变更或已断开，请重试下单".to_string());
+        }
+        match deps.orders.try_insert_pair_if_no_unresolved_duplicate_deferred(
+            sl_submitted.clone(),
+            sl_intent.price,
+            tp_submitted.clone(),
+            tp_intent.price,
+        ) {
+            Ok(pair) => pair,
+            Err((leg, dup)) => {
+                let label = if leg == "sl" { "止损" } else { "止盈" };
+                return Err(format!(
+                    "存在未确认{label}订单 {}（相同账户/标的/方向/数量/价格），请先查询或对账，禁止重复提交",
+                    crate::core::util::short_id(&dup)
+                ));
+            }
+        }
+    };
+    if let Some(ref s) = sl_inserted {
+        deps.orders.notify_order_change(s);
+    }
+    if let Some(ref t) = tp_inserted {
+        deps.orders.notify_order_change(t);
     }
     let transport = write_transport_tag(&adapter);
     let acct_tag = deps.bus.account_tag_with_exchange(&sl_intent.account_id, &exchange_id);

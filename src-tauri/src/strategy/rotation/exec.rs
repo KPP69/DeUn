@@ -148,6 +148,7 @@ fn maybe_record_orphan_rollback(
             exchange_a: &inst.leg_a.exchange_id,
             exchange_b: &inst.leg_b.exchange_id,
             leg_exchange: &rb.leg_exchange,
+            leg_account_id: None,
             opened_long: rb.opened_long,
             qty: rb.qty,
             entry_px: rb.entry_px,
@@ -3710,8 +3711,8 @@ fn compute_executable_close_pnl_breakdown(
         if bbo_only {
             levels
                 .first()
+                .filter(|&&(px, sz)| px.is_finite() && px > 0.0 && sz.is_finite() && sz > 0.0)
                 .map(|&(px, _)| px)
-                .filter(|px| px.is_finite() && *px > 0.0)
         } else {
             crate::core::book::strict_vwap_for_qty(levels, qty)
         }
@@ -4541,14 +4542,35 @@ async fn run_close(
             }
             let partial_notional = 0.5 * (notional_a + notional_b);
             let caps = venue_post_only_caps(&inst.leg_a.exchange_id, &inst.leg_b.exchange_id);
-            let fallback_fee_bps = fallback_round_trip_fee_bps_with_caps(fees_a, fees_b, caps);
-            let partial_fee = if partial_notional.is_finite() && partial_notional > 0.0 && fallback_fee_bps.is_finite() && fallback_fee_bps > 0.0 {
-                partial_notional * (fallback_fee_bps / 10_000.0)
+            let (entry_fee_a, entry_fee_b) = entry_leg_fee_rates_with_caps(fees_a, fees_b, caps);
+            let fin_pos = |v: f64| if v.is_finite() && v > 0.0 { v } else { 0.0 };
+            let raw_partial_fee = notional_a * (fin_pos(entry_fee_a) + fin_pos(fees_a.0))
+                + notional_b * (fin_pos(entry_fee_b) + fin_pos(fees_b.0));
+            let partial_fee = if raw_partial_fee.is_finite() && raw_partial_fee > 0.0 {
+                raw_partial_fee
             } else {
                 0.0
             };
+            let pre_close_notional = position_notional_usd(legs.qty_a, legs.qty_b, legs.mark_px);
+            let now = now_ms();
             if partial_notional > 0.0 || partial_pnl != 0.0 {
-                accumulate_closed_tranche(state, partial_notional, partial_fee, partial_pnl);
+                record_closed_tranche_with_funding(
+                    deps,
+                    inst,
+                    state,
+                    &ClosedTrancheFundingCtx {
+                        params,
+                        fees_a,
+                        fees_b,
+                        base_sym,
+                        pre_close_notional_usd: pre_close_notional,
+                        tranche_notional_usd: partial_notional,
+                        tranche_fee_usd: partial_fee,
+                        tranche_pnl_usd: partial_pnl,
+                        mark_px: legs.mark_px,
+                        now,
+                    },
+                );
             }
             cache.with_slot_mut(&inst.id, reset_close_maker_state);
             let (s_next, _) = step(
@@ -6115,8 +6137,44 @@ async fn reconcile_real_funding_payments_inner(
             );
         }
         if !pa.is_empty() && !pb.is_empty() {
-            state.accrued_funding_usd = total;
-            state.last_funding_ts_ms = Some(state.last_funding_ts_ms.unwrap_or(now).max(now));
+            let mut unsettled_tail = 0.0_f64;
+            let mut accounted_to_now = false;
+            if let Some(ctx) = mixed_ctx {
+                if let Some(cur_row) = ctx.cur_row {
+                    if ctx.notional_usd.is_finite() && ctx.notional_usd > 0.0 {
+                        let long_a = state.direction == Some(DirectionChoice::LongAShortB);
+                        let tail_for = |last_settled: Option<i64>, ex_id: &str, sym: &str, cf_1h_bps: f64| -> f64 {
+                            let Some(since) = last_settled else { return 0.0; };
+                            let interval_h = ctx
+                                .catalog
+                                .get_exact(ex_id, sym)
+                                .and_then(|m| m.funding_interval_h)
+                                .filter(|v| v.is_finite() && *v > 0.0)
+                                .unwrap_or(1.0);
+                            let hours = ((now - since).max(0) as f64 / 3_600_000.0).min(interval_h);
+                            let v = ctx.notional_usd * (cf_1h_bps / 10_000.0) * hours;
+                            if v.is_finite() { v } else { 0.0 }
+                        };
+                        let cf_a = if long_a { -cur_row.rate_a_1h_bps } else { cur_row.rate_a_1h_bps };
+                        let cf_b = if long_a { cur_row.rate_b_1h_bps } else { -cur_row.rate_b_1h_bps };
+                        unsettled_tail = tail_for(state.last_settled_ms_a, &inst.leg_a.exchange_id, sym_a, cf_a)
+                            + tail_for(state.last_settled_ms_b, &inst.leg_b.exchange_id, sym_b, cf_b);
+                        accounted_to_now = true;
+                    }
+                }
+            }
+            state.accrued_funding_usd = total + unsettled_tail;
+            let cursor_ts = if accounted_to_now {
+                now
+            } else {
+                match (state.last_settled_ms_a, state.last_settled_ms_b) {
+                    (Some(a), Some(b)) => a.min(b),
+                    (Some(a), None) => a,
+                    (None, Some(b)) => b,
+                    (None, None) => now,
+                }
+            };
+            state.last_funding_ts_ms = Some(state.last_funding_ts_ms.unwrap_or(cursor_ts).max(cursor_ts));
         } else {
             // Mixed-interval partial settlement: one leg posted while the other leg has not yet
             // settled. Never overwrite `accrued_funding_usd` with single-leg `total`.

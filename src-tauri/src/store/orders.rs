@@ -318,12 +318,16 @@ impl OrderStore {
                     &effective_order.order_id,
                 ) {
                     if effective_order.average_fill_price.is_none() {
-                        effective_order.average_fill_price = Some(vwap);
                         let mut core = crate::core::util::write_recover(&self.core);
                         if let Some(stored) = core.orders.get_mut(&effective_order.client_order_id) {
                             if stored.average_fill_price.is_none() {
                                 stored.average_fill_price = Some(vwap);
+                                effective_order.average_fill_price = Some(vwap);
+                            } else {
+                                effective_order.average_fill_price = stored.average_fill_price;
                             }
+                        } else {
+                            effective_order.average_fill_price = Some(vwap);
                         }
                     }
                 }
@@ -1684,7 +1688,7 @@ impl OrderStore {
                     if old_list.is_empty() {
                         remove_key = true;
                     }
-                    if moved > 0 {
+                    if moved > 0 && remove_key {
                         purged_old_keys.push(old_key.clone());
                     }
                 }
@@ -2097,11 +2101,14 @@ impl OrderStore {
     /// Atomically check for an unresolved duplicate and insert `info` under the
     /// same `core` write lock, eliminating the check-then-insert TOCTOU race.
     /// Returns `Err(dup_cloid)` if an unresolved duplicate already exists.
-    pub fn try_insert_if_no_unresolved_duplicate(
+    /// Like `try_insert_if_no_unresolved_duplicate`, but returns the inserted
+    /// order so the caller can drop outer locks (e.g. `strategy_cfg_lock`)
+    /// before calling `notify_order_change`.
+    pub(crate) fn try_insert_if_no_unresolved_duplicate_deferred(
         &self,
         mut info: OrderInfo,
         dup_price: f64,
-    ) -> Result<(), String> {
+    ) -> Result<Option<OrderInfo>, String> {
         sanitize_order_fields(&mut info);
         let in_flight = self.snapshot_in_flight();
         let inserted = {
@@ -2115,22 +2122,35 @@ impl OrderStore {
             }
             self.insert_if_not_terminal_locked(&mut core, &info)
         };
-        if inserted {
-            self.after_order_change(&info);
+        Ok(inserted.then_some(info))
+    }
+
+    pub(crate) fn notify_order_change(&self, order: &OrderInfo) {
+        self.after_order_change(order);
+    }
+
+    pub fn try_insert_if_no_unresolved_duplicate(
+        &self,
+        info: OrderInfo,
+        dup_price: f64,
+    ) -> Result<(), String> {
+        if let Some(inserted) =
+            self.try_insert_if_no_unresolved_duplicate_deferred(info, dup_price)?
+        {
+            self.after_order_change(&inserted);
         }
         Ok(())
     }
 
-    /// Atomically check both legs of an atomic TP/SL pair for unresolved
-    /// duplicates and insert both under the same `core` write lock so a
-    /// collision on the second leg never leaves an orphaned `Submitted` first leg.
-    pub fn try_insert_pair_if_no_unresolved_duplicate(
+    /// Like `try_insert_pair_if_no_unresolved_duplicate`, but returns the
+    /// inserted legs so the caller can drop outer locks before notifying.
+    pub(crate) fn try_insert_pair_if_no_unresolved_duplicate_deferred(
         &self,
         mut sl: OrderInfo,
         sl_price: f64,
         mut tp: OrderInfo,
         tp_price: f64,
-    ) -> Result<(), (&'static str, String)> {
+    ) -> Result<[Option<OrderInfo>; 2], (&'static str, String)> {
         sanitize_order_fields(&mut sl);
         sanitize_order_fields(&mut tp);
         let in_flight = self.snapshot_in_flight();
@@ -2150,11 +2170,26 @@ impl OrderStore {
                 self.insert_if_not_terminal_locked(&mut core, &tp),
             )
         };
-        if sl_inserted {
-            self.after_order_change(&sl);
+        Ok([sl_inserted.then_some(sl), tp_inserted.then_some(tp)])
+    }
+
+    /// Atomically check both legs of an atomic TP/SL pair for unresolved
+    /// duplicates and insert both under the same `core` write lock so a
+    /// collision on the second leg never leaves an orphaned `Submitted` first leg.
+    pub fn try_insert_pair_if_no_unresolved_duplicate(
+        &self,
+        sl: OrderInfo,
+        sl_price: f64,
+        tp: OrderInfo,
+        tp_price: f64,
+    ) -> Result<(), (&'static str, String)> {
+        let [sl_opt, tp_opt] = self
+            .try_insert_pair_if_no_unresolved_duplicate_deferred(sl, sl_price, tp, tp_price)?;
+        if let Some(ref s) = sl_opt {
+            self.after_order_change(s);
         }
-        if tp_inserted {
-            self.after_order_change(&tp);
+        if let Some(ref t) = tp_opt {
+            self.after_order_change(t);
         }
         Ok(())
     }

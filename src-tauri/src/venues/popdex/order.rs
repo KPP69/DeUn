@@ -915,7 +915,7 @@ impl ExchangeAdapter for PopdexAdapter {
                     status: OrderStatus::Unresolved,
                     reduce_only: req.reduce_only,
                     ts: now_ms(),
-                    trigger_px: req.trigger_px,
+                    trigger_px: aligned_trigger_px_opt.or(req.trigger_px),
                     tpsl: req.tpsl,
                     is_position_tpsl: false,
                 })

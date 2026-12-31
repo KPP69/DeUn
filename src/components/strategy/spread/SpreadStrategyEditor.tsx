@@ -22,7 +22,7 @@ type SpreadKey = keyof SpreadParams;
 
 const BUILD_SPREAD_ROWS = (isAuto: boolean): ParamFieldSpec<SpreadKey>[][] => [
   [
-    { key: "maxPriceDiffBps", label: "最大价差保护", hint: "两所实时价差超过此值拒绝开仓，0 按默认 500", placeholder: "默认 500", unit: "bps" },
+    { key: "maxPriceDiffBps", label: "最大价差保护", hint: "两所实时价差超过此值拒绝开仓，0 按默认 500（上限 10000）", placeholder: "默认 500", unit: "bps" },
     isAuto
       ? { key: "autoPoolSize", label: "标的池上限", hint: "最多同时监控录制的共同标的数，0 为 200", placeholder: "默认 200", unit: "个", integerOnly: true }
       : { kind: "badge", id: "autoPoolSize", label: "标的池上限", unit: "个", hint: "仅自动模式生效，手动模式固定单一标的", badge: "不可用", tone: "warn" },
@@ -34,8 +34,8 @@ const BUILD_SPREAD_ROWS = (isAuto: boolean): ParamFieldSpec<SpreadKey>[][] => [
     { key: "persistSec", label: "持续秒数", hint: "信号连续满足该时长才下单防毛刺，0 为不等待", placeholder: "默认 1", unit: "秒" },
   ],
   [
-    { key: "legSlippageBps", label: "滑点保护", hint: "双腿 IOC 限价下单允许的最大滑点，0 为自动保护", placeholder: "默认 0", unit: "bps" },
-    { key: "hedgeSlippageBps", label: "补平滑点", hint: "单腿成交后敞口补平的起始滑点，0 按默认 20", placeholder: "默认 20", unit: "bps" },
+    { key: "legSlippageBps", label: "滑点保护", hint: "双腿 IOC 限价下单允许的最大滑点，0 为自动保护（上限 1000）", placeholder: "默认 0", unit: "bps" },
+    { key: "hedgeSlippageBps", label: "补平滑点", hint: "单腿成交后敞口补平的起始滑点，0 按默认 20（上限 1000）", placeholder: "默认 20", unit: "bps" },
   ],
   [
     { key: "takeFraction", label: "吃深度比例", hint: "按盘口可用深度比例拆单，大于 0 不超过 1", placeholder: "默认 0.5" },
@@ -47,7 +47,7 @@ const BUILD_SPREAD_ROWS = (isAuto: boolean): ParamFieldSpec<SpreadKey>[][] => [
     {
       key: "cooldownSec",
       label: "冷却时间",
-      hint: isAuto ? "标的连 3 次未成交或补平后冷却，0 关闭" : "连 3 次未成交或补平后冷却，0 关闭",
+      hint: isAuto ? "标的连 3 次未成交或补平后冷却，0 关闭（上限 3600）" : "连 3 次未成交或补平后冷却，0 关闭（上限 3600）",
       placeholder: "默认 10",
       unit: "秒",
     },

@@ -298,7 +298,9 @@ export function PairSignalPanel({ bundle, activeTab, focusSymbol, onTabChange, n
               sub={
                 topCandidate
                   ? topCandidate.tier === "P"
-                    ? `独占持仓 · ${topCandidate.triggerSummary.replace(/^持仓\s*/, "")}`
+                    ? topCandidate.statusLabel === "挂单中"
+                      ? topCandidate.triggerSummary
+                      : `独占持仓 · ${topCandidate.triggerSummary.replace(/^持仓\s*/, "")}`
                     : `${Number.isFinite(topCandidate.compositeScore) && topCandidate.compositeScore > 0 ? `时薪 ${fmtHourlyPay(topCandidate.compositeScore)}` : "等待合格信号"} · ${shouldHideEv(topCandidate) ? "—" : fmtSignedUsdEv(topCandidate.expectedNetUsd)}`
                   : "等待合格信号"
               }

@@ -977,6 +977,8 @@ pub(crate) struct OrphanRoundtripInput<'a> {
     pub(crate) exchange_b: &'a str,
     /// Exchange where the orphan leg was opened and flattened.
     pub(crate) leg_exchange: &'a str,
+    /// Optional account ID of the orphan leg (disambiguates same-exchange sub-accounts).
+    pub(crate) leg_account_id: Option<&'a str>,
     /// True if the orphan leg was opened as a BUY (long) and flattened by SELL.
     pub(crate) opened_long: bool,
     pub(crate) qty: f64,
@@ -1061,19 +1063,34 @@ fn lookup_leg_taker_fee_rate(
     db: &DataEngine,
     inst: &StrategyInstance,
     leg_exchange: &str,
+    leg_account_id: Option<&str>,
 ) -> f64 {
-    if leg_exchange.eq_ignore_ascii_case(&inst.leg_a.exchange_id) {
+    let fee_for_a = || {
         db.cached_account_fees(&inst.leg_a.account_id)
             .map(|(_, t)| t)
             .filter(|t| t.is_finite() && *t > 0.0)
             .map(|t| t / 100.0)
             .unwrap_or_else(|| inst.params.effective_fee_a() / 10_000.0)
-    } else if leg_exchange.eq_ignore_ascii_case(&inst.leg_b.exchange_id) {
+    };
+    let fee_for_b = || {
         db.cached_account_fees(&inst.leg_b.account_id)
             .map(|(_, t)| t)
             .filter(|t| t.is_finite() && *t > 0.0)
             .map(|t| t / 100.0)
             .unwrap_or_else(|| inst.params.effective_fee_b() / 10_000.0)
+    };
+    if let Some(acc) = leg_account_id.filter(|s| !s.is_empty()) {
+        if acc == inst.leg_a.account_id {
+            return fee_for_a();
+        }
+        if acc == inst.leg_b.account_id {
+            return fee_for_b();
+        }
+    }
+    if leg_exchange.eq_ignore_ascii_case(&inst.leg_a.exchange_id) {
+        fee_for_a()
+    } else if leg_exchange.eq_ignore_ascii_case(&inst.leg_b.exchange_id) {
+        fee_for_b()
     } else {
         0.0
     }
@@ -1086,10 +1103,14 @@ pub(crate) fn record_orphan_roundtrip(
 ) {
     let entry_fee_rate = input
         .entry_fee_rate_override
-        .unwrap_or_else(|| lookup_leg_taker_fee_rate(&deps.db, inst, input.leg_exchange));
+        .unwrap_or_else(|| {
+            lookup_leg_taker_fee_rate(&deps.db, inst, input.leg_exchange, input.leg_account_id)
+        });
     let exit_fee_rate = input
         .exit_fee_rate_override
-        .unwrap_or_else(|| lookup_leg_taker_fee_rate(&deps.db, inst, input.leg_exchange));
+        .unwrap_or_else(|| {
+            lookup_leg_taker_fee_rate(&deps.db, inst, input.leg_exchange, input.leg_account_id)
+        });
     let real_fee_usd = if input.allow_real_fee_lookup {
         deps.exec.orders.sum_real_fill_fees_usd_for_orders(
             &format!("strategy:{}", inst.id),
@@ -1250,6 +1271,7 @@ mod tests {
                 exchange_a: &inst.leg_a.exchange_id,
                 exchange_b: &inst.leg_b.exchange_id,
                 leg_exchange: &inst.leg_a.exchange_id,
+                leg_account_id: Some(&inst.leg_a.account_id),
                 opened_long: true,
                 qty: 0.5,
                 entry_px: 100.0,
@@ -1271,6 +1293,7 @@ mod tests {
                 exchange_a: &inst.leg_a.exchange_id,
                 exchange_b: &inst.leg_b.exchange_id,
                 leg_exchange: &inst.leg_b.exchange_id,
+                leg_account_id: Some(&inst.leg_b.account_id),
                 opened_long: false,
                 qty: 1.0,
                 entry_px: 100.0,

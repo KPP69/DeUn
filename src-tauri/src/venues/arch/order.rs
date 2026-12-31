@@ -712,6 +712,16 @@ impl ExchangeAdapter for ArchAdapter {
                 return Err(e);
             }
         };
+        if limit_price > 0 {
+            order.price = Some(atoms_per_lot_to_usd(limit_price, spec.lots_per_unit, decimals));
+        }
+        if let ArchOrderKind::Trigger { trigger_price, .. } = kind {
+            order.trigger_px = Some(atoms_per_lot_to_usd(
+                trigger_price,
+                spec.lots_per_unit,
+                decimals,
+            ));
+        }
         let needs_ioc_cancel = ot == "ioc"
             && matches!(order.status, OrderStatus::Open | OrderStatus::PartiallyFilled)
             && !order.order_id.is_empty();

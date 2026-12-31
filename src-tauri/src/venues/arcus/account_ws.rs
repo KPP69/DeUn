@@ -244,7 +244,7 @@ impl ArcusAdapter {
                             .or(fallback_key)
                             .unwrap_or("");
                         if !sym.is_empty()
-                            && parse_finite_f64(&p["size"]).is_some_and(|sz| sz.abs() == 0.0)
+                            && parse_finite_f64(&p["size"]).is_some_and(|sz| sz.abs() < 1e-12)
                         {
                             cur.positions.retain(|x| x.symbol != sym);
                         }

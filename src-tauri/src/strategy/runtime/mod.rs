@@ -707,6 +707,14 @@ async fn run_one_instance(deps: &RunnerDeps, inst: &StrategyInstance, now: i64) 
             base.params.close_only = true;
         }
         apply_account_fees(&deps.db, &mut base);
+        if base.mode != "auto"
+            && base.params.leverage_a == 0.0
+            && base.params.leverage_b == 0.0
+        {
+            let auto_lev = auto_leverage_for_pair(deps, &base);
+            base.params.leverage_a = auto_lev;
+            base.params.leverage_b = auto_lev;
+        }
         super::spread::run_tick(deps, &base, now, true, master_on).await;
     }
 }
@@ -1329,7 +1337,9 @@ pub(crate) async fn top_up_isolated_legs_after_open(
         avail_reflects_fill,
     } = *ctx;
     let max_pos_usd = inst.params.spread_max_pos_usd();
-    let auto_lev = if inst.mode == "auto" {
+    let auto_lev = if inst.mode == "auto"
+        || (inst.params.leverage_a == 0.0 && inst.params.leverage_b == 0.0)
+    {
         auto_leverage_for_pair(deps, inst)
     } else {
         1.0

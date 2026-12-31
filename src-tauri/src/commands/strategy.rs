@@ -521,7 +521,9 @@ pub async fn set_strategy_enabled(
                     ),
                 );
             });
-            {
+            if state.runner_shutdown.is_stopping() {
+                bg_handle.abort();
+            } else {
                 let mut tasks = crate::core::util::lock_recover(&state.background_tasks);
                 tasks.retain(|h| !h.inner().is_finished());
                 tasks.push(bg_handle);

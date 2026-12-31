@@ -276,13 +276,69 @@ describe("Wave 1-7 & Wave 6 frontend audit remediation regressions", () => {
     ).toEqual({ label: "持仓中", tone: "up" });
 
     const recSrc = readSrc("src/components/trading/StrategyRecordsSection.tsx");
-    expect(recSrc).toContain('r.closeReason === "orphan_flatten" || r.closeReason === "signal_close_partial"');
+    expect(recSrc).toContain('r.closeReason === "orphan_flatten"');
+    expect(recSrc).toContain('r.closeReason === "signal_close_partial"');
+    expect(recSrc).toContain('r.closeReason === "imbalance_reconcile"');
+
+    const panelSrc = readSrc("src/components/strategy/PairSignalPanel.tsx");
+    expect(panelSrc).toContain('topCandidate.statusLabel === "挂单中"');
 
     const hookSrc = readSrc("src/hooks/useStrategies.ts");
-    expect(hookSrc).toContain("if (toggleAct.activeKey === v.id) return;");
-    expect(hookSrc).toContain("if (deleteAct.activeKey === v.id) return;");
+    expect(hookSrc).toContain("if (toggleAct.isActive(v.id)) return;");
+    expect(hookSrc).toContain("if (deleteAct.isActive(v.id)) return;");
+    expect(hookSrc).toContain("if (deletePairAct.isActive(pairId)) return false;");
+    expect(hookSrc).toContain("if (togglePairAct.isActive(pairId)) return;");
 
     const pkg = readSrc("package.json");
     expect(pkg).not.toContain("@tauri-apps/plugin-opener");
+  });
+
+  it("8. validateSpreadForm enforces backend upper bounds for maxPriceDiffBps, slippage, and cooldownSec", async () => {
+    const { validateSpreadForm } = await import("../components/strategy/spread/validate");
+    const base = {
+      marginPerLegUsd: "100",
+      leverageA: "0",
+      leverageB: "0",
+      maxPriceDiffBps: "500",
+      legSlippageBps: "10",
+      hedgeSlippageBps: "20",
+      cooldownSec: "10",
+      takeFraction: "0.5",
+      orderSliceFrac: "0.5",
+      inventoryFloorFrac: "0",
+      inventoryScaleBps: "5",
+      persistSec: "1",
+      autoPoolSize: "200",
+      autoMinUpperBps: "0",
+      autoMinLowerBps: "0",
+      maxConsecutiveFailures: "3",
+    } as Record<string, string>;
+
+    const mkForm = (mode: "manual" | "auto", params: Record<string, string>) => ({
+      mode,
+      legA: { exchangeId: "hyperliquid", accountId: "acc-a", symbol: "BTC" },
+      legB: { exchangeId: "lighter", accountId: "acc-b", symbol: "BTC" },
+      params,
+    });
+    const ctx = [{ baseSymbol: "BTC" }] as never;
+    expect(validateSpreadForm(mkForm("manual", base) as never, ctx, []).ok).toBe(true);
+    const badDiff = validateSpreadForm(mkForm("manual", { ...base, maxPriceDiffBps: "10001" }) as never, ctx, []);
+    expect(badDiff.ok).toBe(false);
+    if (!badDiff.ok) expect(badDiff.errors.maxPriceDiffBps).toBeTruthy();
+
+    const badSlip = validateSpreadForm(
+      mkForm("manual", { ...base, legSlippageBps: "1001", hedgeSlippageBps: "1001" }) as never,
+      ctx,
+      [],
+    );
+    expect(badSlip.ok).toBe(false);
+    if (!badSlip.ok) {
+      expect(badSlip.errors.legSlippageBps).toBeTruthy();
+      expect(badSlip.errors.hedgeSlippageBps).toBeTruthy();
+    }
+
+    const badCd = validateSpreadForm(mkForm("auto", { ...base, cooldownSec: "3601" }) as never, ctx, []);
+    expect(badCd.ok).toBe(false);
+    if (!badCd.ok) expect(badCd.errors.cooldownSec).toBeTruthy();
   });
 });

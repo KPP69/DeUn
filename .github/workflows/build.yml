@@ -35,7 +35,7 @@ jobs:
         run: npx tauri build --no-bundle -- --locked
       - name: Windows platform & core smoke tests
         run: |
-          cargo test --locked --manifest-path src-tauri/Cargo.toml --lib -- net::proxy::tests net::ws::tests vault::tests logging::tests portable::tests accounts::tests
+          cargo test --locked --manifest-path src-tauri/Cargo.toml --lib -- net::proxy::tests net::ws::tests vault::tests logging::tests portable::tests accounts::tests data_engine:: commands::system::tests
           cargo test --locked --manifest-path src-tauri/Cargo.toml --test audit_remediation_regressions --test gates
           cargo test --locked --manifest-path src-tauri/Cargo.toml --test integration -- e2e_run_close_degraded_ws_forces_rest_and_reconciles_funding_ledger e2e_disabled_native_symbol_protection_and_external_flat_cleanup e2e_ab_pair_multi_strategy_mutual_exclusion_and_zero_hijack
       - name: Stage portable folder

@@ -317,13 +317,14 @@ fn record_partial_round_close(
     inst: &StrategyInstance,
     args: PartialCloseArgs<'_>,
 ) {
+    let close_now = crate::core::util::now_ms().max(args.now);
     let make_input = |qty: f64, exit_px_a: f64, exit_px_b: f64, reason: &'static str| {
         crate::strategy::round_tracker::RoundCloseInput {
             closed_qty: Some(qty),
             exit_px_a,
             exit_px_b,
             close_reason: reason,
-            now: args.now,
+            now: close_now,
             pre_live_a: Some(args.live_a),
             pre_live_b: Some(args.live_b),
         }
@@ -998,6 +999,7 @@ pub(crate) async fn execute(
     let mut eff_fill_a = fill_a;
     let mut eff_fill_b = fill_b;
     let mut triggered_rescue = false;
+    let mut rescue_failed = false;
     let mut reconcile_heavy_leg_reduced = false;
     let mut rescue_fill_a: Option<(f64, f64)> = None;
     let mut rescue_fill_b: Option<(f64, f64)> = None;
@@ -1107,6 +1109,7 @@ pub(crate) async fn execute(
             eff_fill_b = total_fill_b;
             matched = total_fill_a.min(total_fill_b);
             triggered_rescue = outcome.triggered;
+            rescue_failed = outcome.failed;
             rescue_fill_a = outcome.fill_a;
             rescue_fill_b = outcome.fill_b;
             if outcome.failed {
@@ -1187,7 +1190,7 @@ pub(crate) async fn execute(
             format!("[未成交] 策略 {} 本轮双腿均未成交", inst.display_tag()),
         );
     }
-    if zero_fill_miss
+    if (zero_fill_miss || (!is_closing && triggered_rescue && matched == 0.0 && !rescue_failed))
         && reconcile_snapshot_ok
         && reconcile_recovered
     {
@@ -1222,6 +1225,7 @@ pub(crate) async fn execute(
             _ => String::new(),
         };
         if is_closing {
+            let close_now = crate::core::util::now_ms().max(now);
             record_round_close(
                 deps,
                 inst,
@@ -1230,7 +1234,7 @@ pub(crate) async fn execute(
                     exit_px_a: px_a,
                     exit_px_b: px_b,
                     close_reason: "signal_close",
-                    now,
+                    now: close_now,
                     pre_live_a: Some(&live_a),
                     pre_live_b: Some(&live_b),
                 },

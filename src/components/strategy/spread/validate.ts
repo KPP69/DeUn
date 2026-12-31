@@ -173,6 +173,18 @@ export function validateSpreadForm(
   ) {
     errors.inventoryFloorFrac = "偏移起点必须在 0 到 1 之间。";
   }
+  if (parsed.maxPriceDiffBps !== undefined && parsed.maxPriceDiffBps > 10_000) {
+    errors.maxPriceDiffBps = "最大价差保护不能超过 10000 bps。";
+  }
+  if (parsed.legSlippageBps !== undefined && parsed.legSlippageBps > 1_000) {
+    errors.legSlippageBps = "滑点保护不能超过 1000 bps。";
+  }
+  if (parsed.hedgeSlippageBps !== undefined && parsed.hedgeSlippageBps > 1_000) {
+    errors.hedgeSlippageBps = "补平滑点不能超过 1000 bps。";
+  }
+  if (parsed.cooldownSec !== undefined && parsed.cooldownSec > 3_600) {
+    errors.cooldownSec = "冷却时间不能超过 3600 秒。";
+  }
 
   if (Object.keys(errors).length > 0) {
     return { ok: false, errors };

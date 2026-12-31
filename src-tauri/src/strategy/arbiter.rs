@@ -1344,7 +1344,9 @@ pub fn adapt_spread_auto_candidates_with_opts(
             };
             let actionable_now = tier == "A" && e.is_top_hit && opts.live_band_touch == Some(true);
 
-            let raw_trigger_summary = if let Some(h) = live_hold {
+            let raw_trigger_summary = if is_pending_entry {
+                "挂单中 · 等待成交".to_string()
+            } else if let Some(h) = live_hold {
                 format!(
                     "持仓 ${:.0}/腿 · {:.4}",
                     h.notional_per_leg_usd.max(0.0),
@@ -1629,7 +1631,9 @@ pub fn adapt_spread_manual_candidate_with_opts(
     };
     let actionable_now = tier == "A" && opts.live_band_touch == Some(true);
 
-    let raw_trigger_summary = if let Some(h) = live_hold {
+    let raw_trigger_summary = if is_pending_entry {
+        "挂单中 · 等待成交".to_string()
+    } else if let Some(h) = live_hold {
         format!(
             "持仓 ${:.0}/腿 · {:.4}",
             h.notional_per_leg_usd.max(0.0),

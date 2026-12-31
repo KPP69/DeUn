@@ -382,6 +382,7 @@ fn update_account_checked_sync(
     input: crate::accounts::AccountUpdateInput<'_>,
 ) -> Result<(crate::accounts::AccountView, Option<Arc<dyn crate::venues::ExchangeAdapter>>), String> {
     let id = input.id.to_string();
+    let mut input = input;
     let rotating_creds = input
         .credentials
         .as_ref()
@@ -389,22 +390,42 @@ fn update_account_checked_sync(
     let _strat_guard = rotating_creds.then(crate::strategy::strategy_cfg_lock);
     let _pairs_guard = rotating_creds.then(crate::strategy::pairs::pairs_cfg_lock);
     if rotating_creds {
-        let active_strats = crate::strategy::load_strategies_unlocked(db)?
-            .into_iter()
-            .filter(|s| {
-                s.enabled && (s.leg_a.account_id == id || s.leg_b.account_id == id)
-            })
-            .count();
+        let zeroize_and_err = |inp: &mut crate::accounts::AccountUpdateInput<'_>, msg: String| {
+            if let Some(ref mut c) = inp.credentials {
+                for v in c.values_mut() {
+                    crate::vault::zeroize_json_value(v);
+                }
+            }
+            Err(msg)
+        };
+        let active_strats = match crate::strategy::load_strategies_unlocked(db) {
+            Ok(list) => list
+                .into_iter()
+                .filter(|s| {
+                    s.enabled && (s.leg_a.account_id == id || s.leg_b.account_id == id)
+                })
+                .count(),
+            Err(e) => return zeroize_and_err(&mut input, e),
+        };
         if active_strats > 0 {
-            return Err(format!(
-                "该账户仍有 {active_strats} 个运行中策略，请先停用相关策略后再更换 API 凭据"
-            ));
+            return zeroize_and_err(
+                &mut input,
+                format!(
+                    "该账户仍有 {active_strats} 个运行中策略，请先停用相关策略后再更换 API 凭据"
+                ),
+            );
         }
         if pair_leases.is_some_and(|pl| pl.has_lease_for_account(&id)) {
-            return Err("该账户所在策略组仍持有未核销仓位租约，请先确认平仓后再更换 API 凭据".to_string());
+            return zeroize_and_err(
+                &mut input,
+                "该账户所在策略组仍持有未核销仓位租约，请先确认平仓后再更换 API 凭据".to_string(),
+            );
         }
         if orders.is_some_and(|os| os.has_active_for_account(&id)) {
-            return Err("该账户仍有未结在途委托，请先撤单或等待成交后再更换 API 凭据".to_string());
+            return zeroize_and_err(
+                &mut input,
+                "该账户仍有未结在途委托，请先撤单或等待成交后再更换 API 凭据".to_string(),
+            );
         }
     }
     // Validate and persist FIRST so validation errors never disconnect a healthy live account.

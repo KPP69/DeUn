@@ -135,21 +135,30 @@ export function useStrategies() {
 
   const togglePairAct = useSingleKeyAction();
   const togglingPairId = togglePairAct.activeKey;
+  const deletePairAct = useSingleKeyAction();
+  const deletingPairId = deletePairAct.activeKey;
+
   const togglePair = async (pairId: string, enabled: boolean): Promise<boolean> => {
+    if (deletePairAct.isActive(pairId)) return false;
     const res = await togglePairAct.run(pairId, async () => {
-      await api.setPairEnabled(pairId, enabled);
-      refreshList();
-      return true;
+      try {
+        await api.setPairEnabled(pairId, enabled);
+        return true;
+      } finally {
+        refreshList();
+      }
     });
     return res === true;
   };
 
-  const deletePairAct = useSingleKeyAction();
-  const deletingPairId = deletePairAct.activeKey;
   const deletePair = async (pairId: string): Promise<void> => {
+    if (togglePairAct.isActive(pairId)) return;
     await deletePairAct.run(pairId, async () => {
-      await api.deleteStrategyPair(pairId);
-      refreshList();
+      try {
+        await api.deleteStrategyPair(pairId);
+      } finally {
+        refreshList();
+      }
     });
   };
 
@@ -222,7 +231,7 @@ export function useStrategies() {
   const deletingId = deleteAct.activeKey;
 
   const toggle = async (v: StrategyView, next: boolean): Promise<void> => {
-    if (deleteAct.activeKey === v.id) return;
+    if (deleteAct.isActive(v.id)) return;
     await toggleAct.run(v.id, async () => {
       try {
         await api.setStrategyEnabled(v.id, next);
@@ -233,7 +242,7 @@ export function useStrategies() {
   };
 
   const remove = async (v: StrategyView): Promise<void> => {
-    if (toggleAct.activeKey === v.id) return;
+    if (toggleAct.isActive(v.id)) return;
     await deleteAct.run(v.id, async () => {
       try {
         await api.deleteStrategy(v.id);

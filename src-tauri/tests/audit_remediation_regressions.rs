@@ -1550,3 +1550,48 @@ fn post_53c2a2c_validation_rejects_negative_min_apr_and_extreme_spread_bounds() 
     sp.cooldown_sec = 7_200.0;
     assert!(validate_params(&sp, "spread", "manual").is_err());
 }
+
+#[test]
+fn regression_post_436a895_manual_spread_zero_leverage_and_lease_release_and_tpsl_lock() {
+    let runtime_src = include_str!("../src/strategy/runtime/mod.rs");
+    assert!(
+        runtime_src.contains(r#"base.mode != "auto""#)
+            && runtime_src.contains("base.params.leverage_a == 0.0")
+            && runtime_src.contains("auto_leverage_for_pair(deps, &base)"),
+        "manual spread 0/0 auto-max leverage must be resolved in runtime::run_one_instance"
+    );
+
+    let engine_src = include_str!("../src/strategy/spread/engine.rs");
+    assert!(
+        engine_src.contains("(!is_closing && triggered_rescue && matched == 0.0 && !rescue_failed)"),
+        "opening-round clean orphan flatten must immediately trigger flat-verified lease release"
+    );
+
+    let exec_src = include_str!("../src/execution/mod.rs");
+    assert!(
+        exec_src.contains("try_insert_pair_if_no_unresolved_duplicate_deferred"),
+        "place_position_tpsl_pair must guard adapter pointer & insert under strategy_cfg_lock"
+    );
+
+    let rot_src = include_str!("../src/strategy/rotation/exec.rs");
+    assert!(
+        rot_src.contains("sz.is_finite() && sz > 0.0"),
+        "BBO-only executable close PnL must reject non-positive/NaN top-of-book size while allowing placeholder BBO qty"
+    );
+    assert!(
+        engine_src.contains("let close_now = crate::core::util::now_ms().max(now);"),
+        "spread close must advance round close timestamp past order execution"
+    );
+
+    let accts_src = include_str!("../src/commands/accounts.rs");
+    assert!(
+        accts_src.contains("let zeroize_and_err ="),
+        "update_account_checked_sync must zeroize plaintext credentials on all pre-flight rejections"
+    );
+
+    let orders_src = include_str!("../src/store/orders.rs");
+    assert!(
+        orders_src.contains("if moved > 0 && remove_key"),
+        "migrate_early_fills must only purge old_key in SQLite when no other account's fills remain"
+    );
+}

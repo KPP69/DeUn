@@ -24,5 +24,7 @@ export function useSingleKeyAction() {
     }
   }, []);
 
-  return { activeKey, run };
+  const isActive = useCallback((key: string) => activeRef.current === key, []);
+
+  return { activeKey, isActive, run };
 }

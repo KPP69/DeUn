@@ -156,7 +156,9 @@ export default function StrategyRecordsSection({
             <Tooltip
               key="not"
               content={
-                r.closeReason === "orphan_flatten" || r.closeReason === "signal_close_partial"
+                r.closeReason === "orphan_flatten" ||
+                r.closeReason === "signal_close_partial" ||
+                r.closeReason === "imbalance_reconcile"
                   ? `单腿名义 ${fmtUsd(r.notionalUsd)}（单边开平 2 腿总成交额）`
                   : `单腿名义 ${fmtUsd(r.notionalUsd)}（开平 4 腿总成交额）`
               }
@@ -164,7 +166,9 @@ export default function StrategyRecordsSection({
               <span className="num font-medium whitespace-nowrap">
                 {fmtUsd(
                   r.notionalUsd *
-                    (r.closeReason === "orphan_flatten" || r.closeReason === "signal_close_partial"
+                    (r.closeReason === "orphan_flatten" ||
+                    r.closeReason === "signal_close_partial" ||
+                    r.closeReason === "imbalance_reconcile"
                       ? 2
                       : 4),
                 )}
