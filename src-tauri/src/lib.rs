@@ -35,7 +35,7 @@ pub struct AppState {
     /// for terminal orders; the exchange is the source of truth).
     pub orders: Arc<OrderStore>,
     /// Per-instance strategy runtime stats (memory only; the runner
-    /// writes them, `list_strategies` reads them).
+    /// writes them, `list_strategy_pairs` reads them).
     pub strategy_stats: crate::strategy::StrategyStatsMap,
     /// Graceful shutdown barrier for the strategy runner (C17).
     pub runner_shutdown: Arc<crate::core::types::ShutdownBarrier>,
@@ -411,7 +411,6 @@ pub fn run() {
             commands::orders::list_order_records,
             commands::orders::list_order_fills,
             commands::orders::get_today_trading_summary,
-            commands::strategy::list_strategies,
             commands::strategy::list_strategy_pairs,
             commands::strategy::create_strategy_pair,
             commands::strategy::set_pair_enabled,

@@ -863,7 +863,7 @@ pub async fn confirm_order_after_submit_at(
         mut settled: OrderInfo,
         sent_at: Instant,
     ) -> OrderInfo {
-        if settled.filled_quantity > 0.0 {
+        if settled.filled_quantity.is_finite() && settled.filled_quantity > 0.0 {
             if settled.average_fill_price.is_none() {
                 if let Some(vwap) = orders.real_fill_vwap(&settled.client_order_id) {
                     settled.average_fill_price = Some(vwap);
@@ -1058,6 +1058,17 @@ pub async fn reconcile_unresolved_for_adapter(
     bus: &EventBus,
     account_id: &str,
 ) {
+    reconcile_unresolved_for_adapter_skipping(adapter, orders, sync, bus, account_id, None).await;
+}
+
+async fn reconcile_unresolved_for_adapter_skipping(
+    adapter: &dyn ExchangeAdapter,
+    orders: &OrderStore,
+    sync: Option<&SyncManager>,
+    bus: &EventBus,
+    account_id: &str,
+    skip_cloids: Option<&std::collections::HashSet<String>>,
+) {
     let now = crate::core::util::now_ms();
     orders.prune_unknown_oid_strikes(now);
     let deps = FillDeltaDeps {
@@ -1068,6 +1079,9 @@ pub async fn reconcile_unresolved_for_adapter(
     };
     let stale = orders.list_stale_unresolved_or_submitted(account_id, now, 3_000, 35_000);
     for record in stale {
+        if skip_cloids.is_some_and(|s| s.contains(&record.client_order_id)) {
+            continue;
+        }
         let fill_ts = conservative_fill_ts(&record, Instant::now(), None);
         match query_order_latest(adapter, &record).await {
             Ok(queried)
@@ -1142,7 +1156,9 @@ pub async fn sync_open_orders_for_adapter(
     orders.prune_unknown_oid_strikes(now);
     let (live, missing) = orders.merge_open_orders(account_id, &exchange);
     let mut hit_rate_limit = false;
+    let mut reconciled_cloids = std::collections::HashSet::with_capacity(missing.len());
     for record in missing {
+        reconciled_cloids.insert(record.client_order_id.clone());
         let res =
             reconcile_order_single(adapter, orders, sync, bus, &record, true, None).await;
         if res.rate_limited {
@@ -1179,7 +1195,15 @@ pub async fn sync_open_orders_for_adapter(
         }
     }
     if !hit_rate_limit {
-        reconcile_unresolved_for_adapter(adapter, orders, sync, bus, account_id).await;
+        reconcile_unresolved_for_adapter_skipping(
+            adapter,
+            orders,
+            sync,
+            bus,
+            account_id,
+            Some(&reconciled_cloids),
+        )
+        .await;
     }
     Ok(live)
 }

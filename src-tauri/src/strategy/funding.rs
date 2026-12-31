@@ -313,8 +313,8 @@ pub fn evaluate_funding_with_caps(
         MakerFeeRole::LegB => (leg_a.taker_fee, blended_maker_fee(leg_b.maker_fee, leg_b.taker_fee)),
         MakerFeeRole::AutoLowFee => (leg_a.taker_fee, leg_b.taker_fee),
     };
-    let fee_a = Decimal::from_f64(exp_fee_a).unwrap_or(Decimal::ZERO);
-    let fee_b = Decimal::from_f64(exp_fee_b).unwrap_or(Decimal::ZERO);
+    let fee_a = Decimal::from_f64(exp_fee_a)?;
+    let fee_b = Decimal::from_f64(exp_fee_b)?;
 
     // Round-trip (entry + exit) fee fraction across both legs.
     let rt_fee_frac = Decimal::new(2, 0) * (fee_a + fee_b);

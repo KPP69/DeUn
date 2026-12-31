@@ -53,6 +53,15 @@ static CRASH_LOG_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// Open a log file for append with owner-only (`0600`) permissions on Unix.
 pub(crate) fn open_append_private(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    #[cfg(unix)]
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "refusing to open symlink log file",
+            ));
+        }
+    }
     let mut opts = std::fs::OpenOptions::new();
     opts.create(true).append(true);
     #[cfg(unix)]
@@ -64,11 +73,7 @@ pub(crate) fn open_append_private(path: &std::path::Path) -> std::io::Result<std
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        if let Ok(meta) = std::fs::symlink_metadata(path) {
-            if !meta.file_type().is_symlink() {
-                let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
-            }
-        }
+        let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
     }
     Ok(file)
 }

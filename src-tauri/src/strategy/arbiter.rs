@@ -402,7 +402,6 @@ pub struct LeaseBid {
     pub vol_usd_per_h: f64,
     pub pair_margin_usd: f64,
     pub actionable_now: bool,
-    pub first_seen_at_ms: i64,
     pub updated_at_ms: i64,
 }
 
@@ -565,11 +564,6 @@ impl PairLeaseManager {
             return;
         }
         let pair_bids = all.entry(key).or_default();
-        let first_seen_at_ms = pair_bids
-            .get(bid.strategy_id)
-            .filter(|prev| now.saturating_sub(prev.updated_at_ms) <= LEASE_BID_TTL_MS)
-            .map(|prev| prev.first_seen_at_ms)
-            .unwrap_or(now);
         pair_bids.insert(
             bid.strategy_id.to_string(),
             LeaseBid {
@@ -580,7 +574,6 @@ impl PairLeaseManager {
                 vol_usd_per_h: vol_clean,
                 pair_margin_usd: margin_clean,
                 actionable_now: bid.actionable_now,
-                first_seen_at_ms,
                 updated_at_ms: now,
             },
         );

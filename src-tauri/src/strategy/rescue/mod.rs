@@ -1453,15 +1453,26 @@ async fn execute_anomaly_rescue(
                 ) {
                     return Err("bump_already_tried".to_string());
                 }
-                match rescue_orphan_with_base(&deps.exec, target.leg, side, qty, target.mark, origin, slip_bps).await {
+                match rescue_orphan_with_base_detailed(&deps.exec, target.leg, side, qty, target.mark, origin, slip_bps).await {
                     Ok(info) => Ok(info),
-                    Err(e) if execution::is_min_notional_rejection(&e) => {
+                    Err(err)
+                        if err.min_notional_rejected
+                            || execution::is_min_notional_rejection(&err.message) =>
+                    {
+                        let rem_qty = if err.filled_qty.is_finite() && err.filled_qty > 0.0 {
+                            err.remaining_qty.max(0.0)
+                        } else {
+                            qty
+                        };
+                        if rem_qty <= target.step.max(1e-9) * 0.5 {
+                            return Err(err.message);
+                        }
                         if mark_bump_tried(
                             deps,
                             inst_id,
                             &target.leg.account_id,
                             &target.leg.symbol,
-                            qty,
+                            rem_qty,
                             target.step,
                         ) {
                             execution::bump_and_flatten_leg(
@@ -1471,7 +1482,7 @@ async fn execute_anomaly_rescue(
                                     exchange_id: &target.leg.exchange_id,
                                     symbol: &target.leg.symbol,
                                     side,
-                                    qty,
+                                    qty: rem_qty,
                                     fallback_px: target.mark,
                                     leverage: target.lev,
                                     origin,
@@ -1484,7 +1495,7 @@ async fn execute_anomaly_rescue(
                             Err("bump_already_tried".to_string())
                         }
                     }
-                    Err(e) => Err(e),
+                    Err(err) => Err(err.message),
                 }
             }
             let (ra, rb) = tokio::join!(
@@ -1687,7 +1698,17 @@ pub(crate) async fn check_holding_orphan_with_policy(
                 return true;
             }
         }
-        ExposureAnomaly::SameDirection => {}
+        ExposureAnomaly::SameDirection => {
+            let step_a_spec = spec_for(&deps.exec, leg_a).map(|s| s.step_size).unwrap_or(step_a);
+            let step_b_spec = spec_for(&deps.exec, leg_b).map(|s| s.step_size).unwrap_or(step_b);
+            let a_done = net_a.abs() <= step_a_spec.max(1e-9) * 0.5
+                || is_bump_tried(deps, &inst.id, &leg_a.account_id, &leg_a.symbol, net_a.abs(), step_a_spec);
+            let b_done = net_b.abs() <= step_b_spec.max(1e-9) * 0.5
+                || is_bump_tried(deps, &inst.id, &leg_b.account_id, &leg_b.symbol, net_b.abs(), step_b_spec);
+            if a_done && b_done {
+                return true;
+            }
+        }
     }
 
     // Authoritative two-step confirmation (严禁仅凭本地 WS 内存误平):

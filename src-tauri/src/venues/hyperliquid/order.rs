@@ -470,14 +470,22 @@ pub(crate) fn find_trigger_order_oid_in_open(
 fn parse_place_status(first: &Value) -> VenueResult<(String, OrderStatus, f64, f64)> {
     if let Some(resting) = first.get("resting") {
         Ok((
-            resting["oid"].as_u64().unwrap_or(0).to_string(),
+            resting["oid"]
+                .as_u64()
+                .filter(|&n| n > 0)
+                .map(|n| n.to_string())
+                .unwrap_or_default(),
             OrderStatus::Open,
             0.0,
             0.0,
         ))
     } else if let Some(filled) = first.get("filled") {
         Ok((
-            filled["oid"].as_u64().unwrap_or(0).to_string(),
+            filled["oid"]
+                .as_u64()
+                .filter(|&n| n > 0)
+                .map(|n| n.to_string())
+                .unwrap_or_default(),
             OrderStatus::Filled,
             f64_from(&filled["totalSz"]),
             f64_from(&filled["avgPx"]),

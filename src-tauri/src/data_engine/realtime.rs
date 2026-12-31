@@ -29,7 +29,9 @@ use tauri::async_runtime::JoinHandle;
 use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::Message;
 
-use crate::bus::{AppEvent, EventBus};
+#[cfg(test)]
+use crate::bus::AppEvent;
+use crate::bus::EventBus;
 use crate::core::book::BookState;
 use crate::core::stream_kind::StreamKind;
 use crate::core::types::OrderBook;
@@ -1873,7 +1875,7 @@ impl RealtimeEngine {
         );
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     fn publish_raw(&self, key: &StreamKey, book: OrderBook) {
         let has_both_sides = !book.bids.is_empty() && !book.asks.is_empty();
         if has_both_sides {
@@ -1903,7 +1905,7 @@ impl RealtimeEngine {
     /// Publish a live WS book only while `key` is still wanted under `registry`.
     /// Acquires `registry` -> `last_update` -> `bus` (same lock order as
     /// `release_pinned_for`) so an in-flight frame cannot resurrect a zombie book.
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub(crate) fn publish_if_wanted(&self, key: &StreamKey, book: OrderBook) -> bool {
         let reg = crate::core::util::lock_recover(&self.registry);
         if !reg.is_wanted(key) {

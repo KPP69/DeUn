@@ -1,9 +1,6 @@
-//! Strategy commands: the Strategy page's
-//! surface over the `strategy` module. Thin wrappers — validation
-//! and storage live in `crate::strategy` so unit tests
-//! them; the commands only adapt Tauri state to those functions.
-//! Command names are the function names: `list_strategies`,
-//! `save_strategy`, `set_strategy_enabled`, `delete_strategy`.
+//! Strategy commands: thin Tauri IPC wrappers over `crate::strategy`.
+//! Validation and storage live in `crate::strategy` so unit tests exercise
+//! them directly; commands adapt `AppState` to those functions.
 
 use crate::strategy::{SaveStrategyInput, SaveStrategyResult, StrategyInstance, StrategyView};
 use crate::AppState;
@@ -90,18 +87,6 @@ pub async fn disable_all_strategies(state: State<'_, Arc<AppState>>) -> Result<u
         format!("[全部停止] 共停用 {count} 个策略，撤销在途委托 {canceled} 笔"),
     );
     Ok(count)
-}
-
-/// All persisted strategy instances with their runtime stats (the
-/// page refreshes this after every save / enable toggle).
-#[tauri::command]
-pub async fn list_strategies(state: State<'_, Arc<AppState>>) -> Result<Vec<StrategyView>, String> {
-    let st = Arc::clone(state.inner());
-    tokio::task::spawn_blocking(move || {
-        crate::strategy::list_strategy_views(&st.db, &st.orders, &st.strategy_stats)
-    })
-    .await
-    .map_err(|e| format!("后台任务执行失败：{e}"))?
 }
 
 struct RestoreCancelOnDrop<'a> {

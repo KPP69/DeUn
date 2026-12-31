@@ -6075,6 +6075,8 @@ async fn reconcile_real_funding_payments_inner(
                     state, inst, sym_a, sym_b, ctx, empty_is_a,
                 ) {
                     state.accrued_funding_usd = total + unsettled_accrual;
+                    state.last_funding_ts_ms =
+                        Some(state.last_funding_ts_ms.unwrap_or(now).max(now));
                 }
             }
         }

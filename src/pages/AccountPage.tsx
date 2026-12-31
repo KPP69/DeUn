@@ -322,14 +322,17 @@ export default function AccountPage() {
   );
   const [pendingDelete, setPendingDelete] = useState<AccountView | null>(null);
   const [refreshing, setRefreshing] = useState(false);
+  const refreshingRef = useRef(false);
 
-  const onRefreshRef = useRef(async () => {
-    setRefreshing(true);
-    try { await fetchAll(); } finally { setRefreshing(false); }
-  });
+  const onRefreshRef = useRef(async () => {});
   onRefreshRef.current = async () => {
+    if (refreshingRef.current) return;
+    refreshingRef.current = true;
     setRefreshing(true);
-    try { await fetchAll(); } finally { setRefreshing(false); }
+    try { await fetchAll(); } finally {
+      refreshingRef.current = false;
+      setRefreshing(false);
+    }
   };
 
   const register = useShellActions((s) => s.register);

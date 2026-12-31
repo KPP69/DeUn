@@ -155,6 +155,14 @@ fn looks_like_unencoded_userinfo(segment: &str) -> bool {
     right.is_empty() || !right.bytes().all(|b| b.is_ascii_digit())
 }
 
+fn looks_like_host(segment: &str) -> bool {
+    !segment.is_empty()
+        && (segment.contains('.')
+            || segment.contains(':')
+            || segment.starts_with('[')
+            || segment.eq_ignore_ascii_case("localhost"))
+}
+
 fn redact_url_after_scheme(after_scheme: &str) -> (&str, &str) {
     let without_qf = after_scheme.split(['?', '#']).next().unwrap_or(after_scheme);
     let (authority, path) = match without_qf.find('/') {
@@ -164,10 +172,17 @@ fn redact_url_after_scheme(after_scheme: &str) -> (&str, &str) {
     if let Some(at) = authority.rfind('@') {
         return (&authority[at + 1..], path);
     }
-    if looks_like_unencoded_userinfo(authority)
-        || (authority.contains(':') && without_qf.contains('@'))
-    {
-        if let Some(at) = after_scheme.rfind('@') {
+    if let Some(at) = without_qf.rfind('@') {
+        let after_at = &without_qf[at + 1..];
+        let (candidate_host, candidate_path) = match after_at.find('/') {
+            Some(idx) => (&after_at[..idx], &after_at[idx..]),
+            None => (after_at, ""),
+        };
+        if looks_like_unencoded_userinfo(authority) || looks_like_host(candidate_host) {
+            return (candidate_host, candidate_path);
+        }
+    } else if looks_like_unencoded_userinfo(authority) {
+        if let Some(at) = after_scheme.find('@') {
             let after_at = &after_scheme[at + 1..];
             let host_and_path = after_at.split(['?', '#']).next().unwrap_or(after_at);
             return match host_and_path.find('/') {

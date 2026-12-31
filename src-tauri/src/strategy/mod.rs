@@ -1276,13 +1276,15 @@ pub fn set_strategy_enabled(
         let mut rs = crate::strategy::rotation::store::load_rotation_state(db, id);
         if rs.unreconciled_pnl {
             rs.unreconciled_pnl = false;
-            let _ = crate::strategy::rotation::store::save_rotation_state(
+            if let Err(e) = crate::strategy::rotation::store::save_rotation_state(
                 db,
                 id,
                 &rs,
                 out.record_only,
                 crate::core::util::now_ms(),
-            );
+            ) {
+                tracing::warn!("[strategy] clear unreconciled_pnl save failed for {id}: {e}");
+            }
         }
     }
     Ok(out)

@@ -641,11 +641,26 @@ impl LighterAdapter {
     }
 
     /// `GET /api/v1/accountOrders` for one client order index.
+    async fn account_orders_by_client_index_with_priority(
+        &self,
+        client_order_index: i64,
+        priority: super::rest::RequestPriority,
+    ) -> VenueResult<Value> {
+        self.authed_get_with_priority(
+            &format!(
+                "/api/v1/accountOrders?client_order_indexes={client_order_index}&account_index={}",
+                self.account_index
+            ),
+            priority,
+        )
+        .await
+    }
+
     async fn account_orders_by_client_index(&self, client_order_index: i64) -> VenueResult<Value> {
-        self.authed_get(&format!(
-            "/api/v1/accountOrders?client_order_indexes={client_order_index}&account_index={}",
-            self.account_index
-        ))
+        self.account_orders_by_client_index_with_priority(
+            client_order_index,
+            super::rest::RequestPriority::Normal,
+        )
         .await
     }
 
@@ -1122,11 +1137,21 @@ impl LighterAdapter {
                         }
                         let confirmed_gone = if let Some(cloid) = tracked_cloid.as_deref() {
                             Self::is_cancel_tx_rejected_confirmed_gone(
-                                &self.query_order_by_cloid_lighter(cloid).await,
+                                &self
+                                    .query_order_by_cloid_lighter_with_priority(
+                                        cloid,
+                                        super::rest::RequestPriority::Safety,
+                                    )
+                                    .await,
                             )
                         } else if let Ok(oid) = order_id.parse::<u64>() {
                             Self::is_cancel_tx_rejected_confirmed_gone(
-                                &self.query_order_by_oid_lighter(oid).await,
+                                &self
+                                    .query_order_by_oid_lighter_with_priority(
+                                        oid,
+                                        super::rest::RequestPriority::Safety,
+                                    )
+                                    .await,
                             )
                         } else {
                             false
@@ -1277,11 +1302,26 @@ impl LighterAdapter {
     }
 
     pub(crate) async fn query_order_by_cloid_lighter(&self, cloid: &str) -> VenueResult<OrderInfo> {
-        self.check_cool()?;
+        self.query_order_by_cloid_lighter_with_priority(
+            cloid,
+            super::rest::RequestPriority::Normal,
+        )
+        .await
+    }
+
+    async fn query_order_by_cloid_lighter_with_priority(
+        &self,
+        cloid: &str,
+        priority: super::rest::RequestPriority,
+    ) -> VenueResult<OrderInfo> {
+        match priority {
+            super::rest::RequestPriority::Safety => self.check_cool_risk_reducing()?,
+            super::rest::RequestPriority::Normal => self.check_cool()?,
+        }
         let client_order_index = sign::cloid_to_client_order_index(cloid)
             .ok_or_else(|| VenueError::rejected(UNKNOWN_OID.to_string()))?;
         let v = self
-            .account_orders_by_client_index(client_order_index)
+            .account_orders_by_client_index_with_priority(client_order_index, priority)
             .await?;
         if let Some(row) = Self::find_order_by_client_index(&v, client_order_index) {
             return Ok(self.parse_order_object(&row, cloid));
@@ -1334,7 +1374,19 @@ impl LighterAdapter {
     /// `order_index`. The `accountOrders` endpoint takes only
     /// client order indexes, so there is no direct by-oid read.
     pub(crate) async fn query_order_by_oid_lighter(&self, oid: u64) -> VenueResult<OrderInfo> {
-        self.check_cool()?;
+        self.query_order_by_oid_lighter_with_priority(oid, super::rest::RequestPriority::Normal)
+            .await
+    }
+
+    async fn query_order_by_oid_lighter_with_priority(
+        &self,
+        oid: u64,
+        priority: super::rest::RequestPriority,
+    ) -> VenueResult<OrderInfo> {
+        match priority {
+            super::rest::RequestPriority::Safety => self.check_cool_risk_reducing()?,
+            super::rest::RequestPriority::Normal => self.check_cool()?,
+        }
         let cloid = self
             .orders
             .get_by_account_oid(&self.account_id, &oid.to_string())
@@ -1347,7 +1399,7 @@ impl LighterAdapter {
                 self.account_index
             ),
         ] {
-            let v = self.authed_get(&path).await?;
+            let v = self.authed_get_with_priority(&path, priority).await?;
             for row in Self::orders_of(&v) {
                 if row
                     .get("order_index")

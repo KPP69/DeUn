@@ -149,6 +149,62 @@ fn validate_proxy_source(source: &str, url: String) -> Option<String> {
     }
 }
 
+/// Match a target `host` against a comma-separated `NO_PROXY` list.
+/// Supports `*`, exact hostnames/IPs, optional `:port` suffixes in entries,
+/// and domain suffixes (`.example.com` or `example.com`).
+pub fn host_matches_no_proxy(host: &str, no_proxy_list: &str) -> bool {
+    let norm_host = host
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if norm_host.is_empty() {
+        return false;
+    }
+    for raw_entry in no_proxy_list.split(',') {
+        let entry = raw_entry.trim();
+        if entry.is_empty() {
+            continue;
+        }
+        if entry == "*" {
+            return true;
+        }
+        let host_only = if let Some(rest) = entry.strip_prefix('[') {
+            rest.split(']').next().unwrap_or(rest)
+        } else if entry.matches(':').count() == 1 {
+            entry.split(':').next().unwrap_or(entry)
+        } else {
+            entry
+        };
+        let norm_entry = host_only.trim_end_matches('.').to_ascii_lowercase();
+        if norm_entry.is_empty() {
+            continue;
+        }
+        if let Some(suffix) = norm_entry.strip_prefix('.') {
+            if norm_host == suffix || norm_host.ends_with(&norm_entry) {
+                return true;
+            }
+        } else if norm_host == norm_entry || norm_host.ends_with(&format!(".{norm_entry}")) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Returns `true` when `NO_PROXY` / `no_proxy` instructs bypassing the proxy for `host`.
+pub fn should_bypass_proxy(host: &str) -> bool {
+    for k in ["NO_PROXY", "no_proxy"] {
+        if let Ok(v) = std::env::var(k) {
+            let v = v.trim();
+            if !v.is_empty() && host_matches_no_proxy(host, v) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Env vars, either case (reqwest checks both too; this VM's egress
 /// proxy, for example, is set in lowercase).
 fn env_proxy() -> Option<String> {

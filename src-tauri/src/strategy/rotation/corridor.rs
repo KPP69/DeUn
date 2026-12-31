@@ -191,7 +191,7 @@ pub fn compute_corridor_plan_with_config(
     }
     let min_corr = (cfg.min_corridor_pct.max(0.5) / 100.0).min(0.80);
     let close_abs = (cfg.close_corridor_pct.max(0.1) / 100.0).min(0.80);
-    let close_frac = cfg.monitor_close_fraction.clamp(0.1, 0.95);
+    let close_frac = if cfg.monitor_close_fraction.is_finite() { cfg.monitor_close_fraction.clamp(0.1, 0.95) } else { 0.85 };
     let buf = if cfg.buffer_fraction.is_finite() {
         cfg.buffer_fraction.clamp(OPEN_FEE_SLIPPAGE_BUFFER, 0.05)
     } else {

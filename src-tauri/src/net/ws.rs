@@ -168,7 +168,11 @@ pub async fn connect_ws_tagged(
     source: &str,
     tag: &str,
 ) -> Result<(WsStream, Response), String> {
-    let proxy = super::proxy::cached_proxy();
+    let proxy = super::proxy::cached_proxy().filter(|_| {
+        parse_ws_url(url)
+            .map(|(host, _, _)| !super::proxy::should_bypass_proxy(&host))
+            .unwrap_or(true)
+    });
     match connect_ws_with_proxy(url, proxy.as_deref(), timeout).await {
         Ok(v) => Ok(v),
         Err(e) => {
@@ -241,10 +245,16 @@ pub async fn connect_ws_with_proxy(
 
 fn parse_ws_url(url: &str) -> Result<(String, u16, bool), String> {
     let safe_url = || super::redact_url_for_log(url);
-    let (tls, rest) = if let Some(r) = url.strip_prefix("wss://") {
-        (true, r)
-    } else if let Some(r) = url.strip_prefix("ws://") {
-        (false, r)
+    let (tls, rest) = if url
+        .get(..6)
+        .is_some_and(|s| s.eq_ignore_ascii_case("wss://"))
+    {
+        (true, &url[6..])
+    } else if url
+        .get(..5)
+        .is_some_and(|s| s.eq_ignore_ascii_case("ws://"))
+    {
+        (false, &url[5..])
     } else {
         return Err(format!("不支持的行情地址：{}", safe_url()));
     };
@@ -354,9 +364,16 @@ async fn connect_via_proxy(
     if status.is_empty() {
         return Err("代理关闭了 CONNECT 连接".to_string());
     }
-    let status_code = status.split_whitespace().nth(1);
-    if status_code != Some("200") {
-        return Err(format!("代理拒绝 CONNECT：{}", status.trim()));
+    let mut status_parts = status.split_whitespace();
+    let http_ver = status_parts.next().unwrap_or("");
+    let status_code = status_parts.next();
+    if !(http_ver.eq_ignore_ascii_case("HTTP/1.1") || http_ver.eq_ignore_ascii_case("HTTP/1.0"))
+        || status_code != Some("200")
+    {
+        return Err(format!(
+            "代理拒绝 CONNECT：{}",
+            super::redact_url_query(status.trim())
+        ));
     }
     let mut header_bytes: usize = 0;
     let mut header_lines: usize = 0;

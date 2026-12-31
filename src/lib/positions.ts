@@ -18,7 +18,7 @@ export type PositionRow = {
   currency: string;
 };
 
-export interface DedupeLivePositionsOptions {
+interface DedupeLivePositionsOptions {
   /**
    * When explicitly provided (including `[]`), only positions belonging to
    * these accounts are kept. When `null` or `undefined` (accounts not yet

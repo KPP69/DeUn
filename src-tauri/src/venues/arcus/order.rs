@@ -283,8 +283,17 @@ fn map_order_error_inner(
                 msg
             }
         )),
+        409 | 425 => VenueError::UnknownOutcome(format!(
+            "Arcus 接口返回不确定状态 HTTP {}：{}",
+            status.as_u16(),
+            if msg.is_empty() {
+                crate::venues::common::sanitize_http_error_body(body, 200)
+            } else {
+                msg
+            }
+        )),
         _ if status.is_client_error() => VenueError::Rejected {
-            code: None,
+            code: Some(i64::from(status.as_u16())),
             msg: if !reason.is_empty() && msg.is_empty() {
                 reason.to_string()
             } else if msg.is_empty() {
@@ -2037,7 +2046,7 @@ mod tests {
         assert_eq!(
             e,
             VenueError::Rejected {
-                code: None,
+                code: Some(400),
                 msg: "quantity is not a multiple of step size".to_string(),
             }
         );
@@ -2674,7 +2683,13 @@ mod tests {
         let e_query = map_order_error(reqwest::StatusCode::NOT_FOUND, r#"{"error":"route"}"#);
         assert_eq!(e_query, VenueError::rejected(UNKNOWN_OID.to_string()));
         let e_place = map_place_order_error(reqwest::StatusCode::NOT_FOUND, r#"{"error":"route"}"#);
-        assert_eq!(e_place, VenueError::rejected("route".to_string()));
+        assert_eq!(
+            e_place,
+            VenueError::Rejected {
+                code: Some(404),
+                msg: "route".to_string(),
+            }
+        );
     }
 
     #[test]

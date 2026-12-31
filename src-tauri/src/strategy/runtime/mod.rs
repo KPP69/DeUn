@@ -877,12 +877,15 @@ async fn run_strategy_actor(
             _ = fallback.tick() => {}
         }
     }
-    let is_latest = actor_gen
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get(&inst_id)
-        .copied()
-        == Some(my_gen);
+    let is_latest = {
+        let mut gm = actor_gen.lock().unwrap_or_else(|e| e.into_inner());
+        if gm.get(&inst_id).copied() == Some(my_gen) {
+            gm.remove(&inst_id);
+            true
+        } else {
+            false
+        }
+    };
     if is_latest {
         clear_dust_state(&deps, &inst_id);
         deps.exec
@@ -1166,10 +1169,12 @@ pub async fn run(deps: RunnerDeps) {
             } else {
                 let id = inst.id.clone();
                 let next_gen = {
+                    static NEXT_ACTOR_GEN: std::sync::atomic::AtomicU64 =
+                        std::sync::atomic::AtomicU64::new(1);
+                    let g = NEXT_ACTOR_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     let mut gm = actor_gen.lock().unwrap_or_else(|e| e.into_inner());
-                    let g = gm.entry(id.clone()).or_insert(0);
-                    *g = g.saturating_add(1);
-                    *g
+                    gm.insert(id.clone(), g);
+                    g
                 };
                 let (tx, rx) = tokio::sync::watch::channel(Some(inst));
                 let deps_c = Arc::clone(&deps);
@@ -1189,10 +1194,6 @@ pub async fn run(deps: RunnerDeps) {
                 false
             }
         });
-        {
-            let mut gm = actor_gen.lock().unwrap_or_else(|e| e.into_inner());
-            gm.retain(|id, _| active_ids.contains(id) || actors.contains_key(id));
-        }
     }
     for (_, tx) in actors.drain() {
         let _ = tx.send(None);

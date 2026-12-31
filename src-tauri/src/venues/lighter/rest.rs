@@ -617,9 +617,16 @@ impl LighterAdapter {
         }
     }
 
-    pub(crate) async fn authed_get(&self, path: &str) -> VenueResult<Value> {
-        self.check_cool()?;
-        self.acquire_rest_budget(RequestPriority::Normal)?;
+    pub(crate) async fn authed_get_with_priority(
+        &self,
+        path: &str,
+        priority: RequestPriority,
+    ) -> VenueResult<Value> {
+        match priority {
+            RequestPriority::Safety => self.check_cool_risk_reducing()?,
+            RequestPriority::Normal => self.check_cool()?,
+        }
+        self.acquire_rest_budget(priority)?;
         let token = self
             .signer
             .auth_token_async()
@@ -631,6 +638,11 @@ impl LighterAdapter {
                 .await
                 .map_err(VenueError::transport)?;
         self.json_body(resp).await
+    }
+
+    pub(crate) async fn authed_get(&self, path: &str) -> VenueResult<Value> {
+        self.authed_get_with_priority(path, RequestPriority::Normal)
+            .await
     }
     /// One public GET (nextNonce, orderBookDetails, trades) with explicit priority lane.
     pub(crate) async fn get_json_read_with_priority(

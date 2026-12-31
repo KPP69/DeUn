@@ -88,7 +88,7 @@
   1. **紧急走廊 / 敞口失衡（最高优先）**：强平走廊触及自动软平仓线（`closeCorridorPct`）或双腿名义敞口失衡时立即平仓，不受锁仓或结算延迟约束；
   2. **费率反转快撤**：持仓方向资金费率差反转时**绕过自动最小持仓锁**，快速平仓止损；
   3. **结算前延迟平仓（Settlement-Aware Defer）**：在交易所 `next_funding_time_ms` 资金费率结算前 `5m` 内且当前仍保持正向持仓收益（positive carry）时，自动延迟非紧急平仓直至结算落袋后再评估；
-  4. **硬风控与自适应平仓**：包含 4 项硬退出（**强平走廊触发**、**逆向基差止损 `adverse_basis_stop`**、**负费率紧急快撤 `negative_funding`**、**15 秒上限迁移切换 `migration_switch`**），外加 **24 小时低收益保本逃生（`stale_yield_escape`）** 与常规 **浮盈止盈（`take_profit`）**。
+  4. **硬风控与自适应平仓**：包含 4 项硬退出（**强平走廊触发**、**逆向基差止损 `adverse_basis_stop`**、**负费率紧急快撤 `negative_funding`**、**15 秒上限迁移切换 `migration_switch`**），外加 **5 小时低收益保本逃生（`stale_yield_escape`）** 与常规 **浮盈止盈（`take_profit`）**。
   - **可逆平仓回退（`RevertClosingToHolding`）**：非紧急 `Closing` 在平仓前 L2 复核不再满足退出条件时，可无损回退至 `Holding` 并完整保留 `opened_at_ms`、`accrued_funding_usd`、`entry_fee_usd` 与 `cycle_count`，同时记录 15 秒自愿退出冷却（`last_revert_ms`，冷却期内仅允许安全退出，防止临界点高频往返抖动）；紧急 `Closing`（`close_urgent == true`）**绝不回退**。
 - **`Idle` 持续 Top-K 预热与按需盘口订阅（`src-tauri/src/strategy/rotation/exec.rs` & `src-tauri/src/strategy/rotation/timing.rs`）**：
   - 策略处于 `Idle` 空仓巡检期时，持续对综合排序 Top-K 候选标的按需订阅双所公开盘口（public order book）并同步灌入 `BasisMidlineRing` 预热，避免选中头部标的时才冷启动等待基差中线就绪。

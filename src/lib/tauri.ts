@@ -22,7 +22,6 @@ import type {
   PairSignalBundle,
   StrategyPair,
   StrategyPairView,
-  StrategyView,
   StrategyInstance,
   StrategyRecord,
   SaveRotationStrategyInput,
@@ -132,7 +131,6 @@ export const api = {
     invoke<TodayTradingSummary>("get_today_trading_summary", { startMs }),
 
   // Strategies & AB-leg Pair Containers
-  listStrategies: () => invoke<StrategyView[]>("list_strategies"),
   listStrategyPairs: () => invoke<StrategyPairView[]>("list_strategy_pairs"),
   createStrategyPair: (legA: LegRef, legB: LegRef) =>
     invoke<StrategyPair>("create_strategy_pair", { legA, legB }),

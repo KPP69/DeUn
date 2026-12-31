@@ -47,7 +47,7 @@ base64 = "0.22"
 num-bigint = "0.4"
 subtle = "2.6"
 zeroize = "1"
-# Phase 5A §3: strict order precision (pure Rust, no C deps). `macros` (`dec!`)
+# Strict order precision (pure Rust, no C deps). `macros` (`dec!`)
 # is test-only and lives under [dev-dependencies].
 rust_decimal = "1"
 

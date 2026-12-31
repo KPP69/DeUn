@@ -1101,3 +1101,105 @@ fn audit10_redact_url_handles_numeric_prefix_slash_password() {
         "http://127.0.0.1:7897/v1"
     );
 }
+
+/// Audit11 A4-01: URL redaction preserves `host:port/@handle` paths, redacts
+/// unencoded-slash userinfo, and never searches for `@` past `?` or `#`.
+#[test]
+fn audit11_redact_url_edge_cases() {
+    use deun_lib::net::redact_url_for_log;
+    assert_eq!(
+        redact_url_for_log("https://example.com:443/@username/feed"),
+        "https://example.com:443/@username/feed"
+    );
+    assert_eq!(
+        redact_url_for_log("http://my/secret/token@127.0.0.1:7897"),
+        "http://127.0.0.1:7897"
+    );
+    assert_eq!(
+        redact_url_for_log("http://alice:p/ss@127.0.0.1:7897/path?email=u@evil.com"),
+        "http://127.0.0.1:7897/path"
+    );
+    assert_eq!(
+        redact_url_for_log("https://example.com/path?email=u@evil.com"),
+        "https://example.com/path"
+    );
+}
+
+/// Audit11 A4-02: NO_PROXY bypass matching handles wildcard, exact hosts,
+/// domain suffixes, ports, and IPv6 literals.
+#[test]
+fn audit11_no_proxy_bypass_matching() {
+    use deun_lib::net::proxy::host_matches_no_proxy;
+    assert!(host_matches_no_proxy("api.example.com", "*"));
+    assert!(host_matches_no_proxy("localhost", "localhost,127.0.0.1"));
+    assert!(host_matches_no_proxy("sub.internal.local", ".internal.local"));
+    assert!(host_matches_no_proxy("internal.local", ".internal.local"));
+    assert!(host_matches_no_proxy("ws.exchange.io", "exchange.io:443"));
+    assert!(host_matches_no_proxy("::1", "[::1]:8080"));
+    assert!(!host_matches_no_proxy("evil-internal.local", ".internal.local"));
+    assert!(!host_matches_no_proxy("api.hyperliquid.xyz", "localhost,127.0.0.1,.corp.local"));
+}
+
+/// Audit11 A3-07: Arcus HTTP 409/425 map to UnknownOutcome and 4xx Rejected preserves HTTP code.
+#[test]
+fn audit11_arcus_error_mapping_409_425_unknown_and_4xx_code() {
+    use deun_lib::core::error::VenueError;
+    use deun_lib::venues::arcus::order::map_order_error;
+
+    let e409 = map_order_error(reqwest::StatusCode::CONFLICT, r#"{"message":"conflict"}"#);
+    assert!(
+        matches!(e409, VenueError::UnknownOutcome(_)),
+        "HTTP 409 must map to UnknownOutcome, got {e409:?}"
+    );
+    let e425 = map_order_error(reqwest::StatusCode::TOO_EARLY, r#"{"message":"too early"}"#);
+    assert!(
+        matches!(e425, VenueError::UnknownOutcome(_)),
+        "HTTP 425 must map to UnknownOutcome, got {e425:?}"
+    );
+    let e400 = map_order_error(reqwest::StatusCode::BAD_REQUEST, r#"{"message":"bad qty"}"#);
+    assert!(
+        matches!(e400, VenueError::Rejected { code: Some(400), .. }),
+        "HTTP 400 must preserve code=Some(400), got {e400:?}"
+    );
+}
+
+/// Audit11 A2-03: Non-finite maker/taker fee inputs fail closed (return None)
+/// instead of silently coercing to zero fee.
+#[test]
+fn audit11_funding_non_finite_fee_fails_closed() {
+    use deun_lib::strategy::funding::{evaluate_funding, FundingLegInput, MakerFeeRole};
+    let good = FundingLegInput {
+        rate_raw: Some(0.0005),
+        next_rate_raw: None,
+        interval_hours: Some(1.0),
+        taker_fee: 0.0005,
+        maker_fee: 0.0002,
+    };
+    let nan_fee = FundingLegInput {
+        rate_raw: Some(-0.0005),
+        next_rate_raw: None,
+        interval_hours: Some(1.0),
+        taker_fee: f64::NAN,
+        maker_fee: f64::NAN,
+    };
+    assert!(
+        evaluate_funding(&good, &nan_fee, MakerFeeRole::None, 240.0).is_none(),
+        "NaN fee must fail closed (None), never coerce to zero fee"
+    );
+}
+
+/// Audit11 A1-04 & A2-01: Static guards ensuring cancel_order Rejected does not
+/// swallow live PartiallyFilled orders and runtime actor_gen is globally monotonic.
+#[test]
+fn audit11_cancel_rejected_and_monotonic_actor_gen_guards() {
+    let exec_src = std::fs::read_to_string("src/execution/mod.rs").expect("execution/mod.rs");
+    assert!(
+        !exec_src.contains("updated.status.is_terminal() || updated.filled_quantity > 0.0"),
+        "cancel_order Rejected branch must not treat live PartiallyFilled as Ok"
+    );
+    let rt_src = std::fs::read_to_string("src/strategy/runtime/mod.rs").expect("runtime/mod.rs");
+    assert!(
+        rt_src.contains("static NEXT_ACTOR_GEN:"),
+        "runtime must use globally monotonic NEXT_ACTOR_GEN"
+    );
+}

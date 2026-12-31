@@ -296,8 +296,8 @@ pub fn validate_pre_trade_notional(
 /// live-synced accounts.
 ///
 /// - `reduce_only == true` always passes (never blocks de-risking or flattening).
-/// - When `live` is `Some(l)` and `!reduce_only`, the available budget
-///   (`available_usd.unwrap_or(equity_usd)`) must be finite and strictly positive,
+/// - When `live` is `Some(l)` and `!reduce_only`, `available_usd` must be `Some`,
+///   finite, and strictly positive (fail-closed; no `equity_usd` fallback),
 ///   and `quantity * price <= budget * eff_lev * (1.0 + 1e-6)` where `eff_lev` is
 ///   `leverage` if `> 0`, else conservative fallback `5.0`.
 pub fn validate_pre_trade_margin_cap(
@@ -1865,38 +1865,68 @@ pub async fn bump_and_flatten_leg(
     .await
 }
 
-/// Cancel a non-terminal TPSL leg during pair compensation, optionally logging a
-/// sanitized warning with `warn_context` if the cancel fails.
+/// Cancel a non-terminal TPSL leg during pair compensation, verifying terminal status,
+/// waking background sync on failure/non-terminal outcome, and returning an unconfirmed
+/// leg summary when rollback could not be confirmed.
 async fn compensate_cancel_leg(
     deps: &ExecDeps,
+    adapter: &dyn ExchangeAdapter,
     exchange_id: &str,
     order: &OrderInfo,
     warn_context: Option<&str>,
-) {
-    if order.status.is_terminal() {
-        return;
+) -> Option<String> {
+    let current = deps
+        .orders
+        .get(&order.client_order_id)
+        .unwrap_or_else(|| order.clone());
+    if current.status.is_terminal() {
+        return None;
     }
-    if let Err(cancel_err) = cancel_order(
+    let short_id = crate::core::util::short_id(&current.client_order_id);
+    match cancel_order(
         deps,
-        &order.account_id,
-        &order.client_order_id,
-        &order.symbol,
+        &current.account_id,
+        &current.client_order_id,
+        &current.symbol,
     )
     .await
     {
-        if let Some(ctx) = warn_context {
-            log(
-                deps,
-                "warn",
-                format!(
-                    "[TPSL] {} {} {ctx}({})失败：{}",
-                    deps.bus
-                        .account_tag_with_exchange(&order.account_id, exchange_id),
-                    order.symbol,
-                    crate::core::util::short_id(&order.client_order_id),
-                    crate::core::util::sanitize_error(&cancel_err),
-                ),
-            );
+        Ok(updated) if updated.status.is_terminal() => None,
+        Ok(updated) => {
+            if let Some(ctx) = warn_context {
+                log(
+                    deps,
+                    "warn",
+                    format!(
+                        "[TPSL] {} {} {ctx}({})未确认终结（状态：{:?}）",
+                        deps.bus
+                            .account_tag_with_exchange(&current.account_id, exchange_id),
+                        current.symbol,
+                        short_id,
+                        updated.status,
+                    ),
+                );
+            }
+            adapter.wake_sync();
+            Some(format!("{short_id}(状态:{:?})", updated.status))
+        }
+        Err(cancel_err) => {
+            if let Some(ctx) = warn_context {
+                log(
+                    deps,
+                    "warn",
+                    format!(
+                        "[TPSL] {} {} {ctx}({})失败：{}",
+                        deps.bus
+                            .account_tag_with_exchange(&current.account_id, exchange_id),
+                        current.symbol,
+                        short_id,
+                        crate::core::util::sanitize_error(&cancel_err),
+                    ),
+                );
+            }
+            adapter.wake_sync();
+            Some(format!("{short_id}(撤单失败)"))
         }
     }
 }
@@ -1967,8 +1997,13 @@ pub async fn place_position_tpsl_pair(
         let sl_cur = deps.orders.get(&sl.client_order_id).unwrap_or(sl);
         if !tpsl_leg_resting(sl_cur.status) {
             let sl_ctx = format!("止损腿未确认生效({:?})后补偿撤单", sl_cur.status);
-            compensate_cancel_leg(deps, &exchange_id, &sl_cur, Some(&sl_ctx)).await;
-            return Err(format!("止损腿未确认生效（状态：{:?}）", sl_cur.status));
+            let failed =
+                compensate_cancel_leg(deps, adapter.as_ref(), &exchange_id, &sl_cur, Some(&sl_ctx))
+                    .await;
+            let suffix = failed
+                .map(|f| format!("；回滚撤单未确认：{f}"))
+                .unwrap_or_default();
+            return Err(format!("止损腿未确认生效（状态：{:?}）{suffix}", sl_cur.status));
         }
         match place_order(deps, tp_intent).await {
             Ok(tp) => {
@@ -1982,12 +2017,22 @@ pub async fn place_position_tpsl_pair(
                 }
                 let sl_ctx = format!("止盈腿状态异常({:?})后补偿撤单止损腿", tp_cur.status);
                 let tp_ctx = format!("双腿保护校验失败(SL:{:?}/TP:{:?})后补偿撤单止盈腿", sl_latest.status, tp_cur.status);
-                compensate_cancel_leg(deps, &exchange_id, &sl_latest, Some(&sl_ctx)).await;
-                compensate_cancel_leg(deps, &exchange_id, &tp_cur, Some(&tp_ctx)).await;
-                return Err(if !tpsl_leg_resting(sl_latest.status) && tpsl_leg_resting(tp_cur.status) {
-                    format!("止损腿在止盈下单期间失效（状态：{:?}）", sl_latest.status)
+                let mut failed_legs = Vec::new();
+                if let Some(f) = compensate_cancel_leg(deps, adapter.as_ref(), &exchange_id, &sl_latest, Some(&sl_ctx)).await {
+                    failed_legs.push(format!("SL:{f}"));
+                }
+                if let Some(f) = compensate_cancel_leg(deps, adapter.as_ref(), &exchange_id, &tp_cur, Some(&tp_ctx)).await {
+                    failed_legs.push(format!("TP:{f}"));
+                }
+                let suffix = if failed_legs.is_empty() {
+                    String::new()
                 } else {
-                    format!("止盈腿未确认生效（状态：{:?}，止损腿状态：{:?}）", tp_cur.status, sl_latest.status)
+                    format!("；回滚撤单未确认：{}", failed_legs.join(", "))
+                };
+                return Err(if !tpsl_leg_resting(sl_latest.status) && tpsl_leg_resting(tp_cur.status) {
+                    format!("止损腿在止盈下单期间失效（状态：{:?}）{suffix}", sl_latest.status)
+                } else {
+                    format!("止盈腿未确认生效（状态：{:?}，止损腿状态：{:?}）{suffix}", tp_cur.status, sl_latest.status)
                 });
             }
             Err(tp_err) => {
@@ -1995,14 +2040,18 @@ pub async fn place_position_tpsl_pair(
                     .orders
                     .get(&sl_cur.client_order_id)
                     .unwrap_or(sl_cur);
-                compensate_cancel_leg(
+                let failed = compensate_cancel_leg(
                     deps,
+                    adapter.as_ref(),
                     &exchange_id,
                     &sl_latest,
                     Some("止盈腿下单失败后补偿撤单止损腿"),
                 )
                 .await;
-                return Err(tp_err);
+                let suffix = failed
+                    .map(|f| format!("；止损腿回滚撤单未确认：{f}"))
+                    .unwrap_or_default();
+                return Err(format!("{tp_err}{suffix}"));
             }
         }
     }
@@ -2365,7 +2414,7 @@ async fn try_cleanup_zombie_submitted(
     let is_flat_tpsl_cleanup = label == "撤单清理"
         && (updated.is_position_tpsl || updated.tpsl.is_some())
         && deps.sync.get_live(account_id).is_some_and(|l| {
-            !l.positions.iter().any(|p| p.symbol == symbol && p.qty.abs() > 1e-12)
+            !l.positions.iter().any(|p| p.symbol.eq_ignore_ascii_case(symbol) && (!p.qty.is_finite() || p.qty.abs() > 1e-12))
         });
     let reason = if is_flat_tpsl_cleanup {
         "仓位已平，保护单已随平仓自动撤销并清理".to_string()
@@ -2562,7 +2611,7 @@ pub async fn cancel_order(
                 )
                 .await
                 {
-                    if updated.filled_quantity > 0.0 {
+                    if updated.filled_quantity.is_finite() && updated.filled_quantity > 0.0 {
                         if updated.average_fill_price.is_none() {
                             if let Some(vwap) = deps.orders.real_fill_vwap(&updated.client_order_id) {
                                 updated.average_fill_price = Some(vwap);
@@ -2693,7 +2742,7 @@ pub async fn cancel_order(
                 {
                     return Ok(failed);
                 }
-                if updated.status.is_terminal() || updated.filled_quantity > 0.0 {
+                if updated.status.is_terminal() {
                     return Ok(updated);
                 }
             }
