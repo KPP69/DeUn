@@ -1545,11 +1545,13 @@ fn finalize_flatten_summary(
     total_filled: f64,
     priced_filled: f64,
     total_notional: f64,
+    remaining_qty: f64,
 ) -> OrderInfo {
     if total_filled > 0.0 {
         summary.filled_quantity = total_filled;
         summary.average_fill_price = (priced_filled > 0.0).then_some(total_notional / priced_filled);
     }
+    summary.remaining_quantity = remaining_qty;
     summary
 }
 
@@ -1697,7 +1699,7 @@ pub async fn flatten_leg_with_steps_detailed(
                         remaining_qty: rem_now,
                         min_notional_rejected: false,
                     })?;
-                    return Ok(finalize_flatten_summary(summary, total_filled, priced_filled, total_notional));
+                    return Ok(finalize_flatten_summary(summary, total_filled, priced_filled, total_notional, rem_now));
                 }
             }
             Err(e) => {
@@ -1718,7 +1720,7 @@ pub async fn flatten_leg_with_steps_detailed(
     let rem_final = remaining_dec.to_f64().unwrap_or(0.0);
     if crate::core::precision::is_order_flat(rem_final, step_size) {
         if let Some(summary) = last_order {
-            return Ok(finalize_flatten_summary(summary, total_filled, priced_filled, total_notional));
+            return Ok(finalize_flatten_summary(summary, total_filled, priced_filled, total_notional, rem_final));
         }
     }
     Err(FlattenAttemptErr {

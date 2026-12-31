@@ -1685,8 +1685,8 @@ mod tests {
         assert!(!e.pre_send());
         // NOTE: a 200 with a non-200 code in the body (e.g. 20001
         // auth missing) is NOT map_order_error's job — the HTTP
-        // layer's ensure_code_ok (rest.rs) rejects it. See the
-        // ensure_code_ok test there.
+        // layer's check_code_ok (rest.rs) rejects it. See the
+        // check_code_ok test there.
     }
 
     #[test]

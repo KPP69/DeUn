@@ -532,39 +532,6 @@ impl LighterAdapter {
         VenueError::Rejected { code, msg }
     }
 
-    /// The `{code, message}` envelope (pure static classifier for read/tests).
-    #[cfg(test)]
-    fn ensure_code_ok(v: &Value) -> VenueResult<()> {
-        match v.get("code").and_then(|c| c.as_i64()) {
-            Some(200) | None => Ok(()),
-            Some(code) => {
-                let msg = v["message"]
-                    .as_str()
-                    .unwrap_or("Lighter 接口返回错误")
-                    .to_string();
-                let lower = msg.to_ascii_lowercase();
-                if matches!(code, 418 | 429 | 23000)
-                    || lower.contains("too many requests")
-                    || lower.contains("rate limit")
-                {
-                    Err(VenueError::RateLimited {
-                        code: Some(code),
-                        msg,
-                    })
-                } else if matches!(code, 408 | 409 | 425 | 500..=599) {
-                    Err(VenueError::transport(format!(
-                        "Lighter 接口返回异常状态（code {code}：{msg}）"
-                    )))
-                } else {
-                    Err(VenueError::Rejected {
-                        code: Some(code),
-                        msg,
-                    })
-                }
-            }
-        }
-    }
-
     /// The `{code, message}` envelope with cool-down & write-path 5xx `UnknownOutcome`.
     fn check_code_ok(&self, v: &Value, is_write: bool) -> VenueResult<()> {
         match v.get("code").and_then(|c| c.as_i64()) {
@@ -1035,11 +1002,12 @@ mod tests {
     }
 
     #[test]
-    fn ensure_code_ok_rejects_the_auth_missing_envelope() {
+    fn check_code_ok_rejects_the_auth_missing_envelope() {
         // 20001: the order reads need an auth token (verified live
         // 2026-11-28) — a 200 HTTP with this code is a rejection.
+        let adapter = test_adapter();
         let v = serde_json::json!({"code":20001,"message":"invalid param : auth query param and Authorization header are empty"});
-        let e = LighterAdapter::ensure_code_ok(&v).unwrap_err();
+        let e = adapter.check_code_ok(&v, false).unwrap_err();
         assert!(
             matches!(
                 e,
@@ -1052,8 +1020,8 @@ mod tests {
         );
         assert!(e.pre_send());
         // code 200 passes; a missing code passes.
-        assert!(LighterAdapter::ensure_code_ok(&serde_json::json!({"code":200})).is_ok());
-        assert!(LighterAdapter::ensure_code_ok(&serde_json::json!({})).is_ok());
+        assert!(adapter.check_code_ok(&serde_json::json!({"code":200}), false).is_ok());
+        assert!(adapter.check_code_ok(&serde_json::json!({}), false).is_ok());
     }
 
     #[test]

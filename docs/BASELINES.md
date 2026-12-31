@@ -6,7 +6,7 @@
 | --- | --- | --- |
 | 前端单测 | 0 失败、单次 ≤ 30s（当前 `206` tests） | `npm test` |
 | 前端体积 | 主 JS gzip ≤ 120 kB（当前 `87.60 kB`）· CSS ≤ 12 kB（`7.68 kB`） | `scripts/check-bundle-budget.mjs` |
-| 后端检查 | 0 失败、Clippy `-D warnings` 0 警告（lib + `gates` + `formal_invariants` + `integration` + `audit_remediation_regressions` + `perf_stress` 全绿，以实跑结果为准） | `cargo test --lib --tests` / `cargo clippy` |
+| 后端检查 | 0 失败、Clippy `-D warnings` 0 警告（lib + `gates` + `formal_invariants` + `integration` + `audit_remediation_regressions` + `perf_stress` 全绿，以实跑结果为准） | `cargo test --locked --manifest-path src-tauri/Cargo.toml` / `cargo clippy --locked --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings` |
 | SQLite 并发写 | 0 丢写、0 原子回滚失败 | `writer_tx_tests` |
 
 ## 二、可复现验证命令

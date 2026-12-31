@@ -169,7 +169,7 @@ fn read_regular_file_checked(
     path: &Path,
     tighten_0600: bool,
     label: &str,
-) -> VaultResult<Vec<u8>> {
+) -> VaultResult<zeroize::Zeroizing<Vec<u8>>> {
     use std::io::Read;
     #[cfg(unix)]
     {
@@ -178,6 +178,12 @@ fn read_regular_file_checked(
                 return Err(VaultError::Io(std::io::Error::new(
                     std::io::ErrorKind::InvalidInput,
                     format!("refusing to read {label} through symlink"),
+                )));
+            }
+            if !meta.file_type().is_file() {
+                return Err(VaultError::Io(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("refusing to read non-regular {label} file"),
                 )));
             }
         }
@@ -201,21 +207,18 @@ fn read_regular_file_checked(
     }
     #[cfg(not(unix))]
     let _ = tighten_0600;
-    let mut bytes = Vec::new();
+    let mut bytes = zeroize::Zeroizing::new(Vec::new());
     file.read_to_end(&mut bytes)?;
     Ok(bytes)
 }
 
 fn read_key_file(path: &Path) -> VaultResult<zeroize::Zeroizing<[u8; KEY_LEN]>> {
-    let mut bytes = read_regular_file_checked(path, true, "vault key")?;
+    let bytes = read_regular_file_checked(path, true, "vault key")?;
     if bytes.len() != KEY_LEN {
-        let len = bytes.len();
-        zeroize_bytes(&mut bytes);
-        return Err(VaultError::InvalidKeyLength(len));
+        return Err(VaultError::InvalidKeyLength(bytes.len()));
     }
     let mut key = zeroize::Zeroizing::new([0u8; KEY_LEN]);
     key.copy_from_slice(&bytes);
-    zeroize_bytes(&mut bytes);
     Ok(key)
 }
 

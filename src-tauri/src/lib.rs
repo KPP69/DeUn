@@ -315,11 +315,14 @@ pub fn run() {
                             ))
                         }
                     };
-                    let (initial, mut last_override) =
+                    let (initial, initial_override) =
                         poll_proxy().await.unwrap_or((None, None));
                     crate::net::proxy::set_cached_proxy(initial.clone());
-                    crate::net::proxy::set_cached_proxy_override(last_override.clone());
-                    let mut watcher = crate::net::proxy::OsProxyWatcherState::new(initial.clone());
+                    crate::net::proxy::set_cached_proxy_override(initial_override.clone());
+                    let mut watcher = crate::net::proxy::OsProxyWatcherState::new_with_override(
+                        initial.clone(),
+                        initial_override,
+                    );
                     let mut active_proxy = initial;
                     let started = std::time::Instant::now();
                     let mut tick = tokio::time::interval(Duration::from_secs(3));
@@ -334,23 +337,23 @@ pub fn run() {
                                     continue;
                                 };
                                 let now_ms = started.elapsed().as_millis() as u64;
-                                let proxy_switched = watcher.observe(current, now_ms);
-                                let override_changed = current_override != last_override;
-                                if proxy_switched.is_some() || override_changed {
-                                    if let Some(ref switched) = proxy_switched {
-                                        active_proxy = switched.clone();
-                                        crate::net::proxy::set_cached_proxy(active_proxy.clone());
-                                    }
-                                    if override_changed {
-                                        last_override = current_override;
-                                        crate::net::proxy::set_cached_proxy_override(
-                                            last_override.clone(),
-                                        );
-                                    }
+                                if let Some(change) =
+                                    watcher.observe_with_override(current.clone(), current_override.clone(), now_ms)
+                                {
+                                    active_proxy = change.proxy.clone();
+                                    crate::net::proxy::set_cached_proxy(active_proxy.clone());
+                                    crate::net::proxy::set_cached_proxy_override(
+                                        change.proxy_override.clone(),
+                                    );
                                     let st = state.clone();
                                     let label = crate::net::proxy::format_os_proxy_label(
                                         active_proxy.as_deref(),
                                     );
+                                    let reason = if change.proxy_changed {
+                                        format!("检测到系统网络切换为 {label}")
+                                    } else {
+                                        format!("检测到系统代理绕过名单变更（当前 {label}）")
+                                    };
                                     match tokio::task::spawn_blocking(move || {
                                         crate::net::reset_http_client();
                                         st.streams.reconnect_all();
@@ -362,14 +365,16 @@ pub fn run() {
                                         Ok(()) => state.bus.log(
                                             "info",
                                             "系统",
-                                            format!("检测到系统网络切换为 {label}，已自动重连"),
+                                            format!("{reason}，已自动重连"),
                                         ),
                                         Err(e) => state.bus.log(
                                             "warn",
                                             "系统",
-                                            format!("检测到系统网络切换为 {label}，但自动重连异常：{e}"),
+                                            format!("{reason}，但自动重连异常：{e}"),
                                         ),
                                     }
+                                } else if active_proxy.is_none() && current.is_none() {
+                                    crate::net::proxy::set_cached_proxy_override(current_override);
                                 }
                             }
                         }

@@ -87,20 +87,35 @@ pub fn format_os_proxy_label(proxy: Option<&str>) -> String {
 /// two consecutive identical readings before re-triggering reconnects.
 pub(crate) const FLAP_DEBOUNCE_WINDOW_MS: u64 = 10_000;
 
+/// Committed change emitted by [`OsProxyWatcherState::observe_with_override`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OsProxyChange {
+    pub proxy: Option<String>,
+    pub proxy_override: Option<String>,
+    pub proxy_changed: bool,
+    pub override_changed: bool,
+}
+
 /// Pure, testable state machine for the 3s OS proxy watcher.
 /// Normal switches fire immediately on the first tick; rapid flapping within
 /// [`FLAP_DEBOUNCE_WINDOW_MS`] requires 2 consecutive identical samples.
 #[derive(Debug, Clone)]
 pub struct OsProxyWatcherState {
     last_applied: Option<String>,
+    last_override: Option<String>,
     last_switch_ms: Option<u64>,
-    pending_candidate: Option<Option<String>>,
+    pending_candidate: Option<(Option<String>, Option<String>)>,
 }
 
 impl OsProxyWatcherState {
     pub fn new(initial: Option<String>) -> Self {
+        Self::new_with_override(initial, None)
+    }
+
+    pub fn new_with_override(initial: Option<String>, initial_override: Option<String>) -> Self {
         Self {
             last_applied: initial,
+            last_override: initial_override,
             last_switch_ms: None,
             pending_candidate: None,
         }
@@ -109,29 +124,52 @@ impl OsProxyWatcherState {
     /// Observe a newly polled OS proxy value at monotonic `now_ms`.
     /// Returns `Some(new_proxy)` when a reconnect should be triggered.
     pub fn observe(&mut self, current: Option<String>, now_ms: u64) -> Option<Option<String>> {
-        if current == self.last_applied {
+        let ov = self.last_override.clone();
+        self.observe_with_override(current, ov, now_ms)
+            .map(|change| change.proxy)
+    }
+
+    /// Observe both OS proxy URL and `ProxyOverride` under the same flap debounce window.
+    /// Override-only changes while in direct mode (`current.is_none()`) sync silently without
+    /// triggering unnecessary reconnects.
+    pub fn observe_with_override(
+        &mut self,
+        current: Option<String>,
+        current_override: Option<String>,
+        now_ms: u64,
+    ) -> Option<OsProxyChange> {
+        let proxy_diff = current != self.last_applied;
+        let effective_override_diff = current.is_some() && current_override != self.last_override;
+        if !proxy_diff && !effective_override_diff {
+            self.last_override = current_override;
             self.pending_candidate = None;
             return None;
         }
+        let candidate = (current, current_override);
         let in_flap_window = self
             .last_switch_ms
             .is_some_and(|t| now_ms.saturating_sub(t) < FLAP_DEBOUNCE_WINDOW_MS);
         if in_flap_window {
-            if self.pending_candidate.as_ref() == Some(&current) {
+            if self.pending_candidate.as_ref() == Some(&candidate) {
                 self.pending_candidate = None;
-                self.last_applied = current.clone();
-                self.last_switch_ms = Some(now_ms);
-                Some(current)
             } else {
-                self.pending_candidate = Some(current);
-                None
+                self.pending_candidate = Some(candidate);
+                return None;
             }
         } else {
             self.pending_candidate = None;
-            self.last_applied = current.clone();
-            self.last_switch_ms = Some(now_ms);
-            Some(current)
         }
+        let (new_proxy, new_override) = candidate;
+        let override_changed = new_override != self.last_override;
+        self.last_applied = new_proxy.clone();
+        self.last_override = new_override.clone();
+        self.last_switch_ms = Some(now_ms);
+        Some(OsProxyChange {
+            proxy: new_proxy,
+            proxy_override: new_override,
+            proxy_changed: proxy_diff,
+            override_changed,
+        })
     }
 }
 
@@ -341,6 +379,8 @@ pub fn host_matches_no_proxy(host: &str, port: Option<u16>, no_proxy_list: &str)
             if let Some((h, after_bracket)) = rest.split_once(']') {
                 if after_bracket.is_empty() {
                     (h, None)
+                } else if after_bracket.starts_with('/') {
+                    (entry, None)
                 } else if let Some(p_str) = after_bracket.strip_prefix(':') {
                     match p_str.parse::<u16>().ok().filter(|&p| p > 0) {
                         Some(p) => (h, Some(p)),

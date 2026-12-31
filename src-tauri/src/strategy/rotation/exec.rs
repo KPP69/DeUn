@@ -1888,6 +1888,13 @@ pub async fn tick_rotation_strategy(
                 .find(|r| r.symbol.eq_ignore_ascii_case(&base_sym));
             if let Some(cr) = cur_row {
                 cache.with_slot_mut(&inst.id, |slot| {
+                    if slot
+                        .last_cur_row
+                        .as_ref()
+                        .is_none_or(|prev| !prev.symbol.eq_ignore_ascii_case(&cr.symbol))
+                    {
+                        slot.last_effective_elastic_tp_bps = None;
+                    }
                     slot.last_cur_row = Some(cr.clone());
                 });
             }

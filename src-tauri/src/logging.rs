@@ -205,9 +205,24 @@ impl Write for AsyncLogWriter {
 /// a dedicated non-blocking background thread (`deun-logger`). Safe to call
 /// once at startup; a second call is a no-op. Never panics.
 pub fn init(log_dir: &Path) {
+    if LOG_TX.get().is_some() {
+        return;
+    }
     let (tx, rx) = sync_channel::<LogMsg>(LOG_CHANNEL_CAPACITY);
-    let _ = LOG_TX.set(tx.clone());
     let dropped = Arc::new(AtomicU64::new(0));
+    if tracing_subscriber::fmt()
+        .with_writer(AsyncLogMaker {
+            tx: tx.clone(),
+            dropped,
+        })
+        .with_ansi(false)
+        .with_env_filter("warn,deun_lib=info")
+        .try_init()
+        .is_err()
+    {
+        return;
+    }
+    let _ = LOG_TX.set(tx);
     let dir = log_dir.to_path_buf();
     let _ = std::thread::Builder::new()
         .name("deun-logger".into())
@@ -239,11 +254,28 @@ pub fn init(log_dir: &Path) {
                 }
             }
         });
-    let _ = tracing_subscriber::fmt()
-        .with_writer(AsyncLogMaker { tx, dropped })
-        .with_ansi(false)
-        .with_env_filter("warn,deun_lib=info")
-        .try_init();
+}
+
+fn flush_sender_best_effort(tx: &SyncSender<LogMsg>, timeout: std::time::Duration) -> bool {
+    let deadline = std::time::Instant::now() + timeout;
+    let (ack_tx, ack_rx) = sync_channel::<()>(1);
+    let mut msg = LogMsg::Flush(ack_tx);
+    loop {
+        match tx.try_send(msg) {
+            Ok(()) => break,
+            Err(std::sync::mpsc::TrySendError::Full(returned)) => {
+                let now = std::time::Instant::now();
+                if now >= deadline {
+                    return false;
+                }
+                msg = returned;
+                std::thread::sleep(std::time::Duration::from_millis(1).min(deadline - now));
+            }
+            Err(std::sync::mpsc::TrySendError::Disconnected(_)) => return false,
+        }
+    }
+    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+    ack_rx.recv_timeout(remaining).is_ok()
 }
 
 /// Best-effort bounded flush of queued async log chunks before process exit.
@@ -252,15 +284,34 @@ pub fn flush_best_effort(timeout: std::time::Duration) {
     let Some(tx) = LOG_TX.get() else {
         return;
     };
-    let (ack_tx, ack_rx) = sync_channel::<()>(1);
-    if tx.try_send(LogMsg::Flush(ack_tx)).is_ok() {
-        let _ = ack_rx.recv_timeout(timeout);
-    }
+    let _ = flush_sender_best_effort(tx, timeout);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn flush_sender_best_effort_waits_for_full_channel_within_budget() {
+        let (tx, rx) = sync_channel::<LogMsg>(1);
+        tx.try_send(LogMsg::Chunk(b"queued".to_vec())).unwrap();
+        let consumer = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(15));
+            let first = rx.recv().unwrap();
+            assert!(matches!(first, LogMsg::Chunk(_)));
+            match rx.recv().unwrap() {
+                LogMsg::Flush(ack) => {
+                    let _ = ack.send(());
+                }
+                other => panic!("expected Flush, got {:?}", std::mem::discriminant(&other)),
+            }
+        });
+        assert!(flush_sender_best_effort(
+            &tx,
+            std::time::Duration::from_millis(250)
+        ));
+        consumer.join().unwrap();
+    }
 
     #[test]
     fn async_log_writer_counts_dropped_chunks_and_reports_on_recovery() {

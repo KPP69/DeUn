@@ -1288,9 +1288,15 @@ fn audit13_vault_refuses_symlink_enc_file() {
         root: root.clone(),
         data_dir,
     };
-    let res = VaultStore::open(&paths);
+    let err = match VaultStore::open(&paths) {
+        Ok(_) => panic!("VaultStore::open must refuse symlinked vault.enc"),
+        Err(e) => e,
+    };
     let _ = std::fs::remove_dir_all(&root);
-    assert!(res.is_err(), "VaultStore::open must refuse symlinked vault.enc");
+    assert!(
+        err.to_string().contains("symlink"),
+        "expected symlink rejection error, got: {err}"
+    );
 }
 
 /// Audit13 B4-1 & B4-3: Windows IPv4 prefix wildcards normalize to CIDR, WS matcher
@@ -1323,4 +1329,45 @@ fn audit13_no_proxy_cidr_windows_wildcards_and_malformed_port() {
 #[test]
 fn audit13_logging_flush_best_effort_noop_when_uninitialized() {
     deun_lib::logging::flush_best_effort(std::time::Duration::from_millis(50));
+}
+
+/// Audit14 C4-1 & C4-5: ProxyOverride changes share the 10s flap debounce,
+/// direct-mode override changes never trigger spurious reconnects, and
+/// bracketed IPv6 CIDRs like `[::1]/128` match cleanly.
+#[test]
+fn audit14_proxy_override_debounce_and_bracketed_ipv6_cidr() {
+    use deun_lib::net::proxy::{host_matches_no_proxy, OsProxyWatcherState};
+    let mut w = OsProxyWatcherState::new_with_override(
+        Some("http://127.0.0.1:7890".to_string()),
+        Some("localhost".to_string()),
+    );
+    // First override change fires immediately while proxy is active.
+    let c1 = w
+        .observe_with_override(
+            Some("http://127.0.0.1:7890".to_string()),
+            Some("localhost,10.0.0.0/8".to_string()),
+            1_000,
+        )
+        .expect("initial override change should commit");
+    assert!(!c1.proxy_changed && c1.override_changed);
+
+    // Rapid toggle back within 10s flap window must be debounced on 1st sample.
+    assert!(w
+        .observe_with_override(None, None, 4_000)
+        .is_none());
+    // 2nd consecutive identical sample commits the switch.
+    let c2 = w
+        .observe_with_override(None, None, 7_000)
+        .expect("second identical sample should commit");
+    assert!(c2.proxy_changed && c2.proxy.is_none());
+
+    // Direct mode: override-only changes must never trigger a reconnect.
+    assert!(w
+        .observe_with_override(None, Some("127.0.0.0/8".to_string()), 25_000)
+        .is_none());
+
+    // Bracketed IPv6 CIDR matches IPv6 host.
+    assert!(host_matches_no_proxy("::1", Some(443), "[::1]/128"));
+    assert!(host_matches_no_proxy("fd12::1", Some(443), "[fd00::]/8"));
+    assert!(!host_matches_no_proxy("fe80::1", Some(443), "[fd00::]/8"));
 }

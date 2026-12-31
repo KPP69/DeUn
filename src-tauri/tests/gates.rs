@@ -2878,37 +2878,95 @@ fn gate_32_run_event_exit_signals_all_strategies_cancel() {
         .split("state.runner_shutdown.request_stop()")
         .next()
         .expect("request_stop() inside RunEvent::Exit");
-    // Strip // line comments, /* ... */ block comments, and "..." string literals.
+    // Strip // line comments, nested /* ... */ block comments, raw strings, char literals, and "..." strings.
+    let chars: Vec<char> = before_stop.chars().collect();
     let mut code_only = String::with_capacity(before_stop.len());
-    let bytes = before_stop.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
-            while i < bytes.len() && bytes[i] != b'\n' {
+    let mut i = 0usize;
+    let mut block_depth = 0usize;
+    while i < chars.len() {
+        if block_depth > 0 {
+            if i + 1 < chars.len() && chars[i] == '/' && chars[i + 1] == '*' {
+                block_depth += 1;
+                i += 2;
+            } else if i + 1 < chars.len() && chars[i] == '*' && chars[i + 1] == '/' {
+                block_depth -= 1;
+                i += 2;
+            } else {
                 i += 1;
             }
-        } else if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+            continue;
+        }
+        if i + 1 < chars.len() && chars[i] == '/' && chars[i + 1] == '/' {
+            while i < chars.len() && chars[i] != '\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if i + 1 < chars.len() && chars[i] == '/' && chars[i + 1] == '*' {
+            block_depth = 1;
             i += 2;
-            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
-                i += 1;
+            continue;
+        }
+        // Raw string literal: r#"..."#, br#"..."#, cr#"..."#
+        let raw_start = if (i == 0 || !(chars[i - 1].is_ascii_alphanumeric() || chars[i - 1] == '_'))
+            && (chars[i] == 'r'
+                || ((chars[i] == 'b' || chars[i] == 'c')
+                    && i + 1 < chars.len()
+                    && chars[i + 1] == 'r'))
+        {
+            let r_idx = if chars[i] == 'r' { i } else { i + 1 };
+            let mut k = r_idx + 1;
+            while k < chars.len() && chars[k] == '#' {
+                k += 1;
             }
-            i = (i + 2).min(bytes.len());
-        } else if bytes[i] == b'"' {
+            if k < chars.len() && chars[k] == '"' {
+                Some((k + 1, k - (r_idx + 1)))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some((mut j, hashes)) = raw_start {
+            while j < chars.len() {
+                if chars[j] == '"'
+                    && j + hashes < chars.len()
+                    && (0..hashes).all(|h| chars[j + 1 + h] == '#')
+                {
+                    j += 1 + hashes;
+                    break;
+                }
+                j += 1;
+            }
+            i = j;
+            continue;
+        }
+        // Char literal (e.g. '"', '\'', '\x22')
+        if chars[i] == '\'' && i + 2 < chars.len() {
+            if chars[i + 1] == '\\' && i + 3 < chars.len() && chars[i + 3] == '\'' {
+                i += 4;
+                continue;
+            } else if chars[i + 1] != '\\' && chars[i + 2] == '\'' {
+                i += 3;
+                continue;
+            }
+        }
+        if chars[i] == '"' {
             i += 1;
-            while i < bytes.len() {
-                if bytes[i] == b'\\' && i + 1 < bytes.len() {
+            while i < chars.len() {
+                if chars[i] == '\\' && i + 1 < chars.len() {
                     i += 2;
-                } else if bytes[i] == b'"' {
+                } else if chars[i] == '"' {
                     i += 1;
                     break;
                 } else {
                     i += 1;
                 }
             }
-        } else {
-            code_only.push(bytes[i] as char);
-            i += 1;
+            continue;
         }
+        code_only.push(chars[i]);
+        i += 1;
     }
     let has_active_cancel_call = code_only.contains("signal_all_strategies_cancel()");
     assert!(

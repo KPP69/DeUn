@@ -567,10 +567,18 @@ impl ArcusAdapter {
             .await
             .map_err(|e| VenueError::transport(format!("Arcus {path} 请求失败：{e}")))?;
         let status = resp.status();
-        let body = resp.text().await.unwrap_or_default();
+        let body = resp.text().await.map_err(|e| {
+            VenueError::transport(format!(
+                "Arcus {path} 读取响应失败：{}",
+                crate::net::http_error(&e)
+            ))
+        })?;
         self.cool_down.note_read_http_status(status);
         if !status.is_success() {
-            return Err(map_order_error(status, &body));
+            return Err(match map_order_error(status, &body) {
+                VenueError::UnknownOutcome(msg) => VenueError::transport(msg),
+                other => other,
+            });
         }
         serde_json::from_str(&body)
             .map_err(|e| VenueError::transport(format!("Arcus {path} 响应解析失败：{e}")))
