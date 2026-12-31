@@ -1287,7 +1287,7 @@ pub fn adapt_spread_auto_candidates_with_opts(
             };
 
             let is_pending_entry = is_holding_this
-                && live_hold.is_some_and(|h| h.phase == "pending" && h.qty_base.abs() <= 1e-12);
+                && live_hold.is_some_and(|h| h.phase.eq_ignore_ascii_case("pending") && h.qty_base.abs() <= 1e-12);
             let (tier, status_label, block_reason) = if is_pending_entry {
                 ("P".to_string(), "挂单中".to_string(), None)
             } else if is_holding_this {
@@ -1583,7 +1583,7 @@ pub fn adapt_spread_manual_candidate_with_opts(
     let gap_bps = (min_upper - upper_clean).max(min_lower - lower_clean).max(0.0);
 
     let is_pending_entry = is_holding_this
-        && live_hold.is_some_and(|h| h.phase == "pending" && h.qty_base.abs() <= 1e-12);
+        && live_hold.is_some_and(|h| h.phase.eq_ignore_ascii_case("pending") && h.qty_base.abs() <= 1e-12);
     let (tier, status_label, block_reason) = if is_pending_entry {
         ("P".to_string(), "挂单中".to_string(), None)
     } else if is_holding_this {
@@ -1816,6 +1816,8 @@ pub fn adapt_rotation_candidates_with_holding(
                             || crate::core::symbol::normalize_base_symbol(sym) == sym_base
                     }));
             let live_hold = if is_holding_this { holding } else { None };
+            let is_pending_entry = is_holding_this
+                && live_hold.is_some_and(|h| h.phase.eq_ignore_ascii_case("pending") && h.qty_base.abs() <= 1e-12);
             // For Tier "P" rows, strictly prefer live holding ledger notional over
             // fresh-entry L2-scaled `r.target_notional_usd`.
             let holding_notional_opt = live_hold
@@ -1840,7 +1842,7 @@ pub fn adapt_rotation_candidates_with_holding(
             let expected_volume_usd = fin_or_zero(4.0 * eff_notional_per_leg);
             let missing_depth =
                 !is_holding_this && (!r.has_fresh_book || r.depth_cost_bps.is_none());
-            let expected_net_usd = if is_holding_this {
+            let expected_net_usd = if is_holding_this && !is_pending_entry {
                 if r.expected_net_bps.is_finite() {
                     // For an active holding, entry cost is already sunk; unconditionally add
                     // back half the round-trip cost so Tier P reflects continuous forward carry
@@ -1903,7 +1905,9 @@ pub fn adapt_rotation_candidates_with_holding(
             let cost_str = fmt_num1(r.effective_cost_bps);
             let deficit_bps = (-r.expected_net_bps).max(0.0);
 
-            let (tier, status_label, block_reason) = if is_holding_this {
+            let (tier, status_label, block_reason) = if is_pending_entry {
+                ("P".to_string(), "挂单中".to_string(), None)
+            } else if is_holding_this {
                 ("P".to_string(), "持仓中".to_string(), None)
             } else if inst.record_only {
                 ("D".to_string(), "演练中".to_string(), Some("演练模式，不参与实盘竞标".to_string()))

@@ -992,7 +992,7 @@ pub async fn confirm_order_after_submit_at(
     latest
 }
 
-/// Dual-leg authoritative REST position fetch (`0ms` + `400ms` retry, 3s timeout per leg).
+/// Dual-leg authoritative REST position fetch (`0ms` + `250ms` + `500ms` retry, 3s timeout per leg).
 /// Returns `None` (`NaN` sentinel) whenever either leg fails or times out — NEVER treats
 /// a failed query as a zero position.
 pub async fn fetch_pair_positions_authoritative(

@@ -16,7 +16,7 @@ use crate::venues::ExchangeAdapter;
 
 pub(crate) const MARKETS_TTL: Duration = Duration::from_secs(60);
 
-fn percent_encode_query_component(s: &str) -> String {
+pub(crate) fn percent_encode_query_component(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for b in s.bytes() {
         if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
@@ -71,8 +71,8 @@ pub(crate) fn map_popdex_order_status(status: &str) -> OrderStatus {
             OrderStatus::Open
         }
         "partiallyfilled" | "partially_filled" => OrderStatus::PartiallyFilled,
-        "fullyfilled" | "filled" => OrderStatus::Filled,
-        "cancelled" | "canceled" | "partiallyfilledcancelled" | "alreadytrigger" => {
+        "fullyfilled" | "filled" | "alreadytrigger" => OrderStatus::Filled,
+        "cancelled" | "canceled" | "partiallyfilledcancelled" => {
             OrderStatus::Canceled
         }
         "expired" => OrderStatus::Expired,
@@ -389,6 +389,18 @@ pub(crate) fn parse_plan_order_item(
         tpsl,
         is_position_tpsl: false,
     })
+}
+
+pub(crate) fn parse_any_order_item(
+    item: &Value,
+    account_id: &str,
+    exchange_id: &str,
+) -> Option<Order> {
+    if is_popdex_plan_order_payload(item) {
+        parse_plan_order_item(item, account_id, exchange_id)
+    } else {
+        parse_order_item(item, account_id, exchange_id)
+    }
 }
 
 pub(crate) fn order_to_info(o: &Order) -> OrderInfo {
@@ -817,7 +829,7 @@ impl PopdexAdapter {
             self.wallet_hex
         );
         let (reg_res, plan_res) =
-            tokio::join!(self.get_rest_json(&reg_url), self.get_rest_json(&plan_url));
+            tokio::join!(self.get_rest_json_venue(&reg_url), self.get_rest_json_venue(&plan_url));
 
         if let Ok(ref plan_v) = plan_res {
             if let Ok(data) = unwrap_rest_data(plan_v, "plan-orders") {
@@ -832,12 +844,9 @@ impl PopdexAdapter {
             }
         }
 
-        parse_open_orders_responses(
-            reg_res.as_ref().map_err(|s| s.as_str()),
-            plan_res.as_ref().map_err(|s| s.as_str()),
-            &self.account_id,
-            "popdex",
-        )
+        let reg_v = reg_res?;
+        let plan_v = plan_res?;
+        parse_open_orders_responses(Ok(&reg_v), Ok(&plan_v), &self.account_id, "popdex")
     }
 
     pub(crate) async fn query_order_by_cloid_rest(&self, cloid: &str) -> VenueResult<OrderInfo> {
@@ -854,7 +863,7 @@ impl PopdexAdapter {
             Ok(v) => match unwrap_rest_data(&v, "order") {
                 Ok(data) => {
                     if data.is_object() {
-                        if let Some(o) = parse_order_item(data, &self.account_id, "popdex") {
+                        if let Some(o) = parse_any_order_item(data, &self.account_id, "popdex") {
                             if matches_popdex_cloid(&o, cloid, &clean) {
                                 return Ok(order_to_info(&o));
                             }
@@ -885,7 +894,7 @@ impl PopdexAdapter {
                     if let Some(arr) = data.as_array() {
                         if let Some(o) = arr
                             .iter()
-                            .filter_map(|item| parse_order_item(item, &self.account_id, "popdex"))
+                            .filter_map(|item| parse_any_order_item(item, &self.account_id, "popdex"))
                             .find(|o| matches_popdex_cloid(o, cloid, &clean))
                         {
                             return Ok(order_to_info(&o));
@@ -982,16 +991,16 @@ impl PopdexAdapter {
             self.wallet_hex
         );
         let (open_res, hist_res) =
-            tokio::join!(self.get_open_orders_rest(), self.get_rest_json(&hist_url));
+            tokio::join!(self.get_open_orders_rest(), self.get_rest_json_venue(&hist_url));
         let open_orders = open_res?;
-        let hist_v = hist_res.map_err(VenueError::transport)?;
+        let hist_v = hist_res?;
         let hist_data =
             unwrap_rest_data(&hist_v, "history/orders").map_err(VenueError::transport)?;
 
         let mut combined: Vec<OrderInfo> = open_orders.iter().map(order_to_info).collect();
         if let Some(arr) = hist_data.as_array() {
             for item in arr {
-                if let Some(o) = parse_order_item(item, &self.account_id, "popdex") {
+                if let Some(o) = parse_any_order_item(item, &self.account_id, "popdex") {
                     combined.push(order_to_info(&o));
                 }
             }
@@ -1017,7 +1026,12 @@ impl PopdexAdapter {
         let stored_oid = self
             .orders
             .get(cloid)
-            .or_else(|| self.orders.get(&clean))
+            .filter(|o| o.account_id == self.account_id)
+            .or_else(|| {
+                self.orders
+                    .get(&clean)
+                    .filter(|o| o.account_id == self.account_id)
+            })
             .map(|o| o.order_id)
             .filter(|id| !id.is_empty());
         let mut seen_ids = std::collections::HashSet::new();
@@ -1035,10 +1049,7 @@ impl PopdexAdapter {
             } else if let Some(et) = end_time {
                 url.push_str(&format!("&endTime={et}"));
             }
-            let v = self
-                .get_rest_json(&url)
-                .await
-                .map_err(VenueError::transport)?;
+            let v = self.get_rest_json_venue(&url).await?;
             let data = unwrap_rest_data(&v, "trade/fills").map_err(VenueError::transport)?;
             let Some(arr) = data.as_array() else {
                 break;
@@ -1109,10 +1120,7 @@ impl PopdexAdapter {
             } else if let Some(et) = end_time {
                 url.push_str(&format!("&endTime={et}"));
             }
-            let v = self
-                .get_rest_json(&url)
-                .await
-                .map_err(VenueError::transport)?;
+            let v = self.get_rest_json_venue(&url).await?;
             let data =
                 unwrap_rest_data(&v, "funding-rate history").map_err(VenueError::transport)?;
             let Some(arr) = data.as_array() else {
@@ -1319,5 +1327,29 @@ mod tests {
         assert!(should_use_stale_settings(Some(Duration::from_secs(120)), max_stale));
         assert!(!should_use_stale_settings(Some(Duration::from_secs(300)), max_stale));
         assert!(!should_use_stale_settings(Some(Duration::from_secs(600)), max_stale));
+    }
+
+    #[test]
+    fn parse_any_order_item_dispatches_plan_orders_and_maps_alreadytrigger_to_filled() {
+        assert_eq!(map_popdex_order_status("alreadyTrigger"), OrderStatus::Filled);
+        assert_eq!(map_popdex_order_status("alreadytrigger"), OrderStatus::Filled);
+
+        let plan_json = serde_json::json!({
+            "orderId": "plan-1001",
+            "clientOid": "cl-plan-1",
+            "symbol": "BTCUSDT",
+            "side": "sell",
+            "qty": "0.25",
+            "status": "WaitToTrigger",
+            "tpsl": { "stopLossPrice": "68000.5" },
+            "isReduceOnly": true,
+            "createdAt": 1700000000000i64
+        });
+        let ord = parse_any_order_item(&plan_json, "acc-pop", "popdex")
+            .expect("plan order must parse via parse_any_order_item");
+        assert_eq!(ord.order_type, "trigger");
+        assert_eq!(ord.trigger_px, Some(68000.5));
+        assert_eq!(ord.tpsl.as_deref(), Some("sl"));
+        assert_eq!(ord.status, OrderStatus::Open);
     }
 }

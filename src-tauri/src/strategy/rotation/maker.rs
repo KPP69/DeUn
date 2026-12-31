@@ -446,7 +446,13 @@ pub fn anchored_maker_price(
         return passive;
     }
     if maker_leg.side == "buy" {
-        (passive * (1.0 - drift_frac)).max(f64::EPSILON)
+        let raw_tick = leg_tick_size(exec, maker_leg);
+        let min_px = if raw_tick.is_finite() && raw_tick > 0.0 {
+            raw_tick
+        } else {
+            f64::EPSILON
+        };
+        (passive * (1.0 - drift_frac)).max(min_px)
     } else {
         passive * (1.0 + drift_frac)
     }
@@ -1085,12 +1091,23 @@ async fn execute_maker_then_taker(
                 Ok(_) => format!("status={:?}", maker_order.status),
                 Err(e) => format!("cancel_err={e}, status={:?}", maker_order.status),
             };
+            let partial_filled = if maker_order.filled_quantity.is_finite() && maker_order.filled_quantity > 0.0 {
+                maker_order.filled_quantity
+            } else {
+                0.0
+            };
+            let partial_px = if partial_filled > 0.0 { positive_avg_px(&maker_order) } else { None };
+            let (fa, aa, fb, ab) = if maker_is_a {
+                (partial_filled, partial_px, 0.0, None)
+            } else {
+                (0.0, None, partial_filled, partial_px)
+            };
             return TwoLegOutcome::Imbalanced {
                 reason: format!("Maker 撤单后仍非终态 ({detail})，禁止对冲并交由单腿修复"),
-                filled_a: 0.0,
-                avg_a: None,
-                filled_b: 0.0,
-                avg_b: None,
+                filled_a: fa,
+                avg_a: aa,
+                filled_b: fb,
+                avg_b: ab,
             };
         }
     }

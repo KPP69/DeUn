@@ -1601,10 +1601,17 @@ impl OrderStore {
                     total_rows = total_rows.saturating_sub(dropped);
                 }
             }
-            for f in fills {
+            for mut f in fills {
                 if replace_local && f.trade_id.starts_with("local:") {
                     continue;
                 }
+                if !f.price.is_finite() || f.price < 0.0 {
+                    f.price = 0.0;
+                }
+                if !f.quantity.is_finite() || f.quantity < 0.0 {
+                    f.quantity = 0.0;
+                }
+                f.fee = f.fee.filter(|v| v.is_finite());
                 if !entry.iter().any(|e| e.trade_id == f.trade_id && e.side == f.side) {
                     added.push(f.clone());
                     entry.push(f);
@@ -1658,6 +1665,7 @@ impl OrderStore {
         }
         let candidates = [order_id.to_string(), format!("{account_id}:oid:{order_id}")];
         let mut migrated_real: Vec<TradeInfo> = Vec::new();
+        let mut migrated_local: Vec<TradeInfo> = Vec::new();
         let mut purged_old_keys: Vec<String> = Vec::new();
         let mut purged_old_local_ids: Vec<(String, Vec<String>)> = Vec::new();
         let mut migrated_vwap: Option<f64> = None;
@@ -1716,11 +1724,15 @@ impl OrderStore {
                     if had_real && f.trade_id.starts_with("local:") {
                         continue;
                     }
-                    if !f.trade_id.is_empty() && entry.iter().any(|e| e.trade_id == f.trade_id && e.side == f.side) {
-                        continue;
-                    }
+                    let already_in_ram = !f.trade_id.is_empty()
+                        && entry.iter().any(|e| e.trade_id == f.trade_id && e.side == f.side);
                     if !f.trade_id.starts_with("local:") {
                         migrated_real.push(f.clone());
+                    } else if !had_real {
+                        migrated_local.push(f.clone());
+                    }
+                    if already_in_ram {
+                        continue;
                     }
                     entry.push(f);
                     total_rows = total_rows.saturating_add(1);
@@ -1746,6 +1758,8 @@ impl OrderStore {
         if let Some(db) = &self.db {
             if !migrated_real.is_empty() {
                 db.save_trade_fills(cloid, true, &migrated_real);
+            } else if !migrated_local.is_empty() {
+                db.save_trade_fills(cloid, false, &migrated_local);
             }
             for old_key in purged_old_keys {
                 db.save_trade_fills(&old_key, true, &[]);
@@ -5232,5 +5246,92 @@ mod prop_tests {
             .filter(|f| f.client_order_id == "cloid-self")
             .collect();
         assert_eq!(fills.len(), 2, "both buy and sell legs of self-trade must survive restart hydration");
+    }
+
+    #[test]
+    fn migrate_early_fills_persists_local_synthetic_fills_and_updates_real_fill_cloid_in_db() {
+        let dir = std::env::temp_dir().join(format!(
+            "deun-migrate-early-fills-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let paths = crate::portable::PortablePaths {
+            db_path: dir.join("migrate.db"),
+            log_dir: dir.join("logs"),
+            vault_key_path: dir.join("vault.key"),
+            vault_enc_path: dir.join("vault.enc"),
+            data_dir: dir.clone(),
+            root: dir.clone(),
+        };
+        let db = std::sync::Arc::new(crate::data_engine::DataEngine::open(paths).expect("open db"));
+        let store = OrderStore::with_runtime(db.clone(), crate::bus::EventBus::new(16));
+
+        let syn_fill = crate::core::types::TradeInfo {
+            trade_id: "local:acc-1:oid-syn:100".into(),
+            order_id: "oid-syn".into(),
+            client_order_id: "oid-syn".into(),
+            account_id: "acc-1".into(),
+            exchange_id: "hyperliquid".into(),
+            symbol: "BTC".into(),
+            side: "buy".into(),
+            quantity: 0.5,
+            price: 60_000.0,
+            fee: None,
+            fee_currency: None,
+            timestamp: 1_700_000_000_100,
+        };
+        store.record_fills("oid-syn", vec![syn_fill]);
+        db.flush_order_history().expect("flush before migrate");
+
+        let vwap = store.migrate_early_fills("acc-1", "cloid-syn-1", "oid-syn");
+        assert_eq!(vwap, Some(60_000.0));
+        db.flush_order_history().expect("flush after migrate");
+
+        let reloaded = OrderStore::with_runtime(db.clone(), crate::bus::EventBus::new(16));
+        let reloaded_fills: Vec<_> = reloaded
+            .list_fills()
+            .into_iter()
+            .filter(|f| f.client_order_id == "cloid-syn-1")
+            .collect();
+        assert_eq!(
+            reloaded_fills.len(),
+            1,
+            "[EXE-1] migrated local:* synthetic fill must be persisted under new cloid in SQLite"
+        );
+
+        let real_fill = crate::core::types::TradeInfo {
+            trade_id: "ex-trade-999".into(),
+            order_id: "oid-real".into(),
+            client_order_id: "oid-real".into(),
+            account_id: "acc-1".into(),
+            exchange_id: "hyperliquid".into(),
+            symbol: "ETH".into(),
+            side: "sell".into(),
+            quantity: 1.0,
+            price: 3_000.0,
+            fee: Some(1.2),
+            fee_currency: Some("USD".into()),
+            timestamp: 1_700_000_000_200,
+        };
+        store.record_fills("oid-real", vec![real_fill]);
+        db.flush_order_history().expect("flush real fill");
+        let _ = store.migrate_early_fills("acc-1", "cloid-real-1", "oid-real");
+        db.flush_order_history().expect("flush migrated real fill");
+
+        let reloaded2 = OrderStore::with_runtime(db, crate::bus::EventBus::new(16));
+        let real_reloaded: Vec<_> = reloaded2
+            .list_fills()
+            .into_iter()
+            .filter(|f| f.client_order_id == "cloid-real-1" && f.trade_id == "ex-trade-999")
+            .collect();
+        assert_eq!(
+            real_reloaded.len(),
+            1,
+            "[EXE-4] real fill must survive restart under migrated cloid"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

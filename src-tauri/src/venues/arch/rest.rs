@@ -796,9 +796,15 @@ impl ArchAdapter {
             if status.as_u16() == 400 && text.contains("not_found") {
                 return Err(VenueError::rejected(UNKNOWN_OID));
             }
+            let body = crate::venues::common::sanitize_http_error_body(&text, 200);
+            if status.as_u16() == 429 || status.as_u16() == 418 {
+                return Err(VenueError::rate_limited(
+                    Some(status.as_u16() as i64),
+                    format!("Arch by-nonce 限流 HTTP {status}：{body}"),
+                ));
+            }
             return Err(VenueError::transport(format!(
-                "Arch by-nonce 返回 HTTP {status}：{}",
-                crate::venues::common::sanitize_http_error_body(&text, 200)
+                "Arch by-nonce 返回 HTTP {status}：{body}"
             )));
         }
         if text.contains("not_found") {
@@ -860,17 +866,22 @@ impl ArchAdapter {
                         "Arch {label}返回 HTTP {status}（读取响应体失败：{e}）"
                     ))
                 })?;
+                let body = crate::venues::common::sanitize_http_error_body(&text, 200);
+                if status.as_u16() == 429 || status.as_u16() == 418 {
+                    return Err(VenueError::rate_limited(
+                        Some(status.as_u16() as i64),
+                        format!("Arch {label}限流 HTTP {status}：{body}"),
+                    ));
+                }
                 return Err(VenueError::transport(format!(
-                    "Arch {label}返回 HTTP {status}：{}",
-                    crate::venues::common::sanitize_http_error_body(&text, 200)
+                    "Arch {label}返回 HTTP {status}：{body}"
                 )));
             }
             let v: Value = resp
                 .json()
                 .await
                 .map_err(|e| VenueError::transport(format!("Arch {label}解析失败：{e}")))?;
-            super::order::check_arch_http_200_error(&v, label)
-                .map_err(|e| VenueError::transport(e.to_string()))?;
+            super::order::check_arch_http_200_error(&v, label)?;
             out.extend(extract_items(&v));
 
             let next = v

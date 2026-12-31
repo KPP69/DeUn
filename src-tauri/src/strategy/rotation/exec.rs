@@ -4566,11 +4566,25 @@ async fn run_close(
             let mut notional_a = 0.0_f64;
             let mut notional_b = 0.0_f64;
             let mut partial_pnl = 0.0_f64;
-            let long_a = state.direction == Some(DirectionChoice::LongAShortB);
+            let long_a_opt = match state.direction {
+                Some(DirectionChoice::LongAShortB) => Some(true),
+                Some(DirectionChoice::ShortALongB) => Some(false),
+                None => {
+                    if legs.qty_a > 0.0 || legs.qty_b < 0.0 {
+                        Some(true)
+                    } else if legs.qty_a < 0.0 || legs.qty_b > 0.0 {
+                        Some(false)
+                    } else {
+                        None
+                    }
+                }
+            };
             if filled_a.is_finite() && filled_a > 0.0 {
                 if let Some(px_a) = avg_a.filter(|p| p.is_finite() && *p > 0.0) {
                     notional_a = filled_a * px_a;
-                    if let Some(entry_a) = ea_opt.filter(|p| p.is_finite() && *p > 0.0) {
+                    if let (Some(long_a), Some(entry_a)) =
+                        (long_a_opt, ea_opt.filter(|p| p.is_finite() && *p > 0.0))
+                    {
                         partial_pnl += if long_a {
                             (px_a - entry_a) * filled_a
                         } else {
@@ -4582,7 +4596,9 @@ async fn run_close(
             if filled_b.is_finite() && filled_b > 0.0 {
                 if let Some(px_b) = avg_b.filter(|p| p.is_finite() && *p > 0.0) {
                     notional_b = filled_b * px_b;
-                    if let Some(entry_b) = eb_opt.filter(|p| p.is_finite() && *p > 0.0) {
+                    if let (Some(long_a), Some(entry_b)) =
+                        (long_a_opt, eb_opt.filter(|p| p.is_finite() && *p > 0.0))
+                    {
                         partial_pnl += if long_a {
                             (entry_b - px_b) * filled_b
                         } else {
@@ -6219,7 +6235,7 @@ async fn reconcile_real_funding_payments_inner(
                 now
             } else {
                 match (state.last_settled_ms_a, state.last_settled_ms_b) {
-                    (Some(a), Some(b)) => a.min(b),
+                    (Some(a), Some(b)) => a.max(b),
                     (Some(a), None) => a,
                     (None, Some(b)) => b,
                     (None, None) => now,
@@ -6228,8 +6244,9 @@ async fn reconcile_real_funding_payments_inner(
             state.last_funding_ts_ms = if accounted_to_now {
                 Some(state.last_funding_ts_ms.unwrap_or(cursor_ts).max(cursor_ts))
             } else {
-                // Rewind cursor to the latest mutually settled funding timestamp so
-                // the unsettled tail is re-accrued once `cur_row` becomes available.
+                // Set cursor to `max(a, b)` so `accrue_hourly_funding_with_interval` never
+                // double-counts the faster leg's already-settled carry over `[min(a,b), max(a,b)]`.
+                // Per-leg tails are recomputed from `last_settled_ms_a`/`b` once `cur_row` returns.
                 Some(cursor_ts)
             };
         } else {
@@ -9364,6 +9381,13 @@ mod tests {
         );
         assert!((st.accrued_funding_usd - 0.77).abs() < 1e-12);
         assert!((st.ledger_funding_usd.unwrap() - (-0.10)).abs() < 1e-12);
+        // [ROT-1] Cursor must advance to the latest settled timestamp so subsequent
+        // linear accrual never double-counts an already-settled window.
+        assert!(
+            st.last_funding_ts_ms.is_some_and(|t| t >= opened + 3_600_000),
+            "last_funding_ts_ms must advance to settled payment ts, got {:?}",
+            st.last_funding_ts_ms
+        );
     }
 
     #[test]

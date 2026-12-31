@@ -549,47 +549,9 @@ pub async fn delete_account(state: State<'_, Arc<AppState>>, id: String) -> Resu
         return Err("该账户所在策略组仍持有未核销仓位租约，请先确认平仓后再删除".to_string());
     }
     let tag = state.bus.account_tag(&id);
-    let adapter_id = state
-        .db
-        .get_account(&id)
-        .ok()
-        .flatten()
-        .map(|r| r.exchange_id)
-        .unwrap_or_default();
-    // Stop the sync first while holding the per-account lifecycle lock: abort
-    // any running connection / reconnect task and drop the cached live state
-    // (zeroizing any in-memory signer keys) before the DB row and vault
-    // credential disappear.
-    stop_account_sync_parts_locked(&state.sync, &state.bus, &id).await;
-    let abort_after_disconnect = |reason: String| -> String {
-        let msg = format!("{reason}（该账户连接已断开，如需继续使用请重新连接）");
-        tracing::warn!("[账户已断开] {tag} 删除失败：{reason}");
-        state.bus.publish(crate::bus::AppEvent::AccountLive(
-            crate::core::types::AccountLive {
-                account_id: id.clone(),
-                adapter_id: adapter_id.clone(),
-                wallet_key: None,
-                status: "disconnected".to_string(),
-                latency_ms: None,
-                equity_usd: 0.0,
-                available_usd: None,
-                pnl_usd: None,
-                currency: String::new(),
-                positions: vec![],
-                source: "rest".to_string(),
-                degraded: false,
-                error: Some(reason.clone()),
-                ts: chrono::Utc::now().timestamp_millis(),
-            },
-        ));
-        state
-            .bus
-            .log("warn", "账户", format!("[账户已断开] {tag} · 删除未完成：{msg}"));
-        msg
-    };
     // P1 #5 & P1-6: Re-check strategy + pair references and perform the final DB/vault
-    // deletion under `STRATEGY_CFG_LOCK -> PAIRS_CFG_LOCK` inside `spawn_blocking` so
-    // vault fsync + SQLite writes never stall Tokio workers.
+    // deletion under `STRATEGY_CFG_LOCK -> PAIRS_CFG_LOCK` inside `spawn_blocking` BEFORE
+    // disconnecting sync so a concurrent TOCTOU abort never leaves an active account disconnected.
     let st_del = Arc::clone(state.inner());
     let id_del = id.clone();
     let del_res = tokio::task::spawn_blocking(move || -> Result<(), String> {
@@ -619,10 +581,10 @@ pub async fn delete_account(state: State<'_, Arc<AppState>>, id: String) -> Resu
         crate::accounts::delete_account(&st_del.db, vault, &id_del)
     })
     .await
-    .map_err(|e| abort_after_disconnect(format!("后台任务执行失败：{e}")))?;
-    if let Err(e) = del_res {
-        return Err(abort_after_disconnect(e));
-    }
+    .map_err(|e| format!("后台任务执行失败：{e}"))?;
+    del_res?;
+    // Stop sync only after DB/vault deletion succeeds (while still holding `_lc_guard`).
+    stop_account_sync_parts_locked(&state.sync, &state.bus, &id).await;
     state.orders.remove_account(&id);
     state.bus.remove_account_label(&id);
     state.bus.log("info", "账户", format!("[账户已移除] {tag}"));

@@ -140,6 +140,17 @@ pub fn save_rotation_state(
     let dir = state.direction.map(|d| d.label_cn().to_string());
     engine
         .transaction(|conn| {
+            let prev_updated: Option<i64> = conn
+                .query_row(
+                    "SELECT updated_at_ms FROM rotation_state WHERE strategy_id = ?1",
+                    params![strategy_id],
+                    |row| row.get(0),
+                )
+                .ok();
+            let effective_updated_at_ms = match prev_updated {
+                Some(prev) if prev >= now_ms => prev.saturating_add(1),
+                _ => now_ms,
+            };
             conn.execute(
                 "INSERT INTO rotation_state (
                     strategy_id, phase, is_dry_run, locked_symbol, direction,
@@ -171,7 +182,7 @@ pub fn save_rotation_state(
                     state.resume_at_ms,
                     state.wait_started_ms,
                     json,
-                    now_ms
+                    effective_updated_at_ms
                 ],
             ).map_err(|e| e.to_string())?;
             Ok(())

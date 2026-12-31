@@ -788,24 +788,44 @@ pub(crate) fn resolve_flat_check_symbols_and_steps(
     } else {
         (None, None)
     };
-    let sym_a = rot_a
+    let raw_a = rot_a
         .filter(|s| !s.trim().is_empty())
         .or_else(|| (!inst.leg_a.symbol.trim().is_empty()).then(|| inst.leg_a.symbol.clone()))
         .or_else(|| inst.active_symbol.clone().filter(|s| !s.trim().is_empty()))
         .unwrap_or_else(|| fallback_sym.to_string());
-    let sym_b = rot_b
+    let raw_b = rot_b
         .filter(|s| !s.trim().is_empty())
         .or_else(|| (!inst.leg_b.symbol.trim().is_empty()).then(|| inst.leg_b.symbol.clone()))
         .or_else(|| inst.active_symbol.clone().filter(|s| !s.trim().is_empty()))
         .unwrap_or_else(|| fallback_sym.to_string());
-    let step_a = catalog
-        .get_exact(&inst.leg_a.exchange_id, &sym_a)
-        .and_then(|i| i.step_size)
-        .unwrap_or(0.0);
-    let step_b = catalog
-        .get_exact(&inst.leg_b.exchange_id, &sym_b)
-        .and_then(|i| i.step_size)
-        .unwrap_or(0.0);
+    let resolve_leg = |ex: &str, raw: &str| -> (String, f64) {
+        if raw.trim().is_empty() {
+            return (String::new(), 0.0);
+        }
+        let norm = crate::core::symbol::normalize_base_symbol(raw);
+        let sym = if let Some(i) = catalog.get_exact(ex, raw) {
+            i.symbol
+        } else if let Some(native) = common::lookup_venue_native_symbol(catalog, ex, &norm) {
+            native
+        } else if let Some(prefix) = crate::venues::by_id(ex).and_then(|v| v.symbol_prefix()) {
+            let trimmed = norm.trim();
+            if trimmed.to_ascii_lowercase().starts_with(&prefix.to_ascii_lowercase()) {
+                trimmed.to_string()
+            } else {
+                format!("{prefix}{trimmed}")
+            }
+        } else {
+            raw.to_string()
+        };
+        let step = catalog
+            .get_exact(ex, &sym)
+            .and_then(|i| i.step_size)
+            .filter(|s| s.is_finite() && *s > 0.0)
+            .unwrap_or(0.0);
+        (sym, step)
+    };
+    let (sym_a, step_a) = resolve_leg(&inst.leg_a.exchange_id, &raw_a);
+    let (sym_b, step_b) = resolve_leg(&inst.leg_b.exchange_id, &raw_b);
     (sym_a, sym_b, step_a, step_b)
 }
 
@@ -2281,5 +2301,86 @@ mod prop_tests {
         }
         let warn = residual_position_warn(&env.exec.sync, &env.exec.catalog, &inst);
         assert!(warn.is_some(), "case-insensitive symbol mismatch must still warn");
+    }
+
+    #[test]
+    fn resolve_lease_and_flat_check_symbols_handle_scoped_and_quoted_native_symbols() {
+        let env = crate::strategy::testkit::pair_env(1_700_000_000_000, crate::strategy::testkit::input());
+        env.exec.catalog.replace_rows_for_bench(
+            "hyperliquid",
+            &[crate::core::market::Instrument {
+                exchange_id: "hyperliquid".into(),
+                symbol: "io:NVDA".into(),
+                tick_size: Some(0.01),
+                step_size: Some(0.05),
+                min_notional: Some(10.0),
+                max_leverage: Some(20.0),
+                maintenance_margin_fraction: None,
+                funding_interval_h: Some(1.0),
+                settlement_currency: "USD".into(),
+                market_id: None,
+                status: "active".into(),
+                updated_at: 1_700_000_000_000,
+            }],
+        );
+        env.exec.catalog.replace_rows_for_bench(
+            "arcus",
+            &[crate::core::market::Instrument {
+                exchange_id: "arcus".into(),
+                symbol: "NVDA-USD".into(),
+                tick_size: Some(0.01),
+                step_size: Some(0.1),
+                min_notional: Some(10.0),
+                max_leverage: Some(20.0),
+                maintenance_margin_fraction: None,
+                funding_interval_h: Some(1.0),
+                settlement_currency: "USD".into(),
+                market_id: None,
+                status: "active".into(),
+                updated_at: 1_700_000_000_000,
+            }],
+        );
+        let live_a = crate::core::types::AccountLive {
+            account_id: "acc-a".into(),
+            adapter_id: "hyperliquid".into(),
+            wallet_key: None,
+            status: "connected".into(),
+            latency_ms: None,
+            equity_usd: 1000.0,
+            available_usd: Some(1000.0),
+            pnl_usd: None,
+            currency: "USD".into(),
+            positions: vec![],
+            error: None,
+            source: "ws".into(),
+            degraded: false,
+            ts: 1_700_000_000_000,
+        };
+        let mut live_b = live_a.clone();
+        live_b.account_id = "acc-b".into();
+        live_b.adapter_id = "arcus".into();
+
+        let (sa, sb, step_a, step_b) = crate::strategy::common::resolve_lease_symbols_and_steps_by_accounts(
+            &env.exec.catalog,
+            Some(&live_a),
+            Some(&live_b),
+            "io:NVDA",
+        );
+        assert_eq!(sa, "io:NVDA");
+        assert_eq!(sb, "NVDA-USD");
+        assert!((step_a - 0.05).abs() < 1e-9);
+        assert!((step_b - 0.1).abs() < 1e-9);
+
+        let mut inst = env.instance.clone();
+        inst.leg_a.exchange_id = "hyperliquid".into();
+        inst.leg_b.exchange_id = "arcus".into();
+        inst.leg_a.symbol = "NVDA".into();
+        inst.leg_b.symbol = "NVDA".into();
+        let (fa, fb, fstep_a, fstep_b) =
+            crate::strategy::resolve_flat_check_symbols_and_steps(&env.db, &env.exec.catalog, &inst, "NVDA");
+        assert_eq!(fa, "io:NVDA");
+        assert_eq!(fb, "NVDA-USD");
+        assert!((fstep_a - 0.05).abs() < 1e-9);
+        assert!((fstep_b - 0.1).abs() < 1e-9);
     }
 }

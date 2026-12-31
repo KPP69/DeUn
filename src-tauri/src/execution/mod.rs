@@ -403,7 +403,13 @@ pub fn preflight_validate_open_leg(
     {
         if let Some(min_n) = inst.min_notional.filter(|m| m.is_finite() && *m > 0.0) {
             let eff_qty = if let Some(step) = inst.step_size.filter(|s| s.is_finite() && *s > 0.0) {
-                (quantity / step).floor() * step
+                use rust_decimal::prelude::ToPrimitive;
+                crate::core::precision::align_down(
+                    crate::core::precision::to_decimal(quantity),
+                    crate::core::precision::to_decimal(step),
+                )
+                .to_f64()
+                .unwrap_or(quantity)
             } else {
                 quantity
             };
@@ -1589,6 +1595,8 @@ pub struct FlattenAttemptErr {
     pub filled_qty: f64,
     pub remaining_qty: f64,
     pub min_notional_rejected: bool,
+    pub average_fill_price: Option<f64>,
+    pub close_cloids: Vec<String>,
 }
 
 /// Same as [`flatten_leg_ladder`] but preserves partial-fill accounting on error
@@ -1647,8 +1655,17 @@ pub async fn flatten_leg_with_steps_detailed(
     use rust_decimal::Decimal;
     let mut remaining_dec = crate::core::precision::to_decimal(excess).max(Decimal::ZERO);
     let (mut total_filled, mut priced_filled, mut total_notional) = (0.0f64, 0.0f64, 0.0f64);
+    let mut close_cloids: Vec<String> = Vec::new();
     let mut last_order: Option<OrderInfo> = None;
     let mut last_err: Option<String> = None;
+    let current_vwap = |pf: f64, tn: f64| -> Option<f64> {
+        if pf.is_finite() && pf > 0.0 && tn.is_finite() && tn > 0.0 {
+            let v = tn / pf;
+            if v.is_finite() && v > 0.0 { Some(v) } else { None }
+        } else {
+            None
+        }
+    };
 
     for &slip_bps in slippage_steps_bps {
         let rem_f64 = remaining_dec.to_f64().unwrap_or(0.0);
@@ -1672,6 +1689,9 @@ pub async fn flatten_leg_with_steps_detailed(
         let intent = build_ioc_intent(account_id, symbol, close_side, order_qty, price, true, origin);
         match place_order(exec, intent).await {
             Ok(info) => {
+                if !info.client_order_id.is_empty() && !close_cloids.contains(&info.client_order_id) {
+                    close_cloids.push(info.client_order_id.clone());
+                }
                 if step_size <= 0.0 {
                     step_size = exec
                         .catalog
@@ -1705,6 +1725,8 @@ pub async fn flatten_leg_with_steps_detailed(
                         filled_qty: total_filled,
                         remaining_qty: rem_now,
                         min_notional_rejected: false,
+                        average_fill_price: current_vwap(priced_filled, total_notional),
+                        close_cloids,
                     });
                 }
                 last_order = Some(info);
@@ -1715,6 +1737,8 @@ pub async fn flatten_leg_with_steps_detailed(
                         filled_qty: total_filled,
                         remaining_qty: rem_now,
                         min_notional_rejected: false,
+                        average_fill_price: current_vwap(priced_filled, total_notional),
+                        close_cloids: close_cloids.clone(),
                     })?;
                     return Ok(finalize_flatten_summary(summary, total_filled, priced_filled, total_notional, rem_now));
                 }
@@ -1727,6 +1751,8 @@ pub async fn flatten_leg_with_steps_detailed(
                         filled_qty: total_filled,
                         remaining_qty: rem_now,
                         min_notional_rejected: true,
+                        average_fill_price: current_vwap(priced_filled, total_notional),
+                        close_cloids,
                     });
                 }
                 last_err = Some(e);
@@ -1750,6 +1776,8 @@ pub async fn flatten_leg_with_steps_detailed(
         filled_qty: total_filled,
         remaining_qty: rem_final,
         min_notional_rejected: false,
+        average_fill_price: current_vwap(priced_filled, total_notional),
+        close_cloids,
     })
 }
 
@@ -2299,9 +2327,16 @@ pub async fn place_position_tpsl_pair(
             return Err(ret_err);
         }
     };
-    let to_info = |o: Order, fallback_cloid: &str, origin: String| {
+    let to_info = |o: Order, fallback_cloid: &str, fallback_qty: f64, origin: String| {
+        let qty = if o.quantity.is_finite() && o.quantity > 0.0 {
+            o.quantity
+        } else if fallback_qty.is_finite() && fallback_qty > 0.0 {
+            fallback_qty
+        } else {
+            0.0
+        };
         let filled_quantity = if o.filled_quantity.is_finite() && o.filled_quantity > 0.0 {
-            o.filled_quantity.min(o.quantity.max(0.0))
+            o.filled_quantity.min(qty)
         } else {
             0.0
         };
@@ -2319,9 +2354,9 @@ pub async fn place_position_tpsl_pair(
             order_type: o.order_type,
             status: o.status,
             price: o.price,
-            quantity: o.quantity,
+            quantity: qty,
             filled_quantity,
-            remaining_quantity: (o.quantity - filled_quantity).max(0.0),
+            remaining_quantity: (qty - filled_quantity).max(0.0),
             average_fill_price: o.average_fill_price,
             trigger_px: o.trigger_px,
             tpsl: o.tpsl,
@@ -2333,8 +2368,8 @@ pub async fn place_position_tpsl_pair(
             updated_at: o.ts,
         }
     };
-    let mut sl_info = to_info(sl_ord, &sl_cloid, sl_intent.origin);
-    let mut tp_info = to_info(tp_ord, &tp_cloid, tp_intent.origin);
+    let mut sl_info = to_info(sl_ord, &sl_cloid, sl_intent.quantity, sl_intent.origin);
+    let mut tp_info = to_info(tp_ord, &tp_cloid, tp_intent.quantity, tp_intent.origin);
     let now_ts = crate::core::util::now_ms();
     for info in [&mut sl_info, &mut tp_info] {
         if !info.order_id.is_empty() {
@@ -6416,6 +6451,66 @@ mod prop_tests {
         assert_eq!(
             super::find_closing_position_mark_price(&positions, "ETH", "buy"),
             None
+        );
+    }
+
+    #[test]
+    fn preflight_validate_open_leg_handles_ieee754_step_multiple_without_false_floor() {
+        let store = std::sync::Arc::new(crate::store::orders::OrderStore::new());
+        let bus = crate::bus::EventBus::new(16);
+        let catalog = std::sync::Arc::new(crate::market::catalog::MarketCatalog::new(bus.clone()));
+        catalog.replace_rows_for_bench(
+            "hyperliquid",
+            &[crate::core::market::Instrument {
+                exchange_id: "hyperliquid".into(),
+                symbol: "SOL".into(),
+                tick_size: Some(0.01),
+                step_size: Some(0.1),
+                min_notional: Some(10.0),
+                max_leverage: Some(20.0),
+                maintenance_margin_fraction: None,
+                funding_interval_h: Some(1.0),
+                settlement_currency: "USD".into(),
+                market_id: None,
+                status: "active".into(),
+                updated_at: 1_700_000_000_000,
+            }],
+        );
+        let sync = std::sync::Arc::new(crate::market::sync::SyncManager::new());
+        sync.live_map().write().unwrap().insert(
+            "acc-ieee".to_string(),
+            crate::core::types::AccountLive {
+                account_id: "acc-ieee".into(),
+                adapter_id: "hyperliquid".into(),
+                wallet_key: None,
+                status: "connected".into(),
+                latency_ms: None,
+                equity_usd: 1_000.0,
+                available_usd: Some(1_000.0),
+                pnl_usd: None,
+                currency: "USD".into(),
+                positions: vec![],
+                error: None,
+                source: "ws".into(),
+                degraded: false,
+                ts: 1_700_000_000_000,
+            },
+        );
+        let deps = crate::execution::ExecDeps {
+            orders: store,
+            sync,
+            streams: std::sync::Arc::new(crate::data_engine::realtime::RealtimeEngine::new(
+                bus.clone(),
+                catalog.clone(),
+                None,
+            )),
+            catalog,
+            bus,
+        };
+        let res = crate::execution::preflight_validate_open_leg(&deps, "acc-ieee", "SOL", 0.3, 35.0, false);
+        assert!(
+            res.is_ok(),
+            "[EXE-3] exact step multiple 0.3 with step 0.1 and notional $10.50 must pass preflight, got: {res:?}"
         );
     }
 }

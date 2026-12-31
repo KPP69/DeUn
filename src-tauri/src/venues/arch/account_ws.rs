@@ -53,7 +53,7 @@ pub(crate) enum ArchWsEvent {
     Subscribed,
     Fill,
     OrderChanged,
-    OrderClosed(OrderStatus),
+    OrderClosed(OrderStatus, Option<String>),
     AccountMutated,
     Reconnect(String),
     Ignore,
@@ -84,7 +84,12 @@ pub(crate) fn classify_ws_event(v: &Value) -> ArchWsEvent {
                 }
                 _ => OrderStatus::Unresolved,
             };
-            ArchWsEvent::OrderClosed(status)
+            let err_reason = if status == OrderStatus::Rejected && !reason.is_empty() {
+                Some(reason)
+            } else {
+                None
+            };
+            ArchWsEvent::OrderClosed(status, err_reason)
         }
         "margin_adjusted" | "leverage_set" => ArchWsEvent::AccountMutated,
         "lagged" | "halted" | "error" => {
@@ -156,10 +161,10 @@ impl ArchAdapter {
                 self.wake_sync();
                 Ok(None)
             }
-            ev @ (ArchWsEvent::OrderChanged | ArchWsEvent::OrderClosed(_)) => {
-                let closed_override = match ev {
-                    ArchWsEvent::OrderClosed(status) => Some(status),
-                    _ => None,
+            ev @ (ArchWsEvent::OrderChanged | ArchWsEvent::OrderClosed(_, _)) => {
+                let (closed_override, closed_reason) = match ev {
+                    ArchWsEvent::OrderClosed(status, reason) => (Some(status), reason),
+                    _ => (None, None),
                 };
                 self.note_ws_heartbeat();
                 let by_id = self
@@ -188,6 +193,9 @@ impl ArchAdapter {
                         {
                             info.status = closed_status;
                         }
+                    }
+                    if info.error.is_none() && closed_reason.is_some() {
+                        info.error = closed_reason;
                     }
                     self.orders.apply_query(&info);
                 }
@@ -281,13 +289,13 @@ mod tests {
         let closed = serde_json::json!({ "type": "order_closed", "reason": "filled" });
         assert_eq!(
             classify_ws_event(&closed),
-            ArchWsEvent::OrderClosed(OrderStatus::Filled)
+            ArchWsEvent::OrderClosed(OrderStatus::Filled, None)
         );
 
         let rej = serde_json::json!({ "type": "order_closed", "reason": "liquidated" });
         assert_eq!(
             classify_ws_event(&rej),
-            ArchWsEvent::OrderClosed(OrderStatus::Rejected)
+            ArchWsEvent::OrderClosed(OrderStatus::Rejected, Some("liquidated".to_string()))
         );
 
         let lagged = serde_json::json!({ "type": "lagged", "message": "slow consumer" });

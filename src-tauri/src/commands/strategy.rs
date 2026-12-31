@@ -25,7 +25,8 @@ pub async fn disable_all_strategies(state: State<'_, Arc<AppState>>) -> Result<u
         if let Ok(all) = crate::strategy::load_strategies(&state.db) {
             for s in &all {
                 if !epochs.contains_key(&s.id) {
-                    let _ = crate::strategy::runtime::bump_strategy_control_epoch(&s.id);
+                    let epoch = crate::strategy::runtime::bump_strategy_control_epoch(&s.id);
+                    epochs.insert(s.id.clone(), epoch);
                 }
             }
         }
@@ -54,7 +55,10 @@ pub async fn disable_all_strategies(state: State<'_, Arc<AppState>>) -> Result<u
     sorted_ids.dedup();
     let app = state.inner();
     let tasks = sorted_ids.into_iter().map(|id| {
-        let expected_epoch = epochs.get(&id).copied().unwrap_or(0);
+        let expected_epoch = epochs
+            .get(&id)
+            .copied()
+            .unwrap_or_else(|| crate::strategy::runtime::strategy_control_epoch(&id));
         async move {
             let guard = crate::strategy::runtime::acquire_strategy_round_lock_with_barrier(
                 &id,
@@ -143,11 +147,14 @@ pub(crate) fn is_strategy_still_disabled(
     expected_epoch: u64,
 ) -> bool {
     crate::strategy::runtime::strategy_control_epoch(id) == expected_epoch
-        && crate::strategy::load_strategies(db)
-            .ok()
-            .and_then(|list| list.into_iter().find(|s| s.id == id))
-            .map(|s| !s.enabled)
-            .unwrap_or(false)
+        && match crate::strategy::load_strategies(db) {
+            Ok(list) => list
+                .into_iter()
+                .find(|s| s.id == id)
+                .map(|s| !s.enabled)
+                .unwrap_or(true),
+            Err(_) => false,
+        }
 }
 
 async fn save_strategy_with_round_lock<F>(
@@ -1135,8 +1142,8 @@ fn build_live_holding_snapshot(
         format!("{ex_a}↔{ex_b}")
     };
     let phase = owned_lease
-        .map(|l| format!("{:?}", l.phase))
-        .unwrap_or_else(|| "Holding".to_string());
+        .map(|l| format!("{:?}", l.phase).to_ascii_lowercase())
+        .unwrap_or_else(|| "holding".to_string());
     Some(crate::strategy::arbiter::HoldingSnapshot {
         symbol: sym_base,
         direction_label,
@@ -2256,6 +2263,14 @@ mod lock_concurrency_tests {
         // DB concurrently re-enabled even without epoch bump: must return false.
         crate::strategy::set_strategy_enabled(&env.db, &id, true).expect("re-enable in db");
         assert!(!super::is_strategy_still_disabled(&env.db, &id, newer_epoch));
+
+        // [INF-1] Deleted strategy must still be treated as disabled while epoch matches
+        // so disable-all / toggle-off cleanup finishes canceling orphan orders & releasing leases.
+        crate::strategy::delete_strategy(&env.db, &env.exec.streams, &id).expect("delete strategy");
+        assert!(super::is_strategy_still_disabled(&env.db, &id, newer_epoch));
+        let post_delete_epoch = crate::strategy::runtime::bump_strategy_control_epoch(&id);
+        assert!(!super::is_strategy_still_disabled(&env.db, &id, newer_epoch));
+        assert!(super::is_strategy_still_disabled(&env.db, &id, post_delete_epoch));
 
         crate::strategy::runtime::clear_strategy_control_epoch(&id);
         let _ = remove_strategy_round_lock(&id);

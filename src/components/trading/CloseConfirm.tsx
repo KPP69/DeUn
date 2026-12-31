@@ -42,6 +42,16 @@ export function classifyCloseOutcome(
   const target =
     Number.isFinite(requestedQty) && requestedQty > 0 ? requestedQty : info.quantity;
   if (filled <= 0) {
+    if (
+      info.status === "pending" ||
+      info.status === "submitted" ||
+      info.status === "open"
+    ) {
+      return {
+        kind: "warn",
+        message: `平仓委托尚未确认终态（状态：${info.status}），请核对持仓与委托记录`,
+      };
+    }
     return {
       kind: "warn",
       message: "平仓未成交（IOC 已撤单），请稍后重试",

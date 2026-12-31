@@ -1,4 +1,5 @@
 import closeConfirmSrc from "../components/trading/CloseConfirm.tsx?raw";
+import { classifyCloseOutcome } from "../components/trading/CloseConfirm";
 import { describe, expect, it, vi } from "vitest";
 // @ts-expect-error Vitest runs in Node; @types/node is intentionally omitted from browser tsconfig
 import { readFileSync } from "node:fs";
@@ -401,5 +402,25 @@ describe("Round-12 frontend audit regressions", () => {
     } finally {
       spy.mockRestore();
     }
+  });
+
+  it("FE-1 & FE-2: CloseConfirm distinguishes non-terminal zero-fill from IOC canceled and ProtectionModal uses fresh markPrice", () => {
+    for (const status of ["pending", "submitted", "open"] as const) {
+      const res = classifyCloseOutcome(mkOrder(99, status), 0.1);
+      expect(res.kind).toBe("warn");
+      if (res.kind === "warn") {
+        expect(res.message).toContain("尚未确认终态");
+        expect(res.message).not.toContain("IOC 已撤单");
+      }
+    }
+    const canceled = classifyCloseOutcome(mkOrder(100, "canceled"), 0.1);
+    expect(canceled.kind).toBe("warn");
+    if (canceled.kind === "warn") {
+      expect(canceled.message).toContain("IOC 已撤单");
+    }
+
+    const protSrc = readSrc("src/components/trading/ProtectionModal.tsx");
+    expect(protSrc).toContain("const freshTarget = { ...target, markPrice: currentMarkPrice };");
+    expect(protSrc).toContain("tpslLabel(o, freshTarget)");
   });
 });

@@ -1259,6 +1259,8 @@ async fn execute_anomaly_rescue(
                     filled_qty: 0.0,
                     remaining_qty: excess,
                     min_notional_rejected: true,
+                    average_fill_price: None,
+                    close_cloids: Vec::new(),
                 })
             } else {
                 rescue_orphan_with_base_detailed(&deps.exec, heavy_leg, side_for_qty(heavy_net), excess, heavy_px, &origin, policy.base_slippage_bps).await

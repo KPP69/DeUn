@@ -213,6 +213,9 @@ pub struct MarketCatalog {
     version: std::sync::atomic::AtomicU64,
     /// P3: O(1) version-keyed cache for `rank_common_symbols_with_max_diff`.
     rank_cache: Mutex<RankCacheMap>,
+    /// Per-exchange monotonic persistence generation so out-of-order `spawn_blocking`
+    /// SQLite writes can never overwrite a newer catalog snapshot with a stale one.
+    persist_gen: Arc<Mutex<HashMap<String, u64>>>,
 }
 
 impl MarketCatalog {
@@ -234,6 +237,7 @@ impl MarketCatalog {
             enrich_sem: tokio::sync::Semaphore::new(ENRICH_CONCURRENCY),
             version: std::sync::atomic::AtomicU64::new(1),
             rank_cache: Mutex::new(HashMap::new()),
+            persist_gen: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -391,9 +395,23 @@ impl MarketCatalog {
         removed.sort_unstable();
         let instruments: Vec<Instrument> = rows.iter().map(|r| r.split().0).collect();
         if let Some(db) = self.db.clone() {
+            let gen_id = {
+                let mut gens = crate::core::util::lock_recover(&self.persist_gen);
+                let next = gens.get(exchange_id).copied().unwrap_or(0).saturating_add(1);
+                gens.insert(exchange_id.to_string(), next);
+                next
+            };
             if let Ok(handle) = tokio::runtime::Handle::try_current() {
                 let ex_owned = exchange_id.to_string();
+                let persist_gen = Arc::clone(&self.persist_gen);
                 handle.spawn_blocking(move || {
+                    let latest = crate::core::util::lock_recover(&persist_gen)
+                        .get(&ex_owned)
+                        .copied()
+                        .unwrap_or(0);
+                    if gen_id < latest {
+                        return;
+                    }
                     if let Err(e) = db.replace_instruments(&ex_owned, &instruments) {
                         tracing::warn!("catalog sqlite persist failed ({ex_owned}): {e}");
                     }

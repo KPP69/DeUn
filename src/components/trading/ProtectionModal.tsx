@@ -303,8 +303,9 @@ export default function ProtectionModal({
             if (!firstErr) firstErr = e instanceof Error ? e.message : String(e);
           }
         }
+        const freshTarget = { ...target, markPrice: currentMarkPrice };
         for (const o of replaceable) {
-          const inferred = tpslLabel(o, target);
+          const inferred = tpslLabel(o, freshTarget);
           const allowCancel =
             inferred === "tp" ? legOk.tp : inferred === "sl" ? legOk.sl : legOk.tp && legOk.sl;
           if (!allowCancel) continue;

@@ -1721,8 +1721,8 @@ fn round12_audit_remediation_invariants_hold() {
         "R1-ROT-4: maybe_record_orphan_rollback must forward leg_account_id"
     );
     assert!(
-        rot_exec_src.contains("Rewind cursor to the latest mutually settled funding timestamp"),
-        "R1-ROT-3: reconcile_real_funding_payments_inner must rewind cursor_ts when accounted_to_now is false"
+        rot_exec_src.contains("(Some(a), Some(b)) => a.max(b),"),
+        "ROT-1: reconcile_real_funding_payments_inner must advance cursor_ts to max(a, b) when accounted_to_now is false"
     );
     let imb_idx = rot_exec_src
         .find("CloseHedgedDecision::ImbalanceDetected =>")
@@ -1783,4 +1783,68 @@ fn round12_audit_remediation_invariants_hold() {
     let portable_src = include_str!("../src/portable.rs");
     assert!(vault_src.contains("O_NOFOLLOW"), "INF-F4: vault open must use O_NOFOLLOW on unix");
     assert!(portable_src.contains("O_NOFOLLOW"), "INF-F4: portable log open must use O_NOFOLLOW on unix");
+}
+
+#[test]
+fn sqlite_order_history_upsert_blocks_partially_filled_to_open_downgrade() {
+    let dir = std::env::temp_dir().join(format!(
+        "deun-inf3-upsert-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::create_dir_all(&dir);
+    let paths = deun_lib::portable::PortablePaths {
+        db_path: dir.join("inf3.db"),
+        log_dir: dir.join("logs"),
+        vault_key_path: dir.join("vault.key"),
+        vault_enc_path: dir.join("vault.enc"),
+        data_dir: dir.clone(),
+        root: dir.clone(),
+    };
+    let db = deun_lib::data_engine::DataEngine::open(paths).expect("open db");
+
+    let mut partial = deun_lib::core::types::OrderInfo {
+        order_id: "oid-inf3".into(),
+        client_order_id: "cloid-inf3".into(),
+        account_id: "acc-1".into(),
+        exchange_id: "hyperliquid".into(),
+        symbol: "BTC".into(),
+        side: "buy".into(),
+        order_type: "limit".into(),
+        quantity: 1.0,
+        filled_quantity: 0.4,
+        remaining_quantity: 0.6,
+        price: Some(60_000.0),
+        average_fill_price: Some(60_000.0),
+        status: deun_lib::core::types::OrderStatus::PartiallyFilled,
+        reduce_only: false,
+        is_position_tpsl: false,
+        origin: "manual".into(),
+        created_at: 1_700_000_000_000,
+        updated_at: 1_700_000_000_500,
+        error: None,
+        trigger_px: None,
+        tpsl: None,
+    };
+    db.save_order_history(&partial);
+    db.flush_order_history().expect("flush partial");
+
+    partial.status = deun_lib::core::types::OrderStatus::Open;
+    partial.updated_at = 1_700_000_000_900;
+    db.save_order_history(&partial);
+    db.flush_order_history().expect("flush stale open");
+
+    let loaded = db.load_order_history(10);
+    let row = loaded
+        .into_iter()
+        .find(|o| o.client_order_id == "cloid-inf3")
+        .expect("order row present");
+    assert_eq!(
+        row.status,
+        deun_lib::core::types::OrderStatus::PartiallyFilled,
+        "[INF-3] order_history upsert must not downgrade partially_filled back to open"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
 }

@@ -198,6 +198,14 @@ fn execute_order_write_batch_once(
                        AND COALESCE(excluded.filled_qty, 0.0) = COALESCE(order_history.filled_qty, 0.0)
                        AND excluded.avg_fill_px IS NULL
                        AND order_history.avg_fill_px IS NOT NULL
+                     )
+                   AND NOT (
+                       order_history.status = 'partially_filled'
+                       AND COALESCE(excluded.status, '') IN ('open', 'submitted', 'pending', 'unresolved')
+                     )
+                   AND NOT (
+                       order_history.status = 'open'
+                       AND COALESCE(excluded.status, '') IN ('submitted', 'pending', 'unresolved')
                      )",
             )
             .map_err(|e| {
@@ -429,7 +437,7 @@ fn execute_order_write_batch_once(
         .map_err(|e| (format!("提交事务失败：{e}"), is_sqlite_busy_or_locked(&e)))
 }
 
-const ORDER_WRITE_MAX_RETRIES: u32 = 3;
+const ORDER_WRITE_MAX_RETRIES: u32 = 2;
 const ORDER_WRITE_RETRY_BACKOFF: std::time::Duration = std::time::Duration::from_millis(50);
 
 fn execute_order_write_batch(conn: &mut Connection, batch: &[OrderWriteCmd]) -> Result<(), String> {
@@ -443,6 +451,34 @@ fn execute_order_write_batch(conn: &mut Connection, batch: &[OrderWriteCmd]) -> 
                     "[order_history] transient SQLite busy/locked (retry {attempt}/{ORDER_WRITE_MAX_RETRIES}): {msg}"
                 );
                 std::thread::sleep(ORDER_WRITE_RETRY_BACKOFF);
+            }
+            Err((msg, false)) if batch.len() > 1 => {
+                tracing::warn!(
+                    "[order_history] non-retryable batch error ({msg}); isolating {} command(s) individually",
+                    batch.len()
+                );
+                let mut first_err: Option<String> = None;
+                for cmd in batch {
+                    if let Err((single_err, _)) =
+                        execute_order_write_batch_once(conn, std::slice::from_ref(cmd))
+                    {
+                        let mut cloids = Vec::new();
+                        collect_batch_cloids(std::slice::from_ref(cmd), &mut cloids);
+                        if !cloids.is_empty() {
+                            tracing::error!(
+                                "[order_history] dropping isolated order/fill write(s) client_order_ids={:?}: {single_err}",
+                                cloids
+                            );
+                        }
+                        if first_err.is_none() {
+                            first_err = Some(single_err);
+                        }
+                    }
+                }
+                return match first_err {
+                    Some(e) => Err(e),
+                    None => Ok(()),
+                };
             }
             Err((msg, _)) => {
                 let mut cloids = Vec::new();
@@ -1149,7 +1185,7 @@ impl DataEngine {
     /// have landed in SQLite (H3: also invoked on graceful `RunEvent::Exit`).
     /// Propagates writer/transaction errors instead of silently succeeding.
     pub fn flush_order_history(&self) -> Result<(), String> {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(6);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(16);
         let (ack_tx, ack_rx) = std::sync::mpsc::sync_channel(1);
         let tx = self.order_writer_tx();
         self.order_writer_pending

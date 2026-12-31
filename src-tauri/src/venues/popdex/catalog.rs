@@ -271,9 +271,12 @@ async fn fetch_paginated_list(
 ) -> Result<Vec<Value>, String> {
     let mut all = Vec::new();
     let mut cursor = "0".to_string();
+    let mut seen_cursors = std::collections::HashSet::new();
+    seen_cursors.insert(cursor.clone());
     for _ in 0..20 {
         let sep = if base_url.contains('?') { '&' } else { '?' };
-        let url = format!("{base_url}{sep}cursor={cursor}&limit=100");
+        let encoded_cursor = super::rest::percent_encode_query_component(&cursor);
+        let url = format!("{base_url}{sep}cursor={encoded_cursor}&limit=100");
         let v = get_json(http, &url).await?;
         let data = unwrap_popdex_data(&v, context)?;
         let Some(arr) = data.as_array() else {
@@ -290,7 +293,7 @@ async fn fetch_paginated_list(
             .unwrap_or("")
             .trim()
             .to_string();
-        if batch_len < 100 || next_cursor.is_empty() || next_cursor == cursor {
+        if batch_len < 100 || next_cursor.is_empty() || !seen_cursors.insert(next_cursor.clone()) {
             break;
         }
         cursor = next_cursor;

@@ -420,7 +420,7 @@ impl PopdexAdapter {
                 let notified = notifier.notified();
                 tokio::pin!(notified);
                 notified.as_mut().enable();
-                if let Some(o) = self.orders.get(cloid) {
+                if let Some(o) = self.orders.get(cloid).filter(|o| o.account_id == self.account_id) {
                     if o.status.is_terminal()
                         || (!o.order_id.is_empty() && o.status == OrderStatus::Open)
                     {
@@ -451,7 +451,7 @@ impl PopdexAdapter {
                 let notified = notifier.notified();
                 tokio::pin!(notified);
                 notified.as_mut().enable();
-                if self.orders.get(cloid).is_some_and(|o| o.status.is_terminal()) {
+                if self.orders.get(cloid).filter(|o| o.account_id == self.account_id).is_some_and(|o| o.status.is_terminal()) {
                     return;
                 }
                 notified.await;
@@ -585,8 +585,8 @@ fn resolve_cancel_target_with_known(
     let clean = sanitize_client_order_id(trimmed);
     let matched = orders
         .get_by_account_oid(account_id, trimmed)
-        .or_else(|| orders.get(trimmed))
-        .or_else(|| orders.get(&clean));
+        .or_else(|| orders.get(trimmed).filter(|o| o.account_id == account_id))
+        .or_else(|| orders.get(&clean).filter(|o| o.account_id == account_id));
 
     if let Some(o) = matched {
         let is_trigger = o.trigger_px.is_some() || o.order_type == "trigger";
@@ -845,7 +845,7 @@ impl ExchangeAdapter for PopdexAdapter {
 
         // W3-2: If private WS already delivered a terminal state or an Open order with
         // exchange `order_id`, return in 0ms without an extra REST query.
-        if let Some(info) = self.orders.get(&clean_cloid) {
+        if let Some(info) = self.orders.get(&clean_cloid).filter(|o| o.account_id == self.account_id) {
             if info.status.is_terminal()
                 || (matches!(info.status, OrderStatus::Open | OrderStatus::PartiallyFilled)
                     && !info.order_id.is_empty())
@@ -934,8 +934,12 @@ impl ExchangeAdapter for PopdexAdapter {
             resolve_cancel_target_with_known(&self.orders, &self.account_id, order_id);
         let target_cloid = self
             .orders
-            .get(order_id)
-            .or_else(|| self.orders.get_by_account_oid(&self.account_id, order_id))
+            .get_by_account_oid(&self.account_id, order_id)
+            .or_else(|| {
+                self.orders
+                    .get(order_id)
+                    .filter(|o| o.account_id == self.account_id)
+            })
             .map(|o| o.client_order_id);
 
         let calldata = if is_trigger {

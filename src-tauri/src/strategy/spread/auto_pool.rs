@@ -1152,13 +1152,11 @@ pub(crate) fn resolve_auto_with_master(
                     lease: None,
                 });
             }
-            if prof_opt.as_ref().is_none_or(|p| !p.qualified) {
-                if let Some((live_a, live_b)) = &live_pair {
-                    if is_live_healthy(live_a, live_b) && !has_active_or_unresolved(deps, &inst.id, now) {
-                        crate::strategy::round_tracker::close_open_round_if_external_flat(
-                            deps, inst, live_a, live_b, "external_flat", now, "auto_pool",
-                        );
-                    }
+            if let Some((live_a, live_b)) = &live_pair {
+                if is_live_healthy(live_a, live_b) && !has_active_or_unresolved(deps, &inst.id, now) {
+                    crate::strategy::round_tracker::close_open_round_if_external_flat(
+                        deps, inst, live_a, live_b, "external_flat", now, "auto_pool",
+                    );
                 }
             }
             crate::core::util::lock_recover(&deps.spread_guard)

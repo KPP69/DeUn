@@ -133,12 +133,13 @@ pub fn resolve_lease_symbols_and_steps_by_accounts(
             return (String::new(), 0.0);
         }
         let ex = lv.adapter_id.as_str();
+        let norm_base = crate::core::symbol::normalize_base_symbol(base_symbol);
         let sym = if let Some(inst) = catalog.get_exact(ex, base_symbol) {
             inst.symbol
-        } else if let Some(native) = lookup_venue_native_symbol(catalog, ex, base_symbol) {
+        } else if let Some(native) = lookup_venue_native_symbol(catalog, ex, &norm_base) {
             native
         } else if let Some(prefix) = crate::venues::by_id(ex).and_then(|v| v.symbol_prefix()) {
-            let trimmed = base_symbol.trim();
+            let trimmed = norm_base.trim();
             if trimmed.to_ascii_lowercase().starts_with(&prefix.to_ascii_lowercase()) {
                 trimmed.to_string()
             } else {
