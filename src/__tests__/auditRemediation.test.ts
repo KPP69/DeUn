@@ -120,6 +120,9 @@ describe("Wave 1-7 & Wave 6 frontend audit remediation regressions", () => {
     expect(accSrc).toContain('lv?.error || (lv?.status === "connected" && lv.degraded)');
     const sysSrc = readSrc("src/pages/SystemPage.tsx");
     expect(sysSrc).toContain('<Tooltip content={v.error}>');
+    expect(sysSrc).not.toContain("@tauri-apps/plugin-opener");
+    expect(sysSrc).toContain('openDir("data")');
+    expect(sysSrc).toContain('openDir("logs")');
   });
 
   it("5. validateSpreadForm allows saving existing manual symbol even when excluded from >500 bps ranked list, and rotation caps cooldownSeconds <= 86400", () => {

@@ -86,6 +86,7 @@ async function invoke<T>(command: string, args?: Record<string, unknown>): Promi
 
 export const api = {
   getAppInfo: () => invoke<AppInfo>("get_app_info"),
+  openAppDir: (kind: "data" | "logs") => invoke<void>("open_app_dir", { kind }),
   getRuntimeSnapshot: () => invoke<RuntimeSnapshot>("get_runtime_snapshot"),
   getProxy: () => invoke<ProxyState>("get_proxy"),
   getVenueSchemas: () => invoke<VenueSchema[]>("get_venue_schemas"),

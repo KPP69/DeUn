@@ -1,5 +1,4 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { openPath } from "@tauri-apps/plugin-opener";
 import { Button, Skeleton, Tooltip } from "../components/ui";
 import ThemeSwitcher from "../components/ThemeSwitcher";
 import { useInvoke } from "../hooks/useInvoke";
@@ -44,14 +43,14 @@ function DirActionFooter({
   label: string;
   path: string;
   buttonLabel: string;
-  onOpen: (path: string) => void;
+  onOpen: () => void;
 }) {
   return (
     <>
       <div className="text-xs text-ds-text-3 mt-3 break-all">
         {label}：<span className="font-mono num">{path}</span>
       </div>
-      <Button variant="secondary" size="sm" className="mt-3" onClick={() => onOpen(path)}>
+      <Button variant="secondary" size="sm" className="mt-3" onClick={onOpen}>
         {buttonLabel}
       </Button>
     </>
@@ -122,9 +121,9 @@ export default function SystemPage() {
     };
   }, [loadProxy]);
 
-  const openDir = async (path: string) => {
+  const openDir = async (kind: "data" | "logs") => {
     try {
-      await openPath(path);
+      await api.openAppDir(kind);
     } catch (e) {
       toast.error(e instanceof Error ? e.message : String(e));
     }
@@ -204,7 +203,7 @@ export default function SystemPage() {
                 );
               })}
             </div>
-            <DirActionFooter label="数据目录" path={catalog.data.dataDir} buttonLabel="打开目录" onOpen={(p) => void openDir(p)} />
+            <DirActionFooter label="数据目录" path={catalog.data.dataDir} buttonLabel="打开目录" onOpen={() => void openDir("data")} />
           </>
         ) : null}
       </SectionCard>
@@ -227,7 +226,7 @@ export default function SystemPage() {
         ) : catalogError ? (
           catalogError
         ) : catalog.data ? (
-          <DirActionFooter label="日志目录" path={catalog.data.logDir} buttonLabel="打开日志目录" onOpen={(p) => void openDir(p)} />
+          <DirActionFooter label="日志目录" path={catalog.data.logDir} buttonLabel="打开日志目录" onOpen={() => void openDir("logs")} />
         ) : null}
       </SectionCard>
     </div>

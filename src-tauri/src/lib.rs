@@ -415,6 +415,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             commands::system::get_app_info,
+            commands::system::open_app_dir,
             commands::accounts::list_accounts,
             commands::accounts::create_account,
             commands::accounts::update_account,

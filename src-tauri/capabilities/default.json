@@ -7,17 +7,6 @@
   ],
   "permissions": [
     "core:default",
-    "core:window:allow-destroy",
-    {
-      "identifier": "opener:allow-open-path",
-      "allow": [
-        {
-          "path": "$EXE/data"
-        },
-        {
-          "path": "$EXE/data/logs"
-        }
-      ]
-    }
+    "core:window:allow-destroy"
   ]
 }

@@ -23,6 +23,32 @@ pub fn get_app_info(state: State<'_, Arc<AppState>>) -> AppInfo {
         portable: true,
     }
 }
+
+fn resolve_app_dir(
+    paths: &crate::portable::PortablePaths,
+    kind: &str,
+) -> Result<std::path::PathBuf, String> {
+    match kind.trim() {
+        "data" => Ok(paths.data_dir.clone()),
+        "logs" => Ok(paths.log_dir.clone()),
+        other => Err(format!("不支持打开该目录类型：{other}")),
+    }
+}
+
+#[tauri::command]
+pub async fn open_app_dir(
+    state: State<'_, Arc<AppState>>,
+    kind: String,
+) -> Result<(), String> {
+    let dir = resolve_app_dir(&state.paths, &kind)?;
+    tokio::task::spawn_blocking(move || {
+        std::fs::create_dir_all(&dir).map_err(|e| format!("创建目录失败：{e}"))?;
+        tauri_plugin_opener::open_path(&dir, None::<&str>)
+            .map_err(|e| format!("打开目录失败：{e}"))
+    })
+    .await
+    .map_err(|e| format!("打开目录任务异常：{e}"))?
+}
 fn format_proxy_for_log(raw: Option<String>) -> String {
     match raw {
         Some(url) => {
@@ -515,6 +541,17 @@ mod tests {
             "127.0.0.1:7897"
         );
         assert_eq!(format_proxy_for_log(None), "直连");
+    }
+
+    #[test]
+    fn resolve_app_dir_maps_data_and_logs_and_rejects_arbitrary_paths() {
+        let paths = crate::portable::PortablePaths::resolve();
+        assert_eq!(resolve_app_dir(&paths, "data").unwrap(), paths.data_dir);
+        assert_eq!(resolve_app_dir(&paths, "logs").unwrap(), paths.log_dir);
+        assert_eq!(resolve_app_dir(&paths, " data ").unwrap(), paths.data_dir);
+        assert!(resolve_app_dir(&paths, "").is_err());
+        assert!(resolve_app_dir(&paths, "../etc").is_err());
+        assert!(resolve_app_dir(&paths, r"D:\Windows").is_err());
     }
 
     #[test]
