@@ -1030,7 +1030,8 @@ fn audit9_timing_nan_timeout_and_cold_nan_basis_fail_closed() {
 /// Audit9 P1-1: Windows CI workflow must build frontend `dist/` before `cargo clippy`.
 #[test]
 fn audit9_windows_ci_builds_frontend_before_clippy() {
-    let wf = std::fs::read_to_string("../.github/workflows/build.yml")
+    let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let wf = std::fs::read_to_string(manifest_dir.join("../.github/workflows/build.yml"))
         .expect("read build.yml");
     let win_section = wf
         .split("check-linux:")
@@ -1259,32 +1260,67 @@ fn audit12_arbiter_active_symbols_normalizes_venue_suffix() {
     assert_eq!(by_acc.get("acc-b").map(|v| v.as_slice()), Some(&["BTC".to_string()][..]));
 }
 
-/// Audit12 A4-4: Vault must refuse to read master key through a Unix symlink.
+/// Audit13 B4-4 / B6-3: Vault must refuse to read `vault.enc` through a Unix symlink
+/// (complementing `audit5_d2_d4` which covers symlinked `vault.key`).
 #[cfg(unix)]
 #[test]
-fn audit12_vault_refuses_symlink_key_file() {
+fn audit13_vault_refuses_symlink_enc_file() {
     use deun_lib::portable::PortablePaths;
     use deun_lib::vault::VaultStore;
     let root = std::env::temp_dir().join(format!(
-        "deun-audit12-vault-symlink-{}",
+        "deun-audit13-vault-enc-symlink-{}",
         std::process::id()
     ));
     let _ = std::fs::remove_dir_all(&root);
     let data_dir = root.join("data");
     std::fs::create_dir_all(&data_dir).expect("create temp data dir");
-    let real_key = data_dir.join("real.key");
-    std::fs::write(&real_key, [0x42u8; 32]).expect("write real key");
-    let link_key = data_dir.join("vault.key");
-    std::os::unix::fs::symlink(&real_key, &link_key).expect("create symlink");
+    let key_path = data_dir.join("vault.key");
+    std::fs::write(&key_path, [0x42u8; 32]).expect("write regular key");
+    let real_enc = data_dir.join("real.enc");
+    std::fs::write(&real_enc, b"not-real-ciphertext").expect("write real enc");
+    let link_enc = data_dir.join("vault.enc");
+    std::os::unix::fs::symlink(&real_enc, &link_enc).expect("create enc symlink");
     let paths = PortablePaths {
         db_path: data_dir.join("deun.db"),
         log_dir: data_dir.join("logs"),
-        vault_key_path: link_key,
-        vault_enc_path: data_dir.join("vault.enc"),
+        vault_key_path: key_path,
+        vault_enc_path: link_enc,
         root: root.clone(),
         data_dir,
     };
     let res = VaultStore::open(&paths);
     let _ = std::fs::remove_dir_all(&root);
-    assert!(res.is_err(), "VaultStore::open must refuse symlinked vault.key");
+    assert!(res.is_err(), "VaultStore::open must refuse symlinked vault.enc");
+}
+
+/// Audit13 B4-1 & B4-3: Windows IPv4 prefix wildcards normalize to CIDR, WS matcher
+/// supports IPv4/IPv6 CIDR, and malformed port suffixes never fail-open to all ports.
+#[test]
+fn audit13_no_proxy_cidr_windows_wildcards_and_malformed_port() {
+    use deun_lib::net::proxy::{host_matches_no_proxy, parse_windows_proxy_override};
+    let parsed = parse_windows_proxy_override("127.*;10.*;192.168.*;<local>")
+        .expect("parse windows override");
+    assert!(parsed.contains("127.0.0.0/8"), "got {parsed}");
+    assert!(parsed.contains("10.0.0.0/8"), "got {parsed}");
+    assert!(parsed.contains("192.168.0.0/16"), "got {parsed}");
+    assert!(host_matches_no_proxy("10.20.30.40", Some(443), &parsed));
+    assert!(host_matches_no_proxy("192.168.5.9", Some(443), &parsed));
+    assert!(!host_matches_no_proxy("192.169.5.9", Some(443), &parsed));
+    assert!(host_matches_no_proxy("fd12::1", Some(443), "fd00::/8"));
+    assert!(!host_matches_no_proxy("fe80::1", Some(443), "fd00::/8"));
+
+    // Malformed / zero ports must be skipped rather than matching all ports.
+    assert!(!host_matches_no_proxy("example.com", Some(443), "example.com:abc"));
+    assert!(!host_matches_no_proxy("example.com", Some(443), "example.com:"));
+    assert!(!host_matches_no_proxy("example.com", Some(443), "example.com:0"));
+    assert!(!host_matches_no_proxy("::1", Some(443), "[::1]:abc"));
+    assert!(!host_matches_no_proxy("::1", Some(443), "[::1]:"));
+    assert!(host_matches_no_proxy("::1", Some(8080), "[::1]:8080"));
+}
+
+/// Audit13 B4-5: Best-effort log flush must be safe and non-blocking even when
+/// `logging::init` was never called.
+#[test]
+fn audit13_logging_flush_best_effort_noop_when_uninitialized() {
+    deun_lib::logging::flush_best_effort(std::time::Duration::from_millis(50));
 }

@@ -2444,10 +2444,11 @@ async fn try_cleanup_zombie_submitted(
                 deps,
                 "warn",
                 format!(
-                    "{transport} {} {} {label}（{}）：交易所无记录，已标记为失败并移出委托",
+                    "{transport} {} {} {label}（{}）：交易所无记录，已标记为{}并移出委托",
                     deps.bus.account_tag_with_exchange(account_id, adapter.id()),
                     symbol,
-                    crate::core::util::short_id(&failed.client_order_id)
+                    crate::core::util::short_id(&failed.client_order_id),
+                    failed.status.label_zh()
                 ),
             );
         }

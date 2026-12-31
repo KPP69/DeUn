@@ -551,6 +551,10 @@ impl LighterAdapter {
                         code: Some(code),
                         msg,
                     })
+                } else if matches!(code, 408 | 409 | 425 | 500..=599) {
+                    Err(VenueError::transport(format!(
+                        "Lighter 接口返回异常状态（code {code}：{msg}）"
+                    )))
                 } else {
                     Err(VenueError::Rejected {
                         code: Some(code),
@@ -596,7 +600,10 @@ impl LighterAdapter {
             .map_err(VenueError::transport)?;
         self.cool_down.note_read_http_status(status);
         if !status.is_success() {
-            return Err(super::order::map_order_error(status, &text));
+            return Err(match super::order::map_order_error(status, &text) {
+                VenueError::UnknownOutcome(msg) => VenueError::transport(msg),
+                other => other,
+            });
         }
         let v: Value = serde_json::from_str(&text)
             .map_err(|e| VenueError::transport(format!("Lighter 响应不是有效 JSON（{e}）")))?;

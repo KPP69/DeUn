@@ -2878,10 +2878,39 @@ fn gate_32_run_event_exit_signals_all_strategies_cancel() {
         .split("state.runner_shutdown.request_stop()")
         .next()
         .expect("request_stop() inside RunEvent::Exit");
-    let has_active_cancel_call = before_stop.lines().any(|line| {
-        let trimmed = line.trim_start();
-        !trimmed.starts_with("//") && trimmed.contains("signal_all_strategies_cancel()")
-    });
+    // Strip // line comments, /* ... */ block comments, and "..." string literals.
+    let mut code_only = String::with_capacity(before_stop.len());
+    let bytes = before_stop.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+        } else if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(bytes.len());
+        } else if bytes[i] == b'"' {
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                    i += 2;
+                } else if bytes[i] == b'"' {
+                    i += 1;
+                    break;
+                } else {
+                    i += 1;
+                }
+            }
+        } else {
+            code_only.push(bytes[i] as char);
+            i += 1;
+        }
+    }
+    let has_active_cancel_call = code_only.contains("signal_all_strategies_cancel()");
     assert!(
         has_active_cancel_call,
         "src/lib.rs RunEvent::Exit must invoke signal_all_strategies_cancel() before request_stop()"

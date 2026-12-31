@@ -877,21 +877,16 @@ async fn run_strategy_actor(
             _ = fallback.tick() => {}
         }
     }
-    let is_latest = {
+    {
         let mut gm = actor_gen.lock().unwrap_or_else(|e| e.into_inner());
         if gm.get(&inst_id).copied() == Some(my_gen) {
             gm.remove(&inst_id);
-            true
-        } else {
-            false
+            clear_dust_state(&deps, &inst_id);
+            deps.rotation_cache.evict(&inst_id);
+            deps.exec
+                .streams
+                .release_all_for(&format!("strategy:{inst_id}"), "自动池切换/暂停");
         }
-    };
-    if is_latest {
-        clear_dust_state(&deps, &inst_id);
-        deps.rotation_cache.evict(&inst_id);
-        deps.exec
-            .streams
-            .release_all_for(&format!("strategy:{inst_id}"), "自动池切换/暂停");
     }
 }
 

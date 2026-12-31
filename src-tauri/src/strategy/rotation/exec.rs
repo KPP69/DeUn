@@ -70,6 +70,7 @@ pub(crate) struct RotationSlot {
     pub(crate) last_non_flat_pnl: Option<(f64, f64)>,
     pub(crate) last_revert_ms: Option<i64>,
     pub(crate) last_cur_row: Option<super::signal::RotationSignalRow>,
+    pub(crate) last_effective_elastic_tp_bps: Option<f64>,
     pub(crate) close_maker_adverse_count: u32,
     pub(crate) fee_drift_streak: u32,
     pub(crate) close_maker_started_ms: Option<i64>,
@@ -2198,6 +2199,9 @@ pub async fn tick_rotation_strategy(
                         r.elastic_tp_bps * 1.5
                     }
                 });
+                cache.with_slot_mut(&inst.id, |slot| {
+                    slot.last_effective_elastic_tp_bps = legs.elastic_tp_bps;
+                });
                 legs.auto_hold_min = cur_row.map(|r| r.auto_hold_min);
                 legs.auto_hold_max = cur_row.map(|r| r.auto_hold_max);
                 // Compute cross-leg adverse basis divergence (%) relative to entry prices.
@@ -2767,11 +2771,17 @@ pub async fn tick_rotation_strategy(
                         );
                         let caps =
                             venue_post_only_caps(&inst.leg_a.exchange_id, &inst.leg_b.exchange_id);
-                        let cached_row = cache.with_slot(&inst.id, |slot| {
-                            slot.and_then(|s| s.last_cur_row.clone()).filter(|r| {
+                        let (cached_row, cached_eff_tp) = cache.with_slot(&inst.id, |slot| {
+                            let row = slot.and_then(|s| s.last_cur_row.clone()).filter(|r| {
                                 r.symbol.eq_ignore_ascii_case(&sym_a)
                                     || r.symbol.eq_ignore_ascii_case(state.active_symbol.as_deref().unwrap_or(""))
-                            })
+                            });
+                            let eff_tp = if row.is_some() {
+                                slot.and_then(|s| s.last_effective_elastic_tp_bps)
+                            } else {
+                                None
+                            };
+                            (row, eff_tp)
                         });
                         let cur_row: Option<&super::signal::RotationSignalRow> = cached_row.as_ref();
                         let rt_fee_bps = cur_row.map(|r| r.round_trip_fee_bps).unwrap_or_else(|| {
@@ -2861,24 +2871,25 @@ pub async fn tick_rotation_strategy(
                                 recheck_legs.executable_close_pnl_usd,
                             ) {
                                 (true, Some(exec_pnl)) if exec_pnl.is_finite() => {
-                                    let real_net = exec_pnl + exit_funding_usd - buffer_usd;
+                                    let net_after_costs = exec_pnl + exit_funding_usd;
+                                    let real_net = net_after_costs - buffer_usd;
                                     if reason == "take_profit" {
                                         if params.take_profit_min_usd > 0.0 {
                                             real_net >= params.take_profit_min_usd
                                         } else {
                                             let net_gain_bps = if recheck_notional > 0.0 {
-                                                real_net / recheck_notional * 10_000.0
+                                                net_after_costs / recheck_notional * 10_000.0
                                             } else {
                                                 0.0
                                             };
+                                            let effective_tp_bps = cached_eff_tp
+                                                .or_else(|| cur_row.map(|r| r.elastic_tp_bps));
                                             real_net >= 0.0
-                                                && cur_row
-                                                    .map(|r| r.elastic_tp_bps)
-                                                    .is_some_and(|tp| {
-                                                        tp.is_finite()
-                                                            && tp > 0.0
-                                                            && net_gain_bps >= tp
-                                                    })
+                                                && effective_tp_bps.is_some_and(|tp| {
+                                                    tp.is_finite()
+                                                        && tp > 0.0
+                                                        && net_gain_bps >= tp
+                                                })
                                         }
                                     } else {
                                         real_net >= 0.0

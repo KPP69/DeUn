@@ -1853,4 +1853,42 @@ mod prop_tests {
             })?;
         }
     }
+
+    #[test]
+    fn audit13_same_dir_bump_success_merges_prior_partial_fill() {
+        let base_info = crate::core::types::OrderInfo {
+            order_id: "ord-1".to_string(),
+            client_order_id: "cloid-1".to_string(),
+            exchange_id: "lighter".to_string(),
+            account_id: "acc-1".to_string(),
+            symbol: "ETH".to_string(),
+            side: "sell".to_string(),
+            order_type: "market".to_string(),
+            quantity: 0.17,
+            price: Some(3000.0),
+            trigger_px: None,
+            tpsl: None,
+            status: crate::core::types::OrderStatus::Filled,
+            filled_quantity: 0.17, // rem_qty(0.05) + bump_qty(0.12)
+            remaining_quantity: 0.0,
+            average_fill_price: Some(3000.0),
+            error: None,
+            origin: "rescue".to_string(),
+            created_at: 1,
+            updated_at: 1,
+            reduce_only: true,
+            is_position_tpsl: false,
+        };
+        // Full flatten after bump: original 1.0 = prior_filled(0.95) + rem_qty(0.05)
+        let merged = crate::strategy::rescue::merge_same_dir_bump_success_info(0.95, 0.05, base_info.clone(), 0.01);
+        assert!((merged.filled_quantity - 1.0).abs() < 1e-12);
+        assert_eq!(merged.remaining_quantity, 0.0);
+
+        // Partial flatten after bump (0.02 still left unflattened):
+        let mut partial_info = base_info;
+        partial_info.remaining_quantity = 0.02;
+        let merged_partial = crate::strategy::rescue::merge_same_dir_bump_success_info(0.95, 0.05, partial_info, 0.01);
+        assert!((merged_partial.filled_quantity - 0.98).abs() < 1e-12);
+        assert!((merged_partial.remaining_quantity - 0.02).abs() < 1e-12);
+    }
 }

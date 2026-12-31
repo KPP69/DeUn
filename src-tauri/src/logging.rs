@@ -146,14 +146,21 @@ impl Write for RollingWriter {
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
+enum LogMsg {
+    Chunk(Vec<u8>),
+    Flush(SyncSender<()>),
+}
+
+static LOG_TX: std::sync::OnceLock<SyncSender<LogMsg>> = std::sync::OnceLock::new();
+
 #[derive(Clone)]
 struct AsyncLogMaker {
-    tx: SyncSender<Vec<u8>>,
+    tx: SyncSender<LogMsg>,
     dropped: Arc<AtomicU64>,
 }
 
 struct AsyncLogWriter {
-    tx: SyncSender<Vec<u8>>,
+    tx: SyncSender<LogMsg>,
     dropped: Arc<AtomicU64>,
 }
 
@@ -181,7 +188,7 @@ impl Write for AsyncLogWriter {
             } else {
                 buf.to_vec()
             };
-            if self.tx.try_send(payload).is_err() {
+            if self.tx.try_send(LogMsg::Chunk(payload)).is_err() {
                 self.dropped
                     .fetch_add(pending_drops.saturating_add(1), Ordering::Relaxed);
             }
@@ -198,19 +205,38 @@ impl Write for AsyncLogWriter {
 /// a dedicated non-blocking background thread (`deun-logger`). Safe to call
 /// once at startup; a second call is a no-op. Never panics.
 pub fn init(log_dir: &Path) {
-    let (tx, rx) = sync_channel::<Vec<u8>>(LOG_CHANNEL_CAPACITY);
+    let (tx, rx) = sync_channel::<LogMsg>(LOG_CHANNEL_CAPACITY);
+    let _ = LOG_TX.set(tx.clone());
     let dropped = Arc::new(AtomicU64::new(0));
     let dir = log_dir.to_path_buf();
     let _ = std::thread::Builder::new()
         .name("deun-logger".into())
         .spawn(move || {
             let mut writer = RollingWriter::new(&dir);
-            while let Ok(chunk) = rx.recv() {
-                let _ = writer.write_all(&chunk);
+            while let Ok(msg) = rx.recv() {
+                match msg {
+                    LogMsg::Chunk(chunk) => {
+                        let _ = writer.write_all(&chunk);
+                    }
+                    LogMsg::Flush(ack) => {
+                        let _ = writer.flush();
+                        let _ = ack.send(());
+                        continue;
+                    }
+                }
+                let mut pending_acks: Vec<SyncSender<()>> = Vec::new();
                 while let Ok(next) = rx.try_recv() {
-                    let _ = writer.write_all(&next);
+                    match next {
+                        LogMsg::Chunk(chunk) => {
+                            let _ = writer.write_all(&chunk);
+                        }
+                        LogMsg::Flush(ack) => pending_acks.push(ack),
+                    }
                 }
                 let _ = writer.flush();
+                for ack in pending_acks {
+                    let _ = ack.send(());
+                }
             }
         });
     let _ = tracing_subscriber::fmt()
@@ -220,13 +246,25 @@ pub fn init(log_dir: &Path) {
         .try_init();
 }
 
+/// Best-effort bounded flush of queued async log chunks before process exit.
+/// No-op if `init()` was never called; never panics or blocks past `timeout`.
+pub fn flush_best_effort(timeout: std::time::Duration) {
+    let Some(tx) = LOG_TX.get() else {
+        return;
+    };
+    let (ack_tx, ack_rx) = sync_channel::<()>(1);
+    if tx.try_send(LogMsg::Flush(ack_tx)).is_ok() {
+        let _ = ack_rx.recv_timeout(timeout);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn async_log_writer_counts_dropped_chunks_and_reports_on_recovery() {
-        let (tx, rx) = sync_channel::<Vec<u8>>(1);
+        let (tx, rx) = sync_channel::<LogMsg>(1);
         let dropped = Arc::new(AtomicU64::new(0));
         let mut writer = AsyncLogWriter {
             tx,
@@ -240,12 +278,18 @@ mod tests {
         assert_eq!(dropped.load(Ordering::Relaxed), 2);
 
         // Drain the first chunk to free space.
-        assert_eq!(rx.recv().unwrap(), b"first\n");
+        match rx.recv().unwrap() {
+            LogMsg::Chunk(bytes) => assert_eq!(bytes, b"first\n"),
+            LogMsg::Flush(_) => panic!("expected chunk"),
+        }
 
         // Next write must prepend the dropped notice and reset counter to 0.
         writer.write_all(b"fourth\n").unwrap();
         assert_eq!(dropped.load(Ordering::Relaxed), 0);
-        let recovered = String::from_utf8(rx.recv().unwrap()).unwrap();
+        let recovered = match rx.recv().unwrap() {
+            LogMsg::Chunk(bytes) => String::from_utf8(bytes).unwrap(),
+            LogMsg::Flush(_) => panic!("expected chunk"),
+        };
         assert_eq!(recovered, "[logger] dropped 2 log chunks\nfourth\n");
     }
 

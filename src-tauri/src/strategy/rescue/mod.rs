@@ -1440,7 +1440,7 @@ async fn execute_anomaly_rescue(
                 target: SameDirLeg<'_>,
                 origin: &str,
                 slip_bps: f64,
-            ) -> Result<crate::core::types::OrderInfo, String> {
+            ) -> Result<crate::core::types::OrderInfo, (String, Option<f64>)> {
                 let side = side_for_qty(target.net);
                 let qty = target.net.abs();
                 if is_bump_tried(
@@ -1451,7 +1451,7 @@ async fn execute_anomaly_rescue(
                     qty,
                     target.step,
                 ) {
-                    return Err("bump_already_tried".to_string());
+                    return Err(("bump_already_tried".to_string(), None));
                 }
                 match rescue_orphan_with_base_detailed(&deps.exec, target.leg, side, qty, target.mark, origin, slip_bps).await {
                     Ok(info) => Ok(info),
@@ -1459,7 +1459,8 @@ async fn execute_anomaly_rescue(
                         if err.min_notional_rejected
                             || execution::is_min_notional_rejection(&err.message) =>
                     {
-                        let rem_qty = if err.filled_qty.is_finite() && err.filled_qty > 0.0 {
+                        let has_partial = err.filled_qty.is_finite() && err.filled_qty > 0.0;
+                        let rem_qty = if has_partial {
                             if err.remaining_qty.is_finite() {
                                 err.remaining_qty.max(0.0)
                             } else {
@@ -1468,8 +1469,13 @@ async fn execute_anomaly_rescue(
                         } else {
                             qty
                         };
+                        let partial_rem_signed = if has_partial {
+                            Some(rem_qty.copysign(target.net))
+                        } else {
+                            None
+                        };
                         if rem_qty <= target.step.max(1e-9) * 0.5 {
-                            if err.filled_qty.is_finite() && err.filled_qty > 0.0 {
+                            if has_partial {
                                 let now = crate::core::util::now_ms();
                                 return Ok(crate::core::types::OrderInfo {
                                     order_id: String::new(),
@@ -1495,7 +1501,7 @@ async fn execute_anomaly_rescue(
                                     is_position_tpsl: false,
                                 });
                             }
-                            return Err(err.message);
+                            return Err((err.message, None));
                         }
                         if mark_bump_tried(
                             deps,
@@ -1520,21 +1526,42 @@ async fn execute_anomaly_rescue(
                                 },
                             )
                             .await
+                            .map(|info| {
+                                merge_same_dir_bump_success_info(
+                                    err.filled_qty,
+                                    rem_qty,
+                                    info,
+                                    target.step,
+                                )
+                            })
                             .map_err(|bump_err| {
-                                if err.filled_qty.is_finite() && err.filled_qty > 0.0 {
+                                let msg = if has_partial {
                                     format!(
                                         "bump_failed:已部分平仓 {:.6}，剩余 {:.6} 补仓失败：{bump_err}",
                                         err.filled_qty, rem_qty
                                     )
                                 } else {
                                     format!("bump_failed:{bump_err}")
-                                }
+                                };
+                                (msg, partial_rem_signed)
                             })
                         } else {
-                            Err("bump_already_tried".to_string())
+                            Err(("bump_already_tried".to_string(), partial_rem_signed))
                         }
                     }
-                    Err(err) => Err(err.message),
+                    Err(err) => {
+                        let partial_rem_signed = if err.filled_qty.is_finite() && err.filled_qty > 0.0 {
+                            let rem_qty = if err.remaining_qty.is_finite() {
+                                err.remaining_qty.max(0.0)
+                            } else {
+                                (qty - err.filled_qty).max(0.0)
+                            };
+                            Some(rem_qty.copysign(target.net))
+                        } else {
+                            None
+                        };
+                        Err((err.message, partial_rem_signed))
+                    }
                 }
             }
             let (ra, rb) = tokio::join!(
@@ -1585,12 +1612,20 @@ async fn execute_anomaly_rescue(
                     }
                 }
                 _ => {
-                    let rem_a = ra.as_ref().map(|ia| residual_signed(net_a, ia, step_a)).unwrap_or(net_a);
-                    let rem_b = rb.as_ref().map(|ib| residual_signed(net_b, ib, step_b)).unwrap_or(net_b);
+                    let rem_a = match &ra {
+                        Ok(ia) => residual_signed(net_a, ia, step_a),
+                        Err((_, Some(rem))) => *rem,
+                        Err((_, None)) => net_a,
+                    };
+                    let rem_b = match &rb {
+                        Ok(ib) => residual_signed(net_b, ib, step_b),
+                        Err((_, Some(rem))) => *rem,
+                        Err((_, None)) => net_b,
+                    };
                     let px_a = ra.as_ref().ok().and_then(positive_fill_px);
                     let px_b = rb.as_ref().ok().and_then(positive_fill_px);
-                    let ea = ra.as_ref().err().map(|s| s.as_str()).unwrap_or("已平");
-                    let eb = rb.as_ref().err().map(|s| s.as_str()).unwrap_or("已平");
+                    let ea = ra.as_ref().err().map(|(s, _)| s.as_str()).unwrap_or("已平");
+                    let eb = rb.as_ref().err().map(|(s, _)| s.as_str()).unwrap_or("已平");
                     if ea.starts_with("bump_failed:") || eb.starts_with("bump_failed:") {
                         let detail = format!(
                             "A={}, B={}",
@@ -1613,6 +1648,32 @@ async fn execute_anomaly_rescue(
             }
         }
     }
+}
+
+/// Merge a prior partial fill (`prior_filled`) with the `OrderInfo` returned by
+/// `bump_and_flatten_leg(qty: rem_qty)` so downstream `residual_signed` sees the
+/// total original position closed instead of only the bump-flatten leg's fill.
+pub(crate) fn merge_same_dir_bump_success_info(
+    prior_filled: f64,
+    rem_qty: f64,
+    mut info: crate::core::types::OrderInfo,
+    step: f64,
+) -> crate::core::types::OrderInfo {
+    if prior_filled.is_finite() && prior_filled > 0.0 && rem_qty.is_finite() && rem_qty >= 0.0 {
+        let rem_left = if info.remaining_quantity.is_finite() {
+            let r = info.remaining_quantity.max(0.0);
+            if crate::core::precision::is_order_flat(r, step) {
+                0.0
+            } else {
+                r.min(rem_qty)
+            }
+        } else {
+            0.0
+        };
+        info.filled_quantity = prior_filled + (rem_qty - rem_left).max(0.0);
+        info.remaining_quantity = rem_left;
+    }
+    info
 }
 
 /// Built-in holding-period 敞口补平: detects a naked single leg, imbalanced

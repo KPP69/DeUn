@@ -165,29 +165,49 @@ fn write_key_file(path: &Path, key: &[u8; KEY_LEN]) -> VaultResult<()> {
     atomic_write(path, key)
 }
 
-fn read_key_file(path: &Path) -> VaultResult<zeroize::Zeroizing<[u8; KEY_LEN]>> {
+fn read_regular_file_checked(
+    path: &Path,
+    tighten_0600: bool,
+    label: &str,
+) -> VaultResult<Vec<u8>> {
+    use std::io::Read;
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
         if let Ok(meta) = std::fs::symlink_metadata(path) {
             if meta.file_type().is_symlink() {
                 return Err(VaultError::Io(std::io::Error::new(
                     std::io::ErrorKind::InvalidInput,
-                    "refusing to read vault key through symlink",
+                    format!("refusing to read {label} through symlink"),
                 )));
-            } else {
-                let mode = meta.permissions().mode();
-                if mode & 0o077 != 0 {
-                    if let Err(e) =
-                        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
-                    {
-                        tracing::warn!("[vault] failed to tighten key file permissions to 0600: {e}");
-                    }
-                }
             }
         }
     }
-    let mut bytes = std::fs::read(path)?;
+    let mut file = std::fs::File::open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(VaultError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("refusing to read non-regular {label} file"),
+        )));
+    }
+    #[cfg(unix)]
+    if tighten_0600 {
+        use std::os::unix::fs::PermissionsExt;
+        if meta.permissions().mode() & 0o077 != 0 {
+            if let Err(e) = file.set_permissions(std::fs::Permissions::from_mode(0o600)) {
+                tracing::warn!("[vault] failed to tighten {label} permissions to 0600: {e}");
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = tighten_0600;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
+fn read_key_file(path: &Path) -> VaultResult<zeroize::Zeroizing<[u8; KEY_LEN]>> {
+    let mut bytes = read_regular_file_checked(path, true, "vault key")?;
     if bytes.len() != KEY_LEN {
         let len = bytes.len();
         zeroize_bytes(&mut bytes);
@@ -256,7 +276,7 @@ impl VaultStore {
             (true, _) => {
                 let key = read_key_file(&paths.vault_key_path)?;
                 let map = if enc_exists {
-                    let raw = std::fs::read(&paths.vault_enc_path)?;
+                    let raw = read_regular_file_checked(&paths.vault_enc_path, false, "vault data")?;
                     let mut plain = decrypt_bytes(&key, &raw)?;
                     let parsed = serde_json::from_slice::<HashMap<String, Value>>(&plain)
                         .map_err(|_| VaultError::DecryptFailed);

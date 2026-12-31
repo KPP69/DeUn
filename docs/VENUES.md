@@ -69,7 +69,7 @@
 1. 新建 `src-tauri/src/venues/<dex>/`（`mod.rs`、`catalog.rs`、`stream.rs`、`rest.rs`、`order.rs`、`account_ws.rs`、`sign.rs`；Lighter 链上交易编码另含 `tx.rs`），实现 `Venue` 与 `ExchangeAdapter`（精度与私有 WS 循环复用 `src-tauri/src/venues/common.rs`）。
 2. 在 `src-tauri/src/venues/mod.rs` 的 `all()` 静态数组注册 1 行（前端表单、前缀与能力判断由 `VenueSchema` 自动驱动）。
 3. 若该所有特殊限频或公有 WS 路由，直接在 `Venue` trait 覆写 `order_rate_limit_per_min` 与 `mux_endpoint`（由 `src-tauri/tests/gates.rs` 静态拦截业务层硬编码）。
-4. 补齐签名向量、盘口/账户解析与错误映射单元测试，通过 `cargo clippy --locked --all-targets -- -D warnings` 与 `cargo test --locked`。
+4. 补齐签名向量、盘口/账户解析与错误映射单元测试，通过 `cargo clippy --locked --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings` 与 `cargo test --locked --manifest-path src-tauri/Cargo.toml`。
 5. 同步更新 `docs/VENUES.md` 与 `README.md`。
 
 ### 能力矩阵扩展（保护单与轮换策略契约）

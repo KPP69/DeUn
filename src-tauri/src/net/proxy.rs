@@ -15,6 +15,10 @@ static CACHED_PROXY: std::sync::LazyLock<arc_swap::ArcSwapOption<String>> =
     std::sync::LazyLock::new(arc_swap::ArcSwapOption::empty);
 static CACHE_INITIALIZED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
+static CACHED_PROXY_OVERRIDE: std::sync::LazyLock<arc_swap::ArcSwapOption<String>> =
+    std::sync::LazyLock::new(arc_swap::ArcSwapOption::empty);
+static OVERRIDE_CACHE_INITIALIZED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 static WARNED_INVALID_PROXIES: std::sync::LazyLock<
     std::sync::Mutex<std::collections::HashSet<(String, String)>>,
 > = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashSet::new()));
@@ -25,16 +29,40 @@ pub fn resolve_proxy() -> Option<String> {
     env_proxy().or_else(registry_proxy)
 }
 
+/// Effective Windows `ProxyOverride` list (`None` on non-Windows or when inactive).
+pub fn resolve_proxy_override() -> Option<String> {
+    registry_proxy_override()
+}
+
 /// Commit a resolved (and debounced) OS proxy value into the lock-free process cache.
 pub fn set_cached_proxy(proxy: Option<String>) {
     CACHED_PROXY.store(proxy.map(std::sync::Arc::new));
     CACHE_INITIALIZED.store(true, std::sync::atomic::Ordering::Release);
 }
 
-/// Re-read the OS proxy setting and update the lock-free process cache.
+/// Commit a resolved Windows `ProxyOverride` list into the lock-free process cache.
+pub fn set_cached_proxy_override(override_list: Option<String>) {
+    CACHED_PROXY_OVERRIDE.store(override_list.map(std::sync::Arc::new));
+    OVERRIDE_CACHE_INITIALIZED.store(true, std::sync::atomic::Ordering::Release);
+}
+
+/// Read the latest watcher-cached Windows `ProxyOverride` wait-free (no Win32
+/// registry I/O on async Tokio workers). Lazily initializes on first call.
+pub fn cached_proxy_override() -> Option<String> {
+    if OVERRIDE_CACHE_INITIALIZED.load(std::sync::atomic::Ordering::Acquire) {
+        CACHED_PROXY_OVERRIDE.load().as_deref().cloned()
+    } else {
+        let resolved = resolve_proxy_override();
+        set_cached_proxy_override(resolved.clone());
+        resolved
+    }
+}
+
+/// Re-read the OS proxy setting (and Windows `ProxyOverride`) and update the lock-free caches.
 pub fn refresh_cached_proxy() -> Option<String> {
     let resolved = resolve_proxy();
     set_cached_proxy(resolved.clone());
+    set_cached_proxy_override(resolve_proxy_override());
     resolved
 }
 
@@ -149,6 +177,23 @@ fn validate_proxy_source(source: &str, url: String) -> Option<String> {
     }
 }
 
+/// Convert Windows IPv4 prefix wildcards (`127.*`, `10.*`, `192.168.*`, `192.168.1.*`)
+/// into standard CIDR notation (`127.0.0.0/8`, `10.0.0.0/8`, `192.168.0.0/16`, `192.168.1.0/24`)
+/// so both `reqwest::NoProxy` and our WS matcher interpret them identically.
+fn windows_ipv4_wildcard_to_cidr(token: &str) -> Option<String> {
+    let prefix = token.strip_suffix(".*")?;
+    let octets: Vec<u8> = prefix
+        .split('.')
+        .map(|s| s.parse::<u8>().ok())
+        .collect::<Option<Vec<_>>>()?;
+    match octets.as_slice() {
+        [a] => Some(format!("{a}.0.0.0/8")),
+        [a, b] => Some(format!("{a}.{b}.0.0/16")),
+        [a, b, c] => Some(format!("{a}.{b}.{c}.0/24")),
+        _ => None,
+    }
+}
+
 /// Convert Windows `ProxyOverride` (`;`-separated, may contain `<local>`, `*.domain`,
 /// `127.*`) into a normalized comma-separated `NO_PROXY` string.
 pub fn parse_windows_proxy_override(raw: &str) -> Option<String> {
@@ -168,6 +213,10 @@ pub fn parse_windows_proxy_override(raw: &str) -> Option<String> {
             if !rest.is_empty() {
                 entries.push(format!(".{rest}"));
             }
+        } else if let Some(cidr) = windows_ipv4_wildcard_to_cidr(p) {
+            if !entries.iter().any(|e| e == &cidr) {
+                entries.push(cidr);
+            }
         } else {
             entries.push(p.to_string());
         }
@@ -180,7 +229,7 @@ pub fn parse_windows_proxy_override(raw: &str) -> Option<String> {
 }
 
 /// Combined `NO_PROXY` list from environment variables (`NO_PROXY` / `no_proxy`)
-/// plus Windows `ProxyOverride` registry rules when active.
+/// plus the lock-free cached Windows `ProxyOverride` registry rules when active.
 pub fn effective_no_proxy_list() -> Option<String> {
     let mut parts: Vec<String> = Vec::new();
     for k in ["NO_PROXY", "no_proxy"] {
@@ -191,7 +240,7 @@ pub fn effective_no_proxy_list() -> Option<String> {
             }
         }
     }
-    if let Some(win_override) = registry_proxy_override() {
+    if let Some(win_override) = cached_proxy_override() {
         parts.push(win_override);
     }
     if parts.is_empty() {
@@ -201,10 +250,66 @@ pub fn effective_no_proxy_list() -> Option<String> {
     }
 }
 
+/// `NO_PROXY` list sanitized for `reqwest::NoProxy::from_string` (strips literal
+/// `<local>` tokens which `reqwest` treats as a literal domain name; loopback
+/// entries `localhost,127.0.0.1,::1` expanded by `parse_windows_proxy_override`
+/// are preserved).
+pub fn effective_no_proxy_list_for_reqwest() -> Option<String> {
+    let raw = effective_no_proxy_list()?;
+    let filtered: Vec<&str> = raw
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("<local>"))
+        .collect();
+    if filtered.is_empty() {
+        None
+    } else {
+        Some(filtered.join(","))
+    }
+}
+
+fn host_matches_cidr(norm_host: &str, cidr: &str) -> bool {
+    let Some((net_str, prefix_str)) = cidr.split_once('/') else {
+        return false;
+    };
+    let Ok(prefix_len) = prefix_str.parse::<u32>() else {
+        return false;
+    };
+    let Ok(host_ip) = norm_host.parse::<std::net::IpAddr>() else {
+        return false;
+    };
+    let Ok(net_ip) = net_str
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .parse::<std::net::IpAddr>()
+    else {
+        return false;
+    };
+    match (host_ip, net_ip) {
+        (std::net::IpAddr::V4(h), std::net::IpAddr::V4(n)) if prefix_len <= 32 => {
+            let mask = if prefix_len == 0 {
+                0u32
+            } else {
+                !0u32 << (32 - prefix_len)
+            };
+            (u32::from(h) & mask) == (u32::from(n) & mask)
+        }
+        (std::net::IpAddr::V6(h), std::net::IpAddr::V6(n)) if prefix_len <= 128 => {
+            let mask = if prefix_len == 0 {
+                0u128
+            } else {
+                !0u128 << (128 - prefix_len)
+            };
+            (u128::from(h) & mask) == (u128::from(n) & mask)
+        }
+        _ => false,
+    }
+}
+
 /// Match a target `(host, port)` against a comma-separated `NO_PROXY` list.
-/// Supports `*`, `<local>`, exact hostnames/IPs, optional `:port` qualifiers
-/// (enforcing exact port match when an entry specifies a port), prefix wildcards
-/// like `127.*`, and domain suffixes (`.example.com` or `example.com`).
+/// Supports `*`, `<local>`, exact hostnames/IPs, IPv4/IPv6 CIDR blocks, optional
+/// `:port` qualifiers (ignoring malformed port entries instead of bypassing all
+/// ports), prefix wildcards like `127.*`, and domain suffixes (`.example.com` or `example.com`).
 pub fn host_matches_no_proxy(host: &str, port: Option<u16>, no_proxy_list: &str) -> bool {
     let norm_host = host
         .trim()
@@ -234,18 +339,27 @@ pub fn host_matches_no_proxy(host: &str, port: Option<u16>, no_proxy_list: &str)
         }
         let (host_only, entry_port): (&str, Option<u16>) = if let Some(rest) = entry.strip_prefix('[') {
             if let Some((h, after_bracket)) = rest.split_once(']') {
-                let p = after_bracket
-                    .strip_prefix(':')
-                    .and_then(|s| s.parse::<u16>().ok());
-                (h, p)
+                if after_bracket.is_empty() {
+                    (h, None)
+                } else if let Some(p_str) = after_bracket.strip_prefix(':') {
+                    match p_str.parse::<u16>().ok().filter(|&p| p > 0) {
+                        Some(p) => (h, Some(p)),
+                        None => continue,
+                    }
+                } else {
+                    continue;
+                }
             } else {
-                (rest, None)
+                continue;
             }
         } else if entry.matches(':').count() == 1 {
-            let mut it = entry.splitn(2, ':');
-            let h = it.next().unwrap_or(entry);
-            let p = it.next().and_then(|s| s.parse::<u16>().ok());
-            (h, p)
+            let Some((h, p_str)) = entry.split_once(':') else {
+                continue;
+            };
+            match p_str.parse::<u16>().ok().filter(|&p| p > 0) {
+                Some(p) => (h, Some(p)),
+                None => continue,
+            }
         } else {
             (entry, None)
         };
@@ -253,6 +367,12 @@ pub fn host_matches_no_proxy(host: &str, port: Option<u16>, no_proxy_list: &str)
             if port != Some(ep) {
                 continue;
             }
+        }
+        if host_only.contains('/') {
+            if host_matches_cidr(&norm_host, host_only) {
+                return true;
+            }
+            continue;
         }
         let norm_entry = host_only
             .trim_start_matches('*')

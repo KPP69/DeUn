@@ -298,18 +298,29 @@ pub fn run() {
                     let poll_proxy = || async {
                         #[cfg(windows)]
                         {
-                            tokio::task::spawn_blocking(crate::net::proxy::resolve_proxy)
-                                .await
-                                .ok()
+                            tokio::task::spawn_blocking(|| {
+                                (
+                                    crate::net::proxy::resolve_proxy(),
+                                    crate::net::proxy::resolve_proxy_override(),
+                                )
+                            })
+                            .await
+                            .ok()
                         }
                         #[cfg(not(windows))]
                         {
-                            Some(crate::net::proxy::resolve_proxy())
+                            Some((
+                                crate::net::proxy::resolve_proxy(),
+                                crate::net::proxy::resolve_proxy_override(),
+                            ))
                         }
                     };
-                    let initial = poll_proxy().await.flatten();
+                    let (initial, mut last_override) =
+                        poll_proxy().await.unwrap_or((None, None));
                     crate::net::proxy::set_cached_proxy(initial.clone());
-                    let mut watcher = crate::net::proxy::OsProxyWatcherState::new(initial);
+                    crate::net::proxy::set_cached_proxy_override(last_override.clone());
+                    let mut watcher = crate::net::proxy::OsProxyWatcherState::new(initial.clone());
+                    let mut active_proxy = initial;
                     let started = std::time::Instant::now();
                     let mut tick = tokio::time::interval(Duration::from_secs(3));
                     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -319,15 +330,26 @@ pub fn run() {
                             biased;
                             _ = net_shutdown.wait_stopping() => break,
                             _ = tick.tick() => {
-                                let Some(current) = poll_proxy().await else {
+                                let Some((current, current_override)) = poll_proxy().await else {
                                     continue;
                                 };
                                 let now_ms = started.elapsed().as_millis() as u64;
-                                if let Some(switched) = watcher.observe(current, now_ms) {
-                                    crate::net::proxy::set_cached_proxy(switched.clone());
+                                let proxy_switched = watcher.observe(current, now_ms);
+                                let override_changed = current_override != last_override;
+                                if proxy_switched.is_some() || override_changed {
+                                    if let Some(ref switched) = proxy_switched {
+                                        active_proxy = switched.clone();
+                                        crate::net::proxy::set_cached_proxy(active_proxy.clone());
+                                    }
+                                    if override_changed {
+                                        last_override = current_override;
+                                        crate::net::proxy::set_cached_proxy_override(
+                                            last_override.clone(),
+                                        );
+                                    }
                                     let st = state.clone();
                                     let label = crate::net::proxy::format_os_proxy_label(
-                                        switched.as_deref(),
+                                        active_proxy.as_deref(),
                                     );
                                     match tokio::task::spawn_blocking(move || {
                                         crate::net::reset_http_client();
@@ -509,6 +531,7 @@ pub fn run() {
                             tracing::error!("[shutdown] flush_order_history failed, skipping checkpoint_wal: {e}");
                         }
                     }
+                    crate::logging::flush_best_effort(Duration::from_millis(200));
                 }
             }
         });

@@ -706,7 +706,7 @@ impl PairLeaseManager {
             .collect()
     }
 
-    /// Map each account id involved in an active lease to its leased symbol(s) (uppercased).
+    /// Map each account id involved in an active lease to its leased normalized base symbol(s).
     pub fn active_symbols_by_account(&self) -> HashMap<String, Vec<String>> {
         let map = lock_recover(&self.leases);
         let mut out: HashMap<String, Vec<String>> = HashMap::new();

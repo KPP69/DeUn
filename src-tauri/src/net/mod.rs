@@ -83,7 +83,7 @@ fn apply_proxy_policy(
         }
         match reqwest::Proxy::all(url) {
             Ok(p) => {
-                let no_proxy = proxy::effective_no_proxy_list()
+                let no_proxy = proxy::effective_no_proxy_list_for_reqwest()
                     .and_then(|list| reqwest::NoProxy::from_string(&list))
                     .or_else(reqwest::NoProxy::from_env);
                 return (b.proxy(p.no_proxy(no_proxy)), true);
