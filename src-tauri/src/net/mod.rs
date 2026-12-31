@@ -103,7 +103,7 @@ fn build_shared_client() -> reqwest::Client {
         .http2_keep_alive_while_idle(true)
         .pool_idle_timeout(std::time::Duration::from_secs(75))
         .user_agent("DeUn/0.1.0");
-    let resolved_proxy = proxy::resolve_proxy();
+    let resolved_proxy = proxy::cached_proxy();
     let (b, used_proxy) = apply_proxy_policy(b, resolved_proxy.as_deref());
     b.build().unwrap_or_else(|e| {
         if used_proxy {

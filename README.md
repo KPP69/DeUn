@@ -14,7 +14,7 @@
 - **策略**：跨所价差均值回归（`spread`）与费率对冲轮换（`rotation`）双引擎、24h 标定 / 信号数据面板与一键「全部停止」。
 - **交易**：实时持仓分组与一键平仓、部分减仓 IOC、原生止盈止损保护单、活动委托、策略回合与成交明细。
 - **数据**：本地标的目录搜索、七所实时盘口（5 Hz BBO 批量 `market://books`）与资金费率对比、锁定排序防跳行。
-- **系统**：主题切换、全局本地代理（REST + WS 热生效）、目录状态与数据/日志目录快捷入口。
+- **系统**：主题切换、自动跟随电脑系统代理/TUN（切换系统代理约 3 秒内自动重连）、目录状态与数据/日志目录快捷入口。
 
 内置 7 家永续 DEX（Hyperliquid、Lighter、RH Lighter、Entropy `io`、Arcus、Arch、PopDEX），详见 [`docs/VENUES.md`](./docs/VENUES.md)；策略算法与风控详见 [`docs/STRATEGIES.md`](./docs/STRATEGIES.md)。
 
@@ -31,7 +31,6 @@ DeUn/
     deun.db      # SQLite WAL（基础 7 表 + v1 迁移 2 表）
     vault.key    # AES-256-GCM 主密钥（迁移需与 vault.enc 同拷）
     vault.enc    # 加密后的交易所凭证
-    proxy.json   # 自定义本地代理配置（可选）
     logs/        # app.log（5 MB 滚动）与 crash.log
     webview/     # WebView2 本地缓存
 ```

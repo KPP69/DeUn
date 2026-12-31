@@ -294,7 +294,7 @@ mod tests {
     }
 
     #[test]
-    fn nan_and_inf_floats_are_sanitized_to_zero_and_detail_json_has_9_keys() {
+    fn nan_and_inf_floats_fail_closed_to_null_and_detail_json_has_11_keys() {
         let (root, db) = temp_db();
         let bus = EventBus::new(16);
         let inst = sample_instance(false);

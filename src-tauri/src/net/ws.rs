@@ -168,7 +168,7 @@ pub async fn connect_ws_tagged(
     source: &str,
     tag: &str,
 ) -> Result<(WsStream, Response), String> {
-    let proxy = super::proxy::resolve_proxy();
+    let proxy = super::proxy::cached_proxy();
     match connect_ws_with_proxy(url, proxy.as_deref(), timeout).await {
         Ok(v) => Ok(v),
         Err(e) => {
@@ -188,7 +188,7 @@ pub async fn connect_ws_tagged(
 }
 
 /// Dial with an explicit proxy (None = direct). Testable without env vars
-/// or the proxy file.
+/// or OS proxy settings.
 pub async fn connect_ws_with_proxy(
     url: &str,
     proxy: Option<&str>,

@@ -146,13 +146,21 @@ pub fn run() {
                             break;
                         }
                         let db_batch = prune_db.clone();
-                        let _ = tokio::task::spawn_blocking(move || {
-                            let _ = crate::strategy::spread::premium::prune_old(&db_batch);
+                        if let Err(e) = tokio::task::spawn_blocking(move || {
+                            if let Err(err) = crate::strategy::spread::premium::prune_old(&db_batch)
+                            {
+                                tracing::warn!("[prune] premium::prune_old failed: {err}");
+                            }
                             db_batch.prune_order_history(90);
-                            let _ = db_batch.prune_strategy_records(90);
+                            if let Err(err) = db_batch.prune_strategy_records(90) {
+                                tracing::warn!("[prune] prune_strategy_records failed: {err}");
+                            }
                             db_batch.prune_rotation_cycles(90);
                         })
-                        .await;
+                        .await
+                        {
+                            tracing::warn!("[prune] background prune task failed: {e}");
+                        }
                         delay = std::time::Duration::from_secs(86_400);
                     }
                 });
@@ -198,18 +206,28 @@ pub fn run() {
                         }
                     };
                     for acc in stored {
+                        if boot_state.runner_shutdown.is_stopping() {
+                            break;
+                        }
                         if !acc.credential_configured {
                             continue;
                         }
                         let st = boot_state.clone();
                         let id = acc.id;
                         let child_handle = tauri::async_runtime::spawn(async move {
+                            if st.runner_shutdown.is_stopping() {
+                                return;
+                            }
                             if let Err(e) =
                                 commands::accounts::connect_account_internal(&st, &id).await
                             {
                                 tracing::warn!("[boot] auto-connect account {id} failed: {e}");
                             }
                         });
+                        if boot_state.runner_shutdown.is_stopping() {
+                            child_handle.abort();
+                            break;
+                        }
                         crate::core::util::lock_recover(&boot_state.background_tasks)
                             .push(child_handle);
                     }
@@ -270,16 +288,28 @@ pub fn run() {
                 crate::core::util::lock_recover(&s2.background_tasks).push(catalog_handle);
             }
             // Automatic OS network watcher: detects system proxy <-> direct/TUN toggles
-            // every 3s and transparently rebuilds HTTP + reconnects WS streams with zero
-            // manual clicks required.
+            // every 3s, updates the wait-free proxy cache, and transparently rebuilds
+            // HTTP + reconnects WS streams with zero manual clicks required.
             {
                 let state = catalog_state.clone();
                 let s2 = catalog_state.clone();
                 let net_shutdown = state.runner_shutdown.clone();
                 let net_handle = tauri::async_runtime::spawn(async move {
-                    let mut last_proxy = tokio::task::spawn_blocking(crate::net::proxy::resolve_proxy)
-                        .await
-                        .unwrap_or(None);
+                    let poll_proxy = || async {
+                        #[cfg(windows)]
+                        {
+                            tokio::task::spawn_blocking(crate::net::proxy::refresh_cached_proxy)
+                                .await
+                                .ok()
+                        }
+                        #[cfg(not(windows))]
+                        {
+                            Some(crate::net::proxy::refresh_cached_proxy())
+                        }
+                    };
+                    let initial = poll_proxy().await.flatten();
+                    let mut watcher = crate::net::proxy::OsProxyWatcherState::new(initial);
+                    let started = std::time::Instant::now();
                     let mut tick = tokio::time::interval(Duration::from_secs(3));
                     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                     tick.tick().await;
@@ -288,33 +318,34 @@ pub fn run() {
                             biased;
                             _ = net_shutdown.wait_stopping() => break,
                             _ = tick.tick() => {
-                                let current = match tokio::task::spawn_blocking(
-                                    crate::net::proxy::resolve_proxy,
-                                )
-                                .await
-                                {
-                                    Ok(v) => v,
-                                    Err(_) => continue,
+                                let Some(current) = poll_proxy().await else {
+                                    continue;
                                 };
-                                if current != last_proxy {
-                                    last_proxy = current.clone();
+                                let now_ms = started.elapsed().as_millis() as u64;
+                                if let Some(switched) = watcher.observe(current, now_ms) {
                                     let st = state.clone();
-                                    let label = current
-                                        .as_deref()
-                                        .map(|u| format!("系统代理 {}", crate::net::redact_url_for_log(u)))
-                                        .unwrap_or_else(|| "系统直连 / TUN".to_string());
-                                    let _ = tokio::task::spawn_blocking(move || {
+                                    let label = crate::net::proxy::format_os_proxy_label(
+                                        switched.as_deref(),
+                                    );
+                                    match tokio::task::spawn_blocking(move || {
                                         crate::net::reset_http_client();
                                         st.streams.reconnect_all();
                                         st.sync.reconnect_all_ws();
                                         st.catalog.clear_error_backoffs();
                                     })
-                                    .await;
-                                    state.bus.log(
-                                        "info",
-                                        "系统",
-                                        format!("检测到系统网络切换为 {label}，已自动重连"),
-                                    );
+                                    .await
+                                    {
+                                        Ok(()) => state.bus.log(
+                                            "info",
+                                            "系统",
+                                            format!("检测到系统网络切换为 {label}，已自动重连"),
+                                        ),
+                                        Err(e) => state.bus.log(
+                                            "warn",
+                                            "系统",
+                                            format!("检测到系统网络切换为 {label}，但自动重连异常：{e}"),
+                                        ),
+                                    }
                                 }
                             }
                         }

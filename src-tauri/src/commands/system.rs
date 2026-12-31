@@ -314,7 +314,7 @@ pub fn spawn_bus_forwarder(
             "系统",
             format!(
                 "[系统就绪] 控制台已连接 · 代理：{}",
-                format_proxy_for_log(crate::net::proxy::resolve_proxy())
+                format_proxy_for_log(crate::net::proxy::cached_proxy())
             ),
         );
         // B8 + P4 + W1-A + W3-A: Coalesce high-frequency orderbook frames into a single
@@ -486,7 +486,7 @@ pub struct ProxyState {
 
 fn build_proxy_state() -> ProxyState {
     ProxyState {
-        effective: crate::net::proxy::resolve_proxy()
+        effective: crate::net::proxy::cached_proxy()
             .map(|u| crate::net::redact_url_for_log(&u)),
     }
 }
@@ -524,6 +524,7 @@ mod tests {
             std::env::remove_var(k);
         }
         std::env::set_var("HTTP_PROXY", "http://alice:secret@127.0.0.1:7897");
+        let _ = crate::net::proxy::refresh_cached_proxy();
 
         let ps = build_proxy_state();
         assert_eq!(ps.effective.as_deref(), Some("http://127.0.0.1:7897"));
@@ -534,6 +535,7 @@ mod tests {
                 None => std::env::remove_var(&k),
             }
         }
+        let _ = crate::net::proxy::refresh_cached_proxy();
     }
 
     fn make_test_order(

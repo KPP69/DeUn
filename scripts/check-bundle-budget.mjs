@@ -4,7 +4,9 @@ import zlib from "node:zlib";
 
 const ASSETS_DIR = path.resolve(process.cwd(), "dist", "assets");
 const JS_GZIP_BUDGET_KB = 120;
+const JS_TOTAL_GZIP_BUDGET_KB = 240;
 const CSS_GZIP_BUDGET_KB = 12;
+const CSS_TOTAL_GZIP_BUDGET_KB = 12;
 
 function toKb(bytes) {
   return bytes / 1000;
@@ -34,14 +36,16 @@ if (jsFiles.length === 0 || cssFiles.length === 0) {
 
 let failed = false;
 
-function inspect(files, label, budgetKb) {
+function inspect(files, label, budgetKb, totalBudgetKb) {
   let maxGzipBytes = 0;
+  let totalGzipBytes = 0;
   let maxFile = "";
   for (const file of files) {
     const fullPath = path.join(ASSETS_DIR, file);
     const raw = fs.readFileSync(fullPath);
     const gzip = zlib.gzipSync(raw);
     const gzKb = toKb(gzip.length);
+    totalGzipBytes += gzip.length;
     console.log(
       `[bundle-budget] ${label} ${file}: raw=${fmtKb(raw.length)}  gzip=${fmtKb(gzip.length)} (budget <= ${budgetKb.toFixed(2)} kB)`
     );
@@ -56,11 +60,21 @@ function inspect(files, label, budgetKb) {
       failed = true;
     }
   }
-  return { maxFile, maxGzipBytes };
+  const totalKb = toKb(totalGzipBytes);
+  console.log(
+    `[bundle-budget] ${label} TOTAL (${files.length} files): gzip=${fmtKb(totalGzipBytes)} (total budget <= ${totalBudgetKb.toFixed(2)} kB)`
+  );
+  if (totalKb > totalBudgetKb) {
+    console.error(
+      `[bundle-budget] FAIL: cumulative ${label} gzip ${totalKb.toFixed(2)} kB exceeds total budget of ${totalBudgetKb.toFixed(2)} kB`
+    );
+    failed = true;
+  }
+  return { maxFile, maxGzipBytes, totalGzipBytes };
 }
 
-inspect(jsFiles, "JS", JS_GZIP_BUDGET_KB);
-inspect(cssFiles, "CSS", CSS_GZIP_BUDGET_KB);
+inspect(jsFiles, "JS", JS_GZIP_BUDGET_KB, JS_TOTAL_GZIP_BUDGET_KB);
+inspect(cssFiles, "CSS", CSS_GZIP_BUDGET_KB, CSS_TOTAL_GZIP_BUDGET_KB);
 
 if (failed) {
   process.exit(1);

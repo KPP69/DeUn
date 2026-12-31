@@ -17,6 +17,7 @@ vi.mock("../../lib/tauri", () => ({
 }));
 
 import { useAccountStore } from "../useAccountStore";
+import { useConsoleStore } from "../useConsoleStore";
 import { useLiveStore } from "../useLiveStore";
 
 function makeAccount(id: string): AccountView {
@@ -73,6 +74,7 @@ describe("useAccountStore connect generation guard", () => {
     mockApi.disconnectAccount.mockResolvedValue(undefined);
     mockApi.deleteAccount.mockResolvedValue(undefined);
     useLiveStore.setState({ live: {}, removedAt: {} });
+    useConsoleStore.setState({ logs: [] });
     useAccountStore.setState({
       accounts: [makeAccount("acc-1")],
       loading: false,
@@ -202,5 +204,30 @@ describe("useAccountStore connect generation guard", () => {
     await useAccountStore.getState().fetchAll();
     await Promise.resolve();
     expect(mockApi.connectAccount).toHaveBeenCalledTimes(1);
+  });
+
+  it("logs once when getVaultStatus rejects and resets deduplication after recovery", async () => {
+    mockApi.getVaultStatus.mockRejectedValue(new Error("ipc channel closed"));
+
+    await useAccountStore.getState().fetchAll();
+    await useAccountStore.getState().fetchAll();
+
+    const firstLogs = useConsoleStore
+      .getState()
+      .logs.filter((l) => l.message.includes("检查 Vault 状态失败"));
+    expect(firstLogs).toHaveLength(1);
+    expect(firstLogs[0]?.message).toContain("ipc channel closed");
+
+    // Recovery clears lastVaultErrorLogged so a subsequent failure logs again.
+    mockApi.getVaultStatus.mockResolvedValue(null);
+    await useAccountStore.getState().fetchAll();
+
+    mockApi.getVaultStatus.mockRejectedValue(new Error("ipc channel closed"));
+    await useAccountStore.getState().fetchAll();
+
+    const afterRecoveryLogs = useConsoleStore
+      .getState()
+      .logs.filter((l) => l.message.includes("检查 Vault 状态失败"));
+    expect(afterRecoveryLogs).toHaveLength(2);
   });
 });

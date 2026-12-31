@@ -11,9 +11,95 @@
 //! applied explicitly (REST in the shared HTTP client, WS in `ws::connect_ws`).
 //! Only plain `http://` proxies are supported.
 
+static CACHED_PROXY: std::sync::LazyLock<arc_swap::ArcSwapOption<String>> =
+    std::sync::LazyLock::new(arc_swap::ArcSwapOption::empty);
+static CACHE_INITIALIZED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+static LAST_WARNED_INVALID: std::sync::Mutex<Option<(String, String)>> =
+    std::sync::Mutex::new(None);
+
 /// Effective OS proxy URL, if any (`None` = direct connection / OS TUN mode).
+/// Reads environment variables and (on Windows) the HKCU Internet Settings registry.
 pub fn resolve_proxy() -> Option<String> {
     env_proxy().or_else(registry_proxy)
+}
+
+/// Re-read the OS proxy setting and update the lock-free process cache.
+/// Called by the 3s background OS proxy watcher (on a blocking thread on Windows).
+pub fn refresh_cached_proxy() -> Option<String> {
+    let resolved = resolve_proxy();
+    CACHED_PROXY.store(resolved.clone().map(std::sync::Arc::new));
+    CACHE_INITIALIZED.store(true, std::sync::atomic::Ordering::Release);
+    resolved
+}
+
+/// Read the latest watcher-cached OS proxy wait-free (no Win32 registry I/O on
+/// async Tokio workers or the main UI thread). Lazily initializes on first call.
+pub fn cached_proxy() -> Option<String> {
+    if CACHE_INITIALIZED.load(std::sync::atomic::Ordering::Acquire) {
+        CACHED_PROXY.load().as_deref().cloned()
+    } else {
+        refresh_cached_proxy()
+    }
+}
+
+/// Format an optional OS proxy URL for user-facing system logs (credentials redacted).
+pub fn format_os_proxy_label(proxy: Option<&str>) -> String {
+    proxy
+        .map(|u| format!("系统代理 {}", crate::net::redact_url_for_log(u)))
+        .unwrap_or_else(|| "系统直连 / TUN".to_string())
+}
+
+/// Cooldown window (ms) during which a rapid reverse proxy toggle requires
+/// two consecutive identical readings before re-triggering reconnects.
+pub(crate) const FLAP_DEBOUNCE_WINDOW_MS: u64 = 10_000;
+
+/// Pure, testable state machine for the 3s OS proxy watcher.
+/// Normal switches fire immediately on the first tick; rapid flapping within
+/// [`FLAP_DEBOUNCE_WINDOW_MS`] requires 2 consecutive identical samples.
+#[derive(Debug, Clone)]
+pub struct OsProxyWatcherState {
+    last_applied: Option<String>,
+    last_switch_ms: Option<u64>,
+    pending_candidate: Option<Option<String>>,
+}
+
+impl OsProxyWatcherState {
+    pub fn new(initial: Option<String>) -> Self {
+        Self {
+            last_applied: initial,
+            last_switch_ms: None,
+            pending_candidate: None,
+        }
+    }
+
+    /// Observe a newly polled OS proxy value at monotonic `now_ms`.
+    /// Returns `Some(new_proxy)` when a reconnect should be triggered.
+    pub fn observe(&mut self, current: Option<String>, now_ms: u64) -> Option<Option<String>> {
+        if current == self.last_applied {
+            self.pending_candidate = None;
+            return None;
+        }
+        let in_flap_window = self
+            .last_switch_ms
+            .is_some_and(|t| now_ms.saturating_sub(t) < FLAP_DEBOUNCE_WINDOW_MS);
+        if in_flap_window {
+            if self.pending_candidate.as_ref() == Some(&current) {
+                self.pending_candidate = None;
+                self.last_applied = current.clone();
+                self.last_switch_ms = Some(now_ms);
+                Some(current)
+            } else {
+                self.pending_candidate = Some(current);
+                None
+            }
+        } else {
+            self.pending_candidate = None;
+            self.last_applied = current.clone();
+            self.last_switch_ms = Some(now_ms);
+            Some(current)
+        }
+    }
 }
 
 /// Redact any userinfo credentials (`user:pass@`) before logging a proxy URL.
@@ -31,15 +117,27 @@ fn redact_proxy_url(raw: &str) -> String {
     }
 }
 
-/// Accept only valid plain `http://` proxy URLs; log a redacted warning otherwise.
+/// Accept only valid plain `http://` proxy URLs; log a deduplicated redacted warning otherwise.
 fn validate_proxy_source(source: &str, url: String) -> Option<String> {
     if parse_proxy_url(&url).is_ok() {
+        let mut last = LAST_WARNED_INVALID.lock().unwrap_or_else(|e| e.into_inner());
+        *last = None;
         Some(url)
     } else {
-        tracing::warn!(
-            "[proxy] ignoring unsupported/invalid proxy from {source}: {}",
-            redact_proxy_url(&url)
-        );
+        let redacted = redact_proxy_url(&url);
+        let key = (source.to_string(), redacted.clone());
+        let should_warn = {
+            let mut last = LAST_WARNED_INVALID.lock().unwrap_or_else(|e| e.into_inner());
+            if last.as_ref() == Some(&key) {
+                false
+            } else {
+                *last = Some(key);
+                true
+            }
+        };
+        if should_warn {
+            tracing::warn!("[proxy] ignoring unsupported/invalid proxy from {source}: {redacted}");
+        }
         None
     }
 }
@@ -113,7 +211,9 @@ pub(crate) fn parse_proxy_url(raw: &str) -> Result<ProxyConfig, String> {
     use base64::Engine as _;
 
     let rest = raw
-        .strip_prefix("http://")
+        .get(..7)
+        .filter(|s| s.eq_ignore_ascii_case("http://"))
+        .map(|_| &raw[7..])
         .ok_or_else(|| "代理地址须以 http:// 开头".to_string())?;
     let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
     let (basic_auth, hostport) = match authority.rsplit_once('@') {
@@ -212,7 +312,12 @@ fn parse_proxy_server(server: &str) -> Option<String> {
     if addr.is_empty() {
         return None;
     }
-    let url = if addr.contains("://") {
+    let url = if addr
+        .get(..7)
+        .is_some_and(|s| s.eq_ignore_ascii_case("http://"))
+    {
+        format!("http://{}", &addr[7..])
+    } else if addr.contains("://") {
         addr.to_string()
     } else {
         format!("http://{addr}")
@@ -418,8 +523,69 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(mode, 0o600, "temp file must be created with mode 0600");
     }
-}
 
+    #[test]
+    fn parse_proxy_url_accepts_uppercase_http_scheme() {
+        let cfg = parse_proxy_url("HTTP://127.0.0.1:7897").expect("uppercase HTTP://");
+        assert_eq!(cfg.host, "127.0.0.1");
+        assert_eq!(cfg.port, 7897);
+
+        let cfg2 = parse_proxy_url("Http://user:pass@127.0.0.1:7897").expect("mixed-case Http://");
+        assert_eq!(cfg2.host, "127.0.0.1");
+        assert_eq!(cfg2.port, 7897);
+        assert!(cfg2.basic_auth.is_some());
+
+        assert_eq!(
+            parse_proxy_server("HTTP://127.0.0.1:7897"),
+            Some("http://127.0.0.1:7897".to_string())
+        );
+        assert_eq!(
+            parse_proxy_server("http=HTTP://127.0.0.1:7897"),
+            Some("http://127.0.0.1:7897".to_string())
+        );
+    }
+
+    #[test]
+    fn os_proxy_watcher_state_transitions_and_debounces_rapid_flap() {
+        let p_a = Some("http://127.0.0.1:7897".to_string());
+        let p_b = Some("http://127.0.0.1:10809".to_string());
+        let mut w = OsProxyWatcherState::new(None);
+
+        // Unchanged reading is a no-op.
+        assert_eq!(w.observe(None, 1_000), None);
+
+        // First transition None -> Some(a) fires immediately.
+        assert_eq!(w.observe(p_a.clone(), 4_000), Some(p_a.clone()));
+
+        // Rapid reverse flip within 10s requires 2 consecutive identical readings.
+        assert_eq!(w.observe(None, 7_000), None);
+        // Transient bounce back to p_a cancels pending flap.
+        assert_eq!(w.observe(p_a.clone(), 10_000), None);
+
+        // Two consecutive identical readings within 10s commit the change.
+        assert_eq!(w.observe(None, 11_000), None);
+        assert_eq!(w.observe(None, 13_000), Some(None));
+
+        // After > 10s since last change, Some(a) -> Some(b) fires immediately.
+        assert_eq!(w.observe(p_a.clone(), 30_000), Some(p_a.clone()));
+        assert_eq!(w.observe(p_b.clone(), 45_000), Some(p_b.clone()));
+    }
+
+    #[test]
+    fn format_os_proxy_label_redacts_credentials_and_handles_none() {
+        assert_eq!(format_os_proxy_label(None), "系统直连 / TUN");
+        assert_eq!(
+            format_os_proxy_label(Some("http://user:secret@127.0.0.1:7897")),
+            "系统代理 http://127.0.0.1:7897"
+        );
+    }
+
+    #[test]
+    fn cached_proxy_tracks_refresh() {
+        let refreshed = refresh_cached_proxy();
+        assert_eq!(cached_proxy(), refreshed);
+    }
+}
 
 #[cfg(test)]
 mod prop_tests {
@@ -431,7 +597,7 @@ mod prop_tests {
         #[test]
         fn p2_proxy_url_never_panics_and_enforces_http(raw in ".*") {
             let res = parse_proxy_url(&raw);
-            if !raw.starts_with("http://") {
+            if !raw.get(..7).is_some_and(|s| s.eq_ignore_ascii_case("http://")) {
                 prop_assert!(res.is_err());
             }
             if let Ok(cfg) = res {

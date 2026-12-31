@@ -15,18 +15,10 @@
     }
   },
   "bundle": {
-    "active": true,
+    "active": false,
     "publisher": "KPP69",
     "copyright": "Copyright (c) 2026 KPP69",
     "shortDescription": "DeUn — portable desktop quant trading tool",
-    "targets": [
-      "nsis",
-      "msi",
-      "app",
-      "dmg",
-      "deb",
-      "appimage"
-    ],
     "icon": [
       "icons/icon.ico",
       "icons/icon.png"

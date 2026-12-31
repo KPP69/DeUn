@@ -19,7 +19,7 @@
 | 目录 | 职责 |
 | --- | --- |
 | `src-tauri/src/core/` | 核心类型、Decimal 精度、盘口状态机、`error.rs` 统一错误分类 |
-| `src-tauri/src/net/` | HTTP 读写分离（`send_read`/`send_write`）、热代理与 `ws.rs` |
+| `src-tauri/src/net/` | HTTP 读写分离（`send_read`/`send_write`）、自动跟随系统代理（3s 巡检缓存）与 `ws.rs` |
 | `src-tauri/src/bus/` | 内存事件总线（`BookSlot` 每币对独立槽位零全局锁）与 5 Hz BBO `market://books` 节流推送 |
 | `src-tauri/src/vault/` | `./data/vault.key` + `vault.enc`（`ring::aead::AES_256_GCM`，已移除冗余 `aes-gcm` 依赖） |
 | `src-tauri/src/accounts/` | 账户 CRUD 与凭证边界校验 |

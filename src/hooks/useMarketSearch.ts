@@ -208,7 +208,7 @@ export function useMarketSearch() {
     } finally {
       setRefreshing(false);
     }
-  }, [checked, cacheUpdatedAt, runSearch, refreshStatus, setCacheUpdatedAt]);
+  }, [cacheUpdatedAt, runSearch, refreshStatus, setCacheUpdatedAt]);
 
   return {
     query,

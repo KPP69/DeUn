@@ -532,19 +532,27 @@ fn sync_auto_spread_pool_and_sample(
         }
         let _ = should_sample_sec(&mut map, sample_key, now);
     }
-    if !finished_batch.is_empty() {
-        let db = deps.db.clone();
-        if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            handle.spawn_blocking(move || {
-                if let Err(e) = premium::insert_minutes_batch(&db, &finished_batch) {
-                    tracing::warn!("[spread/auto_pool] insert_minutes_batch failed: {e}");
-                }
-            });
-        } else if let Err(e) = premium::insert_minutes_batch(&db, &finished_batch) {
-            tracing::warn!("[spread/auto_pool] insert_minutes_batch failed: {e}");
-        }
-    }
+    flush_finished_minutes(&deps.db, finished_batch);
     top5
+}
+
+fn flush_finished_minutes(
+    db: &std::sync::Arc<crate::data_engine::DataEngine>,
+    finished_batch: Vec<(String, premium::MinuteAgg)>,
+) {
+    if finished_batch.is_empty() {
+        return;
+    }
+    let db = db.clone();
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        handle.spawn_blocking(move || {
+            if let Err(e) = premium::insert_minutes_batch(&db, &finished_batch) {
+                tracing::warn!("[spread/auto_pool] insert_minutes_batch failed: {e}");
+            }
+        });
+    } else if let Err(e) = premium::insert_minutes_batch(&db, &finished_batch) {
+        tracing::warn!("[spread/auto_pool] insert_minutes_batch failed: {e}");
+    }
 }
 
 /// Offload cold-start SQLite ring hydration off Tokio worker threads before
@@ -721,18 +729,7 @@ pub(super) fn sample_readonly_while_blocked(
     if sampled_any {
         let _ = deps.data_plane.should_sample_sec(&sample_key, now);
     }
-    if !finished_batch.is_empty() {
-        let db = deps.db.clone();
-        if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            handle.spawn_blocking(move || {
-                if let Err(e) = premium::insert_minutes_batch(&db, &finished_batch) {
-                    tracing::warn!("[spread/auto_pool] insert_minutes_batch failed: {e}");
-                }
-            });
-        } else if let Err(e) = premium::insert_minutes_batch(&db, &finished_batch) {
-            tracing::warn!("[spread/auto_pool] insert_minutes_batch failed: {e}");
-        }
-    }
+    flush_finished_minutes(&deps.db, finished_batch);
 
     // Read-only bid publication so the holding sibling's arbiter_preempt check can see
     // genuine actionable spread opportunities without placing orders or claiming symbols.

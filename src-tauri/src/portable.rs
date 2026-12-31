@@ -48,13 +48,11 @@ pub fn data_dir() -> PathBuf {
     PortablePaths::resolve().data_dir
 }
 
-/// Install a panic hook that appends every panic (message, location and
-/// backtrace) to ./data/logs/crash.log next to the exe, so a release build
-/// with the Windows GUI subsystem never dies silently. Call this as the
-/// very first thing in main()/run(), before any code that can panic.
 const MAX_CRASH_LOG_BYTES: u64 = 2 * 1024 * 1024;
+static CRASH_LOG_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-fn open_append_private(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+/// Open a log file for append with owner-only (`0600`) permissions on Unix.
+pub(crate) fn open_append_private(path: &std::path::Path) -> std::io::Result<std::fs::File> {
     let mut opts = std::fs::OpenOptions::new();
     opts.create(true).append(true);
     #[cfg(unix)]
@@ -65,6 +63,36 @@ fn open_append_private(path: &std::path::Path) -> std::io::Result<std::fs::File>
     opts.open(path)
 }
 
+fn rotate_and_append_crash_log(
+    crash_log: &std::path::Path,
+    crash_log_prev: &std::path::Path,
+    msg: &str,
+    max_bytes: u64,
+) {
+    // Non-blocking lock inside panic hook so a panicked holder never deadlocks.
+    let _guard = match CRASH_LOG_LOCK.try_lock() {
+        Ok(g) => Some(g),
+        Err(std::sync::TryLockError::Poisoned(p)) => Some(p.into_inner()),
+        Err(std::sync::TryLockError::WouldBlock) => None,
+    };
+    if _guard.is_some()
+        && std::fs::metadata(crash_log)
+            .map(|m| m.len() >= max_bytes)
+            .unwrap_or(false)
+    {
+        let _ = std::fs::remove_file(crash_log_prev);
+        let _ = std::fs::rename(crash_log, crash_log_prev);
+    }
+    if let Ok(mut f) = open_append_private(crash_log) {
+        use std::io::Write;
+        let _ = f.write_all(msg.as_bytes());
+    }
+}
+
+/// Install a panic hook that appends every panic (message, location and
+/// backtrace) to ./data/logs/crash.log next to the exe, so a release build
+/// with the Windows GUI subsystem never dies silently. Call this as the
+/// very first thing in main()/run(), before any code that can panic.
 pub fn install_panic_hook() {
     let paths = PortablePaths::resolve();
     let _ = paths.ensure_dirs();
@@ -77,17 +105,7 @@ pub fn install_panic_hook() {
         let safe_info = crate::net::redact_url_query(&raw_info);
         let msg = format!("[{ts}] PANIC {safe_info}\nbacktrace:\n{backtrace}\n---\n");
         eprint!("{msg}");
-        if std::fs::metadata(&crash_log)
-            .map(|m| m.len() >= MAX_CRASH_LOG_BYTES)
-            .unwrap_or(false)
-        {
-            let _ = std::fs::remove_file(&crash_log_prev);
-            let _ = std::fs::rename(&crash_log, &crash_log_prev);
-        }
-        if let Ok(mut f) = open_append_private(&crash_log) {
-            use std::io::Write;
-            let _ = f.write_all(msg.as_bytes());
-        }
+        rotate_and_append_crash_log(&crash_log, &crash_log_prev, &msg, MAX_CRASH_LOG_BYTES);
     }));
 }
 
@@ -109,4 +127,46 @@ pub(crate) fn create_tmp_file(tmp: &std::path::Path) -> std::io::Result<std::fs:
         .write(true)
         .create_new(true)
         .open(tmp)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rotate_and_append_crash_log_rotates_at_threshold_and_preserves_0600() {
+        let dir = std::env::temp_dir().join(format!("deun-crash-rot-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let log = dir.join("crash.log");
+        let prev = dir.join("crash.log.1");
+
+        // Write first entry above tiny threshold (16 bytes).
+        rotate_and_append_crash_log(&log, &prev, "0123456789abcdef
+", 16);
+        assert!(log.exists());
+        assert!(!prev.exists());
+
+        // Second write triggers rotation to crash.log.1 and starts fresh crash.log.
+        rotate_and_append_crash_log(&log, &prev, "second-panic
+", 16);
+        assert_eq!(
+            std::fs::read_to_string(&prev).expect("read prev"),
+            "0123456789abcdef
+"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&log).expect("read current"),
+            "second-panic
+"
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&log).expect("meta").permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "crash.log must be created with mode 0600");
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

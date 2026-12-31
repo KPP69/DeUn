@@ -2164,16 +2164,20 @@ pub async fn tick_rotation_strategy(
                     }
                 }
                 legs.accrued_funding_usd = state.accrued_funding_usd;
-                legs.settled_funding_usd = compute_effective_settled_funding_usd(&SettledFundingCtx {
-                    state: &state,
-                    inst,
-                    catalog: &deps.exec.catalog,
-                    sym_a: &sym_a,
-                    sym_b: &sym_b,
-                    cur_row,
-                    notional_usd,
-                    ts,
-                });
+                legs.settled_funding_usd = Some(
+                    compute_effective_settled_funding_usd(&SettledFundingCtx {
+                        state: &state,
+                        inst,
+                        catalog: &deps.exec.catalog,
+                        sym_a: &sym_a,
+                        sym_b: &sym_b,
+                        cur_row,
+                        notional_usd,
+                        ts,
+                    })
+                    .filter(|v| v.is_finite())
+                    .unwrap_or(0.0),
+                );
                 let has_better_candidate = cur_row.is_some_and(|cur| {
                     report.rows.iter().any(|r| {
                         r.tradable
@@ -2819,7 +2823,7 @@ pub async fn tick_rotation_strategy(
                             },
                         )
                         .filter(|v| v.is_finite())
-                        .unwrap_or(state.accrued_funding_usd);
+                        .unwrap_or(0.0);
                         let buffer_usd = recheck_notional * (params.tp_buffer_bps / 10_000.0);
                         let preempt_offer_still_valid = if reason == "arbiter_preempt" {
                             let holder_hourly_usd = cur_row
@@ -4117,6 +4121,10 @@ async fn run_close(
             raw_timeout
         }
     };
+    // Both legs confirmed hedged; cancel resting non-protect orders before arming
+    // maker close timer or submitting close orders.
+    cancel_both_legs_open_orders(deps, inst, sym_a, sym_b, false).await;
+
     let now_close = now_ms();
     let escalate_ioc = if urgent {
         true
@@ -4134,9 +4142,6 @@ async fn run_close(
     let urgent = urgent || escalate_ioc;
 
     let origin = format!("strategy:{}:close", inst.id);
-
-    // Both legs confirmed hedged; cancel resting non-protect orders before submitting close.
-    cancel_both_legs_open_orders(deps, inst, sym_a, sym_b, false).await;
 
     let (mark_px_a, mark_px_b) = resolve_leg_mark_prices(deps, inst, sym_a, sym_b, legs.mark_px);
     let leg_a = LegExecSpec {

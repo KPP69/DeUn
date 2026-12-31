@@ -1,4 +1,4 @@
-import { useEffect } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { openPath } from "@tauri-apps/plugin-opener";
 import { Button, Skeleton, Tooltip } from "../components/ui";
 import ThemeSwitcher from "../components/ThemeSwitcher";
@@ -58,7 +58,35 @@ function DirActionFooter({
 }
 
 export default function SystemPage() {
-  const proxy = useInvoke(() => api.getProxy(), []);
+  const [proxyData, setProxyData] = useState<{ effective: string | null } | null>(null);
+  const [proxyLoading, setProxyLoading] = useState(true);
+  const [proxyError, setProxyError] = useState<string | null>(null);
+  const proxyInFlightRef = useRef(false);
+  const mountedRef = useRef(true);
+
+  const loadProxy = useCallback(async (silent: boolean) => {
+    if (proxyInFlightRef.current) return;
+    proxyInFlightRef.current = true;
+    if (!silent) {
+      setProxyLoading(true);
+      setProxyError(null);
+    }
+    try {
+      const next = await api.getProxy();
+      if (!mountedRef.current) return;
+      setProxyData(next);
+      setProxyError(null);
+    } catch (e) {
+      if (!mountedRef.current) return;
+      setProxyError(e instanceof Error ? e.message : String(e));
+    } finally {
+      proxyInFlightRef.current = false;
+      if (mountedRef.current && !silent) {
+        setProxyLoading(false);
+      }
+    }
+  }, []);
+
   const catalog = useInvoke(() => api.getCatalogStatus(), []);
   const appInfo = useAppStore((s) => s.appInfo);
   const loadAppInfo = useAppStore((s) => s.loadAppInfo);
@@ -70,11 +98,28 @@ export default function SystemPage() {
   }, [loadAppInfo]);
 
   useEffect(() => {
+    mountedRef.current = true;
+    void loadProxy(false);
     const id = window.setInterval(() => {
-      proxy.refresh();
+      if (typeof document !== "undefined" && document.hidden) return;
+      void loadProxy(true);
     }, 3_000);
-    return () => window.clearInterval(id);
-  }, [proxy.refresh]);
+    const onVis = () => {
+      if (typeof document !== "undefined" && !document.hidden) {
+        void loadProxy(true);
+      }
+    };
+    if (typeof document !== "undefined") {
+      document.addEventListener("visibilitychange", onVis);
+    }
+    return () => {
+      mountedRef.current = false;
+      window.clearInterval(id);
+      if (typeof document !== "undefined") {
+        document.removeEventListener("visibilitychange", onVis);
+      }
+    };
+  }, [loadProxy]);
 
   const openDir = async (path: string) => {
     try {
@@ -94,22 +139,32 @@ export default function SystemPage() {
         <ThemeSwitcher />
       </SectionCard>
 
-      <SectionCard title="网络环境" desc="全程自动跟随电脑网络，切换 TUN 或系统代理后会自动重连，无需任何手动操作。">
-        {proxy.loading && !proxy.data ? (
+      <SectionCard title="网络环境" desc="自动跟随电脑系统代理（直连或 TUN 模式默认走系统路由；切换系统代理后约 3 秒内自动重连，无需手动操作）。">
+        {proxyLoading && !proxyData ? (
           <Skeleton className="h-4 w-48" />
-        ) : proxy.error && !proxy.data ? (
-          <LoadError message={`网络状态加载失败：${proxy.error}`} onRetry={() => proxy.refresh()} />
-        ) : proxy.data ? (
-          <div className="text-xs text-ds-text-3 flex items-center gap-1.5 min-w-0">
-            <span className={`inline-block h-1.5 w-1.5 rounded-full shrink-0 ${proxy.data.effective ? "bg-ds-up" : "bg-ds-text-3"}`} aria-hidden="true" />
-            <span className="truncate">
-              当前网络：
-              {proxy.data.effective ? (
-                <span className="font-mono num text-ds-text-2">系统代理 {proxy.data.effective}</span>
-              ) : (
-                "跟随系统（直连 / TUN）"
-              )}
-            </span>
+        ) : proxyError && !proxyData ? (
+          <LoadError message={`网络状态加载失败：${proxyError}`} onRetry={() => void loadProxy(false)} />
+        ) : proxyData ? (
+          <div className="space-y-1 min-w-0">
+            <div className="text-xs text-ds-text-3 flex items-center gap-1.5 min-w-0">
+              <span className={`inline-block h-1.5 w-1.5 rounded-full shrink-0 ${proxyData.effective ? "bg-ds-up" : "bg-ds-text-3"}`} aria-hidden="true" />
+              <span className="truncate">
+                当前网络：
+                {proxyData.effective ? (
+                  <span className="font-mono num text-ds-text-2">系统代理 {proxyData.effective}</span>
+                ) : (
+                  "跟随系统（直连 / TUN）"
+                )}
+              </span>
+            </div>
+            {proxyError ? (
+              <div className="text-xs text-ds-warn flex items-center gap-2">
+                <span>状态刷新暂不可用（显示上次结果）</span>
+                <Button variant="secondary" size="sm" onClick={() => void loadProxy(false)}>
+                  重试
+                </Button>
+              </div>
+            ) : null}
           </div>
         ) : null}
       </SectionCard>
