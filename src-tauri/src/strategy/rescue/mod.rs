@@ -1460,11 +1460,41 @@ async fn execute_anomaly_rescue(
                             || execution::is_min_notional_rejection(&err.message) =>
                     {
                         let rem_qty = if err.filled_qty.is_finite() && err.filled_qty > 0.0 {
-                            err.remaining_qty.max(0.0)
+                            if err.remaining_qty.is_finite() {
+                                err.remaining_qty.max(0.0)
+                            } else {
+                                (qty - err.filled_qty).max(0.0)
+                            }
                         } else {
                             qty
                         };
                         if rem_qty <= target.step.max(1e-9) * 0.5 {
+                            if err.filled_qty.is_finite() && err.filled_qty > 0.0 {
+                                let now = crate::core::util::now_ms();
+                                return Ok(crate::core::types::OrderInfo {
+                                    order_id: String::new(),
+                                    client_order_id: String::new(),
+                                    exchange_id: target.leg.exchange_id.clone(),
+                                    account_id: target.leg.account_id.clone(),
+                                    symbol: target.leg.symbol.clone(),
+                                    side: side.to_string(),
+                                    order_type: "market".to_string(),
+                                    quantity: qty,
+                                    price: Some(target.mark),
+                                    trigger_px: None,
+                                    tpsl: None,
+                                    status: crate::core::types::OrderStatus::Filled,
+                                    filled_quantity: err.filled_qty,
+                                    remaining_quantity: 0.0,
+                                    average_fill_price: None,
+                                    error: None,
+                                    origin: origin.to_string(),
+                                    created_at: now,
+                                    updated_at: now,
+                                    reduce_only: true,
+                                    is_position_tpsl: false,
+                                });
+                            }
                             return Err(err.message);
                         }
                         if mark_bump_tried(
@@ -1490,7 +1520,16 @@ async fn execute_anomaly_rescue(
                                 },
                             )
                             .await
-                            .map_err(|bump_err| format!("bump_failed:{bump_err}"))
+                            .map_err(|bump_err| {
+                                if err.filled_qty.is_finite() && err.filled_qty > 0.0 {
+                                    format!(
+                                        "bump_failed:已部分平仓 {:.6}，剩余 {:.6} 补仓失败：{bump_err}",
+                                        err.filled_qty, rem_qty
+                                    )
+                                } else {
+                                    format!("bump_failed:{bump_err}")
+                                }
+                            })
                         } else {
                             Err("bump_already_tried".to_string())
                         }

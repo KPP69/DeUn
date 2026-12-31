@@ -171,7 +171,10 @@ fn read_key_file(path: &Path) -> VaultResult<zeroize::Zeroizing<[u8; KEY_LEN]>> 
         use std::os::unix::fs::PermissionsExt;
         if let Ok(meta) = std::fs::symlink_metadata(path) {
             if meta.file_type().is_symlink() {
-                tracing::warn!("[vault] vault key path is a symlink; skipping permission tightening");
+                return Err(VaultError::Io(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "refusing to read vault key through symlink",
+                )));
             } else {
                 let mode = meta.permissions().mode();
                 if mode & 0o077 != 0 {

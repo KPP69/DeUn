@@ -714,7 +714,10 @@ impl PairLeaseManager {
             if lease.symbol.trim().is_empty() || lease.phase == LeasePhase::Settling {
                 continue;
             }
-            let sym = lease.symbol.to_uppercase();
+            let sym = crate::core::symbol::normalize_base_symbol(&lease.symbol);
+            if sym.is_empty() {
+                continue;
+            }
             if let Some((a, b)) = key.split_once('|') {
                 for acc in [a, b] {
                     let entry = out.entry(acc.to_string()).or_default();

@@ -2411,7 +2411,7 @@ async fn try_cleanup_zombie_submitted(
     if still_live {
         return None;
     }
-    let is_flat_tpsl_cleanup = label == "撤单清理"
+    let is_flat_tpsl_cleanup = matches!(label, "撤单清理" | "撤单被拒后清理")
         && (updated.is_position_tpsl || updated.tpsl.is_some())
         && deps.sync.get_live(account_id).is_some_and(|l| {
             !l.positions.iter().any(|p| p.symbol.eq_ignore_ascii_case(symbol) && (!p.qty.is_finite() || p.qty.abs() > 1e-12))
@@ -4693,6 +4693,94 @@ mod tests {
         assert_eq!(
             store.get("cloid-rej-zombie").expect("stored").status,
             OrderStatus::Failed
+        );
+    }
+
+    #[tokio::test]
+    async fn cancel_order_rejected_preserves_err_on_live_partially_filled() {
+        use crate::core::error::{VenueError, VenueResult};
+
+        struct RejectedCancelPartiallyFilledAdapter;
+        #[async_trait::async_trait]
+        impl ExchangeAdapter for RejectedCancelPartiallyFilledAdapter {
+            fn id(&self) -> &str { "hyperliquid" }
+            fn name(&self) -> &str { "Hyperliquid" }
+            async fn connect(&self) -> VenueResult<()> { Ok(()) }
+            async fn disconnect(&self) -> VenueResult<()> { Ok(()) }
+            async fn get_open_orders(&self, _account_id: &str) -> VenueResult<Vec<Order>> {
+                Ok(vec![])
+            }
+            async fn place_order(&self, _req: OrderRequest) -> VenueResult<Order> {
+                Err(VenueError::rejected("unused"))
+            }
+            async fn cancel_order(&self, _account_id: &str, _order_id: &str, _symbol: &str) -> VenueResult<()> {
+                Err(VenueError::rejected("cancel rejected temporarily"))
+            }
+            async fn query_order_by_cloid(&self, _account_id: &str, cloid: &str) -> VenueResult<OrderInfo> {
+                let now = crate::core::util::now_ms();
+                Ok(OrderInfo {
+                    order_id: "oid-live-pf".to_string(),
+                    client_order_id: cloid.to_string(),
+                    exchange_id: "hyperliquid".to_string(),
+                    account_id: "acc-1".to_string(),
+                    symbol: "BTC".to_string(),
+                    side: "buy".to_string(),
+                    order_type: "limit".to_string(),
+                    quantity: 1.0,
+                    price: Some(90_000.0),
+                    trigger_px: None,
+                    tpsl: None,
+                    status: OrderStatus::PartiallyFilled,
+                    filled_quantity: 0.4,
+                    remaining_quantity: 0.6,
+                    average_fill_price: Some(90_000.0),
+                    error: None,
+                    origin: "manual".to_string(),
+                    created_at: now,
+                    updated_at: now,
+                    reduce_only: false,
+                    is_position_tpsl: false,
+                })
+            }
+        }
+
+        let now = crate::core::util::now_ms();
+        let (sync, _fake, bus, catalog, streams) = filled_harness();
+        let store = Arc::new(OrderStore::new());
+        store.insert(OrderInfo {
+            order_id: "oid-live-pf".to_string(),
+            client_order_id: "cloid-live-pf".to_string(),
+            exchange_id: "hyperliquid".to_string(),
+            account_id: "acc-1".to_string(),
+            symbol: "BTC".to_string(),
+            side: "buy".to_string(),
+            order_type: "limit".to_string(),
+            quantity: 1.0,
+            price: Some(90_000.0),
+            trigger_px: None,
+            tpsl: None,
+            status: OrderStatus::PartiallyFilled,
+            filled_quantity: 0.4,
+            remaining_quantity: 0.6,
+            average_fill_price: Some(90_000.0),
+            error: None,
+            origin: "manual".to_string(),
+            created_at: now,
+            updated_at: now,
+            reduce_only: false,
+            is_position_tpsl: false,
+        });
+        sync.insert("acc-1".to_string(), Arc::new(RejectedCancelPartiallyFilledAdapter));
+        let deps = deps_for(store.clone(), &sync, &catalog, &streams, &bus);
+
+        let res = cancel_order(&deps, "acc-1", "cloid-live-pf", "BTC").await;
+        assert!(
+            res.is_err(),
+            "cancel_order Rejected on a live PartiallyFilled order must return Err, not Ok"
+        );
+        assert_eq!(
+            store.get("cloid-live-pf").expect("stored").status,
+            OrderStatus::PartiallyFilled
         );
     }
 

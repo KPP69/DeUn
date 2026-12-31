@@ -877,7 +877,7 @@ fn audit5_d2_d4_vault_key_tightens_0644_and_skips_symlink() {
         vault_key_path: link,
         vault_enc_path: data_dir.join("vault2.enc"),
     };
-    let _vault2 = deun_lib::vault::VaultStore::open(&paths2).expect("open symlink vault");
+    assert!(deun_lib::vault::VaultStore::open(&paths2).is_err(), "symlink vault.key must be refused");
     let target_mode = std::fs::symlink_metadata(&target).unwrap().permissions().mode() & 0o777;
     assert_eq!(target_mode, 0o644, "symlink target permissions must not be modified");
 
@@ -1130,14 +1130,16 @@ fn audit11_redact_url_edge_cases() {
 #[test]
 fn audit11_no_proxy_bypass_matching() {
     use deun_lib::net::proxy::host_matches_no_proxy;
-    assert!(host_matches_no_proxy("api.example.com", "*"));
-    assert!(host_matches_no_proxy("localhost", "localhost,127.0.0.1"));
-    assert!(host_matches_no_proxy("sub.internal.local", ".internal.local"));
-    assert!(host_matches_no_proxy("internal.local", ".internal.local"));
-    assert!(host_matches_no_proxy("ws.exchange.io", "exchange.io:443"));
-    assert!(host_matches_no_proxy("::1", "[::1]:8080"));
-    assert!(!host_matches_no_proxy("evil-internal.local", ".internal.local"));
-    assert!(!host_matches_no_proxy("api.hyperliquid.xyz", "localhost,127.0.0.1,.corp.local"));
+    assert!(host_matches_no_proxy("api.example.com", Some(443), "*"));
+    assert!(host_matches_no_proxy("localhost", Some(8080), "localhost,127.0.0.1"));
+    assert!(host_matches_no_proxy("sub.internal.local", Some(443), ".internal.local"));
+    assert!(host_matches_no_proxy("internal.local", Some(443), ".internal.local"));
+    assert!(host_matches_no_proxy("ws.exchange.io", Some(443), "exchange.io:443"));
+    assert!(!host_matches_no_proxy("ws.exchange.io", Some(8443), "exchange.io:443"));
+    assert!(host_matches_no_proxy("::1", Some(8080), "[::1]:8080"));
+    assert!(!host_matches_no_proxy("::1", Some(443), "[::1]:8080"));
+    assert!(!host_matches_no_proxy("evil-internal.local", Some(443), ".internal.local"));
+    assert!(!host_matches_no_proxy("api.hyperliquid.xyz", Some(443), "localhost,127.0.0.1,.corp.local"));
 }
 
 /// Audit11 A3-07: Arcus HTTP 409/425 map to UnknownOutcome and 4xx Rejected preserves HTTP code.
@@ -1192,14 +1194,97 @@ fn audit11_funding_non_finite_fee_fails_closed() {
 /// swallow live PartiallyFilled orders and runtime actor_gen is globally monotonic.
 #[test]
 fn audit11_cancel_rejected_and_monotonic_actor_gen_guards() {
-    let exec_src = std::fs::read_to_string("src/execution/mod.rs").expect("execution/mod.rs");
+    let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let exec_src = std::fs::read_to_string(manifest_dir.join("src/execution/mod.rs"))
+        .expect("execution/mod.rs");
     assert!(
         !exec_src.contains("updated.status.is_terminal() || updated.filled_quantity > 0.0"),
         "cancel_order Rejected branch must not treat live PartiallyFilled as Ok"
     );
-    let rt_src = std::fs::read_to_string("src/strategy/runtime/mod.rs").expect("runtime/mod.rs");
+    let rt_src = std::fs::read_to_string(manifest_dir.join("src/strategy/runtime/mod.rs"))
+        .expect("runtime/mod.rs");
     assert!(
-        rt_src.contains("static NEXT_ACTOR_GEN:"),
-        "runtime must use globally monotonic NEXT_ACTOR_GEN"
+        rt_src.contains("static NEXT_ACTOR_GEN:") && rt_src.contains("NEXT_ACTOR_GEN.fetch_add"),
+        "runtime must use globally monotonic NEXT_ACTOR_GEN via fetch_add"
     );
+}
+
+/// Audit12 A4-2: URL redaction must preserve benign `@domain` segments in the path
+/// when the authority is already a valid FQDN/IP.
+#[test]
+fn audit12_redact_url_preserves_email_in_path() {
+    use deun_lib::net::redact_url_for_log;
+    assert_eq!(
+        redact_url_for_log("https://api.example.com/users/alice@example.org/profile"),
+        "https://api.example.com/users/alice@example.org/profile"
+    );
+    assert_eq!(
+        redact_url_for_log("https://api.example.com:8443/users/alice@example.org/profile?k=1"),
+        "https://api.example.com:8443/users/alice@example.org/profile"
+    );
+}
+
+/// Audit12 A4-1 & A4-5: Windows ProxyOverride parsing and port-qualified NO_PROXY matching.
+#[test]
+fn audit12_windows_proxy_override_and_port_no_proxy() {
+    use deun_lib::net::proxy::{host_matches_no_proxy, parse_windows_proxy_override};
+    let parsed = parse_windows_proxy_override("<local>;127.*;*.corp.local;api.internal:8080")
+        .expect("non-empty override");
+    assert!(host_matches_no_proxy("intranet", Some(443), &parsed));
+    assert!(host_matches_no_proxy("127.0.0.5", Some(7897), &parsed));
+    assert!(host_matches_no_proxy("svc.corp.local", Some(443), &parsed));
+    assert!(host_matches_no_proxy("api.internal", Some(8080), &parsed));
+    assert!(!host_matches_no_proxy("api.internal", Some(443), &parsed));
+    assert!(!host_matches_no_proxy("api.hyperliquid.xyz", Some(443), &parsed));
+}
+
+/// Audit12 A1-2: PairLeaseManager::active_symbols_by_account must emit normalized base symbols.
+#[test]
+fn audit12_arbiter_active_symbols_normalizes_venue_suffix() {
+    use deun_lib::strategy::arbiter::{LeaseAcquireRequest, PairLeaseManager};
+    let mgr = PairLeaseManager::new();
+    let _guard = mgr
+        .try_acquire_pending(LeaseAcquireRequest {
+            acc_a: "acc-a",
+            acc_b: "acc-b",
+            strategy_id: "strat-1",
+            kind: "rotation",
+            symbol: "BTC-PERP",
+            master_enabled: true,
+            record_only: false,
+        })
+        .expect("lease should be acquired");
+    let by_acc = mgr.active_symbols_by_account();
+    assert_eq!(by_acc.get("acc-a").map(|v| v.as_slice()), Some(&["BTC".to_string()][..]));
+    assert_eq!(by_acc.get("acc-b").map(|v| v.as_slice()), Some(&["BTC".to_string()][..]));
+}
+
+/// Audit12 A4-4: Vault must refuse to read master key through a Unix symlink.
+#[cfg(unix)]
+#[test]
+fn audit12_vault_refuses_symlink_key_file() {
+    use deun_lib::portable::PortablePaths;
+    use deun_lib::vault::VaultStore;
+    let root = std::env::temp_dir().join(format!(
+        "deun-audit12-vault-symlink-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+    let data_dir = root.join("data");
+    std::fs::create_dir_all(&data_dir).expect("create temp data dir");
+    let real_key = data_dir.join("real.key");
+    std::fs::write(&real_key, [0x42u8; 32]).expect("write real key");
+    let link_key = data_dir.join("vault.key");
+    std::os::unix::fs::symlink(&real_key, &link_key).expect("create symlink");
+    let paths = PortablePaths {
+        db_path: data_dir.join("deun.db"),
+        log_dir: data_dir.join("logs"),
+        vault_key_path: link_key,
+        vault_enc_path: data_dir.join("vault.enc"),
+        root: root.clone(),
+        data_dir,
+    };
+    let res = VaultStore::open(&paths);
+    let _ = std::fs::remove_dir_all(&root);
+    assert!(res.is_err(), "VaultStore::open must refuse symlinked vault.key");
 }

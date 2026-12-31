@@ -170,7 +170,7 @@ pub async fn connect_ws_tagged(
 ) -> Result<(WsStream, Response), String> {
     let proxy = super::proxy::cached_proxy().filter(|_| {
         parse_ws_url(url)
-            .map(|(host, _, _)| !super::proxy::should_bypass_proxy(&host))
+            .map(|(host, port, _)| !super::proxy::should_bypass_proxy(&host, Some(port)))
             .unwrap_or(true)
     });
     match connect_ws_with_proxy(url, proxy.as_deref(), timeout).await {

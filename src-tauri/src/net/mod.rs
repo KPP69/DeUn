@@ -82,7 +82,12 @@ fn apply_proxy_policy(
             return (b.no_proxy(), false);
         }
         match reqwest::Proxy::all(url) {
-            Ok(p) => return (b.proxy(p.no_proxy(reqwest::NoProxy::from_env())), true),
+            Ok(p) => {
+                let no_proxy = proxy::effective_no_proxy_list()
+                    .and_then(|list| reqwest::NoProxy::from_string(&list))
+                    .or_else(reqwest::NoProxy::from_env);
+                return (b.proxy(p.no_proxy(no_proxy)), true);
+            }
             Err(e) => {
                 let safe_url = redact_url_for_log(url);
                 tracing::warn!("[proxy] ignoring invalid proxy url {safe_url}: {e}");
@@ -163,6 +168,20 @@ fn looks_like_host(segment: &str) -> bool {
             || segment.eq_ignore_ascii_case("localhost"))
 }
 
+fn looks_like_fqdn_or_ip(segment: &str) -> bool {
+    if segment.is_empty() {
+        return false;
+    }
+    if segment.starts_with('[') {
+        return true;
+    }
+    let host = match segment.rsplit_once(':') {
+        Some((h, p)) if !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) => h,
+        _ => segment,
+    };
+    host.contains('.') || host.eq_ignore_ascii_case("localhost")
+}
+
 fn redact_url_after_scheme(after_scheme: &str) -> (&str, &str) {
     let without_qf = after_scheme.split(['?', '#']).next().unwrap_or(after_scheme);
     let (authority, path) = match without_qf.find('/') {
@@ -178,7 +197,9 @@ fn redact_url_after_scheme(after_scheme: &str) -> (&str, &str) {
             Some(idx) => (&after_at[..idx], &after_at[idx..]),
             None => (after_at, ""),
         };
-        if looks_like_unencoded_userinfo(authority) || looks_like_host(candidate_host) {
+        if looks_like_unencoded_userinfo(authority)
+            || (!looks_like_fqdn_or_ip(authority) && looks_like_host(candidate_host))
+        {
             return (candidate_host, candidate_path);
         }
     } else if looks_like_unencoded_userinfo(authority) {

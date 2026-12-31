@@ -1903,8 +1903,9 @@ impl RealtimeEngine {
     }
 
     /// Publish a live WS book only while `key` is still wanted under `registry`.
-    /// Acquires `registry` -> `last_update` -> `bus` (same lock order as
-    /// `release_pinned_for`) so an in-flight frame cannot resurrect a zombie book.
+    /// Holds `registry` while delegating to `publish_raw` (which publishes to
+    /// `bus` then updates `last_update` on two-sided books) so an in-flight frame
+    /// cannot resurrect a zombie book.
     #[cfg(test)]
     pub(crate) fn publish_if_wanted(&self, key: &StreamKey, book: OrderBook) -> bool {
         let reg = crate::core::util::lock_recover(&self.registry);

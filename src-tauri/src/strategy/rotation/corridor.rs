@@ -290,7 +290,11 @@ pub fn tighten_corridor_with_native_liq(
     if !anchor_px.is_finite() || anchor_px <= 0.0 {
         return plan;
     }
-    let close_frac = monitor_close_fraction.clamp(0.1, 0.95);
+    let close_frac = if monitor_close_fraction.is_finite() {
+        monitor_close_fraction.clamp(0.1, 0.95)
+    } else {
+        0.85
+    };
     for liq in [liq_a, liq_b].into_iter().flatten() {
         if !liq.is_finite() || liq <= 0.0 {
             continue;

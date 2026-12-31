@@ -2878,8 +2878,12 @@ fn gate_32_run_event_exit_signals_all_strategies_cancel() {
         .split("state.runner_shutdown.request_stop()")
         .next()
         .expect("request_stop() inside RunEvent::Exit");
+    let has_active_cancel_call = before_stop.lines().any(|line| {
+        let trimmed = line.trim_start();
+        !trimmed.starts_with("//") && trimmed.contains("signal_all_strategies_cancel()")
+    });
     assert!(
-        before_stop.contains("signal_all_strategies_cancel()"),
+        has_active_cancel_call,
         "src/lib.rs RunEvent::Exit must invoke signal_all_strategies_cancel() before request_stop()"
     );
 }
@@ -2892,13 +2896,28 @@ fn gate_33_rescue_commit_authoritative_positions_must_use() {
     let rescue_src = std::fs::read_to_string(manifest_dir.join("src/strategy/rescue/mod.rs"))
         .expect("strategy/rescue/mod.rs");
     let rescue_prod = strip_test_code(&rescue_src);
-    let fn_pos = rescue_prod
-        .find("fn commit_authoritative_positions")
+    let lines: Vec<&str> = rescue_prod.lines().collect();
+    let fn_idx = lines
+        .iter()
+        .position(|l| l.contains("fn commit_authoritative_positions"))
         .expect("fn commit_authoritative_positions in strategy/rescue/mod.rs");
-    let prefix = &rescue_prod[fn_pos.saturating_sub(240)..fn_pos];
-    let sig_tail = &rescue_prod[fn_pos..(fn_pos + 320).min(rescue_prod.len())];
+    let mut has_must_use = false;
+    let mut i = fn_idx;
+    while i > 0 {
+        i -= 1;
+        let t = lines[i].trim();
+        if t.starts_with("#[must_use]") {
+            has_must_use = true;
+            break;
+        }
+        if !t.starts_with("#[") && !t.starts_with("///") && !t.starts_with("//") && !t.is_empty() {
+            break;
+        }
+    }
+    let sig_block: String = lines[fn_idx..lines.len().min(fn_idx + 12)].join("\n");
+    let sig_header = sig_block.split('{').next().unwrap_or(&sig_block);
     assert!(
-        prefix.contains("#[must_use]") && sig_tail.contains(") -> bool"),
+        has_must_use && sig_header.contains("-> bool"),
         "strategy/rescue/mod.rs commit_authoritative_positions must carry #[must_use] and return bool"
     );
 }

@@ -338,8 +338,9 @@ pub fn map_order_error(status: reqwest::StatusCode, body: &str) -> VenueError {
                 msg
             },
         },
-        408 => VenueError::UnknownOutcome(format!(
-            "Lighter 接口请求超时 HTTP 408：{}",
+        408 | 409 | 425 => VenueError::UnknownOutcome(format!(
+            "Lighter 接口返回不确定状态 HTTP {}：{}",
+            status.as_u16(),
             if msg.is_empty() {
                 crate::venues::common::sanitize_http_error_body(body, 200)
             } else {
@@ -347,7 +348,7 @@ pub fn map_order_error(status: reqwest::StatusCode, body: &str) -> VenueError {
             }
         )),
         _ if status.is_client_error() => VenueError::Rejected {
-            code,
+            code: code.or(Some(i64::from(status.as_u16()))),
             msg: if msg.is_empty() {
                 crate::venues::common::sanitize_http_error_body(body, 200)
             } else {
@@ -1330,7 +1331,7 @@ impl LighterAdapter {
         // sequencer-rejected transactions (status == 0) resolve immediately to
         // Rejected instead of looping on UNKNOWN_OID.
         if let Some(tx_hash) = self.tx_hash_for(cloid) {
-            if let Some(tx) = self.fetch_tx_status(&tx_hash).await {
+            if let Some(tx) = self.fetch_tx_status_with_priority(&tx_hash, priority).await {
                 if tx.status == 0 {
                     let now = now_ms();
                     let mut info = self.orders.get(cloid).unwrap_or_else(|| OrderInfo {
@@ -2302,5 +2303,18 @@ mod tests {
         assert!(!LighterAdapter::is_cancel_tx_rejected_confirmed_gone(&Err(
             VenueError::transport("timeout")
         )));
+    }
+
+    #[test]
+    fn map_order_error_classifies_409_425_unknown_and_preserves_4xx_status_code() {
+        let e409 = map_order_error(reqwest::StatusCode::CONFLICT, r#"{"message":"conflict"}"#);
+        assert!(matches!(e409, VenueError::UnknownOutcome(_)), "got {e409:?}");
+        let e425 = map_order_error(reqwest::StatusCode::TOO_EARLY, r#"{"message":"too early"}"#);
+        assert!(matches!(e425, VenueError::UnknownOutcome(_)), "got {e425:?}");
+        let e400 = map_order_error(reqwest::StatusCode::BAD_REQUEST, r#"{"message":"bad"}"#);
+        assert!(
+            matches!(e400, VenueError::Rejected { code: Some(400), .. }),
+            "got {e400:?}"
+        );
     }
 }

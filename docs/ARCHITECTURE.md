@@ -6,7 +6,7 @@
 
 | 目录 | 职责 |
 | --- | --- |
-| `src/pages/` | 5 个固定业务页（`React.lazy` 按路由懒加载，主 JS gzip `~86 kB`） |
+| `src/pages/` | 5 个固定业务页（`React.lazy` 按路由懒加载，主 JS gzip `~88 kB`） |
 | `src/components/ui/` | 基础组件库（原生控件边界由 `src/__tests__/gates.test.ts` 守门） |
 | `src/components/` | 壳层、控制台与业务子组件（`strategy/shared/` 公共壳层 + `strategy/spread/`、`strategy/rotation/` 严格隔离） |
 | `src/hooks/` | `useLiveStream`（5 Hz BBO `market://books`）、`useTradingData`、`useStrategies`、`useKeyedAction`、`useWindowCloseGuard` |

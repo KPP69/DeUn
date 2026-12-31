@@ -2863,7 +2863,23 @@ pub async fn tick_rotation_strategy(
                                 (true, Some(exec_pnl)) if exec_pnl.is_finite() => {
                                     let real_net = exec_pnl + exit_funding_usd - buffer_usd;
                                     if reason == "take_profit" {
-                                        real_net >= params.take_profit_min_usd
+                                        if params.take_profit_min_usd > 0.0 {
+                                            real_net >= params.take_profit_min_usd
+                                        } else {
+                                            let net_gain_bps = if recheck_notional > 0.0 {
+                                                real_net / recheck_notional * 10_000.0
+                                            } else {
+                                                0.0
+                                            };
+                                            real_net >= 0.0
+                                                && cur_row
+                                                    .map(|r| r.elastic_tp_bps)
+                                                    .is_some_and(|tp| {
+                                                        tp.is_finite()
+                                                            && tp > 0.0
+                                                            && net_gain_bps >= tp
+                                                    })
+                                        }
                                     } else {
                                         real_net >= 0.0
                                     }
@@ -5951,7 +5967,7 @@ fn compute_single_leg_unsettled_funding_usd(
             .and_then(|m| m.funding_interval_h)
             .unwrap_or(1.0)
     };
-    if interval_h <= 1.0 {
+    if !interval_h.is_finite() || interval_h <= 1.0 {
         return None;
     }
     let since = if empty_is_a {

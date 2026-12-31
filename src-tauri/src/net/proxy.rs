@@ -149,10 +149,63 @@ fn validate_proxy_source(source: &str, url: String) -> Option<String> {
     }
 }
 
-/// Match a target `host` against a comma-separated `NO_PROXY` list.
-/// Supports `*`, exact hostnames/IPs, optional `:port` suffixes in entries,
-/// and domain suffixes (`.example.com` or `example.com`).
-pub fn host_matches_no_proxy(host: &str, no_proxy_list: &str) -> bool {
+/// Convert Windows `ProxyOverride` (`;`-separated, may contain `<local>`, `*.domain`,
+/// `127.*`) into a normalized comma-separated `NO_PROXY` string.
+pub fn parse_windows_proxy_override(raw: &str) -> Option<String> {
+    let mut entries: Vec<String> = Vec::new();
+    for part in raw.split([';', ',']) {
+        let p = part.trim();
+        if p.is_empty() {
+            continue;
+        }
+        if p.eq_ignore_ascii_case("<local>") {
+            for local in ["<local>", "localhost", "127.0.0.1", "::1"] {
+                if !entries.iter().any(|e| e == local) {
+                    entries.push(local.to_string());
+                }
+            }
+        } else if let Some(rest) = p.strip_prefix("*.") {
+            if !rest.is_empty() {
+                entries.push(format!(".{rest}"));
+            }
+        } else {
+            entries.push(p.to_string());
+        }
+    }
+    if entries.is_empty() {
+        None
+    } else {
+        Some(entries.join(","))
+    }
+}
+
+/// Combined `NO_PROXY` list from environment variables (`NO_PROXY` / `no_proxy`)
+/// plus Windows `ProxyOverride` registry rules when active.
+pub fn effective_no_proxy_list() -> Option<String> {
+    let mut parts: Vec<String> = Vec::new();
+    for k in ["NO_PROXY", "no_proxy"] {
+        if let Ok(v) = std::env::var(k) {
+            let v = v.trim();
+            if !v.is_empty() {
+                parts.push(v.to_string());
+            }
+        }
+    }
+    if let Some(win_override) = registry_proxy_override() {
+        parts.push(win_override);
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join(","))
+    }
+}
+
+/// Match a target `(host, port)` against a comma-separated `NO_PROXY` list.
+/// Supports `*`, `<local>`, exact hostnames/IPs, optional `:port` qualifiers
+/// (enforcing exact port match when an entry specifies a port), prefix wildcards
+/// like `127.*`, and domain suffixes (`.example.com` or `example.com`).
+pub fn host_matches_no_proxy(host: &str, port: Option<u16>, no_proxy_list: &str) -> bool {
     let norm_host = host
         .trim()
         .trim_start_matches('[')
@@ -170,14 +223,48 @@ pub fn host_matches_no_proxy(host: &str, no_proxy_list: &str) -> bool {
         if entry == "*" {
             return true;
         }
-        let host_only = if let Some(rest) = entry.strip_prefix('[') {
-            rest.split(']').next().unwrap_or(rest)
+        if entry.eq_ignore_ascii_case("<local>") {
+            if !norm_host.contains('.') && !norm_host.contains(':') {
+                return true;
+            }
+            if norm_host == "localhost" || norm_host == "127.0.0.1" || norm_host == "::1" {
+                return true;
+            }
+            continue;
+        }
+        let (host_only, entry_port): (&str, Option<u16>) = if let Some(rest) = entry.strip_prefix('[') {
+            if let Some((h, after_bracket)) = rest.split_once(']') {
+                let p = after_bracket
+                    .strip_prefix(':')
+                    .and_then(|s| s.parse::<u16>().ok());
+                (h, p)
+            } else {
+                (rest, None)
+            }
         } else if entry.matches(':').count() == 1 {
-            entry.split(':').next().unwrap_or(entry)
+            let mut it = entry.splitn(2, ':');
+            let h = it.next().unwrap_or(entry);
+            let p = it.next().and_then(|s| s.parse::<u16>().ok());
+            (h, p)
         } else {
-            entry
+            (entry, None)
         };
-        let norm_entry = host_only.trim_end_matches('.').to_ascii_lowercase();
+        if let Some(ep) = entry_port {
+            if port != Some(ep) {
+                continue;
+            }
+        }
+        let norm_entry = host_only
+            .trim_start_matches('*')
+            .trim_end_matches('.')
+            .to_ascii_lowercase();
+        let raw_lower = host_only.to_ascii_lowercase();
+        if let Some(prefix) = raw_lower.strip_suffix('*') {
+            if !prefix.is_empty() && norm_host.starts_with(prefix) {
+                return true;
+            }
+            continue;
+        }
         if norm_entry.is_empty() {
             continue;
         }
@@ -192,15 +279,11 @@ pub fn host_matches_no_proxy(host: &str, no_proxy_list: &str) -> bool {
     false
 }
 
-/// Returns `true` when `NO_PROXY` / `no_proxy` instructs bypassing the proxy for `host`.
-pub fn should_bypass_proxy(host: &str) -> bool {
-    for k in ["NO_PROXY", "no_proxy"] {
-        if let Ok(v) = std::env::var(k) {
-            let v = v.trim();
-            if !v.is_empty() && host_matches_no_proxy(host, v) {
-                return true;
-            }
-        }
+/// Returns `true` when `NO_PROXY` / `no_proxy` or Windows `ProxyOverride`
+/// instructs bypassing the proxy for `(host, port)`.
+pub fn should_bypass_proxy(host: &str, port: Option<u16>) -> bool {
+    if let Some(list) = effective_no_proxy_list() {
+        return host_matches_no_proxy(host, port, &list);
     }
     false
 }
@@ -403,8 +486,28 @@ fn registry_proxy() -> Option<String> {
     parse_proxy_server(&server)
 }
 
+#[cfg(windows)]
+fn registry_proxy_override() -> Option<String> {
+    use winreg::enums::HKEY_CURRENT_USER;
+    use winreg::RegKey;
+    let key = RegKey::predef(HKEY_CURRENT_USER)
+        .open_subkey("Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings")
+        .ok()?;
+    let enabled: u32 = key.get_value("ProxyEnable").ok()?;
+    if enabled == 0 {
+        return None;
+    }
+    let raw: String = key.get_value("ProxyOverride").ok()?;
+    parse_windows_proxy_override(&raw)
+}
+
 #[cfg(not(windows))]
 fn registry_proxy() -> Option<String> {
+    None
+}
+
+#[cfg(not(windows))]
+fn registry_proxy_override() -> Option<String> {
     None
 }
 

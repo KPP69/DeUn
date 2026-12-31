@@ -888,10 +888,23 @@ async fn run_strategy_actor(
     };
     if is_latest {
         clear_dust_state(&deps, &inst_id);
+        deps.rotation_cache.evict(&inst_id);
         deps.exec
             .streams
             .release_all_for(&format!("strategy:{inst_id}"), "自动池切换/暂停");
     }
+}
+
+fn allocate_actor_gen(
+    actor_gen: &std::sync::Mutex<HashMap<String, u64>>,
+    id: &str,
+) -> u64 {
+    static NEXT_ACTOR_GEN: std::sync::atomic::AtomicU64 =
+        std::sync::atomic::AtomicU64::new(1);
+    let g = NEXT_ACTOR_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let mut gm = actor_gen.lock().unwrap_or_else(|e| e.into_inner());
+    gm.insert(id.to_string(), g);
+    g
 }
 
 /// Production Supervisor (v4.0): manages one independent event-driven Actor
@@ -1168,14 +1181,7 @@ pub async fn run(deps: RunnerDeps) {
                 }
             } else {
                 let id = inst.id.clone();
-                let next_gen = {
-                    static NEXT_ACTOR_GEN: std::sync::atomic::AtomicU64 =
-                        std::sync::atomic::AtomicU64::new(1);
-                    let g = NEXT_ACTOR_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    let mut gm = actor_gen.lock().unwrap_or_else(|e| e.into_inner());
-                    gm.insert(id.clone(), g);
-                    g
-                };
+                let next_gen = allocate_actor_gen(&actor_gen, &id);
                 let (tx, rx) = tokio::sync::watch::channel(Some(inst));
                 let deps_c = Arc::clone(&deps);
                 let id_c = id.clone();
@@ -3076,6 +3082,15 @@ mod cache_tests {
             (fee_missing_cid - 5.0).abs() < 1e-9,
             "expected full-window sum 5.0 rather than stale partial subset 5.5, got {fee_missing_cid}"
         );
+    }
+
+    #[test]
+    fn actor_gen_is_strictly_monotonic_across_remove_and_readd() {
+        let map = std::sync::Mutex::new(HashMap::new());
+        let g1 = allocate_actor_gen(&map, "strat-1");
+        map.lock().unwrap().remove("strat-1");
+        let g2 = allocate_actor_gen(&map, "strat-1");
+        assert!(g2 > g1, "re-added actor generation must strictly exceed previous generation ({g2} <= {g1})");
     }
 }
 

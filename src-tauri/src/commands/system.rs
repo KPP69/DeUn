@@ -27,10 +27,14 @@ fn format_proxy_for_log(raw: Option<String>) -> String {
     match raw {
         Some(url) => {
             let redacted = crate::net::redact_url_for_log(&url);
-            redacted
-                .strip_prefix("http://")
-                .unwrap_or(&redacted)
-                .to_string()
+            if redacted
+                .get(..7)
+                .is_some_and(|p| p.eq_ignore_ascii_case("http://"))
+            {
+                redacted[7..].to_string()
+            } else {
+                redacted
+            }
         }
         None => "直连".to_string(),
     }
