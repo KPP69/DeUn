@@ -76,9 +76,9 @@ export function validateRotationForm(
   }
   if (
     !errors.minAprPct &&
-    (parsed.minAprPct < -1000 || parsed.minAprPct > 100_000)
+    (parsed.minAprPct < 0 || parsed.minAprPct > 100_000)
   ) {
-    errors.minAprPct = "需在 -1000% ~ 100000% 之间";
+    errors.minAprPct = "需在 0% ~ 100000% 之间";
   }
   if (
     !errors.cooldownSeconds &&

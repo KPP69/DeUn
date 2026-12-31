@@ -450,13 +450,76 @@ pub async fn set_strategy_enabled(
         drop(guard);
         if timed_out {
             tracing::warn!(
-                "[set_strategy_enabled] round lock timed out for {id}; cancel signaled, open-order cancel and stream release deferred"
+                "[set_strategy_enabled] round lock timed out for {id}; scheduling background cancel and stream release"
             );
+            let bg_state = Arc::clone(state.inner());
+            let bg_inst = inst.clone();
+            let bg_id = id.clone();
+            tokio::spawn(async move {
+                let bg_guard = crate::strategy::runtime::acquire_strategy_round_lock_with_barrier(
+                    &bg_id,
+                    &bg_state.bus,
+                    "停用策略后台收尾",
+                    std::time::Duration::from_secs(30),
+                    Some(&bg_state.runner_shutdown),
+                )
+                .await
+                .into_guard();
+                if !is_strategy_still_disabled(&bg_state.db, &bg_id, control_epoch) {
+                    drop(bg_guard);
+                    return;
+                }
+                let origin = format!("strategy:{bg_id}");
+                let bg_canceled = cancel_strategy_open_orders(&bg_state, Some(&origin)).await;
+                bg_state
+                    .streams
+                    .release_all_for(&origin, "策略已停用（后台收尾）");
+                let fallback = bg_inst.active_symbol.as_deref().unwrap_or("");
+                let (sym_a, sym_b, step_a, step_b) =
+                    crate::strategy::resolve_flat_check_symbols_and_steps(
+                        &bg_state.db,
+                        &bg_state.catalog,
+                        &bg_inst,
+                        fallback,
+                    );
+                let live_a = bg_state.sync.get_live(&bg_inst.leg_a.account_id);
+                let live_b = bg_state.sync.get_live(&bg_inst.leg_b.account_id);
+                let has_inflight = bg_state.orders.has_active_for_origin(&origin);
+                if let Some(proof) = crate::strategy::arbiter::verify_confirmed_flat(
+                    crate::strategy::arbiter::FlatCheckInput {
+                        acc_a: &bg_inst.leg_a.account_id,
+                        acc_b: &bg_inst.leg_b.account_id,
+                        strategy_id: &bg_id,
+                        sym_a: &sym_a,
+                        sym_b: &sym_b,
+                        live_a: live_a.as_ref(),
+                        live_b: live_b.as_ref(),
+                        step_a,
+                        step_b,
+                        has_inflight_order: has_inflight,
+                        has_unresolved_for_origin: bg_state
+                            .orders
+                            .has_any_unresolved_for_origin(&origin),
+                    },
+                ) {
+                    bg_state.pair_leases.release_if_confirmed_flat(proof);
+                }
+                drop(bg_guard);
+                bg_state.bus.log(
+                    "info",
+                    "策略",
+                    format!(
+                        "[策略停用] {} 后台收尾完成（补撤 {} 笔委托并释放行情流）",
+                        bg_inst.display_tag(),
+                        bg_canceled
+                    ),
+                );
+            });
             state.bus.log(
                 "warn",
                 "策略",
                 format!(
-                    "[策略停用] {} 已停用并发送取消信号；当前轮次 3 秒内未结束，未立即撤单或释放行情流，请稍后确认在途委托",
+                    "[策略停用] {} 已停用并发送取消信号；当前轮次 3 秒内未结束，已转入后台自动补撤委托并释放行情流",
                     inst.display_tag()
                 ),
             );

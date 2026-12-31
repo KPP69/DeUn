@@ -3806,6 +3806,54 @@ mod tests {
     }
 
     #[test]
+    fn elastic_tp_triggers_on_net_gain_without_double_counting_round_trip_cost() {
+        let mut st = populated_state(RotationPhase::Holding);
+        st.opened_at_ms = Some(10_000);
+        // With c_eff_bps = 18.0, net elastic_tp_bps = 0.80 + 0.14 * 18.0 = 3.32 bps.
+        // Notional = 10_000 USD => 3.5 bps net = +3.50 USD executable net PnL (already net of fees/L2).
+        let legs = ObservedLegs {
+            qty_a: 0.1,
+            qty_b: -0.1,
+            unrealized_pnl_usd: 21.5,
+            mark_px: 100_000.0,
+            est_round_trip_cost_usd: 18.0,
+            accrued_funding_usd: 0.0,
+            settled_funding_usd: Some(0.0),
+            elastic_tp_bps: Some(0.80 + 0.14 * 18.0),
+            arbiter_preempt_justified: false,
+            has_executable_close_pnl: true,
+            close_pnl_source: ClosePnlSource::ExecutableL2,
+            executable_close_pnl_usd: Some(3.5),
+            executable_close_gross_pnl_usd: Some(21.5),
+            ..ObservedLegs::default()
+        };
+        let params = RotationParams::default();
+        let (next, cmds) = step(
+            &st,
+            RotationEvent::HoldingTick {
+                now_ms: 10_000 + TAKE_PROFIT_MIN_HOLD_SEC * 1_000,
+                legs,
+                step_a: 0.001,
+                step_b: 0.001,
+                corridor: None,
+                current_gross_apr_pct: Some(30.0),
+                current_net_apr_pct: Some(25.0),
+                next_funding_time_ms: None,
+                switch_migration_justified: false,
+            },
+            &params,
+        );
+        assert_eq!(next.phase, RotationPhase::Closing);
+        assert!(
+            cmds.iter().any(|c| matches!(
+                c,
+                RotationCommand::StartClose { reason, urgent: false } if reason == "take_profit"
+            )),
+            "must trigger take_profit once net_gain_bps clears net elastic_tp_bps without double-counting c_eff_bps"
+        );
+    }
+
+    #[test]
     fn loss_exit_triggers_per_symbol_exponential_backoff() {
         let params = RotationParams::default();
         let mut closing = populated_state(RotationPhase::Closing);

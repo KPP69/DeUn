@@ -885,7 +885,7 @@ export function useTradingData(activeSegment: TradingSegment = "positions") {
   useEffect(() => {
     const changed = prevPositionKeysRef.current !== positionKeys;
     prevPositionKeysRef.current = positionKeys;
-    refreshStrategies({ maxAgeMs: changed && positionKeys ? 0 : 9_000 });
+    refreshStrategies({ maxAgeMs: changed ? 0 : 9_000 });
   }, [positionKeys, refreshStrategies]);
   useEffect(() => () => { void api.setStreamSymbols([], "page:trading").catch((e) => console.warn("[trading] setStreamSymbols cleanup failed:", e)); }, []);
 

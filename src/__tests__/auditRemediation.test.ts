@@ -201,6 +201,37 @@ describe("Wave 1-7 & Wave 6 frontend audit remediation regressions", () => {
     }
   });
 
+  it("5b. validateRotationForm rejects negative minAprPct", () => {
+    const negAprRes = validateRotationForm({
+      id: "r-neg-apr",
+      pairId: "p1",
+      protectOrders: true,
+      legA: { exchangeId: "hyperliquid", accountId: "a1", symbol: "" },
+      legB: { exchangeId: "lighter", accountId: "b1", symbol: "" },
+      params: {
+        marginPerLegUsd: "100",
+        autoPoolSize: "50",
+        basisWindowHours: "4",
+        minAprPct: "-5",
+        cooldownSeconds: "60",
+        minCorridorPct: "2",
+        protectLiqBufferPct: "5",
+        entryEdgeBps: "2",
+        exitEdgeBps: "2",
+        timingTimeoutMin: "30",
+        orderSlippageBps: "10",
+        tpBufferBps: "1",
+        takeProfitMinUsd: "0",
+      },
+      enabled: false,
+      recordOnly: false,
+    });
+    expect(negAprRes.ok).toBe(false);
+    if (!negAprRes.ok) {
+      expect(negAprRes.errors.minAprPct).toBeTruthy();
+    }
+  });
+
   it("6. Modal ignores drag-release on backdrop and CloseConfirm passes Promise-returning confirm directly", () => {
     const modalSrc = readSrc("src/components/ui/Modal.tsx");
     expect(modalSrc).toContain("backdropMouseDownRef");

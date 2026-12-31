@@ -153,7 +153,9 @@ export default function StrategyRecordsSection({
               </span>
             </span>,
             <span key="dur" className="num whitespace-nowrap">{fmtDuration(r.openedAt, r.closedAt)}</span>,
-            <span key="not" className="num font-medium whitespace-nowrap">{fmtUsd(r.notionalUsd)}</span>,
+            <Tooltip key="not" content={`单腿名义 ${fmtUsd(r.notionalUsd)}（开平 4 腿总成交额）`}>
+              <span className="num font-medium whitespace-nowrap">{fmtUsd(r.notionalUsd * 4)}</span>
+            </Tooltip>,
             <span key="fee" className="num whitespace-nowrap">{fmtFeeUsd(r.feeUsd)}</span>,
             <span key="pnl" className={`num font-medium whitespace-nowrap ${pnlCls}`}>
               <span className="block">{fmtUsd(r.netPnlUsd, true)}</span>

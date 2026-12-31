@@ -1069,7 +1069,8 @@ impl OrderStore {
             .orders
             .values()
             .any(|o| {
-                o.account_id == account_id
+                !o.status.is_terminal()
+                    && o.account_id == account_id
                     && o.symbol.eq_ignore_ascii_case(symbol)
                     && origin_matches_prefix(&o.origin, origin_prefix)
             })
@@ -1369,7 +1370,8 @@ impl OrderStore {
                     {
                         continue;
                     }
-                    if o.created_at < since_ms || o.created_at > hi_ord {
+                    let lo_ord = since_ms.saturating_sub(2_000);
+                    if o.created_at < lo_ord || o.created_at > hi_ord {
                         continue;
                     }
                 }

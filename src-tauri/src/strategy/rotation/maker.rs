@@ -1309,7 +1309,7 @@ async fn execute_dual_ioc(
         ) {
             let adverse_bps = if long_a_short_b { -exec_basis } else { exec_basis };
             let max_adverse_bps = (order_slippage_bps.max(0.0) * 2.0)
-                .clamp(30.0, super::timing::MAX_OPEN_BASIS_BPS);
+                .clamp(15.0, super::timing::MAX_OPEN_BASIS_BPS);
             if adverse_bps > max_adverse_bps {
                 return TwoLegOutcome::NoFill {
                     reason: format!(

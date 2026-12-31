@@ -769,9 +769,8 @@ async fn finalize_rotation_cycle_accounting(
                         .map(|v| v.default_fees())
                         .unwrap_or((0.00050, 0.00020))
                 });
-            // Expected max round-trip dual-taker fee (notional_usd is 2-leg notional, round-trip = 2x).
-            let expected_max_fee = ctx.notional_usd * (ta + tb);
-            let drifted = ctx.fee_usd > expected_max_fee * 1.35 + 0.05;
+            let expected_max_fee = expected_round_trip_dual_taker_fee_usd(ctx.notional_usd, ta, tb);
+            let drifted = is_fee_drift_exceeded(ctx.fee_usd, expected_max_fee);
             let streak = cache.with_slot_mut(&inst.id, |s| {
                 if drifted {
                     s.fee_drift_streak = s.fee_drift_streak.saturating_add(1);
@@ -790,6 +789,16 @@ async fn finalize_rotation_cycle_accounting(
             }
         }
     }
+}
+
+
+fn expected_round_trip_dual_taker_fee_usd(notional_usd: f64, ta: f64, tb: f64) -> f64 {
+    // `notional_usd` is 1-leg notional; full open+close dual-taker round-trip = 2x (open A+B + close A+B).
+    2.0 * notional_usd * (ta + tb)
+}
+
+fn is_fee_drift_exceeded(actual_fee_usd: f64, expected_max_fee_usd: f64) -> bool {
+    actual_fee_usd > expected_max_fee_usd * 1.35 + 0.05
 }
 
 fn any_leg_in_grace(deps: &RunnerDeps, inst: &StrategyInstance) -> bool {
@@ -10145,5 +10154,21 @@ mod tests {
             None
         );
         assert_eq!(started, None);
+    }
+
+    #[test]
+    fn fee_drift_warning_accounts_for_two_way_round_trip_notional() {
+        // 1-leg notional = $1,000, HL (4.5 bps) + Arcus (5.0 bps) => 1-way = 9.5 bps ($0.95),
+        // full round-trip dual-taker (4 legs) = 19.0 bps ($1.90).
+        let expected = expected_round_trip_dual_taker_fee_usd(1_000.0, 0.00045, 0.00050);
+        assert!((expected - 1.90).abs() < 1e-9);
+        assert!(
+            !is_fee_drift_exceeded(1.90, expected),
+            "normal dual-taker round-trip fee must not trigger false-positive fee drift"
+        );
+        assert!(
+            is_fee_drift_exceeded(expected * 1.40 + 0.10, expected),
+            "materially higher actual fee must still trigger fee drift warning"
+        );
     }
 }

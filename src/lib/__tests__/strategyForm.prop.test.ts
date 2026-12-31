@@ -375,15 +375,15 @@ describe("validateRotationForm property invariants", () => {
     );
   });
 
-  it("validateRotationForm enforces minAprPct in [-1000, 100_000]", () => {
+  it("validateRotationForm enforces minAprPct in [0, 100_000]", () => {
     const base = Object.fromEntries(
       ROTATION_NUMERIC_KEYS.map((k) => [k, String(DEFAULT_ROTATION_PARAMS[k])]),
     ) as Record<(typeof ROTATION_NUMERIC_KEYS)[number], string>;
     for (const [val, expectedOk] of [
-      [-1000, true],
       [0, true],
       [100_000, true],
-      [-1000.1, false],
+      [-0.1, false],
+      [-1000, false],
       [100_000.1, false],
     ] as const) {
       const res = validateRotationForm({

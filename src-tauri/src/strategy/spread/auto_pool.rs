@@ -326,7 +326,8 @@ fn strategy_owns_leg_order(
     }
     let query_db = || {
         deps.db.load_order_history_no_flush(200).iter().any(|o| {
-            o.account_id == account_id
+            !o.status.is_terminal()
+                && o.account_id == account_id
                 && o.symbol.eq_ignore_ascii_case(symbol)
                 && origin_matches_strategy(&o.origin, inst_id)
         })
@@ -1131,13 +1132,15 @@ pub(crate) fn resolve_auto_with_master(
                     &inst.id,
                     Some(SpreadLiveSummary {
                         phase: "holding".to_string(),
-                        midline_bps: Some(out.params.midline_bps),
+                        midline_bps: (!out.params.midline_unready).then_some(out.params.midline_bps),
                         upper_bps: Some(out.params.upper_bps),
                         lower_bps: Some(out.params.lower_bps),
                         close_only: out.params.close_only,
                     }),
                 );
-                let hold_note = if prof_opt.is_some_and(|p| p.drifting) {
+                let hold_note = if out.params.midline_unready {
+                    "预热中：等待中线就绪".to_string()
+                } else if prof_opt.is_some_and(|p| p.drifting) {
                     format!("持仓止加（漂移）：中 {:.1} bps", out.params.midline_bps)
                 } else {
                     format!("持仓监控：中 {:.1} bps", out.params.midline_bps)
@@ -1385,16 +1388,21 @@ pub(crate) fn resolve_auto_with_master(
                     .active_symbol
                     .as_deref()
                     .unwrap_or(locked.leg_a.symbol.as_str());
-                log(
-                    deps,
-                    "info",
+                let hold_msg = if locked.params.midline_unready {
+                    format!(
+                        "[持仓中] 策略 {} 预热中（锁定 {}，等待中线就绪）",
+                        locked.display_tag(),
+                        sym_label,
+                    )
+                } else {
                     format!(
                         "[持仓中] 策略 {} 持仓监控中（锁定 {}，等待回归 50% 对侧轨（中线 {:.1} bps））",
                         locked.display_tag(),
                         sym_label,
                         locked.params.midline_bps,
-                    ),
-                );
+                    )
+                };
+                log(deps, "info", hold_msg);
             }
             return Some(ResolvedSpreadAuto {
                 inst: locked,
@@ -2689,6 +2697,36 @@ mod tests {
         assert!(
             !strategy_owns_leg_order(&deps, &inst.id, &inst.leg_a.account_id, "NVDA-USD", "NVDA"),
             "closed strategy_records must not cause false-positive ownership adoption"
+        );
+        // Even a closed/filled historical order in order_history must NOT grant ownership of a new manual position.
+        let closed_ord = crate::core::types::OrderInfo {
+            order_id: "hist-oid-1".into(),
+            client_order_id: "hist-cloid-1".into(),
+            exchange_id: inst.leg_a.exchange_id.clone(),
+            account_id: inst.leg_a.account_id.clone(),
+            symbol: "NVDA-USD".into(),
+            side: "buy".into(),
+            order_type: "ioc".into(),
+            quantity: 1.0,
+            price: Some(100.0),
+            status: crate::core::types::OrderStatus::Filled,
+            filled_quantity: 1.0,
+            remaining_quantity: 0.0,
+            average_fill_price: Some(100.0),
+            error: None,
+            origin: format!("strategy:{}", inst.id),
+            created_at: now - 60_000,
+            updated_at: now - 59_000,
+            trigger_px: None,
+            tpsl: None,
+            reduce_only: false,
+            is_position_tpsl: false,
+        };
+        deps.db.save_order_history(&closed_ord);
+        deps.db.flush_order_history().expect("flush historical order");
+        assert!(
+            !strategy_owns_leg_order(&deps, &inst.id, &inst.leg_a.account_id, "NVDA-USD", "NVDA"),
+            "closed terminal order in order_history must not cause false-positive ownership adoption"
         );
         crate::strategy::round_tracker::mutate_and_persist_open_rounds(
             &deps.db,

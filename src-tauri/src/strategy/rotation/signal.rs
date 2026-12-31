@@ -969,7 +969,9 @@ fn evaluate_rotation_symbol_inner(
         0.0
     };
     let c_pos = c_eff_bps.max(0.0);
-    let elastic_tp_bps = c_eff_bps + (0.80 + 0.14 * c_pos);
+    // Net gain threshold in bps (compared directly against `net_gain_bps` which
+    // already deducts entry/exit fees and executable L2 crossing cost).
+    let elastic_tp_bps = 0.80 + 0.14 * c_pos;
     let auto_hold_max = if ev.optimal_hold_hours.is_finite() && ev.optimal_hold_hours > 0.0 {
         (ev.optimal_hold_hours * 60.0).clamp(12.0, 1440.0)
     } else {
