@@ -1392,17 +1392,37 @@ pub async fn tick_rotation_strategy(
                         .await;
                     }
                 }
+                let dir_long_a = cand.direction == "longAShortB";
+                let exec_bbo_basis = super::maker::fresh_executable_bbo_basis_bps(
+                    &deps.exec,
+                    &inst.leg_a.exchange_id,
+                    &cand.leg_a_symbol,
+                    &inst.leg_b.exchange_id,
+                    &cand.leg_b_symbol,
+                    dir_long_a,
+                    ts,
+                );
                 let decision = cache.with_slot_mut(&inst.id, |slot| {
                     let ring = slot
                         .rings
                         .entry(ring_key)
                         .or_insert_with(|| BasisMidlineRing::new(params.basis_window_hours));
-                    let dir_long_a = cand.direction == "longAShortB";
                     if let Some(raw_b) = cand.raw_basis_bps {
+                        // During cold start (ring not yet warm), guard against executable BBO
+                        // adverse spread even when mark-price basis looks neutral.
+                        let eval_basis = if !ring.stats(ts).is_warm {
+                            match exec_bbo_basis {
+                                Some(exec_b) if dir_long_a => raw_b.min(exec_b),
+                                Some(exec_b) => raw_b.max(exec_b),
+                                None => raw_b,
+                            }
+                        } else {
+                            raw_b
+                        };
                         ring.evaluate_entry(
                             ts,
                             wait_since,
-                            raw_b,
+                            eval_basis,
                             dir_long_a,
                             params.entry_edge_bps,
                             params.timing_timeout_min,
@@ -2003,7 +2023,7 @@ pub async fn tick_rotation_strategy(
                 let sunk_entry_apr = (0.5 * eff_cost / 100.0) * (8_760.0 / hold_h);
                 Some(base_net + sunk_entry_apr)
             });
-            let next_funding_time_ms = cur_row.and_then(|r| r.next_funding_time_ms);
+            let mut next_funding_time_ms = cur_row.and_then(|r| r.next_funding_time_ms);
             let auto_hold_max = cur_row
                 .map(|r| r.auto_hold_max)
                 .unwrap_or(DEFAULT_AUTO_HOLD_MAX);
@@ -2269,7 +2289,7 @@ pub async fn tick_rotation_strategy(
                         r,
                     )
                 });
-                let _ = held_recv_ms;
+                let eff_recv_ms = held_recv_ms.or(next_funding_time_ms);
                 cache.with_slot_mut(&inst.id, |slot| {
                     slot.last_non_flat_pnl =
                         Some((legs.unrealized_pnl_usd, legs.est_round_trip_cost_usd));
@@ -2282,13 +2302,14 @@ pub async fn tick_rotation_strategy(
                         accrued_funding_usd: state.accrued_funding_usd,
                         opened_at_ms: state.opened_at_ms,
                         net_apr_pct: current_net_apr_pct,
-                        next_funding_time_ms,
+                        next_funding_time_ms: eff_recv_ms,
                         rate_a_1h_bps: cur_row.map(|r| r.rate_a_1h_bps),
                         rate_b_1h_bps: cur_row.map(|r| r.rate_b_1h_bps),
                         corridor_lower_px: corridor.map(|c| c.lower_close_px),
                         corridor_upper_px: corridor.map(|c| c.upper_close_px),
                     },
                 );
+                next_funding_time_ms = eff_recv_ms;
             }
 
             let prev_direction = state.direction;
@@ -2304,9 +2325,7 @@ pub async fn tick_rotation_strategy(
                     corridor,
                     current_gross_apr_pct,
                     current_net_apr_pct,
-                    next_funding_time_ms: cur_row
-                        .and_then(|r| r.recv_next_funding_ms)
-                        .or(next_funding_time_ms),
+                    next_funding_time_ms,
                     switch_migration_justified,
                 },
                 &params,
@@ -4883,9 +4902,7 @@ async fn run_reconcile(
         .active_symbol
         .clone()
         .unwrap_or_else(|| sym_a.to_string());
-    if has_closed_tranches(state) {
-        let _ = record_partial_reconcile_fills(state, &res_a, &res_b, now);
-    }
+    let _ = record_partial_reconcile_fills(state, &res_a, &res_b, now);
     let canonical_reason = match reason {
         "orphan_flatten" | "imbalance_reconcile" => reason,
         _ => "imbalance_reconcile",

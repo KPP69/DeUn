@@ -615,17 +615,20 @@ pub async fn execute_two_leg_with_cancel(
         (true, MakerFeeRole::LegB) if b_eligible => "B腿Maker",
         _ => "双腿IOC",
     };
+    let mode_detail = if mode_label == "双腿IOC" {
+        format!("模式 {mode_label}")
+    } else {
+        format!("模式 {mode_label}，超时 {:.0}s", maker_timeout_sec.max(0.0))
+    };
     exec.bus.log(
         "info",
         "策略",
         format!(
-            "[{action_label}] {} / {} {}，数量 {}，模式 {}，超时 {:.0}s",
+            "[{action_label}] {} / {} {}，数量 {}，{mode_detail}",
             crate::core::util::exchange_label(&leg_a.exchange_id),
             crate::core::util::exchange_label(&leg_b.exchange_id),
             leg_a.symbol,
             fmt_num(quantity),
-            mode_label,
-            maker_timeout_sec.max(0.0),
         ),
     );
 
@@ -1237,6 +1240,52 @@ fn validate_dual_ioc_fills(filled_a: f64, filled_b: f64) -> Option<TwoLegOutcome
     None
 }
 
+/// Compute live executable BBO basis in the `(px_b - px_a) / mid * 10_000` convention
+/// when both legs have fresh, uncrossed top-of-book quotes.
+pub(crate) fn fresh_executable_bbo_basis_bps(
+    exec: &ExecDeps,
+    ex_a: &str,
+    sym_a: &str,
+    ex_b: &str,
+    sym_b: &str,
+    long_a_short_b: bool,
+    now: i64,
+) -> Option<f64> {
+    let key_a = (ex_a.to_string(), sym_a.to_string());
+    let key_b = (ex_b.to_string(), sym_b.to_string());
+    let book_a = exec.bus.get_book(ex_a, sym_a)?;
+    let book_b = exec.bus.get_book(ex_b, sym_b)?;
+    if !exec.streams.is_fresh_at(&key_a, Some(book_a.ts), now)
+        || !exec.streams.is_fresh_at(&key_b, Some(book_b.ts), now)
+    {
+        return None;
+    }
+    let (bid_a, ask_a) = (book_a.bids.first()?.0, book_a.asks.first()?.0);
+    let (bid_b, ask_b) = (book_b.bids.first()?.0, book_b.asks.first()?.0);
+    if !(bid_a.is_finite()
+        && ask_a.is_finite()
+        && bid_b.is_finite()
+        && ask_b.is_finite()
+        && bid_a > 0.0
+        && bid_b > 0.0
+        && bid_a < ask_a
+        && bid_b < ask_b)
+    {
+        return None;
+    }
+    let (px_a, px_b) = if long_a_short_b {
+        (ask_a, bid_b)
+    } else {
+        (bid_a, ask_b)
+    };
+    let mid = 0.5 * (px_a + px_b);
+    if !(mid.is_finite() && mid > 0.0) {
+        return None;
+    }
+    let basis = (px_b - px_a) / mid * 10_000.0;
+    basis.is_finite().then_some(basis)
+}
+
 /// Execute both legs concurrently via aggressive IOC orders and reconcile any fill asymmetry.
 async fn execute_dual_ioc(
     exec: &ExecDeps,
@@ -1247,6 +1296,30 @@ async fn execute_dual_ioc(
     origin: &str,
 ) -> TwoLegOutcome {
     let ioc_opened_at = now_ms();
+    if !leg_a.reduce_only && !leg_b.reduce_only {
+        let long_a_short_b = leg_a.side == "buy";
+        if let Some(exec_basis) = fresh_executable_bbo_basis_bps(
+            exec,
+            &leg_a.exchange_id,
+            &leg_a.symbol,
+            &leg_b.exchange_id,
+            &leg_b.symbol,
+            long_a_short_b,
+            ioc_opened_at,
+        ) {
+            let adverse_bps = if long_a_short_b { -exec_basis } else { exec_basis };
+            let max_adverse_bps = (order_slippage_bps.max(0.0) * 2.0)
+                .clamp(30.0, super::timing::MAX_OPEN_BASIS_BPS);
+            if adverse_bps > max_adverse_bps {
+                return TwoLegOutcome::NoFill {
+                    reason: format!(
+                        "双腿 IOC 开仓前盘口实时逆向点差过大 ({adverse_bps:.1} bps > {max_adverse_bps:.1} bps)，已中止发单"
+                    ),
+                    stop_reason: None,
+                };
+            }
+        }
+    }
     let (res_a, res_b) = tokio::join!(
         place_ioc_order(exec, leg_a, quantity, order_slippage_bps, origin),
         place_ioc_order(exec, leg_b, quantity, order_slippage_bps, origin),
@@ -1922,5 +1995,55 @@ mod tests {
         }
         assert!(ioc_price(100.0, "buy", 10.0) > 100.0);
         assert!(ioc_price(100.0, "sell", 10.0) < 100.0);
+    }
+
+    #[test]
+    fn h3_4_fresh_executable_bbo_basis_bps_reflects_taker_crossing_cost() {
+        let now = now_ms();
+        let env = crate::strategy::testkit::pair_env(now, crate::strategy::testkit::input());
+        env.exec.bus.publish(crate::bus::AppEvent::Book(crate::core::types::OrderBook {
+            adapter_id: "arcus".into(),
+            symbol: "MU-USD".into(),
+            bids: vec![crate::core::types::PriceLevel(684.20, 5.0)],
+            asks: vec![crate::core::types::PriceLevel(684.40, 5.0)],
+            ts: now,
+        }));
+        env.exec.bus.publish(crate::bus::AppEvent::Book(crate::core::types::OrderBook {
+            adapter_id: "lighter".into(),
+            symbol: "MU".into(),
+            bids: vec![crate::core::types::PriceLevel(684.50, 5.0)],
+            asks: vec![crate::core::types::PriceLevel(684.80, 5.0)],
+            ts: now,
+        }));
+        env.exec.streams.seed_primed_for_test(&("arcus".to_string(), "MU-USD".to_string()), now);
+        env.exec.streams.seed_primed_for_test(&("lighter".to_string(), "MU".to_string()), now);
+        let basis_short_a = fresh_executable_bbo_basis_bps(
+            &env.exec,
+            "arcus",
+            "MU-USD",
+            "lighter",
+            "MU",
+            false,
+            now,
+        )
+        .expect("fresh BBO basis");
+        assert!(
+            (basis_short_a - 8.7655).abs() < 0.05,
+            "expected ~+8.77 bps adverse basis for shortA/longB, got {basis_short_a}"
+        );
+        let basis_long_a = fresh_executable_bbo_basis_bps(
+            &env.exec,
+            "arcus",
+            "MU-USD",
+            "lighter",
+            "MU",
+            true,
+            now,
+        )
+        .expect("fresh BBO basis");
+        assert!(
+            (basis_long_a - 1.4610).abs() < 0.05,
+            "expected ~+1.46 bps favorable basis for longA/shortB, got {basis_long_a}"
+        );
     }
 }

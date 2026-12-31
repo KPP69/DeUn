@@ -158,6 +158,11 @@ pub struct SpreadParams {
     /// holding an existing position: blocks adding slices while keeping closes active.
     #[serde(skip)]
     pub close_only: bool,
+    /// Runtime-only flag set in Auto mode when a held pair still has no valid rolling
+    /// midline (pre-warmup): blocks signal-driven opens and closes against a fabricated
+    /// `0.0` midline while keeping single-leg exposure anomaly rescue active.
+    #[serde(skip)]
+    pub midline_unready: bool,
 }
 
 impl Default for SpreadParams {
@@ -185,6 +190,7 @@ impl Default for SpreadParams {
             auto_min_upper_bps: default_auto_min_upper_bps(),
             auto_min_lower_bps: default_auto_min_lower_bps(),
             close_only: false,
+            midline_unready: false,
         }
     }
 }

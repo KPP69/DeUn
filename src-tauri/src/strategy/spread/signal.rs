@@ -505,6 +505,10 @@ pub fn evaluate_detailed_with_venue_caps(
         st.clear();
         return None;
     }
+    if p.midline_unready {
+        st.clear();
+        return None;
+    }
     let fees_bps = p.effective_fee_a() + p.effective_fee_b();
     let (prem_sell, prem_buy) = premiums(a, b);
     let mid_a = match (a.best_bid(), a.best_ask()) {
@@ -1766,5 +1770,28 @@ mod tests {
         let (qty_bbo_b, worst_b) = walk_depth_with_bbo(&hedge_a, &arch_b, 0.0, 0.0, 0.0, false, (false, true));
         assert!((qty_bbo_b - 4_500.0).abs() < 1e-9, "arch leg B must not truncate at 1.0, got {qty_bbo_b}");
         assert_eq!(worst_b, Some((0.0501, 0.0510)));
+    }
+
+    #[test]
+    fn h2_1_midline_unready_blocks_closing_against_fabricated_zero_midline() {
+        let mut p = params();
+        p.midline_bps = 0.0;
+        p.upper_bps = 0.0;
+        p.lower_bps = 0.0;
+        p.close_only = true;
+        p.midline_unready = true;
+        p.persist_sec = 0.0;
+        let a = book(&[(100.0, 10.0)], &[(100.01, 10.0)], 1_000);
+        let b = book(&[(100.50, 10.0)], &[(100.51, 10.0)], 1_000);
+        let mut st = SpreadState::default();
+        let out = evaluate_detailed(
+            LegMarket { book: &a, spec: &spec(0.01, None) },
+            LegMarket { book: &b, spec: &spec(0.01, None) },
+            &p,
+            &mut st,
+            -1.0,
+            1_000,
+        );
+        assert!(out.is_none(), "midline_unready must block pre-warmup signal closes");
     }
 }

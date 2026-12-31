@@ -605,18 +605,6 @@ pub(crate) fn auto_leverage_for_pair(deps: &RunnerDeps, locked: &StrategyInstanc
     }
 }
 
-/// True iff another strategy shares the same canonical AB account pair as `inst`.
-pub(crate) fn pair_has_sibling_strategy(deps: &RunnerDeps, inst: &StrategyInstance) -> bool {
-    let key = super::pairs::canonical_pair_key(&inst.leg_a.account_id, &inst.leg_b.account_id);
-    cached_strategies(&deps.db)
-        .unwrap_or_default()
-        .iter()
-        .any(|s| {
-            s.id != inst.id
-                && super::pairs::canonical_pair_key(&s.leg_a.account_id, &s.leg_b.account_id) == key
-        })
-}
-
 /// Collect `(account_id, symbol)` pairs currently claimed by other strategies
 /// (enabled OR disabled-holding, rotation_state active symbols, in-flight Auto leases,
 /// and active `PairLeaseManager` entries).

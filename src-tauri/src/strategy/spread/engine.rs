@@ -986,7 +986,7 @@ pub(crate) async fn execute(
         deps,
         "info",
         format!(
-            "[交易中] 策略 {} 下单：{dir_label} {} @ A {} / B {}，溢价 {prem:.1} bps（净 {net_edge_l1:.1} / 中线 {eff_midline_bps:.1} | A:{id_a} / B:{id_b}）",
+            "[交易中] 策略 {} 下单：{dir_label} {} @ A {} / B {}，溢价 {prem:.1} bps（单边净 {net_edge_l1:.1} / 中线 {eff_midline_bps:.1} | A:{id_a} / B:{id_b}）",
             inst.display_tag(),
             fmt_num(ia.quantity),
             fmt_num(ia.price),
@@ -1214,7 +1214,8 @@ pub(crate) async fn execute(
         let slip_note = match (expected_net_bps, actual_net_bps) {
             (Some(exp), Some(act)) => {
                 let exec_slip = act - exp;
-                format!("，预期净 {exp:+.1} / 实盘净 {act:+.1} bps（滑点 {exec_slip:+.1} bps）")
+                let edge_label = if is_closing { "平仓边际" } else { "开仓边际" };
+                format!("，{edge_label}预期 {exp:+.1} / 实盘 {act:+.1} bps（滑点 {exec_slip:+.1} bps）")
             }
             _ => String::new(),
         };

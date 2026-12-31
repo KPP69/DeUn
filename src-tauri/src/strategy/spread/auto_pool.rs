@@ -247,10 +247,10 @@ struct AutoRecoveryCandidate<'a> {
 fn should_recover_auto_candidate<F>(
     claimed: &HashSet<(String, String)>,
     cand: &AutoRecoveryCandidate<'_>,
-    has_strategy_order: F,
+    mut has_strategy_order: F,
 ) -> bool
 where
-    F: FnOnce(&str, &str) -> bool,
+    F: FnMut(&str, &str) -> bool,
 {
     let AutoRecoveryCandidate {
         account_a,
@@ -273,7 +273,7 @@ where
         return false;
     }
     if !flat_a && !flat_b {
-        return true;
+        return has_strategy_order(account_a, symbol_a) || has_strategy_order(account_b, symbol_b);
     }
     let (open_account, open_symbol) = if !flat_a {
         (account_a, symbol_a)
@@ -290,6 +290,14 @@ fn strategy_owns_leg_order(
     symbol: &str,
     base_symbol: &str,
 ) -> bool {
+    if crate::core::util::lock_recover(&deps.open_rounds)
+        .get(inst_id)
+        .is_some_and(|r| {
+            r.symbol.eq_ignore_ascii_case(symbol) || r.symbol.eq_ignore_ascii_case(base_symbol)
+        })
+    {
+        return true;
+    }
     let origin_prefix = format!("strategy:{inst_id}");
     if deps
         .exec
@@ -321,17 +329,7 @@ fn strategy_owns_leg_order(
             o.account_id == account_id
                 && o.symbol.eq_ignore_ascii_case(symbol)
                 && origin_matches_strategy(&o.origin, inst_id)
-        }) || deps
-            .db
-            .list_strategy_records(50)
-            .map(|recs| {
-                recs.iter().any(|r| {
-                    r.strategy_id == inst_id
-                        && (r.symbol.eq_ignore_ascii_case(symbol)
-                            || r.symbol.eq_ignore_ascii_case(base_symbol))
-                })
-            })
-            .unwrap_or(false)
+        })
     };
     let db_owned = match tokio::runtime::Handle::try_current() {
         Ok(h) if h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
@@ -999,9 +997,13 @@ fn apply_holding_profile(
         out.params.upper_bps = ratchet_u;
         out.params.lower_bps = ratchet_l;
         out.params.close_only |= prof.drifting || !prof.qualified;
+        out.params.midline_unready = false;
     } else {
         if let Some((mid, _)) = premium::rolling_midline(&deps.db, pk, 24, 30) {
             out.params.midline_bps = mid;
+            out.params.midline_unready = false;
+        } else {
+            out.params.midline_unready = true;
         }
         if !(out.params.upper_bps.is_finite() && out.params.upper_bps > 0.0) {
             out.params.upper_bps = min_upper;
@@ -1347,10 +1349,13 @@ pub(crate) fn resolve_auto_with_master(
             set_status_note(
                 deps,
                 &inst.id,
-                locked
-                    .active_symbol
-                    .as_ref()
-                    .map(|s| format!("持仓锁定：{s}")),
+                locked.active_symbol.as_ref().map(|s| {
+                    if locked.params.midline_unready {
+                        format!("预热中：{s}（等待中线就绪）")
+                    } else {
+                        format!("持仓锁定：{s}")
+                    }
+                }),
             );
             set_status_phase(deps, &inst.id, "holding");
             set_stats_spread_live(
@@ -1358,7 +1363,7 @@ pub(crate) fn resolve_auto_with_master(
                 &inst.id,
                 Some(SpreadLiveSummary {
                     phase: "holding".to_string(),
-                    midline_bps: Some(locked.params.midline_bps),
+                    midline_bps: (!locked.params.midline_unready).then_some(locked.params.midline_bps),
                     upper_bps: Some(locked.params.upper_bps),
                     lower_bps: Some(locked.params.lower_bps),
                     close_only: locked.params.close_only,
@@ -1474,11 +1479,11 @@ pub(crate) fn resolve_auto_with_master(
         deps.pair_leases.check_access_at(&inst.leg_a.account_id, &inst.leg_b.account_id, &inst.id, now),
         crate::strategy::arbiter::PairAccess::BlockedBySibling(_)
     );
-    let has_sibling_in_pair = runtime::pair_has_sibling_strategy(deps, inst);
     if !sibling_blocked {
     if let (Some(live_a), Some(live_b)) = (&live_a_opt, &live_b_opt) {
-        let has_any_pos = live_a.positions.iter().any(|p| p.qty.abs() > 0.0)
-            || live_b.positions.iter().any(|p| p.qty.abs() > 0.0);
+        let has_any_pos = is_live_healthy(live_a, live_b)
+            && (live_a.positions.iter().any(|p| p.qty.abs() > 0.0)
+            || live_b.positions.iter().any(|p| p.qty.abs() > 0.0));
         if has_any_pos {
             // Only inspect symbols actually present in live positions instead of running
             // full catalog ranking at up to 125 Hz next to an unrelated manual position.
@@ -1515,7 +1520,7 @@ pub(crate) fn resolve_auto_with_master(
                     .unwrap_or(0.0);
                 let flat_a = super::signal::is_flat_pos(net_qty(live_a, &cand.symbol_a), step_a);
                 let flat_b = super::signal::is_flat_pos(net_qty(live_b, &cand.symbol_b), step_b);
-                let base_ok = should_recover_auto_candidate(
+                should_recover_auto_candidate(
                     &claimed,
                     &AutoRecoveryCandidate {
                         account_a: &inst.leg_a.account_id,
@@ -1526,31 +1531,25 @@ pub(crate) fn resolve_auto_with_master(
                         flat_b,
                     },
                     |acc, sym| strategy_owns_leg_order(deps, &inst.id, acc, sym, &cand.base_symbol),
-                );
-                if has_sibling_in_pair {
-                    base_ok
-                        && (strategy_owns_leg_order(deps, &inst.id, &inst.leg_a.account_id, &cand.symbol_a, &cand.base_symbol)
-                            || strategy_owns_leg_order(deps, &inst.id, &inst.leg_b.account_id, &cand.symbol_b, &cand.base_symbol))
-                } else {
-                    base_ok
-                }
+                )
             }) {
                 let pk = format!(
                     "{}|{}|{}|{}",
                     inst.leg_a.exchange_id, existing.symbol_a, inst.leg_b.exchange_id, existing.symbol_b
                 );
+                let min_upper = inst.params.effective_auto_min_upper_bps();
+                let min_lower = inst.params.effective_auto_min_lower_bps();
                 let prof = premium::rolling_profile_with_thresholds(
                     &deps.db,
                     &pk,
                     24,
                     30,
                     fees_bps,
-                    inst.params.effective_auto_min_upper_bps(),
-                    inst.params.effective_auto_min_lower_bps(),
+                    min_upper,
+                    min_lower,
                 );
-                let close_only = prof.as_ref().is_none_or(|p| p.drifting || !p.qualified);
-                let mut locked = apply_candidate(inst, existing, prof);
-                locked.params.close_only |= close_only;
+                let mut locked = apply_candidate(inst, existing, None);
+                apply_holding_profile(deps, &pk, &mut locked, prof, min_upper, min_lower);
                 deps.pair_leases.clear_bid(
                     &inst.leg_a.account_id,
                     &inst.leg_b.account_id,
@@ -1578,7 +1577,11 @@ pub(crate) fn resolve_auto_with_master(
                 set_status_note(
                     deps,
                     &inst.id,
-                    Some(format!("持仓锁定：{}", existing.base_symbol)),
+                    Some(if locked.params.midline_unready {
+                        format!("预热中：{}（等待中线就绪）", existing.base_symbol)
+                    } else {
+                        format!("持仓锁定：{}", existing.base_symbol)
+                    }),
                 );
                 set_status_phase(deps, &inst.id, "holding");
                 set_stats_spread_live(
@@ -1586,7 +1589,7 @@ pub(crate) fn resolve_auto_with_master(
                     &inst.id,
                     Some(SpreadLiveSummary {
                         phase: "holding".to_string(),
-                        midline_bps: Some(locked.params.midline_bps),
+                        midline_bps: (!locked.params.midline_unready).then_some(locked.params.midline_bps),
                         upper_bps: Some(locked.params.upper_bps),
                         lower_bps: Some(locked.params.lower_bps),
                         close_only: locked.params.close_only,
@@ -2057,7 +2060,8 @@ mod tests {
         // Both legs flat -> nothing to recover.
         assert!(!should_recover_auto_candidate(&claimed, &AutoRecoveryCandidate { account_a: "acc-a", symbol_a: "BTC", flat_a: true, account_b: "acc-b", symbol_b: "io:BTC", flat_b: true }, |_, _| true));
         // Both legs non-flat -> recover without needing order lookup.
-        assert!(should_recover_auto_candidate(&claimed, &AutoRecoveryCandidate { account_a: "acc-a", symbol_a: "BTC", flat_a: false, account_b: "acc-b", symbol_b: "io:BTC", flat_b: false }, |_, _| false));
+        assert!(!should_recover_auto_candidate(&claimed, &AutoRecoveryCandidate { account_a: "acc-a", symbol_a: "BTC", flat_a: false, account_b: "acc-b", symbol_b: "io:BTC", flat_b: false }, |_, _| false));
+        assert!(should_recover_auto_candidate(&claimed, &AutoRecoveryCandidate { account_a: "acc-a", symbol_a: "BTC", flat_a: false, account_b: "acc-b", symbol_b: "io:BTC", flat_b: false }, |acc, sym| acc == "acc-b" && sym == "io:BTC"));
         // Single-leg non-flat on leg A owned by strategy -> recover.
         assert!(should_recover_auto_candidate(&claimed, &AutoRecoveryCandidate { account_a: "acc-a", symbol_a: "BTC", flat_a: false, account_b: "acc-b", symbol_b: "io:BTC", flat_b: true }, |acc, sym| acc == "acc-a" && sym == "BTC"));
         // Single-leg non-flat on leg B owned by strategy -> recover.
@@ -2406,6 +2410,34 @@ mod tests {
             Default::default(),
         );
 
+        crate::strategy::round_tracker::mutate_and_persist_open_rounds(
+            &deps.db,
+            &deps.open_rounds,
+            |map| {
+                map.insert(
+                    inst.id.clone(),
+                    crate::strategy::round_tracker::OpenRound {
+                        opened_at: now - 60_000,
+                        symbol: "BTC".into(),
+                        exchange_a: inst.leg_a.exchange_id.clone(),
+                        exchange_b: inst.leg_b.exchange_id.clone(),
+                        entry_px_a: 90000.0,
+                        entry_px_b: 90000.0,
+                        qty: 1.0,
+                        side_a: "buy".into(),
+                        notional_usd: 90000.0,
+                        entry_fee_usd: 0.0,
+                        partial_closed: false,
+                        qty_a: Some(1.0),
+                        qty_b: Some(1.0),
+                        closed_tranche_notional_usd: 0.0,
+                        closed_tranche_fee_usd: 0.0,
+                        closed_tranche_pnl_usd: 0.0,
+                    },
+                );
+            },
+        );
+
         // 1) With a competing lease already held on the same (account, symbol) pair,
         //    resolve_auto must NOT persist active_symbol in SQLite and must return None.
         let mut rival = inst.clone();
@@ -2623,5 +2655,71 @@ mod tests {
         drop(guard);
         let after_drop = cached_claimed_account_symbols(&deps, &env.instance.id, now + 20);
         assert!(!after_drop.contains(&(rival.leg_a.account_id.clone(), "ETH".to_string())));
+    }
+
+    #[test]
+    fn h1_3_closed_strategy_record_does_not_grant_ownership_while_open_round_does() {
+        let now = crate::core::util::now_ms();
+        let mut inp = crate::strategy::testkit::input();
+        inp.mode = "auto".to_string();
+        let env = crate::strategy::testkit::pair_env(now, inp);
+        let inst = env.instance.clone();
+        let deps = RunnerDeps::new(
+            env.exec.clone(),
+            std::sync::Arc::clone(&env.db),
+            Default::default(),
+        );
+        env.db
+            .save_strategy_record(&crate::data_engine::StrategyRecord {
+                id: "rec-old-nvda".into(),
+                strategy_id: inst.id.clone(),
+                strategy_kind: "spread".into(),
+                symbol: "NVDA".into(),
+                exchange_a: inst.leg_a.exchange_id.clone(),
+                exchange_b: inst.leg_b.exchange_id.clone(),
+                opened_at: now - 3_600_000,
+                closed_at: now - 1_800_000,
+                notional_usd: 100.0,
+                fee_usd: 0.05,
+                net_pnl_usd: 0.10,
+                return_pct: 0.10,
+                close_reason: "signal_close".into(),
+            })
+            .expect("save historical record");
+        assert!(
+            !strategy_owns_leg_order(&deps, &inst.id, &inst.leg_a.account_id, "NVDA-USD", "NVDA"),
+            "closed strategy_records must not cause false-positive ownership adoption"
+        );
+        crate::strategy::round_tracker::mutate_and_persist_open_rounds(
+            &deps.db,
+            &deps.open_rounds,
+            |map| {
+                map.insert(
+                    inst.id.clone(),
+                    crate::strategy::round_tracker::OpenRound {
+                        opened_at: now - 60_000,
+                        symbol: "NVDA".into(),
+                        exchange_a: inst.leg_a.exchange_id.clone(),
+                        exchange_b: inst.leg_b.exchange_id.clone(),
+                        entry_px_a: 135.0,
+                        entry_px_b: 135.1,
+                        qty: 1.0,
+                        side_a: "sell".into(),
+                        notional_usd: 135.05,
+                        entry_fee_usd: 0.04,
+                        partial_closed: false,
+                        qty_a: Some(1.0),
+                        qty_b: Some(1.0),
+                        closed_tranche_notional_usd: 0.0,
+                        closed_tranche_fee_usd: 0.0,
+                        closed_tranche_pnl_usd: 0.0,
+                    },
+                );
+            },
+        );
+        assert!(
+            strategy_owns_leg_order(&deps, &inst.id, &inst.leg_a.account_id, "NVDA-USD", "NVDA"),
+            "active open_rounds entry must immediately confirm ownership"
+        );
     }
 }

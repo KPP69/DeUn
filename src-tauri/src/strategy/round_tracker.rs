@@ -737,7 +737,13 @@ fn save_closed_round_record(input: ClosedRoundRecordInput<'_>) {
     };
     let total_notional = tranche_notional + open.notional_usd;
     let est_fee_usd = tranche_fee + entry_fee_share + exit_fee_usd;
-    let fee_usd = if close_a && close_b && !open.partial_closed && tranche_notional == 0.0 {
+    let fee_usd = if close_a
+        && close_b
+        && !open.partial_closed
+        && tranche_notional == 0.0
+        && open.opened_at > 0
+        && open.opened_at < now
+    {
         exec.orders
             .sum_real_fill_fees_usd_for_orders(
                 &format!("strategy:{}", inst.id),
@@ -863,7 +869,7 @@ fn record_round_close_inner(
                 .unwrap_or_else(|| crate::core::symbol::normalize_base_symbol(&inst.leg_a.symbol));
             (
                 OpenRound {
-                    opened_at: now,
+                    opened_at: 0,
                     symbol,
                     exchange_a: inst.leg_a.exchange_id.clone(),
                     exchange_b: inst.leg_b.exchange_id.clone(),

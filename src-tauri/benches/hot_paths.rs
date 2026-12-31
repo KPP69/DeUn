@@ -200,6 +200,7 @@ fn bench_spread_signal(iters: usize) {
         auto_min_upper_bps: 4.0,
         auto_min_lower_bps: 4.0,
         close_only: false,
+        midline_unready: false,
     };
 
     let mut state = SpreadState::default();

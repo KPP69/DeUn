@@ -483,6 +483,7 @@ pub fn params() -> SpreadParams {
         auto_min_upper_bps: super::spread::premium::AUTO_MIN_UPPER_BPS,
         auto_min_lower_bps: super::spread::premium::AUTO_MIN_LOWER_BPS,
         close_only: false,
+        midline_unready: false,
     }
 }
 

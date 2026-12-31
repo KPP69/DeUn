@@ -1179,6 +1179,33 @@ mod prop_tests {
             s_inst.active_symbol = None;
             s_inst.leg_a.symbol.clear();
             s_inst.leg_b.symbol.clear();
+            crate::strategy::round_tracker::mutate_and_persist_open_rounds(
+                &deps.db,
+                &deps.open_rounds,
+                |map| {
+                    map.insert(
+                        s_inst.id.clone(),
+                        crate::strategy::round_tracker::OpenRound {
+                            opened_at: now - 60_000,
+                            symbol: "BTC".into(),
+                            exchange_a: s_inst.leg_a.exchange_id.clone(),
+                            exchange_b: s_inst.leg_b.exchange_id.clone(),
+                            entry_px_a: 90000.0,
+                            entry_px_b: 90000.0,
+                            qty,
+                            side_a: "buy".into(),
+                            notional_usd: qty * 90000.0,
+                            entry_fee_usd: 0.0,
+                            partial_closed: false,
+                            qty_a: Some(qty),
+                            qty_b: Some(qty),
+                            closed_tranche_notional_usd: 0.0,
+                            closed_tranche_fee_usd: 0.0,
+                            closed_tranche_pnl_usd: 0.0,
+                        },
+                    );
+                },
+            );
             let s_res = spread::auto_pool::resolve_auto(&deps, &s_inst, now);
             if is_dust {
                 prop_assert!(s_res.is_none());

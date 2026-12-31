@@ -1,6 +1,6 @@
 import { useRef } from "react";
 
-export type SegmentedOption = { value: string; label: string; count?: number };
+export type SegmentedOption = { value: string; label: string; count?: number | string; reserveCount?: boolean };
 
 /**
  * Segmented control (F5.1a): 2+ options in one pill group, the one
@@ -68,13 +68,14 @@ export default function SegmentedControl({
             }`}
           >
             <span>{o.label}</span>
-            {o.count != null && (
+            {(o.count != null || o.reserveCount) && (
               <span
-                className={`num text-xs inline-block min-w-[3ch] text-left ${
+                className={`num text-xs inline-block min-w-[4ch] text-left ${
                   selected ? "text-ds-accent" : "text-ds-text-3"
                 }`}
+                aria-hidden={o.count == null || undefined}
               >
-                {o.count}
+                {o.count ?? ""}
               </span>
             )}
           </button>

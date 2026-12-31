@@ -390,6 +390,7 @@ proptest! {
             auto_min_upper_bps: 4.0,
             auto_min_lower_bps: 4.0,
             close_only: false,
+            midline_unready: false,
         };
 
         // 1) SaveStrategyInput (Serialize + Deserialize roundtrip)

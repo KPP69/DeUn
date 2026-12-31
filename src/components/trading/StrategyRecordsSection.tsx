@@ -97,7 +97,7 @@ function closeReasonTone(raw: string): "up" | "info" | "warn" | "down" | "neutra
 }
 
 function fmtDuration(openedAt: number, closedAt: number): string {
-  if (!Number.isFinite(openedAt) || !Number.isFinite(closedAt)) return "—";
+  if (!Number.isFinite(openedAt) || !Number.isFinite(closedAt) || openedAt <= 0 || closedAt < openedAt) return "—";
   const sec = Math.max(0, Math.round((closedAt - openedAt) / 1000));
   if (sec < 60) return `${sec}s`;
   const min = Math.floor(sec / 60);

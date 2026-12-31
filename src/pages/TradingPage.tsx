@@ -103,6 +103,7 @@ export default function TradingPage() {
 
   const register = useShellActions((s) => s.register);
   const unregister = useShellActions((s) => s.unregister);
+  const fmtCappedCount = (n: number, limit = 200) => (n >= limit ? `${limit}+` : n);
   const segmentOptions = useMemo(
     () => [
       { value: "positions", label: "持仓", count: data.positions.length },
@@ -110,12 +111,14 @@ export default function TradingPage() {
       {
         value: "records",
         label: "策略记录",
-        count: data.strategyRecordsLoaded ? data.strategyRecords.length : undefined,
+        count: data.strategyRecordsLoaded ? fmtCappedCount(data.strategyRecords.length) : undefined,
+        reserveCount: true,
       },
       {
         value: "fills",
         label: "成交",
-        count: data.fillsLoaded ? data.fills.length : undefined,
+        count: data.fillsLoaded ? fmtCappedCount(data.fills.length) : undefined,
+        reserveCount: true,
       },
     ],
     [
