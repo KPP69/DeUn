@@ -260,8 +260,12 @@ where
         symbol_b,
         flat_b,
     } = *cand;
+    let norm_a = crate::core::symbol::normalize_base_symbol(symbol_a);
+    let norm_b = crate::core::symbol::normalize_base_symbol(symbol_b);
     if claimed.contains(&(account_a.to_string(), symbol_a.to_string()))
         || claimed.contains(&(account_b.to_string(), symbol_b.to_string()))
+        || claimed.contains(&(account_a.to_string(), norm_a))
+        || claimed.contains(&(account_b.to_string(), norm_b))
     {
         return false;
     }
@@ -296,11 +300,12 @@ fn strategy_owns_leg_order(
     }
     // Memoize cold SQLite ownership checks for 15s per (inst_id, account_id, symbol)
     // so a flat Auto-mode strategy next to a manual position never hammers SQLite at 125 Hz.
-    type NegOwnCacheMap = HashMap<(String, String, String), (bool, std::time::Instant)>;
+    type NegOwnCacheMap = HashMap<(u64, String, String, String), (bool, std::time::Instant)>;
     static NEG_OWN_CACHE: std::sync::OnceLock<std::sync::Mutex<NegOwnCacheMap>> =
         std::sync::OnceLock::new();
     const CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(15);
     let key = (
+        deps.db.instance_id(),
         inst_id.to_string(),
         account_id.to_string(),
         symbol.to_ascii_uppercase(),
@@ -779,8 +784,11 @@ pub(super) fn sample_readonly_while_blocked(
             symbol: sym_b.clone(),
         };
         let base_sym = crate::core::symbol::normalize_base_symbol(sym_a);
+        let base_sym_b = crate::core::symbol::normalize_base_symbol(sym_b);
         if claimed.contains(&(inst.leg_a.account_id.clone(), sym_a.clone()))
             || claimed.contains(&(inst.leg_b.account_id.clone(), sym_b.clone()))
+            || claimed.contains(&(inst.leg_a.account_id.clone(), base_sym.clone()))
+            || claimed.contains(&(inst.leg_b.account_id.clone(), base_sym_b))
         {
             continue;
         }
@@ -1549,14 +1557,16 @@ pub(crate) fn resolve_auto_with_master(
                     &inst.id,
                 );
                 let lease = runtime::try_acquire_auto_lease(deps, &locked)?;
-                if !locked.record_only {
-                    deps.pair_leases.hydrate_if_vacant(
+                if !locked.record_only
+                    && !deps.pair_leases.hydrate_if_vacant(
                         &locked.leg_a.account_id,
                         &locked.leg_b.account_id,
                         &locked.id,
                         &locked.kind,
                         &existing.base_symbol,
-                    );
+                    )
+                {
+                    return None;
                 }
                 persist_active_symbol(
                     deps,

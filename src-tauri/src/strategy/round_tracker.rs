@@ -186,6 +186,9 @@ pub fn load_open_rounds(db: &DataEngine) -> HashMap<String, OpenRound> {
         Ok(map) => map,
         Err(e) => {
             tracing::error!("[round_tracker] load_open_rounds json parse failed: {e}");
+            if let Err(be) = db.set_setting("open_rounds_corrupt_backup", &raw) {
+                tracing::error!("[round_tracker] backup corrupt open_rounds failed: {be}");
+            }
             HashMap::new()
         }
     }

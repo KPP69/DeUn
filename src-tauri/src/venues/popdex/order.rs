@@ -81,7 +81,7 @@ pub(crate) fn extract_popdex_revert_code(receipt: &serde_json::Value) -> Option<
             .strip_prefix("0x")
             .or_else(|| data.strip_prefix("0X"))
             .unwrap_or(data);
-        if hex.len() < 64 * 8 || hex.len() % 64 != 0 {
+        if !hex.is_ascii() || hex.len() < 64 * 8 || hex.len() % 64 != 0 {
             continue;
         }
         let tail = &hex[hex.len() - 64..];
@@ -572,7 +572,7 @@ fn classify_receipt_poll_result(
 fn resolve_market_slippage(trigger_slippage_bps: Option<i64>) -> f64 {
     trigger_slippage_bps
         .filter(|&bps| bps > 0)
-        .map(|bps| (bps as f64 / 10_000.0).max(0.0001))
+        .map(|bps| bps.clamp(1, 9_999) as f64 / 10_000.0)
         .unwrap_or(DEFAULT_MARKET_SLIPPAGE)
 }
 

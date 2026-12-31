@@ -493,6 +493,7 @@ impl LighterAdapter {
     /// `500..=599` on write paths maps to `UnknownOutcome` + cool-down (never `Rejected`
     /// with `pre_send() == true`).
     fn classify_envelope_err(&self, code: Option<i64>, msg: String, is_write: bool) -> VenueError {
+        let msg = crate::venues::common::sanitize_http_error_body(&msg, 200);
         let lower = msg.to_ascii_lowercase();
         let is_rate_limited = matches!(code, Some(418 | 429 | 23000))
             || lower.contains("too many requests")

@@ -776,7 +776,7 @@ impl PairLeaseManager {
         strategy_id: &str,
         kind: &str,
         symbol: &str,
-    ) {
+    ) -> bool {
         let now = now_ms();
         let key = canonical_pair_key(acc_a, acc_b);
         let mut map = lock_recover(&self.leases);
@@ -786,7 +786,7 @@ impl PairLeaseManager {
         {
             map.remove(&key);
         }
-        map.entry(key).or_insert_with(|| PositionLease {
+        let lease = map.entry(key).or_insert_with(|| PositionLease {
             owner_strategy_id: strategy_id.to_string(),
             owner_kind: kind.to_string(),
             symbol: symbol.to_string(),
@@ -794,6 +794,7 @@ impl PairLeaseManager {
             phase: LeasePhase::Holding,
             settling_until_ms: None,
         });
+        lease.owner_strategy_id == strategy_id
     }
 
     fn promote_to_holding_by_key(&self, key: &str, strategy_id: &str) -> bool {

@@ -65,25 +65,26 @@ export function CancelOrderConfirmDialog({
       title="确认撤单"
       confirmText="确认撤单"
       message={
-        order &&
-        (variant === "trigger" ? (
-          <div className="text-[13px]">
-            {displaySymbol(order.symbol)} · 触发价 {fmtPrice(order.triggerPx)}
-          </div>
-        ) : (
+        order && (
           <div className="space-y-1 text-[13px]">
-            <div>
-              {displaySymbol(order.symbol)} · {order.side === "buy" ? "买入" : "卖出"}{" "}
-              {fmtQty(order.quantity)}
-              {order.price != null ? ` @ ${fmtPrice(order.price)}` : ""}
-            </div>
+            {variant === "trigger" ? (
+              <div>
+                {displaySymbol(order.symbol)} · 触发价 {fmtPrice(order.triggerPx)}
+              </div>
+            ) : (
+              <div>
+                {displaySymbol(order.symbol)} · {order.side === "buy" ? "买入" : "卖出"}{" "}
+                {fmtQty(order.quantity)}
+                {order.price != null ? ` @ ${fmtPrice(order.price)}` : ""}
+              </div>
+            )}
             {isProtected && (
               <div className="text-ds-warn text-xs">
                 这笔单由{originLabel(order.origin)}挂出，撤单会影响策略或持仓保护。
               </div>
             )}
           </div>
-        ))
+        )
       }
       onConfirm={() => {
         if (order) {

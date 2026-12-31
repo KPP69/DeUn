@@ -805,8 +805,10 @@ pub fn step(
                 });
             let notional = legs.qty_a.abs() * legs.mark_px;
             let buffer_usd = notional * (params.tp_buffer_bps / 10_000.0);
-            let net_after_costs_usd = match (legs.has_executable_close_pnl, legs.executable_close_pnl_usd) {
-                (true, Some(exec_pnl)) if exec_pnl.is_finite() => exec_pnl + exit_funding_usd,
+            let l2_verified = legs.has_executable_close_pnl
+                && legs.executable_close_pnl_usd.is_some_and(f64::is_finite);
+            let net_after_costs_usd = match (l2_verified, legs.executable_close_pnl_usd) {
+                (true, Some(exec_pnl)) => exec_pnl + exit_funding_usd,
                 _ => legs.unrealized_pnl_usd + exit_funding_usd - legs.est_round_trip_cost_usd,
             };
             let real_net_pnl = net_after_costs_usd - buffer_usd;
@@ -861,7 +863,7 @@ pub fn step(
                 } else if g < 0.0 {
                     let since = *next.mild_neg_since_ms.get_or_insert(now_ms);
                     let elapsed = now_ms.saturating_sub(since);
-                    let free_maker_exit = legs.has_executable_close_pnl && real_net_pnl >= 0.0;
+                    let free_maker_exit = l2_verified && real_net_pnl >= 0.0;
                     let bleed_beats_close =
                         next_pay_loss_usd > 0.0 && next_pay_loss_usd >= marginal_close_cost_usd;
 
@@ -970,7 +972,7 @@ pub fn step(
                 && legs
                     .elastic_tp_bps
                     .is_some_and(|tp| tp.is_finite() && tp > 0.0 && net_gain_bps >= tp);
-            if legs.has_executable_close_pnl
+            if l2_verified
                 && held_sec >= TAKE_PROFIT_MIN_HOLD_SEC
                 && (explicit_tp_hit || elastic_tp_hit)
             {
@@ -1000,7 +1002,7 @@ pub fn step(
             }
 
             // 7. Cross-strategy breakeven preemption (`arbiter_preempt`, strictly Net PnL >= 0):
-            if legs.has_executable_close_pnl
+            if l2_verified
                 && held_sec >= TAKE_PROFIT_MIN_HOLD_SEC
                 && legs.arbiter_preempt_justified
                 && real_net_pnl >= 0.0
@@ -1029,7 +1031,7 @@ pub fn step(
             } else {
                 min_hold_sec
             };
-            if legs.has_executable_close_pnl
+            if l2_verified
                 && held_sec >= effective_migration_min_hold
                 && switch_migration_justified
                 && real_net_pnl >= 0.0
@@ -1050,7 +1052,7 @@ pub fn step(
             // 9. Escape Valve (`stale_yield_escape`): held >= 5h, gross APR dropped below
             //    50% of `max(min_apr_pct, 10%)`, strictly L2-verified and breakeven (`real_net_pnl >= 0.0`).
             let stale_yield_floor_apr = params.min_apr_pct.max(10.0) * 0.5;
-            if legs.has_executable_close_pnl
+            if l2_verified
                 && held_sec >= STALE_YIELD_ESCAPE_SEC
                 && current_gross_apr_pct.is_some_and(|g| g.is_finite() && g < stale_yield_floor_apr)
                 && real_net_pnl.is_finite()
@@ -1298,7 +1300,7 @@ mod tests {
                     auto_hold_max: None,
                     has_executable_close_pnl: true,
                     close_pnl_source: ClosePnlSource::ExecutableL2,
-                    executable_close_pnl_usd: None,
+                    executable_close_pnl_usd: Some(24.0),
                     executable_close_gross_pnl_usd: None,
             adverse_basis_pct: None,
                 },
@@ -2227,7 +2229,7 @@ mod tests {
             auto_hold_max: None,
             has_executable_close_pnl: true,
             close_pnl_source: ClosePnlSource::ExecutableL2,
-            executable_close_pnl_usd: None,
+            executable_close_pnl_usd: Some(pnl - 3.0),
             executable_close_gross_pnl_usd: None,
             adverse_basis_pct: None,
         };
@@ -2400,6 +2402,7 @@ mod tests {
         // At exact min_hold with apr < min_apr_pct and real_net_pnl >= 0 -> closes with APR reason.
         let mut be_legs = hedged_legs(3_000.0);
         be_legs.accrued_funding_usd = 1.5; // covers tp_buffer_bps (5 bps of 3000 = 1.5)
+        be_legs.executable_close_pnl_usd = Some(0.0);
         let (s_apr, c_apr) = step(
             &holding,
             RotationEvent::HoldingTick {
@@ -2506,7 +2509,7 @@ mod tests {
                     auto_hold_max: None,
                     has_executable_close_pnl: true,
                     close_pnl_source: ClosePnlSource::ExecutableL2,
-                    executable_close_pnl_usd: None,
+                    executable_close_pnl_usd: Some(8.0),
                     executable_close_gross_pnl_usd: None,
             adverse_basis_pct: None,
                 },
@@ -2543,7 +2546,7 @@ mod tests {
                     auto_hold_max: None,
                     has_executable_close_pnl: true,
                     close_pnl_source: ClosePnlSource::ExecutableL2,
-                    executable_close_pnl_usd: None,
+                    executable_close_pnl_usd: Some(8.0),
                     executable_close_gross_pnl_usd: None,
             adverse_basis_pct: None,
                 },
@@ -2661,6 +2664,7 @@ mod tests {
         let now = 10_000 + 130 * 60_000;
         let mut profitable_legs = hedged_legs(3_000.0);
         profitable_legs.unrealized_pnl_usd = 100.0;
+        profitable_legs.executable_close_pnl_usd = Some(100.0);
         let (s_def, c_def) = step(
             &holding,
             RotationEvent::HoldingTick {

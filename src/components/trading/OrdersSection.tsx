@@ -88,7 +88,7 @@ export default function OrdersSection({
               <Badge variant="tag" tone={o.side === "buy" ? "up" : "down"}>{o.side === "buy" ? "买" : "卖"}</Badge>
             </span>,
             <span key="q" className="num font-medium whitespace-nowrap">{fmtQty(o.quantity)}</span>,
-            <span key="p" className="num font-medium whitespace-nowrap">{fmtPrice(o.price)}</span>,
+            <span key="p" className="num font-medium whitespace-nowrap">{fmtPrice(o.price ?? o.triggerPx)}</span>,
             <span key="st" className="whitespace-nowrap">
               <Badge tone={statusTone(o.status)}>{STATUS_LABEL[o.status] ?? o.status}</Badge>
             </span>,

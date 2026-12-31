@@ -931,7 +931,7 @@ pub(crate) async fn settle_terminal_imbalance(
                     } else {
                         (&inst.leg_a, side_a, px_a, policy.leverage_a)
                     };
-                    let (filled, fill_px, _) = try_top_up_or_exempt(
+                    let (filled, fill_px, retry_next) = try_top_up_or_exempt(
                         deps,
                         inst,
                         &TopUpExemptCtx {
@@ -951,6 +951,9 @@ pub(crate) async fn settle_terminal_imbalance(
                         out.matched_delta += filled;
                         let slot = if is_leg_a { &mut out.fill_b } else { &mut out.fill_a };
                         *slot = Some((filled, fill_px.unwrap_or(l_px)));
+                    }
+                    if retry_next {
+                        out.failed = true;
                     }
                 }
             }

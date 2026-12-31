@@ -1690,7 +1690,7 @@ impl OrderStore {
                     if had_real && f.trade_id.starts_with("local:") {
                         continue;
                     }
-                    if !f.trade_id.is_empty() && entry.iter().any(|e| e.trade_id == f.trade_id) {
+                    if !f.trade_id.is_empty() && entry.iter().any(|e| e.trade_id == f.trade_id && e.side == f.side) {
                         continue;
                     }
                     if !f.trade_id.starts_with("local:") {

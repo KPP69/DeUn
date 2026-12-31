@@ -1,5 +1,5 @@
 import { Badge, DataTable, SymbolLabel, Tooltip } from "../ui";
-import { fmtPct, fmtTimeSmart, fmtUsd } from "../../lib/format";
+import { fmtFeeUsd, fmtPct, fmtTimeSmart, fmtUsd } from "../../lib/format";
 import type { StrategyRecord } from "../../lib/types";
 import { TradingTableSection } from "./tradingShared";
 
@@ -154,7 +154,7 @@ export default function StrategyRecordsSection({
             </span>,
             <span key="dur" className="num whitespace-nowrap">{fmtDuration(r.openedAt, r.closedAt)}</span>,
             <span key="not" className="num font-medium whitespace-nowrap">{fmtUsd(r.notionalUsd)}</span>,
-            <span key="fee" className="num whitespace-nowrap">{fmtUsd(r.feeUsd)}</span>,
+            <span key="fee" className="num whitespace-nowrap">{fmtFeeUsd(r.feeUsd)}</span>,
             <span key="pnl" className={`num font-medium whitespace-nowrap ${pnlCls}`}>
               <span className="block">{fmtUsd(r.netPnlUsd, true)}</span>
               <span className="block text-xs">{fmtPct(r.returnPct, 2, true)}</span>

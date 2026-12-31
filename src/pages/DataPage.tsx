@@ -109,8 +109,8 @@ const MarketDetailRow = React.memo(function MarketDetailRow({ m, bookKey }: { m:
     ["成交额", fmtUsdCompact(m.volume24hUsd)],
     ["下次结算", fmtTime(m.nextFundingTime)],
     ["最小名义", m.minNotional == null ? "—" : `$${fmtQty(m.minNotional)}`],
-    ["最大杠杆", m.maxLeverage == null ? "—" : `${Math.floor(m.maxLeverage)}x`],
-    ["费率周期", m.fundingIntervalHours == null ? "—" : `${m.fundingIntervalHours}h`],
+    ["最大杠杆", m.maxLeverage == null || !Number.isFinite(m.maxLeverage) ? "—" : `${Math.floor(m.maxLeverage)}x`],
+    ["费率周期", m.fundingIntervalHours == null || !Number.isFinite(m.fundingIntervalHours) ? "—" : `${m.fundingIntervalHours}h`],
     ["盘口更新", book ? fmtClock(book.ts) : "—"],
   ];
 
@@ -286,7 +286,7 @@ export default function DataPage() {
                       ) : EMPTY_PAIR}
                     </td>
                     <td className={`${tdClsCompact} num whitespace-nowrap`}>
-                      {m.maxLeverage == null ? "—" : `${Math.floor(m.maxLeverage)}x`}
+                      {m.maxLeverage == null || !Number.isFinite(m.maxLeverage) ? "—" : `${Math.floor(m.maxLeverage)}x`}
                     </td>
                   </tr>
                   {expandedKey === key && <MarketDetailRow m={m} bookKey={key} />}

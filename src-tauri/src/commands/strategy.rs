@@ -16,8 +16,7 @@ pub async fn disable_all_strategies(state: State<'_, Arc<AppState>>) -> Result<u
     //    and invalidate cache under `strategy_control_lock()` (never held across `.await`).
     let (ids, epochs) = {
         let _ctl = crate::strategy::runtime::strategy_control_lock();
-        crate::strategy::pairs::disable_all_pairs_db_only(&state.db)?;
-        let ids = crate::strategy::disable_all_strategies_db_only(&state.db)?;
+        let ids = crate::strategy::pairs::disable_all_pairs_and_strategies_atomic(&state.db)?;
         let mut epochs = std::collections::HashMap::with_capacity(ids.len());
         for id in &ids {
             let epoch = crate::strategy::runtime::bump_epoch_and_signal_cancel(id);
@@ -1328,22 +1327,12 @@ pub async fn delete_strategy_pair(
         if has_concurrent_new_child {
             return Err("删除期间策略组内有新策略加入，请重试删除".to_string());
         }
-        let prev_strategies = current_strategies.clone();
         current_strategies.retain(|s| !locked_set.contains(s.id.as_str()));
-        crate::strategy::store_strategies(&st_del.db, &current_strategies)?;
-        match crate::strategy::pairs::delete_pair_record_unlocked(&st_del.db, &pair_id_del) {
-            Ok(removed) => Ok(removed),
-            Err(e) => {
-                if let Err(restore_err) =
-                    crate::strategy::store_strategies(&st_del.db, &prev_strategies)
-                {
-                    tracing::error!(
-                        "[delete_strategy_pair] rollback restore_strategies failed for {pair_id_del}: {restore_err}"
-                    );
-                }
-                Err(e)
-            }
-        }
+        crate::strategy::pairs::delete_pair_and_strategies_atomic_unlocked(
+            &st_del.db,
+            &pair_id_del,
+            &current_strategies,
+        )
     })
     .await
     .map_err(|e| format!("后台任务执行失败：{e}"))??;
@@ -1387,23 +1376,15 @@ fn compute_spread_live_band_touch(
     let now = crate::core::util::now_ms();
     let ba = state.bus.get_book(leg_a.0, leg_a.1)?;
     let bb = state.bus.get_book(leg_b.0, leg_b.1)?;
-    let ts_a = state
-        .streams
-        .last_update_at(&(leg_a.0.to_string(), leg_a.1.to_string()))
-        .map(|alive| ba.ts.max(alive))
-        .unwrap_or(ba.ts);
-    let ts_b = state
-        .streams
-        .last_update_at(&(leg_b.0.to_string(), leg_b.1.to_string()))
-        .map(|alive| bb.ts.max(alive))
-        .unwrap_or(bb.ts);
-    if now.saturating_sub(ts_a) > crate::strategy::spread::signal::STALE_MS
-        || now.saturating_sub(ts_b) > crate::strategy::spread::signal::STALE_MS
+    let key_a = (leg_a.0.to_string(), leg_a.1.to_string());
+    let key_b = (leg_b.0.to_string(), leg_b.1.to_string());
+    if !state.streams.is_entry_fresh_at(&key_a, Some(ba.ts), now)
+        || !state.streams.is_entry_fresh_at(&key_b, Some(bb.ts), now)
     {
         return None;
     }
-    let snap_a = crate::strategy::guard::BookSnapshot::from_order_book_with_ts(&ba, ts_a);
-    let snap_b = crate::strategy::guard::BookSnapshot::from_order_book_with_ts(&bb, ts_b);
+    let snap_a = crate::strategy::guard::BookSnapshot::from_order_book_with_ts(&ba, ba.ts);
+    let snap_b = crate::strategy::guard::BookSnapshot::from_order_book_with_ts(&bb, bb.ts);
     let (prem_sell, prem_buy) = crate::strategy::spread::signal::premiums(&snap_a, &snap_b);
     let fees = if fees_bps.is_finite() {
         fees_bps.max(0.0)

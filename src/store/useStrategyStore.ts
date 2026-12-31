@@ -13,6 +13,7 @@ interface StrategyStoreState {
 }
 
 let inFlightRefresh: Promise<void> | null = null;
+let pendingForceRefresh = false;
 
 /**
  * Shared strategy list & pair store — single source of truth so Sidebar,
@@ -36,7 +37,17 @@ export const useStrategyStore = create<StrategyStoreState>((set, get) => ({
     ) {
       return;
     }
-    if (inFlightRefresh) return inFlightRefresh;
+    if (inFlightRefresh) {
+      if (maxAgeMs === 0) {
+        pendingForceRefresh = true;
+        await inFlightRefresh;
+        if (pendingForceRefresh) {
+          pendingForceRefresh = false;
+          return get().refresh({ maxAgeMs: 0 });
+        }
+      }
+      return inFlightRefresh;
+    }
     set((s) => ({ loading: s.pairs === null, refreshing: true }));
     inFlightRefresh = (async () => {
       try {

@@ -4686,7 +4686,7 @@ async fn run_reconcile(
 
     let res_a = if legs.qty_a.abs() >= eps_a {
         let orig_side = if legs.qty_a > 0.0 { "buy" } else { "sell" };
-        execution::flatten_leg_with_steps(
+        execution::flatten_leg_with_steps_detailed(
             &deps.exec,
             &execution::FlattenLegParams {
                 account_id: &inst.leg_a.account_id,
@@ -4708,7 +4708,7 @@ async fn run_reconcile(
 
     let res_b = if legs.qty_b.abs() >= eps_b {
         let orig_side = if legs.qty_b > 0.0 { "buy" } else { "sell" };
-        execution::flatten_leg_with_steps(
+        execution::flatten_leg_with_steps_detailed(
             &deps.exec,
             &execution::FlattenLegParams {
                 account_id: &inst.leg_b.account_id,
@@ -4739,36 +4739,38 @@ async fn run_reconcile(
             .unwrap_or((0.00050, 0.00020))
     });
     let record_partial_reconcile_fills = |st: &mut RotationState,
-                                          ord_a: Option<&crate::core::types::OrderInfo>,
-                                          ord_b: Option<&crate::core::types::OrderInfo>,
+                                          ra: &Result<Option<crate::core::types::OrderInfo>, execution::FlattenAttemptErr>,
+                                          rb: &Result<Option<crate::core::types::OrderInfo>, execution::FlattenAttemptErr>,
                                           now_ts: i64|
      -> f64 {
-        let filled_a = ord_a
-            .map(|o| {
-                if o.filled_quantity.is_finite() && o.filled_quantity > 0.0 {
-                    o.filled_quantity.min(legs.qty_a.abs())
-                } else {
-                    0.0
-                }
-            })
-            .unwrap_or(0.0);
-        let filled_b = ord_b
-            .map(|o| {
-                if o.filled_quantity.is_finite() && o.filled_quantity > 0.0 {
-                    o.filled_quantity.min(legs.qty_b.abs())
-                } else {
-                    0.0
-                }
-            })
-            .unwrap_or(0.0);
+        let extract_filled = |r: &Result<Option<crate::core::types::OrderInfo>, execution::FlattenAttemptErr>, cap: f64| -> f64 {
+            let raw = match r {
+                Ok(Some(o)) => o.filled_quantity,
+                Ok(None) => 0.0,
+                Err(e) => e.filled_qty,
+            };
+            if raw.is_finite() && raw > 0.0 {
+                raw.min(cap)
+            } else {
+                0.0
+            }
+        };
+        let filled_a = extract_filled(ra, legs.qty_a.abs());
+        let filled_b = extract_filled(rb, legs.qty_b.abs());
         if filled_a <= 1e-12 && filled_b <= 1e-12 {
             return 0.0;
         }
-        let px_a = ord_a
+        let px_a = ra
+            .as_ref()
+            .ok()
+            .and_then(|o| o.as_ref())
             .and_then(|o| o.average_fill_price)
             .filter(|p| p.is_finite() && *p > 0.0)
             .unwrap_or(mark_px_a);
-        let px_b = ord_b
+        let px_b = rb
+            .as_ref()
+            .ok()
+            .and_then(|o| o.as_ref())
             .and_then(|o| o.average_fill_price)
             .filter(|p| p.is_finite() && *p > 0.0)
             .unwrap_or(mark_px_b);
@@ -4815,15 +4817,10 @@ async fn run_reconcile(
     if let Some(bound_err) = [res_a.as_ref().err(), res_b.as_ref().err()]
         .into_iter()
         .flatten()
-        .find(|e| crate::core::error::is_trading_bound_error(e))
-        .cloned()
+        .find(|e| crate::core::error::is_trading_bound_error(&e.message))
+        .map(|e| e.message.clone())
     {
-        record_partial_reconcile_fills(
-            state,
-            res_a.as_ref().ok().and_then(|o| o.as_ref()),
-            res_b.as_ref().ok().and_then(|o| o.as_ref()),
-            now,
-        );
+        record_partial_reconcile_fills(state, &res_a, &res_b, now);
         let (s_next, _) = step(
             state,
             RotationEvent::TradingBoundHit {
@@ -4837,17 +4834,12 @@ async fn run_reconcile(
         return;
     }
     if res_a.is_err() || res_b.is_err() {
-        record_partial_reconcile_fills(
-            state,
-            res_a.as_ref().ok().and_then(|o| o.as_ref()),
-            res_b.as_ref().ok().and_then(|o| o.as_ref()),
-            now,
-        );
+        record_partial_reconcile_fills(state, &res_a, &res_b, now);
         let err = res_a
             .as_ref()
             .err()
             .or_else(|| res_b.as_ref().err())
-            .cloned()
+            .map(|e| e.message.clone())
             .unwrap_or_default();
         let note = format!("单腿修复平仓失败，保持修复状态重试: {err}");
         state.phase = RotationPhase::Reconciling;
@@ -4876,12 +4868,7 @@ async fn run_reconcile(
         .await
         .is_some_and(|post| post.both_flat(step_a, step_b));
     if !post_flat {
-        record_partial_reconcile_fills(
-            state,
-            res_a.as_ref().ok().and_then(|o| o.as_ref()),
-            res_b.as_ref().ok().and_then(|o| o.as_ref()),
-            now,
-        );
+        record_partial_reconcile_fills(state, &res_a, &res_b, now);
         let note = "单腿修复后 REST 核验尚未归零或查仓失败，保持修复状态等待重试".to_string();
         state.phase = RotationPhase::Reconciling;
         state.last_reason = Some(note.clone());
@@ -4897,12 +4884,7 @@ async fn run_reconcile(
         .clone()
         .unwrap_or_else(|| sym_a.to_string());
     if has_closed_tranches(state) {
-        let _ = record_partial_reconcile_fills(
-            state,
-            res_a.as_ref().ok().and_then(|o| o.as_ref()),
-            res_b.as_ref().ok().and_then(|o| o.as_ref()),
-            now,
-        );
+        let _ = record_partial_reconcile_fills(state, &res_a, &res_b, now);
     }
     let canonical_reason = match reason {
         "orphan_flatten" | "imbalance_reconcile" => reason,

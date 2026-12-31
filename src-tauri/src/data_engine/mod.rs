@@ -906,6 +906,22 @@ impl DataEngine {
         Ok(())
     }
 
+    /// Atomically upsert multiple key/value entries into the `settings` table
+    /// within a single SQLite transaction.
+    pub fn set_settings_atomic(&self, items: &[(&str, &str)]) -> Result<(), String> {
+        self.transaction(|tx| {
+            for (key, value) in items {
+                tx.execute(
+                    "INSERT INTO settings(key, value) VALUES (?1, ?2)
+                     ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    params![key, value],
+                )
+                .map_err(|e| format!("保存设置失败：{e}"))?;
+            }
+            Ok(())
+        })
+    }
+
     /// Clone the `Sender` while holding `order_writer` and immediately drop
     /// the mutex guard so senders never contend across threads.
     fn order_writer_tx(&self) -> std::sync::mpsc::Sender<OrderWriteCmd> {

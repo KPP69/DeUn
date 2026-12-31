@@ -447,6 +447,68 @@ pub fn disable_all_pairs_db_only(db: &DataEngine) -> Result<usize, String> {
     Ok(changed)
 }
 
+/// Atomically disable all strategy pairs and all enabled child strategies in one
+/// SQLite transaction under strict lock order `STRATEGY_CFG_LOCK -> PAIRS_CFG_LOCK`.
+pub(crate) fn disable_all_pairs_and_strategies_atomic(
+    db: &DataEngine,
+) -> Result<Vec<String>, String> {
+    let _cfg_guard = super::strategy_cfg_lock();
+    let _pairs_guard = pairs_cfg_lock();
+    let mut strategies = super::load_strategies_unlocked(db)?;
+    let mut pairs = load_pairs_unlocked(db)?;
+    let mut disabled_ids = Vec::new();
+    for inst in &mut strategies {
+        if inst.enabled {
+            inst.enabled = false;
+            disabled_ids.push(inst.id.clone());
+        }
+    }
+    let mut pairs_changed = 0usize;
+    for p in &mut pairs {
+        if p.master_enabled {
+            p.master_enabled = false;
+            pairs_changed += 1;
+        }
+    }
+    if disabled_ids.is_empty() && pairs_changed == 0 {
+        return Ok(disabled_ids);
+    }
+    let strats_raw = serde_json::to_string(&strategies)
+        .map_err(|e| format!("策略配置序列化失败：{e}"))?;
+    let pairs_raw = serde_json::to_string(&pairs)
+        .map_err(|e| format!("AB 腿策略组配置序列化失败：{e}"))?;
+    db.set_settings_atomic(&[
+        (super::SETTINGS_KEY, &strats_raw),
+        (PAIRS_SETTINGS_KEY, &pairs_raw),
+    ])?;
+    update_pairs_cache_unlocked(db, &pairs);
+    Ok(disabled_ids)
+}
+
+/// Atomically persist remaining strategies and delete the pair record in one SQLite
+/// transaction while caller already holds `STRATEGY_CFG_LOCK -> PAIRS_CFG_LOCK`.
+pub(crate) fn delete_pair_and_strategies_atomic_unlocked(
+    db: &DataEngine,
+    pair_id: &str,
+    remaining_strategies: &[StrategyInstance],
+) -> Result<StrategyPair, String> {
+    let mut pairs = load_pairs_unlocked(db)?;
+    let Some(pos) = pairs.iter().position(|p| p.id == pair_id) else {
+        return Err(format!("策略组不存在：{pair_id}"));
+    };
+    let removed = pairs.remove(pos);
+    let strats_raw = serde_json::to_string(remaining_strategies)
+        .map_err(|e| format!("策略配置序列化失败：{e}"))?;
+    let pairs_raw = serde_json::to_string(&pairs)
+        .map_err(|e| format!("AB 腿策略组配置序列化失败：{e}"))?;
+    db.set_settings_atomic(&[
+        (super::SETTINGS_KEY, &strats_raw),
+        (PAIRS_SETTINGS_KEY, &pairs_raw),
+    ])?;
+    update_pairs_cache_unlocked(db, &pairs);
+    Ok(removed)
+}
+
 /// Remove a pair container record from SQLite while caller already holds `PAIRS_CFG_LOCK`.
 pub(crate) fn delete_pair_record_unlocked(
     db: &DataEngine,

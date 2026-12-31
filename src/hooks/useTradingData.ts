@@ -314,10 +314,10 @@ export function closePrice(position: Pick<PositionRow, "side">, book: OrderBook 
   if (!book) return null;
   if (position.side === "long") {
     const bid = book.bids[0]?.[0];
-    return bid == null ? null : bid * (1 - 0.002);
+    return bid == null || !Number.isFinite(bid) || bid <= 0 ? null : bid * (1 - 0.002);
   }
   const ask = book.asks[0]?.[0];
-  return ask == null ? null : ask * (1 + 0.002);
+  return ask == null || !Number.isFinite(ask) || ask <= 0 ? null : ask * (1 + 0.002);
 }
 
 /** The book counts as fresh for 10s — matching backend `BOOK_STALE_MS` (10_000 ms). */

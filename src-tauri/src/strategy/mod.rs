@@ -453,7 +453,7 @@ pub struct StrategyView {
     pub fee_drift_warning: Option<String>,
 }
 
-const SETTINGS_KEY: &str = "strategies";
+pub(super) const SETTINGS_KEY: &str = "strategies";
 
 /// Process-level mutex serializing all read-modify-write operations on the
 /// `settings(key="strategies")` JSON blob to prevent concurrent Lost Updates.
@@ -1225,7 +1225,9 @@ pub fn enforce_startup_account_exclusivity(
         }
     }
     if disabled > 0 {
-        let _ = store_strategies(db, &list);
+        if let Err(e) = store_strategies(db, &list) {
+            tracing::error!("[strategy] enforce_startup_account_exclusivity persist failed: {e}");
+        }
     }
     disabled
 }

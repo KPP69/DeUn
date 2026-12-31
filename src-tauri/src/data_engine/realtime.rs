@@ -1378,6 +1378,7 @@ impl RealtimeEngine {
                             sub_ctx.remove_pending_lighter(&sym);
                             books.remove(&sym);
                             slots.remove(&sym);
+                            arcus_last_seq.remove(&sym);
                             if sub_ctx.subscribed.remove(&sym) {
                                 let mid = sub_ctx.lighter_sym_to_id.remove(&sym);
                                 if let Some(id) = mid {
@@ -1730,6 +1731,21 @@ impl RealtimeEngine {
                                         .map(|s| s.to_string())
                                     {
                                         sub_ctx.subscribed.remove(&failed_sym);
+                                        books.remove(&failed_sym);
+                                        slots.remove(&failed_sym);
+                                        arcus_last_seq.remove(&failed_sym);
+                                        let key = (exchange_id.to_string(), failed_sym.clone());
+                                        self.clear_stream_state(&key);
+                                        let err_lower = err.to_ascii_lowercase();
+                                        let permanent_invalid = err_lower.contains("invalid symbol")
+                                            || err_lower.contains("unknown symbol")
+                                            || err_lower.contains("not found");
+                                        if !permanent_invalid
+                                            && self.is_wanted(&key)
+                                            && pending_dynamic_set.insert(failed_sym.clone())
+                                        {
+                                            pending_dynamic_subs.push_back(failed_sym);
+                                        }
                                     }
                                     self.bus.log(
                                         "warn",

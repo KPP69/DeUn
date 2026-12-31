@@ -557,8 +557,14 @@ pub(crate) fn try_acquire_auto_lease(
     inst: &StrategyInstance,
 ) -> Option<AutoLeaseGuard> {
     let pair = [
-        (inst.leg_a.account_id.clone(), inst.leg_a.symbol.to_uppercase()),
-        (inst.leg_b.account_id.clone(), inst.leg_b.symbol.to_uppercase()),
+        (
+            inst.leg_a.account_id.clone(),
+            crate::core::symbol::normalize_base_symbol(&inst.leg_a.symbol),
+        ),
+        (
+            inst.leg_b.account_id.clone(),
+            crate::core::symbol::normalize_base_symbol(&inst.leg_b.symbol),
+        ),
     ];
     let mut map = deps.auto_leases.lock().unwrap_or_else(|e| e.into_inner());
     let conflict = map.iter().any(|(other_id, other_pair)| {
@@ -623,6 +629,10 @@ pub(crate) fn claimed_account_symbols(
         if !acc.is_empty() && !sym.is_empty() {
             claimed.insert((acc.to_string(), sym.to_string()));
             claimed.insert((acc.to_string(), sym.to_uppercase()));
+            let norm = crate::core::symbol::normalize_base_symbol(sym);
+            if !norm.is_empty() {
+                claimed.insert((acc.to_string(), norm));
+            }
         }
     };
     let all_strats = cached_strategies(&deps.db).unwrap_or_default();

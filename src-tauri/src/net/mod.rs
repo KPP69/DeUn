@@ -116,7 +116,10 @@ fn build_shared_client() -> reqwest::Client {
                 "[http] failed to build proxied shared client: {e}; retrying minimal http1 proxied client (fail-closed, never bypassing proxy)"
             );
             let (fallback, _) = apply_proxy_policy(
-                reqwest::Client::builder().http1_only(),
+                reqwest::Client::builder()
+                    .connect_timeout(std::time::Duration::from_secs(8))
+                    .timeout(std::time::Duration::from_secs(20))
+                    .http1_only(),
                 resolved_proxy.as_deref(),
             );
             return fallback.build().unwrap_or_else(|e2| {
@@ -130,6 +133,8 @@ fn build_shared_client() -> reqwest::Client {
             "[http] failed to build shared client: {e}; retrying minimal no_proxy client"
         );
         reqwest::Client::builder()
+            .connect_timeout(std::time::Duration::from_secs(8))
+            .timeout(std::time::Duration::from_secs(20))
             .no_proxy()
             .build()
             .unwrap_or_else(|e2| {
@@ -137,6 +142,8 @@ fn build_shared_client() -> reqwest::Client {
                     "[http] minimal no_proxy client failed: {e2}; retrying bare http1 no_proxy client"
                 );
                 reqwest::Client::builder()
+                    .connect_timeout(std::time::Duration::from_secs(8))
+                    .timeout(std::time::Duration::from_secs(20))
                     .no_proxy()
                     .http1_only()
                     .build()

@@ -224,12 +224,13 @@ pub fn run() {
                                 tracing::warn!("[boot] auto-connect account {id} failed: {e}");
                             }
                         });
+                        let mut tasks =
+                            crate::core::util::lock_recover(&boot_state.background_tasks);
                         if boot_state.runner_shutdown.is_stopping() {
                             child_handle.abort();
                             break;
                         }
-                        crate::core::util::lock_recover(&boot_state.background_tasks)
-                            .push(child_handle);
+                        tasks.push(child_handle);
                     }
                 });
                 crate::core::util::lock_recover(&s2.background_tasks).push(boot_handle);
