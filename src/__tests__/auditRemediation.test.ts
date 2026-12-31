@@ -1,4 +1,5 @@
-import { describe, expect, it } from "vitest";
+import closeConfirmSrc from "../components/trading/CloseConfirm.tsx?raw";
+import { describe, expect, it, vi } from "vitest";
 // @ts-expect-error Vitest runs in Node; @types/node is intentionally omitted from browser tsconfig
 import { readFileSync } from "node:fs";
 // @ts-expect-error Vitest runs in Node; @types/node is intentionally omitted from browser tsconfig
@@ -340,5 +341,65 @@ describe("Wave 1-7 & Wave 6 frontend audit remediation regressions", () => {
     const badCd = validateSpreadForm(mkForm("auto", { ...base, cooldownSec: "3601" }) as never, ctx, []);
     expect(badCd.ok).toBe(false);
     if (!badCd.ok) expect(badCd.errors.cooldownSec).toBeTruthy();
+  });
+});
+
+describe("Round-12 frontend audit regressions", () => {
+  it("FE-1: CloseConfirm clears qtyError when user edits input", () => {
+    expect(closeConfirmSrc).toMatch(/setQtyInput\(e\.target\.value\);\s*setQtyError\(undefined\);/);
+  });
+
+  it("FE-2: concurrent forced refreshes all await the fresh follow-up request", async () => {
+    const { api } = await import("../lib/tauri");
+    const { useStrategyStore } = await import("../store/useStrategyStore");
+    type PairList = Awaited<ReturnType<typeof api.listStrategyPairs>>;
+
+    let resolveFirst!: (v: PairList) => void;
+    let resolveSecond!: (v: PairList) => void;
+    let callCount = 0;
+
+    const spy = vi.spyOn(api, "listStrategyPairs").mockImplementation(() => {
+      callCount += 1;
+      if (callCount === 1) {
+        return new Promise<PairList>((res) => {
+          resolveFirst = res;
+        });
+      }
+      return new Promise<PairList>((res) => {
+        resolveSecond = res;
+      });
+    });
+
+    try {
+      const p1 = useStrategyStore.getState().refresh({ maxAgeMs: 0 });
+      const p2 = useStrategyStore.getState().refresh({ maxAgeMs: 0 });
+      const p3 = useStrategyStore.getState().refresh({ maxAgeMs: 0 });
+
+      let p2Done = false;
+      let p3Done = false;
+      void p2.then(() => {
+        p2Done = true;
+      });
+      void p3.then(() => {
+        p3Done = true;
+      });
+
+      resolveFirst([]);
+      await p1;
+      await Promise.resolve();
+      await Promise.resolve();
+
+      // Both forced callers p2 and p3 must still be awaiting the second (fresh) call.
+      expect(callCount).toBe(2);
+      expect(p2Done).toBe(false);
+      expect(p3Done).toBe(false);
+
+      resolveSecond([]);
+      await Promise.all([p2, p3]);
+      expect(p2Done).toBe(true);
+      expect(p3Done).toBe(true);
+    } finally {
+      spy.mockRestore();
+    }
   });
 });

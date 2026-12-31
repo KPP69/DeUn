@@ -1595,3 +1595,192 @@ fn regression_post_436a895_manual_spread_zero_leverage_and_lease_release_and_tps
         "migrate_early_fills must only purge old_key in SQLite when no other account's fills remain"
     );
 }
+
+#[test]
+fn aud1_resolve_lease_symbols_and_steps_handles_suffix_venues() {
+    use deun_lib::bus::EventBus;
+    use deun_lib::core::market::Instrument;
+    use deun_lib::core::types::AccountLive;
+    use deun_lib::market::catalog::MarketCatalog;
+    use deun_lib::strategy::common::resolve_lease_symbols_and_steps_by_accounts;
+
+    let catalog = MarketCatalog::new(EventBus::new(16));
+    catalog.replace_rows_for_bench(
+        "arcus",
+        &[Instrument {
+            exchange_id: "arcus".into(),
+            symbol: "BTC-USD".into(),
+            tick_size: Some(0.1),
+            step_size: Some(0.001),
+            min_notional: Some(10.0),
+            max_leverage: Some(50.0),
+            maintenance_margin_fraction: None,
+            funding_interval_h: Some(1.0),
+            settlement_currency: "USDC".into(),
+            market_id: None,
+            status: "active".into(),
+            updated_at: 1_000,
+        }],
+    );
+    catalog.replace_rows_for_bench(
+        "arch",
+        &[Instrument {
+            exchange_id: "arch".into(),
+            symbol: "BTC-PERP".into(),
+            tick_size: Some(0.1),
+            step_size: Some(0.005),
+            min_notional: Some(10.0),
+            max_leverage: Some(50.0),
+            maintenance_margin_fraction: None,
+            funding_interval_h: Some(1.0),
+            settlement_currency: "USDC".into(),
+            market_id: None,
+            status: "active".into(),
+            updated_at: 1_000,
+        }],
+    );
+
+    let live_a = AccountLive {
+        account_id: "acc-arcus".into(),
+        adapter_id: "arcus".into(),
+        wallet_key: None,
+        status: "connected".into(),
+        latency_ms: Some(10),
+        equity_usd: 1000.0,
+        available_usd: Some(1000.0),
+        pnl_usd: Some(0.0),
+        currency: "USDC".into(),
+        positions: Vec::new(),
+        error: None,
+        source: "ws".into(),
+        degraded: false,
+        ts: 1_000,
+    };
+    let live_b = AccountLive {
+        account_id: "acc-arch".into(),
+        adapter_id: "arch".into(),
+        ..live_a.clone()
+    };
+    let (sym_a, sym_b, step_a, step_b) =
+        resolve_lease_symbols_and_steps_by_accounts(&catalog, Some(&live_a), Some(&live_b), "BTC");
+    assert_eq!(sym_a, "BTC-USD");
+    assert_eq!(sym_b, "BTC-PERP");
+    assert!((step_a - 0.001).abs() < 1e-12);
+    assert!((step_b - 0.005).abs() < 1e-12);
+}
+
+#[test]
+fn ex_f1_delete_local_trade_fills_removes_only_migrated_account_rows() {
+    use deun_lib::core::types::TradeInfo;
+
+    let (db, dir) = temp_db("ex_f1");
+    let fill_a = TradeInfo {
+        trade_id: "local:accA:1".into(),
+        order_id: "oid-shared".into(),
+        client_order_id: "oid-shared".into(),
+        account_id: "accA".into(),
+        exchange_id: "hyperliquid".into(),
+        symbol: "BTC".into(),
+        side: "buy".into(),
+        price: 100.0,
+        quantity: 1.0,
+        fee: Some(0.0),
+        fee_currency: Some("USDC".into()),
+        timestamp: 1_000,
+    };
+    let fill_b = TradeInfo {
+        trade_id: "local:accB:1".into(),
+        account_id: "accB".into(),
+        ..fill_a.clone()
+    };
+    db.save_trade_fills("oid-shared", false, &[fill_a.clone(), fill_b.clone()]);
+    db.delete_local_trade_fills("oid-shared", &["local:accA:1".to_string()]);
+    db.flush_order_history().expect("flush");
+
+    let loaded = db.load_trade_fills(100);
+    assert_eq!(loaded.len(), 1);
+    assert_eq!(loaded[0].trade_id, "local:accB:1");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn round12_audit_remediation_invariants_hold() {
+    let maker_src = include_str!("../src/strategy/rotation/maker.rs");
+    assert!(
+        maker_src.contains("pub leg_account_id: String,"),
+        "R1-ROT-4: OrphanRollbackInfo must propagate leg_account_id"
+    );
+    assert!(
+        maker_src.contains("filled_a,\n            avg_a: avg_px_a,\n            filled_b,\n            avg_b: avg_px_b,"),
+        "R1-ROT-1: reduce_only resolve_asymmetric_fill must preserve filled_a/filled_b and averages"
+    );
+
+    let rot_exec_src = include_str!("../src/strategy/rotation/exec.rs");
+    assert!(
+        rot_exec_src.contains("leg_account_id: (!rb.leg_account_id.is_empty()).then_some(rb.leg_account_id.as_str()),"),
+        "R1-ROT-4: maybe_record_orphan_rollback must forward leg_account_id"
+    );
+    assert!(
+        rot_exec_src.contains("Rewind cursor to the latest mutually settled funding timestamp"),
+        "R1-ROT-3: reconcile_real_funding_payments_inner must rewind cursor_ts when accounted_to_now is false"
+    );
+    let imb_idx = rot_exec_src
+        .find("CloseHedgedDecision::ImbalanceDetected =>")
+        .expect("ImbalanceDetected arm");
+    let imb_slice = &rot_exec_src[imb_idx..imb_idx + 1800];
+    assert!(
+        imb_slice.contains("record_closed_tranche_with_funding"),
+        "R1-ROT-2: ImbalanceDetected must record cleanly-filled hedged tranche before Reconciling"
+    );
+
+    let arch_ws_src = include_str!("../src/venues/arch/account_ws.rs");
+    assert!(
+        arch_ws_src.contains(r#""rejected" | "insufficient_margin""#),
+        "V-01: Arch WS order_closed must classify rejected as Rejected"
+    );
+    assert!(
+        arch_ws_src.contains("_ => OrderStatus::Unresolved"),
+        "V-01: Arch WS unknown order_closed reason must map to Unresolved, not Canceled"
+    );
+    assert!(
+        arch_ws_src.contains(".try_sign_digest(&digest)"),
+        "V-02: build_account_subscribe_frame must use fallible try_sign_digest"
+    );
+
+    let arch_rest_src = include_str!("../src/venues/arch/rest.rs");
+    assert!(
+        arch_rest_src.contains(r#"let Some(ts_ms) = parse_i64_value(&item["at_ms"]) else {"#),
+        "V-04: Arch funding parser must skip rows missing at_ms instead of defaulting to 0"
+    );
+
+    let popdex_rest_src = include_str!("../src/venues/popdex/rest.rs");
+    assert!(
+        popdex_rest_src.contains("percent_encode_query_component"),
+        "V-03: PopDEX REST must percent-encode symbol and nextCursor"
+    );
+
+    let strat_cmd_src = include_str!("../src/commands/strategy.rs");
+    let lock_pos = strat_cmd_src.find("lock_recover(&state.background_tasks)").unwrap();
+    let stop_pos = strat_cmd_src[lock_pos..].find("state.runner_shutdown.is_stopping()").unwrap();
+    assert!(stop_pos < 200, "INF-F1: background_tasks lock must be acquired before checking runner_shutdown");
+
+    let rt_src = include_str!("../src/data_engine/realtime.rs");
+    let clear_idx = rt_src.find("pub fn clear_stream_state").unwrap();
+    let clear_slice = &rt_src[clear_idx..clear_idx + 220];
+    assert!(
+        clear_slice.find("self.bus.remove_book").unwrap() < clear_slice.find("self.last_update").unwrap(),
+        "INF-F3: clear_stream_state must remove book before clearing last_update"
+    );
+
+    let arbiter_src = include_str!("../src/strategy/arbiter.rs");
+    assert_eq!(
+        arbiter_src.matches("live_hold.filter(|_| !is_pending_entry)").count(),
+        2,
+        "AUD-3: arbiter proof_items must suppress 实时持仓账本 while is_pending_entry is true"
+    );
+
+    let vault_src = include_str!("../src/vault/mod.rs");
+    let portable_src = include_str!("../src/portable.rs");
+    assert!(vault_src.contains("O_NOFOLLOW"), "INF-F4: vault open must use O_NOFOLLOW on unix");
+    assert!(portable_src.contains("O_NOFOLLOW"), "INF-F4: portable log open must use O_NOFOLLOW on unix");
+}

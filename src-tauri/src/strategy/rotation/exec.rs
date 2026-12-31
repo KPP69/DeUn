@@ -148,7 +148,7 @@ fn maybe_record_orphan_rollback(
             exchange_a: &inst.leg_a.exchange_id,
             exchange_b: &inst.leg_b.exchange_id,
             leg_exchange: &rb.leg_exchange,
-            leg_account_id: None,
+            leg_account_id: (!rb.leg_account_id.is_empty()).then_some(rb.leg_account_id.as_str()),
             opened_long: rb.opened_long,
             qty: rb.qty,
             entry_px: rb.entry_px,
@@ -4474,6 +4474,57 @@ async fn run_close(
                     sync_protect_orders(deps, cache, inst, state, params).await;
                 }
                 CloseHedgedDecision::ImbalanceDetected => {
+                    if auth_confirmed && filled_qty > 0.0 {
+                        let tranche_ratio = if close_qty > 0.0 && close_qty.is_finite() {
+                            (filled_qty / close_qty).clamp(0.0, 1.0)
+                        } else {
+                            0.0
+                        };
+                        let tranche_notional =
+                            position_notional_usd(filled_qty, filled_qty, legs.mark_px);
+                        let tranche_fee = compute_est_round_trip_cost_usd(
+                            filled_qty,
+                            filled_qty,
+                            legs.mark_px,
+                            fallback_round_trip_fee_bps_with_caps(
+                                fees_a,
+                                fees_b,
+                                venue_post_only_caps(
+                                    &inst.leg_a.exchange_id,
+                                    &inst.leg_b.exchange_id,
+                                ),
+                            ),
+                            None,
+                        );
+                        let pre_close_notional =
+                            position_notional_usd(legs.qty_a, legs.qty_b, legs.mark_px);
+                        let tranche_pnl = compute_leg_realized_price_pnl(
+                            legs.qty_a.signum() * filled_qty,
+                            entry_px_a,
+                            avg_px_a,
+                            legs.qty_b.signum() * filled_qty,
+                            entry_px_b,
+                            avg_px_b,
+                        )
+                        .unwrap_or(legs.unrealized_pnl_usd * tranche_ratio);
+                        record_closed_tranche_with_funding(
+                            deps,
+                            inst,
+                            state,
+                            &ClosedTrancheFundingCtx {
+                                params,
+                                fees_a,
+                                fees_b,
+                                base_sym,
+                                pre_close_notional_usd: pre_close_notional,
+                                tranche_notional_usd: tranche_notional,
+                                tranche_fee_usd: tranche_fee,
+                                tranche_pnl_usd: tranche_pnl,
+                                mark_px: legs.mark_px,
+                                now,
+                            },
+                        );
+                    }
                     let imb_reason = format!(
                         "平仓后检测到单腿残留持仓 (A={:.6}, B={:.6})，进入单腿修复",
                         post_legs.qty_a, post_legs.qty_b
@@ -6174,7 +6225,13 @@ async fn reconcile_real_funding_payments_inner(
                     (None, None) => now,
                 }
             };
-            state.last_funding_ts_ms = Some(state.last_funding_ts_ms.unwrap_or(cursor_ts).max(cursor_ts));
+            state.last_funding_ts_ms = if accounted_to_now {
+                Some(state.last_funding_ts_ms.unwrap_or(cursor_ts).max(cursor_ts))
+            } else {
+                // Rewind cursor to the latest mutually settled funding timestamp so
+                // the unsettled tail is re-accrued once `cur_row` becomes available.
+                Some(cursor_ts)
+            };
         } else {
             // Mixed-interval partial settlement: one leg posted while the other leg has not yet
             // settled. Never overwrite `accrued_funding_usd` with single-leg `total`.

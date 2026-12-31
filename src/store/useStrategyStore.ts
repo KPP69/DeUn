@@ -45,6 +45,12 @@ export const useStrategyStore = create<StrategyStoreState>((set, get) => ({
           pendingForceRefresh = false;
           return get().refresh({ maxAgeMs: 0 });
         }
+        // Another concurrent forced caller may have already consumed `pendingForceRefresh`
+        // and started the fresh request; await it rather than returning stale state.
+        if (inFlightRefresh) {
+          return inFlightRefresh;
+        }
+        return;
       }
       return inFlightRefresh;
     }

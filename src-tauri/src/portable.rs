@@ -74,6 +74,17 @@ pub(crate) fn open_append_private(path: &std::path::Path) -> std::io::Result<std
     {
         use std::os::unix::fs::OpenOptionsExt;
         opts.mode(0o600);
+        #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "x86")))]
+        const O_NOFOLLOW: i32 = 0x20000;
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        const O_NOFOLLOW: i32 = 0x10000;
+        #[cfg(target_os = "macos")]
+        const O_NOFOLLOW: i32 = 0x0100;
+        #[cfg(any(
+            all(target_os = "linux", any(target_arch = "x86_64", target_arch = "x86", target_arch = "aarch64")),
+            target_os = "macos"
+        ))]
+        opts.custom_flags(O_NOFOLLOW);
     }
     let file = opts.open(path)?;
     #[cfg(unix)]

@@ -105,6 +105,7 @@ pub struct RollbackFill {
 #[derive(Debug, Clone, PartialEq)]
 pub struct OrphanRollbackInfo {
     pub leg_exchange: String,
+    pub leg_account_id: String,
     pub opened_long: bool,
     pub qty: f64,
     pub entry_px: f64,
@@ -488,6 +489,7 @@ struct MakerTakerCtx<'a> {
 
 struct OrphanEntryCtx {
     leg_exchange: String,
+    leg_account_id: String,
     opened_long: bool,
     entry_px: f64,
     opened_at: i64,
@@ -497,6 +499,8 @@ struct AsymmetricFillCtx<'a> {
     reduce_only: bool,
     excess_qty: f64,
     hedged_qty: f64,
+    filled_a: f64,
+    filled_b: f64,
     avg_px: f64,
     avg_px_a: Option<f64>,
     avg_px_b: Option<f64>,
@@ -1183,24 +1187,26 @@ async fn execute_maker_then_taker(
         return hedged_outcome(filled_maker.min(filled_taker), avg_a, avg_b, mark_a, mark_b);
     }
 
+    let avg_m_opt = positive_avg_px(&maker_order);
+    let avg_t_opt = hedge_res.as_ref().ok().and_then(positive_avg_px);
+    let (filled_a, filled_b, avg_px_a, avg_px_b) = if maker_is_a {
+        (filled_maker, filled_taker, avg_m_opt, avg_t_opt)
+    } else {
+        (filled_taker, filled_maker, avg_t_opt, avg_m_opt)
+    };
+
     // 4. If Taker overfilled beyond the 2% tolerance, fail closed to Imbalanced immediately.
-    if let Some(imbalanced) = check_taker_overfill(filled_maker, filled_taker) {
+    if let Some(imbalanced) = check_taker_overfill(filled_maker, filled_taker, maker_is_a, avg_px_a, avg_px_b) {
         return imbalanced;
     }
 
     // 5. On CLOSE paths (`reduce_only`), never roll back; on OPEN paths, roll back excess.
     let excess = (filled_maker - filled_taker).max(0.0);
-    let avg_m_opt = positive_avg_px(&maker_order);
-    let avg_t_opt = hedge_res.as_ref().ok().and_then(positive_avg_px);
     let avg_m_partial = avg_m_opt.unwrap_or(maker_leg.mark_px);
     let avg_t_partial = avg_t_opt.unwrap_or(taker_leg.mark_px);
-    let (avg_px_a, avg_px_b) = if maker_is_a {
-        (avg_m_opt, avg_t_opt)
-    } else {
-        (avg_t_opt, avg_m_opt)
-    };
     let orphan_ctx = Some(OrphanEntryCtx {
         leg_exchange: maker_leg.exchange_id.clone(),
+        leg_account_id: maker_leg.account_id.clone(),
         opened_long: maker_leg.side == "buy",
         entry_px: avg_m_opt.unwrap_or(maker_leg.mark_px),
         opened_at: maker_opened_at,
@@ -1210,6 +1216,8 @@ async fn execute_maker_then_taker(
             reduce_only: maker_leg.reduce_only,
             excess_qty: excess,
             hedged_qty: filled_taker,
+            filled_a,
+            filled_b,
             avg_px: (avg_m_partial + avg_t_partial) * 0.5,
             avg_px_a,
             avg_px_b,
@@ -1400,6 +1408,7 @@ async fn execute_dual_ioc(
     let avg_b_partial = avg_b_opt.unwrap_or(leg_b.mark_px);
     let orphan_ctx = Some(OrphanEntryCtx {
         leg_exchange: excess_leg.exchange_id.clone(),
+        leg_account_id: excess_leg.account_id.clone(),
         opened_long: excess_leg.side == "buy",
         entry_px: excess_res
             .and_then(positive_avg_px)
@@ -1411,6 +1420,8 @@ async fn execute_dual_ioc(
             reduce_only: excess_leg.reduce_only,
             excess_qty,
             hedged_qty: filled_a.min(filled_b),
+            filled_a,
+            filled_b,
             avg_px: (avg_a_partial + avg_b_partial) * 0.5,
             avg_px_a: avg_a_opt,
             avg_px_b: avg_b_opt,
@@ -1436,7 +1447,13 @@ async fn execute_dual_ioc(
 /// Return `Some(TwoLegOutcome::Imbalanced)` when the taker leg overfilled beyond the
 /// 2% hedge tolerance relative to `filled_maker`, preventing `(filled_maker - filled_taker).max(0.0)`
 /// from clamping the excess to `0.0` and calling `rollback_fn(0.0)`.
-fn check_taker_overfill(filled_maker: f64, filled_taker: f64) -> Option<TwoLegOutcome> {
+fn check_taker_overfill(
+    filled_maker: f64,
+    filled_taker: f64,
+    maker_is_a: bool,
+    avg_a: Option<f64>,
+    avg_b: Option<f64>,
+) -> Option<TwoLegOutcome> {
     if !filled_maker.is_finite() || !filled_taker.is_finite() || filled_maker < 0.0 || filled_taker < 0.0 {
         Some(TwoLegOutcome::Imbalanced {
             reason: format!(
@@ -1445,13 +1462,21 @@ fn check_taker_overfill(filled_maker: f64, filled_taker: f64) -> Option<TwoLegOu
             filled_a: 0.0, avg_a: None, filled_b: 0.0, avg_b: None,
         })
     } else if filled_taker > filled_maker * 1.02 {
+        let (filled_a, filled_b) = if maker_is_a {
+            (filled_maker, filled_taker)
+        } else {
+            (filled_taker, filled_maker)
+        };
         Some(TwoLegOutcome::Imbalanced {
             reason: format!(
                 "Taker 对冲单超额成交 (Maker={}, Taker={})，交由单腿修复核实",
                 fmt_num(filled_maker),
                 fmt_num(filled_taker)
             ),
-            filled_a: 0.0, avg_a: None, filled_b: 0.0, avg_b: None,
+            filled_a,
+            avg_a,
+            filled_b,
+            avg_b,
         })
     } else {
         None
@@ -1479,6 +1504,8 @@ where
         reduce_only,
         excess_qty,
         hedged_qty,
+        filled_a,
+        filled_b,
         avg_px,
         avg_px_a,
         avg_px_b,
@@ -1491,7 +1518,10 @@ where
     if reduce_only {
         return TwoLegOutcome::Imbalanced {
             reason: close_imbalance_reason,
-            filled_a: 0.0, avg_a: None, filled_b: 0.0, avg_b: None,
+            filled_a,
+            avg_a: avg_px_a,
+            filled_b,
+            avg_b: avg_px_b,
         };
     }
 
@@ -1500,6 +1530,7 @@ where
             let allow_real_fee_lookup = hedged_qty <= 0.0;
             let orphan_rollback = orphan_ctx.map(|entry| OrphanRollbackInfo {
                 leg_exchange: entry.leg_exchange,
+                leg_account_id: entry.leg_account_id,
                 opened_long: entry.opened_long,
                 qty: rolled.qty,
                 entry_px: entry.entry_px,
@@ -1568,8 +1599,10 @@ mod tests {
                 reduce_only: true,
                 excess_qty: 1.0,
                 hedged_qty: 0.0,
+                filled_a: 1.0,
+                filled_b: 0.0,
                 avg_px: 100.0,
-                avg_px_a: None,
+                avg_px_a: Some(100.2),
                 avg_px_b: None,
                 orphan_ctx: None,
                 close_imbalance_reason: "close asymmetry".to_string(),
@@ -1589,7 +1622,21 @@ mod tests {
         .await;
 
         assert_eq!(rollback_calls.load(Ordering::SeqCst), 0);
-        assert!(matches!(outcome, TwoLegOutcome::Imbalanced { .. }));
+        match outcome {
+            TwoLegOutcome::Imbalanced {
+                filled_a,
+                avg_a,
+                filled_b,
+                avg_b,
+                ..
+            } => {
+                assert!((filled_a - 1.0).abs() < 1e-9);
+                assert_eq!(avg_a, Some(100.2));
+                assert!((filled_b - 0.0).abs() < 1e-9);
+                assert_eq!(avg_b, None);
+            }
+            other => panic!("expected Imbalanced with preserved fills, got {other:?}"),
+        }
     }
 
     #[tokio::test]
@@ -1605,11 +1652,14 @@ mod tests {
                 reduce_only: false,
                 excess_qty: 1.0,
                 hedged_qty: 0.0,
+                filled_a: 1.0,
+                filled_b: 0.0,
                 avg_px: 100.0,
                 avg_px_a: None,
                 avg_px_b: None,
                 orphan_ctx: Some(OrphanEntryCtx {
                     leg_exchange: "hyperliquid".to_string(),
+                    leg_account_id: "acct-hl-1".to_string(),
                     opened_long: true,
                     entry_px: 100.2,
                     opened_at: 1_000,
@@ -1637,6 +1687,7 @@ mod tests {
                 ..
             } => {
                 assert_eq!(rb.leg_exchange, "hyperliquid");
+                assert_eq!(rb.leg_account_id, "acct-hl-1");
                 assert!(rb.opened_long);
                 assert!((rb.qty - 1.0).abs() < 1e-9);
                 assert!((rb.entry_px - 100.2).abs() < 1e-9);
@@ -1656,11 +1707,14 @@ mod tests {
                 reduce_only: false,
                 excess_qty: 0.4,
                 hedged_qty: 0.6,
+                filled_a: 0.6,
+                filled_b: 1.0,
                 avg_px: 100.0,
                 avg_px_a: Some(99.5),
                 avg_px_b: Some(100.5),
                 orphan_ctx: Some(OrphanEntryCtx {
                     leg_exchange: "lighter".to_string(),
+                    leg_account_id: "acct-lt-2".to_string(),
                     opened_long: false,
                     entry_px: 100.5,
                     opened_at: 3_000,
@@ -1825,37 +1879,47 @@ mod tests {
 
     #[test]
     fn check_taker_overfill_returns_imbalanced_beyond_two_percent_tolerance() {
-        assert!(check_taker_overfill(1.0, 0.5).is_none());
-        assert!(check_taker_overfill(1.0, 1.0).is_none());
-        assert!(check_taker_overfill(1.0, 1.02).is_none());
-        match check_taker_overfill(1.0, 1.05) {
-            Some(TwoLegOutcome::Imbalanced { reason, .. }) => {
+        assert!(check_taker_overfill(1.0, 0.5, true, Some(100.0), Some(101.0)).is_none());
+        assert!(check_taker_overfill(1.0, 1.0, true, Some(100.0), Some(101.0)).is_none());
+        assert!(check_taker_overfill(1.0, 1.02, true, Some(100.0), Some(101.0)).is_none());
+        match check_taker_overfill(1.0, 1.05, true, Some(100.0), Some(101.0)) {
+            Some(TwoLegOutcome::Imbalanced {
+                reason,
+                filled_a,
+                avg_a,
+                filled_b,
+                avg_b,
+            }) => {
                 assert!(reason.contains("超额成交"));
+                assert!((filled_a - 1.0).abs() < 1e-9);
+                assert_eq!(avg_a, Some(100.0));
+                assert!((filled_b - 1.05).abs() < 1e-9);
+                assert_eq!(avg_b, Some(101.0));
             }
             other => panic!("expected Imbalanced for taker overfill, got {other:?}"),
         }
         assert!(matches!(
-            check_taker_overfill(f64::NAN, 1.0),
+            check_taker_overfill(f64::NAN, 1.0, true, None, None),
             Some(TwoLegOutcome::Imbalanced { .. })
         ));
         assert!(matches!(
-            check_taker_overfill(1.0, f64::NAN),
+            check_taker_overfill(1.0, f64::NAN, true, None, None),
             Some(TwoLegOutcome::Imbalanced { .. })
         ));
         assert!(matches!(
-            check_taker_overfill(f64::INFINITY, 1.0),
+            check_taker_overfill(f64::INFINITY, 1.0, true, None, None),
             Some(TwoLegOutcome::Imbalanced { .. })
         ));
         assert!(matches!(
-            check_taker_overfill(1.0, f64::INFINITY),
+            check_taker_overfill(1.0, f64::INFINITY, true, None, None),
             Some(TwoLegOutcome::Imbalanced { .. })
         ));
         assert!(matches!(
-            check_taker_overfill(1.0, -0.5),
+            check_taker_overfill(1.0, -0.5, true, None, None),
             Some(TwoLegOutcome::Imbalanced { .. })
         ));
         assert!(matches!(
-            check_taker_overfill(-0.1, 0.0),
+            check_taker_overfill(-0.1, 0.0, true, None, None),
             Some(TwoLegOutcome::Imbalanced { .. })
         ));
     }

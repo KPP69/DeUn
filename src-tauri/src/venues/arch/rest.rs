@@ -553,7 +553,9 @@ pub(crate) fn parse_funding_payments(
         if !filter_upper.is_empty() && sym.to_ascii_uppercase() != filter_upper {
             continue;
         }
-        let ts_ms = parse_i64_value(&item["at_ms"]).unwrap_or(0);
+        let Some(ts_ms) = parse_i64_value(&item["at_ms"]) else {
+            continue;
+        };
         if ts_ms < since_ms {
             continue;
         }

@@ -68,13 +68,6 @@ impl ArchSigner {
         self.sign_digest_with_aux(digest_bytes, &aux_rand)
     }
 
-    /// Legacy infallible wrapper kept for callers outside this patch scope (e.g. `account_ws.rs`).
-    pub(crate) fn sign_digest(&self, digest_bytes: &[u8; 32]) -> String {
-        self.try_sign_digest(digest_bytes).unwrap_or_else(|e| {
-            tracing::error!("[arch/sign] {e}");
-            String::new()
-        })
-    }
 
     /// Sign a 32-byte tagged digest with caller-supplied `aux_rand`.
     /// Returns 128 lowercase hex characters (64-byte BIP-340 signature).
@@ -287,7 +280,7 @@ mod tests {
         );
 
         // Fresh random-aux signature must be 128 lowercase hex chars and verify.
-        let rand_sig_hex = signer.sign_digest(&d);
+        let rand_sig_hex = signer.try_sign_digest(&d).expect("sign");
         assert_eq!(rand_sig_hex.len(), 128);
         assert_eq!(rand_sig_hex, rand_sig_hex.to_ascii_lowercase());
         let rand_sig_bytes: [u8; 64] = hex::decode(&rand_sig_hex).unwrap().try_into().unwrap();

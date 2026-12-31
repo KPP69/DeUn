@@ -62,6 +62,10 @@ enum OrderWriteCmd {
         replace_local: bool,
         fills: Vec<crate::core::types::TradeInfo>,
     },
+    DeleteLocalFills {
+        cloid: String,
+        trade_ids: Vec<String>,
+    },
     #[cfg(test)]
     Batch(Vec<OrderWriteCmd>),
     Flush(std::sync::mpsc::SyncSender<Result<(), String>>),
@@ -70,7 +74,7 @@ enum OrderWriteCmd {
 impl OrderWriteCmd {
     fn has_writes(&self) -> bool {
         match self {
-            Self::Save(_) | Self::SaveFills { .. } => true,
+            Self::Save(_) | Self::SaveFills { .. } | Self::DeleteLocalFills { .. } => true,
             #[cfg(test)]
             Self::Batch(cmds) => cmds.iter().any(Self::has_writes),
             Self::Flush(_) => false,
@@ -94,7 +98,7 @@ impl OrderWriteCmd {
                     cmd.deliver_flushes(pending_err, delivered);
                 }
             }
-            Self::Save(_) | Self::SaveFills { .. } => {}
+            Self::Save(_) | Self::SaveFills { .. } | Self::DeleteLocalFills { .. } => {}
         }
     }
 }
@@ -133,7 +137,8 @@ fn collect_batch_cloids(batch: &[OrderWriteCmd], out: &mut Vec<String>) {
     for cmd in batch {
         match cmd {
             OrderWriteCmd::Save(o) => out.push(o.client_order_id.clone()),
-            OrderWriteCmd::SaveFills { cloid, .. } => out.push(cloid.clone()),
+            OrderWriteCmd::SaveFills { cloid, .. }
+            | OrderWriteCmd::DeleteLocalFills { cloid, .. } => out.push(cloid.clone()),
             #[cfg(test)]
             OrderWriteCmd::Batch(cmds) => collect_batch_cloids(cmds, out),
             OrderWriteCmd::Flush(_) => {}
@@ -211,6 +216,16 @@ fn execute_order_write_batch_once(
                     is_sqlite_busy_or_locked(&e),
                 )
             })?;
+        let mut del_local_id = tx
+            .prepare_cached(
+                "DELETE FROM trade_fills WHERE client_order_id = ?1 AND trade_id = ?2 AND trade_id LIKE 'local:%'",
+            )
+            .map_err(|e| {
+                (
+                    format!("预编译 trade_fills 定向删除失败：{e}"),
+                    is_sqlite_busy_or_locked(&e),
+                )
+            })?;
         let mut has_real_fill = tx
             .prepare_cached(
                 "SELECT 1 FROM trade_fills WHERE client_order_id = ?1 AND trade_id NOT LIKE 'local:%' LIMIT 1",
@@ -281,6 +296,7 @@ fn execute_order_write_batch_once(
             cmd: &OrderWriteCmd,
             save_stmt: &mut rusqlite::CachedStatement<'_>,
             del_local: &mut rusqlite::CachedStatement<'_>,
+            del_local_id: &mut rusqlite::CachedStatement<'_>,
             has_real_fill: &mut rusqlite::CachedStatement<'_>,
             ins_fill: &mut rusqlite::CachedStatement<'_>,
         ) -> Result<(), (String, bool)> {
@@ -380,10 +396,24 @@ fn execute_order_write_batch_once(
                         }
                     }
                 }
+                OrderWriteCmd::DeleteLocalFills { cloid, trade_ids } => {
+                    if !cloid.is_empty() {
+                        for tid in trade_ids {
+                            if tid.starts_with("local:") {
+                                del_local_id.execute(params![cloid, tid]).map_err(|e| {
+                                    (
+                                        format!("定向清理 local trade_fills({cloid}/{tid}) 失败：{e}"),
+                                        is_sqlite_busy_or_locked(&e),
+                                    )
+                                })?;
+                            }
+                        }
+                    }
+                }
                 #[cfg(test)]
                 OrderWriteCmd::Batch(cmds) => {
                     for inner in cmds {
-                        apply_cmd(inner, save_stmt, del_local, has_real_fill, ins_fill)?;
+                        apply_cmd(inner, save_stmt, del_local, del_local_id, has_real_fill, ins_fill)?;
                     }
                 }
                 OrderWriteCmd::Flush(_) => {}
@@ -392,7 +422,7 @@ fn execute_order_write_batch_once(
         }
 
         for cmd in batch {
-            apply_cmd(cmd, &mut save_stmt, &mut del_local, &mut has_real_fill, &mut ins_fill)?;
+            apply_cmd(cmd, &mut save_stmt, &mut del_local, &mut del_local_id, &mut has_real_fill, &mut ins_fill)?;
         }
     }
     tx.commit()
@@ -1036,6 +1066,22 @@ impl DataEngine {
                 cloid: cloid.to_string(),
                 replace_local,
                 fills: fills.to_vec(),
+            },
+            &label,
+        );
+    }
+
+    /// Delete specific migrated `local:*` synthetic fills under `cloid` without
+    /// disturbing other accounts' rows that may still share the same legacy key.
+    pub fn delete_local_trade_fills(&self, cloid: &str, trade_ids: &[String]) {
+        if cloid.is_empty() || trade_ids.is_empty() {
+            return;
+        }
+        let label = format!("delete_local_fills ({cloid})");
+        self.enqueue_order_cmd(
+            OrderWriteCmd::DeleteLocalFills {
+                cloid: cloid.to_string(),
+                trade_ids: trade_ids.to_vec(),
             },
             &label,
         );

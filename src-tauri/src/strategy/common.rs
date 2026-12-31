@@ -135,6 +135,8 @@ pub fn resolve_lease_symbols_and_steps_by_accounts(
         let ex = lv.adapter_id.as_str();
         let sym = if let Some(inst) = catalog.get_exact(ex, base_symbol) {
             inst.symbol
+        } else if let Some(native) = lookup_venue_native_symbol(catalog, ex, base_symbol) {
+            native
         } else if let Some(prefix) = crate::venues::by_id(ex).and_then(|v| v.symbol_prefix()) {
             let trimmed = base_symbol.trim();
             if trimmed.to_ascii_lowercase().starts_with(&prefix.to_ascii_lowercase()) {

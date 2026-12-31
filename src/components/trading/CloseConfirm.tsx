@@ -171,7 +171,10 @@ export default function CloseConfirm({
                 value={qtyInput}
                 disabled={closing}
                 error={qtyError}
-                onChange={(e) => setQtyInput(e.target.value)}
+                onChange={(e) => {
+                  setQtyInput(e.target.value);
+                  setQtyError(undefined);
+                }}
               />
               <div className="mt-2 grid grid-cols-4 gap-1.5">
                 {[0.25, 0.5, 0.75, 1].map((pct) => (

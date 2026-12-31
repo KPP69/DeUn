@@ -16,6 +16,18 @@ use crate::venues::ExchangeAdapter;
 
 pub(crate) const MARKETS_TTL: Duration = Duration::from_secs(60);
 
+fn percent_encode_query_component(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{:02X}", b));
+        }
+    }
+    out
+}
+
 fn parse_i64_any(v: &Value) -> Option<i64> {
     v.as_i64()
         .or_else(|| v.as_u64().and_then(|u| i64::try_from(u).ok()))
@@ -1019,7 +1031,7 @@ impl PopdexAdapter {
                 self.wallet_hex
             );
             if let Some(ref c) = cursor {
-                url.push_str(&format!("&nextCursor={c}"));
+                url.push_str(&format!("&nextCursor={}", percent_encode_query_component(c)));
             } else if let Some(et) = end_time {
                 url.push_str(&format!("&endTime={et}"));
             }
@@ -1087,12 +1099,13 @@ impl PopdexAdapter {
         let mut cursor: Option<String> = None;
 
         for _ in 0..MAX_PAGES {
+            let encoded_sym = percent_encode_query_component(sym);
             let mut url = format!(
-                "{POPDEX_REST_URL}/api/v1/account/{}/history/funding-rate?startTime={floor}&limit={PAGE_LIMIT}&symbol={sym}",
+                "{POPDEX_REST_URL}/api/v1/account/{}/history/funding-rate?startTime={floor}&limit={PAGE_LIMIT}&symbol={encoded_sym}",
                 self.wallet_hex
             );
             if let Some(ref c) = cursor {
-                url.push_str(&format!("&nextCursor={c}"));
+                url.push_str(&format!("&nextCursor={}", percent_encode_query_component(c)));
             } else if let Some(et) = end_time {
                 url.push_str(&format!("&endTime={et}"));
             }

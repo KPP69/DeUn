@@ -28,12 +28,14 @@ pub(crate) fn build_account_subscribe_frame(
     exchange_bytes: &[u8; 32],
     signer: &super::sign::ArchSigner,
     now_epoch_ms: i64,
-) -> String {
+) -> Result<String, String> {
     let expires_at_ms = (now_epoch_ms.max(0) as u64).saturating_add(AUTH_EXPIRY_MS as u64);
     let (tag, borsh) = encode_auth_v1(account_bytes, expires_at_ms);
     let digest = digest_tagged(exchange_bytes, tag, &borsh);
-    let sig = signer.sign_digest(&digest);
-    serde_json::json!({
+    let sig = signer
+        .try_sign_digest(&digest)
+        .map_err(|e| format!("Arch 账户订阅签名失败：{e}"))?;
+    Ok(serde_json::json!({
         "subscribe": "account",
         "auth": {
             "account": account_hex,
@@ -42,7 +44,7 @@ pub(crate) fn build_account_subscribe_frame(
             "signature": sig,
         }
     })
-    .to_string()
+    .to_string())
 }
 
 /// Parsed Arch private account WS event classification.
@@ -77,8 +79,10 @@ pub(crate) fn classify_ws_event(v: &Value) -> ArchWsEvent {
                 "filled" => OrderStatus::Filled,
                 "cancelled" | "canceled" => OrderStatus::Canceled,
                 "expired" => OrderStatus::Expired,
-                "insufficient_margin" | "reduce_only" | "liquidated" => OrderStatus::Rejected,
-                _ => OrderStatus::Canceled,
+                "rejected" | "insufficient_margin" | "reduce_only" | "liquidated" => {
+                    OrderStatus::Rejected
+                }
+                _ => OrderStatus::Unresolved,
             };
             ArchWsEvent::OrderClosed(status)
         }
@@ -179,7 +183,9 @@ impl ArchAdapter {
                     &by_sym,
                 ) {
                     if let Some(closed_status) = closed_override {
-                        if info.status == OrderStatus::Unresolved {
+                        if closed_status != OrderStatus::Unresolved
+                            && info.status == OrderStatus::Unresolved
+                        {
                             info.status = closed_status;
                         }
                     }
@@ -237,7 +243,7 @@ impl PrivateWsHandler for ArchAdapter {
             &info.exchange_bytes,
             &self.signer,
             now_ms(),
-        )])
+        )?])
     }
 
     fn on_ws_text_frame(&self, text: &str) -> Result<Option<String>, (String, bool)> {
@@ -257,7 +263,8 @@ mod tests {
         let signer = super::super::sign::ArchSigner::from_secret_hex(&"01".repeat(32))
             .expect("valid signer");
         let raw =
-            build_account_subscribe_frame(&acct_hex, &acct, &exchange, &signer, 1_700_000_000_000);
+            build_account_subscribe_frame(&acct_hex, &acct, &exchange, &signer, 1_700_000_000_000)
+                .expect("signed frame");
         let v: Value = serde_json::from_str(&raw).expect("json");
         assert_eq!(v["subscribe"], "account");
         assert_eq!(v["auth"]["account"], acct_hex);

@@ -1659,6 +1659,7 @@ impl OrderStore {
         let candidates = [order_id.to_string(), format!("{account_id}:oid:{order_id}")];
         let mut migrated_real: Vec<TradeInfo> = Vec::new();
         let mut purged_old_keys: Vec<String> = Vec::new();
+        let mut purged_old_local_ids: Vec<(String, Vec<String>)> = Vec::new();
         let mut migrated_vwap: Option<f64> = None;
         {
             let mut ledger = crate::core::util::write_recover(&self.fills);
@@ -1674,8 +1675,12 @@ impl OrderStore {
                 if let Some(old_list) = ledger.fills.get_mut(old_key) {
                     let before = old_list.len();
                     let mut remain = Vec::with_capacity(before);
+                    let mut moved_local_ids = Vec::new();
                     for mut f in old_list.drain(..) {
                         if f.account_id == account_id {
+                            if f.trade_id.starts_with("local:") {
+                                moved_local_ids.push(f.trade_id.clone());
+                            }
                             f.client_order_id = cloid.to_string();
                             collected.push(f);
                         } else {
@@ -1690,6 +1695,8 @@ impl OrderStore {
                     }
                     if moved > 0 && remove_key {
                         purged_old_keys.push(old_key.clone());
+                    } else if !moved_local_ids.is_empty() {
+                        purged_old_local_ids.push((old_key.clone(), moved_local_ids));
                     }
                 }
                 if remove_key {
@@ -1742,6 +1749,9 @@ impl OrderStore {
             }
             for old_key in purged_old_keys {
                 db.save_trade_fills(&old_key, true, &[]);
+            }
+            for (old_key, ids) in purged_old_local_ids {
+                db.delete_local_trade_fills(&old_key, &ids);
             }
         }
         migrated_vwap

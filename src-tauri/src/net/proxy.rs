@@ -672,6 +672,9 @@ fn registry_proxy_override() -> Option<String> {
 }
 
 #[cfg(test)]
+pub(crate) static PROXY_ENV_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -801,6 +804,7 @@ mod tests {
         assert_eq!(parse_proxy_server("ftp=127.0.0.1:2121;socks=127.0.0.1:1080"), None);
 
         // env_proxy must ignore https:// and socks5:// values.
+        let _env_guard = PROXY_ENV_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let saved: Vec<(String, Option<String>)> =
             ["HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy"]
                 .iter()

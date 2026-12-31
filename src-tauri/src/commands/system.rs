@@ -556,6 +556,9 @@ mod tests {
 
     #[test]
     fn build_proxy_state_redacts_effective_credentials() {
+        let _env_guard = crate::net::proxy::PROXY_ENV_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let saved: Vec<(String, Option<String>)> =
             ["HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy"]
                 .iter()

@@ -1373,7 +1373,7 @@ pub fn adapt_spread_auto_candidates_with_opts(
             };
 
             let mut proof_items = Vec::with_capacity(4);
-            if let Some(h) = live_hold {
+            if let Some(h) = live_hold.filter(|_| !is_pending_entry) {
                 proof_items.push(ProofItem {
                     label: "实时持仓账本".to_string(),
                     value: format!(
@@ -1649,7 +1649,7 @@ pub fn adapt_spread_manual_candidate_with_opts(
     let trigger_summary = truncate_trigger_summary(&raw_trigger_summary, TRIGGER_SUMMARY_MAX_CHARS);
 
     let mut proof_items = Vec::with_capacity(4);
-    if let Some(h) = live_hold {
+    if let Some(h) = live_hold.filter(|_| !is_pending_entry) {
         proof_items.push(ProofItem {
             label: "实时持仓账本".to_string(),
             value: format!(

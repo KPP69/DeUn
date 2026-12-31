@@ -188,7 +188,24 @@ fn read_regular_file_checked(
             }
         }
     }
-    let mut file = std::fs::File::open(path)?;
+    let mut open_opts = std::fs::OpenOptions::new();
+    open_opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "x86")))]
+        const O_NOFOLLOW: i32 = 0x20000;
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        const O_NOFOLLOW: i32 = 0x10000;
+        #[cfg(target_os = "macos")]
+        const O_NOFOLLOW: i32 = 0x0100;
+        #[cfg(any(
+            all(target_os = "linux", any(target_arch = "x86_64", target_arch = "x86", target_arch = "aarch64")),
+            target_os = "macos"
+        ))]
+        open_opts.custom_flags(O_NOFOLLOW);
+    }
+    let mut file = open_opts.open(path)?;
     let meta = file.metadata()?;
     if !meta.is_file() {
         return Err(VaultError::Io(std::io::Error::new(

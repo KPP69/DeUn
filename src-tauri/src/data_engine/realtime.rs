@@ -1856,8 +1856,8 @@ impl RealtimeEngine {
     }
 
     pub fn clear_stream_state(&self, key: &StreamKey) {
-        crate::core::util::write_recover(&self.last_update).remove(key);
         self.bus.remove_book(&key.0, &key.1);
+        crate::core::util::write_recover(&self.last_update).remove(key);
     }
 
     /// C9 + P2: clear all primed timestamps, socket heartbeat, and cached EventBus books for an exchange.
@@ -1865,8 +1865,8 @@ impl RealtimeEngine {
         if let Some(a) = crate::core::util::read_recover(&self.exchange_alive).get(exchange_id) {
             a.store(0, Ordering::Release);
         }
-        crate::core::util::write_recover(&self.last_update).retain(|(ex, _), _| ex != exchange_id);
         self.bus.clear_exchange_books(exchange_id);
+        crate::core::util::write_recover(&self.last_update).retain(|(ex, _), _| ex != exchange_id);
     }
 
     /// P2: lock-free O(1) connection heartbeat refresh (only primed symbols inherit it).
