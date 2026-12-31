@@ -1580,7 +1580,11 @@ pub fn adapt_spread_manual_candidate_with_opts(
     let mid_str = fmt_signed_num1(fin_or_zero(analysis.midline));
     let gap_bps = (min_upper - upper_clean).max(min_lower - lower_clean).max(0.0);
 
-    let (tier, status_label, block_reason) = if is_holding_this {
+    let is_pending_entry = is_holding_this
+        && live_hold.is_some_and(|h| h.phase == "pending" && h.qty_base.abs() <= 1e-12);
+    let (tier, status_label, block_reason) = if is_pending_entry {
+        ("P".to_string(), "挂单中".to_string(), None)
+    } else if is_holding_this {
         ("P".to_string(), "持仓中".to_string(), None)
     } else if inst.record_only {
         ("D".to_string(), "演练中".to_string(), Some("演练模式，不参与实盘竞标".to_string()))

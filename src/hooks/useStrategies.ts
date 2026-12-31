@@ -218,19 +218,28 @@ export function useStrategies() {
 
   const toggleAct = useSingleKeyAction();
   const togglingId = toggleAct.activeKey;
+  const deleteAct = useSingleKeyAction();
+  const deletingId = deleteAct.activeKey;
+
   const toggle = async (v: StrategyView, next: boolean): Promise<void> => {
+    if (deleteAct.activeKey === v.id) return;
     await toggleAct.run(v.id, async () => {
-      await api.setStrategyEnabled(v.id, next);
-      refreshList();
+      try {
+        await api.setStrategyEnabled(v.id, next);
+      } finally {
+        refreshList();
+      }
     });
   };
 
-  const deleteAct = useSingleKeyAction();
-  const deletingId = deleteAct.activeKey;
   const remove = async (v: StrategyView): Promise<void> => {
+    if (toggleAct.activeKey === v.id) return;
     await deleteAct.run(v.id, async () => {
-      await api.deleteStrategy(v.id);
-      refreshList();
+      try {
+        await api.deleteStrategy(v.id);
+      } finally {
+        refreshList();
+      }
     });
   };
 

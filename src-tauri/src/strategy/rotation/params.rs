@@ -102,8 +102,8 @@ impl RotationParams {
             return Err("基差均值窗口必须在 0.5 ~ 48 小时之间".into());
         }
         check_fin(self.min_apr_pct, "净年化门槛")?;
-        if self.min_apr_pct < -1000.0 || self.min_apr_pct > 100_000.0 {
-            return Err("净年化门槛超出合理范围".into());
+        if !(0.0..=100_000.0).contains(&self.min_apr_pct) {
+            return Err("净年化门槛必须在 0 ~ 100000 之间".into());
         }
         check_fin(self.cooldown_seconds, "轮换冷却")?;
         if !(0.0..=86_400.0).contains(&self.cooldown_seconds) {

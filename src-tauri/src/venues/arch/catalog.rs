@@ -132,6 +132,7 @@ pub(crate) fn usd_to_atoms_per_lot_directional(
         .ok_or_else(|| "USD price out of range for u64 atoms/lot".to_string())
 }
 
+#[cfg(test)]
 pub(crate) fn usd_to_atoms_per_lot(
     usd: f64,
     lots_per_unit: u64,

@@ -1389,3 +1389,164 @@ fn audit14_proxy_override_debounce_and_bracketed_ipv6_cidr() {
     assert!(host_matches_no_proxy("fd12::1", Some(443), "[fd00::]/8"));
     assert!(!host_matches_no_proxy("fe80::1", Some(443), "[fd00::]/8"));
 }
+
+#[test]
+fn post_53c2a2c_fee_window_ignores_prior_round_orders_within_2s_and_accepts_skewed_fills() {
+    use deun_lib::core::types::{OrderInfo, OrderStatus, TradeInfo};
+    use deun_lib::store::orders::OrderStore;
+
+    let store = OrderStore::new();
+    // Prior round order created 1.5s before current round `since_ms = 10_000`.
+    store.insert(OrderInfo {
+        order_id: "oid-prev".into(),
+        client_order_id: "cloid-prev".into(),
+        account_id: "acc-a".into(),
+        exchange_id: "hyperliquid".into(),
+        symbol: "BTC".into(),
+        side: "buy".into(),
+        order_type: "ioc".into(),
+        price: Some(100_000.0),
+        quantity: 0.1,
+        filled_quantity: 0.1,
+        remaining_quantity: 0.0,
+        average_fill_price: Some(100_000.0),
+        status: OrderStatus::Filled,
+        reduce_only: false,
+        origin: "strategy:s-b2b".into(),
+        created_at: 8_500,
+        updated_at: 8_600,
+        error: None,
+        trigger_px: None,
+        tpsl: None,
+        is_position_tpsl: false,
+    });
+    store.record_fills("cloid-prev", vec![TradeInfo {
+        trade_id: "t-prev".into(),
+        order_id: "oid-prev".into(),
+        client_order_id: "cloid-prev".into(),
+        account_id: "acc-a".into(),
+        exchange_id: "hyperliquid".into(),
+        symbol: "BTC".into(),
+        side: "buy".into(),
+        price: 100_000.0,
+        quantity: 0.1,
+        fee: Some(5.0),
+        fee_currency: Some("USDC".into()),
+        timestamp: 8_550,
+    }]);
+
+    // Current round order created at 10_000 with exchange fill timestamp skewed -500ms (9_500).
+    store.insert(OrderInfo {
+        order_id: "oid-cur".into(),
+        client_order_id: "cloid-cur".into(),
+        account_id: "acc-a".into(),
+        exchange_id: "hyperliquid".into(),
+        symbol: "BTC".into(),
+        side: "sell".into(),
+        order_type: "ioc".into(),
+        price: Some(100_000.0),
+        quantity: 0.1,
+        filled_quantity: 0.1,
+        remaining_quantity: 0.0,
+        average_fill_price: Some(100_000.0),
+        status: OrderStatus::Filled,
+        reduce_only: false,
+        origin: "strategy:s-b2b".into(),
+        created_at: 10_000,
+        updated_at: 10_100,
+        error: None,
+        trigger_px: None,
+        tpsl: None,
+        is_position_tpsl: false,
+    });
+    store.record_fills("cloid-cur", vec![TradeInfo {
+        trade_id: "t-cur".into(),
+        order_id: "oid-cur".into(),
+        client_order_id: "cloid-cur".into(),
+        account_id: "acc-a".into(),
+        exchange_id: "hyperliquid".into(),
+        symbol: "BTC".into(),
+        side: "sell".into(),
+        price: 100_000.0,
+        quantity: 0.1,
+        fee: Some(1.25),
+        fee_currency: Some("USDC".into()),
+        timestamp: 9_500,
+    }]);
+
+    let fee = store
+        .sum_real_fill_fees_usd_for_orders("strategy:s-b2b", &[], &[], 10_000, 12_000, 1)
+        .expect("must not fail coverage due to prior-round order or -500ms fill clock skew");
+    assert!((fee - 1.25).abs() < 1e-12, "expected only current round fee 1.25, got {fee}");
+}
+
+#[test]
+fn post_53c2a2c_migrate_early_fills_backfills_terminal_average_fill_price() {
+    use deun_lib::core::types::{OrderInfo, OrderStatus, TradeInfo};
+    use deun_lib::store::orders::OrderStore;
+
+    let store = OrderStore::new();
+    // Early fill arrives under order_id before cloid binding.
+    store.record_fills("oid-early-1", vec![TradeInfo {
+        trade_id: "t-early-1".into(),
+        order_id: "oid-early-1".into(),
+        client_order_id: "oid-early-1".into(),
+        account_id: "acc-a".into(),
+        exchange_id: "hyperliquid".into(),
+        symbol: "ETH".into(),
+        side: "buy".into(),
+        price: 2_500.0,
+        quantity: 2.0,
+        fee: Some(1.0),
+        fee_currency: Some("USDC".into()),
+        timestamp: 5_000,
+    }]);
+
+    // Terminal order arrives with `average_fill_price: None` and binds cloid -> order_id.
+    store.insert(OrderInfo {
+        order_id: "oid-early-1".into(),
+        client_order_id: "cloid-early-1".into(),
+        account_id: "acc-a".into(),
+        exchange_id: "hyperliquid".into(),
+        symbol: "ETH".into(),
+        side: "buy".into(),
+        order_type: "ioc".into(),
+        price: Some(2_505.0),
+        quantity: 2.0,
+        filled_quantity: 2.0,
+        remaining_quantity: 0.0,
+        average_fill_price: None,
+        status: OrderStatus::Filled,
+        reduce_only: false,
+        origin: "manual".into(),
+        created_at: 4_900,
+        updated_at: 5_050,
+        error: None,
+        trigger_px: None,
+        tpsl: None,
+        is_position_tpsl: false,
+    });
+
+    let stored = store.get("cloid-early-1").expect("order stored");
+    assert_eq!(stored.average_fill_price, Some(2_500.0));
+}
+
+#[test]
+fn post_53c2a2c_validation_rejects_negative_min_apr_and_extreme_spread_bounds() {
+    use deun_lib::strategy::rotation::params::RotationParams;
+    use deun_lib::strategy::{validate_params, SpreadParams};
+
+    let mut rp = RotationParams { min_apr_pct: -1.0, ..Default::default() };
+    assert!(rp.validate().is_err(), "negative min_apr_pct must be rejected");
+    rp.min_apr_pct = 0.0;
+    assert!(rp.validate().is_ok(), "zero min_apr_pct must be accepted");
+
+    let mut sp = SpreadParams { leg_slippage_bps: 5_000.0, ..Default::default() };
+    assert!(validate_params(&sp, "spread", "manual").is_err());
+    sp.leg_slippage_bps = 20.0;
+    sp.max_price_diff_bps = 20_000.0;
+    assert!(validate_params(&sp, "spread", "manual").is_err());
+    sp.max_price_diff_bps = 500.0;
+    sp.cooldown_sec = 7_200.0;
+    assert!(validate_params(&sp, "spread", "manual").is_err());
+}

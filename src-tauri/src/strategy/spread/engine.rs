@@ -1103,6 +1103,8 @@ pub(crate) async fn execute(
             .await;
             let total_fill_a = fill_a + outcome.fill_a.map(|(q, _)| q).unwrap_or(0.0);
             let total_fill_b = fill_b + outcome.fill_b.map(|(q, _)| q).unwrap_or(0.0);
+            eff_fill_a = total_fill_a;
+            eff_fill_b = total_fill_b;
             matched = total_fill_a.min(total_fill_b);
             triggered_rescue = outcome.triggered;
             rescue_fill_a = outcome.fill_a;
@@ -1185,7 +1187,7 @@ pub(crate) async fn execute(
             format!("[未成交] 策略 {} 本轮双腿均未成交", inst.display_tag()),
         );
     }
-    if (zero_fill_miss || (!is_closing && triggered_rescue && matched == 0.0))
+    if zero_fill_miss
         && reconcile_snapshot_ok
         && reconcile_recovered
     {

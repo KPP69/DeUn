@@ -862,14 +862,25 @@ pub async fn place_order(deps: &ExecDeps, mut intent: PlaceIntent) -> Result<Ord
         aligned_trigger_px.is_some() && intent.origin.starts_with("protect:"),
         now,
     );
-    if let Err(dup) = deps
-        .orders
-        .try_insert_if_no_unresolved_duplicate(info.clone(), aligned_price_f64)
     {
-        return Err(format!(
-            "存在未确认订单 {}（相同账户/标的/方向/数量/价格），请先查询或对账，禁止重复提交",
-            crate::core::util::short_id(&dup)
-        ));
+        let _cfg_guard = crate::strategy::strategy_cfg_lock();
+        let still_same_adapter = deps
+            .sync
+            .adapter(&intent.account_id)
+            .as_ref()
+            .is_some_and(|cur| Arc::ptr_eq(cur, &adapter));
+        if !still_same_adapter {
+            return Err("账户连接已变更或已断开，请重试下单".to_string());
+        }
+        if let Err(dup) = deps
+            .orders
+            .try_insert_if_no_unresolved_duplicate(info.clone(), aligned_price_f64)
+        {
+            return Err(format!(
+                "存在未确认订单 {}（相同账户/标的/方向/数量/价格），请先查询或对账，禁止重复提交",
+                crate::core::util::short_id(&dup)
+            ));
+        }
     }
 
     // Only pin the stream temporarily when it is currently stale/cold;

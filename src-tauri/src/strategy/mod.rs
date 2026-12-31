@@ -534,7 +534,7 @@ pub(crate) fn store_strategies(db: &DataEngine, list: &[StrategyInstance]) -> Re
     db.set_setting(SETTINGS_KEY, &raw)
 }
 
-fn validate_params(p: &SpreadParams, kind: &str, mode: &str) -> Result<(), String> {
+pub fn validate_params(p: &SpreadParams, kind: &str, mode: &str) -> Result<(), String> {
     for (v, name) in [
         (p.midline_bps, "中线"),
         (p.upper_bps, "上轨"),
@@ -560,8 +560,8 @@ fn validate_params(p: &SpreadParams, kind: &str, mode: &str) -> Result<(), Strin
             return Err(format!("{name} 必须是有限数值"));
         }
     }
-    if p.max_price_diff_bps < 0.0 {
-        return Err("最大价差保护不能小于 0".to_string());
+    if !(0.0..=10_000.0).contains(&p.max_price_diff_bps) {
+        return Err("最大价差保护必须在 0 ~ 10000 bps 之间".to_string());
     }
     if p.upper_bps < 0.0 {
         return Err("上轨不能小于 0".to_string());
@@ -595,11 +595,13 @@ fn validate_params(p: &SpreadParams, kind: &str, mode: &str) -> Result<(), Strin
     if !(0.0..=1.0).contains(&p.inventory_floor_frac) {
         return Err("偏移起点必须在 0 到 1 之间".to_string());
     }
-    if p.leg_slippage_bps < 0.0 || p.hedge_slippage_bps < 0.0 {
-        return Err("滑点保护不能小于 0".to_string());
+    if !(0.0..=1_000.0).contains(&p.leg_slippage_bps)
+        || !(0.0..=1_000.0).contains(&p.hedge_slippage_bps)
+    {
+        return Err("滑点保护必须在 0 ~ 1000 bps 之间".to_string());
     }
-    if p.cooldown_sec < 0.0 {
-        return Err("冷却时间不能小于 0".to_string());
+    if !(0.0..=3_600.0).contains(&p.cooldown_sec) {
+        return Err("冷却时间必须在 0 ~ 3600 秒之间".to_string());
     }
     if p.auto_min_upper_bps < 0.0 {
         return Err("上轨门槛不能小于 0".to_string());

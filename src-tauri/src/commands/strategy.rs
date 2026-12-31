@@ -455,8 +455,8 @@ pub async fn set_strategy_enabled(
             let bg_state = Arc::clone(state.inner());
             let bg_inst = inst.clone();
             let bg_id = id.clone();
-            tokio::spawn(async move {
-                let bg_guard = crate::strategy::runtime::acquire_strategy_round_lock_with_barrier(
+            let bg_handle = tauri::async_runtime::spawn(async move {
+                let Some(bg_guard) = crate::strategy::runtime::acquire_strategy_round_lock_with_barrier(
                     &bg_id,
                     &bg_state.bus,
                     "停用策略后台收尾",
@@ -464,7 +464,13 @@ pub async fn set_strategy_enabled(
                     Some(&bg_state.runner_shutdown),
                 )
                 .await
-                .into_guard();
+                .into_guard()
+                else {
+                    tracing::warn!(
+                        "[set_strategy_enabled] background cleanup skipped for {bg_id}: round lock timed out or shutting down"
+                    );
+                    return;
+                };
                 if !is_strategy_still_disabled(&bg_state.db, &bg_id, control_epoch) {
                     drop(bg_guard);
                     return;
@@ -515,6 +521,11 @@ pub async fn set_strategy_enabled(
                     ),
                 );
             });
+            {
+                let mut tasks = crate::core::util::lock_recover(&state.background_tasks);
+                tasks.retain(|h| !h.inner().is_finished());
+                tasks.push(bg_handle);
+            }
             state.bus.log(
                 "warn",
                 "策略",

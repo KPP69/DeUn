@@ -182,6 +182,7 @@ impl PopdexAdapter {
                             return crate::venues::common::WsLivePatch::Skip;
                         }
                         self.reconcile.note_ws_position_snapshot(&self.account_id, recv);
+                        self.orders.note_snapshot(&self.account_id, recv);
                         let (eq, avail, pnl_sum, positions) = {
                             let mut snap = crate::core::util::lock_recover(&self.snapshot);
                             for upd in &parsed {
@@ -242,7 +243,6 @@ impl PopdexAdapter {
                             crate::venues::common::WsLivePatch::Publish(Box::new(live))
                         }
                     });
-                    self.orders.note_snapshot(&self.account_id, recv);
                 } else {
                     self.note_ws_heartbeat();
                 }

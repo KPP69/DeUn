@@ -304,20 +304,32 @@ impl OrderStore {
     /// persist terminal orders to SQLite, and cap terminal orders in RAM.
     /// Must be called without holding `self.core` lock.
     fn after_order_change(&self, order: &OrderInfo) {
-        if !order.order_id.is_empty() {
+        let mut effective_order = order.clone();
+        if !effective_order.order_id.is_empty() {
             self.migrate_fill_watermark(
-                &order.account_id,
-                &order.client_order_id,
-                &order.order_id,
+                &effective_order.account_id,
+                &effective_order.client_order_id,
+                &effective_order.order_id,
             );
-            if order.client_order_id != order.order_id {
-                self.migrate_early_fills(
-                    &order.account_id,
-                    &order.client_order_id,
-                    &order.order_id,
-                );
+            if effective_order.client_order_id != effective_order.order_id {
+                if let Some(vwap) = self.migrate_early_fills(
+                    &effective_order.account_id,
+                    &effective_order.client_order_id,
+                    &effective_order.order_id,
+                ) {
+                    if effective_order.average_fill_price.is_none() {
+                        effective_order.average_fill_price = Some(vwap);
+                        let mut core = crate::core::util::write_recover(&self.core);
+                        if let Some(stored) = core.orders.get_mut(&effective_order.client_order_id) {
+                            if stored.average_fill_price.is_none() {
+                                stored.average_fill_price = Some(vwap);
+                            }
+                        }
+                    }
+                }
             }
         }
+        let order = &effective_order;
         if self.has_notifiers.load(std::sync::atomic::Ordering::Acquire) {
             let mut e = crate::core::util::lock_recover(&self.ephemeral);
             if order.status.is_terminal() {
@@ -766,7 +778,8 @@ impl OrderStore {
                     || (is_term && self.db.is_some())
                     || self.has_notifiers.load(std::sync::atomic::Ordering::Acquire)
                     || (!info.order_id.is_empty()
-                        && self.has_watermarks.load(std::sync::atomic::Ordering::Acquire));
+                        && (self.has_watermarks.load(std::sync::atomic::Ordering::Acquire)
+                            || self.has_fills.load(std::sync::atomic::Ordering::Acquire)));
                 let prev_owner = core
                     .orders
                     .get(&info.client_order_id)
@@ -1370,8 +1383,7 @@ impl OrderStore {
                     {
                         continue;
                     }
-                    let lo_ord = since_ms.saturating_sub(2_000);
-                    if o.created_at < lo_ord || o.created_at > hi_ord {
+                    if o.created_at < since_ms || o.created_at > hi_ord {
                         continue;
                     }
                 }
@@ -1390,7 +1402,7 @@ impl OrderStore {
         if order_expected_qty.is_empty() && oid_to_cloid.is_empty() {
             return None;
         }
-        let lo = since_ms;
+        let lo = since_ms.saturating_sub(2_000);
         let hi = until_ms.saturating_add(5_000);
         let mut matched = 0usize;
         let mut total = 0.0_f64;
@@ -1633,16 +1645,17 @@ impl OrderStore {
     /// W2-1: Migrate WS fills that arrived under `order_id` or `{account_id}:oid:{order_id}`
     /// before `(account_id, order_id) <-> cloid` was bound, and purge any superseded `local:*`
     /// synthetic rows from both RAM and SQLite.
-    fn migrate_early_fills(&self, account_id: &str, cloid: &str, order_id: &str) {
+    fn migrate_early_fills(&self, account_id: &str, cloid: &str, order_id: &str) -> Option<f64> {
         if order_id.is_empty() || cloid.is_empty() || cloid == order_id {
-            return;
+            return None;
         }
         if !self.has_fills.load(std::sync::atomic::Ordering::Acquire) {
-            return;
+            return None;
         }
         let candidates = [order_id.to_string(), format!("{account_id}:oid:{order_id}")];
         let mut migrated_real: Vec<TradeInfo> = Vec::new();
         let mut purged_old_keys: Vec<String> = Vec::new();
+        let mut migrated_vwap: Option<f64> = None;
         {
             let mut ledger = crate::core::util::write_recover(&self.fills);
             let mut total_rows = self
@@ -1701,6 +1714,20 @@ impl OrderStore {
                     entry.push(f);
                     total_rows = total_rows.saturating_add(1);
                 }
+                let mut qty_sum = 0.0_f64;
+                let mut notional_sum = 0.0_f64;
+                for f in entry.iter() {
+                    if f.quantity.is_finite() && f.quantity > 0.0 && f.price.is_finite() && f.price > 0.0 {
+                        qty_sum += f.quantity;
+                        notional_sum += f.quantity * f.price;
+                    }
+                }
+                if qty_sum > 0.0 && notional_sum.is_finite() {
+                    let vwap = notional_sum / qty_sum;
+                    if vwap.is_finite() && vwap > 0.0 {
+                        migrated_vwap = Some(vwap);
+                    }
+                }
                 self.total_fill_rows
                     .store(total_rows, std::sync::atomic::Ordering::Release);
             }
@@ -1713,6 +1740,7 @@ impl OrderStore {
                 db.save_trade_fills(&old_key, true, &[]);
             }
         }
+        migrated_vwap
     }
 
     pub fn record_synthetic_fill(&self, cloid: &str, fill: TradeInfo) {

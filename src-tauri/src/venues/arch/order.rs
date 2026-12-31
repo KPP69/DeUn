@@ -6,7 +6,7 @@ use async_trait::async_trait;
 use serde_json::Value;
 
 use super::catalog::{
-    atoms_per_lot_to_usd, lots_to_qty, qty_to_lots, usd_to_atoms, usd_to_atoms_per_lot,
+    atoms_per_lot_to_usd, lots_to_qty, qty_to_lots, usd_to_atoms,
     usd_to_atoms_per_lot_directional, ArchMarketSpec,
 };
 use super::sign::{
@@ -299,20 +299,22 @@ pub(crate) fn parse_place_order_response(
                 .or_else(|| parse_u64_value(&f["lots"]))
                 .unwrap_or(0);
             let px_atoms = parse_u64_value(&f["price"]).unwrap_or(0);
-            if lots > 0 && px_atoms > 0 {
-                let lots_i64 = i64::try_from(lots).map_err(|_| {
-                    VenueError::UnknownOutcome(format!("Arch 成交 lots 超出 i64 范围：{lots}"))
-                })?;
-                let qty = lots_to_qty(lots_i64, spec.lots_per_unit);
-                let px = atoms_per_lot_to_usd(px_atoms, spec.lots_per_unit, collateral_decimals);
+            if lots > 0 {
                 filled_lots = filled_lots.checked_add(lots).ok_or_else(|| {
                     VenueError::UnknownOutcome(format!("Arch 累计成交 lots 溢出：{filled_lots} + {lots}"))
                 })?;
-                if qty.is_finite() && qty > 0.0 && px.is_finite() && px > 0.0 {
-                    let prod = qty * px;
-                    if prod.is_finite() {
-                        notional_sum += prod;
-                        priced_qty += qty;
+                if px_atoms > 0 {
+                    let lots_i64 = i64::try_from(lots).map_err(|_| {
+                        VenueError::UnknownOutcome(format!("Arch 成交 lots 超出 i64 范围：{lots}"))
+                    })?;
+                    let qty = lots_to_qty(lots_i64, spec.lots_per_unit);
+                    let px = atoms_per_lot_to_usd(px_atoms, spec.lots_per_unit, collateral_decimals);
+                    if qty.is_finite() && qty > 0.0 && px.is_finite() && px > 0.0 {
+                        let prod = qty * px;
+                        if prod.is_finite() {
+                            notional_sum += prod;
+                            priced_qty += qty;
+                        }
                     }
                 }
             }
@@ -592,15 +594,22 @@ impl ExchangeAdapter for ArchAdapter {
                     "触发价必须为大于 0 的有限数".to_string(),
                 ));
             }
-            let trigger_price = usd_to_atoms_per_lot(trig_usd, spec.lots_per_unit, decimals)
+            let above = trigger_above_direction(req.tpsl.as_deref(), is_buy)
                 .map_err(VenueError::rejected)?;
+            // Round conservatively toward earlier protection trigger:
+            // when triggering on price rising (`above == true`), floor; when falling (`above == false`), ceil.
+            let trigger_price = usd_to_atoms_per_lot_directional(
+                trig_usd,
+                spec.lots_per_unit,
+                decimals,
+                !above,
+            )
+            .map_err(VenueError::rejected)?;
             if trigger_price == 0 {
                 return Err(VenueError::rejected(
                     "触发价低于 Arch 最小原子刻度（取整为 0），已拒绝".to_string(),
                 ));
             }
-            let above = trigger_above_direction(req.tpsl.as_deref(), is_buy)
-                .map_err(VenueError::rejected)?;
             let trig_is_mkt = req.trigger_is_market.or(req.is_market).unwrap_or(true);
             let trig_limit_px = resolve_arch_trigger_limit_price(trig_is_mkt, limit_px_atoms)
                 .map_err(VenueError::rejected)?;

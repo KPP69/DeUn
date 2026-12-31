@@ -244,4 +244,45 @@ describe("Wave 1-7 & Wave 6 frontend audit remediation regressions", () => {
     expect(closeSrc).toContain("onConfirm={confirm}");
     expect(closeSrc).not.toContain("onConfirm={() => void confirm()}");
   });
+
+  it("7. PairSignalPanel tierBadge distinguishes pending entry from holding & StrategyRecordsSection handles 2-leg closes", async () => {
+    const { tierBadge } = await import("../components/strategy/PairSignalPanel");
+    expect(
+      tierBadge({
+        strategyId: "s1",
+        strategyName: "test",
+        kind: "spread",
+        mode: "manual",
+        symbol: "BTC",
+        tier: "P",
+        statusLabel: "挂单中",
+        actionableNow: false,
+        scoreUsdPerHour: 0,
+      } as never),
+    ).toEqual({ label: "挂单中", tone: "info" });
+
+    expect(
+      tierBadge({
+        strategyId: "s1",
+        strategyName: "test",
+        kind: "spread",
+        mode: "manual",
+        symbol: "BTC",
+        tier: "P",
+        statusLabel: "持仓中",
+        actionableNow: false,
+        scoreUsdPerHour: 0,
+      } as never),
+    ).toEqual({ label: "持仓中", tone: "up" });
+
+    const recSrc = readSrc("src/components/trading/StrategyRecordsSection.tsx");
+    expect(recSrc).toContain('r.closeReason === "orphan_flatten" || r.closeReason === "signal_close_partial"');
+
+    const hookSrc = readSrc("src/hooks/useStrategies.ts");
+    expect(hookSrc).toContain("if (toggleAct.activeKey === v.id) return;");
+    expect(hookSrc).toContain("if (deleteAct.activeKey === v.id) return;");
+
+    const pkg = readSrc("package.json");
+    expect(pkg).not.toContain("@tauri-apps/plugin-opener");
+  });
 });

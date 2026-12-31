@@ -50,7 +50,11 @@ const isUnfeasibleCandidate = (c: ArbiterCandidate) => {
 };
 
 export function tierBadge(c: ArbiterCandidate): { label: string; tone: "up" | "info" | "warn" | "down" | "neutral" } {
-  if (c.tier === "P") return { label: "持仓中", tone: "up" };
+  if (c.tier === "P") {
+    return c.statusLabel === "挂单中"
+      ? { label: "挂单中", tone: "info" }
+      : { label: "持仓中", tone: "up" };
+  }
   if (c.tier === "A") {
     const label = c.statusLabel || (c.actionableNow ? "可开仓" : "达标待触发");
     return { label, tone: c.actionableNow ? "up" : "info" };

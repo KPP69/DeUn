@@ -1695,8 +1695,12 @@ pub(crate) fn resolve_auto_with_master(
 
     let mut best_ready: Option<(f64, CachedReadyEntry, StrategyInstance, signal::EvaluateDetail, String)> = None;
     for item in ready_list {
+        let base_a = crate::core::symbol::normalize_base_symbol(&item.cand.symbol_a);
+        let base_b = crate::core::symbol::normalize_base_symbol(&item.cand.symbol_b);
         if claimed.contains(&(inst.leg_a.account_id.clone(), item.cand.symbol_a.clone()))
+            || claimed.contains(&(inst.leg_a.account_id.clone(), base_a))
             || claimed.contains(&(inst.leg_b.account_id.clone(), item.cand.symbol_b.clone()))
+            || claimed.contains(&(inst.leg_b.account_id.clone(), base_b))
         {
             continue;
         }

@@ -4509,14 +4509,15 @@ async fn run_close(
             filled_b,
             avg_b,
         } => {
-            // W4: Preserve realized PnL of any leg that already closed before transitioning to Reconciling.
+            // W4: Preserve realized PnL & 1-leg equivalent notional/fee of any leg that already closed before Reconciling.
             let (ea_opt, eb_opt) = observe_leg_entry_prices(deps, inst, sym_a, sym_b);
-            let mut partial_notional = 0.0_f64;
+            let mut notional_a = 0.0_f64;
+            let mut notional_b = 0.0_f64;
             let mut partial_pnl = 0.0_f64;
             let long_a = state.direction == Some(DirectionChoice::LongAShortB);
             if filled_a.is_finite() && filled_a > 0.0 {
                 if let Some(px_a) = avg_a.filter(|p| p.is_finite() && *p > 0.0) {
-                    partial_notional += filled_a * px_a;
+                    notional_a = filled_a * px_a;
                     if let Some(entry_a) = ea_opt.filter(|p| p.is_finite() && *p > 0.0) {
                         partial_pnl += if long_a {
                             (px_a - entry_a) * filled_a
@@ -4528,7 +4529,7 @@ async fn run_close(
             }
             if filled_b.is_finite() && filled_b > 0.0 {
                 if let Some(px_b) = avg_b.filter(|p| p.is_finite() && *p > 0.0) {
-                    partial_notional += filled_b * px_b;
+                    notional_b = filled_b * px_b;
                     if let Some(entry_b) = eb_opt.filter(|p| p.is_finite() && *p > 0.0) {
                         partial_pnl += if long_a {
                             (entry_b - px_b) * filled_b
@@ -4538,8 +4539,16 @@ async fn run_close(
                     }
                 }
             }
+            let partial_notional = 0.5 * (notional_a + notional_b);
+            let caps = venue_post_only_caps(&inst.leg_a.exchange_id, &inst.leg_b.exchange_id);
+            let fallback_fee_bps = fallback_round_trip_fee_bps_with_caps(fees_a, fees_b, caps);
+            let partial_fee = if partial_notional.is_finite() && partial_notional > 0.0 && fallback_fee_bps.is_finite() && fallback_fee_bps > 0.0 {
+                partial_notional * (fallback_fee_bps / 10_000.0)
+            } else {
+                0.0
+            };
             if partial_notional > 0.0 || partial_pnl != 0.0 {
-                accumulate_closed_tranche(state, partial_notional, 0.0, partial_pnl);
+                accumulate_closed_tranche(state, partial_notional, partial_fee, partial_pnl);
             }
             cache.with_slot_mut(&inst.id, reset_close_maker_state);
             let (s_next, _) = step(

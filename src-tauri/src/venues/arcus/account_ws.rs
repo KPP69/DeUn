@@ -237,10 +237,11 @@ impl ArcusAdapter {
                 self.reconcile.note_ws_position_snapshot(&self.account_id, recv);
                 let mut cur = self.snapshot.lock().unwrap_or_else(|e| e.into_inner());
                 if !is_snapshot {
-                    let mut prune_zero = |p: &Value| {
+                    let mut prune_zero = |p: &Value, fallback_key: Option<&str>| {
                         let sym = p["marketDisplayName"]
                             .as_str()
                             .or_else(|| p["market"].as_str())
+                            .or(fallback_key)
                             .unwrap_or("");
                         if !sym.is_empty()
                             && parse_finite_f64(&p["size"]).is_some_and(|sz| sz.abs() == 0.0)
@@ -249,12 +250,12 @@ impl ArcusAdapter {
                         }
                     };
                     if let Some(pos_map) = contents["positions"].as_object() {
-                        for p in pos_map.values() {
-                            prune_zero(p);
+                        for (k, p) in pos_map.iter() {
+                            prune_zero(p, Some(k.as_str()));
                         }
                     } else if let Some(arr) = contents["positions"].as_array() {
                         for p in arr {
-                            prune_zero(p);
+                            prune_zero(p, None);
                         }
                     }
                     for next in &snap.positions {

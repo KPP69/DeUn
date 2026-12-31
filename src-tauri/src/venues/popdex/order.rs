@@ -704,6 +704,7 @@ impl ExchangeAdapter for PopdexAdapter {
             align_popdex_qty(req.quantity, spec.step_size).map_err(VenueError::rejected)?;
         let qty_u256 = f64_to_u256_18(aligned_qty).map_err(VenueError::rejected)?;
 
+        let mut aligned_trigger_px_opt: Option<f64> = None;
         let (calldata, aligned_px_opt) = if let Some(raw_trigger_px) =
             validate_popdex_trigger_inputs(req.trigger_px, &order_type_lower)
                 .map_err(VenueError::rejected)?
@@ -716,6 +717,7 @@ impl ExchangeAdapter for PopdexAdapter {
                 req.tpsl.as_deref(),
             )
             .map_err(VenueError::rejected)?;
+            aligned_trigger_px_opt = Some(aligned_trigger_px);
             let (exec_px, ref_px) = if is_market_exec {
                 (0.0, aligned_trigger_px)
             } else {
@@ -863,7 +865,7 @@ impl ExchangeAdapter for PopdexAdapter {
                     status: info.status,
                     reduce_only: req.reduce_only,
                     ts: info.updated_at,
-                    trigger_px: req.trigger_px,
+                    trigger_px: aligned_trigger_px_opt.or(req.trigger_px),
                     tpsl: req.tpsl,
                     is_position_tpsl: false,
                 });
@@ -886,7 +888,7 @@ impl ExchangeAdapter for PopdexAdapter {
                 status: info.status,
                 reduce_only: req.reduce_only,
                 ts: info.updated_at,
-                trigger_px: req.trigger_px,
+                trigger_px: aligned_trigger_px_opt.or(req.trigger_px),
                 tpsl: req.tpsl,
                 is_position_tpsl: false,
             }),
