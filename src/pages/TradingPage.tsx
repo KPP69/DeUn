@@ -125,7 +125,6 @@ export default function TradingPage() {
       data.strategyRecords.length,
       data.fillsLoaded,
       data.fills.length,
-      data.todaySummary,
     ],
   );
 

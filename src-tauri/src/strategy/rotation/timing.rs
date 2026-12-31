@@ -200,9 +200,15 @@ impl BasisMidlineRing {
         }
         let stats = self.stats(now_ms);
         let waited_sec = ((now_ms - wait_started_ms).max(0) as f64) / 1000.0;
-        let timeout_sec = timing_timeout_min.max(0.0) * 60.0;
+        let timeout_sec = if timing_timeout_min.is_finite() {
+            timing_timeout_min.max(0.0) * 60.0
+        } else if timing_timeout_min.is_infinite() && timing_timeout_min.is_sign_positive() {
+            f64::INFINITY
+        } else {
+            30.0 * 60.0
+        };
 
-        if entry_edge_bps <= 0.0 {
+        if entry_edge_bps.is_finite() && entry_edge_bps <= 0.0 {
             return TimingDecision::Execute {
                 edge_bps: 0.0,
                 reason: "基差门槛为 0，立即执行",
@@ -223,6 +229,18 @@ impl BasisMidlineRing {
             };
         }
         if !stats.is_warm {
+            if !current_basis_bps.is_finite() {
+                if timeout_sec <= 0.0 || waited_sec >= timeout_sec {
+                    return TimingDecision::TimeoutExecute {
+                        waited_sec,
+                        edge_bps: None,
+                    };
+                }
+                return TimingDecision::Wait {
+                    edge_bps: 0.0,
+                    needed_bps: entry_edge_bps,
+                };
+            }
             // Cold-start adverse-basis guard: avoid opening blindly into a strongly unfavorable
             // spread before history warms up, while keeping neutral/favorable opens fast.
             let adverse_bps = if long_a_short_b {
@@ -230,7 +248,7 @@ impl BasisMidlineRing {
             } else {
                 current_basis_bps
             };
-            if current_basis_bps.is_finite() && adverse_bps > COLD_START_MAX_ADVERSE_BASIS_BPS {
+            if adverse_bps > COLD_START_MAX_ADVERSE_BASIS_BPS {
                 if timeout_sec <= 0.0 || waited_sec >= timeout_sec {
                     return TimingDecision::TimeoutExecute {
                         waited_sec,
@@ -291,7 +309,13 @@ impl BasisMidlineRing {
     ) -> TimingDecision {
         let stats = self.stats(now_ms);
         let waited_sec = ((now_ms - wait_started_ms).max(0) as f64) / 1000.0;
-        let timeout_sec = timing_timeout_min.max(0.0) * 60.0;
+        let timeout_sec = if timing_timeout_min.is_finite() {
+            timing_timeout_min.max(0.0) * 60.0
+        } else if timing_timeout_min.is_infinite() && timing_timeout_min.is_sign_positive() {
+            f64::INFINITY
+        } else {
+            30.0 * 60.0
+        };
 
         if exit_edge_bps <= 0.0 || !stats.is_warm || !stats.is_fresh {
             return TimingDecision::Execute {

@@ -145,17 +145,36 @@ fn build_shared_client() -> reqwest::Client {
 
 /// Strip query/fragment (`?...`, `#...`) and `userinfo@` from the portion
 /// of a URL following `://`, returning `(clean_authority, path)`.
+fn looks_like_unencoded_userinfo(segment: &str) -> bool {
+    if segment.starts_with('[') {
+        return false;
+    }
+    let Some((_, right)) = segment.split_once(':') else {
+        return false;
+    };
+    right.is_empty() || !right.bytes().all(|b| b.is_ascii_digit())
+}
+
 fn redact_url_after_scheme(after_scheme: &str) -> (&str, &str) {
     let without_qf = after_scheme.split(['?', '#']).next().unwrap_or(after_scheme);
     let (authority, path) = match without_qf.find('/') {
         Some(idx) => (&without_qf[..idx], &without_qf[idx..]),
         None => (without_qf, ""),
     };
-    let clean_authority = match authority.rfind('@') {
-        Some(at) => &authority[at + 1..],
-        None => authority,
-    };
-    (clean_authority, path)
+    if let Some(at) = authority.rfind('@') {
+        return (&authority[at + 1..], path);
+    }
+    if looks_like_unencoded_userinfo(authority) {
+        if let Some(at) = after_scheme.rfind('@') {
+            let after_at = &after_scheme[at + 1..];
+            let host_and_path = after_at.split(['?', '#']).next().unwrap_or(after_at);
+            return match host_and_path.find('/') {
+                Some(idx) => (&host_and_path[..idx], &host_and_path[idx..]),
+                None => (host_and_path, ""),
+            };
+        }
+    }
+    (authority, path)
 }
 
 /// Redact credentials (`userinfo@`) and query/fragment (`?...`, `#...`) from

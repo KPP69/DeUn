@@ -627,7 +627,9 @@ export function useTradingData(activeSegment: TradingSegment = "positions") {
       setRecords((prev) => mergeRestRecords(prev, restRecords, wsLatestByKey, wsSeenAt, pollStartedAt));
     }
     if (shouldApplyRestFills(pollStartedAt, lastWsFillTriggerAtRef.current)) {
-      fillsGenRef.current += 1;
+      if (restFills !== null || restStratRecs !== null) {
+        fillsGenRef.current += 1;
+      }
       if (restFillsError !== undefined) setFillsError(restFillsError);
       if (restStratError !== undefined) setStrategyRecordsError(restStratError);
       if (restSummary !== null) {

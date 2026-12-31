@@ -298,16 +298,17 @@ pub fn run() {
                     let poll_proxy = || async {
                         #[cfg(windows)]
                         {
-                            tokio::task::spawn_blocking(crate::net::proxy::refresh_cached_proxy)
+                            tokio::task::spawn_blocking(crate::net::proxy::resolve_proxy)
                                 .await
                                 .ok()
                         }
                         #[cfg(not(windows))]
                         {
-                            Some(crate::net::proxy::refresh_cached_proxy())
+                            Some(crate::net::proxy::resolve_proxy())
                         }
                     };
                     let initial = poll_proxy().await.flatten();
+                    crate::net::proxy::set_cached_proxy(initial.clone());
                     let mut watcher = crate::net::proxy::OsProxyWatcherState::new(initial);
                     let started = std::time::Instant::now();
                     let mut tick = tokio::time::interval(Duration::from_secs(3));
@@ -323,6 +324,7 @@ pub fn run() {
                                 };
                                 let now_ms = started.elapsed().as_millis() as u64;
                                 if let Some(switched) = watcher.observe(current, now_ms) {
+                                    crate::net::proxy::set_cached_proxy(switched.clone());
                                     let st = state.clone();
                                     let label = crate::net::proxy::format_os_proxy_label(
                                         switched.as_deref(),

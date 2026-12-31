@@ -73,6 +73,7 @@ export default function StrategyPage() {
   const handleAnalyzePair = async (
     pairId: string, initialTab: SignalTabKey = "arbiter", focusSymbol: string | null = null, isRefresh = false,
   ) => {
+    if (manualAnalyzeInFlightRef.current > 0) return;
     const reqId = ++analyzeReqIdRef.current;
     manualAnalyzeInFlightRef.current += 1;
     try {

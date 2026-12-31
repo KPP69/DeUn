@@ -2,6 +2,7 @@ import { useShallow } from "zustand/react/shallow";
 import { Suspense, lazy, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 const AccountModal = lazy(() => import("../components/AccountModal"));
 import PageState from "../components/PageState";
+import StalePollBanner from "../components/ui/StalePollBanner";
 import {
   Badge,
   Button,
@@ -365,6 +366,7 @@ export default function AccountPage() {
       </PageState>
     ) : (
       <div>
+        {listError && <StalePollBanner error={listError} onRetry={() => void fetchAll()} />}
         <AccountSummaryStrip accounts={accounts} />
         <DataTable headers={HEADERS} minWidth={900} colWidths={COL_WIDTHS}>
           {accounts.map((a) => (

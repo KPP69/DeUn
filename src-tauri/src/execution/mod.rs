@@ -1331,6 +1331,14 @@ fn tpsl_leg_active(st: OrderStatus) -> bool {
     )
 }
 
+/// Complete check for atomic OCO TP/SL pairs: either both legs are active/resting,
+/// or one leg immediately filled and the venue's OCO engine canceled/expired its sibling.
+pub(crate) fn tpsl_pair_complete(sl: OrderStatus, tp: OrderStatus) -> bool {
+    (tpsl_leg_active(sl) && tpsl_leg_active(tp))
+        || (sl == OrderStatus::Filled && matches!(tp, OrderStatus::Canceled | OrderStatus::Expired))
+        || (tp == OrderStatus::Filled && matches!(sl, OrderStatus::Canceled | OrderStatus::Expired))
+}
+
 async fn confirm_order_if_pending(
     deps: &ExecDeps,
     adapter: &dyn ExchangeAdapter,
@@ -1525,6 +1533,27 @@ pub async fn flatten_leg_ladder(
     exec: &ExecDeps,
     params: &FlattenLegParams<'_>,
 ) -> Result<OrderInfo, String> {
+    flatten_leg_ladder_detailed(exec, params)
+        .await
+        .map_err(|e| e.message)
+}
+
+/// Structured error from a reduce-only IOC flatten ladder, preserving any partial
+/// fill achieved before a later step hit minimum-notional rejection or exhausted steps.
+#[derive(Debug, Clone)]
+pub struct FlattenAttemptErr {
+    pub message: String,
+    pub filled_qty: f64,
+    pub remaining_qty: f64,
+    pub min_notional_rejected: bool,
+}
+
+/// Same as [`flatten_leg_ladder`] but preserves partial-fill accounting on error
+/// so rescue fallbacks never reuse stale pre-partial-fill quantities.
+pub async fn flatten_leg_ladder_detailed(
+    exec: &ExecDeps,
+    params: &FlattenLegParams<'_>,
+) -> Result<OrderInfo, FlattenAttemptErr> {
     let base = clamp_slippage_bps(params.base_slippage_bps);
     let ladder = [
         base,
@@ -1532,7 +1561,7 @@ pub async fn flatten_leg_ladder(
         (base + 20.0).min(80.0),
         80.0,
     ];
-    flatten_leg_with_steps(exec, params, &ladder).await
+    flatten_leg_with_steps_detailed(exec, params, &ladder).await
 }
 
 /// Parameterized reduce-only IOC flatten ladder.
@@ -1545,6 +1574,18 @@ pub async fn flatten_leg_with_steps(
     params: &FlattenLegParams<'_>,
     slippage_steps_bps: &[f64],
 ) -> Result<OrderInfo, String> {
+    flatten_leg_with_steps_detailed(exec, params, slippage_steps_bps)
+        .await
+        .map_err(|e| e.message)
+}
+
+/// Detailed variant of [`flatten_leg_with_steps`] returning [`FlattenAttemptErr`]
+/// so callers know the exact `filled_qty` and `remaining_qty` when a later step fails.
+pub async fn flatten_leg_with_steps_detailed(
+    exec: &ExecDeps,
+    params: &FlattenLegParams<'_>,
+    slippage_steps_bps: &[f64],
+) -> Result<OrderInfo, FlattenAttemptErr> {
     let FlattenLegParams {
         account_id,
         exchange_id,
@@ -1597,12 +1638,18 @@ pub async fn flatten_leg_with_steps(
                         .unwrap_or(0.0);
                 }
                 if !info.status.is_terminal() {
-                    return Err(format!(
-                        "敞口补平第 {} bps 档返回{}（{}），停止加档等待对账",
-                        slip_bps,
-                        info.status.label_zh(),
-                        crate::core::util::short_id(&info.client_order_id)
-                    ));
+                    let rem_now = remaining_dec.to_f64().unwrap_or(0.0);
+                    return Err(FlattenAttemptErr {
+                        message: format!(
+                            "敞口补平第 {} bps 档返回{}（{}），停止加档等待对账",
+                            slip_bps,
+                            info.status.label_zh(),
+                            crate::core::util::short_id(&info.client_order_id)
+                        ),
+                        filled_qty: total_filled,
+                        remaining_qty: rem_now,
+                        min_notional_rejected: false,
+                    });
                 }
                 if info.filled_quantity.is_finite() && info.filled_quantity > 0.0 {
                     total_filled += info.filled_quantity;
@@ -1620,13 +1667,24 @@ pub async fn flatten_leg_with_steps(
                 last_order = Some(info);
                 let rem_now = remaining_dec.to_f64().unwrap_or(0.0);
                 if crate::core::precision::is_order_flat(rem_now, step_size) {
-                    let summary = last_order.ok_or_else(|| "敞口补平缺少订单回报".to_string())?;
+                    let summary = last_order.ok_or_else(|| FlattenAttemptErr {
+                        message: "敞口补平缺少订单回报".to_string(),
+                        filled_qty: total_filled,
+                        remaining_qty: rem_now,
+                        min_notional_rejected: false,
+                    })?;
                     return Ok(finalize_flatten_summary(summary, total_filled, priced_filled, total_notional));
                 }
             }
             Err(e) => {
                 if is_min_notional_rejection(&e) {
-                    return Err(e);
+                    let rem_now = remaining_dec.to_f64().unwrap_or(0.0);
+                    return Err(FlattenAttemptErr {
+                        message: e,
+                        filled_qty: total_filled,
+                        remaining_qty: rem_now,
+                        min_notional_rejected: true,
+                    });
                 }
                 last_err = Some(e);
             }
@@ -1639,12 +1697,17 @@ pub async fn flatten_leg_with_steps(
             return Ok(finalize_flatten_summary(summary, total_filled, priced_filled, total_notional));
         }
     }
-    Err(format!(
-        "敞口补平 {} 档滑点后仍余 {} 未成交（最近错误：{}）",
-        slippage_steps_bps.len(),
-        crate::core::util::fmt_num(rem_final),
-        last_err.unwrap_or_else(|| "IOC 未完全成交".to_string())
-    ))
+    Err(FlattenAttemptErr {
+        message: format!(
+            "敞口补平 {} 档滑点后仍余 {} 未成交（最近错误：{}）",
+            slippage_steps_bps.len(),
+            crate::core::util::fmt_num(rem_final),
+            last_err.unwrap_or_else(|| "IOC 未完全成交".to_string())
+        ),
+        filled_qty: total_filled,
+        remaining_qty: rem_final,
+        min_notional_rejected: false,
+    })
 }
 
 /// Step 2 of the 5-step dust closure: when reducing the heavier leg fails with a
@@ -2051,7 +2114,7 @@ pub async fn place_position_tpsl_pair(
                     sent_at,
                 ),
             );
-            if !tpsl_leg_active(sl_confirmed.status) || !tpsl_leg_active(tp_confirmed.status) {
+            if !tpsl_pair_complete(sl_confirmed.status, tp_confirmed.status) {
                 log(
                     deps,
                     "warn",
@@ -2175,7 +2238,7 @@ pub async fn place_position_tpsl_pair(
         confirm_order_if_pending(deps, adapter.as_ref(), sl_info, sent_at),
         confirm_order_if_pending(deps, adapter.as_ref(), tp_info, sent_at),
     );
-    if !tpsl_leg_active(sl_final.status) || !tpsl_leg_active(tp_final.status) {
+    if !tpsl_pair_complete(sl_final.status, tp_final.status) {
         log(
             deps,
             "warn",
@@ -2650,17 +2713,29 @@ pub async fn cancel_open_orders_for_leg_with_status(
         .collect();
     let attempted = targets.len();
     let futs = targets.into_iter().map(|(order_id, sym)| async move {
-        if let Err(e) = cancel_order(deps, account_id, &order_id, &sym).await {
-            tracing::warn!(
-                account_id = %account_id,
-                symbol = %sym,
-                order_id = %order_id,
-                include_protect,
-                "cancel_open_orders_for_leg failed: {e}"
-            );
-            false
-        } else {
-            true
+        match cancel_order(deps, account_id, &order_id, &sym).await {
+            Ok(info) if info.status.is_terminal() => true,
+            Ok(info) => {
+                tracing::warn!(
+                    account_id = %account_id,
+                    symbol = %sym,
+                    order_id = %order_id,
+                    status = ?info.status,
+                    include_protect,
+                    "cancel_open_orders_for_leg returned non-terminal status"
+                );
+                false
+            }
+            Err(e) => {
+                tracing::warn!(
+                    account_id = %account_id,
+                    symbol = %sym,
+                    order_id = %order_id,
+                    include_protect,
+                    "cancel_open_orders_for_leg failed: {e}"
+                );
+                false
+            }
         }
     });
     let results = futures_util::future::join_all(futs).await;

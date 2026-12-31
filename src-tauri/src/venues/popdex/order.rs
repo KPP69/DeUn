@@ -154,6 +154,37 @@ fn align_popdex_qty(raw_qty: f64, step_size: f64) -> Result<f64, String> {
     Ok(qty)
 }
 
+fn align_popdex_trigger_price(
+    raw_px: f64,
+    tick_size: f64,
+    is_buy: bool,
+    tpsl: Option<&str>,
+) -> Result<f64, String> {
+    if !raw_px.is_finite() || raw_px <= 0.0 {
+        return Err(format!("非法触发价格：{raw_px}"));
+    }
+    let tick = crate::core::precision::to_decimal(tick_size);
+    let aligned = if tick.is_sign_positive() && !tick.is_zero() {
+        crate::core::precision::align_trigger_price(
+            crate::core::precision::to_decimal(raw_px),
+            tick,
+            is_buy,
+            tpsl.unwrap_or("sl"),
+        )
+    } else {
+        crate::core::precision::to_decimal(raw_px)
+    };
+    let px = aligned
+        .to_f64()
+        .ok_or_else(|| format!("无法转换对齐后触发价格：{aligned}"))?;
+    if !px.is_finite() || px <= 0.0 {
+        return Err(format!(
+            "触发价格按最小变动 {tick_size} 对齐后无效（原始 {raw_px}）"
+        ));
+    }
+    Ok(px)
+}
+
 fn align_popdex_price(
     raw_px: f64,
     tick_size: f64,
@@ -679,9 +710,13 @@ impl ExchangeAdapter for PopdexAdapter {
                 .map_err(VenueError::rejected)?
         {
             let is_market_exec = req.trigger_is_market.or(req.is_market).unwrap_or(true);
-            let aligned_trigger_px =
-                align_popdex_price(raw_trigger_px, spec.tick_size, is_buy, is_market_exec)
-                    .map_err(VenueError::rejected)?;
+            let aligned_trigger_px = align_popdex_trigger_price(
+                raw_trigger_px,
+                spec.tick_size,
+                is_buy,
+                req.tpsl.as_deref(),
+            )
+            .map_err(VenueError::rejected)?;
             let (exec_px, ref_px) = if is_market_exec {
                 (0.0, aligned_trigger_px)
             } else {
@@ -856,7 +891,13 @@ impl ExchangeAdapter for PopdexAdapter {
                 tpsl: req.tpsl,
                 is_position_tpsl: false,
             }),
-            Err(_) => {
+            Err(e) => {
+                tracing::warn!(
+                    account_id = %self.account_id,
+                    cloid = %clean_cloid,
+                    tx = %tx_hash,
+                    "PopDEX post-mine REST order query failed: {e}"
+                );
                 self.wake_sync();
                 Ok(Order {
                     order_id: String::new(),
@@ -870,7 +911,7 @@ impl ExchangeAdapter for PopdexAdapter {
                     quantity: aligned_qty,
                     filled_quantity: 0.0,
                     average_fill_price: None,
-                    status: OrderStatus::Submitted,
+                    status: OrderStatus::Unresolved,
                     reduce_only: req.reduce_only,
                     ts: now_ms(),
                     trigger_px: req.trigger_px,

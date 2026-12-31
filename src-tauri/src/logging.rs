@@ -68,19 +68,53 @@ impl RollingWriter {
                 false
             }
         };
-        self.file = crate::portable::open_append_private(&cur).ok();
-        if rotated {
-            self.written = 0;
-            self.next_rotate_after = None;
-        } else {
-            self.written = std::fs::metadata(&cur).map(|m| m.len()).unwrap_or(0);
-            self.next_rotate_after = Some(Instant::now() + ROTATE_RETRY_COOLDOWN);
+        match crate::portable::open_append_private(&cur) {
+            Ok(f) => {
+                self.file = Some(f);
+                if rotated {
+                    self.written = 0;
+                    self.next_rotate_after = None;
+                } else {
+                    self.written = std::fs::metadata(&cur).map(|m| m.len()).unwrap_or(0);
+                    self.next_rotate_after = Some(Instant::now() + ROTATE_RETRY_COOLDOWN);
+                }
+            }
+            Err(e) => {
+                eprintln!("[logging] reopen {cur:?} after rotate failed: {e}");
+                self.file = None;
+                self.next_rotate_after = Some(Instant::now() + ROTATE_RETRY_COOLDOWN);
+            }
+        }
+    }
+
+    fn try_reopen_if_needed(&mut self) {
+        if self.file.is_some() {
+            return;
+        }
+        let can_retry = self
+            .next_rotate_after
+            .is_none_or(|deadline| Instant::now() >= deadline);
+        if !can_retry {
+            return;
+        }
+        let cur = self.dir.join("app.log");
+        match crate::portable::open_append_private(&cur) {
+            Ok(f) => {
+                self.written = std::fs::metadata(&cur).map(|m| m.len()).unwrap_or(0);
+                self.file = Some(f);
+                self.next_rotate_after = None;
+            }
+            Err(e) => {
+                eprintln!("[logging] retry open {cur:?} failed: {e}");
+                self.next_rotate_after = Some(Instant::now() + ROTATE_RETRY_COOLDOWN);
+            }
         }
     }
 }
 
 impl Write for RollingWriter {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.try_reopen_if_needed();
         let Some(f) = self.file.as_mut() else {
             return Ok(buf.len());
         };

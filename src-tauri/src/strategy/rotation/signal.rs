@@ -1150,6 +1150,8 @@ pub fn analyze_rotation_signals_with_pin(ctx: &RotationSignalCtx<'_>) -> Rotatio
             let long_a = row.direction == "longAShortB";
             let a_recv = if long_a { row.rate_a_1h_bps < 0.0 } else { row.rate_a_1h_bps > 0.0 };
             let b_recv = if long_a { row.rate_b_1h_bps > 0.0 } else { row.rate_b_1h_bps < 0.0 };
+            let a_pays = if long_a { row.rate_a_1h_bps > 0.0 } else { row.rate_a_1h_bps < 0.0 };
+            let b_pays = if long_a { row.rate_b_1h_bps < 0.0 } else { row.rate_b_1h_bps > 0.0 };
             let nft_a = inst_a.next_funding_time.filter(|&t| t > now_ms);
             let nft_b = inst_b.next_funding_time.filter(|&t| t > now_ms);
             let recv_carry = earliest_carry(
@@ -1157,8 +1159,8 @@ pub fn analyze_rotation_signals_with_pin(ctx: &RotationSignalCtx<'_>) -> Rotatio
                 if b_recv { nft_b.map(|t| (t, carry_b)) } else { None },
             );
             let pay_carry = earliest_carry(
-                if !a_recv { nft_a.map(|t| (t, carry_a)) } else { None },
-                if !b_recv { nft_b.map(|t| (t, carry_b)) } else { None },
+                if a_pays { nft_a.map(|t| (t, carry_a)) } else { None },
+                if b_pays { nft_b.map(|t| (t, carry_b)) } else { None },
             );
             settle_carries.push((recv_carry, pay_carry));
             rows.push(row);

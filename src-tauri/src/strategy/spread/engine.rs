@@ -731,7 +731,11 @@ pub(crate) async fn execute(
             Ok(g) => g,
             Err(reason) => return skip(deps, inst, &reason),
         };
-        if inst.params.leverage_a <= 0.0 || inst.params.leverage_b <= 0.0 {
+        if !inst.params.leverage_a.is_finite()
+            || !inst.params.leverage_b.is_finite()
+            || inst.params.leverage_a <= 0.0
+            || inst.params.leverage_b <= 0.0
+        {
             return skip(deps, inst, "杠杆配置无效");
         }
         let margin_a = ia.quantity * ia.price / inst.params.leverage_a;

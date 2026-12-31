@@ -951,7 +951,11 @@ fn has_active_or_unresolved(deps: &RunnerDeps, inst_id: &str, now: i64) -> bool 
 
 #[inline]
 fn ensure_auto_leverage(deps: &RunnerDeps, out: &mut StrategyInstance) {
-    if out.params.leverage_a <= 0.0 || out.params.leverage_b <= 0.0 {
+    if !out.params.leverage_a.is_finite()
+        || !out.params.leverage_b.is_finite()
+        || out.params.leverage_a <= 0.0
+        || out.params.leverage_b <= 0.0
+    {
         let auto_lev = runtime::auto_leverage_for_pair(deps, out);
         out.params.leverage_a = auto_lev;
         out.params.leverage_b = auto_lev;
@@ -1058,7 +1062,11 @@ pub(crate) fn resolve_auto_with_master(
         // Unified auto-calibrated manual mode (`upper_bps == 0 || lower_bps == 0`):
         // calibrate midline & p90 bands from 24h history and gate flat entries
         // by per-strategy `auto_min_upper_bps` / `auto_min_lower_bps`.
-        if inst.params.upper_bps <= 0.0 || inst.params.lower_bps <= 0.0 {
+        if !inst.params.upper_bps.is_finite()
+            || !inst.params.lower_bps.is_finite()
+            || inst.params.upper_bps <= 0.0
+            || inst.params.lower_bps <= 0.0
+        {
             let fees_bps = inst.params.effective_fee_a() + inst.params.effective_fee_b();
             let min_upper_bps = inst.params.effective_auto_min_upper_bps();
             let min_lower_bps = inst.params.effective_auto_min_lower_bps();

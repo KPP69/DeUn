@@ -15,8 +15,9 @@ static CACHED_PROXY: std::sync::LazyLock<arc_swap::ArcSwapOption<String>> =
     std::sync::LazyLock::new(arc_swap::ArcSwapOption::empty);
 static CACHE_INITIALIZED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
-static LAST_WARNED_INVALID: std::sync::Mutex<Option<(String, String)>> =
-    std::sync::Mutex::new(None);
+static WARNED_INVALID_PROXIES: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashSet<(String, String)>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashSet::new()));
 
 /// Effective OS proxy URL, if any (`None` = direct connection / OS TUN mode).
 /// Reads environment variables and (on Windows) the HKCU Internet Settings registry.
@@ -24,12 +25,16 @@ pub fn resolve_proxy() -> Option<String> {
     env_proxy().or_else(registry_proxy)
 }
 
+/// Commit a resolved (and debounced) OS proxy value into the lock-free process cache.
+pub fn set_cached_proxy(proxy: Option<String>) {
+    CACHED_PROXY.store(proxy.map(std::sync::Arc::new));
+    CACHE_INITIALIZED.store(true, std::sync::atomic::Ordering::Release);
+}
+
 /// Re-read the OS proxy setting and update the lock-free process cache.
-/// Called by the 3s background OS proxy watcher (on a blocking thread on Windows).
 pub fn refresh_cached_proxy() -> Option<String> {
     let resolved = resolve_proxy();
-    CACHED_PROXY.store(resolved.clone().map(std::sync::Arc::new));
-    CACHE_INITIALIZED.store(true, std::sync::atomic::Ordering::Release);
+    set_cached_proxy(resolved.clone());
     resolved
 }
 
@@ -120,20 +125,22 @@ fn redact_proxy_url(raw: &str) -> String {
 /// Accept only valid plain `http://` proxy URLs; log a deduplicated redacted warning otherwise.
 fn validate_proxy_source(source: &str, url: String) -> Option<String> {
     if parse_proxy_url(&url).is_ok() {
-        let mut last = LAST_WARNED_INVALID.lock().unwrap_or_else(|e| e.into_inner());
-        *last = None;
+        let mut warned = WARNED_INVALID_PROXIES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        warned.retain(|(src, _)| src != source);
         Some(url)
     } else {
         let redacted = redact_proxy_url(&url);
         let key = (source.to_string(), redacted.clone());
         let should_warn = {
-            let mut last = LAST_WARNED_INVALID.lock().unwrap_or_else(|e| e.into_inner());
-            if last.as_ref() == Some(&key) {
-                false
-            } else {
-                *last = Some(key);
-                true
+            let mut warned = WARNED_INVALID_PROXIES
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if warned.len() >= 32 && !warned.contains(&key) {
+                warned.clear();
             }
+            warned.insert(key)
         };
         if should_warn {
             tracing::warn!("[proxy] ignoring unsupported/invalid proxy from {source}: {redacted}");

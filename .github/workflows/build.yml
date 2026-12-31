@@ -27,6 +27,8 @@ jobs:
         with: { workspaces: src-tauri }
       - run: npm ci --no-audit --no-fund
       - run: python scripts/gen_icon.py
+      - name: Build frontend assets (required by tauri::generate_context!)
+        run: npm run build
       - name: Windows clippy gate
         run: cargo clippy --locked --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
       - name: Build portable exe (no installer)

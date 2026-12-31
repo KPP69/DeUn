@@ -13,6 +13,7 @@ type ToastItem = { id: number; kind: ToastKind; message: string };
 let nextId = 1;
 
 const AUTO_DISMISS_MS = 3000;
+const timers = new Map<number, ReturnType<typeof setTimeout>>();
 
 type S = {
   toasts: ToastItem[];
@@ -22,7 +23,15 @@ type S = {
 };
 
 function schedule(id: number) {
-  setTimeout(() => useToastStore.getState().dismiss(id), AUTO_DISMISS_MS);
+  const prev = timers.get(id);
+  if (prev !== undefined) clearTimeout(prev);
+  timers.set(
+    id,
+    setTimeout(() => {
+      timers.delete(id);
+      useToastStore.getState().dismiss(id);
+    }, AUTO_DISMISS_MS),
+  );
 }
 
 export const useToastStore = create<S>((set, get) => ({
@@ -38,6 +47,11 @@ export const useToastStore = create<S>((set, get) => ({
     }
   },
   dismiss: (id) => {
+    const timer = timers.get(id);
+    if (timer !== undefined) {
+      clearTimeout(timer);
+      timers.delete(id);
+    }
     const s = get();
     if (!s.toasts.some((t) => t.id === id)) return;
     const next = s.queue[0];

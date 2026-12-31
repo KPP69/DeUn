@@ -1611,10 +1611,12 @@ pub fn sample_nonblocking(
         let db = Arc::clone(db);
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             handle.spawn_blocking(move || {
-                let _ = insert_minutes_batch(&db, &[done]);
+                if let Err(e) = insert_minutes_batch(&db, &[done]) {
+                    tracing::warn!("[premium] insert_minutes_batch failed: {e}");
+                }
             });
-        } else {
-            let _ = insert_minutes_batch(&db, &[done]);
+        } else if let Err(e) = insert_minutes_batch(&db, &[done]) {
+            tracing::warn!("[premium] insert_minutes_batch failed: {e}");
         }
     }
 }

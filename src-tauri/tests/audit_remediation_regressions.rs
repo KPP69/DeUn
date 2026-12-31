@@ -926,3 +926,124 @@ fn audit6_positive_finite_price_and_apply_fill_filter_invalid_prices() {
     assert_eq!(info.average_fill_price, Some(100.0));
 }
 
+
+
+/// Audit9 P1-2: Cross-pair shared-account same-symbol exclusivity must prevent
+/// two distinct pairs sharing an account from opening the same symbol concurrently.
+#[test]
+fn audit9_cross_pair_shared_account_blocks_duplicate_symbol() {
+    use deun_lib::strategy::arbiter::{LeaseAcquireRequest, PairLeaseManager};
+    let mgr = PairLeaseManager::new();
+    let mut g1 = mgr
+        .try_acquire_pending_at(
+            LeaseAcquireRequest {
+                acc_a: "acc_shared",
+                acc_b: "acc_b",
+                strategy_id: "strat_1",
+                kind: "rotation",
+                symbol: "BTC",
+                master_enabled: true,
+                record_only: false,
+            },
+            1_000,
+        )
+        .expect("first pair lease on BTC must succeed");
+    g1.commit();
+
+    // Same symbol on another pair sharing acc_shared must be blocked.
+    let err = mgr
+        .try_acquire_pending_at(
+            LeaseAcquireRequest {
+                acc_a: "acc_shared",
+                acc_b: "acc_c",
+                strategy_id: "strat_2",
+                kind: "spread",
+                symbol: "btc",
+                master_enabled: true,
+                record_only: false,
+            },
+            1_100,
+        )
+        .unwrap_err();
+    assert!(
+        err.contains("同账号同币种互斥"),
+        "expected cross-pair shared-account rejection, got: {err}"
+    );
+
+    // Different symbol on the overlapping pair is still allowed.
+    let mut g2 = mgr
+        .try_acquire_pending_at(
+            LeaseAcquireRequest {
+                acc_a: "acc_shared",
+                acc_b: "acc_c",
+                strategy_id: "strat_2",
+                kind: "spread",
+                symbol: "ETH",
+                master_enabled: true,
+                record_only: false,
+            },
+            1_200,
+        )
+        .expect("different symbol on overlapping pair should succeed");
+    g2.commit();
+}
+
+/// Audit9 P2-1: URL redaction must strip credentials even when an unencoded
+/// password contains `?`, `#`, or `/`, while leaving `@` inside query strings safe.
+#[test]
+fn audit9_redact_url_handles_special_chars_in_password() {
+    assert_eq!(
+        deun_lib::net::redact_url_for_log("http://user:p?ass@proxy.local:8080/path?q=1"),
+        "http://proxy.local:8080/path"
+    );
+    assert_eq!(
+        deun_lib::net::redact_url_for_log("http://user:p#ass@proxy.local:8080/path"),
+        "http://proxy.local:8080/path"
+    );
+    assert_eq!(
+        deun_lib::net::redact_url_for_log("http://user:p/ass@proxy.local:8080/path"),
+        "http://proxy.local:8080/path"
+    );
+    assert_eq!(
+        deun_lib::net::redact_url_for_log("https://api.example.com/v1/users?email=a@b.com"),
+        "https://api.example.com/v1/users"
+    );
+}
+
+/// Audit9 P2-10: Rotation entry timing fails closed on NaN timeout and cold-start NaN basis.
+#[test]
+fn audit9_timing_nan_timeout_and_cold_nan_basis_fail_closed() {
+    use deun_lib::strategy::rotation::timing::{BasisMidlineRing, TimingDecision};
+    let cold = BasisMidlineRing::new(4.0);
+    let d1 = cold.evaluate_entry(10_000, 10_000, f64::NAN, true, 2.0, 30.0);
+    assert!(
+        matches!(d1, TimingDecision::Wait { .. }),
+        "cold ring with NaN basis must Wait, got {d1:?}"
+    );
+    let d2 = cold.evaluate_entry(10_000, 10_000, f64::NAN, true, 2.0, f64::NAN);
+    assert!(
+        matches!(d2, TimingDecision::Wait { .. }),
+        "NaN timing_timeout_min must not coerce to 0.0 immediate TimeoutExecute, got {d2:?}"
+    );
+}
+
+/// Audit9 P1-1: Windows CI workflow must build frontend `dist/` before `cargo clippy`.
+#[test]
+fn audit9_windows_ci_builds_frontend_before_clippy() {
+    let wf = std::fs::read_to_string("../.github/workflows/build.yml")
+        .expect("read build.yml");
+    let win_section = wf
+        .split("check-linux:")
+        .next()
+        .expect("build-windows section");
+    let build_pos = win_section
+        .find("npm run build")
+        .expect("build-windows must run npm run build");
+    let clippy_pos = win_section
+        .find("cargo clippy")
+        .expect("build-windows must run cargo clippy");
+    assert!(
+        build_pos < clippy_pos,
+        "npm run build ({build_pos}) must precede cargo clippy ({clippy_pos}) in build-windows"
+    );
+}

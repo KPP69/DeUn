@@ -408,26 +408,32 @@ impl MarketCatalog {
             let prev_bucket = data.remove(exchange_id).unwrap_or_default();
             let mut next_bucket = HashMap::with_capacity(rows.len());
             let mut next_ids = HashMap::with_capacity(rows.len());
-            let mut clear_enriched_syms: Vec<String> = Vec::new();
+            let mut fresh_bbo_syms: Vec<String> = Vec::new();
             for mut row in rows {
-                let has_fresh_bulk_bbo = row.bid_px.is_some_and(|p| p.is_finite() && p > 0.0)
-                    && row.ask_px.is_some_and(|p| p.is_finite() && p > 0.0);
+                let has_fresh_bulk_bbo = matches!(
+                    (row.bid_px, row.ask_px),
+                    (Some(b), Some(a)) if b.is_finite() && a.is_finite() && b > 0.0 && a > 0.0 && b < a
+                );
                 if has_fresh_bulk_bbo {
-                    clear_enriched_syms.push(row.symbol.clone());
+                    fresh_bbo_syms.push(row.symbol.clone());
+                } else if row.bid_px.is_some() && row.ask_px.is_some() {
+                    // Drop crossed or invalid incoming BBO before merging with previous snapshot.
+                    row.bid_px = None;
+                    row.ask_px = None;
                 }
                 if let Some(prev) = prev_bucket.get(&row.symbol) {
                     // Preserve fresher live Quote fields when a periodic 6h catalog
                     // refresh returns None for dynamic pricing/funding columns.
-                    let has_incoming_core_quote = row.mark_px.is_some()
-                        || row.bid_px.is_some()
-                        || row.ask_px.is_some()
+                    let has_incoming_price = row.mark_px.is_some()
+                        || has_fresh_bulk_bbo
                         || row.mid_px.is_some()
-                        || row.index_px.is_some()
-                        || row.funding_rate_raw.is_some()
+                        || row.index_px.is_some();
+                    let has_incoming_funding = row.funding_rate_raw.is_some()
                         || row.funding_1h.is_some()
                         || row.funding_apr.is_some()
                         || row.next_funding_rate.is_some()
                         || row.next_funding_time.is_some();
+
                     if row.mark_px.is_none() {
                         row.mark_px = prev.mark_px;
                     }
@@ -467,7 +473,7 @@ impl MarketCatalog {
                     if row.change_24h.is_none() {
                         row.change_24h = prev.change_24h;
                     }
-                    if !has_incoming_core_quote {
+                    if !has_incoming_price && !has_incoming_funding {
                         row.quote_at = prev.quote_at;
                     }
                 }
@@ -486,29 +492,11 @@ impl MarketCatalog {
             }
             drop(id_idx);
             drop(data);
-            let fresh_bbo_syms: Vec<String> = {
-                let data_r = self.data.read().unwrap_or_else(|e| e.into_inner());
-                data_r
-                    .get(exchange_id)
-                    .map(|b| {
-                        b.values()
-                            .filter(|r| {
-                                r.bid_px.is_some_and(|p| p.is_finite() && p > 0.0)
-                                    && r.ask_px.is_some_and(|p| p.is_finite() && p > 0.0)
-                            })
-                            .map(|r| r.symbol.clone())
-                            .collect()
-                    })
-                    .unwrap_or_default()
-            };
-            if !removed.is_empty() || !clear_enriched_syms.is_empty() || !fresh_bbo_syms.is_empty() {
+            if !removed.is_empty() || !fresh_bbo_syms.is_empty() {
                 let mut ts_map = self.enriched_at.write().unwrap_or_else(|e| e.into_inner());
                 let now_inst = Instant::now();
                 for sym in &removed {
                     ts_map.remove(&(exchange_id.to_string(), (*sym).to_string()));
-                }
-                for sym in clear_enriched_syms {
-                    ts_map.remove(&(exchange_id.to_string(), sym));
                 }
                 for sym in fresh_bbo_syms {
                     ts_map.insert((exchange_id.to_string(), sym), now_inst);
@@ -800,8 +788,9 @@ impl MarketCatalog {
         if bucket.is_empty() {
             return true;
         }
+        const MAX_FUTURE_CLOCK_SKEW_MS: i64 = 60_000;
         match bucket.values().filter_map(|r| r.quote_at).max() {
-            Some(ts) => now.saturating_sub(ts) > max_age_ms,
+            Some(ts) => ts.saturating_sub(now) > MAX_FUTURE_CLOCK_SKEW_MS || now.saturating_sub(ts) > max_age_ms,
             None => true,
         }
     }
@@ -1113,13 +1102,15 @@ impl MarketCatalog {
                         changed = true;
                     }
                 };
-                copy_if_changed(&mut cur.bid_px, old_bid, row.bid_px);
-                copy_if_changed(&mut cur.ask_px, old_ask, row.ask_px);
-                // Refresh `enriched_at` whenever live enrichment returns a valid BBO,
-                // even if values are unchanged, so re-enriched rows never falsely expire.
-                if row.bid_px.is_some_and(|p| p.is_finite() && p > 0.0)
-                    && row.ask_px.is_some_and(|p| p.is_finite() && p > 0.0)
-                {
+                let valid_bbo = matches!(
+                    (row.bid_px, row.ask_px),
+                    (Some(b), Some(a)) if b.is_finite() && a.is_finite() && b > 0.0 && a > 0.0 && b < a
+                );
+                if valid_bbo {
+                    copy_if_changed(&mut cur.bid_px, old_bid, row.bid_px);
+                    copy_if_changed(&mut cur.ask_px, old_ask, row.ask_px);
+                    // Refresh `enriched_at` whenever live enrichment returns a valid non-crossed BBO,
+                    // even if values are unchanged, so re-enriched rows never falsely expire.
                     enriched_bbo_keys.push(key);
                 }
                 copy_if_changed(&mut cur.mid_px, old_mid, row.mid_px);
@@ -1394,7 +1385,7 @@ impl MarketCatalog {
             };
             if bbo_fresh {
                 if let (Some(b), Some(a)) = (row.bid_px, row.ask_px) {
-                    if b.is_finite() && a.is_finite() && b > 0.0 && a > 0.0 {
+                    if b.is_finite() && a.is_finite() && b > 0.0 && a > 0.0 && b < a {
                         return Some((b + a) * 0.5);
                     }
                 }

@@ -896,6 +896,35 @@ impl PairLeaseManager {
         {
             map.remove(&key);
         }
+        let req_a = req.acc_a.trim();
+        let req_b = req.acc_b.trim();
+        let req_sym = req.symbol.trim();
+        if !req_sym.is_empty() {
+            for (other_key, other_lease) in map.iter() {
+                if other_key == &key || Self::is_settling_expired(other_lease, now) {
+                    continue;
+                }
+                if other_lease.owner_strategy_id == req.strategy_id {
+                    continue;
+                }
+                let shares_account = other_key
+                    .split_once('|')
+                    .is_some_and(|(oa, ob)| {
+                        (!req_a.is_empty() && (oa == req_a || ob == req_a))
+                            || (!req_b.is_empty() && (oa == req_b || ob == req_b))
+                    });
+                if shares_account
+                    && !other_lease.symbol.trim().is_empty()
+                    && other_lease.symbol.trim().eq_ignore_ascii_case(req_sym)
+                {
+                    let owner_label = strategy_kind_label(&other_lease.owner_kind);
+                    return Err(format!(
+                        "同账号同币种互斥：{owner_label} 已在关联组合持有 {}，禁止重复开仓",
+                        other_lease.symbol
+                    ));
+                }
+            }
+        }
         if let Some(existing) = map.get_mut(&key) {
             if existing.phase == LeasePhase::Settling {
                 let rem_ms = existing

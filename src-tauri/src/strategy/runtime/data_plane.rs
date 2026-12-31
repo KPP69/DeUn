@@ -120,14 +120,18 @@ impl PairDataPlane {
             return;
         }
         let missing = premium::unhydrated_pair_keys(&db, &candidate_pair_keys, hours);
-        self.mark_hydrated(pair_key, now_ms);
         if missing.is_empty() {
+            self.mark_hydrated(pair_key, now_ms);
             return;
         }
-        let _ = tokio::task::spawn_blocking(move || {
+        match tokio::task::spawn_blocking(move || {
             premium::hydrate_rings_batch(&db, &missing, hours);
         })
-        .await;
+        .await
+        {
+            Ok(()) => self.mark_hydrated(pair_key, now_ms),
+            Err(e) => tracing::warn!("[data_plane] hydrate_rings_batch join error for {pair_key}: {e}"),
+        }
     }
 }
 

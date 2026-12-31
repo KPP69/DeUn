@@ -4328,8 +4328,8 @@ async fn run_close(
                         },
                     )
                     .await;
-                    state.last_close_loss_exit =
-                        (total_pnl + state.accrued_funding_usd - total_fee) < 0.0;
+                    let net_close_pnl = total_pnl + state.accrued_funding_usd - total_fee;
+                    state.last_close_loss_exit = !net_close_pnl.is_finite() || net_close_pnl < 0.0;
                     let (s_next, _) = step(
                         state,
                         RotationEvent::CloseCompleted {
