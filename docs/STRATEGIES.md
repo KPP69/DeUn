@@ -73,7 +73,7 @@
 - `src-tauri/src/strategy/rotation/exec.rs`：轮换运行态驱动（单策略运行时状态收拢于 `RotationSlot` 单锁）；**`CloseCompleted` 严格门控于双腿成交率 ≥ 98%**（未达标不提前结清）；`Idle` 期间对 Top-K 候选持续预热 `BasisMidlineRing` 与 `FundingSpreadRing`（5m 连续 10 样本 `p25` 反尖峰门控，按 3 层资金调度优先级（高收益优先、同档比成交量、零利润保本换手兜底）选出 Top-5 择时顺延，关总闸/不健康/缺保证金时清空等待计时）；`run_close` 仅在双腿实时快照健康时才免 REST 复核，并与 `complete_rotation_close` 共用实账资金费结算归档；`Holding` 期间结合 `is_suspected_adl_or_external_reduction`（开仓满 15s 且无在途/未决单时绕过宽限期快速复核）与 `reconcile_real_funding_payments`（全量 7 所均经 `ExchangeAdapter::query_funding_payments` 按合约实际结算周期 `funding_interval_hours`（1h/4h/8h，缺失时回退 1h）及平仓前实账对账，遇网络或接口错误透明回退本地累计）。
 - `src-tauri/src/strategy/rotation/state_machine.rs`：纯 7 状态有限状态机（`Idle` / `Opening` / `Holding` / `Closing` / `Reconciling` / `Paused` / `Cooldown`），已纳入 `src-tauri/tests/formal_invariants.rs` 有界 BFS 穷举验证；结算延迟经 `should_defer_for_settlement` 同时约束付息腿先结算（split-clock）与 `1.2x` 结算收益提前落袋（Funding-Cliff）绕过。
 - `src-tauri/src/strategy/rotation/store.rs`：SQLite WAL 持久化 `rotation_state`、`rotation_cycles`，并复用 `premium_minutes`（以 `rot|` 前缀严格隔离 `spread` 记录，零迁移）按分钟持久化/回放 `BasisMidlineRing`。
-- `src-tauri/src/strategy/rotation/signal.rs`：实时「信号数据」扫描与三栏诊断输出（IPC `analyze_rotation_signals`），使用 `list_exchange` 获取全所标的目录（替代空串 `search("")`）。
+- `src-tauri/src/strategy/rotation/signal.rs`：实时「信号数据」扫描与三栏诊断输出（IPC `analyze_pair_signals`），使用 `list_exchange` 获取全所标的目录（替代空串 `search("")`）。
 
 ### 2. 自适应开平仓、全成本核算与预热机制
 - **开仓 `net_apr` 摊销与反尖峰门控（`src-tauri/src/strategy/funding.rs` & `src-tauri/src/strategy/rotation/signal.rs`）**：

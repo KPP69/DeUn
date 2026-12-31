@@ -403,9 +403,6 @@ pub fn compute_maker_timeout_sec(
     (15.0 + 8.0 * one_way_maker_saving_bps).clamp(15.0, 60.0)
 }
 
-/// Outlier-resistant median saturation mapping `[0, +inf) -> [0, 1)`.
-/// Maps `val == median` to `0.5`, preventing a single extreme squeeze from
-/// compressing all other candidates' normalized scores toward `0.0`.
 /// Probability of surviving to breakeven before corridor diffusion (`[0.05, 1.0]`).
 /// Shared SSOT between `rotation/signal.rs` and `arbiter.rs` so turnover efficiency never diverges.
 #[inline]
@@ -419,6 +416,9 @@ pub fn breakeven_fill_prob(
     (1.0 - (t_be / diffusion_horizon_hours.max(1e-6)).clamp(0.0, 0.95)).max(0.05)
 }
 
+/// Outlier-resistant median saturation mapping `[0, +inf) -> [0, 1)`.
+/// Maps `val == median` to `0.5`, preventing a single extreme squeeze from
+/// compressing all other candidates' normalized scores toward `0.0`.
 pub fn median_saturate(val: f64, median: f64) -> f64 {
     if !val.is_finite() || val <= 0.0 {
         return 0.0;
@@ -981,7 +981,7 @@ mod tests {
         // 50% decay over 1h => ln(2) ≈ 0.693/h
         let lam_drop = estimate_funding_decay_lambda(10.0, Some(5.0), 1.0);
         assert!((lam_drop - 2.0_f64.ln()).abs() < 1e-6);
-        // Missing next preview falls back to conservative 0.03/h floor
+        // Missing next preview falls back to conservative 0.05/h floor
         assert_eq!(estimate_funding_decay_lambda(10.0, None, 1.0), DEFAULT_DECAY_LAMBDA_NO_NEXT);
         // Ultra-low-cost positive-carry pair can reach optimal_hold_hours < 0.25h (down to 5m floor)
         let ev = evaluate_survival_ev(&SurvivalEvInput {

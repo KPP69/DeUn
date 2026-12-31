@@ -1189,6 +1189,10 @@ pub async fn run(deps: RunnerDeps) {
                 false
             }
         });
+        {
+            let mut gm = actor_gen.lock().unwrap_or_else(|e| e.into_inner());
+            gm.retain(|id, _| active_ids.contains(id) || actors.contains_key(id));
+        }
     }
     for (_, tx) in actors.drain() {
         let _ = tx.send(None);

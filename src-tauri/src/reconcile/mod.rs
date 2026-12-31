@@ -31,8 +31,6 @@ pub const RECONCILE_GRACE_MS: i64 = 5_000;
 pub const HEALTHY_RECONCILE_ACTIVE_INTERVAL: Duration = Duration::from_secs(30);
 /// Idle healthy-WS reconcile cadence when completely flat with no open/unresolved orders (120s).
 pub const HEALTHY_RECONCILE_IDLE_INTERVAL: Duration = Duration::from_secs(120);
-/// Backward-compatible alias for the active healthy-WS reconcile cadence (30s).
-pub const HEALTHY_RECONCILE_INTERVAL: Duration = HEALTHY_RECONCILE_ACTIVE_INTERVAL;
 
 /// Independent wall-clock interval for open/unresolved order sync while private WS is degraded (8s).
 /// Decoupled from `degraded_poll_interval` so slower account polls (e.g. Lighter 5s) never stretch order sync.

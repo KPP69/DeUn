@@ -432,7 +432,9 @@ fn sync_auto_spread_pool_and_sample(
                 )
             })
             .collect();
-        premium::hydrate_rings_batch(&deps.db, &pair_keys, 24);
+        if let Err(e) = premium::hydrate_rings_batch(&deps.db, &pair_keys, 24) {
+            tracing::warn!("[spread] hydrate_rings_batch failed for {}: {e}", inst.id);
+        }
         let pool_bases = {
             let mut pools = deps.auto_pools.lock().unwrap_or_else(|e| e.into_inner());
             let pool = pools.entry(inst.id.clone()).or_default();

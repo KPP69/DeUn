@@ -1047,3 +1047,57 @@ fn audit9_windows_ci_builds_frontend_before_clippy() {
         "npm run build ({build_pos}) must precede cargo clippy ({clippy_pos}) in build-windows"
     );
 }
+
+/// Audit10 P1 (A1-01): Cross-pair shared-account exclusivity must normalize base symbols
+/// so venue-native suffixes/prefixes (`BTC-USD`, `io:BTC`, `BTC-PERP`) collide with `BTC`.
+#[test]
+fn audit10_cross_pair_shared_account_normalizes_base_symbol() {
+    use deun_lib::strategy::arbiter::{LeaseAcquireRequest, PairLeaseManager};
+    let mgr = PairLeaseManager::new();
+    let mut g1 = mgr
+        .try_acquire_pending_at(
+            LeaseAcquireRequest {
+                acc_a: "acc_shared",
+                acc_b: "acc_b",
+                strategy_id: "strat_spread",
+                kind: "spread",
+                symbol: "BTC-USD",
+                master_enabled: true,
+                record_only: false,
+            },
+            1_000,
+        )
+        .expect("first pair lease should succeed");
+    g1.commit();
+
+    for variant in ["BTC", "io:BTC", "BTC-PERP", "btc/usdc"] {
+        let err = mgr
+            .try_acquire_pending_at(
+                LeaseAcquireRequest {
+                    acc_a: "acc_shared",
+                    acc_b: "acc_c",
+                    strategy_id: "strat_rot",
+                    kind: "rotation",
+                    symbol: variant,
+                    master_enabled: true,
+                    record_only: false,
+                },
+                1_100,
+            )
+            .expect_err("shared account with same base symbol variant must be rejected");
+        assert!(
+            err.contains("同账号同币种互斥"),
+            "unexpected error for {variant}: {err}"
+        );
+    }
+}
+
+/// Audit10 A4-03: URL redaction must strip credentials even when an unencoded password
+/// starts with digits followed by `/`.
+#[test]
+fn audit10_redact_url_handles_numeric_prefix_slash_password() {
+    assert_eq!(
+        deun_lib::net::redact_url_for_log("http://user:1234/pass@127.0.0.1:7897/v1?k=1"),
+        "http://127.0.0.1:7897/v1"
+    );
+}

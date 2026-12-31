@@ -1961,12 +1961,12 @@ fn commands_rotation_analysis_passes_streams_and_pin() {
     );
     let with_pin_calls = prod.matches("analyze_rotation_signals_with_pin(").count();
     assert!(
-        with_pin_calls >= 2,
-        "commands/strategy.rs must call analyze_rotation_signals_with_pin in both rotation and pair IPCs (found {with_pin_calls})"
+        with_pin_calls >= 1,
+        "commands/strategy.rs must call analyze_rotation_signals_with_pin in pair analysis IPC (found {with_pin_calls})"
     );
     assert!(
-        prod.matches("streams: Some(&state.streams)").count() >= 2,
-        "commands/strategy.rs must pass streams: Some(&state.streams) in both rotation analysis IPCs"
+        prod.matches("streams: Some(&state.streams)").count() >= 1,
+        "commands/strategy.rs must pass streams: Some(&state.streams) in pair analysis IPC"
     );
 }
 
@@ -2839,21 +2839,27 @@ fn gate_30_ws_rpc_requires_ws_healthy_and_detach_on_degraded() {
 #[test]
 fn gate_31_voluntary_close_includes_preempt_and_notes_cooldown() {
     let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-    let sm_src = std::fs::read_to_string(
-        manifest_dir.join("src/strategy/rotation/state_machine.rs"),
-    )
-    .expect("rotation/state_machine.rs");
-    let sm_prod = strip_test_code(&sm_src);
-    assert!(
-        sm_prod.contains("\"arbiter_preempt\"") && sm_prod.contains("\"stale_yield_escape\""),
-        "rotation/state_machine.rs is_voluntary_close must include arbiter_preempt and stale_yield_escape"
-    );
     let exec_src = std::fs::read_to_string(manifest_dir.join("src/strategy/rotation/exec.rs"))
         .expect("rotation/exec.rs");
     let exec_prod = strip_test_code(&exec_src);
+    let voluntary_block = exec_prod
+        .split("let is_voluntary_close = matches!(")
+        .nth(1)
+        .and_then(|s| s.split(");").next())
+        .expect("is_voluntary_close matches! block");
     assert!(
-        exec_prod.contains("note_preempt_completed_at"),
-        "rotation/exec.rs must record note_preempt_completed_at when arbiter_preempt closes"
+        voluntary_block.contains("\"arbiter_preempt\"")
+            && voluntary_block.contains("\"stale_yield_escape\""),
+        "rotation/exec.rs is_voluntary_close must include arbiter_preempt and stale_yield_escape"
+    );
+    let finalize_fn = exec_prod
+        .split("fn finalize_rotation_cycle_accounting(")
+        .nth(1)
+        .and_then(|s| s.split("\nfn ").next())
+        .expect("finalize_rotation_cycle_accounting function body");
+    assert!(
+        finalize_fn.contains("note_preempt_completed_at"),
+        "rotation/exec.rs finalize_rotation_cycle_accounting must record note_preempt_completed_at"
     );
 }
 
@@ -2864,8 +2870,12 @@ fn gate_32_run_event_exit_signals_all_strategies_cancel() {
     let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
     let lib_src = std::fs::read_to_string(manifest_dir.join("src/lib.rs")).expect("src/lib.rs");
     let lib_prod = strip_test_code(&lib_src);
+    let exit_branch = lib_prod
+        .split("if let tauri::RunEvent::Exit = event")
+        .nth(1)
+        .expect("RunEvent::Exit branch in src/lib.rs");
     assert!(
-        lib_prod.contains("signal_all_strategies_cancel()"),
+        exit_branch.contains("signal_all_strategies_cancel()"),
         "src/lib.rs RunEvent::Exit must invoke signal_all_strategies_cancel()"
     );
 }

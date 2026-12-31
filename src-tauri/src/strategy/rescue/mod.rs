@@ -1443,6 +1443,16 @@ async fn execute_anomaly_rescue(
             ) -> Result<crate::core::types::OrderInfo, String> {
                 let side = side_for_qty(target.net);
                 let qty = target.net.abs();
+                if is_bump_tried(
+                    deps,
+                    inst_id,
+                    &target.leg.account_id,
+                    &target.leg.symbol,
+                    qty,
+                    target.step,
+                ) {
+                    return Err("bump_already_tried".to_string());
+                }
                 match rescue_orphan_with_base(&deps.exec, target.leg, side, qty, target.mark, origin, slip_bps).await {
                     Ok(info) => Ok(info),
                     Err(e) if execution::is_min_notional_rejection(&e) => {
@@ -1471,7 +1481,7 @@ async fn execute_anomaly_rescue(
                             .await
                             .map_err(|bump_err| format!("bump_failed:{bump_err}"))
                         } else {
-                            Err(format!("bump_failed:{e}"))
+                            Err("bump_already_tried".to_string())
                         }
                     }
                     Err(e) => Err(e),
@@ -1539,7 +1549,11 @@ async fn execute_anomaly_rescue(
                         );
                         pause_on_bump_failure(deps, inst, rem_a, rem_b, &detail);
                     }
-                    rlog("error", format!("[敞口补平] 策略 {} {context_tag}同向双边敞口（A={}, B={}）本次平仓未完全成功（A={ea}, B={eb}；剩余 A={}, B={}），下轮持续自动重试", inst.display_tag(), fmt(net_a), fmt(net_b), fmt(rem_a), fmt(rem_b)));
+                    let all_waiting_manual = (ea == "已平" || ea == "bump_already_tried")
+                        && (eb == "已平" || eb == "bump_already_tried");
+                    if !all_waiting_manual {
+                        rlog("error", format!("[敞口补平] 策略 {} {context_tag}同向双边敞口（A={}, B={}）本次平仓未完全成功（A={ea}, B={eb}；剩余 A={}, B={}），下轮持续自动重试", inst.display_tag(), fmt(net_a), fmt(net_b), fmt(rem_a), fmt(rem_b)));
+                    }
                     AnomalyRescueOutcome {
                         px_a,
                         px_b,

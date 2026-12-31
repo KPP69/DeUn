@@ -135,7 +135,7 @@ pub fn save_rotation_state(
     is_dry_run: bool,
     now_ms: i64,
 ) -> Result<(), String> {
-    let json = serde_json::to_string(state).map_err(|e| format!("序列化轮换状态失败: {e}")).map_err(|e| e.to_string())?;
+    let json = serde_json::to_string(state).map_err(|e| format!("序列化轮换状态失败: {e}"))?;
     let phase = format!("{:?}", state.phase).to_lowercase();
     let dir = state.direction.map(|d| d.label_cn().to_string());
     engine
@@ -262,8 +262,11 @@ pub fn list_rotation_cycles(
                 })
             }).map_err(|e| e.to_string())?;
             let mut out = Vec::new();
-            for rec in rows.flatten() {
-                out.push(rec);
+            for row in rows {
+                match row {
+                    Ok(rec) => out.push(rec),
+                    Err(e) => tracing::warn!("[rotation/store] skip malformed audit row: {e}"),
+                }
             }
             Ok(out)
         })
@@ -338,9 +341,11 @@ pub fn load_rotation_basis_history(
                 })
                 .map_err(|e| e.to_string())?;
             let mut out = Vec::new();
-            for (ts, val) in rows.flatten() {
-                if val.is_finite() {
-                    out.push((ts, val));
+            for row in rows {
+                match row {
+                    Ok((ts, val)) if val.is_finite() => out.push((ts, val)),
+                    Ok(_) => {}
+                    Err(e) => tracing::warn!("[rotation/store] skip malformed basis row: {e}"),
                 }
             }
             Ok(out)

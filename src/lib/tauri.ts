@@ -25,12 +25,9 @@ import type {
   StrategyView,
   StrategyInstance,
   StrategyRecord,
-  RotationSignalReport,
   SaveRotationStrategyInput,
   SaveStrategyInput,
   SaveStrategyResult,
-  AutoPoolAnalysis,
-  PremiumAnalysis,
 } from "./types";
 
 type PlaceOrderInput = {
@@ -154,14 +151,8 @@ export const api = {
   deleteStrategy: (id: string) =>
     invoke<StrategyInstance>("delete_strategy", { id }),
   disableAllStrategies: () => invoke<number>("disable_all_strategies"),
-  analyzePremium: (pairKey: string, hours: number, feesBps: number) =>
-    invoke<PremiumAnalysis>("analyze_premium", { pairKey, hours, feesBps }),
-  analyzeAutoPool: (strategyId: string) =>
-    invoke<AutoPoolAnalysis>("analyze_auto_pool", { strategyId }),
   saveRotationStrategy: (input: SaveRotationStrategyInput) =>
     invoke<SaveStrategyResult>("save_rotation_strategy", { input }),
-  analyzeRotationSignals: (strategyId: string) =>
-    invoke<RotationSignalReport>("analyze_rotation_signals", { strategyId }),
 
   // Accounts & vault
   listAccounts: () => invoke<AccountView[]>("list_accounts"),

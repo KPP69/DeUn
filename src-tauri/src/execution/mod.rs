@@ -1364,29 +1364,53 @@ async fn confirm_order_if_pending(
 
 async fn rollback_incomplete_tpsl_pair(
     deps: &ExecDeps,
+    adapter: &dyn ExchangeAdapter,
     exchange_id: &str,
     sl: &OrderInfo,
     tp: &OrderInfo,
     reason_prefix: &str,
-) {
+) -> Vec<String> {
+    let mut failed_legs = Vec::new();
     for (label, leg) in [("止损", sl), ("止盈", tp)] {
         let leg_cur = deps.orders.get(&leg.client_order_id).unwrap_or_else(|| leg.clone());
         if !leg_cur.status.is_terminal() {
-            if let Err(cancel_err) = cancel_order(deps, &leg_cur.account_id, &leg_cur.client_order_id, &leg_cur.symbol).await {
-                log(
-                    deps,
-                    "warn",
-                    format!(
-                        "[TPSL] {} {} {reason_prefix}，补偿撤单{label}腿({})失败：{}",
-                        deps.bus.account_tag_with_exchange(&leg_cur.account_id, exchange_id),
-                        leg_cur.symbol,
-                        crate::core::util::short_id(&leg_cur.client_order_id),
-                        crate::core::util::sanitize_error(&cancel_err),
-                    ),
-                );
+            match cancel_order(deps, &leg_cur.account_id, &leg_cur.client_order_id, &leg_cur.symbol).await {
+                Ok(updated) if updated.status.is_terminal() => {}
+                Ok(updated) => {
+                    let short = crate::core::util::short_id(&leg_cur.client_order_id);
+                    failed_legs.push(format!("{label}({short}:{:?})", updated.status));
+                    log(
+                        deps,
+                        "warn",
+                        format!(
+                            "[TPSL] {} {} {reason_prefix}，补偿撤单{label}腿({short})未达终态（{:?}），已唤醒对账",
+                            deps.bus.account_tag_with_exchange(&leg_cur.account_id, exchange_id),
+                            leg_cur.symbol,
+                            updated.status,
+                        ),
+                    );
+                }
+                Err(cancel_err) => {
+                    let short = crate::core::util::short_id(&leg_cur.client_order_id);
+                    failed_legs.push(format!("{label}({short})"));
+                    log(
+                        deps,
+                        "warn",
+                        format!(
+                            "[TPSL] {} {} {reason_prefix}，补偿撤单{label}腿({short})失败：{}",
+                            deps.bus.account_tag_with_exchange(&leg_cur.account_id, exchange_id),
+                            leg_cur.symbol,
+                            crate::core::util::sanitize_error(&cancel_err),
+                        ),
+                    );
+                }
             }
         }
     }
+    if !failed_legs.is_empty() {
+        adapter.wake_sync();
+    }
+    failed_legs
 }
 
 /// Pure settlement predicate for post-submit confirmation (delegated to `crate::reconcile`).
@@ -1637,6 +1661,19 @@ pub async fn flatten_leg_with_steps_detailed(
                         .filter(|s| *s > 0.0)
                         .unwrap_or(0.0);
                 }
+                if info.filled_quantity.is_finite() && info.filled_quantity > 0.0 {
+                    total_filled += info.filled_quantity;
+                    if let Some(avg_px) = info
+                        .average_fill_price
+                        .filter(|p| p.is_finite() && *p > 0.0)
+                    {
+                        priced_filled += info.filled_quantity;
+                        total_notional += info.filled_quantity * avg_px;
+                    }
+                    remaining_dec = (remaining_dec
+                        - crate::core::precision::to_decimal(info.filled_quantity))
+                        .max(Decimal::ZERO);
+                }
                 if !info.status.is_terminal() {
                     let rem_now = remaining_dec.to_f64().unwrap_or(0.0);
                     return Err(FlattenAttemptErr {
@@ -1650,19 +1687,6 @@ pub async fn flatten_leg_with_steps_detailed(
                         remaining_qty: rem_now,
                         min_notional_rejected: false,
                     });
-                }
-                if info.filled_quantity.is_finite() && info.filled_quantity > 0.0 {
-                    total_filled += info.filled_quantity;
-                    if let Some(avg_px) = info
-                        .average_fill_price
-                        .filter(|p| p.is_finite() && *p > 0.0)
-                    {
-                        priced_filled += info.filled_quantity;
-                        total_notional += info.filled_quantity * avg_px;
-                    }
-                    remaining_dec = (remaining_dec
-                        - crate::core::precision::to_decimal(info.filled_quantity))
-                        .max(Decimal::ZERO);
                 }
                 last_order = Some(info);
                 let rem_now = remaining_dec.to_f64().unwrap_or(0.0);
@@ -2123,9 +2147,22 @@ pub async fn place_position_tpsl_pair(
                         sl_intent.symbol, sl_confirmed.status, tp_confirmed.status
                     ),
                 );
-                rollback_incomplete_tpsl_pair(deps, &exchange_id, &sl_confirmed, &tp_confirmed, "原子止盈止损未完整确认").await;
+                let failed_legs = rollback_incomplete_tpsl_pair(
+                    deps,
+                    adapter.as_ref(),
+                    &exchange_id,
+                    &sl_confirmed,
+                    &tp_confirmed,
+                    "原子止盈止损未完整确认",
+                )
+                .await;
+                let rollback_note = if failed_legs.is_empty() {
+                    String::new()
+                } else {
+                    format!("；补偿撤单未确认：[{}]", failed_legs.join(", "))
+                };
                 return Err(format!(
-                    "原子止盈止损保护单未完整确认（SL={:?}, TP={:?}）：{}",
+                    "原子止盈止损保护单未完整确认（SL={:?}, TP={:?}）：{}{rollback_note}",
                     sl_confirmed.status,
                     tp_confirmed.status,
                     crate::core::util::sanitize_error(&msg)
@@ -2247,9 +2284,22 @@ pub async fn place_position_tpsl_pair(
                 sl_final.symbol, sl_final.status, tp_final.status
             ),
         );
-        rollback_incomplete_tpsl_pair(deps, &exchange_id, &sl_final, &tp_final, "原子止盈止损部分失败").await;
+        let failed_legs = rollback_incomplete_tpsl_pair(
+            deps,
+            adapter.as_ref(),
+            &exchange_id,
+            &sl_final,
+            &tp_final,
+            "原子止盈止损部分失败",
+        )
+        .await;
+        let rollback_note = if failed_legs.is_empty() {
+            String::new()
+        } else {
+            format!("；补偿撤单未确认：[{}]", failed_legs.join(", "))
+        };
         return Err(format!(
-            "原子止盈止损保护单未完整生效（SL={:?}, TP={:?}）",
+            "原子止盈止损保护单未完整生效（SL={:?}, TP={:?}）{rollback_note}",
             sl_final.status, tp_final.status
         ));
     }

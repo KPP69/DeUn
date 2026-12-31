@@ -38,6 +38,7 @@ export function useMarketSearch() {
   const [notReady, setNotReady] = useState(false);
   const [searchError, setSearchError] = useState<string | null>(null);
   const [refreshing, setRefreshing] = useState(false);
+  const refreshingRef = useRef(false);
   const [cacheUpdatedAt, setCacheUpdatedAt] = useState<number | null>(null);
   const [expandedKey, setExpandedKey] = useState<string | null>(null);
   const reqId = useRef(0);
@@ -188,6 +189,8 @@ export function useMarketSearch() {
   }, [submittedQuery, checked, runSearch]);
 
   const onRefresh = useCallback(async () => {
+    if (refreshingRef.current) return;
+    refreshingRef.current = true;
     setRefreshing(true);
     try {
       const currentChecked = useDataUiStore.getState().checked;
@@ -206,6 +209,7 @@ export function useMarketSearch() {
     } catch (e) {
       toast.error(e instanceof Error ? e.message : String(e));
     } finally {
+      refreshingRef.current = false;
       setRefreshing(false);
     }
   }, [cacheUpdatedAt, runSearch, refreshStatus, setCacheUpdatedAt]);

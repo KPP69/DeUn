@@ -443,6 +443,12 @@ impl MarketCatalog {
                     if row.ask_px.is_none() {
                         row.ask_px = prev.ask_px;
                     }
+                    if let (Some(b), Some(a)) = (row.bid_px, row.ask_px) {
+                        if !(b.is_finite() && a.is_finite() && b > 0.0 && a > 0.0 && b < a) {
+                            row.bid_px = None;
+                            row.ask_px = None;
+                        }
+                    }
                     if row.mid_px.is_none() {
                         row.mid_px = prev.mid_px;
                     }
@@ -1381,7 +1387,7 @@ impl MarketCatalog {
                 }
                 fresh
             } else {
-                true
+                false
             };
             if bbo_fresh {
                 if let (Some(b), Some(a)) = (row.bid_px, row.ask_px) {

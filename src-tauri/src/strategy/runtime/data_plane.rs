@@ -125,11 +125,14 @@ impl PairDataPlane {
             return;
         }
         match tokio::task::spawn_blocking(move || {
-            premium::hydrate_rings_batch(&db, &missing, hours);
+            premium::hydrate_rings_batch(&db, &missing, hours)
         })
         .await
         {
-            Ok(()) => self.mark_hydrated(pair_key, now_ms),
+            Ok(Ok(())) => self.mark_hydrated(pair_key, now_ms),
+            Ok(Err(e)) => {
+                tracing::warn!("[data_plane] hydrate_rings_batch failed for {pair_key}: {e}");
+            }
             Err(e) => tracing::warn!("[data_plane] hydrate_rings_batch join error for {pair_key}: {e}"),
         }
     }

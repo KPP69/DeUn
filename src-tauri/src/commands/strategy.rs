@@ -5,7 +5,6 @@
 //! Command names are the function names: `list_strategies`,
 //! `save_strategy`, `set_strategy_enabled`, `delete_strategy`.
 
-use crate::strategy::spread::premium::PremiumAnalysis;
 use crate::strategy::{SaveStrategyInput, SaveStrategyResult, StrategyInstance, StrategyView};
 use crate::AppState;
 use std::sync::Arc;
@@ -725,24 +724,6 @@ pub async fn close_strategy_positions(
     .await
 }
 
-/// Mean-reversion calibration: analyze one pair's recorded premium
-/// minutes into a midline / upper / lower band. `hours` is the look
-/// back window, `fees_bps` the combined taker fee.
-#[tauri::command]
-pub async fn analyze_premium(
-    state: State<'_, Arc<AppState>>,
-    pair_key: String,
-    hours: f64,
-    fees_bps: f64,
-) -> Result<PremiumAnalysis, String> {
-    let db = state.db.clone();
-    tokio::task::spawn_blocking(move || {
-        crate::strategy::spread::premium::analyze_premium(&db, &pair_key, hours, fees_bps)
-    })
-    .await
-    .map_err(|e| format!("后台任务执行失败：{e}"))?
-}
-
 /// Auto-mode 24h pool calibration ranking: evaluates all common symbols in the
 /// strategy's recording pool, ranks by 50% space + 50% bidirectional frequency
 /// within-pool percentiles, and matches top-down against `auto_min_upper_bps`
@@ -803,47 +784,6 @@ fn build_spread_auto_analysis(
         inst.params.effective_auto_min_upper_bps(),
         inst.params.effective_auto_min_lower_bps(),
     )
-}
-
-async fn run_strategy_analysis<T, F>(
-    state: State<'_, Arc<AppState>>,
-    strategy_id: String,
-    task_label: &'static str,
-    f: F,
-) -> Result<T, String>
-where
-    T: Send + 'static,
-    F: FnOnce(&AppState, StrategyInstance) -> Result<T, String> + Send + 'static,
-{
-    let state = Arc::clone(state.inner());
-    tokio::task::spawn_blocking(move || {
-        let inst = crate::strategy::load_strategies(&state.db)?
-            .into_iter()
-            .find(|s| s.id == strategy_id)
-            .ok_or_else(|| format!("未找到策略：{strategy_id}"))?;
-        f(&state, inst)
-    })
-    .await
-    .map_err(|e| format!("{task_label}任务异常：{e}"))?
-}
-
-#[tauri::command]
-pub async fn analyze_auto_pool(
-    state: State<'_, Arc<AppState>>,
-    strategy_id: String,
-) -> Result<crate::strategy::spread::premium::AutoPoolAnalysis, String> {
-    run_strategy_analysis(state, strategy_id, "自动池分析", |state, inst| {
-        let ranked = state.catalog.rank_common_symbols_with_max_diff(
-            &inst.leg_a.exchange_id,
-            &inst.leg_b.exchange_id,
-            &inst.kind,
-            inst.params.effective_max_price_diff_bps(),
-        );
-        let accounts = state.db.list_accounts().unwrap_or_default();
-        let fees_bps = compute_spread_fees_bps(&inst, &accounts);
-        build_spread_auto_analysis(state, &inst, &ranked, fees_bps)
-    })
-    .await
 }
 
 fn origin_matches(order_origin: &str, filter: Option<&str>) -> bool {
@@ -1028,49 +968,6 @@ pub async fn save_rotation_strategy(
         input,
         std::time::Duration::from_secs(3),
     )
-    .await
-}
-
-#[tauri::command]
-pub async fn analyze_rotation_signals(
-    state: State<'_, Arc<AppState>>,
-    strategy_id: String,
-) -> Result<crate::strategy::rotation::RotationSignalReport, String> {
-    run_strategy_analysis(state, strategy_id, "信号分析", |state, inst| {
-        let params = inst.rotation_params.clone().unwrap_or_default();
-        let fees_a = crate::strategy::rotation::exec::account_fees_fraction(
-            &state.db,
-            &inst.leg_a.account_id,
-        );
-        let fees_b = crate::strategy::rotation::exec::account_fees_fraction(
-            &state.db,
-            &inst.leg_b.account_id,
-        );
-        let lease = state
-            .pair_leases
-            .get(&inst.leg_a.account_id, &inst.leg_b.account_id);
-        let pin_sym = lease
-            .as_ref()
-            .filter(|l| l.owner_strategy_id == inst.id)
-            .map(|l| l.symbol.as_str())
-            .or(inst.active_symbol.as_deref());
-        let mut report = crate::strategy::rotation::signal::analyze_rotation_signals_with_pin(
-            &crate::strategy::rotation::signal::RotationSignalCtx {
-                catalog: &state.catalog,
-                bus: &state.bus,
-                streams: Some(&state.streams),
-                exchange_a: &inst.leg_a.exchange_id,
-                exchange_b: &inst.leg_b.exchange_id,
-                params: &params,
-                fees_a,
-                fees_b,
-                now_ms: crate::core::util::now_ms(),
-                pin_symbol: pin_sym,
-            },
-        );
-        overlay_rotation_holding_report(state, &inst, lease.as_ref(), &mut report);
-        Ok(report)
-    })
     .await
 }
 

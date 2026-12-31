@@ -1599,13 +1599,19 @@ pub async fn tick_rotation_strategy(
             );
             state = next_state;
             cache.with_slot_mut(&inst.id, |s| s.wait_started_by_candidate.clear());
-            let _ = strategy::update_active_symbol(
+            if let Err(e) = strategy::update_active_symbol(
                 &deps.db,
                 &inst.id,
                 Some(best.symbol.clone()),
                 Some(best.leg_a_symbol.clone()),
                 Some(best.leg_b_symbol.clone()),
-            );
+            ) {
+                tracing::warn!(
+                    "[rotation] update_active_symbol failed for {} ({}): {e}",
+                    inst.id,
+                    best.symbol
+                );
+            }
             crate::strategy::runtime::invalidate_strategy_cache(&deps.db);
             persist_and_cache(deps, cache, inst, &state, ts).await;
 
@@ -3661,6 +3667,9 @@ fn compute_executable_close_pnl_breakdown(
             let vwap = vwap_for_close(leg.asks, abs_q, leg.bbo_only)?;
             (vwap, (entry_px - vwap) * abs_q)
         };
+        if !leg.taker_fee.is_finite() {
+            return None;
+        }
         let exit_fee = vwap * abs_q * leg.taker_fee.max(0.0);
         if price_pnl.is_finite() && exit_fee.is_finite() {
             Some((price_pnl, exit_fee))
@@ -3669,13 +3678,12 @@ fn compute_executable_close_pnl_breakdown(
         }
     };
 
+    if !entry_fee_usd.is_finite() {
+        return None;
+    }
     let (pnl_a, exit_fee_a) = leg_close_net(leg_a)?;
     let (pnl_b, exit_fee_b) = leg_close_net(leg_b)?;
-    let entry_fee = if entry_fee_usd.is_finite() {
-        entry_fee_usd
-    } else {
-        0.0
-    };
+    let entry_fee = entry_fee_usd;
     let gross = pnl_a + pnl_b;
     let net = gross - (exit_fee_a + exit_fee_b) - entry_fee;
     (net.is_finite() && gross.is_finite()).then_some((net, gross))
@@ -5689,10 +5697,19 @@ async fn hydrate_and_record_basis(
         let pair_key = ctx.pair_key.to_string();
         let ts_ms = ctx.ts_ms;
         let basis_bps = ctx.basis_bps;
-        let _ = tokio::task::spawn_blocking(move || {
-            let _ = record_rotation_basis_minute(&db, &pair_key, ts_ms, basis_bps);
+        match tokio::task::spawn_blocking(move || {
+            record_rotation_basis_minute(&db, &pair_key, ts_ms, basis_bps)
         })
-        .await;
+        .await
+        {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                tracing::warn!("[rotation] record_rotation_basis_minute failed: {e}");
+            }
+            Err(e) => {
+                tracing::warn!("[rotation] record_rotation_basis_minute join error: {e}");
+            }
+        }
     }
 }
 

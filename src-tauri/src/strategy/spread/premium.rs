@@ -614,14 +614,27 @@ fn chunked_in_params(since: i64, chunk: &[String]) -> (String, Vec<rusqlite::typ
     (placeholders, params)
 }
 
-pub(crate) fn hydrate_rings_batch(db: &DataEngine, pair_keys: &[String], hours: i64) {
+pub(crate) fn hydrate_rings_batch(
+    db: &DataEngine,
+    pair_keys: &[String],
+    hours: i64,
+) -> Result<(), String> {
     let window_ms = (hours.max(1) * 3_600_000).max(DEFAULT_CACHE_WINDOW_MS);
     let missing = unhydrated_pair_keys(db, pair_keys, window_ms / 3_600_000);
     if missing.is_empty() {
-        return;
+        return Ok(());
     }
     let since = now_ms() - window_ms;
-    let fetched = query_minutes_batch(db, &missing, since).unwrap_or_default();
+    let fetched = match query_minutes_batch(db, &missing, since) {
+        Ok(m) => m,
+        Err(e) => {
+            tracing::warn!(
+                "[premium] hydrate_rings_batch SQLite query failed ({} keys): {e}",
+                missing.len()
+            );
+            return Err(e);
+        }
+    };
     let mut map = crate::core::util::write_recover(midline_cache());
     for pk in missing {
         let points = fetched
@@ -641,6 +654,7 @@ pub(crate) fn hydrate_rings_batch(db: &DataEngine, pair_keys: &[String], hours: 
             },
         );
     }
+    Ok(())
 }
 
 fn query_minutes(db: &DataEngine, pair_key: &str, since: i64) -> Result<Vec<Minute>, String> {
@@ -2404,7 +2418,7 @@ mod prop_tests {
             invalidate_midline_cache(&env.db, pk);
         }
         let pk_vec: Vec<String> = pks.iter().map(|s| s.to_string()).collect();
-        hydrate_rings_batch(&env.db, &pk_vec, 24);
+        hydrate_rings_batch(&env.db, &pk_vec, 24).expect("hydrate_rings_batch");
         for pk in pks {
             assert_eq!(recent_minute_count(&env.db, pk, 24), 1);
         }

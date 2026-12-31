@@ -48,7 +48,7 @@ pub struct AppState {
     /// Shared single-shot naked-dust bump guard cleared on manual close.
     pub dust_bump_tried: crate::strategy::runtime::DustBumpTriedMap,
     /// Shared active auto-mode recording candidate pools (`strategy_id -> base_symbols`)
-    /// so `analyze_auto_pool` inspects the exact live recording pool.
+    /// so `analyze_pair_signals` inspects the exact live recording pool.
     pub auto_pools: Arc<std::sync::Mutex<std::collections::HashMap<String, Vec<String>>>>,
     /// Shared in-memory runtime cache for rotation strategies (`states` / `rings` / `last_persisted`).
     pub rotation_cache: Arc<crate::strategy::rotation::exec::RotationRuntimeCache>,
@@ -420,10 +420,7 @@ pub fn run() {
             commands::strategy::save_strategy,
             commands::strategy::set_strategy_enabled,
             commands::strategy::delete_strategy,
-            commands::strategy::analyze_premium,
-            commands::strategy::analyze_auto_pool,
             commands::strategy::save_rotation_strategy,
-            commands::strategy::analyze_rotation_signals,
             commands::strategy::disable_all_strategies,
             commands::strategy::list_strategy_records,
             commands::strategy::close_strategy_positions

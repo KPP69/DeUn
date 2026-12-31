@@ -82,7 +82,7 @@ fn apply_proxy_policy(
             return (b.no_proxy(), false);
         }
         match reqwest::Proxy::all(url) {
-            Ok(p) => return (b.proxy(p), true),
+            Ok(p) => return (b.proxy(p.no_proxy(reqwest::NoProxy::from_env())), true),
             Err(e) => {
                 let safe_url = redact_url_for_log(url);
                 tracing::warn!("[proxy] ignoring invalid proxy url {safe_url}: {e}");
@@ -164,7 +164,9 @@ fn redact_url_after_scheme(after_scheme: &str) -> (&str, &str) {
     if let Some(at) = authority.rfind('@') {
         return (&authority[at + 1..], path);
     }
-    if looks_like_unencoded_userinfo(authority) {
+    if looks_like_unencoded_userinfo(authority)
+        || (authority.contains(':') && without_qf.contains('@'))
+    {
         if let Some(at) = after_scheme.rfind('@') {
             let after_at = &after_scheme[at + 1..];
             let host_and_path = after_at.split(['?', '#']).next().unwrap_or(after_at);

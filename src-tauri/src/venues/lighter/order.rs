@@ -17,8 +17,8 @@
 //! - `SignCancelOrder` takes the client order index **or** the
 //!   exchange order index (lighter-go `L2CancelOrderTxInfo.Index`:
 //!   "Client Order Index or Order Index of the order to cancel").
-//!   `capabilities().trading` stays false until a real-machine minimal
-//!   order passes.
+//!   Live order placement/cancellation uses signed L2 transactions with
+//!   serialized per-key nonce allocation.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -1113,7 +1113,7 @@ impl LighterAdapter {
                 if let Some(tx) = self.fetch_tx_status(&cancel_tx_hash).await {
                     if tx.status == 2 {
                         tokio::time::sleep(Duration::from_millis(150)).await;
-                        break;
+                        return Ok(());
                     }
                     if tx.status == 0 {
                         self.clear_nonce_if(cancel_nonce);
@@ -1140,8 +1140,16 @@ impl LighterAdapter {
                     }
                 }
             }
+            if is_terminal_stored(&self.orders, &tracked_cloid) {
+                return Ok(());
+            }
+            return Err(VenueError::UnknownOutcome(format!(
+                "Lighter 撤单交易在 1.8s 内未确认终态（order_id={order_id}, tx={cancel_tx_hash}），需对账确认"
+            )));
         }
-        Ok(())
+        Err(VenueError::UnknownOutcome(format!(
+            "Lighter 撤单未返回交易哈希（order_id={order_id}），需对账确认"
+        )))
     }
 
     /// Only treat a `tx_status == 0` cancel as confirmed-gone when REST returns
