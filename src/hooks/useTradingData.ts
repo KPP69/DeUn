@@ -122,7 +122,7 @@ export function mergeRestOpenOrders(
     const terminalTs = lookupOrderMap(wsTerminalAt, restOrder);
     const wsOrder = lookupOrderMap(wsLatestByKey, restOrder);
     if (
-      (terminalTs !== undefined && (terminalTs >= pollStartedAt || (restOrder.updatedAt > 0 && terminalTs >= restOrder.updatedAt))) ||
+      (terminalTs !== undefined && terminalTs >= pollStartedAt) ||
       isWsTerminalNewer(restOrder, wsOrder)
     ) continue;
 

@@ -196,7 +196,7 @@ function ConsoleDrawerBody({ onClose }: { onClose: () => void }) {
     const ro = new ResizeObserver(measure);
     ro.observe(el);
     return () => ro.disconnect();
-  }, [height]);
+  }, []);
 
   useLayoutEffect(() => {
     if (scrollRafRef.current !== null) {

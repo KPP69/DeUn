@@ -135,7 +135,9 @@ export default function ProtectionModal({
         ? 0
         : Math.abs(target.qty);
   const liveMarkPrice =
-    livePosition && livePosition.markPrice > 0 ? livePosition.markPrice : (target?.markPrice ?? 0);
+    livePosition && Number.isFinite(livePosition.markPrice) && livePosition.markPrice > 0
+      ? livePosition.markPrice
+      : (target?.markPrice ?? 0);
 
   const openOrdersRef = useRef(openOrders);
   openOrdersRef.current = openOrders;
@@ -193,7 +195,9 @@ export default function ProtectionModal({
       return;
     }
     const currentMarkPrice =
-      currentPos && currentPos.markPrice > 0 ? currentPos.markPrice : target.markPrice;
+      currentPos && Number.isFinite(currentPos.markPrice) && currentPos.markPrice > 0
+        ? currentPos.markPrice
+        : target.markPrice;
     const errs = validateProtect(target.side, currentMarkPrice, tpInput, slInput);
     const tpQ =
       !atomicTpslPair && tpInput.trim() ? parseQty(tpQtyInput, maxQty) : { val: maxQty };

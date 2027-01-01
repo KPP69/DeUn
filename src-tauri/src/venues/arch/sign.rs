@@ -45,8 +45,8 @@ impl fmt::Debug for ArchSigner {
 impl ArchSigner {
     /// Construct a signer from a 64-hex-char (32-byte) secp256k1 secret key.
     pub(crate) fn from_secret_hex(secret_hex: &str) -> Result<Self, String> {
-        let secret_bytes = decode_hex_32(secret_hex, "secret_key")?;
-        let signing_key = SigningKey::from_bytes(&secret_bytes)
+        let secret_bytes = zeroize::Zeroizing::new(decode_hex_32(secret_hex, "secret_key")?);
+        let signing_key = SigningKey::from_bytes(&secret_bytes[..])
             .map_err(|e| format!("invalid Arch secp256k1 secret key: {e}"))?;
         let pubkey_hex = hex::encode(signing_key.verifying_key().to_bytes());
         Ok(Self {

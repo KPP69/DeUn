@@ -2185,3 +2185,135 @@ fn audit_r12_a2_5_clear_strategy_cancel_respects_active_waiters() {
     assert!(!flag.load(std::sync::atomic::Ordering::Acquire));
     deun_lib::strategy::runtime::clear_strategy_control_and_cancel(sid);
 }
+
+#[test]
+fn audit_r13_p2_1_rotation_partial_manual_close_conserves_entry_fee() {
+    // Case A: no prior partial close; leg 1 succeeds, leg 2 fails, then retry closes leg 2.
+    let mut st = deun_lib::strategy::rotation::state_machine::RotationState {
+        active_symbol: Some("ETH".to_string()),
+        opened_at_ms: Some(1_000),
+        entry_fee_usd: Some(10.0),
+        ..Default::default()
+    };
+    deun_lib::strategy::runtime::record_partial_rotation_manual_close_leg(&mut st, 1_000.0, 3.0, 5.0);
+    assert!((st.closed_tranche_notional_usd - 500.0).abs() < 1e-9);
+    assert!((st.closed_tranche_fee_usd - 8.0).abs() < 1e-9);
+    let settled = deun_lib::strategy::rotation::state_machine::RotationState::settle_manual_close(
+        Some(&st),
+        500.0,
+        3.0,
+        7.0,
+        500,
+        "ETH",
+        2_000,
+    );
+    assert!(
+        (settled.fee_usd - 16.0).abs() < 1e-9,
+        "[R13-P2-1] expected full entry(10) + exit1(3) + exit2(3) = 16.0, got {}",
+        settled.fee_usd
+    );
+
+    // Case B: 60% prior partial close already booked (6.0 entry + 2.0 exit = 8.0),
+    // then manual close leg 1 closes remaining 40% (notional=400, exit=1.0), leg 2 fails, then retry.
+    let mut st2 = deun_lib::strategy::rotation::state_machine::RotationState {
+        active_symbol: Some("BTC".to_string()),
+        opened_at_ms: Some(1_000),
+        entry_fee_usd: Some(10.0),
+        closed_tranche_notional_usd: 600.0,
+        closed_tranche_fee_usd: 8.0,
+        ..Default::default()
+    };
+    deun_lib::strategy::runtime::record_partial_rotation_manual_close_leg(&mut st2, 400.0, 1.0, 2.0);
+    assert!((st2.closed_tranche_notional_usd - 800.0).abs() < 1e-9);
+    assert!((st2.closed_tranche_fee_usd - 11.0).abs() < 1e-9);
+    let settled2 = deun_lib::strategy::rotation::state_machine::RotationState::settle_manual_close(
+        Some(&st2),
+        200.0,
+        1.0,
+        3.0,
+        500,
+        "BTC",
+        2_000,
+    );
+    assert!(
+        (settled2.fee_usd - 14.0).abs() < 1e-9,
+        "[R13-P2-1] expected full entry(10) + exit0(2) + exit1(1) + exit2(1) = 14.0, got {}",
+        settled2.fee_usd
+    );
+}
+
+#[test]
+fn audit_r13_p2_2_order_store_hydration_isolates_cross_account_fills() {
+    let (db, _dir) = temp_db("r13_p2_2_cross_acct_fills");
+    let fill_a = TradeInfo {
+        trade_id: "t-shared-1".to_string(),
+        order_id: "oid-shared-1".to_string(),
+        client_order_id: String::new(),
+        exchange_id: "lighter".to_string(),
+        account_id: "acct-a".to_string(),
+        symbol: "BTC".to_string(),
+        side: "buy".to_string(),
+        price: 50_000.0,
+        quantity: 0.1,
+        fee: Some(0.5),
+        fee_currency: Some("USD".to_string()),
+        timestamp: 1_000,
+    };
+    let mut fill_b = fill_a.clone();
+    fill_b.account_id = "acct-b".to_string();
+    fill_b.quantity = 0.2;
+    db.save_trade_fills("acct-a:oid:oid-shared-1", false, &[fill_a]);
+    db.save_trade_fills("acct-b:oid:oid-shared-1", false, &[fill_b]);
+    db.flush_order_history().expect("flush cross-account fills");
+
+    let store = OrderStore::with_runtime(Arc::clone(&db), EventBus::new(64));
+    let fills = store.list_fills();
+    assert_eq!(fills.len(), 2, "[R13-P2-2] both accounts' fills must hydrate without cross-account collision");
+    assert!(fills.iter().any(|f| f.account_id == "acct-a" && (f.quantity - 0.1).abs() < 1e-9));
+    assert!(fills.iter().any(|f| f.account_id == "acct-b" && (f.quantity - 0.2).abs() < 1e-9));
+}
+
+#[test]
+fn audit_r13_p2_6_resolve_subscribed_err_sym_ignores_non_symbol_id() {
+    let mut subscribed = std::collections::HashSet::new();
+    subscribed.insert("BTC".to_string());
+    subscribed.insert("ETH".to_string());
+
+    let mut arch_map = std::collections::HashMap::new();
+    arch_map.insert(7u16, ("BTC".to_string(), 0.1));
+
+    let mut lighter_map = std::collections::HashMap::new();
+    lighter_map.insert(42u64, "ETH".to_string());
+
+    // Non-symbol request id must NOT short-circuit Arch `market` fallback.
+    let arch_err = serde_json::json!({
+        "id": "req-99",
+        "market": 7,
+        "error": "rate limited"
+    });
+    assert_eq!(
+        deun_lib::data_engine::realtime::resolve_subscribed_err_sym(
+            &arch_err,
+            &subscribed,
+            &arch_map,
+            &lighter_map,
+        ),
+        Some("BTC".to_string())
+    );
+
+    // Non-symbol request id must NOT short-circuit Lighter `channel` fallback.
+    let lighter_err = serde_json::json!({
+        "id": "req-100",
+        "channel": "order_book/42",
+        "error": "temporarily unavailable"
+    });
+    assert_eq!(
+        deun_lib::data_engine::realtime::resolve_subscribed_err_sym(
+            &lighter_err,
+            &subscribed,
+            &arch_map,
+            &lighter_map,
+        ),
+        Some("ETH".to_string())
+    );
+}

@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Icon, Tooltip, UnstyledButton, type IconName } from "./ui";
 import type { StrategyView } from "../lib/types";
 import { useAppStore, type PageKey } from "../store/useAppStore";
@@ -138,13 +138,39 @@ export default function Sidebar() {
   const accountsLoaded = useAccountStore((s) => s.loaded);
   const schemas = useVenueStore((s) => s.schemas);
   const pairs = useStrategyStore((s) => s.pairs);
-  const tradingCount = useLiveStore((s) =>
-    dedupeLivePositions(s.live, {
-      accounts: accountsLoaded ? accounts : null,
+  const countCacheRef = useRef<{
+    live: unknown;
+    accounts: unknown;
+    schemas: unknown;
+    pairs: unknown;
+    count: number;
+  } | null>(null);
+  const effectiveAccounts = accountsLoaded ? accounts : null;
+  const tradingCount = useLiveStore((s) => {
+    const c = countCacheRef.current;
+    if (
+      c &&
+      c.live === s.live &&
+      c.accounts === effectiveAccounts &&
+      c.schemas === schemas &&
+      c.pairs === pairs
+    ) {
+      return c.count;
+    }
+    const count = dedupeLivePositions(s.live, {
+      accounts: effectiveAccounts,
       schemas,
       pairs,
-    }).length,
-  );
+    }).length;
+    countCacheRef.current = {
+      live: s.live,
+      accounts: effectiveAccounts,
+      schemas,
+      pairs,
+      count,
+    };
+    return count;
+  });
   const strategyAlert = useStrategyStore((s) =>
     s.strategies ? hasStrategyAlert(s.strategies) : false,
   );

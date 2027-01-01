@@ -235,12 +235,19 @@ impl OrderStore {
         let mut initial_fill_rows = 0usize;
         for f in db.load_trade_fills(1000) {
             let key = if f.client_order_id.is_empty() {
-                f.order_id.clone()
+                if !f.account_id.is_empty() && !f.order_id.is_empty() {
+                    format!("{}:oid:{}", f.account_id, f.order_id)
+                } else {
+                    f.order_id.clone()
+                }
             } else {
                 f.client_order_id.clone()
             };
             let entry = initial_fills.entry(key).or_default();
-            if !entry.iter().any(|e| e.trade_id == f.trade_id && e.side == f.side) {
+            if !entry
+                .iter()
+                .any(|e| e.account_id == f.account_id && e.trade_id == f.trade_id && e.side == f.side)
+            {
                 entry.push(f);
                 initial_fill_rows += 1;
             }
@@ -1749,11 +1756,15 @@ impl OrderStore {
                             continue;
                         }
                         let already_in_ram = !f.trade_id.is_empty()
-                            && entry.iter().any(|e| e.trade_id == f.trade_id && e.side == f.side);
-                        migrated_real.push(f.clone());
+                            && entry.iter().any(|e| {
+                                e.account_id == f.account_id
+                                    && e.trade_id == f.trade_id
+                                    && e.side == f.side
+                            });
                         if already_in_ram {
                             continue;
                         }
+                        migrated_real.push(f.clone());
                         entry.push(f);
                         total_rows = total_rows.saturating_add(1);
                     }

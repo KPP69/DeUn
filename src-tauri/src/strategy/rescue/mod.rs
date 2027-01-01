@@ -1534,7 +1534,7 @@ async fn execute_anomaly_rescue(
                                     exchange_id: target.leg.exchange_id.clone(),
                                     account_id: target.leg.account_id.clone(),
                                     symbol: target.leg.symbol.clone(),
-                                    side: side.to_string(),
+                                    side: (if side == "buy" { "sell" } else { "buy" }).to_string(),
                                     order_type: "market".to_string(),
                                     quantity: qty,
                                     price: Some(target.mark),

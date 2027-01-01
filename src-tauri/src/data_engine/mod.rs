@@ -279,15 +279,32 @@ fn execute_order_write_batch_once(
                     f.quantity
                 );
             }
-            let base = if !f.exchange_id.is_empty() {
-                let prefix = format!("{}:", f.exchange_id);
-                if raw.starts_with(&prefix) {
-                    raw.to_string()
-                } else {
-                    format!("{prefix}{raw}")
+            let base = match (!f.exchange_id.is_empty(), !f.account_id.is_empty()) {
+                (true, true) => {
+                    let prefix = format!("{}:{}:", f.exchange_id, f.account_id);
+                    if raw.starts_with(&prefix) {
+                        raw.to_string()
+                    } else {
+                        format!("{prefix}{raw}")
+                    }
                 }
-            } else {
-                raw.to_string()
+                (true, false) => {
+                    let prefix = format!("{}:", f.exchange_id);
+                    if raw.starts_with(&prefix) {
+                        raw.to_string()
+                    } else {
+                        format!("{prefix}{raw}")
+                    }
+                }
+                (false, true) => {
+                    let prefix = format!("{}:", f.account_id);
+                    if raw.starts_with(&prefix) {
+                        raw.to_string()
+                    } else {
+                        format!("{prefix}{raw}")
+                    }
+                }
+                (false, false) => raw.to_string(),
             };
             // Lighter self-trades share the same `trade_id` across the sell (ask) and buy (bid) legs.
             // Suffix with `:side` so SQLite `PRIMARY KEY (trade_id)` retains both legs cleanly.
@@ -1863,7 +1880,7 @@ mod writer_tx_tests {
             .lock()
             .query_row(
                 "SELECT COUNT(*) FROM trade_fills WHERE trade_id = ?1",
-                params![format!("{}:{}", fill.exchange_id, fill.trade_id)],
+                params![format!("{}:{}:{}", fill.exchange_id, fill.account_id, fill.trade_id)],
                 |r| r.get(0),
             )
             .expect("count trade_fills");
@@ -2631,7 +2648,7 @@ mod writer_tx_tests {
             .lock()
             .query_row(
                 "SELECT timestamp, payload_json FROM trade_fills WHERE trade_id = ?1",
-                params!["test_ex:fill-1"],
+                params!["test_ex:acc-1:fill-1"],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .expect("read fill after older");
@@ -2646,7 +2663,7 @@ mod writer_tx_tests {
             .lock()
             .query_row(
                 "SELECT timestamp, payload_json FROM trade_fills WHERE trade_id = ?1",
-                params!["test_ex:fill-1"],
+                params!["test_ex:acc-1:fill-1"],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .expect("read fill after equal");
@@ -2661,7 +2678,7 @@ mod writer_tx_tests {
             .lock()
             .query_row(
                 "SELECT timestamp, payload_json FROM trade_fills WHERE trade_id = ?1",
-                params!["test_ex:fill-1"],
+                params!["test_ex:acc-1:fill-1"],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .expect("read fill after newer");

@@ -3012,6 +3012,57 @@ fn gate_33_rescue_commit_authoritative_positions_must_use() {
 /// Gate 34 ([V-02]): Venue adapters must never call unscoped `self.orders.get(...)`
 /// in production code; use `get_for_account` or `get_by_account_oid` to enforce
 /// multi-account isolation.
+fn strip_rust_comments_preserving_newlines(src: &str) -> String {
+    let bytes = src.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    let mut in_str = false;
+    while i < bytes.len() {
+        if in_str {
+            out.push(bytes[i]);
+            if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                i += 1;
+                out.push(bytes[i]);
+            } else if bytes[i] == b'"' {
+                in_str = false;
+            }
+            i += 1;
+            continue;
+        }
+        if bytes[i] == b'"' {
+            in_str = true;
+            out.push(bytes[i]);
+            i += 1;
+        } else if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+        } else if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+            i += 2;
+            let mut depth = 1usize;
+            while i < bytes.len() && depth > 0 {
+                if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                    depth += 1;
+                    i += 2;
+                } else if i + 1 < bytes.len() && bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                    depth -= 1;
+                    i += 2;
+                } else {
+                    if bytes[i] == b'\n' {
+                        out.push(b'\n');
+                    }
+                    i += 1;
+                }
+            }
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 #[test]
 fn gate_34_venues_never_call_unscoped_orders_get() {
     let venues_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/venues");
@@ -3025,7 +3076,7 @@ fn gate_34_venues_never_call_unscoped_orders_get() {
                 stack.push(path);
             } else if path.extension().and_then(|e| e.to_str()) == Some("rs") {
                 let src = std::fs::read_to_string(&path).expect("read venue rs");
-                let prod = strip_test_code(&src);
+                let prod = strip_rust_comments_preserving_newlines(&strip_test_code(&src));
                 let bytes = prod.as_bytes();
                 let needle = b".orders";
                 let mut pos = 0usize;
@@ -3044,6 +3095,21 @@ fn gate_34_venues_never_call_unscoped_orders_get() {
                             let mut j = i + 3;
                             while j < bytes.len() && bytes[j].is_ascii_whitespace() {
                                 j += 1;
+                            }
+                            if prod[j..].starts_with("::<") {
+                                j += 3;
+                                let mut depth = 1usize;
+                                while j < bytes.len() && depth > 0 {
+                                    match bytes[j] {
+                                        b'<' => depth += 1,
+                                        b'>' => depth -= 1,
+                                        _ => {}
+                                    }
+                                    j += 1;
+                                }
+                                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                                    j += 1;
+                                }
                             }
                             if j < bytes.len() && bytes[j] == b'(' {
                                 let line_no = prod[..start].bytes().filter(|&b| b == b'\n').count() + 1;

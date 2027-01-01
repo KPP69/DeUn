@@ -121,6 +121,47 @@ enum FrameAction {
 }
 
 /// Application-level control frames handled before orderbook parsing.
+/// Resolve the subscribed symbol referenced by a venue WS error frame without allowing
+/// a non-symbol `id` (e.g. RPC request ID) to short-circuit `market` or `channel` fallbacks.
+pub fn resolve_subscribed_err_sym(
+    v: &serde_json::Value,
+    subscribed: &HashSet<String>,
+    arch_id_to_sym: &HashMap<u16, (String, f64)>,
+    lighter_id_to_sym: &HashMap<u64, String>,
+) -> Option<String> {
+    v.get("symbol")
+        .and_then(|s| s.as_str())
+        .filter(|s| !s.is_empty() && subscribed.contains(*s))
+        .map(|s| s.to_string())
+        .or_else(|| {
+            v.get("id")
+                .and_then(|s| s.as_str())
+                .filter(|s| !s.is_empty() && subscribed.contains(*s))
+                .map(|s| s.to_string())
+        })
+        .or_else(|| {
+            v.get("market")
+                .and_then(|m| {
+                    m.as_u64()
+                        .or_else(|| m.as_str().and_then(|s| s.parse().ok()))
+                })
+                .and_then(|mid| u16::try_from(mid).ok())
+                .and_then(|mid| arch_id_to_sym.get(&mid).map(|(s, _)| s.clone()))
+                .filter(|s| subscribed.contains(s))
+        })
+        .or_else(|| {
+            v.get("channel")
+                .and_then(|c| c.as_str())
+                .and_then(|ch| {
+                    ch.strip_prefix("order_book:")
+                        .or_else(|| ch.strip_prefix("order_book/"))
+                })
+                .and_then(|id_str| id_str.parse::<u64>().ok())
+                .and_then(|mid| lighter_id_to_sym.get(&mid).cloned())
+                .filter(|s| subscribed.contains(s))
+        })
+}
+
 #[derive(Debug, PartialEq, Eq)]
 enum ControlAction {
     /// Reply immediately with this JSON text frame (e.g. Lighter `{"type":"pong"}`).
@@ -1370,7 +1411,6 @@ impl RealtimeEngine {
                             continue;
                         }
                         if sub_ctx.try_subscribe(&mut write, &sym, "动态订阅发送失败").await? {
-                            sub_err_backoff.remove(&sym);
                             slots
                                 .entry(sym.clone())
                                 .or_insert_with(|| self.bus.get_or_register_slot(exchange_id, &sym));
@@ -1467,6 +1507,7 @@ impl RealtimeEngine {
                                                 &slot,
                                                 book.to_book(&key.0, &key.1, 10, now_ms()),
                                             );
+                                            sub_err_backoff.remove(&key.1);
                                         }
                                     }
                                     continue;
@@ -1549,6 +1590,7 @@ impl RealtimeEngine {
                                                         &slot,
                                                         book.to_book(&key.0, &key.1, 10, now_ms()),
                                                     );
+                                                    sub_err_backoff.remove(&key.1);
                                                 }
                                             }
                                         }
@@ -1621,6 +1663,7 @@ impl RealtimeEngine {
                                                             .or_insert_with(|| self.bus.get_or_register_slot(&key.0, &key.1)),
                                                     );
                                                     self.publish_slot_if_wanted(&key, &slot, b);
+                                                    sub_err_backoff.remove(&key.1);
                                                 }
                                                 FrameAction::Resubscribe => {
                                                     book.clear();
@@ -1686,6 +1729,7 @@ impl RealtimeEngine {
                                                         &slot,
                                                         book.to_book(&key.0, &key.1, 10, now_ms()),
                                                     );
+                                                    sub_err_backoff.remove(&key.1);
                                                 }
                                             }
                                         }
@@ -1743,28 +1787,13 @@ impl RealtimeEngine {
                                         ),
                                     );
                                 } else {
-                                    let resolved_err_sym = v
-                                        .get("symbol")
-                                        .and_then(|s| s.as_str())
-                                        .or_else(|| v.get("id").and_then(|s| s.as_str()))
-                                        .filter(|s| !s.is_empty())
-                                        .map(|s| s.to_string())
-                                        .or_else(|| {
-                                            v.get("market")
-                                                .and_then(|m| m.as_u64().or_else(|| m.as_str().and_then(|s| s.parse().ok())))
-                                                .and_then(|mid| u16::try_from(mid).ok())
-                                                .and_then(|mid| sub_ctx.arch_id_to_sym.get(&mid).map(|(s, _)| s.clone()))
-                                        })
-                                        .or_else(|| {
-                                            v.get("channel")
-                                                .and_then(|c| c.as_str())
-                                                .and_then(|ch| ch.strip_prefix("order_book:").or_else(|| ch.strip_prefix("order_book/")))
-                                                .and_then(|id_str| id_str.parse::<u64>().ok())
-                                                .and_then(|mid| sub_ctx.lighter_id_to_sym.get(&mid).cloned())
-                                        });
-                                    if let Some(failed_sym) = resolved_err_sym
-                                        .filter(|s| sub_ctx.subscribed.contains(s))
-                                    {
+                                    let resolved_err_sym = resolve_subscribed_err_sym(
+                                        &v,
+                                        &sub_ctx.subscribed,
+                                        &sub_ctx.arch_id_to_sym,
+                                        &sub_ctx.lighter_id_to_sym,
+                                    );
+                                    if let Some(failed_sym) = resolved_err_sym {
                                         sub_ctx.subscribed.remove(&failed_sym);
                                         books.remove(&failed_sym);
                                         slots.remove(&failed_sym);
@@ -1867,6 +1896,7 @@ impl RealtimeEngine {
                                             .or_insert_with(|| self.bus.get_or_register_slot(&key.0, &key.1)),
                                     );
                                     self.publish_slot_if_wanted(&key, &slot, b);
+                                    sub_err_backoff.remove(&key.1);
                                 }
                                 FrameAction::Resubscribe => {
                                     book.clear();

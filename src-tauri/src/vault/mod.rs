@@ -296,7 +296,7 @@ impl VaultStore {
             (true, _) => {
                 let key = read_key_file(&paths.vault_key_path)?;
                 let map = if enc_exists {
-                    let raw = read_regular_file_checked(&paths.vault_enc_path, false, "vault data")?;
+                    let raw = read_regular_file_checked(&paths.vault_enc_path, true, "vault data")?;
                     let mut plain = decrypt_bytes(&key, &raw)?;
                     let parsed = serde_json::from_slice::<HashMap<String, Value>>(&plain)
                         .map_err(|_| VaultError::DecryptFailed);

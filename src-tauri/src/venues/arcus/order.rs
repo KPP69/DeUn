@@ -261,6 +261,26 @@ fn map_order_error_inner(
         } else {
             crate::venues::common::sanitize_http_error_body(body, 200)
         };
+        let err_code = v
+            .get("code")
+            .and_then(|c| c.as_i64().or_else(|| c.as_str().and_then(|s| s.parse::<i64>().ok())));
+        let detail_lower = detail.to_ascii_lowercase();
+        if matches!(err_code, Some(418 | 429))
+            || detail_lower.contains("rate limit")
+            || detail_lower.contains("rate_limit")
+            || detail_lower.contains("ratelimit")
+            || detail_lower.contains("too many requests")
+        {
+            let rl_code = if err_code == Some(418) || detail_lower.contains("418") {
+                418
+            } else {
+                429
+            };
+            return VenueError::RateLimited {
+                code: Some(rl_code),
+                msg: detail,
+            };
+        }
         return VenueError::Rejected {
             code: None,
             msg: detail,
@@ -3047,6 +3067,27 @@ mod tests {
             err,
             crate::core::error::VenueError::RateLimited { code: Some(418), msg }
                 if msg == "ip banned temporarily"
+        ));
+    }
+
+    #[test]
+    fn map_order_error_treats_http_200_rate_limit_as_rate_limited() {
+        let err_429 = super::map_place_order_error(
+            reqwest::StatusCode::OK,
+            r#"{"code":429,"message":"rate limit exceeded"}"#,
+        );
+        assert!(matches!(
+            err_429,
+            crate::core::error::VenueError::RateLimited { code: Some(429), .. }
+        ));
+
+        let err_text = super::map_order_error(
+            reqwest::StatusCode::OK,
+            r#"{"reason":"TOO_MANY_REQUESTS: rate_limit hit"}"#,
+        );
+        assert!(matches!(
+            err_text,
+            crate::core::error::VenueError::RateLimited { code: Some(429), .. }
         ));
     }
 }

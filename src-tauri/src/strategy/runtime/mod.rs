@@ -49,6 +49,7 @@ struct StrategyControlEntry {
     cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
     epoch: u64,
     cancel_waiters: usize,
+    pending_remove: bool,
 }
 
 static STRATEGY_CONTROL_STATE: OnceLock<Mutex<HashMap<String, StrategyControlEntry>>> =
@@ -77,7 +78,9 @@ fn with_control_entry<R>(
         cancel: None,
         epoch: 0,
         cancel_waiters: 0,
+        pending_remove: false,
     });
+    entry.pending_remove = false;
     f(entry)
 }
 
@@ -215,7 +218,8 @@ pub fn release_strategy_cancel_waiter(strategy_id: &str, allow_clear: bool) -> b
         }
         cleared = true;
     }
-    if entry.epoch == 0 && entry.cancel.is_none() && entry.cancel_waiters == 0 {
+    if entry.pending_remove && entry.cancel_waiters == 0 {
+        entry.cancel = None;
         map.remove(strategy_id);
     }
     cleared
@@ -395,6 +399,8 @@ pub fn clear_strategy_control_and_cancel(strategy_id: &str) {
             if entry.cancel_waiters == 0 {
                 entry.cancel = None;
                 map.remove(strategy_id);
+            } else {
+                entry.pending_remove = true;
             }
         }
     }
@@ -1888,17 +1894,12 @@ pub async fn close_strategy_positions_with_context(
         if closed_legs == 1 {
             if is_rotation {
                 if let Some(ref mut rs) = rot_state {
-                    if notional_usd.is_finite() && notional_usd > 0.0 {
-                        // Each leg contributes half of the paired position notional (matching
-                        // `closed_legs == 2 => notional_usd * 0.5`).
-                        rs.closed_tranche_notional_usd += notional_usd * 0.5;
-                    }
-                    if exit_fee_usd.is_finite() && exit_fee_usd > 0.0 {
-                        rs.closed_tranche_fee_usd += exit_fee_usd;
-                    }
-                    if realized_pnl.is_finite() {
-                        rs.closed_tranche_pnl_usd += realized_pnl;
-                    }
+                    record_partial_rotation_manual_close_leg(
+                        rs,
+                        notional_usd,
+                        exit_fee_usd,
+                        realized_pnl,
+                    );
                     for cid in &manual_close_cloids {
                         if !rs.close_cloids.contains(cid) {
                             rs.close_cloids.push(cid.clone());
@@ -2314,6 +2315,54 @@ fn resolve_rotation_manual_close_fee(input: ManualCloseFeeInput<'_>) -> f64 {
                 2,
             )
             .unwrap_or(input.fallback_fee_usd)
+    }
+}
+
+/// Persist a single succeeded leg from a partially failed rotation manual close into
+/// `closed_tranche_*`, including its proportional share of `entry_fee_usd` so a retry
+/// closing the remaining leg conserves 100% of entry + exit fees in `settle_manual_close`.
+pub fn record_partial_rotation_manual_close_leg(
+    rs: &mut super::rotation::state_machine::RotationState,
+    leg_notional_usd: f64,
+    exit_fee_usd: f64,
+    realized_pnl: f64,
+) {
+    let pre_tranche_notional = if rs.closed_tranche_notional_usd.is_finite()
+        && rs.closed_tranche_notional_usd > 0.0
+    {
+        rs.closed_tranche_notional_usd
+    } else {
+        0.0
+    };
+    let leg_notional_share = if leg_notional_usd.is_finite() && leg_notional_usd > 0.0 {
+        // Each leg contributes half of the paired position notional (matching
+        // `closed_legs == 2 => notional_usd * 0.5`).
+        leg_notional_usd * 0.5
+    } else {
+        0.0
+    };
+    if leg_notional_share > 0.0 {
+        rs.closed_tranche_notional_usd += leg_notional_share;
+    }
+    let mut tranche_fee_add = if exit_fee_usd.is_finite() && exit_fee_usd > 0.0 {
+        exit_fee_usd
+    } else {
+        0.0
+    };
+    if let Some(ef) = rs.entry_fee_usd.filter(|v| v.is_finite() && *v > 0.0) {
+        let est_total_notional = pre_tranche_notional + leg_notional_usd;
+        let entry_share = if leg_notional_share > 0.0 && est_total_notional > 0.0 {
+            ef * (leg_notional_share / est_total_notional).clamp(0.0, 1.0)
+        } else {
+            ef * 0.5
+        };
+        tranche_fee_add += entry_share;
+    }
+    if tranche_fee_add > 0.0 {
+        rs.closed_tranche_fee_usd += tranche_fee_add;
+    }
+    if realized_pnl.is_finite() {
+        rs.closed_tranche_pnl_usd += realized_pnl;
     }
 }
 

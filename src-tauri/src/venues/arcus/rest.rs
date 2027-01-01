@@ -466,6 +466,14 @@ impl ArcusAdapter {
                     } else {
                         map_place_order_error(reqwest::StatusCode::OK, &raw)
                     };
+                    if let VenueError::RateLimited { code, .. } = &err {
+                        let rl_status = if *code == Some(418) {
+                            reqwest::StatusCode::IM_A_TEAPOT
+                        } else {
+                            reqwest::StatusCode::TOO_MANY_REQUESTS
+                        };
+                        self.cool_down.note_http_status(rl_status, true);
+                    }
                     return Err(err);
                 }
                 Ok(result)
@@ -514,7 +522,16 @@ impl ArcusAdapter {
         let v: Value = serde_json::from_str(body)
             .map_err(|e| VenueError::UnknownOutcome(format!("Arcus {path} 响应解析失败：{e}")))?;
         if Self::is_http_200_error(&v) {
-            return Err(map_err(status, body));
+            let err = map_err(status, body);
+            if let VenueError::RateLimited { code, .. } = &err {
+                let rl_status = if *code == Some(418) {
+                    reqwest::StatusCode::IM_A_TEAPOT
+                } else {
+                    reqwest::StatusCode::TOO_MANY_REQUESTS
+                };
+                self.cool_down.note_http_status(rl_status, true);
+            }
+            return Err(err);
         }
         Ok(v)
     }
