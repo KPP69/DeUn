@@ -412,7 +412,7 @@ impl FundingSpreadRing {
         };
         self.samples.len() >= 10
             && self.elapsed_ms() >= self.min_span_ms
-            && now_ms.saturating_sub(last_ts) <= 30_000
+            && now_ms.abs_diff(last_ts) <= 30_000
     }
 
     pub fn is_warm(&self) -> bool {

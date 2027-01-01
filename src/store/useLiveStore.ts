@@ -240,10 +240,16 @@ export const useLiveStore = create<S>((set, get) => {
     removeLive: (accountId) => {
       pendingLive.delete(accountId);
       const now = Date.now();
+      const cutoff = now - 300_000;
       set((s) => {
         const live = { ...s.live };
         delete live[accountId];
-        return { live, removedAt: { ...s.removedAt, [accountId]: now } };
+        const removedAt: Record<string, number> = {};
+        for (const [k, ts] of Object.entries(s.removedAt)) {
+          if (ts >= cutoff) removedAt[k] = ts;
+        }
+        removedAt[accountId] = now;
+        return { live, removedAt };
       });
     },
     setBook: (b) => {

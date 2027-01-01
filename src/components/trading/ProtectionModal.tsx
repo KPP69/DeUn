@@ -150,15 +150,19 @@ export default function ProtectionModal({
       openOrdersRef.current,
       target.side,
     );
-    const prot = protectionFor(target.accountId, target.symbol, replaceable, target);
     const acctLive = useLiveStore.getState().live[target.accountId];
     const currentPos = matchLivePosition(acctLive?.positions, target);
+    const freshTarget =
+      currentPos && Number.isFinite(currentPos.markPrice) && currentPos.markPrice > 0
+        ? { ...target, markPrice: currentPos.markPrice }
+        : target;
+    const prot = protectionFor(target.accountId, target.symbol, replaceable, freshTarget);
     const posQty = currentPos ? Math.abs(currentPos.qty) : acctLive ? 0 : Math.abs(target.qty);
     let tpOrderQty: number | undefined;
     let slOrderQty: number | undefined;
     for (const o of replaceable) {
       if (o.status === "unresolved" || o.status === "pending") continue;
-      const lbl = tpslLabel(o, target);
+      const lbl = tpslLabel(o, freshTarget);
       if (lbl === "tp" && o.quantity > 0) tpOrderQty = o.quantity;
       if (lbl === "sl" && o.quantity > 0) slOrderQty = o.quantity;
     }

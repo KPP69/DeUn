@@ -947,7 +947,7 @@ impl LighterAdapter {
         // WS delivers an order_id or terminal update first.
         let mut ws_info = self
             .orders
-            .get(&cloid)
+            .get_for_account(&self.account_id, &cloid)
             .filter(|o| !o.order_id.is_empty() || o.status.is_terminal());
         if ws_info.is_none() {
             let deadline = Instant::now() + Duration::from_millis(250);
@@ -967,7 +967,7 @@ impl LighterAdapter {
                 };
                 if let Some(o) = self
                     .orders
-                    .get(&cloid)
+                    .get_for_account(&self.account_id, &cloid)
                     .filter(|o| !o.order_id.is_empty() || o.status.is_terminal())
                 {
                     ws_info = Some(o);
@@ -1050,7 +1050,7 @@ impl LighterAdapter {
                 Some(idx) => idx,
                 None => self
                     .orders
-                    .get(order_id)
+                    .get_for_account(&self.account_id, order_id)
                     .and_then(|o| o.order_id.parse::<i64>().ok())
                     .ok_or_else(|| VenueError::rejected(format!("无法识别的订单号：{order_id}")))?,
             }
@@ -1065,7 +1065,7 @@ impl LighterAdapter {
             Some(order_id.to_string())
         } else {
             self.orders
-                .get(order_id)
+                .get_for_account(&self.account_id, order_id)
                 .or_else(|| self.orders.get_by_account_oid(&self.account_id, order_id))
                 .map(|o| o.client_order_id)
                 .or_else(|| self.cloid_for_client_index(cancel_index))
@@ -1425,7 +1425,7 @@ impl LighterAdapter {
         self.check_cool()?;
         let mut info = self
             .orders
-            .get(cloid)
+            .get_for_account(&self.account_id, cloid)
             .or_else(|| self.orders.get_by_account_oid(&self.account_id, cloid))
             .ok_or_else(|| VenueError::rejected(UNKNOWN_OID.to_string()))?;
         let oid: u64 = match info.order_id.parse::<u64>() {

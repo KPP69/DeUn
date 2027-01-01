@@ -1122,9 +1122,6 @@ pub async fn place_order(deps: &ExecDeps, mut intent: PlaceIntent) -> Result<Ord
                     deps.orders.insert(info.clone());
                     if fill_qty > 0.0 {
                         record_sync_fill(deps, adapter.as_ref(), SyncFillInput { info: &info, fill_qty, resolved_avg, fallback_px: order.price, sent_at, now_ts });
-                    } else {
-                        let order_key = order_key_for(&order.order_id, &cloid);
-                        maybe_record_synthetic_fill(&deps.orders, &info, order_key, info.filled_quantity, resolved_avg, now_ts);
                     }
                     let info = deps.orders.get(&cloid).unwrap_or(info);
                     crate::reconcile::log_order_outcome(&deps.bus, transport, &info);
@@ -1460,11 +1457,13 @@ pub fn aggressive_flatten_price(
     if close_side == "buy" {
         let base = book
             .and_then(|b| b.asks.first().map(|l| l.0))
+            .filter(|px| px.is_finite() && *px > 0.0)
             .unwrap_or(fallback_px);
         base * (1.0 + slip)
     } else {
         let base = book
             .and_then(|b| b.bids.first().map(|l| l.0))
+            .filter(|px| px.is_finite() && *px > 0.0)
             .unwrap_or(fallback_px);
         base * (1.0 - slip)
     }
@@ -1654,7 +1653,7 @@ pub async fn flatten_leg_with_steps_detailed(
     let close_side = if original_side == "sell" { "buy" } else { "sell" };
     ensure_catalog_ready(exec, exchange_id).await;
     let (_, _, step_opt) = resolve_catalog_instrument(&exec.catalog, exchange_id, symbol);
-    let mut step_size = step_opt.filter(|s| *s > 0.0).unwrap_or(0.0);
+    let mut step_size = step_opt.filter(|s| s.is_finite() && *s > 0.0).unwrap_or(0.0);
     use rust_decimal::prelude::ToPrimitive;
     use rust_decimal::Decimal;
     let mut remaining_dec = crate::core::precision::to_decimal(excess).max(Decimal::ZERO);
@@ -1701,7 +1700,7 @@ pub async fn flatten_leg_with_steps_detailed(
                         .catalog
                         .get_exact(&info.exchange_id, &info.symbol)
                         .and_then(|i| i.step_size)
-                        .filter(|s| *s > 0.0)
+                        .filter(|s| s.is_finite() && *s > 0.0)
                         .unwrap_or(0.0);
                 }
                 if info.filled_quantity.is_finite() && info.filled_quantity > 0.0 {
@@ -1808,7 +1807,7 @@ pub async fn top_up_lighter_leg(
         .catalog
         .get_exact(exchange_id, symbol)
         .and_then(|i| i.step_size)
-        .filter(|s| *s > 0.0)
+        .filter(|s| s.is_finite() && *s > 0.0)
         .ok_or_else(|| "较轻腿标的规格缺少有效步长".to_string())?;
     let aligned_qty = align_down(to_decimal(excess), to_decimal(step_size))
         .to_f64()
@@ -1864,7 +1863,7 @@ pub async fn bump_and_flatten_leg(
         .ok_or_else(|| "凑单清仓缺少标的目录规格".to_string())?;
     let step_size = ins
         .step_size
-        .filter(|s| *s > 0.0)
+        .filter(|s| s.is_finite() && *s > 0.0)
         .ok_or_else(|| "凑单清仓缺少有效步长".to_string())?;
     let slip = clamp_slippage_bps(base_slippage_bps);
     let bump_px = fresh_aggressive_price(exec, exchange_id, symbol, original_side, fallback_px, slip);
@@ -2869,11 +2868,10 @@ pub async fn cancel_open_orders_for_leg_with_status(
 ) -> (usize, bool) {
     let targets: Vec<(String, String)> = deps
         .orders
-        .list_open()
+        .list_open_for_account(account_id)
         .into_iter()
         .filter(|o| {
-            o.account_id == account_id
-                && o.symbol.eq_ignore_ascii_case(symbol)
+            o.symbol.eq_ignore_ascii_case(symbol)
                 && (include_protect
                     || (o.tpsl.is_none()
                         && o.trigger_px.is_none()

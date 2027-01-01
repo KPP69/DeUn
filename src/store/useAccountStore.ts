@@ -22,6 +22,7 @@ import { toast } from "./useToastStore";
  */
 type AccountState = {
   accounts: AccountView[];
+  loaded: boolean;
   loading: boolean;
   error: string | null;
   /** Last list-load failure (F3): the page shows it as its error
@@ -147,6 +148,7 @@ export const useAccountStore = create<AccountState>((set, get) => {
 
   return {
     accounts: [],
+    loaded: false,
     loading: false,
     error: null,
     listError: null,
@@ -177,7 +179,7 @@ export const useAccountStore = create<AccountState>((set, get) => {
         } else if (!vaultCheck.vaultError) {
           lastVaultErrorLogged = null;
         }
-        set({ accounts, error: null, listError: null, loading: false });
+        set({ accounts, loaded: true, error: null, listError: null, loading: false });
         await runHydrateLive(gen);
         if (gen !== fetchGen) return;
         autoConnect();

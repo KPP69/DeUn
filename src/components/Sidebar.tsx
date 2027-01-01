@@ -134,15 +134,17 @@ export default function Sidebar() {
     }
     return hasDegraded ? "degraded" : null;
   });
-  const live = useLiveStore((s) => s.live);
   const accounts = useAccountStore((s) => s.accounts);
+  const accountsLoaded = useAccountStore((s) => s.loaded);
   const schemas = useVenueStore((s) => s.schemas);
   const pairs = useStrategyStore((s) => s.pairs);
-  const tradingCount = dedupeLivePositions(live, {
-    accounts: accounts.length > 0 ? accounts : null,
-    schemas,
-    pairs,
-  }).length;
+  const tradingCount = useLiveStore((s) =>
+    dedupeLivePositions(s.live, {
+      accounts: accountsLoaded ? accounts : null,
+      schemas,
+      pairs,
+    }).length,
+  );
   const strategyAlert = useStrategyStore((s) =>
     s.strategies ? hasStrategyAlert(s.strategies) : false,
   );

@@ -765,6 +765,20 @@ impl OrderStore {
         let need_evict = {
             let mut core = crate::core::util::write_recover(&self.core);
             let existing = core.orders.get(&info.client_order_id);
+            if let Some(prev) = existing {
+                if !prev.account_id.is_empty()
+                    && !info.account_id.is_empty()
+                    && prev.account_id != info.account_id
+                {
+                    tracing::warn!(
+                        cloid = %info.client_order_id,
+                        existing_account = %prev.account_id,
+                        incoming_account = %info.account_id,
+                        "OrderStore::insert rejected cross-account cloid collision"
+                    );
+                    return;
+                }
+            }
             let was_terminal = existing
                 .map(|e| e.status.is_terminal())
                 .unwrap_or(false);
@@ -1623,7 +1637,7 @@ impl OrderStore {
                     continue;
                 }
                 f.fee = f.fee.filter(|v| v.is_finite());
-                if !entry.iter().any(|e| e.trade_id == f.trade_id && e.side == f.side) {
+                if !entry.iter().any(|e| e.account_id == f.account_id && e.trade_id == f.trade_id && e.side == f.side) {
                     added.push(f.clone());
                     entry.push(f);
                     total_rows = total_rows.saturating_add(1);
@@ -2488,13 +2502,15 @@ impl OrderStore {
                     }
                     (merged, Some(prev), true)
                 }
-            } else if let Some(existing) = core
+            } else if core
                 .orders
                 .get(&queried.client_order_id)
-                .filter(|s| s.account_id != queried.account_id)
+                .is_some_and(|s| s.account_id != queried.account_id)
             {
-                // Cross-account cloid collision: never overwrite another account's order.
-                (existing.clone(), None, false)
+                // Cross-account cloid collision: never overwrite or leak another account's order.
+                let mut clean = queried.clone();
+                sanitize_order_fields(&mut clean);
+                (clean, None, false)
             } else {
                 let mut inserted = queried.clone();
                 sanitize_order_fields(&mut inserted);
@@ -3246,11 +3262,18 @@ mod tests {
         foreign_query.filled_quantity = 0.1;
         foreign_query.remaining_quantity = 0.0;
 
-        // W2-1: Non-empty foreign account_id must be rejected without mutating stored order.
-        let rejected = store.apply_query(&foreign_query);
-        assert_eq!(rejected.status, OrderStatus::Open);
-        assert_eq!(rejected.account_id, "acc-owner");
-        assert_eq!(rejected.exchange_id, "hyperliquid");
+        // W2-1 + A3-2: Non-empty foreign account_id must not mutate the stored order
+        // and must return the caller's own queried order instead of leaking the foreign owner's record.
+        let returned = store.apply_query(&foreign_query);
+        assert_eq!(returned.status, OrderStatus::Filled);
+        assert_eq!(returned.account_id, "acc-foreign");
+        assert_eq!(returned.exchange_id, "lighter");
+        let untouched = store
+            .get_for_account("acc-owner", "cloid-owner-guard")
+            .expect("owner order untouched");
+        assert_eq!(untouched.status, OrderStatus::Open);
+        assert_eq!(untouched.account_id, "acc-owner");
+        assert_eq!(untouched.exchange_id, "hyperliquid");
 
         // Metadata-less query (empty account_id) merges status while preserving stored owner/exchange.
         let mut anon_query = foreign_query.clone();

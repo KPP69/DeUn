@@ -264,9 +264,13 @@ impl EventBus {
     /// resubscribe so stale/corrupted books are never served to execution).
     pub fn remove_book(&self, adapter_id: &str, symbol: &str) {
         {
-            let s = crate::core::util::read_recover(&self.slots);
-            if let Some(slot) = s.get(&(adapter_id.to_string(), symbol.to_string())) {
+            let mut s = crate::core::util::write_recover(&self.slots);
+            let key = (adapter_id.to_string(), symbol.to_string());
+            if let Some(slot) = s.get(&key) {
                 slot.clear();
+                if Arc::strong_count(slot) == 1 {
+                    s.remove(&key);
+                }
             }
         }
         {
@@ -289,12 +293,15 @@ impl EventBus {
     /// disconnect so strategies and `place_order` cannot trade on a dead book).
     pub fn clear_exchange_books(&self, adapter_id: &str) {
         {
-            let s = crate::core::util::read_recover(&self.slots);
-            for ((ex, _), slot) in s.iter() {
+            let mut s = crate::core::util::write_recover(&self.slots);
+            s.retain(|(ex, _), slot| {
                 if ex == adapter_id {
                     slot.clear();
+                    Arc::strong_count(slot) > 1
+                } else {
+                    true
                 }
-            }
+            });
         }
         {
             let mut n_map = crate::core::util::write_recover(&self.book_notifiers);

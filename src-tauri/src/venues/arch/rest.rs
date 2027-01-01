@@ -881,7 +881,17 @@ impl ArchAdapter {
                 .json()
                 .await
                 .map_err(|e| VenueError::transport(format!("Arch {label}解析失败：{e}")))?;
-            super::order::check_arch_http_200_error(&v, label)?;
+            if let Err(err) = super::order::check_arch_http_200_error(&v, label) {
+                if let VenueError::RateLimited { code, .. } = &err {
+                    let st = if *code == Some(418) {
+                        reqwest::StatusCode::IM_A_TEAPOT
+                    } else {
+                        reqwest::StatusCode::TOO_MANY_REQUESTS
+                    };
+                    self.cool_down.note_read_http_status(st);
+                }
+                return Err(err);
+            }
             out.extend(extract_items(&v));
 
             let next = v

@@ -2020,3 +2020,168 @@ fn audit_spr_rt1_clear_strategy_cancel_if_epoch_respects_cancel_waiters() {
     assert!(!flag.load(std::sync::atomic::Ordering::Acquire));
     deun_lib::strategy::runtime::clear_strategy_control_and_cancel(sid);
 }
+
+#[test]
+fn audit_r12_a3_1_a3_2_order_store_cross_account_cloid_isolation() {
+    let store = deun_lib::store::orders::OrderStore::new();
+    let acc1_order = deun_lib::core::types::OrderInfo {
+        order_id: "1001".into(),
+        client_order_id: "shared-cloid-r12".into(),
+        exchange_id: "lighter".into(),
+        account_id: "acc-1".into(),
+        symbol: "BTC".into(),
+        side: "buy".into(),
+        order_type: "limit".into(),
+        status: deun_lib::core::types::OrderStatus::Open,
+        price: Some(60_000.0),
+        quantity: 0.5,
+        filled_quantity: 0.0,
+        remaining_quantity: 0.5,
+        average_fill_price: None,
+        trigger_px: None,
+        tpsl: None,
+        error: None,
+        origin: "strategy:s1".into(),
+        created_at: 1_000,
+        updated_at: 1_000,
+        reduce_only: false,
+        is_position_tpsl: false,
+    };
+    store.insert(acc1_order.clone());
+
+    let mut acc2_order = acc1_order.clone();
+    acc2_order.account_id = "acc-2".into();
+    acc2_order.order_id = "2002".into();
+    acc2_order.quantity = 2.0;
+    store.insert(acc2_order.clone());
+
+    // A3-1: insert must not overwrite acc-1's order with acc-2's order.
+    let stored = store
+        .get_for_account("acc-1", "shared-cloid-r12")
+        .expect("acc-1 order must survive cross-account insert");
+    assert_eq!(stored.order_id, "1001");
+    assert_eq!(stored.account_id, "acc-1");
+    assert!(store.get_for_account("acc-2", "shared-cloid-r12").is_none());
+
+    // A3-2: apply_query_with_prev must return acc-2's queried order rather than leaking acc-1's order.
+    let (returned, prev) = store.apply_query_with_prev(&acc2_order);
+    assert!(prev.is_none());
+    assert_eq!(returned.account_id, "acc-2");
+    assert_eq!(returned.order_id, "2002");
+}
+
+#[test]
+fn audit_r12_a3_4_record_fills_isolates_same_trade_id_across_accounts() {
+    let store = deun_lib::store::orders::OrderStore::new();
+    let f1 = deun_lib::core::types::TradeInfo {
+        trade_id: "t-shared-1".into(),
+        order_id: "o1".into(),
+        client_order_id: "c-shared-fill".into(),
+        exchange_id: "lighter".into(),
+        account_id: "acc-1".into(),
+        symbol: "ETH".into(),
+        side: "buy".into(),
+        price: 3_000.0,
+        quantity: 1.0,
+        fee: Some(0.3),
+        fee_currency: None,
+        timestamp: 2_000,
+    };
+    let f2 = deun_lib::core::types::TradeInfo {
+        account_id: "acc-2".into(),
+        order_id: "o2".into(),
+        ..f1.clone()
+    };
+    store.record_fills("c-shared-fill", vec![f1, f2]);
+    let fills: Vec<_> = store
+        .list_fills()
+        .into_iter()
+        .filter(|f| f.client_order_id == "c-shared-fill")
+        .collect();
+    assert_eq!(
+        fills.len(),
+        2,
+        "[A3-4] identical (trade_id, side) from distinct accounts must not be deduplicated away"
+    );
+}
+
+#[test]
+fn audit_r12_a3_6_aggressive_flatten_price_ignores_non_finite_or_zero_book_top() {
+    let bad_book = deun_lib::core::types::OrderBook {
+        adapter_id: "lighter".into(),
+        symbol: "BTC".into(),
+        bids: vec![deun_lib::core::types::PriceLevel(0.0, 1.0)],
+        asks: vec![deun_lib::core::types::PriceLevel(f64::NAN, 1.0)],
+        ts: 1_000,
+    };
+    let buy_px = deun_lib::execution::aggressive_flatten_price(Some(&bad_book), "buy", 50_000.0, 10.0);
+    let sell_px = deun_lib::execution::aggressive_flatten_price(Some(&bad_book), "sell", 50_000.0, 10.0);
+    assert!((buy_px - 50_050.0).abs() < 1e-6, "got {buy_px}");
+    assert!((sell_px - 49_950.0).abs() < 1e-6, "got {sell_px}");
+}
+
+#[test]
+fn audit_r12_a1_2_settle_manual_close_prorates_entry_fee_after_partial_tranche() {
+    let st = deun_lib::strategy::rotation::state_machine::RotationState {
+        opened_at_ms: Some(1_000),
+        active_symbol: Some("BTC".into()),
+        entry_fee_usd: Some(10.0),
+        closed_tranche_notional_usd: 500.0,
+        closed_tranche_fee_usd: 10.0, // e.g., 5.0 prorated entry + 5.0 exit from half close
+        ..Default::default()
+    };
+    let settled = deun_lib::strategy::rotation::state_machine::RotationState::settle_manual_close(
+        Some(&st),
+        500.0, // remaining half manual close
+        5.0,   // remaining exit fee
+        20.0,
+        1_000,
+        "BTC",
+        5_000,
+    );
+    // Remaining entry fee share = 10.0 * (500 / 1000) = 5.0 -> total fee = 10.0 + 5.0 + 5.0 = 20.0 (not 25.0).
+    assert!(
+        (settled.fee_usd - 20.0).abs() < 1e-9,
+        "expected prorated total fee 20.0, got {}",
+        settled.fee_usd
+    );
+}
+
+#[test]
+fn audit_r12_a1_3_funding_spread_ring_rejects_future_skewed_sample() {
+    let mut ring = deun_lib::strategy::rotation::timing::FundingSpreadRing::default();
+    for i in 0..12 {
+        ring.push(100_000 + i * 6_000, 1.0);
+    }
+    // last_ts = 166_000, elapsed = 66_000 >= 60_000
+    assert!(ring.is_warm_at(170_000));
+    // Clock jumped backwards by > 30s relative to last_ts (166_000): must not report warm.
+    assert!(
+        !ring.is_warm_at(120_000),
+        "[A1-3] future-skewed last_ts > 30s ahead of now_ms must fail is_warm_at"
+    );
+}
+
+#[test]
+fn audit_r12_a2_5_clear_strategy_cancel_respects_active_waiters() {
+    let sid = "strat-r12-a2-5-waiter-guard";
+    let flag = deun_lib::strategy::runtime::get_or_create_cancel_flag(sid);
+    let _epoch = deun_lib::strategy::runtime::signal_strategy_cancel_with_epoch(sid);
+    assert!(flag.load(std::sync::atomic::Ordering::Acquire));
+
+    deun_lib::strategy::runtime::clear_strategy_cancel(sid);
+    assert!(
+        flag.load(std::sync::atomic::Ordering::Acquire),
+        "[A2-5] clear_strategy_cancel must not clear flag while cancel_waiters > 0"
+    );
+
+    deun_lib::strategy::runtime::clear_strategy_control_and_cancel(sid);
+    assert!(
+        flag.load(std::sync::atomic::Ordering::Acquire),
+        "[A2-5] clear_strategy_control_and_cancel must not detach cancel flag while cancel_waiters > 0"
+    );
+
+    deun_lib::strategy::runtime::release_strategy_cancel_waiter(sid, true);
+    assert!(!flag.load(std::sync::atomic::Ordering::Acquire));
+    deun_lib::strategy::runtime::clear_strategy_control_and_cancel(sid);
+}

@@ -49,7 +49,10 @@ pub(crate) fn usd_to_atoms(usd: f64, collateral_decimals: u32) -> Result<i64, St
     }
     let dec = Decimal::try_from(usd)
         .map_err(|_| "USD amount out of range for Decimal".to_string())?;
-    let scale = Decimal::from(10_i128.saturating_pow(collateral_decimals.min(18)));
+    let scale_i128 = 10_i128
+        .checked_pow(collateral_decimals)
+        .ok_or_else(|| format!("collateral_decimals out of range: {collateral_decimals}"))?;
+    let scale = Decimal::from(scale_i128);
     let scaled = dec
         .checked_mul(scale)
         .ok_or_else(|| "USD amount overflowed Decimal atoms".to_string())?

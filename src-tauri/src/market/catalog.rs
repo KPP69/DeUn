@@ -424,8 +424,14 @@ impl MarketCatalog {
                 });
             } else {
                 let _write_guard = crate::core::util::lock_recover(&self.persist_write_lock);
-                if let Err(e) = db.replace_instruments(exchange_id, &instruments) {
-                    tracing::warn!("catalog sqlite persist failed ({exchange_id}): {e}");
+                let latest = crate::core::util::lock_recover(&self.persist_gen)
+                    .get(exchange_id)
+                    .copied()
+                    .unwrap_or(0);
+                if gen_id >= latest {
+                    if let Err(e) = db.replace_instruments(exchange_id, &instruments) {
+                        tracing::warn!("catalog sqlite persist failed ({exchange_id}): {e}");
+                    }
                 }
             }
         }
@@ -1147,8 +1153,14 @@ impl MarketCatalog {
                     // even if values are unchanged, so re-enriched rows never falsely expire.
                     enriched_bbo_keys.push(key);
                 }
-                copy_if_changed(&mut cur.mid_px, old_mid, row.mid_px);
-                copy_if_changed(&mut cur.open_interest_usd, old_oi, row.open_interest_usd);
+                let valid_mid = row.mid_px.filter(|v| v.is_finite() && *v > 0.0);
+                if valid_mid.is_some() {
+                    copy_if_changed(&mut cur.mid_px, old_mid, valid_mid);
+                }
+                let valid_oi = row.open_interest_usd.filter(|v| v.is_finite() && *v >= 0.0);
+                if valid_oi.is_some() {
+                    copy_if_changed(&mut cur.open_interest_usd, old_oi, valid_oi);
+                }
             }
         }
         drop(data);

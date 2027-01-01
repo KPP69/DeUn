@@ -81,8 +81,9 @@ function ExitConfirmDialogBody({
     }
   }
 
+  const accountsLoaded = useAccountStore((s) => s.loaded);
   const activeLegs = dedupeLivePositions(live, {
-    accounts: accounts.length > 0 ? accounts : null,
+    accounts: accountsLoaded ? accounts : null,
     schemas,
     pairs,
   }).length;

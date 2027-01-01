@@ -69,8 +69,8 @@ function pruneWsCaches(
   for (const map of [wsTerminalAt, wsSeenAt]) {
     for (const [k, ts] of map) if (ts < cutoff) map.delete(k);
   }
-  for (const [k, o] of wsLatestByKey) {
-    if (Math.max(wsSeenAt.get(k) ?? 0, o.updatedAt) < cutoff) {
+  for (const [k] of wsLatestByKey) {
+    if ((wsSeenAt.get(k) ?? 0) < cutoff) {
       wsLatestByKey.delete(k);
       wsSeenAt.delete(k);
     }
@@ -680,7 +680,7 @@ export function useTradingData(activeSegment: TradingSegment = "positions") {
           wsLatestByKey.set(k, o);
           wsSeenAt.set(k, now);
           if (isTerminalOrderStatus(o.status)) {
-            const tombTs = Math.max(now, o.updatedAt, state.getTerminalTombstoneAt(k) ?? 0);
+            const tombTs = Math.max(now, state.getTerminalTombstoneAt(k) ?? 0);
             wsTerminalAt.set(k, tombTs);
           }
         }

@@ -1502,12 +1502,16 @@ pub(crate) fn resolve_auto_with_master(
                     }
                 }
             }
-            let ranked = deps.exec.catalog.rank_common_symbols_with_max_diff(
-                &inst.leg_a.exchange_id,
-                &inst.leg_b.exchange_id,
-                &inst.kind,
-                inst.params.effective_max_price_diff_bps(),
-            );
+            let ranked = if held_bases.is_empty() {
+                Vec::new()
+            } else {
+                deps.exec.catalog.rank_common_symbols_with_max_diff(
+                    &inst.leg_a.exchange_id,
+                    &inst.leg_b.exchange_id,
+                    &inst.kind,
+                    inst.params.effective_max_price_diff_bps(),
+                )
+            };
             if let Some(existing) = ranked
                 .iter()
                 .filter(|cand| held_bases.contains(&cand.base_symbol))
@@ -1689,6 +1693,7 @@ pub(crate) fn resolve_auto_with_master(
     // Step 2: Walk the ranked pool top-to-bottom matching `upper >= min_upper && lower >= min_lower`.
     // Only publish an actionable $/h lease bid when a symbol passes live claimed/cooldown/fresh-book/band-touch/margin checks.
     let mut ready_count = 0usize;
+    let mut margin_blocked_count = 0usize;
     let mut best_idle: Option<StrategyInstance> = None;
 
     let mut best_ready: Option<(f64, CachedReadyEntry, StrategyInstance, signal::EvaluateDetail, String)> = None;
@@ -1787,12 +1792,22 @@ pub(crate) fn resolve_auto_with_master(
             states.insert(skey, st_probe);
             continue;
         };
-        if let (Some(live_a), Some(live_b)) = (&live_a_opt, &live_b_opt) {
-            let ia = &detail.intents[0];
-            let ib = &detail.intents[1];
-            let margin_a = ia.quantity * ia.price / candidate_inst.params.leverage_a.max(1.0);
-            let margin_b = ib.quantity * ib.price / candidate_inst.params.leverage_b.max(1.0);
-            if insufficient_margin_with_reservations(&deps.margin_res, live_a, margin_a, live_b, margin_b) {
+        match (&live_a_opt, &live_b_opt) {
+            (Some(live_a), Some(live_b)) => {
+                let ia = &detail.intents[0];
+                let ib = &detail.intents[1];
+                let margin_a = ia.quantity * ia.price / candidate_inst.params.leverage_a.max(1.0);
+                let margin_b = ib.quantity * ib.price / candidate_inst.params.leverage_b.max(1.0);
+                if insufficient_margin_with_reservations(&deps.margin_res, live_a, margin_a, live_b, margin_b) {
+                    margin_blocked_count += 1;
+                    st_probe.clear();
+                    let mut states = deps.states.lock().unwrap_or_else(|e| e.into_inner());
+                    states.insert(skey, st_probe);
+                    continue;
+                }
+            }
+            _ => {
+                // Fail closed when either account's live margin snapshot is unavailable.
                 st_probe.clear();
                 let mut states = deps.states.lock().unwrap_or_else(|e| e.into_inner());
                 states.insert(skey, st_probe);
@@ -1936,7 +1951,11 @@ pub(crate) fn resolve_auto_with_master(
     }
 
     if ready_count > 0 {
-        let note = format!("监控中（{ready_count} 个已录，0 个达标）");
+        let note = if margin_blocked_count > 0 {
+            format!("保证金不足（{margin_blocked_count} 个达标候选受限）")
+        } else {
+            format!("监控中（{ready_count} 个已录，0 个达标）")
+        };
         let should_log = {
             let mut stats = deps.stats.lock().unwrap_or_else(|e| e.into_inner());
             let entry = stats.entry(inst.id.clone()).or_default();

@@ -34,12 +34,28 @@ fn parse_i64_any(v: &Value) -> Option<i64> {
         .or_else(|| v.as_str().and_then(|s| s.trim().parse::<i64>().ok()))
 }
 
-pub(crate) fn unwrap_rest_data<'a>(v: &'a Value, ctx: &str) -> Result<&'a Value, String> {
-    if let Some(code) = v["code"].as_str() {
-        if code != "200" && code != "0" {
-            let msg = v["msg"].as_str().unwrap_or("unknown error");
-            return Err(format!("PopDEX {ctx} 错误 code={code}: {msg}"));
+pub(crate) fn extract_popdex_error_code(v: &Value) -> Option<String> {
+    if let Some(s) = v["code"].as_str() {
+        let t = s.trim();
+        if !t.is_empty() && t != "200" && t != "0" {
+            return Some(t.to_string());
         }
+    } else if let Some(n) = v["code"].as_i64() {
+        if n != 200 && n != 0 {
+            return Some(n.to_string());
+        }
+    } else if let Some(n) = v["code"].as_u64() {
+        if n != 200 && n != 0 {
+            return Some(n.to_string());
+        }
+    }
+    None
+}
+
+pub(crate) fn unwrap_rest_data<'a>(v: &'a Value, ctx: &str) -> Result<&'a Value, String> {
+    if let Some(code) = extract_popdex_error_code(v) {
+        let msg = v["msg"].as_str().unwrap_or("unknown error");
+        return Err(format!("PopDEX {ctx} 错误 code={code}: {msg}"));
     }
     Ok(&v["data"])
 }
@@ -359,6 +375,8 @@ pub(crate) fn parse_plan_order_item(
         .or_else(|| parse_finite_f64(&tpsl_obj["stopLossExecutePrice"]).filter(|p| *p > 0.0))
         .or_else(|| parse_finite_f64(&tpsl_obj["takeProfitExecutePrice"]).filter(|p| *p > 0.0));
 
+    // Invariant: PopDEX plan orders are single-leg SL or TP; when both fields appear,
+    // SL takes precedence over TP so risk-limiting protection is never misclassified.
     let tpsl = if sl_px.is_some() {
         Some("sl".to_string())
     } else if tp_px.is_some() {
@@ -699,12 +717,28 @@ impl PopdexAdapter {
                 crate::venues::common::sanitize_http_error_body(&text, 200)
             )));
         }
-        serde_json::from_str(&text).map_err(|e| {
+        let v: Value = serde_json::from_str(&text).map_err(|e| {
             VenueError::transport(format!(
                 "PopDEX JSON 解析失败：{e} ({})",
                 crate::venues::common::sanitize_http_error_body(&text, 200)
             ))
-        })
+        })?;
+        if let Some(code) = extract_popdex_error_code(&v) {
+            if matches!(code.as_str(), "418" | "429") {
+                let st = if code == "418" {
+                    reqwest::StatusCode::IM_A_TEAPOT
+                } else {
+                    reqwest::StatusCode::TOO_MANY_REQUESTS
+                };
+                self.cool_down.note_read_http_status(st);
+                let msg = v["msg"].as_str().unwrap_or("rate limited");
+                return Err(VenueError::rate_limited(
+                    code.parse::<i64>().ok(),
+                    format!("PopDEX HTTP 200 限流 code={code}: {msg}"),
+                ));
+            }
+        }
+        Ok(v)
     }
 
     pub(crate) async fn get_rest_json(&self, url: &str) -> Result<Value, String> {
@@ -1035,16 +1069,12 @@ impl PopdexAdapter {
         let clean = super::sign::sanitize_client_order_id(cloid);
         let stored_oid = self
             .orders
-            .get(cloid)
-            .filter(|o| o.account_id == self.account_id)
-            .or_else(|| {
-                self.orders
-                    .get(&clean)
-                    .filter(|o| o.account_id == self.account_id)
-            })
+            .get_for_account(&self.account_id, cloid)
+            .or_else(|| self.orders.get_for_account(&self.account_id, &clean))
             .map(|o| o.order_id)
             .filter(|id| !id.is_empty());
         let mut seen_ids = std::collections::HashSet::new();
+        let mut seen_cursors = std::collections::HashSet::new();
         let mut out = Vec::new();
         let mut end_time: Option<i64> = None;
         let mut cursor: Option<String> = None;
@@ -1086,7 +1116,7 @@ impl PopdexAdapter {
             }
             let next_cur = extract_next_cursor(&v);
             if let Some(c) = next_cur {
-                if cursor.as_deref() == Some(c.as_str()) {
+                if !seen_cursors.insert(c.clone()) {
                     break;
                 }
                 cursor = Some(c);
@@ -1115,6 +1145,7 @@ impl PopdexAdapter {
         let floor = since_ms.max(0);
         let sym = symbol.trim();
         let mut seen = std::collections::HashSet::new();
+        let mut seen_cursors = std::collections::HashSet::new();
         let mut out = Vec::new();
         let mut end_time: Option<i64> = None;
         let mut cursor: Option<String> = None;
@@ -1160,7 +1191,7 @@ impl PopdexAdapter {
                 }
                 let next_cur = extract_next_cursor(&v);
                 if let Some(c) = next_cur {
-                    if cursor.as_deref() == Some(c.as_str()) {
+                    if !seen_cursors.insert(c.clone()) {
                         break;
                     }
                     cursor = Some(c);

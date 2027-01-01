@@ -1342,7 +1342,7 @@ impl ArcusAdapter {
         };
         let tracked_cloid = self
             .orders
-            .get(order_id)
+            .get_for_account(&self.account_id, order_id)
             .or_else(|| self.orders.get_by_account_oid(&self.account_id, order_id))
             .map(|o| o.client_order_id);
         let ws_notify = tracked_cloid.as_deref().map(|c| self.orders.notifier_for(c));
@@ -1659,7 +1659,7 @@ impl ArcusAdapter {
     pub(crate) async fn query_fills_arcus(&self, cloid: &str) -> VenueResult<Vec<TradeInfo>> {
         let info = self
             .orders
-            .get(cloid)
+            .get_for_account(&self.account_id, cloid)
             .or_else(|| self.orders.get_by_account_oid(&self.account_id, cloid))
             .ok_or_else(|| VenueError::rejected(UNKNOWN_OID.to_string()))?;
         if info.order_id.trim().is_empty() {

@@ -64,22 +64,23 @@ pub fn resolve_pair_leg_symbols(
         if let Some(s) = current.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             return Ok(s.to_string());
         }
+        let base = base_symbol.trim();
         let inst_trimmed = inst_sym.trim();
         if !inst_trimmed.is_empty()
             && catalog.list_exchange(exchange_id).into_iter().any(|m| {
                 m.symbol.eq_ignore_ascii_case(inst_trimmed)
-                    && m.base_symbol.eq_ignore_ascii_case(base_symbol)
+                    && m.base_symbol.eq_ignore_ascii_case(base)
             })
         {
             *current = Some(inst_trimmed.to_string());
             return Ok(inst_trimmed.to_string());
         }
-        if let Some(native) = lookup_venue_native_symbol(catalog, exchange_id, base_symbol) {
+        if let Some(native) = lookup_venue_native_symbol(catalog, exchange_id, base) {
             *current = Some(native.clone());
             return Ok(native);
         }
         Err(format!(
-            "{label} ({exchange_id}) 缺失原生交易对且无法从目录唯一解析 {base_symbol}，已暂停保护"
+            "{label} ({exchange_id}) 缺失原生交易对且无法从目录唯一解析 {base}，已暂停保护"
         ))
     };
 
@@ -125,16 +126,17 @@ pub fn resolve_lease_symbols_and_steps_by_accounts(
     live_b: Option<&crate::core::types::AccountLive>,
     base_symbol: &str,
 ) -> (String, String, f64, f64) {
+    let base = base_symbol.trim();
     let resolve_leg = |live: Option<&crate::core::types::AccountLive>| -> (String, f64) {
         let Some(lv) = live else {
-            return (base_symbol.to_string(), 0.0);
+            return (base.to_string(), 0.0);
         };
-        if base_symbol.trim().is_empty() {
+        if base.is_empty() {
             return (String::new(), 0.0);
         }
         let ex = lv.adapter_id.as_str();
-        let norm_base = crate::core::symbol::normalize_base_symbol(base_symbol);
-        let sym = if let Some(inst) = catalog.get_exact(ex, base_symbol) {
+        let norm_base = crate::core::symbol::normalize_base_symbol(base);
+        let sym = if let Some(inst) = catalog.get_exact(ex, base) {
             inst.symbol
         } else if let Some(native) = lookup_venue_native_symbol(catalog, ex, &norm_base) {
             native

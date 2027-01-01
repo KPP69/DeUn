@@ -1967,7 +1967,9 @@ pub fn adapt_rotation_candidates_with_holding(
             };
             let actionable_now = tier == "A";
 
-            let raw_trigger_summary = if is_holding_this {
+            let raw_trigger_summary = if is_pending_entry {
+                "挂单中 · 等待成交".to_string()
+            } else if is_holding_this {
                 match (holding_notional_opt, holding_qty_opt) {
                     (Some(notional), Some(qty)) => {
                         format!("持仓 ${notional:.0}/腿 · {qty:.4}")
@@ -2120,8 +2122,10 @@ pub fn rank_arbiter_candidates(
                 c.actionable_now
                     .cmp(&prev.actionable_now)
                     .then_with(|| h_cur.total_cmp(&h_prev))
+                    .then_with(|| c.expected_net_usd.total_cmp(&prev.expected_net_usd))
                     .then_with(|| c_rp.total_cmp(&p_rp))
                     .then_with(|| c_rv.total_cmp(&p_rv))
+                    .then_with(|| prev.symbol.cmp(&c.symbol))
                     .is_gt()
             }
         };

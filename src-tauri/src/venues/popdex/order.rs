@@ -935,11 +935,7 @@ impl ExchangeAdapter for PopdexAdapter {
         let target_cloid = self
             .orders
             .get_by_account_oid(&self.account_id, order_id)
-            .or_else(|| {
-                self.orders
-                    .get(order_id)
-                    .filter(|o| o.account_id == self.account_id)
-            })
+            .or_else(|| self.orders.get_for_account(&self.account_id, order_id))
             .map(|o| o.client_order_id);
 
         let calldata = if is_trigger {

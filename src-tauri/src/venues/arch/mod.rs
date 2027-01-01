@@ -225,8 +225,7 @@ impl ArchAdapter {
     pub(crate) fn resolve_stored_oid(&self, cloid: &str) -> Option<u64> {
         let stored = self
             .orders
-            .get(cloid)
-            .filter(|o| o.account_id == self.account_id)?;
+            .get_for_account(&self.account_id, cloid)?;
         stored.order_id.trim().parse::<u64>().ok()
     }
 }

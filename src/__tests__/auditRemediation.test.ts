@@ -429,4 +429,34 @@ describe("Round-12 frontend audit regressions", () => {
     expect(storeSrc).toContain("const tombTs = now;");
     expect(storeSrc).not.toContain("const tombTs = Math.max(now, o.updatedAt);");
   });
+
+  it("R12 A2-7: phaseMeta surfaces statusNote under monitoring phase", async () => {
+    const { phaseMeta } = await import("../components/strategy/StrategyList");
+    const meta = phaseMeta(
+      {
+        enabled: true,
+        statusPhase: "monitoring",
+        statusNote: "保证金不足（2 个达标候选受限）",
+      } as Parameters<typeof phaseMeta>[0],
+      true,
+    );
+    expect(meta.label).toBe("监控中");
+    expect(meta.sub).toBe("保证金不足（2 个达标候选受限）");
+  });
+
+  it("R12 A6-4 & A6-5: useAccountStore tracks loaded state and useLiveStore prunes old removedAt", async () => {
+    const { useAccountStore } = await import("../store/useAccountStore");
+    const { useLiveStore } = await import("../store/useLiveStore");
+    expect(typeof useAccountStore.getState().loaded).toBe("boolean");
+
+    const now = Date.now();
+    useLiveStore.setState({
+      removedAt: { "old-acc": now - 400_000, "recent-acc": now - 5_000 },
+    });
+    useLiveStore.getState().removeLive("fresh-acc");
+    const rem = useLiveStore.getState().removedAt;
+    expect("old-acc" in rem).toBe(false);
+    expect("recent-acc" in rem).toBe(true);
+    expect("fresh-acc" in rem).toBe(true);
+  });
 });

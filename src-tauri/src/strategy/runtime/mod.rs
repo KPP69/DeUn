@@ -224,8 +224,12 @@ pub fn release_strategy_cancel_waiter(strategy_id: &str, allow_clear: bool) -> b
 /// Clear a strategy's cooperative cancellation flag (called on enable or delete cleanup).
 pub fn clear_strategy_cancel(strategy_id: &str) {
     let map = crate::core::util::lock_recover(strategy_control_state());
-    if let Some(flag) = map.get(strategy_id).and_then(|e| e.cancel.as_ref()) {
-        flag.store(false, std::sync::atomic::Ordering::Release);
+    if let Some(entry) = map.get(strategy_id) {
+        if entry.cancel_waiters == 0 {
+            if let Some(flag) = entry.cancel.as_ref() {
+                flag.store(false, std::sync::atomic::Ordering::Release);
+            }
+        }
     }
 }
 
@@ -370,9 +374,11 @@ fn remove_cancel_entry(strategy_id: &str) {
     if let Some(state) = STRATEGY_CONTROL_STATE.get() {
         let mut map = crate::core::util::lock_recover(state);
         if let Some(entry) = map.get_mut(strategy_id) {
-            entry.cancel = None;
-            if entry.epoch == 0 && entry.cancel_waiters == 0 {
-                map.remove(strategy_id);
+            if entry.cancel_waiters == 0 {
+                entry.cancel = None;
+                if entry.epoch == 0 {
+                    map.remove(strategy_id);
+                }
             }
         }
     }
@@ -386,8 +392,8 @@ pub fn clear_strategy_control_and_cancel(strategy_id: &str) {
         let mut map = crate::core::util::lock_recover(state);
         if let Some(entry) = map.get_mut(strategy_id) {
             entry.epoch = 0;
-            entry.cancel = None;
             if entry.cancel_waiters == 0 {
+                entry.cancel = None;
                 map.remove(strategy_id);
             }
         }

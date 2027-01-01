@@ -3026,10 +3026,36 @@ fn gate_34_venues_never_call_unscoped_orders_get() {
             } else if path.extension().and_then(|e| e.to_str()) == Some("rs") {
                 let src = std::fs::read_to_string(&path).expect("read venue rs");
                 let prod = strip_test_code(&src);
-                for (idx, line) in prod.lines().enumerate() {
-                    if line.contains(".orders.get(") {
-                        violations.push(format!("{}:{}: {}", path.display(), idx + 1, line.trim()));
+                let bytes = prod.as_bytes();
+                let needle = b".orders";
+                let mut pos = 0usize;
+                while let Some(rel) = prod[pos..].find(".orders") {
+                    let start = pos + rel;
+                    let mut i = start + needle.len();
+                    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                        i += 1;
                     }
+                    if i < bytes.len() && bytes[i] == b'.' {
+                        i += 1;
+                        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                            i += 1;
+                        }
+                        if prod[i..].starts_with("get") {
+                            let mut j = i + 3;
+                            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                                j += 1;
+                            }
+                            if j < bytes.len() && bytes[j] == b'(' {
+                                let line_no = prod[..start].bytes().filter(|&b| b == b'\n').count() + 1;
+                                let snippet: String = prod[start..j.min(prod.len())]
+                                    .chars()
+                                    .map(|c| if c.is_whitespace() { ' ' } else { c })
+                                    .collect();
+                                violations.push(format!("{}:{}: {}(", path.display(), line_no, snippet));
+                            }
+                        }
+                    }
+                    pos = start + needle.len();
                 }
             }
         }

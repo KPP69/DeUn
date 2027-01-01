@@ -1370,6 +1370,7 @@ impl RealtimeEngine {
                             continue;
                         }
                         if sub_ctx.try_subscribe(&mut write, &sym, "动态订阅发送失败").await? {
+                            sub_err_backoff.remove(&sym);
                             slots
                                 .entry(sym.clone())
                                 .or_insert_with(|| self.bus.get_or_register_slot(exchange_id, &sym));
@@ -1742,12 +1743,27 @@ impl RealtimeEngine {
                                         ),
                                     );
                                 } else {
-                                    if let Some(failed_sym) = v
+                                    let resolved_err_sym = v
                                         .get("symbol")
                                         .and_then(|s| s.as_str())
                                         .or_else(|| v.get("id").and_then(|s| s.as_str()))
-                                        .filter(|s| !s.is_empty() && sub_ctx.subscribed.contains(*s))
+                                        .filter(|s| !s.is_empty())
                                         .map(|s| s.to_string())
+                                        .or_else(|| {
+                                            v.get("market")
+                                                .and_then(|m| m.as_u64().or_else(|| m.as_str().and_then(|s| s.parse().ok())))
+                                                .and_then(|mid| u16::try_from(mid).ok())
+                                                .and_then(|mid| sub_ctx.arch_id_to_sym.get(&mid).map(|(s, _)| s.clone()))
+                                        })
+                                        .or_else(|| {
+                                            v.get("channel")
+                                                .and_then(|c| c.as_str())
+                                                .and_then(|ch| ch.strip_prefix("order_book:").or_else(|| ch.strip_prefix("order_book/")))
+                                                .and_then(|id_str| id_str.parse::<u64>().ok())
+                                                .and_then(|mid| sub_ctx.lighter_id_to_sym.get(&mid).cloned())
+                                        });
+                                    if let Some(failed_sym) = resolved_err_sym
+                                        .filter(|s| sub_ctx.subscribed.contains(s))
                                     {
                                         sub_ctx.subscribed.remove(&failed_sym);
                                         books.remove(&failed_sym);
@@ -1804,7 +1820,9 @@ impl RealtimeEngine {
                                                 sub_ctx.arch_id_to_sym.get_mut(&market_id)
                                             {
                                                 *tick_size = new_tick;
-                                            } else {
+                                            } else if sub_ctx.arch_pending_lot_updates.len() < 4096
+                                                || sub_ctx.arch_pending_lot_updates.contains_key(&market_id)
+                                            {
                                                 sub_ctx
                                                     .arch_pending_lot_updates
                                                     .insert(market_id, lots_per_unit);
@@ -1818,7 +1836,9 @@ impl RealtimeEngine {
                                                 new_step,
                                             );
                                         }
-                                    } else {
+                                    } else if sub_ctx.arch_pending_lot_updates.len() < 4096
+                                        || sub_ctx.arch_pending_lot_updates.contains_key(&market_id)
+                                    {
                                         sub_ctx
                                             .arch_pending_lot_updates
                                             .insert(market_id, lots_per_unit);

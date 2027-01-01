@@ -217,6 +217,7 @@ pub(crate) fn check_arch_http_200_error(v: &Value, path: &str) -> VenueResult<()
             let lower_msg = msg.to_ascii_lowercase();
             let is_rate_limited = matches!(msg.as_str(), "429" | "418" | "50009" | "50011")
                 || lower_msg.contains("rate limit")
+                || lower_msg.contains("rate_limit")
                 || lower_msg.contains("too many requests")
                 || lower_msg.contains("throttl");
             if is_rate_limited {
@@ -509,9 +510,13 @@ impl ArchAdapter {
         let v: Value = serde_json::from_str(&text)
             .map_err(|e| VenueError::UnknownOutcome(format!("Arch {path} JSON 解析失败：{e}")))?;
         if let Err(err) = check_arch_http_200_error(&v, path) {
-            if matches!(err, VenueError::RateLimited { .. }) {
-                self.cool_down
-                    .note_http_status(reqwest::StatusCode::TOO_MANY_REQUESTS, true);
+            if let VenueError::RateLimited { code, .. } = &err {
+                let status = if *code == Some(418) {
+                    reqwest::StatusCode::IM_A_TEAPOT
+                } else {
+                    reqwest::StatusCode::TOO_MANY_REQUESTS
+                };
+                self.cool_down.note_http_status(status, true);
             }
             return Err(err);
         }

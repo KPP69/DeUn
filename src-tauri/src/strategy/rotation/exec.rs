@@ -5192,9 +5192,13 @@ async fn sync_protect_orders(
     let cross_leg_imbalanced =
         abs_a > 0.0 && abs_b > 0.0 && (abs_a > 1.05 * abs_b || abs_b > 1.05 * abs_a);
     if over_expected || cross_leg_imbalanced {
+        let msg = format!(
+            "仓位异常放大或双腿失衡 (A={:.6}, B={:.6}, expected={:.6})，暂缓挂双倍保护单",
+            legs.qty_a, legs.qty_b, expected_qty
+        );
         tracing::warn!(
-            "[rotation] sync_protect_orders 策略 {} 检测到仓位异常放大 (A={:.6}, B={:.6}, expected={:.6})，暂缓挂双倍保护单并触发权威 REST 核查",
-            inst.id, legs.qty_a, legs.qty_b, expected_qty
+            "[rotation] sync_protect_orders 策略 {} {}，触发权威 REST 核查并计入保护失败计数",
+            inst.id, msg
         );
         if let (Some(adapter_a), Some(adapter_b)) = (
             deps.exec.sync.adapter(&inst.leg_a.account_id),
@@ -5213,6 +5217,7 @@ async fn sync_protect_orders(
                 );
             }
         }
+        record_protect_failure_and_maybe_escalate(deps, cache, inst, state, &msg).await;
         return;
     }
     let (mark_a, mark_b) = resolve_leg_mark_prices(deps, inst, &sym_a, &sym_b, legs.mark_px);

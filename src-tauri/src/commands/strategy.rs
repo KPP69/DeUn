@@ -14,15 +14,16 @@ use tauri::State;
 pub async fn disable_all_strategies(state: State<'_, Arc<AppState>>) -> Result<usize, String> {
     // 1. Atomically persist disabled flags, bump epochs, signal cooperative cancel flags,
     //    and invalidate cache under `strategy_control_lock()` (never held across `.await`).
-    let (ids, epochs) = {
+    let db_disable = state.db.clone();
+    let (ids, epochs) = tokio::task::spawn_blocking(move || -> Result<_, String> {
         let _ctl = crate::strategy::runtime::strategy_control_lock();
-        let ids = crate::strategy::pairs::disable_all_pairs_and_strategies_atomic(&state.db)?;
+        let ids = crate::strategy::pairs::disable_all_pairs_and_strategies_atomic(&db_disable)?;
         let mut epochs = std::collections::HashMap::with_capacity(ids.len());
         for id in &ids {
             let epoch = crate::strategy::runtime::bump_epoch_and_signal_cancel(id);
             epochs.insert(id.clone(), epoch);
         }
-        if let Ok(all) = crate::strategy::load_strategies(&state.db) {
+        if let Ok(all) = crate::strategy::load_strategies(&db_disable) {
             for s in &all {
                 if !epochs.contains_key(&s.id) {
                     let epoch = crate::strategy::runtime::bump_strategy_control_epoch(&s.id);
@@ -30,9 +31,11 @@ pub async fn disable_all_strategies(state: State<'_, Arc<AppState>>) -> Result<u
                 }
             }
         }
-        crate::strategy::runtime::invalidate_strategy_cache(&state.db);
-        (ids, epochs)
-    };
+        crate::strategy::runtime::invalidate_strategy_cache(&db_disable);
+        Ok((ids, epochs))
+    })
+    .await
+    .map_err(|e| format!("后台任务执行失败：{e}"))??;
     let count = ids.len();
     // 2. Run per-strategy round-lock acquisition, order cancellation, and stream release
     //    concurrently with an independent 3s deadline per strategy so one slow strategy
@@ -389,7 +392,13 @@ pub async fn set_strategy_enabled(
     id: String,
     enabled: bool,
 ) -> Result<StrategyInstance, String> {
-    let (inst, control_epoch) = set_strategy_enabled_atomic(&state.db, &id, enabled)?;
+    let db_toggle = state.db.clone();
+    let id_toggle = id.clone();
+    let (inst, control_epoch) = tokio::task::spawn_blocking(move || {
+        set_strategy_enabled_atomic(&db_toggle, &id_toggle, enabled)
+    })
+    .await
+    .map_err(|e| format!("后台任务执行失败：{e}"))??;
     if !enabled {
         let guard = crate::strategy::runtime::acquire_strategy_round_lock_with_barrier(
             &id,
@@ -728,18 +737,39 @@ fn cleanup_deleted_strategy_state(
         let cleanup_id = id.to_string();
         let cleanup_db = state.db.clone();
         tokio::spawn(async move {
-            let lock = crate::strategy::runtime::strategy_round_lock(&cleanup_id);
-            if let Ok(guard) = tokio::time::timeout(
-                std::time::Duration::from_secs(30),
-                lock.lock_owned(),
-            )
-            .await
-            {
-                drop(guard);
-                let _ctl = crate::strategy::runtime::strategy_control_lock();
-                if is_strategy_absent_in_db(&cleanup_db, &cleanup_id) {
-                    let _ = crate::strategy::runtime::remove_strategy_round_lock(&cleanup_id);
+            let mut cleaned = false;
+            for attempt in 1..=3 {
+                let lock = crate::strategy::runtime::strategy_round_lock(&cleanup_id);
+                if let Ok(guard) = tokio::time::timeout(
+                    std::time::Duration::from_secs(30),
+                    lock.lock_owned(),
+                )
+                .await
+                {
+                    drop(guard);
+                    let db_c = cleanup_db.clone();
+                    let id_c = cleanup_id.clone();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        let _ctl = crate::strategy::runtime::strategy_control_lock();
+                        if is_strategy_absent_in_db(&db_c, &id_c) {
+                            let _ = crate::strategy::runtime::remove_strategy_round_lock(&id_c);
+                        }
+                    })
+                    .await;
+                    cleaned = true;
+                    break;
                 }
+                tracing::warn!(
+                    strategy_id = %cleanup_id,
+                    attempt,
+                    "post-delete round-lock cleanup timed out waiting for in-flight guard"
+                );
+            }
+            if !cleaned {
+                tracing::warn!(
+                    strategy_id = %cleanup_id,
+                    "post-delete round-lock cleanup exhausted retries; lock entry remains until next sweep"
+                );
             }
         });
     }
@@ -1304,12 +1334,16 @@ pub async fn set_pair_enabled(
     pair_id: String,
     enabled: bool,
 ) -> Result<crate::strategy::pairs::StrategyPair, String> {
-    let pair = {
+    let db_pair = state.db.clone();
+    let pair_id_bg = pair_id.clone();
+    let pair = tokio::task::spawn_blocking(move || -> Result<_, String> {
         let _ctl = crate::strategy::runtime::strategy_control_lock();
-        let pair = crate::strategy::pairs::set_pair_enabled(&state.db, &pair_id, enabled)?;
-        crate::strategy::runtime::invalidate_strategy_cache(&state.db);
-        pair
-    };
+        let pair = crate::strategy::pairs::set_pair_enabled(&db_pair, &pair_id_bg, enabled)?;
+        crate::strategy::runtime::invalidate_strategy_cache(&db_pair);
+        Ok(pair)
+    })
+    .await
+    .map_err(|e| format!("后台任务执行失败：{e}"))??;
     state.bus.log(
         "info",
         "策略",

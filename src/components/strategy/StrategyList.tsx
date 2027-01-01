@@ -62,7 +62,7 @@ export function phaseMeta(
     }
     return { label: "录制中", tone: "info", sub: v.statusNote || null };
   }
-  return { label: "监控中", tone: "info", sub: null };
+  return { label: "监控中", tone: "info", sub: v.statusNote || null };
 }
 
 const DANGER_PHASES = new Set(["holding", "trading", "rescuing", "reconciling", "paused"]);
