@@ -983,6 +983,16 @@ impl OrderStore {
             .cloned()
     }
 
+    /// Account-isolated lookup by `cloid`, preventing cross-account metadata
+    /// leakage when two accounts on the same venue collide on an external id.
+    pub fn get_for_account(&self, account_id: &str, cloid: &str) -> Option<OrderInfo> {
+        crate::core::util::read_recover(&self.core)
+            .orders
+            .get(cloid)
+            .filter(|o| o.account_id == account_id)
+            .cloned()
+    }
+
     /// Account-isolated O(1) lookup by `(account_id, order_id)` via
     /// `oid_to_cloid` index, preventing cross-venue/cross-account oid collisions.
     pub fn get_by_account_oid(&self, account_id: &str, oid: &str) -> Option<OrderInfo> {
@@ -1605,11 +1615,12 @@ impl OrderStore {
                 if replace_local && f.trade_id.starts_with("local:") {
                     continue;
                 }
-                if !f.price.is_finite() || f.price < 0.0 {
-                    f.price = 0.0;
-                }
-                if !f.quantity.is_finite() || f.quantity < 0.0 {
-                    f.quantity = 0.0;
+                if !f.price.is_finite()
+                    || f.price <= 0.0
+                    || !f.quantity.is_finite()
+                    || f.quantity <= 0.0
+                {
+                    continue;
                 }
                 f.fee = f.fee.filter(|v| v.is_finite());
                 if !entry.iter().any(|e| e.trade_id == f.trade_id && e.side == f.side) {
@@ -1719,23 +1730,53 @@ impl OrderStore {
                     let before = entry.len();
                     entry.retain(|e| !e.trade_id.starts_with("local:"));
                     total_rows = total_rows.saturating_sub(before.saturating_sub(entry.len()));
-                }
-                for f in collected {
-                    if had_real && f.trade_id.starts_with("local:") {
-                        continue;
-                    }
-                    let already_in_ram = !f.trade_id.is_empty()
-                        && entry.iter().any(|e| e.trade_id == f.trade_id && e.side == f.side);
-                    if !f.trade_id.starts_with("local:") {
+                    for f in collected {
+                        if f.trade_id.starts_with("local:") {
+                            continue;
+                        }
+                        let already_in_ram = !f.trade_id.is_empty()
+                            && entry.iter().any(|e| e.trade_id == f.trade_id && e.side == f.side);
                         migrated_real.push(f.clone());
-                    } else if !had_real {
-                        migrated_local.push(f.clone());
+                        if already_in_ram {
+                            continue;
+                        }
+                        entry.push(f);
+                        total_rows = total_rows.saturating_add(1);
                     }
-                    if already_in_ram {
-                        continue;
+                } else {
+                    // Only synthetic `local:*` fills exist across both buckets: collapse to a
+                    // single authoritative synthetic row (max qty, then latest timestamp) so
+                    // RAM and SQLite never retain duplicate `local:*` rows for the same cloid.
+                    let mut best_local: Option<TradeInfo> = None;
+                    let mut consider = |cand: &TradeInfo| {
+                        let better = match &best_local {
+                            None => true,
+                            Some(cur) => {
+                                cand.quantity > cur.quantity + 1e-12
+                                    || ((cand.quantity - cur.quantity).abs() <= 1e-12
+                                        && cand.timestamp >= cur.timestamp)
+                            }
+                        };
+                        if better {
+                            best_local = Some(cand.clone());
+                        }
+                    };
+                    for e in entry.iter().filter(|e| e.trade_id.starts_with("local:")) {
+                        consider(e);
                     }
-                    entry.push(f);
-                    total_rows = total_rows.saturating_add(1);
+                    for f in &collected {
+                        if f.trade_id.starts_with("local:") {
+                            consider(f);
+                        }
+                    }
+                    let before = entry.len();
+                    entry.retain(|e| !e.trade_id.starts_with("local:"));
+                    total_rows = total_rows.saturating_sub(before.saturating_sub(entry.len()));
+                    if let Some(winner) = best_local {
+                        migrated_local.push(winner.clone());
+                        entry.push(winner);
+                        total_rows = total_rows.saturating_add(1);
+                    }
                 }
                 let mut qty_sum = 0.0_f64;
                 let mut notional_sum = 0.0_f64;
@@ -1759,7 +1800,7 @@ impl OrderStore {
             if !migrated_real.is_empty() {
                 db.save_trade_fills(cloid, true, &migrated_real);
             } else if !migrated_local.is_empty() {
-                db.save_trade_fills(cloid, false, &migrated_local);
+                db.save_trade_fills(cloid, true, &migrated_local);
             }
             for old_key in purged_old_keys {
                 db.save_trade_fills(&old_key, true, &[]);

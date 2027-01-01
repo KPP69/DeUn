@@ -497,7 +497,7 @@ impl LighterAdapter {
                     });
                     if let Some(cloid) = cidx.and_then(|idx| self.cloid_for_client_index(idx)) {
                         info.client_order_id = cloid.clone();
-                        if let Some(tracked) = self.orders.get(&cloid) {
+                        if let Some(tracked) = self.orders.get_for_account(&self.account_id, &cloid) {
                             info.origin = tracked.origin;
                         }
                     } else if let Some(tracked) = (!info.order_id.is_empty())

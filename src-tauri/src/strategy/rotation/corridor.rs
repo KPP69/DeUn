@@ -231,10 +231,14 @@ pub fn compute_corridor_plan_with_config(
 
     let corridor_fraction = cross_corridor_fraction_with_buffer(safe_lev, leg_a, leg_b, buf);
     let corridor_pct = corridor_fraction * 100.0;
-    let close_trigger_fraction = (corridor_fraction * close_frac)
-        .min(close_abs)
-        .max(0.001)
-        .min(corridor_fraction.max(0.001));
+    let close_trigger_fraction = if corridor_fraction <= 0.0 {
+        0.0
+    } else {
+        (corridor_fraction * close_frac)
+            .min(close_abs)
+            .min(corridor_fraction)
+            .max(0.001_f64.min(corridor_fraction))
+    };
 
     Some(CorridorPlan {
         safe_leverage: safe_lev,

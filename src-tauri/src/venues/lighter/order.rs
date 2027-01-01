@@ -839,7 +839,7 @@ impl LighterAdapter {
         if is_taker {
             // Fast path: if private WS already pushed a terminal/filled frame
             // while `sendTx` was in flight, return immediately (0ms, 0 REST).
-            if let Some(o) = self.orders.get(&cloid) {
+            if let Some(o) = self.orders.get_for_account(&self.account_id, &cloid) {
                 if o.status.is_terminal() {
                     return Ok(Order::from(&o));
                 }
@@ -860,7 +860,7 @@ impl LighterAdapter {
                     }
                     _ = tokio::time::sleep(wait_dur) => false,
                 };
-                if let Some(o) = self.orders.get(&cloid) {
+                if let Some(o) = self.orders.get_for_account(&self.account_id, &cloid) {
                     if o.status.is_terminal() {
                         return Ok(Order::from(&o));
                     }
@@ -1334,7 +1334,7 @@ impl LighterAdapter {
             if let Some(tx) = self.fetch_tx_status_with_priority(&tx_hash, priority).await {
                 if tx.status == 0 {
                     let now = now_ms();
-                    let mut info = self.orders.get(cloid).unwrap_or_else(|| OrderInfo {
+                    let mut info = self.orders.get_for_account(&self.account_id, cloid).unwrap_or_else(|| OrderInfo {
                         order_id: String::new(),
                         client_order_id: cloid.to_string(),
                         exchange_id: self.id.clone(),

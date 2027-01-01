@@ -277,7 +277,7 @@ export const useLiveStore = create<S>((set, get) => {
         if (isTerminalOrderStatus(o.status)) {
           const now = Date.now();
           const cutoff = now - TERMINAL_TOMBSTONE_TTL_MS;
-          const tombTs = Math.max(now, o.updatedAt);
+          const tombTs = now;
           nextTombstones = {};
           for (const [k, ts] of Object.entries(s.terminalTombstones)) {
             if (ts >= cutoff) nextTombstones[k] = ts;

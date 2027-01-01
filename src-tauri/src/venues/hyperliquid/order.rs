@@ -1109,7 +1109,7 @@ impl ExchangeAdapter for HyperliquidAdapter {
         let (mut oid, raw_status, fill_qty, fill_px) = parse_place_status(first)?;
         if oid.is_empty() && raw_status == OrderStatus::Open {
             if let Some(trig_px) = aligned_trigger_px {
-                if let Some(cached) = self.orders.get(&cloid).filter(|o| !o.order_id.is_empty()) {
+                if let Some(cached) = self.orders.get_for_account(&self.account_id, &cloid).filter(|o| !o.order_id.is_empty()) {
                     oid = cached.order_id;
                 } else if let Ok(open_orders) = self.get_open_orders(&req.account_id).await {
                     if let Some(recovered) = find_trigger_order_oid_in_open(
@@ -1169,7 +1169,7 @@ impl ExchangeAdapter for HyperliquidAdapter {
         let use_fast_cancel = self
             .orders
             .get_by_account_oid(&self.account_id, order_id)
-            .or_else(|| self.orders.get(order_id))
+            .or_else(|| self.orders.get_for_account(&self.account_id, order_id))
             .is_some_and(|o| o.trigger_px.is_none() && !o.is_position_tpsl && o.tpsl.is_none() && !o.order_type.eq_ignore_ascii_case("trigger"));
         let (action_mp, action_json) = if order_id.starts_with("0x") || order_id.starts_with("0X") {
             normalized_cloid = validate_hl_cloid(order_id).map_err(VenueError::rejected)?;

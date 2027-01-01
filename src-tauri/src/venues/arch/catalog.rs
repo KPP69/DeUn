@@ -42,14 +42,21 @@ pub(crate) fn atoms_to_usd(atoms: i64, collateral_decimals: u32) -> f64 {
 }
 
 pub(crate) fn usd_to_atoms(usd: f64, collateral_decimals: u32) -> Result<i64, String> {
+    use rust_decimal::prelude::ToPrimitive;
+    use rust_decimal::Decimal;
     if !usd.is_finite() {
         return Err("USD amount must be finite".into());
     }
-    let scaled = (usd * collateral_scale(collateral_decimals)).round();
-    if !scaled.is_finite() || scaled < i64::MIN as f64 || scaled > i64::MAX as f64 {
-        return Err("USD amount out of range for i64 atoms".into());
-    }
-    Ok(scaled as i64)
+    let dec = Decimal::try_from(usd)
+        .map_err(|_| "USD amount out of range for Decimal".to_string())?;
+    let scale = Decimal::from(10_i128.saturating_pow(collateral_decimals.min(18)));
+    let scaled = dec
+        .checked_mul(scale)
+        .ok_or_else(|| "USD amount overflowed Decimal atoms".to_string())?
+        .round();
+    scaled
+        .to_i64()
+        .ok_or_else(|| "USD amount out of range for i64 atoms".to_string())
 }
 
 pub(crate) fn lots_to_qty(lots: i64, lots_per_unit: u64) -> f64 {

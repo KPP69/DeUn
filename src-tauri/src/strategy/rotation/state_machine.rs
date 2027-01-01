@@ -790,9 +790,10 @@ pub fn step(
                 }
             }
 
-            // 3. Real net PnL using REST-settled funding when available (preventing phantom linear
-            //    accrual from firing premature voluntary exits) and executable L2 close PnL when
-            //    backed by live orderbook depth (falling back to mark-price uPnL minus est cost).
+            // 3. Real net PnL using REST-settled funding when provided (`Some(v)`, preventing
+            //    phantom linear accrual from firing premature voluntary exits; `None` falls back to
+            //    `accrued_funding_usd` when no ledger context is supplied) and executable L2 close
+            //    PnL when backed by live orderbook depth (falling back to mark-price uPnL minus est cost).
             let exit_funding_usd = legs
                 .settled_funding_usd
                 .filter(|v| v.is_finite())

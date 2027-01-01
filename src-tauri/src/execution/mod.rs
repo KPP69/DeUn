@@ -627,6 +627,10 @@ fn fresh_aggressive_price(
         exec.streams.is_fresh_at(&book_key, Some(b.ts), now_ms)
             && !b.bids.is_empty()
             && !b.asks.is_empty()
+            && b.bids[0].0.is_finite()
+            && b.asks[0].0.is_finite()
+            && b.bids[0].0 > 0.0
+            && b.asks[0].0 > 0.0
             && b.bids[0].0 < b.asks[0].0
     });
     aggressive_flatten_price(latest_book.as_deref(), side, fallback_px, slip_bps)

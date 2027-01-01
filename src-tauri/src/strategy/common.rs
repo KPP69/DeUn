@@ -146,7 +146,7 @@ pub fn resolve_lease_symbols_and_steps_by_accounts(
                 format!("{prefix}{trimmed}")
             }
         } else {
-            base_symbol.to_string()
+            base_symbol.trim().to_string()
         };
         let step = catalog
             .get_exact(ex, &sym)

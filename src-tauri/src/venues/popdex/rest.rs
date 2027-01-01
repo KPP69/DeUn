@@ -347,23 +347,33 @@ pub(crate) fn parse_plan_order_item(
 
     let plan = &item["plan"];
     let tpsl_obj = &item["tpsl"];
+    let sl_px = parse_finite_f64(&tpsl_obj["stopLossPrice"]).filter(|p| *p > 0.0);
+    let tp_px = parse_finite_f64(&tpsl_obj["takeProfitPrice"]).filter(|p| *p > 0.0);
     let trigger_px = parse_finite_f64(&plan["triggerPrice"])
         .filter(|p| *p > 0.0)
         .or_else(|| parse_finite_f64(&item["triggerPrice"]).filter(|p| *p > 0.0))
-        .or_else(|| parse_finite_f64(&tpsl_obj["takeProfitPrice"]).filter(|p| *p > 0.0))
-        .or_else(|| parse_finite_f64(&tpsl_obj["stopLossPrice"]).filter(|p| *p > 0.0));
+        .or(sl_px)
+        .or(tp_px);
     let price = parse_finite_f64(&plan["executePrice"])
         .filter(|p| *p > 0.0)
-        .or_else(|| parse_finite_f64(&tpsl_obj["takeProfitExecutePrice"]).filter(|p| *p > 0.0))
-        .or_else(|| parse_finite_f64(&tpsl_obj["stopLossExecutePrice"]).filter(|p| *p > 0.0));
+        .or_else(|| parse_finite_f64(&tpsl_obj["stopLossExecutePrice"]).filter(|p| *p > 0.0))
+        .or_else(|| parse_finite_f64(&tpsl_obj["takeProfitExecutePrice"]).filter(|p| *p > 0.0));
 
-    let tpsl = if parse_finite_f64(&tpsl_obj["stopLossPrice"]).is_some_and(|p| p > 0.0) {
+    let tpsl = if sl_px.is_some() {
         Some("sl".to_string())
-    } else if parse_finite_f64(&tpsl_obj["takeProfitPrice"]).is_some_and(|p| p > 0.0) {
+    } else if tp_px.is_some() {
         Some("tp".to_string())
     } else {
         None
     };
+    let filled_quantity = parse_finite_f64(&item["filledQty"])
+        .or_else(|| parse_finite_f64(&item["executedQty"]))
+        .or_else(|| parse_finite_f64(&item["dealSize"]))
+        .filter(|q| *q >= 0.0)
+        .unwrap_or(0.0);
+    let average_fill_price = parse_finite_f64(&item["avgPrice"])
+        .or_else(|| parse_finite_f64(&item["dealAvgPrice"]))
+        .filter(|p| *p > 0.0);
 
     let ts = parse_i64_any(&item["updatedAt"])
         .or_else(|| parse_i64_any(&item["createdAt"]))
@@ -380,8 +390,8 @@ pub(crate) fn parse_plan_order_item(
         order_type: "trigger".to_string(),
         price,
         quantity,
-        filled_quantity: 0.0,
-        average_fill_price: None,
+        filled_quantity,
+        average_fill_price,
         status,
         reduce_only,
         ts,

@@ -1393,9 +1393,11 @@ async fn execute_anomaly_rescue(
                     } else {
                         (net_a, net_b + heavy_delta)
                     };
+                    let heavy_px = (partial_heavy > 0.0).then_some(err.average_fill_price).flatten();
                     if crate::core::precision::is_order_flat(rem_excess, effective_step(heavy_step, lighter_step)) {
                         wake_both();
-                        return AnomalyRescueOutcome::recovered(partial_heavy > 0.0, mid_a, mid_b, None, None);
+                        let (pxa, pxb) = if a_heavier { (heavy_px, None) } else { (None, heavy_px) };
+                        return AnomalyRescueOutcome::recovered(partial_heavy > 0.0, mid_a, mid_b, pxa, pxb);
                     }
                     let (filled, fill_px, retry_next) = try_top_up_or_exempt(
                         deps,
@@ -1418,9 +1420,9 @@ async fn execute_anomaly_rescue(
                     }
                     let signed_delta = if lighter_net > 0.0 { filled } else { -filled };
                     let (pa, pb, pxa, pxb) = if a_heavier {
-                        (mid_a, mid_b + signed_delta, None, fill_px)
+                        (mid_a, mid_b + signed_delta, heavy_px, fill_px)
                     } else {
-                        (mid_a + signed_delta, mid_b, fill_px, None)
+                        (mid_a + signed_delta, mid_b, fill_px, heavy_px)
                     };
                     AnomalyRescueOutcome {
                         block_tick: retry_next,
@@ -1488,7 +1490,7 @@ async fn execute_anomaly_rescue(
                                 let now = crate::core::util::now_ms();
                                 return Ok(crate::core::types::OrderInfo {
                                     order_id: String::new(),
-                                    client_order_id: String::new(),
+                                    client_order_id: err.close_cloids.last().cloned().unwrap_or_default(),
                                     exchange_id: target.leg.exchange_id.clone(),
                                     account_id: target.leg.account_id.clone(),
                                     symbol: target.leg.symbol.clone(),
@@ -1501,7 +1503,7 @@ async fn execute_anomaly_rescue(
                                     status: crate::core::types::OrderStatus::Filled,
                                     filled_quantity: err.filled_qty,
                                     remaining_quantity: 0.0,
-                                    average_fill_price: None,
+                                    average_fill_price: err.average_fill_price,
                                     error: None,
                                     origin: origin.to_string(),
                                     created_at: now,

@@ -710,8 +710,11 @@ fn evaluate_rotation_symbol_inner(
                     MIN_SURVIVAL_HOLD_HOURS,
                     crate::strategy::funding::ROTATION_EVAL_HORIZON_CAP_HOURS,
                 );
-                let t_be = ev.breakeven_hours.unwrap_or(h_opt).max(0.0);
-                let p_be_fill = (1.0 - (t_be / ev.h_diff_hours.max(1e-6)).clamp(0.0, 0.95)).max(0.05);
+                let p_be_fill = crate::strategy::funding::breakeven_fill_prob(
+                    ev.breakeven_hours,
+                    h_opt,
+                    ev.h_diff_hours,
+                );
                 let v_rate = (2.0 * adj_notional * p_be_fill) / h_opt;
                 let f_rate = (ev.expected_net_bps.max(0.0) / 10_000.0) * adj_notional / h_eval;
 

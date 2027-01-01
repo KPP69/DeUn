@@ -2500,15 +2500,25 @@ pub async fn tick_rotation_strategy(
                 let mut urgent = state.close_urgent;
                 if !urgent {
                     let (step_a, step_b) = leg_step_sizes(deps, inst, &sym_a, &sym_b);
-                    let cached_fee_est = cache
-                        .with_slot(&inst.id, |slot| slot.and_then(|s| s.last_non_flat_pnl).map(|(_, f)| f))
-                        .unwrap_or(0.0);
+                    let caps = venue_post_only_caps(&inst.leg_a.exchange_id, &inst.leg_b.exchange_id);
+                    let rt_fee_bps = cache
+                        .with_slot(&inst.id, |slot| {
+                            slot.and_then(|s| s.last_cur_row.as_ref())
+                                .map(|r| r.round_trip_fee_bps)
+                        })
+                        .unwrap_or_else(|| {
+                            fallback_round_trip_fee_bps_with_caps(
+                                (taker_a, maker_a),
+                                (taker_b, maker_b),
+                                caps,
+                            )
+                        });
                     let legs = observe_legs(
                         deps,
                         inst,
                         &sym_a,
                         &sym_b,
-                        cached_fee_est,
+                        rt_fee_bps,
                         None,
                         state.accrued_funding_usd,
                     );
@@ -5117,6 +5127,7 @@ async fn record_protect_failure_and_maybe_escalate(
         deps.exec.bus.log("error", "策略", esc_msg.clone());
         state.phase = RotationPhase::Closing;
         state.close_urgent = true;
+        state.wait_started_ms = Some(now);
         state.close_reason = Some("protect_failed".to_string());
         state.last_reason = Some(esc_msg);
     }
@@ -5189,8 +5200,18 @@ async fn sync_protect_orders(
             deps.exec.sync.adapter(&inst.leg_a.account_id),
             deps.exec.sync.adapter(&inst.leg_b.account_id),
         ) {
-            let _ =
-                crate::reconcile::fetch_pair_positions_authoritative(&adapter_a, &adapter_b).await;
+            adapter_a.wake_sync();
+            adapter_b.wake_sync();
+            if let Some((pos_a, pos_b, _)) =
+                crate::reconcile::fetch_pair_positions_authoritative(&adapter_a, &adapter_b).await
+            {
+                let (auth_a, _, _) = sum_leg_positions(&pos_a, &sym_a);
+                let (auth_b, _, _) = sum_leg_positions(&pos_b, &sym_b);
+                tracing::info!(
+                    "[rotation] sync_protect_orders 策略 {} 权威 REST 核查结果: A={:.6}, B={:.6}（已唤醒同步刷新）",
+                    inst.id, auth_a, auth_b
+                );
+            }
         }
         return;
     }
@@ -6159,8 +6180,10 @@ async fn reconcile_real_funding_payments_inner(
             let fb = sum_matching(&lb.positions, sym_b);
             if let (Some(a), Some(b)) = (fa, fb) {
                 state.accrued_funding_usd = a + b;
-                let ts_now = mixed_ctx.map(|c| c.ts_ms).unwrap_or_else(now_ms);
-                state.last_funding_ts_ms = Some(state.last_funding_ts_ms.unwrap_or(ts_now).max(ts_now));
+                if state.last_funding_ts_ms.is_none() {
+                    let ts_now = mixed_ctx.map(|c| c.ts_ms).unwrap_or_else(now_ms);
+                    state.last_funding_ts_ms = Some(ts_now);
+                }
             }
         }
         return false;
@@ -6241,14 +6264,9 @@ async fn reconcile_real_funding_payments_inner(
                     (None, None) => now,
                 }
             };
-            state.last_funding_ts_ms = if accounted_to_now {
-                Some(state.last_funding_ts_ms.unwrap_or(cursor_ts).max(cursor_ts))
-            } else {
-                // Set cursor to `max(a, b)` so `accrue_hourly_funding_with_interval` never
-                // double-counts the faster leg's already-settled carry over `[min(a,b), max(a,b)]`.
-                // Per-leg tails are recomputed from `last_settled_ms_a`/`b` once `cur_row` returns.
-                Some(cursor_ts)
-            };
+            state.last_funding_ts_ms = Some(
+                state.last_funding_ts_ms.unwrap_or(cursor_ts).max(cursor_ts),
+            );
         } else {
             // Mixed-interval partial settlement: one leg posted while the other leg has not yet
             // settled. Never overwrite `accrued_funding_usd` with single-leg `total`.

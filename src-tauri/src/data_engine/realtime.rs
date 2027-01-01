@@ -1141,12 +1141,16 @@ impl RealtimeEngine {
                         if let Some(scale) = scale_opt {
                             if let Some(pending_lots) = self.arch_pending_lot_updates.remove(&id) {
                                 let pending_tick = pending_lots as f64 / scale;
+                                let pending_step = (pending_lots > 0)
+                                    .then_some(1.0 / pending_lots as f64)
+                                    .filter(|s| s.is_finite() && *s > 0.0);
                                 if pending_tick.is_finite() && pending_tick > 0.0 {
                                     tick_size = pending_tick;
-                                    self.catalog.update_tick_size_by_market_id(
+                                    self.catalog.update_tick_and_step_by_market_id(
                                         self.exchange_id,
                                         id as u64,
                                         pending_tick,
+                                        pending_step,
                                     );
                                 }
                             }
@@ -1289,6 +1293,7 @@ impl RealtimeEngine {
         let mut pending_dynamic_subs: std::collections::VecDeque<String> =
             std::collections::VecDeque::new();
         let mut pending_dynamic_set: HashSet<String> = HashSet::new();
+        let mut sub_err_backoff: HashMap<String, (u32, std::time::Instant)> = HashMap::new();
         let mut dynamic_sub_tick = tokio::time::interval(Duration::from_millis(50));
         dynamic_sub_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         dynamic_sub_tick.tick().await;
@@ -1342,13 +1347,26 @@ impl RealtimeEngine {
                     }
                 }
                 _ = dynamic_sub_tick.tick(), if !pending_dynamic_subs.is_empty() => {
-                    while let Some(sym) = pending_dynamic_subs.pop_front() {
+                    let now_inst = std::time::Instant::now();
+                    let queue_len = pending_dynamic_subs.len();
+                    for _ in 0..queue_len {
+                        let Some(sym) = pending_dynamic_subs.pop_front() else {
+                            break;
+                        };
+                        if let Some((_, retry_at)) = sub_err_backoff.get(&sym) {
+                            if now_inst < *retry_at {
+                                pending_dynamic_subs.push_back(sym);
+                                continue;
+                            }
+                        }
                         pending_dynamic_set.remove(&sym);
                         if sub_ctx.subscribed.contains(&sym) {
+                            sub_err_backoff.remove(&sym);
                             continue;
                         }
                         let key = (exchange_id.to_string(), sym.clone());
                         if !self.is_wanted(&key) {
+                            sub_err_backoff.remove(&sym);
                             continue;
                         }
                         if sub_ctx.try_subscribe(&mut write, &sym, "动态订阅发送失败").await? {
@@ -1372,6 +1390,7 @@ impl RealtimeEngine {
                             pending_dynamic_subs.push_back(sym);
                         }
                         MuxCmd::Unsubscribe(sym) => {
+                            sub_err_backoff.remove(&sym);
                             if pending_dynamic_set.remove(&sym) {
                                 pending_dynamic_subs.retain(|s| s != &sym);
                             }
@@ -1740,11 +1759,22 @@ impl RealtimeEngine {
                                         let permanent_invalid = err_lower.contains("invalid symbol")
                                             || err_lower.contains("unknown symbol")
                                             || err_lower.contains("not found");
-                                        if !permanent_invalid
-                                            && self.is_wanted(&key)
-                                            && pending_dynamic_set.insert(failed_sym.clone())
-                                        {
-                                            pending_dynamic_subs.push_back(failed_sym);
+                                        if !permanent_invalid && self.is_wanted(&key) {
+                                            let prev_attempts = sub_err_backoff
+                                                .get(&failed_sym)
+                                                .map(|(n, _)| *n)
+                                                .unwrap_or(0);
+                                            let attempts = prev_attempts.saturating_add(1);
+                                            let delay_ms = 500u64
+                                                .saturating_mul(1u64 << (attempts.saturating_sub(1).min(6)))
+                                                .min(30_000);
+                                            sub_err_backoff.insert(
+                                                failed_sym.clone(),
+                                                (attempts, std::time::Instant::now() + Duration::from_millis(delay_ms)),
+                                            );
+                                            if pending_dynamic_set.insert(failed_sym.clone()) {
+                                                pending_dynamic_subs.push_back(failed_sym);
+                                            }
                                         }
                                     }
                                     self.bus.log(

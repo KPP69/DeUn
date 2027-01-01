@@ -1757,10 +1757,6 @@ pub(crate) fn resolve_auto_with_master(
                 }
             }
         }
-        if best_idle.is_none() {
-            best_idle = Some(candidate_inst.clone());
-        }
-
         let skey = spread_state_key(&inst.id, &item.pk);
         let mut st_probe = {
             let states = deps.states.lock().unwrap_or_else(|e| e.into_inner());
@@ -1784,6 +1780,9 @@ pub(crate) fn resolve_auto_with_master(
                 ),
             },
         ) else {
+            if best_idle.is_none() {
+                best_idle = Some(candidate_inst.clone());
+            }
             let mut states = deps.states.lock().unwrap_or_else(|e| e.into_inner());
             states.insert(skey, st_probe);
             continue;
@@ -1799,6 +1798,9 @@ pub(crate) fn resolve_auto_with_master(
                 states.insert(skey, st_probe);
                 continue;
             }
+        }
+        if best_idle.is_none() {
+            best_idle = Some(candidate_inst.clone());
         }
         let is_better = match &best_ready {
             None => true,

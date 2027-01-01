@@ -729,11 +729,17 @@ fn cleanup_deleted_strategy_state(
         let cleanup_db = state.db.clone();
         tokio::spawn(async move {
             let lock = crate::strategy::runtime::strategy_round_lock(&cleanup_id);
-            let _g = lock.lock_owned().await;
-            drop(_g);
-            let _ctl = crate::strategy::runtime::strategy_control_lock();
-            if is_strategy_absent_in_db(&cleanup_db, &cleanup_id) {
-                let _ = crate::strategy::runtime::remove_strategy_round_lock(&cleanup_id);
+            if let Ok(guard) = tokio::time::timeout(
+                std::time::Duration::from_secs(30),
+                lock.lock_owned(),
+            )
+            .await
+            {
+                drop(guard);
+                let _ctl = crate::strategy::runtime::strategy_control_lock();
+                if is_strategy_absent_in_db(&cleanup_db, &cleanup_id) {
+                    let _ = crate::strategy::runtime::remove_strategy_round_lock(&cleanup_id);
+                }
             }
         });
     }
@@ -1298,8 +1304,12 @@ pub async fn set_pair_enabled(
     pair_id: String,
     enabled: bool,
 ) -> Result<crate::strategy::pairs::StrategyPair, String> {
-    let pair = crate::strategy::pairs::set_pair_enabled(&state.db, &pair_id, enabled)?;
-    crate::strategy::runtime::invalidate_strategy_cache(&state.db);
+    let pair = {
+        let _ctl = crate::strategy::runtime::strategy_control_lock();
+        let pair = crate::strategy::pairs::set_pair_enabled(&state.db, &pair_id, enabled)?;
+        crate::strategy::runtime::invalidate_strategy_cache(&state.db);
+        pair
+    };
     state.bus.log(
         "info",
         "策略",

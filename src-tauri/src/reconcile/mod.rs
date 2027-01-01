@@ -1098,9 +1098,9 @@ async fn reconcile_unresolved_for_adapter_skipping(
                     log_order_outcome(bus, "[REST]", &outcome.order);
                 }
             }
-            Ok(_) => promote_stale_submitted_to_unresolved(orders, &record, now),
+            Ok(_) => promote_stale_submitted_to_unresolved(orders, &record, crate::core::util::now_ms()),
             Err(VenueError::Rejected { msg, .. }) if msg == UNKNOWN_OID => {
-                if orders.unknown_oid_strike(&record.client_order_id, now) >= 5 {
+                if orders.unknown_oid_strike(&record.client_order_id, crate::core::util::now_ms()) >= 5 {
                     let transitioned = orders
                         .fail_if_still_in(
                             &record.client_order_id,
@@ -1135,7 +1135,7 @@ async fn reconcile_unresolved_for_adapter_skipping(
                 }
             }
             Err(VenueError::RateLimited { .. }) => break,
-            Err(_) => promote_stale_submitted_to_unresolved(orders, &record, now),
+            Err(_) => promote_stale_submitted_to_unresolved(orders, &record, crate::core::util::now_ms()),
         }
     }
 }
@@ -1166,10 +1166,11 @@ pub async fn sync_open_orders_for_adapter(
             break;
         }
         if res.unknown_oid {
-            if orders.unknown_oid_strike(&record.client_order_id, now) >= 5 {
+            let step_now = crate::core::util::now_ms();
+            if orders.unknown_oid_strike(&record.client_order_id, step_now) >= 5 {
                 if let Some(converged) = orders.converge_zombie_order(
                     &record.client_order_id,
-                    now,
+                    step_now,
                     15_000,
                     "多次对账均无此单记录，已自动收敛移出挂单".to_string(),
                 ) {

@@ -815,7 +815,7 @@ pub(crate) fn resolve_flat_check_symbols_and_steps(
                 format!("{prefix}{trimmed}")
             }
         } else {
-            raw.to_string()
+            raw.trim().to_string()
         };
         let step = catalog
             .get_exact(ex, &sym)

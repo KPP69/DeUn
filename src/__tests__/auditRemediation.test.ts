@@ -405,7 +405,7 @@ describe("Round-12 frontend audit regressions", () => {
   });
 
   it("FE-1 & FE-2: CloseConfirm distinguishes non-terminal zero-fill from IOC canceled and ProtectionModal uses fresh markPrice", () => {
-    for (const status of ["pending", "submitted", "open"] as const) {
+    for (const status of ["pending", "submitted", "open", "partially_filled"] as const) {
       const res = classifyCloseOutcome(mkOrder(99, status), 0.1);
       expect(res.kind).toBe("warn");
       if (res.kind === "warn") {
@@ -422,5 +422,11 @@ describe("Round-12 frontend audit regressions", () => {
     const protSrc = readSrc("src/components/trading/ProtectionModal.tsx");
     expect(protSrc).toContain("const freshTarget = { ...target, markPrice: currentMarkPrice };");
     expect(protSrc).toContain("tpslLabel(o, freshTarget)");
+  });
+
+  it("FE-AUDIT-3: terminal tombstone uses local wall clock instead of future-skewed exchange updatedAt", () => {
+    const storeSrc = readSrc("src/store/useLiveStore.ts");
+    expect(storeSrc).toContain("const tombTs = now;");
+    expect(storeSrc).not.toContain("const tombTs = Math.max(now, o.updatedAt);");
   });
 });

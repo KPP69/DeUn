@@ -420,7 +420,7 @@ impl PopdexAdapter {
                 let notified = notifier.notified();
                 tokio::pin!(notified);
                 notified.as_mut().enable();
-                if let Some(o) = self.orders.get(cloid).filter(|o| o.account_id == self.account_id) {
+                if let Some(o) = self.orders.get_for_account(&self.account_id, cloid) {
                     if o.status.is_terminal()
                         || (!o.order_id.is_empty() && o.status == OrderStatus::Open)
                     {
@@ -451,7 +451,7 @@ impl PopdexAdapter {
                 let notified = notifier.notified();
                 tokio::pin!(notified);
                 notified.as_mut().enable();
-                if self.orders.get(cloid).filter(|o| o.account_id == self.account_id).is_some_and(|o| o.status.is_terminal()) {
+                if self.orders.get_for_account(&self.account_id, cloid).is_some_and(|o| o.status.is_terminal()) {
                     return;
                 }
                 notified.await;
@@ -845,7 +845,7 @@ impl ExchangeAdapter for PopdexAdapter {
 
         // W3-2: If private WS already delivered a terminal state or an Open order with
         // exchange `order_id`, return in 0ms without an extra REST query.
-        if let Some(info) = self.orders.get(&clean_cloid).filter(|o| o.account_id == self.account_id) {
+        if let Some(info) = self.orders.get_for_account(&self.account_id, &clean_cloid) {
             if info.status.is_terminal()
                 || (matches!(info.status, OrderStatus::Open | OrderStatus::PartiallyFilled)
                     && !info.order_id.is_empty())

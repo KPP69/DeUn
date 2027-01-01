@@ -237,8 +237,12 @@ pub fn clear_strategy_cancel_if_epoch(strategy_id: &str, expected_epoch: u64) ->
     if cur_epoch != expected_epoch {
         return false;
     }
-    if let Some(flag) = map.get(strategy_id).and_then(|e| e.cancel.as_ref()) {
-        flag.store(false, std::sync::atomic::Ordering::Release);
+    if let Some(entry) = map.get(strategy_id) {
+        if entry.cancel_waiters == 0 {
+            if let Some(flag) = entry.cancel.as_ref() {
+                flag.store(false, std::sync::atomic::Ordering::Release);
+            }
+        }
     }
     true
 }

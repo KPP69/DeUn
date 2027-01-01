@@ -45,7 +45,8 @@ export function classifyCloseOutcome(
     if (
       info.status === "pending" ||
       info.status === "submitted" ||
-      info.status === "open"
+      info.status === "open" ||
+      info.status === "partially_filled"
     ) {
       return {
         kind: "warn",

@@ -1848,3 +1848,175 @@ fn sqlite_order_history_upsert_blocks_partially_filled_to_open_downgrade() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn audit_v02_order_store_get_for_account_isolates_colliding_cloids() {
+    let store = deun_lib::store::orders::OrderStore::new();
+    let order = deun_lib::core::types::OrderInfo {
+        order_id: "oid-9001".into(),
+        client_order_id: "shared-ext-cloid".into(),
+        exchange_id: "arcus".into(),
+        account_id: "acc-alpha".into(),
+        symbol: "BTC-USD".into(),
+        side: "buy".into(),
+        order_type: "limit".into(),
+        quantity: 1.0,
+        filled_quantity: 0.0,
+        remaining_quantity: 1.0,
+        price: Some(60_000.0),
+        average_fill_price: None,
+        status: deun_lib::core::types::OrderStatus::Open,
+        reduce_only: false,
+        is_position_tpsl: false,
+        origin: "manual".into(),
+        created_at: 1_700_000_000_000,
+        updated_at: 1_700_000_000_000,
+        error: None,
+        trigger_px: None,
+        tpsl: None,
+    };
+    store.insert(order);
+    assert!(store.get_for_account("acc-alpha", "shared-ext-cloid").is_some());
+    assert!(
+        store.get_for_account("acc-beta", "shared-ext-cloid").is_none(),
+        "[V-02] get_for_account must not leak another account's order"
+    );
+}
+
+#[test]
+fn audit_exe1_migrate_early_fills_collapses_duplicate_local_synthetic_fills() {
+    let dir = std::env::temp_dir().join(format!(
+        "deun_audit_exe1_{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let paths = deun_lib::portable::PortablePaths {
+        db_path: dir.join("exe1.db"),
+        log_dir: dir.join("logs"),
+        vault_key_path: dir.join("vault.key"),
+        vault_enc_path: dir.join("vault.enc"),
+        data_dir: dir.clone(),
+        root: dir.clone(),
+    };
+    let db = std::sync::Arc::new(deun_lib::data_engine::DataEngine::open(paths).expect("open db"));
+    let store = deun_lib::store::orders::OrderStore::with_runtime(db.clone(), deun_lib::bus::EventBus::new(64));
+    let cloid = "cloid-exe1-dedup";
+    let oid = "oid-exe1-dedup";
+    let make_local = |tid: &str, qty: f64, px: f64, ts: i64| deun_lib::core::types::TradeInfo {
+        trade_id: tid.into(),
+        order_id: oid.into(),
+        client_order_id: cloid.into(),
+        exchange_id: "hyperliquid".into(),
+        account_id: "acc-1".into(),
+        symbol: "BTC".into(),
+        side: "buy".into(),
+        price: px,
+        quantity: qty,
+        fee: None,
+        fee_currency: None,
+        timestamp: ts,
+    };
+    store.append_fills(cloid, vec![make_local("local:older", 0.4, 60_000.0, 1_000)]);
+    store.append_fills(oid, vec![make_local("local:newer", 0.8, 60_100.0, 2_000)]);
+    store.insert(deun_lib::core::types::OrderInfo {
+        order_id: oid.into(),
+        client_order_id: cloid.into(),
+        exchange_id: "hyperliquid".into(),
+        account_id: "acc-1".into(),
+        symbol: "BTC".into(),
+        side: "buy".into(),
+        order_type: "limit".into(),
+        quantity: 1.0,
+        filled_quantity: 0.8,
+        remaining_quantity: 0.2,
+        price: Some(60_100.0),
+        average_fill_price: Some(60_100.0),
+        status: deun_lib::core::types::OrderStatus::PartiallyFilled,
+        reduce_only: false,
+        is_position_tpsl: false,
+        origin: "manual".into(),
+        created_at: 1_000,
+        updated_at: 2_000,
+        error: None,
+        trigger_px: None,
+        tpsl: None,
+    });
+    let ram_fills: Vec<_> = store
+        .list_fills()
+        .into_iter()
+        .filter(|f| f.client_order_id == cloid)
+        .collect();
+    assert_eq!(
+        ram_fills.len(),
+        1,
+        "[EXE-AUDIT-1] RAM must hold at most 1 synthetic local:* fill after migration"
+    );
+    assert_eq!(ram_fills[0].trade_id, "local:newer");
+    db.flush_order_history().expect("flush");
+    let persisted: Vec<_> = db
+        .load_trade_fills(50)
+        .into_iter()
+        .filter(|f| f.client_order_id == cloid)
+        .collect();
+    assert_eq!(
+        persisted.len(),
+        1,
+        "[EXE-AUDIT-1] SQLite must hold at most 1 synthetic local:* fill after migration"
+    );
+    assert_eq!(persisted[0].trade_id, "local:newer");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn audit_exe5_record_fills_rejects_non_finite_or_non_positive_fills() {
+    let store = deun_lib::store::orders::OrderStore::new();
+    let bad_nan = deun_lib::core::types::TradeInfo {
+        trade_id: "real-nan".into(),
+        order_id: "oid-nan".into(),
+        client_order_id: "cloid-nan".into(),
+        exchange_id: "hyperliquid".into(),
+        account_id: "acc-1".into(),
+        symbol: "BTC".into(),
+        side: "buy".into(),
+        price: f64::NAN,
+        quantity: 1.0,
+        fee: Some(0.5),
+        fee_currency: None,
+        timestamp: 1_000,
+    };
+    let bad_zero = deun_lib::core::types::TradeInfo {
+        trade_id: "real-zero".into(),
+        price: 60_000.0,
+        quantity: 0.0,
+        ..bad_nan.clone()
+    };
+    store.record_fills("cloid-nan", vec![bad_nan, bad_zero]);
+    let stored: Vec<_> = store
+        .list_fills()
+        .into_iter()
+        .filter(|f| f.client_order_id == "cloid-nan")
+        .collect();
+    assert!(
+        stored.is_empty(),
+        "[EXE-AUDIT-5] non-finite or zero-qty fills must not be persisted"
+    );
+}
+
+#[test]
+fn audit_spr_rt1_clear_strategy_cancel_if_epoch_respects_cancel_waiters() {
+    let sid = "strat-spr-rt1-waiter-guard";
+    let flag = deun_lib::strategy::runtime::get_or_create_cancel_flag(sid);
+    let epoch = deun_lib::strategy::runtime::signal_strategy_cancel_with_epoch(sid);
+    assert!(flag.load(std::sync::atomic::Ordering::Acquire));
+    assert!(deun_lib::strategy::runtime::clear_strategy_cancel_if_epoch(sid, epoch));
+    assert!(
+        flag.load(std::sync::atomic::Ordering::Acquire),
+        "[SPR-RT-1] cancel flag must remain true while cancel_waiters > 0"
+    );
+    deun_lib::strategy::runtime::release_strategy_cancel_waiter(sid, true);
+    assert!(!flag.load(std::sync::atomic::Ordering::Acquire));
+    deun_lib::strategy::runtime::clear_strategy_control_and_cancel(sid);
+}

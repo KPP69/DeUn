@@ -214,6 +214,17 @@ pub(crate) fn check_arch_http_200_error(v: &Value, path: &str) -> VenueResult<()
                 }
             }
             let safe_msg = crate::venues::common::sanitize_http_error_body(&msg, 200);
+            let lower_msg = msg.to_ascii_lowercase();
+            let is_rate_limited = matches!(msg.as_str(), "429" | "418" | "50009" | "50011")
+                || lower_msg.contains("rate limit")
+                || lower_msg.contains("too many requests")
+                || lower_msg.contains("throttl");
+            if is_rate_limited {
+                return Err(VenueError::rate_limited(
+                    msg.parse::<i64>().ok(),
+                    format!("Arch {path} 触发限流（{key}）：{safe_msg}"),
+                ));
+            }
             return Err(VenueError::rejected(format!(
                 "Arch {path} 拒单（{key}）：{safe_msg}"
             )));
@@ -497,7 +508,13 @@ impl ArchAdapter {
         }
         let v: Value = serde_json::from_str(&text)
             .map_err(|e| VenueError::UnknownOutcome(format!("Arch {path} JSON 解析失败：{e}")))?;
-        check_arch_http_200_error(&v, path)?;
+        if let Err(err) = check_arch_http_200_error(&v, path) {
+            if matches!(err, VenueError::RateLimited { .. }) {
+                self.cool_down
+                    .note_http_status(reqwest::StatusCode::TOO_MANY_REQUESTS, true);
+            }
+            return Err(err);
+        }
         Ok(v)
     }
 }

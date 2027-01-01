@@ -216,6 +216,9 @@ pub struct MarketCatalog {
     /// Per-exchange monotonic persistence generation so out-of-order `spawn_blocking`
     /// SQLite writes can never overwrite a newer catalog snapshot with a stale one.
     persist_gen: Arc<Mutex<HashMap<String, u64>>>,
+    /// Serializes `spawn_blocking` SQLite `replace_instruments` calls so the
+    /// `persist_gen` check and SQLite write execute atomically without TOCTOU races.
+    persist_write_lock: Arc<Mutex<()>>,
 }
 
 impl MarketCatalog {
@@ -238,6 +241,7 @@ impl MarketCatalog {
             version: std::sync::atomic::AtomicU64::new(1),
             rank_cache: Mutex::new(HashMap::new()),
             persist_gen: Arc::new(Mutex::new(HashMap::new())),
+            persist_write_lock: Arc::new(Mutex::new(())),
         }
     }
 
@@ -404,7 +408,9 @@ impl MarketCatalog {
             if let Ok(handle) = tokio::runtime::Handle::try_current() {
                 let ex_owned = exchange_id.to_string();
                 let persist_gen = Arc::clone(&self.persist_gen);
+                let persist_write_lock = Arc::clone(&self.persist_write_lock);
                 handle.spawn_blocking(move || {
+                    let _write_guard = crate::core::util::lock_recover(&persist_write_lock);
                     let latest = crate::core::util::lock_recover(&persist_gen)
                         .get(&ex_owned)
                         .copied()
@@ -416,8 +422,11 @@ impl MarketCatalog {
                         tracing::warn!("catalog sqlite persist failed ({ex_owned}): {e}");
                     }
                 });
-            } else if let Err(e) = db.replace_instruments(exchange_id, &instruments) {
-                tracing::warn!("catalog sqlite persist failed ({exchange_id}): {e}");
+            } else {
+                let _write_guard = crate::core::util::lock_recover(&self.persist_write_lock);
+                if let Err(e) = db.replace_instruments(exchange_id, &instruments) {
+                    tracing::warn!("catalog sqlite persist failed ({exchange_id}): {e}");
+                }
             }
         }
         {
@@ -434,8 +443,9 @@ impl MarketCatalog {
                 );
                 if has_fresh_bulk_bbo {
                     fresh_bbo_syms.push(row.symbol.clone());
-                } else if row.bid_px.is_some() && row.ask_px.is_some() {
-                    // Drop crossed or invalid incoming BBO before merging with previous snapshot.
+                } else if row.bid_px.is_some() || row.ask_px.is_some() {
+                    // Drop crossed, invalid, or one-sided incoming BBO so we never pair a
+                    // fresh side with a stale opposite side from the previous snapshot.
                     row.bid_px = None;
                     row.ask_px = None;
                 }

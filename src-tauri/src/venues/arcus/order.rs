@@ -1321,7 +1321,7 @@ impl ArcusAdapter {
         let stored_oid = (!trimmed.starts_with("0x")
             && !trimmed.starts_with("0X")
             && !is_arcus_order_id(trimmed))
-        .then(|| self.orders.get(trimmed).map(|o| o.order_id))
+        .then(|| self.orders.get_for_account(&self.account_id, trimmed).map(|o| o.order_id))
         .flatten()
         .filter(|oid| is_arcus_order_id(oid));
         let (signed_key, kind, target_id) = if let Some(oid) = stored_oid {
@@ -1605,7 +1605,7 @@ impl ArcusAdapter {
             }
             parsed
         };
-        let stored = self.orders.get(cloid);
+        let stored = self.orders.get_for_account(&self.account_id, cloid);
         let known_oid = stored
             .as_ref()
             .map(|o| o.order_id.clone())

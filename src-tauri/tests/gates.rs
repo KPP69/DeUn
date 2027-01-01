@@ -3008,3 +3008,36 @@ fn gate_33_rescue_commit_authoritative_positions_must_use() {
         "strategy/rescue/mod.rs commit_authoritative_positions must carry #[must_use] and return bool"
     );
 }
+
+/// Gate 34 ([V-02]): Venue adapters must never call unscoped `self.orders.get(...)`
+/// in production code; use `get_for_account` or `get_by_account_oid` to enforce
+/// multi-account isolation.
+#[test]
+fn gate_34_venues_never_call_unscoped_orders_get() {
+    let venues_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/venues");
+    let mut stack = vec![venues_dir];
+    let mut violations = Vec::new();
+    while let Some(dir) = stack.pop() {
+        for entry in std::fs::read_dir(&dir).expect("read_dir venues") {
+            let entry = entry.expect("dir entry");
+            let path = entry.path();
+            if path.is_dir() {
+                stack.push(path);
+            } else if path.extension().and_then(|e| e.to_str()) == Some("rs") {
+                let src = std::fs::read_to_string(&path).expect("read venue rs");
+                let prod = strip_test_code(&src);
+                for (idx, line) in prod.lines().enumerate() {
+                    if line.contains(".orders.get(") {
+                        violations.push(format!("{}:{}: {}", path.display(), idx + 1, line.trim()));
+                    }
+                }
+            }
+        }
+    }
+    assert!(
+        violations.is_empty(),
+        "Found unscoped `.orders.get(` in src/venues/ production code; use `get_for_account`:
+{}",
+        violations.join("\n")
+    );
+}
