@@ -1120,12 +1120,12 @@ pub(crate) fn record_orphan_roundtrip(
             lookup_leg_taker_fee_rate(&deps.db, inst, input.leg_exchange, input.leg_account_id)
         });
     let real_fee_usd = if input.allow_real_fee_lookup {
-        deps.exec.orders.sum_real_fill_fees_usd_for_orders(
+        deps.exec.orders.sum_real_fill_fees_usd_for_account_orders(
             &format!("strategy:{}", inst.id),
+            input.leg_account_id,
             &[],
             &[":orphan", ":reconcile"],
-            input.opened_at,
-            input.closed_at,
+            (input.opened_at, input.closed_at),
             2,
         )
     } else {

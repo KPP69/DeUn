@@ -675,4 +675,14 @@ describe("Post-1b6094b 8-agent audit regressions", () => {
     expect(closeReasonTone("触及平仓走廊")).toBe("down");
     expect(closeReasonTone("浮盈止盈平仓")).toBe("up");
   });
+
+  it("A9-1b / A9-2b / A10-UI-1: AccountSummaryStrip passes pairs, MarketDetailRow uses posPx, ConfirmDialog checks busyRef", () => {
+    const accountPageSrc = readSrc("src/pages/AccountPage.tsx");
+    const dataPageSrc = readSrc("src/pages/DataPage.tsx");
+    const confirmDialogSrc = readSrc("src/components/ui/ConfirmDialog.tsx");
+
+    expect(accountPageSrc).toMatch(/summarizeAccounts\(accounts,\s*live,\s*\{\s*schemas,\s*pairs\s*\}\)/);
+    expect(dataPageSrc).toMatch(/const MarketDetailRow[\s\S]*?posPx\(book\?\.bids\[0\]\?\.\[0\]\)\s*\?\?\s*posPx\(m\.bidPx\)/);
+    expect(confirmDialogSrc).toMatch(/if\s*\(!busyRef\.current\)\s*onCancel\(\);/);
+  });
 });

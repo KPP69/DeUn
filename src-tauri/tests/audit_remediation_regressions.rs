@@ -2984,3 +2984,204 @@ fn a7_4_hyperliquid_validate_credentials_rejects_malformed_agent_key() {
     });
     assert!(venue.validate_credentials(good.as_object().unwrap()).is_ok());
 }
+
+#[test]
+fn a2_1_account_scoped_real_fill_fee_sum_prevents_same_direction_double_count() {
+    use deun_lib::core::types::{OrderInfo, OrderStatus, TradeInfo};
+    use deun_lib::store::orders::OrderStore;
+
+    let store = OrderStore::new();
+    let mk_order = |cloid: &str, oid: &str, acc: &str, ts: i64| OrderInfo {
+        order_id: oid.to_string(),
+        client_order_id: cloid.to_string(),
+        exchange_id: "hyperliquid".to_string(),
+        account_id: acc.to_string(),
+        symbol: "BTC".to_string(),
+        side: "buy".to_string(),
+        order_type: "market".to_string(),
+        status: OrderStatus::Filled,
+        price: Some(60_000.0),
+        quantity: 1.0,
+        filled_quantity: 1.0,
+        remaining_quantity: 0.0,
+        average_fill_price: Some(60_000.0),
+        created_at: ts,
+        updated_at: ts,
+        origin: "strategy:s1".to_string(),
+        error: None,
+        trigger_px: None,
+        tpsl: None,
+        reduce_only: false,
+        is_position_tpsl: false,
+    };
+    let mk_fill = |tid: &str, cloid: &str, oid: &str, acc: &str, fee: f64, ts: i64| TradeInfo {
+        trade_id: tid.to_string(),
+        exchange_id: "hyperliquid".to_string(),
+        order_id: oid.to_string(),
+        client_order_id: cloid.to_string(),
+        account_id: acc.to_string(),
+        symbol: "BTC".to_string(),
+        side: "buy".to_string(),
+        price: 60_000.0,
+        quantity: 1.0,
+        fee: Some(fee),
+        fee_currency: Some("USDC".to_string()),
+        timestamp: ts,
+    };
+
+    for (cloid, oid, acc, fee, ts) in [
+        ("a-open", "oa-1", "acc-a", 0.5, 1_000),
+        ("a-close", "oa-2", "acc-a", 0.7, 2_000),
+        ("b-open", "ob-1", "acc-b", 1.1, 1_000),
+        ("b-close", "ob-2", "acc-b", 1.4, 2_000),
+    ] {
+        store.insert(mk_order(cloid, oid, acc, ts));
+        store.record_fills(cloid, vec![mk_fill(&format!("t-{cloid}"), cloid, oid, acc, fee, ts)]);
+    }
+
+    let fee_a = store
+        .sum_real_fill_fees_usd_for_account_orders(
+            "strategy:s1",
+            Some("acc-a"),
+            &[],
+            &[":orphan", ":reconcile"],
+            (1_000, 2_000),
+            2,
+        )
+        .expect("acc-a real fee");
+    let fee_b = store
+        .sum_real_fill_fees_usd_for_account_orders(
+            "strategy:s1",
+            Some("acc-b"),
+            &[],
+            &[":orphan", ":reconcile"],
+            (1_000, 2_000),
+            2,
+        )
+        .expect("acc-b real fee");
+
+    assert!((fee_a - 1.2).abs() < 1e-9, "acc-a fee must be 1.2, got {fee_a}");
+    assert!((fee_b - 2.5).abs() < 1e-9, "acc-b fee must be 2.5, got {fee_b}");
+}
+
+#[test]
+fn a3_1_try_insert_rejects_cross_account_cloid_collision() {
+    use deun_lib::core::types::{OrderInfo, OrderStatus};
+    use deun_lib::store::orders::OrderStore;
+
+    let store = OrderStore::new();
+    let mk = |cloid: &str, acc: &str, sym: &str| OrderInfo {
+        order_id: String::new(),
+        client_order_id: cloid.to_string(),
+        exchange_id: "hyperliquid".to_string(),
+        account_id: acc.to_string(),
+        symbol: sym.to_string(),
+        side: "buy".to_string(),
+        order_type: "limit".to_string(),
+        status: OrderStatus::Open,
+        price: Some(60_000.0),
+        quantity: 1.0,
+        filled_quantity: 0.0,
+        remaining_quantity: 1.0,
+        average_fill_price: None,
+        created_at: 1_000,
+        updated_at: 1_000,
+        origin: "manual".to_string(),
+        error: None,
+        trigger_px: None,
+        tpsl: None,
+        reduce_only: false,
+        is_position_tpsl: false,
+    };
+
+    store.insert(mk("shared-cloid-a3", "acc-a", "BTC"));
+    let single_res = store.try_insert_if_no_unresolved_duplicate(
+        mk("shared-cloid-a3", "acc-b", "ETH"),
+        3_000.0,
+    );
+    assert!(
+        single_res.is_err(),
+        "cross-account client_order_id collision must fail closed with Err"
+    );
+
+    let pair_res = store.try_insert_pair_if_no_unresolved_duplicate(
+        mk("fresh-sl-a3", "acc-b", "ETH"),
+        2_800.0,
+        mk("shared-cloid-a3", "acc-b", "ETH"),
+        3_200.0,
+    );
+    assert!(
+        pair_res.is_err(),
+        "pair insert must fail closed atomically on cross-account cloid collision"
+    );
+    assert!(
+        store.get_for_account("acc-b", "fresh-sl-a3").is_none(),
+        "failed atomic pair insert must not leave orphaned first leg"
+    );
+    assert_eq!(store.get("shared-cloid-a3").unwrap().account_id, "acc-a");
+}
+
+#[test]
+fn de_1_order_history_batch_coalescer_preserves_higher_status_rank() {
+    use deun_lib::core::types::{OrderInfo, OrderStatus};
+    use deun_lib::data_engine::DataEngine;
+    use deun_lib::portable::PortablePaths;
+
+    let dir = std::env::temp_dir().join(format!(
+        "deun_de1_rank_{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let db = DataEngine::open(PortablePaths {
+        root: dir.clone(),
+        data_dir: dir.clone(),
+        db_path: dir.join("deun.db"),
+        log_dir: dir.join("logs"),
+        vault_key_path: dir.join("vault.key"),
+        vault_enc_path: dir.join("vault.enc"),
+    })
+    .expect("open db");
+
+    let mk = |status: OrderStatus| OrderInfo {
+        order_id: "oid-de1".to_string(),
+        client_order_id: "cloid-de1".to_string(),
+        exchange_id: "hyperliquid".to_string(),
+        account_id: "acc-1".to_string(),
+        symbol: "BTC".to_string(),
+        side: "buy".to_string(),
+        order_type: "limit".to_string(),
+        status,
+        price: Some(60_000.0),
+        quantity: 1.0,
+        filled_quantity: 0.5,
+        remaining_quantity: 0.5,
+        average_fill_price: Some(60_000.0),
+        created_at: 1_000,
+        updated_at: 2_000,
+        origin: "manual".to_string(),
+        error: None,
+        trigger_px: None,
+        tpsl: None,
+        reduce_only: false,
+        is_position_tpsl: false,
+    };
+
+    db.save_order_history(&mk(OrderStatus::PartiallyFilled));
+    db.save_order_history(&mk(OrderStatus::Open));
+    db.flush_order_history().expect("flush");
+
+    let rows = db.load_order_history(10);
+    let row = rows
+        .iter()
+        .find(|r| r.client_order_id == "cloid-de1")
+        .expect("saved row");
+    assert_eq!(
+        row.status,
+        OrderStatus::PartiallyFilled,
+        "batch coalescer must not drop higher-rank PartiallyFilled in favor of equal-ts Open"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

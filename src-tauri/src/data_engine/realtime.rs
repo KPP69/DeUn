@@ -1738,15 +1738,19 @@ impl RealtimeEngine {
                                                         pending_resubscribe.remove(&sym);
                                                         last_resubscribe_at.insert(sym.clone(), std::time::Instant::now());
                                                         sub_ctx.resubscribe(&mut write, &sym).await?;
-                                                    } else if pending_resubscribe.insert(sym.clone()) {
-                                                        let rem = last_resubscribe_at
-                                                            .get(&sym)
-                                                            .map(|t| RESUBSCRIBE_COOLDOWN.saturating_sub(t.elapsed()))
-                                                            .unwrap_or(RESUBSCRIBE_COOLDOWN)
-                                                            .max(Duration::from_millis(50));
-                                                        resubscribe_sleep
-                                                            .as_mut()
-                                                            .reset(tokio::time::Instant::now() + rem);
+                                                    } else {
+                                                        let was_empty = pending_resubscribe.is_empty();
+                                                        if pending_resubscribe.insert(sym.clone()) {
+                                                            let rem = last_resubscribe_at
+                                                                .get(&sym)
+                                                                .map(|t| RESUBSCRIBE_COOLDOWN.saturating_sub(t.elapsed()))
+                                                                .unwrap_or(RESUBSCRIBE_COOLDOWN)
+                                                                .max(Duration::from_millis(50));
+                                                            let target = tokio::time::Instant::now() + rem;
+                                                            if was_empty || target < resubscribe_sleep.as_ref().deadline() {
+                                                                resubscribe_sleep.as_mut().reset(target);
+                                                            }
+                                                        }
                                                     }
                                                 }
                                                 FrameAction::None => {}
@@ -1996,15 +2000,19 @@ impl RealtimeEngine {
                                         pending_resubscribe.remove(&sym);
                                         last_resubscribe_at.insert(sym.clone(), std::time::Instant::now());
                                         sub_ctx.resubscribe(&mut write, &sym).await?;
-                                    } else if pending_resubscribe.insert(sym.clone()) {
-                                        let rem = last_resubscribe_at
-                                            .get(&sym)
-                                            .map(|t| RESUBSCRIBE_COOLDOWN.saturating_sub(t.elapsed()))
-                                            .unwrap_or(RESUBSCRIBE_COOLDOWN)
-                                            .max(Duration::from_millis(50));
-                                        resubscribe_sleep
-                                            .as_mut()
-                                            .reset(tokio::time::Instant::now() + rem);
+                                    } else {
+                                        let was_empty = pending_resubscribe.is_empty();
+                                        if pending_resubscribe.insert(sym.clone()) {
+                                            let rem = last_resubscribe_at
+                                                .get(&sym)
+                                                .map(|t| RESUBSCRIBE_COOLDOWN.saturating_sub(t.elapsed()))
+                                                .unwrap_or(RESUBSCRIBE_COOLDOWN)
+                                                .max(Duration::from_millis(50));
+                                            let target = tokio::time::Instant::now() + rem;
+                                            if was_empty || target < resubscribe_sleep.as_ref().deadline() {
+                                                resubscribe_sleep.as_mut().reset(target);
+                                            }
+                                        }
                                     }
                                 }
                                 FrameAction::None => {}

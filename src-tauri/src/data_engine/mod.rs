@@ -550,7 +550,18 @@ fn spawn_order_history_writer(
                 // `client_order_id` within a drained batch while never dropping
                 // terminal `Save`, `SaveFills`, `Flush`, or `Batch` commands.
                 if batch.len() > 1 {
-                    let mut latest_save: std::collections::HashMap<(String, String), (i64, f64, bool)> =
+                    let status_rank = |s: crate::core::types::OrderStatus| -> u8 {
+                        if s.is_terminal() {
+                            3
+                        } else {
+                            match s {
+                                crate::core::types::OrderStatus::PartiallyFilled => 2,
+                                crate::core::types::OrderStatus::Open => 1,
+                                _ => 0,
+                            }
+                        }
+                    };
+                    let mut latest_save: std::collections::HashMap<(String, String), (i64, f64, bool, u8)> =
                         std::collections::HashMap::new();
                     let mut keep = vec![true; batch.len()];
                     for (idx, cmd) in batch.iter().enumerate().rev() {
@@ -558,13 +569,15 @@ fn spawn_order_history_writer(
                             if o.client_order_id.is_empty() {
                                 continue;
                             }
+                            let rank = status_rank(o.status);
                             let save_key = (o.account_id.clone(), o.client_order_id.clone());
-                            if let Some(&(later_ts, later_fq, later_has_px)) =
+                            if let Some(&(later_ts, later_fq, later_has_px, later_rank)) =
                                 latest_save.get(&save_key)
                             {
                                 if !o.status.is_terminal()
                                     && later_ts >= o.updated_at
                                     && later_fq >= o.filled_quantity
+                                    && later_rank >= rank
                                     && (o.average_fill_price.is_none() || later_has_px)
                                 {
                                     keep[idx] = false;
@@ -573,14 +586,22 @@ fn spawn_order_history_writer(
                             }
                             let entry = latest_save
                                 .entry(save_key)
-                                .or_insert((o.updated_at, o.filled_quantity, o.average_fill_price.is_some()));
+                                .or_insert((
+                                    o.updated_at,
+                                    o.filled_quantity,
+                                    o.average_fill_price.is_some(),
+                                    rank,
+                                ));
                             if o.updated_at > entry.0
-                                || (o.updated_at == entry.0 && o.filled_quantity >= entry.1)
+                                || (o.updated_at == entry.0
+                                    && (o.filled_quantity > entry.1
+                                        || (o.filled_quantity == entry.1 && rank >= entry.3)))
                             {
                                 *entry = (
                                     o.updated_at,
                                     o.filled_quantity,
                                     entry.2 || o.average_fill_price.is_some(),
+                                    entry.3.max(rank),
                                 );
                             }
                         }

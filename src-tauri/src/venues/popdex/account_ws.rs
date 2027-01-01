@@ -191,21 +191,20 @@ impl PopdexAdapter {
                         {
                             return crate::venues::common::WsLivePatch::Skip;
                         }
-                        let (eq, avail, pnl_sum, positions) = {
-                            let mut snap = crate::core::util::lock_recover(&self.snapshot);
+                        let apply_parsed = |positions: &mut Vec<crate::core::types::LivePosition>| {
                             for upd in &parsed {
                                 match upd {
                                     super::rest::ParsedPopdexPosition::Active(pos) => {
-                                        if let Some(existing) = snap.positions.iter_mut().find(|p| {
+                                        if let Some(existing) = positions.iter_mut().find(|p| {
                                             p.symbol == pos.symbol && p.side == pos.side
                                         }) {
                                             *existing = pos.clone();
                                         } else {
-                                            snap.positions.push(pos.clone());
+                                            positions.push(pos.clone());
                                         }
                                     }
                                     super::rest::ParsedPopdexPosition::Closed { symbol, side } => {
-                                        snap.positions.retain(|p| {
+                                        positions.retain(|p| {
                                             if p.symbol != *symbol {
                                                 return true;
                                             }
@@ -217,6 +216,10 @@ impl PopdexAdapter {
                                     }
                                 }
                             }
+                        };
+                        let (eq, avail, pnl_sum, positions) = {
+                            let mut snap = crate::core::util::lock_recover(&self.snapshot);
+                            apply_parsed(&mut snap.positions);
                             snap.pnl_usd = snap.positions.iter().map(|p| p.unrealized_pnl).sum();
                             (
                                 snap.equity_usd,
@@ -226,8 +229,10 @@ impl PopdexAdapter {
                             )
                         };
                         if let Some(entry) = map.get_mut(&self.account_id) {
-                            entry.positions = positions;
-                            entry.pnl_usd = Some(pnl_sum);
+                            apply_parsed(&mut entry.positions);
+                            let live_pnl_sum: f64 =
+                                entry.positions.iter().map(|p| p.unrealized_pnl).sum();
+                            entry.pnl_usd = Some(live_pnl_sum);
                             meta.apply_to(entry, latency_ms);
                             crate::venues::common::WsLivePatch::Publish(Box::new(entry.clone()))
                         } else {
@@ -722,6 +727,77 @@ mod tests {
         assert!(
             adapter.reconcile.accept_snapshot(&adapter.account_id, rest_start),
             "PopDEX incremental WS position frame must not advance full-snapshot watermark"
+        );
+    }
+
+    #[test]
+    fn f3_1_popdex_incremental_ws_position_preserves_other_symbol_fill_derived_position() {
+        let adapter = test_adapter();
+        adapter.running.store(true, std::sync::atomic::Ordering::SeqCst);
+        adapter.rest_ok.store(true, std::sync::atomic::Ordering::SeqCst);
+        {
+            let fill_pos = crate::core::types::LivePosition {
+                symbol: "BTCUSDT".to_string(),
+                side: "long".to_string(),
+                qty: 1.5,
+                entry_price: 90_000.0,
+                mark_price: 90_080.0,
+                unrealized_pnl: 120.0,
+                liquidation_price: None,
+                margin_used: Some(13_500.0),
+                is_isolated: Some(false),
+                leverage: Some(10.0),
+                cum_funding_usd: None,
+            };
+            let live = crate::venues::common::test_support::test_live(
+                &adapter.account_id,
+                &adapter.id,
+                "USDT",
+                10_000.0,
+                vec![fill_pos],
+            );
+            adapter.live.write().unwrap().insert(adapter.account_id.clone(), live);
+        }
+        adapter.reconcile.note_fill(&adapter.account_id);
+        std::thread::sleep(std::time::Duration::from_millis(2));
+
+        let eth_frame = serde_json::json!({
+            "arg": { "walletId": adapter.wallet_hex, "topic": "position" },
+            "data": [{
+                "category": "Futures",
+                "symbol": "ETHUSDT",
+                "holdQty": "2.0",
+                "positionSide": "Short",
+                "avgOpenPrice": "3000",
+                "markPrice": "2985",
+                "unPnl": "30.0",
+                "liquidationPrice": "3500",
+                "initialMargin": "600",
+                "symbolLeverage": "10",
+                "marginMode": "Cross"
+            }]
+        })
+        .to_string();
+        adapter.on_ws_text(&eth_frame).expect("eth incremental position ok");
+
+        let live = adapter.live.read().unwrap();
+        let entry = live.get(&adapter.account_id).expect("live entry exists");
+        assert_eq!(entry.positions.len(), 2, "must retain BTCUSDT and add ETHUSDT");
+        let btc = entry
+            .positions
+            .iter()
+            .find(|p| p.symbol == "BTCUSDT")
+            .expect("BTCUSDT fill-derived position must not be clobbered");
+        assert!((btc.qty - 1.5).abs() < 1e-9);
+        let eth = entry
+            .positions
+            .iter()
+            .find(|p| p.symbol == "ETHUSDT")
+            .expect("ETHUSDT incremental position must be applied");
+        assert!((eth.qty - 2.0).abs() < 1e-9);
+        assert!(
+            (entry.pnl_usd.unwrap_or(0.0) - 150.0).abs() < 1e-9,
+            "live pnl_usd must reflect both BTCUSDT (120) and ETHUSDT (30)"
         );
     }
 

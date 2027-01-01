@@ -646,7 +646,7 @@ impl PopdexAdapter {
         if fresh {
             return Ok(());
         }
-        let allow_stale = |err: String| -> VenueResult<()> {
+        let allow_stale = |err: VenueError| -> VenueResult<()> {
             if should_use_stale_settings(cached_elapsed, SETTINGS_MAX_STALE) {
                 let age_s = cached_elapsed.map(|e| e.as_secs()).unwrap_or(0);
                 tracing::warn!(
@@ -654,7 +654,7 @@ impl PopdexAdapter {
                 );
                 Ok(())
             } else {
-                Err(VenueError::rejected(err))
+                Err(err)
             }
         };
         let url = format!(
@@ -664,7 +664,6 @@ impl PopdexAdapter {
         match self
             .get_rest_json_venue_with_priority(&url, risk_reducing)
             .await
-            .map_err(|e| e.to_string())
         {
             Ok(v) => match unwrap_rest_data(&v, "settings").and_then(parse_position_mode) {
                 Ok(is_hedge) => {
@@ -675,9 +674,17 @@ impl PopdexAdapter {
                         .unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
                     Ok(())
                 }
-                Err(e) => allow_stale(format!("PopDEX 无法解析账户持仓模式设置：{e}")),
+                Err(e) => allow_stale(VenueError::rejected(format!(
+                    "PopDEX 无法解析账户持仓模式设置：{e}"
+                ))),
             },
-            Err(e) => allow_stale(format!("PopDEX 无法获取账户持仓模式设置：{e}")),
+            Err(VenueError::RateLimited { code, msg }) => allow_stale(VenueError::RateLimited {
+                code,
+                msg: format!("PopDEX 无法获取账户持仓模式设置：{msg}"),
+            }),
+            Err(e) => allow_stale(VenueError::rejected(format!(
+                "PopDEX 无法获取账户持仓模式设置：{e}"
+            ))),
         }
     }
 

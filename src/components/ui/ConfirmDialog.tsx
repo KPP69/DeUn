@@ -59,7 +59,7 @@ export default function ConfirmDialog({
       open={open}
       title={title}
       onClose={() => {
-        if (!busy) onCancel();
+        if (!busyRef.current) onCancel();
       }}
       size="sm"
       footer={

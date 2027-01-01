@@ -24,6 +24,7 @@ import { useAccountStore } from "../store/useAccountStore";
 import { useAccountUiStore } from "../store/useAccountUiStore";
 import { useLiveStore } from "../store/useLiveStore";
 import { useShellActions } from "../store/useShellActions";
+import { useStrategyStore } from "../store/useStrategyStore";
 import { toast } from "../store/useToastStore";
 import { useVenueStore } from "../store/useVenueStore";
 
@@ -68,7 +69,6 @@ export function summarizeAccounts(
       pnl: number | null;
       degraded: boolean;
       currency: string;
-      positions: ReadonlyArray<{ symbol: string; side: string; qty: number; markPrice: number }>;
     }
   >();
   let connectingCount = 0;
@@ -88,9 +88,6 @@ export function summarizeAccounts(
     const eq = Number.isFinite(lv.equityUsd) ? lv.equityUsd : 0;
     const avail = lv.availableUsd != null && Number.isFinite(lv.availableUsd) ? lv.availableUsd : null;
     const pnlVal = lv.pnlUsd != null && Number.isFinite(lv.pnlUsd) ? lv.pnlUsd : null;
-    const pos = (lv.positions ?? []).filter(
-      (p) => Number.isFinite(p.qty) && Math.abs(p.qty) > 0,
-    );
     const normalizedWallet = (lv.walletKey ?? "").trim().toLowerCase();
     const key = normalizedWallet ? `wallet:${normalizedWallet}` : `account:${a.id}`;
     const cur = (lv.currency ?? "USD").trim().toUpperCase() || "USD";
@@ -102,7 +99,6 @@ export function summarizeAccounts(
         pnl: pnlVal,
         degraded: Boolean(lv.degraded),
         currency: cur,
-        positions: [...pos],
       });
     } else {
       if (prev.equity === 0 && eq !== 0) prev.equity = eq;
@@ -110,20 +106,6 @@ export function summarizeAccounts(
       if (prev.pnl == null && pnlVal != null) prev.pnl = pnlVal;
       if (lv.degraded) prev.degraded = true;
       if (prev.currency === "USD" && cur !== "USD") prev.currency = cur;
-      if (pos.length > 0) {
-        const seen = new Set(
-          prev.positions.map((p) => `${p.symbol.trim().toUpperCase()}:${p.side}`),
-        );
-        const merged = [...prev.positions];
-        for (const p of pos) {
-          const pk = `${p.symbol.trim().toUpperCase()}:${p.side}`;
-          if (!seen.has(pk)) {
-            seen.add(pk);
-            merged.push(p);
-          }
-        }
-        prev.positions = merged;
-      }
     }
   }
 
@@ -217,8 +199,9 @@ export function summarizeAccounts(
 
 export const AccountSummaryStrip = memo(function AccountSummaryStrip({ accounts }: { accounts: AccountView[] }) {
   const live = useLiveStore((st) => st.live);
+  const pairs = useStrategyStore((st) => st.pairs);
   const { schemas } = useVenueSchemas();
-  const s = useMemo(() => summarizeAccounts(accounts, live, { schemas }), [accounts, live, schemas]);
+  const s = useMemo(() => summarizeAccounts(accounts, live, { schemas, pairs }), [accounts, live, schemas, pairs]);
   const syncingOnly = s.count === 0 && s.connectingCount > 0;
   const notes: string[] = [];
   if (s.degradedCount > 0) notes.push(`含 ${s.degradedCount} 降级`);

@@ -69,6 +69,7 @@ export function applyLockedOrder(results: MarketInfo[], orderedKeys: string[]): 
 
 const EMPTY_PAIR = <SplitPair left="—" right="—" leftClassName="text-ds-text-3" rightClassName="text-ds-text-3" />;
 const fundingToneCls = (v: number | null, threshold = 0) => (v == null || !Number.isFinite(v) ? "text-ds-text-3" : Math.abs(v) < threshold ? "" : v > 0 ? "text-ds-up" : v < 0 ? "text-ds-down" : "");
+const posPx = (v: number | null | undefined) => (v != null && Number.isFinite(v) && v > 0 ? v : null);
 
 /** Granular `React.memo` cells subscribing strictly to `s.books[bookKey]` to isolate WS ticks. */
 const MarketBookCells = React.memo(function MarketBookCells({
@@ -77,7 +78,6 @@ const MarketBookCells = React.memo(function MarketBookCells({
   bookKey: string; markPx: number | null; fallbackBid: number | null; fallbackAsk: number | null; tickSize: number | null;
 }) {
   const book = useLiveStore((s) => s.books[bookKey]);
-  const posPx = (v: number | null | undefined) => (v != null && Number.isFinite(v) && v > 0 ? v : null);
   const bidPx = posPx(book?.bids[0]?.[0]) ?? posPx(fallbackBid);
   const askPx = posPx(book?.asks[0]?.[0]) ?? posPx(fallbackAsk);
   const liveMark = posPx(markPx) ?? (bidPx != null && askPx != null ? (bidPx + askPx) / 2 : null);
@@ -98,9 +98,9 @@ const MarketBookCells = React.memo(function MarketBookCells({
 
 const MarketDetailRow = React.memo(function MarketDetailRow({ m, bookKey }: { m: MarketInfo; bookKey: string }) {
   const book = useLiveStore((s) => s.books[bookKey]);
-  const bidPx = book?.bids[0]?.[0] ?? m.bidPx ?? null;
-  const askPx = book?.asks[0]?.[0] ?? m.askPx ?? null;
-  const midPx = bidPx != null && askPx != null ? (bidPx + askPx) / 2 : m.midPx ?? null;
+  const bidPx = posPx(book?.bids[0]?.[0]) ?? posPx(m.bidPx);
+  const askPx = posPx(book?.asks[0]?.[0]) ?? posPx(m.askPx);
+  const midPx = bidPx != null && askPx != null ? (bidPx + askPx) / 2 : posPx(m.midPx);
   const detail: [string, React.ReactNode][] = [
     ["指数价", fmtPrice(m.indexPx, m.tickSize)],
     ["中间价", fmtPrice(midPx, m.tickSize)],

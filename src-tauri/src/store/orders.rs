@@ -1411,6 +1411,26 @@ impl OrderStore {
         until_ms: i64,
         min_fills: usize,
     ) -> Option<f64> {
+        self.sum_real_fill_fees_usd_for_account_orders(
+            expected_origin,
+            None,
+            include_cloids,
+            exclude_origin_suffixes,
+            (since_ms, until_ms),
+            min_fills,
+        )
+    }
+
+    pub fn sum_real_fill_fees_usd_for_account_orders(
+        &self,
+        expected_origin: &str,
+        account_filter: Option<&str>,
+        include_cloids: &[String],
+        exclude_origin_suffixes: &[&str],
+        window_ms: (i64, i64),
+        min_fills: usize,
+    ) -> Option<f64> {
+        let (since_ms, until_ms) = window_ms;
         let hi_ord = until_ms;
         let cloid_filter: Option<HashSet<&str>> = if include_cloids.is_empty() {
             None
@@ -1422,6 +1442,11 @@ impl OrderStore {
         {
             let core_guard = crate::core::util::read_recover(&self.core);
             for (cloid, o) in core_guard.orders.iter() {
+                if let Some(acc) = account_filter {
+                    if o.account_id != acc {
+                        continue;
+                    }
+                }
                 if let Some(allowed) = &cloid_filter {
                     if !allowed.contains(cloid.as_str()) {
                         continue;
@@ -2357,6 +2382,20 @@ impl OrderStore {
         let in_flight = self.snapshot_in_flight();
         let inserted = {
             let mut core = crate::core::util::write_recover(&self.core);
+            if let Some(prev) = core.orders.get(&info.client_order_id) {
+                if !prev.account_id.is_empty()
+                    && !info.account_id.is_empty()
+                    && prev.account_id != info.account_id
+                {
+                    tracing::warn!(
+                        cloid = %info.client_order_id,
+                        existing_account = %prev.account_id,
+                        incoming_account = %info.account_id,
+                        "OrderStore::try_insert_if_no_unresolved_duplicate_deferred rejected cross-account cloid collision"
+                    );
+                    return Err(info.client_order_id.clone());
+                }
+            }
             if let Some(dup) = Self::find_unresolved_duplicate_locked(
                 &core.orders,
                 in_flight.as_ref(),
@@ -2401,6 +2440,20 @@ impl OrderStore {
         let (sl_inserted, tp_inserted) = {
             let mut core = crate::core::util::write_recover(&self.core);
             for (tag, info, price) in [("sl", &sl, sl_price), ("tp", &tp, tp_price)] {
+                if let Some(prev) = core.orders.get(&info.client_order_id) {
+                    if !prev.account_id.is_empty()
+                        && !info.account_id.is_empty()
+                        && prev.account_id != info.account_id
+                    {
+                        tracing::warn!(
+                            cloid = %info.client_order_id,
+                            existing_account = %prev.account_id,
+                            incoming_account = %info.account_id,
+                            "OrderStore::try_insert_pair_if_no_unresolved_duplicate_deferred rejected cross-account cloid collision"
+                        );
+                        return Err((tag, info.client_order_id.clone()));
+                    }
+                }
                 if let Some(dup) = Self::find_unresolved_duplicate_locked(
                     &core.orders,
                     in_flight.as_ref(),

@@ -687,10 +687,32 @@ async fn query_exact_close_funding_usd(
     let (Ok(pa), Ok(pb)) = (res_a, res_b) else {
         return None;
     };
+    if pa.is_empty() && pb.is_empty() {
+        if let Some(prev) = state.ledger_funding_usd.filter(|v| v.is_finite()) {
+            state.accrued_funding_usd = prev;
+            return Some(prev);
+        }
+    }
     let sum_a: f64 = pa.iter().map(|p| p.amount_usd).filter(|v| v.is_finite()).sum();
     let sum_b: f64 = pb.iter().map(|p| p.amount_usd).filter(|v| v.is_finite()).sum();
-    let total = sum_a + sum_b;
+    let eff_a = if !pa.is_empty() {
+        sum_a
+    } else {
+        state.ledger_funding_a_usd.filter(|v| v.is_finite()).unwrap_or(0.0)
+    };
+    let eff_b = if !pb.is_empty() {
+        sum_b
+    } else {
+        state.ledger_funding_b_usd.filter(|v| v.is_finite()).unwrap_or(0.0)
+    };
+    let total = eff_a + eff_b;
     if total.is_finite() {
+        if !pa.is_empty() {
+            state.ledger_funding_a_usd = Some(sum_a);
+        }
+        if !pb.is_empty() {
+            state.ledger_funding_b_usd = Some(sum_b);
+        }
         state.ledger_funding_usd = Some(total);
         state.accrued_funding_usd = total;
         Some(total)
