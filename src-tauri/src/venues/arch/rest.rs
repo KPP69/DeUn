@@ -665,6 +665,13 @@ impl ArchAdapter {
             .json()
             .await
             .map_err(|e| format!("Arch 账户响应解析失败：{e}"))?;
+        if let Err(err) = super::order::check_arch_http_200_error(&v, "/v2/account") {
+            if matches!(err, VenueError::RateLimited { .. }) {
+                self.cool_down
+                    .note_read_http_status(reqwest::StatusCode::TOO_MANY_REQUESTS);
+            }
+            return Err(err.to_string());
+        }
         let _ = self.ensure_markets().await;
         let by_id = self
             .markets_by_id
@@ -812,6 +819,13 @@ impl ArchAdapter {
         }
         let v: Value = serde_json::from_str(&text)
             .map_err(|e| VenueError::transport(format!("Arch by-nonce JSON 解析失败：{e}")))?;
+        if let Err(err) = super::order::check_arch_http_200_error(&v, "/v2/orders/by-nonce") {
+            if matches!(err, VenueError::RateLimited { .. }) {
+                self.cool_down
+                    .note_read_http_status(reqwest::StatusCode::TOO_MANY_REQUESTS);
+            }
+            return Err(err);
+        }
         let by_id = self
             .markets_by_id
             .lock()

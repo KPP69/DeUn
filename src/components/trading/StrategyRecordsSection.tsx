@@ -34,20 +34,25 @@ export const REASON_LABEL: Record<string, string> = {
   risk_stop: "风控止损",
 };
 
+/** Map canonical keys and legacy verbose DB sentences to a canonical close-reason key. */
+export function canonicalCloseReasonKey(raw: string): string {
+  if (REASON_LABEL[raw]) return raw;
+  if (raw.includes("费率差反转")) return "negative_funding";
+  if (raw.includes("平仓走廊")) return "corridor_breach";
+  if (raw.includes("浮盈止盈")) return "take_profit";
+  if (raw.includes("净年化低于门槛")) return "breakeven_decay";
+  if (raw.includes("迁移回本") || raw.includes("更优标的")) return "migration_switch";
+  if (raw.includes("轮换周期上限")) return "max_hold";
+  if (raw.includes("保护单或外部已平仓") || raw.includes("外部平仓")) return "external_flat";
+  if (raw.includes("不平衡") || raw.includes("重试")) return "imbalance_reconcile";
+  if (raw.includes("孤儿") || raw.includes("单腿")) return "orphan_flatten";
+  return raw;
+}
+
 /** Normalize canonical keys and legacy verbose DB sentences into compact labels. */
 function formatCloseReason(raw: string): string {
-  const direct = REASON_LABEL[raw];
-  if (direct) return direct;
-  if (raw.includes("费率差反转")) return REASON_LABEL.negative_funding;
-  if (raw.includes("平仓走廊")) return REASON_LABEL.corridor_breach;
-  if (raw.includes("浮盈止盈")) return REASON_LABEL.take_profit;
-  if (raw.includes("净年化低于门槛")) return REASON_LABEL.breakeven_decay;
-  if (raw.includes("迁移回本") || raw.includes("更优标的")) return REASON_LABEL.migration_switch;
-  if (raw.includes("轮换周期上限")) return REASON_LABEL.max_hold;
-  if (raw.includes("保护单或外部已平仓")) return REASON_LABEL.external_flat;
-  if (raw.includes("不平衡") || raw.includes("重试")) return REASON_LABEL.imbalance_reconcile;
-  if (raw.includes("孤儿") || raw.includes("单腿")) return REASON_LABEL.orphan_flatten;
-  return raw;
+  const key = canonicalCloseReasonKey(raw);
+  return REASON_LABEL[key] ?? raw;
 }
 
 function closeReasonTone(raw: string): "up" | "info" | "warn" | "down" | "neutral" {
@@ -155,22 +160,26 @@ export default function StrategyRecordsSection({
             <span key="dur" className="num whitespace-nowrap">{fmtDuration(r.openedAt, r.closedAt)}</span>,
             <Tooltip
               key="not"
-              content={
-                r.closeReason === "orphan_flatten" ||
-                r.closeReason === "signal_close_partial" ||
-                r.closeReason === "imbalance_reconcile"
+              content={(() => {
+                const ck = canonicalCloseReasonKey(r.closeReason);
+                return ck === "orphan_flatten" ||
+                  ck === "signal_close_partial" ||
+                  ck === "imbalance_reconcile"
                   ? `单腿名义 ${fmtUsd(r.notionalUsd)}（单边开平 2 腿总成交额）`
-                  : `单腿名义 ${fmtUsd(r.notionalUsd)}（开平 4 腿总成交额）`
-              }
+                  : `单腿名义 ${fmtUsd(r.notionalUsd)}（开平 4 腿总成交额）`;
+              })()}
             >
               <span className="num font-medium whitespace-nowrap">
                 {fmtUsd(
                   r.notionalUsd *
-                    (r.closeReason === "orphan_flatten" ||
-                    r.closeReason === "signal_close_partial" ||
-                    r.closeReason === "imbalance_reconcile"
-                      ? 2
-                      : 4),
+                    ((() => {
+                      const ck = canonicalCloseReasonKey(r.closeReason);
+                      return ck === "orphan_flatten" ||
+                        ck === "signal_close_partial" ||
+                        ck === "imbalance_reconcile"
+                        ? 2
+                        : 4;
+                    })()),
                 )}
               </span>
             </Tooltip>,

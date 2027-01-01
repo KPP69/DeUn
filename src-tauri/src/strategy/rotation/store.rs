@@ -51,65 +51,68 @@ pub fn load_rotation_state(engine: &DataEngine, strategy_id: &str) -> RotationSt
                 .map_err(|e| e.to_string())?;
             if let Some(row) = rows.next().map_err(|e| e.to_string())? {
                 let raw: Option<String> = row.get(0).map_err(|e| e.to_string())?;
-                if let Some(json) = raw {
-                    match serde_json::from_str::<RotationState>(&json) {
+                let fallback_err: Option<String> = match raw {
+                    Some(json) => match serde_json::from_str::<RotationState>(&json) {
                         Ok(parsed) => return Ok(parsed),
-                        Err(err) => {
-                            let locked_symbol: Option<String> =
-                                row.get(1).ok().flatten();
-                            let active_symbol = locked_symbol
-                                .map(|s| s.trim().to_string())
-                                .filter(|s| !s.is_empty());
-                            let direction_raw: Option<String> = row.get(2).ok().flatten();
-                            let direction = parse_direction_label(direction_raw.as_deref());
-                            let target_qty: Option<f64> = row.get(3).ok().flatten();
-                            let anchor_px: Option<f64> = row.get(4).ok().flatten();
-                            let opened_at_ms: Option<i64> = row.get(5).ok().flatten();
-                            let resume_at_ms: Option<i64> = row.get(6).ok().flatten();
-                            let wait_started_ms: Option<i64> = row.get(7).ok().flatten();
-
-                            if active_symbol.is_some() {
-                                tracing::error!(
-                                    "[rotation] 策略 {strategy_id} 状态 JSON 反序列化失败，从备选列恢复标的 {:?} 并进入单腿修复态: {err}",
-                                    active_symbol
-                                );
-                                // Note: `rotation_state` has no dedicated `leg_a_symbol`/`leg_b_symbol` SQL columns;
-                                // `exec.rs` backfills venue-native symbols from `MarketCatalog` (or fails closed to `Paused`).
-                                return Ok(RotationState {
-                                    phase: RotationPhase::Reconciling,
-                                    active_symbol,
-                                    direction,
-                                    target_qty,
-                                    anchor_px,
-                                    opened_at_ms,
-                                    resume_at_ms,
-                                    wait_started_ms,
-                                    last_reason: Some(format!(
-                                        "状态反序列化失败，从备选列恢复并进入修复核验: {err}"
-                                    )),
-                                    ..Default::default()
-                                });
-                            }
-                            tracing::error!(
-                                "[rotation] 策略 {strategy_id} 状态 JSON 反序列化失败且备选列无有效持仓标的，fail-closed 暂停保护: {err}"
-                            );
-                            return Ok(RotationState {
-                                phase: RotationPhase::Paused,
-                                active_symbol: None,
-                                direction,
-                                target_qty,
-                                anchor_px,
-                                opened_at_ms,
-                                resume_at_ms: None,
-                                wait_started_ms,
-                                last_reason: Some(format!(
-                                    "状态反序列化失败且无有效持仓标的，已暂停保护，请人工核对持仓后恢复: {err}"
-                                )),
-                                ..Default::default()
-                            });
-                        }
-                    }
+                        Err(err) => Some(err.to_string()),
+                    },
+                    None => None,
+                };
+                let locked_symbol: Option<String> = row.get(1).ok().flatten();
+                let active_symbol = locked_symbol
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
+                if fallback_err.is_none() && active_symbol.is_none() {
+                    return Ok(RotationState::default());
                 }
+                let err_detail = fallback_err
+                    .as_deref()
+                    .unwrap_or("midline_snapshot_json is NULL while locked_symbol is set");
+                let direction_raw: Option<String> = row.get(2).ok().flatten();
+                let direction = parse_direction_label(direction_raw.as_deref());
+                let target_qty: Option<f64> = row.get(3).ok().flatten();
+                let anchor_px: Option<f64> = row.get(4).ok().flatten();
+                let opened_at_ms: Option<i64> = row.get(5).ok().flatten();
+                let resume_at_ms: Option<i64> = row.get(6).ok().flatten();
+                let wait_started_ms: Option<i64> = row.get(7).ok().flatten();
+
+                if active_symbol.is_some() {
+                    tracing::error!(
+                        "[rotation] 策略 {strategy_id} 状态快照缺失或损坏，从备选列恢复标的 {:?} 并进入单腿修复态: {err_detail}",
+                        active_symbol
+                    );
+                    return Ok(RotationState {
+                        phase: RotationPhase::Reconciling,
+                        active_symbol,
+                        direction,
+                        target_qty,
+                        anchor_px,
+                        opened_at_ms,
+                        resume_at_ms,
+                        wait_started_ms,
+                        last_reason: Some(format!(
+                            "状态反序列化失败，从备选列恢复并进入修复核验: {err_detail}"
+                        )),
+                        ..Default::default()
+                    });
+                }
+                tracing::error!(
+                    "[rotation] 策略 {strategy_id} 状态 JSON 反序列化失败且备选列无有效持仓标的，fail-closed 暂停保护: {err_detail}"
+                );
+                return Ok(RotationState {
+                    phase: RotationPhase::Paused,
+                    active_symbol: None,
+                    direction,
+                    target_qty,
+                    anchor_px,
+                    opened_at_ms,
+                    resume_at_ms: None,
+                    wait_started_ms,
+                    last_reason: Some(format!(
+                        "状态反序列化失败且无有效持仓标的，已暂停保护，请人工核对持仓后恢复: {err_detail}"
+                    )),
+                    ..Default::default()
+                });
             }
             Ok(RotationState::default())
         })

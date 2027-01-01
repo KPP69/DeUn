@@ -178,10 +178,10 @@ export function useFocusSymbolScroll<T extends { symbol: string }>(
     const idx = rows.findIndex((r) => (predicate ? predicate(r) : true) && r.symbol.toUpperCase() === key);
     if (idx < 0) return;
     const match = rows[idx];
-    appliedFocusRef.current = key;
     setExpandedSymbol(match.symbol);
     scrollToIndex(idx);
     const rafId = requestAnimationFrame(() => {
+      appliedFocusRef.current = key;
       const container = containerRef?.current;
       const row = rowRefs.current.get(match.symbol);
       if (!container || !row) return;

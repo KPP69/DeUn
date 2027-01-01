@@ -1599,10 +1599,32 @@ impl OrderStore {
     }
 
     fn upsert_fills_inner(&self, cloid: &str, fills: Vec<TradeInfo>, always_compute_vwap: bool) {
+        let fills: Vec<TradeInfo> = fills
+            .into_iter()
+            .filter(|f| {
+                f.price.is_finite()
+                    && f.price > 0.0
+                    && f.quantity.is_finite()
+                    && f.quantity > 0.0
+            })
+            .map(|mut f| {
+                f.fee = f.fee.filter(|v| v.is_finite());
+                f
+            })
+            .collect();
         if fills.is_empty() {
             return;
         }
         let replace_local = fills.iter().any(|f| !f.trade_id.starts_with("local:"));
+        let real_accounts: HashSet<&str> = if replace_local {
+            fills
+                .iter()
+                .filter(|f| !f.trade_id.starts_with("local:") && !f.account_id.is_empty())
+                .map(|f| f.account_id.as_str())
+                .collect()
+        } else {
+            HashSet::new()
+        };
         let active_cloids = if self.has_fills.load(std::sync::atomic::Ordering::Acquire) {
             let total_rows = self
                 .total_fill_rows
@@ -1631,25 +1653,22 @@ impl OrderStore {
             let entry = ledger.fills.entry(cloid.to_string()).or_default();
             if replace_local {
                 let before = entry.len();
-                entry.retain(|e| !e.trade_id.starts_with("local:"));
+                entry.retain(|e| {
+                    !e.trade_id.starts_with("local:")
+                        || (!real_accounts.is_empty()
+                            && !e.account_id.is_empty()
+                            && !real_accounts.contains(e.account_id.as_str()))
+                });
                 let dropped = before - entry.len();
                 if dropped > 0 {
                     removed_local = true;
                     total_rows = total_rows.saturating_sub(dropped);
                 }
             }
-            for mut f in fills {
+            for f in fills {
                 if replace_local && f.trade_id.starts_with("local:") {
                     continue;
                 }
-                if !f.price.is_finite()
-                    || f.price <= 0.0
-                    || !f.quantity.is_finite()
-                    || f.quantity <= 0.0
-                {
-                    continue;
-                }
-                f.fee = f.fee.filter(|v| v.is_finite());
                 if !entry.iter().any(|e| e.account_id == f.account_id && e.trade_id == f.trade_id && e.side == f.side) {
                     added.push(f.clone());
                     entry.push(f);
@@ -1750,12 +1769,26 @@ impl OrderStore {
                 }
             }
             if !collected.is_empty() {
+                let is_valid_fill = |f: &TradeInfo| {
+                    f.price.is_finite()
+                        && f.price > 0.0
+                        && f.quantity.is_finite()
+                        && f.quantity > 0.0
+                };
+                collected.retain(is_valid_fill);
                 let entry = ledger.fills.entry(cloid.to_string()).or_default();
-                let had_real = entry.iter().any(|e| !e.trade_id.starts_with("local:"))
-                    || collected.iter().any(|e| !e.trade_id.starts_with("local:"));
+                let had_real = entry
+                    .iter()
+                    .any(|e| !e.trade_id.starts_with("local:") && is_valid_fill(e))
+                    || collected
+                        .iter()
+                        .any(|e| !e.trade_id.starts_with("local:") && is_valid_fill(e));
                 if had_real {
                     let before = entry.len();
-                    entry.retain(|e| !e.trade_id.starts_with("local:"));
+                    entry.retain(|e| {
+                        !e.trade_id.starts_with("local:")
+                            || (!e.account_id.is_empty() && e.account_id != account_id)
+                    });
                     total_rows = total_rows.saturating_sub(before.saturating_sub(entry.len()));
                     for f in collected {
                         if f.trade_id.starts_with("local:") {
@@ -2048,9 +2081,13 @@ impl OrderStore {
                 } else {
                     0.0
                 };
+                let cross_acct_cloid_collision = !o.client_order_id.is_empty()
+                    && self
+                        .get(&o.client_order_id)
+                        .is_some_and(|stored| !stored.account_id.is_empty() && stored.account_id != account_id);
                 OrderInfo {
                     order_id: o.order_id.clone(),
-                    client_order_id: if o.client_order_id.is_empty() {
+                    client_order_id: if o.client_order_id.is_empty() || cross_acct_cloid_collision {
                         format!("{account_id}:oid:{}", o.order_id)
                     } else {
                         o.client_order_id.clone()
@@ -2176,21 +2213,62 @@ impl OrderStore {
 
     #[inline]
     fn insert_if_not_terminal_locked(&self, core: &mut OrderCore, info: &OrderInfo) -> bool {
-        if core
-            .orders
-            .get(&info.client_order_id)
-            .is_some_and(|e| e.status.is_terminal())
-        {
-            return false;
+        let mut to_store = info.clone();
+        if let Some(prev) = core.orders.get(&info.client_order_id) {
+            if !prev.account_id.is_empty()
+                && !info.account_id.is_empty()
+                && prev.account_id != info.account_id
+            {
+                tracing::warn!(
+                    cloid = %info.client_order_id,
+                    existing_account = %prev.account_id,
+                    incoming_account = %info.account_id,
+                    "OrderStore::insert_if_not_terminal_locked rejected cross-account cloid collision"
+                );
+                return false;
+            }
+            if prev.status.is_terminal() {
+                return false;
+            }
+            if prev.filled_quantity > to_store.filled_quantity {
+                to_store.filled_quantity = prev.filled_quantity;
+                to_store.remaining_quantity = (to_store.quantity - to_store.filled_quantity).max(0.0);
+                if to_store.average_fill_price.is_none() {
+                    to_store.average_fill_price = prev.average_fill_price;
+                }
+            }
+            let old_oid = (!prev.order_id.is_empty() && prev.order_id != to_store.order_id)
+                .then(|| (prev.exchange_id.clone(), prev.account_id.clone(), prev.order_id.clone()));
+            let new_oid = to_store.order_id.clone();
+            let new_ex = to_store.exchange_id.clone();
+            let new_acc = to_store.account_id.clone();
+            let new_cloid = to_store.client_order_id.clone();
+            let is_term = to_store.status.is_terminal();
+            core.orders.insert(new_cloid.clone(), to_store);
+            if let Some((old_ex, old_acc, old_id)) = old_oid {
+                Self::unindex_oid_if_unused(core, &old_ex, &old_acc, &old_id);
+            }
+            if is_term {
+                self.push_terminal_order_locked(core, &new_cloid);
+            }
+            if !new_oid.is_empty() {
+                core.index_oid(&new_ex, &new_acc, &new_oid, &new_cloid);
+            }
+            return true;
         }
-        if info.status.is_terminal() {
-            self.push_terminal_order_locked(core, &info.client_order_id);
+        if to_store.status.is_terminal() {
+            self.push_terminal_order_locked(core, &to_store.client_order_id);
         }
-        if !info.order_id.is_empty() {
-            core.index_oid(&info.exchange_id, &info.account_id, &info.order_id, &info.client_order_id);
+        if !to_store.order_id.is_empty() {
+            core.index_oid(
+                &to_store.exchange_id,
+                &to_store.account_id,
+                &to_store.order_id,
+                &to_store.client_order_id,
+            );
         }
         core.orders
-            .insert(info.client_order_id.clone(), info.clone());
+            .insert(to_store.client_order_id.clone(), to_store);
         true
     }
 

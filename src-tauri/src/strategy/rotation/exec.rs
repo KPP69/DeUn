@@ -3527,13 +3527,15 @@ fn resolve_rotation_close_total_fee(input: RotationCloseFeeInput<'_>) -> f64 {
                         None => 0.5 * input.est_total_fee + real_exit_fee,
                     })
             } else {
+                // Full-roundtrip window `[opened, now]` includes opening fills (at least 2);
+                // require >= 4 fills (2 open + 2 close) before trusting it over `est_total_fee`.
                 input.orders.sum_real_fill_fees_usd_for_orders(
                     input.origin,
                     &[],
                     &[":orphan", ":reconcile"],
                     opened,
                     input.now,
-                    2,
+                    4,
                 )
             }
         })
@@ -4593,8 +4595,12 @@ async fn run_close(
                     }
                 }
             };
+            let (mark_a, mark_b) = resolve_leg_mark_prices(deps, inst, sym_a, sym_b, legs.mark_px);
             if filled_a.is_finite() && filled_a > 0.0 {
-                if let Some(px_a) = avg_a.filter(|p| p.is_finite() && *p > 0.0) {
+                if let Some(px_a) = avg_a
+                    .filter(|p| p.is_finite() && *p > 0.0)
+                    .or_else(|| (mark_a.is_finite() && mark_a > 0.0).then_some(mark_a))
+                {
                     notional_a = filled_a * px_a;
                     if let (Some(long_a), Some(entry_a)) =
                         (long_a_opt, ea_opt.filter(|p| p.is_finite() && *p > 0.0))
@@ -4608,7 +4614,10 @@ async fn run_close(
                 }
             }
             if filled_b.is_finite() && filled_b > 0.0 {
-                if let Some(px_b) = avg_b.filter(|p| p.is_finite() && *p > 0.0) {
+                if let Some(px_b) = avg_b
+                    .filter(|p| p.is_finite() && *p > 0.0)
+                    .or_else(|| (mark_b.is_finite() && mark_b > 0.0).then_some(mark_b))
+                {
                     notional_b = filled_b * px_b;
                     if let (Some(long_a), Some(entry_b)) =
                         (long_a_opt, eb_opt.filter(|p| p.is_finite() && *p > 0.0))
@@ -4900,20 +4909,16 @@ async fn run_reconcile(
         if filled_a <= 1e-12 && filled_b <= 1e-12 {
             return 0.0;
         }
-        let px_a = ra
-            .as_ref()
-            .ok()
-            .and_then(|o| o.as_ref())
-            .and_then(|o| o.average_fill_price)
-            .filter(|p| p.is_finite() && *p > 0.0)
-            .unwrap_or(mark_px_a);
-        let px_b = rb
-            .as_ref()
-            .ok()
-            .and_then(|o| o.as_ref())
-            .and_then(|o| o.average_fill_price)
-            .filter(|p| p.is_finite() && *p > 0.0)
-            .unwrap_or(mark_px_b);
+        let extract_avg_px = |r: &Result<Option<crate::core::types::OrderInfo>, execution::FlattenAttemptErr>, fallback: f64| -> f64 {
+            let raw = match r {
+                Ok(Some(o)) => o.average_fill_price,
+                Ok(None) => None,
+                Err(e) => e.average_fill_price,
+            };
+            raw.filter(|p| p.is_finite() && *p > 0.0).unwrap_or(fallback)
+        };
+        let px_a = extract_avg_px(ra, mark_px_a);
+        let px_b = extract_avg_px(rb, mark_px_b);
         let (part_notional, part_fee, part_upnl) =
             compute_reconcile_fill_tranche(&ReconcileFillTrancheInput {
                 filled_a,
@@ -5185,25 +5190,25 @@ async fn sync_protect_orders(
         .target_qty
         .filter(|q| q.is_finite() && *q > 0.0)
         .unwrap_or(0.0);
-    let abs_a = legs.qty_a.abs();
-    let abs_b = legs.qty_b.abs();
-    if abs_a <= 0.0 && abs_b <= 0.0 {
+    let is_anomalous = |qa: f64, qb: f64| -> bool {
+        let aa = qa.abs();
+        let ab = qb.abs();
+        let over_exp = expected_qty > 0.0 && (aa > 1.05 * expected_qty || ab > 1.05 * expected_qty);
+        let imb = aa > 0.0 && ab > 0.0 && (aa > 1.05 * ab || ab > 1.05 * aa);
+        over_exp || imb
+    };
+    let mut eff_qty_a = legs.qty_a;
+    let mut eff_qty_b = legs.qty_b;
+    if eff_qty_a.abs() <= 0.0 && eff_qty_b.abs() <= 0.0 {
         reset_protect_fail_streak(cache, &inst.id);
         return;
     }
-    let over_expected =
-        expected_qty > 0.0 && (abs_a > 1.05 * expected_qty || abs_b > 1.05 * expected_qty);
-    let cross_leg_imbalanced =
-        abs_a > 0.0 && abs_b > 0.0 && (abs_a > 1.05 * abs_b || abs_b > 1.05 * abs_a);
-    if over_expected || cross_leg_imbalanced {
-        let msg = format!(
+    if is_anomalous(eff_qty_a, eff_qty_b) {
+        let mut msg = format!(
             "仓位异常放大或双腿失衡 (A={:.6}, B={:.6}, expected={:.6})，暂缓挂双倍保护单",
-            legs.qty_a, legs.qty_b, expected_qty
+            eff_qty_a, eff_qty_b, expected_qty
         );
-        tracing::warn!(
-            "[rotation] sync_protect_orders 策略 {} {}，触发权威 REST 核查并计入保护失败计数",
-            inst.id, msg
-        );
+        let mut resolved_healthy = false;
         if let (Some(adapter_a), Some(adapter_b)) = (
             deps.exec.sync.adapter(&inst.leg_a.account_id),
             deps.exec.sync.adapter(&inst.leg_b.account_id),
@@ -5219,22 +5224,42 @@ async fn sync_protect_orders(
                     "[rotation] sync_protect_orders 策略 {} 权威 REST 核查结果: A={:.6}, B={:.6}（已唤醒同步刷新）",
                     inst.id, auth_a, auth_b
                 );
+                if auth_a.abs() <= 0.0 && auth_b.abs() <= 0.0 {
+                    reset_protect_fail_streak(cache, &inst.id);
+                    return;
+                }
+                if !is_anomalous(auth_a, auth_b) {
+                    eff_qty_a = auth_a;
+                    eff_qty_b = auth_b;
+                    resolved_healthy = true;
+                } else {
+                    msg = format!(
+                        "权威 REST 复核仍确认仓位异常或双腿失衡 (A={:.6}, B={:.6}, expected={:.6})，暂缓挂双倍保护单",
+                        auth_a, auth_b, expected_qty
+                    );
+                }
             }
         }
-        record_protect_failure_and_maybe_escalate(deps, cache, inst, state, &msg).await;
-        return;
+        if !resolved_healthy {
+            tracing::warn!(
+                "[rotation] sync_protect_orders 策略 {} {}，计入保护失败计数",
+                inst.id, msg
+            );
+            record_protect_failure_and_maybe_escalate(deps, cache, inst, state, &msg).await;
+            return;
+        }
     }
     let (mark_a, mark_b) = resolve_leg_mark_prices(deps, inst, &sym_a, &sym_b, legs.mark_px);
     let leg_a_in = SyncProtectLegArgs {
         leg_ref: &inst.leg_a,
         sym: sym_a.as_str(),
-        qty: legs.qty_a,
+        qty: eff_qty_a,
         leg_mark_px: mark_a,
     };
     let leg_b_in = SyncProtectLegArgs {
         leg_ref: &inst.leg_b,
         sym: sym_b.as_str(),
-        qty: legs.qty_b,
+        qty: eff_qty_b,
         leg_mark_px: mark_b,
     };
     let (res_a, res_b) = if can_parallelize_protect_legs(&inst.leg_a, &inst.leg_b) {
@@ -6036,8 +6061,12 @@ fn compute_effective_settled_funding_usd(ctx: &SettledFundingCtx<'_>) -> Option<
             }
         }
     }
-    if let Some(ledger) = state.ledger_funding_usd.filter(|v| v.is_finite()) {
-        return Some(ledger + unpaid_pay_liability);
+    let partial_single_leg =
+        state.ledger_funding_a_usd.is_some() != state.ledger_funding_b_usd.is_some();
+    if !partial_single_leg {
+        if let Some(ledger) = state.ledger_funding_usd.filter(|v| v.is_finite()) {
+            return Some(ledger + unpaid_pay_liability);
+        }
     }
     // Once a real funding settlement boundary (1h/4h/8h) + post-boundary delay has elapsed while
     // REST ledger reconciliation is still absent/unsupported, fall back gracefully to
@@ -6081,7 +6110,11 @@ fn compute_effective_settled_funding_usd(ctx: &SettledFundingCtx<'_>) -> Option<
             None
         };
     }
-    // Fail-closed before the first settlement boundary: never credit optimistic linear accrual.
+    // Fail-closed before the first settlement boundary: include any already-settled single-leg
+    // ledger amount (capped at <= 0 when only a paying leg posted) without crediting unsettled accrual.
+    if let Some(partial_ledger) = state.ledger_funding_usd.filter(|v| v.is_finite()) {
+        return Some((partial_ledger + unpaid_pay_liability).min(partial_ledger.min(0.0)));
+    }
     if state.opened_at_ms.is_some() {
         return Some(unpaid_pay_liability.min(0.0));
     }
@@ -6213,7 +6246,6 @@ async fn reconcile_real_funding_payments_inner(
     let total = sum_a + sum_b;
     if total.is_finite() {
         let now = mixed_ctx.map(|c| c.ts_ms).unwrap_or_else(now_ms);
-        state.ledger_funding_usd = Some(total);
         state.last_ledger_reconcile_ms = Some(now);
         if !pa.is_empty() {
             state.ledger_funding_a_usd = Some(sum_a);
@@ -6235,6 +6267,7 @@ async fn reconcile_real_funding_payments_inner(
                     .unwrap_or(now),
             );
         }
+        state.ledger_funding_usd = Some(total);
         if !pa.is_empty() && !pb.is_empty() {
             let mut unsettled_tail = 0.0_f64;
             let mut accounted_to_now = false;

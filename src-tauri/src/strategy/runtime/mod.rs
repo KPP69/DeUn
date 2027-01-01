@@ -1090,7 +1090,7 @@ pub fn reconcile_disabled_lease_holders(deps: &RunnerDeps, instances: &[Strategy
                     inst,
                     la,
                     lb,
-                    "外部平仓（策略停用核销）",
+                    "external_flat",
                     now,
                     "reconcile_disabled_lease_holders",
                 );
@@ -1126,8 +1126,8 @@ pub fn reconcile_disabled_lease_holders(deps: &RunnerDeps, instances: &[Strategy
                     &deps.db,
                     &inst.id,
                     None,
-                    Some(String::new()),
-                    Some(String::new()),
+                    None,
+                    None,
                 ) {
                     tracing::error!(
                         "[strategy/runtime] failed to clear active_symbol for {}: {e}",
@@ -2351,14 +2351,16 @@ pub fn record_partial_rotation_manual_close_leg(
     } else {
         0.0
     };
-    if let Some(ef) = rs.entry_fee_usd.filter(|v| v.is_finite() && *v > 0.0) {
-        let est_total_notional = pre_tranche_notional + leg_notional_usd;
-        let entry_share = if leg_notional_share > 0.0 && est_total_notional > 0.0 {
-            ef * (leg_notional_share / est_total_notional).clamp(0.0, 1.0)
-        } else {
-            ef * 0.5
-        };
-        tranche_fee_add += entry_share;
+    if let Some(ef) = rs.entry_fee_usd.filter(|v| v.is_finite() && *v >= 0.0) {
+        if ef > 0.0 {
+            let est_total_notional = pre_tranche_notional + leg_notional_usd;
+            let entry_share = if leg_notional_share > 0.0 && est_total_notional > 0.0 {
+                ef * (leg_notional_share / est_total_notional).clamp(0.0, 1.0)
+            } else {
+                ef * 0.5
+            };
+            tranche_fee_add += entry_share;
+        }
     } else if exit_fee_usd.is_finite() && exit_fee_usd > 0.0 {
         // Mirror `settle_manual_close` (`None => exit_fee_usd * 2.0`) so a 2-step
         // manual close without recorded `entry_fee_usd` does not drop Leg A's entry fee.

@@ -1340,6 +1340,8 @@ impl RealtimeEngine {
         let mut scratch_bids: Vec<(f64, f64)> = Vec::with_capacity(32);
         let mut scratch_asks: Vec<(f64, f64)> = Vec::with_capacity(32);
         let mut arcus_last_seq: HashMap<String, u64> = HashMap::new();
+        let mut last_resubscribe_at: HashMap<String, std::time::Instant> = HashMap::new();
+        const RESUBSCRIBE_COOLDOWN: Duration = Duration::from_millis(1500);
 
         loop {
             tokio::select! {
@@ -1687,7 +1689,13 @@ impl RealtimeEngine {
                                                 FrameAction::Resubscribe => {
                                                     book.clear();
                                                     self.clear_stream_state(&key);
-                                                    sub_ctx.resubscribe(&mut write, &sym).await?;
+                                                    if last_resubscribe_at
+                                                        .get(&sym)
+                                                        .is_none_or(|t| t.elapsed() >= RESUBSCRIBE_COOLDOWN)
+                                                    {
+                                                        last_resubscribe_at.insert(sym.clone(), std::time::Instant::now());
+                                                        sub_ctx.resubscribe(&mut write, &sym).await?;
+                                                    }
                                                 }
                                                 FrameAction::None => {}
                                             }
@@ -1839,11 +1847,10 @@ impl RealtimeEngine {
                                             if pending_dynamic_set.insert(failed_sym.clone()) {
                                                 let was_empty = pending_dynamic_subs.is_empty();
                                                 pending_dynamic_subs.push_back(failed_sym);
-                                                if was_empty {
-                                                    dynamic_sub_sleep.as_mut().reset(
-                                                        tokio::time::Instant::now()
-                                                            + Duration::from_millis(delay_ms),
-                                                    );
+                                                let target = tokio::time::Instant::now()
+                                                    + Duration::from_millis(delay_ms);
+                                                if was_empty || target < dynamic_sub_sleep.as_ref().deadline() {
+                                                    dynamic_sub_sleep.as_mut().reset(target);
                                                 }
                                             }
                                         }
@@ -1929,7 +1936,13 @@ impl RealtimeEngine {
                                     // C9: clear primed state + cached book on nonce gap / crossed book so
                                     // `exchange_alive` cannot keep a corrupted book "fresh".
                                     self.clear_stream_state(&key);
-                                    sub_ctx.resubscribe(&mut write, &sym).await?;
+                                    if last_resubscribe_at
+                                        .get(&sym)
+                                        .is_none_or(|t| t.elapsed() >= RESUBSCRIBE_COOLDOWN)
+                                    {
+                                        last_resubscribe_at.insert(sym.clone(), std::time::Instant::now());
+                                        sub_ctx.resubscribe(&mut write, &sym).await?;
+                                    }
                                 }
                                 FrameAction::None => {}
                             }

@@ -278,9 +278,10 @@ describe("Wave 1-7 & Wave 6 frontend audit remediation regressions", () => {
     ).toEqual({ label: "持仓中", tone: "up" });
 
     const recSrc = readSrc("src/components/trading/StrategyRecordsSection.tsx");
-    expect(recSrc).toContain('r.closeReason === "orphan_flatten"');
-    expect(recSrc).toContain('r.closeReason === "signal_close_partial"');
-    expect(recSrc).toContain('r.closeReason === "imbalance_reconcile"');
+    expect(recSrc).toContain('canonicalCloseReasonKey(r.closeReason)');
+    expect(recSrc).toContain('ck === "orphan_flatten"');
+    expect(recSrc).toContain('ck === "signal_close_partial"');
+    expect(recSrc).toContain('ck === "imbalance_reconcile"');
 
     const panelSrc = readSrc("src/components/strategy/PairSignalPanel.tsx");
     expect(panelSrc).toContain('topCandidate.statusLabel === "挂单中"');
@@ -458,5 +459,91 @@ describe("Round-12 frontend audit regressions", () => {
     expect("old-acc" in rem).toBe(false);
     expect("recent-acc" in rem).toBe(true);
     expect("fresh-acc" in rem).toBe(true);
+  });
+});
+
+describe("Post-1b6094b 8-agent audit regressions", () => {
+  it("A7-1/A7-2/A7-5: summarizeAccounts normalizes walletKey, merges disjoint positions, and keeps negative finite equity", async () => {
+    const { summarizeAccounts } = await import("../pages/AccountPage");
+    const accounts = [
+      { id: "hl", exchangeId: "hyperliquid", name: "HL" },
+      { id: "ent", exchangeId: "entropy", name: "ENT" },
+      { id: "ws1", exchangeId: "lighter", name: "WS1" },
+      { id: "ws2", exchangeId: "arcus", name: "WS2" },
+    ] as never[];
+    const live = {
+      hl: {
+        status: "connected",
+        walletKey: " 0xAbCd ",
+        equityUsd: 0,
+        availableUsd: 100,
+        pnlUsd: 10,
+        currency: "USDC",
+        positions: [{ symbol: "BTC", side: "long", qty: 1, markPrice: 50000 }],
+      },
+      ent: {
+        status: "connected",
+        walletKey: "0xabcd",
+        equityUsd: -25,
+        availableUsd: 100,
+        pnlUsd: 10,
+        currency: "USDC",
+        positions: [
+          { symbol: "BTC", side: "long", qty: 1, markPrice: 50000 },
+          { symbol: "io:ETH", side: "short", qty: 2, markPrice: 3000 },
+        ],
+      },
+      ws1: {
+        status: "connected",
+        walletKey: "   ",
+        equityUsd: 50,
+        availableUsd: 50,
+        pnlUsd: 0,
+        currency: "USDC",
+        positions: [],
+      },
+      ws2: {
+        status: "connected",
+        walletKey: "   ",
+        equityUsd: 70,
+        availableUsd: 70,
+        pnlUsd: 0,
+        currency: "USDC",
+        positions: [],
+      },
+    } as never;
+    const summary = summarizeAccounts(accounts, live);
+    expect(summary.equity).toBeCloseTo(-25 + 50 + 70, 6);
+    expect(summary.positionCount).toBe(2);
+  });
+
+  it("A7-3: computeLockedOrder handles NaN/Infinity prices safely", async () => {
+    const { computeLockedOrder } = await import("../pages/DataPage");
+    const markets = [
+      { exchangeId: "a", symbol: "BTC", markPx: Number.NaN, bidPx: Number.POSITIVE_INFINITY, askPx: null },
+      { exchangeId: "b", symbol: "BTC", markPx: 50000, bidPx: null, askPx: null },
+    ] as never[];
+    const res = computeLockedOrder(markets, {}, "desc");
+    expect(res.keys).toEqual(["b:BTC", "a:BTC"]);
+  });
+
+  it("A7-4: useToastStore deduplicates identical messages and caps queue length", async () => {
+    const { useToastStore } = await import("../store/useToastStore");
+    useToastStore.setState({ toasts: [], queue: [] });
+    const push = useToastStore.getState().push;
+    push("error", "dup-msg");
+    push("error", "dup-msg");
+    expect(useToastStore.getState().toasts.length).toBe(1);
+    for (let i = 0; i < 40; i++) {
+      push("error", `storm-${i}`);
+    }
+    expect(useToastStore.getState().queue.length).toBeLessThanOrEqual(20);
+  });
+
+  it("A8-2: canonicalCloseReasonKey maps legacy Chinese orphan/imbalance reasons to 2-leg canonical keys", async () => {
+    const { canonicalCloseReasonKey } = await import("../components/trading/StrategyRecordsSection");
+    expect(canonicalCloseReasonKey("孤儿单补平")).toBe("orphan_flatten");
+    expect(canonicalCloseReasonKey("不平衡重试平仓")).toBe("imbalance_reconcile");
+    expect(canonicalCloseReasonKey("外部平仓（策略停用核销）")).toBe("external_flat");
   });
 });

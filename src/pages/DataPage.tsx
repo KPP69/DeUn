@@ -27,10 +27,12 @@ import { useVenueStore } from "../store/useVenueStore";
 const COL_WIDTHS: (number | string)[] = ["13%", "25%", "13%", "20%", "20%", "9%"];
 
 function sortPriceOf(m: MarketInfo, books: Record<string, OrderBook>): number {
-  if (m.markPx != null && m.markPx > 0) return m.markPx;
+  if (m.markPx != null && Number.isFinite(m.markPx) && m.markPx > 0) return m.markPx;
   const book = books[`${m.exchangeId}:${m.symbol}`];
-  const bid = book?.bids[0]?.[0] ?? m.bidPx;
-  const ask = book?.asks[0]?.[0] ?? m.askPx;
+  const rawBid = book?.bids[0]?.[0] ?? m.bidPx;
+  const rawAsk = book?.asks[0]?.[0] ?? m.askPx;
+  const bid = rawBid != null && Number.isFinite(rawBid) && rawBid > 0 ? rawBid : null;
+  const ask = rawAsk != null && Number.isFinite(rawAsk) && rawAsk > 0 ? rawAsk : null;
   if (bid != null && ask != null) return (bid + ask) / 2;
   return bid ?? ask ?? -1;
 }

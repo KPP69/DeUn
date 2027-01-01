@@ -54,7 +54,10 @@ pub(crate) fn extract_popdex_error_code(v: &Value) -> Option<String> {
 
 pub(crate) fn unwrap_rest_data<'a>(v: &'a Value, ctx: &str) -> Result<&'a Value, String> {
     if let Some(code) = extract_popdex_error_code(v) {
-        let msg = v["msg"].as_str().unwrap_or("unknown error");
+        let msg = crate::venues::common::sanitize_http_error_body(
+            v["msg"].as_str().unwrap_or("unknown error"),
+            200,
+        );
         return Err(format!("PopDEX {ctx} 错误 code={code}: {msg}"));
     }
     Ok(&v["data"])
@@ -731,7 +734,10 @@ impl PopdexAdapter {
                     reqwest::StatusCode::TOO_MANY_REQUESTS
                 };
                 self.cool_down.note_read_http_status(st);
-                let msg = v["msg"].as_str().unwrap_or("rate limited");
+                let msg = crate::venues::common::sanitize_http_error_body(
+                    v["msg"].as_str().unwrap_or("rate limited"),
+                    200,
+                );
                 return Err(VenueError::rate_limited(
                     code.parse::<i64>().ok(),
                     format!("PopDEX HTTP 200 限流 code={code}: {msg}"),
@@ -1063,6 +1069,10 @@ impl PopdexAdapter {
     }
 
     pub(crate) async fn fetch_fills_for_cloid(&self, cloid: &str) -> VenueResult<Vec<TradeInfo>> {
+        let cloid = cloid.trim();
+        if cloid.is_empty() {
+            return Ok(Vec::new());
+        }
         self.check_cool()?;
         const MAX_PAGES: usize = 10;
         const PAGE_LIMIT: usize = 100;

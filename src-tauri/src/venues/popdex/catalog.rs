@@ -59,11 +59,12 @@ fn parse_i64_any(v: &Value) -> Option<i64> {
 }
 
 fn unwrap_popdex_data<'a>(v: &'a Value, context: &str) -> Result<&'a Value, String> {
-    if let Some(code) = v["code"].as_str() {
-        if code != "200" && code != "0" {
-            let msg = v["msg"].as_str().unwrap_or("unknown error");
-            return Err(format!("PopDEX {context} 返回错误 code={code}: {msg}"));
-        }
+    if let Some(code) = super::rest::extract_popdex_error_code(v) {
+        let msg = crate::venues::common::sanitize_http_error_body(
+            v["msg"].as_str().unwrap_or("unknown error"),
+            200,
+        );
+        return Err(format!("PopDEX {context} 返回错误 code={code}: {msg}"));
     }
     Ok(&v["data"])
 }

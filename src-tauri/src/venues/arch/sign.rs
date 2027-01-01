@@ -8,8 +8,11 @@ use rand::RngCore;
 use ring::digest::{digest, SHA256};
 use std::fmt;
 
-/// Decode a 32-byte lowercase/uppercase hex string (optional `0x` / `0X` prefix).
-pub(crate) fn decode_hex_32(hex_str: &str, field_name: &str) -> Result<[u8; 32], String> {
+/// Decode a 32-byte hex string into a zeroizing buffer (zeroizes intermediate heap bytes).
+pub(crate) fn decode_hex_32_zeroizing(
+    hex_str: &str,
+    field_name: &str,
+) -> Result<zeroize::Zeroizing<[u8; 32]>, String> {
     let trimmed = hex_str.trim();
     let stripped = trimmed
         .strip_prefix("0x")
@@ -21,10 +24,20 @@ pub(crate) fn decode_hex_32(hex_str: &str, field_name: &str) -> Result<[u8; 32],
             stripped.len()
         ));
     }
-    let bytes = hex::decode(stripped).map_err(|e| format!("{field_name} is not valid hex: {e}"))?;
-    bytes
-        .try_into()
-        .map_err(|_| format!("{field_name} must decode to exactly 32 bytes"))
+    let bytes = zeroize::Zeroizing::new(
+        hex::decode(stripped).map_err(|e| format!("{field_name} is not valid hex: {e}"))?,
+    );
+    if bytes.len() != 32 {
+        return Err(format!("{field_name} must decode to exactly 32 bytes"));
+    }
+    let mut out = zeroize::Zeroizing::new([0u8; 32]);
+    out.copy_from_slice(&bytes);
+    Ok(out)
+}
+
+/// Decode a 32-byte lowercase/uppercase hex string (optional `0x` / `0X` prefix).
+pub(crate) fn decode_hex_32(hex_str: &str, field_name: &str) -> Result<[u8; 32], String> {
+    decode_hex_32_zeroizing(hex_str, field_name).map(|z| *z)
 }
 
 /// BIP-340 Schnorr signer holding the secp256k1 signing key and cached x-only pubkey hex.
@@ -45,7 +58,7 @@ impl fmt::Debug for ArchSigner {
 impl ArchSigner {
     /// Construct a signer from a 64-hex-char (32-byte) secp256k1 secret key.
     pub(crate) fn from_secret_hex(secret_hex: &str) -> Result<Self, String> {
-        let secret_bytes = zeroize::Zeroizing::new(decode_hex_32(secret_hex, "secret_key")?);
+        let secret_bytes = decode_hex_32_zeroizing(secret_hex, "secret_key")?;
         let signing_key = SigningKey::from_bytes(&secret_bytes[..])
             .map_err(|e| format!("invalid Arch secp256k1 secret key: {e}"))?;
         let pubkey_hex = hex::encode(signing_key.verifying_key().to_bytes());

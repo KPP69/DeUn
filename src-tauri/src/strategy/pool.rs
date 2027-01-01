@@ -22,9 +22,10 @@ pub struct AutoPoolCacheEntry {
 pub fn effective_margin_key(live: &crate::core::types::AccountLive) -> String {
     live.wallet_key
         .as_deref()
+        .map(str::trim)
         .filter(|k| !k.is_empty())
-        .unwrap_or(&live.account_id)
-        .to_string()
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_else(|| live.account_id.clone())
 }
 
 /// Atomic per-account margin reservation pool (I4).

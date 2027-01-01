@@ -425,9 +425,9 @@ impl ArcusAdapter {
                         self.cool_down.note_http_status(rl_status, true);
                         let msg = v["error"]
                             .as_str()
-                            .filter(|s| !s.is_empty())
-                            .unwrap_or("请求过于频繁")
-                            .to_string();
+                            .filter(|s| !s.trim().is_empty())
+                            .map(|s| crate::venues::common::sanitize_http_error_body(s, 200))
+                            .unwrap_or_else(|| "请求过于频繁".to_string());
                         return Err(VenueError::RateLimited {
                             code: Some(i64::from(code)),
                             msg,

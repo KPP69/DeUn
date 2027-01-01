@@ -168,7 +168,8 @@ fn execute_order_write_batch_once(
                    status = excluded.status,
                    filled_qty = excluded.filled_qty,
                    avg_fill_px = excluded.avg_fill_px
-                 WHERE NOT (
+                 WHERE (order_history.account_id = '' OR excluded.account_id = '' OR order_history.account_id = excluded.account_id)
+                   AND NOT (
                        order_history.status IN ('filled', 'canceled', 'rejected', 'failed', 'expired')
                        AND COALESCE(excluded.status, '') != order_history.status
                      )
@@ -217,7 +218,7 @@ fn execute_order_write_batch_once(
             })?;
         let mut del_local = tx
             .prepare_cached(
-                "DELETE FROM trade_fills WHERE client_order_id = ?1 AND trade_id LIKE 'local:%'",
+                "DELETE FROM trade_fills WHERE client_order_id = ?1 AND trade_id LIKE 'local:%' AND (?2 = '' OR COALESCE(json_extract(payload_json, '$.accountId'), '') IN ('', ?2))",
             )
             .map_err(|e| {
                 (
@@ -227,7 +228,7 @@ fn execute_order_write_batch_once(
             })?;
         let mut del_local_id = tx
             .prepare_cached(
-                "DELETE FROM trade_fills WHERE client_order_id = ?1 AND trade_id = ?2 AND trade_id LIKE 'local:%' AND (?3 = '' OR json_extract(payload_json, '$.accountId') = ?3)",
+                "DELETE FROM trade_fills WHERE client_order_id = ?1 AND (trade_id = ?2 OR (?3 != '' AND trade_id = 'local:' || ?3 || ':' || substr(?2, 7))) AND trade_id LIKE 'local:%' AND (?3 = '' OR json_extract(payload_json, '$.accountId') = ?3)",
             )
             .map_err(|e| {
                 (
@@ -237,7 +238,7 @@ fn execute_order_write_batch_once(
             })?;
         let mut has_real_fill = tx
             .prepare_cached(
-                "SELECT 1 FROM trade_fills WHERE client_order_id = ?1 AND trade_id NOT LIKE 'local:%' LIMIT 1",
+                "SELECT 1 FROM trade_fills WHERE client_order_id = ?1 AND trade_id NOT LIKE 'local:%' AND (?2 = '' OR COALESCE(json_extract(payload_json, '$.accountId'), '') IN ('', ?2)) LIMIT 1",
             )
             .map_err(|e| {
                 (
@@ -314,39 +315,69 @@ fn execute_order_write_batch_once(
                     fills,
                 } => {
                     if *replace_local && !cloid.is_empty() {
-                        del_local.execute(params![cloid]).map_err(|e| {
-                            (
-                                format!("清理本地成交({cloid})失败：{e}"),
-                                is_sqlite_busy_or_locked(&e),
-                            )
-                        })?;
-                    }
-                    let has_any_local = fills
-                        .iter()
-                        .any(|f| canonical_fill_trade_id(f, cloid).starts_with("local:"));
-                    let db_has_real = if has_any_local && !cloid.is_empty() {
-                        has_real_fill
-                            .query_row(params![cloid], |_| Ok(()))
-                            .optional()
-                            .map_err(|e| {
+                        let mut real_accts: Vec<&str> = fills
+                            .iter()
+                            .filter(|f| !canonical_fill_trade_id(f, cloid).starts_with("local:") && !f.account_id.is_empty())
+                            .map(|f| f.account_id.as_str())
+                            .collect();
+                        real_accts.sort_unstable();
+                        real_accts.dedup();
+                        if real_accts.is_empty() {
+                            del_local.execute(params![cloid, ""]).map_err(|e| {
                                 (
-                                    format!("查询真实成交({cloid})失败：{e}"),
+                                    format!("清理本地成交({cloid})失败：{e}"),
                                     is_sqlite_busy_or_locked(&e),
                                 )
-                            })?
-                            .is_some()
-                    } else {
-                        false
-                    };
-                    let mut real_exists = db_has_real
-                        || fills
-                            .iter()
-                            .any(|f| !canonical_fill_trade_id(f, cloid).starts_with("local:"));
+                            })?;
+                        } else {
+                            for acct in real_accts {
+                                del_local.execute(params![cloid, acct]).map_err(|e| {
+                                    (
+                                        format!("清理本地成交({cloid})失败：{e}"),
+                                        is_sqlite_busy_or_locked(&e),
+                                    )
+                                })?;
+                            }
+                        }
+                    }
+                    let mut batch_real_accts: std::collections::HashSet<&str> = fills
+                        .iter()
+                        .filter(|f| !canonical_fill_trade_id(f, cloid).starts_with("local:"))
+                        .map(|f| f.account_id.as_str())
+                        .collect();
+                    let mut db_real_cache: std::collections::HashMap<&str, bool> =
+                        std::collections::HashMap::new();
                     for f in fills {
                         let canonical_id = canonical_fill_trade_id(f, cloid);
                         let is_local = canonical_id.starts_with("local:");
-                        if is_local && real_exists {
-                            continue;
+                        if is_local {
+                            let acct = f.account_id.as_str();
+                            let real_in_batch = batch_real_accts.contains(acct)
+                                || (!acct.is_empty() && batch_real_accts.contains(""))
+                                || (acct.is_empty() && !batch_real_accts.is_empty());
+                            let real_in_db = if real_in_batch || cloid.is_empty() {
+                                false
+                            } else if let Some(&cached) = db_real_cache.get(acct) {
+                                cached
+                            } else {
+                                let found = has_real_fill
+                                    .query_row(params![cloid, acct], |_| Ok(()))
+                                    .optional()
+                                    .map_err(|e| {
+                                        (
+                                            format!("查询真实成交({cloid})失败：{e}"),
+                                            is_sqlite_busy_or_locked(&e),
+                                        )
+                                    })?
+                                    .is_some();
+                                db_real_cache.insert(acct, found);
+                                found
+                            };
+                            if real_in_batch || real_in_db {
+                                continue;
+                            }
+                        } else {
+                            batch_real_accts.insert(f.account_id.as_str());
                         }
                         let payload = serde_json::to_string(f)
                             .map_err(|e| (format!("序列化成交 {canonical_id} 失败：{e}"), false))?;
@@ -364,9 +395,6 @@ fn execute_order_write_batch_once(
                                     is_sqlite_busy_or_locked(&e),
                                 )
                             })?;
-                        if !is_local {
-                            real_exists = true;
-                        }
                     }
                 }
                 OrderWriteCmd::DeleteLocalFills { account_id, cloid, trade_ids } => {
@@ -514,7 +542,7 @@ fn spawn_order_history_writer(
                 // `client_order_id` within a drained batch while never dropping
                 // terminal `Save`, `SaveFills`, `Flush`, or `Batch` commands.
                 if batch.len() > 1 {
-                    let mut latest_save: std::collections::HashMap<String, (i64, f64, bool)> =
+                    let mut latest_save: std::collections::HashMap<(String, String), (i64, f64, bool)> =
                         std::collections::HashMap::new();
                     let mut keep = vec![true; batch.len()];
                     for (idx, cmd) in batch.iter().enumerate().rev() {
@@ -522,8 +550,9 @@ fn spawn_order_history_writer(
                             if o.client_order_id.is_empty() {
                                 continue;
                             }
+                            let save_key = (o.account_id.clone(), o.client_order_id.clone());
                             if let Some(&(later_ts, later_fq, later_has_px)) =
-                                latest_save.get(&o.client_order_id)
+                                latest_save.get(&save_key)
                             {
                                 if !o.status.is_terminal()
                                     && later_ts >= o.updated_at
@@ -535,7 +564,7 @@ fn spawn_order_history_writer(
                                 }
                             }
                             let entry = latest_save
-                                .entry(o.client_order_id.clone())
+                                .entry(save_key)
                                 .or_insert((o.updated_at, o.filled_quantity, o.average_fill_price.is_some()));
                             if o.updated_at > entry.0
                                 || (o.updated_at == entry.0 && o.filled_quantity >= entry.1)
@@ -607,7 +636,13 @@ fn spawn_order_history_writer(
 
 pub(crate) fn canonical_fill_trade_id(f: &crate::core::types::TradeInfo, cloid: &str) -> String {
     let raw = f.trade_id.trim();
-    if raw.starts_with("local:") {
+    if let Some(rest) = raw.strip_prefix("local:") {
+        if !f.account_id.is_empty() {
+            let scoped = format!("local:{}:", f.account_id);
+            if !raw.starts_with(&scoped) {
+                return format!("{scoped}{rest}");
+            }
+        }
         return raw.to_string();
     }
     if raw.is_empty() {
@@ -1251,12 +1286,20 @@ impl DataEngine {
         chrono::Utc::now().timestamp_millis() - keep_days.max(0) * 86_400_000
     }
 
-    /// Hydrate recent trade fills from SQLite (newest first).
+    /// Hydrate recent trade fills from SQLite (newest first), dropping any legacy invalid rows.
     pub fn load_trade_fills(&self, limit: usize) -> Vec<crate::core::types::TradeInfo> {
-        self.load_json_history(
+        self.load_json_history::<crate::core::types::TradeInfo>(
             "SELECT payload_json FROM trade_fills ORDER BY timestamp DESC LIMIT ?1",
             limit,
         )
+        .into_iter()
+        .filter(|f| {
+            f.price.is_finite()
+                && f.price > 0.0
+                && f.quantity.is_finite()
+                && f.quantity > 0.0
+        })
+        .collect()
     }
 
     /// Wait until all queued `save_order_history` / `save_trade_fills` writes

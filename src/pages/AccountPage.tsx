@@ -84,7 +84,8 @@ export function summarizeAccounts(
     const avail = lv.availableUsd != null && Number.isFinite(lv.availableUsd) ? lv.availableUsd : null;
     const pnlVal = lv.pnlUsd != null && Number.isFinite(lv.pnlUsd) ? lv.pnlUsd : null;
     const pos = lv.positions ?? [];
-    const key = lv.walletKey ? `wallet:${lv.walletKey}` : `account:${a.id}`;
+    const normalizedWallet = (lv.walletKey ?? "").trim().toLowerCase();
+    const key = normalizedWallet ? `wallet:${normalizedWallet}` : `account:${a.id}`;
     const cur = (lv.currency ?? "USD").trim().toUpperCase() || "USD";
     const prev = groups.get(key);
     if (!prev) {
@@ -94,15 +95,28 @@ export function summarizeAccounts(
         pnl: pnlVal,
         degraded: Boolean(lv.degraded),
         currency: cur,
-        positions: pos,
+        positions: [...pos],
       });
     } else {
-      if (prev.equity === 0 && eq > 0) prev.equity = eq;
+      if (prev.equity === 0 && eq !== 0) prev.equity = eq;
       if (prev.available == null && avail != null) prev.available = avail;
       if (prev.pnl == null && pnlVal != null) prev.pnl = pnlVal;
       if (lv.degraded) prev.degraded = true;
       if (prev.currency === "USD" && cur !== "USD") prev.currency = cur;
-      if (prev.positions.length === 0 && pos.length > 0) prev.positions = pos;
+      if (pos.length > 0) {
+        const seen = new Set(
+          prev.positions.map((p) => `${p.symbol.trim().toUpperCase()}:${p.side}`),
+        );
+        const merged = [...prev.positions];
+        for (const p of pos) {
+          const pk = `${p.symbol.trim().toUpperCase()}:${p.side}`;
+          if (!seen.has(pk)) {
+            seen.add(pk);
+            merged.push(p);
+          }
+        }
+        prev.positions = merged;
+      }
     }
   }
 

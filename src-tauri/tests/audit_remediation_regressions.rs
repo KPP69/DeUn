@@ -2474,3 +2474,217 @@ fn merge_open_orders_does_not_leak_cross_account_order_on_cloid_collision() {
     );
     assert_eq!(live_b[0].symbol, "ETH");
 }
+
+#[test]
+fn a3_1_malformed_real_fill_does_not_wipe_valid_local_fills_in_ram_or_sqlite() {
+    use deun_lib::core::types::TradeInfo;
+    use deun_lib::data_engine::DataEngine;
+    use deun_lib::portable::PortablePaths;
+    use deun_lib::store::orders::OrderStore;
+
+    let dir = std::env::temp_dir().join(format!(
+        "deun_a3_1_{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let db = DataEngine::open(PortablePaths {
+        root: dir.clone(),
+        data_dir: dir.clone(),
+        db_path: dir.join("deun.db"),
+        log_dir: dir.join("logs"),
+        vault_key_path: dir.join("vault.key"),
+        vault_enc_path: dir.join("vault.enc"),
+    })
+    .expect("open db");
+    let db = std::sync::Arc::new(db);
+    let store = OrderStore::with_runtime(std::sync::Arc::clone(&db), deun_lib::bus::EventBus::new(64));
+    let cloid = "cloid-a3-1";
+
+    let valid_local = TradeInfo {
+        trade_id: "local:a3-1".to_string(),
+        exchange_id: "hyperliquid".to_string(),
+        order_id: "oid-a3-1".to_string(),
+        client_order_id: cloid.to_string(),
+        account_id: "acc-1".to_string(),
+        symbol: "BTC".to_string(),
+        side: "buy".to_string(),
+        price: 60_000.0,
+        quantity: 0.25,
+        fee: Some(1.5),
+        fee_currency: Some("USDC".to_string()),
+        timestamp: 10_000,
+    };
+    store.append_fills(cloid, vec![valid_local]);
+    db.flush_order_history().expect("flush local");
+
+    let malformed_real = TradeInfo {
+        trade_id: "real-bad-1".to_string(),
+        exchange_id: "hyperliquid".to_string(),
+        order_id: "oid-a3-1".to_string(),
+        client_order_id: cloid.to_string(),
+        account_id: "acc-1".to_string(),
+        symbol: "BTC".to_string(),
+        side: "buy".to_string(),
+        price: 0.0,
+        quantity: f64::NAN,
+        fee: None,
+        fee_currency: None,
+        timestamp: 20_000,
+    };
+    store.record_fills(cloid, vec![malformed_real]);
+    db.flush_order_history().expect("flush malformed");
+
+    let ram: Vec<_> = store.list_fills().into_iter().filter(|f| f.client_order_id == cloid).collect();
+    assert_eq!(ram.len(), 1, "malformed non-local fill must not wipe valid local:* fill in RAM");
+    assert_eq!(ram[0].trade_id, "local:a3-1");
+
+    let persisted = db.load_trade_fills(100);
+    assert_eq!(persisted.len(), 1, "malformed non-local fill must not wipe valid local:* fill in SQLite");
+    assert_eq!(persisted[0].trade_id, "local:a3-1");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a1_6_load_rotation_state_null_snapshot_with_locked_symbol_recovers_to_reconciling() {
+    use deun_lib::data_engine::DataEngine;
+    use deun_lib::portable::PortablePaths;
+    use deun_lib::strategy::rotation::state_machine::RotationPhase;
+    use deun_lib::strategy::rotation::store::load_rotation_state;
+
+    let dir = std::env::temp_dir().join(format!(
+        "deun_a1_6_{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let db_path = dir.join("deun.db");
+    let db = DataEngine::open(PortablePaths {
+        root: dir.clone(),
+        data_dir: dir.clone(),
+        db_path: db_path.clone(),
+        log_dir: dir.join("logs"),
+        vault_key_path: dir.join("vault.key"),
+        vault_enc_path: dir.join("vault.enc"),
+    })
+    .expect("open db");
+
+    db.transaction(|conn| {
+        conn.execute(
+            "INSERT INTO rotation_state (strategy_id, phase, locked_symbol, target_qty, entry_px_a, opened_at_ms, midline_snapshot_json, updated_at_ms)
+             VALUES (?1, 'holding', 'BTC', 0.5, 65000.0, 1700000000000, NULL, 1700000000000)",
+            rusqlite::params!["rot-null-snap"],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    })
+    .expect("insert null snapshot row");
+
+    let state = load_rotation_state(&db, "rot-null-snap");
+    assert_eq!(
+        state.phase,
+        RotationPhase::Reconciling,
+        "NULL midline_snapshot_json with non-empty locked_symbol must fail-safe to Reconciling, not Idle"
+    );
+    assert_eq!(state.active_symbol.as_deref(), Some("BTC"));
+    assert_eq!(state.target_qty, Some(0.5));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a3_3_merge_open_orders_persists_namespaced_order_on_cross_account_cloid_collision() {
+    use deun_lib::core::types::{Order, OrderInfo, OrderStatus};
+    use deun_lib::store::orders::OrderStore;
+
+    let store = OrderStore::new();
+    store.insert(OrderInfo {
+        client_order_id: "shared-ext-cloid".to_string(),
+        order_id: "oid-a".to_string(),
+        account_id: "acc-a".to_string(),
+        exchange_id: "hyperliquid".to_string(),
+        symbol: "BTC".to_string(),
+        side: "buy".to_string(),
+        order_type: "limit".to_string(),
+        price: Some(50_000.0),
+        quantity: 1.0,
+        status: OrderStatus::Open,
+        filled_quantity: 0.0,
+        remaining_quantity: 1.0,
+        average_fill_price: None,
+        error: None,
+        trigger_px: None,
+        tpsl: None,
+        reduce_only: false,
+        is_position_tpsl: false,
+        origin: "manual".to_string(),
+        created_at: 1_000,
+        updated_at: 1_000,
+    });
+
+    let ext_b = Order {
+        order_id: "oid-b".to_string(),
+        client_order_id: "shared-ext-cloid".to_string(),
+        exchange_id: "hyperliquid".to_string(),
+        account_id: "acc-b".to_string(),
+        symbol: "ETH".to_string(),
+        side: "sell".to_string(),
+        order_type: "limit".to_string(),
+        status: OrderStatus::Open,
+        price: Some(3_000.0),
+        quantity: 2.0,
+        filled_quantity: 0.0,
+        average_fill_price: None,
+        trigger_px: None,
+        tpsl: None,
+        reduce_only: false,
+        is_position_tpsl: false,
+        ts: 2_000,
+    };
+    let (live_b, _) = store.merge_open_orders("acc-b", &[ext_b]);
+    assert_eq!(live_b.len(), 1);
+    assert_eq!(live_b[0].client_order_id, "acc-b:oid:oid-b");
+    assert!(
+        store.get_for_account("acc-b", "acc-b:oid:oid-b").is_some(),
+        "Account B's colliding order must be stored under namespaced cloid instead of becoming a ghost"
+    );
+    assert_eq!(store.get_for_account("acc-a", "shared-ext-cloid").unwrap().symbol, "BTC");
+}
+
+#[test]
+fn a3_6_classify_order_error_ignores_underscore_embedded_codes() {
+    use deun_lib::core::error::{classify_order_error, OrderErrorKind};
+
+    assert_ne!(classify_order_error("err_429"), OrderErrorKind::RateLimited);
+    assert_ne!(classify_order_error("order_418_failed"), OrderErrorKind::RateLimited);
+    assert_eq!(classify_order_error("HTTP 429 too many requests"), OrderErrorKind::RateLimited);
+}
+
+#[test]
+fn a7_1_effective_margin_key_normalizes_case_and_whitespace() {
+    use deun_lib::core::types::AccountLive;
+    use deun_lib::strategy::pool::effective_margin_key;
+
+    let mut live = AccountLive {
+        account_id: "acc-1".to_string(),
+        adapter_id: "hyperliquid".to_string(),
+        status: "connected".to_string(),
+        error: None,
+        equity_usd: 100.0,
+        available_usd: Some(50.0),
+        pnl_usd: Some(0.0),
+        currency: "USDC".to_string(),
+        positions: vec![],
+        latency_ms: Some(10),
+        source: "rest".to_string(),
+        ts: 1,
+        degraded: false,
+        wallet_key: Some("  0xAbCdEf  ".to_string()),
+    };
+    assert_eq!(effective_margin_key(&live), "0xabcdef");
+    live.wallet_key = Some("   ".to_string());
+    assert_eq!(effective_margin_key(&live), "acc-1");
+}

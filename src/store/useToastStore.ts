@@ -13,6 +13,7 @@ type ToastItem = { id: number; kind: ToastKind; message: string };
 let nextId = 1;
 
 const AUTO_DISMISS_MS = 3000;
+const MAX_TOAST_QUEUE = 20;
 const timers = new Map<number, ReturnType<typeof setTimeout>>();
 
 type S = {
@@ -38,12 +39,19 @@ export const useToastStore = create<S>((set, get) => ({
   toasts: [],
   queue: [],
   push: (kind, message) => {
+    const cur = get();
+    if (
+      cur.toasts.some((t) => t.kind === kind && t.message === message) ||
+      cur.queue.some((t) => t.kind === kind && t.message === message)
+    ) {
+      return;
+    }
     const item = { id: nextId++, kind, message };
-    if (get().toasts.length < 3) {
+    if (cur.toasts.length < 3) {
       set((s) => ({ toasts: [...s.toasts, item] }));
       schedule(item.id);
     } else {
-      set((s) => ({ queue: [...s.queue, item] }));
+      set((s) => ({ queue: [...s.queue, item].slice(-MAX_TOAST_QUEUE) }));
     }
   },
   dismiss: (id) => {

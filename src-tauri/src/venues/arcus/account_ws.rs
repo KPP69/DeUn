@@ -176,13 +176,15 @@ impl ArcusAdapter {
             if !rid.is_empty() && self.ws_rpc.resolve(&rid, v.clone()) {
                 return None;
             }
+            let err_msg = match v["message"].as_str() {
+                Some(s) if !s.trim().is_empty() => {
+                    crate::venues::common::sanitize_http_error_body(s, 200)
+                }
+                _ => crate::venues::common::sanitize_http_error_body(&v.to_string(), 200),
+            };
             self.log(
                 "error",
-                format!(
-                    "[私有 WS] {} 报错：{}",
-                    self.account_tag(),
-                    v["message"].as_str().unwrap_or(&v.to_string())
-                ),
+                format!("[私有 WS] {} 报错：{}", self.account_tag(), err_msg),
             );
             return None;
         }

@@ -225,21 +225,21 @@ fn map_order_error_inner(
         .as_str()
         .or_else(|| inner.and_then(|o| o["message"].as_str()))
         .unwrap_or("");
-    let msg = if !err_str.is_empty() {
-        err_str.to_string()
+    let raw_msg = if !err_str.is_empty() {
+        err_str
     } else {
-        message_str.to_string()
+        message_str
     };
-    let reason = v["rejectionReason"]
+    let raw_reason = v["rejectionReason"]
         .as_str()
         .or_else(|| v["rejectReason"].as_str())
         .or_else(|| inner.and_then(|o| o["rejectionReason"].as_str()))
         .or_else(|| inner.and_then(|o| o["rejectReason"].as_str()))
         .unwrap_or("");
-    if reason == "ORDER_NOT_FOUND" || msg == "ORDER_NOT_FOUND" {
+    if raw_reason == "ORDER_NOT_FOUND" || raw_msg == "ORDER_NOT_FOUND" {
         return VenueError::rejected(UNKNOWN_OID.to_string());
     }
-    if reason == "FILL_WILL_EXCEED_TRADING_BOUND"
+    if raw_reason == "FILL_WILL_EXCEED_TRADING_BOUND"
         || err_str.contains("FILL_WILL_EXCEED_TRADING_BOUND")
         || message_str.contains("FILL_WILL_EXCEED_TRADING_BOUND")
     {
@@ -251,13 +251,23 @@ fn map_order_error_inner(
     if map_404_to_unknown_oid && status.as_u16() == 404 {
         return VenueError::rejected(UNKNOWN_OID.to_string());
     }
+    let msg = if raw_msg.is_empty() {
+        String::new()
+    } else {
+        crate::venues::common::sanitize_http_error_body(raw_msg, 200)
+    };
+    let reason = if raw_reason.is_empty() {
+        String::new()
+    } else {
+        crate::venues::common::sanitize_http_error_body(raw_reason, 200)
+    };
     if status.is_success() {
         let detail = if !reason.is_empty() {
-            reason.to_string()
+            reason
         } else if !msg.is_empty() {
             msg
         } else if let Some(st) = v.get("order").unwrap_or(&v)["status"].as_str() {
-            st.to_string()
+            crate::venues::common::sanitize_http_error_body(st, 200)
         } else {
             crate::venues::common::sanitize_http_error_body(body, 200)
         };

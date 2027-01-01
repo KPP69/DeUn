@@ -541,16 +541,6 @@ pub async fn update_account(
 #[tauri::command]
 pub async fn delete_account(state: State<'_, Arc<AppState>>, id: String) -> Result<(), String> {
     let _lc_guard = LifecycleGuard::acquire(&id).await;
-    if let Some(used_by) = crate::strategy::strategy_referencing_account(&state.db, &id)? {
-        return Err(format!(
-            "该账户正被策略 {used_by} 使用，请先修改或删除该策略后再移除账户"
-        ));
-    }
-    if let Some(used_by) = crate::strategy::pairs::pair_referencing_account(&state.db, &id)? {
-        return Err(format!(
-            "该账户正被策略组 {used_by} 使用，请先删除该策略组后再移除账户"
-        ));
-    }
     if state.orders.has_active_for_account(&id) {
         return Err("该账户仍有在途/未平挂单，请先撤单后再删除".to_string());
     }

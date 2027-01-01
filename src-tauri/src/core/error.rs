@@ -121,9 +121,13 @@ pub(crate) fn contains_code_token(haystack: &str, code: &str) -> bool {
         } else {
             let prev = bytes[start - 1];
             if starts_with_digit {
-                !prev.is_ascii_alphanumeric() && prev != b'.' && prev != b'-' && prev != b'$'
-            } else {
                 !prev.is_ascii_alphanumeric()
+                    && prev != b'_'
+                    && prev != b'.'
+                    && prev != b'-'
+                    && prev != b'$'
+            } else {
+                !prev.is_ascii_alphanumeric() && prev != b'_'
             }
         };
         let right_ok = if end >= bytes.len() {
@@ -131,6 +135,7 @@ pub(crate) fn contains_code_token(haystack: &str, code: &str) -> bool {
         } else {
             let next = bytes[end];
             !next.is_ascii_alphanumeric()
+                && next != b'_'
                 && !(next == b'.' && bytes.get(end + 1).is_some_and(|b| b.is_ascii_digit()))
         };
         if left_ok && right_ok {

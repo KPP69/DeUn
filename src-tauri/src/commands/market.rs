@@ -212,15 +212,15 @@ pub fn set_stream_symbols(
     owner: Option<String>,
 ) {
     let keys = normalize_stream_symbol_keys(keys);
-    let owner = owner
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("page:ui");
+    let owner = match owner.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(s) if s.starts_with("page:") => s.to_string(),
+        Some(s) => format!("page:{s}"),
+        None => "page:ui".to_string(),
+    };
     if keys.is_empty() {
-        state.streams.release_all_for(owner, "行情页清空/离开");
+        state.streams.release_all_for(&owner, "行情页清空/离开");
     } else {
-        state.streams.replace_wanted_for(owner, keys);
+        state.streams.replace_wanted_for(&owner, keys);
     }
 }
 

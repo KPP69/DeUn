@@ -97,23 +97,8 @@ function stripRustTestCode(src: string): string {
 describe("Frontend repo-wide static & design gates", () => {
   it("prop_ui_enum_labels_total_chinese: all known origins, strategy kinds, and close reasons map to Chinese", () => {
     const hasCjk = (s: string) => /[一-鿿]/.test(s);
-    const knownReasons = [
-      "signal_close",
-      "reversion",
-      "mean_reversion",
-      "mean_revert",
-      "orphan_flatten",
-      "manual",
-      "manual_strategy_close",
-      "corridor_breach",
-      "negative_funding",
-      "take_profit",
-      "breakeven_decay",
-      "migration_switch",
-      "max_hold",
-      "external_flat",
-      "imbalance_reconcile",
-    ];
+    const knownReasons = Object.keys(REASON_LABEL);
+    expect(knownReasons.length).toBeGreaterThanOrEqual(20);
     const knownKinds = ["spread", "rotation"];
     fc.assert(
       fc.property(
@@ -680,6 +665,10 @@ describe("Frontend repo-wide static & design gates", () => {
         fileHits++;
         spreadHits++;
         expect(REASON_LABEL[m[1]], `REASON_LABEL missing key ${m[1]} from ${rel}`).toBeTruthy();
+      }
+      // A8-4: Also reject any non-canonical Chinese close_reason passed to round-closing helpers.
+      for (const m of src.matchAll(/close_open_round_if_external_flat\s*\([^)]*?"([^"\n]*[\u4e00-\u9fff][^"\n]*)"/g)) {
+        expect.fail(`Non-canonical Chinese close_reason "${m[1]}" passed in ${rel}`);
       }
       if (rel.endsWith("spread/engine.rs")) {
         expect(fileHits, "spread/engine.rs must not be truncated by inline #[cfg(test)]").toBeGreaterThan(0);

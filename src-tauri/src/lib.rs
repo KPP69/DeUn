@@ -198,10 +198,15 @@ pub fn run() {
                     if boot_state.vault.store().is_err() {
                         return;
                     }
-                    let stored = match accounts::list_accounts(&boot_state.db) {
-                        Ok(list) => list,
-                        Err(e) => {
+                    let db_boot = boot_state.db.clone();
+                    let stored = match tokio::task::spawn_blocking(move || accounts::list_accounts(&db_boot)).await {
+                        Ok(Ok(list)) => list,
+                        Ok(Err(e)) => {
                             tracing::warn!("[boot] list_accounts failed: {e}");
+                            return;
+                        }
+                        Err(e) => {
+                            tracing::warn!("[boot] list_accounts join failed: {e}");
                             return;
                         }
                     };

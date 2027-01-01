@@ -72,7 +72,7 @@ impl HyperliquidAdapter {
     /// one (read-only account).
     pub(crate) fn signing_key(&self) -> Result<(zeroize::Zeroizing<[u8; 32]>, String), VenueError> {
         match (&self.agent_secret, &self.agent_address) {
-            (Some(secret), Some(addr)) => Ok((zeroize::Zeroizing::new(*secret), addr.clone())),
+            (Some(secret), Some(addr)) => Ok((secret.clone(), addr.clone())),
             _ => Err(VenueError::rejected(
                 "该账户未保存 Agent 钱包私钥，无法下单".to_string(),
             )),

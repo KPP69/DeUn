@@ -360,20 +360,26 @@ pub(crate) fn parse_place_order_response(
                     OrderStatus::Canceled
                 }
             } else {
-                let reason = v["reason"]
-                    .as_str()
-                    .or_else(|| v["error"].as_str())
-                    .unwrap_or(&status_str);
+                let reason = crate::venues::common::sanitize_http_error_body(
+                    v["reason"]
+                        .as_str()
+                        .or_else(|| v["error"].as_str())
+                        .unwrap_or(&status_str),
+                    200,
+                );
                 return Err(VenueError::rejected(format!(
                     "Arch 下单被拒绝（status={status_str}）：{reason}"
                 )));
             }
         }
         "rejected" | "failed" | "error" => {
-            let reason = v["reason"]
-                .as_str()
-                .or_else(|| v["error"].as_str())
-                .unwrap_or(&status_str);
+            let reason = crate::venues::common::sanitize_http_error_body(
+                v["reason"]
+                    .as_str()
+                    .or_else(|| v["error"].as_str())
+                    .unwrap_or(&status_str),
+                200,
+            );
             return Err(VenueError::rejected(format!(
                 "Arch 下单被拒绝（status={status_str}）：{reason}"
             )));
@@ -821,6 +827,10 @@ impl ExchangeAdapter for ArchAdapter {
     }
 
     async fn query_order_by_cloid(&self, _account_id: &str, cloid: &str) -> VenueResult<OrderInfo> {
+        let cloid = cloid.trim();
+        if cloid.is_empty() {
+            return Err(VenueError::rejected(UNKNOWN_OID));
+        }
         if let Some(nonce) = self.resolve_nonce(cloid) {
             return self.fetch_order_by_nonce(nonce, Some(cloid), false).await;
         }
@@ -846,6 +856,10 @@ impl ExchangeAdapter for ArchAdapter {
     }
 
     async fn query_fills(&self, _account_id: &str, cloid: &str) -> VenueResult<Vec<TradeInfo>> {
+        let cloid = cloid.trim();
+        if cloid.is_empty() {
+            return Ok(Vec::new());
+        }
         let mut resolved_oid = self.resolve_stored_oid(cloid).map(|o| o.to_string());
         if resolved_oid.is_none() {
             if let Some(nonce) = self.resolve_nonce(cloid) {

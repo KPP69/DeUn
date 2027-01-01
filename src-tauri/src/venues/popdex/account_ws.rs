@@ -46,7 +46,10 @@ impl PopdexAdapter {
             return Ok(None);
         };
         if v.get("event").and_then(|e| e.as_str()) == Some("error") {
-            let msg = v["msg"].as_str().unwrap_or("PopDEX WS error").to_string();
+            let msg = crate::venues::common::sanitize_http_error_body(
+                v["msg"].as_str().unwrap_or("PopDEX WS error"),
+                200,
+            );
             return Err((msg, false));
         }
         if v.get("event").and_then(|e| e.as_str()) == Some("subscribe") {

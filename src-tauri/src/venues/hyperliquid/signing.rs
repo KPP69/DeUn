@@ -344,7 +344,7 @@ pub fn generate_cloid() -> String {
 
 /// Decode and validate an EVM agent private key (64 hex chars, optional 0x prefix,
 /// valid non-zero secp256k1 scalar < N). Shared by Hyperliquid/Entropy.
-pub fn decode_agent_secret(hex_str: &str) -> Result<[u8; 32], String> {
+pub fn decode_agent_secret(hex_str: &str) -> Result<zeroize::Zeroizing<[u8; 32]>, String> {
     let s = hex_str.strip_prefix("0x").unwrap_or(hex_str);
     let bytes = zeroize::Zeroizing::new(
         hex::decode(s).map_err(|_| "Agent 钱包私钥格式不正确（应为 64 位十六进制）".to_string())?,
@@ -356,7 +356,7 @@ pub fn decode_agent_secret(hex_str: &str) -> Result<[u8; 32], String> {
     arr.copy_from_slice(&bytes);
     k256::ecdsa::SigningKey::from_bytes((&arr[..]).into())
         .map_err(|_| "Agent 钱包私钥无效（超出 secp256k1 合法范围）".to_string())?;
-    Ok(*arr)
+    Ok(arr)
 }
 
 /// Ethereum address of an EVM agent private key (lowercase, no checksum).
