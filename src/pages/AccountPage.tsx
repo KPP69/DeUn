@@ -83,7 +83,9 @@ export function summarizeAccounts(
     const eq = Number.isFinite(lv.equityUsd) ? lv.equityUsd : 0;
     const avail = lv.availableUsd != null && Number.isFinite(lv.availableUsd) ? lv.availableUsd : null;
     const pnlVal = lv.pnlUsd != null && Number.isFinite(lv.pnlUsd) ? lv.pnlUsd : null;
-    const pos = lv.positions ?? [];
+    const pos = (lv.positions ?? []).filter(
+      (p) => Number.isFinite(p.qty) && Math.abs(p.qty) > 0,
+    );
     const normalizedWallet = (lv.walletKey ?? "").trim().toLowerCase();
     const key = normalizedWallet ? `wallet:${normalizedWallet}` : `account:${a.id}`;
     const cur = (lv.currency ?? "USD").trim().toUpperCase() || "USD";

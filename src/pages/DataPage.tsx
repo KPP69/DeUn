@@ -47,6 +47,7 @@ export function computeLockedOrder(
   const sorted = [...results].sort((a, b) => {
     const pa = sortPriceOf(a, books);
     const pb = sortPriceOf(b, books);
+    if ((pa < 0) !== (pb < 0)) return pa < 0 ? 1 : -1;
     return pa === pb ? a.exchangeId.localeCompare(b.exchangeId) : (pa - pb) * dir;
   });
   return { keys: sorted.map((r) => `${r.exchangeId}:${r.symbol}`), allMissing };

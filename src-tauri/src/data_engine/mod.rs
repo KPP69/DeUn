@@ -60,6 +60,7 @@ enum OrderWriteCmd {
     SaveFills {
         cloid: String,
         replace_local: bool,
+        target_accounts: Vec<String>,
         fills: Vec<crate::core::types::TradeInfo>,
     },
     DeleteLocalFills {
@@ -312,17 +313,24 @@ fn execute_order_write_batch_once(
                 OrderWriteCmd::SaveFills {
                     cloid,
                     replace_local,
+                    target_accounts,
                     fills,
                 } => {
                     if *replace_local && !cloid.is_empty() {
-                        let mut real_accts: Vec<&str> = fills
+                        let mut scoped_accts: Vec<&str> = target_accounts
                             .iter()
-                            .filter(|f| !canonical_fill_trade_id(f, cloid).starts_with("local:") && !f.account_id.is_empty())
-                            .map(|f| f.account_id.as_str())
+                            .filter(|a| !a.is_empty())
+                            .map(String::as_str)
+                            .chain(
+                                fills
+                                    .iter()
+                                    .filter(|f| !f.account_id.is_empty())
+                                    .map(|f| f.account_id.as_str()),
+                            )
                             .collect();
-                        real_accts.sort_unstable();
-                        real_accts.dedup();
-                        if real_accts.is_empty() {
+                        scoped_accts.sort_unstable();
+                        scoped_accts.dedup();
+                        if scoped_accts.is_empty() {
                             del_local.execute(params![cloid, ""]).map_err(|e| {
                                 (
                                     format!("清理本地成交({cloid})失败：{e}"),
@@ -330,7 +338,7 @@ fn execute_order_write_batch_once(
                                 )
                             })?;
                         } else {
-                            for acct in real_accts {
+                            for acct in scoped_accts {
                                 del_local.execute(params![cloid, acct]).map_err(|e| {
                                     (
                                         format!("清理本地成交({cloid})失败：{e}"),
@@ -1205,6 +1213,19 @@ impl DataEngine {
         replace_local: bool,
         fills: &[crate::core::types::TradeInfo],
     ) {
+        self.save_trade_fills_for_accounts(cloid, replace_local, &[], fills);
+    }
+
+    /// Account-scoped variant of `save_trade_fills` so `replace_local = true`
+    /// only deletes `local:%` rows belonging to `target_accounts` (even when
+    /// `fills` is empty or contains only synthetic fills).
+    pub fn save_trade_fills_for_accounts(
+        &self,
+        cloid: &str,
+        replace_local: bool,
+        target_accounts: &[String],
+        fills: &[crate::core::types::TradeInfo],
+    ) {
         if fills.is_empty() && !(replace_local && !cloid.is_empty()) {
             return;
         }
@@ -1213,6 +1234,7 @@ impl DataEngine {
             OrderWriteCmd::SaveFills {
                 cloid: cloid.to_string(),
                 replace_local,
+                target_accounts: target_accounts.to_vec(),
                 fills: fills.to_vec(),
             },
             &label,
@@ -1752,6 +1774,7 @@ mod writer_tx_tests {
                 OrderWriteCmd::SaveFills {
                     cloid: order.client_order_id.clone(),
                     replace_local: true,
+                    target_accounts: Vec::new(),
                     fills: vec![fill.clone()],
                 },
             ]))
@@ -1806,6 +1829,7 @@ mod writer_tx_tests {
                 let _ = w.send(OrderWriteCmd::SaveFills {
                     cloid: order.client_order_id.clone(),
                     replace_local: true,
+                    target_accounts: Vec::new(),
                     fills: vec![fill.clone()],
                 });
                 let _ = w.send(OrderWriteCmd::Flush(tx1));
@@ -1852,6 +1876,7 @@ mod writer_tx_tests {
                 OrderWriteCmd::SaveFills {
                     cloid: order.client_order_id.clone(),
                     replace_local: true,
+                    target_accounts: Vec::new(),
                     fills: vec![fill.clone()],
                 },
             ]))
@@ -2049,6 +2074,7 @@ mod writer_tx_tests {
             cmds.push(OrderWriteCmd::SaveFills {
                 cloid: "cloid-prop-0".into(),
                 replace_local: true,
+                target_accounts: Vec::new(),
                 fills: vec![TradeInfo {
                     trade_id: "t-prop-0".into(),
                     order_id: "oid-0".into(),

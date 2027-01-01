@@ -639,6 +639,7 @@ impl ArchAdapter {
 
     pub(crate) async fn fetch_account_state(&self) -> Result<(Snapshot, Vec<Order>), String> {
         self.check_cool().map_err(|e| e.to_string())?;
+        let _ = self.ensure_markets().await;
         let decimals = self
             .info
             .read()
@@ -672,7 +673,6 @@ impl ArchAdapter {
             }
             return Err(err.to_string());
         }
-        let _ = self.ensure_markets().await;
         let by_id = self
             .markets_by_id
             .lock()
@@ -814,11 +814,16 @@ impl ArchAdapter {
                 "Arch by-nonce 返回 HTTP {status}：{body}"
             )));
         }
-        if text.contains("not_found") {
-            return Err(VenueError::rejected(UNKNOWN_OID));
-        }
         let v: Value = serde_json::from_str(&text)
             .map_err(|e| VenueError::transport(format!("Arch by-nonce JSON 解析失败：{e}")))?;
+        let is_structured_not_found = ["error", "reason", "code"].iter().any(|k| {
+            v.get(*k)
+                .and_then(|x| x.as_str())
+                .is_some_and(|s| s.to_ascii_lowercase().contains("not_found"))
+        });
+        if is_structured_not_found {
+            return Err(VenueError::rejected(UNKNOWN_OID));
+        }
         if let Err(err) = super::order::check_arch_http_200_error(&v, "/v2/orders/by-nonce") {
             if matches!(err, VenueError::RateLimited { .. }) {
                 self.cool_down

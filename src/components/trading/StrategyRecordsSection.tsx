@@ -55,46 +55,40 @@ function formatCloseReason(raw: string): string {
   return REASON_LABEL[key] ?? raw;
 }
 
-function closeReasonTone(raw: string): "up" | "info" | "warn" | "down" | "neutral" {
+export function closeReasonTone(raw: string): "up" | "info" | "warn" | "down" | "neutral" {
+  const key = canonicalCloseReasonKey(raw);
   if (
-    raw === "take_profit" ||
-    raw === "omega_elastic_tp" ||
-    raw.startsWith("reversion") ||
-    raw === "mean_reversion" ||
-    raw === "mean_revert" ||
-    raw.includes("浮盈止盈")
+    key === "take_profit" ||
+    key === "omega_elastic_tp" ||
+    key.startsWith("reversion") ||
+    key === "mean_reversion" ||
+    key === "mean_revert"
   ) {
     return "up";
   }
   if (
-    raw === "migration_switch" ||
-    raw === "arbiter_preempt" ||
-    raw.startsWith("signal_close") ||
-    raw === "auto_flat_reconcile" ||
-    raw.includes("迁移回本") ||
-    raw.includes("更优标的")
+    key === "migration_switch" ||
+    key === "arbiter_preempt" ||
+    key.startsWith("signal_close") ||
+    key === "auto_flat_reconcile"
   ) {
     return "info";
   }
   if (
-    raw === "orphan_flatten" ||
-    raw === "imbalance_reconcile" ||
-    raw === "breakeven_decay" ||
-    raw === "max_hold" ||
-    raw === "negative_funding" ||
-    raw === "stale_yield_escape" ||
-    raw.includes("费率差反转") ||
-    raw.includes("净年化低于门槛") ||
-    raw.includes("轮换周期上限")
+    key === "orphan_flatten" ||
+    key === "imbalance_reconcile" ||
+    key === "breakeven_decay" ||
+    key === "max_hold" ||
+    key === "negative_funding" ||
+    key === "stale_yield_escape"
   ) {
     return "warn";
   }
   if (
-    raw === "corridor_breach" ||
-    raw === "adverse_basis_stop" ||
-    raw === "emergency_stop" ||
-    raw === "risk_stop" ||
-    raw.includes("平仓走廊")
+    key === "corridor_breach" ||
+    key === "adverse_basis_stop" ||
+    key === "emergency_stop" ||
+    key === "risk_stop"
   ) {
     return "down";
   }

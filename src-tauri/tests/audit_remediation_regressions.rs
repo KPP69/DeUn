@@ -2688,3 +2688,147 @@ fn a7_1_effective_margin_key_normalizes_case_and_whitespace() {
     live.wallet_key = Some("   ".to_string());
     assert_eq!(effective_margin_key(&live), "acc-1");
 }
+
+
+#[test]
+fn v2_audit_a7_3_decode_agent_secret_accepts_whitespace_and_uppercase_0x() {
+    use deun_lib::venues::hyperliquid::signing::decode_agent_secret;
+    let raw = format!("  0X{}  ", "11".repeat(32));
+    let decoded = decode_agent_secret(&raw).expect("should accept trimmed uppercase 0X prefix");
+    assert_eq!(&decoded[..], &[0x11u8; 32]);
+}
+
+#[test]
+fn v2_audit_a8_1_lighter_map_order_error_sanitizes_and_classifies_23000() {
+    use deun_lib::core::error::VenueError;
+    use deun_lib::venues::lighter::order::map_order_error;
+
+    let rl = map_order_error(
+        reqwest::StatusCode::BAD_REQUEST,
+        r#"{"code":23000,"message":"too many requests"}"#,
+    );
+    assert!(
+        matches!(rl, VenueError::RateLimited { code: Some(23000), .. }),
+        "expected RateLimited(23000), got {rl:?}"
+    );
+
+    let html_err = map_order_error(
+        reqwest::StatusCode::BAD_REQUEST,
+        r#"{"code":400,"message":"<html><body><script>alert(1)</script>bad order</body></html>"}"#,
+    );
+    match html_err {
+        VenueError::Rejected { msg, .. } => {
+            assert!(!msg.contains("<script>"), "HTML should be sanitized: {msg}");
+            assert!(!msg.contains("<html>"), "HTML should be sanitized: {msg}");
+        }
+        other => panic!("expected Rejected, got {other:?}"),
+    }
+}
+
+#[test]
+fn v2_audit_a3_2_a3_3_a4_1_order_store_account_scoping_and_oid_unindex() {
+    use deun_lib::core::types::{OrderInfo, OrderStatus, TradeInfo};
+    use deun_lib::data_engine::DataEngine;
+    use deun_lib::store::orders::OrderStore;
+
+    let dir = std::env::temp_dir().join(format!(
+        "deun_v2_audit_store_{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::create_dir_all(&dir);
+    let _ = std::fs::create_dir_all(dir.join("logs"));
+    let paths = PortablePaths {
+        root: dir.clone(),
+        data_dir: dir.clone(),
+        db_path: dir.join("deun.db"),
+        log_dir: dir.join("logs"),
+        vault_key_path: dir.join("vault.key"),
+        vault_enc_path: dir.join("vault.enc"),
+    };
+    let db = std::sync::Arc::new(DataEngine::open(paths).expect("open db"));
+    let store = OrderStore::with_runtime(std::sync::Arc::clone(&db), deun_lib::bus::EventBus::new(16));
+
+    let mk_fill = |acct: &str, tid: &str, px: f64| TradeInfo {
+        trade_id: tid.to_string(),
+        exchange_id: "hyperliquid".to_string(),
+        order_id: "oid-1".to_string(),
+        client_order_id: "shared-cloid".to_string(),
+        account_id: acct.to_string(),
+        symbol: "BTC".to_string(),
+        side: "buy".to_string(),
+        price: px,
+        quantity: 1.0,
+        fee: None,
+        fee_currency: None,
+        timestamp: 1_700_000_000_000,
+    };
+
+    // A3-2 & A4-1: synthetic fill on acct-b must NOT wipe acct-a's local fill in RAM or SQLite.
+    store.record_synthetic_fill("shared-cloid", mk_fill("acct-a", "local:a1", 50_000.0));
+    store.record_synthetic_fill("shared-cloid", mk_fill("acct-b", "local:b1", 51_000.0));
+    db.flush_order_history().expect("flush");
+    let ram_fills: Vec<_> = store
+        .list_fills()
+        .into_iter()
+        .filter(|f| f.client_order_id == "shared-cloid")
+        .collect();
+    assert_eq!(ram_fills.len(), 2, "both accounts' synthetic fills must survive in RAM");
+
+    let db_fills: Vec<_> = db
+        .load_trade_fills(100)
+        .into_iter()
+        .filter(|f| f.client_order_id == "shared-cloid")
+        .collect();
+    assert_eq!(db_fills.len(), 2, "both accounts' synthetic fills must survive in SQLite");
+
+    // A4-1: account-scoped empty purge for acct-a must preserve acct-b's local row in SQLite.
+    db.save_trade_fills_for_accounts("shared-cloid", true, &["acct-a".to_string()], &[]);
+    db.flush_order_history().expect("flush scoped purge");
+    let db_after: Vec<_> = db
+        .load_trade_fills(100)
+        .into_iter()
+        .filter(|f| f.client_order_id == "shared-cloid")
+        .collect();
+    assert_eq!(db_after.len(), 1);
+    assert_eq!(db_after[0].account_id, "acct-b");
+
+    // A3-3: apply_query_with_prev unindexes old order_id when order_id changes.
+    let mut initial = OrderInfo {
+        order_id: "oid-old".to_string(),
+        client_order_id: "cloid-oid-change".to_string(),
+        exchange_id: "hyperliquid".to_string(),
+        account_id: "acct-a".to_string(),
+        symbol: "BTC".to_string(),
+        side: "buy".to_string(),
+        order_type: "limit".to_string(),
+        price: Some(50_000.0),
+        quantity: 1.0,
+        filled_quantity: 0.0,
+        remaining_quantity: 1.0,
+        average_fill_price: None,
+        status: OrderStatus::Open,
+        origin: "manual".to_string(),
+        error: None,
+        reduce_only: false,
+        trigger_px: None,
+        tpsl: None,
+        is_position_tpsl: false,
+        created_at: 1_000,
+        updated_at: 1_000,
+    };
+    store.insert(initial.clone());
+    assert!(store.get_by_account_oid("acct-a", "oid-old").is_some());
+    initial.order_id = "oid-new".to_string();
+    initial.updated_at = 2_000;
+    let _ = store.apply_query_with_prev(&initial);
+    assert!(
+        store.get_by_account_oid("acct-a", "oid-old").is_none(),
+        "stale oid-old should be unindexed"
+    );
+    assert!(store.get_by_account_oid("acct-a", "oid-new").is_some());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

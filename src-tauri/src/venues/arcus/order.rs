@@ -535,29 +535,23 @@ fn check_batch_tpsl_leg(leg: &Value) -> VenueResult<()> {
             &leg.to_string(),
         ));
     }
-    if leg
-        .get("error")
-        .or_else(|| inner.get("error"))
-        .and_then(|e| e.as_str())
-        .is_some_and(|e| !e.is_empty())
-    {
-        return Err(map_place_order_error(
-            reqwest::StatusCode::BAD_REQUEST,
-            &leg.to_string(),
-        ));
-    }
-    if inner
-        .get("rejectReason")
-        .or_else(|| inner.get("rejectionReason"))
-        .or_else(|| leg.get("rejectReason"))
-        .or_else(|| leg.get("rejectionReason"))
-        .and_then(|e| e.as_str())
-        .is_some_and(|e| !e.is_empty())
-    {
-        return Err(map_place_order_error(
-            reqwest::StatusCode::BAD_REQUEST,
-            &leg.to_string(),
-        ));
+    let has_non_empty = |obj: &Value, key: &str| match obj.get(key) {
+        None | Some(Value::Null) | Some(Value::Bool(false)) => false,
+        Some(Value::Number(n)) => {
+            !(n.as_i64() == Some(0) || n.as_u64() == Some(0) || n.as_f64() == Some(0.0))
+        }
+        Some(Value::String(s)) => !s.trim().is_empty(),
+        Some(Value::Array(a)) => !a.is_empty(),
+        Some(Value::Object(m)) => !m.is_empty(),
+        Some(Value::Bool(true)) => true,
+    };
+    for key in ["error", "rejectReason", "rejectionReason"] {
+        if has_non_empty(leg, key) || has_non_empty(inner, key) {
+            return Err(map_place_order_error(
+                reqwest::StatusCode::BAD_REQUEST,
+                &leg.to_string(),
+            ));
+        }
     }
     if let Some(st) = inner
         .get("status")
@@ -1194,10 +1188,7 @@ impl ArcusAdapter {
         let is_taker = matches!(req.order_type.as_str(), "ioc" | "market");
         let (mut tick, mut rounded_dec, mut rounded) =
             align_order_price_for_market(&market, price, side == 0, is_taker)?;
-        if !req.reduce_only
-            && market.mark_price > 0.0
-            && (rounded - market.mark_price).abs() / market.mark_price > 0.10
-        {
+        if exceeds_arcus_mark_deviation(rounded, market.mark_price, req.reduce_only) {
             if !mark_fresh {
                 if let Ok(fresh) = self.refresh_market_row_sync(&req.symbol).await {
                     market = fresh;
@@ -1211,9 +1202,7 @@ impl ArcusAdapter {
                     "归整后价格偏离缓存标记价超过 10%，且实时标记价刷新失败，已拒绝下单".to_string(),
                 ));
             }
-            if market.mark_price > 0.0
-                && (rounded - market.mark_price).abs() / market.mark_price > 0.10
-            {
+            if exceeds_arcus_mark_deviation(rounded, market.mark_price, req.reduce_only) {
                 return Err(VenueError::rejected(
                     "归整后价格偏离标记价超过 10%，无法下单".to_string(),
                 ));
@@ -3118,5 +3107,17 @@ mod tests {
             err_text,
             crate::core::error::VenueError::RateLimited { code: Some(429), .. }
         ));
+    }
+
+    #[test]
+    fn v2_audit_a7_1_check_batch_tpsl_leg_detects_non_string_errors() {
+        let obj_err = serde_json::json!({ "error": { "code": 500, "msg": "internal" } });
+        assert!(super::check_batch_tpsl_leg(&obj_err).is_err());
+
+        let num_reason = serde_json::json!({ "order": { "rejectReason": 42 } });
+        assert!(super::check_batch_tpsl_leg(&num_reason).is_err());
+
+        let ok_leg = serde_json::json!({ "success": true, "error": null, "rejectReason": 0, "status": "OPEN" });
+        assert!(super::check_batch_tpsl_leg(&ok_leg).is_ok());
     }
 }

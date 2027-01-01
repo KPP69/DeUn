@@ -932,10 +932,19 @@ impl ExchangeAdapter for PopdexAdapter {
         self.check_cool_risk_reducing()?;
         let (oid_u128, cloid_bytes, is_trigger, found_in_store) =
             resolve_cancel_target_with_known(&self.orders, &self.account_id, order_id);
+        let trimmed_id = order_id.trim();
+        let cloid_key = sanitize_client_order_id(trimmed_id);
         let target_cloid = self
             .orders
-            .get_by_account_oid(&self.account_id, order_id)
-            .or_else(|| self.orders.get_for_account(&self.account_id, order_id))
+            .get_by_account_oid(&self.account_id, trimmed_id)
+            .or_else(|| self.orders.get_for_account(&self.account_id, trimmed_id))
+            .or_else(|| {
+                if !cloid_key.is_empty() && cloid_key != trimmed_id {
+                    self.orders.get_for_account(&self.account_id, &cloid_key)
+                } else {
+                    None
+                }
+            })
             .map(|o| o.client_order_id);
 
         let calldata = if is_trigger {

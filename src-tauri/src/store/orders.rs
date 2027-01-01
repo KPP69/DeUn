@@ -1616,15 +1616,19 @@ impl OrderStore {
             return;
         }
         let replace_local = fills.iter().any(|f| !f.trade_id.starts_with("local:"));
-        let real_accounts: HashSet<&str> = if replace_local {
-            fills
+        let real_accounts_owned: Vec<String> = if replace_local {
+            let mut v: Vec<String> = fills
                 .iter()
                 .filter(|f| !f.trade_id.starts_with("local:") && !f.account_id.is_empty())
-                .map(|f| f.account_id.as_str())
-                .collect()
+                .map(|f| f.account_id.clone())
+                .collect();
+            v.sort_unstable();
+            v.dedup();
+            v
         } else {
-            HashSet::new()
+            Vec::new()
         };
+        let real_accounts: HashSet<&str> = real_accounts_owned.iter().map(String::as_str).collect();
         let active_cloids = if self.has_fills.load(std::sync::atomic::Ordering::Acquire) {
             let total_rows = self
                 .total_fill_rows
@@ -1694,7 +1698,7 @@ impl OrderStore {
         }
         if !added.is_empty() || (replace_local && removed_local) {
             if let Some(db) = &self.db {
-                db.save_trade_fills(cloid, replace_local, &added);
+                db.save_trade_fills_for_accounts(cloid, replace_local, &real_accounts_owned, &added);
             }
         }
         if let Some(vwap) = real_vwap {
@@ -1777,12 +1781,13 @@ impl OrderStore {
                 };
                 collected.retain(is_valid_fill);
                 let entry = ledger.fills.entry(cloid.to_string()).or_default();
+                let same_account = |e: &TradeInfo| e.account_id.is_empty() || e.account_id == account_id;
                 let had_real = entry
                     .iter()
-                    .any(|e| !e.trade_id.starts_with("local:") && is_valid_fill(e))
+                    .any(|e| same_account(e) && !e.trade_id.starts_with("local:") && is_valid_fill(e))
                     || collected
                         .iter()
-                        .any(|e| !e.trade_id.starts_with("local:") && is_valid_fill(e));
+                        .any(|e| same_account(e) && !e.trade_id.starts_with("local:") && is_valid_fill(e));
                 if had_real {
                     let before = entry.len();
                     entry.retain(|e| {
@@ -1825,16 +1830,22 @@ impl OrderStore {
                             best_local = Some(cand.clone());
                         }
                     };
-                    for e in entry.iter().filter(|e| e.trade_id.starts_with("local:")) {
+                    for e in entry
+                        .iter()
+                        .filter(|e| same_account(e) && e.trade_id.starts_with("local:"))
+                    {
                         consider(e);
                     }
                     for f in &collected {
-                        if f.trade_id.starts_with("local:") {
+                        if same_account(f) && f.trade_id.starts_with("local:") {
                             consider(f);
                         }
                     }
                     let before = entry.len();
-                    entry.retain(|e| !e.trade_id.starts_with("local:"));
+                    entry.retain(|e| {
+                        !e.trade_id.starts_with("local:")
+                            || (!e.account_id.is_empty() && e.account_id != account_id)
+                    });
                     total_rows = total_rows.saturating_sub(before.saturating_sub(entry.len()));
                     if let Some(winner) = best_local {
                         migrated_local.push(winner.clone());
@@ -1844,7 +1855,7 @@ impl OrderStore {
                 }
                 let mut qty_sum = 0.0_f64;
                 let mut notional_sum = 0.0_f64;
-                for f in entry.iter() {
+                for f in entry.iter().filter(|e| same_account(e)) {
                     if f.quantity.is_finite() && f.quantity > 0.0 && f.price.is_finite() && f.price > 0.0 {
                         qty_sum += f.quantity;
                         notional_sum += f.quantity * f.price;
@@ -1861,13 +1872,14 @@ impl OrderStore {
             }
         }
         if let Some(db) = &self.db {
+            let acct_scope = [account_id.to_string()];
             if !migrated_real.is_empty() {
-                db.save_trade_fills(cloid, true, &migrated_real);
+                db.save_trade_fills_for_accounts(cloid, true, &acct_scope, &migrated_real);
             } else if !migrated_local.is_empty() {
-                db.save_trade_fills(cloid, true, &migrated_local);
+                db.save_trade_fills_for_accounts(cloid, true, &acct_scope, &migrated_local);
             }
             for old_key in purged_old_keys {
-                db.save_trade_fills(&old_key, true, &[]);
+                db.save_trade_fills_for_accounts(&old_key, true, &acct_scope, &[]);
             }
             for (old_key, ids) in purged_old_local_ids {
                 db.delete_local_trade_fills(account_id, &old_key, &ids);
@@ -1934,13 +1946,24 @@ impl OrderStore {
                 return;
             }
             let entry = ledger.fills.entry(cloid.to_string()).or_default();
-            if entry.iter().any(|e| !e.trade_id.starts_with("local:")) {
+            if entry.iter().any(|e| {
+                !e.trade_id.starts_with("local:")
+                    && (e.account_id.is_empty()
+                        || fill.account_id.is_empty()
+                        || e.account_id == fill.account_id)
+            }) {
                 return;
             }
             let old_len = entry.len();
-            entry.clear();
+            entry.retain(|e| {
+                !e.trade_id.starts_with("local:")
+                    || (!fill.account_id.is_empty()
+                        && !e.account_id.is_empty()
+                        && e.account_id != fill.account_id)
+            });
+            let removed = old_len.saturating_sub(entry.len());
             entry.push(fill.clone());
-            total_rows = total_rows.saturating_sub(old_len).saturating_add(1);
+            total_rows = total_rows.saturating_sub(removed).saturating_add(1);
             if ledger.fills.len() > MAX_FILL_BUCKETS || total_rows > MAX_FILL_ROWS {
                 if let Some(ref active_ref) = active_cloids {
                     total_rows =
@@ -1958,7 +1981,8 @@ impl OrderStore {
         }
         if stored {
             if let Some(db) = &self.db {
-                db.save_trade_fills(cloid, true, &[fill]);
+                let acct_scope = [fill.account_id.clone()];
+                db.save_trade_fills_for_accounts(cloid, true, &acct_scope, &[fill]);
             }
         }
     }
@@ -2586,11 +2610,17 @@ impl OrderStore {
                         self.clear_unknown_oid(canonical_key);
                     }
                     let newly_terminal = merged.status.is_terminal();
+                    let old_oid_to_unindex = (!prev.order_id.is_empty()
+                        && prev.order_id != merged.order_id)
+                        .then(|| (prev.exchange_id.clone(), prev.account_id.clone(), prev.order_id.clone()));
                     let oid_to_index = (!merged.order_id.is_empty())
                         .then(|| (merged.exchange_id.clone(), merged.account_id.clone(), merged.order_id.clone()));
                     *stored = merged.clone();
                     if newly_terminal {
                         self.push_terminal_order_locked(&mut core, canonical_key);
+                    }
+                    if let Some((old_ex, old_acc, old_oid)) = old_oid_to_unindex {
+                        Self::unindex_oid_if_unused(&mut core, &old_ex, &old_acc, &old_oid);
                     }
                     if let Some((ex, acc, oid)) = oid_to_index {
                         core.index_oid(&ex, &acc, &oid, canonical_key);

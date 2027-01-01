@@ -846,6 +846,12 @@ pub(crate) async fn execute(
             return;
         }
     }
+    if deps
+        .get_or_create_cancel_flag(&inst.id)
+        .load(std::sync::atomic::Ordering::Acquire)
+    {
+        return;
+    }
     {
         let mut guard = deps.spread_guard.lock().unwrap_or_else(|e| e.into_inner());
         guard.record_send(&inst.leg_a.exchange_id, now);
@@ -870,12 +876,6 @@ pub(crate) async fn execute(
                 inst.params.midline_bps,
             )
         });
-    if deps
-        .get_or_create_cancel_flag(&inst.id)
-        .load(std::sync::atomic::Ordering::Acquire)
-    {
-        return;
-    }
     let (ra, rb) = tokio::join!(
         execution::place_order(&deps.exec, to_exec_intent(&inst.leg_a, ia, &origin, is_closing)),
         execution::place_order(&deps.exec, to_exec_intent(&inst.leg_b, ib, &origin, is_closing)),
@@ -1178,6 +1178,10 @@ pub(crate) async fn execute(
                 rem_b: (eff_fill_b - matched).max(0.0),
                 px_a, px_b, now, live_a: &live_a, live_b: &live_b,
             });
+        } else if !is_closing && reconcile_snapshot_ok && !reconcile_recovered && matched > 0.0 {
+            let px_a = blend_px(&ra, reconcile_px_a, false, ia.price, fill_a, rescue_fill_a);
+            let px_b = blend_px(&rb, reconcile_px_b, false, ib.price, fill_b, rescue_fill_b);
+            record_round_open(deps, inst, &ia.side, matched, px_a, px_b, now);
         }
         return;
     }

@@ -1249,8 +1249,13 @@ pub fn analyze_rotation_signals_with_pin(ctx: &RotationSignalCtx<'_>) -> Rotatio
             recv_carry_bps,
             pay_carry_bps,
         );
-        let adj_ev_bps = r.expected_net_bps + settle_adj_bps;
-        if r.has_fresh_book && settle_adj_bps != 0.0 {
+        let has_priced_ev = r.has_fresh_book && r.depth_cost_bps.is_some();
+        let adj_ev_bps = if has_priced_ev {
+            r.expected_net_bps + settle_adj_bps
+        } else {
+            r.expected_net_bps
+        };
+        if has_priced_ev && settle_adj_bps != 0.0 {
             r.expected_net_bps = adj_ev_bps;
             r.net_apr_pct = if h_eval > 0.0 && adj_ev_bps.is_finite() {
                 (adj_ev_bps / h_eval) * 87.60
@@ -1273,7 +1278,7 @@ pub fn analyze_rotation_signals_with_pin(ctx: &RotationSignalCtx<'_>) -> Rotatio
                 }
             }
         }
-        if r.has_fresh_book {
+        if has_priced_ev {
             r.expected_net_usd = (adj_ev_bps / 10_000.0) * r.target_notional_usd.max(0.0);
         }
         let adj_net_apr = if r.tradable && h_eval > 0.0 {

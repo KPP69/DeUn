@@ -1093,10 +1093,11 @@ impl ExchangeAdapter for HyperliquidAdapter {
             )
             .await?;
         if v["status"].as_str() == Some("err") {
-            return Err(VenueError::rejected(format!(
-                "交易所拒绝下单：{}",
-                v["response"].as_str().unwrap_or("未知原因")
-            )));
+            let reason = crate::venues::common::sanitize_http_error_body(
+                v["response"].as_str().unwrap_or("未知原因"),
+                200,
+            );
+            return Err(VenueError::rejected(format!("交易所拒绝下单：{reason}")));
         }
         let statuses = v["response"]["data"]["statuses"]
             .as_array()
@@ -1191,10 +1192,11 @@ impl ExchangeAdapter for HyperliquidAdapter {
             .post_exchange(action_json, &action_mp, nonce, true)
             .await?;
         if v["status"].as_str() == Some("err") {
-            return Err(VenueError::rejected(format!(
-                "交易所拒绝撤单：{}",
-                v["response"].as_str().unwrap_or("未知原因")
-            )));
+            let reason = crate::venues::common::sanitize_http_error_body(
+                v["response"].as_str().unwrap_or("未知原因"),
+                200,
+            );
+            return Err(VenueError::rejected(format!("交易所拒绝撤单：{reason}")));
         }
         let statuses = v["response"]["data"]["statuses"]
             .as_array()
@@ -1210,7 +1212,8 @@ impl ExchangeAdapter for HyperliquidAdapter {
             // "Order was never placed, already canceled, or filled."
             // is a definite answer about the cancel, but NOT about the
             // order: the caller queries the order to find out which.
-            Err(VenueError::rejected(format!("交易所拒绝撤单：{err}")))
+            let safe_err = crate::venues::common::sanitize_http_error_body(err, 200);
+            Err(VenueError::rejected(format!("交易所拒绝撤单：{safe_err}")))
         } else {
             Err(VenueError::UnknownOutcome(
                 "撤单响应状态无法识别，撤单结果未知".to_string(),
@@ -1271,7 +1274,10 @@ impl ExchangeAdapter for HyperliquidAdapter {
             Some("ok") => Ok(()),
             Some("err") => Err(VenueError::rejected(format!(
                 "交易所拒绝设置杠杆：{}",
-                v["response"].as_str().unwrap_or("未知原因")
+                crate::venues::common::sanitize_http_error_body(
+                    v["response"].as_str().unwrap_or("未知原因"),
+                    200,
+                )
             ))),
             _ => Err(VenueError::UnknownOutcome(
                 "设置杠杆响应状态无法识别".to_string(),
@@ -1311,7 +1317,10 @@ impl ExchangeAdapter for HyperliquidAdapter {
             Some("ok") => Ok(()),
             Some("err") => Err(VenueError::rejected(format!(
                 "交易所拒绝划转逐仓保证金：{}",
-                v["response"].as_str().unwrap_or("未知原因")
+                crate::venues::common::sanitize_http_error_body(
+                    v["response"].as_str().unwrap_or("未知原因"),
+                    200,
+                )
             ))),
             _ => Err(VenueError::UnknownOutcome(
                 "划转逐仓保证金响应状态无法识别".to_string(),

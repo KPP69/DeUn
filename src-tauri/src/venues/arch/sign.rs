@@ -76,8 +76,8 @@ impl ArchSigner {
     /// Sign a 32-byte tagged digest with fresh OS randomness (`aux_rand`).
     /// Returns 128 lowercase hex characters (64-byte BIP-340 signature).
     pub(crate) fn try_sign_digest(&self, digest_bytes: &[u8; 32]) -> Result<String, String> {
-        let mut aux_rand = [0u8; 32];
-        rand::rngs::OsRng.fill_bytes(&mut aux_rand);
+        let mut aux_rand = zeroize::Zeroizing::new([0u8; 32]);
+        rand::rngs::OsRng.fill_bytes(&mut *aux_rand);
         self.sign_digest_with_aux(digest_bytes, &aux_rand)
     }
 

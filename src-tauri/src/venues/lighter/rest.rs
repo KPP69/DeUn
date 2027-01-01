@@ -748,7 +748,11 @@ impl LighterAdapter {
             )));
         }
         if !status.is_success() {
-            return Err(super::order::map_order_error(status, &text));
+            let err = super::order::map_order_error(status, &text);
+            if let VenueError::RateLimited { code, .. } = &err {
+                self.cool_down.note(*code, 30);
+            }
+            return Err(err);
         }
         let v: Value = serde_json::from_str(&text).map_err(|e| {
             VenueError::UnknownOutcome(format!(

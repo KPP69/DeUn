@@ -546,4 +546,56 @@ describe("Post-1b6094b 8-agent audit regressions", () => {
     expect(canonicalCloseReasonKey("不平衡重试平仓")).toBe("imbalance_reconcile");
     expect(canonicalCloseReasonKey("外部平仓（策略停用核销）")).toBe("external_flat");
   });
+
+  it("A9-1: computeLockedOrder keeps missing prices at the bottom in ascending sort", async () => {
+    const { computeLockedOrder } = await import("../pages/DataPage");
+    const markets = [
+      { exchangeId: "a", symbol: "BTC", markPx: null, bidPx: null, askPx: null },
+      { exchangeId: "b", symbol: "BTC", markPx: 50000, bidPx: null, askPx: null },
+      { exchangeId: "c", symbol: "BTC", markPx: 49000, bidPx: null, askPx: null },
+    ] as never[];
+    expect(computeLockedOrder(markets, {}, "asc").keys).toEqual(["c:BTC", "b:BTC", "a:BTC"]);
+    expect(computeLockedOrder(markets, {}, "desc").keys).toEqual(["b:BTC", "c:BTC", "a:BTC"]);
+  });
+
+  it("A9-2: summarizeAccounts ignores zero-qty positions so sibling shared-wallet positions are not shadowed", async () => {
+    const { summarizeAccounts } = await import("../pages/AccountPage");
+    const accounts = [
+      { id: "acc-1", adapterId: "hyperliquid", name: "HL-1" },
+      { id: "acc-2", adapterId: "hyperliquid", name: "HL-2" },
+    ] as never[];
+    const live = {
+      "acc-1": {
+        accountId: "acc-1",
+        status: "connected",
+        equityUsd: 1000,
+        availableUsd: 800,
+        pnlUsd: 0,
+        currency: "USDC",
+        walletKey: "0xShared",
+        positions: [{ symbol: "BTC", side: "long", qty: 0, entryPrice: 0, markPrice: 50000, unrealizedPnl: 0 }],
+      },
+      "acc-2": {
+        accountId: "acc-2",
+        status: "connected",
+        equityUsd: 1000,
+        availableUsd: 800,
+        pnlUsd: 15,
+        currency: "USDC",
+        walletKey: "0xShared",
+        positions: [{ symbol: "BTC", side: "long", qty: 0.25, entryPrice: 49000, markPrice: 50000, unrealizedPnl: 250 }],
+      },
+    } as never;
+    const summary = summarizeAccounts(accounts, live);
+    expect(summary.positionCount).toBe(1);
+  });
+
+  it("A10-1: closeReasonTone normalizes legacy Chinese orphan/imbalance/retry reasons to warn", async () => {
+    const { closeReasonTone } = await import("../components/trading/StrategyRecordsSection");
+    expect(closeReasonTone("孤儿单补平")).toBe("warn");
+    expect(closeReasonTone("单腿回滚平仓")).toBe("warn");
+    expect(closeReasonTone("不平衡重试平仓")).toBe("warn");
+    expect(closeReasonTone("触及平仓走廊")).toBe("down");
+    expect(closeReasonTone("浮盈止盈平仓")).toBe("up");
+  });
 });

@@ -491,11 +491,7 @@ pub(crate) fn parse_fill_item(
         .unwrap_or_else(|| if order_id.is_empty() { String::new() } else { format!("{account_id}:oid:{order_id}") });
 
     Some(TradeInfo {
-        trade_id: if trade_id.is_empty() {
-            format!("popdex-{order_id}-{timestamp}")
-        } else {
-            trade_id
-        },
+        trade_id,
         order_id,
         client_order_id,
         account_id: account_id.to_string(),

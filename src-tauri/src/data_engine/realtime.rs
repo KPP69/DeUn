@@ -1453,6 +1453,7 @@ impl RealtimeEngine {
                         }
                         MuxCmd::Unsubscribe(sym) => {
                             sub_err_backoff.remove(&sym);
+                            last_resubscribe_at.remove(&sym);
                             if pending_dynamic_set.remove(&sym) {
                                 pending_dynamic_subs.retain(|s| s != &sym);
                             }

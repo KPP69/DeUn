@@ -345,7 +345,11 @@ pub fn generate_cloid() -> String {
 /// Decode and validate an EVM agent private key (64 hex chars, optional 0x prefix,
 /// valid non-zero secp256k1 scalar < N). Shared by Hyperliquid/Entropy.
 pub fn decode_agent_secret(hex_str: &str) -> Result<zeroize::Zeroizing<[u8; 32]>, String> {
-    let s = hex_str.strip_prefix("0x").unwrap_or(hex_str);
+    let trimmed = hex_str.trim();
+    let s = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+        .unwrap_or(trimmed);
     let bytes = zeroize::Zeroizing::new(
         hex::decode(s).map_err(|_| "Agent 钱包私钥格式不正确（应为 64 位十六进制）".to_string())?,
     );

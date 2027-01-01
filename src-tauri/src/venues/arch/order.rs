@@ -140,6 +140,9 @@ pub(crate) fn map_arch_http_error(status: reqwest::StatusCode, body: &str) -> Ve
     if code >= 500 {
         return VenueError::UnknownOutcome(format!("Arch 服务异常（HTTP {code}）：{label}"));
     }
+    if matches!(code, 408 | 409 | 425) {
+        return VenueError::UnknownOutcome(format!("Arch 请求结果未知（HTTP {code}）：{label}"));
+    }
 
     let refusal_labels = [
         "insufficient_margin",
@@ -197,19 +200,46 @@ pub(crate) fn check_arch_http_200_error(v: &Value, path: &str) -> VenueResult<()
                 continue;
             }
             if key == "reason" {
+                // Valid order lifecycle statuses (including IOC partial-fill + cancel/expire)
+                // carry informational `reason` fields (e.g. `immediate_or_cancel`) that must be
+                // interpreted by `parse_place_order_response` / order query parsers, not rejected here.
+                let has_valid_order_status = v
+                    .get("status")
+                    .and_then(|s| s.as_str())
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .is_some_and(|st| {
+                        matches!(
+                            st.as_str(),
+                            "filled"
+                                | "partially_filled"
+                                | "resting"
+                                | "open"
+                                | "placed"
+                                | "accepted"
+                                | "triggered"
+                                | "cancelled"
+                                | "canceled"
+                                | "expired"
+                        )
+                    });
                 let lower = msg.to_ascii_lowercase();
-                if matches!(
-                    lower.as_str(),
-                    "filled"
-                        | "ok"
-                        | "accepted"
-                        | "success"
-                        | "open"
-                        | "resting"
-                        | "placed"
-                        | "triggered"
-                        | "partially_filled"
-                ) {
+                if has_valid_order_status
+                    || matches!(
+                        lower.as_str(),
+                        "filled"
+                            | "ok"
+                            | "accepted"
+                            | "success"
+                            | "open"
+                            | "resting"
+                            | "placed"
+                            | "triggered"
+                            | "partially_filled"
+                            | "cancelled"
+                            | "canceled"
+                            | "expired"
+                    )
+                {
                     continue;
                 }
             }
@@ -1501,5 +1531,52 @@ mod tests {
         assert!((order.filled_quantity - 1.0).abs() < 1e-9);
         assert_eq!(order.average_fill_price, Some(89_980.0));
         assert_eq!(order.status, OrderStatus::Filled);
+    }
+
+    #[test]
+    fn v2_audit_a6_2_and_a8_2_arch_http_200_cancel_reason_and_409_unknown_outcome() {
+        // A6-2: Valid cancelled/expired order responses carrying informational cancel `reason`
+        // must pass `check_arch_http_200_error` so `parse_place_order_response` / order queries
+        // can preserve IOC partial fills or cancelled status.
+        let ioc_partial = serde_json::json!({
+            "status": "cancelled",
+            "reason": "immediate_or_cancel",
+            "filled": "0.5"
+        });
+        assert!(check_arch_http_200_error(&ioc_partial, "/v2/orders").is_ok());
+
+        let expired = serde_json::json!({
+            "status": "expired",
+            "reason": "time_in_force_expired"
+        });
+        assert!(check_arch_http_200_error(&expired, "/v2/orders/by-nonce").is_ok());
+
+        // Real rejections (without valid order status or with status="rejected") must still fail.
+        let rejected = serde_json::json!({
+            "status": "rejected",
+            "reason": "insufficient_margin"
+        });
+        assert!(matches!(
+            check_arch_http_200_error(&rejected, "/v2/orders"),
+            Err(VenueError::Rejected { .. })
+        ));
+        let bare_err = serde_json::json!({ "reason": "insufficient_margin" });
+        assert!(matches!(
+            check_arch_http_200_error(&bare_err, "/v2/orders"),
+            Err(VenueError::Rejected { .. })
+        ));
+
+        // A8-2: HTTP 408/409/425 must stay UnknownOutcome even if body matches a refusal label.
+        for status in [
+            reqwest::StatusCode::REQUEST_TIMEOUT,
+            reqwest::StatusCode::CONFLICT,
+            reqwest::StatusCode::TOO_EARLY,
+        ] {
+            let err = map_arch_http_error(status, r#"{"reason":"insufficient_margin"}"#);
+            assert!(
+                matches!(err, VenueError::UnknownOutcome(_)),
+                "HTTP {status} must map to UnknownOutcome, got {err:?}"
+            );
+        }
     }
 }

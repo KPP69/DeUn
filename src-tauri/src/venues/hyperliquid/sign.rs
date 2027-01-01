@@ -8,46 +8,9 @@ use super::{HyperliquidAdapter, HL_EXCHANGE_URL};
 use crate::core::error::VenueError;
 use crate::venues::hyperliquid::signing::{self, Mp};
 
-/// Boundary-aware numeric token match (matching `crate::core::error::contains_code_token`),
-/// so `"418"` / `"429"` do not falsely match longer numeric literals.
-fn contains_code_token(haystack: &str, code: &str) -> bool {
-    let bytes = haystack.as_bytes();
-    let code_bytes = code.as_bytes();
-    if code_bytes.is_empty() || code_bytes.len() > bytes.len() {
-        return false;
-    }
-    let starts_with_digit = code_bytes[0].is_ascii_digit();
-    let mut i = 0usize;
-    while let Some(rel) = haystack[i..].find(code) {
-        let start = i + rel;
-        let end = start + code_bytes.len();
-        let left_ok = if start == 0 {
-            true
-        } else {
-            let prev = bytes[start - 1];
-            if starts_with_digit {
-                !prev.is_ascii_alphanumeric() && prev != b'.' && prev != b'-'
-            } else {
-                !prev.is_ascii_alphanumeric()
-            }
-        };
-        let right_ok = if end >= bytes.len() {
-            true
-        } else {
-            let next = bytes[end];
-            !next.is_ascii_alphanumeric()
-                && !(next == b'.' && bytes.get(end + 1).is_some_and(|b| b.is_ascii_digit()))
-        };
-        if left_ok && right_ok {
-            return true;
-        }
-        i = start + 1;
-    }
-    false
-}
-
 /// Returns `Some(418)` or `Some(429)` when a Hyperliquid WS RPC error payload indicates rate limiting.
 pub(crate) fn rate_limit_code(msg: &str) -> Option<i64> {
+    use crate::core::error::contains_code_token;
     let lower = msg.to_ascii_lowercase();
     if contains_code_token(&lower, "418") {
         Some(418)
@@ -146,11 +109,18 @@ impl HyperliquidAdapter {
                 Ok(data) => {
                     let resp = &data["response"];
                     if resp["type"].as_str() == Some("error") {
-                        let msg = resp["payload"]
+                        let raw_msg = resp["payload"]
                             .as_str()
-                            .unwrap_or("Hyperliquid WS 请求被拒")
-                            .to_string();
-                        if let Some(code) = rate_limit_code(&msg) {
+                            .map(str::to_string)
+                            .unwrap_or_else(|| {
+                                if resp["payload"].is_null() {
+                                    "Hyperliquid WS 请求被拒".to_string()
+                                } else {
+                                    resp["payload"].to_string()
+                                }
+                            });
+                        let msg = crate::venues::common::sanitize_http_error_body(&raw_msg, 200);
+                        if let Some(code) = rate_limit_code(&raw_msg) {
                             let secs = if code == 418 { 120 } else { 30 };
                             self.cool_down.note(Some(code), secs);
                             return Err(VenueError::RateLimited {

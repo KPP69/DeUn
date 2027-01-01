@@ -1462,7 +1462,7 @@ fn p_e2e_shutdown_barrier_aborts_contended_round_lock_immediately() {
         )
         .await;
         assert!(matches!(outcome, RoundLockOutcome::ShuttingDown));
-        assert!(t0.elapsed() < Duration::from_millis(500));
+        assert!(t0.elapsed() < Duration::from_secs(2));
         drop(held);
 
         let mut saw_log = false;

@@ -323,37 +323,44 @@ fn tpsl_of(v: &Value) -> Option<String> {
 /// other 4xx → Rejected; 5xx → Transport.
 pub fn map_order_error(status: reqwest::StatusCode, body: &str) -> VenueError {
     let v: Value = serde_json::from_str(body).unwrap_or(Value::Null);
-    let msg = v["message"]
+    let raw_msg = v["message"]
         .as_str()
         .or_else(|| v["error"].as_str())
-        .unwrap_or("")
-        .to_string();
+        .unwrap_or("");
+    let safe_msg = if raw_msg.trim().is_empty() {
+        String::new()
+    } else {
+        crate::venues::common::sanitize_http_error_body(raw_msg, 200)
+    };
     let code = v.get("code").and_then(|c| c.as_i64());
-    match status.as_u16() {
-        418 | 429 => VenueError::RateLimited {
+    let lower_msg = raw_msg.to_ascii_lowercase();
+    let is_rate_limited = matches!(status.as_u16(), 418 | 429)
+        || code == Some(23000)
+        || lower_msg.contains("rate limit")
+        || lower_msg.contains("too many requests");
+    if is_rate_limited {
+        return VenueError::RateLimited {
             code: code.or(Some(i64::from(status.as_u16()))),
-            msg: if msg.is_empty() {
+            msg: if safe_msg.is_empty() {
                 "请求过于频繁".to_string()
             } else {
-                msg
+                safe_msg
             },
-        },
+        };
+    }
+    let detail = if safe_msg.is_empty() {
+        crate::venues::common::sanitize_http_error_body(body, 200)
+    } else {
+        safe_msg
+    };
+    match status.as_u16() {
         408 | 409 | 425 => VenueError::UnknownOutcome(format!(
-            "Lighter 接口返回不确定状态 HTTP {}：{}",
+            "Lighter 接口返回不确定状态 HTTP {}：{detail}",
             status.as_u16(),
-            if msg.is_empty() {
-                crate::venues::common::sanitize_http_error_body(body, 200)
-            } else {
-                msg
-            }
         )),
         _ if status.is_client_error() => VenueError::Rejected {
             code: code.or(Some(i64::from(status.as_u16()))),
-            msg: if msg.is_empty() {
-                crate::venues::common::sanitize_http_error_body(body, 200)
-            } else {
-                msg
-            },
+            msg: detail,
         },
         _ => VenueError::transport(format!("Lighter 接口返回 HTTP {status}")),
     }
@@ -696,10 +703,9 @@ impl LighterAdapter {
         None
     }
 
-    /// Place one order: precision → integer amounts → nonce →
-    /// sign → sendTx → (best-effort) resolve the order index.
-    /// Trigger orders are rejected: the Lighter trigger variants
-    /// (stop-loss / take-profit) are not wired to this entry.
+    /// Place one order (regular limit/IOC/market or TP/SL trigger):
+    /// precision → integer amounts → nonce → sign → sendTx →
+    /// (best-effort) resolve the order index.
     pub(crate) async fn place_order_lighter(&self, req: OrderRequest) -> VenueResult<Order> {
         if req.reduce_only {
             self.check_cool_risk_reducing()?;
@@ -1045,6 +1051,7 @@ impl LighterAdapter {
         if symbol.is_empty() {
             return Err(VenueError::rejected("撤单缺少标的".to_string()));
         }
+        let order_id = order_id.trim();
         let cancel_index: i64 = if order_id.starts_with("0x") {
             match sign::cloid_to_client_order_index(order_id) {
                 Some(idx) => idx,
@@ -1319,6 +1326,7 @@ impl LighterAdapter {
             super::rest::RequestPriority::Safety => self.check_cool_risk_reducing()?,
             super::rest::RequestPriority::Normal => self.check_cool()?,
         }
+        let cloid = cloid.trim();
         let client_order_index = sign::cloid_to_client_order_index(cloid)
             .ok_or_else(|| VenueError::rejected(UNKNOWN_OID.to_string()))?;
         let v = self
@@ -1451,6 +1459,7 @@ impl LighterAdapter {
             .iter()
             .filter(|f| id_str(&f["ask_id"]) == oid_str || id_str(&f["bid_id"]) == oid_str)
             .map(|f| parse_trade(f, &info))
+            .filter(|t| t.quantity.is_finite() && t.quantity > 0.0)
             .collect())
     }
 

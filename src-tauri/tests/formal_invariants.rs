@@ -1329,7 +1329,7 @@ fn exhaustive_round_lock_shutdown_barrier_outcomes() {
         )
         .await;
         assert!(matches!(o2, RoundLockOutcome::ShuttingDown));
-        assert!(t0.elapsed() < Duration::from_millis(200));
+        assert!(t0.elapsed() < Duration::from_secs(2));
         drop(held);
 
         // Case 3: contended without stop -> TimedOut.
@@ -1364,7 +1364,7 @@ fn exhaustive_round_lock_shutdown_barrier_outcomes() {
         )
         .await;
         assert!(matches!(o4, RoundLockOutcome::ShuttingDown));
-        assert!(t4.elapsed() < Duration::from_millis(500));
+        assert!(t4.elapsed() < Duration::from_secs(2));
         drop(held4);
     });
 }

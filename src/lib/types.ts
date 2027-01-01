@@ -329,7 +329,7 @@ export type ArbiterCandidate = Omit<
   rProfit: number | null;
 };
 
-export type PairArbiterReport = Omit<GeneratedPairArbiterReport, "rows" | "tierDRows"> & {
+type PairArbiterReport = Omit<GeneratedPairArbiterReport, "rows" | "tierDRows"> & {
   rows: ArbiterCandidate[];
   tierDRows: ArbiterCandidate[];
 };

@@ -288,9 +288,14 @@ impl HyperliquidAdapter {
                 self.note_ws_heartbeat();
             }
             "error" => {
+                let raw = v["data"]
+                    .as_str()
+                    .map(str::to_string)
+                    .unwrap_or_else(|| v["data"].to_string());
+                let safe = crate::venues::common::sanitize_http_error_body(&raw, 200);
                 self.log(
                     "error",
-                    format!("[私有 WS] {} 报错：{}", self.account_tag(), v["data"]),
+                    format!("[私有 WS] {} 报错：{}", self.account_tag(), safe),
                 );
             }
             _ => {}

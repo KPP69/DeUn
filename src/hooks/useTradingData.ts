@@ -1,4 +1,5 @@
-import { dedupeLivePositions } from "../lib/positions";
+import { dedupeLivePositions, type PositionRow } from "../lib/positions";
+export type { PositionRow };
 import { displaySymbol } from "../lib/symbol";
 import { fmtPrice, fmtQty } from "../lib/format";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -203,18 +204,6 @@ export function applyOrderUpdates(
   }
   return { records, openOrders };
 }
-
-export type PositionRow = {
-  accountId: string;
-  adapterId: string;
-  symbol: string;
-  side: string;
-  qty: number;
-  entryPrice: number;
-  markPrice: number;
-  unrealizedPnl: number;
-  currency: string;
-};
 
 /** The close confirmation's frozen snapshot (price included). */
 export type CloseTarget = {

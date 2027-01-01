@@ -488,7 +488,6 @@ pub struct RunnerDeps {
     pub states: Arc<Mutex<HashMap<String, SpreadState>>>,
     /// Premium recorder (calibration): per-pair minute aggregations.
     pub recorder: RecorderState,
-    /// Instant instances currently executing a maker-hedge cycle.
     /// Active open trade rounds for `strategy_records` PnL tracking.
     pub open_rounds: Arc<Mutex<HashMap<String, OpenRound>>>,
     /// Graceful shutdown barrier (drained on `RunEvent::Exit`).

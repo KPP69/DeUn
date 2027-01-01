@@ -4387,7 +4387,7 @@ async fn run_close(
                         has_orphan_rollback: orphan_rollback.is_some(),
                         has_closed_tranches: has_closed_tranches(state)
                             || (state.closed_tranche_fee_usd.is_finite()
-                                && state.closed_tranche_fee_usd > 0.0),
+                                && state.closed_tranche_fee_usd != 0.0),
                     });
                     let close_price_pnl = compute_leg_realized_price_pnl(
                         legs.qty_a, entry_px_a, avg_px_a, legs.qty_b, entry_px_b, avg_px_b,
@@ -4666,7 +4666,7 @@ async fn run_close(
             let (s_next, _) = step(
                 state,
                 RotationEvent::ImbalanceDetected {
-                    now_ms: now_ms(),
+                    now_ms: now,
                     reason,
                 },
                 params,
