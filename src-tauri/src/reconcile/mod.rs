@@ -866,12 +866,20 @@ pub async fn confirm_order_after_submit_at(
     ) -> OrderInfo {
         if settled.filled_quantity.is_finite() && settled.filled_quantity > 0.0 {
             if settled.average_fill_price.is_none() {
-                if let Some(vwap) = orders.real_fill_vwap(&settled.client_order_id) {
+                if let Some(vwap) = orders.real_fill_vwap_if_covered_for_account(
+                    &settled.account_id,
+                    &settled.client_order_id,
+                    settled.filled_quantity,
+                ) {
                     settled.average_fill_price = Some(vwap);
                     orders.apply_query(&settled);
                 } else {
                     tokio::time::sleep(Duration::from_millis(FILL_PX_WAIT_MS)).await;
-                    if let Some(vwap) = orders.real_fill_vwap(&settled.client_order_id) {
+                    if let Some(vwap) = orders.real_fill_vwap_if_covered_for_account(
+                        &settled.account_id,
+                        &settled.client_order_id,
+                        settled.filled_quantity,
+                    ) {
                         settled.average_fill_price = Some(vwap);
                         orders.apply_query(&settled);
                     } else if let Ok(fills) = tokio::time::timeout(
@@ -883,7 +891,19 @@ pub async fn confirm_order_after_submit_at(
                     {
                         if !fills.is_empty() {
                             orders.record_fills(&settled.client_order_id, fills);
-                            if let Some(vwap) = orders.real_fill_vwap(&settled.client_order_id) {
+                            if let Some(vwap) = orders
+                                .real_fill_vwap_if_covered_for_account(
+                                    &settled.account_id,
+                                    &settled.client_order_id,
+                                    settled.filled_quantity,
+                                )
+                                .or_else(|| {
+                                    orders.real_fill_vwap_for_account(
+                                        &settled.account_id,
+                                        &settled.client_order_id,
+                                    )
+                                })
+                            {
                                 settled.average_fill_price = Some(vwap);
                                 orders.apply_query(&settled);
                             }

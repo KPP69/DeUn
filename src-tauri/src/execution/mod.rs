@@ -1120,7 +1120,13 @@ pub async fn place_order(deps: &ExecDeps, mut intent: PlaceIntent) -> Result<Ord
                         raw_fill_qty
                     };
                     let resolved_avg = positive_finite_price(order.average_fill_price)
-                        .or_else(|| deps.orders.real_fill_vwap(&cloid));
+                        .or_else(|| {
+                            deps.orders.real_fill_vwap_if_covered_for_account(
+                                &info.account_id,
+                                &cloid,
+                                fill_qty,
+                            )
+                        });
                     if fill_qty > 0.0 {
                         info.filled_quantity = fill_qty;
                         info.average_fill_price = resolved_avg;
@@ -1144,7 +1150,13 @@ pub async fn place_order(deps: &ExecDeps, mut intent: PlaceIntent) -> Result<Ord
                     };
                     let resolved_avg = if filled > 0.0 {
                         let avg = positive_finite_price(order.average_fill_price)
-                            .or_else(|| deps.orders.real_fill_vwap(&cloid));
+                            .or_else(|| {
+                                deps.orders.real_fill_vwap_if_covered_for_account(
+                                    &info.account_id,
+                                    &cloid,
+                                    filled,
+                                )
+                            });
                         info.filled_quantity = filled;
                         info.average_fill_price = avg;
                         info.remaining_quantity = if other.is_terminal() { 0.0 } else { (info.quantity - filled).max(0.0) };
@@ -2364,7 +2376,13 @@ pub async fn place_position_tpsl_pair(
         };
         if fill_qty > 0.0 {
             let resolved_avg = positive_finite_price(info.average_fill_price)
-                .or_else(|| deps.orders.real_fill_vwap(&info.client_order_id));
+                .or_else(|| {
+                    deps.orders.real_fill_vwap_if_covered_for_account(
+                        &info.account_id,
+                        &info.client_order_id,
+                        fill_qty,
+                    )
+                });
             info.filled_quantity = fill_qty;
             info.average_fill_price = resolved_avg;
             info.remaining_quantity = if info.status == OrderStatus::Filled { 0.0 } else { (info.quantity - fill_qty).max(0.0) };
@@ -2668,7 +2686,11 @@ pub async fn cancel_order(
                 {
                     if updated.filled_quantity.is_finite() && updated.filled_quantity > 0.0 {
                         if updated.average_fill_price.is_none() {
-                            if let Some(vwap) = deps.orders.real_fill_vwap(&updated.client_order_id) {
+                            if let Some(vwap) = deps.orders.real_fill_vwap_if_covered_for_account(
+                                &updated.account_id,
+                                &updated.client_order_id,
+                                updated.filled_quantity,
+                            ) {
                                 updated.average_fill_price = Some(vwap);
                                 deps.orders.apply_query(&updated);
                             } else if let Ok(fills) = tokio::time::timeout(
@@ -2683,7 +2705,20 @@ pub async fn cancel_order(
                             {
                                 if !fills.is_empty() {
                                     deps.orders.record_fills(&updated.client_order_id, fills);
-                                    if let Some(vwap) = deps.orders.real_fill_vwap(&updated.client_order_id) {
+                                    if let Some(vwap) = deps
+                                        .orders
+                                        .real_fill_vwap_if_covered_for_account(
+                                            &updated.account_id,
+                                            &updated.client_order_id,
+                                            updated.filled_quantity,
+                                        )
+                                        .or_else(|| {
+                                            deps.orders.real_fill_vwap_for_account(
+                                                &updated.account_id,
+                                                &updated.client_order_id,
+                                            )
+                                        })
+                                    {
                                         updated.average_fill_price = Some(vwap);
                                         deps.orders.apply_query(&updated);
                                     }

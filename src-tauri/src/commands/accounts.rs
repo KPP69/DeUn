@@ -103,8 +103,14 @@ async fn connect_account_inner(
     state: Arc<AppState>,
     id: String,
 ) -> Result<crate::core::types::AccountLive, String> {
+    if state.runner_shutdown.is_stopping() {
+        return Err("应用正在退出".to_string());
+    }
     let _lc_guard = LifecycleGuard::acquire(&id).await;
     let res = async {
+        if state.runner_shutdown.is_stopping() {
+            return Err("应用正在退出".to_string());
+        }
         if state.sync.is_running(&id) {
             if let Some(live) = state
                 .sync
@@ -179,7 +185,15 @@ async fn connect_account_inner(
                 return Err("账户连接超时（15 秒）".to_string());
             }
         }
+        if state.runner_shutdown.is_stopping() {
+            let _ = adapter.disconnect().await;
+            return Err("应用正在退出".to_string());
+        }
         state.sync.insert(id.clone(), adapter.clone());
+        if state.runner_shutdown.is_stopping() {
+            stop_account_sync_parts_locked(&state.sync, &state.bus, &id).await;
+            return Err("应用正在退出".to_string());
+        }
         // The account may have been deleted while the connect was in flight:
         // re-check the row before spawning the run loop, or a deleted account
         // would keep syncing with no DB row behind it.
@@ -199,6 +213,10 @@ async fn connect_account_inner(
             a.run().await;
         });
         state.sync.register_task(id.clone(), handle);
+        if state.runner_shutdown.is_stopping() {
+            stop_account_sync_parts_locked(&state.sync, &state.bus, &id).await;
+            return Err("应用正在退出".to_string());
+        }
         // The account may have been deleted between the DB re-check and the
         // spawn: if it is gone now, abort the just-spawned task at once
         // instead of leaving an orphaned poll loop (and its credentials)

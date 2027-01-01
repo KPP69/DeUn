@@ -181,11 +181,16 @@ impl PopdexAdapter {
                     let rest_ok = self.rest_ok.load(std::sync::atomic::Ordering::SeqCst);
                     let latency_ms = crate::venues::common::latency_ms_from(&self.last_rest_rtt);
                     self.patch_ws_balance_live(rest_ok, |map, meta| {
-                        if !self.reconcile.accept_snapshot(&self.account_id, recv) {
+                        // PopDEX WS `position` pushes are single-symbol incremental frames, NOT
+                        // full-account snapshots: guard read-only against clobbering newer
+                        // fill-derived positions without advancing full-snapshot watermarks.
+                        if self
+                            .reconcile
+                            .last_fill_at(&self.account_id)
+                            .is_some_and(|fill_at| recv < fill_at)
+                        {
                             return crate::venues::common::WsLivePatch::Skip;
                         }
-                        self.reconcile.note_ws_position_snapshot(&self.account_id, recv);
-                        self.orders.note_snapshot(&self.account_id, recv);
                         let (eq, avail, pnl_sum, positions) = {
                             let mut snap = crate::core::util::lock_recover(&self.snapshot);
                             for upd in &parsed {
@@ -681,4 +686,43 @@ mod tests {
             "fill-derived qty 1.0 must not be overwritten by stale snapshot"
         );
     }
+    #[test]
+    fn f3_popdex_incremental_ws_position_does_not_reject_earlier_rest_snapshot() {
+        use crate::venues::ExchangeAdapter;
+        let adapter = test_adapter();
+        assert!(
+            !adapter.ws_pushes_position_snapshots(),
+            "PopDEX WS position push is single-symbol incremental, not a full account snapshot"
+        );
+
+        // Simulate a REST full-account snapshot that started BEFORE the WS position frame arrived.
+        let rest_start = std::time::Instant::now() - std::time::Duration::from_millis(50);
+
+        let ws_frame = serde_json::json!({
+            "arg": { "walletId": adapter.wallet_hex, "topic": "position" },
+            "data": [{
+                "category": "Futures",
+                "symbol": "BTCUSDT",
+                "holdQty": "0.5",
+                "positionSide": "Long",
+                "avgOpenPrice": "90000",
+                "markPrice": "90100",
+                "unPnl": "50.0",
+                "liquidationPrice": "80000",
+                "initialMargin": "4500",
+                "symbolLeverage": "10",
+                "marginMode": "Cross"
+            }]
+        })
+        .to_string();
+        adapter.on_ws_text(&ws_frame).expect("ws incremental position ok");
+
+        // The incremental WS frame MUST NOT have advanced the full-snapshot watermark,
+        // so the concurrent REST full snapshot started at `rest_start` must still be accepted.
+        assert!(
+            adapter.reconcile.accept_snapshot(&adapter.account_id, rest_start),
+            "PopDEX incremental WS position frame must not advance full-snapshot watermark"
+        );
+    }
+
 }

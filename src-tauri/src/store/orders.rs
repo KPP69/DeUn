@@ -891,7 +891,14 @@ impl OrderStore {
                 ledger
                     .fills
                     .get(client_order_id)
-                    .is_some_and(|trades| trades.iter().any(|t| !t.trade_id.starts_with("local:")))
+                    .is_some_and(|trades| {
+                        trades.iter().any(|t| {
+                            !t.trade_id.starts_with("local:")
+                                && (cur.account_id.is_empty()
+                                    || t.account_id.is_empty()
+                                    || t.account_id == cur.account_id)
+                        })
+                    })
             };
             if has_real_fill {
                 return None;
@@ -960,7 +967,12 @@ impl OrderStore {
                                 .fills
                                 .get(client_order_id)
                                 .is_some_and(|trades| {
-                                    trades.iter().any(|t| !t.trade_id.starts_with("local:"))
+                                    trades.iter().any(|t| {
+                                        !t.trade_id.starts_with("local:")
+                                            && (cur.account_id.is_empty()
+                                                || t.account_id.is_empty()
+                                                || t.account_id == cur.account_id)
+                                    })
                                 })
                         };
                         if has_real_fill {
@@ -1515,16 +1527,30 @@ impl OrderStore {
         }
     }
 
-    fn backfill_vwap_and_notify(&self, cloid: &str, vwap: f64) {
-        if !vwap.is_finite() || vwap <= 0.0 {
-            return;
-        }
+    fn backfill_vwap_and_notify(&self, cloid: &str) {
         let updated = {
             let mut core = crate::core::util::write_recover(&self.core);
             core.orders.get_mut(cloid).and_then(|o| {
+                let (vwap, covered_qty) = {
+                    let ledger = crate::core::util::read_recover(&self.fills);
+                    let entry = ledger.fills.get(cloid)?;
+                    vwap_and_qty_of_real_fills(entry, Some(&o.account_id))?
+                };
+                if !vwap.is_finite() || vwap <= 0.0 || !covered_qty.is_finite() || covered_qty <= 0.0 {
+                    return None;
+                }
+                let needs_px = o
+                    .average_fill_price
+                    .is_none_or(|p| !p.is_finite() || p <= 0.0);
+                let fully_covered = o.filled_quantity.is_finite()
+                    && o.filled_quantity > 0.0
+                    && covered_qty + 1e-9 >= o.filled_quantity * 0.999;
+                if !needs_px && !fully_covered {
+                    return None;
+                }
                 let changed = o
                     .average_fill_price
-                    .map(|prev| (prev - vwap).abs() > 1e-12)
+                    .map(|prev| !prev.is_finite() || prev <= 0.0 || (prev - vwap).abs() > 1e-12)
                     .unwrap_or(true);
                 if changed {
                     o.average_fill_price = Some(vwap);
@@ -1645,7 +1671,7 @@ impl OrderStore {
         };
         let mut added = Vec::new();
         let mut removed_local = false;
-        let mut real_vwap: Option<f64> = None;
+        let mut should_backfill_vwap = false;
         let mut needs_deferred_prune = false;
         {
             let mut ledger = crate::core::util::write_recover(&self.fills);
@@ -1680,7 +1706,7 @@ impl OrderStore {
                 }
             }
             if always_compute_vwap || replace_local {
-                real_vwap = vwap_of_real_fills(entry);
+                should_backfill_vwap = true;
             }
             if ledger.fills.len() > MAX_FILL_BUCKETS || total_rows > MAX_FILL_ROWS {
                 if let Some(ref active_ref) = active_cloids {
@@ -1701,8 +1727,8 @@ impl OrderStore {
                 db.save_trade_fills_for_accounts(cloid, replace_local, &real_accounts_owned, &added);
             }
         }
-        if let Some(vwap) = real_vwap {
-            self.backfill_vwap_and_notify(cloid, vwap);
+        if should_backfill_vwap {
+            self.backfill_vwap_and_notify(cloid);
         }
     }
 
@@ -1994,25 +2020,45 @@ impl OrderStore {
         vwap_of_real_fills(entry)
     }
 
+    /// Volume-weighted average price of real (non-synthetic) fills for `cloid`, scoped to `account_id`.
+    pub fn real_fill_vwap_for_account(&self, account_id: &str, cloid: &str) -> Option<f64> {
+        let ledger = crate::core::util::read_recover(&self.fills);
+        let entry = ledger.fills.get(cloid)?;
+        vwap_and_qty_of_real_fills(entry, Some(account_id)).map(|(vwap, _)| vwap)
+    }
+
     /// Volume-weighted average price of real (non-synthetic) fills for `cloid` ONLY when
     /// the cached real fills cover at least `expected_qty * 0.999` (prevents partial WS fills
     /// from masking a newer full REST fill VWAP).
     pub fn real_fill_vwap_if_covered(&self, cloid: &str, expected_qty: f64) -> Option<f64> {
+        if !expected_qty.is_finite() || expected_qty <= 0.0 {
+            return None;
+        }
         let ledger = crate::core::util::read_recover(&self.fills);
         let entry = ledger.fills.get(cloid)?;
-        let mut sum_qty = 0.0_f64;
-        let mut sum_notional = 0.0_f64;
-        for f in entry {
-            if f.trade_id.starts_with("local:") {
-                continue;
-            }
-            if f.quantity.is_finite() && f.quantity > 0.0 && f.price.is_finite() && f.price > 0.0 {
-                sum_qty += f.quantity;
-                sum_notional += f.quantity * f.price;
-            }
-        }
+        let (vwap, sum_qty) = vwap_and_qty_of_real_fills(entry, None)?;
         if sum_qty > 0.0 && sum_qty + 1e-9 >= expected_qty * 0.999 {
-            Some(sum_notional / sum_qty)
+            Some(vwap)
+        } else {
+            None
+        }
+    }
+
+    /// Account-scoped variant of [`Self::real_fill_vwap_if_covered`].
+    pub fn real_fill_vwap_if_covered_for_account(
+        &self,
+        account_id: &str,
+        cloid: &str,
+        expected_qty: f64,
+    ) -> Option<f64> {
+        if !expected_qty.is_finite() || expected_qty <= 0.0 {
+            return None;
+        }
+        let ledger = crate::core::util::read_recover(&self.fills);
+        let entry = ledger.fills.get(cloid)?;
+        let (vwap, sum_qty) = vwap_and_qty_of_real_fills(entry, Some(account_id))?;
+        if sum_qty > 0.0 && sum_qty + 1e-9 >= expected_qty * 0.999 {
+            Some(vwap)
         } else {
             None
         }
@@ -2763,12 +2809,18 @@ fn sanitize_order_fields(info: &mut OrderInfo) {
     }
 }
 
-fn vwap_of_real_fills(fills: &[TradeInfo]) -> Option<f64> {
+fn vwap_and_qty_of_real_fills(fills: &[TradeInfo], account_id: Option<&str>) -> Option<(f64, f64)> {
+    let scoped = account_id.filter(|a| !a.is_empty());
     let mut notional = 0.0;
     let mut qty = 0.0;
     for f in fills {
         if f.trade_id.starts_with("local:") {
             continue;
+        }
+        if let Some(acct) = scoped {
+            if !f.account_id.is_empty() && f.account_id != acct {
+                continue;
+            }
         }
         if f.price.is_finite() && f.price > 0.0 && f.quantity.is_finite() && f.quantity > 0.0 {
             notional += f.price * f.quantity;
@@ -2776,10 +2828,14 @@ fn vwap_of_real_fills(fills: &[TradeInfo]) -> Option<f64> {
         }
     }
     if qty > 0.0 {
-        Some(notional / qty)
+        Some((notional / qty, qty))
     } else {
         None
     }
+}
+
+fn vwap_of_real_fills(fills: &[TradeInfo]) -> Option<f64> {
+    vwap_and_qty_of_real_fills(fills, None).map(|(vwap, _)| vwap)
 }
 
 #[cfg(test)]

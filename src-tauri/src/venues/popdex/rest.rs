@@ -1102,6 +1102,8 @@ impl PopdexAdapter {
             };
             let page_len = arr.len();
             let mut oldest_ts: Option<i64> = None;
+            let mut empty_id_occ: std::collections::HashMap<String, usize> =
+                std::collections::HashMap::new();
             for item in arr {
                 if let Some(t) = parse_fill_item(item, &self.account_id, "popdex") {
                     oldest_ts = Some(oldest_ts.map_or(t.timestamp, |cur| cur.min(t.timestamp)));
@@ -1111,8 +1113,22 @@ impl PopdexAdapter {
                         || stored_oid
                             .as_deref()
                             .is_some_and(|oid| !oid.is_empty() && t.order_id.eq_ignore_ascii_case(oid));
-                    if cloid_matches && seen_ids.insert(t.trade_id.clone())
-                    {
+                    let dedup_key = if !t.trade_id.is_empty() {
+                        t.trade_id.clone()
+                    } else {
+                        let base = format!(
+                            "empty:{}:{}:{}:{}:{}",
+                            t.order_id,
+                            t.timestamp,
+                            t.side,
+                            t.price.to_bits(),
+                            t.quantity.to_bits()
+                        );
+                        let occ = empty_id_occ.entry(base.clone()).or_insert(0);
+                        *occ += 1;
+                        format!("{base}#{occ}")
+                    };
+                    if cloid_matches && seen_ids.insert(dedup_key) {
                         out.push(t);
                     }
                 }

@@ -907,7 +907,7 @@ describe("Frontend repo-wide static & design gates", () => {
     const accPath = fileURLToPath(new URL("../pages/AccountPage.tsx", import.meta.url));
     const src = readFileSync(accPath, "utf8");
     expect(src).not.toMatch(/useShallow\s*\(\s*\([^)]*\)\s*=>\s*summarizeAccounts/);
-    expect(src).toMatch(/useMemo\s*\(\s*\(\)\s*=>\s*summarizeAccounts\(accounts,\s*live\)/);
+    expect(src).toMatch(/useMemo\s*\(\s*\(\)\s*=>\s*summarizeAccounts\(accounts,\s*live\b/);
   });
 
   it("static_select_dropdown_search_skips_disabled_gate: SelectDropdown search resets highlight to first enabled option", () => {

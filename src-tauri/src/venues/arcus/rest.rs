@@ -322,7 +322,7 @@ impl ArcusAdapter {
         ts_ns: i64,
         signature: &str,
     ) -> VenueResult<Option<crate::venues::common::WsRpcWaiter>> {
-        if !self.ws_rpc.is_connected() {
+        if !(self.ws_healthy() && self.ws_rpc.is_connected()) {
             return Ok(None);
         }
         let payload: Value = serde_json::from_str(payload_json).map_err(|e| {

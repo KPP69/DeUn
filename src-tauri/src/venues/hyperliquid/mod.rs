@@ -309,7 +309,8 @@ impl Venue for HyperliquidVenue {
     ) -> Result<String, String> {
         // Entropy reuses the Hyperliquid HIP-3 access pattern: same fields.
         let wallet = crate::accounts::require_str(creds, "wallet_address", "主钱包地址")?;
-        crate::accounts::require_str(creds, "agent_private_key", "Agent/API 钱包私钥")?;
+        let key = crate::accounts::require_str(creds, "agent_private_key", "Agent/API 钱包私钥")?;
+        crate::venues::hyperliquid::signing::decode_agent_secret(&key)?;
         Ok(crate::accounts::mask_address(&wallet))
     }
 

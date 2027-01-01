@@ -398,7 +398,7 @@ mod tests {
     fn hl_creds() -> Map<String, Value> {
         serde_json::json!({
             "wallet_address": "0x1234567890abcdef1234567890abcdef12345678",
-            "agent_private_key": "0xdeadbeef"
+            "agent_private_key": "0xdeadbeef00000000000000000000000000000000000000000000000000000001"
         })
         .as_object()
         .unwrap()
@@ -490,7 +490,7 @@ mod tests {
         let mut new_creds = hl_creds();
         new_creds.insert(
             "agent_private_key".to_string(),
-            Value::String("0xnewkey".to_string()),
+            Value::String("0xfeedface00000000000000000000000000000000000000000000000000000002".to_string()),
         );
         update_account(
             &db,
@@ -507,7 +507,7 @@ mod tests {
         let stored = vault.get(&view.id).unwrap();
         assert_eq!(
             stored["agent_private_key"],
-            Value::String("0xnewkey".to_string())
+            Value::String("0xfeedface00000000000000000000000000000000000000000000000000000002".to_string())
         );
     }
 

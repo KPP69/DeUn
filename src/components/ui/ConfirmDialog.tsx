@@ -27,9 +27,11 @@ export default function ConfirmDialog({
 }) {
   const [busy, setBusy] = useState(false);
   const busyRef = useRef(false);
+  const confirmGenRef = useRef(0);
 
   useEffect(() => {
     if (!open) {
+      confirmGenRef.current += 1;
       busyRef.current = false;
       setBusy(false);
     }
@@ -37,6 +39,7 @@ export default function ConfirmDialog({
 
   const confirm = async () => {
     if (busyRef.current) return;
+    const gen = ++confirmGenRef.current;
     busyRef.current = true;
     setBusy(true);
     try {
@@ -45,8 +48,10 @@ export default function ConfirmDialog({
       console.error(err);
       toast.error(err instanceof Error ? err.message : String(err));
     } finally {
-      busyRef.current = false;
-      setBusy(false);
+      if (confirmGenRef.current === gen) {
+        busyRef.current = false;
+        setBusy(false);
+      }
     }
   };
   return (

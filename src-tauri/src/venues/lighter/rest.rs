@@ -750,7 +750,12 @@ impl LighterAdapter {
         if !status.is_success() {
             let err = super::order::map_order_error(status, &text);
             if let VenueError::RateLimited { code, .. } = &err {
-                self.cool_down.note(*code, 30);
+                let rl_status = if *code == Some(418) {
+                    reqwest::StatusCode::IM_A_TEAPOT
+                } else {
+                    reqwest::StatusCode::TOO_MANY_REQUESTS
+                };
+                self.cool_down.note_http_status(rl_status, false);
             }
             return Err(err);
         }

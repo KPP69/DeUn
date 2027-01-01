@@ -18,6 +18,7 @@ import {
 import { useVenueSchemas } from "../hooks/useVenueSchemas";
 import { fmtFeePair, fmtUsd } from "../lib/format";
 import { displaySymbol } from "../lib/symbol";
+import { dedupeLivePositions } from "../lib/positions";
 import type { AccountView } from "../lib/types";
 import { useAccountStore } from "../store/useAccountStore";
 import { useAccountUiStore } from "../store/useAccountUiStore";
@@ -54,6 +55,10 @@ type LiveSummaryInput = {
 export function summarizeAccounts(
   accounts: AccountView[],
   live: Record<string, LiveSummaryInput>,
+  opts: {
+    schemas?: readonly Pick<import("../lib/types").VenueSchema, "id" | "symbolPrefix">[] | null;
+    pairs?: readonly import("../lib/types").StrategyPairView[] | null;
+  } = {},
 ) {
   const groups = new Map<
     string,
@@ -133,18 +138,56 @@ export function summarizeAccounts(
     }
     if (g.pnl != null) pnl += g.pnl;
     if (g.degraded) degradedCount += 1;
-    for (const p of g.positions) {
-      if (!Number.isFinite(p.qty) || Math.abs(p.qty) <= 0) continue;
-      positionCount += 1;
-      const notional = Math.abs(p.qty * (Number.isFinite(p.markPrice) ? p.markPrice : 0));
-      if (Number.isFinite(notional)) grossExposureUsd += notional;
-      const symKey = displaySymbol(p.symbol).trim().toUpperCase();
-      if (symKey) {
-        const entry = sidesBySymbol.get(symKey) ?? { long: false, short: false };
-        if (p.side === "long") entry.long = true;
-        else if (p.side === "short") entry.short = true;
-        sidesBySymbol.set(symKey, entry);
-      }
+  }
+
+  // Deduplicate live positions using the exact same shared-wallet ownership
+  // priority as PositionTable (`VenueSchema.symbolPrefix` > active lease > id).
+  const connectedLive: Record<string, import("../lib/types").AccountLive> = {};
+  for (const a of accounts) {
+    const lv = live[a.id];
+    if (!lv) continue;
+    if (lv.status === "connecting") continue;
+    if (lv.status != null && lv.status !== "connected") continue;
+    connectedLive[a.id] = {
+      accountId: a.id,
+      adapterId: a.exchangeId,
+      walletKey: lv.walletKey ?? null,
+      status: "connected",
+      latencyMs: null,
+      equityUsd: lv.equityUsd,
+      availableUsd: lv.availableUsd ?? null,
+      pnlUsd: lv.pnlUsd ?? null,
+      currency: lv.currency ?? "USD",
+      positions: (lv.positions ?? []).map((p) => ({
+        symbol: p.symbol,
+        side: p.side as "long" | "short",
+        qty: p.qty,
+        entryPrice: 0,
+        markPrice: p.markPrice,
+        unrealizedPnl: 0,
+      })),
+      source: "rest",
+      degraded: Boolean(lv.degraded),
+      error: null,
+      ts: 0,
+    };
+  }
+  const dedupedPositions = dedupeLivePositions(connectedLive, {
+    accounts,
+    schemas: opts.schemas,
+    pairs: opts.pairs,
+  });
+  for (const p of dedupedPositions) {
+    if (!Number.isFinite(p.qty) || Math.abs(p.qty) <= 0) continue;
+    positionCount += 1;
+    const notional = Math.abs(p.qty * (Number.isFinite(p.markPrice) ? p.markPrice : 0));
+    if (Number.isFinite(notional)) grossExposureUsd += notional;
+    const symKey = displaySymbol(p.symbol).trim().toUpperCase();
+    if (symKey) {
+      const entry = sidesBySymbol.get(symKey) ?? { long: false, short: false };
+      if (p.side === "long") entry.long = true;
+      else if (p.side === "short") entry.short = true;
+      sidesBySymbol.set(symKey, entry);
     }
   }
 
@@ -174,7 +217,8 @@ export function summarizeAccounts(
 
 export const AccountSummaryStrip = memo(function AccountSummaryStrip({ accounts }: { accounts: AccountView[] }) {
   const live = useLiveStore((st) => st.live);
-  const s = useMemo(() => summarizeAccounts(accounts, live), [accounts, live]);
+  const { schemas } = useVenueSchemas();
+  const s = useMemo(() => summarizeAccounts(accounts, live, { schemas }), [accounts, live, schemas]);
   const syncingOnly = s.count === 0 && s.connectingCount > 0;
   const notes: string[] = [];
   if (s.degradedCount > 0) notes.push(`含 ${s.degradedCount} 降级`);

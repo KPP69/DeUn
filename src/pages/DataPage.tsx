@@ -77,9 +77,10 @@ const MarketBookCells = React.memo(function MarketBookCells({
   bookKey: string; markPx: number | null; fallbackBid: number | null; fallbackAsk: number | null; tickSize: number | null;
 }) {
   const book = useLiveStore((s) => s.books[bookKey]);
-  const bidPx = book?.bids[0]?.[0] ?? fallbackBid ?? null;
-  const askPx = book?.asks[0]?.[0] ?? fallbackAsk ?? null;
-  const liveMark = markPx ?? (bidPx != null && askPx != null ? (bidPx + askPx) / 2 : null);
+  const posPx = (v: number | null | undefined) => (v != null && Number.isFinite(v) && v > 0 ? v : null);
+  const bidPx = posPx(book?.bids[0]?.[0]) ?? posPx(fallbackBid);
+  const askPx = posPx(book?.asks[0]?.[0]) ?? posPx(fallbackAsk);
+  const liveMark = posPx(markPx) ?? (bidPx != null && askPx != null ? (bidPx + askPx) / 2 : null);
 
   return (
     <>

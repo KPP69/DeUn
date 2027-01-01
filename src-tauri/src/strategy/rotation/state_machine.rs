@@ -325,7 +325,7 @@ impl RotationState {
             .unwrap_or(0.0);
         let tranche_fee = state
             .map(|s| s.closed_tranche_fee_usd)
-            .filter(|v| v.is_finite() && *v > 0.0)
+            .filter(|v| v.is_finite() && *v != 0.0)
             .unwrap_or(0.0);
         let tranche_pnl = state
             .map(|s| s.closed_tranche_pnl_usd)
@@ -340,7 +340,7 @@ impl RotationState {
                 // When prior partial closes already booked their proportional entry fee
                 // into `tranche_fee`, prorate `ef` to the remaining manual-close share
                 // so the entry fee is not double-counted.
-                let entry_share = if tranche_fee > 0.0 && notional_usd > 0.0 {
+                let entry_share = if tranche_fee != 0.0 && notional_usd > 0.0 {
                     ef * (fallback_notional / notional_usd).clamp(0.0, 1.0)
                 } else {
                     ef

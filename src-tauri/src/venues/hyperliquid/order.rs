@@ -496,13 +496,24 @@ fn parse_place_status(first: &Value) -> VenueResult<(String, OrderStatus, f64, f
         if is_ioc_no_match_error(err) {
             Ok((String::new(), OrderStatus::Canceled, 0.0, 0.0))
         } else {
-            Err(VenueError::rejected(err.to_string()))
+            Err(VenueError::rejected(
+                crate::venues::common::sanitize_http_error_body(err, 200),
+            ))
         }
     } else {
         Err(VenueError::UnknownOutcome(
             "下单响应状态无法识别，订单状态未知".to_string(),
         ))
     }
+}
+
+fn hl_response_err_reason(v: &Value) -> String {
+    let raw = match v.get("response") {
+        Some(Value::String(s)) if !s.trim().is_empty() => s.clone(),
+        Some(other) if !other.is_null() => other.to_string(),
+        _ => return "未知原因".to_string(),
+    };
+    crate::venues::common::sanitize_http_error_body(&raw, 200)
 }
 
 impl HyperliquidAdapter {
@@ -1093,10 +1104,7 @@ impl ExchangeAdapter for HyperliquidAdapter {
             )
             .await?;
         if v["status"].as_str() == Some("err") {
-            let reason = crate::venues::common::sanitize_http_error_body(
-                v["response"].as_str().unwrap_or("未知原因"),
-                200,
-            );
+            let reason = hl_response_err_reason(&v);
             return Err(VenueError::rejected(format!("交易所拒绝下单：{reason}")));
         }
         let statuses = v["response"]["data"]["statuses"]
@@ -1192,10 +1200,7 @@ impl ExchangeAdapter for HyperliquidAdapter {
             .post_exchange(action_json, &action_mp, nonce, true)
             .await?;
         if v["status"].as_str() == Some("err") {
-            let reason = crate::venues::common::sanitize_http_error_body(
-                v["response"].as_str().unwrap_or("未知原因"),
-                200,
-            );
+            let reason = hl_response_err_reason(&v);
             return Err(VenueError::rejected(format!("交易所拒绝撤单：{reason}")));
         }
         let statuses = v["response"]["data"]["statuses"]
@@ -1274,10 +1279,7 @@ impl ExchangeAdapter for HyperliquidAdapter {
             Some("ok") => Ok(()),
             Some("err") => Err(VenueError::rejected(format!(
                 "交易所拒绝设置杠杆：{}",
-                crate::venues::common::sanitize_http_error_body(
-                    v["response"].as_str().unwrap_or("未知原因"),
-                    200,
-                )
+                hl_response_err_reason(&v)
             ))),
             _ => Err(VenueError::UnknownOutcome(
                 "设置杠杆响应状态无法识别".to_string(),
@@ -1317,10 +1319,7 @@ impl ExchangeAdapter for HyperliquidAdapter {
             Some("ok") => Ok(()),
             Some("err") => Err(VenueError::rejected(format!(
                 "交易所拒绝划转逐仓保证金：{}",
-                crate::venues::common::sanitize_http_error_body(
-                    v["response"].as_str().unwrap_or("未知原因"),
-                    200,
-                )
+                hl_response_err_reason(&v)
             ))),
             _ => Err(VenueError::UnknownOutcome(
                 "划转逐仓保证金响应状态无法识别".to_string(),

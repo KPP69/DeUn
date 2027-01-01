@@ -2832,3 +2832,155 @@ fn v2_audit_a3_2_a3_3_a4_1_order_store_account_scoping_and_oid_unindex() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn f4_f5_a3_3_account_scoped_covered_vwap_and_backfill_guards() {
+    use deun_lib::core::types::{OrderInfo, OrderStatus, TradeInfo};
+    use deun_lib::store::orders::OrderStore;
+
+    let store = OrderStore::new();
+    let cloid = "shared-cloid-vwap";
+    let base_order = |acc: &str, avg_px: Option<f64>| OrderInfo {
+        order_id: format!("oid-{acc}"),
+        client_order_id: cloid.to_string(),
+        exchange_id: "hyperliquid".to_string(),
+        account_id: acc.to_string(),
+        symbol: "BTC".to_string(),
+        side: "buy".to_string(),
+        order_type: "limit".to_string(),
+        price: Some(100.0),
+        quantity: 1.0,
+        filled_quantity: 1.0,
+        remaining_quantity: 0.0,
+        average_fill_price: avg_px,
+        status: OrderStatus::Filled,
+        origin: "strategy:s1".to_string(),
+        error: None,
+        reduce_only: false,
+        trigger_px: None,
+        tpsl: None,
+        is_position_tpsl: false,
+        created_at: 1_000,
+        updated_at: 2_000,
+    };
+    store.insert(base_order("acct-a", Some(105.0)));
+    let mut order_b_none = base_order("acct-b", None);
+    order_b_none.client_order_id = "cloid-vwap-none".to_string();
+    store.insert(order_b_none);
+
+    // Only 0.4 of 1.0 filled arrives for acct-a at price 100.0; full 1.0 arrives for acct-b at 200.0.
+    let fill_a1 = TradeInfo {
+        trade_id: "t-a1".to_string(),
+        order_id: "oid-acct-a".to_string(),
+        client_order_id: cloid.to_string(),
+        account_id: "acct-a".to_string(),
+        exchange_id: "hyperliquid".to_string(),
+        symbol: "BTC".to_string(),
+        side: "buy".to_string(),
+        price: 100.0,
+        quantity: 0.4,
+        fee: Some(0.04),
+        fee_currency: Some("USDC".to_string()),
+        timestamp: 1_500,
+    };
+    let fill_b1 = TradeInfo {
+        trade_id: "t-b1".to_string(),
+        order_id: "oid-acct-b".to_string(),
+        client_order_id: cloid.to_string(),
+        account_id: "acct-b".to_string(),
+        exchange_id: "hyperliquid".to_string(),
+        symbol: "BTC".to_string(),
+        side: "buy".to_string(),
+        price: 200.0,
+        quantity: 1.0,
+        fee: Some(0.1),
+        fee_currency: Some("USDC".to_string()),
+        timestamp: 1_500,
+    };
+    store.record_fills(cloid, vec![fill_a1, fill_b1]);
+
+    // F5: non-positive or NaN expected_qty must return None.
+    assert_eq!(store.real_fill_vwap_if_covered_for_account("acct-a", cloid, 0.0), None);
+    assert_eq!(store.real_fill_vwap_if_covered_for_account("acct-a", cloid, -1.0), None);
+    assert_eq!(store.real_fill_vwap_if_covered_for_account("acct-a", cloid, f64::NAN), None);
+
+    // F4: acct-a is only 0.4/1.0 covered -> covered VWAP is None; acct-b is 1.0/1.0 covered -> 200.0.
+    assert_eq!(store.real_fill_vwap_if_covered_for_account("acct-a", cloid, 1.0), None);
+    assert_eq!(store.real_fill_vwap_for_account("acct-a", cloid), Some(100.0));
+    assert_eq!(store.real_fill_vwap_if_covered_for_account("acct-b", cloid, 1.0), Some(200.0));
+
+    // A3-3: acct-a already had authoritative avg_px=105.0 and partial fill coverage (0.4 < 1.0),
+    // so record_fills -> backfill_vwap_and_notify must NOT overwrite 105.0 with 100.0.
+    assert_eq!(
+        store.get_for_account("acct-a", cloid).unwrap().average_fill_price,
+        Some(105.0)
+    );
+    // Meanwhile an order with avg_px=None MUST be backfilled even on partial fill coverage.
+    let fill_b_none = TradeInfo {
+        trade_id: "t-b-none".to_string(),
+        order_id: "oid-acct-b".to_string(),
+        client_order_id: "cloid-vwap-none".to_string(),
+        account_id: "acct-b".to_string(),
+        exchange_id: "hyperliquid".to_string(),
+        symbol: "BTC".to_string(),
+        side: "buy".to_string(),
+        price: 200.0,
+        quantity: 0.4,
+        fee: Some(0.04),
+        fee_currency: Some("USDC".to_string()),
+        timestamp: 1_500,
+    };
+    store.record_fills("cloid-vwap-none", vec![fill_b_none]);
+    assert_eq!(
+        store.get_for_account("acct-b", "cloid-vwap-none").unwrap().average_fill_price,
+        Some(200.0)
+    );
+
+    // Once the remaining 0.6 arrives at 110.0, acct-a is fully covered -> VWAP = (0.4*100 + 0.6*110) = 106.0.
+    let fill_a2 = TradeInfo {
+        trade_id: "t-a2".to_string(),
+        order_id: "oid-acct-a".to_string(),
+        client_order_id: cloid.to_string(),
+        account_id: "acct-a".to_string(),
+        exchange_id: "hyperliquid".to_string(),
+        symbol: "BTC".to_string(),
+        side: "buy".to_string(),
+        price: 110.0,
+        quantity: 0.6,
+        fee: Some(0.06),
+        fee_currency: Some("USDC".to_string()),
+        timestamp: 1_600,
+    };
+    store.record_fills(cloid, vec![fill_a2]);
+    let vwap = store
+        .real_fill_vwap_if_covered_for_account("acct-a", cloid, 1.0)
+        .expect("fully covered VWAP");
+    assert!((vwap - 106.0).abs() < 1e-9);
+    let final_px = store
+        .get_for_account("acct-a", cloid)
+        .unwrap()
+        .average_fill_price
+        .unwrap();
+    assert!((final_px - 106.0).abs() < 1e-9);
+}
+
+#[test]
+fn a7_4_hyperliquid_validate_credentials_rejects_malformed_agent_key() {
+    use serde_json::json;
+
+    let venue = deun_lib::venues::by_id("hyperliquid").expect("hyperliquid venue");
+    let bad = json!({
+        "wallet_address": "0x1111111111111111111111111111111111111111",
+        "agent_private_key": "not-a-valid-hex-key",
+    });
+    assert!(
+        venue.validate_credentials(bad.as_object().unwrap()).is_err(),
+        "malformed agent_private_key must be rejected at credential validation time"
+    );
+
+    let good = json!({
+        "wallet_address": "0x1111111111111111111111111111111111111111",
+        "agent_private_key": "0x0000000000000000000000000000000000000000000000000000000000000001",
+    });
+    assert!(venue.validate_credentials(good.as_object().unwrap()).is_ok());
+}

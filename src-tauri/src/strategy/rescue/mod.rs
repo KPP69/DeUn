@@ -1650,10 +1650,73 @@ async fn execute_anomaly_rescue(
                             crate::strategy::round_tracker::record_round_close_same_direction(
                                 deps, inst, &round_close_input(ea, eb, ts),
                             );
+                        } else if allow_orphan_roundtrip {
+                            let symbol = inst
+                                .active_symbol
+                                .as_deref()
+                                .filter(|s| !s.trim().is_empty())
+                                .unwrap_or(&inst.leg_a.symbol);
+                            for (leg, net_qty, info, entry_opt, fallback_px) in [
+                                (&inst.leg_a, net_a, ia, entry_a, mark_a),
+                                (&inst.leg_b, net_b, ib, entry_b, mark_b),
+                            ] {
+                                if let Some(px) = positive_fill_px(info) {
+                                    let qty = if info.filled_quantity.is_finite() && info.filled_quantity > 0.0 {
+                                        info.filled_quantity.min(net_qty.abs())
+                                    } else {
+                                        net_qty.abs()
+                                    };
+                                    let closed_at = if info.updated_at > 0 { info.updated_at } else { now_ms() };
+                                    let opened_at = opened_at_override
+                                        .or_else(|| (info.created_at > 0).then_some(info.created_at))
+                                        .unwrap_or(closed_at);
+                                    let allow_real_fee_lookup = opened_at_override.is_some();
+                                    crate::strategy::round_tracker::record_orphan_roundtrip(
+                                        deps,
+                                        inst,
+                                        &crate::strategy::round_tracker::OrphanRoundtripInput {
+                                            symbol,
+                                            exchange_a: &inst.leg_a.exchange_id,
+                                            exchange_b: &inst.leg_b.exchange_id,
+                                            leg_exchange: &leg.exchange_id,
+                                            leg_account_id: Some(&leg.account_id),
+                                            opened_long: net_qty > 0.0,
+                                            qty,
+                                            entry_px: entry_opt.unwrap_or(fallback_px),
+                                            exit_px: px,
+                                            opened_at,
+                                            closed_at,
+                                            allow_real_fee_lookup,
+                                            entry_fee_rate_override: None,
+                                            exit_fee_rate_override: None,
+                                            close_reason: "orphan_flatten",
+                                        },
+                                    );
+                                }
+                            }
                         }
                         rlog("warn", format!("[敞口补平] 策略 {} {context_tag}同向双边敞口（A={}, B={}），已双腿平仓，策略保持运行", inst.display_tag(), fmt(net_a), fmt(net_b)));
                         AnomalyRescueOutcome::recovered(false, 0.0, 0.0, positive_fill_px(ia), positive_fill_px(ib))
                     } else {
+                        if let Some(ts) = record_close_now {
+                            if rem_a == 0.0 && rem_b != 0.0 {
+                                let ea = positive_fill_px(ia).unwrap_or(mark_a);
+                                crate::strategy::round_tracker::record_round_close_leg(
+                                    deps,
+                                    inst,
+                                    &round_close_input(ea, 0.0, ts),
+                                    crate::strategy::round_tracker::ClosedLeg::LegA,
+                                );
+                            } else if rem_b == 0.0 && rem_a != 0.0 {
+                                let eb = positive_fill_px(ib).unwrap_or(mark_b);
+                                crate::strategy::round_tracker::record_round_close_leg(
+                                    deps,
+                                    inst,
+                                    &round_close_input(0.0, eb, ts),
+                                    crate::strategy::round_tracker::ClosedLeg::LegB,
+                                );
+                            }
+                        }
                         rlog("warn", format!("[敞口补平] 策略 {} {context_tag}同向双边敞口部分平仓（剩余 A={}, B={}），下轮继续补平", inst.display_tag(), fmt(rem_a), fmt(rem_b)));
                         AnomalyRescueOutcome {
                             block_tick: true,
@@ -1675,6 +1738,29 @@ async fn execute_anomaly_rescue(
                     };
                     let px_a = ra.as_ref().ok().and_then(positive_fill_px);
                     let px_b = rb.as_ref().ok().and_then(positive_fill_px);
+                    if let Some(ts) = record_close_now {
+                        if rem_a == 0.0 && rem_b == 0.0 {
+                            crate::strategy::round_tracker::record_round_close_same_direction(
+                                deps,
+                                inst,
+                                &round_close_input(px_a.unwrap_or(mark_a), px_b.unwrap_or(mark_b), ts),
+                            );
+                        } else if rem_a == 0.0 && rem_b != 0.0 {
+                            crate::strategy::round_tracker::record_round_close_leg(
+                                deps,
+                                inst,
+                                &round_close_input(px_a.unwrap_or(mark_a), 0.0, ts),
+                                crate::strategy::round_tracker::ClosedLeg::LegA,
+                            );
+                        } else if rem_b == 0.0 && rem_a != 0.0 {
+                            crate::strategy::round_tracker::record_round_close_leg(
+                                deps,
+                                inst,
+                                &round_close_input(0.0, px_b.unwrap_or(mark_b), ts),
+                                crate::strategy::round_tracker::ClosedLeg::LegB,
+                            );
+                        }
+                    }
                     let ea = ra.as_ref().err().map(|(s, _)| s.as_str()).unwrap_or("已平");
                     let eb = rb.as_ref().err().map(|(s, _)| s.as_str()).unwrap_or("已平");
                     if ea.starts_with("bump_failed:") || eb.starts_with("bump_failed:") {

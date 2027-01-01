@@ -1341,7 +1341,10 @@ impl RealtimeEngine {
         let mut scratch_asks: Vec<(f64, f64)> = Vec::with_capacity(32);
         let mut arcus_last_seq: HashMap<String, u64> = HashMap::new();
         let mut last_resubscribe_at: HashMap<String, std::time::Instant> = HashMap::new();
+        let mut pending_resubscribe: HashSet<String> = HashSet::new();
         const RESUBSCRIBE_COOLDOWN: Duration = Duration::from_millis(1500);
+        let resubscribe_sleep = tokio::time::sleep(RESUBSCRIBE_COOLDOWN);
+        tokio::pin!(resubscribe_sleep);
 
         loop {
             tokio::select! {
@@ -1436,6 +1439,42 @@ impl RealtimeEngine {
                             .reset(tokio::time::Instant::now() + next_delay);
                     }
                 }
+                _ = &mut resubscribe_sleep, if !pending_resubscribe.is_empty() => {
+                    let due: Vec<String> = pending_resubscribe
+                        .iter()
+                        .filter(|sym| {
+                            last_resubscribe_at
+                                .get(*sym)
+                                .is_none_or(|t| t.elapsed() >= RESUBSCRIBE_COOLDOWN)
+                        })
+                        .cloned()
+                        .collect();
+                    for sym in due {
+                        pending_resubscribe.remove(&sym);
+                        let key = (exchange_id.to_string(), sym.clone());
+                        if !self.is_wanted(&key) {
+                            continue;
+                        }
+                        last_resubscribe_at.insert(sym.clone(), std::time::Instant::now());
+                        sub_ctx.resubscribe(&mut write, &sym).await?;
+                    }
+                    if !pending_resubscribe.is_empty() {
+                        let next_delay = pending_resubscribe
+                            .iter()
+                            .map(|sym| {
+                                last_resubscribe_at
+                                    .get(sym)
+                                    .map(|t| RESUBSCRIBE_COOLDOWN.saturating_sub(t.elapsed()))
+                                    .unwrap_or(Duration::ZERO)
+                            })
+                            .min()
+                            .unwrap_or(Duration::ZERO)
+                            .max(Duration::from_millis(50));
+                        resubscribe_sleep
+                            .as_mut()
+                            .reset(tokio::time::Instant::now() + next_delay);
+                    }
+                }
                 cmd = cmd_rx.recv() => {
                     let Some(cmd) = cmd else {
                         return Ok(());
@@ -1454,6 +1493,7 @@ impl RealtimeEngine {
                         MuxCmd::Unsubscribe(sym) => {
                             sub_err_backoff.remove(&sym);
                             last_resubscribe_at.remove(&sym);
+                            pending_resubscribe.remove(&sym);
                             if pending_dynamic_set.remove(&sym) {
                                 pending_dynamic_subs.retain(|s| s != &sym);
                             }
@@ -1686,6 +1726,7 @@ impl RealtimeEngine {
                                                     );
                                                     self.publish_slot_if_wanted(&key, &slot, b);
                                                     sub_err_backoff.remove(&key.1);
+                                                    pending_resubscribe.remove(&sym);
                                                 }
                                                 FrameAction::Resubscribe => {
                                                     book.clear();
@@ -1694,8 +1735,18 @@ impl RealtimeEngine {
                                                         .get(&sym)
                                                         .is_none_or(|t| t.elapsed() >= RESUBSCRIBE_COOLDOWN)
                                                     {
+                                                        pending_resubscribe.remove(&sym);
                                                         last_resubscribe_at.insert(sym.clone(), std::time::Instant::now());
                                                         sub_ctx.resubscribe(&mut write, &sym).await?;
+                                                    } else if pending_resubscribe.insert(sym.clone()) {
+                                                        let rem = last_resubscribe_at
+                                                            .get(&sym)
+                                                            .map(|t| RESUBSCRIBE_COOLDOWN.saturating_sub(t.elapsed()))
+                                                            .unwrap_or(RESUBSCRIBE_COOLDOWN)
+                                                            .max(Duration::from_millis(50));
+                                                        resubscribe_sleep
+                                                            .as_mut()
+                                                            .reset(tokio::time::Instant::now() + rem);
                                                     }
                                                 }
                                                 FrameAction::None => {}
@@ -1931,6 +1982,7 @@ impl RealtimeEngine {
                                     );
                                     self.publish_slot_if_wanted(&key, &slot, b);
                                     sub_err_backoff.remove(&key.1);
+                                    pending_resubscribe.remove(&sym);
                                 }
                                 FrameAction::Resubscribe => {
                                     book.clear();
@@ -1941,8 +1993,18 @@ impl RealtimeEngine {
                                         .get(&sym)
                                         .is_none_or(|t| t.elapsed() >= RESUBSCRIBE_COOLDOWN)
                                     {
+                                        pending_resubscribe.remove(&sym);
                                         last_resubscribe_at.insert(sym.clone(), std::time::Instant::now());
                                         sub_ctx.resubscribe(&mut write, &sym).await?;
+                                    } else if pending_resubscribe.insert(sym.clone()) {
+                                        let rem = last_resubscribe_at
+                                            .get(&sym)
+                                            .map(|t| RESUBSCRIBE_COOLDOWN.saturating_sub(t.elapsed()))
+                                            .unwrap_or(RESUBSCRIBE_COOLDOWN)
+                                            .max(Duration::from_millis(50));
+                                        resubscribe_sleep
+                                            .as_mut()
+                                            .reset(tokio::time::Instant::now() + rem);
                                     }
                                 }
                                 FrameAction::None => {}

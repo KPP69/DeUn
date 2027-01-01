@@ -1082,13 +1082,24 @@ pub fn reconcile_disabled_lease_holders(deps: &RunnerDeps, instances: &[Strategy
                 has_unresolved_for_origin: has_unresolved,
             },
         ) {
+            if !pair_matches {
+                // Rebound strategy: only release the old account pair's lease without touching
+                // open_rounds / rotation_state / active_symbol belonging to the newly bound pair.
+                deps.pair_leases.release_if_confirmed_flat(proof);
+                continue;
+            }
             let now = crate::core::util::now_ms();
             if let (Some(la), Some(lb)) = (live_a.as_ref(), live_b.as_ref()) {
+                let (leg_live_a, leg_live_b) = if inst.leg_a.account_id == acc_a {
+                    (la, lb)
+                } else {
+                    (lb, la)
+                };
                 super::round_tracker::close_open_round_if_external_flat(
                     deps,
                     inst,
-                    la,
-                    lb,
+                    leg_live_a,
+                    leg_live_b,
                     "external_flat",
                     now,
                     "reconcile_disabled_lease_holders",

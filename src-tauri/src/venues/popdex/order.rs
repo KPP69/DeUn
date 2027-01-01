@@ -1045,6 +1045,10 @@ impl ExchangeAdapter for PopdexAdapter {
         self.base.ws_degraded()
     }
 
+    fn ws_pushes_position_snapshots(&self) -> bool {
+        false
+    }
+
     fn wake_sync(&self) {
         self.wake.notify_one();
     }

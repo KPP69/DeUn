@@ -3283,7 +3283,7 @@ fn ensure_closing_wait_started(state: &mut RotationState, ts: i64) -> i64 {
 
 fn has_closed_tranches(state: &RotationState) -> bool {
     state.closed_tranche_notional_usd > 0.0
-        || state.closed_tranche_fee_usd > 0.0
+        || state.closed_tranche_fee_usd != 0.0
         || state.closed_tranche_pnl_usd != 0.0
 }
 
@@ -3296,7 +3296,7 @@ fn accumulate_closed_tranche(
     if tranche_notional_usd.is_finite() && tranche_notional_usd > 0.0 {
         state.closed_tranche_notional_usd += tranche_notional_usd;
     }
-    if tranche_fee_usd.is_finite() && tranche_fee_usd > 0.0 {
+    if tranche_fee_usd.is_finite() {
         state.closed_tranche_fee_usd += tranche_fee_usd;
     }
     if tranche_pnl_usd.is_finite() {
@@ -6243,7 +6243,17 @@ async fn reconcile_real_funding_payments_inner(
         .map(|p| p.amount_usd)
         .filter(|v| v.is_finite())
         .sum();
-    let total = sum_a + sum_b;
+    let eff_a = if !pa.is_empty() {
+        sum_a
+    } else {
+        state.ledger_funding_a_usd.filter(|v| v.is_finite()).unwrap_or(0.0)
+    };
+    let eff_b = if !pb.is_empty() {
+        sum_b
+    } else {
+        state.ledger_funding_b_usd.filter(|v| v.is_finite()).unwrap_or(0.0)
+    };
+    let total = eff_a + eff_b;
     if total.is_finite() {
         let now = mixed_ctx.map(|c| c.ts_ms).unwrap_or_else(now_ms);
         state.last_ledger_reconcile_ms = Some(now);
@@ -8524,9 +8534,11 @@ mod tests {
         let params = RotationParams::default();
         let mut st = closing_state();
         accumulate_closed_tranche(&mut st, 600.0, 0.72, 12.5);
-        accumulate_closed_tranche(&mut st, f64::NAN, -1.0, f64::INFINITY);
+        // [A1-2]: finite negative maker rebates are preserved; non-finite values are ignored.
+        accumulate_closed_tranche(&mut st, f64::NAN, -0.22, f64::INFINITY);
+        accumulate_closed_tranche(&mut st, -5.0, f64::NAN, f64::NEG_INFINITY);
         assert!((st.closed_tranche_notional_usd - 600.0).abs() < 1e-9);
-        assert!((st.closed_tranche_fee_usd - 0.72).abs() < 1e-9);
+        assert!((st.closed_tranche_fee_usd - 0.50).abs() < 1e-9);
         assert!((st.closed_tranche_pnl_usd - 12.5).abs() < 1e-9);
 
         let (done, _) = step(

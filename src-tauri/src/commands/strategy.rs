@@ -74,11 +74,11 @@ pub async fn disable_all_strategies(state: State<'_, Arc<AppState>>) -> Result<u
             .into_guard();
             let mut strategy_canceled = 0usize;
             if let Some(_g) = guard {
-                if is_strategy_still_disabled(&app.db, &id, expected_epoch) {
+                if is_strategy_still_disabled_async(&app.db, &id, expected_epoch).await {
                     strategy_canceled =
                         cancel_strategy_open_orders(app, Some(&format!("strategy:{id}"))).await;
                 }
-                if is_strategy_still_disabled(&app.db, &id, expected_epoch) {
+                if is_strategy_still_disabled_async(&app.db, &id, expected_epoch).await {
                     app.streams
                         .release_all_for(&format!("strategy:{id}"), "全部停止策略");
                 }
@@ -142,6 +142,18 @@ fn is_strategy_absent_in_db(db: &crate::data_engine::DataEngine, id: &str) -> bo
             false
         }
     }
+}
+
+pub(crate) async fn is_strategy_still_disabled_async(
+    db: &Arc<crate::data_engine::DataEngine>,
+    id: &str,
+    expected_epoch: u64,
+) -> bool {
+    let db = Arc::clone(db);
+    let id = id.to_string();
+    tokio::task::spawn_blocking(move || is_strategy_still_disabled(&db, &id, expected_epoch))
+        .await
+        .unwrap_or(false)
 }
 
 pub(crate) fn is_strategy_still_disabled(
@@ -409,7 +421,7 @@ pub async fn set_strategy_enabled(
         )
         .await
         .into_guard();
-        if !is_strategy_still_disabled(&state.db, &id, control_epoch) {
+        if !is_strategy_still_disabled_async(&state.db, &id, control_epoch).await {
             drop(guard);
             return Ok(inst);
         }
@@ -428,7 +440,7 @@ pub async fn set_strategy_enabled(
         }
         let timed_out = guard.is_none();
         if guard.is_some() {
-            if !is_strategy_still_disabled(&state.db, &id, control_epoch) {
+            if !is_strategy_still_disabled_async(&state.db, &id, control_epoch).await {
                 drop(guard);
                 return Ok(inst);
             }
@@ -487,7 +499,7 @@ pub async fn set_strategy_enabled(
                     );
                     return;
                 };
-                if !is_strategy_still_disabled(&bg_state.db, &bg_id, control_epoch) {
+                if !is_strategy_still_disabled_async(&bg_state.db, &bg_id, control_epoch).await {
                     drop(bg_guard);
                     return;
                 }
@@ -567,22 +579,22 @@ pub async fn set_strategy_enabled(
     Ok(inst)
 }
 
-struct DeleteGuardRollback<'a> {
-    db: &'a crate::data_engine::DataEngine,
+struct DeleteGuardRollback {
+    db: Arc<crate::data_engine::DataEngine>,
     id: String,
     was_enabled: bool,
     expected_epoch: u64,
     armed: bool,
 }
-impl Drop for DeleteGuardRollback<'_> {
+impl Drop for DeleteGuardRollback {
     fn drop(&mut self) {
         if self.armed && self.was_enabled {
             let _ctl = crate::strategy::runtime::strategy_control_lock();
             if crate::strategy::runtime::strategy_control_epoch(&self.id) == self.expected_epoch {
-                match crate::strategy::set_strategy_enabled(self.db, &self.id, true) {
+                match crate::strategy::set_strategy_enabled(&self.db, &self.id, true) {
                     Ok(_) => {
                         crate::strategy::runtime::bump_epoch_and_clear_cancel(&self.id);
-                        crate::strategy::runtime::invalidate_strategy_cache(self.db);
+                        crate::strategy::runtime::invalidate_strategy_cache(&self.db);
                     }
                     Err(e) => {
                         tracing::warn!(
@@ -596,40 +608,45 @@ impl Drop for DeleteGuardRollback<'_> {
     }
 }
 
-async fn acquire_delete_round_guard_armed<'a>(
-    db: &'a crate::data_engine::DataEngine,
+async fn acquire_delete_round_guard_armed(
+    db: &Arc<crate::data_engine::DataEngine>,
     bus: &crate::bus::EventBus,
     id: &str,
     timeout: std::time::Duration,
-) -> Result<(Option<tokio::sync::OwnedMutexGuard<()>>, Option<DeleteGuardRollback<'a>>), String> {
+) -> Result<(Option<tokio::sync::OwnedMutexGuard<()>>, Option<DeleteGuardRollback>), String> {
     // Atomically read `was_enabled`, disable in SQLite if enabled, bump/signal
-    // cancel, and invalidate cache under `strategy_control_lock()` (never held
-    // across `.await`). Arm `DeleteGuardRollback` ONLY when `was_enabled == true`
-    // and the DB write succeeded so disabled strategies never have their cancel
-    // flag cleared on lock timeout and DB write failures trigger no rollback.
-    let rollback = {
+    // cancel, and invalidate cache under `strategy_control_lock()` on a blocking
+    // thread (never blocking Tokio worker threads or held across `.await`).
+    let db_c = Arc::clone(db);
+    let id_c = id.to_string();
+    let rollback_opt = tokio::task::spawn_blocking(move || -> Result<Option<DeleteGuardRollback>, String> {
         let _ctl = crate::strategy::runtime::strategy_control_lock();
-        let list = crate::strategy::load_strategies(db)?;
-        let Some(existing) = list.into_iter().find(|s| s.id == id) else {
-            return Ok((None, None));
+        let list = crate::strategy::load_strategies(&db_c)?;
+        let Some(existing) = list.into_iter().find(|s| s.id == id_c) else {
+            return Ok(None);
         };
         let was_enabled = existing.enabled;
         let expected_epoch = if was_enabled {
-            crate::strategy::set_strategy_enabled(db, id, false)?;
-            let epoch = crate::strategy::runtime::bump_epoch_and_signal_cancel(id);
-            crate::strategy::runtime::invalidate_strategy_cache(db);
+            crate::strategy::set_strategy_enabled(&db_c, &id_c, false)?;
+            let epoch = crate::strategy::runtime::bump_epoch_and_signal_cancel(&id_c);
+            crate::strategy::runtime::invalidate_strategy_cache(&db_c);
             epoch
         } else {
-            crate::strategy::runtime::signal_strategy_cancel(id);
-            crate::strategy::runtime::strategy_control_epoch(id)
+            crate::strategy::runtime::signal_strategy_cancel(&id_c);
+            crate::strategy::runtime::strategy_control_epoch(&id_c)
         };
-        DeleteGuardRollback {
-            db,
-            id: id.to_string(),
+        Ok(Some(DeleteGuardRollback {
+            db: db_c,
+            id: id_c,
             was_enabled,
             expected_epoch,
             armed: was_enabled,
-        }
+        }))
+    })
+    .await
+    .map_err(|e| format!("删除策略准备任务失败：{e}"))??;
+    let Some(rollback) = rollback_opt else {
+        return Ok((None, None));
     };
     let guard = crate::strategy::runtime::acquire_strategy_round_lock(
         id,
@@ -733,19 +750,29 @@ fn cleanup_deleted_strategy_state(
             true
         }
     };
-    if !round_lock_removed {
+    if !round_lock_removed && !state.runner_shutdown.is_stopping() {
         let cleanup_id = id.to_string();
         let cleanup_db = state.db.clone();
+        let cleanup_shutdown = state.runner_shutdown.clone();
         tokio::spawn(async move {
+            let Some(_inflight) = cleanup_shutdown.enter() else {
+                return;
+            };
             let mut cleaned = false;
             for attempt in 1..=3 {
+                if cleanup_shutdown.is_stopping() {
+                    return;
+                }
                 let lock = crate::strategy::runtime::strategy_round_lock(&cleanup_id);
-                if let Ok(guard) = tokio::time::timeout(
-                    std::time::Duration::from_secs(30),
-                    lock.lock_owned(),
-                )
-                .await
-                {
+                let acquired = tokio::select! {
+                    biased;
+                    _ = cleanup_shutdown.wait_stopping() => return,
+                    res = tokio::time::timeout(
+                        std::time::Duration::from_secs(30),
+                        lock.lock_owned(),
+                    ) => res,
+                };
+                if let Ok(guard) = acquired {
                     drop(guard);
                     let db_c = cleanup_db.clone();
                     let id_c = cleanup_id.clone();
@@ -1359,16 +1386,16 @@ pub async fn set_pair_enabled(
 /// Deterministically lock and disable every strategy in `child_ids`, keeping
 /// all `DeleteGuardRollback` guards armed so the caller can re-verify pair
 /// membership before disarming rollbacks, deleting DB rows, or canceling orders.
-async fn lock_children_armed<'a>(
-    state: &'a Arc<AppState>,
+async fn lock_children_armed(
+    state: &Arc<AppState>,
     child_ids: &[String],
-) -> Result<(Vec<(String, Option<tokio::sync::OwnedMutexGuard<()>>)>, Vec<DeleteGuardRollback<'a>>), String> {
+) -> Result<(Vec<(String, Option<tokio::sync::OwnedMutexGuard<()>>)>, Vec<DeleteGuardRollback>), String> {
     let mut ids = child_ids.to_vec();
     ids.sort();
     ids.dedup();
     let mut guards: Vec<(String, Option<tokio::sync::OwnedMutexGuard<()>>)> =
         Vec::with_capacity(ids.len());
-    let mut rollbacks: Vec<DeleteGuardRollback<'a>> = Vec::with_capacity(ids.len());
+    let mut rollbacks: Vec<DeleteGuardRollback> = Vec::with_capacity(ids.len());
     for cid in &ids {
         let (g, rb) = acquire_delete_round_guard_armed(
             &state.db,
@@ -1811,7 +1838,7 @@ pub async fn analyze_pair_signals(
 #[cfg(test)]
 mod lock_concurrency_tests {
     async fn acquire_delete_round_guard(
-        db: &crate::data_engine::DataEngine,
+        db: &std::sync::Arc<crate::data_engine::DataEngine>,
         bus: &crate::bus::EventBus,
         id: &str,
         timeout: std::time::Duration,

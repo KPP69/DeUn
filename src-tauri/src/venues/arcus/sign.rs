@@ -16,6 +16,9 @@ use ring::signature::KeyPair;
 use serde_json::Value;
 
 static LAST_NS: AtomicI64 = AtomicI64::new(0);
+/// Serializes `CLOCK_OFFSET_NS` and `LAST_NS` updates so a concurrent backward
+/// clock rewind never races with `now_ns()` monotonicity.
+static CLOCK_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// Ed25519 signer: the keypair plus its public key in hex (the
 /// `X-API-Key` header value). Built once from the 32-byte seed;
@@ -133,6 +136,7 @@ fn apply_clock_offset_ns(
     deadband_ns: i64,
     allow_rewind_last_ns: bool,
 ) {
+    let _g = crate::core::util::lock_recover(&CLOCK_LOCK);
     let cur = CLOCK_OFFSET_NS.load(Ordering::SeqCst);
     let calibrated = local_ns.saturating_add(new_offset);
     if new_offset.saturating_sub(cur).unsigned_abs() > (deadband_ns.max(0) as u64) {
@@ -186,15 +190,12 @@ fn adjusted_wall_ns() -> i64 {
 /// (one source for `ct` and `X-Timestamp`). Never reuses or regresses even
 /// under concurrent calls or backward clock adjustments.
 pub fn now_ns() -> i64 {
+    let _g = crate::core::util::lock_recover(&CLOCK_LOCK);
     let now = adjusted_wall_ns();
-    let mut prev = LAST_NS.load(Ordering::Relaxed);
-    loop {
-        let next = now.max(prev + 1);
-        match LAST_NS.compare_exchange_weak(prev, next, Ordering::SeqCst, Ordering::Relaxed) {
-            Ok(_) => return next,
-            Err(actual) => prev = actual,
-        }
-    }
+    let prev = LAST_NS.load(Ordering::Relaxed);
+    let next = now.max(prev.saturating_add(1));
+    LAST_NS.store(next, Ordering::SeqCst);
+    next
 }
 
 /// goodTilTime, microseconds: server-adjusted now + 40 days (≥ 1 month, the

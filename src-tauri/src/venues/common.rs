@@ -666,6 +666,16 @@ impl AccountWsState {
     pub(crate) fn is_healthy(&self) -> bool {
         !self.degraded && self.session.is_some()
     }
+
+    /// Only disconnect a degraded private WS after the initial connect grace window
+    /// (`degraded_after`) has elapsed, preventing 1-second self-disconnect reconnect loops
+    /// when the first account snapshot takes >1s to arrive.
+    pub(crate) fn should_disconnect_degraded_at(&self, now: Instant) -> bool {
+        self.degraded
+            && self.session.is_some_and(|s| {
+                now.saturating_duration_since(s.connected_at) >= self.degraded_after
+            })
+    }
 }
 
 /// Shared outbound RPC hub for sending signed write frames (place/cancel/leverage)
@@ -2605,14 +2615,15 @@ async fn run_private_ws_once<H: PrivateWsHandler>(
             }
             _ = health_tick.tick() => {
                 h.ws_health_tick();
-                let (zombie, degraded, silence_secs) = {
+                let now = Instant::now();
+                let (zombie, degraded_past_grace, silence_secs) = {
                     let st = h
                         .ws_state_lock()
                         .lock()
                         .unwrap_or_else(|e| e.into_inner());
                     (
-                        st.is_zombie_at(Instant::now()),
-                        st.degraded,
+                        st.is_zombie_at(now),
+                        st.should_disconnect_degraded_at(now),
                         st.silence_disconnect.as_secs(),
                     )
                 };
@@ -2621,7 +2632,7 @@ async fn run_private_ws_once<H: PrivateWsHandler>(
                     crate::net::ws::ws_close_timeout(&mut ws).await;
                     return Err((format!("账户 WS {silence_secs} 秒无帧，主动重连"), false));
                 }
-                if degraded && h.ws_rpc_hub().is_some_and(|r| r.is_connected()) {
+                if degraded_past_grace && h.ws_rpc_hub().is_some_and(|r| r.is_connected()) {
                     detach(&format!("{venue} 私有 WS 已降级，释放写通道并切换 REST"));
                     crate::net::ws::ws_close_timeout(&mut ws).await;
                     return Err(("账户 WS 降级，主动重连恢复写通道".to_string(), false));
@@ -3130,5 +3141,28 @@ pub(crate) mod test_support {
             updated_at: 0,
         }
     }
+    #[test]
+    fn f1_private_ws_degraded_disconnect_respects_connect_grace_window() {
+        use super::AccountWsState;
+        use std::time::{Duration, Instant};
+        let mut state = AccountWsState::new(Duration::from_secs(30), Duration::from_secs(50));
+        let t0 = Instant::now();
+        state.on_connect(t0);
+        // Immediately after connect (still degraded waiting for first snapshot):
+        // must NOT self-disconnect at 1s or 29s.
+        assert!(state.degraded);
+        assert!(!state.should_disconnect_degraded_at(t0 + Duration::from_secs(1)));
+        assert!(!state.should_disconnect_degraded_at(t0 + Duration::from_secs(29)));
+        // Once degraded_after (30s) elapses without clearing degraded, self-disconnect triggers.
+        assert!(state.should_disconnect_degraded_at(t0 + Duration::from_secs(30)));
+        // Once healthy, never self-disconnect.
+        state.on_frame(t0 + Duration::from_secs(5));
+        state.clear_degraded_and_check_recovery();
+        assert!(!state.should_disconnect_degraded_at(t0 + Duration::from_secs(35)));
+        // If degraded again after being connected >= degraded_after, self-disconnect triggers.
+        state.degraded = true;
+        assert!(state.should_disconnect_degraded_at(t0 + Duration::from_secs(35)));
+    }
+
 }
 

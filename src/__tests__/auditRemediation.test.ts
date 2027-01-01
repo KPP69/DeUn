@@ -405,7 +405,7 @@ describe("Round-12 frontend audit regressions", () => {
     }
   });
 
-  it("FE-1 & FE-2: CloseConfirm distinguishes non-terminal zero-fill from IOC canceled and ProtectionModal uses fresh markPrice", () => {
+  it("FE-1 & FE-2: CloseConfirm distinguishes non-terminal zero-fill from IOC canceled and ProtectionModal uses fresh markPrice", async () => {
     for (const status of ["pending", "submitted", "open", "partially_filled"] as const) {
       const res = classifyCloseOutcome(mkOrder(99, status), 0.1);
       expect(res.kind).toBe("warn");
@@ -420,15 +420,92 @@ describe("Round-12 frontend audit regressions", () => {
       expect(canceled.message).toContain("IOC 已撤单");
     }
 
-    const protSrc = readSrc("src/components/trading/ProtectionModal.tsx");
-    expect(protSrc).toContain("const freshTarget = { ...target, markPrice: currentMarkPrice };");
-    expect(protSrc).toContain("tpslLabel(o, freshTarget)");
+    const { tpslLabel } = await import("../hooks/useTradingData");
+    const staleTarget = {
+      accountId: "a1",
+      symbol: "BTC",
+      side: "long" as const,
+      qty: 1,
+      entryPrice: 100_000,
+      markPrice: 100_000,
+    };
+    const freshTarget = { ...staleTarget, markPrice: 90_000 };
+    const trigOrder = {
+      ...mkOrder(201, "open"),
+      accountId: "a1",
+      symbol: "BTC",
+      side: "sell" as const,
+      reduceOnly: true,
+      price: 95_000,
+      triggerPx: 95_000,
+    };
+    // With stale markPrice=100k, trigger=95k looks like Stop Loss; with fresh markPrice=90k, it is Take Profit.
+    expect(tpslLabel(trigOrder, staleTarget)).toBe("sl");
+    expect(tpslLabel(trigOrder, freshTarget)).toBe("tp");
   });
 
-  it("FE-AUDIT-3: terminal tombstone uses local wall clock instead of future-skewed exchange updatedAt", () => {
-    const storeSrc = readSrc("src/store/useLiveStore.ts");
-    expect(storeSrc).toContain("const tombTs = now;");
-    expect(storeSrc).not.toContain("const tombTs = Math.max(now, o.updatedAt);");
+  it("FE-AUDIT-3: terminal tombstone uses local wall clock instead of future-skewed exchange updatedAt", async () => {
+    const { useLiveStore } = await import("../store/useLiveStore");
+    const cloid = "fe-audit-3-skew-test";
+    const now = Date.now();
+    const futureSkewed = now + 3_600_000; // +1h exchange clock skew
+    useLiveStore.setState({ orderUpdateQueue: [], terminalTombstones: {} });
+    useLiveStore.getState().pushOrderUpdate({
+      ...mkOrder(202, "filled"),
+      clientOrderId: cloid,
+      orderId: "oid-skew",
+      accountId: "acc-skew",
+      symbol: "ETH",
+      price: 3000,
+      averageFillPrice: 3000,
+      createdAt: now - 1000,
+      updatedAt: futureSkewed,
+    });
+    const tombTs = useLiveStore.getState().terminalTombstones[`acc-skew:${cloid}`];
+    expect(typeof tombTs).toBe("number");
+    // Tombstone must be anchored to local wall clock (~now), NOT futureSkewed (+1h).
+    expect(Math.abs(tombTs - now)).toBeLessThan(5_000);
+    expect(tombTs).toBeLessThan(futureSkewed - 3_000_000);
+  });
+
+  it("A9-2: summarizeAccounts deduplicates shared-wallet positions with VenueSchema.symbolPrefix priority", async () => {
+    const { summarizeAccounts } = await import("../pages/AccountPage");
+    const accounts = [
+      { id: "acc-hl", exchangeId: "hyperliquid", label: "HL", connected: true } as any,
+      { id: "acc-ent", exchangeId: "entropy", label: "ENT", connected: true } as any,
+    ];
+    const live = {
+      "acc-hl": {
+        walletKey: "0xshared",
+        status: "connected" as const,
+        equityUsd: 1000,
+        availableUsd: 800,
+        pnlUsd: 10,
+        currency: "USDC",
+        positions: [
+          { symbol: "io:BTC", side: "long", qty: 1, markPrice: 90_000 },
+        ],
+      },
+      "acc-ent": {
+        walletKey: "0xshared",
+        status: "connected" as const,
+        equityUsd: 1000,
+        availableUsd: 800,
+        pnlUsd: 10,
+        currency: "USDC",
+        positions: [
+          { symbol: "io:BTC", side: "long", qty: 1, markPrice: 95_000 },
+        ],
+      },
+    };
+    const schemas = [
+      { id: "hyperliquid", symbolPrefix: "" },
+      { id: "entropy", symbolPrefix: "io:" },
+    ];
+    const summary = summarizeAccounts(accounts, live, { schemas });
+    expect(summary.positionCount).toBe(1);
+    // Entropy owns `io:*` via symbolPrefix, so its 95,000 markPrice wins over HL's 90,000.
+    expect(summary.grossExposureUsd).toBe(95_000);
   });
 
   it("R12 A2-7: phaseMeta surfaces statusNote under monitoring phase", async () => {

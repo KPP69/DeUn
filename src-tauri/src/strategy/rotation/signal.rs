@@ -1295,7 +1295,7 @@ pub fn analyze_rotation_signals_with_pin(ctx: &RotationSignalCtx<'_>) -> Rotatio
                 -10_000.0
             };
             10_000.0 + safe_apr
-        } else if r.has_fresh_book {
+        } else if r.has_fresh_book && r.depth_cost_bps.is_some() {
             if adj_ev_bps.is_finite() {
                 adj_ev_bps.clamp(-5000.0, 5000.0)
             } else {

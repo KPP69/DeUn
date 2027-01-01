@@ -2525,20 +2525,30 @@ fn gate_25_popdex_write_rpc_exempt_from_read_cooldown() {
     );
 }
 
-/// Gate 26: PopDEX WS position updates must pass through SyncWatermark (`accept_snapshot` + `note_ws_position_snapshot`).
+/// Gate 26: PopDEX WS position updates are single-symbol incremental frames — they must NEVER
+/// advance full-account snapshot watermarks (`accept_snapshot` / `note_ws_position_snapshot` /
+/// `orders.note_snapshot`), and must guard read-only via `last_fill_at`.
 #[test]
-fn gate_26_popdex_ws_position_uses_sync_watermark() {
+fn gate_26_popdex_ws_position_is_incremental_not_full_snapshot() {
     let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
     let src = std::fs::read_to_string(manifest_dir.join("src/venues/popdex/account_ws.rs"))
         .expect("read popdex/account_ws.rs");
     let prod = strip_test_code(&src);
     assert!(
-        prod.contains("accept_snapshot"),
-        "PopDEX account_ws must check SyncWatermark::accept_snapshot before mutating positions"
+        !prod.contains("accept_snapshot"),
+        "PopDEX incremental position WS must not call accept_snapshot"
     );
     assert!(
-        prod.contains("note_ws_position_snapshot"),
-        "PopDEX account_ws must record note_ws_position_snapshot on position updates"
+        !prod.contains("note_ws_position_snapshot"),
+        "PopDEX incremental position WS must not call note_ws_position_snapshot"
+    );
+    assert!(
+        !prod.contains("orders.note_snapshot"),
+        "PopDEX incremental position WS must not call orders.note_snapshot"
+    );
+    assert!(
+        prod.contains("last_fill_at"),
+        "PopDEX incremental position WS must guard read-only against newer fills via last_fill_at"
     );
 }
 
@@ -2829,8 +2839,9 @@ fn gate_30_ws_rpc_requires_ws_healthy_and_detach_on_degraded() {
     assert!(
         common_prod.contains("attach_with_priority")
             && common_prod.contains("rpc.detach(")
-            && common_prod.contains("已降级"),
-        "venues/common.rs must use attach_with_priority and detach ws_rpc when degraded"
+            && common_prod.contains("已降级")
+            && common_prod.contains("should_disconnect_degraded_at("),
+        "venues/common.rs must use attach_with_priority, detach ws_rpc when degraded, and gate disconnect on should_disconnect_degraded_at"
     );
 }
 

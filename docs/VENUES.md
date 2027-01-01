@@ -81,6 +81,6 @@
 - 所有条件单触发价统一经 `src-tauri/src/core/precision.rs::align_trigger_price` 按「宁早勿晚」方向对齐。
 
 ### 写通道健康与协议一致性加固（v2）
-- **降级即切 REST 与紧急优先通道**：Hyperliquid / Entropy、Lighter / RH Lighter、Arcus 走私有 WS 写通道前强制校验 `ws_healthy() && ws_rpc.is_connected()`，降级瞬间立刻 `detach` 释放挂起请求无缝回落 REST；紧急平仓/撤单走独立优先队列；`CoolDownBucket` 保持 HTTP `418` 封禁窗口粘性不被 `429` 覆写。
-- **PopDEX 链上广播保护**：`fast_cancel: false`，广播后收据轮询走 `RpcCallKind::PostSendReceipt` 免读冷却且 429 转 `UnknownOutcome` 绝不重复下单；WS 回执就绪时 0ms 直接返回，增量仓位合并保留其他币种。
+- **降级即切 REST、1s 自断宽限与紧急优先通道**：Hyperliquid / Entropy、Lighter / RH Lighter、Arcus（含 `set_leverage_arcus`）走私有 WS 写通道前强制校验 `ws_healthy() && ws_rpc.is_connected()`，降级瞬间立刻 `detach` 释放挂起请求无缝回落 REST；私有 WS 进入降级态后经 1s 宽限期主动断线重连（由 `should_disconnect_degraded_at` 统一门控）；紧急平仓/撤单走独立优先队列；`CoolDownBucket` 保持 HTTP `418` 封禁窗口粘性不被 `429` 覆写。
+- **PopDEX 链上广播与增量 WS 语义**：`fast_cancel: false`、`ws_pushes_position_snapshots() = false`，广播后收据轮询走 `RpcCallKind::PostSendReceipt` 免读冷却且 429 转 `UnknownOutcome` 绝不重复下单；WS 回执就绪时 0ms 直接返回；WS `position` 帧为单标的增量推送，仅只读校验 `reconcile.last_fill_at`，严禁推进账户级全量快照水位（避免误拒同步进行中的 REST 全量持仓快照），增量仓位合并保留其他币种。
 - **Arch 与多所对账**：Arch 市价取整严格按买卖方向，拒绝零精度限价/触发价，未知市场单次刷新后 fail-closed，批量 BBO 记录过期时间戳防陈旧价差；Entropy 暂存主网帧待 `io` 帧齐备后合并发布；Lighter 重连强制刷新鉴权令牌；Arcus 批量响应不因顶层字段误短路保障部分失败自动回滚。

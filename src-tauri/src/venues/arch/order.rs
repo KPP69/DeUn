@@ -199,33 +199,72 @@ pub(crate) fn check_arch_http_200_error(v: &Value, path: &str) -> VenueResult<()
             if key == "code" && msg == "0" {
                 continue;
             }
+            let safe_msg = crate::venues::common::sanitize_http_error_body(&msg, 200);
+            let lower_msg = msg.to_ascii_lowercase();
+            let is_rate_limited = matches!(msg.as_str(), "429" | "418" | "50009" | "50011")
+                || lower_msg.contains("rate limit")
+                || lower_msg.contains("rate_limit")
+                || lower_msg.contains("too many requests")
+                || lower_msg.contains("throttl");
+            if is_rate_limited {
+                return Err(VenueError::rate_limited(
+                    msg.parse::<i64>().ok(),
+                    format!("Arch {path} 触发限流（{key}）：{safe_msg}"),
+                ));
+            }
             if key == "reason" {
-                // Valid order lifecycle statuses (including IOC partial-fill + cancel/expire)
-                // carry informational `reason` fields (e.g. `immediate_or_cancel`) that must be
-                // interpreted by `parse_place_order_response` / order query parsers, not rejected here.
-                let has_valid_order_status = v
+                let status_lower = v
                     .get("status")
                     .and_then(|s| s.as_str())
-                    .map(|s| s.trim().to_ascii_lowercase())
-                    .is_some_and(|st| {
-                        matches!(
-                            st.as_str(),
-                            "filled"
-                                | "partially_filled"
-                                | "resting"
-                                | "open"
-                                | "placed"
-                                | "accepted"
-                                | "triggered"
-                                | "cancelled"
-                                | "canceled"
-                                | "expired"
-                        )
-                    });
-                let lower = msg.to_ascii_lowercase();
-                if has_valid_order_status
+                    .map(|s| s.trim().to_ascii_lowercase());
+                let is_active_or_filled_status = status_lower.as_deref().is_some_and(|st| {
+                    matches!(
+                        st,
+                        "filled"
+                            | "partially_filled"
+                            | "resting"
+                            | "open"
+                            | "placed"
+                            | "accepted"
+                            | "triggered"
+                    )
+                });
+                let is_cancel_status = status_lower
+                    .as_deref()
+                    .is_some_and(|st| matches!(st, "cancelled" | "canceled" | "expired"));
+                let is_informational_cancel_reason = matches!(
+                    lower_msg.as_str(),
+                    "immediate_or_cancel"
+                        | "ioc"
+                        | "fill_or_kill"
+                        | "fok"
+                        | "time_in_force_expired"
+                        | "tif_expired"
+                        | "user_cancelled"
+                        | "user_canceled"
+                        | "client_cancelled"
+                        | "client_canceled"
+                        | "cancelled_by_user"
+                        | "canceled_by_user"
+                        | "post_only"
+                        | "post_only_cancelled"
+                        | "post_only_canceled"
+                        | "self_trade_prevention"
+                        | "stp"
+                        | "no_liquidity"
+                        | "unfilled"
+                );
+                let has_fills = v
+                    .get("filled_lots")
+                    .and_then(|x| x.as_u64().or_else(|| x.as_str().and_then(|s| s.parse().ok())))
+                    .is_some_and(|n| n > 0)
+                    || v.get("fills")
+                        .and_then(|x| x.as_array())
+                        .is_some_and(|a| !a.is_empty());
+                if is_active_or_filled_status
+                    || (is_cancel_status && (is_informational_cancel_reason || has_fills))
                     || matches!(
-                        lower.as_str(),
+                        lower_msg.as_str(),
                         "filled"
                             | "ok"
                             | "accepted"
@@ -242,19 +281,6 @@ pub(crate) fn check_arch_http_200_error(v: &Value, path: &str) -> VenueResult<()
                 {
                     continue;
                 }
-            }
-            let safe_msg = crate::venues::common::sanitize_http_error_body(&msg, 200);
-            let lower_msg = msg.to_ascii_lowercase();
-            let is_rate_limited = matches!(msg.as_str(), "429" | "418" | "50009" | "50011")
-                || lower_msg.contains("rate limit")
-                || lower_msg.contains("rate_limit")
-                || lower_msg.contains("too many requests")
-                || lower_msg.contains("throttl");
-            if is_rate_limited {
-                return Err(VenueError::rate_limited(
-                    msg.parse::<i64>().ok(),
-                    format!("Arch {path} 触发限流（{key}）：{safe_msg}"),
-                ));
             }
             return Err(VenueError::rejected(format!(
                 "Arch {path} 拒单（{key}）：{safe_msg}"
