@@ -688,7 +688,7 @@ pub fn step(
             step_b,
             corridor,
             current_gross_apr_pct,
-            current_net_apr_pct,
+            current_net_apr_pct: _,
             next_funding_time_ms,
             switch_migration_justified,
         } => {
@@ -747,13 +747,7 @@ pub fn step(
                     next.locked_hold_max_min = Some(v);
                 }
             }
-            let hold_max_m = next
-                .locked_hold_max_min
-                .or_else(|| legs.auto_hold_max.filter(|v| v.is_finite() && *v >= hold_min_m))
-                .unwrap_or(120.0)
-                .max(hold_min_m);
             let min_hold_sec = (hold_min_m * 60.0) as i64;
-            let _ = hold_max_m;
 
             // 2. Urgent corridor breach exit (bypasses settlement defer & min_hold).
             if let Some(plan) = corridor {
@@ -911,26 +905,9 @@ pub fn step(
                                 urgent: false,
                             });
                             return (next, cmds);
-                        } else if elapsed >= MILD_NEG_DEBOUNCE_MS
-                            && (free_maker_exit || elapsed >= MILD_NEG_PERSIST_EXIT_MS)
-                        {
-                            next.mild_neg_since_ms = None;
-                            next.phase = RotationPhase::Closing;
-                            next.close_urgent = false;
-                            next.wait_started_ms = Some(now_ms);
-                            next.last_reason = Some(if free_maker_exit {
-                                "轻度负费率已达保本线，挂单无痛离场".to_string()
-                            } else {
-                                "轻度负费率持续超过 6 小时，挂单平滑退出".to_string()
-                            });
-                            next.close_reason = Some("negative_funding".into());
-                            cmds.push(RotationCommand::StartClose {
-                                reason: "negative_funding".into(),
-                                urgent: false,
-                            });
-                            return (next, cmds);
                         }
-                    } else if elapsed >= MILD_NEG_DEBOUNCE_MS
+                    }
+                    if elapsed >= MILD_NEG_DEBOUNCE_MS
                         && (free_maker_exit || elapsed >= MILD_NEG_PERSIST_EXIT_MS)
                     {
                         next.mild_neg_since_ms = None;
@@ -1034,7 +1011,6 @@ pub fn step(
             // 8. Hard Exit 4: Migration switch to a strictly better candidate (breakeven gated, L2 verified).
             //    When carry decayed below target floor, cap min_hold_sec at 30m so auto_hold_min
             //    never traps a breakeven position for 12 hours.
-            let _ = current_net_apr_pct;
             let carry_decayed = current_gross_apr_pct
                 .is_some_and(|g| g.is_finite() && g < params.min_apr_pct.max(10.0));
             let effective_migration_min_hold = if carry_decayed {

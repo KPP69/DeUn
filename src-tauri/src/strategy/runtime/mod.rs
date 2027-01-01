@@ -383,6 +383,8 @@ fn remove_cancel_entry(strategy_id: &str) {
                 if entry.epoch == 0 {
                     map.remove(strategy_id);
                 }
+            } else if entry.epoch == 0 {
+                entry.pending_remove = true;
             }
         }
     }
@@ -2357,6 +2359,10 @@ pub fn record_partial_rotation_manual_close_leg(
             ef * 0.5
         };
         tranche_fee_add += entry_share;
+    } else if exit_fee_usd.is_finite() && exit_fee_usd > 0.0 {
+        // Mirror `settle_manual_close` (`None => exit_fee_usd * 2.0`) so a 2-step
+        // manual close without recorded `entry_fee_usd` does not drop Leg A's entry fee.
+        tranche_fee_add += exit_fee_usd;
     }
     if tranche_fee_add > 0.0 {
         rs.closed_tranche_fee_usd += tranche_fee_add;

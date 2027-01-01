@@ -2028,7 +2028,7 @@ pub async fn tick_rotation_strategy(
                 let hold_h = if r.auto_hold_max.is_finite() && r.auto_hold_max > 0.0 {
                     (r.auto_hold_max / 60.0).max(1.0)
                 } else {
-                    DEFAULT_AUTO_HOLD_MAX.max(1.0)
+                    (DEFAULT_AUTO_HOLD_MAX / 60.0).max(1.0)
                 };
                 let sunk_entry_apr = (0.5 * eff_cost / 100.0) * (8_760.0 / hold_h);
                 Some(base_net + sunk_entry_apr)
@@ -3496,14 +3496,15 @@ struct RotationCloseFeeInput<'a> {
     now: i64,
     est_total_fee: f64,
     has_orphan_rollback: bool,
+    has_closed_tranches: bool,
 }
 
 fn resolve_rotation_close_total_fee(input: RotationCloseFeeInput<'_>) -> f64 {
     // Mirror the entry-path guard: when an asymmetric close triggered an orphan
-    // rollback, the original close order under `origin` includes the rolled-back
-    // excess qty (already accounted for in `maybe_record_orphan_rollback`), so
-    // summing all real close fees without proration would double-count.
-    if input.has_orphan_rollback {
+    // rollback, or prior partial/reconcile tranches already booked their exit
+    // fees into `closed_tranche_fee_usd` (which are excluded from `close_cloids`),
+    // keep `est_total_fee` so prior tranche fees are never discarded or double-counted.
+    if input.has_orphan_rollback || input.has_closed_tranches {
         return input.est_total_fee;
     }
     let has_close_cloids = !input.close_cloids.is_empty();
@@ -4382,6 +4383,9 @@ async fn run_close(
                         now,
                         est_total_fee,
                         has_orphan_rollback: orphan_rollback.is_some(),
+                        has_closed_tranches: has_closed_tranches(state)
+                            || (state.closed_tranche_fee_usd.is_finite()
+                                && state.closed_tranche_fee_usd > 0.0),
                     });
                     let close_price_pnl = compute_leg_realized_price_pnl(
                         legs.qty_a, entry_px_a, avg_px_a, legs.qty_b, entry_px_b, avg_px_b,
@@ -10267,7 +10271,7 @@ mod tests {
         );
 
         let close_cloids = vec!["close-1".to_string()];
-        // Without orphan rollback: entry (2.0) + real exit (6.0) = 8.0.
+        // Without orphan rollback or prior tranches: entry (2.0) + real exit (6.0) = 8.0.
         let normal = resolve_rotation_close_total_fee(RotationCloseFeeInput {
             orders: &orders,
             origin,
@@ -10277,6 +10281,7 @@ mod tests {
             now: 2_000,
             est_total_fee: 4.0,
             has_orphan_rollback: false,
+            has_closed_tranches: false,
         });
         assert!((normal - 8.0).abs() < 1e-9, "expected 8.0, got {normal}");
 
@@ -10290,8 +10295,28 @@ mod tests {
             now: 2_000,
             est_total_fee: 4.0,
             has_orphan_rollback: true,
+            has_closed_tranches: false,
         });
         assert!((rolled - 4.0).abs() < 1e-9, "expected 4.0, got {rolled}");
+
+        // A1-1: With prior closed tranches (e.g. :reconcile / partial manual close),
+        // must keep est_total_fee (which includes closed_tranche_fee_usd) instead of
+        // overwriting with entry_fee + final close_cloids only.
+        let with_tranches = resolve_rotation_close_total_fee(RotationCloseFeeInput {
+            orders: &orders,
+            origin,
+            close_cloids: &close_cloids,
+            recorded_entry_fee: Some(2.0),
+            prev_opened_at: Some(1_000),
+            now: 2_000,
+            est_total_fee: 11.5,
+            has_orphan_rollback: false,
+            has_closed_tranches: true,
+        });
+        assert!(
+            (with_tranches - 11.5).abs() < 1e-9,
+            "expected 11.5 preserving prior tranche fees, got {with_tranches}"
+        );
     }
 
     #[test]

@@ -195,6 +195,9 @@ impl HyperliquidAdapter {
 
 impl Drop for HyperliquidAdapter {
     fn drop(&mut self) {
+        if let Some(secret) = self.agent_secret.as_ref() {
+            signing::evict_signing_key(secret);
+        }
         self.unregister_active_adapter();
     }
 }

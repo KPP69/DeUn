@@ -271,7 +271,9 @@ fn map_order_error_inner(
             || detail_lower.contains("ratelimit")
             || detail_lower.contains("too many requests")
         {
-            let rl_code = if err_code == Some(418) || detail_lower.contains("418") {
+            let rl_code = if err_code == Some(418)
+                || crate::core::error::contains_code_token(&detail_lower, "418")
+            {
                 418
             } else {
                 429
@@ -731,6 +733,7 @@ where
 
 async fn await_arcus_cancel_settle<'a>(
     orders: &crate::store::orders::OrderStore,
+    account_id: &str,
     cloid: Option<&str>,
     notify: Option<&'a tokio::sync::Notify>,
     mut wake: Option<&mut std::pin::Pin<Box<tokio::sync::futures::Notified<'a>>>>,
@@ -740,7 +743,10 @@ async fn await_arcus_cancel_settle<'a>(
         tokio::time::sleep(max_wait).await;
         return;
     };
-    if orders.get(c).is_some_and(|o| o.status.is_terminal()) {
+    if orders
+        .get_for_account(account_id, c)
+        .is_some_and(|o| o.status.is_terminal())
+    {
         return;
     }
     let Some(notify) = notify else {
@@ -765,7 +771,10 @@ async fn await_arcus_cancel_settle<'a>(
                 .await
                 .is_ok()
         };
-        if orders.get(c).is_some_and(|o| o.status.is_terminal()) {
+        if orders
+            .get_for_account(account_id, c)
+            .is_some_and(|o| o.status.is_terminal())
+        {
             return;
         }
         if !woke {
@@ -1362,8 +1371,8 @@ impl ArcusAdapter {
         };
         let tracked_cloid = self
             .orders
-            .get_for_account(&self.account_id, order_id)
-            .or_else(|| self.orders.get_by_account_oid(&self.account_id, order_id))
+            .get_for_account(&self.account_id, trimmed)
+            .or_else(|| self.orders.get_by_account_oid(&self.account_id, trimmed))
             .map(|o| o.client_order_id);
         let ws_notify = tracked_cloid.as_deref().map(|c| self.orders.notifier_for(c));
         let mut ws_wake = ws_notify.as_ref().map(|n| {
@@ -1408,6 +1417,7 @@ impl ArcusAdapter {
         // terminal state, capping fallback wait at 250ms when WS has not arrived.
         await_arcus_cancel_settle(
             &self.orders,
+            &self.account_id,
             tracked_cloid.as_deref(),
             ws_notify.as_deref(),
             ws_wake.as_mut(),
@@ -1664,7 +1674,15 @@ impl ArcusAdapter {
 
         match self.query_order_by_id_arcus(&cloid.to_ascii_lowercase()).await {
             Ok(parsed) => Ok(with_cloid(parsed)),
-            Err(VenueError::Rejected { .. }) => Err(VenueError::rejected(UNKNOWN_OID.to_string())),
+            Err(VenueError::Rejected { code, ref msg })
+                if !matches!(code, Some(401 | 403))
+                    && !crate::core::error::contains_code_token(&msg.to_ascii_lowercase(), "401")
+                    && !crate::core::error::contains_code_token(&msg.to_ascii_lowercase(), "403")
+                    && !msg.to_ascii_lowercase().contains("unauthorized")
+                    && !msg.to_ascii_lowercase().contains("forbidden") =>
+            {
+                Err(VenueError::rejected(UNKNOWN_OID.to_string()))
+            }
             Err(e) => Err(e),
         }
     }
@@ -2487,6 +2505,7 @@ mod tests {
         let t0 = Instant::now();
         await_arcus_cancel_settle(
             &orders,
+            "acc-arcus-1",
             Some(&cloid),
             Some(notify.as_ref()),
             Some(&mut wake),

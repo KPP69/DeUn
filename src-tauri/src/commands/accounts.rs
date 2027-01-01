@@ -88,6 +88,17 @@ pub async fn connect_account(
     connect_account_internal(state.inner(), &id).await
 }
 
+async fn get_account_async(
+    db: &Arc<crate::data_engine::DataEngine>,
+    id: &str,
+) -> Result<Option<crate::store::accounts::AccountRow>, String> {
+    let db = db.clone();
+    let id = id.to_string();
+    tokio::task::spawn_blocking(move || db.get_account(&id))
+        .await
+        .map_err(|e| format!("读取账户任务异常：{e}"))?
+}
+
 async fn connect_account_inner(
     state: Arc<AppState>,
     id: String,
@@ -103,9 +114,8 @@ async fn connect_account_inner(
             {
                 return Ok(live);
             }
-            let adapter_id = state
-                .db
-                .get_account(&id)
+            let adapter_id = get_account_async(&state.db, &id)
+                .await
                 .ok()
                 .flatten()
                 .map(|r| r.exchange_id)
@@ -127,9 +137,8 @@ async fn connect_account_inner(
                 ts: chrono::Utc::now().timestamp_millis(),
             });
         }
-        let row = state
-            .db
-            .get_account(&id)?
+        let row = get_account_async(&state.db, &id)
+            .await?
             .ok_or_else(|| "找不到该账户".to_string())?;
         let vault = state.vault.store()?;
         let mut creds = vault
@@ -174,7 +183,7 @@ async fn connect_account_inner(
         // The account may have been deleted while the connect was in flight:
         // re-check the row before spawning the run loop, or a deleted account
         // would keep syncing with no DB row behind it.
-        match state.db.get_account(&id) {
+        match get_account_async(&state.db, &id).await {
             Ok(Some(_)) => {}
             Ok(None) => {
                 stop_account_sync_parts_locked(&state.sync, &state.bus, &id).await;
@@ -195,7 +204,7 @@ async fn connect_account_inner(
         // instead of leaving an orphaned poll loop (and its credentials)
         // behind. A delete landing after this check aborts the task via the
         // registered handle in stop_account_sync instead.
-        match state.db.get_account(&id) {
+        match get_account_async(&state.db, &id).await {
             Ok(Some(_)) => {}
             Ok(None) => {
                 stop_account_sync_parts_locked(&state.sync, &state.bus, &id).await;

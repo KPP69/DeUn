@@ -77,12 +77,11 @@ impl PopdexSigner {
         if stripped.len() != 64 {
             return Err("Agent 私钥必须是 64 位十六进制（32 字节）".to_string());
         }
-        let mut raw = [0u8; 32];
-        hex::decode_to_slice(stripped, &mut raw)
+        let mut raw = zeroize::Zeroizing::new([0u8; 32]);
+        hex::decode_to_slice(stripped, &mut *raw)
             .map_err(|_| "Agent 私钥包含非法十六进制字符".to_string())?;
-        let signing_key = SigningKey::from_bytes((&raw).into())
+        let signing_key = SigningKey::from_bytes((&*raw).into())
             .map_err(|_| "Agent 私钥不是合法的 secp256k1 标量".to_string())?;
-        raw.fill(0);
 
         let verifying = signing_key.verifying_key();
         let uncompressed = verifying.to_encoded_point(false);

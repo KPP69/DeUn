@@ -271,6 +271,15 @@ fn cached_signing_key(secret: &[u8; 32]) -> Result<SigningKey, String> {
     Ok(sk)
 }
 
+/// Remove a specific agent key from `SIGNING_KEY_CACHE` when its adapter drops
+/// (e.g., on account deletion or key rotation) so retired keys do not linger.
+pub fn evict_signing_key(secret: &[u8; 32]) {
+    if let Some(cache) = SIGNING_KEY_CACHE.get() {
+        let key_id = keccak256(secret);
+        crate::core::util::lock_recover(cache).remove(&key_id);
+    }
+}
+
 pub fn sign_l1_action(secret: &[u8; 32], action: &Mp, nonce: u64) -> Result<HlSignature, String> {
     sign_l1_action_with_expiry(secret, action, nonce, None)
 }

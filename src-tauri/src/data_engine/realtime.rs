@@ -1335,9 +1335,8 @@ impl RealtimeEngine {
             std::collections::VecDeque::new();
         let mut pending_dynamic_set: HashSet<String> = HashSet::new();
         let mut sub_err_backoff: HashMap<String, (u32, std::time::Instant)> = HashMap::new();
-        let mut dynamic_sub_tick = tokio::time::interval(Duration::from_millis(50));
-        dynamic_sub_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        dynamic_sub_tick.tick().await;
+        let dynamic_sub_sleep = tokio::time::sleep(Duration::from_millis(50));
+        tokio::pin!(dynamic_sub_sleep);
         let mut scratch_bids: Vec<(f64, f64)> = Vec::with_capacity(32);
         let mut scratch_asks: Vec<(f64, f64)> = Vec::with_capacity(32);
         let mut arcus_last_seq: HashMap<String, u64> = HashMap::new();
@@ -1387,7 +1386,7 @@ impl RealtimeEngine {
                         }
                     }
                 }
-                _ = dynamic_sub_tick.tick(), if !pending_dynamic_subs.is_empty() => {
+                _ = &mut dynamic_sub_sleep, if !pending_dynamic_subs.is_empty() => {
                     let now_inst = std::time::Instant::now();
                     let queue_len = pending_dynamic_subs.len();
                     for _ in 0..queue_len {
@@ -1417,6 +1416,23 @@ impl RealtimeEngine {
                             break;
                         }
                     }
+                    if !pending_dynamic_subs.is_empty() {
+                        let now_after = std::time::Instant::now();
+                        let next_delay = pending_dynamic_subs
+                            .iter()
+                            .map(|s| {
+                                sub_err_backoff
+                                    .get(s)
+                                    .map(|(_, at)| at.saturating_duration_since(now_after))
+                                    .unwrap_or(Duration::ZERO)
+                            })
+                            .min()
+                            .unwrap_or(Duration::ZERO)
+                            .max(Duration::from_millis(50));
+                        dynamic_sub_sleep
+                            .as_mut()
+                            .reset(tokio::time::Instant::now() + next_delay);
+                    }
                 }
                 cmd = cmd_rx.recv() => {
                     let Some(cmd) = cmd else {
@@ -1429,6 +1445,9 @@ impl RealtimeEngine {
                             }
                             pending_dynamic_set.insert(sym.clone());
                             pending_dynamic_subs.push_back(sym);
+                            dynamic_sub_sleep
+                                .as_mut()
+                                .reset(tokio::time::Instant::now() + Duration::from_millis(50));
                         }
                         MuxCmd::Unsubscribe(sym) => {
                             sub_err_backoff.remove(&sym);
@@ -1818,7 +1837,14 @@ impl RealtimeEngine {
                                                 (attempts, std::time::Instant::now() + Duration::from_millis(delay_ms)),
                                             );
                                             if pending_dynamic_set.insert(failed_sym.clone()) {
+                                                let was_empty = pending_dynamic_subs.is_empty();
                                                 pending_dynamic_subs.push_back(failed_sym);
+                                                if was_empty {
+                                                    dynamic_sub_sleep.as_mut().reset(
+                                                        tokio::time::Instant::now()
+                                                            + Duration::from_millis(delay_ms),
+                                                    );
+                                                }
                                             }
                                         }
                                     }

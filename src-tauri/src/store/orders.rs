@@ -398,6 +398,12 @@ impl OrderStore {
     ) -> usize {
         let mut removed = ledger.fills.remove(cloid).map(|v| v.len()).unwrap_or(0);
         if !oid.is_empty() {
+            if !account_id.is_empty() {
+                let ns_key = format!("{account_id}:oid:{oid}");
+                if let Some(ns_trades) = ledger.fills.remove(&ns_key) {
+                    removed = removed.saturating_add(ns_trades.len());
+                }
+            }
             if let Some(trades) = ledger.fills.get_mut(oid) {
                 let before = trades.len();
                 trades.retain(|t| t.account_id != account_id);
@@ -1831,7 +1837,7 @@ impl OrderStore {
                 db.save_trade_fills(&old_key, true, &[]);
             }
             for (old_key, ids) in purged_old_local_ids {
-                db.delete_local_trade_fills(&old_key, &ids);
+                db.delete_local_trade_fills(account_id, &old_key, &ids);
             }
         }
         migrated_vwap
@@ -2075,7 +2081,7 @@ impl OrderStore {
             sanitize_order_fields(&mut row);
             if !unchanged {
                 self.insert(row.clone());
-                live.push(self.get(&row.client_order_id).unwrap_or(row));
+                live.push(self.get_for_account(account_id, &row.client_order_id).unwrap_or(row));
             } else {
                 live.push(row);
             }

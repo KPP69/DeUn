@@ -63,6 +63,7 @@ enum OrderWriteCmd {
         fills: Vec<crate::core::types::TradeInfo>,
     },
     DeleteLocalFills {
+        account_id: String,
         cloid: String,
         trade_ids: Vec<String>,
     },
@@ -226,7 +227,7 @@ fn execute_order_write_batch_once(
             })?;
         let mut del_local_id = tx
             .prepare_cached(
-                "DELETE FROM trade_fills WHERE client_order_id = ?1 AND trade_id = ?2 AND trade_id LIKE 'local:%'",
+                "DELETE FROM trade_fills WHERE client_order_id = ?1 AND trade_id = ?2 AND trade_id LIKE 'local:%' AND (?3 = '' OR json_extract(payload_json, '$.accountId') = ?3)",
             )
             .map_err(|e| {
                 (
@@ -262,60 +263,7 @@ fn execute_order_write_batch_once(
                 )
             })?;
 
-        fn canonical_fill_trade_id(f: &crate::core::types::TradeInfo, cloid: &str) -> String {
-            let raw = f.trade_id.trim();
-            if raw.starts_with("local:") {
-                return raw.to_string();
-            }
-            if raw.is_empty() {
-                return format!(
-                    "{}:synth:{}:{}:{}:{}:{:.8}:{:.8}",
-                    f.exchange_id,
-                    f.account_id,
-                    f.order_id,
-                    cloid,
-                    f.timestamp,
-                    f.price,
-                    f.quantity
-                );
-            }
-            let base = match (!f.exchange_id.is_empty(), !f.account_id.is_empty()) {
-                (true, true) => {
-                    let prefix = format!("{}:{}:", f.exchange_id, f.account_id);
-                    if raw.starts_with(&prefix) {
-                        raw.to_string()
-                    } else {
-                        format!("{prefix}{raw}")
-                    }
-                }
-                (true, false) => {
-                    let prefix = format!("{}:", f.exchange_id);
-                    if raw.starts_with(&prefix) {
-                        raw.to_string()
-                    } else {
-                        format!("{prefix}{raw}")
-                    }
-                }
-                (false, true) => {
-                    let prefix = format!("{}:", f.account_id);
-                    if raw.starts_with(&prefix) {
-                        raw.to_string()
-                    } else {
-                        format!("{prefix}{raw}")
-                    }
-                }
-                (false, false) => raw.to_string(),
-            };
-            // Lighter self-trades share the same `trade_id` across the sell (ask) and buy (bid) legs.
-            // Suffix with `:side` so SQLite `PRIMARY KEY (trade_id)` retains both legs cleanly.
-            if crate::core::util::self_trade_shares_trade_id(&f.exchange_id) && !f.side.is_empty() {
-                let side_suffix = format!(":{}", f.side);
-                if !base.ends_with(&side_suffix) {
-                    return format!("{base}{side_suffix}");
-                }
-            }
-            base
-        }
+        // Canonicalization is shared with `migrate_schema` via module-level `canonical_fill_trade_id`.
 
         fn apply_cmd(
             cmd: &OrderWriteCmd,
@@ -421,11 +369,11 @@ fn execute_order_write_batch_once(
                         }
                     }
                 }
-                OrderWriteCmd::DeleteLocalFills { cloid, trade_ids } => {
+                OrderWriteCmd::DeleteLocalFills { account_id, cloid, trade_ids } => {
                     if !cloid.is_empty() {
                         for tid in trade_ids {
                             if tid.starts_with("local:") {
-                                del_local_id.execute(params![cloid, tid]).map_err(|e| {
+                                del_local_id.execute(params![cloid, tid, account_id]).map_err(|e| {
                                     (
                                         format!("定向清理 local trade_fills({cloid}/{tid}) 失败：{e}"),
                                         is_sqlite_busy_or_locked(&e),
@@ -657,7 +605,65 @@ fn spawn_order_history_writer(
     }
 }
 
-const LATEST_SCHEMA_VERSION: i64 = 1;
+pub(crate) fn canonical_fill_trade_id(f: &crate::core::types::TradeInfo, cloid: &str) -> String {
+    let raw = f.trade_id.trim();
+    if raw.starts_with("local:") {
+        return raw.to_string();
+    }
+    if raw.is_empty() {
+        return format!(
+            "{}:synth:{}:{}:{}:{}:{:.8}:{:.8}",
+            f.exchange_id,
+            f.account_id,
+            f.order_id,
+            cloid,
+            f.timestamp,
+            f.price,
+            f.quantity
+        );
+    }
+    let base = match (!f.exchange_id.is_empty(), !f.account_id.is_empty()) {
+        (true, true) => {
+            let prefix = format!("{}:{}:", f.exchange_id, f.account_id);
+            let legacy_prefix = format!("{}:", f.exchange_id);
+            if raw.starts_with(&prefix) {
+                raw.to_string()
+            } else if let Some(stripped) = raw.strip_prefix(&legacy_prefix) {
+                format!("{prefix}{stripped}")
+            } else {
+                format!("{prefix}{raw}")
+            }
+        }
+        (true, false) => {
+            let prefix = format!("{}:", f.exchange_id);
+            if raw.starts_with(&prefix) {
+                raw.to_string()
+            } else {
+                format!("{prefix}{raw}")
+            }
+        }
+        (false, true) => {
+            let prefix = format!("{}:", f.account_id);
+            if raw.starts_with(&prefix) {
+                raw.to_string()
+            } else {
+                format!("{prefix}{raw}")
+            }
+        }
+        (false, false) => raw.to_string(),
+    };
+    // Lighter self-trades share the same `trade_id` across the sell (ask) and buy (bid) legs.
+    // Suffix with `:side` so SQLite `PRIMARY KEY (trade_id)` retains both legs cleanly.
+    if crate::core::util::self_trade_shares_trade_id(&f.exchange_id) && !f.side.is_empty() {
+        let side_suffix = format!(":{}", f.side);
+        if !base.ends_with(&side_suffix) {
+            return format!("{base}{side_suffix}");
+        }
+    }
+    base
+}
+
+const LATEST_SCHEMA_VERSION: i64 = 2;
 
 fn table_has_column(conn: &rusqlite::Connection, table: &str, col: &str) -> Result<bool, rusqlite::Error> {
     let mut stmt = conn.prepare(&format!("PRAGMA table_info({table});"))?;
@@ -749,7 +755,61 @@ fn migrate_schema(conn: &mut Connection) -> Result<(), Box<dyn std::error::Error
         )?;
         tx.commit()?;
     }
+    if cur < 2 {
+        migrate_trade_fills_canonical_pk(conn)?;
+    }
     migrate_order_history_scalar_columns(conn)?;
+    Ok(())
+}
+
+/// Schema v2 migration: rewrite legacy `{exchange_id}:{raw}` rows in `trade_fills`
+/// to account-scoped `{exchange_id}:{account_id}:{raw}` primary keys, deduplicating
+/// against any already-inserted new-format row by keeping the newest timestamp.
+fn migrate_trade_fills_canonical_pk(conn: &mut Connection) -> Result<(), Box<dyn std::error::Error>> {
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let rows: Vec<(String, String, String, i64, String)> = {
+        let mut stmt = tx.prepare(
+            "SELECT trade_id, client_order_id, exchange_id, timestamp, payload_json
+             FROM trade_fills
+             WHERE trade_id NOT LIKE 'local:%'",
+        )?;
+        let mapped = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, i64>(3)?,
+                r.get::<_, String>(4)?,
+            ))
+        })?;
+        mapped.collect::<Result<Vec<_>, _>>()?
+    };
+    {
+        let mut upsert = tx.prepare(
+            "INSERT INTO trade_fills(trade_id, client_order_id, exchange_id, timestamp, payload_json)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(trade_id) DO UPDATE SET
+               client_order_id = excluded.client_order_id,
+               exchange_id = excluded.exchange_id,
+               timestamp = excluded.timestamp,
+               payload_json = excluded.payload_json
+             WHERE excluded.timestamp >= trade_fills.timestamp",
+        )?;
+        let mut delete_old = tx.prepare("DELETE FROM trade_fills WHERE trade_id = ?1")?;
+        for (old_id, cloid, exchange_id, ts, payload_json) in rows {
+            let Ok(fill) = serde_json::from_str::<crate::core::types::TradeInfo>(&payload_json) else {
+                continue;
+            };
+            let new_id = canonical_fill_trade_id(&fill, &cloid);
+            if new_id == old_id {
+                continue;
+            }
+            upsert.execute(params![new_id, cloid, exchange_id, ts, payload_json])?;
+            delete_old.execute(params![old_id])?;
+        }
+    }
+    tx.execute_batch("PRAGMA user_version = 2;")?;
+    tx.commit()?;
     Ok(())
 }
 
@@ -1124,15 +1184,16 @@ impl DataEngine {
         );
     }
 
-    /// Delete specific migrated `local:*` synthetic fills under `cloid` without
-    /// disturbing other accounts' rows that may still share the same legacy key.
-    pub fn delete_local_trade_fills(&self, cloid: &str, trade_ids: &[String]) {
+    /// Delete specific migrated `local:*` synthetic fills under `cloid` scoped to
+    /// `account_id` without disturbing other accounts' rows that share the legacy key.
+    pub fn delete_local_trade_fills(&self, account_id: &str, cloid: &str, trade_ids: &[String]) {
         if cloid.is_empty() || trade_ids.is_empty() {
             return;
         }
         let label = format!("delete_local_fills ({cloid})");
         self.enqueue_order_cmd(
             OrderWriteCmd::DeleteLocalFills {
+                account_id: account_id.to_string(),
                 cloid: cloid.to_string(),
                 trade_ids: trade_ids.to_vec(),
             },

@@ -1960,7 +1960,7 @@ pub(crate) fn resolve_auto_with_master(
             let mut stats = deps.stats.lock().unwrap_or_else(|e| e.into_inner());
             let entry = stats.entry(inst.id.clone()).or_default();
             entry.status_phase = Some("monitoring".to_string());
-            entry.status_note = Some(note);
+            entry.status_note = Some(note.clone());
             if entry
                 .last_ready_log_ms
                 .is_none_or(|ts| now.saturating_sub(ts) >= 300_000)
@@ -1975,11 +1975,7 @@ pub(crate) fn resolve_auto_with_master(
             log(
                 deps,
                 "info",
-                format!(
-                    "[监控中] 策略 {} 实时监控中（{} 个已录，0 个达标）",
-                    inst.display_tag(),
-                    ready_count
-                ),
+                format!("[监控中] 策略 {} {}", inst.display_tag(), note),
             );
         }
         return None;

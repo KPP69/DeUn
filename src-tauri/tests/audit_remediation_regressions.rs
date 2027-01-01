@@ -1694,7 +1694,7 @@ fn ex_f1_delete_local_trade_fills_removes_only_migrated_account_rows() {
         ..fill_a.clone()
     };
     db.save_trade_fills("oid-shared", false, &[fill_a.clone(), fill_b.clone()]);
-    db.delete_local_trade_fills("oid-shared", &["local:accA:1".to_string()]);
+    db.delete_local_trade_fills("accA", "oid-shared", &["local:accA:1".to_string()]);
     db.flush_order_history().expect("flush");
 
     let loaded = db.load_trade_fills(100);
@@ -2316,4 +2316,161 @@ fn audit_r13_p2_6_resolve_subscribed_err_sym_ignores_non_symbol_id() {
         ),
         Some("ETH".to_string())
     );
+}
+
+
+
+#[test]
+fn trade_fills_v2_migration_dedupes_legacy_pk_and_prevents_double_count() {
+    use deun_lib::core::types::TradeInfo;
+    use deun_lib::data_engine::DataEngine;
+
+    let dir = std::env::temp_dir().join(format!(
+        "deun-v2-mig-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).expect("mkdir");
+    let mk_paths = || PortablePaths {
+        root: dir.clone(),
+        data_dir: dir.clone(),
+        db_path: dir.join("deun.db"),
+        log_dir: dir.join("logs"),
+        vault_key_path: dir.join("vault.key"),
+        vault_enc_path: dir.join("vault.enc"),
+    };
+    let db_path = dir.join("deun.db");
+
+    {
+        let _engine = DataEngine::open(mk_paths()).expect("bootstrap");
+    }
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    let legacy_fill = TradeInfo {
+        trade_id: "fill-9001".to_string(),
+        exchange_id: "hyperliquid".to_string(),
+        order_id: "oid-9001".to_string(),
+        client_order_id: "cloid-9001".to_string(),
+        account_id: "acc-1".to_string(),
+        symbol: "BTC".to_string(),
+        side: "buy".to_string(),
+        price: 50_000.0,
+        quantity: 0.1,
+        fee: Some(2.5),
+        fee_currency: Some("USDC".to_string()),
+        timestamp: now_ms - 10_000,
+    };
+    let legacy_json = serde_json::to_string(&legacy_fill).unwrap();
+    let mut newer_fill = legacy_fill.clone();
+    newer_fill.timestamp = now_ms - 5_000;
+    let newer_json = serde_json::to_string(&newer_fill).unwrap();
+    {
+        let conn = rusqlite::Connection::open(&db_path).expect("raw sqlite");
+        conn.execute(
+            "INSERT INTO trade_fills(trade_id, client_order_id, exchange_id, timestamp, payload_json)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            rusqlite::params![
+                "hyperliquid:fill-9001",
+                "cloid-9001",
+                "hyperliquid",
+                legacy_fill.timestamp,
+                legacy_json
+            ],
+        )
+        .expect("insert legacy row");
+        conn.execute(
+            "INSERT INTO trade_fills(trade_id, client_order_id, exchange_id, timestamp, payload_json)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            rusqlite::params![
+                "hyperliquid:acc-1:fill-9001",
+                "cloid-9001",
+                "hyperliquid",
+                newer_fill.timestamp,
+                newer_json
+            ],
+        )
+        .expect("insert new row");
+        conn.execute_batch("PRAGMA user_version = 1;").expect("set v1");
+    }
+
+    let engine = DataEngine::open(mk_paths()).expect("reopen with v2 migration");
+    let fills = engine.load_trade_fills(100);
+    assert_eq!(fills.len(), 1, "expected 1 deduped fill after v2 migration, got {}", fills.len());
+
+    let mut replayed = legacy_fill.clone();
+    replayed.trade_id = "hyperliquid:fill-9001".to_string();
+    replayed.timestamp = now_ms - 1_000;
+    engine.save_trade_fills("cloid-9001", false, &[replayed]);
+    engine.flush_order_history().expect("flush");
+
+    let fills_after = engine.load_trade_fills(100);
+    assert_eq!(fills_after.len(), 1, "replayed legacy-prefixed fill must upsert, not duplicate");
+
+    let summary = engine
+        .get_today_trading_summary(now_ms - 60_000)
+        .expect("summary");
+    assert_eq!(summary.fill_count, 1, "fill_count must not double-count");
+    assert!((summary.volume_usd - 5_000.0).abs() < 1e-6);
+    assert!((summary.total_fee_usd - 2.5).abs() < 1e-6);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn merge_open_orders_does_not_leak_cross_account_order_on_cloid_collision() {
+    use deun_lib::core::types::{Order, OrderInfo, OrderStatus};
+    use deun_lib::store::orders::OrderStore;
+
+    let store = OrderStore::new();
+    let acc_a_order = OrderInfo {
+        client_order_id: "shared-cloid-1".to_string(),
+        order_id: "oid-a".to_string(),
+        account_id: "acc-a".to_string(),
+        exchange_id: "hyperliquid".to_string(),
+        symbol: "BTC".to_string(),
+        side: "buy".to_string(),
+        order_type: "limit".to_string(),
+        price: Some(50_000.0),
+        quantity: 1.0,
+        status: OrderStatus::Open,
+        filled_quantity: 0.0,
+        remaining_quantity: 1.0,
+        average_fill_price: None,
+        error: None,
+        trigger_px: None,
+        tpsl: None,
+        reduce_only: false,
+        is_position_tpsl: false,
+        origin: "manual".to_string(),
+        created_at: 1_000,
+        updated_at: 1_000,
+    };
+    store.insert(acc_a_order);
+
+    let ext_b = Order {
+        order_id: "oid-b".to_string(),
+        client_order_id: "shared-cloid-1".to_string(),
+        exchange_id: "hyperliquid".to_string(),
+        account_id: "acc-b".to_string(),
+        symbol: "ETH".to_string(),
+        side: "sell".to_string(),
+        order_type: "limit".to_string(),
+        status: OrderStatus::Open,
+        price: Some(3_000.0),
+        quantity: 2.0,
+        filled_quantity: 0.0,
+        average_fill_price: None,
+        trigger_px: None,
+        tpsl: None,
+        reduce_only: false,
+        is_position_tpsl: false,
+        ts: 2_000,
+    };
+    let (live_b, _) = store.merge_open_orders("acc-b", &[ext_b]);
+    assert_eq!(live_b.len(), 1);
+    assert_eq!(
+        live_b[0].account_id, "acc-b",
+        "merge_open_orders must never leak Account A's OrderInfo into Account B's live list"
+    );
+    assert_eq!(live_b[0].symbol, "ETH");
 }

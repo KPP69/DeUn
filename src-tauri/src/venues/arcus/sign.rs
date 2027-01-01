@@ -65,13 +65,19 @@ pub fn legacy_action_message(ts_ns: i64, action: &str, body_json: &str) -> Strin
 /// Decode the API signing key the user pastes: 64 hex chars
 /// (optional `0x` prefix), 32 bytes. Hex only — the same format
 /// as a 64-hex private key; base64 is not accepted.
-pub fn decode_seed(s: &str) -> Result<[u8; 32], String> {
-    let s = s.trim().strip_prefix("0x").unwrap_or(s.trim());
-    let bytes =
-        hex::decode(s).map_err(|_| "API 签名私钥格式不正确（应为 64 位十六进制）".to_string())?;
-    bytes
-        .try_into()
-        .map_err(|_| "API 签名私钥格式不正确（应为 64 位十六进制）".to_string())
+pub fn decode_seed(s: &str) -> Result<zeroize::Zeroizing<[u8; 32]>, String> {
+    let trimmed = s.trim();
+    let s = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+        .unwrap_or(trimmed);
+    if s.len() != 64 {
+        return Err("API 签名私钥格式不正确（应为 64 位十六进制）".to_string());
+    }
+    let mut seed = zeroize::Zeroizing::new([0u8; 32]);
+    hex::decode_to_slice(s, &mut *seed)
+        .map_err(|_| "API 签名私钥格式不正确（应为 64 位十六进制）".to_string())?;
+    Ok(seed)
 }
 
 /// Canonical JSON: the pairs in key-sorted order, compact, no
@@ -302,9 +308,9 @@ mod tests {
 
     #[test]
     fn decode_seed_accepts_hex_only() {
-        assert_eq!(decode_seed(&"11".repeat(32)).unwrap(), [0x11; 32]);
+        assert_eq!(*decode_seed(&"11".repeat(32)).unwrap(), [0x11; 32]);
         assert_eq!(
-            decode_seed(&format!("0x{}", "ab".repeat(32))).unwrap(),
+            *decode_seed(&format!("0x{}", "ab".repeat(32))).unwrap(),
             [0xab; 32]
         );
         assert!(decode_seed("zz").is_err());

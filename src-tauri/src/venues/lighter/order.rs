@@ -1091,7 +1091,7 @@ impl LighterAdapter {
         let is_terminal_stored = |orders: &crate::store::orders::OrderStore, cloid: &Option<String>| {
             cloid
                 .as_deref()
-                .and_then(|c| orders.get(c))
+                .and_then(|c| orders.get_for_account(&self.account_id, c))
                 .is_some_and(|o| o.status.is_terminal())
         };
         if is_terminal_stored(&self.orders, &tracked_cloid) {

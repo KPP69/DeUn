@@ -292,6 +292,11 @@ pub fn validate_pre_trade_notional(
     Ok(())
 }
 
+/// Single-leg pre-trade margin cap fallback when leverage is unset (conservative 5x instead of assuming max venue leverage).
+const SINGLE_LEG_UNKNOWN_LEVERAGE_FALLBACK: f64 = 5.0;
+/// Shared-wallet dual-leg combined margin pool fallback when leverage is unset (strict 1x fail-closed).
+const SHARED_POOL_UNKNOWN_LEVERAGE_FALLBACK: f64 = 1.0;
+
 /// Pure pre-trade margin cap circuit breaker for non-`reduce_only` orders on
 /// live-synced accounts.
 ///
@@ -326,7 +331,10 @@ pub fn validate_pre_trade_margin_cap(
     if !notional.is_finite() || notional <= 0.0 {
         return Err("订单名义价值无效（非有限正数）".to_string());
     }
-    let eff_lev = leverage.filter(|&lv| lv > 0).map(f64::from).unwrap_or(5.0);
+    let eff_lev = leverage
+        .filter(|&lv| lv > 0)
+        .map(f64::from)
+        .unwrap_or(SINGLE_LEG_UNKNOWN_LEVERAGE_FALLBACK);
     let max_notional = budget * eff_lev * (1.0 + 1e-6);
     if !max_notional.is_finite() || notional > max_notional {
         return Err(format!(
@@ -490,7 +498,7 @@ pub fn preflight_validate_open_pair(
         None,
     )
     .map(f64::from)
-    .unwrap_or(1.0);
+    .unwrap_or(SHARED_POOL_UNKNOWN_LEVERAGE_FALLBACK);
     let lev_b = resolve_effective_leverage(
         deps,
         leg_b.account_id,
@@ -500,7 +508,7 @@ pub fn preflight_validate_open_pair(
         None,
     )
     .map(f64::from)
-    .unwrap_or(1.0);
+    .unwrap_or(SHARED_POOL_UNKNOWN_LEVERAGE_FALLBACK);
     let req_a = (leg_a.quantity * leg_a.price) / lev_a;
     let req_b = (leg_b.quantity * leg_b.price) / lev_b;
     let total_req = req_a + req_b;
@@ -1396,43 +1404,12 @@ async fn rollback_incomplete_tpsl_pair(
 ) -> Vec<String> {
     let mut failed_legs = Vec::new();
     for (label, leg) in [("止损", sl), ("止盈", tp)] {
-        let leg_cur = deps.orders.get(&leg.client_order_id).unwrap_or_else(|| leg.clone());
-        if !leg_cur.status.is_terminal() {
-            match cancel_order(deps, &leg_cur.account_id, &leg_cur.client_order_id, &leg_cur.symbol).await {
-                Ok(updated) if updated.status.is_terminal() => {}
-                Ok(updated) => {
-                    let short = crate::core::util::short_id(&leg_cur.client_order_id);
-                    failed_legs.push(format!("{label}({short}:{:?})", updated.status));
-                    log(
-                        deps,
-                        "warn",
-                        format!(
-                            "[TPSL] {} {} {reason_prefix}，补偿撤单{label}腿({short})未达终态（{:?}），已唤醒对账",
-                            deps.bus.account_tag_with_exchange(&leg_cur.account_id, exchange_id),
-                            leg_cur.symbol,
-                            updated.status,
-                        ),
-                    );
-                }
-                Err(cancel_err) => {
-                    let short = crate::core::util::short_id(&leg_cur.client_order_id);
-                    failed_legs.push(format!("{label}({short})"));
-                    log(
-                        deps,
-                        "warn",
-                        format!(
-                            "[TPSL] {} {} {reason_prefix}，补偿撤单{label}腿({short})失败：{}",
-                            deps.bus.account_tag_with_exchange(&leg_cur.account_id, exchange_id),
-                            leg_cur.symbol,
-                            crate::core::util::sanitize_error(&cancel_err),
-                        ),
-                    );
-                }
-            }
+        let ctx = format!("{reason_prefix}，补偿撤单{label}腿");
+        if let Some(summary) =
+            compensate_cancel_leg(deps, adapter, exchange_id, leg, Some(&ctx)).await
+        {
+            failed_legs.push(format!("{label}({summary})"));
         }
-    }
-    if !failed_legs.is_empty() {
-        adapter.wake_sync();
     }
     failed_legs
 }

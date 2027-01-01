@@ -423,7 +423,7 @@ async fn record_fill_delta_and_wake(
     // order record propagates to position accounting, logs, and callers.
     let latest = if recorded_real {
         orders
-            .get(&info.client_order_id)
+            .get_for_account(&info.account_id, &info.client_order_id)
             .unwrap_or_else(|| merged.clone())
     } else {
         merged.clone()
@@ -746,7 +746,8 @@ async fn reconcile_order_single(
                     if let Ok(fills) = adapter.query_fills(&info.account_id, query_key).await {
                         if !fills.is_empty() {
                             orders.record_fills(&info.client_order_id, fills);
-                            let refreshed = orders.get(&info.client_order_id);
+                            let refreshed =
+                                orders.get_for_account(&info.account_id, &info.client_order_id);
                             if refreshed
                                 .as_ref()
                                 .and_then(|o| o.average_fill_price)
@@ -802,7 +803,7 @@ async fn reconcile_order_single(
             }
             ReconcileSingleOutcome {
                 order: orders
-                    .get(&info.client_order_id)
+                    .get_for_account(&info.account_id, &info.client_order_id)
                     .unwrap_or_else(|| info.clone()),
                 unknown_oid,
                 rate_limited,
@@ -939,7 +940,7 @@ pub async fn confirm_order_after_submit_at(
             tokio::pin!(notified);
             notified.as_mut().enable();
 
-            if let Some(cur) = orders.get(&cloid) {
+            if let Some(cur) = orders.get_for_account(&latest.account_id, &cloid) {
                 latest = cur;
                 if is_settled(&latest.status) {
                     return finish_ws_settled_async(adapter, orders, sync, bus, latest, sent_at).await;
@@ -950,7 +951,7 @@ pub async fn confirm_order_after_submit_at(
                 _ = notified => true,
                 _ = tokio::time::sleep_until(deadline) => false,
             };
-            if let Some(cur) = orders.get(&cloid) {
+            if let Some(cur) = orders.get_for_account(&latest.account_id, &cloid) {
                 latest = cur;
                 if is_settled(&latest.status) {
                     return finish_ws_settled_async(adapter, orders, sync, bus, latest, sent_at).await;
@@ -980,7 +981,9 @@ pub async fn confirm_order_after_submit_at(
     }
     if latest.status == OrderStatus::Submitted {
         let now = crate::core::util::now_ms();
-        let mut cur = orders.get(&cloid).unwrap_or_else(|| latest.clone());
+        let mut cur = orders
+            .get_for_account(&latest.account_id, &cloid)
+            .unwrap_or_else(|| latest.clone());
         if cur.status == OrderStatus::Submitted {
             cur.transition(OrderStatus::Unresolved, now).ok();
             orders.insert(cur.clone());
@@ -1039,7 +1042,7 @@ fn promote_stale_submitted_to_unresolved(orders: &OrderStore, record: &OrderInfo
         && !orders.is_in_flight(&record.client_order_id)
         && now.saturating_sub(record.updated_at) >= 15_000
     {
-        if let Some(mut cur) = orders.get(&record.client_order_id) {
+        if let Some(mut cur) = orders.get_for_account(&record.account_id, &record.client_order_id) {
             if cur.status == OrderStatus::Submitted {
                 cur.transition(OrderStatus::Unresolved, now).ok();
                 orders.insert(cur);
@@ -1110,7 +1113,7 @@ async fn reconcile_unresolved_for_adapter_skipping(
                         )
                         .is_some();
                     let still_unresolved = orders
-                        .get(&record.client_order_id)
+                        .get_for_account(&record.account_id, &record.client_order_id)
                         .is_some_and(|cur| {
                             matches!(cur.status, OrderStatus::Submitted | OrderStatus::Unresolved)
                         });

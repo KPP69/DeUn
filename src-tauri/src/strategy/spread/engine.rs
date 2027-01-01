@@ -645,17 +645,22 @@ pub(crate) async fn execute(
             } else {
                 0.0
             };
+            let cooldown_rem_ms = deps
+                .spread_guard
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .symbol_cooldown_remaining_ms(&inst.id, &symbol_key, now);
+            let rate_gate_block = if cooldown_rem_ms.is_none() {
+                check_opening_rate_gates(deps, inst, Some(&live_a), Some(&live_b), now)
+            } else {
+                None
+            };
             let can_bid = master_on
                 && !inst.record_only
                 && !live_a.degraded
                 && !live_b.degraded
-                && deps
-                    .spread_guard
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .symbol_cooldown_remaining_ms(&inst.id, &symbol_key, now)
-                    .is_none()
-                && check_opening_rate_gates(deps, inst, Some(&live_a), Some(&live_b), now).is_none()
+                && cooldown_rem_ms.is_none()
+                && rate_gate_block.is_none()
                 && inst.params.leverage_a > 0.0
                 && inst.params.leverage_b > 0.0
                 && !super::auto_pool::insufficient_margin_with_reservations(
@@ -687,28 +692,46 @@ pub(crate) async fn execute(
                     &inst.id,
                 );
             }
-        }
-        if live_a.degraded {
-            deps.pair_leases.clear_bid(&inst.leg_a.account_id, &inst.leg_b.account_id, &inst.id);
-            return skip(deps, inst, "A 腿账户数据降级，不开新仓");
-        }
-        if live_b.degraded {
-            deps.pair_leases.clear_bid(&inst.leg_a.account_id, &inst.leg_b.account_id, &inst.id);
-            return skip(deps, inst, "B 腿账户数据降级，不开新仓");
-        }
-        if let Some(rem_ms) = deps
-            .spread_guard
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .symbol_cooldown_remaining_ms(&inst.id, &symbol_key, now)
-        {
-            deps.pair_leases.clear_bid(&inst.leg_a.account_id, &inst.leg_b.account_id, &inst.id);
-            let rem_s = (rem_ms as f64 / 1000.0).ceil() as i64;
-            return skip(deps, inst, &format!("连续 {} 次未成交/敞口补平，策略冷却中（剩余 {rem_s} 秒）", rate_guard::COOLDOWN_STRIKE_THRESHOLD));
-        }
-        if let Some(reason) = check_opening_rate_gates(deps, inst, Some(&live_a), Some(&live_b), now) {
-            deps.pair_leases.clear_bid(&inst.leg_a.account_id, &inst.leg_b.account_id, &inst.id);
-            return skip(deps, inst, &reason);
+            if live_a.degraded {
+                deps.pair_leases.clear_bid(&inst.leg_a.account_id, &inst.leg_b.account_id, &inst.id);
+                return skip(deps, inst, "A 腿账户数据降级，不开新仓");
+            }
+            if live_b.degraded {
+                deps.pair_leases.clear_bid(&inst.leg_a.account_id, &inst.leg_b.account_id, &inst.id);
+                return skip(deps, inst, "B 腿账户数据降级，不开新仓");
+            }
+            if let Some(rem_ms) = cooldown_rem_ms {
+                deps.pair_leases.clear_bid(&inst.leg_a.account_id, &inst.leg_b.account_id, &inst.id);
+                let rem_s = (rem_ms as f64 / 1000.0).ceil() as i64;
+                return skip(deps, inst, &format!("连续 {} 次未成交/敞口补平，策略冷却中（剩余 {rem_s} 秒）", rate_guard::COOLDOWN_STRIKE_THRESHOLD));
+            }
+            if let Some(reason) = rate_gate_block {
+                deps.pair_leases.clear_bid(&inst.leg_a.account_id, &inst.leg_b.account_id, &inst.id);
+                return skip(deps, inst, &reason);
+            }
+        } else {
+            if live_a.degraded {
+                deps.pair_leases.clear_bid(&inst.leg_a.account_id, &inst.leg_b.account_id, &inst.id);
+                return skip(deps, inst, "A 腿账户数据降级，不开新仓");
+            }
+            if live_b.degraded {
+                deps.pair_leases.clear_bid(&inst.leg_a.account_id, &inst.leg_b.account_id, &inst.id);
+                return skip(deps, inst, "B 腿账户数据降级，不开新仓");
+            }
+            if let Some(rem_ms) = deps
+                .spread_guard
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .symbol_cooldown_remaining_ms(&inst.id, &symbol_key, now)
+            {
+                deps.pair_leases.clear_bid(&inst.leg_a.account_id, &inst.leg_b.account_id, &inst.id);
+                let rem_s = (rem_ms as f64 / 1000.0).ceil() as i64;
+                return skip(deps, inst, &format!("连续 {} 次未成交/敞口补平，策略冷却中（剩余 {rem_s} 秒）", rate_guard::COOLDOWN_STRIKE_THRESHOLD));
+            }
+            if let Some(reason) = check_opening_rate_gates(deps, inst, Some(&live_a), Some(&live_b), now) {
+                deps.pair_leases.clear_bid(&inst.leg_a.account_id, &inst.leg_b.account_id, &inst.id);
+                return skip(deps, inst, &reason);
+            }
         }
     }
     let (mut lease_guard, _margin_guard) = if !is_closing {

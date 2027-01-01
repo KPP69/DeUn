@@ -86,12 +86,12 @@ impl OpenRound {
         } = input;
         let qty_a = if open_a { self.rem_qty_a() } else { 0.0 };
         let qty_b = if open_b { self.rem_qty_b() } else { 0.0 };
-        let px_a = if exit_px_a > 0.0 {
+        let px_a = if exit_px_a.is_finite() && exit_px_a > 0.0 {
             exit_px_a
         } else {
             self.entry_px_a
         };
-        let px_b = if exit_px_b > 0.0 {
+        let px_b = if exit_px_b.is_finite() && exit_px_b > 0.0 {
             exit_px_b
         } else {
             self.entry_px_b
@@ -680,8 +680,16 @@ fn save_closed_round_record(input: ClosedRoundRecordInput<'_>) {
         close_reason,
         now,
     } = input;
-    let px_a = if exit_px_a > 0.0 { exit_px_a } else { open.entry_px_a };
-    let px_b = if exit_px_b > 0.0 { exit_px_b } else { open.entry_px_b };
+    let px_a = if exit_px_a.is_finite() && exit_px_a > 0.0 {
+        exit_px_a
+    } else {
+        open.entry_px_a
+    };
+    let px_b = if exit_px_b.is_finite() && exit_px_b > 0.0 {
+        exit_px_b
+    } else {
+        open.entry_px_b
+    };
     let close_a = matches!(closed_leg, ClosedLeg::Both | ClosedLeg::LegA);
     let close_b = matches!(closed_leg, ClosedLeg::Both | ClosedLeg::LegB);
     let pnl_a = if close_a {
